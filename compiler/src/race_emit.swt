@@ -1,0 +1,577 @@
+module sweatc.race_emit
+
+use std.rt (syscall, load_u8, load_u32, load_u64, store_u32, store_u64, to_u8, to_i32, to_u32, to_u64, to_usize, wrapping_mul)
+use sweatc.host (SYS_FCNTL)
+use sweatc.sys (ptr_add, read_exact, close_fd)
+use sweatc.mem (Arena, arena_calloc, arena_alloc, memzero_raw, memcpy_raw, mem_getenv, str_lit, write_lit, write_str,
+  ByteBuf, bbuf_new, bbuf_lit, bbuf_u64_dec, bbuf_as_cstr)
+use sweatc.diag (json_push_str)
+use sweatc.ast (Ast, ast_node_span)
+use sweatc.trace_emit (TRACE_BASE, trace_map_bytes, trace_bytes)
+use sweatc.rt_emit (BSS_MT_ACTIVE, TLS_TID)
+use sweatc.x64 (
+  X64Asm, RAX, RCX, RDX, R8, R9, R10, R11, CC_AE, CC_E, CC_NE,
+  x64_new_label, x64_bind_label, x64_mov_ri32, x64_mov_ri64, x64_mov_rr,
+  x64_mov_mr64, x64_mov_rm64, x64_mov_bss_rm64, x64_xor32_rr, x64_pause, x64_lea_rm,
+  x64_syscall, x64_cmp_ri, x64_test_rr, x64_jcc, x64_jmp, x64_push, x64_pop, x64_lock_xadd64_mr,
+  x64_lock_cmpxchg64_mr, x64_shl_ri, x64_add_rr, x64_ret, x64_call, x64_raw_byte
+)
+
+/* Child writes only to an inherited, size-sealed memfd. Reuse the profile
+   mapping in test builds. The first 32 bytes hold a reservation counter
+   and the atomic serialization lock. Each 32-byte record holds the Linux
+   TID, event kind, AST call site, target address and byte count. */
+pub const RACE_TEST: U32 = 1u32
+pub const RACE_SPAWN: U32 = 2u32
+pub const RACE_START: U32 = 3u32
+pub const RACE_JOIN: U32 = 4u32
+pub const RACE_ACQUIRE: U32 = 5u32
+pub const RACE_RELEASE: U32 = 6u32
+pub const RACE_INIT: U32 = 7u32
+pub const RACE_READ: U32 = 8u32
+pub const RACE_WRITE: U32 = 9u32
+pub const RACE_ATOMIC_LOAD: U32 = 10u32
+pub const RACE_ATOMIC_STORE: U32 = 11u32
+pub const RACE_ATOMIC_RMW: U32 = 12u32
+pub const RACE_ALLOC: U32 = 13u32
+pub const RACE_CHANNEL_NEW: U32 = 14u32
+pub const RACE_CHANNEL_SLOT: U32 = 15u32
+
+fn race_buf_bytes() unsafe -> USize {
+  let ev = mem_getenv("SWEAT_RACE_MAX_MB")
+  if ev.len > 0usize {
+    var mb: USize = 0usize
+    var i: USize = 0usize
+    var ok = true
+    while i < ev.len {
+      let c = load_u8(ev.ptr, i)
+      if c < 48u8 || c > 57u8 { ok = false; break }
+      mb = mb * 10usize + to_usize(c - 48u8)
+      i += 1usize
+    }
+    if ok && mb >= 1usize && mb <= 256usize {
+      return mb * 1048576usize
+    }
+  }
+  trace_bytes(0usize)
+}
+
+fn limit() unsafe -> USize { race_buf_bytes() / 32usize - 1usize }
+
+pub fn race_open() unsafe io -> Int {
+  let name = str_lit("sweat-race")
+  let fd = syscall(319, name.ptr, 2)
+  if fd < 3 || syscall(77, fd, race_buf_bytes()) != 0 || syscall(SYS_FCNTL, fd, 1033, 7) != 0 {
+    close_fd(fd)
+    write_lit(2, "sweat test --race: cannot create size-sealed trace buffer\n")
+    return -1
+  }
+  fd
+}
+
+pub fn race_map(inout a: Arena, inout x: X64Asm, fd: Int) unsafe -> Unit {
+  trace_map_bytes(inout a, inout x, fd, race_buf_bytes())
+}
+
+/* Keep address and width sources live until the probe. RDX holds dynamic
+   span lengths. Save R10 before using it to pass the address at spawn. */
+pub fn race_access(inout a: Arena, inout x: X64Asm, label: USize, tag: U32, addr: U32, site: U32, width: U32) unsafe -> Unit {
+  if label == 0usize { return }
+  x64_push(inout a, inout x, R10)
+  x64_push(inout a, inout x, R11)
+  x64_push(inout a, inout x, R9)
+  x64_mov_rr(inout a, inout x, R10, addr)
+  x64_mov_ri64(inout a, inout x, R11, (to_u64(site) << 32u64) | to_u64(tag))
+  if tag == RACE_CHANNEL_SLOT {
+    // R9 already holds the ring index. This also distinguishes slots
+    // for zero-size channel payloads sharing a single backing byte.
+  } else if width == 0u32 {
+    x64_mov_rr(inout a, inout x, R9, RDX)
+  } else {
+    x64_mov_ri32(inout a, inout x, R9, width)
+  }
+  x64_call(inout a, inout x, label)
+  x64_pop(inout a, inout x, R9)
+  x64_pop(inout a, inout x, R11)
+  x64_pop(inout a, inout x, R10)
+}
+
+/* Box and SyncMutex payloads start 16 bytes after their headers.
+   Use the actual range to detect overlapping field and raw accesses. */
+pub fn race_payload(inout a: Arena, inout x: X64Asm, label: USize, tag: U32, addr: U32, site: U32, width: U32) unsafe -> Unit {
+  if tag == RACE_INIT {
+    race_probe(inout a, inout x, label, RACE_INIT, addr, site)
+    if width == 0u32 { return }
+  }
+  x64_push(inout a, inout x, R10)
+  x64_lea_rm(inout a, inout x, R10, addr, 16i32)
+  race_access(inout a, inout x, label, tag, R10, site, width)
+  x64_pop(inout a, inout x, R10)
+}
+
+pub fn race_probe(inout a: Arena, inout x: X64Asm, label: USize, tag: U32, addr: U32, site: U32) unsafe -> Unit {
+  if tag == RACE_TEST { race_atomic_end(inout a, inout x) }
+  race_access(inout a, inout x, label, tag, addr, site, 1u32)
+}
+
+/* mov rax, qword fs:[TLS_TID (160)] — 1-cycle TLS TID read, zero syscalls! */
+fn x64_mov_rax_fs_tid(inout a: Arena, inout x: X64Asm) unsafe -> Unit {
+  x64_raw_byte(inout a, inout x, 0x64u8)
+  x64_raw_byte(inout a, inout x, 0x48u8)
+  x64_raw_byte(inout a, inout x, 0x8bu8)
+  x64_raw_byte(inout a, inout x, 0x04u8)
+  x64_raw_byte(inout a, inout x, 0x25u8)
+  x64_raw_byte(inout a, inout x, to_u8(TLS_TID))
+  x64_raw_byte(inout a, inout x, 0u8)
+  x64_raw_byte(inout a, inout x, 0u8)
+  x64_raw_byte(inout a, inout x, 0u8)
+}
+
+pub fn race_helper(inout a: Arena, inout x: X64Asm, label: USize) unsafe -> Unit {
+  x64_bind_label(inout x, label)
+  let done = x64_new_label(inout a, inout x)
+  let use_tls = x64_new_label(inout a, inout x)
+  let slow_tid = x64_new_label(inout a, inout x)
+  let got_tid = x64_new_label(inout a, inout x)
+  x64_push(inout a, inout x, RAX)
+  x64_push(inout a, inout x, R8)
+  x64_push(inout a, inout x, RCX)
+  x64_mov_bss_rm64(inout a, inout x, R8, TRACE_BASE)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_lock_xadd64_mr(inout a, inout x, R8, 0i32, RAX)
+  x64_cmp_ri(inout a, inout x, RAX, to_i32(limit()))
+  x64_jcc(inout a, inout x, CC_AE, done)
+  /* Save TRACE_BASE in RCX while advancing R8 to record slot */
+  x64_mov_rr(inout a, inout x, RCX, R8)
+  x64_shl_ri(inout a, inout x, RAX, 5u8)
+  x64_add_rr(inout a, inout x, R8, RAX)
+  x64_mov_mr64(inout a, inout x, R8, 40i32, R11)
+  x64_mov_mr64(inout a, inout x, R8, 48i32, R10)
+  x64_mov_mr64(inout a, inout x, R8, 56i32, R9)
+  /* Fast path: when multi-threaded (%fs TLS installed), read cached TID from fs:[160].
+     Single-threaded fast path: cache TID in trace header [RCX+16] on RACE_TEST or first call. */
+  x64_mov_bss_rm64(inout a, inout x, RAX, BSS_MT_ACTIVE)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_NE, use_tls)
+  x64_cmp_ri(inout a, inout x, R11, to_i32(RACE_TEST))
+  x64_jcc(inout a, inout x, CC_E, slow_tid)
+  x64_mov_rm64(inout a, inout x, RAX, RCX, 16i32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_NE, got_tid)
+  x64_bind_label(inout x, slow_tid)
+  x64_push(inout a, inout x, RCX)
+  x64_mov_ri32(inout a, inout x, RAX, 186u32)
+  x64_syscall(inout a, inout x)
+  x64_pop(inout a, inout x, RCX)
+  x64_mov_mr64(inout a, inout x, RCX, 16i32, RAX)
+  x64_jmp(inout a, inout x, got_tid)
+  x64_bind_label(inout x, use_tls)
+  x64_mov_rax_fs_tid(inout a, inout x)
+  x64_bind_label(inout x, got_tid)
+  x64_mov_mr64(inout a, inout x, R8, 32i32, RAX)
+  x64_bind_label(inout x, done)
+  x64_pop(inout a, inout x, RCX)
+  x64_pop(inout a, inout x, R8)
+  x64_pop(inout a, inout x, RAX)
+  x64_ret(inout a, inout x)
+}
+
+/* Keep the order of observed atomic operations identical to the trace.
+   Only the atomic instruction and its probe run under this lock. */
+pub fn race_atomic_begin(inout a: Arena, inout x: X64Asm) unsafe -> Unit {
+  let retry = x64_new_label(inout a, inout x)
+  let ready = x64_new_label(inout a, inout x)
+  x64_push(inout a, inout x, RAX)
+  x64_push(inout a, inout x, R10)
+  x64_push(inout a, inout x, R11)
+  x64_mov_bss_rm64(inout a, inout x, R11, TRACE_BASE)
+  x64_mov_ri32(inout a, inout x, R10, 1u32)
+  x64_bind_label(inout x, retry)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_lock_cmpxchg64_mr(inout a, inout x, R11, 8i32, R10)
+  x64_jcc(inout a, inout x, CC_E, ready)
+  x64_pause(inout a, inout x)
+  x64_jmp(inout a, inout x, retry)
+  x64_bind_label(inout x, ready)
+  x64_pop(inout a, inout x, R11)
+  x64_pop(inout a, inout x, R10)
+  x64_pop(inout a, inout x, RAX)
+}
+
+pub fn race_atomic_end(inout a: Arena, inout x: X64Asm) unsafe -> Unit {
+  x64_push(inout a, inout x, R10)
+  x64_push(inout a, inout x, R11)
+  x64_mov_bss_rm64(inout a, inout x, R11, TRACE_BASE)
+  x64_xor32_rr(inout a, inout x, R10, R10)
+  x64_mov_mr64(inout a, inout x, R11, 8i32, R10)
+  x64_pop(inout a, inout x, R11)
+  x64_pop(inout a, inout x, R10)
+}
+
+/* Fail closed on unknown or incomplete observations. Never dereference a
+   traced address. Clocks contain record indices, which strictly increase
+   across every event on each thread. Thread IDs are local to one test. */
+const THREADS: USize = 256usize
+const SYNC_SLOTS: USize = 8192usize
+const MAX_BYTES: USize = 8388608usize
+
+/* One private result per test. Failure flag at +0, captured output
+   position at +8 and two compact access descriptors at +16 and +40. */
+pub const RACE_RESULT_BYTES: USize = 64usize
+
+struct State {
+  result: RawPtr
+  data: RawPtr
+  threads: RawPtr
+  clocks: RawPtr
+  sync: RawPtr
+  cells: RawPtr
+  readers: RawPtr
+  mask: USize
+  sync_mask: USize
+  reader_count: USize
+  reader_limit: USize
+  count: USize
+  bytes: USize
+}
+
+fn row(ref s: State, id: USize) unsafe -> RawPtr {
+  ptr_add(s.clocks, id * THREADS * 4usize)
+}
+
+fn merge(ref s: State, dest: USize, src: USize) unsafe -> Unit {
+  let dst = row(s, dest)
+  let from = row(s, src)
+  var i = 0usize
+  while i < s.count * 4usize {
+    let v = load_u32(from, i)
+    if v > load_u32(dst, i) { store_u32(dst, i, v) }
+    i += 4usize
+  }
+}
+
+fn invalid() unsafe io -> Bool {
+  write_lit(2, "sweat test --race: invalid or incomplete event stream\n")
+  false
+}
+
+fn exhausted() unsafe io -> Bool {
+  write_lit(2, "sweat test --race: analysis capacity exceeded, check a smaller test with --filter\n")
+  false
+}
+
+fn location(inout a: Arena, ref ast: Ast, ref s: State, idx: USize) unsafe io -> Unit {
+  let rec = ptr_add(s.data, idx * 32usize)
+  let sp = ast_node_span(ast, load_u32(rec, 12usize))
+  var text = bbuf_new(inout a, 128usize)
+  if load_u32(rec, 8usize) == RACE_WRITE { bbuf_lit(inout a, inout text, "  write") }
+  else { bbuf_lit(inout a, inout text, "  read") }
+  bbuf_lit(inout a, inout text, " by thread ")
+  bbuf_u64_dec(inout a, inout text, load_u64(rec, 0usize))
+  bbuf_lit(inout a, inout text, " at ")
+  write_str(2, bbuf_as_cstr(inout a, inout text))
+  write_str(2, sp.file)
+  text.len = 0usize
+  bbuf_lit(inout a, inout text, ":")
+  bbuf_u64_dec(inout a, inout text, to_u64(sp.s_line))
+  bbuf_lit(inout a, inout text, ":")
+  bbuf_u64_dec(inout a, inout text, to_u64(sp.s_col))
+  bbuf_lit(inout a, inout text, "\n")
+  write_str(2, bbuf_as_cstr(inout a, inout text))
+}
+
+fn save_access(ref s: State, idx: USize, off: USize) unsafe -> Unit {
+  let rec = ptr_add(s.data, idx * 32usize)
+  // Retain thread, kind, AST node and width only. Do not export addresses.
+  memcpy_raw(ptr_add(s.result, off), rec, 16usize)
+  store_u64(s.result, off + 16usize, load_u64(rec, 24usize))
+}
+
+fn json_access(inout a: Arena, ref ast: Ast, inout b: ByteBuf, record: RawPtr) unsafe -> Unit {
+  let sp = ast_node_span(ast, load_u32(record, 12usize))
+  bbuf_lit(inout a, inout b, "{\"thread\":")
+  bbuf_u64_dec(inout a, inout b, load_u64(record, 0usize))
+  if load_u32(record, 8usize) == RACE_WRITE {
+    bbuf_lit(inout a, inout b, ",\"access\":\"write\"")
+  } else {
+    bbuf_lit(inout a, inout b, ",\"access\":\"read\"")
+  }
+  bbuf_lit(inout a, inout b, ",\"bytes\":")
+  bbuf_u64_dec(inout a, inout b, load_u64(record, 16usize))
+  bbuf_lit(inout a, inout b, ",\"file\":")
+  json_push_str(inout a, inout b, sp.file)
+  bbuf_lit(inout a, inout b, ",\"line\":")
+  bbuf_u64_dec(inout a, inout b, to_u64(sp.s_line))
+  bbuf_lit(inout a, inout b, ",\"column\":")
+  bbuf_u64_dec(inout a, inout b, to_u64(sp.s_col))
+  bbuf_lit(inout a, inout b, "}")
+}
+
+pub fn race_details(inout a: Arena, ref ast: Ast, inout b: ByteBuf, result: RawPtr) unsafe -> Unit {
+  if load_u32(result, 28usize) == 0u32 {
+    bbuf_lit(inout a, inout b, ",\"race\":{\"incomplete\":true}")
+    return
+  }
+  bbuf_lit(inout a, inout b, ",\"race\":{\"prior\":")
+  json_access(inout a, ast, inout b, ptr_add(result, 16usize))
+  bbuf_lit(inout a, inout b, ",\"current\":")
+  json_access(inout a, ast, inout b, ptr_add(result, 40usize))
+  bbuf_lit(inout a, inout b, "}")
+}
+
+fn conflict(inout a: Arena, ref ast: Ast, ref s: State, prior: USize, current: USize) unsafe io -> Bool {
+  write_lit(2, "sweat test --race: data race detected\n")
+  save_access(s, prior, 16usize)
+  save_access(s, current, 40usize)
+  location(inout a, ast, s, prior)
+  location(inout a, ast, s, current)
+  false
+}
+
+/* Open addressing with bounded probing for hostile event data. Zero keys
+   are reserved. Reader entries are linked by 1-based indices. */
+fn lookup(table: RawPtr, mask: USize, key: U64, create: Bool) unsafe -> USize {
+  let h = wrapping_mul(key ^ (key >> 33u64), 0x9e3779b97f4a7c15u64)
+  var slot = to_usize(h ^ (h >> 32u64)) & mask
+  var probes = 0usize
+  while probes < 128usize {
+    let off = slot * 16usize
+    let found = load_u64(table, off)
+    if found == key { return slot }
+    if found == 0u64 {
+      if create { store_u64(table, off, key) }
+      return slot
+    }
+    slot = (slot + 1usize) & mask
+    probes += 1usize
+  }
+  mask + 1usize
+}
+
+fn access(inout a: Arena, ref ast: Ast, inout s: State, idx: USize, task: USize, tag: U32, addr: U64, size: U64) unsafe io -> Bool {
+  if size > to_u64(MAX_BYTES - s.bytes) { return exhausted() }
+  if size == 0u64 { return true }
+  if addr == 0u64 || addr > 0xffffffffffffffffu64 - size { return invalid() }
+  s.bytes += to_usize(size)
+  let clock = row(s, task)
+  let clear = tag == RACE_INIT || tag == RACE_ALLOC
+  var i = 0u64
+  while i < size {
+    let slot = lookup(s.cells, s.mask, addr + i, !clear)
+    if slot > s.mask { return exhausted() }
+    let cell = ptr_add(s.cells, slot * 16usize)
+    if clear {
+      store_u64(cell, 8usize, 0u64)
+    } else {
+      let write = to_usize(load_u32(cell, 8usize))
+      if write != 0usize {
+        let author = to_usize(load_u64(s.data, write * 32usize))
+        if write > to_usize(load_u32(clock, author * 4usize)) {
+          return conflict(inout a, ast, s, write, idx)
+        }
+      }
+      var read = to_usize(load_u32(cell, 12usize))
+      while read != 0usize {
+        let id = to_usize(load_u32(s.readers, read * 8usize))
+        let author = to_usize(load_u64(s.data, id * 32usize))
+        if tag == RACE_READ && author == task {
+          store_u32(s.readers, read * 8usize, to_u32(idx))
+          break
+        }
+        if tag == RACE_WRITE && id > to_usize(load_u32(clock, author * 4usize)) {
+          return conflict(inout a, ast, s, id, idx)
+        }
+        read = to_usize(load_u32(s.readers, read * 8usize + 4usize))
+      }
+      if tag == RACE_WRITE {
+        store_u32(cell, 8usize, to_u32(idx))
+        store_u32(cell, 12usize, 0u32)
+      } else if read == 0usize {
+        if s.reader_count >= s.reader_limit { return exhausted() }
+        s.reader_count += 1usize
+        let off = s.reader_count * 8usize
+        store_u32(s.readers, off, to_u32(idx))
+        store_u32(s.readers, off + 4usize, load_u32(cell, 12usize))
+        store_u32(cell, 12usize, to_u32(s.reader_count))
+      }
+    }
+    i += 1u64
+  }
+  true
+}
+
+fn step(inout a: Arena, ref ast: Ast, inout s: State, idx: USize) unsafe io -> Bool {
+  let rec = ptr_add(s.data, idx * 32usize)
+  let tid = load_u64(rec, 0usize)
+  let tag = load_u32(rec, 8usize)
+  let site = load_u32(rec, 12usize)
+  let addr = load_u64(rec, 16usize)
+  let size = load_u64(rec, 24usize)
+  if tid == 0u64 || tid > 0x7fffffffu64 || tag < RACE_SPAWN || tag > RACE_CHANNEL_SLOT || site >= ast.node_count { return invalid() }
+  if tag == RACE_START {
+    if addr == 0u64 { return invalid() }
+    var child = s.count
+    while child > 1usize {
+      child -= 1usize
+      if load_u64(s.threads, child * 16usize + 8usize) == addr && load_u64(s.threads, child * 16usize) == 0u64 {
+        store_u64(s.threads, child * 16usize, tid)
+        return true
+      }
+    }
+    return invalid()
+  }
+  var task = s.count
+  while task > 0usize {
+    task -= 1usize
+    if load_u64(s.threads, task * 16usize) == tid { break }
+  }
+  if load_u64(s.threads, task * 16usize) != tid { return invalid() }
+  // Replace untrusted TID with a checked local index for later diagnostics.
+  store_u64(rec, 0usize, to_u64(task))
+  store_u32(row(s, task), task * 4usize, to_u32(idx))
+  if tag == RACE_SPAWN {
+    if s.count >= THREADS { return exhausted() }
+    if addr == 0u64 { return invalid() }
+    store_u64(s.threads, s.count * 16usize + 8usize, addr)
+    merge(s, s.count, task)
+    s.count += 1usize
+    return true
+  }
+  if tag == RACE_JOIN {
+    if addr == 0u64 { return invalid() }
+    var joined = s.count
+    while joined > 1usize {
+      joined -= 1usize
+      if load_u64(s.threads, joined * 16usize + 8usize) == addr {
+        if load_u64(s.threads, joined * 16usize) == 0u64 { return invalid() }
+        merge(s, task, joined)
+        store_u64(s.threads, joined * 16usize + 8usize, 0u64)
+        return true
+      }
+    }
+    return invalid()
+  }
+  if tag != RACE_READ && tag != RACE_WRITE {
+    if addr == 0u64 { return invalid() }
+    let init = tag == RACE_INIT || tag == RACE_ALLOC
+    let slot = lookup(s.sync, s.sync_mask, addr, !init)
+    if slot > s.sync_mask { return exhausted() }
+    var sync = THREADS + slot
+    if tag == RACE_CHANNEL_NEW {
+      store_u64(s.sync, slot * 16usize + 8usize, to_u64(idx))
+      memzero_raw(row(s, sync), THREADS * 4usize)
+      return true
+    }
+    if tag == RACE_CHANNEL_SLOT {
+      let generation = load_u64(s.sync, slot * 16usize + 8usize)
+      if generation == 0u64 || size > 0xffffffffu64 { return invalid() }
+      let key = 0x8000000000000000u64 | (generation << 32u64) | size
+      let channel_slot = lookup(s.sync, s.sync_mask, key, true)
+      if channel_slot > s.sync_mask { return exhausted() }
+      sync = THREADS + channel_slot
+    }
+    if init {
+      if load_u64(s.sync, slot * 16usize) == addr { memzero_raw(row(s, sync), THREADS * 4usize) }
+    } else {
+      if tag != RACE_RELEASE && tag != RACE_ATOMIC_STORE { merge(s, task, sync) }
+      if tag == RACE_CHANNEL_SLOT {
+        merge(s, sync, task)
+      } else if tag != RACE_ACQUIRE && tag != RACE_ATOMIC_LOAD {
+        memcpy_raw(row(s, sync), row(s, task), s.count * 4usize)
+      }
+      return true
+    }
+  }
+  if site == 0u32 { return invalid() }
+  access(inout a, ast, inout s, idx, task, tag, addr, size)
+}
+
+fn check_test(inout a: Arena, ref ast: Ast, data: RawPtr, start: USize, end: USize, result: RawPtr) unsafe io -> Bool {
+  let tid = load_u64(data, start * 32usize)
+  if tid == 0u64 || tid > 0x7fffffffu64 { return invalid() }
+  var touches = 0usize
+  var reads = 0usize
+  var sync_count = 0usize
+  var children = 0usize
+  var i = start + 1usize
+  while i < end {
+    let tag = load_u32(data, i * 32usize + 8usize)
+    if tag == RACE_READ || tag == RACE_WRITE {
+      let width = load_u64(data, i * 32usize + 24usize)
+      if width > to_u64(MAX_BYTES - touches) { return exhausted() }
+      touches += to_usize(width)
+      if tag == RACE_READ { reads += to_usize(width) }
+    } else if tag == RACE_SPAWN {
+      children += 1usize
+    } else {
+      sync_count += 1usize
+    }
+    i += 1usize
+  }
+  if children == 0usize { return true }
+  if children >= THREADS { return exhausted() }
+  var slots = 128usize
+  while slots < touches * 2usize && slots < 1048576usize { slots *= 2usize }
+  var sync_slots = 64usize
+  while sync_slots < sync_count * 2usize && sync_slots < SYNC_SLOTS { sync_slots *= 2usize }
+  if reads > 1048576usize { reads = 1048576usize }
+  let clock_size = (THREADS + sync_slots) * THREADS * 4usize
+  let needed = clock_size + (THREADS + slots + sync_slots) * 16usize + (reads + 1usize) * 8usize
+  if needed + 4096usize > a.cap - a.pos { return exhausted() }
+  var s = State(result: result, data: data, threads: arena_calloc(inout a, THREADS * 16usize),
+    clocks: arena_calloc(inout a, clock_size), sync: arena_calloc(inout a, sync_slots * 16usize),
+    cells: arena_calloc(inout a, slots * 16usize), readers: arena_alloc(inout a, (reads + 1usize) * 8usize),
+    mask: slots - 1usize, sync_mask: sync_slots - 1usize, reader_count: 0usize,
+    reader_limit: reads, count: 1usize, bytes: 0usize)
+  store_u64(s.threads, 0usize, tid)
+  i = start + 1usize
+  while i < end {
+    if !step(inout a, ast, inout s, i) { return false }
+    i += 1usize
+  }
+  true
+}
+
+/* Inspect a private copy after wait4. The executable is free to edit its
+   own mapped data. All table offsets derive from checked local indices.
+   Separate processes reuse virtual addresses, so discard state at fork
+   boundaries and restore scratch arena space between tests. */
+pub fn race_check(inout a: Arena, ref ast: Ast, fd: Int, tests: USize, failures: RawPtr) unsafe io -> Bool {
+  var mark = 0usize
+  while mark < tests {
+    store_u32(failures, mark * RACE_RESULT_BYTES, 1u32)
+    mark += 1usize
+  }
+  if 40usize > a.cap - a.pos { return exhausted() }
+  let header = arena_alloc(inout a, 32usize)
+  if !read_exact(fd, header, 32usize) { return invalid() }
+  let count = load_u64(header, 0usize)
+  if count > to_u64(limit()) {
+    write_lit(2, "sweat test --race: event buffer full, check fewer tests with --filter\n")
+    return false
+  }
+  let size = to_usize(count) * 32usize
+  if size + 32usize > a.cap - a.pos { return exhausted() }
+  let data = arena_alloc(inout a, size + 32usize)
+  if !read_exact(fd, ptr_add(data, 32usize), size) { return invalid() }
+  let end = to_usize(count) + 1usize
+  var start = 1usize
+  var n = 0usize
+  var ok = true
+  while start < end {
+    if n >= tests || load_u32(data, start * 32usize + 8usize) != RACE_TEST { return invalid() }
+    var next = start + 1usize
+    while next < end && load_u32(data, next * 32usize + 8usize) != RACE_TEST { next += 1usize }
+    let saved = a.pos
+    if check_test(inout a, ast, data, start, next, ptr_add(failures, n * RACE_RESULT_BYTES)) {
+      store_u32(failures, n * RACE_RESULT_BYTES, 0u32)
+    } else {
+      ok = false
+    }
+    a.pos = saved
+    n += 1usize
+    start = next
+  }
+  if n != tests { return invalid() }
+  ok
+}

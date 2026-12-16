@@ -1,0 +1,1505 @@
+module sweatc.backtrace
+
+use std.rt (
+  load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
+  ptr_from_int, int_from_ptr, to_u8, to_u32, to_u64, to_usize
+)
+use sweatc.mem (
+  Str, Arena, ByteBuf, str_lit, memcpy_raw,
+  arena_alloc, arena_calloc, bbuf_new, bbuf_push, bbuf_append, bbuf_u16_le, bbuf_u32_le
+)
+use sweatc.ast (Ast, ast_file_name)
+use sweatc.x64 (
+  X64Asm, x64_new_label, x64_bind_label, x64_add_rodata,
+  RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15,
+  CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A, CC_LE,
+  x64_ret, x64_syscall, x64_push, x64_pop, x64_rep_movsb, x64_pause, x64_xchg32_mr,
+  x64_mov_rr, x64_xor32_rr, x64_mov_ri32, x64_mov_ri64,
+  x64_mov_rm64, x64_mov_mr64, x64_mov_rm32, x64_mov_mr32, x64_mov_mr16, x64_mov_mr8, x64_movzx_rm8, x64_movzx_rm16,
+  x64_lea_rm, x64_lea_rodata, x64_lea_label, x64_lea_bss, x64_mov_bss_rm64,
+  x64_add_rr, x64_sub_rr, x64_or_rr, x64_cmp_rr, x64_test_rr, x64_div_r,
+  x64_shl_r_cl,
+  x64_add_ri, x64_and_ri, x64_sub_ri, x64_cmp_ri, x64_shl_ri, x64_shr_ri,
+  x64_jmp, x64_jcc, x64_call
+)
+use sweatc.elf (ElfSymList, elf_symlist_push)
+use sweatc.rt_emit (BSS_PANIC_LOCK, BSS_MT_ACTIVE)
+
+/* Panic reason codes */
+pub const PANIC_GENERIC: U32 = 0u32
+pub const PANIC_ASSERT: U32 = 1u32
+pub const PANIC_OVERFLOW: U32 = 2u32
+pub const PANIC_DIV_ZERO: U32 = 3u32
+pub const PANIC_OOB: U32 = 4u32
+pub const PANIC_SHIFT: U32 = 5u32
+pub const PANIC_MATCH: U32 = 6u32
+pub const PANIC_OOM: U32 = 7u32
+
+/* Internal builder strides */
+/* Line entry (16B): pc:u32@0, file_idx:u32@4, fn_idx:u32@8, line:u32@12, parent:u32@16 -> 20B -> pad to 24B */
+const BTLINE_STRIDE: USize = 24usize
+/* Inline site entry (16B): file_idx:u32@0, fn_idx:u32@4, line:u32@8, parent:u32@12 */
+const BTINL_STRIDE: USize = 16usize
+/* Func name entry (16B): name_ptr:u64@0, name_len:u64@8 */
+const BTFUNC_STRIDE: USize = 16usize
+/* Pending per-fn cold trap stub (32B): lbl:u64@0, reason:u32@8, file_idx:u32@12, fn_idx:u32@16, line:u32@20, parent:u32@24 */
+const BTSTUB_STRIDE: USize = 32usize
+
+const FN_SENTINEL: U32 = 0xffffu32
+
+pub struct BtBuilder {
+  pub anchor_lbl: USize
+  pub msg_lbl: USize
+  pub capture_lbl: USize
+  pub crash_handler_lbl: USize
+  pub crash_restorer_lbl: USize
+  pub reason_lbls: [USize; 8]
+  pub used_reasons: U32
+  pub need_bt: Bool
+  pub need_capture: Bool
+  pub need_crash_handler: Bool
+
+  pub text_user_end: USize
+
+  pub lines_ptr: RawPtr
+  pub lines_len: USize
+  pub lines_cap: USize
+
+  pub inlines_ptr: RawPtr
+  pub inlines_len: USize
+  pub inlines_cap: USize
+
+  pub funcs_ptr: RawPtr
+  pub funcs_len: USize
+  pub funcs_cap: USize
+  pub fn_map_ptr: RawPtr
+  pub fn_map_cap: USize
+
+  pub stubs_ptr: RawPtr
+  pub stubs_len: USize
+  pub stubs_cap: USize
+}
+
+pub fn bt_new(inout a: Arena, inout x: X64Asm, sym_count: U32) unsafe -> BtBuilder {
+  let anchor = x64_new_label(inout a, inout x)
+  let msg = x64_new_label(inout a, inout x)
+  let cap = x64_new_label(inout a, inout x)
+  let ch = x64_new_label(inout a, inout x)
+  let cr = x64_new_label(inout a, inout x)
+  let r0 = x64_new_label(inout a, inout x)
+  let r1 = x64_new_label(inout a, inout x)
+  let r2 = x64_new_label(inout a, inout x)
+  let r3 = x64_new_label(inout a, inout x)
+  let r4 = x64_new_label(inout a, inout x)
+  let r5 = x64_new_label(inout a, inout x)
+  let r6 = x64_new_label(inout a, inout x)
+  let r7 = x64_new_label(inout a, inout x)
+  let map_cap = to_usize(sym_count) + 16usize
+  BtBuilder(
+    anchor_lbl: anchor,
+    msg_lbl: msg,
+    capture_lbl: cap,
+    crash_handler_lbl: ch,
+    crash_restorer_lbl: cr,
+    reason_lbls: [r0, r1, r2, r3, r4, r5, r6, r7],
+    used_reasons: 0u32,
+    need_bt: false,
+    need_capture: false,
+    need_crash_handler: false,
+    text_user_end: 0usize,
+    lines_ptr: arena_alloc(inout a, 256usize * BTLINE_STRIDE),
+    lines_len: 0usize,
+    lines_cap: 256usize,
+    inlines_ptr: arena_alloc(inout a, 32usize * BTINL_STRIDE),
+    inlines_len: 0usize,
+    inlines_cap: 32usize,
+    funcs_ptr: arena_alloc(inout a, 64usize * BTFUNC_STRIDE),
+    funcs_len: 0usize,
+    funcs_cap: 64usize,
+    fn_map_ptr: arena_calloc(inout a, map_cap * 4usize),
+    fn_map_cap: map_cap,
+    stubs_ptr: arena_alloc(inout a, 32usize * BTSTUB_STRIDE),
+    stubs_len: 0usize,
+    stubs_cap: 32usize
+  )
+}
+
+pub fn bt_bind_anchor(inout bt: BtBuilder, inout x: X64Asm) unsafe -> Unit {
+  x64_bind_label(inout x, bt.anchor_lbl)
+}
+
+pub fn bt_intern_fn(inout a: Arena, inout bt: BtBuilder, fn_sid: U32, name: Str) unsafe -> U32 {
+  let sid_u = to_usize(fn_sid)
+  if sid_u < bt.fn_map_cap {
+    let existing = load_u32(bt.fn_map_ptr, sid_u * 4usize)
+    if existing != 0u32 {
+      return existing - 1u32
+    }
+  }
+  if bt.funcs_len >= 65534usize {
+    return 0u32
+  }
+  if bt.funcs_len >= bt.funcs_cap {
+    let ncap = bt.funcs_cap * 2usize
+    let np = arena_alloc(inout a, ncap * BTFUNC_STRIDE)
+    memcpy_raw(np, bt.funcs_ptr, bt.funcs_len * BTFUNC_STRIDE)
+    bt.funcs_ptr = np
+    bt.funcs_cap = ncap
+  }
+  let idx = to_u32(bt.funcs_len)
+  let off = bt.funcs_len * BTFUNC_STRIDE
+  store_u64(bt.funcs_ptr, off + 0usize, to_u64(int_from_ptr(name.ptr)))
+  store_u64(bt.funcs_ptr, off + 8usize, to_u64(name.len))
+  bt.funcs_len += 1usize
+  if sid_u < bt.fn_map_cap {
+    store_u32(bt.fn_map_ptr, sid_u * 4usize, idx + 1u32)
+  }
+  idx
+}
+
+pub fn bt_add_inline_site(
+  inout a: Arena,
+  inout bt: BtBuilder,
+  file_id: U32,
+  fn_idx: U32,
+  line: U32,
+  parent: U32
+) unsafe -> U32 {
+  if bt.inlines_len >= bt.inlines_cap {
+    let ncap = bt.inlines_cap * 2usize
+    let np = arena_alloc(inout a, ncap * BTINL_STRIDE)
+    memcpy_raw(np, bt.inlines_ptr, bt.inlines_len * BTINL_STRIDE)
+    bt.inlines_ptr = np
+    bt.inlines_cap = ncap
+  }
+  let idx = to_u32(bt.inlines_len)
+  let off = bt.inlines_len * BTINL_STRIDE
+  store_u32(bt.inlines_ptr, off + 0usize, file_id)
+  store_u32(bt.inlines_ptr, off + 4usize, fn_idx)
+  store_u32(bt.inlines_ptr, off + 8usize, line)
+  store_u32(bt.inlines_ptr, off + 12usize, parent)
+  bt.inlines_len += 1usize
+  idx + 1u32
+}
+
+pub fn bt_add_line_call(
+  inout a: Arena,
+  inout bt: BtBuilder,
+  code_off: USize,
+  last_call_end: USize,
+  file_id: U32,
+  fn_idx: U32,
+  line: U32,
+  inline_parent: U32
+) unsafe -> Unit {
+  let pc = to_u32(code_off)
+  if bt.lines_len > 0usize {
+    let prev = (bt.lines_len - 1usize) * BTLINE_STRIDE
+    let p_pc = load_u32(bt.lines_ptr, prev + 0usize)
+    let p_fid = load_u32(bt.lines_ptr, prev + 4usize)
+    let p_fn = load_u32(bt.lines_ptr, prev + 8usize)
+    let p_ln = load_u32(bt.lines_ptr, prev + 12usize)
+    let p_par = load_u32(bt.lines_ptr, prev + 16usize)
+    if p_fid == file_id && p_fn == fn_idx && p_ln == line && p_par == inline_parent {
+      return
+    }
+    /* If no `call` instruction occurred in [p_pc, pc), no return address can ever hit p_pc: overwrite in place!
+       When crash signal handler is active, any faulting instruction (not just calls) can trigger a backtrace, so keep entries. */
+    if p_pc == pc || (!bt.need_crash_handler && p_fn != FN_SENTINEL && last_call_end <= to_usize(p_pc)) {
+      store_u32(bt.lines_ptr, prev + 0usize, pc)
+      store_u32(bt.lines_ptr, prev + 4usize, file_id)
+      store_u32(bt.lines_ptr, prev + 8usize, fn_idx)
+      store_u32(bt.lines_ptr, prev + 12usize, line)
+      store_u32(bt.lines_ptr, prev + 16usize, inline_parent)
+      return
+    }
+  }
+  if bt.lines_len >= bt.lines_cap {
+    let ncap = bt.lines_cap * 2usize
+    let np = arena_alloc(inout a, ncap * BTLINE_STRIDE)
+    memcpy_raw(np, bt.lines_ptr, bt.lines_len * BTLINE_STRIDE)
+    bt.lines_ptr = np
+    bt.lines_cap = ncap
+  }
+  let off = bt.lines_len * BTLINE_STRIDE
+  store_u32(bt.lines_ptr, off + 0usize, pc)
+  store_u32(bt.lines_ptr, off + 4usize, file_id)
+  store_u32(bt.lines_ptr, off + 8usize, fn_idx)
+  store_u32(bt.lines_ptr, off + 12usize, line)
+  store_u32(bt.lines_ptr, off + 16usize, inline_parent)
+  bt.lines_len += 1usize
+}
+
+pub fn bt_add_line(
+  inout a: Arena,
+  inout bt: BtBuilder,
+  code_off: USize,
+  file_id: U32,
+  fn_idx: U32,
+  line: U32,
+  inline_parent: U32
+) unsafe -> Unit {
+  bt_add_line_call(inout a, inout bt, code_off, code_off + 1usize, file_id, fn_idx, line, inline_parent)
+}
+
+pub fn bt_add_trap_stub(
+  inout a: Arena,
+  inout bt: BtBuilder,
+  inout x: X64Asm,
+  reason: U32,
+  file_id: U32,
+  fn_idx: U32,
+  line: U32,
+  inline_parent: U32
+) unsafe -> USize {
+  bt.need_bt = true
+  let r = if reason < 8u32 {
+    reason
+  } else {
+    PANIC_GENERIC
+  }
+  bt.used_reasons = bt.used_reasons | (1u32 << r)
+
+  var i: USize = 0usize
+  while i < bt.stubs_len {
+    let off = i * BTSTUB_STRIDE
+    if (load_u32(bt.stubs_ptr, off + 8usize) == r &&
+        load_u32(bt.stubs_ptr, off + 12usize) == file_id &&
+        load_u32(bt.stubs_ptr, off + 16usize) == fn_idx &&
+        load_u32(bt.stubs_ptr, off + 20usize) == line &&
+        load_u32(bt.stubs_ptr, off + 24usize) == inline_parent) {
+      return to_usize(load_u64(bt.stubs_ptr, off + 0usize))
+    }
+    i += 1usize
+  }
+  if bt.stubs_len >= bt.stubs_cap {
+    let ncap = bt.stubs_cap * 2usize
+    let np = arena_alloc(inout a, ncap * BTSTUB_STRIDE)
+    memcpy_raw(np, bt.stubs_ptr, bt.stubs_len * BTSTUB_STRIDE)
+    bt.stubs_ptr = np
+    bt.stubs_cap = ncap
+  }
+  let lbl = x64_new_label(inout a, inout x)
+  let off = bt.stubs_len * BTSTUB_STRIDE
+  store_u64(bt.stubs_ptr, off + 0usize, to_u64(lbl))
+  store_u32(bt.stubs_ptr, off + 8usize, r)
+  store_u32(bt.stubs_ptr, off + 12usize, file_id)
+  store_u32(bt.stubs_ptr, off + 16usize, fn_idx)
+  store_u32(bt.stubs_ptr, off + 20usize, line)
+  store_u32(bt.stubs_ptr, off + 24usize, inline_parent)
+  bt.stubs_len += 1usize
+  lbl
+}
+
+pub fn bt_flush_fn_stubs(inout a: Arena, inout bt: BtBuilder, inout x: X64Asm) unsafe -> Unit {
+  var i: USize = 0usize
+  while i < bt.stubs_len {
+    let off = i * BTSTUB_STRIDE
+    let lbl = to_usize(load_u64(bt.stubs_ptr, off + 0usize))
+    let r = load_u32(bt.stubs_ptr, off + 8usize)
+    let fid = load_u32(bt.stubs_ptr, off + 12usize)
+    let fni = load_u32(bt.stubs_ptr, off + 16usize)
+    let ln = load_u32(bt.stubs_ptr, off + 20usize)
+    let par = load_u32(bt.stubs_ptr, off + 24usize)
+    bt_add_line_call(inout a, inout bt, x.code.len, x.last_call_end, fid, fni, ln, par)
+    x64_bind_label(inout x, lbl)
+    x64_call(inout a, inout x, bt.reason_lbls[to_usize(r)])
+    i += 1usize
+  }
+  bt.stubs_len = 0usize
+}
+
+pub fn bt_mark_user_end(inout a: Arena, inout bt: BtBuilder, code_off: USize) unsafe -> Unit {
+  bt.text_user_end = code_off
+  bt_add_line(inout a, inout bt, code_off, 0u32, FN_SENTINEL, 0u32, 0u32)
+}
+
+pub fn bt_mark_user_end_call(inout a: Arena, inout bt: BtBuilder, code_off: USize, last_call_end: USize) unsafe -> Unit {
+  bt.text_user_end = code_off
+  bt_add_line_call(inout a, inout bt, code_off, last_call_end, 0u32, FN_SENTINEL, 0u32, 0u32)
+}
+
+fn bt_reason_str(r: U32) -> Str {
+  if r == PANIC_ASSERT {
+    str_lit("assertion failed")
+  } else if r == PANIC_OVERFLOW {
+    str_lit("integer overflow")
+  } else if r == PANIC_DIV_ZERO {
+    str_lit("division by zero")
+  } else if r == PANIC_OOB {
+    str_lit("index out of bounds")
+  } else if r == PANIC_SHIFT {
+    str_lit("shift out of range")
+  } else if r == PANIC_MATCH {
+    str_lit("non-exhaustive match")
+  } else if r == PANIC_OOM {
+    str_lit("out of memory")
+  } else {
+    str_lit("runtime panic")
+  }
+}
+
+fn bt_uleb_push(inout a: Arena, inout b: ByteBuf, v0: U32) unsafe -> Unit {
+  var v = v0
+  loop {
+    let byte = to_u8(v & 0x7fu32)
+    v = v >> 7u32
+    if v != 0u32 {
+      bbuf_push(inout a, inout b, byte | 0x80u8)
+    } else {
+      bbuf_push(inout a, inout b, byte)
+      break
+    }
+  }
+}
+
+/* Serialize compact delta-ULEB128 .sweat_line table (only referenced files/funcs/inlines!) into .rodata.
+   Header (32B):
+     +0  magic = "SWLN" (0x4e4c5753)
+     +4  text_user_end (u32)
+     +8  lines_stream_len (u32, byte length of delta-ULEB128 stream)
+     +12 lines_off (u32 = 32)
+     +16 inlines_off (u32, 4B aligned)
+     +20 files_off (u32)
+     +24 funcs_off (u32)
+     +28 strs_off (u32)
+*/
+fn bt_serialize_table(inout a: Arena, ref ast: Ast, ref bt: BtBuilder, inout x: X64Asm) unsafe -> USize {
+  /* 1. Mark transitively referenced inlines, files, and funcs */
+  let raw_file_cnt = to_usize(ast.file_count)
+  let raw_func_cnt = bt.funcs_len
+  let raw_inl_cnt = bt.inlines_len
+  let file_used = arena_calloc(inout a, raw_file_cnt + 2usize)
+  let func_used = arena_calloc(inout a, raw_func_cnt + 2usize)
+  let inl_used = arena_calloc(inout a, raw_inl_cnt + 2usize)
+
+  var li: USize = 0usize
+  while li < bt.lines_len {
+    let off = li * BTLINE_STRIDE
+    let fid = load_u32(bt.lines_ptr, off + 4usize)
+    let fni = load_u32(bt.lines_ptr, off + 8usize)
+    let par = load_u32(bt.lines_ptr, off + 16usize)
+    if fni != FN_SENTINEL {
+      if to_usize(fid) < raw_file_cnt {
+        store_u8(file_used, to_usize(fid), 1u8)
+      }
+      if to_usize(fni) < raw_func_cnt {
+        store_u8(func_used, to_usize(fni), 1u8)
+      }
+      var cur_p = par
+      var guard: U32 = 0u32
+      while cur_p > 0u32 && to_usize(cur_p - 1u32) < raw_inl_cnt && guard < 32u32 {
+        let idx = to_usize(cur_p - 1u32)
+        if load_u8(inl_used, idx) != 0u8 {
+          break
+        }
+        store_u8(inl_used, idx, 1u8)
+        let ioff = idx * BTINL_STRIDE
+        let ifid = load_u32(bt.inlines_ptr, ioff + 0usize)
+        let ifni = load_u32(bt.inlines_ptr, ioff + 4usize)
+        if to_usize(ifid) < raw_file_cnt {
+          store_u8(file_used, to_usize(ifid), 1u8)
+        }
+        if to_usize(ifni) < raw_func_cnt {
+          store_u8(func_used, to_usize(ifni), 1u8)
+        }
+        cur_p = load_u32(bt.inlines_ptr, ioff + 12usize)
+        guard += 1u32
+      }
+    }
+    li += 1usize
+  }
+
+  /* 2. Build compact remapping tables */
+  let file_remap = arena_calloc(inout a, (raw_file_cnt + 2usize) * 4usize)
+  var compact_files: USize = 0usize
+  var fi_u: USize = 0usize
+  while fi_u < raw_file_cnt {
+    if load_u8(file_used, fi_u) != 0u8 {
+      store_u32(file_remap, fi_u * 4usize, to_u32(compact_files))
+      compact_files += 1usize
+    }
+    fi_u += 1usize
+  }
+  let func_remap = arena_calloc(inout a, (raw_func_cnt + 2usize) * 4usize)
+  var compact_funcs: USize = 0usize
+  var ni_u: USize = 0usize
+  while ni_u < raw_func_cnt {
+    if load_u8(func_used, ni_u) != 0u8 {
+      store_u32(func_remap, ni_u * 4usize, to_u32(compact_funcs))
+      compact_funcs += 1usize
+    }
+    ni_u += 1usize
+  }
+  let inl_remap = arena_calloc(inout a, (raw_inl_cnt + 2usize) * 4usize)
+  var compact_inls: USize = 0usize
+  var ii_u: USize = 0usize
+  while ii_u < raw_inl_cnt {
+    if load_u8(inl_used, ii_u) != 0u8 {
+      store_u32(inl_remap, ii_u * 4usize, to_u32(compact_inls) + 1u32)
+      compact_inls += 1usize
+    }
+    ii_u += 1usize
+  }
+
+  /* 3. Build string pool + files[] / funcs[] descriptors for referenced entries only */
+  var strs = bbuf_new(inout a, 256usize)
+  var file_cnt = compact_files
+  if file_cnt == 0usize {
+    file_cnt = 1usize
+  }
+  var func_cnt = compact_funcs
+  if func_cnt == 0usize {
+    func_cnt = 1usize
+  }
+  let fdesc = arena_alloc(inout a, file_cnt * 8usize)
+  if compact_files == 0usize {
+    let u = str_lit("<unknown>")
+    let soff = to_u32(strs.len)
+    bbuf_append(inout a, inout strs, u.ptr, u.len)
+    store_u32(fdesc, 0usize, soff)
+    store_u32(fdesc, 4usize, to_u32(u.len))
+  } else {
+    var out_fi: USize = 0usize
+    fi_u = 0usize
+    while fi_u < raw_file_cnt {
+      if load_u8(file_used, fi_u) != 0u8 {
+        let fnm = ast_file_name(ast, to_u32(fi_u))
+        let soff = to_u32(strs.len)
+        bbuf_append(inout a, inout strs, fnm.ptr, fnm.len)
+        let doff = out_fi * 8usize
+        store_u32(fdesc, doff + 0usize, soff)
+        store_u32(fdesc, doff + 4usize, to_u32(fnm.len))
+        out_fi += 1usize
+      }
+      fi_u += 1usize
+    }
+  }
+  let fndesc = arena_alloc(inout a, func_cnt * 8usize)
+  if compact_funcs == 0usize {
+    let u = str_lit("<unknown>")
+    let soff = to_u32(strs.len)
+    bbuf_append(inout a, inout strs, u.ptr, u.len)
+    store_u32(fndesc, 0usize, soff)
+    store_u32(fndesc, 4usize, to_u32(u.len))
+  } else {
+    var out_ni: USize = 0usize
+    ni_u = 0usize
+    while ni_u < raw_func_cnt {
+      if load_u8(func_used, ni_u) != 0u8 {
+        let foff = ni_u * BTFUNC_STRIDE
+        let nptr = ptr_from_int(to_usize(load_u64(bt.funcs_ptr, foff + 0usize)))
+        let nlen = to_usize(load_u64(bt.funcs_ptr, foff + 8usize))
+        let soff = to_u32(strs.len)
+        bbuf_append(inout a, inout strs, nptr, nlen)
+        let doff = out_ni * 8usize
+        store_u32(fndesc, doff + 0usize, soff)
+        store_u32(fndesc, doff + 4usize, to_u32(nlen))
+        out_ni += 1usize
+      }
+      ni_u += 1usize
+    }
+  }
+
+  /* 4. Encode lines[] as compact delta-ULEB128 stream */
+  var lstream = bbuf_new(inout a, bt.lines_len * 4usize + 16usize)
+  var enc_pc: U32 = 0u32
+  var enc_fid: U32 = 0u32
+  var enc_fni: U32 = 0u32
+  var enc_ln: U32 = 0u32
+  li = 0usize
+  while li < bt.lines_len {
+    let off = li * BTLINE_STRIDE
+    let pc = load_u32(bt.lines_ptr, off + 0usize)
+    let raw_fid = load_u32(bt.lines_ptr, off + 4usize)
+    let raw_fni = load_u32(bt.lines_ptr, off + 8usize)
+    let ln = load_u32(bt.lines_ptr, off + 12usize)
+    let raw_par = load_u32(bt.lines_ptr, off + 16usize)
+    var fid: U32 = 0u32
+    if to_usize(raw_fid) < raw_file_cnt && load_u8(file_used, to_usize(raw_fid)) != 0u8 {
+      fid = load_u32(file_remap, to_usize(raw_fid) * 4usize)
+    }
+    var fni: U32 = 0u32
+    if raw_fni == FN_SENTINEL {
+      fni = FN_SENTINEL
+    } else if to_usize(raw_fni) < raw_func_cnt && load_u8(func_used, to_usize(raw_fni)) != 0u8 {
+      fni = load_u32(func_remap, to_usize(raw_fni) * 4usize)
+    }
+    var par: U32 = 0u32
+    if raw_par > 0u32 && to_usize(raw_par - 1u32) < raw_inl_cnt {
+      par = load_u32(inl_remap, to_usize(raw_par - 1u32) * 4usize)
+    }
+    var dpc: U32 = 0u32
+    if pc >= enc_pc {
+      dpc = pc - enc_pc
+    }
+    var tag: U8 = 0u8
+    if dpc < 15u32 {
+      tag = to_u8(dpc << 4u32)
+    } else {
+      tag = 0xf0u8
+    }
+    if fni != enc_fni {
+      tag = tag | 1u8
+    }
+    if fid != enc_fid {
+      tag = tag | 2u8
+    }
+    if ln != enc_ln {
+      tag = tag | 4u8
+    }
+    if par != 0u32 {
+      tag = tag | 8u8
+    }
+    bbuf_push(inout a, inout lstream, tag)
+    if dpc >= 15u32 {
+      bt_uleb_push(inout a, inout lstream, dpc)
+    }
+    if (tag & 1u8) != 0u8 {
+      bt_uleb_push(inout a, inout lstream, fni)
+      enc_fni = fni
+    }
+    if (tag & 2u8) != 0u8 {
+      bt_uleb_push(inout a, inout lstream, fid)
+      enc_fid = fid
+    }
+    if (tag & 4u8) != 0u8 {
+      bt_uleb_push(inout a, inout lstream, ln)
+      enc_ln = ln
+    }
+    if (tag & 8u8) != 0u8 {
+      bt_uleb_push(inout a, inout lstream, par)
+    }
+    enc_pc = pc
+    li += 1usize
+  }
+
+  let stream_len = lstream.len
+  let pad_len = (4usize - (stream_len & 3usize)) & 3usize
+  let lines_off: U32 = 32u32
+  let inlines_off: U32 = lines_off + to_u32(stream_len + pad_len)
+  let files_off: U32 = inlines_off + to_u32(compact_inls * 16usize)
+  let funcs_off: U32 = files_off + to_u32(file_cnt * 8usize)
+  let strs_off: U32 = funcs_off + to_u32(func_cnt * 8usize)
+  let total_sz = to_usize(strs_off) + strs.len
+
+  var tbl = bbuf_new(inout a, total_sz + 16usize)
+  /* Header (32 bytes) */
+  bbuf_u32_le(inout a, inout tbl, 0x4e4c5753u32) /* "SWLN" */
+  bbuf_u32_le(inout a, inout tbl, to_u32(bt.text_user_end))
+  bbuf_u32_le(inout a, inout tbl, to_u32(stream_len))
+  bbuf_u32_le(inout a, inout tbl, lines_off)
+  bbuf_u32_le(inout a, inout tbl, inlines_off)
+  bbuf_u32_le(inout a, inout tbl, files_off)
+  bbuf_u32_le(inout a, inout tbl, funcs_off)
+  bbuf_u32_le(inout a, inout tbl, strs_off)
+
+  bbuf_append(inout a, inout tbl, lstream.ptr, stream_len)
+  var pi_p: USize = 0usize
+  while pi_p < pad_len {
+    bbuf_push(inout a, inout tbl, 0u8)
+    pi_p += 1usize
+  }
+
+  /* Compact inlines[] (16B each: pad:u32@0, file_idx:u16@4, fn_idx:u16@6, line:u32@8, parent:u32@12) */
+  ii_u = 0usize
+  while ii_u < raw_inl_cnt {
+    if load_u8(inl_used, ii_u) != 0u8 {
+      let off = ii_u * BTINL_STRIDE
+      let raw_fid = load_u32(bt.inlines_ptr, off + 0usize)
+      let raw_fni = load_u32(bt.inlines_ptr, off + 4usize)
+      let ln = load_u32(bt.inlines_ptr, off + 8usize)
+      let raw_par = load_u32(bt.inlines_ptr, off + 12usize)
+      var fid: U32 = 0u32
+      if to_usize(raw_fid) < raw_file_cnt && load_u8(file_used, to_usize(raw_fid)) != 0u8 {
+        fid = load_u32(file_remap, to_usize(raw_fid) * 4usize)
+      }
+      var fni: U32 = 0u32
+      if to_usize(raw_fni) < raw_func_cnt && load_u8(func_used, to_usize(raw_fni)) != 0u8 {
+        fni = load_u32(func_remap, to_usize(raw_fni) * 4usize)
+      }
+      var par: U32 = 0u32
+      if raw_par > 0u32 && to_usize(raw_par - 1u32) < raw_inl_cnt {
+        par = load_u32(inl_remap, to_usize(raw_par - 1u32) * 4usize)
+      }
+      bbuf_u32_le(inout a, inout tbl, 0u32)
+      bbuf_u16_le(inout a, inout tbl, fid)
+      bbuf_u16_le(inout a, inout tbl, fni)
+      bbuf_u32_le(inout a, inout tbl, ln)
+      bbuf_u32_le(inout a, inout tbl, par)
+    }
+    ii_u += 1usize
+  }
+
+  /* files[] & funcs[] descriptors + strs pool */
+  bbuf_append(inout a, inout tbl, fdesc, file_cnt * 8usize)
+  bbuf_append(inout a, inout tbl, fndesc, func_cnt * 8usize)
+  bbuf_append(inout a, inout tbl, strs.ptr, strs.len)
+
+  x64_add_rodata(inout a, inout x, tbl.ptr, tbl.len)
+}
+
+pub fn bt_install_crash_handlers(inout a: Arena, inout x: X64Asm, inout bt: BtBuilder) unsafe -> Unit {
+  bt.need_bt = true
+  bt.need_crash_handler = true
+  /* struct kernel_sigaction (32B): +0 handler, +8 flags (SA_SIGINFO|SA_RESTORER|SA_RESETHAND|SA_NODEFER), +16 restorer, +24 mask */
+  x64_sub_ri(inout a, inout x, RSP, 32i32)
+  x64_lea_label(inout a, inout x, RAX, bt.crash_handler_lbl)
+  x64_mov_mr64(inout a, inout x, RSP, 0i32, RAX)
+  x64_mov_ri64(inout a, inout x, RAX, 0xc4000004u64)
+  x64_mov_mr64(inout a, inout x, RSP, 8i32, RAX)
+  x64_lea_label(inout a, inout x, RAX, bt.crash_restorer_lbl)
+  x64_mov_mr64(inout a, inout x, RSP, 16i32, RAX)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_mov_mr64(inout a, inout x, RSP, 24i32, RAX)
+  let sigs: [U32; 5] = [4u32, 6u32, 7u32, 8u32, 11u32] /* SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV */
+  var i: USize = 0usize
+  while i < 5usize {
+    x64_mov_ri32(inout a, inout x, RAX, 13u32) /* SYS_rt_sigaction */
+    x64_mov_ri32(inout a, inout x, RDI, sigs[i])
+    x64_mov_rr(inout a, inout x, RSI, RSP)
+    x64_xor32_rr(inout a, inout x, RDX, RDX)
+    x64_mov_ri32(inout a, inout x, R10, 8u32)
+    x64_syscall(inout a, inout x)
+    i += 1usize
+  }
+  x64_add_ri(inout a, inout x, RSP, 32i32)
+}
+
+/* Emit PIE-safe zero-libc panic backtrace runtime (ONLY called when bt.need_bt == true).
+   Binds panic_lbl (legacy jmp target), bt.msg_lbl, all used bt.reason_lbls[k],
+   and optionally bt.crash_handler_lbl and bt.capture_lbl. */
+pub fn bt_emit_runtime(
+  inout a: Arena,
+  ref ast: Ast,
+  ref bt: BtBuilder,
+  inout x: X64Asm,
+  inout syms: ElfSymList,
+  panic_lbl: USize,
+  bind_legacy_panic: Bool,
+  alloc_lbl: USize,
+  has_mt: Bool
+) unsafe -> Unit {
+  let tbl_ro = bt_serialize_table(inout a, ast, bt, inout x)
+
+  let s_panic_pfx = str_lit("panic: ")
+  let s_at = str_lit(" at ")
+  let s_in = str_lit(" in ")
+  let s_col = str_lit(":")
+  let s_nl = str_lit("\n")
+  let s_hash = str_lit("  #")
+  let s_sp = str_lit(" ")
+  let s_lp = str_lit(" (")
+  let s_rp_nl = str_lit(")\n")
+  let s_explicit = str_lit("explicit panic")
+  let s_runtime = str_lit("runtime panic")
+
+  let ro_panic_pfx = x64_add_rodata(inout a, inout x, s_panic_pfx.ptr, s_panic_pfx.len)
+  let ro_at = x64_add_rodata(inout a, inout x, s_at.ptr, s_at.len)
+  let ro_in = x64_add_rodata(inout a, inout x, s_in.ptr, s_in.len)
+  let ro_col = x64_add_rodata(inout a, inout x, s_col.ptr, s_col.len)
+  let ro_nl = x64_add_rodata(inout a, inout x, s_nl.ptr, s_nl.len)
+  let ro_hash = x64_add_rodata(inout a, inout x, s_hash.ptr, s_hash.len)
+  let ro_sp = x64_add_rodata(inout a, inout x, s_sp.ptr, s_sp.len)
+  let ro_lp = x64_add_rodata(inout a, inout x, s_lp.ptr, s_lp.len)
+  let ro_rp_nl = x64_add_rodata(inout a, inout x, s_rp_nl.ptr, s_rp_nl.len)
+  let ro_explicit = x64_add_rodata(inout a, inout x, s_explicit.ptr, s_explicit.len)
+  let ro_runtime = x64_add_rodata(inout a, inout x, s_runtime.ptr, s_runtime.len)
+
+  let common_lbl = x64_new_label(inout a, inout x)
+  let from_jmp_lbl = x64_new_label(inout a, inout x)
+  let write_lbl = x64_new_label(inout a, inout x)
+  let write_u64_lbl = x64_new_label(inout a, inout x)
+  let lookup_lbl = x64_new_label(inout a, inout x)
+  let write_file_lbl = x64_new_label(inout a, inout x)
+  let write_fn_lbl = x64_new_label(inout a, inout x)
+  let print_chain_lbl = x64_new_label(inout a, inout x)
+  let unwind_lbl = x64_new_label(inout a, inout x)
+
+  let rt_start = x.code.len
+
+  /* 1. Reason trampolines (call _SW_panic_reason -> sets RDI/RSI, tail-jumps to common_lbl) */
+  var rk: U32 = 0u32
+  while rk < 8u32 {
+    if (bt.used_reasons & (1u32 << rk)) != 0u32 {
+      let rs = bt_reason_str(rk)
+      let r_ro = x64_add_rodata(inout a, inout x, rs.ptr, rs.len)
+      x64_bind_label(inout x, bt.reason_lbls[to_usize(rk)])
+      x64_lea_rodata(inout a, inout x, RDI, r_ro)
+      x64_mov_ri32(inout a, inout x, RSI, to_u32(rs.len))
+      x64_jmp(inout a, inout x, common_lbl)
+    }
+    rk += 1u32
+  }
+
+  /* 2. _SW_panic_msg(rdi = ptr, rsi = len): strips trailing CR/LF and tail-jumps to common_lbl */
+  x64_bind_label(inout x, bt.msg_lbl)
+  let strip_loop = x64_new_label(inout a, inout x)
+  let strip_dec = x64_new_label(inout a, inout x)
+  let strip_done = x64_new_label(inout a, inout x)
+  let strip_nonempty = x64_new_label(inout a, inout x)
+  x64_bind_label(inout x, strip_loop)
+  x64_test_rr(inout a, inout x, RSI, RSI)
+  x64_jcc(inout a, inout x, CC_E, strip_done)
+  x64_mov_rr(inout a, inout x, RCX, RDI)
+  x64_add_rr(inout a, inout x, RCX, RSI)
+  x64_movzx_rm8(inout a, inout x, RAX, RCX, -1i32)
+  x64_cmp_ri(inout a, inout x, RAX, 10i32)
+  x64_jcc(inout a, inout x, CC_E, strip_dec)
+  x64_cmp_ri(inout a, inout x, RAX, 13i32)
+  x64_jcc(inout a, inout x, CC_NE, strip_done)
+  x64_bind_label(inout x, strip_dec)
+  x64_sub_ri(inout a, inout x, RSI, 1i32)
+  x64_jmp(inout a, inout x, strip_loop)
+  x64_bind_label(inout x, strip_done)
+  x64_test_rr(inout a, inout x, RSI, RSI)
+  x64_jcc(inout a, inout x, CC_NE, strip_nonempty)
+  x64_lea_rodata(inout a, inout x, RDI, ro_explicit)
+  x64_mov_ri32(inout a, inout x, RSI, to_u32(s_explicit.len))
+  x64_bind_label(inout x, strip_nonempty)
+  x64_jmp(inout a, inout x, common_lbl)
+
+  /* 3. Legacy _SW_panic jump target (for rt_emit / jcc panic_lbl sites) */
+  if bind_legacy_panic {
+    x64_bind_label(inout x, panic_lbl)
+    x64_lea_rodata(inout a, inout x, RDI, ro_runtime)
+    x64_mov_ri32(inout a, inout x, RSI, to_u32(s_runtime.len))
+    x64_jmp(inout a, inout x, from_jmp_lbl)
+  }
+
+  /* 4. Common panic handler entered via `call` (so [rsp] = trap return address, rbp = panicking frame) */
+  let print_entry0_lbl = x64_new_label(inout a, inout x)
+  x64_bind_label(inout x, common_lbl)
+  x64_mov_rm64(inout a, inout x, R14, RSP, 0i32) /* r14 = trap_ret_addr */
+  x64_mov_rr(inout a, inout x, R15, RBP)         /* r15 = cur_fp */
+  x64_and_ri(inout a, inout x, RSP, -16i32)
+  x64_sub_ri(inout a, inout x, RSP, 64i32)
+  x64_mov_mr64(inout a, inout x, RSP, 0i32, RDI) /* [rsp+0] = reason_ptr */
+  x64_mov_mr64(inout a, inout x, RSP, 8i32, RSI) /* [rsp+8] = reason_len */
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_mov_mr64(inout a, inout x, RSP, 56i32, RAX) /* [rsp+56] = crash_sig (0 = panic exit 101) */
+  if has_mt {
+    /* Serialize concurrent panics on stderr with dedicated BSS_PANIC_LOCK (never deadlocks allocator) */
+    let pl_nolock = x64_new_label(inout a, inout x)
+    let pl_spin = x64_new_label(inout a, inout x)
+    x64_mov_bss_rm64(inout a, inout x, RAX, BSS_MT_ACTIVE)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_E, pl_nolock)
+    x64_lea_bss(inout a, inout x, R11, BSS_PANIC_LOCK)
+    x64_bind_label(inout x, pl_spin)
+    x64_mov_ri32(inout a, inout x, RAX, 1u32)
+    x64_xchg32_mr(inout a, inout x, R11, 0i32, RAX)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_E, pl_nolock)
+    x64_pause(inout a, inout x)
+    x64_jmp(inout a, inout x, pl_spin)
+    x64_bind_label(inout x, pl_nolock)
+  }
+  x64_lea_label(inout a, inout x, R12, bt.anchor_lbl) /* r12 = runtime .text base (PIE ASLR-safe!) */
+  x64_lea_rodata(inout a, inout x, R13, tbl_ro)       /* r13 = runtime .sweat_line table base */
+
+  /* Print "panic: <reason>" */
+  x64_lea_rodata(inout a, inout x, RSI, ro_panic_pfx)
+  x64_mov_ri32(inout a, inout x, RDX, to_u32(s_panic_pfx.len))
+  x64_call(inout a, inout x, write_lbl)
+  x64_mov_rm64(inout a, inout x, RSI, RSP, 0i32)
+  x64_mov_rm64(inout a, inout x, RDX, RSP, 8i32)
+  x64_call(inout a, inout x, write_lbl)
+
+  /* Lookup trap site (r14 - 1) */
+  let no_entry0 = x64_new_label(inout a, inout x)
+  x64_test_rr(inout a, inout x, R14, R14)
+  x64_jcc(inout a, inout x, CC_E, no_entry0)
+  x64_mov_rr(inout a, inout x, RDI, R14)
+  x64_sub_ri(inout a, inout x, RDI, 1i32)
+  x64_lea_rm(inout a, inout x, RSI, RSP, 32i32)
+  x64_call(inout a, inout x, lookup_lbl)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, no_entry0)
+  x64_bind_label(inout x, print_entry0_lbl)
+  x64_mov_mr64(inout a, inout x, RSP, 16i32, RAX) /* save entry0 */
+
+  /* Print " at <file>:<line> in <fn>\n" */
+  x64_lea_rodata(inout a, inout x, RSI, ro_at)
+  x64_mov_ri32(inout a, inout x, RDX, to_u32(s_at.len))
+  x64_call(inout a, inout x, write_lbl)
+  x64_mov_rm64(inout a, inout x, RBX, RSP, 16i32)
+  x64_movzx_rm16(inout a, inout x, RDI, RBX, 4i32)
+  x64_call(inout a, inout x, write_file_lbl)
+  x64_lea_rodata(inout a, inout x, RSI, ro_col)
+  x64_mov_ri32(inout a, inout x, RDX, 1u32)
+  x64_call(inout a, inout x, write_lbl)
+  x64_mov_rm64(inout a, inout x, RBX, RSP, 16i32)
+  x64_mov_rm32(inout a, inout x, RDI, RBX, 8i32)
+  x64_call(inout a, inout x, write_u64_lbl)
+  x64_lea_rodata(inout a, inout x, RSI, ro_in)
+  x64_mov_ri32(inout a, inout x, RDX, to_u32(s_in.len))
+  x64_call(inout a, inout x, write_lbl)
+  x64_mov_rm64(inout a, inout x, RBX, RSP, 16i32)
+  x64_movzx_rm16(inout a, inout x, RDI, RBX, 6i32)
+  x64_call(inout a, inout x, write_fn_lbl)
+  x64_lea_rodata(inout a, inout x, RSI, ro_nl)
+  x64_mov_ri32(inout a, inout x, RDX, 1u32)
+  x64_call(inout a, inout x, write_lbl)
+
+  /* Print frame #0 (and any inlined parent frames) */
+  x64_xor32_rr(inout a, inout x, R14, R14) /* r14 = frame_idx = 0 */
+  x64_mov_rm64(inout a, inout x, RDI, RSP, 16i32)
+  x64_call(inout a, inout x, print_chain_lbl)
+  x64_jmp(inout a, inout x, unwind_lbl)
+
+  x64_bind_label(inout x, no_entry0)
+  x64_lea_rodata(inout a, inout x, RSI, ro_nl)
+  x64_mov_ri32(inout a, inout x, RDX, 1u32)
+  x64_call(inout a, inout x, write_lbl)
+  x64_xor32_rr(inout a, inout x, R14, R14)
+  x64_jmp(inout a, inout x, unwind_lbl)
+
+  /* 4b. Jump-entered panic handler (peek [rsp] for caller return addr when runtime helper jumped without frame) */
+  x64_bind_label(inout x, from_jmp_lbl)
+  x64_mov_rm64(inout a, inout x, R14, RSP, 0i32) /* candidate caller ret addr from runtime helper */
+  x64_mov_rr(inout a, inout x, R15, RBP)
+  x64_and_ri(inout a, inout x, RSP, -16i32)
+  x64_sub_ri(inout a, inout x, RSP, 64i32)
+  x64_mov_mr64(inout a, inout x, RSP, 0i32, RDI)
+  x64_mov_mr64(inout a, inout x, RSP, 8i32, RSI)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_mov_mr64(inout a, inout x, RSP, 56i32, RAX)
+  if has_mt {
+    let jpl_nolock = x64_new_label(inout a, inout x)
+    let jpl_spin = x64_new_label(inout a, inout x)
+    x64_mov_bss_rm64(inout a, inout x, RAX, BSS_MT_ACTIVE)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_E, jpl_nolock)
+    x64_lea_bss(inout a, inout x, R11, BSS_PANIC_LOCK)
+    x64_bind_label(inout x, jpl_spin)
+    x64_mov_ri32(inout a, inout x, RAX, 1u32)
+    x64_xchg32_mr(inout a, inout x, R11, 0i32, RAX)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_E, jpl_nolock)
+    x64_pause(inout a, inout x)
+    x64_jmp(inout a, inout x, jpl_spin)
+    x64_bind_label(inout x, jpl_nolock)
+  }
+  x64_lea_label(inout a, inout x, R12, bt.anchor_lbl)
+  x64_lea_rodata(inout a, inout x, R13, tbl_ro)
+  x64_lea_rodata(inout a, inout x, RSI, ro_panic_pfx)
+  x64_mov_ri32(inout a, inout x, RDX, to_u32(s_panic_pfx.len))
+  x64_call(inout a, inout x, write_lbl)
+  x64_mov_rm64(inout a, inout x, RSI, RSP, 0i32)
+  x64_mov_rm64(inout a, inout x, RDX, RSP, 8i32)
+  x64_call(inout a, inout x, write_lbl)
+  /* Check if [rsp] before alignment was a valid user call-site return address (fixes frame #0!) */
+  x64_test_rr(inout a, inout x, R14, R14)
+  x64_jcc(inout a, inout x, CC_E, no_entry0)
+  x64_mov_rr(inout a, inout x, RDI, R14)
+  x64_sub_ri(inout a, inout x, RDI, 1i32)
+  x64_lea_rm(inout a, inout x, RSI, RSP, 32i32)
+  x64_call(inout a, inout x, lookup_lbl)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_NE, print_entry0_lbl)
+  x64_jmp(inout a, inout x, no_entry0)
+
+  /* 4c. On-demand fatal signal crash handler (SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT) */
+  if bt.need_crash_handler {
+    let s_crash_pfx = str_lit("crash: signal ")
+    let ro_crash_pfx = x64_add_rodata(inout a, inout x, s_crash_pfx.ptr, s_crash_pfx.len)
+    let s_segv = str_lit("SIGSEGV")
+    let ro_segv = x64_add_rodata(inout a, inout x, s_segv.ptr, s_segv.len)
+    let s_fpe = str_lit("SIGFPE")
+    let ro_fpe = x64_add_rodata(inout a, inout x, s_fpe.ptr, s_fpe.len)
+    let s_ill = str_lit("SIGILL")
+    let ro_ill = x64_add_rodata(inout a, inout x, s_ill.ptr, s_ill.len)
+    let s_bus = str_lit("SIGBUS")
+    let ro_bus = x64_add_rodata(inout a, inout x, s_bus.ptr, s_bus.len)
+    let s_abrt = str_lit("SIGABRT")
+    let ro_abrt = x64_add_rodata(inout a, inout x, s_abrt.ptr, s_abrt.len)
+    x64_bind_label(inout x, bt.crash_restorer_lbl)
+    x64_mov_ri32(inout a, inout x, RAX, 15u32) /* SYS_rt_sigreturn */
+    x64_syscall(inout a, inout x)
+
+    x64_bind_label(inout x, bt.crash_handler_lbl)
+    /* rdi = sig, rsi = siginfo*, rdx = ucontext* (gregs[REG_RBP]@120, gregs[REG_RIP]@168) */
+    x64_mov_rr(inout a, inout x, RBX, RDI)
+    x64_mov_rm64(inout a, inout x, R14, RDX, 168i32) /* faulting RIP */
+    x64_mov_rm64(inout a, inout x, R15, RDX, 120i32) /* faulting RBP */
+    x64_and_ri(inout a, inout x, RSP, -16i32)
+    x64_sub_ri(inout a, inout x, RSP, 64i32)
+    x64_mov_mr64(inout a, inout x, RSP, 56i32, RBX)  /* save crash_sig for re-raise */
+    x64_lea_label(inout a, inout x, R12, bt.anchor_lbl)
+    x64_lea_rodata(inout a, inout x, R13, tbl_ro)
+    x64_lea_rodata(inout a, inout x, RSI, ro_crash_pfx)
+    x64_mov_ri32(inout a, inout x, RDX, to_u32(s_crash_pfx.len))
+    x64_call(inout a, inout x, write_lbl)
+    let sig_l11 = x64_new_label(inout a, inout x)
+    let sig_l8 = x64_new_label(inout a, inout x)
+    let sig_l7 = x64_new_label(inout a, inout x)
+    let sig_l6 = x64_new_label(inout a, inout x)
+    let sig_l4 = x64_new_label(inout a, inout x)
+    let sig_printed = x64_new_label(inout a, inout x)
+    x64_cmp_ri(inout a, inout x, RBX, 11i32)
+    x64_jcc(inout a, inout x, CC_E, sig_l11)
+    x64_cmp_ri(inout a, inout x, RBX, 8i32)
+    x64_jcc(inout a, inout x, CC_E, sig_l8)
+    x64_cmp_ri(inout a, inout x, RBX, 7i32)
+    x64_jcc(inout a, inout x, CC_E, sig_l7)
+    x64_cmp_ri(inout a, inout x, RBX, 6i32)
+    x64_jcc(inout a, inout x, CC_E, sig_l6)
+    x64_cmp_ri(inout a, inout x, RBX, 4i32)
+    x64_jcc(inout a, inout x, CC_E, sig_l4)
+    x64_mov_rr(inout a, inout x, RDI, RBX)
+    x64_call(inout a, inout x, write_u64_lbl)
+    x64_jmp(inout a, inout x, sig_printed)
+    x64_bind_label(inout x, sig_l11)
+    x64_lea_rodata(inout a, inout x, RSI, ro_segv)
+    x64_mov_ri32(inout a, inout x, RDX, to_u32(s_segv.len))
+    x64_call(inout a, inout x, write_lbl)
+    x64_jmp(inout a, inout x, sig_printed)
+    x64_bind_label(inout x, sig_l8)
+    x64_lea_rodata(inout a, inout x, RSI, ro_fpe)
+    x64_mov_ri32(inout a, inout x, RDX, to_u32(s_fpe.len))
+    x64_call(inout a, inout x, write_lbl)
+    x64_jmp(inout a, inout x, sig_printed)
+    x64_bind_label(inout x, sig_l7)
+    x64_lea_rodata(inout a, inout x, RSI, ro_bus)
+    x64_mov_ri32(inout a, inout x, RDX, to_u32(s_bus.len))
+    x64_call(inout a, inout x, write_lbl)
+    x64_jmp(inout a, inout x, sig_printed)
+    x64_bind_label(inout x, sig_l6)
+    x64_lea_rodata(inout a, inout x, RSI, ro_abrt)
+    x64_mov_ri32(inout a, inout x, RDX, to_u32(s_abrt.len))
+    x64_call(inout a, inout x, write_lbl)
+    x64_jmp(inout a, inout x, sig_printed)
+    x64_bind_label(inout x, sig_l4)
+    x64_lea_rodata(inout a, inout x, RSI, ro_ill)
+    x64_mov_ri32(inout a, inout x, RDX, to_u32(s_ill.len))
+    x64_call(inout a, inout x, write_lbl)
+    x64_bind_label(inout x, sig_printed)
+    /* Lookup faulting RIP directly (fallback RIP - 1) */
+    x64_test_rr(inout a, inout x, R14, R14)
+    x64_jcc(inout a, inout x, CC_E, no_entry0)
+    x64_mov_rr(inout a, inout x, RDI, R14)
+    x64_lea_rm(inout a, inout x, RSI, RSP, 32i32)
+    x64_call(inout a, inout x, lookup_lbl)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_NE, print_entry0_lbl)
+    x64_mov_rr(inout a, inout x, RDI, R14)
+    x64_sub_ri(inout a, inout x, RDI, 1i32)
+    x64_lea_rm(inout a, inout x, RSI, RSP, 32i32)
+    x64_call(inout a, inout x, lookup_lbl)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_NE, print_entry0_lbl)
+    x64_jmp(inout a, inout x, no_entry0)
+  }
+
+  /* 5. Frame-pointer (RBP) call stack unwinder */
+  let unwind_done = x64_new_label(inout a, inout x)
+  x64_bind_label(inout x, unwind_lbl)
+  x64_cmp_ri(inout a, inout x, R14, 64i32)
+  x64_jcc(inout a, inout x, CC_AE, unwind_done)
+  x64_test_rr(inout a, inout x, R15, R15)
+  x64_jcc(inout a, inout x, CC_E, unwind_done)
+  x64_mov_rr(inout a, inout x, RAX, R15)
+  x64_and_ri(inout a, inout x, RAX, 7i32)
+  x64_jcc(inout a, inout x, CC_NE, unwind_done)
+  /* Load caller return address at [r15 + 8] */
+  x64_mov_rm64(inout a, inout x, RDI, R15, 8i32)
+  x64_test_rr(inout a, inout x, RDI, RDI)
+  x64_jcc(inout a, inout x, CC_E, unwind_done)
+  x64_sub_ri(inout a, inout x, RDI, 1i32)
+  x64_lea_rm(inout a, inout x, RSI, RSP, 32i32)
+  x64_call(inout a, inout x, lookup_lbl)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, unwind_done)
+  x64_mov_rr(inout a, inout x, RDI, RAX)
+  x64_call(inout a, inout x, print_chain_lbl)
+  /* Advance to caller frame pointer: next_fp = [r15 + 0] */
+  x64_mov_rm64(inout a, inout x, RAX, R15, 0i32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, unwind_done)
+  x64_cmp_rr(inout a, inout x, RAX, R15)
+  x64_jcc(inout a, inout x, CC_BE, unwind_done)
+  x64_mov_rr(inout a, inout x, R15, RAX)
+  x64_jmp(inout a, inout x, unwind_lbl)
+
+  x64_bind_label(inout x, unwind_done)
+  let exit_panic_lbl = x64_new_label(inout a, inout x)
+  x64_mov_rm64(inout a, inout x, RBX, RSP, 56i32) /* crash_sig */
+  x64_test_rr(inout a, inout x, RBX, RBX)
+  x64_jcc(inout a, inout x, CC_E, exit_panic_lbl)
+  /* Re-raise fatal signal (SA_RESETHAND already reset disposition to SIG_DFL) */
+  x64_mov_ri32(inout a, inout x, RAX, 39u32) /* SYS_getpid */
+  x64_syscall(inout a, inout x)
+  x64_mov_rr(inout a, inout x, RDI, RAX)
+  x64_mov_rr(inout a, inout x, RSI, RBX)
+  x64_mov_ri32(inout a, inout x, RAX, 62u32) /* SYS_kill */
+  x64_syscall(inout a, inout x)
+  x64_mov_rr(inout a, inout x, RDI, RBX)
+  x64_add_ri(inout a, inout x, RDI, 128i32)
+  x64_mov_ri32(inout a, inout x, RAX, 231u32)
+  x64_syscall(inout a, inout x)
+  x64_bind_label(inout x, exit_panic_lbl)
+  x64_mov_ri32(inout a, inout x, RAX, 231u32) /* SYS_EXIT_GROUP */
+  x64_mov_ri32(inout a, inout x, RDI, 101u32) /* Sweat panic exit status */
+  x64_syscall(inout a, inout x)
+
+  /* 6. Helper: _bt_print_entry_chain(rdi = entry_ptr), updates R14 = frame_idx */
+  x64_bind_label(inout x, print_chain_lbl)
+  let ch_loop = x64_new_label(inout a, inout x)
+  let ch_done = x64_new_label(inout a, inout x)
+  x64_mov_rr(inout a, inout x, RBX, RDI)
+  x64_bind_label(inout x, ch_loop)
+  x64_cmp_ri(inout a, inout x, R14, 64i32)
+  x64_jcc(inout a, inout x, CC_AE, ch_done)
+  x64_lea_rodata(inout a, inout x, RSI, ro_hash)
+  x64_mov_ri32(inout a, inout x, RDX, to_u32(s_hash.len))
+  x64_call(inout a, inout x, write_lbl)
+  x64_mov_rr(inout a, inout x, RDI, R14)
+  x64_call(inout a, inout x, write_u64_lbl)
+  x64_add_ri(inout a, inout x, R14, 1i32)
+  x64_lea_rodata(inout a, inout x, RSI, ro_sp)
+  x64_mov_ri32(inout a, inout x, RDX, 1u32)
+  x64_call(inout a, inout x, write_lbl)
+  x64_movzx_rm16(inout a, inout x, RDI, RBX, 6i32)
+  x64_call(inout a, inout x, write_fn_lbl)
+  x64_lea_rodata(inout a, inout x, RSI, ro_lp)
+  x64_mov_ri32(inout a, inout x, RDX, to_u32(s_lp.len))
+  x64_call(inout a, inout x, write_lbl)
+  x64_movzx_rm16(inout a, inout x, RDI, RBX, 4i32)
+  x64_call(inout a, inout x, write_file_lbl)
+  x64_lea_rodata(inout a, inout x, RSI, ro_col)
+  x64_mov_ri32(inout a, inout x, RDX, 1u32)
+  x64_call(inout a, inout x, write_lbl)
+  x64_mov_rm32(inout a, inout x, RDI, RBX, 8i32)
+  x64_call(inout a, inout x, write_u64_lbl)
+  x64_lea_rodata(inout a, inout x, RSI, ro_rp_nl)
+  x64_mov_ri32(inout a, inout x, RDX, to_u32(s_rp_nl.len))
+  x64_call(inout a, inout x, write_lbl)
+  /* Follow inline_parent at [rbx + 12] if non-zero */
+  x64_mov_rm32(inout a, inout x, RAX, RBX, 12i32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, ch_done)
+  x64_sub_ri(inout a, inout x, RAX, 1i32)
+  x64_shl_ri(inout a, inout x, RAX, 4u8)
+  x64_mov_rm32(inout a, inout x, RDX, R13, 16i32) /* inlines_off */
+  x64_add_rr(inout a, inout x, RAX, RDX)
+  x64_add_rr(inout a, inout x, RAX, R13)
+  x64_mov_rr(inout a, inout x, RBX, RAX)
+  x64_jmp(inout a, inout x, ch_loop)
+  x64_bind_label(inout x, ch_done)
+  x64_ret(inout a, inout x)
+
+  /* 7. Helper: _bt_lookup(rdi = abs_pc, rsi = 16B out_buf) -> rax = out_buf or 0 (delta-ULEB128 decoder) */
+  let read_uleb_lbl = x64_new_label(inout a, inout x)
+  x64_bind_label(inout x, lookup_lbl)
+  let lk_none = x64_new_label(inout a, inout x)
+  let dec_loop = x64_new_label(inout a, inout x)
+  let dec_done = x64_new_label(inout a, inout x)
+  let dpc_ok = x64_new_label(inout a, inout x)
+  let no_fn = x64_new_label(inout a, inout x)
+  let no_file = x64_new_label(inout a, inout x)
+  let no_line = x64_new_label(inout a, inout x)
+  let store_par = x64_new_label(inout a, inout x)
+  x64_cmp_rr(inout a, inout x, RDI, R12)
+  x64_jcc(inout a, inout x, CC_B, lk_none)
+  x64_sub_rr(inout a, inout x, RDI, R12)           /* rdi = rel_pc */
+  x64_mov_rm32(inout a, inout x, RAX, R13, 4i32)   /* text_user_end */
+  x64_cmp_rr(inout a, inout x, RDI, RAX)
+  x64_jcc(inout a, inout x, CC_AE, lk_none)
+  x64_mov_rm32(inout a, inout x, R9, R13, 8i32)    /* stream_len */
+  x64_test_rr(inout a, inout x, R9, R9)
+  x64_jcc(inout a, inout x, CC_E, lk_none)
+  x64_mov_rm32(inout a, inout x, RAX, R13, 12i32)  /* lines_off */
+  x64_mov_rr(inout a, inout x, R8, R13)
+  x64_add_rr(inout a, inout x, R8, RAX)            /* r8 = stream cur */
+  x64_add_rr(inout a, inout x, R9, R8)             /* r9 = stream end */
+  /* 24-byte stack working state: [rsp+0]=cur_pc:u32, +4=cur_file:u16, +6=cur_fn:u16, +8=cur_line:u32, +12=cur_par:u32, +16=has_prev:u32 */
+  x64_sub_ri(inout a, inout x, RSP, 24i32)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_mov_mr64(inout a, inout x, RSP, 0i32, RAX)
+  x64_mov_mr64(inout a, inout x, RSP, 8i32, RAX)
+  x64_mov_mr64(inout a, inout x, RSP, 16i32, RAX)
+  x64_bind_label(inout x, dec_loop)
+  x64_cmp_rr(inout a, inout x, R8, R9)
+  x64_jcc(inout a, inout x, CC_AE, dec_done)
+  x64_movzx_rm8(inout a, inout x, R10, R8, 0i32)   /* r10 = tag */
+  x64_add_ri(inout a, inout x, R8, 1i32)
+  x64_mov_rr(inout a, inout x, RAX, R10)
+  x64_shr_ri(inout a, inout x, RAX, 4u8)           /* dpc = tag >> 4 */
+  x64_cmp_ri(inout a, inout x, RAX, 15i32)
+  x64_jcc(inout a, inout x, CC_NE, dpc_ok)
+  x64_call(inout a, inout x, read_uleb_lbl)
+  x64_bind_label(inout x, dpc_ok)
+  x64_mov_rm32(inout a, inout x, RCX, RSP, 0i32)
+  x64_add_rr(inout a, inout x, RAX, RCX)
+  x64_mov_mr32(inout a, inout x, RSP, 0i32, RAX)   /* cur_pc += dpc */
+  x64_mov_rr(inout a, inout x, RAX, R10)
+  x64_and_ri(inout a, inout x, RAX, 1i32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, no_fn)
+  x64_call(inout a, inout x, read_uleb_lbl)
+  x64_mov_mr16(inout a, inout x, RSP, 6i32, RAX)   /* cur_fn */
+  x64_bind_label(inout x, no_fn)
+  x64_mov_rr(inout a, inout x, RAX, R10)
+  x64_and_ri(inout a, inout x, RAX, 2i32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, no_file)
+  x64_call(inout a, inout x, read_uleb_lbl)
+  x64_mov_mr16(inout a, inout x, RSP, 4i32, RAX)   /* cur_file */
+  x64_bind_label(inout x, no_file)
+  x64_mov_rr(inout a, inout x, RAX, R10)
+  x64_and_ri(inout a, inout x, RAX, 4i32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, no_line)
+  x64_call(inout a, inout x, read_uleb_lbl)
+  x64_mov_mr32(inout a, inout x, RSP, 8i32, RAX)   /* cur_line */
+  x64_bind_label(inout x, no_line)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_mov_rr(inout a, inout x, RCX, R10)
+  x64_and_ri(inout a, inout x, RCX, 8i32)
+  x64_test_rr(inout a, inout x, RCX, RCX)
+  x64_jcc(inout a, inout x, CC_E, store_par)
+  x64_call(inout a, inout x, read_uleb_lbl)
+  x64_bind_label(inout x, store_par)
+  x64_mov_mr32(inout a, inout x, RSP, 12i32, RAX)  /* cur_parent */
+  x64_mov_rm32(inout a, inout x, RAX, RSP, 0i32)
+  x64_cmp_rr(inout a, inout x, RAX, RDI)
+  x64_jcc(inout a, inout x, CC_A, dec_done)        /* cur_pc > rel_pc -> prev is answer */
+  x64_mov_rm64(inout a, inout x, RAX, RSP, 0i32)
+  x64_mov_mr64(inout a, inout x, RSI, 0i32, RAX)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, 8i32)
+  x64_mov_mr64(inout a, inout x, RSI, 8i32, RAX)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_mov_mr32(inout a, inout x, RSP, 16i32, RAX)
+  x64_jmp(inout a, inout x, dec_loop)
+  x64_bind_label(inout x, dec_done)
+  x64_mov_rm32(inout a, inout x, RAX, RSP, 16i32)
+  x64_add_ri(inout a, inout x, RSP, 24i32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, lk_none)
+  x64_movzx_rm16(inout a, inout x, R9, RSI, 6i32)  /* fn_idx */
+  x64_cmp_ri(inout a, inout x, R9, 65535i32)       /* 0xFFFF sentinel */
+  x64_jcc(inout a, inout x, CC_E, lk_none)
+  x64_mov_rr(inout a, inout x, RAX, RSI)
+  x64_ret(inout a, inout x)
+  x64_bind_label(inout x, lk_none)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_ret(inout a, inout x)
+
+  /* 7b. Helper: _bt_read_uleb(r8 = cursor) -> rax = value, advances r8 (preserves rdi/rsi/r9/r10/r12..r15) */
+  x64_bind_label(inout x, read_uleb_lbl)
+  let ul_loop = x64_new_label(inout a, inout x)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_xor32_rr(inout a, inout x, RCX, RCX)
+  x64_bind_label(inout x, ul_loop)
+  x64_movzx_rm8(inout a, inout x, RDX, R8, 0i32)
+  x64_add_ri(inout a, inout x, R8, 1i32)
+  x64_mov_rr(inout a, inout x, R11, RDX)
+  x64_and_ri(inout a, inout x, R11, 127i32)
+  x64_shl_r_cl(inout a, inout x, R11)
+  x64_or_rr(inout a, inout x, RAX, R11)
+  x64_add_ri(inout a, inout x, RCX, 7i32)
+  x64_and_ri(inout a, inout x, RDX, 128i32)
+  x64_test_rr(inout a, inout x, RDX, RDX)
+  x64_jcc(inout a, inout x, CC_NE, ul_loop)
+  x64_ret(inout a, inout x)
+
+  /* 8. Helper: _bt_write_file(rdi = file_idx) */
+  x64_bind_label(inout x, write_file_lbl)
+  x64_mov_rm32(inout a, inout x, RAX, R13, 20i32)  /* files_off */
+  x64_mov_rr(inout a, inout x, R8, R13)
+  x64_add_rr(inout a, inout x, R8, RAX)
+  x64_shl_ri(inout a, inout x, RDI, 3u8)
+  x64_add_rr(inout a, inout x, R8, RDI)
+  x64_mov_rm32(inout a, inout x, RSI, R8, 0i32)    /* str_off */
+  x64_mov_rm32(inout a, inout x, RDX, R8, 4i32)    /* str_len */
+  x64_mov_rm32(inout a, inout x, RAX, R13, 28i32)  /* strs_off */
+  x64_add_rr(inout a, inout x, RSI, RAX)
+  x64_add_rr(inout a, inout x, RSI, R13)
+  x64_jmp(inout a, inout x, write_lbl)
+
+  /* 9. Helper: _bt_write_fn(rdi = fn_idx) */
+  x64_bind_label(inout x, write_fn_lbl)
+  x64_mov_rm32(inout a, inout x, RAX, R13, 24i32)  /* funcs_off */
+  x64_mov_rr(inout a, inout x, R8, R13)
+  x64_add_rr(inout a, inout x, R8, RAX)
+  x64_shl_ri(inout a, inout x, RDI, 3u8)
+  x64_add_rr(inout a, inout x, R8, RDI)
+  x64_mov_rm32(inout a, inout x, RSI, R8, 0i32)    /* str_off */
+  x64_mov_rm32(inout a, inout x, RDX, R8, 4i32)    /* str_len */
+  x64_mov_rm32(inout a, inout x, RAX, R13, 28i32)  /* strs_off */
+  x64_add_rr(inout a, inout x, RSI, RAX)
+  x64_add_rr(inout a, inout x, RSI, R13)
+  x64_jmp(inout a, inout x, write_lbl)
+
+  /* 10. Helper: _bt_write_u64(rdi = val) */
+  x64_bind_label(inout x, write_u64_lbl)
+  let d_loop = x64_new_label(inout a, inout x)
+  x64_sub_ri(inout a, inout x, RSP, 32i32)
+  x64_lea_rm(inout a, inout x, R9, RSP, 32i32)
+  x64_mov_rr(inout a, inout x, R8, R9)
+  x64_mov_rr(inout a, inout x, RAX, RDI)
+  x64_mov_ri32(inout a, inout x, R10, 10u32)
+  x64_bind_label(inout x, d_loop)
+  x64_xor32_rr(inout a, inout x, RDX, RDX)
+  x64_div_r(inout a, inout x, R10)
+  x64_add_ri(inout a, inout x, RDX, 48i32)
+  x64_sub_ri(inout a, inout x, R8, 1i32)
+  x64_mov_mr8(inout a, inout x, R8, 0i32, RDX)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_NE, d_loop)
+  x64_mov_rr(inout a, inout x, RSI, R8)
+  x64_mov_rr(inout a, inout x, RDX, R9)
+  x64_sub_rr(inout a, inout x, RDX, R8)
+  x64_call(inout a, inout x, write_lbl)
+  x64_add_ri(inout a, inout x, RSP, 32i32)
+  x64_ret(inout a, inout x)
+
+  /* 11. Helper: _bt_write(rsi = ptr, rdx = len) -> writes to fd 2 */
+  x64_bind_label(inout x, write_lbl)
+  let w_loop = x64_new_label(inout a, inout x)
+  let w_done = x64_new_label(inout a, inout x)
+  x64_test_rr(inout a, inout x, RDX, RDX)
+  x64_jcc(inout a, inout x, CC_E, w_done)
+  x64_mov_ri32(inout a, inout x, RDI, 2u32)
+  x64_bind_label(inout x, w_loop)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_syscall(inout a, inout x)
+  x64_cmp_ri(inout a, inout x, RAX, -4i32)
+  x64_jcc(inout a, inout x, CC_E, w_loop)
+  x64_cmp_ri(inout a, inout x, RAX, 0i32)
+  x64_jcc(inout a, inout x, CC_LE, w_done)
+  x64_add_rr(inout a, inout x, RSI, RAX)
+  x64_sub_rr(inout a, inout x, RDX, RAX)
+  x64_jcc(inout a, inout x, CC_NE, w_loop)
+  x64_bind_label(inout x, w_done)
+  x64_ret(inout a, inout x)
+
+  /* 12. On-demand std.rt.capture_backtrace() -> String (RAX = heap ptr, RDX = len) */
+  if bt.need_capture {
+    let cap_append_lbl = x64_new_label(inout a, inout x)
+    let cap_append_u64_lbl = x64_new_label(inout a, inout x)
+    let cap_append_file_lbl = x64_new_label(inout a, inout x)
+    let cap_append_fn_lbl = x64_new_label(inout a, inout x)
+    let cap_chain_lbl = x64_new_label(inout a, inout x)
+    let cap_uw_loop = x64_new_label(inout a, inout x)
+    let cap_uw_done = x64_new_label(inout a, inout x)
+    let cap_empty = x64_new_label(inout a, inout x)
+    let cap_ret = x64_new_label(inout a, inout x)
+    let cap_start = x.code.len
+    x64_bind_label(inout x, bt.capture_lbl)
+    x64_push(inout a, inout x, RBP)
+    x64_mov_rr(inout a, inout x, RBP, RSP)
+    x64_push(inout a, inout x, RBX)
+    x64_push(inout a, inout x, R12)
+    x64_push(inout a, inout x, R13)
+    x64_push(inout a, inout x, R14)
+    x64_push(inout a, inout x, R15)
+    /* Stack layout (relative to RBP):
+       [rbp - 40]..[rbp - 8]  saved rbx, r12, r13, r14, r15 (5*8 = 40B)
+       [rbp - 48]             out_cur
+       [rbp - 56]             out_end
+       [rbp - 64]             buf_start
+       [rbp - 80]             16B lookup_buf
+       [rbp - 4176]..[rbp - 80] 4096B scratch buffer (total sub = 4136, align 16 -> 4144) */
+    x64_sub_ri(inout a, inout x, RSP, 4144i32)
+    x64_lea_rm(inout a, inout x, RAX, RBP, -4176i32)
+    x64_mov_mr64(inout a, inout x, RBP, -64i32, RAX)
+    x64_mov_mr64(inout a, inout x, RBP, -48i32, RAX)
+    x64_lea_rm(inout a, inout x, RAX, RBP, -80i32)
+    x64_mov_mr64(inout a, inout x, RBP, -56i32, RAX)
+    x64_lea_label(inout a, inout x, R12, bt.anchor_lbl)
+    x64_lea_rodata(inout a, inout x, R13, tbl_ro)
+    x64_xor32_rr(inout a, inout x, R14, R14) /* frame_idx = 0 */
+
+    /* Frame 0: return address of capture_backtrace() call at [rbp + 8] */
+    let cap_skip0 = x64_new_label(inout a, inout x)
+    x64_mov_rm64(inout a, inout x, RDI, RBP, 8i32)
+    x64_test_rr(inout a, inout x, RDI, RDI)
+    x64_jcc(inout a, inout x, CC_E, cap_skip0)
+    x64_sub_ri(inout a, inout x, RDI, 1i32)
+    x64_lea_rm(inout a, inout x, RSI, RBP, -80i32)
+    x64_call(inout a, inout x, lookup_lbl)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_E, cap_skip0)
+    x64_mov_rr(inout a, inout x, RDI, RAX)
+    x64_call(inout a, inout x, cap_chain_lbl)
+    x64_bind_label(inout x, cap_skip0)
+
+    /* Walk caller RBP chain starting from [rbp + 0] */
+    x64_mov_rm64(inout a, inout x, R15, RBP, 0i32)
+    x64_bind_label(inout x, cap_uw_loop)
+    x64_cmp_ri(inout a, inout x, R14, 64i32)
+    x64_jcc(inout a, inout x, CC_AE, cap_uw_done)
+    x64_test_rr(inout a, inout x, R15, R15)
+    x64_jcc(inout a, inout x, CC_E, cap_uw_done)
+    x64_mov_rr(inout a, inout x, RAX, R15)
+    x64_and_ri(inout a, inout x, RAX, 7i32)
+    x64_jcc(inout a, inout x, CC_NE, cap_uw_done)
+    x64_mov_rm64(inout a, inout x, RDI, R15, 8i32)
+    x64_test_rr(inout a, inout x, RDI, RDI)
+    x64_jcc(inout a, inout x, CC_E, cap_uw_done)
+    x64_sub_ri(inout a, inout x, RDI, 1i32)
+    x64_lea_rm(inout a, inout x, RSI, RBP, -80i32)
+    x64_call(inout a, inout x, lookup_lbl)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_E, cap_uw_done)
+    x64_mov_rr(inout a, inout x, RDI, RAX)
+    x64_call(inout a, inout x, cap_chain_lbl)
+    x64_mov_rm64(inout a, inout x, RAX, R15, 0i32)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_E, cap_uw_done)
+    x64_cmp_rr(inout a, inout x, RAX, R15)
+    x64_jcc(inout a, inout x, CC_BE, cap_uw_done)
+    x64_mov_rr(inout a, inout x, R15, RAX)
+    x64_jmp(inout a, inout x, cap_uw_loop)
+
+    x64_bind_label(inout x, cap_uw_done)
+    x64_mov_rm64(inout a, inout x, R14, RBP, -48i32) /* out_cur */
+    x64_mov_rm64(inout a, inout x, RAX, RBP, -64i32) /* buf_start */
+    x64_sub_rr(inout a, inout x, R14, RAX)           /* r14 = len */
+    x64_test_rr(inout a, inout x, R14, R14)
+    x64_jcc(inout a, inout x, CC_E, cap_empty)
+    x64_mov_rr(inout a, inout x, RDI, R14)
+    x64_call(inout a, inout x, alloc_lbl)            /* rax = heap ptr (rc=1) */
+    x64_mov_rr(inout a, inout x, R15, RAX)
+    x64_mov_rr(inout a, inout x, RDI, R15)
+    x64_mov_rm64(inout a, inout x, RSI, RBP, -64i32)
+    x64_mov_rr(inout a, inout x, RCX, R14)
+    x64_rep_movsb(inout a, inout x)
+    x64_mov_rr(inout a, inout x, RAX, R15)
+    x64_mov_rr(inout a, inout x, RDX, R14)
+    x64_jmp(inout a, inout x, cap_ret)
+    x64_bind_label(inout x, cap_empty)
+    x64_xor32_rr(inout a, inout x, RAX, RAX)
+    x64_xor32_rr(inout a, inout x, RDX, RDX)
+    x64_bind_label(inout x, cap_ret)
+    x64_add_ri(inout a, inout x, RSP, 4144i32)
+    x64_pop(inout a, inout x, R15)
+    x64_pop(inout a, inout x, R14)
+    x64_pop(inout a, inout x, R13)
+    x64_pop(inout a, inout x, R12)
+    x64_pop(inout a, inout x, RBX)
+    x64_pop(inout a, inout x, RBP)
+    x64_ret(inout a, inout x)
+
+    /* cap_chain_lbl(rdi = entry_ptr) */
+    x64_bind_label(inout x, cap_chain_lbl)
+    let cch_loop = x64_new_label(inout a, inout x)
+    let cch_done = x64_new_label(inout a, inout x)
+    x64_mov_rr(inout a, inout x, RBX, RDI)
+    x64_bind_label(inout x, cch_loop)
+    x64_cmp_ri(inout a, inout x, R14, 64i32)
+    x64_jcc(inout a, inout x, CC_AE, cch_done)
+    x64_lea_rodata(inout a, inout x, RSI, ro_hash)
+    x64_mov_ri32(inout a, inout x, RDX, to_u32(s_hash.len))
+    x64_call(inout a, inout x, cap_append_lbl)
+    x64_mov_rr(inout a, inout x, RDI, R14)
+    x64_call(inout a, inout x, cap_append_u64_lbl)
+    x64_add_ri(inout a, inout x, R14, 1i32)
+    x64_lea_rodata(inout a, inout x, RSI, ro_sp)
+    x64_mov_ri32(inout a, inout x, RDX, 1u32)
+    x64_call(inout a, inout x, cap_append_lbl)
+    x64_movzx_rm16(inout a, inout x, RDI, RBX, 6i32)
+    x64_call(inout a, inout x, cap_append_fn_lbl)
+    x64_lea_rodata(inout a, inout x, RSI, ro_lp)
+    x64_mov_ri32(inout a, inout x, RDX, to_u32(s_lp.len))
+    x64_call(inout a, inout x, cap_append_lbl)
+    x64_movzx_rm16(inout a, inout x, RDI, RBX, 4i32)
+    x64_call(inout a, inout x, cap_append_file_lbl)
+    x64_lea_rodata(inout a, inout x, RSI, ro_col)
+    x64_mov_ri32(inout a, inout x, RDX, 1u32)
+    x64_call(inout a, inout x, cap_append_lbl)
+    x64_mov_rm32(inout a, inout x, RDI, RBX, 8i32)
+    x64_call(inout a, inout x, cap_append_u64_lbl)
+    x64_lea_rodata(inout a, inout x, RSI, ro_rp_nl)
+    x64_mov_ri32(inout a, inout x, RDX, to_u32(s_rp_nl.len))
+    x64_call(inout a, inout x, cap_append_lbl)
+    x64_mov_rm32(inout a, inout x, RAX, RBX, 12i32)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_E, cch_done)
+    x64_sub_ri(inout a, inout x, RAX, 1i32)
+    x64_shl_ri(inout a, inout x, RAX, 4u8)
+    x64_mov_rm32(inout a, inout x, RDX, R13, 16i32)
+    x64_add_rr(inout a, inout x, RAX, RDX)
+    x64_add_rr(inout a, inout x, RAX, R13)
+    x64_mov_rr(inout a, inout x, RBX, RAX)
+    x64_jmp(inout a, inout x, cch_loop)
+    x64_bind_label(inout x, cch_done)
+    x64_ret(inout a, inout x)
+
+    /* cap_append_file(rdi = file_idx) */
+    x64_bind_label(inout x, cap_append_file_lbl)
+    x64_mov_rm32(inout a, inout x, RAX, R13, 20i32)
+    x64_mov_rr(inout a, inout x, R8, R13)
+    x64_add_rr(inout a, inout x, R8, RAX)
+    x64_shl_ri(inout a, inout x, RDI, 3u8)
+    x64_add_rr(inout a, inout x, R8, RDI)
+    x64_mov_rm32(inout a, inout x, RSI, R8, 0i32)
+    x64_mov_rm32(inout a, inout x, RDX, R8, 4i32)
+    x64_mov_rm32(inout a, inout x, RAX, R13, 28i32)
+    x64_add_rr(inout a, inout x, RSI, RAX)
+    x64_add_rr(inout a, inout x, RSI, R13)
+    x64_jmp(inout a, inout x, cap_append_lbl)
+
+    /* cap_append_fn(rdi = fn_idx) */
+    x64_bind_label(inout x, cap_append_fn_lbl)
+    x64_mov_rm32(inout a, inout x, RAX, R13, 24i32)
+    x64_mov_rr(inout a, inout x, R8, R13)
+    x64_add_rr(inout a, inout x, R8, RAX)
+    x64_shl_ri(inout a, inout x, RDI, 3u8)
+    x64_add_rr(inout a, inout x, R8, RDI)
+    x64_mov_rm32(inout a, inout x, RSI, R8, 0i32)
+    x64_mov_rm32(inout a, inout x, RDX, R8, 4i32)
+    x64_mov_rm32(inout a, inout x, RAX, R13, 28i32)
+    x64_add_rr(inout a, inout x, RSI, RAX)
+    x64_add_rr(inout a, inout x, RSI, R13)
+    x64_jmp(inout a, inout x, cap_append_lbl)
+
+    /* cap_append_u64(rdi = val) */
+    x64_bind_label(inout x, cap_append_u64_lbl)
+    let cd_loop = x64_new_label(inout a, inout x)
+    x64_sub_ri(inout a, inout x, RSP, 32i32)
+    x64_lea_rm(inout a, inout x, R9, RSP, 32i32)
+    x64_mov_rr(inout a, inout x, R8, R9)
+    x64_mov_rr(inout a, inout x, RAX, RDI)
+    x64_mov_ri32(inout a, inout x, R10, 10u32)
+    x64_bind_label(inout x, cd_loop)
+    x64_xor32_rr(inout a, inout x, RDX, RDX)
+    x64_div_r(inout a, inout x, R10)
+    x64_add_ri(inout a, inout x, RDX, 48i32)
+    x64_sub_ri(inout a, inout x, R8, 1i32)
+    x64_mov_mr8(inout a, inout x, R8, 0i32, RDX)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_NE, cd_loop)
+    x64_mov_rr(inout a, inout x, RSI, R8)
+    x64_mov_rr(inout a, inout x, RDX, R9)
+    x64_sub_rr(inout a, inout x, RDX, R8)
+    x64_call(inout a, inout x, cap_append_lbl)
+    x64_add_ri(inout a, inout x, RSP, 32i32)
+    x64_ret(inout a, inout x)
+
+    /* cap_append(rsi = src, rdx = len) -> appends up to out_end - out_cur */
+    x64_bind_label(inout x, cap_append_lbl)
+    let ca_done = x64_new_label(inout a, inout x)
+    let ca_fit = x64_new_label(inout a, inout x)
+    x64_mov_rm64(inout a, inout x, RDI, RBP, -48i32) /* out_cur */
+    x64_mov_rm64(inout a, inout x, RAX, RBP, -56i32) /* out_end */
+    x64_sub_rr(inout a, inout x, RAX, RDI)           /* avail */
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_LE, ca_done)
+    x64_cmp_rr(inout a, inout x, RDX, RAX)
+    x64_jcc(inout a, inout x, CC_BE, ca_fit)
+    x64_mov_rr(inout a, inout x, RDX, RAX)
+    x64_bind_label(inout x, ca_fit)
+    x64_mov_rr(inout a, inout x, RCX, RDX)
+    x64_rep_movsb(inout a, inout x)
+    x64_mov_mr64(inout a, inout x, RBP, -48i32, RDI)
+    x64_bind_label(inout x, ca_done)
+    x64_ret(inout a, inout x)
+
+    elf_symlist_push(inout a, inout syms, str_lit("_SW_capture_bt"), cap_start, x.code.len - cap_start, false)
+  }
+
+  elf_symlist_push(inout a, inout syms, str_lit("_SW_panic_bt"), rt_start, x.code.len - rt_start, false)
+}

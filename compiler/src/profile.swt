@@ -1,0 +1,1213 @@
+module sweatc.profile
+
+use std.rt (
+  argc, argv, syscall, load_u8, load_u32, load_u64, store_u64,
+  int_from_ptr, ptr_from_int, to_u64, to_u32, to_usize, to_int
+)
+use sweatc.host (SYS_OPENAT, SYS_FCHMOD, SYS_FCNTL, O_NOFOLLOW, STAT_MODE_OFFSET)
+use sweatc.sys (
+  ptr_add, read_exact, file_size, AT_FDCWD, O_CLOEXEC, S_IFMT, S_IFREG,
+  write_file_bytes, stat_path, close_fd
+)
+use sweatc.mem (
+  Arena, Str, ByteBuf, Interner, str_lit, str_eq, str_empty, arena_strdup, arena_alloc,
+  arena_calloc, bbuf_new, bbuf_append, bbuf_str, bbuf_push, bbuf_lit, bbuf_u32_le, bbuf_u64_le,
+  bbuf_u64_dec, bbuf_i64_dec, sha512_hex_str, u32vec_get, write_lit, write_str,
+  stage_output, discard_output, publish_output, tmp_dir_prefix, mem_getenv
+)
+use sweatc.ast (Ast, ast_file_src, ast_file_name, ast_get)
+use sweatc.types (Program, sym_get)
+use sweatc.diag (DiagEngine, json_push_str, diag_flush)
+use sweatc.codegen (CodegenOpts, codegen_emit_elf, bt_fn_name)
+use sweatc.pkg_doc (path_dirname, path_basename)
+use sweatc.trace_emit (
+  TRACE_LIMIT, TRACE_MAX_LIMIT, trace_header_bytes, trace_bytes_limit,
+  TRACE_WAIT, TRACE_LOCKED, TRACE_READ, TRACE_RECV, TRACE_FREE
+)
+use sweatc.process (exec_wait, open_program)
+use sweatc.studio (studio_page)
+
+fn publish(inout a: Arena, dest: Str, ref data: ByteBuf) unsafe io -> Bool {
+  let staged = stage_output(inout a, dest)
+  if staged.dir_fd < 0 { return false }
+  if !write_file_bytes(staged.file.ptr, data.ptr, data.len, false) {
+    discard_output(staged)
+    return false
+  }
+  let handle = open_program(staged.file)
+  let private_file = handle >= 0 && syscall(SYS_FCHMOD, handle, 384) == 0
+  close_fd(handle)
+  if !private_file {
+    discard_output(staged)
+    return false
+  }
+  publish_output(staged, dest, arena_calloc(inout a, 256usize))
+}
+
+/* Strip whitespace and comments while preserving code tokens and string/char literals,
+   so reformatting or editing comments does not invalidate PGO training profiles, while
+   any semantic code change produces a distinct fingerprint. */
+fn append_canonical_tokens(inout a: Arena, inout b: ByteBuf, src: Str) unsafe -> Unit {
+  var i: USize = 0usize
+  var in_tok = false
+  while i < src.len {
+    let c = load_u8(src.ptr, i)
+    if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+      if in_tok {
+        bbuf_push(inout a, inout b, 1u8)
+        in_tok = false
+      }
+      i += 1usize
+      continue
+    }
+    if c == 47u8 && i + 1usize < src.len {
+      let c2 = load_u8(src.ptr, i + 1usize)
+      if c2 == 47u8 {
+        if in_tok { bbuf_push(inout a, inout b, 1u8); in_tok = false }
+        i += 2usize
+        while i < src.len && load_u8(src.ptr, i) != 10u8 { i += 1usize }
+        continue
+      }
+      if c2 == 42u8 {
+        if in_tok { bbuf_push(inout a, inout b, 1u8); in_tok = false }
+        i += 2usize
+        var depth: USize = 1usize
+        while i < src.len && depth > 0usize {
+          let x0 = load_u8(src.ptr, i)
+          if x0 == 47u8 && i + 1usize < src.len && load_u8(src.ptr, i + 1usize) == 42u8 {
+            depth += 1usize
+            i += 2usize
+          } else if x0 == 42u8 && i + 1usize < src.len && load_u8(src.ptr, i + 1usize) == 47u8 {
+            depth -= 1usize
+            i += 2usize
+          } else {
+            i += 1usize
+          }
+        }
+        continue
+      }
+    }
+    if c == 34u8 || c == 39u8 {
+      let q = c
+      bbuf_push(inout a, inout b, c)
+      i += 1usize
+      while i < src.len {
+        let ch = load_u8(src.ptr, i)
+        bbuf_push(inout a, inout b, ch)
+        i += 1usize
+        if ch == 92u8 && i < src.len {
+          bbuf_push(inout a, inout b, load_u8(src.ptr, i))
+          i += 1usize
+        } else if ch == q {
+          break
+        }
+      }
+      in_tok = true
+      continue
+    }
+    bbuf_push(inout a, inout b, c)
+    in_tok = true
+    i += 1usize
+  }
+  bbuf_push(inout a, inout b, 0u8)
+}
+
+/* Legacy SWPGO001 raw-source fingerprint (for reading existing v1 PGO files). */
+fn fingerprint_v1(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program) unsafe -> Str {
+  var b = bbuf_new(inout a, 65536usize)
+  bbuf_lit(inout a, inout b, "SweatPGO1")
+  var file = 0u32
+  while file < ast.file_count {
+    let src = ast_file_src(ast, file)
+    bbuf_u64_le(inout a, inout b, to_u64(src.len))
+    bbuf_str(inout a, inout b, src)
+    file += 1u32
+  }
+  var i = 0usize
+  while i < p.all_fns.len {
+    let sid = u32vec_get(p.all_fns, i)
+    let f = sym_get(p, sid)
+    bbuf_u64_le(inout a, inout b, to_u64(f.node_id))
+    bbuf_str(inout a, inout b, bt_fn_name(it, ast, p, sid))
+    bbuf_push(inout a, inout b, 0u8)
+    i += 1usize
+  }
+  sha512_hex_str(inout a, b.ptr, b.len)
+}
+
+/* Formatting-tolerant SWPGO002 fingerprint: canonical token stream + symbol names. */
+fn fingerprint_v2(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program) unsafe -> Str {
+  var b = bbuf_new(inout a, 65536usize)
+  bbuf_lit(inout a, inout b, "SweatPGO2")
+  var file = 0u32
+  while file < ast.file_count {
+    let src = ast_file_src(ast, file)
+    append_canonical_tokens(inout a, inout b, src)
+    file += 1u32
+  }
+  var i = 0usize
+  while i < p.all_fns.len {
+    let sid = u32vec_get(p.all_fns, i)
+    bbuf_str(inout a, inout b, bt_fn_name(it, ast, p, sid))
+    bbuf_push(inout a, inout b, 0u8)
+    i += 1usize
+  }
+  sha512_hex_str(inout a, b.ptr, b.len)
+}
+
+pub fn load_pgo(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, path: Str) unsafe io -> Str {
+  let fd = syscall(SYS_OPENAT, AT_FDCWD, path.ptr, O_CLOEXEC | O_NOFOLLOW | 2048, 0)
+  if fd < 0 { return str_empty() }
+  let stat = arena_calloc(inout a, 256usize)
+  let fsz = file_size(fd, stat)
+  let is_reg = fsz >= 264 && fsz <= 67108864 && (load_u32(stat, STAT_MODE_OFFSET) & S_IFMT) == S_IFREG
+  if !is_reg {
+    close_fd(fd)
+    return str_empty()
+  }
+  let size = to_usize(fsz)
+  let data = arena_alloc(inout a, size)
+  let ok = read_exact(fd, data, size)
+  close_fd(fd)
+  if !ok { return str_empty() }
+  let checksum = sha512_hex_str(inout a, data, size - 128usize)
+  if !str_eq(checksum, Str(ptr: ptr_add(data, size - 128usize), len: 128usize)) { return str_empty() }
+
+  let magic = Str(ptr: data, len: 8usize)
+  if str_eq(magic, str_lit("SWPGO001")) {
+    let exp_sz = 264usize + p.all_fns.len * 8usize
+    if size != exp_sz { return str_empty() }
+    if !str_eq(fingerprint_v1(inout a, it, ast, p), Str(ptr: ptr_add(data, 8usize), len: 128usize)) { return str_empty() }
+    return Str(ptr: ptr_add(data, 136usize), len: p.all_fns.len * 8usize)
+  }
+
+  if !str_eq(magic, str_lit("SWPGO002")) { return str_empty() }
+  if !str_eq(fingerprint_v2(inout a, it, ast, p), Str(ptr: ptr_add(data, 8usize), len: 128usize)) { return str_empty() }
+  if size < 272usize { return str_empty() }
+  let body_end = size - 128usize
+  let saved_n = to_usize(load_u64(data, 136usize))
+  let out_counts = arena_calloc(inout a, p.all_fns.len * 8usize)
+  /* Precompute symbol name table for current program */
+  let cur_names = arena_alloc(inout a, p.all_fns.len * 16usize)
+  var ci: USize = 0usize
+  while ci < p.all_fns.len {
+    let sid = u32vec_get(p.all_fns, ci)
+    let nm = bt_fn_name(it, ast, p, sid)
+    store_u64(cur_names, ci * 16usize, to_u64(int_from_ptr(nm.ptr)))
+    store_u64(cur_names, ci * 16usize + 8usize, to_u64(nm.len))
+    ci += 1usize
+  }
+  var pos: USize = 144usize
+  var rec: USize = 0usize
+  while rec < saved_n {
+    if pos + 12usize > body_end { return str_empty() }
+    let nlen = to_usize(load_u32(data, pos))
+    let cnt = load_u64(data, pos + 4usize)
+    pos += 12usize
+    if pos + nlen > body_end { return str_empty() }
+    let rname = Str(ptr: ptr_add(data, pos), len: nlen)
+    pos += nlen
+    /* Fast path: index matches in order, else scan by symbol name */
+    if rec < p.all_fns.len {
+      let cnp = ptr_from_int(to_usize(load_u64(cur_names, rec * 16usize)))
+      let cnl = to_usize(load_u64(cur_names, rec * 16usize + 8usize))
+      if str_eq(rname, Str(ptr: cnp, len: cnl)) {
+        store_u64(out_counts, rec * 8usize, cnt)
+        rec += 1usize
+        continue
+      }
+    }
+    var j: USize = 0usize
+    while j < p.all_fns.len {
+      let cnp = ptr_from_int(to_usize(load_u64(cur_names, j * 16usize)))
+      let cnl = to_usize(load_u64(cur_names, j * 16usize + 8usize))
+      if str_eq(rname, Str(ptr: cnp, len: cnl)) {
+        store_u64(out_counts, j * 8usize, cnt)
+        break
+      }
+      j += 1usize
+    }
+    rec += 1usize
+  }
+  if pos != body_end { return str_empty() }
+  Str(ptr: out_counts, len: p.all_fns.len * 8usize)
+}
+
+fn save_pgo(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, dest: Str, counts: RawPtr) unsafe io -> Bool {
+  var b = bbuf_new(inout a, 272usize + p.all_fns.len * 48usize)
+  let hash = fingerprint_v2(inout a, it, ast, p)
+  bbuf_lit(inout a, inout b, "SWPGO002")
+  bbuf_str(inout a, inout b, hash)
+  bbuf_u64_le(inout a, inout b, to_u64(p.all_fns.len))
+  var i: USize = 0usize
+  while i < p.all_fns.len {
+    let sid = u32vec_get(p.all_fns, i)
+    let nm = bt_fn_name(it, ast, p, sid)
+    let cnt = load_u64(counts, i * 8usize)
+    bbuf_u32_le(inout a, inout b, to_u32(nm.len))
+    bbuf_u64_le(inout a, inout b, cnt)
+    bbuf_str(inout a, inout b, nm)
+    i += 1usize
+  }
+  let checksum = sha512_hex_str(inout a, b.ptr, b.len)
+  bbuf_str(inout a, inout b, checksum)
+  publish(inout a, dest, b)
+}
+
+fn nanos(data: RawPtr, off: USize) unsafe -> U64 {
+  let s = load_u64(data, off)
+  let ns = load_u64(data, off + 8usize)
+  if s > 18000000000u64 || ns >= 1000000000u64 { return 0u64 }
+  s * 1000000000u64 + ns
+}
+
+fn add_total(data: RawPtr, off: USize, inc: U64) unsafe -> Unit {
+  let before = load_u64(data, off)
+  if inc <= 0xffffffffffffffffu64 - before { store_u64(data, off, before + inc) }
+  else { store_u64(data, off, 0xffffffffffffffffu64) }
+}
+
+fn field(inout a: Arena, inout b: ByteBuf, key: String, n: U64) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, key)
+  bbuf_u64_dec(inout a, inout b, n)
+}
+
+/* Activity counters at index zero cover the whole process. Per-function
+   slots measure direct work, so nested calls do not double count.
+   Stride = 64B: +0 contendedLocks, +8 waitNs, +16 maxWaitNs, +24 readBytes,
+                 +32 writeBytes, +40 sentBytes, +48 receivedBytes, +56 freedBytes. */
+fn activity_fields(inout a: Arena, inout b: ByteBuf, item: RawPtr) unsafe -> Unit {
+  field(inout a, inout b, ",\"contendedLocks\":", load_u64(item, 0usize))
+  field(inout a, inout b, ",\"waitNs\":", load_u64(item, 8usize))
+  field(inout a, inout b, ",\"maxWaitNs\":", load_u64(item, 16usize))
+  field(inout a, inout b, ",\"readBytes\":", load_u64(item, 24usize))
+  field(inout a, inout b, ",\"writeBytes\":", load_u64(item, 32usize))
+  field(inout a, inout b, ",\"sentBytes\":", load_u64(item, 40usize))
+  field(inout a, inout b, ",\"receivedBytes\":", load_u64(item, 48usize))
+  field(inout a, inout b, ",\"freedBytes\":", load_u64(item, 56usize))
+}
+
+fn record_wait(item: RawPtr, elapsed: U64) unsafe -> Unit {
+  add_total(item, 0usize, 1u64)
+  add_total(item, 8usize, elapsed)
+  if elapsed > load_u64(item, 16usize) { store_u64(item, 16usize, elapsed) }
+}
+
+/* Per-thread shadow stacks use one slot per entry event, with a bounded
+   hash table of stack heads. Read the child data once into private memory
+   before validating tags, indexing tables or computing totals. */
+fn report(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, data: RawPtr, records: RawPtr, rc: Int, timeline: Bool, limit: USize) unsafe -> ByteBuf {
+  let n = p.all_fns.len
+  let total = load_u64(data, 0usize)
+  let len = if total > to_u64(limit) { limit } else { to_usize(total) }
+  let totals = arena_calloc(inout a, (n + 1usize) * 48usize)
+  let activity = arena_calloc(inout a, (n + 1usize) * 64usize)
+  var waits = bbuf_new(inout a, 256usize)
+  var capacity = 16usize
+  while capacity < len * 2usize { capacity *= 2usize }
+  let mask = capacity - 1usize
+  let heads = arena_calloc(inout a, capacity * 24usize)
+  let frames = arena_calloc(inout a, (len + 1usize) * 40usize)
+  var b = bbuf_new(inout a, 4096usize + len * 48usize)
+  bbuf_lit(inout a, inout b, "{\"version\":1,\"exitCode\":")
+  bbuf_i64_dec(inout a, inout b, rc)
+  field(inout a, inout b, ",\"dropped\":", total - to_u64(len))
+  bbuf_lit(inout a, inout b, ",\"events\":[")
+  var start = 0u64
+  var stop = 0u64
+  var i = 0usize
+  while i < len {
+    let t = nanos(records, i * 64usize + 16usize)
+    if t != 0u64 && (start == 0u64 || t < start) { start = t }
+    if t > stop { stop = t }
+    i += 1usize
+  }
+  var malformed = 0u64
+  var threads = 0u64
+  var emitted = false
+  i = 0usize
+  while i < len {
+    let e = ptr_add(records, i * 64usize)
+    i += 1usize
+    let tag = load_u64(e, 0usize)
+    let tid = load_u64(e, 8usize)
+    let wall = nanos(e, 16usize)
+    let cpu = nanos(e, 32usize)
+    let special = tag >= to_u64(TRACE_WAIT) && tag <= to_u64(TRACE_FREE)
+    if tid == 0u64 || tid > 0xffffffffu64 || tag == 1u64 || (!special && tag / 2u64 > to_u64(n)) || wall == 0u64 || cpu == 0u64 {
+      malformed += 1u64
+      continue
+    }
+    let id = to_usize(tag / 2u64)
+    let key = to_usize(tid)
+    var slot = key & mask
+    let stride = ((key / capacity) * 2usize + 1usize) & mask
+    var probes = 0usize
+    while load_u64(heads, slot * 24usize) != 0u64 && load_u64(heads, slot * 24usize) != tid && probes < 64usize {
+      slot = (slot + stride) & mask
+      probes += 1usize
+    }
+    if probes == 64usize {
+      malformed += 1u64
+      continue
+    }
+    let head = ptr_add(heads, slot * 24usize)
+    if load_u64(head, 0usize) == 0u64 {
+      threads += 1u64
+      store_u64(head, 0usize, tid)
+    }
+    let top = to_usize(load_u64(head, 8usize))
+    let frame = ptr_add(frames, top * 40usize)
+    if special {
+      let owner = load_u64(frame, 0usize)
+      let item = ptr_add(activity, to_usize(owner) * 64usize)
+      if tag == to_u64(TRACE_WAIT) {
+        if load_u64(head, 16usize) != 0u64 { malformed += 1u64 }
+        store_u64(head, 16usize, to_u64(i))
+      } else if tag == to_u64(TRACE_LOCKED) {
+        let pending = to_usize(load_u64(head, 16usize))
+        store_u64(head, 16usize, 0u64)
+        if pending == 0usize {
+          malformed += 1u64
+          continue
+        }
+        let begin = ptr_add(records, (pending - 1usize) * 64usize)
+        let since = nanos(begin, 16usize)
+        if since > wall || load_u64(begin, 48usize) != load_u64(e, 48usize) {
+          malformed += 1u64
+          continue
+        }
+        let duration = wall - since
+        record_wait(activity, duration)
+        if owner != 0u64 { record_wait(item, duration) }
+        if timeline {
+          if waits.len > 0usize { bbuf_push(inout a, inout waits, 44u8) }
+          field(inout a, inout waits, "[", since - start)
+          field(inout a, inout waits, ",", duration)
+          field(inout a, inout waits, ",", tid)
+          field(inout a, inout waits, ",", owner)
+          bbuf_push(inout a, inout waits, 93u8)
+        }
+      } else if tag == to_u64(TRACE_FREE) {
+        let fbytes = load_u64(e, 48usize)
+        add_total(activity, 56usize, fbytes)
+        if owner != 0u64 { add_total(item, 56usize, fbytes) }
+      } else {
+        let count = load_u64(e, 48usize)
+        let off = 24usize + to_usize(tag - to_u64(TRACE_READ)) * 8usize
+        if count == 0u64 || count > 0x7fffffffu64 {
+          malformed += 1u64
+          continue
+        }
+        add_total(activity, off, count)
+        if owner != 0u64 { add_total(item, off, count) }
+      }
+      continue
+    }
+    var bytes = 0u64
+    if tag == 0u64 {
+      bytes = load_u64(e, 48usize)
+      let owner = to_usize(load_u64(frame, 0usize))
+      add_total(totals, owner * 48usize + 24usize, bytes)
+      add_total(totals, owner * 48usize + 32usize, 1u64)
+    } else if tag % 2u64 == 0u64 {
+      let next = ptr_add(frames, i * 40usize)
+      store_u64(next, 0usize, to_u64(id))
+      store_u64(next, 8usize, wall)
+      store_u64(next, 16usize, cpu)
+      store_u64(next, 24usize, to_u64(top))
+      store_u64(head, 8usize, to_u64(i))
+    } else {
+      if top == 0usize || load_u64(frame, 0usize) != to_u64(id) || wall < load_u64(frame, 8usize) || cpu < load_u64(frame, 16usize) {
+        malformed += 1u64
+        store_u64(head, 8usize, 0u64)
+        continue
+      }
+      let elapsed = wall - load_u64(frame, 8usize)
+      let used = cpu - load_u64(frame, 16usize)
+      let parent = load_u64(frame, 24usize)
+      let nested = load_u64(frame, 32usize)
+      store_u64(head, 8usize, parent)
+      if parent != 0u64 { add_total(frames, to_usize(parent) * 40usize + 32usize, used) }
+      add_total(totals, id * 48usize, elapsed)
+      add_total(totals, id * 48usize + 8usize, used)
+      if used >= nested { add_total(totals, id * 48usize + 16usize, used - nested) }
+      add_total(totals, id * 48usize + 40usize, 1u64)
+    }
+    if timeline {
+      if emitted { bbuf_push(inout a, inout b, 44u8) }
+      emitted = true
+      field(inout a, inout b, "[", wall - start)
+      field(inout a, inout b, ",", tid)
+      field(inout a, inout b, ",", tag)
+      field(inout a, inout b, ",", cpu)
+      if tag == 0u64 { field(inout a, inout b, ",", bytes) }
+      bbuf_push(inout a, inout b, 93u8)
+    }
+  }
+  bbuf_lit(inout a, inout b, "],\"waits\":[")
+  bbuf_append(inout a, inout b, waits.ptr, waits.len)
+  field(inout a, inout b, "],\"elapsedNs\":", stop - start)
+  activity_fields(inout a, inout b, activity)
+  /* Compute process-wide liveBytes = max(0, totalAllocated - totalFreed) */
+  var total_alloc: U64 = load_u64(totals, 24usize)
+  i = 1usize
+  while i <= n {
+    let ab = load_u64(totals, i * 48usize + 24usize)
+    if ab <= 0xffffffffffffffffu64 - total_alloc { total_alloc += ab }
+    else { total_alloc = 0xffffffffffffffffu64 }
+    i += 1usize
+  }
+  let total_freed = load_u64(activity, 56usize)
+  let total_live = if total_alloc >= total_freed { total_alloc - total_freed } else { 0u64 }
+  field(inout a, inout b, ",\"liveBytes\":", total_live)
+  field(inout a, inout b, ",\"threads\":", threads)
+  field(inout a, inout b, ",\"invalid\":", malformed)
+  field(inout a, inout b, ",\"unattributedBytes\":", load_u64(totals, 24usize))
+  bbuf_lit(inout a, inout b, ",\"functions\":[")
+  emitted = false
+  i = 0usize
+  while i < n {
+    let sid = u32vec_get(p.all_fns, i)
+    i += 1usize
+    let calls = load_u64(data, i * 8usize)
+    if calls == 0u64 { continue }
+    if emitted { bbuf_push(inout a, inout b, 44u8) }
+    emitted = true
+    let item = ast_get(ast, sym_get(p, sid).node_id)
+    let act_item = ptr_add(activity, i * 64usize)
+    let f_alloc = load_u64(totals, i * 48usize + 24usize)
+    let f_freed = load_u64(act_item, 56usize)
+    let f_live = if f_alloc >= f_freed { f_alloc - f_freed } else { 0u64 }
+    field(inout a, inout b, "{\"id\":", to_u64(i))
+    bbuf_lit(inout a, inout b, ",\"name\":")
+    json_push_str(inout a, inout b, bt_fn_name(it, ast, p, sid))
+    bbuf_lit(inout a, inout b, ",\"file\":")
+    json_push_str(inout a, inout b, ast_file_name(ast, item.file_id))
+    field(inout a, inout b, ",\"line\":", to_u64(item.s_line))
+    activity_fields(inout a, inout b, act_item)
+    field(inout a, inout b, ",\"calls\":", calls)
+    field(inout a, inout b, ",\"completed\":", load_u64(totals, i * 48usize + 40usize))
+    field(inout a, inout b, ",\"wallNs\":", load_u64(totals, i * 48usize))
+    field(inout a, inout b, ",\"cpuNs\":", load_u64(totals, i * 48usize + 8usize))
+    field(inout a, inout b, ",\"selfNs\":", load_u64(totals, i * 48usize + 16usize))
+    field(inout a, inout b, ",\"allocatedBytes\":", f_alloc)
+    field(inout a, inout b, ",\"liveBytes\":", f_live)
+    field(inout a, inout b, ",\"allocations\":", load_u64(totals, i * 48usize + 32usize))
+    bbuf_push(inout a, inout b, 125u8)
+  }
+  bbuf_lit(inout a, inout b, "]}\n")
+  b
+}
+
+fn same_file(x: RawPtr, y: RawPtr) unsafe -> Bool {
+  load_u64(x, 0usize) == load_u64(y, 0usize) && load_u64(x, 8usize) == load_u64(y, 8usize)
+}
+
+/* Validate before executing the workload. Publication still checks for
+   replacement by a symlink or special file after the run. */
+pub fn profile_output_ok(inout a: Arena, ref ast: Ast, dest: Str, other: Str) unsafe io -> Bool {
+  let st = arena_calloc(inout a, 256usize)
+  let src = arena_calloc(inout a, 256usize)
+  let rc = stat_path(dest.ptr, st, 256)
+  if rc == -2 {
+    if other.len == 0usize || !str_eq(path_basename(other), path_basename(dest)) { return true }
+    let parent = path_dirname(inout a, dest)
+    let second = path_dirname(inout a, other)
+    return stat_path(parent.ptr, st, 0) == 0 && stat_path(second.ptr, src, 0) == 0 && !same_file(st, src)
+  }
+  if rc != 0 || (load_u32(st, STAT_MODE_OFFSET) & S_IFMT) != S_IFREG { return false }
+  if other.len > 0usize && stat_path(other.ptr, src, 0) == 0 && same_file(st, src) { return false }
+  var i = 0u32
+  while i < ast.file_count {
+    let name = ast_file_name(ast, i)
+    if name.len > 0usize && load_u8(name.ptr, 0usize) != 60u8 {
+      let path = arena_strdup(inout a, name)
+      if stat_path(path.ptr, src, 0) == 0 && same_file(st, src) { return false }
+    }
+    i += 1u32
+  }
+  true
+}
+
+fn resolve_trace_limit(opt_limit: USize) unsafe -> USize {
+  if opt_limit > 0usize {
+    if opt_limit > TRACE_MAX_LIMIT { return TRACE_MAX_LIMIT }
+    return opt_limit
+  }
+  let env = mem_getenv("SWEAT_TRACE_MAX_EVENTS")
+  if env.len > 0usize {
+    var v: USize = 0usize
+    var i: USize = 0usize
+    var ok = true
+    while i < env.len {
+      let c = load_u8(env.ptr, i)
+      if c < 48u8 || c > 57u8 { ok = false; break }
+      v = v * 10usize + to_usize(c - 48u8)
+      if v > TRACE_MAX_LIMIT { v = TRACE_MAX_LIMIT; break }
+      i += 1usize
+    }
+    if ok && v > 0usize { return v }
+  }
+  TRACE_LIMIT
+}
+
+pub fn run_profile(
+  inout a: Arena, ref it: Interner, inout de: DiagEngine, ref ast: Ast, ref p: Program,
+  options: CodegenOpts, dest: Str, train: Str, timeline: Bool, studio: Bool,
+  target: Str, arg_start: USize
+) unsafe io -> Int {
+  let n = p.all_fns.len
+  /* Counter offsets must fit the signed disp32 used by trace_probe. */
+  if n >= 0x10000000usize {
+    write_lit(2, "sweat: too many functions for the profile counter table\n")
+    return 2
+  }
+  if !profile_output_ok(inout a, ast, dest, train) || (train.len > 0usize && !profile_output_ok(inout a, ast, train, dest)) {
+    write_lit(2, "sweat: unsafe profile output or input file conflict\n")
+    return 2
+  }
+  let limit = resolve_trace_limit(options.trace_limit)
+  let size = trace_bytes_limit(n, limit)
+  let title = str_lit("sweat-trace")
+  /* Linux x86-64 only. Seal the dimensions of the anonymous backing file
+     before exec. The generated entry point maps and immediately closes it. */
+  let fd = syscall(319, title.ptr, 2)
+  if fd < 3 || syscall(77, fd, size) != 0 || syscall(SYS_FCNTL, fd, 1033, 7) != 0 {
+    close_fd(fd)
+    write_lit(2, "sweat: cannot create sealed profile buffer\n")
+    return 2
+  }
+  var stg_path = bbuf_new(inout a, 128usize)
+  let tdir = tmp_dir_prefix(inout a)
+  bbuf_str(inout a, inout stg_path, tdir)
+  bbuf_lit(inout a, inout stg_path, "sweat-profile")
+  bbuf_push(inout a, inout stg_path, 0u8)
+  let staged = stage_output(inout a, Str(ptr: stg_path.ptr, len: stg_path.len - 1usize))
+  if staged.dir_fd < 0 {
+    close_fd(fd)
+    write_lit(2, "sweat: cannot stage profile executable\n")
+    return 2
+  }
+  var opts = options
+  opts.trace_fd = fd
+  opts.trace_limit = limit
+  let ok = codegen_emit_elf(inout a, it, inout de, ast, p, staged.file.ptr, opts)
+  diag_flush(de, 2)
+  let exe = open_program(staged.file)
+  discard_output(staged)
+  if !ok || de.error_count != 0u32 || exe < 0 {
+    close_fd(exe)
+    close_fd(fd)
+    write_lit(2, "sweat: cannot build profile executable\n")
+    return 1
+  }
+  let args = arena_calloc(inout a, (argc() - arg_start + 2usize) * 8usize)
+  let prog_arg0 = if target.len > 0usize { target } else { staged.file }
+  store_u64(args, 0usize, to_u64(int_from_ptr(prog_arg0.ptr)))
+  var i = arg_start
+  while i < argc() {
+    store_u64(args, (i - arg_start + 1usize) * 8usize, to_u64(int_from_ptr(argv(i))))
+    i += 1usize
+  }
+  let rc = exec_wait(inout a, exe, staged.file.ptr, args)
+  close_fd(exe)
+  let header = trace_header_bytes(n)
+  let counts = arena_alloc(inout a, header)
+  var got = read_exact(fd, counts, header)
+  var records = counts
+  if got {
+    let total = load_u64(counts, 0usize)
+    let count = if total > to_u64(limit) { limit } else { to_usize(total) }
+    records = arena_alloc(inout a, count * 64usize)
+    got = read_exact(fd, records, count * 64usize)
+  }
+  close_fd(fd)
+  if !got || load_u64(counts, 0usize) == 0u64 {
+    write_lit(2, "sweat: no profile data recorded\n")
+    if rc != 0 { return rc }
+    return 2
+  }
+  var b = report(inout a, it, ast, p, counts, records, rc, timeline || studio, limit)
+  if studio { b = studio_page(inout a, b) }
+  if !publish(inout a, dest, b) {
+    write_lit(2, "sweat: cannot write profile report\n")
+    return 2
+  }
+  write_lit(2, "sweat: wrote ")
+  write_str(2, dest)
+  write_lit(2, "\n")
+  if rc == 0 && train.len > 0usize && !save_pgo(inout a, it, ast, p, train, ptr_add(counts, 8usize)) {
+    write_lit(2, "sweat: cannot write PGO counters\n")
+    return 2
+  }
+  rc
+}
+
+/* =========================================================================
+   sweat profile --merge A.pgo B.pgo ... -o MERGED.pgo
+   ========================================================================= */
+
+fn prof_read_file(inout a: Arena, path_cstr: RawPtr, inout out_sz: USize) unsafe io -> RawPtr {
+  out_sz = 0usize
+  let fd = syscall(SYS_OPENAT, AT_FDCWD, path_cstr, O_CLOEXEC, 0)
+  if fd < 0 { return ptr_from_int(0usize) }
+  let st = arena_calloc(inout a, 256usize)
+  let fsz = file_size(fd, st)
+  if fsz <= 0 || fsz > 134217728 {
+    close_fd(fd)
+    return ptr_from_int(0usize)
+  }
+  let sz = to_usize(fsz)
+  let buf = arena_alloc(inout a, sz)
+  let ok = read_exact(fd, buf, sz)
+  close_fd(fd)
+  if !ok { return ptr_from_int(0usize) }
+  out_sz = sz
+  buf
+}
+
+pub fn run_pgo_merge(inout a: Arena, paths_ptr: RawPtr, path_cnt: USize, out_path: Str) unsafe io -> Int {
+  if path_cnt < 2usize || out_path.len == 0usize {
+    write_lit(2, "usage: sweat profile --merge <a.pgo> <b.pgo> [...] -o <merged.pgo>\n")
+    return 2
+  }
+  /* Read first file as reference */
+  let p0_ptr = ptr_from_int(to_usize(load_u64(paths_ptr, 0usize)))
+  let p0_len = to_usize(load_u64(paths_ptr, 8usize))
+  let p0 = arena_strdup(inout a, Str(ptr: p0_ptr, len: p0_len))
+  var sz0: USize = 0usize
+  let d0 = prof_read_file(inout a, p0.ptr, inout sz0)
+  if sz0 < 264usize || int_from_ptr(d0) == 0 {
+    write_lit(2, "sweat: cannot read PGO file: ")
+    write_str(2, p0)
+    write_lit(2, "\n")
+    return 2
+  }
+  let cs0 = sha512_hex_str(inout a, d0, sz0 - 128usize)
+  if !str_eq(cs0, Str(ptr: ptr_add(d0, sz0 - 128usize), len: 128usize)) {
+    write_lit(2, "sweat: corrupt PGO checksum: ")
+    write_str(2, p0)
+    write_lit(2, "\n")
+    return 2
+  }
+  let magic0 = Str(ptr: d0, len: 8usize)
+  let fp0 = Str(ptr: ptr_add(d0, 8usize), len: 128usize)
+  let is_v2 = str_eq(magic0, str_lit("SWPGO002"))
+  let is_v1 = str_eq(magic0, str_lit("SWPGO001"))
+  if !is_v2 && !is_v1 {
+    write_lit(2, "sweat: unsupported PGO magic in ")
+    write_str(2, p0)
+    write_lit(2, "\n")
+    return 2
+  }
+
+  if is_v1 {
+    let n = (sz0 - 264usize) / 8usize
+    let merged = arena_calloc(inout a, n * 8usize)
+    var k: USize = 0usize
+    while k < n {
+      store_u64(merged, k * 8usize, load_u64(d0, 136usize + k * 8usize))
+      k += 1usize
+    }
+    var pi: USize = 1usize
+    while pi < path_cnt {
+      let pp = ptr_from_int(to_usize(load_u64(paths_ptr, pi * 16usize)))
+      let pl = to_usize(load_u64(paths_ptr, pi * 16usize + 8usize))
+      let pstr = arena_strdup(inout a, Str(ptr: pp, len: pl))
+      var szi: USize = 0usize
+      let di = prof_read_file(inout a, pstr.ptr, inout szi)
+      if szi != sz0 || int_from_ptr(di) == 0 || !str_eq(Str(ptr: di, len: 8usize), magic0) || !str_eq(Str(ptr: ptr_add(di, 8usize), len: 128usize), fp0) {
+        write_lit(2, "sweat: incompatible PGO file: ")
+        write_str(2, pstr)
+        write_lit(2, "\n")
+        return 2
+      }
+      let csi = sha512_hex_str(inout a, di, szi - 128usize)
+      if !str_eq(csi, Str(ptr: ptr_add(di, szi - 128usize), len: 128usize)) {
+        write_lit(2, "sweat: corrupt PGO checksum: ")
+        write_str(2, pstr)
+        write_lit(2, "\n")
+        return 2
+      }
+      k = 0usize
+      while k < n {
+        add_total(merged, k * 8usize, load_u64(di, 136usize + k * 8usize))
+        k += 1usize
+      }
+      pi += 1usize
+    }
+    var out = bbuf_new(inout a, sz0)
+    bbuf_lit(inout a, inout out, "SWPGO001")
+    bbuf_str(inout a, inout out, fp0)
+    bbuf_append(inout a, inout out, merged, n * 8usize)
+    let ocs = sha512_hex_str(inout a, out.ptr, out.len)
+    bbuf_str(inout a, inout out, ocs)
+    if !publish(inout a, out_path, out) {
+      write_lit(2, "sweat: cannot write merged PGO file\n")
+      return 2
+    }
+    write_lit(2, "sweat: merged PGO profile -> ")
+    write_str(2, out_path)
+    write_lit(2, "\n")
+    return 0
+  }
+
+  /* SWPGO002 symbol-keyed merge */
+  let body_end0 = sz0 - 128usize
+  let n0 = to_usize(load_u64(d0, 136usize))
+  let names = arena_alloc(inout a, (n0 + 1usize) * 16usize)
+  let counts = arena_calloc(inout a, (n0 + 1usize) * 8usize)
+  var pos: USize = 144usize
+  var idx: USize = 0usize
+  while idx < n0 {
+    if pos + 12usize > body_end0 { return 2 }
+    let nlen = to_usize(load_u32(d0, pos))
+    let cnt = load_u64(d0, pos + 4usize)
+    pos += 12usize
+    if pos + nlen > body_end0 { return 2 }
+    store_u64(names, idx * 16usize, to_u64(int_from_ptr(ptr_add(d0, pos))))
+    store_u64(names, idx * 16usize + 8usize, to_u64(nlen))
+    store_u64(counts, idx * 8usize, cnt)
+    pos += nlen
+    idx += 1usize
+  }
+
+  var pi: USize = 1usize
+  while pi < path_cnt {
+    let pp = ptr_from_int(to_usize(load_u64(paths_ptr, pi * 16usize)))
+    let pl = to_usize(load_u64(paths_ptr, pi * 16usize + 8usize))
+    let pstr = arena_strdup(inout a, Str(ptr: pp, len: pl))
+    var szi: USize = 0usize
+    let di = prof_read_file(inout a, pstr.ptr, inout szi)
+    if szi < 272usize || int_from_ptr(di) == 0 || !str_eq(Str(ptr: di, len: 8usize), str_lit("SWPGO002")) {
+      write_lit(2, "sweat: incompatible or unreadable PGO file: ")
+      write_str(2, pstr)
+      write_lit(2, "\n")
+      return 2
+    }
+    let csi = sha512_hex_str(inout a, di, szi - 128usize)
+    if !str_eq(csi, Str(ptr: ptr_add(di, szi - 128usize), len: 128usize)) {
+      write_lit(2, "sweat: corrupt PGO checksum: ")
+      write_str(2, pstr)
+      write_lit(2, "\n")
+      return 2
+    }
+    if !str_eq(Str(ptr: ptr_add(di, 8usize), len: 128usize), fp0) {
+      write_lit(2, "sweat: PGO fingerprint mismatch: ")
+      write_str(2, pstr)
+      write_lit(2, "\n")
+      return 2
+    }
+    let be = szi - 128usize
+    let ni = to_usize(load_u64(di, 136usize))
+    var rp: USize = 144usize
+    var ri: USize = 0usize
+    while ri < ni {
+      if rp + 12usize > be { return 2 }
+      let nl = to_usize(load_u32(di, rp))
+      let cnt = load_u64(di, rp + 4usize)
+      rp += 12usize
+      if rp + nl > be { return 2 }
+      let rn = Str(ptr: ptr_add(di, rp), len: nl)
+      rp += nl
+      if ri < n0 {
+        let p0n = Str(ptr: ptr_from_int(to_usize(load_u64(names, ri * 16usize))), len: to_usize(load_u64(names, ri * 16usize + 8usize)))
+        if str_eq(rn, p0n) {
+          add_total(counts, ri * 8usize, cnt)
+          ri += 1usize
+          continue
+        }
+      }
+      var j: USize = 0usize
+      while j < n0 {
+        let p0n = Str(ptr: ptr_from_int(to_usize(load_u64(names, j * 16usize))), len: to_usize(load_u64(names, j * 16usize + 8usize)))
+        if str_eq(rn, p0n) {
+          add_total(counts, j * 8usize, cnt)
+          break
+        }
+        j += 1usize
+      }
+      ri += 1usize
+    }
+    pi += 1usize
+  }
+
+  var out = bbuf_new(inout a, sz0 + 64usize)
+  bbuf_lit(inout a, inout out, "SWPGO002")
+  bbuf_str(inout a, inout out, fp0)
+  bbuf_u64_le(inout a, inout out, to_u64(n0))
+  idx = 0usize
+  while idx < n0 {
+    let np = ptr_from_int(to_usize(load_u64(names, idx * 16usize)))
+    let nl = to_usize(load_u64(names, idx * 16usize + 8usize))
+    let cnt = load_u64(counts, idx * 8usize)
+    bbuf_u32_le(inout a, inout out, to_u32(nl))
+    bbuf_u64_le(inout a, inout out, cnt)
+    bbuf_append(inout a, inout out, np, nl)
+    idx += 1usize
+  }
+  let ocs = sha512_hex_str(inout a, out.ptr, out.len)
+  bbuf_str(inout a, inout out, ocs)
+  if !publish(inout a, out_path, out) {
+    write_lit(2, "sweat: cannot write merged PGO file\n")
+    return 2
+  }
+  write_lit(2, "sweat: merged PGO profile -> ")
+  write_str(2, out_path)
+  write_lit(2, "\n")
+  0
+}
+
+/* =========================================================================
+   sweat profile --diff OLD.json NEW.json [--json]
+   ========================================================================= */
+
+/* Parsed function entry: 64 bytes
+   +0 name_ptr, +8 name_len, +16 calls, +24 cpuNs, +32 selfNs, +40 wallNs, +48 allocBytes, +56 freedBytes */
+const PD_STRIDE: USize = 64usize
+
+fn pd_find_substr(hay: Str, start: USize, end: USize, needle: Str) unsafe -> USize {
+  if needle.len == 0usize || start + needle.len > end { return end }
+  var i = start
+  let lim = end - needle.len
+  while i <= lim {
+    var k: USize = 0usize
+    while k < needle.len && load_u8(hay.ptr, i + k) == load_u8(needle.ptr, k) { k += 1usize }
+    if k == needle.len { return i }
+    i += 1usize
+  }
+  end
+}
+
+fn pd_parse_u64_key(hay: Str, start: USize, end: USize, key: Str) unsafe -> U64 {
+  let pos = pd_find_substr(hay, start, end, key)
+  if pos >= end { return 0u64 }
+  var i = pos + key.len
+  while i < end && (load_u8(hay.ptr, i) == 32u8 || load_u8(hay.ptr, i) == 58u8) { i += 1usize }
+  var v: U64 = 0u64
+  while i < end {
+    let c = load_u8(hay.ptr, i)
+    if c < 48u8 || c > 57u8 { break }
+    v = v * 10u64 + to_u64(c - 48u8)
+    i += 1usize
+  }
+  v
+}
+
+fn pd_parse_str_key(hay: Str, start: USize, end: USize, key: Str) unsafe -> Str {
+  let pos = pd_find_substr(hay, start, end, key)
+  if pos >= end { return str_empty() }
+  var i = pos + key.len
+  while i < end && load_u8(hay.ptr, i) != 34u8 { i += 1usize }
+  if i >= end { return str_empty() }
+  i += 1usize
+  let s0 = i
+  while i < end && load_u8(hay.ptr, i) != 34u8 {
+    if load_u8(hay.ptr, i) == 92u8 && i + 1usize < end { i += 2usize }
+    else { i += 1usize }
+  }
+  Str(ptr: ptr_add(hay.ptr, s0), len: i - s0)
+}
+
+fn pd_parse_funcs(inout a: Arena, txt: Str, inout out_cnt: USize) unsafe -> RawPtr {
+  let arr_key = str_lit("\"functions\":[")
+  let a0 = pd_find_substr(txt, 0usize, txt.len, arr_key)
+  if a0 >= txt.len {
+    out_cnt = 0usize
+    return arena_calloc(inout a, PD_STRIDE)
+  }
+  var cap: USize = 64usize
+  var cnt: USize = 0usize
+  var buf = arena_calloc(inout a, cap * PD_STRIDE)
+  var pos = a0 + arr_key.len
+  while pos < txt.len {
+    let c = load_u8(txt.ptr, pos)
+    if c == 93u8 { break }
+    if c != 123u8 { pos += 1usize; continue }
+    let obj_start = pos
+    var obj_end = pos + 1usize
+    var in_s = false
+    while obj_end < txt.len {
+      let ch = load_u8(txt.ptr, obj_end)
+      if in_s {
+        if ch == 92u8 && obj_end + 1usize < txt.len { obj_end += 2usize; continue }
+        if ch == 34u8 { in_s = false }
+      } else {
+        if ch == 34u8 { in_s = true }
+        else if ch == 125u8 { break }
+      }
+      obj_end += 1usize
+    }
+    if cnt >= cap {
+      let ncap = cap * 2usize
+      let nb = arena_calloc(inout a, ncap * PD_STRIDE)
+      var bi: USize = 0usize
+      while bi < cnt * PD_STRIDE {
+        store_u64(nb, bi, load_u64(buf, bi))
+        bi += 8usize
+      }
+      buf = nb
+      cap = ncap
+    }
+    let nm = pd_parse_str_key(txt, obj_start, obj_end, str_lit("\"name\":"))
+    let off = cnt * PD_STRIDE
+    store_u64(buf, off + 0usize, to_u64(int_from_ptr(nm.ptr)))
+    store_u64(buf, off + 8usize, to_u64(nm.len))
+    store_u64(buf, off + 16usize, pd_parse_u64_key(txt, obj_start, obj_end, str_lit("\"calls\":")))
+    store_u64(buf, off + 24usize, pd_parse_u64_key(txt, obj_start, obj_end, str_lit("\"cpuNs\":")))
+    store_u64(buf, off + 32usize, pd_parse_u64_key(txt, obj_start, obj_end, str_lit("\"selfNs\":")))
+    store_u64(buf, off + 40usize, pd_parse_u64_key(txt, obj_start, obj_end, str_lit("\"wallNs\":")))
+    store_u64(buf, off + 48usize, pd_parse_u64_key(txt, obj_start, obj_end, str_lit("\"allocatedBytes\":")))
+    store_u64(buf, off + 56usize, pd_parse_u64_key(txt, obj_start, obj_end, str_lit("\"freedBytes\":")))
+    cnt += 1usize
+    pos = obj_end + 1usize
+  }
+  out_cnt = cnt
+  buf
+}
+
+fn pd_signed_delta(new_v: U64, old_v: U64) -> Int {
+  if new_v >= old_v { to_int(new_v - old_v) }
+  else { 0 - to_int(old_v - new_v) }
+}
+
+fn pd_fmt_pct(inout a: Arena, inout b: ByteBuf, old_v: U64, new_v: U64) unsafe -> Unit {
+  if old_v == 0u64 {
+    if new_v == 0u64 { bbuf_lit(inout a, inout b, "0.0%") }
+    else { bbuf_lit(inout a, inout b, "+inf%") }
+    return
+  }
+  let diff = pd_signed_delta(new_v, old_v)
+  let neg = diff < 0
+  let mag = if neg { to_u64(0 - diff) } else { to_u64(diff) }
+  let pct10 = (mag * 1000u64) / old_v
+  if neg { bbuf_push(inout a, inout b, 45u8) }
+  else { bbuf_push(inout a, inout b, 43u8) }
+  bbuf_u64_dec(inout a, inout b, pct10 / 10u64)
+  bbuf_push(inout a, inout b, 46u8)
+  bbuf_u64_dec(inout a, inout b, pct10 % 10u64)
+  bbuf_push(inout a, inout b, 37u8)
+}
+
+pub fn run_profile_diff(inout a: Arena, old_path: Str, new_path: Str, force_json: Bool) unsafe io -> Int {
+  var sz_old: USize = 0usize
+  let p_old = arena_strdup(inout a, old_path)
+  let b_old = prof_read_file(inout a, p_old.ptr, inout sz_old)
+  if sz_old == 0usize || int_from_ptr(b_old) == 0 {
+    write_lit(2, "sweat: cannot read baseline profile: ")
+    write_str(2, old_path)
+    write_lit(2, "\n")
+    return 2
+  }
+  var sz_new: USize = 0usize
+  let p_new = arena_strdup(inout a, new_path)
+  let b_new = prof_read_file(inout a, p_new.ptr, inout sz_new)
+  if sz_new == 0usize || int_from_ptr(b_new) == 0 {
+    write_lit(2, "sweat: cannot read candidate profile: ")
+    write_str(2, new_path)
+    write_lit(2, "\n")
+    return 2
+  }
+  let t_old = Str(ptr: b_old, len: sz_old)
+  let t_new = Str(ptr: b_new, len: sz_new)
+  let el_old = pd_parse_u64_key(t_old, 0usize, t_old.len, str_lit("\"elapsedNs\":"))
+  let el_new = pd_parse_u64_key(t_new, 0usize, t_new.len, str_lit("\"elapsedNs\":"))
+  var n_old: USize = 0usize
+  var n_new: USize = 0usize
+  let f_old = pd_parse_funcs(inout a, t_old, inout n_old)
+  let f_new = pd_parse_funcs(inout a, t_new, inout n_new)
+
+  /* Build union list of functions (max n_old + n_new), stride 96B:
+     +0 nm_ptr, +8 nm_len, +16 old_cpu, +24 new_cpu, +32 old_self, +40 new_self,
+     +48 old_alloc, +56 new_alloc, +64 old_calls, +72 new_calls, +80 abs_dcpu */
+  let max_rows = n_old + n_new + 1usize
+  let rows = arena_calloc(inout a, max_rows * 96usize)
+  var rcnt: USize = 0usize
+  var i: USize = 0usize
+  while i < n_new {
+    let off = i * PD_STRIDE
+    let np = ptr_from_int(to_usize(load_u64(f_new, off)))
+    let nl = to_usize(load_u64(f_new, off + 8usize))
+    let nm = Str(ptr: np, len: nl)
+    var old_cpu: U64 = 0u64
+    var old_self: U64 = 0u64
+    var old_alloc: U64 = 0u64
+    var old_calls: U64 = 0u64
+    var j: USize = 0usize
+    while j < n_old {
+      let oo = j * PD_STRIDE
+      let onm = Str(ptr: ptr_from_int(to_usize(load_u64(f_old, oo))), len: to_usize(load_u64(f_old, oo + 8usize)))
+      if str_eq(nm, onm) {
+        old_calls = load_u64(f_old, oo + 16usize)
+        old_cpu = load_u64(f_old, oo + 24usize)
+        old_self = load_u64(f_old, oo + 32usize)
+        old_alloc = load_u64(f_old, oo + 48usize)
+        break
+      }
+      j += 1usize
+    }
+    let new_calls = load_u64(f_new, off + 16usize)
+    let new_cpu = load_u64(f_new, off + 24usize)
+    let new_self = load_u64(f_new, off + 32usize)
+    let new_alloc = load_u64(f_new, off + 48usize)
+    let dcpu = if new_cpu >= old_cpu { new_cpu - old_cpu } else { old_cpu - new_cpu }
+    let ro = rcnt * 96usize
+    store_u64(rows, ro + 0usize, to_u64(int_from_ptr(np)))
+    store_u64(rows, ro + 8usize, to_u64(nl))
+    store_u64(rows, ro + 16usize, old_cpu)
+    store_u64(rows, ro + 24usize, new_cpu)
+    store_u64(rows, ro + 32usize, old_self)
+    store_u64(rows, ro + 40usize, new_self)
+    store_u64(rows, ro + 48usize, old_alloc)
+    store_u64(rows, ro + 56usize, new_alloc)
+    store_u64(rows, ro + 64usize, old_calls)
+    store_u64(rows, ro + 72usize, new_calls)
+    store_u64(rows, ro + 80usize, dcpu)
+    rcnt += 1usize
+    i += 1usize
+  }
+  /* Add functions present only in old */
+  i = 0usize
+  while i < n_old {
+    let oo = i * PD_STRIDE
+    let np = ptr_from_int(to_usize(load_u64(f_old, oo)))
+    let nl = to_usize(load_u64(f_old, oo + 8usize))
+    let nm = Str(ptr: np, len: nl)
+    var found = false
+    var j: USize = 0usize
+    while j < n_new {
+      let no = j * PD_STRIDE
+      let nnm = Str(ptr: ptr_from_int(to_usize(load_u64(f_new, no))), len: to_usize(load_u64(f_new, no + 8usize)))
+      if str_eq(nm, nnm) { found = true; break }
+      j += 1usize
+    }
+    if !found {
+      let old_calls = load_u64(f_old, oo + 16usize)
+      let old_cpu = load_u64(f_old, oo + 24usize)
+      let old_self = load_u64(f_old, oo + 32usize)
+      let old_alloc = load_u64(f_old, oo + 48usize)
+      let ro = rcnt * 96usize
+      store_u64(rows, ro + 0usize, to_u64(int_from_ptr(np)))
+      store_u64(rows, ro + 8usize, to_u64(nl))
+      store_u64(rows, ro + 16usize, old_cpu)
+      store_u64(rows, ro + 24usize, 0u64)
+      store_u64(rows, ro + 32usize, old_self)
+      store_u64(rows, ro + 40usize, 0u64)
+      store_u64(rows, ro + 48usize, old_alloc)
+      store_u64(rows, ro + 56usize, 0u64)
+      store_u64(rows, ro + 64usize, old_calls)
+      store_u64(rows, ro + 72usize, 0u64)
+      store_u64(rows, ro + 80usize, old_cpu)
+      rcnt += 1usize
+    }
+    i += 1usize
+  }
+
+  /* Sort rows descending by abs_dcpu */
+  var si: USize = 0usize
+  while si + 1usize < rcnt {
+    var best = si
+    var sj = si + 1usize
+    while sj < rcnt {
+      if load_u64(rows, sj * 96usize + 80usize) > load_u64(rows, best * 96usize + 80usize) { best = sj }
+      sj += 1usize
+    }
+    if best != si {
+      var k: USize = 0usize
+      while k < 96usize {
+        let tmp = load_u64(rows, si * 96usize + k)
+        store_u64(rows, si * 96usize + k, load_u64(rows, best * 96usize + k))
+        store_u64(rows, best * 96usize + k, tmp)
+        k += 8usize
+      }
+    }
+    si += 1usize
+  }
+
+  var out = bbuf_new(inout a, 4096usize)
+  if force_json {
+    bbuf_lit(inout a, inout out, "{\"kind\":\"profile_diff\",\"old\":")
+    json_push_str(inout a, inout out, old_path)
+    bbuf_lit(inout a, inout out, ",\"new\":")
+    json_push_str(inout a, inout out, new_path)
+    field(inout a, inout out, ",\"oldElapsedNs\":", el_old)
+    field(inout a, inout out, ",\"newElapsedNs\":", el_new)
+    bbuf_lit(inout a, inout out, ",\"deltaElapsedNs\":")
+    bbuf_i64_dec(inout a, inout out, pd_signed_delta(el_new, el_old))
+    bbuf_lit(inout a, inout out, ",\"functions\":[")
+    i = 0usize
+    while i < rcnt {
+      if i > 0usize { bbuf_push(inout a, inout out, 44u8) }
+      let ro = i * 96usize
+      let nm = Str(ptr: ptr_from_int(to_usize(load_u64(rows, ro))), len: to_usize(load_u64(rows, ro + 8usize)))
+      let o_cpu = load_u64(rows, ro + 16usize)
+      let n_cpu = load_u64(rows, ro + 24usize)
+      let o_self = load_u64(rows, ro + 32usize)
+      let n_self = load_u64(rows, ro + 40usize)
+      let o_al = load_u64(rows, ro + 48usize)
+      let n_al = load_u64(rows, ro + 56usize)
+      let o_c = load_u64(rows, ro + 64usize)
+      let n_c = load_u64(rows, ro + 72usize)
+      bbuf_lit(inout a, inout out, "{\"name\":")
+      json_push_str(inout a, inout out, nm)
+      field(inout a, inout out, ",\"oldCalls\":", o_c)
+      field(inout a, inout out, ",\"newCalls\":", n_c)
+      field(inout a, inout out, ",\"oldCpuNs\":", o_cpu)
+      field(inout a, inout out, ",\"newCpuNs\":", n_cpu)
+      bbuf_lit(inout a, inout out, ",\"deltaCpuNs\":")
+      bbuf_i64_dec(inout a, inout out, pd_signed_delta(n_cpu, o_cpu))
+      field(inout a, inout out, ",\"oldSelfNs\":", o_self)
+      field(inout a, inout out, ",\"newSelfNs\":", n_self)
+      bbuf_lit(inout a, inout out, ",\"deltaSelfNs\":")
+      bbuf_i64_dec(inout a, inout out, pd_signed_delta(n_self, o_self))
+      field(inout a, inout out, ",\"oldAllocatedBytes\":", o_al)
+      field(inout a, inout out, ",\"newAllocatedBytes\":", n_al)
+      bbuf_lit(inout a, inout out, ",\"deltaAllocatedBytes\":")
+      bbuf_i64_dec(inout a, inout out, pd_signed_delta(n_al, o_al))
+      bbuf_push(inout a, inout out, 125u8)
+      i += 1usize
+    }
+    bbuf_lit(inout a, inout out, "]}\n")
+  } else {
+    bbuf_lit(inout a, inout out, "Profile diff: ")
+    bbuf_str(inout a, inout out, old_path)
+    bbuf_lit(inout a, inout out, " -> ")
+    bbuf_str(inout a, inout out, new_path)
+    bbuf_lit(inout a, inout out, "\nElapsed: ")
+    bbuf_u64_dec(inout a, inout out, el_old)
+    bbuf_lit(inout a, inout out, " ns -> ")
+    bbuf_u64_dec(inout a, inout out, el_new)
+    bbuf_lit(inout a, inout out, " ns (")
+    pd_fmt_pct(inout a, inout out, el_old, el_new)
+    bbuf_lit(inout a, inout out, ")\n\nFunction | Old CPU ns | New CPU ns | Delta CPU | Delta Self | Delta Alloc B\n")
+    i = 0usize
+    while i < rcnt {
+      let ro = i * 96usize
+      let nm = Str(ptr: ptr_from_int(to_usize(load_u64(rows, ro))), len: to_usize(load_u64(rows, ro + 8usize)))
+      let o_cpu = load_u64(rows, ro + 16usize)
+      let n_cpu = load_u64(rows, ro + 24usize)
+      let o_self = load_u64(rows, ro + 32usize)
+      let n_self = load_u64(rows, ro + 40usize)
+      let o_al = load_u64(rows, ro + 48usize)
+      let n_al = load_u64(rows, ro + 56usize)
+      bbuf_str(inout a, inout out, nm)
+      bbuf_lit(inout a, inout out, " | ")
+      bbuf_u64_dec(inout a, inout out, o_cpu)
+      bbuf_lit(inout a, inout out, " | ")
+      bbuf_u64_dec(inout a, inout out, n_cpu)
+      bbuf_lit(inout a, inout out, " | ")
+      bbuf_i64_dec(inout a, inout out, pd_signed_delta(n_cpu, o_cpu))
+      bbuf_lit(inout a, inout out, " (")
+      pd_fmt_pct(inout a, inout out, o_cpu, n_cpu)
+      bbuf_lit(inout a, inout out, ") | ")
+      bbuf_i64_dec(inout a, inout out, pd_signed_delta(n_self, o_self))
+      bbuf_lit(inout a, inout out, " | ")
+      bbuf_i64_dec(inout a, inout out, pd_signed_delta(n_al, o_al))
+      bbuf_push(inout a, inout out, 10u8)
+      i += 1usize
+    }
+  }
+  write_str(1, Str(ptr: out.ptr, len: out.len))
+  0
+}

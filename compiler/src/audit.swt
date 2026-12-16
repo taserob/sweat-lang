@@ -1,0 +1,875 @@
+module sweatc.audit
+
+use std.rt (argc, argv, syscall, load_u8, load_u32, store_u32, to_u64, to_usize, to_u32)
+use sweatc.host (SYS_OPENAT, SYS_READ, O_DIRECTORY, O_NOFOLLOW, STAT_MODE_OFFSET)
+use sweatc.sys (
+  AT_FDCWD, O_CLOEXEC, S_IFMT, S_IFREG, ptr_add, null_ptr, path_exists, close_fd, file_size, read_exact, write_all
+)
+use sweatc.mem (
+  Arena, Str, ByteBuf, U32Vec, Interner, arena_alloc, arena_calloc, arena_strdup, arena_join_path,
+  str_lit, str_empty, str_eq, str_eq_lit, str_from_cstr, str_cmp, str_starts_with, utf8_validate,
+  sha512_hex_str, fast_hash64, u32vec_new, u32vec_push, u32vec_get, interner_new, interner_intern,
+  bbuf_new, bbuf_lit, bbuf_str, bbuf_u64_dec, write_lit, write_str
+)
+use sweatc.ws_ai (ws_expand_member_pat, ws_str_list_get, ws_get_cwd)
+use sweatc.pkg_doc (
+  DepList, deplist_new, deplist_push, deplist_find, deplist_name, deplist_path, deplist_sha,
+  resolve_dep_dir, normalize_path_str, json_push_esc, path_dirname
+)
+
+/* Offline audit. Nothing in the graph is built, executed or downloaded.
+Keep data immutable after validation, in the compiler's arena. */
+pub fn part(s: Str, start: USize, end: USize) unsafe -> Str {
+  Str(ptr: ptr_add(s.ptr, start), len: end - start)
+}
+
+pub fn at(s: Str, i: USize) unsafe -> U8 {
+  if i < s.len { load_u8(s.ptr, i) } else { 0u8 }
+}
+
+fn digit(c: U8) -> Bool {
+  c >= 48u8 && c <= 57u8
+}
+
+fn letter(c: U8) -> Bool {
+  (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+pub fn valid_name(s: Str) unsafe -> Bool {
+  if s.len == 0usize || s.len > 128usize { return false }
+  var i = 0usize
+  while i < s.len {
+    let c = at(s, i)
+    if !letter(c) && !digit(c) && c != 95u8 && !(i > 0usize && (c == 45u8 || c == 46u8)) {
+      return false
+    }
+    i += 1usize
+  }
+  true
+}
+
+/* Compare SemVer without converting numbers to machine integers. */
+pub fn digits_end(s: Str, i: USize) unsafe -> USize {
+  var p = i
+  while digit(at(s, p)) { p += 1usize }
+  p
+}
+
+fn id_end(s: Str, i: USize) unsafe -> USize {
+  var p = i
+  while letter(at(s, p)) || digit(at(s, p)) || at(s, p) == 45u8 { p += 1usize }
+  p
+}
+
+pub fn valid_version(s: Str) unsafe -> Bool {
+  if s.len > 128usize { return false }
+  var p = 0usize
+  var k = 0usize
+  while k < 3usize {
+    if k > 0usize {
+      if at(s, p) != 46u8 { return false }
+      p += 1usize
+    }
+    let end = digits_end(s, p)
+    if end == p || (end > p + 1usize && at(s, p) == 48u8) { return false }
+    p = end
+    k += 1usize
+  }
+  var build = false
+  while p < s.len {
+    if at(s, p) == 43u8 && !build {
+      build = true
+    } else if at(s, p) != 45u8 || build {
+      return false
+    }
+    loop {
+      p += 1usize
+      let end = id_end(s, p)
+      if end == p || (!build && end > p + 1usize && at(s, p) == 48u8 && digits_end(s, p) == end) {
+        return false
+      }
+      p = end
+      if at(s, p) != 46u8 { break }
+    }
+  }
+  true
+}
+
+fn compare_id(x: Str, y: Str) unsafe -> Int {
+  let xn = digits_end(x, 0usize) == x.len
+  let yn = digits_end(y, 0usize) == y.len
+  if xn != yn { return if xn { -1 } else { 1 } }
+  if xn && x.len != y.len { return if x.len < y.len { -1 } else { 1 } }
+  str_cmp(x, y)
+}
+
+pub fn version_cmp(x: Str, y: Str) unsafe -> Int {
+  var i = 0usize
+  var j = 0usize
+  var k = 0usize
+  loop {
+    let xe = if k < 3usize { digits_end(x, i) } else { id_end(x, i) }
+    let ye = if k < 3usize { digits_end(y, j) } else { id_end(y, j) }
+    let cmp = compare_id(part(x, i, xe), part(y, j, ye))
+    if cmp != 0 { return cmp }
+    if k == 2usize {
+      let xp = at(x, xe) == 45u8
+      let yp = at(y, ye) == 45u8
+      if xp != yp { return if xp { -1 } else { 1 } }
+      if !xp { return 0 }
+    } else if k > 2usize {
+      let more_x = at(x, xe) == 46u8
+      let more_y = at(y, ye) == 46u8
+      if more_x != more_y { return if more_x { 1 } else { -1 } }
+      if !more_x { return 0 }
+    }
+    i = xe + 1usize
+    j = ye + 1usize
+    k += 1usize
+  }
+}
+
+/* Records and intervals borrow slices of the same feed. Bucket heads and
+links are one-based, so a zeroed table represents empty chains. */
+struct Feed {
+  records: DepList
+  intervals: DepList
+  buckets: RawPtr
+  links: U32Vec
+}
+
+fn bucket(name: Str) unsafe -> USize {
+  to_usize(fast_hash64(name.ptr, name.len) & 65535u64) * 4usize
+}
+
+fn field(s: Str, inout p: USize) unsafe -> Str {
+  let start = p
+  while p < s.len && at(s, p) != 32u8 && at(s, p) != 10u8 && at(s, p) != 13u8 {
+    p += 1usize
+  }
+  let out = part(s, start, p)
+  if at(s, p) == 32u8 { p += 1usize }
+  out
+}
+
+fn line_end(s: Str, inout p: USize) unsafe -> Bool {
+  if p == 0usize || at(s, p - 1usize) == 32u8 { return false }
+  if at(s, p) == 13u8 { p += 1usize }
+  if at(s, p) != 10u8 { return false }
+  p += 1usize
+  true
+}
+
+fn feed_add_record(inout a: Arena, inout f: Feed, inout ids: Interner, id: Str, level: Str, name: Str, first: Str, fixed: Str) unsafe -> Bool {
+  if !valid_name(id) || !valid_name(name) { return false }
+  if !str_eq_lit(level, "low") && !str_eq_lit(level, "moderate") && !str_eq_lit(level, "high") && !str_eq_lit(level, "critical") { return false }
+  if !str_eq_lit(first, "*") && !valid_version(first) { return false }
+  if !str_eq_lit(fixed, "*") && !valid_version(fixed) { return false }
+  if !str_eq_lit(first, "*") && !str_eq_lit(fixed, "*") && version_cmp(first, fixed) >= 0 {
+    return false
+  }
+  if to_usize(interner_intern(inout a, inout ids, id)) != f.records.len + 1usize { return false }
+  deplist_push(inout a, inout f.records, id, name, level)
+  deplist_push(inout a, inout f.intervals, first, fixed, str_empty())
+  let off = bucket(name)
+  u32vec_push(inout a, inout f.links, load_u32(f.buckets, off))
+  store_u32(f.buckets, off, to_u32(f.records.len))
+  true
+}
+
+fn read_json_feed(inout a: Arena, s: Str, inout f: Feed) unsafe -> Bool {
+  var top = deplist_new(inout a)
+  if !object(inout a, s, inout top) { return false }
+  let arr = lookup(top, "advisories")
+  if arr.len < 2usize || at(arr, 0usize) != 91u8 { return false }
+  var p: USize = 1usize
+  ws(arr, inout p)
+  if at(arr, p) == 93u8 { return false }
+  var ids = interner_new(inout a)
+  var item_fields = deplist_new(inout a)
+  loop {
+    ws(arr, inout p)
+    if at(arr, p) != 123u8 { return false }
+    let es = p
+    item_fields.len = 0usize
+    if !container(inout a, arr, inout p, inout item_fields, 0usize) { return false }
+    let id = plain(lookup(item_fields, "id"))
+    let level = plain(lookup(item_fields, "severity"))
+    let name = plain(lookup(item_fields, "package"))
+    let raw_intro = lookup(item_fields, "introduced")
+    let raw_fix = lookup(item_fields, "fixed")
+    let first = if raw_intro.len == 0usize || str_eq_lit(raw_intro, "null") { str_lit("*") } else { plain(raw_intro) }
+    let fixed = if raw_fix.len == 0usize || str_eq_lit(raw_fix, "null") { str_lit("*") } else { plain(raw_fix) }
+    if !feed_add_record(inout a, inout f, inout ids, id, level, name, first, fixed) { return false }
+    ws(arr, inout p)
+    if at(arr, p) == 93u8 {
+      p += 1usize
+      ws(arr, inout p)
+      return p == arr.len && f.records.len > 0usize
+    }
+    if at(arr, p) != 44u8 { return false }
+    p += 1usize
+    if es >= p { return false }
+  }
+}
+
+fn read_feed(inout a: Arena, s: Str, inout f: Feed) unsafe -> Bool {
+  var p = 0usize
+  ws(s, inout p)
+  if at(s, p) == 123u8 { return read_json_feed(inout a, s, inout f) }
+  p = 0usize
+  if !str_eq_lit(field(s, inout p), "sweat-advisories-v1") { return false }
+  let count = field(s, inout p)
+  if count.len == 0usize || count.len > 5usize || at(count, 0usize) == 48u8 || !line_end(s, inout p) {
+    return false
+  }
+  var n = 0usize
+  var i = 0usize
+  while i < count.len {
+    let c = at(count, i)
+    if !digit(c) { return false }
+    n = n * 10usize + to_usize(c - 48u8)
+    i += 1usize
+  }
+  var ids = interner_new(inout a)
+  while f.records.len < n {
+    let id = field(s, inout p)
+    let level = field(s, inout p)
+    let name = field(s, inout p)
+    let first = field(s, inout p)
+    let fixed = field(s, inout p)
+    if !line_end(s, inout p) || !feed_add_record(inout a, inout f, inout ids, id, level, name, first, fixed) { return false }
+  }
+  p == s.len
+}
+
+fn pinned(pin: Str, digest: Str) unsafe -> Bool {
+  if pin.len != 128usize { return false }
+  var i = 0usize
+  while i < pin.len {
+    var c = at(pin, i)
+    if c >= 65u8 && c <= 70u8 { c += 32u8 }
+    if c != at(digest, i) { return false }
+    i += 1usize
+  }
+  true
+}
+
+/* The build scanner deliberately tolerates partial documents. An audit cannot
+report success after scanning only a prefix of a malformed manifest. Validate
+object boundaries, nesting and keys before following dependency paths. */
+fn ws(s: Str, inout p: USize) unsafe -> Unit {
+  loop {
+    let c = at(s, p)
+    if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return }
+    p += 1usize
+  }
+}
+
+fn string_end(s: Str, inout p: USize, allow_escape: Bool) unsafe -> Bool {
+  if at(s, p) != 34u8 { return false }
+  p += 1usize
+  while p < s.len {
+    let c = at(s, p)
+    p += 1usize
+    if c == 34u8 { return true }
+    if c < 32u8 || c == 127u8 { return false }
+    if c == 92u8 {
+      if !allow_escape { return false }
+      let e = at(s, p)
+      if e == 117u8 {
+        var i = 0usize
+        while i < 4usize {
+          p += 1usize
+          let h = at(s, p)
+          if !digit(h) && !(h >= 65u8 && h <= 70u8) && !(h >= 97u8 && h <= 102u8) { return false }
+          i += 1usize
+        }
+      } else if e != 34u8 && e != 47u8 && e != 92u8 && e != 98u8 && e != 102u8 && e != 110u8 && e != 114u8 && e != 116u8 {
+        return false
+      }
+      p += 1usize
+    }
+  }
+  false
+}
+
+fn scalar(s: Str, inout p: USize) unsafe -> Bool {
+  if at(s, p) == 34u8 { return string_end(s, inout p, true) }
+  if letter(at(s, p)) {
+    let start = p
+    while letter(at(s, p)) { p += 1usize }
+    let val = part(s, start, p)
+    return str_eq_lit(val, "true") || str_eq_lit(val, "false") || str_eq_lit(val, "null")
+  }
+  if at(s, p) == 45u8 { p += 1usize }
+  if !digit(at(s, p)) { return false }
+  if at(s, p) == 48u8 { p += 1usize } else { p = digits_end(s, p) }
+  if at(s, p) == 46u8 {
+    p += 1usize
+    if !digit(at(s, p)) { return false }
+    p = digits_end(s, p)
+  }
+  if at(s, p) == 101u8 || at(s, p) == 69u8 {
+    p += 1usize
+    if at(s, p) == 43u8 || at(s, p) == 45u8 { p += 1usize }
+    if !digit(at(s, p)) { return false }
+    p = digits_end(s, p)
+  }
+  true
+}
+
+/* Reuse the same field stack across nested values. An object's fields
+remain available to the caller until that caller restores the length. */
+fn container(inout a: Arena, s: Str, inout p: USize, inout fields: DepList, depth: USize) unsafe -> Bool {
+  if depth > 32usize { return false }
+  let obj = at(s, p) == 123u8
+  let end = if obj { 125u8 } else { 93u8 }
+  p += 1usize
+  ws(s, inout p)
+  let start = fields.len
+  if at(s, p) == end {
+    p += 1usize
+    return true
+  }
+  loop {
+    var key = str_empty()
+    if obj {
+      let ks = p
+      if !string_end(s, inout p, false) { return false }
+      key = part(s, ks + 1usize, p - 1usize)
+      if key.len > 128usize || fields.len - start >= 512usize { return false }
+      var j = start
+      while j < fields.len {
+        if str_eq(deplist_name(fields, j), key) { return false }
+        j += 1usize
+      }
+      ws(s, inout p)
+      if at(s, p) != 58u8 { return false }
+      p += 1usize
+      ws(s, inout p)
+    }
+    let vs = p
+    if at(s, p) == 123u8 || at(s, p) == 91u8 {
+      let saved = fields.len
+      if !container(inout a, s, inout p, inout fields, depth + 1usize) { return false }
+      fields.len = saved
+    } else if !scalar(s, inout p) {
+      return false
+    }
+    if obj { deplist_push(inout a, inout fields, key, part(s, vs, p), str_empty()) }
+    ws(s, inout p)
+    if at(s, p) == end {
+      p += 1usize
+      return true
+    }
+    if at(s, p) != 44u8 { return false }
+    p += 1usize
+    ws(s, inout p)
+  }
+}
+
+pub fn object(inout a: Arena, s: Str, inout fields: DepList) unsafe -> Bool {
+  var p = 0usize
+  fields.len = 0usize
+  ws(s, inout p)
+  if at(s, p) != 123u8 || !container(inout a, s, inout p, inout fields, 0usize) { return false }
+  ws(s, inout p)
+  p == s.len
+}
+
+pub fn lookup(ref fields: DepList, key: String) unsafe -> Str {
+  let i = deplist_find(fields, str_lit(key))
+  if i < fields.len { deplist_path(fields, i) } else { str_empty() }
+}
+
+/* Ambiguous escape handling in different manifest readers must not change
+which package, version or file the audit sees. */
+pub fn plain(s: Str) unsafe -> Str {
+  var p = 0usize
+  if !string_end(s, inout p, false) || p != s.len { return str_empty() }
+  part(s, 1usize, s.len - 1usize)
+}
+
+pub fn small_path(path: Str) unsafe -> Bool {
+  if path.len == 0usize || path.len >= 4096usize { return false }
+  var i = 0usize
+  var segments = 1usize
+  while i < path.len {
+    let c = at(path, i)
+    if c < 32u8 || c == 127u8 { return false }
+    if c == 47u8 { segments += 1usize }
+    i += 1usize
+  }
+  segments <= 256usize
+}
+
+/* Open each directory by descriptor. Never follow a symlink, block on a
+FIFO, allocate from an unchecked st_size, or silently accept a short read. */
+pub fn read_local(inout a: Arena, path: Str, max_bytes: USize) unsafe io -> Str {
+  if !small_path(path) { return str_empty() }
+  var dir = AT_FDCWD
+  var i = 0usize
+  var start = 0usize
+  while i < path.len {
+    if at(path, i) == 47u8 {
+      if i == 0usize || i > start {
+        let end = if i == 0usize { 1usize } else { i }
+        let seg = arena_strdup(inout a, part(path, start, end))
+        let next = syscall(SYS_OPENAT, dir, seg.ptr, O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW, 0)
+        close_fd(dir)
+        if next < 0 { return str_empty() }
+        dir = next
+      }
+      start = i + 1usize
+    }
+    i += 1usize
+  }
+  let fd = syscall(SYS_OPENAT, dir, ptr_add(path.ptr, start), O_CLOEXEC | O_NOFOLLOW | 2048, 0)
+  close_fd(dir)
+  if fd < 0 { return str_empty() }
+  let st = arena_alloc(inout a, 256usize)
+  let len = file_size(fd, st)
+  if len <= 0 || to_usize(len) > max_bytes || (load_u32(st, STAT_MODE_OFFSET) & S_IFMT) != S_IFREG {
+    close_fd(fd)
+    return str_empty()
+  }
+  let buf = arena_alloc(inout a, to_usize(len))
+  let ok = read_exact(fd, buf, to_usize(len)) && syscall(SYS_READ, fd, st, 1) == 0
+  close_fd(fd)
+  if !ok || utf8_validate(buf, to_usize(len)) >= 0 { return str_empty() }
+  Str(ptr: buf, len: to_usize(len))
+}
+
+struct Graph {
+  root: Str
+  workspace: Str
+  allow_unversioned: Bool
+  members: DepList
+  inherited: DepList
+  cache: DepList
+  seen: DepList
+  checked: DepList
+  active: DepList
+  bytes: USize
+  edges: USize
+}
+
+fn manifest(inout a: Arena, inout g: Graph, dir: Str, inout fields: DepList) unsafe io -> Bool {
+  let idx = deplist_find(g.cache, dir)
+  var data = str_empty()
+  if idx < g.cache.len {
+    data = deplist_path(g.cache, idx)
+  } else {
+    if g.cache.len >= 2048usize { return false }
+    let path = arena_join_path(inout a, dir, str_lit("sweat.json"))
+    data = read_local(inout a, path, 1048576usize)
+    g.bytes += data.len
+    if g.bytes > 16777216usize || data.len == 0usize { return false }
+    deplist_push(inout a, inout g.cache, dir, data, str_empty())
+  }
+  object(inout a, data, inout fields)
+}
+
+fn member_paths(inout a: Arena, root: Str, arr: Str, exclude: Bool, inout paths: DepList) unsafe io -> Bool {
+  if at(arr, 0usize) != 91u8 { return false }
+  let st = arena_alloc(inout a, 256usize)
+  var p = 1usize
+  var count = 0usize
+  var found = null_ptr()
+  var len = 0usize
+  var cap = 0usize
+  ws(arr, inout p)
+  while at(arr, p) != 93u8 {
+    let start = p
+    if count >= 512usize || !string_end(arr, inout p, false) { return false }
+    let pat = part(arr, start + 1usize, p - 1usize)
+    if !small_path(pat) { return false }
+    if exclude {
+      deplist_push(inout a, inout paths, pat, str_empty(), str_empty())
+    } else {
+      if !ws_expand_member_pat(inout a, root, pat, st, inout found, inout len, inout cap) || len > 4096usize {
+        return false
+      }
+    }
+    count += 1usize
+    ws(arr, inout p)
+    if at(arr, p) == 44u8 {
+      p += 1usize
+      ws(arr, inout p)
+    }
+  }
+  var i = 0usize
+  while i < len {
+    let rel = ws_str_list_get(found, i)
+    if deplist_find(paths, rel) >= paths.len {
+      deplist_push(inout a, inout paths, rel, str_empty(), str_empty())
+    }
+    i += 1usize
+  }
+  true
+}
+
+fn load_workspace(inout a: Arena, inout g: Graph, dir: Str, raw: Str) unsafe io -> Bool {
+  var fields = deplist_new(inout a)
+  if !object(inout a, raw, inout fields) { return false }
+  let exclude = lookup(fields, "exclude")
+  let members = lookup(fields, "members")
+  var deps = lookup(fields, "dependencies")
+  let alt = lookup(fields, "deps")
+  if deps.len > 0usize && alt.len > 0usize { return false }
+  if deps.len == 0usize { deps = alt }
+  if deps.len > 0usize && !object(inout a, deps, inout g.inherited) { return false }
+  var skip = deplist_new(inout a)
+  var paths = deplist_new(inout a)
+  if exclude.len > 0usize && !member_paths(inout a, dir, exclude, true, inout skip) { return false }
+  if !member_paths(inout a, dir, members, false, inout paths) { return false }
+  var i = 0usize
+  while i < paths.len {
+    let rel = deplist_name(paths, i)
+    i += 1usize
+    if deplist_find(skip, rel) < skip.len { continue }
+    let joined = arena_join_path(inout a, dir, rel)
+    if !small_path(joined) { return false }
+    let member = normalize_path_str(inout a, joined)
+    if !manifest(inout a, inout g, member, inout fields) { return false }
+    let name = plain(lookup(fields, "name"))
+    if !valid_name(name) || deplist_find(g.members, name) < g.members.len { return false }
+    deplist_push(inout a, inout g.members, name, member, str_empty())
+  }
+  g.workspace = dir
+  g.members.len > 0usize
+}
+
+/* Match the compiler's six-level ancestor search. Load only when a member
+requests an inherited dependency or an explicit workspace audit. */
+fn ancestor(inout a: Arena, inout g: Graph) unsafe io -> Bool {
+  var dir = g.root
+  var fields = deplist_new(inout a)
+  var depth = 0usize
+  let st = arena_alloc(inout a, 256usize)
+  while depth < 6usize {
+    let par = path_dirname(inout a, dir)
+    if str_eq(par, dir) { return false }
+    dir = par
+    depth += 1usize
+    let path = arena_join_path(inout a, dir, str_lit("sweat.json"))
+    if !path_exists(path.ptr, st) { continue }
+    if !manifest(inout a, inout g, dir, inout fields) { return false }
+    let raw = lookup(fields, "workspace")
+    if raw.len == 0usize { continue }
+    if !load_workspace(inout a, inout g, dir, raw) { return false }
+    var i = 0usize
+    while i < g.members.len {
+      if str_eq(deplist_path(g.members, i), g.root) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  false
+}
+
+fn dep_dir(inout a: Arena, dir: Str, path: Str) unsafe -> Str {
+  if !small_path(path) || !small_path(arena_join_path(inout a, dir, path)) { return str_empty() }
+  resolve_dep_dir(inout a, dir, path)
+}
+
+fn resolve(inout a: Arena, inout g: Graph, dir: Str, name: Str, val: Str, inout opts: DepList) unsafe io -> Str {
+  var dep = plain(val)
+  if at(val, 0usize) == 123u8 {
+    if !object(inout a, val, inout opts) { return str_empty() }
+    let inherited = lookup(opts, "workspace")
+    let path = lookup(opts, "path")
+    if inherited.len > 0usize && !str_eq_lit(inherited, "true") && !str_eq_lit(inherited, "false") { return str_empty() }
+    if path.len > 0usize {
+      if str_eq_lit(inherited, "true") { return str_empty() }
+      return dep_dir(inout a, dir, plain(path))
+    }
+  } else if !str_eq_lit(dep, "workspace") && !str_eq_lit(val, "true") {
+    return dep_dir(inout a, dir, dep)
+  }
+  if g.workspace.len == 0usize && !ancestor(inout a, inout g) { return str_empty() }
+  let idx = deplist_find(g.inherited, name)
+  if idx < g.inherited.len {
+    let entry = deplist_path(g.inherited, idx)
+    dep = plain(entry)
+    if at(entry, 0usize) == 123u8 {
+      if !object(inout a, entry, inout opts) { return str_empty() }
+      dep = plain(lookup(opts, "path"))
+    }
+    return dep_dir(inout a, g.workspace, dep)
+  }
+  let member = deplist_find(g.members, name)
+  if member < g.members.len { deplist_path(g.members, member) } else { str_empty() }
+}
+
+fn visit(inout a: Arena, inout g: Graph, dir: Str) unsafe io -> Bool {
+  if deplist_find(g.active, dir) < g.active.len { return false }
+  let idx = deplist_find(g.seen, dir)
+  let known = idx < g.seen.len
+  var fields = deplist_new(inout a)
+  var name = str_empty()
+  var version = str_empty()
+  if idx < g.seen.len {
+    name = deplist_path(g.seen, idx)
+    version = deplist_sha(g.seen, idx)
+  } else {
+    if g.active.len >= 64usize || !manifest(inout a, inout g, dir, inout fields) {
+      write_lit(2, "sweat audit: unreadable or invalid manifest in ")
+      write_str(2, dir)
+      write_lit(2, "\n")
+      return false
+    }
+    name = plain(lookup(fields, "name"))
+    version = plain(lookup(fields, "version"))
+    if !valid_name(name) && !str_eq(dir, g.workspace) { return false }
+    if lookup(fields, "workspace").len > 0usize && !str_eq(dir, g.workspace) { return false }
+    deplist_push(inout a, inout g.seen, dir, name, version)
+  }
+  if g.active.len > 0usize && deplist_find(g.checked, dir) >= g.checked.len {
+    if !valid_name(name) || !valid_version(version) {
+      if g.allow_unversioned && valid_name(name) && version.len == 0usize {
+        /* Opt-in skip for local unversioned path dependencies */
+      } else {
+        write_lit(2, "sweat audit: missing dependency name or invalid SemVer version in ")
+        write_str(2, dir)
+        write_lit(2, "\n")
+        return false
+      }
+    } else {
+      deplist_push(inout a, inout g.checked, dir, name, version)
+    }
+  }
+  if known { return true }
+  var deps = lookup(fields, "dependencies")
+  let alt = lookup(fields, "deps")
+  if deps.len > 0usize && alt.len > 0usize { return false }
+  if deps.len == 0usize { deps = alt }
+  if deps.len == 0usize { return true }
+  if !object(inout a, deps, inout fields) { return false }
+  deplist_push(inout a, inout g.active, dir, name, version)
+  var opts = deplist_new(inout a)
+  var i = 0usize
+  while i < fields.len {
+    g.edges += 1usize
+    let alias = deplist_name(fields, i)
+    if g.edges > 8192usize || !valid_name(alias) { return false }
+    let next = resolve(inout a, inout g, dir, alias, deplist_path(fields, i), inout opts)
+    if next.len == 0usize || !visit(inout a, inout g, next) { return false }
+    i += 1usize
+  }
+  g.active.len -= 1usize
+  true
+}
+
+fn collect(inout a: Arena, inout g: Graph, all: Bool) unsafe io -> Bool {
+  var fields = deplist_new(inout a)
+  if !manifest(inout a, inout g, g.root, inout fields) { return false }
+  let raw = lookup(fields, "workspace")
+  if raw.len > 0usize {
+    if !load_workspace(inout a, inout g, g.root, raw) { return false }
+  } else if all {
+    if !ancestor(inout a, inout g) { return false }
+  } else {
+    return visit(inout a, inout g, g.root)
+  }
+  if !visit(inout a, inout g, g.workspace) { return false }
+  var i = 0usize
+  while i < g.members.len {
+    let member = deplist_path(g.members, i)
+    if !visit(inout a, inout g, member) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn finding(inout a: Arena, inout b: ByteBuf, json: Bool, name: Str, version: Str, id: Str, level: Str, fixed: Str) unsafe -> Unit {
+  if json {
+    bbuf_lit(inout a, inout b, "{\"package\":")
+    json_push_esc(inout a, inout b, name)
+    bbuf_lit(inout a, inout b, ",\"version\":")
+    json_push_esc(inout a, inout b, version)
+    bbuf_lit(inout a, inout b, ",\"id\":")
+    json_push_esc(inout a, inout b, id)
+    bbuf_lit(inout a, inout b, ",\"severity\":")
+    json_push_esc(inout a, inout b, level)
+    bbuf_lit(inout a, inout b, ",\"fixed\":")
+    if str_eq_lit(fixed, "*") {
+      bbuf_lit(inout a, inout b, "null")
+    } else {
+      json_push_esc(inout a, inout b, fixed)
+    }
+    bbuf_lit(inout a, inout b, "}")
+  } else {
+    bbuf_str(inout a, inout b, id)
+    bbuf_lit(inout a, inout b, " ")
+    bbuf_str(inout a, inout b, level)
+    bbuf_lit(inout a, inout b, " ")
+    bbuf_str(inout a, inout b, name)
+    bbuf_lit(inout a, inout b, "@")
+    bbuf_str(inout a, inout b, version)
+    if str_eq_lit(fixed, "*") {
+      bbuf_lit(inout a, inout b, " (no known fix)")
+    } else {
+      bbuf_lit(inout a, inout b, " (fixed in ")
+      bbuf_str(inout a, inout b, fixed)
+      bbuf_lit(inout a, inout b, ")")
+    }
+    bbuf_lit(inout a, inout b, "\n")
+  }
+}
+
+fn report(inout a: Arena, ref seen: DepList, ref f: Feed, ref ignored: DepList, digest: Str, json: Bool) unsafe io -> Int {
+  var b = bbuf_new(inout a, 1024usize)
+  if json {
+    bbuf_lit(inout a, inout b, "{\"feed_sha512\":")
+    json_push_esc(inout a, inout b, digest)
+    bbuf_lit(inout a, inout b, ",\"findings\":[")
+  }
+  var i = 0usize
+  var hits = 0usize
+  var checks = 0usize
+  while i < seen.len {
+    let name = deplist_path(seen, i)
+    let version = deplist_sha(seen, i)
+    var cur = load_u32(f.buckets, bucket(name))
+    while cur != 0u32 {
+      let r = to_usize(cur) - 1usize
+      cur = u32vec_get(f.links, r)
+      checks += 1usize
+      if checks > 2000000usize {
+        write_lit(2, "sweat audit: too many candidate advisories\n")
+        return 2
+      }
+      if !str_eq(name, deplist_path(f.records, r)) { continue }
+      let adv_id = deplist_name(f.records, r)
+      if deplist_find(ignored, adv_id) < ignored.len { continue }
+      let first = deplist_name(f.intervals, r)
+      let fixed = deplist_path(f.intervals, r)
+      if !str_eq_lit(first, "*") && version_cmp(version, first) < 0 { continue }
+      if !str_eq_lit(fixed, "*") && version_cmp(version, fixed) >= 0 { continue }
+      if hits >= 10000usize {
+        write_lit(2, "sweat audit: too many findings\n")
+        return 2
+      }
+      if json && hits > 0usize { bbuf_lit(inout a, inout b, ",") }
+      finding(inout a, inout b, json, name, version, adv_id, deplist_sha(f.records, r), fixed)
+      hits += 1usize
+    }
+    i += 1usize
+  }
+  if json {
+    bbuf_lit(inout a, inout b, "],\"dependencies\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(seen.len))
+    bbuf_lit(inout a, inout b, ",\"advisories\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(f.records.len))
+    bbuf_lit(inout a, inout b, "}\n")
+  } else {
+    bbuf_u64_dec(inout a, inout b, to_u64(seen.len))
+    bbuf_lit(inout a, inout b, " dependencies checked against ")
+    bbuf_u64_dec(inout a, inout b, to_u64(f.records.len))
+    bbuf_lit(inout a, inout b, " advisories, ")
+    bbuf_u64_dec(inout a, inout b, to_u64(hits))
+    bbuf_lit(inout a, inout b, " findings\n")
+  }
+  if !write_all(1, b.ptr, b.len) { return 2 }
+  if hits > 0usize { 1 } else { 0 }
+}
+
+fn usage() unsafe io -> Int {
+  write_lit(2, "Usage: sweat audit [dir] [--workspace] --advisories FILE [--sha512 HEX] [--ignore ID]... [--allow-unversioned] [--json|--human]\n")
+  2
+}
+
+pub fn run_audit_cmd(inout a: Arena) unsafe io -> Int {
+  var i = 2usize
+  var root = str_empty()
+  var path = str_empty()
+  var pin = str_empty()
+  var ignored = deplist_new(inout a)
+  var allow_unversioned = false
+  var json = false
+  var mode = false
+  var all = false
+  while i < argc() {
+    let arg = str_from_cstr(argv(i))
+    i += 1usize
+    if arg.len == 0usize { return usage() }
+    if str_eq_lit(arg, "--help") || str_eq_lit(arg, "-h") {
+      write_lit(1, "Usage: sweat audit [dir] [--workspace] --advisories FILE [--sha512 HEX] [--ignore ID]... [--allow-unversioned] [--json|--human]\n")
+      return 0
+    } else if str_eq_lit(arg, "--workspace") && !all {
+      all = true
+    } else if str_eq_lit(arg, "--allow-unversioned") && !allow_unversioned {
+      allow_unversioned = true
+    } else if str_eq_lit(arg, "--json") || str_eq_lit(arg, "--human") {
+      if mode { return usage() }
+      mode = true
+      json = str_eq_lit(arg, "--json")
+    } else if str_starts_with(arg, "--advisories=") && path.len == 0usize {
+      let val = part(arg, 13usize, arg.len)
+      if val.len == 0usize { return usage() }
+      path = val
+    } else if str_starts_with(arg, "--sha512=") && pin.len == 0usize {
+      let val = part(arg, 9usize, arg.len)
+      if val.len == 0usize { return usage() }
+      pin = val
+    } else if str_starts_with(arg, "--ignore=") {
+      let val = part(arg, 9usize, arg.len)
+      if !valid_name(val) { return usage() }
+      deplist_push(inout a, inout ignored, val, str_empty(), str_empty())
+    } else if str_eq_lit(arg, "--ignore") {
+      if i >= argc() { return usage() }
+      let val = str_from_cstr(argv(i))
+      if !valid_name(val) { return usage() }
+      i += 1usize
+      deplist_push(inout a, inout ignored, val, str_empty(), str_empty())
+    } else if str_eq_lit(arg, "--advisories") || str_eq_lit(arg, "--sha512") {
+      if i >= argc() { return usage() }
+      let val = str_from_cstr(argv(i))
+      if val.len == 0usize || str_starts_with(val, "-") { return usage() }
+      i += 1usize
+      if str_eq_lit(arg, "--advisories") && path.len == 0usize {
+        path = val
+      } else if str_eq_lit(arg, "--sha512") && pin.len == 0usize {
+        pin = val
+      } else { return usage() }
+    } else if root.len == 0usize && !str_starts_with(arg, "-") {
+      root = arg
+    } else { return usage() }
+  }
+  if root.len == 0usize { root = str_lit(".") }
+  if path.len == 0usize || !small_path(root) { return usage() }
+  let data = read_local(inout a, path, 8388608usize)
+  if data.len == 0usize {
+    write_lit(2, "sweat audit: unreadable or empty advisory feed\n")
+    return 2
+  }
+  let digest = sha512_hex_str(inout a, data.ptr, data.len)
+  if pin.len > 0usize && !pinned(pin, digest) {
+    write_lit(2, "sweat audit: advisory SHA-512 mismatch\n")
+    return 2
+  }
+  var f = Feed(records: deplist_new(inout a), intervals: deplist_new(inout a), buckets: arena_calloc(inout a, 262144usize), links: u32vec_new(inout a, 32usize))
+  if !read_feed(inout a, data, inout f) {
+    write_lit(2, "sweat audit: invalid advisory feed\n")
+    return 2
+  }
+  if at(root, 0usize) != 47u8 {
+    let cwd = ws_get_cwd(inout a)
+    root = arena_join_path(inout a, cwd, root)
+    if at(root, 0usize) != 47u8 || !small_path(root) { return usage() }
+  }
+  var g = Graph(
+    root: normalize_path_str(inout a, root), workspace: str_empty(),
+    allow_unversioned: allow_unversioned,
+    members: deplist_new(inout a), inherited: deplist_new(inout a),
+    cache: deplist_new(inout a), seen: deplist_new(inout a), checked: deplist_new(inout a),
+    active: deplist_new(inout a), bytes: 0usize, edges: 0usize
+  )
+  if !collect(inout a, inout g, all) {
+    write_lit(2, "sweat audit: cannot resolve complete dependency graph\n")
+    return 2
+  }
+  report(inout a, g.checked, f, ignored, digest, json)
+}

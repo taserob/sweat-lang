@@ -1,0 +1,353 @@
+@forbid(unsafe)
+module spack.base
+
+use spack.model (Stage, Entry, Layer, scratch, digest, image_path, put, forget, remove_entry, MAX_BYTES, MAX_UNPACKED, MAX_ENTRIES)
+use spack.headers (no_owners, read_owners, padded)
+use std.archive (TarReader, TarEntry)
+use std.compress (gzip_decompress, zstd_decompress)
+use std.fs (Directory)
+use std.io (BufReader)
+use std.json (JsonDoc, parse_unique_bounded, J_ARR, J_OBJ, J_NULL)
+use std.path (basename, dirname, join)
+use std.rt (to_usize)
+use std.unicode (is_valid_utf8)
+
+/// Maximum size of each layout, index, manifest and config document.
+pub const MAX_METADATA: USize = 4194304usize
+const TAR: String = "application/vnd.oci.image.layer.v1.tar"
+
+/// A content reference with its declared SHA-256 digest and byte count.
+pub struct Descriptor {
+  pub media: String
+  pub hash: String
+  pub size: USize
+}
+
+/// Require a JSON object member.
+pub fn field(ref doc: JsonDoc, id: Int, key: String) fails String -> Int {
+  let node = doc.obj_get(id, key) else { fail "base image is missing " + key }
+  node
+}
+
+fn text(ref doc: JsonDoc, id: Int, key: String) fails String -> String {
+  let node = field(doc, id, key)?
+  let value = doc.as_str(node) else { fail "expected a string for " + key }
+  value
+}
+
+/// Require an array and return its element IDs.
+pub fn array(ref doc: JsonDoc, id: Int, key: String) fails String -> List[Int] {
+  let node = field(doc, id, key)?
+  if doc.nodes[to_usize(node)].kind != J_ARR { fail "expected an array for " + key }
+  doc.nodes[to_usize(node)].items
+}
+
+/// Both OCI and Docker manifests must declare schema version two.
+pub fn schema(ref doc: JsonDoc) fails String -> Unit {
+  let v = field(doc, doc.root, "schemaVersion")?
+  if doc.as_int(v).unwrap_or(0) != 2 { fail "expected image schema version 2" }
+}
+
+/// Validate a content digest before using its hexadecimal part as a filename.
+pub fn check_hash(hash: String) fails String -> Unit {
+  if hash.len() != 71usize || !hash.starts_with("sha256:") { fail "expected SHA-256 descriptor" }
+  for i in 7usize..hash.len() {
+    let c = hash.byte_at(i)
+    if !(c >= 48u8 && c <= 57u8) && !(c >= 97u8 && c <= 102u8) { fail "invalid SHA-256 descriptor" }
+  }
+}
+
+/// Decode a descriptor from an image index or manifest.
+pub fn descriptor(ref doc: JsonDoc, id: Int) fails String -> Descriptor {
+  let hash = text(doc, id, "digest")?
+  check_hash(hash)?
+  let n = field(doc, id, "size")?
+  let size = doc.as_u64(n) else { fail "invalid descriptor size" }
+  let media = text(doc, id, "mediaType")?
+  Descriptor(media: media, hash: hash, size: to_usize(size))
+}
+
+/// Select the first matching Linux manifest in an image index.
+pub fn manifest_for(ref doc: JsonDoc, arch: String) fails String -> Descriptor {
+  schema(doc)?
+  let manifests = array(doc, doc.root, "manifests")?
+  var fallback = -1
+  for id in manifests {
+    let media = text(doc, id, "mediaType")?
+    if media != "application/vnd.oci.image.manifest.v1+json" && media != "application/vnd.docker.distribution.manifest.v2+json" { continue }
+    let platform = doc.obj_get(id, "platform") else {
+      if fallback == -1 { fallback = id }
+      continue
+    }
+    if text(doc, platform, "os")? == "linux" && text(doc, platform, "architecture")? == arch {
+      return descriptor(doc, id)?
+    }
+  }
+  // Some single-platform layouts omit platform. Also check the actual config.
+  if fallback != -1 { return descriptor(doc, fallback)? }
+  fail "no base image for linux/" + arch
+}
+
+/// Read one regular file under a pinned directory without following links.
+pub fn read_child(ref parent: Directory, name: String, limit: USize) io fails String -> Bytes {
+  var input = BufReader.open_regular_at(parent.as_raw_fd(), name) else { fail "cannot open regular base file " + name }
+  let result = input.read_all_bytes_bounded(limit)
+  input.close()
+  let data = result else { fail "cannot read base file or size exceeds limit " + name }
+  data
+}
+
+/// Verify both byte count and digest before using a cached blob.
+pub fn blob(ref blobs: Directory, ref spec: Descriptor, limit: USize) io fails String -> Bytes {
+  check_hash(spec.hash)?
+  if spec.size > limit { fail "base blob exceeds size limit " + spec.hash }
+  let data = read_child(blobs, spec.hash.slice(7usize, 71usize), spec.size)?
+  if data.len() != spec.size { fail "base blob size mismatch " + spec.hash }
+  if digest(data) != spec.hash { fail "base blob digest mismatch " + spec.hash }
+  data
+}
+
+/// Bound image metadata and reject ambiguous duplicate object keys.
+pub fn document(ref data: Bytes) fails String -> JsonDoc {
+  if data.len() > MAX_METADATA { fail "image document exceeds 4 MiB" }
+  parse_unique_bounded(data.as_string(), 65536usize)?
+}
+
+fn runtime(ref doc: JsonDoc) fails String -> JsonDoc {
+  let node = doc.obj_get(doc.root, "config") else { return JsonDoc.empty_object() }
+  let kind = doc.nodes[to_usize(node)].kind
+  if kind == J_NULL { return JsonDoc.empty_object() }
+  if kind != J_OBJ { fail "invalid base runtime config" }
+  for key in ["Env", "Cmd", "Entrypoint", "Shell", "OnBuild"] {
+    let id = doc.obj_get(node, key) else { continue }
+    if doc.nodes[to_usize(id)].kind == J_NULL { continue }
+    let values = array(doc, node, key)?
+    if key == "OnBuild" && !values.is_empty() { fail "unsupported base ONBUILD instructions" }
+    for value in values {
+      let s = doc.as_str(value) else { fail "invalid base config " + key }
+      if s.contains("\0") { fail "NUL in base config " + key }
+      if key == "Env" && (!s.contains("=") || s.starts_with("=")) { fail "invalid base Env" }
+    }
+  }
+  for key in ["WorkingDir", "User", "StopSignal"] {
+    let id = doc.obj_get(node, key) else { continue }
+    if doc.nodes[to_usize(id)].kind == J_NULL { continue }
+    let s = text(doc, node, key)?
+    if s.contains("\0") { fail "NUL in base config " + key }
+    if key == "WorkingDir" && !s.is_empty() {
+      if !s.starts_with("/") { fail "expected absolute base WorkingDir" }
+      let _ = image_path("/", s)?
+    }
+  }
+  for key in ["Labels", "ExposedPorts", "Volumes"] {
+    let id = doc.obj_get(node, key) else { continue }
+    let ty = doc.nodes[to_usize(id)].kind
+    if ty != J_NULL && ty != J_OBJ { fail "invalid base config " + key }
+  }
+  parse_unique_bounded(doc.serialize_node(node), 65536usize)?
+}
+
+fn layer_media(media: String) fails String -> String {
+  if media == TAR || media == TAR + "+gzip" || media == TAR + "+zstd" { return media }
+  if media == "application/vnd.docker.image.rootfs.diff.tar.gzip" { return TAR + "+gzip" }
+  if media == "application/vnd.docker.image.rootfs.diff.tar" { return TAR }
+  fail "unsupported base layer media type " + media
+}
+
+fn unpack(ref data: Bytes, media: String, limit: USize) fails String -> Bytes {
+  if limit < 1024usize { fail "base layers exceed 512 MiB" }
+  if media == TAR + "+gzip" { return gzip_decompress(data, limit)? }
+  if media == TAR + "+zstd" { return zstd_decompress(data, limit)? }
+  if data.len() > limit { fail "base layers exceed 512 MiB" }
+  data
+}
+
+// Whiteouts affect only lower layers, even when their records appear after
+// replacement files in the tar. Remove whole subtrees in one pass.
+fn hidden(path: String, ref deleted: Set[String], ref opaque: Set[String]) -> Bool {
+  if deleted.contains(path) { return true }
+  var parent = dirname(path)
+  loop {
+    if deleted.contains(parent) || opaque.contains(parent) { return true }
+    if parent == "/" { return false }
+    parent = dirname(parent)
+  }
+}
+
+fn layer_paths(inout stage: Stage, ref items: List[TarEntry], dirty: Bool) fails String -> List[String] {
+  var paths: List[String] = List.empty()
+  var seen: Set[String] = Set.empty()
+  var deleted: Set[String] = Set.empty()
+  var opaque: Set[String] = Set.empty()
+  for item in items {
+    let name = item.name
+    if name.is_empty() || name.starts_with("/") || name.len() > 4094usize || !is_valid_utf8(name.as_bytes()) {
+      fail "invalid base layer path"
+    }
+    let leaf = basename(name)
+    var path = ""
+    if leaf.starts_with(".wh.") {
+      let regular = match item.kind { .file { true } _ { false } }
+      if !regular || item.size != 0u64 || leaf.len() > 255usize { fail "invalid base whiteout" }
+      let parent = image_path("/", dirname(name))?
+      path = join(parent, leaf)
+      if leaf == ".wh..wh..opq" {
+        let _ = opaque.insert(parent)
+      } else {
+        let victim = leaf.slice(4usize, leaf.len())
+        if victim.is_empty() || victim == "." { fail "invalid base whiteout" }
+        let _ = deleted.insert(image_path(parent, victim)?)
+      }
+      paths.push("")
+    } else {
+      path = image_path("/", name)?
+      paths.push(path)
+      let dir = match item.kind { .dir { true } _ { false } }
+      if !dir && name.ends_with("/") { fail "invalid directory entry " + name }
+      match stage.files.get(path) {
+        .some(old) {
+          if old.dir != dir { let _ = deleted.insert(path) }
+        }
+        .none {}
+      }
+    }
+    if !seen.insert(path) { fail "duplicate base layer entry " + path }
+  }
+  if !deleted.is_empty() || !opaque.is_empty() {
+    if dirty && !stage.tree.is_empty() {
+      for path in deleted.to_list() { let _ = stage.removed.insert(path) }
+    }
+    for path in stage.files.keys() {
+      if hidden(path, deleted, opaque) {
+        if dirty { remove_entry(inout stage, path) }
+        else { forget(inout stage, path) }
+      }
+    }
+  }
+  paths
+}
+
+fn entry(ref stage: Stage, ref item: TarEntry, uid: U32, gid: U32) fails String -> Entry {
+  var dir = false
+  var link = ""
+  match item.kind {
+    .dir { dir = true }
+    .file {}
+    .symlink {
+      link = item.link_name
+      if link.is_empty() || link.len() > 4095usize || link.contains("\0") || !is_valid_utf8(link.as_bytes()) {
+        fail "invalid base symlink"
+      }
+    }
+    .hardlink {
+      if item.link_name.starts_with("/") { fail "absolute base hardlink" }
+      let target = image_path("/", item.link_name)?
+      let file = stage.files.get(target) else { fail "missing hardlink target " + target }
+      if file.dir || !file.link.is_empty() { fail "expected regular hardlink target " + target }
+      return file
+    }
+    .other { fail "unsupported base layer file type " + item.name }
+  }
+  // Stage lookups are an in-memory view for COPY, never a host extraction.
+  // The exact metadata, including ownership, stays in the original layer.
+  Entry(data: item.data, mode: item.mode & 511u32, dir: dir, link: link, uid: uid, gid: gid, dirty: false)
+}
+
+/// Apply an imported layer or replay a cached RUN as pending changes.
+pub fn merge(inout stage: Stage, ref raw: Bytes, inout remaining: USize, dirty: Bool) fails String -> Unit {
+  if raw.len() < 1024usize || raw.len() % 512usize != 0usize { fail "truncated base layer" }
+  let reader = TarReader.new(raw)
+  let items = reader.entries()?
+  if items.len() > remaining { fail "too many base layer entries" }
+  remaining -= items.len()
+  let paths = layer_paths(inout stage, items, dirty)?
+  var offset = 0usize
+  var owners = no_owners()
+  for i in 0usize..items.len() {
+    let (header, uid, gid) = read_owners(raw, offset, inout owners)?
+    offset = header + 512usize + padded(to_usize(items[i].size))
+    let path = paths[i]
+    if path.is_empty() { continue }
+    var file = entry(stage, items[i], uid, gid)?
+    file.dirty = dirty
+    put(inout stage, path, file)?
+  }
+  if offset + 1024usize > raw.len() || raw.count_byte_range(0u8, offset, raw.len() - offset) != raw.len() - offset {
+    fail "base layer is missing tar end markers or contains trailing data"
+  }
+}
+
+/// Verify the complete selected image and build an in-memory filesystem view.
+pub fn load_base(path: String, arch: String) io fails String -> Stage {
+  read_base(path, arch, false)?
+}
+
+/// Read the verified manifest and config. Deferred layers must be validated
+/// against a private snapshot before consuming the stage.
+pub fn read_base(path: String, arch: String, deferred: Bool) io fails String -> Stage {
+  let root = Directory.open(path) else { fail "cannot open base layout " + path }
+  let layout = document(read_child(root, "oci-layout", MAX_METADATA)?)?
+  if text(layout, layout.root, "imageLayoutVersion")? != "1.0.0" { fail "unsupported OCI layout version" }
+  let index = document(read_child(root, "index.json", MAX_METADATA)?)?
+  let selected = manifest_for(index, arch)?
+  let store = root.open_child("blobs") else { fail "missing base blobs directory" }
+  let blobs = store.open_child("sha256") else { fail "missing base SHA-256 directory" }
+  let manifest = document(blob(blobs, selected, MAX_METADATA)?)?
+  schema(manifest)?
+  let config = descriptor(manifest, field(manifest, manifest.root, "config")?)?
+  if config.media != "application/vnd.oci.image.config.v1+json" && config.media != "application/vnd.docker.container.image.v1+json" {
+    fail "unsupported base config media type"
+  }
+  let doc = document(blob(blobs, config, MAX_METADATA)?)?
+  if text(doc, doc.root, "os")? != "linux" || text(doc, doc.root, "architecture")? != arch {
+    fail "base config does not match linux/" + arch
+  }
+  let fs = field(doc, doc.root, "rootfs")?
+  if text(doc, fs, "type")? != "layers" { fail "invalid base rootfs" }
+  let diffs = array(doc, fs, "diff_ids")?
+  let layers = array(manifest, manifest.root, "layers")?
+  if layers.len() != diffs.len() || layers.len() > 256usize { fail "invalid base layer count" }
+  var stage = scratch()
+  stage.config = runtime(doc)?
+  var packed = MAX_BYTES
+  var unpacked = MAX_UNPACKED
+  var remaining = MAX_ENTRIES
+  for i in 0usize..layers.len() {
+    let desc = descriptor(manifest, layers[i])?
+    let media = layer_media(desc.media)?
+    let diff = doc.as_str(diffs[i]) else { fail "invalid layer diff ID" }
+    check_hash(diff)?
+    if desc.size > packed { fail "base blob exceeds size limit " + desc.hash }
+    if deferred {
+      packed -= desc.size
+      stage.layers.push(Layer(data: Bytes.empty(), media: media, hash: desc.hash, diff: diff, packed_size: desc.size, raw_size: 0usize, entries: 0usize))
+      continue
+    }
+    let data = blob(blobs, desc, packed)?
+    packed -= data.len()
+    let raw = unpack(data, media, unpacked)?
+    unpacked -= raw.len()
+    let actual = if media == TAR { desc.hash } else { digest(raw) }
+    if diff != actual { fail "base layer diff ID mismatch " + desc.hash }
+    let before = remaining
+    merge(inout stage, raw, inout remaining, false)?
+    stage.layers.push(Layer(data: data, media: media, hash: desc.hash, diff: diff, packed_size: data.len(), raw_size: raw.len(), entries: before - remaining))
+  }
+  stage
+}
+
+/// Fingerprint regular files through the already-open blob directory. Include
+/// ctime so restoring size and mtime after modifying a layer cannot give a hit.
+pub fn layer_stamps(ref stage: Stage, ref blobs: Directory) io fails String -> String {
+  var key = ""
+  for item in stage.layers {
+    let name = item.hash.slice(7usize, 71usize)
+    var file = BufReader.open_regular_at(blobs.as_raw_fd(), name) else { fail "cannot open layer " + name }
+    let result = file.file_stamp()
+    file.close()
+    let st = result else { fail "cannot stat layer " + name }
+    if to_usize(st.size) != item.packed_size { fail "base blob size mismatch " + name }
+    key = key + name + "/{st.device}/{st.inode}/{st.size}/{st.ctime_sec}/{st.ctime_nsec}/{st.mtime_sec}/{st.mtime_nsec}/"
+  }
+  key
+}

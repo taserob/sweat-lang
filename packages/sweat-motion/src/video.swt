@@ -1,0 +1,516 @@
+module sweat_motion.video
+
+@forbid(unsafe)
+
+use std.env (var_opt)
+use std.fs (atomic_write_bytes, exists, mkdir_all, read_to_string, remove_file)
+use std.io (BufReader)
+use std.json (parse_bounded)
+use std.os (write_fd)
+use std.path (dirname, join)
+use std.pqc (blake3_hex)
+use std.proc (Command, Child, ignore_sigpipe)
+use std.rt (to_f64, to_int, to_u32, to_usize)
+use std.time (monotonic_ns)
+
+/// Stream metadata read from the input video.
+pub struct VideoInfo {
+  pub width: U32
+  pub height: U32
+  pub fps: F64
+  pub duration: F64
+  pub codec: String
+}
+
+fn parse_ratio(raw: String, fallback: F64) -> F64 {
+  let bs = raw.as_bytes()
+  var slash = bs.len()
+  var i = 0usize
+  while i < bs.len() {
+    if bs[i] == 47u8 { slash = i; break }
+    i += 1usize
+  }
+  if slash < bs.len() {
+    let num = parse_dec(raw, 0usize, slash)
+    let den = parse_dec(raw, slash + 1usize, bs.len())
+    if den > 0.0 { return num / den }
+    return fallback
+  }
+  let v = parse_dec(raw, 0usize, bs.len())
+  if v > 0.0 { v } else { fallback }
+}
+
+fn parse_dec(raw: String, start: USize, end: USize) -> F64 {
+  let bs = raw.as_bytes()
+  var i = start
+  var acc = 0.0
+  while i < end && bs[i] >= 48u8 && bs[i] <= 57u8 {
+    acc = acc * 10.0 + to_f64(to_int(bs[i]) - 48)
+    i += 1usize
+  }
+  if i < end && bs[i] == 46u8 {
+    i += 1usize
+    var s = 0.1
+    while i < end && bs[i] >= 48u8 && bs[i] <= 57u8 {
+      acc += to_f64(to_int(bs[i]) - 48) * s
+      s *= 0.1
+      i += 1usize
+    }
+  }
+  acc
+}
+
+/// Locate a helper such as FFmpeg on PATH, preserving absolute paths.
+pub fn resolve_exe(name: String) io -> String {
+  if name.len() > 0usize && name.as_bytes()[0usize] == 47u8 { return name }
+  match var_opt("PATH") {
+    .some(path_env) {
+      let bs = path_env.as_bytes()
+      var start = 0usize
+      var i = 0usize
+      while i <= bs.len() {
+        if i == bs.len() || bs[i] == 58u8 {
+          if i > start {
+            let dir = path_env.slice(start, i)
+            let cand = "{dir}/{name}"
+            if exists(cand) { return cand }
+          }
+          start = i + 1usize
+        }
+        i += 1usize
+      }
+    }
+    .none {}
+  }
+  let usr_bin = "/usr/bin/{name}"
+  if exists(usr_bin) { return usr_bin }
+  let local_bin = "/usr/local/bin/{name}"
+  if exists(local_bin) { return local_bin }
+  name
+}
+
+/// Probes any video file using `ffprobe` and returns resolution, FPS, duration, and codec.
+pub fn probe_video(path: String) io fails String -> VideoInfo {
+  var cmd = Command.new(resolve_exe("ffprobe"))
+  (inout cmd).arg("-v"); (inout cmd).arg("error")
+  (inout cmd).arg("-select_streams"); (inout cmd).arg("v:0")
+  (inout cmd).arg("-show_entries"); (inout cmd).arg("stream=width,height,r_frame_rate,codec_name:format=duration")
+  (inout cmd).arg("-of"); (inout cmd).arg("json")
+  (inout cmd).arg(path)
+  (inout cmd).stdout_pipe()
+  (inout cmd).stderr_pipe()
+  var child = cmd.spawn_child() else { fail "failed to spawn ffprobe (is ffmpeg installed?)" }
+  let out = child.read_stdout_bounded(262144usize) else { fail "failed to read ffprobe stdout" }
+  let st = (inout child).wait() else { fail "failed waiting for ffprobe" }
+  if !st.success() {
+    fail "ffprobe failed on {path}"
+  }
+  let doc = parse_bounded(out, 2048usize)?
+  var w = 1920u32
+  var h = 1080u32
+  var fps = 30.0
+  var dur = 4.0
+  var codec = "unknown"
+  match doc.obj_get(doc.root, "streams") {
+    .some(arr_id) {
+      let arr_node = doc.nodes[to_usize(arr_id)]
+      if arr_node.items.len() > 0usize {
+        let s0 = arr_node.items[0usize]
+        match doc.obj_get(s0, "width") { .some(id) { match doc.as_int(id) { .some(v) { w = to_u32(v) } .none {} } } .none {} }
+        match doc.obj_get(s0, "height") { .some(id) { match doc.as_int(id) { .some(v) { h = to_u32(v) } .none {} } } .none {} }
+        match doc.obj_get(s0, "r_frame_rate") { .some(id) { match doc.as_str(id) { .some(s) { fps = parse_ratio(s, 30.0) } .none {} } } .none {} }
+        match doc.obj_get(s0, "codec_name") { .some(id) { match doc.as_str(id) { .some(s) { codec = s } .none {} } } .none {} }
+      }
+    }
+    .none {}
+  }
+  match doc.obj_get(doc.root, "format") {
+    .some(fmt_id) {
+      match doc.obj_get(fmt_id, "duration") {
+        .some(id) {
+          match doc.as_str(id) {
+            .some(s) {
+              let v = parse_dec(s, 0usize, s.as_bytes().len())
+              if v > 0.0 { dur = v }
+            }
+            .none {}
+          }
+        }
+        .none {}
+      }
+    }
+    .none {}
+  }
+  VideoInfo(width: w, height: h, fps: fps, duration: dur, codec: codec)
+}
+
+/// Zero-copy streaming RGBA8888 frame reader backed by `ffmpeg` stdout pipe.
+pub struct VideoDecoder {
+  child: Child
+  reader: BufReader
+  closed: Bool
+  pub width: U32
+  pub height: U32
+  pub frame_bytes: USize
+}
+
+impl VideoDecoder {
+  pub fn open(input_path: String, width: U32, height: U32, fps: U32) io fails String -> VideoDecoder {
+    VideoDecoder.open_at(input_path, width, height, fps, 0.0, false)?
+  }
+
+  /// Each stream is sampled on the project clock, starting at the trim point.
+  pub fn open_at(input_path: String, width: U32, height: U32, fps: U32, trim: F64, still: Bool) io fails String -> VideoDecoder {
+    var cmd = Command.new(resolve_exe("ffmpeg"))
+    (inout cmd).arg("-nostdin")
+    (inout cmd).arg("-loglevel"); (inout cmd).arg("error")
+    (inout cmd).arg("-threads"); (inout cmd).arg("2")
+    (inout cmd).arg("-filter_threads"); (inout cmd).arg("1")
+    if trim > 0.0 { (inout cmd).arg("-ss"); (inout cmd).arg("{trim}") }
+    (inout cmd).arg("-i"); (inout cmd).arg(input_path)
+    (inout cmd).arg("-vf")
+    if still {
+      (inout cmd).arg("scale={width}:{height}:flags=lanczos")
+      (inout cmd).arg("-frames:v"); (inout cmd).arg("1")
+    } else {
+      (inout cmd).arg("fps={fps}:start_time=0:round=up,scale={width}:{height}:flags=lanczos")
+    }
+    (inout cmd).arg("-threads"); (inout cmd).arg("1")
+    (inout cmd).arg("-f"); (inout cmd).arg("rawvideo")
+    (inout cmd).arg("-pix_fmt"); (inout cmd).arg("rgba")
+    (inout cmd).arg("pipe:1")
+    (inout cmd).stdout_pipe()
+    var child = cmd.spawn_child() else { fail "failed to spawn ffmpeg decoder for {input_path}" }
+    let reader = BufReader.with_capacity(to_int(child.stdout_fd), 1048576usize)
+    // The reader owns this fd. Leave only one close path.
+    child.stdout_fd = -1i32
+    VideoDecoder(
+      child: child,
+      reader: reader,
+      closed: false,
+      width: width,
+      height: height,
+      frame_bytes: to_usize(width) * to_usize(height) * 4usize
+    )
+  }
+
+  /// Reads the next RGBA frame into a reusable buffer `dst` (must be `frame_bytes` long).
+  /// Returns `false` on clean EOF.
+  pub fn read_frame(inout self, inout dst: Bytes) io -> Bool {
+    match (inout self.reader).read_exact_into(inout dst) {
+      .ok(_) { true }
+      .err(_) { false }
+    }
+  }
+
+  pub fn finish(inout self) io fails String -> Unit {
+    (inout self.reader).close()
+    let status = (inout self.child).wait() else { fail "failed waiting for decoder" }
+    self.closed = true
+    if !status.success() { fail "ffmpeg failed to decode the source" }
+  }
+
+  pub fn close(inout self) io -> Unit {
+    if self.closed { return }
+    self.closed = true
+    (inout self.reader).close()
+    let _ = self.child.kill(15i32)
+    let _ = (inout self.child).wait()
+  }
+}
+
+impl Drop for VideoDecoder {
+  fn drop(inout self) io -> Unit {
+    (inout self).close()
+  }
+}
+
+/// Zero-copy streaming rawvideo (Rec.709 YUV420p or RGBA8888) -> MP4/MOV encoder backed by `ffmpeg` stdin pipe.
+pub struct VideoEncoder {
+  child: Child
+  pub width: U32
+  pub height: U32
+  pub fps: U32
+}
+
+impl VideoEncoder {
+  pub fn open(
+    output_path: String,
+    width: U32,
+    height: U32,
+    fps: U32,
+    audio_wav_path: String,
+    encoder: String,
+    enc_preset: String,
+    crf: U32,
+    input_pix_fmt: String
+  ) io fails String -> VideoEncoder {
+    VideoEncoder.open_color(output_path, width, height, fps, audio_wav_path, encoder, enc_preset, crf, input_pix_fmt, false)?
+  }
+
+  /// A 10-bit source is passed through without an intermediate 8-bit conversion.
+  pub fn open_color(
+    output_path: String, width: U32, height: U32, fps: U32, audio_wav_path: String, encoder: String,
+    enc_preset: String, crf: U32, input_pix_fmt: String, hdr10: Bool
+  ) io fails String -> VideoEncoder {
+    let ten = input_pix_fmt == "yuv420p10le"
+    let primaries = if hdr10 { "bt2020" } else { "bt709" }
+    let transfer = if hdr10 { "smpte2084" } else { "bt709" }
+    let matrix = if hdr10 { "bt2020nc" } else { "bt709" }
+    let pixels = if ten { "yuv420p10le" } else { "yuv420p" }
+    let profile = if ten { "high10" } else { "high" }
+    let _ = ignore_sigpipe()
+    let is_yuv = input_pix_fmt == "yuv420p" || ten
+    let gop = fps * 2u32
+    var cmd = Command.new(resolve_exe("ffmpeg"))
+    (inout cmd).arg("-hide_banner")
+    (inout cmd).arg("-loglevel"); (inout cmd).arg("error")
+    (inout cmd).arg("-y")
+
+    if encoder == "vaapi" || encoder == "hevc_vaapi" {
+      (inout cmd).arg("-vaapi_device"); (inout cmd).arg("/dev/dri/renderD128")
+    }
+
+    (inout cmd).arg("-f"); (inout cmd).arg("rawvideo")
+    (inout cmd).arg("-pix_fmt"); (inout cmd).arg(input_pix_fmt)
+    (inout cmd).arg("-s"); (inout cmd).arg("{width}x{height}")
+    (inout cmd).arg("-r"); (inout cmd).arg("{fps}")
+    if is_yuv {
+      (inout cmd).arg("-color_primaries"); (inout cmd).arg(primaries)
+      (inout cmd).arg("-color_trc"); (inout cmd).arg(transfer)
+      (inout cmd).arg("-colorspace"); (inout cmd).arg(matrix)
+      (inout cmd).arg("-color_range"); (inout cmd).arg("tv")
+    }
+    (inout cmd).arg("-i"); (inout cmd).arg("pipe:0")
+
+    if audio_wav_path.len() > 0usize {
+      (inout cmd).arg("-i"); (inout cmd).arg(audio_wav_path)
+    }
+
+    if encoder == "libx265" || encoder == "hevc" {
+      let preset = if enc_preset.len() > 0usize { enc_preset } else { "fast" }
+      if !is_yuv {
+        (inout cmd).arg("-vf"); (inout cmd).arg("scale=out_color_matrix=bt709:out_range=tv")
+      }
+      (inout cmd).arg("-c:v"); (inout cmd).arg("libx265")
+      (inout cmd).arg("-preset"); (inout cmd).arg(preset)
+      (inout cmd).arg("-crf"); (inout cmd).arg("{crf}")
+      (inout cmd).arg("-g"); (inout cmd).arg("{gop}")
+      (inout cmd).arg("-pix_fmt"); (inout cmd).arg(pixels)
+      (inout cmd).arg("-tag:v"); (inout cmd).arg("hvc1")
+      var options = "log-level=error:aq-mode=2:pools=12:rc-lookahead=24"
+      if hdr10 {
+        options = options + ":hdr10=1:hdr10-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"
+        options = options + ":master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50)"
+      }
+      (inout cmd).arg("-x265-params"); (inout cmd).arg(options)
+      (inout cmd).arg("-color_primaries"); (inout cmd).arg(primaries)
+      (inout cmd).arg("-color_trc"); (inout cmd).arg(transfer)
+      (inout cmd).arg("-colorspace"); (inout cmd).arg(matrix)
+      (inout cmd).arg("-color_range"); (inout cmd).arg("tv")
+      (inout cmd).arg("-movflags"); (inout cmd).arg("+faststart")
+    } else if encoder == "av1" || encoder == "libsvtav1" {
+      let preset = if enc_preset.len() > 0usize { enc_preset } else { "6" }
+      if !is_yuv {
+        (inout cmd).arg("-vf"); (inout cmd).arg("scale=out_color_matrix=bt709:out_range=tv")
+      }
+      (inout cmd).arg("-c:v"); (inout cmd).arg("libsvtav1")
+      (inout cmd).arg("-preset"); (inout cmd).arg(preset)
+      (inout cmd).arg("-crf"); (inout cmd).arg("{crf}")
+      (inout cmd).arg("-g"); (inout cmd).arg("{gop}")
+      (inout cmd).arg("-pix_fmt"); (inout cmd).arg(pixels)
+      (inout cmd).arg("-svtav1-params"); (inout cmd).arg("tune=0:lp=4")
+      (inout cmd).arg("-color_primaries"); (inout cmd).arg(primaries)
+      (inout cmd).arg("-color_trc"); (inout cmd).arg(transfer)
+      (inout cmd).arg("-colorspace"); (inout cmd).arg(matrix)
+      (inout cmd).arg("-color_range"); (inout cmd).arg("tv")
+      (inout cmd).arg("-movflags"); (inout cmd).arg("+faststart")
+    } else if encoder == "vaapi" || encoder == "hevc_vaapi" {
+      let vcodec = if encoder == "hevc_vaapi" { "hevc_vaapi" } else { "h264_vaapi" }
+      let vf = if is_yuv { "format=nv12,hwupload" } else { "scale=out_color_matrix=bt709:out_range=tv,format=nv12,hwupload" }
+      (inout cmd).arg("-vf"); (inout cmd).arg(vf)
+      (inout cmd).arg("-c:v"); (inout cmd).arg(vcodec)
+      (inout cmd).arg("-rc_mode"); (inout cmd).arg("CQP")
+      (inout cmd).arg("-qp"); (inout cmd).arg("{crf}")
+      (inout cmd).arg("-g"); (inout cmd).arg("{gop}")
+      if encoder == "hevc_vaapi" {
+        (inout cmd).arg("-tag:v"); (inout cmd).arg("hvc1")
+      }
+      (inout cmd).arg("-color_primaries"); (inout cmd).arg(primaries)
+      (inout cmd).arg("-color_trc"); (inout cmd).arg(transfer)
+      (inout cmd).arg("-colorspace"); (inout cmd).arg(matrix)
+      (inout cmd).arg("-color_range"); (inout cmd).arg("tv")
+      (inout cmd).arg("-movflags"); (inout cmd).arg("+faststart")
+    } else if encoder == "prores" {
+      (inout cmd).arg("-c:v"); (inout cmd).arg("prores_ks")
+      (inout cmd).arg("-profile:v"); (inout cmd).arg("3")
+      (inout cmd).arg("-pix_fmt"); (inout cmd).arg("yuv422p10le")
+      (inout cmd).arg("-color_primaries"); (inout cmd).arg(primaries)
+      (inout cmd).arg("-color_trc"); (inout cmd).arg(transfer)
+      (inout cmd).arg("-colorspace"); (inout cmd).arg(matrix)
+    } else {
+      let compact = enc_preset == "compact"
+      let rapid = enc_preset == "rapid"
+      let preset = if rapid { "veryfast" } else if compact || enc_preset.len() == 0usize { "medium" } else { enc_preset }
+      let threads = if rapid { "20" } else if compact { "18" } else { "12" }
+      if !is_yuv {
+        (inout cmd).arg("-vf"); (inout cmd).arg("scale=out_color_matrix=bt709:out_range=tv")
+      }
+      (inout cmd).arg("-c:v"); (inout cmd).arg("libx264")
+      (inout cmd).arg("-threads"); (inout cmd).arg(threads)
+      (inout cmd).arg("-preset"); (inout cmd).arg(preset)
+      (inout cmd).arg("-crf"); (inout cmd).arg("{crf}")
+      (inout cmd).arg("-g"); (inout cmd).arg("{gop}")
+      (inout cmd).arg("-profile:v"); (inout cmd).arg(profile)
+      (inout cmd).arg("-pix_fmt"); (inout cmd).arg(pixels)
+      // Spend bits on motion graphics edges and gradients. Explicit presets
+      // keep their own trellis and psychovisual settings.
+      // Shorten motion search and lookahead for the higher frame throughput.
+      // A flatter quantizer curve limits bitrate spikes on complex frames.
+      let params = if rapid {
+        "aq-mode=2:rc-lookahead=16:psy=0:trellis=1:aq-strength=0.65:ref=1:me=dia:subme=4:bframes=4:b-adapt=0:qcomp=0.39:chroma-qp-offset=-2"
+      } else if compact {
+        "aq-mode=2:rc-lookahead=20:psy-rd=0.25:trellis=2:aq-strength=0.85:ref=2:me=dia:qcomp=0.46"
+      } else if enc_preset.len() == 0usize {
+        "aq-mode=2:rc-lookahead=30:psy-rd=0.25:trellis=2:aq-strength=0.85:ref=2"
+      } else {
+        "aq-mode=2:rc-lookahead=30"
+      }
+      (inout cmd).arg("-x264-params"); (inout cmd).arg(params)
+      (inout cmd).arg("-color_primaries"); (inout cmd).arg(primaries)
+      (inout cmd).arg("-color_trc"); (inout cmd).arg(transfer)
+      (inout cmd).arg("-colorspace"); (inout cmd).arg(matrix)
+      (inout cmd).arg("-color_range"); (inout cmd).arg("tv")
+      (inout cmd).arg("-movflags"); (inout cmd).arg("+faststart")
+    }
+
+    if audio_wav_path.len() > 0usize {
+      (inout cmd).arg("-c:a"); (inout cmd).arg("aac")
+      (inout cmd).arg("-b:a"); (inout cmd).arg("192k")
+      (inout cmd).arg("-shortest")
+    }
+
+    (inout cmd).arg(output_path)
+    (inout cmd).stdin_pipe()
+    (inout cmd).stderr_pipe()
+    let child = cmd.spawn_child() else { fail "failed to spawn ffmpeg encoder for {output_path}" }
+    VideoEncoder(child: child, width: width, height: height, fps: fps)
+  }
+
+  /// Writes one full frame directly to ffmpeg's stdin pipe via zero-copy `write_fd`.
+  pub fn write_frame(ref self, ref frame_bytes: Bytes) io fails String -> Unit {
+    let total = frame_bytes.len()
+    var off = 0usize
+    while off < total {
+      let wrote = write_fd(self.child.stdin_fd, frame_bytes, off) else {
+        fail "ffmpeg pipe write failed at offset {off}/{total}"
+      }
+      if wrote == 0usize {
+        fail "ffmpeg closed stdin pipe unexpectedly"
+      }
+      off += wrote
+    }
+  }
+
+  pub fn finish(inout self) io fails String -> Unit {
+    (inout self.child).close_stdin()
+    let err_txt = self.child.read_stderr_bounded(65536usize) else ""
+    let st = (inout self.child).wait() else { fail "failed waiting for ffmpeg encoder" }
+    if !st.success() {
+      fail "ffmpeg encoder exited with error: {err_txt}"
+    }
+  }
+}
+
+/// Compiles a GLSL 450 compute shader (`.comp`) to SPIR-V bytes using `glslc`,
+/// caching the compiled `.spv` atomically under `/tmp/sweat-motion-spv/` keyed by BLAKE3 hash.
+pub fn compile_glsl_to_spv(glsl_path: String) io fails String -> Bytes {
+  compile_shader_variant(glsl_path, false)?
+}
+
+/// Build a matching scene, bloom downsample or post shader for the HDR layout.
+pub fn compile_shader_variant(glsl_path: String, checkerboard: Bool) io fails String -> Bytes {
+  compile_pass(glsl_path, checkerboard, false, false, false, false)?
+}
+
+/// Include the layer library contents and layout switches in the shader cache key.
+pub fn compile_pass(glsl_path: String, checkerboard: Bool, layers: Bool, canvas: Bool, adaptive: Bool, meshes: Bool) io fails String -> Bytes {
+  compile_color_pass(glsl_path, checkerboard, layers, canvas, adaptive, meshes, "sdr8")?
+}
+
+/// Color modes change both the transfer function and the GPU output layout.
+pub fn compile_color_pass(
+  glsl_path: String, checkerboard: Bool, layers: Bool, canvas: Bool, adaptive: Bool, meshes: Bool, color: String
+) io fails String -> Bytes {
+  compile_variant(glsl_path,checkerboard,layers,canvas,adaptive,meshes,color,false,false)?
+}
+
+/// Select the filtered distance sampler only for the bundled TASE shader.
+pub fn compile_variant(
+  glsl_path: String, checkerboard: Bool, layers: Bool, canvas: Bool, adaptive: Bool, meshes: Bool, color: String, sdf: Bool, glow: Bool
+) io fails String -> Bytes {
+  if !exists(glsl_path) {
+    fail "shader file not found: {glsl_path}"
+  }
+  let src = read_to_string(glsl_path) else { fail "failed to read shader: {glsl_path}" }
+  let variant = if checkerboard { ".checkerboard" } else { "" }
+  var hash = "{blake3_hex(src)}{variant}"
+  if sdf { hash = hash + ".sdf" }
+  if glow { hash = hash + ".glow" }
+  if adaptive {
+    let library = join(dirname(glsl_path), "adaptive.glsl")
+    let code = read_to_string(library) else { fail "cannot read adaptive shader: {library}" }
+    hash = "{hash}.adaptive.{blake3_hex(code)}"
+  }
+  if layers {
+    let library = join(dirname(glsl_path), "composition.glsl")
+    let code = read_to_string(library) else { fail "cannot read compositor: {library}" }
+    hash = "{hash}.layers.{blake3_hex(code)}"
+    if canvas { hash = "{hash}.canvas" }
+  }
+  if meshes {
+    let library = join(dirname(glsl_path), "mesh.glsl")
+    let code = read_to_string(library) else { fail "cannot read mesh shader: {library}" }
+    hash = "{hash}.mesh.{blake3_hex(code)}"
+  }
+  // Collapse the dependency list so combined variants fit NAME_MAX.
+  hash = blake3_hex("{hash}.{color}")
+  let cache_dir = "/tmp/sweat-motion-spv"
+  let _ = mkdir_all(cache_dir)
+  let spv_path = "{cache_dir}/{hash}.spv"
+
+  if !exists(spv_path) {
+    let tmp_spv = "{cache_dir}/{hash}.{monotonic_ns()}.tmp.spv"
+    var cmd = Command.new(resolve_exe("glslc"))
+    (inout cmd).arg("-O")
+    if glow { (inout cmd).arg("-DSMOTION_GLOW") }
+    if sdf { (inout cmd).arg("-DSMOTION_SDF") }
+    if color != "sdr8" { (inout cmd).arg("-DSMOTION_TEN") }
+    if color == "hdr10" { (inout cmd).arg("-DSMOTION_HDR10") }
+    if meshes { (inout cmd).arg("-DSMOTION_MESH") }
+    if adaptive { (inout cmd).arg("-DSMOTION_ADAPTIVE") }
+    if checkerboard { (inout cmd).arg("-DSMOTION_CHECKERBOARD") }
+    if layers { (inout cmd).arg("-DSMOTION_LAYERS") }
+    if canvas { (inout cmd).arg("-DSMOTION_CANVAS") }
+    (inout cmd).arg(glsl_path)
+    (inout cmd).arg("-o")
+    (inout cmd).arg(tmp_spv)
+    (inout cmd).stderr_pipe()
+    var child = cmd.spawn_child() else { fail "failed to spawn glslc (install shaderc/glslc)" }
+    let err_txt = child.read_stderr_bounded(65536usize) else ""
+    let st = (inout child).wait() else { fail "failed waiting for glslc" }
+    if !st.success() {
+      let _ = remove_file(tmp_spv)
+      fail "glslc failed on {glsl_path}:\n{err_txt}"
+    }
+    var tr = BufReader.open(tmp_spv) else { fail "failed to open compiled SPIR-V: {tmp_spv}" }
+    let compiled = (inout tr).read_all_bytes_bounded(8388608usize) else { fail "failed to read SPIR-V: {tmp_spv}" }
+    let _ = remove_file(tmp_spv)
+    let _ = atomic_write_bytes(spv_path, compiled)
+    return compiled
+  }
+
+  var r = BufReader.open(spv_path) else { fail "failed to open compiled SPIR-V: {spv_path}" }
+  let spv = (inout r).read_all_bytes_bounded(8388608usize) else { fail "failed to read SPIR-V: {spv_path}" }
+  spv
+}

@@ -1,0 +1,4748 @@
+module sweatc.stdlib_server
+
+use sweatc.mem (Str, Arena, ByteBuf, bbuf_new, bbuf_lit, bbuf_as_cstr)
+
+/* =========================================================================
+   1. std.thread M:N Work-Stealing Async Executor + Epoll Reactor Append
+   ========================================================================= */
+
+fn append_async_pool(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+pub const REACTOR_EPOLLIN: U32 = 1u32
+pub const REACTOR_EPOLLOUT: U32 = 4u32
+pub const EPOLLONESHOT_FLAG: U32 = 1073741824u32
+
+pub struct ExecutorStats {
+  pub workers: USize
+  pub submitted: Int
+  pub completed: Int
+  pub steals: Int
+  pub io_wakeups: Int
+}
+
+pub struct TaskHandle {
+  done_ch: SyncChannel[Int]
+}
+
+impl TaskHandle {
+  pub fn join(ref self) -> Int {
+    self.done_ch.recv().unwrap_or(0)
+  }
+  pub fn try_join(ref self) -> Option[Int] {
+    self.done_ch.try_recv()
+  }
+}
+
+struct WorkItem {
+  run: fn() drops(io) io -> Int
+}
+
+// Worker IDs occupy the low 32 bits. The worker itself is the only
+// writer. Its high word counts active child frames, including overflow
+// work run inline on a full queue. Ordinary submissions need no new state.
+const WS_CHILD_FRAME: Int = 4294967296
+pub const MAX_CHILD_DEPTH: Int = 16
+
+fn ws_current_worker(ref ids: List[AtomicInt]) io -> Option[AtomicInt] {
+  let tid = to_int(current_thread_id())
+  for i in 0usize..ids.len() {
+    if (ids[i].load() & 0xffffffff) == tid { return Option.some(ids[i]) }
+  }
+  Option.none
+}
+
+// A worker or the joining parent can claim the single pending item.
+// Dequeue before running user code. Losing contenders leave completion
+// to the winner. The original queue entry still drains exactly once.
+fn ws_run_child(ref ticket: SyncChannel[WorkItem], ref done: SyncChannel[Int], ref worker: AtomicInt) io -> Unit {
+  match ticket.try_recv() {
+    .some(task) {
+      let saved = worker.load()
+      worker.store(saved + WS_CHILD_FRAME)
+      let body = task.run
+      let result = body()
+      worker.store(saved)
+      let _ = done.send(result)
+      done.close()
+    }
+    .none {}
+  }
+}
+
+pub struct ChildHandle {
+  ticket: SyncChannel[WorkItem]
+  done: SyncChannel[Int]
+  worker_ids: List[AtomicInt]
+}
+
+impl ChildHandle {
+  /// Check for a completed result without executing the pending child.
+  pub fn try_join(ref self) -> Option[Int] {
+    self.done.try_recv()
+  }
+
+  /// Passive external wait. A result can be consumed only once.
+  pub fn wait(ref self) -> Int {
+    self.done.recv().unwrap_or(0)
+  }
+
+  fn help(ref self) io -> Bool {
+    if self.ticket.len() != 0usize {
+      match ws_current_worker(self.worker_ids) {
+        .some(worker) {
+          if worker.load() >= MAX_CHILD_DEPTH * WS_CHILD_FRAME { return false }
+          ws_run_child(self.ticket, self.done, worker)
+        }
+        .none {}
+      }
+    }
+    true
+  }
+
+  /// Same-pool workers may execute this exact child before waiting.
+  /// Return none at the depth bound for a transferred pending handle.
+  pub fn join_checked(ref self) io -> Option[Int] {
+    if !self.help() { return Option.none }
+    self.done.recv()
+  }
+
+  /// Like TaskHandle.join, an exhausted handle yields zero.
+  pub fn join(ref self) io -> Int {
+    if !self.help() { panic("TaskPool child join depth exceeded") }
+    self.wait()
+  }
+}
+
+fn ws_try_pop(wid: USize, nw: USize, ref queues: List[SyncChannel[WorkItem]], ref global_q: SyncChannel[WorkItem], ref steals: AtomicInt) -> Option[WorkItem] {
+  match queues[wid].try_recv() {
+    .some(t) { return Option.some(t) }
+    .none {}
+  }
+  if global_q.len() != 0usize {
+    match global_q.try_recv() {
+      .some(t) { return Option.some(t) }
+      .none {}
+    }
+  }
+  var step: USize = 1usize
+  while step < nw {
+    let victim = (wid + step) % nw
+    if queues[victim].len() == 0usize {
+      step += 1usize
+      continue
+    }
+    match queues[victim].try_recv() {
+      .some(t) {
+        let _ = steals.fetch_add(1)
+        return Option.some(t)
+      }
+      .none {}
+    }
+    step += 1usize
+  }
+  Option.none
+}
+
+// The last completion wakes wait_idle and shutdown callers. Registration
+// and the second predicate check avoid both missed wakes and idle syscalls.
+fn ws_finish(ref in_flight: AtomicInt, ref waiting: AtomicInt) io -> Unit {
+  let prev = in_flight.fetch_add(-1)
+  if prev == 1 && waiting.load() != 0 {
+    in_flight.futex_wake(2147483647)
+  }
+}
+
+pub struct TaskPool {
+  pub workers: USize
+  queues: List[SyncChannel[WorkItem]]
+  global_q: SyncChannel[WorkItem]
+  worker_ids: List[AtomicInt]
+  threads: List[Thread]
+  sleeping: AtomicInt
+  waiting: AtomicInt
+  park_seq: AtomicInt
+  in_flight: AtomicInt
+  submitted: AtomicInt
+  completed: AtomicInt
+  steals: AtomicInt
+  io_wakeups: AtomicInt
+  stopped: AtomicInt
+  shutdown_guard: AtomicInt
+  rr_cursor: AtomicInt
+}
+
+impl TaskPool {
+  pub fn new(num_workers: USize) io -> TaskPool {
+    let nw = if num_workers == 0usize { cpu_count() } else { num_workers }
+    var qs: List[SyncChannel[WorkItem]] = List.empty()
+    var qi: USize = 0usize
+    while qi < nw {
+      let ch: SyncChannel[WorkItem] = SyncChannel.new(1024usize)
+      (inout qs).push(ch)
+      qi += 1usize
+    }
+    let gq: SyncChannel[WorkItem] = SyncChannel.new(4096usize)
+    let sleeping = AtomicInt.new(0)
+    let waiting = AtomicInt.new(0)
+    let park_seq = AtomicInt.new(0)
+    let in_flight = AtomicInt.new(0)
+    let submitted = AtomicInt.new(0)
+    let completed = AtomicInt.new(0)
+    let steals = AtomicInt.new(0)
+    let io_wakeups = AtomicInt.new(0)
+    let stopped = AtomicInt.new(0)
+    let shutdown_guard = AtomicInt.new(0)
+    let rr_cursor = AtomicInt.new(0)
+    var ids: List[AtomicInt] = List.empty()
+    var ths: List[Thread] = List.empty()
+    var wi: USize = 0usize
+    while wi < nw {
+      let wid = wi
+      let id = AtomicInt.new(0)
+      (inout ids).push(id)
+      let t = Thread.start_io(fn() -> Int {
+        id.store(to_int(current_thread_id()))
+        loop {
+          // Take a ticket before looking for work. A concurrent enqueue
+          // changes the ticket even if it sees no registered sleepers.
+          let seq = park_seq.load()
+          match ws_try_pop(wid, nw, qs, gq, steals) {
+            .some(task) {
+              let f = task.run
+              let _ = f()
+              let _ = completed.fetch_add(1)
+              ws_finish(in_flight, waiting)
+              continue
+            }
+            .none {}
+          }
+          // A producer often fills another queue just after the scan.
+          // Bound the polling window before falling back to a futex.
+          for _ in 0..32 { if park_seq.load() != seq { break } }
+          if park_seq.load() != seq { continue }
+          let _ = sleeping.fetch_add(1)
+          let stop = stopped.load() != 0
+          if !stop && park_seq.load() == seq { park_seq.futex_wait(seq) }
+          let _ = sleeping.fetch_add(-1)
+          if stop { break }
+        }
+        id.store(0)
+        0
+      })
+      (inout ths).push(t)
+      wi += 1usize
+    }
+    TaskPool(
+      workers: nw,
+      queues: qs,
+      global_q: gq,
+      worker_ids: ids,
+      threads: ths,
+      sleeping: sleeping,
+      waiting: waiting,
+      park_seq: park_seq,
+      in_flight: in_flight,
+      submitted: submitted,
+      completed: completed,
+      steals: steals,
+      io_wakeups: io_wakeups,
+      stopped: stopped,
+      shutdown_guard: shutdown_guard,
+      rr_cursor: rr_cursor
+    )
+  }
+
+  // The same atomic word orders accepting work and closing an idle
+  // pool. A negative value is terminal. Tasks may submit more tasks
+  // before the final completion, including during a graceful drain.
+  fn reserve(ref self) io -> Bool {
+    // Stop new external producers immediately, while allowing previously
+    // accepted workers to finish scheduling their dependencies.
+    let phase = self.shutdown_guard.load()
+    if phase == 2 || (phase == 1 && !self.on_worker()) { return false }
+    loop {
+      let n = self.in_flight.load()
+      if n < 0 { return false }
+      if self.in_flight.compare_exchange(n, n + 1) { return true }
+    }
+    false
+  }
+
+  fn on_worker(ref self) io -> Bool {
+    let tid = to_int(current_thread_id())
+    for id in self.worker_ids { if (id.load() & 0xffffffff) == tid { return true } }
+    false
+  }
+
+  fn enqueue(ref self, idx: USize, spill: Bool, nowait: Bool, ref f: fn() drops(io) io -> Int) io -> Bool {
+    if !self.reserve() { return false }
+    let _ = self.submitted.fetch_add(1)
+    var sent = self.queues[idx].try_send(WorkItem(run: f))
+    if !sent && spill { sent = self.global_q.try_send(WorkItem(run: f)) }
+    if !sent {
+      if nowait {
+        let _ = self.submitted.fetch_add(-1)
+        ws_finish(self.in_flight, self.waiting)
+        return false
+      }
+      // A saturated worker must never block on capacity it has to free.
+      if self.on_worker() {
+        let _ = f()
+        let _ = self.completed.fetch_add(1)
+        ws_finish(self.in_flight, self.waiting)
+        return true
+      }
+      // This reservation prevents closure until the send completes.
+      if spill { sent = self.global_q.send(WorkItem(run: f)) }
+      else { sent = self.queues[idx].send(WorkItem(run: f)) }
+      assert sent
+    }
+    let _ = self.park_seq.fetch_add(1)
+    if self.sleeping.load() != 0 { self.park_seq.futex_wake(1) }
+    true
+  }
+
+  pub fn submit_to(ref self, worker_idx: USize, f: fn() drops(io) io -> Int) io -> Unit {
+    let _ = self.enqueue(worker_idx % self.workers, false, false, f)
+  }
+
+  /// Returns false after the pool closes. May wait for space in a busy pool.
+  pub fn submit_checked(ref self, f: fn() drops(io) io -> Int) io -> Bool {
+    let n = self.rr_cursor.fetch_add(1)
+    self.enqueue(to_usize(n) % self.workers, true, false, f)
+  }
+
+  /// Skip the task if both queues are full or admission has closed.
+  pub fn try_submit(ref self, f: fn() drops(io) io -> Int) io -> Bool {
+    let n = self.rr_cursor.fetch_add(1)
+    self.enqueue(to_usize(n) % self.workers, true, true, f)
+  }
+
+  pub fn submit(ref self, f: fn() drops(io) io -> Int) io -> Unit {
+    let n = self.rr_cursor.fetch_add(1)
+    let _ = self.enqueue(to_usize(n) % self.workers, true, false, f)
+  }
+
+  /// Return none if shutdown has already closed admission.
+  pub fn spawn_checked(ref self, f: fn() drops(io) io -> Int) io -> Option[TaskHandle] {
+    let ch: SyncChannel[Int] = SyncChannel.new(1usize)
+    let accepted = self.submit_checked(fn() -> Int {
+      let res = f()
+      let _ = ch.send(res)
+      ch.close()
+      res
+    })
+    if !accepted { return Option.none }
+    Option.some(TaskHandle(done_ch: ch))
+  }
+
+  pub fn spawn_task(ref self, f: fn() drops(io) io -> Int) io -> TaskHandle {
+    match self.spawn_checked(f) {
+      .some(handle) { return handle }
+      .none {}
+    }
+    // Compatibility with join() on an exhausted handle.
+    let ch: SyncChannel[Int] = SyncChannel.new(1usize)
+    ch.close()
+    TaskHandle(done_ch: ch)
+  }
+
+  /// Create a child whose joining worker may claim its pending callback.
+  /// Admission fails on closure or when the caller reaches MAX_CHILD_DEPTH.
+  pub fn spawn_child(ref self, f: fn() drops(io) io -> Int) io -> Option[ChildHandle] {
+    match ws_current_worker(self.worker_ids) {
+      .some(worker) {
+        if worker.load() >= MAX_CHILD_DEPTH * WS_CHILD_FRAME { return Option.none }
+      }
+      .none {}
+    }
+    let ticket: SyncChannel[WorkItem] = SyncChannel.new(1usize)
+    let done: SyncChannel[Int] = SyncChannel.new(1usize)
+    let ids = self.worker_ids
+    if !ticket.try_send(WorkItem(run: f)) { panic("TaskPool child ticket already occupied") }
+    let accepted = self.submit_checked(fn() -> Int {
+      if ticket.len() != 0usize {
+        let worker = ws_current_worker(ids) else panic("TaskPool child outside worker")
+        ws_run_child(ticket, done, worker)
+      }
+      0
+    })
+    if !accepted {
+      let _ = ticket.try_recv()
+      return Option.none
+    }
+    Option.some(ChildHandle(ticket: ticket, done: done, worker_ids: ids))
+  }
+
+  /// Reuse existing workers. Nested calls on this pool run locally, so
+  /// simultaneous parent tasks never wait for another worker to free up.
+  pub fn parallel_for(ref self, count: USize, body: fn(USize) drops(io) io -> Int) io -> Option[Int] {
+    if self.in_flight.load() < 0 { return Option.none }
+    if count == 0usize { return Option.some(0) }
+    let next = AtomicInt.new(0)
+    if self.on_worker() {
+      return Option.some(parallel_lane(next, count, count, 1usize, body))
+    }
+    let lanes = if count < self.workers { count } else { self.workers }
+    let width = parallel_width(count, lanes)
+    let chunks = (count - 1usize) / width + 1usize
+    var handles: List[TaskHandle] = List.empty()
+    for _ in 0usize..lanes {
+      // A concurrent shutdown can reduce the available lanes. Any one
+      // accepted lane can drain the entire remaining range.
+      let h = self.spawn_checked(fn() -> Int {
+        parallel_lane(next, count, width, chunks, body)
+      }) else { break }
+      (inout handles).push(h)
+    }
+    if handles.is_empty() { return Option.none }
+    var sum = 0
+    for h in handles { sum = wrapping_add(sum, h.join()) }
+    Option.some(sum)
+  }
+
+  fn await_idle(ref self, timed: Bool, deadline_ns: U64) io -> Bool {
+    if self.in_flight.load() <= 0 { return true }
+    if self.on_worker() { return false }
+    let _ = self.waiting.fetch_add(1)
+    var idle = true
+    loop {
+      let cur = self.in_flight.load()
+      if cur <= 0 { break }
+      if timed {
+        if monotonic_ns() >= deadline_ns {
+          idle = false
+          break
+        }
+        self.in_flight.futex_wait_until(cur, deadline_ns)
+      } else {
+        self.in_flight.futex_wait(cur)
+      }
+    }
+    let _ = self.waiting.fetch_add(-1)
+    idle
+  }
+
+  /// Absolute monotonic deadline. A timeout or a same-pool worker returns false.
+  pub fn wait_idle_until(ref self, deadline_ns: U64) io -> Bool {
+    self.await_idle(true, deadline_ns)
+  }
+
+  pub fn wait_idle(ref self) io -> Unit {
+    if !self.await_idle(false, 0u64) { panic("TaskPool worker cannot wait for its own pool") }
+  }
+
+  pub fn stats(ref self) -> ExecutorStats {
+    ExecutorStats(
+      workers: self.workers,
+      submitted: self.submitted.load(),
+      completed: self.completed.load(),
+      steals: self.steals.load(),
+      io_wakeups: self.io_wakeups.load()
+    )
+  }
+
+  pub fn record_io_wakeup(ref self) -> Unit {
+    let _ = self.io_wakeups.fetch_add(1)
+  }
+
+  /// A worker cannot join itself. Reject it before changing admission.
+  pub fn shutdown_checked(ref self) io -> Bool {
+    if self.on_worker() { return false }
+    if !self.shutdown_guard.compare_exchange(0, 1) {
+      while self.shutdown_guard.load() == 1 { self.shutdown_guard.futex_wait(1) }
+      return true
+    }
+    while !self.in_flight.compare_exchange(0, -1) { self.wait_idle() }
+    self.stopped.store(1)
+    var qi: USize = 0usize
+    while qi < self.queues.len() {
+      self.queues[qi].close()
+      qi += 1usize
+    }
+    self.global_q.close()
+    let _ = self.park_seq.fetch_add(1)
+    self.park_seq.futex_wake(2147483647)
+    var ti: USize = 0usize
+    while ti < self.threads.len() {
+      let _ = self.threads[ti].join()
+      ti += 1usize
+    }
+    self.shutdown_guard.store(2)
+    self.shutdown_guard.futex_wake(2147483647)
+    true
+  }
+
+  pub fn shutdown(ref self) io -> Unit {
+    if !self.shutdown_checked() { panic("TaskPool worker cannot shut down its own pool") }
+  }
+}
+"###)
+}
+
+fn append_async_reactor(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+struct IoHandler {
+  generation: U32
+  cb: fn(I32, U32) drops(io) io -> Int
+}
+
+pub struct EpollReactor {
+  epfd: I32
+  evfd: I32
+  pool: TaskPool
+  handlers: SyncMutex[Map[Int, Option[IoHandler]]]
+  generation: AtomicInt
+  stopped: AtomicInt
+  shutdown_guard: AtomicInt
+  thread: Thread
+}
+
+fn th_set_nonblocking(fd: I32) io fails IoError -> Int {
+  let fl = unsafe { syscall(72, fd, 3, 0) }
+  if fl < 0 { fail IoError(code: 0 - fl, message: "fcntl F_GETFL failed") }
+  if (fl & 2048) != 0 { return fl }
+  let r = unsafe { syscall(72, fd, 4, fl | 2048) }
+  if r < 0 { fail IoError(code: 0 - r, message: "fcntl F_SETFL O_NONBLOCK failed") }
+  fl
+}
+
+fn epoll_add_or_mod(epfd: I32, target_fd: I32, events: U32, generation: U32) io fails IoError -> Unit {
+  var storage: [U32; 4] = [0u32; 4]
+  let ev = unsafe { addr_of(storage[0usize]) }
+  unsafe {
+    store_u32(ev, 0usize, events)
+    store_u32(ev, EPOLL_DATA_OFFSET, to_u32(target_fd))
+    store_u32(ev, EPOLL_DATA_OFFSET + 4usize, generation)
+  }
+  var r = unsafe { syscall(233, epfd, 1, target_fd, ev) }
+  if r == -17 {
+    let r2 = unsafe { syscall(233, epfd, 3, target_fd, ev) }
+    r = r2
+  }
+  if r < 0 {
+    fail IoError(code: 0 - r, message: "reactor epoll_ctl failed")
+  }
+}
+
+// Clear the closure before tombstoning the key. A map may retain removed
+// values until its next compaction. The caller holds the registry lock.
+fn forget_watch(inout hm: Map[Int, Option[IoHandler]], key: Int) io {
+  if hm.contains(key) {
+    (inout hm).set_io(key, Option.none)
+    let _ = (inout hm).remove_io(key)
+  }
+}
+
+impl EpollReactor {
+  pub fn start(pool: TaskPool) io fails IoError -> EpollReactor {
+    let epfd_raw = unsafe { syscall(291, 524288) }
+    if epfd_raw < 0 {
+      fail IoError(code: 0 - epfd_raw, message: "reactor epoll_create1 failed")
+    }
+    let epfd = to_i32(epfd_raw)
+    /* SYS_eventfd2(290, 0, EFD_NONBLOCK|EFD_CLOEXEC) */
+    let evfd_raw = unsafe { syscall(290, 0, 524288 | 2048) }
+    if evfd_raw < 0 {
+      let _ = unsafe { syscall(3, epfd) }
+      fail IoError(code: 0 - evfd_raw, message: "reactor eventfd2 failed")
+    }
+    let evfd = to_i32(evfd_raw)
+    let er = epoll_add_or_mod(epfd, evfd, REACTOR_EPOLLIN, 0u32)
+    match er {
+      .err(e) {
+        let _ = unsafe { syscall(3, evfd) }
+        let _ = unsafe { syscall(3, epfd) }
+        fail e
+      }
+      .ok(_) {}
+    }
+    let empty_m: Map[Int, Option[IoHandler]] = Map.empty()
+    let handlers = SyncMutex.new(empty_m)
+    let stopped = AtomicInt.new(0)
+    let shutdown_guard = AtomicInt.new(0)
+    let th = Thread.start_io(fn() -> Int {
+      /* The kernel writes at most 64 events in this target ABI. */
+      let evs = unsafe { heap_alloc(64usize * EPOLL_EVENT_SIZE) }
+      let drain = unsafe { heap_alloc(8usize) }
+      loop {
+        if stopped.load() != 0 {
+          break
+        }
+        let n = unsafe { syscall(232, epfd, evs, 64, -1) }
+        if n == -4 {
+          continue
+        }
+        if n <= 0 {
+          break
+        }
+        var i: USize = 0usize
+        let cnt = to_usize(n)
+        while i < cnt {
+          let off = i * EPOLL_EVENT_SIZE
+          let revents = unsafe { load_u32(evs, off) }
+          let rfd = unsafe { to_i32(load_u32(evs, off + EPOLL_DATA_OFFSET)) }
+          if rfd == evfd {
+            let _ = unsafe { syscall(0, evfd, drain, 8) }
+          } else {
+            // A queued event for an old watch must never consume a new one.
+            let generation = unsafe { load_u32(evs, off + EPOLL_DATA_OFFSET + 4usize) }
+            handlers.lock()
+            var hm = handlers.get()
+            let entry = hm.get(to_int(rfd)) else Option.none
+            match entry {
+              .some(ih) {
+                if ih.generation == generation && stopped.load() == 0 {
+                  forget_watch(inout hm, to_int(rfd))
+                  handlers.set(hm)
+                  handlers.unlock()
+                  pool.record_io_wakeup()
+                  // A full queue must not block stop() behind a stalled worker.
+                  let task = fn() -> Int {
+                    let f = ih.cb
+                    f(rfd, revents)
+                  }
+                  while stopped.load() == 0 && pool.shutdown_guard.load() == 0 {
+                    if pool.try_submit(task) { break }
+                    stopped.futex_wait_until(0, monotonic_ns() + 1000000u64)
+                  }
+                } else { handlers.unlock() }
+              }
+              .none { handlers.unlock() }
+            }
+          }
+          i += 1usize
+        }
+      }
+      unsafe {
+        heap_free(drain)
+        heap_free(evs)
+      }
+      0
+    })
+    EpollReactor(
+      epfd: epfd,
+      evfd: evfd,
+      pool: pool,
+      handlers: handlers,
+      generation: AtomicInt.new(0),
+      stopped: stopped,
+      shutdown_guard: shutdown_guard,
+      thread: th
+    )
+  }
+
+  pub fn watch_oneshot(ref self, fd: I32, events: U32, on_ready: fn(I32, U32) drops(io) io -> Int) io fails IoError -> Unit {
+    // Publish the callback only after the kernel accepts the new watch.
+    // Registration, removal and stop share a lock with event dispatch.
+    self.handlers.lock()
+    if self.shutdown_guard.load() != 0 || fd == self.epfd || fd == self.evfd {
+      self.handlers.unlock()
+      fail IoError(code: 9, message: "invalid or stopped reactor")
+    }
+    let flags = match th_set_nonblocking(fd) {
+      .ok(fl) { fl }
+      .err(e) { self.handlers.unlock(); fail e }
+    }
+    let generation = to_u32(self.generation.fetch_add(1) & 0xffffffff)
+    match epoll_add_or_mod(self.epfd, fd, events | EPOLLONESHOT_FLAG, generation) {
+      .ok(_) {}
+      .err(e) {
+        if (flags & 2048) == 0 { let _ = unsafe { syscall(72, fd, 4, flags) } }
+        self.handlers.unlock()
+        fail e
+      }
+    }
+    var hm = self.handlers.get()
+    // Keep any displaced callback alive until after unlocking.
+    let previous = hm.get(to_int(fd))
+    (inout hm).set_io(to_int(fd), Option.some(IoHandler(generation: generation, cb: on_ready)))
+    self.handlers.set(hm)
+    self.handlers.unlock()
+    let _ = previous
+  }
+
+  pub fn remove_fd(ref self, fd: I32) io -> Unit {
+    self.handlers.lock()
+    if self.shutdown_guard.load() != 0 || fd == self.evfd {
+      self.handlers.unlock()
+      return
+    }
+    let _ = unsafe { syscall(233, self.epfd, 2, fd, ptr_from_int(0usize)) }
+    var hm = self.handlers.get()
+    let previous = hm.get(to_int(fd))
+    forget_watch(inout hm, to_int(fd))
+    self.handlers.set(hm)
+    self.handlers.unlock()
+    let _ = previous
+  }
+
+  pub fn stop(ref self) io -> Unit {
+    if !self.shutdown_guard.compare_exchange(0, 1) {
+      while self.shutdown_guard.load() == 1 { self.shutdown_guard.futex_wait(1) }
+      return
+    }
+    self.handlers.lock()
+    self.stopped.store(1)
+    self.handlers.unlock()
+    self.stopped.futex_wake(1)
+    var one = 1u64
+    loop {
+      let wr = unsafe { syscall(1, self.evfd, addr_of(one), 8) }
+      if wr != -4 { break }
+    }
+    let _ = self.thread.join()
+    self.handlers.lock()
+    let previous = self.handlers.get()
+    let empty_m: Map[Int, Option[IoHandler]] = Map.empty()
+    self.handlers.set(empty_m)
+    let _ = unsafe { syscall(3, self.evfd) }
+    let _ = unsafe { syscall(3, self.epfd) }
+    self.handlers.unlock()
+    self.shutdown_guard.store(2)
+    self.shutdown_guard.futex_wake(2147483647)
+    let _ = previous
+  }
+}
+
+pub fn async_executor_run(workers: USize, body: fn(TaskPool) drops(io) io -> Int) io -> Int {
+  let pool = TaskPool.new(workers)
+  let res = body(pool)
+  pool.shutdown()
+  res
+}
+
+// Claim contiguous ranges, so each worker accumulates locally. A bounded
+// number of chunks makes queue and atomic traffic independent of input size.
+fn parallel_lane(ref next: AtomicInt, count: USize, width: USize, chunks: USize, body: fn(USize) drops(io) io -> Int) io -> Int {
+  var sum = 0
+  loop {
+    let block = to_usize(next.fetch_add(1))
+    if block >= chunks { break }
+    var i = block * width
+    let limit = if count - i < width { count } else { i + width }
+    while i < limit {
+      sum = wrapping_add(sum, body(i))
+      i += 1usize
+    }
+  }
+  sum
+}
+
+fn parallel_width(count: USize, lanes: USize) -> USize {
+  if lanes == 1usize { return count }
+  (count - 1usize) / lanes / 128usize + 1usize
+}
+
+pub fn parallel_for(workers: USize, count: USize, body: fn(USize) drops(io) io -> Int) io -> Int {
+  if count == 0usize { return 0 }
+  let requested = if workers == 0usize { cpu_count() } else { workers }
+  let lanes = if requested > count { count } else { requested }
+  let width = parallel_width(count, lanes)
+  let chunks = (count - 1usize) / width + 1usize
+  let next = AtomicInt.new(0)
+  var threads: List[Thread] = List.empty()
+  for _ in 0usize..lanes {
+    let th = Thread.start_io(fn() -> Int {
+      parallel_lane(next, count, width, chunks, body)
+    })
+    (inout threads).push(th)
+  }
+  var sum = 0
+  for th in threads { sum = wrapping_add(sum, th.join()) }
+  sum
+}
+"###)
+}
+
+pub fn stdlib_thread_executor_append(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  append_async_pool(inout a, inout b)
+  append_async_reactor(inout a, inout b)
+}
+
+/* =========================================================================
+   2. std.net IPv6 (AF_INET6=10) + UDP + Epoll Batch Extensions
+   ========================================================================= */
+
+pub fn stdlib_net_v6_append(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+pub const EPOLLERR: U32 = 8u32
+pub const EPOLLHUP: U32 = 16u32
+pub const EPOLLRDHUP: U32 = 8192u32
+pub const EPOLLONESHOT: U32 = 1073741824u32
+
+pub fn set_tcp_nodelay(fd: I32, enabled: Bool) io -> Unit {
+  let val = unsafe { heap_alloc(4usize) }
+  let iv = if enabled { 1u32 } else { 0u32 }
+  unsafe {
+    store_u32(val, 0usize, iv)
+    let _ = syscall(54, fd, 6, 1, val, 4)
+    heap_free(val)
+  }
+}
+
+fn net_hex_val(c: U8) -> Int {
+  if c >= 48u8 && c <= 57u8 { return to_int(c - 48u8) }
+  if c >= 65u8 && c <= 70u8 { return to_int(c - 55u8) }
+  if c >= 97u8 && c <= 102u8 { return to_int(c - 87u8) }
+  -1
+}
+
+fn net_parse_ipv4_tail(s: String) -> Option[Bytes] {
+  let parts = s.split(".")
+  if parts.len() != 4usize { return Option.none }
+  var out: Bytes = Bytes.empty()
+  var i: USize = 0usize
+  while i < 4usize {
+    let seg = parts[i]
+    if seg.len() == 0usize || seg.len() > 3usize { return Option.none }
+    var j: USize = 0usize
+    while j < seg.len() {
+      let c = seg.byte_at(j)
+      if c < 48u8 || c > 57u8 { return Option.none }
+      j += 1usize
+    }
+    match seg.parse_int() {
+      .none { return Option.none }
+      .some(v) {
+        if v < 0 || v > 255 { return Option.none }
+        (inout out).push(to_u8(v))
+      }
+    }
+    i += 1usize
+  }
+  Option.some(out)
+}
+
+fn net_parse_v6_group_list(s: String) -> Option[List[U32]] {
+  var gs: List[U32] = List.empty()
+  if s.len() == 0usize { return Option.some(gs) }
+  let parts = s.split(":")
+  var i: USize = 0usize
+  while i < parts.len() {
+    let seg = parts[i]
+    if seg.len() == 0usize { return Option.none }
+    if seg.contains(".") {
+      if i + 1usize != parts.len() { return Option.none }
+      match net_parse_ipv4_tail(seg) {
+        .none { return Option.none }
+        .some(v4) {
+          (inout gs).push((to_u32(v4[0]) << 8u32) | to_u32(v4[1]))
+          (inout gs).push((to_u32(v4[2]) << 8u32) | to_u32(v4[3]))
+        }
+      }
+    } else {
+      if seg.len() > 4usize { return Option.none }
+      var v: U32 = 0u32
+      var j: USize = 0usize
+      while j < seg.len() {
+        let hv = net_hex_val(seg.byte_at(j))
+        if hv < 0 { return Option.none }
+        v = (v << 4u32) | to_u32(hv)
+        j += 1usize
+      }
+      (inout gs).push(v)
+    }
+    i += 1usize
+  }
+  Option.some(gs)
+}
+
+pub fn parse_ipv6_bytes(raw: String) -> Option[Bytes] {
+  var s = raw.trim()
+  if s.len() >= 2usize && s.byte_at(0usize) == 91u8 && s.byte_at(s.len() - 1usize) == 93u8 {
+    s = s.slice(1usize, s.len() - 1usize)
+  }
+  if s.len() < 2usize || !s.contains(":") { return Option.none }
+  if let pct = s.index_of("%") {
+    s = s.slice(0usize, pct)
+  }
+  var segs: [U32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+  if let dc = s.index_of("::") {
+    let left_s = s.slice(0usize, dc)
+    let right_s = s.slice(dc + 2usize, s.len())
+    if right_s.contains("::") { return Option.none }
+    var lg: List[U32] = List.empty()
+    match net_parse_v6_group_list(left_s) {
+      .none { return Option.none }
+      .some(v) { lg = v }
+    }
+    var rg: List[U32] = List.empty()
+    match net_parse_v6_group_list(right_s) {
+      .none { return Option.none }
+      .some(v) { rg = v }
+    }
+    if lg.len() + rg.len() > 7usize { return Option.none }
+    var i: USize = 0usize
+    while i < lg.len() {
+      segs[i] = lg[i]
+      i += 1usize
+    }
+    let rbase = 8usize - rg.len()
+    i = 0usize
+    while i < rg.len() {
+      segs[rbase + i] = rg[i]
+      i += 1usize
+    }
+  } else {
+    match net_parse_v6_group_list(s) {
+      .none { return Option.none }
+      .some(all_g) {
+        if all_g.len() != 8usize { return Option.none }
+        var i: USize = 0usize
+        while i < 8usize {
+          segs[i] = all_g[i]
+          i += 1usize
+        }
+      }
+    }
+  }
+  var out: Bytes = Bytes.empty()
+  var k: USize = 0usize
+  while k < 8usize {
+    (inout out).push(to_u8((segs[k] >> 8u32) & 255u32))
+    (inout out).push(to_u8(segs[k] & 255u32))
+    k += 1usize
+  }
+  Option.some(out)
+}
+
+fn make_sockaddr_in6(ref addr16: Bytes, port: U32) unsafe -> RawPtr {
+  let sa = heap_alloc(28usize)
+  var i: USize = 0usize
+  while i < 28usize {
+    store_u8(sa, i, 0u8)
+    i += 1usize
+  }
+  /* AF_INET6 = 10 */
+  store_u8(sa, 0usize, 10u8)
+  store_u8(sa, 1usize, 0u8)
+  store_u8(sa, 2usize, to_u8((port >> 8u32) & 255u32))
+  store_u8(sa, 3usize, to_u8(port & 255u32))
+  i = 0usize
+  while i < 16usize && i < addr16.len() {
+    store_u8(sa, 8usize + i, addr16[i])
+    i += 1usize
+  }
+  sa
+}
+
+pub fn tcp_connect_ipv6_bytes(ref addr16: Bytes, port: U32) io fails IoError -> TcpStream {
+  if addr16.len() != 16usize { fail IoError(code: 22, message: "invalid IPv6 address length") }
+  let fd = unsafe { syscall(41, 10, 1 | 524288, 0) }
+  if fd < 0 { fail IoError(code: 0 - fd, message: "tcp6 socket failed") }
+  let sa = unsafe { make_sockaddr_in6(addr16, port) }
+  let r = unsafe { syscall(42, fd, sa, 28) }
+  unsafe { heap_free(sa) }
+  if r < 0 {
+    let _ = unsafe { syscall(3, fd) }
+    fail IoError(code: 0 - r, message: "tcp6 connect failed")
+  }
+  TcpStream(fd: to_i32(fd))
+}
+
+pub fn tcp_connect_ipv6(addr: String, port: U32) io fails IoError -> TcpStream {
+  match parse_ipv6_bytes(addr) {
+    .none { fail IoError(code: 22, message: "invalid IPv6 address: " + addr) }
+    .some(bs) { tcp_connect_ipv6_bytes(bs, port)? }
+  }
+}
+
+pub fn tcp_bind_ipv6_bytes(ref addr16: Bytes, port: U32, v6only: Bool) io fails IoError -> TcpListener {
+  if addr16.len() != 16usize { fail IoError(code: 22, message: "invalid IPv6 bind address length") }
+  let fd = unsafe { syscall(41, 10, 1 | 524288, 0) }
+  if fd < 0 { fail IoError(code: 0 - fd, message: "tcp6 listen socket failed") }
+  let opt = unsafe { heap_alloc(4usize) }
+  let v6v = if v6only { 1u32 } else { 0u32 }
+  unsafe {
+    store_u32(opt, 0usize, 1u32)
+    let _ = syscall(54, fd, 1, 2, opt, 4)
+    /* IPPROTO_IPV6=41, IPV6_V6ONLY=26 */
+    store_u32(opt, 0usize, v6v)
+    let _ = syscall(54, fd, 41, 26, opt, 4)
+    heap_free(opt)
+  }
+  let sa = unsafe { make_sockaddr_in6(addr16, port) }
+  let br = unsafe { syscall(49, fd, sa, 28) }
+  if br < 0 {
+    unsafe { heap_free(sa) }
+    let _ = unsafe { syscall(3, fd) }
+    fail IoError(code: 0 - br, message: "tcp6 bind failed")
+  }
+  let lr = unsafe { syscall(50, fd, 128) }
+  if lr < 0 {
+    unsafe { heap_free(sa) }
+    let _ = unsafe { syscall(3, fd) }
+    fail IoError(code: 0 - lr, message: "tcp6 listen failed")
+  }
+  let alen = unsafe { heap_alloc(4usize) }
+  var actual_port: U32 = port
+  unsafe {
+    store_u32(alen, 0usize, 28u32)
+    let gr = syscall(51, fd, sa, alen)
+    if gr == 0 {
+      let hi = to_u32(load_u8(sa, 2usize))
+      let lo = to_u32(load_u8(sa, 3usize))
+      actual_port = (hi << 8u32) | lo
+    }
+    heap_free(alen)
+    heap_free(sa)
+  }
+  TcpListener(fd: to_i32(fd), port: actual_port)
+}
+
+pub fn tcp_bind_ipv6(addr: String, port: U32, v6only: Bool) io fails IoError -> TcpListener {
+  match parse_ipv6_bytes(addr) {
+    .none { fail IoError(code: 22, message: "invalid IPv6 bind address: " + addr) }
+    .some(bs) { tcp_bind_ipv6_bytes(bs, port, v6only)? }
+  }
+}
+
+impl TcpStream {
+  pub fn connect_ipv6_bytes(ref addr16: Bytes, port: U32) io fails IoError -> TcpStream {
+    tcp_connect_ipv6_bytes(addr16, port)?
+  }
+  pub fn connect_ipv6(addr: String, port: U32) io fails IoError -> TcpStream {
+    tcp_connect_ipv6(addr, port)?
+  }
+  pub fn connect_ipv6_async(addr: String, port: U32) async io fails IoError -> TcpStream {
+    var addr16: Bytes = Bytes.empty()
+    match parse_ipv6_bytes(addr) {
+      .none { fail IoError(code: 22, message: "invalid IPv6 address: " + addr) }
+      .some(bs) { addr16 = bs }
+    }
+    let fd = unsafe { syscall(41, 10, 1 | 524288 | 2048, 0) }
+    if fd < 0 { fail IoError(code: 0 - fd, message: "tcp6 async socket failed") }
+    let sa = unsafe { make_sockaddr_in6(addr16, port) }
+    let r = unsafe { syscall(42, fd, sa, 28) }
+    unsafe { heap_free(sa) }
+    if r == -115 {
+      let wr = wait_fd_ready_async(to_i32(fd), EPOLLOUT)
+      match wr {
+        .err(e) {
+          let _ = unsafe { syscall(3, fd) }
+          fail e
+        }
+        .ok(_) {}
+      }
+      let eb = unsafe { heap_alloc(8usize) }
+      unsafe {
+        store_u32(eb, 0usize, 0u32)
+        store_u32(eb, 4usize, 4u32)
+      }
+      let _ = unsafe { syscall(55, fd, 1, 4, eb, ptr_off(eb, 4usize)) }
+      let soerr = unsafe { load_u32(eb, 0usize) }
+      unsafe { heap_free(eb) }
+      if soerr != 0u32 {
+        let _ = unsafe { syscall(3, fd) }
+        fail IoError(code: to_int(soerr), message: "tcp6 async connect failed")
+      }
+    } else if r < 0 {
+      let _ = unsafe { syscall(3, fd) }
+      fail IoError(code: 0 - r, message: "tcp6 async connect failed")
+    }
+    TcpStream(fd: to_i32(fd))
+  }
+}
+
+impl TcpListener {
+  pub fn bind_ipv6_bytes(ref addr16: Bytes, port: U32, v6only: Bool) io fails IoError -> TcpListener {
+    tcp_bind_ipv6_bytes(addr16, port, v6only)?
+  }
+  pub fn bind_ipv6(addr: String, port: U32, v6only: Bool) io fails IoError -> TcpListener {
+    tcp_bind_ipv6(addr, port, v6only)?
+  }
+}
+
+pub struct UdpSocket {
+  pub fd: I32
+  pub port: U32
+  pub is_ipv6: Bool
+}
+
+impl UdpSocket {
+  pub fn bind_ipv4(a: U8, b: U8, c: U8, d: U8, port: U32) io fails IoError -> UdpSocket {
+    let fd = unsafe { syscall(41, 2, 2 | 524288, 0) }
+    if fd < 0 { fail IoError(code: 0 - fd, message: "udp4 socket failed") }
+    let sa = unsafe { make_sockaddr_in(a, b, c, d, port) }
+    let br = unsafe { syscall(49, fd, sa, 16) }
+    if br < 0 {
+      unsafe { heap_free(sa) }
+      let _ = unsafe { syscall(3, fd) }
+      fail IoError(code: 0 - br, message: "udp4 bind failed")
+    }
+    let alen = unsafe { heap_alloc(4usize) }
+    var actual_port: U32 = port
+    unsafe {
+      store_u32(alen, 0usize, 16u32)
+      if syscall(51, fd, sa, alen) == 0 {
+        actual_port = (to_u32(load_u8(sa, 2usize)) << 8u32) | to_u32(load_u8(sa, 3usize))
+      }
+      heap_free(alen)
+      heap_free(sa)
+    }
+    UdpSocket(fd: to_i32(fd), port: actual_port, is_ipv6: false)
+  }
+  pub fn bind_ipv6(addr: String, port: U32, v6only: Bool) io fails IoError -> UdpSocket {
+    var addr16: Bytes = Bytes.empty()
+    match parse_ipv6_bytes(addr) {
+      .none { fail IoError(code: 22, message: "invalid IPv6 UDP address: " + addr) }
+      .some(bs) { addr16 = bs }
+    }
+    let fd = unsafe { syscall(41, 10, 2 | 524288, 0) }
+    if fd < 0 { fail IoError(code: 0 - fd, message: "udp6 socket failed") }
+    let opt = unsafe { heap_alloc(4usize) }
+    let v6v = if v6only { 1u32 } else { 0u32 }
+    unsafe {
+      store_u32(opt, 0usize, v6v)
+      let _ = syscall(54, fd, 41, 26, opt, 4)
+      heap_free(opt)
+    }
+    let sa = unsafe { make_sockaddr_in6(addr16, port) }
+    let br = unsafe { syscall(49, fd, sa, 28) }
+    if br < 0 {
+      unsafe { heap_free(sa) }
+      let _ = unsafe { syscall(3, fd) }
+      fail IoError(code: 0 - br, message: "udp6 bind failed")
+    }
+    let alen = unsafe { heap_alloc(4usize) }
+    var actual_port: U32 = port
+    unsafe {
+      store_u32(alen, 0usize, 28u32)
+      if syscall(51, fd, sa, alen) == 0 {
+        actual_port = (to_u32(load_u8(sa, 2usize)) << 8u32) | to_u32(load_u8(sa, 3usize))
+      }
+      heap_free(alen)
+      heap_free(sa)
+    }
+    UdpSocket(fd: to_i32(fd), port: actual_port, is_ipv6: true)
+  }
+  pub fn local_port(ref self) -> U32 {
+    self.port
+  }
+  pub fn send_to_ipv4(ref self, a: U8, b: U8, c: U8, d: U8, port: U32, data: String) io fails IoError -> USize {
+    let sa = unsafe { make_sockaddr_in(a, b, c, d, port) }
+    let r = unsafe { syscall(44, self.fd, str_ptr(data), str_len(data), 0, sa, 16) }
+    unsafe { heap_free(sa) }
+    if r < 0 { fail IoError(code: 0 - r, message: "udp4 sendto failed") }
+    to_usize(r)
+  }
+  pub fn send_to_ipv6(ref self, addr: String, port: U32, data: String) io fails IoError -> USize {
+    var addr16: Bytes = Bytes.empty()
+    match parse_ipv6_bytes(addr) {
+      .none { fail IoError(code: 22, message: "invalid IPv6 destination: " + addr) }
+      .some(bs) { addr16 = bs }
+    }
+    let sa = unsafe { make_sockaddr_in6(addr16, port) }
+    let r = unsafe { syscall(44, self.fd, str_ptr(data), str_len(data), 0, sa, 28) }
+    unsafe { heap_free(sa) }
+    if r < 0 { fail IoError(code: 0 - r, message: "udp6 sendto failed") }
+    to_usize(r)
+  }
+  pub fn recv_chunk(ref self, max_bytes: USize) io fails IoError -> String {
+    let cap = if max_bytes == 0usize { 1usize } else { max_bytes }
+    let buf = unsafe { heap_alloc(cap + 1usize) }
+    var r: Int = 0
+    loop {
+      let nr = unsafe { syscall(45, self.fd, buf, cap, 0, ptr_from_int(0usize), ptr_from_int(0usize)) }
+      if nr == -4 { continue }
+      r = nr
+      break
+    }
+    if r < 0 {
+      unsafe { heap_free(buf) }
+      fail IoError(code: 0 - r, message: "udp recvfrom failed")
+    }
+    unsafe {
+      store_u8(buf, to_usize(r), 0u8)
+      str_from_parts(buf, to_usize(r))
+    }
+  }
+  pub fn close(ref self) io -> Unit {
+    let _ = unsafe { syscall(3, self.fd) }
+  }
+}
+"###)
+}
+
+/* =========================================================================
+   3. std.dns IPv6 (Ipv6Addr, parse_ipv6, RFC 5952 formatting) + AAAA DNS
+   ========================================================================= */
+
+fn append_dns_ipv6_types(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+pub struct Ipv6Addr {
+  pub octets: [U8; 16]
+}
+
+fn dns_hex_digit_lo(v: U32) -> U8 {
+  let n = v & 15u32
+  if n < 10u32 { to_u8(48u32 + n) } else { to_u8(87u32 + n) }
+}
+
+fn dns_u16_hex_compact(v: U32) -> String {
+  if v == 0u32 { return "0" }
+  var out: Bytes = Bytes.empty()
+  var started = false
+  var sh: U32 = 12u32
+  loop {
+    let nib = (v >> sh) & 15u32
+    if nib != 0u32 || started || sh == 0u32 {
+      started = true
+      (inout out).push(dns_hex_digit_lo(nib))
+    }
+    if sh == 0u32 { break }
+    sh -= 4u32
+  }
+  String.from_bytes(out)
+}
+
+impl Ipv6Addr {
+  pub fn localhost() -> Ipv6Addr {
+    Ipv6Addr(octets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+  }
+  pub fn unspecified() -> Ipv6Addr {
+    Ipv6Addr(octets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+  }
+  pub fn from_bytes(ref bs: Bytes) -> Option[Ipv6Addr] {
+    if bs.len() != 16usize { return Option.none }
+    var o: [U8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var i: USize = 0usize
+    while i < 16usize {
+      o[i] = bs[i]
+      i += 1usize
+    }
+    Option.some(Ipv6Addr(octets: o))
+  }
+  pub fn to_bytes(ref self) -> Bytes {
+    var out: Bytes = Bytes.empty()
+    var i: USize = 0usize
+    while i < 16usize {
+      (inout out).push(self.octets[i])
+      i += 1usize
+    }
+    out
+  }
+  pub fn to_string(ref self) -> String {
+    var segs: [U32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    var i: USize = 0usize
+    while i < 8usize {
+      segs[i] = (to_u32(self.octets[i * 2usize]) << 8u32) | to_u32(self.octets[i * 2usize + 1usize])
+      i += 1usize
+    }
+    /* RFC 5952 IPv4-mapped ::ffff:a.b.c.d */
+    if segs[0] == 0u32 && segs[1] == 0u32 && segs[2] == 0u32 && segs[3] == 0u32 && segs[4] == 0u32 && segs[5] == 0xffffu32 {
+      return "::ffff:" + String.from_u64(to_u64(self.octets[12])) + "." + String.from_u64(to_u64(self.octets[13])) + "." + String.from_u64(to_u64(self.octets[14])) + "." + String.from_u64(to_u64(self.octets[15]))
+    }
+    /* Find longest run of >= 2 consecutive zero segments */
+    var best_start: USize = 8usize
+    var best_len: USize = 0usize
+    var cur_start: USize = 0usize
+    var cur_len: USize = 0usize
+    i = 0usize
+    while i < 8usize {
+      if segs[i] == 0u32 {
+        if cur_len == 0usize { cur_start = i }
+        cur_len += 1usize
+        if cur_len >= 2usize && cur_len > best_len {
+          best_start = cur_start
+          best_len = cur_len
+        }
+      } else {
+        cur_len = 0usize
+      }
+      i += 1usize
+    }
+    var out = ""
+    i = 0usize
+    while i < 8usize {
+      if best_len >= 2usize && i == best_start {
+        out = out + "::"
+        i += best_len
+        continue
+      }
+      if i > 0usize && !(best_len >= 2usize && i == best_start + best_len) {
+        out = out + ":"
+      }
+      out = out + dns_u16_hex_compact(segs[i])
+      i += 1usize
+    }
+    out
+  }
+}
+
+pub fn parse_ipv6(raw: String) -> Option[Ipv6Addr] {
+  match parse_ipv6_bytes(raw) {
+    .none { Option.none }
+    .some(bs) { Ipv6Addr.from_bytes(bs) }
+  }
+}
+"###)
+}
+
+fn append_dns_aaaa_queries(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+pub fn encode_dns_aaaa_query(txid: U32, domain: String) -> Bytes {
+  var pkt: Bytes = Bytes.empty()
+  (inout pkt).push(to_u8((txid >> 8u32) & 255u32))
+  (inout pkt).push(to_u8(txid & 255u32))
+  (inout pkt).push(1u8)
+  (inout pkt).push(0u8)
+  (inout pkt).push(0u8)
+  (inout pkt).push(1u8)
+  (inout pkt).push(0u8)
+  (inout pkt).push(0u8)
+  (inout pkt).push(0u8)
+  (inout pkt).push(0u8)
+  (inout pkt).push(0u8)
+  (inout pkt).push(0u8)
+  let labels = domain.split(".")
+  var i: USize = 0usize
+  while i < labels.len() {
+    let lbl = labels[i]
+    let ln = lbl.len()
+    if ln > 0usize && ln <= 63usize {
+      (inout pkt).push(to_u8(ln))
+      var j: USize = 0usize
+      while j < ln {
+        (inout pkt).push(lbl.byte_at(j))
+        j += 1usize
+      }
+    }
+    i += 1usize
+  }
+  (inout pkt).push(0u8)
+  /* QTYPE = AAAA (28 = 0x001c), QCLASS = IN (1) */
+  (inout pkt).push(0u8)
+  (inout pkt).push(28u8)
+  (inout pkt).push(0u8)
+  (inout pkt).push(1u8)
+  pkt
+}
+
+pub fn parse_dns_aaaa_response_for(ref pkt: Bytes, expected_txid: U32, expected_domain: String) -> Option[List[Ipv6Addr]] {
+  if pkt.len() < 12usize { return Option.none }
+  let rx_id = (to_u32(pkt[0]) << 8u32) | to_u32(pkt[1])
+  if rx_id != (expected_txid & 65535u32) { return Option.none }
+  if (pkt[2] & 128u8) == 0u8 { return Option.none }
+  let rcode = pkt[3] & 15u8
+  let qdcount = (to_usize(pkt[4]) << 8usize) | to_usize(pkt[5])
+  let ancount = (to_usize(pkt[6]) << 8usize) | to_usize(pkt[7])
+  if qdcount != 1usize || ancount > 64usize { return Option.none }
+  var qname = ""
+  var off: USize = 12usize
+  match dns_read_name_lower(pkt, off) {
+    .none { return Option.none }
+    .some(pair) {
+      let (qn, nxt) = pair
+      qname = qn
+      off = nxt
+    }
+  }
+  if off + 4usize > pkt.len() { return Option.none }
+  let qtype = (to_u32(pkt[off]) << 8u32) | to_u32(pkt[off + 1usize])
+  let qclass = (to_u32(pkt[off + 2usize]) << 8u32) | to_u32(pkt[off + 3usize])
+  if qtype != 28u32 || qclass != 1u32 { return Option.none }
+  if expected_domain.len() > 0usize && qname != dns_normalize_qname(expected_domain) {
+    return Option.none
+  }
+  if rcode != 0u8 {
+    let empty_v6: List[Ipv6Addr] = List.empty()
+    return Option.some(empty_v6)
+  }
+  off += 4usize
+  var cname_src: List[String] = List.empty()
+  var cname_dst: List[String] = List.empty()
+  var cand_owners: List[String] = List.empty()
+  var cand_addrs: List[Ipv6Addr] = List.empty()
+  var ai: USize = 0usize
+  while ai < ancount {
+    var owner = ""
+    match dns_read_name_lower(pkt, off) {
+      .none { return Option.none }
+      .some(pair) {
+        let (onm, nxt) = pair
+        owner = onm
+        off = nxt
+      }
+    }
+    if off + 10usize > pkt.len() { return Option.none }
+    let rtype = (to_u32(pkt[off]) << 8u32) | to_u32(pkt[off + 1usize])
+    let rclass = (to_u32(pkt[off + 2usize]) << 8u32) | to_u32(pkt[off + 3usize])
+    let rdlen = (to_usize(pkt[off + 8usize]) << 8usize) | to_usize(pkt[off + 9usize])
+    off += 10usize
+    if off + rdlen > pkt.len() { return Option.none }
+    if rtype == 5u32 && rclass == 1u32 {
+      match dns_read_name_lower(pkt, off) {
+        .none { return Option.none }
+        .some(cpair) {
+          let (ctgt, cend) = cpair
+          if cend != off + rdlen { return Option.none }
+          (inout cname_src).push(owner)
+          (inout cname_dst).push(ctgt)
+        }
+      }
+    } else if rtype == 28u32 && rclass == 1u32 {
+      if rdlen != 16usize { return Option.none }
+      var oct: [U8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+      var k: USize = 0usize
+      while k < 16usize {
+        oct[k] = pkt[off + k]
+        k += 1usize
+      }
+      (inout cand_owners).push(owner)
+      (inout cand_addrs).push(Ipv6Addr(octets: oct))
+    }
+    off += rdlen
+    ai += 1usize
+  }
+  var addrs: List[Ipv6Addr] = List.empty()
+  var ki: USize = 0usize
+  while ki < cand_addrs.len() {
+    if dns_owner_matches_chain(qname, cname_src, cname_dst, cand_owners[ki]) {
+      (inout addrs).push(cand_addrs[ki])
+    }
+    ki += 1usize
+  }
+  Option.some(addrs)
+}
+
+pub fn parse_dns_aaaa_response(ref pkt: Bytes, expected_txid: U32) -> List[Ipv6Addr] {
+  match parse_dns_aaaa_response_for(pkt, expected_txid, "") {
+    .some(v) { v }
+    .none { List.empty() }
+  }
+}
+
+fn dns_make_sockaddr_in6(ip: Ipv6Addr, port: U32) unsafe -> RawPtr {
+  let sa = heap_alloc(28usize)
+  var i: USize = 0usize
+  while i < 28usize {
+    store_u8(sa, i, 0u8)
+    i += 1usize
+  }
+  store_u8(sa, 0usize, 10u8)
+  store_u8(sa, 1usize, 0u8)
+  store_u8(sa, 2usize, to_u8((port >> 8u32) & 255u32))
+  store_u8(sa, 3usize, to_u8(port & 255u32))
+  i = 0usize
+  while i < 16usize {
+    store_u8(sa, 8usize + i, ip.octets[i])
+    i += 1usize
+  }
+  sa
+}
+
+fn dns_udp_exchange_aaaa(domain_af: Int, sa: RawPtr, sa_len: Int, ref q: Bytes, txid: U32, domain: String, timeout_ms: I32) io fails IoError -> List[Ipv6Addr] {
+  let fd = unsafe { syscall(41, domain_af, 2 | 524288, 0) }
+  if fd < 0 { fail IoError(code: 0 - fd, message: "dns udp socket failed") }
+  let cr = unsafe { syscall(42, fd, sa, sa_len) }
+  if cr < 0 {
+    let _ = unsafe { syscall(3, fd) }
+    fail IoError(code: 0 - cr, message: "dns udp connect failed")
+  }
+  let qbuf = unsafe { heap_alloc(q.len()) }
+  var i: USize = 0usize
+  while i < q.len() {
+    unsafe { store_u8(qbuf, i, q[i]) }
+    i += 1usize
+  }
+  let sr = unsafe { syscall(44, fd, qbuf, q.len(), 0, 0, 0) }
+  unsafe { heap_free(qbuf) }
+  if sr < 0 {
+    let _ = unsafe { syscall(3, fd) }
+    fail IoError(code: 0 - sr, message: "dns sendto failed")
+  }
+  let wait_ms: U64 = if timeout_ms > 0i32 { to_u64(timeout_ms) } else { 1u64 }
+  let deadline = monotonic_ms() + wait_ms
+  let pfd = unsafe { heap_alloc(8usize) }
+  let rbuf = unsafe { heap_alloc(1500usize) }
+  loop {
+    let now = monotonic_ms()
+    if now >= deadline {
+      unsafe {
+        heap_free(pfd)
+        heap_free(rbuf)
+      }
+      let _ = unsafe { syscall(3, fd) }
+      fail IoError(code: 110, message: "dns query timed out")
+    }
+    let rem_ms = deadline - now
+    let poll_ms: Int = if rem_ms > 60000u64 { 60000 } else { to_int(rem_ms) }
+    unsafe {
+      store_u32(pfd, 0usize, to_u32(fd))
+      store_u32(pfd, 4usize, 1u32)
+    }
+    let pr = unsafe { syscall(7, pfd, 1, poll_ms) }
+    if pr == -4 { continue }
+    if pr == 0 {
+      unsafe {
+        heap_free(pfd)
+        heap_free(rbuf)
+      }
+      let _ = unsafe { syscall(3, fd) }
+      fail IoError(code: 110, message: "dns query timed out")
+    }
+    if pr < 0 {
+      unsafe {
+        heap_free(pfd)
+        heap_free(rbuf)
+      }
+      let _ = unsafe { syscall(3, fd) }
+      fail IoError(code: 0 - pr, message: "dns poll failed")
+    }
+    let nr = unsafe { syscall(45, fd, rbuf, 1500, 0, 0, 0) }
+    if nr == -4 { continue }
+    if nr <= 0 {
+      let ec = if nr < 0 { 0 - nr } else { 5 }
+      unsafe {
+        heap_free(pfd)
+        heap_free(rbuf)
+      }
+      let _ = unsafe { syscall(3, fd) }
+      fail IoError(code: ec, message: "dns recvfrom failed")
+    }
+    var pkt: Bytes = Bytes.empty()
+    let rn = to_usize(nr)
+    var bi: USize = 0usize
+    while bi < rn {
+      let b0 = unsafe { load_u8(rbuf, bi) }
+      (inout pkt).push(b0)
+      bi += 1usize
+    }
+    match parse_dns_aaaa_response_for(pkt, txid, domain) {
+      .some(addrs) {
+        unsafe {
+          heap_free(pfd)
+          heap_free(rbuf)
+        }
+        let _ = unsafe { syscall(3, fd) }
+        return addrs
+      }
+      .none {}
+    }
+  }
+  List.empty()
+}
+
+pub fn dns_query_aaaa_server(server: Ipv4Addr, port: U32, domain: String, timeout_ms: I32) io fails IoError -> List[Ipv6Addr] {
+  let txid = dns_random_txid()
+  let q = encode_dns_aaaa_query(txid, domain)
+  let sa = unsafe { dns_make_sockaddr_in(server, port) }
+  let res = dns_udp_exchange_aaaa(2, sa, 16, q, txid, domain, timeout_ms)
+  unsafe { heap_free(sa) }
+  res?
+}
+
+pub fn dns_query_aaaa_server_v6(server: Ipv6Addr, port: U32, domain: String, timeout_ms: I32) io fails IoError -> List[Ipv6Addr] {
+  let txid = dns_random_txid()
+  let q = encode_dns_aaaa_query(txid, domain)
+  let sa = unsafe { dns_make_sockaddr_in6(server, port) }
+  let res = dns_udp_exchange_aaaa(10, sa, 28, q, txid, domain, timeout_ms)
+  unsafe { heap_free(sa) }
+  res?
+}
+
+pub fn parse_hosts_content_ipv6(content: String, host: String) -> Option[Ipv6Addr] {
+  let target = host.trim().to_lower()
+  if target.len() == 0usize { return Option.none }
+  let lines = content.split("\n")
+  var li: USize = 0usize
+  while li < lines.len() {
+    var ln = lines[li]
+    if let hpos = ln.index_of("#") {
+      ln = ln.slice(0usize, hpos)
+    }
+    let toks = split_ws(ln)
+    if toks.len() >= 2usize {
+      if let ip = parse_ipv6(toks[0]) {
+        var ti: USize = 1usize
+        while ti < toks.len() {
+          if toks[ti].to_lower() == target {
+            return Option.some(ip)
+          }
+          ti += 1usize
+        }
+      }
+    }
+    li += 1usize
+  }
+  Option.none
+}
+
+pub fn lookup_hosts_file_ipv6(path: String, host: String) io -> Option[Ipv6Addr] {
+  match read_text_file_raw(path) {
+    .none { Option.none }
+    .some(txt) { parse_hosts_content_ipv6(txt, host) }
+  }
+}
+
+pub fn parse_resolv_conf_v6(content: String) -> List[Ipv6Addr] {
+  var servers: List[Ipv6Addr] = List.empty()
+  let lines = content.split("\n")
+  var li: USize = 0usize
+  while li < lines.len() {
+    var ln = lines[li]
+    if let hpos = ln.index_of("#") { ln = ln.slice(0usize, hpos) }
+    if let spos = ln.index_of(";") { ln = ln.slice(0usize, spos) }
+    let toks = split_ws(ln)
+    if toks.len() >= 2usize && toks[0] == "nameserver" {
+      if let ip = parse_ipv6(toks[1]) {
+        (inout servers).push(ip)
+      }
+    }
+    li += 1usize
+  }
+  servers
+}
+
+pub fn system_nameservers_v6() io -> List[Ipv6Addr] {
+  match read_text_file_raw("/etc/resolv.conf") {
+    .none { List.empty() }
+    .some(txt) { parse_resolv_conf_v6(txt) }
+  }
+}
+
+pub fn resolve_ipv6_with_server(host: String, server: Ipv4Addr, port: U32) io fails IoError -> Ipv6Addr {
+  if let ip = parse_ipv6(host) { return ip }
+  let low = host.trim().to_lower()
+  if low == "localhost" { return Ipv6Addr.localhost() }
+  let ans = dns_query_aaaa_server(server, port, low, 3000i32)?
+  if ans.len() == 0usize {
+    fail IoError(code: 2, message: "dns no AAAA records found for host: " + host)
+  }
+  ans[0]
+}
+
+pub fn resolve_ipv6_with_server_v6(host: String, server: Ipv6Addr, port: U32) io fails IoError -> Ipv6Addr {
+  if let ip = parse_ipv6(host) { return ip }
+  let low = host.trim().to_lower()
+  if low == "localhost" { return Ipv6Addr.localhost() }
+  let ans = dns_query_aaaa_server_v6(server, port, low, 3000i32)?
+  if ans.len() == 0usize {
+    fail IoError(code: 2, message: "dns no AAAA records found for host: " + host)
+  }
+  ans[0]
+}
+
+pub fn resolve_ipv6(host: String) io fails IoError -> Ipv6Addr {
+  if let ip = parse_ipv6(host) { return ip }
+  let low = host.trim().to_lower()
+  if let hip = lookup_hosts_file_ipv6("/etc/hosts", low) { return hip }
+  if low == "localhost" { return Ipv6Addr.localhost() }
+  let nss4 = system_nameservers()
+  var i: USize = 0usize
+  while i < nss4.len() {
+    match dns_query_aaaa_server(nss4[i], 53u32, low, 3000i32) {
+      .ok(ans) {
+        if ans.len() > 0usize { return ans[0] }
+      }
+      .err(_) {}
+    }
+    i += 1usize
+  }
+  let nss6 = system_nameservers_v6()
+  i = 0usize
+  while i < nss6.len() {
+    match dns_query_aaaa_server_v6(nss6[i], 53u32, low, 3000i32) {
+      .ok(ans) {
+        if ans.len() > 0usize { return ans[0] }
+      }
+      .err(_) {}
+    }
+    i += 1usize
+  }
+  fail IoError(code: 2, message: "dns AAAA resolution failed for host: " + host)
+}
+"###)
+}
+
+pub fn stdlib_dns_aaaa_append(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  append_dns_ipv6_types(inout a, inout b)
+  append_dns_aaaa_queries(inout a, inout b)
+}
+
+/* =========================================================================
+   4. std.tls Server Append — Pure Zero-Libc RFC 8446 TLS 1.3 Server
+      (X25519 / MLKEM1024 / X25519MLKEM1024 + Ed25519 & ML-DSA-87 + HRR + X.509)
+   ========================================================================= */
+
+fn append_tls_der_and_keys(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+fn der_push_len(inout out: Bytes, n: USize) -> Unit {
+  if n < 128usize {
+    (inout out).push(to_u8(n))
+  } else if n < 256usize {
+    (inout out).push(0x81u8)
+    (inout out).push(to_u8(n))
+  } else if n < 65536usize {
+    (inout out).push(0x82u8)
+    (inout out).push(to_u8((n >> 8usize) & 255usize))
+    (inout out).push(to_u8(n & 255usize))
+  } else {
+    (inout out).push(0x83u8)
+    (inout out).push(to_u8((n >> 16usize) & 255usize))
+    (inout out).push(to_u8((n >> 8usize) & 255usize))
+    (inout out).push(to_u8(n & 255usize))
+  }
+}
+
+fn der_wrap(tag: U8, ref body: Bytes) -> Bytes {
+  var out: Bytes = Bytes.empty()
+  (inout out).push(tag)
+  der_push_len(inout out, body.len())
+  tls_append(inout out, body)
+  out
+}
+
+fn der_bit_string(ref bits: Bytes) -> Bytes {
+  var body: Bytes = Bytes.empty()
+  (inout body).push(0u8)
+  tls_append(inout body, bits)
+  der_wrap(0x03u8, body)
+}
+
+fn der_alg_id(alg: String) -> Bytes {
+  var oid_body: Bytes = Bytes.empty()
+  if alg == "mldsa87" {
+    (inout oid_body).push(0x60u8)
+    (inout oid_body).push(0x86u8)
+    (inout oid_body).push(0x48u8)
+    (inout oid_body).push(0x01u8)
+    (inout oid_body).push(0x65u8)
+    (inout oid_body).push(0x03u8)
+    (inout oid_body).push(0x04u8)
+    (inout oid_body).push(0x03u8)
+    (inout oid_body).push(0x13u8)
+  } else {
+    (inout oid_body).push(0x2bu8)
+    (inout oid_body).push(0x65u8)
+    (inout oid_body).push(0x70u8)
+  }
+  let oid_tlv = der_wrap(0x06u8, oid_body)
+  der_wrap(0x30u8, oid_tlv)
+}
+
+fn der_push_digits(inout value: Bytes, n: Int) -> Unit {
+  (inout value).push(to_u8(48 + n / 10))
+  (inout value).push(to_u8(48 + n % 10))
+}
+
+fn der_certificate_time(secs: Int) fails IoError -> Bytes {
+  if secs < 0 || secs > 253402300799 { fail IoError(code: 22, message: "invalid certificate time") }
+  let date = civil_from_days(secs / 86400)
+  var value: Bytes = Bytes.empty()
+  var tag: U8 = 0x17u8
+  if date.year >= 2050 {
+    tag = 0x18u8
+    der_push_digits(inout value, date.year / 100)
+  }
+  der_push_digits(inout value, date.year % 100)
+  der_push_digits(inout value, date.month)
+  der_push_digits(inout value, date.day)
+  der_push_digits(inout value, secs / 3600 % 24)
+  der_push_digits(inout value, secs / 60 % 60)
+  der_push_digits(inout value, secs % 60)
+  (inout value).push(90u8)
+  der_wrap(tag, value)
+}
+
+pub fn x509_build_self_signed(alg: String, ref pk: Bytes, ref sk: Bytes, cn: String) io fails IoError -> Bytes {
+  if alg == "ed25519" {
+    if pk.len() != 32usize || sk.len() != 32usize { fail IoError(code: 22, message: "invalid Ed25519 key length") }
+  } else if alg == "mldsa87" {
+    if pk.len() != 2592usize || sk.len() != 4896usize { fail IoError(code: 22, message: "invalid ML-DSA-87 key length") }
+  } else {
+    fail IoError(code: 22, message: "unsupported certificate signature algorithm")
+  }
+  let cn_use = if cn.len() > 0usize { cn } else { "localhost" }
+  var tbs_body: Bytes = Bytes.empty()
+  /* 1. version [0] EXPLICIT INTEGER 2 (v3) */
+  var v_int: Bytes = Bytes.empty()
+  (inout v_int).push(2u8)
+  let v_tlv = der_wrap(0x02u8, v_int)
+  let v_ctx = der_wrap(0xa0u8, v_tlv)
+  tls_append(inout tbs_body, v_ctx)
+  /* 2. serialNumber (16-byte positive random integer) */
+  var ser = random_bytes(16usize)?
+  ser[0] = (ser[0] & 0x7fu8) | 0x01u8
+  let ser_tlv = der_wrap(0x02u8, ser)
+  tls_append(inout tbs_body, ser_tlv)
+  /* 3. signature AlgorithmIdentifier */
+  let alg_tlv = der_alg_id(alg)
+  tls_append(inout tbs_body, alg_tlv)
+  /* 4. issuer & subject: CN=cn_use */
+  var cn_oid_b: Bytes = Bytes.empty()
+  (inout cn_oid_b).push(0x55u8)
+  (inout cn_oid_b).push(0x04u8)
+  (inout cn_oid_b).push(0x03u8)
+  var atv_body: Bytes = der_wrap(0x06u8, cn_oid_b)
+  let cn_bs = cn_use.as_bytes()
+  let cn_val = der_wrap(0x0cu8, cn_bs)
+  tls_append(inout atv_body, cn_val)
+  let atv_seq = der_wrap(0x30u8, atv_body)
+  let rdn_set = der_wrap(0x31u8, atv_seq)
+  let name_seq = der_wrap(0x30u8, rdn_set)
+  tls_append(inout tbs_body, name_seq)
+  /* Allow five minutes of clock skew and issue a one-year local certificate. */
+  let now = tls_now_unix_sec()
+  if now <= 0 { fail IoError(code: 22, message: "cannot read current time for certificate") }
+  var val_body = der_certificate_time(now - 300)?
+  let na_tlv = der_certificate_time(now + 31536000)?
+  tls_append(inout val_body, na_tlv)
+  let val_seq = der_wrap(0x30u8, val_body)
+  tls_append(inout tbs_body, val_seq)
+  /* 6. subject */
+  tls_append(inout tbs_body, name_seq)
+  /* 7. subjectPublicKeyInfo */
+  var spki_body: Bytes = Bytes.empty()
+  tls_append(inout spki_body, alg_tlv)
+  let pk_bs = der_bit_string(pk)
+  tls_append(inout spki_body, pk_bs)
+  let spki_seq = der_wrap(0x30u8, spki_body)
+  tls_append(inout tbs_body, spki_seq)
+  /* 8. extensions [3] EXPLICIT: BasicConstraints(CA:FALSE) + subjectAltName */
+  var bc_oid_b: Bytes = Bytes.empty()
+  (inout bc_oid_b).push(0x55u8)
+  (inout bc_oid_b).push(0x1du8)
+  (inout bc_oid_b).push(0x13u8)
+  var b_true: Bytes = Bytes.empty()
+  (inout b_true).push(0xffu8)
+  let b_true_tlv = der_wrap(0x01u8, b_true)
+  let bc_val_seq = der_wrap(0x30u8, Bytes.empty())
+  let bc_oct = der_wrap(0x04u8, bc_val_seq)
+  var bc_ext_body: Bytes = der_wrap(0x06u8, bc_oid_b)
+  tls_append(inout bc_ext_body, b_true_tlv)
+  tls_append(inout bc_ext_body, bc_oct)
+  let bc_ext = der_wrap(0x30u8, bc_ext_body)
+  var san_list_b: Bytes = Bytes.empty()
+  if let ip = parse_ipv4(cn_use) {
+    var raw: Bytes = Bytes.empty()
+    (inout raw).push(ip.a)
+    (inout raw).push(ip.b)
+    (inout raw).push(ip.c)
+    (inout raw).push(ip.d)
+    tls_append(inout san_list_b, der_wrap(0x87u8, raw))
+  } else if let ip6 = parse_ipv6(cn_use) {
+    tls_append(inout san_list_b, der_wrap(0x87u8, ip6.to_bytes()))
+  } else {
+    tls_append(inout san_list_b, der_wrap(0x82u8, cn_bs))
+    if cn_use.to_lower() == "localhost" {
+      var loopback: Bytes = Bytes.empty()
+      (inout loopback).push(127u8)
+      (inout loopback).push(0u8)
+      (inout loopback).push(0u8)
+      (inout loopback).push(1u8)
+      tls_append(inout san_list_b, der_wrap(0x87u8, loopback))
+      tls_append(inout san_list_b, der_wrap(0x87u8, Ipv6Addr.localhost().to_bytes()))
+    }
+  }
+  let san_seq = der_wrap(0x30u8, san_list_b)
+  let san_oct = der_wrap(0x04u8, san_seq)
+  var san_oid_b: Bytes = Bytes.empty()
+  (inout san_oid_b).push(0x55u8)
+  (inout san_oid_b).push(0x1du8)
+  (inout san_oid_b).push(0x11u8)
+  var san_ext_body: Bytes = der_wrap(0x06u8, san_oid_b)
+  tls_append(inout san_ext_body, san_oct)
+  let san_ext = der_wrap(0x30u8, san_ext_body)
+  var exts_b: Bytes = Bytes.empty()
+  tls_append(inout exts_b, bc_ext)
+  tls_append(inout exts_b, san_ext)
+  let exts_seq = der_wrap(0x30u8, exts_b)
+  let exts_ctx = der_wrap(0xa3u8, exts_seq)
+  tls_append(inout tbs_body, exts_ctx)
+  let tbs_der = der_wrap(0x30u8, tbs_body)
+  var sig: Bytes = Bytes.empty()
+  if alg == "mldsa87" {
+    sig = mldsa87_sign(sk, tbs_der)?
+  } else {
+    sig = ed25519_sign(sk, tbs_der)
+  }
+  var cert_body: Bytes = Bytes.empty()
+  tls_append(inout cert_body, tbs_der)
+  tls_append(inout cert_body, alg_tlv)
+  let sig_bs = der_bit_string(sig)
+  tls_append(inout cert_body, sig_bs)
+  der_wrap(0x30u8, cert_body)
+}
+
+pub fn pem_decode_private_key(pem: String) -> Option[Bytes] {
+  let lines = pem.split("\n")
+  var in_key = false
+  var b64 = ""
+  var i: USize = 0usize
+  while i < lines.len() {
+    let ln = lines[i].trim()
+    if ln.starts_with("-----BEGIN ") && ln.ends_with("PRIVATE KEY-----") {
+      in_key = true
+      b64 = ""
+    } else if ln.starts_with("-----END ") && ln.ends_with("PRIVATE KEY-----") {
+      if in_key && b64.len() > 0usize {
+        return Option.some(base64_decode(b64))
+      }
+      in_key = false
+    } else if in_key {
+      b64 = b64 + ln
+    }
+    i += 1usize
+  }
+  Option.none
+}
+
+struct ParsedPrivKey {
+  alg: String
+  key: Bytes
+}
+
+fn parse_pkcs8_private_key(ref der: Bytes) -> Option[ParsedPrivKey] {
+  var root = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
+  match der_read_tlv(der, 0usize, der.len()) {
+    .none { return Option.none }
+    .some(v) { root = v }
+  }
+  if root.tag != 0x30u8 || root.end != der.len() { return Option.none }
+  var ver = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
+  match der_read_tlv(der, root.content_start, root.end) {
+    .none { return Option.none }
+    .some(v) { ver = v }
+  }
+  var alg_v = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
+  match der_read_tlv(der, ver.end, root.end) {
+    .none { return Option.none }
+    .some(v) { alg_v = v }
+  }
+  if alg_v.tag != 48u8 { return Option.none }
+  let oid = der_read_tlv(der, alg_v.content_start, alg_v.end) else { return Option.none }
+  let alg = signing_key_oid(der, oid, alg_v.end)
+  var pk_oct = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
+  match der_read_tlv(der, alg_v.end, root.end) {
+    .none { return Option.none }
+    .some(v) { pk_oct = v }
+  }
+  if pk_oct.tag != 0x04u8 { return Option.none }
+  let inner_len = pk_oct.end - pk_oct.content_start
+  if alg == "ed25519" {
+    if inner_len == 32usize {
+      return Option.some(ParsedPrivKey(alg: "ed25519", key: tls_slice(der, pk_oct.content_start, 32usize)))
+    }
+    if let inner = der_read_tlv(der, pk_oct.content_start, pk_oct.end) {
+      if inner.tag == 0x04u8 && inner.end - inner.content_start == 32usize {
+        return Option.some(ParsedPrivKey(alg: "ed25519", key: tls_slice(der, inner.content_start, 32usize)))
+      }
+    }
+    return Option.none
+  }
+  if alg == "mldsa87" {
+    if inner_len == 4896usize {
+      return Option.some(ParsedPrivKey(alg: "mldsa87", key: tls_slice(der, pk_oct.content_start, 4896usize)))
+    }
+    if let inner = der_read_tlv(der, pk_oct.content_start, pk_oct.end) {
+      let ilen = inner.end - inner.content_start
+      if inner.tag == 0x80u8 && ilen == 32usize {
+        var seed = tls_slice(der, inner.content_start, 32usize)
+        let kp = mldsa87_keygen_derand(seed)
+        secure_zero(inout seed)
+        return Option.some(ParsedPrivKey(alg: "mldsa87", key: kp.sk))
+      }
+      if inner.tag == 0x04u8 && ilen == 4896usize {
+        return Option.some(ParsedPrivKey(alg: "mldsa87", key: tls_slice(der, inner.content_start, 4896usize)))
+      }
+      if inner.tag == 0x30u8 {
+        if let c0 = der_read_tlv(der, inner.content_start, inner.end) {
+          if let c1 = der_read_tlv(der, c0.end, inner.end) {
+            if c1.tag == 0x04u8 && c1.end - c1.content_start == 4896usize {
+              return Option.some(ParsedPrivKey(alg: "mldsa87", key: tls_slice(der, c1.content_start, 4896usize)))
+            }
+          }
+          if c0.tag == 0x04u8 && c0.end - c0.content_start == 32usize {
+            var seed = tls_slice(der, c0.content_start, 32usize)
+            let kp = mldsa87_keygen_derand(seed)
+            secure_zero(inout seed)
+            return Option.some(ParsedPrivKey(alg: "mldsa87", key: kp.sk))
+          }
+        }
+      }
+    }
+    return Option.none
+  }
+  Option.none
+}
+"###)
+}
+
+fn append_tls_server_cfg(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+pub struct TlsServerConfig {
+  pub cert_chain_der: List[Bytes]
+  pub key_alg: String
+  pub private_key: Bytes
+  pub alpn_protocols: List[String]
+  pub prefer_aes256: Bool
+}
+
+impl TlsServerConfig {
+  pub fn empty() -> TlsServerConfig {
+    let cs: List[Bytes] = List.empty()
+    let alpns: List[String] = List.empty()
+    TlsServerConfig(cert_chain_der: cs, key_alg: "", private_key: Bytes.empty(), alpn_protocols: alpns, prefer_aes256: true)
+  }
+  pub fn from_pem(cert_pem: String, key_pem: String) fails IoError -> TlsServerConfig {
+    let certs = pem_decode_certs(cert_pem)
+    if certs.len() == 0usize {
+      fail IoError(code: 22, message: "tls server PEM contains no certificates")
+    }
+    var kder: Bytes = Bytes.empty()
+    match pem_decode_private_key(key_pem) {
+      .none { fail IoError(code: 22, message: "tls server PEM contains no private key") }
+      .some(b) { kder = b }
+    }
+    match parse_pkcs8_private_key(kder) {
+      .none { fail IoError(code: 22, message: "tls server unsupported PKCS#8 private key (expected Ed25519 or ML-DSA-87)") }
+      .some(pk) {
+        let alpns: List[String] = List.empty()
+        TlsServerConfig(cert_chain_der: certs, key_alg: pk.alg, private_key: pk.key, alpn_protocols: alpns, prefer_aes256: true)
+      }
+    }
+  }
+  pub fn from_der_ed25519(cert_chain: List[Bytes], seed32: Bytes) -> TlsServerConfig {
+    let alpns: List[String] = List.empty()
+    TlsServerConfig(cert_chain_der: cert_chain, key_alg: "ed25519", private_key: seed32, alpn_protocols: alpns, prefer_aes256: true)
+  }
+  pub fn from_der_mldsa87(cert_chain: List[Bytes], sk4896: Bytes) -> TlsServerConfig {
+    let alpns: List[String] = List.empty()
+    TlsServerConfig(cert_chain_der: cert_chain, key_alg: "mldsa87", private_key: sk4896, alpn_protocols: alpns, prefer_aes256: true)
+  }
+  pub fn self_signed_ed25519(cn: String) io fails IoError -> TlsServerConfig {
+    let kp = ed25519_keygen()?
+    let cert = x509_build_self_signed("ed25519", kp.pk, kp.sk, cn)?
+    var chain: List[Bytes] = List.empty()
+    (inout chain).push(cert)
+    let alpns: List[String] = List.empty()
+    TlsServerConfig(cert_chain_der: chain, key_alg: "ed25519", private_key: kp.sk, alpn_protocols: alpns, prefer_aes256: true)
+  }
+  pub fn self_signed_mldsa87(cn: String) io fails IoError -> TlsServerConfig {
+    let kp = mldsa87_keygen()?
+    let cert = x509_build_self_signed("mldsa87", kp.pk, kp.sk, cn)?
+    var chain: List[Bytes] = List.empty()
+    (inout chain).push(cert)
+    let alpns: List[String] = List.empty()
+    TlsServerConfig(cert_chain_der: chain, key_alg: "mldsa87", private_key: kp.sk, alpn_protocols: alpns, prefer_aes256: true)
+  }
+  pub fn with_alpn(self, proto: String) -> TlsServerConfig {
+    var c = self
+    (inout c.alpn_protocols).push(proto)
+    c
+  }
+  pub fn leaf_cert_der(ref self) -> Bytes {
+    if self.cert_chain_der.len() > 0usize { self.cert_chain_der[0] } else { Bytes.empty() }
+  }
+}
+"###)
+}
+
+fn append_tls_server_ch(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+fn tls_send_fatal_alert(fd: I32, desc: U8) io -> Unit {
+  var pl: Bytes = Bytes.empty()
+  (inout pl).push(2u8)
+  (inout pl).push(desc)
+  let _ = tls_send_plaintext_record(fd, 21u8, 3u8, pl)
+}
+
+fn tls_send_encrypted_hs(fd: I32, cipher: U32, ref key: Bytes, ref iv: Bytes, inout seq: U64, ref msg: Bytes) io fails IoError -> Unit {
+  var off: USize = 0usize
+  while off < msg.len() {
+    var n = msg.len() - off
+    if n > 16000usize { n = 16000usize }
+    let chunk = tls_slice(msg, off, n)
+    tls_send_encrypted_record(fd, cipher, key, iv, inout seq, 22u8, chunk)?
+    off += n
+  }
+}
+
+struct ParsedClientHello {
+  ok: Bool
+  has_tls13: Bool
+  has_quic_parameters: Bool
+  quic_parameters: Bytes
+  has_aes256: Bool
+  has_aes128: Bool
+  sid: Bytes
+  sni: String
+  alpn_list: List[String]
+  has_sig_ed25519: Bool
+  has_sig_mldsa87: Bool
+  sup_x25519: Bool
+  sup_mlkem1024: Bool
+  sup_hybrid: Bool
+  share_x25519: Bytes
+  share_mlkem1024: Bytes
+  share_hybrid: Bytes
+  has_early_data: Bool
+  has_psk_dhe_ke: Bool
+  has_psk: Bool
+  psk_identity: Bytes
+  psk_binder: Bytes
+  psk_binders_size: USize
+}
+
+fn parse_client_hello(ref ch: Bytes) -> ParsedClientHello {
+  var out = ParsedClientHello(
+    ok: false, has_tls13: false, has_aes256: false, has_aes128: false,
+    sid: Bytes.empty(), sni: "", alpn_list: List.empty(), has_quic_parameters: false, quic_parameters: Bytes.empty(),
+    has_sig_ed25519: false, has_sig_mldsa87: false,
+    sup_x25519: false, sup_mlkem1024: false, sup_hybrid: false,
+    share_x25519: Bytes.empty(), share_mlkem1024: Bytes.empty(), share_hybrid: Bytes.empty(),
+    has_early_data: false, has_psk_dhe_ke: false, has_psk: false,
+    psk_identity: Bytes.empty(), psk_binder: Bytes.empty(), psk_binders_size: 0usize
+  )
+  if ch.len() < 42usize || ch[0] != 1u8 || tls_u16(ch, 4usize) != 0x0303usize { return out }
+  let sid_len = to_usize(ch[38])
+  if sid_len > 32usize || 39usize + sid_len + 2usize > ch.len() { return out }
+  out.sid = tls_slice(ch, 39usize, sid_len)
+  var off = 39usize + sid_len
+  let cs_len = (to_usize(ch[off]) << 8usize) | to_usize(ch[off + 1usize])
+  off += 2usize
+  if off + cs_len + 1usize > ch.len() || (cs_len & 1usize) != 0usize { return out }
+  var ci: USize = 0usize
+  while ci + 2usize <= cs_len {
+    let cs = (to_u32(ch[off + ci]) << 8u32) | to_u32(ch[off + ci + 1usize])
+    if cs == TLS_AES_256_GCM_SHA384 { out.has_aes256 = true }
+    if cs == TLS_AES_128_GCM_SHA256 { out.has_aes128 = true }
+    ci += 2usize
+  }
+  off += cs_len
+  if ch[off] != 1u8 || off + 1usize >= ch.len() || ch[off + 1usize] != 0u8 { return out }
+  off += 2usize
+  if off + 2usize > ch.len() { return out }
+  let ext_total = (to_usize(ch[off]) << 8usize) | to_usize(ch[off + 1usize])
+  off += 2usize
+  let ext_end = off + ext_total
+  if ext_end != ch.len() { return out }
+  var seen = [0u8; 8192]
+  while off + 4usize <= ext_end {
+    let etype = (to_u32(ch[off]) << 8u32) | to_u32(ch[off + 1usize])
+    let elen = (to_usize(ch[off + 2usize]) << 8usize) | to_usize(ch[off + 3usize])
+    off += 4usize
+    if off + elen > ext_end { return out }
+    let slot = to_usize(etype >> 3u32)
+    let mask = 1u8 << to_u8(etype & 7u32)
+    if (seen[slot] & mask) != 0u8 { return out }
+    seen[slot] = seen[slot] | mask
+    if etype == 57u32 {
+      out.has_quic_parameters = true
+      out.quic_parameters = tls_slice(ch, off, elen)
+    } else if etype == 0x002bu32 {
+      if elen < 3usize { return out }
+      let vl = to_usize(ch[off])
+      if vl != elen - 1usize || (vl & 1usize) != 0usize { return out }
+      var vi: USize = 0usize
+      while vi + 2usize <= vl && 1usize + vi + 2usize <= elen {
+        let v = (to_u32(ch[off + 1usize + vi]) << 8u32) | to_u32(ch[off + 2usize + vi])
+        if v == 0x0304u32 { out.has_tls13 = true }
+        vi += 2usize
+      }
+    } else if etype == 0x0000u32 && elen >= 5usize {
+      let ntype = ch[off + 2usize]
+      let nlen = (to_usize(ch[off + 3usize]) << 8usize) | to_usize(ch[off + 4usize])
+      if ntype == 0u8 && 5usize + nlen <= elen {
+        let sb = tls_slice(ch, off + 5usize, nlen)
+        out.sni = String.from_bytes(sb)
+      }
+    } else if etype == 0x0010u32 {
+      if elen < 4usize { return out }
+      let al_len = (to_usize(ch[off]) << 8usize) | to_usize(ch[off + 1usize])
+      if al_len != elen - 2usize { return out }
+      var ap: USize = 2usize
+      while ap < elen {
+        let pl = to_usize(ch[off + ap])
+        ap += 1usize
+        if pl == 0usize || ap + pl > elen { return out }
+        let pb = tls_slice(ch, off + ap, pl)
+        (inout out.alpn_list).push(String.from_bytes(pb))
+        ap += pl
+      }
+    } else if etype == 0x000au32 {
+      if elen < 4usize { return out }
+      let gl = (to_usize(ch[off]) << 8usize) | to_usize(ch[off + 1usize])
+      if gl != elen - 2usize || (gl & 1usize) != 0usize { return out }
+      var gi: USize = 0usize
+      while gi + 2usize <= gl && 2usize + gi + 2usize <= elen {
+        let g = (to_u32(ch[off + 2usize + gi]) << 8u32) | to_u32(ch[off + 3usize + gi])
+        if g == TLS_GROUP_X25519 { out.sup_x25519 = true }
+        if g == TLS_GROUP_MLKEM1024 { out.sup_mlkem1024 = true }
+        if g == TLS_GROUP_X25519MLKEM1024 { out.sup_hybrid = true }
+        gi += 2usize
+      }
+    } else if etype == 0x000du32 {
+      if elen < 4usize { return out }
+      let sl = (to_usize(ch[off]) << 8usize) | to_usize(ch[off + 1usize])
+      if sl != elen - 2usize || (sl & 1usize) != 0usize { return out }
+      var si: USize = 0usize
+      while si + 2usize <= sl && 2usize + si + 2usize <= elen {
+        let s = (to_u32(ch[off + 2usize + si]) << 8u32) | to_u32(ch[off + 3usize + si])
+        if s == TLS_SIG_ED25519 { out.has_sig_ed25519 = true }
+        if s == TLS_SIG_MLDSA87 { out.has_sig_mldsa87 = true }
+        si += 2usize
+      }
+    } else if etype == 0x0033u32 {
+      if elen < 2usize { return out }
+      let klen_tot = (to_usize(ch[off]) << 8usize) | to_usize(ch[off + 1usize])
+      if klen_tot != elen - 2usize { return out }
+      var kp: USize = 2usize
+      while kp < elen {
+        if elen - kp < 4usize { return out }
+        let grp = (to_u32(ch[off + kp]) << 8u32) | to_u32(ch[off + kp + 1usize])
+        let kl = (to_usize(ch[off + kp + 2usize]) << 8usize) | to_usize(ch[off + kp + 3usize])
+        kp += 4usize
+        if kl == 0usize || kp + kl > elen { return out }
+        if grp == TLS_GROUP_X25519 && kl == 32usize && out.share_x25519.len() == 0usize {
+          out.share_x25519 = tls_slice(ch, off + kp, 32usize)
+        } else if grp == TLS_GROUP_MLKEM1024 && kl == 1568usize && out.share_mlkem1024.len() == 0usize {
+          out.share_mlkem1024 = tls_slice(ch, off + kp, 1568usize)
+        } else if grp == TLS_GROUP_X25519MLKEM1024 && kl == 1600usize && out.share_hybrid.len() == 0usize {
+          out.share_hybrid = tls_slice(ch, off + kp, 1600usize)
+        }
+        kp += kl
+      }
+    } else if etype == 0x002au32 {
+      if elen != 0usize { return out }
+      out.has_early_data = true
+    } else if etype == 0x002du32 {
+      if elen < 2usize { return out }
+      let ml = to_usize(ch[off])
+      if ml != elen - 1usize { return out }
+      for mi in 0usize..ml {
+        if ch[off + 1usize + mi] == 1u8 { out.has_psk_dhe_ke = true }
+      }
+    } else if etype == 0x0029u32 {
+      /* RFC 8446 §4.2.11: pre_shared_key MUST be the last extension. */
+      if off + elen != ext_end || elen < 10usize { return out }
+      let id_len = tls_u16(ch, off)
+      if 2usize + id_len + 2usize > elen { return out }
+      let id_end = off + 2usize + id_len
+      var ip = off + 2usize
+      if ip + 6usize <= id_end {
+        let tlen = tls_u16(ch, ip)
+        ip += 2usize
+        if tlen > 0usize && ip + tlen + 4usize <= id_end {
+          out.psk_identity = tls_slice(ch, ip, tlen)
+        }
+      }
+      let bp_start = id_end
+      let binders_len = tls_u16(ch, bp_start)
+      if bp_start + 2usize + binders_len != off + elen || binders_len < 33usize { return out }
+      let b0_len = to_usize(ch[bp_start + 2usize])
+      if b0_len == 32usize && bp_start + 3usize + b0_len <= off + elen {
+        out.psk_binder = tls_slice(ch, bp_start + 3usize, 32usize)
+        out.psk_binders_size = 2usize + binders_len
+        out.has_psk = out.psk_identity.len() > 0usize
+      }
+    }
+    off += elen
+  }
+  out.ok = off == ext_end
+  out
+}
+
+fn build_server_hello(ref srv_rnd: Bytes, ref sid: Bytes, cipher: U32, neg_group: U32, ref srv_share: Bytes, is_hrr: Bool) -> Bytes {
+  build_server_hello_ex(srv_rnd, sid, cipher, neg_group, srv_share, is_hrr, false)
+}
+
+fn build_server_hello_ex(ref srv_rnd: Bytes, ref sid: Bytes, cipher: U32, neg_group: U32, ref srv_share: Bytes, is_hrr: Bool, psk_selected: Bool) -> Bytes {
+  var exts: Bytes = Bytes.empty()
+  /* supported_versions = 0x0304 */
+  push_u16_be(inout exts, 0x002bu32)
+  push_u16_be(inout exts, 2u32)
+  push_u16_be(inout exts, 0x0304u32)
+  /* key_share */
+  push_u16_be(inout exts, 0x0033u32)
+  if is_hrr {
+    push_u16_be(inout exts, 2u32)
+    push_u16_be(inout exts, neg_group)
+  } else {
+    push_u16_be(inout exts, to_u32(4usize + srv_share.len()))
+    push_u16_be(inout exts, neg_group)
+    push_u16_be(inout exts, to_u32(srv_share.len()))
+    tls_append(inout exts, srv_share)
+  }
+  if psk_selected && !is_hrr {
+    push_u16_be(inout exts, 0x0029u32)
+    push_u16_be(inout exts, 2u32)
+    push_u16_be(inout exts, 0u32)
+  }
+  var body: Bytes = Bytes.empty()
+  (inout body).push(3u8)
+  (inout body).push(3u8)
+  tls_append(inout body, srv_rnd)
+  (inout body).push(to_u8(sid.len()))
+  tls_append(inout body, sid)
+  push_u16_be(inout body, cipher)
+  (inout body).push(0u8)
+  push_u16_be(inout body, to_u32(exts.len()))
+  tls_append(inout body, exts)
+  var sh: Bytes = Bytes.empty()
+  (inout sh).push(2u8)
+  push_u24_be(inout sh, body.len())
+  tls_append(inout sh, body)
+  sh
+}
+
+fn make_hrr_random() -> Bytes {
+  let magic: [U8; 32] = [
+    0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8,
+    0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8,
+    0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8,
+    0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8
+  ]
+  var out: Bytes = Bytes.empty()
+  var i: USize = 0usize
+  while i < 32usize {
+    (inout out).push(magic[i])
+    i += 1usize
+  }
+  out
+}
+"###)
+}
+
+fn append_tls_server_hs(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+/* Append EncryptedExtensions through Finished to the handshake transcript.
+ * Both TLS record and QUIC CRYPTO transports sign these same messages. */
+fn build_server_flight(ref cfg: TlsServerConfig, cipher: U32, alpn: String, tp: Option[Bytes], ref traffic: Bytes, inout transcript: Bytes) io fails IoError -> U32 {
+  build_server_flight_ex(cfg, cipher, alpn, tp, traffic, inout transcript, false, false)?
+}
+
+fn build_server_flight_ex(ref cfg: TlsServerConfig, cipher: U32, alpn: String, tp: Option[Bytes], ref traffic: Bytes, inout transcript: Bytes, psk_selected: Bool, early_data_accepted: Bool) io fails IoError -> U32 {
+  var exts = Bytes.empty()
+  if let params = tp {
+    if params.len() > 65000usize { fail IoError(code: 22, message: "QUIC server transport parameters too large") }
+    push_u16_be(inout exts, 57u32)
+    push_u16_be(inout exts, to_u32(params.len()))
+    tls_append(inout exts, params)
+  }
+  if alpn.len() > 0usize {
+    let pb = alpn.as_bytes()
+    push_u16_be(inout exts, 16u32)
+    push_u16_be(inout exts, to_u32(pb.len() + 3usize))
+    push_u16_be(inout exts, to_u32(pb.len() + 1usize))
+    (inout exts).push(to_u8(pb.len()))
+    tls_append(inout exts, pb)
+  }
+  if psk_selected && early_data_accepted {
+    push_u16_be(inout exts, 0x002au32)
+    push_u16_be(inout exts, 0u32)
+  }
+  (inout transcript).push(8u8)
+  push_u24_be(inout transcript, 2usize + exts.len())
+  push_u16_be(inout transcript, to_u32(exts.len()))
+  tls_append(inout transcript, exts)
+  var alg = TLS_SIG_ED25519
+  if !psk_selected {
+    var entries = Bytes.empty()
+    for der in cfg.cert_chain_der {
+      if der.len() == 0usize || der.len() > 1048576usize || entries.len() + der.len() + 5usize > 1048572usize {
+        fail IoError(code: 22, message: "TLS server certificate chain exceeds handshake size limit")
+      }
+      push_u24_be(inout entries, der.len())
+      tls_append(inout entries, der)
+      push_u16_be(inout entries, 0u32)
+    }
+    (inout transcript).push(11u8)
+    push_u24_be(inout transcript, entries.len() + 4usize)
+    (inout transcript).push(0u8)
+    push_u24_be(inout transcript, entries.len())
+    tls_append(inout transcript, entries)
+    var signed = Bytes.empty()
+    var i = 0usize
+    while i < 64usize { (inout signed).push(32u8); i += 1usize }
+    tls_append(inout signed, "TLS 1.3, server CertificateVerify".as_bytes())
+    (inout signed).push(0u8)
+    tls_append(inout signed, tls_hash(cipher, transcript))
+    var signature = Bytes.empty()
+    if cfg.key_alg == "mldsa87" {
+      alg = TLS_SIG_MLDSA87
+      signature = mldsa87_sign(cfg.private_key, signed)?
+    } else { signature = ed25519_sign(cfg.private_key, signed) }
+    (inout transcript).push(15u8)
+    push_u24_be(inout transcript, 4usize + signature.len())
+    push_u16_be(inout transcript, alg)
+    push_u16_be(inout transcript, to_u32(signature.len()))
+    tls_append(inout transcript, signature)
+  }
+  var key = tls_hkdf_expand_label(cipher, traffic, "finished", Bytes.empty(), traffic.len())
+  let mac = tls_hmac(cipher, key, tls_hash(cipher, transcript))
+  secure_zero(inout key)
+  (inout transcript).push(20u8)
+  push_u24_be(inout transcript, mac.len())
+  tls_append(inout transcript, mac)
+  alg
+}
+
+pub struct QuicTlsServer {
+  pub server_hello: Bytes
+  pub server_flight: Bytes
+  pub client_parameters: Bytes
+  pub alpn: String
+  pub client_sni: String
+  pub client_handshake_secret: Bytes
+  pub server_handshake_secret: Bytes
+  pub client_early_traffic_secret: Bytes
+  pub psk_accepted: Bool
+  pub early_data_accepted: Bool
+  exporter: QuicTlsExporter
+  expected_finished: Bytes
+  client_traffic: Bytes
+  server_traffic: Bytes
+  master_secret: Bytes
+  transcript: Bytes
+  finished: Bool
+}
+
+impl Drop for QuicTlsServer {
+  fn drop(inout self) -> Unit {
+    secure_zero(inout self.client_handshake_secret)
+    secure_zero(inout self.server_handshake_secret)
+    secure_zero(inout self.client_early_traffic_secret)
+    secure_zero(inout self.expected_finished)
+    secure_zero(inout self.client_traffic)
+    secure_zero(inout self.server_traffic)
+    secure_zero(inout self.master_secret)
+  }
+}
+
+impl QuicTlsServer {
+  pub fn start(ref cfg: TlsServerConfig, ref hello: Bytes, ref server_parameters: Bytes) io fails IoError -> QuicTlsServer {
+    var no_key = QuicTicketKey.empty()
+    QuicTlsServer.start_internal(cfg, hello, server_parameters, false, inout no_key)?
+  }
+
+  pub fn start_with_tickets(ref cfg: TlsServerConfig, ref hello: Bytes, ref server_parameters: Bytes, inout ticket_key: QuicTicketKey) io fails IoError -> QuicTlsServer {
+    QuicTlsServer.start_internal(cfg, hello, server_parameters, true, inout ticket_key)?
+  }
+
+  fn start_internal(ref cfg: TlsServerConfig, ref hello: Bytes, ref server_parameters: Bytes, use_tickets: Bool, inout ticket_key: QuicTicketKey) io fails IoError -> QuicTlsServer {
+    if hello.len() < 4usize || hello.len() > 65539usize || hello.len() - 4usize != ((to_usize(hello[1]) << 16usize) | (to_usize(hello[2]) << 8usize) | to_usize(hello[3])) {
+      fail IoError(code: 71, message: "invalid QUIC ClientHello length")
+    }
+    let ch = parse_client_hello(hello)
+    if !ch.ok || !ch.has_tls13 || !ch.has_aes128 || !ch.sup_x25519 || ch.share_x25519.len() != 32usize || ch.sid.len() != 0usize || !ch.has_quic_parameters {
+      fail IoError(code: 71, message: "unsupported QUIC TLS ClientHello")
+    }
+    if cfg.key_alg != "ed25519" || cfg.private_key.len() != 32usize || cfg.cert_chain_der.len() == 0usize || !ch.has_sig_ed25519 {
+      fail IoError(code: 22, message: "QUIC server requires an Ed25519 identity offered by the client")
+    }
+    var alpn = ""
+    for proto in cfg.alpn_protocols {
+      if proto.len() == 0usize || proto.len() > 255usize { fail IoError(code: 22, message: "invalid QUIC server ALPN") }
+      for offered in ch.alpn_list { if offered == proto { alpn = proto; break } }
+      if alpn.len() != 0usize { break }
+    }
+    if alpn.len() == 0usize { fail IoError(code: 71, message: "no common QUIC ALPN") }
+    let rnd = random_bytes(32usize)?
+    var priv = random_bytes(32usize)?
+    let pubkey = x25519_public_key(priv)
+    let res = x25519_shared_secret_checked(priv, ch.share_x25519)
+    secure_zero(inout priv)
+    var shared = match res { .some(v) { v } .none { fail IoError(code: 71, message: "invalid QUIC X25519 share") } }
+    let cipher = TLS_AES_128_GCM_SHA256
+    let empty = Bytes.empty()
+    let zeros = make_zeros(32usize)
+
+    var psk_accepted = false
+    var early_data_accepted = false
+    var early = Bytes.empty()
+    var early_traffic = Bytes.empty()
+    if use_tickets && ch.has_psk && ch.has_psk_dhe_ke && ch.psk_binders_size > 0usize && ch.psk_binders_size < hello.len() {
+      let opened = (inout ticket_key).open_ticket(ch.psk_identity, ch.has_early_data)
+      match opened {
+        .some(ot) {
+          var ot_psk = ot.psk
+          let sni_ok = ot.server_name.len() == 0usize || ch.sni.len() == 0usize || ot.server_name == ch.sni
+          if ot.alpn == alpn && sni_ok {
+            var cand_early = tls_hkdf_extract(cipher, zeros, ot_psk)
+            var bkey = tls_derive_secret(cipher, cand_early, "res binder", empty)
+            var fkey = tls_hkdf_expand_label(cipher, bkey, "finished", empty, 32usize)
+            let trunc = tls_slice(hello, 0usize, hello.len() - ch.psk_binders_size)
+            let exp_binder = tls_hmac(cipher, fkey, tls_hash(cipher, trunc))
+            secure_zero(inout bkey)
+            secure_zero(inout fkey)
+            if ct_eq(ch.psk_binder, exp_binder) {
+              psk_accepted = true
+              early = cand_early
+              if ch.has_early_data && ot.max_early_data > 0u32 && !ot.replayed {
+                early_data_accepted = true
+                early_traffic = tls_derive_secret(cipher, early, "c e traffic", hello)
+              }
+            } else {
+              secure_zero(inout cand_early)
+            }
+          }
+          secure_zero(inout ot_psk)
+        }
+        .none {}
+      }
+    }
+    if !psk_accepted {
+      early = tls_hkdf_extract(cipher, zeros, zeros)
+    }
+
+    let sh = build_server_hello_ex(rnd, ch.sid, cipher, TLS_GROUP_X25519, pubkey, false, psk_accepted)
+    var transcript = hello
+    tls_append(inout transcript, sh)
+    let empty_hash = tls_hash(cipher, empty)
+    var d = tls_hkdf_expand_label(cipher, early, "derived", empty_hash, 32usize)
+    var hs = tls_hkdf_extract(cipher, d, shared)
+    secure_zero(inout early)
+    secure_zero(inout d)
+    secure_zero(inout shared)
+    var cs = tls_derive_secret(cipher, hs, "c hs traffic", transcript)
+    var ss = tls_derive_secret(cipher, hs, "s hs traffic", transcript)
+    let start = transcript.len()
+    match build_server_flight_ex(cfg, cipher, alpn, Option.some(server_parameters), ss, inout transcript, psk_accepted, early_data_accepted) {
+      .ok(_) {}
+      .err(e) { secure_zero(inout hs); secure_zero(inout cs); secure_zero(inout ss); secure_zero(inout early_traffic); fail e }
+    }
+    let flight = tls_slice(transcript, start, transcript.len() - start)
+    var key = tls_hkdf_expand_label(cipher, cs, "finished", empty, 32usize)
+    let expected = tls_hmac(cipher, key, tls_hash(cipher, transcript))
+    secure_zero(inout key)
+    d = tls_hkdf_expand_label(cipher, hs, "derived", empty_hash, 32usize)
+    var master = tls_hkdf_extract(cipher, d, zeros)
+    secure_zero(inout d)
+    secure_zero(inout hs)
+    let exporter = QuicTlsExporter(secret: tls_derive_secret(cipher, master, "exp master", transcript))
+    let ca = tls_derive_secret(cipher, master, "c ap traffic", transcript)
+    let sa = tls_derive_secret(cipher, master, "s ap traffic", transcript)
+    QuicTlsServer(exporter: exporter, server_hello: sh, server_flight: flight, alpn: alpn, client_sni: ch.sni, client_parameters: ch.quic_parameters, client_handshake_secret: cs, server_handshake_secret: ss, client_early_traffic_secret: early_traffic, psk_accepted: psk_accepted, early_data_accepted: early_data_accepted, expected_finished: expected, client_traffic: ca, server_traffic: sa, master_secret: master, transcript: transcript, finished: false)
+  }
+
+  pub fn finish(inout self, ref msg: Bytes) fails IoError -> (Bytes, Bytes) {
+    let (client, server, _, _) = (inout self).finish_full(msg)?
+    (client, server)
+  }
+
+  pub fn finish_with_exporter(inout self, ref msg: Bytes) fails IoError -> (Bytes, Bytes, QuicTlsExporter) {
+    let (client, server, exporter, mut_res) = (inout self).finish_full(msg)?
+    var r = mut_res
+    secure_zero(inout r)
+    (client, server, exporter)
+  }
+
+  pub fn finish_full(inout self, ref msg: Bytes) fails IoError -> (Bytes, Bytes, QuicTlsExporter, Bytes) {
+    if self.finished { fail IoError(code: 71, message: "QUIC TLS server handshake already consumed") }
+    self.finished = true
+    let valid = msg.len() == 36usize && msg[0] == 20u8 && msg[1] == 0u8 && msg[2] == 0u8 && msg[3] == 32u8 && ct_eq(tls_slice(msg, 4usize, 32usize), self.expected_finished)
+    secure_zero(inout self.expected_finished)
+    secure_zero(inout self.client_handshake_secret)
+    secure_zero(inout self.server_handshake_secret)
+    secure_zero(inout self.client_early_traffic_secret)
+    if !valid {
+      secure_zero(inout self.client_traffic)
+      secure_zero(inout self.server_traffic)
+      secure_zero(inout self.master_secret)
+      self.exporter = QuicTlsExporter.empty()
+      fail IoError(code: 71, message: "QUIC TLS client Finished verification failed")
+    }
+    tls_append(inout self.transcript, msg)
+    let res_master = tls_derive_secret(TLS_AES_128_GCM_SHA256, self.master_secret, "res master", self.transcript)
+    secure_zero(inout self.master_secret)
+    self.transcript = Bytes.empty()
+    let client = self.client_traffic
+    let server = self.server_traffic
+    self.client_traffic = Bytes.empty()
+    self.server_traffic = Bytes.empty()
+    let exporter = (inout self.exporter).take()
+    (client, server, exporter, res_master)
+  }
+}
+
+pub fn tls_server_handshake_on_fd(fd: I32, ref cfg: TlsServerConfig) io fails IoError -> TlsStream {
+  if cfg.cert_chain_der.len() == 0usize || (cfg.key_alg != "ed25519" && cfg.key_alg != "mldsa87") {
+    fail IoError(code: 22, message: "tls server config missing valid certificate or key")
+  }
+  for proto in cfg.alpn_protocols {
+    if proto.len() == 0usize || proto.len() > 255usize { fail IoError(code: 22, message: "tls invalid configured ALPN protocol length") }
+  }
+  /* 1. Read ClientHello */
+  var hr = HsReader(buf: Bytes.empty(), pos: 0usize)
+  let dummy_k: Bytes = Bytes.empty()
+  var dummy_seq: U64 = 0u64
+  let ch1 = hs_reader_next(inout hr, fd, false, TLS_AES_256_GCM_SHA384, dummy_k, dummy_k, inout dummy_seq)?
+  if hr.pos != hr.buf.len() {
+    tls_send_fatal_alert(fd, 10u8)
+    fail IoError(code: 71, message: "tls trailing plaintext bytes after ClientHello (RFC 8446 §5.1)")
+  }
+  var pch = parse_client_hello(ch1)
+  if !pch.ok || !pch.has_tls13 {
+    tls_send_fatal_alert(fd, 70u8)
+    fail IoError(code: 71, message: "tls client did not offer TLS 1.3")
+  }
+  var cipher: U32 = 0u32
+  if cfg.prefer_aes256 && pch.has_aes256 {
+    cipher = TLS_AES_256_GCM_SHA384
+  } else if pch.has_aes128 {
+    cipher = TLS_AES_128_GCM_SHA256
+  } else if pch.has_aes256 {
+    cipher = TLS_AES_256_GCM_SHA384
+  } else {
+    tls_send_fatal_alert(fd, 40u8)
+    fail IoError(code: 71, message: "tls no mutually supported TLS 1.3 cipher suite")
+  }
+  if cfg.key_alg == "ed25519" && !pch.has_sig_ed25519 {
+    tls_send_fatal_alert(fd, 40u8)
+    fail IoError(code: 71, message: "tls client does not support Ed25519 signatures")
+  }
+  if cfg.key_alg == "mldsa87" && !pch.has_sig_mldsa87 {
+    tls_send_fatal_alert(fd, 40u8)
+    fail IoError(code: 71, message: "tls client does not support ML-DSA-87 signatures")
+  }
+  /* Match ALPN if server configured protocols */
+  var selected_alpn = ""
+  var si_a: USize = 0usize
+  while si_a < cfg.alpn_protocols.len() && selected_alpn.len() == 0usize {
+    var ci_a: USize = 0usize
+    while ci_a < pch.alpn_list.len() {
+      if cfg.alpn_protocols[si_a] == pch.alpn_list[ci_a] {
+        selected_alpn = cfg.alpn_protocols[si_a]
+        break
+      }
+      ci_a += 1usize
+    }
+    si_a += 1usize
+  }
+  if cfg.alpn_protocols.len() != 0usize && pch.alpn_list.len() != 0usize && selected_alpn.len() == 0usize {
+    tls_send_fatal_alert(fd, 120u8)
+    fail IoError(code: 71, message: "tls no mutually supported ALPN protocol")
+  }
+  var transcript: Bytes = Bytes.empty()
+  tls_append(inout transcript, ch1)
+  var sent_ccs = false
+  /* 2. Key share negotiation (with RFC 8446 §4.1.4 HelloRetryRequest fallback) */
+  var neg_group: U32 = 0u32
+  var cli_share: Bytes = Bytes.empty()
+  if pch.share_hybrid.len() == 1600usize {
+    neg_group = TLS_GROUP_X25519MLKEM1024
+    cli_share = pch.share_hybrid
+  } else if pch.share_mlkem1024.len() == 1568usize {
+    neg_group = TLS_GROUP_MLKEM1024
+    cli_share = pch.share_mlkem1024
+  } else if pch.share_x25519.len() == 32usize {
+    neg_group = TLS_GROUP_X25519
+    cli_share = pch.share_x25519
+  } else {
+    var hrr_grp: U32 = 0u32
+    if pch.sup_hybrid { hrr_grp = TLS_GROUP_X25519MLKEM1024 }
+    else if pch.sup_mlkem1024 { hrr_grp = TLS_GROUP_MLKEM1024 }
+    else if pch.sup_x25519 { hrr_grp = TLS_GROUP_X25519 }
+    if hrr_grp == 0u32 {
+      tls_send_fatal_alert(fd, 40u8)
+      fail IoError(code: 71, message: "tls no mutually supported key_share group")
+    }
+    let ch1_hash = tls_hash(cipher, ch1)
+    transcript = Bytes.empty()
+    (inout transcript).push(254u8)
+    push_u24_be(inout transcript, ch1_hash.len())
+    tls_append(inout transcript, ch1_hash)
+    let hrr_rnd = make_hrr_random()
+    let empty_sh: Bytes = Bytes.empty()
+    let hrr = build_server_hello(hrr_rnd, pch.sid, cipher, hrr_grp, empty_sh, true)
+    tls_send_plaintext_record(fd, 22u8, 3u8, hrr)?
+    tls_append(inout transcript, hrr)
+    var ccs0: Bytes = Bytes.empty()
+    (inout ccs0).push(1u8)
+    tls_send_plaintext_record(fd, 20u8, 3u8, ccs0)?
+    sent_ccs = true
+    let ch2 = hs_reader_next(inout hr, fd, false, cipher, dummy_k, dummy_k, inout dummy_seq)?
+    if hr.pos != hr.buf.len() {
+      tls_send_fatal_alert(fd, 10u8)
+      fail IoError(code: 71, message: "tls trailing plaintext bytes after ClientHello2 (RFC 8446 §5.1)")
+    }
+    let first = pch
+    pch = parse_client_hello(ch2)
+    if !pch.ok || !pch.has_tls13 || !ct_eq(pch.sid, first.sid) || pch.sni != first.sni || pch.alpn_list.len() != first.alpn_list.len() {
+      tls_send_fatal_alert(fd, 47u8)
+      fail IoError(code: 71, message: "tls invalid second ClientHello")
+    }
+    for i in 0..pch.alpn_list.len() {
+      if pch.alpn_list[i] != first.alpn_list[i] {
+        tls_send_fatal_alert(fd, 47u8)
+        fail IoError(code: 71, message: "tls changed ALPN offer after HelloRetryRequest")
+      }
+    }
+    tls_append(inout transcript, ch2)
+    if hrr_grp == TLS_GROUP_X25519MLKEM1024 && pch.share_hybrid.len() == 1600usize {
+      neg_group = hrr_grp
+      cli_share = pch.share_hybrid
+    } else if hrr_grp == TLS_GROUP_MLKEM1024 && pch.share_mlkem1024.len() == 1568usize {
+      neg_group = hrr_grp
+      cli_share = pch.share_mlkem1024
+    } else if hrr_grp == TLS_GROUP_X25519 && pch.share_x25519.len() == 32usize {
+      neg_group = hrr_grp
+      cli_share = pch.share_x25519
+    } else {
+      tls_send_fatal_alert(fd, 47u8)
+      fail IoError(code: 71, message: "tls client failed to send requested HRR key_share")
+    }
+  }
+  /* 3. Compute ephemeral server key share & shared secret */
+  var srv_share: Bytes = Bytes.empty()
+  var shared_secret: Bytes = Bytes.empty()
+  if neg_group == TLS_GROUP_X25519 {
+    var s_sk = random_bytes(32usize)?
+    srv_share = x25519_public_key(s_sk)
+    let ss_opt = x25519_shared_secret_checked(s_sk, cli_share)
+    secure_zero(inout s_sk)
+    match ss_opt {
+      .none {
+        tls_send_fatal_alert(fd, 47u8)
+        fail IoError(code: 71, message: "tls invalid all-zero client X25519 share")
+      }
+      .some(ss) { shared_secret = ss }
+    }
+  } else if neg_group == TLS_GROUP_MLKEM1024 {
+    if !mlkem1024_validate_ek(cli_share) {
+      tls_send_fatal_alert(fd, 47u8)
+      fail IoError(code: 71, message: "tls invalid client ML-KEM-1024 encapsulation key")
+    }
+    let enc = mlkem1024_encaps(cli_share)?
+    srv_share = enc.ct
+    shared_secret = enc.ss
+  } else {
+    /* TLS_GROUP_X25519MLKEM1024 hybrid */
+    let cli_ek = tls_slice(cli_share, 0usize, 1568usize)
+    let cli_xpk = tls_slice(cli_share, 1568usize, 32usize)
+    if !mlkem1024_validate_ek(cli_ek) {
+      tls_send_fatal_alert(fd, 47u8)
+      fail IoError(code: 71, message: "tls invalid hybrid client ML-KEM-1024 encapsulation key")
+    }
+    let enc = mlkem1024_encaps(cli_ek)?
+    var kem_ss = enc.ss
+    var s_sk = random_bytes(32usize)?
+    let s_xpk = x25519_public_key(s_sk)
+    let x_ss_opt = x25519_shared_secret_checked(s_sk, cli_xpk)
+    secure_zero(inout s_sk)
+    var x_ss: Bytes = Bytes.empty()
+    match x_ss_opt {
+      .none {
+        secure_zero(inout kem_ss)
+        tls_send_fatal_alert(fd, 47u8)
+        fail IoError(code: 71, message: "tls invalid hybrid client X25519 share")
+      }
+      .some(xss) { x_ss = xss }
+    }
+    tls_append(inout srv_share, enc.ct)
+    tls_append(inout srv_share, s_xpk)
+    tls_append(inout shared_secret, kem_ss)
+    tls_append(inout shared_secret, x_ss)
+    secure_zero(inout kem_ss)
+    secure_zero(inout x_ss)
+  }
+  /* 4. Send ServerHello + optional middlebox CCS */
+  let srv_rnd_res = random_bytes(32usize)
+  var srv_rnd: Bytes = Bytes.empty()
+  match srv_rnd_res {
+    .err(e) {
+      secure_zero(inout shared_secret)
+      fail e
+    }
+    .ok(v) { srv_rnd = v }
+  }
+  let sh = build_server_hello(srv_rnd, pch.sid, cipher, neg_group, srv_share, false)
+  match tls_send_plaintext_record(fd, 22u8, 3u8, sh) {
+    .err(e) {
+      secure_zero(inout shared_secret)
+      fail e
+    }
+    .ok(_) {}
+  }
+  tls_append(inout transcript, sh)
+  if !sent_ccs {
+    var ccs: Bytes = Bytes.empty()
+    (inout ccs).push(1u8)
+    match tls_send_plaintext_record(fd, 20u8, 3u8, ccs) {
+      .err(e) {
+        secure_zero(inout shared_secret)
+        fail e
+      }
+      .ok(_) {}
+    }
+  }
+  /* 5. Derive Handshake Traffic Keys */
+  let hlen: USize = if cipher == TLS_AES_128_GCM_SHA256 { 32usize } else { 48usize }
+  let klen: USize = if cipher == TLS_AES_128_GCM_SHA256 { 16usize } else { 32usize }
+  let zeros = make_zeros(hlen)
+  let empty_b: Bytes = Bytes.empty()
+  let empty_h = tls_hash(cipher, empty_b)
+  var early_secret = tls_hkdf_extract(cipher, zeros, zeros)
+  var d0 = tls_hkdf_expand_label(cipher, early_secret, "derived", empty_h, hlen)
+  var hs_secret = tls_hkdf_extract(cipher, d0, shared_secret)
+  secure_zero(inout shared_secret)
+  secure_zero(inout early_secret)
+  secure_zero(inout d0)
+  var c_hs_tr = tls_derive_secret(cipher, hs_secret, "c hs traffic", transcript)
+  var s_hs_tr = tls_derive_secret(cipher, hs_secret, "s hs traffic", transcript)
+  var c_hs_key = tls_hkdf_expand_label(cipher, c_hs_tr, "key", empty_b, klen)
+  var c_hs_iv = tls_hkdf_expand_label(cipher, c_hs_tr, "iv", empty_b, 12usize)
+  var s_hs_key = tls_hkdf_expand_label(cipher, s_hs_tr, "key", empty_b, klen)
+  var s_hs_iv = tls_hkdf_expand_label(cipher, s_hs_tr, "iv", empty_b, 12usize)
+  var s_hs_seq: U64 = 0u64
+  var c_hs_seq: U64 = 0u64
+  var srv_err = ""
+  var srv_err_code: Int = 71
+  let flight_start = transcript.len()
+  var sig_scheme = TLS_SIG_ED25519
+  match build_server_flight(cfg, cipher, selected_alpn, Option.none, s_hs_tr, inout transcript) {
+    .err(e) { srv_err = e.message; srv_err_code = e.code }
+    .ok(scheme) {
+      sig_scheme = scheme
+      let flight = tls_slice(transcript, flight_start, transcript.len() - flight_start)
+      match tls_send_encrypted_hs(fd, cipher, s_hs_key, s_hs_iv, inout s_hs_seq, flight) {
+        .err(e) { srv_err = e.message; srv_err_code = e.code }
+        .ok(_) {}
+      }
+    }
+  }
+  if srv_err.len() > 0usize {
+    secure_zero(inout hs_secret)
+    secure_zero(inout c_hs_tr)
+    secure_zero(inout s_hs_tr)
+    secure_zero(inout c_hs_key)
+    secure_zero(inout c_hs_iv)
+    secure_zero(inout s_hs_key)
+    secure_zero(inout s_hs_iv)
+    fail IoError(code: srv_err_code, message: srv_err)
+  }
+  /* 10. Derive Application Traffic Keys (from transcript through server Finished) */
+  var d1 = tls_hkdf_expand_label(cipher, hs_secret, "derived", empty_h, hlen)
+  var master_secret = tls_hkdf_extract(cipher, d1, zeros)
+  secure_zero(inout d1)
+  secure_zero(inout hs_secret)
+  var c_ap_tr = tls_derive_secret(cipher, master_secret, "c ap traffic", transcript)
+  var s_ap_tr = tls_derive_secret(cipher, master_secret, "s ap traffic", transcript)
+  secure_zero(inout master_secret)
+  var c_ap_key = tls_hkdf_expand_label(cipher, c_ap_tr, "key", empty_b, klen)
+  var c_ap_iv = tls_hkdf_expand_label(cipher, c_ap_tr, "iv", empty_b, 12usize)
+  var s_ap_key = tls_hkdf_expand_label(cipher, s_ap_tr, "key", empty_b, klen)
+  var s_ap_iv = tls_hkdf_expand_label(cipher, s_ap_tr, "iv", empty_b, 12usize)
+  secure_zero(inout c_ap_tr)
+  secure_zero(inout s_ap_tr)
+  /* 11. Read & verify Client Finished */
+  let cf_res = hs_reader_next(inout hr, fd, true, cipher, c_hs_key, c_hs_iv, inout c_hs_seq)
+  var cf_key = tls_hkdf_expand_label(cipher, c_hs_tr, "finished", empty_b, hlen)
+  secure_zero(inout c_hs_tr)
+  secure_zero(inout s_hs_tr)
+  secure_zero(inout c_hs_key)
+  secure_zero(inout c_hs_iv)
+  secure_zero(inout s_hs_key)
+  secure_zero(inout s_hs_iv)
+  var cf_msg: Bytes = Bytes.empty()
+  match cf_res {
+    .err(e) {
+      secure_zero(inout cf_key)
+      secure_zero(inout c_ap_key)
+      secure_zero(inout c_ap_iv)
+      secure_zero(inout s_ap_key)
+      secure_zero(inout s_ap_iv)
+      fail e
+    }
+    .ok(m) { cf_msg = m }
+  }
+  if cf_msg.len() != 4usize + hlen || cf_msg[0] != 20u8 {
+    secure_zero(inout cf_key)
+    secure_zero(inout c_ap_key)
+    secure_zero(inout c_ap_iv)
+    secure_zero(inout s_ap_key)
+    secure_zero(inout s_ap_iv)
+    fail IoError(code: 71, message: "tls expected valid client Finished")
+  }
+  if hr.pos != hr.buf.len() {
+    secure_zero(inout cf_key)
+    secure_zero(inout c_ap_key)
+    secure_zero(inout c_ap_iv)
+    secure_zero(inout s_ap_key)
+    secure_zero(inout s_ap_iv)
+    fail IoError(code: 71, message: "tls trailing bytes after client Finished (RFC 8446 §5.1)")
+  }
+  let cli_vd = tls_slice(cf_msg, 4usize, hlen)
+  let th_sf = tls_hash(cipher, transcript)
+  var exp_cf = tls_hmac(cipher, cf_key, th_sf)
+  secure_zero(inout cf_key)
+  let cf_ok = ct_eq(cli_vd, exp_cf)
+  secure_zero(inout exp_cf)
+  if !cf_ok {
+    secure_zero(inout c_ap_key)
+    secure_zero(inout c_ap_iv)
+    secure_zero(inout s_ap_key)
+    secure_zero(inout s_ap_iv)
+    fail IoError(code: 71, message: "tls client Finished HMAC verification failed")
+  }
+  /* Return unified TlsStream: server writes with s_ap, reads with c_ap */
+  TlsStream(
+    fd: fd,
+    cipher_suite: cipher,
+    negotiated_group: neg_group,
+    peer_sig_alg: sig_scheme,
+    peer_cn: "",
+    sni: pch.sni,
+    alpn: selected_alpn,
+    client_key: s_ap_key,
+    client_iv: s_ap_iv,
+    write_seq: 0u64,
+    server_key: c_ap_key,
+    server_iv: c_ap_iv,
+    read_seq: 0u64,
+    closed: false
+  )
+}
+"###)
+}
+
+fn append_tls_server_types(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+impl TlsStream {
+  pub fn accept_on_fd(fd: I32, ref cfg: TlsServerConfig) io fails IoError -> TlsStream {
+    tls_server_handshake_on_fd(fd, cfg)?
+  }
+  pub fn accept(stream: TcpStream, ref cfg: TlsServerConfig) io fails IoError -> TlsStream {
+    let fd = stream.fd
+    match tls_server_handshake_on_fd(fd, cfg) {
+      .err(e) {
+        let _ = unsafe { syscall(3, fd) }
+        fail e
+      }
+      .ok(s) { s }
+    }
+  }
+  pub fn connect_ipv6(addr: String, port: U32, cfg: TlsConfig) io fails IoError -> TlsStream {
+    var tcp = TcpStream.connect_ipv6(addr, port)?
+    TlsStream.upgrade(inout tcp, cfg)?
+  }
+  pub fn dummy_closed() -> TlsStream {
+    TlsStream(
+      fd: -1i32, cipher_suite: 0u32, negotiated_group: 0u32, peer_sig_alg: 0u32,
+      peer_cn: "", sni: "", alpn: "",
+      client_key: Bytes.empty(), client_iv: Bytes.empty(), write_seq: 0u64,
+      server_key: Bytes.empty(), server_iv: Bytes.empty(), read_seq: 0u64, closed: true
+    )
+  }
+}
+
+pub struct TlsListener {
+  pub listener: TcpListener
+  pub config: TlsServerConfig
+}
+
+impl TlsListener {
+  pub fn bind_ipv4(a: U8, b: U8, c: U8, d: U8, port: U32, cfg: TlsServerConfig) io fails IoError -> TlsListener {
+    let ln = TcpListener.bind_ipv4(a, b, c, d, port)?
+    TlsListener(listener: ln, config: cfg)
+  }
+  pub fn bind_ipv6(addr: String, port: U32, v6only: Bool, cfg: TlsServerConfig) io fails IoError -> TlsListener {
+    let ln = TcpListener.bind_ipv6(addr, port, v6only)?
+    TlsListener(listener: ln, config: cfg)
+  }
+  pub fn local_port(ref self) -> U32 {
+    self.listener.local_port()
+  }
+  pub fn accept(ref self) io fails IoError -> TlsStream {
+    let tcp = self.listener.accept()?
+    TlsStream.accept(tcp, self.config)?
+  }
+  pub fn close(ref self) io -> Unit {
+    self.listener.close()
+  }
+}
+"###)
+}
+
+pub fn stdlib_tls_server_append(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  append_tls_der_and_keys(inout a, inout b)
+  append_tls_server_cfg(inout a, inout b)
+  append_tls_server_ch(inout a, inout b)
+  append_tls_server_hs(inout a, inout b)
+  append_tls_server_types(inout a, inout b)
+}
+
+/* =========================================================================
+   5. std.http Production HTTP/1.1 Keep-Alive Router & Concurrent TLS 1.3 Server
+   ========================================================================= */
+
+fn append_http_router(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+pub fn request_path_only(raw_path: String) -> String {
+  if let qpos = raw_path.index_of("?") {
+    return raw_path.slice(0usize, qpos)
+  }
+  raw_path
+}
+
+pub fn parse_query_params(raw_path: String) -> Map[String, String] {
+  var out: Map[String, String] = Map.empty()
+  var qs = ""
+  match raw_path.index_of("?") {
+    .none { return out }
+    .some(qpos) { qs = raw_path.slice(qpos + 1usize, raw_path.len()) }
+  }
+  if qs.len() == 0usize { return out }
+  let pairs = qs.split("&")
+  var i: USize = 0usize
+  while i < pairs.len() {
+    let pair = pairs[i]
+    if pair.len() > 0usize {
+      match pair.index_of("=") {
+        .some(eq) {
+          let k = percent_decode(pair.slice(0usize, eq))
+          let v = percent_decode(pair.slice(eq + 1usize, pair.len()))
+          (inout out).set(k, v)
+        }
+        .none {
+          (inout out).set(percent_decode(pair), "")
+        }
+      }
+    }
+    i += 1usize
+  }
+  out
+}
+
+pub fn http_status_text(status: Int) -> String {
+  if status == 101 { return "Switching Protocols" }
+  if status == 200 { return "OK" }
+  if status == 201 { return "Created" }
+  if status == 204 { return "No Content" }
+  if status == 304 { return "Not Modified" }
+  if status == 400 { return "Bad Request" }
+  if status == 403 { return "Forbidden" }
+  if status == 404 { return "Not Found" }
+  if status == 405 { return "Method Not Allowed" }
+  if status == 408 { return "Request Timeout" }
+  if status == 413 { return "Payload Too Large" }
+  if status == 426 { return "Upgrade Required" }
+  if status == 431 { return "Request Header Fields Too Large" }
+  if status == 500 { return "Internal Server Error" }
+  if status == 501 { return "Not Implemented" }
+  if status == 505 { return "HTTP Version Not Supported" }
+  "OK"
+}
+
+pub fn http_response_text(status: Int, body: String) -> HttpResponse {
+  var h: Map[String, String] = Map.empty()
+  (inout h).set("Content-Type", "text/plain; charset=utf-8")
+  HttpResponse(status: status, status_text: http_status_text(status), headers: h, body: body)
+}
+
+pub fn http_response_json(status: Int, body: String) -> HttpResponse {
+  var h: Map[String, String] = Map.empty()
+  (inout h).set("Content-Type", "application/json")
+  HttpResponse(status: status, status_text: http_status_text(status), headers: h, body: body)
+}
+
+pub fn format_http_response_ka_method(ref resp: HttpResponse, keep_alive: Bool, is_head: Bool) -> String {
+  let st = if resp.status_text.len() > 0usize && !http_has_crlf_or_nul(resp.status_text) { resp.status_text } else { http_status_text(resp.status) }
+  var out = "HTTP/1.1 " + String.from_int(resp.status) + " " + st + "\r\n"
+  var has_cl = false
+  var has_te = false
+  var has_conn = false
+  let ks = resp.headers.keys()
+  var i: USize = 0usize
+  while i < ks.len() {
+    let kl = ks[i].to_lower()
+    if kl == "content-length" { has_cl = true }
+    if kl == "transfer-encoding" { has_te = true }
+    if kl == "connection" { has_conn = true }
+    i += 1usize
+  }
+  let no_body_status = (resp.status >= 100 && resp.status < 200) || resp.status == 204 || resp.status == 304
+  if !has_cl && !has_te && !no_body_status {
+    out = out + "Content-Length: " + String.from_u64(to_u64(resp.body.len())) + "\r\n"
+  }
+  if !has_conn {
+    if keep_alive {
+      out = out + "Connection: keep-alive\r\n"
+    } else {
+      out = out + "Connection: close\r\n"
+    }
+  }
+  i = 0usize
+  while i < ks.len() {
+    let k = ks[i]
+    let v = resp.headers.get(k).unwrap_or("")
+    if k.len() > 0usize && !http_has_crlf_or_nul(k) && !http_has_crlf_or_nul(v) {
+      out = out + k + ": " + v + "\r\n"
+    }
+    i += 1usize
+  }
+  if is_head || no_body_status {
+    return out + "\r\n"
+  }
+  out + "\r\n" + resp.body
+}
+
+pub fn format_http_response_ka(ref resp: HttpResponse, keep_alive: Bool) -> String {
+  format_http_response_ka_method(resp, keep_alive, false)
+}
+
+struct HttpRoute {
+  method: String
+  path: String
+  is_prefix: Bool
+  handler: fn(HttpRequest) -> HttpResponse
+}
+
+pub struct HttpRouter {
+  routes: List[HttpRoute]
+}
+
+impl HttpRouter {
+  pub fn new() -> HttpRouter {
+    let rs: List[HttpRoute] = List.empty()
+    HttpRouter(routes: rs)
+  }
+  pub fn add(inout self, method: String, path: String, handler: fn(HttpRequest) -> HttpResponse) -> Unit {
+    var p = path
+    var pref = false
+    if p.ends_with("/*") {
+      pref = true
+      p = p.slice(0usize, p.len() - 1usize)
+    }
+    (inout self.routes).push(HttpRoute(method: method, path: p, is_prefix: pref, handler: handler))
+  }
+  pub fn get(inout self, path: String, handler: fn(HttpRequest) -> HttpResponse) -> Unit {
+    (inout self).add("GET", path, handler)
+  }
+  pub fn head(inout self, path: String, handler: fn(HttpRequest) -> HttpResponse) -> Unit {
+    (inout self).add("HEAD", path, handler)
+  }
+  pub fn post(inout self, path: String, handler: fn(HttpRequest) -> HttpResponse) -> Unit {
+    (inout self).add("POST", path, handler)
+  }
+  pub fn put(inout self, path: String, handler: fn(HttpRequest) -> HttpResponse) -> Unit {
+    (inout self).add("PUT", path, handler)
+  }
+  pub fn delete(inout self, path: String, handler: fn(HttpRequest) -> HttpResponse) -> Unit {
+    (inout self).add("DELETE", path, handler)
+  }
+  pub fn any(inout self, path: String, handler: fn(HttpRequest) -> HttpResponse) -> Unit {
+    (inout self).add("*", path, handler)
+  }
+  pub fn dispatch(ref self, req: HttpRequest) -> HttpResponse {
+    let clean = request_path_only(req.path)
+    var path_matched = false
+    var i: USize = 0usize
+    while i < self.routes.len() {
+      let rt = self.routes[i]
+      let pm = if rt.is_prefix { clean.starts_with(rt.path) } else { clean == rt.path }
+      if pm {
+        path_matched = true
+        if rt.method == "*" || rt.method == req.method {
+          let f = rt.handler
+          return f(req)
+        }
+      }
+      i += 1usize
+    }
+    if req.method == "HEAD" {
+      var gi: USize = 0usize
+      while gi < self.routes.len() {
+        let rt = self.routes[gi]
+        let pm = if rt.is_prefix { clean.starts_with(rt.path) } else { clean == rt.path }
+        if pm && rt.method == "GET" {
+          let f = rt.handler
+          return f(req)
+        }
+        gi += 1usize
+      }
+    }
+    if path_matched {
+      return http_response_json(405, "{\"error\":\"method_not_allowed\"}")
+    }
+    http_response_json(404, "{\"error\":\"not_found\",\"path\":" + clean.json_quote() + "}")
+  }
+}
+"###)
+}
+
+fn append_http_conn_server(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+pub struct HttpServerConfig {
+  pub max_header_bytes: USize
+  pub max_headers: USize
+  pub max_body_bytes: USize
+  pub max_keepalive_requests: USize
+  pub workers: USize
+  pub max_connections: Int
+  pub io_timeout_ms: U64
+}
+
+impl HttpServerConfig {
+  pub fn new() -> HttpServerConfig {
+    HttpServerConfig(
+      max_header_bytes: 16384usize,
+      max_headers: 64usize,
+      max_body_bytes: 4194304usize,
+      max_keepalive_requests: 100usize,
+      workers: 4usize,
+      max_connections: 0,
+      io_timeout_ms: 5000u64
+    )
+  }
+}
+
+fn http_set_sock_timeouts(fd: I32, timeout_ms: U64) io -> Unit {
+  if fd < 0i32 { return }
+  let tv = unsafe { heap_alloc(16usize) }
+  unsafe {
+    store_u64(tv, 0usize, timeout_ms / 1000u64)
+    store_u64(tv, 8usize, (timeout_ms % 1000u64) * 1000u64)
+    let _ = syscall(54, fd, 1, 20, tv, 16)
+    let _ = syscall(54, fd, 1, 21, tv, 16)
+    heap_free(tv)
+  }
+}
+
+fn http_check_wire_crlf(ref buf: Bytes, start: USize, end: USize) -> Bool {
+  var i = start
+  while i < end {
+    let c = buf[i]
+    if c == 0u8 { return false }
+    if c == 13u8 {
+      if i + 1usize >= end || buf[i + 1usize] != 10u8 { return false }
+    }
+    if c == 10u8 {
+      if i == start || buf[i - 1usize] != 13u8 { return false }
+    }
+    i += 1usize
+  }
+  true
+}
+
+fn http_is_valid_tchar_name(s: String) -> Bool {
+  let bs = s.as_bytes()
+  if bs.len() == 0usize { return false }
+  var i: USize = 0usize
+  while i < bs.len() {
+    let c = bs[i]
+    let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8 || c == 39u8 || c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8 || c == 94u8 || c == 95u8 || c == 96u8 || c == 124u8 || c == 126u8
+    if !ok { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn http_is_valid_field_value(s: String) -> Bool {
+  let bs = s.as_bytes()
+  var i: USize = 0usize
+  while i < bs.len() {
+    let c = bs[i]
+    if (c < 32u8 && c != 9u8) || c == 127u8 { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn http_is_valid_port_digits(p: String) -> Bool {
+  if p.len() == 0usize || p.len() > 5usize { return false }
+  var acc: U32 = 0u32
+  var i: USize = 0usize
+  while i < p.len() {
+    let c = p.byte_at(i)
+    if c < 48u8 || c > 57u8 { return false }
+    acc = acc * 10u32 + to_u32(c - 48u8)
+    i += 1usize
+  }
+  acc >= 1u32 && acc <= 65535u32
+}
+
+fn http_is_valid_host_header(v: String) -> Bool {
+  let bs = v.as_bytes()
+  if bs.len() == 0usize || bs.len() > 255usize { return false }
+  var i: USize = 0usize
+  while i < bs.len() {
+    let c = bs[i]
+    if c <= 32u8 || c >= 127u8 || c == 47u8 || c == 63u8 || c == 35u8 || c == 64u8 || c == 92u8 {
+      return false
+    }
+    i += 1usize
+  }
+  if bs[0] == 91u8 {
+    match v.index_of("]") {
+      .none { return false }
+      .some(rb) {
+        let v6s = v.slice(1usize, rb)
+        if v6s.len() == 0usize || v6s.contains("[") || v6s.contains("]") || v6s.contains("%") {
+          return false
+        }
+        match parse_ipv6(v6s) {
+          .none { return false }
+          .some(_) {}
+        }
+        if rb + 1usize == v.len() { return true }
+        if v.byte_at(rb + 1usize) != 58u8 { return false }
+        return http_is_valid_port_digits(v.slice(rb + 2usize, v.len()))
+      }
+    }
+  }
+  if v.contains("[") || v.contains("]") { return false }
+  match v.index_of(":") {
+    .none { true }
+    .some(cpos) {
+      if cpos == 0usize { return false }
+      let rest = v.slice(cpos + 1usize, v.len())
+      http_is_valid_port_digits(rest)
+    }
+  }
+}
+
+pub struct HttpUpgradeInfo {
+  pub fd: I32
+  pub is_tls: Bool
+  pub tls: TlsStream
+  pub req: HttpRequest
+  pub leftover: Bytes
+}
+
+fn http_bytes_slice(ref src: Bytes, start: USize, len: USize) -> Bytes {
+  var out: Bytes = Bytes.empty()
+  var i: USize = 0usize
+  while i < len && start + i < src.len() {
+    (inout out).push(src[start + i])
+    i += 1usize
+  }
+  out
+}
+
+fn http_find_crlfcrlf(ref buf: Bytes) -> Option[USize] {
+  if buf.len() < 4usize { return Option.none }
+  var i: USize = 0usize
+  let lim = buf.len() - 3usize
+  while i < lim {
+    if buf[i] == 13u8 && buf[i + 1usize] == 10u8 && buf[i + 2usize] == 13u8 && buf[i + 3usize] == 10u8 {
+      return Option.some(i)
+    }
+    i += 1usize
+  }
+  Option.none
+}
+
+// Check for shutdown between reads, including idle keep-alive connections
+// and fragmented headers. Only poll when more wire bytes are needed.
+fn http_wait_readable(fd: I32, timeout_ms: U64, ref stop: AtomicInt) io -> Bool {
+  var pfd: [U32; 2] = [to_u32(fd), 1u32]
+  let start = monotonic_ms()
+  while stop.load() == 0 {
+    var wait = 50u64
+    if timeout_ms != 0u64 {
+      let elapsed = monotonic_ms() - start
+      if elapsed >= timeout_ms { return false }
+      if timeout_ms - elapsed < wait { wait = timeout_ms - elapsed }
+    }
+    let r = unsafe { syscall(7, addr_of(pfd[0usize]), 1, to_int(wait)) }
+    if r > 0 { return stop.load() == 0 }
+    if r < 0 && r != -4 { return false }
+  }
+  false
+}
+
+fn http_conn_read_into(fd: I32, is_tls: Bool, inout tls: TlsStream, inout buf: Bytes, timeout_ms: U64, ref stop: AtomicInt) io fails IoError -> USize {
+  if !http_wait_readable(fd, timeout_ms, stop) {
+    fail IoError(code: 110, message: "http socket timed out or stopped")
+  }
+  if is_tls {
+    let bs = (inout tls).read_bytes()?
+    var i: USize = 0usize
+    while i < bs.len() {
+      (inout buf).push(bs[i])
+      i += 1usize
+    }
+    return bs.len()
+  }
+  let tmp = unsafe { heap_alloc(8192usize) }
+  var r: Int = 0
+  loop {
+    let nr = unsafe { syscall(0, fd, tmp, 8192) }
+    if nr == -4 { continue }
+    r = nr
+    break
+  }
+  if r < 0 {
+    unsafe { heap_free(tmp) }
+    fail IoError(code: 0 - r, message: "http socket read failed")
+  }
+  let n = to_usize(r)
+  var i: USize = 0usize
+  while i < n {
+    let b0 = unsafe { load_u8(tmp, i) }
+    (inout buf).push(b0)
+    i += 1usize
+  }
+  unsafe { heap_free(tmp) }
+  n
+}
+
+fn http_conn_write_all(fd: I32, is_tls: Bool, inout tls: TlsStream, data: String) io fails IoError -> Unit {
+  if is_tls {
+    (inout tls).write_all(data)?
+    return
+  }
+  let dp = str_ptr(data)
+  let dl = str_len(data)
+  var off: USize = 0usize
+  while off < dl {
+    let r = unsafe { syscall(44, fd, ptr_off(dp, off), dl - off, 16384, 0, 0) }
+    if r == -4 { continue }
+    if r <= 0 {
+      let ec = if r < 0 { 0 - r } else { 32 }
+      fail IoError(code: ec, message: "http socket write failed")
+    }
+    off += to_usize(r)
+  }
+}
+
+struct HttpReadOutcome {
+  kind: Int
+  req: HttpRequest
+  keep_alive: Bool
+  err_status: Int
+}
+
+fn http_empty_req() -> HttpRequest {
+  let hm: Map[String, String] = Map.empty()
+  HttpRequest(method: "", path: "", headers: hm, body: "")
+}
+
+@cold
+@inline(never)
+fn http_read_error(status: Int) -> HttpReadOutcome {
+  HttpReadOutcome(kind: 2, req: http_empty_req(), keep_alive: false, err_status: status)
+}
+// Decode chunk framing separately so errors only unwind the decoder's locals.
+// Return zero on success, or an HTTP status for a malformed or oversized body.
+fn http_read_chunks(fd: I32, is_tls: Bool, inout tls: TlsStream, inout buf: Bytes, ref cfg: HttpServerConfig, ref stop: AtomicInt, ref ver: String, ref te_val: String, inout consumed: USize, inout body_s: String) io fails IoError -> Int {
+  if ver == "HTTP/1.0" {
+    return 400
+  }
+  let te_parts = te_val.to_lower().split(",")
+  var te_chunked_cnt: USize = 0usize
+  var te_other_cnt: USize = 0usize
+  var last_is_chunked = false
+  var ti: USize = 0usize
+  while ti < te_parts.len() {
+    let tp = te_parts[ti].trim()
+    if !http_is_valid_tchar_name(tp) {
+      return 400
+    }
+    if tp == "chunked" {
+      te_chunked_cnt += 1usize
+      last_is_chunked = true
+    } else {
+      te_other_cnt += 1usize
+      last_is_chunked = false
+    }
+    ti += 1usize
+  }
+  if te_chunked_cnt > 1usize || (te_chunked_cnt == 1usize && !last_is_chunked) || te_parts.len() == 0usize {
+    return 400
+  }
+  if te_other_cnt > 0usize {
+    return 501
+  }
+  var cpos = consumed
+  var decoded: Bytes = Bytes.empty()
+  loop {
+    // Bound retained framing bytes for streams of small chunks. Preserve
+    // unread bytes, including a pipelined request, across compaction.
+    if cpos >= 16384usize {
+      buf = http_bytes_slice(buf, cpos, buf.len() - cpos)
+      cpos = 0usize
+    }
+    /* Find CRLF ending chunk-size line */
+    var le: USize = 0usize
+    var found_le = false
+    loop {
+      var si = cpos
+      while si + 1usize < buf.len() {
+        if buf[si] == 13u8 && buf[si + 1usize] == 10u8 {
+          le = si
+          found_le = true
+          break
+        }
+        si += 1usize
+      }
+      if found_le { break }
+      if buf.len() - cpos > 257usize {
+        return 400
+      }
+      let nr = http_conn_read_into(fd, is_tls, inout tls, inout buf, cfg.io_timeout_ms, stop)?
+      if nr == 0usize {
+        return 400
+      }
+    }
+    if le - cpos > 256usize || !http_check_wire_crlf(buf, cpos, le + 2usize) {
+      return 400
+    }
+    let sz_bs = http_bytes_slice(buf, cpos, le - cpos)
+    let raw_sz_line = String.from_bytes(sz_bs)
+    if !http_is_valid_field_value(raw_sz_line) {
+      return 400
+    }
+    var sz_str = raw_sz_line.trim()
+    if let semi = sz_str.index_of(";") { sz_str = sz_str.slice(0usize, semi).trim() }
+    if sz_str.len() == 0usize {
+      return 400
+    }
+    let rem = cfg.max_body_bytes - decoded.len()
+    var csz: USize = 0usize
+    var chunk_too_big = false
+    var hxi: USize = 0usize
+    while hxi < sz_str.len() {
+      let c = sz_str.byte_at(hxi)
+      var d: USize = 0usize
+      if c >= 48u8 && c <= 57u8 { d = to_usize(c - 48u8) }
+      else if c >= 97u8 && c <= 102u8 { d = to_usize(c - 87u8) }
+      else if c >= 65u8 && c <= 70u8 { d = to_usize(c - 55u8) }
+      else { return 400 }
+      if !chunk_too_big {
+        if d > rem || csz > (rem - d) / 16usize {
+          chunk_too_big = true
+        } else {
+          csz = (csz << 4usize) | d
+        }
+      }
+      hxi += 1usize
+    }
+    if chunk_too_big {
+      return 413
+    }
+    cpos = le + 2usize
+    if csz == 0usize {
+      while buf.len() < cpos + 2usize {
+        let nr = http_conn_read_into(fd, is_tls, inout tls, inout buf, cfg.io_timeout_ms, stop)?
+        if nr == 0usize {
+          return 400
+        }
+      }
+      if buf[cpos] == 13u8 && buf[cpos + 1usize] == 10u8 {
+        cpos += 2usize
+        break
+      }
+      var tend: USize = 0usize
+      var found_tr = false
+      loop {
+        if buf.len() >= cpos + 4usize {
+          var ti2 = cpos
+          let tlim = buf.len() - 3usize
+          while ti2 < tlim {
+            if buf[ti2] == 13u8 && buf[ti2 + 1usize] == 10u8 && buf[ti2 + 2usize] == 13u8 && buf[ti2 + 3usize] == 10u8 {
+              tend = ti2
+              found_tr = true
+              break
+            }
+            ti2 += 1usize
+          }
+        }
+        if found_tr { break }
+        if buf.len() - cpos > 3usize && buf.len() - cpos - 3usize > cfg.max_header_bytes {
+          return 431
+        }
+        let nr = http_conn_read_into(fd, is_tls, inout tls, inout buf, cfg.io_timeout_ms, stop)?
+        if nr == 0usize {
+          return 400
+        }
+      }
+      if tend - cpos > cfg.max_header_bytes { return 431 }
+      if !http_check_wire_crlf(buf, cpos, tend + 4usize) {
+        return 400
+      }
+      let tr_bs = http_bytes_slice(buf, cpos, tend - cpos)
+      let tr_s = String.from_bytes(tr_bs)
+      let tr_lines = tr_s.split("\r\n")
+      if tr_lines.len() > cfg.max_headers {
+        return 431
+      }
+      var tri: USize = 0usize
+      while tri < tr_lines.len() {
+        let tln = tr_lines[tri]
+        match tln.index_of(":") {
+          .some(tcpos) {
+            let trk = tln.slice(0usize, tcpos)
+            let trv = tln.slice(tcpos + 1usize, tln.len())
+            if !http_is_valid_tchar_name(trk) || !http_is_valid_field_value(trv) {
+              return 400
+            }
+          }
+          .none { return 400 }
+        }
+        tri += 1usize
+      }
+      cpos = tend + 4usize
+      break
+    }
+    while buf.len() < cpos + csz + 2usize {
+      let nr = http_conn_read_into(fd, is_tls, inout tls, inout buf, cfg.io_timeout_ms, stop)?
+      if nr == 0usize {
+        return 400
+      }
+    }
+    if buf[cpos + csz] != 13u8 || buf[cpos + csz + 1usize] != 10u8 {
+      return 400
+    }
+    var di: USize = 0usize
+    while di < csz {
+      (inout decoded).push(buf[cpos + di])
+      di += 1usize
+    }
+    cpos += csz + 2usize
+  }
+  body_s = String.from_bytes(decoded)
+  consumed = cpos
+  0
+}
+
+fn http_read_one_req(fd: I32, is_tls: Bool, inout tls: TlsStream, inout buf: Bytes, ref cfg: HttpServerConfig, ref stop: AtomicInt) io fails IoError -> HttpReadOutcome {
+  var hend: USize = 0usize
+  loop {
+    match http_find_crlfcrlf(buf) {
+      .some(idx) {
+        if idx > cfg.max_header_bytes {
+          return http_read_error(431)
+        }
+        hend = idx
+        break
+      }
+      .none {
+        if buf.len() > 0usize {
+          let chk_end = if buf[buf.len() - 1usize] == 13u8 { buf.len() - 1usize } else { buf.len() }
+          if !http_check_wire_crlf(buf, 0usize, chk_end) {
+            return http_read_error(400)
+          }
+        }
+      }
+    }
+    if buf.len() > cfg.max_header_bytes {
+      return http_read_error(431)
+    }
+    let nr = http_conn_read_into(fd, is_tls, inout tls, inout buf, cfg.io_timeout_ms, stop)?
+    if nr == 0usize {
+      if buf.len() == 0usize {
+        return HttpReadOutcome(kind: 1, req: http_empty_req(), keep_alive: false, err_status: 0)
+      }
+      return http_read_error(400)
+    }
+  }
+  if !http_check_wire_crlf(buf, 0usize, hend + 4usize) {
+    return http_read_error(400)
+  }
+  let head_bs = http_bytes_slice(buf, 0usize, hend)
+  let head_s = String.from_bytes(head_bs)
+  let lines = head_s.split("\r\n")
+  if lines.len() == 0usize {
+    return http_read_error(400)
+  }
+  let rparts = lines[0].split(" ")
+  if rparts.len() != 3usize {
+    return http_read_error(400)
+  }
+  let meth = rparts[0]
+  let path = rparts[1]
+  let ver = rparts[2]
+  if !http_is_valid_tchar_name(meth) || meth.len() > 32usize {
+    return http_read_error(400)
+  }
+  if !http_is_valid_path(path) || (path == "*" && meth != "OPTIONS") {
+    return http_read_error(400)
+  }
+  if ver != "HTTP/1.1" && ver != "HTTP/1.0" {
+    return http_read_error(400)
+  }
+  var hdrs: Map[String, String] = Map.empty()
+  var hcnt: USize = 0usize
+  var host_cnt: USize = 0usize
+  var has_cl = false
+  var cl_val = ""
+  var has_te = false
+  var te_val = ""
+  var hi: USize = 1usize
+  while hi < lines.len() {
+    let raw_ln = lines[hi]
+    if raw_ln.len() == 0usize {
+      return http_read_error(400)
+    }
+    hcnt += 1usize
+    if hcnt > cfg.max_headers {
+      return http_read_error(431)
+    }
+    match raw_ln.index_of(":") {
+      .some(cpos) {
+        let raw_k = raw_ln.slice(0usize, cpos)
+        if !http_is_valid_tchar_name(raw_k) {
+          return http_read_error(400)
+        }
+        let k = raw_k.to_lower()
+        let raw_v = raw_ln.slice(cpos + 1usize, raw_ln.len())
+        if !http_is_valid_field_value(raw_v) {
+          return http_read_error(400)
+        }
+        let v = raw_v.trim()
+        if k == "host" {
+          host_cnt += 1usize
+          if host_cnt > 1usize || !http_is_valid_host_header(v) {
+            return http_read_error(400)
+          }
+          (inout hdrs).set(k, v)
+        } else if k == "content-length" {
+          let cl_parts = v.split(",")
+          var pi: USize = 0usize
+          while pi < cl_parts.len() {
+            let pv = cl_parts[pi].trim()
+            if pv.len() == 0usize {
+              return http_read_error(400)
+            }
+            var di_cl: USize = 0usize
+            while di_cl < pv.len() {
+              let ch_cl = pv.byte_at(di_cl)
+              if ch_cl < 48u8 || ch_cl > 57u8 {
+                return http_read_error(400)
+              }
+              di_cl += 1usize
+            }
+            if has_cl && pv != cl_val {
+              return http_read_error(400)
+            }
+            has_cl = true
+            cl_val = pv
+            pi += 1usize
+          }
+          (inout hdrs).set(k, cl_val)
+        } else if k == "transfer-encoding" {
+          if v.trim().len() == 0usize {
+            return http_read_error(400)
+          }
+          has_te = true
+          if te_val.len() > 0usize {
+            te_val = te_val + "," + v
+          } else {
+            te_val = v
+          }
+          (inout hdrs).set(k, te_val)
+        } else {
+          http_store_header(inout hdrs, k, v)
+        }
+      }
+      .none {
+        return http_read_error(400)
+      }
+    }
+    hi += 1usize
+  }
+  if ver == "HTTP/1.1" && host_cnt != 1usize {
+    return http_read_error(400)
+  }
+  if has_cl && has_te {
+    return http_read_error(400)
+  }
+  if http_header_has_token(hdrs.get("upgrade").unwrap_or(""), "websocket") && ver != "HTTP/1.1" {
+    return http_read_error(400)
+  }
+  let conn_hdr = hdrs.get("connection").unwrap_or("")
+  var ka = true
+  if ver == "HTTP/1.0" {
+    ka = http_header_has_token(conn_hdr, "keep-alive")
+  } else {
+    ka = !http_header_has_token(conn_hdr, "close")
+  }
+  let body_start = hend + 4usize
+  var body_s = ""
+  var consumed = body_start
+  if has_cl {
+    var clen: USize = 0usize
+    var ci_cl: USize = 0usize
+    while ci_cl < cl_val.len() {
+      let d = to_usize(cl_val.byte_at(ci_cl) - 48u8)
+      if d > cfg.max_body_bytes || clen > (cfg.max_body_bytes - d) / 10usize {
+        return http_read_error(413)
+      }
+      clen = clen * 10usize + d
+      ci_cl += 1usize
+    }
+    while buf.len() < body_start + clen {
+      let nr = http_conn_read_into(fd, is_tls, inout tls, inout buf, cfg.io_timeout_ms, stop)?
+      if nr == 0usize {
+        return http_read_error(400)
+      }
+    }
+    let bbs = http_bytes_slice(buf, body_start, clen)
+    body_s = String.from_bytes(bbs)
+    consumed = body_start + clen
+  } else if has_te {
+    let status = http_read_chunks(fd, is_tls, inout tls, inout buf, cfg, stop, ver, te_val, inout consumed, inout body_s)?
+    if status != 0 { return http_read_error(status) }
+  }
+  if consumed < buf.len() {
+    buf = http_bytes_slice(buf, consumed, buf.len() - consumed)
+  } else {
+    buf = Bytes.empty()
+  }
+  HttpReadOutcome(kind: 0, req: HttpRequest(method: meth, path: path, headers: hdrs, body: body_s), keep_alive: ka, err_status: 0)
+}
+
+fn http_serve_conn_inner(fd: I32, is_tls: Bool, tls_in: TlsStream, cfg: HttpServerConfig, ref stop: AtomicInt, handler: fn(HttpRequest) drops(io) io -> HttpResponse, has_upgrade: Bool, on_upgrade: fn(HttpUpgradeInfo) drops(io) io -> Int) io -> Unit {
+  var tls = tls_in
+  var buf: Bytes = Bytes.empty()
+  var req_n: USize = 0usize
+  while req_n < cfg.max_keepalive_requests && stop.load() == 0 {
+    let rr = http_read_one_req(fd, is_tls, inout tls, inout buf, cfg, stop)
+    var oc = HttpReadOutcome(kind: 1, req: http_empty_req(), keep_alive: false, err_status: 0)
+    match rr {
+      .err(_) { break }
+      .ok(v) { oc = v }
+    }
+    if oc.kind == 1 { break }
+    if oc.kind == 2 {
+      let eresp = http_response_text(oc.err_status, http_status_text(oc.err_status))
+      let ewire = format_http_response_ka(eresp, false)
+      let _ = http_conn_write_all(fd, is_tls, inout tls, ewire)
+      break
+    }
+    if has_upgrade && http_header_has_token(oc.req.headers.get("upgrade").unwrap_or(""), "websocket") {
+      http_set_sock_timeouts(fd, 0u64)
+      let _ = on_upgrade(HttpUpgradeInfo(fd: fd, is_tls: is_tls, tls: tls, req: oc.req, leftover: buf))
+      return
+    }
+    let is_head_req = oc.req.method == "HEAD"
+    let resp = handler(oc.req)
+    let rconn = resp.headers.get("Connection").unwrap_or(resp.headers.get("connection").unwrap_or("")).to_lower()
+    let keep = stop.load() == 0 && oc.keep_alive && (req_n + 1usize < cfg.max_keepalive_requests) && !rconn.contains("close")
+    let wire = format_http_response_ka_method(resp, keep, is_head_req)
+    match http_conn_write_all(fd, is_tls, inout tls, wire) {
+      .err(_) { break }
+      .ok(_) {}
+    }
+    req_n += 1usize
+    if !keep { break }
+  }
+  if is_tls {
+    (inout tls).close()
+  } else {
+    let _ = unsafe { syscall(3, fd) }
+  }
+}
+
+impl HttpServer {
+  pub fn bind_ipv6(addr: String, port: U32, v6only: Bool) io fails IoError -> HttpServer {
+    let ln = TcpListener.bind_ipv6(addr, port, v6only)?
+    HttpServer(listener: ln)
+  }
+  pub fn serve_with_upgrade(
+    ref self,
+    use_tls: Bool,
+    tls_cfg: TlsServerConfig,
+    cfg: HttpServerConfig,
+    ref stop_flag: AtomicInt,
+    handler: fn(HttpRequest) drops(io) io -> HttpResponse,
+    has_upgrade: Bool,
+    on_upgrade: fn(HttpUpgradeInfo) drops(io) io -> Int
+  ) io fails IoError -> Unit {
+    set_nonblocking(self.listener.fd)?
+    let ep = Epoll.new()?
+    match ep.add(self.listener.fd, EPOLLIN) {
+      .err(e) {
+        ep.close()
+        fail e
+      }
+      .ok(_) {}
+    }
+    let pool = TaskPool.new(cfg.workers)
+    let idle_ms: U64 = if cfg.io_timeout_ms > 0u64 { cfg.io_timeout_ms } else { 5000u64 }
+    var pending_fds: List[I32] = List.empty()
+    var pending_deadlines: List[U64] = List.empty()
+    var accepted = 0
+    loop {
+      if stop_flag.load() != 0 { break }
+      if cfg.max_connections > 0 && accepted >= cfg.max_connections { break }
+      let rfd = ep.wait_one(25i32)
+      let now_ms = monotonic_ms()
+      var si: USize = 0usize
+      while si < pending_fds.len() {
+        if now_ms >= pending_deadlines[si] {
+          let exp_fd = pending_fds[si]
+          ep.del(exp_fd)
+          let _ = unsafe { syscall(3, exp_fd) }
+          let last = pending_fds.len() - 1usize
+          pending_fds[si] = pending_fds[last]
+          pending_deadlines[si] = pending_deadlines[last]
+          let _ = (inout pending_fds).pop()
+          let _ = (inout pending_deadlines).pop()
+        } else {
+          si += 1usize
+        }
+      }
+      if rfd < 0i32 { continue }
+      if rfd == self.listener.fd {
+        // Bound each accept batch so ready sockets get a turn under load.
+        for _ in 0..64 {
+          if stop_flag.load() != 0 { break }
+          if cfg.max_connections > 0 && accepted >= cfg.max_connections { break }
+          let cfd_raw = unsafe { syscall(288, self.listener.fd, ptr_from_int(0usize), ptr_from_int(0usize), 524288) }
+          if cfd_raw == -4 { continue }
+          if cfd_raw == -11 { break }
+          if cfd_raw == -24 || cfd_raw == -23 || cfd_raw == -12 || cfd_raw == -105 {
+            sleep_ms(10u64)
+            break
+          }
+          if cfd_raw < 0 { break }
+          let cfd = to_i32(cfd_raw)
+          set_tcp_nodelay(cfd, true)
+          if cfg.io_timeout_ms > 0u64 {
+            http_set_sock_timeouts(cfd, cfg.io_timeout_ms)
+          }
+          if pending_fds.len() >= 1024usize {
+            let ev_fd = pending_fds[0]
+            ep.del(ev_fd)
+            let _ = unsafe { syscall(3, ev_fd) }
+            let last = pending_fds.len() - 1usize
+            pending_fds[0] = pending_fds[last]
+            pending_deadlines[0] = pending_deadlines[last]
+            let _ = (inout pending_fds).pop()
+            let _ = (inout pending_deadlines).pop()
+          }
+          match ep.add(cfd, EPOLLIN | 1073741824u32) {
+            .ok(_) {
+              (inout pending_fds).push(cfd)
+              (inout pending_deadlines).push(monotonic_ms() + idle_ms)
+            }
+            .err(_) {
+              let _ = unsafe { syscall(3, cfd) }
+            }
+          }
+        }
+      } else {
+        ep.del(rfd)
+        var found_p = false
+        var pi: USize = 0usize
+        while pi < pending_fds.len() {
+          if pending_fds[pi] == rfd {
+            let last = pending_fds.len() - 1usize
+            pending_fds[pi] = pending_fds[last]
+            pending_deadlines[pi] = pending_deadlines[last]
+            let _ = (inout pending_fds).pop()
+            let _ = (inout pending_deadlines).pop()
+            found_p = true
+            break
+          }
+          pi += 1usize
+        }
+        if found_p {
+          if cfg.max_connections > 0 && accepted >= cfg.max_connections {
+            let _ = unsafe { syscall(3, rfd) }
+          } else {
+            let cfd = rfd
+            let queued = pool.try_submit(fn() -> Int {
+              if use_tls {
+                match TlsStream.accept_on_fd(cfd, tls_cfg) {
+                  .ok(tls_s) {
+                    http_serve_conn_inner(cfd, true, tls_s, cfg, stop_flag, handler, has_upgrade, on_upgrade)
+                  }
+                  .err(_) {
+                    let _ = unsafe { syscall(3, cfd) }
+                  }
+                }
+              } else {
+                http_serve_conn_inner(cfd, false, TlsStream.dummy_closed(), cfg, stop_flag, handler, has_upgrade, on_upgrade)
+              }
+              0
+            })
+            if queued { accepted += 1 }
+            else { let _ = unsafe { syscall(3, cfd) } }
+          }
+        }
+      }
+    }
+    var ci: USize = 0usize
+    while ci < pending_fds.len() {
+      ep.del(pending_fds[ci])
+      let _ = unsafe { syscall(3, pending_fds[ci]) }
+      ci += 1usize
+    }
+    ep.close()
+    pool.shutdown()
+  }
+  pub fn serve_concurrent(ref self, cfg: HttpServerConfig, ref stop_flag: AtomicInt, handler: fn(HttpRequest) drops(io) io -> HttpResponse) io fails IoError -> Unit {
+    let dummy_tls = TlsServerConfig.empty()
+    self.serve_with_upgrade(false, dummy_tls, cfg, stop_flag, handler, false, fn(_u: HttpUpgradeInfo) -> Int { 0 })?
+  }
+  pub fn serve_tls_concurrent(ref self, tls_cfg: TlsServerConfig, cfg: HttpServerConfig, ref stop_flag: AtomicInt, handler: fn(HttpRequest) drops(io) io -> HttpResponse) io fails IoError -> Unit {
+    self.serve_with_upgrade(true, tls_cfg, cfg, stop_flag, handler, false, fn(_u: HttpUpgradeInfo) -> Int { 0 })?
+  }
+}
+"###)
+}
+
+pub fn stdlib_http_server_append(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  append_http_router(inout a, inout b)
+  append_http_conn_server(inout a, inout b)
+}
+
+/* =========================================================================
+   6. std.ws — Pure Zero-Libc RFC 6455 WebSocket Server & Client (SHA-1 + ws:// & wss://)
+   ========================================================================= */
+
+fn append_ws_sha1(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"module std.ws
+use std.rt (syscall, heap_alloc, heap_free, str_ptr, str_len, load_u8, store_u8, to_u8, to_u32, to_u64, to_usize, wrapping_add)
+use std.core (ptr_off)
+use std.net (TcpStream)
+use std.url (Url, parse_url)
+use std.dns (resolve_ipv4, parse_ipv6)
+use std.tls (TlsConfig, TlsStream)
+use std.pqc (random_bytes)
+use std.base64 (encode)
+use std.http (HttpRequest, HttpUpgradeInfo, parse_http_request, parse_http_response, http_header_has_token)
+
+pub const WS_OP_CONT: U8 = 0u8
+pub const WS_OP_TEXT: U8 = 1u8
+pub const WS_OP_BINARY: U8 = 2u8
+pub const WS_OP_CLOSE: U8 = 8u8
+pub const WS_OP_PING: U8 = 9u8
+pub const WS_OP_PONG: U8 = 10u8
+
+fn ws_rotl32(x: U32, n: U32) -> U32 {
+  (x << n) | (x >> (32u32 - n))
+}
+
+pub fn sha1_bytes(ref data: Bytes) -> Bytes {
+  var msg: Bytes = Bytes.empty()
+  var i: USize = 0usize
+  while i < data.len() {
+    (inout msg).push(data[i])
+    i += 1usize
+  }
+  let bit_len = to_u64(data.len()) * 8u64
+  (inout msg).push(0x80u8)
+  while (msg.len() % 64usize) != 56usize {
+    (inout msg).push(0u8)
+  }
+  var bi: USize = 0usize
+  while bi < 8usize {
+    let sh = to_u64((7usize - bi) * 8usize)
+    (inout msg).push(to_u8((bit_len >> sh) & 255u64))
+    bi += 1usize
+  }
+  var h0: U32 = 0x67452301u32
+  var h1: U32 = 0xefcdab89u32
+  var h2: U32 = 0x98badcfeu32
+  var h3: U32 = 0x10325476u32
+  var h4: U32 = 0xc3d2e1f0u32
+  var w: [U32; 16] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+  var off: USize = 0usize
+  while off < msg.len() {
+    var t: USize = 0usize
+    while t < 16usize {
+      let p = off + t * 4usize
+      w[t] = (to_u32(msg[p]) << 24u32) | (to_u32(msg[p + 1usize]) << 16u32) | (to_u32(msg[p + 2usize]) << 8u32) | to_u32(msg[p + 3usize])
+      t += 1usize
+    }
+    var sa = h0
+    var sb = h1
+    var sc = h2
+    var sd = h3
+    var se = h4
+    t = 0usize
+    while t < 80usize {
+      let idx = t & 15usize
+      if t >= 16usize {
+        w[idx] = ws_rotl32(w[(t + 13usize) & 15usize] ^ w[(t + 8usize) & 15usize] ^ w[(t + 2usize) & 15usize] ^ w[idx], 1u32)
+      }
+      var f: U32 = 0u32
+      var k: U32 = 0u32
+      if t < 20usize {
+        f = (sb & sc) | ((sb ^ 0xffffffffu32) & sd)
+        k = 0x5a827999u32
+      } else if t < 40usize {
+        f = sb ^ sc ^ sd
+        k = 0x6ed9eba1u32
+      } else if t < 60usize {
+        f = (sb & sc) | (sb & sd) | (sc & sd)
+        k = 0x8f1bbcdcu32
+      } else {
+        f = sb ^ sc ^ sd
+        k = 0xca62c1d6u32
+      }
+      let tmp = wrapping_add(wrapping_add(wrapping_add(ws_rotl32(sa, 5u32), f), wrapping_add(se, k)), w[idx])
+      se = sd
+      sd = sc
+      sc = ws_rotl32(sb, 30u32)
+      sb = sa
+      sa = tmp
+      t += 1usize
+    }
+    h0 = wrapping_add(h0, sa)
+    h1 = wrapping_add(h1, sb)
+    h2 = wrapping_add(h2, sc)
+    h3 = wrapping_add(h3, sd)
+    h4 = wrapping_add(h4, se)
+    off += 64usize
+  }
+  var out: Bytes = Bytes.empty()
+  let hs: [U32; 5] = [h0, h1, h2, h3, h4]
+  var hi: USize = 0usize
+  while hi < 5usize {
+    let v = hs[hi]
+    (inout out).push(to_u8((v >> 24u32) & 255u32))
+    (inout out).push(to_u8((v >> 16u32) & 255u32))
+    (inout out).push(to_u8((v >> 8u32) & 255u32))
+    (inout out).push(to_u8(v & 255u32))
+    hi += 1usize
+  }
+  out
+}
+
+pub fn ws_accept_key(client_key: String) -> String {
+  let s = client_key.trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+  let bs = s.as_bytes()
+  let digest = sha1_bytes(bs)
+  encode(digest)
+}
+
+/* A 16-byte nonce has 21 full Base64 digits, one two-bit digit and two pads. */
+fn ws_valid_key(key: String) -> Bool {
+  /* Every byte read below is bounded by the measured string length. */
+  unsafe {
+    let key_ptr = str_ptr(key)
+    if key.len() != 24usize || load_u8(key_ptr, 22usize) != 61u8 || load_u8(key_ptr, 23usize) != 61u8 { return false }
+    let last = load_u8(key_ptr, 21usize)
+    if last != 65u8 && last != 81u8 && last != 103u8 && last != 119u8 { return false }
+    for i in 0usize..21usize {
+      let c = load_u8(key_ptr, i)
+      if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 47u8) { return false }
+    }
+    true
+  }
+}
+pub fn is_ws_upgrade(ref req: HttpRequest) -> Bool {
+  let host = req.headers.get("host").unwrap_or("").trim()
+  if req.method != "GET" || host.is_empty() || host.contains(",") { return false }
+  if req.headers.get("sec-websocket-version").unwrap_or("").trim() != "13" { return false }
+  if !http_header_has_token(req.headers.get("upgrade").unwrap_or(""), "websocket") || !http_header_has_token(req.headers.get("connection").unwrap_or(""), "upgrade") { return false }
+  let key = req.headers.get("sec-websocket-key").unwrap_or("").trim()
+  ws_valid_key(key)
+}
+
+fn ws_valid_head(head: String, request: Bool) -> Bool {
+  let lines = head.split("\r\n")
+  if lines.len() < 3usize || lines.len() > 131usize { return false }
+  let first = lines[0]
+  if !request { return first.starts_with("HTTP/1.1 101 ") || first == "HTTP/1.1 101" }
+  let parts = first.split(" ")
+  parts.len() == 3usize && parts[0] == "GET" && !parts[1].is_empty() && parts[2] == "HTTP/1.1"
+}
+"###)
+}
+
+fn append_ws_conn(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+pub struct WsMessage {
+  pub opcode: U8
+  pub fin: Bool
+  pub data: Bytes
+}
+
+impl WsMessage {
+  pub fn text(ref self) -> String { String.from_bytes(self.data) }
+  pub fn is_text(ref self) -> Bool { self.opcode == WS_OP_TEXT }
+  pub fn is_binary(ref self) -> Bool { self.opcode == WS_OP_BINARY }
+  pub fn is_close(ref self) -> Bool { self.opcode == WS_OP_CLOSE }
+  pub fn is_ping(ref self) -> Bool { self.opcode == WS_OP_PING }
+  pub fn is_pong(ref self) -> Bool { self.opcode == WS_OP_PONG }
+}
+
+fn ws_bytes_slice(ref src: Bytes, start: USize, len: USize) -> Bytes {
+  var out: Bytes = Bytes.empty()
+  var i: USize = 0usize
+  while i < len && start + i < src.len() {
+    (inout out).push(src[start + i])
+    i += 1usize
+  }
+  out
+}
+
+fn ws_bytes_append(inout dst: Bytes, ref src: Bytes) -> Unit {
+  var i: USize = 0usize
+  while i < src.len() {
+    (inout dst).push(src[i])
+    i += 1usize
+  }
+}
+
+fn ws_raw_write_bytes(fd: I32, is_tls: Bool, inout tls: TlsStream, ref data: Bytes) io fails IoError -> Unit {
+  if is_tls {
+    (inout tls).write_bytes(data)?
+    return
+  }
+  let n = data.len()
+  if n == 0usize { return }
+  let buf = unsafe { heap_alloc(n) }
+  var i: USize = 0usize
+  while i < n {
+    unsafe { store_u8(buf, i, data[i]) }
+    i += 1usize
+  }
+  var off: USize = 0usize
+  while off < n {
+    let r = unsafe { syscall(44, fd, ptr_off(buf, off), n - off, 16384, 0, 0) }
+    if r == -4 { continue }
+    if r <= 0 {
+      unsafe { heap_free(buf) }
+      let ec = if r < 0 { 0 - r } else { 32 }
+      fail IoError(code: ec, message: "ws write failed")
+    }
+    off += to_usize(r)
+  }
+  unsafe { heap_free(buf) }
+}
+
+fn ws_raw_read_chunk(fd: I32, is_tls: Bool, inout tls: TlsStream) io fails IoError -> Bytes {
+  if is_tls {
+    return (inout tls).read_bytes()?
+  }
+  let tmp = unsafe { heap_alloc(8192usize) }
+  var r: Int = 0
+  loop {
+    let nr = unsafe { syscall(0, fd, tmp, 8192) }
+    if nr == -4 { continue }
+    r = nr
+    break
+  }
+  if r < 0 {
+    unsafe { heap_free(tmp) }
+    fail IoError(code: 0 - r, message: "ws read failed")
+  }
+  let n = to_usize(r)
+  var out: Bytes = Bytes.empty()
+  var i: USize = 0usize
+  while i < n {
+    let b0 = unsafe { load_u8(tmp, i) }
+    (inout out).push(b0)
+    i += 1usize
+  }
+  unsafe { heap_free(tmp) }
+  out
+}
+
+fn ws_raw_read_into(fd: I32, is_tls: Bool, inout tls: TlsStream, inout dst: Bytes) io fails IoError -> USize {
+  let chunk = ws_raw_read_chunk(fd, is_tls, inout tls)?
+  ws_bytes_append(inout dst, chunk)
+  chunk.len()
+}
+
+fn ws_find_header_end(ref buf: Bytes) -> Option[USize] {
+  if buf.len() < 4usize { return Option.none }
+  var i: USize = 0usize
+  let lim = buf.len() - 3usize
+  while i < lim {
+    if buf[i] == 13u8 && buf[i + 1usize] == 10u8 && buf[i + 2usize] == 13u8 && buf[i + 3usize] == 10u8 {
+      return Option.some(i)
+    }
+    i += 1usize
+  }
+  Option.none
+}
+
+pub struct WsConn {
+  pub fd: I32
+  pub is_tls: Bool
+  pub is_client: Bool
+  tls: TlsStream
+  rx_buf: Bytes
+  rx_pos: USize
+  closed: Bool
+  pub max_frame_bytes: USize
+}
+
+fn ws_conn_read_exact(inout ws: WsConn, n: USize, allow_clean_eof: Bool) io fails IoError -> Option[Bytes] {
+  if n == 0usize { return Option.some(Bytes.empty()) }
+  while ws.rx_buf.len() - ws.rx_pos < n {
+    if ws.rx_pos > 0usize {
+      ws.rx_buf = ws_bytes_slice(ws.rx_buf, ws.rx_pos, ws.rx_buf.len() - ws.rx_pos)
+      ws.rx_pos = 0usize
+    }
+    let chunk = ws_raw_read_chunk(ws.fd, ws.is_tls, inout ws.tls)?
+    let got = chunk.len()
+    ws_bytes_append(inout ws.rx_buf, chunk)
+    if got == 0usize {
+      if allow_clean_eof && ws.rx_buf.len() - ws.rx_pos == 0usize {
+        return Option.none
+      }
+      fail IoError(code: 104, message: "ws unexpected EOF")
+    }
+  }
+  let out = ws_bytes_slice(ws.rx_buf, ws.rx_pos, n)
+  ws.rx_pos += n
+  if ws.rx_pos == ws.rx_buf.len() {
+    ws.rx_buf = Bytes.empty()
+    ws.rx_pos = 0usize
+  }
+  Option.some(out)
+}
+"###)
+}
+
+fn append_ws_methods(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+fn ws_is_valid_utf8(ref bs: Bytes) -> Bool {
+  let n = bs.len()
+  var i: USize = 0usize
+  while i < n {
+    let b0 = bs[i]
+    if b0 < 128u8 {
+      i += 1usize
+    } else if b0 >= 194u8 && b0 <= 223u8 {
+      if i + 1usize >= n { return false }
+      let b1 = bs[i + 1usize]
+      if (b1 & 192u8) != 128u8 { return false }
+      i += 2usize
+    } else if b0 >= 224u8 && b0 <= 239u8 {
+      if i + 2usize >= n { return false }
+      let b1 = bs[i + 1usize]
+      let b2 = bs[i + 2usize]
+      if (b1 & 192u8) != 128u8 || (b2 & 192u8) != 128u8 { return false }
+      if b0 == 224u8 && b1 < 160u8 { return false }
+      if b0 == 237u8 && b1 >= 160u8 { return false }
+      i += 3usize
+    } else if b0 >= 240u8 && b0 <= 244u8 {
+      if i + 3usize >= n { return false }
+      let b1 = bs[i + 1usize]
+      let b2 = bs[i + 2usize]
+      let b3 = bs[i + 3usize]
+      if (b1 & 192u8) != 128u8 || (b2 & 192u8) != 128u8 || (b3 & 192u8) != 128u8 { return false }
+      if b0 == 240u8 && b1 < 144u8 { return false }
+      if b0 == 244u8 && b1 >= 144u8 { return false }
+      i += 4usize
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+fn ws_is_valid_close_code(code: U32) -> Bool {
+  if code >= 1000u32 && code <= 1003u32 { return true }
+  if code >= 1007u32 && code <= 1014u32 { return true }
+  if code >= 3000u32 && code <= 4999u32 { return true }
+  false
+}
+
+impl WsConn {
+  pub fn accept_from_upgrade(info: HttpUpgradeInfo) io fails IoError -> WsConn {
+    var tls = info.tls
+    if !is_ws_upgrade(info.req) {
+      if info.is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, info.fd) } }
+      fail IoError(code: 22, message: "ws invalid opening handshake")
+    }
+    let key = info.req.headers.get("sec-websocket-key").unwrap_or("").trim()
+    let acc = ws_accept_key(key)
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acc + "\r\n\r\n"
+    let rbs = resp.as_bytes()
+    let wr = ws_raw_write_bytes(info.fd, info.is_tls, inout tls, rbs)
+    match wr {
+      .err(e) {
+        if info.is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, info.fd) } }
+        fail e
+      }
+      .ok(_) {}
+    }
+    WsConn(
+      fd: info.fd, is_tls: info.is_tls, is_client: false, tls: tls,
+      rx_buf: info.leftover, rx_pos: 0usize, closed: false, max_frame_bytes: 16777216usize
+    )
+  }
+
+  fn accept_raw(fd: I32, is_tls: Bool, tls_in: TlsStream) io fails IoError -> WsConn {
+    var tls = tls_in
+    var buf: Bytes = Bytes.empty()
+    var hend: USize = 0usize
+    loop {
+      match ws_find_header_end(buf) {
+        .some(idx) {
+          hend = idx
+          break
+        }
+        .none {}
+      }
+      if buf.len() > 16384usize {
+        if is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, fd) } }
+        fail IoError(code: 22, message: "ws handshake headers too large")
+      }
+      let nr = ws_raw_read_into(fd, is_tls, inout tls, inout buf)
+      match nr {
+        .err(e) {
+          if is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, fd) } }
+          fail e
+        }
+        .ok(n) {
+          if n == 0usize {
+            if is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, fd) } }
+            fail IoError(code: 104, message: "ws EOF during handshake")
+          }
+        }
+      }
+    }
+    let hbytes = ws_bytes_slice(buf, 0usize, hend + 4usize)
+    let head = String.from_bytes(hbytes)
+    if hend + 4usize > 16384usize || !ws_valid_head(head, true) {
+      if is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, fd) } }
+      fail IoError(code: 22, message: "ws invalid HTTP opening handshake")
+    }
+    let req = parse_http_request(head)
+    let left = ws_bytes_slice(buf, hend + 4usize, buf.len() - (hend + 4usize))
+    WsConn.accept_from_upgrade(HttpUpgradeInfo(fd: fd, is_tls: is_tls, tls: tls, req: req, leftover: left))?
+  }
+
+  pub fn accept_tcp(stream: TcpStream) io fails IoError -> WsConn {
+    WsConn.accept_raw(stream.fd, false, TlsStream.dummy_closed())?
+  }
+
+  pub fn accept_tls(tls: TlsStream) io fails IoError -> WsConn {
+    let fd = tls.fd
+    WsConn.accept_raw(fd, true, tls)?
+  }
+
+  pub fn connect_with_tls(url: String, tls_cfg: TlsConfig) io fails IoError -> WsConn {
+    WsConn.connect_impl(url, Option.some(tls_cfg))?
+  }
+  fn connect_impl(url: String, tls_cfg: Option[TlsConfig]) io fails IoError -> WsConn {
+    var u = Url(scheme: "", host: "", port: 0u32, has_port: false, path: "/", query: "", fragment: "")
+    match parse_url(url) {
+      .none { fail IoError(code: 22, message: "invalid ws URL: " + url) }
+      .some(uv) { u = uv }
+    }
+    if u.scheme != "ws" && u.scheme != "wss" {
+      fail IoError(code: 22, message: "unsupported ws scheme: " + u.scheme)
+    }
+    let key_raw = random_bytes(16usize)?
+    let is_tls = u.scheme == "wss"
+    let is_v6 = parse_ipv6(u.host).is_some()
+    var fd: I32 = -1i32
+    var tls = TlsStream.dummy_closed()
+    if is_tls {
+      var cfg = match tls_cfg {
+        .some(c) { c }
+        .none { TlsConfig.with_system_roots(u.host)? }
+      }
+      if cfg.server_name.len() == 0usize { cfg.server_name = u.host }
+      if is_v6 {
+        tls = TlsStream.connect_ipv6(u.host, u.port, cfg)?
+      } else {
+        let ip = resolve_ipv4(u.host)?
+        tls = TlsStream.connect_ipv4(ip.a, ip.b, ip.c, ip.d, u.port, cfg)?
+      }
+      fd = tls.fd
+    } else {
+      if is_v6 {
+        let s = TcpStream.connect_ipv6(u.host, u.port)?
+        fd = s.fd
+      } else {
+        let ip = resolve_ipv4(u.host)?
+        let s = TcpStream.connect_ipv4(ip.a, ip.b, ip.c, ip.d, u.port)?
+        fd = s.fd
+      }
+    }
+    let ws_key = encode(key_raw)
+    let expected_acc = ws_accept_key(ws_key)
+    var req = "GET " + u.request_target() + " HTTP/1.1\r\n"
+    req = req + "Host: " + u.host_header() + "\r\n"
+    req = req + "Upgrade: websocket\r\n"
+    req = req + "Connection: Upgrade\r\n"
+    req = req + "Sec-WebSocket-Key: " + ws_key + "\r\n"
+    req = req + "Sec-WebSocket-Version: 13\r\n\r\n"
+    let req_bs = req.as_bytes()
+    match ws_raw_write_bytes(fd, is_tls, inout tls, req_bs) {
+      .err(e) {
+        if is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, fd) } }
+        fail e
+      }
+      .ok(_) {}
+    }
+    var buf: Bytes = Bytes.empty()
+    var hend: USize = 0usize
+    loop {
+      match ws_find_header_end(buf) {
+        .some(idx) {
+          hend = idx
+          break
+        }
+        .none {}
+      }
+      if buf.len() > 16384usize {
+        if is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, fd) } }
+        fail IoError(code: 71, message: "ws server upgrade response too large")
+      }
+      let nr = ws_raw_read_into(fd, is_tls, inout tls, inout buf)
+      match nr {
+        .err(e) {
+          if is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, fd) } }
+          fail e
+        }
+        .ok(n) {
+          if n == 0usize {
+            if is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, fd) } }
+            fail IoError(code: 104, message: "ws EOF waiting for 101 response")
+          }
+        }
+      }
+    }
+    let resp_bs = ws_bytes_slice(buf, 0usize, hend + 4usize)
+    let head = String.from_bytes(resp_bs)
+    let resp = parse_http_response(head)
+    let got_acc = resp.headers.get("sec-websocket-accept").unwrap_or("")
+    let upgrade = http_header_has_token(resp.headers.get("upgrade").unwrap_or(""), "websocket")
+    let connection = http_header_has_token(resp.headers.get("connection").unwrap_or(""), "upgrade")
+    let unsolicited = resp.headers.get("sec-websocket-extensions").is_some() || resp.headers.get("sec-websocket-protocol").is_some()
+    if hend + 4usize > 16384usize || !ws_valid_head(head, false) || !upgrade || !connection || unsolicited || resp.status != 101 || got_acc != expected_acc {
+      if is_tls { (inout tls).close() } else { let _ = unsafe { syscall(3, fd) } }
+      fail IoError(code: 71, message: "ws upgrade rejected or Sec-WebSocket-Accept mismatch")
+    }
+    let left = ws_bytes_slice(buf, hend + 4usize, buf.len() - (hend + 4usize))
+    WsConn(
+      fd: fd, is_tls: is_tls, is_client: true, tls: tls,
+      rx_buf: left, rx_pos: 0usize, closed: false, max_frame_bytes: 16777216usize
+    )
+  }
+
+  pub fn connect(url: String) io fails IoError -> WsConn {
+    WsConn.connect_impl(url, Option.none)?
+  }
+
+  pub fn send_frame(inout self, fin: Bool, opcode: U8, ref payload: Bytes) io fails IoError -> Unit {
+    var frame: Bytes = Bytes.empty()
+    let fbit: U8 = if fin { 0x80u8 } else { 0u8 }
+    let b0 = fbit | (opcode & 0x0fu8)
+    (inout frame).push(b0)
+    let mbit: U8 = if self.is_client { 0x80u8 } else { 0u8 }
+    let plen = payload.len()
+    if plen < 126usize {
+      (inout frame).push(mbit | to_u8(plen))
+    } else if plen <= 65535usize {
+      (inout frame).push(mbit | 126u8)
+      (inout frame).push(to_u8((plen >> 8usize) & 255usize))
+      (inout frame).push(to_u8(plen & 255usize))
+    } else {
+      (inout frame).push(mbit | 127u8)
+      let plen64 = to_u64(plen)
+      var bi: USize = 0usize
+      while bi < 8usize {
+        let sh = to_u64((7usize - bi) * 8usize)
+        (inout frame).push(to_u8((plen64 >> sh) & 255u64))
+        bi += 1usize
+      }
+    }
+    if self.is_client {
+      let mask = random_bytes(4usize)?
+      ws_bytes_append(inout frame, mask)
+      var i: USize = 0usize
+      while i < plen {
+        (inout frame).push(payload[i] ^ mask[i & 3usize])
+        i += 1usize
+      }
+    } else {
+      ws_bytes_append(inout frame, payload)
+    }
+    ws_raw_write_bytes(self.fd, self.is_tls, inout self.tls, frame)?
+  }
+
+  pub fn send_text(inout self, msg: String) io fails IoError -> Unit {
+    let bs = msg.as_bytes()
+    (inout self).send_frame(true, WS_OP_TEXT, bs)?
+  }
+  pub fn send_binary(inout self, ref data: Bytes) io fails IoError -> Unit {
+    (inout self).send_frame(true, WS_OP_BINARY, data)?
+  }
+  pub fn send_ping(inout self, ref data: Bytes) io fails IoError -> Unit {
+    (inout self).send_frame(true, WS_OP_PING, data)?
+  }
+  pub fn send_pong(inout self, ref data: Bytes) io fails IoError -> Unit {
+    (inout self).send_frame(true, WS_OP_PONG, data)?
+  }
+  pub fn send_close(inout self, code: U32, reason: String) io fails IoError -> Unit {
+    var pl: Bytes = Bytes.empty()
+    (inout pl).push(to_u8((code >> 8u32) & 255u32))
+    (inout pl).push(to_u8(code & 255u32))
+    let rbs = reason.as_bytes()
+    ws_bytes_append(inout pl, rbs)
+    (inout self).send_frame(true, WS_OP_CLOSE, pl)?
+    self.closed = true
+  }
+
+  pub fn recv_frame(inout self) io fails IoError -> Option[WsMessage] {
+    let hdr_opt = ws_conn_read_exact(inout self, 2usize, true)?
+    var hdr: Bytes = Bytes.empty()
+    match hdr_opt {
+      .none { return Option.none }
+      .some(h) { hdr = h }
+    }
+    let b0 = hdr[0]
+    let b1 = hdr[1]
+    if (b0 & 0x70u8) != 0u8 {
+      let _ = (inout self).send_close(1002u32, "non-zero RSV")
+      fail IoError(code: 71, message: "ws non-zero RSV bits")
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0fu8
+    if (opcode >= 3u8 && opcode <= 7u8) || opcode > 10u8 {
+      let _ = (inout self).send_close(1002u32, "reserved opcode")
+      fail IoError(code: 71, message: "ws reserved opcode")
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    if !self.is_client && !masked {
+      let _ = (inout self).send_close(1002u32, "client frame unmasked")
+      fail IoError(code: 71, message: "ws client frame must be masked (RFC 6455 §5.1)")
+    }
+    if self.is_client && masked {
+      let _ = (inout self).send_close(1002u32, "server frame masked")
+      fail IoError(code: 71, message: "ws server frame must not be masked (RFC 6455 §5.1)")
+    }
+    let len7 = to_usize(b1 & 0x7fu8)
+    var plen: USize = len7
+    if len7 == 126usize {
+      let ext2 = ws_conn_read_exact(inout self, 2usize, false)?.unwrap_or(Bytes.empty())
+      plen = (to_usize(ext2[0]) << 8usize) | to_usize(ext2[1])
+    } else if len7 == 127usize {
+      let ext8 = ws_conn_read_exact(inout self, 8usize, false)?.unwrap_or(Bytes.empty())
+      if (ext8[0] & 0x80u8) != 0u8 {
+        let _ = (inout self).send_close(1002u32, "invalid length")
+        fail IoError(code: 71, message: "ws invalid 64-bit length MSB")
+      }
+      var p64: U64 = 0u64
+      var bi: USize = 0usize
+      while bi < 8usize {
+        p64 = (p64 << 8u64) | to_u64(ext8[bi])
+        bi += 1usize
+      }
+      plen = to_usize(p64)
+    }
+    if (opcode & 8u8) != 0u8 && (!fin || plen > 125usize) {
+      let _ = (inout self).send_close(1002u32, "invalid control frame")
+      fail IoError(code: 71, message: "ws invalid control frame (RFC 6455 §5.5)")
+    }
+    if plen > self.max_frame_bytes {
+      let _ = (inout self).send_close(1009u32, "message too big")
+      fail IoError(code: 90, message: "ws frame exceeds max_frame_bytes")
+    }
+    var mask: Bytes = Bytes.empty()
+    if masked {
+      mask = ws_conn_read_exact(inout self, 4usize, false)?.unwrap_or(Bytes.empty())
+    }
+    var data = ws_conn_read_exact(inout self, plen, false)?.unwrap_or(Bytes.empty())
+    if masked {
+      var i: USize = 0usize
+      while i < data.len() {
+        data[i] = data[i] ^ mask[i & 3usize]
+        i += 1usize
+      }
+    }
+    if opcode == WS_OP_CLOSE {
+      if data.len() == 1usize {
+        let _ = (inout self).send_close(1002u32, "invalid close payload")
+        fail IoError(code: 71, message: "ws invalid 1-byte close payload")
+      }
+      if data.len() >= 2usize {
+        let ccode = (to_u32(data[0]) << 8u32) | to_u32(data[1])
+        if !ws_is_valid_close_code(ccode) {
+          let _ = (inout self).send_close(1002u32, "invalid close code")
+          fail IoError(code: 71, message: "ws invalid close status code")
+        }
+        let reason_bs = ws_bytes_slice(data, 2usize, data.len() - 2usize)
+        if !ws_is_valid_utf8(reason_bs) {
+          let _ = (inout self).send_close(1007u32, "invalid UTF-8")
+          fail IoError(code: 84, message: "ws invalid UTF-8 in close reason")
+        }
+      }
+    } else if opcode == WS_OP_TEXT && fin {
+      if !ws_is_valid_utf8(data) {
+        let _ = (inout self).send_close(1007u32, "invalid UTF-8")
+        fail IoError(code: 84, message: "ws invalid UTF-8 in text frame")
+      }
+    }
+    Option.some(WsMessage(opcode: opcode, fin: fin, data: data))
+  }
+
+  pub fn recv_message(inout self) io fails IoError -> Option[WsMessage] {
+    var acc_op: U8 = 0u8
+    var acc_data: Bytes = Bytes.empty()
+    var in_frag = false
+    loop {
+      let fopt = (inout self).recv_frame()?
+      var fr = WsMessage(opcode: 0u8, fin: true, data: Bytes.empty())
+      match fopt {
+        .none { return Option.none }
+        .some(v) { fr = v }
+      }
+      if fr.opcode == WS_OP_PING {
+        (inout self).send_pong(fr.data)?
+        continue
+      }
+      if fr.opcode == WS_OP_PONG {
+        continue
+      }
+      if fr.opcode == WS_OP_CLOSE {
+        if !self.closed {
+          let _ = (inout self).send_close(1000u32, "")
+        }
+        return Option.some(fr)
+      }
+      if !in_frag {
+        if fr.opcode == WS_OP_CONT {
+          let _ = (inout self).send_close(1002u32, "unexpected continuation")
+          fail IoError(code: 71, message: "ws unexpected continuation frame")
+        }
+        if fr.fin {
+          return Option.some(fr)
+        }
+        in_frag = true
+        acc_op = fr.opcode
+        acc_data = fr.data
+      } else {
+        if fr.opcode != WS_OP_CONT {
+          let _ = (inout self).send_close(1002u32, "expected continuation")
+          fail IoError(code: 71, message: "ws expected continuation frame")
+        }
+        if fr.data.len() > self.max_frame_bytes - acc_data.len() {
+          let _ = (inout self).send_close(1009u32, "message too big")
+          fail IoError(code: 90, message: "ws fragmented message exceeds max_frame_bytes")
+        }
+        ws_bytes_append(inout acc_data, fr.data)
+        if fr.fin {
+          if acc_op == WS_OP_TEXT && !ws_is_valid_utf8(acc_data) {
+            let _ = (inout self).send_close(1007u32, "invalid UTF-8")
+            fail IoError(code: 84, message: "ws invalid UTF-8 in fragmented text")
+          }
+          return Option.some(WsMessage(opcode: acc_op, fin: true, data: acc_data))
+        }
+      }
+    }
+  }
+
+  pub fn close(inout self) io -> Unit {
+    if !self.closed {
+      let _ = (inout self).send_close(1000u32, "")
+    }
+    if self.is_tls {
+      (inout self.tls).close()
+    } else if self.fd >= 0i32 {
+      let _ = unsafe { syscall(3, self.fd) }
+      self.fd = -1i32
+    }
+  }
+}
+"###)
+}
+
+pub fn stdlib_ws_src(inout a: Arena) unsafe -> Str {
+  var b = bbuf_new(inout a, 24576usize)
+  append_ws_sha1(inout a, inout b)
+  append_ws_conn(inout a, inout b)
+  append_ws_methods(inout a, inout b)
+  bbuf_as_cstr(inout a, inout b)
+}

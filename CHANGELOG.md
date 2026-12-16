@@ -1,0 +1,181 @@
+# Changelog
+
+## Alpha 1.0 · 1.0.0 (2026-12-16)
+
+This is the starting point for versioned Sweat releases. Pin `v1.0.0`
+when sharing builds or reporting problems. Syntax, APIs, package formats
+and generated code may change during the alpha.
+
+### Platforms and tools
+
+- Added native SDKs for macOS ARM64 and Windows x64 and full SDK bundles for
+  both Linux architectures. [Choose a download](https://sweat.sh/downloads/).
+- Included 42 tools in the standalone MCP server on Linux. Agents
+  can discover installed commands, build for multiple targets in one call,
+  run tests with explicit permission, package OCI images and inspect media.
+  The desktop SDKs expose eight standalone tools and ten built-in queries.
+- Added [differential testing](docs/DIFFERENTIAL.md) for Linux x86-64,
+  Linux ARM64 and WebAssembly.
+- Added opt-in JPEG orientation handling and a [vector search library](packages/vector-search/).
+
+### Compiler and libraries
+
+- Improved x86-64 code generation for [bounded recursive scans and
+  interleaved integer updates](docs/PERFORMANCE.md#what-changed-on-x86-64).
+- Added an AVX2 path for [three-component F64 updates](docs/FIXED_F64.md)
+  and groups of four independent divisions.
+- Reduced frontend work and memory use for small projects.
+- Fixed SHA-256 on x86-64 CPUs with SHA extensions when the stack holds
+  the round constants at an address without 16-byte alignment.
+- Improved fixed-array access, checked loops, recursive procedures and
+  [floating-point vectorization](docs/LOOP_SIMD.md) on x86-64.
+  [Fixed-size F64 loops](docs/FIXED_F64.md) can use pairs of packed doubles.
+- Added an AVX2 path for `dot_f32` and adaptive inverted lists for
+  [large cosine indexes](packages/vector-search/). Measure recall on your
+  own data before choosing a search width.
+- Accelerated gzip decoding and validation of already compact JSON arrays
+  in `sjq -c .`. Inputs that need reformatting use the full parser.
+- Added [approximate cosine search](packages/vector-search/) with an in-memory
+  HNSW graph, reusable query buffers and a recall benchmark against exact results.
+- Added bounds-checked `std.math.dot_f32` with SIMD on x86-64 and a portable fallback.
+- Fixed incorrect ARM64 results when a loop updates an F32 accumulator in a register
+  using compound assignment. Rebuild affected programs with this compiler.
+- Added [optional proofs](docs/CHECKED_MATH.md) for checked arithmetic and
+  selected constant divisors in the x86-64 backend.
+
+### Language, runtime and distribution
+
+- The self-hosted compiler builds offline on Linux x86-64 from a pinned Sweat seed.
+- The public release includes the compiler source, tests, developer tools,
+  editor integrations and applications under the MIT license. Unicode data
+  in the standard library carries the accompanying Unicode license.
+- Build `spack` from source for Dockerfile-to-OCI image builds on Linux.
+  `smotion` renders Motion compositions using Vulkan and FFmpeg.
+- Emit ARM64 Mach-O objects for iOS devices and Apple silicon simulators
+  on Linux. Linking and signing require the matching Apple SDK and Xcode.
+- `sweat test --simulate` runs deterministic model tests, shrinks failures and
+  replays exact-action tokens shared with Tear 0.3.1.
+- Linux x86-64 adds `sweat security`, opt-in `--hardened` stack checks and
+  `--valgrind` builds with allocation and synchronization annotations.
+- Fixed arrays support direct iteration. `std.collections` and `std.strings`
+  add queues, heaps, sorted lookups and text cursors.
+- Bounded reads reject oversize input with error 27. A zero limit accepts
+  only empty payloads. File and process APIs reject embedded NULs.
+- Copied thread handles share one join result. Task pools support timed
+  idle waits and checked shutdown. A worker waiting on its own pool now
+  gets an explicit error instead of blocking indefinitely.
+- Linux one-shot watches reject stale registrations and release replaced
+  callbacks. Shutdown can interrupt a dispatch waiting for queue capacity.
+- Service supervisors support a shared payload budget and job deadlines.
+- HTTP servers poll for shutdown between reads and limit each accept batch.
+  When the work queues fill, the server closes the excess connection.
+- Linux x86-64 and experimental ARM64 archives include 26 offline packages
+  and a reversible per-user installer. `make check-release` rehearses both
+  installations and tests detached signatures using temporary keys.
+- The source checkout builds 41 Linux command-line tools with `make cli-tools`.
+  The new pipeline utilities cover text, files, processes, archives, HTTP
+  downloads, hashes, YAML and CSV. See the [command index](apps/ROADMAP.md).
+- Optimized x86-64 builds can use overflow flags for checked integer results
+  with literal fallbacks and share a division across quotient and remainder.
+- Added developer subcommands `sweat clean`, `sweat watch`, `sweat lint` (with
+  `L2213`–`L2217` and `@allow`/`@warn` attributes), `sweat expand`, `sweat asm`,
+  `sweat bloat`, `sweat doctor`, `sweat completions` (`bash`/`zsh`/`fish`),
+  `sweat safety-audit`, `sweat api-check`, and package lifecycle commands
+  `remove`, `update`, `fetch`/`install`, `tree`, `outdated`, and `vendor`.
+- Added ANSI diagnostic colors (`--color`, `NO_COLOR`), SARIF 2.1.0 output
+  (`--sarif`), expanded `sweat explain` to 75 diagnostic codes, and hardened
+  `sweat fix` and workspace `-p`/`--package` filtering.
+- Upgraded `sweat lsp` (stdlib/AST caching, UTF-16 positions, incremental sync,
+  `workspace/symbol`, `typeDefinition`, `implementation`, `foldingRange`,
+  `documentHighlight`, `callHierarchy`, `prepareRename`, rich hover docs,
+  O(N) semantic tokens), unified MCP (`sweat-mcp` 17 tools + `sweat mcp`),
+  `sweat fmt` (`--diff`, `--stdin`, intra-line formatting), `sweat doc` (HTML
+  search index + `sweat test --doc` doctests), `sweat bench` (multi-sample stats
+  and `--baseline` diffs), and `sweat repl` (raw-mode editing, history, `:doc`,
+  `:time`, `:vars`).
+- Upgraded `sweat test` with `-j N` parallel execution, `--timeout-ms`,
+  `--format junit|tap`, `@ignore`/`@should_panic`, HTML/JSON coverage and
+  `--coverage-min`, coverage-guided fuzzing, LSan leak detection & AArch64
+  sanitizer/race/profiling/DWARF parity, `sweat profile --diff`/`--merge` + PGO
+  inlining, and on-demand crash backtraces.
+- Upgraded `sweat bindgen` (`-I`, `-D`, `#ifdef`/`#if`, `#pragma pack`, bitfields,
+  multi-dim arrays, union accessors, `--target`), `sweat wl-scan` (`allow-null`,
+  `///` docs, `--server`/`--both`), `sweat cas`/`wt`/`merge` (atomic flock save,
+  `cas log`, `--write-conflicts`), `sweat-install` (`update`/`use`/`list`/`status`),
+  `sweat-audit` (`--anchor-symbols`, `std.vulkan`), `sapi` (`--features`,
+  expanded `inspect` coverage), and `sprof` (multi-command compare, Mann-Whitney U,
+  95% CI, `--prepare`/`--cleanup`/`--discard-output`).
+- Upgraded `editors/vscode/` (live config sync, `trace.server`, TextMate grammar,
+  `sweat.json` schema, snippets, tasks/problemMatchers), expanded GDB pretty-printers
+  (`Bytes`, `Result`, `Set`, `Deque`, `BinaryHeap`, `Tuple`, tagged enums with
+  fixed DWARF payload offsets), added LLDB providers (`editors/lldb/sweat_lldb.py`),
+  and added a Tree-sitter grammar (`editors/tree-sitter-sweat/`).
+- Accelerated native CLI tools and stdlib codecs: AVX2/SSE2 `scmp` (3.34× faster,
+  beating GNU `cmp`), CPUID-guarded x86-64 SHA-NI `std.pqc`/`ssha256sum` (21.3×
+  faster, beating GNU `sha256sum`), prefix-cached flat-arena external `ssort`
+  (3.98× faster under `-S1M`), cached-table `std.compress`/`sgzip` (2.20× faster
+  encode) and `szstd` (2.84× faster encode, 1.83× smaller output, 1,080 MB/s decode),
+  and buffered `star` (2.03× faster).
+- Upgraded native CLI capabilities: `scurl`/`sget` (zero-libc TLS 1.3 HTTPS, IPv6
+  dual-stack `-4`/`-6`, `--cacert`/`-k`, `-H`/`-X`/`-d`), `syq` (multi-doc YAML,
+  `-s`, anchors/aliases/`<<:` merge keys, multiline flow, recursive-descent query
+  AST), `sgrep` (`--json` NDJSON matching `rg --json` and `-r`/`--replace`), `sfd`
+  (`[a-z]`/`[!a-z]` globs, ancestor/global/`.git/info/exclude` gitignores,
+  `LS_COLORS`), `sdu` (`(dev, ino)` hardlink dedup reporting), `sjq` (F64 math,
+  `%`, unary `-`, `std.math`, `and`/`or`/`not`/`elif`, `"\(...)"`, `sub`/`gsub`
+  capture filters), and `sawk` (`>`/`>>`/`close`, full POSIX `printf`/`sprintf`).
+- Expanded non-Linux backend parity (`macos-aarch64`, `windows-x64`, `uefi-x64`
+  in `macho_pe.swt`) across const eval, tuples, `Option`/`Result`, `fails`/`?`/`else`,
+  string interpolation, closures/captures, float/memory/atomic/`Buf` intrinsics,
+  value-returning loops, operator overloads, and `E1401` on unknown `extern "C"`,
+  verified by 126 parity tests and live EDK2 OVMF UEFI QEMU boot.
+- Implemented general Wasm32 algebraic effect continuations in `codegen_wasm.swt`
+  (recursive calls, multi-perform stages, generic specializations, arbitrary pure
+  and effectful closures, concrete methods, `dyn Trait` dispatch, nested handlers,
+  and dynamic shadow-stack `ref`/`inout`/`dyn` borrow rebasing with leak-free
+  cleanup, verified by 184 backend tests).
+- Shrunk the self-hosted compiler binary from 49 MiB to ~18 MiB (3.3× smaller
+  `.text`) by encoding embedded stdlib sources as compact `.rodata` raw string
+  blobs, eliminated O(N²) hot paths in `types.swt`/`lang_ext.swt`/`sema.swt`
+  (4.29× faster compiler check, 3.28× faster compiler build, ~12–13 s 3-stage
+  bootstrap), and fixed `sweat bloat --by-module` symbol demangling and sorting.
+- Added CPUID/HWCAP-guarded hardware SIMD & crypto acceleration: x86-64 AVX2
+  8-way BLAKE3 (1.99 GiB/s, 7.36×) + multi-threaded `sb3sum -j N`, 4-lane
+  PCLMULQDQ IEEE CRC-32 (12.26 GiB/s, 7.46×) + SSE4.2 CRC-32C (11.78 GiB/s),
+  pipelined 4-block AES-NI (AES-128/256) + Karatsuba PCLMULQDQ GHASH + 8-block
+  AVX2 ChaCha20 (2.47 GiB/s), and AArch64 NEON + ARMv8 crypto (`AESE`/`AESMC`/
+  `PMULL`/`SHA256H`/`CRC32X`/`CRC32CX`).
+- Accelerated and expanded CLI utilities: `sdiff` (SIMD prefix/suffix trim,
+  linear-space Myers O(ND), `-u`/`-U N`/`--unified`, beating GNU `diff`),
+  `ssort` (parallel chunk sort/merge `--parallel=N`/`-j N`, `-n`/`-f`/`-t`/`-k`/
+  `-o`, beating GNU `sort`), bounded-window streaming `sgzip`/`szstd` + `star`
+  `-z`/`--gzip`/`--zstd`, `scurl`/`sget` (`--compressed`, HTTP/1.1 keep-alive
+  reuse, `-I`/`-i`/`-fsSL`, RFC 9113/7541 HTTP/2 `--http2`/`--http2-prior-knowledge`),
+  `std.regex` Unicode `(?i)`/`(?:...)` + lazy DFA, `sawk` shell pipe redirection
+  (`|` / `getline` / `--safe`, scientific notation), and `sjq` filter parameters,
+  `try`/`catch`/`?`/`error`, `while`/`until`/`limit`, `paths`/`getpath`/`setpath`/
+  `delpaths`, `$ENV`/`env`, and `@sh`.
+- Expanded optimizer and multi-target parity: x86-64 non-escaping closure
+  inlining/devirtualization + local CSE + `[RBP+disp]` store-to-load peephole,
+  AArch64 call-site inlining + `List`/`while` hoisting + magic-constant signed
+  div/rem + checked-math flag folding, full non-Linux runtime parity (`Box`/`Weak`
+  atomic RC, `List` HOFs, atomics, OS threads + `SyncMutex` on `macos-aarch64`,
+  `windows-x64`, `uefi-x64`), and Wasm32 lifted continuation limits + SIMD128
+  (`v128` memory intrinsics and loop vectorization).
+- Deepened flagship zero-libc stdlib modules: `std.sqlite` (full JSON1 including
+  `->`/`->>`, `json_each`/`json_tree` lateral joins, `json_group_array`/
+  `json_group_object`, row-value comparisons & `IN`, `CREATE TABLE AS SELECT`,
+  `ALTER TABLE RENAME COLUMN`, `UPDATE ... FROM` & `SET (a,b)=(SELECT ...)`,
+  `GENERATED ALWAYS AS (...) STORED|VIRTUAL`, `ATTACH`/`DETACH`/`TEMP` +
+  `PRAGMA database_list`, `group_concat(... ORDER BY ...)`, real SQLite 3 WAL
+  mode + `PRAGMA wal_checkpoint` + torn-WAL crash recovery + bidirectional
+  stock `sqlite3` interop + `PRAGMA cache_size` clock eviction), `std.quic`
+  (IPv6 dual-stack transport, RFC 8446/9001 0-RTT session tickets/resumption
+  with anti-replay & 1-RTT fallback, uni-streams/`RESET_STREAM`/`STOP_SENDING`,
+  and RFC 9114/9204 HTTP/3 + QPACK), and `std.vulkan` (Wayland/X11/XCB WSI
+  surfaces, separate graphics+present queues, `Sampler`/combined-image-sampler
+  descriptors, and depth attachments).
+- Upgraded incremental compilation (`sweat-baseline-v5`) with per-item body
+  digests, interface-hash caching, demand-checked stdlib, workspace dependent-crate
+  skipping (4.15× faster on body-only library edits), and fixed `L2204`
+  (`missing_docs`) doc-comment span detection.

@@ -1,0 +1,181 @@
+module sweatc.cache_io
+
+use std.rt (
+  syscall, envp, load_u8, load_u32, load_u64, store_u64,
+  ptr_from_int, int_from_ptr, to_u64, to_usize
+)
+use sweatc.host (SYS_OPENAT, SYS_GETDENTS64, STAT_MODE_OFFSET, O_DIRECTORY, O_NOFOLLOW)
+use sweatc.sys (
+  AT_FDCWD, O_RDONLY, O_CLOEXEC, S_IFMT, S_IFREG, S_IFDIR, EINTR,
+  ptr_add, is_null, file_size, close_fd, read_exact, write_file_bytes,
+  stat_path, unlink_at, load_u16_le
+)
+use sweatc.mem (
+  Arena, Str, arena_alloc, arena_strdup, arena_join_path, memcpy_raw,
+  str_empty, str_lit, str_eq_lit, str_from_cstr, ensure_parent_dir,
+  stage_output, discard_output, publish_output
+)
+
+const CIO_STAT_SIZE_OFF: USize = 48usize
+const CIO_STAT_MTIME_OFF: USize = 88usize
+
+// Cache entries are optional, length-delimited binary data. Inspect the same
+// open descriptor we read, and never wait for a writer on a stale FIFO.
+pub fn cache_read(inout a: Arena, path: Str, limit: USize, st: RawPtr) unsafe io -> Str {
+  let nonblock = 2048
+  let fd = syscall(SYS_OPENAT, AT_FDCWD, path.ptr, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | nonblock, 0)
+  if fd < 0 { return str_empty() }
+  let size = file_size(fd, st)
+  if size <= 0 || to_usize(size) > limit || (load_u32(st, STAT_MODE_OFFSET) & S_IFMT) != S_IFREG {
+    close_fd(fd)
+    return str_empty()
+  }
+  let data = arena_alloc(inout a, to_usize(size))
+  let ok = read_exact(fd, data, to_usize(size))
+  close_fd(fd)
+  if !ok { return str_empty() }
+  Str(ptr: data, len: to_usize(size))
+}
+
+// A competing reader must see either the old complete entry or the new one.
+// Replacing a regular file also leaves any other hard links to its inode alone.
+pub fn cache_write(inout a: Arena, path: Str, data: Str, st: RawPtr, scratch: RawPtr) unsafe io -> Bool {
+  ensure_parent_dir(path, scratch)
+  let stage = stage_output(inout a, path)
+  if stage.dir.len == 0usize { return false }
+  if !write_file_bytes(stage.file.ptr, data.ptr, data.len, false) {
+    discard_output(stage)
+    return false
+  }
+  publish_output(stage, path, st)
+}
+
+fn cio_getenv_u64(key: String, def_val: U64) unsafe -> U64 {
+  let ks = str_lit(key)
+  var i: USize = 0usize
+  loop {
+    let ep = envp(i)
+    if is_null(ep) { return def_val }
+    let es = str_from_cstr(ep)
+    if es.len > ks.len && load_u8(es.ptr, ks.len) == 61u8 {
+      var ok = true
+      var j: USize = 0usize
+      while j < ks.len {
+        if load_u8(es.ptr, j) != load_u8(ks.ptr, j) { ok = false; break }
+        j += 1usize
+      }
+      if ok {
+        var v: U64 = 0u64
+        var k = ks.len + 1usize
+        if k == es.len { return def_val }
+        while k < es.len {
+          let c = load_u8(es.ptr, k)
+          if c < 48u8 || c > 57u8 { return def_val }
+          v = v * 10u64 + to_u64(c - 48u8)
+          k += 1usize
+        }
+        return v
+      }
+    }
+    i += 1usize
+  }
+}
+
+struct CioEntryVec {
+  ptr: RawPtr
+  len: USize
+  cap: USize
+}
+
+fn cio_push(inout a: Arena, inout v: CioEntryVec, path: Str, sz: U64, mtime: U64) unsafe -> Unit {
+  if v.len >= v.cap {
+    let ncap = v.cap * 2usize
+    let np = arena_alloc(inout a, ncap * 32usize)
+    memcpy_raw(np, v.ptr, v.len * 32usize)
+    v.ptr = np
+    v.cap = ncap
+  }
+  let off = v.len * 32usize
+  store_u64(v.ptr, off + 0usize, to_u64(int_from_ptr(path.ptr)))
+  store_u64(v.ptr, off + 8usize, to_u64(path.len))
+  store_u64(v.ptr, off + 16usize, sz)
+  store_u64(v.ptr, off + 24usize, mtime)
+  v.len += 1usize
+}
+
+fn cio_walk(inout a: Arena, dir: Str, st_buf: RawPtr, inout out: CioEntryVec, inout total: U64, depth: USize) unsafe io -> Unit {
+  if depth > 8usize { return }
+  let fd = syscall(SYS_OPENAT, AT_FDCWD, dir.ptr, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, 0)
+  if fd < 0 { return }
+  let dbuf = arena_alloc(inout a, 8192usize)
+  loop {
+    let nr = syscall(SYS_GETDENTS64, fd, dbuf, 8192usize)
+    if nr == -EINTR { continue }
+    if nr <= 0 { break }
+    var pos: USize = 0usize
+    let lim = to_usize(nr)
+    while pos < lim {
+      let rl = to_usize(load_u16_le(dbuf, pos + 16usize))
+      if rl == 0usize { break }
+      let nm = str_from_cstr(ptr_add(dbuf, pos + 19usize))
+      if !str_eq_lit(nm, ".") && !str_eq_lit(nm, "..") && nm.len > 0usize {
+        let child = arena_join_path(inout a, dir, arena_strdup(inout a, nm))
+        if stat_path(child.ptr, st_buf, 256) == 0 {
+          let m = load_u32(st_buf, STAT_MODE_OFFSET) & S_IFMT
+          if m == S_IFDIR {
+            cio_walk(inout a, child, st_buf, inout out, inout total, depth + 1usize)
+          } else if m == S_IFREG {
+            let sz = load_u64(st_buf, CIO_STAT_SIZE_OFF)
+            let mt = load_u64(st_buf, CIO_STAT_MTIME_OFF)
+            total += sz
+            cio_push(inout a, inout out, child, sz, mt)
+          }
+        }
+      }
+      pos += rl
+    }
+  }
+  close_fd(fd)
+}
+
+/* Evict oldest cache entries (by mtime) when total size exceeds SWEAT_CACHE_MAX_MB (default 512 MiB). */
+pub fn cache_evict_if_needed(inout a: Arena, cache_dir: Str, default_max_mb: U64, st_buf: RawPtr) unsafe io -> USize {
+  if cache_dir.len == 0usize { return 0usize }
+  let max_mb = cio_getenv_u64("SWEAT_CACHE_MAX_MB", default_max_mb)
+  if max_mb == 0u64 { return 0usize }
+  let limit_bytes = max_mb * 1048576u64
+  var files = CioEntryVec(ptr: arena_alloc(inout a, 64usize * 32usize), len: 0usize, cap: 64usize)
+  var total: U64 = 0u64
+  cio_walk(inout a, cache_dir, st_buf, inout files, inout total, 0usize)
+  if total <= limit_bytes { return 0usize }
+  var i: USize = 1usize
+  while i < files.len {
+    let cp = load_u64(files.ptr, i * 32usize + 0usize)
+    let cl = load_u64(files.ptr, i * 32usize + 8usize)
+    let cs = load_u64(files.ptr, i * 32usize + 16usize)
+    let cm = load_u64(files.ptr, i * 32usize + 24usize)
+    var j = i
+    while j > 0usize && load_u64(files.ptr, (j - 1usize) * 32usize + 24usize) > cm {
+      memcpy_raw(ptr_add(files.ptr, j * 32usize), ptr_add(files.ptr, (j - 1usize) * 32usize), 32usize)
+      j -= 1usize
+    }
+    store_u64(files.ptr, j * 32usize + 0usize, cp)
+    store_u64(files.ptr, j * 32usize + 8usize, cl)
+    store_u64(files.ptr, j * 32usize + 16usize, cs)
+    store_u64(files.ptr, j * 32usize + 24usize, cm)
+    i += 1usize
+  }
+  let target_bytes = (limit_bytes * 3u64) / 4u64
+  var evicted: USize = 0usize
+  var k: USize = 0usize
+  while k < files.len && total > target_bytes {
+    let p = ptr_from_int(to_usize(load_u64(files.ptr, k * 32usize + 0usize)))
+    let sz = load_u64(files.ptr, k * 32usize + 16usize)
+    if unlink_at(p, 0) == 0 {
+      if total >= sz { total -= sz } else { total = 0u64 }
+      evicted += 1usize
+    }
+    k += 1usize
+  }
+  evicted
+}

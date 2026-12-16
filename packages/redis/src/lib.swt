@@ -1,0 +1,735 @@
+module redis
+
+use std.core (ptr_off)
+use std.net (set_tcp_nodelay)
+use std.pqc (secure_zero_raw)
+use std.time (monotonic_ns)
+use std.rt (
+  addr_of, syscall, heap_alloc, heap_free, copy_bytes, load_u8, store_u8,
+  str_ptr, str_from_parts, ptr_from_int, to_i32, to_u32, to_u64, to_usize, to_u8, to_int
+)
+
+// Linux native syscall numbers. Both targets use the same sockaddr, pollfd
+// and timespec layouts. Never send credentials to an external TCP address.
+@cfg(all(target_os = "linux", target_arch = "x86_64"))
+const SOCKET: Int = 41
+@cfg(all(target_os = "linux", target_arch = "aarch64"))
+const SOCKET: Int = 198
+@cfg(target_arch = "x86_64")
+const CONNECT: Int = 42
+@cfg(target_arch = "aarch64")
+const CONNECT: Int = 203
+@cfg(target_arch = "x86_64")
+const GETSOCKOPT: Int = 55
+@cfg(target_arch = "aarch64")
+const GETSOCKOPT: Int = 209
+@cfg(target_arch = "x86_64")
+const PPOLL: Int = 271
+@cfg(target_arch = "aarch64")
+const PPOLL: Int = 73
+@cfg(target_arch = "x86_64")
+const SENDTO: Int = 44
+@cfg(target_arch = "aarch64")
+const SENDTO: Int = 206
+@cfg(target_arch = "x86_64")
+const READ: Int = 0
+@cfg(target_arch = "aarch64")
+const READ: Int = 63
+@cfg(target_arch = "x86_64")
+const CLOSE: Int = 3
+@cfg(target_arch = "aarch64")
+const CLOSE: Int = 57
+
+const INITIAL: USize = 16384usize
+const LIMIT: USize = 8388608usize
+const MAX_ITEMS: USize = 65536usize
+const MAX_COMMANDS: USize = 4096usize
+const MAX_LINE: USize = 4096usize
+
+@derive(Eq)
+pub enum RedisError {
+  invalid
+  limit
+  protocol
+  timeout
+  closed
+  socket(Int)
+  peer
+  authentication
+  command(USize)
+  queue(USize)
+  transaction
+}
+
+pub enum Reply {
+  simple(String)
+  error(String)
+  integer(Int)
+  bulk(String)
+  null_bulk
+  array(List[Reply])
+  null_array
+}
+
+pub struct Command {
+  args: List[String]
+}
+
+impl Command {
+  pub fn new(name: String) -> Command {
+    var args: List[String] = List.empty()
+    args.push(name)
+    Command(args: args)
+  }
+
+  pub fn arg(self, value: String) -> Command {
+    var cmd = self
+    cmd.args.push(value)
+    cmd
+  }
+
+  pub fn push(inout self, value: String) -> Unit {
+    self.args.push(value)
+  }
+}
+
+fn named(ref name: String, ref lower: String) -> Bool {
+  if name.len() != lower.len() { return false }
+  // All reserved names contain only ASCII letters.
+  for i in 0usize..name.len() {
+    if (name.byte_at(i) | 32u8) != lower.byte_at(i) { return false }
+  }
+  true
+}
+
+// RESP2 request/response commands have one reply each. Keep protocol
+// switches, replication and push modes out of shared pipelines.
+fn validate(ref name: String) fails RedisError -> Unit {
+  if name.len() == 0usize || name.len() > 128usize { fail RedisError.invalid }
+  for i in 0usize..name.len() {
+    let b = name.byte_at(i)
+    if b < 33u8 || b > 126u8 { fail RedisError.invalid }
+  }
+  let blocked = match name.len() {
+    4usize { named(name, "quit") || named(name, "sync") }
+    5usize { named(name, "hello") || named(name, "psync") }
+    6usize { named(name, "client") }
+    7usize { named(name, "monitor") }
+    8usize { named(name, "replconf") || named(name, "shutdown") }
+    9usize { named(name, "subscribe") }
+    10usize { named(name, "psubscribe") || named(name, "ssubscribe") }
+    11usize { named(name, "unsubscribe") }
+    12usize { named(name, "punsubscribe") || named(name, "sunsubscribe") }
+    _ { false }
+  }
+  if blocked { fail RedisError.invalid }
+}
+
+fn remaining(deadline: U64) io fails RedisError -> U64 {
+  let now = monotonic_ns()
+  if now >= deadline { fail RedisError.timeout }
+  deadline - now
+}
+
+fn wait_ready(fd: Int, events: U32, deadline: U64) io fails RedisError -> U32 {
+  // The kernel may mutate both arguments. Recompute time after EINTR.
+  loop {
+    let ns = remaining(deadline)?
+    var pollfd: [U32; 2] = [to_u32(fd), events]
+    var timeout: [U64; 2] = [ns / 1000000000u64, ns % 1000000000u64]
+    let rc = unsafe { syscall(PPOLL, addr_of(pollfd[0usize]), 1, addr_of(timeout[0usize]), 0, 8) }
+    if rc == -4 { continue }
+    if rc == 0 { fail RedisError.timeout }
+    if rc < 0 { fail RedisError.socket(0 - rc) }
+    return pollfd[1usize] >> 16u32
+  }
+}
+
+fn finish_connect(fd: Int, deadline: U64) io fails RedisError -> Unit {
+  let _ = wait_ready(fd, 4u32, deadline)?
+  var error = 0i32
+  var size = 4u32
+  let rc = unsafe { syscall(GETSOCKOPT, fd, 1, 4, addr_of(error), addr_of(size)) }
+  if rc < 0 { fail RedisError.socket(0 - rc) }
+  if error != 0i32 { fail RedisError.socket(to_int(error)) }
+}
+
+// One owner, one outstanding batch. buf[0..len] holds either the entire
+// request or the initialized reply prefix. No references escape the client.
+pub resource struct Client {
+  fd: Int
+  timeout_ns: U64
+  deadline: U64
+  buf: RawPtr
+  cap: USize
+  len: USize
+  pos: USize
+  items: USize
+}
+
+impl Drop for Client {
+  fn drop(inout self) io -> Unit {
+    self.close()
+  }
+}
+
+impl Client {
+  pub fn local(port: U32, timeout_ms: U64) io fails RedisError -> Client {
+    if port == 0u32 || port > 65535u32 { fail RedisError.invalid }
+    var addr: [U8; 16] = [0u8; 16]
+    addr[0usize] = 2u8
+    addr[2usize] = to_u8(port >> 8u32)
+    addr[3usize] = to_u8(port & 255u32)
+    addr[4usize] = 127u8
+    addr[7usize] = 1u8
+    let p = unsafe { addr_of(addr[0usize]) }
+    unsafe { Client.open(2, p, 16usize, timeout_ms)? }
+  }
+
+  pub fn unix(path: String, timeout_ms: U64) io fails RedisError -> Client {
+    if !path.starts_with("/") || path.len() > 107usize || path.contains("\0") {
+      fail RedisError.invalid
+    }
+    var addr: [U8; 110] = [0u8; 110]
+    addr[0usize] = 1u8
+    for i in 0usize..path.len() { addr[2usize + i] = path.byte_at(i) }
+    let p = unsafe { addr_of(addr[0usize]) }
+    unsafe { Client.open(1, p, path.len() + 3usize, timeout_ms)? }
+  }
+
+  pub(pkg) fn validate_auth(ref user: String, ref password: Bytes) fails RedisError -> Unit {
+    if user.is_empty() || user.len() > 256usize || password.len() == 0usize || password.len() > 4096usize {
+      fail RedisError.invalid
+    }
+  }
+
+  pub fn unix_auth(path: String, uid: U32, user: String, ref password: Bytes, timeout_ms: U64) io fails RedisError -> Client {
+    Client.validate_auth(user, password)?
+    var db = Client.unix(path, timeout_ms)?
+    db.authenticate(uid, user, password)?
+    db
+  }
+
+  fn open(family: Int, addr: RawPtr, size: USize, timeout_ms: U64) unsafe io fails RedisError -> Client {
+    if timeout_ms == 0u64 || timeout_ms > 3600000u64 { fail RedisError.invalid }
+    let timeout = timeout_ms * 1000000u64
+    let deadline = monotonic_ns() + timeout
+    // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    let fd = unsafe { syscall(SOCKET, family, 1 | 2048 | 524288, 0) }
+    if fd < 0 { fail RedisError.socket(0 - fd) }
+    let rc = unsafe { syscall(CONNECT, fd, addr, size) }
+    if rc == -115 {
+      match finish_connect(fd, deadline) {
+        .ok(_) {}
+        .err(e) {
+          let _ = unsafe { syscall(CLOSE, fd) }
+          fail e
+        }
+      }
+    } else if rc < 0 {
+      let _ = unsafe { syscall(CLOSE, fd) }
+      fail RedisError.socket(0 - rc)
+    }
+    if family == 2 { set_tcp_nodelay(to_i32(fd), true) }
+    Client.resume(fd, timeout)
+  }
+
+  pub(pkg) fn resume(fd: Int, timeout_ns: U64) -> Client {
+    let buf = unsafe { heap_alloc(INITIAL) }
+    Client(fd: fd, timeout_ns: timeout_ns, deadline: 0u64, buf: buf,
+      cap: INITIAL, len: 0usize, pos: 0usize, items: 0usize)
+  }
+
+  pub(pkg) fn close_fd(fd: Int) io -> Unit {
+    let _ = unsafe { syscall(CLOSE, fd) }
+  }
+
+  pub(pkg) fn detach(inout self) -> Int {
+    let fd = self.fd
+    if self.cap > 0usize {
+      self.fd = -1
+      self.clear()
+      unsafe { heap_free(self.buf) }
+      unsafe { self.buf = ptr_from_int(0usize) }
+      self.cap = 0usize
+    }
+    fd
+  }
+
+  pub fn close(inout self) io -> Unit {
+    let fd = self.detach()
+    if fd >= 0 { Client.close_fd(fd) }
+  }
+
+  pub fn is_open(ref self) -> Bool { self.fd >= 0 }
+
+  // Release excess capacity after an unusually large batch.
+  pub fn trim(inout self) -> Unit {
+    if self.cap <= INITIAL { return }
+    unsafe {
+      heap_free(self.buf)
+      self.buf = heap_alloc(INITIAL)
+    }
+    self.cap = INITIAL
+  }
+
+  fn clear(inout self) -> Unit {
+    unsafe { secure_zero_raw(self.buf, self.len) }
+    self.len = 0usize
+    self.pos = 0usize
+    self.items = 0usize
+  }
+
+  fn reserve(inout self, extra: USize) fails RedisError -> Unit {
+    if extra > LIMIT - self.len { fail RedisError.limit }
+    let needed = self.len + extra
+    if needed <= self.cap { return }
+    var cap = self.cap
+    while cap < needed { cap *= 2usize }
+    unsafe {
+      let next = heap_alloc(cap)
+      copy_bytes(next, self.buf, self.len)
+      secure_zero_raw(self.buf, self.len)
+      heap_free(self.buf)
+      self.buf = next
+    }
+    self.cap = cap
+  }
+
+  // Format both array and bulk lengths directly in the reusable buffer.
+  fn header(inout self, prefix: U8, value: USize) fails RedisError -> Unit {
+    if value > LIMIT { fail RedisError.limit }
+    var digits = 1usize
+    var n = value
+    while n >= 10usize {
+      digits += 1usize
+      n /= 10usize
+    }
+    self.reserve(digits + 3usize)?
+    let end = self.len + digits + 1usize
+    n = value
+    unsafe {
+      store_u8(self.buf, self.len, prefix)
+      for i in 1usize..(digits + 1usize) {
+        store_u8(self.buf, end - i, 48u8 + to_u8(n % 10usize))
+        n /= 10usize
+      }
+      store_u8(self.buf, end, 13u8)
+      store_u8(self.buf, end + 1usize, 10u8)
+    }
+    self.len = end + 2usize
+  }
+
+  fn bulk(inout self, data: RawPtr, n: USize) unsafe fails RedisError -> Unit {
+    self.header(36u8, n)?
+    self.reserve(n + 2usize)?
+    let end = self.len + n
+    unsafe {
+      copy_bytes(ptr_off(self.buf, self.len), data, n)
+      store_u8(self.buf, end, 13u8)
+      store_u8(self.buf, end + 1usize, 10u8)
+    }
+    self.len = end + 2usize
+  }
+
+  fn encode(inout self, ref commands: List[Command]) fails RedisError -> Unit {
+    var args = 0usize
+    for i in 0usize..commands.len() {
+      let values = commands[i].args
+      let count = values.len()
+      if count == 0usize { fail RedisError.invalid }
+      if count > MAX_ITEMS - args { fail RedisError.limit }
+      args += count
+      validate(values[0usize])?
+      self.header(42u8, count)?
+      for j in 0usize..count {
+        let v = values[j]
+        unsafe { self.bulk(str_ptr(v), v.len())? }
+      }
+    }
+  }
+
+  fn send_available(ref self, data: RawPtr, len: USize) unsafe io fails RedisError -> USize {
+    var off = 0usize
+    while off < len {
+      let _ = remaining(self.deadline)?
+      // MSG_NOSIGNAL keeps peer disconnects local to this call.
+      let rc = unsafe { syscall(SENDTO, self.fd, ptr_off(data, off), len - off, 16384, 0, 0) }
+      if rc == -4 { continue }
+      if rc == -11 { break }
+      if rc < 0 { fail RedisError.socket(0 - rc) }
+      if rc == 0 { fail RedisError.closed }
+      off += to_usize(rc)
+    }
+    off
+  }
+
+  // A server may finish writing the first reply before it reads the
+  // next request. If both socket buffers fill, waiting for POLLOUT alone
+  // stalls both sides. Keep any early replies in independent, wiped
+  // scratch because data may point into the current client's buffer.
+  fn send_bytes(inout self, data: RawPtr, len: USize, from_buffer: Bool) unsafe io fails RedisError -> Unit {
+    var off = self.send_available(data, len)?
+    if off == len {
+      if from_buffer { self.clear() }
+      return
+    }
+    var early = Client.resume(-1, 0u64)
+    while off < len {
+      let events = wait_ready(self.fd, 5u32, self.deadline)?
+      if (events & 1u32) != 0u32 {
+        let _ = early.read_available(self.fd)?
+      }
+      if (events & 4u32) != 0u32 {
+        off += self.send_available(ptr_off(data, off), len - off)?
+      } else if (events & 56u32) != 0u32 {
+        fail RedisError.closed
+      }
+    }
+    if from_buffer { self.clear() }
+    if early.len > 0usize {
+      self.reserve(early.len)?
+      copy_bytes(ptr_off(self.buf, self.len), early.buf, early.len)
+      self.len += early.len
+    }
+  }
+
+  fn read_available(inout self, fd: Int) io fails RedisError -> Bool {
+    self.reserve(1usize)?
+    let rc = unsafe { syscall(READ, fd, ptr_off(self.buf, self.len), self.cap - self.len) }
+    if rc == -4 || rc == -11 { return false }
+    if rc < 0 { fail RedisError.socket(0 - rc) }
+    if rc == 0 { fail RedisError.closed }
+    self.len += to_usize(rc)
+    true
+  }
+
+  // Grow only when bytes actually arrive, even if a peer announces a
+  // large body and then stalls. A single read may contain many replies.
+  fn require(inout self, end: USize) io fails RedisError -> Unit {
+    if end > LIMIT { fail RedisError.limit }
+    while self.len < end {
+      let _ = remaining(self.deadline)?
+      if !self.read_available(self.fd)? {
+        let _ = wait_ready(self.fd, 1u32, self.deadline)?
+      }
+    }
+  }
+
+  fn byte(inout self) io fails RedisError -> U8 {
+    if self.pos == self.len { self.require(self.pos + 1usize)? }
+    let b = unsafe { load_u8(self.buf, self.pos) }
+    self.pos += 1usize
+    b
+  }
+
+  // Both callers have checked end <= len and start <= end.
+  fn copy(ref self, start: USize, end: USize) -> String {
+    if start == end { return "" }
+    let n = end - start
+    unsafe {
+      let p = heap_alloc(n + 1usize)
+      copy_bytes(p, ptr_off(self.buf, start), n)
+      store_u8(p, n, 0u8)
+      str_from_parts(p, n)
+    }
+  }
+
+  fn line_end(inout self) io fails RedisError -> USize {
+    let start = self.pos
+    loop {
+      if self.pos == self.len { self.require(self.pos + 1usize)? }
+      while self.pos < self.len {
+        let b = unsafe { load_u8(self.buf, self.pos) }
+        self.pos += 1usize
+        if b == 13u8 {
+          let end = self.pos - 1usize
+          if self.byte()? != 10u8 { fail RedisError.protocol }
+          return end
+        }
+        if b == 10u8 { fail RedisError.protocol }
+        if self.pos - start > MAX_LINE { fail RedisError.limit }
+      }
+    }
+  }
+
+  fn line(inout self) io fails RedisError -> String {
+    let start = self.pos
+    let end = self.line_end()?
+    self.copy(start, end)
+  }
+
+  // Parse within the checked line. Keep offsets rather than pointers
+  // across line_end, which can grow the scratch buffer on fragmented I/O.
+  fn number(inout self, integer: Bool) io fails RedisError -> Int {
+    var start = self.pos
+    let end = self.line_end()?
+    if start == end { fail RedisError.protocol }
+    let first = unsafe { load_u8(self.buf, start) }
+    let negative = first == 45u8
+    if negative || first == 43u8 {
+      start += 1usize
+      if start == end { fail RedisError.protocol }
+      if !integer {
+        // The only signed length permitted by RESP2 is exactly "-1".
+        let digit = unsafe { load_u8(self.buf, start) }
+        if negative && end == start + 1usize && digit == 49u8 { return -1 }
+        fail RedisError.protocol
+      }
+    }
+    var value = 0u64
+    for i in start..end {
+      let b = unsafe { load_u8(self.buf, i) }
+      if b < 48u8 || b > 57u8 { fail RedisError.protocol }
+      let digit = to_u64(b - 48u8)
+      if value > 1844674407370955161u64 || (value == 1844674407370955161u64 && digit > 5u64) {
+        fail RedisError.protocol
+      }
+      value = value * 10u64 + digit
+    }
+    if !integer && value > to_u64(LIMIT) { fail RedisError.limit }
+    if negative && value == 9223372036854775808u64 { return Int.min }
+    if value > 9223372036854775807u64 { fail RedisError.protocol }
+    if negative { return 0 - to_int(value) }
+    to_int(value)
+  }
+
+  fn reply(inout self, depth: USize) io fails RedisError -> Reply {
+    if depth > 32usize { fail RedisError.limit }
+    let tag = self.byte()?
+    if tag == 43u8 { return Reply.simple(self.line()?) }
+    if tag == 45u8 { return Reply.error(self.line()?) }
+    if tag == 58u8 { return Reply.integer(self.number(true)?) }
+    if tag != 36u8 && tag != 42u8 { fail RedisError.protocol }
+    let size = self.number(false)?
+    if size == -1 {
+      if tag == 36u8 { return Reply.null_bulk }
+      return Reply.null_array
+    }
+    if tag == 36u8 {
+      let start = self.pos
+      let end = start + to_usize(size)
+      self.require(end + 2usize)?
+      self.pos = end
+      if self.byte()? != 13u8 || self.byte()? != 10u8 { fail RedisError.protocol }
+      return Reply.bulk(self.copy(start, end))
+    }
+    // Reserve the whole array's node budget before recursively decoding
+    // its children. Do not allocate the declared length up front.
+    let count = to_usize(size)
+    if count > MAX_ITEMS - self.items { fail RedisError.limit }
+    self.items += count
+    var rows: List[Reply] = List.empty()
+    for _i in 0usize..count {
+      let row = self.reply(depth + 1usize)?
+      rows.push(row)
+    }
+    Reply.array(rows)
+  }
+
+  fn collect(inout self, count: USize) io fails RedisError -> List[Reply] {
+    if count > MAX_ITEMS - self.items { fail RedisError.limit }
+    self.items += count
+    var replies: List[Reply] = List.empty()
+    for _i in 0usize..count {
+      let reply = self.reply(0usize)?
+      replies.push(reply)
+    }
+    if self.pos != self.len { fail RedisError.protocol }
+    replies
+  }
+
+  fn exchange(inout self, count: USize) io fails RedisError -> List[Reply] {
+    self.deadline = monotonic_ns() + self.timeout_ns
+    unsafe { self.send_bytes(self.buf, self.len, true)? }
+    self.collect(count)?
+  }
+
+  pub fn pipeline(inout self, ref commands: List[Command]) io fails RedisError -> List[Reply] {
+    if self.fd < 0 { fail RedisError.closed }
+    if commands.len() == 0usize { fail RedisError.invalid }
+    if commands.len() > MAX_COMMANDS { fail RedisError.limit }
+    // Validate the whole batch before sending even its first byte.
+    match self.encode(commands) {
+      .ok(_) {}
+      .err(e) {
+        self.clear()
+        fail e
+      }
+    }
+    match self.exchange(commands.len()) {
+      .ok(replies) {
+        self.clear()
+        return replies
+      }
+      .err(e) {
+        self.close()
+        fail e
+      }
+    }
+  }
+
+  pub fn execute(inout self, command: Command) io fails RedisError -> Reply {
+    var commands: List[Command] = List.empty()
+    commands.push(command)
+    let replies = self.pipeline(commands)?
+    replies[0usize]
+  }
+}
+
+// Only known data commands are accepted in shared sessions. Auth, DB
+// selection, subscriptions, protocol modes, arbitrary modules and scripts
+// must stay on dedicated connections.
+fn shareable(name: String) -> Bool {
+  if name.len() > 16usize { return false }
+  let n = name.to_lower()
+  if n == "ping" || n == "echo" || n == "get" || n == "set" || n == "setnx" { return true }
+  if n == "getdel" || n == "getex" || n == "mget" || n == "mset" || n == "msetnx" { return true }
+  if n == "del" || n == "unlink" || n == "exists" || n == "type" || n == "strlen" { return true }
+  if n == "incr" || n == "decr" || n == "incrby" || n == "decrby" || n == "append" { return true }
+  if n == "expire" || n == "pexpire" || n == "persist" || n == "ttl" || n == "pttl" { return true }
+  if n == "hget" || n == "hset" || n == "hmget" || n == "hgetall" || n == "hdel" { return true }
+  if n == "hincrby" || n == "hexists" || n == "hlen" || n == "hsetnx" { return true }
+  if n == "lpush" || n == "rpush" || n == "lpop" || n == "rpop" || n == "lrange" || n == "llen" { return true }
+  if n == "sadd" || n == "srem" || n == "scard" || n == "sismember" || n == "smembers" { return true }
+  n == "zadd" || n == "zrem" || n == "zcard" || n == "zscore" || n == "zrange" || n == "zincrby"
+}
+
+// Immutable, pre-encoded RESP. Only the caller owns the payload. A pool
+// never caches a batch, credentials or a parser across lease boundaries.
+pub struct Batch {
+  wire: String
+  count: USize
+  args: USize
+}
+
+impl Batch {
+  pub fn compile(ref commands: List[Command]) io fails RedisError -> Batch {
+    let count = commands.len()
+    if count == 0usize { fail RedisError.invalid }
+    if count > MAX_COMMANDS { fail RedisError.limit }
+    var args = 0usize
+    for i in 0usize..count {
+      let values = commands[i].args
+      if values.len() == 0usize || !shareable(values[0usize]) { fail RedisError.invalid }
+      if values.len() > MAX_ITEMS - args { fail RedisError.limit }
+      args += values.len()
+    }
+    // The encoder owns scratch only and never opens a socket.
+    var encoder = Client.resume(-1, 0u64)
+    encoder.encode(commands)?
+    Batch(wire: encoder.copy(0usize, encoder.len), count: count, args: args)
+  }
+
+  pub fn len(ref self) -> USize { self.count }
+
+  pub(pkg) fn validate_transaction(ref self) fails RedisError -> Unit {
+    // Include MULTI and EXEC in all request budgets.
+    if self.count > MAX_COMMANDS - 2usize || self.args > MAX_ITEMS - 2usize || self.wire.len() > LIMIT - 29usize {
+      fail RedisError.limit
+    }
+  }
+}
+
+fn failed(ref reply: Reply) -> Bool {
+  match reply {
+    .error(_) { true }
+    .array(rows) {
+      for i in 0usize..rows.len() {
+        if failed(rows[i]) { return true }
+      }
+      false
+    }
+    _ { false }
+  }
+}
+
+fn checked(ref replies: List[Reply]) fails RedisError -> Unit {
+  var first_error = replies.len()
+  for i in 0usize..replies.len() {
+    match replies[i] {
+      .simple(s) { if s == "QUEUED" { fail RedisError.protocol } }
+      _ { if first_error == replies.len() && failed(replies[i]) { first_error = i } }
+    }
+  }
+  if first_error < replies.len() { fail RedisError.command(first_error) }
+}
+
+impl Client {
+  // AUTH is restricted to Unix peers with an independently supplied uid.
+  // Encode password bytes directly into the wiped transport scratch.
+  fn authenticate(inout self, uid: U32, user: String, ref password: Bytes) io fails RedisError -> Unit {
+    var cred: [U32; 3] = [0u32; 3]
+    var size = 12u32
+    let rc = unsafe { syscall(GETSOCKOPT, self.fd, 1, 17, addr_of(cred[0usize]), addr_of(size)) }
+    if rc != 0 || size != 12u32 || cred[1usize] != uid { fail RedisError.peer }
+    self.header(42u8, 3usize)?
+    unsafe {
+      self.bulk(str_ptr("AUTH"), 4usize)?
+      self.bulk(str_ptr(user), user.len())?
+      self.bulk(addr_of(password[0usize]), password.len())?
+    }
+    let results = self.exchange(1usize)?
+    self.clear()
+    match results[0usize] {
+      .simple(s) { if s != "OK" { fail RedisError.authentication } }
+      _ { fail RedisError.authentication }
+    }
+  }
+
+  fn request(inout self, wire: String, count: USize) io fails RedisError -> List[Reply] {
+    unsafe { self.send_bytes(str_ptr(wire), wire.len(), false)? }
+    let replies = self.collect(count)?
+    self.clear()
+    replies
+  }
+
+  // Verify MULTI first. If permissions forbid MULTI, sending user writes
+  // in the same initial pipeline would allow them to execute individually.
+  fn transact(inout self, ref batch: Batch) io fails RedisError -> List[Reply] {
+    // Keep the MULTI acknowledgement in scratch until EXEC has arrived.
+    // Both phases must share one byte, node and time budget.
+    let multi = "*1\r\n$5\r\nMULTI\r\n"
+    unsafe { self.send_bytes(str_ptr(multi), multi.len(), false)? }
+    let begin = self.collect(1usize)?
+    match begin[0usize] {
+      .simple(s) { if s != "OK" { fail RedisError.protocol } }
+      .error(_) { fail RedisError.transaction }
+      _ { fail RedisError.protocol }
+    }
+    let wire = batch.wire + "*1\r\n$4\r\nEXEC\r\n"
+    let replies = self.request(wire, batch.count + 1usize)?
+    var rejected = batch.count
+    for i in 0usize..batch.count {
+      match replies[i] {
+        .simple(s) { if s != "QUEUED" { fail RedisError.protocol } }
+        .error(_) { if rejected == batch.count { rejected = i } }
+        _ { fail RedisError.protocol }
+      }
+    }
+    match replies[batch.count] {
+      .array(items) {
+        if rejected != batch.count || items.len() != batch.count { fail RedisError.protocol }
+        checked(items)?
+        return items
+      }
+      .error(message) {
+        if rejected < batch.count && message.starts_with("EXECABORT ") { fail RedisError.queue(rejected) }
+        fail RedisError.transaction
+      }
+      _ { fail RedisError.protocol }
+    }
+  }
+
+  pub(pkg) fn run_batch(inout self, ref batch: Batch, atomic: Bool) io fails RedisError -> List[Reply] {
+    if self.fd < 0 { fail RedisError.closed }
+    if batch.count == 0usize { fail RedisError.invalid }
+    self.deadline = monotonic_ns() + self.timeout_ns
+    if atomic {
+      return self.transact(batch)?
+    }
+    let replies = self.request(batch.wire, batch.count)?
+    checked(replies)?
+    replies
+  }
+}

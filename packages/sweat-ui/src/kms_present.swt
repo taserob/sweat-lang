@@ -1,0 +1,670 @@
+module sweat_ui.kms_present
+
+use std.ffi (DynLib, cstr_to_string)
+use std.io (eprintln)
+use std.rt (
+  syscall, int_from_ptr, ptr_from_int, load_u32, load_u64, store_u32, store_u64,
+  to_i32, to_int, to_u32, to_u64, to_usize, c_call_ptr, c_call_bool, c_call_i32, c_call_void
+)
+use sweat_ui.native_gpu (DrmFd, Scratch, at, null, valid, symbol, load_api)
+use sweat_ui.dmabuf (DmaBufFrame, DRM_XRGB8888, DRM_MOD_LINEAR, DRM_MOD_IMPLICIT)
+use sweat_ui.gpu (GpuRenderer)
+use sweat_ui.color (Color)
+use sweat_ui.scene (Scene)
+
+const CRTC: U32 = 0xccccccccu32
+const CONNECTOR: U32 = 0xc0c0c0c0u32
+const PLANE: U32 = 0xeeeeeeeeu32
+const TEST_ONLY: U32 = 0x0100u32
+const ALLOW_MODESET: U32 = 0x0400u32
+const FB_MODIFIERS: U32 = 2u32
+const MODE_SIZE: USize = 68usize
+
+fn problem(message: String) -> IoError { IoError(code: 5, message: "KMS: " + message) }
+fn unsupported(message: String) -> IoError { IoError(code: 95, message: "KMS: " + message) }
+fn rc_error(rc: I32, name: String) -> IoError {
+  let code = if rc < 0i32 { 0 - to_int(rc) } else { 5 }
+  IoError(code: code, message: "KMS: {name} failed ({rc})")
+}
+fn check(rc: I32, name: String) fails IoError -> Unit {
+  if rc < 0i32 { fail rc_error(rc, name) }
+}
+fn u32_at(p: RawPtr, o: USize) -> U32 { unsafe { load_u32(p, o) } }
+fn u64_at(p: RawPtr, o: USize) -> U64 { unsafe { load_u64(p, o) } }
+fn ptr_at(p: RawPtr, o: USize) -> RawPtr {
+  unsafe { ptr_from_int(to_usize(load_u64(p, o))) }
+}
+fn dimensions_ok(w: I32, h: I32) -> Bool {
+  w > 0i32 && h > 0i32 && w <= 8192i32 && h <= 8192i32
+}
+
+// The libdrm structures read here are from xf86drmMode.h (64-bit Linux ABI).
+struct DrmPtr {
+  ptr: RawPtr
+  release: RawPtr
+}
+
+impl Drop for DrmPtr {
+  fn drop(inout self) -> Unit { unsafe { c_call_void(self.release, self.ptr) } }
+}
+
+struct Property {
+  id: U32
+  value: U64
+}
+
+fn require(ref props: Map[String, Property], name: String) fails IoError -> Property {
+  match props.get(name) {
+    .some(p) { p }
+    .none { fail unsupported("missing atomic property " + name) }
+  }
+}
+
+struct Plane {
+  id: U32
+  props: Map[String, Property]
+  modifiers: List[U64]
+}
+
+impl Plane {
+  fn supports(ref self, format: U32, modifier: U64) -> Bool {
+    if format != DRM_XRGB8888 { return false }
+    for candidate in self.modifiers {
+      if candidate == modifier { return true }
+    }
+    false
+  }
+}
+
+pub struct KmsRect {
+  pub x: I32
+  pub y: I32
+  pub width: I32
+  pub height: I32
+}
+
+struct DrmDevice {
+  node: DrmFd
+  lib: DynLib
+  api: Map[String, RawPtr]
+}
+
+impl DrmDevice {
+  fn open(path: String) io fails IoError -> DrmDevice {
+    let lib = unsafe { DynLib.open("libdrm.so.2")? }
+    var api: Map[String, RawPtr] = Map.empty()
+    load_api(lib, "drmIsMaster drmSetClientCap drmModeGetResources drmModeFreeResources drmModeGetConnector drmModeGetConnectorCurrent drmModeFreeConnector drmModeGetEncoder drmModeFreeEncoder drmModeGetPlaneResources drmModeFreePlaneResources drmModeGetPlane drmModeFreePlane", inout api)?
+    load_api(lib, "drmModeObjectGetProperties drmModeFreeObjectProperties drmModeGetProperty drmModeFreeProperty drmModeGetPropertyBlob drmModeFreePropertyBlob drmModeFormatModifierBlobIterNext drmModeCreatePropertyBlob drmModeDestroyPropertyBlob", inout api)?
+    load_api(lib, "drmModeAtomicAlloc drmModeAtomicFree drmModeAtomicAddProperty drmModeAtomicCommit drmCloseBufferHandle drmModeAddFB2 drmModeAddFB2WithModifiers drmModeRmFB", inout api)?
+    let node = DrmFd.open(path, "DRM card")?
+    let cap = unsafe { c_call_i32(symbol(api, "drmSetClientCap"), node.fd, 3u64, 1u64) }
+    check(cap, "enable atomic modesetting")?
+    DrmDevice(node: node, lib: lib, api: api)
+  }
+
+  fn call(ref self, name: String) -> RawPtr { symbol(self.api, name) }
+
+  fn owned(ref self, p: RawPtr, release: String, name: String) fails IoError -> DrmPtr {
+    if !valid(p) { fail problem(name) }
+    DrmPtr(ptr: p, release: self.call(release))
+  }
+
+  fn resources(ref self) fails IoError -> DrmPtr {
+    let p = unsafe { c_call_ptr(self.call("drmModeGetResources"), self.node.fd) }
+    self.owned(p, "drmModeFreeResources", "cannot read card resources")?
+  }
+
+  fn connector(ref self, id: U32, probe: Bool) fails IoError -> DrmPtr {
+    let call = if probe { "drmModeGetConnector" } else { "drmModeGetConnectorCurrent" }
+    let p = unsafe { c_call_ptr(self.call(call), self.node.fd, id) }
+    self.owned(p, "drmModeFreeConnector", "cannot read connector {id}")?
+  }
+
+  fn planes(ref self) fails IoError -> DrmPtr {
+    let p = unsafe { c_call_ptr(self.call("drmModeGetPlaneResources"), self.node.fd) }
+    self.owned(p, "drmModeFreePlaneResources", "cannot enumerate planes")?
+  }
+
+  fn properties(ref self, id: U32, kind: U32) fails IoError -> Map[String, Property] {
+    let p = unsafe { c_call_ptr(self.call("drmModeObjectGetProperties"), self.node.fd, id, kind) }
+    let owner = self.owned(p, "drmModeFreeObjectProperties", "cannot read properties of object {id}")?
+    let count = to_usize(u32_at(owner.ptr, 0usize))
+    let ids = ptr_at(owner.ptr, 8usize)
+    let values = ptr_at(owner.ptr, 16usize)
+    var props: Map[String, Property] = Map.empty()
+    var i = 0usize
+    while i < count {
+      let prop = u32_at(ids, i * 4usize)
+      let raw = unsafe { c_call_ptr(self.call("drmModeGetProperty"), self.node.fd, prop) }
+      let descr = self.owned(raw, "drmModeFreeProperty", "cannot read property {prop}")?
+      let name = unsafe { cstr_to_string(at(descr.ptr, 8usize)) }
+      props.set(name, Property(id: prop, value: u64_at(values, i * 8usize)))
+      i += 1usize
+    }
+    props
+  }
+
+  fn import_modifiers(ref self, ref props: Map[String, Property], ref raw: DrmPtr) fails IoError -> List[U64] {
+    var mods: List[U64] = List.empty()
+    let blob_id = match props.get("IN_FORMATS") {
+      .some(p) { to_u32(p.value) }
+      .none { 0u32 }
+    }
+    if blob_id != 0u32 {
+      let p = unsafe { c_call_ptr(self.call("drmModeGetPropertyBlob"), self.node.fd, blob_id) }
+      let blob = self.owned(p, "drmModeFreePropertyBlob", "cannot read plane IN_FORMATS")?
+      let iter = Scratch.new(24usize)?
+      unsafe {
+        store_u64(iter.ptr, 0usize, 0u64)
+        store_u64(iter.ptr, 8usize, 0u64)
+        store_u64(iter.ptr, 16usize, 0u64)
+        while c_call_bool(self.call("drmModeFormatModifierBlobIterNext"), blob.ptr, iter.ptr) {
+          if load_u32(iter.ptr, 8usize) == DRM_XRGB8888 { mods.push(load_u64(iter.ptr, 16usize)) }
+        }
+      }
+    }
+    // Drivers without explicit modifiers may still advertise the fourcc.
+    // Even with a blob, the kernel checks the imported implicit layout.
+    let formats = ptr_at(raw.ptr, 8usize)
+    var i = 0usize
+    while i < to_usize(u32_at(raw.ptr, 0usize)) {
+      if u32_at(formats, i * 4usize) == DRM_XRGB8888 {
+        mods.push(DRM_MOD_IMPLICIT)
+        break
+      }
+      i += 1usize
+    }
+    mods
+  }
+
+  fn request(ref self) fails IoError -> DrmPtr {
+    let p = unsafe { c_call_ptr(self.call("drmModeAtomicAlloc")) }
+    self.owned(p, "drmModeAtomicFree", "cannot allocate atomic request")?
+  }
+
+  fn set(ref self, ref req: DrmPtr, obj: U32, ref props: Map[String, Property], name: String, value: U64) fails IoError -> Unit {
+    let prop = require(props, name)?
+    let rc = unsafe { c_call_i32(self.call("drmModeAtomicAddProperty"), req.ptr, obj, prop.id, value) }
+    check(rc, "add {obj}.{name}")?
+  }
+
+  fn commit(ref self, ref req: DrmPtr, flags: U32) io fails IoError -> Unit {
+    let rc = unsafe { c_call_i32(self.call("drmModeAtomicCommit"), self.node.fd, req.ptr, flags, null()) }
+    let operation = if (flags & TEST_ONLY) != 0u32 { "atomic TEST_ONLY" } else { "atomic commit" }
+    check(rc, operation)?
+  }
+}
+
+struct GemHandles {
+  fd: I32
+  release: RawPtr
+  handles: List[U32]
+}
+
+impl Drop for GemHandles {
+  fn drop(inout self) -> Unit {
+    for bo in self.handles {
+      let _ = unsafe { c_call_i32(self.release, self.fd, bo) }
+    }
+  }
+}
+
+struct Framebuffers {
+  fd: I32
+  remove: RawPtr
+  primary: U32
+  overlay: U32
+}
+
+impl Drop for Framebuffers {
+  fn drop(inout self) -> Unit {
+    if self.overlay != 0u32 { let _ = unsafe { c_call_i32(self.remove, self.fd, self.overlay) } }
+    if self.primary != 0u32 { let _ = unsafe { c_call_i32(self.remove, self.fd, self.primary) } }
+  }
+}
+
+impl DrmDevice {
+  fn import_frame(ref self, ref frame: DmaBufFrame) io fails IoError -> U32 {
+    if (!dimensions_ok(frame.width, frame.height) || frame.format != DRM_XRGB8888 ||
+        frame.plane_count() == 0usize || frame.plane_count() > 4usize) {
+      fail problem("invalid XRGB8888 DMA-BUF descriptor")
+    }
+    let mem = Scratch.new(104usize)?
+    let p = mem.ptr
+    let fd = self.node.fd
+    var gems = GemHandles(fd: fd, release: self.call("drmCloseBufferHandle"), handles: List.empty())
+    unsafe {
+      var off = 0usize
+      while off < 88usize {
+        store_u64(p, off, 0u64)
+        off += 8usize
+      }
+      var i = 0usize
+      while i < frame.plane_count() {
+        let plane = match frame.plane(i) {
+          .some(data) { data }
+          .none { fail problem("missing frame plane") }
+        }
+        if plane.fd < 0i32 || plane.stride == 0u32 { fail problem("invalid frame plane") }
+        let prime = at(p, 88usize)
+        store_u32(prime, 0usize, 0u32)
+        store_u32(prime, 4usize, 0u32)
+        store_u32(prime, 8usize, to_u32(plane.fd))
+        check(to_i32(syscall(16, fd, 0xc00c642eu64, prime)), "PRIME fd import")?
+        let bo = load_u32(prime, 0usize)
+        store_u32(p, i * 4usize, bo)
+        var duplicate = false
+        for prev in gems.handles {
+          if prev == bo { duplicate = true }
+        }
+        if !duplicate { gems.handles.push(bo) }
+        store_u32(p, 16usize + i * 4usize, plane.stride)
+        store_u32(p, 32usize + i * 4usize, plane.offset)
+        store_u64(p, 48usize + i * 8usize, frame.modifier)
+        i += 1usize
+      }
+      let w = to_u32(frame.width)
+      let h = to_u32(frame.height)
+      let out = at(p, 80usize)
+      if frame.modifier == DRM_MOD_IMPLICIT {
+        check(c_call_i32(self.call("drmModeAddFB2"), fd, w, h, frame.format, p, at(p, 16usize), at(p, 32usize), out, 0u32), "ADDFB2")?
+      } else {
+        check(c_call_i32(self.call("drmModeAddFB2WithModifiers"), fd, w, h, frame.format, p, at(p, 16usize), at(p, 32usize), at(p, 48usize), out, FB_MODIFIERS), "ADDFB2 with modifiers")?
+      }
+      // The framebuffer has its own GEM references; close our unique handles.
+      load_u32(out, 0usize)
+    }
+  }
+
+  fn cpu_frame(ref self, inout cpu: GpuRenderer, ref scene: Scene, clear: Color) io fails IoError -> DmaBufFrame {
+    let w = cpu.width
+    let h = cpu.height
+    if !dimensions_ok(w, h) || clear.a != 255u8 { fail problem("invalid opaque CPU frame") }
+    let row = to_usize(w) * 4usize
+    if int_from_ptr(cpu.rgba_ptr) == 0usize || cpu.rgba_cap < row * to_usize(h) {
+      fail problem("CPU framebuffer is unavailable")
+    }
+    cpu.render_scene(scene, clear)
+    let fd = self.node.fd
+    let mem = Scratch.new(32usize)?
+    let p = mem.ptr
+    var gem = GemHandles(fd: fd, release: self.call("drmCloseBufferHandle"), handles: List.empty())
+    unsafe {
+      // drm_mode_create_dumb: height, width, bpp, flags, handle, pitch, size.
+      store_u32(p, 0usize, to_u32(h))
+      store_u32(p, 4usize, to_u32(w))
+      store_u32(p, 8usize, 32u32)
+      store_u32(p, 12usize, 0u32)
+      let created = syscall(16, fd, 0xc02064b2u64, p)
+      check(to_i32(created), "CREATE_DUMB")?
+      let bo = load_u32(p, 16usize)
+      gem.handles.push(bo)
+      let pitch = load_u32(p, 20usize)
+      let size = load_u64(p, 24usize)
+      if to_usize(pitch) < row || size < to_u64(pitch) * to_u64(h) {
+        fail problem("invalid dumb buffer layout")
+      }
+      store_u32(p, 0usize, bo)
+      store_u32(p, 4usize, 0u32)
+      check(to_i32(syscall(16, fd, 0xc01064b3u64, p)), "MAP_DUMB")?
+      let mapped = syscall(9, 0, size, 3, 1, fd, load_u64(p, 8usize))
+      if mapped < 0 && mapped >= -4095 { fail rc_error(to_i32(mapped), "map dumb buffer") }
+      let dst = ptr_from_int(to_usize(mapped))
+      var y = 0usize
+      while y < to_usize(h) {
+        var x = 0usize
+        while x < row {
+          let rgba = load_u32(cpu.rgba_ptr, y * row + x)
+          let xrgb = 0xff000000u32 | ((rgba & 0x000000ffu32) << 16u32) | (rgba & 0x0000ff00u32) | ((rgba >> 16u32) & 0xffu32)
+          store_u32(dst, y * to_usize(pitch) + x, xrgb)
+          x += 4usize
+        }
+        y += 1usize
+      }
+      check(to_i32(syscall(11, mapped, size)), "unmap dumb buffer")?
+      store_u32(p, 0usize, bo)
+      store_u32(p, 4usize, 0x80002u32) // DRM_CLOEXEC | DRM_RDWR
+      store_u32(p, 8usize, 0u32)
+      check(to_i32(syscall(16, fd, 0xc00c642du64, p)), "export dumb buffer with PRIME")?
+      let exported = to_i32(load_u32(p, 8usize))
+      DmaBufFrame.take_linear(w, h, exported, pitch, cpu.caps.api_name)
+    }
+  }
+}
+
+pub struct AtomicKms {
+  drm: DrmDevice
+  connector: U32
+  crtc: U32
+  conn_props: Map[String, Property]
+  crtc_props: Map[String, Property]
+  primary: Plane
+  overlays: List[Plane]
+  mode: U32
+  pub width: I32
+  pub height: I32
+  current: Framebuffers
+  current_overlay: U32
+}
+
+impl Drop for AtomicKms {
+  fn drop(inout self) io -> Unit {
+    match self.stop() {
+      .ok(_) {}
+      .err(e) {
+        eprintln(e.message)
+        self.current.primary = 0u32
+        self.current.overlay = 0u32
+      }
+    }
+    let _ = unsafe { c_call_i32(self.drm.call("drmModeDestroyPropertyBlob"), self.drm.node.fd, self.mode) }
+  }
+}
+
+fn select_mode(ref connector: DrmPtr) fails IoError -> RawPtr {
+  let count = to_i32(u32_at(connector.ptr, 32usize))
+  let modes = ptr_at(connector.ptr, 40usize)
+  if u32_at(connector.ptr, 16usize) != 1u32 || count <= 0i32 || !valid(modes) {
+    fail unsupported("connector is disconnected or has no display modes")
+  }
+  var i = 0i32
+  while i < count {
+    let mode = at(modes, to_usize(i) * MODE_SIZE)
+    if (u32_at(mode, 32usize) & 8u32) != 0u32 { return mode }
+    i += 1i32
+  }
+  modes
+}
+
+fn crtc_index(ref res: DrmPtr, crtc: U32) fails IoError -> U32 {
+  let count = to_usize(u32_at(res.ptr, 16usize))
+  let ids = ptr_at(res.ptr, 24usize)
+  var i = 0usize
+  while i < count && i < 32usize {
+    if u32_at(ids, i * 4usize) == crtc { return to_u32(i) }
+    i += 1usize
+  }
+  fail unsupported("CRTC is not on this card")
+}
+
+fn can_connect(ref drm: DrmDevice, ref connector: DrmPtr, bit: U32) fails IoError -> Bool {
+  let count = to_usize(u32_at(connector.ptr, 72usize))
+  let ids = ptr_at(connector.ptr, 80usize)
+  var i = 0usize
+  while i < count {
+    let id = u32_at(ids, i * 4usize)
+    let p = unsafe { c_call_ptr(drm.call("drmModeGetEncoder"), drm.node.fd, id) }
+    let encoder = drm.owned(p, "drmModeFreeEncoder", "cannot read encoder {id}")?
+    if (u32_at(encoder.ptr, 12usize) & bit) != 0u32 { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn above(ref overlay: Plane, ref primary: Plane) -> Bool {
+  match overlay.props.get("zpos") {
+    .some(top) {
+      match primary.props.get("zpos") {
+        .some(base) { top.value > base.value }
+        .none { true }
+      }
+    }
+    .none { true }
+  }
+}
+
+impl AtomicKms {
+  /// Takes an unused connector/CRTC on an explicitly named DRM card. No
+  /// SET_MASTER ioctl or takeover of a configured CRTC is attempted.
+  pub fn open(card: String, connector: U32, crtc: U32) io fails IoError -> AtomicKms {
+    let drm = DrmDevice.open(card)?
+    let master = unsafe { c_call_i32(drm.call("drmIsMaster"), drm.node.fd) }
+    if master != 1i32 { fail IoError(code: 13, message: "KMS: card is not available as DRM master") }
+    let res = drm.resources()?
+    let bit = 1u32 << crtc_index(res, crtc)?
+    let conn = drm.connector(connector, true)?
+    let conn_props = drm.properties(connector, CONNECTOR)?
+    let crtc_props = drm.properties(crtc, CRTC)?
+    let attached = require(conn_props, "CRTC_ID")?
+    let active = require(crtc_props, "ACTIVE")?
+    let configured = require(crtc_props, "MODE_ID")?
+    if attached.value != 0u64 || active.value != 0u64 || configured.value != 0u64 {
+      fail unsupported("connector or CRTC is already configured")
+    }
+    let mode_info = select_mode(conn)?
+    if !can_connect(drm, conn, bit)? { fail unsupported("connector cannot use the selected CRTC") }
+    let w = to_i32(u32_at(mode_info, 4usize) & 0xffffu32)
+    let h = to_i32(u32_at(mode_info, 12usize) >> 16u32)
+    if !dimensions_ok(w, h) { fail unsupported("mode dimensions exceed renderer limits") }
+
+    let planes = drm.planes()?
+    let ids = ptr_at(planes.ptr, 8usize)
+    var primary = Plane(id: 0u32, props: Map.empty(), modifiers: List.empty())
+    var overlays: List[Plane] = List.empty()
+    var i = 0usize
+    while i < to_usize(u32_at(planes.ptr, 0usize)) {
+      let id = u32_at(ids, i * 4usize)
+      i += 1usize
+      let p = unsafe { c_call_ptr(drm.call("drmModeGetPlane"), drm.node.fd, id) }
+      let raw = drm.owned(p, "drmModeFreePlane", "cannot read plane {id}")?
+      let plane_crtc = u32_at(raw.ptr, 20usize)
+      let plane_fb = u32_at(raw.ptr, 24usize)
+      if (u32_at(raw.ptr, 44usize) & bit) == 0u32 || plane_crtc != 0u32 || plane_fb != 0u32 { continue }
+      let props = drm.properties(id, PLANE)?
+      let kind = require(props, "type")?.value
+      if kind > 1u64 { continue }
+      let mods = drm.import_modifiers(props, raw)?
+      if mods.len() == 0usize { continue }
+      let plane = Plane(id: id, props: props, modifiers: mods)
+      if kind == 1u64 && primary.id == 0u32 { primary = plane }
+      if kind == 0u64 { overlays.push(plane) }
+    }
+    if primary.id == 0u32 { fail unsupported("no available XRGB8888 primary plane for this CRTC") }
+    let out = Scratch.new(4usize)?
+    let result = unsafe { c_call_i32(drm.call("drmModeCreatePropertyBlob"), drm.node.fd, mode_info, MODE_SIZE, out.ptr) }
+    check(result, "create display mode blob")?
+    let blob = u32_at(out.ptr, 0usize)
+    let state = Framebuffers(fd: drm.node.fd, remove: drm.call("drmModeRmFB"), primary: 0u32, overlay: 0u32)
+    AtomicKms(drm: drm, connector: connector, crtc: crtc, conn_props: conn_props,
+      crtc_props: crtc_props, primary: primary, overlays: overlays, mode: blob,
+      width: w, height: h, current: state, current_overlay: 0u32)
+  }
+
+  pub fn primary_modifiers(ref self) -> List[U64] { self.primary.modifiers }
+
+  /// CPU composition fallback into a dumb buffer on this card.
+  pub fn render_cpu(ref self, inout cpu: GpuRenderer, ref scene: Scene, clear: Color) io fails IoError -> DmaBufFrame {
+    self.drm.cpu_frame(inout cpu, scene, clear)?
+  }
+
+  pub fn overlay_modifiers(ref self) -> List[U64] {
+    var mods: List[U64] = List.empty()
+    for plane in self.overlays {
+      if !above(plane, self.primary) { continue }
+      for value in plane.modifiers {
+        var found = false
+        for known in mods {
+          if known == value { found = true }
+        }
+        if !found { mods.push(value) }
+      }
+    }
+    mods
+  }
+
+  fn output(ref self, ref req: DrmPtr, enable: Bool) fails IoError -> Unit {
+    let crtc = if enable { self.crtc } else { 0u32 }
+    let mode = if enable { self.mode } else { 0u32 }
+    let active = if enable { 1u64 } else { 0u64 }
+    self.drm.set(req, self.connector, self.conn_props, "CRTC_ID", to_u64(crtc))?
+    self.drm.set(req, self.crtc, self.crtc_props, "MODE_ID", to_u64(mode))?
+    self.drm.set(req, self.crtc, self.crtc_props, "ACTIVE", active)?
+  }
+
+  fn clear_plane(ref self, ref req: DrmPtr, ref plane: Plane) fails IoError -> Unit {
+    self.drm.set(req, plane.id, plane.props, "FB_ID", 0u64)?
+    self.drm.set(req, plane.id, plane.props, "CRTC_ID", 0u64)?
+  }
+
+  fn set_plane(ref self, ref req: DrmPtr, ref plane: Plane, fb: U32, ref frame: DmaBufFrame, rect: KmsRect) fails IoError -> Unit {
+    self.drm.set(req, plane.id, plane.props, "FB_ID", to_u64(fb))?
+    self.drm.set(req, plane.id, plane.props, "CRTC_ID", to_u64(self.crtc))?
+    self.drm.set(req, plane.id, plane.props, "SRC_X", 0u64)?
+    self.drm.set(req, plane.id, plane.props, "SRC_Y", 0u64)?
+    self.drm.set(req, plane.id, plane.props, "SRC_W", to_u64(frame.width) << 16u64)?
+    self.drm.set(req, plane.id, plane.props, "SRC_H", to_u64(frame.height) << 16u64)?
+    self.drm.set(req, plane.id, plane.props, "CRTC_X", to_u64(rect.x))?
+    self.drm.set(req, plane.id, plane.props, "CRTC_Y", to_u64(rect.y))?
+    self.drm.set(req, plane.id, plane.props, "CRTC_W", to_u64(rect.width))?
+    self.drm.set(req, plane.id, plane.props, "CRTC_H", to_u64(rect.height))?
+  }
+
+  fn clear_previous_overlay(ref self, ref req: DrmPtr, keep: U32) fails IoError -> Unit {
+    if self.current_overlay == 0u32 || self.current_overlay == keep { return }
+    for plane in self.overlays {
+      if plane.id == self.current_overlay {
+        self.clear_plane(req, plane)?
+        return
+      }
+    }
+    fail problem("active overlay plane is unknown")
+  }
+
+  fn begin_frame(ref self, ref req: DrmPtr, ref base: DmaBufFrame, fb: U32, keep: U32) fails IoError -> U32 {
+    var flags = 0u32
+    if self.current.primary == 0u32 {
+      self.output(req, true)?
+      flags = ALLOW_MODESET
+    }
+    self.clear_previous_overlay(req, keep)?
+    self.set_plane(req, self.primary, fb, base, KmsRect(x: 0i32, y: 0i32, width: self.width, height: self.height))?
+    flags
+  }
+
+  fn check_base(ref self, ref base: DmaBufFrame) fails IoError -> Unit {
+    if base.width != self.width || base.height != self.height || !self.primary.supports(base.format, base.modifier) {
+      fail unsupported("primary frame dimensions or modifier do not match this mode and plane")
+    }
+  }
+
+  fn rotate(inout self, inout next: Framebuffers, overlay: U32) -> Unit {
+    // Blocking atomic commit has retired the old buffers. The temporary now
+    // owns the old framebuffer IDs and removes them on scope exit.
+    let old_primary = self.current.primary
+    let old_overlay = self.current.overlay
+    self.current.primary = next.primary
+    self.current.overlay = next.overlay
+    self.current_overlay = overlay
+    next.primary = old_primary
+    next.overlay = old_overlay
+  }
+
+  /// With validate_only=true, perform TEST_ONLY without changing the display.
+  pub fn present(inout self, ref base: DmaBufFrame, validate_only: Bool) io fails IoError -> Unit {
+    self.check_base(base)?
+    var fbs = Framebuffers(fd: self.drm.node.fd, remove: self.drm.call("drmModeRmFB"), primary: 0u32, overlay: 0u32)
+    fbs.primary = self.drm.import_frame(base)?
+    let req = self.drm.request()?
+    let flags = self.begin_frame(req, base, fbs.primary, 0u32)?
+    self.drm.commit(req, flags | TEST_ONLY)?
+    if validate_only { return }
+    self.drm.commit(req, flags)?
+    self.rotate(inout fbs, 0u32)
+  }
+
+  /// Try eligible hardware overlays, returning the accepted plane ID. If no
+  /// candidate passes TEST_ONLY, leave the previous frame intact; the caller
+  /// can compose both layers and use present() on the primary plane.
+  pub fn present_overlay(inout self, ref base: DmaBufFrame, ref layer: DmaBufFrame, rect: KmsRect, validate_only: Bool) io fails IoError -> U32 {
+    self.check_base(base)?
+    if (rect.x < 0i32 || rect.y < 0i32 || !dimensions_ok(rect.width, rect.height) ||
+        rect.x > self.width - rect.width || rect.y > self.height - rect.height) {
+      fail unsupported("overlay destination is outside the display")
+    }
+    var fbs = Framebuffers(fd: self.drm.node.fd, remove: self.drm.call("drmModeRmFB"), primary: 0u32, overlay: 0u32)
+    var last = unsupported("no compatible hardware overlay")
+    let overlays = self.overlays
+    for plane in overlays {
+      if !above(plane, self.primary) || !plane.supports(layer.format, layer.modifier) { continue }
+      if fbs.primary == 0u32 {
+        fbs.primary = self.drm.import_frame(base)?
+        fbs.overlay = self.drm.import_frame(layer)?
+      }
+      let req = self.drm.request()?
+      let flags = self.begin_frame(req, base, fbs.primary, plane.id)?
+      self.set_plane(req, plane, fbs.overlay, layer, rect)?
+      match self.drm.commit(req, flags | TEST_ONLY) {
+        .ok(_) {
+          if !validate_only {
+            self.drm.commit(req, flags)?
+            self.rotate(inout fbs, plane.id)
+          }
+          return plane.id
+        }
+        .err(e) { last = e }
+      }
+    }
+    fail last
+  }
+
+  pub fn stop(inout self) io fails IoError -> Unit {
+    if self.current.primary == 0u32 { return }
+    let req = self.drm.request()?
+    self.clear_previous_overlay(req, 0u32)?
+    self.clear_plane(req, self.primary)?
+    self.output(req, false)?
+    self.drm.commit(req, ALLOW_MODESET)?
+    var empty = Framebuffers(fd: self.drm.node.fd, remove: self.drm.call("drmModeRmFB"), primary: 0u32, overlay: 0u32)
+    self.rotate(inout empty, 0u32)
+  }
+}
+
+/// Topology query only: no force-probe, framebuffer, or modeset.
+pub fn kms_inventory(card: String) io fails IoError -> String {
+  let drm = DrmDevice.open(card)?
+  let res = drm.resources()?
+  let conn_ids = ptr_at(res.ptr, 40usize)
+  let crtc_ids = ptr_at(res.ptr, 24usize)
+  var out = "{\"connectors\":["
+  var i = 0usize
+  while i < to_usize(u32_at(res.ptr, 32usize)) {
+    if i != 0usize { out = out + "," }
+    let id = u32_at(conn_ids, i * 4usize)
+    let conn = drm.connector(id, false)?
+    let connected = u32_at(conn.ptr, 16usize) == 1u32
+    out = out + "{\"id\":{id},\"connected\":{connected}}"
+    i += 1usize
+  }
+  out = out + "],\"crtcs\":["
+  i = 0usize
+  while i < to_usize(u32_at(res.ptr, 16usize)) {
+    if i != 0usize { out = out + "," }
+    let id = u32_at(crtc_ids, i * 4usize)
+    out = out + "{id}"
+    i += 1usize
+  }
+  out = out + "],\"planes\":["
+  let planes = drm.planes()?
+  let plane_ids = ptr_at(planes.ptr, 8usize)
+  i = 0usize
+  while i < to_usize(u32_at(planes.ptr, 0usize)) {
+    if i != 0usize { out = out + "," }
+    let id = u32_at(plane_ids, i * 4usize)
+    let p = unsafe { c_call_ptr(drm.call("drmModeGetPlane"), drm.node.fd, id) }
+    let raw = drm.owned(p, "drmModeFreePlane", "cannot read plane {id}")?
+    let props = drm.properties(id, PLANE)?
+    let kind = require(props, "type")?
+    let mask = u32_at(raw.ptr, 44usize)
+    let mods = drm.import_modifiers(props, raw)?
+    out = out + "{\"id\":{id},\"kind\":{kind.value},\"possible_crtcs\":{mask},\"xrgb8888_modifiers\":["
+    var mi = 0usize
+    for mod in mods {
+      if mi != 0usize { out = out + "," }
+      out = out + "{mod}"
+      mi += 1usize
+    }
+    out = out + "]}"
+    i += 1usize
+  }
+  out + "]}"
+}

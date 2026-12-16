@@ -1,0 +1,984 @@
+module sweatc.affected
+
+// Opt-in incremental semantic checking (`check --incremental`) and affected
+// test selection (`test --affected`). Persists a verified 128-bit checksummed
+// v5 baseline storing raw hash, module interface hash, workspace dep-interface
+// key, per-item stable keys & body digests, per-item L2213 import uses,
+// isolated call-graph edges, and per-test fingerprints.
+use std.rt (
+  argc, argv, load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
+  ptr_from_int, int_from_ptr, to_u32, to_u64, to_usize, wrapping_add, wrapping_mul
+)
+use sweatc.diag (DiagEngine)
+use sweatc.cache_io (cache_read, cache_write, cache_evict_if_needed)
+use sweatc.sys (ptr_add, stat_path, write_all)
+use sweatc.mem (
+  Arena, ByteBuf, Str, U32Vec, Interner, str_lit, str_empty, str_eq, str_eq_lit, str_cmp, str_from_cstr,
+  bbuf_new, bbuf_lit, bbuf_append, bbuf_str, bbuf_u32_le, bbuf_u64_le, bbuf_u64_dec,
+  u32vec_new, u32vec_get, u32vec_push, arena_alloc, arena_calloc, arena_join_path, interner_get, memcpy_raw,
+  write_lit
+)
+use sweatc.ast (Ast, ast_get, ast_list_item, ast_list_len, NK_FN, NK_IMPL, NK_MEMBER, NK_TEST, FN_COMPTIME)
+use sweatc.lexer (TokList, toklist_get, TK_DOC, TK_SEMI, TK_LBRACE)
+use sweatc.types (Program, sym_get)
+use sweatc.cas_vcs (blake3_hex_str)
+use sweatc.sys_eff (eff_dce_mark_fn, eff_compute_reachability)
+
+const V5_HDR_LEN: USize = 96usize
+const V5_FLAG_CLEAN: U32 = 1u32
+const V5_FLAG_REALTIME: U32 = 2u32
+const V5_FLAG_CHECKING: U32 = 4u32
+
+const H128_K1: U64 = 0x9e3779b97f4a7c15u64
+const H128_K2: U64 = 0xbf58476d1ce4e5b9u64
+const H128_K3: U64 = 0x94d049bb133111ebu64
+
+struct H128 {
+  a: U64
+  b: U64
+}
+
+fn h128_zero() -> H128 {
+  H128(a: 0u64, b: 0u64)
+}
+
+fn h128_new(seed: U64) -> H128 {
+  H128(a: 0xcbf29ce484222325u64 ^ seed, b: 0x00000100000001b3u64 ^ wrapping_mul(seed, H128_K1))
+}
+
+fn h128_mix_u64(inout h: H128, v: U64) -> Unit {
+  let x = wrapping_mul(v ^ H128_K1, H128_K2)
+  h.a = wrapping_mul(h.a ^ x, H128_K3)
+  h.a = h.a ^ (h.a >> 31u64)
+  let y = wrapping_mul(wrapping_add(v, h.a), H128_K1)
+  h.b = wrapping_mul(h.b ^ y, H128_K2)
+  h.b = h.b ^ (h.b >> 29u64)
+}
+
+fn h128_bytes(inout h: H128, ptr: RawPtr, len: USize) unsafe -> Unit {
+  h128_mix_u64(inout h, to_u64(len))
+  var i: USize = 0usize
+  while i + 8usize <= len {
+    h128_mix_u64(inout h, load_u64(ptr, i))
+    i += 8usize
+  }
+  if i < len {
+    var tail: U64 = 0u64
+    var sh: U64 = 0u64
+    while i < len {
+      tail = tail | (to_u64(load_u8(ptr, i)) << sh)
+      sh += 8u64
+      i += 1usize
+    }
+    h128_mix_u64(inout h, tail)
+  }
+}
+
+fn h128_str(inout h: H128, s: Str) unsafe -> Unit {
+  h128_bytes(inout h, s.ptr, s.len)
+}
+
+fn h128_finish(h: H128) -> H128 {
+  let a1 = h.a ^ (h.a >> 30u64)
+  let a2 = wrapping_mul(a1 ^ h.b, H128_K2)
+  let a3 = a2 ^ (a2 >> 27u64)
+  let a4 = wrapping_mul(a3, H128_K3)
+  let fa = a4 ^ (a4 >> 31u64)
+  let b1 = h.b ^ (h.b >> 30u64)
+  let b2 = wrapping_mul(b1 ^ fa, H128_K3)
+  let b3 = b2 ^ (b2 >> 27u64)
+  let b4 = wrapping_mul(b3, H128_K2)
+  let fb = b4 ^ (b4 >> 31u64)
+  H128(a: fa, b: fb)
+}
+
+fn h128_of_bytes(ptr: RawPtr, len: USize) unsafe -> H128 {
+  var h = h128_new(0x53574235u64)
+  h128_bytes(inout h, ptr, len)
+  h128_finish(h)
+}
+
+fn h128_eq(x: H128, y: H128) -> Bool {
+  x.a == y.a && x.b == y.b
+}
+
+fn h128_load(p: RawPtr, off: USize) unsafe -> H128 {
+  H128(a: load_u64(p, off), b: load_u64(p, off + 8usize))
+}
+
+fn h128_store_buf(inout a: Arena, inout b: ByteBuf, h: H128) unsafe -> Unit {
+  bbuf_u64_le(inout a, inout b, h.a)
+  bbuf_u64_le(inout a, inout b, h.b)
+}
+
+fn h128_to_str16(inout a: Arena, h: H128) unsafe -> Str {
+  let p = arena_alloc(inout a, 16usize)
+  store_u64(p, 0usize, h.a)
+  store_u64(p, 8usize, h.b)
+  Str(ptr: p, len: 16usize)
+}
+
+fn h128_ptr_eq(p1: RawPtr, p2: RawPtr) unsafe -> Bool {
+  load_u64(p1, 0usize) == load_u64(p2, 0usize) && load_u64(p1, 8usize) == load_u64(p2, 8usize)
+}
+
+pub struct Affected {
+  pub path: Str
+  cache_dir: Str
+  checking: Bool
+  common_h: H128
+  raw_h: H128
+  dep_h: H128
+  pub ids: U32Vec
+  keys: ByteBuf
+  digests: ByteBuf
+  old: Str
+  old_loaded: Bool
+  old_valid: Bool
+  old_clean: Bool
+  old_has_rt: Bool
+  old_raw_hash: H128
+  old_iface_hash: H128
+  old_dep_key: H128
+  pub old_n_items: USize
+  old_n_imp: USize
+  old_n_edges: USize
+  old_n_tests: USize
+  old_items_off: USize
+  old_imp_off: USize
+  old_edges_off: USize
+  old_tests_off: USize
+  cur_raw_hash: H128
+  cur_iface_hash: H128
+  cur_dep_key: H128
+  raw_finalized: Bool
+  iface_finalized: Bool
+  pub iface_match: Bool
+  pub dirty_count: USize
+  pub dirty: RawPtr
+  pub affected_mask: RawPtr
+  new_to_old: RawPtr
+  old_to_new: RawPtr
+  pub replay_imp: U32Vec
+  save_imp_uses: U32Vec
+  save_edges: U32Vec
+  save_tests: ByteBuf
+  has_realtime: Bool
+  bodies_checked: USize
+  has_dep_iface: Bool
+  snapshot_ready: Bool
+}
+
+fn framed(inout a: Arena, inout b: ByteBuf, s: Str) unsafe -> Unit {
+  bbuf_u64_le(inout a, inout b, to_u64(s.len))
+  bbuf_str(inout a, inout b, s)
+}
+
+pub fn affected_new(inout a: Arena, enabled: Bool, dir: Str, root: Str, manifest: Str, member: Str, checking: Bool) unsafe io -> Affected {
+  let z = ptr_from_int(0usize)
+  let hz = h128_zero()
+  var ctx = Affected(
+    path: str_empty(), cache_dir: str_empty(), checking: checking,
+    common_h: h128_new(1u64), raw_h: h128_new(2u64), dep_h: h128_new(3u64),
+    ids: u32vec_new(inout a, 0usize),
+    keys: bbuf_new(inout a, 0usize), digests: bbuf_new(inout a, 0usize),
+    old: str_empty(), old_loaded: false, old_valid: false, old_clean: false, old_has_rt: false,
+    old_raw_hash: hz, old_iface_hash: hz, old_dep_key: hz,
+    old_n_items: 0usize, old_n_imp: 0usize, old_n_edges: 0usize, old_n_tests: 0usize,
+    old_items_off: 0usize, old_imp_off: 0usize, old_edges_off: 0usize, old_tests_off: 0usize,
+    cur_raw_hash: hz, cur_iface_hash: hz, cur_dep_key: hz,
+    raw_finalized: false, iface_finalized: false,
+    iface_match: false, dirty_count: 0usize,
+    dirty: z, affected_mask: z, new_to_old: z, old_to_new: z,
+    replay_imp: u32vec_new(inout a, 0usize), save_imp_uses: u32vec_new(inout a, 0usize),
+    save_edges: u32vec_new(inout a, 0usize), save_tests: bbuf_new(inout a, 0usize),
+    has_realtime: false, bodies_checked: 0usize, has_dep_iface: false, snapshot_ready: false
+  )
+  if !enabled { return ctx }
+
+  // Keep separate baselines for filters, packages, workspace members,
+  // target features and build options. Normalize CLI flag order so
+  // `--affected --features a` and `--features a --affected` share one key.
+  var key = bbuf_new(inout a, 256usize)
+  bbuf_lit(inout a, inout key, "sweat-baseline-v5b")
+  framed(inout a, inout key, root)
+  framed(inout a, inout key, member)
+  let ac = argc()
+  let norm_ptr = arena_alloc(inout a, (ac + 2usize) * 16usize)
+  var norm_len: USize = 0usize
+  var i: USize = 1usize
+  while i < ac {
+    let arg = str_from_cstr(argv(i))
+    if str_eq_lit(arg, "--filter") || str_eq_lit(arg, "--features") || str_eq_lit(arg, "--cache-dir") || str_eq_lit(arg, "-p") || str_eq_lit(arg, "--package") {
+      var fb = bbuf_new(inout a, 64usize)
+      bbuf_str(inout a, inout fb, arg)
+      bbuf_lit(inout a, inout fb, "=")
+      i += 1usize
+      if i < ac { bbuf_str(inout a, inout fb, str_from_cstr(argv(i))) }
+      store_u64(norm_ptr, norm_len * 16usize + 0usize, to_u64(int_from_ptr(fb.ptr)))
+      store_u64(norm_ptr, norm_len * 16usize + 8usize, to_u64(fb.len))
+      norm_len += 1usize
+    } else if str_eq_lit(arg, "--color") || str_eq_lit(arg, "-j") || str_eq_lit(arg, "--jobs") {
+      i += 1usize
+    } else if !str_eq_lit(arg, "--json") && !str_eq_lit(arg, "--human") && !str_eq_lit(arg, "--sarif") {
+      store_u64(norm_ptr, norm_len * 16usize + 0usize, to_u64(int_from_ptr(arg.ptr)))
+      store_u64(norm_ptr, norm_len * 16usize + 8usize, to_u64(arg.len))
+      norm_len += 1usize
+    }
+    i += 1usize
+  }
+  /* Insertion-sort normalized flag entries for order independence */
+  var si: USize = 1usize
+  while si < norm_len {
+    let sp = load_u64(norm_ptr, si * 16usize + 0usize)
+    let sl = load_u64(norm_ptr, si * 16usize + 8usize)
+    let cur_s = Str(ptr: ptr_from_int(to_usize(sp)), len: to_usize(sl))
+    var sj = si
+    while sj > 0usize {
+      let pp = load_u64(norm_ptr, (sj - 1usize) * 16usize + 0usize)
+      let pl = load_u64(norm_ptr, (sj - 1usize) * 16usize + 8usize)
+      let prev_s = Str(ptr: ptr_from_int(to_usize(pp)), len: to_usize(pl))
+      if str_cmp(prev_s, cur_s) <= 0 { break }
+      store_u64(norm_ptr, sj * 16usize + 0usize, pp)
+      store_u64(norm_ptr, sj * 16usize + 8usize, pl)
+      sj -= 1usize
+    }
+    store_u64(norm_ptr, sj * 16usize + 0usize, sp)
+    store_u64(norm_ptr, sj * 16usize + 8usize, sl)
+    si += 1usize
+  }
+  var ki: USize = 0usize
+  while ki < norm_len {
+    let ks = Str(ptr: ptr_from_int(to_usize(load_u64(norm_ptr, ki * 16usize + 0usize))), len: to_usize(load_u64(norm_ptr, ki * 16usize + 8usize)))
+    framed(inout a, inout key, ks)
+    ki += 1usize
+  }
+  let id = blake3_hex_str(inout a, key.ptr, key.len)
+  let base = if dir.len > 0usize { dir } else { arena_join_path(inout a, root, str_lit(".sweat/cache")) }
+  ctx.cache_dir = base
+  let group = if checking { str_lit("checks") } else { str_lit("affected") }
+  ctx.path = arena_join_path(inout a, arena_join_path(inout a, base, group), id)
+  let st = arena_calloc(inout a, 256usize)
+  if stat_path(str_lit("/proc/self/exe").ptr, st, 0) != 0 {
+    ctx.path = str_empty()
+    return ctx
+  }
+  // Compiler inode, size and nanosecond mtime include its embedded stdlib.
+  var mh = h128_new(0x11223344u64)
+  h128_str(inout mh, id)
+  h128_str(inout mh, manifest)
+  h128_mix_u64(inout mh, load_u64(st, 8usize))
+  h128_mix_u64(inout mh, load_u64(st, 48usize))
+  h128_mix_u64(inout mh, load_u64(st, 88usize))
+  h128_mix_u64(inout mh, load_u64(st, 96usize))
+  let meta_h = h128_finish(mh)
+  var ch = ctx.common_h
+  h128_mix_u64(inout ch, meta_h.a)
+  h128_mix_u64(inout ch, meta_h.b)
+  ctx.common_h = ch
+  var rh = ctx.raw_h
+  h128_mix_u64(inout rh, meta_h.a)
+  h128_mix_u64(inout rh, meta_h.b)
+  ctx.raw_h = rh
+  var dh = ctx.dep_h
+  h128_mix_u64(inout dh, meta_h.a)
+  h128_mix_u64(inout dh, meta_h.b)
+  ctx.dep_h = dh
+  ctx
+}
+
+// Include the resolved module identity and lint policy even for dependencies
+// whose manifests are outside the root package.
+pub fn baseline_input(inout a: Arena, inout ctx: Affected, fp: Str, dm: Str, owner: Str, lints: U32, source: Str, dep_iface: Str) unsafe -> Unit {
+  if ctx.path.len == 0usize { return }
+  var ih = h128_new(0x22334455u64)
+  h128_str(inout ih, fp)
+  h128_str(inout ih, dm)
+  h128_str(inout ih, owner)
+  h128_mix_u64(inout ih, to_u64(lints))
+  let id_h = h128_finish(ih)
+
+  var ch = ctx.common_h
+  h128_mix_u64(inout ch, id_h.a)
+  h128_mix_u64(inout ch, id_h.b)
+  ctx.common_h = ch
+
+  let src_h = h128_of_bytes(source.ptr, source.len)
+  var rh = ctx.raw_h
+  h128_mix_u64(inout rh, id_h.a)
+  h128_mix_u64(inout rh, id_h.b)
+  h128_mix_u64(inout rh, src_h.a)
+  h128_mix_u64(inout rh, src_h.b)
+  ctx.raw_h = rh
+
+  var dh = ctx.dep_h
+  h128_mix_u64(inout dh, id_h.a)
+  h128_mix_u64(inout dh, id_h.b)
+  if dep_iface.len == 16usize {
+    ctx.has_dep_iface = true
+    h128_mix_u64(inout dh, 1u64)
+    h128_mix_u64(inout dh, load_u64(dep_iface.ptr, 0usize))
+    h128_mix_u64(inout dh, load_u64(dep_iface.ptr, 8usize))
+  } else {
+    h128_mix_u64(inout dh, 2u64)
+    h128_mix_u64(inout dh, src_h.a)
+    h128_mix_u64(inout dh, src_h.b)
+  }
+  ctx.dep_h = dh
+}
+
+// Stream token kinds and source bytes directly into a 128-bit rolling hash
+// (zero intermediate ByteBuf allocation or copying).
+fn tokens_until_h128(ref tl: TokList, inout at: USize, end: USize, keep_doc: Bool, inout h: H128) unsafe -> Unit {
+  while at < tl.len {
+    let t = toklist_get(tl, at)
+    let off = to_usize(t.s_byte)
+    if off >= end { break }
+    at += 1usize
+    if t.kind == TK_DOC && !keep_doc { continue }
+    let n = to_usize(t.e_byte) - off
+    h128_mix_u64(inout h, (to_u64(t.kind) << 32u64) | to_u64(n))
+    h128_bytes(inout h, ptr_add(tl.src_ptr, off), n)
+  }
+}
+
+fn impl_header_h128(ref tl: TokList, start_at: USize, item_end: USize) unsafe -> H128 {
+  var h = h128_new(0x33445566u64)
+  var p = start_at
+  while p < tl.len {
+    let t = toklist_get(tl, p)
+    let off = to_usize(t.s_byte)
+    if off >= item_end || t.kind == TK_LBRACE { break }
+    p += 1usize
+    if t.kind == TK_DOC { continue }
+    let n = to_usize(t.e_byte) - off
+    h128_mix_u64(inout h, (to_u64(t.kind) << 32u64) | to_u64(n))
+    h128_bytes(inout h, ptr_add(tl.src_ptr, off), n)
+  }
+  h128_finish(h)
+}
+
+/* O(1) open-addressed per-file symbol occurrence counter: entry = (sym: u32, count: u32). */
+fn sym_next_ord(ht: RawPtr, mask: USize, sym: U32) unsafe -> U32 {
+  let key = if sym == 0u32 { 0xffffffffu32 } else { sym }
+  var sl = to_usize(wrapping_mul(to_u64(key), H128_K1) >> 32u64) & mask
+  loop {
+    let cur = load_u32(ht, sl * 8usize)
+    if cur == 0u32 {
+      store_u32(ht, sl * 8usize, key)
+      store_u32(ht, sl * 8usize + 4usize, 1u32)
+      return 0u32
+    }
+    if cur == key {
+      let c = load_u32(ht, sl * 8usize + 4usize)
+      store_u32(ht, sl * 8usize + 4usize, c + 1u32)
+      return c
+    }
+    sl = (sl + 1usize) & mask
+  }
+}
+
+pub fn affected_source(inout a: Arena, inout ctx: Affected, ref it: Interner, ref ast: Ast, module_id: U32, ref tl: TokList) unsafe -> Unit {
+  if ctx.path.len == 0usize { return }
+  let items = ast_get(ast, module_id).c
+  let n_top = ast_list_len(ast, items)
+  let keep_doc = ctx.checking
+  var at: USize = 0usize
+  var i: USize = 0usize
+  var shared = h128_new(0x44556677u64)
+  h128_str(inout shared, tl.file)
+  var ht_cap: USize = 32usize
+  while ht_cap < n_top * 4usize { ht_cap *= 2usize }
+  let sym_ht = arena_calloc(inout a, ht_cap * 8usize)
+  let sym_mask = ht_cap - 1usize
+  while i < n_top {
+    let id = ast_list_item(ast, items, i)
+    let item = ast_get(ast, id)
+    i += 1usize
+    // Isolate non-generic `impl` method bodies as well as top-level fns and tests.
+    if item.kind == NK_IMPL && item.a == 0u32 && item.d != 0u32 {
+      let cur_off = if at < tl.len { to_usize(toklist_get(tl, at).s_byte) } else { tl.src_len }
+      if to_usize(item.s_byte) >= cur_off {
+        tokens_until_h128(tl, inout at, to_usize(item.s_byte), keep_doc, inout shared)
+        let ihdr = impl_header_h128(tl, at, to_usize(item.e_byte))
+        let mc = ast_list_len(ast, item.d)
+        var mi: USize = 0usize
+        while mi < mc {
+          let mem_id = ast_list_item(ast, item.d, mi)
+          let mn = ast_get(ast, mem_id)
+          mi += 1usize
+          if mn.kind != NK_MEMBER || mn.b == 0u32 { continue }
+          if ast_get(ast, mn.a).a != 0u32 { continue } /* generic method */
+          let mblk = ast_get(ast, mn.b)
+          if ast_list_len(ast, mblk.a) > 0usize { continue } /* contracts */
+          let mcur = if at < tl.len { to_usize(toklist_get(tl, at).s_byte) } else { tl.src_len }
+          if to_usize(mblk.s_byte) < mcur || to_usize(mn.e_byte) <= to_usize(mblk.s_byte) { continue }
+          tokens_until_h128(tl, inout at, to_usize(mblk.s_byte), keep_doc, inout shared)
+          var bh = h128_new(0x55667788u64)
+          h128_str(inout bh, tl.file)
+          h128_mix_u64(inout bh, to_u64(mn.kind))
+          if mn.sym != 0u32 { h128_str(inout bh, interner_get(it, mn.sym)) }
+          tokens_until_h128(tl, inout at, to_usize(mn.e_byte), keep_doc, inout bh)
+          let mhash = h128_finish(bh)
+          var kh = h128_new(0x66778899u64)
+          h128_str(inout kh, tl.file)
+          h128_mix_u64(inout kh, 1u64)
+          h128_mix_u64(inout kh, ihdr.a)
+          h128_mix_u64(inout kh, ihdr.b)
+          if mn.sym != 0u32 { h128_str(inout kh, interner_get(it, mn.sym)) }
+          h128_mix_u64(inout kh, to_u64(sym_next_ord(sym_ht, sym_mask, mn.sym)))
+          let mkey = h128_finish(kh)
+          u32vec_push(inout a, inout ctx.ids, mem_id)
+          h128_store_buf(inout a, inout ctx.keys, mkey)
+          h128_store_buf(inout a, inout ctx.digests, mhash)
+        }
+      }
+      continue
+    }
+    // Generic instantiations, declarations, constants, compile-time
+    // code and contracts (including generated examples) invalidate the suite.
+    var start = item.s_byte
+    if item.kind == NK_FN {
+      if (item.flags & FN_COMPTIME) != 0u32 || ast_get(ast, item.a).a != 0u32 { continue }
+      let block = ast_get(ast, item.b)
+      if ast_list_len(ast, block.a) > 0usize { continue }
+      start = block.s_byte
+    } else if item.kind != NK_TEST { continue }
+    tokens_until_h128(tl, inout at, to_usize(start), keep_doc, inout shared)
+    var bh = h128_new(0x55667788u64)
+    h128_str(inout bh, tl.file)
+    h128_mix_u64(inout bh, to_u64(item.kind))
+    if item.sym != 0u32 { h128_str(inout bh, interner_get(it, item.sym)) }
+    tokens_until_h128(tl, inout at, to_usize(item.e_byte), keep_doc, inout bh)
+    if item.kind == NK_TEST && at < tl.len && toklist_get(tl, at).kind == TK_SEMI { at += 1usize }
+    let dhash = h128_finish(bh)
+    var kh = h128_new(0x66778899u64)
+    h128_str(inout kh, tl.file)
+    let ktag: U64 = if item.kind == NK_FN { 2u64 } else { 3u64 }
+    h128_mix_u64(inout kh, ktag)
+    if item.sym != 0u32 { h128_str(inout kh, interner_get(it, item.sym)) }
+    h128_mix_u64(inout kh, to_u64(sym_next_ord(sym_ht, sym_mask, item.sym)))
+    let ikey = h128_finish(kh)
+    u32vec_push(inout a, inout ctx.ids, id)
+    h128_store_buf(inout a, inout ctx.keys, ikey)
+    h128_store_buf(inout a, inout ctx.digests, dhash)
+  }
+  tokens_until_h128(tl, inout at, tl.src_len + 1usize, keep_doc, inout shared)
+  let sh = h128_finish(shared)
+  var ch = ctx.common_h
+  h128_mix_u64(inout ch, sh.a)
+  h128_mix_u64(inout ch, sh.b)
+  ctx.common_h = ch
+}
+
+// Cache files contain a 16-byte H128 checksum followed by a compact binary v5
+// payload (96B header + 32B/item + 12B/imp_use + 8B/edge + 32B/test).
+fn affected_load_old(inout a: Arena, inout ctx: Affected, st: RawPtr) unsafe io -> Unit {
+  if ctx.old_loaded || ctx.path.len == 0usize { return }
+  ctx.old_loaded = true
+  let data = cache_read(inout a, ctx.path, 67108864usize, st)
+  if data.len < 16usize + V5_HDR_LEN { return }
+  let content = Str(ptr: ptr_add(data.ptr, 16usize), len: data.len - 16usize)
+  let expected_cs = h128_load(data.ptr, 0usize)
+  let actual_cs = h128_of_bytes(content.ptr, content.len)
+  if !h128_eq(expected_cs, actual_cs) { return }
+  let p = content.ptr
+  if load_u8(p, 0usize) != 83u8 || load_u8(p, 1usize) != 87u8 || load_u8(p, 2usize) != 66u8 || load_u8(p, 3usize) != 54u8 { return }
+  if load_u32(p, 4usize) != 0u32 { return }
+  let flags = load_u32(p, 56usize)
+  let n_items = to_usize(load_u32(p, 60usize))
+  let n_imp = to_usize(load_u32(p, 64usize))
+  let n_edges = to_usize(load_u32(p, 68usize))
+  let n_tests = to_usize(load_u32(p, 72usize))
+  if n_items > 1000000usize || n_imp > 4000000usize || n_edges > 4000000usize || n_tests > 1000000usize { return }
+  let items_off = V5_HDR_LEN
+  let imp_off = items_off + n_items * 32usize
+  let edges_off = imp_off + n_imp * 12usize
+  let tests_off = edges_off + n_edges * 8usize
+  let total = tests_off + n_tests * 32usize
+  if content.len != total { return }
+  ctx.old = content
+  ctx.old_valid = true
+  ctx.old_clean = (flags & V5_FLAG_CLEAN) != 0u32
+  ctx.old_has_rt = (flags & V5_FLAG_REALTIME) != 0u32
+  ctx.old_raw_hash = h128_load(p, 8usize)
+  ctx.old_iface_hash = h128_load(p, 24usize)
+  ctx.old_dep_key = h128_load(p, 40usize)
+  ctx.old_n_items = n_items
+  ctx.old_n_imp = n_imp
+  ctx.old_n_edges = n_edges
+  ctx.old_n_tests = n_tests
+  ctx.old_items_off = items_off
+  ctx.old_imp_off = imp_off
+  ctx.old_edges_off = edges_off
+  ctx.old_tests_off = tests_off
+}
+
+fn ensure_raw_hashes(inout ctx: Affected) unsafe -> Unit {
+  if !ctx.raw_finalized {
+    ctx.cur_raw_hash = h128_finish(ctx.raw_h)
+    let dk = if ctx.has_dep_iface { h128_finish(ctx.dep_h) } else { h128_zero() }
+    ctx.cur_dep_key = dk
+    ctx.raw_finalized = true
+  }
+}
+
+// Tier-1 exact raw-byte hit for `check --incremental`.
+pub fn check_hit(inout a: Arena, inout ctx: Affected, st: RawPtr) unsafe io -> Bool {
+  if ctx.path.len == 0usize { return false }
+  ensure_raw_hashes(inout ctx)
+  affected_load_old(inout a, inout ctx, st)
+  ctx.old_valid && ctx.old_clean && h128_eq(ctx.cur_raw_hash, ctx.old_raw_hash)
+}
+
+// Workspace dependent interface hit for `check --incremental --workspace`:
+// own files are unchanged AND every workspace dependency passed cleanly with
+// an identical exported interface hash (and this crate has no `@realtime`).
+pub fn check_dep_iface_hit(inout a: Arena, inout ctx: Affected, st: RawPtr) unsafe io -> Bool {
+  if ctx.path.len == 0usize || !ctx.has_dep_iface { return false }
+  ensure_raw_hashes(inout ctx)
+  affected_load_old(inout a, inout ctx, st)
+  ctx.old_valid && ctx.old_clean && !ctx.old_has_rt && h128_eq(ctx.cur_dep_key, ctx.old_dep_key)
+}
+
+// Refresh raw_hash (and dep_key) in an existing valid clean v5 baseline without
+// re-running sema (used on dep-interface hits and trivia-only check hits).
+pub fn affected_refresh_raw(inout a: Arena, ref ctx: Affected, st: RawPtr, scratch: RawPtr) unsafe io -> Unit {
+  if ctx.path.len == 0usize || !ctx.old_valid || !ctx.raw_finalized { return }
+  var payload = bbuf_new(inout a, ctx.old.len)
+  bbuf_append(inout a, inout payload, ctx.old.ptr, ctx.old.len)
+  store_u64(payload.ptr, 8usize, ctx.cur_raw_hash.a)
+  store_u64(payload.ptr, 16usize, ctx.cur_raw_hash.b)
+  if ctx.has_dep_iface {
+    store_u64(payload.ptr, 40usize, ctx.cur_dep_key.a)
+    store_u64(payload.ptr, 48usize, ctx.cur_dep_key.b)
+  }
+  let cs = h128_of_bytes(payload.ptr, payload.len)
+  var out = bbuf_new(inout a, payload.len + 16usize)
+  h128_store_buf(inout a, inout out, cs)
+  bbuf_append(inout a, inout out, payload.ptr, payload.len)
+  let _ = cache_write(inout a, ctx.path, Str(ptr: out.ptr, len: out.len), st, scratch)
+}
+
+pub fn affected_iface_hash(inout a: Arena, ref ctx: Affected) unsafe -> Str {
+  if ctx.iface_finalized { return h128_to_str16(inout a, ctx.cur_iface_hash) }
+  if ctx.old_valid { return h128_to_str16(inout a, ctx.old_iface_hash) }
+  str_empty()
+}
+
+fn print_selection(inout a: Arena, json: Bool, count: USize, skipped: USize) unsafe io -> Unit {
+  if !json {
+    var msg = bbuf_new(inout a, 96usize)
+    bbuf_lit(inout a, inout msg, "affected tests: ")
+    bbuf_u64_dec(inout a, inout msg, to_u64(count - skipped))
+    bbuf_lit(inout a, inout msg, " selected, ")
+    bbuf_u64_dec(inout a, inout msg, to_u64(skipped))
+    bbuf_lit(inout a, inout msg, " unchanged\n")
+    let _ = write_all(1, msg.ptr, msg.len)
+  }
+}
+
+pub fn affected_print_iface_trace(inout a: Arena, member: Str, checked: USize, total: USize) unsafe io -> Unit {
+  var msg = bbuf_new(inout a, 96usize)
+  bbuf_lit(inout a, inout msg, "sweat: cache hit iface")
+  if member.len > 0usize {
+    bbuf_lit(inout a, inout msg, " ")
+    bbuf_str(inout a, inout msg, member)
+  }
+  bbuf_lit(inout a, inout msg, " (")
+  bbuf_u64_dec(inout a, inout msg, to_u64(checked))
+  bbuf_lit(inout a, inout msg, "/")
+  bbuf_u64_dec(inout a, inout msg, to_u64(total))
+  bbuf_lit(inout a, inout msg, " bodies)\n")
+  let _ = write_all(2, msg.ptr, msg.len)
+}
+
+// Tier-1 exact raw-byte hit for `test --affected`.
+pub fn affected_probe(inout a: Arena, inout ctx: Affected, ref de: DiagEngine, json: Bool, trace: Bool, st: RawPtr, inout unchanged: USize) unsafe io -> Bool {
+  if ctx.path.len == 0usize { return false }
+  ensure_raw_hashes(inout ctx)
+  affected_load_old(inout a, inout ctx, st)
+  if de.warn_count > 0u32 || de.out_buf.len > 0usize { return false }
+  if !ctx.old_valid || !ctx.old_clean || !h128_eq(ctx.cur_raw_hash, ctx.old_raw_hash) { return false }
+  let count = ctx.old_n_tests
+  unchanged += count
+  if count > 0usize { print_selection(inout a, json, count, count) }
+  if trace { write_lit(2, "sweat: cache hit affected\n") }
+  true
+}
+
+fn find_old_item_by_key(ref ctx: Affected, key_ptr: RawPtr, hint: USize, ht_ptr: RawPtr, ht_mask: USize) unsafe -> USize {
+  let old_base = ptr_add(ctx.old.ptr, ctx.old_items_off)
+  if hint < ctx.old_n_items && h128_ptr_eq(key_ptr, ptr_add(old_base, hint * 32usize)) {
+    return hint
+  }
+  if int_from_ptr(ht_ptr) == 0usize { return 0xffffffffusize }
+  var slot = to_usize(load_u64(key_ptr, 0usize)) & ht_mask
+  loop {
+    let v = load_u32(ht_ptr, slot * 4usize)
+    if v == 0u32 { return 0xffffffffusize }
+    let idx = to_usize(v - 1u32)
+    if h128_ptr_eq(key_ptr, ptr_add(old_base, idx * 32usize)) { return idx }
+    slot = (slot + 1usize) & ht_mask
+  }
+}
+
+// Finalize `cur_iface_hash` after all `affected_source` calls and match per-item
+// keys/digests against the loaded clean v5 baseline.
+pub fn affected_prepare_sema(inout a: Arena, inout ctx: Affected, node_count: U32) unsafe -> RawPtr {
+  let node_to_item = arena_calloc(inout a, (to_usize(node_count) + 1usize) * 4usize)
+  if ctx.path.len == 0usize { return node_to_item }
+  ensure_raw_hashes(inout ctx)
+  ctx.cur_iface_hash = h128_finish(ctx.common_h)
+  ctx.iface_finalized = true
+  let n_cur = ctx.ids.len
+  var i: USize = 0usize
+  while i < n_cur {
+    let nid = u32vec_get(ctx.ids, i)
+    if nid < node_count {
+      store_u32(node_to_item, to_usize(nid) * 4usize, to_u32(i + 1usize))
+    }
+    i += 1usize
+  }
+  ctx.dirty = arena_calloc(inout a, n_cur + 1usize)
+  ctx.affected_mask = arena_calloc(inout a, n_cur + 1usize)
+  ctx.dirty_count = n_cur
+  if !ctx.old_valid || !ctx.old_clean || ctx.old_has_rt || !h128_eq(ctx.cur_iface_hash, ctx.old_iface_hash) {
+    i = 0usize
+    while i < n_cur {
+      store_u8(ctx.dirty, i, 1u8)
+      store_u8(ctx.affected_mask, i, 1u8)
+      i += 1usize
+    }
+    return node_to_item
+  }
+  ctx.iface_match = true
+  ctx.dirty_count = 0usize
+  ctx.new_to_old = arena_alloc(inout a, (n_cur + 1usize) * 4usize)
+  ctx.old_to_new = arena_alloc(inout a, (ctx.old_n_items + 1usize) * 4usize)
+  i = 0usize
+  while i < ctx.old_n_items {
+    store_u32(ctx.old_to_new, i * 4usize, 0xffffffffu32)
+    i += 1usize
+  }
+  var ht_ptr = ptr_from_int(0usize)
+  var ht_mask: USize = 0usize
+  let old_base = ptr_add(ctx.old.ptr, ctx.old_items_off)
+  i = 0usize
+  while i < n_cur {
+    let cur_k = ptr_add(ctx.keys.ptr, i * 16usize)
+    let cur_d = ptr_add(ctx.digests.ptr, i * 16usize)
+    var oi = 0xffffffffusize
+    if i < ctx.old_n_items && h128_ptr_eq(cur_k, ptr_add(old_base, i * 32usize)) {
+      oi = i
+    } else {
+      if int_from_ptr(ht_ptr) == 0usize && ctx.old_n_items > 0usize {
+        var cap: USize = 16usize
+        while cap < ctx.old_n_items * 2usize { cap *= 2usize }
+        ht_ptr = arena_calloc(inout a, cap * 4usize)
+        ht_mask = cap - 1usize
+        var hi: USize = 0usize
+        while hi < ctx.old_n_items {
+          var sl = to_usize(load_u64(ptr_add(old_base, hi * 32usize), 0usize)) & ht_mask
+          while load_u32(ht_ptr, sl * 4usize) != 0u32 { sl = (sl + 1usize) & ht_mask }
+          store_u32(ht_ptr, sl * 4usize, to_u32(hi + 1usize))
+          hi += 1usize
+        }
+      }
+      oi = find_old_item_by_key(ctx, cur_k, i, ht_ptr, ht_mask)
+    }
+    store_u32(ctx.new_to_old, i * 4usize, to_u32(oi))
+    if oi != 0xffffffffusize {
+      store_u32(ctx.old_to_new, oi * 4usize, to_u32(i))
+      if h128_ptr_eq(cur_d, ptr_add(old_base, oi * 32usize + 16usize)) {
+        store_u8(ctx.dirty, i, 0u8)
+      } else {
+        store_u8(ctx.dirty, i, 1u8)
+        store_u8(ctx.affected_mask, i, 1u8)
+        ctx.dirty_count += 1usize
+      }
+    } else {
+      store_u8(ctx.dirty, i, 1u8)
+      store_u8(ctx.affected_mask, i, 1u8)
+      ctx.dirty_count += 1usize
+    }
+    i += 1usize
+  }
+
+  /* Remap cached L2213 import uses for unchanged surviving items. */
+  ctx.replay_imp = u32vec_new(inout a, ctx.old_n_imp * 3usize + 4usize)
+  let imp_base = ptr_add(ctx.old.ptr, ctx.old_imp_off)
+  var ii: USize = 0usize
+  while ii < ctx.old_n_imp {
+    let o_item = to_usize(load_u32(imp_base, ii * 12usize + 0usize))
+    if o_item < ctx.old_n_items {
+      let n_item = load_u32(ctx.old_to_new, o_item * 4usize)
+      if n_item != 0xffffffffu32 && load_u8(ctx.dirty, to_usize(n_item)) == 0u8 {
+        u32vec_push(inout a, inout ctx.replay_imp, n_item)
+        u32vec_push(inout a, inout ctx.replay_imp, load_u32(imp_base, ii * 12usize + 4usize))
+        u32vec_push(inout a, inout ctx.replay_imp, load_u32(imp_base, ii * 12usize + 8usize))
+      }
+    }
+    ii += 1usize
+  }
+
+  /* For `test --affected`: reverse-BFS over cached call edges to find every
+     test and caller transitively affected by dirty items BEFORE Pass 4 runs. */
+  if !ctx.checking && ctx.old_n_edges > 0usize && ctx.dirty_count > 0usize {
+    let rev_head = arena_alloc(inout a, (n_cur + 1usize) * 4usize)
+    i = 0usize
+    while i <= n_cur {
+      store_u32(rev_head, i * 4usize, 0xffffffffu32)
+      i += 1usize
+    }
+    let rev_src = arena_alloc(inout a, (ctx.old_n_edges + 1usize) * 4usize)
+    let rev_nxt = arena_alloc(inout a, (ctx.old_n_edges + 1usize) * 4usize)
+    let ebase = ptr_add(ctx.old.ptr, ctx.old_edges_off)
+    var ec: USize = 0usize
+    var ei: USize = 0usize
+    while ei < ctx.old_n_edges {
+      let os = to_usize(load_u32(ebase, ei * 8usize + 0usize))
+      let od = to_usize(load_u32(ebase, ei * 8usize + 4usize))
+      if os < ctx.old_n_items && od < ctx.old_n_items {
+        let ns = load_u32(ctx.old_to_new, os * 4usize)
+        let nd = load_u32(ctx.old_to_new, od * 4usize)
+        if ns != 0xffffffffu32 && nd != 0xffffffffu32 {
+          store_u32(rev_src, ec * 4usize, ns)
+          store_u32(rev_nxt, ec * 4usize, load_u32(rev_head, to_usize(nd) * 4usize))
+          store_u32(rev_head, to_usize(nd) * 4usize, to_u32(ec))
+          ec += 1usize
+        }
+      }
+      ei += 1usize
+    }
+    var q = u32vec_new(inout a, ctx.dirty_count + 16usize)
+    i = 0usize
+    while i < n_cur {
+      if load_u8(ctx.affected_mask, i) != 0u8 { u32vec_push(inout a, inout q, to_u32(i)) }
+      i += 1usize
+    }
+    var qh: USize = 0usize
+    while qh < q.len {
+      let cur_d = to_usize(u32vec_get(q, qh))
+      qh += 1usize
+      var e = load_u32(rev_head, cur_d * 4usize)
+      while e != 0xffffffffu32 {
+        let src = to_usize(load_u32(rev_src, to_usize(e) * 4usize))
+        if load_u8(ctx.affected_mask, src) == 0u8 {
+          store_u8(ctx.affected_mask, src, 1u8)
+          u32vec_push(inout a, inout q, to_u32(src))
+        }
+        e = load_u32(rev_nxt, to_usize(e) * 4usize)
+      }
+    }
+  }
+  node_to_item
+}
+
+pub fn check_trivia_hit(ref ctx: Affected) unsafe -> Bool {
+  ctx.checking && ctx.iface_match && ctx.dirty_count == 0usize
+}
+
+// Merge Pass-4 outputs (checked items' import uses and edges) with carried-forward
+// edges of unchecked unchanged items so the saved v5 baseline stays complete.
+pub fn affected_finish_sema(
+  inout a: Arena, inout ctx: Affected, checked_items: RawPtr,
+  ref out_imp_uses: U32Vec, ref out_edges: U32Vec, has_rt: Bool, bodies_checked: USize
+) unsafe -> Unit {
+  if ctx.path.len == 0usize { return }
+  ctx.has_realtime = has_rt
+  ctx.bodies_checked = bodies_checked
+  ctx.save_imp_uses = out_imp_uses
+  ctx.save_edges = out_edges
+  if ctx.iface_match && !ctx.checking && ctx.old_n_edges > 0usize {
+    let ebase = ptr_add(ctx.old.ptr, ctx.old_edges_off)
+    var ei: USize = 0usize
+    while ei < ctx.old_n_edges {
+      let os = to_usize(load_u32(ebase, ei * 8usize + 0usize))
+      let od = to_usize(load_u32(ebase, ei * 8usize + 4usize))
+      if os < ctx.old_n_items && od < ctx.old_n_items {
+        let ns = load_u32(ctx.old_to_new, os * 4usize)
+        let nd = load_u32(ctx.old_to_new, od * 4usize)
+        if ns != 0xffffffffu32 && nd != 0xffffffffu32 && load_u8(checked_items, to_usize(ns)) == 0u8 {
+          u32vec_push(inout a, inout ctx.save_edges, ns)
+          u32vec_push(inout a, inout ctx.save_edges, nd)
+        }
+      }
+      ei += 1usize
+    }
+  }
+  ctx.snapshot_ready = true
+}
+
+fn find_old_test_fp(ref ctx: Affected, key_ptr: RawPtr, hint: USize) unsafe -> RawPtr {
+  if !ctx.old_valid || ctx.old_n_tests == 0usize { return ptr_from_int(0usize) }
+  let tbase = ptr_add(ctx.old.ptr, ctx.old_tests_off)
+  if hint < ctx.old_n_tests {
+    let rec_h = ptr_add(tbase, hint * 32usize)
+    if h128_ptr_eq(key_ptr, rec_h) { return ptr_add(rec_h, 16usize) }
+  }
+  var i: USize = 0usize
+  while i < ctx.old_n_tests {
+    let rec = ptr_add(tbase, i * 32usize)
+    if h128_ptr_eq(key_ptr, rec) { return ptr_add(rec, 16usize) }
+    i += 1usize
+  }
+  ptr_from_int(0usize)
+}
+
+fn old_tests_contains_fp(ref ctx: Affected, fp: H128) unsafe -> Bool {
+  if !ctx.old_valid || ctx.old_n_tests == 0usize { return false }
+  let tbase = ptr_add(ctx.old.ptr, ctx.old_tests_off)
+  var i: USize = 0usize
+  while i < ctx.old_n_tests {
+    if h128_eq(fp, h128_load(tbase, i * 32usize + 16usize)) { return true }
+    i += 1usize
+  }
+  false
+}
+
+pub fn affected_select(inout a: Arena, inout ctx: Affected, ref it: Interner, ref ast: Ast, inout p: Program, json: Bool) unsafe io -> USize {
+  if ctx.path.len == 0usize || p.all_tests.len == 0usize { return 0usize }
+  let slots = arena_calloc(inout a, (to_usize(ast.node_count) + 1usize) * 4usize)
+  var i: USize = 0usize
+  while i < ctx.ids.len {
+    store_u32(slots, to_usize(u32vec_get(ctx.ids, i)) * 4usize, to_u32(i + 1usize))
+    i += 1usize
+  }
+  let common = if ctx.iface_finalized { ctx.cur_iface_hash } else { h128_finish(ctx.common_h) }
+  var roots = ptr_from_int(0usize)
+  var reach = ptr_from_int(0usize)
+  var selected = u32vec_new(inout a, p.all_tests.len)
+  ctx.save_tests = bbuf_new(inout a, (p.all_tests.len / 2usize) * 32usize)
+  let count = p.all_tests.len / 2usize
+  let use_fast = ctx.iface_match && !ctx.has_realtime
+  i = 0usize
+  while i < count {
+    let name = u32vec_get(p.all_tests, 2usize * i)
+    let sid = u32vec_get(p.all_tests, 2usize * i + 1usize)
+    let tnode = sym_get(p, sid).node_id
+    let tslot = if tnode < ast.node_count { to_usize(load_u32(slots, to_usize(tnode) * 4usize)) } else { 0usize }
+    /* Fast path: when interface matched and reverse-BFS proved this test is
+       unaffected, carry forward its verified cached fingerprint without
+       walking its AST or compiling it. */
+    if use_fast && tslot != 0usize && load_u8(ctx.affected_mask, tslot - 1usize) == 0u8 {
+      let tkey_ptr = ptr_add(ctx.keys.ptr, (tslot - 1usize) * 16usize)
+      let old_fp = find_old_test_fp(ctx, tkey_ptr, i)
+      if int_from_ptr(old_fp) != 0usize {
+        bbuf_append(inout a, inout ctx.save_tests, tkey_ptr, 16usize)
+        bbuf_append(inout a, inout ctx.save_tests, old_fp, 16usize)
+        i += 1usize
+        continue
+      }
+    }
+    if int_from_ptr(roots) == 0usize {
+      roots = eff_compute_reachability(inout a, ast, p, false, true, false)
+      reach = arena_calloc(inout a, p.all_fns.len + 1usize)
+    }
+    memcpy_raw(reach, roots, p.all_fns.len)
+    eff_dce_mark_fn(ast, p, reach, sym_get(p, sid).a, false)
+    var th = h128_new(0x778899aau64)
+    h128_mix_u64(inout th, common.a)
+    h128_mix_u64(inout th, common.b)
+    h128_str(inout th, interner_get(it, name))
+    var f: USize = 0usize
+    while f < p.all_fns.len {
+      if load_u8(reach, f) != 0u8 {
+        let node = sym_get(p, u32vec_get(p.all_fns, f)).node_id
+        let slot = if node < ast.node_count { to_usize(load_u32(slots, to_usize(node) * 4usize)) } else { 0usize }
+        if slot != 0usize {
+          let dp = ptr_add(ctx.digests.ptr, (slot - 1usize) * 16usize)
+          h128_mix_u64(inout th, load_u64(dp, 0usize))
+          h128_mix_u64(inout th, load_u64(dp, 8usize))
+        }
+      }
+      f += 1usize
+    }
+    let fp = h128_finish(th)
+    if !old_tests_contains_fp(ctx, fp) {
+      u32vec_push(inout a, inout selected, name)
+      u32vec_push(inout a, inout selected, sid)
+    }
+    if tslot != 0usize {
+      bbuf_append(inout a, inout ctx.save_tests, ptr_add(ctx.keys.ptr, (tslot - 1usize) * 16usize), 16usize)
+    } else {
+      let fk = h128_of_bytes(interner_get(it, name).ptr, interner_get(it, name).len)
+      h128_store_buf(inout a, inout ctx.save_tests, fk)
+    }
+    h128_store_buf(inout a, inout ctx.save_tests, fp)
+    i += 1usize
+  }
+  p.all_tests = selected
+  ctx.snapshot_ready = true
+  let skipped = count - selected.len / 2usize
+  print_selection(inout a, json, count, skipped)
+  skipped
+}
+
+// Publish only after a successful run. A failed run never advances the baseline.
+pub fn affected_save(inout a: Arena, ref ctx: Affected, st: RawPtr, scratch: RawPtr, ref de: DiagEngine) unsafe io -> Unit {
+  if ctx.path.len == 0usize || !ctx.snapshot_ready { return }
+  let raw_h = if ctx.raw_finalized { ctx.cur_raw_hash } else { h128_finish(ctx.raw_h) }
+  let iface_h = if ctx.iface_finalized { ctx.cur_iface_hash } else { h128_finish(ctx.common_h) }
+  let dep_h = if ctx.raw_finalized { ctx.cur_dep_key } else if ctx.has_dep_iface { h128_finish(ctx.dep_h) } else { h128_zero() }
+  let n_items = ctx.ids.len
+  let n_imp = ctx.save_imp_uses.len / 3usize
+  let n_edges = ctx.save_edges.len / 2usize
+  let n_tests = ctx.save_tests.len / 32usize
+  var flags: U32 = 0u32
+  // Preserve per-test selection on warning-producing inputs but clear CLEAN so
+  // warnings are always re-emitted on the next run.
+  if de.error_count == 0u32 && de.warn_count == 0u32 && de.out_buf.len == 0usize { flags = flags | V5_FLAG_CLEAN }
+  if ctx.has_realtime { flags = flags | V5_FLAG_REALTIME }
+  if ctx.checking { flags = flags | V5_FLAG_CHECKING }
+
+  let body_len = V5_HDR_LEN + n_items * 32usize + n_imp * 12usize + n_edges * 8usize + n_tests * 32usize
+  var payload = bbuf_new(inout a, body_len)
+  bbuf_lit(inout a, inout payload, "SWB6")
+  bbuf_u32_le(inout a, inout payload, 0u32)
+  h128_store_buf(inout a, inout payload, raw_h)
+  h128_store_buf(inout a, inout payload, iface_h)
+  h128_store_buf(inout a, inout payload, dep_h)
+  bbuf_u32_le(inout a, inout payload, flags)
+  bbuf_u32_le(inout a, inout payload, to_u32(n_items))
+  bbuf_u32_le(inout a, inout payload, to_u32(n_imp))
+  bbuf_u32_le(inout a, inout payload, to_u32(n_edges))
+  bbuf_u32_le(inout a, inout payload, to_u32(n_tests))
+  // Pad header from offset 76 to V5_HDR_LEN (96)
+  bbuf_u32_le(inout a, inout payload, 0u32)
+  bbuf_u64_le(inout a, inout payload, 0u64)
+  bbuf_u64_le(inout a, inout payload, 0u64)
+
+  var i: USize = 0usize
+  while i < n_items {
+    bbuf_append(inout a, inout payload, ptr_add(ctx.keys.ptr, i * 16usize), 16usize)
+    bbuf_append(inout a, inout payload, ptr_add(ctx.digests.ptr, i * 16usize), 16usize)
+    i += 1usize
+  }
+  i = 0usize
+  while i < n_imp {
+    bbuf_u32_le(inout a, inout payload, u32vec_get(ctx.save_imp_uses, i * 3usize + 0usize))
+    bbuf_u32_le(inout a, inout payload, u32vec_get(ctx.save_imp_uses, i * 3usize + 1usize))
+    bbuf_u32_le(inout a, inout payload, u32vec_get(ctx.save_imp_uses, i * 3usize + 2usize))
+    i += 1usize
+  }
+  i = 0usize
+  while i < n_edges {
+    bbuf_u32_le(inout a, inout payload, u32vec_get(ctx.save_edges, i * 2usize + 0usize))
+    bbuf_u32_le(inout a, inout payload, u32vec_get(ctx.save_edges, i * 2usize + 1usize))
+    i += 1usize
+  }
+  if ctx.save_tests.len > 0usize {
+    bbuf_append(inout a, inout payload, ctx.save_tests.ptr, ctx.save_tests.len)
+  }
+
+  let cs = h128_of_bytes(payload.ptr, payload.len)
+  var out = bbuf_new(inout a, payload.len + 16usize)
+  h128_store_buf(inout a, inout out, cs)
+  bbuf_append(inout a, inout out, payload.ptr, payload.len)
+  if cache_write(inout a, ctx.path, Str(ptr: out.ptr, len: out.len), st, scratch) {
+    let _ = cache_evict_if_needed(inout a, ctx.cache_dir, 512u64, st)
+    return
+  }
+  write_lit(2, "sweat: could not save incremental baseline\n")
+}

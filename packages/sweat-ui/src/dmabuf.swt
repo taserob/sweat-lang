@@ -1,0 +1,358 @@
+module sweat_ui.dmabuf
+
+use std.ffi (CString, DynLib, cstr_to_string)
+use std.rt (
+  syscall, ptr_from_int,
+  load_u64, load_u32, store_u64, store_u32,
+  to_i32, to_u32, to_u64, to_usize, to_f32, to_f64, f64_to_int,
+  c_call_i32, c_call_u32, c_call_u64, c_call_ptr, c_call_void
+)
+use sweat_ui.color (Color)
+use sweat_ui.layout (Rect)
+use sweat_ui.scene (Scene, PRIM_QUAD)
+use sweat_ui.native_gpu (DrmFd, Scratch, at, null, valid, symbol, load_api)
+
+pub const DRM_XRGB8888: U32 = 0x34325258u32
+pub const DRM_MOD_LINEAR: U64 = 0u64
+pub const DRM_MOD_IMPLICIT: U64 = 0x00ffffffffffffffu64
+
+const EGL_NONE: U32 = 0x3038u32
+const GL_FRAMEBUFFER: U32 = 0x8d40u32
+const GL_RENDERBUFFER: U32 = 0x8d41u32
+const GL_SCISSOR_TEST: U32 = 0x0c11u32
+const GL_COLOR_BUFFER_BIT: U32 = 0x4000u32
+
+pub struct DmaBufPlane {
+  pub fd: I32
+  pub stride: U32
+  pub offset: U32
+}
+
+/* An immutable, completed frame owns one FD per plane. The FD returned by
+   plane() is borrowed: import it before dropping the frame; do not close it. */
+pub struct DmaBufFrame {
+  pub width: I32
+  pub height: I32
+  pub format: U32
+  pub modifier: U64
+  pub renderer: String
+  planes: List[DmaBufPlane]
+}
+
+impl DmaBufFrame {
+  pub fn plane_count(ref self) -> USize { self.planes.len() }
+  pub fn plane(ref self, index: USize) -> Option[DmaBufPlane] { self.planes.get(index) }
+
+  /// Takes ownership of an open CLOEXEC FD exporting an immutable linear
+  /// XRGB8888 DMA-BUF with these dimensions and stride.
+  pub fn take_linear(width: I32, height: I32, fd: I32, stride: U32, renderer: String) unsafe -> DmaBufFrame {
+    var planes: List[DmaBufPlane] = List.empty()
+    planes.push(DmaBufPlane(fd: fd, stride: stride, offset: 0u32))
+    DmaBufFrame(width: width, height: height, format: DRM_XRGB8888, modifier: DRM_MOD_LINEAR,
+      renderer: renderer, planes: planes)
+  }
+}
+
+impl Drop for DmaBufFrame {
+  fn drop(inout self) io -> Unit {
+    var i = 0usize
+    while i < self.planes.len() {
+      let _ = unsafe { syscall(3, self.planes[i].fd) }
+      i += 1usize
+    }
+  }
+}
+
+fn problem(message: String) -> IoError {
+  IoError(code: 5, message: "EGL/GBM: " + message)
+}
+fn unsupported(message: String) -> IoError {
+  IoError(code: 95, message: "EGL/GBM: " + message)
+}
+pub struct DmaBufRenderer {
+  node: DrmFd
+  gbm_lib: DynLib
+  egl_lib: DynLib
+  gles_lib: DynLib
+  api: Map[String, RawPtr]
+  device: RawPtr
+  display: RawPtr
+  context: RawPtr
+  explicit_modifiers: Bool
+}
+
+impl Drop for DmaBufRenderer {
+  fn drop(inout self) -> Unit {
+    unsafe {
+      if valid(self.display) {
+        if valid(self.context) {
+          let _ = c_call_u32(self.call("eglDestroyContext"), self.display, self.context)
+        }
+        let _ = c_call_u32(self.call("eglTerminate"), self.display)
+      }
+      if valid(self.device) { c_call_void(self.call("gbm_device_destroy"), self.device) }
+    }
+  }
+}
+
+struct RenderTarget {
+  display: RawPtr
+  api: Map[String, RawPtr]
+  ids: RawPtr
+  bo: RawPtr
+  image: RawPtr
+  framebuffer: U32
+  renderbuffer: U32
+}
+
+impl Drop for RenderTarget {
+  fn drop(inout self) -> Unit {
+    unsafe {
+      if self.framebuffer != 0u32 {
+        store_u32(self.ids, 0usize, self.framebuffer)
+        c_call_void(symbol(self.api, "glDeleteFramebuffers"), 1i32, self.ids)
+      }
+      if self.renderbuffer != 0u32 {
+        store_u32(self.ids, 0usize, self.renderbuffer)
+        c_call_void(symbol(self.api, "glDeleteRenderbuffers"), 1i32, self.ids)
+      }
+      if valid(self.image) { let _ = c_call_u32(symbol(self.api, "eglDestroyImageKHR"), self.display, self.image) }
+      if valid(self.bo) { c_call_void(symbol(self.api, "gbm_bo_destroy"), self.bo) }
+    }
+  }
+}
+
+fn egl_attr(dst: RawPtr, word: USize, key: U32, value: U32) -> Unit {
+  unsafe {
+    store_u32(dst, word * 4usize, key)
+    store_u32(dst, word * 4usize + 4usize, value)
+  }
+}
+
+fn integer_edge(v: F64) fails IoError -> I32 {
+  if !(v >= -1048576.0 && v <= 1048576.0) { fail problem("quad coordinate out of range") }
+  let i = f64_to_int(v)
+  if to_f64(i) != v { fail unsupported("fractional quads require the CPU renderer") }
+  to_i32(i)
+}
+
+impl DmaBufRenderer {
+  fn call(ref self, name: String) -> RawPtr { symbol(self.api, name) }
+
+  fn egl_error(ref self, name: String) -> IoError {
+    let code = unsafe { c_call_u32(self.call("eglGetError")) }
+    problem("{name} failed (EGL error {code})")
+  }
+
+  pub fn open(path: String) io fails IoError -> DmaBufRenderer {
+    let gbm = unsafe { DynLib.open("libgbm.so.1")? }
+    let egl = unsafe { DynLib.open("libEGL.so.1")? }
+    let gles = unsafe { DynLib.open("libGLESv2.so.2")? }
+    var api: Map[String, RawPtr] = Map.empty()
+    load_api(gbm, "gbm_create_device gbm_device_destroy gbm_bo_create gbm_bo_create_with_modifiers2 gbm_bo_destroy gbm_bo_get_modifier gbm_bo_get_plane_count gbm_bo_get_fd_for_plane gbm_bo_get_stride_for_plane gbm_bo_get_offset", inout api)?
+    load_api(egl, "eglGetPlatformDisplay eglInitialize eglTerminate eglBindAPI eglChooseConfig eglCreateContext eglDestroyContext eglMakeCurrent eglGetCurrentContext eglQueryString eglGetError eglGetProcAddress", inout api)?
+    load_api(gles, "glGetString glGetError glGenFramebuffers glDeleteFramebuffers glBindFramebuffer glGenRenderbuffers glDeleteRenderbuffers glBindRenderbuffer glFramebufferRenderbuffer glCheckFramebufferStatus glEnable glDisable glScissor glClearColor glClear glFinish", inout api)?
+    let node = DrmFd.open(path, "DRM render node")?
+    var r = DmaBufRenderer(node: node, gbm_lib: gbm, egl_lib: egl,
+      gles_lib: gles, api: api, device: null(), display: null(), context: null(),
+      explicit_modifiers: false)
+    r.initialize()?
+    r
+  }
+
+  fn initialize(inout self) fails IoError -> Unit {
+    let scratch = Scratch.new(32usize)?
+    let p = scratch.ptr
+    unsafe {
+      self.device = c_call_ptr(self.call("gbm_create_device"), self.node.fd)
+      if !valid(self.device) { fail problem("gbm_create_device failed") }
+      self.display = c_call_ptr(self.call("eglGetPlatformDisplay"), 0x31d7u32, self.device, null())
+      if !valid(self.display) { fail self.egl_error("eglGetPlatformDisplay") }
+      if c_call_u32(self.call("eglInitialize"), self.display, null(), null()) == 0u32 {
+        fail self.egl_error("eglInitialize")
+      }
+      if c_call_u32(self.call("eglBindAPI"), 0x30a0u32) == 0u32 { fail self.egl_error("eglBindAPI") }
+      let extensions = c_call_ptr(self.call("eglQueryString"), self.display, 0x3055i32)
+      if !valid(extensions) { fail self.egl_error("eglQueryString") }
+      var import_ok = false
+      for ext in cstr_to_string(extensions).split(" ") {
+        if ext == "EGL_EXT_image_dma_buf_import" { import_ok = true }
+        if ext == "EGL_EXT_image_dma_buf_import_modifiers" { self.explicit_modifiers = true }
+      }
+      if !import_ok { fail problem("EGL_EXT_image_dma_buf_import is unavailable") }
+      for name in "eglCreateImageKHR eglDestroyImageKHR glEGLImageTargetRenderbufferStorageOES".split(" ") {
+        let cs = CString.new(name)?
+        let fn_ptr = c_call_ptr(self.call("eglGetProcAddress"), cs.as_ptr())
+        if !valid(fn_ptr) { fail problem("unavailable entry point: " + name) }
+        self.api.set(name, fn_ptr)
+      }
+      egl_attr(p, 0usize, 0x3033u32, 0u32) // EGL_SURFACE_TYPE: surfaceless
+      egl_attr(p, 2usize, 0x3040u32, 4u32) // EGL_RENDERABLE_TYPE: GLES2
+      store_u32(p, 16usize, EGL_NONE)
+      let config_out = at(p, 24usize)
+      let count_out = at(p, 20usize)
+      if c_call_u32(self.call("eglChooseConfig"), self.display, p, config_out, 1i32, count_out) == 0u32 {
+        fail self.egl_error("eglChooseConfig")
+      }
+      if load_u32(p, 20usize) == 0u32 { fail problem("no GLES2 framebuffer config") }
+      let config = ptr_from_int(to_usize(load_u64(p, 24usize)))
+      egl_attr(p, 0usize, 0x3098u32, 2u32) // EGL_CONTEXT_CLIENT_VERSION
+      store_u32(p, 8usize, EGL_NONE)
+      self.context = c_call_ptr(self.call("eglCreateContext"), self.display, config, null(), p)
+      if !valid(self.context) { fail self.egl_error("eglCreateContext") }
+    }
+  }
+
+  fn bind(ref self, context: RawPtr) fails IoError -> Unit {
+    let ok = unsafe { c_call_u32(self.call("eglMakeCurrent"), self.display, null(), null(), context) }
+    if ok == 0u32 {
+      fail self.egl_error("eglMakeCurrent")
+    }
+  }
+
+  fn clear(ref self, color: Color) -> Unit {
+    unsafe {
+      c_call_void(self.call("glClearColor"), to_f32(color.r) / 255.0f32,
+        to_f32(color.g) / 255.0f32, to_f32(color.b) / 255.0f32, 1.0f32)
+      c_call_void(self.call("glClear"), GL_COLOR_BUFFER_BIT)
+    }
+  }
+
+  fn draw(ref self, ref scene: Scene, clear: Color, w: I32, h: I32) fails IoError -> Unit {
+    unsafe { c_call_void(self.call("glDisable"), GL_SCISSOR_TEST) }
+    self.clear(clear)
+    unsafe { c_call_void(self.call("glEnable"), GL_SCISSOR_TEST) }
+    let output = Rect.new(0.0, 0.0, to_f64(w), to_f64(h))
+    for draw in scene.ordered_draws() {
+      let q = scene.quads[draw.index]
+      let visible = q.bounds.intersect(q.clip).intersect(output)
+      if visible.w > 0.0 && visible.h > 0.0 {
+        let x = integer_edge(visible.x)?
+        let y = integer_edge(visible.y)?
+        let right = integer_edge(visible.x + visible.w)?
+        let bottom = integer_edge(visible.y + visible.h)?
+        // A DMA-BUF's first row is the top row for Wayland and KMS.
+        unsafe { c_call_void(self.call("glScissor"), x, y, right - x, bottom - y) }
+        self.clear(q.fill)
+      }
+    }
+    unsafe {
+      c_call_void(self.call("glDisable"), GL_SCISSOR_TEST)
+      c_call_void(self.call("glFinish"))
+      let err = c_call_u32(self.call("glGetError"))
+      if err != 0u32 { fail problem("GLES draw failed (GL error {err})") }
+    }
+  }
+
+  fn render_current(ref self, w: I32, h: I32, modifier: U64, usage: U32, ref scene: Scene, clear: Color) io fails IoError -> DmaBufFrame {
+    let scratch = Scratch.new(192usize)?
+    let p = scratch.ptr
+    var target = RenderTarget(display: self.display, api: self.api, ids: p, bo: null(), image: null(),
+      framebuffer: 0u32, renderbuffer: 0u32)
+    var frame = DmaBufFrame(width: w, height: h, format: DRM_XRGB8888, modifier: modifier,
+      renderer: "", planes: List.empty())
+    unsafe {
+      let renderer = c_call_ptr(self.call("glGetString"), 0x1f01u32)
+      if !valid(renderer) { fail problem("glGetString(GL_RENDERER) failed") }
+      frame.renderer = cstr_to_string(renderer)
+      if modifier != DRM_MOD_IMPLICIT {
+        if !self.explicit_modifiers { fail problem("EGL DMA-BUF modifier import is unavailable") }
+        store_u64(p, 0usize, modifier)
+        target.bo = c_call_ptr(self.call("gbm_bo_create_with_modifiers2"), self.device,
+          to_u32(w), to_u32(h), DRM_XRGB8888, p, 1u32, usage)
+      } else {
+        target.bo = c_call_ptr(self.call("gbm_bo_create"), self.device, to_u32(w), to_u32(h),
+          DRM_XRGB8888, usage)
+      }
+      if !valid(target.bo) { fail problem("GBM cannot allocate XRGB8888 modifier {modifier}") }
+      let actual = c_call_u64(self.call("gbm_bo_get_modifier"), target.bo)
+      if modifier != DRM_MOD_IMPLICIT && actual != modifier { fail problem("GBM returned an unrequested modifier") }
+      let count = c_call_i32(self.call("gbm_bo_get_plane_count"), target.bo)
+      if count <= 0i32 || count > 4i32 { fail problem("invalid GBM plane count") }
+      egl_attr(p, 0usize, 0x3057u32, to_u32(w))
+      egl_attr(p, 2usize, 0x3056u32, to_u32(h))
+      egl_attr(p, 4usize, 0x3271u32, DRM_XRGB8888)
+      var word = 6usize
+      var i = 0i32
+      while i < count {
+        let stride = c_call_u32(self.call("gbm_bo_get_stride_for_plane"), target.bo, i)
+        let offset = c_call_u32(self.call("gbm_bo_get_offset"), target.bo, i)
+        if stride == 0u32 { fail problem("GBM returned a zero plane stride") }
+        let fd = c_call_i32(self.call("gbm_bo_get_fd_for_plane"), target.bo, i)
+        if fd < 0i32 { fail problem("GBM could not export a DMA-BUF plane") }
+        frame.planes.push(DmaBufPlane(fd: fd, stride: stride, offset: offset))
+        let base = if i == 3i32 { 0x3440u32 } else { 0x3272u32 + to_u32(i) * 3u32 }
+        egl_attr(p, word, base, to_u32(fd))
+        egl_attr(p, word + 2usize, base + 1u32, offset)
+        egl_attr(p, word + 4usize, base + 2u32, stride)
+        word += 6usize
+        if modifier != DRM_MOD_IMPLICIT {
+          let key = 0x3443u32 + to_u32(i) * 2u32
+          egl_attr(p, word, key, to_u32(modifier))
+          egl_attr(p, word + 2usize, key + 1u32, to_u32(modifier >> 32u64))
+          word += 4usize
+        }
+        i += 1i32
+      }
+      store_u32(p, word * 4usize, EGL_NONE)
+      target.image = c_call_ptr(self.call("eglCreateImageKHR"), self.display, null(),
+        0x3270u32, null(), p)
+      if !valid(target.image) { fail self.egl_error("eglCreateImageKHR (DMA-BUF import)") }
+      store_u32(p, 0usize, 0u32)
+      c_call_void(self.call("glGenRenderbuffers"), 1i32, p)
+      target.renderbuffer = load_u32(p, 0usize)
+      c_call_void(self.call("glBindRenderbuffer"), GL_RENDERBUFFER, target.renderbuffer)
+      c_call_void(self.call("glEGLImageTargetRenderbufferStorageOES"), GL_RENDERBUFFER, target.image)
+      store_u32(p, 0usize, 0u32)
+      c_call_void(self.call("glGenFramebuffers"), 1i32, p)
+      target.framebuffer = load_u32(p, 0usize)
+      c_call_void(self.call("glBindFramebuffer"), GL_FRAMEBUFFER, target.framebuffer)
+      c_call_void(self.call("glFramebufferRenderbuffer"), GL_FRAMEBUFFER, 0x8ce0u32,
+        GL_RENDERBUFFER, target.renderbuffer)
+      let status = c_call_u32(self.call("glCheckFramebufferStatus"), GL_FRAMEBUFFER)
+      if status != 0x8cd5u32 || target.framebuffer == 0u32 || target.renderbuffer == 0u32 {
+        fail problem("DMA-BUF is not a renderable framebuffer (GL status {status})")
+      }
+    }
+    self.draw(scene, clear, w, h)?
+    frame
+  }
+
+  /// Renders in painter order into a new allocation, with no CPU pixel copy.
+  /// Pass a modifier advertised by the consumer. Use on the opening thread only.
+  pub fn render(ref self, width: I32, height: I32, modifier: U64, ref scene: Scene, clear: Color) io fails IoError -> DmaBufFrame {
+    self.render_for(width, height, modifier, 4u32, scene, clear)?
+  }
+
+  /// Requests a scanout-capable GBM allocation; atomic TEST_ONLY is still
+  /// required to validate it against the selected KMS output and plane.
+  pub fn render_scanout(ref self, width: I32, height: I32, modifier: U64, ref scene: Scene, clear: Color) io fails IoError -> DmaBufFrame {
+    self.render_for(width, height, modifier, 5u32, scene, clear)?
+  }
+
+  fn render_for(ref self, width: I32, height: I32, modifier: U64, usage: U32, ref scene: Scene, clear: Color) io fails IoError -> DmaBufFrame {
+    if width <= 0i32 || height <= 0i32 || width > 8192i32 || height > 8192i32 {
+      fail problem("invalid DMA-BUF dimensions")
+    }
+    if clear.a != 255u8 { fail unsupported("transparency requires the CPU renderer") }
+    for draw in scene.draws {
+      if draw.kind != PRIM_QUAD || draw.index >= scene.quads.len() {
+        fail unsupported("non-quad drawing requires the CPU renderer")
+      }
+      let q = scene.quads[draw.index]
+      if q.fill.a != 255u8 || q.corner_radius != 0.0 || q.border_width != 0.0 || q.shadow_blur != 0.0 || q.has_gradient {
+        fail unsupported("styled quads require the CPU renderer")
+      }
+    }
+    let current = unsafe { c_call_ptr(self.call("eglGetCurrentContext")) }
+    if valid(current) { fail unsupported("another EGL rendering context is current") }
+    self.bind(self.context)?
+    let result = self.render_current(width, height, modifier, usage, scene, clear)
+    self.bind(null())?
+    match result {
+      .ok(frame) { frame }
+      .err(e) { fail e }
+    }
+  }
+
+}

@@ -1,0 +1,375 @@
+/* vk-triangle — a rotating RGB triangle presented to a Wayland window with
+std.vulkan (dynamic rendering + VK_KHR_wayland_surface swapchain).
+
+Build (x86-64 Linux; needs the system Vulkan loader and libwayland-client):
+./build/sweat-stage2 build examples/vk-triangle --link-c -o build/vk-triangle
+Run:
+./build/vk-triangle [--frames N] [--seconds S] [--target-fps N] [--layers N] [--validate] [--no-vsync] [--gpu-timing] [--watch-shaders BUNDLE PUBLIC_HEX [--min-revision N]]
+Exit code 0 = ok, 1 = error, 2 = Vulkan/Wayland unavailable (skipped). */
+
+use std.io (println, eprintln)
+use std.env (args)
+use std.proc (exit)
+use std.time (monotonic_ns)
+use std.rt (heap_alloc_count, to_f32, to_f64, to_u64, to_int, to_i32)
+use shader_reload (Pair, Watch, parse_revision)
+use frame_metrics (FrameMetrics)
+use vk_triangle.shaders (triangle_vert, triangle_frag)
+use std.vulkan (
+  Instance, Device, Surface, Swapchain, WaylandWindow, GpuFrame, Semaphore, VkError,
+  PipelineLayout, Pipeline, ShaderModule,
+  instance_options, device_options, graphics_pipeline_desc, vk_debug_error_count, vk_result_name,
+  vk_null_handle, vk_version_string,
+  VK_QUEUE_GRAPHICS_BIT, VK_SHADER_STAGE_VERTEX_BIT, VK_SUCCESS, VK_SUBOPTIMAL_KHR,
+  VK_ERROR_DEVICE_LOST, VK_ERROR_OUT_OF_DATE_KHR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+  VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+)
+
+const FRAMES_IN_FLIGHT: USize = 2usize
+
+struct Options {
+  frames: Int
+  seconds: Int
+  target_fps: Int
+  layers: Int
+  validate: Bool
+  vsync: Bool
+  gpu_timing: Bool
+  bundle: String
+  public_hex: String
+  minimum: U64
+}
+
+fn parse_options() io -> Options {
+  var o = Options(frames: 0, seconds: 0, target_fps: 60, layers: 1, validate: false, vsync: true, gpu_timing: false, bundle: "", public_hex: "", minimum: 0u64)
+  let av = args()
+  var i = 1usize
+  while i < av.len() {
+    let a = av[i]
+    if a == "--validate" {
+      o.validate = true
+    } else if a == "--gpu-timing" {
+      o.gpu_timing = true
+    } else if a == "--watch-shaders" && i + 2usize < av.len() && o.bundle.is_empty() {
+      o.bundle = av[i + 1usize]
+      o.public_hex = av[i + 2usize]
+      if o.bundle.is_empty() || o.public_hex.len() != 64usize {
+        eprintln("vk-triangle: expected bundle path and public key")
+        exit(1)
+      }
+      i += 2usize
+    } else if a == "--min-revision" && i + 1usize < av.len() && o.minimum == 0u64 {
+      let revision = parse_revision(av[i + 1usize]) else {
+        eprintln("vk-triangle: expected a positive decimal shader revision")
+        exit(1)
+      }
+      o.minimum = revision
+      i += 1usize
+    } else if a == "--no-vsync" {
+      o.vsync = false
+    } else if (a == "--frames" || a == "--seconds" || a == "--target-fps" || a == "--layers") && i + 1usize < av.len() {
+      let v = av[i + 1usize].parse_int() else 0
+      if v <= 0 || (a == "--target-fps" && v > 1000000000) || (a == "--layers" && v > 256) {
+        eprintln("vk-triangle: invalid value for {a}")
+        exit(1)
+      }
+      if a == "--frames" { o.frames = v }
+      else if a == "--seconds" { o.seconds = v }
+      else if a == "--layers" { o.layers = v }
+      else { o.target_fps = v }
+      i += 1usize
+    } else {
+      eprintln("usage: vk-triangle [--frames N] [--seconds S] [--target-fps N] [--layers N] [--validate] [--no-vsync] [--gpu-timing] [--watch-shaders BUNDLE PUBLIC_HEX [--min-revision N]]")
+      exit(1)
+    }
+    i += 1usize
+  }
+  if o.minimum > 0u64 && o.bundle.is_empty() {
+    eprintln("vk-triangle: --min-revision requires --watch-shaders")
+    exit(1)
+  }
+  o
+}
+
+struct Frame {
+  gpu: GpuFrame
+  image_ready: Semaphore
+}
+
+// Keep modules with their pipeline so a surface format change can rebuild
+// from the last successful pair, even after an invalid publish.
+struct Graphics {
+  vertex: ShaderModule
+  fragment: ShaderModule
+  pipeline: Pipeline
+  id: String
+}
+
+fn stage(ref device: Device, ref layout: PipelineLayout, format: U32, ref pair: Pair) fails VkError -> Graphics {
+  let vs = device.create_shader_module(pair.vertex_code())?
+  let fs = device.create_shader_module(pair.fragment_code())?
+  let pipeline = device.create_graphics_pipeline(layout, vs, fs, graphics_pipeline_desc(format))?
+  Graphics(vertex: vs, fragment: fs, pipeline: pipeline, id: pair.id())
+}
+
+fn reload(inout watch: Watch, ref device: Device, ref layout: PipelineLayout, format: U32, inout frames: List[Frame], inout active: Graphics) io fails VkError -> Bool {
+  let candidate = match watch.poll(active.id) {
+    .ok(pair) { pair }
+    .err(e) {
+      eprintln("vk-triangle: shader reload rejected: {e}")
+      return true
+    }
+  }
+  match candidate {
+    .none {}
+    .some(pair) {
+      let next = match stage(device, layout, format, pair) {
+        .ok(g) { g }
+        .err(e) {
+          if e.result == VK_ERROR_DEVICE_LOST { fail e }
+          eprintln("vk-triangle: shader reload rejected: {e.message}")
+          return true
+        }
+      }
+      // No submitted command may reference the old pipeline when it drops.
+      for i in 0usize..frames.len() {
+        let ready = frames[i].gpu.wait(5000000000u64)?
+        if !ready {
+          eprintln("vk-triangle: timed out draining frame slot {i} for reload")
+          return false
+        }
+      }
+      if watch.accept(next.id).is_err() {
+        eprintln("vk-triangle: shader reload rejected: stale candidate")
+        return true
+      }
+      active = next
+      println("vk-triangle: shader reload applied {active.id.slice(0usize, 16usize)} revision={pair.revision()}")
+    }
+  }
+  true
+}
+
+fn run(ref o: Options) io fails VkError -> Int {
+  let window = WaylandWindow.open("Sweat Vulkan triangle", "sh.sweat.vk-triangle", 800u32, 600u32)?
+  var iopts = instance_options("vk-triangle")
+  iopts.validation = o.validate
+  iopts.wayland = true
+  let instance = Instance.create(iopts)?
+  let surface = instance.create_wayland_surface(window)?
+  let physical = instance.pick_physical_device(VK_QUEUE_GRAPHICS_BIT)?
+  println("vk-triangle: {physical.name} (Vulkan {vk_version_string(physical.api_version)})")
+  var dopts = device_options()
+  dopts.queue_flags = VK_QUEUE_GRAPHICS_BIT
+  dopts.swapchain = true
+  dopts.present_surface = surface.handle()
+  let device = Device.create(instance, physical, dopts)?
+  var swapchain = Swapchain.create(instance, device, surface, window.width(), window.height(), o.vsync)?
+
+  let vs_words = triangle_vert()
+  let fs_words = triangle_frag()
+  let vs = device.create_shader_module_words(vs_words)?
+  let fs = device.create_shader_module_words(fs_words)?
+  var no_sets: List[RawPtr] = List.empty()
+  let layout = device.create_pipeline_layout(no_sets, 8u32, VK_SHADER_STAGE_VERTEX_BIT)?
+  /* Dynamic viewport/scissor: the pipeline survives swapchain recreation
+  unless the surface format changes. */
+  let pipeline = device.create_graphics_pipeline(layout, vs, fs, graphics_pipeline_desc(swapchain.format()))?
+  var active = Graphics(vertex: vs, fragment: fs, pipeline: pipeline, id: "")
+
+  let timed = o.gpu_timing && device.supports_timestamps()
+  if o.gpu_timing && !timed {
+    eprintln("vk-triangle: queue does not support GPU timestamps, reporting host times only")
+  }
+  var frames: List[Frame] = List.empty()
+  var k = 0usize
+  while k < FRAMES_IN_FLIGHT {
+    frames.push(Frame(gpu: device.create_gpu_frame(timed)?, image_ready: device.create_semaphore()?))
+    k += 1usize
+  }
+  /* One render-finished semaphore per swapchain image (reused only after
+  that image is re-acquired). */
+  var render_done: List[Semaphore] = List.empty()
+  while render_done.len() < swapchain.image_count() {
+    render_done.push(device.create_semaphore()?)
+  }
+
+  let looped = render_loop(o, window, instance, device, surface, inout swapchain, layout, inout active, inout frames, inout render_done)
+  /* Always drain the queue before resources drop, also on error paths. */
+  device.wait_idle()?
+  let presented = match looped {
+    .ok(n) { n }
+    .err(e) { fail e }
+  }
+  if presented < 0 { return 1 }
+  if o.validate {
+    println("vk-triangle: validation errors={vk_debug_error_count()}")
+    if vk_debug_error_count() != 0u64 { return 1 }
+  }
+  0
+}
+
+/* Returns the number of presented frames, or -1 after a non-Vulkan failure. */
+fn render_loop(ref o: Options, ref window: WaylandWindow, ref instance: Instance, ref device: Device, ref surface: Surface, inout swapchain: Swapchain, ref layout: PipelineLayout, inout active: Graphics, inout frames: List[Frame], inout render_done: List[Semaphore]) io fails VkError -> Int {
+  var watch = Watch.disabled()
+  if !o.bundle.is_empty() {
+    let opened = if o.minimum == 0u64 { Watch.open(o.bundle, o.public_hex) }
+    else { Watch.open_versioned(o.bundle, o.public_hex, o.minimum) }
+    match opened {
+      .ok(w) { watch = w }
+      .err(e) { eprintln("vk-triangle: {e}"); return -1 }
+    }
+  }
+  let queue = device.queue()
+  var pipeline_format = swapchain.format()
+  // Vulkan copies push constants into each command buffer while recording.
+  // Reuse the two CPU-side values across all frames in flight.
+  var push: List[F32] = List.empty()
+  push.push(0.0f32)
+  push.push(0.0f32)
+  let budget_ns = 1u64 + 999999999u64 / to_u64(o.target_fps)
+  var metrics = FrameMetrics.new(budget_ns)
+  var gpu = FrameMetrics.new(budget_ns)
+  var draw_allocations = 0u64
+  var submitted_draws = 0u64
+  let start = monotonic_ns()
+  var last_present = start
+  var presented = 0
+  var slot = 0usize
+  var needs_recreate = false
+  while !window.should_close() {
+    if o.frames > 0 && presented >= o.frames { break }
+    if !window.poll() {
+      eprintln("vk-triangle: Wayland connection lost")
+      return -1
+    }
+    let elapsed_ns = monotonic_ns() - start
+    if o.seconds > 0 && elapsed_ns / 1000000000u64 >= to_u64(o.seconds) { break }
+    if window.take_resized() || needs_recreate {
+      swapchain.recreate(instance, device, surface, window.width(), window.height())?
+      while render_done.len() < swapchain.image_count() {
+        render_done.push(device.create_semaphore()?)
+      }
+      if swapchain.format() != pipeline_format {
+        pipeline_format = swapchain.format()
+        active.pipeline = device.create_graphics_pipeline(layout, active.vertex, active.fragment, graphics_pipeline_desc(pipeline_format))?
+      }
+      needs_recreate = false
+    }
+
+    if !o.bundle.is_empty() {
+      let ok = reload(inout watch, device, layout, pipeline_format, inout frames, inout active)?
+      if !ok { return -1 }
+    }
+    let before_draw = heap_alloc_count()
+    let ready = frames[slot].gpu.wait(5000000000u64)?
+    if !ready {
+      eprintln("vk-triangle: timed out waiting for frame slot {slot}")
+      return -1
+    }
+    if o.gpu_timing {
+      match frames[slot].gpu.take_elapsed_ns() {
+        .some(ns) { gpu.record(ns) }
+        .none {}
+      }
+    }
+    let acq = swapchain.acquire(frames[slot].image_ready.handle(), 5000000000u64)?
+    if acq.result == VK_ERROR_OUT_OF_DATE_KHR {
+      needs_recreate = true
+      continue
+    }
+    if acq.result != VK_SUCCESS && acq.result != VK_SUBOPTIMAL_KHR {
+      eprintln("vk-triangle: acquire returned {vk_result_name(acq.result)}")
+      return -1
+    }
+    let w = swapchain.width()
+    let h = swapchain.height()
+    let image = swapchain.image(acq.index)
+    let cb = frames[slot].gpu.begin()?
+    cb.image_barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0u32, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+    cb.begin_rendering(swapchain.view(acq.index), w, h, 0.02f32, 0.02f32, 0.05f32, 1.0f32)
+    cb.bind_pipeline(active.pipeline)
+    cb.set_viewport_scissor(w, h)
+    // Record distinct overlapping draws in a single rendering scope. The
+    // push values are copied into the command buffer at each draw.
+    let angle = to_f64(elapsed_ns) / 1000000000.0
+    push[1usize] = to_f32(to_f64(to_int(h)) / to_f64(to_int(w)))
+    for layer in 0..o.layers {
+      push[0usize] = to_f32(angle + to_f64(layer) * 0.037)
+      cb.push_f32s(layout, VK_SHADER_STAGE_VERTEX_BIT, 0u32, push)
+      cb.draw(3u32, 1u32, 0u32, 0u32)
+    }
+    cb.end_rendering()
+    cb.image_barrier(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0u32)
+    let done_sem = render_done[acq.index].handle()
+    let ready_sem = frames[slot].image_ready.handle()
+    frames[slot].gpu.submit(ready_sem, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, done_sem)?
+    submitted_draws += to_u64(o.layers)
+    let pr = queue.present(swapchain, acq.index, done_sem)?
+    draw_allocations += heap_alloc_count() - before_draw
+    if pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || acq.result == VK_SUBOPTIMAL_KHR {
+      needs_recreate = true
+    }
+    slot = (slot + 1usize) % FRAMES_IN_FLIGHT
+    if pr == VK_ERROR_OUT_OF_DATE_KHR { continue }
+    let now = monotonic_ns()
+    metrics.record(now - last_present)
+    last_present = now
+    presented += 1
+  }
+  // Collect the final submissions without extending the host frame intervals.
+  if o.gpu_timing {
+    for i in 0usize..frames.len() {
+      let ready = frames[i].gpu.wait(5000000000u64)?
+      if !ready {
+        eprintln("vk-triangle: timed out draining frame slot {i}")
+        return -1
+      }
+      match frames[i].gpu.take_elapsed_ns() {
+        .some(ns) { gpu.record(ns) }
+        .none {}
+      }
+    }
+    let g = gpu.stats()
+    if g.count > 0u64 {
+      let mean = g.mean_ns() / 1000000.0
+      let p95 = to_f64(gpu.percentile_ns(950u64)) / 1000000.0
+      let p99 = to_f64(gpu.percentile_ns(990u64)) / 1000000.0
+      let max_ms = to_f64(g.max_ns) / 1000000.0
+      println("GPU timing: submissions={g.count} mean_ms={mean} p95_ms<={p95} p99_ms<={p99} max_ms={max_ms} over_budget={gpu.over_budget()}")
+    }
+  }
+  let stats = metrics.stats()
+  let secs = to_f64(stats.total_ns) / 1000000000.0
+  println("vk-triangle: presented {presented} frames in {secs}s at {swapchain.width()}x{swapchain.height()}")
+  println("layers={o.layers} submitted_draws={submitted_draws}")
+  if stats.total_ns > 0u64 {
+    let fps = to_f64(stats.count) / secs
+    let mean_ms = stats.mean_ns() / 1000000.0
+    let jitter_ms = stats.stddev_ns() / 1000000.0
+    let p50 = to_f64(metrics.percentile_ns(500u64)) / 1000000.0
+    let p95 = to_f64(metrics.percentile_ns(950u64)) / 1000000.0
+    let p99 = to_f64(metrics.percentile_ns(990u64)) / 1000000.0
+    let p999 = to_f64(metrics.percentile_ns(999u64)) / 1000000.0
+    let max_ms = to_f64(stats.max_ns) / 1000000.0
+    println("host frame timing: fps={fps} mean_ms={mean_ms} jitter_ms={jitter_ms} max_ms={max_ms}")
+    println("frame time bounds (ms): p50<={p50} p95<={p95} p99<={p99} p99.9<={p999}")
+    println("target_fps={o.target_fps} budget_ns={budget_ns} over_budget={metrics.over_budget()}")
+    println("sweat_draw_allocations={draw_allocations}")
+  }
+  presented
+}
+
+fn main() io -> Unit {
+  let o = parse_options()
+  let r = run(o)
+  match r {
+    .ok(code) { exit(to_i32(code)) }
+    .err(e) {
+      eprintln("vk-triangle: {e.message}")
+      if e.is_unavailable() { exit(2) }
+      exit(1)
+    }
+  }
+}

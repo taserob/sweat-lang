@@ -1,0 +1,262 @@
+@forbid(unsafe)
+module sprof.main
+
+use sprof.linux (input_file, measure, null_sink, prepare, run_hook, Sample)
+use sprof.report (command_label, report)
+use std.io (BufWriter, eprintln, println)
+use std.env (args)
+use std.fs (atomic_write, exists, is_file, is_symlink, stat_identity)
+use std.proc (Command, exit)
+use std.rt (to_usize)
+
+struct Options {
+  runs: USize
+  warmups: USize
+  json: Bool
+  discard_output: Bool
+  input: String
+  output: String
+  prepare_cmd: String
+  cleanup_cmd: String
+  commands: List[List[String]]
+}
+
+fn usage_error(message: String) io -> Never {
+  eprintln("sprof: " + message)
+  eprintln("Try sprof --help")
+  exit(2)
+}
+
+fn help() io -> Never {
+  println("Usage: sprof [OPTIONS] -- COMMAND [ARGS...]")
+  println("       sprof [OPTIONS] --compare -- CMD1 [ARGS...] ::: CMD2 [ARGS...] [::: CMD3 ...]")
+  println("  -n, --runs N          measured invocations per command (1 to 10000, default 1)")
+  println("  -w, --warmup N        discarded invocations per command (0 to 10000, default 0)")
+  println("      --compare         alternate forward/reverse across 2+ commands with Mann-Whitney U & CI")
+  println("      --prepare CMD     shell command run via /bin/sh -c before each invocation")
+  println("      --cleanup CMD     shell command run via /bin/sh -c after each invocation")
+  println("      --discard-output  redirect child stdout and stderr to /dev/null")
+  println("      --json            include all raw samples, statistics, and comparisons in JSON")
+  println("  -i, --input FILE      reopen FILE on child stdin for every invocation")
+  println("  -o, --output FILE     replace FILE atomically with the report (default stderr)")
+  println("Children inherit standard streams by default. The first failed invocation stops the run.")
+  exit(0)
+}
+
+fn parse(ref argv: List[String]) io -> Options {
+  var o = Options(
+    runs: 1usize,
+    warmups: 0usize,
+    json: false,
+    discard_output: false,
+    input: "",
+    output: "",
+    prepare_cmd: "",
+    cleanup_cmd: "",
+    commands: List.empty()
+  )
+  var compare = false
+  var i = 1usize
+  while i < argv.len() {
+    let flag = argv[i]
+    if !flag.starts_with("-") { break }
+    i += 1usize
+    if flag == "--" { break }
+    if flag == "--help" || flag == "-h" { help() }
+    if flag == "--version" {
+      println("sprof 0.1.0")
+      exit(0)
+    }
+    if flag == "--json" { o.json = true }
+    else if flag == "--compare" { compare = true }
+    else if flag == "--discard-output" { o.discard_output = true }
+    else if flag.starts_with("--prepare=") {
+      let val = flag.slice(10usize, flag.len())
+      if val.is_empty() { usage_error("expected a command after --prepare") }
+      o.prepare_cmd = val
+    } else if flag.starts_with("--cleanup=") {
+      let val = flag.slice(10usize, flag.len())
+      if val.is_empty() { usage_error("expected a command after --cleanup") }
+      o.cleanup_cmd = val
+    } else if flag == "--prepare" || flag == "--cleanup" {
+      if i == argv.len() || argv[i].is_empty() { usage_error("expected a command after " + flag) }
+      if flag == "--prepare" { o.prepare_cmd = argv[i] }
+      else { o.cleanup_cmd = argv[i] }
+      i += 1usize
+    } else if flag == "--output" || flag == "-o" || flag == "--input" || flag == "-i" {
+      if i == argv.len() || argv[i].is_empty() { usage_error("expected a filename after " + flag) }
+      if flag == "-i" || flag == "--input" { o.input = argv[i] }
+      else { o.output = argv[i] }
+      i += 1usize
+    } else if flag == "--runs" || flag == "-n" || flag == "--warmup" || flag == "-w" {
+      if i == argv.len() { usage_error("expected a count after " + flag) }
+      let n = argv[i].parse_u64() else usage_error("expected an unsigned count")
+      if n > 10000u64 { usage_error("count exceeds 10000") }
+      i += 1usize
+      if flag == "--runs" || flag == "-n" {
+        if n == 0u64 { usage_error("need at least one measured run") }
+        o.runs = to_usize(n)
+      } else { o.warmups = to_usize(n) }
+    } else { usage_error("unknown option " + flag) }
+  }
+  var current: List[String] = List.empty()
+  while i < argv.len() {
+    let arg = argv[i]
+    if compare && arg == ":::" {
+      if current.is_empty() || current[0usize].is_empty() {
+        usage_error("expected command around :::")
+      }
+      (inout o.commands).push(current)
+      current = List.empty()
+    } else {
+      (inout current).push(arg)
+    }
+    i += 1usize
+  }
+  if current.is_empty() || current[0usize].is_empty() {
+    if compare && o.commands.len() > 0usize {
+      usage_error("expected ::: and another command")
+    }
+    usage_error("missing command")
+  }
+  (inout o.commands).push(current)
+  if compare && o.commands.len() < 2usize {
+    usage_error("expected ::: and another command")
+  }
+  if !o.output.is_empty() {
+    if o.input == o.output { usage_error("input and report paths must differ") }
+    if !o.input.is_empty() && exists(o.input) && exists(o.output) {
+      let src = stat_identity(o.input) else usage_error("cannot inspect input")
+      let dst = stat_identity(o.output) else usage_error("cannot inspect output")
+      if src == dst { usage_error("input and report paths must differ") }
+    }
+    if is_symlink(o.output) || (exists(o.output) && !is_file(o.output)) {
+      usage_error("expected a regular report file")
+    }
+  }
+  o
+}
+
+fn output(ref o: Options, message: String) io fails IoError -> Unit {
+  if o.output.is_empty() {
+    var stderr = BufWriter.new(2)
+    (inout stderr).write_line(message)?
+    (inout stderr).flush()?
+  } else { atomic_write(o.output, message + "\n")? }
+}
+
+fn emit(ref o: Options, message: String, code: I32) io -> I32 {
+  match output(o, message) {
+    .ok(_) {}
+    .err(err) {
+      eprintln("sprof: cannot write report (errno {err.code})")
+      if code == 0i32 { return 125i32 }
+    }
+  }
+  code
+}
+
+fn failure(ref o: Options, label: String, phase: String, attempt: USize, s: Sample) io -> I32 {
+  let code = if s.signal == 0i32 { s.exit_code } else { 128i32 + s.signal }
+  var message = "sprof: command {label} failed on {phase} {attempt} (status {code}, signal {s.signal}, wall {s.wall_ns} ns)"
+  if o.json {
+    let details = s.to_json()
+    message = "{\"ok\":false,\"label\":\"{label}\",\"phase\":\"{phase}\",\"attempt\":{attempt},\"sample\":{details}}"
+  }
+  emit(o, message, code)
+}
+
+fn command_status(errno: Int) -> I32 {
+  if errno == 2 || errno == 20 { return 127i32 }
+  if errno == 13 || errno == 8 { return 126i32 }
+  125i32
+}
+
+fn error_report(ref o: Options, label: String, err: IoError, code: I32) io -> I32 {
+  let text = err.message.json_quote()
+  let message = if o.json {
+    "{\"ok\":false,\"label\":\"{label}\",\"error\":{text},\"errno\":{err.code}}"
+  } else { "sprof: command {label} failed (errno {err.code}) {text}" }
+  emit(o, message, code)
+}
+
+fn invoke(ref o: Options, ref cmd: Command, label: String, idx: USize, round: USize, inout flat: List[Sample], inout owners: List[USize]) io -> I32 {
+  if !o.prepare_cmd.is_empty() {
+    let hcode = match run_hook(o.prepare_cmd) {
+      .ok(c) { c }
+      .err(err) { return error_report(o, label, err, 125i32) }
+    }
+    if hcode != 0i32 {
+      return error_report(o, label, IoError(code: 1, message: "prepare hook failed"), hcode)
+    }
+  }
+  let file = match input_file(o.input) {
+    .ok(value) { value }
+    .err(err) { return error_report(o, label, err, 125i32) }
+  }
+  let sink = match null_sink(o.discard_output) {
+    .ok(value) { value }
+    .err(err) { return error_report(o, label, err, 125i32) }
+  }
+  let s = match measure(cmd, file, sink) {
+    .ok(value) { value }
+    .err(err) { return error_report(o, label, err, command_status(err.code)) }
+  }
+  if !o.cleanup_cmd.is_empty() {
+    let ccode = match run_hook(o.cleanup_cmd) {
+      .ok(c) { c }
+      .err(err) { return error_report(o, label, err, 125i32) }
+    }
+    if ccode != 0i32 {
+      return error_report(o, label, IoError(code: 1, message: "cleanup hook failed"), ccode)
+    }
+  }
+  if s.signal != 0i32 || s.exit_code != 0i32 {
+    if round < o.warmups { return failure(o, label, "warmup", round + 1usize, s) }
+    return failure(o, label, "run", round - o.warmups + 1usize, s)
+  }
+  if round >= o.warmups {
+    (inout flat).push(s)
+    (inout owners).push(idx)
+  }
+  0i32
+}
+
+fn run(ref o: Options) io -> I32 {
+  let k = o.commands.len()
+  var cmds: List[Command] = List.empty()
+  for idx in 0usize..k {
+    let lbl = command_label(idx)
+    let cmd = match prepare(o.commands[idx]) {
+      .ok(c) { c }
+      .err(err) { return error_report(o, lbl, err, command_status(err.code)) }
+    }
+    (inout cmds).push(cmd)
+  }
+  var flat: List[Sample] = List.empty()
+  var owners: List[USize] = List.empty()
+  for round in 0usize..o.warmups + o.runs {
+    let reverse = round % 2usize != 0usize
+    for step in 0usize..k {
+      let idx = if reverse { k - 1usize - step } else { step }
+      let lbl = command_label(idx)
+      let status = invoke(o, cmds[idx], lbl, idx, round, inout flat, inout owners)
+      if status != 0i32 { return status }
+    }
+  }
+  var groups: List[List[Sample]] = List.empty()
+  for idx in 0usize..k {
+    var row: List[Sample] = List.empty()
+    for si in 0usize..flat.len() {
+      if owners[si] == idx { (inout row).push(flat[si]) }
+    }
+    (inout groups).push(row)
+  }
+  emit(o, report(groups, o.warmups, o.json), 0i32)
+}
+
+fn main() io {
+  let options = parse(args())
+  let code = run(options)
+  if code != 0i32 { exit(code) }
+}

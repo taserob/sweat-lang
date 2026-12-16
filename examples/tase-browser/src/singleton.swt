@@ -1,0 +1,445 @@
+/* Copyright Tase Technologies (MIT).
+* Direct Chromium ProcessSingleton Unix socket fast-path & exclusive profile flock
+* (100% parity with singleton.rs + fd_lock).
+*/
+module tase_browser.singleton
+
+use std.rt (
+  syscall, heap_alloc, heap_free, load_u8, load_u32, store_u8, store_u64,
+  str_ptr, str_len, str_from_parts, to_u8, to_u32, to_usize
+)
+use std.core (cstr_alloc, ptr_off)
+use std.fs (read_link, remove_file)
+use std.proc (uid)
+
+const AT_FDCWD: Int = -100
+const AT_SYMLINK_NOFOLLOW: Int = 256
+const O_RDWR: Int = 2
+const O_CREAT: Int = 64
+const O_CLOEXEC: Int = 524288
+const LOCK_EX: Int = 2
+const EINTR: Int = 4
+const ENOENT: Int = 2
+const ECONNREFUSED: Int = 111
+
+const AF_UNIX: Int = 1
+const SOCK_STREAM: Int = 1
+const SOCK_CLOEXEC: Int = 524288
+const SOL_SOCKET: Int = 1
+const SO_RCVTIMEO: Int = 20
+const SO_SNDTIMEO: Int = 21
+const SHUT_WR: Int = 1
+
+const S_IFMT: U32 = 61440u32
+const S_IFLNK: U32 = 40960u32
+const S_IFSOCK: U32 = 49152u32
+
+pub const OUTCOME_ACK: Int = 1
+pub const OUTCOME_SHUTDOWN: Int = 2
+pub const OUTCOME_UNAVAILABLE: Int = 0
+
+pub struct NotifyAttempt {
+  pub outcome: Int
+  pub stale_socket: Bool
+}
+
+/* Acquire exclusive flock on `<profile>/.tase-integration.lock` */
+pub fn acquire_profile_lock(profile: String) io fails String -> Int {
+  let lp = profile + "/.tase-integration.lock"
+  let cp = unsafe {
+    cstr_alloc(lp)
+  }
+  let fd = unsafe {
+    syscall(257, AT_FDCWD, cp, O_RDWR | O_CREAT | O_CLOEXEC, 384)
+  }
+  unsafe {
+    heap_free(cp)
+  }
+  if fd < 0 {
+    fail "could not open profile lock file"
+  }
+  loop {
+    let r = unsafe {
+      syscall(73, fd, LOCK_EX)
+    }
+    if r == -EINTR {
+      continue
+    }
+    if r < 0 {
+      let _ = unsafe {
+        syscall(3, fd)
+      }
+      fail "could not acquire profile lock"
+    }
+    break
+  }
+  fd
+}
+
+pub fn release_profile_lock(fd: Int) io -> Unit {
+  if fd >= 0 {
+    let _ = unsafe {
+      syscall(3, fd)
+    }
+  }
+}
+
+fn current_cwd(fallback: String) io -> String {
+  let buf = unsafe {
+    heap_alloc(4096usize)
+  }
+  let r = unsafe {
+    syscall(79, buf, 4096usize)
+  }
+  if r <= 0 {
+    unsafe {
+      heap_free(buf)
+    }
+    return fallback
+  }
+  let s = unsafe {
+    String.from_cstr(buf)
+  }
+  unsafe {
+    heap_free(buf)
+  }
+  if s.is_empty() {
+    fallback
+  } else {
+    s
+  }
+}
+
+fn lstat_mode_uid(path: String) io -> (Bool, Int, U32, U32) {
+  let cp = unsafe {
+    cstr_alloc(path)
+  }
+  let sb = unsafe {
+    heap_alloc(144usize)
+  }
+  let r = unsafe {
+    syscall(262, AT_FDCWD, cp, sb, AT_SYMLINK_NOFOLLOW)
+  }
+  let mode = unsafe {
+    load_u32(sb, 24usize)
+  }
+  let fuid = unsafe {
+    load_u32(sb, 28usize)
+  }
+  unsafe {
+    heap_free(cp)
+    heap_free(sb)
+  }
+  if r < 0 {
+    (false, 0 - r, 0u32, 0u32)
+  } else {
+    (true, 0, mode, fuid)
+  }
+}
+
+fn dirname_of(path: String) -> String {
+  var last_slash: USize = 0usize
+  var has = false
+  var i: USize = 0usize
+  while i < path.len() {
+    if path.byte_at(i) == 47u8 {
+      last_slash = i
+      has = true
+    }
+    i += 1usize
+  }
+  if !has {
+    return "."
+  }
+  if last_slash == 0usize {
+    return "/"
+  }
+  path.slice(0usize, last_slash)
+}
+
+/* Follow symlink chain safely (up to 8 hops) and verify UID ownership & socket type.
+Returns (state: 0=AbsentOrForeign, 1=Stale, 2=Ready, resolved_path). */
+fn inspect_singleton_socket(profile: String) io -> (Int, String) {
+  let link_path = profile + "/SingletonSocket"
+  let my_uid = to_u32(uid())
+  let (ok0, _err0, mode0, uid0) = lstat_mode_uid(link_path)
+  if !ok0 {
+    return (0, "")
+  }
+  if uid0 != my_uid {
+    return (0, "")
+  }
+  var cur = link_path
+  var cur_mode = mode0
+  var hops = 0
+  while (cur_mode & S_IFMT) == S_IFLNK && hops < 8 {
+    let target = match read_link(cur) {
+      .ok(t) {
+        t
+      }
+      .err(_) {
+        return (1, "")
+      }
+    }
+    let next_p = if target.starts_with("/") {
+      target
+    } else {
+      dirname_of(cur) + "/" + target
+    }
+    let (ok1, err1, mode1, uid1) = lstat_mode_uid(next_p)
+    if !ok1 {
+      if err1 == ENOENT {
+        return (1, "")
+      }
+      return (0, "")
+    }
+    if uid1 != my_uid {
+      return (0, "")
+    }
+    cur = next_p
+    cur_mode = mode1
+    hops += 1
+  }
+  if (cur_mode & S_IFMT) != S_IFSOCK {
+    return (1, "")
+  }
+  (2, cur)
+}
+
+fn has_nul_byte(s: String) -> Bool {
+  var i: USize = 0usize
+  while i < s.len() {
+    if s.byte_at(i) == 0u8 {
+      return true
+    }
+    i += 1usize
+  }
+  false
+}
+
+fn push_bytes(inout out: Bytes, s: String) -> Unit {
+  var i: USize = 0usize
+  while i < s.len() {
+    (inout out).push(s.byte_at(i))
+    i += 1usize
+  }
+}
+
+pub fn build_start_message(cwd: String, program: String, ref args: List[String]) -> Option[Bytes] {
+  if cwd.is_empty() || program.is_empty() || has_nul_byte(cwd) || has_nul_byte(program) {
+    return Option.none
+  }
+  var msg: Bytes = Bytes.empty()
+  push_bytes(inout msg, "START")
+  (inout msg).push(0u8)
+  push_bytes(inout msg, cwd)
+  (inout msg).push(0u8)
+  push_bytes(inout msg, program)
+  for a in args {
+    if has_nul_byte(a) {
+      return Option.none
+    }
+    (inout msg).push(0u8)
+    push_bytes(inout msg, a)
+  }
+  Option.some(msg)
+}
+
+fn send_start_message(socket_path: String, ref msg: Bytes) io -> NotifyAttempt {
+  /* Linux sockaddr_un: sa_family(u16@0) = AF_UNIX(1), sun_path[108]@2 */
+  if socket_path.len() >= 108usize {
+    return NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: false)
+  }
+  let sfd = unsafe {
+    syscall(41, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)
+  }
+  if sfd < 0 {
+    return NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: false)
+  }
+  let addr = unsafe {
+    heap_alloc(112usize)
+  }
+  unsafe {
+    store_u8(addr, 0usize, 1u8)
+    store_u8(addr, 1usize, 0u8)
+    var i: USize = 0usize
+    while i < socket_path.len() {
+      store_u8(addr, 2usize + i, socket_path.byte_at(i))
+      i += 1usize
+    }
+    store_u8(addr, 2usize + socket_path.len(), 0u8)
+  }
+  let addr_len = 2usize + socket_path.len() + 1usize
+  let cr = unsafe {
+    syscall(42, sfd, addr, addr_len)
+  }
+  unsafe {
+    heap_free(addr)
+  }
+  if cr < 0 {
+    let err_no = 0 - cr
+    let _ = unsafe {
+      syscall(3, sfd)
+    }
+    let is_stale = err_no == ECONNREFUSED || err_no == ENOENT
+    return NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: is_stale)
+  }
+
+  /* Set 2-second read & write timeouts (struct timeval { tv_sec: i64, tv_usec: i64 }) */
+  let tv = unsafe {
+    heap_alloc(16usize)
+  }
+  unsafe {
+    store_u64(tv, 0usize, 2u64)
+    store_u64(tv, 8usize, 0u64)
+  }
+  let tr1 = unsafe {
+    syscall(54, sfd, SOL_SOCKET, SO_RCVTIMEO, tv, 16usize)
+  }
+  let tr2 = unsafe {
+    syscall(54, sfd, SOL_SOCKET, SO_SNDTIMEO, tv, 16usize)
+  }
+  unsafe {
+    heap_free(tv)
+  }
+  if tr1 < 0 || tr2 < 0 {
+    let _ = unsafe {
+      syscall(3, sfd)
+    }
+    return NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: false)
+  }
+
+  /* Write full message */
+  let mstr = msg.as_string()
+  let mp = str_ptr(mstr)
+  let ml = str_len(mstr)
+  var off: USize = 0usize
+  while off < ml {
+    let wr = unsafe {
+      syscall(1, sfd, ptr_off(mp, off), ml - off)
+    }
+    if wr == -EINTR {
+      continue
+    }
+    if wr <= 0 {
+      let _ = unsafe {
+        syscall(3, sfd)
+      }
+      return NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: false)
+    }
+    off += to_usize(wr)
+  }
+
+  /* shutdown(SHUT_WR) so Chromium ProcessSingleton sees EOF on request */
+  let sr = unsafe {
+    syscall(48, sfd, SHUT_WR)
+  }
+  if sr < 0 {
+    let _ = unsafe {
+      syscall(3, sfd)
+    }
+    return NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: false)
+  }
+
+  /* Read reply up to 16 bytes */
+  let rbuf = unsafe {
+    heap_alloc(24usize)
+  }
+  var rlen: USize = 0usize
+  loop {
+    let nr = unsafe {
+      syscall(0, sfd, ptr_off(rbuf, rlen), 16usize - rlen)
+    }
+    if nr == -EINTR {
+      continue
+    }
+    if nr < 0 {
+      let _ = unsafe {
+        syscall(3, sfd)
+      }
+      unsafe {
+        heap_free(rbuf)
+      }
+      return NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: false)
+    }
+    if nr == 0 {
+      break
+    }
+    rlen += to_usize(nr)
+    if rlen >= 16usize {
+      let _ = unsafe {
+        syscall(3, sfd)
+      }
+      unsafe {
+        heap_free(rbuf)
+      }
+      return NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: false)
+    }
+  }
+  let _ = unsafe {
+    syscall(3, sfd)
+  }
+  let reply = unsafe {
+    store_u8(rbuf, rlen, 0u8)
+    str_from_parts(rbuf, rlen)
+  }
+  let outcome = if reply == "ACK" {
+    OUTCOME_ACK
+  } else if reply == "SHUTDOWN" {
+    OUTCOME_SHUTDOWN
+  } else {
+    OUTCOME_UNAVAILABLE
+  }
+  NotifyAttempt(outcome: outcome, stale_socket: false)
+}
+
+pub fn try_notify_with_status(profile: String, ref args: List[String], program: String) io -> NotifyAttempt {
+  let cwd = current_cwd(profile)
+  let msg = match build_start_message(cwd, program, args) {
+    .some(m) {
+      m
+    }
+    .none {
+      return NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: false)
+    }
+  }
+  let (state, sock_path) = inspect_singleton_socket(profile)
+  if state == 2 {
+    return send_start_message(sock_path, msg)
+  }
+  if state == 1 {
+    return NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: true)
+  }
+  NotifyAttempt(outcome: OUTCOME_UNAVAILABLE, stale_socket: false)
+}
+
+/* Remove user-owned SingletonSocket and SingletonCookie, leaving SingletonLock intact */
+pub fn cleanup_stale_socket_artifacts(profile: String) io -> Unit {
+  let my_uid = to_u32(uid())
+  let p1 = profile + "/SingletonSocket"
+  let (ok1, _e1, _m1, u1) = lstat_mode_uid(p1)
+  if ok1 && u1 == my_uid {
+    let _ = remove_file(p1)
+  }
+  let p2 = profile + "/SingletonCookie"
+  let (ok2, _e2, _m2, u2) = lstat_mode_uid(p2)
+  if ok2 && u2 == my_uid {
+    let _ = remove_file(p2)
+  }
+}
+
+test "singleton start wire format" {
+  var args: List[String] = List.empty()
+  (inout args).push("https://example.com/")
+  match build_start_message("/tmp/work", "/usr/lib/chromium/chromium", args) {
+    .some(msg) {
+      let s = msg.as_string()
+      assert s.starts_with("START")
+      assert s.byte_at(5usize) == 0u8
+      assert s.ends_with("https://example.com/")
+    }
+    .none {
+      assert false
+    }
+  }
+}

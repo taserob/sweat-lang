@@ -1,0 +1,1664 @@
+module sweatc.test_runner
+
+use std.rt (
+  syscall, exit, int_from_ptr, ptr_from_int,
+  load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
+  to_int, to_u32, to_u64, to_usize, wrapping_mul
+)
+use sweatc.host (
+  HOST_AARCH64, HOST_WINDOWS, HOST_MACOS, SYS_READ, SYS_PIPE2, SYS_DUP3, SYS_EXECVE, SYS_EXECVEAT, SYS_GETPPID, SYS_WAIT4,
+  SYS_KILL, SYS_SETPGID, SYS_PRCTL, SYS_CLOCK_GETTIME, SYS_FCNTL
+)
+use sweatc.sys (is_null, ptr_add, write_all, write_file_bytes, unlink_at, close_fd, fork_process, EINTR, O_CLOEXEC)
+use sweatc.mem (
+  Arena, Str, ByteBuf, Interner, arena_alloc, arena_calloc,
+  bbuf_new, bbuf_lit, bbuf_push, bbuf_str, bbuf_u64_dec, bbuf_append, bbuf_as_cstr,
+  str_lit, str_empty, str_eq, str_starts_with, memcpy_raw, memzero_raw,
+  ensure_parent_dir, tmp_create_file, tmp_dir_prefix, write_lit, write_str,
+  u32vec_new, u32vec_get, u32vec_push, interner_get
+)
+use sweatc.process (spawn_desktop, sign_macos, exec_test_wait, open_program, build_envp_arr)
+use sweatc.stress (StressOptions, stress_run)
+use sweatc.mem (stage_output, discard_output)
+use sweatc.race_emit (race_open, race_check, race_details, RACE_RESULT_BYTES)
+use sweatc.query (read_file_arena)
+use sweatc.ast (Ast, ast_get, ast_file_name, ast_list_len, ast_list_item, NK_FN, NK_EX_IF, NK_EX_MATCH, NK_EX_ARM, NK_EX_BLOCK)
+use sweatc.types (Program, sym_get)
+use sweatc.diag (DiagEngine, diag_flush, json_push_str)
+use sweatc.codegen (CodegenOpts, codegen_emit_tests_elf)
+
+pub const TEST_FMT_HUMAN: U32 = 0u32
+pub const TEST_FMT_JSON: U32 = 1u32
+pub const TEST_FMT_JUNIT: U32 = 2u32
+pub const TEST_FMT_TAP: U32 = 3u32
+
+pub struct TestRunOpts {
+  pub jobs: USize
+  pub timeout_ms: U64
+  pub list_only: Bool
+  pub exact_filter: Bool
+  pub skip_pat: Str
+  pub include_ignored: Bool
+  pub only_ignored: Bool
+  pub fail_fast: Bool
+  pub shuffle: Bool
+  pub shuffle_seed: U64
+  pub format: U32
+  pub cov_html_path: Str
+  pub cov_min_x10: U64
+  pub cov_exclude_tests: Bool
+}
+
+pub fn test_run_opts_default() unsafe -> TestRunOpts {
+  TestRunOpts(
+    jobs: 1usize,
+    timeout_ms: 30000u64,
+    list_only: false,
+    exact_filter: false,
+    skip_pat: str_empty(),
+    include_ignored: false,
+    only_ignored: false,
+    fail_fast: false,
+    shuffle: false,
+    shuffle_seed: 0u64,
+    format: TEST_FMT_HUMAN,
+    cov_html_path: str_empty(),
+    cov_min_x10: 0u64,
+    cov_exclude_tests: false
+  )
+}
+
+pub struct TestCovStats {
+  pub active: Bool
+  pub lines_hit: U64
+  pub lines_total: U64
+  pub fns_hit: U64
+  pub fns_total: U64
+  pub br_hit: U64
+  pub br_total: U64
+  pub files_json: ByteBuf
+}
+
+pub fn test_cov_stats_new(inout a: Arena) unsafe -> TestCovStats {
+  TestCovStats(
+    active: false,
+    lines_hit: 0u64,
+    lines_total: 0u64,
+    fns_hit: 0u64,
+    fns_total: 0u64,
+    br_hit: 0u64,
+    br_total: 0u64,
+    files_json: bbuf_new(inout a, 0usize)
+  )
+}
+
+fn tr_monotonic_ns(scratch: RawPtr) unsafe io -> U64 {
+  if syscall(SYS_CLOCK_GETTIME, 1, scratch) != 0 { return 0u64 }
+  load_u64(scratch, 0usize) * 1000000000u64 + load_u64(scratch, 8usize)
+}
+
+fn tr_str_contains(hay: Str, needle: Str) unsafe -> Bool {
+  if needle.len == 0usize { return true }
+  if needle.len > hay.len { return false }
+  let lim = hay.len - needle.len
+  var i: USize = 0usize
+  while i <= lim {
+    var eq = true
+    var j: USize = 0usize
+    while j < needle.len {
+      if load_u8(hay.ptr, i + j) != load_u8(needle.ptr, j) {
+        eq = false
+        break
+      }
+      j += 1usize
+    }
+    if eq { return true }
+    i += 1usize
+  }
+  false
+}
+
+/* Filter, skip, and optionally shuffle `prog.all_tests` according to `TestRunOpts`. */
+pub fn filter_tests_ex(
+  inout a: Arena,
+  ref it: Interner,
+  ref ast: Ast,
+  inout prog: Program,
+  has_filter: Bool,
+  filter_pat: Str,
+  tro: TestRunOpts
+) unsafe io -> (USize, USize, USize) {
+  let total = prog.all_tests.len / 2usize
+  var kept = u32vec_new(inout a, prog.all_tests.len + 2usize)
+  var i: USize = 0usize
+  while i + 1usize < prog.all_tests.len {
+    let disp_sym = u32vec_get(prog.all_tests, i)
+    let tsid = u32vec_get(prog.all_tests, i + 1usize)
+    let nm = interner_get(it, disp_sym)
+    var ok = true
+    if has_filter {
+      if tro.exact_filter {
+        if !str_eq(nm, filter_pat) { ok = false }
+      } else {
+        if !tr_str_contains(nm, filter_pat) { ok = false }
+      }
+    }
+    if ok && tro.skip_pat.len > 0usize {
+      if tro.exact_filter {
+        if str_eq(nm, tro.skip_pat) { ok = false }
+      } else {
+        if tr_str_contains(nm, tro.skip_pat) { ok = false }
+      }
+    }
+    if ok && tro.only_ignored {
+      let tsym = sym_get(prog, tsid)
+      let fl = if tsym.node_id != 0u32 { ast_get(ast, tsym.node_id).flags } else { 0u32 }
+      if (fl & 2u32) == 0u32 { ok = false }
+    }
+    if ok {
+      u32vec_push(inout a, inout kept, disp_sym)
+      u32vec_push(inout a, inout kept, tsid)
+    }
+    i += 2usize
+  }
+  let matched = kept.len / 2usize
+  if tro.shuffle && matched > 1usize {
+    let sc = arena_calloc(inout a, 16usize)
+    var seed = tro.shuffle_seed
+    if seed == 0u64 {
+      seed = tr_monotonic_ns(sc)
+      if seed == 0u64 { seed = 0x9e3779b97f4a7c15u64 }
+    }
+    var k = matched
+    while k > 1usize {
+      k -= 1usize
+      seed = seed + 0x9e3779b97f4a7c15u64
+      var z = seed
+      z = wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+      z = wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+      z = z ^ (z >> 31u64)
+      let j = to_usize(z % to_u64(k + 1usize))
+      if j != k {
+        let a0 = u32vec_get(kept, k * 2usize)
+        let a1 = u32vec_get(kept, k * 2usize + 1usize)
+        let b0 = u32vec_get(kept, j * 2usize)
+        let b1 = u32vec_get(kept, j * 2usize + 1usize)
+        store_u32(kept.ptr, (k * 2usize) * 4usize, b0)
+        store_u32(kept.ptr, (k * 2usize + 1usize) * 4usize, b1)
+        store_u32(kept.ptr, (j * 2usize) * 4usize, a0)
+        store_u32(kept.ptr, (j * 2usize + 1usize) * 4usize, a1)
+      }
+    }
+  }
+  prog.all_tests = kept
+  (total, matched, total - matched)
+}
+
+fn xml_push_esc(inout a: Arena, inout b: ByteBuf, s: Str) unsafe -> Unit {
+  var i: USize = 0usize
+  while i < s.len {
+    let c = load_u8(s.ptr, i)
+    if c == 38u8 { bbuf_lit(inout a, inout b, "&amp;") }
+    else if c == 60u8 { bbuf_lit(inout a, inout b, "&lt;") }
+    else if c == 62u8 { bbuf_lit(inout a, inout b, "&gt;") }
+    else if c == 34u8 { bbuf_lit(inout a, inout b, "&quot;") }
+    else if c == 39u8 { bbuf_lit(inout a, inout b, "&apos;") }
+    else if c >= 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { bbuf_push(inout a, inout b, c) }
+    i += 1usize
+  }
+}
+
+fn extract_sanitizer_line(raw: Str) unsafe -> Str {
+  var pos: USize = 0usize
+  while pos < raw.len {
+    let ls = pos
+    while pos < raw.len && load_u8(raw.ptr, pos) != 10u8 { pos += 1usize }
+    var le = pos
+    if le > ls && load_u8(raw.ptr, le - 1usize) == 13u8 { le -= 1usize }
+    if pos < raw.len { pos += 1usize }
+    let ln = Str(ptr: ptr_add(raw.ptr, ls), len: le - ls)
+    if str_starts_with(ln, "sweat sanitizer: ") {
+      return ln
+    }
+  }
+  str_empty()
+}
+
+fn parse_captured_test_lines(
+  inout a: Arena,
+  raw: Str,
+  sanitize: Bool,
+  ref ast: Ast,
+  failures: RawPtr,
+  race_count: USize,
+  member: Str,
+  inout json_results: ByteBuf,
+  inout passed_total: USize,
+  inout failed_total: USize
+) unsafe -> Unit {
+  var race_idx = 0usize
+  var finding = str_lit("")
+  var pos: USize = 0usize
+  while pos < raw.len {
+    let ls = pos
+    while pos < raw.len && load_u8(raw.ptr, pos) != 10u8 {
+      pos += 1usize
+    }
+    var le = pos
+    if le > ls && load_u8(raw.ptr, le - 1usize) == 13u8 {
+      le -= 1usize
+    }
+    if pos < raw.len {
+      pos += 1usize
+    }
+    let line = Str(ptr: ptr_add(raw.ptr, ls), len: le - ls)
+    var is_pass = false
+    var is_fail = false
+    if sanitize && str_starts_with(line, "sweat sanitizer: ") {
+      finding = line
+    } else if str_starts_with(line, "[PASS] ") {
+      is_pass = true
+    } else if str_starts_with(line, "[FAIL] ") {
+      is_fail = true
+    }
+    if is_pass || is_fail {
+      let tname = Str(ptr: ptr_add(line.ptr, 7usize), len: line.len - 7usize)
+      if json_results.len > 0usize {
+        bbuf_push(inout a, inout json_results, 44u8)
+      }
+      bbuf_lit(inout a, inout json_results, "{\"name\":")
+      json_push_str(inout a, inout json_results, tname)
+      if member.len > 0usize {
+        bbuf_lit(inout a, inout json_results, ",\"crate\":")
+        json_push_str(inout a, inout json_results, member)
+      }
+      if is_fail {
+        while race_idx < race_count {
+          let result = ptr_add(failures, race_idx * RACE_RESULT_BYTES)
+          let marker = load_u64(result, 8usize)
+          if marker > to_u64(ls + 1usize) { break }
+          race_idx += 1usize
+          if marker == to_u64(ls + 1usize) {
+            race_details(inout a, ast, inout json_results, result)
+            break
+          }
+        }
+      }
+      if is_fail && finding.len > 0usize {
+        bbuf_lit(inout a, inout json_results, ",\"sanitizer\":")
+        json_push_str(inout a, inout json_results, finding)
+      }
+      finding = str_lit("")
+      if is_pass {
+        bbuf_lit(inout a, inout json_results, ",\"status\":\"pass\"}")
+        passed_total += 1usize
+      } else {
+        bbuf_lit(inout a, inout json_results, ",\"status\":\"fail\"}")
+        failed_total += 1usize
+      }
+    }
+  }
+}
+
+/* Convert an otherwise passing result into a failed test if the offline
+   race checker found a conflict. Strips CR before matching test name. */
+fn race_results(ref it: Interner, ref prog: Program, ref cap: ByteBuf, failures: RawPtr) unsafe -> Unit {
+  var pos = 0usize
+  var n = 0usize
+  while pos < cap.len && n < prog.all_tests.len / 2usize {
+    let start = pos
+    while pos < cap.len && load_u8(cap.ptr, pos) != 10u8 { pos += 1usize }
+    var le = pos
+    if le > start && load_u8(cap.ptr, le - 1usize) == 13u8 { le -= 1usize }
+    let line = Str(ptr: ptr_add(cap.ptr, start), len: le - start)
+    if pos < cap.len { pos += 1usize }
+    if str_starts_with(line, "[PASS] ") || str_starts_with(line, "[FAIL] ") {
+      let name = interner_get(it, u32vec_get(prog.all_tests, n * 2usize))
+      if str_eq(name, Str(ptr: ptr_add(line.ptr, 7usize), len: line.len - 7usize)) {
+        if load_u32(failures, n * RACE_RESULT_BYTES) != 0u32 {
+          store_u64(failures, n * RACE_RESULT_BYTES + 8usize, to_u64(start + 1usize))
+          memcpy_raw(line.ptr, str_lit("[FAIL]").ptr, 6usize)
+        }
+        n += 1usize
+      }
+    }
+  }
+}
+
+/* Worker slot for parallel orchestrated per-test execution (128 bytes per slot).
+   [0]: pid (i64)         [8]: rfd (i64)         [16]: test_idx (u64)
+   [24]: start_ns (u64)   [32]: out_ptr (u64)    [40]: out_len (u64)
+   [48]: out_cap (u64)    [56]: should_panic (u64) [64]: name_ptr (u64)
+   [72]: name_len (u64) */
+const TR_SLOT_BYTES: USize = 80usize
+const TR_OUT_CAP: USize = 65536usize
+
+fn tr_kill_pgrp(pid: Int, scratch: RawPtr) unsafe io -> Unit {
+  if !HOST_WINDOWS && !HOST_MACOS { let _ = syscall(SYS_KILL, -pid, 9) }
+  let _ = syscall(SYS_KILL, pid, 9)
+  var w = syscall(SYS_WAIT4, pid, scratch, 0, 0)
+  while w == -EINTR { w = syscall(SYS_WAIT4, pid, scratch, 0, 0) }
+}
+
+fn tr_drain_pipe(rfd: Int, out_ptr: RawPtr, inout out_len: USize, out_cap: USize, scratch: RawPtr) unsafe io -> Unit {
+  if rfd < 0 { return }
+  // Give other workers and the timeout check a turn even when output is continuous.
+  var budget = TR_OUT_CAP
+  while budget > 0usize {
+    let n = syscall(SYS_READ, rfd, scratch, 4096usize)
+    if n == -EINTR { continue }
+    if n <= 0 { break }
+    let got = to_usize(n)
+    if got < budget { budget -= got } else { budget = 0usize }
+    if out_len < out_cap {
+      let avail = out_cap - out_len
+      let copy_n = if got < avail { got } else { avail }
+      memcpy_raw(ptr_add(out_ptr, out_len), scratch, copy_n)
+      out_len += copy_n
+    }
+  }
+}
+
+fn tr_record_result(
+  inout a: Arena,
+  name: Str,
+  member: Str,
+  status_code: U32,  /* 0=pass, 1=fail, 2=ignored */
+  reason: Str,
+  exit_code: Int,
+  sig_num: Int,
+  dur_ms: U64,
+  captured: Str,
+  sanitize: Bool,
+  tro: TestRunOpts,
+  inout tap_idx: USize,
+  inout json_results: ByteBuf,
+  inout extra_out: ByteBuf,
+  inout passed_total: USize,
+  inout failed_total: USize,
+  inout ignored_total: USize
+) unsafe io -> Unit {
+  let san_line = if sanitize && status_code == 1u32 { extract_sanitizer_line(captured) } else { str_empty() }
+  if status_code == 0u32 {
+    passed_total += 1usize
+  } else if status_code == 1u32 {
+    failed_total += 1usize
+  } else {
+    ignored_total += 1usize
+  }
+
+  /* Always record structured JSON object when JSON format active */
+  if tro.format == TEST_FMT_JSON {
+    if json_results.len > 0usize { bbuf_push(inout a, inout json_results, 44u8) }
+    bbuf_lit(inout a, inout json_results, "{\"name\":")
+    json_push_str(inout a, inout json_results, name)
+    if member.len > 0usize {
+      bbuf_lit(inout a, inout json_results, ",\"crate\":")
+      json_push_str(inout a, inout json_results, member)
+    }
+    bbuf_lit(inout a, inout json_results, ",\"duration_ms\":")
+    bbuf_u64_dec(inout a, inout json_results, dur_ms)
+    if status_code == 1u32 {
+      if reason.len > 0usize {
+        bbuf_lit(inout a, inout json_results, ",\"reason\":")
+        json_push_str(inout a, inout json_results, reason)
+      }
+      if sig_num > 0 {
+        bbuf_lit(inout a, inout json_results, ",\"signal\":")
+        bbuf_u64_dec(inout a, inout json_results, to_u64(sig_num))
+      } else if exit_code > 0 {
+        bbuf_lit(inout a, inout json_results, ",\"exit_code\":")
+        bbuf_u64_dec(inout a, inout json_results, to_u64(exit_code))
+      }
+      if san_line.len > 0usize {
+        bbuf_lit(inout a, inout json_results, ",\"sanitizer\":")
+        json_push_str(inout a, inout json_results, san_line)
+      }
+      if captured.len > 0usize {
+        bbuf_lit(inout a, inout json_results, ",\"output\":")
+        json_push_str(inout a, inout json_results, captured)
+      }
+      bbuf_lit(inout a, inout json_results, ",\"status\":\"fail\"}")
+    } else if status_code == 2u32 {
+      bbuf_lit(inout a, inout json_results, ",\"status\":\"ignored\"}")
+    } else {
+      bbuf_lit(inout a, inout json_results, ",\"status\":\"pass\"}")
+    }
+    return
+  }
+
+  if tro.format == TEST_FMT_JUNIT {
+    bbuf_lit(inout a, inout extra_out, "    <testcase name=\"")
+    xml_push_esc(inout a, inout extra_out, name)
+    bbuf_lit(inout a, inout extra_out, "\" classname=\"")
+    let cls = if member.len > 0usize { member } else { str_lit("sweat") }
+    xml_push_esc(inout a, inout extra_out, cls)
+    bbuf_lit(inout a, inout extra_out, "\" time=\"")
+    bbuf_u64_dec(inout a, inout extra_out, dur_ms / 1000u64)
+    bbuf_push(inout a, inout extra_out, 46u8)
+    let rem = dur_ms % 1000u64
+    if rem < 100u64 { bbuf_push(inout a, inout extra_out, 48u8) }
+    if rem < 10u64 { bbuf_push(inout a, inout extra_out, 48u8) }
+    bbuf_u64_dec(inout a, inout extra_out, rem)
+    if status_code == 0u32 {
+      bbuf_lit(inout a, inout extra_out, "\"/>\n")
+    } else if status_code == 2u32 {
+      bbuf_lit(inout a, inout extra_out, "\"><skipped/></testcase>\n")
+    } else {
+      bbuf_lit(inout a, inout extra_out, "\"><failure message=\"")
+      let msg = if san_line.len > 0usize { san_line } else if reason.len > 0usize { reason } else { str_lit("test failed") }
+      xml_push_esc(inout a, inout extra_out, msg)
+      bbuf_lit(inout a, inout extra_out, "\">")
+      if captured.len > 0usize { xml_push_esc(inout a, inout extra_out, captured) }
+      bbuf_lit(inout a, inout extra_out, "</failure></testcase>\n")
+    }
+    return
+  }
+
+  if tro.format == TEST_FMT_TAP {
+    tap_idx += 1usize
+    if status_code == 0u32 {
+      bbuf_lit(inout a, inout extra_out, "ok ")
+      bbuf_u64_dec(inout a, inout extra_out, to_u64(tap_idx))
+      bbuf_lit(inout a, inout extra_out, " - ")
+      bbuf_str(inout a, inout extra_out, name)
+      bbuf_push(inout a, inout extra_out, 10u8)
+    } else if status_code == 2u32 {
+      bbuf_lit(inout a, inout extra_out, "ok ")
+      bbuf_u64_dec(inout a, inout extra_out, to_u64(tap_idx))
+      bbuf_lit(inout a, inout extra_out, " - ")
+      bbuf_str(inout a, inout extra_out, name)
+      bbuf_lit(inout a, inout extra_out, " # SKIP ignored\n")
+    } else {
+      bbuf_lit(inout a, inout extra_out, "not ok ")
+      bbuf_u64_dec(inout a, inout extra_out, to_u64(tap_idx))
+      bbuf_lit(inout a, inout extra_out, " - ")
+      bbuf_str(inout a, inout extra_out, name)
+      bbuf_push(inout a, inout extra_out, 10u8)
+      if reason.len > 0usize {
+        bbuf_lit(inout a, inout extra_out, "  ---\n  reason: ")
+        bbuf_str(inout a, inout extra_out, reason)
+        bbuf_lit(inout a, inout extra_out, "\n  ...\n")
+      }
+    }
+    return
+  }
+
+  /* Human format: emit [PASS] to stdout, [FAIL] + diagnostics to stderr, [IGNORED] to stdout */
+  if status_code == 0u32 {
+    if captured.len > 0usize && !sanitize {
+      /* For passing tests, forward any user output only when not @should_panic */
+      if !str_eq(reason, str_lit("expected_panic")) {
+        let _ = write_all(1, captured.ptr, captured.len)
+      }
+    }
+    var line = bbuf_new(inout a, name.len + 16usize)
+    bbuf_lit(inout a, inout line, "[PASS] ")
+    bbuf_str(inout a, inout line, name)
+    bbuf_push(inout a, inout line, 10u8)
+    let _ = write_all(1, line.ptr, line.len)
+  } else if status_code == 2u32 {
+    var line = bbuf_new(inout a, name.len + 16usize)
+    bbuf_lit(inout a, inout line, "[IGNORED] ")
+    bbuf_str(inout a, inout line, name)
+    bbuf_push(inout a, inout line, 10u8)
+    let _ = write_all(1, line.ptr, line.len)
+  } else {
+    if captured.len > 0usize {
+      let _ = write_all(2, captured.ptr, captured.len)
+    }
+    var line = bbuf_new(inout a, name.len + 48usize)
+    bbuf_lit(inout a, inout line, "[FAIL] ")
+    bbuf_str(inout a, inout line, name)
+    if str_eq(reason, str_lit("timeout")) {
+      bbuf_lit(inout a, inout line, " (timeout)")
+    } else if sig_num > 0 {
+      bbuf_lit(inout a, inout line, " (signal ")
+      bbuf_u64_dec(inout a, inout line, to_u64(sig_num))
+      bbuf_push(inout a, inout line, 41u8)
+    } else if str_eq(reason, str_lit("unexpected_pass")) {
+      bbuf_lit(inout a, inout line, " (expected panic)")
+    }
+    bbuf_push(inout a, inout line, 10u8)
+    let _ = write_all(2, line.ptr, line.len)
+  }
+}
+
+fn run_tests_orchestrated(
+  inout a: Arena,
+  ref it: Interner,
+  ref ast: Ast,
+  ref prog: Program,
+  exe_fd: Int,
+  bin_path: Str,
+  sanitize: Bool,
+  member: Str,
+  tro: TestRunOpts,
+  inout tap_idx: USize,
+  inout json_results: ByteBuf,
+  inout extra_out: ByteBuf,
+  inout passed_total: USize,
+  inout failed_total: USize,
+  inout ignored_total: USize
+) unsafe io -> Int {
+  let total = prog.all_tests.len / 2usize
+  if total == 0usize { return 0 }
+  var jobs = tro.jobs
+  if jobs == 0usize { jobs = 1usize }
+  if jobs > 64usize { jobs = 64usize }
+  if jobs > total { jobs = total }
+  let timeout_ns: U64 = if tro.timeout_ms > 0u64 { tro.timeout_ms * 1000000u64 } else { 30000000000u64 }
+  let slots = arena_calloc(inout a, jobs * TR_SLOT_BYTES)
+  var si: USize = 0usize
+  while si < jobs {
+    let sp = ptr_add(slots, si * TR_SLOT_BYTES)
+    store_u64(sp, 8usize, 0xffffffffffffffffu64)
+    let ob = arena_alloc(inout a, TR_OUT_CAP)
+    store_u64(sp, 32usize, to_u64(int_from_ptr(ob)))
+    store_u64(sp, 48usize, to_u64(TR_OUT_CAP))
+    si += 1usize
+  }
+  let polls = arena_calloc(inout a, jobs * 8usize)
+  let scratch = arena_alloc(inout a, 4096usize)
+  let envp = build_envp_arr(inout a)
+  let empty_cstr = str_lit("")
+  let ppoll_sys = if HOST_AARCH64 { 73 } else { 271 }
+  let o_nonblock: Int = 2048
+
+  var next_ti: USize = 0usize
+  var active: USize = 0usize
+  var any_failed = false
+
+  loop {
+    /* Launch up to `jobs` concurrent test workers */
+    si = 0usize
+    while si < jobs && next_ti < total && !(tro.fail_fast && any_failed) {
+      let sp = ptr_add(slots, si * TR_SLOT_BYTES)
+      if load_u64(sp, 0usize) == 0u64 {
+        let nm_sym = u32vec_get(prog.all_tests, next_ti * 2usize)
+        let tsid = u32vec_get(prog.all_tests, next_ti * 2usize + 1usize)
+        let nm = interner_get(it, nm_sym)
+        let tsym = sym_get(prog, tsid)
+        let t_fl = if tsym.node_id != 0u32 { ast_get(ast, tsym.node_id).flags } else { 0u32 }
+        let is_ign = (t_fl & 2u32) != 0u32
+        let is_sp = (t_fl & 4u32) != 0u32
+        if is_ign && !tro.include_ignored && !tro.only_ignored {
+          tr_record_result(inout a, nm, member, 2u32, str_empty(), 0, 0, 0u64, str_empty(), sanitize, tro, inout tap_idx, inout json_results, inout extra_out, inout passed_total, inout failed_total, inout ignored_total)
+          next_ti += 1usize
+          continue
+        }
+        var idx_b = bbuf_new(inout a, 24usize)
+        bbuf_u64_dec(inout a, inout idx_b, to_u64(next_ti))
+        let idx_s = bbuf_as_cstr(inout a, inout idx_b)
+        let cargv = arena_alloc(inout a, 24usize)
+        store_u64(cargv, 0usize, to_u64(int_from_ptr(bin_path.ptr)))
+        store_u64(cargv, 8usize, to_u64(int_from_ptr(idx_s.ptr)))
+        store_u64(cargv, 16usize, 0u64)
+
+        // Set O_NONBLOCK on the reader alone. A nonblocking writer would
+        // make large test outputs fail with EAGAIN before the next poll.
+        let pfd = arena_calloc(inout a, 8usize)
+        if syscall(SYS_PIPE2, pfd, O_CLOEXEC) < 0 {
+          return 2
+        }
+        let rfd = to_int(load_u32(pfd, 0usize))
+        let wfd = to_int(load_u32(pfd, 4usize))
+        let pid = if syscall(SYS_FCNTL, rfd, 4, o_nonblock) < 0 { -1 }
+        else if HOST_WINDOWS || HOST_MACOS { spawn_desktop(inout a, bin_path.ptr, cargv, envp, wfd) }
+        else { fork_process() }
+        if pid < 0 {
+          close_fd(rfd)
+          close_fd(wfd)
+          return 2
+        }
+        if pid == 0 {
+          let _ = syscall(SYS_SETPGID, 0, 0)
+          let _ = syscall(SYS_PRCTL, 1, 9, 0, 0, 0)
+          close_fd(rfd)
+          let _ = syscall(SYS_DUP3, wfd, 1, 0)
+          let _ = syscall(SYS_DUP3, wfd, 2, 0)
+          if wfd > 2 { close_fd(wfd) }
+          let err = syscall(SYS_EXECVEAT, exe_fd, empty_cstr.ptr, cargv, envp, 4096)
+          if err == -38 || err == -2 {
+            var ppath = bbuf_new(inout a, 32usize)
+            bbuf_lit(inout a, inout ppath, "/proc/")
+            bbuf_u64_dec(inout a, inout ppath, to_u64(syscall(SYS_GETPPID)))
+            bbuf_lit(inout a, inout ppath, "/fd/")
+            bbuf_u64_dec(inout a, inout ppath, to_u64(exe_fd))
+            let pname = bbuf_as_cstr(inout a, inout ppath)
+            let _ = syscall(SYS_EXECVE, pname.ptr, cargv, envp)
+          }
+          exit(127i32)
+        }
+        close_fd(wfd)
+        store_u64(sp, 0usize, to_u64(pid))
+        store_u64(sp, 8usize, to_u64(rfd))
+        store_u64(sp, 16usize, to_u64(next_ti))
+        store_u64(sp, 24usize, tr_monotonic_ns(scratch))
+        store_u64(sp, 40usize, 0u64)
+        let sp_flag: U64 = if is_sp { 1u64 } else { 0u64 }
+        store_u64(sp, 56usize, sp_flag)
+        store_u64(sp, 64usize, to_u64(int_from_ptr(nm.ptr)))
+        store_u64(sp, 72usize, to_u64(nm.len))
+        next_ti += 1usize
+        active += 1usize
+      }
+      si += 1usize
+    }
+
+    if active == 0usize { break }
+
+    /* Poll pipe FDs up to 5ms or next deadline */
+    let now_ns = tr_monotonic_ns(scratch)
+    var wait_ns: U64 = 5000000u64
+    si = 0usize
+    while si < jobs {
+      let sp = ptr_add(slots, si * TR_SLOT_BYTES)
+      let pid = to_int(load_u64(sp, 0usize))
+      if pid > 0 {
+        let rfd = to_int(load_u64(sp, 8usize))
+        store_u32(polls, si * 8usize, to_u32(rfd))
+        store_u32(polls, si * 8usize + 4usize, 1u32)  /* POLLIN */
+        let st_ns = load_u64(sp, 24usize)
+        if now_ns >= st_ns + timeout_ns {
+          wait_ns = 0u64
+        } else {
+          let rem = (st_ns + timeout_ns) - now_ns
+          if rem < wait_ns { wait_ns = rem }
+        }
+      } else {
+        store_u32(polls, si * 8usize, 0xffffffffu32)
+        store_u32(polls, si * 8usize + 4usize, 0u32)
+      }
+      si += 1usize
+    }
+    store_u64(scratch, 0usize, wait_ns / 1000000000u64)
+    store_u64(scratch, 8usize, wait_ns % 1000000000u64)
+    if HOST_WINDOWS {
+      // Winsock poll cannot watch anonymous pipes. Sleep until the next drain.
+      let _ = syscall(35, scratch, 0)
+    } else {
+      let _ = syscall(ppoll_sys, polls, jobs, scratch, 0, 8)
+    }
+
+    let checked_ns = tr_monotonic_ns(scratch)
+    si = 0usize
+    while si < jobs {
+      let sp = ptr_add(slots, si * TR_SLOT_BYTES)
+      let pid = to_int(load_u64(sp, 0usize))
+      if pid > 0 {
+        let rfd = to_int(load_u64(sp, 8usize))
+        let out_ptr = ptr_from_int(to_usize(load_u64(sp, 32usize)))
+        var out_len = to_usize(load_u64(sp, 40usize))
+        let out_cap = to_usize(load_u64(sp, 48usize))
+        tr_drain_pipe(rfd, out_ptr, inout out_len, out_cap, scratch)
+        store_u64(sp, 40usize, to_u64(out_len))
+
+        let st_ns = load_u64(sp, 24usize)
+        let expired = checked_ns >= st_ns + timeout_ns
+        var w = syscall(SYS_WAIT4, pid, scratch, 1, 0)  /* WNOHANG */
+        while w == -EINTR { w = syscall(SYS_WAIT4, pid, scratch, 1, 0) }
+        if w == pid || expired {
+          var is_to = false
+          var exit_c: Int = 0
+          var sig_n: Int = 0
+          if w == pid {
+            let wst = to_int(load_u32(scratch, 0usize))
+            sig_n = wst & 127
+            if sig_n == 0 { exit_c = (wst >> 8) & 255 }
+          } else {
+            tr_kill_pgrp(pid, scratch)
+            is_to = true
+          }
+          tr_drain_pipe(rfd, out_ptr, inout out_len, out_cap, scratch)
+          close_fd(rfd)
+          let end_ns = tr_monotonic_ns(scratch)
+          let dur_ms = if end_ns > st_ns { (end_ns - st_ns) / 1000000u64 } else { 0u64 }
+          let should_panic = load_u64(sp, 56usize) != 0u64
+          let nm = Str(
+            ptr: ptr_from_int(to_usize(load_u64(sp, 64usize))),
+            len: to_usize(load_u64(sp, 72usize))
+          )
+          let cap_s = Str(ptr: out_ptr, len: out_len)
+          var st_code: U32 = 0u32
+          var reason = str_empty()
+          if is_to {
+            st_code = 1u32
+            reason = str_lit("timeout")
+          } else if should_panic {
+            if sig_n == 0 && exit_c == 0 {
+              st_code = 1u32
+              reason = str_lit("unexpected_pass")
+            } else {
+              st_code = 0u32
+              reason = str_lit("expected_panic")
+            }
+          } else if sig_n != 0 {
+            st_code = 1u32
+            reason = str_lit("signal")
+          } else if exit_c != 0 {
+            st_code = 1u32
+            reason = str_lit("exit")
+          }
+          if st_code == 1u32 { any_failed = true }
+          tr_record_result(inout a, nm, member, st_code, reason, exit_c, sig_n, dur_ms, cap_s, sanitize, tro, inout tap_idx, inout json_results, inout extra_out, inout passed_total, inout failed_total, inout ignored_total)
+          store_u64(sp, 0usize, 0u64)
+          store_u64(sp, 8usize, 0xffffffffffffffffu64)
+          active -= 1usize
+        }
+      }
+      si += 1usize
+    }
+  }
+
+  if any_failed { 1 } else { 0 }
+}
+
+pub fn emit_test_summary_formatted(
+  inout a: Arena,
+  passed: USize,
+  failed: USize,
+  ignored: USize,
+  rc: Int,
+  ref json_results: ByteBuf,
+  ref extra_out: ByteBuf,
+  affected: Bool,
+  unchanged: USize,
+  ref cov_stats: TestCovStats,
+  format: U32
+) unsafe io -> Unit {
+  if format == TEST_FMT_JUNIT {
+    var out = bbuf_new(inout a, extra_out.len + 256usize)
+    bbuf_lit(inout a, inout out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"")
+    bbuf_u64_dec(inout a, inout out, to_u64(passed + failed + ignored))
+    bbuf_lit(inout a, inout out, "\" failures=\"")
+    bbuf_u64_dec(inout a, inout out, to_u64(failed))
+    bbuf_lit(inout a, inout out, "\" skipped=\"")
+    bbuf_u64_dec(inout a, inout out, to_u64(ignored))
+    bbuf_lit(inout a, inout out, "\">\n  <testsuite name=\"sweat\" tests=\"")
+    bbuf_u64_dec(inout a, inout out, to_u64(passed + failed + ignored))
+    bbuf_lit(inout a, inout out, "\" failures=\"")
+    bbuf_u64_dec(inout a, inout out, to_u64(failed))
+    bbuf_lit(inout a, inout out, "\" skipped=\"")
+    bbuf_u64_dec(inout a, inout out, to_u64(ignored))
+    bbuf_lit(inout a, inout out, "\">\n")
+    if extra_out.len > 0usize { bbuf_append(inout a, inout out, extra_out.ptr, extra_out.len) }
+    bbuf_lit(inout a, inout out, "  </testsuite>\n</testsuites>\n")
+    let _ = write_all(1, out.ptr, out.len)
+    return
+  }
+  if format == TEST_FMT_TAP {
+    var out = bbuf_new(inout a, extra_out.len + 64usize)
+    bbuf_lit(inout a, inout out, "TAP version 13\n1..")
+    bbuf_u64_dec(inout a, inout out, to_u64(passed + failed + ignored))
+    bbuf_push(inout a, inout out, 10u8)
+    if extra_out.len > 0usize { bbuf_append(inout a, inout out, extra_out.ptr, extra_out.len) }
+    let _ = write_all(1, out.ptr, out.len)
+    return
+  }
+  /* JSON summary */
+  var out = bbuf_new(inout a, json_results.len + cov_stats.files_json.len + 256usize)
+  bbuf_lit(inout a, inout out, "{\"kind\":\"test_summary\",\"ok\":")
+  if rc == 0 && failed == 0usize {
+    bbuf_lit(inout a, inout out, "true")
+  } else {
+    bbuf_lit(inout a, inout out, "false")
+  }
+  bbuf_lit(inout a, inout out, ",\"passed\":")
+  bbuf_u64_dec(inout a, inout out, to_u64(passed))
+  bbuf_lit(inout a, inout out, ",\"failed\":")
+  bbuf_u64_dec(inout a, inout out, to_u64(failed))
+  if ignored > 0usize {
+    bbuf_lit(inout a, inout out, ",\"ignored\":")
+    bbuf_u64_dec(inout a, inout out, to_u64(ignored))
+  }
+  if affected {
+    bbuf_lit(inout a, inout out, ",\"unchanged\":")
+    bbuf_u64_dec(inout a, inout out, to_u64(unchanged))
+  }
+  if cov_stats.active {
+    bbuf_lit(inout a, inout out, ",\"coverage\":{\"lines_hit\":")
+    bbuf_u64_dec(inout a, inout out, cov_stats.lines_hit)
+    bbuf_lit(inout a, inout out, ",\"lines_total\":")
+    bbuf_u64_dec(inout a, inout out, cov_stats.lines_total)
+    let lpct = if cov_stats.lines_total > 0u64 { (cov_stats.lines_hit * 1000u64) / cov_stats.lines_total } else { 1000u64 }
+    bbuf_lit(inout a, inout out, ",\"line_pct\":")
+    bbuf_u64_dec(inout a, inout out, lpct / 10u64)
+    bbuf_push(inout a, inout out, 46u8)
+    bbuf_u64_dec(inout a, inout out, lpct % 10u64)
+    bbuf_lit(inout a, inout out, ",\"functions_hit\":")
+    bbuf_u64_dec(inout a, inout out, cov_stats.fns_hit)
+    bbuf_lit(inout a, inout out, ",\"functions_total\":")
+    bbuf_u64_dec(inout a, inout out, cov_stats.fns_total)
+    bbuf_lit(inout a, inout out, ",\"branches_hit\":")
+    bbuf_u64_dec(inout a, inout out, cov_stats.br_hit)
+    bbuf_lit(inout a, inout out, ",\"branches_total\":")
+    bbuf_u64_dec(inout a, inout out, cov_stats.br_total)
+    bbuf_lit(inout a, inout out, ",\"files\":[")
+    if cov_stats.files_json.len > 0usize {
+      bbuf_append(inout a, inout out, cov_stats.files_json.ptr, cov_stats.files_json.len)
+    }
+    bbuf_lit(inout a, inout out, "]}")
+  }
+  bbuf_lit(inout a, inout out, ",\"tests\":[")
+  if json_results.len > 0usize {
+    bbuf_append(inout a, inout out, json_results.ptr, json_results.len)
+  }
+  bbuf_lit(inout a, inout out, "]}\n")
+  let _ = write_all(1, out.ptr, out.len)
+}
+
+pub fn emit_test_json_summary(
+  inout a: Arena,
+  passed: USize,
+  failed: USize,
+  rc: Int,
+  ref json_results: ByteBuf,
+  affected: Bool,
+  unchanged: USize
+) unsafe io -> Unit {
+  let empty_extra = bbuf_new(inout a, 0usize)
+  let empty_cov = test_cov_stats_new(inout a)
+  emit_test_summary_formatted(inout a, passed, failed, 0usize, rc, json_results, empty_extra, affected, unchanged, empty_cov, TEST_FMT_JSON)
+}
+
+pub fn run_test_binary_full(
+  inout a: Arena,
+  ref it: Interner,
+  inout de: DiagEngine,
+  ref ast: Ast,
+  ref prog: Program,
+  base: CodegenOpts,
+  member: Str,
+  tro: TestRunOpts,
+  inout lcov: ByteBuf,
+  inout cov_stats: TestCovStats,
+  inout tap_idx: USize,
+  inout json_results: ByteBuf,
+  inout extra_out: ByteBuf,
+  inout passed_total: USize,
+  inout failed_total: USize,
+  inout ignored_total: USize
+) unsafe io -> Int {
+  var opts = base
+  opts.cov_exclude_tests = tro.cov_exclude_tests
+  let suffix = if HOST_WINDOWS { ".exe" } else { "" }
+  let bin = tmp_create_file(inout a, "sweat-test-", suffix)
+  if bin.len == 0usize {
+    write_lit(2, "sweat test: could not create private temp file\n")
+    return 2
+  }
+  if opts.cov_enabled {
+    opts.cov_meta_path = tmp_create_file(inout a, "sweat-cov-meta-", ".bin")
+    opts.cov_out_path = tmp_create_file(inout a, "sweat-cov-", ".bin")
+  }
+  if opts.race_enabled {
+    opts.opt_enabled = false
+    opts.race_fd = race_open()
+    if opts.race_fd < 0 {
+      let _ = unlink_at(bin.ptr, 0)
+      return 2
+    }
+  }
+  let json_out = tro.format == TEST_FMT_JSON
+  var rc: Int = 2
+  if opts.cov_enabled && (opts.cov_meta_path.len == 0usize || opts.cov_out_path.len == 0usize) {
+    write_lit(2, "sweat test: could not create coverage files\n")
+  } else {
+    let ok = codegen_emit_tests_elf(inout a, it, inout de, ast, prog, bin.ptr, opts)
+    diag_flush(de, 2)
+    if ok && de.error_count == 0u32 {
+      if opts.race_enabled {
+        var cap = bbuf_new(inout a, 0usize)
+        rc = exec_test_wait(inout a, bin, json_out || opts.race_enabled, inout cap)
+        let tests = prog.all_tests.len / 2usize
+        let failures = arena_calloc(inout a, tests * RACE_RESULT_BYTES)
+        let saved = a.pos
+        if !race_check(inout a, ast, opts.race_fd, tests, failures) {
+          if rc == 0 { rc = 1 }
+          race_results(it, prog, cap, failures)
+        }
+        a.pos = saved
+        if !json_out { let _ = write_all(2, cap.ptr, cap.len) }
+        if json_out {
+          parse_captured_test_lines(inout a, Str(ptr: cap.ptr, len: cap.len), opts.sanitize, ast, failures, tests, member, inout json_results, inout passed_total, inout failed_total)
+        }
+      } else {
+        if HOST_MACOS && !sign_macos(inout a, bin) {
+          let _ = unlink_at(bin.ptr, 0)
+          write_lit(2, "sweat test: ad hoc code signing failed\n")
+          return 2
+        }
+        let exe_fd = open_program(bin)
+        if !HOST_MACOS && !HOST_WINDOWS { let _ = unlink_at(bin.ptr, 0) }
+        if exe_fd < 0 {
+          write_lit(2, "sweat test: cannot open test executable\n")
+          rc = 2
+        } else {
+          rc = run_tests_orchestrated(
+            inout a, it, ast, prog, exe_fd, bin, opts.sanitize, member, tro,
+            inout tap_idx, inout json_results, inout extra_out,
+            inout passed_total, inout failed_total, inout ignored_total
+          )
+          close_fd(exe_fd)
+        }
+      }
+      let cov_to_err = tro.format != TEST_FMT_HUMAN
+      if opts.cov_enabled && !report_coverage(inout a, it, ast, opts.cov_meta_path, opts.cov_out_path, member, inout lcov, inout cov_stats, cov_to_err) && rc == 0 {
+        rc = 2
+      }
+    } else {
+      rc = 1
+    }
+  }
+  if opts.race_enabled { close_fd(opts.race_fd) }
+  let _ = unlink_at(bin.ptr, 0)
+  if opts.cov_meta_path.len > 0usize { let _ = unlink_at(opts.cov_meta_path.ptr, 0) }
+  if opts.cov_out_path.len > 0usize { let _ = unlink_at(opts.cov_out_path.ptr, 0) }
+  rc
+}
+
+pub fn run_test_binary_ex(
+  inout a: Arena,
+  ref it: Interner,
+  inout de: DiagEngine,
+  ref ast: Ast,
+  ref prog: Program,
+  base: CodegenOpts,
+  member: Str,
+  inout lcov: ByteBuf,
+  json_out: Bool,
+  inout json_results: ByteBuf,
+  inout passed_total: USize,
+  inout failed_total: USize
+) unsafe io -> Int {
+  var tro = test_run_opts_default()
+  if json_out { tro.format = TEST_FMT_JSON }
+  var cov_s = test_cov_stats_new(inout a)
+  var tap_i: USize = 0usize
+  var extra = bbuf_new(inout a, 0usize)
+  var ign: USize = 0usize
+  run_test_binary_full(inout a, it, inout de, ast, prog, base, member, tro, inout lcov, inout cov_s, inout tap_i, inout json_results, inout extra, inout passed_total, inout failed_total, inout ign)
+}
+
+pub fn run_test_binary(inout a: Arena, ref it: Interner, inout de: DiagEngine, ref ast: Ast, ref prog: Program, base: CodegenOpts, member: Str, inout lcov: ByteBuf) unsafe io -> Int {
+  var dummy = bbuf_new(inout a, 0usize)
+  var p0: USize = 0usize
+  var f0: USize = 0usize
+  run_test_binary_ex(inout a, it, inout de, ast, prog, base, member, inout lcov, false, inout dummy, inout p0, inout f0)
+}
+
+fn cov_push_pct(inout a: Arena, inout b: ByteBuf, hit: U64, total: U64) unsafe -> Unit {
+  if total == 0u64 {
+    bbuf_lit(inout a, inout b, "100.0%")
+    return
+  }
+  let x10 = (hit * 1000u64) / total
+  bbuf_u64_dec(inout a, inout b, x10 / 10u64)
+  bbuf_push(inout a, inout b, 46u8)
+  bbuf_u64_dec(inout a, inout b, x10 % 10u64)
+  bbuf_push(inout a, inout b, 37u8)
+}
+
+/* Lookup line hit count in sorted `[start_idx, end_idx)` range of coverage records for one file. */
+fn cov_line_hits_in_range(mdata: Str, hdata: Str, start_idx: USize, end_idx: USize, s_line: U32, e_line: U32) unsafe -> (Bool, U64) {
+  var found = false
+  var best: U64 = 0u64
+  var i = start_idx
+  while i < end_idx {
+    let ln = load_u32(mdata.ptr, 12usize + i * 8usize)
+    if ln >= s_line && ln <= e_line {
+      let h = load_u64(hdata.ptr, i * 8usize)
+      if !found || h > best { best = h }
+      found = true
+    } else if ln > e_line {
+      break
+    }
+    i += 1usize
+  }
+  (found, best)
+}
+
+fn report_coverage(
+  inout a: Arena,
+  ref it: Interner,
+  ref ast: Ast,
+  meta_path: Str,
+  hits_path: Str,
+  member: Str,
+  inout lcov: ByteBuf,
+  inout stats: TestCovStats,
+  to_stderr: Bool
+) unsafe io -> Bool {
+  let st_buf = arena_calloc(inout a, 256usize)
+  let mdata = read_file_arena(inout a, meta_path.ptr, st_buf)
+  let hdata = read_file_arena(inout a, hits_path.ptr, st_buf)
+
+  if is_null(mdata.ptr) || mdata.len < 8usize {
+    write_lit(2, "sweat test --coverage: no coverage metadata recorded\n")
+    return false
+  }
+  let cnt = to_usize(load_u64(mdata.ptr, 0usize))
+  if (mdata.len - 8usize) % 8usize != 0usize || cnt != (mdata.len - 8usize) / 8usize {
+    write_lit(2, "sweat test --coverage: truncated coverage metadata\n")
+    return false
+  }
+  if is_null(hdata.ptr) || hdata.len != mdata.len - 8usize {
+    write_lit(2, "sweat test --coverage: incomplete coverage counters\n")
+    return false
+  }
+
+  stats.active = true
+  var rep = bbuf_new(inout a, 2048usize)
+  bbuf_lit(inout a, inout rep, "\nCoverage Summary:\n")
+
+  var tot_lines: U64 = 0u64
+  var tot_hits: U64 = 0u64
+  var tot_fns: U64 = 0u64
+  var tot_fn_hits: U64 = 0u64
+  var tot_br: U64 = 0u64
+  var tot_br_hits: U64 = 0u64
+
+  var pos: USize = 0usize
+  while pos < cnt {
+    let fid = load_u32(mdata.ptr, 8usize + pos * 8usize)
+    if fid >= ast.file_count {
+      write_lit(2, "sweat test --coverage: invalid coverage file ID\n")
+      return false
+    }
+    let fnm = ast_file_name(ast, fid)
+    let f_start = pos
+    while pos < cnt && load_u32(mdata.ptr, 8usize + pos * 8usize) == fid {
+      pos += 1usize
+    }
+    let f_end = pos
+
+    bbuf_lit(inout a, inout lcov, "TN:")
+    bbuf_str(inout a, inout lcov, member)
+    bbuf_lit(inout a, inout lcov, "\nSF:")
+    bbuf_str(inout a, inout lcov, fnm)
+    bbuf_push(inout a, inout lcov, 10u8)
+
+    /* Function coverage (FN/FNDA/FNF/FNH) */
+    var f_fns: U64 = 0u64
+    var f_fn_hits: U64 = 0u64
+    var fnda_buf = bbuf_new(inout a, 256usize)
+    var nid: U32 = 1u32
+    while nid < ast.node_count {
+      let n = ast_get(ast, nid)
+      if n.kind == NK_FN && n.file_id == fid && n.sym != 0u32 && n.b != 0u32 && n.s_line > 0u32 {
+        let body = ast_get(ast, n.b)
+        let el = if body.e_line >= n.s_line { body.e_line } else { n.s_line }
+        let (has_ln, fhit) = cov_line_hits_in_range(mdata, hdata, f_start, f_end, n.s_line, el)
+        if has_ln {
+          let fname = interner_get(it, n.sym)
+          bbuf_lit(inout a, inout lcov, "FN:")
+          bbuf_u64_dec(inout a, inout lcov, to_u64(n.s_line))
+          bbuf_push(inout a, inout lcov, 44u8)
+          bbuf_str(inout a, inout lcov, fname)
+          bbuf_push(inout a, inout lcov, 10u8)
+          bbuf_lit(inout a, inout fnda_buf, "FNDA:")
+          bbuf_u64_dec(inout a, inout fnda_buf, fhit)
+          bbuf_push(inout a, inout fnda_buf, 44u8)
+          bbuf_str(inout a, inout fnda_buf, fname)
+          bbuf_push(inout a, inout fnda_buf, 10u8)
+          f_fns += 1u64
+          if fhit > 0u64 { f_fn_hits += 1u64 }
+        }
+      }
+      nid += 1u32
+    }
+    if fnda_buf.len > 0usize {
+      bbuf_append(inout a, inout lcov, fnda_buf.ptr, fnda_buf.len)
+    }
+    bbuf_lit(inout a, inout lcov, "FNF:")
+    bbuf_u64_dec(inout a, inout lcov, f_fns)
+    bbuf_lit(inout a, inout lcov, "\nFNH:")
+    bbuf_u64_dec(inout a, inout lcov, f_fn_hits)
+    bbuf_push(inout a, inout lcov, 10u8)
+    tot_fns += f_fns
+    tot_fn_hits += f_fn_hits
+
+    /* Branch coverage (BRDA/BRF/BRH) for `if` and `match` */
+    var f_br: U64 = 0u64
+    var f_br_hits: U64 = 0u64
+    var blk_id: U64 = 0u64
+    nid = 1u32
+    while nid < ast.node_count {
+      let n = ast_get(ast, nid)
+      if n.file_id == fid && n.s_line > 0u32 {
+        if n.kind == NK_EX_IF && n.b != 0u32 {
+          let (_, cond_h) = cov_line_hits_in_range(mdata, hdata, f_start, f_end, n.s_line, n.s_line)
+          let tb = ast_get(ast, n.b)
+          let tb_el = if tb.e_line >= tb.s_line { tb.e_line } else { tb.s_line }
+          let (has_t, th) = cov_line_hits_in_range(mdata, hdata, f_start, f_end, tb.s_line, tb_el)
+          var has_e = false
+          var eh: U64 = 0u64
+          if n.c != 0u32 {
+            let eb = ast_get(ast, n.c)
+            let eb_el = if eb.e_line >= eb.s_line { eb.e_line } else { eb.s_line }
+            let (he, ev) = cov_line_hits_in_range(mdata, hdata, f_start, f_end, eb.s_line, eb_el)
+            has_e = he
+            eh = ev
+          }
+          if has_t || has_e {
+            /* Branch 0: then */
+            bbuf_lit(inout a, inout lcov, "BRDA:")
+            bbuf_u64_dec(inout a, inout lcov, to_u64(n.s_line))
+            bbuf_push(inout a, inout lcov, 44u8)
+            bbuf_u64_dec(inout a, inout lcov, blk_id)
+            bbuf_lit(inout a, inout lcov, ",0,")
+            if cond_h == 0u64 && th == 0u64 { bbuf_push(inout a, inout lcov, 45u8) }
+            else { bbuf_u64_dec(inout a, inout lcov, th) }
+            bbuf_push(inout a, inout lcov, 10u8)
+            f_br += 1u64
+            if th > 0u64 { f_br_hits += 1u64 }
+            /* Branch 1: else (or implicit fallthrough when no else) */
+            let else_hits = if has_e { eh } else if cond_h > th { cond_h - th } else { 0u64 }
+            bbuf_lit(inout a, inout lcov, "BRDA:")
+            bbuf_u64_dec(inout a, inout lcov, to_u64(n.s_line))
+            bbuf_push(inout a, inout lcov, 44u8)
+            bbuf_u64_dec(inout a, inout lcov, blk_id)
+            bbuf_lit(inout a, inout lcov, ",1,")
+            if cond_h == 0u64 && else_hits == 0u64 { bbuf_push(inout a, inout lcov, 45u8) }
+            else { bbuf_u64_dec(inout a, inout lcov, else_hits) }
+            bbuf_push(inout a, inout lcov, 10u8)
+            f_br += 1u64
+            if else_hits > 0u64 { f_br_hits += 1u64 }
+            blk_id += 1u64
+          }
+        } else if n.kind == NK_EX_MATCH && n.b != 0u32 {
+          let (_, mh) = cov_line_hits_in_range(mdata, hdata, f_start, f_end, n.s_line, n.s_line)
+          let acnt = ast_list_len(ast, n.b)
+          var ai: USize = 0usize
+          while ai < acnt {
+            let arm = ast_get(ast, ast_list_item(ast, n.b, ai))
+            if arm.kind == NK_EX_ARM && arm.c != 0u32 {
+              let ab = ast_get(ast, arm.c)
+              let ab_el = if ab.e_line >= ab.s_line { ab.e_line } else { ab.s_line }
+              let (ha, ah) = cov_line_hits_in_range(mdata, hdata, f_start, f_end, ab.s_line, ab_el)
+              if ha {
+                bbuf_lit(inout a, inout lcov, "BRDA:")
+                bbuf_u64_dec(inout a, inout lcov, to_u64(n.s_line))
+                bbuf_push(inout a, inout lcov, 44u8)
+                bbuf_u64_dec(inout a, inout lcov, blk_id)
+                bbuf_push(inout a, inout lcov, 44u8)
+                bbuf_u64_dec(inout a, inout lcov, to_u64(ai))
+                bbuf_push(inout a, inout lcov, 44u8)
+                if mh == 0u64 && ah == 0u64 { bbuf_push(inout a, inout lcov, 45u8) }
+                else { bbuf_u64_dec(inout a, inout lcov, ah) }
+                bbuf_push(inout a, inout lcov, 10u8)
+                f_br += 1u64
+                if ah > 0u64 { f_br_hits += 1u64 }
+              }
+            }
+            ai += 1usize
+          }
+          blk_id += 1u64
+        }
+      }
+      nid += 1u32
+    }
+    if f_br > 0u64 {
+      bbuf_lit(inout a, inout lcov, "BRF:")
+      bbuf_u64_dec(inout a, inout lcov, f_br)
+      bbuf_lit(inout a, inout lcov, "\nBRH:")
+      bbuf_u64_dec(inout a, inout lcov, f_br_hits)
+      bbuf_push(inout a, inout lcov, 10u8)
+    }
+    tot_br += f_br
+    tot_br_hits += f_br_hits
+
+    /* Line coverage (DA/LF/LH) */
+    var flines: U64 = 0u64
+    var fhits: U64 = 0u64
+    var uncov = bbuf_new(inout a, 256usize)
+    var uncov_cnt: USize = 0usize
+    var idx = f_start
+    while idx < f_end {
+      let ln = load_u32(mdata.ptr, 12usize + idx * 8usize)
+      let hits = load_u64(hdata.ptr, idx * 8usize)
+      flines += 1u64
+      if hits > 0u64 {
+        fhits += 1u64
+      } else {
+        if uncov_cnt > 0usize { bbuf_lit(inout a, inout uncov, ", ") }
+        bbuf_u64_dec(inout a, inout uncov, to_u64(ln))
+        uncov_cnt += 1usize
+      }
+      bbuf_lit(inout a, inout lcov, "DA:")
+      bbuf_u64_dec(inout a, inout lcov, to_u64(ln))
+      bbuf_push(inout a, inout lcov, 44u8)
+      bbuf_u64_dec(inout a, inout lcov, hits)
+      bbuf_push(inout a, inout lcov, 10u8)
+      idx += 1usize
+    }
+
+    bbuf_lit(inout a, inout lcov, "LF:")
+    bbuf_u64_dec(inout a, inout lcov, flines)
+    bbuf_lit(inout a, inout lcov, "\nLH:")
+    bbuf_u64_dec(inout a, inout lcov, fhits)
+    bbuf_lit(inout a, inout lcov, "\nend_of_record\n")
+
+    tot_lines += flines
+    tot_hits += fhits
+
+    if stats.files_json.len > 0usize { bbuf_push(inout a, inout stats.files_json, 44u8) }
+    bbuf_lit(inout a, inout stats.files_json, "{\"file\":")
+    json_push_str(inout a, inout stats.files_json, fnm)
+    bbuf_lit(inout a, inout stats.files_json, ",\"lines_hit\":")
+    bbuf_u64_dec(inout a, inout stats.files_json, fhits)
+    bbuf_lit(inout a, inout stats.files_json, ",\"lines_total\":")
+    bbuf_u64_dec(inout a, inout stats.files_json, flines)
+    bbuf_lit(inout a, inout stats.files_json, ",\"functions_hit\":")
+    bbuf_u64_dec(inout a, inout stats.files_json, f_fn_hits)
+    bbuf_lit(inout a, inout stats.files_json, ",\"functions_total\":")
+    bbuf_u64_dec(inout a, inout stats.files_json, f_fns)
+    bbuf_lit(inout a, inout stats.files_json, ",\"branches_hit\":")
+    bbuf_u64_dec(inout a, inout stats.files_json, f_br_hits)
+    bbuf_lit(inout a, inout stats.files_json, ",\"branches_total\":")
+    bbuf_u64_dec(inout a, inout stats.files_json, f_br)
+    bbuf_push(inout a, inout stats.files_json, 125u8)
+
+    bbuf_lit(inout a, inout rep, "  ")
+    bbuf_str(inout a, inout rep, fnm)
+    bbuf_lit(inout a, inout rep, ": ")
+    bbuf_u64_dec(inout a, inout rep, fhits)
+    bbuf_push(inout a, inout rep, 47u8)
+    bbuf_u64_dec(inout a, inout rep, flines)
+    bbuf_lit(inout a, inout rep, " lines (")
+    cov_push_pct(inout a, inout rep, fhits, flines)
+    bbuf_push(inout a, inout rep, 41u8)
+    if f_fns > 0u64 {
+      bbuf_lit(inout a, inout rep, ", ")
+      bbuf_u64_dec(inout a, inout rep, f_fn_hits)
+      bbuf_push(inout a, inout rep, 47u8)
+      bbuf_u64_dec(inout a, inout rep, f_fns)
+      bbuf_lit(inout a, inout rep, " fns")
+    }
+    if f_br > 0u64 {
+      bbuf_lit(inout a, inout rep, ", ")
+      bbuf_u64_dec(inout a, inout rep, f_br_hits)
+      bbuf_push(inout a, inout rep, 47u8)
+      bbuf_u64_dec(inout a, inout rep, f_br)
+      bbuf_lit(inout a, inout rep, " branches")
+    }
+    if uncov_cnt > 0usize {
+      bbuf_lit(inout a, inout rep, " | uncovered: ")
+      bbuf_append(inout a, inout rep, uncov.ptr, uncov.len)
+    }
+    bbuf_push(inout a, inout rep, 10u8)
+  }
+
+  stats.lines_hit += tot_hits
+  stats.lines_total += tot_lines
+  stats.fns_hit += tot_fn_hits
+  stats.fns_total += tot_fns
+  stats.br_hit += tot_br_hits
+  stats.br_total += tot_br
+
+  bbuf_lit(inout a, inout rep, "Total: ")
+  bbuf_u64_dec(inout a, inout rep, tot_hits)
+  bbuf_push(inout a, inout rep, 47u8)
+  bbuf_u64_dec(inout a, inout rep, tot_lines)
+  bbuf_lit(inout a, inout rep, " lines (")
+  cov_push_pct(inout a, inout rep, tot_hits, tot_lines)
+  bbuf_push(inout a, inout rep, 41u8)
+  if tot_fns > 0u64 {
+    bbuf_lit(inout a, inout rep, " | ")
+    bbuf_u64_dec(inout a, inout rep, tot_fn_hits)
+    bbuf_push(inout a, inout rep, 47u8)
+    bbuf_u64_dec(inout a, inout rep, tot_fns)
+    bbuf_lit(inout a, inout rep, " fns (")
+    cov_push_pct(inout a, inout rep, tot_fn_hits, tot_fns)
+    bbuf_push(inout a, inout rep, 41u8)
+  }
+  if tot_br > 0u64 {
+    bbuf_lit(inout a, inout rep, " | ")
+    bbuf_u64_dec(inout a, inout rep, tot_br_hits)
+    bbuf_push(inout a, inout rep, 47u8)
+    bbuf_u64_dec(inout a, inout rep, tot_br)
+    bbuf_lit(inout a, inout rep, " branches (")
+    cov_push_pct(inout a, inout rep, tot_br_hits, tot_br)
+    bbuf_push(inout a, inout rep, 41u8)
+  }
+  bbuf_push(inout a, inout rep, 10u8)
+
+  let out_fd = if to_stderr { 2 } else { 1 }
+  write_all(out_fd, rep.ptr, rep.len)
+}
+
+fn lcov_parse_u64(s: Str) unsafe -> U64 {
+  var v: U64 = 0u64
+  var i: USize = 0usize
+  while i < s.len {
+    let c = load_u8(s.ptr, i)
+    if c < 48u8 || c > 57u8 { break }
+    v = v * 10u64 + to_u64(c - 48u8)
+    i += 1usize
+  }
+  v
+}
+
+/* Merge duplicate SF: records across workspace runs by summing DA:/FNDA: hit counts
+   into the first occurrence of each SF: file while preserving owning member TN:. */
+pub fn merge_lcov(inout a: Arena, ref raw: ByteBuf) unsafe -> ByteBuf {
+  if raw.len == 0usize { return bbuf_new(inout a, 0usize) }
+  let max_files: USize = 512usize
+  /* Per unique file: [sf_ptr, sf_len, tn_ptr, tn_len, da_ptr, da_len, da_cap, fn_meta_ptr, fn_meta_len] */
+  let files = arena_calloc(inout a, max_files * 80usize)
+  var nf: USize = 0usize
+  let src = Str(ptr: raw.ptr, len: raw.len)
+
+  var cur_tn = str_empty()
+  var cur_fi: USize = max_files
+  var pos: USize = 0usize
+  while pos < src.len {
+    let ls = pos
+    while pos < src.len && load_u8(src.ptr, pos) != 10u8 { pos += 1usize }
+    let line = Str(ptr: ptr_add(src.ptr, ls), len: pos - ls)
+    if pos < src.len { pos += 1usize }
+    if str_starts_with(line, "TN:") {
+      cur_tn = Str(ptr: ptr_add(line.ptr, 3usize), len: line.len - 3usize)
+    } else if str_starts_with(line, "SF:") {
+      let sf = Str(ptr: ptr_add(line.ptr, 3usize), len: line.len - 3usize)
+      cur_fi = max_files
+      var fi: USize = 0usize
+      while fi < nf {
+        let ep = ptr_add(files, fi * 80usize)
+        let esf = Str(ptr: ptr_from_int(to_usize(load_u64(ep, 0usize))), len: to_usize(load_u64(ep, 8usize)))
+        if str_eq(esf, sf) { cur_fi = fi; break }
+        fi += 1usize
+      }
+      if cur_fi == max_files && nf < max_files {
+        cur_fi = nf
+        nf += 1usize
+        let ep = ptr_add(files, cur_fi * 80usize)
+        store_u64(ep, 0usize, to_u64(int_from_ptr(sf.ptr)))
+        store_u64(ep, 8usize, to_u64(sf.len))
+        store_u64(ep, 16usize, to_u64(int_from_ptr(cur_tn.ptr)))
+        store_u64(ep, 24usize, to_u64(cur_tn.len))
+        let cap: USize = 256usize
+        store_u64(ep, 32usize, to_u64(int_from_ptr(arena_calloc(inout a, cap * 16usize))))
+        store_u64(ep, 40usize, 0u64)
+        store_u64(ep, 48usize, to_u64(cap))
+        /* Non-DA auxiliary lines buffer (FN/FNDA/BRDA) captured from first occurrence */
+        let ab = arena_alloc(inout a, 16384usize)
+        store_u64(ep, 56usize, to_u64(int_from_ptr(ab)))
+        store_u64(ep, 64usize, 0u64)
+        store_u64(ep, 72usize, 1u64) /* 1 = first occurrence still recording aux lines */
+      } else if cur_fi < nf {
+        let ep = ptr_add(files, cur_fi * 80usize)
+        store_u64(ep, 72usize, 0u64)
+      }
+    } else if cur_fi < nf && str_starts_with(line, "DA:") {
+      let rest = Str(ptr: ptr_add(line.ptr, 3usize), len: line.len - 3usize)
+      var cm: USize = 0usize
+      while cm < rest.len && load_u8(rest.ptr, cm) != 44u8 { cm += 1usize }
+      if cm < rest.len {
+        let lno = lcov_parse_u64(Str(ptr: rest.ptr, len: cm))
+        let hits = lcov_parse_u64(Str(ptr: ptr_add(rest.ptr, cm + 1usize), len: rest.len - cm - 1usize))
+        let ep = ptr_add(files, cur_fi * 80usize)
+        var dptr = ptr_from_int(to_usize(load_u64(ep, 32usize)))
+        var dlen = to_usize(load_u64(ep, 40usize))
+        var dcap = to_usize(load_u64(ep, 48usize))
+        var found = false
+        var di: USize = 0usize
+        while di < dlen {
+          if load_u64(dptr, di * 16usize) == lno {
+            store_u64(dptr, di * 16usize + 8usize, load_u64(dptr, di * 16usize + 8usize) + hits)
+            found = true
+            break
+          }
+          di += 1usize
+        }
+        if !found {
+          if dlen >= dcap {
+            let ncap = dcap * 2usize
+            let nptr = arena_calloc(inout a, ncap * 16usize)
+            memcpy_raw(nptr, dptr, dlen * 16usize)
+            dptr = nptr
+            dcap = ncap
+            store_u64(ep, 32usize, to_u64(int_from_ptr(dptr)))
+            store_u64(ep, 48usize, to_u64(dcap))
+          }
+          store_u64(dptr, dlen * 16usize, lno)
+          store_u64(dptr, dlen * 16usize + 8usize, hits)
+          store_u64(ep, 40usize, to_u64(dlen + 1usize))
+        }
+      }
+    } else if cur_fi < nf && (str_starts_with(line, "FN:") || str_starts_with(line, "FNDA:") || str_starts_with(line, "FNF:") || str_starts_with(line, "FNH:") || str_starts_with(line, "BRDA:") || str_starts_with(line, "BRF:") || str_starts_with(line, "BRH:")) {
+      let ep = ptr_add(files, cur_fi * 80usize)
+      if load_u64(ep, 72usize) != 0u64 {
+        let ab = ptr_from_int(to_usize(load_u64(ep, 56usize)))
+        let alen = to_usize(load_u64(ep, 64usize))
+        if alen + line.len + 1usize <= 16384usize {
+          memcpy_raw(ptr_add(ab, alen), line.ptr, line.len)
+          store_u8(ab, alen + line.len, 10u8)
+          store_u64(ep, 64usize, to_u64(alen + line.len + 1usize))
+        }
+      }
+    } else if str_starts_with(line, "end_of_record") {
+      cur_fi = max_files
+    }
+  }
+
+  var out = bbuf_new(inout a, raw.len + 128usize)
+  var fi: USize = 0usize
+  while fi < nf {
+    let ep = ptr_add(files, fi * 80usize)
+    let sf = Str(ptr: ptr_from_int(to_usize(load_u64(ep, 0usize))), len: to_usize(load_u64(ep, 8usize)))
+    let tn = Str(ptr: ptr_from_int(to_usize(load_u64(ep, 16usize))), len: to_usize(load_u64(ep, 24usize)))
+    let dptr = ptr_from_int(to_usize(load_u64(ep, 32usize)))
+    let dlen = to_usize(load_u64(ep, 40usize))
+    let ab = ptr_from_int(to_usize(load_u64(ep, 56usize)))
+    let alen = to_usize(load_u64(ep, 64usize))
+    bbuf_lit(inout a, inout out, "TN:")
+    bbuf_str(inout a, inout out, tn)
+    bbuf_lit(inout a, inout out, "\nSF:")
+    bbuf_str(inout a, inout out, sf)
+    bbuf_push(inout a, inout out, 10u8)
+    if alen > 0usize { bbuf_append(inout a, inout out, ab, alen) }
+    var lh: U64 = 0u64
+    var di: USize = 0usize
+    while di < dlen {
+      let lno = load_u64(dptr, di * 16usize)
+      let hits = load_u64(dptr, di * 16usize + 8usize)
+      if hits > 0u64 { lh += 1u64 }
+      bbuf_lit(inout a, inout out, "DA:")
+      bbuf_u64_dec(inout a, inout out, lno)
+      bbuf_push(inout a, inout out, 44u8)
+      bbuf_u64_dec(inout a, inout out, hits)
+      bbuf_push(inout a, inout out, 10u8)
+      di += 1usize
+    }
+    bbuf_lit(inout a, inout out, "LF:")
+    bbuf_u64_dec(inout a, inout out, to_u64(dlen))
+    bbuf_lit(inout a, inout out, "\nLH:")
+    bbuf_u64_dec(inout a, inout out, lh)
+    bbuf_lit(inout a, inout out, "\nend_of_record\n")
+    fi += 1usize
+  }
+  out
+}
+
+pub fn write_lcov(inout a: Arena, path: Str, ref lcov: ByteBuf) unsafe io -> Bool {
+  let merged = merge_lcov(inout a, lcov)
+  let scratch = arena_alloc(inout a, 4096usize)
+  ensure_parent_dir(path, scratch)
+  if !write_file_bytes(path.ptr, merged.ptr, merged.len, false) {
+    write_lit(2, "sweat test --coverage: failed to write LCOV file `")
+    write_str(2, path)
+    write_lit(2, "`\n")
+    return false
+  }
+  true
+}
+
+pub fn write_coverage_html(inout a: Arena, path: Str, ref lcov: ByteBuf, ref stats: TestCovStats) unsafe io -> Bool {
+  let merged = merge_lcov(inout a, lcov)
+  let src = Str(ptr: merged.ptr, len: merged.len)
+  var html = bbuf_new(inout a, merged.len * 4usize + 4096usize)
+  bbuf_lit(inout a, inout html, "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sweat Coverage Report</title>\n<style>body { background:#0e1116;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin:24px;line-height:1.45 } h1,h2 { color:#c5ff00;margin:0 0 12px } table { border-collapse:collapse;width:100%;margin-bottom:24px } th,td { border:1px solid #262c36;padding:6px 10px;text-align:left } th { background:#161b22 } .hit { background:#122b1a;color:#8be9a8 } .miss { background:#34171c;color:#ff8b94 } .ln { color:#6e7681;width:54px;text-align:right;user-select:none } .hc { color:#8b949e;width:54px;text-align:right } .src { white-space:pre;overflow-x:auto } .card { display:inline-block;background:#161b22;border:1px solid #262c36;padding:10px 16px;margin:0 12px 18px 0;border-radius:6px }</style></head><body>\n<h1>Sweat Coverage Report</h1>\n")
+  bbuf_lit(inout a, inout html, "<div class=\"card\">Lines: <strong>")
+  bbuf_u64_dec(inout a, inout html, stats.lines_hit)
+  bbuf_push(inout a, inout html, 47u8)
+  bbuf_u64_dec(inout a, inout html, stats.lines_total)
+  bbuf_lit(inout a, inout html, " (")
+  cov_push_pct(inout a, inout html, stats.lines_hit, stats.lines_total)
+  bbuf_lit(inout a, inout html, ")</strong></div>")
+  if stats.fns_total > 0u64 {
+    bbuf_lit(inout a, inout html, "<div class=\"card\">Functions: <strong>")
+    bbuf_u64_dec(inout a, inout html, stats.fns_hit)
+    bbuf_push(inout a, inout html, 47u8)
+    bbuf_u64_dec(inout a, inout html, stats.fns_total)
+    bbuf_lit(inout a, inout html, " (")
+    cov_push_pct(inout a, inout html, stats.fns_hit, stats.fns_total)
+    bbuf_lit(inout a, inout html, ")</strong></div>")
+  }
+  if stats.br_total > 0u64 {
+    bbuf_lit(inout a, inout html, "<div class=\"card\">Branches: <strong>")
+    bbuf_u64_dec(inout a, inout html, stats.br_hit)
+    bbuf_push(inout a, inout html, 47u8)
+    bbuf_u64_dec(inout a, inout html, stats.br_total)
+    bbuf_lit(inout a, inout html, " (")
+    cov_push_pct(inout a, inout html, stats.br_hit, stats.br_total)
+    bbuf_lit(inout a, inout html, ")</strong></div>")
+  }
+  bbuf_push(inout a, inout html, 10u8)
+
+  /* Render each SF: section with annotated source lines */
+  let st_buf = arena_calloc(inout a, 256usize)
+  var pos: USize = 0usize
+  while pos < src.len {
+    var sf = str_empty()
+    let max_da: USize = 4096usize
+    let da_tbl = arena_calloc(inout a, max_da * 16usize)
+    var da_cnt: USize = 0usize
+    while pos < src.len {
+      let ls = pos
+      while pos < src.len && load_u8(src.ptr, pos) != 10u8 { pos += 1usize }
+      let line = Str(ptr: ptr_add(src.ptr, ls), len: pos - ls)
+      if pos < src.len { pos += 1usize }
+      if str_starts_with(line, "SF:") {
+        sf = Str(ptr: ptr_add(line.ptr, 3usize), len: line.len - 3usize)
+      } else if str_starts_with(line, "DA:") && da_cnt < max_da {
+        let rest = Str(ptr: ptr_add(line.ptr, 3usize), len: line.len - 3usize)
+        var cm: USize = 0usize
+        while cm < rest.len && load_u8(rest.ptr, cm) != 44u8 { cm += 1usize }
+        if cm < rest.len {
+          store_u64(da_tbl, da_cnt * 16usize, lcov_parse_u64(Str(ptr: rest.ptr, len: cm)))
+          store_u64(da_tbl, da_cnt * 16usize + 8usize, lcov_parse_u64(Str(ptr: ptr_add(rest.ptr, cm + 1usize), len: rest.len - cm - 1usize)))
+          da_cnt += 1usize
+        }
+      } else if str_starts_with(line, "end_of_record") {
+        break
+      }
+    }
+    if sf.len == 0usize { continue }
+    bbuf_lit(inout a, inout html, "<h2>")
+    xml_push_esc(inout a, inout html, sf)
+    bbuf_lit(inout a, inout html, "</h2><table><thead><tr><th class=\"ln\">Line</th><th class=\"hc\">Hits</th><th>Source</th></tr></thead><tbody>\n")
+    /* Ensure NUL-terminated path for read_file_arena */
+    var pbuf = bbuf_new(inout a, sf.len + 2usize)
+    bbuf_str(inout a, inout pbuf, sf)
+    let fdata = read_file_arena(inout a, bbuf_as_cstr(inout a, inout pbuf).ptr, st_buf)
+    if !is_null(fdata.ptr) {
+      var fp: USize = 0usize
+      var lno: U64 = 1u64
+      while fp < fdata.len {
+        let fls = fp
+        while fp < fdata.len && load_u8(fdata.ptr, fp) != 10u8 { fp += 1usize }
+        let fln = Str(ptr: ptr_add(fdata.ptr, fls), len: fp - fls)
+        if fp < fdata.len { fp += 1usize }
+        var is_inst = false
+        var hits: U64 = 0u64
+        var di: USize = 0usize
+        while di < da_cnt {
+          if load_u64(da_tbl, di * 16usize) == lno {
+            is_inst = true
+            hits = load_u64(da_tbl, di * 16usize + 8usize)
+            break
+          }
+          di += 1usize
+        }
+        if is_inst && hits > 0u64 { bbuf_lit(inout a, inout html, "<tr class=\"hit\">") }
+        else if is_inst { bbuf_lit(inout a, inout html, "<tr class=\"miss\">") }
+        else { bbuf_lit(inout a, inout html, "<tr>") }
+        bbuf_lit(inout a, inout html, "<td class=\"ln\">")
+        bbuf_u64_dec(inout a, inout html, lno)
+        bbuf_lit(inout a, inout html, "</td><td class=\"hc\">")
+        if is_inst { bbuf_u64_dec(inout a, inout html, hits) }
+        bbuf_lit(inout a, inout html, "</td><td class=\"src\">")
+        xml_push_esc(inout a, inout html, fln)
+        bbuf_lit(inout a, inout html, "</td></tr>\n")
+        lno += 1u64
+      }
+    }
+    bbuf_lit(inout a, inout html, "</tbody></table>\n")
+  }
+  bbuf_lit(inout a, inout html, "</body></html>\n")
+  let scratch = arena_alloc(inout a, 4096usize)
+  ensure_parent_dir(path, scratch)
+  if !write_file_bytes(path.ptr, html.ptr, html.len, false) {
+    write_lit(2, "sweat test --coverage: failed to write HTML report `")
+    write_str(2, path)
+    write_lit(2, "`\n")
+    return false
+  }
+  true
+}
+
+pub fn check_coverage_min(inout a: Arena, ref stats: TestCovStats, min_x10: U64) unsafe io -> Bool {
+  if min_x10 == 0u64 || !stats.active { return true }
+  let actual_x10 = if stats.lines_total > 0u64 { (stats.lines_hit * 1000u64) / stats.lines_total } else { 1000u64 }
+  if actual_x10 < min_x10 {
+    var msg = bbuf_new(inout a, 128usize)
+    bbuf_lit(inout a, inout msg, "sweat test --coverage-min: line coverage ")
+    bbuf_u64_dec(inout a, inout msg, actual_x10 / 10u64)
+    bbuf_push(inout a, inout msg, 46u8)
+    bbuf_u64_dec(inout a, inout msg, actual_x10 % 10u64)
+    bbuf_lit(inout a, inout msg, "% is below minimum threshold ")
+    bbuf_u64_dec(inout a, inout msg, min_x10 / 10u64)
+    bbuf_push(inout a, inout msg, 46u8)
+    bbuf_u64_dec(inout a, inout msg, min_x10 % 10u64)
+    bbuf_lit(inout a, inout msg, "%\n")
+    let _ = write_all(2, msg.ptr, msg.len)
+    return false
+  }
+  true
+}
+
+pub fn run_stress_cmd(
+  inout a: Arena, ref it: Interner, inout de: DiagEngine, ref ast: Ast,
+  ref prog: Program, opts: CodegenOpts, stress: StressOptions, json: Bool
+) unsafe io -> Int {
+  if prog.all_tests.len == 0usize {
+    write_lit(2, "sweat test --stress: no tests selected\n")
+    return 2
+  }
+  let tdir = tmp_dir_prefix(inout a)
+  var sp_b = bbuf_new(inout a, tdir.len + 24usize)
+  bbuf_str(inout a, inout sp_b, tdir)
+  bbuf_lit(inout a, inout sp_b, "sweat-stress")
+  let stage = stage_output(inout a, bbuf_as_cstr(inout a, inout sp_b))
+  if stage.dir_fd < 0 {
+    write_lit(2, "sweat test --stress: cannot create private executable\n")
+    return 2
+  }
+  let built = codegen_emit_tests_elf(inout a, it, inout de, ast, prog, stage.file.ptr, opts)
+  diag_flush(de, 2)
+  if !built || de.error_count != 0u32 {
+    discard_output(stage)
+    return 1
+  }
+  let exe = open_program(stage.file)
+  discard_output(stage)
+  if exe < 0 {
+    write_lit(2, "sweat test --stress: cannot open test executable\n")
+    return 2
+  }
+  let rc = stress_run(inout a, exe, stress, prog.all_tests.len / 2usize, json)
+  close_fd(exe)
+  rc
+}

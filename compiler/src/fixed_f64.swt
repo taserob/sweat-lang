@@ -1,0 +1,784 @@
+module sweatc.fixed_f64
+
+// Expand small counted loops inside a repeated block, only when every index
+// and integer operation can be proved at compile time. The planner records
+// F64 operations in source order. A failure leaves ordinary codegen untouched.
+use std.rt (load_u8, to_usize, to_i32, to_u32)
+use sweatc.mem (Arena, bbuf_new, bbuf_append, Interner, str_eq_lit, interner_get)
+use sweatc.ast (
+  Ast, Node, ast_get, ast_list_len, ast_list_item, ast_file_name, NK_ST_EXPR,
+  NK_ST_LET, NK_ST_VAR, NK_ST_ASSIGN, NK_PAT_BIND, NK_EX_FOR, NK_EX_RANGE,
+  NK_EX_IDENT, NK_EX_INDEX, NK_EX_INT, NK_EX_FLOAT, NK_EX_CALL, NK_EX_BINARY,
+  BIN_ADD, BIN_SUB, BIN_MUL, BIN_DIV, ASN_EQ, ASN_ADD, ASN_SUB, ASN_MUL, ASN_DIV)
+use sweatc.types (
+  Program, TY_USIZE, TY_F64, TK_TY_ARRAY, SK_LOCAL, SK_PARAM, SK_FN, SK_INTRINSIC,
+  SF_CAPTURED_ENV, SF_CAPTURED_REF, SF_OVERALIGNED, MF_OP_OVERLOAD,
+  MF_BUILTIN_METHOD, MF_METHOD_CALL, MF_CLOSURE_CALL, MF_DYN_CALL,
+  INTR_F64_SQRT, sym_get, sym_get_stack_off, meta_get, mod_get, ty_get, reserve_frame_slot)
+use sweatc.opt (opt_is_xmm_slot, opt_is_gpr_slot, opt_reg_xmm, opt_reg_x64)
+use sweatc.x64 (
+  x64_vinsertf128_yx, x64_vextractf128_xy, x64_vpd_rr, x64_vpd_rm, x64_call, x64_cmp_ri, x64_jmp, x64_vzeroupper, x64_vbroadcastsd_yx,
+  x64_vmovupd_ym, x64_vmovupd_my, x64_packed_ymm,
+  X64Asm, RAX, RCX, RBP, CC_L, CC_GE, CC_AE, CC_NE, x64_new_label, x64_bind_label,
+  x64_mov_rm64, x64_mov_mr64, x64_mov_ri64, x64_cmp_rr, x64_jcc, x64_sub_rr,
+  x64_sub_ri, x64_movsd_xm, x64_movsd_mx, x64_movdqa_rr, x64_align_code,
+  emit_sse_rr, x64_sse_arith_xm, x64_movdqu_mx, x64_movdqu_xm, x64_pshufd_rri)
+
+const READ: U32 = 32u32
+const WRITE: U32 = 33u32
+const EXTERNAL: U32 = 34u32
+const LITERAL: U32 = 35u32
+const ROOT: U32 = 36u32
+const UNKNOWN: USize = 65536usize
+
+// Node zero is reserved for failure. A binding holds either a known USize
+// or a value number, distinguished by its type in the checked program.
+// During division pairing a separate short plan reuses the binding tables
+// for pairs of input node IDs and the high lane's stack displacement.
+struct Plan {
+  keys: [U32; 64]
+  values: [USize; 64]
+  bindings: USize
+  steps: USize
+  op: [U32; 512]
+  lhs: [USize; 512]
+  rhs: [USize; 512]
+  mem: [I32; 512]
+  last: [USize; 512]
+  reg: [U32; 512]
+  mate: [USize; 512]  // The earliest matched instruction emits the group.
+  splat: [Bool; 512]  // Replicate a shared scalar across all lanes.
+  early: [U32; 512]   // Saved packed result, with bit 4 selecting its high lane.
+  count: USize
+  writes: USize
+}
+
+fn empty_plan() -> Plan {
+  Plan(keys: [0u32; 64], values: [0usize; 64], bindings: 0usize, steps: 0usize,
+    op: [0u32; 512], lhs: [0usize; 512], rhs: [0usize; 512], mem: [0i32; 512],
+    last: [0usize; 512], reg: [0u32; 512], mate: [0usize; 512], splat: [false; 512],
+    early: [0u32; 512], count: 1usize, writes: 0usize)
+}
+
+fn lookup(ref t: Plan, id: U32) -> USize {
+  var i = t.bindings
+  while i > 0usize {
+    i -= 1usize
+    if t.keys[i] == id { return t.values[i] }
+  }
+  UNKNOWN
+}
+
+fn bind(inout t: Plan, id: U32, value: USize) -> Bool {
+  if id == 0u32 || t.bindings >= 64usize { return false }
+  t.keys[t.bindings] = id
+  t.values[t.bindings] = value
+  t.bindings += 1usize
+  true
+}
+
+fn index(ref ast: Ast, ref p: Program, ref t: Plan, id: U32) unsafe -> USize {
+  let n = ast_get(ast, id)
+  let m = meta_get(p, id)
+  if m.ty_id != TY_USIZE || (m.flags & MF_OP_OVERLOAD) != 0u32 { return UNKNOWN }
+  if n.kind == NK_EX_IDENT { return lookup(t, m.sym_id) }
+  if n.kind == NK_EX_INT && n.val < 65536u64 { return to_usize(n.val) }
+  if n.kind != NK_EX_BINARY { return UNKNOWN }
+  let l = index(ast, p, t, n.a)
+  let r = index(ast, p, t, n.b)
+  if l >= UNKNOWN || r >= UNKNOWN { return UNKNOWN }
+  // Intermediate sums/products of two 16-bit values fit in USize.
+  if n.flags == BIN_ADD { return l + r }
+  if n.flags == BIN_MUL { return l * r }
+  if n.flags == BIN_SUB && l >= r { return l - r }
+  UNKNOWN
+}
+
+fn address(ref ast: Ast, ref p: Program, ref t: Plan, n: Node) unsafe -> I32 {
+  if n.kind != NK_EX_INDEX || ast_get(ast, n.a).kind != NK_EX_IDENT { return 0i32 }
+  let sym = meta_get(p, n.a).sym_id
+  if sym == 0u32 { return 0i32 }
+  let s = sym_get(p, sym)
+  if s.kind != SK_LOCAL || (s.flags & (SF_CAPTURED_ENV | SF_CAPTURED_REF | SF_OVERALIGNED)) != 0u32 { return 0i32 }
+  let ty = ty_get(p, s.ty_id)
+  if ty.kind != TK_TY_ARRAY || ty.a != TY_F64 { return 0i32 }
+  let i = index(ast, p, t, n.b)
+  let off = sym_get_stack_off(p, sym)
+  if i >= UNKNOWN || i >= to_usize(ty.val) || off > -8i32 - to_i32(i * 8usize) { return 0i32 }
+  off + to_i32(i * 8usize)
+}
+
+fn push(inout t: Plan, op: U32, l: USize, r: USize, off: I32) -> USize {
+  let i = t.count
+  if i >= 512usize { return 0usize }
+  t.op[i] = op
+  t.lhs[i] = l
+  t.rhs[i] = r
+  t.mem[i] = off
+  if l != 0usize { t.last[l] = i }
+  if r != 0usize { t.last[r] = i }
+  if op == WRITE { t.writes += 1usize }
+  t.count += 1usize
+  i
+}
+
+fn scalar(ref it: Interner, ref ast: Ast, ref p: Program, inout t: Plan, id: U32) unsafe -> USize {
+  let m = meta_get(p, id)
+  if m.ty_id != TY_F64 || (m.flags & MF_OP_OVERLOAD) != 0u32 { return 0usize }
+  let n = ast_get(ast, id)
+  if n.kind == NK_EX_INDEX {
+    let off = address(ast, p, t, n)
+    if off == 0i32 { return 0usize }
+    return push(inout t, READ, 0usize, 0usize, off)
+  }
+  if n.kind == NK_EX_IDENT && m.sym_id != 0u32 {
+    let value = lookup(t, m.sym_id)
+    if value < UNKNOWN { return value }
+    let s = sym_get(p, m.sym_id)
+    if ((s.kind != SK_LOCAL && s.kind != SK_PARAM) || s.ty_id != TY_F64 ||
+       (s.flags & (SF_CAPTURED_ENV | SF_CAPTURED_REF | SF_OVERALIGNED)) != 0u32) { return 0usize }
+    for i in 1usize..t.count {
+      if t.op[i] == EXTERNAL && t.mem[i] == to_i32(m.sym_id) { return i }
+    }
+    return push(inout t, EXTERNAL, 0usize, 0usize, to_i32(m.sym_id))
+  }
+  if n.kind == NK_EX_FLOAT { return push(inout t, LITERAL, 0usize, 0usize, to_i32(id)) }
+  if n.kind == NK_EX_BINARY && (n.flags == BIN_ADD || n.flags == BIN_SUB || n.flags == BIN_MUL || n.flags == BIN_DIV) {
+    let l = scalar(it, ast, p, inout t, n.a)
+    let r = scalar(it, ast, p, inout t, n.b)
+    if l == 0usize || r == 0usize { return 0usize }
+    return push(inout t, n.flags, l, r, 0i32)
+  }
+  if n.kind == NK_EX_CALL && (m.flags & (MF_BUILTIN_METHOD | MF_METHOD_CALL | MF_CLOSURE_CALL | MF_DYN_CALL)) == 0u32 && ast_list_len(ast, n.b) == 1usize {
+    if m.sym_id == 0u32 { return 0usize }
+    let f = sym_get(p, m.sym_id)
+    if f.kind != SK_INTRINSIC || m.aux1 != INTR_F64_SQRT {
+      if (f.kind != SK_FN || f.owner_mod == 0u32 || mod_get(p, f.owner_mod).is_builtin == 0u32 ||
+         !str_eq_lit(interner_get(it, f.name_sym), "sqrt") ||
+         !str_eq_lit(ast_file_name(ast, ast_get(ast, f.node_id).file_id), "<std>/math.swt")) { return 0usize }
+    }
+    let l = scalar(it, ast, p, inout t, ast_get(ast, ast_list_item(ast, n.b, 0usize)).a)
+    if l != 0usize { return push(inout t, ROOT, l, 0usize, 0i32) }
+  }
+  0usize
+}
+
+fn block(ref it: Interner, ref ast: Ast, ref p: Program, inout t: Plan, body: U32, depth: USize) unsafe -> Bool {
+  if depth > 4usize { return false }
+  let list = ast_get(ast, body).a
+  for i in 0usize..ast_list_len(ast, list) {
+    t.steps += 1usize
+    if t.steps > 512usize { return false }
+    let sid = ast_list_item(ast, list, i)
+    let s = ast_get(ast, sid)
+    if s.kind == NK_ST_EXPR {
+      let n = ast_get(ast, s.a)
+      if n.kind != NK_EX_FOR || ast_get(ast, n.a).kind != NK_PAT_BIND { return false }
+      let range = ast_get(ast, n.b)
+      if range.kind != NK_EX_RANGE || range.flags != 0u32 { return false }
+      let lo = index(ast, p, t, range.a)
+      let hi = index(ast, p, t, range.b)
+      if lo >= UNKNOWN || hi >= UNKNOWN || hi > lo + 16usize { return false }
+      let saved = t.bindings
+      for j in lo..hi {
+        if !bind(inout t, meta_get(p, n.a).sym_id, j) || !block(it, ast, p, inout t, n.c, depth + 1usize) { return false }
+        t.bindings = saved
+      }
+    } else if s.kind == NK_ST_LET || s.kind == NK_ST_VAR {
+      var sym = meta_get(p, sid).sym_id
+      if s.kind == NK_ST_LET {
+        if ast_get(ast, s.a).kind != NK_PAT_BIND { return false }
+        sym = meta_get(p, s.a).sym_id
+      }
+      if sym == 0u32 || s.c == 0u32 { return false }
+      let ty = sym_get(p, sym).ty_id
+      if ty == TY_USIZE && s.kind == NK_ST_LET {
+        let v = index(ast, p, t, s.c)
+        if v >= UNKNOWN || !bind(inout t, sym, v) { return false }
+      } else if ty == TY_F64 {
+        let v = scalar(it, ast, p, inout t, s.c)
+        if v == 0usize || !bind(inout t, sym, v) { return false }
+      } else { return false }
+    } else if s.kind == NK_ST_ASSIGN {
+      let place = ast_get(ast, s.a)
+      if meta_get(p, s.a).ty_id != TY_F64 { return false }
+      let off = address(ast, p, t, place)
+      var key = t.bindings
+      var v = 0usize
+      if off == 0i32 {
+        if place.kind != NK_EX_IDENT { return false }
+        let sym = meta_get(p, s.a).sym_id
+        while key > 0usize && t.keys[key - 1usize] != sym { key -= 1usize }
+        if key == 0usize { return false }
+        key -= 1usize
+        v = t.values[key]
+        if t.op[v] == EXTERNAL { return false }
+      } else if s.flags != ASN_EQ {
+        v = push(inout t, READ, 0usize, 0usize, off)
+        if v == 0usize { return false }
+      }
+      let r = scalar(it, ast, p, inout t, s.b)
+      if r == 0usize { return false }
+      if s.flags == ASN_EQ { v = r }
+      else {
+        var op = BIN_ADD
+        if s.flags == ASN_SUB { op = BIN_SUB }
+        else if s.flags == ASN_MUL { op = BIN_MUL }
+        else if s.flags == ASN_DIV { op = BIN_DIV }
+        else if s.flags != ASN_ADD { return false }
+        v = push(inout t, op, v, r, 0i32)
+        if v == 0usize { return false }
+      }
+      if off != 0i32 {
+        if push(inout t, WRITE, v, 0usize, off) == 0usize { return false }
+      } else { t.values[key] = v }
+    } else { return false }
+  }
+  true
+}
+
+// Reserve XMM registers for simultaneously live values. Reuse a dying
+// left operand, but never commute floating-point expressions to do so.
+fn allocate(inout t: Plan) -> Bool {
+  var until = [0usize; 16]
+  for i in 1usize..t.count {
+    if t.op[i] == WRITE || t.last[i] == 0usize || (t.mate[i] != 0usize && t.mate[i] < i) { continue }
+    let l = t.lhs[i]
+    var r = 0usize
+    if l != 0usize && t.last[l] == i {
+      r = to_usize(t.reg[l])
+    } else {
+      while r < 16usize && until[r] >= i { r += 1usize }
+      if r == 16usize { return false }
+    }
+    t.reg[i] = to_u32(r)
+    until[r] = t.last[i]
+  }
+  true
+}
+
+fn arithmetic(op: U32) -> U8 {
+  if op == BIN_SUB { return 0x5cu8 }
+  if op == BIN_MUL { return 0x59u8 }
+  if op == BIN_DIV { return 0x5eu8 }
+  if op == ROOT { return 0x51u8 }
+  0x58u8
+}
+
+fn generate(inout a: Arena, inout x: X64Asm, ref t: Plan, vector: Bool, wide: Bool) unsafe {
+  var fold = false
+  for i in 1usize..t.count {
+    let op = t.op[i]
+    if op != WRITE && t.last[i] == 0usize { continue }
+    if t.mate[i] != 0usize && t.mate[i] < i { continue }
+    let packed = vector || t.mate[i] != 0usize
+    let prefix = if packed { 0x66u8 } else { 0xf2u8 }
+    let dst = t.reg[i]
+    let l = t.reg[t.lhs[i]]
+    let r = t.reg[t.rhs[i]]
+    if wide && vector && op == READ {
+      load_pair(inout a, inout x, dst, t.mem[i], to_i32(t.values[i]))
+    } else if wide && t.mate[i] != 0usize {
+      if op == WRITE {
+        x64_vmovupd_my(inout a, inout x, RBP, t.mem[i], l)
+      } else if op == READ {
+        x64_vmovupd_ym(inout a, inout x, dst, RBP, t.mem[i])
+      } else {
+        let opcode = arithmetic(op)
+        x64_packed_ymm(inout a, inout x, opcode, dst, l, r)
+      }
+    } else if wide && t.early[i] != 0u32 {
+      let src = t.early[i] & 15u32
+      if (t.early[i] & 16u32) == 0u32 { x64_vpd_rr(inout a, inout x, 0x28u8, dst, 0u32, src, false) }
+      else { x64_vpd_rr(inout a, inout x, 0x15u8, dst, src, src, false) }
+    } else if wide && (op == READ || op == EXTERNAL || op == LITERAL) {
+      x64_vpd_rm(inout a, inout x, 0x10u8, dst, 0u32, RBP, t.mem[i], 3u32)
+    } else if wide && op != WRITE {
+      let opcode = arithmetic(op)
+      if op == ROOT { x64_vpd_rr(inout a, inout x, 0x51u8, dst, 0u32, l, !vector) }
+      else { x64_vpd_rr(inout a, inout x, opcode, dst, l, r, !vector) }
+    } else if t.early[i] != 0u32 {
+      let src = t.early[i] & 15u32
+      if (t.early[i] & 16u32) == 0u32 { x64_movdqa_rr(inout a, inout x, dst, src) }
+      else { x64_pshufd_rri(inout a, inout x, dst, src, 0xeeu8) }
+    } else if op == WRITE {
+      if packed { x64_movdqu_mx(inout a, inout x, RBP, t.mem[i], l) }
+      else { x64_movsd_mx(inout a, inout x, RBP, t.mem[i], l) }
+    } else if op == READ || op == EXTERNAL || op == LITERAL {
+      // A single-use scalar right operand can be read by the arithmetic
+      // instruction. Packed loads must support unaligned array elements.
+      if (!packed && !t.splat[i] && t.last[i] == i + 1usize && t.rhs[i + 1usize] == i &&
+          t.lhs[i + 1usize] != i && t.mate[i + 1usize] == 0usize) {
+        fold = true
+      } else if t.mate[i] != 0usize || (vector && to_i32(t.values[i]) == t.mem[i] + 8i32) {
+        x64_movdqu_xm(inout a, inout x, dst, RBP, t.mem[i])
+      } else {
+        x64_movsd_xm(inout a, inout x, dst, RBP, t.mem[i])
+        if packed {
+          let hi = to_i32(t.values[i])
+          if t.mem[i] == hi { emit_sse_rr(inout a, inout x, 0x66u8, 0x14u8, false, dst, dst) }
+          else { x64_sse_arith_xm(inout a, inout x, 0x66u8, 0x16u8, dst, RBP, hi) }
+        }
+      }
+    } else if op == ROOT {
+      emit_sse_rr(inout a, inout x, prefix, 0x51u8, false, dst, l)
+    } else {
+      if l != dst { x64_movdqa_rr(inout a, inout x, dst, l) }
+      let opcode = arithmetic(op)
+      if fold {
+        x64_sse_arith_xm(inout a, inout x, prefix, opcode, dst, RBP, t.mem[i - 1usize])
+        fold = false
+      } else { emit_sse_rr(inout a, inout x, prefix, opcode, false, dst, r) }
+    }
+    if t.splat[i] && wide { x64_vbroadcastsd_yx(inout a, inout x, dst, dst) }
+    else if t.splat[i] { emit_sse_rr(inout a, inout x, 0x66u8, 0x14u8, false, dst, dst) }
+  }
+}
+
+// Follow matching operand trees from adjacent writes back to adjacent reads.
+// A common operand is a broadcast. No change of arithmetic order is needed.
+fn adjacent(ref t: Plan, inout mate: [USize; 512], l: USize, r: USize) -> Bool {
+  if l == r { return mate[l] == 0usize }
+  if l == 0usize || r <= l || t.op[l] != t.op[r] { return false }
+  if mate[l] != 0usize || mate[r] != 0usize { return mate[l] == r }
+  if t.op[l] == READ || t.op[l] == WRITE {
+    if t.mem[r] != t.mem[l] + 8i32 { return false }
+  } else if t.op[l] == EXTERNAL || t.op[l] == LITERAL { return false }
+  mate[l] = r
+  mate[r] = l
+  adjacent(t, inout mate, t.lhs[l], t.lhs[r]) && adjacent(t, inout mate, t.rhs[l], t.rhs[r])
+}
+
+// A third lane must follow the same instruction tree, including each
+// shared operand. The register and liveness passes only see the leader.
+fn third(ref t: Plan, inout lanes: [USize; 512], x: USize, y: USize, z: USize) -> Bool {
+  if x == y { return z == x && lanes[x] == 0usize }
+  if z <= y || t.op[z] != t.op[x] || lanes[x] != y || lanes[y] != x { return false }
+  if lanes[z] != 0usize { return lanes[z] == x }
+  if (t.op[x] == READ || t.op[x] == WRITE) && t.mem[z] != t.mem[x] + 16i32 { return false }
+  lanes[z] = x
+  third(t, inout lanes, t.lhs[x], t.lhs[y], t.lhs[z]) && third(t, inout lanes, t.rhs[x], t.rhs[y], t.rhs[z])
+}
+
+fn combine(inout t: Plan, wide: Bool) {
+  var lanes = [0usize; 512]
+  var prev = 0usize
+  for i in 1usize..t.count {
+    if t.op[i] != WRITE || lanes[i] != 0usize { continue }
+    if prev != 0usize && t.mem[i] == t.mem[prev] + 8i32 {
+      var trial = lanes
+      if adjacent(t, inout trial, prev, i) {
+        if wide {
+          var k = i + 1usize
+          while k < t.count && t.op[k] != WRITE { k += 1usize }
+          if k == t.count || !third(t, inout trial, prev, i, k) { return }
+        }
+        lanes = trial
+        prev = 0usize
+        continue
+      }
+    }
+    prev = i
+  }
+  var splat = [false; 512]
+  for i in 1usize..t.count {
+    let j = lanes[i]
+    if t.op[i] != WRITE && t.last[i] == 0usize { continue }
+    if j == 0usize {
+      if lanes[t.lhs[i]] != 0usize || lanes[t.rhs[i]] != 0usize { return }
+    } else if j > i {
+      if t.lhs[i] != 0usize && t.lhs[i] == t.lhs[j] { splat[t.lhs[i]] = true }
+      if t.rhs[i] != 0usize && t.rhs[i] == t.rhs[j] { splat[t.rhs[i]] = true }
+    }
+  }
+  for i in 1usize..t.count {
+    if lanes[i] != 0usize && (splat[i] || t.early[i] != 0u32) { return }
+    // A high lane moves to its lower lane's instruction. Check all pairs of
+    // conflicting accesses, accounting for both of them potentially moving.
+    if lanes[i] == 0usize || lanes[i] > i || (t.op[i] != READ && t.op[i] != WRITE) { continue }
+    for k in (lanes[i] + 1usize)..i {
+      if t.mem[k] != t.mem[i] || (lanes[k] != 0usize && lanes[k] < lanes[i]) { continue }
+      if t.op[k] == WRITE || (t.op[i] == WRITE && t.op[k] == READ) { return }
+    }
+  }
+  t.mate = lanes
+  t.splat = splat
+}
+
+// Independent division trees can run early in two SSE2 lanes. For every
+// memory leaf require that its source has not changed since iteration entry.
+fn pair(ref t: Plan, inout q: Plan, l: USize, r: USize) -> USize {
+  if t.early[l] != 0u32 || t.early[r] != 0u32 || q.count >= 63usize || t.op[l] != t.op[r] || q.steps >= 128usize { return 0usize }
+  q.steps += 1usize
+  let key = to_u32(l * 512usize + r)
+  for i in 1usize..q.count {
+    if q.keys[i] == key { return i }
+  }
+  let op = t.op[l]
+  var v = 0usize
+  if op == READ || op == LITERAL || op == EXTERNAL {
+    for k in 1usize..t.count {
+      if t.op[k] == WRITE && ((k < l && t.mem[k] == t.mem[l]) || (k < r && t.mem[k] == t.mem[r])) { return 0usize }
+    }
+    v = push(inout q, READ, 0usize, 0usize, t.mem[l])
+    q.values[v] = to_usize(to_u32(t.mem[r]))
+  } else {
+    let a = pair(t, inout q, t.lhs[l], t.lhs[r])
+    if a == 0usize { return 0usize }
+    var b = 0usize
+    if op != ROOT {
+      b = pair(t, inout q, t.rhs[l], t.rhs[r])
+      if b == 0usize { return 0usize }
+    }
+    if q.count >= 63usize { return 0usize }
+    v = push(inout q, op, a, b, 0i32)
+  }
+  q.keys[v] = key
+  v
+}
+
+fn live(inout t: Plan) {
+  for i in 1usize..t.count { t.last[i] = 0usize }
+  var j = t.count
+  while j > 1usize {
+    j -= 1usize
+    if t.mate[j] != 0usize && t.mate[j] < j { continue }
+    if t.op[j] == WRITE || t.last[j] != 0usize {
+      if t.last[t.lhs[j]] == 0usize { t.last[t.lhs[j]] = j }
+      if t.last[t.rhs[j]] == 0usize { t.last[t.rhs[j]] = j }
+    }
+  }
+}
+
+// Forward a prior write of exactly the requested width. A different-width
+// access to either lane ends the search.
+fn forward(inout t: Plan, limit: USize, wide: Bool) {
+  var source = [0usize; 512]
+  for i in 1usize..t.count {
+    if t.mate[i] != 0usize && t.mate[i] < i { continue }
+    let l = t.lhs[i]
+    let r = t.rhs[i]
+    if source[l] != 0usize { t.lhs[i] = source[l] }
+    if source[r] != 0usize { t.rhs[i] = source[r] }
+    if t.op[i] != READ && t.op[i] != WRITE { continue }
+    let packed = t.mate[i] != 0usize
+    var j = i
+    while j > 1usize && i - j < limit {
+      j -= 1usize
+      if t.mate[j] != 0usize && t.mate[j] < j { continue }
+      if t.op[j] != WRITE && (t.op[j] != READ || t.last[j] == 0usize || source[j] != 0usize) { continue }
+      let prior = t.mate[j] != 0usize
+      if t.mem[i] != t.mem[j] {
+        let end = if wide { 16i32 } else { 8i32 }
+        if ((prior && t.mem[j] < t.mem[i] && t.mem[j] + end >= t.mem[i]) ||
+           (packed && t.mem[i] < t.mem[j] && t.mem[i] + end >= t.mem[j])) { break }
+        continue
+      }
+      if prior != packed || t.op[j] != WRITE { break }
+      if t.op[i] == READ {
+        if !t.splat[i] && (!packed || t.mate[t.lhs[j]] != 0usize) { source[i] = t.lhs[j] }
+      } else {
+        t.op[j] = READ
+        t.lhs[j] = 0usize
+      }
+      break
+    }
+  }
+}
+
+fn load_pair(inout a: Arena, inout x: X64Asm, reg: U32, lo: I32, hi: I32) unsafe {
+  if hi == lo + 8i32 { x64_vpd_rm(inout a, inout x, 0x10u8, reg, 0u32, RBP, lo, 1u32) }
+  else if lo == hi { x64_vpd_rm(inout a, inout x, 0x12u8, reg, 0u32, RBP, lo, 3u32) }
+  else {
+    x64_vpd_rm(inout a, inout x, 0x10u8, reg, 0u32, RBP, lo, 3u32)
+    x64_vpd_rm(inout a, inout x, 0x16u8, reg, reg, RBP, hi, 1u32)
+  }
+}
+
+// Merge two independent pairs only if both expression graphs match,
+// including reused nodes. Register 7 assembles the upper half of each
+// input. Each result pair retains its own lifetime in the main plan.
+fn quad(inout a: Arena, inout x: X64Asm, ref t: Plan, ref q: Plan, u: USize, v: USize) unsafe -> Bool {
+  var b = empty_plan()
+  if pair(t, inout b, u, v) == 0usize || b.count != q.count { return false }
+  for i in 1usize..q.count {
+    if q.op[i] != b.op[i] || q.lhs[i] != b.lhs[i] || q.rhs[i] != b.rhs[i] || q.reg[i] >= 7u32 { return false }
+  }
+  for i in 1usize..q.count {
+    let dst = q.reg[i]
+    let op = q.op[i]
+    if op == READ {
+      load_pair(inout a, inout x, dst, q.mem[i], to_i32(q.values[i]))
+      if q.mem[i] == b.mem[i] && q.values[i] == b.values[i] {
+        x64_vinsertf128_yx(inout a, inout x, dst, dst, dst)
+      } else {
+        load_pair(inout a, inout x, 7u32, b.mem[i], to_i32(b.values[i]))
+        x64_vinsertf128_yx(inout a, inout x, dst, dst, 7u32)
+      }
+    } else {
+      let opcode = arithmetic(op)
+      x64_packed_ymm(inout a, inout x, opcode, dst, q.reg[q.lhs[i]], q.reg[q.rhs[i]])
+    }
+  }
+  true
+}
+
+fn schedule(inout a: Arena, inout x: X64Asm, inout t: Plan, inout frame: U32, wide: Bool) unsafe -> Bool {
+  var prev = 0usize
+  var high = 16u32
+  for i in 1usize..t.count {
+    if t.op[i] != BIN_DIV { continue }
+    if prev != 0usize {
+      var q = empty_plan()
+      let root = pair(t, inout q, prev, i)
+      if root != 0usize {
+        q.last[root] = q.count
+        var fits = allocate(inout q)
+        for k in 1usize..q.count {
+          if q.reg[k] >= high { fits = false }
+        }
+        if fits {
+          let slot = reserve_frame_slot(inout frame, 16u32, 16u32)
+          var u = i + 1usize
+          while u < t.count && t.op[u] != BIN_DIV { u += 1usize }
+          var v = u + 1usize
+          while v < t.count && t.op[v] != BIN_DIV { v += 1usize }
+          if wide && high >= 10u32 && v < t.count && quad(inout a, inout x, t, q, u, v) {
+            high -= 1u32
+            x64_vextractf128_xy(inout a, inout x, high, q.reg[root], 1u8)
+            t.early[u] = high
+            t.early[v] = high + 16u32
+            let extra = reserve_frame_slot(inout frame, 16u32, 16u32)
+            for n in [u, v] {
+              t.op[n] = READ
+              t.lhs[n] = 0usize
+              t.rhs[n] = 0usize
+            }
+            t.mem[u] = extra
+            t.mem[v] = extra + 8i32
+          } else { generate(inout a, inout x, q, true, wide) }
+
+          if high > 8u32 {
+            high -= 1u32
+            if wide { x64_vpd_rr(inout a, inout x, 0x28u8, high, 0u32, q.reg[root], false) }
+            else { x64_movdqa_rr(inout a, inout x, high, q.reg[root]) }
+            t.early[prev] = high
+            t.early[i] = high + 16u32
+          } else { x64_movdqu_mx(inout a, inout x, RBP, slot, q.reg[root]) }
+          for n in [prev, i] {
+            t.op[n] = READ
+            t.lhs[n] = 0usize
+            t.rhs[n] = 0usize
+          }
+          t.mem[prev] = slot
+          t.mem[i] = slot + 8i32
+          prev = 0usize
+          continue
+        }
+      }
+    }
+    prev = i
+  }
+  live(inout t)
+  // Division hoisting only removed dependencies, so the original scalar
+  // register assignment is still a valid fallback. Longer forwarding
+  // distances can save more loads but also extend temporary lifetimes.
+  combine(inout t, wide)
+  if wide {
+    for i in 1usize..t.count { if t.op[i] == WRITE && t.mate[i] == 0usize { return false } }
+  }
+  let prior = t
+  var allocated = false
+  for limit in [512usize, 160usize, 96usize, 64usize, 0usize] {
+    forward(inout t, limit, wide)
+    live(inout t)
+    if allocate(inout t) {
+      allocated = true
+      break
+    }
+    t = prior
+  }
+  if !allocated {
+    if wide { return false }
+    t.mate = [0usize; 512]
+    t.splat = [false; 512]
+  }
+  // The earliest paired results occupy the highest registers. Reclaim them
+  // in that same order when the body needs more temporaries.
+  var last = [0usize; 16]
+  for i in 1usize..t.count {
+    if t.early[i] != 0u32 && t.last[i] != 0usize { last[to_usize(t.early[i] & 15u32)] = i }
+  }
+  var spill = [false; 16]
+  for i in 1usize..t.count {
+    if t.reg[i] >= high && t.last[i] != 0usize && (t.mate[i] == 0usize || t.mate[i] > i) {
+      t.reg[i] = high + 15u32 - t.reg[i]
+      if last[to_usize(t.reg[i])] > i { spill[to_usize(t.reg[i])] = true }
+    }
+  }
+  for i in 1usize..t.count {
+    let r = t.early[i]
+    if r != 0u32 && spill[to_usize(r & 15u32)] {
+      if r < 16u32 { x64_movdqu_mx(inout a, inout x, RBP, t.mem[i], r) }
+      t.early[i] = 0u32
+    }
+  }
+  true
+}
+
+// The fourth SIMD lane must never alias another array element. Give
+// each non-overlapping triple a private slot and remap every reference,
+// including the scalar leaves used to compute division inputs.
+struct Layout {
+  count: USize,
+  src: [I32; 32],
+  dst: [I32; 32],
+}
+
+fn pad(inout t: Plan, inout layout: Layout, inout frame: U32) -> Bool {
+  var lane = 0i32
+  var first = 0i32
+  for i in 1usize..t.count {
+    if t.op[i] != WRITE { continue }
+    if lane == 0i32 {
+      first = t.mem[i]
+      var known = false
+      for j in 0usize..layout.count {
+        let other = layout.src[j]
+        if first == other { known = true }
+        else if first < other + 24i32 && other < first + 24i32 { return false }
+      }
+      if !known {
+        if layout.count == 32usize { return false }
+        layout.src[layout.count] = first
+        layout.dst[layout.count] = reserve_frame_slot(inout frame, 32u32, 16u32)
+        layout.count += 1usize
+      }
+    }
+    if t.mem[i] != first + lane { return false }
+    lane += 8i32
+    if lane == 24i32 { lane = 0i32 }
+  }
+  if lane != 0i32 { return false }
+  for i in 1usize..t.count {
+    if t.op[i] != READ && t.op[i] != WRITE { continue }
+    for j in 0usize..layout.count {
+      let delta = t.mem[i] - layout.src[j]
+      if delta >= 0i32 && delta < 24i32 {
+        t.mem[i] = layout.dst[j] + delta
+        break
+      }
+    }
+  }
+  true
+}
+
+fn valid(ref t: Plan, ref layout: Layout) -> Bool {
+  for i in 1usize..t.count {
+    if t.mate[i] <= i || (t.op[i] != READ && t.op[i] != WRITE) { continue }
+    var ok = false
+    for j in 0usize..layout.count { if layout.dst[j] == t.mem[i] { ok = true } }
+    if !ok { return false }
+  }
+  true
+}
+
+fn transfer(inout a: Arena, inout x: X64Asm, ref layout: Layout, enter: Bool) unsafe {
+  for j in 0usize..layout.count {
+    let src = if enter { layout.src[j] } else { layout.dst[j] }
+    let dst = if enter { layout.dst[j] } else { layout.src[j] }
+    x64_movdqu_xm(inout a, inout x, 0u32, RBP, src)
+    x64_movsd_xm(inout a, inout x, 1u32, RBP, src + 16i32)
+    x64_movdqu_mx(inout a, inout x, RBP, dst, 0u32)
+    x64_movsd_mx(inout a, inout x, RBP, dst + 16i32, 1u32)
+    if enter { x64_movsd_mx(inout a, inout x, RBP, dst + 24i32, 1u32) }
+  }
+}
+
+/// Lower a repeated, bounded straight-line F64 block, otherwise leave the
+/// original frame and machine code untouched for standard loop lowering.
+pub fn emit_fixed_f64(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, inout x: X64Asm,
+  inout frame: U32, regs: RawPtr, body: U32, lo: I32, hi: I32, signed: Bool, features: USize, inout needs_cpu: Bool) unsafe -> Bool {
+  var t = empty_plan()
+  if !block(it, ast, p, inout t, body, 0usize) || t.writes == 0usize || !allocate(inout t) { return false }
+  for i in 1usize..t.count {
+    if t.op[i] == EXTERNAL {
+      let id = to_u32(t.mem[i])
+      let slot = load_u8(regs, to_usize(id))
+      if (opt_is_gpr_slot(slot) && slot > 7u8) || (opt_is_xmm_slot(slot) && slot > 23u8) { return false }
+      if !opt_is_gpr_slot(slot) && !opt_is_xmm_slot(slot) && (slot != 0u8 || sym_get_stack_off(p, id) >= 0i32) { return false }
+    }
+  }
+  let done = x64_new_label(inout a, inout x)
+  let head = x64_new_label(inout a, inout x)
+  x64_mov_rm64(inout a, inout x, RAX, RBP, lo)
+  x64_mov_rm64(inout a, inout x, RCX, RBP, hi)
+  x64_cmp_rr(inout a, inout x, RAX, RCX)
+  let cc = if signed { CC_GE } else { CC_AE }
+  x64_jcc(inout a, inout x, cc, done)
+  x64_sub_rr(inout a, inout x, RCX, RAX)
+  var saved = [0i32; 16]
+  for i in 8usize..16usize {
+    saved[i] = reserve_frame_slot(inout frame, 8u32, 8u32)
+    x64_movsd_mx(inout a, inout x, RBP, saved[i], to_u32(i))
+  }
+  for i in 1usize..t.count {
+    if t.op[i] == LITERAL {
+      let bits = meta_get(p, to_u32(t.mem[i])).const_val
+      t.mem[i] = reserve_frame_slot(inout frame, 8u32, 8u32)
+      x64_mov_ri64(inout a, inout x, RAX, bits)
+      x64_mov_mr64(inout a, inout x, RBP, t.mem[i], RAX)
+    } else if t.op[i] == EXTERNAL {
+      let id = to_u32(t.mem[i])
+      let slot = load_u8(regs, to_usize(id))
+      if opt_is_gpr_slot(slot) {
+        t.mem[i] = reserve_frame_slot(inout frame, 8u32, 8u32)
+        x64_mov_mr64(inout a, inout x, RBP, t.mem[i], opt_reg_x64(slot))
+      } else if opt_is_xmm_slot(slot) {
+        t.mem[i] = saved[to_usize(opt_reg_xmm(slot))]
+      } else {
+        t.mem[i] = sym_get_stack_off(p, id)
+      }
+    }
+  }
+  let restore = x64_new_label(inout a, inout x)
+  var candidate = t
+  var trial_frame = frame
+  var layout = Layout(count: 0usize, src: [0i32; 32], dst: [0i32; 32])
+  if t.writes % 3usize == 0usize && pad(inout candidate, inout layout, inout trial_frame) {
+    // Scheduling emits straight-line register and frame operations only.
+    // Keep those bytes separate until all lane and alias checks succeed.
+    var trial = x
+    trial.code = bbuf_new(inout a, 1024usize)
+    if schedule(inout a, inout trial, inout candidate, inout trial_frame, true) && valid(candidate, layout) {
+      needs_cpu = true
+      let normal = x64_new_label(inout a, inout x)
+      let wide_head = x64_new_label(inout a, inout x)
+      x64_call(inout a, inout x, features)
+      x64_cmp_ri(inout a, inout x, RAX, 1i32)
+      x64_jcc(inout a, inout x, CC_L, normal)
+      transfer(inout a, inout x, layout, true)
+      x64_align_code(inout a, inout x, 32usize)
+      x64_bind_label(inout x, wide_head)
+      bbuf_append(inout a, inout x.code, trial.code.ptr, trial.code.len)
+      generate(inout a, inout x, candidate, false, true)
+      x64_sub_ri(inout a, inout x, RCX, 1i32)
+      x64_jcc(inout a, inout x, CC_NE, wide_head)
+      x64_vzeroupper(inout a, inout x)
+      transfer(inout a, inout x, layout, false)
+      x64_jmp(inout a, inout x, restore)
+      x64_bind_label(inout x, normal)
+    } else { trial_frame = frame }
+  } else { trial_frame = frame }
+  x64_align_code(inout a, inout x, 32usize)
+  x64_bind_label(inout x, head)
+  let _ = schedule(inout a, inout x, inout t, inout frame, false)
+  if trial_frame > frame { frame = trial_frame }
+  generate(inout a, inout x, t, false, false)
+  x64_sub_ri(inout a, inout x, RCX, 1i32)
+  x64_jcc(inout a, inout x, CC_NE, head)
+  x64_bind_label(inout x, restore)
+  for i in 8usize..16usize { x64_movsd_xm(inout a, inout x, to_u32(i), RBP, saved[i]) }
+  x64_bind_label(inout x, done)
+  true
+}

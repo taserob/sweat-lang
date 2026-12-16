@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""End-to-end test for the std.rt byte-scan intrinsics.
+
+`mem_find_byte`, `mem_find_byte2`, `mem_find_pair`, `mem_count_byte`,
+`mem_find_range` and `mem_find_run_range` lower
+to runtime helpers with AVX2 (64 B unrolled), SSE2 and scalar paths behind the
+CPUID guard, and to scalar loops on AArch64. A seeded fuzz compares each with
+a byte-at-a-time reference over every alignment and tail length, in debug,
+release, --no-simd and AArch64 (QEMU) builds.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SWEAT = os.environ.get("SWEAT_BIN", os.path.join(ROOT, "build", "sweat-stage2"))
+
+PASS = 0
+FAIL = 0
+
+PROG = r"""
+module memscan.main
+
+use std.io (println)
+use std.rt (heap_alloc, heap_free, store_u8, load_u8, mem_find_byte, mem_find_byte2, mem_find_pair, mem_count_byte, mem_find_range, mem_find_run_range, ptr_from_int, int_from_ptr, to_u8, to_usize)
+use std.core (ptr_off)
+
+fn ref_find(p: RawPtr, n: USize, b: U8) unsafe -> USize {
+  var i = 0usize
+  while i < n {
+    if load_u8(p, i) == b { return i }
+    i += 1usize
+  }
+  n
+}
+
+fn ref_find2(p: RawPtr, n: USize, b: U8, c: U8) unsafe -> USize {
+  var i = 0usize
+  while i < n {
+    let v = load_u8(p, i)
+    if v == b || v == c { return i }
+    i += 1usize
+  }
+  n
+}
+
+fn ref_pair(p: RawPtr, n: USize, b: U8, c: U8, gap: USize) unsafe -> USize {
+  if gap >= n { return n }
+  var i = 0usize
+  while i + gap < n {
+    if load_u8(p, i) == b && load_u8(p, i + gap) == c { return i }
+    i += 1usize
+  }
+  n
+}
+
+fn ref_count(p: RawPtr, n: USize, b: U8) unsafe -> USize {
+  var i = 0usize
+  var k = 0usize
+  while i < n {
+    if load_u8(p, i) == b { k += 1usize }
+    i += 1usize
+  }
+  k
+}
+
+fn ref_range(p: RawPtr, n: USize, lo: U8, hi: U8) unsafe -> USize {
+  var i = 0usize
+  while i < n {
+    let v = load_u8(p, i)
+    if v >= lo && v <= hi { return i }
+    i += 1usize
+  }
+  n
+}
+
+fn ref_run_range(p: RawPtr, n: USize, lo: U8, hi: U8, run: USize) unsafe -> USize {
+  if run == 0usize { return 0usize }
+  if run > n { return n }
+  var at = 0usize
+  while at + run <= n {
+    var i = 0usize
+    while i < run {
+      let v = load_u8(p, at + i)
+      if v < lo || v > hi { break }
+      i += 1usize
+    }
+    if i == run { return at }
+    at += 1usize
+  }
+  n
+}
+
+fn main() io -> Unit {
+  let total = 600usize
+  let buf = unsafe { heap_alloc(total + 64usize) }
+  var seed = 12345usize
+  var failures = 0
+  var checks = 0
+  var trial = 0usize
+  while trial < 4000usize {
+    // Fill with a small alphabet so matches are frequent and also absent.
+    var i = 0usize
+    let alpha = 2usize + (trial % 9usize)
+    while i < total + 64usize {
+      seed = (seed * 1103515245usize + 12345usize) % 2147483648usize
+      let v = to_u8(97usize + (seed / 65536usize) % alpha)
+      unsafe { store_u8(buf, i, v) }
+      i += 1usize
+    }
+    seed = (seed * 1103515245usize + 12345usize) % 2147483648usize
+    let off = seed % 33usize
+    let n = (seed / 64usize) % (total - 40usize)
+    let p = unsafe { ptr_off(buf, off) }
+    let b = to_u8(97usize + (seed / 7usize) % 11usize)
+    let c = to_u8(97usize + (seed / 13usize) % 11usize)
+    let gap = (seed / 17usize) % 40usize
+    let lo = to_u8((seed / 23usize) % 256usize)
+    let hi = to_u8(to_usize(lo) + ((255usize - to_usize(lo)) * ((seed / 29usize) % 256usize)) / 255usize)
+    let r1 = unsafe { mem_find_byte(p, n, b) }
+    let e1 = unsafe { ref_find(p, n, b) }
+    let r2 = unsafe { mem_find_byte2(p, n, b, c) }
+    let e2 = unsafe { ref_find2(p, n, b, c) }
+    let r3 = unsafe { mem_find_pair(p, n, b, c, gap) }
+    let e3 = unsafe { ref_pair(p, n, b, c, gap) }
+    let r4 = unsafe { mem_count_byte(p, n, b) }
+    let e4 = unsafe { ref_count(p, n, b) }
+    let r5 = unsafe { mem_find_range(p, n, lo, hi) }
+    let e5 = unsafe { ref_range(p, n, lo, hi) }
+    let run = (seed / 31usize) % 21usize
+    let r6 = unsafe { mem_find_run_range(p, n, lo, hi, run) }
+    let e6 = unsafe { ref_run_range(p, n, lo, hi, run) }
+    checks += 6
+    if r1 != e1 || r2 != e2 || r3 != e3 || r4 != e4 || r5 != e5 || r6 != e6 {
+      failures += 1
+      if failures < 5 {
+        println("FAIL n={n} off={off} gap={gap} range={lo}..{hi} run={run}: {r1}/{e1} {r2}/{e2} {r3}/{e3} {r4}/{e4} {r5}/{e5} {r6}/{e6}")
+      }
+    }
+    trial += 1usize
+  }
+  // Byte values with the high bit set and zero must also work.
+  unsafe { store_u8(buf, 0usize, 0u8) }
+  unsafe { store_u8(buf, 100usize, 255u8) }
+  let z = unsafe { mem_find_byte(buf, 200usize, 255u8) }
+  if z != 100usize { failures += 1 }
+  let zz = unsafe { mem_find_byte(buf, 200usize, 0u8) }
+  if zz != 0usize { failures += 1 }
+  let e = unsafe { mem_find_byte(buf, 0usize, 97u8) }
+  if e != 0usize { failures += 1 }
+  unsafe { heap_free(buf) }
+  println("checks={checks} failures={failures}")
+}
+"""
+
+
+def ok(name):
+    global PASS
+    PASS += 1
+    print(f"  [PASS] {name}")
+
+
+def fail(name, detail=""):
+    global FAIL
+    FAIL += 1
+    print(f"  [FAIL] {name}: {detail}")
+
+
+def run(cmd, timeout=180):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def check_build(comp, src_dir, out, flags, runner, label):
+    r = run([comp, "build", src_dir, *flags, "-o", out])
+    if r.returncode != 0:
+        fail(f"{label} builds", (r.stdout + r.stderr)[-1500:])
+        return False
+    r = run([*runner, out])
+    if r.returncode != 0 or "failures=0" not in r.stdout:
+        fail(f"{label} matches the reference scan", f"exit={r.returncode} {(r.stdout + r.stderr)[-800:]}")
+        return False
+    ok(f"{label} matches the reference scan")
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--compiler", default=SWEAT)
+    comp = ap.parse_args().compiler
+
+    tmp = tempfile.mkdtemp(prefix="sweat-mem-scan-")
+    try:
+        src_dir = os.path.join(tmp, "pkg")
+        os.makedirs(os.path.join(src_dir, "src"))
+        with open(os.path.join(src_dir, "sweat.json"), "w") as f:
+            f.write('{ "name": "memscan", "version": "0.1.0", "src": "src" }\n')
+        with open(os.path.join(src_dir, "src", "main.swt"), "w") as f:
+            f.write(PROG)
+
+        check_build(comp, src_dir, os.path.join(tmp, "debug"), [], [], "x86-64 debug")
+        check_build(comp, src_dir, os.path.join(tmp, "release"), ["--release"], [], "x86-64 release")
+        no_simd = os.path.join(tmp, "no-simd")
+        if check_build(comp, src_dir, no_simd, ["--no-simd"], [], "x86-64 --no-simd"):
+            dis = run(["objdump", "-d", no_simd])
+            if dis.returncode != 0 or any(reg in dis.stdout for reg in ("%xmm", "%ymm", "%zmm")):
+                fail("--no-simd scan helpers emit no SIMD instructions", dis.stderr[-800:])
+            else:
+                ok("--no-simd scan helpers emit no SIMD instructions")
+
+        qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+        if qemu:
+            check_build(comp, src_dir, os.path.join(tmp, "a64"), ["--target", "aarch64-linux"], [qemu], "AArch64")
+        else:
+            print("  [SKIP] AArch64 scan helpers (QEMU not installed)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print(f"\n{PASS} passed, {FAIL} failed")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,437 @@
+module sweat_ui.wayland_present
+
+use std.rt (to_u32, to_u64, to_usize, int_from_ptr)
+use std.wayland (
+  WlConnection, WlMessage, WlBufReader, WlBufWriter, WlShmBuffer,
+  WL_SHM_FORMAT_XRGB8888, WL_SERVER_ID_MIN, WL_DISPLAY_ID, WL_DISPLAY_ERROR,
+  WL_DISPLAY_DELETE_ID, WL_REGISTRY_GLOBAL, WL_CALLBACK_DONE, WL_BUFFER_RELEASE,
+  XDG_WM_BASE_PING, XDG_SURFACE_CONFIGURE, XDG_TOPLEVEL_CLOSE,
+  WL_SEAT_CAPABILITIES, WL_KEYBOARD_KEYMAP, WL_KEYBOARD_KEY, WL_POINTER_ENTER,
+  WL_POINTER_MOTION, WL_POINTER_BUTTON, WL_POINTER_AXIS, wl_fixed_to_f64, wl_close_fd
+)
+use sweat_ui.dmabuf (DmaBufFrame, DmaBufRenderer, DRM_XRGB8888, DRM_MOD_IMPLICIT, DRM_MOD_LINEAR)
+use sweat_ui.gpu (GpuRenderer)
+use sweat_ui.scene (Scene)
+use sweat_ui.color (Color)
+
+const DMABUF_IFACE: String = "zwp_linux_dmabuf_v1"
+const MAX_EVENTS: Int = 8192
+
+fn problem(message: String) -> IoError {
+  IoError(code: 5, message: "Wayland presentation: " + message)
+}
+
+pub struct WaylandFrame {
+  pub dmabuf: Bool
+  pub renderer: String
+  pub modifier: U64
+  pub fallback: String
+}
+
+/// Window-local coordinates, physical Linux key/button code and axis distance.
+pub struct WindowInput {
+  pub kind: String
+  pub x: F64
+  pub y: F64
+  pub code: U32
+  pub delta: F64
+}
+
+pub struct WaylandPresenter {
+  interactive: Bool
+  seat: U32
+  keyboard: U32
+  pointer: U32
+  shape_manager: U32
+  shape: U32
+  mouse_x: F64
+  mouse_y: F64
+  events: List[WindowInput]
+  conn: WlConnection
+  wm: U32
+  surface: U32
+  xdg: U32
+  toplevel: U32
+  shm: U32
+  dmabuf: U32
+  modifiers: List[U64]
+  pending: List[U32]
+  free_ids: List[U32]
+}
+
+impl WaylandPresenter {
+  /// A private connection and xdg-toplevel. `path` is the Wayland socket.
+  pub fn open(path: String, title: String) io fails IoError -> WaylandPresenter {
+    WaylandPresenter.connect(path, title, 0i32, 0i32)?
+  }
+
+  /// Enable seat events on a fixed-size desktop surface. The display-only
+  /// presenter does not bind a seat or consume pointer and keyboard events.
+  pub fn open_interactive(path: String, title: String, width: I32, height: I32) io fails IoError -> WaylandPresenter {
+    if width <= 0i32 || height <= 0i32 { fail problem("invalid window size") }
+    WaylandPresenter.connect(path, title, width, height)?
+  }
+
+  fn connect(path: String, title: String, width: I32, height: I32) io fails IoError -> WaylandPresenter {
+    let conn = WlConnection.connect(path)?
+    conn.stream.set_timeout_ms(3000u64)?
+    var p = WaylandPresenter(interactive: width > 0i32, seat: 0u32, keyboard: 0u32, pointer: 0u32,
+      shape_manager: 0u32, shape: 0u32, mouse_x: 0.0, mouse_y: 0.0, events: List.empty(), conn: conn, wm: 0u32, surface: 0u32, xdg: 0u32, toplevel: 0u32,
+      shm: 0u32, dmabuf: 0u32, modifiers: List.empty(), pending: List.empty(), free_ids: List.empty())
+    p.initialize(title, width, height)?
+    p
+  }
+
+  fn alloc_id(inout self) fails IoError -> U32 {
+    match self.free_ids.pop() {
+      .some(id) { id }
+      .none { self.conn.alloc_id()? }
+    }
+  }
+
+  fn sync(inout self) io fails IoError -> U32 {
+    let id = self.alloc_id()?
+    self.conn.wl_display_sync(id)?
+    id
+  }
+
+  fn enqueue(inout self, kind: String, code: U32, delta: F64) -> Unit {
+    let ev = WindowInput(kind: kind, code: code, x: self.mouse_x, y: self.mouse_y, delta: delta)
+    let n = self.events.len()
+    if kind == "motion" && n > 0usize && self.events[n-1usize].kind == kind {
+      self.events[n-1usize] = ev
+    } else {
+      self.events.push(ev)
+    }
+  }
+
+  fn input(inout self, id: U32, op: U16, inout r: WlBufReader) io fails IoError -> Unit {
+    if id == self.seat && op == WL_SEAT_CAPABILITIES {
+      let caps = r.read_u32()?
+      if self.pointer == 0u32 && (caps & 1u32) != 0u32 {
+        self.pointer = self.alloc_id()?
+        self.conn.wl_seat_get_pointer(self.seat, self.pointer)?
+        if self.shape_manager != 0u32 {
+          self.shape = self.alloc_id()?
+          var request = WlBufWriter.new(self.shape_manager, 1u16)
+          request.put_new_id(self.shape)?
+          request.put_u32(self.pointer)?
+          self.conn.send_message(request.finish()?)?
+        }
+      }
+      if self.keyboard == 0u32 && (caps & 2u32) != 0u32 {
+        self.keyboard = self.alloc_id()?
+        self.conn.wl_seat_get_keyboard(self.seat, self.keyboard)?
+      }
+    } else if id == self.keyboard && op == WL_KEYBOARD_KEYMAP {
+      // Shortcuts use physical keys. Release the compositor's keymap FD.
+      wl_close_fd(self.conn.take_fd()?)
+    } else if id == self.keyboard && op == WL_KEYBOARD_KEY {
+      let _ = r.read_u32()?
+      let _ = r.read_u32()?
+      let code = r.read_u32()?
+      if r.read_u32()? == 1u32 { self.enqueue("key", code, 0.0) }
+    } else if id == self.pointer && (op == WL_POINTER_ENTER || op == WL_POINTER_MOTION) {
+      let serial = r.read_u32()?
+      if op == WL_POINTER_ENTER {
+        let _ = r.read_u32()?
+        if self.shape != 0u32 {
+          var request = WlBufWriter.new(self.shape, 1u16)
+          request.put_u32(serial)?
+          request.put_u32(1u32)?
+          self.conn.send_message(request.finish()?)?
+        }
+      }
+      self.mouse_x = wl_fixed_to_f64(r.read_fixed()?)
+      self.mouse_y = wl_fixed_to_f64(r.read_fixed()?)
+      self.enqueue("motion", 0u32, 0.0)
+    } else if id == self.pointer && op == WL_POINTER_BUTTON {
+      let _ = r.read_u32()?
+      let _ = r.read_u32()?
+      let code = r.read_u32()?
+      let kind = if r.read_u32()? == 1u32 { "down" } else { "up" }
+      self.enqueue(kind, code, 0.0)
+    } else if id == self.pointer && op == WL_POINTER_AXIS {
+      let _ = r.read_u32()?
+      let code = r.read_u32()?
+      self.enqueue("axis", code, wl_fixed_to_f64(r.read_fixed()?))
+    }
+  }
+
+  /// Drain queued input, also collecting events delivered during frame waits.
+  pub fn poll_input(inout self) io fails IoError -> List[WindowInput] {
+    let roundtrip = self.sync()?
+    let _ = self.wait(roundtrip)?
+    let result = self.events
+    self.events = List.empty()
+    result
+  }
+
+  fn next(inout self) io fails IoError -> WlMessage {
+    let event = self.conn.recv_message()?
+    let id = event.header.object_id
+    let op = event.header.opcode
+    var r = WlBufReader.from_bytes(event.payload)
+    if self.interactive { self.input(id, op, inout r)? }
+    if id == WL_DISPLAY_ID && op == WL_DISPLAY_ERROR {
+      let object = r.read_u32()?
+      let code = r.read_u32()?
+      let message = r.read_string()?
+      fail problem("protocol error on {object} ({code}): {message}")
+    }
+    if id == WL_DISPLAY_ID && op == WL_DISPLAY_DELETE_ID {
+      let deleted = r.read_u32()?
+      if deleted < 2u32 || deleted >= self.conn.next_id { fail problem("invalid delete_id") }
+      self.free_ids.push(deleted)
+    }
+    if id == self.wm && op == XDG_WM_BASE_PING {
+      self.conn.xdg_wm_base_pong(self.wm, r.read_u32()?)?
+    }
+    if id == self.xdg && op == XDG_SURFACE_CONFIGURE {
+      self.conn.xdg_surface_ack_configure(self.xdg, r.read_u32()?)?
+    }
+    if id == self.toplevel && op == XDG_TOPLEVEL_CLOSE { fail problem("toplevel closed") }
+    if op == WL_BUFFER_RELEASE {
+      var i = 0usize
+      while i < self.pending.len() {
+        if id == self.pending[i] {
+          self.conn.wl_buffer_destroy(id)?
+          let last = self.pending.len() - 1usize
+          self.pending[i] = self.pending[last]
+          let _ = self.pending.pop()
+          break
+        }
+        i += 1usize
+      }
+    }
+    event
+  }
+
+  fn wait(inout self, id: U32) io fails IoError -> WlMessage {
+    var i = 0
+    while i < MAX_EVENTS {
+      let msg = self.next()?
+      if msg.header.object_id == id { return msg }
+      i += 1
+    }
+    fail problem("expected event did not arrive")
+  }
+
+  fn initialize(inout self, title: String, width: I32, height: I32) io fails IoError -> Unit {
+    let registry = self.alloc_id()?
+    self.conn.wl_display_get_registry(registry)?
+    let done = self.sync()?
+    var compositor = 0u32
+    var wm_global = 0u32
+    var shm_global = 0u32
+    var dma_global = 0u32
+    var seat_global = 0u32
+    var shape_global = 0u32
+    var i = 0
+    while i < MAX_EVENTS {
+      i += 1
+      let ev = self.next()?
+      if ev.header.object_id == done {
+        i = 0
+        break
+      }
+      if ev.header.object_id != registry || ev.header.opcode != WL_REGISTRY_GLOBAL { continue }
+      var r = WlBufReader.from_bytes(ev.payload)
+      let name = r.read_u32()?
+      let iface = r.read_string()?
+      let version = r.read_u32()?
+      if iface == "wl_compositor" && version >= 4u32 { compositor = name }
+      if iface == "xdg_wm_base" && version >= 1u32 { wm_global = name }
+      if iface == "wl_shm" && version >= 1u32 { shm_global = name }
+      if iface == "wl_seat" && self.interactive && seat_global == 0u32 { seat_global = name }
+      if iface == "wp_cursor_shape_manager_v1" && self.interactive { shape_global = name }
+      if iface == DMABUF_IFACE && version >= 3u32 { dma_global = name }
+    }
+    if i == MAX_EVENTS { fail problem("registry event limit exceeded") }
+    if compositor == 0u32 || wm_global == 0u32 || shm_global == 0u32 {
+      fail problem("requires wl_compositor v4, xdg_wm_base and wl_shm")
+    }
+    let comp = self.alloc_id()?
+    self.wm = self.alloc_id()?
+    self.shm = self.alloc_id()?
+    self.conn.wl_registry_bind(registry, compositor, "wl_compositor", 4u32, comp)?
+    self.conn.wl_registry_bind(registry, wm_global, "xdg_wm_base", 1u32, self.wm)?
+    self.conn.wl_registry_bind(registry, shm_global, "wl_shm", 1u32, self.shm)?
+    if seat_global != 0u32 {
+      if shape_global != 0u32 {
+        self.shape_manager = self.alloc_id()?
+        self.conn.wl_registry_bind(registry, shape_global, "wp_cursor_shape_manager_v1", 1u32, self.shape_manager)?
+      }
+      self.seat = self.alloc_id()?
+      self.conn.wl_registry_bind(registry, seat_global, "wl_seat", 1u32, self.seat)?
+    }
+    if dma_global != 0u32 {
+      self.dmabuf = self.alloc_id()?
+      // v3 advertises a global format/modifier set, without a feedback FD.
+      self.conn.wl_registry_bind(registry, dma_global, DMABUF_IFACE, 3u32, self.dmabuf)?
+      let mods_done = self.sync()?
+      i = 0
+      while i < MAX_EVENTS {
+        i += 1
+        let ev = self.next()?
+        if ev.header.object_id == mods_done {
+          i = 0
+          break
+        }
+        if ev.header.object_id != self.dmabuf || ev.header.opcode != 1u16 { continue }
+        var r = WlBufReader.from_bytes(ev.payload)
+        let format = r.read_u32()?
+        let hi = r.read_u32()?
+        let lo = r.read_u32()?
+        if format == DRM_XRGB8888 { self.modifiers.push((to_u64(hi) << 32u64) | to_u64(lo)) }
+      }
+      if i == MAX_EVENTS { fail problem("DMA-BUF modifier event limit exceeded") }
+    }
+    self.surface = self.alloc_id()?
+    self.xdg = self.alloc_id()?
+    self.toplevel = self.alloc_id()?
+    self.conn.wl_compositor_create_surface(comp, self.surface)?
+    self.conn.xdg_wm_base_get_xdg_surface(self.wm, self.xdg, self.surface)?
+    self.conn.xdg_surface_get_toplevel(self.xdg, self.toplevel)?
+    self.conn.xdg_toplevel_set_title(self.toplevel, title)?
+    if self.interactive {
+      self.conn.xdg_toplevel_set_min_size(self.toplevel, width, height)?
+      self.conn.xdg_toplevel_set_max_size(self.toplevel, width, height)?
+    }
+    self.conn.wl_surface_commit(self.surface)?
+    let configured = self.wait(self.xdg)?
+    if configured.header.opcode != XDG_SURFACE_CONFIGURE { fail problem("expected initial xdg_surface.configure") }
+  }
+
+  /// A hidden interactive surface can stop receiving frame callbacks.
+  /// Keep servicing input until a buffer is available again.
+  pub fn ready(ref self) -> Bool { self.pending.len() < 3usize }
+
+  fn room(inout self) io fails IoError -> Unit {
+    var i = 0
+    while self.pending.len() >= 3usize && i < MAX_EVENTS {
+      let _ = self.next()?
+      i += 1
+    }
+    if self.pending.len() >= 3usize { fail problem("compositor did not release a buffer") }
+  }
+
+  fn commit(inout self, buffer: U32, width: I32, height: I32) io fails IoError -> Unit {
+    self.conn.wl_surface_attach(self.surface, buffer, 0i32, 0i32)?
+    self.conn.wl_surface_damage_buffer(self.surface, 0i32, 0i32, width, height)?
+    if self.interactive {
+      self.conn.wl_surface_commit(self.surface)?
+      self.pending.push(buffer)
+      return
+    }
+    let callback = self.alloc_id()?
+    self.conn.wl_surface_frame(self.surface, callback)?
+    self.conn.wl_surface_commit(self.surface)?
+    self.pending.push(buffer)
+    let event = self.wait(callback)?
+    if event.header.opcode != WL_CALLBACK_DONE { fail problem("expected wl_callback.done") }
+  }
+
+  fn import_dma(inout self, ref frame: DmaBufFrame) io fails IoError -> Option[U32] {
+    let params = self.alloc_id()?
+    var w = WlBufWriter.new(self.dmabuf, 1u16) // create_params
+    w.put_new_id(params)?
+    self.conn.send_message(w.finish()?)?
+    var i = 0usize
+    while i < frame.plane_count() {
+      let p = match frame.plane(i) {
+        .some(p) { p }
+        .none { fail problem("missing DMA-BUF plane") }
+      }
+      var add = WlBufWriter.new(params, 1u16)
+      add.put_fd(p.fd)?
+      add.put_u32(to_u32(i))?
+      add.put_u32(p.offset)?
+      add.put_u32(p.stride)?
+      add.put_u32(to_u32(frame.modifier >> 32u64))?
+      add.put_u32(to_u32(frame.modifier))?
+      self.conn.send_message(add.finish()?)?
+      i += 1usize
+    }
+    var create = WlBufWriter.new(params, 2u16) // async create can fail without disconnecting
+    create.put_i32(frame.width)?
+    create.put_i32(frame.height)?
+    create.put_u32(frame.format)?
+    create.put_u32(0u32)?
+    self.conn.send_message(create.finish()?)?
+    let reply = self.wait(params)?
+    var destroy = WlBufWriter.new(params, 0u16)
+    self.conn.send_message(destroy.finish()?)?
+    if reply.header.opcode == 1u16 { return Option.none }
+    if reply.header.opcode != 0u16 { fail problem("unexpected DMA-BUF import event") }
+    var r = WlBufReader.from_bytes(reply.payload)
+    let buffer = r.read_u32()?
+    if buffer < WL_SERVER_ID_MIN { fail problem("invalid server-created wl_buffer ID") }
+    Option.some(buffer)
+  }
+
+  pub fn present_cpu(inout self, inout cpu: GpuRenderer, ref scene: Scene, clear: Color) io fails IoError -> Unit {
+    self.room()?
+    let w = cpu.width
+    let h = cpu.height
+    if w <= 0i32 || h <= 0i32 || w > 8192i32 || h > 8192i32 {
+      fail problem("invalid CPU buffer dimensions")
+    }
+    if int_from_ptr(cpu.rgba_ptr) == 0usize || cpu.rgba_cap < to_usize(w) * to_usize(h) * 4usize {
+      fail problem("CPU buffer is unavailable")
+    }
+    if clear.a != 255u8 { fail problem("Wayland presenter requires an opaque background") }
+    cpu.render_scene(scene, clear)
+    let image = cpu.to_image()
+    let shm = WlShmBuffer.create(to_u32(w), to_u32(h), WL_SHM_FORMAT_XRGB8888)?
+    shm.blit_rgba(image.pixels, to_u32(w), to_u32(h))?
+    let pool = self.alloc_id()?
+    let buffer = self.alloc_id()?
+    self.conn.wl_shm_create_pool(self.shm, pool, shm.as_raw_fd(), w * h * 4i32)?
+    self.conn.wl_shm_pool_create_buffer(pool, buffer, 0i32, w, h, w * 4i32, WL_SHM_FORMAT_XRGB8888)?
+    self.conn.wl_shm_pool_destroy(pool)?
+    self.commit(buffer, w, h)?
+  }
+
+  /// Submit one frame and wait for the Wayland frame callback. If the server
+  /// rejects DMA-BUF import or the scene needs the CPU renderer, use wl_shm.
+  /// After a transport/dispatch error, drop this presenter and reconnect.
+  pub fn present(inout self, ref gpu: DmaBufRenderer, inout cpu: GpuRenderer, ref scene: Scene, clear: Color) io fails IoError -> WaylandFrame {
+    self.room()?
+    var fallback = "compositor does not advertise an XRGB8888 DMA-BUF modifier"
+    // Portable baseline: try LINEAR, then native tiling, then implicit.
+    var priority = 0
+    var attempts = 0
+    while priority < 3 {
+      let modifiers = self.modifiers
+      for modifier in modifiers {
+        var rank = 1
+        if modifier == DRM_MOD_LINEAR { rank = 0 }
+        if modifier == DRM_MOD_IMPLICIT { rank = 2 }
+        if rank != priority || attempts >= 16 { continue }
+        attempts += 1
+        match gpu.render(cpu.width, cpu.height, modifier, scene, clear) {
+          .ok(frame) {
+            match self.import_dma(frame)? {
+              .some(buffer) {
+                self.commit(buffer, frame.width, frame.height)?
+                return WaylandFrame(dmabuf: true, renderer: frame.renderer, modifier: frame.modifier, fallback: "")
+              }
+              .none { fallback = "compositor rejected DMA-BUF import" }
+            }
+          }
+          .err(e) {
+            fallback = e.message
+            if e.code == 95 {
+              priority = 3
+              break
+            }
+          }
+        }
+      }
+      priority += 1
+    }
+    self.present_cpu(inout cpu, scene, clear)?
+    WaylandFrame(dmabuf: false, renderer: cpu.caps.api_name, modifier: 0u64, fallback: fallback)
+  }
+}

@@ -1,0 +1,758 @@
+module sweatc.elf
+
+use std.rt (load_u32, load_u64, store_u32, store_u64, ptr_from_int, int_from_ptr, to_int, to_u8, to_u32, to_u64, to_usize)
+use sweatc.sys (write_file_bytes)
+use sweatc.mem (Str, Arena, ByteBuf, memcpy_raw, arena_alloc, bbuf_new, bbuf_push, bbuf_append, bbuf_str, bbuf_lit, bbuf_u16_le, bbuf_u32_le, bbuf_u64_le)
+use sweatc.dwarf (DwarfSections, dwarf_empty_sections)
+use sweatc.a64 (
+  A64Asm, A64_LBL_STRIDE, A64_FIX_STRIDE,
+  A64_FIX_ADRP_BSS, A64_FIX_ADD_BSS_LO12,
+  A64_FIX_ADRP_RO, A64_FIX_ADD_RO_LO12,
+  A64_FIX_ADRP_LBL, A64_FIX_ADD_LBL_LO12,
+  A64_FIX_EXT_CALL26
+)
+
+/* Static PIE ELF64 constants (base vaddr = 0x0 -> full Linux kernel ASLR!) */
+const ET_REL: U32 = 1u32
+const ET_DYN: U32 = 3u32
+pub const EM_X86_64: U32 = 62u32
+pub const EM_AARCH64: U32 = 183u32
+const EV_CURRENT: U32 = 1u32
+const PT_LOAD: U32 = 1u32
+const PT_GNU_STACK: U32 = 0x6474e551u32
+const PF_X: U32 = 1u32
+const PF_W: U32 = 2u32
+const PF_R: U32 = 4u32
+
+const SHT_NULL: U32 = 0u32
+const SHT_PROGBITS: U32 = 1u32
+const SHT_SYMTAB: U32 = 2u32
+const SHT_STRTAB: U32 = 3u32
+const SHT_RELA: U32 = 4u32
+const SHT_NOBITS: U32 = 8u32
+
+const SHF_WRITE: U64 = 1u64
+const SHF_ALLOC: U64 = 2u64
+const SHF_EXECINSTR: U64 = 4u64
+const SHF_INFO_LINK: U64 = 0x40u64
+
+const STB_LOCAL: U32 = 0u32
+const STB_GLOBAL: U32 = 1u32
+const STT_NOTYPE: U32 = 0u32
+const STT_FUNC: U32 = 2u32
+const STT_SECTION: U32 = 3u32
+
+const R_AARCH64_ADR_PREL_PG_HI21: U64 = 275u64
+const R_AARCH64_ADD_ABS_LO12_NC: U64 = 277u64
+const R_AARCH64_CALL26: U64 = 283u64
+
+/* Flat 40-byte ElfSym entry:
+   name_ptr (u64@0), name_len (u64@8), text_off (u64@16), size (u64@24), is_global (u32@32) */
+const SYM_STRIDE: USize = 40usize
+
+pub struct ElfSymList {
+  pub ptr: RawPtr
+  pub len: USize
+  pub cap: USize
+}
+
+pub fn elf_symlist_new(inout a: Arena, cap: USize) unsafe -> ElfSymList {
+  let c = if cap < 16usize {
+    16usize
+  } else {
+    cap
+  }
+  let p = arena_alloc(inout a, c * SYM_STRIDE)
+  ElfSymList(ptr: p, len: 0usize, cap: c)
+}
+
+pub fn elf_symlist_push(inout a: Arena, inout sl: ElfSymList, name: Str, text_off: USize, size: USize, is_global: Bool) unsafe -> Unit {
+  if sl.len >= sl.cap {
+    let ncap = sl.cap * 2usize
+    let np = arena_alloc(inout a, ncap * SYM_STRIDE)
+    memcpy_raw(np, sl.ptr, sl.len * SYM_STRIDE)
+    sl.ptr = np
+    sl.cap = ncap
+  }
+  let off = sl.len * SYM_STRIDE
+  store_u64(sl.ptr, off + 0usize, to_u64(int_from_ptr(name.ptr)))
+  store_u64(sl.ptr, off + 8usize, to_u64(name.len))
+  store_u64(sl.ptr, off + 16usize, to_u64(text_off))
+  store_u64(sl.ptr, off + 24usize, to_u64(size))
+  let gl: U32 = if is_global {
+    1u32
+  } else {
+    0u32
+  }
+  store_u32(sl.ptr, off + 32usize, gl)
+  sl.len += 1usize
+}
+
+fn elf_page_up(v: U64) -> U64 {
+  (v + 0xfffu64) & 0xfffffffffffff000u64
+}
+
+pub fn elf_pie_text_vaddr(bss_size: USize) -> U64 {
+  let phnum: USize = if bss_size > 0usize {
+    4usize
+  } else {
+    2usize
+  }
+  to_u64(64usize + 56usize * phnum)
+}
+
+pub fn elf_rodata_vaddr_delta(text_len: USize, bss_size: USize) -> USize {
+  if bss_size > 0usize {
+    text_len + 0x1000usize
+  } else {
+    text_len
+  }
+}
+
+pub fn elf_bss_vaddr_delta(text_len: USize, rodata_len: USize, bss_size: USize) -> USize {
+  if bss_size == 0usize {
+    return 0usize
+  }
+  /* Phdrs: PT_LOAD RX (.text) + PT_LOAD R (.rodata) + PT_LOAD RW (.bss) + PT_GNU_STACK NX = 4 phdrs */
+  let text_off: USize = 64usize + 56usize * 4usize
+  let rodata_vaddr = to_u64(text_off + text_len + 0x1000usize)
+  let bss_vaddr = to_usize(elf_page_up(rodata_vaddr + to_u64(rodata_len)))
+  bss_vaddr - text_off
+}
+
+fn put_pad(inout a: Arena, inout b: ByteBuf, align: USize) unsafe -> Unit {
+  while b.len % align != 0usize {
+    bbuf_push(inout a, inout b, 0u8)
+  }
+}
+
+fn put_shdr(
+  inout a: Arena,
+  inout b: ByteBuf,
+  sh_name: U32,
+  sh_type: U32,
+  sh_flags: U64,
+  sh_addr: U64,
+  sh_offset: U64,
+  sh_size: U64,
+  sh_link: U32,
+  sh_info: U32,
+  sh_addralign: U64,
+  sh_entsize: U64
+) unsafe -> Unit {
+  bbuf_u32_le(inout a, inout b, sh_name)
+  bbuf_u32_le(inout a, inout b, sh_type)
+  bbuf_u64_le(inout a, inout b, sh_flags)
+  bbuf_u64_le(inout a, inout b, sh_addr)
+  bbuf_u64_le(inout a, inout b, sh_offset)
+  bbuf_u64_le(inout a, inout b, sh_size)
+  bbuf_u32_le(inout a, inout b, sh_link)
+  bbuf_u32_le(inout a, inout b, sh_info)
+  bbuf_u64_le(inout a, inout b, sh_addralign)
+  bbuf_u64_le(inout a, inout b, sh_entsize)
+}
+
+fn put_sym(
+  inout a: Arena,
+  inout b: ByteBuf,
+  st_name: U32,
+  st_info: U8,
+  st_other: U8,
+  st_shndx: U32,
+  st_value: U64,
+  st_size: U64
+) unsafe -> Unit {
+  bbuf_u32_le(inout a, inout b, st_name)
+  bbuf_push(inout a, inout b, st_info)
+  bbuf_push(inout a, inout b, st_other)
+  bbuf_u16_le(inout a, inout b, st_shndx)
+  bbuf_u64_le(inout a, inout b, st_value)
+  bbuf_u64_le(inout a, inout b, st_size)
+}
+
+fn put_phdr(
+  inout a: Arena,
+  inout b: ByteBuf,
+  p_type: U32,
+  p_flags: U32,
+  p_offset: U64,
+  p_vaddr: U64,
+  p_paddr: U64,
+  p_filesz: U64,
+  p_memsz: U64,
+  p_align: U64
+) unsafe -> Unit {
+  bbuf_u32_le(inout a, inout b, p_type)
+  bbuf_u32_le(inout a, inout b, p_flags)
+  bbuf_u64_le(inout a, inout b, p_offset)
+  bbuf_u64_le(inout a, inout b, p_vaddr)
+  bbuf_u64_le(inout a, inout b, p_paddr)
+  bbuf_u64_le(inout a, inout b, p_filesz)
+  bbuf_u64_le(inout a, inout b, p_memsz)
+  bbuf_u64_le(inout a, inout b, p_align)
+}
+
+pub fn elf_write_pie_ex(
+  inout a: Arena,
+  out_cstr: RawPtr,
+  e_machine: U32,
+  ref text: ByteBuf,
+  ref rodata: ByteBuf,
+  bss_size: USize,
+  entry_text_off: USize,
+  ref syms: ElfSymList,
+  ref dw: DwarfSections
+) unsafe io -> Bool {
+  let ehdr_size: USize = 64usize
+  let phdr_size: USize = 56usize
+  /* Minimal (bss_size == 0, e.g. 840 B hello): 2 phdrs (PT_LOAD RX + PT_GNU_STACK NX).
+     Non-minimal (bss_size > 0): separate strictly read-only PF_R .rodata segment (never W, never X!)
+     at vaddr = rodata_off + 0x1000 (0 bytes file padding, strictly page-disjoint from RX .text!). */
+  let sep_ro = bss_size > 0usize && rodata.len > 0usize
+  var phnum: U32 = 2u32
+  if bss_size > 0usize {
+    if sep_ro {
+      phnum = 4u32
+    } else {
+      phnum = 3u32
+    }
+  }
+  let text_off: USize = if bss_size > 0usize {
+    ehdr_size + phdr_size * 4usize
+  } else {
+    ehdr_size + phdr_size * 2usize
+  }
+  let text_vaddr = to_u64(text_off)
+  let text_end = text_off + text.len
+  let rodata_off = text_end
+  let rodata_vaddr = if bss_size > 0usize {
+    to_u64(rodata_off + 0x1000usize)
+  } else {
+    to_u64(rodata_off)
+  }
+  let load_filesz = rodata_off + rodata.len
+  let bss_vaddr = if bss_size > 0usize {
+    elf_page_up(rodata_vaddr + to_u64(rodata.len))
+  } else {
+    0u64
+  }
+
+  /* .shstrtab */
+  var shstrtab = bbuf_new(inout a, 256usize)
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_text = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".text")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_rodata = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".rodata")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  var sh_bss: U32 = 0u32
+  if bss_size > 0usize {
+    sh_bss = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".bss")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+  }
+  let sh_shstrtab = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".shstrtab")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_symtab = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".symtab")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_strtab = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".strtab")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  var sh_dabbrev: U32 = 0u32
+  var sh_dinfo: U32 = 0u32
+  var sh_dline: U32 = 0u32
+  var sh_dstr: U32 = 0u32
+  var sh_dframe: U32 = 0u32
+  var sh_dgdb: U32 = 0u32
+  if dw.has_dwarf {
+    sh_dabbrev = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_abbrev")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    sh_dinfo = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_info")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    sh_dline = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_line")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    sh_dstr = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_str")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    sh_dframe = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_frame")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    sh_dgdb = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_gdb_scripts")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+  }
+
+  /* .symtab and .strtab (locals first, then globals per ELF spec) */
+  var symtab = bbuf_new(inout a, (syms.len + 2usize) * 24usize)
+  var strtab = bbuf_new(inout a, 1024usize)
+  bbuf_push(inout a, inout strtab, 0u8)
+  put_sym(inout a, inout symtab, 0u32, 0u8, 0u8, 0u32, 0u64, 0u64)
+  var first_global: U32 = 1u32
+
+  var i: USize = 0usize
+  while i < syms.len {
+    let off = i * SYM_STRIDE
+    if load_u32(syms.ptr, off + 32usize) == 0u32 {
+      let nptr = ptr_from_int(to_usize(load_u64(syms.ptr, off + 0usize)))
+      let nlen = to_usize(load_u64(syms.ptr, off + 8usize))
+      let toff = load_u64(syms.ptr, off + 16usize)
+      let sz = load_u64(syms.ptr, off + 24usize)
+      let noff = to_u32(strtab.len)
+      bbuf_append(inout a, inout strtab, nptr, nlen)
+      bbuf_push(inout a, inout strtab, 0u8)
+      put_sym(inout a, inout symtab, noff, to_u8((STB_LOCAL << 4u32) | STT_FUNC), 0u8, 1u32, text_vaddr + toff, sz)
+      first_global += 1u32
+    }
+    i += 1usize
+  }
+  i = 0usize
+  while i < syms.len {
+    let off = i * SYM_STRIDE
+    if load_u32(syms.ptr, off + 32usize) != 0u32 {
+      let nptr = ptr_from_int(to_usize(load_u64(syms.ptr, off + 0usize)))
+      let nlen = to_usize(load_u64(syms.ptr, off + 8usize))
+      let toff = load_u64(syms.ptr, off + 16usize)
+      let sz = load_u64(syms.ptr, off + 24usize)
+      let noff = to_u32(strtab.len)
+      bbuf_append(inout a, inout strtab, nptr, nlen)
+      bbuf_push(inout a, inout strtab, 0u8)
+      put_sym(inout a, inout symtab, noff, to_u8((STB_GLOBAL << 4u32) | STT_FUNC), 0u8, 1u32, text_vaddr + toff, sz)
+    }
+    i += 1usize
+  }
+
+  let dw_extra = if dw.has_dwarf {
+    dw.debug_abbrev.len + dw.debug_info.len + dw.debug_line.len + dw.debug_str.len + dw.debug_frame.len + dw.debug_gdb_scripts.len + 768usize
+  } else {
+    0usize
+  }
+
+  /* Assemble ELF binary */
+  var out = bbuf_new(inout a, load_filesz + shstrtab.len + symtab.len + strtab.len + dw_extra + 1024usize)
+  var z: USize = 0usize
+  while z < text_off {
+    bbuf_push(inout a, inout out, 0u8)
+    z += 1usize
+  }
+  bbuf_append(inout a, inout out, text.ptr, text.len)
+  bbuf_append(inout a, inout out, rodata.ptr, rodata.len)
+
+  let shstrtab_off = out.len
+  bbuf_append(inout a, inout out, shstrtab.ptr, shstrtab.len)
+
+  put_pad(inout a, inout out, 8usize)
+  let symtab_off = out.len
+  bbuf_append(inout a, inout out, symtab.ptr, symtab.len)
+
+  let strtab_off = out.len
+  bbuf_append(inout a, inout out, strtab.ptr, strtab.len)
+
+  var dabbrev_off: USize = 0usize
+  var dinfo_off: USize = 0usize
+  var dline_off: USize = 0usize
+  var dstr_off: USize = 0usize
+  var dframe_off: USize = 0usize
+  var dgdb_off: USize = 0usize
+  if dw.has_dwarf {
+    dabbrev_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_abbrev.ptr, dw.debug_abbrev.len)
+    dinfo_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_info.ptr, dw.debug_info.len)
+    dline_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_line.ptr, dw.debug_line.len)
+    dstr_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_str.ptr, dw.debug_str.len)
+    put_pad(inout a, inout out, 8usize)
+    dframe_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_frame.ptr, dw.debug_frame.len)
+    dgdb_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_gdb_scripts.ptr, dw.debug_gdb_scripts.len)
+  }
+
+  put_pad(inout a, inout out, 8usize)
+  let shoff = out.len
+
+  let shstrndx: U32 = if bss_size > 0usize {
+    4u32
+  } else {
+    3u32
+  }
+  let strtab_idx: U32 = if bss_size > 0usize {
+    6u32
+  } else {
+    5u32
+  }
+  let base_shnum: U32 = if bss_size > 0usize {
+    7u32
+  } else {
+    6u32
+  }
+  let shnum: U32 = if dw.has_dwarf {
+    base_shnum + 6u32
+  } else {
+    base_shnum
+  }
+
+  /* Section headers */
+  put_shdr(inout a, inout out, 0u32, SHT_NULL, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)
+  put_shdr(inout a, inout out, sh_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_vaddr, to_u64(text_off), to_u64(text.len), 0u32, 0u32, 16u64, 0u64)
+  put_shdr(inout a, inout out, sh_rodata, SHT_PROGBITS, SHF_ALLOC, rodata_vaddr, to_u64(rodata_off), to_u64(rodata.len), 0u32, 0u32, 1u64, 0u64)
+  if bss_size > 0usize {
+    put_shdr(inout a, inout out, sh_bss, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, bss_vaddr, to_u64(load_filesz), to_u64(bss_size), 0u32, 0u32, 8u64, 0u64)
+  }
+  put_shdr(inout a, inout out, sh_shstrtab, SHT_STRTAB, 0u64, 0u64, to_u64(shstrtab_off), to_u64(shstrtab.len), 0u32, 0u32, 1u64, 0u64)
+  put_shdr(inout a, inout out, sh_symtab, SHT_SYMTAB, 0u64, 0u64, to_u64(symtab_off), to_u64(symtab.len), strtab_idx, first_global, 8u64, 24u64)
+  put_shdr(inout a, inout out, sh_strtab, SHT_STRTAB, 0u64, 0u64, to_u64(strtab_off), to_u64(strtab.len), 0u32, 0u32, 1u64, 0u64)
+  if dw.has_dwarf {
+    put_shdr(inout a, inout out, sh_dabbrev, SHT_PROGBITS, 0u64, 0u64, to_u64(dabbrev_off), to_u64(dw.debug_abbrev.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout out, sh_dinfo, SHT_PROGBITS, 0u64, 0u64, to_u64(dinfo_off), to_u64(dw.debug_info.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout out, sh_dline, SHT_PROGBITS, 0u64, 0u64, to_u64(dline_off), to_u64(dw.debug_line.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout out, sh_dstr, SHT_PROGBITS, 0u64, 0u64, to_u64(dstr_off), to_u64(dw.debug_str.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout out, sh_dframe, SHT_PROGBITS, 0u64, 0u64, to_u64(dframe_off), to_u64(dw.debug_frame.len), 0u32, 0u32, 8u64, 0u64)
+    put_shdr(inout a, inout out, sh_dgdb, SHT_PROGBITS, 0u64, 0u64, to_u64(dgdb_off), to_u64(dw.debug_gdb_scripts.len), 0u32, 0u32, 1u64, 0u64)
+  }
+
+  /* Build ELF64 Ehdr + Phdrs */
+  var eh = bbuf_new(inout a, text_off)
+  /* e_ident[16] */
+  bbuf_push(inout a, inout eh, 0x7fu8)
+  bbuf_push(inout a, inout eh, 69u8)
+  bbuf_push(inout a, inout eh, 76u8)
+  bbuf_push(inout a, inout eh, 70u8)
+  bbuf_push(inout a, inout eh, 2u8)
+  bbuf_push(inout a, inout eh, 1u8)
+  bbuf_push(inout a, inout eh, 1u8)
+  bbuf_push(inout a, inout eh, 0u8)
+  var p0: USize = 0usize
+  while p0 < 8usize {
+    bbuf_push(inout a, inout eh, 0u8)
+    p0 += 1usize
+  }
+  bbuf_u16_le(inout a, inout eh, ET_DYN)
+  bbuf_u16_le(inout a, inout eh, e_machine)
+  bbuf_u32_le(inout a, inout eh, EV_CURRENT)
+  bbuf_u64_le(inout a, inout eh, text_vaddr + to_u64(entry_text_off))
+  bbuf_u64_le(inout a, inout eh, to_u64(ehdr_size))
+  bbuf_u64_le(inout a, inout eh, to_u64(shoff))
+  bbuf_u32_le(inout a, inout eh, 0u32)
+  bbuf_u16_le(inout a, inout eh, to_u32(ehdr_size))
+  bbuf_u16_le(inout a, inout eh, to_u32(phdr_size))
+  bbuf_u16_le(inout a, inout eh, phnum)
+  bbuf_u16_le(inout a, inout eh, 64u32)
+  bbuf_u16_le(inout a, inout eh, shnum)
+  bbuf_u16_le(inout a, inout eh, shstrndx)
+
+  if bss_size > 0usize {
+    /* Phdr 0: PT_LOAD RX (Ehdr + Phdrs + .text ONLY — never .rodata!) */
+    put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, 0u64, 0u64, 0u64, to_u64(text_end), to_u64(text_end), 0x1000u64)
+    /* Phdr 1: PT_LOAD R (strictly read-only .rodata — never W, never X!) */
+    if sep_ro {
+      put_phdr(inout a, inout eh, PT_LOAD, PF_R, to_u64(rodata_off), rodata_vaddr, rodata_vaddr, to_u64(rodata.len), to_u64(rodata.len), 0x1000u64)
+    }
+    /* Phdr 2: PT_LOAD RW (.bss) */
+    put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_W, 0u64, bss_vaddr, bss_vaddr, 0u64, to_u64(bss_size), 0x1000u64)
+  } else {
+    /* Minimal zero-BSS PIE: Phdr 0 PT_LOAD RX (.text + .rodata) at base vaddr 0x0 */
+    put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, 0u64, 0u64, 0u64, to_u64(load_filesz), to_u64(load_filesz), 0x1000u64)
+  }
+
+  /* Final Phdr: PT_GNU_STACK (PF_R | PF_W -> explicit non-executable stack) */
+  put_phdr(inout a, inout eh, PT_GNU_STACK, PF_R | PF_W, 0u64, 0u64, 0u64, 0u64, 0u64, 16u64)
+
+  memcpy_raw(out.ptr, eh.ptr, eh.len)
+  write_file_bytes(out_cstr, out.ptr, out.len, true)
+}
+
+pub fn elf_write_pie(
+  inout a: Arena,
+  out_cstr: RawPtr,
+  ref text: ByteBuf,
+  ref rodata: ByteBuf,
+  bss_size: USize,
+  entry_text_off: USize,
+  ref syms: ElfSymList
+) unsafe io -> Bool {
+  let dw = dwarf_empty_sections(inout a)
+  elf_write_pie_ex(inout a, out_cstr, EM_X86_64, text, rodata, bss_size, entry_text_off, syms, dw)
+}
+
+fn put_rela_a64(inout a: Arena, inout b: ByteBuf, r_offset: U64, sym_idx: U64, r_type: U64, r_addend: Int) unsafe -> Unit {
+  bbuf_u64_le(inout a, inout b, r_offset)
+  bbuf_u64_le(inout a, inout b, (sym_idx << 32u64) | r_type)
+  bbuf_u64_le(inout a, inout b, to_u64(r_addend))
+}
+
+/* Emit a standard ELF64 ET_REL (.o) object file for AArch64 (EM_AARCH64 = 183) with AArch64 relocations */
+pub fn elf_write_obj_a64(
+  inout a: Arena,
+  out_cstr: RawPtr,
+  ref x: A64Asm,
+  bss_size: USize,
+  ref syms: ElfSymList,
+  ext_ptr: RawPtr,
+  ext_len: USize,
+  ref dw: DwarfSections
+) unsafe io -> Bool {
+  var shstrtab = bbuf_new(inout a, 256usize)
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_text = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".text")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_rodata = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".rodata")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_bss = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".bss")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_rela = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".rela.text")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_gnustack = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".note.GNU-stack")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_symtab = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".symtab")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_strtab = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".strtab")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  let sh_shstrtab = to_u32(shstrtab.len)
+  bbuf_lit(inout a, inout shstrtab, ".shstrtab")
+  bbuf_push(inout a, inout shstrtab, 0u8)
+  var sh_dabbrev: U32 = 0u32
+  var sh_dinfo: U32 = 0u32
+  var sh_dline: U32 = 0u32
+  var sh_dstr: U32 = 0u32
+  var sh_dframe: U32 = 0u32
+  var sh_dgdb: U32 = 0u32
+  if dw.has_dwarf {
+    sh_dabbrev = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_abbrev")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    sh_dinfo = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_info")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    sh_dline = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_line")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    sh_dstr = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_str")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    sh_dframe = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_frame")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    sh_dgdb = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".debug_gdb_scripts")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+  }
+
+  /* .symtab: 0=NULL, 1=.text, 2=.rodata, 3=.bss, 4..=locals, globals, externs */
+  var symtab = bbuf_new(inout a, (syms.len + ext_len + 6usize) * 24usize)
+  var strtab = bbuf_new(inout a, 1024usize)
+  bbuf_push(inout a, inout strtab, 0u8)
+  put_sym(inout a, inout symtab, 0u32, 0u8, 0u8, 0u32, 0u64, 0u64)
+  put_sym(inout a, inout symtab, 0u32, to_u8((STB_LOCAL << 4u32) | STT_SECTION), 0u8, 1u32, 0u64, 0u64)
+  put_sym(inout a, inout symtab, 0u32, to_u8((STB_LOCAL << 4u32) | STT_SECTION), 0u8, 2u32, 0u64, 0u64)
+  put_sym(inout a, inout symtab, 0u32, to_u8((STB_LOCAL << 4u32) | STT_SECTION), 0u8, 3u32, 0u64, 0u64)
+  var cur_sym: U32 = 4u32
+
+  var i: USize = 0usize
+  while i < syms.len {
+    let off = i * SYM_STRIDE
+    if load_u32(syms.ptr, off + 32usize) == 0u32 {
+      let nptr = ptr_from_int(to_usize(load_u64(syms.ptr, off + 0usize)))
+      let nlen = to_usize(load_u64(syms.ptr, off + 8usize))
+      let toff = load_u64(syms.ptr, off + 16usize)
+      let sz = load_u64(syms.ptr, off + 24usize)
+      let noff = to_u32(strtab.len)
+      bbuf_append(inout a, inout strtab, nptr, nlen)
+      bbuf_push(inout a, inout strtab, 0u8)
+      put_sym(inout a, inout symtab, noff, to_u8((STB_LOCAL << 4u32) | STT_FUNC), 0u8, 1u32, toff, sz)
+      cur_sym += 1u32
+    }
+    i += 1usize
+  }
+  let first_global = cur_sym
+
+  i = 0usize
+  while i < syms.len {
+    let off = i * SYM_STRIDE
+    if load_u32(syms.ptr, off + 32usize) != 0u32 {
+      let nptr = ptr_from_int(to_usize(load_u64(syms.ptr, off + 0usize)))
+      let nlen = to_usize(load_u64(syms.ptr, off + 8usize))
+      let toff = load_u64(syms.ptr, off + 16usize)
+      let sz = load_u64(syms.ptr, off + 24usize)
+      let noff = to_u32(strtab.len)
+      bbuf_append(inout a, inout strtab, nptr, nlen)
+      bbuf_push(inout a, inout strtab, 0u8)
+      put_sym(inout a, inout symtab, noff, to_u8((STB_GLOBAL << 4u32) | STT_FUNC), 0u8, 1u32, toff, sz)
+      cur_sym += 1u32
+    }
+    i += 1usize
+  }
+
+  let ext_base_sym = cur_sym
+  i = 0usize
+  while i < ext_len {
+    let off = i * 16usize
+    let nptr = ptr_from_int(to_usize(load_u64(ext_ptr, off + 0usize)))
+    let nlen = to_usize(load_u64(ext_ptr, off + 8usize))
+    let noff = to_u32(strtab.len)
+    bbuf_append(inout a, inout strtab, nptr, nlen)
+    bbuf_push(inout a, inout strtab, 0u8)
+    put_sym(inout a, inout symtab, noff, to_u8((STB_GLOBAL << 4u32) | STT_NOTYPE), 0u8, 0u32, 0u64, 0u64)
+    cur_sym += 1u32
+    i += 1usize
+  }
+
+  /* .rela.text */
+  var rela = bbuf_new(inout a, (x.fixup_len + 4usize) * 24usize)
+  i = 0usize
+  while i < x.fixup_len {
+    let foff = i * A64_FIX_STRIDE
+    let kind = load_u32(x.fixups_ptr, foff + 0usize)
+    let coff = load_u64(x.fixups_ptr, foff + 8usize)
+    let target = load_u64(x.fixups_ptr, foff + 16usize)
+    if kind == A64_FIX_ADRP_RO {
+      put_rela_a64(inout a, inout rela, coff, 2u64, R_AARCH64_ADR_PREL_PG_HI21, to_int(target))
+    } else if kind == A64_FIX_ADD_RO_LO12 {
+      put_rela_a64(inout a, inout rela, coff, 2u64, R_AARCH64_ADD_ABS_LO12_NC, to_int(target))
+    } else if kind == A64_FIX_ADRP_BSS {
+      put_rela_a64(inout a, inout rela, coff, 3u64, R_AARCH64_ADR_PREL_PG_HI21, to_int(target))
+    } else if kind == A64_FIX_ADD_BSS_LO12 {
+      put_rela_a64(inout a, inout rela, coff, 3u64, R_AARCH64_ADD_ABS_LO12_NC, to_int(target))
+    } else if kind == A64_FIX_ADRP_LBL {
+      let loff = to_int(load_u64(x.labels_ptr, to_usize(target) * A64_LBL_STRIDE))
+      put_rela_a64(inout a, inout rela, coff, 1u64, R_AARCH64_ADR_PREL_PG_HI21, loff)
+    } else if kind == A64_FIX_ADD_LBL_LO12 {
+      let loff = to_int(load_u64(x.labels_ptr, to_usize(target) * A64_LBL_STRIDE))
+      put_rela_a64(inout a, inout rela, coff, 1u64, R_AARCH64_ADD_ABS_LO12_NC, loff)
+    } else if kind == A64_FIX_EXT_CALL26 {
+      put_rela_a64(inout a, inout rela, coff, to_u64(ext_base_sym) + target, R_AARCH64_CALL26, 0)
+    }
+    i += 1usize
+  }
+
+  let dw_extra = if dw.has_dwarf {
+    dw.debug_abbrev.len + dw.debug_info.len + dw.debug_line.len + dw.debug_str.len + dw.debug_frame.len + dw.debug_gdb_scripts.len + 768usize
+  } else {
+    0usize
+  }
+
+  var out = bbuf_new(inout a, 64usize + x.code.len + x.rodata.len + rela.len + symtab.len + strtab.len + shstrtab.len + dw_extra + 1024usize)
+  var z: USize = 0usize
+  while z < 64usize {
+    bbuf_push(inout a, inout out, 0u8)
+    z += 1usize
+  }
+
+  put_pad(inout a, inout out, 16usize)
+  let text_off = out.len
+  bbuf_append(inout a, inout out, x.code.ptr, x.code.len)
+
+  put_pad(inout a, inout out, 8usize)
+  let rodata_off = out.len
+  bbuf_append(inout a, inout out, x.rodata.ptr, x.rodata.len)
+
+  put_pad(inout a, inout out, 8usize)
+  let rela_off = out.len
+  bbuf_append(inout a, inout out, rela.ptr, rela.len)
+
+  let gnustack_off = out.len
+
+  put_pad(inout a, inout out, 8usize)
+  let symtab_off = out.len
+  bbuf_append(inout a, inout out, symtab.ptr, symtab.len)
+
+  let strtab_off = out.len
+  bbuf_append(inout a, inout out, strtab.ptr, strtab.len)
+
+  let shstrtab_off = out.len
+  bbuf_append(inout a, inout out, shstrtab.ptr, shstrtab.len)
+
+  var dabbrev_off: USize = 0usize
+  var dinfo_off: USize = 0usize
+  var dline_off: USize = 0usize
+  var dstr_off: USize = 0usize
+  var dframe_off: USize = 0usize
+  var dgdb_off: USize = 0usize
+  if dw.has_dwarf {
+    dabbrev_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_abbrev.ptr, dw.debug_abbrev.len)
+    dinfo_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_info.ptr, dw.debug_info.len)
+    dline_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_line.ptr, dw.debug_line.len)
+    dstr_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_str.ptr, dw.debug_str.len)
+    put_pad(inout a, inout out, 8usize)
+    dframe_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_frame.ptr, dw.debug_frame.len)
+    dgdb_off = out.len
+    bbuf_append(inout a, inout out, dw.debug_gdb_scripts.ptr, dw.debug_gdb_scripts.len)
+  }
+
+  put_pad(inout a, inout out, 8usize)
+  let shoff = out.len
+  let shnum: U32 = if dw.has_dwarf {
+    15u32
+  } else {
+    9u32
+  }
+
+  put_shdr(inout a, inout out, 0u32, SHT_NULL, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)
+  put_shdr(inout a, inout out, sh_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0u64, to_u64(text_off), to_u64(x.code.len), 0u32, 0u32, 16u64, 0u64)
+  put_shdr(inout a, inout out, sh_rodata, SHT_PROGBITS, SHF_ALLOC, 0u64, to_u64(rodata_off), to_u64(x.rodata.len), 0u32, 0u32, 8u64, 0u64)
+  put_shdr(inout a, inout out, sh_bss, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0u64, to_u64(rodata_off + x.rodata.len), to_u64(bss_size), 0u32, 0u32, 8u64, 0u64)
+  put_shdr(inout a, inout out, sh_rela, SHT_RELA, SHF_INFO_LINK, 0u64, to_u64(rela_off), to_u64(rela.len), 6u32, 1u32, 8u64, 24u64)
+  put_shdr(inout a, inout out, sh_gnustack, SHT_PROGBITS, 0u64, 0u64, to_u64(gnustack_off), 0u64, 0u32, 0u32, 1u64, 0u64)
+  put_shdr(inout a, inout out, sh_symtab, SHT_SYMTAB, 0u64, 0u64, to_u64(symtab_off), to_u64(symtab.len), 7u32, first_global, 8u64, 24u64)
+  put_shdr(inout a, inout out, sh_strtab, SHT_STRTAB, 0u64, 0u64, to_u64(strtab_off), to_u64(strtab.len), 0u32, 0u32, 1u64, 0u64)
+  put_shdr(inout a, inout out, sh_shstrtab, SHT_STRTAB, 0u64, 0u64, to_u64(shstrtab_off), to_u64(shstrtab.len), 0u32, 0u32, 1u64, 0u64)
+  if dw.has_dwarf {
+    put_shdr(inout a, inout out, sh_dabbrev, SHT_PROGBITS, 0u64, 0u64, to_u64(dabbrev_off), to_u64(dw.debug_abbrev.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout out, sh_dinfo, SHT_PROGBITS, 0u64, 0u64, to_u64(dinfo_off), to_u64(dw.debug_info.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout out, sh_dline, SHT_PROGBITS, 0u64, 0u64, to_u64(dline_off), to_u64(dw.debug_line.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout out, sh_dstr, SHT_PROGBITS, 0u64, 0u64, to_u64(dstr_off), to_u64(dw.debug_str.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout out, sh_dframe, SHT_PROGBITS, 0u64, 0u64, to_u64(dframe_off), to_u64(dw.debug_frame.len), 0u32, 0u32, 8u64, 0u64)
+    put_shdr(inout a, inout out, sh_dgdb, SHT_PROGBITS, 0u64, 0u64, to_u64(dgdb_off), to_u64(dw.debug_gdb_scripts.len), 0u32, 0u32, 1u64, 0u64)
+  }
+
+  /* ELF64 Header (ET_REL, EM_AARCH64 = 183) */
+  var eh = bbuf_new(inout a, 64usize)
+  bbuf_push(inout a, inout eh, 0x7fu8)
+  bbuf_push(inout a, inout eh, 69u8)
+  bbuf_push(inout a, inout eh, 76u8)
+  bbuf_push(inout a, inout eh, 70u8)
+  bbuf_push(inout a, inout eh, 2u8)
+  bbuf_push(inout a, inout eh, 1u8)
+  bbuf_push(inout a, inout eh, 1u8)
+  bbuf_push(inout a, inout eh, 0u8)
+  var p0: USize = 0usize
+  while p0 < 8usize {
+    bbuf_push(inout a, inout eh, 0u8)
+    p0 += 1usize
+  }
+  bbuf_u16_le(inout a, inout eh, ET_REL)
+  bbuf_u16_le(inout a, inout eh, EM_AARCH64)
+  bbuf_u32_le(inout a, inout eh, EV_CURRENT)
+  bbuf_u64_le(inout a, inout eh, 0u64)
+  bbuf_u64_le(inout a, inout eh, 0u64)
+  bbuf_u64_le(inout a, inout eh, to_u64(shoff))
+  bbuf_u32_le(inout a, inout eh, 0u32)
+  bbuf_u16_le(inout a, inout eh, 64u32)
+  bbuf_u16_le(inout a, inout eh, 0u32)
+  bbuf_u16_le(inout a, inout eh, 0u32)
+  bbuf_u16_le(inout a, inout eh, 64u32)
+  bbuf_u16_le(inout a, inout eh, shnum)
+  bbuf_u16_le(inout a, inout eh, 8u32)
+
+  memcpy_raw(out.ptr, eh.ptr, eh.len)
+  write_file_bytes(out_cstr, out.ptr, out.len, false)
+}

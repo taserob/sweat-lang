@@ -1,0 +1,385 @@
+@forbid(unsafe)
+module spack.runner
+
+use spack.model (Stage, Entry, image_path, put, workdir, directory, remove_entry, MAX_BYTES)
+use std.io (BufWriter)
+use std.json (JsonDoc, parse_unique_bounded, J_ARR)
+use std.path (basename, dirname)
+use std.rt (to_u32, to_usize)
+use std.strings (Builder)
+
+// RUN is a small interpreter. Neither commands nor file names are passed to
+// the host OS. Its only I/O is writing unredirected output to stderr.
+struct Step {
+  args: List[String]
+  output: String
+  append: Bool
+}
+
+const MAX_TEXT: USize = 1048576usize
+
+fn separator(ch: U8) -> Bool { ch == 32u8 || ch == 9u8 }
+
+fn variable(line: String, inout pos: USize, ref vars: Map[String, String]) fails String -> String {
+  let braced = pos < line.len() && line.byte_at(pos) == 123u8
+  if braced { pos += 1usize }
+  let start = pos
+  while pos < line.len() {
+    let c = line.byte_at(pos)
+    if c == 95u8 || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (pos > start && c >= 48u8 && c <= 57u8) {
+      pos += 1usize
+    } else { break }
+  }
+  if pos == start { fail "unsupported RUN expansion" }
+  let name = line.slice(start, pos)
+  if braced {
+    if pos == line.len() || line.byte_at(pos) != 125u8 { fail "unsupported RUN expansion" }
+    pos += 1usize
+  }
+  vars.get(name) else ""
+}
+
+fn word(line: String, inout pos: USize, ref vars: Map[String, String]) fails String -> String {
+  var out = Builder.new()
+  var quote = 0u8
+  var start = pos
+  while pos < line.len() {
+    let c = line.byte_at(pos)
+    if quote == 0u8 && (separator(c) || c == 38u8 || c == 62u8) { break }
+    let opens = quote == 0u8 && (c == 34u8 || c == 39u8)
+    let special = quote != 39u8 && (c == 36u8 || c == 92u8)
+    if c != quote && !opens && !special {
+      if (quote != 39u8 && c == 96u8) || (quote == 0u8 && ";|<()*?[]{}~#\r\n".find_byte(c, 0usize).is_some()) {
+        fail "unsupported RUN shell syntax near " + String.from_byte(c)
+      }
+      pos += 1usize
+      continue
+    }
+    out.push_str(line.slice(start, pos))
+    pos += 1usize
+    if c == quote { quote = 0u8 }
+    else if opens { quote = c }
+    else if c == 36u8 {
+      let value = variable(line, inout pos, vars)?
+      if !out.try_push_str(value, MAX_TEXT) { fail "RUN expansion too long" }
+    } else {
+      if pos == line.len() { fail "trailing RUN escape" }
+      let next = line.byte_at(pos)
+      if quote == 34u8 && next != 34u8 && next != 36u8 && next != 92u8 && next != 96u8 {
+        out.push_str("\\")
+      }
+      out.push_str(String.from_byte(next))
+      pos += 1usize
+    }
+    start = pos
+  }
+  if quote != 0u8 { fail "unclosed quote in RUN" }
+  if out.is_empty() { return line.slice(start, pos) }
+  out.push_str(line.slice(start, pos))
+  out.as_string()
+}
+
+fn shell(line: String, ref vars: Map[String, String]) fails String -> List[Step] {
+  var steps: List[Step] = List.empty()
+  var step = Step(args: List.empty(), output: "", append: false)
+  var pos = 0usize
+  var used = 0usize
+  var redirect = false
+  loop {
+    while pos < line.len() && separator(line.byte_at(pos)) { pos += 1usize }
+    if pos == line.len() || line.byte_at(pos) == 38u8 {
+      if step.args.is_empty() || (redirect && step.output.is_empty()) { fail "incomplete RUN command" }
+      steps.push(step)
+      if steps.len() > 256usize { fail "too many RUN commands" }
+      if pos == line.len() { break }
+      pos += 1usize
+      if pos == line.len() || line.byte_at(pos) != 38u8 { fail "RUN supports only && between commands" }
+      pos += 1usize
+      step = Step(args: List.empty(), output: "", append: false)
+      redirect = false
+    } else if line.byte_at(pos) == 62u8 {
+      if redirect || step.args.is_empty() { fail "invalid RUN redirection" }
+      redirect = true
+      pos += 1usize
+      if pos < line.len() && line.byte_at(pos) == 62u8 {
+        step.append = true
+        pos += 1usize
+      }
+    } else {
+      let begin = pos
+      let arg = word(line, inout pos, vars)?
+      if pos < line.len() && line.byte_at(pos) == 62u8 && line.slice(begin, pos).parse_u64().is_some() {
+        fail "unsupported RUN file descriptor redirection"
+      }
+      used += arg.len() + 1usize
+      if used > MAX_TEXT || step.args.len() >= 4096usize { fail "RUN command too large" }
+      if redirect {
+        if !step.output.is_empty() || arg.is_empty() { fail "expected one RUN output path" }
+        step.output = arg
+      } else { step.args.push(arg) }
+    }
+  }
+  steps
+}
+
+fn array(ref doc: JsonDoc, id: Int) fails String -> List[String] {
+  if doc.nodes[to_usize(id)].kind != J_ARR { fail "RUN expected a JSON array" }
+  var args: List[String] = List.empty()
+  for node in doc.nodes[to_usize(id)].items {
+    let arg = doc.as_str(node) else { fail "RUN arguments must be strings" }
+    if arg.contains("\0") { fail "NUL in RUN" }
+    args.push(arg)
+  }
+  args
+}
+
+fn is_shell(name: String) -> Bool { name == "/bin/sh" || name == "sh" }
+
+/// Return the stage command and whether the Dockerfile used shell form.
+pub fn run_argv(ref stage: Stage, command: String) fails String -> (List[String], Bool) {
+  if command.len() > MAX_TEXT || command.contains("\0") { fail "invalid RUN command" }
+  let user_id = stage.config.obj_get(stage.config.root, "User") else -1
+  if user_id >= 0 {
+    let user = stage.config.as_str(user_id) else { fail "invalid USER" }
+    if user != "" && user != "root" && user != "0" && user != "0:0" && user != "root:root" {
+      fail "RUN after a non-root USER is unsupported"
+    }
+  }
+  var line = command.trim()
+  if line.starts_with("--network=none ") || line.starts_with("--network=none\t") {
+    line = line.slice(15usize, line.len()).trim()
+  }
+  if line.starts_with("--") { fail "RUN supports only --network=none" }
+  if line.is_empty() { fail "empty RUN command" }
+  if line.starts_with("[") {
+    let doc = parse_unique_bounded(line, 4097usize)?
+    let args = array(doc, doc.root)?
+    if args.is_empty() || args[0usize].is_empty() { fail "empty RUN command" }
+    return (args, false)
+  }
+  var prefix: List[String] = List.empty()
+  let shell_id = stage.config.obj_get(stage.config.root, "Shell") else -1
+  if shell_id >= 0 {
+    prefix = array(stage.config, shell_id)?
+    if prefix.is_empty() || prefix[0usize].is_empty() { fail "empty SHELL command" }
+  } else {
+    prefix.push("/bin/sh")
+    prefix.push("-c")
+  }
+  prefix.push(line)
+  (prefix, true)
+}
+
+fn parse_steps(ref stage: Stage, command: String, ref vars: Map[String, String]) fails String -> List[Step] {
+  let (args, shell_form) = run_argv(stage, command)?
+  if args.len() == 3usize && is_shell(args[0usize]) && args[1usize] == "-c" {
+    return shell(args[2usize], vars)?
+  }
+  if shell_form { fail "RUN cannot interpret custom SHELL" }
+  var steps: List[Step] = List.empty()
+  steps.push(Step(args: args, output: "", append: false))
+  steps
+}
+
+fn lookup(ref stage: Stage, path: String) fails String -> Entry {
+  if path == "/" { return directory(false) }
+  let item = stage.files.get(path) else { fail "RUN path does not exist " + path }
+  if !item.link.is_empty() { fail "RUN cannot follow symlinks " + path }
+  item
+}
+
+fn file(ref stage: Stage, path: String) fails String -> Entry {
+  let item = lookup(stage, path)?
+  if item.dir { fail "RUN expected a regular file " + path }
+  item
+}
+
+fn ensure_parent(ref stage: Stage, path: String) fails String -> Unit {
+  let parent = lookup(stage, dirname(path))?
+  if !parent.dir { fail "RUN expected a directory " + dirname(path) }
+}
+
+fn fresh() -> Entry {
+  Entry(data: Bytes.empty(), mode: 420u32, uid: 0u32, gid: 0u32, dir: false, link: "", dirty: true)
+}
+
+fn write(inout stage: Stage, path: String, ref data: Bytes, append: Bool, mode: U32) fails String -> Unit {
+  ensure_parent(stage, path)?
+  var item = fresh()
+  item.mode = mode
+  if stage.files.contains(path) {
+    item = file(stage, path)?
+    item.dirty = true
+  }
+  if append && item.data.len() != 0usize {
+    if item.data.len() + data.len() > MAX_BYTES { fail "RUN file too large" }
+    item.data = (item.data.as_string() + data.as_string()).as_bytes()
+  } else { item.data = data }
+  put(inout stage, path, item)?
+}
+
+fn mkdir_or_touch(inout stage: Stage, ref args: List[String], cwd: String, mkdir: Bool) fails String -> Unit {
+  let parents = mkdir && args.len() > 1usize && args[1usize] == "-p"
+  let start = if parents { 2usize } else { 1usize }
+  if start >= args.len() { fail "RUN expected a path" }
+  for i in start..args.len() {
+    if args[i].starts_with("-") { fail "unsupported RUN option " + args[i] }
+    let path = image_path(cwd, args[i])?
+    if stage.files.contains(path) || path == "/" {
+      let item = lookup(stage, path)?
+      if mkdir && (!parents || !item.dir) { fail "RUN mkdir path exists " + path }
+      continue
+    }
+    if !parents { ensure_parent(stage, path)? }
+    if mkdir { put(inout stage, path, directory(true))? }
+    else { put(inout stage, path, fresh())? }
+  }
+}
+
+fn chmod(inout stage: Stage, ref args: List[String], cwd: String) fails String -> Unit {
+  if args.len() < 3usize { fail "RUN chmod requires a mode and path" }
+  let raw = args[1usize]
+  var mode = 0u32
+  if raw != "+x" {
+    if raw.is_empty() || raw.len() > 4usize { fail "expected octal mode or +x" }
+    for i in 0usize..raw.len() {
+      let ch = raw.byte_at(i)
+      if ch < 48u8 || ch > 55u8 { fail "expected octal mode or +x" }
+      mode = mode * 8u32 + to_u32(ch - 48u8)
+    }
+    if mode > 511u32 { fail "RUN chmod cannot set special bits" }
+  }
+  for i in 2usize..args.len() {
+    let path = image_path(cwd, args[i])?
+    if path == "/" { fail "RUN cannot chmod image root" }
+    var item = lookup(stage, path)?
+    if raw == "+x" { item.mode = item.mode | 73u32 } else { item.mode = mode }
+    item.dirty = true
+    put(inout stage, path, item)?
+  }
+}
+
+fn remove(inout stage: Stage, ref args: List[String], cwd: String) fails String -> Unit {
+  if args.len() < 2usize { fail "RUN rm requires a path" }
+  let flag = args[1usize]
+  let recursive = flag == "-r" || flag == "-rf" || flag == "-fr"
+  let force = flag == "-f" || flag == "-rf" || flag == "-fr"
+  let start = if recursive || force { 2usize } else { 1usize }
+  if start >= args.len() { fail "RUN rm requires a path" }
+  for i in start..args.len() {
+    if args[i].starts_with("-") { fail "unsupported RUN rm option" }
+    let path = image_path(cwd, args[i])?
+    if path == "/" || path == cwd || cwd.starts_with(path + "/") { fail "RUN cannot remove working directory" }
+    if force && !stage.files.contains(path) { continue }
+    let item = stage.files.get(path) else { fail "RUN rm missing path " + path }
+    if item.dir {
+      if !recursive { fail "RUN rm expected -r for directory " + path }
+      let prefix = path + "/"
+      for key in stage.files.keys() {
+        if key.starts_with(prefix) { remove_entry(inout stage, key) }
+      }
+    }
+    remove_entry(inout stage, path)
+  }
+}
+
+fn copy(inout stage: Stage, ref args: List[String], cwd: String) fails String -> Unit {
+  if args.len() != 3usize || args[1usize].starts_with("-") { fail "RUN cp requires a file and a destination" }
+  let src = image_path(cwd, args[1usize])?
+  let item = file(stage, src)?
+  var dest = image_path(cwd, args[2usize])?
+  if dest == "/" || stage.files.contains(dest) {
+    let target = lookup(stage, dest)?
+    if target.dir { dest = image_path(dest, basename(src))? }
+    else if args[2usize].ends_with("/") { fail "RUN cp expected a directory" }
+  } else if args[2usize].ends_with("/") { fail "RUN cp missing destination directory" }
+  if src == dest { fail "RUN cp source equals destination" }
+  write(inout stage, dest, item.data, false, item.mode)?
+}
+
+fn printf(ref args: List[String]) fails String -> Bytes {
+  if args.len() < 2usize { fail "RUN printf requires a format" }
+  let format = args[1usize]
+  var out = Builder.new()
+  var next = 2usize
+  var i = 0usize
+  var start = 0usize
+  while i < format.len() {
+    let c = format.byte_at(i)
+    i += 1usize
+    if c == 37u8 || c == 92u8 {
+      out.push_str(format.slice(start, i - 1usize))
+      if i == format.len() { fail "incomplete RUN printf format" }
+      let kind = format.byte_at(i)
+      i += 1usize
+      if kind == c { out.push_str(String.from_byte(c)) }
+      else if c == 37u8 && kind == 115u8 {
+        if next >= args.len() { fail "missing RUN printf value" }
+        out.push_str(args[next])
+        next += 1usize
+      } else if c == 92u8 && kind == 110u8 { out.push_str("\n") }
+      else if c == 92u8 && kind == 114u8 { out.push_str("\r") }
+      else if c == 92u8 && kind == 116u8 { out.push_str("\t") }
+      else { fail "unsupported RUN printf format" }
+      start = i
+    }
+  }
+  out.push_str(format.slice(start, i))
+  if next != args.len() { fail "extra RUN printf values" }
+  out.as_string().as_bytes()
+}
+
+fn stream(ref stage: Stage, ref args: List[String], cwd: String) fails String -> Bytes {
+  let cmd = args[0usize]
+  if cmd == "printf" { return printf(args)? }
+  if cmd == "pwd" && args.len() == 1usize { return (cwd + "\n").as_bytes() }
+  if cmd == "echo" {
+    let quiet = args.len() > 1usize && args[1usize] == "-n"
+    let start = if quiet { 2usize } else { 1usize }
+    var out = Builder.new()
+    for i in start..args.len() {
+      if i != start { out.push_str(" ") }
+      out.push_str(args[i])
+    }
+    if !quiet { out.push_str("\n") }
+    return out.as_string().as_bytes()
+  }
+  if cmd == "cat" && args.len() >= 2usize {
+    var out = Builder.new()
+    for i in 1usize..args.len() {
+      if args[i].starts_with("-") { fail "RUN cat expects regular files" }
+      let path = image_path(cwd, args[i])?
+      let item = file(stage, path)?
+      if args.len() == 2usize { return item.data }
+      if !out.try_push_str(item.data.as_string(), MAX_BYTES) { fail "RUN output too large" }
+    }
+    return out.as_string().as_bytes()
+  }
+  fail "unsupported RUN command or arguments " + cmd
+}
+
+/// Execute the in-memory subset of RUN, rejecting all other operations.
+pub fn run(inout stage: Stage, command: String, ref vars: Map[String, String]) io fails String -> Unit {
+  let steps = parse_steps(stage, command, vars)?
+  let cwd = workdir(stage)
+  var log = BufWriter.new(2)
+  for step in steps {
+    let cmd = step.args[0usize]
+    if step.output.is_empty() {
+      if cmd == "mkdir" || cmd == "touch" { mkdir_or_touch(inout stage, step.args, cwd, cmd == "mkdir")? }
+      else if cmd == "chmod" { chmod(inout stage, step.args, cwd)? }
+      else if cmd == "rm" { remove(inout stage, step.args, cwd)? }
+      else if cmd == "cp" { copy(inout stage, step.args, cwd)? }
+      else if cmd == "false" { fail "RUN false failed" }
+      else if cmd != "true" {
+        let data = stream(stage, step.args, cwd)?
+        let _ = log.write_bytes(data) else { fail "cannot write RUN log" }
+        let _ = log.flush() else { fail "cannot flush RUN log" }
+      }
+    } else {
+      let dest = image_path(cwd, step.output)?
+      let data = stream(stage, step.args, cwd)?
+      write(inout stage, dest, data, step.append, 420u32)?
+    }
+  }
+}

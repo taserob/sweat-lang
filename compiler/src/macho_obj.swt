@@ -1,0 +1,270 @@
+module sweatc.macho_obj
+
+use std.rt (load_u32, load_u64, store_u32, store_u64, ptr_from_int, to_u32, to_u64, to_usize)
+use sweatc.sys (write_file_bytes)
+use sweatc.mem (
+  Arena, Str, ByteBuf, str_eq_lit, arena_alloc, bbuf_new, bbuf_push, bbuf_append,
+  bbuf_lit, bbuf_pad, bbuf_u32_le, bbuf_patch_u32, bbuf_u64_dec
+)
+use sweatc.ast (Ast, ast_node_span)
+use sweatc.diag (DiagEngine, diag_err)
+use sweatc.a64 (
+  A64Asm, A64_FIX_STRIDE, A64_LBL_STRIDE, A64_FIX_B19, A64_FIX_B26, A64_FIX_EXT_CALL26,
+  A64_FIX_ADRP_BSS, A64_FIX_ADD_BSS_LO12, A64_FIX_ADRP_RO, A64_FIX_ADD_RO_LO12,
+  A64_FIX_ADRP_LBL, A64_FIX_ADD_LBL_LO12, A64_FIX_ADRP_CUSTOM, A64_FIX_ADD_CUSTOM_LO12
+)
+use sweatc.elf (ElfSymList)
+use sweatc.baremetal (BmDataList, BM_DATA_STRIDE, BM_DF_GLOBAL, BM_DF_NOBITS)
+use sweatc.macho_pe (
+  MH_MAGIC_64, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, LC_BUILD_VERSION, LC_SYMTAB, LC_DYSYMTAB,
+  S_ATTR_TEXT_INSNS, S_REGULAR, S_ZEROFILL, macho_put_seg64, macho_put_sect64, macho_put_nlist64
+)
+
+pub const PLATFORM_IOS: U32 = 2u32
+pub const PLATFORM_IOSSIMULATOR: U32 = 7u32
+const MH_OBJECT: U32 = 1u32
+const ARM64_RELOC_BRANCH26: U32 = 2u32
+const ARM64_RELOC_PAGE21: U32 = 3u32
+const ARM64_RELOC_PAGEOFF12: U32 = 4u32
+const ARM64_RELOC_ADDEND: U32 = 10u32
+const SYM_STRIDE: USize = 40usize
+
+pub fn ios_target_platform(target: Str) unsafe -> U32 {
+  if str_eq_lit(target, "ios-arm64") || str_eq_lit(target, "arm64-apple-ios") {
+    return PLATFORM_IOS
+  }
+  if str_eq_lit(target, "ios-simulator-arm64") || str_eq_lit(target, "arm64-apple-ios-simulator") {
+    return PLATFORM_IOSSIMULATOR
+  }
+  0u32
+}
+
+fn align_up(n: USize, alignment: USize) -> USize {
+  (n + alignment - 1usize) / alignment * alignment
+}
+
+fn symbol_name(inout a: Arena, inout strings: ByteBuf, table: RawPtr, off: USize) unsafe -> U32 {
+  let start = to_u32(strings.len)
+  // Darwin prefixes every C name, including names starting with an underscore.
+  bbuf_push(inout a, inout strings, 95u8)
+  bbuf_append(inout a, inout strings, ptr_from_int(to_usize(load_u64(table, off))), to_usize(load_u64(table, off + 8usize)))
+  bbuf_push(inout a, inout strings, 0u8)
+  start
+}
+
+// A Mach-O ARM64 ADDEND is a signed 24-bit field. Provide additional local
+// anchors for large sections so the residual offset always fits.
+const ANCHOR_SPAN: USize = 8388608usize
+
+fn anchors(inout a: Arena, inout symbols: ByteBuf, inout strings: ByteBuf, section: U8, addr: USize, size: USize) unsafe -> U32 {
+  let first = to_u32(symbols.len / 16usize)
+  var offset = 0usize
+  while offset < size {
+    let name = to_u32(strings.len)
+    bbuf_lit(inout a, inout strings, "ltmp")
+    bbuf_u64_dec(inout a, inout strings, to_u64(symbols.len / 16usize))
+    bbuf_push(inout a, inout strings, 0u8)
+    macho_put_nlist64(inout a, inout symbols, name, 0x0eu8, section, 0u32, to_u64(addr + offset))
+    offset += ANCHOR_SPAN
+  }
+  first
+}
+
+fn relocation(inout a: Arena, inout relocs: ByteBuf, pc: U32, kind: U32, index: U32) unsafe -> Unit {
+  // relocation_info, 4-byte instruction. Only ADDEND has r_extern=0.
+  var info = (kind << 28u32) | (2u32 << 25u32) | index
+  if kind != ARM64_RELOC_ADDEND { info = info | (1u32 << 27u32) }
+  if kind == ARM64_RELOC_BRANCH26 || kind == ARM64_RELOC_PAGE21 { info = info | (1u32 << 24u32) }
+  bbuf_u32_le(inout a, inout relocs, pc)
+  bbuf_u32_le(inout a, inout relocs, info)
+}
+
+pub fn macho_write_obj_a64(
+  inout a: Arena, inout de: DiagEngine, ref ast: Ast, out_cstr: RawPtr, platform: U32,
+  ref x: A64Asm, runtime_bss: USize, ref syms: ElfSymList, ext_ptr: RawPtr, ext_len: USize,
+  ref globals: BmDataList
+) unsafe io -> Bool {
+  // Section ordinals are 1 __text, 2 __const, 3 __data and 4 __bss.
+  // Keep runtime state at the beginning of __bss, before user globals.
+  var data = bbuf_new(inout a, 64usize)
+  var bss_size = runtime_bss
+  var alignment = 16usize
+  var power = 4u32
+  let offsets = arena_alloc(inout a, globals.len * 8usize)
+  let indices = arena_alloc(inout a, globals.len * 4usize)
+  var i = 0usize
+  while i < globals.len {
+    let off = i * BM_DATA_STRIDE
+    if load_u64(globals.ptr, off + 24usize) != 0u64 {
+      diag_err(inout a, inout de, "E1401", ast_node_span(ast, 1u32), "iOS objects do not support custom @section placement")
+      return false
+    }
+    let size = to_usize(load_u64(globals.ptr, off + 32usize))
+    let al = to_usize(load_u32(globals.ptr, off + 40usize))
+    while alignment < al {
+      alignment *= 2usize
+      power += 1u32
+    }
+    if (load_u32(globals.ptr, off + 44usize) & BM_DF_NOBITS) != 0u32 {
+      bss_size = align_up(bss_size, al)
+      store_u64(offsets, i * 8usize, to_u64(bss_size))
+      bss_size += size
+    } else {
+      bbuf_pad(inout a, inout data, al)
+      store_u64(offsets, i * 8usize, to_u64(data.len))
+      bbuf_append(inout a, inout data, ptr_from_int(to_usize(load_u64(globals.ptr, off + 48usize))), size)
+    }
+    i += 1usize
+  }
+  let const_addr = align_up(x.code.len, 16usize)
+  let data_addr = align_up(const_addr + x.rodata.len, alignment)
+  let bss_addr = align_up(data_addr + data.len, alignment)
+
+  var strings = bbuf_new(inout a, 256usize)
+  var symbols = bbuf_new(inout a, (syms.len + globals.len + ext_len + 4usize) * 16usize)
+  bbuf_push(inout a, inout strings, 0u8)
+  let text_base = anchors(inout a, inout symbols, inout strings, 1u8, 0usize, x.code.len)
+  let const_base = anchors(inout a, inout symbols, inout strings, 2u8, const_addr, x.rodata.len)
+  let bss_base = anchors(inout a, inout symbols, inout strings, 4u8, bss_addr, runtime_bss)
+
+  // LC_DYSYMTAB needs contiguous local, defined external and undefined ranges.
+  var locals = 0u32
+  var visibility = 0u32
+  while visibility < 2u32 {
+    let kind = if visibility == 0u32 { 0x0eu8 } else { 0x0fu8 }
+    i = 0usize
+    while i < syms.len {
+      let off = i * SYM_STRIDE
+      if load_u32(syms.ptr, off + 32usize) == visibility {
+        let name = symbol_name(inout a, inout strings, syms.ptr, off)
+        macho_put_nlist64(inout a, inout symbols, name, kind, 1u8, 0u32, load_u64(syms.ptr, off + 16usize))
+      }
+      i += 1usize
+    }
+    i = 0usize
+    while i < globals.len {
+      let off = i * BM_DATA_STRIDE
+      let flags = load_u32(globals.ptr, off + 44usize)
+      if ((flags & BM_DF_GLOBAL) != 0u32) == (visibility == 1u32) {
+        let zero = (flags & BM_DF_NOBITS) != 0u32
+        let section = if zero { 4u8 } else { 3u8 }
+        let addr = if zero { bss_addr } else { data_addr }
+        let name = symbol_name(inout a, inout strings, globals.ptr, off)
+        store_u32(indices, i * 4usize, to_u32(symbols.len / 16usize))
+        macho_put_nlist64(inout a, inout symbols, name, kind, section, 0u32, to_u64(addr) + load_u64(offsets, i * 8usize))
+      }
+      i += 1usize
+    }
+    if visibility == 0u32 { locals = to_u32(symbols.len / 16usize) }
+    visibility += 1u32
+  }
+  let undef = to_u32(symbols.len / 16usize)
+  i = 0usize
+  while i < ext_len {
+    let name = symbol_name(inout a, inout strings, ext_ptr, i * 16usize)
+    macho_put_nlist64(inout a, inout symbols, name, 1u8, 0u8, 0u32, 0u64)
+    i += 1usize
+  }
+  bbuf_pad(inout a, inout strings, 8usize)
+  if symbols.len / 16usize > 0x1000000usize {
+    diag_err(inout a, inout de, "E1401", ast_node_span(ast, 1u32), "too many symbols for Mach-O ARM64 relocations")
+    return false
+  }
+
+  // Descending instruction addresses, with each explicit addend immediately
+  // before its PAGE21 or PAGEOFF12 record. Local B/BL and B.cond are resolved
+  // in-place since __text is one atom (no MH_SUBSECTIONS_VIA_SYMBOLS).
+  var relocs = bbuf_new(inout a, 128usize)
+  i = x.fixup_len
+  while i > 0usize {
+    i -= 1usize
+    let off = i * A64_FIX_STRIDE
+    let kind = load_u32(x.fixups_ptr, off)
+    let pc = to_u32(load_u64(x.fixups_ptr, off + 8usize))
+    let target = to_usize(load_u64(x.fixups_ptr, off + 16usize))
+    if kind == A64_FIX_B26 || kind == A64_FIX_B19 { continue }
+    if kind == A64_FIX_EXT_CALL26 {
+      relocation(inout a, inout relocs, pc, ARM64_RELOC_BRANCH26, undef + to_u32(target))
+      continue
+    }
+    var base = 0u32
+    var delta = target
+    if kind == A64_FIX_ADRP_RO || kind == A64_FIX_ADD_RO_LO12 {
+      base = const_base
+    } else if kind == A64_FIX_ADRP_BSS || kind == A64_FIX_ADD_BSS_LO12 {
+      base = bss_base
+    } else if kind == A64_FIX_ADRP_LBL || kind == A64_FIX_ADD_LBL_LO12 {
+      base = text_base
+      delta = to_usize(load_u64(x.labels_ptr, target * A64_LBL_STRIDE))
+    } else if kind == A64_FIX_ADRP_CUSTOM || kind == A64_FIX_ADD_CUSTOM_LO12 {
+      base = load_u32(indices, target * 4usize)
+      delta = 0usize
+    } else {
+      diag_err(inout a, inout de, "E1401", ast_node_span(ast, 1u32), "unsupported ARM64 relocation for iOS")
+      return false
+    }
+    base += to_u32(delta / ANCHOR_SPAN)
+    let addend = to_u32(delta % ANCHOR_SPAN)
+    if addend != 0u32 { relocation(inout a, inout relocs, pc, ARM64_RELOC_ADDEND, addend) }
+    let page = kind == A64_FIX_ADRP_RO || kind == A64_FIX_ADRP_BSS || kind == A64_FIX_ADRP_LBL || kind == A64_FIX_ADRP_CUSTOM
+    let rtype = if page { ARM64_RELOC_PAGE21 } else { ARM64_RELOC_PAGEOFF12 }
+    relocation(inout a, inout relocs, pc, rtype, base)
+  }
+
+  let commands = 72usize + 4usize * 80usize + 24usize + 24usize + 80usize
+  let text_off = 32usize + commands
+  let reloc_off = align_up(text_off + data_addr + data.len, 8usize)
+  let sym_off = reloc_off + relocs.len
+  let str_off = sym_off + symbols.len
+  var out = bbuf_new(inout a, str_off + strings.len)
+  bbuf_u32_le(inout a, inout out, MH_MAGIC_64)
+  bbuf_u32_le(inout a, inout out, CPU_TYPE_ARM64)
+  bbuf_u32_le(inout a, inout out, CPU_SUBTYPE_ARM64_ALL)
+  bbuf_u32_le(inout a, inout out, MH_OBJECT)
+  bbuf_u32_le(inout a, inout out, 4u32)
+  bbuf_u32_le(inout a, inout out, to_u32(commands))
+  bbuf_u32_le(inout a, inout out, 0u32)
+  bbuf_u32_le(inout a, inout out, 0u32)
+  macho_put_seg64(inout a, inout out, "", 0u64, to_u64(bss_addr + bss_size), to_u64(text_off), to_u64(data_addr + data.len), 7u32, 7u32, 4u32)
+  let text_section = out.len
+  macho_put_sect64(inout a, inout out, "__text", "__TEXT", 0u64, to_u64(x.code.len), to_u32(text_off), 2u32, S_ATTR_TEXT_INSNS)
+  if relocs.len > 0usize {
+    bbuf_patch_u32(out, text_section + 56usize, to_u32(reloc_off))
+    bbuf_patch_u32(out, text_section + 60usize, to_u32(relocs.len / 8usize))
+  }
+  macho_put_sect64(inout a, inout out, "__const", "__TEXT", to_u64(const_addr), to_u64(x.rodata.len), to_u32(text_off + const_addr), 4u32, S_REGULAR)
+  macho_put_sect64(inout a, inout out, "__data", "__DATA", to_u64(data_addr), to_u64(data.len), to_u32(text_off + data_addr), power, S_REGULAR)
+  macho_put_sect64(inout a, inout out, "__bss", "__DATA", to_u64(bss_addr), to_u64(bss_size), 0u32, power, S_ZEROFILL)
+
+  bbuf_u32_le(inout a, inout out, LC_BUILD_VERSION)
+  bbuf_u32_le(inout a, inout out, 24u32)
+  bbuf_u32_le(inout a, inout out, platform)
+  bbuf_u32_le(inout a, inout out, 15u32 << 16u32)
+  bbuf_u32_le(inout a, inout out, 0u32) // no SDK used for object generation
+  bbuf_u32_le(inout a, inout out, 0u32)
+  bbuf_u32_le(inout a, inout out, LC_SYMTAB)
+  bbuf_u32_le(inout a, inout out, 24u32)
+  bbuf_u32_le(inout a, inout out, to_u32(sym_off))
+  bbuf_u32_le(inout a, inout out, to_u32(symbols.len / 16usize))
+  bbuf_u32_le(inout a, inout out, to_u32(str_off))
+  bbuf_u32_le(inout a, inout out, to_u32(strings.len))
+  bbuf_u32_le(inout a, inout out, LC_DYSYMTAB)
+  bbuf_u32_le(inout a, inout out, 80u32)
+  bbuf_u32_le(inout a, inout out, 0u32)
+  bbuf_u32_le(inout a, inout out, locals)
+  bbuf_u32_le(inout a, inout out, locals)
+  bbuf_u32_le(inout a, inout out, undef - locals)
+  bbuf_u32_le(inout a, inout out, undef)
+  bbuf_u32_le(inout a, inout out, to_u32(ext_len))
+  while out.len < text_off { bbuf_push(inout a, inout out, 0u8) }
+  bbuf_append(inout a, inout out, x.code.ptr, x.code.len)
+  while out.len < text_off + const_addr { bbuf_push(inout a, inout out, 0u8) }
+  bbuf_append(inout a, inout out, x.rodata.ptr, x.rodata.len)
+  while out.len < text_off + data_addr { bbuf_push(inout a, inout out, 0u8) }
+  bbuf_append(inout a, inout out, data.ptr, data.len)
+  bbuf_pad(inout a, inout out, 8usize)
+  bbuf_append(inout a, inout out, relocs.ptr, relocs.len)
+  bbuf_append(inout a, inout out, symbols.ptr, symbols.len)
+  bbuf_append(inout a, inout out, strings.ptr, strings.len)
+  write_file_bytes(out_cstr, out.ptr, out.len, false)
+}

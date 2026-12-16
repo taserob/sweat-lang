@@ -1,0 +1,308 @@
+module sweatc.security
+
+use std.env (args)
+use std.fs (read_bounded, remove_dir, remove_file, exists)
+use std.io (eprintln, println)
+use std.proc (Command, sleep_ms, monotonic_ms, kill_pid, SIGKILL)
+use std.rt (heap_alloc, copy_bytes, str_from_parts, to_int, to_u64)
+use sweatc.host (HOST_AARCH64)
+use sweatc.mem (Arena, tmp_create_dir, mem_getenv)
+
+fn usage() io -> Int {
+  eprintln("Usage: sweat security [test-path] [--repeat N] [--app path] [--valgrind /absolute/path] [--timeout-ms N] [--workspace] [--features list] [--filter pat] [--audit] [--fuzz] [--json] [-- app-args...]")
+  eprintln("Executes trusted tests. --app runs a trusted, terminating main under hardening, Memcheck and Helgrind.")
+  2
+}
+
+struct Report {
+  rows: String
+  failures: Int
+  timeout: U64
+  json: Bool
+}
+
+fn record(inout report: Report, name: String, code: Int) io {
+  if code != 0 { report.failures += 1 }
+  if report.rows != "" { report.rows = report.rows + "," }
+  report.rows = report.rows + "{\"name\":\"" + name + "\",\"exit_code\":" + "{code}" + "}"
+  if !report.json { println("{name} exited with {code}") }
+}
+
+fn find_valgrind_in_path() unsafe io -> String {
+  let raw_p = mem_getenv("PATH")
+  if raw_p.len > 0usize {
+    let pbuf = heap_alloc(raw_p.len + 1usize)
+    copy_bytes(pbuf, raw_p.ptr, raw_p.len + 1usize)
+    let path_env = str_from_parts(pbuf, raw_p.len)
+    let parts = path_env.split(":")
+    var i = 0usize
+    while i < parts.len() {
+      let dir = parts[i]
+      if dir.starts_with("/") {
+        let cand = if dir.ends_with("/") { dir + "valgrind" } else { dir + "/valgrind" }
+        if exists(cand) { return cand }
+      }
+      i += 1usize
+    }
+  }
+  "/usr/bin/valgrind"
+}
+
+// Keep child diagnostics out of the machine-readable report. Use an absolute
+// executable and a private process group for every step, without a shell.
+fn execute(inout cmd: Command, timeout: U64) io fails IoError -> Int {
+  (inout cmd).stdout_fd(2i32)
+  (inout cmd).setsid()
+  var child = cmd.spawn_child()?
+  let start = monotonic_ms()
+  loop {
+    match (inout child).try_wait()? {
+      .some(status) {
+        if status.signal != 0i32 { return 128 + to_int(status.signal) }
+        return to_int(status.code)
+      }
+      .none {}
+    }
+    if monotonic_ms() - start >= timeout {
+      let _ = kill_pid(0i32 - child.pid, SIGKILL)
+      let _ = (inout child).wait()?
+      return 124
+    }
+    sleep_ms(10u64)
+  }
+}
+
+fn step(inout report: Report, name: String, inout cmd: Command) io -> Int {
+  match execute(inout cmd, report.timeout) {
+    .ok(code) {
+      record(inout report, name, code)
+      return code
+    }
+    .err(err) {
+      eprintln("sweat security " + name + " failed to run " + err.message)
+      record(inout report, name, 127)
+      return 127
+    }
+  }
+}
+
+fn compiler(action: String, path: String, ws: Bool, feats: String) -> Command {
+  var cmd = Command.new("/proc/self/exe")
+  (inout cmd).arg(action)
+  (inout cmd).arg(path)
+  if ws { (inout cmd).arg("--workspace") }
+  if feats != "" {
+    (inout cmd).arg("--features")
+    (inout cmd).arg(feats)
+  }
+  (inout cmd).arg("--human")
+  cmd
+}
+
+fn tests(inout report: Report, path: String, repeat: String, ws: Bool, feats: String, filter: String, do_audit: Bool, do_fuzz: Bool) io {
+  var check = compiler("check", path, ws, feats)
+  if step(inout report, "check", inout check) != 0 { return }
+  if do_audit {
+    var aud = Command.new("/proc/self/exe")
+    (inout aud).arg("audit")
+    (inout aud).arg(path)
+    let _ = step(inout report, "audit", inout aud)
+  }
+  if !ws {
+    var stress = compiler("test", path, false, feats)
+    (inout stress).arg("--stress")
+    (inout stress).arg("--repeat")
+    (inout stress).arg(repeat)
+    (inout stress).arg("--timeout-ms")
+    let timeout = report.timeout
+    (inout stress).arg("{timeout}")
+    (inout stress).arg("--jobs")
+    (inout stress).arg("1")
+    if filter != "" {
+      (inout stress).arg("--filter")
+      (inout stress).arg(filter)
+    }
+    let _ = step(inout report, "stress", inout stress)
+  }
+  var san = compiler("test", path, ws, feats)
+  (inout san).arg("--sanitize")
+  if filter != "" {
+    (inout san).arg("--filter")
+    (inout san).arg(filter)
+  }
+  let _ = step(inout report, "sanitize", inout san)
+  if !ws {
+    var race = compiler("test", path, false, feats)
+    (inout race).arg("--race")
+    if filter != "" {
+      (inout race).arg("--filter")
+      (inout race).arg(filter)
+    }
+    let _ = step(inout report, "race", inout race)
+    if do_fuzz {
+      var fz = compiler("test", path, false, feats)
+      (inout fz).arg("--fuzz")
+      if filter != "" {
+        (inout fz).arg("--filter")
+        (inout fz).arg(filter)
+      }
+      let _ = step(inout report, "fuzz", inout fz)
+    }
+  }
+}
+
+fn clean_summary(tool: String, text: String) -> Bool {
+  if !text.contains("ERROR SUMMARY: 0 errors") { return false }
+  if tool == "helgrind" { return text.contains("Helgrind, a thread error detector") }
+  if !text.contains("in use at exit: 0 bytes in 0 blocks") { return false }
+  // --track-fds can report a leaked descriptor without a memory error.
+  // Accept both older `(N inherited)` and newer Valgrind `(N std)` / `(N std, M inherited)` phrasing.
+  let marker = "FILE DESCRIPTORS: "
+  let start = text.index_of(marker).unwrap_or(text.len())
+  if start == text.len() { return false }
+  let from = start + marker.len()
+  let end = from + text.slice(from, text.len()).index_of(" open (").unwrap_or(0usize)
+  if end <= from { return false }
+  let count = text.slice(from, end)
+  (text.contains(marker + count + " open (" + count + " inherited)") ||
+   text.contains(marker + count + " open (" + count + " std)"))
+}
+
+fn analyze(inout report: Report, tool: String, vg: String, bin: String, dir: String, ref app_args: List[String]) io {
+  let log = dir + "/" + tool
+  var cmd = Command.new(vg)
+  (inout cmd).arg("--tool=" + tool)
+  (inout cmd).arg("--fair-sched=yes")
+  (inout cmd).arg("--scheduling-quantum=5000")
+  (inout cmd).arg("--error-exitcode=97")
+  (inout cmd).arg("--log-file=" + log)
+  if tool == "memcheck" {
+    (inout cmd).arg("--leak-check=full")
+    (inout cmd).arg("--errors-for-leak-kinds=all")
+    (inout cmd).arg("--track-origins=yes")
+    (inout cmd).arg("--track-fds=yes")
+  }
+  (inout cmd).arg(bin)
+  var ai = 0usize
+  while ai < app_args.len() {
+    (inout cmd).arg(app_args[ai])
+    ai += 1usize
+  }
+  let code = execute(inout cmd, report.timeout) else 127
+  /* Read up to 16 MiB so large Valgrind traces never truncate the trailing summary */
+  let text = read_bounded(log, 16777216usize) else ""
+  if text != "" { eprintln(text) }
+  if code == 0 && !clean_summary(tool, text) {
+    eprintln("sweat security missing a clean " + tool + " summary")
+    record(inout report, tool, 125)
+  } else {
+    if code == 127 { eprintln("sweat security could not run " + vg) }
+    record(inout report, tool, code)
+  }
+  if exists(log) { let _ = remove_file(log) }
+}
+
+fn application(inout report: Report, path: String, vg: String, dir: String, feats: String, ref app_args: List[String]) io {
+  let bin = dir + "/app"
+  var build = compiler("build", path, false, feats)
+  (inout build).arg("-o")
+  (inout build).arg(bin)
+  (inout build).arg("--release")
+  (inout build).arg("--hardened")
+  let hbuild_rc = step(inout report, "hardened-build", inout build)
+  if hbuild_rc == 0 {
+    var run = Command.new(bin)
+    var ai = 0usize
+    while ai < app_args.len() {
+      (inout run).arg(app_args[ai])
+      ai += 1usize
+    }
+    let _ = step(inout report, "hardened-run", inout run)
+    (inout build).arg("--valgrind")
+    if step(inout report, "valgrind-build", inout build) == 0 {
+      analyze(inout report, "memcheck", vg, bin, dir, app_args)
+      analyze(inout report, "helgrind", vg, bin, dir, app_args)
+    }
+  }
+  if exists(bin) { let _ = remove_file(bin) }
+  match remove_dir(dir) {
+    .ok(_) {}
+    .err(_) { record(inout report, "cleanup", 1) }
+  }
+}
+
+pub fn run_security_cmd(inout a: Arena) unsafe io -> Int {
+  let av = args()
+  var path = ""
+  var app = ""
+  var vg = ""
+  var repeat = ""
+  var feats = ""
+  var filter = ""
+  var timeout = 0
+  var json = false
+  var ws = false
+  var do_audit = false
+  var do_fuzz = false
+  var app_args: List[String] = List.empty()
+  var i = 2usize
+  while i < av.len() {
+    let arg = av[i]
+    i += 1usize
+    if arg == "--" {
+      while i < av.len() {
+        (inout app_args).push(av[i])
+        i += 1usize
+      }
+      break
+    }
+    if arg == "--help" { let _ = usage(); return 0 }
+    if arg == "--json" && !json { json = true; continue }
+    if arg == "--workspace" && !ws { ws = true; continue }
+    if arg == "--audit" && !do_audit { do_audit = true; continue }
+    if arg == "--fuzz" && !do_fuzz { do_fuzz = true; continue }
+    if arg == "" { return usage() }
+    if !arg.starts_with("-") && path == "" { path = arg; continue }
+    if i == av.len() { return usage() }
+    let value = av[i]
+    i += 1usize
+    if value == "" || value.starts_with("-") { return usage() }
+    if arg == "--app" && app == "" { app = value }
+    else if arg == "--valgrind" && vg == "" && value.starts_with("/") { vg = value }
+    else if arg == "--features" && feats == "" { feats = value }
+    else if arg == "--filter" && filter == "" { filter = value }
+    else if arg == "--repeat" && repeat == "" {
+      let n = value.parse_int().unwrap_or(0)
+      if n < 1 || n > 100000 { return usage() }
+      repeat = "{n}"
+    } else if arg == "--timeout-ms" && timeout == 0 {
+      timeout = value.parse_int().unwrap_or(0)
+      if timeout < 1 || timeout > 86400000 { return usage() }
+    } else { return usage() }
+  }
+  if HOST_AARCH64 { eprintln("sweat security requires Linux x86-64"); return 2 }
+  if app == "" && (vg != "" || app_args.len() > 0usize) { return usage() }
+  if app == "" && path == "" { path = "." }
+  if path == "" && repeat != "" { return usage() }
+  if vg == "" { vg = find_valgrind_in_path() }
+  if repeat == "" { repeat = "3" }
+  if timeout == 0 { timeout = 120000 }
+  var report = Report(rows: "", failures: 0, timeout: to_u64(timeout), json: json)
+  if path != "" { tests(inout report, path, repeat, ws, feats, filter, do_audit, do_fuzz) }
+  if app != "" {
+    let tmp = tmp_create_dir(inout a, "sweat-security-")
+    if tmp.len == 0usize {
+      record(inout report, "temporary-directory", 1)
+    } else {
+      let buf = heap_alloc(tmp.len + 1usize)
+      copy_bytes(buf, tmp.ptr, tmp.len + 1usize)
+      let dir = str_from_parts(buf, tmp.len)
+      application(inout report, app, vg, dir, feats, app_args)
+    }
+  }
+  let ok = report.failures == 0
+  if json {
+    println("{\"kind\":\"security\",\"ok\":" + "{ok}" + ",\"checks\":[" + report.rows + "]}")
+  }
+  if ok { 0 } else { 1 }
+}

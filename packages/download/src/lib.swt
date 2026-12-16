@@ -1,0 +1,1211 @@
+module download
+
+use std.compress (Inflater)
+use std.env (args)
+use std.io (println, eprintln, BufWriter, file_stamp_fd)
+use std.proc (exit)
+use std.url (Url, parse_url)
+use std.dns (parse_ipv4, resolve_ipv4, parse_ipv6, resolve_ipv6)
+use std.net (TcpStream, parse_ipv6_bytes)
+use std.tls (TlsConfig, TlsStream)
+use std.os (poll_fd)
+use std.http (HttpResponse, parse_http_response)
+use std.time (monotonic_ms)
+use std.path (basename, dirname, normalize)
+use std.fs (exists, file_size, read_bounded)
+use std.core (cstr_alloc, ptr_off)
+use std.rt (
+  syscall, heap_alloc, heap_free, store_u8, store_u32, store_u64,
+  load_u32, to_i32, to_int, to_usize, to_u8, to_u32, to_u64
+)
+use download.h2 (
+  H2_DATA, H2_HEADERS, H2_RST_STREAM, H2_SETTINGS, H2_PING, H2_GOAWAY, H2_WINDOW_UPDATE, H2_CONTINUATION,
+  H2_FLAG_END_STREAM, H2_FLAG_ACK, H2_FLAG_END_HEADERS, H2_FLAG_PADDED, H2_FLAG_PRIORITY,
+  H2Header, raw_bytes_to_str, h2_preface, h2_frame, h2_client_settings, h2_settings_ack, h2_window_update,
+  hpack_encode_request, hpack_decode_block, h2_write_body_chunk
+)
+
+@cfg(target_arch = "aarch64")
+const OPENAT: Int = 56
+@cfg(not(target_arch = "aarch64"))
+const OPENAT: Int = 257
+
+@cfg(target_arch = "aarch64")
+const SYS_CLOSE: Int = 57
+@cfg(not(target_arch = "aarch64"))
+const SYS_CLOSE: Int = 3
+
+@cfg(target_arch = "aarch64")
+const SYS_SOCKET: Int = 198
+@cfg(not(target_arch = "aarch64"))
+const SYS_SOCKET: Int = 41
+
+@cfg(target_arch = "aarch64")
+const SYS_CONNECT: Int = 203
+@cfg(not(target_arch = "aarch64"))
+const SYS_CONNECT: Int = 42
+
+@cfg(target_arch = "aarch64")
+const SYS_SETSOCKOPT: Int = 208
+@cfg(not(target_arch = "aarch64"))
+const SYS_SETSOCKOPT: Int = 54
+
+@cfg(target_arch = "aarch64")
+const SYS_GETSOCKOPT: Int = 209
+@cfg(not(target_arch = "aarch64"))
+const SYS_GETSOCKOPT: Int = 55
+
+@cfg(target_arch = "aarch64")
+const SYS_FCNTL: Int = 25
+@cfg(not(target_arch = "aarch64"))
+const SYS_FCNTL: Int = 72
+
+fn die(message: String) io -> Never {
+  eprintln("download: " + message)
+  exit(1)
+}
+
+fn number(s: String) io -> Int {
+  for i in 0usize..s.len() {
+    let c = s.byte_at(i)
+    if c < 48u8 || c > 57u8 { die("expected decimal digits") }
+  }
+  let n = s.parse_int() else die("invalid number")
+  if n < 0 { die("negative number") }
+  n
+}
+
+fn set_socket_timeout(fd: I32, ms: I32) io {
+  if fd < 0i32 || ms <= 0i32 { return }
+  let secs = to_u64(ms) / 1000u64
+  let usecs = (to_u64(ms) % 1000u64) * 1000u64
+  let tv = unsafe { heap_alloc(16usize) }
+  unsafe {
+    store_u64(tv, 0usize, secs)
+    store_u64(tv, 8usize, usecs)
+    let _ = syscall(SYS_SETSOCKOPT, to_int(fd), 1, 20, tv, 16)
+    let _ = syscall(SYS_SETSOCKOPT, to_int(fd), 1, 21, tv, 16)
+    heap_free(tv)
+  }
+}
+
+fn connect_ipv6_timeout(ref addr16: Bytes, port: U32, timeout_ms: I32) io fails String -> TcpStream {
+  if addr16.len() != 16usize || port == 0u32 || port > 65535u32 || timeout_ms <= 0i32 {
+    fail "invalid IPv6 address, port, or timeout"
+  }
+  let fd = unsafe { syscall(SYS_SOCKET, 10, 1 | 524288 | 2048, 0) }
+  if fd < 0 { fail "IPv6 socket failed" }
+  let sa = unsafe { heap_alloc(28usize) }
+  unsafe {
+    var z = 0usize
+    while z < 28usize {
+      store_u8(sa, z, 0u8)
+      z += 1usize
+    }
+    store_u8(sa, 0usize, 10u8)
+    store_u8(sa, 1usize, 0u8)
+    store_u8(sa, 2usize, to_u8((port >> 8u32) & 255u32))
+    store_u8(sa, 3usize, to_u8(port & 255u32))
+    var i = 0usize
+    while i < 16usize {
+      store_u8(sa, 8usize + i, addr16[i])
+      i += 1usize
+    }
+  }
+  var rc = unsafe { syscall(SYS_CONNECT, fd, sa, 28) }
+  unsafe { heap_free(sa) }
+  if rc == -115 {
+    let ev = poll_fd(to_i32(fd), 4u16, timeout_ms) else {
+      let _ = unsafe { syscall(SYS_CLOSE, fd) }
+      fail "connect poll failed"
+    }
+    if ev == 0u16 {
+      rc = -110
+    } else {
+      let eb = unsafe { heap_alloc(8usize) }
+      unsafe {
+        store_u32(eb, 0usize, 0u32)
+        store_u32(eb, 4usize, 4u32)
+        rc = syscall(SYS_GETSOCKOPT, fd, 1, 4, eb, ptr_off(eb, 4usize))
+        if rc == 0 {
+          if load_u32(eb, 4usize) != 4u32 { rc = -5 }
+          else { rc = 0 - to_int(load_u32(eb, 0usize)) }
+        }
+        heap_free(eb)
+      }
+    }
+  }
+  if rc == 0 {
+    let f = unsafe { syscall(SYS_FCNTL, fd, 4, 0) }
+    rc = f
+  }
+  if rc < 0 {
+    let _ = unsafe { syscall(SYS_CLOSE, fd) }
+    fail "IPv6 connection failed or timed out"
+  }
+  TcpStream(fd: to_i32(fd))
+}
+
+fn connect_host(host: String, port: U32, timeout_ms: I32, family: Int) io -> TcpStream {
+  if let ip4 = parse_ipv4(host) {
+    if family == 6 { die("IPv4 address rejected with -6") }
+    return TcpStream.connect_ipv4_timeout(ip4.a, ip4.b, ip4.c, ip4.d, port, timeout_ms) else die("connection failed or timed out")
+  }
+  if let bs6 = parse_ipv6_bytes(host) {
+    if family == 4 { die("IPv6 address rejected with -4") }
+    return connect_ipv6_timeout(bs6, port, timeout_ms) else die("connection failed or timed out")
+  }
+  if family == 6 {
+    let ip6 = resolve_ipv6(host) else die("cannot resolve IPv6 host")
+    let bs6 = parse_ipv6_bytes(ip6.to_string()) else die("invalid resolved IPv6 address")
+    return connect_ipv6_timeout(bs6, port, timeout_ms) else die("connection failed or timed out")
+  }
+  if family == 4 {
+    let ip4 = resolve_ipv4(host) else die("cannot resolve IPv4 host")
+    return TcpStream.connect_ipv4_timeout(ip4.a, ip4.b, ip4.c, ip4.d, port, timeout_ms) else die("connection failed or timed out")
+  }
+  // Dual-stack auto: prefer IPv4, fall back to IPv6 on resolution or connect error.
+  match resolve_ipv4(host) {
+    .ok(ip4) {
+      match TcpStream.connect_ipv4_timeout(ip4.a, ip4.b, ip4.c, ip4.d, port, timeout_ms) {
+        .ok(tcp) { return tcp }
+        .err(_) {}
+      }
+    }
+    .err(_) {}
+  }
+  match resolve_ipv6(host) {
+    .ok(ip6) {
+      if let bs6 = parse_ipv6_bytes(ip6.to_string()) {
+        return connect_ipv6_timeout(bs6, port, timeout_ms) else die("connection failed or timed out")
+      }
+    }
+    .err(_) {}
+  }
+  die("cannot resolve or connect to host")
+}
+
+struct Clock {
+  end: U64
+  idle: Int
+}
+
+fn remaining(ref clock: Clock, limit: Int) io -> I32 {
+  if clock.end == 0u64 { return to_i32(limit) }
+  let now = monotonic_ms()
+  if now >= clock.end { die("timeout") }
+  let left = to_int(clock.end - now)
+  if left < limit { return to_i32(left) }
+  to_i32(limit)
+}
+
+enum Transport {
+  plain(TcpStream)
+  tls(TlsStream)
+}
+
+impl Transport {
+  fn fd(ref self) -> I32 {
+    match self {
+      .plain(t) { t.fd }
+      .tls(s) { s.fd }
+    }
+  }
+
+  fn write_all(inout self, data: String) io {
+    match self {
+      .plain(t) { t.write_all(data) else die("request failed") }
+      .tls(s) {
+        var st = s
+        (inout st).write_all(data) else die("TLS write failed")
+        self = Transport.tls(st)
+      }
+    }
+  }
+
+  fn try_write_all(inout self, data: String) io -> Bool {
+    match self {
+      .plain(t) {
+        match t.write_all(data) {
+          .ok(_) { true }
+          .err(_) { false }
+        }
+      }
+      .tls(s) {
+        var st = s
+        let ok = match (inout st).write_all(data) {
+          .ok(_) { true }
+          .err(_) { false }
+        }
+        self = Transport.tls(st)
+        ok
+      }
+    }
+  }
+
+  fn write_bytes_all(inout self, ref data: Bytes) io {
+    let s = raw_bytes_to_str(data)
+    (inout self).write_all(s)
+  }
+
+  fn negotiated_alpn(ref self) -> String {
+    match self {
+      .plain(_) { "" }
+      .tls(s) { s.alpn }
+    }
+  }
+
+  fn read_chunk(inout self) io -> String {
+    match self {
+      .plain(t) { t.read_chunk(65536usize) else die("read failed") }
+      .tls(s) {
+        var st = s
+        let chunk = (inout st).read_chunk() else die("TLS read failed")
+        self = Transport.tls(st)
+        chunk
+      }
+    }
+  }
+
+  fn try_read_chunk(inout self) io -> Option[String] {
+    match self {
+      .plain(t) {
+        match t.read_chunk(65536usize) {
+          .ok(chunk) { Option.some(chunk) }
+          .err(_) { Option.none }
+        }
+      }
+      .tls(s) {
+        var st = s
+        var res: Option[String] = Option.none
+        match (inout st).read_chunk() {
+          .ok(chunk) { res = Option.some(chunk) }
+          .err(_) {}
+        }
+        self = Transport.tls(st)
+        res
+      }
+    }
+  }
+
+  fn close(inout self) io {
+    match self {
+      .plain(t) { t.close() }
+      .tls(s) {
+        var st = s
+        (inout st).close()
+        self = Transport.tls(st)
+      }
+    }
+  }
+}
+
+struct Input {
+  conn: Transport
+  clock: Clock
+  data: String
+  pos: USize
+  sock_timeout_set: Bool
+  last_http10: Bool
+}
+
+impl Input {
+  fn ready(inout self) io -> Bool {
+    if self.pos < self.data.len() { return true }
+    let wait = remaining(self.clock, self.clock.idle)
+    let fd = self.conn.fd()
+    let events = poll_fd(fd, 1u16, wait) else die("poll failed")
+    if events == 0u16 { die("read timeout") }
+    if !self.sock_timeout_set || self.clock.end != 0u64 {
+      set_socket_timeout(fd, wait)
+      self.sock_timeout_set = true
+    }
+    self.data = (inout self.conn).read_chunk()
+    self.pos = 0usize
+    !self.data.is_empty()
+  }
+
+  fn try_ready_first(inout self) io -> Bool {
+    if self.pos < self.data.len() { return true }
+    let wait = remaining(self.clock, self.clock.idle)
+    let fd = self.conn.fd()
+    let events = poll_fd(fd, 1u16, wait) else { return false }
+    if events == 0u16 { die("read timeout") }
+    if !self.sock_timeout_set || self.clock.end != 0u64 {
+      set_socket_timeout(fd, wait)
+      self.sock_timeout_set = true
+    }
+    let chunk_opt = (inout self.conn).try_read_chunk()
+    match chunk_opt {
+      .some(chunk) {
+        self.data = chunk
+        self.pos = 0usize
+        !self.data.is_empty()
+      }
+      .none { false }
+    }
+  }
+
+  fn read_exact_bytes(inout self, n: USize) io -> Bytes {
+    var out: Bytes = Bytes.empty()
+    while out.len() < n {
+      if !self.ready() { die("truncated HTTP/2 frame") }
+      let avail = self.data.len() - self.pos
+      let need = n - out.len()
+      let take = if avail < need { avail } else { need }
+      for i in 0usize..take {
+        (inout out).push(self.data.byte_at(self.pos + i))
+      }
+      self.pos += take
+    }
+    out
+  }
+
+  fn line(inout self) io -> String {
+    var line = ""
+    loop {
+      if !self.ready() { die("truncated HTTP response") }
+      let end = self.data.find_byte(10u8, self.pos).unwrap_or(self.data.len())
+      if line.len() + end - self.pos > 8192usize { die("HTTP line too long") }
+      line = line + self.data.slice(self.pos, end)
+      self.pos = end
+      if end < self.data.len() {
+        self.pos += 1usize
+        if !line.ends_with("\r") { die("missing CRLF") }
+        return line.slice(0usize, line.len() - 1usize)
+      }
+    }
+  }
+
+  fn headers(inout self) io -> HttpResponse {
+    let first = self.line()
+    if !first.starts_with("HTTP/1.1 ") && !first.starts_with("HTTP/1.0 ") { die("invalid HTTP version") }
+    self.last_http10 = first.starts_with("HTTP/1.0 ")
+    if first.len() < 12usize || (first.len() > 12usize && first.byte_at(12usize) != 32u8) { die("invalid HTTP status") }
+    let _ = number(first.slice(9usize, 12usize))
+    var raw = first + "\r\n"
+    var seen: Map[String, Bool] = Map.empty()
+    for i in 0..129 {
+      let line = self.line()
+      if line.is_empty() { return parse_http_response(raw + "\r\n") }
+      if i == 128 || raw.len() + line.len() > 65536usize { die("too many headers") }
+      if line.contains("\r") || line.contains("\0") { die("invalid header") }
+      let (name, value) = line.split_once(":") else die("invalid HTTP field")
+      let key = name.trim().to_lower()
+      if key == "content-length" || key == "content-range" || key == "transfer-encoding" || key == "location" {
+        if seen.get(key).is_some() || value.trim().is_empty() { die("ambiguous HTTP field") }
+        seen.set(key, true)
+      }
+      raw = raw + line + "\r\n"
+    }
+    die("too many headers")
+  }
+
+  fn write_body_slice(inout self, s: String, gzip: Bool, inout inf: Inflater, inout out: BufWriter) io {
+    if s.is_empty() { return }
+    if gzip {
+      let raw = s.as_bytes()
+      let dec = (inout inf).write(raw) else die("gzip decompression failed")
+      if dec.len() > 0usize {
+        out.write_bytes(dec) else die("write failed")
+        out.flush() else die("flush failed")
+      }
+    } else {
+      out.write(s) else die("write failed")
+      out.flush() else die("flush failed")
+    }
+  }
+
+  // A negative count means read through EOF.
+  fn copy_ex(inout self, inout out: BufWriter, count: Int, gzip: Bool, inout inf: Inflater) io {
+    var left = count
+    while left != 0 {
+      if !self.ready() {
+        if left > 0 { die("short response body") }
+        return
+      }
+      var n = self.data.len() - self.pos
+      if left > 0 && left < to_int(n) { n = to_usize(left) }
+      self.write_body_slice(self.data.slice(self.pos, self.pos + n), gzip, inout inf, inout out)
+      self.pos += n
+      if left > 0 { left -= to_int(n) }
+    }
+  }
+
+  fn drain(inout self, count: Int) io -> Bool {
+    var left = count
+    while left > 0 {
+      if !self.ready() { return false }
+      var n = self.data.len() - self.pos
+      if left < to_int(n) { n = to_usize(left) }
+      self.pos += n
+      left -= to_int(n)
+    }
+    true
+  }
+
+  fn drain_chunks(inout self) io -> Bool {
+    loop {
+      if !self.ready() { return false }
+      let line = self.line()
+      let digits = line.split(";")[0]
+      if digits.is_empty() || digits.len() > 15usize { return false }
+      var n = 0
+      for i in 0usize..digits.len() {
+        let c = to_int(digits.byte_at(i))
+        n *= 16
+        if c >= 48 && c <= 57 { n += c - 48 }
+        else if c >= 65 && c <= 70 { n += c - 55 }
+        else if c >= 97 && c <= 102 { n += c - 87 }
+        else { return false }
+      }
+      if n == 0 {
+        for i in 0..129 {
+          if self.line().is_empty() { return true }
+          if i == 128 { return false }
+        }
+      }
+      if !self.drain(n) { return false }
+      if !self.line().is_empty() { return false }
+    }
+  }
+
+  fn chunks_ex(inout self, inout out: BufWriter, expected: Int, gzip: Bool, inout inf: Inflater) io {
+    var left = expected
+    loop {
+      let line = self.line()
+      let digits = line.split(";")[0]
+      if digits.is_empty() || digits.len() > 15usize { die("invalid chunk length") }
+      var n = 0
+      for i in 0usize..digits.len() {
+        let c = to_int(digits.byte_at(i))
+        n *= 16
+        if c >= 48 && c <= 57 { n += c - 48 }
+        else if c >= 65 && c <= 70 { n += c - 55 }
+        else if c >= 97 && c <= 102 { n += c - 87 }
+        else { die("invalid chunk length") }
+      }
+      if n == 0 {
+        if left > 0 { die("short range") }
+        for i in 0..129 {
+          if self.line().is_empty() { return }
+          if i == 128 { die("too many trailers") }
+        }
+      }
+      if left >= 0 {
+        if n > left { die("range overflow") }
+        left -= n
+      }
+      self.copy_ex(inout out, n, gzip, inout inf)
+      if !self.line().is_empty() { die("missing chunk terminator") }
+    }
+  }
+}
+
+// BufWriter.create truncates. Use openat for O_APPEND, O_NOFOLLOW and
+// O_EXCL on implicit filenames, then transfer ownership to BufWriter.
+fn output(path: String, offset: Int, exclusive: Bool) io -> BufWriter {
+  if path == "-" { return BufWriter.with_capacity(1, 65536usize) }
+  if path.contains("\0") { die("invalid path") }
+  var flags = 1 | 524288 | 131072
+  if offset > 0 { flags = flags | 1024 }
+  else if exclusive { flags = flags | 64 | 128 }
+  else { flags = flags | 64 | 512 }
+  let name = unsafe { cstr_alloc(path) }
+  let fd = unsafe { syscall(OPENAT, -100, name, flags, 438) }
+  unsafe { heap_free(name) }
+  if fd < 0 { die("cannot open " + path) }
+  if offset > 0 {
+    let stat = file_stamp_fd(to_i32(fd)) else die("cannot stat output")
+    if stat.size != to_u64(offset) || (stat.mode & 61440u32) != 32768u32 { die("resume target changed") }
+  }
+  BufWriter.with_capacity(fd, 65536usize)
+}
+
+fn range_length(ref response: HttpResponse, offset: Int) io -> Int {
+  if response.status != 206 { die("server did not honor resume") }
+  let field = response.headers.get("content-range") else die("missing Content-Range")
+  if !field.starts_with("bytes ") { die("invalid range unit") }
+  let (bounds, size) = field.slice(6usize, field.len()).split_once("/") else die("missing range size")
+  let (start, end) = bounds.split_once("-") else die("missing range bounds")
+  let total = number(size)
+  if number(start) != offset || total <= offset || number(end) != total - 1 { die("wrong Content-Range") }
+  total - offset
+}
+
+fn redirect(ref url: Url, location: String) -> String {
+  if location.contains("://") { return location }
+  if location.starts_with("//") { return url.scheme + ":" + location }
+  let origin = url.scheme + "://" + url.host_header()
+  if location.starts_with("/") { return origin + location }
+  if location.starts_with("?") { return origin + url.path + location }
+  let base = if url.path.ends_with("/") { url.path } else { dirname(url.path) + "/" }
+  if let pair = location.split_once("?") {
+    let (path, query) = pair
+    return origin + normalize(base + path) + "?" + query
+  }
+  origin + normalize(base + location)
+}
+
+fn seconds(value: String) io -> Int {
+  let n = number(value)
+  if n == 0 || n > 2147483 { die("timeout must be 1..2147483 seconds") }
+  n * 1000
+}
+
+fn validate_method(m: String) io -> String {
+  if m.is_empty() || m.len() > 32usize { die("invalid HTTP method") }
+  for i in 0usize..m.len() {
+    let c = m.byte_at(i)
+    let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8
+    if !ok { die("invalid HTTP method") }
+  }
+  m
+}
+
+struct HeaderPair {
+  name: String
+  lower: String
+  value: String
+}
+
+fn parse_header_arg(raw: String) io -> HeaderPair {
+  if raw.contains("\r") || raw.contains("\n") || raw.contains("\0") { die("invalid header") }
+  let (k, v) = raw.split_once(":") else die("header must be Name: Value")
+  let name = k.trim()
+  if name.is_empty() { die("empty header name") }
+  HeaderPair(name: name, lower: name.to_lower(), value: v.trim())
+}
+
+fn has_header(ref headers: List[HeaderPair], lower: String) -> Bool {
+  for h in headers {
+    if h.lower == lower { return true }
+  }
+  false
+}
+
+fn build_tls_config(host: String, insecure: Bool, ca_pem: String, try_h2: Bool) io -> TlsConfig {
+  var cfg = if insecure {
+    TlsConfig.insecure(host)
+  } else if !ca_pem.is_empty() {
+    TlsConfig.with_ca_pem(host, ca_pem)
+  } else {
+    TlsConfig.with_system_roots(host) else die("cannot load system CA roots (use --cacert or -k)")
+  }
+  if try_h2 {
+    (inout cfg.alpn_protocols).push("h2")
+    (inout cfg.alpn_protocols).push("http/1.1")
+  }
+  cfg
+}
+
+fn is_bundled_short(arg: String) -> Bool {
+  if arg.len() < 3usize || !arg.starts_with("-") || arg.starts_with("--") { return false }
+  for j in 1usize..arg.len() {
+    let c = arg.byte_at(j)
+    let ok = c == 102u8 || c == 115u8 || c == 83u8 || c == 76u8 || c == 107u8 || c == 113u8 || c == 99u8 || c == 52u8 || c == 54u8 || c == 73u8 || c == 105u8
+    if !ok { return false }
+  }
+  true
+}
+
+fn open_input(
+  ref url: Url, ref clock: Clock, connect: Int, idle: Int, family: Int,
+  insecure: Bool, ca_pem: String, try_h2: Bool, h2_prior: Bool,
+  inout h2_active: Bool
+) io -> Input {
+  let timeout = remaining(clock, connect)
+  var tcp = connect_host(url.host, url.port, timeout, family)
+  var conn = Transport.plain(tcp)
+  if url.scheme == "https" {
+    let hs_wait = remaining(clock, idle)
+    set_socket_timeout(tcp.fd, hs_wait)
+    let cfg = build_tls_config(url.host, insecure, ca_pem, try_h2)
+    match conn {
+      .plain(t) {
+        var mt = t
+        let tls = TlsStream.upgrade(inout mt, cfg) else die("TLS handshake failed")
+        conn = Transport.tls(tls)
+      }
+      .tls(_) {}
+    }
+  }
+  h2_active = h2_prior || (try_h2 && conn.negotiated_alpn() == "h2")
+  Input(conn: conn, clock: clock, data: "", pos: 0usize, sock_timeout_set: false, last_http10: false)
+}
+
+/* Execute one HTTP/2 stream over `input`; returns (status, location_or_empty) */
+fn h2_execute(
+  inout input: Input, ref url: Url, method: String, ref req_headers: List[HeaderPair],
+  cross_origin: Bool, compressed: Bool, follow: Bool, cur_has_body: Bool, cur_body: String,
+  offset: Int, strict: Bool, include_hdrs: Bool, head_only: Bool,
+  path: String, implicit_excl: Bool, stream_id: U32,
+  inout h2_started: Bool, inout dyn_names: List[String], inout dyn_vals: List[String]
+) io -> (Int, String) {
+  if !h2_started {
+    let pf = h2_preface()
+    let st = h2_client_settings()
+    let wu = h2_window_update(0u32, 983040u32)
+    (inout input.conn).write_bytes_all(pf)
+    (inout input.conn).write_bytes_all(st)
+    (inout input.conn).write_bytes_all(wu)
+    h2_started = true
+  }
+  var hnames: List[String] = List.empty()
+  var hvals: List[String] = List.empty()
+  if compressed && !has_header(req_headers, "accept-encoding") {
+    (inout hnames).push("accept-encoding")
+    (inout hvals).push("gzip")
+  }
+  if cur_has_body && !has_header(req_headers, "content-type") {
+    (inout hnames).push("content-type")
+    (inout hvals).push("application/x-www-form-urlencoded")
+  }
+  if offset > 0 {
+    (inout hnames).push("range")
+    (inout hvals).push("bytes={offset}-")
+  }
+  for h in req_headers {
+    if cross_origin && (h.lower == "authorization" || h.lower == "cookie") { continue }
+    (inout hnames).push(h.lower)
+    (inout hvals).push(h.value)
+  }
+  let hblk = hpack_encode_request(method, url.scheme, url.host_header(), url.request_target(), hnames, hvals)
+  let send_body = cur_has_body && !cur_body.is_empty()
+  let hflags: U8 = if send_body { H2_FLAG_END_HEADERS } else { H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM }
+  let hframe = h2_frame(H2_HEADERS, hflags, stream_id, hblk)
+  (inout input.conn).write_bytes_all(hframe)
+  if send_body {
+    let bbytes = cur_body.as_bytes()
+    var boff: USize = 0usize
+    while boff < bbytes.len() {
+      let rem = bbytes.len() - boff
+      let take = if rem > 16384usize { 16384usize } else { rem }
+      var chunk: Bytes = Bytes.empty()
+      for ci in 0usize..take { (inout chunk).push(bbytes[boff + ci]) }
+      let df: U8 = if boff + take == bbytes.len() { H2_FLAG_END_STREAM } else { 0u8 }
+      let dframe = h2_frame(H2_DATA, df, stream_id, chunk)
+      (inout input.conn).write_bytes_all(dframe)
+      boff += take
+    }
+  }
+
+  var status = 0
+  var location = ""
+  var content_enc = ""
+  var hdr_block: Bytes = Bytes.empty()
+  var got_hdrs = false
+  var is_redirect = false
+  var opened_out = false
+  var out = BufWriter.with_capacity(1, 65536usize)
+  var inf = Inflater.new_gzip(0x3fffffffffffffffusize)
+  var is_gzip = false
+  var hdr_lines: List[H2Header] = List.empty()
+
+  loop {
+    let fh = (inout input).read_exact_bytes(9usize)
+    let flen = (to_usize(fh[0usize]) << 16usize) | (to_usize(fh[1usize]) << 8usize) | to_usize(fh[2usize])
+    let ftype = fh[3usize]
+    let fflags = fh[4usize]
+    let fsid = ((to_u32(fh[5usize]) & 127u32) << 24u32) | (to_u32(fh[6usize]) << 16u32) | (to_u32(fh[7usize]) << 8u32) | to_u32(fh[8usize])
+    let payload = if flen > 0usize { (inout input).read_exact_bytes(flen) } else { Bytes.empty() }
+
+    if ftype == H2_SETTINGS {
+      if (fflags & H2_FLAG_ACK) == 0u8 {
+        let ack = h2_settings_ack()
+        (inout input.conn).write_bytes_all(ack)
+      }
+      continue
+    }
+    if ftype == H2_PING {
+      if (fflags & H2_FLAG_ACK) == 0u8 && payload.len() == 8usize {
+        let pack = h2_frame(H2_PING, H2_FLAG_ACK, 0u32, payload)
+        (inout input.conn).write_bytes_all(pack)
+      }
+      continue
+    }
+    if ftype == H2_WINDOW_UPDATE { continue }
+    if ftype == H2_GOAWAY {
+      if !got_hdrs { die("HTTP/2 GOAWAY before response") }
+      break
+    }
+    if ftype == H2_RST_STREAM && fsid == stream_id {
+      die("HTTP/2 stream reset")
+    }
+    if fsid != stream_id { continue }
+
+    if ftype == H2_HEADERS || ftype == H2_CONTINUATION {
+      var off: USize = 0usize
+      var end = payload.len()
+      if ftype == H2_HEADERS {
+        if (fflags & H2_FLAG_PADDED) != 0u8 {
+          if off >= end { die("truncated padded HEADERS") }
+          let pad = to_usize(payload[off])
+          off += 1usize
+          if pad > end - off { die("invalid HEADERS padding") }
+          end -= pad
+        }
+        if (fflags & H2_FLAG_PRIORITY) != 0u8 {
+          if off + 5usize > end { die("truncated HEADERS priority") }
+          off += 5usize
+        }
+      }
+      for pi in off..end { (inout hdr_block).push(payload[pi]) }
+      if (fflags & H2_FLAG_END_HEADERS) != 0u8 {
+        let decoded = hpack_decode_block(hdr_block, inout dyn_names, inout dyn_vals) else die("HPACK decode failed")
+        hdr_block = Bytes.empty()
+        if !got_hdrs {
+          got_hdrs = true
+          hdr_lines = decoded
+          for h in hdr_lines {
+            if h.name == ":status" { status = number(h.value) }
+            else if h.name == "location" { location = h.value }
+            else if h.name == "content-encoding" { content_enc = h.value.to_lower() }
+          }
+          if status < 200 || status > 599 { die("invalid HTTP/2 status") }
+          is_redirect = follow && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()
+          if !is_redirect {
+            if strict && status >= 400 { die("HTTP {status}") }
+            if path != "-" {
+              out = output(path, offset, implicit_excl)
+            }
+            opened_out = true
+            is_gzip = compressed && content_enc == "gzip"
+            if include_hdrs || head_only {
+              out.write("HTTP/2 {status}\r\n") else die("write failed")
+              for h in hdr_lines {
+                if !h.name.starts_with(":") {
+                  out.write(h.name + ": " + h.value + "\r\n") else die("write failed")
+                }
+              }
+              out.write("\r\n") else die("write failed")
+              out.flush() else die("flush failed")
+            }
+          }
+        }
+      }
+      if (fflags & H2_FLAG_END_STREAM) != 0u8 { break }
+      continue
+    }
+
+    if ftype == H2_DATA {
+      var off: USize = 0usize
+      var end = payload.len()
+      if (fflags & H2_FLAG_PADDED) != 0u8 {
+        if off >= end { die("truncated padded DATA") }
+        let pad = to_usize(payload[off])
+        off += 1usize
+        if pad > end - off { die("invalid DATA padding") }
+        end -= pad
+      }
+      if payload.len() > 0usize {
+        let wu0 = h2_window_update(0u32, to_u32(payload.len()))
+        let wus = h2_window_update(stream_id, to_u32(payload.len()))
+        (inout input.conn).write_bytes_all(wu0)
+        (inout input.conn).write_bytes_all(wus)
+      }
+      if opened_out && !head_only && status != 204 && status != 304 && end > off {
+        h2_write_body_chunk(payload, off, end - off, is_gzip, inout inf, inout out) else die("HTTP/2 body write failed")
+      }
+      if (fflags & H2_FLAG_END_STREAM) != 0u8 { break }
+    }
+  }
+
+  if opened_out {
+    if is_gzip && !head_only && status != 204 && status != 304 {
+      let tail = (inout inf).finish() else die("gzip finish failed")
+      if tail.len() > 0usize {
+        out.write_bytes(tail) else die("write failed")
+      }
+    }
+    out.flush() else die("flush failed")
+    if path != "-" {
+      out.close() else die("cannot close output")
+    }
+  }
+  (status, location)
+}
+
+pub fn run(tool: String) io {
+  let get = tool == "sget"
+  let argv = args()
+  var follow = get
+  var strict = get
+  var resume = false
+  var insecure = false
+  var compressed = false
+  var include_hdrs = false
+  var head_only = false
+  var try_h2 = false
+  var h2_prior = false
+  var ca_path = ""
+  var family = 0
+  var method = ""
+  var has_body = false
+  var body = ""
+  var req_headers: List[HeaderPair] = List.empty()
+  var limit = 20
+  var idle = 30000
+  var connect = 30000
+  var total = 0
+  var path = ""
+  var address = ""
+  var i = 1usize
+  while i < argv.len() {
+    let arg = argv[i]
+    i += 1usize
+    if arg == "--version" {
+      println(tool + " 0.1.0")
+      return
+    }
+    if arg == "--help" || arg == "-h" {
+      println("Usage: " + tool + " [options] http[s]://HOST[:PORT]/PATH")
+      if get {
+        println("  -O FILE, --output-document FILE  save to FILE (- for stdout, default URL name)\n  -c, --continue  resume a file\n  --no-check-certificate  disable TLS certificate verification\n  --ca-certificate FILE  PEM CA bundle for HTTPS")
+      } else {
+        println("  -o FILE, --output FILE  save to FILE (default stdout)\n  -C -, --continue-at -  resume a file\n  -f, --fail  reject HTTP errors\n  -I, --head  fetch headers only   -i, --include  include response headers\n  -k, --insecure  disable TLS certificate verification\n  --cacert FILE  PEM CA bundle for HTTPS")
+      }
+      println("  --compressed  request and stream-decompress gzip responses\n  --http2  negotiate HTTP/2 via ALPN (HTTPS)   --http2-prior-knowledge  use HTTP/2 (h2c/h2)\n  -X METHOD, --request METHOD  HTTP request method (default GET, POST with -d)\n  -H 'Name: Value', --header 'Name: Value'  add custom request header\n  -d DATA, --data DATA  send request body (implies POST unless -X given)\n  -4, --ipv4  resolve/connect IPv4 only   -6, --ipv6  resolve/connect IPv6 only\n  -L, --location  follow redirects (default for sget)\n  --max-redirs N, --max-redirect N  limit redirects (20)\n  -T SEC, --timeout SEC  connect and read timeout (30)\n  --connect-timeout SEC  TCP connect timeout\n  -m SEC, --max-time SEC  network deadline across redirects")
+      return
+    }
+    if arg == "-L" || arg == "--location" {
+      follow = true
+      continue
+    }
+    if arg == "-f" || arg == "--fail" {
+      strict = true
+      continue
+    }
+    if arg == "-c" || arg == "--continue" {
+      resume = true
+      continue
+    }
+    if arg == "-k" || arg == "--insecure" || arg == "--no-check-certificate" {
+      insecure = true
+      continue
+    }
+    if arg == "--compressed" {
+      compressed = true
+      continue
+    }
+    if arg == "-I" || arg == "--head" {
+      head_only = true
+      method = "HEAD"
+      continue
+    }
+    if arg == "-i" || arg == "--include" {
+      include_hdrs = true
+      continue
+    }
+    if arg == "--http2" {
+      try_h2 = true
+      continue
+    }
+    if arg == "--http2-prior-knowledge" {
+      try_h2 = true
+      h2_prior = true
+      continue
+    }
+    if arg == "-4" || arg == "--ipv4" {
+      family = 4
+      continue
+    }
+    if arg == "-6" || arg == "--ipv6" {
+      family = 6
+      continue
+    }
+    if arg == "-s" || arg == "-S" || arg == "-q" || arg == "--silent" || arg == "--show-error" || arg == "--quiet" { continue }
+    if is_bundled_short(arg) {
+      for j in 1usize..arg.len() {
+        let c = arg.byte_at(j)
+        if c == 102u8 { strict = true }
+        else if c == 76u8 { follow = true }
+        else if c == 107u8 { insecure = true }
+        else if c == 99u8 { resume = true }
+        else if c == 52u8 { family = 4 }
+        else if c == 54u8 { family = 6 }
+        else if c == 73u8 { head_only = true; method = "HEAD" }
+        else if c == 105u8 { include_hdrs = true }
+      }
+      continue
+    }
+    if !arg.starts_with("-") {
+      if !address.is_empty() { die("expected one URL") }
+      address = arg
+      continue
+    }
+    if i == argv.len() { die("invalid or incomplete option " + arg) }
+    let value = argv[i]
+    i += 1usize
+    if (get && (arg == "-O" || arg == "--output-document")) || (!get && (arg == "-o" || arg == "--output")) {
+      if value.is_empty() { die("empty output path") }
+      path = value
+    }
+    else if arg == "--cacert" || arg == "--ca-certificate" {
+      if value.is_empty() { die("empty CA certificate path") }
+      ca_path = value
+    }
+    else if arg == "-X" || arg == "--request" { method = validate_method(value) }
+    else if arg == "-H" || arg == "--header" {
+      (inout req_headers).push(parse_header_arg(value))
+    }
+    else if arg == "-d" || arg == "--data" || arg == "--data-raw" || arg == "--data-binary" {
+      if has_body { body = body + "&" + value }
+      else { body = value }
+      has_body = true
+    }
+    else if arg == "--max-redirs" || arg == "--max-redirect" { limit = number(value) }
+    else if arg == "-C" || arg == "--continue-at" {
+      if value != "-" { die("only -C - supported") }
+      resume = true
+    }
+    else if arg == "-m" || arg == "--max-time" { total = seconds(value) }
+    else if arg == "--connect-timeout" { connect = seconds(value) }
+    else if arg == "-T" || arg == "--timeout" {
+      idle = seconds(value)
+      connect = idle
+    }
+    else { die("unknown option " + arg) }
+  }
+
+  var ca_pem = ""
+  if !ca_path.is_empty() {
+    ca_pem = read_bounded(ca_path, 4194304usize) else die("cannot read CA certificate " + ca_path)
+  }
+
+  var cur_method = method
+  if cur_method.is_empty() {
+    if has_body { cur_method = "POST" } else { cur_method = "GET" }
+  }
+
+  let implicit = get && path.is_empty()
+  if implicit {
+    let url = parse_url(address) else die("expected an HTTP or HTTPS URL")
+    let filename = if url.path.ends_with("/") { "index.html" } else { basename(url.path) }
+    path = filename
+    if path == "." || path == ".." || path == "-" || path.is_empty() { die("use -O FILE") }
+  }
+  if path.is_empty() { path = "-" }
+  if resume && path == "-" { die("resume requires file output") }
+  var offset = 0
+  if resume && exists(path) {
+    let size = file_size(path) else die("cannot size file")
+    offset = to_int(size)
+  }
+  var end = 0u64
+  if total > 0 { end = monotonic_ms() + to_u64(total) }
+  let clock = Clock(end: end, idle: idle)
+  var initial_origin = ""
+  var cur_body = body
+  var cur_has_body = has_body
+  var cached_origin = ""
+  var cached_input: Option[Input] = Option.none
+  var h2_active = false
+  var h2_started = false
+  var h2_stream_id: U32 = 1u32
+  var h2_dyn_names: List[String] = List.empty()
+  var h2_dyn_vals: List[String] = List.empty()
+
+  loop {
+    let url = parse_url(address) else die("expected an HTTP or HTTPS URL")
+    if url.scheme != "http" && url.scheme != "https" { die("only http:// and https:// supported") }
+    let origin = url.scheme + "://" + url.host_header()
+    if initial_origin.is_empty() { initial_origin = origin }
+    let cross_origin = origin != initial_origin
+
+    var reused_conn = false
+    var input = match cached_input {
+      .some(prev) {
+        if cached_origin == origin {
+          reused_conn = true
+          prev
+        } else {
+          var p = prev
+          (inout p.conn).close()
+          h2_active = false
+          h2_started = false
+          h2_stream_id = 1u32
+          h2_dyn_names = List.empty()
+          h2_dyn_vals = List.empty()
+          open_input(url, clock, connect, idle, family, insecure, ca_pem, try_h2, h2_prior, inout h2_active)
+        }
+      }
+      .none {
+        h2_active = false
+        h2_started = false
+        h2_stream_id = 1u32
+        h2_dyn_names = List.empty()
+        h2_dyn_vals = List.empty()
+        open_input(url, clock, connect, idle, family, insecure, ca_pem, try_h2, h2_prior, inout h2_active)
+      }
+    }
+    cached_input = Option.none
+    cached_origin = ""
+
+    if h2_active {
+      let send_wait = remaining(clock, idle)
+      if !input.sock_timeout_set || clock.end != 0u64 {
+        set_socket_timeout(input.conn.fd(), send_wait)
+        input.sock_timeout_set = true
+      }
+      let sid = h2_stream_id
+      h2_stream_id += 2u32
+      let (code, loc) = h2_execute(
+        inout input, url, cur_method, req_headers, cross_origin, compressed, follow,
+        cur_has_body, cur_body, offset, strict, include_hdrs, head_only,
+        path, implicit && !resume, sid, inout h2_started, inout h2_dyn_names, inout h2_dyn_vals
+      )
+      if follow && (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) && !loc.is_empty() {
+        if limit == 0 { die("redirect limit exceeded") }
+        limit -= 1
+        address = redirect(url, loc)
+        if code == 303 || ((code == 301 || code == 302) && cur_method == "POST") {
+          cur_method = "GET"
+          cur_has_body = false
+          cur_body = ""
+        }
+        cached_origin = origin
+        cached_input = Option.some(input)
+        continue
+      }
+      (inout input.conn).close()
+      return
+    }
+
+    var request = cur_method + " " + url.request_target() + " HTTP/1.1\r\n"
+    if !has_header(req_headers, "host") {
+      request = request + "Host: " + url.host_header() + "\r\n"
+    }
+    if !has_header(req_headers, "connection") {
+      if follow { request = request + "Connection: keep-alive\r\n" }
+      else { request = request + "Connection: close\r\n" }
+    }
+    if !has_header(req_headers, "accept-encoding") {
+      if compressed { request = request + "Accept-Encoding: gzip\r\n" }
+      else { request = request + "Accept-Encoding: identity\r\n" }
+    }
+    if cur_has_body && !has_header(req_headers, "content-type") {
+      request = request + "Content-Type: application/x-www-form-urlencoded\r\n"
+    }
+    if cur_has_body || cur_method == "POST" || cur_method == "PUT" || cur_method == "PATCH" {
+      if !has_header(req_headers, "content-length") {
+        let blen = cur_body.len()
+        request = request + "Content-Length: {blen}\r\n"
+      }
+    }
+    for h in req_headers {
+      if cross_origin && (h.lower == "authorization" || h.lower == "cookie") { continue }
+      request = request + h.name + ": " + h.value + "\r\n"
+    }
+    if offset > 0 { request = request + "Range: bytes={offset}-\r\n" }
+    request = request + "\r\n"
+    if cur_has_body && !cur_body.is_empty() {
+      request = request + cur_body
+    }
+
+    let send_wait = remaining(clock, idle)
+    if !input.sock_timeout_set || clock.end != 0u64 {
+      set_socket_timeout(input.conn.fd(), send_wait)
+      input.sock_timeout_set = true
+    }
+    if reused_conn {
+      var alive = (inout input.conn).try_write_all(request)
+      if alive {
+        alive = (inout input).try_ready_first()
+      }
+      if !alive {
+        (inout input.conn).close()
+        h2_active = false
+        input = open_input(url, clock, connect, idle, family, insecure, ca_pem, try_h2, h2_prior, inout h2_active)
+        let retry_wait = remaining(clock, idle)
+        set_socket_timeout(input.conn.fd(), retry_wait)
+        input.sock_timeout_set = true
+        (inout input.conn).write_all(request)
+      }
+    } else {
+      (inout input.conn).write_all(request)
+    }
+    let response = input.headers()
+    let code = response.status
+    if code < 200 || code > 599 { die("invalid or unsupported HTTP status") }
+    if follow && (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+      if let location = response.headers.get("location") {
+        if limit == 0 { die("redirect limit exceeded") }
+        limit -= 1
+        let next_addr = redirect(url, location)
+        let conn_hdr = response.headers.get("connection").unwrap_or("").to_lower()
+        let next_url_opt = parse_url(next_addr)
+        var same_origin = false
+        match next_url_opt {
+          .some(nu) {
+            if nu.scheme + "://" + nu.host_header() == origin { same_origin = true }
+          }
+          .none {}
+        }
+        let keep_ok = if input.last_http10 { conn_hdr == "keep-alive" } else { conn_hdr != "close" }
+        var reused = false
+        if same_origin && keep_ok {
+          let r_enc = response.headers.get("transfer-encoding").unwrap_or("").to_lower()
+          if r_enc == "chunked" {
+            reused = (inout input).drain_chunks()
+          } else if let cl_f = response.headers.get("content-length") {
+            let cl_n = number(cl_f)
+            if cl_n <= 65536 {
+              reused = (inout input).drain(cl_n)
+            }
+          }
+        }
+        address = next_addr
+        if code == 303 || ((code == 301 || code == 302) && cur_method == "POST") {
+          cur_method = "GET"
+          cur_has_body = false
+          cur_body = ""
+        }
+        if reused {
+          cached_origin = origin
+          cached_input = Option.some(input)
+        } else {
+          (inout input.conn).close()
+        }
+        continue
+      }
+    }
+    if strict && code >= 400 { die("HTTP {code}") }
+    var length = -1
+    if let field = response.headers.get("content-length") { length = number(field) }
+    let encoding = response.headers.get("transfer-encoding").unwrap_or("").to_lower()
+    if !encoding.is_empty() && (encoding != "chunked" || length >= 0) { die("unsupported transfer framing") }
+    if offset > 0 {
+      let expected = range_length(response, offset)
+      if length >= 0 && length != expected { die("wrong range length") }
+      length = expected
+    } else if code == 206 { die("unexpected partial response") }
+    let content_enc = response.headers.get("content-encoding").unwrap_or("").to_lower()
+    let do_gzip = compressed && content_enc == "gzip" && offset == 0
+    var inf = Inflater.new_gzip(0x3fffffffffffffffusize)
+    var out = output(path, offset, implicit && !resume)
+    if include_hdrs || head_only {
+      out.write("HTTP/1.1 {code}\r\n") else die("write failed")
+      for hk in response.headers.keys() {
+        let hv = response.headers.get(hk).unwrap_or("")
+        out.write(hk + ": " + hv + "\r\n") else die("write failed")
+      }
+      out.write("\r\n") else die("write failed")
+      out.flush() else die("flush failed")
+    }
+    if code != 204 && code != 304 && cur_method != "HEAD" {
+      if encoding == "chunked" { input.chunks_ex(inout out, length, do_gzip, inout inf) }
+      else { input.copy_ex(inout out, length, do_gzip, inout inf) }
+      if do_gzip {
+        let tail = (inout inf).finish() else die("gzip finish failed")
+        if tail.len() > 0usize {
+          out.write_bytes(tail) else die("write failed")
+          out.flush() else die("flush failed")
+        }
+      }
+    }
+    (inout input.conn).close()
+    out.close() else die("cannot close output")
+    return
+  }
+}

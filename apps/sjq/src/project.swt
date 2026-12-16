@@ -1,0 +1,560 @@
+module sjq.project
+
+use records (Reader, Writer, byte, word, find)
+use std.rt (to_int, to_u64, ctz, to_usize)
+
+// Compile simple paths into a tree. Slot 0 is the root. Sibling keys share
+// their prefix so e.g. .user.id and .user.name need one pass over .user.
+// Pack short ASCII keys into a word. Larger query keys use the full evaluator.
+pub struct Plan {
+  pub keys: List[U64]
+  pub first: List[USize]
+  pub next: List[USize]
+  pub slots: List[USize]
+  pub labels: List[String]
+  pub predicate: USize
+  pub accept: Int
+  pub threshold: Int
+  pub enabled: Bool
+  pub entries: Bool
+  pub identity: Bool
+  pub count: Bool
+  pub group: Bool
+  pub update: Bool
+}
+
+pub fn new_plan() -> Plan {
+  var p = Plan(keys: List.empty(), first: List.empty(), next: List.empty(), slots: List.empty(),
+    labels: List.empty(), predicate: 0usize, accept: 0, threshold: 0, enabled: false, entries: false, identity: false, count: false, group: false, update: false)
+  (inout p.keys).push(0u64)
+  (inout p.first).push(0usize)
+  (inout p.next).push(0usize)
+  p
+}
+
+pub fn add_path(inout p: Plan, ref path: List[String]) -> USize {
+  var parent = 0usize
+  var i = path.len()
+  while i > 0usize {
+    i -= 1usize
+    let key = path[i]
+    if key.len() > 8usize || key.is_empty() { return 0usize }
+    var packed = 0u64
+    for j in 0usize..key.len() {
+      let c = key.byte_at(j)
+      if c < 32u8 || c >= 127u8 { return 0usize }
+      packed = (packed << 8u64) | to_u64(c)
+    }
+    var k = p.first[parent]
+    while k != 0usize && p.keys[k] != packed { k = p.next[k] }
+    if k == 0usize {
+      k = p.keys.len()
+      if k >= 32usize { return 0usize }
+      let prev = p.first[parent]
+      (inout p.keys).push(packed)
+      (inout p.next).push(prev)
+      (inout p.first).push(0usize)
+      p.first[parent] = k
+    }
+    parent = k
+  }
+  parent
+}
+
+// A validated record can teach us the invariant syntax of a stream:
+// exact object keys and punctuation, interspersed with scalar values.
+// Any mismatch goes back through scan before a single byte is emitted.
+pub struct Shape {
+  literal: [U64; 64]
+  mask: [U64; 64]
+  size: [USize; 64]
+  slot: [USize; 64]
+  count: USize
+}
+
+pub fn new_shape() -> Shape {
+  Shape(literal: [0u64; 64], mask: [0u64; 64], size: [0usize; 64], slot: [0usize; 64], count: 0usize)
+}
+
+pub struct Cursor {
+  shape: Shape
+  sample: [U64; 64]
+  strings: USize
+  stage: Int
+  learn: Bool
+  anchor: USize
+  pos: USize
+  seen: U64
+  start: [USize; 32]
+  end: [USize; 32]
+}
+
+fn skip(ref data: Reader, from: USize, end: USize) -> USize {
+  var pos = from
+  while pos < end {
+    let c = byte(data, pos)
+    if c != 32u8 && c != 9u8 && c != 13u8 { break }
+    pos += 1usize
+  }
+  pos
+}
+
+pub fn new_cursor() -> Cursor {
+  Cursor(sample: [0u64; 64], strings: 0usize, stage: 0, pos: 0usize, learn: false, anchor: 0usize, shape: new_shape(), seen: 0u64, start: [0usize; 32], end: [0usize; 32])
+}
+
+// Slot 32 means the next piece continues the literal. Slot 0 skips a
+// scalar that the filter does not use. Other slots capture its byte range.
+fn remember(ref s: Reader, inout cur: Cursor, end: USize, slot: USize) -> Unit {
+  var i = cur.anchor
+  while i < end {
+    // A long literal can be checked in groups of three full words.
+    if end - i > 24usize && cur.shape.count <= 61usize {
+      let j = cur.shape.count
+      cur.shape.slot[j] = 33usize
+      cur.shape.literal[j] = word(s,i)
+      cur.shape.literal[j+1usize] = word(s,i+8usize)
+      cur.shape.literal[j+2usize] = word(s,i+16usize)
+      cur.shape.count += 3usize
+      i += 24usize
+      continue
+    }
+    if cur.shape.count >= 64usize {
+      cur.learn = false
+      return
+    }
+    let more = end - i > 8usize
+    let size = if more { 8usize } else { end - i }
+    let mask = 0xffffffffffffffffu64 >> (8u64 * (8u64 - to_u64(size)))
+    let capture = if more { 32usize } else { slot }
+    let at = cur.shape.count
+    cur.shape.literal[at] = word(s, i) & mask
+    cur.shape.mask[at] = mask
+    cur.shape.size[at] = size
+    cur.shape.slot[at] = capture
+    cur.shape.count += 1usize
+    i += size
+  }
+}
+
+// A lane's high bit reports a byte outside the allowed range. Clearing
+// bit 7 before adding a repeated constant prevents carry across lanes.
+const HIGH: U64 = 0x8080808080808080u64
+const LOW: U64 = 0x7f7f7f7f7f7f7f7fu64
+
+@inline(always)
+fn equal_lanes(w: U64) -> U64 {
+  (((w & LOW) + LOW) | w) ^ HIGH
+}
+
+@inline(always)
+fn string_end(ref s: Reader, start: USize) -> USize {
+  var i = start
+  loop {
+    let w = word(s, i)
+    let low = w & LOW
+    let control = (low + 0x6060606060606060u64) ^ HIGH
+    let high = (low + 0x0101010101010101u64) | w
+    let quotes = equal_lanes(w ^ 0x2222222222222222u64)
+    let escapes = equal_lanes(w ^ 0x5c5c5c5c5c5c5c5cu64)
+    let flags = (control | high | quotes | escapes) & HIGH
+    if flags != 0u64 { return i + to_usize(ctz(flags)) / 8usize }
+    i += 8usize
+  }
+}
+
+@inline(always)
+fn digits_end(ref s: Reader, start: USize) -> USize {
+  var i = start
+  loop {
+    let w = word(s, i)
+    let low = w & LOW
+    let lower = (low + 0x5050505050505050u64) ^ HIGH
+    let upper = low + 0x4646464646464646u64
+    let flags = (lower | upper | w) & HIGH
+    if flags != 0u64 { return i + to_usize(ctz(flags)) / 8usize }
+    i += 8usize
+  }
+}
+
+fn replay(ref s: Reader, start: USize, end: USize, sep: U8, ref shape: Shape, inout cur: Cursor) -> Bool {
+  var i = start
+  var j = 0usize
+  while j < shape.count {
+    let slot = shape.slot[j]
+    if slot == 33usize {
+      if end - i < 24usize || word(s,i) != shape.literal[j] || word(s,i+8usize) != shape.literal[j+1usize] || word(s,i+16usize) != shape.literal[j+2usize] { return false }
+      i += 24usize
+      j += 3usize
+      continue
+    }
+    let size = shape.size[j]
+    if size > end - i || word(s,i) & shape.mask[j] != shape.literal[j] { return false }
+    j += 1usize
+    i += size
+    if slot == 32usize { continue }
+    if i >= end { return false }
+    let from = i
+    let c = byte(s, i)
+    i += 1usize
+    if c == 34u8 {
+      i = string_end(s, i)
+      if i >= end || byte(s,i) != 34u8 { return false }
+      i += 1usize
+    } else if c >= 49u8 && c <= 57u8 {
+      i = digits_end(s,i)
+    } else if c != 48u8 { return false }
+    if slot != 0usize {
+      cur.start[slot] = from
+      cur.end[slot] = i
+    }
+  }
+  cur.pos = i
+  i == end || byte(s, i) == sep
+}
+
+// Recognize compact ASCII objects with string and unsigned integer leaves.
+// The caller retries other inputs with std.json. Check the entire record
+// before emitting anything, including data after the last requested field.
+fn scan(ref s: Reader, limit: USize, ref p: Plan, depth: USize, parent: USize, inout cur: Cursor) -> Bool {
+  if depth > 64usize || cur.pos >= limit || byte(s, cur.pos) != 123u8 { return false }
+  var unique: [U64; 16] = [0u64; 16]
+  var count = 0usize
+  cur.pos += 1usize
+  if p.entries { cur.pos = skip(s, cur.pos, limit) }
+  if cur.pos < limit && byte(s, cur.pos) == 125u8 {
+    cur.pos += 1usize
+    return true
+  }
+  loop {
+    if cur.pos >= limit || byte(s, cur.pos) != 34u8 { return false }
+    var i = cur.pos + 1usize
+    let from = i
+    var key = 0u64
+    while i < limit {
+      let b = byte(s, i)
+      if b == 34u8 { break }
+      if b == 92u8 || b < 32u8 || b >= 127u8 { return false }
+      key = (key << 8u64) | to_u64(b)
+      i += 1usize
+    }
+    let width = i - from
+    if p.identity {
+      // JSON reformatting collapses duplicate keys, so direct copying
+      // requires a uniqueness check at each object level.
+      if width > 8usize || count >= 16usize { return false }
+      for j in 0usize..count { if unique[j] == key { return false } }
+      unique[count] = key
+      count += 1usize
+    }
+    i += 1usize
+    if p.entries { i = skip(s, i, limit) }
+    if i >= limit || byte(s, i) != 58u8 { return false }
+    var slot = 0usize
+    if parent < 32usize && width <= 8usize {
+      slot = p.first[parent]
+      while slot != 0usize && p.keys[slot] != key { slot = p.next[slot] }
+      if slot != 0usize {
+        let mask = 1u64 << to_u64(slot)
+        if cur.seen & mask != 0u64 { return false }
+        cur.seen = cur.seen | mask
+      }
+    }
+    i += 1usize
+    if p.entries { i = skip(s, i, limit) }
+    if i >= limit { return false }
+    let start = i
+    let c = byte(s, i)
+    if c == 123u8 {
+      cur.pos = i
+      let sub = if slot == 0usize { 32usize } else { slot }
+      if !scan(s, limit, p, depth + 1usize, sub, inout cur) { return false }
+      i = cur.pos
+    } else {
+      if c == 34u8 {
+        i += 1usize
+        while i < limit {
+          let b = byte(s, i)
+          if b == 34u8 { break }
+          if b == 92u8 || b < 32u8 || b >= 127u8 { return false }
+          i += 1usize
+        }
+        i += 1usize
+      } else if c >= 48u8 && c <= 57u8 {
+        i += 1usize
+        if c != 48u8 {
+          while i < limit {
+            let b = byte(s, i)
+            if b < 48u8 || b > 57u8 { break }
+            i += 1usize
+          }
+        }
+      } else { return false }
+      if cur.learn {
+        // Merge stable, unused strings into the surrounding literal.
+        // The sample is only a hint. Replay checks every byte, including
+        // the full string, and falls back to the generic shape on change.
+        var fixed = false
+        if c == 34u8 && slot == 0usize && cur.strings < 64usize {
+          let index = cur.strings
+          cur.strings += 1usize
+          let sample = word(s,start)
+          if cur.stage == 0 { cur.sample[index] = sample }
+          else if cur.stage == 1 && cur.sample[index] == sample { fixed = true }
+        }
+        if !fixed {
+          remember(s, inout cur, start, slot)
+          cur.anchor = i
+        }
+      }
+      if slot != 0usize {
+        cur.start[slot] = start
+        cur.end[slot] = i
+      }
+    }
+    if p.entries { i = skip(s, i, limit) }
+    if i >= limit { return false }
+    let sep = byte(s, i)
+    cur.pos = i + 1usize
+    if sep == 125u8 { return true }
+    if sep != 44u8 { return false }
+    if p.entries { cur.pos = skip(s, cur.pos, limit) }
+  }
+  false
+}
+
+// Validate a compact array of objects before copying any bytes. Learn the
+// syntax from an actual object, then verify each key, separator and scalar
+// against it. A different shape is scanned from scratch. Keep this local
+// so an array cannot change the projection used for subsequent input lines.
+fn compact_array(ref s: Reader, start: USize, end: USize, ref p: Plan) -> Bool {
+  var i = start + 1usize
+  if i >= end || byte(s, end - 1usize) != 93u8 { return false }
+  let last = end - 1usize
+  if i == last { return true }
+  var cur = new_cursor()
+  var shape = new_shape()
+  loop {
+    if shape.count == 0usize || !replay(s, i, last, 44u8, shape, inout cur) {
+      cur.pos = i
+      cur.anchor = i
+      cur.learn = true
+      cur.shape.count = 0usize
+      if !scan(s, last, p, 1usize, 0usize, inout cur) { return false }
+      if cur.pos != last && byte(s, cur.pos) != 44u8 { return false }
+      if cur.learn { remember(s, inout cur, cur.pos, 32usize) }
+      if cur.learn { shape = cur.shape }
+    }
+    if cur.pos == last { return true }
+    i = cur.pos + 1usize
+  }
+}
+
+// Bits 0, 1 and 2 accept values below, at and above the threshold.
+pub fn accept_mask(op: String) -> Int {
+  if op == "==" { return 2 }
+  if op == "!=" { return 5 }
+  if op == "<" { return 1 }
+  if op == "<=" { return 3 }
+  if op == ">" { return 4 }
+  6
+}
+
+pub fn tally(inout totals: Map[String, Int], key: String) -> Unit {
+  let count = totals.get(key) else 0
+  (inout totals).set(key, count + 1)
+}
+
+// Keep simple count and projection loops inside a block. Identity
+// can copy the entire validated run, including the original newlines.
+pub fn series(ref s: Reader, from: USize, len: USize, ref p: Plan, raw: Bool,
+  ref shape: Shape, inout cur: Cursor, inout writer: Writer, inout count: Int, inout last: Int) io fails String -> USize {
+  if shape.count == 0usize || p.update || p.group { return from }
+  var pos = from
+  if p.count || p.identity {
+    var n = 0
+    while pos < len && replay(s, pos, len, 10u8, shape, inout cur) {
+      n += 1
+      pos = cur.pos + 1usize
+    }
+    if p.count { count += n }
+    else if pos > len { (inout writer).field(s,from,len,10u8)? }
+    else if pos > from { (inout writer).range(s,from,pos)? }
+  } else if p.predicate != 0usize || !p.labels.is_empty() {
+    while pos < len && replay(s, pos, len, 10u8, shape, inout cur) {
+      let status = emit_fields(s,p,raw,false,cur,inout writer)?
+      if status == 0 { break }
+      if status == 2 { last = 0 }
+      pos = cur.pos + 1usize
+    }
+  } else {
+    let slot = p.slots[0]
+    while pos < len && replay(s, pos, len, 10u8, shape, inout cur) {
+      var start = cur.start[slot]
+      var stop = cur.end[slot]
+      if raw && byte(s,start) == 34u8 {
+        start += 1usize
+        stop -= 1usize
+      }
+      (inout writer).field(s,start,stop,10u8)?
+      pos = cur.pos + 1usize
+    }
+  }
+  pos
+}
+
+// 0 retries with the full evaluator, 1 filtered the record, 2 wrote output.
+pub fn project(ref s: Reader, start: USize, len: USize, inout limit: USize, ref p: Plan, raw: Bool, join: Bool,
+  inout writer: Writer, inout totals: Map[String, Int], inout shape: Shape, inout cur: Cursor) io fails String -> Int {
+  if p.identity && !p.update && byte(s, start) == 91u8 {
+    limit = find(s, start, 10u8)
+    if !compact_array(s, start, limit, p) { return 0 }
+  } else if shape.count == 0usize || !replay(s, start, len, 10u8, shape, inout cur) {
+    let learn = shape.count == 0usize || cur.stage == 2
+    limit = find(s, start, 10u8)
+    cur.pos = start
+    cur.seen = 0u64
+    cur.learn = learn
+    if learn {
+      cur.strings = 0usize
+      cur.shape.count = 0usize
+      cur.anchor = start
+    }
+    // A partial replay may have filled slots absent in this record.
+    for slot in p.slots { cur.end[slot] = 0usize }
+    cur.end[p.predicate] = 0usize
+    if !scan(s, limit, p, 0usize, 0usize, inout cur) || cur.pos != limit { return 0 }
+    if cur.learn {
+      remember(s, inout cur, limit, 32usize)
+      for slot in p.slots { if cur.end[slot] == 0usize { cur.learn = false } }
+      if p.predicate != 0usize && cur.end[p.predicate] == 0usize { cur.learn = false }
+      if cur.learn {
+        // Observe two records before specializing, then permit one
+        // downgrade to dynamic values for irregular streams.
+        if cur.stage > 0 { shape = cur.shape }
+        cur.stage += 1
+      }
+    }
+  } else { limit = cur.pos }
+  if p.count { return 1 }
+  if p.group {
+    let k = p.slots[0]
+    if cur.end[k] == 0usize { return 0 }
+    tally(inout totals, s.slice(cur.start[k], cur.end[k]))
+    return 1
+  }
+  if p.update {
+    let k = p.slots[0]
+    let end = cur.end[k]
+    let from = cur.start[k]
+    if end == 0usize || end - from > 18usize || byte(s, from) == 34u8 { return 0 }
+    var n = 0
+    for i in from..end { n = n * 10 + to_int(byte(s,i)) - 48 }
+    let value = n + p.threshold
+    (inout writer).range(s, start, from)?
+    (inout writer).write(String.from_int(value))?
+    (inout writer).range(s, end, limit)?
+    if !join { (inout writer).push(10u8)? }
+    return 2
+  }
+  if p.identity {
+    if join { (inout writer).range(s, start, limit)? }
+    else { (inout writer).field(s, start, limit, 10u8)? }
+    return 2
+  }
+  emit_fields(s,p,raw,join,cur,inout writer)?
+}
+
+fn emit_fields(ref s: Reader, ref p: Plan, raw: Bool, join: Bool, ref cur: Cursor, inout writer: Writer) io fails String -> Int {
+  let test_slot = p.predicate
+  if test_slot != 0usize {
+    let stop = cur.end[test_slot]
+    var pos = cur.start[test_slot]
+    if stop == 0usize || stop - pos > 18usize || byte(s, pos) == 34u8 { return 0 }
+    var n = 0
+    while pos < stop {
+      n = n * 10 + to_int(byte(s, pos)) - 48
+      pos += 1usize
+    }
+    let bit = if n < p.threshold { 1 } else if n == p.threshold { 2 } else { 4 }
+    if p.accept & bit == 0 { return 1 }
+  }
+  let obj = !p.labels.is_empty()
+  if !obj {
+    let k = p.slots[0]
+    var from = cur.start[k]
+    var to = cur.end[k]
+    if to == 0usize { return 0 }
+    if raw && byte(s,from) == 34u8 {
+      from += 1usize
+      to -= 1usize
+    }
+    if join { (inout writer).range(s, from, to)? }
+    else { (inout writer).field(s, from, to, 10u8)? }
+    return 2
+  }
+  for slot in p.slots { if cur.end[slot] == 0usize { return 0 } }
+  for i in 0usize..p.slots.len() {
+    let k = p.slots[i]
+    (inout writer).labeled(p.labels[i],s,cur.start[k],cur.end[k])?
+  }
+  (inout writer).push(125u8)?
+  if !join { (inout writer).push(10u8)? }
+  2
+}
+
+struct Pair {
+  key: USize
+  key_end: USize
+  value: USize
+  value_end: USize
+}
+
+// Store offsets until the closing bracket is validated. Repeated keys
+// overwrite their previous value without changing the output order.
+pub fn from_entries(ref s: Reader, from: USize, limit: USize, ref plan: Plan,
+  join: Bool, inout writer: Writer) io fails String -> Bool {
+  let start = skip(s, from, limit)
+  if start >= limit || byte(s, start) != 91u8 { return false }
+  var pos = skip(s, start + 1usize, limit)
+  var pairs: List[Pair] = List.empty()
+  var index: Map[String, USize] = Map.empty()
+  var cur = Cursor(sample: [0u64; 64], strings: 0usize, stage: 0, learn: false, shape: new_shape(), anchor: 0usize, pos: pos, seen: 0u64, start: [0usize; 32], end: [0usize; 32])
+  if pos >= limit { return false }
+  if byte(s, pos) != 93u8 {
+    loop {
+      cur.pos = pos
+      cur.seen = 0u64
+      cur.end[1] = 0usize
+      cur.end[2] = 0usize
+      if !scan(s, limit, plan, 0usize, 0usize, inout cur) { return false }
+      if cur.end[1] == 0usize || cur.end[2] == 0usize || byte(s, cur.start[1]) != 34u8 { return false }
+      let name = s.slice(cur.start[1], cur.end[1])
+      let item = Pair(key: cur.start[1], key_end: cur.end[1], value: cur.start[2], value_end: cur.end[2])
+      match index.get(name) {
+        .some(i) { pairs[i] = item }
+        .none {
+          (inout index).set(name, pairs.len())
+          (inout pairs).push(item)
+        }
+      }
+      pos = skip(s, cur.pos, limit)
+      if pos >= limit { return false }
+      if byte(s, pos) == 93u8 { break }
+      if byte(s, pos) != 44u8 { return false }
+      pos = skip(s, pos + 1usize, limit)
+    }
+  }
+  if skip(s, pos + 1usize, limit) != limit { return false }
+  (inout writer).push(123u8)?
+  for i in 0usize..pairs.len() {
+    let item = pairs[i]
+    if i != 0usize { (inout writer).push(44u8)? }
+    (inout writer).range(s, item.key, item.key_end)?
+    (inout writer).push(58u8)?
+    (inout writer).range(s, item.value, item.value_end)?
+  }
+  (inout writer).push(125u8)?
+  if !join { (inout writer).push(10u8)? }
+  true
+}

@@ -1,0 +1,472 @@
+module sweatc.stress
+
+use std.rt (
+  syscall, argv, exit, int_from_ptr, load_u8, load_u32, load_u64,
+  store_u32, store_u64, to_int, to_u32, to_u64, to_usize
+)
+use sweatc.host (
+  HOST_AARCH64, SYS_EXECVEAT, SYS_EXECVE, SYS_FCNTL, SYS_GETPID, SYS_GETPPID,
+  SYS_READ, SYS_PIPE2, SYS_DUP3, SYS_WAIT4, SYS_PRCTL, SYS_CLOCK_GETTIME, SYS_KILL
+)
+use sweatc.sys (ptr_add, EINTR, O_CLOEXEC, close_fd, fork_process, write_all)
+use sweatc.mem (
+  Arena, Str, ByteBuf, arena_alloc, arena_calloc, bbuf_new, bbuf_lit, bbuf_push, bbuf_u64_dec,
+  bbuf_i64_dec, bbuf_as_cstr, memcpy_raw, str_from_cstr, str_lit, str_eq_lit, write_lit
+)
+use sweatc.diag (json_push_str)
+use sweatc.process (build_envp_arr)
+
+const LOG_BYTES: USize = 16384usize
+
+pub struct StressOptions {
+  pub enabled: Bool
+  pub keep_going: Bool
+  repeats: USize
+  jobs: USize
+  timeout_ms: USize
+  invalid: Bool
+}
+
+pub fn stress_new() -> StressOptions {
+  StressOptions(enabled: false, keep_going: false, repeats: 0usize, jobs: 0usize, timeout_ms: 0usize, invalid: false)
+}
+
+fn positive(s: Str, maximum: USize) unsafe -> USize {
+  var n = 0usize
+  var i = 0usize
+  while i < s.len {
+    let digit = load_u8(s.ptr, i)
+    if digit < 48u8 || digit > 57u8 { return 0usize }
+    n = n * 10usize + to_usize(digit - 48u8)
+    if n > maximum { return 0usize }
+    i += 1usize
+  }
+  n
+}
+
+pub fn stress_parse_arg(inout o: StressOptions, arg: Str, inout ai: USize, ac: USize) unsafe -> Bool {
+  if str_eq_lit(arg, "--stress") {
+    if o.enabled { o.invalid = true }
+    o.enabled = true
+    return true
+  }
+  if str_eq_lit(arg, "--keep-going") {
+    if o.keep_going { o.invalid = true }
+    o.keep_going = true
+    return true
+  }
+  let repeats = str_eq_lit(arg, "--repeat")
+  let jobs = str_eq_lit(arg, "--jobs")
+  if !repeats && !jobs && !str_eq_lit(arg, "--timeout-ms") { return false }
+  if ai + 1usize >= ac {
+    o.invalid = true
+    return true
+  }
+  ai += 1usize
+  let value = str_from_cstr(argv(ai))
+  if repeats {
+    if o.repeats != 0usize { o.invalid = true }
+    o.repeats = positive(value, 100000usize)
+    if o.repeats == 0usize { o.invalid = true }
+  } else if jobs {
+    if o.jobs != 0usize { o.invalid = true }
+    o.jobs = positive(value, 64usize)
+    if o.jobs == 0usize { o.invalid = true }
+  } else {
+    if o.timeout_ms != 0usize { o.invalid = true }
+    o.timeout_ms = positive(value, 86400000usize)
+    if o.timeout_ms == 0usize { o.invalid = true }
+  }
+  true
+}
+
+pub fn stress_validate(ref o: StressOptions, test_cmd: Bool, unsupported: Bool) unsafe io -> Bool {
+  if o.invalid || (!o.enabled && (o.jobs != 0usize || o.repeats != 0usize || o.timeout_ms != 0usize || o.keep_going)) {
+    write_lit(2, "sweat: use --stress [--repeat 1..100000] [--jobs 1..64] [--timeout-ms 1..86400000] [--keep-going] once each\n")
+    return false
+  }
+  if o.enabled && (!test_cmd || unsupported) {
+    write_lit(2, "sweat: --stress requires one native test package without coverage, --race, --sanitize, --fuzz or --affected\n")
+    return false
+  }
+  true
+}
+
+struct Worker {
+  pid: Int
+  reader: Int
+  exec_err: Int
+  pidfd: Int
+  iteration: USize
+  start: U64
+  log: RawPtr
+  total: USize
+}
+
+struct Report {
+  started: USize
+  passed: USize
+  failed: USize
+  timeouts: USize
+  peak: USize
+  first: USize
+  status: Int
+  output: Str
+  truncated: Bool
+  infra: Bool
+}
+
+fn now(ts: RawPtr) unsafe io -> U64 {
+  if syscall(SYS_CLOCK_GETTIME, 1, ts) < 0 { return 0u64 }
+  load_u64(ts, 0usize) * 1000000000u64 + load_u64(ts, 8usize)
+}
+
+// Give each repetition an independent process group, including the
+// children forked by the inline test harness. All internal descriptors
+// are close-on-exec. The executable's private pathname is already gone.
+fn launch(inout w: Worker, exe: Int, args: RawPtr, env: RawPtr, fallback: Str, scratch: RawPtr) unsafe io -> Bool {
+  if syscall(SYS_PIPE2, scratch, O_CLOEXEC) != 0 { return false }
+  let r = to_int(load_u32(scratch, 0usize))
+  let s = to_int(load_u32(scratch, 4usize))
+  if syscall(SYS_PIPE2, ptr_add(scratch, 8usize), O_CLOEXEC) != 0 {
+    close_fd(r)
+    close_fd(s)
+    return false
+  }
+  let er = to_int(load_u32(scratch, 8usize))
+  let es = to_int(load_u32(scratch, 12usize))
+  if syscall(SYS_FCNTL, r, 4, 2048) < 0 {
+    close_fd(r)
+    close_fd(s)
+    close_fd(er)
+    close_fd(es)
+    return false
+  }
+  let parent = syscall(SYS_GETPID)
+  let pid = fork_process()
+  if pid == 0 {
+    close_fd(r)
+    close_fd(er)
+    let setpgid = if HOST_AARCH64 { 154 } else { 109 }
+    let write_sys = if HOST_AARCH64 { 64 } else { 1 }
+    if syscall(SYS_PRCTL, 1, 9, 0, 0, 0) != 0 || syscall(SYS_GETPPID) != parent || syscall(setpgid, 0, 0) != 0 {
+      let _ = syscall(write_sys, es, str_lit("e").ptr, 1)
+      exit(127i32)
+    }
+    var image = exe
+    if image <= 2 {
+      image = syscall(SYS_FCNTL, exe, 1030, 3)
+      if image < 0 {
+        let _ = syscall(write_sys, es, str_lit("e").ptr, 1)
+        exit(127i32)
+      }
+    }
+    if s != 1 && syscall(SYS_DUP3, s, 1, 0) < 0 {
+      let _ = syscall(write_sys, es, str_lit("e").ptr, 1)
+      exit(127i32)
+    }
+    if s != 2 && syscall(SYS_DUP3, s, 2, 0) < 0 {
+      let _ = syscall(write_sys, es, str_lit("e").ptr, 1)
+      exit(127i32)
+    }
+    if s <= 2 {
+      if syscall(SYS_FCNTL, s, 2, 0) < 0 {
+        let _ = syscall(write_sys, es, str_lit("e").ptr, 1)
+        exit(127i32)
+      }
+    } else { close_fd(s) }
+    let rc = syscall(SYS_EXECVEAT, image, str_lit("").ptr, args, env, 4096)
+    if rc == -38 || rc == -2 { let _ = syscall(SYS_EXECVE, fallback.ptr, args, env) }
+    let _ = syscall(write_sys, es, str_lit("e").ptr, 1)
+    exit(127i32)
+  }
+  close_fd(s)
+  close_fd(es)
+  if pid < 0 {
+    close_fd(r)
+    close_fd(er)
+    return false
+  }
+  w.pid = pid
+  w.reader = r
+  w.exec_err = er
+  w.pidfd = syscall(434, pid, 0)
+  w.total = 0usize
+  true
+}
+
+// Fairness bound for a continuously writing worker. A wrapping buffer
+// keeps the latest assertion/backtrace without allocating per repetition.
+fn drain(inout w: Worker, budget: USize) unsafe io -> Bool {
+  var left = budget
+  while w.reader >= 0 && left > 0usize {
+    let pos = w.total % LOG_BYTES
+    let n = syscall(SYS_READ, w.reader, ptr_add(w.log, pos), LOG_BYTES - pos)
+    if n == -11 { return true }
+    if n == -EINTR { return true }
+    if n < 0 { return false }
+    if n == 0 {
+      close_fd(w.reader)
+      w.reader = -1
+      break
+    }
+    w.total += to_usize(n)
+    if to_usize(n) >= left { break }
+    left -= to_usize(n)
+  }
+  true
+}
+
+fn save_failure(inout r: Report, ref w: Worker, status: Int) unsafe -> Unit {
+  if r.first > 0usize { return }
+  r.first = w.iteration
+  r.status = status
+  r.truncated = w.total > LOG_BYTES
+  if !r.truncated {
+    memcpy_raw(r.output.ptr, w.log, w.total)
+    r.output.len = w.total
+  } else {
+    let pos = w.total % LOG_BYTES
+    memcpy_raw(r.output.ptr, ptr_add(w.log, pos), LOG_BYTES - pos)
+    memcpy_raw(ptr_add(r.output.ptr, LOG_BYTES - pos), w.log, pos)
+    r.output.len = LOG_BYTES
+  }
+}
+
+// Reap the group leader before reusing a slot. As a subreaper we can
+// also wait for any interrupted inline-test child in this group.
+fn terminate(pid: Int, scratch: RawPtr) unsafe io -> Unit {
+  // Stop the leader first so it cannot create more children between
+  // the group signal and delivery. Keep the PID pinned until both calls.
+  let _ = syscall(SYS_KILL, pid, 9)
+  let _ = syscall(SYS_KILL, -pid, 9)
+  var rc = syscall(SYS_WAIT4, pid, scratch, 0, 0)
+  while rc == -EINTR { rc = syscall(SYS_WAIT4, pid, scratch, 0, 0) }
+  loop {
+    rc = syscall(SYS_WAIT4, -pid, scratch, 0, 0)
+    if rc < 0 && rc != -EINTR { break }
+  }
+}
+
+// Set up a pair of poll entries per slot. On kernels without pidfds the
+// read pipe still wakes the loop and a short timer covers early closes.
+fn set_poll(p: RawPtr, fd: Int) unsafe -> Unit {
+  let value = if fd < 0 { 0xffffffffu32 } else { to_u32(fd) }
+  store_u32(p, 0usize, value)
+  store_u32(p, 4usize, 1u32)
+}
+
+fn report(inout a: Arena, ref r: Report, ref opts: StressOptions, tests: USize, elapsed: U64, json: Bool) unsafe io -> Int {
+  let ok = !r.infra && r.failed == 0usize && r.passed == opts.repeats
+  var b = bbuf_new(inout a, 512usize)
+  if json {
+    bbuf_lit(inout a, inout b, "{\"kind\":\"stress_summary\",\"ok\":")
+    if ok { bbuf_lit(inout a, inout b, "true") }
+    else { bbuf_lit(inout a, inout b, "false") }
+    bbuf_lit(inout a, inout b, ",\"testsPerRun\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(tests))
+    bbuf_lit(inout a, inout b, ",\"repeat\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(opts.repeats))
+    bbuf_lit(inout a, inout b, ",\"jobs\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(opts.jobs))
+    bbuf_lit(inout a, inout b, ",\"timeoutMs\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(opts.timeout_ms))
+    bbuf_lit(inout a, inout b, ",\"peakJobs\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(r.peak))
+    bbuf_lit(inout a, inout b, ",\"started\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(r.started))
+    bbuf_lit(inout a, inout b, ",\"passed\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(r.passed))
+    bbuf_lit(inout a, inout b, ",\"failed\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(r.failed))
+    bbuf_lit(inout a, inout b, ",\"timedOut\":")
+    bbuf_u64_dec(inout a, inout b, to_u64(r.timeouts))
+    bbuf_lit(inout a, inout b, ",\"elapsedNs\":")
+    bbuf_u64_dec(inout a, inout b, elapsed)
+    if opts.keep_going && r.started > 0usize {
+      let fpct10 = (to_u64(r.failed) * 1000u64) / to_u64(r.started)
+      bbuf_lit(inout a, inout b, ",\"flakePct\":")
+      bbuf_u64_dec(inout a, inout b, fpct10 / 10u64)
+      bbuf_push(inout a, inout b, 46u8)
+      bbuf_u64_dec(inout a, inout b, fpct10 % 10u64)
+    }
+    if r.infra { bbuf_lit(inout a, inout b, ",\"runnerError\":true") }
+    if r.first != 0usize {
+      bbuf_lit(inout a, inout b, ",\"firstFailure\":{\"iteration\":")
+      bbuf_u64_dec(inout a, inout b, to_u64(r.first))
+      bbuf_lit(inout a, inout b, ",\"exitCode\":")
+      bbuf_i64_dec(inout a, inout b, r.status)
+      if r.truncated { bbuf_lit(inout a, inout b, ",\"truncated\":true") }
+      bbuf_lit(inout a, inout b, ",\"output\":")
+      json_push_str(inout a, inout b, r.output)
+      bbuf_lit(inout a, inout b, "}")
+    }
+    bbuf_lit(inout a, inout b, "}\n")
+    let _ = write_all(1, b.ptr, b.len)
+  } else {
+    bbuf_lit(inout a, inout b, "stress runs passed ")
+    bbuf_u64_dec(inout a, inout b, to_u64(r.passed))
+    bbuf_lit(inout a, inout b, ", failed ")
+    bbuf_u64_dec(inout a, inout b, to_u64(r.failed))
+    bbuf_lit(inout a, inout b, ", timed out ")
+    bbuf_u64_dec(inout a, inout b, to_u64(r.timeouts))
+    bbuf_lit(inout a, inout b, ", skipped ")
+    bbuf_u64_dec(inout a, inout b, to_u64(opts.repeats - r.started))
+    bbuf_lit(inout a, inout b, ", peak jobs ")
+    bbuf_u64_dec(inout a, inout b, to_u64(r.peak))
+    bbuf_lit(inout a, inout b, ", elapsed ms ")
+    bbuf_u64_dec(inout a, inout b, elapsed / 1000000u64)
+    if opts.keep_going && r.started > 0usize {
+      let fpct10 = (to_u64(r.failed) * 1000u64) / to_u64(r.started)
+      bbuf_lit(inout a, inout b, ", flake rate ")
+      bbuf_u64_dec(inout a, inout b, fpct10 / 10u64)
+      bbuf_push(inout a, inout b, 46u8)
+      bbuf_u64_dec(inout a, inout b, fpct10 % 10u64)
+      bbuf_lit(inout a, inout b, "%")
+    }
+    bbuf_lit(inout a, inout b, "\n")
+    if r.first != 0usize {
+      bbuf_lit(inout a, inout b, "first failure in repetition ")
+      bbuf_u64_dec(inout a, inout b, to_u64(r.first))
+      bbuf_lit(inout a, inout b, ", exit ")
+      bbuf_i64_dec(inout a, inout b, r.status)
+      if r.truncated { bbuf_lit(inout a, inout b, " (last 16 KiB)") }
+      bbuf_lit(inout a, inout b, "\n")
+    }
+    let _ = write_all(2, b.ptr, b.len)
+    if r.output.len > 0usize { let _ = write_all(2, r.output.ptr, r.output.len) }
+  }
+  if r.infra {
+    write_lit(2, "sweat test --stress: failed to launch, monitor or reap a worker\n")
+    return 2
+  }
+  if ok { 0 } else { 1 }
+}
+
+pub fn stress_run(inout a: Arena, exe: Int, options: StressOptions, tests: USize, json: Bool) unsafe io -> Int {
+  var opts = options
+  if opts.repeats == 0usize { opts.repeats = 100usize }
+  if opts.jobs == 0usize { opts.jobs = 1usize }
+  if opts.jobs > opts.repeats { opts.jobs = opts.repeats }
+  if opts.timeout_ms == 0usize { opts.timeout_ms = 60000usize }
+  let timeout = to_u64(opts.timeout_ms) * 1000000u64
+  let scratch = arena_alloc(inout a, 32usize)
+  let polls = arena_alloc(inout a, opts.jobs * 16usize)
+  let args = arena_calloc(inout a, 16usize)
+  // The native test harness tries to unlink argv[0]. An empty string
+  // leaves no pathname it could unlink when repeated by multiple workers.
+  store_u64(args, 0usize, to_u64(int_from_ptr(str_lit("").ptr)))
+  let env = build_envp_arr(inout a)
+  var path = bbuf_new(inout a, 64usize)
+  bbuf_lit(inout a, inout path, "/proc/")
+  bbuf_i64_dec(inout a, inout path, syscall(SYS_GETPID))
+  bbuf_lit(inout a, inout path, "/fd/")
+  bbuf_i64_dec(inout a, inout path, exe)
+  let fallback = bbuf_as_cstr(inout a, inout path)
+  var r = Report(started: 0usize, passed: 0usize, failed: 0usize, timeouts: 0usize,
+    peak: 0usize, first: 0usize, status: 0, truncated: false, infra: false,
+    output: Str(ptr: arena_alloc(inout a, LOG_BYTES), len: 0usize))
+  let empty = Worker(pid: 0, reader: -1, exec_err: -1, pidfd: -1, start: 0u64, iteration: 0usize, log: scratch, total: 0usize)
+  var workers: [Worker; 64] = [empty; 64]
+  var i = 0usize
+  while i < opts.jobs {
+    workers[i].log = arena_alloc(inout a, LOG_BYTES)
+    i += 1usize
+  }
+  let started_at = now(scratch)
+  if started_at == 0u64 || syscall(SYS_PRCTL, 36, 1, 0, 0, 0) != 0 { r.infra = true }
+  var active = 0usize
+  let ppoll = if HOST_AARCH64 { 73 } else { 271 }
+  loop {
+    i = 0usize
+    while !r.infra && (r.failed == 0usize || opts.keep_going) && i < opts.jobs && r.started < opts.repeats {
+      if workers[i].pid == 0 {
+        workers[i].start = now(scratch)
+        if workers[i].start == 0u64 || !launch(inout workers[i], exe, args, env, fallback, scratch) {
+          r.infra = true
+          break
+        }
+        r.started += 1usize
+        workers[i].iteration = r.started
+        active += 1usize
+        if active > r.peak { r.peak = active }
+      }
+      i += 1usize
+    }
+    if active == 0usize { break }
+    var delay = timeout
+    let current = now(scratch)
+    if current == 0u64 { r.infra = true }
+    i = 0usize
+    while i < opts.jobs {
+      let w = workers[i]
+      set_poll(ptr_add(polls, i * 16usize), w.reader)
+      set_poll(ptr_add(polls, i * 16usize + 8usize), w.pidfd)
+      if w.pid > 0 {
+        let end = w.start + timeout
+        if end <= current { delay = 0u64 }
+        else if end - current < delay { delay = end - current }
+        if w.pidfd < 0 && delay > 1000000u64 { delay = 1000000u64 }
+      }
+      i += 1usize
+    }
+    if !r.infra {
+      store_u64(scratch, 0usize, delay / 1000000000u64)
+      store_u64(scratch, 8usize, delay % 1000000000u64)
+      let ready = syscall(ppoll, polls, opts.jobs * 2usize, scratch, 0, 8)
+      if ready < 0 && ready != -EINTR { r.infra = true }
+    }
+    let checked = now(scratch)
+    if checked == 0u64 { r.infra = true }
+    i = 0usize
+    while i < opts.jobs {
+      let pid = workers[i].pid
+      if pid > 0 {
+        let events = load_u32(polls, i * 16usize + 4usize) | load_u32(polls, i * 16usize + 12usize)
+        let expired = checked >= workers[i].start + timeout
+        if r.infra || expired || workers[i].pidfd < 0 || events > 65535u32 {
+          if !drain(inout workers[i], 65536usize) { r.infra = true }
+          var done = syscall(SYS_WAIT4, pid, scratch, 1, 0)
+          while done == -EINTR { done = syscall(SYS_WAIT4, pid, scratch, 1, 0) }
+          if done != 0 || expired || r.infra {
+            var status = 127
+            if done == pid {
+              let value = to_int(load_u32(scratch, 0usize))
+              let signal = value & 127
+              if signal == 0 { status = (value >> 8) & 255 } else { status = 128 + signal }
+              if workers[i].exec_err >= 0 {
+                let en = syscall(SYS_READ, workers[i].exec_err, scratch, 1)
+                if en > 0 { r.infra = true }
+              }
+            } else if done == 0 {
+              terminate(pid, scratch)
+              if expired {
+                r.timeouts += 1usize
+                status = 124
+              }
+            } else { r.infra = true }
+            if !drain(inout workers[i], 1048576usize) { r.infra = true }
+            if status == 0 { r.passed += 1usize }
+            else {
+              r.failed += 1usize
+              save_failure(inout r, workers[i], status)
+            }
+            close_fd(workers[i].reader)
+            if workers[i].exec_err >= 0 { close_fd(workers[i].exec_err) }
+            close_fd(workers[i].pidfd)
+            workers[i].reader = -1
+            workers[i].exec_err = -1
+            workers[i].pidfd = -1
+            workers[i].pid = 0
+            active -= 1usize
+          }
+        }
+      }
+      i += 1usize
+    }
+  }
+  let end = now(scratch)
+  if end < started_at { r.infra = true }
+  let elapsed = if end >= started_at { end - started_at } else { 0u64 }
+  report(inout a, r, opts, tests, elapsed, json)
+}

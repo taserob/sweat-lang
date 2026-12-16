@@ -1,0 +1,485 @@
+module concurrency_check
+
+use std.rt (to_u64, wrapping_add, wrapping_mul)
+use std.thread (SyncMutex)
+
+@derive(Eq)
+pub enum CheckError {
+  capacity
+  bad_task
+  bad_lock
+  bad_cell
+  not_owner
+  blocked_task
+  finished_task
+  held_lock
+  explicit_finish
+  bad_replay
+}
+
+@derive(Eq)
+pub enum Kind {
+  read
+  write
+  acquire
+  release
+  join
+  finish
+}
+
+pub struct Event {
+  pub kind: Kind
+  pub target: USize
+  pub site: USize
+}
+
+pub fn event(kind: Kind, target: USize, site: USize) -> Event {
+  Event(kind: kind, target: target, site: site)
+}
+
+pub struct Conflict {
+  pub prior_task: USize
+  pub prior: Event
+  pub task: USize
+  pub current: Event
+}
+
+pub struct Wait {
+  pub task: USize
+  pub owner: USize
+  pub request: Event
+}
+
+pub enum Outcome {
+  accepted
+  race(Conflict)
+  blocked(USize)
+  cycle(USize)
+}
+
+// Keep one epoch per task and access kind. A later reader must not
+// hide a concurrent writer, nor erase a different reader's history.
+struct Access {
+  read_time: USize
+  read_site: USize
+  write_time: USize
+  write_site: USize
+}
+
+fn blank() -> Access {
+  Access(read_time: 0usize, read_site: 0usize, write_time: 0usize, write_site: 0usize)
+}
+
+fn zeros(n: USize) -> List[USize] {
+  var values: List[USize] = List.empty()
+  for _ in 0usize..n { (inout values).push(0usize) }
+  values
+}
+
+// Row i is task i's clock. Row tasks+k is lock k's last release.
+// Owner == tasks means free. Pending kind finish means no pending wait.
+pub struct Detector {
+  tasks: USize
+  cells: USize
+  clock: List[USize]
+  accesses: List[Access]
+  owners: List[USize]
+  held: List[USize]
+  pending: List[Event]
+  done: List[Bool]
+}
+
+impl Detector {
+  pub fn new(tasks: USize, locks: USize, cells: USize) fails CheckError -> Detector {
+    if tasks == 0usize || tasks > 128usize || locks > 65536usize || cells > 65536usize {
+      fail CheckError.capacity
+    }
+    if tasks * (tasks + locks + cells) > 1048576usize { fail CheckError.capacity }
+    var owners: List[USize] = List.empty()
+    var pending: List[Event] = List.empty()
+    var done: List[Bool] = List.empty()
+    var accesses: List[Access] = List.empty()
+    for _ in 0usize..locks { (inout owners).push(tasks) }
+    for _ in 0usize..tasks {
+      (inout pending).push(event(Kind.finish, 0usize, 0usize))
+      (inout done).push(false)
+    }
+    for _ in 0usize..tasks * cells { (inout accesses).push(blank()) }
+    Detector(tasks: tasks, cells: cells, clock: zeros(tasks * (tasks + locks)),
+      accesses: accesses, owners: owners, held: zeros(tasks), pending: pending, done: done)
+  }
+
+  fn reset(inout self) {
+    for i in 0usize..self.clock.len() { self.clock[i] = 0usize }
+    for i in 0usize..self.accesses.len() { self.accesses[i] = blank() }
+    for i in 0usize..self.owners.len() { self.owners[i] = self.tasks }
+    for i in 0usize..self.tasks {
+      self.held[i] = 0usize
+      self.pending[i] = event(Kind.finish, 0usize, 0usize)
+      self.done[i] = false
+    }
+  }
+
+  fn check_resource(ref self, e: Event) fails CheckError -> Unit {
+    if e.kind == Kind.read || e.kind == Kind.write {
+      if e.target >= self.cells { fail CheckError.bad_cell }
+    } else if e.kind == Kind.acquire || e.kind == Kind.release {
+      if e.target >= self.owners.len() { fail CheckError.bad_lock }
+    } else if e.kind == Kind.join && e.target >= self.tasks { fail CheckError.bad_task }
+  }
+
+  fn blocker(ref self, e: Event) -> USize {
+    if e.kind == Kind.acquire { return self.owners[e.target] }
+    if e.kind == Kind.join && !self.done[e.target] { return e.target }
+    self.tasks
+  }
+
+  /// Report only currently blocked waits. Lock handoff changes the
+  /// owner without needing to rewrite every waiting task's edge.
+  pub fn waits(ref self) -> List[Wait] {
+    var edges: List[Wait] = List.empty()
+    for task in 0usize..self.tasks {
+      let e = self.pending[task]
+      let owner = self.blocker(e)
+      if owner != self.tasks {
+        (inout edges).push(Wait(task: task, owner: owner, request: e))
+      }
+    }
+    edges
+  }
+
+  /// Withdraw a blocked attempt, e.g. after a timeout or cancellation.
+  pub fn cancel_wait(inout self, task: USize) fails CheckError -> Unit {
+    if task >= self.tasks { fail CheckError.bad_task }
+    self.pending[task] = event(Kind.finish, 0usize, 0usize)
+  }
+
+  fn merge(inout self, row: USize, source: USize) {
+    for i in 0usize..self.tasks {
+      let value = self.clock[source * self.tasks + i]
+      let pos = row * self.tasks + i
+      if value > self.clock[pos] { self.clock[pos] = value }
+    }
+  }
+
+  fn access(inout self, task: USize, e: Event) -> Outcome {
+    let base = e.target * self.tasks
+    let row = task * self.tasks
+    let time = self.clock[row + task]
+    var updated = self.accesses[base + task]
+    if e.kind == Kind.write {
+      updated.write_time = time
+      updated.write_site = e.site
+    } else {
+      updated.read_time = time
+      updated.read_site = e.site
+    }
+    self.accesses[base + task] = updated
+    for i in 0usize..self.tasks {
+      let known = self.clock[row + i]
+      let other = self.accesses[base + i]
+      if other.write_time > known {
+        return Outcome.race(Conflict(prior_task: i, prior: event(Kind.write, e.target, other.write_site), task: task, current: e))
+      }
+      if e.kind == Kind.write && other.read_time > known {
+        return Outcome.race(Conflict(prior_task: i, prior: event(Kind.read, e.target, other.read_site), task: task, current: e))
+      }
+    }
+    Outcome.accepted
+  }
+
+  /// Record one event in execution order. Blocked and cyclic attempts
+  /// leave the request pending. Retry it when ready or cancel it.
+  pub fn observe(inout self, task: USize, e: Event) fails CheckError -> Outcome {
+    if task >= self.tasks { fail CheckError.bad_task }
+    if self.done[task] { fail CheckError.finished_task }
+    self.check_resource(e)?
+    let pending = self.pending[task]
+    if pending.kind != Kind.finish && (pending.kind != e.kind || pending.target != e.target) {
+      fail CheckError.blocked_task
+    }
+    let owner = self.blocker(e)
+    if owner != self.tasks {
+      self.pending[task] = e
+      var cursor = owner
+      // Each task can block on one operation. A chain entering a
+      // preexisting cycle elsewhere must also terminate this walk.
+      for _ in 0usize..self.tasks {
+        if cursor == task { return Outcome.cycle(owner) }
+        cursor = self.blocker(self.pending[cursor])
+        if cursor == self.tasks { break }
+      }
+      return Outcome.blocked(owner)
+    }
+    if e.kind == Kind.release && self.owners[e.target] != task { fail CheckError.not_owner }
+    if e.kind == Kind.finish && self.held[task] != 0usize { fail CheckError.held_lock }
+    let index = task * self.tasks + task
+    if self.clock[index] == 0xffffffffffffffffusize { fail CheckError.capacity }
+    self.clock[index] += 1usize
+    if e.kind == Kind.read || e.kind == Kind.write { return (inout self).access(task, e) }
+    if e.kind == Kind.acquire {
+      (inout self).merge(task, self.tasks + e.target)
+      self.owners[e.target] = task
+      self.held[task] += 1usize
+    } else if e.kind == Kind.release {
+      (inout self).merge(self.tasks + e.target, task)
+      self.owners[e.target] = self.tasks
+      self.held[task] -= 1usize
+    } else if e.kind == Kind.join {
+      (inout self).merge(task, e.target)
+    } else {
+      self.done[task] = true
+    }
+    self.pending[task] = event(Kind.finish, 0usize, 0usize)
+    Outcome.accepted
+  }
+}
+
+/// A task ID per completed event. Nonempty waits mean deadlock.
+/// The first race and a subsequent deadlock can coexist.
+pub struct Run {
+  pub schedule: List[USize]
+  pub race: Option[Conflict]
+  pub waits: List[Wait]
+}
+
+pub struct Exploration {
+  pub schedules: USize
+  pub exhaustive: Bool
+  pub racing: USize
+  pub deadlocked: USize
+  pub first_race: Option[Run]
+  pub first_deadlock: Option[Run]
+}
+
+struct Search {
+  detector: Detector
+  positions: List[USize]
+  schedule: List[USize]
+  steps: USize
+  alternate_depth: USize
+  alternate_task: USize
+  first: Option[Conflict]
+}
+
+@derive(Eq)
+enum Mode {
+  enumerate
+  random
+  replay
+}
+
+fn prepare(ref scripts: List[List[Event]], locks: USize, cells: USize) fails CheckError -> Search {
+  let detector = Detector.new(scripts.len(), locks, cells)?
+  var count = 0usize
+  for script in scripts {
+    if script.len() > 65536usize - count { fail CheckError.capacity }
+    count += script.len()
+    for e in script {
+      if e.kind == Kind.finish { fail CheckError.explicit_finish }
+      detector.check_resource(e)?
+    }
+  }
+  Search(detector: detector, positions: zeros(scripts.len()), schedule: zeros(count),
+    steps: 0usize, alternate_depth: 0usize, alternate_task: scripts.len(), first: Option.none)
+}
+
+impl Search {
+  fn snapshot(ref self) -> Run {
+    var path: List[USize] = List.empty()
+    for i in 0usize..self.steps { (inout path).push(self.schedule[i]) }
+    Run(schedule: path, race: self.first, waits: self.detector.waits())
+  }
+
+  fn ready(ref self, ref scripts: List[List[Event]], task: USize) -> Bool {
+    let pos = self.positions[task]
+    if pos == scripts[task].len() { return false }
+    self.detector.blocker(scripts[task][pos]) == scripts.len()
+  }
+
+  fn run(inout self, ref scripts: List[List[Event]], mode: Mode, seed: U64, fixed: USize) fails CheckError -> Unit {
+    let n = scripts.len()
+    if self.steps > 0usize { (inout self.detector).reset() }
+    self.steps = 0usize
+    self.first = Option.none
+    self.alternate_task = n
+    var random = seed
+    for i in 0usize..n {
+      self.positions[i] = 0usize
+      if scripts[i].len() == 0usize {
+        let _ = (inout self.detector).observe(i, event(Kind.finish, 0usize, 0usize))?
+      }
+    }
+    while self.steps < self.schedule.len() {
+      var pick = n
+      if self.steps < fixed {
+        pick = self.schedule[self.steps]
+        if pick >= n || !self.ready(scripts, pick) { fail CheckError.bad_replay }
+      }
+      // Iterative depth-first search. Record the deepest choice that
+      // has a larger ready sibling. Recompute ancestors during replay.
+      var available = 0usize
+      for i in 0usize..n {
+        if !self.ready(scripts, i) { continue }
+        if mode == Mode.random {
+          available += 1usize
+          // SplitMix64, deterministic reservoir sampling over ready tasks.
+          random = wrapping_add(random, 0x9e3779b97f4a7c15u64)
+          var z = random
+          z = wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+          z = wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+          z = z ^ (z >> 31u64)
+          if z % to_u64(available) == 0u64 { pick = i }
+        } else if pick == n {
+          if mode == Mode.replay { fail CheckError.bad_replay }
+          pick = i
+        } else if i > pick && mode == Mode.enumerate {
+          self.alternate_depth = self.steps
+          self.alternate_task = i
+          break
+        }
+      }
+      if pick == n {
+        // No task can advance. Materialize every remaining wait edge
+        // without including unsuccessful attempts in the replay path.
+        for i in 0usize..n {
+          let pos = self.positions[i]
+          if pos < scripts[i].len() {
+            let _ = (inout self.detector).observe(i, scripts[i][pos])?
+          }
+        }
+        break
+      }
+      self.schedule[self.steps] = pick
+      self.steps += 1usize
+      let e = scripts[pick][self.positions[pick]]
+      let outcome = (inout self.detector).observe(pick, e)?
+      match outcome {
+        .race(c) { if self.first.is_none() { self.first = Option.some(c) } }
+        _ {}
+      }
+      self.positions[pick] += 1usize
+      if self.positions[pick] == scripts[pick].len() {
+        let _ = (inout self.detector).observe(pick, event(Kind.finish, 0usize, 0usize))?
+      }
+    }
+    if mode == Mode.replay && self.steps != fixed { fail CheckError.bad_replay }
+  }
+}
+
+/// Replay exactly one complete or deadlocked path. Reject prefixes,
+/// extra choices and attempts to schedule an unavailable task.
+pub fn replay(ref scripts: List[List[Event]], locks: USize, cells: USize, ref path: List[USize]) fails CheckError -> Run {
+  var s = prepare(scripts, locks, cells)?
+  if path.len() > s.schedule.len() { fail CheckError.bad_replay }
+  for i in 0usize..path.len() { s.schedule[i] = path[i] }
+  (inout s).run(scripts, Mode.replay, 0u64, path.len())?
+  s.snapshot()
+}
+
+pub fn seeded(ref scripts: List[List[Event]], locks: USize, cells: USize, seed: U64) fails CheckError -> Run {
+  var s = prepare(scripts, locks, cells)?
+  (inout s).run(scripts, Mode.random, seed, 0usize)?
+  s.snapshot()
+}
+
+/// Bound the number of terminal schedules visited. The scratch space is
+/// reused between paths. Only the first witnesses copy their schedules.
+pub fn explore(ref scripts: List[List[Event]], locks: USize, cells: USize, budget: USize) fails CheckError -> Exploration {
+  if budget == 0usize { fail CheckError.capacity }
+  var s = prepare(scripts, locks, cells)?
+  var result = Exploration(schedules: 0usize, exhaustive: false, racing: 0usize, deadlocked: 0usize,
+    first_race: Option.none, first_deadlock: Option.none)
+  var fixed = 0usize
+  while result.schedules < budget {
+    (inout s).run(scripts, Mode.enumerate, 0u64, fixed)?
+    result.schedules += 1usize
+    if !s.first.is_none() {
+      result.racing += 1usize
+      if result.first_race.is_none() { result.first_race = Option.some(s.snapshot()) }
+    }
+    if s.steps < s.schedule.len() {
+      result.deadlocked += 1usize
+      if result.first_deadlock.is_none() { result.first_deadlock = Option.some(s.snapshot()) }
+    }
+    if s.alternate_task == scripts.len() {
+      result.exhaustive = true
+      break
+    }
+    s.schedule[s.alternate_depth] = s.alternate_task
+    fixed = s.alternate_depth + 1usize
+  }
+  result
+}
+
+/// Share one monitor between native threads. Its internal lock only
+/// serializes diagnostics and contributes no modeled happens-before edge.
+pub struct Monitor {
+  state: SyncMutex[Detector]
+}
+
+impl Monitor {
+  pub fn new(tasks: USize, locks: USize, cells: USize) fails CheckError -> Monitor {
+    let d = Detector.new(tasks, locks, cells)?
+    Monitor(state: SyncMutex.new(d))
+  }
+
+  // Temporarily leave an empty placeholder under the lock so the local
+  // detector is the sole owner of each copy-on-write buffer.
+  fn take_locked(ref self) -> Detector {
+    let d = self.state.get()
+    self.state.set(Detector(tasks: 0usize, cells: 0usize, clock: List.empty(),
+        accesses: List.empty(), owners: List.empty(), held: List.empty(),
+        pending: List.empty(), done: List.empty()))
+    d
+  }
+
+  // Drop all local references before releasing the lock. A waiting
+  // thread can then mutate the buffers in place even under contention.
+  fn observe_locked(ref self, task: USize, e: Event) -> Result[Outcome, CheckError] {
+    var d = self.take_locked()
+    let result = (inout d).observe(task, e)
+    self.state.set(d)
+    result
+  }
+
+  fn cancel_locked(ref self, task: USize) -> Result[Unit, CheckError] {
+    var d = self.take_locked()
+    let result = (inout d).cancel_wait(task)
+    self.state.set(d)
+    result
+  }
+
+  pub fn observe(ref self, task: USize, e: Event) fails CheckError -> Outcome {
+    self.state.lock()
+    let result = self.observe_locked(task, e)
+    self.state.unlock()
+    result?
+  }
+
+  pub fn cancel_wait(ref self, task: USize) fails CheckError -> Unit {
+    self.state.lock()
+    let result = self.cancel_locked(task)
+    self.state.unlock()
+    result?
+  }
+
+  pub fn waits(ref self) -> List[Wait] {
+    self.state.lock()
+    let edges = self.state.get().waits()
+    self.state.unlock()
+    edges
+  }
+}
+
+/// Graphviz DOT. All user-controlled values are unsigned integers.
+pub fn wait_graph(ref edges: List[Wait]) -> String {
+  var lines: List[String] = List.empty()
+  (inout lines).push("digraph waits " + r"{")
+  for e in edges {
+    let label = if e.request.kind == Kind.join { "join" } else { "lock" }
+    (inout lines).push("  task{e.task} -> task{e.owner} [label=\"{label} {e.request.target} at {e.request.site}\"];")
+  }
+  (inout lines).push(r"}")
+  lines.join("\n")
+}

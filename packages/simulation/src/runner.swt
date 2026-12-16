@@ -1,0 +1,312 @@
+module simulation.runner
+
+use simulation (Model, serve)
+use simulation.tape (Tape, Pick, MAX_CHOICES, MAX_STEPS, encode, decode, run_seed, draw)
+use std.env (args, var_opt)
+use std.io (println)
+use simulation.view (row, page)
+use std.fs (atomic_write)
+use std.strings (Builder)
+use std.rt (to_usize)
+
+struct Options {
+  runs: USize
+  steps: USize
+  trials: USize
+  seed: U64
+  bug: Bool
+  token: String
+  shrink: Bool
+  json: Bool
+  record: String
+  html: String
+  exhaustive: Bool
+  twice: Bool
+}
+
+fn options(ref av: List[String]) fails String -> Options {
+  var o = Options(runs: 50usize, steps: 32usize, trials: 1000usize, seed: 1u64, bug: false,
+    token: "", shrink: true, json: false, record: "", html: "", exhaustive: false, twice: false)
+  var i = 1usize
+  var variant = false
+  var generation = false
+  var no_shrink = false
+  var seen: List[String] = List.empty()
+  while i < av.len() {
+    let key = av[i]
+    for prior in seen { if key == prior { fail "duplicate option " + key } }
+    (inout seen).push(key)
+    i += 1usize
+    if key == "--json" { o.json = true; continue }
+    if key == "--twice" { o.twice = true; continue }
+    if key == "--exhaustive" { o.exhaustive = true; generation = true; continue }
+    if key == "--plant-bug" || key == "--fixed" {
+      if variant { fail "choose a single variant" }
+      variant = true
+      o.bug = key == "--plant-bug"
+      continue
+    }
+    if key == "--no-shrink" { no_shrink = true; continue }
+    if i >= av.len() { fail "missing argument for " + key }
+    let value = av[i]
+    if value == "" || value.starts_with("--") { fail "invalid argument for " + key }
+    i += 1usize
+    if key == "--replay" || key == "--shrink" {
+      if o.token != "" { fail "choose replay or shrink" }
+      o.token = value
+      o.shrink = key == "--shrink"
+    } else if key == "--record" { o.record = value }
+    else if key == "--html" { o.html = value }
+    else if key == "--schedule" {
+      if value != "random" { fail "exact actions support --schedule random" }
+      generation = true
+    } else {
+      let n = value.parse_u64() else { fail "expected an unsigned integer for " + key }
+      if key == "--max-trials" && n > 0u64 && n <= 100000u64 {
+        o.trials = to_usize(n)
+        continue
+      }
+      generation = true
+      if key == "--seed" { o.seed = n }
+      else if key == "--runs" && n > 0u64 && n <= 1000000u64 { o.runs = to_usize(n) }
+      else if key == "--max-steps" && n > 0u64 && n <= 4096u64 { o.steps = to_usize(n) }
+      else { fail "unknown or out-of-range option " + key }
+    }
+  }
+  if o.token != "" && (generation || no_shrink) { fail "replay and shrink use the recorded choices and seed" }
+  if o.twice && (o.token == "" || o.shrink) { fail "--twice requires --replay" }
+  if o.html != "" && o.html == o.record { fail "choose separate report paths" }
+  if o.exhaustive { for key in seen { if key == "--schedule" { fail "choose random or exhaustive scheduling" } } }
+  if no_shrink { o.shrink = false }
+  o
+}
+
+struct Trial {
+  tape: Tape
+  failure: String
+  trace: String
+  rows: String
+}
+
+fn play[T: Model](inout model: T, ref input: Tape, ref cfg: Options, generate: USize, strict: Bool, record: Bool) io fails String -> Trial {
+  (inout model).reset(input.seed, cfg.bug)
+  var failure = model.check()
+  var rng = input.seed
+  var picks: List[Pick] = List.empty()
+  var trace = Builder.new()
+  var rows = Builder.new()
+  let limit = if generate > 0usize { generate } else { input.picks.len() }
+  var i = 0usize
+  while i < limit && failure == "" {
+    let choices = model.choices()
+    let width = choices.len()
+    if width == 0usize { break }
+    if width > MAX_CHOICES { fail "too many choices" }
+    var idx = 0usize
+    if generate > 0usize && !cfg.exhaustive { idx = draw(inout rng, width) }
+    else if i < input.picks.len() {
+      let pick = input.picks[i]
+      if (strict || generate > 0usize) && pick.width != width { fail "choice count changed during replay" }
+      idx = pick.index
+      if idx >= width { idx = width - 1usize }
+    }
+    let action = choices[idx]
+    if action == "" { fail "empty action name" }
+    (inout picks).push(Pick(index: idx, width: width))
+    (inout model).act(action)
+    failure = model.check()
+    if record {
+      if i > 0usize { (inout trace).push_str(",") }
+      let state = model.snapshot()
+      let entry = "{\"index\":" + "{i}" + ",\"step\":{\"op\":" + action.json_quote() + "},\"state\":" + state.json_quote() + "}"
+      if !(inout trace).try_push_str(entry, 16777216usize) { fail "trace exceeds 16 MiB" }
+      if cfg.html != "" && !(inout rows).try_push_str(row(i, action, state, failure), 16777216usize) { fail "HTML exceeds 16 MiB" }
+    }
+    i += 1usize
+  }
+  if strict && i != limit { fail "stale replay token, model ended early" }
+  if generate > 0usize && i < input.picks.len() { fail "model ended before reaching the next branch" }
+  let tape = Tape(seed: input.seed, drain: input.drain, picks: picks)
+  Trial(tape: tape, failure: failure, trace: trace.as_string(), rows: rows.as_string())
+}
+
+fn smaller(ref candidate: Tape, ref best: Tape) -> Bool {
+  if candidate.picks.len() != best.picks.len() { return candidate.picks.len() < best.picks.len() }
+  for i in 0usize..best.picks.len() {
+    if candidate.picks[i].index != best.picks[i].index {
+      return candidate.picks[i].index < best.picks[i].index
+    }
+  }
+  false
+}
+
+// Re-evaluate every candidate from a fresh logical state. A different
+// invariant failure cannot substitute for the one we are shrinking.
+fn attempt[T: Model](inout model: T, ref cfg: Options, inout best: Trial, inout trials: USize, picks: List[Pick]) io fails String -> Bool {
+  trials += 1usize
+  let candidate = Tape(seed: best.tape.seed, drain: false, picks: picks)
+  let run = play(inout model, candidate, cfg, 0usize, false, false)?
+  if run.failure != best.failure || !smaller(run.tape, best.tape) { return false }
+  best = run
+  true
+}
+
+fn minimize[T: Model](inout model: T, ref cfg: Options, inout best: Trial) io fails String -> USize {
+  var trials = 0usize
+  best.tape.drain = false
+  var changed = true
+  while changed && trials < cfg.trials {
+    changed = false
+    var chunk = best.tape.picks.len() / 2usize
+    if chunk == 0usize { chunk = 1usize }
+    while chunk > 0usize && trials < cfg.trials {
+      var cursor = best.tape.picks.len()
+      while cursor >= chunk && trials < cfg.trials {
+        let pos = cursor - chunk
+        var sub: List[Pick] = List.empty()
+        for j in 0usize..best.tape.picks.len() {
+          if j < pos || j >= cursor { (inout sub).push(best.tape.picks[j]) }
+        }
+        if attempt(inout model, cfg, inout best, inout trials, sub)? {
+          changed = true
+          if cursor > best.tape.picks.len() { cursor = best.tape.picks.len() }
+        } else { cursor -= 1usize }
+      }
+      chunk = chunk / 2usize
+    }
+    var i = 0usize
+    while i < best.tape.picks.len() && trials < cfg.trials {
+      var replacement = 0usize
+      while replacement < best.tape.picks[i].index && trials < cfg.trials {
+        var sub = best.tape.picks
+        sub[i] = Pick(index: replacement, width: sub[i].width)
+        if attempt(inout model, cfg, inout best, inout trials, sub)? { changed = true; break }
+        replacement += 1usize
+      }
+      i += 1usize
+    }
+    i = 1usize
+    while i < best.tape.picks.len() && trials < cfg.trials {
+      if best.tape.picks[i].index < best.tape.picks[i - 1usize].index {
+        var sub = best.tape.picks
+        let tmp = sub[i]
+        sub[i] = sub[i - 1usize]
+        sub[i - 1usize] = tmp
+        if attempt(inout model, cfg, inout best, inout trials, sub)? { changed = true }
+      }
+      i += 1usize
+    }
+  }
+  trials
+}
+
+// Walk the decision tree depth first, retaining only the next prefix.
+fn advance(ref path: List[Pick]) -> List[Pick] {
+  var prefix: List[Pick] = List.empty()
+  var i = path.len()
+  while i > 0usize {
+    i -= 1usize
+    let p = path[i]
+    if p.index + 1usize < p.width {
+      for j in 0usize..i { (inout prefix).push(path[j]) }
+      (inout prefix).push(Pick(index: p.index + 1usize, width: p.width))
+      break
+    }
+  }
+  prefix
+}
+
+fn evaluate[T: Model](inout model: T, name: String, ref cfg: Options) io fails String -> Int {
+  var total = 0usize
+  var prefix: List[Pick] = List.empty()
+  let runs = if cfg.token != "" { 1usize } else { cfg.runs }
+  for i in 0usize..runs {
+    var seed = cfg.seed
+    if runs > 1usize && !cfg.exhaustive { seed = run_seed(cfg.seed, i) }
+    var input = Tape(seed: seed, drain: true, picks: prefix)
+    var generate = cfg.steps
+    if cfg.token != "" {
+      input = decode(cfg.token)?
+      generate = 0usize
+    }
+    let replay = cfg.token != "" && !cfg.shrink
+    var best = play(inout model, input, cfg, generate, generate == 0usize, replay)?
+    let original = best.tape.picks.len()
+    total += original
+    let count = i + 1usize
+    var incomplete = false
+    if best.failure == "" {
+      if cfg.exhaustive {
+        prefix = advance(best.tape.picks)
+        incomplete = prefix.len() != 0usize
+        if incomplete && count < runs { continue }
+      } else if count < runs { continue }
+    }
+    var trials = 0usize
+    if best.failure != "" && cfg.shrink { trials = minimize(inout model, cfg, inout best)? }
+    var saved = best
+    if !replay || cfg.twice {
+      saved = play(inout model, best.tape, cfg, 0usize, true, true)?
+      if saved.failure != best.failure { fail "non-reproducible outcome" }
+      if cfg.twice && saved.trace != best.trace { fail "actions or state diverged across replays" }
+    }
+    let token = encode(saved.tape)
+    let trial_seed = saved.tape.seed
+    let n = saved.tape.picks.len()
+    let failed = saved.failure != ""
+    let status = if failed { "fail" } else if incomplete { "incomplete" } else { "pass" }
+    let passed = if failed { count - 1usize } else { count }
+    let steps = "[" + saved.trace + "]"
+    var failure = "null"
+    if failed {
+      failure = ("{\"seed\":" + "{trial_seed}" + ",\"kind\":{\"kind\":\"assert\",\"name\":" + saved.failure.json_quote() +
+        "},\"replayToken\":" + token.json_quote() + ",\"unshrunkSteps\":" + "{original}" + ",\"shrinkTrials\":" + "{trials}" + ",\"steps\":" + steps + "}")
+    }
+    let operation = if cfg.token == "" { "test" } else if cfg.shrink { "shrink" } else { "replay" }
+    var detail = ""
+    if replay {
+      let repeats = if cfg.twice { ",\"replays\":2,\"identical\":true" } else { ",\"replays\":1,\"identical\":null" }
+      detail = ",\"token\":" + token.json_quote() + repeats + ",\"reproducedFailure\":" + String.from_bool(failed) + ",\"staleToken\":false"
+    } else if cfg.token != "" {
+      detail = ",\"unshrunkSteps\":" + "{original}" + ",\"shrunkSteps\":" + "{n}" + ",\"shrinkTrials\":" + "{trials}"
+    }
+    let report = ("{\"operation\":" + operation.json_quote() + ",\"testId\":" + name.json_quote() + ",\"status\":" + status.json_quote() +
+      detail + ",\"exhaustive\":" + String.from_bool(cfg.exhaustive) + ",\"seed\":" + "{trial_seed}" +
+      ",\"runs\":" + "{count}" + ",\"passed\":" + "{passed}" + ",\"totalSteps\":" + "{total}" + ",\"planted\":" + String.from_bool(cfg.bug) +
+      ",\"failure\":" + failure + ",\"lastReplayToken\":" + token.json_quote() + ",\"steps\":" + steps + "}")
+    if cfg.record != "" {
+      match atomic_write(cfg.record, report + "\n") { .ok(_) {} .err(e) { fail e.message } }
+    }
+    if cfg.html != "" {
+      let html = page(name, status, saved.failure, token, trial_seed, count, cfg.bug, saved.rows)
+      match atomic_write(cfg.html, html) { .ok(_) {} .err(e) { fail e.message } }
+    }
+    if cfg.json { println(report) }
+    else {
+      println("{name} {status} ({count} runs, {total} steps)")
+      if failed {
+        if n < original { println(saved.failure + " (shrunk {original} to {n} steps)") }
+        else { println(saved.failure + " ({n} steps)") }
+      }
+      if failed || cfg.token != "" {
+        println(steps)
+        let variant = if cfg.bug { "--plant-bug " } else { "--fixed " }
+        println(variant + "--replay " + token)
+      }
+    }
+    if failed { return 1 }
+    if incomplete { return 2 }
+    return 0
+  }
+  fail "no trials"
+}
+
+pub fn run[T: Model](inout model: T, name: String) io fails String -> Int {
+  let av = args()
+  if var_opt("TEAR_CHANNEL_FDS").is_some() || (av.len() == 2usize && av[1] == "--serve") {
+    serve(inout model, name)?
+    return 0
+  }
+  let cfg = options(av)?
+  evaluate(inout model, name, cfg)?
+}

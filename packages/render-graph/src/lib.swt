@@ -1,0 +1,399 @@
+module render_graph
+
+use std.thread (TaskPool)
+
+const NONE: USize = 0xffffffffffffffffusize
+
+@derive(Eq)
+pub enum Usage {
+  undefined
+  upload
+  readback
+  transfer_src
+  transfer_dst
+  color_target
+  sampled
+  compute_read
+  compute_write
+  compute_update
+  present
+}
+
+pub struct Resource {
+  pub name: String
+  pub image: Bool
+  pub bytes: U64
+  pub pool: USize
+  pub initial: Usage
+}
+
+// Whole-resource, single-queue scopes, using Vulkan 1.0 stage and access bits.
+// The planner itself has no graphics loader dependency.
+pub struct Scope {
+  pub stage: U32
+  pub access: U32
+  pub layout: U32
+  pub writes: Bool
+}
+
+fn usage_scope(stage: U32, access: U32, layout: U32, writes: Bool) -> Scope {
+  Scope(stage: stage, access: access, layout: layout, writes: writes)
+}
+
+fn classify(usage: Usage, image: Bool) fails String -> Scope {
+  if image && (usage == Usage.upload || usage == Usage.readback) {
+    fail "host access requires a buffer"
+  }
+  if !image && (usage == Usage.color_target || usage == Usage.sampled || usage == Usage.present) {
+    fail "color, sampling and presentation require an image"
+  }
+  let general = if image { 1u32 } else { 0u32 }
+  match usage {
+    .undefined { usage_scope(1u32, 0u32, 0u32, false) }
+    .upload { usage_scope(0x4000u32, 0x4000u32, 0u32, true) }
+    .readback { usage_scope(0x4000u32, 0x2000u32, 0u32, false) }
+    .transfer_src { usage_scope(0x1000u32, 0x800u32, 6u32 * general, false) }
+    .transfer_dst { usage_scope(0x1000u32, 0x1000u32, 7u32 * general, true) }
+    .color_target { usage_scope(0x400u32, 0x100u32, 2u32, true) }
+    .sampled { usage_scope(0x80u32, 0x20u32, 5u32, false) }
+    .compute_read { usage_scope(0x800u32, 0x20u32, general, false) }
+    .compute_write { usage_scope(0x800u32, 0x40u32, general, true) }
+    .compute_update { usage_scope(0x800u32, 0x60u32, general, true) }
+    .present { usage_scope(0x2000u32, 0u32, 1000001002u32, false) }
+  }
+}
+
+struct Access {
+  resource_id: USize
+  usage: Usage
+  state: Scope
+}
+
+struct Pass {
+  name: String
+  accesses: List[Access]
+  predecessors: List[USize]
+}
+
+pub struct Graph {
+  passes: List[Pass]
+  resources: List[Resource]
+}
+
+impl Graph {
+  pub fn new() -> Graph {
+    Graph(passes: List.empty(), resources: List.empty())
+  }
+
+  pub fn add_pass(inout self, name: String) -> USize {
+    let id = self.passes.len()
+    self.passes.push(Pass(name: name, accesses: List.empty(), predecessors: List.empty()))
+    id
+  }
+
+  /// A nonzero pool is an explicit promise of identical backend descriptors.
+  /// A zero pool reserves a unique slot for the entire plan.
+  pub fn add_resource(inout self, desc: Resource) fails String -> USize {
+    if desc.bytes == 0u64 { fail "zero-size resource" }
+    if desc.pool != 0usize && desc.initial != Usage.undefined {
+      fail "a resource with initial contents cannot share a slot"
+    }
+    let _ = classify(desc.initial, desc.image)?
+    let id = self.resources.len()
+    self.resources.push(desc)
+    id
+  }
+
+  pub fn access(inout self, pass_id: USize, resource_id: USize, usage: Usage) fails String {
+    if pass_id >= self.passes.len() || resource_id >= self.resources.len() { fail "invalid pass or resource" }
+    if usage == Usage.undefined || usage == Usage.upload { fail "undefined and upload are initial states" }
+    if (usage == Usage.present || usage == Usage.readback) && self.resources[resource_id].pool != 0usize {
+      fail "presentation and host readback require a dedicated slot"
+    }
+    let state = classify(usage, self.resources[resource_id].image)?
+    self.passes[pass_id].accesses.push(Access(resource_id: resource_id, usage: usage, state: state))
+  }
+
+  /// Add an ordering constraint for work outside the declared resources.
+  pub fn after(inout self, pass_id: USize, predecessor: USize) fails String {
+    if pass_id >= self.passes.len() || predecessor >= self.passes.len() { fail "invalid dependency" }
+    self.passes[pass_id].predecessors.push(predecessor)
+  }
+
+  pub fn compile(ref self) fails String -> Plan {
+    var dag = dependencies(self)?
+    let (order, waves) = schedule(self, inout dag.nodes, dag.edges)?
+    allocate(self, order, waves)?
+  }
+}
+
+struct Node {
+  first: USize
+  degree: USize
+  level: USize
+}
+
+struct Edge {
+  to: USize
+  next: USize
+}
+
+struct Dag {
+  nodes: List[Node]
+  edges: List[Edge]
+}
+
+impl Dag {
+  fn node(inout self) -> USize {
+    let id = self.nodes.len()
+    self.nodes.push(Node(first: NONE, degree: 0usize, level: 0usize))
+    id
+  }
+
+  fn link(inout self, from: USize, to: USize) {
+    if from == NONE { return }
+    let next = self.nodes[from].first
+    self.nodes[from].first = self.edges.len()
+    self.nodes[to].degree += 1usize
+    self.edges.push(Edge(to: to, next: next))
+  }
+}
+
+struct History {
+  seen: USize
+  previous: USize
+  tail: USize
+  reading: Bool
+  terminal: Bool
+  layout: U32
+}
+
+// Compatible reads share a zero-duration join node. This bounds the number
+// of edges even when two large reader groups require different layouts.
+fn dependencies(ref graph: Graph) fails String -> Dag {
+  var dag = Dag(nodes: List.empty(), edges: List.empty())
+  var history: List[History] = List.empty()
+  for _ in graph.resources {
+    history.push(History(seen: NONE, previous: NONE, tail: NONE, reading: false, terminal: false, layout: 0u32))
+  }
+  for _ in graph.passes { let _ = dag.node() }
+  for id in 0usize..graph.passes.len() {
+    let step = graph.passes[id]
+    for prior in step.predecessors { dag.link(prior, id) }
+    for a in step.accesses {
+      let r = a.resource_id
+      var h = history[r]
+      if h.seen == id { fail "duplicate access in " + step.name + " for " + graph.resources[r].name }
+      if h.terminal { fail "access after presentation or readback for " + graph.resources[r].name }
+      if h.seen == NONE && graph.resources[r].initial == Usage.undefined {
+        if !a.state.writes || a.usage == Usage.compute_update {
+          fail "read before first write in " + step.name + " for " + graph.resources[r].name
+        }
+      }
+      if a.state.writes {
+        dag.link(h.tail, id)
+        h.tail = id
+        h.reading = false
+      } else {
+        if !h.reading || h.layout != a.state.layout {
+          h.previous = h.tail
+          h.tail = dag.node()
+          h.reading = true
+          h.layout = a.state.layout
+        }
+        dag.link(h.previous, id)
+        dag.link(id, h.tail)
+      }
+      h.terminal = a.usage == Usage.present || a.usage == Usage.readback
+      h.seen = id
+      history[r] = h
+    }
+  }
+  dag
+}
+
+pub struct Wave {
+  pub start: USize
+  pub end: USize
+  pub barrier_start: USize
+  pub barrier_end: USize
+}
+
+fn schedule(ref graph: Graph, inout nodes: List[Node], ref edges: List[Edge]) fails String -> (List[USize], List[Wave]) {
+  var ready: List[USize] = List.empty()
+  for i in 0usize..nodes.len() {
+    if nodes[i].degree == 0usize { ready.push(i) }
+  }
+  let count = graph.passes.len()
+  var cursor = 0usize
+  while cursor < ready.len() {
+    let id = ready[cursor]
+    cursor += 1usize
+    var level = nodes[id].level
+    if id < count { level += 1usize }
+    var edge = nodes[id].first
+    while edge != NONE {
+      let e = edges[edge]
+      if nodes[e.to].level < level { nodes[e.to].level = level }
+      nodes[e.to].degree -= 1usize
+      if nodes[e.to].degree == 0usize { ready.push(e.to) }
+      edge = e.next
+    }
+  }
+  // Counting sort preserves declaration order within each wave.
+  var waves: List[Wave] = List.empty()
+  var order: List[USize] = List.empty()
+  for id in 0usize..count {
+    if nodes[id].degree != 0usize { fail "dependency cycle blocks " + graph.passes[id].name }
+    let level = nodes[id].level
+    while waves.len() <= level {
+      waves.push(Wave(start: 0usize, end: 0usize, barrier_start: 0usize, barrier_end: 0usize))
+    }
+    waves[level].end += 1usize
+    order.push(0usize)
+  }
+  cursor = 0usize
+  for i in 0usize..waves.len() {
+    waves[i].start = cursor
+    cursor += waves[i].end
+    waves[i].end = waves[i].start
+  }
+  for id in 0usize..count {
+    let level = nodes[id].level
+    order[waves[level].end] = id
+    waves[level].end += 1usize
+  }
+  (order, waves)
+}
+
+pub struct Lifetime {
+  pub first_wave: USize
+  pub last_wave: USize
+  pub slot: USize
+}
+
+pub struct Barrier {
+  pub slot: USize
+  pub source: Scope
+  pub target: Scope
+}
+
+pub struct Plan {
+  order: List[USize]
+  waves: List[Wave]
+  lifetimes: List[Lifetime]
+  slots: List[Resource]
+  barriers: List[Barrier]
+  bytes: U64
+}
+
+impl Plan {
+  pub fn order(ref self) -> List[USize] { self.order }
+  pub fn waves(ref self) -> List[Wave] { self.waves }
+  pub fn barriers(ref self) -> List[Barrier] { self.barriers }
+  pub fn slots(ref self) -> List[Resource] { self.slots }
+  pub fn reserved_bytes(ref self) -> U64 { self.bytes }
+
+  pub fn lifetime(ref self, resource_id: USize) -> Option[Lifetime] {
+    if resource_id >= self.lifetimes.len() || self.lifetimes[resource_id].slot == NONE { return Option.none }
+    Option.some(self.lifetimes[resource_id])
+  }
+
+  /// Run CPU preparation jobs with a barrier between waves. Finish the active
+  /// wave before propagating a failure. Never share one GPU command buffer.
+  pub fn run(ref self, ref pool: TaskPool, work: fn(USize) drops(io) io -> Bool) io fails String {
+    let order = self.order
+    for wave in self.waves {
+      let start = wave.start
+      let errors = pool.parallel_for(wave.end - start, fn(i: USize) io -> Int {
+          if work(order[start + i]) { return 0 }
+          1
+      }) else { fail "task pool stopped" }
+      if errors != 0 { fail "render pass failed" }
+    }
+  }
+}
+
+struct Physical {
+  state: Scope
+  barrier: USize
+  next_free: USize
+}
+
+fn transition(inout plan: Plan, inout slot: Physical, index: USize, target: Scope) {
+  let source = slot.state
+  if !source.writes && !target.writes && source.layout == target.layout {
+    // Widen the initial write-to-read dependency to cover all subsequent
+    // compatible readers, including those delayed by explicit constraints.
+    slot.state.stage = source.stage | target.stage
+    slot.state.access = source.access | target.access
+    if slot.barrier != NONE { plan.barriers[slot.barrier].target = slot.state }
+    return
+  }
+  if source.writes || source.access != 0u32 || source.layout != target.layout {
+    slot.barrier = plan.barriers.len()
+    plan.barriers.push(Barrier(slot: index, source: source, target: target))
+  }
+  slot.state = target
+}
+
+fn allocate(ref graph: Graph, order: List[USize], schedule: List[Wave]) fails String -> Plan {
+  var plan = Plan(order: order, waves: schedule, lifetimes: List.empty(), slots: List.empty(), barriers: List.empty(), bytes: 0u64)
+  var retire: List[List[USize]] = List.empty()
+  for _ in graph.resources { plan.lifetimes.push(Lifetime(first_wave: NONE, last_wave: NONE, slot: NONE)) }
+  for i in 0usize..schedule.len() {
+    let wave = schedule[i]
+    for p in wave.start..wave.end {
+      for a in graph.passes[order[p]].accesses {
+        let r = a.resource_id
+        if plan.lifetimes[r].first_wave == NONE { plan.lifetimes[r].first_wave = i }
+        plan.lifetimes[r].last_wave = i
+      }
+    }
+    retire.push(List.empty())
+  }
+  var free: Map[USize, USize] = Map.empty()
+  var classes: Map[USize, USize] = Map.empty()
+  var states: List[Physical] = List.empty()
+  for i in 0usize..schedule.len() {
+    let wave = schedule[i]
+    plan.waves[i].barrier_start = plan.barriers.len()
+    for p in wave.start..wave.end {
+      for a in graph.passes[order[p]].accesses {
+        let r = a.resource_id
+        var slot = plan.lifetimes[r].slot
+        if slot == NONE {
+          let desc = graph.resources[r]
+          if desc.pool != 0usize {
+            let representative = classes.get(desc.pool) else r
+            let old = graph.resources[representative]
+            if old.bytes != desc.bytes || old.image != desc.image {
+              fail "incompatible descriptors in pool for " + desc.name
+            }
+            classes.set(desc.pool, r)
+            slot = free.get(desc.pool) else NONE
+          }
+          if slot == NONE {
+            if desc.bytes > 0xffffffffffffffffu64 - plan.bytes { fail "render allocation size overflow" }
+            plan.bytes += desc.bytes
+            slot = plan.slots.len()
+            plan.slots.push(desc)
+            states.push(Physical(state: classify(desc.initial, desc.image)?, barrier: NONE, next_free: NONE))
+          } else {
+            free.set(desc.pool, states[slot].next_free)
+          }
+          plan.lifetimes[r].slot = slot
+          if desc.pool != 0usize { retire[plan.lifetimes[r].last_wave].push(slot) }
+        }
+        transition(inout plan, inout states[slot], slot, a.state)
+      }
+    }
+    plan.waves[i].barrier_end = plan.barriers.len()
+    for slot in retire[i] {
+      let key = plan.slots[slot].pool
+      states[slot].next_free = free.get(key) else NONE
+      free.set(key, slot)
+    }
+  }
+  plan
+}

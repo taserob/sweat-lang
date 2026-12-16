@@ -1,0 +1,212 @@
+@forbid(unsafe)
+module spack.isolate
+
+use spack.base (check_hash, merge, read_child)
+use spack.context (copy_host, direct_context)
+use spack.mapped (launch)
+use spack.model (metadata, Stage, Entry, image_path, remove_entry, scratch, workdir, digest, MAX_BYTES, MAX_ENTRIES)
+use spack.oci (changeset, ensure_directory, publish)
+use spack.options (native_arch)
+use spack.runner (run_argv)
+use std.collections (sort_unstable)
+use std.fs (Directory)
+use std.io (eprintln)
+use spack.snapshot (populate, expand)
+use std.os (TempDir)
+use std.path (join)
+use std.pqc (Sha256Hasher, bytes_to_hex)
+use std.proc (Command)
+
+fn execute(mapped: Bool, root: String, lower: String, work: String, cwd: String, ref argv: List[String], ref vars: Map[String, String]) io fails String -> Unit {
+  var cmd = Command.new("/usr/bin/bwrap")
+  // Keep the helper's own environment empty. Stage variables (including
+  // dynamic linker options) are installed only inside the new namespaces.
+  cmd.env_clear()
+  cmd.null_stdio()
+  cmd.stdout_fd(2i32)
+  cmd.stderr_fd(2i32)
+  if mapped {
+    for arg in ["--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
+      "--cap-drop", "ALL", "--cap-add", "CAP_CHOWN", "--cap-add", "CAP_NET_BIND_SERVICE",
+      "--seccomp", "0"] { cmd.arg(arg) }
+  } else {
+    for arg in ["--unshare-all", "--unshare-user", "--disable-userns", "--uid", "0", "--gid", "0",
+      "--cap-drop", "ALL"] { cmd.arg(arg) }
+  }
+  for arg in ["--die-with-parent", "--new-session", "--clearenv"] { cmd.arg(arg) }
+  if lower.is_empty() {
+    for arg in ["--bind", root, "/"] { cmd.arg(arg) }
+  } else {
+    for arg in ["--overlay-src", lower, "--overlay", root, work, "/"] { cmd.arg(arg) }
+  }
+  for arg in ["--hostname", "localhost", "--dev", "/dev", "--proc", "/proc", "--chdir", cwd] { cmd.arg(arg) }
+  if !vars.contains("PATH") {
+    cmd.arg("--setenv")
+    cmd.arg("PATH")
+    cmd.arg("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+  }
+  var keys = vars.keys()
+  sort_unstable(inout keys)
+  for key in keys {
+    if key.is_empty() || key.contains("=") { fail "invalid RUN environment key" }
+    let value = vars.get(key) else { fail "missing RUN variable " + key }
+    cmd.arg("--setenv")
+    cmd.arg(key)
+    cmd.arg(value)
+  }
+  cmd.arg("--")
+  cmd.args(argv)
+  launch(inout cmd, mapped)?
+}
+
+fn unchanged(ref old: Entry, ref item: Entry) -> Bool {
+  let n = old.data.len()
+  old.mode == item.mode && old.link == item.link && old.dir == item.dir && n == item.data.len() && old.data.first_diff_prefix(item.data, 0usize, 0usize, n) == n
+}
+
+fn import_changes(inout stage: Stage, root: String, inout delta: Stage, mapped: Bool) io fails String -> Unit {
+  // Reuse COPY's bounded descriptor-based walk. A link created by the
+  // command must stay a link, even if its target exists on the host.
+  var next = scratch()
+  var ctx = direct_context()
+  ctx.mapped = mapped
+  ctx.overlay = !stage.tree.is_empty()
+  var paths: List[String] = List.empty()
+  paths.push(root)
+  copy_host(inout next, ctx, paths, "/", "", "")?
+  for mount in ["/dev", "/proc"] {
+    if !stage.files.contains(mount) { let _ = next.files.remove(mount) }
+  }
+  for path in next.removed.to_list() {
+    let _ = delta.removed.insert(path)
+    remove_entry(inout stage, path)
+  }
+  for path in stage.files.keys() {
+    if !next.files.contains(path) {
+      let _ = delta.removed.insert(path)
+      remove_entry(inout stage, path)
+    }
+  }
+  for path in next.files.keys() {
+    var item = next.files.get(path) else { fail "missing RUN output " + path }
+    var changed = true
+    if let .some(old) = metadata(stage, path) {
+      if old.dir != item.dir { fail "RUN changed directory type at " + path }
+      changed = (!item.dir && !stage.files.contains(path)) || !unchanged(old, item)
+      if mapped { changed = changed || old.uid != item.uid || old.gid != item.gid }
+      else {
+        item.uid = old.uid
+        item.gid = old.gid
+      }
+      item.dirty = old.dirty || changed
+      next.files.set(path, item)
+    }
+    if changed { delta.files.set(path, item) }
+    let _ = stage.removed.remove(path)
+  }
+  // Replace the whole validated view so renames at the size limit do not
+  // temporarily count both the old and new data against the budget.
+  stage.files = next.files
+  stage.size = next.size
+}
+
+// Each string is length-framed so adjacent fields can never be ambiguous.
+fn field(inout h: Sha256Hasher, value: String) -> Unit {
+  let n = value.len()
+  h.update("{n}:".as_bytes())
+  h.update(value.as_bytes())
+}
+
+fn cache_key(ref stage: Stage, mapped: Bool, command: String, ref vars: Map[String, String]) fails String -> String {
+  var h = Sha256Hasher.new()
+  let version = if mapped { "spack-mapped-v1" } else { "spack-bwrap-v2" }
+  field(inout h, version)
+  field(inout h, native_arch())
+  field(inout h, command)
+  field(inout h, stage.config.serialize_bounded(4194304usize)?)
+  var names = vars.keys()
+  sort_unstable(inout names)
+  for name in names {
+    field(inout h, name)
+    field(inout h, vars.get(name) else "")
+  }
+  field(inout h, "")
+  for layer in stage.layers { field(inout h, layer.diff) }
+  field(inout h, "")
+  h.update(changeset(stage, MAX_BYTES, MAX_ENTRIES)?)
+  bytes_to_hex(h.finalize())
+}
+
+// Only the command's own diff is cached. A matching input still has to
+// pass the same path and tar validation used for OCI base imports.
+fn replay(inout stage: Stage, cache: String, key: String) io fails String -> Bool {
+  let root = Directory.open(cache) else { return false }
+  let id = read_child(root, key, 71usize) else { return false }
+  let name = id.as_string()
+  check_hash(name) else { return false }
+  let bytes = read_child(root, name, MAX_BYTES) else { return false }
+  if digest(bytes) != name { return false }
+  if !bytes.is_empty() {
+    var remaining = MAX_ENTRIES
+    merge(inout stage, bytes, inout remaining, true)?
+  }
+  true
+}
+
+fn record(ref delta: Stage, cache: String, key: String) io fails String -> Unit {
+  let bytes = changeset(delta, MAX_BYTES, MAX_ENTRIES)?
+  let id = digest(bytes)
+  let root = ensure_directory(cache)?
+  publish(root, id, bytes, false)?
+  publish(root, key, id.as_bytes(), false)?
+}
+
+/// Run a native image command with Bubblewrap or reuse its verified result.
+pub fn isolated_run(inout stage: Stage, command: String, ref vars: Map[String, String], store: String, mapped: Bool) io fails String -> Unit {
+  let (argv, _) = run_argv(stage, command)?
+  let cwd = image_path("/", workdir(stage))?
+  for mount in ["/dev", "/proc"] {
+    if let .some(item) = metadata(stage, mount) {
+      if !item.dir { fail "RUN mount point must be a directory " + mount }
+    }
+  }
+  let cache = join(store, "run")
+  var key = ""
+  if !store.is_empty() {
+    key = cache_key(stage, mapped, command, vars) else ""
+    if !key.is_empty() && replay(inout stage, cache, key)? {
+      eprintln("spack: cached RUN")
+      return
+    }
+  }
+  // A second command after a deletion needs the fully merged view so an
+  // already hidden lower entry cannot reappear in the new mount.
+  if !stage.tree.is_empty() && !stage.removed.is_empty() { stage = expand(stage, native_arch())? }
+  let tmp = TempDir.new_in("/tmp", "spack-") else { fail "cannot create private RUN directory" }
+  let parent = Directory.open(tmp.path) else { fail "cannot open private RUN directory" }
+  let root = parent.ensure_child("root", 448u32) else { fail "cannot create RUN root" }
+  let path = tmp.path + "/root"
+  populate(stage, root, mapped)?
+  if !stage.tree.is_empty() {
+    let _ = parent.ensure_child("work", 448u32) else { fail "cannot create overlay work directory" }
+  }
+  let result = execute(mapped, path, stage.tree, tmp.path + "/work", cwd, argv, vars)
+  let _ = root.set_permissions(448u32)
+  var delta = scratch()
+  let update = match result {
+    .ok(_) { import_changes(inout stage, path, inout delta, mapped) }
+    .err(e) { Result.err(e) }
+  }
+  // TempDir needs owner-write access to remove read-only directories.
+  for name in stage.files.keys() {
+    let item = stage.files.get(name) else { continue }
+    if item.dir && (item.mode & 448u32) != 448u32 {
+      let opened = root.open_beneath(name.slice(1usize, name.len())) else { continue }
+      let _ = opened.set_permissions(448u32)
+    }
+  }
+  update?
+  if !key.is_empty() {
+    record(delta, cache, key) else { eprintln("spack: could not save RUN cache") }
+  }
+}

@@ -1,0 +1,23 @@
+# Sweat Examples
+
+Pure-Sweat examples compile directly with `./build/sweat-stage2` into zero-libc static PIE binaries (`0 PT_INTERP`, `0 RWX`, NX stack); `tase-pqc` additionally demonstrates zero-glue `extern "C"` FFI linked against OpenSSL `-lcrypto` (for pure-Sweat zero-libc ML-KEM-1024 and ML-DSA-87, see `taseos-sweat`).
+
+| Example | Description | Highlights | Build & Run |
+|---|---|---|---|
+| [`hello/`](hello/) | Minimal static PIE Hello World | **840 B** x86-64 / **792 B** AArch64 (`--strip`) | `./build/sweat-stage2 build examples/hello --strip -o build/hello && ./build/hello` |
+| [`sim-pool/`](sim-pool/) | Check stale handles in a pool | Seeded simulation and replay | `./build/sweat-stage2 test --simulate examples/sim-pool --seed 42` |
+| [`sim-counter/`](sim-counter/) | Schedule two native workers | Bounded exploration of all six interleavings | `./build/sweat-stage2 test --simulate examples/sim-counter --exhaustive` |
+| [`capabilities/`](capabilities/) | File size report with a timestamp | Named `Files` and `Clock` effects, `fails IoError`, deterministic test handlers | `./build/sweat-stage2 test examples/capabilities --affected` |
+| [`tone/`](tone/) | Sine tone generator on `std.audio` (`forbid(unsafe)`) | `--out tone.wav` (16-bit WAV) or `--play` via ALSA `/dev/snd` ioctls + real-time `AudioStream` callback; default amplitude 0.1 (-20 dBFS) | `./build/sweat-stage2 build examples/tone --release --strip -o build/tone && ./build/tone --out build/tone.wav` |
+| [`hot-reload/`](hot-reload/) | Hot code reload with preserved state | `sweat build --dylib` module + zero-libc `std.hotreload` loader, `inotify` polling, `@layout_hash` check, W^X | See [`hot-reload/README.md`](hot-reload/README.md) |
+| [`tase-pqc/`](tase-pqc/) | CNSA 2.0 hybrid post-quantum sealed envelope (`extern "C"` `-lcrypto`) | `X25519 + ML-KEM-1024`, `Ed25519 + ML-DSA-87`, `AES-256-GCM` (**59.4 KiB** stripped) | `make pqc && ./build/tase-pqc` |
+| [`tase-httpd/`](tase-httpd/) | Multi-core TLS 1.3 HTTPS & WebSocket server | Pure zero-libc TLS 1.3, `HttpRouter`, RFC 6455 WS (**532 KiB** stripped) | `./build/sweat-stage2 build examples/tase-httpd --release --strip -o build/tase-httpd` |
+| [`tase-os/`](tase-os/) | Bare-metal UEFI bootloader & Ring-0 kernel | Native `--target uefi-x64` `BOOTX64.EFI` (OVMF) + `--kernel` Ring-0 kernel (QEMU, 0 XMM) | See [`tase-os/boot/`](tase-os/boot/) and [`tase-os/kernel/`](tase-os/kernel/) |
+| [`taseos-sweat/`](taseos-sweat/) | 5-crate `forbid(unsafe)` production workspace | `BLAKE3`, `ChaCha20-Poly1305`, `@derive(ZeroizeOnDrop, Binary)`, `std.sqlite`, `std.compress`, `std.unix` | `./build/sweat-stage2 test examples/taseos-sweat --workspace` |
+| [`gamepad-test/`](gamepad-test/) | Gamepad/joystick tester (`std.input`) | Hot-plug `GamepadHub`, normalised sticks/triggers/buttons, A-button rumble, 60 Hz `FramePacer`, optional SCHED_FIFO | `./build/sweat-stage2 build examples/gamepad-test -o build/gamepad-test && ./build/gamepad-test [--list] [seconds]` |
+| [`vk-triangle/`](vk-triangle/) | Rotating RGB triangle in a Wayland window via `std.vulkan` (system Vulkan loader + libwayland-client, so not zero-libc) | Dynamic rendering, swapchain recreate on resize, 2 frames in flight, `--validate` | `./build/sweat-stage2 build examples/vk-triangle --link-c -o build/vk-triangle && ./build/vk-triangle --seconds 5` |
+| [`tase-browser/`](tase-browser/) | TaseOS Chromium launcher (100% parity) | Wayland, JSON prefs, proxy/PAC, singleton lock, doctor diagnostics | `make browser` |
+| [`spin-cube/`](spin-cube/) | Rotating wireframe cube rendered to a PNG contact sheet | `std.vecmath` (`Quat`, `Mat4` TRS, `look_at_rh`, `perspective_rh_gl`, `Frustum` culling, sRGB `Color`) + `std.image` `draw_line`/`png_encode` | `./build/sweat-stage2 build examples/spin-cube -o build/spin-cube && ./build/spin-cube build/spin-cube.png` |
+| [`flac2raw/`](flac2raw/) | Lossless FLAC to raw PCM decoder & raw to FLAC encoder | `std.flac` streaming decode (CRC-16 + MD5 verified), tags, `-e` levels 0-8, `forbid(unsafe)` | `./build/sweat-stage2 build examples/flac2raw --release --strip -o build/flac2raw && ./build/flac2raw in.flac out.raw` |
+| [`analytics/`](analytics/README.md) | Interactive charts and sortable tables | Business and workload JSON, offline HTML, CSV export | `make analytics` |
+| [`levenshtein/`](levenshtein/) | All-pairs edit distance, bddicken legacy CLI | Myers bit-parallel distance, Hyyrö 63-bit blocks (756-byte cap); prints `times` and `min_distance` | `./build/sweat-stage2 build examples/levenshtein --release --strip -o build/levenshtein && ./build/levenshtein word1 word2` |

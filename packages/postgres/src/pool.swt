@@ -1,0 +1,245 @@
+module postgres.pool
+
+use postgres (Client, Query, Results, PgError, Transaction)
+use std.thread (AtomicInt, SyncMutex, Thread)
+use std.time (monotonic_ns, sleep_ms)
+
+pub struct PoolStats {
+  pub capacity: USize
+  pub idle: USize
+  pub leased: USize
+  pub waiting: USize
+  pub closed: Bool
+}
+
+// The owner closes the pool even if handles outlive it. Handles share
+// the same slots and mutex, and never carry a database credential.
+pub resource struct Pool {
+  handle_ref: PoolHandle
+  path: String
+  uid: U32
+  user: String
+  database: String
+  timeout_ms: U64
+}
+
+pub struct PoolHandle {
+  slots: List[Box[Int]]
+  state: SyncMutex[PoolStats]
+  changed: AtomicInt
+  timeout_ns: U64
+}
+
+pub resource struct Lease {
+  pool: PoolHandle
+  client: Client
+  active: Bool
+}
+
+impl Drop for Pool {
+  fn drop(inout self) io -> Unit { self.close() }
+}
+
+impl Drop for Lease {
+  fn drop(inout self) io -> Unit {
+    // A reset failure drops the connection. Call release explicitly
+    // when the caller needs to observe this failure.
+    let _ = self.release()
+  }
+}
+
+impl Pool {
+  pub fn unix(path: String, uid: U32, user: String, database: String, ref password: Bytes, timeout_ms: U64, capacity: USize) io fails PgError -> Pool {
+    if capacity == 0usize || capacity > 64usize { fail PgError.invalid }
+    if timeout_ms == 0u64 || timeout_ms > 3600000u64 { fail PgError.invalid }
+    var slots: List[Box[Int]] = List.empty()
+    for _ in 0usize..capacity { slots.push(Box.new(-1)) }
+    let stats = PoolStats(capacity: capacity, idle: 0usize, leased: 0usize, waiting: 0usize, closed: false)
+    let handle = PoolHandle(slots: slots, state: SyncMutex.new(stats),
+      changed: AtomicInt.new(0), timeout_ns: timeout_ms * 1000000u64)
+    var pool = Pool(handle_ref: handle, path: path, uid: uid, user: user,
+      database: database, timeout_ms: timeout_ms)
+    let _ = pool.replenish(password)?
+    pool
+  }
+
+  pub fn handle(ref self) -> PoolHandle { self.handle_ref }
+
+  // Only the owner can create replacement sessions. A failed exchange
+  // never causes a replay, and an idle pool stores no passwords.
+  pub fn replenish(inout self, ref password: Bytes) io fails PgError -> USize {
+    let stats = self.handle_ref.stats()
+    if stats.closed { fail PgError.closed }
+    let missing = stats.capacity - stats.idle - stats.leased
+    for _ in 0usize..missing {
+      var db = Client.unix(self.path, self.uid, self.user, self.database, password, self.timeout_ms)?
+      self.handle_ref.put(db.detach(), false)
+    }
+    missing
+  }
+
+  pub fn close(inout self) io -> Unit {
+    let h = self.handle_ref
+    h.state.lock()
+    var stats = h.state.get()
+    if stats.closed {
+      h.state.unlock()
+      return
+    }
+    let count = stats.idle
+    stats.closed = true
+    stats.idle = 0usize
+    h.state.set(stats)
+    h.state.unlock()
+    h.signal(2147483647)
+    // Once closed, no worker can access these idle slots.
+    for i in 0usize..count {
+      Client.close_fd(h.slots[i].get())
+      h.slots[i].set(-1)
+    }
+  }
+}
+
+impl PoolHandle {
+  pub fn stats(ref self) -> PoolStats {
+    self.state.lock()
+    let stats = self.state.get()
+    self.state.unlock()
+    stats
+  }
+
+  fn signal(ref self, count: Int) io -> Unit {
+    let _ = self.changed.fetch_add(1)
+    self.changed.futex_wake(count)
+  }
+
+  // An invalid descriptor retires a session. If no live sessions remain,
+  // wake all waiters so they can report closure without waiting for timeout.
+  fn put(ref self, fd: Int, returning: Bool) io -> Unit {
+    self.state.lock()
+    var stats = self.state.get()
+    if returning { stats.leased -= 1usize }
+    if !stats.closed && fd >= 0 {
+      self.slots[stats.idle].set(fd)
+      stats.idle += 1usize
+    }
+    self.state.set(stats)
+    self.state.unlock()
+    if stats.closed && fd >= 0 { Client.close_fd(fd) }
+    if stats.waiting > 0usize {
+      if stats.leased + stats.idle == 0usize { self.signal(2147483647) }
+      else if fd >= 0 { self.signal(1) }
+    }
+  }
+
+  pub fn acquire(ref self, wait_ms: U64) io fails PgError -> Lease {
+    if wait_ms > 3600000u64 { fail PgError.invalid }
+    let deadline = monotonic_ns() + wait_ms * 1000000u64
+    var waiting = false
+    loop {
+      self.state.lock()
+      var stats = self.state.get()
+      if waiting { stats.waiting -= 1usize }
+      if stats.closed || stats.idle + stats.leased == 0usize {
+        self.state.set(stats)
+        self.state.unlock()
+        fail PgError.closed
+      }
+      if stats.idle > 0usize {
+        stats.idle -= 1usize
+        stats.leased += 1usize
+        let fd = self.slots[stats.idle].get()
+        self.slots[stats.idle].set(-1)
+        self.state.set(stats)
+        self.state.unlock()
+        let client = Client.resume(fd, self.timeout_ns)
+        return Lease(pool: self, client: client, active: true)
+      }
+      if monotonic_ns() >= deadline {
+        self.state.set(stats)
+        self.state.unlock()
+        fail PgError.timeout
+      }
+      // Check the predicate and sample the wake generation under the
+      // same lock. A signal before futex_wait_until prevents sleeping.
+      let generation = self.changed.load()
+      stats.waiting += 1usize
+      self.state.set(stats)
+      self.state.unlock()
+      waiting = true
+      self.changed.futex_wait_until(generation, deadline)
+    }
+  }
+}
+
+impl Lease {
+  pub fn query(inout self, ref query: Query) io fails PgError -> Results {
+    self.client.query(query)?
+  }
+
+  pub fn transaction(ref self) -> Transaction { self.client.transaction() }
+
+  pub fn discard(inout self) io -> Unit {
+    if self.active {
+      self.active = false
+      self.client.close()
+      self.pool.put(-1, true)
+    }
+  }
+
+  fn reset(inout self) io fails PgError -> Unit {
+    if self.client.transaction() != Transaction.idle {
+      let rollback = Query.new("ROLLBACK")
+      let result = self.client.query(rollback)?
+      if result.command != "ROLLBACK" || self.client.transaction() != Transaction.idle { fail PgError.protocol }
+    }
+    let discard = Query.new("DISCARD ALL")
+    let result = self.client.query(discard)?
+    if result.command != "DISCARD ALL" || self.client.transaction() != Transaction.idle { fail PgError.protocol }
+  }
+
+  pub fn release(inout self) io fails PgError -> Unit {
+    if !self.active { return }
+    if self.pool.stats().closed {
+      self.discard()
+      return
+    }
+    match self.reset() {
+      .ok(_) {
+        self.active = false
+        self.pool.put(self.client.detach(), true)
+      }
+      .err(e) {
+        self.discard()
+        fail e
+      }
+    }
+  }
+}
+
+// Exercise the wait protocol without credentials, server I/O or an
+// external fixture. No descriptor is owned by this synthetic handle.
+test "retiring the last session wakes every pool waiter" {
+  let slots: List[Box[Int]] = List.empty()
+  let stats = PoolStats(capacity: 1usize, idle: 0usize, leased: 1usize, waiting: 0usize, closed: false)
+  let handle = PoolHandle(slots: slots, state: SyncMutex.new(stats), changed: AtomicInt.new(0), timeout_ns: 1000000u64)
+  var threads: List[Thread] = List.empty()
+  for _ in 0..4 {
+    let waiter = Thread.start_io(fn() -> Int {
+        match handle.acquire(3000u64) {
+          .ok(_) { panic("unexpected lease") }
+          .err(e) { assert e == PgError.closed }
+        }
+        1
+    })
+    threads.push(waiter)
+  }
+  let deadline = monotonic_ns() + 2000000000u64
+  while handle.stats().waiting < 4usize {
+    assert monotonic_ns() < deadline
+    sleep_ms(1u64)
+  }
+  handle.put(-1, true)
+  for waiter in threads { assert waiter.join() == 1 }
+  assert handle.stats().waiting == 0usize
+}

@@ -1,0 +1,150 @@
+@forbid(unsafe)
+module spack.snapshot
+
+use spack.base (read_base, read_child, load_base, merge, layer_stamps)
+use spack.model (Stage, image_path, digest, catalog, RECORD, MAX_ENTRIES, MAX_UNPACKED, MAX_BYTES)
+use spack.oci (ensure_directory, changeset)
+use std.collections (sort_unstable)
+use std.fs (Directory, read_bounded)
+use std.os (TempDir, symlink, chmod, lchown, rename_noreplace)
+use std.path (join, basename, dirname)
+use std.pqc (sha256_hex)
+use std.rt (to_usize)
+
+/// The temp directory is private even if RUN changes permissions on its root.
+/// Each path is created relative to an open parent without following links.
+pub fn populate(ref stage: Stage, ref root: Directory, mapped: Bool) io fails String -> Unit {
+  var paths = stage.files.keys()
+  sort_unstable(inout paths)
+  var dirs: List[String] = List.empty()
+  for path in paths {
+    let item = stage.files.get(path) else { fail "missing RUN input " + path }
+    if image_path("/", path)? != path || path == "/" { fail "invalid RUN input " + path }
+    let rel = path.slice(1usize, path.len())
+    let parent = root.open_beneath(dirname(rel)) else { fail "cannot open RUN input parent " + path }
+    let leaf = basename(path)
+    if item.dir {
+      let _ = parent.ensure_child(leaf, 448u32) else { fail "cannot create RUN directory " + path }
+      dirs.push(rel)
+    } else if !item.link.is_empty() {
+      let fd = parent.as_raw_fd()
+      symlink(item.link, "/proc/self/fd/{fd}/" + leaf) else { fail "cannot create RUN symlink " + path }
+    } else {
+      parent.write_file_exclusive(leaf, 384u32, item.data) else { fail "cannot write RUN input " + path }
+      let fd = parent.as_raw_fd()
+      chmod("/proc/self/fd/{fd}/" + leaf, item.mode) else { fail "cannot set RUN input mode " + path }
+    }
+    if mapped && (item.uid != 0u32 || item.gid != 0u32) {
+      let fd = parent.as_raw_fd()
+      lchown("/proc/self/fd/{fd}/" + leaf, item.uid, item.gid) else { fail "cannot map RUN owner " + path }
+    }
+  }
+  // Defer restrictive directory modes until their children are all written.
+  var pos = dirs.len()
+  while pos > 0usize {
+    pos -= 1usize
+    let rel = dirs[pos]
+    let item = stage.files.get("/" + rel) else { fail "missing RUN directory " + rel }
+    let dir = root.open_beneath(rel) else { fail "cannot open RUN directory " + rel }
+    dir.set_permissions(item.mode) else { fail "cannot set RUN directory mode " + rel }
+  }
+}
+
+fn stamps(ref view: Stage) io fails String -> String {
+  let root = Directory.open(view.source) else { fail "missing base" }
+  let blobs = root.open_beneath("blobs/sha256") else { fail "missing base blobs" }
+  layer_stamps(view, blobs)?
+}
+
+fn same_layers(ref view: Stage, ref full: Stage) fails String -> Unit {
+  if view.layers.len() != full.layers.len() { fail "base changed during build" }
+  for i in 0usize..view.layers.len() {
+    let a = view.layers[i]
+    let b = full.layers[i]
+    if a.hash != b.hash || a.diff != b.diff || a.media != b.media { fail "base changed during build" }
+  }
+}
+
+// Both the lower tree and its index are private build cache data. Publish
+// them in one rename so simultaneous builders never observe a partial tree.
+fn create(ref view: Stage, arch: String, parent: String, path: String, key: String, mapped: Bool) io fails String -> Unit {
+  let full = load_base(view.source, arch)?
+  same_layers(view, full)?
+  if key != stamps(view)? { fail "base changed during snapshot" }
+  let _ = ensure_directory(parent)?
+  var temp = TempDir.new_in(parent, "prepare-") else { fail "cannot create snapshot" }
+  let dir = Directory.open(temp.path) else { fail "cannot open snapshot" }
+  let root = dir.ensure_child("root", 448u32) else { fail "cannot create snapshot tree" }
+  populate(full, root, mapped)?
+  let rows = catalog(full)?
+  var counts = ""
+  for item in full.layers { counts = counts + "{item.raw_size} {item.entries}\n" }
+  let data = counts + rows
+  let index = digest(data.as_bytes()) + data
+  dir.write_file_exclusive("index", 384u32, index.as_bytes()) else { fail "cannot write snapshot index" }
+  rename_noreplace(temp.path, path) else {
+    let _ = Directory.open(path) else { fail "cannot publish snapshot" }
+    return
+  }
+  let _ = temp.keep()
+}
+
+fn restore(inout view: Stage, path: String) io fails String -> Unit {
+  let dir = Directory.open(path) else { fail "missing snapshot" }
+  let _ = dir.open_child("root") else { fail "missing snapshot root" }
+  let data = read_child(dir, "index", MAX_ENTRIES * RECORD + 16384usize)?.as_string()
+  if data.len() < 71usize { fail "short snapshot" }
+  var rest = data.slice(71usize, data.len())
+  if data.slice(0usize, 71usize) != digest(rest.as_bytes()) { fail "invalid snapshot checksum" }
+  var bytes = MAX_UNPACKED
+  var entries = MAX_ENTRIES
+  for i in 0usize..view.layers.len() {
+    let (row, tail) = rest.split_once("\n") else { fail "missing snapshot counts" }
+    let (size, count) = row.split_once(" ") else { fail "missing snapshot counts" }
+    let n = to_usize(size.parse_u64() else { fail "invalid snapshot size" })
+    let m = to_usize(count.parse_u64() else { fail "invalid snapshot count" })
+    if n > bytes || m > entries { fail "snapshot too large" }
+    bytes -= n
+    entries -= m
+    view.layers[i].raw_size = n
+    view.layers[i].entries = m
+    rest = tail
+  }
+  if rest.len() % RECORD != 0usize { fail "invalid snapshot index" }
+  view.tree = join(path, "root")
+  view.catalog = rest
+}
+
+/// Reuse a verified unpacked base while the original source files are unchanged.
+pub fn snapshot(path: String, arch: String, store: String, mapped: Bool) io fails String -> Stage {
+  var view = read_base(path, arch, true)?
+  if view.layers.is_empty() { return view }
+  view.source = path
+  let key = stamps(view)?
+  var identity = "snapshot-v1/" + key
+  for item in view.layers { identity = identity + item.diff + "/" + item.media + "/" }
+  if mapped {
+    let uid = read_bounded("/proc/self/uid_map", 4096usize) else { fail "missing UID map" }
+    let gid = read_bounded("/proc/self/gid_map", 4096usize) else { fail "missing GID map" }
+    identity = identity + uid + "/" + gid
+  }
+  let parent = join(store, "snapshots")
+  let dest = join(parent, sha256_hex(identity))
+  if Directory.open(dest).is_err() { create(view, arch, parent, dest, key, mapped)? }
+  restore(inout view, dest)?
+  view
+}
+
+/// Materialize the full view for operations that need inherited file contents.
+pub fn expand(ref view: Stage, arch: String) io fails String -> Stage {
+  if view.tree.is_empty() { return view }
+  var full = load_base(view.source, arch)?
+  same_layers(view, full)?
+  full.config = view.config
+  let diff = changeset(view, MAX_BYTES, MAX_ENTRIES)?
+  if !diff.is_empty() {
+    var remaining = MAX_ENTRIES
+    merge(inout full, diff, inout remaining, true)?
+  }
+  full
+}

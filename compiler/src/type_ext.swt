@@ -1,0 +1,533 @@
+module sweatc.type_ext
+
+use std.rt (
+  load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
+  to_i32, to_u8, to_u32, to_u64, to_usize
+)
+use sweatc.sys (ptr_add)
+use sweatc.mem (
+  Str, Arena, ByteBuf, U32Vec, Interner,
+  str_lit, str_eq_lit, memcpy_raw,
+  arena_alloc, bbuf_new, bbuf_push, bbuf_append, bbuf_lit, bbuf_str,
+  u32vec_new, u32vec_push, u32vec_get, u32vec_set, interner_get
+)
+use sweatc.ast (
+  Ast, DERIVE_EQ, DERIVE_HASH, DERIVE_JSON, DERIVE_DEBUG,
+  ast_get
+)
+use sweatc.types (
+  Program,
+  TY_ERROR, TY_UNIT, TY_BOOL, TY_CHAR, TY_STRING, TY_BYTES, TY_RAWPTR,
+  TK_TY_STRUCT, TK_TY_ENUM,
+  ty_get, sym_get, ty_is_int, ty_is_signed_int, ty_is_float
+)
+use sweatc.x64 (
+  X64Asm, x64_new_label, x64_bind_label,
+  RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11,
+  CC_O, CC_B, CC_E, CC_NE, CC_AE, CC_A,
+  x64_ret, x64_leave, x64_rep_movsb, x64_push,
+  x64_mov_rr, x64_xor32_rr, x64_mov_ri32, x64_mov_ri64,
+  x64_mov_rm64, x64_mov_rm64_sib, x64_mov_mr64, x64_mov_mr8, x64_movzx_rm8_sib,
+  x64_lea_rm, x64_add_rr, x64_sub_rr, x64_and_rr, x64_imul_rr,
+  x64_cmp_rr, x64_test_rr,
+  x64_add_ri, x64_sub_ri, x64_and_ri, x64_cmp_ri, x64_shr_ri, x64_bswap64,
+  x64_jmp, x64_jcc, x64_call, x64_call_r
+)
+use sweatc.elf (ElfSymList, elf_symlist_push)
+
+/* =========================================================================
+ * 1. Multiline Triple-Quoted String Dedent Helper
+ *    - Strips a single leading newline immediately after opening `"""`
+ *    - Strips trailing newline + indentation-only closing line before `"""`
+ *    - Computes minimum leading space count across all non-blank lines
+ *    - Strips that common indentation from every line (blank lines -> empty)
+ * ========================================================================= */
+
+pub fn dedent_multiline_str(inout a: Arena, raw: Str) unsafe -> Str {
+  if raw.len == 0usize {
+    return raw
+  }
+  /* 1. Check whether the literal spans multiple lines (contains '\n' = 10u8) */
+  var has_nl = false
+  var i: USize = 0usize
+  while i < raw.len {
+    if load_u8(raw.ptr, i) == 10u8 {
+      has_nl = true
+      break
+    }
+    i += 1usize
+  }
+  if !has_nl {
+    return raw
+  }
+
+  /* 2. Strip a single leading newline right after opening `"""` */
+  var start: USize = 0usize
+  var end: USize = raw.len
+  if load_u8(raw.ptr, start) == 10u8 {
+    start += 1usize
+  }
+
+  /* 3. If the final line before closing `"""` is only spaces, strip the
+   *    preceding newline + those spaces (the closing delimiter's own line) */
+  if end > start {
+    var k = end
+    while k > start && load_u8(raw.ptr, k - 1usize) == 32u8 {
+      k -= 1usize
+    }
+    if k > start && load_u8(raw.ptr, k - 1usize) == 10u8 {
+      end = k - 1usize
+    } else if k == start && end > start {
+      /* Content consisted solely of spaces after leading newline -> empty */
+      end = start
+    }
+  }
+
+  if start >= end {
+    let empty_buf = bbuf_new(inout a, 1usize)
+    return Str(ptr: empty_buf.ptr, len: 0usize)
+  }
+
+  /* 4. Compute common minimum leading-space indentation across non-blank lines */
+  var min_indent: USize = 0xffffffffusize
+  var pos = start
+  while pos <= end {
+    var line_end = pos
+    while line_end < end && load_u8(raw.ptr, line_end) != 10u8 {
+      line_end += 1usize
+    }
+    var sp: USize = 0usize
+    while pos + sp < line_end && load_u8(raw.ptr, pos + sp) == 32u8 {
+      sp += 1usize
+    }
+    if pos + sp < line_end {
+      if sp < min_indent {
+        min_indent = sp
+      }
+    }
+    if line_end >= end {
+      break
+    }
+    pos = line_end + 1usize
+  }
+  if min_indent == 0xffffffffusize {
+    min_indent = 0usize
+  }
+
+  /* 5. Rebuild dedented buffer */
+  var out = bbuf_new(inout a, (end - start) + 1usize)
+  pos = start
+  while pos <= end {
+    var line_end = pos
+    while line_end < end && load_u8(raw.ptr, line_end) != 10u8 {
+      line_end += 1usize
+    }
+    var sp: USize = 0usize
+    while pos + sp < line_end && load_u8(raw.ptr, pos + sp) == 32u8 {
+      sp += 1usize
+    }
+    if pos + sp < line_end {
+      let skip = if sp < min_indent {
+        sp
+      } else {
+        min_indent
+      }
+      let copy_start = pos + skip
+      let copy_len = line_end - copy_start
+      if copy_len > 0usize {
+        bbuf_append(inout a, inout out, ptr_add(raw.ptr, copy_start), copy_len)
+      }
+    }
+    if line_end >= end {
+      break
+    }
+    bbuf_push(inout a, inout out, 10u8)
+    pos = line_end + 1usize
+  }
+  Str(ptr: out.ptr, len: out.len)
+}
+
+/* =========================================================================
+ * 2. Checked Slice Runtime Helpers (Emitted ONLY when rt.need_slice == true)
+ *    - _SW_str_slice(ptr=rdi, len=rsi, lo=rdx, hi=rcx, flags=r8) -> (rax, rdx)
+ *      flags: bit0 = inclusive (..=), bit1 = hi_omitted (hi = len)
+ *      Enforces 0 <= lo <= hi <= len AND UTF-8 char-boundary safety!
+ *    - _SW_list_slice(out=rdi, src=rsi, lo=rdx, hi=rcx, (flags<<32)|esz=r8, inc_fn=r9)
+ *      Enforces 0 <= lo <= hi <= len, allocates fresh RC buffer, retains elems!
+ * ========================================================================= */
+
+pub fn emit_slice_rt_helpers(
+  inout a: Arena,
+  inout x: X64Asm,
+  inout syms: ElfSymList,
+  alloc_lbl: USize,
+  str_slice_lbl: USize,
+  list_slice_lbl: USize,
+  panic_lbl: USize
+) unsafe -> Unit {
+  /* 1. _SW_str_slice(src_ptr=rdi, src_len=rsi, lo=rdx, hi=rcx, flags=r8) -> (rax=ptr, rdx=len) */
+  let so_ss = x.code.len
+  x64_bind_label(inout x, str_slice_lbl)
+  let lbl_ss_no_hi = x64_new_label(inout a, inout x)
+  let lbl_ss_excl = x64_new_label(inout a, inout x)
+  let lbl_ss_bchk_done = x64_new_label(inout a, inout x)
+  let lbl_ss_chk_hi_utf8 = x64_new_label(inout a, inout x)
+  let lbl_ss_utf8_ok = x64_new_label(inout a, inout x)
+  let lbl_ss_empty = x64_new_label(inout a, inout x)
+
+  x64_push(inout a, inout x, RBP)
+  x64_mov_rr(inout a, inout x, RBP, RSP)
+  x64_sub_ri(inout a, inout x, RSP, 48i32)
+
+  /* If hi_omitted (flags & 2): hi = src_len */
+  x64_mov_rr(inout a, inout x, R9, R8)
+  x64_and_ri(inout a, inout x, R9, 2i32)
+  x64_test_rr(inout a, inout x, R9, R9)
+  x64_jcc(inout a, inout x, CC_E, lbl_ss_no_hi)
+  x64_mov_rr(inout a, inout x, RCX, RSI)
+  x64_bind_label(inout x, lbl_ss_no_hi)
+
+  /* Bounds check: inclusive vs exclusive */
+  x64_mov_rr(inout a, inout x, R9, R8)
+  x64_and_ri(inout a, inout x, R9, 1i32)
+  x64_test_rr(inout a, inout x, R9, R9)
+  x64_jcc(inout a, inout x, CC_E, lbl_ss_excl)
+  /* Inclusive (lo..=hi): require hi < len and lo <= hi, then hi_excl = hi + 1 */
+  x64_cmp_rr(inout a, inout x, RCX, RSI)
+  x64_jcc(inout a, inout x, CC_AE, panic_lbl)
+  x64_cmp_rr(inout a, inout x, RDX, RCX)
+  x64_jcc(inout a, inout x, CC_A, panic_lbl)
+  x64_add_ri(inout a, inout x, RCX, 1i32)
+  x64_jmp(inout a, inout x, lbl_ss_bchk_done)
+
+  x64_bind_label(inout x, lbl_ss_excl)
+  /* Exclusive (lo..hi): require hi <= len and lo <= hi */
+  x64_cmp_rr(inout a, inout x, RCX, RSI)
+  x64_jcc(inout a, inout x, CC_A, panic_lbl)
+  x64_cmp_rr(inout a, inout x, RDX, RCX)
+  x64_jcc(inout a, inout x, CC_A, panic_lbl)
+
+  x64_bind_label(inout x, lbl_ss_bchk_done)
+  /* UTF-8 char-boundary check for lo (if lo < len, byte[lo] & 0xC0 != 0x80) */
+  x64_cmp_rr(inout a, inout x, RDX, RSI)
+  x64_jcc(inout a, inout x, CC_AE, lbl_ss_chk_hi_utf8)
+  x64_movzx_rm8_sib(inout a, inout x, R9, RDI, RDX)
+  x64_and_ri(inout a, inout x, R9, 0xc0i32)
+  x64_cmp_ri(inout a, inout x, R9, 0x80i32)
+  x64_jcc(inout a, inout x, CC_E, panic_lbl)
+
+  /* UTF-8 char-boundary check for hi (if hi < len, byte[hi] & 0xC0 != 0x80) */
+  x64_bind_label(inout x, lbl_ss_chk_hi_utf8)
+  x64_cmp_rr(inout a, inout x, RCX, RSI)
+  x64_jcc(inout a, inout x, CC_AE, lbl_ss_utf8_ok)
+  x64_movzx_rm8_sib(inout a, inout x, R9, RDI, RCX)
+  x64_and_ri(inout a, inout x, R9, 0xc0i32)
+  x64_cmp_ri(inout a, inout x, R9, 0x80i32)
+  x64_jcc(inout a, inout x, CC_E, panic_lbl)
+
+  x64_bind_label(inout x, lbl_ss_utf8_ok)
+  /* out_len = hi - lo */
+  x64_sub_rr(inout a, inout x, RCX, RDX)
+  x64_test_rr(inout a, inout x, RCX, RCX)
+  x64_jcc(inout a, inout x, CC_E, lbl_ss_empty)
+
+  /* Save src_ptr@-8, lo@-16, out_len@-24 */
+  x64_mov_mr64(inout a, inout x, RBP, -8i32, RDI)
+  x64_mov_mr64(inout a, inout x, RBP, -16i32, RDX)
+  x64_mov_mr64(inout a, inout x, RBP, -24i32, RCX)
+  x64_mov_rr(inout a, inout x, RDI, RCX)
+  x64_add_ri(inout a, inout x, RDI, 1i32)
+  x64_jcc(inout a, inout x, CC_B, panic_lbl)
+  x64_call(inout a, inout x, alloc_lbl)
+  x64_mov_mr64(inout a, inout x, RBP, -32i32, RAX)
+  x64_mov_rr(inout a, inout x, RDI, RAX)
+  x64_mov_rm64(inout a, inout x, RSI, RBP, -8i32)
+  x64_mov_rm64(inout a, inout x, RAX, RBP, -16i32)
+  x64_add_rr(inout a, inout x, RSI, RAX)
+  x64_mov_rm64(inout a, inout x, RCX, RBP, -24i32)
+  x64_rep_movsb(inout a, inout x)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_mov_mr8(inout a, inout x, RDI, 0i32, RAX)
+  x64_mov_rm64(inout a, inout x, RAX, RBP, -32i32)
+  x64_mov_rm64(inout a, inout x, RDX, RBP, -24i32)
+  x64_leave(inout a, inout x)
+  x64_ret(inout a, inout x)
+
+  x64_bind_label(inout x, lbl_ss_empty)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_xor32_rr(inout a, inout x, RDX, RDX)
+  x64_leave(inout a, inout x)
+  x64_ret(inout a, inout x)
+  elf_symlist_push(inout a, inout syms, str_lit("_SW_str_slice"), so_ss, x.code.len - so_ss, false)
+
+  /* 2. _SW_list_slice(out_list=rdi, src_list=rsi, lo=rdx, hi=rcx, (flags<<32)|esz=r8, inc_fn=r9) */
+  let so_ls = x.code.len
+  x64_bind_label(inout x, list_slice_lbl)
+  let lbl_ls_no_hi = x64_new_label(inout a, inout x)
+  let lbl_ls_excl = x64_new_label(inout a, inout x)
+  let lbl_ls_bchk_done = x64_new_label(inout a, inout x)
+  let lbl_ls_empty = x64_new_label(inout a, inout x)
+  let lbl_ls_zst = x64_new_label(inout a, inout x)
+  let lbl_ls_inc_loop = x64_new_label(inout a, inout x)
+  let lbl_ls_inc_done = x64_new_label(inout a, inout x)
+
+  x64_push(inout a, inout x, RBP)
+  x64_mov_rr(inout a, inout x, RBP, RSP)
+  x64_sub_ri(inout a, inout x, RSP, 80i32)
+
+  /* R11 = src_len, R10 = flags, R8 = elem_size */
+  x64_mov_rm64(inout a, inout x, R11, RSI, 8i32)
+  x64_mov_rr(inout a, inout x, R10, R8)
+  x64_shr_ri(inout a, inout x, R10, 32u8)
+  x64_mov_ri64(inout a, inout x, RAX, 0xffffffffu64)
+  x64_and_rr(inout a, inout x, R8, RAX)
+
+  /* If hi_omitted (flags & 2): hi = src_len */
+  x64_mov_rr(inout a, inout x, RAX, R10)
+  x64_and_ri(inout a, inout x, RAX, 2i32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, lbl_ls_no_hi)
+  x64_mov_rr(inout a, inout x, RCX, R11)
+  x64_bind_label(inout x, lbl_ls_no_hi)
+
+  /* Bounds check: inclusive vs exclusive */
+  x64_mov_rr(inout a, inout x, RAX, R10)
+  x64_and_ri(inout a, inout x, RAX, 1i32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, lbl_ls_excl)
+  x64_cmp_rr(inout a, inout x, RCX, R11)
+  x64_jcc(inout a, inout x, CC_AE, panic_lbl)
+  x64_cmp_rr(inout a, inout x, RDX, RCX)
+  x64_jcc(inout a, inout x, CC_A, panic_lbl)
+  x64_add_ri(inout a, inout x, RCX, 1i32)
+  x64_jmp(inout a, inout x, lbl_ls_bchk_done)
+
+  x64_bind_label(inout x, lbl_ls_excl)
+  x64_cmp_rr(inout a, inout x, RCX, R11)
+  x64_jcc(inout a, inout x, CC_A, panic_lbl)
+  x64_cmp_rr(inout a, inout x, RDX, RCX)
+  x64_jcc(inout a, inout x, CC_A, panic_lbl)
+
+  x64_bind_label(inout x, lbl_ls_bchk_done)
+  x64_sub_rr(inout a, inout x, RCX, RDX)
+  x64_test_rr(inout a, inout x, RCX, RCX)
+  x64_jcc(inout a, inout x, CC_E, lbl_ls_empty)
+
+  /* Save out_list@-8, src_list@-16, lo@-24, cnt@-32, esz@-40, inc_fn@-48 */
+  x64_mov_mr64(inout a, inout x, RBP, -8i32, RDI)
+  x64_mov_mr64(inout a, inout x, RBP, -16i32, RSI)
+  x64_mov_mr64(inout a, inout x, RBP, -24i32, RDX)
+  x64_mov_mr64(inout a, inout x, RBP, -32i32, RCX)
+  x64_mov_mr64(inout a, inout x, RBP, -40i32, R8)
+  x64_mov_mr64(inout a, inout x, RBP, -48i32, R9)
+
+  x64_test_rr(inout a, inout x, R8, R8)
+  x64_jcc(inout a, inout x, CC_E, lbl_ls_zst)
+
+  x64_mov_rr(inout a, inout x, RDI, RCX)
+  x64_imul_rr(inout a, inout x, RDI, R8)
+  x64_jcc(inout a, inout x, CC_O, panic_lbl)
+  x64_call(inout a, inout x, alloc_lbl)
+  x64_mov_mr64(inout a, inout x, RBP, -56i32, RAX)
+
+  /* Copy cnt * esz bytes from src_list.ptr + lo * esz */
+  x64_mov_rr(inout a, inout x, RDI, RAX)
+  x64_mov_rm64(inout a, inout x, R10, RBP, -16i32)
+  x64_mov_rm64(inout a, inout x, RSI, R10, 0i32)
+  x64_mov_rm64(inout a, inout x, RAX, RBP, -24i32)
+  x64_mov_rm64(inout a, inout x, RDX, RBP, -40i32)
+  x64_imul_rr(inout a, inout x, RAX, RDX)
+  x64_add_rr(inout a, inout x, RSI, RAX)
+  x64_mov_rm64(inout a, inout x, RCX, RBP, -32i32)
+  x64_imul_rr(inout a, inout x, RCX, RDX)
+  x64_rep_movsb(inout a, inout x)
+
+  /* Retain each copied element if inc_fn != 0 */
+  x64_mov_rm64(inout a, inout x, RAX, RBP, -48i32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, lbl_ls_inc_done)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_mov_mr64(inout a, inout x, RBP, -64i32, RAX)
+  x64_bind_label(inout x, lbl_ls_inc_loop)
+  x64_mov_rm64(inout a, inout x, RAX, RBP, -64i32)
+  x64_mov_rm64(inout a, inout x, RCX, RBP, -32i32)
+  x64_cmp_rr(inout a, inout x, RAX, RCX)
+  x64_jcc(inout a, inout x, CC_AE, lbl_ls_inc_done)
+  x64_mov_rm64(inout a, inout x, RDX, RBP, -40i32)
+  x64_imul_rr(inout a, inout x, RAX, RDX)
+  x64_mov_rm64(inout a, inout x, RDI, RBP, -56i32)
+  x64_add_rr(inout a, inout x, RDI, RAX)
+  x64_mov_rm64(inout a, inout x, R10, RBP, -48i32)
+  x64_call_r(inout a, inout x, R10)
+  x64_mov_rm64(inout a, inout x, RAX, RBP, -64i32)
+  x64_add_ri(inout a, inout x, RAX, 1i32)
+  x64_mov_mr64(inout a, inout x, RBP, -64i32, RAX)
+  x64_jmp(inout a, inout x, lbl_ls_inc_loop)
+
+  x64_bind_label(inout x, lbl_ls_inc_done)
+  x64_mov_rm64(inout a, inout x, R8, RBP, -8i32)
+  x64_mov_rm64(inout a, inout x, RAX, RBP, -56i32)
+  x64_mov_rm64(inout a, inout x, RCX, RBP, -32i32)
+  x64_mov_mr64(inout a, inout x, R8, 0i32, RAX)
+  x64_mov_mr64(inout a, inout x, R8, 8i32, RCX)
+  x64_mov_mr64(inout a, inout x, R8, 16i32, RCX)
+  x64_leave(inout a, inout x)
+  x64_ret(inout a, inout x)
+
+  x64_bind_label(inout x, lbl_ls_zst)
+  x64_mov_rm64(inout a, inout x, R8, RBP, -8i32)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_mov_rm64(inout a, inout x, RCX, RBP, -32i32)
+  x64_mov_mr64(inout a, inout x, R8, 0i32, RAX)
+  x64_mov_mr64(inout a, inout x, R8, 8i32, RCX)
+  x64_mov_mr64(inout a, inout x, R8, 16i32, RAX)
+  x64_leave(inout a, inout x)
+  x64_ret(inout a, inout x)
+
+  x64_bind_label(inout x, lbl_ls_empty)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_mov_mr64(inout a, inout x, RDI, 0i32, RAX)
+  x64_mov_mr64(inout a, inout x, RDI, 8i32, RAX)
+  x64_mov_mr64(inout a, inout x, RDI, 16i32, RAX)
+  x64_leave(inout a, inout x)
+  x64_ret(inout a, inout x)
+  elf_symlist_push(inout a, inout syms, str_lit("_SW_list_slice"), so_ls, x.code.len - so_ls, false)
+}
+
+/* =========================================================================
+ * 3. Lexicographical String Comparison Helper (_SW_str_cmp)
+ *    _SW_str_cmp(p1=rdi, l1=rsi, p2=rdx, l2=rcx) -> rax (-1, 0, or +1)
+ * ========================================================================= */
+
+pub fn emit_str_cmp_helper(
+  inout a: Arena,
+  inout x: X64Asm,
+  inout syms: ElfSymList,
+  str_cmp_lbl: USize
+) unsafe -> Unit {
+  let so = x.code.len
+  x64_bind_label(inout x, str_cmp_lbl)
+  let lbl_min_ok = x64_new_label(inout a, inout x)
+  let lbl_wloop = x64_new_label(inout a, inout x)
+  let lbl_wnext = x64_new_label(inout a, inout x)
+  let lbl_loop = x64_new_label(inout a, inout x)
+  let lbl_eq_pre = x64_new_label(inout a, inout x)
+  let lbl_lt = x64_new_label(inout a, inout x)
+  let lbl_gt = x64_new_label(inout a, inout x)
+
+  /* R8 = min(l1, l2), R9 = 0 */
+  x64_mov_rr(inout a, inout x, R8, RSI)
+  x64_cmp_rr(inout a, inout x, RCX, R8)
+  x64_jcc(inout a, inout x, CC_AE, lbl_min_ok)
+  x64_mov_rr(inout a, inout x, R8, RCX)
+  x64_bind_label(inout x, lbl_min_ok)
+  x64_xor32_rr(inout a, inout x, R9, R9)
+
+  /* 8-byte word loop: bswap64 puts the earliest byte in the MSB so unsigned cmp gives lex order. */
+  x64_bind_label(inout x, lbl_wloop)
+  x64_mov_rr(inout a, inout x, R10, R8)
+  x64_sub_rr(inout a, inout x, R10, R9)
+  x64_cmp_ri(inout a, inout x, R10, 8i32)
+  x64_jcc(inout a, inout x, CC_B, lbl_loop)
+  x64_mov_rm64_sib(inout a, inout x, R10, RDI, R9, 0u32)
+  x64_mov_rm64_sib(inout a, inout x, R11, RDX, R9, 0u32)
+  x64_cmp_rr(inout a, inout x, R10, R11)
+  x64_jcc(inout a, inout x, CC_E, lbl_wnext)
+  x64_bswap64(inout a, inout x, R10)
+  x64_bswap64(inout a, inout x, R11)
+  x64_cmp_rr(inout a, inout x, R10, R11)
+  x64_jcc(inout a, inout x, CC_B, lbl_lt)
+  x64_jmp(inout a, inout x, lbl_gt)
+  x64_bind_label(inout x, lbl_wnext)
+  x64_add_ri(inout a, inout x, R9, 8i32)
+  x64_jmp(inout a, inout x, lbl_wloop)
+
+  x64_bind_label(inout x, lbl_loop)
+  x64_cmp_rr(inout a, inout x, R9, R8)
+  x64_jcc(inout a, inout x, CC_AE, lbl_eq_pre)
+  x64_movzx_rm8_sib(inout a, inout x, R10, RDI, R9)
+  x64_movzx_rm8_sib(inout a, inout x, R11, RDX, R9)
+  x64_cmp_rr(inout a, inout x, R10, R11)
+  x64_jcc(inout a, inout x, CC_B, lbl_lt)
+  x64_jcc(inout a, inout x, CC_A, lbl_gt)
+  x64_add_ri(inout a, inout x, R9, 1i32)
+  x64_jmp(inout a, inout x, lbl_loop)
+
+  x64_bind_label(inout x, lbl_eq_pre)
+  x64_cmp_rr(inout a, inout x, RSI, RCX)
+  x64_jcc(inout a, inout x, CC_B, lbl_lt)
+  x64_jcc(inout a, inout x, CC_A, lbl_gt)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_ret(inout a, inout x)
+
+  x64_bind_label(inout x, lbl_lt)
+  x64_mov_ri64(inout a, inout x, RAX, 0xffffffffffffffffu64)
+  x64_ret(inout a, inout x)
+
+  x64_bind_label(inout x, lbl_gt)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_ret(inout a, inout x)
+  elf_symlist_push(inout a, inout syms, str_lit("_SW_str_cmp"), so, x.code.len - so, false)
+}
+
+/* =========================================================================
+ * 4. Built-in Prelude Trait Satisfaction & Generic Impl Pattern Matching
+ * ========================================================================= */
+
+pub fn ty_satisfies_builtin_trait(ref ast: Ast, ref p: Program, concrete_ty: U32, trait_sid: U32) unsafe -> Bool {
+  if concrete_ty == 0u32 || concrete_ty == TY_ERROR || trait_sid == 0u32 {
+    return false
+  }
+  let ti = ty_get(p, concrete_ty)
+  var derive_fl: U32 = 0u32
+  if ti.kind == TK_TY_STRUCT || ti.kind == TK_TY_ENUM {
+    if ti.val != 0u64 {
+      let gnid = sym_get(p, to_u32(ti.val)).node_id
+      if gnid != 0u32 {
+        derive_fl = ast_get(ast, gnid).flags
+      }
+    } else if ti.c != 0u32 {
+      derive_fl = ast_get(ast, ti.c).flags
+    }
+  }
+  if trait_sid == p.sym_eq_trait {
+    if ty_is_int(p, concrete_ty) || ty_is_float(p, concrete_ty) || concrete_ty == TY_BOOL || concrete_ty == TY_CHAR || concrete_ty == TY_STRING || concrete_ty == TY_RAWPTR || concrete_ty == TY_UNIT {
+      return true
+    }
+    return (derive_fl & DERIVE_EQ) != 0u32
+  }
+  if trait_sid == p.sym_ord_trait {
+    return ty_is_int(p, concrete_ty) || ty_is_float(p, concrete_ty) || concrete_ty == TY_CHAR || concrete_ty == TY_STRING
+  }
+  if trait_sid == p.sym_hash_trait {
+    if ty_is_int(p, concrete_ty) || concrete_ty == TY_BOOL || concrete_ty == TY_CHAR || concrete_ty == TY_STRING || concrete_ty == TY_BYTES {
+      return true
+    }
+    return (derive_fl & DERIVE_HASH) != 0u32
+  }
+  if trait_sid == p.sym_debug_trait {
+    if ty_is_int(p, concrete_ty) || ty_is_float(p, concrete_ty) || concrete_ty == TY_BOOL || concrete_ty == TY_CHAR || concrete_ty == TY_STRING || concrete_ty == TY_UNIT {
+      return true
+    }
+    return (derive_fl & DERIVE_DEBUG) != 0u32
+  }
+  if trait_sid == p.sym_json_trait {
+    if ty_is_int(p, concrete_ty) || ty_is_float(p, concrete_ty) || concrete_ty == TY_BOOL || concrete_ty == TY_STRING {
+      return true
+    }
+    return (derive_fl & DERIVE_JSON) != 0u32
+  }
+  if trait_sid == p.sym_add_trait {
+    return ty_is_int(p, concrete_ty) || ty_is_float(p, concrete_ty) || concrete_ty == TY_STRING
+  }
+  if trait_sid == p.sym_sub_trait || trait_sid == p.sym_mul_trait || trait_sid == p.sym_div_trait {
+    return ty_is_int(p, concrete_ty) || ty_is_float(p, concrete_ty)
+  }
+  if trait_sid == p.sym_rem_trait {
+    return ty_is_int(p, concrete_ty)
+  }
+  if trait_sid == p.sym_neg_trait {
+    return ty_is_signed_int(p, concrete_ty) || ty_is_float(p, concrete_ty)
+  }
+  false
+}

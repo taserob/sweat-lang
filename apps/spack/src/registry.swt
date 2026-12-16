@@ -1,0 +1,335 @@
+@forbid(unsafe)
+module spack.registry
+
+use spack.base (Descriptor, descriptor, manifest_for, schema, document, array, field, read_child, blob, MAX_METADATA, check_hash)
+use spack.model (MAX_BYTES, digest)
+use spack.oci (ensure_directory, publish, LAYOUT, descriptor as encode_descriptor)
+use std.dns (resolve_ipv4)
+use std.env (var_opt)
+use std.fs (Directory, read_bounded)
+use std.http (HttpResponse, parse_http_response)
+use std.json (parse_unique_bounded)
+use std.net (TcpStream)
+use std.os (poll_fd)
+use std.path (join)
+use std.pqc (sha256_hex)
+use std.rt (to_usize)
+use std.strings (Builder)
+use std.tls (TlsConfig, TlsStream)
+use std.url (Url, parse_url)
+
+const HUB: String = "registry-1.docker.io"
+const MANIFEST: String = "application/vnd.oci.image.manifest.v1+json"
+const ACCEPT: String = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+
+struct Image {
+  host: String
+  repo: String
+  selector: String
+}
+
+fn hex_digit(c: U8) fails String -> USize {
+  if c >= 48u8 && c <= 57u8 { return to_usize(c - 48u8) }
+  if c >= 97u8 && c <= 102u8 { return to_usize(c - 97u8) + 10usize }
+  if c >= 65u8 && c <= 70u8 { return to_usize(c - 65u8) + 10usize }
+  fail "invalid hexadecimal digit"
+}
+
+fn component(name: String, tag: Bool) fails String -> Unit {
+  if name.is_empty() || name.starts_with(".") || name.starts_with("-") { fail "invalid registry image name" }
+  for i in 0usize..name.len() {
+    let c = name.byte_at(i)
+    if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) { continue }
+    if c == 45u8 || c == 46u8 || c == 95u8 { continue }
+    if tag && c >= 65u8 && c <= 90u8 { continue }
+    fail "invalid registry image name"
+  }
+}
+
+fn image_name(raw: String) fails String -> Image {
+  if raw.len() > 512usize { fail "registry reference too long" }
+  var name = raw
+  var selector = "latest"
+  if let fields = raw.split_once("@") {
+    let (prefix, hash) = fields
+    check_hash(hash)?
+    name = prefix
+    selector = hash
+  }
+  var host = HUB
+  if let fields = name.split_once("/") {
+    let (first, rest) = fields
+    if first.contains(".") || first.contains(":") || first == "localhost" {
+      host = first.to_lower()
+      if host == "docker.io" || host == "index.docker.io" { host = HUB }
+      let url = parse_url("https://" + host) else { fail "invalid registry host" }
+      if url.host_header() != host { fail "invalid registry host" }
+      for label in url.host.split(".") { component(label, false)? }
+      name = rest
+    }
+  }
+  if let fields = name.split_once(":") {
+    let (repository, tag) = fields
+    component(tag, true)?
+    if tag.len() > 128usize { fail "registry tag too long" }
+    if !selector.starts_with("sha256:") { selector = tag }
+    name = repository
+  }
+  for part in name.split("/") { component(part, false)? }
+  if !name.contains("/") && host == HUB { name = "library/" + name }
+  if name.len() > 255usize { fail "repository name too long" }
+  Image(host: host, repo: name, selector: selector)
+}
+
+// std.http's request helpers have no custom headers. Use its response parser
+// over a verified TLS connection so the registry can negotiate manifest types.
+struct Reader {
+  tls: TlsStream
+  chunk: String
+  pos: USize
+}
+
+fn ready(inout r: Reader) io fails String -> Unit {
+  if r.pos < r.chunk.len() { return }
+  let events = poll_fd(r.tls.fd, 1u16, 30000i32) else { fail "registry poll failed" }
+  if events == 0u16 { fail "registry read timeout" }
+  let bytes = r.tls.read_chunk() else { fail "registry TLS read failed" }
+  r.chunk = bytes
+  if r.chunk.is_empty() { fail "truncated registry response" }
+  r.pos = 0usize
+}
+
+fn line(inout r: Reader) io fails String -> String {
+  var text = ""
+  loop {
+    ready(inout r)?
+    let end = r.chunk.find_byte(10u8, r.pos) else r.chunk.len()
+    text = text + r.chunk.slice(r.pos, end)
+    if text.len() > 16384usize { fail "registry header too long" }
+    r.pos = end
+    if end < r.chunk.len() {
+      r.pos += 1usize
+      let value = text.strip_suffix("\r") else { fail "bad registry line ending" }
+      if value.contains("\r") || value.contains("\0") { fail "malformed registry header" }
+      return value
+    }
+  }
+}
+
+fn take(inout r: Reader, inout body: Builder, count: USize) io fails String -> Unit {
+  var left = count
+  while left > 0usize {
+    ready(inout r)?
+    let available = r.chunk.len() - r.pos
+    let n = if available < left { available } else { left }
+    body.push_str(r.chunk.slice(r.pos, r.pos + n))
+    r.pos += n
+    left -= n
+  }
+}
+
+fn read_body(inout r: Reader, ref headers: Map[String, String], limit: USize) io fails String -> String {
+  let encoding = headers.get("transfer-encoding") else ""
+  if let length = headers.get("content-length") {
+    if !encoding.is_empty() { fail "ambiguous registry response length" }
+    let n = length.parse_u64() else { fail "invalid registry response length" }
+    if n > std.rt.to_u64(limit) { fail "registry response exceeds expected size" }
+    var body = Builder.with_capacity(to_usize(n))
+    take(inout r, inout body, to_usize(n))?
+    return body.as_string()
+  }
+  if encoding.to_lower() != "chunked" { fail "registry response requires content-length or chunked encoding" }
+  var body = Builder.new()
+  for _ in 0..131072 {
+    let size = line(inout r)?
+    let field = size.split(";")[0usize]
+    if field.len() == 0usize || field.len() > 8usize { fail "invalid registry chunk length" }
+    var count = 0usize
+    for i in 0usize..field.len() { count = count * 16usize + hex_digit(field.byte_at(i))? }
+    if count == 0usize {
+      if !line(inout r)?.is_empty() { fail "registry trailers unsupported" }
+      return body.as_string()
+    }
+    if count > limit - body.len() { fail "registry response exceeds expected size" }
+    take(inout r, inout body, count)?
+    if !line(inout r)?.is_empty() { fail "malformed registry chunk" }
+  }
+  fail "too many registry chunks"
+}
+
+fn response(inout r: Reader, request: String, limit: USize) io fails String -> HttpResponse {
+  r.tls.write_all(request) else { fail "registry TLS write failed" }
+  let status = line(inout r)?
+  if !status.starts_with("HTTP/1.1 ") && !status.starts_with("HTTP/1.0 ") { fail "bad registry HTTP version" }
+  var raw = status + "\r\n"
+  var seen: Set[String] = Set.empty()
+  for _ in 0..128 {
+    let header = line(inout r)?
+    if header.is_empty() {
+      var result = parse_http_response(raw + "\r\n")
+      if result.status == 200 { result.body = read_body(inout r, result.headers, limit)? }
+      return result
+    }
+    let (key, _) = header.split_once(":") else { fail "malformed registry header" }
+    let lower = key.trim().to_lower()
+    if lower == "content-length" || lower == "transfer-encoding" || lower == "location" || lower == "docker-content-digest" {
+      if !seen.insert(lower) { fail "duplicate registry header " + lower }
+    }
+    raw = raw + header + "\r\n"
+    if raw.len() > 65536usize { fail "registry headers too large" }
+  }
+  fail "too many registry headers"
+}
+
+fn connect(ref url: Url) io fails String -> TlsStream {
+  let cfg = if let file = var_opt("SPACK_CA_FILE") {
+    let pem = read_bounded(file, MAX_METADATA) else { fail "cannot read SPACK_CA_FILE" }
+    TlsConfig.with_ca_pem(url.host, pem)
+  } else {
+    TlsConfig.with_system_roots(url.host) else { fail "cannot read system CA certificates" }
+  }
+  if cfg.ca_certs_der.is_empty() { fail "no trusted CA certificates" }
+  let ip = resolve_ipv4(url.host) else { fail "cannot resolve registry host " + url.host }
+  var tcp = TcpStream.connect_ipv4_timeout(ip.a, ip.b, ip.c, ip.d, url.port, 15000i32) else {
+    fail "cannot connect to registry host " + url.host
+  }
+  TlsStream.upgrade(inout tcp, cfg) else { fail "registry TLS verification or handshake failed for " + url.host }
+}
+
+fn get(raw: String, accept: String, token: String, limit: USize) io fails String -> Bytes {
+  var next = raw
+  for hop in 0..6 {
+    let url = parse_url(next) else { fail "invalid registry URL" }
+    if url.scheme != "https" || next.contains("@") || next.contains("#") { fail "registry requires HTTPS without userinfo or fragments" }
+    var request = "GET " + url.request_target() + " HTTP/1.1\r\nHost: " + url.host_header() + "\r\nAccept: " + accept + "\r\n"
+    // Anonymous bearer tokens must stay on the registry origin.
+    if hop == 0 && !token.is_empty() { request = request + "Authorization: Bearer " + token + "\r\n" }
+    request = request + "User-Agent: spack/0.1\r\nConnection: close\r\n\r\n"
+    var reader = Reader(tls: connect(url)?, chunk: "", pos: 0usize)
+    let attempt = response(inout reader, request, limit)
+    reader.tls.close()
+    let reply = attempt?
+    if reply.status == 200 {
+      let data = reply.body.as_bytes()
+      if let reported = reply.headers.get("docker-content-digest") {
+        if reported != digest(data) { fail "registry Docker-Content-Digest mismatch" }
+      }
+      return data
+    }
+    if reply.status != 301 && reply.status != 302 && reply.status != 303 && reply.status != 307 && reply.status != 308 {
+      fail "registry " + url.host + " returned HTTP " + String.from_int(reply.status)
+    }
+    let location = reply.headers.get("location") else { fail "missing registry redirect location" }
+    next = location
+    if next.starts_with("/") && !next.starts_with("//") { next = "https://" + url.host_header() + next }
+  }
+  fail "too many registry redirects"
+}
+
+fn anonymous_token(ref image: Image) io fails String -> String {
+  var endpoint = ""
+  if image.host == HUB { endpoint = "https://auth.docker.io/token?service=registry.docker.io" }
+  else if image.host == "ghcr.io" { endpoint = "https://ghcr.io/token?service=ghcr.io" }
+  else { return "" }
+  let raw = get(endpoint + "&scope=repository:" + image.repo + ":pull", "application/json", "", 65536usize)?
+  let doc = parse_unique_bounded(raw.as_string(), 128usize)?
+  let id = doc.obj_get(doc.root, "token") else { fail "missing anonymous registry token" }
+  let token = doc.as_str(id) else { fail "invalid anonymous registry token" }
+  if token.is_empty() || token.len() > 16384usize { fail "invalid anonymous registry token length" }
+  for i in 0usize..token.len() {
+    let c = token.byte_at(i)
+    if c < 33u8 || c > 126u8 { fail "invalid anonymous registry token character" }
+  }
+  token
+}
+
+fn fetch(ref blobs: Directory, url: String, token: String, ref spec: Descriptor, limit: USize, manifest: Bool) io fails String -> Bytes {
+  if spec.size > limit { fail "registry blob exceeds size limit" }
+  if let cached = blob(blobs, spec, limit) { return cached }
+  let kind = if manifest { "/manifests/" } else { "/blobs/" }
+  let accept = if manifest { ACCEPT } else { "*/*" }
+  let data = get(url + kind + spec.hash, accept, token, spec.size)?
+  if data.len() != spec.size { fail "registry blob size mismatch " + spec.hash }
+  if digest(data) != spec.hash { fail "registry blob digest mismatch " + spec.hash }
+  publish(blobs, spec.hash.slice(7usize, 71usize), data, true)?
+  data
+}
+
+fn select_manifest(ref data: Bytes, arch: String) fails String -> Descriptor {
+  let obj = document(data)?
+  if obj.obj_get(obj.root, "manifests").is_some() { return manifest_for(obj, arch)? }
+  schema(obj)?
+  let media = if let id = obj.obj_get(obj.root, "mediaType") {
+    obj.as_str(id) else ""
+  } else { MANIFEST }
+  if media != MANIFEST && media != "application/vnd.docker.distribution.manifest.v2+json" {
+    fail "unsupported registry manifest type"
+  }
+  Descriptor(hash: digest(data), media: media, size: data.len())
+}
+
+fn cached_layout(path: String, pinned: String, arch: String) io fails String -> String {
+  let root = Directory.open(path) else { fail "base image unavailable locally, use --pull or --base" }
+  let index = document(read_child(root, "index.json", MAX_METADATA)?)?
+  let cached = manifest_for(index, arch)?
+  // Never let a mutable cached index silently replace a digest pin. For a
+  // pinned multi-platform index replay the selection from its original bytes.
+  if pinned.starts_with("sha256:") && cached.hash != pinned {
+    let blobs = root.open_beneath("blobs/sha256") else { fail "missing cached registry blobs" }
+    let data = read_child(blobs, pinned.slice(7usize, 71usize), MAX_METADATA)?
+    if digest(data) != pinned { fail "cached registry index digest mismatch" }
+    let expected = select_manifest(data, arch)?
+    if cached.hash != expected.hash || cached.size != expected.size { fail "cached platform manifest digest mismatch" }
+  }
+  path
+}
+
+fn layout_index(ref selected: Descriptor, arch: String) -> String {
+  let platform = r#","platform":{"os":"linux","architecture":"# + arch.json_quote() + "}"
+  let item = encode_descriptor(selected.media, selected.hash, selected.size, platform)
+  r#"{"schemaVersion":2,"manifests":["# + item + "]}"
+}
+
+/// Resolve an image reference into a local layout. Only refresh permits HTTPS.
+/// Always import with load_base to verify the full graph and layer diff IDs.
+pub fn pull(reference: String, arch: String, cache: String, refresh: Bool) io fails String -> String {
+  if cache.is_empty() { fail "set SPACK_STORE to use registry images" }
+  let image = image_name(reference)?
+  let url = "https://" + image.host + "/v2/" + image.repo
+  let key = sha256_hex(url + "/manifests/" + image.selector + "#" + arch)
+  let path = join(join(cache, "registry"), key)
+  if !refresh { return cached_layout(path, image.selector, arch)? }
+  let token = anonymous_token(image)?
+  let top = get(url + "/manifests/" + image.selector, ACCEPT, token, MAX_METADATA)?
+  let hash = digest(top)
+  if image.selector.starts_with("sha256:") && image.selector != hash { fail "registry manifest digest mismatch" }
+  let selected = select_manifest(top, arch)?
+  let store = ensure_directory(cache)?
+  let registry = store.ensure_child("registry", 448u32) else { fail "cannot create registry cache" }
+  let root = registry.ensure_child(key, 448u32) else { fail "cannot create registry layout" }
+  let tree = root.ensure_child("blobs", 448u32) else { fail "cannot create registry blobs" }
+  let blobs = tree.ensure_child("sha256", 448u32) else { fail "cannot create registry sha256 directory" }
+  publish(blobs, hash.slice(7usize, 71usize), top, false)?
+  let raw = if selected.hash == hash { top } else { fetch(blobs, url, token, selected, MAX_METADATA, true)? }
+  let manifest = document(raw)?
+  schema(manifest)?
+  let config = descriptor(manifest, field(manifest, manifest.root, "config")?)?
+  let metadata = document(fetch(blobs, url, token, config, MAX_METADATA, false)?)?
+  let os = field(metadata, metadata.root, "os")?
+  let cpu = field(metadata, metadata.root, "architecture")?
+  if metadata.as_str(os).unwrap_or("") != "linux" || metadata.as_str(cpu).unwrap_or("") != arch {
+    fail "registry platform does not match linux/" + arch
+  }
+  let layers = array(manifest, manifest.root, "layers")?
+  if layers.len() > 256usize { fail "too many registry layers" }
+  var left = MAX_BYTES
+  for id in layers {
+    let layer = descriptor(manifest, id)?
+    let _ = fetch(blobs, url, token, layer, left, false)?
+    left -= layer.size
+  }
+  // Keep the previous index usable while downloading a refreshed tag.
+  publish(root, "oci-layout", LAYOUT.as_bytes(), false)?
+  publish(root, "index.json", layout_index(selected, arch).as_bytes(), false)?
+  path
+}

@@ -1,0 +1,191 @@
+module service
+
+use std.thread (AtomicInt, SyncMutex)
+use std.time (monotonic_ns, sleep_until_ns)
+use std.rt (wrapping_add, wrapping_mul)
+
+@derive(Eq)
+pub enum Failure {
+  transient(Int)
+  permanent(Int)
+  timeout
+  circuit_open
+}
+
+pub struct RetryPolicy {
+  attempts: USize
+  initial_ns: U64
+  cap_ns: U64
+}
+
+impl RetryPolicy {
+  /// Attempts include the first call. Each retry waits between half and
+  /// all of its exponential delay, up to the configured cap.
+  pub fn new(attempts: USize, initial_ns: U64, cap_ns: U64) -> Option[RetryPolicy] {
+    if attempts == 0usize || initial_ns == 0u64 || initial_ns > cap_ns { return Option.none }
+    Option.some(RetryPolicy(attempts: attempts, initial_ns: initial_ns, cap_ns: cap_ns))
+  }
+
+  /// Inclusive unjittered maximum. Retry number one follows the first call.
+  pub fn delay_ns(ref self, retry_number: USize) -> U64 {
+    if retry_number == 0usize { return 0u64 }
+    var delay = self.initial_ns
+    var i = 1usize
+    while i < retry_number {
+      if delay > self.cap_ns / 2u64 { return self.cap_ns }
+      delay *= 2u64
+      i += 1usize
+    }
+    delay
+  }
+}
+
+// SplitMix64 finalizer for timing jitter only. Never use this for IDs.
+fn jitter(limit: U64, seed: U64) -> U64 {
+  var x = seed
+  x = wrapping_mul(x ^ (x >> 30u64), 0xbf58476d1ce4e5b9u64)
+  x = wrapping_mul(x ^ (x >> 27u64), 0x94d049bb133111ebu64)
+  limit - ((x ^ (x >> 31u64)) % (limit / 2u64 + 1u64))
+}
+
+/// The deadline governs admission and sleeping. Each operation must
+/// enforce its own I/O timeout. An already completed success is final.
+pub fn retry[T](ref policy: RetryPolicy, deadline_ns: U64, operation: fn(USize) drops(io) io -> Result[T, Failure]) io fails Failure -> T {
+  var attempt = 1usize
+  loop {
+    if monotonic_ns() >= deadline_ns { fail Failure.timeout }
+    match operation(attempt) {
+      .ok(value) { return value }
+      .err(reason) {
+        match reason {
+          .transient(_) { if attempt >= policy.attempts { fail reason } }
+          _ { fail reason }
+        }
+      }
+    }
+    let now = monotonic_ns()
+    let delay = jitter(policy.delay_ns(attempt), now)
+    if now >= deadline_ns || delay >= deadline_ns - now { fail Failure.timeout }
+    sleep_until_ns(now + delay)
+    attempt += 1usize
+  }
+}
+
+@derive(Eq)
+pub enum CircuitState {
+  closed
+  open
+  probing
+}
+
+struct State {
+  mode: CircuitState
+  epoch: U64
+  failures: USize
+  opened_ns: U64
+}
+
+pub struct CircuitBreaker {
+  threshold: USize
+  cooldown_ns: U64
+  state: SyncMutex[State]
+}
+
+impl CircuitBreaker {
+  pub fn new(threshold: USize, cooldown_ns: U64) -> Option[CircuitBreaker] {
+    if threshold == 0usize || cooldown_ns == 0u64 { return Option.none }
+    let initial = State(mode: CircuitState.closed, epoch: 0u64, failures: 0usize, opened_ns: 0u64)
+    Option.some(CircuitBreaker(threshold: threshold, cooldown_ns: cooldown_ns, state: SyncMutex.new(initial)))
+  }
+
+  pub fn status(ref self) -> CircuitState {
+    self.state.lock()
+    let state = self.state.get()
+    self.state.unlock()
+    state.mode
+  }
+
+  fn enter(ref self) io fails Failure -> U64 {
+    self.state.lock()
+    var s = self.state.get()
+    if s.mode == CircuitState.probing {
+      self.state.unlock()
+      fail Failure.circuit_open
+    }
+    if s.mode == CircuitState.open {
+      let now = monotonic_ns()
+      if now < s.opened_ns || now - s.opened_ns < self.cooldown_ns {
+        self.state.unlock()
+        fail Failure.circuit_open
+      }
+      s.mode = CircuitState.probing
+      self.state.set(s)
+    }
+    self.state.unlock()
+    s.epoch
+  }
+
+  fn finish(ref self, epoch: U64, healthy: Bool) io {
+    self.state.lock()
+    var s = self.state.get()
+    // A request that started before a trip must not change the new state.
+    if epoch == s.epoch {
+      if healthy {
+        s.failures = 0usize
+        s.mode = CircuitState.closed
+      } else {
+        if s.mode == CircuitState.closed { s.failures += 1usize }
+        if s.failures >= self.threshold || s.mode == CircuitState.probing {
+          s.mode = CircuitState.open
+          s.opened_ns = monotonic_ns()
+          s.epoch = wrapping_add(s.epoch, 1u64)
+        }
+      }
+      self.state.set(s)
+    }
+    self.state.unlock()
+  }
+}
+
+/// A permanent rejection, such as invalid input, proves reachability.
+/// Only transient failures, timeouts and blocked dependencies count.
+pub fn guarded[T](ref breaker: CircuitBreaker, operation: fn() drops(io) io -> Result[T, Failure]) io fails Failure -> T {
+  let epoch = breaker.enter()?
+  match operation() {
+    .ok(value) {
+      breaker.finish(epoch, true)
+      value
+    }
+    .err(reason) {
+      let healthy = match reason {
+        .permanent(_) { true }
+        _ { false }
+      }
+      breaker.finish(epoch, healthy)
+      fail reason
+    }
+  }
+}
+
+/// Deterministic fault injection at explicitly selected I/O boundaries.
+/// Copies share a counter. The first failure hits call 'every'.
+pub struct FaultPlan {
+  calls: AtomicInt
+  every: Int
+  limit: Int
+  failure: Failure
+}
+
+impl FaultPlan {
+  pub fn new(every: Int, limit: Int, failure: Failure) -> Option[FaultPlan] {
+    if every < 1 || limit < 1 { return Option.none }
+    Option.some(FaultPlan(calls: AtomicInt.new(0), every: every, limit: limit, failure: failure))
+  }
+
+  pub fn check(ref self) fails Failure -> Unit {
+    let n = self.calls.fetch_add(1)
+    if n >= 0 && n % self.every == self.every - 1 && n / self.every < self.limit {
+      fail self.failure
+    }
+  }
+}

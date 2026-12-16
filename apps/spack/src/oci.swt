@@ -1,0 +1,405 @@
+@forbid(unsafe)
+module spack.oci
+
+use spack.base (layer_stamps, blob, Descriptor, read_child, document, MAX_METADATA)
+use spack.headers (padded, header_number, next_header)
+use std.pqc (sha256_hex)
+use spack.model (MAX_UNPACKED, Stage, MAX_BYTES, MAX_ENTRIES, digest)
+use std.archive (TarWriter)
+use std.collections (sort_unstable)
+use std.fs (Directory, atomic_write_bytes)
+use std.io (BufReader, BufWriter)
+use std.path (join, basename, dirname)
+use std.rt (to_u8, to_u32, to_u64, zeroed_bytes)
+
+/// OCI image layout marker shared by local builds and public base imports.
+pub const LAYOUT: String = r#"{"imageLayoutVersion":"1.0.0"}"#
+const MANIFEST: String = "application/vnd.oci.image.manifest.v1+json"
+const CONFIG: String = "application/vnd.oci.image.config.v1+json"
+const LAYER: String = "application/vnd.oci.image.layer.v1.tar"
+const SIZE_ERROR: String = "OCI output exceeds 256 MiB"
+
+fn alnum(ch: U8) -> Bool {
+  (ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+}
+
+/// Local tags map to relative repository paths beneath the image store.
+pub fn store_path(store: String, tag: String) fails String -> String {
+  if tag.is_empty() || tag.len() > 255usize { fail "invalid image tag" }
+  for part in tag.split("/") {
+    if part.is_empty() || !alnum(part.byte_at(0usize)) { fail "invalid image tag " + tag }
+    for i in 1usize..part.len() {
+      let c = part.byte_at(i)
+      if !alnum(c) && c != 46u8 && c != 95u8 && c != 58u8 && c != 45u8 {
+        fail "invalid image tag " + tag
+      }
+    }
+  }
+  join(join(store, "images"), tag)
+}
+
+fn non_ascii(name: String) -> Bool {
+  for i in 0usize..name.len() {
+    if name.byte_at(i) >= 128u8 { return true }
+  }
+  false
+}
+
+// Bound the writer before allocating. A long or UTF-8 path adds a PAX
+// header plus length-prefixed path and/or linkpath records.
+fn allowance(name: String, link: String, size: USize, dir: Bool) -> USize {
+  var total = 512usize + padded(size)
+  let limit = if dir { 99usize } else { 100usize }
+  if name.len() > limit || link.len() > 100usize || non_ascii(name) || non_ascii(link) {
+    total += 512usize + padded(name.len() + link.len() + 48usize)
+  }
+  total
+}
+
+struct Attributes {
+  index: USize
+  mode: U32
+  uid: U32
+  gid: U32
+}
+
+fn octal(inout bytes: Bytes, start: USize, width: USize, value: U32) -> Unit {
+  var n = value
+  var pos = start + width
+  bytes[pos] = 0u8
+  while pos > start {
+    pos -= 1usize
+    bytes[pos] = to_u8(48u32 + (n & 7u32))
+    n = n >> 3u32
+  }
+}
+
+fn owner(inout bytes: Bytes, start: USize, id: U32) -> Unit {
+  if id <= 2097151u32 {
+    octal(inout bytes, start, 7usize, id)
+    return
+  }
+  // Linux IDs can exceed seven octal digits. Use the GNU tar binary encoding.
+  var n = id
+  for i in 0usize..8usize {
+    bytes[start + 7usize - i] = to_u8(n & 255u32)
+    n = n >> 8u32
+  }
+  bytes[start] = 128u8
+}
+
+// TarWriter sets owner 0:0 and substitutes 0644/0755 for mode 0000.
+// Only walk headers for layers that need non-default attributes. Count
+// logical entries, skipping PAX extensions, and leave file contents alone.
+fn set_attributes(inout bytes: Bytes, ref changes: List[Attributes]) fails String -> Unit {
+  var offset = 0usize
+  var index = 0usize
+  var next = 0usize
+  while next < changes.len() {
+    let pos = next_header(bytes, offset)?
+    let size = header_number(bytes, pos + 124usize, 12usize)?
+    let change = changes[next]
+    if change.index == index {
+      octal(inout bytes, pos + 100usize, 7usize, change.mode & 4095u32)
+      owner(inout bytes, pos + 108usize, change.uid)
+      owner(inout bytes, pos + 116usize, change.gid)
+      for i in 148usize..156usize { bytes[pos + i] = 32u8 }
+      var checksum = 0u32
+      for i in 0usize..512usize { checksum += to_u32(bytes[pos + i]) }
+      octal(inout bytes, pos + 148usize, 6usize, checksum)
+      next += 1usize
+    }
+    index += 1usize
+    offset = pos + 512usize + padded(size)
+  }
+}
+
+/// Encode changed entries and whiteouts as a deterministic uncompressed layer.
+pub fn changeset(ref stage: Stage, limit: USize, entry_limit: USize) fails String -> Bytes {
+  var tar = TarWriter.new()
+  var changes: List[Attributes] = List.empty()
+  var size = 1024usize
+  var count = 0usize
+  var removed = stage.removed.to_list()
+  sort_unstable(inout removed)
+  for path in removed {
+    let parent = dirname(path)
+    if stage.removed.contains(parent) { continue }
+    if count >= entry_limit { fail "too many OCI layer entries" }
+    let leaf = ".wh." + basename(path)
+    let name = join(parent, leaf)
+    if leaf.len() > 255usize || name.len() > 4095usize { fail "whiteout path is too long" }
+    let whiteout = name.slice(1usize, name.len())
+    size += allowance(whiteout, "", 0usize, false)
+    if size > limit { fail SIZE_ERROR }
+    tar.add_file(whiteout, Bytes.empty(), 420u32)
+    count += 1usize
+  }
+  var names = stage.files.keys()
+  sort_unstable(inout names)
+  for path in names {
+    let file = stage.files.get(path) else { fail "missing image entry" }
+    if !file.dirty { continue }
+    if count >= entry_limit { fail "too many OCI layer entries" }
+    let name = path.slice(1usize, path.len())
+    size += allowance(name, file.link, file.data.len(), file.dir)
+    if size > limit { fail SIZE_ERROR }
+    if file.uid != 0u32 || file.gid != 0u32 || file.mode == 0u32 {
+      changes.push(Attributes(index: count, mode: file.mode, uid: file.uid, gid: file.gid))
+    }
+    if file.dir { tar.add_dir(name, file.mode) }
+    else if !file.link.is_empty() { tar.add_symlink(name, file.link) }
+    else { tar.add_file(name, file.data, file.mode) }
+    count += 1usize
+  }
+  if count == 0usize { return Bytes.empty() }
+  var bytes = tar.finish()
+  set_attributes(inout bytes, changes)?
+  bytes
+}
+
+struct Image {
+  blobs: Map[String, Bytes]
+  size: USize
+  index: Bytes
+  tag: String
+}
+
+fn add_blob(inout image: Image, id: String, ref data: Bytes) fails String -> Unit {
+  let hex = id.slice(7usize, id.len())
+  if !image.blobs.contains(hex) {
+    image.size += data.len()
+    if image.size > MAX_BYTES { fail SIZE_ERROR }
+    image.blobs.set(hex, data)
+  }
+}
+
+/// Encode a content descriptor. Optional extra JSON members include a leading comma.
+pub fn descriptor(media: String, id: String, size: USize, extra: String) -> String {
+  r#"{"mediaType":"# + media.json_quote() + r#","digest":"# + id.json_quote() + ",\"size\":{size}" + extra + "}"
+}
+
+fn assemble(ref stage: Stage, arch: String, tag: String) fails String -> Image {
+  var out = Image(blobs: Map.empty(), size: 0usize, index: Bytes.empty(), tag: tag)
+  var layers: List[String] = List.empty()
+  var diffs: List[String] = List.empty()
+  var packed = MAX_BYTES
+  var unpacked = MAX_UNPACKED
+  var remaining = MAX_ENTRIES
+  for base in stage.layers {
+    // Import already checked the digest. Account for repeated descriptors
+    // separately even though identical byte strings share a physical blob.
+    if stage.tree.is_empty() { add_blob(inout out, base.hash, base.data)? }
+    packed -= base.packed_size
+    unpacked -= base.raw_size
+    remaining -= base.entries
+    layers.push(descriptor(base.media, base.hash, base.packed_size, ""))
+    diffs.push(base.diff.json_quote())
+  }
+  let limit = if packed < unpacked { packed } else { unpacked }
+  let bytes = changeset(stage, limit, remaining)?
+  if !bytes.is_empty() {
+    if layers.len() >= 256usize { fail "too many OCI layers" }
+    let id = digest(bytes)
+    add_blob(inout out, id, bytes)?
+    layers.push(descriptor(LAYER, id, bytes.len(), ""))
+    diffs.push(id.json_quote())
+  }
+  let platform = r#""os":"linux","architecture":"# + arch.json_quote()
+  let runtime = stage.config.serialize_bounded(MAX_METADATA)?
+  let rootfs = r#""rootfs":{"type":"layers","diff_ids":["# + diffs.join(",") + "]}"
+  let config = ("{" + platform + r#","config":"# + runtime + "," + rootfs + "}").as_bytes()
+  if config.len() > MAX_METADATA { fail "image config exceeds 4 MiB" }
+  let cid = digest(config)
+  add_blob(inout out, cid, config)?
+  if out.tag.is_empty() { out.tag = cid }
+  let prefix = r#"{"schemaVersion":2,"mediaType":"#
+  let config_desc = descriptor(CONFIG, cid, config.len(), "")
+  let manifest = (prefix + MANIFEST.json_quote() + r#","config":"# + config_desc + r#","layers":["# + layers.join(",") + "]}").as_bytes()
+  let mid = digest(manifest)
+  add_blob(inout out, mid, manifest)?
+  let extra = r#","platform":{"# + platform + r#"},"annotations":{"org.opencontainers.image.ref.name":"# + out.tag.json_quote() + "}"
+  let manifest_desc = descriptor(MANIFEST, mid, manifest.len(), extra)
+  out.index = (prefix + r#""application/vnd.oci.image.index.v1+json","manifests":["# + manifest_desc + "]}").as_bytes()
+  out.size += out.index.len() + LAYOUT.len()
+  if out.size > MAX_BYTES { fail SIZE_ERROR }
+  out
+}
+
+/// Pin the nearest existing ancestor without traversing symlinks. Create the
+/// remaining directories one component at a time, relative to that handle.
+pub fn ensure_directory(path: String) io fails String -> Directory {
+  var missing: List[String] = List.empty()
+  var current = path
+  loop {
+    match Directory.open(current) {
+      .ok(found) {
+        var dir = found
+        var count = missing.len()
+        while count > 0usize {
+          count -= 1usize
+          let child = dir.ensure_child(missing[count], 448u32) else { fail "cannot create directory " + path }
+          dir = child
+        }
+        return dir
+      }
+      .err(err) {
+        if err.code != 2 || missing.len() >= 128usize { fail "cannot open directory " + path }
+        missing.push(basename(current))
+        current = dirname(current)
+      }
+    }
+  }
+}
+
+// The fresh image data already has the expected digest. Compare the cached
+// blob directly to those bytes and never trust only a size or timestamp.
+fn identical(inout reader: BufReader, ref data: Bytes) io fails IoError -> Bool {
+  let capacity = if data.len() < 131072usize { data.len() + 1usize } else { 131072usize }
+  var buffer = zeroed_bytes(capacity)
+  var offset = 0usize
+  loop {
+    let n = reader.read_into(inout buffer)?
+    if n == 0usize { return offset == data.len() }
+    if n > data.len() - offset || buffer.first_diff_prefix(data, 0usize, offset, n) != n { return false }
+    offset += n
+  }
+}
+
+/// Publish one regular file by atomic rename. Reuse identical contents unless forced.
+pub fn publish(ref dir: Directory, name: String, ref data: Bytes, no_cache: Bool) io fails String -> Unit {
+  match dir.metadata(name) {
+    .ok(meta) {
+      if (meta.mode & 61440u32) != 32768u32 { fail "expected regular output file " + name }
+      if !no_cache && meta.size == to_u64(data.len()) {
+        var reader = BufReader.open_regular_at(dir.as_raw_fd(), name) else { fail "cannot open output file " + name }
+        let same = identical(inout reader, data) else false
+        reader.close()
+        if same { return }
+      }
+    }
+    .err(err) {
+      if err.code != 2 { fail "cannot inspect output file " + name }
+    }
+  }
+  // Keep the directory pinned across the temporary write, fsync and rename.
+  let path = "/proc/self/fd/{dir.as_raw_fd()}/" + name
+  let _ = atomic_write_bytes(path, data) else { fail "cannot publish output file " + name }
+}
+
+// Avoid replacing unrelated project metadata when a user selects an
+// existing directory. Preserve optional fields of existing OCI markers.
+fn has_layout(ref root: Directory) io fails String -> Bool {
+  let index = root.metadata("index.json")
+  if let .ok(meta) = index {
+    if (meta.mode & 61440u32) != 32768u32 { fail "expected regular output file index.json" }
+  }
+  match root.metadata("oci-layout") {
+    .ok(_) {
+      let marker = document(read_child(root, "oci-layout", MAX_METADATA)?)?
+      let id = marker.obj_get(marker.root, "imageLayoutVersion") else { fail "invalid OCI layout marker" }
+      let version = marker.as_str(id) else { fail "invalid OCI layout version" }
+      if version != "1.0.0" { fail "unsupported OCI layout version" }
+      true
+    }
+    .err(err) {
+      if err.code != 2 { fail "cannot check OCI layout marker" }
+      if index.is_ok() { fail "refusing to replace index.json in a non-OCI directory" }
+      false
+    }
+  }
+}
+
+// A receipt belongs to a single output directory and is kept outside the
+// exported layout. A new, damaged or replaced output must be verified again.
+fn reusable(ref stage: Stage, ref dest: Directory) io -> Bool {
+  let (dev, ino) = dest.identity() else { return false }
+  let cache = Directory.open(dirname(stage.tree)) else { return false }
+  let old = read_child(cache, "export-{dev}-{ino}", 64usize) else { return false }
+  let current = layer_stamps(stage, dest) else { return false }
+  old.as_string() == sha256_hex(current)
+}
+
+fn inherited(inout image: Image, ref stage: Stage) io fails String -> Unit {
+  if stage.tree.is_empty() { return }
+  let root = Directory.open(stage.source) else { fail "missing base layout" }
+  let src = root.open_beneath("blobs/sha256") else { fail "missing base blobs" }
+  for item in stage.layers {
+    let desc = Descriptor(media: item.media, hash: item.hash, size: item.packed_size)
+    let data = blob(src, desc, MAX_BYTES)?
+    add_blob(inout image, item.hash, data)?
+  }
+}
+
+fn remember(ref image: Image, ref stage: Stage, ref dest: Directory) io fails String -> Unit {
+  let before = layer_stamps(stage, dest)?
+  for item in stage.layers {
+    let name = item.hash.slice(7usize, 71usize)
+    let data = image.blobs.get(name) else { return }
+    var reader = BufReader.open_regular_at(dest.as_raw_fd(), name) else { return }
+    let equal = identical(inout reader, data) else false
+    reader.close()
+    if !equal { return }
+  }
+  if before != layer_stamps(stage, dest)? { return }
+  let cache = Directory.open(dirname(stage.tree)) else { return }
+  let (dev, ino) = dest.identity() else { return }
+  publish(cache, "export-{dev}-{ino}", sha256_hex(before).as_bytes(), false)?
+}
+
+fn layout(inout image: Image, ref stage: Stage, path: String, no_cache: Bool) io fails String -> Unit {
+  let root = ensure_directory(path)?
+  let existing = has_layout(root)?
+  let blobs = root.ensure_child("blobs", 448u32) else { fail "cannot create blobs directory" }
+  let sha = blobs.ensure_child("sha256", 448u32) else { fail "cannot create sha256 directory" }
+  let write_base = !stage.tree.is_empty() && !reusable(stage, sha)
+  if write_base { inherited(inout image, stage)? }
+  for name in image.blobs.keys() {
+    let data = image.blobs.get(name) else { fail "missing image blob" }
+    publish(sha, name, data, no_cache)?
+  }
+  if write_base { let _ = remember(image, stage, sha) }
+  // An existing index stays usable until every new blob is available.
+  if !existing { publish(root, "oci-layout", LAYOUT.as_bytes(), no_cache)? }
+  publish(root, "index.json", image.index, no_cache)?
+}
+
+fn archive(ref image: Image, path: String) io fails String -> Unit {
+  var names = image.blobs.keys()
+  sort_unstable(inout names)
+  // Four headers, two small JSON files, two end blocks, and one header
+  // and at most 511 bytes of padding per content-addressed blob.
+  var size = 3072usize + padded(LAYOUT.len()) + padded(image.index.len())
+  var tar = TarWriter.new()
+  tar.add_file("oci-layout", LAYOUT.as_bytes(), 420u32)
+  tar.add_file("index.json", image.index, 420u32)
+  tar.add_dir("blobs", 493u32)
+  tar.add_dir("blobs/sha256", 493u32)
+  for name in names {
+    let data = image.blobs.get(name) else { fail "missing image blob" }
+    size += 512usize + padded(data.len())
+    if size > MAX_BYTES { fail SIZE_ERROR }
+    tar.add_file("blobs/sha256/" + name, data, 420u32)
+  }
+  let data = tar.finish()
+  if path == "-" {
+    var out = BufWriter.new(1)
+    let _ = out.write_bytes(data) else { fail "cannot write OCI archive to stdout" }
+    let _ = out.flush() else { fail "cannot flush OCI archive" }
+  } else {
+    let dir = ensure_directory(dirname(path))?
+    publish(dir, basename(path), data, true)?
+  }
+}
+
+/// Write the OCI graph to a persistent layout or a reproducible tar archive.
+pub fn export_image(ref stage: Stage, arch: String, tag: String, destination: String, tar: Bool, store: String, no_cache: Bool) io fails String -> String {
+  var image = assemble(stage, arch, tag)?
+  let default_path = store_path(store, image.tag)?
+  let path = if destination.is_empty() { default_path } else { destination }
+  if tar {
+    inherited(inout image, stage)?
+    archive(image, path)?
+  } else { layout(inout image, stage, path, no_cache)? }
+  path
+}

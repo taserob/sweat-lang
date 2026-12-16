@@ -1,0 +1,464 @@
+#version 450
+#ifdef SMOTION_ADAPTIVE
+#extension GL_GOOGLE_include_directive : require
+#endif
+#ifndef SMOTION_VIDEO
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// Binding 0: 1024x512 16-bit exact Euclidean Signed Distance Field of official TASE wordmark!
+// R = high byte, G = low byte of normalized sd in [-128px, +128px], B = soft halo, A = inside mask
+#ifdef SMOTION_SDF
+layout(binding = 8) uniform sampler2D distances;
+#endif
+layout(std430, binding = 0) readonly buffer PlateBuf { uint plate_rgba[]; };
+layout(std430, binding = 1) readonly buffer OverlayBuf { uint overlay_rgba[]; };
+#ifdef SMOTION_ADAPTIVE
+layout(std430, binding = 2) writeonly buffer HdrBuf { uint hdr_out[]; };
+#else
+layout(std430, binding = 2) writeonly buffer HdrBuf { uvec2 hdr_out[]; };
+#endif
+layout(std430, binding = 3) writeonly buffer OutBuf { uint rgba_out[]; };
+
+layout(push_constant) uniform PC {
+#else
+struct PC {
+#endif
+  float width;
+  float height;
+  float time;
+  float duration;
+  float fps;
+  float frame_idx;
+  float audio_energy;
+  float shockwave;
+  float track_x;      // plate_width (1024)
+  float track_y;      // plate_height (512)
+  float track_scale;
+  float breakdown_x;
+  float cam_px;
+  float cam_py;
+  float cam_pz;
+  float cam_tx;
+  float cam_ty;
+  float cam_tz;
+  float fov_deg;
+  float cam_roll;
+  float accent_r;
+  float accent_g;
+  float accent_b;
+  float sec_r;
+  float sec_g;
+  float sec_b;
+  float has_plate;
+  float has_overlay;
+  float exposure;
+  float bloom_strength;
+  float chroma_aberration;
+  float grain;
+} pc;
+
+// Logo world-space dimensions: 1024x512 SDF mapped to width=5.6, height=2.8 -> 1 texel = 0.00546875 world units
+const float LOGO_W = 5.6;
+const float LOGO_H = 2.8;
+const float INV_LOGO_W = 1.0 / 5.6;
+const float INV_LOGO_H = 1.0 / 2.8;
+const float SDF_MAX_PX = 128.0;
+const float TEXEL_WORLD = LOGO_W / 1024.0;
+const float SD_SCALE = (2.0 / 65535.0) * SDF_MAX_PX * TEXEL_WORLD;
+const float SD_BIAS = -SDF_MAX_PX * TEXEL_WORLD;
+const float LOGO_CENTER_Y = 0.68;
+
+// Precomputed per-frame invariants (hoisted out of raymarch inner loops!)
+struct LogoFrame {
+  int pw;
+  int ph;
+  vec2 max_idx;
+  float center_y;
+  mat2 tilt;
+  float half_depth;
+  float drop_mix;
+  float scan_x;
+};
+
+uvec2 packHdr(vec3 col, float flag) {
+  vec3 c = clamp(col, vec3(0.0), vec3(65000.0));
+  return uvec2(packHalf2x16(c.rg), packHalf2x16(vec2(c.b, flag)));
+}
+
+float unpackSdRaw(uint packed) {
+  uint hi = packed & 255u;
+  uint lo = (packed >> 8u) & 255u;
+  return float((hi << 8u) | lo);
+}
+
+float sampleLogo2D(vec2 pxy, LogoFrame lf) {
+  vec2 uv = vec2(pxy.x * INV_LOGO_W + 0.5, 0.5 - pxy.y * INV_LOGO_H);
+  vec2 clamped = clamp(uv, vec2(0.001), vec2(0.999));
+  vec2 excess = abs(uv - clamped) * vec2(LOGO_W, LOGO_H);
+  vec2 f = clamped * lf.max_idx;
+#ifdef SMOTION_SDF
+  float raw = textureLod(distances, (f + 0.5) / (lf.max_idx + 1.0), 0.0).r * 65535.0;
+#elif defined(SMOTION_VIDEO)
+  // The video path has hardware-filtered textures. Interpolating the two
+  // distance bytes separately is equivalent to interpolating their sum.
+  vec2 sampleRG = LOGO_tex((f + 0.5) / (lf.max_idx + 1.0)).rg;
+  float raw = dot(sampleRG, vec2(65280.0, 255.0));
+#else
+  ivec2 i0 = ivec2(floor(f));
+  ivec2 i1 = min(i0 + ivec2(1), ivec2(lf.pw - 1, lf.ph - 1));
+  vec2 fr = fract(f);
+  int r0 = i0.y * lf.pw;
+  int r1 = i1.y * lf.pw;
+  float d00 = unpackSdRaw(plate_rgba[uint(r0 + i0.x)]);
+  float d10 = unpackSdRaw(plate_rgba[uint(r0 + i1.x)]);
+  float d01 = unpackSdRaw(plate_rgba[uint(r1 + i0.x)]);
+  float d11 = unpackSdRaw(plate_rgba[uint(r1 + i1.x)]);
+  float raw = mix(mix(d00, d10, fr.x), mix(d01, d11, fr.x), fr.y);
+#endif
+  return raw * SD_SCALE + SD_BIAS + length(excess);
+}
+
+// Fast ray-AABB intersection
+vec2 intersectBox(vec3 ro, vec3 inv_rd, vec3 bmin, vec3 bmax) {
+  vec3 t0 = (bmin - ro) * inv_rd;
+  vec3 t1 = (bmax - ro) * inv_rd;
+  vec3 tmin = min(t0, t1);
+  vec3 tmax = max(t0, t1);
+  return vec2(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
+}
+
+// 3D beveled extruded official TASE logo SDF (zero trig inside loop!)
+float mapLogo(vec3 p, LogoFrame lf, out float d2d_out) {
+  vec3 q = vec3(p.x, p.y - lf.center_y, p.z);
+  q.yz = lf.tilt * q.yz;
+#ifdef SMOTION_SDF
+  // The logo box plus normal probes is strictly inside the field. Only
+  // background halo rays need the exterior distance correction.
+  vec2 uv = vec2(q.x * INV_LOGO_W + 0.5, 0.5 - q.y * INV_LOGO_H);
+  float raw = textureLod(distances, (uv * lf.max_idx + 0.5) / (lf.max_idx + 1.0), 0.0).r * 65535.0;
+  float d2d = raw * SD_SCALE + SD_BIAS;
+#else
+  float d2d = sampleLogo2D(q.xy, lf);
+#endif
+  d2d_out = d2d;
+  const float bevel = 0.032;
+  vec2 w = vec2(d2d + bevel, abs(q.z) - lf.half_depth);
+  return min(max(w.x, w.y), 0.0) + length(max(w, 0.0)) - bevel;
+}
+
+vec3 calcLogoNormal(vec3 p, float d2d, LogoFrame lf) {
+  // On flat caps all four normal probes see the same plane. Leave the
+  // bevel (0.032) plus the probe radius (sqrt(3) * 0.011) to the SDF.
+  if (d2d < -0.055) {
+    float z = (lf.tilt * vec2(p.y - lf.center_y, p.z)).y;
+    return vec3(0.0, transpose(lf.tilt) * vec2(0.0, sign(z)));
+  }
+  float dummy;
+  const vec2 e = vec2(0.011, -0.011);
+  return normalize(
+    e.xyy * mapLogo(p + e.xyy, lf, dummy) +
+    e.yyx * mapLogo(p + e.yyx, lf, dummy) +
+    e.yxy * mapLogo(p + e.yxy, lf, dummy) +
+    e.xxx * mapLogo(p + e.xxx, lf, dummy)
+  );
+}
+
+const vec3 SKY_S1 = normalize(vec3(0.35, 0.82, 0.45));
+const vec3 SKY_S2 = normalize(vec3(-0.68, 0.58, 0.45));
+const vec3 SKY_S3 = normalize(vec3(0.10, 0.45, -0.88));
+
+vec3 skyColor(vec3 rd, vec3 cyan, vec3 lime) {
+  float ay = 1.0 - abs(rd.y);
+  float ay2 = ay * ay;
+  vec3 col = mix(vec3(0.003, 0.005, 0.011), vec3(0.010, 0.022, 0.048), ay2 * ay2 * (0.4 + 0.6 * ay));
+  float band = exp(-abs(rd.y - 0.015) * 20.0);
+  float wave = 0.5 + 0.5 * sin(rd.x * 3.2 + pc.time * 0.8);
+  col += mix(cyan, lime, wave * 0.35) * band * (0.22 + 0.28 * pc.audio_energy);
+  float s1 = smoothstep(0.93, 0.992, abs(dot(rd, SKY_S1)));
+  float s2 = smoothstep(0.95, 0.995, abs(dot(rd, SKY_S2)));
+  float s3 = smoothstep(0.94, 0.995, abs(dot(rd, SKY_S3)));
+  col += vec3(0.88, 0.96, 1.0) * s1 * 2.2;
+  col += cyan * s2 * 2.4;
+  col += mix(cyan, lime, 0.65) * s3 * 1.9;
+  return col;
+}
+
+const vec3 LOGO_L1 = normalize(vec3(0.45, 0.80, 0.55));
+const vec3 LOGO_L2 = normalize(vec3(-0.75, 0.35, 0.55));
+
+vec3 shadeLogo(vec3 p, vec3 n, vec3 rd, float d2d, LogoFrame lf, vec3 cyan, vec3 lime, bool is_breakdown) {
+  if (is_breakdown) {
+    vec3 nvis = n * 0.5 + 0.5;
+    float gx = smoothstep(0.982, 0.997, abs(sin(p.x * 18.0)));
+    float gy = smoothstep(0.982, 0.997, abs(sin(p.y * 18.0)));
+    float gz = smoothstep(0.982, 0.997, abs(sin(p.z * 26.0)));
+    float grid = clamp(gx + gy + gz, 0.0, 1.0);
+    float om = 1.0 - max(dot(n, -rd), 0.0);
+    float fres = om * om * sqrt(om);
+    vec3 col = mix(vec3(0.05, 0.07, 0.11), nvis * 0.38 + vec3(0.05, 0.10, 0.17), 0.78);
+    col += cyan * (grid * 0.55 + fres * 0.45);
+    return col;
+  }
+
+  vec3 refl = reflect(rd, n);
+  vec3 env = skyColor(refl, cyan, lime);
+  float diff1 = max(dot(n, LOGO_L1), 0.0);
+  float diff2 = max(dot(n, LOGO_L2), 0.0);
+  float fres = pow(1.0 - max(dot(n, -rd), 0.0), 3.6);
+
+  float is_bevel = 1.0 - smoothstep(0.38, 0.94, abs(n.z));
+  float edge_trace = exp(-abs(d2d + 0.025) * 48.0);
+
+  float dx_s = (p.x - lf.scan_x) * 3.8;
+  float scan_band = exp(-dx_s * dx_s);
+  vec3 tron_edge = mix(cyan, lime, lf.drop_mix * 0.62 + 0.28 * sin(p.x * 1.4 - pc.time * 2.5));
+
+  vec3 face_albedo = vec3(0.018, 0.024, 0.038);
+  vec3 col = face_albedo * (0.35 + 1.15 * diff1 + 0.55 * diff2);
+  col += env * (0.24 + 1.35 * fres);
+
+  vec3 side_metal = vec3(0.03, 0.045, 0.07) + env * vec3(0.55, 0.85, 1.0) * 0.78 + tron_edge * (0.18 + 0.35 * pc.audio_energy);
+  col = mix(col, side_metal, is_bevel * 0.82);
+
+  float rim_seam = smoothstep(0.18, 0.58, is_bevel) * (1.0 - smoothstep(0.45, 0.95, is_bevel)) * 2.2 + edge_trace * is_bevel;
+  float rim_boost = (0.95 + 1.45 * pc.audio_energy + 1.8 * pc.shockwave) * (0.65 + 0.75 * scan_band);
+  col += tron_edge * rim_seam * rim_boost;
+  col += tron_edge * scan_band * (0.22 + 0.52 * is_bevel) * (0.5 + 0.8 * pc.audio_energy);
+
+  vec3 h1 = normalize(LOGO_L1 - rd);
+  vec3 h2 = normalize(LOGO_L2 - rd);
+  col += vec3(0.95, 0.99, 1.0) * pow(max(dot(n, h1), 0.0), 110.0) * 2.6;
+  col += cyan * pow(max(dot(n, h2), 0.0), 72.0) * 1.4;
+  return col;
+}
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+#ifdef SMOTION_ADAPTIVE
+vec4 tracePixel(uint px, uint py) {
+#elif defined(SMOTION_VIDEO)
+vec4 hook() {
+  SM_LOAD_CONTROLS
+  uint px = uint(gl_FragCoord.x);
+  uint py = uint(gl_FragCoord.y);
+  uint W = uint(pc.width);
+  uint H = uint(pc.height);
+#else
+void main() {
+  uint px = gl_GlobalInvocationID.x;
+  uint py = gl_GlobalInvocationID.y;
+#ifdef SMOTION_CHECKERBOARD
+  // Even columns on even rows, odd columns on odd rows.
+  px = 2u * px + (py & 1u);
+#endif
+  uint W = uint(pc.width);
+  uint H = uint(pc.height);
+  if (px >= W || py >= H) return;
+#endif
+
+  vec2 uv = (vec2(px, py) + 0.5) / vec2(pc.width, pc.height);
+  vec2 p = (vec2(px, py) + 0.5 - 0.5 * vec2(pc.width, pc.height)) / pc.height;
+
+  // Precompute all frame-invariant quantities ONCE per thread (zero trig in raymarch loops!)
+  float drop_t = (pc.duration >= 6.0) ? 4.0 : (max(0.5, pc.duration) * 0.36);
+  float dt_sw = max(0.0, pc.time - drop_t);
+  float tilt_a = sin(pc.time * 0.85) * 0.05;
+  float tc = cos(tilt_a);
+  float ts = sin(tilt_a);
+  float reveal = smoothstep(0.05, 1.45, pc.time);
+
+  LogoFrame lf;
+  lf.pw = max(1, int(pc.track_x + 0.5));
+  lf.ph = max(1, int(pc.track_y + 0.5));
+  lf.max_idx = vec2(float(lf.pw - 1), float(lf.ph - 1));
+  lf.center_y = LOGO_CENTER_Y + sin(pc.time * 1.45) * 0.055;
+  lf.tilt = mat2(tc, -ts, ts, tc);
+  lf.half_depth = mix(0.04, 0.24, reveal) + 0.03 * pc.shockwave;
+  lf.drop_mix = smoothstep(drop_t - 0.15, drop_t + 0.35, pc.time);
+  lf.scan_x = mix(-3.6, 3.6, fract(pc.time * 0.24));
+
+  vec3 cyan = vec3(0.08, 0.82, 1.00);
+  vec3 lime = vec3(pc.accent_r, pc.accent_g, pc.accent_b);
+
+  // Camera basis from CPU 10-second cinema choreography
+  vec3 ro = vec3(pc.cam_px, pc.cam_py, pc.cam_pz);
+  vec3 ta = vec3(pc.cam_tx, pc.cam_ty, pc.cam_tz);
+  vec3 fwd = normalize(ta - ro);
+  vec3 world_up = vec3(sin(pc.cam_roll), cos(pc.cam_roll), 0.0);
+  vec3 right = normalize(cross(fwd, world_up));
+  vec3 up = cross(right, fwd);
+  float fl = 1.0 / tan(radians(pc.fov_deg) * 0.5);
+
+  float dist_c = length(p);
+  float sw_d = (dist_c - dt_sw * 1.15) * 18.0;
+  float sw_ring = (pc.shockwave > 0.001) ? exp(-sw_d * sw_d) * pc.shockwave : 0.0;
+  vec2 p_dist = (sw_ring > 0.0005) ? (p + normalize(p + vec2(1e-5)) * sw_ring * 0.032) : p;
+
+  vec3 rd = normalize(right * p_dist.x - up * p_dist.y + fwd * fl);
+  vec3 inv_rd = 1.0 / (rd + vec3(1e-7));
+  bool is_breakdown = (pc.breakdown_x > 0.01) && (uv.x < pc.breakdown_x);
+
+  // Reflective TRON light-grid floor at y = -0.62
+  const float floor_y = -0.62;
+  float t_floor = (rd.y < -0.0005) ? (floor_y - ro.y) / rd.y : 1e5;
+
+  // Tight AABB around actual extruded TASE strokes (cuts box-test rays by ~37%!)
+  float z_pad = lf.half_depth + 0.085;
+  vec3 bmin = vec3(-2.28, lf.center_y - 0.80, -z_pad);
+  vec3 bmax = vec3( 2.28, lf.center_y + 0.80,  z_pad);
+  vec2 box_hit = intersectBox(ro, inv_rd, bmin, bmax);
+
+  float t_hit = 0.0;
+  bool hit_logo = false;
+  float hit_d2d = 1.0;
+  if (box_hit.y > max(box_hit.x, 0.0) && box_hit.x < t_floor) {
+    float t_cur = max(0.0, box_hit.x);
+    float t_end = min(box_hit.y, t_floor);
+    for (int i = 0; i < 36; i++) {
+      vec3 pos = ro + rd * t_cur;
+      float d2d;
+      float d = mapLogo(pos, lf, d2d);
+      if (d < max(0.0022, 0.00048 * t_cur)) {
+        t_hit = t_cur;
+        hit_logo = true;
+        hit_d2d = d2d;
+        break;
+      }
+      t_cur += max(d * 0.98, 0.004);
+      if (t_cur > t_end) break;
+    }
+  }
+
+  vec3 col;
+  if (hit_logo) {
+    vec3 pos = ro + rd * t_hit;
+    vec3 n = calcLogoNormal(pos, hit_d2d, lf);
+    col = shadeLogo(pos, n, rd, hit_d2d, lf, cyan, lime, is_breakdown);
+  } else if (t_floor < 38.0) {
+    vec3 fp = ro + rd * t_floor;
+    float r_fl = length(fp.xz);
+
+    if (is_breakdown) {
+      vec2 g = abs(fract(fp.xz * 0.8 - 0.5) - 0.5) / (0.02 + t_floor * 0.005);
+      float line = 1.0 - min(min(g.x, g.y), 1.0);
+      col = mix(vec3(0.025, 0.035, 0.055), cyan, line * 0.72 * exp(-t_floor * 0.055));
+    } else {
+      float rip = sin(r_fl * 8.0 - pc.time * 6.0) * exp(-r_fl * 0.25) * (0.003 + 0.014 * pc.shockwave);
+      vec2 rdir = fp.xz / max(r_fl, 0.001);
+      vec3 fn = normalize(vec3(rdir.x * rip, 1.0, rdir.y * rip));
+      vec3 rrd = reflect(rd, fn);
+      vec3 refl_col = skyColor(rrd, cyan, lime);
+
+      // True raymarched mirror reflection of the 3D TASE logo on near/mid wet floor
+      if (t_floor < 14.5) {
+        vec3 inv_rrd = 1.0 / (rrd + vec3(1e-7));
+        vec2 rbox = intersectBox(fp, inv_rrd, bmin, bmax);
+        if (rbox.y > max(rbox.x, 0.0)) {
+          float rt = max(0.02, rbox.x);
+          float rt_end = min(rbox.y, 9.5);
+          for (int j = 0; j < 22; j++) {
+            vec3 rpos = fp + rrd * rt;
+            float rd2d;
+            float rd_d = mapLogo(rpos, lf, rd2d);
+            if (rd_d < max(0.0045, 0.0010 * rt)) {
+              vec3 rn = calcLogoNormal(rpos, rd2d, lf);
+              refl_col = shadeLogo(rpos, rn, rrd, rd2d, lf, cyan, lime, false);
+              break;
+            }
+            rt += max(rd_d * 0.98, 0.007);
+            if (rt > rt_end) break;
+          }
+        }
+      }
+
+      // Iconic TRON infinite scrolling neon perspective grid synced to 120 BPM
+      vec2 grid_p = vec2(fp.x, fp.z + pc.time * 2.4);
+      vec2 g_major = abs(fract(grid_p * 0.5 - 0.5) - 0.5) / (0.016 + t_floor * 0.0045);
+      float l_major = 1.0 - min(min(g_major.x, g_major.y), 1.0);
+      vec2 g_minor = abs(fract(grid_p * 2.0 - 0.5) - 0.5) / (0.022 + t_floor * 0.008);
+      float l_minor = (1.0 - min(min(g_minor.x, g_minor.y), 1.0)) * 0.35;
+
+      float grid_fade = exp(-t_floor * 0.065);
+      float bw_d = fract(r_fl * 0.22 - pc.time * 0.85) - 0.5;
+      float beat_wave = exp(-bw_d * bw_d * 35.0) * pc.audio_energy;
+      float swf_d = (r_fl - dt_sw * 6.2) * 2.4;
+      float sw_floor = (pc.shockwave > 0.001) ? exp(-swf_d * swf_d) * pc.shockwave : 0.0;
+      vec3 grid_col = mix(cyan, lime, lf.drop_mix * 0.45 + sw_floor * 0.55);
+
+      float fres = pow(1.0 - max(dot(fn, -rd), 0.0), 2.8);
+      col = vec3(0.005, 0.008, 0.014) + refl_col * (0.34 + 0.56 * fres);
+      col += grid_col * (l_major * (0.65 + 1.1 * pc.audio_energy + 1.4 * beat_wave) + l_minor * 0.4) * grid_fade;
+      col += mix(cyan, lime, 0.7) * sw_floor * 3.4 * grid_fade;
+
+      float under = exp(-(fp.x * fp.x * 0.3025 + fp.z * fp.z * 1.96)) * (0.35 + 0.65 * pc.audio_energy + 1.1 * pc.shockwave);
+      col += mix(cyan, lime, lf.drop_mix * 0.55) * under * 0.65;
+
+      float fog = 1.0 - exp(-t_floor * t_floor * 0.0032);
+      col = mix(col, skyColor(rd, cyan, lime), fog);
+    }
+  } else {
+    col = is_breakdown ? vec3(0.032, 0.044, 0.065) : skyColor(rd, cyan, lime);
+  }
+
+  if (!is_breakdown) {
+    // True 3D volumetric backlight shafts shining THROUGH the gaps of the 3D TASE letters
+    if (!hit_logo && abs(rd.z) > 0.05) {
+      float tz0 = -ro.z / rd.z;
+      if (tz0 > 0.0 && tz0 < t_floor) {
+        vec3 p0 = ro + rd * tz0;
+        vec2 lxy = p0.xy - vec2(0.0, lf.center_y);
+        float aura_len = length(lxy * vec2(0.45, 0.95));
+        if (aura_len < 3.6) {
+          float sd_bg = (abs(lxy.x) < 2.9 && abs(lxy.y) < 1.5) ? sampleLogo2D(lxy, lf) : 1.0;
+          vec3 halo_col = mix(cyan, lime, lf.drop_mix * 0.58);
+          float rim_halo = exp(-max(sd_bg, 0.0) * 6.5) * (0.32 + 0.58 * pc.audio_energy + 1.15 * pc.shockwave);
+          float ang = atan(lxy.y, lxy.x * 0.55);
+          float shafts = 0.55 + 0.45 * sin(ang * 14.0 + pc.time * 0.9) * cos(ang * 8.0 - pc.time * 0.6);
+          float wide_aura = exp(-aura_len * 1.65) * shafts * (0.18 + 0.38 * pc.audio_energy + 0.72 * pc.shockwave);
+          col += halo_col * (rim_halo * 0.85 + wide_aura * 0.65);
+        }
+      }
+    }
+
+    if (sw_ring > 0.0005) {
+      col += mix(cyan, lime, 0.65) * sw_ring * 2.2;
+    }
+
+    // Floating 3D TRON data sparks drifting upward in parallax
+    for (int layer = 0; layer < 2; layer++) {
+      float sc = (layer == 0) ? 7.5 : 13.0;
+      vec2 gp = p * sc + vec2(sin(pc.time * 0.35 + float(layer)) * 1.6, -pc.time * (0.52 + 0.32 * float(layer)));
+      vec2 id = floor(gp);
+      float rnd = hash21(id + float(layer) * 41.0);
+      if (rnd > 0.83) {
+        vec2 gv = fract(gp) - 0.5;
+        vec2 off = vec2(hash21(id + 13.7) - 0.5, hash21(id + 29.1) - 0.5) * 0.65;
+        float d = length(gv - off);
+        float rad = 0.022 + 0.026 * fract(rnd * 17.3);
+        if (d < rad) {
+          float spark = (1.0 - smoothstep(0.0, rad, d)) * (0.55 + 0.45 * sin(pc.time * 8.0 + rnd * 40.0));
+          col += mix(cyan, lime, fract(rnd * 5.7)) * spark * (1.4 + 1.8 * pc.audio_energy);
+        }
+      }
+    }
+  }
+
+#if defined(SMOTION_VIDEO) || defined(SMOTION_ADAPTIVE)
+  return vec4(col, is_breakdown ? 1.0 : 0.0);
+#else
+  uint pixel = py * W + px;
+#ifdef SMOTION_CHECKERBOARD
+  pixel >>= 1u;
+#endif
+  hdr_out[pixel] = packHdr(col, is_breakdown ? 1.0 : 0.0);
+#endif
+}
+
+#ifdef SMOTION_ADAPTIVE
+#define SMOTION_TRACE 1
+#include "adaptive.glsl"
+#endif

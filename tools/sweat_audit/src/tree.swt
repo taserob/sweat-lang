@@ -1,0 +1,432 @@
+@forbid(unsafe)
+module safety.tree
+
+use safety.scan (Site, scan_file)
+use std.fs (Directory)
+use std.io (BufReader)
+use std.json (JsonDoc, parse_unique_bounded, J_OBJ, J_ARR, J_STR, J_BOOL)
+use std.path (normalize, join, basename, dirname, extension)
+use std.pqc (sha256_hex)
+use std.rt (to_usize)
+use std.unicode (decode_str_at, is_valid_utf8, general_category, GC_CO, GC_CS, is_separator)
+
+const LIMIT: USize = 33554432usize
+
+pub struct Edge {
+  pub name: String
+  pub path: String
+  pub optional: Bool
+}
+
+pub struct Package {
+  pub path: String
+  pub name: String
+  pub files: USize
+  pub forbid: Bool
+  pub single: Bool
+  pub edges: List[Edge]
+}
+
+pub struct Source {
+  pub package: String
+  pub path: String
+  pub digest: String
+  pub sites: List[Site]
+}
+
+pub struct Audit {
+  pub root: String
+  pub packages: List[Package]
+  pub sources: List[Source]
+  members: Map[String, String]
+  paths: List[String]
+  ws_deps: Map[String, String]
+  ws_forbid: Bool
+  seen: Map[String, Bool]
+  chain: List[String]
+}
+
+pub fn label(value: String) fails String -> String {
+  if value.is_empty() { fail "invalid name or path" }
+  var i = 0usize
+  while i < value.len() {
+    let ch = decode_str_at(value, i)
+    if !ch.valid { fail "invalid UTF-8 in name or path" }
+    if ch.cp != 32u32 {
+      let gc = general_category(ch.cp)
+      if gc <= GC_CO || gc == GC_CS || is_separator(ch.cp) { fail "invalid name or path" }
+    }
+    i += ch.len
+  }
+  value
+}
+
+fn local(value: String) fails String -> String {
+  let path = normalize(label(value)?)
+  if path == "." || path.starts_with("/") || value.contains("\\") {
+    fail "invalid source or workspace path " + value
+  }
+  for part in value.split("/") {
+    if part == ".." { fail "invalid source or workspace path " + value }
+  }
+  path
+}
+
+// Keep all reported paths relative. Reject escapes before opening anything.
+// Both Directory.open and BufReader.open_regular reject symlinks in every
+// component in the kernel, including during concurrent renames.
+pub fn bounded(root: String, path: String) fails String -> String {
+  let full = normalize(join(root, label(path)?))
+  if full == root { return "." }
+  let prefix = if root == "/" { "/" } else { root + "/" }
+  if !full.starts_with(prefix) { fail "path outside audit root " + path + " (use --root for a shared parent)" }
+  full.slice(prefix.len(), full.len())
+}
+
+fn child(dir: String, name: String) -> String {
+  if dir == "." { name } else { join(dir, name) }
+}
+
+fn read_optional(root: String, path: String) io fails String -> Option[String] {
+  let full = join(root, path)
+  let parent = match Directory.open(dirname(full)) {
+    .ok(dir) { dir }
+    .err(e) {
+      if e.code == 2 { return Option.none }
+      fail "cannot open directory for " + path
+    }
+  }
+  match parent.metadata(basename(full)) {
+    .ok(info) {
+      if (info.mode & 61440u32) != 32768u32 { fail "expected a regular file at " + path }
+      if info.size > 33554432u64 { fail "file exceeds 32 MiB at " + path }
+    }
+    .err(e) {
+      if e.code == 2 { return Option.none }
+      fail "cannot inspect " + path
+    }
+  }
+  var reader = BufReader.open_regular(full) else { fail "cannot open regular file " + path }
+  let result = (inout reader).read_bytes(LIMIT + 1usize)
+  (inout reader).close()
+  let data = result else { fail "cannot read " + path }
+  if data.len() > LIMIT { fail "file exceeds 32 MiB at " + path }
+  if !is_valid_utf8(data) { fail "invalid UTF-8 in " + path }
+  Option.some(String.from_bytes(data))
+}
+
+pub fn read(root: String, path: String) io fails String -> String {
+  let value = read_optional(root, path)?
+  value else { fail "missing " + path }
+}
+
+pub fn document(raw: String, max_nodes: USize) fails String -> JsonDoc {
+  let doc = parse_unique_bounded(raw, max_nodes)?
+  if doc.nodes[to_usize(doc.root)].kind != J_OBJ { fail "expected an object" }
+  doc
+}
+
+// Reject ASCII \u00XX escapes in manifest strings (preventing disguised ASCII path components
+// like `s\u0072c` or `\u002e\u002e`) while allowing valid non-ASCII RFC 8259 \uXXXX escapes.
+fn has_ascii_unicode_escape(ref raw: String) -> Bool {
+  var i = 0usize
+  while i + 5usize < raw.len() {
+    if raw.byte_at(i) == 92u8 && raw.byte_at(i + 1usize) == 117u8 {
+      let h0 = raw.byte_at(i + 2usize)
+      let h1 = raw.byte_at(i + 3usize)
+      let h2 = raw.byte_at(i + 4usize)
+      if h0 == 48u8 && h1 == 48u8 && h2 >= 48u8 && h2 <= 55u8 {
+        return true
+      }
+    }
+    i += 1usize
+  }
+  false
+}
+
+fn manifest(root: String, dir: String, optional: Bool) io fails String -> Option[JsonDoc] {
+  let path = child(dir, "sweat.json")
+  let maybe = read_optional(root, path)?
+  let raw = maybe else {
+    if optional { return Option.none }
+    fail "missing " + path
+  }
+  if has_ascii_unicode_escape(raw) { fail path + " use literal UTF-8 in manifest strings" }
+  match document(raw, 65536usize) {
+    .ok(doc) { Option.some(doc) }
+    .err(e) { fail path + " " + e }
+  }
+}
+
+fn required(root: String, dir: String) io fails String -> JsonDoc {
+  let doc = manifest(root, dir, false)?
+  doc else { fail "missing sweat.json" }
+}
+
+pub fn field(ref doc: JsonDoc, obj: Int, key: String, fallback: String) fails String -> String {
+  let id = doc.obj_get(obj, key) else { return fallback }
+  let value = doc.as_str(id) else { fail "expected a string for " + key }
+  label(value)?
+}
+
+fn flag(ref doc: JsonDoc, obj: Int, key: String) fails String -> Bool {
+  let id = doc.obj_get(obj, key) else { return false }
+  doc.as_bool(id) else { fail "expected a boolean for " + key }
+}
+
+fn forbids(ref doc: JsonDoc, obj: Int) fails String -> Bool {
+  let id = doc.obj_get(obj, "lints") else { return false }
+  if doc.nodes[to_usize(id)].kind != J_OBJ { fail "expected a lints object" }
+  let a = field(doc, id, "unsafe", "")?
+  let b = field(doc, id, "unsafe_code", "")?
+  a == "deny" || a == "forbid" || b == "deny" || b == "forbid"
+}
+
+struct Dependency {
+  name: String
+  path: String
+  workspace: Bool
+  optional: Bool
+}
+
+fn dependencies(ref doc: JsonDoc, obj: Int) fails String -> List[Dependency] {
+  var result: List[Dependency] = List.empty()
+  let key = if (doc.obj_get(obj, "dependencies") else -1) >= 0 { "dependencies" } else { "deps" }
+  let id = doc.obj_get(obj, key) else { return result }
+  let node = doc.nodes[to_usize(id)]
+  if node.kind != J_OBJ { fail "expected a dependency object" }
+  for i in 0usize..node.keys.len() {
+    let name = label(node.keys[i])?
+    let spec = node.vals[i]
+    let value = doc.nodes[to_usize(spec)]
+    var dep = Dependency(name: name, path: "", workspace: false, optional: false)
+    if value.kind == J_BOOL && value.bval { dep.workspace = true }
+    else if value.kind == J_STR {
+      if value.sval == "workspace" { dep.workspace = true }
+      else { dep.path = label(value.sval)? }
+    } else if value.kind == J_OBJ {
+      dep.path = field(doc, spec, "path", "")?
+      dep.workspace = flag(doc, spec, "workspace")?
+      dep.optional = flag(doc, spec, "optional")?
+    } else { fail "invalid dependency " + name }
+    (inout result).push(dep)
+  }
+  result.sort_by(fn(a: Dependency, b: Dependency) -> Bool { a.name < b.name })
+}
+
+fn matches(ref name: String, ref pattern: String) -> Bool {
+  if pattern.is_empty() { return true }
+  if name.starts_with(".") { return false }
+  var i = 0usize
+  var j = 0usize
+  var restart = 0usize
+  var star = 0usize
+  while i < name.len() {
+    if j < pattern.len() && pattern.byte_at(j) == 42u8 {
+      j += 1usize
+      star = j
+      restart = i
+    } else if j < pattern.len() && pattern.byte_at(j) == name.byte_at(i) {
+      i += 1usize
+      j += 1usize
+    } else if star > 0usize {
+      restart += 1usize
+      i = restart
+      j = star
+    } else { return false }
+  }
+  while j < pattern.len() && pattern.byte_at(j) == 42u8 { j += 1usize }
+  j == pattern.len()
+}
+
+struct Entry {
+  path: String
+  directory: Bool
+}
+
+fn entries(root: String, dir: String, pattern: String) io fails String -> List[Entry] {
+  var handle = Directory.open(join(root, dir)) else { fail "cannot open directory " + dir }
+  var result: List[Entry] = List.empty()
+  loop {
+    let next = (inout handle).next_name() else { fail "cannot read directory " + dir }
+    let name = next else { break }
+    if !matches(name, pattern) { continue }
+    let path = child(dir, label(name)?)
+    let info = handle.metadata(name) else { fail "cannot inspect " + path }
+    let mode = info.mode & 61440u32
+    if mode == 40960u32 { fail "symlink in audit tree at " + path }
+    (inout result).push(Entry(path: path, directory: mode == 16384u32))
+  }
+  result.sort_by(fn(a: Entry, b: Entry) -> Bool { a.path < b.path })
+}
+
+fn member_list(ref doc: JsonDoc, ws: Int, key: String, optional: Bool) fails String -> List[String] {
+  var names: List[String] = List.empty()
+  let id = doc.obj_get(ws, key) else {
+    if optional { return names }
+    fail "expected workspace." + key + " array"
+  }
+  let node = doc.nodes[to_usize(id)]
+  if node.kind != J_ARR { fail "expected workspace." + key + " array" }
+  for item in node.items {
+    let name = doc.as_str(item) else { fail "expected workspace path" }
+    (inout names).push(local(name)?)
+  }
+  names
+}
+
+fn workspace(inout audit: Audit, dir: String, ref doc: JsonDoc, ws: Int, target: String) io fails String -> Unit {
+  var excluded: Map[String, Bool] = Map.empty()
+  var included: Map[String, Bool] = Map.empty()
+  let excludes = member_list(doc, ws, "exclude", true)?
+  for item in excludes { (inout excluded).set(child(dir, item), true) }
+  let members = member_list(doc, ws, "members", false)?
+  for pattern in members {
+    let base = dirname(pattern)
+    if base.contains("*") || pattern.contains("?") || pattern.contains("[") || pattern.contains("]") {
+      fail "unsupported member pattern " + pattern
+    }
+    let path = child(dir, pattern)
+    if pattern.contains("*") {
+      let candidates = entries(audit.root, dirname(path), basename(path))?
+      for entry in candidates {
+        if !entry.directory || excluded.contains(entry.path) { continue }
+        let optional = manifest(audit.root, entry.path, true)?
+        match optional {
+          .some(_) { (inout included).set(entry.path, true) }
+          .none {}
+        }
+      }
+    } else if !excluded.contains(path) {
+      (inout included).set(path, true)
+    }
+  }
+  if dir != target && !included.contains(target) { return }
+  if included.len() == 0usize { fail "no workspace members found" }
+  audit.paths = included.keys().sort_by(fn(a: String, b: String) -> Bool { a < b })
+  let paths = audit.paths
+  for path in paths {
+    let member = required(audit.root, path)?
+    let name = field(member, member.root, "name", basename(path))?
+    if audit.members.contains(name) { fail "duplicate workspace member " + name }
+    (inout audit.members).set(name, path)
+  }
+  audit.ws_forbid = forbids(doc, ws)?
+  let deps = dependencies(doc, ws)?
+  for dep in deps {
+    if !dep.path.is_empty() { (inout audit.ws_deps).set(dep.name, join(dir, dep.path)) }
+  }
+}
+
+fn resolve(ref audit: Audit, package: String, ref dep: Dependency) fails String -> String {
+  let path = dep.path
+  if dep.workspace || path.is_empty() {
+    let member = audit.members.get(dep.name) else ""
+    let mapped = audit.ws_deps.get(dep.name) else member
+    if !mapped.is_empty() { return bounded(audit.root, mapped)? }
+  }
+  if path.is_empty() || path.contains("://") { fail package + " cannot resolve local dependency " + dep.name }
+  bounded(audit.root, join(package, path))?
+}
+
+fn inspect(inout audit: Audit, package: String, path: String) io fails String -> Bool {
+  let data = read(audit.root, path)?
+  let res = match scan_file(data) {
+    .ok(items) { items }
+    .err(e) { fail path + " " + e }
+  }
+  if res.sites.len() > 0usize {
+    let source = Source(package: package, path: path, digest: sha256_hex(data), sites: res.sites)
+    (inout audit.sources).push(source)
+  }
+  res.file_forbid_unsafe
+}
+
+fn sources(inout audit: Audit, package: String, dir: String, depth: USize, inout all_forbid: Bool) io fails String -> USize {
+  if depth > 128usize { fail "source directory nesting too deep" }
+  let files = entries(audit.root, dir, "")?
+  var total = 0usize
+  for file in files {
+    if file.directory {
+      total += sources(inout audit, package, file.path, depth + 1usize, inout all_forbid)?
+    } else if (extension(file.path) else "") == "swt" {
+      if !inspect(inout audit, package, file.path)? { all_forbid = false }
+      total += 1usize
+    }
+  }
+  total
+}
+
+fn visit(inout audit: Audit, path: String) io fails String -> Unit {
+  if audit.chain.len() > 128usize { fail "dependency graph too deep" }
+  if audit.seen.contains(path) {
+    if (audit.seen.get(path) else false) { return }
+    fail "dependency cycle " + audit.chain.join(" -> ") + " -> " + path
+  }
+  let dependency = audit.chain.len() > 0usize
+  let maybe = manifest(audit.root, path, dependency)?
+  let doc = maybe else JsonDoc.empty_object()
+  let fallback = if path == "." { basename(audit.root) } else { basename(path) }
+  let name = field(doc, doc.root, "name", fallback)?
+  let src = local(field(doc, doc.root, "src", "src")?)?
+  var dir = child(path, src)
+  if dependency {
+    match Directory.open(join(audit.root, dir)) {
+      .ok(_) {}
+      .err(e) {
+        if e.code != 2 { fail "cannot open directory " + dir }
+        dir = path
+      }
+    }
+  }
+  var all_forbid = true
+  let count = sources(inout audit, path, dir, 0usize, inout all_forbid)?
+  if count == 0usize { fail "no .swt sources in " + dir }
+  let policy = audit.ws_forbid || forbids(doc, doc.root)? || all_forbid
+  let deps = dependencies(doc, doc.root)?
+  var edges: List[Edge] = List.empty()
+  for dep in deps {
+    let target = resolve(audit, path, dep)?
+    (inout edges).push(Edge(name: dep.name, path: target, optional: dep.optional))
+  }
+  (inout audit.packages).push(Package(path: path, name: name, files: count, forbid: policy, single: false, edges: edges))
+  (inout audit.seen).set(path, false)
+  (inout audit.chain).push(path)
+  for edge in edges { visit(inout audit, edge.path)? }
+  let _ = (inout audit.chain).pop()
+  (inout audit.seen).set(path, true)
+}
+
+pub fn inventory(root: String, input: String) io fails String -> Audit {
+  var audit = Audit(root: root, packages: List.empty(), sources: List.empty(), members: Map.empty(), paths: List.empty(), ws_deps: Map.empty(), ws_forbid: false, seen: Map.empty(), chain: List.empty())
+  var target = bounded(root, input)?
+  if (extension(target) else "") == "swt" {
+    let file_forbid = inspect(inout audit, target, target)?
+    (inout audit.packages).push(Package(path: target, name: basename(target), files: 1usize, forbid: file_forbid, single: true, edges: List.empty()))
+    return audit
+  }
+  if basename(target) == "sweat.json" { target = dirname(target) }
+  var dir = target
+  for _ in 0usize..7usize {
+    let maybe = manifest(root, dir, dir != target)?
+    match maybe {
+      .some(doc) {
+        let ws = doc.obj_get(doc.root, "workspace") else -1
+        if ws >= 0 {
+          workspace(inout audit, dir, doc, ws, target)?
+          break
+        }
+      }
+      .none {}
+    }
+    if dir == "." { break }
+    dir = dirname(dir)
+  }
+  if dir == target && audit.paths.len() > 0usize {
+    let paths = audit.paths
+    for path in paths { visit(inout audit, path)? }
+  } else {
+    visit(inout audit, target)?
+  }
+  audit
+}

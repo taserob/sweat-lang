@@ -1,0 +1,220 @@
+module workloads.main
+
+use std.compress (crc32)
+use std.env (args)
+use std.io (BufReader, println)
+use std.json (parse)
+use std.rt (heap_live_count, to_int, to_usize)
+use std.thread (SyncChannel, Thread)
+use std.time (monotonic_ns)
+
+// The coordinator opens the gate only after all workers have prepared their
+// private buffers. Timing includes synchronization and draining the pipeline.
+struct Gate {
+  ready: SyncChannel[Int]
+  start: SyncChannel[Int]
+}
+
+fn wait_start(ref gate: Gate) -> Unit {
+  assert gate.ready.send(1)
+  assert gate.start.recv().is_none()
+}
+
+// Integrate 2D particle trajectories in fixed-point units. Reflect at boundaries
+// and apply constant acceleration. Each trajectory is independent.
+fn simulate(begin: Int, end: Int) -> Int {
+  var checksum = 0
+  for i in begin..end {
+    let seed = i & 1023
+    var x = seed * 3
+    var y = seed * 5
+    var vx = (seed & 127) - 64
+    var vy = ((seed * 11) & 255) - 128
+    for _ in 0..96 {
+      vy -= 3
+      x += vx
+      y += vy
+      if x < 0 {
+        x = -x
+        vx = -vx
+      } else if x > 4096 {
+        x = 8192 - x
+        vx = -vx
+      }
+      if y < 0 {
+        y = -y
+        vy = -vy
+      } else if y > 8192 {
+        y = 16384 - y
+        vy = -vy
+      }
+    }
+    checksum += x * 17 + y * 31 + vx * 7 + vy
+  }
+  checksum
+}
+
+fn memory(begin: Int, end: Int, ref gate: Gate) -> Int {
+  var values: List[Int] = List.empty()
+  for i in begin..end { (inout values).push(i & 1023) }
+  wait_start(gate)
+  let n = values.len()
+  for pass_id in 1..9 {
+    for i in 0usize..n { values[i] = values[i] * 3 + pass_id }
+  }
+  var checksum = 0
+  for i in 0usize..n { checksum += values[i] }
+  checksum
+}
+
+fn logs(begin: Int, end: Int) io -> Int {
+  var checksum = 0
+  for shard in begin..end {
+    var input = BufReader.open("log-{shard}") else panic("cannot open log")
+    loop {
+      let row = (inout input).read_line() else panic("cannot read log")
+      let line = row else { break }
+      let doc = parse(line) else panic("invalid log")
+      let id = doc.obj_get(doc.root, "id") else panic("missing id")
+      let req = doc.obj_get(doc.root, "request") else panic("missing request")
+      let code = doc.obj_get(req, "status") else panic("missing status")
+      let path = doc.obj_get(req, "path") else panic("missing path")
+      let url = doc.as_str(path) else panic("invalid path")
+      let status = doc.as_int(code) else panic("invalid status")
+      let seq = doc.as_int(id) else panic("invalid id")
+      checksum += (seq + 1) * (status + to_int(url.len()))
+    }
+    (inout input).close()
+  }
+  checksum
+}
+
+struct Chunk {
+  index: Int
+  data: Bytes
+}
+
+fn produce(begin: Int, end: Int, ref queue: SyncChannel[Chunk], block_size: USize) io -> Int {
+  var total = 0
+  for shard in begin..end {
+    var input = BufReader.open("data-{shard}") else panic("cannot open data")
+    var index = shard * 1024
+    loop {
+      let data = (inout input).read_bytes(block_size) else panic("cannot read data")
+      if data.is_empty() { break }
+      index += 1
+      total += to_int(data.len())
+      assert queue.send(Chunk(index: index, data: data))
+    }
+    (inout input).close()
+  }
+  total
+}
+
+fn consume(ref queue: SyncChannel[Chunk]) -> Int {
+  var checksum = 0
+  loop {
+    let block = queue.recv() else { break }
+    checksum += block.index * to_int(crc32(block.data))
+  }
+  checksum
+}
+
+fn join(ref group: List[Thread]) -> Int {
+  var total = 0
+  for i in 0usize..group.len() { total += group[i].join() }
+  total
+}
+
+fn run(ref argv: List[String]) io -> Unit {
+  let mode = argv[1]
+  let workers = argv[2].parse_int() else 0
+  let scale = argv[3].parse_int() else 0
+  let capacity = argv[4].parse_int() else 0
+  let block_size = argv[5].parse_int() else 0
+  assert block_size >= 4096 && block_size <= 65536
+  assert workers > 0 && workers <= 64
+  assert scale > 0 && scale <= 8
+  assert capacity > 0 && capacity <= 4096
+  let gate = Gate(ready: SyncChannel[Int](512usize), start: SyncChannel[Int](1usize))
+  let shared: SyncChannel[Chunk] = SyncChannel.new(to_usize(capacity))
+  var cpu: List[Thread] = List.empty()
+  var mem: List[Thread] = List.empty()
+  var parsers: List[Thread] = List.empty()
+  var producers: List[Thread] = List.empty()
+  var consumers: List[Thread] = List.empty()
+  for w in 0..workers {
+    let first = 64 * w / workers
+    let last = 64 * (w + 1) / workers
+    if mode == "particles" || mode == "mixed" {
+      let count = 131072 * scale
+      let start = count * w / workers
+      let stop = count * (w + 1) / workers
+      let worker = Thread.start(fn() -> Int {
+          wait_start(gate)
+          simulate(start, stop)
+      })
+      (inout cpu).push(worker)
+    }
+    if mode == "memory" || mode == "mixed" {
+      let count = 4194304 * scale
+      let start = count * w / workers
+      let stop = count * (w + 1) / workers
+      let worker = Thread.start(fn() -> Int { memory(start, stop, gate) })
+      (inout mem).push(worker)
+    }
+    if mode == "json" || mode == "mixed" {
+      let worker = Thread.start_io(fn() -> Int {
+          wait_start(gate)
+          logs(first, last)
+      })
+      (inout parsers).push(worker)
+    }
+    if mode == "stream" || mode == "paired" || mode == "mixed" {
+      let paired = mode == "paired"
+      let queue: SyncChannel[Chunk] = if paired { SyncChannel[Chunk](to_usize(capacity)) } else { shared }
+      let reader = Thread.start_io(fn() -> Int {
+          wait_start(gate)
+          let sent = produce(first, last, queue, to_usize(block_size))
+          if paired { queue.close() }
+          sent
+      })
+      let hasher = Thread.start(fn() -> Int {
+          wait_start(gate)
+          consume(queue)
+      })
+      (inout producers).push(reader)
+      (inout consumers).push(hasher)
+    }
+  }
+  let n = cpu.len() + mem.len() + parsers.len() + producers.len() + consumers.len()
+  assert n > 0usize
+  for _ in 0usize..n { assert gate.ready.recv().is_some() }
+  let start = monotonic_ns()
+  gate.start.close()
+  let bytes = join(producers)
+  shared.close()
+  let crc = join(consumers)
+  let parsed = join(parsers)
+  let simulation = join(cpu)
+  let sweep = join(mem)
+  let elapsed = monotonic_ns() - start
+  println("{elapsed} {simulation} {sweep} {parsed} {bytes} {crc}")
+}
+
+fn repeat() io -> Unit {
+  let argv = args()
+  assert argv.len() == 7usize
+  let cycles = argv[6].parse_int() else 0
+  assert cycles > 0 && cycles <= 10000
+  let before = heap_live_count()
+  for _ in 0..cycles {
+    run(argv)
+    assert heap_live_count() == before
+  }
+}
+
+fn main() io -> Unit {
+  repeat()
+  assert heap_live_count() == 0
+}

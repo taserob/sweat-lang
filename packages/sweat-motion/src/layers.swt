@@ -1,0 +1,349 @@
+module sweat_motion.layers
+
+@forbid(unsafe)
+
+use std.fs (exists)
+use std.compress (crc32c)
+use std.image (Image)
+use std.io (BufReader)
+use sweat_motion.mesh (parse_obj)
+use sweat_motion.color (parse_cube)
+use sweat_motion.effects (Smoke)
+use std.math (abs, cos, max, min, pi, sin)
+use std.rt (f64_to_int, to_int, to_f32, to_f64, to_u32, to_u64, to_usize)
+use sweat_motion.assets (image_asset, path_image, text_image)
+use sweat_motion.composition (Composition, Layer)
+use sweat_motion.gpu (GpuEngine)
+use sweat_motion.timeline (clamp01, clamp)
+use sweat_motion.tracker (MotionTracker)
+use sweat_motion.video (VideoDecoder)
+
+// The minimum guaranteed Vulkan storage buffer range. Addresses in the
+// display list are exact pairs of 16-bit words, even above 16M texels.
+const ATLAS_LIMIT: USize = 134217728usize
+const RECORD_FLOATS: USize = 56usize
+
+struct Texture {
+  offset: USize
+  w: U32
+  h: U32
+  pixels: Bytes
+  clusters: Bytes
+}
+
+fn empty_texture(offset: USize) -> Texture {
+  Texture(offset: offset, w: 0u32, h: 0u32, pixels: Bytes.empty(), clusters: Bytes.empty())
+}
+
+fn dimension(x: F64) fails String -> U32 {
+  if x > 16384.0 { fail "texture dimension exceeds 16384 pixels" }
+  to_u32(f64_to_int(max(1.0, x + 0.5)))
+}
+
+fn load_texture(ref l: Layer, offset: USize, matte: Bool) io fails String -> Texture {
+  var tx = empty_texture(offset)
+  if l.kind == "smoke" && !matte {
+    tx.w = 96u32
+    tx.h = 96u32
+    tx.pixels = Image.new(96u32,96u32).pixels
+    return tx
+  }
+  let kind = if matte || (l.kind == "mesh" && l.model.texture != "") { "image" } else { l.kind }
+  if (matte && l.matte == "") || (kind != "image" && kind != "video" && kind != "text" && kind != "path") {
+    return tx
+  }
+  let w = dimension(l.width)?
+  let h = dimension(l.height)?
+  if kind != "text" && offset + to_usize(w) * to_usize(h) * 4usize > ATLAS_LIMIT {
+    fail "layer '{l.name}' exceeds the 128 MiB texture budget"
+  }
+  let img = if kind == "text" {
+    text_image(l, inout tx.clusters)?
+  } else if kind == "path" {
+    path_image(l.text, w, h)?
+  } else if kind == "video" {
+    if !exists(l.src) { fail "video not found: {l.src}" }
+    Image.new(w, h)
+  } else {
+    let path = if matte { l.matte } else if l.kind == "mesh" { l.model.texture } else { l.src }
+    image_asset(path, w, h)?
+  }
+  tx.w = img.width
+  tx.h = img.height
+  tx.pixels = img.pixels
+  if tx.w == 0u32 || tx.h == 0u32 || tx.pixels.len() != to_usize(tx.w) * to_usize(tx.h) * 4usize {
+    fail "invalid texture dimensions at '{l.name}'"
+  }
+  if offset + tx.pixels.len() + tx.clusters.len() > ATLAS_LIMIT { fail "text exceeds 128 MiB texture budget" }
+  tx
+}
+
+struct Source {
+  color: Texture
+  matte: Texture
+  geometry: List[F32]
+  geometry_offset: USize
+  smoke: List[Smoke]
+  streams: List[VideoDecoder]
+  current: Int
+  eof: Bool
+  tracker: MotionTracker
+  anchor_x: F64
+  anchor_y: F64
+}
+
+impl Source {
+  fn advance(inout self, ref l: Layer, frame: Int, fps: U32) io fails String -> Bool {
+    if frame < self.current {
+      let stream = VideoDecoder.open_at(l.src, self.color.w, self.color.h, fps, l.trim, false)?
+      self.streams = List.empty()
+      (inout self.streams).push(stream)
+      self.current = -1
+      self.eof = false
+      self.tracker = MotionTracker.new()
+      self.anchor_x = 0.0
+      self.anchor_y = 0.0
+    }
+    if self.eof || frame <= self.current { return false }
+    var changed = false
+    var pixels = self.color.pixels
+    self.color.pixels = Bytes.empty()
+    while self.current < frame {
+      let got = (inout self.streams[0usize]).read_frame(inout pixels)
+      if !got {
+        (inout self.streams[0usize]).finish()?
+        if self.current < 0 { fail "no frames after trim in {l.src}" }
+        self.eof = true
+        break
+      }
+      self.current += 1
+      changed = true
+      if l.stabilize > 0.0 {
+        let _ = (inout self.tracker).update(pixels, self.color.w, self.color.h)
+        self.anchor_x += 0.08 * (self.tracker.cum_x - self.anchor_x)
+        self.anchor_y += 0.08 * (self.tracker.cum_y - self.anchor_y)
+      }
+    }
+    self.color.pixels = pixels
+    changed
+  }
+}
+
+/// Holds project textures, video decoders and per-frame composition commands.
+pub struct LayerRenderer {
+  sources: List[Source]
+  fps: F64
+  samples: USize
+  pub meshes: Bool
+  pub atlas_bytes: USize
+}
+
+impl LayerRenderer {
+  pub fn open(ref scene: Composition, fps: U32) io fails String -> LayerRenderer {
+    scene.validate()?
+    var sources: List[Source] = List.empty()
+    let samples = if scene.shutter > 0.0 { to_usize(scene.samples) } else { 1usize }
+    if (12usize + samples * RECORD_FLOATS * scene.layers.len()) * 4usize > ATLAS_LIMIT { fail "motion display list too large" }
+    var meshes = false
+    var offset = 0usize
+    var i = 0usize
+    while i < scene.layers.len() {
+      let layer = scene.layers[i]
+      let color = load_texture(layer, offset, false)?
+      offset += color.pixels.len() + color.clusters.len()
+      let matte = load_texture(layer, offset, true)?
+      offset += matte.pixels.len()
+      let geometry_offset = offset
+      var geometry: List[F32] = List.empty()
+      if layer.kind == "particles" {
+        offset += layer.emitter.particle_bytes() * samples
+      } else if layer.kind == "mesh" {
+        var reader = BufReader.open(layer.src) else { fail "cannot open mesh {layer.src}" }
+        let raw = (inout reader).read_all_bounded(67108864usize) else { fail "failed to read OBJ, maximum 64 MiB" }
+        let mesh = parse_obj(raw)?
+        geometry = mesh.data
+        offset += geometry.len() * 4usize
+        if offset > ATLAS_LIMIT { fail "mesh exceeds the 128 MiB texture and model budget" }
+        meshes = true
+      } else if layer.lut != "" {
+        var reader = BufReader.open(layer.lut) else { fail "cannot open LUT {layer.lut}" }
+        let raw = (inout reader).read_all_bounded(33554432usize) else { fail "failed to read LUT, maximum 32 MiB" }
+        geometry = parse_cube(raw)?
+        offset += geometry.len() * 4usize
+        if offset > ATLAS_LIMIT { fail "3D LUT exceeds the 128 MiB atlas budget" }
+      }
+      if offset > ATLAS_LIMIT { fail "effects exceed the 128 MiB atlas budget" }
+      var source = Source(smoke: List.empty(), color: color, matte: matte, geometry: geometry, geometry_offset: geometry_offset, streams: List.empty(), current: -1, eof: false,
+                          tracker: MotionTracker.new(), anchor_x: 0.0, anchor_y: 0.0)
+      if layer.kind == "smoke" { (inout source.smoke).push(Smoke.new()) }
+      if layer.kind == "video" {
+        let stream = VideoDecoder.open_at(layer.src, source.color.w, source.color.h, fps, layer.trim, false)?
+        (inout source.streams).push(stream)
+        let _ = (inout source).advance(layer, 0, fps)?
+      }
+      (inout sources).push(source)
+      i += 1usize
+    }
+    LayerRenderer(sources: sources, samples: samples, meshes: meshes, fps: to_f64(to_int(fps)), atlas_bytes: offset)
+  }
+
+  /// Account for the actual rasterizer output, including system font fallback.
+  pub fn texture_key(ref self) -> String {
+    var key = ""
+    var i = 0usize
+    while i < self.sources.len() {
+      key = "{key}.{crc32c(self.sources[i].color.pixels)}.{crc32c(self.sources[i].color.clusters)}.{crc32c(self.sources[i].matte.pixels)}"
+      i += 1usize
+    }
+    key
+  }
+
+  pub fn command_bytes(ref self) -> U64 {
+    to_u64((12usize + self.samples * RECORD_FLOATS * self.sources.len()) * 4usize)
+  }
+
+  pub fn upload(inout self, ref gpu: GpuEngine) fails String -> Unit {
+    var i = 0usize
+    while i < self.sources.len() {
+      if self.sources[i].geometry.len() > 0usize {
+        gpu.upload_geometry(to_u64(self.sources[i].geometry_offset), self.sources[i].geometry)?
+        self.sources[i].geometry = List.empty()
+      }
+      upload_texture(gpu, inout self.sources[i].matte, false)?
+      let video = self.sources[i].streams.len() > 0usize
+      upload_texture(gpu, inout self.sources[i].color, video)?
+      i += 1usize
+    }
+  }
+
+  /// Only called after the previous slot has completed. Hold the last
+  /// uploaded frame on clean EOF. A decoder failure must abort the render.
+  pub fn frame(inout self, ref scene: Composition, ref gpu: GpuEngine, t: F64, pulse: F64) io fails String -> Unit {
+    var data: List[F32] = List.empty()
+    quad(inout data, to_f64(to_int(scene.layers.len())), scene.width, scene.height, to_f64(to_int(self.samples)))
+    quad(inout data, scene.background.r, scene.background.g, scene.background.b, 1.0)
+    quad(inout data, scene.distortion, scene.dispersion, scene.vignette, 0.0)
+    var sample = 0usize
+    while sample < self.samples {
+      let delay = (to_f64(to_int(sample)) + 0.5) * scene.shutter / (360.0 * to_f64(to_int(self.samples)) * self.fps)
+      (inout self).expose(scene, gpu, t + delay, pulse, sample, inout data)?
+      sample += 1usize
+    }
+    gpu.upload_layers(data)?
+  }
+
+  fn expose(
+    inout self, ref scene: Composition, ref gpu: GpuEngine, t: F64, pulse: F64, sample: USize, inout data: List[F32]
+  ) io fails String -> Unit {
+    var times: List[F64] = List.empty()
+    (inout times).push(t)
+    while times.len() <= 8usize { (inout times).push(0.0) }
+    var depth = 0usize
+    var i = 0usize
+    while i < scene.layers.len() {
+      let l = scene.layers[i]
+      let local = times[depth] - l.start
+      var offset = self.sources[i].geometry_offset
+      if l.kind == "group" {
+        depth += 1usize
+        let child_time = if l.alpha(local) > 0.0 { l.media_time(local) } else { -1.0 }
+        times[depth] = child_time
+      } else if l.kind == "end" {
+        depth -= 1usize
+      } else if l.kind == "particles" && l.alpha(local) > 0.0 {
+        offset += sample * l.emitter.particle_bytes()
+        let points = l.emitter.particles(l.width, l.height, l.media_time(local))
+        gpu.upload_geometry(to_u64(offset), points)?
+      } else if l.kind == "smoke" && sample == 0usize && l.alpha(local) > 0.0 {
+        let pixels = (inout self.sources[i].smoke[0usize]).frame(l.emitter, l.media_time(local))?
+        gpu.upload_texture(to_u64(self.sources[i].color.offset), pixels)?
+      } else if l.kind == "video" && sample == 0usize && l.alpha(local) > 0.0 {
+        let frame = f64_to_int((l.media_time(local) - l.trim) * self.fps + 0.000001)
+        if (inout self.sources[i]).advance(l, frame, to_u32(f64_to_int(self.fps)))? {
+          gpu.upload_texture(to_u64(self.sources[i].color.offset), self.sources[i].color.pixels)?
+        }
+      }
+      emit(inout data, l, self.sources[i], local, pulse, offset)
+      i += 1usize
+    }
+  }
+}
+
+fn upload_texture(ref gpu: GpuEngine, inout tex: Texture, video: Bool) fails String -> Unit {
+  if tex.pixels.len() == 0usize { return }
+  gpu.upload_texture(to_u64(tex.offset), tex.pixels)?
+  if tex.clusters.len() > 0usize {
+    gpu.upload_texture(to_u64(tex.offset + tex.pixels.len()), tex.clusters)?
+    tex.clusters = Bytes.empty()
+  }
+  if !video { tex.pixels = Bytes.empty() }
+}
+
+fn quad(inout data: List[F32], a: F64, b: F64, c: F64, d: F64) -> Unit {
+  (inout data).push(to_f32(a))
+  (inout data).push(to_f32(b))
+  (inout data).push(to_f32(c))
+  (inout data).push(to_f32(d))
+}
+
+fn pointer(inout data: List[F32], ref tx: Texture) -> Unit {
+  let px = to_int(tx.offset / 4usize)
+  quad(inout data, to_f64(px % 65536), to_f64(px / 65536), to_f64(to_int(tx.w)), to_f64(to_int(tx.h)))
+}
+
+fn blend_code(mode: String) -> F64 {
+  if mode == "multiply" { return 1.0 }
+  if mode == "screen" { return 2.0 }
+  if mode == "add" { return 3.0 }
+  if mode == "overlay" { return 4.0 }
+  if mode == "difference" { return 5.0 }
+  0.0
+}
+
+fn emit(inout data: List[F32], ref l: Layer, ref source: Source, t: F64, pulse: F64, offset: USize) -> Unit {
+  var op = 1.0
+  if source.color.w > 0u32 { op = 2.0 }
+  if l.kind == "group" { op = 3.0 }
+  if l.kind == "end" { op = 4.0 }
+  if l.kind == "grade" { op = 5.0 }
+  if l.kind == "mesh" { op = 6.0 }
+  if l.kind == "particles" { op = 7.0 }
+  if l.kind == "smoke" { op = 8.0 }
+  let ellipse = if l.kind == "ellipse" || l.mask == "ellipse" { 1.0 } else { 0.0 }
+  var w = l.width
+  var h = l.height
+  var stagger = 0.0
+  if l.kind == "text" {
+    let tw = to_f64(to_int(source.color.w))
+    let th = to_f64(to_int(source.color.h))
+    let fit = min(1.0, min(w / tw, h / th))
+    w = tw * fit
+    h = th * fit
+    stagger = l.stagger
+  }
+  let scale = l.scale.eval(t) * max(0.0, 1.0 + l.pulse * pulse)
+  let angle = l.rotation.eval(t) * pi() / 180.0
+  let inv = if abs(scale) < 0.00001 { 0.0 } else { 1.0 / scale }
+  let alpha = if inv == 0.0 { 0.0 } else { l.alpha(t) }
+  quad(inout data, op, blend_code(l.blend), ellipse, alpha)
+  quad(inout data, l.x.eval(t), l.y.eval(t), w, h)
+  quad(inout data, cos(angle) * inv, sin(angle) * inv, l.radius, l.feather)
+  quad(inout data, l.tint.r, l.tint.g, l.tint.b, clamp01(l.reveal.eval(t)))
+  pointer(inout data, source.color)
+  quad(inout data, l.key.r, l.key.g, l.key.b, l.tolerance)
+  quad(inout data, l.brightness.eval(t), l.contrast.eval(t), l.saturation.eval(t), l.softness)
+  pointer(inout data, source.matte)
+  quad(inout data, stagger, t, l.enter, l.rise)
+  let crop = l.stabilize * 0.08
+  let dx = clamp((source.tracker.cum_x - source.anchor_x) * l.stabilize, -crop, crop)
+  let dy = clamp((source.tracker.cum_y - source.anchor_y) * l.stabilize, -crop, crop)
+  quad(inout data, dx, dy, 1.0 - 2.0 * crop, 0.0)
+  let m = l.model
+  let addr = to_int(offset / 4usize)
+  quad(inout data, to_f64(addr % 65536), to_f64(addr / 65536), m.yaw.eval(t) * pi() / 180.0, m.pitch.eval(t) * pi() / 180.0)
+  let lut = if l.lut != "" { 1.0 } else { 0.0 }
+  quad(inout data, m.roughness, m.metallic, lut, 0.0)
+  quad(inout data, m.light_x, m.light_y, m.light_z, m.power)
+  let samples = if m.aperture > 0.0 { to_f64(m.samples) } else { 1.0 }
+  quad(inout data, m.camera, m.aperture, max(0.001, m.focus.eval(t)), samples)
+}

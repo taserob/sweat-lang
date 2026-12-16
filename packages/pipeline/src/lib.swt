@@ -1,0 +1,347 @@
+module pipeline
+
+use std.thread (AtomicInt, SyncMutex)
+use std.time (monotonic_ns)
+use std.rt (to_int, to_u64)
+
+@derive(Eq)
+pub enum PipeError {
+  closed
+  cancelled
+  would_block
+  timeout
+  invalid_range
+}
+
+enum Wait {
+  forever
+  immediate
+  until(U64)
+}
+
+pub struct PipelineStats {
+  pub capacity: USize
+  pub queued: USize
+  pub peak: USize
+  pub sent: U64
+  pub received: U64
+  pub discarded: U64
+  pub waiting_senders: USize
+  pub waiting_receivers: USize
+  pub send_waits: U64
+  pub recv_waits: U64
+  pub send_timeouts: U64
+  pub recv_timeouts: U64
+  pub closed: Bool
+  pub cancelled: Bool
+}
+
+struct State {
+  head: USize
+  tail: USize
+  stats: PipelineStats
+}
+
+// Copies of the pipe share one lock, two wakeup sequences and the same
+// fixed set of slots. Replacing a boxed value avoids copying a shared list.
+pub struct Pipeline[T] {
+  slots: List[Box[Option[T]]]
+  state: SyncMutex[State]
+  readable: AtomicInt
+  writable: AtomicInt
+}
+
+@inline(always)
+fn advance(pos: USize, capacity: USize) -> USize {
+  if pos + 1usize == capacity { 0usize } else { pos + 1usize }
+}
+
+// Overwriting a value of an arbitrary type can release the last reference
+// to a resource. Only replace built-in values with no user cleanup in place.
+@inline(always)
+fn direct_write[T]() -> Bool {
+  comptime {
+    let name = @type_name(T)
+    let signed = name == "Int" || name == "ISize" || name == "I8" || name == "I16" || name == "I32" || name == "I64"
+    let unsigned = name == "USize" || name == "U8" || name == "U16" || name == "U32" || name == "U64"
+    signed || unsigned || name == "Bool" || name == "F32" || name == "F64" || name == "String" || name == "Bytes"
+  }
+}
+
+fn signal(ref sequence: AtomicInt, count: Int) io -> Unit {
+  let _ = sequence.fetch_add(1)
+  sequence.futex_wake(count)
+}
+
+// Success returns with the mutex held until the caller commits one slot.
+// On failure there is no reservation. Registration and sampling the wakeup
+// generation happen under the predicate lock, closing the check-to-wait race.
+fn acquire(ref state: SyncMutex[State], ref sequence: AtomicInt, sending: Bool, wait: Wait) io fails PipeError -> State {
+  var waited = false
+  loop {
+    match wait {
+      .immediate { if !state.try_lock() { fail PipeError.would_block } }
+      _ { state.lock() }
+    }
+    var s = state.get()
+    if waited {
+      if sending { s.stats.waiting_senders -= 1usize }
+      else { s.stats.waiting_receivers -= 1usize }
+    }
+    if s.stats.cancelled || (s.stats.closed && (sending || s.stats.queued == 0usize)) {
+      state.set(s)
+      state.unlock()
+      if s.stats.cancelled { fail PipeError.cancelled }
+      fail PipeError.closed
+    }
+    if sending && s.stats.queued < s.stats.capacity { return s }
+    if !sending && s.stats.queued > 0usize { return s }
+    match wait {
+      .immediate {
+        state.unlock()
+        fail PipeError.would_block
+      }
+      .until(deadline) {
+        if monotonic_ns() >= deadline {
+          if sending { s.stats.send_timeouts += 1u64 }
+          else { s.stats.recv_timeouts += 1u64 }
+          state.set(s)
+          state.unlock()
+          fail PipeError.timeout
+        }
+      }
+      .forever {}
+    }
+    if sending {
+      s.stats.waiting_senders += 1usize
+      if !waited { s.stats.send_waits += 1u64 }
+    } else {
+      s.stats.waiting_receivers += 1usize
+      if !waited { s.stats.recv_waits += 1u64 }
+    }
+    waited = true
+    let expected = sequence.load()
+    state.set(s)
+    state.unlock()
+    match wait {
+      .until(deadline) { sequence.futex_wait_until(expected, deadline) }
+      .forever { sequence.futex_wait(expected) }
+      .immediate { panic("unreachable wait") }
+    }
+  }
+}
+
+// Each slot made available can satisfy one opposite waiter. Batch
+// transfers use one wake syscall, bounded by the number of slots moved.
+fn commit(ref state: SyncMutex[State], ref sequence: AtomicInt, inout s: State, sending: Bool, n: USize) io -> Unit {
+  var wake = s.stats.waiting_senders
+  if sending {
+    s.stats.sent += to_u64(n)
+    s.stats.queued += n
+    if s.stats.queued > s.stats.peak { s.stats.peak = s.stats.queued }
+    wake = s.stats.waiting_receivers
+  } else {
+    s.stats.received += to_u64(n)
+    s.stats.queued -= n
+  }
+  state.set(s)
+  state.unlock()
+  if wake > n { wake = n }
+  if wake > 2147483647usize { wake = 2147483647usize }
+  if wake > 0usize { signal(sequence, to_int(wake)) }
+}
+
+impl[T] Pipeline[T] {
+  pub fn new(capacity: USize) -> Pipeline[T] {
+    if capacity == 0usize { panic("pipeline requires at least one slot") }
+    var slots: List[Box[Option[T]]] = List.empty()
+    for _ in 0usize..capacity {
+      let empty: Option[T] = Option.none
+      (inout slots).push(Box.new(empty))
+    }
+    let stats = PipelineStats(
+      capacity: capacity, queued: 0usize, peak: 0usize,
+      sent: 0u64, received: 0u64, discarded: 0u64,
+      waiting_senders: 0usize, waiting_receivers: 0usize,
+      send_waits: 0u64, recv_waits: 0u64, send_timeouts: 0u64, recv_timeouts: 0u64,
+      closed: false, cancelled: false
+    )
+    let state = SyncMutex.new(State(head: 0usize, tail: 0usize, stats: stats))
+    Pipeline(slots: slots, state: state, readable: AtomicInt.new(0), writable: AtomicInt.new(0))
+  }
+
+  pub fn stats(ref self) -> PipelineStats {
+    self.state.lock()
+    let s = self.state.get()
+    self.state.unlock()
+    s.stats
+  }
+
+  fn put(ref self, value: T, wait: Wait) io fails PipeError -> Unit {
+    var s = acquire(self.state, self.writable, true, wait)?
+    self.slots[s.tail].set(Option.some(value))
+    s.tail = advance(s.tail, s.stats.capacity)
+    commit(self.state, self.readable, inout s, true, 1usize)
+  }
+
+  @inline(always)
+  fn pop_slot(ref self, inout s: State) -> T {
+    let item = self.slots[s.head].get() else panic("pipeline slot unexpectedly empty")
+    let empty: Option[T] = Option.none
+    self.slots[s.head].set(empty)
+    s.head = advance(s.head, s.stats.capacity)
+    item
+  }
+
+  fn take(ref self, wait: Wait) io fails PipeError -> T {
+    var s = acquire(self.state, self.readable, false, wait)?
+    let item = self.pop_slot(inout s)
+    commit(self.state, self.writable, inout s, false, 1usize)
+    item
+  }
+
+  fn put_many(ref self, ref values: List[T], offset: USize, wait: Wait) io fails PipeError -> USize {
+    if offset > values.len() { fail PipeError.invalid_range }
+    if offset == values.len() { return 0usize }
+    var s = acquire(self.state, self.writable, true, wait)?
+    let free = s.stats.capacity - s.stats.queued
+    var n = values.len() - offset
+    if n > free { n = free }
+    for i in 0usize..n {
+      self.slots[s.tail].set(Option.some(values[offset + i]))
+      s.tail = advance(s.tail, s.stats.capacity)
+    }
+    commit(self.state, self.readable, inout s, true, n)
+    n
+  }
+
+  fn take_many(ref self, inout items: List[T], limit: USize, wait: Wait) io fails PipeError -> USize {
+    if limit == 0usize { fail PipeError.invalid_range }
+    var s = acquire(self.state, self.readable, false, wait)?
+    var n = s.stats.queued
+    if n > limit { n = limit }
+    if items.is_empty() {
+      for _ in 0usize..n {
+        let item = self.pop_slot(inout s)
+        (inout items).push(item)
+      }
+    } else if direct_write.[T]() {
+      for i in 0usize..n { items[i] = self.pop_slot(inout s) }
+    } else {
+      // A displaced resource may call back into this pipe from Drop.
+      // Stage only the live prefix and commit before running user code.
+      var incoming: List[T] = List.empty()
+      for _ in 0usize..n { (inout incoming).push(self.pop_slot(inout s)) }
+      commit(self.state, self.writable, inout s, false, n)
+      for i in 0usize..n { items[i] = incoming[i] }
+      return n
+    }
+    commit(self.state, self.writable, inout s, false, n)
+    n
+  }
+
+  pub fn send_batch(ref self, ref values: List[T], offset: USize) io fails PipeError -> USize {
+    self.put_many(values, offset, Wait.forever)?
+  }
+
+  pub fn try_send_batch(ref self, ref values: List[T], offset: USize) io fails PipeError -> USize {
+    self.put_many(values, offset, Wait.immediate)?
+  }
+
+  pub fn send_batch_until(ref self, ref values: List[T], offset: USize, deadline_ns: U64) io fails PipeError -> USize {
+    self.put_many(values, offset, Wait.until(deadline_ns))?
+  }
+
+  pub fn recv_batch(ref self, limit: USize) io fails PipeError -> List[T] {
+    var items: List[T] = List.empty()
+    let _ = self.take_many(inout items, limit, Wait.forever)?
+    items
+  }
+
+  pub fn try_recv_batch(ref self, limit: USize) io fails PipeError -> List[T] {
+    var items: List[T] = List.empty()
+    let _ = self.take_many(inout items, limit, Wait.immediate)?
+    items
+  }
+
+  pub fn recv_batch_until(ref self, limit: USize, deadline_ns: U64) io fails PipeError -> List[T] {
+    var items: List[T] = List.empty()
+    let _ = self.take_many(inout items, limit, Wait.until(deadline_ns))?
+    items
+  }
+
+  pub fn recv_into(ref self, inout items: List[T]) io fails PipeError -> USize {
+    let limit = items.len()
+    self.take_many(inout items, limit, Wait.forever)?
+  }
+
+  pub fn try_recv_into(ref self, inout items: List[T]) io fails PipeError -> USize {
+    let limit = items.len()
+    self.take_many(inout items, limit, Wait.immediate)?
+  }
+
+  pub fn recv_into_until(ref self, inout items: List[T], deadline_ns: U64) io fails PipeError -> USize {
+    let limit = items.len()
+    self.take_many(inout items, limit, Wait.until(deadline_ns))?
+  }
+
+  pub fn send(ref self, value: T) io fails PipeError -> Unit {
+    self.put(value, Wait.forever)?
+  }
+
+  pub fn try_send(ref self, value: T) io fails PipeError -> Unit {
+    self.put(value, Wait.immediate)?
+  }
+
+  pub fn send_until(ref self, value: T, deadline_ns: U64) io fails PipeError -> Unit {
+    self.put(value, Wait.until(deadline_ns))?
+  }
+
+  pub fn recv(ref self) io fails PipeError -> T {
+    self.take(Wait.forever)?
+  }
+
+  pub fn try_recv(ref self) io fails PipeError -> T {
+    self.take(Wait.immediate)?
+  }
+
+  pub fn recv_until(ref self, deadline_ns: U64) io fails PipeError -> T {
+    self.take(Wait.until(deadline_ns))?
+  }
+
+  fn stop(ref self, cancel: Bool) io -> Unit {
+    self.state.lock()
+    var s = self.state.get()
+    if s.stats.cancelled || (s.stats.closed && !cancel) {
+      self.state.unlock()
+      return
+    }
+    s.stats.closed = true
+    var drop_count = 0usize
+    if cancel {
+      s.stats.cancelled = true
+      drop_count = s.stats.queued
+      s.stats.discarded = s.stats.sent - s.stats.received
+      s.stats.queued = 0usize
+    }
+    self.state.set(s)
+    self.state.unlock()
+    if s.stats.waiting_senders != 0usize { signal(self.writable, 2147483647) }
+    if s.stats.waiting_receivers != 0usize { signal(self.readable, 2147483647) }
+    // Cancellation grants exclusive ownership of the remaining slots.
+    // Release their contents after unlocking so cleanup never stalls waiters.
+    for _ in 0usize..drop_count {
+      let empty: Option[T] = Option.none
+      self.slots[s.head].set(empty)
+      s.head = advance(s.head, s.stats.capacity)
+    }
+  }
+
+  pub fn close(ref self) io -> Unit {
+    self.stop(false)
+  }
+
+  pub fn cancel(ref self) io -> Unit {
+    self.stop(true)
+  }
+}

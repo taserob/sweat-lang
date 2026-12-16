@@ -1,0 +1,480 @@
+@forbid(unsafe)
+module spack.context
+
+use spack.model (metadata, Stage, Entry, directory, image_path, put, workdir, MAX_BYTES, MAX_ENTRIES)
+use std.collections (sort_unstable)
+use std.fs (Directory, read_link, symlink_metadata)
+use std.os (xattr_fd)
+use std.io (BufReader)
+use std.path (join, basename, dirname, normalize)
+use std.regex (Regex)
+use std.rt (to_u32, to_usize, to_u64, zeroed_bytes)
+use std.unicode (is_valid_utf8)
+
+const MAX_TEXT: USize = 1048576usize
+
+fn wildcard(name: String) -> Bool {
+  name.contains("*") || name.contains("?") || name.contains("[") || name.contains("\\")
+}
+
+// Match the entire relative path. A double star followed by a slash
+// includes zero directories. A single star stays within one component.
+fn glob(pattern: String) fails String -> Regex {
+  var expr = ""
+  var i = 0usize
+  while i < pattern.len() {
+    let c = pattern.byte_at(i)
+    i += 1usize
+    if c == 42u8 {
+      if i < pattern.len() && pattern.byte_at(i) == 42u8 {
+        i += 1usize
+        if i < pattern.len() && pattern.byte_at(i) == 47u8 {
+          expr = expr + "([^/]+/)*"
+          i += 1usize
+        } else { expr = expr + r"[^\x00]*" }
+      } else { expr = expr + "[^/]*" }
+    } else if c == 63u8 {
+      expr = expr + "[^/]"
+    } else if c == 91u8 {
+      let end = pattern.find_byte(93u8, i) else { fail "unterminated glob class in " + pattern }
+      var group = pattern.slice(i, end)
+      if group.contains("/") { fail "invalid glob class in " + pattern }
+      if group.starts_with("!") || group.starts_with("^") {
+        group = "^/" + group.slice(1usize, group.len())
+      }
+      expr = expr + "[" + group + "]"
+      i = end + 1usize
+    } else {
+      if c == 92u8 {
+        if i == pattern.len() { fail "trailing backslash in " + pattern }
+        i += 1usize
+      }
+      let s = String.from_byte(pattern.byte_at(i - 1usize))
+      if r"\.+*?()[]{}^$|".contains(s) { expr = expr + "\\" }
+      expr = expr + s
+    }
+  }
+  Regex.try_compile(expr)?
+}
+
+struct Rule {
+  include: Bool
+  pattern: Regex
+}
+
+struct Exclusion {
+  dev: U64
+  ino: U64
+  leaf: String
+}
+
+/// Build recipe, pinned context identity, and compiled ignore rules.
+pub struct Context {
+  pub overlay: Bool = false
+  pub mapped: Bool = false
+  pub dockerfile: String
+  root: String
+  dev: U64
+  ino: U64
+  reserved: List[Exclusion]
+  rules: List[Rule]
+  last_include: USize
+}
+
+/// Direct packaging takes explicit host paths without build-context filters.
+pub fn direct_context() -> Context {
+  Context(dockerfile: "", root: "", dev: 0u64, ino: 0u64, reserved: List.empty(), rules: List.empty(), last_include: 0usize)
+}
+
+fn read_text(inout stream: BufReader, name: String) io fails String -> String {
+  let data = stream.read_all_bytes_bounded(MAX_TEXT)
+  stream.close()
+  let raw = data else { fail "cannot read " + name + " (1 MiB limit)" }
+  if !is_valid_utf8(raw) || raw.count_byte(0u8) != 0usize { fail "invalid text in " + name }
+  let body = raw.as_string()
+  body.strip_prefix("\u{feff}") else body
+}
+
+fn read_optional(ref dir: Directory, name: String) io fails String -> Option[String] {
+  match BufReader.open_regular_at(dir.as_raw_fd(), name) {
+    .ok(reader) {
+      var stream = reader
+      let text = read_text(inout stream, name)?
+      Option.some(text)
+    }
+    .err(err) {
+      if err.code != 2 { fail "cannot safely open " + name }
+      Option.none
+    }
+  }
+}
+
+/// Load the Dockerfile and prefer its sibling ignore file over the root one.
+pub fn make_context(root: String, file: String) io fails String -> Context {
+  if root.is_empty() { fail "empty context path" }
+  let base = Directory.open(root) else { fail "cannot open context " + root }
+  let (dev, ino) = base.identity() else { fail "cannot stat context" }
+  var ctx = direct_context()
+  ctx.root = root
+  ctx.dev = dev
+  ctx.ino = ino
+  ctx.reserved.push(Exclusion(dev: dev, ino: ino, leaf: ".dockerignore"))
+  var specific: Option[String] = Option.none
+  if file == "-" {
+    var stdin = BufReader.new(0)
+    ctx.dockerfile = read_text(inout stdin, "stdin")?
+  } else {
+    let path = if file.is_empty() { join(root, "Dockerfile") } else { file }
+    let dir = Directory.open(dirname(path)) else { fail "cannot open parent of " + path }
+    let (file_dev, file_ino) = dir.identity() else { fail "cannot stat parent of " + path }
+    let leaf = basename(path)
+    ctx.reserved.push(Exclusion(dev: file_dev, ino: file_ino, leaf: leaf))
+    ctx.reserved.push(Exclusion(dev: file_dev, ino: file_ino, leaf: leaf + ".dockerignore"))
+    var stream = BufReader.open_regular_at(dir.as_raw_fd(), leaf) else { fail "cannot safely open " + path }
+    ctx.dockerfile = read_text(inout stream, path)?
+    specific = read_optional(dir, leaf + ".dockerignore")?
+  }
+  let text = specific else { read_optional(base, ".dockerignore")? else "" }
+  for line in text.split("\n") {
+    let body = line.trim()
+    if body.is_empty() || body.starts_with("#") { continue }
+    let include = body.starts_with("!")
+    let raw = if include { body.slice(1usize, body.len()).trim() } else { body }
+    if raw.is_empty() || raw.len() > 4096usize || ctx.rules.len() >= 1024usize {
+      fail "invalid .dockerignore or too many patterns"
+    }
+    let name = normalize(raw)
+    if name == "." || name == "/" { continue }
+    let rel = name.strip_prefix("/") else name
+    let re = glob(rel)?
+    ctx.rules.push(Rule(include: include, pattern: re))
+    if include { ctx.last_include = ctx.rules.len() }
+  }
+  ctx
+}
+
+// Retain the most recent matching rule including ancestor matches.
+// This lets a later !pattern re-include a single file in an ignored tree.
+fn decision(ref ctx: Context, path: String, parent: USize) -> USize {
+  var i = ctx.rules.len()
+  while i > parent {
+    i -= 1usize
+    if ctx.rules[i].pattern.is_full_match(path) { return i + 1usize }
+  }
+  parent
+}
+
+fn ignored(ref ctx: Context, rule: USize) -> Bool {
+  rule > 0usize && !ctx.rules[rule - 1usize].include
+}
+
+fn number(text: String, base: U32, limit: U32) fails String -> U32 {
+  if text.is_empty() || text.len() > 10usize { fail "invalid COPY mode or owner" }
+  var out = 0u32
+  for i in 0usize..text.len() {
+    let c = to_u32(text.byte_at(i))
+    if c < 48u32 || c >= 48u32 + base || out > (limit - (c - 48u32)) / base {
+      fail "invalid COPY mode or owner " + text
+    }
+    out = out * base + (c - 48u32)
+  }
+  out
+}
+
+struct CopyPlan {
+  target: String
+  directory: Bool
+  chmod: Bool
+  mode: U32
+  chown: Bool
+  uid: U32
+  gid: U32
+  matches: USize
+  written: USize
+  bytes: USize
+  count: USize
+}
+
+fn plan(ref stage: Stage, dest: String, chmod: String, chown: String) fails String -> CopyPlan {
+  let target = image_path(workdir(stage), dest)?
+  var directory = dest.ends_with("/") || target == "/" || basename(dest) == "."
+  if let .some(existing) = metadata(stage, target) {
+    if directory && !existing.dir { fail "COPY requires a directory at " + target }
+    directory = existing.dir
+  }
+  var mode = 0u32
+  var uid = 0u32
+  var gid = 0u32
+  if chmod.len() > 4usize { fail "COPY --chmod expects octal permissions" }
+  if !chmod.is_empty() { mode = number(chmod, 8u32, 511u32)? }
+  if !chown.is_empty() {
+    let fields = chown.split(":")
+    if fields.len() > 2usize { fail "COPY --chown expects uid[:gid]" }
+    uid = number(fields[0usize], 10u32, 4294967294u32)?
+    gid = uid
+    if fields.len() == 2usize { gid = number(fields[1usize], 10u32, 4294967294u32)? }
+  }
+  CopyPlan(target: target, directory: directory, chmod: !chmod.is_empty(), mode: mode,
+    chown: !chown.is_empty(), uid: uid, gid: gid, matches: 0usize, written: 0usize,
+    bytes: MAX_BYTES, count: MAX_ENTRIES)
+}
+
+fn note_source(inout spec: CopyPlan) fails String -> Unit {
+  spec.matches += 1usize
+  if spec.matches > 1usize && !spec.directory { fail "multiple COPY sources require a directory destination" }
+}
+
+fn place(inout stage: Stage, inout spec: CopyPlan, root: String, path: String, entry: Entry) fails String -> Unit {
+  var item = entry
+  if item.data.len() > spec.bytes { fail "COPY exceeds byte limit" }
+  spec.bytes -= item.data.len()
+  spec.written += 1usize
+  var target = spec.target
+  if path == root {
+    note_source(inout spec)?
+    if !item.dir && spec.directory { target = image_path(target, basename(path))? }
+  } else {
+    let start = if root.is_empty() { 0usize } else { root.len() + 1usize }
+    target = image_path(target, path.slice(start, path.len()))?
+  }
+  if target == "/" { return }
+  if spec.chmod && item.link.is_empty() { item.mode = spec.mode }
+  if spec.chown {
+    item.uid = spec.uid
+    item.gid = spec.gid
+  }
+  item.dirty = true
+  put(inout stage, target, item)?
+}
+
+/// Skip existing output and store paths using the parent identity and leaf name.
+pub fn exclude(inout ctx: Context, path: String) io fails String -> Unit {
+  if ctx.root.is_empty() { return }
+  let clean = normalize(path)
+  let parent = Directory.open(dirname(clean)) else { return }
+  let (dev, ino) = parent.identity() else { fail "cannot stat output parent" }
+  let name = basename(clean)
+  if let .ok(dir) = Directory.open(clean) {
+    let (out_dev, out_ino) = dir.identity() else { fail "cannot stat output" }
+    if out_dev == ctx.dev && out_ino == ctx.ino { fail "output is the build context" }
+  }
+  ctx.reserved.push(Exclusion(dev: dev, ino: ino, leaf: name))
+}
+
+fn reserved(ref ctx: Context, dev: U64, ino: U64, name: String) -> Bool {
+  for item in ctx.reserved {
+    if item.ino == ino && item.dev == dev && item.leaf == name { return true }
+  }
+  false
+}
+
+fn read_entry(ref dir: Directory, leaf: String, path: String, mode: U32, remaining: USize) io fails String -> Entry {
+  let kind = mode & 0xf000u32
+  var item = directory(true)
+  item.mode = mode & 511u32
+  item.dir = kind == 0x4000u32
+  if kind == 0xa000u32 {
+    // readlink inspects the link itself, anchored at its open parent.
+    let fd = dir.as_raw_fd()
+    let target = read_link("/proc/self/fd/{fd}/" + leaf) else { fail "cannot read symlink " + path }
+    item.link = target
+    if !is_valid_utf8(item.link.as_bytes()) { fail "invalid symlink target " + path }
+  } else if kind == 0x8000u32 {
+    var file = BufReader.open_regular_at(dir.as_raw_fd(), leaf) else { fail "cannot safely open " + path }
+    let stamp = file.file_stamp() else {
+      file.close()
+      fail "cannot stat " + path
+    }
+    if stamp.size > to_u64(remaining) {
+      file.close()
+      fail "COPY exceeds byte limit at " + path
+    }
+    item.mode = stamp.mode & 511u32
+    var data = zeroed_bytes(to_usize(stamp.size))
+    file.read_exact_into(inout data) else {
+      file.close()
+      fail "cannot read " + path
+    }
+    let end = file.file_stamp() else {
+      file.close()
+      fail "cannot recheck " + path
+    }
+    file.close()
+    if !stamp.same_as(end) { fail "file changed during COPY " + path }
+    item.data = data
+  } else if !item.dir { fail "unsupported file type " + path }
+  item
+}
+
+struct Selection {
+  pattern: Regex
+  depth: USize
+}
+
+fn selection(name: String) fails String -> Selection {
+  let depth = if name.contains("**") { 128usize } else { name.count_byte(47u8) + 1usize }
+  Selection(pattern: glob(name)?, depth: depth)
+}
+
+// "/" marks an unmatched source. Every other root is a relative path,
+// including the empty path for a request to copy the entire context.
+fn walk(inout stage: Stage, inout spec: CopyPlan, ref ctx: Context, ref sel: Selection,
+  inout dir: Directory, parent: String, inherited: USize, root: String, depth: USize) io fails String {
+  if depth > 128usize { fail "COPY source is too deep" }
+  let (dev, ino) = dir.identity() else { fail "cannot stat directory " + parent }
+  var names: List[String] = List.empty()
+  loop {
+    let next = dir.next_name() else { fail "cannot read directory " + parent }
+    let name = next else { break }
+    if spec.count == 0usize { fail "COPY exceeds entry limit" }
+    spec.count -= 1usize
+    if !reserved(ctx, dev, ino, name) { names.push(name) }
+  }
+  sort_unstable(inout names)
+  for leaf in names {
+    let path = join(parent, leaf)
+    if path.len() > 4095usize || !is_valid_utf8(leaf.as_bytes()) { fail "invalid COPY source name" }
+    let rule = decision(ctx, path, inherited)
+    let skip = ignored(ctx, rule)
+    if skip && rule >= ctx.last_include { continue }
+    var matched = root
+    if !skip && root == "/" && sel.pattern.is_full_match(path) { matched = path }
+    if matched == "/" && depth >= sel.depth { continue }
+    let meta = dir.metadata(leaf) else { fail "cannot stat " + path }
+    if ctx.overlay && (meta.mode & 0xf000u32) == 0x2000u32 {
+      // The isolated process has no CAP_MKNOD. Character devices here are
+      // kernel-generated overlay whiteouts, never regular COPY inputs.
+      let relative = path.slice(matched.len() + 1usize, path.len())
+      let _ = stage.removed.insert(image_path("/", relative)?)
+      continue
+    }
+    if !skip && matched != "/" {
+      var entry = read_entry(dir, leaf, path, meta.mode, spec.bytes)?
+      if ctx.mapped {
+        let fd = dir.as_raw_fd()
+        let owner = symlink_metadata("/proc/self/fd/{fd}/" + leaf) else { fail "cannot read mapped owner " + path }
+        entry.uid = owner.uid
+        entry.gid = owner.gid
+      }
+      place(inout stage, inout spec, matched, path, entry)?
+    }
+    if (meta.mode & 0xf000u32) == 0x4000u32 {
+      var child = dir.open_child(leaf) else { fail "cannot safely open directory " + path }
+      if ctx.overlay {
+        let attr = xattr_fd(child.as_raw_fd(), "user.overlay.opaque") else { fail "cannot inspect overlay directory " + path }
+        if let .some(flag) = attr {
+          if flag.as_string() == "y" { fail "unsupported opaque overlay directory " + path }
+        }
+      }
+      walk(inout stage, inout spec, ctx, sel, inout child, path, rule, matched, depth + 1usize)?
+    }
+  }
+}
+
+fn host(inout stage: Stage, inout spec: CopyPlan, ref ctx: Context, source: String) io fails String {
+  if source.is_empty() { fail "empty COPY source" }
+  let direct = ctx.root.is_empty()
+  var base = ctx.root
+  var name = ""
+  if direct {
+    base = dirname(source)
+    name = basename(source)
+    if name == "/" || name == "." || name == ".." {
+      base = source
+      name = ""
+    }
+  } else {
+    let path = image_path("/", source)?
+    name = path.slice(1usize, path.len())
+  }
+  var dir = Directory.open(base) else { fail "cannot safely open directory " + base }
+  let (dev, ino) = dir.identity() else { fail "cannot stat " + base }
+  if !direct && (dev != ctx.dev || ino != ctx.ino) { fail "context directory changed" }
+  let parts = name.split("/")
+  var parent = ""
+  var inherited = 0usize
+  for i in 0usize..parts.len() {
+    let part = parts[i]
+    if !direct && wildcard(part) {
+      let sel = selection(name)?
+      walk(inout stage, inout spec, ctx, sel, inout dir, parent, inherited, "/", i + 1usize)?
+      return
+    }
+    if part.is_empty() { break }
+    let path = join(parent, part)
+    let (current_dev, current_ino) = dir.identity() else { fail "cannot stat " + parent }
+    if reserved(ctx, current_dev, current_ino, part) { fail "reserved COPY source " + path }
+    inherited = decision(ctx, path, inherited)
+    if ignored(ctx, inherited) && inherited >= ctx.last_include { fail "ignored COPY source " + path }
+    if i + 1usize == parts.len() && !ignored(ctx, inherited) {
+      if spec.count == 0usize { fail "COPY exceeds entry limit" }
+      spec.count -= 1usize
+      let meta = dir.metadata(part) else { fail "missing COPY source " + path }
+      let item = read_entry(dir, part, path, meta.mode, spec.bytes)?
+      place(inout stage, inout spec, path, path, item)?
+      if (meta.mode & 0xf000u32) != 0x4000u32 { return }
+    }
+    let child = dir.open_child(part) else { fail "cannot safely open directory " + path }
+    dir = child
+    parent = path
+  }
+  if name.is_empty() { place(inout stage, inout spec, "", "", directory(true))? }
+  let sel = selection("**")?
+  let before = spec.written
+  walk(inout stage, inout spec, ctx, sel, inout dir, parent, inherited, name, parts.len() + 1usize)?
+  // An excluded directory may still supply explicitly re-included children.
+  // Its own metadata must remain excluded.
+  if ignored(ctx, inherited) && spec.written > before { note_source(inout spec)? }
+}
+
+/// Copy literal or wildcard inputs using no-follow child descriptors.
+pub fn copy_host(inout stage: Stage, ref ctx: Context, ref sources: List[String], dest: String, chmod: String, chown: String) io fails String {
+  var spec = plan(stage, dest, chmod, chown)?
+  for source in sources {
+    let before = spec.matches
+    host(inout stage, inout spec, ctx, source)?
+    if spec.matches == before { fail "no COPY source matched " + source }
+  }
+}
+
+/// Copy from an immutable prior stage, selecting directory descendants once.
+pub fn copy_stage(inout stage: Stage, ref source: Stage, ref sources: List[String], dest: String, chmod: String, chown: String) fails String {
+  var spec = plan(stage, dest, chmod, chown)?
+  var paths: List[String] = List.empty()
+  for raw in sources {
+    let before = spec.matches
+    let path = image_path("/", raw)?
+    let name = path.slice(1usize, path.len())
+    if !name.is_empty() && !wildcard(name) {
+      let entry = source.files.get(path) else { fail "missing stage source " + raw }
+      place(inout stage, inout spec, name, name, entry)?
+      if !entry.dir { continue }
+    }
+    if paths.is_empty() {
+      paths = source.files.keys()
+      sort_unstable(inout paths)
+    }
+    if !wildcard(name) {
+      if name.is_empty() { place(inout stage, inout spec, "", "", directory(true))? }
+      let prefix = if name.is_empty() { "/" } else { path + "/" }
+      for key in paths {
+        if !key.starts_with(prefix) { continue }
+        let entry = source.files.get(key) else { fail "missing stage entry " + key }
+        place(inout stage, inout spec, name, key.slice(1usize, key.len()), entry)?
+      }
+      continue
+    }
+    let pattern = glob(name)?
+    var roots: Map[String, String] = Map.empty()
+    for key in paths {
+      let rel = key.slice(1usize, key.len())
+      var matched = roots.get(dirname(key)) else "/"
+      if matched == "/" && pattern.is_full_match(rel) { matched = rel }
+      if matched == "/" { continue }
+      let entry = source.files.get(key) else { fail "missing stage entry " + key }
+      if entry.dir { roots.set(key, matched) }
+      place(inout stage, inout spec, matched, rel, entry)?
+    }
+    if spec.matches == before { fail "missing stage source " + raw }
+  }
+}

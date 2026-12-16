@@ -1,0 +1,452 @@
+module shader_reload
+
+use std.io (BufReader, read_vectored)
+use std.os (Inotify, IN_CLOSE_WRITE, IN_DELETE_SELF, IN_MOVE_SELF, IN_MOVED_TO,
+  IN_IGNORED, IN_Q_OVERFLOW)
+use std.path (dirname, basename)
+use std.pqc (bytes_to_hex, bytes_from_hex, ed25519_verify, sha512_hex)
+use std.rt (to_u32, to_usize, to_u64, to_int, to_u8, zeroed_bytes)
+
+pub const MAX_SHADER: USize = 262144usize
+const MAGIC: String = "SWEAT-SHADERS-1\0"
+const MAGIC_V2: String = "SWEAT-SHADERS-2\0"
+
+// Open the entry once. A FIFO, symlink or oversized input must never reach the driver.
+pub fn read_regular(path: String, limit: USize) io fails String -> Bytes {
+  var file = BufReader.open_regular(path) else { fail "cannot open regular file " + path }
+  let result = snapshot(inout file, limit)
+  file.close()
+  result?
+}
+
+fn snapshot(inout file: BufReader, limit: USize) io fails String -> Bytes {
+  let before = file.file_stamp() else { fail "cannot stat shader file" }
+  if before.size > to_u64(limit) { fail "shader file exceeds size limit" }
+  let bytes = file.read_bytes(to_usize(before.size)) else { fail "shader file read failed" }
+  let after = file.file_stamp() else { fail "cannot recheck shader file" }
+  if !before.same_as(after) || bytes.len() != to_usize(before.size) { fail "shader changed during read" }
+  bytes
+}
+
+fn u32le(ref code: Bytes, offset: USize) -> U32 {
+  let low = to_u32(code[offset]) | (to_u32(code[offset + 1usize]) << 8u32)
+  low | (to_u32(code[offset + 2usize]) << 16u32) | (to_u32(code[offset + 3usize]) << 24u32)
+}
+
+// Additional stage and interface constraints for the triangle layout. The
+// publishing tool runs the full Vulkan SPIR-V validator before signing.
+pub fn check_stage(ref code: Bytes, fragment: Bool) fails String {
+  if code.len() > MAX_SHADER || code.len() < 20usize || code.len() % 4usize != 0usize {
+    fail "invalid SPIR-V length"
+  }
+  let version = u32le(code, 4usize)
+  let bound = u32le(code, 12usize)
+  if u32le(code, 0usize) != 0x07230203u32 || u32le(code, 16usize) != 0u32 {
+    fail "invalid SPIR-V header"
+  }
+  if version < 0x10000u32 || version > 0x10600u32 || (version & 255u32) != 0u32 || bound == 0u32 || bound > 65536u32 {
+    fail "unsupported SPIR-V version or ID bound"
+  }
+  var entry = 0u32
+  var found = false
+  var i = 20usize
+  while i < code.len() {
+    let instruction = u32le(code, i)
+    let opcode = instruction & 65535u32
+    let length = to_usize(instruction >> 16u32) * 4usize
+    if length == 0usize || length > code.len() - i { fail "malformed SPIR-V instruction" }
+    if opcode == 15u32 {
+      let stage = if fragment { 4u32 } else { 0u32 }
+      if entry != 0u32 || length < 20usize || u32le(code, i + 4usize) != stage {
+        fail "expected a single entry point of the requested stage"
+      }
+      entry = u32le(code, i + 8usize)
+      if entry == 0u32 || entry >= bound || u32le(code, i + 12usize) != 0x6e69616du32 || u32le(code, i + 16usize) != 0u32 {
+        fail "expected SPIR-V entry point main"
+      }
+    } else if opcode == 54u32 {
+      if length != 20usize { fail "invalid function declaration" }
+      if entry != 0u32 && u32le(code, i + 8usize) == entry { found = true }
+    } else if opcode == 59u32 {
+      if length < 16usize { fail "invalid variable declaration" }
+      let storage = u32le(code, i + 12usize)
+      if storage != 1u32 && storage != 3u32 && storage != 6u32 && storage != 7u32 && (fragment || storage != 9u32) {
+        fail "unexpected storage class for the triangle layout"
+      }
+    }
+    i += length
+  }
+  if !found { fail "missing SPIR-V main function" }
+  check_layout(code, fragment, to_usize(bound))?
+}
+
+// Record the small subset of SPIR-V types and decorations used by the demo.
+// Only visit instructions after checking all lengths and the ID bound.
+const FLOAT: U8 = 1u8
+const VEC3: U8 = 2u8
+const VEC4: U8 = 3u8
+const PUSH: U8 = 4u8
+const POSITION_BLOCK: U8 = 5u8
+const LOCATION_ZERO: U8 = 6u8
+const VERTEX_INDEX: U8 = 7u8
+const POSITION: U8 = 8u8
+const ANGLE_OFFSET: U8 = 16u8
+const ASPECT_OFFSET: U8 = 32u8
+
+fn index(ref code: Bytes, offset: USize, bound: USize) fails String -> USize {
+  let id = to_usize(u32le(code, offset))
+  if id == 0usize || id >= bound { fail "invalid SPIR-V interface ID" }
+  id
+}
+
+fn check_layout(ref code: Bytes, fragment: Bool, bound: USize) fails String {
+  var types = zeroed_bytes(bound)
+  var color_in = false
+  var color_out = false
+  var position = false
+  var push = false
+  var i = 20usize
+  while i < code.len() {
+    let word = u32le(code, i)
+    let op = word & 65535u32
+    let size = to_usize(word >> 16u32) * 4usize
+    if op == 17u32 {
+      // OpCapability Shader only. No optional device features.
+      if size != 8usize || u32le(code, i + 4usize) != 1u32 { fail "unsupported shader capability" }
+    } else if op == 10u32 || op == 73u32 || op == 74u32 || op == 75u32 || op == 332u32 {
+      fail "unsupported extension or decoration group"
+    } else if op == 71u32 && size >= 12usize {
+      // OpDecorate
+      let id = index(code, i + 4usize, bound)?
+      let kind = u32le(code, i + 8usize)
+      if kind == 30u32 {
+        if size != 16usize || u32le(code, i + 12usize) != 0u32 { fail "expected location zero" }
+        types[id] = LOCATION_ZERO
+      } else if kind == 11u32 && size == 16usize {
+        let builtin = u32le(code, i + 12usize)
+        if builtin == 42u32 { types[id] = VERTEX_INDEX }
+        if builtin == 0u32 { types[id] = POSITION }
+      } else if kind == 31u32 || kind == 32u32 {
+        fail "unsupported component or dual source index"
+      }
+    } else if op == 72u32 && size >= 16usize {
+      // OpMemberDecorate
+      let id = index(code, i + 4usize, bound)?
+      let member = u32le(code, i + 8usize)
+      let kind = u32le(code, i + 12usize)
+      if kind == 30u32 { fail "unexpected user interface block" }
+      if kind == 11u32 && member == 0u32 && size == 20usize && u32le(code, i + 16usize) == 0u32 {
+        types[id] = POSITION_BLOCK
+      }
+      if kind == 35u32 && size == 20usize {
+        let offset = u32le(code, i + 16usize)
+        if member == 0u32 && offset == 0u32 { types[id] = types[id] | ANGLE_OFFSET }
+        if member == 1u32 && offset == 4u32 { types[id] = types[id] | ASPECT_OFFSET }
+      }
+    } else if op == 22u32 && size == 12usize && u32le(code, i + 8usize) == 32u32 {
+      let id = index(code, i + 4usize, bound)?
+      types[id] = FLOAT
+    } else if op == 23u32 && size == 16usize {
+      let id = index(code, i + 4usize, bound)?
+      let component = index(code, i + 8usize, bound)?
+      let count = u32le(code, i + 12usize)
+      if types[component] == FLOAT {
+        if count == 3u32 { types[id] = VEC3 }
+        if count == 4u32 { types[id] = VEC4 }
+      }
+    } else if op == 30u32 && size == 16usize {
+      let id = index(code, i + 4usize, bound)?
+      let a = index(code, i + 8usize, bound)?
+      let b = index(code, i + 12usize, bound)?
+      if types[id] == (ANGLE_OFFSET | ASPECT_OFFSET) && types[a] == FLOAT && types[b] == FLOAT {
+        types[id] = PUSH
+      }
+    } else if op == 32u32 && size == 16usize {
+      // OpTypePointer carries the type of the referent to OpVariable.
+      let id = index(code, i + 4usize, bound)?
+      let target = index(code, i + 12usize, bound)?
+      types[id] = types[target]
+    } else if op == 59u32 {
+      let pointer = index(code, i + 4usize, bound)?
+      let id = index(code, i + 8usize, bound)?
+      let storage = u32le(code, i + 12usize)
+      if storage == 9u32 {
+        if push || types[pointer] != PUSH { fail "expected two float push constants at offsets 0 and 4" }
+        push = true
+      } else if storage == 1u32 {
+        if fragment {
+          if color_in || types[id] != LOCATION_ZERO || types[pointer] != VEC3 { fail "expected vec3 fragment input" }
+          color_in = true
+        } else if types[id] != VERTEX_INDEX { fail "unexpected vertex input" }
+      } else if storage == 3u32 {
+        if !fragment && (types[pointer] == POSITION_BLOCK || (types[id] == POSITION && types[pointer] == VEC4)) {
+          position = true
+        } else {
+          let color = if fragment { VEC4 } else { VEC3 }
+          if color_out || types[id] != LOCATION_ZERO || types[pointer] != color { fail "unexpected shader output" }
+          color_out = true
+        }
+      }
+    }
+    i += size
+  }
+  if !color_out || (!fragment && !position) { fail "missing color or position output" }
+}
+
+// Revision zero is reserved for the existing unversioned wire format.
+// Never silently fall back to it on malformed or overflowing CLI input.
+pub fn parse_revision(text: String) fails String -> U64 {
+  if text.is_empty() || text.len() > 20usize || text.byte_at(0usize) == 48u8 {
+    fail "expected a positive decimal shader revision without leading zeros"
+  }
+  var value = 0u64
+  for i in 0usize..text.len() {
+    let c = text.byte_at(i)
+    if c < 48u8 || c > 57u8 { fail "invalid shader revision" }
+    let digit = to_u64(c - 48u8)
+    if value > (0xffffffffffffffffu64 - digit) / 10u64 { fail "shader revision overflow" }
+    value = value * 10u64 + digit
+  }
+  value
+}
+
+fn revision_bytes(revision: U64) -> String {
+  var bytes = zeroed_bytes(8usize)
+  for i in 0usize..8usize { bytes[i] = to_u8((revision >> (8u64 * to_u64(i))) & 255u64) }
+  String.from_bytes(bytes)
+}
+
+pub fn message(vertex: String, fragment: String) -> Bytes {
+  message_for(vertex, fragment, 0u64)
+}
+
+pub fn message_for(vertex: String, fragment: String, revision: U64) -> Bytes {
+  let domain = if revision == 0u64 { MAGIC } else { MAGIC_V2 + revision_bytes(revision) }
+  (domain + sha512_hex(vertex) + sha512_hex(fragment)).as_bytes()
+}
+
+pub fn pack(vertex: String, fragment: String, ref signature: Bytes) fails String -> String {
+  pack_for(vertex, fragment, signature, 0u64)?
+}
+
+pub fn pack_for(vertex: String, fragment: String, ref signature: Bytes, revision: U64) fails String -> String {
+  if vertex.len() > MAX_SHADER || fragment.len() > MAX_SHADER || signature.len() != 64usize { fail "invalid bundle length" }
+  let n = vertex.len()
+  let low = String.from_byte(to_u8(n & 255usize)) + String.from_byte(to_u8((n >> 8usize) & 255usize))
+  let high = String.from_byte(to_u8(n >> 16usize)) + "\0"
+  let header = if revision == 0u64 { MAGIC + low + high } else { MAGIC_V2 + low + high + revision_bytes(revision) }
+  header + vertex + fragment + String.from_bytes(signature)
+}
+
+pub struct Pair {
+  vertex: Bytes
+  fragment: Bytes
+  digest: String
+  revision_number: U64
+}
+
+impl Pair {
+  pub fn vertex_code(ref self) -> Bytes { self.vertex }
+  pub fn fragment_code(ref self) -> Bytes { self.fragment }
+  pub fn id(ref self) -> String { self.digest }
+  pub fn revision(ref self) -> U64 { self.revision_number }
+}
+
+fn header_len(versioned: Bool) -> USize {
+  if versioned { 28usize } else { 20usize }
+}
+
+fn verify(ref bytes: Bytes, ref key: Bytes, versioned: Bool) fails String -> Pair {
+  let n = bytes.len()
+  let start = header_len(versioned)
+  if n < start + 104usize || n > MAX_SHADER * 2usize + start + 64usize { fail "invalid bundle length" }
+  let data = String.from_bytes(bytes)
+  if versioned && !data.starts_with(MAGIC_V2) { fail "expected a signed revision (v2)" }
+  if !versioned && !data.starts_with(MAGIC) { fail "expected a legacy bundle (v1)" }
+  var revision = 0u64
+  if versioned {
+    revision = to_u64(u32le(bytes, 20usize)) | (to_u64(u32le(bytes, 24usize)) << 32u64)
+    if revision == 0u64 { fail "invalid shader revision zero" }
+  }
+  let split = start + to_usize(u32le(bytes, 16usize))
+  if split > n - 64usize || split - start > MAX_SHADER || n - 64usize - split > MAX_SHADER { fail "invalid stage lengths" }
+  let vs = data.slice(start, split)
+  let fs = data.slice(split, n - 64usize)
+  let sig = data.slice(n - 64usize, n).as_bytes()
+  let msg = message_for(vs, fs, revision)
+  if !ed25519_verify(key, msg, sig) { fail "untrusted shader signature" }
+  let vertex = vs.as_bytes()
+  let fragment = fs.as_bytes()
+  check_stage(vertex, false)?
+  check_stage(fragment, true)?
+  Pair(vertex: vertex, fragment: fragment, digest: bytes_to_hex(sig), revision_number: revision)
+}
+
+// Scan inotify_event records in place. Unrelated directory traffic should
+// not create temporary strings or allocate an event list every frame.
+fn changed(ref events: Bytes, n: USize, name: String) fails String -> Bool {
+  var dirty = false
+  var i = 0usize
+  while i < n {
+    if n - i < 16usize { fail "short shader watch event" }
+    let mask = u32le(events, i + 4usize)
+    let len = to_usize(u32le(events, i + 12usize))
+    i += 16usize
+    if len > n - i { fail "short shader watch name" }
+    if (mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) != 0u32 { fail "shader watch directory changed" }
+    if (mask & IN_Q_OVERFLOW) != 0u32 { dirty = true }
+    if !dirty && len > name.len() && events[i + name.len()] == 0u8 {
+      var j = 0usize
+      while j < name.len() && events[i + j] == name.byte_at(j) { j += 1usize }
+      if j == name.len() { dirty = true }
+    }
+    i += len
+  }
+  dirty
+}
+
+pub struct Watch {
+  events: Inotify
+  buffers: List[Bytes]
+  path: String
+  name: String
+  key: Bytes
+  initial: Bool
+  minimum: U64
+  accepted: U64
+  offered_id: String
+  offered_revision: U64
+}
+
+impl Watch {
+  pub fn disabled() -> Watch {
+    Watch(events: Inotify(fd: -1i32), buffers: List.empty(), path: "", name: "", key: Bytes.empty(), initial: false, minimum: 0u64, accepted: 0u64, offered_id: "", offered_revision: 0u64)
+  }
+
+  pub fn open(path: String, public_hex: String) io fails String -> Watch {
+    if public_hex.len() != 64usize { fail "expected an Ed25519 public key in lowercase hex" }
+    let key = bytes_from_hex(public_hex)
+    if key.len() != 32usize || bytes_to_hex(key) != public_hex { fail "invalid shader public key" }
+    let name = basename(path)
+    if path.contains("\0") || name.is_empty() || name == "." || name == ".." { fail "invalid shader bundle path" }
+    let events = Inotify.new() else { fail "cannot create shader watch" }
+    let mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVE_SELF | IN_DELETE_SELF
+    let _ = events.add_watch(dirname(path), mask) else { fail "cannot watch shader directory" }
+    var buffers: List[Bytes] = List.empty()
+    buffers.push(zeroed_bytes(4096usize))
+    Watch(events: events, buffers: buffers, path: path, name: name, key: key, initial: true, minimum: 0u64, accepted: 0u64, offered_id: "", offered_revision: 0u64)
+  }
+
+  pub fn open_versioned(path: String, public_hex: String, minimum: U64) io fails String -> Watch {
+    if minimum == 0u64 { fail "minimum shader revision must be positive" }
+    var watch = Watch.open(path, public_hex)?
+    watch.minimum = minimum
+    watch
+  }
+
+  // Call only when the candidate is ready to install. Failed pipeline builds
+  // must leave the last accepted revision unchanged and allow a retry.
+  pub fn accept(inout self, id: String) fails String {
+    if self.minimum == 0u64 { return }
+    if id.is_empty() || id != self.offered_id { fail "stale shader candidate" }
+    self.accepted = self.offered_revision
+    self.offered_id = ""
+  }
+
+  // Read at most one batch and offer at most one complete pair per frame.
+  // The nonblocking readv call uses persistent storage on the idle path.
+  pub fn poll(inout self, current: String) io fails String -> Option[Pair] {
+    if self.events.fd < 0i32 { return Option.none }
+    var dirty = self.initial
+    self.initial = false
+    let n = match read_vectored(to_int(self.events.fd), inout self.buffers, 0usize) {
+      .ok(count) { count }
+      .err(e) {
+        if e.code != 11 {
+          self.events.close()
+          fail "shader watch read failed"
+        }
+        0usize
+      }
+    }
+    if n > 0usize {
+      match changed(self.buffers[0usize], n, self.name) {
+        .ok(hit) { if hit { dirty = true } }
+        .err(e) { self.events.close(); fail e }
+      }
+    }
+    if !dirty { return Option.none }
+    self.offered_id = ""
+    let versioned = self.minimum > 0u64
+    let data = read_regular(self.path, MAX_SHADER * 2usize + header_len(versioned) + 64usize)?
+    let pair = verify(data, self.key, versioned)?
+    if versioned {
+      let revision = pair.revision()
+      if revision < self.minimum { fail "shader revision {revision} below minimum {self.minimum}" }
+      if revision <= self.accepted { fail "shader replay or rollback: revision {revision}, active {self.accepted}" }
+      self.offered_id = pair.id()
+      self.offered_revision = revision
+    } else if pair.id() == current { return Option.none }
+    Option.some(pair)
+  }
+}
+
+test "inotify framing, exact names and overflow" {
+  var data = zeroed_bytes(48usize)
+  data[12usize] = 8u8
+  data[16usize] = 97u8
+  data[17usize] = 98u8
+  assert changed(data, 15usize, "ab").is_err()
+  assert changed(data, 23usize, "ab").is_err()
+  let prefix = changed(data, 24usize, "a") else panic("prefix")
+  assert !prefix
+  let exact = changed(data, 24usize, "ab") else panic("match")
+  assert exact
+  data[29usize] = 64u8
+  let overflow = changed(data, 40usize, "elsewhere") else panic("overflow")
+  assert overflow
+  data[29usize] = 128u8
+  assert changed(data, 40usize, "ab").is_err()
+}
+
+test "SPIR-V framing rejects malformed lengths and missing main" {
+  var data = zeroed_bytes(24usize)
+  data[0usize] = 3u8
+  data[1usize] = 2u8
+  data[2usize] = 35u8
+  data[3usize] = 7u8
+  data[6usize] = 1u8
+  data[12usize] = 8u8
+  assert check_stage(data, false).is_err()
+  data[22usize] = 2u8
+  assert check_stage(data, false).is_err()
+  data[22usize] = 1u8
+  data[20usize] = 15u8
+  assert check_stage(data, true).is_err()
+  data[20usize] = 0u8
+  assert check_stage(data, true).is_err()
+}
+
+test "authenticated partitions and malformed signatures" {
+  let key = zeroed_bytes(32usize)
+  let sig = zeroed_bytes(64usize)
+  let chunk = String.from_bytes(key)
+  let encoded = pack(chunk, chunk, sig) else panic("pack")
+  assert verify(encoded.as_bytes(), key, false).is_err()
+  assert pack(chunk, chunk, key).is_err()
+  assert String.from_bytes(message("ab", "c")) != String.from_bytes(message("a", "bc"))
+}
+
+test "revision inputs cannot select legacy mode or wrap" {
+  assert parse_revision("").is_err()
+  assert parse_revision("0").is_err()
+  assert parse_revision("01").is_err()
+  assert parse_revision("-1").is_err()
+  assert parse_revision("18446744073709551616").is_err()
+  let top = parse_revision("18446744073709551615") else panic("max")
+  assert top == 0xffffffffffffffffu64
+  let a = String.from_bytes(message("a", "b"))
+  let b = String.from_bytes(message_for("a", "b", 1u64))
+  let c = String.from_bytes(message_for("a", "b", 4294967297u64))
+  assert a != b && a != c && b != c
+}

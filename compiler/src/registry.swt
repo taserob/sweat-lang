@@ -1,0 +1,1380 @@
+module sweatc.registry
+
+use std.rt (argc, argv, syscall, load_u32, load_u64, store_u64, to_u64, to_usize)
+use sweatc.host (
+  SYS_GETDENTS64, SYS_FCHMOD, SYS_FCNTL, SYS_GETEUID, STAT_UID_OFFSET, SYS_OPENAT, SYS_MKDIRAT, O_DIRECTORY, O_NOFOLLOW, STAT_MODE_OFFSET
+)
+use sweatc.sys (
+  AT_FDCWD, O_CLOEXEC, O_WRONLY, O_CREAT, O_EXCL, S_IFMT, S_IFREG, S_IFDIR, EINTR,
+  ptr_add, close_fd, write_all, load_u16_le, stat_path, unlink_at, write_file_bytes
+)
+use sweatc.mem (
+  Arena, Str, ByteBuf, str_empty, str_lit, str_eq, str_eq_lit, str_cmp, str_from_cstr,
+  str_starts_with, str_ends_with, arena_alloc, memcpy_raw, arena_strdup, arena_join_path, bbuf_new, bbuf_str,
+  bbuf_lit, bbuf_u64_dec, bbuf_as_cstr, write_lit, write_str, stage_output, discard_output, publish_output
+)
+use sweatc.pkg_doc (
+  DepList, deplist_new, deplist_push, deplist_name, deplist_path, deplist_sha, deplist_find,
+  deplist_sort, json_push_esc, path_basename, normalize_path_str, write_sweat_lock_with_manifest,
+  parse_json_deps, compute_dep_sha512, resolve_dep_dir
+)
+use sweatc.pkg_sec (pkg_verify_dir, ps_fetch_url_inproc, ps_fetch_and_extract_url, ps_rm_rf, ps_tmp_dir, ps_url_join)
+use sweatc.mem (ensure_parent_dir)
+use std.env (var_opt)
+use std.rt (str_ptr, str_len)
+use sweatc.audit (
+  part, at, object, plain, lookup, read_local, small_path, valid_version, version_cmp, valid_name, digits_end
+)
+use sweatc.ws_ai (ws_get_cwd, ws_rel_path_has_symlink, ws_is_safe_member_pat)
+use sweatc.query (SourceList, discover_sources, srclist_new, srclist_sort)
+use sweatc.diag (diag_new)
+
+/* Linux registry operations on the two supported compiler hosts. */
+@cfg(target_arch = "aarch64")
+const SYS_MEMFD_CREATE: Int = 279
+@cfg(not(target_arch = "aarch64"))
+const SYS_MEMFD_CREATE: Int = 319
+
+@cfg(target_arch = "aarch64")
+const SYS_RT_SIGPROCMASK: Int = 135
+@cfg(not(target_arch = "aarch64"))
+const SYS_RT_SIGPROCMASK: Int = 14
+
+@cfg(target_arch = "aarch64")
+const SYS_RT_SIGPENDING: Int = 136
+@cfg(not(target_arch = "aarch64"))
+const SYS_RT_SIGPENDING: Int = 127
+
+@cfg(target_arch = "aarch64")
+const SYS_FLOCK: Int = 32
+@cfg(not(target_arch = "aarch64"))
+const SYS_FLOCK: Int = 73
+
+@cfg(target_arch = "aarch64")
+const SYS_RENAMEAT2: Int = 276
+@cfg(not(target_arch = "aarch64"))
+const SYS_RENAMEAT2: Int = 316
+
+const MFD_CLOEXEC: Int = 1
+const MFD_ALLOW_SEALING: Int = 2
+const MFD_NOEXEC_SEAL: Int = 8
+const F_ADD_SEALS: Int = 1033
+const F_SEAL_SEAL: Int = 1
+const F_SEAL_SHRINK: Int = 2
+const F_SEAL_GROW: Int = 4
+const F_SEAL_WRITE: Int = 8
+const SIG_BLOCK: Int = 0
+const SIG_SETMASK: Int = 2
+const LOCK_EX: Int = 2
+const RENAME_NOREPLACE: Int = 1
+
+struct Registry {
+  dir: Str
+  remote_url: Str
+  key: Str
+  st: RawPtr
+  json: Bool
+  relocatable: Bool
+  conflict: Bool
+  verified: DepList
+  active: DepList
+}
+
+fn compute_rel_path(inout a: Arena, from_dir: Str, to_path: Str) unsafe -> Str {
+  let fnm = normalize_path_str(inout a, from_dir)
+  let tnm = normalize_path_str(inout a, to_path)
+  if at(fnm, 0usize) != 47u8 || at(tnm, 0usize) != 47u8 { return to_path }
+  /* Split both into segments */
+  var fsegs = deplist_new(inout a)
+  var tsegs = deplist_new(inout a)
+  var fi: USize = 1usize
+  while fi < fnm.len {
+    let s = fi
+    while fi < fnm.len && at(fnm, fi) != 47u8 { fi += 1usize }
+    if fi > s { deplist_push(inout a, inout fsegs, part(fnm, s, fi), str_empty(), str_empty()) }
+    if fi < fnm.len { fi += 1usize }
+  }
+  var ti: USize = 1usize
+  while ti < tnm.len {
+    let s = ti
+    while ti < tnm.len && at(tnm, ti) != 47u8 { ti += 1usize }
+    if ti > s { deplist_push(inout a, inout tsegs, part(tnm, s, ti), str_empty(), str_empty()) }
+    if ti < tnm.len { ti += 1usize }
+  }
+  var common: USize = 0usize
+  while common < fsegs.len && common < tsegs.len && str_eq(deplist_name(fsegs, common), deplist_name(tsegs, common)) {
+    common += 1usize
+  }
+  var b = bbuf_new(inout a, fnm.len + tnm.len + 16usize)
+  var up: USize = common
+  while up < fsegs.len {
+    if b.len > 0usize { bbuf_lit(inout a, inout b, "/") }
+    bbuf_lit(inout a, inout b, "..")
+    up += 1usize
+  }
+  var dn: USize = common
+  while dn < tsegs.len {
+    if b.len > 0usize { bbuf_lit(inout a, inout b, "/") }
+    bbuf_str(inout a, inout b, deplist_name(tsegs, dn))
+    dn += 1usize
+  }
+  if b.len == 0usize { bbuf_lit(inout a, inout b, ".") }
+  bbuf_as_cstr(inout a, inout b)
+}
+
+fn mkdir_p_reg(inout a: Arena, dir: Str) unsafe io -> Unit {
+  let scratch = arena_alloc(inout a, 256usize)
+  let dummy = arena_join_path(inout a, dir, str_lit(".keep"))
+  ensure_parent_dir(dummy, scratch)
+}
+
+/* Parse a JSON string array `["1.0.0", "1.1.0"]` into `out` names. */
+fn reg_parse_str_array(inout a: Arena, raw: Str, inout out: DepList) unsafe -> Bool {
+  var p: USize = 0usize
+  while p < raw.len && (at(raw, p) == 32u8 || at(raw, p) == 9u8 || at(raw, p) == 10u8 || at(raw, p) == 13u8) { p += 1usize }
+  if p >= raw.len || at(raw, p) != 91u8 { return false }
+  p += 1usize
+  loop {
+    while p < raw.len && (at(raw, p) == 32u8 || at(raw, p) == 9u8 || at(raw, p) == 10u8 || at(raw, p) == 13u8) { p += 1usize }
+    if p >= raw.len { return false }
+    if at(raw, p) == 93u8 { return true }
+    if at(raw, p) != 34u8 { return false }
+    let s = p + 1usize
+    p += 1usize
+    while p < raw.len && at(raw, p) != 34u8 {
+      if at(raw, p) == 92u8 { p += 1usize }
+      p += 1usize
+    }
+    if p >= raw.len { return false }
+    deplist_push(inout a, inout out, arena_strdup(inout a, part(raw, s, p)), str_empty(), str_empty())
+    p += 1usize
+    while p < raw.len && (at(raw, p) == 32u8 || at(raw, p) == 9u8 || at(raw, p) == 10u8 || at(raw, p) == 13u8) { p += 1usize }
+    if p < raw.len && at(raw, p) == 44u8 {
+      p += 1usize
+    } else if p < raw.len && at(raw, p) == 93u8 {
+      return true
+    } else {
+      return false
+    }
+  }
+}
+
+/* Mirror a remote HTTPS registry index (`<url>/index.json`) into a private local directory. */
+fn mirror_remote_registry(
+  inout a: Arena,
+  base_url: Str,
+  is_search: Bool,
+  tls_mode: Str,
+  ca_arg: Str,
+  st: RawPtr
+) unsafe io -> Str {
+  let mirror = ps_tmp_dir(inout a, "sweat-reg-")
+  if mirror.len == 0usize { return str_empty() }
+  let scratch = arena_alloc(inout a, 4096usize)
+  let idx_file = arena_join_path(inout a, mirror, str_lit(".index.json"))
+  let st_file = arena_join_path(inout a, mirror, str_lit(".status.txt"))
+  let idx_url = ps_url_join(inout a, base_url, str_lit("index.json"))
+  if ps_fetch_url_inproc(idx_url, idx_file, tls_mode, ca_arg, st_file) != 0 {
+    ps_rm_rf(inout a, mirror, st)
+    return str_empty()
+  }
+  let idx_raw = read_local(inout a, idx_file, 4194304usize)
+  let _ = unlink_at(idx_file.ptr, 0)
+  let _ = unlink_at(st_file.ptr, 0)
+  var top = deplist_new(inout a)
+  if !object(inout a, idx_raw, inout top) {
+    ps_rm_rf(inout a, mirror, st)
+    return str_empty()
+  }
+  let pkgs_raw = lookup(top, "packages")
+  var pkgs = deplist_new(inout a)
+  if pkgs_raw.len == 0usize || !object(inout a, pkgs_raw, inout pkgs) {
+    ps_rm_rf(inout a, mirror, st)
+    return str_empty()
+  }
+  var pi: USize = 0usize
+  while pi < pkgs.len {
+    let pname = deplist_name(pkgs, pi)
+    let pval = deplist_path(pkgs, pi)
+    if valid_name(pname) {
+      var vers = deplist_new(inout a)
+      if reg_parse_str_array(inout a, pval, inout vers) {
+        let pdir = arena_join_path(inout a, mirror, pname)
+        mkdir_p_reg(inout a, pdir)
+        var vi: USize = 0usize
+        while vi < vers.len {
+          let ver = deplist_name(vers, vi)
+          if valid_version(ver) {
+            let vdir = arena_join_path(inout a, pdir, ver)
+            mkdir_p_reg(inout a, vdir)
+            if is_search {
+              /* Populate lightweight manifest for search results */
+              var mb = bbuf_new(inout a, 128usize)
+              bbuf_lit(inout a, inout mb, "{\"name\": ")
+              json_push_esc(inout a, inout mb, pname)
+              bbuf_lit(inout a, inout mb, ", \"version\": ")
+              json_push_esc(inout a, inout mb, ver)
+              bbuf_lit(inout a, inout mb, "}\n")
+              let mp = arena_join_path(inout a, vdir, str_lit("sweat.json"))
+              let _ = write_file_bytes(mp.ptr, mb.ptr, mb.len, false)
+            } else {
+              /* Try bundle formats: .swpkg, .tar.gz, .tar.zst, .tar, then directory URL */
+              let rel_base = arena_join_path(inout a, pname, ver)
+              var ok_dl = false
+              var exts = deplist_new(inout a)
+              deplist_push(inout a, inout exts, str_lit(".swpkg"), str_empty(), str_empty())
+              deplist_push(inout a, inout exts, str_lit(".tar.gz"), str_empty(), str_empty())
+              deplist_push(inout a, inout exts, str_lit(".tar.zst"), str_empty(), str_empty())
+              deplist_push(inout a, inout exts, str_lit(".tar"), str_empty(), str_empty())
+              deplist_push(inout a, inout exts, str_lit("/"), str_empty(), str_empty())
+              var ei: USize = 0usize
+              while ei < exts.len && !ok_dl {
+                var rb = bbuf_new(inout a, rel_base.len + 16usize)
+                bbuf_str(inout a, inout rb, rel_base)
+                bbuf_str(inout a, inout rb, deplist_name(exts, ei))
+                let rurl = ps_url_join(inout a, base_url, bbuf_as_cstr(inout a, inout rb))
+                if ps_fetch_and_extract_url(inout a, rurl, vdir, tls_mode, ca_arg, st, scratch) {
+                  ok_dl = true
+                }
+                ei += 1usize
+              }
+              if !ok_dl {
+                ps_rm_rf(inout a, vdir, st)
+              }
+            }
+          }
+          vi += 1usize
+        }
+      }
+    }
+    pi += 1usize
+  }
+  mirror
+}
+
+/* Hold the trust root fixed even if the key file is rotated during a
+multi-package operation. The verifier accepts a path, so use an anonymous
+sealed descriptor. This descriptor never crosses an exec boundary. */
+fn pin_key(inout a: Arena, inout r: Registry) unsafe io -> Int {
+  let bytes = read_local(inout a, r.key, 65536usize)
+  if bytes.len == 0usize { return -1 }
+  let name = str_lit("sweat-registry-key")
+  let flags = MFD_CLOEXEC | MFD_ALLOW_SEALING
+  var fd = syscall(SYS_MEMFD_CREATE, name.ptr, flags | MFD_NOEXEC_SEAL)
+  if fd == -22 { fd = syscall(SYS_MEMFD_CREATE, name.ptr, flags) }
+  if fd < 0 { return -1 }
+  let seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
+  if !write_all(fd, bytes.ptr, bytes.len) || syscall(SYS_FCNTL, fd, F_ADD_SEALS, seals) < 0 {
+    close_fd(fd)
+    return -1
+  }
+  var path = bbuf_new(inout a, 40usize)
+  bbuf_lit(inout a, inout path, "/proc/self/fd/")
+  bbuf_u64_dec(inout a, inout path, to_u64(fd))
+  r.key = bbuf_as_cstr(inout a, inout path)
+  fd
+}
+
+/* Defer SIGHUP, SIGINT, SIGQUIT and SIGTERM during private staging and
+publication. A cancellation observed before commit discards the stage.
+Preserve the caller's original signal mask and pending blocked signals. */
+const CANCEL: U64 = 16391u64
+
+fn defer_cancel(mask: RawPtr) unsafe io -> Bool {
+  store_u64(mask, 0usize, CANCEL)
+  syscall(SYS_RT_SIGPROCMASK, SIG_BLOCK, mask, ptr_add(mask, 8usize), 8) == 0
+}
+
+fn pending_cancel(mask: RawPtr) unsafe io -> Bool {
+  if syscall(SYS_RT_SIGPENDING, mask, 8) != 0 { return true }
+  let pending = load_u64(mask, 0usize) & CANCEL
+  (pending & load_u64(mask, 8usize)) != pending
+}
+
+fn restore_mask(mask: RawPtr) unsafe io -> Bool {
+  syscall(SYS_RT_SIGPROCMASK, SIG_SETMASK, ptr_add(mask, 8usize), 0, 8) == 0
+}
+
+pub fn add_cmd_has_registry_flag() unsafe -> Bool {
+  var i = 2usize
+  while i < argc() {
+    let arg = str_from_cstr(argv(i))
+    if str_eq_lit(arg, "--registry") || str_starts_with(arg, "--registry=") { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn usage() unsafe io -> Int {
+  write_lit(2, "Usage:\n  sweat search [query] --registry DIR [--json]\n  sweat publish [dir] --registry DIR --pubkey FILE [--json]\n  sweat resolve NAME --registry DIR --version RANGE --pubkey FILE [--json]\n  sweat add NAME --registry DIR --version RANGE --pubkey FILE [-C DIR] [--json]\n")
+  2
+}
+
+fn fail_cmd(msg: String) unsafe io -> Int {
+  write_lit(2, "sweat registry: ")
+  write_lit(2, msg)
+  write_lit(2, "\n")
+  1
+}
+
+/* Compare decimal components by their canonical slices. This avoids wrap
+at the upper end of the SemVer numeric range. */
+fn component(ver: Str, n: USize) unsafe -> Str {
+  var p = 0usize
+  var i = 0usize
+  while i < n {
+    p = digits_end(ver, p) + 1usize
+    i += 1usize
+  }
+  part(ver, p, digits_end(ver, p))
+}
+
+fn prerelease(v: Str) unsafe -> Bool {
+  var i = 0usize
+  while i < v.len {
+    if at(v, i) == 43u8 { break }
+    if at(v, i) == 45u8 { return true }
+    i += 1usize
+  }
+  false
+}
+
+/* Each comma-separated comparator must hold. A prerelease needs explicit
+opt-in by a bound on that same major.minor.patch line. */
+fn matches(ver: Str, req: Str) unsafe -> Bool {
+  let pre = prerelease(ver)
+  if str_eq_lit(req, "*") { return !pre }
+  if req.len == 0usize || req.len > 512usize { return false }
+  var accept_pre = false
+  var start = 0usize
+  loop {
+    var end = start
+    while end < req.len && at(req, end) != 44u8 { end += 1usize }
+    if start == end { return false }
+    let op = at(req, start)
+    var low = start
+    if op == 94u8 || op == 126u8 || op == 61u8 || op == 60u8 || op == 62u8 { low += 1usize }
+    let inclusive = (op == 60u8 || op == 62u8) && at(req, low) == 61u8
+    if inclusive { low += 1usize }
+    let bound = part(req, low, end)
+    if !valid_version(bound) { return false }
+    if ver.len > 0usize {
+      let cmp = version_cmp(ver, bound)
+      if op == 60u8 {
+        if cmp > 0 || (cmp == 0 && !inclusive) { return false }
+      } else if op == 62u8 {
+        if cmp < 0 || (cmp == 0 && !inclusive) { return false }
+      } else if op == 94u8 || op == 126u8 {
+        if cmp < 0 { return false }
+        var keep = 2usize
+        if op == 94u8 {
+          keep = 1usize
+          while keep < 3usize && str_eq_lit(component(bound, keep - 1usize), "0") {
+            keep += 1usize
+          }
+        }
+        var i = 0usize
+        while i < keep {
+          if !str_eq(component(ver, i), component(bound, i)) { return false }
+          i += 1usize
+        }
+      } else if cmp != 0 {
+        return false
+      }
+      if pre && prerelease(bound) {
+        var i = 0usize
+        while i < 3usize && str_eq(component(ver, i), component(bound, i)) { i += 1usize }
+        if i == 3usize { accept_pre = true }
+      }
+    }
+    if end == req.len { break }
+    start = end + 1usize
+  }
+  !pre || accept_pre
+}
+
+fn contains(name: Str, query: Str) unsafe -> Bool {
+  var i = 0usize
+  while i + query.len <= name.len {
+    if str_eq(part(name, i, i + query.len), query) { return true }
+    i += 1usize
+  }
+  false
+}
+
+/* The registry is a local directory of immutable name/version directories.
+Metadata used for search is untrusted until the selected release verifies. */
+fn children(inout a: Arena, dir: Str, inout entries: DepList) unsafe io -> Bool {
+  let fd = syscall(SYS_OPENAT, AT_FDCWD, dir.ptr, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, 0)
+  if fd < 0 { return false }
+  let buf = arena_alloc(inout a, 8192usize)
+  var ok = true
+  loop {
+    let n = syscall(SYS_GETDENTS64, fd, buf, 8192usize)
+    if n == -EINTR { continue }
+    if n <= 0 {
+      ok = n == 0
+      break
+    }
+    var p = 0usize
+    while p < to_usize(n) {
+      let len = to_usize(load_u16_le(buf, p + 16usize))
+      if len < 20usize || p + len > to_usize(n) || entries.len >= 4096usize {
+        ok = false
+        break
+      }
+      let name = str_from_cstr(ptr_add(buf, p + 19usize))
+      p += len
+      if !str_eq_lit(name, ".") && !str_eq_lit(name, "..") {
+        deplist_push(inout a, inout entries, arena_strdup(inout a, name), str_empty(), str_empty())
+      }
+    }
+    if !ok { break }
+  }
+  close_fd(fd)
+  ok
+}
+
+fn regular_dir(path: Str, st: RawPtr) unsafe io -> Bool {
+  stat_path(path.ptr, st, 256) == 0 && (load_u32(st, STAT_MODE_OFFSET) & S_IFMT) == S_IFDIR
+}
+
+fn private_dir(path: Str, st: RawPtr) unsafe io -> Bool {
+  if !regular_dir(path, st) { return false }
+  if to_usize(load_u32(st, STAT_UID_OFFSET)) != to_usize(syscall(SYS_GETEUID)) { return false }
+  (load_u32(st, STAT_MODE_OFFSET) & 18u32) == 0u32
+}
+
+pub fn registry_matches(ver: Str, req: Str) unsafe -> Bool {
+  matches(ver, req)
+}
+
+fn select_versions_desc(inout a: Arena, ref r: Registry, name: Str, req: Str, inout out: DepList) unsafe io -> Bool {
+  let base = arena_join_path(inout a, r.dir, name)
+  var versions = deplist_new(inout a)
+  if !children(inout a, base, inout versions) { return false }
+  var i = 0usize
+  while i < versions.len {
+    let ver = deplist_name(versions, i)
+    i += 1usize
+    if at(ver, 0usize) == 46u8 { continue }
+    if !valid_version(ver) || !regular_dir(arena_join_path(inout a, base, ver), r.st) {
+      return false
+    }
+    if req.len > 0usize && !matches(ver, req) { continue }
+    deplist_push(inout a, inout out, ver, str_empty(), str_empty())
+  }
+  /* Insertion sort descending by SemVer precedence */
+  var k: USize = 1usize
+  while k < out.len {
+    var j = k
+    while j > 0usize {
+      let va = deplist_name(out, j - 1usize)
+      let vb = deplist_name(out, j)
+      let cmp = version_cmp(vb, va)
+      if cmp > 0 || (cmp == 0 && str_cmp(vb, va) > 0) {
+        let off_a = (j - 1usize) * 48usize
+        let off_b = j * 48usize
+        var wi: USize = 0usize
+        while wi < 6usize {
+          let ta = load_u64(out.ptr, off_a + wi * 8usize)
+          let tb = load_u64(out.ptr, off_b + wi * 8usize)
+          store_u64(out.ptr, off_a + wi * 8usize, tb)
+          store_u64(out.ptr, off_b + wi * 8usize, ta)
+          wi += 1usize
+        }
+        j -= 1usize
+      } else {
+        break
+      }
+    }
+    k += 1usize
+  }
+  true
+}
+
+fn select_version(inout a: Arena, ref r: Registry, name: Str, req: Str) unsafe io -> (Bool, Str) {
+  let base = arena_join_path(inout a, r.dir, name)
+  var versions = deplist_new(inout a)
+  if !children(inout a, base, inout versions) { return (false, str_empty()) }
+  var best = str_empty()
+  var i = 0usize
+  while i < versions.len {
+    let ver = deplist_name(versions, i)
+    i += 1usize
+    if at(ver, 0usize) == 46u8 { continue }
+    if !valid_version(ver) || !regular_dir(arena_join_path(inout a, base, ver), r.st) {
+      return (false, str_empty())
+    }
+    if req.len > 0usize && !matches(ver, req) { continue }
+    if best.len == 0usize || (req.len == 0usize && prerelease(best) && !prerelease(ver)) {
+      best = ver
+    } else if req.len > 0usize || prerelease(best) == prerelease(ver) {
+      let cmp = version_cmp(ver, best)
+      if cmp > 0 || (cmp == 0 && str_cmp(ver, best) > 0) { best = ver }
+    }
+  }
+  (true, best)
+}
+
+fn result(inout a: Arena, inout out: ByteBuf, ref r: Registry, name: Str, ver: Str, hash: Str) unsafe -> Unit {
+  let base = arena_join_path(inout a, r.dir, name)
+  let path = arena_join_path(inout a, base, ver)
+  if r.json {
+    bbuf_lit(inout a, inout out, "{\"name\":")
+    json_push_esc(inout a, inout out, name)
+    bbuf_lit(inout a, inout out, ",\"version\":")
+    json_push_esc(inout a, inout out, ver)
+    bbuf_lit(inout a, inout out, ",\"path\":")
+    json_push_esc(inout a, inout out, path)
+    if hash.len > 0usize {
+      bbuf_lit(inout a, inout out, ",\"verified\":true,\"blake3\":")
+      json_push_esc(inout a, inout out, hash)
+    } else {
+      bbuf_lit(inout a, inout out, ",\"verified\":false")
+    }
+    bbuf_lit(inout a, inout out, "}")
+  } else {
+    bbuf_str(inout a, inout out, name)
+    bbuf_lit(inout a, inout out, "@")
+    bbuf_str(inout a, inout out, ver)
+    bbuf_lit(inout a, inout out, " ")
+    bbuf_str(inout a, inout out, path)
+    if hash.len > 0usize { bbuf_lit(inout a, inout out, " (verified)") }
+    bbuf_lit(inout a, inout out, "\n")
+  }
+}
+
+fn search(inout a: Arena, ref r: Registry, query: Str) unsafe io -> Int {
+  var names = deplist_new(inout a)
+  if !children(inout a, r.dir, inout names) { return fail_cmd("cannot read package index") }
+  deplist_sort(names)
+  var out = bbuf_new(inout a, 512usize)
+  if r.json { bbuf_lit(inout a, inout out, "[") }
+  var i = 0usize
+  var emitted = false
+  while i < names.len {
+    let name = deplist_name(names, i)
+    i += 1usize
+    if !valid_name(name) || !contains(name, query) { continue }
+    let holder = arena_alloc(inout a, 128usize)
+    var scratch = Arena(base: a.base, pos: a.pos, cap: a.cap)
+    let (ok, candidate) = select_version(inout scratch, r, name, str_empty())
+    memcpy_raw(holder, candidate.ptr, candidate.len)
+    let ver = Str(ptr: holder, len: candidate.len)
+    if !ok { return fail_cmd("invalid registry entry") }
+    if ver.len > 0usize {
+      if emitted && r.json { bbuf_lit(inout a, inout out, ",") }
+      result(inout a, inout out, r, name, ver, str_empty())
+      emitted = true
+    }
+  }
+  if r.json { bbuf_lit(inout a, inout out, "]\n") }
+  if write_all(1, out.ptr, out.len) { 0 } else { 2 }
+}
+
+/* Only the signed source set may enter a release. Hidden files, build
+outputs, signing keys and unrelated local data stay in the checkout. */
+fn inventory(inout a: Arena, dir: Str, rel: Str, st: RawPtr, inout files: DepList, inout size: USize, depth: USize, checkout: Bool) unsafe io -> Bool {
+  if depth >= 32usize || !regular_dir(dir, st) { return false }
+  var entries = deplist_new(inout a)
+  if !children(inout a, dir, inout entries) { return false }
+  var i = 0usize
+  while i < entries.len {
+    let name = deplist_name(entries, i)
+    i += 1usize
+    if files.len >= 2048usize { return false }
+    if at(name, 0usize) == 46u8 || str_eq_lit(name, "target") || str_eq_lit(name, "build") {
+      if checkout { continue }
+      return false
+    }
+    let path = arena_join_path(inout a, dir, name)
+    let sub = arena_join_path(inout a, rel, name)
+    if !ws_is_safe_member_pat(sub) || stat_path(path.ptr, st, 256) != 0 { return false }
+    let typ = load_u32(st, STAT_MODE_OFFSET) & S_IFMT
+    if typ == S_IFDIR {
+      deplist_push(inout a, inout files, sub, path, str_lit("dir"))
+      if !inventory(inout a, path, sub, st, inout files, inout size, depth + 1usize, checkout) { return false }
+    } else if typ != S_IFREG {
+      return false
+    } else if str_ends_with(name, ".swt") || str_eq_lit(sub, "sweat.json") || str_eq_lit(sub, "sweat.sig") {
+      let len = load_u64(st, 48usize)
+      if len > 16777216u64 { return false }
+      size += to_usize(len)
+      if size > 33554432usize { return false }
+      deplist_push(inout a, inout files, sub, path, str_empty())
+    } else if !checkout {
+      return false
+    }
+  }
+  true
+}
+
+fn manifest(inout a: Arena, dir: Str, inout fields: DepList) unsafe io -> Bool {
+  let path = arena_join_path(inout a, dir, str_lit("sweat.json"))
+  let data = read_local(inout a, path, 1048576usize)
+  object(inout a, data, inout fields)
+}
+
+fn src_dir(ref fields: DepList) unsafe -> Str {
+  let raw = lookup(fields, "src")
+  if raw.len == 0usize { return str_lit("src") }
+  let rel = plain(raw)
+  if ws_is_safe_member_pat(rel) { rel } else { str_empty() }
+}
+
+/* Each release pins the exact local directories of its dependencies.
+Revalidate those pins and ranges recursively using the same trust root. */
+fn verify(inout a: Arena, inout r: Registry, dir: Str, name: Str, ver: Str) unsafe io -> Str {
+  if r.active.len >= 32usize || deplist_find(r.active, name) < r.active.len { return str_empty() }
+  let known = deplist_find(r.verified, name)
+  if known < r.verified.len {
+    if str_eq(ver, deplist_path(r.verified, known)) { return deplist_sha(r.verified, known) }
+    r.conflict = true
+    write_lit(2, "sweat registry: conflicting locked versions for ")
+    write_str(2, name)
+    write_lit(2, "\n")
+    return str_empty()
+  }
+  if r.verified.len >= 256usize { return str_empty() }
+  var fields = deplist_new(inout a)
+  if !manifest(inout a, dir, inout fields) { return str_empty() }
+  if !str_eq(plain(lookup(fields, "name")), name) || !str_eq(plain(lookup(fields, "version")), ver) {
+    return str_empty()
+  }
+  let src = src_dir(fields)
+  if src.len == 0usize || lookup(fields, "workspace").len > 0usize { return str_empty() }
+  let digest = Str(ptr: arena_alloc(inout a, 64usize), len: 64usize)
+  let checkpoint = a.pos
+  var files = deplist_new(inout a)
+  var size = 0usize
+  if !inventory(inout a, dir, str_empty(), r.st, inout files, inout size, 0usize, false) { return str_empty() }
+  let prefix = arena_join_path(inout a, src, str_empty())
+  var found = false
+  var fi = 0usize
+  while fi < files.len {
+    let file = deplist_name(files, fi)
+    if file.len > prefix.len && str_eq(part(file, 0usize, prefix.len), prefix) && str_ends_with(file, ".swt") && deplist_sha(files, fi).len == 0usize {
+      found = true
+    }
+    fi += 1usize
+  }
+  if !found { return str_empty() }
+  let (ok, hash, _) = pkg_verify_dir(inout a, dir, r.key, str_empty(), true, r.st)
+  if !ok || hash.len != 64usize { return str_empty() }
+  memcpy_raw(digest.ptr, hash.ptr, 64usize)
+  a.pos = checkpoint
+  var deps = lookup(fields, "dependencies")
+  let alt = lookup(fields, "deps")
+  if deps.len > 0usize && alt.len > 0usize { return str_empty() }
+  if deps.len == 0usize { deps = alt }
+  if deps.len > 0usize {
+    if !object(inout a, deps, inout fields) { return str_empty() }
+    deplist_push(inout a, inout r.active, name, ver, digest)
+    var opts = deplist_new(inout a)
+    var i = 0usize
+    while i < fields.len {
+      let dep = deplist_name(fields, i)
+      if !valid_name(dep) || !object(inout a, deplist_path(fields, i), inout opts) { return str_empty() }
+      let path = plain(lookup(opts, "path"))
+      let req = plain(lookup(opts, "version"))
+      let pinned = path_basename(path)
+      if !valid_version(pinned) || !matches(pinned, req) || lookup(opts, "workspace").len > 0usize { return str_empty() }
+      let base = arena_join_path(inout a, r.dir, dep)
+      let exact = arena_join_path(inout a, base, pinned)
+      let rel_ref = arena_join_path(inout a, dep, pinned)
+      let path_ok = str_eq(path, exact) || (r.relocatable && str_eq(path, rel_ref))
+      if !path_ok || !regular_dir(base, r.st) { return str_empty() }
+      if verify(inout a, inout r, exact, dep, pinned).len == 0usize { return str_empty() }
+      i += 1usize
+    }
+    r.active.len -= 1usize
+  }
+  deplist_push(inout a, inout r.verified, name, ver, digest)
+  digest
+}
+
+fn copy_files(inout a: Arena, ref files: DepList, dst: Str) unsafe io -> Bool {
+  if syscall(SYS_MKDIRAT, AT_FDCWD, dst.ptr, 448) != 0 { return false }
+  var i = 0usize
+  while i < files.len {
+    let path = arena_join_path(inout a, dst, deplist_name(files, i))
+    if deplist_sha(files, i).len > 0usize {
+      if syscall(SYS_MKDIRAT, AT_FDCWD, path.ptr, 448) != 0 { return false }
+    } else {
+      let data = read_local(inout a, deplist_path(files, i), 16777216usize)
+      if data.len == 0usize { return false }
+      let fd = syscall(SYS_OPENAT, AT_FDCWD, path.ptr, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 384)
+      if fd < 0 { return false }
+      let ok = write_all(fd, data.ptr, data.len)
+      close_fd(fd)
+      if !ok { return false }
+    }
+    i += 1usize
+  }
+  true
+}
+
+fn publish(inout a: Arena, inout r: Registry, dir: Str, inout out: ByteBuf) unsafe io -> Int {
+  var fields = deplist_new(inout a)
+  if !manifest(inout a, dir, inout fields) { return fail_cmd("invalid package manifest") }
+  let name = plain(lookup(fields, "name"))
+  let ver = plain(lookup(fields, "version"))
+  if !valid_name(name) || !valid_version(ver) { return fail_cmd("invalid package name or SemVer version") }
+  var files = deplist_new(inout a)
+  var size = 0usize
+  if !inventory(inout a, dir, str_empty(), r.st, inout files, inout size, 0usize, true) {
+    return fail_cmd("unsafe or oversized package tree")
+  }
+  let base = arena_join_path(inout a, r.dir, name)
+  if !private_dir(r.dir, r.st) { return fail_cmd("publishing requires an owner-controlled registry") }
+  let target = arena_join_path(inout a, base, ver)
+  let mask = arena_alloc(inout a, 16usize)
+  if !defer_cancel(mask) { return fail_cmd("cannot protect release publication") }
+  let stage = stage_output(inout a, base)
+  if stage.dir_fd < 0 {
+    let _ = restore_mask(mask)
+    return fail_cmd("cannot create private staging directory")
+  }
+  let folder = str_lit("release")
+  let dst = arena_join_path(inout a, stage.dir, folder)
+  var digest = str_empty()
+  if copy_files(inout a, files, dst) {
+    digest = verify(inout a, inout r, dst, name, ver)
+  }
+  if pending_cancel(mask) { digest = str_empty() }
+  if digest.len > 0usize {
+    let made = syscall(SYS_MKDIRAT, AT_FDCWD, base.ptr, 448)
+    if (made != 0 && made != -17) || !private_dir(base, r.st) { digest = str_empty() }
+  }
+  /* Linux renameat2(RENAME_NOREPLACE) on AArch64 and x86-64. */
+  let ok = digest.len > 0usize && syscall(SYS_RENAMEAT2, stage.dir_fd, folder.ptr, AT_FDCWD, target.ptr, RENAME_NOREPLACE) == 0
+  if !ok {
+    var i = files.len
+    while i > 0usize {
+      i -= 1usize
+      let path = arena_join_path(inout a, dst, deplist_name(files, i))
+      let flags = if deplist_sha(files, i).len > 0usize { 512 } else { 0 }
+      let _ = unlink_at(path.ptr, flags)
+    }
+    let _ = unlink_at(dst.ptr, 512)
+  }
+  discard_output(stage)
+  if !restore_mask(mask) { return fail_cmd("failed to restore signal mask") }
+  if !ok { return fail_cmd("release verification or atomic publication failed") }
+  result(inout a, inout out, r, name, ver, digest)
+  0
+}
+
+/* Keep the raw JSON for unrelated fields, including lints, features and
+optional dependency flags. Only replace the selected package pin. */
+fn existing_fields(inout a: Arena, inout b: ByteBuf, ref fields: DepList, skip: Str, root: Bool) unsafe -> Unit {
+  var i = 0usize
+  while i < fields.len {
+    let key = deplist_name(fields, i)
+    let replace = if root {
+      str_eq_lit(key, "deps") || str_eq_lit(key, "dependencies")
+    } else {
+      str_eq(key, skip)
+    }
+    if !replace {
+      bbuf_lit(inout a, inout b, "\n  ")
+      json_push_esc(inout a, inout b, key)
+      bbuf_lit(inout a, inout b, ": ")
+      bbuf_str(inout a, inout b, deplist_path(fields, i))
+      bbuf_lit(inout a, inout b, ",")
+    }
+    i += 1usize
+  }
+}
+
+fn writable_target(path: Str, st: RawPtr) unsafe io -> Bool {
+  let rc = stat_path(path.ptr, st, 256)
+  rc == -2 || (rc == 0 && (load_u32(st, STAT_MODE_OFFSET) & S_IFMT) == S_IFREG)
+}
+
+fn add(inout a: Arena, inout r: Registry, dir: Str, name: Str, ver: Str, req: Str) unsafe io -> Bool {
+  let cwd = ws_get_cwd(inout a)
+  let full = if at(dir, 0usize) == 47u8 { dir } else { arena_join_path(inout a, cwd, dir) }
+  if !small_path(full) || at(full, 0usize) != 47u8 { return false }
+  let project = normalize_path_str(inout a, full)
+  let prefix = arena_join_path(inout a, r.dir, str_empty())
+  if str_eq(project, r.dir) || (project.len >= prefix.len && str_eq(part(project, 0usize, prefix.len), prefix)) {
+    return false
+  }
+  let target = arena_join_path(inout a, dir, str_lit("sweat.json"))
+  let lock = arena_join_path(inout a, dir, str_lit("sweat.lock"))
+  /* Serialize all registry additions to one consumer before reading either
+  file. Lock the directory inode because the files themselves are replaced. */
+  let fd = syscall(SYS_OPENAT, AT_FDCWD, dir.ptr, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, 0)
+  if fd < 0 { return false }
+  var acquired = syscall(SYS_FLOCK, fd, LOCK_EX)
+  while acquired == -EINTR { acquired = syscall(SYS_FLOCK, fd, LOCK_EX) }
+  let ok = acquired == 0 && add_locked(inout a, inout r, dir, name, ver, req, target, lock)
+  close_fd(fd)
+  ok
+}
+
+fn add_locked(inout a: Arena, inout r: Registry, dir: Str, name: Str, ver: Str, req: Str, target: Str, lock: Str) unsafe io -> Bool {
+  let raw = read_local(inout a, target, 1048576usize)
+  var fields = deplist_new(inout a)
+  if !object(inout a, raw, inout fields) || !writable_target(lock, r.st) { return false }
+  let own = plain(lookup(fields, "name"))
+  let src = src_dir(fields)
+  if !valid_name(own) || str_eq(own, name) || src.len == 0usize || ws_rel_path_has_symlink(inout a, dir, src, r.st) {
+    return false
+  }
+  var deps = lookup(fields, "dependencies")
+  let alt = lookup(fields, "deps")
+  if deps.len > 0usize && alt.len > 0usize { return false }
+  if deps.len == 0usize { deps = alt }
+  var pins = deplist_new(inout a)
+  if deps.len > 0usize && !object(inout a, deps, inout pins) { return false }
+  var b = bbuf_new(inout a, raw.len + 256usize)
+  bbuf_lit(inout a, inout b, "{")
+  existing_fields(inout a, inout b, fields, str_empty(), true)
+  bbuf_lit(inout a, inout b, "\n  \"dependencies\": {")
+  existing_fields(inout a, inout b, pins, name, false)
+  bbuf_lit(inout a, inout b, "\n    ")
+  json_push_esc(inout a, inout b, name)
+  bbuf_lit(inout a, inout b, ": {")
+  let current = deplist_find(pins, name)
+  if current < pins.len && at(deplist_path(pins, current), 0usize) == 123u8 {
+    var options = deplist_new(inout a)
+    if !object(inout a, deplist_path(pins, current), inout options) { return false }
+    var opt = 0usize
+    while opt < options.len {
+      let k = deplist_name(options, opt)
+      if str_eq_lit(k, "optional") || str_eq_lit(k, "features") {
+        json_push_esc(inout a, inout b, k)
+        bbuf_lit(inout a, inout b, ": ")
+        bbuf_str(inout a, inout b, deplist_path(options, opt))
+        bbuf_lit(inout a, inout b, ", ")
+      }
+      opt += 1usize
+    }
+  }
+  bbuf_lit(inout a, inout b, "\"path\": ")
+  let base = arena_join_path(inout a, r.dir, name)
+  let selected = arena_join_path(inout a, base, ver)
+  var stored_path = selected
+  if r.remote_url.len > 0usize {
+    /* Vendor verified remote release locally so builds remain offline & deterministic */
+    let vend_root = arena_join_path(inout a, dir, str_lit(".sweat/vendor"))
+    let vend_dst = arena_join_path(inout a, vend_root, name)
+    var vfiles = deplist_new(inout a)
+    var vsize: USize = 0usize
+    if !inventory(inout a, selected, str_empty(), r.st, inout vfiles, inout vsize, 0usize, false) { return false }
+    ps_rm_rf(inout a, vend_dst, r.st)
+    mkdir_p_reg(inout a, vend_dst)
+    if !copy_files(inout a, vfiles, vend_dst) { return false }
+    var rpb = bbuf_new(inout a, name.len + 20usize)
+    bbuf_lit(inout a, inout rpb, ".sweat/vendor/")
+    bbuf_str(inout a, inout rpb, name)
+    stored_path = bbuf_as_cstr(inout a, inout rpb)
+  } else if r.relocatable {
+    var abs_dir = dir
+    if at(abs_dir, 0usize) != 47u8 {
+      let cwd = ws_get_cwd(inout a)
+      abs_dir = arena_join_path(inout a, cwd, dir)
+    }
+    stored_path = compute_rel_path(inout a, abs_dir, selected)
+  }
+  json_push_esc(inout a, inout b, stored_path)
+  bbuf_lit(inout a, inout b, ", \"version\": ")
+  json_push_esc(inout a, inout b, req)
+  if r.remote_url.len > 0usize {
+    bbuf_lit(inout a, inout b, ", \"registry\": ")
+    json_push_esc(inout a, inout b, r.remote_url)
+  }
+  bbuf_lit(inout a, inout b, "}\n  }\n}\n")
+  let updated = Str(ptr: b.ptr, len: b.len)
+  if b.len > 1048576usize || !object(inout a, updated, inout fields) { return false }
+  let new_deps = parse_json_deps(inout a, updated)
+  var fresh = deplist_new(inout a)
+  var locked = deplist_new(inout a)
+  if stat_path(lock.ptr, r.st, 256) == 0 {
+    let old_lock = read_local(inout a, lock, 8388608usize)
+    if !object(inout a, old_lock, inout fields) { return false }
+    locked = parse_json_deps(inout a, old_lock)
+  }
+  var i = 0usize
+  while i < new_deps.len {
+    let dn = deplist_name(new_deps, i)
+    let dp = deplist_path(new_deps, i)
+    if !valid_name(dn) || !small_path(dp) { return false }
+    let resolved = resolve_dep_dir(inout a, dir, dp)
+    if !str_eq(dn, name) {
+      let other_base = arena_join_path(inout a, r.dir, dn)
+      let other_version = path_basename(resolved)
+      let exact = arena_join_path(inout a, other_base, other_version)
+      if valid_version(other_version) && str_eq(exact, resolved) {
+        if !regular_dir(other_base, r.st) || verify(inout a, inout r, resolved, dn, other_version).len == 0usize {
+          return false
+        }
+      } else if deplist_find(r.verified, dn) < r.verified.len {
+        return false
+      }
+    }
+    let (ok, hash, _) = compute_dep_sha512(inout a, resolved, dn, r.st)
+    if !ok { return false }
+    let idx = deplist_find(locked, dn)
+    if !str_eq(dn, name) && idx < locked.len && !str_eq(deplist_sha(locked, idx), hash) {
+      write_lit(2, "sweat registry: another locked dependency changed\n")
+      return false
+    }
+    deplist_push(inout a, inout fresh, dn, dp, hash)
+    i += 1usize
+  }
+  var de = diag_new(inout a, true)
+  var own_src = srclist_new(inout a)
+  let root = arena_join_path(inout a, dir, src)
+  discover_sources(inout a, inout de, own, root, str_empty(), r.st, inout own_src)
+  if own_src.len == 0usize || de.error_count > 0u32 { return false }
+  srclist_sort(own_src)
+  let mask = arena_alloc(inout a, 16usize)
+  if !defer_cancel(mask) { return false }
+  let ok = commit_add(inout a, r, dir, own, own_src, fresh, target, lock, raw, b, mask)
+  restore_mask(mask) && ok
+}
+
+/* A 0600 manifest must not become world-readable on replacement. Apply
+the original read/write permissions to the new inode before publishing. */
+fn match_access(stage_fd: Int, path: Str, st: RawPtr) unsafe io -> Bool {
+  let stat = stat_path(path.ptr, st, 256)
+  if stat == -2 { return true }
+  if stat != 0 || (load_u32(st, STAT_MODE_OFFSET) & S_IFMT) != S_IFREG { return false }
+  let mode = load_u32(st, STAT_MODE_OFFSET) & 438u32
+  let file = str_lit("artifact")
+  let fd = syscall(SYS_OPENAT, stage_fd, file.ptr, O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0)
+  if fd < 0 { return false }
+  let ok = syscall(SYS_FCHMOD, fd, mode) == 0
+  close_fd(fd)
+  ok
+}
+
+fn commit_add(inout a: Arena, ref r: Registry, dir: Str, own: Str, ref own_src: SourceList,
+  ref fresh: DepList, target: Str, lock: Str, raw: Str, ref b: ByteBuf, mask: RawPtr
+) unsafe io -> Bool {
+  let staged_lock = stage_output(inout a, lock)
+  if staged_lock.dir_fd < 0 { return false }
+  let staged_manifest = stage_output(inout a, target)
+  if staged_manifest.dir_fd < 0 {
+    discard_output(staged_lock)
+    return false
+  }
+  let saved = write_file_bytes(staged_manifest.file.ptr, b.ptr, b.len, false) && write_sweat_lock_with_manifest(inout a, dir, own, own_src, fresh, staged_lock.file, false, r.st, Str(ptr: b.ptr, len: b.len)) == 0
+  if !saved || !match_access(staged_manifest.dir_fd, target, r.st) || !match_access(staged_lock.dir_fd, lock, r.st) || pending_cancel(mask) {
+    discard_output(staged_lock)
+    discard_output(staged_manifest)
+    return false
+  }
+  if !publish_output(staged_manifest, target, r.st) {
+    discard_output(staged_lock)
+    return false
+  }
+  if !publish_output(staged_lock, lock, r.st) {
+    let rollback = stage_output(inout a, target)
+    if rollback.dir_fd >= 0 && write_file_bytes(rollback.file.ptr, raw.ptr, raw.len, false) && match_access(rollback.dir_fd, target, r.st) {
+      let _ = publish_output(rollback, target, r.st)
+    } else {
+      discard_output(rollback)
+    }
+    return false
+  }
+  true
+}
+
+pub fn run_registry_cmd(inout a: Arena) unsafe io -> Int {
+  let cmd = str_from_cstr(argv(1usize))
+  let is_search = str_eq_lit(cmd, "search")
+  let is_publish = str_eq_lit(cmd, "publish")
+  let is_add = str_eq_lit(cmd, "add")
+  var pos = str_empty()
+  var req = str_empty()
+  var key = str_empty()
+  var root = str_empty()
+  var project = str_empty()
+  var json = false
+  var relocatable = false
+  var ca_path = str_empty()
+  var insecure = false
+  var allow_http = false
+  var i = 2usize
+  while i < argc() {
+    let arg = str_from_cstr(argv(i))
+    i += 1usize
+    if arg.len == 0usize { return usage() }
+    if !str_starts_with(arg, "-") && pos.len == 0usize {
+      pos = arg
+    } else if str_eq_lit(arg, "--json") && !json {
+      json = true
+    } else if str_eq_lit(arg, "--relocatable") && !relocatable {
+      relocatable = true
+    } else if str_eq_lit(arg, "--insecure") && !insecure {
+      insecure = true
+    } else if str_eq_lit(arg, "--allow-http") && !allow_http {
+      allow_http = true
+    } else if str_starts_with(arg, "--ca=") && ca_path.len == 0usize {
+      let val = part(arg, 5usize, arg.len)
+      if val.len == 0usize { return usage() }
+      ca_path = val
+    } else if str_starts_with(arg, "--registry=") && root.len == 0usize {
+      let val = part(arg, 11usize, arg.len)
+      if val.len == 0usize { return usage() }
+      root = val
+    } else if str_starts_with(arg, "--pubkey=") && key.len == 0usize && !is_search {
+      let val = part(arg, 9usize, arg.len)
+      if val.len == 0usize { return usage() }
+      key = val
+    } else if str_starts_with(arg, "--version=") && req.len == 0usize && !is_search && !is_publish {
+      let val = part(arg, 10usize, arg.len)
+      if val.len == 0usize { return usage() }
+      req = val
+    } else if is_add && str_starts_with(arg, "--manifest-dir=") && project.len == 0usize {
+      let val = part(arg, 15usize, arg.len)
+      if val.len == 0usize { return usage() }
+      project = val
+    } else {
+      if i == argc() { return usage() }
+      let val = str_from_cstr(argv(i))
+      i += 1usize
+      if val.len == 0usize || str_starts_with(val, "-") { return usage() }
+      if str_eq_lit(arg, "--registry") && root.len == 0usize { root = val }
+      else if str_eq_lit(arg, "--pubkey") && key.len == 0usize && !is_search { key = val }
+      else if str_eq_lit(arg, "--version") && req.len == 0usize && !is_search && !is_publish { req = val }
+      else if str_eq_lit(arg, "--ca") && ca_path.len == 0usize { ca_path = val }
+      else if is_add && (str_eq_lit(arg, "-C") || str_eq_lit(arg, "--manifest-dir")) && project.len == 0usize { project = val }
+      else { return usage() }
+    }
+  }
+  if root.len == 0usize {
+    if let env_reg = var_opt("SWEAT_REGISTRY") {
+      if env_reg.len() > 0usize {
+        root = arena_strdup(inout a, Str(ptr: str_ptr(env_reg), len: str_len(env_reg)))
+      }
+    }
+  }
+  if root.len == 0usize || (!is_search && key.len == 0usize) { return usage() }
+  if !is_publish && !is_search && (!valid_name(pos) || !matches(str_empty(), req)) { return usage() }
+  let st = arena_alloc(inout a, 256usize)
+  var remote_url = str_empty()
+  var is_remote = str_starts_with(root, "https://") || str_starts_with(root, "http://")
+  if is_remote {
+    if str_starts_with(root, "http://") && !allow_http {
+      return fail_cmd("refusing plain http:// registry (pass --allow-http to override)")
+    }
+    if is_publish {
+      return fail_cmd("publish requires a local registry directory")
+    }
+    remote_url = root
+    var tls_mode = str_lit("default")
+    var ca_arg = str_lit("-")
+    if insecure {
+      tls_mode = str_lit("insecure")
+    } else if ca_path.len > 0usize {
+      tls_mode = str_lit("ca")
+      ca_arg = ca_path
+    }
+    root = mirror_remote_registry(inout a, remote_url, is_search, tls_mode, ca_arg, st)
+    if root.len == 0usize {
+      return fail_cmd("failed to fetch remote registry index")
+    }
+  } else {
+    if at(root, 0usize) != 47u8 {
+      let cwd = ws_get_cwd(inout a)
+      root = arena_join_path(inout a, cwd, root)
+    }
+    if !small_path(root) || at(root, 0usize) != 47u8 || contains(root, str_lit("\\")) || contains(root, str_lit("\"")) { return usage() }
+    root = normalize_path_str(inout a, root)
+    if ws_rel_path_has_symlink(inout a, str_lit("/"), root, st) || !regular_dir(root, st) {
+      return fail_cmd("use an existing local registry directory without symlinks")
+    }
+  }
+  var r = Registry(dir: root, remote_url: remote_url, key: key, st: st, json: json, relocatable: relocatable, conflict: false, active: deplist_new(inout a), verified: deplist_new(inout a))
+  if is_search {
+    let scode = search(inout a, r, pos)
+    if is_remote { ps_rm_rf(inout a, root, st) }
+    return scode
+  }
+  let key_fd = pin_key(inout a, inout r)
+  if key_fd < 0 {
+    if is_remote { ps_rm_rf(inout a, root, st) }
+    return fail_cmd("cannot read or pin registry public key")
+  }
+  let code = authenticated(inout a, inout r, is_publish, is_add, pos, project, req)
+  close_fd(key_fd)
+  if is_remote { ps_rm_rf(inout a, root, st) }
+  code
+}
+
+fn authenticated(inout a: Arena, inout r: Registry, is_publish: Bool, is_add: Bool, arg: Str, dest: Str, req: Str) unsafe io -> Int {
+  let root = r.dir
+  let json = r.json
+  var pos = arg
+  var project = dest
+  var out = bbuf_new(inout a, 512usize)
+  if is_publish {
+    if pos.len == 0usize { pos = str_lit(".") }
+    let code = publish(inout a, inout r, pos, inout out)
+    if code != 0 { return code }
+  } else {
+    var cands = deplist_new(inout a)
+    if !select_versions_desc(inout a, r, pos, req, inout cands) || cands.len == 0usize {
+      return fail_cmd("no matching release or invalid package entry")
+    }
+    let base = arena_join_path(inout a, root, pos)
+    var ver = str_empty()
+    var digest = str_empty()
+    var ci: USize = 0usize
+    while ci < cands.len {
+      let cand_ver = deplist_name(cands, ci)
+      let dir = arena_join_path(inout a, base, cand_ver)
+      r.active.len = 0usize
+      r.verified.len = 0usize
+      r.conflict = false
+      let d = verify(inout a, inout r, dir, pos, cand_ver)
+      if d.len > 0usize {
+        ver = cand_ver
+        digest = d
+        break
+      }
+      /* Never fall back after a cryptographic/trust failure; backtrack only on SemVer diamond conflict */
+      if !r.conflict {
+        break
+      }
+      ci += 1usize
+    }
+    if digest.len == 0usize { return fail_cmd("signature, dependency or package identity verification failed") }
+    if is_add {
+      if project.len == 0usize { project = str_lit(".") }
+      if !add(inout a, inout r, project, pos, ver, req) { return fail_cmd("cannot update manifest and lockfile") }
+    }
+    result(inout a, inout out, r, pos, ver, digest)
+  }
+  if json { bbuf_lit(inout a, inout out, "\n") }
+  if write_all(1, out.ptr, out.len) { 0 } else { 2 }
+}
+
+pub fn run_outdated_cmd(inout a: Arena) unsafe io -> Int {
+  var dir = str_lit(".")
+  var reg = str_empty()
+  var json = false
+  var i: USize = 2usize
+  while i < argc() {
+    let arg = str_from_cstr(argv(i))
+    i += 1usize
+    if str_eq_lit(arg, "--help") || str_eq_lit(arg, "-h") {
+      write_lit(1, "Usage: sweat outdated [dir] --registry DIR [--json]\n")
+      return 0
+    } else if str_eq_lit(arg, "--json") {
+      json = true
+    } else if str_eq_lit(arg, "--registry") && i < argc() {
+      reg = str_from_cstr(argv(i))
+      i += 1usize
+    } else if str_starts_with(arg, "--registry=") {
+      reg = part(arg, 11usize, arg.len)
+    } else if !str_starts_with(arg, "-") {
+      dir = arg
+    } else {
+      write_lit(2, "sweat outdated: unknown argument `")
+      write_str(2, arg)
+      write_lit(2, "`\n")
+      return 2
+    }
+  }
+  if reg.len == 0usize {
+    if let env_reg = var_opt("SWEAT_REGISTRY") {
+      if env_reg.len() > 0usize {
+        reg = arena_strdup(inout a, Str(ptr: str_ptr(env_reg), len: str_len(env_reg)))
+      }
+    }
+  }
+  if reg.len == 0usize {
+    write_lit(2, "sweat outdated: `--registry DIR` (or SWEAT_REGISTRY) is required\n")
+    return 2
+  }
+  if at(reg, 0usize) != 47u8 {
+    reg = arena_join_path(inout a, ws_get_cwd(inout a), reg)
+  }
+  let st = arena_alloc(inout a, 256usize)
+  reg = normalize_path_str(inout a, reg)
+  if !regular_dir(reg, st) {
+    write_lit(2, "sweat outdated: registry directory not found\n")
+    return 2
+  }
+  var r = Registry(dir: reg, remote_url: str_empty(), key: str_empty(), st: st, json: json, relocatable: false, conflict: false, active: deplist_new(inout a), verified: deplist_new(inout a))
+  var fields = deplist_new(inout a)
+  if !manifest(inout a, dir, inout fields) {
+    write_lit(2, "sweat outdated: cannot read `sweat.json`\n")
+    return 2
+  }
+  var deps_raw = lookup(fields, "dependencies")
+  if deps_raw.len == 0usize { deps_raw = lookup(fields, "deps") }
+  var pins = deplist_new(inout a)
+  if deps_raw.len > 0usize {
+    let _ = object(inout a, deps_raw, inout pins)
+  }
+  var out = bbuf_new(inout a, 1024usize)
+  if json { bbuf_lit(inout a, inout out, "[") }
+  var emitted = false
+  var any_outdated = false
+  var pi: USize = 0usize
+  while pi < pins.len {
+    let dn = deplist_name(pins, pi)
+    let dv = deplist_path(pins, pi)
+    var opts = deplist_new(inout a)
+    var cur_ver = str_empty()
+    var req = str_lit("*")
+    if dv.len > 0usize && at(dv, 0usize) == 123u8 && object(inout a, dv, inout opts) {
+      let dp = plain(lookup(opts, "path"))
+      let rv = plain(lookup(opts, "version"))
+      if rv.len > 0usize { req = rv }
+      if dp.len > 0usize {
+        let resolved = resolve_dep_dir(inout a, dir, dp)
+        var df = deplist_new(inout a)
+        if manifest(inout a, resolved, inout df) {
+          cur_ver = plain(lookup(df, "version"))
+        }
+      }
+    }
+    let (ok_c, compat) = select_version(inout a, r, dn, req)
+    let (ok_l, latest) = select_version(inout a, r, dn, str_empty())
+    if ok_c && ok_l && latest.len > 0usize {
+      let is_out = cur_ver.len > 0usize && valid_version(cur_ver) && version_cmp(latest, cur_ver) > 0
+      if is_out { any_outdated = true }
+      if json {
+        if emitted { bbuf_lit(inout a, inout out, ",") }
+        bbuf_lit(inout a, inout out, "{\"name\":")
+        json_push_esc(inout a, inout out, dn)
+        bbuf_lit(inout a, inout out, ",\"current\":")
+        json_push_esc(inout a, inout out, cur_ver)
+        bbuf_lit(inout a, inout out, ",\"requirement\":")
+        json_push_esc(inout a, inout out, req)
+        bbuf_lit(inout a, inout out, ",\"compatible\":")
+        json_push_esc(inout a, inout out, compat)
+        bbuf_lit(inout a, inout out, ",\"latest\":")
+        json_push_esc(inout a, inout out, latest)
+        bbuf_lit(inout a, inout out, ",\"outdated\":")
+        if is_out { bbuf_lit(inout a, inout out, "true}") } else { bbuf_lit(inout a, inout out, "false}") }
+        emitted = true
+      } else {
+        if !emitted {
+          bbuf_lit(inout a, inout out, "Package               Current      Compatible   Latest       Status\n")
+          emitted = true
+        }
+        let cur_disp = if cur_ver.len > 0usize { cur_ver } else { str_lit("-") }
+        let compat_disp = if compat.len > 0usize { compat } else { str_lit("-") }
+        bbuf_str(inout a, inout out, dn)
+        bbuf_lit(inout a, inout out, "  ")
+        bbuf_str(inout a, inout out, cur_disp)
+        bbuf_lit(inout a, inout out, "  ->  compat:")
+        bbuf_str(inout a, inout out, compat_disp)
+        bbuf_lit(inout a, inout out, "  latest:")
+        bbuf_str(inout a, inout out, latest)
+        if is_out { bbuf_lit(inout a, inout out, "  [outdated]\n") } else { bbuf_lit(inout a, inout out, "  [up-to-date]\n") }
+      }
+    }
+    pi += 1usize
+  }
+  if json { bbuf_lit(inout a, inout out, "]\n") }
+  else if !emitted { bbuf_lit(inout a, inout out, "All dependencies are up to date (or not in this registry).\n") }
+  let _ = write_all(1, out.ptr, out.len)
+  if any_outdated { 1 } else { 0 }
+}
+
+pub fn run_update_cmd(inout a: Arena) unsafe io -> Int {
+  var dir = str_lit(".")
+  var reg = str_empty()
+  var key = str_empty()
+  var only_pkg = str_empty()
+  var json = false
+  var i: USize = 2usize
+  while i < argc() {
+    let arg = str_from_cstr(argv(i))
+    i += 1usize
+    if str_eq_lit(arg, "--help") || str_eq_lit(arg, "-h") {
+      write_lit(1, "Usage: sweat update [pkg] [-C DIR] --registry DIR --pubkey FILE [--json]\n")
+      return 0
+    } else if str_eq_lit(arg, "--json") {
+      json = true
+    } else if (str_eq_lit(arg, "-C") || str_eq_lit(arg, "--manifest-dir")) && i < argc() {
+      dir = str_from_cstr(argv(i))
+      i += 1usize
+    } else if str_eq_lit(arg, "--registry") && i < argc() {
+      reg = str_from_cstr(argv(i))
+      i += 1usize
+    } else if str_starts_with(arg, "--registry=") {
+      reg = part(arg, 11usize, arg.len)
+    } else if str_eq_lit(arg, "--pubkey") && i < argc() {
+      key = str_from_cstr(argv(i))
+      i += 1usize
+    } else if str_starts_with(arg, "--pubkey=") {
+      key = part(arg, 9usize, arg.len)
+    } else if !str_starts_with(arg, "-") && only_pkg.len == 0usize {
+      only_pkg = arg
+    } else {
+      write_lit(2, "sweat update: unknown argument `")
+      write_str(2, arg)
+      write_lit(2, "`\n")
+      return 2
+    }
+  }
+  if reg.len == 0usize {
+    if let env_reg = var_opt("SWEAT_REGISTRY") {
+      if env_reg.len() > 0usize {
+        reg = arena_strdup(inout a, Str(ptr: str_ptr(env_reg), len: str_len(env_reg)))
+      }
+    }
+  }
+  if reg.len == 0usize || key.len == 0usize {
+    write_lit(2, "sweat update: `--registry DIR` and `--pubkey FILE` are required\n")
+    return 2
+  }
+  if at(reg, 0usize) != 47u8 { reg = arena_join_path(inout a, ws_get_cwd(inout a), reg) }
+  let st = arena_alloc(inout a, 256usize)
+  reg = normalize_path_str(inout a, reg)
+  if ws_rel_path_has_symlink(inout a, str_lit("/"), reg, st) || !regular_dir(reg, st) {
+    return fail_cmd("use an existing local registry directory without symlinks")
+  }
+  var r = Registry(dir: reg, remote_url: str_empty(), key: key, st: st, json: json, relocatable: false, conflict: false, active: deplist_new(inout a), verified: deplist_new(inout a))
+  let key_fd = pin_key(inout a, inout r)
+  if key_fd < 0 { return fail_cmd("cannot read or pin registry public key") }
+  var fields = deplist_new(inout a)
+  if !manifest(inout a, dir, inout fields) {
+    close_fd(key_fd)
+    return fail_cmd("cannot read sweat.json")
+  }
+  var deps_raw = lookup(fields, "dependencies")
+  if deps_raw.len == 0usize { deps_raw = lookup(fields, "deps") }
+  var pins = deplist_new(inout a)
+  if deps_raw.len > 0usize { let _ = object(inout a, deps_raw, inout pins) }
+  var updated: USize = 0usize
+  var pi: USize = 0usize
+  while pi < pins.len {
+    let dn = deplist_name(pins, pi)
+    let dv = deplist_path(pins, pi)
+    if only_pkg.len > 0usize && !str_eq(dn, only_pkg) {
+      pi += 1usize
+      continue
+    }
+    var opts = deplist_new(inout a)
+    if dv.len > 0usize && at(dv, 0usize) == 123u8 && object(inout a, dv, inout opts) {
+      let req = plain(lookup(opts, "version"))
+      if req.len > 0usize && matches(str_empty(), req) {
+        let rc = authenticated(inout a, inout r, false, true, dn, dir, req)
+        if rc != 0 {
+          close_fd(key_fd)
+          return rc
+        }
+        updated += 1usize
+      }
+    }
+    pi += 1usize
+  }
+  close_fd(key_fd)
+  if !json && updated == 0usize {
+    write_lit(1, "No versioned registry dependencies to update.\n")
+  }
+  0
+}

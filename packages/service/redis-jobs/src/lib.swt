@@ -1,0 +1,320 @@
+module redis_jobs
+
+use redis (Client, Command, Reply)
+use std.ws (sha1_bytes)
+use std.pqc (bytes_to_hex, random_bytes)
+
+// A single atomic script handles all transitions. Keep the scheduled time
+// and visibility timeout in the same sorted set, so a crashed worker leaves
+// its item directly eligible for redelivery. Process at most one row per call.
+fn script() -> String {
+  r##"local config, data, ready, attempts, owner, dead = unpack(KEYS)
+local op, id, token, payload, capacity, maximum, lease = unpack(ARGV)
+local settings = capacity .. ':' .. maximum .. ':' .. lease
+local stored = redis.call('GET', config)
+if stored and settings ~= stored then return -4 end
+local clock = redis.call('TIME')
+local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+if op == 'push' then
+  if redis.call('HEXISTS', data, id) == 1 then return -1 end
+  if redis.call('HLEN', data) >= tonumber(capacity) then return -2 end
+  if not stored then redis.call('SET', config, settings) end
+  redis.call('HSET', data, id, payload)
+  redis.call('ZADD', ready, now, id)
+  return 1
+end
+if op == 'counts' then
+  return {redis.call('ZCARD', ready), redis.call('ZCARD', dead)}
+end
+if op == 'peek' then
+  local head = redis.call('ZRANGE', dead, 0, 0)
+  if #head == 0 then return 0 end
+  id = head[1]
+  return {id, redis.call('HGET', data, id), tonumber(redis.call('HGET', attempts, id)), redis.call('HGET', owner, id)}
+end
+local function clear()
+  redis.call('HDEL', data, id)
+  redis.call('HDEL', attempts, id)
+  redis.call('HDEL', owner, id)
+  redis.call('ZREM', ready, id)
+  redis.call('ZREM', dead, id)
+end
+local function bury()
+  redis.call('ZADD', dead, now, id)
+  redis.call('ZREM', ready, id)
+  return 2
+end
+if op == 'claim' then
+  local head = redis.call('ZRANGEBYSCORE', ready, '-inf', now, 'LIMIT', 0, 1)
+  if #head == 0 then return 0 end
+  id = head[1]
+  local count = tonumber(redis.call('HGET', attempts, id) or '0')
+  if count >= tonumber(maximum) then return bury() end
+  redis.call('HSET', owner, id, token)
+  redis.call('HSET', attempts, id, count + 1)
+  redis.call('ZADD', ready, now + lease, id)
+  return {id, redis.call('HGET', data, id), count + 1}
+end
+if redis.call('HGET', owner, id) ~= token then return -3 end
+if op == 'redrive' or op == 'discard' then
+  if not redis.call('ZSCORE', dead, id) then return -3 end
+  if op == 'discard' then clear() else
+    redis.call('ZADD', ready, now, id)
+    redis.call('ZREM', dead, id)
+    redis.call('HDEL', attempts, id)
+    redis.call('HDEL', owner, id)
+  end
+  return 1
+end
+local expires = redis.call('ZSCORE', ready, id)
+if not expires or tonumber(expires) <= now then return -3 end
+if op == 'done' then clear() return 1 end
+if op == 'renew' then redis.call('ZADD', ready, now + lease, id) return 1 end
+if op == 'dead' then return bury() end
+if op == 'retry' then
+  if tonumber(redis.call('HGET', attempts, id)) >= tonumber(maximum) then return bury() end
+  redis.call('ZADD', ready, now + payload, id)
+  redis.call('HDEL', owner, id)
+  return 1
+end
+return -5"##
+}
+
+@derive(Eq)
+pub enum QueueError {
+  invalid
+  duplicate
+  full
+  stale
+  configuration
+  entropy
+  transport
+  server
+  protocol
+}
+
+pub struct Job {
+  pub id: String
+  pub payload: String
+  pub attempt: Int
+  token: String
+}
+
+/// A snapshot of a specific dead-letter generation, separate from any
+/// worker's lease. A stale worker cannot use its Job to remove a letter.
+pub struct DeadLetter {
+  pub id: String
+  pub payload: String
+  pub attempt: Int
+  token: String
+}
+
+pub struct Counts {
+  pub active: Int
+  pub dead: Int
+}
+
+pub enum Decision {
+  done
+  retry(U64)
+  dead
+}
+
+@derive(Eq)
+pub enum Step {
+  idle
+  completed
+  retried
+  dead
+}
+
+pub enum Claim {
+  idle
+  exhausted
+  job(Job)
+}
+
+pub struct Queue {
+  prefix: String
+  digest: String
+  capacity: Int
+  max_attempts: Int
+  lease_ms: Int
+}
+
+fn key_ok(ref name: String) -> Bool {
+  if name.len() == 0usize || name.len() > 128usize { return false }
+  for i in 0usize..name.len() {
+    let c = name.byte_at(i)
+    if c >= 48u8 && c <= 57u8 { continue }
+    if c >= 65u8 && c <= 90u8 { continue }
+    if c >= 97u8 && c <= 122u8 { continue }
+    if c != 45u8 && c != 95u8 && c != 46u8 { return false }
+  }
+  true
+}
+
+fn number(ref reply: Reply) fails QueueError -> Int {
+  match reply {
+    .integer(n) { if n < 0 { fail QueueError.protocol } n }
+    _ { fail QueueError.protocol }
+  }
+}
+
+fn bulk(ref reply: Reply) fails QueueError -> String {
+  match reply {
+    .bulk(s) { s }
+    _ { fail QueueError.protocol }
+  }
+}
+
+fn decode(ref row: List[Reply], token: String) fails QueueError -> Job {
+  let id = bulk(row[0usize])?
+  let payload = bulk(row[1usize])?
+  let attempt = number(row[2usize])?
+  if !key_ok(id) || payload.len() > 1048576usize || attempt < 1 || token.len() != 32usize { fail QueueError.protocol }
+  Job(id: id, payload: payload, attempt: attempt, token: token)
+}
+
+impl Queue {
+  pub fn new(name: String, capacity: Int, max_attempts: Int, lease_ms: Int) -> Option[Queue] {
+    if !key_ok(name) || capacity < 1 || capacity > 1000000 { return Option.none }
+    if max_attempts < 1 || max_attempts > 1000 || lease_ms < 1 || lease_ms > 86400000 { return Option.none }
+    let digest = bytes_to_hex(sha1_bytes(script().as_bytes()))
+    Option.some(Queue(prefix: "sweat:jobs:" + name + ":", digest: digest, capacity: capacity, max_attempts: max_attempts, lease_ms: lease_ms))
+  }
+
+  fn request(ref self, inout db: Client, op: String, id: String, token: String, payload: String) io fails QueueError -> Reply {
+    for round in 0..2 {
+      var c = if round == 0 { Command.new("EVALSHA").arg(self.digest) } else { Command.new("EVAL").arg(script()) }
+      c.push("6")
+      c.push(self.prefix + "config")
+      c.push(self.prefix + "data")
+      c.push(self.prefix + "ready")
+      c.push(self.prefix + "attempts")
+      c.push(self.prefix + "owner")
+      c.push(self.prefix + "dead")
+      c.push(op)
+      c.push(id)
+      c.push(token)
+      c.push(payload)
+      c.push("{self.capacity}")
+      c.push("{self.max_attempts}")
+      c.push("{self.lease_ms}")
+      let reply = db.execute(c) else { fail QueueError.transport }
+      match reply {
+        .error(msg) {
+          if round == 0 && msg.starts_with("NOSCRIPT ") { continue }
+          fail QueueError.server
+        }
+        .integer(n) {
+          if n == -1 { fail QueueError.duplicate }
+          if n == -2 { fail QueueError.full }
+          if n == -3 { fail QueueError.stale }
+          if n == -4 { fail QueueError.configuration }
+          if n < 0 { fail QueueError.protocol }
+        }
+        _ {}
+      }
+      return reply
+    }
+    fail QueueError.server
+  }
+
+  pub fn push(ref self, inout db: Client, id: String, payload: String) io fails QueueError -> Unit {
+    if !key_ok(id) || payload.len() > 1048576usize { fail QueueError.invalid }
+    let reply = self.request(inout db, "push", id, "", payload)?
+    if number(reply)? != 1 { fail QueueError.protocol }
+  }
+
+  pub fn counts(ref self, inout db: Client) io fails QueueError -> Counts {
+    match self.request(inout db, "counts", "", "", "")? {
+      .array(row) {
+        if row.len() != 2usize { fail QueueError.protocol }
+        Counts(active: number(row[0usize])?, dead: number(row[1usize])?)
+      }
+      _ { fail QueueError.protocol }
+    }
+  }
+
+  pub fn claim(ref self, inout db: Client) io fails QueueError -> Claim {
+    let entropy = random_bytes(16usize) else { fail QueueError.entropy }
+    let token = bytes_to_hex(entropy)
+    match self.request(inout db, "claim", "", token, "")? {
+      .integer(n) {
+        if n == 0 { return Claim.idle }
+        if n == 2 { return Claim.exhausted }
+        fail QueueError.protocol
+      }
+      .array(row) {
+        if row.len() != 3usize { fail QueueError.protocol }
+        Claim.job(decode(row, token)?)
+      }
+      _ { fail QueueError.protocol }
+    }
+  }
+
+  pub fn renew(ref self, inout db: Client, ref job: Job) io fails QueueError -> Unit {
+    let reply = self.request(inout db, "renew", job.id, job.token, "")?
+    if number(reply)? != 1 { fail QueueError.protocol }
+  }
+
+  pub fn finish(ref self, inout db: Client, ref job: Job, decision: Decision) io fails QueueError -> Step {
+    var op = "done"
+    var delay = ""
+    match decision {
+      .retry(ms) {
+        if ms > 86400000u64 { fail QueueError.invalid }
+        op = "retry"
+        delay = "{ms}"
+      }
+      .dead { op = "dead" }
+      .done {}
+    }
+    let reply = self.request(inout db, op, job.id, job.token, delay)?
+    let n = number(reply)?
+    if n == 2 { return Step.dead }
+    if n != 1 { fail QueueError.protocol }
+    if op == "retry" { return Step.retried }
+    Step.completed
+  }
+
+  /// One nonblocking poll. A dead step may also mean a worker died on
+  /// the last allowed attempt, recovered here without rerunning the job.
+  pub fn work_one(ref self, inout db: Client, handler: fn(Job) drops(io) io -> Decision) io fails QueueError -> Step {
+    match self.claim(inout db)? {
+      .idle { Step.idle }
+      .exhausted { Step.dead }
+      .job(job) {
+        let decision = handler(job)
+        self.finish(inout db, job, decision)?
+      }
+    }
+  }
+
+  pub fn peek_dead(ref self, inout db: Client) io fails QueueError -> Option[DeadLetter] {
+    match self.request(inout db, "peek", "", "", "")? {
+      .integer(n) {
+        if n != 0 { fail QueueError.protocol }
+        Option.none
+      }
+      .array(row) {
+        if row.len() != 4usize { fail QueueError.protocol }
+        let token = bulk(row[3usize])?
+        let job = decode(row, token)?
+        Option.some(DeadLetter(id: job.id, payload: job.payload, attempt: job.attempt, token: token))
+      }
+      _ { fail QueueError.protocol }
+    }
+  }
+
+  pub fn redrive(ref self, inout db: Client, ref job: DeadLetter) io fails QueueError -> Unit {
+    let reply = self.request(inout db, "redrive", job.id, job.token, "")?
+    if number(reply)? != 1 { fail QueueError.protocol }
+  }
+
+  pub fn discard(ref self, inout db: Client, ref job: DeadLetter) io fails QueueError -> Unit {
+    let reply = self.request(inout db, "discard", job.id, job.token, "")?
+    if number(reply)? != 1 { fail QueueError.protocol }
+  }
+}

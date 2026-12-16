@@ -1,0 +1,1011 @@
+module sweat_motion
+
+@forbid(unsafe)
+
+use std.env (var_opt)
+use std.fs (exists, mkdir_all)
+use std.os (TempDir, rename_path)
+use std.path (dirname, basename)
+use std.compress (crc32c)
+use std.pqc (blake3_hex)
+use sweat_motion.cache (FrameCache, project_key)
+use std.image (Image, png_decode)
+use std.io (println, BufReader)
+use std.math (max)
+use std.rt (to_f32, to_f64, to_int, to_u32, to_u64, to_usize, f64_to_int)
+use std.time (monotonic_ns)
+
+use sweat_motion.timeline (
+  RenderConfig, CameraState, eval_hero_camera, eval_tase_camera,
+  EASE_IN_OUT_CUBIC, ease, clamp01
+)
+use sweat_motion.audio (audio_energy_at, drop_time, shockwave_at, synthesize_soundtrack)
+use sweat_motion.tracker (MotionTracker, TrackSample)
+use sweat_motion.overlay (
+  load_font, render_hud_overlay, compact_hud, hud_rows, save_contact_sheet, save_png,
+  yuv420_to_thumb, yuv420_to_rgba_image
+)
+use sweat_motion.video (VideoDecoder, VideoEncoder, probe_video, compile_variant)
+use sweat_motion.composition (Composition, parse_composition)
+use sweat_motion.layers (LayerRenderer)
+use sweat_motion.mix (Beats, analyze_wav, mix_tracks)
+use sweat_motion.gpu (GpuEngine)
+use sweat_motion.resident (is_resident, validate_video, append_controls, encode_resident)
+use sweat_motion.cpu (render_cpu_frame)
+use sweat_motion.color (validate_color, proof10)
+
+/// Frame count, timing and tracked GPU memory for a render or benchmark.
+pub struct RenderStats {
+  pub backend: String
+  pub device_name: String
+  pub width: U32
+  pub height: U32
+  pub fps: U32
+  pub frames: U32
+  pub avg_gpu_ms: F64
+  pub vram_mb: F64
+  pub wall_secs: F64
+  pub effective_fps: F64
+}
+
+/// Resolve a custom shader or locate a built-in relative to SWEAT_MOTION_DIR or the working directory.
+pub fn resolve_shader(custom_path: String, builtin_file: String) io fails String -> String {
+  if custom_path.len() > 0usize {
+    if exists(custom_path) { return custom_path }
+    fail "custom shader not found: {custom_path}"
+  }
+  var cands: List[String] = List.empty()
+  match var_opt("SWEAT_MOTION_DIR") {
+    .some(dir) { (inout cands).push("{dir}/shaders/{builtin_file}") }
+    .none {}
+  }
+  (inout cands).push("packages/sweat-motion/shaders/{builtin_file}")
+  (inout cands).push("../packages/sweat-motion/shaders/{builtin_file}")
+  (inout cands).push("../../packages/sweat-motion/shaders/{builtin_file}")
+  (inout cands).push("shaders/{builtin_file}")
+  var i = 0usize
+  while i < cands.len() {
+    if exists(cands[i]) { return cands[i] }
+    i += 1usize
+  }
+  fail "could not locate built-in shader {builtin_file} (set SWEAT_MOTION_DIR or pass --shader PATH)"
+}
+
+/// Locate an explicit image or a bundled asset such as the TASE distance field.
+pub fn resolve_asset(custom_path: String, builtin_file: String) io fails String -> String {
+  if custom_path.len() > 0usize {
+    if exists(custom_path) { return custom_path }
+    fail "custom asset not found: {custom_path}"
+  }
+  var cands: List[String] = List.empty()
+  match var_opt("SWEAT_MOTION_DIR") {
+    .some(dir) { (inout cands).push("{dir}/assets/{builtin_file}") }
+    .none {}
+  }
+  (inout cands).push("packages/sweat-motion/assets/{builtin_file}")
+  (inout cands).push("../packages/sweat-motion/assets/{builtin_file}")
+  (inout cands).push("../../packages/sweat-motion/assets/{builtin_file}")
+  (inout cands).push("assets/{builtin_file}")
+  var i = 0usize
+  while i < cands.len() {
+    if exists(cands[i]) { return cands[i] }
+    i += 1usize
+  }
+  fail "could not locate built-in asset {builtin_file} (set SWEAT_MOTION_DIR or pass --plate-image PATH)"
+}
+
+fn breakdown_wipe_at(t: F64, duration: F64, enabled: Bool) -> F64 {
+  if !enabled { return 0.0 }
+  let u = clamp01(t / max(0.001, duration))
+  if u < 0.64 { return 0.0 }
+  if u < 0.72 {
+    return 0.52 * ease(EASE_IN_OUT_CUBIC, (u - 0.64) / 0.08)
+  }
+  if u < 0.84 { return 0.52 }
+  if u < 0.92 {
+    return 0.52 * (1.0 - ease(EASE_IN_OUT_CUBIC, (u - 0.84) / 0.08))
+  }
+  0.0
+}
+
+fn build_push_constants(
+  ref cfg: RenderConfig,
+  frame_idx: U32,
+  t: F64,
+  energy: F64,
+  sw: F64,
+  tx: F32,
+  ty: F32,
+  tscale: F32,
+  bd_x: F64,
+  cam: CameraState,
+  has_plate: Bool,
+  has_overlay: Bool,
+  yuv420_mode: Bool
+) -> List[F32] {
+  var pc: List[F32] = List.empty()
+  (inout pc).push(to_f32(to_f64(to_int(cfg.width))))
+  (inout pc).push(to_f32(to_f64(to_int(cfg.height))))
+  (inout pc).push(to_f32(t))
+  (inout pc).push(to_f32(cfg.duration))
+  (inout pc).push(to_f32(to_f64(to_int(cfg.fps))))
+  (inout pc).push(to_f32(to_f64(to_int(frame_idx))))
+  (inout pc).push(to_f32(energy))
+  (inout pc).push(to_f32(sw))
+  (inout pc).push(tx)
+  (inout pc).push(ty)
+  (inout pc).push(tscale)
+  (inout pc).push(to_f32(bd_x))
+  (inout pc).push(cam.pos_x)
+  (inout pc).push(cam.pos_y)
+  (inout pc).push(cam.pos_z)
+  (inout pc).push(cam.target_x)
+  (inout pc).push(cam.target_y)
+  (inout pc).push(cam.target_z)
+  (inout pc).push(cam.fov)
+  (inout pc).push(cam.roll)
+  (inout pc).push(cfg.accent_r)
+  (inout pc).push(cfg.accent_g)
+  (inout pc).push(cfg.accent_b)
+  (inout pc).push(cfg.secondary_r)
+  (inout pc).push(cfg.secondary_g)
+  (inout pc).push(cfg.secondary_b)
+  let has_plate_f = if has_plate { 1.0f32 } else { 0.0f32 }
+  // Bit 0: overlay enabled, Bit 1: direct Rec.709 YUV420p output mode
+  var out_flags = 0
+  if has_overlay { out_flags += 1 }
+  if yuv420_mode { out_flags += 2 }
+  let out_flags_f = to_f32(to_f64(out_flags))
+  (inout pc).push(has_plate_f)
+  (inout pc).push(out_flags_f)
+  (inout pc).push(cfg.exposure)
+  (inout pc).push(cfg.bloom)
+  (inout pc).push(cfg.chroma_aberration)
+  (inout pc).push(cfg.grain)
+  pc
+}
+
+fn capture_keyframe_if_needed(
+  ref cfg: RenderConfig,
+  fi: U32,
+  t: F64,
+  want_split: Bool,
+  yuv420_mode: Bool,
+  ref frame_bytes: Bytes,
+  ref capture_indices: List[U32],
+  inout captured_imgs: List[Image],
+  inout captured_labels: List[String]
+) io fails String -> Unit {
+  var ci = 0usize
+  while ci < capture_indices.len() {
+    if capture_indices[ci] == fi {
+      let ms = f64_to_int(t * 1000.0)
+      let tag = if want_split { "F{fi} ({ms}ms) BREAKDOWN" } else { "F{fi} ({ms}ms)" }
+      if cfg.stills_dir.len() > 0usize {
+        let full_img = if cfg.color != "sdr8" {
+          proof10(frame_bytes, cfg.width, cfg.height, cfg.width, cfg.height, cfg.color == "hdr10")
+        } else if yuv420_mode {
+          yuv420_to_rgba_image(frame_bytes, cfg.width, cfg.height)
+        } else {
+          Image(width: cfg.width, height: cfg.height, pixels: frame_bytes)
+        }
+        let spath = "{cfg.stills_dir}/frame_{ci}_{fi}.png"
+        save_png(full_img, spath)?
+        if cfg.contact_sheet.len() > 0usize {
+          let thumb = full_img.resize_bilinear(640u32, 360u32)
+          (inout captured_imgs).push(thumb)
+          (inout captured_labels).push(tag)
+        }
+      } else if cfg.contact_sheet.len() > 0usize {
+        // Direct 640x360 thumbnail extraction saves ~258 MB RAM at 4K!
+        let thumb = if cfg.color != "sdr8" {
+          proof10(frame_bytes, cfg.width, cfg.height, 640u32, 360u32, cfg.color == "hdr10")
+        } else if yuv420_mode {
+          yuv420_to_thumb(frame_bytes, cfg.width, cfg.height, 640u32, 360u32)
+        } else {
+          let full_tmp = Image(width: cfg.width, height: cfg.height, pixels: frame_bytes)
+          full_tmp.resize_bilinear(640u32, 360u32)
+        }
+        (inout captured_imgs).push(thumb)
+        (inout captured_labels).push(tag)
+      }
+      return
+    }
+    ci += 1usize
+  }
+}
+
+// An empty x264 preset selects the tuning for generated scenes. Keep the
+// standard medium texture settings for footage, stills and custom shaders.
+fn encoder_preset(ref cfg: RenderConfig) -> String {
+  if cfg.encoder != "libx264" || cfg.enc_preset.len() > 0usize { return cfg.enc_preset }
+  if cfg.input_video.len() > 0usize || cfg.plate_image.len() > 0usize { return "medium" }
+  if cfg.shader_path.len() > 0usize || cfg.post_shader_path.len() > 0usize { return "medium" }
+  if cfg.compact { "compact" } else { "" }
+}
+
+fn validate_sampling(ref cfg: RenderConfig) fails String -> Unit {
+  if !cfg.compact && !cfg.adaptive { return }
+  if cfg.adaptive && (cfg.width > 65535u32 || cfg.height > 65535u32) { fail "--adaptive dimensions exceed 65535" }
+  let mode = if cfg.compact { "--compact" } else { "--adaptive" }
+  if cfg.backend == "cpu" || (cfg.scene != "monolith" && cfg.scene != "tase") {
+    fail "{mode} requires Vulkan and the monolith or tase scene"
+  }
+  if cfg.input_video.len() > 0usize || cfg.shader_path.len() > 0usize || cfg.post_shader_path.len() > 0usize {
+    fail "{mode} cannot be used with video input or custom shaders"
+  }
+  if cfg.width % 2u32 != 0u32 || cfg.height % 2u32 != 0u32 {
+    fail "{mode} requires even dimensions"
+  }
+}
+
+test "x264 graphics tuning respects external footage, presets and codecs" {
+  var cfg = RenderConfig.uhd4k120()
+  assert encoder_preset(cfg) == ""
+  cfg.compact = true
+  assert encoder_preset(cfg) == "compact"
+  cfg.adaptive = true
+  validate_sampling(cfg) else panic("combined sampling must be valid at 4K")
+  assert encoder_preset(cfg) == "compact"
+  cfg.enc_preset = "rapid"
+  assert encoder_preset(cfg) == "rapid"
+  cfg.adaptive = false
+  cfg.enc_preset = "medium"
+  assert encoder_preset(cfg) == "medium"
+  cfg.enc_preset = ""
+  cfg.compact = false
+  cfg.input_video = "camera.mp4"
+  assert encoder_preset(cfg) == "medium"
+  cfg.encoder = "av1"
+  assert encoder_preset(cfg) == ""
+  cfg.encoder = "libx264"
+  cfg.enc_preset = "fast"
+  assert encoder_preset(cfg) == "fast"
+}
+
+struct Passes {
+  scene: Bytes
+  down: Bytes
+  horizontal: Bytes
+  vertical: Bytes
+  post: Bytes
+}
+
+impl Passes {
+  fn fingerprint(ref self) -> String {
+    let scene = blake3_hex(String.from_bytes(self.scene))
+    let post = blake3_hex(String.from_bytes(self.post))
+    "{scene}.{post}.{crc32c(self.down)}.{crc32c(self.horizontal)}.{crc32c(self.vertical)}"
+  }
+}
+
+fn filtered_glow(ref cfg: RenderConfig) -> Bool {
+  cfg.scene != "canvas" && cfg.post_shader_path == ""
+}
+
+fn filtered_logo(ref cfg: RenderConfig) -> Bool {
+  cfg.scene == "tase" && cfg.shader_path == "" && cfg.post_shader_path == "" && cfg.input_video == ""
+}
+
+fn compile_passes(ref cfg: RenderConfig, scene: String, post: String, layered: Bool, meshes: Bool) io fails String -> Passes {
+  let down = resolve_shader("", "bloom_down.comp")?
+  let horizontal = resolve_shader("", "bloom_h.comp")?
+  let vertical = resolve_shader("", "bloom_v.comp")?
+  Passes(
+    scene: compile_variant(scene, cfg.compact, false, false, cfg.adaptive, false, "sdr8", filtered_logo(cfg), false)?,
+    down: compile_variant(down, cfg.compact, false, false, cfg.adaptive, false, "sdr8", false, filtered_glow(cfg))?,
+    horizontal: compile_variant(horizontal, false, false, false, false, false, "sdr8", false, filtered_glow(cfg))?,
+    vertical: compile_variant(vertical, false, false, false, false, false, "sdr8", false, filtered_glow(cfg))?,
+    post: compile_variant(post, cfg.compact, layered, cfg.scene == "canvas", cfg.adaptive, meshes, cfg.color, false, filtered_glow(cfg))?
+  )
+}
+
+fn scene_shader(ref cfg: RenderConfig) io fails String -> String {
+  let builtin_scene = if cfg.scene == "tase" {
+    "tase_logo_3d.comp"
+  } else if cfg.scene == "portal" || cfg.input_video != "" {
+    "footage_portal.comp"
+  } else {
+    "monolith_vfx.comp"
+  }
+  resolve_shader(cfg.shader_path, builtin_scene)?
+}
+
+struct Artwork {
+  width: U32
+  height: U32
+  plate: Bytes
+  clean: Image
+  split: List[Image]
+  rows: U32
+}
+
+fn artwork(ref cfg: RenderConfig, hud: Bool, use_vulkan: Bool) io fails String -> Artwork {
+  let has_video_plate = cfg.input_video != ""
+  let has_static_plate = cfg.plate_image != "" || cfg.scene == "tase"
+  var static_plate_w = 0u32
+  var static_plate_h = 0u32
+  var static_plate_pixels = Bytes.empty()
+  if has_static_plate && !has_video_plate {
+    let p_path = resolve_asset(cfg.plate_image, "tase_wordmark_sdf.png")?
+    var pr = BufReader.open(p_path) else { fail "failed to open plate image: {p_path}" }
+    let raw_png = (inout pr).read_all_bytes_bounded(67108864usize) else { fail "failed to read plate PNG: {p_path}" }
+    let decoded = png_decode(raw_png) else { fail "failed to decode plate PNG: {p_path}" }
+    if cfg.scene == "portal" && cfg.shader_path.len() == 0usize {
+      // The portal indexes the plate at output resolution and interprets
+      // track_x/y as motion offsets. Keep them at zero for still footage.
+      if decoded.width == cfg.width && decoded.height == cfg.height {
+        static_plate_pixels = decoded.pixels
+      } else {
+        let resized = decoded.resize_bilinear(cfg.width, cfg.height)
+        static_plate_pixels = resized.pixels
+      }
+    } else {
+      static_plate_w = decoded.width
+      static_plate_h = decoded.height
+      static_plate_pixels = decoded.pixels
+    }
+  }
+
+  let font_opt = load_font(cfg.font_path)
+  let backend_tag = if use_vulkan { "VULKAN" } else { "CPU" }
+  let badge = "{cfg.width}x{cfg.height} · {cfg.fps}FPS · {backend_tag}"
+  let pass_left = if has_video_plate { "01 RAW FOOTAGE PLATE" } else { "01 3D SDF NORMALS / WIREFRAME" }
+  let pass_right = if has_video_plate { "02 TRACKED 3D VFX + HDR ACES" } else { "02 RAYMARCH PBR + TRON GRID + ACES" }
+
+  // Pre-render crisp HUD overlay (only build split overlay when breakdown is enabled -> saves 33 MB RAM!)
+  var ov_clean = if hud {
+    render_hud_overlay(cfg.width, cfg.height, cfg.title, cfg.subtitle, badge, "", "", false, font_opt)
+  } else { Image.new(1u32, 1u32) }
+  var ov_split_list: List[Image] = List.empty()
+  if hud && cfg.breakdown {
+    let ov_s = render_hud_overlay(cfg.width, cfg.height, cfg.title, cfg.subtitle, badge, pass_left, pass_right, true, font_opt)
+    (inout ov_split_list).push(ov_s)
+  }
+
+  var overlay_rows = if hud { cfg.height } else { 0u32 }
+  if hud && (use_vulkan || is_resident(cfg.encoder)) && cfg.post_shader_path == "" && cfg.shader_path == "" {
+    overlay_rows = hud_rows(ov_clean)
+    if ov_split_list.len() > 0usize {
+      let split_rows = hud_rows(ov_split_list[0usize])
+      if split_rows > overlay_rows { overlay_rows = split_rows }
+      ov_split_list[0usize] = compact_hud(ov_split_list[0usize], overlay_rows)
+    }
+    ov_clean = compact_hud(ov_clean, overlay_rows)
+  }
+
+  Artwork(width: static_plate_w, height: static_plate_h, plate: static_plate_pixels, clean: ov_clean, split: ov_split_list, rows: overlay_rows)
+}
+
+struct Sound {
+  path: String
+  beats: Beats
+}
+
+fn soundtrack(ref cfg: RenderConfig, ref scene: Composition, workspace: String, output: Bool) io fails String -> Sound {
+  var wav_path = ""
+  var beats = Beats.new()
+  var react = scene.tracks.len() > 0usize && cfg.scene != "canvas"
+  var li = 0usize
+  while li < scene.layers.len() {
+    if scene.layers[li].pulse != 0.0 { react = true }
+    li += 1usize
+  }
+  if cfg.audio && (output || react) {
+    wav_path = "{workspace}/mix.wav"
+    if scene.tracks.len() > 0usize {
+      mix_tracks(scene.tracks, to_f64(to_int(cfg.total_frames())) / to_f64(to_int(cfg.fps)), wav_path)?
+    } else {
+      synthesize_soundtrack(cfg.duration, wav_path)?
+    }
+    if react { beats = analyze_wav(wav_path)? }
+  }
+
+  Sound(path: wav_path, beats: beats)
+}
+
+/// Renders a complete high-resolution video (4K 120fps default), optional synchronized soundtrack,
+/// optional tracked footage VFX composite, optional 4x2 visual contact sheet, and still PNGs.
+pub fn render_video(ref cfg: RenderConfig) io fails String -> RenderStats {
+  let scene = parse_composition(cfg.scene_data, cfg.asset_dir, to_f64(to_int(cfg.width)), to_f64(to_int(cfg.height)))?
+  render_composition(cfg, scene)?
+}
+
+/// Render a programmatic composition using the same path as a JSON project.
+pub fn render_composition(ref cfg: RenderConfig, ref scene: Composition) io fails String -> RenderStats {
+  let start_ns = monotonic_ns()
+  if cfg.width == 0u32 || cfg.height == 0u32 || cfg.fps == 0u32 || cfg.duration <= 0.0 {
+    fail "width, height, fps and duration must be positive"
+  }
+  validate_sampling(cfg)?
+  if cfg.encoder != "libx264" && (cfg.enc_preset == "rapid" || cfg.enc_preset == "compact") {
+    fail "--enc-preset {cfg.enc_preset} requires --encoder libx264"
+  }
+  let total_frames = cfg.total_frames()
+  let cue_t = drop_time(cfg.duration)
+  let is_tase_scene = cfg.scene == "tase"
+  let has_video_plate = cfg.input_video.len() > 0usize
+  let has_static_plate = cfg.plate_image.len() > 0usize || is_tase_scene
+  let has_plate = has_video_plate || has_static_plate
+  let worker = cfg.shards > 0u32
+  let cached = cfg.cache_dir != ""
+  if worker && (cfg.shard == 0u32 || cfg.shard > cfg.shards || cfg.shards > total_frames) { fail "use --shard I/N with 1 <= I <= N <= frame count" }
+  if worker && cfg.assemble { fail "choose either --shard or --assemble" }
+  if (worker || cfg.assemble) && !cached { fail "--shard and --assemble require --cache DIR" }
+  let use_vulkan = cfg.backend != "cpu" && (cfg.assemble || GpuEngine.available())
+  if cached && (!use_vulkan || is_resident(cfg.encoder)) { fail "frame caching requires the Vulkan readback pipeline" }
+  validate_color(cfg, use_vulkan)?
+  let ten = cfg.color != "sdr8"
+  let canvas = cfg.scene == "canvas"
+  let layered = canvas || scene.layers.len() > 0usize
+  let hud = !layered
+  if is_resident(cfg.encoder) { validate_video(cfg, layered)? }
+  if layered && !use_vulkan { fail "layer compositing requires Vulkan" }
+  if layered && cfg.post_shader_path != "" { fail "layers require the built-in post shader" }
+  if canvas && (cfg.shader_path != "" || has_plate) { fail "canvas expects sources in layers" }
+  var layers = LayerRenderer.open(scene, cfg.fps)?
+  if cfg.adaptive && !use_vulkan { fail "--adaptive requires Vulkan" }
+  if cfg.compact && !use_vulkan { fail "--compact requires Vulkan" }
+  // Direct GPU Rec.709 YUV420p cuts output buffer & ffmpeg pipe traffic by 2.67x and skips CPU swscale!
+  let yuv420_mode = use_vulkan && (ten || cfg.width % 8u32 == 0u32) && (cfg.height % 2u32 == 0u32) && cfg.encoder != "prores"
+
+  let scene_glsl = scene_shader(cfg)?
+  let post_glsl = resolve_shader(cfg.post_shader_path, "post_aces.comp")?
+  var art = artwork(cfg, hud, use_vulkan)?
+  let audio_workspace = TempDir.new("smotion-mix") else { fail "cannot create audio workspace" }
+  let sound = soundtrack(cfg, scene, audio_workspace.path, cfg.output_video != "" && !worker)?
+
+  if is_resident(cfg.encoder) {
+    var shaders: List[String] = List.empty()
+    (inout shaders).push(scene_glsl)
+    (inout shaders).push(resolve_shader("", "bloom_down.comp")?)
+    (inout shaders).push(resolve_shader("", "bloom_h.comp")?)
+    (inout shaders).push(resolve_shader("", "bloom_v.comp")?)
+    (inout shaders).push(post_glsl)
+    var table = Bytes.empty()
+    var fi = 0u32
+    while fi < total_frames {
+      let t = to_f64(to_int(fi)) / to_f64(to_int(cfg.fps))
+      let energy = if cfg.audio && scene.tracks.len() > 0usize { sound.beats.pulse(t) } else { audio_energy_at(t, cfg.duration) }
+      let sw = shockwave_at(t, cue_t)
+      let bd_x = breakdown_wipe_at(t, cfg.duration, cfg.breakdown)
+      let cam = if is_tase_scene { eval_tase_camera(t, cfg.duration, sw) } else { eval_hero_camera(t, cfg.duration, sw) }
+      let tx = to_f32(to_f64(to_int(art.width)))
+      let ty = to_f32(to_f64(to_int(art.height)))
+      let pc = build_push_constants(cfg, fi, t, energy, sw, tx, ty, 1.0f32, bd_x, cam, has_plate, true, false)
+      append_controls(inout table, pc)
+      fi += 1u32
+    }
+    encode_resident(cfg, shaders, table, art.plate, art.width, art.height, art.clean, art.split, sound.path)?
+    let secs = max(0.001, to_f64(to_usize(monotonic_ns() - start_ns)) / 1000000000.0)
+    return RenderStats(
+      backend: "vulkan-video", device_name: "Vulkan Video / {cfg.encoder}", width: cfg.width, height: cfg.height,
+      fps: cfg.fps, frames: total_frames, avg_gpu_ms: 0.0, vram_mb: 0.0,
+      wall_secs: secs, effective_fps: to_f64(to_int(total_frames)) / secs
+    )
+  }
+
+  var passes: List[Passes] = List.empty()
+  if use_vulkan {
+    let compiled = compile_passes(cfg, scene_glsl, post_glsl, layered, layers.meshes)?
+    (inout passes).push(compiled)
+  }
+  var key = ""
+  if cached {
+    let settings = project_key(cfg, scene, yuv420_mode)?
+    key = "{settings}.{passes[0usize].fingerprint()}.{crc32c(art.plate)}.{crc32c(art.clean.pixels)}"
+    if art.split.len() > 0usize { key = "{key}.{crc32c(art.split[0usize].pixels)}" }
+    key = key + layers.texture_key()
+  }
+  let pixels = to_usize(cfg.width) * to_usize(cfg.height)
+  let stride = if ten { pixels * 3usize } else if yuv420_mode { pixels * 3usize / 2usize } else { cfg.frame_bytes() }
+  let cache = FrameCache.open(cfg.cache_dir, key, stride, cfg.assemble)?
+
+  var decs: List[VideoDecoder] = List.empty()
+  var plate_buf = Bytes.empty()
+  if has_video_plate && !cfg.assemble {
+    let dec = VideoDecoder.open(cfg.input_video, cfg.width, cfg.height, cfg.fps)?
+    (inout decs).push(dec)
+    plate_buf = Image.new(cfg.width, cfg.height).pixels
+  }
+  var tracker = MotionTracker.new()
+
+  var staging: List[TempDir] = List.empty()
+  var destination = cfg.output_video
+  var encs: List[VideoEncoder] = List.empty()
+  if !worker && cfg.output_video.len() > 0usize {
+    if cached {
+      let temp = TempDir.new_in(dirname(cfg.output_video), ".smotion-export") else { fail "cannot stage cached export" }
+      destination = "{temp.path}/{basename(cfg.output_video)}"
+      (inout staging).push(temp)
+    }
+    let pix_fmt = if ten { "yuv420p10le" } else if yuv420_mode { "yuv420p" } else { "rgba" }
+    let preset = encoder_preset(cfg)
+    let enc = VideoEncoder.open_color(destination, cfg.width, cfg.height, cfg.fps, sound.path, cfg.encoder, preset, cfg.crf, pix_fmt, cfg.color == "hdr10")?
+    (inout encs).push(enc)
+  }
+
+  if !worker && cfg.stills_dir.len() > 0usize {
+    let _ = mkdir_all(cfg.stills_dir)
+  }
+
+  var capture_indices: List[U32] = List.empty()
+  if !worker && (cfg.contact_sheet.len() > 0usize || cfg.stills_dir.len() > 0usize) {
+    var k = 0
+    while k < 8 {
+      let frac = 0.06 + (to_f64(k) / 7.0) * 0.86
+      var fi = to_u32(f64_to_int(frac * to_f64(to_int(total_frames))))
+      if fi >= total_frames { fi = total_frames - 1u32 }
+      (inout capture_indices).push(fi)
+      k += 1
+    }
+  }
+
+  var captured_imgs: List[Image] = List.empty()
+  var captured_labels: List[String] = List.empty()
+  var device_name = "CPU fallback"
+  var avg_gpu_ms = 0.0
+  var vram_mb = 0.0
+
+  var hits = 0u32
+  var processed = 0u32
+  if cfg.assemble {
+    device_name = "frame cache"
+    while processed < total_frames {
+      let frame = cache.load(processed)
+      if frame.len() == 0usize { fail "missing or corrupt frame {processed} in {cache.dir}" }
+      let t = to_f64(to_int(processed)) / to_f64(to_int(cfg.fps))
+      let split = breakdown_wipe_at(t, cfg.duration, cfg.breakdown && hud) > 0.05
+      if encs.len() > 0usize { encs[0usize].write_frame(frame)? }
+      capture_keyframe_if_needed(cfg, processed, t, split, yuv420_mode, frame, capture_indices, inout captured_imgs, inout captured_labels)?
+      processed += 1u32
+    }
+    hits = processed
+  } else if use_vulkan {
+    let shaders = passes[0usize]
+    let plate_req_bytes = if has_video_plate {
+      to_u64(cfg.frame_bytes())
+    } else if art.plate.len() > 0usize && !filtered_logo(cfg) {
+      to_u64(art.plate.len())
+    } else {
+      16u64
+    }
+    let commands = if layered { layers.command_bytes() } else { 0u64 }
+    var gpu = GpuEngine.create_pipeline(
+      cfg.width, cfg.height, plate_req_bytes, art.rows, yuv420_mode, cfg.compact,
+      shaders.scene, shaders.down, shaders.horizontal, shaders.vertical, shaders.post, canvas, commands, to_u64(layers.atlas_bytes), cfg.adaptive, ten, filtered_glow(cfg)
+    )?
+    if art.plate.len() > 0usize {
+      if filtered_logo(cfg) { (inout gpu).upload_sdf(art.width, art.height, art.plate)? }
+      else { gpu.upload_plate(art.plate)? }
+      // Free host-side SDF copy immediately after GPU upload
+      art.plate = Bytes.empty()
+    }
+    if hud { gpu.upload_overlay(art.clean.pixels)? }
+    if layered { (inout layers).upload(gpu)? }
+    device_name = "{gpu.device_name} ({gpu.device_type})"
+    vram_mb = gpu.vram_used_mb()
+    let hdr = if canvas { "canvas" } else if cfg.adaptive { "adaptive HDR" } else { "FP16 HDR" }
+    let mode_tag = if ten { "{hdr} -> {cfg.color} YUV420p10le" } else if yuv420_mode { "{hdr} -> BT.709 YUV420p" } else { "{hdr} -> RGBA8888" }
+    if cfg.compact { println("smotion: compact mode, checkerboard shading with full-resolution HUD") }
+    println("smotion: Vulkan GPU ready -> {device_name} | {cfg.width}x{cfg.height} @ {cfg.fps}fps ({total_frames} frames) | {mode_tag} | VRAM {vram_mb} MiB")
+
+    var split_active = false
+
+    // Pre-decode frame 0 video plate before entering double-buffered pipeline loop
+    var next_tx = to_f32(to_f64(to_int(art.width)))
+    var next_ty = to_f32(to_f64(to_int(art.height)))
+    var next_tscale = 1.0f32
+    var next_plate_ready = false
+    if decs.len() > 0usize {
+      let got0 = (inout decs[0usize]).read_frame(inout plate_buf)
+      if got0 {
+        let s0 = (inout tracker).update(plate_buf, cfg.width, cfg.height)
+        next_tx = s0.cum_x
+        next_ty = s0.cum_y
+        next_tscale = s0.scale
+        next_plate_ready = true
+      }
+    }
+
+    var has_pending = false
+    var pending_slot = 0
+    var pending_fi = 0u32
+    var pending_t = 0.0
+    var pending_split = false
+
+    var fi = 0u32
+    while fi < total_frames {
+      let cur_slot = to_int(fi) % 2
+      let t = to_f64(to_int(fi)) / to_f64(to_int(cfg.fps))
+      let pulse = sound.beats.pulse(t)
+      let energy = if cfg.audio && scene.tracks.len() > 0usize { pulse } else { audio_energy_at(t, cfg.duration) }
+      let sw = shockwave_at(t, cue_t)
+      let bd_x = breakdown_wipe_at(t, cfg.duration, cfg.breakdown && !canvas)
+      let cam = if is_tase_scene {
+        eval_tase_camera(t, cfg.duration, sw)
+      } else {
+        eval_hero_camera(t, cfg.duration, sw)
+      }
+      let want_split = bd_x > 0.05 && art.split.len() > 0usize
+
+      // 1. Wait for previous GPU frame so shared HDR/bloom/plate/overlay VRAM is 100% idle
+      if has_pending {
+        (inout gpu).wait_slot(pending_slot)?
+      }
+
+      let selected = !worker || fi % cfg.shards == cfg.shard - 1u32
+      let reuse = if selected && cached { cache.load(fi) } else { Bytes.empty() }
+      let submit = selected && reuse.len() == 0usize
+      if selected { processed += 1u32 }
+      if submit {
+        if want_split != split_active {
+          if want_split { gpu.upload_overlay(art.split[0usize].pixels)? }
+          else { gpu.upload_overlay(art.clean.pixels)? }
+          split_active = want_split
+        }
+        if next_plate_ready {
+          gpu.upload_plate(plate_buf)?
+          next_plate_ready = false
+        }
+        if layered { (inout layers).frame(scene, gpu, t, pulse)? }
+        let pc = build_push_constants(cfg, fi, t, energy, sw, next_tx, next_ty, next_tscale, bd_x, cam, has_plate, hud, yuv420_mode)
+        (inout gpu).submit_slot(cur_slot, pc)?
+      }
+
+      // 4. WHILE GPU RENDERS `cur_slot`: read back `pending_slot`, stream to ffmpeg, capture keyframes, decode next video frame!
+      if has_pending {
+        let prev_bytes = gpu.read_slot(pending_slot)?
+        if cached { cache.store(pending_fi, prev_bytes)? }
+        if encs.len() > 0usize {
+          encs[0usize].write_frame(prev_bytes)?
+        }
+        capture_keyframe_if_needed(
+          cfg, pending_fi, pending_t, pending_split, yuv420_mode,
+          prev_bytes, capture_indices, inout captured_imgs, inout captured_labels
+        )?
+        if (to_int(pending_fi) + 1) % to_int(cfg.fps) == 0 {
+          let g_ms = gpu.avg_gpu_ms()
+          println("  frame {pending_fi + 1u32}/{total_frames} (avg GPU {g_ms} ms/frame)")
+        }
+      }
+
+      // A cached hit still follows the previous GPU submission in stream order.
+      if reuse.len() > 0usize {
+        hits += 1u32
+        if encs.len() > 0usize { encs[0usize].write_frame(reuse)? }
+        capture_keyframe_if_needed(cfg, fi, t, want_split, yuv420_mode, reuse, capture_indices, inout captured_imgs, inout captured_labels)?
+      }
+      if decs.len() > 0usize && fi + 1u32 < total_frames {
+        let got = (inout decs[0usize]).read_frame(inout plate_buf)
+        if got {
+          let sample = (inout tracker).update(plate_buf, cfg.width, cfg.height)
+          next_tx = sample.cum_x
+          next_ty = sample.cum_y
+          next_tscale = sample.scale
+          next_plate_ready = true
+        }
+      }
+
+      has_pending = submit
+      pending_slot = cur_slot
+      pending_fi = fi
+      pending_t = t
+      pending_split = want_split
+      fi += 1u32
+    }
+
+    // Flush final in-flight GPU frame
+    if has_pending {
+      (inout gpu).wait_slot(pending_slot)?
+      let last_bytes = gpu.read_slot(pending_slot)?
+      if cached { cache.store(pending_fi, last_bytes)? }
+      if encs.len() > 0usize {
+        encs[0usize].write_frame(last_bytes)?
+      }
+      capture_keyframe_if_needed(
+        cfg, pending_fi, pending_t, pending_split, yuv420_mode,
+        last_bytes, capture_indices, inout captured_imgs, inout captured_labels
+      )?
+      let g_ms = gpu.avg_gpu_ms()
+      println("  frame {pending_fi + 1u32}/{total_frames} (avg GPU {g_ms} ms/frame)")
+    }
+
+    avg_gpu_ms = gpu.avg_gpu_ms()
+    vram_mb = gpu.vram_used_mb()
+  } else {
+    println("smotion: CPU backend -> {cfg.width}x{cfg.height} @ {cfg.fps}fps ({total_frames} frames)")
+    var fi = 0u32
+    while fi < total_frames {
+      let t = to_f64(to_int(fi)) / to_f64(to_int(cfg.fps))
+      let pulse = sound.beats.pulse(t)
+      let energy = if cfg.audio && scene.tracks.len() > 0usize { pulse } else { audio_energy_at(t, cfg.duration) }
+      let sw = shockwave_at(t, cue_t)
+      let bd_x = breakdown_wipe_at(t, cfg.duration, cfg.breakdown && !canvas)
+      let use_split = bd_x > 0.05 && art.split.len() > 0usize
+      let frame_rgba = if use_split {
+        render_cpu_frame(cfg.width, cfg.height, t, energy, sw, bd_x, art.split[0usize])
+      } else {
+        render_cpu_frame(cfg.width, cfg.height, t, energy, sw, bd_x, art.clean)
+      }
+      if encs.len() > 0usize {
+        encs[0usize].write_frame(frame_rgba)?
+      }
+      capture_keyframe_if_needed(
+        cfg, fi, t, use_split, false,
+        frame_rgba, capture_indices, inout captured_imgs, inout captured_labels
+      )?
+      fi += 1u32
+    }
+  }
+
+  if decs.len() > 0usize {
+    (inout decs[0usize]).close()
+  }
+
+  if encs.len() > 0usize {
+    (inout encs[0usize]).finish()?
+    if staging.len() > 0usize {
+      rename_path(destination, cfg.output_video) else { fail "cannot install {cfg.output_video}" }
+    }
+  }
+
+  if cfg.contact_sheet.len() > 0usize && captured_imgs.len() > 0usize {
+    save_contact_sheet(captured_imgs, captured_labels, cfg.contact_sheet, load_font(cfg.font_path))?
+  }
+
+  if cached { println("smotion: cache reused {hits}/{processed} frames, rendered {processed - hits}") }
+  let count = if worker { processed } else { total_frames }
+  let elapsed_ns = monotonic_ns() - start_ns
+  let wall_secs = max(0.001, to_f64(to_usize(elapsed_ns)) / 1000000000.0)
+  let eff_fps = to_f64(to_int(count)) / wall_secs
+
+  let backend_str = if cfg.assemble { "cache" } else if use_vulkan { "vulkan" } else { "cpu" }
+  RenderStats(
+    backend: backend_str,
+    device_name: device_name,
+    width: cfg.width,
+    height: cfg.height,
+    fps: cfg.fps,
+    frames: count,
+    avg_gpu_ms: avg_gpu_ms,
+    vram_mb: vram_mb,
+    wall_secs: wall_secs,
+    effective_fps: eff_fps
+  )
+}
+
+/// Benchmarks raw Vulkan 5-pass compute rendering throughput at any resolution (default 4K).
+pub fn benchmark_gpu(width: U32, height: U32, frames: U32, custom_shader: String) io fails String -> RenderStats {
+  benchmark_scene(width, height, frames, custom_shader, "monolith", false, false)?
+}
+
+/// Time the render pipeline without readback, HUD or video encoding.
+pub fn benchmark_scene(
+  width: U32, height: U32, frames: U32, custom_shader: String,
+  scene: String, adaptive: Bool, compact: Bool
+) io fails String -> RenderStats {
+  if width == 0u32 || height == 0u32 || frames == 0u32 { fail "bench requires positive dimensions and frame count" }
+  if scene != "monolith" && scene != "tase" { fail "bench supports monolith or tase" }
+  var cfg = RenderConfig.uhd4k120()
+  cfg.width = width
+  cfg.height = height
+  cfg.duration = to_f64(to_int(frames)) / 120.0
+  cfg.shader_path = custom_shader
+  cfg.scene = scene
+  cfg.adaptive = adaptive
+  cfg.compact = compact
+  validate_sampling(cfg)?
+  let shaders = compile_passes(cfg, scene_shader(cfg)?, resolve_shader("", "post_aces.comp")?, false, false)?
+  let cue_t = drop_time(cfg.duration)
+  let yuv420_mode = (width % 8u32 == 0u32) && (height % 2u32 == 0u32)
+  let art = artwork(cfg, false, true)?
+  let plate_size = if art.plate.len() > 0usize && !filtered_logo(cfg) { to_u64(art.plate.len()) } else { 16u64 }
+  var gpu = GpuEngine.create_pipeline(
+    width, height, plate_size, 0u32, yuv420_mode, compact,
+    shaders.scene, shaders.down, shaders.horizontal, shaders.vertical, shaders.post,
+    false, 0u64, 0u64, adaptive, false, filtered_glow(cfg)
+  )?
+  let logo = scene == "tase"
+  if logo {
+    if filtered_logo(cfg) { (inout gpu).upload_sdf(art.width, art.height, art.plate)? }
+    else { gpu.upload_plate(art.plate)? }
+  }
+  let tx = to_f32(to_f64(to_int(art.width)))
+  let ty = to_f32(to_f64(to_int(art.height)))
+  // Warmup 3 frames
+  var w = 0u32
+  while w < 3u32 {
+    let cam = if logo { eval_tase_camera(0.5, 4.0, 0.2) } else { eval_hero_camera(0.5, 4.0, 0.2) }
+    let pc = build_push_constants(cfg, w, 0.5, 0.5, 0.2, tx, ty, 1.0f32, 0.0, cam, logo, false, yuv420_mode)
+    let _ = (inout gpu).render_frame(pc, false)?
+    w += 1u32
+  }
+  gpu.total_gpu_ns = 0u64
+  gpu.frames_rendered = 0u64
+
+  let start_ns = monotonic_ns()
+  var fi = 0u32
+  while fi < frames {
+    let t = to_f64(to_int(fi)) / 120.0
+    let energy = audio_energy_at(t, cfg.duration)
+    let sw = shockwave_at(t, cue_t)
+    let cam = if logo { eval_tase_camera(t, cfg.duration, sw) } else { eval_hero_camera(t, cfg.duration, sw) }
+    let pc = build_push_constants(cfg, fi, t, energy, sw, tx, ty, 1.0f32, 0.0, cam, logo, false, yuv420_mode)
+    let _ = (inout gpu).render_frame(pc, false)?
+    fi += 1u32
+  }
+  let elapsed_ns = monotonic_ns() - start_ns
+  let wall_secs = max(0.001, to_f64(to_usize(elapsed_ns)) / 1000000000.0)
+  let eff_fps = to_f64(to_int(frames)) / wall_secs
+
+  RenderStats(
+    backend: "vulkan",
+    device_name: "{gpu.device_name} ({gpu.device_type})",
+    width: width,
+    height: height,
+    fps: 120u32,
+    frames: frames,
+    avg_gpu_ms: gpu.avg_gpu_ms(),
+    vram_mb: gpu.vram_used_mb(),
+    wall_secs: wall_secs,
+    effective_fps: eff_fps
+  )
+}
+
+/// Runs native Sweat optical-flow camera tracking over an input video file.
+pub fn track_video_file(input_path: String, max_frames: U32) io fails String -> List[TrackSample] {
+  let info = probe_video(input_path)?
+  let fps_i = f64_to_int(info.fps + 0.5)
+  let fps_clamped = if fps_i < 1 { 30 } else { fps_i }
+  let fps_u = to_u32(fps_clamped)
+  var dec = VideoDecoder.open(input_path, 320u32, 180u32, fps_u)?
+  var buf = Image.new(320u32, 180u32).pixels
+  var tracker = MotionTracker.new()
+  var out: List[TrackSample] = List.empty()
+  var fi = 0u32
+  while fi < max_frames {
+    if !(inout dec).read_frame(inout buf) { break }
+    let s = (inout tracker).update(buf, 320u32, 180u32)
+    (inout out).push(s)
+    fi += 1u32
+  }
+  (inout dec).close()
+  out
+}
+
+/// A persistent SDR Vulkan preview. The device, pipelines and static atlas
+/// survive seeks. Only stateful sources need replay on a backward jump.
+pub struct Viewport {
+  pub cfg: RenderConfig
+  pub scene: Composition
+  pub shaders: List[String]
+  gpu: GpuEngine
+  layers: LayerRenderer
+  art: Artwork
+  beats: Beats
+  layered: Bool
+  split: Bool
+  last: Int
+  plate: Bytes
+  streams: List[VideoDecoder]
+  tracker: MotionTracker
+  tx: F32
+  ty: F32
+  scale: F32
+}
+
+impl Viewport {
+  /// Reuse the export passes with RGBA readback for a native window.
+  pub fn open(ref cfg: RenderConfig, ref scene: Composition) io fails String -> Viewport {
+    if cfg.width == 0u32 || cfg.height == 0u32 || cfg.fps == 0u32 || cfg.duration <= 0.0 { fail "invalid viewport dimensions or timing" }
+    if cfg.color != "sdr8" || cfg.backend == "cpu" { fail "the viewport requires SDR8 Vulkan" }
+    validate_sampling(cfg)?
+    let canvas = cfg.scene == "canvas"
+    let layered = canvas || scene.layers.len() > 0usize
+    let video = cfg.input_video != ""
+    if canvas && (video || cfg.shader_path != "" || cfg.plate_image != "") { fail "canvas expects sources in layers" }
+    if layered && cfg.post_shader_path != "" { fail "layers require the built-in post shader" }
+    var layers = LayerRenderer.open(scene, cfg.fps)?
+    let source = scene_shader(cfg)?
+    let post = resolve_shader(cfg.post_shader_path, "post_aces.comp")?
+    let passes = compile_passes(cfg, source, post, layered, layers.meshes)?
+    var paths: List[String] = List.empty()
+    (inout paths).push(source)
+    (inout paths).push(post)
+    (inout paths).push(resolve_shader("", "bloom_down.comp")?)
+    (inout paths).push(resolve_shader("", "bloom_h.comp")?)
+    (inout paths).push(resolve_shader("", "bloom_v.comp")?)
+    if cfg.adaptive { (inout paths).push(resolve_shader("", "adaptive.glsl")?) }
+    if layered { (inout paths).push(resolve_shader("", "composition.glsl")?) }
+    if layers.meshes { (inout paths).push(resolve_shader("", "mesh.glsl")?) }
+    var art = artwork(cfg, !layered, true)?
+    let temp = TempDir.new("smotion-view") else { fail "cannot create preview workspace" }
+    let sound = soundtrack(cfg, scene, temp.path, false)?
+    let size = if video { to_u64(cfg.frame_bytes()) } else if art.plate.len() > 0usize && !filtered_logo(cfg) { to_u64(art.plate.len()) } else { 16u64 }
+    let commands = if layered { layers.command_bytes() } else { 0u64 }
+    var gpu = GpuEngine.create_pipeline(cfg.width, cfg.height, size, art.rows, false, cfg.compact,
+      passes.scene, passes.down, passes.horizontal, passes.vertical, passes.post, canvas,
+      commands, to_u64(layers.atlas_bytes), cfg.adaptive, false, filtered_glow(cfg))?
+    if art.plate.len() > 0usize {
+      if filtered_logo(cfg) { (inout gpu).upload_sdf(art.width, art.height, art.plate)? }
+      else { gpu.upload_plate(art.plate)? }
+      art.plate = Bytes.empty()
+    }
+    if layered { (inout layers).upload(gpu)? } else { gpu.upload_overlay(art.clean.pixels)? }
+    let tx = to_f32(to_f64(to_int(art.width)))
+    let ty = to_f32(to_f64(to_int(art.height)))
+    let plate = if video { Image.new(cfg.width, cfg.height).pixels } else { Bytes.empty() }
+    Viewport(cfg: cfg, scene: scene, shaders: paths, gpu: gpu, layers: layers, art: art, beats: sound.beats,
+      layered: layered, split: false, last: -1, plate: plate, streams: List.empty(),
+      tracker: MotionTracker.new(), tx: tx, ty: ty, scale: 1.0f32)
+  }
+
+  /// Preserve layer indices and texture dimensions when updating transforms.
+  pub fn update_transforms(inout self, ref scene: Composition) fails String -> Unit {
+    if self.scene.layers.len() != scene.layers.len() { fail "reopen viewport for structural changes" }
+    scene.validate()?
+    var i = 0usize
+    while i < scene.layers.len() {
+      let layer = scene.layers[i]
+      let old = self.scene.layers[i]
+      if old.kind != layer.kind || old.width != layer.width || old.height != layer.height { fail "reopen viewport for geometry changes" }
+      if old.src != layer.src || old.lut != layer.lut || old.matte != layer.matte || old.text != layer.text { fail "reopen viewport for source changes" }
+      if old.emitter.count != layer.emitter.count { fail "reopen viewport for particle count changes" }
+      i += 1usize
+    }
+    self.scene = scene
+  }
+
+  fn seek_plate(inout self, frame: Int) io fails String -> Unit {
+    if self.streams.len() == 0usize || frame < self.last {
+      self.streams = List.empty()
+      let video = VideoDecoder.open(self.cfg.input_video, self.cfg.width, self.cfg.height, self.cfg.fps)?
+      (inout self.streams).push(video)
+      self.tracker = MotionTracker.new()
+      self.last = -1
+    }
+    var data = self.plate
+    self.plate = Bytes.empty()
+    var changed = false
+    while self.last < frame {
+      if !(inout self.streams[0usize]).read_frame(inout data) {
+        if self.last < 0 { fail "video plate contains no frames" }
+        break
+      }
+      let sample = (inout self.tracker).update(data, self.cfg.width, self.cfg.height)
+      self.tx = sample.cum_x
+      self.ty = sample.cum_y
+      self.scale = sample.scale
+      self.last += 1
+      changed = true
+    }
+    if changed { self.gpu.upload_plate(data)? }
+    self.plate = data
+  }
+
+  /// Render an arbitrary zero-based frame on the original project clock.
+  pub fn frame(inout self, index: U32) io fails String -> Image {
+    let cfg = self.cfg
+    if index >= cfg.total_frames() { fail "viewport seek exceeds project duration" }
+    if cfg.input_video != "" { (inout self).seek_plate(to_int(index))? }
+    let t = to_f64(to_int(index)) / to_f64(to_int(cfg.fps))
+    let pulse = self.beats.pulse(t)
+    let energy = if cfg.audio && self.scene.tracks.len() > 0usize { pulse } else { audio_energy_at(t, cfg.duration) }
+    let sw = shockwave_at(t, drop_time(cfg.duration))
+    let wipe = breakdown_wipe_at(t, cfg.duration, cfg.breakdown && cfg.scene != "canvas")
+    let tase = cfg.scene == "tase"
+    let cam = if tase { eval_tase_camera(t, cfg.duration, sw) } else { eval_hero_camera(t, cfg.duration, sw) }
+    let split = wipe > 0.05 && self.art.split.len() > 0usize
+    if split != self.split {
+      if split { self.gpu.upload_overlay(self.art.split[0usize].pixels)? } else { self.gpu.upload_overlay(self.art.clean.pixels)? }
+      self.split = split
+    }
+    if self.layered { (inout self.layers).frame(self.scene, self.gpu, t, pulse)? }
+    let plate = cfg.input_video != "" || cfg.plate_image != "" || tase
+    let pc = build_push_constants(cfg, index, t, energy, sw, self.tx, self.ty, self.scale, wipe, cam, plate, !self.layered, false)
+    let data = (inout self.gpu).render_frame(pc, true)?
+    self.last = to_int(index)
+    Image(width: cfg.width, height: cfg.height, pixels: data)
+  }
+}

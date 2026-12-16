@@ -1,0 +1,611 @@
+module vector_search.hnsw
+
+@forbid(unsafe)
+
+use vector_search (Hit, normalization)
+use std.math (dot_f32, sqrt_f32, exp, sqrt)
+use std.rt (f32_bits, f32_from_bits, to_f32, to_f64, to_u32, to_u64, to_usize, wrapping_add, wrapping_mul)
+
+/// Reuse one scratch buffer per reader. Each block covers 64 row IDs.
+/// Reset only blocks visited by the previous search.
+pub struct HnswScratch {
+  seen: List[U64]
+  touched: List[U32]
+}
+
+impl HnswScratch {
+  pub fn new() -> HnswScratch {
+    HnswScratch(seen: List.empty(), touched: List.empty())
+  }
+
+  fn begin(inout self, rows: USize) {
+    while !self.touched.is_empty() {
+      let word = self.touched.pop() else panic("missing visited block")
+      self.seen[to_usize(word)] = 0u64
+    }
+    let blocks = (rows + 63usize) / 64usize
+    for _i in self.seen.len()..blocks { self.seen.push(0u64) }
+  }
+
+  @inline(always)
+  fn visit(inout self, row: USize) -> Bool {
+    let word = row / 64usize
+    let bit = 1u64 << to_u64(row % 64usize)
+    let prior = self.seen[word]
+    if prior & bit != 0u64 { return false }
+    if prior == 0u64 { self.touched.push(to_u32(word)) }
+    self.seen[word] = prior | bit
+    true
+  }
+}
+
+// Pack a finite F32 score and a reversed row ID into an unsigned rank.
+// IEEE magnitudes increase with the value for positives and decrease for
+// negatives. Folding the sign here makes ties and both heaps integer-only.
+@inline(always)
+fn rank(row: USize, score: F32) -> U64 {
+  let bits = f32_bits(score)
+  let mag = bits & 0x7fffffffu32
+  let key = if score < 0.0f32 { 0x80000000u32 - mag } else { 0x80000000u32 + mag }
+  (to_u64(key) << 32u64) | (0xffffffffu64 - to_u64(row))
+}
+
+@inline(always)
+fn row_id(item: U64) -> USize { to_usize(0xffffffffu64 - (item & 0xffffffffu64)) }
+
+fn unpack_score(item: U64) -> F32 {
+  let key = to_u32(item >> 32u64)
+  let bits = if key < 0x80000000u32 { 0x80000000u32 | (0x80000000u32 - key) } else { key - 0x80000000u32 }
+  f32_from_bits(bits)
+}
+
+// The frontier holds ranks, the retained set holds inverted ranks.
+fn enqueue(inout heap: List[U64], item: U64) {
+  var i = heap.len()
+  (inout heap).push(item)
+  while i > 0usize {
+    let parent = (i - 1usize) / 2usize
+    if heap[parent] >= item { break }
+    heap[i] = heap[parent]
+    i = parent
+  }
+  heap[i] = item
+}
+
+fn replace_root(inout heap: List[U64], item: U64, end: USize) {
+  var i = 0usize
+  while i < end / 2usize {
+    var child = i * 2usize + 1usize
+    if child + 1usize < end && heap[child + 1usize] > heap[child] { child += 1usize }
+    if heap[child] <= item { break }
+    heap[i] = heap[child]
+    i = child
+  }
+  heap[i] = item
+}
+
+// Retain a bounded set of the highest ranks as a max-heap of inverted keys.
+@inline(always)
+fn retain(inout best: List[U64], item: U64, limit: USize) -> Bool {
+  let key = item ^ REVERSE
+  if best.len() < limit {
+    enqueue(inout best, key)
+  } else if key < best[0usize] {
+    replace_root(inout best, key, limit)
+  } else { return false }
+  true
+}
+
+fn closest_first(inout inverted: List[U64]) {
+  var end = inverted.len()
+  while end > 1usize {
+    end -= 1usize
+    let worst = inverted[0usize]
+    replace_root(inout inverted, inverted[end], end)
+    inverted[end] = worst
+  }
+}
+
+// Only stop early in dense graphs, and only after finding enough hits.
+const CLUSTER_GAP: F32 = 0.25f32
+const REVERSE: U64 = 0xffffffffffffffffu64
+
+fn unit_vector(ref v: List[F64], width: USize) fails String -> List[F32] {
+  let (scale, inverse) = normalization(v, width)?
+  var unit: List[F32] = List.empty()
+  for i in 0usize..width { unit.push(to_f32((v[i] / scale) * inverse)) }
+  unit
+}
+
+// Use the same reduction for graph construction, pruning and queries.
+@inline(always)
+fn similarity(ref a: List[F32], left: USize, ref b: List[F32], right: USize, width: USize) -> F32 {
+  bound(dot_f32(a, left, b, right, width))
+}
+
+@inline(always)
+fn bound(dot: F32) -> F32 {
+  if dot > 1.0f32 { 1.0f32 } else if dot < -1.0f32 { -1.0f32 } else { dot }
+}
+
+// Each row starts with a degree and 2*M neighbor slots. Only promoted rows
+// have upper layers, each with a degree and M slots.
+struct Graph {
+  width: USize
+  m: USize
+  values: List[F32]
+  offsets: List[USize]
+  edges: List[U32]
+}
+
+impl Graph {
+  @inline(always)
+  fn start(ref self, row: USize, level: USize) -> USize {
+    if level == 0usize { return self.offsets[row] }
+    self.offsets[row] + self.m + level * (self.m + 1usize)
+  }
+
+  @inline(always)
+  fn score(ref self, row: USize, ref q: List[F32]) -> U64 {
+    rank(row, similarity(self.values, row * self.width, q, 0usize, self.width))
+  }
+
+  @inline(always)
+  fn between(ref self, a: USize, b: USize) -> F32 {
+    similarity(self.values, a * self.width, self.values, b * self.width, self.width)
+  }
+
+  fn greedy(ref self, ref q: List[F32], start: U64, level: USize) -> U64 {
+    var best = start
+    loop {
+      let row = row_id(best)
+      let base = self.start(row, level)
+      let count = to_usize(self.edges[base])
+      for j in 0usize..count {
+        let next = self.score(to_usize(self.edges[base + 1usize + j]), q)
+        if next > best { best = next }
+      }
+      if row_id(best) == row { return best }
+    }
+  }
+
+  fn layer(ref self, ref q: List[F32], start: U64, level: USize, ef: USize,
+    required: USize, inout scratch: HnswScratch) -> List[U64] {
+    scratch.begin(self.offsets.len())
+    let _ = scratch.visit(row_id(start))
+    var lower = -2.0f32
+    var frontier: List[U64] = List.empty()
+    var best: List[U64] = List.empty()
+    frontier.push(start)
+    best.push(start ^ REVERSE)
+    var peak = start
+    while !frontier.is_empty() {
+      let current = frontier[0usize]
+      if best.len() == ef && current < (best[0usize] ^ REVERSE) { break }
+      if required != 0usize {
+        if current > peak { peak = current }
+        if best.len() >= required && unpack_score(current) < unpack_score(peak) - CLUSTER_GAP { break }
+      }
+      let last = frontier.pop() else panic("empty frontier")
+      let size = frontier.len()
+      if size != 0usize { replace_root(inout frontier, last, size) }
+      let base = self.start(row_id(current), level)
+      let count = to_usize(self.edges[base])
+      for j in 0usize..count {
+        let row = to_usize(self.edges[base + 1usize + j])
+        if !scratch.visit(row) { continue }
+        let dot = dot_f32(self.values, row * self.width, q, 0usize, self.width)
+        if dot < lower { continue }
+        let candidate = rank(row, bound(dot))
+        if !retain(inout best, candidate, ef) { continue }
+        if best.len() == ef { lower = threshold(best[0usize]) }
+        // Discard stale entries in bulk. At most ef can still qualify.
+        if frontier.len() >= ef * 2usize {
+          var filtered: List[U64] = List.empty()
+          for i in 0usize..frontier.len() {
+            let f = frontier[i]
+            if f >= (best[0usize] ^ REVERSE) { enqueue(inout filtered, f) }
+          }
+          frontier = filtered
+        }
+        enqueue(inout frontier, candidate)
+      }
+    }
+    closest_first(inout best)
+    best
+  }
+
+  fn scan(ref self, ref q: List[F32], k: USize) -> List[U64] {
+    var best: List[U64] = List.empty()
+    for i in 0usize..self.offsets.len() {
+      let _ = retain(inout best, self.score(i, q), k)
+    }
+    closest_first(inout best)
+    best
+  }
+
+  // Diversify outgoing links by rejecting candidates closer to an already
+  // selected neighbor than to the center. This preserves longer routes.
+  fn diversify(inout self, base: USize, ref candidates: List[U64], limit: USize) {
+    var count = 0usize
+    for i in 0usize..candidates.len() {
+      let item = candidates[i] ^ REVERSE
+      let score = unpack_score(item)
+      let row = row_id(item)
+      var keep = true
+      for j in 0usize..count {
+        let neighbor = to_usize(self.edges[base + 1usize + j])
+        if self.between(row, neighbor) > score {
+          keep = false
+          break
+        }
+      }
+      if keep {
+        self.edges[base + 1usize + count] = to_u32(row)
+        count += 1usize
+        if count == limit { break }
+      }
+    }
+    self.edges[base] = to_u32(count)
+  }
+
+  fn connect(inout self, row: USize, level: USize, ref candidates: List[U64]) {
+    let base = self.start(row, level)
+    self.diversify(base, candidates, self.m)
+    let cap = if level == 0usize { self.m * 2usize } else { self.m }
+    let count = to_usize(self.edges[base])
+    for j in 0usize..count {
+      let neighbor = to_usize(self.edges[base + 1usize + j])
+      let other = self.start(neighbor, level)
+      let size = to_usize(self.edges[other])
+      if size < cap {
+        self.edges[other + size + 1usize] = to_u32(row)
+        self.edges[other] = to_u32(size + 1usize)
+      } else {
+        var choices: List[U64] = List.empty()
+        for i in 0usize..size {
+          let id = to_usize(self.edges[other + 1usize + i])
+          enqueue(inout choices, rank(id, self.between(neighbor, id)) ^ REVERSE)
+        }
+        enqueue(inout choices, rank(row, self.between(neighbor, row)) ^ REVERSE)
+        closest_first(inout choices)
+        self.diversify(other, choices, cap)
+      }
+    }
+  }
+}
+
+// SplitMix64 drives geometric promotion with probability 1/M per level.
+// A fixed cap bounds allocation even for a run of zero digits.
+fn random_level(inout seed: U64, m: USize) -> USize {
+  seed = wrapping_add(seed, 0x9e3779b97f4a7c15u64)
+  var z = seed
+  z = wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+  z = wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+  z = z ^ (z >> 31u64)
+  var level = 0usize
+  while level < 32usize && z % to_u64(m) == 0u64 {
+    level += 1usize
+    z = z / to_u64(m)
+  }
+  level
+}
+
+// Each graph vertex starts as a singleton. When a close match arrives,
+// move the original row into a contiguous inverted list. Its representative
+// in the graph then tracks the normalized centroid.
+struct Leaf {
+  first: USize
+  ids: List[U32]
+  vectors: List[F32]
+}
+
+impl Leaf {
+  fn append(inout self, id: USize, ref data: List[F32], start: USize, width: USize) {
+    self.ids.push(to_u32(id))
+    for j in 0usize..width { self.vectors.push(data[start + j]) }
+  }
+
+  // Refresh on powers of two. The total number of vectors reread over
+  // the life of a leaf is less than twice its final size.
+  fn center(ref self, inout centers: List[F32], start: USize, width: USize) {
+    let rows = self.ids.len()
+    var norm = 0.0f32
+    for i in 0usize..width {
+      var sum = 0.0f32
+      for j in 0usize..rows { sum += self.vectors[j * width + i] }
+      centers[start + i] = sum
+      norm += sum * sum
+    }
+    let scale = 1.0f32 / sqrt_f32(norm)
+    for i in 0usize..width { centers[start + i] *= scale }
+  }
+
+  fn gather(ref self, ref q: List[F32], center: U64, k: USize, inout best: List[U64]) {
+    if self.ids.is_empty() {
+      let _ = retain(inout best, rank(self.first, unpack_score(center)), k)
+      return
+    }
+    let width = q.len()
+    var lower = -2.0f32
+    if best.len() == k { lower = threshold(best[0usize]) }
+    var left = 0usize
+    for j in 0usize..self.ids.len() {
+      let score = dot_f32(self.vectors, left, q, 0usize, width)
+      left += width
+      if score >= lower {
+        let key = rank(to_usize(self.ids[j]), bound(score))
+        if retain(inout best, key, k) && best.len() == k { lower = threshold(best[0usize]) }
+      }
+    }
+  }
+}
+
+// In low dimensions random directions frequently have a high dot product.
+// Tighten the admission threshold using a spherical cap estimate, with
+// a minimum cosine of 0.6 even in very high dimensions.
+fn admission(width: USize) -> F32 {
+  if width <= 2usize { return 0.99999f32 }
+  let gate = sqrt(1.0 - exp(-24.0 / to_f64(width - 1usize)))
+  if gate > 0.6 { to_f32(gate) } else { 0.6f32 }
+}
+
+// A dot product rounded just below -1 still ties a clamped score of -1.
+fn threshold(worst: U64) -> F32 {
+  let score = unpack_score(worst ^ REVERSE)
+  if score == -1.0f32 { -2.0f32 } else { score }
+}
+
+/// Append-only HNSW over singletons and compact lists of nearby vectors.
+pub struct HnswIndex {
+  graph: Graph
+  breadth: USize
+  seed: U64
+  entry: USize
+  top: USize
+  scratch: HnswScratch
+  leaves: List[Leaf]
+  rows: USize
+  payload: USize
+  gate: F32
+  capacity: USize
+}
+
+impl HnswIndex {
+  pub fn new(dimensions: USize, m: USize, ef_construction: USize, seed: U64) fails String -> HnswIndex {
+    if dimensions == 0usize { fail "dimensions must be positive" }
+    if m < 2usize || m > 64usize { fail "m must be between 2 and 64" }
+    if ef_construction < m { fail "ef_construction must be at least m" }
+    let graph = Graph(width: dimensions, m: m, values: List.empty(), offsets: List.empty(), edges: List.empty())
+    // Limit each leaf to 1,024 rows and 256 KiB of vector data.
+    let slots = 65536usize / dimensions
+    let capacity = if slots < 1024usize { slots } else { 1024usize }
+    HnswIndex(graph: graph, breadth: ef_construction, seed: seed, entry: 0usize,
+      top: 0usize, scratch: HnswScratch.new(), leaves: List.empty(), rows: 0usize,
+      payload: 0usize, gate: admission(dimensions), capacity: capacity)
+  }
+
+  pub fn len(ref self) -> USize { self.rows }
+  pub fn dimensions(ref self) -> USize { self.graph.width }
+
+  /// Logical bytes for vectors, graph slots, offsets and row IDs. Excludes scratch and spare capacity.
+  pub fn storage_bytes(ref self) -> USize {
+    (self.graph.values.len() + self.graph.edges.len()) * 4usize + self.leaves.len() * 16usize + self.payload
+  }
+
+  // Return the vertex count if a new vertex is needed. Scan small graphs
+  // directly, otherwise start with greedy descent and inspect nearby open
+  // leaves if the closest one is full.
+  fn placement(ref self, ref q: List[F32]) -> USize {
+    let nodes = self.leaves.len()
+    if nodes == 0usize || self.capacity <= 1usize { return nodes }
+    let width = self.graph.width
+    var best = self.gate
+    var target = nodes
+    if nodes <= self.breadth {
+      for i in 0usize..nodes {
+        if self.leaves[i].ids.len() >= self.capacity { continue }
+        let score = dot_f32(self.graph.values, i * width, q, 0usize, width)
+        if score > best {
+          best = score
+          target = i
+        }
+      }
+      return target
+    }
+    var next = self.graph.score(self.entry, q)
+    var layer = self.top
+    loop {
+      next = self.graph.greedy(q, next, layer)
+      if layer == 0usize { break }
+      layer -= 1usize
+    }
+    if unpack_score(next) <= best { return nodes }
+    let nearest = row_id(next)
+    if self.leaves[nearest].ids.len() < self.capacity { return nearest }
+    let start = self.graph.start(nearest, 0usize)
+    let degree = to_usize(self.graph.edges[start])
+    for i in 0usize..degree {
+      let node = to_usize(self.graph.edges[start + 1usize + i])
+      if self.leaves[node].ids.len() >= self.capacity { continue }
+      let score = dot_f32(self.graph.values, node * width, q, 0usize, width)
+      if score > best {
+        best = score
+        target = node
+      }
+    }
+    target
+  }
+
+  fn attach(inout self, target: USize, id: USize, ref q: List[F32]) {
+    let width = self.graph.width
+    let left = target * width
+    if self.leaves[target].ids.is_empty() {
+      let first = self.leaves[target].first
+      let original = self.graph.values
+      (inout self.leaves[target]).append(first, original, left, width)
+      self.payload += 4usize * (width + 1usize)
+    }
+    (inout self.leaves[target]).append(id, q, 0usize, width)
+    self.payload += 4usize * (width + 1usize)
+    let size = self.leaves[target].ids.len()
+    if (size & (size - 1usize)) == 0usize {
+      let leaf = self.leaves[target]
+      leaf.center(inout self.graph.values, left, width)
+    }
+  }
+
+  /// Append a vector and return its zero-based row ID. Invalid rows do not advance the seed.
+  pub fn insert(inout self, ref vector: List[F64]) fails String -> USize {
+    let id = self.rows
+    if id >= 0xffffffffusize { fail "graph row limit reached" }
+    let q = unit_vector(vector, self.graph.width)?
+    let m = self.graph.m
+    let row = self.graph.offsets.len()
+    self.rows += 1usize
+    let target = self.placement(q)
+    if target < row {
+      self.attach(target, id, q)
+      return id
+    }
+    self.leaves.push(Leaf(first: id, ids: List.empty(), vectors: List.empty()))
+    let height = random_level(inout self.seed, m)
+    let base = self.graph.edges.len()
+    self.graph.offsets.push(base)
+    for i in 0usize..q.len() { self.graph.values.push(q[i]) }
+    let slots = 2usize * m + 1usize + height * (m + 1usize)
+    for _i in 0usize..slots { self.graph.edges.push(0u32) }
+    if row > 0usize {
+      var current = self.graph.score(self.entry, q)
+      var level = self.top
+      while level > height {
+        current = self.graph.greedy(q, current, level)
+        level -= 1usize
+      }
+      let ef = if self.breadth < row { self.breadth } else { row }
+      loop {
+        let candidates = self.graph.layer(q, current, level, ef, 0usize, inout self.scratch)
+        current = candidates[0usize] ^ REVERSE
+        self.graph.connect(row, level, candidates)
+        if level == 0usize { break }
+        level -= 1usize
+      }
+    }
+    if height > self.top {
+      self.top = height
+      self.entry = row
+    }
+    id
+  }
+
+  /// Larger ef explores more routes. Use search_with to reuse visited blocks.
+  pub fn search(ref self, ref vector: List[F64], k: USize, ef: USize) fails String -> List[Hit] {
+    var scratch = HnswScratch.new()
+    self.search_with(vector, k, ef, inout scratch)?
+  }
+
+  pub fn search_with(ref self, ref vector: List[F64], k: USize, ef: USize, inout scratch: HnswScratch) fails String -> List[Hit] {
+    if ef < k { fail "ef must be at least k" }
+    let q = unit_vector(vector, self.graph.width)?
+    let rows = self.len()
+    if rows == 0usize || k == 0usize { return List.empty() }
+    let count = if k < rows { k } else { rows }
+    let nodes = self.leaves.len()
+    let dense = rows / nodes >= self.graph.m
+    var hits: List[U64] = List.empty()
+    if ef >= nodes {
+      // All representatives fit in the beam. Score them directly.
+      let keep = if nodes == rows { count } else { nodes }
+      hits = self.graph.scan(q, keep)
+    } else {
+      var current = self.graph.score(self.entry, q)
+      var level = self.top
+      while level > 0usize {
+        current = self.graph.greedy(q, current, level)
+        level -= 1usize
+      }
+      let required = if dense { count } else { 0usize }
+      hits = self.graph.layer(q, current, 0usize, ef, required, inout scratch)
+      // Pruning can disconnect a component. Keep enough representatives
+      // to return the requested number of results even on degenerate data.
+      if hits.len() < count { hits = self.graph.scan(q, count) }
+    }
+    if nodes < rows {
+      var best: List[U64] = List.empty()
+      let cutoff = unpack_score(hits[0usize] ^ REVERSE) - CLUSTER_GAP
+      for j in 0usize..hits.len() {
+        let key = hits[j] ^ REVERSE
+        if dense && ef < rows && best.len() >= count && unpack_score(key) < cutoff { break }
+        self.leaves[row_id(key)].gather(q, key, count, inout best)
+      }
+      closest_first(inout best)
+      hits = best
+    }
+    var result: List[Hit] = List.empty()
+    for i in 0usize..count {
+      let item = hits[i] ^ REVERSE
+      result.push(Hit(row: row_id(item), score: to_f64(unpack_score(item))))
+    }
+    result
+  }
+}
+
+test "packed ranks order signed scores and break ties by row" {
+  assert rank(3usize, -1.0f32) < rank(4usize, -0.5f32)
+  assert rank(3usize, -0.5f32) < rank(4usize, -0.0f32)
+  assert rank(3usize, -0.0f32) == rank(3usize, 0.0f32)
+  assert rank(3usize, 0.0f32) < rank(4usize, 0.25f32)
+  assert rank(3usize, 1.0f32) > rank(4usize, 1.0f32)
+  let key = rank(0xfffffffeusize, -0.125f32)
+  assert row_id(key) == 0xfffffffeusize && unpack_score(key) == -0.125f32
+}
+
+test "all links point to distinct rows present on the same layer" {
+  var index = HnswIndex.new(3usize, 4usize, 16usize, 17u64) else panic("new")
+  for i in 1usize..386usize {
+    var v: List[F64] = List.empty()
+    v.push(to_f64(i % 17usize))
+    v.push(to_f64(i % 29usize))
+    v.push(1.0)
+    assert index.insert(v).is_ok()
+  }
+  let graph = index.graph
+  let rows = graph.offsets.len()
+  assert index.top > 1usize && graph.values.len() == 3usize * rows
+  for row in 0usize..rows {
+    let end = if row + 1usize < rows { graph.offsets[row + 1usize] } else { graph.edges.len() }
+    var level = 0usize
+    while graph.start(row, level) < end {
+      let base = graph.start(row, level)
+      let cap = if level == 0usize { graph.m * 2usize } else { graph.m }
+      let degree = to_usize(graph.edges[base])
+      assert degree <= cap
+      for j in 0usize..degree {
+        let neighbor = to_usize(graph.edges[base + 1usize + j])
+        assert neighbor < rows && neighbor != row
+        let stop = if neighbor + 1usize < rows { graph.offsets[neighbor + 1usize] } else { graph.edges.len() }
+        assert graph.start(neighbor, level) < stop
+        for p in 0usize..j { assert to_usize(graph.edges[base + 1usize + p]) != neighbor }
+      }
+      level += 1usize
+    }
+    assert graph.start(row, level) == end && level <= index.top + 1usize
+    if row == index.entry { assert level == index.top + 1usize }
+  }
+}
+
+test "a full leaf starts another vertex and keeps each original ID" {
+  var index = HnswIndex.new(64usize, 8usize, 24usize, 123u64) else panic("new")
+  var v: List[F64] = List.empty()
+  for i in 1usize..65usize { v.push(to_f64(i)) }
+  for i in 0usize..1025usize {
+    let id = index.insert(v) else panic("insert")
+    assert id == i
+  }
+  assert index.leaves.len() == 2usize && index.graph.offsets.len() == 2usize
+  assert index.leaves[0usize].ids.len() == 1024usize
+  assert index.leaves[1usize].ids.is_empty() && index.leaves[1usize].first == 1024usize
+  let all = index.search(v, 1025usize, 1025usize) else panic("full")
+  assert all.len() == 1025usize
+  for i in 0usize..all.len() { assert all[i].row == i }
+}

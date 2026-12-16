@@ -1,0 +1,218 @@
+module sweat_mcp.live
+
+use std.env (var_opt)
+use std.fs (exists, is_dir, is_file, is_symlink, read_link, read_bounded, write_string)
+use std.json (JsonDoc, parse_unique_bounded, J_OBJ)
+use std.os (TempDir)
+use std.path (basename, join, dirname)
+use std.rt (to_usize)
+use std.unicode (to_uppercase)
+use sweat_mcp.process (run, OUTPUT_LIMIT, LARGE_OUTPUT_LIMIT, output_limit)
+use sweat_mcp.workflow (workflow, feature_args, lint_args, target_arg, incremental_args)
+
+/// Read a string, returning an empty string for an omitted argument.
+pub fn opt(ref args: JsonDoc, name: String) fails String -> String {
+  let id = args.obj_get(args.root,name) else { return "" }
+  let value = args.as_str(id) else { fail "Expected string argument: {name}" }
+  value
+}
+
+/// Read an optional boolean without coercing a string or number.
+pub fn flag(ref args: JsonDoc, name: String) fails String -> Bool {
+  let id = args.obj_get(args.root,name) else { return false }
+  let value = args.as_bool(id) else { fail "{name} must be a boolean." }
+  value
+}
+
+// Expand links before processing .., as the kernel would. Count across
+// the entire resolution so link cycles and long chains fail closed.
+fn resolve(path: String, inout links: Int) io fails String -> String {
+  if !path.starts_with("/") || path.len() > 4095usize || path.contains("\0") { fail "invalid path" }
+  var result = "/"
+  for part in path.split("/") {
+    if part.is_empty() || part == "." { continue }
+    if part == ".." {
+      result = dirname(result)
+      continue
+    }
+    let next = join(result,part)
+    if next.len() > 4095usize { fail "path too long" }
+    if is_symlink(next) {
+      links += 1
+      if links > 40 { fail "too many symbolic links" }
+      let dest = read_link(next) else { fail "cannot resolve symbolic link" }
+      if dest.len() >= 4095usize { fail "link target too long" }
+      result = resolve(join(result,dest),inout links)?
+    } else { result = next }
+  }
+  result
+}
+
+/// Resolve a local path relative to the server working directory.
+pub fn canonical(path: String) io fails String -> String {
+  let cwd = read_link("/proc/self/cwd") else { fail "cannot determine working directory" }
+  var links = 0
+  if path == "~" || path.starts_with("~/") {
+    let home = var_opt("HOME") else { fail "cannot determine home directory" }
+    return resolve(home + path.slice(1usize,path.len()),inout links)?
+  }
+  resolve(join(cwd,path),inout links)?
+}
+
+/// Test containment for previously resolved absolute paths.
+pub fn inside(path: String, root: String) -> Bool {
+  root == "/" || path == root || path.starts_with(root + "/")
+}
+
+/// Return the canonical directory permitted for writes.
+pub fn write_root() io fails String -> String {
+  let root = canonical(var_opt("SWEAT_MCP_ROOT") else ".")?
+  if !is_dir(root) { fail "invalid SWEAT_MCP_ROOT" }
+  root
+}
+
+/// Resolve only the parent so even a dangling link at the destination is
+/// refused. A writer must still publish the result without replacement.
+pub fn create_target(raw: String) io fails String -> String {
+  let name = basename(raw)
+  if name.is_empty() || name == "." || name == ".." || name == "/" || raw.contains("\0") || raw.len() > 4095usize {
+    fail "invalid output path"
+  }
+  let parent = canonical(dirname(raw))?
+  if !inside(parent,write_root()?) { fail "output path is outside the permitted root" }
+  if !is_dir(parent) { fail "output parent must be an existing directory" }
+  let path = join(parent,name)
+  if exists(path) || is_symlink(path) { fail "output already exists: {path}" }
+  path
+}
+
+/// Validate an existing write target and any package source directory.
+pub fn write_target(raw: String) io fails String -> String {
+  checked_path(raw,false)?
+}
+
+fn checked_path(raw: String, package_only: Bool) io fails String -> String {
+  let root = write_root()?
+  let path = canonical(raw)?
+  if !inside(path,root) { fail "path {raw} is outside the permitted root {root}" }
+  if is_file(path) { return path }
+  if !is_dir(path) { fail "expected a regular file or directory" }
+  let manifest = join(path,"sweat.json")
+  if is_symlink(manifest) { fail "refusing symlinked manifest {manifest}" }
+  if !is_file(manifest) { return path }
+  let raw_manifest = read_bounded(manifest,1048576usize) else { fail "cannot read sweat.json" }
+  let doc = parse_unique_bounded(raw_manifest,65536usize) else { fail "invalid sweat.json" }
+  if doc.nodes[to_usize(doc.root)].kind != J_OBJ { fail "invalid sweat.json" }
+  // Workspace dispatch does not forward test --list, and can write more
+  // than one artifact. Require an individual package for these commands.
+  if package_only && (doc.obj_get(doc.root,"workspace") else -1) >= 0 {
+    fail "Select an individual package or file instead of the workspace root."
+  }
+  var src = "src"
+  match doc.obj_get(doc.root,"src") {
+    .some(id) {
+      let rel = doc.as_str(id) else { fail "invalid src in sweat.json" }
+      src = rel
+    }
+    .none {}
+  }
+  if src.trim().is_empty() || src.starts_with("/") { fail "invalid src in sweat.json" }
+  let source = canonical(join(path,src))?
+  if !inside(source,path) { fail "src in sweat.json escapes package root" }
+  path
+}
+
+fn invoke(exe: String, tool: String, target: String, ref args: JsonDoc, is_inline: Bool) io fails String -> String {
+  var cmd: List[String] = List.empty()
+  var lim = output_limit(OUTPUT_LIMIT)
+  if tool.starts_with("query:") {
+    let qname = tool.slice(6usize,tool.len())
+    cmd.push("query")
+    cmd.push(qname)
+    cmd.push(target)
+    let sym = opt(args,"symbol")?.trim()
+    if !sym.is_empty() {
+      if sym.contains("\0") || sym.starts_with("-") || sym.len() > 512usize { fail "invalid symbol" }
+      cmd.push(sym)
+    } else if qname == "effect_set" || qname == "failure_points" || qname == "callers" || qname == "callees" {
+      fail "Missing required argument: symbol"
+    }
+    lim = output_limit(LARGE_OUTPUT_LIMIT)
+  } else {
+    cmd.push(tool)
+    cmd.push(target)
+    if tool == "fmt" {
+      if flag(args,"check")? { cmd.push("--check") }
+      if !is_inline && flag(args,"workspace")? { cmd.push("--workspace") }
+    } else {
+      cmd.push("--json")
+      if tool == "check" && !is_inline { incremental_args(inout cmd,target)? }
+      if tool == "inspect" { lim = output_limit(LARGE_OUTPUT_LIMIT) }
+      if tool == "fix" && !flag(args,"apply")? { cmd.push("--dry-run") }
+      if flag(args,"workspace")? { cmd.push("--workspace") }
+      if tool == "check" || tool == "lint" { target_arg(inout cmd,args)? }
+      if tool == "lint" && flag(args,"deny_warnings")? { cmd.push("--deny-warnings") }
+      if tool != "inspect" { lint_args(inout cmd,args)? }
+      feature_args(inout cmd,args)?
+    }
+  }
+  let result = run(exe,cmd,lim,"")?
+  let text = (result.stdout + "\n" + result.stderr).trim()
+  if !result.success {
+    if text.is_empty() { fail "sweat {tool} failed" }
+    fail text
+  }
+  if text.is_empty() && tool == "check" { return "{\"ok\":true,\"diagnostics\":[]}" }
+  if text.is_empty() && tool == "lint" { return "{\"ok\":true}" }
+  if text.is_empty() && tool == "fmt" { return "formatted cleanly" }
+  text
+}
+
+fn inline_source(exe: String, tool: String, ref args: JsonDoc, source: String) io fails String -> String {
+  let temp = TempDir.new("sweat_mcp_") else { fail "cannot create temporary directory" }
+  let target = join(temp.path,"snippet.swt")
+  write_string(target,source) else { fail "cannot create temporary source file" }
+  let result = invoke(exe,tool,target,args,true)?
+  if tool == "fmt" && !flag(args,"check")? {
+    let formatted = read_bounded(target,8388608usize) else { fail "cannot read formatted source" }
+    return formatted
+  }
+  result
+}
+
+/// Route a compiler command selected from the MCP catalog.
+pub fn live(exe: String, tool: String, ref args: JsonDoc) io fails String -> String {
+  if tool == "explain" {
+    let code = to_uppercase(opt(args,"code")?.trim())
+    if code.len() > 64usize || code.starts_with("-") || code.contains("\0") { fail "invalid diagnostic code" }
+    var cmd: List[String] = List.empty()
+    cmd.push("explain")
+    cmd.push(code)
+    let result = run(exe,cmd,output_limit(OUTPUT_LIMIT),"")?
+    if result.success && !result.stdout.trim().is_empty() { return result.stdout.trim() }
+    if !result.stderr.trim().is_empty() { fail result.stderr.trim() }
+    fail "Unknown diagnostic code: {code}"
+  }
+  if tool == "check" || tool == "fmt" {
+    // Even an empty snippet is inline. Never fall through to a file edit
+    // just because the caller removed the last line from a document.
+    if (args.obj_get(args.root,"source") else -1) >= 0 {
+      return inline_source(exe,tool,args,opt(args,"source")?)?
+    }
+  }
+  if tool == "doctor" { return workflow(exe,tool,"",args)? }
+  let raw = opt(args,"path")?.trim()
+  if raw.is_empty() { fail "Missing required argument: path" }
+  if raw.contains("\0") || raw.len() > 4095usize { fail "invalid path" }
+  // Use an absolute operand so a filename cannot become a compiler flag.
+  if tool == "init" { return workflow(exe,tool,create_target(raw)?,args)? }
+  if tool == "build" || tool == "verify" || tool == "run" || tool == "bench" || tool == "test" {
+    return workflow(exe,tool,checked_path(raw,true)?,args)?
+  }
+  if tool == "fmt" || tool == "fix" || tool == "check" || tool == "lint" || tool == "inspect" || tool.starts_with("query:") {
+    let needs_write = (tool == "fmt" && !flag(args,"check")?) || tool == "fix"
+    let path = if needs_write { write_target(raw)? } else { canonical(raw)? }
+    return invoke(exe,tool,path,args,false)?
+  }
+  workflow(exe,tool,canonical(raw)?,args)?
+}

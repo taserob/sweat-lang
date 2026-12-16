@@ -1,0 +1,204 @@
+module chart_input.pginput
+
+use chart_input.input (Groups, MAX_ROWS, number)
+use charts (Dashboard)
+use postgres (Client, Query, Results, Transaction)
+use std.fs (is_file, read_bounded)
+use std.io (read_vectored)
+use std.json (JsonDoc, parse_unique_bounded, J_ARR, J_NULL, J_OBJ)
+use std.os (isatty, poll_fd)
+use std.path (dirname, join)
+use std.pqc (secure_zero)
+use std.rt (to_i32, to_int, to_u32, to_usize, zeroed_bytes)
+use std.time (monotonic_ns)
+
+const BATCH: USize = 4096usize
+const SECRET_LIMIT: USize = 259usize
+const CONFIG_ERROR: String = "invalid PostgreSQL config: expected socket, peer_uid, user, database, sql and optional params, max_rows"
+const SECRET_ERROR: String = "provide one PostgreSQL password on private stdin (1-256 printable ASCII bytes)"
+const SCHEMA_ERROR: String = "expected three non-null PostgreSQL columns named category, series, value"
+
+struct Settings {
+  socket: String
+  uid: U32
+  user: String
+  database: String
+  statement: Query
+  limit: USize
+}
+
+fn required(ref doc: JsonDoc, name: String) fails String -> String {
+  let id = doc.obj_get(doc.root, name) else { fail CONFIG_ERROR }
+  let value = doc.as_str(id) else { fail CONFIG_ERROR }
+  if value.is_empty() || value.contains("\0") { fail CONFIG_ERROR }
+  value
+}
+
+// This is a guard against loading the wrong file. The file and its
+// directory must be trusted, including any functions called by the SQL.
+fn select_query(ref sql: String) -> Bool {
+  var n = 0usize
+  while n < sql.len() && n <= 6usize {
+    let c = sql.byte_at(n)
+    if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { break }
+    n += 1usize
+  }
+  let verb = sql.slice(0usize, n).to_lower()
+  (verb == "select" || verb == "with") && !sql.contains("\0")
+}
+
+fn settings(path: String) io fails String -> Settings {
+  if !is_file(path) { fail "expected a PostgreSQL config file" }
+  let raw = read_bounded(path, 65536usize) else { fail "cannot read PostgreSQL config (64 KiB maximum)" }
+  // One root, up to seven fields and at most 256 bound parameters.
+  let doc = parse_unique_bounded(raw, 264usize) else { fail CONFIG_ERROR }
+  let root = doc.nodes[to_usize(doc.root)]
+  if root.kind != J_OBJ { fail CONFIG_ERROR }
+  for key in root.keys {
+    match key {
+      "socket" | "peer_uid" | "user" | "database" | "sql" | "params" | "max_rows" {}
+      _ { fail CONFIG_ERROR }
+    }
+  }
+  let params = doc.obj_get(doc.root, "params")
+  let socket = required(doc, "socket")?
+  let user = required(doc, "user")?
+  let database = required(doc, "database")?
+  let uid_key = doc.obj_get(doc.root, "peer_uid") else { fail CONFIG_ERROR }
+  let uid = doc.as_int(uid_key) else { fail CONFIG_ERROR }
+  if !socket.starts_with("/") || socket.len() > 107usize || user.len() > 63usize || database.len() > 63usize || uid < 0 || uid > 4294967294 {
+    fail CONFIG_ERROR
+  }
+  var limit = MAX_ROWS
+  match doc.obj_get(doc.root, "max_rows") {
+    .some(id) {
+      let n = doc.as_int(id) else { fail CONFIG_ERROR }
+      if n <= 0 || to_usize(n) > MAX_ROWS { fail CONFIG_ERROR }
+      limit = to_usize(n)
+    }
+    .none {}
+  }
+  let file = join(dirname(path), required(doc, "sql")?)
+  if !is_file(file) { fail "expected a trusted PostgreSQL query file" }
+  let source = read_bounded(file, 65536usize) else { fail "cannot read PostgreSQL query (64 KiB maximum)" }
+  let sql = source.trim()
+  if !select_query(sql) { fail "expected a trusted SELECT or WITH query" }
+  // The extended query protocol parses exactly one statement. Bind all
+  // external values independently of the trusted SQL text.
+  var statement = Query.new("DECLARE chart_rows NO SCROLL CURSOR FOR " + sql)
+  match params {
+    .some(id) {
+      if doc.nodes[to_usize(id)].kind != J_ARR || doc.arr_len(id) > 256usize { fail CONFIG_ERROR }
+      for i in 0usize..doc.arr_len(id) {
+        let item = doc.arr_get(id, i) else { fail CONFIG_ERROR }
+        if doc.nodes[to_usize(item)].kind == J_NULL { statement.bind_null() }
+        else {
+          let value = doc.as_str(item) else { fail CONFIG_ERROR }
+          if value.contains("\0") { fail CONFIG_ERROR }
+          statement.bind(value)
+        }
+      }
+    }
+    .none {}
+  }
+  Settings(socket: socket, uid: to_u32(uid), user: user, database: database, statement: statement, limit: limit)
+}
+
+// A fixed buffer prevents reallocations from leaving old copies of the
+// password in memory. Read through EOF to reject extra lines and oversize
+// secrets. The caller wipes the buffer even when this function fails.
+fn read_secret(inout parts: List[Bytes]) io fails String -> USize {
+  if isatty(0i32) { fail SECRET_ERROR }
+  let deadline = monotonic_ns() + 5000000000u64
+  var len = 0usize
+  while len < SECRET_LIMIT {
+    let now = monotonic_ns()
+    if now >= deadline { fail SECRET_ERROR }
+    let timeout = to_i32((deadline - now + 999999u64) / 1000000u64)
+    let ready = poll_fd(0i32, 1u16, timeout) else { fail SECRET_ERROR }
+    if ready == 0u16 { fail SECRET_ERROR }
+    let n = read_vectored(0, inout parts, len) else { fail SECRET_ERROR }
+    if n == 0usize { break }
+    len += n
+  }
+  if len > 0usize && parts[0usize][len - 1usize] == 10u8 {
+    len -= 1usize
+    if len > 0usize && parts[0usize][len - 1usize] == 13u8 { len -= 1usize }
+  }
+  if len == 0usize || len > 256usize { fail SECRET_ERROR }
+  for i in 0usize..len {
+    let c = parts[0usize][i]
+    if c < 32u8 || c > 126u8 { fail SECRET_ERROR }
+  }
+  len
+}
+
+fn connect(ref cfg: Settings) io fails String -> Client {
+  var parts: List[Bytes] = List.empty()
+  parts.push(zeroed_bytes(SECRET_LIMIT))
+  let n = read_secret(inout parts) else {
+    secure_zero(inout parts[0usize])
+    fail SECRET_ERROR
+  }
+  var password = zeroed_bytes(n)
+  for i in 0usize..n { password[i] = parts[0usize][i] }
+  secure_zero(inout parts[0usize])
+  let db = Client.unix(cfg.socket, cfg.uid, cfg.user, cfg.database, password, 5000u64) else {
+    secure_zero(inout password)
+    fail "PostgreSQL connection, peer verification or authentication failed"
+  }
+  secure_zero(inout password)
+  db
+}
+
+fn active(inout db: Client, ref request: Query) io fails String -> Results {
+  let result = db.query(request) else { fail "PostgreSQL query failed or exceeded a resource limit" }
+  if db.transaction() != Transaction.active { fail "unexpected PostgreSQL transaction state" }
+  result
+}
+
+fn collect(ref batch: Results, inout groups: Groups) fails String -> Unit {
+  if batch.columns.len() != 3usize { fail SCHEMA_ERROR }
+  let c = batch.column_index("category") else { fail SCHEMA_ERROR }
+  let s = batch.column_index("series") else { fail SCHEMA_ERROR }
+  let v = batch.column_index("value") else { fail SCHEMA_ERROR }
+  for row in batch.rows {
+    let category = row.values[c] else { fail SCHEMA_ERROR }
+    let series = row.values[s] else { fail SCHEMA_ERROR }
+    let raw = row.values[v] else { fail SCHEMA_ERROR }
+    let sample = number(raw) else { fail "expected a finite PostgreSQL chart value" }
+    if !groups.add(category, series, sample) { fail "invalid PostgreSQL chart label or group limit exceeded" }
+  }
+}
+
+pub(pkg) fn load_postgres(path: String) io fails String -> Dashboard {
+  let cfg = settings(path)?
+  var db = connect(cfg)?
+  let deadline = monotonic_ns() + 60000000000u64
+  let _ = active(inout db, Query.new("BEGIN READ ONLY"))?
+  let _ = active(inout db, Query.new("SET LOCAL search_path = pg_catalog, pg_temp"))?
+  let _ = active(inout db, Query.new("SET LOCAL statement_timeout = '4500ms'"))?
+  let _ = active(inout db, cfg.statement)?
+  var groups = Groups.new()
+  var count = 0usize
+  loop {
+    if monotonic_ns() >= deadline { fail "PostgreSQL chart import timed out" }
+    // Ask for at most one row beyond the limit, so a chart is never
+    // silently truncated. FETCH requires a literal integer count.
+    let remaining = cfg.limit - count
+    let amount = if remaining < BATCH { remaining + 1usize } else { BATCH }
+    let fetch = Query.new("FETCH FORWARD " + String.from_int(to_int(amount)) + " FROM chart_rows")
+    let batch = active(inout db, fetch)?
+    if batch.rows.len() > remaining { fail "PostgreSQL chart row limit exceeded" }
+    collect(batch, inout groups)?
+    count += batch.rows.len()
+    if batch.rows.len() < amount { break }
+  }
+  // On earlier errors Client's resource drop closes the connection and
+  // PostgreSQL aborts the transaction. Never commit a chart query.
+  let done = db.query(Query.new("ROLLBACK")) else { fail "cannot finish PostgreSQL chart import" }
+  if done.command != "ROLLBACK" || db.transaction() != Transaction.idle { fail "unexpected PostgreSQL transaction state" }
+  db.close()
+  let board = groups.dashboard() else { fail "empty or invalid PostgreSQL chart" }
+  board
+}

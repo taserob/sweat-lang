@@ -1,0 +1,642 @@
+module dataframe.arrow
+
+// Little-endian Arrow IPC stream format. FlatBuffer offsets point forward
+// from their own slot. All tables below have an explicit, local vtable.
+use dataframe (DataFrame, Column, Kind)
+use std.rt (to_u64, to_usize, to_int, to_u8, f64_bits, f64_from_bits)
+use std.math (is_finite)
+use std.unicode (is_valid_utf8)
+
+const LIMIT: USize = 134217728usize
+const MAX_CELLS: USize = 8388608usize
+const MAX_TEXT: USize = 1048576usize
+
+fn aligned(n: USize, alignment: USize) -> USize {
+  (n + alignment - 1usize) / alignment * alignment
+}
+
+fn pad(inout b: Bytes, align: USize) {
+  while b.len() % align != 0usize { (inout b).push(0u8) }
+}
+
+fn word(inout b: Bytes, value: USize) {
+  var x = value
+  for _ in 0usize..4usize {
+    (inout b).push(to_u8(x & 255usize))
+    x = x >> 8usize
+  }
+}
+
+fn wide(inout b: Bytes, value: U64) {
+  var x = value
+  for _ in 0usize..8usize {
+    (inout b).push(to_u8(x & 255u64))
+    x = x >> 8u64
+  }
+}
+
+fn copy_text(inout b: Bytes, ref s: String) {
+  for i in 0usize..s.len() { (inout b).push(s.byte_at(i)) }
+}
+
+fn message(inout b: Bytes, tag: U8, target: USize, metadata: USize, body: USize) {
+  word(inout b, 4294967295usize)
+  word(inout b, metadata)
+  word(inout b, 16usize)
+  // Message(version, header_type, header, bodyLength)
+  word(inout b, 12usize + 24usize * 65536usize)
+  word(inout b, 4usize + 6usize * 65536usize)
+  word(inout b, 8usize + 16usize * 65536usize)
+  word(inout b, 12usize)
+  word(inout b, 4usize + to_usize(tag) * 65536usize)
+  word(inout b, target - 24usize)
+  word(inout b, 0usize)
+  wide(inout b, to_u64(body))
+}
+
+// Compute layout before serialization. Appending in order keeps the buffer
+// unique and avoids repeatedly copying the growing body for offset patches.
+fn field_length(kind: Kind, name_bytes: USize) -> USize {
+  let payload = match kind {
+    .integer { 20usize }
+    .real { 16usize }
+    .boolean { 8usize }
+    .text { 8usize }
+  }
+  32usize + aligned(name_bytes + 1usize, 4usize) + payload
+}
+
+fn write_schema(inout b: Bytes, ref frame: DataFrame) {
+  // Schema(endianness = Little, fields)
+  word(inout b, 8usize + 8usize * 65536usize)
+  word(inout b, 4usize * 65536usize)
+  word(inout b, 8usize)
+  word(inout b, 4usize)
+  word(inout b, frame.names.len())
+  var delta = frame.names.len() * 4usize + 12usize
+  for i in 0usize..frame.names.len() {
+    word(inout b, delta)
+    delta += field_length(frame.columns[i].kind, frame.names[i].len()) - 4usize
+  }
+  for i in 0usize..frame.names.len() {
+    // Field(name, nullable, type_type, type)
+    word(inout b, 12usize + 16usize * 65536usize)
+    word(inout b, 4usize + 8usize * 65536usize)
+    word(inout b, 9usize + 12usize * 65536usize)
+    word(inout b, 12usize)
+    word(inout b, 12usize)
+    let kind = frame.columns[i].kind
+    let tag = match kind {
+      .integer { 2usize }
+      .real { 3usize }
+      .text { 5usize }
+      .boolean { 6usize }
+    }
+    word(inout b, 1usize + tag * 256usize)
+    let name = frame.names[i]
+    let vt = if kind == Kind.integer || kind == Kind.real { 8usize } else { 4usize }
+    word(inout b, 8usize + aligned(name.len() + 1usize, 4usize) + vt)
+    word(inout b, name.len())
+    copy_text(inout b, name)
+    (inout b).push(0u8)
+    pad(inout b, 4usize)
+    if kind == Kind.integer {
+      word(inout b, 8usize + 12usize * 65536usize)
+      word(inout b, 4usize + 8usize * 65536usize)
+      word(inout b, 8usize)
+      word(inout b, 64usize)
+      word(inout b, 1usize)
+    } else if kind == Kind.real {
+      word(inout b, 6usize + 8usize * 65536usize)
+      word(inout b, 4usize)
+      word(inout b, 8usize)
+      word(inout b, 2usize)
+    } else {
+      word(inout b, 4usize + 4usize * 65536usize)
+      word(inout b, 4usize)
+    }
+  }
+  pad(inout b, 8usize)
+}
+
+fn bitmap(inout b: Bytes, ref rows: List[USize], ref col: Column, validity: Bool) {
+  var bits = 0u8
+  var shift = 0u8
+  for i in rows {
+    let set = if validity { col.present[i] != 0u8 } else { col.flags[i] }
+    if set { bits = bits | (1u8 << shift) }
+    shift += 1u8
+    if shift == 8u8 {
+      (inout b).push(bits)
+      bits = 0u8
+      shift = 0u8
+    }
+  }
+  if shift != 0u8 { (inout b).push(bits) }
+}
+
+struct Layout {
+  schema: USize
+  metadata: USize
+  body: USize
+  nulls: List[USize]
+  sizes: List[USize]
+}
+
+fn layout(ref frame: DataFrame) fails String -> Layout {
+  var schema = 60usize + 4usize * frame.columns.len()
+  var nulls: List[USize] = List.empty()
+  var sizes: List[USize] = List.empty()
+  let bitmap_bytes = (frame.len() + 7usize) / 8usize
+  for j in 0usize..frame.columns.len() {
+    let col = frame.columns[j]
+    schema += field_length(col.kind, frame.names[j].len())
+    var missing = 0usize
+    for i in frame.rows { if col.present[i] == 0u8 { missing += 1usize } }
+    (inout nulls).push(missing)
+    let mask = if missing == 0usize { 0usize } else { bitmap_bytes }
+    (inout sizes).push(mask)
+    match col.kind {
+      .boolean { (inout sizes).push(bitmap_bytes) }
+      .integer { (inout sizes).push(8usize * frame.len()) }
+      .real { (inout sizes).push(8usize * frame.len()) }
+      .text {
+        (inout sizes).push(4usize * (frame.len() + 1usize))
+        var bytes = 0usize
+        for i in frame.rows { bytes += col.strings[i].len() }
+        (inout sizes).push(bytes)
+      }
+    }
+  }
+  schema = aligned(schema, 8usize)
+  let metadata = 96usize + 16usize * (nulls.len() + sizes.len())
+  var body = 0usize
+  for n in sizes { body += aligned(n, 8usize) }
+  if schema + metadata + body + 24usize > LIMIT { fail "Arrow output too large" }
+  Layout(schema: schema, metadata: metadata, body: body, nulls: nulls, sizes: sizes)
+}
+
+fn write_batch(inout b: Bytes, ref frame: DataFrame, ref plan: Layout) {
+  message(inout b, 3u8, 56usize, plan.metadata, plan.body)
+  // RecordBatch(length, nodes, buffers)
+  word(inout b, 10usize + 24usize * 65536usize)
+  word(inout b, 8usize + 16usize * 65536usize)
+  word(inout b, 20usize)
+  word(inout b, 0usize)
+  word(inout b, 16usize)
+  word(inout b, 0usize)
+  wide(inout b, to_u64(frame.len()))
+  word(inout b, 12usize)
+  word(inout b, 16usize + 16usize * frame.columns.len())
+  word(inout b, 0usize)
+  word(inout b, frame.columns.len())
+  for missing in plan.nulls {
+    wide(inout b, to_u64(frame.len()))
+    wide(inout b, to_u64(missing))
+  }
+  word(inout b, 0usize)
+  word(inout b, plan.sizes.len())
+  var cursor = 0usize
+  for length in plan.sizes {
+    wide(inout b, to_u64(cursor))
+    wide(inout b, to_u64(length))
+    cursor += aligned(length, 8usize)
+  }
+  for j in 0usize..frame.columns.len() {
+    let col = frame.columns[j]
+    if plan.nulls[j] != 0usize {
+      bitmap(inout b, frame.rows, col, true)
+      pad(inout b, 8usize)
+    }
+    if col.kind == Kind.text {
+      var offset = 0usize
+      word(inout b, offset)
+      for i in frame.rows {
+        offset += col.strings[i].len()
+        word(inout b, offset)
+      }
+      pad(inout b, 8usize)
+    }
+    match col.kind {
+      .boolean { bitmap(inout b, frame.rows, col, false) }
+      .integer { for i in frame.rows { wide(inout b, to_u64(col.integers[i])) } }
+      .real { for i in frame.rows { wide(inout b, f64_bits(col.reals[i])) } }
+      .text { for i in frame.rows { copy_text(inout b, col.strings[i]) } }
+    }
+    pad(inout b, 8usize)
+  }
+}
+
+fn write_messages(inout b: Bytes, ref frame: DataFrame, ref plan: Layout) {
+  message(inout b, 1u8, 48usize, plan.schema, 0usize)
+  write_schema(inout b, frame)
+  write_batch(inout b, frame, plan)
+  word(inout b, 4294967295usize)
+  word(inout b, 0usize)
+}
+
+/// Encode the selected rows as a V5 IPC stream with one record batch.
+pub fn encode_stream(ref frame: DataFrame) fails String -> Bytes {
+  let plan = layout(frame)?
+  var b = Bytes.empty()
+  write_messages(inout b, frame, plan)
+  b
+}
+
+/// Encode a complete Arrow IPC file with the batch index in the footer.
+pub fn encode_file(ref frame: DataFrame) fails String -> Bytes {
+  let plan = layout(frame)?
+  let footer = plan.schema + 24usize
+  if plan.schema + plan.metadata + plan.body + 42usize + footer > LIMIT { fail "Arrow file too large" }
+  var b = Bytes.empty()
+  copy_text(inout b, "ARROW1")
+  pad(inout b, 8usize)
+  write_messages(inout b, frame, plan)
+  // Footer(version, schema, dictionaries = absent, recordBatches)
+  word(inout b, 16usize)
+  word(inout b, 12usize + 16usize * 65536usize)
+  word(inout b, 4usize + 8usize * 65536usize)
+  word(inout b, 12usize * 65536usize)
+  word(inout b, 12usize)
+  word(inout b, 4usize)
+  word(inout b, 48usize)
+  word(inout b, 8usize)
+  word(inout b, 0usize)
+  word(inout b, 1usize)
+  wide(inout b, to_u64(plan.schema + 16usize))
+  word(inout b, plan.metadata + 8usize)
+  word(inout b, 0usize)
+  wide(inout b, to_u64(plan.body))
+  write_schema(inout b, frame)
+  word(inout b, footer)
+  copy_text(inout b, "ARROW1")
+  b
+}
+
+// Primitive readers are called only after validating the containing range.
+fn u16(ref b: Bytes, p: USize) -> USize {
+  to_usize(b[p]) | (to_usize(b[p + 1usize]) << 8usize)
+}
+
+fn u32(ref b: Bytes, p: USize) -> USize {
+  u16(b, p) | (u16(b, p + 2usize) << 16usize)
+}
+
+fn u64(ref b: Bytes, p: USize) -> U64 {
+  to_u64(u32(b, p)) | (to_u64(u32(b, p + 4usize)) << 32u64)
+}
+
+// No length or offset in this subset can exceed the input limit. Narrow
+// before arithmetic to reject negative and oversized signed long fields.
+fn size64(ref b: Bytes, p: USize) fails String -> USize {
+  let n = u64(b, p)
+  if n > to_u64(LIMIT) { fail "invalid Arrow size" }
+  to_usize(n)
+}
+
+fn text_at(ref b: Bytes, at: USize, n: USize) fails String -> String {
+  if n > MAX_TEXT { fail "Arrow string too long" }
+  if n == 0usize { return "" }
+  var bytes = Bytes.empty()
+  for i in at..at + n { (inout bytes).push(b[i]) }
+  if !is_valid_utf8(bytes) { fail "invalid Arrow UTF-8" }
+  String.from_bytes(bytes)
+}
+
+struct Meta {
+  b: Bytes
+  lo: USize
+  hi: USize
+}
+
+struct Table {
+  pos: USize
+  length: USize
+  vt: USize
+  vt_length: USize
+}
+
+struct Vector {
+  pos: USize
+  count: USize
+}
+
+impl Meta {
+  fn target(ref self, pos: USize) fails String -> USize {
+    if pos < self.lo || pos + 4usize > self.hi { fail "missing Arrow reference" }
+    let delta = u32(self.b, pos)
+    if delta < 4usize || pos + delta + 4usize > self.hi { fail "invalid Arrow reference" }
+    pos + delta
+  }
+
+  fn table(ref self, reference: USize) fails String -> Table {
+    let p = self.target(reference)?
+    let delta = u32(self.b, p)
+    // FlatBuffers can reuse a vtable that appears after the table.
+    var vt = 0usize
+    if delta >= 2147483648usize {
+      vt = p + (4294967296usize - delta)
+    } else {
+      if delta > p - self.lo { fail "invalid Arrow vtable" }
+      vt = p - delta
+    }
+    if vt + 4usize > self.hi { fail "truncated Arrow vtable" }
+    let vlen = u16(self.b, vt)
+    let len = u16(self.b, vt + 2usize)
+    if vlen < 4usize || vlen % 2usize != 0usize || vt + vlen > self.hi { fail "invalid Arrow vtable size" }
+    if len < 4usize || p + len > self.hi { fail "invalid Arrow table size" }
+    if vt < p + len && p < vt + vlen { fail "overlapping Arrow vtable" }
+    Table(pos: p, length: len, vt: vt, vt_length: vlen)
+  }
+
+  fn slot(ref self, t: Table, id: USize, width: USize) fails String -> USize {
+    let index = 4usize + 2usize * id
+    if index >= t.vt_length { return 0usize }
+    let offset = u16(self.b, t.vt + index)
+    if offset == 0usize { return 0usize }
+    if offset < 4usize || offset + width > t.length { fail "invalid Arrow table field" }
+    t.pos + offset
+  }
+
+  fn scalar(ref self, t: Table, id: USize, width: USize) fails String -> USize {
+    let p = self.slot(t, id, width)?
+    if p == 0usize { return 0usize }
+    if width == 1usize { return to_usize(self.b[p]) }
+    if width == 2usize { return u16(self.b, p) }
+    if width == 4usize { return u32(self.b, p) }
+    size64(self.b, p)?
+  }
+
+  fn nested(ref self, t: Table, id: USize) fails String -> Table {
+    let slot = self.slot(t, id, 4usize)?
+    self.table(slot)?
+  }
+
+  fn vector(ref self, t: Table, id: USize, stride: USize) fails String -> Vector {
+    let slot = self.slot(t, id, 4usize)?
+    if slot == 0usize { return Vector(pos: 0usize, count: 0usize) }
+    let p = self.target(slot)?
+    let count = u32(self.b, p)
+    if count > (self.hi - p - 4usize) / stride { fail "invalid Arrow vector" }
+    Vector(pos: p + 4usize, count: count)
+  }
+
+  fn empty_vector(ref self, t: Table, id: USize) fails String -> Unit {
+    let v = self.vector(t, id, 1usize)?
+    if v.count != 0usize { fail "unsupported Arrow metadata or nested type" }
+  }
+
+  fn kind(ref self, t: Table) fails String -> Kind {
+    let tag = self.scalar(t, 2usize, 1usize)?
+    let payload = self.nested(t, 3usize)?
+    if tag == 2usize {
+      let width = self.scalar(payload, 0usize, 4usize)?
+      let signed = self.scalar(payload, 1usize, 1usize)?
+      if width == 64usize && signed == 1usize { return Kind.integer }
+    }
+    if tag == 3usize {
+      let precision = self.scalar(payload, 0usize, 2usize)?
+      if precision == 2usize { return Kind.real }
+    }
+    if tag == 5usize { return Kind.text }
+    if tag == 6usize { return Kind.boolean }
+    fail "unsupported Arrow type"
+  }
+
+  fn schema(ref self, t: Table, inout frame: DataFrame, inout nullable: List[Bool]) fails String -> Unit {
+    let endian = self.scalar(t, 0usize, 2usize)?
+    if endian != 0usize { fail "expected little-endian Arrow data" }
+    self.empty_vector(t, 2usize)?
+    self.empty_vector(t, 3usize)?
+    let fields = self.vector(t, 1usize, 4usize)?
+    if fields.count == 0usize || fields.count > 1024usize { fail "invalid Arrow column count" }
+    var seen: Map[String, Bool] = Map.empty()
+    var total = 0usize
+    for i in 0usize..fields.count {
+      let field = self.table(fields.pos + i * 4usize)?
+      let label = self.vector(field, 0usize, 1usize)?
+      total += label.count
+      if total > LIMIT / 2usize || label.count == 0usize { fail "invalid Arrow names" }
+      if label.pos + label.count >= self.hi || self.b[label.pos + label.count] != 0u8 { fail "invalid Arrow name" }
+      let name = text_at(self.b, label.pos, label.count)?
+      if seen.contains(name) || name.contains("\0") { fail "duplicate or invalid Arrow name" }
+      (inout seen).set(name, true)
+      let optional = self.scalar(field, 1usize, 1usize)?
+      if optional > 1usize { fail "invalid Arrow nullability" }
+      let dictionary = self.slot(field, 4usize, 4usize)?
+      if dictionary != 0usize { fail "unsupported Arrow dictionary" }
+      self.empty_vector(field, 5usize)?
+      self.empty_vector(field, 6usize)?
+      let kind = self.kind(field)?
+      (inout frame.names).push(name)
+      (inout frame.columns).push(Column.new(kind))
+      (inout nullable).push(optional == 1usize)
+    }
+  }
+}
+
+struct Buffer {
+  pos: USize
+  length: USize
+}
+
+fn buffer(ref b: Bytes, vector: Vector, index: USize, body: USize, end: USize, inout cursor: USize) fails String -> Buffer {
+  if index >= vector.count { fail "missing Arrow buffer" }
+  let p = vector.pos + 16usize * index
+  let offset = size64(b, p)?
+  let length = size64(b, p + 8usize)?
+  if offset % 8usize != 0usize || body + offset < cursor || body + offset + length > end {
+    fail "misaligned, overlapping or truncated Arrow buffer"
+  }
+  cursor = body + offset + length
+  Buffer(pos: body + offset, length: length)
+}
+
+fn bit(ref data: Bytes, buf: Buffer, index: USize) -> Bool {
+  let mask = 1u8 << to_u8(index % 8usize)
+  (data[buf.pos + index / 8usize] & mask) != 0u8
+}
+
+fn decode_column(ref b: Bytes, inout col: Column, rows: USize, nulls: USize, valid: Buffer, values: Buffer, text: Buffer) fails String -> Unit {
+  let mask_size = (rows + 7usize) / 8usize
+  if valid.length < mask_size && (nulls != 0usize || valid.length != 0usize) { fail "invalid Arrow validity bitmap" }
+  var missing = 0usize
+  let base = col.present.len()
+  for i in 0usize..rows {
+    if valid.length == 0usize || bit(b, valid, i) {
+      (inout col.present).push(1u8)
+    } else {
+      (inout col.present).push(0u8)
+      missing += 1usize
+    }
+  }
+  if missing != nulls { fail "Arrow null count mismatch" }
+  if col.kind == Kind.text {
+    if rows == 0usize && values.length == 0usize { return }
+    if values.length < (rows + 1usize) * 4usize { fail "truncated Arrow offsets" }
+    var start = u32(b, values.pos)
+    if start > text.length { fail "invalid first Arrow offset" }
+    for i in 0usize..rows {
+      let end = u32(b, values.pos + (i + 1usize) * 4usize)
+      if end < start || end > text.length { fail "invalid Arrow string offset" }
+      if col.present[base + i] == 0u8 {
+        (inout col.strings).push("")
+      } else {
+        let s = text_at(b, text.pos + start, end - start)?
+        (inout col.strings).push(s)
+      }
+      start = end
+    }
+  } else if col.kind == Kind.boolean {
+    if values.length < mask_size { fail "truncated Arrow bits" }
+    for i in 0usize..rows {
+      let x = col.present[base + i] != 0u8 && bit(b, values, i)
+      (inout col.flags).push(x)
+    }
+  } else {
+    if values.length < rows * 8usize { fail "truncated Arrow values" }
+    for i in 0usize..rows {
+      let bits = if col.present[base + i] == 0u8 { 0u64 } else { u64(b, values.pos + i * 8usize) }
+      if col.kind == Kind.integer {
+        (inout col.integers).push(to_int(bits))
+      } else {
+        let x = f64_from_bits(bits)
+        if !is_finite(x) { fail "nonfinite Arrow value" }
+        (inout col.reals).push(x)
+      }
+    }
+  }
+}
+
+fn batch(ref meta: Meta, t: Table, end: USize, inout frame: DataFrame, ref nullable: List[Bool]) fails String -> Unit {
+  let rows = meta.scalar(t, 0usize, 8usize)?
+  if rows + frame.len() > MAX_CELLS / frame.columns.len() { fail "Arrow cell limit exceeded" }
+  let compression = meta.slot(t, 3usize, 4usize)?
+  if compression != 0usize { fail "unsupported Arrow compression" }
+  meta.empty_vector(t, 4usize)?
+  let nodes = meta.vector(t, 1usize, 16usize)?
+  let buffers = meta.vector(t, 2usize, 16usize)?
+  if nodes.count != frame.columns.len() { fail "Arrow column count mismatch" }
+  var index = 0usize
+  var cursor = meta.hi
+  for i in 0usize..nodes.count {
+    let p = nodes.pos + i * 16usize
+    let count = size64(meta.b, p)?
+    let nulls = size64(meta.b, p + 8usize)?
+    if count != rows || nulls > rows || (nulls != 0usize && !nullable[i]) { fail "invalid Arrow node" }
+    let valid = buffer(meta.b, buffers, index, meta.hi, end, inout cursor)?
+    let values = buffer(meta.b, buffers, index + 1usize, meta.hi, end, inout cursor)?
+    index += 2usize
+    var text = Buffer(pos: 0usize, length: 0usize)
+    if frame.columns[i].kind == Kind.text {
+      text = buffer(meta.b, buffers, index, meta.hi, end, inout cursor)?
+      index += 1usize
+    }
+    decode_column(meta.b, inout frame.columns[i], rows, nulls, valid, values, text)?
+  }
+  if index != buffers.count { fail "unexpected Arrow buffers" }
+  let base = frame.len()
+  for i in 0usize..rows { (inout frame.rows).push(base + i) }
+}
+
+struct Footer {
+  fields: DataFrame
+  nullable: List[Bool]
+  blocks: Vector
+}
+
+fn messages(ref data: Bytes, start: USize, end: USize, ref index: Footer) fails String -> DataFrame {
+  var frame = DataFrame(names: List.empty(), columns: List.empty(), rows: List.empty())
+  var nullable: List[Bool] = List.empty()
+  var pos = start
+  var batches = 0usize
+  loop {
+    let offset = pos
+    if pos + 8usize > end || u32(data, pos) != 4294967295usize { fail "invalid Arrow stream prefix" }
+    let n = u32(data, pos + 4usize)
+    pos += 8usize
+    if n == 0usize {
+      if frame.columns.len() == 0usize || pos != end { fail "invalid Arrow stream end" }
+      break
+    }
+    if n % 8usize != 0usize || pos + n > end { fail "invalid Arrow metadata length" }
+    let meta = Meta(b: data, lo: pos, hi: pos + n)
+    let root = meta.table(pos)?
+    let version = meta.scalar(root, 0usize, 2usize)?
+    let tag = meta.scalar(root, 1usize, 1usize)?
+    let header = meta.nested(root, 2usize)?
+    let length = meta.scalar(root, 3usize, 8usize)?
+    meta.empty_vector(root, 4usize)?
+    if version != 4usize || length % 8usize != 0usize || meta.hi + length > end {
+      fail "expected Arrow V5 with valid body length"
+    }
+    pos = meta.hi + length
+    if frame.columns.len() == 0usize {
+      if tag != 1usize || length != 0usize { fail "expected Arrow schema" }
+      meta.schema(header, inout frame, inout nullable)?
+      if start != 0usize {
+        if frame.columns.len() != index.fields.columns.len() { fail "Arrow footer width mismatch" }
+        for i in 0usize..frame.columns.len() {
+          if frame.names[i] != index.fields.names[i] || frame.columns[i].kind != index.fields.columns[i].kind || nullable[i] != index.nullable[i] {
+            fail "Arrow footer schema mismatch"
+          }
+        }
+      }
+    } else {
+      if tag != 3usize || batches >= 65536usize { fail "expected an Arrow record batch within limit" }
+      if start != 0usize {
+        if batches >= index.blocks.count { fail "Arrow batch missing from footer" }
+        let block = index.blocks.pos + batches * 24usize
+        if u64(data, block) != to_u64(offset) || u32(data, block + 8usize) != n + 8usize || u64(data, block + 16usize) != to_u64(length) {
+          fail "Arrow footer batch mismatch"
+        }
+      }
+      batch(meta, header, pos, inout frame, nullable)?
+      batches += 1usize
+    }
+  }
+  if start != 0usize && batches != index.blocks.count { fail "Arrow footer count mismatch" }
+  frame
+}
+
+fn empty_footer() -> Footer {
+  let fields = DataFrame(names: List.empty(), columns: List.empty(), rows: List.empty())
+  Footer(fields: fields, nullable: List.empty(), blocks: Vector(pos: 0usize, count: 0usize))
+}
+
+/// Require explicit end-of-stream so truncated input cannot silently drop batches.
+pub fn decode_stream(ref data: Bytes) fails String -> DataFrame {
+  if data.len() > LIMIT { fail "Arrow input too large" }
+  let index = empty_footer()
+  messages(data, 0usize, data.len(), index)?
+}
+
+/// Decode a V5 IPC file. Cross-check both schemas and every block in the
+/// footer against the corresponding message in the file.
+pub fn decode_file(ref data: Bytes) fails String -> DataFrame {
+  let n = data.len()
+  if n < 26usize || n > LIMIT { fail "invalid Arrow file length" }
+  let magic = "ARROW1"
+  for i in 0usize..6usize {
+    if data[i] != magic.byte_at(i) || data[n - 6usize + i] != magic.byte_at(i) {
+      fail "invalid Arrow file magic"
+    }
+  }
+  let length = u32(data, n - 10usize)
+  if length > n - 26usize || length < 8usize { fail "invalid Arrow footer length" }
+  let start = n - 10usize - length
+  if start % 8usize != 0usize { fail "misaligned Arrow footer" }
+  let meta = Meta(b: data, lo: start, hi: n - 10usize)
+  let root = meta.table(start)?
+  let version = meta.scalar(root, 0usize, 2usize)?
+  if version != 4usize { fail "expected Arrow V5 footer" }
+  let schema = meta.nested(root, 1usize)?
+  meta.empty_vector(root, 2usize)?
+  meta.empty_vector(root, 4usize)?
+  var fields = DataFrame(names: List.empty(), columns: List.empty(), rows: List.empty())
+  var nullable: List[Bool] = List.empty()
+  meta.schema(schema, inout fields, inout nullable)?
+  let blocks = meta.vector(root, 3usize, 24usize)?
+  let index = Footer(fields: fields, nullable: nullable, blocks: blocks)
+  messages(data, 8usize, start, index)?
+}

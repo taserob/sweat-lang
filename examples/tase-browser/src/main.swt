@@ -1,0 +1,415 @@
+/* Copyright Tase Technologies (MIT).
+* TaseOS Browser launcher — 100% parity Phase B Sweat implementation.
+*/
+module tase_browser.main
+
+use std.io (println, eprintln)
+use std.env (args, all_env, var_opt)
+use std.fs (mkdir_all, exists, is_symlink)
+use std.proc (monotonic_ms, exec_replace, exit)
+use tase_browser.flags (ui_scale)
+use tase_browser.doctor (doctor_report, launch_flags_with_proxy)
+use tase_browser.theme (prepare, profile_in_use)
+use tase_browser.prefs (ensure)
+use tase_browser.captions (configure_gtk_modules)
+use tase_browser.singleton (
+  OUTCOME_ACK, OUTCOME_SHUTDOWN,
+  acquire_profile_lock, release_profile_lock,
+  try_notify_with_status, cleanup_stale_socket_artifacts
+)
+use tase_browser.wayland (wait_for_wayland_display)
+
+const PKG_VERSION: String = "0.2.5"
+const ENGINE: String = "/usr/lib/chromium/chromium"
+const PROTECTION_SETTINGS_URL: String = "chrome://tase-protection"
+const DESKTOP_ID: String = "tase-browser.desktop"
+
+const MODE_HELP: Int = 1
+const MODE_VERSION: Int = 2
+const MODE_DOCTOR: Int = 3
+const MODE_PREWARM: Int = 4
+const MODE_PREWARM_FG: Int = 5
+const MODE_PROTECTION: Int = 6
+const MODE_OPEN: Int = 7
+
+fn usage() -> String {
+  ("Browser\n" +
+    "Usage: tase-browser [URL|FILE]...\n" +
+    "       tase-browser --doctor | --protection-settings | --prewarm [--foreground]\n\n" +
+    "Opens links in the persistent browser profile.\n" +
+    "--doctor reports the web engine, profile, and launch configuration without opening Browser.\n" +
+    "--protection-settings opens site exceptions for ad and tracker blocking.\n" +
+    "--prewarm prepares the profile, theme, preferences, and bundled assets without keeping a background browser resident.\n" +
+    "--foreground keeps --prewarm attached when engine prewarming is explicitly opted in (TASE_BROWSER_PREWARM_ENGINE=1).")
+}
+
+fn validate_open_arg(arg: String) fails String -> Unit {
+  if arg.starts_with("-") {
+    fail "This option is unavailable. Open a URL or file path."
+  }
+  if arg.starts_with("/") {
+    return
+  }
+  let low = arg.to_lower()
+  if (low.starts_with("https://") || low.starts_with("http://") ||
+    low.starts_with("file://") || low.starts_with("chrome://")) {
+    return
+  }
+  fail "expected an HTTP(S) URL, chrome:// page, file:// URL, or absolute file path"
+}
+
+fn parse_launch_mode(ref cli_args: List[String]) fails String -> Int {
+  let n = cli_args.len()
+  if n == 1usize {
+    let a0 = cli_args[0usize]
+    if a0 == "--help" || a0 == "-h" {
+      return MODE_HELP
+    }
+    if a0 == "--version" {
+      return MODE_VERSION
+    }
+    if a0 == "--doctor" {
+      return MODE_DOCTOR
+    }
+    if a0 == "--protection-settings" {
+      return MODE_PROTECTION
+    }
+    if a0 == "--prewarm" {
+      return MODE_PREWARM
+    }
+  }
+  if n == 2usize {
+    let a0 = cli_args[0usize]
+    let a1 = cli_args[1usize]
+    if (a0 == "--prewarm" && a1 == "--foreground") || (a0 == "--foreground" && a1 == "--prewarm") {
+      return MODE_PREWARM_FG
+    }
+  }
+  for a in cli_args {
+    validate_open_arg(a)?
+  }
+  MODE_OPEN
+}
+
+fn home_dir() io fails String -> String {
+  match var_opt("HOME") {
+    .some(h) {
+      if h.starts_with("/") {
+        return h
+      }
+    }
+    .none {}
+  }
+  fail "HOME must be an absolute path"
+}
+
+fn profile_dir(home: String) io -> String {
+  match var_opt("XDG_DATA_HOME") {
+    .some(d) {
+      if d.starts_with("/") {
+        return d + "/tase-browser"
+      }
+    }
+    .none {}
+  }
+  home + "/.local/share/tase-browser"
+}
+
+fn engine_path() io -> String {
+  match var_opt("TASE_BROWSER_ENGINE") {
+    .some(p) {
+      if p.starts_with("/") {
+        return p
+      }
+    }
+    .none {}
+  }
+  ENGINE
+}
+
+fn env_is_one(name: String) io -> Bool {
+  match var_opt(name) {
+    .some(v) {
+      v == "1"
+    }
+    .none {
+      false
+    }
+  }
+}
+
+fn env_key_of(entry: String) -> String {
+  match entry.index_of("=") {
+    .some(idx) {
+      entry.slice(0usize, idx)
+    }
+    .none {
+      entry
+    }
+  }
+}
+
+fn is_overridden_or_stripped_env(key: String, has_wl: Bool, has_gtk_mods: Bool) -> Bool {
+  if (key == "CHROME_WRAPPER" || key == "CHROMIUM_FLAGS" ||
+    key == "CHROMIUM_USER_FLAGS" || key == "CHROME_VERSION_EXTRA" ||
+    key == "CHROME_DESKTOP" || key == "GTK_THEME" || key == "FONTCONFIG_FILE") {
+    return true
+  }
+  if has_wl && key == "WAYLAND_DISPLAY" {
+    return true
+  }
+  if has_gtk_mods && key == "GTK_MODULES" {
+    return true
+  }
+  false
+}
+
+fn run_launcher() io fails String -> Unit {
+  let started_ms = monotonic_ms()
+  let raw_argv = args()
+  var open_args: List[String] = List.empty()
+  var ai: USize = 1usize
+  while ai < raw_argv.len() {
+    (inout open_args).push(raw_argv[ai])
+    ai += 1usize
+  }
+
+  let mode = parse_launch_mode(open_args)?
+  if mode == MODE_HELP {
+    println(usage())
+    return
+  }
+  if mode == MODE_VERSION {
+    println("Browser " + PKG_VERSION)
+    return
+  }
+  if mode == MODE_DOCTOR {
+    let report = doctor_report(engine_path())
+    for line in report {
+      println(line)
+    }
+    return
+  }
+  if mode == MODE_PROTECTION {
+    open_args[0usize] = PROTECTION_SETTINGS_URL
+  }
+
+  let prewarm = mode == MODE_PREWARM || mode == MODE_PREWARM_FG
+  let foreground = mode == MODE_PREWARM_FG
+  let no_prewarm = env_is_one("TASE_BROWSER_NO_PREWARM")
+  let trace = env_is_one("TASE_BROWSER_STARTUP_TRACE")
+
+  if prewarm && no_prewarm {
+    return
+  }
+
+  let home = home_dir()?
+  let profile = profile_dir(home)
+  var stale_socket_cleaned = false
+
+  if prewarm {
+    var probe_args: List[String] = List.empty()
+    (inout probe_args).push("--no-startup-window")
+    let attempt = try_notify_with_status(profile, probe_args, ENGINE)
+    if attempt.outcome == OUTCOME_ACK || attempt.outcome == OUTCOME_SHUTDOWN {
+      return
+    }
+    if attempt.stale_socket {
+      cleanup_stale_socket_artifacts(profile)
+      stale_socket_cleaned = true
+    } else if profile_in_use(profile) {
+      return
+    }
+  } else {
+    let sock_path = profile + "/SingletonSocket"
+    if profile_in_use(profile) || exists(sock_path) || is_symlink(sock_path) {
+      let attempt = try_notify_with_status(profile, open_args, ENGINE)
+      if attempt.outcome == OUTCOME_ACK {
+        if trace {
+          let dt = monotonic_ms() - started_ms
+          eprintln("tase-browser: fast-path notify: " + String.from_u64(dt) + " ms")
+        }
+        return
+      }
+      if attempt.stale_socket {
+        cleanup_stale_socket_artifacts(profile)
+        stale_socket_cleaned = true
+      }
+    }
+  }
+
+  match mkdir_all(profile) {
+    .ok(_) {}
+    .err(e) {
+      fail e.message
+    }
+  }
+  let lock_fd = acquire_profile_lock(profile)?
+  if prewarm && !stale_socket_cleaned && profile_in_use(profile) {
+    release_profile_lock(lock_fd)
+    return
+  }
+
+  let theme_res = prepare(profile)
+  let theme_mode = match theme_res {
+    .ok(m) {
+      m
+    }
+    .err(e) {
+      release_profile_lock(lock_fd)
+      fail e
+    }
+  }
+
+  let prefs_res = ensure(profile, home + "/Downloads")
+  release_profile_lock(lock_fd)
+  match prefs_res {
+    .ok(_) {}
+    .err(e) {
+      fail e
+    }
+  }
+
+  if prewarm && !env_is_one("TASE_BROWSER_PREWARM_ENGINE") {
+    if trace {
+      let dt = monotonic_ms() - started_ms
+      eprintln("tase-browser: prewarm profile preparation: " + String.from_u64(dt) + " ms")
+    }
+    return
+  }
+
+  let scale = ui_scale(var_opt("TASE_UI_SCALE"))
+  let flags = launch_flags_with_proxy(scale)
+  let engine = engine_path()
+  let wl_display: Option[String] = if prewarm {
+    wait_for_wayland_display(engine, ENGINE, foreground)
+  } else {
+    Option.none
+  }
+
+  var has_gtk_mods = false
+  var gtk_mods_val = ""
+  match configure_gtk_modules(var_opt("GTK_MODULES")) {
+    .ok(pair) {
+      let (_cap_fd, val) = pair
+      has_gtk_mods = true
+      gtk_mods_val = val
+    }
+    .err(e) {
+      eprintln("Browser: could not set the window layout and UI font: " + e.message)
+    }
+  }
+
+  if trace {
+    let dt = monotonic_ms() - started_ms
+    eprintln("tase-browser: launcher preparation: " + String.from_u64(dt) + " ms")
+  }
+
+  /* Build scrubbed environment list */
+  let has_wl = wl_display.is_some()
+  let cur_env = all_env()
+  var next_env: List[String] = List.empty()
+  for entry in cur_env {
+    let k = env_key_of(entry)
+    if !is_overridden_or_stripped_env(k, has_wl, has_gtk_mods) {
+      (inout next_env).push(entry)
+    }
+  }
+  match wl_display {
+    .some(d) {
+      (inout next_env).push("WAYLAND_DISPLAY=" + d)
+    }
+    .none {}
+  }
+  if has_gtk_mods {
+    (inout next_env).push("GTK_MODULES=" + gtk_mods_val)
+  }
+  (inout next_env).push("CHROME_DESKTOP=" + DESKTOP_ID)
+  let gtk_theme = if theme_mode == "dark" {
+    "TaseOS:dark"
+  } else {
+    "TaseOS"
+  }
+  (inout next_env).push("GTK_THEME=" + gtk_theme)
+  (inout next_env).push("FONTCONFIG_FILE=" + profile + "/fontconfig.conf")
+
+  /* Build argv starting with argv[0] = engine */
+  var exec_args: List[String] = List.empty()
+  (inout exec_args).push(engine)
+  for fl in flags {
+    (inout exec_args).push(fl)
+  }
+  (inout exec_args).push("--user-data-dir=" + profile)
+  if prewarm {
+    (inout exec_args).push("--no-startup-window")
+  }
+  let resident = prewarm || !no_prewarm
+  if resident {
+    (inout exec_args).push("--tase-resident-bounded")
+  }
+  (inout exec_args).push("--")
+  if !prewarm {
+    for oa in open_args {
+      (inout exec_args).push(oa)
+    }
+  }
+
+  match exec_replace(engine, exec_args, next_env) {
+    .ok(_) {}
+    .err(e) {
+      if e.code == 2 {
+        fail "The Browser web engine is missing. Reinstall Browser."
+      }
+      fail "could not start the Browser web engine: " + e.message
+    }
+  }
+}
+
+fn main() io -> Unit {
+  match run_launcher() {
+    .ok(_) {}
+    .err(msg) {
+      eprintln("Browser: " + msg)
+      exit(1i32)
+    }
+  }
+}
+
+test "cli launch mode validation" {
+  var a1: List[String] = List.empty()
+  (inout a1).push("--prewarm")
+  assert parse_launch_mode(a1).is_ok()
+
+  var a2: List[String] = List.empty()
+  (inout a2).push("--prewarm")
+  (inout a2).push("--foreground")
+  assert parse_launch_mode(a2).is_ok()
+
+  var a3: List[String] = List.empty()
+  (inout a3).push("--foreground")
+  (inout a3).push("--prewarm")
+  assert parse_launch_mode(a3).is_ok()
+
+  var bad1: List[String] = List.empty()
+  (inout bad1).push("--foreground")
+  assert parse_launch_mode(bad1).is_err()
+
+  var bad2: List[String] = List.empty()
+  (inout bad2).push("--prewarm")
+  (inout bad2).push("https://example.com/")
+  assert parse_launch_mode(bad2).is_err()
+
+  var bad3: List[String] = List.empty()
+  (inout bad3).push("--no-sandbox")
+  assert parse_launch_mode(bad3).is_err()
+
+  var bad4: List[String] = List.empty()
+  (inout bad4).push("javascript:alert(1)")
+  assert parse_launch_mode(bad4).is_err()
+
+  var ok_url: List[String] = List.empty()
+  (inout ok_url).push("https://example.com/")
+  (inout ok_url).push("/tmp/doc.html")
+  (inout ok_url).push("chrome://version")
+  assert parse_launch_mode(ok_url).is_ok()
+}

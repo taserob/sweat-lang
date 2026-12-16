@@ -1,0 +1,257 @@
+module pipeline.adaptive
+
+use std.rt (to_f64, to_usize, wrapping_add)
+use std.thread (AtomicInt, SyncChannel, Thread)
+use std.time (monotonic_ns)
+
+/// One complete window. workers served this window, next_workers serves the next.
+pub struct WorkerWindow {
+  pub workers: USize
+  pub next_workers: USize
+  pub p95_ns: U64
+  pub items_per_second: F64
+}
+
+struct Sample {
+  workers: USize
+  items: F64
+  elapsed: F64
+  p95: U64
+}
+
+// A probe crossing the budget loses even with higher throughput. Outside
+// the budget prefer lower tail latency. Within budget, require a meaningful
+// gain to add workers, and tolerate a small throughput drop to free them.
+fn better(ref current: Sample, ref prior: Sample, budget_ns: U64) -> Bool {
+  if current.p95 > budget_ns {
+    if prior.p95 <= budget_ns { return false }
+    // Drop at least ceil(prior / 20), without rounding or U64 overflow.
+    return current.p95 <= prior.p95 - (1u64 + (prior.p95 - 1u64) / 20u64)
+  }
+  if prior.p95 > budget_ns { return true }
+  // Compare totals before division. Rounding each rate separately can
+  // reject an exact 5% increase (e.g. the same work in 60 ns vs 63 ns).
+  let threshold = if current.workers < prior.workers { 97.0 } else { 105.0 }
+  current.items * prior.elapsed * 100.0 >= prior.items * current.elapsed * threshold
+}
+
+/// A single coordinator records batches served at the current worker count.
+/// No samples, timestamps or workload values are retained beyond tuning.
+pub struct WorkerTuner {
+  low: USize
+  high: USize
+  budget_ns: U64
+  active: USize
+  growing: Bool
+  step: USize
+  cooldown: USize
+  backoff: USize
+  baseline: Option[Sample]
+  count: USize
+  peak: USize
+  items: F64
+  elapsed: F64
+  longest: U64
+  second: U64
+}
+
+impl WorkerTuner {
+  pub fn new(minimum: USize, maximum: USize, budget_ns: U64) fails String -> WorkerTuner {
+    if minimum == 0usize || maximum < minimum || maximum > 256usize {
+      fail "worker bounds require 1 <= minimum <= maximum <= 256"
+    }
+    if budget_ns == 0u64 { fail "p95 budget must be positive" }
+    WorkerTuner(low: minimum, high: maximum, budget_ns: budget_ns,
+      active: minimum, growing: true, step: 1usize, cooldown: 0usize, backoff: 2usize, baseline: Option.none,
+      count: 0usize, peak: 0usize, items: 0.0, elapsed: 0.0, longest: 0u64, second: 0u64)
+  }
+
+  pub fn workers(ref self) -> USize { self.active }
+
+  fn decide(inout self, sample: Sample) {
+    if self.low == self.high { return }
+    if self.cooldown > 0usize {
+      self.cooldown -= 1usize
+      return
+    }
+    let cap = if self.peak < self.high { self.peak } else { self.high }
+    match self.baseline {
+      .some(prior) {
+        self.baseline = Option.none
+        if !better(sample, prior, self.budget_ns) {
+          self.active = prior.workers
+          self.growing = !self.growing
+          self.step = 1usize
+          self.cooldown = self.backoff
+          if self.backoff < 16usize { self.backoff *= 2usize }
+          return
+        }
+        self.backoff = 2usize
+        if (self.growing && self.active >= cap) || (!self.growing && self.active == self.low) {
+          self.step = 1usize
+          self.cooldown = 2usize
+          return
+        }
+        if self.step < 128usize { self.step *= 2usize }
+      }
+      .none {}
+    }
+    if self.active >= cap {
+      if self.active == self.low { return }
+      self.growing = false
+    } else if self.active == self.low {
+      self.growing = true
+    }
+    self.baseline = Option.some(sample)
+    if self.growing {
+      let n = self.active + self.step
+      let next = if n < cap { n } else { cap }
+      self.active = next
+    } else {
+      let n = self.active - self.low
+      let decrease = if n < self.step { n } else { self.step }
+      self.active -= decrease
+    }
+  }
+
+  /// The 19th of 20 sorted values is exactly the second largest, including ties.
+  /// Count only nonempty batches with a measurable duration.
+  pub fn record(inout self, items: USize, elapsed_ns: U64) -> Option[WorkerWindow] {
+    if items == 0usize || elapsed_ns == 0u64 { return Option.none }
+    self.count += 1usize
+    self.items += to_f64(items)
+    self.elapsed += to_f64(elapsed_ns)
+    if items > self.peak { self.peak = items }
+    if elapsed_ns >= self.longest {
+      self.second = self.longest
+      self.longest = elapsed_ns
+    } else if elapsed_ns > self.second { self.second = elapsed_ns }
+    if self.count < 20usize { return Option.none }
+    let sample = Sample(workers: self.active, items: self.items, elapsed: self.elapsed, p95: self.second)
+    self.decide(sample)
+    self.count = 0usize
+    self.peak = 0usize
+    self.items = 0.0
+    self.elapsed = 0.0
+    self.longest = 0u64
+    self.second = 0u64
+    Option.some(WorkerWindow(workers: sample.workers, next_workers: self.active,
+        p95_ns: sample.p95, items_per_second: sample.items * 1000000000.0 / sample.elapsed))
+  }
+}
+
+// Each helper owns one job slot and one reply slot. The coordinator
+// participates in every batch and waits for all replies before resizing.
+struct Batch {
+  body: fn(USize) drops(io) io -> Int
+  count: USize
+  width: USize
+  chunks: USize
+}
+
+fn execute(ref next: AtomicInt, ref batch: Batch) io -> Int {
+  let body = batch.body
+  var sum = 0
+  loop {
+    let chunk = to_usize(next.fetch_add(1))
+    if chunk >= batch.chunks { break }
+    let first = chunk * batch.width
+    let end = if batch.count - first < batch.width { batch.count } else { first + batch.width }
+    for i in first..end { sum = wrapping_add(sum, body(i)) }
+  }
+  sum
+}
+
+struct Helper {
+  jobs: SyncChannel[Batch]
+  replies: SyncChannel[Int]
+  thread: Thread
+}
+
+// Release this worker's shared callback before acknowledging the batch.
+fn receive(ref jobs: SyncChannel[Batch], ref next: AtomicInt) io -> Option[Int] {
+  let batch = jobs.recv() else { return Option.none }
+  Option.some(execute(next, batch))
+}
+
+fn launch(next: AtomicInt) io -> Helper {
+  let jobs: SyncChannel[Batch] = SyncChannel.new(1usize)
+  let replies: SyncChannel[Int] = SyncChannel.new(1usize)
+  let thread = Thread.start_io(fn() -> Int {
+      loop {
+        let total = receive(jobs, next) else { break }
+        if !replies.send(total) { panic("reply channel closed") }
+      }
+      0
+  })
+  Helper(jobs: jobs, replies: replies, thread: thread)
+}
+
+/// A unique owner prevents stale pool aliases during a resize.
+pub resource struct AdaptivePool {
+  helpers: List[Helper]
+  next: AtomicInt
+  tuner: WorkerTuner
+  latest: Option[WorkerWindow]
+}
+
+impl Drop for AdaptivePool {
+  fn drop(inout self) io -> Unit { self.resize(0usize) }
+}
+
+impl AdaptivePool {
+  pub fn new(minimum: USize, maximum: USize, budget_ns: U64) fails String -> AdaptivePool {
+    let tuner = WorkerTuner.new(minimum, maximum, budget_ns)?
+    AdaptivePool(helpers: List.empty(), next: AtomicInt.new(0), tuner: tuner, latest: Option.none)
+  }
+
+  pub fn workers(ref self) -> USize { self.tuner.workers() }
+
+  /// Returns a window only if the most recent parallel_for closed one.
+  pub fn window(ref self) -> Option[WorkerWindow] { self.latest }
+
+  fn resize(inout self, wanted: USize) io {
+    while self.helpers.len() < wanted {
+      let helper = launch(self.next)
+      self.helpers.push(helper)
+    }
+    while self.helpers.len() > wanted {
+      let helper = self.helpers.pop() else panic("missing helper")
+      helper.jobs.close()
+      if helper.thread.join() != 0 { panic("helper failed") }
+    }
+  }
+
+  /// Reuse workers and the atomic range cursor between batches. One worker
+  /// uses a direct serial loop. Larger batches share at most 64 chunks per lane.
+  pub fn parallel_for(inout self, count: USize, body: fn(USize) drops(io) io -> Int) io -> Int {
+    self.latest = Option.none
+    if count == 0usize { return 0 }
+    let wanted = self.tuner.workers()
+    let lanes = if count < wanted { count } else { wanted }
+    let start = monotonic_ns()
+    if self.helpers.len() + 1usize > wanted || self.helpers.len() + 1usize < lanes {
+      self.resize(lanes - 1usize)
+    }
+    var total = 0
+    if lanes == 1usize {
+      for i in 0usize..count { total = wrapping_add(total, body(i)) }
+    } else {
+      self.next.store(0)
+      let width = (count - 1usize) / lanes / 64usize + 1usize
+      let chunks = (count - 1usize) / width + 1usize
+      let batch = Batch(body: body, count: count, width: width, chunks: chunks)
+      let helpers = lanes - 1usize
+      for i in 0usize..helpers {
+        if !self.helpers[i].jobs.send(batch) { panic("job channel closed") }
+      }
+      total = execute(self.next, batch)
+      for i in 0usize..helpers {
+        let subtotal = self.helpers[i].replies.recv() else panic("missing reply")
+        total = wrapping_add(total, subtotal)
+      }
+    }
+    self.latest = self.tuner.record(count, monotonic_ns() - start)
+    total
+  }
+}

@@ -1,0 +1,461 @@
+module sweatc.sanitize
+
+use sweatc.valgrind (vg_request, VG_ZERO, VG_ALLOC, VG_FREE, VG_DEFINED, VG_NOACCESS)
+
+use std.rt (to_u32, to_u64, store_u64)
+use sweatc.mem (Arena, str_lit, bbuf_new, bbuf_lit, bbuf_str, bbuf_u64_le, bbuf_u64_dec)
+use sweatc.ast (Ast, ast_node_span)
+use sweatc.x64 (
+  X64Asm, RAX, RDI, RSI, RCX, RDX, R8, R9, R10, R11,
+  CC_E, CC_NE, CC_B, CC_A, CC_AE, CC_GE,
+  x64_new_label, x64_bind_label, x64_add_rodata, x64_lea_rodata, x64_lea_bss, x64_lea_rm,
+  x64_mov_rr, x64_mov_ri32, x64_mov_ri64, x64_mov_mr64, x64_mov_rm64, x64_mov_mr32,
+  x64_mov_rm32_sib, x64_mov_bss_mr64, x64_mov_bss_rm64,
+  x64_test_rr, x64_cmp_rr, x64_cmp_ri, x64_add_rr, x64_add_ri, x64_sub_rr, x64_and_ri,
+  x64_xchg32_mr, x64_xor32_rr, x64_shl_ri, x64_shr_ri, x64_lock_xadd64_mr, x64_lock_cmpxchg64_mr,
+  x64_rep_stosd, x64_push, x64_pop, x64_call, x64_ret, x64_jcc, x64_jmp, x64_syscall
+)
+
+/* Test-only Linux x86-64 allocator. The parent reserves a private, demand-paged
+mapping before forking each test, so address quarantine lasts one whole test.
+A four-byte owner index per 32-byte granule maps interior aliases back to their
+allocation in constant time. An index of zero means poisoned, including headers,
+red zones and never allocated addresses. The exact size catches partial tails. */
+const HEAP: U64 = 8589934592u64
+const SHADOW: I32 = 1073741824i32
+const BASE: USize = 131432usize
+const NEXT: USize = 131440usize
+pub const SAN_BSS: USize = 131448usize
+pub const SAN_NONE: U32 = 16u32
+pub const SAN_WORD_INDEX: U32 = 17u32
+
+pub struct Sanitizer {
+  pub valgrind: Bool
+  pub check_lbl: USize
+  pub buf_alloc_lbl: USize
+  pub buf_free_lbl: USize
+  pub heap_free_lbl: USize
+  pub bounds: USize
+}
+
+pub fn san_none() -> Sanitizer {
+  Sanitizer(valgrind: false, check_lbl: 0usize, buf_alloc_lbl: 0usize, buf_free_lbl: 0usize, heap_free_lbl: 0usize, bounds: 0usize)
+}
+
+pub fn san_new(inout a: Arena, inout x: X64Asm) unsafe -> Sanitizer {
+  Sanitizer(valgrind: false, check_lbl: x64_new_label(inout a, inout x),
+    buf_alloc_lbl: x64_new_label(inout a, inout x),
+    buf_free_lbl: x64_new_label(inout a, inout x),
+    heap_free_lbl: x64_new_label(inout a, inout x),
+    bounds: x64_new_label(inout a, inout x))
+}
+
+/* R9 points to a length-prefixed location or is null for internal calls. */
+pub fn san_site(inout a: Arena, inout x: X64Asm, ref ast: Ast, site: U32) unsafe -> Unit {
+  let sp = ast_node_span(ast, site)
+  var text = bbuf_new(inout a, sp.file.len + 48usize)
+  bbuf_u64_le(inout a, inout text, 0u64)
+  bbuf_lit(inout a, inout text, " at ")
+  bbuf_str(inout a, inout text, sp.file)
+  bbuf_lit(inout a, inout text, ":")
+  bbuf_u64_dec(inout a, inout text, to_u64(sp.s_line))
+  bbuf_lit(inout a, inout text, ":")
+  bbuf_u64_dec(inout a, inout text, to_u64(sp.s_col))
+  store_u64(text.ptr, 0usize, to_u64(text.len - 8usize))
+  let ro = x64_add_rodata(inout a, inout x, text.ptr, text.len)
+  x64_lea_rodata(inout a, inout x, R9, ro)
+}
+
+fn message(inout a: Arena, inout x: X64Asm, text: String) unsafe -> Unit {
+  let data = str_lit(text)
+  let ro = x64_add_rodata(inout a, inout x, data.ptr, data.len)
+  x64_mov_ri32(inout a, inout x, RDI, 2u32)
+  x64_lea_rodata(inout a, inout x, RSI, ro)
+  x64_mov_ri32(inout a, inout x, RDX, to_u32(data.len))
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_syscall(inout a, inout x)
+}
+
+fn fail_test(inout a: Arena, inout x: X64Asm, text: String) unsafe -> Unit {
+  let end = x64_new_label(inout a, inout x)
+  message(inout a, inout x, text)
+  x64_test_rr(inout a, inout x, R9, R9)
+  x64_jcc(inout a, inout x, CC_E, end)
+  x64_lea_rm(inout a, inout x, RSI, R9, 8i32)
+  x64_mov_rm64(inout a, inout x, RDX, R9, 0i32)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_syscall(inout a, inout x)
+  x64_bind_label(inout x, end)
+  message(inout a, inout x, "\n")
+  x64_mov_ri32(inout a, inout x, RDI, 101u32)
+  x64_mov_ri32(inout a, inout x, RAX, 231u32)
+  x64_syscall(inout a, inout x)
+}
+
+// Keep shadow indexing identical (1 byte shadow per 8 bytes heap = 4 bytes per 32-byte granule).
+// For Valgrind's 512 MiB heap, only 64 MiB of shadow is needed instead of 1 GiB (saves 960 MiB VA).
+const VG_HEAP: U64 = 536870912u64
+const VG_SHADOW: I32 = 67108864i32
+
+fn capacity(ref s: Sanitizer) -> U64 {
+  if s.valgrind { VG_HEAP } else { HEAP }
+}
+
+fn shadow_bytes(ref s: Sanitizer) -> I32 {
+  if s.valgrind { VG_SHADOW } else { SHADOW }
+}
+
+fn max_granules(ref s: Sanitizer) -> I32 {
+  if s.valgrind { 16777216i32 } else { 268435456i32 }
+}
+
+fn emit_site_note(inout a: Arena, inout x: X64Asm, label_txt: String, reg: U32) unsafe -> Unit {
+  let skip = x64_new_label(inout a, inout x)
+  x64_test_rr(inout a, inout x, reg, reg)
+  x64_jcc(inout a, inout x, CC_E, skip)
+  x64_push(inout a, inout x, reg)
+  message(inout a, inout x, label_txt)
+  x64_pop(inout a, inout x, reg)
+  x64_mov_ri32(inout a, inout x, RDI, 2u32)
+  x64_lea_rm(inout a, inout x, RSI, reg, 8i32)
+  x64_mov_rm64(inout a, inout x, RDX, reg, 0i32)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_syscall(inout a, inout x)
+  message(inout a, inout x, "\n")
+  x64_bind_label(inout x, skip)
+}
+
+pub fn san_leak_check(inout a: Arena, inout x: X64Asm, live_bss: USize) unsafe -> Unit {
+  let ok = x64_new_label(inout a, inout x)
+  x64_mov_bss_rm64(inout a, inout x, RAX, live_bss)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, ok)
+  x64_xor32_rr(inout a, inout x, R9, R9)
+  fail_test(inout a, inout x, "sweat sanitizer: memory leak detected")
+  x64_bind_label(inout x, ok)
+}
+
+pub fn san_map(inout a: Arena, inout x: X64Asm, s: Sanitizer) unsafe -> Unit {
+  let ready = x64_new_label(inout a, inout x)
+  x64_mov_ri32(inout a, inout x, RAX, 9u32)
+  x64_xor32_rr(inout a, inout x, RDI, RDI)
+  x64_mov_ri64(inout a, inout x, RSI, capacity(s) + to_u64(shadow_bytes(s)))
+  x64_mov_ri32(inout a, inout x, RDX, 3u32)
+  x64_mov_ri32(inout a, inout x, R10, 0x4022u32)
+  x64_mov_ri64(inout a, inout x, R8, 0xffffffffffffffffu64)
+  x64_xor32_rr(inout a, inout x, R9, R9)
+  x64_syscall(inout a, inout x)
+  x64_cmp_ri(inout a, inout x, RAX, 0i32)
+  x64_jcc(inout a, inout x, CC_GE, ready)
+  fail_test(inout a, inout x, "sweat sanitizer: could not reserve virtual memory")
+  x64_bind_label(inout x, ready)
+  x64_add_ri(inout a, inout x, RAX, shadow_bytes(s))
+  x64_mov_bss_mr64(inout a, inout x, BASE, RAX)
+  if !s.valgrind { return }
+  // Every payload is fresh zero-filled anonymous memory. Leave gaps poisoned.
+  x64_mov_ri64(inout a, inout x, RCX, VG_HEAP)
+  vg_request(inout a, inout x, VG_NOACCESS, RAX, RCX, VG_ZERO)
+}
+
+/* The public probes take sources in RAX, RDI, RSI, RCX or RDX. Keep the
+original pointer and offset distinct, even for an offset past several objects.
+A dynamic width comes from len_reg. Pixel operations use four bytes per pixel. */
+pub fn san_access(inout a: Arena, inout x: X64Asm, s: Sanitizer, ref ast: Ast, site: U32,
+  addr: U32, offset: U32, width: U32, len_reg: U32) unsafe -> Unit {
+  if s.valgrind { return }
+  x64_push(inout a, inout x, R8)
+  x64_push(inout a, inout x, R9)
+  x64_push(inout a, inout x, R10)
+  x64_push(inout a, inout x, R11)
+  san_site(inout a, inout x, ast, site)
+  x64_mov_rr(inout a, inout x, R10, addr)
+  if offset == SAN_NONE {
+    x64_xor32_rr(inout a, inout x, R11, R11)
+  } else if offset == SAN_WORD_INDEX {
+    x64_mov_rr(inout a, inout x, R11, RAX)
+    x64_add_rr(inout a, inout x, R11, R11)
+    x64_jcc(inout a, inout x, CC_B, s.bounds)
+    x64_add_rr(inout a, inout x, R11, R11)
+    x64_jcc(inout a, inout x, CC_B, s.bounds)
+  } else {
+    x64_mov_rr(inout a, inout x, R11, offset)
+  }
+  if len_reg == SAN_NONE {
+    x64_mov_ri32(inout a, inout x, R8, width)
+  } else {
+    x64_mov_rr(inout a, inout x, R8, len_reg)
+    if width == 4u32 {
+      x64_add_rr(inout a, inout x, R8, R8)
+      x64_jcc(inout a, inout x, CC_B, s.bounds)
+      x64_add_rr(inout a, inout x, R8, R8)
+      x64_jcc(inout a, inout x, CC_B, s.bounds)
+    }
+  }
+  x64_call(inout a, inout x, s.check_lbl)
+  x64_pop(inout a, inout x, R11)
+  x64_pop(inout a, inout x, R10)
+  x64_pop(inout a, inout x, R9)
+  x64_pop(inout a, inout x, R8)
+}
+
+fn bump(inout a: Arena, inout x: X64Asm, bss: USize, amount: U64) unsafe -> Unit {
+  x64_lea_bss(inout a, inout x, R10, bss)
+  x64_mov_ri64(inout a, inout x, R11, amount)
+  x64_lock_xadd64_mr(inout a, inout x, R10, 0i32, R11)
+}
+
+/* Header before payload: live class (1 heap, 2 Buf), requested bytes, then
+the standard RC word and allocation length. Atomic reservation never reuses
+a granule. Buf payloads retain their page alignment. */
+fn alloc(inout a: Arena, inout x: X64Asm, s: Sanitizer, heap_lbl: USize, live: USize, allocs: USize) unsafe -> Unit {
+  let common = x64_new_label(inout a, inout x)
+  let full = x64_new_label(inout a, inout x)
+  let sizes = x64_new_label(inout a, inout x)
+  let addr = x64_new_label(inout a, inout x)
+  let ret = x64_new_label(inout a, inout x)
+  x64_bind_label(inout x, s.buf_alloc_lbl)
+  x64_mov_ri32(inout a, inout x, R8, 2u32)
+  x64_jmp(inout a, inout x, common)
+  x64_bind_label(inout x, heap_lbl)
+  x64_mov_ri32(inout a, inout x, R8, 1u32)
+  x64_bind_label(inout x, common)
+  x64_mov_ri64(inout a, inout x, RDX, capacity(s))
+  x64_cmp_rr(inout a, inout x, RDI, RDX)
+  x64_jcc(inout a, inout x, CC_AE, full)
+  /* Round up to 32 bytes, giving even zero-size objects a unique address. */
+  x64_lea_rm(inout a, inout x, RCX, RDI, 31i32)
+  x64_cmp_ri(inout a, inout x, RDI, 1i32)
+  x64_jcc(inout a, inout x, CC_AE, sizes)
+  x64_mov_ri32(inout a, inout x, RCX, 32u32)
+  x64_bind_label(inout x, sizes)
+  x64_and_ri(inout a, inout x, RCX, -32i32)
+  x64_lea_rm(inout a, inout x, RAX, RCX, 64i32)
+  let reserve = x64_new_label(inout a, inout x)
+  x64_cmp_ri(inout a, inout x, R8, 1i32)
+  x64_jcc(inout a, inout x, CC_E, reserve)
+  x64_add_ri(inout a, inout x, RAX, 4064i32)
+  x64_bind_label(inout x, reserve)
+  x64_lea_bss(inout a, inout x, R10, NEXT)
+  x64_mov_rr(inout a, inout x, RSI, RAX)
+  x64_lock_xadd64_mr(inout a, inout x, R10, 0i32, RAX)
+  x64_add_rr(inout a, inout x, RSI, RAX)
+  x64_cmp_rr(inout a, inout x, RSI, RDX)
+  x64_jcc(inout a, inout x, CC_A, full)
+  x64_add_ri(inout a, inout x, RAX, 32i32)
+  x64_cmp_ri(inout a, inout x, R8, 1i32)
+  x64_jcc(inout a, inout x, CC_E, addr)
+  x64_add_ri(inout a, inout x, RAX, 4095i32)
+  x64_and_ri(inout a, inout x, RAX, -4096i32)
+  x64_bind_label(inout x, addr)
+  x64_mov_bss_rm64(inout a, inout x, RSI, BASE)
+  x64_mov_rr(inout a, inout x, RDX, RSI)
+  x64_add_rr(inout a, inout x, RDX, RAX)
+  if s.valgrind {
+    x64_lea_rm(inout a, inout x, R10, RDX, -32i32)
+    x64_mov_ri32(inout a, inout x, R11, 32u32)
+    vg_request(inout a, inout x, VG_DEFINED, R10, R11, VG_ZERO)
+    vg_request(inout a, inout x, VG_ALLOC, RDX, RDI, VG_ZERO)
+  }
+  x64_mov_mr64(inout a, inout x, RDX, -32i32, R8)
+  x64_mov_mr64(inout a, inout x, RDX, -24i32, RDI)
+  x64_mov_ri32(inout a, inout x, R10, 1u32)
+  x64_mov_mr64(inout a, inout x, RDX, -16i32, R10)
+  x64_mov_mr64(inout a, inout x, RDX, -8i32, RDI)
+  x64_mov_rr(inout a, inout x, RDI, RAX)
+  x64_shr_ri(inout a, inout x, RDI, 3u8)
+  x64_add_rr(inout a, inout x, RDI, RSI)
+  x64_add_ri(inout a, inout x, RDI, 0i32 - shadow_bytes(s))
+  x64_shr_ri(inout a, inout x, RAX, 5u8)
+  x64_shr_ri(inout a, inout x, RCX, 5u8)
+  x64_rep_stosd(inout a, inout x)
+  x64_mov_rr(inout a, inout x, RAX, RDX)
+  x64_cmp_ri(inout a, inout x, R8, 1i32)
+  x64_jcc(inout a, inout x, CC_NE, ret)
+  bump(inout a, inout x, live, 1u64)
+  bump(inout a, inout x, allocs, 1u64)
+  x64_bind_label(inout x, ret)
+  x64_ret(inout a, inout x)
+  x64_bind_label(inout x, full)
+  x64_xor32_rr(inout a, inout x, R9, R9)
+  fail_test(inout a, inout x, "sweat sanitizer: heap capacity exceeded")
+}
+
+/* RSI contains BASE and RDX contains a verified arena offset. Recover the
+payload pointer in RAX, rejecting all unassigned and red zone granules. */
+fn owner(inout a: Arena, inout x: X64Asm, s: Sanitizer, invalid: USize) unsafe -> Unit {
+  x64_shr_ri(inout a, inout x, RDX, 5u8)
+  x64_lea_rm(inout a, inout x, RAX, RSI, 0i32 - shadow_bytes(s))
+  x64_mov_rm32_sib(inout a, inout x, RAX, RAX, RDX, 2u32)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, invalid)
+  x64_cmp_ri(inout a, inout x, RAX, max_granules(s))
+  x64_jcc(inout a, inout x, CC_AE, invalid)
+  x64_shl_ri(inout a, inout x, RAX, 5u8)
+  x64_add_rr(inout a, inout x, RAX, RSI)
+}
+
+fn free(inout a: Arena, inout x: X64Asm, s: Sanitizer, heap_lbl: USize, live: USize, frees: USize) unsafe -> Unit {
+  let common = x64_new_label(inout a, inout x)
+  let invalid = x64_new_label(inout a, inout x)
+  let twice = x64_new_label(inout a, inout x)
+  let check = x64_new_label(inout a, inout x)
+  let claim = x64_new_label(inout a, inout x)
+  let done = x64_new_label(inout a, inout x)
+  x64_bind_label(inout x, s.buf_free_lbl)
+  x64_mov_ri32(inout a, inout x, R8, 2u32)
+  x64_mov_rr(inout a, inout x, R11, RSI)
+  x64_jmp(inout a, inout x, common)
+  x64_bind_label(inout x, heap_lbl)
+  x64_xor32_rr(inout a, inout x, R9, R9)
+  x64_bind_label(inout x, s.heap_free_lbl)
+  x64_mov_ri32(inout a, inout x, R8, 1u32)
+  x64_xor32_rr(inout a, inout x, R11, R11)
+  x64_bind_label(inout x, common)
+  x64_test_rr(inout a, inout x, RDI, RDI)
+  x64_jcc(inout a, inout x, CC_NE, check)
+  x64_test_rr(inout a, inout x, R11, R11)
+  x64_jcc(inout a, inout x, CC_NE, invalid)
+  x64_ret(inout a, inout x)
+  x64_bind_label(inout x, check)
+  x64_mov_bss_rm64(inout a, inout x, RSI, BASE)
+  x64_mov_rr(inout a, inout x, RDX, RDI)
+  x64_sub_rr(inout a, inout x, RDX, RSI)
+  x64_mov_ri64(inout a, inout x, RAX, capacity(s))
+  x64_cmp_rr(inout a, inout x, RDX, RAX)
+  x64_jcc(inout a, inout x, CC_AE, invalid)
+  owner(inout a, inout x, s, invalid)
+  x64_cmp_rr(inout a, inout x, RDI, RAX)
+  x64_jcc(inout a, inout x, CC_NE, invalid)
+  x64_cmp_ri(inout a, inout x, R8, 1i32)
+  x64_jcc(inout a, inout x, CC_E, claim)
+  x64_mov_rm64(inout a, inout x, RDX, RDI, -24i32)
+  x64_cmp_rr(inout a, inout x, RDX, R11)
+  x64_jcc(inout a, inout x, CC_NE, invalid)
+  x64_bind_label(inout x, claim)
+  x64_mov_rr(inout a, inout x, RAX, R8)
+  x64_xor32_rr(inout a, inout x, RDX, RDX)
+  x64_lock_cmpxchg64_mr(inout a, inout x, RDI, -32i32, RDX)
+  let cleared = x64_new_label(inout a, inout x)
+  x64_jcc(inout a, inout x, CC_E, cleared)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, twice)
+  x64_jmp(inout a, inout x, invalid)
+  x64_bind_label(inout x, cleared)
+  if s.valgrind { vg_request(inout a, inout x, VG_FREE, RDI, VG_ZERO, VG_ZERO) }
+  else {
+    /* Record free site pointer in RC slot (-8 is len, store free site in -8 for UAF/double-free diagnostics) */
+    x64_mov_mr64(inout a, inout x, RDI, -8i32, R9)
+  }
+  x64_mov_ri32(inout a, inout x, RDX, 0xdeadf00du32)
+  if s.valgrind {
+    x64_xchg32_mr(inout a, inout x, RDI, -16i32, RDX)
+  } else {
+    x64_mov_mr32(inout a, inout x, RDI, -16i32, RDX)
+  }
+  x64_cmp_ri(inout a, inout x, R8, 1i32)
+  x64_jcc(inout a, inout x, CC_NE, done)
+  bump(inout a, inout x, live, 0xffffffffffffffffu64)
+  bump(inout a, inout x, frees, 1u64)
+  x64_bind_label(inout x, done)
+  x64_ret(inout a, inout x)
+  x64_bind_label(inout x, twice)
+  if !s.valgrind {
+    /* Print line 1 exact message, then previously-freed site on line 2 */
+    let end_tw = x64_new_label(inout a, inout x)
+    x64_push(inout a, inout x, RDI)
+    message(inout a, inout x, "sweat sanitizer: double free")
+    x64_test_rr(inout a, inout x, R9, R9)
+    x64_jcc(inout a, inout x, CC_E, end_tw)
+    x64_lea_rm(inout a, inout x, RSI, R9, 8i32)
+    x64_mov_rm64(inout a, inout x, RDX, R9, 0i32)
+    x64_mov_ri32(inout a, inout x, RAX, 1u32)
+    x64_syscall(inout a, inout x)
+    x64_bind_label(inout x, end_tw)
+    message(inout a, inout x, "\n")
+    x64_pop(inout a, inout x, RDI)
+    x64_mov_rm64(inout a, inout x, R10, RDI, -8i32)
+    emit_site_note(inout a, inout x, "  previously freed", R10)
+    x64_mov_ri32(inout a, inout x, RDI, 101u32)
+    x64_mov_ri32(inout a, inout x, RAX, 231u32)
+    x64_syscall(inout a, inout x)
+  } else {
+    fail_test(inout a, inout x, "sweat sanitizer: double free")
+  }
+  x64_bind_label(inout x, invalid)
+  fail_test(inout a, inout x, "sweat sanitizer: invalid free")
+}
+
+fn check_span(inout a: Arena, inout x: X64Asm, s: Sanitizer) unsafe -> Unit {
+  let done = x64_new_label(inout a, inout x)
+  let freed = x64_new_label(inout a, inout x)
+  let outer = x64_new_label(inout a, inout x)
+  let bad = s.bounds
+  x64_bind_label(inout x, s.check_lbl)
+  x64_push(inout a, inout x, RAX)
+  x64_push(inout a, inout x, RSI)
+  x64_push(inout a, inout x, RDX)
+  x64_test_rr(inout a, inout x, R8, R8)
+  x64_jcc(inout a, inout x, CC_E, done)
+  x64_cmp_ri(inout a, inout x, R10, 4096i32)
+  x64_jcc(inout a, inout x, CC_B, bad)
+  x64_add_rr(inout a, inout x, R11, R10)
+  x64_jcc(inout a, inout x, CC_B, bad)
+  x64_add_rr(inout a, inout x, R11, R8)
+  x64_jcc(inout a, inout x, CC_B, bad)
+  x64_mov_bss_rm64(inout a, inout x, RSI, BASE)
+  x64_mov_rr(inout a, inout x, RDX, R10)
+  x64_sub_rr(inout a, inout x, RDX, RSI)
+  x64_mov_ri64(inout a, inout x, RAX, capacity(s))
+  x64_cmp_rr(inout a, inout x, RDX, RAX)
+  x64_jcc(inout a, inout x, CC_AE, outer)
+  owner(inout a, inout x, s, bad)
+  x64_mov_rm64(inout a, inout x, RDX, RAX, -32i32)
+  x64_test_rr(inout a, inout x, RDX, RDX)
+  x64_jcc(inout a, inout x, CC_E, freed)
+  x64_mov_rm64(inout a, inout x, RDX, RAX, -24i32)
+  x64_sub_rr(inout a, inout x, R11, RAX)
+  x64_cmp_rr(inout a, inout x, R11, RDX)
+  x64_jcc(inout a, inout x, CC_A, bad)
+  x64_jmp(inout a, inout x, done)
+  /* Outside pointers include stack and static data. Reject ranges crossing
+  into the shadow or the heap, even if the initial base was outside. */
+  x64_bind_label(inout x, outer)
+  x64_add_rr(inout a, inout x, RAX, RSI)
+  x64_cmp_rr(inout a, inout x, R10, RAX)
+  x64_jcc(inout a, inout x, CC_AE, done)
+  x64_add_ri(inout a, inout x, RSI, 0i32 - shadow_bytes(s))
+  x64_cmp_rr(inout a, inout x, R11, RSI)
+  x64_jcc(inout a, inout x, CC_A, bad)
+  x64_bind_label(inout x, done)
+  x64_pop(inout a, inout x, RDX)
+  x64_pop(inout a, inout x, RSI)
+  x64_pop(inout a, inout x, RAX)
+  x64_ret(inout a, inout x)
+  x64_bind_label(inout x, bad)
+  fail_test(inout a, inout x, "sweat sanitizer: out of bounds")
+  x64_bind_label(inout x, freed)
+  let end_fr = x64_new_label(inout a, inout x)
+  x64_push(inout a, inout x, RAX)
+  message(inout a, inout x, "sweat sanitizer: use after free")
+  x64_test_rr(inout a, inout x, R9, R9)
+  x64_jcc(inout a, inout x, CC_E, end_fr)
+  x64_lea_rm(inout a, inout x, RSI, R9, 8i32)
+  x64_mov_rm64(inout a, inout x, RDX, R9, 0i32)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_syscall(inout a, inout x)
+  x64_bind_label(inout x, end_fr)
+  message(inout a, inout x, "\n")
+  x64_pop(inout a, inout x, RAX)
+  x64_mov_rm64(inout a, inout x, R10, RAX, -8i32)
+  emit_site_note(inout a, inout x, "  freed", R10)
+  x64_mov_ri32(inout a, inout x, RDI, 101u32)
+  x64_mov_ri32(inout a, inout x, RAX, 231u32)
+  x64_syscall(inout a, inout x)
+}
+
+pub fn san_runtime(inout a: Arena, inout x: X64Asm, s: Sanitizer, alloc_lbl: USize, free_lbl: USize,
+  live: USize, allocs: USize, frees: USize) unsafe -> Unit {
+  alloc(inout a, inout x, s, alloc_lbl, live, allocs)
+  free(inout a, inout x, s, free_lbl, live, frees)
+  if !s.valgrind { check_span(inout a, inout x, s) }
+}

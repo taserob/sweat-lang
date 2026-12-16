@@ -1,0 +1,1087 @@
+module sweatc.stdlib_hotreload
+
+use sweatc.mem (Str, Arena, bbuf_new, bbuf_lit, bbuf_as_cstr, str_lit)
+
+/* Embedded `std.hotreload` — zero-libc in-process loader for `sweat build --dylib` modules
+   (bounds-checked ELF ET_DYN parsing, RELATIVE/ABS64/GLOB_DAT/JUMP_SLOT/RELR relocations,
+   W^X-preserving mmap/mprotect) plus an inotify/stat `Reloader` for hot code reload. */
+pub fn stdlib_hotreload_src(inout a: Arena) unsafe -> Str {
+  str_lit(r###"module std.hotreload
+
+/* =========================================================================
+std.hotreload — zero-libc in-process ELF shared-object loader and file
+watcher for hot code reload (game logic, DSP kernels, tools).
+
+Pairs with `sweat build --dylib`, which emits a position-independent
+ET_DYN image whose dynamic symbol table lists every `export fn`.
+
+Loader contract:
+- Only ELF64 little-endian ET_DYN images for the requested machine.
+- No DT_NEEDED, PT_INTERP, PT_TLS, constructors or text relocations.
+- Segments are copied into a private anonymous RW mapping, relocated
+(RELATIVE / ABS64 / GLOB_DAT / JUMP_SLOT against defined symbols, RELR),
+then switched to their final protections. A segment that asks for
+W+X is rejected, so no mapping is ever writable and executable (W^X).
+- Every header, table and relocation is bounds-checked; malformed input
+fails with `IoError` instead of crashing the host.
+- Only load trusted, locally built files: loaded code runs with the
+host's privileges and a module panic exits the whole process.
+
+State contract: the host owns all long-lived state and passes it to the
+module (e.g. `export "C" fn update(inout s: State, dt: F64)`). Modules
+export `sweat_hot_layout() -> U64` returning `@layout_hash(State)`; the
+`Reloader` refuses a module whose hash differs from the host's.
+========================================================================= */
+
+use std.rt (
+  syscall, heap_alloc, heap_free, str_ptr, str_len, str_from_parts,
+  load_u8, load_u32, load_u64, store_u8, store_u64,
+  ptr_from_int, int_from_ptr, to_int, to_u32, to_u64, to_usize, c_call_u64, wrapping_add
+)
+
+pub const EM_X86_64: U32 = 62u32
+pub const EM_AARCH64: U32 = 183u32
+
+/* IoError codes used by this module */
+pub const HR_ERR_NOT_FOUND: Int = 2
+pub const HR_ERR_FORMAT: Int = 8
+pub const HR_ERR_NO_MEMORY: Int = 12
+pub const HR_ERR_INVALID: Int = 22
+pub const HR_ERR_LAYOUT: Int = 71
+pub const HR_ERR_UNSUPPORTED: Int = 95
+
+pub const HOT_LAYOUT_SYMBOL: String = "sweat_hot_layout"
+
+const HR_MAX_IMAGE: U64 = 1073741824u64
+const HR_MAX_FILE: Int = 268435456
+const HR_PAGE: U64 = 4096u64
+
+const HR_SYS_READ: Int = 0
+const HR_SYS_CLOSE: Int = 3
+const HR_SYS_FSTAT: Int = 5
+const HR_SYS_MMAP: Int = 9
+const HR_SYS_MPROTECT: Int = 10
+const HR_SYS_MUNMAP: Int = 11
+const HR_SYS_INOTIFY_ADD_WATCH: Int = 254
+const HR_SYS_OPENAT: Int = 257
+const HR_SYS_NEWFSTATAT: Int = 262
+const HR_SYS_INOTIFY_INIT1: Int = 294
+const HR_AT_FDCWD: Int = -100
+const HR_O_RDONLY_CLOEXEC: Int = 524288
+const HR_IN_NONBLOCK_CLOEXEC: Int = 526336
+const HR_IN_EVENTS: Int = 392
+const HR_PROT_NONE: Int = 0
+const HR_PROT_READ: Int = 1
+const HR_PROT_WRITE: Int = 2
+const HR_PROT_EXEC: Int = 4
+const HR_MAP_PRIVATE_ANON: Int = 34
+
+@cfg(target_arch = "aarch64")
+pub const HOST_MACHINE: U32 = 183u32
+@cfg(not(target_arch = "aarch64"))
+pub const HOST_MACHINE: U32 = 62u32
+
+fn hr_fail_msg(what: String) -> String {
+  "std.hotreload: " + what
+}
+
+fn hr_rd16(p: RawPtr, off: USize) unsafe -> U32 {
+  to_u32(load_u8(p, off)) | (to_u32(load_u8(p, off + 1usize)) << 8u32)
+}
+
+fn hr_page_down(v: U64) -> U64 {
+  v & 0xfffffffffffff000u64
+}
+
+fn hr_page_up(v: U64) -> U64 {
+  (v + 0xfffu64) & 0xfffffffffffff000u64
+}
+
+fn hr_is_err(r: Int) -> Bool {
+  r < 0 && r > -4096
+}
+
+fn hr_ptr(base: U64) unsafe -> RawPtr {
+  ptr_from_int(to_usize(base))
+}
+
+fn hr_cstr(s: String) unsafe -> RawPtr {
+  let n = str_len(s)
+  let p = heap_alloc(n + 1usize)
+  var i: USize = 0usize
+  while i < n {
+    store_u8(p, i, load_u8(str_ptr(s), i))
+    i += 1usize
+  }
+  store_u8(p, n, 0u8)
+  p
+}
+
+fn hr_has_nul(s: String) unsafe -> Bool {
+  let n = str_len(s)
+  var i: USize = 0usize
+  while i < n {
+    if load_u8(str_ptr(s), i) == 0u8 {
+      return true
+    }
+    i += 1usize
+  }
+  false
+}
+
+fn hr_copy_string(p: RawPtr, n: USize) unsafe -> String {
+  if n == 0usize {
+    return ""
+  }
+  let out = heap_alloc(n + 1usize)
+  var i: USize = 0usize
+  while i < n {
+    store_u8(out, i, load_u8(p, i))
+    i += 1usize
+  }
+  store_u8(out, n, 0u8)
+  str_from_parts(out, n)
+}
+
+/* Image description gathered while validating headers. */
+struct HrImage {
+  min_v: U64
+  max_v: U64
+  dyn_v: U64
+  dyn_sz: U64
+  relro_v: U64
+  relro_sz: U64
+}
+
+/* One validated PT_LOAD (flags use ELF PF_* bits). */
+struct HrSeg {
+  vaddr: U64
+  memsz: U64
+  offset: U64
+  filesz: U64
+  flags: U32
+}
+
+/* A loaded module. Function pointers returned by `sym` are valid until
+`unload` (or Drop) unmaps the image. */
+pub struct HotModule {
+  base: U64
+  span: U64
+  bias: U64
+  machine: U32
+  executable: Bool
+  names: List[String]
+  addrs: List[U64]
+  segs: List[U64]
+}
+
+impl Drop for HotModule {
+  fn drop(inout self) io -> Unit {
+    unsafe {
+      if self.base != 0u64 {
+        let _ = syscall(HR_SYS_MUNMAP, hr_ptr(self.base), to_usize(self.span))
+        self.base = 0u64
+      }
+    }
+  }
+}
+
+fn hr_in_image(img: HrImage, v: U64, n: U64) -> Bool {
+  if v < img.min_v || v > img.max_v {
+    return false
+  }
+  n <= img.max_v - v
+}
+
+fn hr_seg_flags_at(segs: List[HrSeg], v: U64, n: U64) -> U32 {
+  var i: USize = 0usize
+  while i < segs.len() {
+    let s = segs[i]
+    if v >= s.vaddr && v - s.vaddr <= s.memsz && n <= s.memsz - (v - s.vaddr) {
+      return s.flags
+    }
+    i += 1usize
+  }
+  0u32
+}
+
+fn hr_reloc_target_ok(img: HrImage, segs: List[HrSeg], v: U64) -> Bool {
+  if !hr_in_image(img, v, 8u64) {
+    return false
+  }
+  if (hr_seg_flags_at(segs, v, 8u64) & 2u32) != 0u32 {
+    return true
+  }
+  img.relro_sz > 0u64 && v >= img.relro_v && v - img.relro_v <= img.relro_sz && 8u64 <= img.relro_sz - (v - img.relro_v)
+}
+
+/* Number of dynamic symbols described by a DT_GNU_HASH table. */
+fn hr_gnu_hash_count(bias: U64, img: HrImage, gv: U64) unsafe fails IoError -> U64 {
+  if !hr_in_image(img, gv, 16u64) {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("DT_GNU_HASH out of bounds"))
+  }
+  let g = hr_ptr(bias + gv)
+  let nb = to_u64(load_u32(g, 0usize))
+  let symoff = to_u64(load_u32(g, 4usize))
+  let bloom = to_u64(load_u32(g, 8usize))
+  if nb > 1048576u64 || bloom > 1048576u64 {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("DT_GNU_HASH too large"))
+  }
+  let bk_v = gv + 16u64 + bloom * 8u64
+  if !hr_in_image(img, bk_v, nb * 4u64) {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("DT_GNU_HASH buckets out of bounds"))
+  }
+  var maxi: U64 = 0u64
+  var i: U64 = 0u64
+  while i < nb {
+    let b = to_u64(load_u32(hr_ptr(bias + bk_v), to_usize(i * 4u64)))
+    if b > maxi {
+      maxi = b
+    }
+    i += 1u64
+  }
+  if maxi < symoff {
+    return symoff
+  }
+  let ch_v = bk_v + nb * 4u64
+  var idx = maxi
+  loop {
+    let cv = ch_v + (idx - symoff) * 4u64
+    if !hr_in_image(img, cv, 4u64) || idx > 16777216u64 {
+      fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("DT_GNU_HASH chain out of bounds"))
+    }
+    let c = load_u32(hr_ptr(bias + cv), 0usize)
+    idx += 1u64
+    if (c & 1u32) != 0u32 {
+      break
+    }
+  }
+  idx
+}
+
+fn hr_rel_type_relative(machine: U32, t: U64) -> Bool {
+  (machine == EM_X86_64 && t == 8u64) || (machine == EM_AARCH64 && t == 1027u64)
+}
+
+fn hr_rel_type_symbolic(machine: U32, t: U64) -> Bool {
+  if machine == EM_X86_64 {
+    return t == 1u64 || t == 6u64 || t == 7u64
+  }
+  t == 257u64 || t == 1025u64 || t == 1026u64
+}
+
+/* Applies one RELA table; every entry is bounds- and type-checked. */
+fn hr_apply_rela(machine: U32, bias: U64, img: HrImage, segs: List[HrSeg], rv: U64, rsz: U64, symtab_v: U64, nsyms: U64) unsafe fails IoError -> Unit {
+  if rsz == 0u64 {
+    return
+  }
+  if rsz % 24u64 != 0u64 || !hr_in_image(img, rv, rsz) {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("relocation table out of bounds"))
+  }
+  var off: U64 = 0u64
+  while off < rsz {
+    let e = hr_ptr(bias + rv + off)
+    let r_off = load_u64(e, 0usize)
+    let info = load_u64(e, 8usize)
+    let addend = load_u64(e, 16usize)
+    let t = info & 0xffffffffu64
+    let si = info >> 32u64
+    if t != 0u64 {
+      if !hr_reloc_target_ok(img, segs, r_off) {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("relocation target outside writable segments"))
+      }
+      let dst = hr_ptr(bias + r_off)
+      if hr_rel_type_relative(machine, t) {
+        store_u64(dst, 0usize, wrapping_add(bias, addend))
+      } else if hr_rel_type_symbolic(machine, t) {
+        if si == 0u64 || si >= nsyms {
+          fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("relocation symbol index out of range"))
+        }
+        let sp = hr_ptr(bias + symtab_v + si * 24u64)
+        let shndx = hr_rd16(sp, 6usize)
+        let sval = load_u64(sp, 8usize)
+        if shndx == 0u32 {
+          fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("undefined symbol reference (modules must be self-contained)"))
+        }
+        let is_abs = (machine == EM_X86_64 && t == 1u64) || (machine == EM_AARCH64 && t == 257u64)
+        let a = if is_abs {
+          addend
+        } else {
+          0u64
+        }
+        store_u64(dst, 0usize, wrapping_add(wrapping_add(bias, sval), a))
+      } else {
+        fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("unsupported relocation type " + String.from_u64(t)))
+      }
+    }
+    off += 24u64
+  }
+}
+
+/* Applies a DT_RELR packed relative-relocation table. */
+fn hr_apply_relr(bias: U64, img: HrImage, segs: List[HrSeg], rv: U64, rsz: U64) unsafe fails IoError -> Unit {
+  if rsz == 0u64 {
+    return
+  }
+  if rsz % 8u64 != 0u64 || !hr_in_image(img, rv, rsz) {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("DT_RELR table out of bounds"))
+  }
+  var next: U64 = 0u64
+  var off: U64 = 0u64
+  while off < rsz {
+    let ent = load_u64(hr_ptr(bias + rv + off), 0usize)
+    if (ent & 1u64) == 0u64 {
+      if !hr_reloc_target_ok(img, segs, ent) {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("DT_RELR target outside writable segments"))
+      }
+      let d = hr_ptr(bias + ent)
+      store_u64(d, 0usize, wrapping_add(load_u64(d, 0usize), bias))
+      next = ent + 8u64
+    } else {
+      var bits = ent >> 1u64
+      var k: U64 = 0u64
+      while bits != 0u64 {
+        if (bits & 1u64) != 0u64 {
+          let tv = next + k * 8u64
+          if !hr_reloc_target_ok(img, segs, tv) {
+            fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("DT_RELR target outside writable segments"))
+          }
+          let d = hr_ptr(bias + tv)
+          store_u64(d, 0usize, wrapping_add(load_u64(d, 0usize), bias))
+        }
+        bits = bits >> 1u64
+        k += 1u64
+      }
+      next = next + 63u64 * 8u64
+    }
+    off += 8u64
+  }
+}
+
+fn hr_elf_prot(flags: U32, executable: Bool) -> Int {
+  var prot = 0
+  if (flags & 4u32) != 0u32 {
+    prot = prot | HR_PROT_READ
+  }
+  if (flags & 2u32) != 0u32 {
+    prot = prot | HR_PROT_WRITE
+  }
+  if (flags & 1u32) != 0u32 && executable {
+    prot = prot | HR_PROT_EXEC
+  }
+  prot
+}
+
+fn hr_unmap(base: U64, span: U64) unsafe io -> Unit {
+  let _ = syscall(HR_SYS_MUNMAP, hr_ptr(base), to_usize(span))
+}
+
+/* Validates headers and maps, relocates and protects an image held in memory.
+With `executable == false` no page is ever mapped PROT_EXEC; this
+inspection mode also accepts images for a foreign `machine` (e.g. to
+verify AArch64 relocations on an x86-64 host). */
+fn hr_load_image(data: RawPtr, len: USize, machine: U32, executable: Bool) unsafe io fails IoError -> HotModule {
+  if machine != EM_X86_64 && machine != EM_AARCH64 {
+    fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("unsupported machine"))
+  }
+  if executable && machine != HOST_MACHINE {
+    fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("cannot execute code for a foreign machine"))
+  }
+  let flen = to_u64(len)
+  if flen < 64u64 {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("file too small for an ELF header"))
+  }
+  if load_u8(data, 0usize) != 0x7fu8 || load_u8(data, 1usize) != 69u8 || load_u8(data, 2usize) != 76u8 || load_u8(data, 3usize) != 70u8 {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("bad ELF magic"))
+  }
+  if load_u8(data, 4usize) != 2u8 || load_u8(data, 5usize) != 1u8 || load_u8(data, 6usize) != 1u8 {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("not an ELF64 little-endian v1 image"))
+  }
+  if hr_rd16(data, 16usize) != 3u32 {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("not an ET_DYN shared object (build with `sweat build --dylib`)"))
+  }
+  if hr_rd16(data, 18usize) != machine {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("ELF machine does not match"))
+  }
+  let phoff = load_u64(data, 32usize)
+  let phentsize = to_u64(hr_rd16(data, 54usize))
+  let phnum = to_u64(hr_rd16(data, 56usize))
+  if phentsize != 56u64 || phnum == 0u64 || phnum > 64u64 || phoff > flen || phnum * 56u64 > flen - phoff {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("program headers out of bounds"))
+  }
+  var segs: List[HrSeg] = List.empty()
+  var img = HrImage(min_v: 0xffffffffffffffffu64, max_v: 0u64, dyn_v: 0u64, dyn_sz: 0u64, relro_v: 0u64, relro_sz: 0u64)
+  var has_dyn = false
+  var i: U64 = 0u64
+  while i < phnum {
+    let ph = to_usize(phoff + i * 56u64)
+    let p_type = load_u32(data, ph)
+    let p_flags = load_u32(data, ph + 4usize)
+    let p_offset = load_u64(data, ph + 8usize)
+    let p_vaddr = load_u64(data, ph + 16usize)
+    let p_filesz = load_u64(data, ph + 32usize)
+    let p_memsz = load_u64(data, ph + 40usize)
+    let p_align = load_u64(data, ph + 48usize)
+    if p_type == 1u32 {
+      if (p_flags & 3u32) == 3u32 {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("segment requests write+execute (W^X violation)"))
+      }
+      if p_filesz > p_memsz || p_offset > flen || p_filesz > flen - p_offset {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("PT_LOAD outside the file"))
+      }
+      if p_vaddr > HR_MAX_IMAGE || p_memsz > HR_MAX_IMAGE - p_vaddr {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("PT_LOAD too large"))
+      }
+      if p_align != 0u64 && (p_align & (p_align - 1u64)) != 0u64 {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("PT_LOAD alignment is not a power of two"))
+      }
+      if (p_vaddr % HR_PAGE) != (p_offset % HR_PAGE) {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("PT_LOAD vaddr/offset are not page-congruent"))
+      }
+      if p_memsz > 0u64 {
+        var k: USize = 0usize
+        while k < segs.len() {
+          let o = segs[k]
+          if hr_page_down(p_vaddr) < hr_page_up(o.vaddr + o.memsz) && hr_page_down(o.vaddr) < hr_page_up(p_vaddr + p_memsz) {
+            fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("PT_LOAD segments share a page"))
+          }
+          k += 1usize
+        }
+        (inout segs).push(HrSeg(vaddr: p_vaddr, memsz: p_memsz, offset: p_offset, filesz: p_filesz, flags: p_flags))
+        if hr_page_down(p_vaddr) < img.min_v {
+          img.min_v = hr_page_down(p_vaddr)
+        }
+        if hr_page_up(p_vaddr + p_memsz) > img.max_v {
+          img.max_v = hr_page_up(p_vaddr + p_memsz)
+        }
+      }
+    } else if p_type == 2u32 {
+      has_dyn = true
+      img.dyn_v = p_vaddr
+      img.dyn_sz = p_memsz
+    } else if p_type == 3u32 {
+      fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("PT_INTERP present: this is an executable, not a module"))
+    } else if p_type == 7u32 {
+      fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("thread-local storage (PT_TLS) is not supported"))
+    } else if p_type == 0x6474e552u32 {
+      img.relro_v = p_vaddr
+      img.relro_sz = p_memsz
+    } else if p_type == 0x6474e551u32 {
+      if (p_flags & 1u32) != 0u32 {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("module requests an executable stack"))
+      }
+    }
+    i += 1u64
+  }
+  if segs.len() == 0usize {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("no loadable segments"))
+  }
+  if !has_dyn || img.dyn_sz < 16u64 || !hr_in_image(img, img.dyn_v, img.dyn_sz) {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("missing or out-of-bounds PT_DYNAMIC"))
+  }
+  let span = img.max_v - img.min_v
+  let mr = syscall(HR_SYS_MMAP, ptr_from_int(0usize), to_usize(span), HR_PROT_READ | HR_PROT_WRITE, HR_MAP_PRIVATE_ANON, -1, 0)
+  if hr_is_err(mr) || mr == 0 {
+    fail IoError(code: HR_ERR_NO_MEMORY, message: hr_fail_msg("mmap failed"))
+  }
+  let base = to_u64(mr)
+  let bias = base - img.min_v
+  var si: USize = 0usize
+  while si < segs.len() {
+    let s = segs[si]
+    let dst = hr_ptr(bias + s.vaddr)
+    var b: U64 = 0u64
+    while b + 8u64 <= s.filesz {
+      store_u64(dst, to_usize(b), load_u64(data, to_usize(s.offset + b)))
+      b += 8u64
+    }
+    while b < s.filesz {
+      store_u8(dst, to_usize(b), load_u8(data, to_usize(s.offset + b)))
+      b += 1u64
+    }
+    si += 1usize
+  }
+
+  var m = HotModule(base: base, span: span, bias: bias, machine: machine, executable: executable, names: List.empty(), addrs: List.empty(), segs: List.empty())
+
+  var strtab_v: U64 = 0u64
+  var strsz: U64 = 0u64
+  var symtab_v: U64 = 0u64
+  var hash_v: U64 = 0u64
+  var gnu_hash_v: U64 = 0u64
+  var rela_v: U64 = 0u64
+  var relasz: U64 = 0u64
+  var jmprel_v: U64 = 0u64
+  var pltrelsz: U64 = 0u64
+  var pltrel: U64 = 7u64
+  var relr_v: U64 = 0u64
+  var relrsz: U64 = 0u64
+  var d: U64 = 0u64
+  while d + 16u64 <= img.dyn_sz {
+    let dp = hr_ptr(bias + img.dyn_v + d)
+    let tag = load_u64(dp, 0usize)
+    let val = load_u64(dp, 8usize)
+    if tag == 0u64 {
+      break
+    }
+    if tag == 1u64 {
+      fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("DT_NEEDED: modules must not depend on other shared libraries"))
+    } else if tag == 2u64 {
+      pltrelsz = val
+    } else if tag == 4u64 {
+      hash_v = val
+    } else if tag == 5u64 {
+      strtab_v = val
+    } else if tag == 6u64 {
+      symtab_v = val
+    } else if tag == 7u64 {
+      rela_v = val
+    } else if tag == 8u64 {
+      relasz = val
+    } else if tag == 9u64 {
+      if val != 24u64 {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("bad DT_RELAENT"))
+      }
+    } else if tag == 10u64 {
+      strsz = val
+    } else if tag == 11u64 {
+      if val != 24u64 {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("bad DT_SYMENT"))
+      }
+    } else if tag == 12u64 || tag == 25u64 || tag == 32u64 {
+      fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("constructors (DT_INIT/DT_INIT_ARRAY/DT_PREINIT_ARRAY) are not supported"))
+    } else if tag == 17u64 {
+      fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("DT_REL relocations are not supported"))
+    } else if tag == 20u64 {
+      pltrel = val
+    } else if tag == 22u64 {
+      fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("text relocations are not allowed (W^X)"))
+    } else if tag == 23u64 {
+      jmprel_v = val
+    } else if tag == 30u64 {
+      if (val & 4u64) != 0u64 {
+        fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("text relocations are not allowed (W^X)"))
+      }
+    } else if tag == 35u64 {
+      relrsz = val
+    } else if tag == 36u64 {
+      relr_v = val
+    } else if tag == 37u64 {
+      if val != 8u64 {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("bad DT_RELRENT"))
+      }
+    } else if tag == 0x6ffffef5u64 {
+      gnu_hash_v = val
+    }
+    d += 16u64
+  }
+  if strtab_v == 0u64 || symtab_v == 0u64 || !hr_in_image(img, strtab_v, strsz) {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("missing or out-of-bounds dynamic string/symbol table"))
+  }
+  var nsyms: U64 = 0u64
+  if hash_v != 0u64 {
+    if !hr_in_image(img, hash_v, 8u64) {
+      fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("DT_HASH out of bounds"))
+    }
+    nsyms = to_u64(load_u32(hr_ptr(bias + hash_v), 4usize))
+  } else if gnu_hash_v != 0u64 {
+    nsyms = hr_gnu_hash_count(bias, img, gnu_hash_v)?
+  } else {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("module has no DT_HASH or DT_GNU_HASH"))
+  }
+  if nsyms > 16777216u64 || !hr_in_image(img, symtab_v, nsyms * 24u64) {
+    fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("dynamic symbol table out of bounds"))
+  }
+
+  hr_apply_rela(machine, bias, img, segs, rela_v, relasz, symtab_v, nsyms)?
+  if pltrelsz > 0u64 {
+    if pltrel != 7u64 {
+      fail IoError(code: HR_ERR_UNSUPPORTED, message: hr_fail_msg("DT_PLTREL must be DT_RELA"))
+    }
+    hr_apply_rela(machine, bias, img, segs, jmprel_v, pltrelsz, symtab_v, nsyms)?
+  }
+  hr_apply_relr(bias, img, segs, relr_v, relrsz)?
+
+  var names: List[String] = List.empty()
+  var addrs: List[U64] = List.empty()
+  var k: U64 = 1u64
+  while k < nsyms {
+    let sp = hr_ptr(bias + symtab_v + k * 24u64)
+    let st_name = to_u64(load_u32(sp, 0usize))
+    let st_info = to_u32(load_u8(sp, 4usize))
+    let shndx = hr_rd16(sp, 6usize)
+    let st_value = load_u64(sp, 8usize)
+    let bind = st_info >> 4u32
+    let typ = st_info & 15u32
+    if shndx != 0u32 && (bind == 1u32 || bind == 2u32) && typ <= 2u32 && st_name < strsz {
+      if !hr_in_image(img, st_value, 0u64) {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("exported symbol outside the image"))
+      }
+      let np = hr_ptr(bias + strtab_v + st_name)
+      let lim = to_usize(strsz - st_name)
+      var nl: USize = 0usize
+      while nl < lim && load_u8(np, nl) != 0u8 {
+        nl += 1usize
+      }
+      if nl == lim {
+        fail IoError(code: HR_ERR_FORMAT, message: hr_fail_msg("unterminated symbol name"))
+      }
+      if nl > 0usize {
+        (inout names).push(hr_copy_string(np, nl))
+        (inout addrs).push(bias + st_value)
+      }
+    }
+    k += 1u64
+  }
+  m.names = names
+  m.addrs = addrs
+
+  /* Final protections: gaps PROT_NONE, segments per p_flags, RELRO read-only. */
+  if hr_is_err(syscall(HR_SYS_MPROTECT, hr_ptr(base), to_usize(span), HR_PROT_NONE)) {
+    fail IoError(code: HR_ERR_NO_MEMORY, message: hr_fail_msg("mprotect failed"))
+  }
+  var segl: List[U64] = List.empty()
+  si = 0usize
+  while si < segs.len() {
+    let s = segs[si]
+    let lo = hr_page_down(s.vaddr)
+    let hi = hr_page_up(s.vaddr + s.memsz)
+    let prot = hr_elf_prot(s.flags, executable)
+    if hr_is_err(syscall(HR_SYS_MPROTECT, hr_ptr(bias + lo), to_usize(hi - lo), prot)) {
+      fail IoError(code: HR_ERR_NO_MEMORY, message: hr_fail_msg("mprotect failed"))
+    }
+    (inout segl).push(bias + lo)
+    (inout segl).push(hi - lo)
+    (inout segl).push(to_u64(prot))
+    si += 1usize
+  }
+  if img.relro_sz > 0u64 {
+    let lo = hr_page_down(img.relro_v)
+    let hi = hr_page_down(img.relro_v + img.relro_sz)
+    if hi > lo && hr_in_image(img, lo, hi - lo) {
+      let _ = syscall(HR_SYS_MPROTECT, hr_ptr(bias + lo), to_usize(hi - lo), HR_PROT_READ)
+    }
+  }
+  m.segs = segl
+  m
+}
+
+fn hr_read_file(path: String) unsafe io fails IoError -> List[U8] {
+  if str_len(path) == 0usize || hr_has_nul(path) {
+    fail IoError(code: HR_ERR_INVALID, message: hr_fail_msg("invalid module path"))
+  }
+  let cp = hr_cstr(path)
+  let fd = syscall(HR_SYS_OPENAT, HR_AT_FDCWD, cp, HR_O_RDONLY_CLOEXEC, 0)
+  heap_free(cp)
+  if fd < 0 {
+    fail IoError(code: -fd, message: hr_fail_msg("cannot open " + path))
+  }
+  let st = heap_alloc(256usize)
+  let sr = syscall(HR_SYS_FSTAT, fd, st)
+  let size = to_int(load_u64(st, 48usize))
+  heap_free(st)
+  if sr < 0 || size < 0 || size > HR_MAX_FILE {
+    let _ = syscall(HR_SYS_CLOSE, fd)
+    fail IoError(code: HR_ERR_INVALID, message: hr_fail_msg("cannot stat or file too large: " + path))
+  }
+  var out: List[U8] = List.empty()
+  let buf = heap_alloc(65536usize)
+  loop {
+    let n = syscall(HR_SYS_READ, fd, buf, 65536usize)
+    if n == -4 {
+      continue
+    }
+    if n < 0 {
+      heap_free(buf)
+      let _ = syscall(HR_SYS_CLOSE, fd)
+      fail IoError(code: -n, message: hr_fail_msg("read failed: " + path))
+    }
+    if n == 0 {
+      break
+    }
+    var j: USize = 0usize
+    while j < to_usize(n) {
+      (inout out).push(load_u8(buf, j))
+      j += 1usize
+    }
+    if to_int(out.len()) > HR_MAX_FILE {
+      heap_free(buf)
+      let _ = syscall(HR_SYS_CLOSE, fd)
+      fail IoError(code: HR_ERR_INVALID, message: hr_fail_msg("file too large: " + path))
+    }
+  }
+  heap_free(buf)
+  let _ = syscall(HR_SYS_CLOSE, fd)
+  out
+}
+
+fn hr_bytes_to_raw(bytes: List[U8]) unsafe -> RawPtr {
+  let n = bytes.len()
+  let p = heap_alloc(n + 8usize)
+  var i: USize = 0usize
+  while i < n {
+    store_u8(p, i, bytes[i])
+    i += 1usize
+  }
+  p
+}
+
+impl HotModule {
+  /* Loads a module for this host's architecture with executable code. */
+  pub fn load(path: String) unsafe io fails IoError -> HotModule {
+    HotModule.load_for(path, HOST_MACHINE, true)?
+  }
+
+  /* Loads `path` for `machine`; `executable == false` maps code without
+  PROT_EXEC (inspection mode, also valid for foreign machines). */
+  pub fn load_for(path: String, machine: U32, executable: Bool) unsafe io fails IoError -> HotModule {
+    let bytes = hr_read_file(path)?
+    HotModule.load_bytes(bytes, machine, executable)?
+  }
+
+  pub fn load_bytes(bytes: List[U8], machine: U32, executable: Bool) unsafe io fails IoError -> HotModule {
+    let raw = hr_bytes_to_raw(bytes)
+    match hr_load_image(raw, bytes.len(), machine, executable) {
+      .ok(m) {
+        heap_free(raw)
+        m
+      }
+      .err(e) {
+        heap_free(raw)
+        fail e
+      }
+    }
+  }
+
+  pub fn is_loaded(ref self) -> Bool {
+    self.base != 0u64
+  }
+
+  pub fn base(ref self) -> U64 {
+    self.base
+  }
+
+  pub fn size(ref self) -> U64 {
+    self.span
+  }
+
+  pub fn load_bias(ref self) -> U64 {
+    self.bias
+  }
+
+  pub fn machine(ref self) -> U32 {
+    self.machine
+  }
+
+  pub fn is_executable(ref self) -> Bool {
+    self.executable
+  }
+
+  pub fn symbol_count(ref self) -> USize {
+    self.names.len()
+  }
+
+  pub fn symbol_name(ref self, i: USize) -> String {
+    if i >= self.names.len() {
+      return ""
+    }
+    self.names[i]
+  }
+
+  /* Mapped segments as (start, length, PROT_* bits) triples. */
+  pub fn segment_count(ref self) -> USize {
+    self.segs.len() / 3usize
+  }
+
+  pub fn segment_start(ref self, i: USize) -> U64 {
+    self.segs[i * 3usize]
+  }
+
+  pub fn segment_len(ref self, i: USize) -> U64 {
+    self.segs[i * 3usize + 1usize]
+  }
+
+  pub fn segment_prot(ref self, i: USize) -> Int {
+    to_int(self.segs[i * 3usize + 2usize])
+  }
+
+  /* Address of an exported symbol, or 0 when absent. */
+  pub fn addr(ref self, name: String) -> U64 {
+    if self.base == 0u64 {
+      return 0u64
+    }
+    var i: USize = 0usize
+    while i < self.names.len() {
+      if self.names[i] == name {
+        return self.addrs[i]
+      }
+      i += 1usize
+    }
+    0u64
+  }
+
+  pub fn has(ref self, name: String) -> Bool {
+    self.addr(name) != 0u64
+  }
+
+  /* Callable pointer for an exported function (use with `std.rt.c_call*`). */
+  pub fn sym(ref self, name: String) unsafe fails IoError -> RawPtr {
+    if self.base == 0u64 {
+      fail IoError(code: HR_ERR_INVALID, message: hr_fail_msg("module is unloaded"))
+    }
+    let v = self.addr(name)
+    if v == 0u64 {
+      fail IoError(code: HR_ERR_NOT_FOUND, message: hr_fail_msg("symbol not found: " + name))
+    }
+    hr_ptr(v)
+  }
+
+  /* Calls the module's `sweat_hot_layout() -> U64` export. */
+  pub fn layout_hash(ref self) unsafe fails IoError -> U64 {
+    if !self.executable {
+      fail IoError(code: HR_ERR_INVALID, message: hr_fail_msg("module was loaded without PROT_EXEC"))
+    }
+    let f = self.sym(HOT_LAYOUT_SYMBOL)?
+    c_call_u64(f)
+  }
+
+  pub fn unload(inout self) unsafe io -> Unit {
+    if self.base != 0u64 {
+      hr_unmap(self.base, self.span)
+      self.base = 0u64
+    }
+  }
+}
+
+/* Watches a module file and swaps in rebuilt images between frames. */
+pub struct Reloader {
+  path: String
+  dir_c: RawPtr
+  name: String
+  expect_layout: U64
+  cur: HotModule
+  generation: U64
+  ifd: Int
+  st_ino: U64
+  st_size: U64
+  st_mtime: U64
+  st_mtime_ns: U64
+  last_error: String
+}
+
+impl Drop for Reloader {
+  fn drop(inout self) io -> Unit {
+    unsafe {
+      if self.ifd >= 0 {
+        let _ = syscall(HR_SYS_CLOSE, self.ifd)
+        self.ifd = -1
+      }
+      if int_from_ptr(self.dir_c) != 0usize {
+        heap_free(self.dir_c)
+        self.dir_c = ptr_from_int(0usize)
+      }
+    }
+  }
+}
+
+fn hr_split_dir(path: String) unsafe -> Int {
+  let n = str_len(path)
+  var i = to_int(n) - 1
+  while i >= 0 {
+    if load_u8(str_ptr(path), to_usize(i)) == 47u8 {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+fn hr_stat(path: String, out: RawPtr) unsafe io -> Bool {
+  let cp = hr_cstr(path)
+  let r = syscall(HR_SYS_NEWFSTATAT, HR_AT_FDCWD, cp, out, 0)
+  heap_free(cp)
+  r == 0
+}
+
+fn hr_check_layout(ref m: HotModule, expect: U64) unsafe fails IoError -> Unit {
+  if expect == 0u64 {
+    return
+  }
+  if !m.has(HOT_LAYOUT_SYMBOL) {
+    fail IoError(code: HR_ERR_LAYOUT, message: hr_fail_msg("module does not export sweat_hot_layout() -> U64"))
+  }
+  let got = m.layout_hash()?
+  if got != expect {
+    fail IoError(code: HR_ERR_LAYOUT, message: hr_fail_msg("state layout hash mismatch (host " + String.from_u64(expect) + ", module " + String.from_u64(got) + "); restart required"))
+  }
+}
+
+impl Reloader {
+  /* Loads `path` now and watches it. `expect_layout` is the host's
+  `@layout_hash(State)`; pass 0 to skip the compatibility check. */
+  pub fn open(path: String, expect_layout: U64) unsafe io fails IoError -> Reloader {
+    var m = HotModule.load(path)?
+    match hr_check_layout(m, expect_layout) {
+      .ok(_) {}
+      .err(e) {
+        m.unload()
+        fail e
+      }
+    }
+    let cut = hr_split_dir(path)
+    let dir = if cut < 0 {
+      "."
+    } else if cut == 0 {
+      "/"
+    } else {
+      path.slice(0usize, to_usize(cut))
+    }
+    let name = if cut < 0 {
+      path
+    } else {
+      path.slice(to_usize(cut) + 1usize, str_len(path))
+    }
+    let dir_c = hr_cstr(dir)
+    var ifd = syscall(HR_SYS_INOTIFY_INIT1, HR_IN_NONBLOCK_CLOEXEC)
+    if ifd >= 0 {
+      if syscall(HR_SYS_INOTIFY_ADD_WATCH, ifd, dir_c, HR_IN_EVENTS) < 0 {
+        let _ = syscall(HR_SYS_CLOSE, ifd)
+        ifd = -1
+      }
+    } else {
+      ifd = -1
+    }
+    var r = Reloader(path: path, dir_c: dir_c, name: name, expect_layout: expect_layout, cur: m, generation: 1u64, ifd: ifd, st_ino: 0u64, st_size: 0u64, st_mtime: 0u64, st_mtime_ns: 0u64, last_error: "")
+    let _ = r.refresh_stat()
+    r
+  }
+
+  fn refresh_stat(inout self) unsafe io -> Bool {
+    let st = heap_alloc(256usize)
+    var changed = false
+    if hr_stat(self.path, st) {
+      let ino = load_u64(st, 8usize)
+      let size = load_u64(st, 48usize)
+      let mt = load_u64(st, 88usize)
+      let mtn = load_u64(st, 96usize)
+      changed = ino != self.st_ino || size != self.st_size || mt != self.st_mtime || mtn != self.st_mtime_ns
+      self.st_ino = ino
+      self.st_size = size
+      self.st_mtime = mt
+      self.st_mtime_ns = mtn
+    }
+    heap_free(st)
+    changed
+  }
+
+  fn drain_events(inout self) unsafe io -> Bool {
+    let buf = heap_alloc(4096usize)
+    var hit = false
+    loop {
+      let n = syscall(HR_SYS_READ, self.ifd, buf, 4096usize)
+      if n <= 0 {
+        break
+      }
+      var off: USize = 0usize
+      let lim = to_usize(n)
+      while off + 16usize <= lim {
+        let nl = to_usize(load_u32(buf, off + 12usize))
+        if off + 16usize + nl > lim {
+          break
+        }
+        var k: USize = 0usize
+        while k < nl && load_u8(buf, off + 16usize + k) != 0u8 {
+          k += 1usize
+        }
+        if k == str_len(self.name) {
+          var same = true
+          var j: USize = 0usize
+          while j < k {
+            if load_u8(buf, off + 16usize + j) != load_u8(str_ptr(self.name), j) {
+              same = false
+              break
+            }
+            j += 1usize
+          }
+          if same {
+            hit = true
+          }
+        }
+        off += 16usize + nl
+      }
+    }
+    heap_free(buf)
+    hit
+  }
+
+  /* True when the file changed since the last (attempted) load. Uses
+  inotify when available, falling back to stat (ino/size/mtime). */
+  pub fn changed(inout self) unsafe io -> Bool {
+    if self.ifd >= 0 {
+      if !self.drain_events() {
+        return false
+      }
+    }
+    self.refresh_stat()
+  }
+
+  /* Loads the current file and swaps it in if it passes every check. On
+  failure the previous module stays active and the error is returned. */
+  pub fn reload(inout self) unsafe io fails IoError -> Unit {
+    var nm = match HotModule.load(self.path) {
+      .ok(v) { v }
+      .err(e) {
+        self.last_error = e.message
+        fail e
+      }
+    }
+    match hr_check_layout(nm, self.expect_layout) {
+      .ok(_) {}
+      .err(e) {
+        nm.unload()
+        self.last_error = e.message
+        fail e
+      }
+    }
+    self.cur.unload()
+    self.cur = nm
+    self.generation += 1u64
+    self.last_error = ""
+  }
+
+  /* Call once per frame: reloads when the file changed. Returns true when a
+  new module was swapped in; re-resolve symbols after that. */
+  pub fn poll(inout self) unsafe io fails IoError -> Bool {
+    if !self.changed() {
+      return false
+    }
+    self.reload()?
+    true
+  }
+
+  pub fn sym(ref self, name: String) unsafe fails IoError -> RawPtr {
+    self.cur.sym(name)?
+  }
+
+  pub fn has(ref self, name: String) -> Bool {
+    self.cur.has(name)
+  }
+
+  pub fn generation(ref self) -> U64 {
+    self.generation
+  }
+
+  pub fn path(ref self) -> String {
+    self.path
+  }
+
+  pub fn last_error(ref self) -> String {
+    self.last_error
+  }
+
+  pub fn is_watching(ref self) -> Bool {
+    self.ifd >= 0
+  }
+}
+"###)
+}

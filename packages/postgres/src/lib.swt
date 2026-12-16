@@ -1,0 +1,684 @@
+module postgres
+
+use postgres.auth (first, challenge)
+use std.base64 (encode)
+use std.pqc (random_bytes, secure_zero_raw)
+use std.time (monotonic_ns)
+use std.unicode (decode_str_at)
+use std.core (ptr_off)
+use std.rt (
+  addr_of, syscall, heap_alloc, heap_free, copy_bytes, load_u8, store_u8, load_u32, store_u32, bswap, str_ptr,
+  str_from_parts, ptr_from_int, to_u32, to_usize, to_u8, mem_find_byte
+)
+
+// Wire protocol 3.0, text parameters and results, one unnamed statement per Sync.
+const LIMIT: USize = 8388608usize
+const INITIAL: USize = 16384usize
+const STARTUP_LIMIT: USize = 65536usize
+const NULL_LENGTH: U32 = 4294967295u32
+
+@derive(Eq)
+pub enum PgError {
+  invalid
+  limit
+  protocol
+  authentication
+  peer
+  timeout
+  closed
+  socket(Int)
+  database(String)
+  transaction
+  history(Int)
+  owner
+}
+
+@derive(Eq)
+pub enum Transaction {
+  idle
+  active
+  failed
+}
+
+pub struct Column {
+  pub name: String
+  pub oid: U32
+}
+
+pub struct Row {
+  pub values: List[Option[String]]
+}
+
+pub struct Results {
+  pub columns: List[Column]
+  pub rows: List[Row]
+  pub command: String
+}
+
+impl Results {
+  /// Resolve a unique column name once before iterating the rows.
+  /// A missing or ambiguous name returns none.
+  pub fn column_index(ref self, name: String) -> Option[USize] {
+    var found: Option[USize] = Option.none
+    for i in 0usize..self.columns.len() {
+      if self.columns[i].name == name {
+        if found.is_some() { return Option.none }
+        found = Option.some(i)
+      }
+    }
+    found
+  }
+}
+
+// Validate text in place. A PostgreSQL SQL_ASCII database may contain
+// arbitrary bytes even when the client has requested UTF8.
+fn valid_text(ref value: String) -> Bool {
+  var pos = 0usize
+  while pos < value.len() {
+    let byte = value.byte_at(pos)
+    if byte == 0u8 { return false }
+    if byte < 128u8 { pos += 1usize }
+    else {
+      let rune = decode_str_at(value, pos)
+      if !rune.valid { return false }
+      pos += rune.len
+    }
+  }
+  true
+}
+
+pub struct Query {
+  sql: String
+  values: List[Option[String]]
+}
+
+impl Query {
+  pub fn new(sql: String) -> Query {
+    let values: List[Option[String]] = List.empty()
+    Query(sql: sql, values: values)
+  }
+  pub fn bind(inout self, value: String) -> Unit {
+    self.values.push(Option.some(value))
+  }
+  pub fn bind_null(inout self) -> Unit {
+    self.values.push(Option.none)
+  }
+}
+
+// Linux socket ABI. Unix stream connect either succeeds immediately or
+// fails (including EAGAIN on a full backlog) when SOCK_NONBLOCK is set.
+@cfg(all(target_os = "linux", target_arch = "x86_64"))
+const SOCKET: Int = 41
+@cfg(all(target_os = "linux", target_arch = "aarch64"))
+const SOCKET: Int = 198
+@cfg(target_arch = "x86_64")
+const CONNECT: Int = 42
+@cfg(target_arch = "aarch64")
+const CONNECT: Int = 203
+@cfg(target_arch = "x86_64")
+const GETSOCKOPT: Int = 55
+@cfg(target_arch = "aarch64")
+const GETSOCKOPT: Int = 209
+@cfg(target_arch = "x86_64")
+const PPOLL: Int = 271
+@cfg(target_arch = "aarch64")
+const PPOLL: Int = 73
+@cfg(target_arch = "x86_64")
+const SENDTO: Int = 44
+@cfg(target_arch = "aarch64")
+const SENDTO: Int = 206
+@cfg(target_arch = "x86_64")
+const READ: Int = 0
+@cfg(target_arch = "aarch64")
+const READ: Int = 63
+@cfg(target_arch = "x86_64")
+const CLOSE: Int = 3
+@cfg(target_arch = "aarch64")
+const CLOSE: Int = 57
+
+fn remaining(deadline: U64) io fails PgError -> U64 {
+  let now = monotonic_ns()
+  if now >= deadline { fail PgError.timeout }
+  deadline - now
+}
+
+fn wait_ready(fd: Int, events: U32, deadline: U64) io fails PgError -> Unit {
+  // The kernel may mutate both arguments. Recompute time after EINTR.
+  loop {
+    let ns = remaining(deadline)?
+    var pollfd: [U32; 2] = [to_u32(fd), events]
+    var timeout: [U64; 2] = [ns / 1000000000u64, ns % 1000000000u64]
+    let rc = unsafe { syscall(PPOLL, addr_of(pollfd[0usize]), 1, addr_of(timeout[0usize]), 0, 8) }
+    if rc == -4 { continue }
+    if rc == 0 { fail PgError.timeout }
+    if rc < 0 { fail PgError.socket(0 - rc) }
+    return
+  }
+}
+
+fn connect(path: String, expected_uid: U32) io fails PgError -> Int {
+  if !path.starts_with("/") || path.len() > 107usize || path.contains("\0") { fail PgError.invalid }
+  var addr: [U8; 110] = [0u8; 110]
+  addr[0usize] = 1u8
+  for i in 0usize..path.len() { addr[2usize + i] = path.byte_at(i) }
+  let fd = unsafe { syscall(SOCKET, 1, 1 | 2048 | 524288, 0) }
+  if fd < 0 { fail PgError.socket(0 - fd) }
+  let rc = unsafe { syscall(CONNECT, fd, addr_of(addr[0usize]), path.len() + 3usize) }
+  if rc < 0 {
+    let _ = unsafe { syscall(CLOSE, fd) }
+    fail PgError.socket(0 - rc)
+  }
+  // SO_PEERCRED, before sending even the database or user name.
+  var cred: [U32; 3] = [0u32; 3]
+  var size = 12u32
+  let got = unsafe { syscall(GETSOCKOPT, fd, 1, 17, addr_of(cred[0usize]), addr_of(size)) }
+  if got != 0 || size != 12u32 || cred[1usize] != expected_uid {
+    let _ = unsafe { syscall(CLOSE, fd) }
+    fail PgError.peer
+  }
+  fd
+}
+
+pub resource struct Client {
+  fd: Int
+  timeout_ns: U64
+  deadline: U64
+  buf: RawPtr
+  cap: USize
+  len: USize
+  pos: USize
+  end: USize
+  state: Transaction
+}
+
+impl Drop for Client {
+  fn drop(inout self) io -> Unit { self.close() }
+}
+
+impl Client {
+  pub fn unix(path: String, server_uid: U32, user: String, database: String, ref password: Bytes, timeout_ms: U64) io fails PgError -> Client {
+    if timeout_ms == 0u64 || timeout_ms > 3600000u64 { fail PgError.invalid }
+    if user.is_empty() || user.len() > 63usize || !valid_text(user) { fail PgError.invalid }
+    if database.is_empty() || database.len() > 63usize || !valid_text(database) { fail PgError.invalid }
+    // Restrict input to the printable ASCII subset unchanged by SASLprep.
+    if password.len() == 0usize || password.len() > 256usize { fail PgError.invalid }
+    for i in 0usize..password.len() {
+      if password[i] < 32u8 || password[i] > 126u8 { fail PgError.invalid }
+    }
+    let timeout = timeout_ms * 1000000u64
+    let deadline = monotonic_ns() + timeout
+    let fd = connect(path, server_uid)?
+    var db = Client.resume(fd, timeout)
+    db.deadline = deadline
+    db.startup(user, database, password)?
+    db
+  }
+
+  // A pool parks a descriptor only after DISCARD ALL. The checked-out
+  // resource is its sole owner, with a fresh parser and scratch buffer.
+  pub(pkg) fn resume(fd: Int, timeout_ns: U64) -> Client {
+    let buf = unsafe { heap_alloc(INITIAL) }
+    Client(fd: fd, timeout_ns: timeout_ns, deadline: 0u64, buf: buf,
+      cap: INITIAL, len: 0usize, pos: 0usize, end: 0usize, state: Transaction.idle)
+  }
+
+  pub(pkg) fn close_fd(fd: Int) io -> Unit {
+    let _ = unsafe { syscall(CLOSE, fd) }
+  }
+
+  pub(pkg) fn detach(inout self) -> Int {
+    let fd = self.fd
+    if fd >= 0 {
+      self.fd = -1
+      self.clear()
+      unsafe { heap_free(self.buf) }
+      unsafe { self.buf = ptr_from_int(0usize) }
+      self.cap = 0usize
+    }
+    fd
+  }
+
+  pub fn transaction(ref self) -> Transaction { self.state }
+
+  pub fn close(inout self) io -> Unit {
+    let fd = self.detach()
+    if fd >= 0 { Client.close_fd(fd) }
+  }
+
+  pub fn is_open(ref self) -> Bool { self.fd >= 0 }
+
+  // Release excess capacity after an unusually large batch.
+  pub fn trim(inout self) -> Unit {
+    if self.cap <= INITIAL { return }
+    unsafe {
+      heap_free(self.buf)
+      self.buf = heap_alloc(INITIAL)
+    }
+    self.cap = INITIAL
+  }
+
+  fn clear(inout self) -> Unit {
+    unsafe { secure_zero_raw(self.buf, self.len) }
+    self.len = 0usize
+    self.pos = 0usize
+    self.end = 0usize
+  }
+
+  fn reserve(inout self, extra: USize) fails PgError -> Unit {
+    if extra > LIMIT - self.len { fail PgError.limit }
+    let needed = self.len + extra
+    if needed <= self.cap { return }
+    var cap = self.cap
+    while cap < needed { cap *= 2usize }
+    unsafe {
+      let next = heap_alloc(cap)
+      copy_bytes(next, self.buf, self.len)
+      secure_zero_raw(self.buf, self.len)
+      heap_free(self.buf)
+      self.buf = next
+    }
+    self.cap = cap
+  }
+
+  fn send(inout self) io fails PgError -> Unit {
+    var off = 0usize
+    while off < self.len {
+      let _ = remaining(self.deadline)?
+      // MSG_NOSIGNAL keeps peer disconnects local to this call.
+      let rc = unsafe { syscall(SENDTO, self.fd, ptr_off(self.buf, off), self.len - off, 16384, 0, 0) }
+      if rc == -4 { continue }
+      if rc == -11 {
+        wait_ready(self.fd, 4u32, self.deadline)?
+        continue
+      }
+      if rc < 0 { fail PgError.socket(0 - rc) }
+      if rc == 0 { fail PgError.closed }
+      off += to_usize(rc)
+    }
+    self.clear()
+  }
+
+  // Grow only when bytes actually arrive, even if a peer announces a
+  // large body and then stalls. A single read may contain many messages.
+  fn require(inout self, end: USize) io fails PgError -> Unit {
+    if end > LIMIT { fail PgError.limit }
+    while self.len < end {
+      let _ = remaining(self.deadline)?
+      self.reserve(1usize)?
+      let rc = unsafe { syscall(READ, self.fd, ptr_off(self.buf, self.len), self.cap - self.len) }
+      if rc == -4 { continue }
+      if rc == -11 {
+        wait_ready(self.fd, 1u32, self.deadline)?
+        continue
+      }
+      if rc < 0 { fail PgError.socket(0 - rc) }
+      if rc == 0 { fail PgError.closed }
+      self.len += to_usize(rc)
+    }
+  }
+
+  // All callers have checked start <= end <= len.
+  fn copy(ref self, start: USize, end: USize) -> String {
+    if start == end { return "" }
+    let n = end - start
+    unsafe {
+      let p = heap_alloc(n + 1usize)
+      copy_bytes(p, ptr_off(self.buf, start), n)
+      store_u8(p, n, 0u8)
+      str_from_parts(p, n)
+    }
+  }
+
+  // Append frontend packets directly to a reusable buffer. The length
+  // includes its own four bytes and excludes the one-byte message type.
+  fn raw(inout self, value: String) fails PgError -> Unit {
+    self.reserve(value.len())?
+    unsafe { copy_bytes(ptr_off(self.buf, self.len), str_ptr(value), value.len()) }
+    self.len += value.len()
+  }
+
+  fn put8(inout self, n: U8) fails PgError -> Unit {
+    self.reserve(1usize)?
+    unsafe { store_u8(self.buf, self.len, n) }
+    self.len += 1usize
+  }
+
+  fn patch(ref self, at: USize, n: U32) -> Unit {
+    unsafe { store_u32(self.buf, at, bswap(n)) }
+  }
+
+  fn put32(inout self, n: U32) fails PgError -> Unit {
+    self.reserve(4usize)?
+    self.patch(self.len, n)
+    self.len += 4usize
+  }
+
+  fn start(inout self, kind: U8) fails PgError -> USize {
+    if kind != 0u8 { self.put8(kind)? }
+    let at = self.len
+    self.put32(0u32)?
+    at
+  }
+
+  fn finish(ref self, at: USize) -> Unit {
+    self.patch(at, to_u32(self.len - at))
+  }
+
+  // While parsing a message maintain pos <= end <= len <= cap. All
+  // untrusted lengths are checked against the surrounding message first.
+  fn get8(inout self) fails PgError -> U8 {
+    if self.pos >= self.end { fail PgError.protocol }
+    let b = unsafe { load_u8(self.buf, self.pos) }
+    self.pos += 1usize
+    b
+  }
+
+  fn get16(inout self) fails PgError -> U32 {
+    let hi = self.get8()?
+    let lo = self.get8()?
+    (to_u32(hi) << 8u32) | to_u32(lo)
+  }
+
+  fn get32(inout self) fails PgError -> U32 {
+    // Check the entire field against this message before loading its
+    // big-endian length. Both supported targets permit unaligned reads.
+    if self.end - self.pos < 4usize { fail PgError.protocol }
+    let value = unsafe { bswap(load_u32(self.buf, self.pos)) }
+    self.pos += 4usize
+    value
+  }
+
+  fn take(inout self, n: USize) fails PgError -> String {
+    if n > self.end - self.pos { fail PgError.protocol }
+    let start = self.pos
+    self.pos += n
+    self.copy(start, self.pos)
+  }
+
+  fn skip_text(inout self) fails PgError -> Unit {
+    let left = self.end - self.pos
+    if left == 0usize { fail PgError.protocol }
+    let n = unsafe { mem_find_byte(ptr_off(self.buf, self.pos), left, 0u8) }
+    if n >= left { fail PgError.protocol }
+    self.pos += n + 1usize
+  }
+
+  fn text(inout self) fails PgError -> String {
+    let start = self.pos
+    self.skip_text()?
+    let value = self.copy(start, self.pos - 1usize)
+    if !valid_text(value) { fail PgError.protocol }
+    value
+  }
+
+  fn message(inout self, limit: USize) io fails PgError -> U8 {
+    if self.pos != self.end { fail PgError.protocol }
+    if self.pos + 5usize > limit { fail PgError.limit }
+    self.require(self.pos + 5usize)?
+    self.end = self.pos + 5usize
+    let tag = self.get8()?
+    let size = self.get32()?
+    if size < 4u32 { fail PgError.protocol }
+    let n = to_usize(size - 4u32)
+    if n > limit - self.pos { fail PgError.limit }
+    let end = self.pos + n
+    self.require(end)?
+    self.end = end
+    tag
+  }
+
+  fn ready(inout self) fails PgError -> Unit {
+    let state = self.get8()?
+    if state == 73u8 { self.state = Transaction.idle }
+    else if state == 84u8 { self.state = Transaction.active }
+    else if state == 69u8 { self.state = Transaction.failed }
+    else { fail PgError.protocol }
+    if self.pos != self.end || self.pos != self.len { fail PgError.protocol }
+  }
+
+  fn status(inout self) fails PgError -> Unit {
+    let key = self.text()?
+    let value = self.text()?
+    if key == "client_encoding" && value != "UTF8" { fail PgError.protocol }
+  }
+
+  fn auth(inout self, expected: U32) io fails PgError -> Unit {
+    let tag = self.message(STARTUP_LIMIT)?
+    if tag != 82u8 { fail PgError.authentication }
+    let code = self.get32()?
+    if code != expected { fail PgError.authentication }
+  }
+
+  fn startup(inout self, user: String, database: String, ref password: Bytes) io fails PgError -> Unit {
+    let startup = self.start(0u8)?
+    self.put32(196608u32)?
+    self.raw("user\0")?
+    self.raw(user)?
+    self.raw("\0database\0")?
+    self.raw(database)?
+    self.raw("\0client_encoding\0UTF8\0\0")?
+    self.finish(startup)
+    self.send()?
+
+    self.auth(10u32)?
+    var offered = false
+    loop {
+      let name = self.text()?
+      if name.is_empty() { break }
+      if name == "SCRAM-SHA-256" { offered = true }
+    }
+    if !offered || self.pos != self.end || self.pos != self.len { fail PgError.authentication }
+    self.clear()
+
+    let random = random_bytes(18usize) else { fail PgError.authentication }
+    let nonce = encode(random)
+    let initial = "n,," + first(nonce)
+    let start = self.start(112u8)?
+    self.raw("SCRAM-SHA-256\0")?
+    self.put32(to_u32(initial.len()))?
+    self.raw(initial)?
+    self.finish(start)
+    self.send()?
+
+    self.auth(11u32)?
+    if self.end != self.len || self.end - self.pos > 1024usize { fail PgError.authentication }
+    let server = self.take(self.end - self.pos)?
+    let proof = challenge(password, nonce, server, self.deadline) else {
+      let _ = remaining(self.deadline)?
+      fail PgError.authentication
+    }
+    self.clear()
+    let reply = self.start(112u8)?
+    self.raw(proof.response)?
+    self.finish(reply)
+    self.send()?
+
+    self.auth(12u32)?
+    let final = self.take(self.end - self.pos)?
+    if !proof.verify(final) { fail PgError.authentication }
+    self.auth(0u32)?
+    loop {
+      let tag = self.message(STARTUP_LIMIT)?
+      if tag == 83u8 { self.status()? }
+      else if tag == 75u8 {
+        if self.end - self.pos != 8usize { fail PgError.protocol }
+        self.pos = self.end
+      } else if tag == 78u8 { self.pos = self.end }
+      else if tag == 90u8 {
+        self.ready()?
+        if self.state != Transaction.idle { fail PgError.protocol }
+        self.clear()
+        return
+      } else { fail PgError.authentication }
+    }
+  }
+}
+
+impl Client {
+  fn encode_query(inout self, ref query: Query) fails PgError -> Unit {
+    let count = query.values.len()
+    if count > 4096usize || query.sql.len() > 1048576usize { fail PgError.limit }
+    if query.sql.is_empty() || !valid_text(query.sql) { fail PgError.invalid }
+    // Parse an unnamed statement with server-inferred parameter types.
+    let parse = self.start(80u8)?
+    self.put8(0u8)?
+    self.raw(query.sql)?
+    self.raw("\0\0\0")?
+    self.finish(parse)
+    // Bind an unnamed portal. Both format-code lists are empty (text).
+    let bind = self.start(66u8)?
+    self.raw("\0\0\0\0")?
+    self.put8(to_u8(count >> 8usize))?
+    self.put8(to_u8(count & 255usize))?
+    for i in 0usize..count {
+      match query.values[i] {
+        .none { self.put32(NULL_LENGTH)? }
+        .some(value) {
+          if value.len() > LIMIT { fail PgError.limit }
+          if !valid_text(value) { fail PgError.invalid }
+          self.put32(to_u32(value.len()))?
+          self.raw(value)?
+        }
+      }
+    }
+    self.raw("\0\0")?
+    self.finish(bind)
+    // Describe portal, Execute (all rows), Sync. One socket write in
+    // the common case with a single round trip per parameterized query.
+    let describe = self.start(68u8)?
+    self.raw("P\0")?
+    self.finish(describe)
+    let execute = self.start(69u8)?
+    self.raw("\0\0\0\0\0")?
+    self.finish(execute)
+    let sync = self.start(83u8)?
+    self.finish(sync)
+  }
+
+  fn columns(inout self) fails PgError -> List[Column] {
+    let count = to_usize(self.get16()?)
+    if count > 512usize { fail PgError.limit }
+    var columns: List[Column] = List.empty()
+    for _i in 0usize..count {
+      let name = self.text()?
+      let _ = self.get32()?
+      let _ = self.get16()?
+      let oid = self.get32()?
+      let _ = self.get16()?
+      let _ = self.get32()?
+      if self.get16()? != 0u32 { fail PgError.protocol }
+      columns.push(Column(name: name, oid: oid))
+    }
+    columns
+  }
+
+  fn row(inout self, width: USize) fails PgError -> Row {
+    let count = to_usize(self.get16()?)
+    if count != width { fail PgError.protocol }
+    var values: List[Option[String]] = List.empty()
+    for _i in 0usize..count {
+      let size = self.get32()?
+      if size == NULL_LENGTH {
+        values.push(Option.none)
+      } else {
+        let value = self.take(to_usize(size))?
+        if !valid_text(value) { fail PgError.protocol }
+        values.push(Option.some(value))
+      }
+    }
+    Row(values: values)
+  }
+
+  // Return only SQLSTATE. Server-supplied errors can contain SQL literals,
+  // parameter values, credentials, control characters and other private data.
+  fn sqlstate(inout self) fails PgError -> String {
+    var code = ""
+    loop {
+      let key = self.get8()?
+      if key == 0u8 { break }
+      if key == 67u8 {
+        let start = self.pos
+        self.skip_text()?
+        if code != "" || self.pos - start != 6usize { fail PgError.protocol }
+        let value = self.copy(start, start + 5usize)
+        for i in 0usize..value.len() {
+          let b = value.byte_at(i)
+          if (b < 48u8 || b > 57u8) && (b < 65u8 || b > 90u8) { fail PgError.protocol }
+        }
+        code = value
+      } else { self.skip_text()? }
+    }
+    if code == "" { fail PgError.protocol }
+    code
+  }
+
+  fn exchange(inout self) io fails PgError -> Results {
+    self.deadline = monotonic_ns() + self.timeout_ns
+    self.send()?
+    var columns: List[Column] = List.empty()
+    var rows: List[Row] = List.empty()
+    var command = ""
+    var error = ""
+    var phase = 0
+    var described = false
+    loop {
+      let kind = self.message(LIMIT)?
+      if kind == 78u8 {
+        // NoticeResponse has no effect on the query state.
+        self.pos = self.end
+      } else if kind == 83u8 {
+        self.status()?
+      } else if kind == 69u8 && error == "" {
+        // ErrorResponse. PostgreSQL ignores subsequent frontend messages
+        // until Sync. Wait for ReadyForQuery before reusing the connection.
+        error = self.sqlstate()?
+        phase = 4
+      } else if phase == 0 && kind == 49u8 {
+        phase = 1
+      } else if phase == 1 && kind == 50u8 {
+        phase = 2
+      } else if phase == 2 && (kind == 84u8 || kind == 110u8) {
+        if kind == 84u8 {
+          columns = self.columns()?
+          described = true
+        }
+        phase = 3
+      } else if phase == 3 && kind == 68u8 && described {
+        if rows.len() >= 65536usize || (rows.len() + 1usize) * columns.len() > 262144usize { fail PgError.limit }
+        let row = self.row(columns.len())?
+        rows.push(row)
+      } else if phase == 3 && (kind == 67u8 || kind == 73u8) {
+        if kind == 67u8 { command = self.text()? }
+        phase = 4
+      } else if phase == 4 && kind == 90u8 {
+        self.ready()?
+        if error != "" { fail PgError.database(error) }
+        return Results(columns: columns, rows: rows, command: command)
+      } else { fail PgError.protocol }
+    }
+  }
+
+  pub fn query(inout self, ref query: Query) io fails PgError -> Results {
+    if self.fd < 0 { fail PgError.closed }
+    match self.encode_query(query) {
+      .ok(_) {}
+      .err(e) {
+        self.clear()
+        fail e
+      }
+    }
+    match self.exchange() {
+      .ok(rows) {
+        self.clear()
+        return rows
+      }
+      .err(e) {
+        match e {
+          .database(_) { self.clear() }
+          _ { self.close() }
+        }
+        fail e
+      }
+    }
+  }
+}

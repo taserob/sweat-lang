@@ -1,0 +1,249 @@
+module main
+
+use std.env (args)
+use std.fs (read_to_string)
+use std.io
+use std.pqc (ct_eq, hmac_sha256, secure_zero, bytes_to_hex)
+use std.net (UdpSocket)
+use std.quic (QuicClient, QuicStreamListener, QuicStreamConnection)
+use std.rt (heap_live_count, to_u32, to_u64, to_u8)
+use std.time (monotonic_ms, sleep_ms)
+use std.tls (TlsConfig, TlsServerConfig)
+
+fn pattern(n: USize) -> Bytes {
+  var out = Bytes.empty()
+  for i in 0..n { (inout out).push(to_u8(i % 251usize)) }
+  out
+}
+
+fn expect(inout conn: QuicStreamConnection, ref data: Bytes) io -> Unit {
+  var offset = 0usize
+  loop {
+    let msg = match (inout conn).read(8000u32) { .ok(v) { v } .err(e) { panic(e.message) } }
+    assert msg.offset == to_u64(offset) && msg.data.len() <= data.len() - offset
+    for i in 0..msg.data.len() { assert msg.data[i] == data[offset + i] }
+    offset += msg.data.len()
+    if msg.fin { break }
+  }
+  assert offset == data.len()
+}
+
+fn send(inout c: QuicStreamConnection, id: U64, ref value: Bytes, fin: Bool) io -> Unit {
+  match (inout c).write_stream(id, value, fin, 8000u32) { .ok(_) {} .err(e) { panic(e.message) } }
+}
+
+fn read_value(inout c: QuicStreamConnection, id: U64, ref want: Bytes) io -> Unit {
+  var offset = 0usize
+  loop {
+    let m = match (inout c).read_stream(id, 8000u32) { .ok(v) { v } .err(e) { panic(e.message) } }
+    assert m.stream_id == id && m.offset == to_u64(offset)
+    assert m.data.len() <= want.len() - offset
+    for i in 0..m.data.len() { assert m.data[i] == want[offset+i] }
+    offset += m.data.len()
+    if m.fin { break }
+  }
+  assert offset == want.len()
+}
+
+fn new_bidi(inout c: QuicStreamConnection) -> U64 {
+  match (inout c).open_bidi_stream() { .ok(v) { v } .err(e) { panic(e.message) } }
+}
+
+// Only a test-specific authentication tag crosses the stream. Never print
+// exporter bytes or use them directly as test messages.
+fn exporter_tag(ref c: QuicStreamConnection) -> Bytes {
+  var key = match c.export_keying_material("EXPORTER-tase-sync-v1", b"test context", 32usize) {
+    .ok(k) { k } .err(e) { panic(e.message) }
+  }
+  let tag = hmac_sha256(key, b"QUIC exporter test")
+  secure_zero(inout key)
+  tag
+}
+
+fn exporter_limits(ref c: QuicStreamConnection) {
+  let context = Bytes.empty()
+  let label = "EXPORTER-tase-sync-v1"
+  assert c.export_keying_material("", context, 32usize).is_err()
+  assert c.export_keying_material("bad\nlabel", context, 32usize).is_err()
+  assert c.export_keying_material("non-ascii-é", context, 32usize).is_err()
+  assert c.export_keying_material(label, context, 0usize).is_err()
+  assert c.export_keying_material(label, context, 8161usize).is_err()
+  assert c.export_keying_material(label, pattern(65536usize), 32usize).is_err()
+  var longest = ""
+  for _ in 0usize..249usize { longest = longest + "x" }
+  assert c.export_keying_material(longest+"x", context, 32usize).is_err()
+  var max_key = match c.export_keying_material(longest, pattern(65535usize), 8160usize) {
+    .ok(k) { k } .err(e) { panic(e.message) }
+  }
+  assert max_key.len() == 8160usize
+  secure_zero(inout max_key)
+  var a = match c.export_keying_material(label, context, 32usize) { .ok(k) { k } .err(e) { panic(e.message) } }
+  var b = match c.export_keying_material(label, b"context", 32usize) { .ok(k) { k } .err(e) { panic(e.message) } }
+  var d = match c.export_keying_material(label+"2", context, 32usize) { .ok(k) { k } .err(e) { panic(e.message) } }
+  assert !ct_eq(a, b) && !ct_eq(a, d)
+  secure_zero(inout a)
+  secure_zero(inout b)
+  secure_zero(inout d)
+}
+
+fn multiplex_client(inout c: QuicStreamConnection) io -> Unit {
+  let first = new_bidi(inout c)
+  let second = new_bidi(inout c)
+  assert first == 0u64 && second == 4u64
+  let proof = exporter_tag(c)
+  send(inout c, second, bytes_to_hex(proof).as_bytes(), false)
+  match (inout c).update_keys() { .ok(_) {} .err(e) { panic(e.message) } }
+  assert ct_eq(proof, exporter_tag(c))
+  send(inout c, first, b"right", false)
+  send(inout c, first, pattern(5003usize), true)
+  send(inout c, second, pattern(5007usize), true)
+  read_value(inout c, 1u64, b"server")
+  read_value(inout c, second, b"four")
+  read_value(inout c, first, b"zero")
+  send(inout c, 1u64, b"ack", true)
+  let empty = new_bidi(inout c)
+  assert empty == 8u64
+  send(inout c, empty, Bytes.empty(), false)
+  read_value(inout c, empty, b"open")
+  send(inout c, empty, Bytes.empty(), true)
+  match (inout c).write_stream(empty, b"more", false, 8000u32) {
+    .err(e) { assert e.code == 5 } .ok(_) { panic("write after stream FIN") }
+  }
+  for n in 3usize..8usize { assert new_bidi(inout c) == to_u64(n) * 4u64 }
+  match (inout c).open_bidi_stream() {
+    .err(e) { assert e.code == 4 } .ok(_) { panic("stream reservation exceeded limit") }
+  }
+}
+
+fn multiplex_server(inout c: QuicStreamConnection) io -> Unit {
+  var left = Bytes.from_string(bytes_to_hex(exporter_tag(c)))
+  var right = b"right"
+  for byte in pattern(5007usize) { (inout left).push(byte) }
+  for byte in pattern(5003usize) { (inout right).push(byte) }
+  var offsets: [USize; 2] = [0usize, 0usize]
+  var done: [Bool; 2] = [false, false]
+  while !done[0usize] || !done[1usize] {
+    let m = match (inout c).read_any(8000u32) { .ok(v) { v } .err(e) { panic(e.message) } }
+    assert m.stream_id == 0u64 || m.stream_id == 4u64
+    let i = if m.stream_id == 0u64 { 0usize } else { 1usize }
+    let want = if i == 0usize { right } else { left }
+    assert !done[i] && m.offset == to_u64(offsets[i]) && m.data.len() <= want.len() - offsets[i]
+    for j in 0..m.data.len() { assert m.data[j] == want[offsets[i] + j] }
+    offsets[i] += m.data.len()
+    if m.fin { assert offsets[i] == want.len(); done[i] = true }
+  }
+  send(inout c, 4u64, b"four", true)
+  send(inout c, 0u64, b"zero", true)
+  let initiated = new_bidi(inout c)
+  assert initiated == 1u64
+  send(inout c, initiated, b"server", true)
+  read_value(inout c, initiated, b"ack")
+  let opened = match (inout c).read_any(8000u32) { .ok(v) { v } .err(e) { panic(e.message) } }
+  assert opened.stream_id == 8u64 && opened.data.len() == 0usize && !opened.fin
+  send(inout c, opened.stream_id, b"open", true)
+  read_value(inout c, opened.stream_id, Bytes.empty())
+}
+
+fn run() io -> Unit {
+  let argv = args()
+  let ca = match read_to_string(argv[2]) { .ok(s) { s } .err(e) { panic(e.message) } }
+  if argv[1] == "server" || argv[1] == "openssl-server" || argv[1] == "multi-server" {
+    let key = match read_to_string(argv[3]) { .ok(s) { s } .err(e) { panic(e.message) } }
+    let cfg = match TlsServerConfig.from_pem(ca, key) { .ok(c) { c.with_alpn("sweat") } .err(e) { panic(e.message) } }
+    var listener = match QuicStreamListener.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32, cfg) { .ok(s) { s } .err(e) { panic(e.message) } }
+    io.println("PORT=" + String.from_u64(to_u64(listener.local_port())))
+    var conn = match (inout listener).accept(8000u32) { .ok(c) { c } .err(e) { panic(e.message) } }
+    assert conn.alpn == "sweat"
+    if argv[1] == "multi-server" { multiplex_server(inout conn); return }
+    if argv[1] == "openssl-server" {
+      var request = Bytes.empty()
+      while request.len() < 9usize {
+        let part = match (inout conn).read(8000u32) { .ok(v) { v } .err(e) { panic(e.message) } }
+        for byte in part.data { (inout request).push(byte) }
+        if part.fin { break }
+      }
+      assert String.from_bytes(request) == "verified!"
+      match (inout conn).update_keys() { .ok(_) {} .err(e) { panic(e.message) } }
+      match (inout conn).write_all(b"peer reply\n", true, 8000u32) { .ok(_) {} .err(e) { panic(e.message) } }
+      return
+    }
+    expect(inout conn, pattern(10037usize))
+    match (inout conn).write_all(pattern(7011usize), true, 8000u32) { .ok(_) {} .err(e) { panic(e.message) } }
+  } else {
+    let port = match argv[3].parse_int() { .some(v) { to_u32(v) } .none { panic("port") } }
+    var cfg = TlsConfig.with_ca_pem("localhost", ca)
+    (inout cfg.alpn_protocols).push("sweat")
+    if argv[1] == "large-initial" {
+      let prefix = "client-initial-fragment-test-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-"
+      for i in 0usize..150usize { (inout cfg.alpn_protocols).push(prefix + String.from_u64(to_u64(i))) }
+    }
+    if argv[1] == "timeout" {
+      let before = match UdpSocket.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32) { .ok(s) { s } .err(e) { panic(e.message) } }
+      let expected_fd = before.fd
+      before.close()
+      match QuicClient.connect_verified_ipv4(127u8, 0u8, 0u8, 1u8, port, cfg, 40u32) {
+        .ok(_) { panic("unexpected connection") }
+        .err(e) { assert e.code == 110 }
+      }
+      let after = match UdpSocket.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32) { .ok(s) { s } .err(e) { panic(e.message) } }
+      assert after.fd == expected_fd
+      after.close()
+      return
+    }
+    var conn = match QuicClient.connect_verified_ipv4(127u8, 0u8, 0u8, 1u8, port, cfg, 8000u32) { .ok(c) { c } .err(e) { panic(e.message) } }
+    assert conn.alpn == "sweat"
+    if argv[1] == "local-update" || argv[1] == "peer-update" {
+      let proof = bytes_to_hex(exporter_tag(conn))
+      send(inout conn, 0u64, proof.as_bytes(), false)
+      var expected = Bytes.empty()
+      for _ in 0..700usize { (inout expected).push(97u8) }
+      for _ in 0..173usize { (inout expected).push(98u8) }
+      var pos = 0usize
+      while pos < expected.len() {
+        let part = match (inout conn).read(5000u32) { .ok(msg) { msg } .err(e) { panic(e.message) } }
+        assert !part.fin && part.offset == to_u64(pos)
+        for byte in part.data { assert byte == expected[pos]; pos += 1usize }
+      }
+      if argv[1] == "local-update" {
+        match (inout conn).update_keys() { .ok(_) {} .err(e) { panic(e.message) } }
+        match (inout conn).update_keys() { .ok(_) { panic("expected pending update") } .err(e) { assert e.code == 14 } }
+      }
+      send(inout conn, 0u64, b"after", false)
+      let marker = match (inout conn).read(5000u32) { .ok(msg) { msg } .err(e) { panic(e.message) } }
+      assert marker.offset == 873u64 && String.from_bytes(marker.data) == "one"
+      let deadline = monotonic_ms() + 4500u64
+      loop {
+        match (inout conn).update_keys() {
+          .ok(_) { break }
+          .err(e) { assert e.code == 14 && monotonic_ms() < deadline; sleep_ms(10u64) }
+        }
+      }
+      assert proof == bytes_to_hex(exporter_tag(conn))
+      send(inout conn, 0u64, b"again", true)
+      let last = match (inout conn).read(5000u32) { .ok(msg) { msg } .err(e) { panic(e.message) } }
+      assert last.offset == 876u64 && String.from_bytes(last.data) == "done"
+      if !last.fin { let fin = match (inout conn).read(5000u32) { .ok(msg) { msg } .err(e) { panic(e.message) } }; assert fin.fin && fin.data.len() == 0usize }
+      return
+    }
+    if argv[1] == "multi-client" {
+      exporter_limits(conn)
+      multiplex_client(inout conn)
+      (inout conn).close()
+      assert conn.export_keying_material("EXPORTER-test", Bytes.empty(), 32usize).is_err()
+      return
+    }
+    if argv[1] == "openssl" || argv[1] == "large-initial" {
+      match (inout conn).write_all(b"verified!", true, 8000u32) { .ok(_) {} .err(e) { panic(e.message) } }
+      expect(inout conn, b"peer reply")
+      return
+    }
+    match (inout conn).write_all(pattern(10037usize), true, 8000u32) { .ok(_) {} .err(e) { panic(e.message) } }
+    expect(inout conn, pattern(7011usize))
+  }
+}
+
+fn main() io -> Unit {
+  run()
+  assert heap_live_count() == 0
+  io.println("ORDERED")
+}

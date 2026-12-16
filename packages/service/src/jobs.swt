@@ -1,0 +1,189 @@
+module service.jobs
+
+use std.thread (AtomicInt, Thread, SyncChannel)
+use std.time (monotonic_ns)
+use std.rt (to_int, to_usize)
+
+const NO_DEADLINE: U64 = 0xffffffffffffffffu64
+
+@derive(Eq)
+pub enum Outcome {
+  done
+  failed(Int)
+  cancelled
+}
+
+pub struct Cancellation {
+  group: AtomicInt
+  local: AtomicInt
+  deadline_ns: U64
+}
+
+impl Cancellation {
+  pub fn requested(ref self) -> Bool {
+    self.group.load() != 0 || self.local.load() != 0
+  }
+
+  /// Active handlers can check both explicit cancellation and their deadline.
+  pub fn should_stop(ref self) io -> Bool {
+    self.requested() || (self.deadline_ns != NO_DEADLINE && monotonic_ns() >= self.deadline_ns)
+  }
+}
+
+// A single small shared state lets all waiters observe the same terminal
+// outcome. Publication happens before the wake, including on cancellation.
+pub struct Ticket {
+  token: Cancellation
+  done: AtomicInt
+  code: AtomicInt
+}
+
+impl Ticket {
+  pub fn cancel(ref self) { self.token.local.store(1) }
+
+  pub fn poll(ref self) -> Option[Outcome] {
+    match self.done.load() {
+      1 { Option.some(Outcome.done) }
+      2 { Option.some(Outcome.failed(self.code.load())) }
+      3 { Option.some(Outcome.cancelled) }
+      _ { Option.none }
+    }
+  }
+
+  pub fn wait_until(ref self, deadline_ns: U64) io -> Option[Outcome] {
+    // Reserve state 4 for waiting observers. Publication that wins this
+    // race can finish without a wake syscall.
+    let _ = self.done.compare_exchange(0, 4)
+    while self.done.load() == 4 {
+      if monotonic_ns() >= deadline_ns { break }
+      self.done.futex_wait_until(4, deadline_ns)
+    }
+    self.poll()
+  }
+
+  fn publish(ref self, result: Outcome) io {
+    let status = match result {
+      .done { 1 }
+      .failed(code) {
+        self.code.store(code)
+        2
+      }
+      .cancelled { 3 }
+    }
+    if !self.done.compare_exchange(0, status) {
+      self.done.store(status)
+      self.done.futex_wake(2147483647)
+    }
+  }
+}
+
+struct Request {
+  payload: String
+  ticket: Ticket
+}
+
+pub struct JobSender {
+  queue: SyncChannel[Request]
+  cancelled: AtomicInt
+  max_bytes: USize
+  budget: Int
+  reserved: AtomicInt
+}
+
+impl JobSender {
+  /// Returns none on saturation, shutdown or oversize input.
+  pub fn try_submit(ref self, payload: String) -> Option[Ticket] {
+    self.admit(payload, NO_DEADLINE)
+  }
+
+  /// The absolute monotonic deadline includes time spent in the queue.
+  pub fn try_submit_until(ref self, payload: String, deadline_ns: U64) io -> Option[Ticket] {
+    if monotonic_ns() >= deadline_ns { return Option.none }
+    self.admit(payload, deadline_ns)
+  }
+
+  pub fn reserved_bytes(ref self) -> USize { to_usize(self.reserved.load()) }
+
+  fn admit(ref self, payload: String, deadline_ns: U64) -> Option[Ticket] {
+    if payload.len() > self.max_bytes || self.cancelled.load() != 0 { return Option.none }
+    let size = to_int(payload.len())
+    loop {
+      let used = self.reserved.load()
+      if size > self.budget - used { return Option.none }
+      if self.reserved.compare_exchange(used, used + size) { break }
+    }
+    let token = Cancellation(group: self.cancelled, local: AtomicInt.new(0), deadline_ns: deadline_ns)
+    let ticket = Ticket(token: token, done: AtomicInt.new(0), code: AtomicInt.new(0))
+    if !self.queue.try_send(Request(payload: payload, ticket: ticket)) {
+      let _ = self.reserved.fetch_add(0 - size)
+      return Option.none
+    }
+    Option.some(ticket)
+  }
+
+  /// Reject new work. Already accepted jobs continue in FIFO dequeue order.
+  pub fn close(ref self) { self.queue.close() }
+
+  /// Reject new work, skip pending jobs and signal active callbacks.
+  pub fn cancel(ref self) {
+    self.cancelled.store(1)
+    self.close()
+  }
+}
+
+pub resource struct Supervisor {
+  destination: JobSender
+  workers: List[Thread]
+}
+
+impl Drop for Supervisor {
+  fn drop(inout self) io {
+    self.destination.cancel()
+    self.join()
+  }
+}
+
+fn launch(sender: JobSender, handler: fn(String, Cancellation) drops(io) io -> Outcome) io -> Thread {
+  Thread.start_io(fn() -> Int {
+      loop {
+        let job = sender.queue.recv() else { break }
+        let token = job.ticket.token
+        let outcome = if token.should_stop() { Outcome.cancelled } else { handler(job.payload, token) }
+        // A waiter observing completion can immediately reuse this reservation.
+        let _ = sender.reserved.fetch_add(0 - to_int(job.payload.len()))
+        job.ticket.publish(outcome)
+      }
+      0
+  })
+}
+
+impl Supervisor {
+  pub fn new(workers: USize, capacity: USize, max_bytes: USize, handler: fn(String, Cancellation) drops(io) io -> Outcome) io fails String -> Supervisor {
+    // Preserve the original per-job and queue limits without additional rejection.
+    Supervisor.with_budget(workers, capacity, max_bytes, 0x7fffffffffffffffusize, handler)?
+  }
+
+  /// Limit the sum of logical payload lengths across pending and active requests.
+  pub fn with_budget(workers: USize, capacity: USize, max_bytes: USize, total_bytes: USize, handler: fn(String, Cancellation) drops(io) io -> Outcome) io fails String -> Supervisor {
+    if workers == 0usize || workers > 256usize { fail "workers must be 1..256" }
+    if capacity == 0usize || capacity > 65536usize { fail "capacity must be 1..65536" }
+    if max_bytes == 0usize || max_bytes > 1048576usize { fail "payload limit must be 1..1048576" }
+    if total_bytes == 0usize || total_bytes > 0x7fffffffffffffffusize { fail "invalid payload budget" }
+    let queue: SyncChannel[Request] = SyncChannel.new(capacity)
+    let destination = JobSender(queue: queue, cancelled: AtomicInt.new(0), max_bytes: max_bytes,
+      budget: to_int(total_bytes), reserved: AtomicInt.new(0))
+    var threads: List[Thread] = List.empty()
+    for _ in 0usize..workers { threads.push(launch(destination, handler)) }
+    Supervisor(destination: destination, workers: threads)
+  }
+
+  pub fn sender(ref self) -> JobSender { self.destination }
+
+  pub fn join(inout self) io {
+    self.destination.close()
+    while self.workers.len() > 0usize {
+      let worker = self.workers.pop() else panic("missing worker")
+      if worker.join() != 0 { panic("worker failed") }
+    }
+  }
+}

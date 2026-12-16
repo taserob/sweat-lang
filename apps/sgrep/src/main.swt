@@ -1,0 +1,3237 @@
+@forbid(unsafe)
+module sgrep.main
+
+use std.env (args)
+use std.regex (Regex, RegexMatcher, Match)
+use std.compress (gzip_decompress, zstd_decompress)
+use std.rt (to_int, to_u8, to_usize, heap_live_count)
+use std.thread (Thread, SyncChannel, AtomicInt, cpu_count)
+use sgrep.sys (
+  Buf, DirEnt, open_read, open_at, read_dir_fd, AT_FDCWD, read_all, read_sized, read_some, read_at, close_fd, read_dir, stat_empty,
+  stat_path, write_str, write_buf, exit_now, fd_mode, errno_message,
+  isatty, S_IFMT, S_IFDIR, DT_UNKNOWN, DT_DIR, DT_REG, fstat_fd, S_IFREG, S_IFIFO, S_IFSOCK, getcwd, component_path_before
+)
+
+struct CapturePart {
+  capture: Bool
+  re: Regex
+}
+
+struct Options {
+  fixed: Bool
+  insensitive: Bool
+  smart: Bool
+  invert: Bool
+  whole: Bool
+  number: Bool
+  filename: Int
+  mode: Int
+  include_zero: Bool
+  hidden: Bool
+  ignore: Bool
+  require_git: Bool
+  text: Bool
+  null: Bool
+  sort: Bool
+  unordered: Bool
+  max: Int
+  threads: Int
+  patterns: List[String]
+  fixed_bytes: List[Bytes]
+  regex_prefixes: List[Bytes]
+  fixed_pairs: List[USize]
+  prefix_pairs: List[USize]
+  paths: List[String]
+  globs: List[String]
+  word: Bool
+  only: Bool
+  vimgrep: Bool
+  before: Int
+  after: Int
+  zip: Bool
+  json: Bool
+  has_replace: Bool
+  replace: String
+  capture_parts: List[CapturePart]
+  rich: Bool
+  types: List[String]
+  types_not: List[String]
+  conts: List[Regex]
+  fulls: List[Regex]
+  /* Single-pattern regex cut around its required literal: [before, after]
+     with `before` reversed; hits are then verified in place. */
+  split: Bool
+  split_before: Bool
+  split_after: Bool
+  split_bounded: Bool
+  split_regexes: List[Regex]
+  /* [0, 256): bytes that may follow the literal; [256, 512): bytes that may
+     precede it. Others reject a hit without running a matcher. */
+  split_first: List[Int]
+}
+
+struct Rule {
+  base: String
+  pattern: String
+  negated: Bool
+  directory: Bool
+}
+
+struct FileInput {
+  path: String
+  discovered: Bool
+}
+
+struct Search {
+  opts: Options
+  regexes: List[Regex]
+  matchers: List[RegexMatcher]
+  split_matchers: List[RegexMatcher]
+  /* Main-thread stdout goes through `out` (flushed at 64 KiB and on exit)
+     instead of one write per file; off for terminals. */
+  buffered: Bool
+  found: Bool
+  errors: Bool
+  show_path: Bool
+  files: List[FileInput]
+  directories: List[WalkJob]
+  capture: Bool
+  defer_walk: Bool
+  out: Buf
+  diagnostics: String
+  started: Bool
+}
+
+struct WalkJob {
+  path: String
+  rules: List[Rule]
+  git: Bool
+  depth: Int
+}
+
+struct WorkerJob {
+  discovered: Bool
+  walk: WalkJob
+  walking: Bool
+  sequence: USize
+}
+
+struct WorkerResult {
+  files: List[FileInput]
+  directories: List[WalkJob]
+  found: Bool
+  errors: Bool
+  output: String
+  diagnostics: String
+}
+
+struct Workers {
+  inputs: List[SyncChannel[WorkerJob]]
+  outputs: List[SyncChannel[WorkerResult]]
+  handles: List[Thread]
+  completed: SyncChannel[WorkerCompletion]
+}
+
+struct DirJob {
+  walk: WalkJob
+  siblings: List[String]
+}
+
+/* One directory's share of a parallel tree search. `parts` interleaves output
+   text with the keys of subdirectories searched by other jobs (`child` true),
+   so main can rebuild the exact serial depth-first order. */
+struct DirResult {
+  key: String
+  parts: List[String]
+  child: List[Bool]
+  found: Bool
+  errors: Bool
+  diagnostics: String
+}
+
+struct WorkerCompletion {
+  worker: USize
+  sequence: USize
+  result: WorkerResult
+}
+
+fn new_search(o: Options, regexes: List[Regex], show: Bool, capture: Bool) io -> Search {
+  var matchers: List[RegexMatcher] = List.empty()
+  for regex in regexes {
+    match regex.matcher() {
+      .ok(matcher) { (inout matchers).push(matcher) }
+      .err(message) { usage_error("regex matcher: " + message) }
+    }
+  }
+  var split_matchers: List[RegexMatcher] = List.empty()
+  for regex in o.split_regexes {
+    match regex.matcher() {
+      .ok(matcher) { (inout split_matchers).push(matcher) }
+      .err(message) { usage_error("regex matcher: " + message) }
+    }
+  }
+  Search(opts: o, regexes: regexes, matchers: matchers, split_matchers: split_matchers, buffered: false, found: false, errors: false, show_path: show,
+    files: List.empty(), directories: List.empty(), capture: capture,
+    defer_walk: capture, out: Buf.new(16usize), diagnostics: "", started: false)
+}
+
+fn search_error(message: String, inout s: Search) io -> Unit {
+  if s.capture { s.diagnostics = s.diagnostics + "sgrep: " + message + "\n" }
+  else { error_message(message) }
+  s.errors = true
+}
+
+fn context_on(ref o: Options) -> Bool {
+  o.rich && o.mode == 0 && !o.json && (o.before > 0 || o.after > 0)
+}
+
+/* With context, every file's output begins with a "--" group separator; the
+   final writer drops the first one so separators only appear between groups. */
+fn emit(ref text: String, inout s: Search) io -> Unit {
+  if s.capture {
+    (inout s.out).push_str(text)
+    return
+  }
+  // Let large, complete chunks bypass the staging buffer.
+  if text.len() >= 8192usize && (s.started || !context_on(s.opts)) {
+    flush_out(inout s)
+    if write_str(1,text) < 0 { s.errors = true }
+    return
+  }
+  var body = text
+  if !s.started && context_on(s.opts) && text.len() > 0usize {
+    s.started = true
+    if text.starts_with("--\n") { body = text.slice(3usize, text.len()) }
+  }
+  if s.buffered {
+    (inout s.out).push_str(body)
+    if s.out.len() >= 65536usize { flush_out(inout s) }
+  } else if write_str(1, body) < 0 { s.errors = true }
+}
+
+fn emit_buf(ref b: Buf, inout s: Search) io -> Unit {
+  if s.capture {
+    (inout s.out).push_slice(b, 0usize, b.len())
+    return
+  }
+  var from = 0usize
+  if !s.started && context_on(s.opts) && b.len() > 0usize {
+    s.started = true
+    if b.len() >= 3usize && b.byte(0usize) == 45u8 && b.byte(1usize) == 45u8 && b.byte(2usize) == 10u8 { from = 3usize }
+  }
+  if s.buffered {
+    (inout s.out).push_slice(b, from, b.len())
+    if s.out.len() >= 65536usize { flush_out(inout s) }
+  } else if write_buf(1, b, from, b.len()) < 0 { s.errors = true }
+}
+
+/* Write output held back while stdout is not a terminal. */
+fn flush_out(inout s: Search) io -> Unit {
+  if s.capture || s.out.len() == 0usize { return }
+  if write_buf(1, s.out, 0usize, s.out.len()) < 0 { s.errors = true }
+  (inout s.out).clear()
+}
+
+fn error_message(message: String) io -> Unit {
+  let _ = write_str(2, "sgrep: " + message + "\n")
+}
+
+fn usage_error(message: String) io -> Unit {
+  error_message(message)
+  exit_now(2)
+}
+
+fn join(base: String, name: String) -> String {
+  if base == "." { return name }
+  if base.ends_with("/") { return base + name }
+  base + "/" + name
+}
+
+fn decimal(value: String) io -> Int {
+  if value.len() == 0usize { usage_error("expected a nonnegative integer") }
+  var n = 0
+  for c in value.as_bytes() {
+    if c < 48u8 || c > 57u8 || n > 214748364 { usage_error("invalid integer: " + value) }
+    n = n * 10 + to_int(c) - 48
+  }
+  n
+}
+
+fn load_patterns(path: String, inout opts: Options) io -> Unit {
+  var buf = Buf.new(4096usize)
+  let fd = if path == "-" { 0 } else { open_read(path) }
+  if fd < 0 { usage_error(path + ": " + errno_message(fd)) }
+  let rc = read_all(fd, inout buf, 0usize)
+  if path != "-" { close_fd(fd) }
+  if rc < 0 { usage_error(path + ": " + errno_message(rc)) }
+  var start = 0usize
+  while start < buf.len() {
+    let end = buf.find_byte(start, buf.len(), 10u8)
+    var line = buf.to_string(start, end)
+    if line.ends_with("\r") { line = line.slice(0usize, line.len() - 1usize) }
+    (inout opts.patterns).push(line)
+    start = end + 1usize
+  }
+}
+
+fn help_text() -> String {
+  var t = ""
+  t = t + "sgrep [OPTIONS] PATTERN [PATH ...]\n"
+  t = t + "Native line search: -F -i -s -S -v -x -w -o -n -H -I -l -c -q -a -z -0\n"
+  t = t + "-e PATTERN -f FILE -g GLOB -m NUM -j NUM -A NUM -B NUM -C NUM\n"
+  t = t + "-t TYPE -T TYPE --type-list --hidden --no-ignore --files\n"
+  t = t + "--files-without-match --count-matches --include-zero --vimgrep --search-zip\n"
+  t = t + "--json -r TEXT --replace TEXT\n"
+  t = t + "--no-filename --no-heading --color never --sort path|none\n"
+  t = t + "--no-require-git --threads NUM (default 0=auto up to 10 for lines, 12 otherwise, 16 with -z, maximum 32)\n"
+  t = t + "See apps/sgrep/README.md for the supported regex dialect and limitations.\n"
+  t
+}
+
+fn split_words(text: String) -> List[String] {
+  text.split(" ")
+}
+
+fn type_names() -> List[String] {
+  split_words("c cmake cpp css csv go html java js json lua make markdown md py python rust sh sql sweat toml ts txt xml yaml zig")
+}
+
+/* Built-in file types, matched against file basenames like rg's defaults
+   (bracket classes are expanded because sgrep globs only know * and ?). */
+fn type_globs(name: String) -> List[String] {
+  if name == "c" { return split_words("*.c *.h *.H *.c.in *.h.in *.H.in *.cats") }
+  if name == "cmake" { return split_words("*.cmake CMakeLists.txt") }
+  if name == "cpp" {
+    return split_words("*.C *.h *.H *.C.in *.h.in *.H.in *.cpp *.hpp *.cpp.in *.hpp.in *.cxx *.hxx *.cxx.in *.hxx.in *.cc *.cc.in *.hh *.hh.in *.inl")
+  }
+  if name == "css" { return split_words("*.css *.scss") }
+  if name == "csv" { return split_words("*.csv") }
+  if name == "go" { return split_words("*.go") }
+  if name == "html" { return split_words("*.ejs *.htm *.html") }
+  if name == "java" { return split_words("*.java *.jsp *.jspx *.properties") }
+  if name == "js" { return split_words("*.cjs *.js *.jsx *.mjs *.vue") }
+  if name == "json" { return split_words("*.json *.sarif composer.lock") }
+  if name == "lua" { return split_words("*.lua") }
+  if name == "make" {
+    return split_words("*.mak *.mk Makefile.* GNUmakefile Gnumakefile gnumakefile GNUmakefile.am GNUmakefile.in Makefile makefile Makefile.am makefile.am Makefile.in makefile.in")
+  }
+  if name == "markdown" || name == "md" {
+    return split_words("*.markdown *.md *.mdown *.mdwn *.mdx *.mkd *.mkdn")
+  }
+  if name == "py" || name == "python" { return split_words("*.py *.pyi") }
+  if name == "rust" { return split_words("*.rs") }
+  if name == "sh" {
+    return split_words("*.bash *.bashrc *.csh *.cshrc *.env *.ksh *.kshrc *.sh *.tcsh *.zsh .bash_login .bash_logout .bash_profile .bashrc .cshrc .env .kshrc .login .logout .profile .tcshrc .zlogin .zlogout .zprofile .zshenv .zshrc bash_login bash_logout bash_profile bashrc profile zlogin zlogout zprofile zshenv zshrc")
+  }
+  if name == "sql" { return split_words("*.psql *.sql") }
+  if name == "sweat" { return split_words("*.swt") }
+  if name == "toml" { return split_words("*.toml Cargo.lock") }
+  if name == "ts" { return split_words("*.cts *.mts *.ts *.tsx") }
+  if name == "txt" { return split_words("*.txt") }
+  if name == "xml" {
+    return split_words("*.dtd *.rng *.sch *.xhtml *.xjb *.xml *.xml.dist *.xsd *.xsl *.xslt")
+  }
+  if name == "yaml" { return split_words("*.yaml *.yml") }
+  if name == "zig" { return split_words("*.zig") }
+  List.empty()
+}
+
+fn add_type(name: String, inout out: List[String]) io -> Unit {
+  let globs = type_globs(name)
+  if globs.len() == 0usize { usage_error("unrecognized file type: " + name) }
+  for g in globs { (inout out).push(g) }
+}
+
+fn print_type_list() io -> Unit {
+  var text = ""
+  for name in type_names() {
+    text = text + name + ": " + type_globs(name).join(", ") + "\n"
+  }
+  let _ = write_str(1, text)
+}
+
+/* Long options that take a value, either as `--name VALUE` or `--name=VALUE`. */
+fn value_option(name: String) -> Bool {
+  if name == "--regexp" || name == "--file" || name == "--glob" || name == "--max-count" { return true }
+  if name == "--threads" || name == "--color" || name == "--sort" || name == "--after-context" { return true }
+  name == "--before-context" || name == "--context" || name == "--type" || name == "--type-not" || name == "--replace"
+}
+
+/* Long name for a short option that takes a value, or "". */
+fn short_value_option(c: U8) -> String {
+  if c == 101u8 { return "--regexp" }
+  if c == 102u8 { return "--file" }
+  if c == 103u8 { return "--glob" }
+  if c == 109u8 { return "--max-count" }
+  if c == 106u8 { return "--threads" }
+  if c == 65u8 { return "--after-context" }
+  if c == 66u8 { return "--before-context" }
+  if c == 67u8 { return "--context" }
+  if c == 116u8 { return "--type" }
+  if c == 84u8 { return "--type-not" }
+  if c == 114u8 { return "--replace" }
+  ""
+}
+
+fn thread_count(value: String) io -> Int {
+  let n = decimal(value)
+  if n > 32 { usage_error("thread count exceeds sgrep's bound of 32") }
+  n
+}
+
+/* Apply a value option; returns true when it supplied a search pattern. */
+fn set_value(name: String, value: String, inout o: Options, inout context: Int) io -> Bool {
+  if name == "--regexp" {
+    (inout o.patterns).push(value)
+    return true
+  }
+  if name == "--file" {
+    load_patterns(value, inout o)
+    return true
+  }
+  if name == "--glob" { (inout o.globs).push(value) }
+  else if name == "--max-count" { o.max = decimal(value) }
+  else if name == "--threads" { o.threads = thread_count(value) }
+  else if name == "--color" {
+    if value != "never" { usage_error("only --color never is supported") }
+  } else if name == "--sort" {
+    if value != "path" && value != "none" { usage_error("only --sort path or none is supported") }
+    o.sort = value == "path"
+    o.unordered = value == "none"
+  } else if name == "--after-context" { o.after = decimal(value) }
+  else if name == "--before-context" { o.before = decimal(value) }
+  else if name == "--context" { context = decimal(value) }
+  else if name == "--type" { add_type(value, inout o.types) }
+  else if name == "--replace" {
+    o.has_replace = true
+    o.replace = value
+  }
+  else { add_type(value, inout o.types_not) }
+  false
+}
+
+fn parse() io -> Options {
+  var o = Options(
+    fixed: false, insensitive: false, smart: false, invert: false, whole: false,
+    number: false, filename: 0, mode: 0, include_zero: false, hidden: false, ignore: true,
+    require_git: true, text: false, null: false, sort: false, unordered: false, max: -1, threads: 0,
+    patterns: List.empty(), fixed_bytes: List.empty(), regex_prefixes: List.empty(),
+    split: false, split_before: false, split_after: false, split_bounded: false, split_regexes: List.empty(), split_first: List.empty(),
+    fixed_pairs: List.empty(), prefix_pairs: List.empty(),
+    paths: List.empty(), globs: List.empty(),
+    word: false, only: false, vimgrep: false, before: -1, after: -1, zip: false,
+    json: false, has_replace: false, replace: "", capture_parts: List.empty(), rich: false,
+    types: List.empty(), types_not: List.empty(), conts: List.empty(), fulls: List.empty()
+  )
+  let a = args()
+  var i = 1usize
+  var positional = false
+  var supplied = false
+  var context = 0
+  while i < a.len() {
+    let arg = a[i]
+    if !positional && arg == "--" {
+      positional = true
+    } else if !positional && (arg == "--help" || arg == "-h") {
+      let _ = write_str(1, help_text())
+      exit_now(0)
+    } else if !positional && arg == "--version" {
+      let _ = write_str(1, "sgrep 0.1.0\n")
+      exit_now(0)
+    } else if !positional && arg == "--type-list" {
+      print_type_list()
+      exit_now(0)
+    } else if !positional && value_option(arg) {
+      i += 1usize
+      if i >= a.len() { usage_error("missing value for " + arg) }
+      if set_value(arg, a[i], inout o, inout context) { supplied = true }
+    } else if !positional && arg.starts_with("--") {
+      var name = arg
+      var value = ""
+      match arg.index_of("=") {
+        .some(at) {
+          name = arg.slice(0usize, at)
+          value = arg.slice(at + 1usize, arg.len())
+        }
+        .none {}
+      }
+      if name != arg && value_option(name) {
+        if set_value(name, value, inout o, inout context) { supplied = true }
+      }
+      else if arg == "--fixed-strings" { o.fixed = true }
+      else if arg == "--ignore-case" { o.insensitive = true
+        o.smart = false }
+      else if arg == "--case-sensitive" { o.insensitive = false
+        o.smart = false }
+      else if arg == "--smart-case" { o.smart = true }
+      else if arg == "--invert-match" { o.invert = true }
+      else if arg == "--line-regexp" { o.whole = true }
+      else if arg == "--word-regexp" { o.word = true }
+      else if arg == "--only-matching" { o.only = true }
+      else if arg == "--vimgrep" { o.vimgrep = true }
+      else if arg == "--json" { o.json = true }
+      else if arg == "--no-json" { o.json = false }
+      else if arg == "--search-zip" { o.zip = true }
+      else if arg == "--line-number" { o.number = true }
+      else if arg == "--no-line-number" { o.number = false }
+      else if arg == "--with-filename" { o.filename = 1 }
+      else if arg == "--no-filename" { o.filename = -1 }
+      else if arg == "--files-with-matches" { o.mode = 1 }
+      else if arg == "--files-without-match" { o.mode = 2 }
+      else if arg == "--count" { o.mode = 3 }
+      else if arg == "--count-matches" { o.mode = 6 }
+      else if arg == "--include-zero" { o.include_zero = true }
+      else if arg == "--no-include-zero" { o.include_zero = false }
+      else if arg == "--quiet" { o.mode = 4 }
+      else if arg == "--files" { o.mode = 5 }
+      else if arg == "--hidden" { o.hidden = true }
+      else if arg == "--no-ignore" { o.ignore = false }
+      else if arg == "--no-require-git" { o.require_git = false }
+      else if arg == "--text" { o.text = true }
+      else if arg == "--null" { o.null = true }
+      else if arg == "--no-heading" || arg == "--no-messages" {
+        if arg == "--no-messages" { usage_error("--no-messages is not supported") }
+      } else { usage_error("unsupported option: " + arg) }
+    } else if !positional && arg.starts_with("-") && arg != "-" {
+      var j = 1usize
+      while j < arg.len() {
+        let c = arg.byte_at(j)
+        let long = short_value_option(c)
+        if long.len() > 0usize {
+          var value = ""
+          if j + 1usize < arg.len() { value = arg.slice(j + 1usize, arg.len()) }
+          else {
+            i += 1usize
+            if i >= a.len() { usage_error("missing value for " + arg) }
+            value = a[i]
+          }
+          if set_value(long, value, inout o, inout context) { supplied = true }
+          break
+        }
+        if c == 70u8 { o.fixed = true }
+        else if c == 105u8 { o.insensitive = true
+          o.smart = false }
+        else if c == 115u8 { o.insensitive = false
+          o.smart = false }
+        else if c == 83u8 { o.smart = true }
+        else if c == 118u8 { o.invert = true }
+        else if c == 120u8 { o.whole = true }
+        else if c == 119u8 { o.word = true }
+        else if c == 111u8 { o.only = true }
+        else if c == 122u8 { o.zip = true }
+        else if c == 110u8 { o.number = true }
+        else if c == 72u8 { o.filename = 1 }
+        else if c == 73u8 { o.filename = -1 }
+        else if c == 108u8 { o.mode = 1 }
+        else if c == 99u8 { o.mode = 3 }
+        else if c == 113u8 { o.mode = 4 }
+        else if c == 97u8 { o.text = true }
+        else if c == 48u8 { o.null = true }
+        else { usage_error("unsupported option: " + arg) }
+        j += 1usize
+      }
+    } else if !supplied && o.mode != 5 {
+      (inout o.patterns).push(arg)
+      supplied = true
+    } else {
+      (inout o.paths).push(arg)
+    }
+    i += 1usize
+  }
+  if !supplied && o.mode != 5 { usage_error("a pattern is required") }
+  for pattern in o.patterns {
+    if pattern.contains("\n") { usage_error("newline patterns require unsupported multiline search") }
+  }
+  if o.smart {
+    o.insensitive = true
+    let patterns = o.patterns
+    for p in patterns {
+      if p != p.to_lower() { o.insensitive = false }
+    }
+  }
+  if o.threads == 0 {
+    o.threads = to_int(cpu_count())
+    // Ordered line output spends more time transferring buffers between
+    // workers and the writer. Leave room for the writer on busy machines.
+    var limit = if o.mode == 0 { 10 } else { 12 }
+    if o.zip { limit = 16 }
+    if o.threads > limit { o.threads = limit }
+    if o.threads < 1 { o.threads = 1 }
+  }
+  // Explicit -A/-B win over -C regardless of order, as in rg.
+  if o.before < 0 { o.before = context }
+  if o.after < 0 { o.after = context }
+  if o.vimgrep { o.number = true }
+  if o.json && (o.mode != 0 || o.vimgrep) {
+    usage_error("--json cannot be combined with summary or vimgrep modes")
+  }
+  // rg counts every match when --count is combined with --only-matching.
+  if o.mode == 3 && o.only { o.mode = 6 }
+  o.rich = o.mode == 6 || (o.mode == 0 && (o.only || o.vimgrep || o.before > 0 || o.after > 0 || o.json || o.has_replace))
+  o
+}
+
+// Reject constructs the byte-oriented std.regex engine would silently treat as literals.
+fn validate_regex(p: String) io -> Unit {
+  var i = 0usize
+  var class = false
+  var atom = false
+  while i < p.len() {
+    let c = p.byte_at(i)
+    if c >= 128u8 { usage_error("non-ASCII regexes require -F") }
+    if c == 92u8 && i + 1usize == p.len() { usage_error("incomplete regex escape") }
+    if c == 92u8 && i + 1usize < p.len() {
+      i += 1usize
+      let e = p.byte_at(i)
+      if (e >= 65u8 && e <= 90u8) || (e >= 97u8 && e <= 122u8) || (e >= 48u8 && e <= 57u8) {
+        if e != 100u8 && e != 119u8 && e != 115u8 && e != 110u8 && e != 114u8 && e != 116u8 {
+          usage_error("unsupported regex escape in " + p)
+        }
+      }
+      atom = true
+    } else if class {
+      if c == 93u8 { class = false }
+      if c == 91u8 { usage_error("nested and POSIX character classes are not supported") }
+      // The regex compiler validates ranges after decoding escaped endpoints.
+      atom = true
+    } else if c == 91u8 {
+      class = true
+    } else if c == 40u8 && i + 1usize < p.len() && p.byte_at(i + 1usize) == 63u8 {
+      usage_error("special groups and inline flags are not supported")
+    } else if c == 42u8 || c == 43u8 || c == 63u8 || c == 123u8 {
+      if !atom { usage_error("repetition operator missing expression") }
+      if c == 63u8 && i > 0usize {
+        let prev = p.byte_at(i - 1usize)
+        if prev == 42u8 || prev == 43u8 || prev == 63u8 || prev == 125u8 {
+          usage_error("lazy quantifiers are not supported")
+        }
+      }
+    } else if c == 40u8 || c == 124u8 || c == 94u8 || c == 36u8 {
+      atom = false
+    } else {
+      atom = true
+    }
+    i += 1usize
+  }
+}
+
+fn class_item(ref p: String, i: USize) -> (USize, U8) {
+  let c = p.byte_at(i)
+  if c != 92u8 || i + 1usize >= p.len() { return (i + 1usize, c) }
+  let escaped = p.byte_at(i + 1usize)
+  if escaped == 116u8 { return (i + 2usize, 9u8) }
+  if escaped == 110u8 { return (i + 2usize, 10u8) }
+  if escaped == 114u8 { return (i + 2usize, 13u8) }
+  (i + 2usize, escaped)
+}
+
+/* Folding just the two endpoints changes mixed ranges. For example [0-Z]
+   must not include '_', while [A-z] must. Keep each original range and add
+   the lowercase image of its intersection with A-Z. */
+fn fold_class(ref p: String, start: USize, inout out: Buf) io -> USize {
+  (inout out).push_byte(91u8)
+  var i = start + 1usize
+  if i < p.len() && p.byte_at(i) == 94u8 {
+    (inout out).push_byte(94u8)
+    i += 1usize
+  }
+  let first = i
+  while i < p.len() && (i == first || p.byte_at(i) != 93u8) {
+    let (next, lo) = class_item(p, i)
+    if next + 1usize < p.len() && p.byte_at(next) == 45u8 && p.byte_at(next + 1usize) != 93u8 {
+      let (end, hi) = class_item(p, next + 1usize)
+      if lo >= 65u8 && lo <= 90u8 && hi >= 65u8 && hi <= 90u8 {
+        (inout out).push_str(p.slice(i, end).to_lower())
+      } else {
+        (inout out).push_str(p.slice(i, end))
+        if lo <= 90u8 && hi >= 65u8 && lo <= hi {
+          let a = if lo < 65u8 { 65u8 } else { lo }
+          let b = if hi > 90u8 { 90u8 } else { hi }
+          (inout out).push_byte(ascii_lower(a))
+          (inout out).push_byte(45u8)
+          (inout out).push_byte(ascii_lower(b))
+        }
+      }
+      i = end
+    } else {
+      if next == i + 1usize { (inout out).push_byte(ascii_lower(lo)) }
+      else { (inout out).push_str(p.slice(i, next)) }
+      i = next
+    }
+  }
+  i
+}
+
+fn regex_source(p: String, insensitive: Bool) io -> String {
+  var out = Buf.new(p.len() + 1usize)
+  var i = 0usize
+  while i < p.len() {
+    if p.byte_at(i) == 92u8 && i + 1usize < p.len() {
+      if p.byte_at(i + 1usize) == 114u8 { (inout out).push_byte(13u8) }
+      else { (inout out).push_str(p.slice(i, i + 2usize)) }
+      i += 2usize
+    } else if insensitive && p.byte_at(i) == 91u8 {
+      i = fold_class(p, i, inout out)
+    } else {
+      let c = if insensitive { ascii_lower(p.byte_at(i)) } else { p.byte_at(i) }
+      (inout out).push_byte(c)
+      i += 1usize
+    }
+  }
+  out.to_string(0usize, out.len())
+}
+
+/* Weight of a literal run as a prefilter: longer runs of rarer bytes win. */
+fn literal_score(ref run: Buf) -> Int {
+  var score = 0
+  var i = 0usize
+  while i < run.len() {
+    score += 257 - byte_rank(run.byte(i))
+    i += 1usize
+  }
+  score
+}
+
+/* Keep `run` as the best required literal so far if it outscores `best`.
+   `split` records the run's pattern span [start, end) when it is made of
+   plain single literals, so the pattern can be cut around it; otherwise it
+   is set empty-inverted ([1, 0]). */
+fn keep_best(inout best: Buf, inout run: Buf, inout split: [USize; 2], start: USize, end: USize, plain: Bool) io -> Unit {
+  if run.len() > 0usize && literal_score(run) > literal_score(best) {
+    (inout best).clear()
+    (inout best).push_slice(run, 0usize, run.len())
+    split[0] = 1usize
+    split[1] = 0usize
+    if plain {
+      split[0] = start
+      split[1] = end
+    }
+  }
+  (inout run).clear()
+}
+
+/* Index just past the atom starting at `i` that is not a plain literal: a
+   class, group or escape. Returns `n` when the pattern is malformed there. */
+fn skip_atom(pattern: String, i: USize) -> USize {
+  let n = pattern.len()
+  let c = pattern.byte_at(i)
+  if c == 92u8 { return if i + 2usize <= n { i + 2usize } else { n } }
+  if c == 91u8 {
+    var j = i + 1usize
+    if j < n && pattern.byte_at(j) == 94u8 { j += 1usize }
+    if j < n && pattern.byte_at(j) == 93u8 { j += 1usize }
+    while j < n {
+      let d = pattern.byte_at(j)
+      if d == 92u8 { j += 2usize }
+      else if d == 93u8 { return j + 1usize }
+      else { j += 1usize }
+    }
+    return n
+  }
+  if c == 40u8 {
+    var depth = 0
+    var j = i
+    while j < n {
+      let d = pattern.byte_at(j)
+      if d == 92u8 { j += 2usize
+        continue
+      }
+      if d == 91u8 {
+        j = skip_atom(pattern, j)
+        continue
+      }
+      if d == 40u8 { depth += 1 }
+      if d == 41u8 {
+        depth -= 1
+        if depth == 0 { return j + 1usize }
+      }
+      j += 1usize
+    }
+    return n
+  }
+  i + 1usize
+}
+
+/* The best literal every match must contain (not only as a prefix), or ""
+   when none can be proven. Alternations and inline flags yield "". `split`
+   receives the literal's pattern span as described for `keep_best`. */
+fn required_regex_prefix(pattern: String, inout split: [USize; 2]) io -> String {
+  split[0] = 1usize
+  split[1] = 0usize
+  let n = pattern.len()
+  if pattern.contains("(?") { return "" }
+  var i = 0usize
+  while i < n {
+    let c = pattern.byte_at(i)
+    if c == 124u8 { return "" }
+    if c == 91u8 || c == 40u8 || c == 92u8 { i = skip_atom(pattern, i) }
+    else { i += 1usize }
+  }
+  var best = Buf.new(n + 1usize)
+  var run = Buf.new(n + 1usize)
+  var run_start = 0usize
+  var run_end = 0usize
+  var plain = true
+  i = 0usize
+  while i < n {
+    let c = pattern.byte_at(i)
+    var literal = true
+    var next = i + 1usize
+    if c == 94u8 || c == 36u8 {
+      keep_best(inout best, inout run, inout split, run_start, run_end, plain)
+      i = next
+      continue
+    }
+    if c == 42u8 || c == 43u8 || c == 63u8 || c == 123u8 || c == 41u8 || c == 93u8 || c == 125u8 { break }
+    if c == 92u8 {
+      if i + 1usize >= n { break }
+      let e = pattern.byte_at(i + 1usize)
+      let alnum = (e >= 65u8 && e <= 90u8) || (e >= 97u8 && e <= 122u8) || (e >= 48u8 && e <= 57u8)
+      literal = !alnum
+      next = i + 2usize
+    } else if c == 46u8 || c == 91u8 || c == 40u8 {
+      literal = false
+      next = skip_atom(pattern, i)
+    }
+    let byte = if c == 92u8 { pattern.byte_at(i + 1usize) } else { c }
+    // 0: exactly once, 1: optional, 2: at least once.
+    var quant = 0
+    if next < n {
+      let q = pattern.byte_at(next)
+      if q == 42u8 || q == 63u8 {
+        quant = 1
+        next += 1usize
+      } else if q == 43u8 {
+        quant = 2
+        next += 1usize
+      } else if q == 123u8 {
+        var j = next + 1usize
+        // The prefilter needs only zero vs positive, never the actual bound.
+        var positive = false
+        let first = j
+        while j < n && pattern.byte_at(j) >= 48u8 && pattern.byte_at(j) <= 57u8 {
+          if pattern.byte_at(j) != 48u8 { positive = true }
+          j += 1usize
+        }
+        if j == first { break }
+        while j < n && pattern.byte_at(j) != 125u8 { j += 1usize }
+        if j >= n { break }
+        quant = 1
+        if positive { quant = 2 }
+        next = j + 1usize
+      }
+      if quant > 0 && next < n && (pattern.byte_at(next) == 63u8 || pattern.byte_at(next) == 43u8) { next += 1usize }
+    }
+    if !literal || quant == 1 {
+      keep_best(inout best, inout run, inout split, run_start, run_end, plain)
+    } else if quant == 2 {
+      (inout run).push_byte(byte)
+      keep_best(inout best, inout run, inout split, run_start, run_end, false)
+      (inout run).push_byte(byte)
+      plain = false
+    } else {
+      if run.len() == 0usize {
+        run_start = i
+        plain = true
+      }
+      (inout run).push_byte(byte)
+      run_end = next
+    }
+    i = next
+  }
+  keep_best(inout best, inout run, inout split, run_start, run_end, plain)
+  best.to_string(0usize, best.len())
+}
+
+/* Whether `pattern` has a quantifier without an upper bound (`*`, `+`,
+   `{n,}`), so a match may span the rest of a line. */
+fn unbounded_regex(pattern: String) -> Bool {
+  let n = pattern.len()
+  var i = 0usize
+  while i < n {
+    let c = pattern.byte_at(i)
+    if c == 92u8 { i += 2usize }
+    else if c == 91u8 { i = skip_atom(pattern, i) }
+    else if c == 42u8 || c == 43u8 { return true }
+    else if c == 123u8 {
+      var j = i + 1usize
+      while j < n && pattern.byte_at(j) != 125u8 && pattern.byte_at(j) != 44u8 { j += 1usize }
+      if j + 1usize < n && pattern.byte_at(j) == 44u8 && pattern.byte_at(j + 1usize) == 125u8 { return true }
+      i = j
+    } else { i += 1usize }
+  }
+  false
+}
+
+/* `pattern` matching the reversed text: atoms in reverse order with their
+   quantifiers, groups reversed inside, and `^`/`$` swapped. Assumes the
+   syntax accepted by `required_regex_prefix` (no inline flags). */
+fn reverse_regex(pattern: String) io -> String {
+  let n = pattern.len()
+  var branches: List[String] = List.empty()
+  var atoms: List[String] = List.empty()
+  var i = 0usize
+  while i <= n {
+    if i == n || pattern.byte_at(i) == 124u8 {
+      var out = Buf.new(n + 2usize)
+      var k = atoms.len()
+      while k > 0usize {
+        k -= 1usize
+        (inout out).push_str(atoms[k])
+      }
+      (inout branches).push(out.to_string(0usize, out.len()))
+      atoms = List.empty()
+      i += 1usize
+      continue
+    }
+    let c = pattern.byte_at(i)
+    var next = i + 1usize
+    var atom = pattern.slice(i, next)
+    if c == 94u8 { atom = "$" }
+    else if c == 36u8 { atom = "^" }
+    else if c == 92u8 {
+      next = n
+      if i + 2usize <= n { next = i + 2usize }
+      atom = pattern.slice(i, next)
+    } else if c == 91u8 {
+      next = skip_atom(pattern, i)
+      atom = pattern.slice(i, next)
+    } else if c == 40u8 {
+      next = skip_atom(pattern, i)
+      let inner = if next >= i + 2usize { pattern.slice(i + 1usize, next - 1usize) } else { "" }
+      atom = "(" + reverse_regex(inner) + ")"
+    }
+    var q = next
+    if q < n && (pattern.byte_at(q) == 42u8 || pattern.byte_at(q) == 43u8 || pattern.byte_at(q) == 63u8) {
+      q += 1usize
+    } else if q < n && pattern.byte_at(q) == 123u8 {
+      while q < n && pattern.byte_at(q) != 125u8 { q += 1usize }
+      if q < n { q += 1usize }
+    }
+    if q > next && q < n && (pattern.byte_at(q) == 63u8 || pattern.byte_at(q) == 43u8) { q += 1usize }
+    (inout atoms).push(atom + pattern.slice(next, q))
+    i = q
+  }
+  var out = branches[0usize]
+  var b = 1usize
+  while b < branches.len() {
+    out = out + "|" + branches[b]
+    b += 1usize
+  }
+  out
+}
+
+/* Escape a -F literal so it can be wrapped for -w or searched span-wise. */
+fn escape_literal(p: String) io -> String {
+  var out = Buf.new(p.len() * 2usize + 1usize)
+  var i = 0usize
+  while i < p.len() {
+    let c = p.byte_at(i)
+    if c == 92u8 || c == 46u8 || c == 43u8 || c == 42u8 || c == 63u8 || c == 40u8 || c == 41u8 || c == 124u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 || c == 94u8 || c == 36u8 {
+      (inout out).push_byte(92u8)
+    }
+    (inout out).push_byte(c)
+    i += 1usize
+  }
+  out.to_string(0usize, out.len())
+}
+
+/* A span starting or ending inside the line must not satisfy the corresponding
+   anchor. Replace it with a newline, a byte the line never contains. */
+fn disable_anchor(p: String, anchor: U8) io -> String {
+  var out = Buf.new(p.len() + 2usize)
+  var i = 0usize
+  var class = false
+  while i < p.len() {
+    let c = p.byte_at(i)
+    if c == 92u8 && i + 1usize < p.len() {
+      (inout out).push_byte(c)
+      (inout out).push_byte(p.byte_at(i + 1usize))
+      i += 2usize
+      continue
+    }
+    if class {
+      if c == 93u8 { class = false }
+      (inout out).push_byte(c)
+    } else if c == 91u8 {
+      class = true
+      (inout out).push_byte(c)
+      if i + 1usize < p.len() && p.byte_at(i + 1usize) == 94u8 {
+        (inout out).push_byte(94u8)
+        i += 1usize
+      }
+    } else if c == anchor {
+      (inout out).push_str("\\n")
+    } else { (inout out).push_byte(c) }
+    i += 1usize
+  }
+  out.to_string(0usize, out.len())
+}
+
+/* A byte that is not a word character. Non-ASCII bytes count as word bytes,
+   approximating rg's Unicode-aware \w for letters such as é. */
+fn non_word_class() -> String {
+  // Spell out the ASCII complement. A negated byte class would also accept
+  // Unicode scalars outside the byte range when finding individual spans.
+  r"[\x00-\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\x7f]"
+}
+
+fn word_byte(c: U8) -> Bool {
+  (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c >= 128u8
+}
+
+fn compile_regex(p: String) io -> Regex {
+  match Regex.try_compile(p) {
+    .ok(re) { return re }
+    .err(msg) { usage_error("regex parse error: " + msg) }
+  }
+  Regex.compile("")
+}
+
+// Iterative wildcard matching: '*' excludes '/', '**' includes it; no recursion.
+fn glob_match(pattern: String, text: String) -> Bool {
+  var stars = 0usize
+  var other = false
+  var i0 = 0usize
+  while i0 < pattern.len() {
+    let c = pattern.byte_at(i0)
+    if c == 42u8 { stars += 1usize }
+    else if c == 63u8 || c == 47u8 { other = true }
+    i0 += 1usize
+  }
+  if stars == 0usize && !other { return pattern == text }
+  if stars == 1usize && !other && pattern.byte_at(0usize) == 42u8 {
+    let tail = pattern.slice(1usize, pattern.len())
+    if !text.ends_with(tail) { return false }
+    let head = text.slice(0usize, text.len() - tail.len())
+    return !head.contains("/")
+  }
+  var current: List[Bool] = List.empty()
+  var k = 0usize
+  while k <= text.len() {
+    (inout current).push(k == 0usize)
+    k += 1usize
+  }
+  var i = 0usize
+  while i < pattern.len() {
+    let c = pattern.byte_at(i)
+    let double = c == 42u8 && i + 1usize < pattern.len() && pattern.byte_at(i + 1usize) == 42u8
+    if double && i + 2usize < pattern.len() && pattern.byte_at(i + 2usize) == 47u8 {
+      var next: List[Bool] = List.empty()
+      (inout next).push(current[0usize])
+      var reachable = current[0usize]
+      k = 1usize
+      while k <= text.len() {
+        (inout next).push(current[k] || (reachable && text.byte_at(k - 1usize) == 47u8))
+        reachable = reachable || current[k]
+        k += 1usize
+      }
+      current = next
+      i += 3usize
+      continue
+    }
+    var next: List[Bool] = List.empty()
+    (inout next).push(c == 42u8 && current[0usize])
+    k = 1usize
+    while k <= text.len() {
+      let t = text.byte_at(k - 1usize)
+      var yes = false
+      if c == 42u8 {
+        yes = current[k] || (next[k - 1usize] && (double || t != 47u8))
+      } else {
+        yes = current[k - 1usize] && (c == t || (c == 63u8 && t != 47u8))
+      }
+      (inout next).push(yes)
+      k += 1usize
+    }
+    current = next
+    if double { i += 1usize }
+    i += 1usize
+  }
+  current[text.len()]
+}
+
+fn rule_matches(rule: Rule, path: String, directory: Bool) -> Bool {
+  if rule.directory && !directory { return false }
+  var relative = path
+  if rule.base != "." {
+    let prefix = rule.base + "/"
+    if !path.starts_with(prefix) { return false }
+    relative = path.slice(prefix.len(), path.len())
+  }
+  var p = rule.pattern
+  if p.starts_with("/") { p = p.slice(1usize, p.len()) }
+  if p.contains("/") || rule.pattern.starts_with("/") {
+    return glob_match(p, relative)
+  }
+  let parts = relative.split("/")
+  glob_match(p, parts[parts.len() - 1usize])
+}
+
+/* rule_matches for a walk entry whose final component is already known, which
+   avoids splitting the path for the common slash-free patterns. */
+fn rule_matches_entry(rule: Rule, path: String, name: String, directory: Bool) -> Bool {
+  if rule.directory && !directory { return false }
+  if rule.pattern.contains("/") { return rule_matches(rule, path, directory) }
+  if rule.base != "." {
+    if path.len() <= rule.base.len() || !path.starts_with(rule.base) { return false }
+    if path.byte_at(rule.base.len()) != 47u8 { return false }
+  }
+  glob_match(rule.pattern, name)
+}
+
+fn load_rules(dirfd: Int, base: String, name: String, inout rules: List[Rule], inout s: Search) io -> Unit {
+  let path = join(base, name)
+  let fd = open_at(dirfd, name, false, true)
+  if fd == -2 { return }
+  if fd < 0 {
+    search_error(path + ": " + errno_message(fd), inout s)
+    return
+  }
+  if fd_mode(fd) != S_IFREG {
+    close_fd(fd)
+    search_error(path + ": expected a regular ignore file", inout s)
+    return
+  }
+  var b = Buf.new(4096usize)
+  let rc = read_all(fd, inout b, 0usize)
+  close_fd(fd)
+  if rc < 0 {
+    search_error(path + ": " + errno_message(rc), inout s)
+    return
+  }
+  for line in b.to_string(0usize, b.len()).split("\n") {
+    var p = line
+    if p.ends_with("\r") { p = p.slice(0usize, p.len() - 1usize) }
+    if p.len() > 0usize && !p.starts_with("#") {
+      let neg = p.starts_with("!")
+      if neg { p = p.slice(1usize, p.len()) }
+      let dir = p.ends_with("/")
+      if dir { p = p.slice(0usize, p.len() - 1usize) }
+      if p.len() > 0usize {
+        (inout rules).push(Rule(base: base, pattern: p, negated: neg, directory: dir))
+      }
+    }
+  }
+}
+
+fn path_output(path: String, inout s: Search) io -> Unit {
+  let ending = if s.opts.null { "\0" } else { "\n" }
+  emit(path + ending, inout s)
+}
+
+fn ascii_lower(b: U8) -> U8 {
+  if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn ascii_upper(b: U8) -> U8 {
+  if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+fn fixed_matches_line(ref data: Buf, from: USize, to: USize, ref s: Search) -> Bool {
+  var i = 0usize
+  while i < s.opts.fixed_bytes.len() {
+    let needle = s.opts.fixed_bytes[i]
+    let n = needle.len()
+    if s.opts.whole {
+      if to - from == n {
+        var equal = true
+        var j = 0usize
+        while j < n {
+          let b = data.byte(from + j)
+          let c = needle[j]
+          let compared = if s.opts.insensitive { ascii_lower(b) } else { b }
+          if compared != c {
+            equal = false
+            break
+          }
+          j += 1usize
+        }
+        if equal { return true }
+      }
+    } else if n == 0usize {
+      return true
+    } else if s.opts.insensitive {
+      if data.find_case_lit(from, to, needle, s.opts.fixed_pairs[2usize * i]) < to { return true }
+    } else {
+      if data.find_lit(from, to, needle, s.opts.fixed_pairs[2usize * i], s.opts.fixed_pairs[2usize * i + 1usize]) < to { return true }
+    }
+    i += 1usize
+  }
+  false
+}
+
+fn find_ascii_case_literal(
+  ref data: Buf, from: USize, to: USize, ref needle: Bytes, rare: USize
+) -> USize {
+  data.find_case_lit(from, to, needle, rare)
+}
+
+/* Approximate frequency rank of a byte in source code and prose (higher is
+   more common). Needle bytes with the lowest rank make the best prefilter. */
+fn byte_rank(b: U8) -> Int {
+  if b == 32u8 { return 255 }
+  if b == 101u8 { return 245 }
+  if b == 116u8 { return 240 }
+  if b == 97u8 || b == 111u8 || b == 105u8 || b == 110u8 { return 232 }
+  if b == 115u8 || b == 114u8 { return 226 }
+  if b == 108u8 || b == 100u8 || b == 104u8 || b == 99u8 || b == 117u8 { return 214 }
+  if b == 109u8 || b == 112u8 || b == 102u8 || b == 103u8 { return 200 }
+  if b == 10u8 || b == 9u8 { return 205 }
+  if b == 46u8 || b == 44u8 || b == 95u8 || b == 40u8 || b == 41u8 { return 185 }
+  if b == 119u8 || b == 121u8 || b == 98u8 || b == 118u8 || b == 107u8 { return 175 }
+  if b == 61u8 || b == 58u8 || b == 34u8 || b == 47u8 || b == 45u8 || b == 59u8 { return 160 }
+  if b == 123u8 || b == 125u8 || b == 48u8 || b == 49u8 { return 150 }
+  if b >= 97u8 && b <= 122u8 { return 140 }
+  if b >= 48u8 && b <= 57u8 { return 130 }
+  if b == 83u8 || b == 84u8 || b == 69u8 || b == 65u8 || b == 73u8 { return 120 }
+  if b >= 65u8 && b <= 90u8 { return 105 }
+  if b == 39u8 || b == 42u8 || b == 91u8 || b == 93u8 || b == 60u8 || b == 62u8 || b == 43u8 { return 100 }
+  if b >= 33u8 && b <= 126u8 { return 80 }
+  if b >= 128u8 { return 40 }
+  20
+}
+
+/* For every pattern, the two needle positions with the rarest bytes, flattened
+   as [first, second, ...]. Computed once per search rather than per file. */
+fn rare_pairs(ref patterns: List[Bytes], insensitive: Bool) -> List[USize] {
+  var out: List[USize] = List.empty()
+  for pattern in patterns {
+    var best = 0usize
+    var second = 0usize
+    var best_rank = 100000
+    var second_rank = 100000
+    var i = 0usize
+    while i < pattern.len() {
+      let byte = pattern[i]
+      var rank = byte_rank(byte)
+      if insensitive && byte >= 97u8 && byte <= 122u8 { rank += 60 }
+      if rank < best_rank {
+        second = best
+        second_rank = best_rank
+        best = i
+        best_rank = rank
+      } else if rank < second_rank {
+        second = i
+        second_rank = rank
+      }
+      i += 1usize
+    }
+    if pattern.len() < 2usize { second = best }
+    else if second == best {
+      if best == 0usize { second = 1usize } else { second = 0usize }
+    }
+    out.push(best)
+    out.push(second)
+  }
+  out
+}
+
+/* The `split_first` table for a cut pattern's `after` and `before` parts. */
+fn first_bytes(after: Regex, before: Regex) io -> List[Int] {
+  var table: List[Int] = List.empty()
+  var part = 0
+  while part < 2 {
+    let re = if part == 0 { after } else { before }
+    match re.matcher() {
+      .ok(m) {
+        var matcher = m
+        var b = 0
+        while b < 256 {
+          (inout table).push((inout matcher).first_step(to_u8(b)))
+          b += 1
+        }
+      }
+      .err(message) { usage_error("regex matcher: " + message) }
+    }
+    part += 1
+  }
+  table
+}
+
+/* Single-pattern kind 1 search with a cut pattern: a position at or after
+   `cursor` inside the first matching line, or `len`. Literal hits are
+   verified in place. When a cut part is unbounded, a line with many failed
+   hits is matched whole, which bounds the work per line. `cursor` must start a line. */
+fn split_hit(ref data: Buf, cursor: USize, len: USize, inout s: Search) -> USize {
+  let lit = s.opts.regex_prefixes[0]
+  let ri = s.opts.prefix_pairs[0]
+  let rj = s.opts.prefix_pairs[1]
+  var scan = cursor
+  var previous = cursor
+  var misses = 0
+  loop {
+    var sure = false
+    let hit = data.find_lit_viable(scan, len, lit, ri, rj, s.opts.split_first, s.opts.split_after, s.opts.split_before, inout sure)
+    if hit >= len { return len }
+    if sure { return hit }
+    if misses > 0 && !s.opts.split_bounded && data.find_byte(previous, hit, 10u8) < hit { misses = 0 }
+    if misses >= 8 && !s.opts.split_bounded {
+      let before = data.rfind_byte(cursor, hit, 10u8)
+      var start = cursor
+      if before >= 0 { start = to_usize(before) + 1usize }
+      let stop = data.find_byte(hit, len, 10u8)
+      if data.regex_matches(start, stop, inout s.matchers[0]) { return hit }
+      if stop >= len { return len }
+      scan = stop + 1usize
+      misses = 0
+      continue
+    }
+    if data.split_matches(hit, lit.len(), len, inout s.split_matchers, s.opts.split_before, s.opts.split_after) {
+      return hit
+    }
+    misses += 1
+    previous = hit
+    scan = hit + 1usize
+  }
+  len
+}
+
+fn matches_regex(
+  ref data: Buf, from: USize, to: USize, inout s: Search
+) -> Bool {
+  var i = 0usize
+  while i < s.opts.regex_prefixes.len() {
+    let prefix = s.opts.regex_prefixes[i]
+    if prefix.len() > 0usize {
+      let hit = if s.opts.insensitive {
+        find_ascii_case_literal(data, from, to, prefix, s.opts.prefix_pairs[2usize * i])
+      } else {
+        data.find_lit(from, to, prefix, s.opts.prefix_pairs[2usize * i], s.opts.prefix_pairs[2usize * i + 1usize])
+      }
+      if hit >= to {
+        i += 1usize
+        continue
+      }
+    }
+    if s.opts.insensitive {
+      let text = data.to_string(from, to).to_lower()
+      if (inout s.matchers[i]).is_match(text) { return true }
+    } else if data.regex_matches(from, to, inout s.matchers[i]) {
+      return true
+    }
+    i += 1usize
+  }
+  false
+}
+
+/* Earliest occurrence at or after `from` of any needle. `cache[i]` holds
+   1 + the last answer for needle i, still exact while it is >= from, so an
+   absent or distant needle is not rescanned for every nearer hit. */
+fn earliest_hit(
+  ref data: Buf, from: USize, end: USize, ref needles: List[Bytes], ref pairs: List[USize],
+  insensitive: Bool, inout cache: List[USize]
+) -> USize {
+  var first = end
+  var i = 0usize
+  while i < needles.len() {
+    var hit = end
+    if cache[i] != 0usize && cache[i] - 1usize >= from {
+      hit = cache[i] - 1usize
+    } else {
+      if insensitive {
+        hit = find_ascii_case_literal(data, from, end, needles[i], pairs[2usize * i])
+      } else {
+        hit = data.find_lit(from, end, needles[i], pairs[2usize * i], pairs[2usize * i + 1usize])
+      }
+      cache[i] = hit + 1usize
+    }
+    if hit < first { first = hit }
+    i += 1usize
+  }
+  first
+}
+
+/* Matching lines in data[0, len) for `search_fixed_file` kinds, stopping
+   once `max` lines matched (negative: no limit). `len` must end a line. */
+fn count_lines(ref data: Buf, len: USize, kind: Int, inout s: Search, max: Int) -> Int {
+  if max == 0 { return 0 }
+  if kind == 2 && s.matchers.len() == 1usize {
+    return data.count_regex_lines(0usize, len, inout s.matchers[0], max)
+  }
+  if kind == 0 && s.opts.fixed_bytes.len() == 1usize {
+    return data.count_literal_lines(len, s.opts.fixed_bytes[0], s.opts.fixed_pairs[0], s.opts.fixed_pairs[1], s.opts.insensitive, max)
+  }
+  var cache: List[USize] = List.empty()
+  let needle_count = if kind == 0 { s.opts.fixed_bytes.len() } else { s.opts.regex_prefixes.len() }
+  for _ in 0usize..needle_count { cache.push(0usize) }
+  var count = 0
+  var cursor = 0usize
+  while cursor < len {
+    var hit = len
+    if kind == 1 && s.opts.split {
+      hit = split_hit(data, cursor, len, inout s)
+    } else if kind == 1 {
+      hit = earliest_hit(data, cursor, len, s.opts.regex_prefixes, s.opts.prefix_pairs, s.opts.insensitive, inout cache)
+    } else if kind == 2 {
+      var m = 0usize
+      while m < s.matchers.len() {
+        if cache[m] == 0usize || cache[m] - 1usize < cursor {
+          let at = data.first_regex_line(cursor, len, inout s.matchers[m])
+          cache[m] = at + 1usize
+        }
+        if cache[m] - 1usize < hit { hit = cache[m] - 1usize }
+        m += 1usize
+      }
+    } else {
+      hit = earliest_hit(data, cursor, len, s.opts.fixed_bytes, s.opts.fixed_pairs, s.opts.insensitive, inout cache)
+    }
+    if hit >= len { break }
+    let line_end = data.find_byte(hit, len, 10u8)
+    if kind == 1 && !s.opts.split {
+      let before = data.rfind_byte(cursor, hit, 10u8)
+      var start = cursor
+      if before >= 0 { start = to_usize(before) + 1usize }
+      if !matches_regex(data, start, line_end, inout s) {
+        if line_end >= len { break }
+        cursor = line_end + 1usize
+        continue
+      }
+    }
+    count += 1
+    if max >= 0 && count >= max { break }
+    if line_end >= len { break }
+    cursor = line_end + 1usize
+  }
+  count
+}
+
+fn short_literals(kind: Int, ref o: Options) -> Bool {
+  kind == 0 && !o.number && !o.insensitive && o.fixed_bytes.len() > 0usize && o.fixed_bytes.len() <= 3usize
+}
+
+/* Common literal and short alternation searches keep up to three
+   independent cursors. A distant hit remains valid until its line has
+   been printed. Each scan advances monotonically within this window. */
+fn print_literals(
+  ref label: String, ref data: Buf, end: USize, ref needles: List[Bytes], ref pairs: List[USize],
+  show: Bool, null: Bool, max: Int, inout output: Buf
+) io -> Int {
+  if max == 0 || end == 0usize { return 0 }
+  let n = needles.len()
+  var a = data.find_lit(0usize, end, needles[0], pairs[0], pairs[1])
+  var b = end
+  var c = end
+  if n > 1usize { b = data.find_lit(0usize, end, needles[1], pairs[2], pairs[3]) }
+  if n > 2usize { c = data.find_lit(0usize, end, needles[2], pairs[4], pairs[5]) }
+  var count = 0
+  var cursor = 0usize
+  loop {
+    var hit = a
+    if b < hit { hit = b }
+    if c < hit { hit = c }
+    if hit >= end { break }
+    let stop = data.find_byte(hit, end, 10u8)
+    let before = data.rfind_byte(cursor, hit, 10u8)
+    let start = if before < 0 { cursor } else { to_usize(before) + 1usize }
+    (inout output).push_record(label, show, null, data, start, stop)
+    count += 1
+    if stop >= end || (max >= 0 && count >= max) { break }
+    cursor = stop + 1usize
+    if a < cursor { a = data.find_lit(cursor, end, needles[0], pairs[0], pairs[1]) }
+    if b < cursor { b = data.find_lit(cursor, end, needles[1], pairs[2], pairs[3]) }
+    if c < cursor { c = data.find_lit(cursor, end, needles[2], pairs[4], pairs[5]) }
+  }
+  count
+}
+
+/* Line-oriented search driven by hits instead of per-line calls. `kind` 0:
+   fixed strings. 1: regexes with a required literal; only lines holding a
+   literal hit reach the regex engine. 2: the regex DFA itself runs across the
+   buffer and reports whole matching lines. */
+fn search_fixed_file(label: String, ref data: Buf, kind: Int, inout s: Search) io -> Unit {
+  var cursor = 0usize
+  var number = 1
+  var count = 0
+  let len = data.len()
+  if s.opts.mode > 0 {
+    let limit = if s.opts.mode == 3 { s.opts.max } else { 1 }
+    count = count_lines(data, len, kind, inout s, limit)
+    report_count(label, count, inout s)
+    return
+  }
+  if s.capture && short_literals(kind, s.opts) {
+    let needles = s.opts.fixed_bytes
+    let pairs = s.opts.fixed_pairs
+    count = print_literals(label, data, len, needles, pairs, s.show_path, s.opts.null, s.opts.max, inout s.out)
+    if count > 0 { s.found = true }
+    return
+  }
+  let direct = s.capture || s.buffered
+  var output = Buf.new(16usize)
+  var cache: List[USize] = List.empty()
+  let needle_count = if kind == 0 { s.opts.fixed_bytes.len() } else { s.opts.regex_prefixes.len() }
+  let single = kind == 0 && needle_count == 1usize && !s.opts.insensitive
+  if !single {
+    for _ in 0usize..needle_count { cache.push(0usize) }
+  }
+  loop {
+    var hit = len
+    if single {
+      hit = data.find_lit(cursor, len, s.opts.fixed_bytes[0], s.opts.fixed_pairs[0], s.opts.fixed_pairs[1])
+    } else if kind == 1 && s.opts.split {
+      hit = split_hit(data, cursor, len, inout s)
+    } else if kind == 1 {
+      hit = earliest_hit(data, cursor, len, s.opts.regex_prefixes, s.opts.prefix_pairs, s.opts.insensitive, inout cache)
+    } else if kind == 2 {
+      var m = 0usize
+      while m < s.matchers.len() {
+        if cache[m] == 0usize || cache[m] - 1usize < cursor {
+          let at = data.first_regex_line(cursor, len, inout s.matchers[m])
+          cache[m] = at + 1usize
+        }
+        if cache[m] - 1usize < hit { hit = cache[m] - 1usize }
+        m += 1usize
+      }
+    } else {
+      hit = earliest_hit(data, cursor, len, s.opts.fixed_bytes, s.opts.fixed_pairs, s.opts.insensitive, inout cache)
+    }
+    if hit >= len { break }
+    if kind == 1 && !s.opts.split {
+      let before = data.rfind_byte(cursor, hit, 10u8)
+      var start = cursor
+      if before >= 0 { start = to_usize(before) + 1usize }
+      let stop = data.find_byte(hit, len, 10u8)
+      if !matches_regex(data, start, stop, inout s) {
+        if s.opts.number { number += to_int(data.count_byte(cursor, start, 10u8)) + 1 }
+        if stop >= len { break }
+        cursor = stop + 1usize
+        continue
+      }
+    }
+    count += 1
+    let line_end = data.find_byte(hit, len, 10u8)
+    let previous = data.rfind_byte(cursor, hit, 10u8)
+    var line_start = cursor
+    if previous >= 0 {
+      line_start = to_usize(previous) + 1usize
+      if s.opts.number { number += to_int(data.count_byte(cursor, line_start, 10u8)) }
+    }
+    if direct {
+      put_line(inout s.out, label, number, data, line_start, line_end, s.show_path, s.opts.number, s.opts.null)
+      if s.buffered && s.out.len() >= 65536usize { flush_out(inout s) }
+    } else {
+      put_line(inout output, label, number, data, line_start, line_end, s.show_path, s.opts.number, s.opts.null)
+      if output.len() >= 65536usize {
+        emit_buf(output, inout s)
+        (inout output).clear()
+      }
+    }
+    if s.opts.max >= 0 && count >= s.opts.max { break }
+    if line_end >= len { break }
+    cursor = line_end + 1usize
+    number += 1
+  }
+  if output.len() > 0usize { emit_buf(output, inout s) }
+  report_count(label, count, inout s)
+}
+
+/* Append one `path:number:line` output record. */
+fn put_line(inout out: Buf, ref label: String, number: Int, ref data: Buf, from: USize, to: USize, path: Bool, numbered: Bool, null: Bool) io -> Unit {
+  if !numbered {
+    (inout out).push_record(label, path, null, data, from, to)
+    return
+  }
+  if path {
+    (inout out).push_str(label)
+    let separator = if null { "\0" } else { ":" }
+    (inout out).push_str(separator)
+  }
+  if numbered { (inout out).push_str("{number}:") }
+  (inout out).push_slice(data, from, to)
+  (inout out).push_byte(10u8)
+}
+
+fn report_count(label: String, count: Int, inout s: Search) io -> Unit {
+  if count > 0 && s.opts.mode != 2 { s.found = true }
+  if s.opts.mode == 1 && count > 0 { path_output(label, inout s) }
+  if s.opts.mode == 2 && count == 0 {
+    path_output(label, inout s)
+    s.found = true
+  }
+  if (s.opts.mode == 3 || s.opts.mode == 6) && (count > 0 || s.opts.include_zero) {
+    var output = Buf.new(64usize)
+    if s.show_path {
+      (inout output).push_str(label)
+      let separator = if s.opts.null { "\0" } else { ":" }
+      (inout output).push_str(separator)
+    }
+    (inout output).push_str("{count}\n")
+    emit_buf(output, inout s)
+  }
+}
+
+/* Scan nonempty literals in the original bytes. Only starts before 'limit'
+   may be committed. A selected match can extend beyond it, so return the
+   first unconsumed byte as well as the count. */
+fn fixed_hits(
+  ref label: String, number: Int, ref data: Buf, from: USize, to: USize,
+  limit: USize, inout out: Buf, ref s: Search
+) io -> (Int, USize) {
+  let single = s.opts.fixed_bytes.len() == 1usize
+  let printing = s.opts.mode == 0
+  if single && !printing && s.opts.fixed_bytes[0].len() == 1usize {
+    let c = s.opts.fixed_bytes[0][0]
+    var count = data.count_byte(from, limit, c)
+    let upper = ascii_upper(c)
+    if s.opts.insensitive && c != upper { count += data.count_byte(from, limit, upper) }
+    return (to_int(count), limit)
+  }
+  var cache: List[USize] = List.empty()
+  if !single {
+    for _ in 0usize..s.opts.fixed_bytes.len() { cache.push(0usize) }
+  }
+  var cursor = from
+  var count = 0
+  while cursor < limit {
+    var hit = to
+    var index = 0usize
+    if single {
+      if s.opts.insensitive {
+        hit = data.find_case_lit(cursor, to, s.opts.fixed_bytes[0], s.opts.fixed_pairs[0])
+      } else {
+        hit = data.find_lit(cursor, to, s.opts.fixed_bytes[0], s.opts.fixed_pairs[0], s.opts.fixed_pairs[1])
+      }
+    } else {
+      hit = earliest_hit(data, cursor, to, s.opts.fixed_bytes, s.opts.fixed_pairs, s.opts.insensitive, inout cache)
+      if hit >= limit { break }
+      // Equal starts are resolved in pattern argument order.
+      while cache[index] != hit + 1usize { index += 1usize }
+    }
+    if hit >= limit { break }
+    cursor = hit + s.opts.fixed_bytes[index].len()
+    if printing { emit_span(label, number, data, from, to, hit, cursor, inout out, s) }
+    count += 1
+  }
+  if cursor < limit { cursor = limit }
+  (count, cursor)
+}
+
+/* Count-style search in 256 KiB reads. Unlimited literal occurrence counts
+   can ignore line boundaries because no literal contains a newline. */
+fn search_stream(fd: Int, path: String, kind: Int, inout s: Search) io -> Unit {
+  var data = Buf.new(524288usize)
+  var count = 0
+  var overlap = 0usize
+  if s.opts.mode == 6 {
+    for p in s.opts.fixed_bytes {
+      if p.len() > overlap { overlap = p.len() - 1usize }
+    }
+  }
+  var unused = Buf.new(16usize)
+  loop {
+    let old_len = data.len()
+    let rc = read_some(fd, inout data, 262144usize)
+    if rc < 0 {
+      search_error(path + ": " + errno_message(rc), inout s)
+      return
+    }
+    if !s.opts.text && data.find_byte(old_len, data.len(), 0u8) < data.len() { return }
+    if s.opts.mode == 6 {
+      // Wait until every competing needle at a given start has enough
+      // input to resolve a tie, even across short reads and pipe writes.
+      if rc != 0 && data.len() <= overlap { continue }
+      let limit = if rc == 0 { data.len() } else { data.len() - overlap }
+      let (hits, consumed) = fixed_hits(path, 0, data, 0usize, data.len(), limit, inout unused, s)
+      count += hits
+      if rc == 0 { break }
+      (inout data).discard_prefix(consumed)
+      continue
+    }
+    let last_newline = data.rfind_byte(old_len, data.len(), 10u8)
+    var end = 0usize
+    if rc == 0 { end = data.len() }
+    else if last_newline >= 0 { end = to_usize(last_newline) + 1usize }
+    var limit = 1 - count
+    if s.opts.mode == 3 { limit = -1 }
+    if s.opts.mode == 3 && s.opts.max >= 0 { limit = s.opts.max - count }
+    count += count_lines(data, end, kind, inout s, limit)
+    if rc == 0 { break }
+    // Keep only the unfinished line, including patterns crossing read boundaries.
+    if count > 0 && (s.opts.mode != 3 || (s.opts.max >= 0 && count >= s.opts.max)) {
+      (inout data).discard_prefix(data.len())
+    } else if end > 0usize { (inout data).discard_prefix(end) }
+  }
+  report_count(path, count, inout s)
+}
+
+/* Search an unprefixed, line-aligned file range. Keep results private until
+   every range has passed the binary check. A short read, a moved boundary,
+   or an unusually long line requests a retry through the ordinary reader.
+   Returns 0 for success, 1 to skip a binary file and 2 to retry. */
+fn literal_range(
+  fd: Int, from: USize, to: USize, last: Bool, text: Bool,
+  ref needles: List[Bytes], ref pairs: List[USize], inout chunks: List[String]
+) io -> Int {
+  var data = Buf.new(524288usize)
+  var out = Buf.new(65536usize)
+  var offset = from
+  while offset < to {
+    let want = if to - offset > 262144usize { 262144usize } else { to - offset }
+    let previous = data.len()
+    if read_at(fd, inout data, want, offset) != to_int(want) { return 2 }
+    let n = data.len()
+    if !text && data.find_byte(previous, n, 0u8) < n { return 1 }
+    offset += want
+    var end = n
+    if offset < to {
+      let newline = data.rfind_byte(previous, n, 10u8)
+      if newline < 0 {
+        if n >= 1048576usize { return 2 }
+        continue
+      }
+      end = to_usize(newline) + 1usize
+    } else if !last && data.byte(n - 1usize) != 10u8 { return 2 }
+    let _ = print_literals("", data, end, needles, pairs, false, false, -1, inout out)
+    if out.len() >= 262144usize { (inout chunks).push((inout out).take_string()) }
+    (inout data).discard_prefix(end)
+  }
+  if out.len() > 0usize { (inout chunks).push((inout out).take_string()) }
+  0
+}
+
+/* Partition a large regular file at nearby line breaks. Only pread is used
+   here, leaving the fd at zero if the file changes or splitting fails. */
+fn parallel_literals(fd: Int, size: USize, inout scratch: Buf, inout s: Search) io -> Bool {
+  // Use the caller for the first range. A worker gets at least 2 MiB
+  // of work, so smaller files avoid thread creation entirely.
+  var workers = to_usize(s.opts.threads)
+  if workers > size / 2097152usize { workers = size / 2097152usize }
+  if workers < 1usize { workers = 1usize }
+  var cuts: List[USize] = List.empty()
+  (inout cuts).push(0usize)
+  for i in 1usize..workers {
+    let offset = (size / workers) * i
+    (inout scratch).clear()
+    if read_at(fd, inout scratch, 4096usize, offset) != 4096 { return false }
+    let newline = scratch.find_byte(0usize, scratch.len(), 10u8)
+    if newline == scratch.len() { return false }
+    (inout cuts).push(offset + newline + 1usize)
+  }
+  (inout cuts).push(size)
+  let needles = s.opts.fixed_bytes
+  let pairs = s.opts.fixed_pairs
+  let text = s.opts.text
+  var handles: List[Thread] = List.empty()
+  var queues: List[SyncChannel[List[String]]] = List.empty()
+  for i in 1usize..workers {
+    let from = cuts[i]
+    let to = cuts[i + 1usize]
+    let queue: SyncChannel[List[String]] = SyncChannel.new(1usize)
+    let handle = Thread.start_io(fn() -> Int {
+      var chunks: List[String] = List.empty()
+      let rc = literal_range(fd, from, to, to == size, text, needles, pairs, inout chunks)
+      if rc == 0 && !queue.send(chunks) { return 2 }
+      rc
+    })
+    (inout handles).push(handle)
+    (inout queues).push(queue)
+  }
+  var first: List[String] = List.empty()
+  var status = literal_range(fd, 0usize, cuts[1], workers == 1usize, text, needles, pairs, inout first)
+  for handle in handles {
+    let rc = handle.join()
+    // Retry takes precedence over a binary verdict from a different range.
+    if rc != 0 && (status == 0 || rc != 1) { status = rc }
+  }
+  for queue in queues { queue.close() }
+  if status == 1 { return true }
+  (inout scratch).clear()
+  if status != 0 || read_at(fd, inout scratch, 1usize, size) != 0 { return false }
+  for part in first {
+    emit(part, inout s)
+    s.found = true
+  }
+  for queue in queues {
+    match queue.recv() {
+      .some(chunks) {
+        for part in chunks {
+          emit(part, inout s)
+          s.found = true
+        }
+      }
+      .none { search_error("missing search result", inout s) }
+    }
+  }
+  true
+}
+
+/* Next match of pattern `k` in `text` starting at or after `pos`, stored as
+   [start, end) in `span`; false when there is none. */
+fn next_match(k: USize, text: String, pos: USize, ref s: Search, inout span: [USize; 2]) -> Bool {
+  let len = text.len()
+  if !s.opts.word || s.opts.whole {
+    var found: Option[Match] = Option.none
+    if pos == 0usize { found = s.regexes[k].find(text) }
+    else { found = s.regexes[k].find_at(text, pos) }
+    match found {
+      .some(m) {
+        span[0] = m.start
+        span[1] = m.end
+        return true
+      }
+      .none { return false }
+    }
+  }
+  /* The -w regexes consume the neighbouring non-word bytes; recover the inner
+     match. Resuming searches start one byte early so that byte can serve as
+     the leading boundary without being part of a new match. */
+  var base = if pos == 0usize { 0usize } else { pos - 1usize }
+  if base < len && (text.byte_at(base) & 192u8) == 128u8 { base = pos }
+  var found: Option[Match] = Option.none
+  if pos == 0usize { found = s.regexes[k].find(text) }
+  else { found = s.opts.conts[k].find_at(text, base) }
+  var ts = 0usize
+  var te = 0usize
+  match found {
+    .some(m) {
+      ts = m.start
+      te = m.end
+    }
+    .none { return false }
+  }
+  let at_start = pos == 0usize && ts == 0usize
+  var a = 0
+  while a < 2 {
+    let inner_start = if a == 0 { ts } else { ts + 1usize }
+    a += 1
+    if a == 1 && !at_start { continue }
+    var z = 0
+    while z < 2 {
+      if z > 0 && te == 0usize { break }
+      let inner_end = if z == 0 { te } else { te - 1usize }
+      z += 1
+      if z == 1 && te != len { continue }
+      if inner_start > inner_end || inner_end > len { continue }
+      if inner_start > 0usize && word_byte(text.byte_at(inner_start - 1usize)) { continue }
+      if inner_end < len && word_byte(text.byte_at(inner_end)) { continue }
+      // Removing the trailing separator creates a false end of input for
+      // the full-match check. In particular, -w '$' on "." must match
+      // only after the dot, never the empty prefix before it.
+      let variant = if inner_end == len { 0usize } else { 1usize }
+      if s.opts.fulls[k * 2usize + variant].is_full_match(text.slice(inner_start, inner_end)) {
+        span[0] = inner_start
+        span[1] = inner_end
+        return true
+      }
+    }
+  }
+  span[0] = ts + 1usize
+  if at_start { span[0] = ts }
+  span[1] = te
+  if span[0] > te { span[0] = te }
+  true
+}
+
+/* Count or emit non-overlapping matches in order. Keep offsets relative to
+   the original line so anchors remain valid and dense matches do not copy
+   a shrinking suffix at every step. */
+fn rich_line(label: String, number: Int, ref data: Buf, from: USize, to: USize, inout out: Buf, ref s: Search) io -> Int {
+  let printing = s.opts.mode == 0
+  if s.opts.invert || s.opts.whole || (printing && !s.opts.only && !s.opts.vimgrep) {
+    if printing { emit_span(label, number, data, from, to, from, to, inout out, s) }
+    return 1
+  }
+  if s.opts.fixed {
+    let (count, _) = fixed_hits(label, number, data, from, to, to, inout out, s)
+    return count
+  }
+  var text = data.to_string(from, to)
+  if s.opts.insensitive { text = text.to_lower() }
+  let len = text.len()
+  var pos = 0usize
+  var last = 0usize
+  var count = 0
+  var span: [USize; 2] = [0usize; 2]
+  while pos <= len {
+    // An empty match advances one UTF-8 character, even for multibyte text.
+    while pos < len && (text.byte_at(pos) & 192u8) == 128u8 { pos += 1usize }
+    var best_start = len + 1usize
+    var best_end = 0usize
+    var k = 0usize
+    while k < s.regexes.len() {
+      if next_match(k, text, pos, s, inout span) && span[0] < best_start {
+        best_start = span[0]
+        best_end = span[1]
+      }
+      k += 1usize
+    }
+    if best_start > len { break }
+    if best_end == best_start && count > 0 && best_start == last {
+      pos = best_start + 1usize
+      continue
+    }
+    if printing { emit_span(label, number, data, from, to, from + best_start, from + best_end, inout out, s) }
+    count += 1
+    last = best_end
+    pos = best_end
+    if best_end == best_start { pos = best_end + 1usize }
+  }
+  count
+}
+
+fn line_prefix(label: String, number: Int, separator: String, inout out: Buf, ref s: Search) io -> Unit {
+  if s.show_path {
+    (inout out).push_str(label)
+    let after_path = if s.opts.null { "\0" } else { separator }
+    (inout out).push_str(after_path)
+  }
+  if s.opts.number {
+    (inout out).push_str("{number}")
+    (inout out).push_str(separator)
+  }
+}
+
+fn compile_capture_parts(pattern: String) -> List[CapturePart] {
+  var pieces: List[CapturePart] = List.empty()
+  var start = 0usize
+  var i = 0usize
+  var bracket = false
+  var inside = false
+  var saw_capture = false
+  while i < pattern.len() {
+    let c = pattern.byte_at(i)
+    i += 1usize
+    if c == 92u8 {
+      if i < pattern.len() { i += 1usize }
+      continue
+    }
+    if c == 91u8 { bracket = true; continue }
+    if c == 93u8 { bracket = false; continue }
+    if bracket { continue }
+    if c == 40u8 {
+      if inside { return List.empty() }
+      let before = pattern.slice(start, i - 1usize)
+      if !before.is_empty() {
+        match Regex.try_compile(before) {
+          .ok(re) { (inout pieces).push(CapturePart(capture: false, re: re)) }
+          .err(_) { return List.empty() }
+        }
+      }
+      start = i
+      inside = true
+    } else if c == 41u8 && inside {
+      let group = pattern.slice(start, i - 1usize)
+      if i < pattern.len() && "*+?{".contains(pattern.slice(i, i + 1usize)) { return List.empty() }
+      match Regex.try_compile(group) {
+        .ok(re) { (inout pieces).push(CapturePart(capture: true, re: re)) }
+        .err(_) { return List.empty() }
+      }
+      saw_capture = true
+      start = i
+      inside = false
+    }
+  }
+  if !saw_capture || inside { return List.empty() }
+  let tail = pattern.slice(start, pattern.len())
+  if !tail.is_empty() {
+    match Regex.try_compile(tail) {
+      .ok(re) { (inout pieces).push(CapturePart(capture: false, re: re)) }
+      .err(_) { return List.empty() }
+    }
+  }
+  pieces
+}
+
+fn recover_captures(ref parts: List[CapturePart], original: String, folded: String) -> List[String] {
+  var groups: List[String] = List.empty()
+  if parts.is_empty() { return groups }
+  var pos = 0usize
+  for part in parts {
+    let tail = folded.slice(pos, folded.len())
+    match part.re.find(tail) {
+      .none { return List.empty() }
+      .some(m) {
+        if m.start != 0usize { return List.empty() }
+        if part.capture {
+          (inout groups).push(original.slice(pos, pos + m.end))
+        }
+        pos += m.end
+      }
+    }
+  }
+  if pos != folded.len() { return List.empty() }
+  groups
+}
+
+fn expand_replacement(matched: String, ref s: Search) -> String {
+  let tmpl = s.opts.replace
+  if !tmpl.contains("$") { return tmpl }
+  var groups: List[String] = List.empty()
+  if !s.opts.capture_parts.is_empty() {
+    let folded = if s.opts.insensitive { matched.to_lower() } else { matched }
+    groups = recover_captures(s.opts.capture_parts, matched, folded)
+  }
+  var out = ""
+  var i = 0usize
+  let n = tmpl.len()
+  while i < n {
+    let c = tmpl.byte_at(i)
+    if c != 36u8 || i + 1usize >= n {
+      out = out + tmpl.slice(i, i + 1usize)
+      i += 1usize
+      continue
+    }
+    let next = tmpl.byte_at(i + 1usize)
+    if next == 36u8 {
+      out = out + "$"
+      i += 2usize
+      continue
+    }
+    if next == 123u8 {
+      var j = i + 2usize
+      while j < n && tmpl.byte_at(j) != 125u8 { j += 1usize }
+      if j < n {
+        let name = tmpl.slice(i + 2usize, j)
+        if name == "0" {
+          out = out + matched
+          i = j + 1usize
+          continue
+        }
+        if let idx = name.parse_int() {
+          if idx > 0 && to_usize(idx) <= groups.len() {
+            out = out + groups[to_usize(idx - 1)]
+          }
+          i = j + 1usize
+          continue
+        }
+      }
+      out = out + "$"
+      i += 1usize
+      continue
+    }
+    if next >= 48u8 && next <= 57u8 {
+      var j = i + 1usize
+      while j < n && tmpl.byte_at(j) >= 48u8 && tmpl.byte_at(j) <= 57u8 { j += 1usize }
+      let digits = tmpl.slice(i + 1usize, j)
+      if digits == "0" {
+        out = out + matched
+      } else if let idx = digits.parse_int() {
+        if idx > 0 && to_usize(idx) <= groups.len() {
+          out = out + groups[to_usize(idx - 1)]
+        }
+      }
+      i = j
+      continue
+    }
+    out = out + "$"
+    i += 1usize
+  }
+  out
+}
+
+fn collect_line_spans(
+  ref data: Buf, from: USize, to: USize, ref s: Search,
+  inout starts: List[USize], inout ends: List[USize]
+) io -> Unit {
+  if s.opts.invert { return }
+  if s.opts.whole {
+    (inout starts).push(from)
+    (inout ends).push(to)
+    return
+  }
+  if s.opts.fixed {
+    let single = s.opts.fixed_bytes.len() == 1usize
+    var cache: List[USize] = List.empty()
+    if !single {
+      for _ in 0usize..s.opts.fixed_bytes.len() { (inout cache).push(0usize) }
+    }
+    var cursor = from
+    while cursor < to {
+      var hit = to
+      var index = 0usize
+      if single {
+        if s.opts.insensitive {
+          hit = data.find_case_lit(cursor, to, s.opts.fixed_bytes[0], s.opts.fixed_pairs[0])
+        } else {
+          hit = data.find_lit(cursor, to, s.opts.fixed_bytes[0], s.opts.fixed_pairs[0], s.opts.fixed_pairs[1])
+        }
+      } else {
+        hit = earliest_hit(data, cursor, to, s.opts.fixed_bytes, s.opts.fixed_pairs, s.opts.insensitive, inout cache)
+        if hit >= to { break }
+        while cache[index] != hit + 1usize { index += 1usize }
+      }
+      if hit >= to { break }
+      let stop = hit + s.opts.fixed_bytes[index].len()
+      (inout starts).push(hit)
+      (inout ends).push(stop)
+      cursor = stop
+    }
+    return
+  }
+  var text = data.to_string(from, to)
+  if s.opts.insensitive { text = text.to_lower() }
+  let len = text.len()
+  var pos = 0usize
+  var last = 0usize
+  var count = 0
+  var span: [USize; 2] = [0usize; 2]
+  while pos <= len {
+    while pos < len && (text.byte_at(pos) & 192u8) == 128u8 { pos += 1usize }
+    var best_start = len + 1usize
+    var best_end = 0usize
+    var k = 0usize
+    while k < s.regexes.len() {
+      if next_match(k, text, pos, s, inout span) && span[0] < best_start {
+        best_start = span[0]
+        best_end = span[1]
+      }
+      k += 1usize
+    }
+    if best_start > len { break }
+    if best_end == best_start && count > 0 && best_start == last {
+      pos = best_start + 1usize
+      continue
+    }
+    (inout starts).push(from + best_start)
+    (inout ends).push(from + best_end)
+    count += 1
+    last = best_end
+    pos = best_end
+    if best_end == best_start { pos = best_end + 1usize }
+  }
+}
+
+fn push_replaced_line(ref data: Buf, from: USize, to: USize, ref starts: List[USize], ref ends: List[USize], inout out: Buf, ref s: Search) io -> Unit {
+  var cursor = from
+  for i in 0usize..starts.len() {
+    let ms = starts[i]
+    let me = ends[i]
+    if ms > cursor { (inout out).push_slice(data, cursor, ms) }
+    let repl = expand_replacement(data.to_string(ms, me), s)
+    (inout out).push_str(repl)
+    cursor = me
+  }
+  if cursor < to { (inout out).push_slice(data, cursor, to) }
+}
+
+fn json_begin(label: String, inout out: Buf) io -> Unit {
+  let pq = label.json_quote()
+  (inout out).push_str("{\"type\":\"begin\",\"data\":{\"path\":{\"text\":" + pq + "}}}\n")
+}
+
+fn json_match_line(
+  label: String, number: Int, ref data: Buf, from: USize, to: USize,
+  ref starts: List[USize], ref ends: List[USize], inout out: Buf, ref s: Search
+) io -> Unit {
+  let line_end = if to < data.len() { to + 1usize } else { to }
+  let pq = label.json_quote()
+  let lq = data.to_string(from, line_end).json_quote()
+  (inout out).push_str("{\"type\":\"match\",\"data\":{\"path\":{\"text\":" + pq + "},\"lines\":{\"text\":" + lq + "},\"line_number\":{number},\"absolute_offset\":{from},\"submatches\":[")
+  for i in 0usize..starts.len() {
+    if i > 0usize { (inout out).push_byte(44u8) }
+    let ms = starts[i]
+    let me = ends[i]
+    let rel_s = ms - from
+    let rel_e = me - from
+    let mtext = data.to_string(ms, me)
+    let mq = mtext.json_quote()
+    if s.opts.has_replace {
+      let rq = expand_replacement(mtext, s).json_quote()
+      (inout out).push_str("{\"match\":{\"text\":" + mq + "},\"replacement\":{\"text\":" + rq + "},\"start\":{rel_s},\"end\":{rel_e}}")
+    } else {
+      (inout out).push_str("{\"match\":{\"text\":" + mq + "},\"start\":{rel_s},\"end\":{rel_e}}")
+    }
+  }
+  (inout out).push_str("]}}\n")
+}
+
+fn json_context_line(label: String, number: Int, ref data: Buf, from: USize, to: USize, inout out: Buf) io -> Unit {
+  let line_end = if to < data.len() { to + 1usize } else { to }
+  let pq = label.json_quote()
+  let lq = data.to_string(from, line_end).json_quote()
+  (inout out).push_str("{\"type\":\"context\",\"data\":{\"path\":{\"text\":" + pq + "},\"lines\":{\"text\":" + lq + "},\"line_number\":{number},\"absolute_offset\":{from},\"submatches\":[]" + "}}\n")
+}
+
+fn json_end(label: String, bytes_searched: USize, bytes_printed: USize, matched_lines: Int, matches: Int, inout out: Buf) io -> Unit {
+  let pq = label.json_quote()
+  (inout out).push_str("{\"type\":\"end\",\"data\":{\"path\":{\"text\":" + pq + "},\"binary_offset\":null,\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":1,\"searches_with_match\":1,\"bytes_searched\":{bytes_searched},\"bytes_printed\":{bytes_printed},\"matched_lines\":{matched_lines},\"matches\":{matches}" + "}}}\n")
+}
+
+fn emit_span(label: String, number: Int, ref data: Buf, from: USize, to: USize, start: USize, end: USize, inout out: Buf, ref s: Search) io -> Unit {
+  line_prefix(label, number, ":", inout out, s)
+  if s.opts.vimgrep {
+    let column = start - from + 1usize
+    (inout out).push_str("{column}:")
+    if s.opts.has_replace && !s.opts.invert {
+      var ss: List[USize] = List.empty()
+      var es: List[USize] = List.empty()
+      collect_line_spans(data, from, to, s, inout ss, inout es)
+      push_replaced_line(data, from, to, ss, es, inout out, s)
+    } else {
+      (inout out).push_slice(data, from, to)
+    }
+  } else if s.opts.has_replace && !s.opts.invert {
+    let repl = expand_replacement(data.to_string(start, end), s)
+    (inout out).push_str(repl)
+  } else { (inout out).push_slice(data, start, end) }
+  (inout out).push_byte(10u8)
+}
+
+fn context_line(label: String, number: Int, ref data: Buf, from: USize, to: USize, inout out: Buf, ref s: Search) io -> Unit {
+  if s.opts.json {
+    json_context_line(label, number, data, from, to, inout out)
+    return
+  }
+  line_prefix(label, number, "-", inout out, s)
+  (inout out).push_slice(data, from, to)
+  (inout out).push_byte(10u8)
+}
+
+/* Line search for context, -o, --vimgrep, --json, -r/--replace and --count-matches (mode 6). */
+fn search_rich(label: String, ref b: Buf, inout s: Search) io -> Unit {
+  let printing = s.opts.mode == 0
+  let before = if printing { s.opts.before } else { 0 }
+  let after = if printing { s.opts.after } else { 0 }
+  let separate = !s.opts.json && (before > 0 || after > 0)
+  var output = Buf.new(1024usize)
+  var start = 0usize
+  var number = 0
+  var count = 0
+  var lines = 0
+  var printed = 0
+  var after_left = 0
+  var draining = false
+  var json_begun = false
+  var json_matches = 0
+  var json_printed: USize = 0usize
+  while start < b.len() {
+    let end = b.find_byte(start, b.len(), 10u8)
+    number += 1
+    let matched = if s.opts.fixed { fixed_matches_line(b, start, end, s) } else { matches_regex(b, start, end, inout s) }
+    let selected = matched != s.opts.invert
+    if draining {
+      // rg finishes the last match's after-context once -m is reached.
+      if after_left <= 0 { break }
+      let before_out = output.len()
+      if selected {
+        if s.opts.json {
+          var ss: List[USize] = List.empty()
+          var es: List[USize] = List.empty()
+          collect_line_spans(b, start, end, s, inout ss, inout es)
+          json_match_line(label, number, b, start, end, ss, es, inout output, s)
+          json_matches += to_int(ss.len())
+        } else { let _ = rich_line(label, number, b, start, end, inout output, s) }
+      } else { context_line(label, number, b, start, end, inout output, s) }
+      json_printed += output.len() - before_out
+      printed = number
+      after_left -= 1
+    } else if selected {
+      lines += 1
+      s.found = true
+      if !printing {
+        count += rich_line(label, number, b, start, end, inout output, s)
+      } else {
+        let before_out = output.len()
+        if s.opts.json && !json_begun {
+          json_begin(label, inout output)
+          json_begun = true
+        }
+        var first = number - before
+        if first <= printed { first = printed + 1 }
+        if first < 1 { first = 1 }
+        if separate && (printed == 0 || first > printed + 1) { (inout output).push_str("--\n") }
+        var at = start
+        var back = number - first
+        while back > 0 {
+          let previous = b.rfind_byte(0usize, at - 1usize, 10u8)
+          at = 0usize
+          if previous >= 0 { at = to_usize(previous) + 1usize }
+          back -= 1
+        }
+        var n = first
+        while n < number {
+          let stop = b.find_byte(at, start, 10u8)
+          context_line(label, n, b, at, stop, inout output, s)
+          at = stop + 1usize
+          n += 1
+        }
+        if s.opts.json {
+          var ss: List[USize] = List.empty()
+          var es: List[USize] = List.empty()
+          collect_line_spans(b, start, end, s, inout ss, inout es)
+          json_match_line(label, number, b, start, end, ss, es, inout output, s)
+          json_matches += to_int(ss.len())
+        } else if s.opts.has_replace && !s.opts.only && !s.opts.vimgrep && !s.opts.invert {
+          var ss: List[USize] = List.empty()
+          var es: List[USize] = List.empty()
+          collect_line_spans(b, start, end, s, inout ss, inout es)
+          line_prefix(label, number, ":", inout output, s)
+          push_replaced_line(b, start, end, ss, es, inout output, s)
+          (inout output).push_byte(10u8)
+        } else {
+          let _ = rich_line(label, number, b, start, end, inout output, s)
+        }
+        json_printed += output.len() - before_out
+        printed = number
+        after_left = after
+      }
+      if s.opts.max >= 0 && lines >= s.opts.max {
+        if after_left <= 0 { break }
+        draining = true
+      }
+    } else if after_left > 0 {
+      let before_out = output.len()
+      context_line(label, number, b, start, end, inout output, s)
+      json_printed += output.len() - before_out
+      printed = number
+      after_left -= 1
+    }
+    if output.len() >= 65536usize {
+      emit_buf(output, inout s)
+      (inout output).clear()
+    }
+    start = end + 1usize
+  }
+  if s.opts.json && json_begun {
+    json_end(label, b.len(), json_printed, lines, json_matches, inout output)
+  }
+  if !printing { report_count(label, count, inout s) }
+  if output.len() > 0usize { emit_buf(output, inout s) }
+}
+
+/* -z: 1 for gzip, 2 for Zstandard, judged by file extension like rg. */
+fn compression(path: String) -> Int {
+  if path.ends_with(".gz") || path.ends_with(".tgz") { return 1 }
+  if path.ends_with(".zst") || path.ends_with(".zstd") { return 2 }
+  0
+}
+
+/* Replace the compressed file contents in `b` with the decompressed bytes. */
+fn decompress(path: String, kind: Int, inout b: Buf, inout s: Search) io -> Bool {
+  let raw = b.to_bytes(0usize, b.len())
+  let result = if kind == 1 { gzip_decompress(raw, ZIP_LIMIT) } else { zstd_decompress(raw, ZIP_LIMIT) }
+  match result {
+    .ok(data) {
+      (inout b).clear()
+      (inout b).push_bytes(data)
+      return true
+    }
+    .err(message) {
+      let format = if kind == 1 { "gzip" } else { "zstd" }
+      search_error(path + ": " + format + ": " + message, inout s)
+    }
+  }
+  false
+}
+
+// Upper bound on decompressed -z output, like std.compress's default.
+const ZIP_LIMIT: USize = 1073741824usize
+
+/* Search `name` opened relative to `dirfd`, reporting it as `path`. */
+fn search_file_at(dirfd: Int, name: String, path: String, discovered: Bool, inout b: Buf, inout s: Search) io -> Unit {
+  if s.opts.mode == 5 {
+    path_output(path, inout s)
+    s.found = true
+    return
+  }
+  if s.opts.max == 0 { return }
+  // Only an explicit dash means stdin. A walked file can be named "-".
+  let stdin = !discovered && path == "-"
+  let fd = if stdin { 0 } else { open_at(dirfd, name, false, discovered) }
+  if fd < 0 {
+    search_error(path + ": " + errno_message(fd), inout s)
+    return
+  }
+  var known_size = false
+  var file_size: USize = 0usize
+  if !stdin {
+    var st = stat_empty()
+    if fstat_fd(fd, inout st) == 0 && st.mode & S_IFMT == S_IFREG {
+      known_size = true
+      file_size = to_usize(st.size)
+    } else if discovered {
+      close_fd(fd)
+      search_error(path + ": no longer a regular file", inout s)
+      return
+    }
+  }
+  var has_empty_pattern = false
+  for i in 0usize..s.opts.fixed_bytes.len() {
+    if s.opts.fixed_bytes[i].len() == 0usize { has_empty_pattern = true }
+  }
+  let simple_fixed = s.opts.fixed && !s.opts.invert && !s.opts.whole && !has_empty_pattern
+  let compressed = if s.opts.zip && !stdin { compression(path) } else { 0 }
+  let label = if stdin { "<stdin>" } else { path }
+  var literal_regex = !s.opts.fixed && !s.opts.invert && s.opts.regex_prefixes.len() > 0usize
+  for prefix in s.opts.regex_prefixes {
+    if prefix.len() == 0usize { literal_regex = false }
+  }
+  let dfa_regex = !s.opts.fixed && !s.opts.invert && !s.opts.insensitive
+  var kind = -1
+  if simple_fixed { kind = 0 }
+  else if literal_regex { kind = 1 }
+  else if dfa_regex { kind = 2 }
+  if simple_fixed && s.opts.mode == 6 && s.opts.max < 0 && compressed == 0 && (!known_size || file_size > 1048576usize) {
+    search_stream(fd, label, kind, inout s)
+    if !stdin { close_fd(fd) }
+    return
+  }
+  if known_size && file_size > 1048576usize && kind >= 0 && !s.opts.rich && compressed == 0 {
+    if s.opts.mode > 0 {
+      search_stream(fd, path, kind, inout s)
+      close_fd(fd)
+      return
+    }
+    // Only the top-level, unprefixed single-file search can partition work.
+    // Directory workers already have a thread budget and hold prefixed output.
+    let single = !s.capture && !s.show_path && s.opts.paths.len() == 1usize && s.opts.max < 0
+    if single && short_literals(kind, s.opts) && parallel_literals(fd, file_size, inout b, inout s) {
+      close_fd(fd)
+      return
+    }
+  }
+  let probe_rich = known_size && file_size > 1048576usize && s.opts.rich && !s.opts.json && kind == 2 && s.opts.before <= 0 && s.opts.after <= 0 && s.matchers.len() == 1usize && compressed == 0
+  let run_length = if probe_rich { (ref s.matchers[0]).prefilter_run_length() } else { 0usize }
+  if run_length > 0usize {
+    let overlap = run_length - 1usize
+    let chunk_size = 262144usize
+    (inout b).clear()
+    var offset = 0usize
+    loop {
+      let want = chunk_size - b.len()
+      let rc = read_at(fd, inout b, want, offset)
+      if rc < 0 {
+        close_fd(fd)
+        search_error(path + ": " + errno_message(rc), inout s)
+        return
+      }
+      if rc == 0 {
+        close_fd(fd)
+        report_count(label, 0, inout s)
+        return
+      }
+      if s.opts.include_zero && !s.opts.text && b.find_byte(0usize, b.len(), 0u8) < b.len() {
+        close_fd(fd)
+        return
+      }
+      if b.regex_matches(0usize, b.len(), inout s.matchers[0]) { break }
+      offset += to_usize(rc)
+      // Start the next window with enough bytes to verify a run split by the read.
+      if b.len() > overlap { (inout b).discard_prefix(b.len() - overlap) }
+    }
+  }
+  let capacity = if known_size { file_size + 1usize } else { 65536usize }
+  (inout b).clear()
+  (inout b).reserve(capacity)
+  let rc = if known_size {
+    read_sized(fd, inout b, file_size)
+  } else {
+    read_all(fd, inout b, 0usize)
+  }
+  if !stdin { close_fd(fd) }
+  if rc < 0 {
+    search_error(path + ": " + errno_message(rc), inout s)
+    return
+  }
+  if compressed > 0 && !decompress(path, compressed, inout b, inout s) { return }
+  // Binary files are deliberately skipped, rather than claiming rg's binary reporting.
+  if !s.opts.text && b.find_byte(0usize, b.len(), 0u8) < b.len() { return }
+  if simple_fixed && s.opts.mode == 6 && s.opts.max < 0 {
+    var unused = Buf.new(16usize)
+    let (hits, _) = fixed_hits(label, 0, b, 0usize, b.len(), b.len(), inout unused, s)
+    report_count(label, hits, inout s)
+    return
+  }
+  if s.opts.rich {
+    search_rich(label, b, inout s)
+    return
+  }
+  if kind >= 0 {
+    search_fixed_file(label, b, kind, inout s)
+    return
+  }
+  var start = 0usize
+  var number = 0
+  var count = 0
+  var output = Buf.new(1024usize)
+  while start < b.len() {
+    let end = b.find_byte(start, b.len(), 10u8)
+    number += 1
+    let matched = if s.opts.fixed {
+      fixed_matches_line(b, start, end, s)
+    } else {
+      matches_regex(b, start, end, inout s)
+    }
+    let selected = matched != s.opts.invert
+    if selected {
+      count += 1
+      if s.opts.mode != 2 { s.found = true }
+      if s.opts.mode == 4 { return }
+      if s.opts.mode == 1 { break }
+      if s.opts.mode == 0 {
+        if s.show_path {
+          (inout output).push_str(label)
+          let separator = if s.opts.null { "\0" } else { ":" }
+          (inout output).push_str(separator)
+        }
+        if s.opts.number { (inout output).push_str("{number}:") }
+        (inout output).push_slice(b, start, end)
+        (inout output).push_byte(10u8)
+        if output.len() >= 65536usize {
+          emit_buf(output, inout s)
+          (inout output).clear()
+        }
+      }
+      if s.opts.max >= 0 && count >= s.opts.max { break }
+    }
+    start = end + 1usize
+  }
+  report_count(label, count, inout s)
+  if output.len() > 0usize { emit_buf(output, inout s) }
+}
+
+/* List one directory, apply ignore rules and globs, and return the surviving
+   entries in walk order. `rules` receives the rules for the subtree. */
+fn scan_dir(
+  parent: Int, name: String, base: String, inherited: List[Rule], git: Bool, depth: Int, inout s: Search,
+  inout rules: List[Rule], inout out: List[String], inout names: List[String],
+  inout dirs: List[Bool], inout scratch: Buf, inout dirfd: Int
+) io -> Bool {
+  if depth > 256 {
+    search_error(base + ": directory depth exceeds 256", inout s)
+    return false
+  }
+  rules = inherited
+  var entries: List[DirEnt] = List.empty()
+  dirfd = open_at(parent, name, true, depth > 0)
+  if dirfd < 0 {
+    search_error(base + ": " + errno_message(dirfd), inout s)
+    return false
+  }
+  let rc = read_dir_fd(dirfd, inout scratch, inout entries)
+  if rc < 0 {
+    search_error(base + ": " + errno_message(rc), inout s)
+    return false
+  }
+  // Plain directory-only levels need no rule lookups or file type filters.
+  // Sort the names directly and build the shared path prefix once.
+  if entries.len() >= 128usize && rules.len() == 0usize && s.opts.globs.len() == 0usize {
+    var plain = true
+    for i in 0usize..entries.len() {
+      if entries[i].kind != DT_DIR || entries[i].name.starts_with(".") {
+        plain = false
+        break
+      }
+    }
+    if plain {
+      for i in 0usize..entries.len() { (inout names).push(entries[i].name) }
+      if !s.opts.unordered { names = names.sort() }
+      var prefix = base
+      if base == "." { prefix = "" }
+      else if !base.ends_with("/") { prefix = base + "/" }
+      for i in 0usize..names.len() {
+        (inout out).push(prefix + names[i])
+        (inout dirs).push(true)
+      }
+      return git
+    }
+  }
+  /* The listing says which control files exist, so absent ones cost no syscalls. */
+  var has_git = false
+  var has_gitignore = false
+  var has_ignore = false
+  var has_rgignore = false
+  for entry in entries {
+    if entry.name.len() > 0usize && entry.name.byte_at(0usize) == 46u8 {
+      if entry.name == ".git" { has_git = true }
+      if entry.kind != DT_REG && entry.kind != DT_UNKNOWN { continue }
+      else if entry.name == ".gitignore" { has_gitignore = true }
+      else if entry.name == ".ignore" { has_ignore = true }
+      else if entry.name == ".rgignore" { has_rgignore = true }
+    }
+  }
+  let git_here = git || has_git
+  if s.opts.ignore {
+    if has_gitignore && (git_here || !s.opts.require_git) { load_rules(dirfd, base, ".gitignore", inout rules, inout s) }
+    if has_ignore { load_rules(dirfd, base, ".ignore", inout rules, inout s) }
+    if has_rgignore { load_rules(dirfd, base, ".rgignore", inout rules, inout s) }
+  }
+  if !s.opts.unordered && entries.len() > 1usize {
+    entries = entries.sort_by(fn(a: DirEnt, b: DirEnt) -> Bool { a.name < b.name })
+  }
+  for entry in entries {
+    if s.opts.mode == 4 && s.found { return git_here }
+    if !s.opts.hidden && entry.name.starts_with(".") { continue }
+    let path = join(base, entry.name)
+    var directory = entry.kind == DT_DIR
+    if entry.kind == DT_UNKNOWN {
+      var info = stat_empty()
+      let er = stat_path(path, false, inout info)
+      if er < 0 {
+        search_error(path + ": " + errno_message(er), inout s)
+        continue
+      }
+      let kind = info.mode & S_IFMT
+      directory = kind == S_IFDIR
+      if !directory && kind != S_IFREG { continue }
+    } else if !directory && entry.kind != DT_REG { continue }
+    var excluded = false
+    for rule in rules {
+      if rule_matches_entry(rule, path, entry.name, directory) { excluded = !rule.negated }
+    }
+    var positive = false
+    var included = false
+    for g in s.opts.globs {
+      let neg = g.starts_with("!")
+      let pattern = if neg { g.slice(1usize, g.len()) } else { g }
+      let dir_only = pattern.ends_with("/")
+      let p = if dir_only { pattern.slice(0usize, pattern.len() - 1usize) } else { pattern }
+      let r = Rule(base: ".", pattern: p, negated: false, directory: dir_only)
+      if !neg { positive = true }
+      if rule_matches_entry(r, path, entry.name, directory) {
+        excluded = neg
+        included = !neg
+      }
+    }
+    if excluded { continue }
+    if !directory && !included && !type_selected(entry.name, s) { continue }
+    if directory || !positive || included {
+      (inout out).push(path)
+      (inout names).push(entry.name)
+      (inout dirs).push(directory)
+    }
+  }
+  git_here
+}
+
+/* -t / -T filters for walked files; -T wins when both match. */
+fn type_selected(name: String, ref s: Search) -> Bool {
+  for g in s.opts.types_not {
+    if glob_match(g, name) { return false }
+  }
+  if s.opts.types.len() == 0usize { return true }
+  for g in s.opts.types {
+    if glob_match(g, name) { return true }
+  }
+  false
+}
+
+fn walk(base: String, inherited: List[Rule], git: Bool, depth: Int, inout s: Search) io -> Unit {
+  var rules: List[Rule] = List.empty()
+  var paths: List[String] = List.empty()
+  var names: List[String] = List.empty()
+  var dirs: List[Bool] = List.empty()
+  var scratch = Buf.new(16usize)
+  var dirfd = -1
+  let git_here = scan_dir(AT_FDCWD, base, base, inherited, git, depth, inout s, inout rules, inout paths,
+    inout names, inout dirs, inout scratch, inout dirfd)
+  close_fd(dirfd)
+  var i = 0usize
+  while i < paths.len() {
+    if s.opts.mode == 4 && s.found { return }
+    if dirs[i] {
+      if s.defer_walk {
+        (inout s.directories).push(WalkJob(path: paths[i], rules: rules, git: git_here, depth: depth + 1))
+      } else { walk(paths[i], rules, git_here, depth + 1, inout s) }
+    } else { (inout s.files).push(FileInput(path: paths[i], discovered: true)) }
+    i += 1usize
+  }
+}
+
+/* Room left in the shared job queue before a worker searches a subdirectory
+   inline instead of queueing it; it must exceed the worker count. */
+const TREE_QUEUE: USize = 1024usize
+const TREE_MARGIN: USize = 64usize
+
+fn flush_part(inout s: Search, inout parts: List[String], inout child: List[Bool]) io -> Unit {
+  if s.out.len() > 0usize {
+    (inout parts).push((inout s.out).take_string())
+    (inout child).push(false)
+  }
+}
+
+/* Search one directory for the parallel tree walk. Subdirectories are queued
+   for other workers while the queue has room, else searched inline; output
+   order matches the serial walk either way. */
+fn tree_dir(
+  parent: Int, name: String, job: WalkJob, parallel: Bool, ref jobs: SyncChannel[DirJob], ref pending: AtomicInt,
+  inout data: Buf, inout scratch: Buf, inout s: Search, inout parts: List[String],
+  inout child: List[Bool]
+) io -> Unit {
+  var rules: List[Rule] = List.empty()
+  var paths: List[String] = List.empty()
+  var names: List[String] = List.empty()
+  var dirs: List[Bool] = List.empty()
+  var dirfd = -1
+  let git_here = scan_dir(parent, name, job.path, job.rules, job.git, job.depth, inout s, inout rules,
+    inout paths, inout names, inout dirs, inout scratch, inout dirfd)
+  var i = 0usize
+  while i < paths.len() {
+    if s.opts.mode == 4 && s.found { break }
+    if dirs[i] {
+      let sub = WalkJob(path: paths[i], rules: rules, git: git_here, depth: job.depth + 1)
+      var queued = false
+      // Bound scheduling overhead on wide trees. Consecutive siblings
+      // share one position in the ordered output and one channel round trip.
+      if parallel && (job.depth == 0 || pending.load() < s.opts.threads * 2) && jobs.len() + TREE_MARGIN < TREE_QUEUE {
+        var siblings: List[String] = List.empty()
+        if paths.len() >= 128usize {
+          // Keep at least 32 batches on all-directory levels while
+          // amortizing handoff and allocation costs on very wide walks.
+          // Shorter batches keep a large result from holding up earlier
+          // siblings in ordered line output.
+          let limit = if s.opts.mode == 0 && !s.opts.unordered { 8usize } else { 16usize }
+          let batch = if paths.len() / 32usize > limit { limit } else { paths.len() / 32usize }
+          var next = i + 1usize
+          while next < paths.len() && dirs[next] && next - i < batch {
+            (inout siblings).push(paths[next])
+            next += 1usize
+          }
+        }
+        flush_part(inout s, inout parts, inout child)
+        // Count the child before dispatch so a fast worker cannot finish it first.
+        let _ = pending.fetch_add(1)
+        if jobs.send(DirJob(walk: sub, siblings: siblings)) {
+          (inout parts).push(paths[i])
+          (inout child).push(true)
+          i += siblings.len()
+          queued = true
+        } else { let _ = pending.fetch_add(-1) }
+      }
+      if !queued {
+        tree_dir(dirfd, names[i], sub, parallel, jobs, pending, inout data, inout scratch, inout s, inout parts, inout child)
+      }
+    } else if s.opts.mode == 5 {
+      path_output(paths[i], inout s)
+      s.found = true
+    } else { search_file_at(dirfd, names[i], paths[i], true, inout data, inout s) }
+    i += 1usize
+  }
+  close_fd(dirfd)
+}
+
+/* Serial search of a directory root: walk and search in one depth-first pass. */
+fn serial_tree(root: WalkJob, inout s: Search) io -> Unit {
+  let jobs: SyncChannel[DirJob] = SyncChannel.new(1usize)
+  let pending = AtomicInt.new(0)
+  var data = Buf.new(65536usize)
+  var scratch = Buf.new(32768usize)
+  var parts: List[String] = List.empty()
+  var child: List[Bool] = List.empty()
+  tree_dir(AT_FDCWD, root.path, root, false, jobs, pending, inout data, inout scratch, inout s, inout parts, inout child)
+  jobs.close()
+}
+
+fn tree_worker(
+  ref jobs: SyncChannel[DirJob], ref results: SyncChannel[DirResult], ref pending: AtomicInt,
+  o: Options, regexes: List[Regex], show: Bool
+) io -> Int {
+  var state = new_search(o, regexes, show, true)
+  // Reuse read capacity across jobs. Starting with a full read window
+  // avoids repeated allocation as the worker encounters larger files.
+  var data = Buf.new(1048576usize)
+  var scratch = Buf.new(32768usize)
+  // The ordered writer takes ownership of large results, so reserve the
+  // same chunk size initially and after a handoff.
+  if o.mode == 0 { (inout state.out).reserve(262144usize) }
+  loop {
+    match jobs.recv() {
+      .some(job) {
+        state.found = false
+        state.errors = false
+        state.diagnostics = ""
+        (inout state.out).clear()
+        var parts: List[String] = List.empty()
+        var child: List[Bool] = List.empty()
+        tree_dir(AT_FDCWD, job.walk.path, job.walk, true, jobs, pending, inout data, inout scratch, inout state, inout parts, inout child)
+        for path in job.siblings {
+          if state.opts.mode == 4 && state.found { break }
+          let sibling = WalkJob(path: path, rules: job.walk.rules, git: job.walk.git, depth: job.walk.depth)
+          tree_dir(AT_FDCWD, path, sibling, true, jobs, pending, inout data, inout scratch, inout state, inout parts, inout child)
+        }
+        flush_part(inout state, inout parts, inout child)
+        let result = DirResult(key: job.walk.path, parts: parts, child: child,
+          found: state.found, errors: state.errors, diagnostics: state.diagnostics)
+        if !results.send(result) { break }
+        // Count each job through its last successful send. The final
+        // producer closes both queues so idle workers can release their
+        // buffers while the writer drains the ordered results.
+        if pending.fetch_add(-1) == 1 {
+          jobs.close()
+          results.close()
+          break
+        }
+      }
+      .none { break }
+    }
+  }
+  0
+}
+
+/* Parallel search of one directory root: a shared job queue of directories,
+   each searched by whichever worker is free, with output reassembled in
+   depth-first order (or emitted on arrival under --sort=none). */
+fn parallel_tree(root: WalkJob, workers: Int, regexes: List[Regex], inout s: Search) io -> Unit {
+  let jobs: SyncChannel[DirJob] = SyncChannel.new(TREE_QUEUE)
+  let results: SyncChannel[DirResult] = SyncChannel.new(256usize)
+  let o = s.opts
+  let show = s.show_path
+  let pending = AtomicInt.new(1)
+  // Allow the first worker to scan and order the root while the remaining
+  // workers start. The buffered channel is empty, so this cannot block.
+  if !jobs.send(DirJob(walk: root, siblings: List.empty())) {
+    search_error("could not queue root directory", inout s)
+    return
+  }
+  var handles: List[Thread] = List.empty()
+  var i = 0
+  while i < workers {
+    let handle = Thread.start_io(fn() -> Int { tree_worker(jobs, results, pending, o, regexes, show) })
+    (inout handles).push(handle)
+    i += 1
+  }
+  var stored: Map[String, DirResult] = Map.empty()
+  /* Depth-first reassembly state for sorted output, advanced as results
+     arrive so output overlaps the remaining search. */
+  var open: List[DirResult] = List.empty()
+  var cursor: List[USize] = List.empty()
+  var stopped = false
+  loop {
+    match results.recv() {
+      .some(result) {
+        s.errors = s.errors || result.errors
+        if result.diagnostics.len() > 0usize { let _ = write_str(2, result.diagnostics) }
+        if stopped { continue }
+        s.found = s.found || result.found
+        if s.opts.mode == 4 && s.found {
+          // Quiet mode is answered; stop queueing work and drain what is in flight.
+          stopped = true
+          jobs.close()
+          continue
+        }
+        if s.opts.unordered {
+          var k = 0usize
+          while k < result.parts.len() {
+            if !result.child[k] { emit(result.parts[k], inout s) }
+            k += 1usize
+          }
+        } else {
+          if result.key == root.path && open.len() == 0usize {
+            (inout open).push(result)
+            (inout cursor).push(0usize)
+          } else { (inout stored).set_io(result.key, result) }
+          drain_tree(inout stored, inout open, inout cursor, false, inout s)
+        }
+      }
+      .none { break }
+    }
+  }
+  jobs.close()
+  for handle in handles {
+    if handle.join() != 0 { search_error("worker failed", inout s) }
+  }
+  results.close()
+  if !stopped && !s.opts.unordered { drain_tree(inout stored, inout open, inout cursor, true, inout s) }
+}
+
+/* Emit sorted tree output as far as the results received so far allow:
+   walk the open directories depth-first and stop at the first child whose
+   result has not arrived. On the `last` pass a missing child is skipped. */
+fn drain_tree(inout stored: Map[String, DirResult], inout open: List[DirResult], inout cursor: List[USize], last: Bool, inout s: Search) io -> Unit {
+  while open.len() > 0usize {
+    let top = open.len() - 1usize
+    let at = cursor[top]
+    if at >= open[top].parts.len() {
+      let _ = (inout open).pop()
+      let _ = (inout cursor).pop()
+      continue
+    }
+    if open[top].child[at] {
+      match (inout stored).remove(open[top].parts[at]) {
+        .some(r) {
+          cursor[top] = at + 1usize
+          (inout open).push(r)
+          (inout cursor).push(0usize)
+        }
+        .none {
+          if !last { return }
+          cursor[top] = at + 1usize
+        }
+      }
+    } else {
+      cursor[top] = at + 1usize
+      emit(open[top].parts[at], inout s)
+    }
+  }
+}
+
+
+fn git_ancestor(path: String) io -> Bool {
+  var base = if path.starts_with("/") { path } else { join(getcwd(), path) }
+  loop {
+    var st = stat_empty()
+    if stat_path(join(base, ".git"), true, inout st) == 0 { return true }
+    if base == "/" || base.len() == 0usize { return false }
+    var i = base.len()
+    while i > 0usize {
+      i -= 1usize
+      if base.byte_at(i) == 47u8 { break }
+    }
+    if i == 0usize { base = "/" }
+    else { base = base.slice(0usize, i) }
+  }
+  false
+}
+
+fn path_before(a: FileInput, b: FileInput) -> Bool {
+  component_path_before(a.path, b.path)
+}
+
+fn start_workers(count: Int, o: Options, regexes: List[Regex], show: Bool) io -> Workers {
+  let capacity = if count > 0 { to_usize(count) } else { 1usize }
+  let completed: SyncChannel[WorkerCompletion] = SyncChannel.new(capacity)
+  var pool = Workers(inputs: List.empty(), outputs: List.empty(), handles: List.empty(), completed: completed)
+  var i = 0
+  while i < count {
+    let input: SyncChannel[WorkerJob] = SyncChannel.new(1usize)
+    let output: SyncChannel[WorkerResult] = SyncChannel.new(1usize)
+    let worker = to_usize(i)
+    let handle = Thread.start_io(fn() -> Int {
+        var state = new_search(o, regexes, show, true)
+        var data = Buf.new(65536usize)
+        loop {
+          match input.recv() {
+            .some(job) {
+              state.found = false
+              state.errors = false
+              state.files = List.empty()
+              state.directories = List.empty()
+              (inout state.out).clear()
+              state.diagnostics = ""
+              if job.walking {
+                walk(job.walk.path, job.walk.rules, job.walk.git, job.walk.depth, inout state)
+              } else { search_file_at(AT_FDCWD, job.walk.path, job.walk.path, job.discovered, inout data, inout state) }
+              let result = WorkerResult(files: state.files, directories: state.directories,
+                found: state.found, errors: state.errors, output: (inout state.out).take_string(),
+                diagnostics: state.diagnostics)
+              if job.walking {
+                if !output.send(result) { break }
+              } else {
+                let completion = WorkerCompletion(worker: worker, sequence: job.sequence, result: result)
+                if !completed.send(completion) { break }
+              }
+            }
+            .none { break }
+          }
+        }
+        0
+    })
+    (inout pool.inputs).push(input)
+    (inout pool.outputs).push(output)
+    (inout pool.handles).push(handle)
+    i += 1
+  }
+  pool
+}
+
+fn merge_result(result: WorkerResult, inout s: Search) io -> Unit {
+  s.found = s.found || result.found
+  s.errors = s.errors || result.errors
+  if result.diagnostics.len() > 0usize {
+    let _ = write_str(2, result.diagnostics)
+  }
+  if result.output.len() > 0usize { emit(result.output, inout s) }
+}
+
+fn parallel_walk(root: WalkJob, ref pool: Workers, inout s: Search) io -> Unit {
+  var pending: List[WalkJob] = List.empty()
+  (inout pending).push(root)
+  var discovered: List[FileInput] = List.empty()
+  while pending.len() > 0usize {
+    var next: List[WalkJob] = List.empty()
+    var base = 0usize
+    while base < pending.len() {
+      var n = 0usize
+      while n < pool.inputs.len() && base + n < pending.len() {
+        let job = WorkerJob(discovered: true, walk: pending[base + n], walking: true, sequence: 0usize)
+        if !pool.inputs[n].send(job) { search_error("worker input closed", inout s) }
+        n += 1usize
+      }
+      var i = 0usize
+      while i < n {
+        match pool.outputs[i].recv() {
+          .some(result) {
+            for path in result.files { discovered.push(path) }
+            for directory in result.directories { (inout next).push(directory) }
+            merge_result(result, inout s)
+          }
+          .none { search_error("worker stopped without a result", inout s) }
+        }
+        i += 1usize
+      }
+      base += n
+    }
+    pending = next
+  }
+  // Restore depth-first component ordering after breadth-first parallel discovery.
+  if !s.opts.unordered { discovered = discovered.sort_by(path_before) }
+  for path in discovered { (inout s.files).push(path) }
+}
+
+fn parallel_search(ref pool: Workers, inout s: Search) io -> Unit {
+  let window = pool.inputs.len() * 2usize
+  var ready: List[Option[WorkerResult]] = List.empty()
+  var idle: List[Bool] = List.empty()
+  for _ in 0usize..window { ready.push(Option.none) }
+  for _ in 0usize..pool.inputs.len() { idle.push(true) }
+  var next = 0usize
+  var first = 0usize
+  var running = 0usize
+  loop {
+    var worker = 0usize
+    while worker < pool.inputs.len() && next < s.files.len() && next - first < window {
+      if s.opts.mode == 4 && s.found { break }
+      if idle[worker] {
+        let job = WalkJob(path: s.files[next].path, rules: List.empty(), git: false, depth: 0)
+        if !pool.inputs[worker].send(WorkerJob(discovered: s.files[next].discovered, walk: job, walking: false, sequence: next)) {
+          search_error("worker input closed", inout s)
+          return
+        }
+        idle[worker] = false
+        next += 1usize
+        running += 1usize
+      }
+      worker += 1usize
+    }
+    if running == 0usize { break }
+    match pool.completed.recv() {
+      .some(completion) {
+        assert completion.sequence >= first && completion.sequence < next
+        idle[completion.worker] = true
+        running -= 1usize
+        ready[completion.sequence % window] = Option.some(completion.result)
+        while first < next {
+          let slot = first % window
+          match ready[slot] {
+            .some(result) {
+              ready[slot] = Option.none
+              if s.opts.mode != 4 || !s.found { merge_result(result, inout s) }
+              first += 1usize
+            }
+            .none { break }
+          }
+        }
+      }
+      .none {
+        search_error("worker stopped without a result", inout s)
+        break
+      }
+    }
+  }
+}
+
+fn stop_workers(ref pool: Workers, inout s: Search) io -> Unit {
+  for input in pool.inputs { input.close() }
+  for handle in pool.handles {
+    if handle.join() != 0 { search_error("worker failed", inout s) }
+  }
+  for output in pool.outputs { output.close() }
+  pool.completed.close()
+}
+
+// Plain ASCII alternatives select the same lines as a set of fixed
+// strings. Keep regex semantics for anchors, escapes, empty branches,
+// and alternations when the exact match spans matter.
+fn literal_alternatives(inout o: Options) -> Unit {
+  if o.fixed || o.word || o.whole || o.invert || o.patterns.is_empty() { return }
+  var needles: List[String] = List.empty()
+  for pattern in o.patterns {
+    var start = 0usize
+    for i in 0usize..pattern.len() {
+      let c = pattern.byte_at(i)
+      if c == 124u8 {
+        // Preserve regex alternation tie-breaking when reporting match spans.
+        if o.rich || i == start { return }
+        (inout needles).push(pattern.slice(start, i))
+        if needles.len() >= 16usize { return }
+        start = i + 1usize
+      } else if c >= 128u8 || ".^$*+?()[]{}\\".contains(String.from_byte(c)) { return }
+    }
+    if start == pattern.len() { return }
+    (inout needles).push(pattern.slice(start, pattern.len()))
+  }
+  o.fixed = true
+  o.patterns = needles
+}
+
+fn run() io -> Int {
+  var o = parse()
+  literal_alternatives(inout o)
+  var regexes: List[Regex] = List.empty()
+  // Word boundaries and zero-width iteration still use the regex engine.
+  var escape = o.fixed && o.word && !o.whole
+  if o.fixed && o.rich {
+    for p in o.patterns {
+      if p.len() == 0usize { escape = true }
+    }
+  }
+  if escape { o.fixed = false }
+  let non = non_word_class()
+  var i = 0usize
+  while i < o.patterns.len() {
+    var p = o.patterns[i]
+    // Validate the original escapes before case folding can turn \D into \d.
+    if !o.fixed && !escape { validate_regex(p) }
+    if o.insensitive && (o.fixed || escape) { p = p.to_lower() }
+    o.patterns[i] = p
+    if escape { p = escape_literal(p) }
+    else if !o.fixed { p = regex_source(p, o.insensitive) }
+    if !o.fixed {
+      var line = p
+      if o.whole { line = "^(" + p + ")$" }
+      else if o.word { line = "(^|" + non + ")(" + p + ")(" + non + "|$)" }
+      // Enforce the engine's nesting, repetition and length bounds before
+      // prefilter analysis, which can recursively reverse groups.
+      (inout regexes).push(compile_regex(line))
+      if o.rich && o.word && !o.whole {
+        let cont = non + "(" + disable_anchor(p, 94u8) + ")(" + non + "|$)"
+        (inout o.conts).push(compile_regex(cont))
+        let full = compile_regex("^(" + p + ")$")
+        (inout o.fulls).push(full)
+        if p.contains("$") {
+          (inout o.fulls).push(compile_regex("^(" + disable_anchor(p, 36u8) + ")$"))
+        } else { (inout o.fulls).push(full) }
+      }
+      var cut: [USize; 2] = [1usize, 0usize]
+      let literal = required_regex_prefix(p, inout cut)
+      (inout o.regex_prefixes).push(literal.as_bytes())
+      let plain = o.patterns.len() == 1usize && !o.insensitive && !o.word && !o.whole
+      if plain && literal.len() > 0usize && cut[0] <= cut[1] {
+        let head = p.slice(0usize, cut[0])
+        let tail = p.slice(cut[1], p.len())
+        let before = Regex.try_compile("^(" + reverse_regex(head) + ")")
+        let after = Regex.try_compile("^(" + tail + ")")
+        match before {
+          .ok(b) {
+            match after {
+              .ok(a) {
+                o.split = true
+                o.split_before = head.len() > 0usize
+                o.split_after = tail.len() > 0usize
+                o.split_bounded = !unbounded_regex(head) && !unbounded_regex(tail)
+                (inout o.split_regexes).push(b)
+                (inout o.split_regexes).push(a)
+                o.split_first = first_bytes(a, b)
+              }
+              .err(_) {}
+            }
+          }
+          .err(_) {}
+        }
+      }
+    }
+    i += 1usize
+  }
+  if o.fixed {
+    let patterns = o.patterns
+    for pattern in patterns {
+      (inout o.fixed_bytes).push(pattern.as_bytes())
+    }
+  }
+  if !o.fixed && o.has_replace && o.patterns.len() == 1usize && o.replace.contains("$") {
+    let raw_pat = regex_source(o.patterns[0], o.insensitive)
+    o.capture_parts = compile_capture_parts(raw_pat)
+  }
+  o.fixed_pairs = rare_pairs(o.fixed_bytes, o.insensitive)
+  o.prefix_pairs = rare_pairs(o.regex_prefixes, o.insensitive)
+  if o.paths.len() == 0usize {
+    let mode = fd_mode(0)
+    let piped = mode == S_IFIFO || mode == S_IFREG || mode == S_IFSOCK
+    let path = if piped && o.mode != 5 { "-" } else { "." }
+    (inout o.paths).push(path)
+  }
+  var path_index = 0usize
+  while path_index < o.paths.len() {
+    var path = o.paths[path_index]
+    while path.len() > 1usize && path.ends_with("/") {
+      path = path.slice(0usize, path.len() - 1usize)
+    }
+    o.paths[path_index] = path
+    path_index += 1usize
+  }
+  var directory = false
+  for p in o.paths {
+    var st = stat_empty()
+    if p != "-" && stat_path(p, true, inout st) == 0 && st.mode & S_IFMT == S_IFDIR { directory = true }
+  }
+  let show = o.filename == 1 || (o.filename == 0 && (o.vimgrep || directory || o.paths.len() > 1usize))
+  var s = new_search(o, regexes, show, false)
+  s.buffered = !isatty(1)
+  // A shared stdin stream must be consumed serially, including repeated '-' paths.
+  // A single non-directory path gains nothing from workers.
+  var parallel = o.threads > 1 && (directory || o.paths.len() > 1usize)
+  for path in o.paths {
+    if path == "-" { parallel = false }
+  }
+  /* A lone directory root takes the work-queue tree search, which needs no
+     global file list and overlaps walking with searching. */
+  let single = o.paths.len() == 1usize && directory
+  // Under -z, schedule files individually so a flat archive directory can
+  // decompress on all workers. Listing paths never needs decompression.
+  let tree = parallel && single && (!o.zip || o.mode == 5)
+  let count = if parallel && !tree { o.threads } else { 0 }
+  let pool = start_workers(count, o, regexes, show)
+  let input_paths = s.opts.paths
+  for path in input_paths {
+    if s.opts.mode == 4 && s.found { break }
+    var st = stat_empty()
+    let rc = if path == "-" { 0 } else { stat_path(path, true, inout st) }
+    if rc < 0 {
+      error_message(path + ": " + errno_message(rc))
+      s.errors = true
+    } else if path != "-" && st.mode & S_IFMT == S_IFDIR {
+      let git = git_ancestor(path)
+      if tree {
+        let root = WalkJob(path: path, rules: List.empty(), git: git, depth: 0)
+        parallel_tree(root, o.threads, regexes, inout s)
+      } else if parallel {
+        let root = WalkJob(path: path, rules: List.empty(), git: git, depth: 0)
+        parallel_walk(root, pool, inout s)
+      } else if single {
+        serial_tree(WalkJob(path: path, rules: List.empty(), git: git, depth: 0), inout s)
+      } else { walk(path, List.empty(), git, 0, inout s) }
+    } else { (inout s.files).push(FileInput(path: path, discovered: false)) }
+  }
+  if s.opts.sort {
+    s.files = s.files.sort_by(path_before)
+  }
+  if parallel && s.opts.mode != 5 { parallel_search(pool, inout s) }
+  else {
+    var data = Buf.new(65536usize)
+    let files = s.files
+    for file in files {
+      if s.opts.mode == 4 && s.found { break }
+      search_file_at(AT_FDCWD, file.path, file.path, file.discovered, inout data, inout s)
+    }
+  }
+  stop_workers(pool, inout s)
+  if s.opts.json {
+    let summary = "{\"type\":\"summary\",\"data\":{\"elapsed_total\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":0,\"searches_with_match\":0,\"bytes_searched\":0,\"bytes_printed\":0,\"matched_lines\":0,\"matches\":0}}}\n"
+    emit(summary, inout s)
+  }
+  flush_out(inout s)
+  if s.opts.mode == 4 && s.found { return 0 }
+  if s.errors { return 2 }
+  if s.found { 0 } else { 1 }
+}
+
+fn main() io -> Unit {
+  let code = run()
+  finish(code)
+}
+
+@cfg(not(feature = "leak-check"))
+fn finish(code: Int) io -> Unit {
+  exit_now(code)
+}
+
+@cfg(feature = "leak-check")
+fn finish(code: Int) io -> Unit {
+  let live = heap_live_count()
+  if live != 0 {
+    error_message("live allocations after worker shutdown: {live}")
+    exit_now(2)
+  }
+  exit_now(code)
+}

@@ -1,0 +1,458 @@
+#version 450
+#ifdef SMOTION_ADAPTIVE
+#extension GL_GOOGLE_include_directive : require
+#endif
+#ifdef SMOTION_LAYERS
+#extension GL_GOOGLE_include_directive : require
+#include "composition.glsl"
+#endif
+#ifndef SMOTION_VIDEO
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// Pass 2: High-throughput ACES Filmic post-process + quarter-res smooth bloom/anamorphic composite
+// + temporally-stable IGN anti-banding dither + 4K HUD overlay + direct Rec.709 YUV420p (or RGBA8888) output!
+layout(std430, binding = 0) readonly buffer PlateBuf { uint plate_rgba[]; };
+layout(std430, binding = 1) readonly buffer OverlayBuf { uint overlay_rgba[]; };
+#ifdef SMOTION_ADAPTIVE
+layout(std430, binding = 2) readonly buffer HdrBuf { uint hdr_in[]; };
+#else
+layout(std430, binding = 2) readonly buffer HdrBuf { uvec2 hdr_in[]; };
+#endif
+layout(std430, binding = 3) writeonly buffer OutBuf { uint out_words[]; };
+#ifdef SMOTION_GLOW
+layout(binding = 10) uniform sampler2D bloom_texture;
+#else
+layout(std430, binding = 4) readonly buffer BloomA { uvec2 bloom_in[]; };
+#endif
+
+layout(push_constant) uniform PC {
+#else
+struct PC {
+#endif
+  float width;
+  float height;
+  float time;
+  float duration;
+  float fps;
+  float frame_idx;
+  float audio_energy;
+  float shockwave;
+  float track_x;
+  float track_y;
+  float track_scale;
+  float breakdown_x;
+  float cam_px;
+  float cam_py;
+  float cam_pz;
+  float cam_tx;
+  float cam_ty;
+  float cam_tz;
+  float fov_deg;
+  float cam_roll;
+  float accent_r;
+  float accent_g;
+  float accent_b;
+  float sec_r;
+  float sec_g;
+  float sec_b;
+  float has_plate;
+  float has_overlay; // bit 0: overlay enabled, bit 1: YUV420p Rec.709 output mode
+  float exposure;
+  float bloom_strength;
+  float chroma_aberration;
+  float grain;
+} pc;
+#ifdef SMOTION_ADAPTIVE
+#include "adaptive.glsl"
+#endif
+
+// Shared workgroup tile for zero-extra-VRAM 2x2 box-filtered Rec.709 YUV420p chroma packing
+#ifndef SMOTION_VIDEO
+shared vec3 wg_rgb[16][16];
+#endif
+
+vec4 unpackHdr(uvec2 p) {
+  return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
+
+vec3 sampleHdrRgb(ivec2 coord, ivec2 dims) {
+  ivec2 c = clamp(coord, ivec2(0), dims - ivec2(1));
+#ifdef SMOTION_VIDEO
+  return texelFetch(SCENE_raw, c, 0).rgb;
+#elif defined(SMOTION_CHECKERBOARD)
+  // A displaced red or blue channel can land between stored samples.
+  int row = c.y * (dims.x / 2);
+  vec3 center = unpackHdr(hdr_in[row + c.x / 2]).rgb;
+  if (((c.x ^ c.y) & 1) == 0) return center;
+  int other = clamp(c.x + ((c.x & 1) == 1 ? 1 : -1), 0, dims.x - 1);
+  return (center + unpackHdr(hdr_in[row + other / 2]).rgb) * 0.5;
+#else
+  return unpackHdr(hdr_in[c.y * dims.x + c.x]).rgb;
+#endif
+}
+
+vec4 sampleBloomBilinear(vec2 uv, int BW, int BH) {
+#ifdef SMOTION_VIDEO
+  return GLOW_tex(uv);
+#elif defined(SMOTION_GLOW)
+  return textureLod(bloom_texture, uv, 0.0);
+#else
+  // Clamp before taking the fraction so the first half-texel extends the
+  // border instead of blending back toward the second row or column.
+  vec2 f = clamp(uv * vec2(BW, BH) - 0.5, vec2(0.0), vec2(BW - 1, BH - 1));
+  ivec2 i0 = ivec2(f);
+  ivec2 i1 = min(i0 + ivec2(1), ivec2(BW - 1, BH - 1));
+  vec2 fr = fract(f);
+  vec4 b00 = unpackHdr(bloom_in[uint(i0.y * BW + i0.x)]);
+  vec4 b10 = unpackHdr(bloom_in[uint(i0.y * BW + i1.x)]);
+  vec4 b01 = unpackHdr(bloom_in[uint(i1.y * BW + i0.x)]);
+  vec4 b11 = unpackHdr(bloom_in[uint(i1.y * BW + i1.x)]);
+  return mix(mix(b00, b10, fr.x), mix(b01, b11, fr.x), fr.y);
+#endif
+}
+
+vec3 acesFilm(vec3 x) {
+  const float a = 2.51;
+  const float b = 0.03;
+  const float c = 2.43;
+  const float d = 0.59;
+  const float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+// Fast exact-curve linear -> sRGB using hardware RSQRT/SQRT (max error < 0.0003, zero pow())
+vec3 linearToSrgbFast(vec3 c) {
+  c = clamp(c, 0.0, 1.0);
+  vec3 s1 = sqrt(c);
+  vec3 s2 = sqrt(s1);
+  vec3 s3 = sqrt(s2);
+  return clamp(0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.022541147 * c, 0.0, 1.0);
+}
+
+// Temporally-stable Interleaved Gradient Noise (Jimenez) for banding-free 8-bit gradients
+// that stay 100% inter-frame compressible in H.264 / HEVC / AV1!
+float ignDither(vec2 p) {
+  float n = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+  // Triangular PDF in [-1, 1] for perceptually invisible 1-LSB anti-banding
+  float orig = n * 2.0 - 1.0;
+  return sign(orig) * (1.0 - sqrt(1.0 - abs(orig)));
+}
+
+float hash13(vec3 p3) {
+  p3 = fract(p3 * 0.1031);
+  p3 += dot(p3, p3.zyx + 31.32);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+#ifdef SMOTION_HDR10
+// Linear Rec.709 working RGB to Rec.2020, followed by the inverse PQ EOTF.
+// SDR graphics and HUD white are 203 cd/m2. Scene highlights can reach
+// the master peak of 1000 cd/m2 without an 8-bit intermediate.
+vec3 encodePQ(vec3 color) {
+  vec3 rgb = mix(color / 12.92, pow((color + 0.055) / 1.055, vec3(2.4)), step(0.04045, color));
+  vec3 wide = mat3(0.627404, 0.069097, 0.016391,
+                   0.329283, 0.919540, 0.088013,
+                   0.043313, 0.011363, 0.895596) * rgb;
+  vec3 p = pow(clamp(wide * 0.0203, 0.0, 0.1), vec3(2610.0 / 16384.0));
+  return pow((3424.0 / 4096.0 + (2413.0 / 128.0) * p) /
+             (1.0 + (2392.0 / 128.0) * p), vec3(2523.0 / 32.0));
+}
+#endif
+
+#ifdef SMOTION_TEN
+#ifdef SMOTION_HDR10
+const vec3 TEN_Y = vec3(0.2627,0.6780,0.0593);
+#else
+const vec3 TEN_Y = vec3(0.2126,0.7152,0.0722);
+#endif
+
+uint luma10(vec3 rgb) {
+  return uint(clamp(64.5 + 876.0 * dot(rgb,TEN_Y), 64.0, 940.0));
+}
+
+uvec2 chroma10(vec3 rgb) {
+  vec2 uv = (rgb.br - dot(rgb,TEN_Y)) / (1.0 - TEN_Y.br);
+  return uvec2(clamp(512.5 + 448.0 * uv, 64.0, 960.0));
+}
+#endif
+
+// ITU-R BT.709 TV-range [16..235] luma, [16..240] chroma
+uint rgbToY709(vec3 rgb) {
+  float y = 16.0 + 219.0 * dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  return uint(clamp(y + 0.5, 16.0, 235.0));
+}
+
+uint rgbToU709(vec3 rgb) {
+  float u = 128.0 + 224.0 * dot(rgb, vec3(-0.1145721, -0.3854279, 0.5));
+  return uint(clamp(u + 0.5, 16.0, 240.0));
+}
+
+uint rgbToV709(vec3 rgb) {
+  float v = 128.0 + 224.0 * dot(rgb, vec3(0.5, -0.4541529, -0.0458471));
+  return uint(clamp(v + 0.5, 16.0, 240.0));
+}
+
+#ifdef SMOTION_CHECKERBOARD
+// Reconstruct in display space before dither and typography. Favor the
+// direction with the smaller luma gradient to preserve high contrast edges.
+// At tile boundaries use the complete pair along the edge. In a corner,
+// average both inward neighbors. Even output dimensions guarantee both.
+vec3 reconstruct(uint x, uint y, bool edgeX, bool edgeY) {
+  uint nx = x ^ 1u;
+  uint ny = y ^ 1u;
+  vec3 a = wg_rgb[y][nx];
+  vec3 b = wg_rgb[y][edgeX ? nx : (2u * x - nx)];
+  vec3 c = wg_rgb[ny][x];
+  vec3 d = wg_rgb[edgeY ? ny : (2u * y - ny)][x];
+  const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+  float h = abs(dot(a - b, luma)) + 0.015;
+  float v = abs(dot(c - d, luma)) + 0.015;
+  float weight = edgeX ? (edgeY ? 0.5 : 1.0) : (edgeY ? 0.0 : h / (h + v));
+  return mix(a + b, c + d, weight) * 0.5;
+}
+#endif
+
+#ifdef SMOTION_VIDEO
+vec4 hook() {
+  SM_LOAD_CONTROLS
+  uint px = uint(gl_FragCoord.x), py = uint(gl_FragCoord.y);
+#else
+void main() {
+  uint lane = gl_LocalInvocationIndex;
+#ifdef SMOTION_CHECKERBOARD
+  // The first 128 lanes shade stored samples, the other 128 fill the gaps.
+  uint ly = (lane / 8u) % 16u;
+  uint lx = (lane % 8u) * 2u + ((ly ^ (lane / 128u)) & 1u);
+#else
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+#endif
+  uint px = gl_WorkGroupID.x * 16u + lx;
+  uint py = gl_WorkGroupID.y * 16u + ly;
+#endif
+  uint W = uint(pc.width);
+  uint H = uint(pc.height);
+
+  int out_flags = int(pc.has_overlay + 0.5);
+  bool has_ov = (out_flags & 1) != 0;
+  bool yuv_mode = (out_flags & 2) != 0;
+  bool in_bounds = (px < W) && (py < H);
+
+  vec3 col = vec3(0.0);
+  uint pixel = py * W + px;
+  bool shade = in_bounds;
+#ifdef SMOTION_CHECKERBOARD
+  pixel >>= 1u;
+  shade = shade && lane < 128u;
+#endif
+#ifdef SMOTION_CANVAS
+  col = background.rgb;
+#else
+  if (shade) {
+    ivec2 dims = ivec2(int(W), int(H));
+    ivec2 xy = ivec2(int(px), int(py));
+    vec2 uv = (vec2(px, py) + 0.5) / vec2(pc.width, pc.height);
+
+#ifdef SMOTION_VIDEO
+    vec4 center_hdr = texelFetch(SCENE_raw, xy, 0);
+#else
+    vec4 center_hdr = unpackHdr(hdr_in[pixel]);
+#endif
+    bool is_raw_side = center_hdr.a > 0.5;
+    col = center_hdr.rgb;
+
+    if (!is_raw_side) {
+      // 1. Dynamic radial chromatic aberration (skip extra reads when offset == 0)
+      vec2 from_c = uv - vec2(0.5);
+      float ca_amt = pc.chroma_aberration * (0.75 + pc.shockwave * 1.55 + pc.audio_energy * 0.35);
+      ivec2 ca_off = ivec2(from_c * vec2(pc.width, pc.height) * ca_amt);
+      if (ca_off.x != 0 || ca_off.y != 0) {
+        float r_ch = sampleHdrRgb(xy + ca_off, dims).r;
+        float b_ch = sampleHdrRgb(xy - ca_off, dims).b;
+        col = vec3(r_ch, col.g, b_ch);
+      }
+
+      // 2. Smooth quarter-res separable Gaussian bloom + wide horizontal anamorphic streak
+      int BW = max(1, int(W >> 2u));
+      int BH = max(1, int(H >> 2u));
+      vec4 bl = sampleBloomBilinear(uv, BW, BH);
+      vec3 sec = vec3(pc.sec_r, pc.sec_g, pc.sec_b);
+      col += bl.rgb * pc.bloom_strength * (0.48 + 0.18 * pc.audio_energy);
+      col += mix(vec3(1.0), sec, 0.52) * bl.a * (0.14 * pc.bloom_strength);
+
+      // 3. ACES Filmic tone mapping + exposure + subtle cinema vignette
+      col *= pc.exposure;
+#ifdef SMOTION_HDR10
+      // Preserve scene-linear light through diffuse white and roll off
+      // the brighter specular and emissive values toward 1000 nits.
+      const float headroom = 1000.0 / 203.0 - 1.0;
+      vec3 excess = max(col - 1.0, 0.0);
+      col = min(col, 1.0) + headroom * excess / (headroom + excess);
+#else
+      col = acesFilm(col);
+#endif
+      float vig = 1.0 - dot(from_c * vec2(1.2, 1.0), from_c * vec2(1.2, 1.0)) * 0.42;
+      col *= clamp(vig, 0.55, 1.0);
+    } else {
+      col = clamp(col, 0.0, 1.0);
+    }
+
+    // Fast exact linear -> sRGB
+#ifdef SMOTION_HDR10
+    col = mix(col * 12.92, 1.055 * pow(col,vec3(1.0/2.4)) - 0.055, step(0.0031308,col));
+#else
+    col = linearToSrgbFast(col);
+#endif
+  }
+#endif
+
+#ifdef SMOTION_CHECKERBOARD
+  if (shade) wg_rgb[ly][lx] = col;
+  barrier();
+#endif
+  if (in_bounds) {
+#ifdef SMOTION_CHECKERBOARD
+    if (lane >= 128u) {
+      col = reconstruct(lx, ly, lx == 0u || lx == 15u || px + 1u == W,
+                                ly == 0u || ly == 15u || py + 1u == H);
+    }
+#endif
+#ifdef SMOTION_LAYERS
+    col = composite(col, (vec2(px, py) + 0.5) / vec2(W, H));
+#endif
+    // Temporally-stable IGN anti-banding dither (~0.75/255): zero 8-bit banding, maximum codec compression!
+#ifdef SMOTION_TEN
+    float dither = ignDither(vec2(float(px), float(py))) * (0.75 / 1023.0);
+#else
+    float dither = ignDither(vec2(float(px), float(py))) * (0.75 / 255.0);
+#endif
+    // Optional user-requested temporal film grain (default 0.0 for clean, ultra-compact video)
+    if (pc.grain > 0.0001) {
+      dither += (hash13(vec3(float(px), float(py), pc.frame_idx)) - 0.5) * pc.grain;
+    }
+#ifdef SMOTION_HDR10
+    col = max(col,0.0);
+#else
+    col = clamp(col + vec3(dither), 0.0, 1.0);
+#endif
+
+    // Glowing breakdown split-screen divider laser line
+    if (pc.breakdown_x > 0.01 && pc.breakdown_x < 0.99) {
+      float dx_px = abs(float(px) - pc.breakdown_x * pc.width);
+      float line_w = max(2.0, pc.height / 540.0);
+      if (dx_px < line_w * 4.0) {
+        vec3 accent = vec3(pc.accent_r, pc.accent_g, pc.accent_b);
+        float core = 1.0 - smoothstep(0.0, line_w, dx_px);
+        float halo = exp(-dx_px / (line_w * 1.8)) * 0.55;
+        col = mix(col, accent, clamp(halo, 0.0, 1.0));
+        col = mix(col, vec3(1.0), core);
+      }
+    }
+
+    // Composite 4K TrueType typography & HUD overlay
+    if (has_ov) {
+#ifdef SMOTION_VIDEO
+      uint rows = uint(textureSize(HUD, 0).y);
+#else
+      uint rows = uint(overlay_rgba.length()) / W;
+#endif
+      uint y = (rows == H || py < rows / 2u) ? py : (py >= H - rows / 2u ? py + rows - H : rows);
+#ifdef SMOTION_VIDEO
+      if (y < rows) {
+        vec4 ov = texelFetch(HUD, ivec2(px, y), 0);
+#ifdef SMOTION_SPLIT
+        if (pc.breakdown_x > 0.05) ov = texelFetch(SPLIT, ivec2(px, y), 0);
+#endif
+        col = mix(col, ov.rgb, ov.a);
+      }
+#else
+      uint ov = y < rows ? overlay_rgba[y * W + px] : 0u;
+      float oa = float((ov >> 24u) & 255u) / 255.0;
+      if (oa > 0.002) {
+        vec3 oc = vec3(float(ov & 255u), float((ov >> 8u) & 255u), float((ov >> 16u) & 255u)) / 255.0;
+        col = mix(col, oc, oa);
+      }
+#endif
+    }
+#ifdef SMOTION_HDR10
+    col = encodePQ(col) + dither;
+#endif
+  }
+
+#ifdef SMOTION_VIDEO
+  return vec4(col, 1.0);
+#else
+  if (!yuv_mode) {
+    if (in_bounds) {
+      uint r8 = uint(clamp(col.r * 255.0 + 0.5, 0.0, 255.0));
+      uint g8 = uint(clamp(col.g * 255.0 + 0.5, 0.0, 255.0));
+      uint b8 = uint(clamp(col.b * 255.0 + 0.5, 0.0, 255.0));
+      out_words[py * W + px] = r8 | (g8 << 8u) | (b8 << 16u) | (255u << 24u);
+    }
+    return;
+  }
+
+#ifdef SMOTION_CHECKERBOARD
+  // All reconstruction reads must finish before reusing the tile for YUV.
+  barrier();
+#endif
+  // Uniform barrier: every thread stores its sRGB into shared LDS for coalesced YUV420p packing
+  wg_rgb[ly][lx] = col;
+  barrier();
+
+  // Give consecutive lanes consecutive output words. This keeps the
+  // 16 expensive chroma gathers together instead of spreading them across
+  // every wave. Inactive edge pixels still participate in the barrier above.
+  uvec2 base = gl_WorkGroupID.xy * 16u;
+#ifdef SMOTION_TEN
+  // Native planar 4:2:0, two little-endian 10-bit values per word.
+  if (lane < 128u) {
+    uint x = (lane % 8u) * 2u, y = lane / 8u;
+    if (base.x+x >= W || base.y+y >= H) return;
+    uint pair = luma10(wg_rgb[y][x]) | (luma10(wg_rgb[y][x+1u]) << 16u);
+    out_words[((base.y+y)*W + base.x+x) / 2u] = pair;
+  } else if (lane < 160u) {
+    uint x = (lane % 4u) * 4u, y = ((lane-128u) / 4u) * 2u;
+    if (base.x+x >= W || base.y+y >= H) return;
+    uvec2 pair = uvec2(0u);
+    for (uint i = 0u; i < 2u; ++i) {
+      uint k = x + i * 2u;
+      vec3 avg = 0.25 * (wg_rgb[y][k] + wg_rgb[y][k+1u] + wg_rgb[y+1u][k] + wg_rgb[y+1u][k+1u]);
+      pair |= chroma10(avg) << (16u*i);
+    }
+    uint uv = ((base.y+y)/2u) * (W/4u) + (base.x+x)/4u;
+    out_words[(W*H)/2u + uv] = pair.x;
+    out_words[(W*H)/2u + (W*H)/8u + uv] = pair.y;
+  }
+#else
+  if (lane < 64u) {
+    uint x = (lane % 4u) * 4u;
+    uint y = lane / 4u;
+    if (base.x + x >= W || base.y + y >= H) return;
+    uint y0 = rgbToY709(wg_rgb[y][x]);
+    uint y1 = rgbToY709(wg_rgb[y][x + 1u]);
+    uint y2 = rgbToY709(wg_rgb[y][x + 2u]);
+    uint y3 = rgbToY709(wg_rgb[y][x + 3u]);
+    out_words[((base.y + y) * W + base.x + x) >> 2u] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
+  } else if (lane < 80u) {
+    uint x = (lane % 2u) * 8u;
+    uint y = ((lane - 64u) / 2u) * 2u;
+    if (base.x + x >= W || base.y + y >= H) return;
+    uint u_word = 0u;
+    uint v_word = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+      uint k = x + 2u * i;
+      vec3 c = 0.25 * (wg_rgb[y][k] + wg_rgb[y][k + 1u] +
+                       wg_rgb[y + 1u][k] + wg_rgb[y + 1u][k + 1u]);
+      u_word |= rgbToU709(c) << (8u * i);
+      v_word |= rgbToV709(c) << (8u * i);
+    }
+    uint uv_off = ((base.y + y) / 2u) * (W / 8u) + (base.x + x) / 8u;
+    uint y_words = (W * H) / 4u;
+    uint uv_words = y_words / 4u;
+    out_words[y_words + uv_off] = u_word;
+    out_words[y_words + uv_words + uv_off] = v_word;
+  }
+#endif
+#endif
+}

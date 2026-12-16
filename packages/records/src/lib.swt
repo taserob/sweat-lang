@@ -1,0 +1,730 @@
+module records
+
+// Linux record reader. The reader owns its buffer and exposes checked
+// reads and equal-width rewrites. A partial last record survives refills.
+use std.core (cstr_alloc, ptr_off)
+use std.proc (Command)
+use std.regex (RegexMatcher)
+use std.rt (
+  syscall, addr_of, heap_alloc, heap_free, copy_bytes, store_u8, load_u8, load_u64, store_u64,
+  mem_find_byte, mem_find_byte2, mem_find_pair, mem_count_byte, str_len, str_from_parts, str_ptr, to_int, to_usize, to_u64, ptr_from_int
+)
+
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const WAIT4: Int = 260
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const WAIT4: Int = 61
+
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const OPENAT: Int = 56
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const OPENAT: Int = 257
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const CLOSE: Int = 3
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const READ: Int = 63
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const READ: Int = 0
+const BLOCK: USize = 262144usize
+
+pub resource struct Reader {
+  buf: RawPtr
+  cap: USize
+  len: USize
+  fd: Int
+  owned: Bool
+  tail: String
+  eof: Bool
+}
+
+impl Drop for Reader {
+  fn drop(inout self) io -> Unit {
+    unsafe { heap_free(self.buf) }
+    if self.owned { let _ = unsafe { syscall(CLOSE, self.fd) } }
+  }
+}
+
+impl Reader {
+  fn create(fd: Int, owned: Bool) -> Reader {
+    let buf = unsafe { heap_alloc(BLOCK + 8usize) }
+    Reader(buf: buf, cap: BLOCK, len: 0usize, fd: fd, owned: owned, tail: "", eof: false)
+  }
+
+  // The caller keeps the descriptor open. This reader never closes it.
+  pub fn borrow(fd: I32) -> Reader {
+    Reader.create(std.rt.to_int(fd), false)
+  }
+
+  pub fn open(path: String) io fails String -> Reader {
+    if path == "-" { return Reader.create(0, false) }
+    if path.contains("\0") { fail "invalid path" }
+    let name = unsafe { cstr_alloc(path) }
+    var fd = -4
+    while fd == -4 {
+      let rc = unsafe { syscall(OPENAT, -100, name, 524288, 0) }
+      fd = rc
+    }
+    unsafe { heap_free(name) }
+    if fd < 0 { fail "cannot open {path} (errno {0 - fd})" }
+    Reader.create(fd, true)
+  }
+
+  // An empty block indicates EOF. Include the separators so an empty
+  // record and an unterminated final record are distinguishable.
+  pub fn fill(inout self, sep: U8) io fails String -> USize {
+    self.len = 0usize
+    if self.eof { return 0usize }
+    var n = self.tail.len()
+    var cap = self.cap
+    var buf = self.buf
+    if n > 0usize {
+      unsafe { copy_bytes(buf, str_ptr(self.tail), n) }
+      self.tail = ""
+    }
+    loop {
+      if n == cap {
+        cap *= 2usize
+        let bigger = unsafe { heap_alloc(cap + 8usize) }
+        unsafe { copy_bytes(bigger, buf, n) }
+        unsafe { heap_free(buf) }
+        buf = bigger
+        self.buf = bigger
+        self.cap = cap
+      }
+      let got = unsafe { syscall(READ, self.fd, ptr_off(buf, n), cap - n) }
+      if got == -4 { continue }
+      if got < 0 {
+        fail "read failed (errno {0 - got})"
+      }
+      if got == 0 {
+        self.eof = true
+        break
+      }
+      let old = n
+      n += to_usize(got)
+      var end = n
+      while end > old {
+        let c = unsafe { load_u8(buf, end - 1usize) }
+        if c == sep { break }
+        end -= 1usize
+      }
+      if end == old { continue }
+      if end < n {
+        let left = n - end
+        let tail = unsafe {
+          let p = heap_alloc(left + 1usize)
+          copy_bytes(p, ptr_off(buf, end), left)
+          store_u8(p, left, 0u8)
+          str_from_parts(p, left)
+        }
+        self.tail = tail
+        n = end
+      }
+      break
+    }
+    // Eight bytes of padding permit an unaligned final word lookahead.
+    unsafe { store_u64(buf,n,0u64) }
+    self.len = n
+    n
+  }
+
+  // Replace nonoverlapping matches in the current block. The unread tail
+  // is stored separately. Equal widths preserve all existing byte offsets.
+  // False means an empty key or different widths, leaving the block intact.
+  pub fn replace_equal(inout self, ref key: String, ref replacement: String) -> Bool {
+    let width = key.len()
+    if width == 0usize || width != replacement.len() { return false }
+    let end = self.len
+    if width > end || key == replacement { return true }
+    var pos = 0usize
+    if width == 1usize {
+      let target = key.byte_at(0usize)
+      let value = replacement.byte_at(0usize)
+      while pos < end {
+        pos = find(self, pos, target)
+        if pos == end { break }
+        unsafe { store_u8(self.buf, pos, value) }
+        pos += 1usize
+      }
+      return true
+    }
+    if width > 8usize {
+      while pos <= end - width {
+        pos = locate(self, pos, end, key)
+        if pos == end { break }
+        unsafe { copy_bytes(ptr_off(self.buf, pos), str_ptr(replacement), width) }
+        pos += width
+      }
+      return true
+    }
+    var needle = 0u64
+    var value = 0u64
+    var mask = 0u64
+    var j = width
+    while j > 0usize {
+      j -= 1usize
+      needle = (needle << 8u64) | to_u64(key.byte_at(j))
+      value = (value << 8u64) | to_u64(replacement.byte_at(j))
+      mask = (mask << 8u64) | 255u64
+    }
+    let first = key.byte_at(0usize)
+    let last = key.byte_at(width - 1usize)
+    while pos <= end - width {
+      let index = unsafe { mem_find_pair(ptr_off(self.buf, pos), end - pos, first, last, width - 1usize) }
+      if index > end - pos - width { break }
+      pos += index
+      let old = word(self, pos)
+      if (old & mask) == needle {
+        // fill reserves eight bytes of zero padding. Restore all bytes
+        // above the match untouched, including any padding.
+        unsafe { store_u64(self.buf, pos, (old ^ needle) | value) }
+        pos += width
+      } else {
+        pos += 1usize
+      }
+    }
+    true
+  }
+
+  pub fn slice(ref self, from: USize, end: USize) -> String {
+    if from >= end || end > self.len { return "" }
+    let n = end - from
+    unsafe {
+      let p = heap_alloc(n + 1usize)
+      copy_bytes(p, ptr_off(self.buf, from), n)
+      store_u8(p, n, 0u8)
+      str_from_parts(p, n)
+    }
+  }
+
+}
+
+// Return the first matching index, or the length if there is no separator.
+@inline(always)
+pub fn find(ref data: Reader, from: USize, sep: U8) -> USize {
+  if from >= data.len { return data.len }
+  let n = unsafe { mem_find_byte(ptr_off(data.buf, from), data.len - from, sep) }
+  from + n
+}
+
+@inline(always)
+pub fn byte(ref data: Reader, index: USize) -> U8 {
+  if index >= data.len { return 0u8 }
+  unsafe { load_u8(data.buf, index) }
+}
+
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const WRITE: Int = 64
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const WRITE: Int = 1
+
+// Ranges are copied before returning. No record references survive a refill.
+pub resource struct Writer {
+  buf: RawPtr
+  len: USize
+}
+
+impl Drop for Writer {
+  fn drop(inout self) io -> Unit {
+    unsafe { heap_free(self.buf) }
+  }
+}
+
+impl Writer {
+  pub fn new() -> Writer {
+    let buf = unsafe { heap_alloc(BLOCK) }
+    Writer(buf: buf, len: 0usize)
+  }
+
+  pub fn flush(inout self) io fails String -> Unit {
+    var pos = 0usize
+    while pos < self.len {
+      let n = unsafe { syscall(WRITE, 1, ptr_off(self.buf, pos), self.len - pos) }
+      if n == -4 { continue }
+      if n <= 0 { fail "write failed" }
+      pos += to_usize(n)
+    }
+    self.len = 0usize
+  }
+
+  fn append(inout self, data: RawPtr, len: USize) unsafe io fails String -> Unit {
+    var pos = 0usize
+    while pos < len {
+      if self.len == BLOCK { (inout self).flush()? }
+      var n = len - pos
+      if n > BLOCK - self.len { n = BLOCK - self.len }
+      unsafe { copy_bytes(ptr_off(self.buf, self.len), ptr_off(data, pos), n) }
+      self.len += n
+      pos += n
+    }
+  }
+
+  pub fn write(inout self, ref value: String) io fails String -> Unit {
+    unsafe { (inout self).append(str_ptr(value), str_len(value))? }
+  }
+
+  pub fn push(inout self, c: U8) io fails String -> Unit {
+    if self.len == BLOCK { (inout self).flush()? }
+    unsafe { store_u8(self.buf, self.len, c) }
+    self.len += 1usize
+  }
+
+  pub fn write_line(inout self, ref value: String) io fails String -> Unit {
+    (inout self).write(value)?
+    (inout self).push(10u8)?
+  }
+
+  // Both ranges are checked before either is copied. The input padding
+  // permits two unaligned word loads even on the final short field. Only
+  // the requested bytes and delimiters become visible to flush().
+  @inline(always)
+  pub fn try_pair(inout self, ref data: Reader, a: USize, b: USize, c: USize, d: USize, between: U8, ending: U8) -> Bool {
+    if a > b || b > c || c > d || d > data.len { return false }
+    let first = b - a
+    let second = d - c
+    let at = self.len
+    if first > 8usize || second > 8usize || at > BLOCK - 18usize { return false }
+    let mid = at + first
+    let end = mid + 1usize + second
+    unsafe {
+      store_u64(self.buf, at, load_u64(data.buf, a))
+      store_u8(self.buf, mid, between)
+      store_u64(self.buf, mid + 1usize, load_u64(data.buf, c))
+      store_u8(self.buf, end, ending)
+    }
+    self.len = end + 1usize
+    true
+  }
+
+  // Fast path for the common case of a short field and one output separator.
+  pub fn field(inout self, ref data: Reader, from: USize, end: USize, sep: U8) io fails String -> Unit {
+    if end < from || end > data.len { fail "invalid record range" }
+    let n = end - from
+    if n <= 8usize && self.len <= BLOCK - 9usize {
+      unsafe {
+        store_u64(self.buf, self.len, load_u64(data.buf, from))
+        store_u8(self.buf, self.len + n, sep)
+      }
+      self.len += n + 1usize
+      return
+    }
+    if n < BLOCK - self.len {
+      unsafe {
+        copy_bytes(ptr_off(self.buf, self.len), ptr_off(data.buf, from), n)
+        store_u8(self.buf, self.len + n, sep)
+      }
+      self.len += n + 1usize
+      return
+    }
+    (inout self).range(data, from, end)?
+    (inout self).push(sep)?
+  }
+
+  pub fn labeled(inout self, ref label: String, ref data: Reader, from: USize, end: USize) io fails String -> Unit {
+    if end < from || end > data.len { fail "invalid record range" }
+    let n = end - from
+    let prefix = str_len(label)
+    if prefix + n <= BLOCK - self.len {
+      unsafe {
+        copy_bytes(ptr_off(self.buf, self.len), str_ptr(label), prefix)
+        copy_bytes(ptr_off(self.buf, self.len + prefix), ptr_off(data.buf, from), n)
+      }
+      self.len += prefix + n
+      return
+    }
+    (inout self).write(label)?
+    (inout self).range(data, from, end)?
+  }
+
+  pub fn range(inout self, ref data: Reader, from: USize, end: USize) io fails String -> Unit {
+    if end < from || end > data.len { fail "invalid record range" }
+    unsafe { (inout self).append(ptr_off(data.buf, from), end - from)? }
+  }
+}
+
+const POOL_BUF: USize = 65536usize
+
+struct OpenOut {
+  path: String
+  fd: Int
+  pid: Int
+  is_pipe: Bool
+  buf: RawPtr
+  len: USize
+  open: Bool
+}
+
+fn reap_pid(pid: Int) io -> Unit {
+  if pid <= 0 { return }
+  let st = unsafe { heap_alloc(8usize) }
+  loop {
+    let r = unsafe { syscall(WAIT4, pid, st, 0, ptr_from_int(0usize)) }
+    if r == -4 { continue }
+    break
+  }
+  unsafe { heap_free(st) }
+}
+
+pub resource struct FilePool {
+  slots: List[OpenOut]
+}
+
+impl Drop for FilePool {
+  fn drop(inout self) io -> Unit {
+    for i in 0usize..self.slots.len() {
+      if self.slots[i].open {
+        unsafe { heap_free(self.slots[i].buf) }
+        if self.slots[i].fd >= 0 {
+          let _ = unsafe { syscall(CLOSE, self.slots[i].fd) }
+        }
+        if self.slots[i].pid > 0 {
+          reap_pid(self.slots[i].pid)
+        }
+        self.slots[i].open = false
+      }
+    }
+  }
+}
+
+impl FilePool {
+  pub fn new() -> FilePool {
+    FilePool(slots: List.empty())
+  }
+
+  fn flush_slot(inout self, idx: USize) io fails String -> Unit {
+    let fd = self.slots[idx].fd
+    let buf = self.slots[idx].buf
+    let len = self.slots[idx].len
+    var pos = 0usize
+    while pos < len {
+      let n = unsafe { syscall(WRITE, fd, ptr_off(buf, pos), len - pos) }
+      if n == -4 { continue }
+      if n <= 0 { fail "write failed" }
+      pos += to_usize(n)
+    }
+    self.slots[idx].len = 0usize
+  }
+
+  fn write_slot(inout self, idx: USize, ref data: String) io fails String -> Unit {
+    let src = unsafe { str_ptr(data) }
+    let slen = unsafe { str_len(data) }
+    var pos = 0usize
+    while pos < slen {
+      if self.slots[idx].len == POOL_BUF { (inout self).flush_slot(idx)? }
+      var chunk = slen - pos
+      let room = POOL_BUF - self.slots[idx].len
+      if chunk > room { chunk = room }
+      unsafe { copy_bytes(ptr_off(self.slots[idx].buf, self.slots[idx].len), ptr_off(src, pos), chunk) }
+      self.slots[idx].len += chunk
+      pos += chunk
+    }
+  }
+
+  pub fn write_to(inout self, path: String, append: Bool, ref data: String) io fails String -> Unit {
+    if path.is_empty() || path.contains("\0") { fail "invalid output path" }
+    var idx = self.slots.len()
+    for i in 0usize..self.slots.len() {
+      if self.slots[i].open && !self.slots[i].is_pipe && self.slots[i].path == path {
+        idx = i
+        break
+      }
+    }
+    if idx == self.slots.len() {
+      var flags = 1 | 64 | 524288
+      if append { flags = flags | 1024 } else { flags = flags | 512 }
+      let cp = unsafe { cstr_alloc(path) }
+      var fd = -4
+      while fd == -4 {
+        let r = unsafe { syscall(OPENAT, -100, cp, flags, 438) }
+        fd = r
+      }
+      unsafe { heap_free(cp) }
+      if fd < 0 { fail "cannot open output file: " + path }
+      let buf = unsafe { heap_alloc(POOL_BUF) }
+      (inout self.slots).push(OpenOut(path: path, fd: fd, pid: -1, is_pipe: false, buf: buf, len: 0usize, open: true))
+    }
+    (inout self).write_slot(idx, data)?
+  }
+
+  pub fn write_pipe(inout self, cmd: String, ref data: String) io fails String -> Unit {
+    if cmd.is_empty() || cmd.contains("\0") { fail "invalid pipe command" }
+    var idx = self.slots.len()
+    for i in 0usize..self.slots.len() {
+      if self.slots[i].open && self.slots[i].is_pipe && self.slots[i].path == cmd {
+        idx = i
+        break
+      }
+    }
+    if idx == self.slots.len() {
+      var c = Command.new("/bin/sh")
+      (inout c).arg("-c")
+      (inout c).arg(cmd)
+      (inout c).stdin_pipe()
+      var ch = c.spawn_child() else { fail "cannot start pipe command" }
+      let fd = to_int(ch.stdin_fd)
+      let pid = to_int(ch.pid)
+      ch.stdin_fd = -1i32
+      let buf = unsafe { heap_alloc(POOL_BUF) }
+      (inout self.slots).push(OpenOut(path: cmd, fd: fd, pid: pid, is_pipe: true, buf: buf, len: 0usize, open: true))
+    }
+    (inout self).write_slot(idx, data)?
+  }
+
+  pub fn close(inout self, path: String) io fails String -> Bool {
+    var closed = false
+    for i in 0usize..self.slots.len() {
+      if self.slots[i].open && self.slots[i].path == path {
+        (inout self).flush_slot(i)?
+        let fd = self.slots[i].fd
+        let pid = self.slots[i].pid
+        unsafe { heap_free(self.slots[i].buf) }
+        self.slots[i].open = false
+        self.slots[i].fd = -1
+        self.slots[i].pid = -1
+        let rc = unsafe { syscall(CLOSE, fd) }
+        if pid > 0 { reap_pid(pid) }
+        if rc < 0 { fail "close failed" }
+        closed = true
+      }
+    }
+    closed
+  }
+
+  pub fn flush_all(inout self) io fails String -> Unit {
+    for i in 0usize..self.slots.len() {
+      if self.slots[i].open {
+        (inout self).flush_slot(i)?
+        let fd = self.slots[i].fd
+        let pid = self.slots[i].pid
+        unsafe { heap_free(self.slots[i].buf) }
+        self.slots[i].open = false
+        self.slots[i].fd = -1
+        self.slots[i].pid = -1
+        let rc = unsafe { syscall(CLOSE, fd) }
+        if pid > 0 { reap_pid(pid) }
+        if rc < 0 { fail "close failed" }
+      }
+    }
+  }
+}
+
+// Search inside one record without carrying matches across its boundary.
+@inline(always)
+pub fn until(ref data: Reader, from: USize, end: USize, sep: U8) -> USize {
+  if end > data.len { return data.len }
+  if from >= end { return end }
+  let n = unsafe { mem_find_byte(ptr_off(data.buf, from), end - from, sep) }
+  from + n
+}
+
+// Little-endian word for a bounded lookahead. Never read past the block.
+// A final short word is zero-padded for callers comparing a masked prefix.
+@inline(always)
+pub fn word(ref data: Reader, pos: USize) -> U64 {
+  if pos >= data.len { return 0u64 }
+  unsafe { load_u64(data.buf, pos) }
+}
+
+@inline(always)
+pub fn next_delimiter(ref data: Reader, pos: USize, sep: U8, record: U8) -> USize {
+  if pos >= data.len { return data.len }
+  let n = unsafe { mem_find_byte2(ptr_off(data.buf,pos), data.len - pos, sep, record) }
+  pos + n
+}
+
+// Borrow a checked slice for the lifetime of one regex operation.
+pub fn matches(ref data: Reader, from: USize, end: USize, inout matcher: RegexMatcher) -> Bool {
+  if end < from || end > data.len { return false }
+  let p = unsafe { ptr_off(data.buf, from) }
+  unsafe { (inout matcher).is_match_raw(p, end - from) }
+}
+
+pub fn equals(ref data: Reader, from: USize, end: USize, ref key: String) -> Bool {
+  if end < from || end > data.len || end - from != str_len(key) { return false }
+  let p = unsafe { str_ptr(key) }
+  var i = 0usize
+  let n = end - from
+  while n - i >= 8usize {
+    let a = unsafe { load_u64(data.buf, from + i) }
+    let b = unsafe { load_u64(p, i) }
+    if a != b { return false }
+    i += 8usize
+  }
+  while i < n {
+    let a = unsafe { load_u8(data.buf, from + i) }
+    let b = unsafe { load_u8(p, i) }
+    if a != b { return false }
+    i += 1usize
+  }
+  true
+}
+
+// Skip records whose fixed-width prefix/suffix test cannot match.
+// The caller still compares the complete field at the required column.
+@inline(always)
+pub fn candidate(ref data: Reader, start: USize, first: U8, last: U8, gap: USize) -> USize {
+  if start >= data.len || gap >= data.len - start { return data.len }
+  let n = unsafe { mem_find_pair(ptr_off(data.buf, start), data.len - start, first, last, gap) }
+  if n >= data.len - start - gap { return data.len }
+  start + n
+}
+
+// Shortlist candidate starts by testing the first and last bytes at
+// their fixed distance, then verify the interior against the whole key.
+pub fn locate(ref data: Reader, from: USize, end: USize, ref key: String) -> USize {
+  if end < from || end > data.len { return end }
+  let n = str_len(key)
+  if n == 0usize { return from }
+  if n > end - from { return end }
+  let a = unsafe { load_u8(str_ptr(key), 0usize) }
+  if n == 1usize { return until(data, from, end, a) }
+  let b = unsafe { load_u8(str_ptr(key), n - 1usize) }
+  var pos = from
+  while pos <= end - n {
+    let index = unsafe { mem_find_pair(ptr_off(data.buf, pos), end - pos, a, b, n - 1usize) }
+    if index > end - pos - n { return end }
+    pos += index
+    if n == 2usize || equals(data, pos, pos + n, key) { return pos }
+    pos += 1usize
+  }
+  end
+}
+
+pub fn contains(ref data: Reader, from: USize, end: USize, ref key: String) -> Bool {
+  if from > end || end > data.len { return false }
+  str_len(key) == 0usize || locate(data,from,end,key) < end
+}
+
+pub fn count_records(ref data: Reader, sep: U8) -> USize {
+  if data.len == 0usize { return 0usize }
+  let n = unsafe { mem_count_byte(data.buf, data.len, sep) }
+  if byte(data,data.len - 1usize) == sep { return n }
+  n + 1usize
+}
+
+// Literal matches cannot cross a record boundary when the key contains
+// no separator. On a hit, skip directly to the next record.
+pub fn count_matching(ref data: Reader, sep: U8, ref key: String) -> Int {
+  let n = str_len(key)
+  let end = data.len
+  if n == 0usize || end < n || key.contains(String.from_byte(sep)) { return 0 }
+  let a = unsafe { load_u8(str_ptr(key),0usize) }
+  let b = unsafe { load_u8(str_ptr(key),n - 1usize) }
+  var packed = 0u64
+  var mask = 0u64
+  if n <= 8usize {
+    var j = n
+    while j > 0usize {
+      j -= 1usize
+      let c = unsafe { load_u8(str_ptr(key),j) }
+      packed = (packed << 8u64) | to_u64(c)
+      mask = (mask << 8u64) | 255u64
+    }
+  }
+  var pos = 0usize
+  var count = 0
+  while pos <= end - n {
+    if n == 1usize {
+      pos = find(data,pos,a)
+      if pos == end { break }
+    } else {
+      let index = unsafe { mem_find_pair(ptr_off(data.buf, pos), end - pos, a, b, n - 1usize) }
+      if index > end - pos - n { break }
+      pos += index
+      let ok = if n <= 8usize { word(data,pos) & mask == packed } else { equals(data,pos,pos+n,key) }
+      if !ok {
+        pos += 1usize
+        continue
+      }
+    }
+    count += 1
+    pos = find(data,pos+n,sep) + 1usize
+  }
+  count
+}
+
+// A contiguous ASCII interval that changes by one XOR bit can be
+// translated eight bytes at a time. The table still defines the mapping.
+fn ascii_interval(ref table: [U8; 256]) -> Option[(U64, U64, U64)] {
+  var first = 0usize
+  while first < 128usize && to_usize(table[first]) == first { first += 1usize }
+  if first == 0usize || first == 128usize { return Option.none }
+  let bit = first ^ to_usize(table[first])
+  if (bit & (bit - 1usize)) != 0usize { return Option.none }
+  var end = first + 1usize
+  while end < 128usize && (end ^ to_usize(table[end])) == bit { end += 1usize }
+  for j in end..256usize {
+    if j != to_usize(table[j]) { return Option.none }
+  }
+  let lanes = 0x0101010101010101u64
+  let low = to_u64(128usize - first) * lanes
+  let high = to_u64(128usize - end) * lanes
+  let shift = 7u64 - to_u64(to_u64(bit).trailing_zeros())
+  Option.some((low, high, shift))
+}
+
+// Transform a prefix of a reusable binary buffer. A lookup table has
+// exactly 256 entries, so every possible input byte is a valid index.
+pub fn translate_prefix(inout data: Bytes, n: USize, ref table: [U8; 256]) {
+  assert n <= data.len()
+  if n == 0usize { return }
+  data[0usize] = data[0usize]
+  unsafe {
+    let p = addr_of(data[0usize])
+    let t = addr_of(table[0usize])
+    var i = 0usize
+    if n >= 1024usize {
+      match ascii_interval(table) {
+        .some(bounds) {
+          let (lo, hi, shift) = bounds
+          // Neither addition carries across lanes. Mask out high-bit
+          // input so non-ASCII bytes are left alone.
+          while n - i >= 8usize {
+            let x = load_u64(p, i)
+            let v = x & 0x7f7f7f7f7f7f7f7fu64
+            let changed = ((v + lo) ^ (v + hi)) & (x ^ 0x8080808080808080u64) & 0x8080808080808080u64
+            store_u64(p, i, x ^ (changed >> shift))
+            i += 8usize
+          }
+        }
+        .none {}
+      }
+    }
+    while n - i >= 4usize {
+      let a = to_usize(load_u8(p, i))
+      let b = to_usize(load_u8(p, i + 1usize))
+      let c = to_usize(load_u8(p, i + 2usize))
+      let d = to_usize(load_u8(p, i + 3usize))
+      store_u8(p, i, load_u8(t, a))
+      store_u8(p, i + 1usize, load_u8(t, b))
+      store_u8(p, i + 2usize, load_u8(t, c))
+      store_u8(p, i + 3usize, load_u8(t, d))
+      i += 4usize
+    }
+    while i < n {
+      store_u8(p, i, load_u8(t, to_usize(load_u8(p, i))))
+      i += 1usize
+    }
+  }
+}
+
+// Copy on write before borrowing the pointer. The write cursor is
+// always at or behind the current read, so unread bytes are preserved.
+pub fn filter_prefix(inout data: Bytes, n: USize, ref keep: [U8; 256]) -> USize {
+  assert n <= data.len()
+  if n == 0usize { return 0usize }
+  data[0usize] = data[0usize]
+  var used = 0usize
+  unsafe {
+    let p = addr_of(data[0usize])
+    let t = addr_of(keep[0usize])
+    for i in 0usize..n {
+      let c = load_u8(p, i)
+      store_u8(p, used, c)
+      used += to_usize(load_u8(t, to_usize(c)) & 1u8)
+    }
+  }
+  used
+}

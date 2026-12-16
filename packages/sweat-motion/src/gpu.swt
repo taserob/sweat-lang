@@ -1,0 +1,580 @@
+module sweat_motion.gpu
+
+@forbid(unsafe)
+
+use std.rt (to_f64, to_u64, to_usize)
+use std.vulkan (
+  VK_IMAGE_USAGE_STORAGE_BIT, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_IMAGE_LAYOUT_GENERAL,
+  GpuImage, Sampler, sampler_desc, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+  VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_SAMPLED_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+  Instance, Device, Buffer, ShaderModule, DescriptorSetLayout, PipelineLayout,
+  DescriptorPool, DescriptorSet, Pipeline, GpuFrame, VkDescriptorSetLayoutBinding,
+  VkDescriptorPoolSize,
+  instance_options, device_options, vk_binding, vk_pool_size, vk_null_handle,
+  vk_loader_available, vk_device_type_name,
+  MEMORY_GPU_ONLY, MEMORY_UPLOAD, MEMORY_READBACK,
+  VK_QUEUE_COMPUTE_BIT,
+  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+  VK_SHADER_STAGE_COMPUTE_BIT,
+  VK_PIPELINE_BIND_POINT_COMPUTE,
+  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+  VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT
+)
+
+/// High-throughput double-buffered Vulkan 1.3 5-pass HDR compute engine targeting 4K 120fps+:
+/// - Pass 1 (`scene`): 3D VFX / tracked composite -> FP16-packed HDR VRAM (`8 B/px`)
+/// - Pass 2-4 (`bloom_down`, `bloom_h`, `bloom_v`): quarter-res separable Gaussian bloom + anamorphic flare
+/// - Pass 5 (`post_aces`): ACES filmic + IGN anti-banding dither + HUD -> Rec.709 YUV420p (`1.5 B/px`) or RGBA8888
+/// - Double-buffered readback slots (`frame0`/`frame1` + `out_buf0`/`out_buf1`) overlap GPU render with CPU pipe I/O.
+pub struct GpuEngine {
+  instance: Instance
+  device: Device
+  pub device_name: String
+  pub device_type: String
+  pub width: U32
+  pub height: U32
+  scene_width: U32
+  scene_tile: U32
+  canvas: Bool
+  layer_buf: Buffer
+  atlas_buf: Buffer
+  pub bloom_w: U32
+  pub bloom_h: U32
+  pub yuv420_mode: Bool
+  pub out_bytes: USize
+  distances: List[GpuImage]
+  glow: List[GpuImage]
+  filters: List[Sampler]
+  plate_buf: Buffer
+  overlay_buf: Buffer
+  hdr_buf: Buffer
+  bloom_a: Buffer
+  bloom_b: Buffer
+  out_buf0: Buffer
+  out_buf1: Buffer
+  dsl: DescriptorSetLayout
+  layout: PipelineLayout
+  desc_pool: DescriptorPool
+  desc_set0: DescriptorSet
+  desc_set1: DescriptorSet
+  scene_shader: ShaderModule
+  bloom_down_shader: ShaderModule
+  bloom_h_shader: ShaderModule
+  bloom_v_shader: ShaderModule
+  post_shader: ShaderModule
+  scene_pipe: Pipeline
+  bloom_down_pipe: Pipeline
+  bloom_h_pipe: Pipeline
+  bloom_v_pipe: Pipeline
+  post_pipe: Pipeline
+  frame0: GpuFrame
+  frame1: GpuFrame
+  pub total_gpu_ns: U64
+  pub frames_rendered: U64
+}
+
+impl GpuEngine {
+  pub fn available() io -> Bool {
+    vk_loader_available()
+  }
+
+  pub fn create(
+    width: U32,
+    height: U32,
+    plate_bytes_req: U64,
+    has_overlay: Bool,
+    yuv420_mode: Bool,
+    ref scene_spv: Bytes,
+    ref bloom_down_spv: Bytes,
+    ref bloom_h_spv: Bytes,
+    ref bloom_v_spv: Bytes,
+    ref post_spv: Bytes
+  ) io fails String -> GpuEngine {
+    GpuEngine.create_sampled(
+      width, height, plate_bytes_req, has_overlay, yuv420_mode, false,
+      scene_spv, bloom_down_spv, bloom_h_spv, bloom_v_spv, post_spv
+    )?
+  }
+
+  /// Checkerboard variants store one sample per horizontal pixel pair.
+  /// Scene, downsample and post SPIR-V must all use the same variant.
+  pub fn create_sampled(
+    width: U32,
+    height: U32,
+    plate_bytes_req: U64,
+    has_overlay: Bool,
+    yuv420_mode: Bool,
+    checkerboard: Bool,
+    ref scene_spv: Bytes,
+    ref bloom_down_spv: Bytes,
+    ref bloom_h_spv: Bytes,
+    ref bloom_v_spv: Bytes,
+    ref post_spv: Bytes
+  ) io fails String -> GpuEngine {
+    let rows = if has_overlay { height } else { 0u32 }
+    GpuEngine.create_composite(
+      width, height, plate_bytes_req, rows, yuv420_mode, checkerboard,
+      scene_spv, bloom_down_spv, bloom_h_spv, bloom_v_spv, post_spv,
+      false, 0u64, 0u64, false, false
+    )?
+  }
+
+  /// Allocate a frame display list and an RGBA texture atlas for compositing.
+  pub fn create_composite(
+    width: U32,
+    height: U32,
+    plate_bytes_req: U64,
+    overlay_rows: U32,
+    yuv420_mode: Bool,
+    checkerboard: Bool,
+    ref scene_spv: Bytes,
+    ref bloom_down_spv: Bytes,
+    ref bloom_h_spv: Bytes,
+    ref bloom_v_spv: Bytes,
+    ref post_spv: Bytes,
+    canvas: Bool,
+    layer_bytes: U64,
+    atlas_bytes: U64,
+    adaptive: Bool,
+    ten: Bool
+  ) io fails String -> GpuEngine {
+    GpuEngine.create_pipeline(width, height, plate_bytes_req, overlay_rows, yuv420_mode, checkerboard,
+      scene_spv, bloom_down_spv, bloom_h_spv, bloom_v_spv, post_spv, canvas, layer_bytes, atlas_bytes, adaptive, ten, false)?
+  }
+
+  /// The texture variants share one image between downsample and vertical blur.
+  pub fn create_pipeline(
+    width: U32,
+    height: U32,
+    plate_bytes_req: U64,
+    overlay_rows: U32,
+    yuv420_mode: Bool,
+    checkerboard: Bool,
+    ref scene_spv: Bytes,
+    ref bloom_down_spv: Bytes,
+    ref bloom_h_spv: Bytes,
+    ref bloom_v_spv: Bytes,
+    ref post_spv: Bytes,
+    canvas: Bool,
+    layer_bytes: U64,
+    atlas_bytes: U64,
+    adaptive: Bool,
+    ten: Bool,
+    glow: Bool
+  ) io fails String -> GpuEngine {
+    if checkerboard && (width % 2u32 != 0u32 || height % 2u32 != 0u32) {
+      fail "checkerboard rendering requires even width and height"
+    }
+    if !vk_loader_available() {
+      fail "Vulkan loader unavailable on this system"
+    }
+    let inst = Instance.create(instance_options("sweat-motion")) else {
+      fail "Vulkan instance creation failed"
+    }
+    let phys = inst.pick_physical_device(VK_QUEUE_COMPUTE_BIT) else {
+      fail "No Vulkan compute-capable GPU found"
+    }
+    let dev_name = phys.name
+    let dev_type = vk_device_type_name(phys.device_type)
+    let dev = Device.create(inst, phys, device_options()) else {
+      fail "Vulkan device creation failed on {dev_name}"
+    }
+
+    let pixels = to_usize(width) * to_usize(height)
+    // FP16-packed HDR buffer (uvec2 = 8 bytes/pixel: half VRAM & half bandwidth vs vec4!)
+    let storage_width = if checkerboard { width / 2u32 } else { width }
+    let scene_width = if adaptive { width } else { storage_width }
+    let scene_tile = if adaptive && checkerboard { 60u32 } else if adaptive { 45u32 } else { 16u32 }
+    let hdr_stride = if adaptive { 4usize } else { 8usize }
+    let hdr_bytes = if canvas { 16u64 } else { to_u64(to_usize(storage_width) * to_usize(height) * hdr_stride) }
+    let bw = if width >= 4u32 { width / 4u32 } else { 1u32 }
+    let bh = if height >= 4u32 { height / 4u32 } else { 1u32 }
+    let bloom_bytes = if canvas { 16u64 } else { to_u64(to_usize(bw) * to_usize(bh) * 8usize) }
+    let out_bytes_sz = if ten { pixels * 3usize } else if yuv420_mode { (pixels * 3usize) / 2usize } else { pixels * 4usize }
+    let out_bytes_u64 = to_u64(out_bytes_sz)
+    let plate_sz = if plate_bytes_req > 16u64 { plate_bytes_req } else { 16u64 }
+    let ov_sz = if overlay_rows > 0u32 { to_u64(to_usize(width) * to_usize(overlay_rows) * 4usize) } else { 16u64 }
+
+    let plate_buf = dev.create_buffer(plate_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MEMORY_UPLOAD) else {
+      fail "Vulkan plate buffer allocation failed"
+    }
+    let overlay_buf = dev.create_buffer(ov_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MEMORY_UPLOAD) else {
+      fail "Vulkan overlay buffer allocation failed"
+    }
+    let hdr_buf = dev.create_buffer(hdr_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MEMORY_GPU_ONLY) else {
+      fail "Vulkan FP16 HDR VRAM buffer allocation failed ({hdr_bytes} bytes)"
+    }
+    let first_bloom = if glow { 16u64 } else { bloom_bytes }
+    let bloom_a = dev.create_buffer(first_bloom, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MEMORY_GPU_ONLY) else {
+      fail "Vulkan bloom buffer A allocation failed"
+    }
+    let bloom_b = dev.create_buffer(bloom_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MEMORY_GPU_ONLY) else {
+      fail "Vulkan bloom buffer B allocation failed"
+    }
+    let out_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+    let out_buf0 = dev.create_buffer(out_bytes_u64, out_usage, MEMORY_READBACK) else {
+      fail "Vulkan readback buffer 0 allocation failed ({out_bytes_u64} bytes)"
+    }
+    let out_buf1 = dev.create_buffer(out_bytes_u64, out_usage, MEMORY_READBACK) else {
+      fail "Vulkan readback buffer 1 allocation failed ({out_bytes_u64} bytes)"
+    }
+
+    let layers_sz = if layer_bytes > 16u64 { layer_bytes } else { 16u64 }
+    let atlas_sz = if atlas_bytes > 16u64 { atlas_bytes } else { 16u64 }
+    let layer_buf = dev.create_buffer(layers_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MEMORY_UPLOAD) else {
+      fail "Vulkan layer allocation failed"
+    }
+    let atlas_buf = dev.create_buffer(atlas_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MEMORY_UPLOAD) else {
+      fail "Vulkan layer texture allocation failed ({atlas_sz} bytes)"
+    }
+
+    var bindings: List[VkDescriptorSetLayoutBinding] = List.empty()
+    (inout bindings).push(vk_binding(0u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT))
+    (inout bindings).push(vk_binding(1u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT))
+    (inout bindings).push(vk_binding(2u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT))
+    (inout bindings).push(vk_binding(3u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT))
+    (inout bindings).push(vk_binding(4u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT))
+    (inout bindings).push(vk_binding(5u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT))
+    if layer_bytes > 0u64 {
+      (inout bindings).push(vk_binding(6u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT))
+      (inout bindings).push(vk_binding(7u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT))
+    }
+    (inout bindings).push(vk_binding(8u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_COMPUTE_BIT))
+    (inout bindings).push(vk_binding(9u32, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT))
+    (inout bindings).push(vk_binding(10u32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_COMPUTE_BIT))
+    let dsl = dev.create_descriptor_set_layout(bindings) else { fail "Vulkan descriptor set layout failed" }
+
+    var set_layouts: List[RawPtr] = List.empty()
+    (inout set_layouts).push(dsl.handle())
+    // 32 F32 push constants = 128 bytes (universal Vulkan minimum guarantee)
+    let layout = dev.create_pipeline_layout(set_layouts, 128u32, VK_SHADER_STAGE_COMPUTE_BIT) else {
+      fail "Vulkan pipeline layout failed"
+    }
+
+    var sizes: List[VkDescriptorPoolSize] = List.empty()
+    (inout sizes).push(vk_pool_size(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16u32))
+    (inout sizes).push(vk_pool_size(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u32))
+    (inout sizes).push(vk_pool_size(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2u32))
+    let desc_pool = dev.create_descriptor_pool(2u32, sizes) else { fail "Vulkan descriptor pool failed" }
+    let desc_set0 = desc_pool.allocate(dsl) else { fail "Vulkan descriptor set 0 allocation failed" }
+    let desc_set1 = desc_pool.allocate(dsl) else { fail "Vulkan descriptor set 1 allocation failed" }
+
+    dev.write_buffer_descriptor(desc_set0, 0u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, plate_buf)
+    dev.write_buffer_descriptor(desc_set0, 1u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, overlay_buf)
+    dev.write_buffer_descriptor(desc_set0, 2u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, hdr_buf)
+    dev.write_buffer_descriptor(desc_set0, 3u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, out_buf0)
+    dev.write_buffer_descriptor(desc_set0, 4u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bloom_a)
+    dev.write_buffer_descriptor(desc_set0, 5u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bloom_b)
+
+    dev.write_buffer_descriptor(desc_set1, 0u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, plate_buf)
+    dev.write_buffer_descriptor(desc_set1, 1u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, overlay_buf)
+    dev.write_buffer_descriptor(desc_set1, 2u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, hdr_buf)
+    dev.write_buffer_descriptor(desc_set1, 3u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, out_buf1)
+    dev.write_buffer_descriptor(desc_set1, 4u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bloom_a)
+    dev.write_buffer_descriptor(desc_set1, 5u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bloom_b)
+
+    if layer_bytes > 0u64 {
+      dev.write_buffer_descriptor(desc_set0, 6u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, layer_buf)
+      dev.write_buffer_descriptor(desc_set0, 7u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, atlas_buf)
+      dev.write_buffer_descriptor(desc_set1, 6u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, layer_buf)
+      dev.write_buffer_descriptor(desc_set1, 7u32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, atlas_buf)
+    }
+
+    let scene_shader = dev.create_shader_module(scene_spv) else { fail "Vulkan scene SPIR-V load failed" }
+    let bloom_down_shader = dev.create_shader_module(bloom_down_spv) else { fail "Vulkan bloom_down SPIR-V load failed" }
+    let bloom_h_shader = dev.create_shader_module(bloom_h_spv) else { fail "Vulkan bloom_h SPIR-V load failed" }
+    let bloom_v_shader = dev.create_shader_module(bloom_v_spv) else { fail "Vulkan bloom_v SPIR-V load failed" }
+    let post_shader = dev.create_shader_module(post_spv) else { fail "Vulkan post SPIR-V load failed" }
+
+    let scene_pipe = dev.create_compute_pipeline(layout, scene_shader, "main") else {
+      fail "Vulkan scene compute pipeline creation failed"
+    }
+    let bloom_down_pipe = dev.create_compute_pipeline(layout, bloom_down_shader, "main") else {
+      fail "Vulkan bloom_down compute pipeline creation failed"
+    }
+    let bloom_h_pipe = dev.create_compute_pipeline(layout, bloom_h_shader, "main") else {
+      fail "Vulkan bloom_h compute pipeline creation failed"
+    }
+    let bloom_v_pipe = dev.create_compute_pipeline(layout, bloom_v_shader, "main") else {
+      fail "Vulkan bloom_v compute pipeline creation failed"
+    }
+    let post_pipe = dev.create_compute_pipeline(layout, post_shader, "main") else {
+      fail "Vulkan post compute pipeline creation failed"
+    }
+
+    let timed = dev.supports_timestamps()
+    let frame0 = dev.create_gpu_frame(timed) else { fail "Vulkan GpuFrame 0 creation failed" }
+    let frame1 = dev.create_gpu_frame(timed) else { fail "Vulkan GpuFrame 1 creation failed" }
+
+    var engine = GpuEngine(
+      instance: inst,
+      device: dev,
+      device_name: dev_name,
+      device_type: dev_type,
+      width: width,
+      height: height,
+      scene_width: scene_width,
+      scene_tile: scene_tile,
+      canvas: canvas,
+      layer_buf: layer_buf,
+      atlas_buf: atlas_buf,
+      bloom_w: bw,
+      bloom_h: bh,
+      yuv420_mode: yuv420_mode,
+      out_bytes: out_bytes_sz,
+      glow: List.empty(), distances: List.empty(), filters: List.empty(),
+      plate_buf: plate_buf,
+      overlay_buf: overlay_buf,
+      hdr_buf: hdr_buf,
+      bloom_a: bloom_a,
+      bloom_b: bloom_b,
+      out_buf0: out_buf0,
+      out_buf1: out_buf1,
+      dsl: dsl,
+      layout: layout,
+      desc_pool: desc_pool,
+      desc_set0: desc_set0,
+      desc_set1: desc_set1,
+      scene_shader: scene_shader,
+      bloom_down_shader: bloom_down_shader,
+      bloom_h_shader: bloom_h_shader,
+      bloom_v_shader: bloom_v_shader,
+      post_shader: post_shader,
+      scene_pipe: scene_pipe,
+      bloom_down_pipe: bloom_down_pipe,
+      bloom_h_pipe: bloom_h_pipe,
+      bloom_v_pipe: bloom_v_pipe,
+      post_pipe: post_pipe,
+      frame0: frame0,
+      frame1: frame1,
+      total_gpu_ns: 0u64,
+      frames_rendered: 0u64
+    )
+    if glow { (inout engine).enable_glow()? }
+    engine
+  }
+
+  pub fn upload_layers(ref self, ref data: List[F32]) fails String -> Unit {
+    self.layer_buf.write_f32s(0u64, data) else { fail "Vulkan layer upload failed" }
+  }
+
+  pub fn upload_geometry(ref self, offset: U64, ref data: List[F32]) fails String -> Unit {
+    self.atlas_buf.write_f32s(offset, data) else { fail "Vulkan mesh upload failed" }
+  }
+
+  pub fn upload_texture(ref self, offset: U64, ref pixels: Bytes) fails String -> Unit {
+    self.atlas_buf.write_bytes(offset, pixels) else { fail "Vulkan layer texture upload failed" }
+  }
+
+  /// The vertical pass writes a sampled FP16 texture so that the final
+  /// full-resolution pass can interpolate bloom in a single texture fetch.
+  fn enable_glow(inout self) fails String -> Unit {
+    if self.canvas || self.glow.len() > 0usize { fail "invalid bloom attachment" }
+    let rgba16_float = 97u32
+    let image = self.device.create_image_2d(self.bloom_w, self.bloom_h, rgba16_float, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) else { fail "bloom texture allocation" }
+    let sampler = self.device.create_sampler(sampler_desc()) else { fail "bloom sampler" }
+    let null = vk_null_handle()
+    self.device.write_image_descriptor(self.desc_set0,9u32,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,image.view(),VK_IMAGE_LAYOUT_GENERAL,null)
+    self.device.write_image_descriptor(self.desc_set1,9u32,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,image.view(),VK_IMAGE_LAYOUT_GENERAL,null)
+    self.device.write_combined_image_sampler(self.desc_set0,10u32,image.view(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,sampler)
+    self.device.write_combined_image_sampler(self.desc_set1,10u32,image.view(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,sampler)
+    (inout self.glow).push(image)
+    (inout self.filters).push(sampler)
+  }
+
+  /// One-time upload of the 16-bit logo field. Keep the high and low
+  /// bytes together so fixed-function interpolation uses the full distance.
+  pub fn upload_sdf(inout self, width: U32, height: U32, ref rgba: Bytes) fails String -> Unit {
+    let count = to_usize(width)*to_usize(height)
+    if count == 0usize || count*4usize != rgba.len() || self.distances.len() != 0usize { fail "invalid distance field" }
+    var packed = Bytes.empty()
+    var pos = 0usize
+    while pos < rgba.len() {
+      (inout packed).push(rgba[pos+1usize])
+      (inout packed).push(rgba[pos])
+      pos += 4usize
+    }
+    let stage = self.device.create_buffer(to_u64(packed.len()), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MEMORY_UPLOAD) else { fail "distance upload allocation" }
+    stage.write_bytes(0u64, packed) else { fail "distance upload" }
+    let r16_unorm = 70u32
+    let image = self.device.create_image_2d(width, height, r16_unorm, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) else { fail "distance texture allocation" }
+    let sampler = self.device.create_sampler(sampler_desc()) else { fail "distance sampler" }
+    let cb = (inout self.frame0).begin() else { fail "distance transfer begin" }
+    cb.image_barrier(image.handle(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u32, VK_ACCESS_TRANSFER_WRITE_BIT)
+    cb.copy_buffer_to_image(stage, image.handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, width, height)
+    cb.image_barrier(image.handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)
+    let null = vk_null_handle()
+    (inout self.frame0).submit(null,0u32,null) else { fail "distance transfer submission" }
+    let done = (inout self.frame0).wait(10000000000u64) else { fail "distance transfer wait" }
+    if !done { fail "distance transfer timed out" }
+    let _ = (inout self.frame0).take_elapsed_ns()
+    self.device.write_combined_image_sampler(self.desc_set0,8u32,image.view(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,sampler)
+    self.device.write_combined_image_sampler(self.desc_set1,8u32,image.view(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,sampler)
+    (inout self.distances).push(image)
+    (inout self.filters).push(sampler)
+  }
+
+  pub fn upload_plate(ref self, ref rgba: Bytes) fails String -> Unit {
+    self.plate_buf.write_bytes(0u64, rgba) else { fail "Vulkan plate upload failed" }
+  }
+
+  pub fn upload_overlay(ref self, ref rgba: Bytes) fails String -> Unit {
+    self.overlay_buf.write_bytes(0u64, rgba) else { fail "Vulkan overlay upload failed" }
+  }
+
+  /// Submits the full 5-pass compute frame asynchronously into slot 0 or 1.
+  /// Call `wait_slot(prev_slot)` before submitting the next frame so shared HDR/bloom VRAM is race-free
+  /// while CPU reads back `out_buf[prev_slot]` in parallel with the GPU rendering into `out_buf[slot]`.
+  pub fn submit_slot(inout self, slot: Int, ref pc: List[F32]) fails String -> Unit {
+    let gx = (self.width + 15u32) / 16u32
+    let gy = (self.height + 15u32) / 16u32
+    let bgx = (self.bloom_w + 15u32) / 16u32
+    let bgy = (self.bloom_h + 15u32) / 16u32
+    let null = vk_null_handle()
+
+    let cb = if slot == 0 {
+      (inout self.frame0).begin() else { fail "Vulkan frame 0 begin failed" }
+    } else {
+      (inout self.frame1).begin() else { fail "Vulkan frame 1 begin failed" }
+    }
+    let dset = if slot == 0 { self.desc_set0 } else { self.desc_set1 }
+
+    // Bind descriptor set & push constants ONCE for all 5 passes!
+    cb.bind_descriptor_set(VK_PIPELINE_BIND_POINT_COMPUTE, self.layout, 0u32, dset)
+    cb.push_f32s(self.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u32, pc)
+
+    if !self.canvas {
+      // Pass 1: Scene VFX / Tracked Composite -> FP16 HDR VRAM
+      cb.bind_pipeline(self.scene_pipe)
+      let tile = self.scene_tile
+      cb.dispatch((self.scene_width + tile - 1u32) / tile, (self.height + tile - 1u32) / tile, 1u32)
+      cb.buffer_barrier(
+        self.hdr_buf,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT
+      )
+
+      // Previous frame completed before submit. Discard its glow texture.
+      if self.glow.len() > 0usize {
+        cb.image_barrier(self.glow[0usize].handle(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u32, VK_ACCESS_SHADER_WRITE_BIT)
+      }
+      cb.bind_pipeline(self.bloom_down_pipe)
+      cb.dispatch(bgx, bgy, 1u32)
+      if self.glow.len() > 0usize {
+        cb.image_barrier(self.glow[0usize].handle(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)
+      } else {
+        cb.buffer_barrier(self.bloom_a, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)
+      }
+
+      // Pass 3: Separable Horizontal Gaussian Bloom + Wide Anamorphic Streak -> BloomB
+      cb.bind_pipeline(self.bloom_h_pipe)
+      cb.dispatch(bgx, bgy, 1u32)
+      cb.buffer_barrier(
+        self.bloom_b,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT
+      )
+
+      // The horizontal pass has consumed the downsample. Reuse the image.
+      if self.glow.len() > 0usize {
+        cb.image_barrier(self.glow[0usize].handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT)
+      }
+      cb.bind_pipeline(self.bloom_v_pipe)
+      cb.dispatch(bgx, bgy, 1u32)
+      if self.glow.len() > 0usize {
+        cb.image_barrier(self.glow[0usize].handle(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)
+      } else {
+        cb.buffer_barrier(self.bloom_a, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT)
+      }
+    }
+
+    // Pass 5: ACES Filmic + Smooth Bloom + IGN Anti-Banding + HUD -> YUV420p or RGBA8888 Readback
+    cb.bind_pipeline(self.post_pipe)
+    cb.dispatch(gx, gy, 1u32)
+
+    if slot == 0 {
+      cb.buffer_barrier(
+        self.out_buf0,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_HOST_READ_BIT
+      )
+      (inout self.frame0).submit(null, 0u32, null) else { fail "Vulkan frame 0 submit failed" }
+    } else {
+      cb.buffer_barrier(
+        self.out_buf1,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT,
+        VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_HOST_READ_BIT
+      )
+      (inout self.frame1).submit(null, 0u32, null) else { fail "Vulkan frame 1 submit failed" }
+    }
+  }
+
+  /// Waits for slot 0 or 1 to finish on the GPU and accumulates hardware GPU timestamp metrics.
+  pub fn wait_slot(inout self, slot: Int) fails String -> Unit {
+    if slot == 0 {
+      let ok = (inout self.frame0).wait(10000000000u64) else { fail "Vulkan frame 0 wait failed" }
+      if !ok { fail "Vulkan frame 0 timed out after 10s" }
+      match (inout self.frame0).take_elapsed_ns() {
+        .some(ns) { self.total_gpu_ns += ns }
+        .none {}
+      }
+    } else {
+      let ok = (inout self.frame1).wait(10000000000u64) else { fail "Vulkan frame 1 wait failed" }
+      if !ok { fail "Vulkan frame 1 timed out after 10s" }
+      match (inout self.frame1).take_elapsed_ns() {
+        .some(ns) { self.total_gpu_ns += ns }
+        .none {}
+      }
+    }
+    self.frames_rendered += 1u64
+  }
+
+  /// Reads completed output frame bytes (YUV420p or RGBA8888) from host-cached readback slot 0 or 1.
+  pub fn read_slot(ref self, slot: Int) fails String -> Bytes {
+    if slot == 0 {
+      let out = self.out_buf0.read_bytes(0u64, self.out_bytes) else { fail "Vulkan readback 0 failed" }
+      return out
+    }
+    let out = self.out_buf1.read_bytes(0u64, self.out_bytes) else { fail "Vulkan readback 1 failed" }
+    out
+  }
+
+  /// Synchronous convenience render (used by `benchmark_gpu`).
+  pub fn render_frame(inout self, ref pc: List[F32], readback: Bool) fails String -> Bytes {
+    (inout self).submit_slot(0, pc)?
+    (inout self).wait_slot(0)?
+    if !readback {
+      return Bytes.empty()
+    }
+    self.read_slot(0)?
+  }
+
+  pub fn avg_gpu_ms(ref self) -> F64 {
+    if self.frames_rendered == 0u64 { return 0.0 }
+    (to_f64(to_usize(self.total_gpu_ns)) / to_f64(to_usize(self.frames_rendered))) / 1000000.0
+  }
+
+  pub fn vram_used_mb(ref self) -> F64 {
+    let st = self.device.memory_stats()
+    to_f64(to_usize(st.peak_used_bytes)) / 1048576.0
+  }
+}

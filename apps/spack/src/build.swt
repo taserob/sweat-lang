@@ -1,0 +1,256 @@
+@forbid(unsafe)
+module spack.build
+
+use spack.snapshot (snapshot, expand)
+use spack.base (load_base)
+use spack.config (configure, environment, configure_pack, binary_entrypoint)
+use spack.context (Context, direct_context, make_context, exclude, copy_host, copy_stage)
+use spack.isolate (isolated_run)
+use spack.model (inherited_metadata, Stage, scratch, image_path)
+use spack.oci (store_path)
+use spack.options (Options, native_arch)
+use spack.registry (pull)
+use spack.runner (run)
+use spack.syntax (arguments, first_word, identifier, words)
+use std.env (var_opt)
+use std.fs (exists)
+use std.path (basename)
+use std.strings (lines, Builder)
+
+struct Snapshot {
+  stage: Stage
+  vars: Map[String, String]
+}
+
+struct Build {
+  current: Snapshot
+  globals: Map[String, String]
+  stages: List[Snapshot]
+  names: Map[String, USize]
+  active: Bool
+  selected: Bool
+  cmd_set: Bool
+}
+
+fn new_stage(stage: Stage) fails String -> Snapshot {
+  var vars: Map[String, String] = Map.empty()
+  environment(stage, inout vars)?
+  Snapshot(stage: stage, vars: vars)
+}
+
+fn previous(ref build: Build, name: String) -> Option[Snapshot] {
+  let index = build.names.get(name.to_lower()) else { return Option.none }
+  if index >= build.stages.len() { return Option.none }
+  Option.some(build.stages[index])
+}
+
+fn base_image(ref opts: Options, path: String) io fails String -> Stage {
+  if opts.runner != "builtin" && !opts.store.is_empty() && (var_opt("SPACK_OVERLAY") else "1") != "0" {
+    if let cached = snapshot(path, opts.arch, opts.store, opts.runner == "bwrap-mapped") { return cached }
+  }
+  load_base(path, opts.arch)?
+}
+
+fn resolve(ref opts: Options, ref build: Build, name: String) io fails String -> Snapshot {
+  if name.to_lower() == "scratch" { return new_stage(scratch())? }
+  if let .some(snapshot) = previous(build, name) { return snapshot }
+  if let .some(path) = opts.bases.get(name) {
+    return new_stage(base_image(opts, path)?)?
+  }
+  if opts.store.is_empty() { fail "unknown base " + name + ", specify --base NAME=LAYOUT" }
+  if !opts.pull {
+    let local = store_path(opts.store, name) else ""
+    if !local.is_empty() && exists(local) {
+      return new_stage(base_image(opts, local)?)?
+    }
+  }
+  let path = pull(name, opts.arch, opts.store, opts.pull)?
+  new_stage(base_image(opts, path)?)?
+}
+
+fn from_stage(inout build: Build, ref opts: Options, raw: String) io fails String -> Unit {
+  if build.active { build.stages.push(build.current) }
+  let values = words(raw, build.globals)?
+  var start = 0usize
+  if !values.is_empty() && values[0usize].starts_with("--platform=") {
+    if values[0usize] != "--platform=linux/" + opts.arch { fail "stage platform differs from output platform" }
+    start = 1usize
+  }
+  if values.len() != start + 1usize && values.len() != start + 3usize { fail "expected FROM IMAGE [AS NAME]" }
+  let base = values[start]
+  if base.starts_with("-") || base.is_empty() { fail "invalid base image name" }
+  let index = build.stages.len()
+  if index >= 64usize { fail "too many stages" }
+  var name = ""
+  if values.len() == start + 3usize {
+    name = values[start + 2usize].to_lower()
+    if values[start + 1usize].to_lower() != "as" || name.is_empty() || name == "scratch" || build.names.contains(name) {
+      fail "invalid or duplicate stage name " + name
+    }
+    for i in 0usize..name.len() {
+      let c = name.byte_at(i)
+      if (c >= 97u8 && c <= 122u8) || c == 95u8 { continue }
+      if i > 0usize && ((c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8) { continue }
+      fail "invalid stage name " + name
+    }
+  }
+  build.current = resolve(opts, build, base)?
+  build.names.set("{index}", index)
+  if !name.is_empty() { build.names.set(name, index) }
+  build.active = true
+  build.cmd_set = false
+  build.selected = opts.target != "" && (opts.target == name || opts.target == "{index}")
+}
+
+fn declare(inout build: Build, ref opts: Options, raw: String) fails String -> Unit {
+  let values = if build.active { words(raw, build.current.vars)? } else { words(raw, build.globals)? }
+  if values.len() != 1usize { fail "expected ARG NAME[=DEFAULT]" }
+  let (name, fallback) = values[0usize].split_once("=") else (values[0usize], "")
+  if !identifier(name) { fail "invalid build argument name " + name }
+  var value = fallback
+  if !values[0usize].contains("=") {
+    value = build.globals.get(name) else ""
+    if build.active { value = build.current.vars.get(name) else value }
+  }
+  value = opts.build_args.get(name) else value
+  if build.active {
+    var vars = build.current.vars
+    vars.set(name, value)
+    environment(build.current.stage, inout vars)?
+    build.current.vars = vars
+  } else { build.globals.set(name, value) }
+}
+
+fn copy(inout build: Build, ref ctx: Context, raw: String, arch: String) io fails String -> Unit {
+  var body = raw
+  var from = ""
+  var mode = ""
+  var owner = ""
+  while body.starts_with("--") {
+    let (flag, rest) = first_word(body)
+    let (key, value) = flag.split_once("=") else { fail "expected COPY --option=value" }
+    let expanded = words(value, build.current.vars)?
+    if expanded.len() != 1usize || expanded[0usize].is_empty() { fail "missing COPY option " + key }
+    if key == "--from" && from.is_empty() { from = expanded[0usize] }
+    else if key == "--chmod" && mode.is_empty() { mode = expanded[0usize] }
+    else if key == "--chown" && owner.is_empty() { owner = expanded[0usize] }
+    else { fail "unsupported or duplicate COPY option " + key }
+    body = rest
+  }
+  var fields = arguments(body, build.current.vars)?
+  if fields.len() < 2usize { fail "expected COPY SOURCE... DEST" }
+  let dest = fields.pop() else { fail "missing COPY destination" }
+  if from.is_empty() {
+    copy_host(inout build.current.stage, ctx, fields, dest, mode, owner)?
+  } else {
+    let source = previous(build, from) else { fail "unknown previous stage " + from }
+    var input = source.stage
+    if !input.tree.is_empty() {
+      for field in fields {
+        let path = image_path("/", field)?
+        if !input.files.contains(path) || inherited_metadata(input, path).is_some() {
+          input = expand(input, arch)?
+          break
+        }
+      }
+    }
+    copy_stage(inout build.current.stage, input, fields, dest, mode, owner)?
+  }
+}
+
+fn instruction(inout build: Build, ref ctx: Context, ref opts: Options, op: String, raw: String) io fails String -> Unit {
+  if raw.is_empty() { fail "missing arguments for " + op }
+  if op == "arg" { declare(inout build, opts, raw)? }
+  else if op == "from" { from_stage(inout build, opts, raw)? }
+  else if !build.active { fail "expected FROM before " + op }
+  else if op == "copy" { copy(inout build, ctx, raw, opts.arch)? }
+  else if op == "run" {
+    let vars = build.current.vars
+    if opts.runner != "builtin" {
+      if opts.arch != native_arch() { fail "isolated RUN needs a native architecture stage" }
+      let store = if opts.no_cache { "" } else { opts.store }
+      isolated_run(inout build.current.stage, raw, vars, store, opts.runner == "bwrap-mapped")?
+    } else {
+      run(inout build.current.stage, raw, vars)?
+    }
+  } else {
+    var vars = build.current.vars
+    var cmd_set = build.cmd_set
+    configure(inout build.current.stage, op, raw, inout vars, inout cmd_set)?
+    build.current.vars = vars
+    build.cmd_set = cmd_set
+  }
+}
+
+/// Build the Dockerfile in declaration order through the selected stage.
+pub fn build_image(ref opts: Options) io fails String -> Stage {
+  var ctx = make_context(opts.input, opts.file)?
+  if !opts.dest.is_empty() && opts.dest != "-" { exclude(inout ctx, opts.dest)? }
+  if !opts.store.is_empty() { exclude(inout ctx, opts.store)? }
+  var state = Build(current: new_stage(scratch())?, globals: Map.empty(), stages: List.empty(),
+    names: Map.empty(), active: false, selected: false, cmd_set: false)
+  state.globals.set("TARGETARCH", opts.arch)
+  state.globals.set("TARGETOS", "linux")
+  state.globals.set("TARGETPLATFORM", "linux/" + opts.arch)
+  var input = lines(ctx.dockerfile)
+  var pending = Builder.new()
+  var number = 0usize
+  var start = 0usize
+  var steps = 0usize
+  loop {
+    let physical = input.next() else { break }
+    number += 1usize
+    let text = physical.trim()
+    if text.is_empty() || text.starts_with("#") { continue }
+    if pending.is_empty() { start = number }
+    if text.ends_with("\\") && !text.ends_with("\\\\") {
+      pending.push_str(text.slice(0usize, text.len() - 1usize))
+      continue
+    }
+    pending.push_str(text)
+    let (verb, raw) = first_word(pending.as_string())
+    pending.clear()
+    let op = verb.to_lower()
+    if op == "from" && state.selected { break }
+    steps += 1usize
+    if steps > 4096usize { fail "too many Dockerfile instructions" }
+    match instruction(inout state, ctx, opts, op, raw) {
+      .ok(_) {}
+      .err(msg) { fail "Dockerfile:{start}: " + verb + ": " + msg }
+    }
+  }
+  if !pending.is_empty() { fail "unterminated Dockerfile continuation" }
+  if !state.active { fail "Dockerfile is missing FROM" }
+  if !opts.target.is_empty() && !state.selected { fail "unknown target " + opts.target }
+  state.current.stage
+}
+
+fn mapping(inout stage: Stage, ref ctx: Context, source: String, dest: String, binary: Bool) io fails String -> Unit {
+  if source.is_empty() || !dest.starts_with("/") { fail "expected HOST:/DEST" }
+  let path = image_path("/", dest)?
+  if stage.files.contains(path) || (path == "/" && !stage.files.is_empty()) { fail "overlapping --copy destination " + dest }
+  var list: List[String] = List.empty()
+  list.push(source)
+  let mode = if binary { "0755" } else { "" }
+  copy_host(inout stage, ctx, list, dest, mode, "")?
+  if binary {
+    let entry = stage.files.get(path) else { fail "missing executable" }
+    if entry.dir || !entry.link.is_empty() { fail "expected a regular executable file" }
+    binary_entrypoint(inout stage, path)
+  }
+}
+
+/// Assemble explicitly mapped local paths in a scratch image.
+pub fn pack_image(ref opts: Options) io fails String -> Stage {
+  var stage = scratch()
+  let ctx = direct_context()
+  if !opts.input.is_empty() {
+    mapping(inout stage, ctx, opts.input, "/" + basename(opts.input), true)?
+  }
+  for spec in opts.copies {
+    let (source, dest) = spec.split_once(":") else { fail "expected --copy HOST:/DEST" }
+    mapping(inout stage, ctx, source, dest, false)?
+  }
+  configure_pack(inout stage, opts)?
+  stage
+}

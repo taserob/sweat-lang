@@ -1,0 +1,1116 @@
+module sweatc.fuzz
+
+use std.rt (
+  syscall, argv, exit, load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
+  int_from_ptr, ptr_from_int, to_u8, to_u32, to_u64, to_int, to_usize, wrapping_add, wrapping_mul
+)
+use sweatc.host (
+  HOST_AARCH64, SYS_READ, SYS_WRITE, SYS_EXECVE, SYS_WAIT4, SYS_DUP3, SYS_FCNTL,
+  SYS_KILL, SYS_PRCTL, SYS_GETPID, SYS_GETPPID, SYS_OPENAT, SYS_GETDENTS64, SYS_CLOCK_GETTIME,
+  O_DIRECTORY
+)
+use sweatc.sys (
+  ptr_add, is_null, null_ptr, EINTR, O_CLOEXEC, O_RDONLY, O_WRONLY, AT_FDCWD,
+  fork_process, close_fd, write_all, write_file_bytes, unlink_at, mkdir_p_cstr, path_is_dir
+)
+use sweatc.process (build_envp_arr)
+use sweatc.mem (
+  Arena, Str, ByteBuf, U32Vec, Interner, arena_alloc, arena_calloc, memcpy_raw, memzero_raw,
+  bbuf_new, bbuf_lit, bbuf_str, bbuf_push, bbuf_u64_dec, bbuf_i64_dec, bbuf_as_cstr,
+  u32vec_new, u32vec_get, u32vec_push, interner_get, interner_intern, tmp_create_file,
+  str_from_cstr, str_empty, str_eq_lit, str_starts_with, str_lit, write_lit, arena_join_path
+)
+use sweatc.ast (Ast, ast_add_file, ast_get, ast_set, ast_list_len, ast_list_item, ast_node_span, NK_FN, NK_TY_PATH, VIS_PRIV, VIS_PKG)
+use sweatc.diag (DiagEngine, diag_err, diag_flush, json_push_str)
+use sweatc.lexer (lex_file)
+use sweatc.parser (parse_module)
+use sweatc.types (Program, sym_get, mod_get, SF_IS_CLOSURE)
+use sweatc.sema (program_add_module, sema_check_program, lower_assignment_places)
+use sweatc.ws_ai (CfgEnv)
+use sweatc.query (load_embedded_stdlib_cfg, read_file_arena)
+use sweatc.pkg_doc (str_contains)
+use sweatc.codegen (CodegenOpts, codegen_emit_host_elf)
+
+const MAX_INPUT: USize = 4096usize
+const MAX_CASES: U64 = 1000000u64
+const COV_MAP_SIZE: USize = 65536usize
+const COV_SHM_SIZE: USize = 65600usize
+const MAX_CORPUS: USize = 2048usize
+const MAX_DICT: USize = 512usize
+
+pub struct FuzzOptions {
+  pub enabled: Bool
+  pub has_seed: Bool
+  pub has_cases: Bool
+  pub replay: Bool
+  pub invalid: Bool
+  pub guided: Bool
+  pub no_shrink: Bool
+  pub input: Str
+  pub corpus_dir: Str
+  pub artifacts_dir: Str
+  pub dict_file: Str
+  pub seed: U64
+  pub cases: U64
+  pub max_time_sec: U64
+  pub jobs: USize
+}
+
+pub fn fuzz_new() unsafe -> FuzzOptions {
+  FuzzOptions(
+    enabled: false, has_seed: false, has_cases: false, replay: false, invalid: false,
+    guided: false, no_shrink: false,
+    input: str_empty(), corpus_dir: str_empty(), artifacts_dir: str_empty(), dict_file: str_empty(),
+    seed: 1u64, cases: 1000u64, max_time_sec: 0u64, jobs: 1usize
+  )
+}
+
+fn hex_value(c: U8) -> U8 {
+  if c >= 48u8 && c <= 57u8 { return c - 48u8 }
+  if c >= 65u8 && c <= 70u8 { return c - 55u8 }
+  if c >= 97u8 && c <= 102u8 { return c - 87u8 }
+  255u8
+}
+
+fn parse_u64_dec(v: Str) unsafe -> (Bool, U64) {
+  if v.len == 0usize { return (false, 0u64) }
+  var n: U64 = 0u64
+  var i: USize = 0usize
+  while i < v.len {
+    let d = to_u64(hex_value(load_u8(v.ptr, i)))
+    if d > 9u64 || n > (0xffffffffffffffffu64 - d) / 10u64 { return (false, 0u64) }
+    n = n * 10u64 + d
+    i += 1usize
+  }
+  (true, n)
+}
+
+pub fn fuzz_parse_arg(inout f: FuzzOptions, arg: Str, inout ai: USize, ac: USize) unsafe -> Bool {
+  if str_eq_lit(arg, "--fuzz") {
+    f.enabled = true
+    return true
+  }
+  if str_eq_lit(arg, "--guided") {
+    f.guided = true
+    return true
+  }
+  if str_eq_lit(arg, "--no-shrink") {
+    f.no_shrink = true
+    return true
+  }
+  if str_eq_lit(arg, "--corpus") || str_starts_with(arg, "--corpus=") {
+    var v = str_empty()
+    if str_eq_lit(arg, "--corpus") {
+      if ai + 1usize >= ac { f.invalid = true; return true }
+      ai += 1usize
+      v = str_from_cstr(argv(ai))
+    } else {
+      v = Str(ptr: ptr_add(arg.ptr, 9usize), len: arg.len - 9usize)
+    }
+    if v.len == 0usize { f.invalid = true } else { f.corpus_dir = v; f.guided = true }
+    return true
+  }
+  if str_eq_lit(arg, "--artifacts") || str_starts_with(arg, "--artifacts=") {
+    var v = str_empty()
+    if str_eq_lit(arg, "--artifacts") {
+      if ai + 1usize >= ac { f.invalid = true; return true }
+      ai += 1usize
+      v = str_from_cstr(argv(ai))
+    } else {
+      v = Str(ptr: ptr_add(arg.ptr, 12usize), len: arg.len - 12usize)
+    }
+    if v.len == 0usize { f.invalid = true } else { f.artifacts_dir = v }
+    return true
+  }
+  if str_eq_lit(arg, "--dict") || str_starts_with(arg, "--dict=") {
+    var v = str_empty()
+    if str_eq_lit(arg, "--dict") {
+      if ai + 1usize >= ac { f.invalid = true; return true }
+      ai += 1usize
+      v = str_from_cstr(argv(ai))
+    } else {
+      v = Str(ptr: ptr_add(arg.ptr, 7usize), len: arg.len - 7usize)
+    }
+    if v.len == 0usize { f.invalid = true } else { f.dict_file = v; f.guided = true }
+    return true
+  }
+  if str_eq_lit(arg, "--max-time") || str_starts_with(arg, "--max-time=") {
+    var v = str_empty()
+    if str_eq_lit(arg, "--max-time") {
+      if ai + 1usize >= ac { f.invalid = true; return true }
+      ai += 1usize
+      v = str_from_cstr(argv(ai))
+    } else {
+      v = Str(ptr: ptr_add(arg.ptr, 11usize), len: arg.len - 11usize)
+    }
+    let (ok, sec) = parse_u64_dec(v)
+    if !ok || sec == 0u64 || sec > 86400u64 { f.invalid = true } else { f.max_time_sec = sec; f.guided = true }
+    return true
+  }
+  let seed = str_eq_lit(arg, "--seed")
+  let cases = str_eq_lit(arg, "--cases")
+  if !seed && !cases && !str_eq_lit(arg, "--input") { return false }
+  if ai + 1usize >= ac {
+    f.invalid = true
+    return true
+  }
+  ai += 1usize
+  let v = str_from_cstr(argv(ai))
+  var i: USize = 0usize
+  if !seed && !cases {
+    if f.replay || v.len > MAX_INPUT * 2usize || v.len % 2usize != 0usize { f.invalid = true }
+    while i < v.len {
+      if hex_value(load_u8(v.ptr, i)) > 15u8 { f.invalid = true }
+      i += 1usize
+    }
+    f.replay = true
+    f.input = v
+    f.cases = 1u64
+    return true
+  }
+  let (ok, n) = parse_u64_dec(v)
+  if !ok { f.invalid = true; return true }
+  if seed {
+    if f.has_seed { f.invalid = true }
+    f.has_seed = true
+    f.seed = n
+  } else {
+    if f.has_cases || n == 0u64 || n > MAX_CASES { f.invalid = true }
+    f.has_cases = true
+    f.cases = n
+  }
+  true
+}
+
+pub fn fuzz_validate(f: FuzzOptions, is_test: Bool, workspace: Bool, incompatible: Bool) unsafe io -> Bool {
+  if !f.enabled && !f.invalid && !f.has_seed && !f.has_cases && !f.replay && !f.guided && !f.no_shrink && f.artifacts_dir.len == 0usize { return true }
+  if !is_test || !f.enabled || f.invalid || (f.replay && (f.has_cases || f.has_seed)) {
+    write_lit(2, "sweat: expected test --fuzz [--seed U64] [--cases 1..1000000] [--guided] [--corpus DIR] [--dict FILE] [--artifacts DIR] [--max-time SEC] [--no-shrink] or test --fuzz --input HEX (up to 4096 bytes)\n")
+    return false
+  }
+  if workspace || incompatible {
+    write_lit(2, "sweat test --fuzz: select a host-native single package without --affected, coverage or --stage0\n")
+    return false
+  }
+  true
+}
+
+/* Module names can be derived from filesystem paths. Only identifier bytes
+and dots can be interpolated into an import. */
+fn valid_path(path: Str) unsafe -> Bool {
+  var i: USize = 0usize
+  while i < path.len {
+    let c = load_u8(path.ptr, i)
+    if (c != 46u8 && c != 95u8 && !(c >= 48u8 && c <= 57u8) &&
+      !(c >= 65u8 && c <= 90u8) && !(c >= 97u8 && c <= 122u8)) { return false }
+    i += 1usize
+  }
+  path.len > 0usize
+}
+
+fn check_fuzz_sig(inout a: Arena, ref it: Interner, inout de: DiagEngine, ref ast: Ast, fn_id: U32) unsafe -> Bool {
+  let fn_n = ast_get(ast, fn_id)
+  if fn_n.a == 0u32 { return true }
+  let sig = ast_get(ast, fn_n.a)
+  let pcnt = if sig.b != 0u32 { ast_list_len(ast, sig.b) } else { 0usize }
+  if pcnt != 1usize {
+    diag_err(inout a, inout de, "E0601", ast_node_span(ast, fn_id), "fuzz property must have signature `fn fuzz_*(input: Bytes) -> Bool`")
+    return false
+  }
+  let p0 = ast_get(ast, ast_list_item(ast, sig.b, 0usize))
+  if p0.a != 0u32 {
+    let pty = ast_get(ast, p0.a)
+    if pty.kind == NK_TY_PATH && pty.sym != 0u32 && !str_eq_lit(interner_get(it, pty.sym), "Bytes") {
+      diag_err(inout a, inout de, "E0601", ast_node_span(ast, p0.a), "fuzz property parameter must have type `Bytes`")
+      return false
+    }
+  }
+  if sig.d != 0u32 {
+    let rty = ast_get(ast, sig.d)
+    if rty.kind == NK_TY_PATH && rty.sym != 0u32 && !str_eq_lit(interner_get(it, rty.sym), "Bool") {
+      diag_err(inout a, inout de, "E0601", ast_node_span(ast, sig.d), "fuzz property must return `Bool`")
+      return false
+    }
+  }
+  true
+}
+
+/* Compile one native executable for all properties. Uses bulk zeroed_bytes + copy_bytes
+   instead of per-byte .push() loops for high throughput. */
+fn emit_runner(inout a: Arena, inout it: Interner, inout de: DiagEngine, ref ast: Ast, ref prog: Program,
+  filter: Str, inout names: U32Vec, inout src: ByteBuf) unsafe -> Bool {
+  bbuf_lit(inout a, inout src, "module __sweat_fuzz_runner\nuse std.rt (buf_alloc, buf_free, zeroed_bytes, copy_bytes, addr_of, int_from_ptr, ptr_from_int, syscall, exit, load_u8, load_u32, store_u8, to_usize)\n")
+  var dispatch = bbuf_new(inout a, 256usize)
+  var mi: U32 = 1u32
+  var sig_ok = true
+  while mi < prog.mod_count {
+    let m = mod_get(prog, mi)
+    if m.package_sym == prog.pkg_sym && m.is_builtin == 0u32 && m.ast_node != 0u32 {
+      let path = interner_get(it, m.path_sym)
+      let items = ast_get(ast, m.ast_node).c
+      let count = ast_list_len(ast, items)
+      var imported = false
+      var j: USize = 0usize
+      while j < count {
+        let iid = ast_list_item(ast, items, j)
+        j += 1usize
+        var node = ast_get(ast, iid)
+        if node.kind != NK_FN || node.sym == 0u32 { continue }
+        let name = interner_get(it, node.sym)
+        if !str_starts_with(name, "fuzz_") { continue }
+        var full = bbuf_new(inout a, path.len + name.len + 1usize)
+        bbuf_str(inout a, inout full, path)
+        bbuf_push(inout a, inout full, 46u8)
+        bbuf_str(inout a, inout full, name)
+        let qualified = Str(ptr: full.ptr, len: full.len)
+        if !str_contains(qualified, filter) { continue }
+        if !check_fuzz_sig(inout a, it, inout de, ast, iid) {
+          sig_ok = false
+        }
+        if !imported {
+          if !valid_path(path) { return false }
+          bbuf_lit(inout a, inout src, "use ")
+          bbuf_str(inout a, inout src, path)
+          bbuf_lit(inout a, inout src, " as target_")
+          bbuf_u64_dec(inout a, inout src, to_u64(mi))
+          bbuf_push(inout a, inout src, 10u8)
+          imported = true
+        }
+        if (node.flags & 3u32) == VIS_PRIV {
+          node.flags = node.flags | VIS_PKG
+          ast_set(ast, iid, node)
+        }
+        bbuf_lit(inout a, inout dispatch, "  if id == ")
+        bbuf_u64_dec(inout a, inout dispatch, to_u64(names.len))
+        bbuf_lit(inout a, inout dispatch, "u32 { return target_")
+        bbuf_u64_dec(inout a, inout dispatch, to_u64(mi))
+        bbuf_lit(inout a, inout dispatch, ".")
+        bbuf_str(inout a, inout dispatch, name)
+        bbuf_lit(inout a, inout dispatch, "(input) }\n")
+        let sym = interner_intern(inout a, inout it, qualified)
+        u32vec_push(inout a, inout names, sym)
+      }
+    }
+    mi += 1u32
+  }
+  if !sig_ok { return true }
+  bbuf_lit(inout a, inout src, "fn dispatch(id: U32, input: Bytes) io -> Bool {\n")
+  bbuf_str(inout a, inout src, Str(ptr: dispatch.ptr, len: dispatch.len))
+  bbuf_lit(inout a, inout src, "  false\n}\nfn __fuzz_entry() unsafe io -> Unit {\n")
+  bbuf_lit(inout a, inout src, "  if syscall(")
+  bbuf_i64_dec(inout a, inout src, SYS_FCNTL)
+  bbuf_lit(inout a, inout src, ", 3, 2, 1) < 0 { exit(127i32) }\n  let buf = buf_alloc(")
+  bbuf_u64_dec(inout a, inout src, to_u64(MAX_INPUT + 4usize))
+  bbuf_lit(inout a, inout src, "usize)\n  loop {\n    let n = syscall(")
+  bbuf_i64_dec(inout a, inout src, SYS_READ)
+  bbuf_lit(inout a, inout src, ", 3, buf.ptr, ")
+  bbuf_u64_dec(inout a, inout src, to_u64(MAX_INPUT + 4usize))
+  bbuf_lit(inout a, inout src, ")\n    if n == -4 { continue }\n    if n < 4 { break }\n")
+  bbuf_lit(inout a, inout src, "    let plen = to_usize(n) - 4usize\n")
+  bbuf_lit(inout a, inout src, "    var input: Bytes = if plen == 0usize { Bytes.empty() } else { zeroed_bytes(plen) }\n")
+  bbuf_lit(inout a, inout src, "    if plen > 0usize { copy_bytes(addr_of(input[0usize]), ptr_from_int(int_from_ptr(buf.ptr) + 4usize), plen) }\n")
+  bbuf_lit(inout a, inout src, "    let ok = dispatch(load_u32(buf.ptr, 0usize), input)\n")
+  bbuf_lit(inout a, inout src, "    let reply = if ok { 1u8 } else { 0u8 }\n    store_u8(buf.ptr, 0usize, reply)\n    if syscall(")
+  bbuf_i64_dec(inout a, inout src, SYS_WRITE)
+  bbuf_lit(inout a, inout src, ", 3, buf.ptr, 1) != 1 { exit(127i32) }\n  }\n  buf_free(buf)\n}\n")
+  true
+}
+
+struct Worker {
+  bin: Str
+  cargv: RawPtr
+  cenvp: RawPtr
+  old_pipe: RawPtr
+  pid: Int
+  fd: Int
+  cov_fd: Int
+  cov_ptr: RawPtr
+  scratch: RawPtr
+  packet: RawPtr
+  id: U32
+}
+
+fn fuzz_now_ns(scratch: RawPtr) unsafe io -> U64 {
+  if syscall(SYS_CLOCK_GETTIME, 1, scratch) != 0 { return 0u64 }
+  load_u64(scratch, 0usize) * 1000000000u64 + load_u64(scratch, 8usize)
+}
+
+fn cov_shm_open() unsafe io -> (Int, RawPtr) {
+  let memfd_sys = if HOST_AARCH64 { 279 } else { 319 }
+  let ftrunc_sys = if HOST_AARCH64 { 46 } else { 77 }
+  let mmap_sys = if HOST_AARCH64 { 222 } else { 9 }
+  let fd = syscall(memfd_sys, str_lit("sweat-fuzz-cov").ptr, 0)
+  if fd < 0 { return (-1, null_ptr()) }
+  if syscall(ftrunc_sys, fd, COV_SHM_SIZE) != 0 {
+    close_fd(fd)
+    return (-1, null_ptr())
+  }
+  let p = syscall(mmap_sys, 0, COV_SHM_SIZE, 3, 1, fd, 0)
+  if p < 0 {
+    close_fd(fd)
+    return (-1, null_ptr())
+  }
+  (fd, ptr_from_int(to_usize(p)))
+}
+
+fn start(inout w: Worker, quiet: Bool) unsafe io -> Bool {
+  /* AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC */
+  let socketpair = if HOST_AARCH64 { 199 } else { 53 }
+  if syscall(socketpair, 1, 5 | O_CLOEXEC, 0, w.scratch) < 0 { return false }
+  let r = to_int(load_u32(w.scratch, 0usize))
+  let s = to_int(load_u32(w.scratch, 4usize))
+  let parent = syscall(SYS_GETPID)
+  let pid = fork_process()
+  if pid == 0 {
+    close_fd(r)
+    let sigaction = if HOST_AARCH64 { 134 } else { 13 }
+    if syscall(sigaction, 13, w.old_pipe, 0, 8) < 0 { exit(127i32) }
+    if syscall(SYS_PRCTL, 1, 9, 0, 0, 0) < 0 || syscall(SYS_GETPPID) != parent { exit(127i32) }
+    var sock_fd = s
+    if sock_fd == 4 {
+      sock_fd = syscall(SYS_FCNTL, sock_fd, 1030, 5)
+      if sock_fd < 0 { exit(127i32) }
+      close_fd(s)
+    }
+    if w.cov_fd >= 0 {
+      if w.cov_fd == 4 {
+        let _ = syscall(SYS_FCNTL, 4, 2, 0)
+      } else {
+        let _ = syscall(SYS_DUP3, w.cov_fd, 4, 0)
+        if w.cov_fd != 3 { close_fd(w.cov_fd) }
+      }
+    }
+    if sock_fd == 3 {
+      if syscall(SYS_FCNTL, 3, 2, 0) < 0 { exit(127i32) }
+    } else {
+      if syscall(SYS_DUP3, sock_fd, 3, 0) < 0 { exit(127i32) }
+      close_fd(sock_fd)
+    }
+    if quiet {
+      let dev = syscall(SYS_OPENAT, AT_FDCWD, str_lit("/dev/null").ptr, O_WRONLY | O_CLOEXEC, 0)
+      if dev >= 0 && dev != 2 { let _ = syscall(SYS_DUP3, dev, 2, 0) }
+    }
+    if syscall(SYS_DUP3, 2, 1, 0) < 0 { exit(127i32) }
+    let _ = syscall(SYS_EXECVE, w.bin.ptr, w.cargv, w.cenvp)
+    exit(127i32)
+  }
+  close_fd(s)
+  if pid < 0 {
+    close_fd(r)
+    return false
+  }
+  w.pid = pid
+  w.fd = r
+  true
+}
+
+fn stop(inout w: Worker, kill: Bool) unsafe io -> Int {
+  if w.pid <= 0 { return 0 }
+  close_fd(w.fd)
+  var rc = 0
+  var attempts = 0
+  let ppoll = if HOST_AARCH64 { 73 } else { 271 }
+  while !kill && attempts < 100 {
+    rc = syscall(SYS_WAIT4, w.pid, w.scratch, 1, 0)
+    if rc != 0 && rc != -EINTR { break }
+    store_u64(w.scratch, 0usize, 0u64)
+    store_u64(w.scratch, 8usize, 1000000u64)
+    let _ = syscall(ppoll, 0, 0, w.scratch, 0, 8)
+    attempts += 1
+  }
+  if rc == 0 || rc == -EINTR {
+    let _ = syscall(SYS_KILL, w.pid, 9)
+    rc = syscall(SYS_WAIT4, w.pid, w.scratch, 0, 0)
+    while rc == -EINTR { rc = syscall(SYS_WAIT4, w.pid, w.scratch, 0, 0) }
+    if !kill { rc = -1 }
+  }
+  w.pid = -1
+  w.fd = -1
+  if rc < 0 { return -1 }
+  let st = to_int(load_u32(w.scratch, 0usize))
+  if (st & 127) != 0 { return 128 + (st & 127) }
+  (st >> 8) & 255
+}
+
+/* Status 0 = pass, 1 = false, 2 = timeout, 256 + exit status = crash.
+A negative status indicates a runner/protocol error, never a counterexample. */
+fn check_input(inout w: Worker, input: Str, quiet: Bool) unsafe io -> Int {
+  if !is_null(w.cov_ptr) {
+    memzero_raw(w.cov_ptr, COV_SHM_SIZE)
+  }
+  if w.pid <= 0 && !start(inout w, quiet) { return -1 }
+  store_u32(w.packet, 0usize, w.id)
+  if input.len > 0usize {
+    memcpy_raw(ptr_add(w.packet, 4usize), input.ptr, input.len)
+  }
+  let n = input.len + 4usize
+  var sent = syscall(SYS_WRITE, w.fd, w.packet, n)
+  while sent == -EINTR { sent = syscall(SYS_WRITE, w.fd, w.packet, n) }
+  if sent != to_int(n) { return -1 }
+  let ppoll = if HOST_AARCH64 { 73 } else { 271 }
+  store_u32(w.scratch, 0usize, to_u32(w.fd))
+  store_u32(w.scratch, 4usize, 1u32)
+  store_u64(w.scratch, 8usize, 5u64)
+  store_u64(w.scratch, 16usize, 0u64)
+  let ts = ptr_add(w.scratch, 8usize)
+  var ready = syscall(ppoll, w.scratch, 1, ts, 0, 8)
+  while ready == -EINTR { ready = syscall(ppoll, w.scratch, 1, ts, 0, 8) }
+  if ready == 0 {
+    let _ = stop(inout w, true)
+    return 2
+  }
+  if ready < 0 { return -1 }
+  var got = syscall(SYS_READ, w.fd, w.scratch, 2)
+  while got == -EINTR { got = syscall(SYS_READ, w.fd, w.scratch, 2) }
+  if got == 1 {
+    let b = load_u8(w.scratch, 0usize)
+    if b <= 1u8 { return 1 - to_int(b) }
+    return -1
+  }
+  let rc = stop(inout w, false)
+  if rc < 0 || rc == 127 { return -1 }
+  256 + rc
+}
+
+/* SplitMix64, independent of the selected properties or their order. */
+fn next_word(inout state: U64) -> U64 {
+  state = wrapping_add(state, 0x9e3779b97f4a7c15u64)
+  var x = state
+  x = wrapping_mul(x ^ (x >> 30u64), 0xbf58476d1ce4e5b9u64)
+  x = wrapping_mul(x ^ (x >> 27u64), 0x94d049bb133111ebu64)
+  x ^ (x >> 31u64)
+}
+
+fn generate(inout state: U64, idx: U64, data: RawPtr) unsafe -> Str {
+  if idx == 0u64 { return Str(ptr: data, len: 0usize) }
+  if idx <= 3u64 {
+    let value = if idx == 1u64 { 0u8 } else if idx == 2u64 { 255u8 } else { 128u8 }
+    store_u8(data, 0usize, value)
+    return Str(ptr: data, len: 1usize)
+  }
+  let pick = next_word(inout state)
+  var len = 1usize + to_usize(pick % 64u64)
+  if idx % 16u64 == 0u64 { len = 1usize + to_usize(pick % to_u64(MAX_INPUT)) }
+  if idx == 4u64 { len = MAX_INPUT }
+  var i: USize = 0usize
+  while i < len {
+    let x = next_word(inout state)
+    store_u64(data, i, x)
+    i += 8usize
+  }
+  Str(ptr: data, len: len)
+}
+
+/* AFL hit-count bucket classification + virgin_bits update */
+fn hit_bucket(c: U8) -> U8 {
+  if c == 0u8 { return 0u8 }
+  if c == 1u8 { return 1u8 }
+  if c == 2u8 { return 2u8 }
+  if c == 3u8 { return 4u8 }
+  if c <= 7u8 { return 8u8 }
+  if c <= 15u8 { return 16u8 }
+  if c <= 31u8 { return 32u8 }
+  if c <= 127u8 { return 64u8 }
+  128u8
+}
+
+fn cov_check_new_edges(cov_ptr: RawPtr, virgin: RawPtr, inout total_edges: USize) unsafe -> Bool {
+  if is_null(cov_ptr) { return false }
+  var found = false
+  var off: USize = 0usize
+  while off < COV_MAP_SIZE {
+    let w = load_u64(cov_ptr, off)
+    if w != 0u64 {
+      var b: USize = 0usize
+      while b < 8usize {
+        let c = load_u8(cov_ptr, off + b)
+        if c != 0u8 {
+          let bk = hit_bucket(c)
+          let prev = load_u8(virgin, off + b)
+          if (prev & bk) == 0u8 {
+            if prev == 0u8 { total_edges += 1usize }
+            store_u8(virgin, off + b, prev | bk)
+            found = true
+          }
+        }
+        b += 1usize
+      }
+    }
+    off += 8usize
+  }
+  found
+}
+
+/* Corpus table: each entry is 16 bytes [ptr: u64, len: u64] */
+fn corpus_add(inout a: Arena, entries: RawPtr, inout count: USize, inp: Str) unsafe -> Bool {
+  if count >= MAX_CORPUS { return false }
+  let cp = if inp.len > 0usize { arena_alloc(inout a, inp.len) } else { null_ptr() }
+  if inp.len > 0usize { memcpy_raw(cp, inp.ptr, inp.len) }
+  store_u64(entries, count * 16usize, to_u64(int_from_ptr(cp)))
+  store_u64(entries, count * 16usize + 8usize, to_u64(inp.len))
+  count += 1usize
+  true
+}
+
+fn corpus_get(entries: RawPtr, idx: USize) unsafe -> Str {
+  let p = ptr_from_int(to_usize(load_u64(entries, idx * 16usize)))
+  let l = to_usize(load_u64(entries, idx * 16usize + 8usize))
+  Str(ptr: p, len: l)
+}
+
+fn fnv1a_hex8(inout a: Arena, s: Str) unsafe -> Str {
+  var h: U64 = 0xcbf29ce484222325u64
+  var i: USize = 0usize
+  while i < s.len {
+    h = wrapping_mul(h ^ to_u64(load_u8(s.ptr, i)), 0x100000001b3u64)
+    i += 1usize
+  }
+  let hex = str_lit("0123456789abcdef")
+  var b = bbuf_new(inout a, 20usize)
+  var sh: U64 = 60u64
+  var k: USize = 0usize
+  while k < 16usize {
+    bbuf_push(inout a, inout b, load_u8(hex.ptr, to_usize((h >> sh) & 15u64)))
+    if sh >= 4u64 { sh -= 4u64 }
+    k += 1usize
+  }
+  bbuf_as_cstr(inout a, inout b)
+}
+
+fn load_corpus_dir(inout a: Arena, dir: Str, entries: RawPtr, inout count: USize) unsafe io -> Unit {
+  if dir.len == 0usize { return }
+  let st = arena_calloc(inout a, 256usize)
+  if !path_is_dir(dir.ptr, st) { return }
+  let fd = syscall(SYS_OPENAT, AT_FDCWD, dir.ptr, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+  if fd < 0 { return }
+  let dbuf = arena_alloc(inout a, 8192usize)
+  loop {
+    let nr = syscall(SYS_GETDENTS64, fd, dbuf, 8192usize)
+    if nr <= 0 { break }
+    var off: USize = 0usize
+    while off < to_usize(nr) {
+      let reclen = to_usize(load_u8(dbuf, off + 16usize)) + to_usize(load_u8(dbuf, off + 17usize)) * 256usize
+      if reclen == 0usize { break }
+      let d_name = str_from_cstr(ptr_add(dbuf, off + 19usize))
+      if d_name.len > 0usize && load_u8(d_name.ptr, 0usize) != 46u8 {
+        let fp = arena_join_path(inout a, dir, d_name)
+        let fdata = read_file_arena(inout a, fp.ptr, st)
+        if !is_null(fdata.ptr) && fdata.len <= MAX_INPUT {
+          let _ = corpus_add(inout a, entries, inout count, fdata)
+        }
+      }
+      off += reclen
+    }
+  }
+  close_fd(fd)
+}
+
+fn save_corpus_item(inout a: Arena, dir: Str, pfx: String, inp: Str) unsafe io -> Unit {
+  if dir.len == 0usize { return }
+  let sc = arena_alloc(inout a, 4096usize)
+  let _ = mkdir_p_cstr(dir.ptr, dir.len, sc)
+  let h = fnv1a_hex8(inout a, inp)
+  var nb = bbuf_new(inout a, 64usize)
+  bbuf_lit(inout a, inout nb, pfx)
+  bbuf_str(inout a, inout nb, h)
+  let fp = arena_join_path(inout a, dir, bbuf_as_cstr(inout a, inout nb))
+  let _ = write_file_bytes(fp.ptr, inp.ptr, inp.len, false)
+}
+
+/* Parse AFL/libFuzzer dictionary tokens: `"..."` with `\xNN` escapes */
+fn load_dict_file(inout a: Arena, path: Str, dict: RawPtr, inout dcnt: USize) unsafe io -> Unit {
+  if path.len == 0usize { return }
+  let st = arena_calloc(inout a, 256usize)
+  let fdata = read_file_arena(inout a, path.ptr, st)
+  if is_null(fdata.ptr) { return }
+  var pos: USize = 0usize
+  while pos < fdata.len && dcnt < MAX_DICT {
+    let ls = pos
+    while pos < fdata.len && load_u8(fdata.ptr, pos) != 10u8 { pos += 1usize }
+    let le = pos
+    if pos < fdata.len { pos += 1usize }
+    var p = ls
+    while p < le && (load_u8(fdata.ptr, p) == 32u8 || load_u8(fdata.ptr, p) == 9u8) { p += 1usize }
+    if p >= le || load_u8(fdata.ptr, p) == 35u8 { continue }
+    while p < le && load_u8(fdata.ptr, p) != 34u8 { p += 1usize }
+    if p >= le { continue }
+    p += 1usize
+    var tb = bbuf_new(inout a, 64usize)
+    while p < le {
+      let c = load_u8(fdata.ptr, p)
+      if c == 34u8 { break }
+      if c == 92u8 && p + 1usize < le {
+        let nx = load_u8(fdata.ptr, p + 1usize)
+        if nx == 120u8 && p + 3usize < le {
+          let h = hex_value(load_u8(fdata.ptr, p + 2usize))
+          let l = hex_value(load_u8(fdata.ptr, p + 3usize))
+          if h <= 15u8 && l <= 15u8 { bbuf_push(inout a, inout tb, h * 16u8 + l); p += 4usize; continue }
+        } else if nx == 110u8 { bbuf_push(inout a, inout tb, 10u8); p += 2usize; continue }
+        else if nx == 114u8 { bbuf_push(inout a, inout tb, 13u8); p += 2usize; continue }
+        else if nx == 116u8 { bbuf_push(inout a, inout tb, 9u8); p += 2usize; continue }
+        else { bbuf_push(inout a, inout tb, nx); p += 2usize; continue }
+      }
+      bbuf_push(inout a, inout tb, c)
+      p += 1usize
+    }
+    if tb.len > 0usize {
+      store_u64(dict, dcnt * 16usize, to_u64(int_from_ptr(tb.ptr)))
+      store_u64(dict, dcnt * 16usize + 8usize, to_u64(tb.len))
+      dcnt += 1usize
+    }
+  }
+}
+
+/* Coverage-guided mutation engine: bitflip, byteflip, arithmetic, interesting ints,
+   insert/delete/dup chunk, dictionary overwrite/insert, splice, havoc stacking. */
+fn mutate_from_corpus(
+  inout state: U64,
+  entries: RawPtr, count: USize,
+  dict: RawPtr, dcnt: USize,
+  data: RawPtr
+) unsafe -> Str {
+  let base_idx = to_usize(next_word(inout state) % to_u64(count))
+  let base = corpus_get(entries, base_idx)
+  var len = base.len
+  if len > MAX_INPUT { len = MAX_INPUT }
+  if len > 0usize { memcpy_raw(data, base.ptr, len) }
+
+  let rounds = 1usize + to_usize(next_word(inout state) % 5u64)
+  var r: USize = 0usize
+  while r < rounds {
+    let op = next_word(inout state) % 10u64
+    if op == 0u64 && len > 0usize {
+      /* Bitflip */
+      let p = to_usize(next_word(inout state) % to_u64(len))
+      let bit = to_u8(1u64 << (next_word(inout state) % 8u64))
+      store_u8(data, p, load_u8(data, p) ^ bit)
+    } else if op == 1u64 && len > 0usize {
+      /* Byteflip / random byte overwrite */
+      let p = to_usize(next_word(inout state) % to_u64(len))
+      store_u8(data, p, to_u8(next_word(inout state) & 255u64))
+    } else if op == 2u64 && len > 0usize {
+      /* Arithmetic ±1..35 */
+      let p = to_usize(next_word(inout state) % to_u64(len))
+      let d = to_u8(1u64 + (next_word(inout state) % 35u64))
+      let v = load_u8(data, p)
+      let nv = if (next_word(inout state) & 1u64) == 0u64 { to_u8((to_u32(v) + to_u32(d)) & 255u32) }
+        else { to_u8((to_u32(v) + 256u32 - to_u32(d)) & 255u32) }
+      store_u8(data, p, nv)
+    } else if op == 3u64 && len > 0usize {
+      /* Interesting 8/16/32-bit boundary values */
+      let p = to_usize(next_word(inout state) % to_u64(len))
+      let k = next_word(inout state) % 8u64
+      if k < 4u64 || p + 2usize > len {
+        let iv: U8 = if k == 0u64 { 0u8 } else if k == 1u64 { 1u8 } else if k == 2u64 { 127u8 } else if k == 3u64 { 128u8 } else { 255u8 }
+        store_u8(data, p, iv)
+      } else if k < 6u64 || p + 4usize > len {
+        let lo_b: U8 = 255u8
+        let hi_b: U8 = if k == 4u64 { 127u8 } else { 255u8 }
+        store_u8(data, p, lo_b)
+        store_u8(data, p + 1usize, hi_b)
+      } else {
+        let iv32: U32 = if k == 6u64 { 0x7fffffffu32 } else { 0xffffffffu32 }
+        store_u32(data, p, iv32)
+      }
+    } else if op == 4u64 && len < MAX_INPUT {
+      /* Insert 1..16 random bytes */
+      let ins = 1usize + to_usize(next_word(inout state) % 16u64)
+      let add = if len + ins <= MAX_INPUT { ins } else { MAX_INPUT - len }
+      let p = if len > 0usize { to_usize(next_word(inout state) % to_u64(len + 1usize)) } else { 0usize }
+      var k = len
+      while k > p { k -= 1usize; store_u8(data, k + add, load_u8(data, k)) }
+      var j: USize = 0usize
+      while j < add { store_u8(data, p + j, to_u8(next_word(inout state) & 255u64)); j += 1usize }
+      len += add
+    } else if op == 5u64 && len > 1usize {
+      /* Delete 1..16 bytes */
+      let del = 1usize + to_usize(next_word(inout state) % 16u64)
+      let rm = if del < len { del } else { len - 1usize }
+      let p = to_usize(next_word(inout state) % to_u64(len - rm + 1usize))
+      var k = p
+      while k + rm < len { store_u8(data, k, load_u8(data, k + rm)); k += 1usize }
+      len -= rm
+    } else if op == 6u64 && len > 0usize && len < MAX_INPUT {
+      /* Duplicate chunk */
+      let max_c = if len < 32usize { len } else { 32usize }
+      let clen = 1usize + to_usize(next_word(inout state) % to_u64(max_c))
+      let add = if len + clen <= MAX_INPUT { clen } else { MAX_INPUT - len }
+      let src_p = to_usize(next_word(inout state) % to_u64(len - add + 1usize))
+      var j: USize = 0usize
+      while j < add { store_u8(data, len + j, load_u8(data, src_p + j)); j += 1usize }
+      len += add
+    } else if op == 7u64 && dcnt > 0usize {
+      /* Dictionary token overwrite or insert */
+      let di = to_usize(next_word(inout state) % to_u64(dcnt))
+      let dp = ptr_from_int(to_usize(load_u64(dict, di * 16usize)))
+      let dl = to_usize(load_u64(dict, di * 16usize + 8usize))
+      if dl > 0usize && dl <= MAX_INPUT {
+        if len >= dl && (next_word(inout state) & 1u64) == 0u64 {
+          let p = to_usize(next_word(inout state) % to_u64(len - dl + 1usize))
+          memcpy_raw(ptr_add(data, p), dp, dl)
+        } else if len + dl <= MAX_INPUT {
+          let p = if len > 0usize { to_usize(next_word(inout state) % to_u64(len + 1usize)) } else { 0usize }
+          var k = len
+          while k > p { k -= 1usize; store_u8(data, k + dl, load_u8(data, k)) }
+          memcpy_raw(ptr_add(data, p), dp, dl)
+          len += dl
+        }
+      }
+    } else if op == 8u64 && count > 1usize && len > 0usize {
+      /* Splice with another corpus entry */
+      let other = corpus_get(entries, to_usize(next_word(inout state) % to_u64(count)))
+      if other.len > 0usize {
+        let cut_a = to_usize(next_word(inout state) % to_u64(len))
+        let cut_b = to_usize(next_word(inout state) % to_u64(other.len))
+        let tail = other.len - cut_b
+        let copy_n = if cut_a + tail <= MAX_INPUT { tail } else { MAX_INPUT - cut_a }
+        memcpy_raw(ptr_add(data, cut_a), ptr_add(other.ptr, cut_b), copy_n)
+        len = cut_a + copy_n
+      }
+    } else {
+      /* Random fresh short buffer */
+      let nlen = 1usize + to_usize(next_word(inout state) % 32u64)
+      var j: USize = 0usize
+      while j < nlen { store_u8(data, j, to_u8(next_word(inout state) & 255u64)); j += 1usize }
+      len = nlen
+    }
+    r += 1usize
+  }
+  Str(ptr: data, len: len)
+}
+
+/* Preserve the failure class throughout chunk deletion and byte reduction.
+Bound the number of executions for large or crashing counterexamples. */
+fn shrink(inout w: Worker, input: Str, status: Int, tmp: RawPtr) unsafe io -> Str {
+  var best = input
+  var chunk = best.len
+  var budget = if status == 1 { 2048 } else { 128 }
+  while chunk > 0usize && budget > 0 {
+    var i: USize = 0usize
+    while i + chunk <= best.len && budget > 0 {
+      memcpy_raw(tmp, best.ptr, i)
+      memcpy_raw(ptr_add(tmp, i), ptr_add(best.ptr, i + chunk), best.len - i - chunk)
+      let candidate = Str(ptr: tmp, len: best.len - chunk)
+      let result = check_input(inout w, candidate, true)
+      budget -= 1
+      if result == 2 || result < 0 { return best }
+      if result == status {
+        memcpy_raw(best.ptr, tmp, candidate.len)
+        best.len = candidate.len
+      } else {
+        i += chunk
+      }
+    }
+    chunk /= 2usize
+  }
+  var i: USize = 0usize
+  while i < best.len && budget > 0 {
+    var value = load_u8(best.ptr, i)
+    var bit = 128u8
+    while bit != 0u8 && budget > 0 {
+      if (value & bit) != 0u8 {
+        store_u8(best.ptr, i, value ^ bit)
+        let result = check_input(inout w, best, true)
+        budget -= 1
+        if result == status { value = value ^ bit }
+        store_u8(best.ptr, i, value)
+        if result == 2 || result < 0 { return best }
+      }
+      bit = bit >> 1u8
+    }
+    i += 1usize
+  }
+  best
+}
+
+fn report(inout a: Arena, name: Str, json: Bool, guided: Bool, edges: USize, corpus_cnt: USize,
+  seed: U64, runs: U64, status: Int, best: Str, original: USize) unsafe io -> Unit {
+  var out = bbuf_new(inout a, 256usize)
+  if json {
+    bbuf_lit(inout a, inout out, "{\"kind\":\"fuzz\",\"name\":")
+    json_push_str(inout a, inout out, name)
+    bbuf_lit(inout a, inout out, ",\"ok\":")
+    if status == 0 { bbuf_lit(inout a, inout out, "true") } else { bbuf_lit(inout a, inout out, "false") }
+    bbuf_lit(inout a, inout out, ",\"seed\":")
+  } else {
+    if status == 0 { bbuf_lit(inout a, inout out, "[PASS] ") } else { bbuf_lit(inout a, inout out, "[FAIL] ") }
+    bbuf_str(inout a, inout out, name)
+    bbuf_lit(inout a, inout out, " seed=")
+  }
+  bbuf_u64_dec(inout a, inout out, seed)
+  if json { bbuf_lit(inout a, inout out, ",\"cases\":") } else { bbuf_lit(inout a, inout out, " cases=") }
+  bbuf_u64_dec(inout a, inout out, runs)
+  if guided {
+    if json {
+      bbuf_lit(inout a, inout out, ",\"edges\":")
+      bbuf_u64_dec(inout a, inout out, to_u64(edges))
+      bbuf_lit(inout a, inout out, ",\"corpus\":")
+      bbuf_u64_dec(inout a, inout out, to_u64(corpus_cnt))
+    } else {
+      bbuf_lit(inout a, inout out, " edges=")
+      bbuf_u64_dec(inout a, inout out, to_u64(edges))
+      bbuf_lit(inout a, inout out, " corpus=")
+      bbuf_u64_dec(inout a, inout out, to_u64(corpus_cnt))
+    }
+  }
+  if status > 0 {
+    let reason = if status == 1 { str_lit("false") } else if status == 2 { str_lit("timeout") } else { str_lit("exit") }
+    if json {
+      bbuf_lit(inout a, inout out, ",\"reason\":")
+      json_push_str(inout a, inout out, reason)
+    } else {
+      bbuf_lit(inout a, inout out, " reason=")
+      bbuf_str(inout a, inout out, reason)
+    }
+    if status >= 256 {
+      if json { bbuf_lit(inout a, inout out, ",\"exit_code\":") } else { bbuf_lit(inout a, inout out, " code=") }
+      bbuf_i64_dec(inout a, inout out, status - 256)
+    }
+    if json { bbuf_lit(inout a, inout out, ",\"original_bytes\":") } else { bbuf_lit(inout a, inout out, " original_bytes=") }
+    bbuf_u64_dec(inout a, inout out, to_u64(original))
+    if json {
+      bbuf_lit(inout a, inout out, ",\"input\":\"")
+    } else {
+      bbuf_lit(inout a, inout out, "\nReplay with --fuzz --filter ")
+      bbuf_str(inout a, inout out, name)
+      bbuf_lit(inout a, inout out, " --input \"")
+    }
+    let hex = str_lit("0123456789abcdef")
+    var i: USize = 0usize
+    while i < best.len {
+      let x = to_usize(load_u8(best.ptr, i))
+      bbuf_push(inout a, inout out, load_u8(hex.ptr, x / 16usize))
+      bbuf_push(inout a, inout out, load_u8(hex.ptr, x % 16usize))
+      i += 1usize
+    }
+    bbuf_push(inout a, inout out, 34u8)
+  }
+  if json { bbuf_push(inout a, inout out, 125u8) }
+  bbuf_push(inout a, inout out, 10u8)
+  let _ = write_all(1, out.ptr, out.len)
+}
+
+fn drive(inout a: Arena, ref it: Interner, bin: Str, ref names: U32Vec, f: FuzzOptions, json: Bool) unsafe io -> Int {
+  let args = arena_calloc(inout a, 16usize)
+  store_u64(args, 0usize, to_u64(int_from_ptr(bin.ptr)))
+  let sigaction = if HOST_AARCH64 { 134 } else { 13 }
+  let ignore = arena_calloc(inout a, 32usize)
+  let old = arena_calloc(inout a, 32usize)
+  store_u64(ignore, 0usize, 1u64)
+  if syscall(sigaction, 13, ignore, old, 8) < 0 {
+    write_lit(2, "sweat test --fuzz: could not install SIGPIPE handler\n")
+    return 2
+  }
+
+  var cov_fd: Int = -1
+  var cov_ptr = null_ptr()
+  if f.guided {
+    let (cfd, cptr) = cov_shm_open()
+    cov_fd = cfd
+    cov_ptr = cptr
+  }
+
+  let dict = arena_calloc(inout a, MAX_DICT * 16usize)
+  var dcnt: USize = 0usize
+  load_dict_file(inout a, f.dict_file, dict, inout dcnt)
+
+  var w = Worker(
+    bin: bin, old_pipe: old, cargv: args, cenvp: build_envp_arr(inout a), pid: -1, fd: -1,
+    cov_fd: cov_fd, cov_ptr: cov_ptr,
+    scratch: arena_calloc(inout a, 24usize), packet: arena_alloc(inout a, MAX_INPUT + 4usize), id: 0u32
+  )
+  let data = arena_alloc(inout a, MAX_INPUT)
+  let tmp = arena_alloc(inout a, MAX_INPUT)
+  let time_sc = arena_calloc(inout a, 16usize)
+  var failed = false
+  while to_usize(w.id) < names.len {
+    let name = interner_get(it, u32vec_get(names, to_usize(w.id)))
+    var state = f.seed
+    var runs: U64 = 0u64
+    var status = 0
+    var input = str_empty()
+    let entries = arena_calloc(inout a, MAX_CORPUS * 16usize)
+    var corpus_cnt: USize = 0usize
+    let virgin = if f.guided { arena_calloc(inout a, COV_MAP_SIZE) } else { null_ptr() }
+    var total_edges: USize = 0usize
+    var seed_idx: USize = 0usize
+    if f.guided {
+      load_corpus_dir(inout a, f.corpus_dir, entries, inout corpus_cnt)
+      if corpus_cnt == 0usize {
+        let _ = corpus_add(inout a, entries, inout corpus_cnt, str_empty())
+      }
+    }
+    let start_ns = if f.max_time_sec > 0u64 { fuzz_now_ns(time_sc) } else { 0u64 }
+    let deadline_ns = if f.max_time_sec > 0u64 { start_ns + f.max_time_sec * 1000000000u64 } else { 0u64 }
+    let max_runs = if f.max_time_sec > 0u64 && !f.has_cases { MAX_CASES } else { f.cases }
+
+    while runs < max_runs {
+      if deadline_ns > 0u64 && (runs & 15u64) == 0u64 && fuzz_now_ns(time_sc) >= deadline_ns {
+        break
+      }
+      if f.replay {
+        input = Str(ptr: data, len: f.input.len / 2usize)
+        var j: USize = 0usize
+        while j < input.len {
+          let hi = hex_value(load_u8(f.input.ptr, j * 2usize))
+          let lo = hex_value(load_u8(f.input.ptr, j * 2usize + 1usize))
+          store_u8(data, j, hi * 16u8 + lo)
+          j += 1usize
+        }
+      } else if f.guided && seed_idx < corpus_cnt && runs < to_u64(corpus_cnt) {
+        let citem = corpus_get(entries, seed_idx)
+        seed_idx += 1usize
+        if citem.len > 0usize { memcpy_raw(data, citem.ptr, citem.len) }
+        input = Str(ptr: data, len: citem.len)
+      } else if f.guided && runs >= 8u64 && corpus_cnt > 0usize {
+        input = mutate_from_corpus(inout state, entries, corpus_cnt, dict, dcnt, data)
+      } else {
+        input = generate(inout state, runs, data)
+      }
+      runs += 1u64
+      status = check_input(inout w, input, false)
+      if status != 0 { break }
+      if f.guided && cov_check_new_edges(cov_ptr, virgin, inout total_edges) {
+        if corpus_add(inout a, entries, inout corpus_cnt, input) && f.corpus_dir.len > 0usize {
+          save_corpus_item(inout a, f.corpus_dir, "cov-", input)
+        }
+      }
+    }
+    if status < 0 {
+      let _ = stop(inout w, true)
+      if cov_fd >= 0 { close_fd(cov_fd) }
+      let _ = syscall(sigaction, 13, old, 0, 8)
+      write_lit(2, "sweat test --fuzz: worker communication failed\n")
+      return 2
+    }
+    var best = input
+    if status != 0 {
+      failed = true
+      if status != 2 && !f.no_shrink {
+        /* Recheck in a quiet, fresh worker before reducing a failure. */
+        let _ = stop(inout w, true)
+        if check_input(inout w, input, true) == status {
+          best = shrink(inout w, input, status, tmp)
+        }
+      }
+      if f.artifacts_dir.len > 0usize {
+        save_corpus_item(inout a, f.artifacts_dir, "crash-", best)
+      }
+    }
+    let _ = stop(inout w, true)
+    report(inout a, name, json, f.guided, total_edges, corpus_cnt, f.seed, runs, status, best, input.len)
+    w.id += 1u32
+  }
+  if cov_fd >= 0 { close_fd(cov_fd) }
+  let _ = syscall(sigaction, 13, old, 0, 8)
+  if failed { return 1 }
+  0
+}
+
+pub fn run_fuzz_cmd(
+  inout a: Arena, inout de: DiagEngine, inout it: Interner, inout ast: Ast, inout prog: Program,
+  cfg: CfgEnv, json: Bool, cg_opts: CodegenOpts, filter: Str, f: FuzzOptions
+) unsafe io -> Int {
+  var src = bbuf_new(inout a, 2048usize)
+  var names = u32vec_new(inout a, 8usize)
+  if !emit_runner(inout a, inout it, inout de, ast, prog, filter, inout names, inout src) {
+    write_lit(2, "sweat test --fuzz: invalid property module path\n")
+    return 2
+  }
+  if de.error_count > 0u32 {
+    diag_flush(de, 2)
+    return 1
+  }
+  if names.len == 0usize {
+    write_lit(2, "sweat test --fuzz: no matching fn fuzz_name(input: Bytes) -> Bool properties\n")
+    return 2
+  }
+  let path = str_lit("<fuzz>/runner.swt")
+  let tokens = lex_file(inout a, inout it, inout de, path, src.ptr, src.len)
+  var owner = 0u32
+  if de.error_count == 0u32 {
+    let fid = ast_add_file(inout a, inout ast, path, src.ptr, src.len)
+    let node = parse_module(inout a, inout it, inout de, inout ast, fid, tokens)
+    owner = program_add_module(inout a, inout it, inout de, ast, inout prog, node, 0u32, str_empty())
+  }
+  if de.error_count == 0u32 { load_embedded_stdlib_cfg(inout a, inout it, inout de, inout ast, inout prog, cfg) }
+  if de.error_count == 0u32 { let _ = sema_check_program(inout a, inout it, inout de, inout ast, inout prog, false) }
+  if de.error_count > 0u32 {
+    diag_flush(de, 2)
+    return 1
+  }
+  var i: USize = 0usize
+  var entry: U32 = 0u32
+  while i < prog.all_fns.len {
+    let sid = u32vec_get(prog.all_fns, i)
+    let s = sym_get(prog, sid)
+    if s.owner_mod == owner && (s.flags & SF_IS_CLOSURE) == 0u32 && str_eq_lit(interner_get(it, s.name_sym), "__fuzz_entry") {
+      entry = sid
+      break
+    }
+    i += 1usize
+  }
+  if entry == 0u32 {
+    write_lit(2, "sweat test --fuzz: missing runner entry\n")
+    return 2
+  }
+  prog.entry_main = entry
+  lower_assignment_places(inout a, inout it, inout ast, inout prog)
+  let bin = tmp_create_file(inout a, "sweat-fuzz-", "")
+  if bin.len == 0usize {
+    write_lit(2, "sweat test --fuzz: cannot create private temporary executable\n")
+    return 2
+  }
+  var f_cg = cg_opts
+  if f.guided && !HOST_AARCH64 {
+    f_cg.fuzz_cov = true
+  }
+  let ok = codegen_emit_host_elf(inout a, it, inout de, ast, prog, bin.ptr, f_cg)
+  diag_flush(de, 2)
+  var rc = 1
+  if ok && de.error_count == 0u32 {
+    if f.jobs > 1usize && !f.replay && f.cases >= to_u64(f.jobs) {
+      /* Parallel multi-worker fuzzing across `f.jobs` processes with distinct seeds */
+      let nj = if f.jobs > 16usize { 16usize } else { f.jobs }
+      let pids = arena_calloc(inout a, nj * 8usize)
+      var wi: USize = 0usize
+      while wi < nj {
+        let pid = fork_process()
+        if pid == 0 {
+          var wf = f
+          wf.jobs = 1usize
+          wf.seed = wrapping_add(f.seed, to_u64(wi))
+          wf.cases = (f.cases + to_u64(nj) - 1u64) / to_u64(nj)
+          let wrc = drive(inout a, it, bin, names, wf, json)
+          exit(to_i32_exit(wrc))
+        }
+        store_u64(pids, wi * 8usize, to_u64(pid))
+        wi += 1usize
+      }
+      rc = 0
+      let st_p = arena_calloc(inout a, 8usize)
+      wi = 0usize
+      while wi < nj {
+        let pid = to_int(load_u64(pids, wi * 8usize))
+        if pid > 0 {
+          var w = syscall(SYS_WAIT4, pid, st_p, 0, 0)
+          while w == -EINTR { w = syscall(SYS_WAIT4, pid, st_p, 0, 0) }
+          let st = to_int(load_u32(st_p, 0usize))
+          let wrc = if (st & 127) == 0 { (st >> 8) & 255 } else { 128 + (st & 127) }
+          if wrc != 0 && (rc == 0 || wrc == 2) { rc = wrc }
+        }
+        wi += 1usize
+      }
+    } else {
+      rc = drive(inout a, it, bin, names, f, json)
+    }
+  }
+  let _ = unlink_at(bin.ptr, 0)
+  rc
+}
+
+fn to_i32_exit(v: Int) -> I32 {
+  if v == 0 { return 0i32 }
+  if v == 1 { return 1i32 }
+  2i32
+}

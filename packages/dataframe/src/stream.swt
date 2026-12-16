@@ -1,0 +1,392 @@
+module dataframe.stream
+
+use dataframe (Column, DataFrame, Kind, Metric)
+use std.math (abs, is_finite)
+use std.rt (to_f64, to_int)
+use std.unicode (decode_str_at)
+
+const MAX_GROUPS: USize = 262144usize
+
+struct Summary {
+  n: USize
+  sum: F64
+  correction: F64
+  low: F64
+  high: F64
+}
+
+fn empty() -> Summary { Summary(n: 0usize, sum: 0.0, correction: 0.0, low: 0.0, high: 0.0) }
+
+fn single(value: Option[F64]) fails String -> Summary {
+  let x = value else { return empty() }
+  if !is_finite(x) { fail "nonfinite measurement" }
+  Summary(n: 1usize, sum: x, correction: 0.0, low: x, high: x)
+}
+
+fn combine(ref a: Summary, ref b: Summary) fails String -> Summary {
+  if a.n == 0usize { return b }
+  if b.n == 0usize { return a }
+  if a.n > 0x7fffffffffffffffusize - b.n { fail "measurement count overflow" }
+  let sum = a.sum + b.sum
+  let error = if abs(a.sum) >= abs(b.sum) { (a.sum - sum) + b.sum } else { (b.sum - sum) + a.sum }
+  let correction = a.correction + b.correction + error
+  if !is_finite(sum + correction) { fail "measurement sum overflow" }
+  let low = if a.low < b.low { a.low } else { b.low }
+  let high = if a.high > b.high { a.high } else { b.high }
+  Summary(n: a.n + b.n, sum: sum, correction: correction, low: low, high: high)
+}
+
+fn metric(ref s: Summary) -> Option[Metric] {
+  if s.n == 0usize { return Option.none }
+  let total = s.sum + s.correction
+  Option.some(Metric(count: s.n, sum: total, mean: total / to_f64(s.n), min: s.low, max: s.high))
+}
+
+fn column(ref frame: DataFrame, ref name: String) fails String -> Column {
+  for i in 0usize..frame.names.len() {
+    if frame.names[i] == name { return frame.columns[i] }
+  }
+  fail "unknown stream column"
+}
+
+fn sample(ref col: Column, row: USize) fails String -> Option[F64] {
+  if col.present[row] == 0u8 { return Option.none }
+  if col.kind == Kind.real { return Option.some(col.reals[row]) }
+  let x = col.integers[row]
+  if x < -9007199254740991 || x > 9007199254740991 { fail "measurement exceeds safe integer precision" }
+  Option.some(to_f64(x))
+}
+
+// Each key uses a segment tree over a circular buffer. Replacing a leaf
+// touches log2(width) summaries without rescanning or subtracting a
+// rounded-out value from a long-lived sum.
+struct Ring {
+  next: USize
+  nodes: List[Summary]
+}
+
+impl Ring {
+  fn new(width: USize) -> Ring {
+    var nodes: List[Summary] = List.empty()
+    for _ in 0usize..width * 2usize { nodes.push(empty()) }
+    Ring(next: width, nodes: nodes)
+  }
+
+  fn put(inout self, ref leaf: Summary) fails String -> Option[Metric] {
+    // Compute first, then commit so an overflow cannot corrupt the tree.
+    var path = [empty(); 21]
+    path[0usize] = leaf
+    var i = self.next
+    var depth = 0usize
+    while i > 1usize {
+      let next = combine(path[depth], self.nodes[i ^ 1usize])?
+      depth += 1usize
+      path[depth] = next
+      i /= 2usize
+    }
+    i = self.next
+    for j in 0usize..depth + 1usize {
+      self.nodes[i] = path[j]
+      i /= 2usize
+    }
+    self.next += 1usize
+    if self.next == self.nodes.len() { self.next = self.nodes.len() / 2usize }
+    metric(path[depth])
+  }
+}
+
+pub struct Rolling {
+  width: USize
+  max_keys: USize
+  index: Map[String, USize]
+  names: List[String]
+  rings: List[Ring]
+}
+
+impl Rolling {
+  pub fn new(width: USize, max_keys: USize) fails String -> Rolling {
+    if max_keys == 0usize || max_keys > MAX_GROUPS || width == 0usize || width > 1048576usize / max_keys {
+      fail "invalid rolling window capacity"
+    }
+    Rolling(width: width, max_keys: max_keys, index: Map.empty(), names: List.empty(), rings: List.empty())
+  }
+
+  pub fn keys(ref self) -> USize { self.rings.len() }
+
+  /// Null occupies one position without contributing a measurement.
+  pub fn push(inout self, key: String, value: Option[F64]) fails String -> Option[Metric] {
+    if key.len() > 256usize { fail "stream key too long" }
+    let leaf = single(value)?
+    let slot = self.index.get(key).unwrap_or(self.rings.len())
+    if slot == self.rings.len() {
+      if slot >= self.max_keys { fail "rolling key capacity exceeded" }
+      self.index.set(key, slot)
+      self.names.push(key)
+      self.rings.push(Ring.new(self.width))
+    }
+    self.rings[slot].put(leaf)?
+  }
+
+  /// Transactional batch with one trailing result per selected input row.
+  pub fn ingest(inout self, ref frame: DataFrame, key: String, value: String) fails String -> List[Option[Metric]] {
+    let k = column(frame, key)?
+    let v = column(frame, value)?
+    if k.kind != Kind.text || (v.kind != Kind.integer && v.kind != Kind.real) {
+      fail "expected text key and numeric measurement"
+    }
+    var staged = self
+    var results: List[Option[Metric]] = List.empty()
+    for row in frame.rows {
+      if k.present[row] == 0u8 { fail "null rolling key" }
+      let observation = sample(v, row)?
+      let current = staged.push(k.strings[row], observation)?
+      results.push(current)
+    }
+    self = staged
+    results
+  }
+
+  /// Reclaim one key in constant expected time by moving the last ring.
+  pub fn forget(inout self, key: String) -> Bool {
+    let slot = self.index.remove(key) else { return false }
+    let ring = self.rings.pop() else panic("missing rolling window")
+    let name = self.names.pop() else panic("missing rolling key")
+    if slot < self.rings.len() {
+      self.index.set(name, slot)
+      self.names[slot] = name
+      self.rings[slot] = ring
+    }
+    true
+  }
+
+  pub fn clear(inout self) {
+    self.index = Map.empty()
+    self.names = List.empty()
+    self.rings = List.empty()
+  }
+}
+
+struct Bucket {
+  start: Int
+  keys: List[String]
+  index: Map[String, USize]
+  values: List[Summary]
+}
+
+impl Bucket {
+  fn new(start: Int, key: String, initial: Summary) -> Bucket {
+    var bucket = Bucket(start: start, keys: List.empty(), index: Map.empty(), values: List.empty())
+    bucket.index.set(key, 0usize)
+    bucket.keys.push(key)
+    bucket.values.push(initial)
+    bucket
+  }
+
+  fn add(inout self, key: String, ref leaf: Summary, full: Bool) fails String -> Bool {
+    let slot = self.index.get(key).unwrap_or(self.keys.len())
+    if slot == self.keys.len() {
+      if full { fail "open window capacity exceeded" }
+      self.index.set(key, slot)
+      self.keys.push(key)
+      self.values.push(leaf)
+      return true
+    }
+    let next = combine(self.values[slot], leaf)?
+    self.values[slot] = next
+    false
+  }
+}
+
+pub struct ClosedWindow {
+  pub key: String
+  pub start: Int
+  pub end: Int
+  pub stats: Option[Metric]
+}
+
+pub struct TimeWindows {
+  width: Int
+  lateness: Int
+  capacity: USize
+  groups: USize
+  progress: Int
+  closed: Bool
+  positions: Map[Int, USize]
+  heap: List[Bucket]
+}
+
+impl TimeWindows {
+  pub fn new(width: Int, lateness: Int, capacity: USize) fails String -> TimeWindows {
+    if width <= 0 || lateness < 0 || capacity == 0usize || capacity > MAX_GROUPS {
+      fail "invalid time window configuration"
+    }
+    TimeWindows(width: width, lateness: lateness, capacity: capacity, groups: 0usize,
+      progress: 0, closed: false, positions: Map.empty(), heap: List.empty())
+  }
+
+  pub fn open_groups(ref self) -> USize { self.groups }
+
+  // Map positions into a min-heap. A jump in progress skips empty periods
+  // without scanning the intervening time or any unexpired keys.
+  fn swap(inout self, i: USize, j: USize) {
+    let old = self.heap[i]
+    self.heap[i] = self.heap[j]
+    self.heap[j] = old
+    self.positions.set(self.heap[i].start, i)
+    self.positions.set(self.heap[j].start, j)
+  }
+
+  fn insert(inout self, bucket: Bucket) {
+    var i = self.heap.len()
+    self.positions.set(bucket.start, i)
+    self.heap.push(bucket)
+    while i > 0usize {
+      let parent = (i - 1usize) / 2usize
+      if self.heap[parent].start <= self.heap[i].start { break }
+      self.swap(parent, i)
+      i = parent
+    }
+  }
+
+  fn pop(inout self) -> Bucket {
+    let last = self.heap.len() - 1usize
+    if last > 0usize { self.swap(0usize, last) }
+    let oldest = self.heap.pop() else panic("missing time window")
+    let _ = self.positions.remove(oldest.start)
+    self.groups -= oldest.keys.len()
+    var i = 0usize
+    while i < last / 2usize {
+      var child = i * 2usize + 1usize
+      if child + 1usize < last && self.heap[child + 1usize].start < self.heap[child].start {
+        child += 1usize
+      }
+      if self.heap[i].start <= self.heap[child].start { break }
+      self.swap(i, child)
+      i = child
+    }
+    oldest
+  }
+
+  /// True means accepted. False means this event belongs to a closed
+  /// window. Invalid or overflowing inputs fail without modifying state.
+  pub fn push(inout self, key: String, timestamp: Int, value: Option[F64]) fails String -> Bool {
+    if self.closed { fail "stream already finished" }
+    if timestamp < 0 || key.len() > 256usize { fail "invalid event" }
+    let start = timestamp - timestamp % self.width
+    if start > Int.max - self.width { fail "window end overflow" }
+    let leaf = single(value)?
+    if start + self.width <= self.progress - self.lateness { return false }
+    let full = self.groups >= self.capacity
+    match self.positions.get(start) {
+      .some(slot) {
+        if self.heap[slot].add(key, leaf, full)? { self.groups += 1usize }
+      }
+      .none {
+        if full { fail "open window capacity exceeded" }
+        self.insert(Bucket.new(start, key, leaf))
+        self.groups += 1usize
+      }
+    }
+    true
+  }
+
+  /// All-or-nothing batch. Return the number of late rows. Null keys
+  /// and timestamps are rejected, null measurements remain in the group.
+  pub fn ingest(inout self, ref frame: DataFrame, key: String, time: String, value: String) fails String -> USize {
+    if self.closed { fail "stream already finished" }
+    let k = column(frame, key)?
+    let t = column(frame, time)?
+    let v = column(frame, value)?
+    if k.kind != Kind.text || t.kind != Kind.integer || (v.kind != Kind.integer && v.kind != Kind.real) {
+      fail "expected text key, integer timestamp and numeric measurement"
+    }
+    var staged = self
+    var late = 0usize
+    for row in frame.rows {
+      if k.present[row] == 0u8 || t.present[row] == 0u8 { fail "null stream key or timestamp" }
+      let observation = sample(v, row)?
+      let accepted = staged.push(k.strings[row], t.integers[row], observation)?
+      if !accepted { late += 1usize }
+    }
+    self = staged
+    late
+  }
+
+  fn drain(inout self, cutoff: Int) -> List[ClosedWindow] {
+    var rows: List[ClosedWindow] = List.empty()
+    while self.heap.len() != 0usize && self.heap[0usize].start + self.width <= cutoff {
+      let bucket = self.pop()
+      for i in 0usize..bucket.keys.len() {
+        rows.push(ClosedWindow(key: bucket.keys[i], start: bucket.start,
+            end: bucket.start + self.width, stats: metric(bucket.values[i])))
+      }
+    }
+    rows
+  }
+
+  pub fn advance(inout self, progress: Int) fails String -> List[ClosedWindow] {
+    if self.closed || progress < self.progress { fail "stream progress cannot move backwards" }
+    self.progress = progress
+    self.drain(progress - self.lateness)
+  }
+
+  pub fn finish(inout self) -> List[ClosedWindow] {
+    self.closed = true
+    self.drain(Int.max)
+  }
+}
+
+/// One native row per closed group. Null-only groups report count zero
+/// with missing sum, mean, min and max.
+pub fn window_frame(ref windows: List[ClosedWindow]) fails String -> DataFrame {
+  if windows.len() > 1048576usize { fail "window frame too large" }
+  var rows: List[USize] = List.empty()
+  var columns: List[Column] = List.empty()
+  var names: List[String] = List.empty()
+  names.push("key")
+  names.push("start")
+  names.push("end")
+  names.push("count")
+  names.push("sum")
+  names.push("mean")
+  names.push("min")
+  names.push("max")
+  columns.push(Column.new(Kind.text))
+  for _ in 1..4 { columns.push(Column.new(Kind.integer)) }
+  for _ in 4..8 { columns.push(Column.new(Kind.real)) }
+  for i in 0usize..windows.len() {
+    let w = windows[i]
+    if w.key.len() > 256usize || w.start < 0 || w.end <= w.start { fail "invalid window" }
+    var p = 0usize
+    while p < w.key.len() {
+      let rune = decode_str_at(w.key, p)
+      if !rune.valid { fail "invalid UTF-8 window key" }
+      p += rune.len
+    }
+    rows.push(i)
+    columns[0usize].strings.push(w.key)
+    columns[1usize].integers.push(w.start)
+    columns[2usize].integers.push(w.end)
+    for j in 0usize..4usize { columns[j].present.push(1u8) }
+    match w.stats {
+      .some(m) {
+        if m.count == 0usize || m.count > 0x7fffffffffffffffusize { fail "invalid measurement count" }
+        if !is_finite(m.sum) || !is_finite(m.mean) || !is_finite(m.min) || !is_finite(m.max) { fail "invalid metric" }
+        columns[3usize].integers.push(to_int(m.count))
+        columns[4usize].reals.push(m.sum)
+        columns[5usize].reals.push(m.mean)
+        columns[6usize].reals.push(m.min)
+        columns[7usize].reals.push(m.max)
+        for j in 4usize..8usize { columns[j].present.push(1u8) }
+      }
+      .none {
+        columns[3usize].integers.push(0)
+        for j in 4usize..8usize {
+          columns[j].reals.push(0.0)
+          columns[j].present.push(0u8)
+        }
+      }
+    }
+  }
+  DataFrame(names: names, columns: columns, rows: rows)
+}

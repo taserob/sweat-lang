@@ -1,0 +1,215 @@
+@forbid(unsafe)
+module spack.model
+
+use std.collections (sort_unstable)
+use std.rt (to_u32)
+use std.json (JsonDoc)
+use std.path (dirname, join, normalize)
+use std.pqc (sha256_bytes, sha256_hex, bytes_to_hex)
+
+/// Maximum packed payload and individual archive budget.
+pub const MAX_BYTES: USize = 268435456usize
+/// Aggregate limit for imported root filesystems, including hardlink aliases.
+pub const MAX_UNPACKED: USize = 536870912usize
+/// Maximum number of paths in a stage.
+pub const MAX_ENTRIES: USize = 100000usize
+
+/// A regular file, directory, or symbolic link in the image filesystem.
+pub struct Entry {
+  pub data: Bytes
+  pub mode: U32
+  pub uid: U32
+  pub gid: U32
+  pub dir: Bool
+  pub link: String
+  pub dirty: Bool
+}
+
+/// An immutable, verified base layer and its uncompressed digest.
+pub struct Layer {
+  pub data: Bytes
+  pub media: String
+  pub hash: String
+  pub diff: String
+  pub packed_size: USize
+  pub raw_size: USize
+  pub entries: USize
+}
+
+/// Image paths are absolute. Imported layers keep their original bytes and
+/// compression. A stage also tracks pending changes and lower-layer deletions.
+pub struct Stage {
+  pub files: Map[String, Entry]
+  pub layers: List[Layer]
+  pub config: JsonDoc
+  pub removed: Set[String]
+  pub size: USize
+  pub source: String = ""
+  pub tree: String = ""
+  pub catalog: String = ""
+}
+
+/// Create an empty stage with no inherited configuration.
+pub fn scratch() -> Stage {
+  Stage(files: Map.empty(), layers: List.empty(), config: JsonDoc.empty_object(), removed: Set.empty(), size: 0usize)
+}
+
+/// Return a complete sha256-prefixed OCI digest.
+pub fn digest(ref data: Bytes) -> String {
+  "sha256:" + bytes_to_hex(sha256_bytes(data))
+}
+
+/// Make paths absolute, refusing traversal and reserved whiteout names.
+pub fn image_path(workdir: String, raw: String) fails String -> String {
+  if raw.is_empty() || raw.contains("\0") || raw.len() > 4095usize { fail "invalid image path" }
+  var path = raw
+  if !path.starts_with("/") { path = join(workdir, path) }
+  if !path.starts_with("/") || path.len() > 4095usize { fail "invalid image path " + raw }
+  let parts = path.split("/")
+  if parts.len() > 130usize { fail "image path too deep" }
+  for part in parts {
+    if part == ".." || part.starts_with(".wh.") || part.len() > 255usize {
+      fail "invalid or reserved image path " + raw
+    }
+  }
+  normalize(path)
+}
+
+/// Return the configured working directory or the image root.
+pub fn workdir(ref stage: Stage) -> String {
+  let id = stage.config.obj_get(stage.config.root, "WorkingDir") else { return "/" }
+  let dir = stage.config.as_str(id) else { return "/" }
+  if dir.is_empty() { return "/" }
+  dir
+}
+
+/// Construct a default 0755 directory.
+pub fn directory(dirty: Bool) -> Entry {
+  Entry(data: Bytes.empty(), mode: 493u32, uid: 0u32, gid: 0u32, dir: true, link: "", dirty: dirty)
+}
+
+/// The fixed-width snapshot index avoids constructing a map with thousands
+/// of entries for a handful of COPY destinations. Hashes also allow paths
+/// containing arbitrary whitespace. Only metadata is used for lookups.
+pub const RECORD: USize = 95usize
+
+fn decimal(n: U32) -> String {
+  let digits = "0000000000{n}"
+  digits.slice(digits.len() - 10usize, digits.len())
+}
+
+/// Index a fully verified and merged base.
+pub fn catalog(ref stage: Stage) fails String -> String {
+  var rows: List[String] = List.empty()
+  for path in stage.files.keys() {
+    let item = stage.files.get(path) else { fail "missing base path" }
+    let kind = if item.dir { "d" } else { "f" }
+    rows.push(sha256_hex(path) + kind + decimal(item.mode) + decimal(item.uid) + decimal(item.gid))
+  }
+  sort_unstable(inout rows)
+  rows.join("")
+}
+
+/// Look up type, mode and ownership. Callers needing data must expand the base.
+pub fn metadata(ref stage: Stage, path: String) -> Option[Entry] {
+  if let .some(item) = stage.files.get(path) { return Option.some(item) }
+  inherited_metadata(stage, path)
+}
+
+/// Look up only the immutable lower image, excluding pending changes.
+pub fn inherited_metadata(ref stage: Stage, path: String) -> Option[Entry] {
+  if stage.catalog.is_empty() { return Option.none }
+  var ancestor = path
+  while ancestor != "/" {
+    if stage.removed.contains(ancestor) { return Option.none }
+    ancestor = dirname(ancestor)
+  }
+  let key = sha256_hex(path)
+  var lo = 0usize
+  var hi = stage.catalog.len() / RECORD
+  while lo < hi {
+    let mid = (lo + hi) / 2usize
+    let start = mid * RECORD
+    let name = stage.catalog.slice(start, start + 64usize)
+    if name == key {
+      let row = stage.catalog.slice(start, start + RECORD)
+      var item = directory(false)
+      item.dir = row.byte_at(64usize) == 100u8
+      item.mode = to_u32(row.slice(65usize, 75usize).parse_int() else 0)
+      item.uid = to_u32(row.slice(75usize, 85usize).parse_int() else 0)
+      item.gid = to_u32(row.slice(85usize, 95usize).parse_int() else 0)
+      return Option.some(item)
+    }
+    if name < key { lo = mid + 1usize } else { hi = mid }
+  }
+  Option.none
+}
+
+fn place(inout stage: Stage, path: String, item: Entry) fails String -> Unit {
+  if path == "/" {
+    if !item.dir { fail "cannot replace image root" }
+    return
+  }
+  match stage.files.get(path) {
+    .some(old) {
+      if old.dir != item.dir { fail "file and directory conflict at " + path }
+      stage.size -= old.data.len()
+    }
+    .none {
+      if let .some(base) = metadata(stage, path) {
+        if base.dir != item.dir { fail "file and directory conflict at " + path }
+      }
+      let parent = dirname(path)
+      if parent != "/" {
+        match stage.files.get(parent) {
+          .some(entry) {
+            if !entry.dir { fail "image parent is not a directory " + parent }
+          }
+          .none {
+            let dir = metadata(stage, parent) else directory(item.dirty)
+            if !dir.dir { fail "image parent is not a directory " + parent }
+            place(inout stage, parent, dir)?
+          }
+        }
+      }
+      if stage.files.len() >= MAX_ENTRIES { fail "too many image entries" }
+    }
+  }
+  if item.dirty { let _ = stage.removed.remove(path) }
+  let limit = if item.dirty && stage.layers.is_empty() { MAX_BYTES } else { MAX_UNPACKED }
+  if stage.size > limit || item.data.len() > limit - stage.size { fail "image files exceed stage limit" }
+  stage.size += item.data.len()
+  stage.files.set(path, item)
+}
+
+/// Insert or update one canonical path, creating missing parent directories.
+pub fn put(inout stage: Stage, path: String, item: Entry) fails String -> Unit {
+  if image_path("/", path)? != path { fail "non-canonical image path " + path }
+  place(inout stage, path, item)?
+}
+
+/// Apply a deletion that has already been recorded in an imported layer.
+pub fn forget(inout stage: Stage, path: String) -> Unit {
+  let old = stage.files.remove(path) else { return }
+  stage.size -= old.data.len()
+}
+
+/// Remove an entry and record a whiteout if the stage uses a base layout.
+pub fn remove_entry(inout stage: Stage, path: String) -> Unit {
+  forget(inout stage, path)
+  if stage.layers.len() != 0usize { let _ = stage.removed.insert(path) }
+}
+
+test "image paths are absolute and reserved names cannot be written" {
+  let path = image_path("/app", "bin/./tool") else ""
+  assert path == "/app/bin/tool"
+  assert image_path("/app", "../tool").is_err()
+  assert image_path("/", "/foo/.wh.file").is_err()
+  var stage = scratch()
+  let item = Entry(data: b"x", mode: 420u32, uid: 0u32, gid: 0u32, dir: false, link: "", dirty: true)
+  assert put(inout stage, path, item).is_ok()
+  assert stage.size == 1usize && stage.files.len() == 3usize
+  assert put(inout stage, path + "/child", item).is_err()
+  remove_entry(inout stage, path)
+  assert stage.size == 0usize && stage.files.len() == 2usize
+}

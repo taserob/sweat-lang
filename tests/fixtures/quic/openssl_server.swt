@@ -1,0 +1,223 @@
+module main
+
+// Independent QUIC v1 peer. OpenSSL owns the handshake, packet protection,
+// retransmission, key updates and streams. Only the socket comes from std.net.
+use std.env (args)
+use std.ffi (CString, is_null_ptr, cstr_to_string_bounded)
+use std.io (eprintln, println)
+use std.net (UdpSocket)
+use std.proc (exit)
+use std.pqc (secure_zero, hmac_sha256, bytes_to_hex)
+use std.rt (addr_of, fn_addr, heap_live_count, str_ptr, to_u8, to_u64)
+use std.time (sleep_ns)
+
+extern "C" {
+  fn OSSL_QUIC_server_method() -> RawPtr
+  fn SSL_CTX_new(method: RawPtr) -> RawPtr
+  fn SSL_CTX_free(ctx: RawPtr) -> Unit
+  fn SSL_CTX_use_certificate_file(ctx: RawPtr, path: RawPtr, kind: I32) -> I32
+  fn SSL_CTX_use_PrivateKey_file(ctx: RawPtr, path: RawPtr, kind: I32) -> I32
+  fn SSL_CTX_set_alpn_select_cb(ctx: RawPtr, callback: RawPtr, arg: RawPtr) -> Unit
+  fn SSL_select_next_proto(out: RawPtr, size: RawPtr, server: RawPtr, n: U32, peer: RawPtr, m: U32) -> I32
+  fn SSL_new_listener(ctx: RawPtr, flags: U64) -> RawPtr
+  fn SSL_set_fd(listener: RawPtr, fd: I32) -> I32
+  fn SSL_listen(listener: RawPtr) -> I32
+  fn SSL_accept_connection(listener: RawPtr, flags: U64) -> RawPtr
+  fn SSL_set_default_stream_mode(conn: RawPtr, mode: U32) -> I32
+  fn SSL_set_incoming_stream_policy(conn: RawPtr, policy: I32, code: U64) -> I32
+  fn SSL_accept_stream(conn: RawPtr, flags: U64) -> RawPtr
+  fn SSL_new_stream(conn: RawPtr, flags: U64) -> RawPtr
+  fn SSL_get_stream_id(stream: RawPtr) -> U64
+  fn SSL_read_ex(stream: RawPtr, buf: RawPtr, len: USize, received: RawPtr) -> I32
+  fn SSL_write_ex(stream: RawPtr, buf: RawPtr, len: USize, sent: RawPtr) -> I32
+  fn SSL_stream_conclude(stream: RawPtr, flags: U64) -> I32
+  fn SSL_get_event_timeout(conn: RawPtr, tv: RawPtr, infinite: RawPtr) -> I32
+  fn SSL_handle_events(conn: RawPtr) -> I32
+  fn SSL_export_keying_material(conn: RawPtr, out: RawPtr, len: USize, label: RawPtr, label_len: USize, context: RawPtr, context_len: USize, use_context: I32) -> I32
+  fn SSL_key_update(conn: RawPtr, mode: I32) -> I32
+  fn SSL_shutdown(conn: RawPtr) -> I32
+  fn SSL_get_error(stream: RawPtr, result: I32) -> I32
+  fn SSL_free(handle: RawPtr) -> Unit
+  fn ERR_get_error() -> U64
+  fn ERR_error_string_n(code: U64, buf: RawPtr, len: USize) -> Unit
+}
+
+const PEM: I32 = 1i32
+const NO_VALIDATE: U64 = 2u64
+const ZERO_RETURN: I32 = 6i32
+
+resource struct Context {
+  ptr: RawPtr
+}
+
+impl Drop for Context {
+  fn drop(inout self) io { unsafe { SSL_CTX_free(self.ptr) } }
+}
+
+resource struct Handle {
+  ptr: RawPtr
+}
+
+impl Drop for Handle {
+  fn drop(inout self) io { unsafe { SSL_free(self.ptr) } }
+}
+
+fn own(ptr: RawPtr, operation: String) fails String -> Handle {
+  if is_null_ptr(ptr) { fail operation }
+  Handle(ptr: ptr)
+}
+
+fn select_alpn(_conn: RawPtr, out: RawPtr, size: RawPtr, peer: RawPtr, n: U32, protocol: RawPtr) -> I32 {
+  let selected = unsafe { SSL_select_next_proto(out, size, protocol, 6u32, peer, n) }
+  if selected == 1i32 { 0i32 } else { 2i32 }
+}
+
+fn send(stream: RawPtr, data: RawPtr, len: USize) unsafe fails String {
+  var sent = 0usize
+  if SSL_write_ex(stream, data, len, addr_of(sent)) != 1i32 || sent != len { fail "write" }
+}
+
+fn finish(stream: RawPtr, text: String) unsafe fails String {
+  send(stream, str_ptr(text), text.len())?
+  if SSL_stream_conclude(stream, 0u64) != 1i32 { fail "conclude stream" }
+}
+
+// Read through FIN when requested, including on streams with no payload.
+fn expect(stream: RawPtr, prefix: String, count: USize, final: Bool) unsafe fails String {
+  let bytes = prefix.as_bytes()
+  let total = bytes.len() + count
+  var offset = 0usize
+  var buffer: [U8; 1024] = [0u8; 1024]
+  while offset < total || final {
+    var n = 0usize
+    let limit = if final || total - offset > 1024usize { 1024usize } else { total - offset }
+    let result = SSL_read_ex(stream, addr_of(buffer[0usize]), limit, addr_of(n))
+    if result != 1i32 {
+      let error = SSL_get_error(stream, result)
+      if final && error == ZERO_RETURN && offset == total { return }
+      fail "unexpected stream end at {offset} of {total} (SSL error {error})"
+    }
+    if n == 0usize || n > total - offset { fail "unexpected stream length" }
+    for i in 0usize..n {
+      let expected = if offset < bytes.len() { bytes[offset] } else { to_u8((offset - bytes.len()) % 251usize) }
+      if buffer[i] != expected { fail "unexpected stream data at {offset}" }
+      offset += 1usize
+    }
+  }
+}
+
+fn exporter_proof(conn: RawPtr) unsafe fails String -> String {
+  let label = "EXPORTER-tase-sync-v1"
+  let context = "test context"
+  var key = Bytes.empty()
+  for _ in 0usize..32usize { key.push(0u8) }
+  let ok = SSL_export_keying_material(conn, addr_of(key[0usize]), key.len(), str_ptr(label), label.len(), str_ptr(context), context.len(), 1i32)
+  if ok != 1i32 { secure_zero(inout key); fail "OpenSSL exporter failed" }
+  let proof = bytes_to_hex(hmac_sha256(key, b"QUIC exporter test"))
+  secure_zero(inout key)
+  proof
+}
+
+fn multiplex(conn: RawPtr) unsafe io fails String {
+  if SSL_set_default_stream_mode(conn, 0u32) != 1i32 { fail "disable default stream" }
+  if SSL_set_incoming_stream_policy(conn, 1i32, 0u64) != 1i32 { fail "accept incoming streams" }
+  let first = own(SSL_accept_stream(conn, 0u64), "accept first stream")?
+  let second = own(SSL_accept_stream(conn, 0u64), "accept second stream")?
+  let a = SSL_get_stream_id(first.ptr)
+  let b = SSL_get_stream_id(second.ptr)
+  if !((a == 0u64 && b == 4u64) || (a == 4u64 && b == 0u64)) { fail "stream IDs" }
+  let zero = if a == 0u64 { first.ptr } else { second.ptr }
+  let four = if a == 4u64 { first.ptr } else { second.ptr }
+  expect(zero, "right", 5003usize, true)?
+  let proof = exporter_proof(conn)?
+  expect(four, proof, 5007usize, true)?
+  finish(four, "four")?
+  finish(zero, "zero")?
+  let local = own(SSL_new_stream(conn, 0u64), "open server stream")?
+  if SSL_get_stream_id(local.ptr) != 1u64 { fail "server stream ID" }
+  finish(local.ptr, "server")?
+  expect(local.ptr, "ack", 0usize, true)?
+  let empty = own(SSL_accept_stream(conn, 0u64), "accept empty stream")?
+  if SSL_get_stream_id(empty.ptr) != 8u64 { fail "empty stream ID" }
+  finish(empty.ptr, "open")?
+  expect(empty.ptr, "", 0usize, true)?
+}
+
+fn key_update(conn: RawPtr, initiate: Bool) unsafe io fails String {
+  let first: [U8; 700] = [97u8; 700]
+  let second: [U8; 173] = [98u8; 173]
+  let proof = exporter_proof(conn)?
+  expect(conn, proof, 0usize, false)?
+  send(conn, addr_of(first[0usize]), 700usize)?
+  if SSL_handle_events(conn) != 1i32 { fail "send first block" }
+  if initiate && SSL_key_update(conn, 1i32) != 1i32 { fail "request key update" }
+  send(conn, addr_of(second[0usize]), 173usize)?
+  expect(conn, "after", 0usize, false)?
+  send(conn, str_ptr("one"), 3usize)?
+  expect(conn, "again", 0usize, true)?
+  // Flush the delayed ACK for the last stream packet before shutdown.
+  var tv: [Int; 2] = [0; 2]
+  var infinite = 0i32
+  if SSL_get_event_timeout(conn, addr_of(tv[0usize]), addr_of(infinite)) != 1i32 { fail "ACK timeout" }
+  if infinite == 0i32 {
+    if tv[0] < 0 || tv[0] > 10 || tv[1] < 0 || tv[1] >= 1000000 { fail "invalid timeout" }
+    sleep_ns(to_u64(tv[0]) * 1000000000u64 + to_u64(tv[1]) * 1000u64)
+  }
+  if SSL_handle_events(conn) != 1i32 { fail "send ACK" }
+  finish(conn, "done")?
+  if SSL_shutdown(conn) < 0i32 { fail "shutdown" }
+}
+
+fn serve(ref socket: UdpSocket, cert: String, key: String, mode: String) unsafe io fails String {
+  let certificate = CString.new(cert) else { fail "certificate path" }
+  let private_key = CString.new(key) else { fail "key path" }
+  // OpenSSL keeps the selected protocol pointer through the handshake.
+  let protocol: [U8; 6] = [5u8, 115u8, 119u8, 101u8, 97u8, 116u8]
+  let raw = SSL_CTX_new(OSSL_QUIC_server_method())
+  if is_null_ptr(raw) { fail "create context" }
+  let ctx = Context(ptr: raw)
+  if SSL_CTX_use_certificate_file(ctx.ptr, certificate.as_ptr(), PEM) != 1i32 { fail "load certificate" }
+  if SSL_CTX_use_PrivateKey_file(ctx.ptr, private_key.as_ptr(), PEM) != 1i32 { fail "load key" }
+  SSL_CTX_set_alpn_select_cb(ctx.ptr, fn_addr(select_alpn), addr_of(protocol[0usize]))
+  let flags = if mode == "direct" { NO_VALIDATE } else { 0u64 }
+  let listener = own(SSL_new_listener(ctx.ptr, flags), "create listener")?
+  if SSL_set_fd(listener.ptr, socket.fd) != 1i32 || SSL_listen(listener.ptr) != 1i32 { fail "listen" }
+  println("PORT={socket.local_port()}")
+  let conn = own(SSL_accept_connection(listener.ptr, 0u64), "accept connection")?
+  if mode == "multi" {
+    multiplex(conn.ptr)?
+  } else if mode == "local-update" || mode == "peer-update" {
+    key_update(conn.ptr, mode == "peer-update")?
+  } else {
+    expect(conn.ptr, "verified!", 0usize, false)?
+    if mode == "stream" {
+      finish(conn.ptr, "peer reply")?
+      if SSL_shutdown(conn.ptr) < 0i32 { fail "shutdown" }
+    }
+  }
+}
+
+fn run() io {
+  let argv = args()
+  if argv.len() != 4usize { exit(2) }
+  let socket = UdpSocket.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32) else panic("bind loopback")
+  let result = unsafe { serve(socket, argv[1], argv[2], argv[3]) }
+  socket.close()
+  match result {
+    .ok(_) { println("OPENSSL_VERIFIED") }
+    .err(message) {
+      var buf: [U8; 256] = [0u8; 256]
+      unsafe {
+        ERR_error_string_n(ERR_get_error(), addr_of(buf[0usize]), 256usize)
+        let error = cstr_to_string_bounded(addr_of(buf[0usize]), 256usize)
+        eprintln("OpenSSL {message} failed ({error})")
+      }
+      exit(1)
+    }
+  }
+}
+
+fn main() io {
+  run()
+  assert heap_live_count() == 0
+}

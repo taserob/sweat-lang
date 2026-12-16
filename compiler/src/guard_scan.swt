@@ -1,0 +1,321 @@
+module sweatc.guard_scan
+
+// In a short unrolled fixed-array scan, combine leading zero tests into
+// a single branch per iteration. A single guard proves every affine load
+// safe, otherwise the ordinary loop preserves short-circuit evaluation.
+use std.rt (load_u8, to_u32, to_usize, to_i32)
+use sweatc.ast (Ast, ast_list_len, ast_list_item, ast_get, NK_ST_LET, NK_PAT_BIND, NK_ST_EXPR, NK_ST_CONT,
+  NK_FN, NK_FN_BODY, NK_ST_RET, NK_ST_ASSIGN, NK_EX_CALL, NK_EX_INOUT_P, NK_EX_FOR, NK_EX_RANGE, NK_EX_BOOL,
+  ASN_EQ, BIN_EQ, BIN_OR, PMODE_INOUT, NK_EX_IDENT, NK_EX_INT, NK_EX_BINARY, NK_EX_IF, NK_EX_INDEX, BIN_NE, BIN_ADD, BIN_SUB, PMODE_OWNED)
+use sweatc.types (Program, TY_BOOL, SK_INTRINSIC, INTR_TO_I32, TK_TY_ARRAY,
+  SF_INLINE_NEVER, SF_COLD, SF_HAS_FAILS, SF_EFF_IO, SF_EFF_UNSAFE, SF_EFF_ASYNC, SF_EFF_BODY, SF_EFF_OP,
+  SF_IS_CLOSURE, SF_NAKED, SF_INTERRUPT, SF_CAPTURED_ENV, SF_CAPTURED_REF, MF_DYN_CALL, MF_METHOD_CALL, MF_CLOSURE_CALL,
+  TY_USIZE, TY_I32, TY_U32, sym_get, fparam_get, ty_get, meta_get,
+  MF_OP_OVERLOAD, MF_BOX_DEREF, MF_SLICE)
+use sweatc.opt (opt_is_gpr_slot, opt_reg_x64, loop_sym_mutated)
+use sweatc.x64 (X64Asm, RDI, RSI, CC_A, CC_NE, x64_new_label, x64_bind_label, x64_ret, x64_call,
+  x64_cmp_ri, x64_inc_r, x64_dec_r, x64_jmp, x64_or_array32, RAX, RSP, CC_E, x64_jcc, x64_test_rr,
+  x64_array_access, x64_mov_ri32, x64_lea_rm)
+use sweatc.mem (Arena)
+
+/// Affine guard locations and register bindings for a small fixed scan.
+pub struct GuardScan {
+  pub skip: USize,
+  pub origin: U32,
+  pub limit: U32,
+  pub length: U32,
+  pub count: USize,
+  pub regs: [U32; 4],
+  pub syms: [U32; 4],
+  pub bases: [U32; 4],
+  pub offsets: [I32; 32],
+}
+
+// Compute the part of an index independent of the shared parameter.
+// A failed proof (including intermediate underflow) retains the scalar path.
+fn affine(ref ast: Ast, ref p: Program, id: U32, induction: U32, i: I32, origin: U32,
+          inout dynamic: Bool, depth: U32) unsafe fails Unit -> I32 {
+  let m = meta_get(p, id)
+  if depth > 4u32 || m.ty_id != TY_USIZE || (m.flags & (MF_OP_OVERLOAD | MF_BOX_DEREF)) != 0u32 { fail () }
+  let n = ast_get(ast, id)
+  if n.kind == NK_EX_INT && n.val <= 65535u64 { return to_i32(n.val) }
+  if n.kind == NK_EX_IDENT {
+    if m.sym_id == induction { return i }
+    if m.sym_id == origin && !dynamic {
+      dynamic = true
+      return 0i32
+    }
+  }
+  if n.kind != NK_EX_BINARY || (n.flags != BIN_ADD && n.flags != BIN_SUB) || m.sym_id != 0u32 { fail () }
+  let l = affine(ast, p, n.a, induction, i, origin, inout dynamic, depth + 1u32)?
+  var dr = false
+  let r = affine(ast, p, n.b, induction, i, origin, inout dr, depth + 1u32)?
+  if dr {
+    if dynamic || n.flags == BIN_SUB { fail () }
+    dynamic = true
+  }
+  if n.flags == BIN_ADD { return l + r }
+  if l < r { fail () }
+  l - r
+}
+
+/// Prove a safe range of origins for the leading zero tests in a loop.
+pub fn plan_scan(ref ast: Ast, ref p: Program, regs: RawPtr, func: U32, block: U32, induction: U32, trips: USize, inout plan: GuardScan, direct: Bool) unsafe -> Bool {
+  let f = sym_get(p, func)
+  if f.d < 2u32 || trips > 8usize { return false }
+  let first = fparam_get(p, f.c)
+  let param = fparam_get(p, f.c + 1u32)
+  let array = ty_get(p, first.ty_id)
+  if (param.mode != PMODE_OWNED || param.ty_id != TY_USIZE || param.param_sym_id == 0u32 ||
+      (array.a != TY_I32 && array.a != TY_U32) || array.val == 0u64 || array.val > 65535u64) { return false }
+  plan.origin = RSI
+  if !direct {
+    let slot = load_u8(regs, to_usize(param.param_sym_id))
+    if (!opt_is_gpr_slot(slot) || slot == load_u8(regs, to_usize(induction)) ||
+        loop_sym_mutated(ast, p, block, param.param_sym_id, false)) { return false }
+    plan.origin = opt_reg_x64(slot)
+  }
+  plan.length = to_u32(array.val)
+  plan.limit = plan.length - 1u32
+  let list = ast_get(ast, block).a
+  let len = ast_list_len(ast, list)
+  var pos = 0usize
+  while pos < len && plan.count < 4usize {
+    let j = plan.count
+    let st = ast_get(ast, ast_list_item(ast, list, pos))
+    if st.kind == NK_ST_LET && ast_get(ast, st.a).kind == NK_PAT_BIND && pos + 1usize < len {
+      let sid = meta_get(p, st.a).sym_id
+      if sid == 0u32 || sym_get(p, sid).ty_id != TY_USIZE { return false }
+      if !direct {
+        let dst = load_u8(regs, to_usize(sid))
+        if (!opt_is_gpr_slot(dst) || opt_reg_x64(dst) == plan.origin ||
+            dst == load_u8(regs, to_usize(induction))) { return false }
+        plan.regs[j] = opt_reg_x64(dst)
+      }
+      plan.syms[j] = sid
+      pos += 1usize
+    }
+    let stmt = ast_get(ast, ast_list_item(ast, list, pos))
+    if stmt.kind != NK_ST_EXPR { break }
+    let n = ast_get(ast, stmt.a)
+    if n.kind != NK_EX_IF || n.flags != 0u32 || n.c != 0u32 { break }
+    let body = ast_get(ast, n.b).a
+    if ast_list_len(ast, body) != 1usize || ast_get(ast, ast_list_item(ast, body, 0usize)).kind != NK_ST_CONT { break }
+    let c = ast_get(ast, n.a)
+    if (c.kind != NK_EX_BINARY || c.flags != BIN_NE || meta_get(p, n.a).sym_id != 0u32 ||
+        ast_get(ast, c.b).kind != NK_EX_INT || ast_get(ast, c.b).val != 0u64) { break }
+    let load = ast_get(ast, c.a)
+    if (load.kind != NK_EX_INDEX || ast_get(ast, load.a).kind != NK_EX_IDENT ||
+        meta_get(p, load.a).sym_id != first.param_sym_id || (meta_get(p, c.a).flags & (MF_OP_OVERLOAD | MF_SLICE | MF_BOX_DEREF)) != 0u32) { break }
+    var idx = load.b
+    if plan.syms[j] != 0u32 {
+      if ast_get(ast, idx).kind != NK_EX_IDENT || meta_get(p, idx).sym_id != plan.syms[j] { break }
+      idx = st.c
+    }
+    for i in 0usize..trips {
+      var dynamic = false
+      let offset = affine(ast, p, idx, induction, to_i32(i), param.param_sym_id, inout dynamic, 0u32) else { return false }
+      if to_u32(offset) >= plan.length { return false }
+      plan.offsets[i * 4usize + j] = offset
+      plan.bases[j] = RSP
+      if dynamic {
+        plan.bases[j] = plan.origin
+        let limit = plan.length - 1u32 - to_u32(offset)
+        if limit < plan.limit { plan.limit = limit }
+      }
+    }
+    pos += 1usize
+    plan.skip = pos
+    plan.count += 1usize
+  }
+  plan.count >= 2usize
+}
+
+/// Jump to the body when all guarded array elements are zero.
+pub fn emit_scan(inout a: Arena, inout x: X64Asm, ref plan: GuardScan, i: USize, base: U32, step: USize) unsafe {
+  for j in 0usize..plan.count {
+    let disp = plan.offsets[i * 4usize + j] * 4i32
+    if j == 0usize { x64_array_access(inout a, inout x, false, 4u32, false, RAX, base, plan.bases[j], disp) }
+    else { x64_or_array32(inout a, inout x, RAX, base, plan.bases[j], disp) }
+  }
+  x64_jcc(inout a, inout x, CC_E, step)
+}
+
+/// Reconstruct the indices skipped by the combined test.
+pub fn emit_bindings(inout a: Arena, inout x: X64Asm, ref plan: GuardScan, i: USize) unsafe {
+  for j in 0usize..plan.count {
+    if plan.syms[j] == 0u32 { continue }
+    let off = plan.offsets[i * 4usize + j]
+    if plan.bases[j] == RSP {
+      x64_mov_ri32(inout a, inout x, plan.regs[j], to_u32(off))
+    } else {
+      x64_lea_rm(inout a, inout x, plan.regs[j], plan.origin, off)
+    }
+  }
+}
+
+// In a bounded recursive scan, the induction variable is constant in each
+// copy. Reconstruct all remaining indices from the second argument. The
+// internal calls preserve both arguments and need no live local frame.
+struct Update {
+  base: U32,
+  disp: I32,
+  value: U32,
+}
+
+fn ident(ref ast: Ast, ref p: Program, id: U32, sym: U32) unsafe -> Bool {
+  ast_get(ast, id).kind == NK_EX_IDENT && meta_get(p, id).sym_id == sym
+}
+
+fn recurse(ref ast: Ast, ref p: Program, id: U32, sid: U32, data: U32, param: U32) unsafe fails Unit -> U32 {
+  let st = ast_get(ast, id)
+  if st.kind != NK_ST_EXPR { fail () }
+  let n = ast_get(ast, st.a)
+  if n.kind != NK_EX_IF || n.flags != 0u32 || n.c != 0u32 { fail () }
+  let body = ast_get(ast, n.b).a
+  if ast_list_len(ast, body) != 1usize { fail () }
+  let ret = ast_get(ast, ast_list_item(ast, body, 0usize))
+  if ret.kind != NK_ST_RET || ast_get(ast, ret.a).kind != NK_EX_BOOL || ast_get(ast, ret.a).flags != 1u32 { fail () }
+  let cond = ast_get(ast, n.a)
+  if cond.kind != NK_EX_BINARY || cond.flags != BIN_OR || meta_get(p, n.a).sym_id != 0u32 { fail () }
+  let stop_test = ast_get(ast, cond.a)
+  if (stop_test.kind != NK_EX_BINARY || stop_test.flags != BIN_EQ || meta_get(p, cond.a).sym_id != 0u32 ||
+      !ident(ast, p, stop_test.a, param) || ast_get(ast, stop_test.b).kind != NK_EX_INT || ast_get(ast, stop_test.b).val > 255u64) { fail () }
+  let call = ast_get(ast, cond.b)
+  let m = meta_get(p, cond.b)
+  if (call.kind != NK_EX_CALL || m.sym_id != sid || (m.flags & (MF_DYN_CALL | MF_METHOD_CALL | MF_CLOSURE_CALL)) != 0u32 ||
+      ast_get(ast, call.a).kind != NK_EX_IDENT || ast_list_len(ast, call.b) != 2usize) { fail () }
+  var arg = ast_get(ast, ast_list_item(ast, call.b, 0usize)).a
+  if ast_get(ast, arg).kind == NK_EX_INOUT_P { arg = ast_get(ast, arg).a }
+  let next = ast_get(ast, ast_list_item(ast, call.b, 1usize)).a
+  let add = ast_get(ast, next)
+  if (!ident(ast, p, arg, data) || add.kind != NK_EX_BINARY || add.flags != BIN_ADD || meta_get(p, next).sym_id != 0u32 ||
+      !ident(ast, p, add.a, param) || ast_get(ast, add.b).kind != NK_EX_INT || ast_get(ast, add.b).val != 1u64) { fail () }
+  to_u32(ast_get(ast, stop_test.b).val)
+}
+
+fn update(ref ast: Ast, ref p: Program, ref plan: GuardScan, id: U32, data: U32, param: U32, ind: U32, i: USize) unsafe fails Unit -> Update {
+  let st = ast_get(ast, id)
+  if st.kind != NK_ST_ASSIGN || st.flags != ASN_EQ { fail () }
+  let dst = ast_get(ast, st.a)
+  if (dst.kind != NK_EX_INDEX || !ident(ast, p, dst.a, data) ||
+      (meta_get(p, st.a).flags & (MF_OP_OVERLOAD | MF_BOX_DEREF | MF_SLICE)) != 0u32) { fail () }
+  var dynamic = false
+  var off = -1i32
+  for j in 0usize..plan.count {
+    if plan.syms[j] != 0u32 && ident(ast, p, dst.b, plan.syms[j]) {
+      off = plan.offsets[i * 4usize + j]
+      dynamic = plan.bases[j] == RSI
+    }
+  }
+  if off < 0i32 { off = affine(ast, p, dst.b, ind, to_i32(i), param, inout dynamic, 0u32)? }
+  let max = if dynamic { plan.limit } else { 0u32 }
+  if to_u32(off) + max >= plan.length { fail () }
+  let v = ast_get(ast, st.b)
+  var value = 0u32
+  if v.kind == NK_EX_INT && v.val <= 0x7fffffffu64 { value = to_u32(v.val) }
+  else if v.kind == NK_EX_CALL {
+    let m = meta_get(p, st.b)
+    if (ast_get(ast, v.a).kind != NK_EX_IDENT || (m.flags & (MF_DYN_CALL | MF_METHOD_CALL | MF_CLOSURE_CALL)) != 0u32 ||
+        m.sym_id == 0u32 || sym_get(p, m.sym_id).kind != SK_INTRINSIC || m.aux1 != INTR_TO_I32 ||
+        ast_list_len(ast, v.b) != 1usize || !ident(ast, p, ast_get(ast, ast_list_item(ast, v.b, 0usize)).a, ind)) { fail () }
+    value = to_u32(i)
+  } else { fail () }
+  let base = if dynamic { RSI } else { RSP }
+  Update(base: base, disp: off * 4i32, value: value)
+}
+
+/// Emit a guarded entry for a bounded self-recursive scan, leaving ordinary code as fallback.
+pub fn emit_search(inout a: Arena, inout x: X64Asm, ref ast: Ast, ref p: Program, sid: U32, regs: RawPtr) unsafe {
+  let f = sym_get(p, sid)
+  if (f.d != 2u32 || f.ty_id != TY_BOOL || (f.flags & (SF_INLINE_NEVER | SF_COLD | SF_HAS_FAILS |
+      SF_EFF_IO | SF_EFF_UNSAFE | SF_EFF_ASYNC | SF_EFF_BODY | SF_EFF_OP |
+      SF_IS_CLOSURE | SF_NAKED | SF_INTERRUPT)) != 0u32) { return }
+  let first = fparam_get(p, f.c)
+  let data = first.param_sym_id
+  let param = fparam_get(p, f.c + 1u32).param_sym_id
+  if (first.mode != PMODE_INOUT || ty_get(p, first.ty_id).kind != TK_TY_ARRAY || data == 0u32 || param == 0u32 ||
+      ((sym_get(p, data).flags | sym_get(p, param).flags) & (SF_CAPTURED_ENV | SF_CAPTURED_REF)) != 0u32) { return }
+  let fn_node = ast_get(ast, f.node_id)
+  if fn_node.kind != NK_FN { return }
+  let body = ast_get(ast, fn_node.b)
+  if body.kind != NK_FN_BODY || ast_list_len(ast, body.a) != 0usize || ast_list_len(ast, body.b) != 2usize { return }
+  let end = ast_get(ast, ast_list_item(ast, body.b, 1usize))
+  if ((end.kind != NK_ST_RET && end.kind != NK_ST_EXPR) || ast_get(ast, end.a).kind != NK_EX_BOOL || ast_get(ast, end.a).flags != 0u32) { return }
+  let st = ast_get(ast, ast_list_item(ast, body.b, 0usize))
+  if st.kind != NK_ST_EXPR { return }
+  let n = ast_get(ast, st.a)
+  if n.kind != NK_EX_FOR || ast_get(ast, n.a).kind != NK_PAT_BIND { return }
+  let ind = meta_get(p, n.a).sym_id
+  let rg = ast_get(ast, n.b)
+  if (ind == 0u32 || sym_get(p, ind).ty_id != TY_USIZE || rg.kind != NK_EX_RANGE || rg.flags != 0u32 ||
+      ast_get(ast, rg.a).kind != NK_EX_INT || ast_get(ast, rg.a).val != 0u64 || ast_get(ast, rg.b).kind != NK_EX_INT) { return }
+  let trips = to_usize(ast_get(ast, rg.b).val)
+  var plan = GuardScan(skip: 0usize, origin: 0u32, limit: 0u32, length: 0u32, count: 0usize,
+    regs: [0u32; 4], syms: [0u32; 4], bases: [0u32; 4], offsets: [0i32; 32])
+  if trips < 2usize || !plan_scan(ast, p, regs, sid, n.c, ind, trips, inout plan, true) { return }
+  let list = ast_get(ast, n.c).a
+  let len = ast_list_len(ast, list) - plan.skip
+  if len == 0usize || len > 16usize { return }
+  var branch = len
+  for j in 0usize..len {
+    let id = ast_list_item(ast, list, j + plan.skip)
+    if ast_get(ast, id).kind == NK_ST_ASSIGN { continue }
+    if branch != len { return }
+    branch = j
+    let stop = recurse(ast, p, id, sid, data, param) else { return }
+    if stop > plan.limit { return }
+    plan.limit = stop
+  }
+  if branch == len { return }
+  var ops = [Update(base: 0u32, disp: 0i32, value: 0u32); 128]
+  for i in 0usize..trips {
+    for j in 0usize..len {
+      if j == branch { continue }
+      let op = update(ast, p, plan, ast_list_item(ast, list, j + plan.skip), data, param, ind, i) else { return }
+      ops[i * len + j] = op
+    }
+  }
+  let slow = x64_new_label(inout a, inout x)
+  let entry = x64_new_label(inout a, inout x)
+  let success = x64_new_label(inout a, inout x)
+  x64_cmp_ri(inout a, inout x, RSI, to_i32(plan.limit))
+  x64_jcc(inout a, inout x, CC_A, slow)
+  x64_bind_label(inout x, entry)
+  var resume = [0usize; 8]
+  var hit = [0usize; 8]
+  for i in 0usize..trips {
+    hit[i] = x64_new_label(inout a, inout x)
+    resume[i] = x64_new_label(inout a, inout x)
+    emit_scan(inout a, inout x, plan, i, RDI, hit[i])
+    x64_bind_label(inout x, resume[i])
+  }
+  x64_mov_ri32(inout a, inout x, RAX, 0u32)
+  x64_ret(inout a, inout x)
+  x64_bind_label(inout x, success)
+  x64_mov_ri32(inout a, inout x, RAX, 1u32)
+  x64_ret(inout a, inout x)
+  for i in 0usize..trips {
+    x64_bind_label(inout x, hit[i])
+    var last = 0xffffffffu32
+    for j in 0usize..len {
+      if j == branch {
+        x64_cmp_ri(inout a, inout x, RSI, to_i32(plan.limit))
+        x64_jcc(inout a, inout x, CC_E, success)
+        x64_inc_r(inout a, inout x, RSI)
+        x64_call(inout a, inout x, entry)
+        x64_dec_r(inout a, inout x, RSI)
+        x64_test_rr(inout a, inout x, RAX, RAX)
+        x64_jcc(inout a, inout x, CC_NE, success)
+        last = 0xffffffffu32
+      } else {
+        let op = ops[i * len + j]
+        if last != op.value { x64_mov_ri32(inout a, inout x, RAX, op.value) }
+        x64_array_access(inout a, inout x, true, 4u32, false, RAX, RDI, op.base, op.disp)
+        last = op.value
+      }
+    }
+    x64_jmp(inout a, inout x, resume[i])
+  }
+  x64_bind_label(inout x, slow)
+}

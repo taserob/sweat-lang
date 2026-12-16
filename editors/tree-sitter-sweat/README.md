@@ -1,0 +1,84 @@
+# tree-sitter-sweat
+
+Tree-sitter grammar and editor queries (`highlights.scm`, `locals.scm`, `folds.scm`, `indents.scm`) for **Sweat 2.0** (`.swt`), paired with the native `sweat lsp` language server.
+
+## Generating the Parser
+
+```bash
+cd editors/tree-sitter-sweat
+npx tree-sitter-cli generate
+npx tree-sitter-cli test
+```
+
+## Neovim (`nvim-treesitter` + `nvim-lspconfig`)
+
+```lua
+-- Register .swt filetype
+vim.filetype.add({ extension = { swt = "sweat" } })
+
+-- Tree-sitter grammar
+local parser_config = require("nvim-treesitter.parsers").get_parser_configs()
+parser_config.sweat = {
+  install_info = {
+    url = "/path/to/sweat/editors/tree-sitter-sweat",
+    files = { "src/parser.c" },
+  },
+  filetype = "sweat",
+}
+
+-- Native LSP (Neovim 0.11+ vim.lsp.config or lspconfig)
+vim.lsp.config("sweat", {
+  cmd = { "sweat", "lsp" },
+  filetypes = { "sweat" },
+  root_markers = { "sweat.json", ".git" },
+})
+vim.lsp.enable("sweat")
+```
+
+## Helix (`~/.config/helix/languages.toml`)
+
+```toml
+[[language]]
+name = "sweat"
+scope = "source.sweat"
+file-types = ["swt"]
+roots = ["sweat.json"]
+comment-token = "//"
+indent = { tab-width = 2, unit = "  " }
+language-servers = ["sweat-lsp"]
+formatter = { command = "sweat", args = ["fmt", "--stdin"] }
+
+[language-server.sweat-lsp]
+command = "sweat"
+args = ["lsp"]
+
+[[grammar]]
+name = "sweat"
+source = { path = "/path/to/sweat/editors/tree-sitter-sweat" }
+```
+
+## Zed (`~/.config/zed/settings.json`)
+
+```json
+{
+  "lsp": {
+    "sweat": {
+      "binary": {
+        "path": "sweat",
+        "arguments": ["lsp"]
+      }
+    }
+  },
+  "languages": {
+    "Sweat": {
+      "tab_size": 2,
+      "formatter": {
+        "external": {
+          "command": "sweat",
+          "arguments": ["fmt", "--stdin"]
+        }
+      }
+    }
+  }
+}
+```

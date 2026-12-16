@@ -1,0 +1,116 @@
+# Checked integer arithmetic
+
+Use these `std.math` functions where an oversized result is an expected input
+error. Sweat's ordinary integer operators trap on overflow. The checked
+functions take `Int` (signed 64-bit) arguments and return `Option[Int]`.
+They work in `@realtime` functions and allocate no heap storage.
+
+| Function | Result | Returns `Option.none` when |
+|---|---|---|
+| `checked_add(a, b)` | Sum | Outside the signed range |
+| `checked_sub(a, b)` | Difference | Outside the signed range |
+| `checked_mul(a, b)` | Product | Outside the signed range |
+| `checked_div(a, b)` | Quotient truncated toward zero | Zero divisor or `Int.min / -1` |
+| `checked_rem(a, b)` | Remainder with the dividend's sign | Zero divisor or `Int.min % -1` |
+| `checked_neg(x)` | Negation | `x == Int.min` |
+| `checked_abs(x)` | Nonnegative magnitude | `x == Int.min` |
+
+For example, validate a record count before using it to calculate a byte
+length. A successful arithmetic check still needs an application limit.
+
+```sweat
+use std.math (checked_add, checked_mul)
+
+fn packet_bytes(records: Int) -> Option[Int] {
+  if records < 0 { return Option.none }
+  let body = checked_mul(records, 32) else { return Option.none }
+  let total = checked_add(body, 16) else { return Option.none }
+  if total > 1048576 { return Option.none }
+  Option.some(total)
+}
+```
+
+The portable implementations of addition and subtraction test the sign bits of the operands and wrapped
+result. Multiplication skips division when both inputs fit in signed 32
+bits. For larger inputs it checks whether dividing the wrapped product by
+the multiplier recovers the multiplicand. The zero and negative-one cases
+are handled before that division.
+
+## Machine-checked overflow conditions
+
+Run the optional proof suite in an isolated environment. Only this test
+needs Z3. The compiler and regular bootstrap do not depend on it.
+
+```sh
+make bootstrap
+uv run --no-project --with z3-solver==4.15.4.0 python tests/prove_checked_math.py
+```
+
+The [solver checks](../tests/prove_checked_math.py) cover all signed 64-bit
+inputs to the modeled conditions. The harness compares the relevant
+`std.math` function bodies against the reviewed expressions before checking
+for counterexamples. A changed expression, a counterexample or an inconclusive
+solver result fails the run.
+
+- Addition, subtraction, negation and absolute value are compared with
+  sign-extended 65-bit arithmetic.
+- Division and remainder share a guard for zero divisors and the one
+  unrepresentable signed quotient. The proof uses truncation toward zero.
+- Multiplication uses a signed 32-bit fast path. The model checks its
+  bit-mask predicate, the product range and the zero and negative-one cases.
+  For the remaining divisors, the wrapped result differs from the true
+  product by a multiple of 2⁶⁴. Recovering the original operand by division
+  would require that difference to be smaller in magnitude than the divisor.
+  The solver checks that this holds exactly when the product fits.
+
+These are proofs about the arithmetic models. They assume two’s-complement
+wrapping, arithmetic right shifts and the usual quotient and remainder laws.
+The proof suite also compiles a tiny program for each of 62 divisors and
+checks the actual x86-64 multiply, shift and remainder instruction sequences.
+It reads the signed multiplier and shift from each binary and proves that the
+modeled sequence truncates toward zero for every signed 64-bit dividend.
+It rejects unknown sequences. This covers the tested lowering under the
+modeled x86-64 instruction semantics. It does not establish correctness of
+the entire compiler or every possible divisor.
+
+## Verification and cost
+
+```sh
+make bootstrap
+python3 tests/test_checked_math.py --compiler build/sweat-stage2 --bench
+```
+
+Omit `--bench` to run without Rust. The test compares 6,873 operand pairs
+with Python arbitrary-precision integers, including the signed limits,
+products around the square root of `Int.max`, zero, and deterministic
+random operands. The test passed native Linux x86-64 in debug and release,
+Linux ARM64 under QEMU and Wasm32 under Node. The regression fixture
+checks heap allocation counts around the seven arithmetic calls.
+
+On optimized x86-64, a direct checked operation on simple operands followed
+by `.unwrap_or(integer_literal)` can use arithmetic flags and conditional
+moves. Adjacent local bindings of checked division and remainder on the
+same variables can share one guarded IDIV. The compiler also uses a
+multiply and shift for division or remainder by a positive, non-power-of-two
+`Int` constant through 2,147,483,647. The tests cover 17,050 constant
+quotient and remainder pairs, both fallback paths and separate Option values.
+
+Run the benchmark pinned to one available CPU, for example
+`taskset -c 7 python3 tests/test_checked_math.py --compiler build/sweat-stage2 --bench`.
+Each program generates two million identical operand pairs, applies all
+seven operations, substitutes distinct defaults and checks the same final
+checksum. Timing includes input generation and checksum accumulation.
+It excludes startup and printing. Execution order rotates across three
+stripped binaries, with one warmup and 21 measured runs each.
+
+| Ryzen 9 8945HX, Linux x86-64 | Median ns per pair | Stripped executable |
+|---|---:|---:|
+| Sweat release | 3.254 | 6,712 bytes |
+| Rust 1.100.1 -O | 5.140 | 344,840 bytes |
+| Rust 1.100.1 -O -Ctarget-cpu=native | 4.791 | 344,840 bytes |
+
+Timing varied with machine load. A separate run of the same workload took
+6.217, 6.881 and 6.910 ns per pair respectively. These measurements cover
+the mixed fallback workload. They do not isolate the cost of any one
+operation or of returning an Option to another function. Executable sizes
+include startup and formatting code and exclude external shared libraries.

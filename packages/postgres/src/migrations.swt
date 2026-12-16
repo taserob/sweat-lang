@@ -1,0 +1,180 @@
+module postgres.migrations
+
+use postgres (Client, PgError, Query, Results, Transaction)
+use std.pqc (sha256_hex)
+use std.rt (to_int)
+
+pub struct Migration {
+  version: Int
+  name: String
+  steps: List[String]
+}
+
+impl Migration {
+  pub fn new(version: Int, name: String, sql: String) -> Migration {
+    var steps: List[String] = List.empty()
+    steps.push(sql)
+    Migration(version: version, name: name, steps: steps)
+  }
+
+  pub fn add(inout self, sql: String) -> Unit {
+    self.steps.push(sql)
+  }
+}
+
+fn whitespace(b: U8) -> Bool {
+  b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+// Require an explicit DDL or DML keyword. Transaction and session
+// control belong exclusively to the migration runner. Parse on the server
+// still enforces exactly one statement, including SQL containing literals.
+fn allowed(sql: String) -> Bool {
+  var start = 0usize
+  while start < sql.len() && whitespace(sql.byte_at(start)) { start += 1usize }
+  var end = start
+  while end < sql.len() && !whitespace(sql.byte_at(end)) { end += 1usize }
+  if end - start > 16usize { return false }
+  let word = sql.slice(start, end).to_lower()
+  if word == "create" || word == "alter" || word == "drop" || word == "truncate" { return true }
+  if word == "insert" || word == "update" || word == "delete" || word == "merge" { return true }
+  word == "comment" || word == "grant" || word == "revoke" || word == "with"
+}
+
+// A digest of fixed-width per-statement SHA-256 strings preserves both
+// statement boundaries and order. Compare name and version separately.
+fn validate(ref plan: List[Migration]) fails PgError -> List[String] {
+  if plan.len() > 1024usize { fail PgError.limit }
+  var digests: List[String] = List.empty()
+  var bytes = 0usize
+  var count = 0usize
+  for i in 0usize..plan.len() {
+    let entry = plan[i]
+    if entry.version != to_int(i) + 1 || entry.name.is_empty() || entry.name.contains("\0") { fail PgError.invalid }
+    if entry.name.len() > 128usize || entry.steps.len() > 4096usize - count { fail PgError.limit }
+    count += entry.steps.len()
+    var parts: List[String] = List.empty()
+    for j in 0usize..entry.steps.len() {
+      let sql = entry.steps[j]
+      if sql.len() > 1048576usize || sql.len() > 8388608usize - bytes { fail PgError.limit }
+      if sql.contains("\0") || !allowed(sql) { fail PgError.invalid }
+      bytes += sql.len()
+      parts.push(sha256_hex(sql))
+    }
+    digests.push(sha256_hex(parts.join("")))
+  }
+  digests
+}
+
+fn execute(inout db: Client, sql: String) io fails PgError -> Results {
+  let q = Query.new(sql)
+  db.query(q)?
+}
+
+fn step(inout db: Client, ref q: Query) io fails PgError -> Results {
+  let result = db.query(q)?
+  if db.transaction() != Transaction.active { fail PgError.transaction }
+  result
+}
+
+fn run(inout db: Client, sql: String) io fails PgError -> Results {
+  let q = Query.new(sql)
+  step(inout db, q)?
+}
+
+fn establish(inout db: Client) io fails PgError -> Unit {
+  // All runners take this transaction-scoped lock before inspecting
+  // history, including when no history schema exists yet.
+  let _ = run(inout db, "SET LOCAL search_path = pg_catalog, pg_temp")?
+  let _ = run(inout db, "SELECT pg_catalog.pg_advisory_xact_lock(1701602657, 1937204580)")?
+  let _ = run(inout db, "CREATE SCHEMA IF NOT EXISTS sweat_migrations")?
+  let schema = run(inout db, "SELECT 1 FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid=n.nspowner WHERE n.nspname='sweat_migrations' AND r.rolname=CURRENT_USER AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) a WHERE a.grantee<>n.nspowner AND a.privilege_type='CREATE')")?
+  if schema.rows.len() != 1usize { fail PgError.owner }
+  let _ = run(inout db, "CREATE TABLE IF NOT EXISTS sweat_migrations.history (version bigint PRIMARY KEY, name text NOT NULL, digest text NOT NULL, applied_at timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp())")?
+  // PostgreSQL stores column grants independently from the table ACL.
+  // Permit read access, but only the owner may change history.
+  let table = run(inout db, r"SELECT 1 FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_roles r ON r.oid=c.relowner
+    WHERE c.oid='sweat_migrations.history'::regclass AND r.rolname=CURRENT_USER
+    AND c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(c.relacl) a
+        WHERE a.grantee<>c.relowner AND a.privilege_type<>'SELECT')
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute att
+        CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) a
+        WHERE att.attrelid=c.oid AND att.attnum>0 AND NOT att.attisdropped
+        AND a.grantee<>c.relowner AND a.privilege_type<>'SELECT')")?
+  if table.rows.len() != 1usize { fail PgError.owner }
+  let _ = run(inout db, "LOCK TABLE sweat_migrations.history IN EXCLUSIVE MODE")?
+}
+
+fn apply(inout db: Client, ref plan: List[Migration], ref digests: List[String]) io fails PgError -> USize {
+  establish(inout db)?
+  let history = run(inout db, "SELECT version, name, digest FROM ONLY sweat_migrations.history ORDER BY version LIMIT 1025")?
+  for i in 0usize..history.rows.len() {
+    let version = to_int(i) + 1
+    if i >= plan.len() { fail PgError.history(version) }
+    let row = history.rows[i]
+    if row.values.len() != 3usize { fail PgError.protocol }
+    let v = row.values[0usize] else { fail PgError.history(version) }
+    let name = row.values[1usize] else { fail PgError.history(version) }
+    let hash = row.values[2usize] else { fail PgError.history(version) }
+    if v != String.from_int(version) || name != plan[i].name || hash != digests[i] { fail PgError.history(version) }
+  }
+  for i in history.rows.len()..plan.len() {
+    let entry = plan[i]
+    for j in 0usize..entry.steps.len() {
+      let _ = run(inout db, entry.steps[j])?
+    }
+    var insert = Query.new("INSERT INTO sweat_migrations.history (version, name, digest) VALUES ($1, $2, $3)")
+    insert.bind(String.from_int(entry.version))
+    insert.bind(entry.name)
+    insert.bind(digests[i])
+    let saved = step(inout db, insert)?
+    if saved.command != "INSERT 0 1" { fail PgError.history(entry.version) }
+  }
+  plan.len() - history.rows.len()
+}
+
+fn rollback(inout db: Client) io -> Unit {
+  if !db.is_open() { return }
+  match execute(inout db, "ROLLBACK") {
+    .ok(result) {
+      if result.command != "ROLLBACK" || db.transaction() != Transaction.idle { db.close() }
+    }
+    .err(_) { db.close() }
+  }
+}
+
+// Apply the entire missing suffix atomically. An already active user
+// transaction must never be committed or rolled back by this function.
+pub fn migrate(inout db: Client, ref plan: List[Migration]) io fails PgError -> USize {
+  if !db.is_open() { fail PgError.closed }
+  if db.transaction() != Transaction.idle { fail PgError.transaction }
+  let digests = validate(plan)?
+  let begin = execute(inout db, "BEGIN ISOLATION LEVEL READ COMMITTED")?
+  if begin.command != "BEGIN" || db.transaction() != Transaction.active {
+    db.close()
+    fail PgError.transaction
+  }
+  match apply(inout db, plan, digests) {
+    .err(e) {
+      rollback(inout db)
+      fail e
+    }
+    .ok(count) {
+      match execute(inout db, "COMMIT") {
+        .err(e) {
+          rollback(inout db)
+          fail e
+        }
+        .ok(result) {
+          if result.command != "COMMIT" || db.transaction() != Transaction.idle {
+            db.close()
+            fail PgError.transaction
+          }
+          return count
+        }
+      }
+    }
+  }
+}

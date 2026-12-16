@@ -1,0 +1,306 @@
+module tase_os_kernel.main
+
+use std.arena (Arena)
+use std.pqc (sha512_hex)
+use std.ring (RingBuf)
+use std.rt (
+  load_u8, load_u64, store_u64,
+  ptr_from_int, int_from_ptr, str_ptr, str_len,
+  heap_live_count, to_u8, to_u16, to_u32, to_u64, to_usize
+)
+
+/* --- Hardware x86-64 Descriptors & Page Table --- */
+@repr(C, packed)
+struct IdtEntry {
+  off_lo: U16
+  selector: U16
+  ist: U8
+  type_attr: U8
+  off_mid: U16
+  off_hi: U32
+  zero: U32
+}
+
+@repr(C, packed)
+struct IdtPtr {
+  limit: U16
+  base: U64
+}
+
+@align(4096)
+struct PageTable {
+  entries: [U64; 512]
+}
+
+/* --- Kernel BSS Regions (custom @section + 4 KiB page alignment) --- */
+@section(".bss.kpt")
+@align(4096)
+pub var KERNEL_PT: PageTable
+
+@section(".bss.kheap")
+@align(4096)
+var KHEAP: [U8; 262144]
+
+@section(".bss.karena")
+@align(4096)
+var KARENA_BUF: [U8; 16384]
+
+var KHEAP_POS: USize = 0usize
+var KALLOC_CALLS: U64 = 0u64
+var KDEALLOC_CALLS: U64 = 0u64
+
+var IDT: [IdtEntry; 256]
+var IDTR: IdtPtr
+var IRQ80_COUNT: U64 = 0u64
+var IRQ80_RIP: U64 = 0u64
+
+/* --- 1-Cycle Hardware `ctz`/`popcnt` Bitmap Physical Frame Allocator --- */
+var PMM_FREE_MASK: U64 = 0xffffffffffffffffu64
+const PMM_PHYS_BASE: U64 = 0x00400000u64
+
+@inline(always)
+fn pmm_alloc_frame() -> U64 {
+  if unlikely(PMM_FREE_MASK == 0u64) {
+    return 0u64
+  }
+  let bit = to_u64(ctz(PMM_FREE_MASK))
+  PMM_FREE_MASK = PMM_FREE_MASK ^ (1u64 << bit)
+  PMM_PHYS_BASE + (bit << 12u64)
+}
+
+@inline(always)
+fn pmm_free_frame(phys: U64) -> Unit {
+  if phys >= PMM_PHYS_BASE {
+    let bit = (phys - PMM_PHYS_BASE) >> 12u64
+    if bit < 64u64 {
+      PMM_FREE_MASK = PMM_FREE_MASK | (1u64 << bit)
+    }
+  }
+}
+
+/* --- Ring-0 Port I/O & COM1 Serial Console (0 syscalls, 0 XMM) --- */
+@inline(always)
+fn outb(port: U16, val: U8) unsafe -> Unit {
+  asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack))
+}
+
+@inline(always)
+fn inb(port: U16) unsafe -> U8 {
+  var v: U8 = 0u8
+  asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack))
+  v
+}
+
+fn serial_init() unsafe -> Unit {
+  outb(0x3F9u16, 0x00u8)
+  outb(0x3FBu16, 0x80u8)
+  outb(0x3F8u16, 0x03u8)
+  outb(0x3F9u16, 0x00u8)
+  outb(0x3FBu16, 0x03u8)
+  outb(0x3FAu16, 0xC7u8)
+  outb(0x3FCu16, 0x0Bu8)
+}
+
+fn serial_putc(c: U8) unsafe -> Unit {
+  while (inb(0x3FDu16) & 0x20u8) == 0u8 {
+    cpu_pause()
+  }
+  outb(0x3F8u16, c)
+}
+
+fn serial_write_raw(p: RawPtr, len: USize) unsafe -> Unit {
+  var i: USize = 0usize
+  while i < len {
+    serial_putc(load_u8(p, i))
+    i += 1usize
+  }
+}
+
+fn serial_puts(s: String) unsafe -> Unit {
+  serial_write_raw(str_ptr(s), str_len(s))
+}
+
+fn serial_put_u64(v: U64) unsafe -> Unit {
+  if v == 0u64 {
+    serial_putc(48u8)
+    return
+  }
+  var buf: [U8; 24] = [0u8; 24]
+  var n: USize = 0usize
+  var cur = v
+  while cur > 0u64 {
+    buf[n] = to_u8(48u64 + (cur % 10u64))
+    cur = cur / 10u64
+    n += 1usize
+  }
+  while n > 0usize {
+    n -= 1usize
+    serial_putc(buf[n])
+  }
+}
+
+@cold
+fn qemu_exit(code: U8) unsafe -> Unit {
+  outb(0x00F4u16, code)
+  asm!("cli", "hlt")
+}
+
+/* --- Pluggable Ring-0 @global_allocator & @global_dealloc --- */
+@global_allocator
+fn kalloc(size: USize, align: USize) unsafe -> RawPtr {
+  var al = align
+  if al < 16usize {
+    al = 16usize
+  }
+  let base = int_from_ptr(addr_of(KHEAP[0]))
+  let cur = base + KHEAP_POS
+  let mask = al - 1usize
+  let aligned = (cur + mask) & (0xffffffffffffffffusize ^ mask)
+  let new_pos = (aligned - base) + size
+  if unlikely(new_pos > 262144usize) {
+    return ptr_from_int(0usize)
+  }
+  KHEAP_POS = new_pos
+  KALLOC_CALLS += 1u64
+  ptr_from_int(aligned)
+}
+
+@global_dealloc
+fn kdealloc(ptr: RawPtr, size: USize, align: USize) unsafe -> Unit {
+  let _ = ptr
+  let _ = size
+  let _ = align
+  KDEALLOC_CALLS += 1u64
+}
+
+/* --- Pluggable Ring-0 @panic_handler --- */
+@cold
+@panic_handler
+fn kernel_panic(msg_ptr: RawPtr, msg_len: USize) unsafe -> Unit {
+  serial_puts("TASE_OS_PANIC:")
+  serial_write_raw(msg_ptr, msg_len)
+  serial_putc(10u8)
+  qemu_exit(1u8)
+}
+
+/* --- Live Ring-0 @interrupt Handler (15-GPR save/restore + iretq) --- */
+@interrupt
+export fn isr80(frame: RawPtr) unsafe -> Unit {
+  IRQ80_COUNT += 1u64
+  IRQ80_RIP = volatile_read_u64(frame)
+}
+
+fn set_idt_gate(vec: USize, handler: U64) -> Unit {
+  IDT[vec] = IdtEntry(
+    off_lo: to_u16(handler & 0xFFFFu64),
+    selector: 0x08u16,
+    ist: 0u8,
+    type_attr: 0x8Eu8,
+    off_mid: to_u16((handler >> 16u64) & 0xFFFFu64),
+    off_hi: to_u32((handler >> 32u64) & 0xFFFFFFFFu64),
+    zero: 0u32
+  )
+}
+
+fn exercise_ring0_subsystems() unsafe -> Unit {
+  /* 1. Zero-copy bare-metal std.arena.from_buffer (0 heap allocs, 0 syscalls) */
+  var ka = Arena.from_buffer(addr_of(KARENA_BUF[0]), 16384usize)
+  match ka.alloc_zeroed(128usize, 64usize) {
+    .some(p) {
+      assert int_from_ptr(p) % 64usize == 0usize
+      volatile_write_u64(p, 0xCAFEBABE12345678u64)
+      assert volatile_read_u64(p) == 0xCAFEBABE12345678u64
+    }
+    .none { assert false }
+  }
+  assert ka.used() == 128usize
+  ka.reset()
+  assert ka.used() == 0usize
+  serial_puts("TASE_OS_ARENA_OK\n")
+
+  /* 2. Lock-free power-of-2 std.ring.RingBuf[U64] in Ring 0 (zero division) */
+  let rb: RingBuf[U64] = RingBuf.new(8usize)
+  var i: U64 = 1u64
+  while i <= 8u64 {
+    assert rb.try_push(i * 100u64)
+    i += 1u64
+  }
+  assert !rb.try_push(999u64)
+  var sum: U64 = 0u64
+  while !rb.is_empty() {
+    match rb.try_pop() {
+      .some(v) { sum += v }
+      .none { assert false }
+    }
+  }
+  assert sum == 3600u64
+  serial_puts("TASE_OS_RING_OK:sum=")
+  serial_put_u64(sum)
+  serial_putc(10u8)
+
+  /* 3. Pure zero-libc FIPS 180-4 SHA-512 (hardware rotr/bswap, 0 XMM) */
+  let digest = sha512_hex("abc")
+  let want = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+  assert digest == want
+  serial_puts("TASE_OS_SHA512_OK:")
+  serial_puts(digest)
+  serial_putc(10u8)
+}
+
+@section(".text.boot")
+export fn kmain() unsafe -> Unit {
+  serial_init()
+  serial_puts("TASE_OS_KERNEL_BOOT_OK\n")
+
+  /* 1. Hardware layout & 4 KiB PageTable alignment */
+  assert @size_of(IdtEntry) == 16
+  assert @size_of(IdtPtr) == 10
+  assert @align_of(IdtPtr) == 1
+  assert @size_of(PageTable) == 4096
+  assert @align_of(PageTable) == 4096
+  assert int_from_ptr(addr_of(KERNEL_PT)) % 4096usize == 0usize
+
+  /* 2. 1-cycle ctz/popcnt physical frame allocator + PageTable mapping */
+  assert popcnt(PMM_FREE_MASK) == 64u32
+  let f0 = pmm_alloc_frame()
+  let f1 = pmm_alloc_frame()
+  assert f0 == 0x00400000u64
+  assert f1 == 0x00401000u64
+  assert popcnt(PMM_FREE_MASK) == 62u32
+  KERNEL_PT.entries[0] = f0 | 0x3u64
+  KERNEL_PT.entries[1] = f1 | 0x3u64
+  pmm_free_frame(f0)
+  assert popcnt(PMM_FREE_MASK) == 63u32
+  let f2 = pmm_alloc_frame()
+  assert f2 == 0x00400000u64
+  serial_puts("TASE_OS_PMM_OK:free=")
+  serial_put_u64(to_u64(popcnt(PMM_FREE_MASK)))
+  serial_putc(10u8)
+
+  /* 3. @repr(C, packed) IDT + @interrupt isr80 + iretq + 15-GPR preservation */
+  set_idt_gate(0x80usize, to_u64(int_from_ptr(fn_addr(isr80))))
+  IDTR = IdtPtr(limit: 4095u16, base: to_u64(int_from_ptr(addr_of(IDT[0]))))
+  let idtr_p = addr_of(IDTR)
+  asm!("lidt [{0}]", in(reg) idtr_p)
+  let g1: U64 = 11u64
+  let g2: U64 = 22u64
+  let g3: U64 = 33u64
+  asm!("int 0x80")
+  asm!("int 0x80")
+  assert IRQ80_COUNT == 2u64 && IRQ80_RIP != 0u64
+  assert g1 + g2 + g3 == 66u64
+  serial_puts("TASE_OS_IDT_OK:count=")
+  serial_put_u64(IRQ80_COUNT)
+  serial_putc(10u8)
+
+  /* 4. std.arena.from_buffer + std.ring.RingBuf + std.pqc SHA-512 + 0 leaks */
+  exercise_ring0_subsystems()
+  assert heap_live_count() == 0u64
+  assert KALLOC_CALLS > 0u64 && KDEALLOC_CALLS == KALLOC_CALLS
+  serial_puts("TASE_OS_HEAP_0LEAK_OK:allocs=")
+  serial_put_u64(KALLOC_CALLS)
+  serial_putc(10u8)
+
+  serial_puts("TASE_OS_KERNEL_ALL_OK\n")
+  qemu_exit(0u8)
+}

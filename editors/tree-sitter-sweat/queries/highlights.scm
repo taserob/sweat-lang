@@ -1,0 +1,209 @@
+; Comments
+(doc_comment) @comment.documentation
+(line_comment) @comment
+(block_comment) @comment
+
+; Attributes
+(attribute
+  "@" @punctuation.special
+  name: (_) @attribute)
+
+; Declarations
+(module_declaration
+  name: (scoped_identifier) @module)
+
+(function_signature
+  name: (identifier) @function)
+
+(struct_declaration
+  name: (identifier) @type.definition)
+
+(enum_declaration
+  name: (identifier) @type.definition)
+
+(error_declaration
+  name: (identifier) @type.definition)
+
+(trait_declaration
+  name: (identifier) @type.definition)
+
+(type_alias_declaration
+  name: (identifier) @type.definition)
+
+(effect_declaration
+  name: (identifier) @type.definition)
+
+(macro_declaration
+  name: (identifier) @function.macro)
+
+(const_declaration
+  name: (identifier) @constant)
+
+(enum_variant
+  name: (identifier) @constructor)
+
+(field_declaration
+  name: (identifier) @property)
+
+(parameter
+  name: (identifier) @variable.parameter)
+
+; Calls & fields
+(postfix_expression
+  function: (primary_expression (identifier) @function.call))
+
+(postfix_expression
+  field: (identifier) @property)
+
+(named_argument
+  name: (identifier) @variable.parameter)
+
+; Types
+((identifier) @type.builtin
+  (#match? @type.builtin "^(Int|I8|I16|I32|I64|ISize|U8|U16|U32|U64|USize|F32|F64|Bool|Char|String|Bytes|Unit|Never|RawPtr|IoError|List|Option|Result|Box|Weak|Map|Set|Deque|BinaryHeap)$"))
+
+(type_path
+  (scoped_identifier) @type)
+
+; Literals
+(integer_literal) @number
+(float_literal) @number.float
+(boolean_literal) @boolean
+(char_literal) @character
+(string_literal) @string
+(raw_string_literal) @string
+(multiline_string_literal) @string
+(byte_string_literal) @string
+(escape_sequence) @string.escape
+
+(string_interpolation
+  "{" @punctuation.special
+  "}" @punctuation.special)
+
+; Effects
+[
+  "unsafe"
+  "async"
+  "io"
+  "fails"
+  "drops"
+] @keyword.modifier
+
+; Keywords
+[
+  "module"
+  "use"
+  "as"
+  "fn"
+  "struct"
+  "enum"
+  "error"
+  "trait"
+  "impl"
+  "for"
+  "type"
+  "const"
+  "static"
+  "let"
+  "var"
+  "val"
+  "effect"
+  "macro"
+  "extern"
+  "export"
+  "resource"
+  "test"
+  "bench"
+  "where"
+  "requires"
+  "ensures"
+  "example"
+  "assert"
+  "comptime"
+  "asm!"
+] @keyword
+
+[
+  "pub"
+  "pkg"
+  "ref"
+  "inout"
+  "dyn"
+] @keyword.modifier
+
+[
+  "if"
+  "else"
+  "match"
+  "while"
+  "loop"
+  "in"
+  "break"
+  "continue"
+  "return"
+  "fail"
+  "try"
+  "with"
+  "scope"
+  "select"
+  "default"
+  "spawn"
+  "perform"
+  "handle"
+] @keyword.control
+
+[
+  "self"
+  "Self"
+  "result"
+  "old"
+] @variable.builtin
+
+; Operators & punctuation
+[
+  "->"
+  ".."
+  "..="
+  "=="
+  "!="
+  "<="
+  ">="
+  "&&"
+  "||"
+  "+="
+  "-="
+  "*="
+  "/="
+  "%="
+  "<<"
+  ">>"
+  "="
+  "+"
+  "-"
+  "*"
+  "/"
+  "%"
+  "<"
+  ">"
+  "!"
+  "&"
+  "|"
+  "^"
+  "?"
+] @operator
+
+[
+  "("
+  ")"
+  "["
+  "]"
+  "{"
+  "}"
+] @punctuation.bracket
+
+[
+  "."
+  ","
+  ":"
+  ";"
+] @punctuation.delimiter
