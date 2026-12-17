@@ -1,5 +1,5 @@
 /**
- * @file Tree-sitter grammar for Sweat 2.0 (.swt)
+ * @file Tree-sitter grammar for Sweat (.swt)
  * @license MIT
  */
 
@@ -35,11 +35,15 @@ module.exports = grammar({
   word: $ => $.identifier,
 
   conflicts: $ => [
-    [$.primary_expression, $.type_path],
-    [$.pattern, $.primary_expression],
-    [$.argument, $.named_argument],
-    [$.effect, $.type_path],
-    [$.parameter, $.primary_expression],
+    [$.type_path],
+    [$._constructor_pattern, $._literal],
+    [$.effect_list],
+    [$._path_segment, $.primary_expression],
+    [$.effect, $.unsafe_expression],
+    [$.primary_expression, $._constructor_pattern],
+    [$.if_expression],
+    [$.where_clause],
+    [$.effect, $._path_segment],
   ],
 
   rules: {
@@ -107,6 +111,7 @@ module.exports = grammar({
             $.trait_declaration,
             $.impl_declaration,
             $.type_alias_declaration,
+            $.type_function_declaration,
             $.const_declaration,
             $.static_declaration,
             $.effect_declaration,
@@ -164,7 +169,7 @@ module.exports = grammar({
     _struct_member: $ => seq(
       repeat($.attribute),
       optional($.visibility),
-      choice($.function_declaration, $.field_declaration),
+      choice($.function_declaration, seq($.field_declaration, optional(','))),
     ),
 
     field_declaration: $ => seq(
@@ -251,6 +256,19 @@ module.exports = grammar({
       repeat($.attribute),
       optional($.visibility),
       choice($.associated_type, $.function_declaration),
+    ),
+
+    type_function_declaration: $ => seq(
+      'comptime', 'fn', field('name', $.identifier),
+      '(', commaSep1(seq($.identifier, ':', 'type')), optional(','), ')',
+      '->', 'type', field('body', $.type_block),
+    ),
+
+    type_block: $ => seq('{', choice($._type, $.type_if), optional(';'), '}'),
+
+    type_if: $ => seq(
+      'if', field('condition', $._expression), $.type_block,
+      'else', choice($.type_block, $.type_if),
     ),
 
     type_alias_declaration: $ => seq(
@@ -355,6 +373,7 @@ module.exports = grammar({
     ),
 
     _type: $ => choice(
+      $.type_query,
       $.function_type,
       $.array_type,
       $.tuple_type,
@@ -529,7 +548,26 @@ module.exports = grammar({
 
     unsafe_expression: $ => seq('unsafe', field('body', $.block)),
 
-    comptime_expression: $ => seq('comptime', field('body', $.block)),
+    comptime_expression: $ => seq('comptime', field('body', choice($.block, $.if_expression, $.for_expression))),
+
+    type_query: $ => choice(
+      seq('@', 'type_of', '(', $._expression, ')'),
+      seq('@', 'field_type', '(', $._type, ',', $._field_key, ')'),
+    ),
+
+    _field_key: $ => choice($.string_literal, $.identifier),
+
+    reflection_expression: $ => choice(
+      seq('@', choice('type_name', 'size_of', 'align_of', 'field_count', 'field_names', 'layout_hash', 'variants', 'methods'), '(', $._type, ')'),
+      seq('@', 'params', '(', $._type, ',', $._field_key, ')'),
+      seq('@', 'attributes', '(', $._type, optional(seq(',', $._field_key)), ')'),
+      seq('@', 'embed_str', '(', $.string_literal, ')'),
+      seq('@', 'embed_bytes', '(', $.string_literal, optional(seq(',', $.string_literal)), ')'),
+      seq('@', 'dump', '(', $._expression, ')'),
+      seq('@', 'field_offset', '(', $._type, ',', $._field_key, ')'),
+      seq('@', 'field', '(', $._expression, ',', $._field_key, ')'),
+      seq('@', 'compile_error', '(', $.string_literal, ')'),
+    ),
 
     handle_expression: $ => seq('handle', $._expression, field('body', $.block)),
 
@@ -619,6 +657,7 @@ module.exports = grammar({
 
     argument: $ => choice(
       $.named_argument,
+      seq('..', $._expression),
       seq(optional('inout'), $._expression),
     ),
 
@@ -629,6 +668,7 @@ module.exports = grammar({
     ),
 
     primary_expression: $ => choice(
+      $.reflection_expression,
       $.identifier,
       'self',
       'Self',

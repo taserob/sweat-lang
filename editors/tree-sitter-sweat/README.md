@@ -1,6 +1,6 @@
 # tree-sitter-sweat
 
-Tree-sitter grammar and editor queries (`highlights.scm`, `locals.scm`, `folds.scm`, `indents.scm`) for **Sweat 2.0** (`.swt`), paired with the native `sweat lsp` language server.
+Tree-sitter grammar and editor queries (`highlights.scm`, `locals.scm`, `folds.scm`, `indents.scm`) for **Sweat** (`.swt`), paired with the native `sweat lsp` language server.
 
 ## Generating the Parser
 

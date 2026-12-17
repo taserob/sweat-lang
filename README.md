@@ -2,7 +2,7 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.0 (`1.0.0`).** Choose Linux, macOS on Apple silicon or Windows x64. The language,
+**Alpha 1.1 (`1.1.0`).** Choose Linux, macOS on Apple silicon or Windows x64. The language,
 standard library and package formats can change between preview builds.
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -69,7 +69,7 @@ fn main() async io {
 ## Quick Start
 
 [Download a signed SDK or Linux compiler and verify the archive](https://sweat.sh/downloads/)
-or get the [signed source archive](https://github.com/taserob/sweat-lang/releases/tag/v1.0.0).
+or get the [signed source archive](https://github.com/taserob/sweat-lang/releases/tag/v1.1.0).
 The public repository contains one snapshot per release. Development happens
 separately. Use a release tag when reporting bugs or proposing changes.
 
@@ -125,6 +125,13 @@ Build [spack](apps/spack/README.md) separately with `make spack`. It turns
 Linux binaries and Dockerfile build contexts into OCI images. For Apple apps,
 [the iOS guide](docs/IOS.md) shows how to link an ARM64 Sweat object into
 an Xcode target for a device or Apple Silicon simulator.
+
+### Development branch additions
+
+[Development workflows](docs/DEVELOPMENT_WORKFLOWS.md) covers compiler
+pins, bundled skills, typed HTML and SQL generation, and live function
+replacement. [Compile-time programming](docs/METAPROGRAMMING.md) includes
+declaration reflection, embedded assets, struct updates and `@dump`.
 
 ### Developer workflow, profiling and diagnostics
 
@@ -277,6 +284,8 @@ Measured via `make bench-rust` ([tests/bench_vs_rust.py](tests/bench_vs_rust.py)
 ## Architecture & Capabilities
 
 ### Language & Safety
+
+See the [compile-time programming guide](docs/METAPROGRAMMING.md) for field queries, static branches, layout checks and field iteration in Sweat 1.1.
 - **Memory & lifetimes:** Deterministic RC (lock-free single-threaded, automatic atomic upgrade on OS threads), CoW buffers, RAII `Drop` + `with`, split-RC `Box[T]` & `Weak[T]`, checked arithmetic & bounds traps (`rc=101`), checked UTF-8/list slices.
 - **Type & effect system:** Generics with `where` bounds, traits & operator overloading, custom `Iterator`, executable `requires`/`ensures`/`old(...)` contracts, user-defined algebraic `effect`s (incl. `multishot` continuations), `comptime`/reflection/hygienic macros.
 - **Derives & guardrails:** `@derive(Eq, Hash, Json, Debug, Zeroize, ZeroizeOnDrop, Binary)`, `@forbid(unsafe)` (`E1801`), `@deny(unused_must_use)` (`E1802`), `@cfg(...)`, multi-crate `--workspace` builds.
@@ -335,7 +344,7 @@ Sweat ships a compiler-extracted agent dictionary (public symbols from all 59 `s
 
 - **Files:** [AGENTS.md](AGENTS.md) · [docs/agent/llms.txt](docs/agent/llms.txt) · [docs/agent/llms-full.txt](docs/agent/llms-full.txt) · [docs/agent/dictionary.json](docs/agent/dictionary.json) · [docs/agent/mcp.json](docs/agent/mcp.json)
 - **Hosted online:** `https://sweat.sh/docs/` · `https://sweat.sh/llms.txt` · `https://sweat.sh/llms-full.txt` · `https://sweat.sh/agent/dictionary.json` · `https://sweat.sh/.well-known/mcp.json`
-- [Standalone MCP server](tools/sweat-mcp/README.md) with four resources and 42 tools on Linux, eight on macOS and Windows. Run `sweat_tools` to discover installed commands. Use `sweat_verify` on Linux to check several build targets in one call.
+- [Standalone MCP server](tools/sweat-mcp/README.md) with four resources and a 49-tool catalog on all four SDK hosts. Run `sweat_tools` to discover installed commands. Use `sweat_verify` to check several build targets in one call.
 - The built-in `sweat mcp` server offers ten compiler queries on all four SDK hosts.
 - **Verify freshness:** `make check-dev-tools && python3 tests/test_agent_mcp.py`
 

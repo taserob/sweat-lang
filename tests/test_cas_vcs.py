@@ -192,7 +192,9 @@ def test_blake3_and_static_pie(td):
         102400: "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085",
     }
     # Cross-verify against independent Python reference implementation across ALL sizes!
-    test_lens = [0, 1, 2, 3, 7, 63, 64, 65, 127, 128, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 4096, 10240, 102400]
+    # Cover the eight-chunk SIMD batch and the compiler's 64 KiB streaming buffer.
+    test_lens = [0, 1, 2, 3, 7, 63, 64, 65, 127, 128, 1023, 1024, 1025, 2047, 2048, 2049,
+                 3072, 4096, 8191, 8192, 8193, 10240, 65535, 65536, 65537, 102400, 131073]
     all_match = True
     for n in test_lens:
         expected = ref_blake3_hex(bytes([i % 251 for i in range(n)]))
@@ -202,7 +204,7 @@ def test_blake3_and_static_pie(td):
             all_match = False
             check(False, f"BLAKE3 seq({n})", f"expected={expected} got={got} err={r.stderr}")
             break
-    check(all_match, f"BLAKE3-256 matches reference across all {len(test_lens)} chunk/tree lengths (0..102400)")
+    check(all_match, f"BLAKE3-256 matches reference across all {len(test_lens)} chunk/tree lengths (0..{max(test_lens)})")
 
     # Explicit official spot-checks: "", "abc", 1024, 1025, 2048, 102400
     r_empty = run_cmd([SWEAT, "cas", "blake3", "--str", ""])

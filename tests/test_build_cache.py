@@ -103,6 +103,16 @@ def check(compiler, root):
     expect(102)
     build("--no-default-features", "--incremental", target=app)
     expect(3)
+    # Each module must use its own source digest in the second cache tier.
+    lib = dep / "src/lib.swt"
+    lib.write_text(lib.read_text() + " // comment only")
+    assert "cache hit ast" in build(target=app)
+    expect(102)
+    lib.write_text(lib.read_text().replace("{ 2 }", "{ 4 }"))
+    assert "cache hit" not in build(target=app)
+    expect(104)
+    assert "cache hit" in build(target=app)
+    expect(104)
     manifest.write_text('{"name":"dep","lints":{"unsafe":"forbid"}}')
     assert "E1801" in build(target=app, success=False)
 

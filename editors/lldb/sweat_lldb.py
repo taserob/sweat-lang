@@ -1,4 +1,4 @@
-"""LLDB Summary & Synthetic Children Providers for Sweat 2.0.
+"""LLDB Summary & Synthetic Children Providers for Sweat.
 
 Provides rich LLDB formatting for Sweat `-g` binaries:
   - String        : UTF-8 string value (ptr, len)

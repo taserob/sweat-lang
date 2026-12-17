@@ -1,4 +1,4 @@
-"""GDB Pretty-Printers for Sweat 2.0 core types and standard containers.
+"""GDB Pretty-Printers for Sweat core types and standard containers.
 
 Provides automatic GDB pretty-printing for Sweat `-g` compiled binaries:
   - String        : UTF-8 string value (ptr, len)

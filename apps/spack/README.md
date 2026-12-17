@@ -1,5 +1,10 @@
 # spack
 
+In the 1.1 development SDK, macOS and Windows can build, inspect and
+export Linux images using the offline builder. The target files still
+need to work on Linux. `--runner bwrap` requires Linux and fails on
+other hosts without starting the build.
+
 Build Linux OCI images from Dockerfiles or package a compiled executable.
 The Sweat binary runs as an ordinary user, without Docker or a daemon.
 The default builder is offline and works with an empty `PATH`.

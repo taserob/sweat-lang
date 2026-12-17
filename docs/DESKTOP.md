@@ -40,23 +40,43 @@ project directory for each `init`.
 
 ## Tools and compatibility
 
-Each desktop SDK includes 29 executables. The [SDK command index](../tools/README.md#sdk-command-index)
-lists the programs available on each host. All SDKs include the full release
-source. Linux-specific services, drivers and system calls require a Linux host.
+The [SDK command index](../tools/README.md#sdk-command-index) lists all 53
+executables on each of the four hosts. All SDKs include the full release source.
 
-Use the absolute path of `bin/sweat-mcp` or `bin/sweat-mcp.exe` for the eight
-reference and discovery tools. Use `sweat mcp` for the ten built-in compiler
-queries. The standalone server's live compiler, packaging and media workflows
-require Linux. See the [MCP guide](../tools/sweat-mcp/README.md).
-
-This preview targets local compiler workflows. Use Linux for `sweat bench`,
-`sweat test --doc`, the complete test suite and the bootstrap Makefile.
 Desktop test timeouts stop the individual test process. A test that starts
 additional programs must clean them up. Windows builds workspace members in
 sequence. Desktop builds bypass the Linux incremental cache. Check the
 specific libraries your program needs on your target host.
 
+### SDK parity in 1.1
+
+The standalone MCP server exposes 49 tools and the compiler exposes ten.
+Use `sweat_tools` with `available_only=true` to check your installation.
+The 1.1 compiler runs `sweat test --doc` and `sweat bench` locally on both
+desktop hosts. Use `sweat bench . --json --save-baseline timing.json`
+to record a baseline for your project.
+
+The OS still determines which system services are available. `spack` builds
+Linux images with the offline builder on desktop. Isolated execution with
+Bubblewrap requires Linux. `smotion` can generate scenes without an encoder.
+For CPU video rendering and inspection, install FFmpeg and ffprobe on PATH.
+GPU rendering requires a compatible Vulkan loader and device. Check hardware
+support separately before relying on GPU output.
+
+On Windows, `sweat-install` requires permission to create symbolic links
+(for example through Developer Mode). The process tools report accessible
+processes and use a dash for unavailable state. `sfree` reports physical
+memory totals, usage and availability. macOS availability is estimated from
+free and inactive pages. Windows reports available physical memory. The Linux
+swap and cache breakdown is specific to procfs. `sprof` uses per-child
+accounting on macOS and Windows. Windows reports wall time, CPU time and
+peak working set. Unsupported fault, block and switch fields remain zero.
+The optional shell hooks in `sprof` require a POSIX shell.
+
 To repeat the desktop checks, use Python 3.11+ from the extracted directory.
 Run `python3 tests/desktop_smoke.py` on macOS or
 `py -3 tests/desktop_smoke.py` on Windows. The script runs the compiler,
-builds and runs programs in a temporary folder and rebuilds the compiler.
+checks both MCP catalogs, exercises every installed command in a temporary
+folder and rebuilds the compiler. Install FFmpeg and ffprobe to include the
+CPU video round trip. CI requires both programs. Unicode table generators
+are tested for missing input. Full regeneration needs the Unicode data files.

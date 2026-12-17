@@ -48,7 +48,28 @@ INT_SUFFIXES = ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "
 FLOAT_SUFFIXES = ("f32", "f64")
 
 
+REFLECTION_TOKENS = {
+    "embed_str": "EMBED_STR", "embed_bytes": "EMBED_BYTES",
+    **{key: "REFL_" + key.upper() for key in ("variants", "methods", "params", "attributes", "dump")},
+    "field": "FIELD_READ", "field_type": "FIELD_TYPE", "field_offset": "FIELD_OFFSET",
+    "type_of": "TYPE_OF", "compile_error": "COMPILE_ERROR", "field_names": "FIELD_NAMES",
+    **dict.fromkeys(("size_of", "align_of", "type_name", "field_count", "layout_hash"), "REFLECT"),
+}
+
 GRAMMAR_CASES = [
+    ("enum reflection", 'fn f() {\n  comptime for v in @variants(Color) {\n    print(v)\n  }\n}\n', True),
+    ("method selectors", 'fn f() {\n  let items = @params(Service, "get")\n  let tags = @attributes(Service)\n}\n', True),
+    ("named update", 'fn f(p: Point) io {\n  let copy = Point(..p, x: @dump(5))\n}\n', True),
+    ("asset paths", 'fn f() {\n  let b = @embed_bytes("hello", "gzip")\n  let s = @embed_str("hello")\n}\n', True),
+    ("dynamic path", 'fn f() {\n  let b = @embed_bytes(path)\n}\n', False),
+    ("missing method", 'fn f() {\n  let p = @params(Service)\n}\n', False),
+    ("static field iteration", 'fn f(x: Point) {\n  comptime for key in @field_names(Point) {\n'
+     '    let value: @field_type(Point, key) = @field(x, key)\n  }\n}\n', True),
+    ("type function", "pub comptime fn Wide(A: type, B: type) -> type { if A == B { A } else { List[B] } }\n", True),
+    ("incomplete type function", "comptime fn Missing(T: type) -> type { if true { T } }\n", False),
+    ("static branch", 'fn f(x: Int) -> @type_of(x) {\n  comptime if @field_offset(Point, "x") == 0 {\n'
+     '    x\n  } else {\n    @compile_error("layout")\n  }\n}\n', True),
+    ("missing selector", 'fn f() {\n  let x = @field_offset(Point)\n}\n', False),
     ("doc on module", "/// Module doc.\nmodule m\n", True),
     ("doc on item", "/// Item doc.\nfn f() -> Unit {}\n", True),
     ("orphan doc", "/// orphan\n", False),
@@ -301,7 +322,11 @@ def lex_sweat(src: str):
             col += i - start_i
             # After `.`, `result` and `old` name a field or method, not the contextual keyword.
             ens_kw = in_ensures and last_tok_type != "DOT"
-            if ens_kw and word == "result":
+            if last_tok_type == "AT" and word in REFLECTION_TOKENS:
+                emit(REFLECTION_TOKENS[word], word, start_line, start_col)
+            elif word == "comptime" and re.match(r"\s*(?:if\b|for\b|fn\b|\{)", src[i:]):
+                emit("COMPTIME", word, start_line, start_col)
+            elif ens_kw and word == "result":
                 emit("RESULT", word, start_line, start_col)
             elif ens_kw and word == "old":
                 emit("OLD", word, start_line, start_col)

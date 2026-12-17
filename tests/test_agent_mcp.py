@@ -275,6 +275,11 @@ def check_workflows(env: dict[str, str]) -> None:
         env = dict(env, SWEAT_MCP_ROOT=str(root))
         env.pop("SWEAT_MCP_EXEC", None)
         with subprocess.Popen([MCP], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
+            (root / "layout.swt").write_text("module layout\nstruct Header { tag: U8, size: U32 }\n")
+            layout = tool_json(proc, "sweat_inspect", path="layout.swt")["modules"][0]["structs"][0]
+            check("mcp exposes field offsets and padding",
+                  layout["size"] == 8 and layout["fields"][1]["offset"] == 4
+                  and layout["fields"][1]["padding_before"] == 3)
             check("mcp doctor reports the compiler", bool(tool_json(proc, "sweat_doctor")["version"]))
             diagnostics = tool_json(proc, "sweat_diagnostics", path="bad.swt")
             check("mcp structured diagnostics", diagnostics["error_count"] == 1 and
@@ -454,7 +459,7 @@ def main() -> int:
         r_tools = mcp_exchange(proc, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
         tnames = {t["name"] for t in r_tools["result"]["tools"]}
         tools = r_tools["result"]["tools"]
-        check("mcp advertises 42 distinct tools", len(tnames) == len(tools) == 42)
+        check("mcp advertises 49 distinct tools", len(tnames) == len(tools) == 49)
         check("all manifest tools advertised exactly once", tnames == set(manifest["tools"]) and
               len(manifest["tools"]) == len(tnames))
         check("mcp tool schemas declare every required argument",

@@ -1,5 +1,55 @@
 # Changelog
 
+## Alpha 1.1 · 1.1.0
+
+- Fixed a compiler crash on long arithmetic expressions. Flat sums of
+  128 function calls now compile with the original evaluation order and
+  checked overflow behavior. Deeply nested input still reports E0204.
+- Motion CPU rendering has been tested on ARM64 Linux. Hardware Vulkan
+  rendering on that platform remains unverified in this alpha.
+- Added [compile-time type functions](docs/METAPROGRAMMING.md#pass-and-return-types).
+  A function can compare types, use their layouts and return a type for a
+  field, parameter, result or another type function.
+- Added clickable HTTP and HTTPS links to `std.pdf`. Use `PdfPage.link`
+  to associate a page rectangle with a URL.
+- Added continuous PDF paths with `PdfPage.draw_polyline` and page-local
+  stroke opacity with `PdfPage.set_stroke_alpha`. Fills retain their opacity.
+- Added `KmsScreen.blit_argb_scaled` for clipped, scaled premultiplied
+  ARGB8888 images with global opacity on Linux.
+- Sped up cached builds by using the standard library's BLAKE3 implementation
+  for artifact verification and reusing source digests during rebuilds.
+  Reduced memory use when checking large syntax trees. Run
+  [`make bench-development`](docs/DEVELOPMENT_WORKFLOWS.md#measure-development-workflows)
+  to compare uncached builds, cache hits and edits.
+- Added [agent skills, compiler pins and typed generators](docs/DEVELOPMENT_WORKFLOWS.md)
+  for HTML, SQLite and PostgreSQL. All operate offline.
+- Added [seven standalone MCP tools](tools/sweat-mcp/README.md#source-navigation-and-guarded-changes)
+  for symbol lookup, references, rename previews, ASTs, impact, edits and skills.
+  Set `SWEAT_MCP_READ_ONLY=1` for inspection sessions.
+- Extended [reflection](docs/METAPROGRAMMING.md#inspect-declarations) to
+  variants, methods, parameters and annotations. Added struct updates,
+  `@dump`, `@embed_str` and `@embed_bytes`.
+- Added independent Linux hot-reload handles that check function signatures
+  and state layouts before accepting rebuilt code.
+- Fixed working directory lookup on Linux ARM64, including MCP requests
+  launched from a project directory.
+- Expanded the SDK to 53 commands on all four hosts, including
+  Motion on ARM64 Linux and 24 additional programs on macOS and Windows.
+- Enabled all 49 standalone MCP tools on macOS and Windows. Use
+  `sweat_tools` to check installed companions.
+- Enabled native documentation tests and benchmark baselines on both desktops.
+- Fixed global variable storage in Mach-O and PE builds. This corrects
+  checksum and compression failures in PNG and Zstandard workloads.
+- Fixed Windows startup for executables built with `--link-c`. The Windows
+  compiler now commits arena memory as needed in 16 MiB increments.
+- Added [SDK parity checks](docs/RELEASE.md#verify-the-sdks) for release candidates.
+- Added [compile-time field queries, type queries, field iteration and static branches](docs/METAPROGRAMMING.md).
+  Use `@compile_error` for a diagnostic with a custom message.
+- Added concrete struct offsets and padding to `sweat inspect --json` and
+  `sweat_inspect`. Use `sweat bindgen --check-layout` to generate layout assertions.
+- Updated Sweat Motion to pack and check its 128-byte shader push constants
+  using field reflection. Added regression tests for the seven shader layouts.
+
 ## Alpha 1.0 · 1.0.0 (2026-12-16)
 
 This is the starting point for versioned Sweat releases. Pin `v1.0.0`

@@ -10,11 +10,26 @@ Use a separate Git repository for the snapshots. Start with a root commit
 and base later snapshots on the preceding public release. Never merge a
 development branch into the public repository or mirror its tags.
 
-Alpha 1.0 is the versioning baseline. The compiler reports `1.0.0` and the
-release tag is `v1.0.0`. The numeric version identifies the exact release.
+Alpha 1.0 (`v1.0.0`) is the versioning baseline. The 1.1 compiler reports
+`1.1.0` and the planned tag is `v1.1.0`. The numeric version identifies the exact release.
 The Alpha label indicates that language and library compatibility may change.
 For each subsequent release, increment the version and publish a new tag,
 manifest and signature. Keep previously signed archives intact.
+
+## Between releases
+
+Keep changes on development branches and collect them under **Unreleased**
+in [the changelog](../CHANGELOG.md). Keep the published version, signed
+archives and live documentation in place during development. Record the
+commit when comparing local builds that report the same version.
+
+For language changes, check the spec and grammar, regenerate the agent
+dictionary, run the compiler and affected package tests, then compare
+uncached build times and stripped output sizes with the previous release.
+Record which targets actually ran. Review compatibility and open issues
+together before choosing a version and freezing a release candidate.
+
+## Release candidate checklist
 
 1. Review the version, changelog, tracked files, binary assets, license
    notices and private reporting contact. Export the reviewed tree with
@@ -39,7 +54,7 @@ manifest and signature. Keep previously signed archives intact.
    The signature rehearsal uses temporary copies and disposable keys.
    For one host, use `make check-preview` or
    `make check-preview PREVIEW_ARCH=aarch64`.
-5. In `build/`, run `sha256sum -c sweat-1.0.0-linux.sha256`.
+5. In `build/`, run `sha256sum -c sweat-1.1.0-linux.sha256`.
    The unsigned manifest covers both tarballs. Compare each archive's
    `SOURCE.sha256` against the corresponding checkout with
    `sha256sum -c /path/to/SOURCE.sha256` from the repository root. It
@@ -58,6 +73,30 @@ python3 tests/test_sanitize.py --compiler build/sweat-stage2
 
 ## Verify the SDKs
 
+For 1.1 and later, include every SDK command on Linux x86-64, Linux ARM64,
+macOS ARM64 and Windows x64. Add new commands to the SDK build and MCP
+index together. Add a native workload for each command. Keep previous
+releases and their signatures unchanged.
+
+Run `make check-sdk-inventory` before preparing a release. It compares
+the application packages, developer tools and MCP inventory by name.
+Each `make sdk-binaries` also checks the files and native headers in the
+target's build directory. Start with an empty directory when removing or
+renaming a tool. Desktop CI requires a workload for every command, checks
+both MCP catalogs and exercises CPU video encoding with FFmpeg.
+Run `make check-sdk-parity` with the source archive and all four SDK archives in `RELEASE_DIR`
+(default `build`). The full manifest and signing targets run this check
+with `WITH_SDK=1`. It verifies binary names, formats, architectures and
+the bundled MCP manifest. It compares every SDK source file against the source
+archive by path and SHA-256. Keep the native test logs for the same builds.
+A successful inventory check alone cannot establish runtime compatibility.
+
+The ARM64 Linux Motion build requires an AArch64 GNU C cross-linker
+(`AARCH64_CC`, default `aarch64-linux-gnu-gcc`) and matching glibc development
+files. The compiler emits a Sweat object. The linker resolves the dynamic
+loader functions for Vulkan. The compiler and other SDK tools retain their
+normal build paths.
+
 From a clean checkout of the release snapshot on Linux x86-64, run
 
 ```sh
@@ -68,8 +107,11 @@ make sdk-binaries SDK_TARGET=macos-aarch64
 make sdk-binaries SDK_TARGET=windows-x64
 ```
 
+Run `python3 tests/desktop_smoke.py .` inside each extracted full SDK on its
+native host, including both Linux architectures. Use Python 3.11 or newer.
+
 For each desktop, extract the source archive into a fresh directory named
-`sweat-1.0.0-<target>`. Add the corresponding
+`sweat-1.1.0-<target>`. Add the corresponding
 `build/sdk-<target>/bin` directory. On Apple silicon, sign each executable
 with `codesign --force --sign -` and create a gzip-compressed tar archive.
 Use ZIP for Windows. Extract each archive on the target host and run
@@ -90,12 +132,12 @@ Only the maintainer authorizes signing.
 ```sh
 make release-source
 make release-manifest WITH_SOURCE=1 WITH_SDK=1
-(cd build && sha256sum -c sweat-1.0.0.sha256)
+(cd build && sha256sum -c sweat-1.1.0.sha256)
 make sign-release WITH_SOURCE=1 WITH_SDK=1 SIGNING_KEY=/absolute/path/to/release-key
 make verify-release WITH_SOURCE=1 WITH_SDK=1 ALLOWED_SIGNERS=/absolute/path/to/trusted-signers
 ```
 
-The detached signature covers `sweat-1.0.0.sha256`. Verify before
+The detached signature covers `sweat-1.1.0.sha256`. Verify before
 extracting any files. For a downloaded set, supply `RELEASE_DIR=/absolute/path/to/downloads`
 to `make verify-release WITH_SOURCE=1 WITH_SDK=1` along with `ALLOWED_SIGNERS`.
 The directory must hold all seven archives, the manifest and its signature.

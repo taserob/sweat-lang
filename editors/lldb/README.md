@@ -1,6 +1,6 @@
 # Sweat Pretty-Printers for LLDB
 
-Provides LLDB summary and synthetic children formatters for Sweat 2.0 binaries compiled with `-g`:
+Provides LLDB summary and synthetic children formatters for Sweat binaries compiled with `-g`:
 
 - `String` (UTF-8 preview)
 - `Bytes` (hex + ASCII preview and byte indexing)

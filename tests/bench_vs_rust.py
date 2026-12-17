@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Sweat 2.0 vs Rust (rustc -O & rustc -C opt-level=3 -C target-cpu=native) Benchmark Suite.
+Sweat vs Rust (rustc -O & rustc -C opt-level=3 -C target-cpu=native) Benchmark Suite.
 
 Measures apples-to-apples performance across identical algorithms:
   1. Hello World: compile time, stripped binary size, cold start, peak RSS
@@ -571,7 +571,7 @@ def main():
         rs_h_rss = measure_rss_kb(rss_probe_bin, h_rs)
 
         print("=== 1. Hello World: Compile Speed, Binary Size, Cold Start, Peak RSS ===")
-        print(f"{'Metric':<22} | {'Sweat 2.0':>14} | {'rustc -O':>14} | {'Sweat vs Rust':>16}")
+        print(f"{'Metric':<22} | {'Sweat':>14} | {'rustc -O':>14} | {'Sweat vs Rust':>16}")
         print("-" * 76)
         print(f"{'Compile time':<22} | {sw_h_ms:>11.1f} ms | {rs_h_ms:>11.1f} ms | {rs_h_ms/sw_h_ms:>13.1f}x faster")
         print(f"{'Stripped binary size':<22} | {fmt_size(sw_h_sz):>14} | {fmt_size(rs_h_sz):>14} | {rs_h_sz/sw_h_sz:>13.1f}x smaller")
@@ -596,7 +596,7 @@ def main():
         sz_sw_opt = os.path.getsize(b_sw_opt)
         sz_rs_o = os.path.getsize(b_rs_o)
         print("=== 2. Full Benchmark Suite Build ===")
-        print(f"{'Metric':<22} | {'Sweat 2.0':>14} | {'rustc -O':>14} | {'Sweat vs Rust':>16}")
+        print(f"{'Metric':<22} | {'Sweat':>14} | {'rustc -O':>14} | {'Sweat vs Rust':>16}")
         print("-" * 76)
         print(f"{'Compile time':<22} | {ct_sw_opt:>11.1f} ms | {ct_rs_o:>11.1f} ms | {ct_rs_o/ct_sw_opt:>13.1f}x faster")
         print(f"{'Stripped binary size':<22} | {fmt_size(sz_sw_opt):>14} | {fmt_size(sz_rs_o):>14} | {sz_rs_o/sz_sw_opt:>13.1f}x smaller")
@@ -637,7 +637,7 @@ def main():
         ]
         print("=== 3. CPU & Concurrency Kernels (all checksums verified identical) ===")
         print(
-            f"{'Kernel':<26} | {'Sweat --no-opt':>14} | {'Sweat 2.0':>10} | {'rustc -O':>10} | {'rustc native':>12} | {'vs rustc -O':>12}"
+            f"{'Kernel':<26} | {'Sweat --no-opt':>14} | {'Sweat':>10} | {'rustc -O':>10} | {'rustc native':>12} | {'vs rustc -O':>12}"
         )
         print("-" * 100)
         for key, label in labels:

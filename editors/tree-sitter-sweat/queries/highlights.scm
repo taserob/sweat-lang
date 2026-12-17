@@ -15,6 +15,9 @@
 (function_signature
   name: (identifier) @function)
 
+(type_function_declaration
+  name: (identifier) @type.definition)
+
 (struct_declaration
   name: (identifier) @type.definition)
 
@@ -139,7 +142,7 @@
   "loop"
   "in"
   "break"
-  "continue"
+  (continue_statement)
   "return"
   "fail"
   "try"
@@ -207,3 +210,11 @@
   ":"
   ";"
 ] @punctuation.delimiter
+
+(type_query "@" @punctuation.special)
+(reflection_expression "@" @punctuation.special)
+[
+  "type_of" "field_type" "field" "field_offset" "field_count" "field_names"
+  "embed_str" "embed_bytes" "params" "attributes" "dump" "variants" "methods"
+  "type_name" "size_of" "align_of" "layout_hash" "compile_error"
+] @function.builtin

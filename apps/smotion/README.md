@@ -1,5 +1,11 @@
 # `smotion` — Sweat Motion CLI
 
+The 1.1 development SDK includes `smotion` on both Linux architectures,
+Apple silicon and Windows x64. Use `smotion generate` for an offline scene.
+Install FFmpeg and ffprobe on PATH for video work. Start with `--backend cpu`
+on desktop. Vulkan rendering depends on a compatible loader and driver
+and needs separate hardware validation.
+
 100% `@forbid(unsafe)` native Sweat CLI for rendering **4K @ 120fps+** Vulkan compute VFX, tracking real camera footage, synthesizing procedural 48 kHz soundtracks, running custom GLSL shaders, and generating AI-agent visual feedback contact sheets.
 
 [Compose a shot](../../packages/sweat-motion/COMPOSING.md) with animated groups, video, masks, vector artwork,

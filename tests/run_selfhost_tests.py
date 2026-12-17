@@ -2834,7 +2834,7 @@ fn main() io -> Unit {{
             f"rc={lsp_r.returncode}, hover={has_hover}, def={has_def}, dot_comp={has_dot_comp}, id_comp={has_id_comp}, msgs={lsp_msgs}",
         )
 
-        print("\n=== 18. Sweat 2.0 Ergonomic Syntax (inline methods, error, interpolation, else, auto-borrow) ===")
+        print("\n=== 18. Sweat Ergonomic Syntax (inline methods, error, interpolation, else, auto-borrow) ===")
         s2_src = """use std.pqc (sha512)
 use std.rt (heap_live_count)
 
@@ -2914,7 +2914,7 @@ fn main() async io {
             and f"config:{exp_hash}" in s2_lines
             and "blank:empty" in s2_lines
             and fmt_s2.returncode == 0,
-            "Sweat 2.0 syntax (optional module, error, inline struct methods, interp, else, Channel[T](4), auto-borrow, 0 leaks, fmt)",
+            "Sweat syntax (optional module, error, inline struct methods, interp, else, Channel[T](4), auto-borrow, 0 leaks, fmt)",
             b_s2.stderr + r_s2.stderr + r_s2.stdout + fmt_s2.stderr,
         )
 

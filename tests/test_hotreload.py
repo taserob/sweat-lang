@@ -676,7 +676,55 @@ long msg_len(void) { long n = 0; while (msg_ptr[n]) n++; return n; }
         check("example: rebuilt module picked up live (v1 -> v2)", r3.returncode == 0 and v1 and v2l and "host: reloaded generation 2" in o, o)
         check("example: state preserved across reload (frames continuous)", frames == list(range(1, len(frames) + 1)) and len(frames) == 40, o)
         check("example: layout change refused, old code keeps running", r4.returncode == 0 and "reload rejected" in o and "layout hash mismatch" in o and lines[-1].startswith("v2 "), o)
+    check_function_reload()
     return finish()
+
+
+def check_function_reload():
+    state = "@repr(C)\nstruct State { count: Int }\n"
+    mod = ('module slot\n' + state +
+           'export "C" fn sweat_hot_layout() -> U64 { @layout_hash(State) }\n'
+           'export "C" fn step(inout state: State) { state.count += 1 }\n')
+    for version, source in enumerate((mod, mod.replace("+= 1", "+= 7"),
+                                      mod.replace("state: State)", "state: State, n: Int)"),
+                                      mod.replace("fn step", "fn removed"))):
+        path = w("slot.swt", source)
+        result = sweat("build", path, "--dylib", "-o", os.path.join(WORK, f"slot{version}.so"))
+        check(f"function revision {version} builds", result.returncode == 0, result.stderr)
+    source = w("host_slot.swt", """
+module host_slot
+use std.hotreload (Reloader)
+use std.fs (atomic_write, read_bounded)
+use std.rt (addr_of, c_call_void)
+""" + state + """
+fn main() unsafe io {
+  var a = Reloader.open_function("slot0.so", "step", @layout_hash(State)) else panic("initial load")
+  let b = Reloader.open_function("slot0.so", "step", @layout_hash(State)) else panic("second handle")
+  var s = State(count: 0)
+  for path in ["slot1.so", "slot2.so", "slot3.so"] {
+    let data = read_bounded(path, 1048576usize) else panic("read")
+    atomic_write("slot0.so", data) else panic("replace")
+    match a.reload() {
+      .ok(_) { assert path == "slot1.so" }
+      .err(_) { assert path != "slot1.so" }
+    }
+    assert a.generation() == 2u64
+    assert b.generation() == 1u64
+    let hot = a.function() else panic("lost slot")
+    let original = b.function() else panic("lost original")
+    c_call_void(hot, addr_of(s))
+    c_call_void(original, addr_of(s))
+  }
+  assert s.count == 24
+}
+""")
+    host = os.path.join(WORK, "host_slot")
+    result = sweat("build", source, "-o", host)
+    check("function host builds", result.returncode == 0, result.stderr)
+    if result.returncode == 0:
+        result = run([host], cwd=WORK)
+        check("independent slots preserve state and reject changed signatures and removed exports",
+              result.returncode == 0, result.stdout + result.stderr)
 
 
 def finish():

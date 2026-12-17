@@ -448,6 +448,48 @@ fn main() io {
         if y < 258usize { assert left == 0xffff0000u32 && right == 0xff00ff00u32 }
         else { assert left == 0xff0000ffu32 && right == 0xffffffffu32 }
       }
+      // Transparent black leaves blue intact. Premultiplied 50% red
+      // must remain 128, including on the last uneven worker band.
+      unsafe {
+        store_u32(src, 4usize, 0x80800000u32)
+        store_u32(src, 8usize, 0x00000000u32)
+        store_u32(src, 16usize, 0x00000000u32)
+        store_u32(src, 20usize, 0x80800000u32)
+      }
+      screen.blit_argb_scaled(src, 28usize, 4usize, 12u32, 2u32, 2u32, 0i32, 0i32, 1024i32, 515i32, 255u32)
+      for y in 0usize..515usize {
+        let left = unsafe { load_u32(large, y * 4096usize) }
+        let right = unsafe { load_u32(large, y * 4096usize + 4092usize) }
+        if y < 258usize { assert left == 0xffff0000u32 && right == 0xff00ff00u32 }
+        else { assert left == 0xff0000ffu32 && right == 0xffff7f7fu32 }
+      }
+      // Check a partial final row, a null pointer, overflow, and opacity.
+      unsafe { store_u32(large, 4100usize, 0xff0000ffu32) }
+      let null_src = unsafe { ptr_from_int(0usize) }
+      screen.blit_argb_scaled(null_src, 28usize, 4usize, 12u32, 2u32, 2u32, 0i32, 0i32, 2i32, 2i32, 255u32)
+      screen.blit_argb_scaled(src, 27usize, 4usize, 12u32, 2u32, 2u32, 0i32, 0i32, 2i32, 2i32, 255u32)
+      screen.blit_argb_scaled(src, 28usize, 4usize, 12u32, 2u32, 2u32, 1i32, 0i32, 2147483647i32, 2i32, 255u32)
+      screen.blit_argb_scaled(src, 28usize, 4usize, 12u32, 2u32, 2u32, 0i32, 0i32, 2i32, 2i32, 256u32)
+      let guarded = unsafe { load_u32(large, 4100usize) }
+      assert guarded == 0xff0000ffu32
+      unsafe { store_u32(large, 0usize, 0xff0000ffu32) }
+      screen.blit_argb_scaled(src, 28usize, 4usize, 12u32, 2u32, 2u32, -1i32, 0i32, 4i32, 4i32, 128u32)
+      let faded = unsafe { load_u32(large, 0usize) }
+      assert faded == 0xff4000bfu32
+      unsafe {
+        store_u32(src, 4usize, 0xff123456u32)
+        store_u32(src, 8usize, 0xffabcdefu32)
+        store_u32(src, 16usize, 0x01ffffffu32)
+        store_u32(large, 4096usize, 0xffffffffu32)
+      }
+      screen.blit_argb_scaled(src, 28usize, 4usize, 12u32, 2u32, 2u32, 0i32, 0i32, 2i32, 2i32, 255u32)
+      let opaque_left = unsafe { load_u32(large, 0usize) }
+      assert opaque_left == 0xff123456u32
+      let opaque_right = unsafe { load_u32(large, 4usize) }
+      assert opaque_right == 0xffabcdefu32
+      let saturated = unsafe { load_u32(large, 4096usize) }
+      assert saturated == 0xffffffffu32
+      /* ARGB_REFERENCE */
       screen.bufs[screen.back].ptr = original
       screen.stride = old_pitch
       (inout screen).clear_clip()
@@ -603,6 +645,43 @@ def judge(scenario, events):
             and events[end][2].endswith("released"))
 
 
+def argb_reference():
+    """Compare every pixel with the source-over equation, including the untouched border."""
+    pixels = [0x00000000, 0xFF11B324, 0x8129657A, 0x4213053F]
+    background = 0xFF76B7F4
+    lines = ["unsafe {"]
+    for offset, pixel in zip((4, 8, 16, 20), pixels):
+        lines.append(f"store_u32(src, {offset}usize, 0x{pixel:08x}u32)")
+    lines.extend(["}", "(inout screen).set_clip(1i32, 1i32, 5i32, 4i32)"])
+    for alpha in (0, 1, 63, 127, 180, 254, 255):
+        expected = []
+        for y in range(6):
+            for x in range(7):
+                color = background
+                if 1 <= x < 6 and 1 <= y < 5:
+                    src = pixels[((y + 1) * 2 // 6) * 2 + (x + 2) * 2 // 9]
+                    opacity = alpha / 255
+                    remaining = 1 - (src >> 24) / 255 * opacity
+                    color = 0xFF000000
+                    for shift in (0, 8, 16):
+                        channel = ((src >> shift) & 255) * opacity + ((background >> shift) & 255) * remaining
+                        color |= round(channel) << shift
+                expected.append(f"0x{color:08x}u32")
+        lines.extend([
+            f"let expected{alpha} = [{', '.join(expected)}]",
+            "for i in 0usize..42usize {",
+            f"  unsafe {{ store_u32(large, (i/7usize)*4096usize+(i%7usize)*4usize, 0x{background:08x}u32) }}",
+            "}",
+            "screen.blit_argb_scaled(src, 28usize, 4usize, 12u32, 2u32, 2u32, "
+            f"-2i32, -1i32, 9i32, 6i32, {alpha}u32)",
+            "for i in 0usize..42usize {",
+            "  let actual = unsafe { load_u32(large, (i/7usize)*4096usize+(i%7usize)*4usize) }",
+            f"  assert actual == expected{alpha}[i]",
+            "}",
+        ])
+    return "\n".join(lines)
+
+
 def run_fake_device(compiler, generated, layout, td):
     pkg = os.path.join(td, "kms_fake")
     os.makedirs(os.path.join(pkg, "src"))
@@ -616,7 +695,7 @@ def run_fake_device(compiler, generated, layout, td):
     source = source.replace(ioctl, "  kms_fake_ioctl(fd, req, arg)\n")
     fake = re.sub(r"\{(\w+)\}", lambda m: str(layout[m.group(1)]), FAKE_TEMPLATE)
     with open(os.path.join(pkg, "src", "main.swt"), "w") as out:
-        out.write(source + fake)
+        out.write(source + fake.replace("/* ARGB_REFERENCE */", argb_reference()))
     exe = os.path.join(td, "kms_fake_bin")
     built = subprocess.run([compiler, "build", pkg, "--no-cache", "-o", exe, "--human"], capture_output=True, text=True)
     check("fake-device harness builds from the generated module", built.returncode == 0, built.stderr[-2000:])

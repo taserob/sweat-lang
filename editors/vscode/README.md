@@ -1,10 +1,10 @@
 # Sweat for Visual Studio Code
 
-Official Visual Studio Code language support and Language Server Protocol (LSP) client for **Sweat 2.0** (`.swt`).
+Official Visual Studio Code language support and Language Server Protocol (LSP) client for **Sweat** (`.swt`).
 
 ## Features
 
-- **Syntax Highlighting**: Full Sweat 2.0 TextMate grammar covering keywords (`drops`, `perform`, `handle`, `comptime`, `macro`, `asm!`), effect annotations (`unsafe`, `async`, `io`, `fails`), built-in & standard types, raw (`r"..."`, `r#"..."#`), multiline (`"""..."""`), byte (`b"..."`) and interpolated strings (`"{expr}"` with nested braces), `@derive(...)` attributes, `///` documentation comments, numeric literals (`0x`/`0b`/`0o`), and operators.
+- **Syntax Highlighting**: Full Sweat TextMate grammar covering keywords (`drops`, `perform`, `handle`, `comptime`, `macro`, `asm!`), effect annotations (`unsafe`, `async`, `io`, `fails`), built-in & standard types, raw (`r"..."`, `r#"..."#`), multiline (`"""..."""`), byte (`b"..."`) and interpolated strings (`"{expr}"` with nested braces), `@derive(...)` attributes, `///` documentation comments, numeric literals (`0x`/`0b`/`0o`), and operators.
 - **Diagnostics & Quick Fixes**: Live typechecker diagnostics via `sweat lsp` with auto-applicable `textDocument/codeAction` quick-fixes (canonical effect ordering `E0804`, missing `inout` `E1049`, variant dot prefix `L2212`, missing effects, typos, unused `@must_use`).
 - **Navigation, Analysis & Refactoring**:
   - Cross-file and cross-package **Go to Definition**, **Go to Type Definition**, and **Go to Implementation**

@@ -1,15 +1,18 @@
 # Sweat MCP servers
 
-Choose the stdio server for your task. On macOS and Windows, configure
-both servers to combine the offline reference with live compiler queries.
+Choose the stdio server for your task. Both catalogs ship on all four Sweat 1.1 SDK hosts.
 
 | Server | Host | Tools | Purpose |
 |---|---|---:|---|
-| `sweat-mcp` | Linux | 42 | Dictionary, SDK discovery, compiler workflows, OCI images and motion |
-| `sweat-mcp` | macOS and Windows | 8 | Dictionary, SDK discovery and command summaries |
+| `sweat-mcp` | All SDK hosts | 49 | Dictionary, SDK discovery, compiler workflows, OCI images and motion |
 | [`sweat mcp`](#built-in-compiler-server) | All SDK hosts | 10 | Compiler queries and formatting |
 
 The standalone server also provides four reference resources on every host.
+Use `sweat_tools` to check local availability. Workflows requiring `spack` or
+`smotion` return an error when the corresponding binary is absent.
+Compiler subcommands retain their [host limitations](../../docs/DESKTOP.md).
+Windows stops the immediate child on timeout. Unix hosts terminate the
+invocation's process group.
 
 ## Set up the standalone server
 
@@ -21,7 +24,7 @@ directory containing `agent/dictionary.json`.
 
 ### Linux source builds and workflows
 
-From the [source release](https://github.com/taserob/sweat-lang/releases/tag/v1.0.0),
+From the [source release](https://github.com/taserob/sweat-lang/releases/tag/v1.1.0),
 run `make sweat-mcp` and use this configuration from the repository root.
 To build the optional companions, use `make spack` on Linux and
 `make smotion` on x86-64 Linux.
@@ -75,10 +78,10 @@ the diagnostics and resolve any errors before building.
 
 ## Verify several targets in one call
 
-On Linux, call `sweat_verify` with a file or package inside the project
+Call `sweat_verify` with a file or package inside the project
 root. Omit `targets` to build for both Linux architectures and WebAssembly,
 starting with the host architecture. To select specific targets, supply
-between one and eight distinct [target names](#project-workflows-on-linux).
+between one and eight distinct [target names](#project-workflows).
 
 ```json
 {
@@ -101,9 +104,8 @@ lists produce a tool error. Use `sweat_build` to retain an artifact.
 ## Tool reference
 
 Use MCP `tools/list` for the full input schemas. The
-[manifest](../../docs/agent/mcp.json) lists Linux operations in `tools`,
-macOS and Windows operations in
-`desktop_tools`, built-in queries in `compiler_tools` and the four resource
+[manifest](../../docs/agent/mcp.json) lists standalone operations in `tools`,
+built-in queries in `compiler_tools` and the four resource
 URIs in `resources`.
 
 ### Language and SDK discovery on every host
@@ -117,9 +119,9 @@ URIs in `resources`.
 | `sweat_explain` | Look up a diagnostic `code`, or use `list` for the index. |
 | `sweat_recipe` | Request a runnable example by `name`, or use `list`. |
 | `sweat_tools` | Search the SDK command catalog with `query` and filter with `available_only`. |
-| `sweat_tool_help` | Get a command summary by `name`. Linux returns live usage for most commands. |
+| `sweat_tool_help` | Get a command summary by `name`. The server returns live usage for most commands. |
 
-### Project workflows on Linux
+### Project workflows
 
 Supply `path` for a file or package unless indicated. When supported,
 `features` is a comma-separated string and `no_default_features` is a boolean.
@@ -154,11 +156,11 @@ When cross-compiling, pass a canonical `target` to `sweat_build`.
 | `ios-arm64`, `ios-simulator-arm64` | Set `emit_obj:true` for an object to link with the Apple SDK. |
 | `uefi-x64`, `wasm32` | Use the target's entry point and runtime requirements. |
 
-### Code inspection on Linux
+### Code inspection
 
 | Tool | Use |
 |---|---|
-| `sweat_inspect` | Read module, type, symbol and effect metadata. |
+| `sweat_inspect` | Read modules, types, symbols, effects and concrete struct layouts with byte offsets, sizes, alignment and padding. |
 | `sweat_outline` | List declarations in a file or package. |
 | `sweat_hash` | Compute SHA-512 hashes, optionally for one `symbol`. |
 | `sweat_effect_set` | Find effects of a function named by `symbol`. |
@@ -170,7 +172,7 @@ When cross-compiling, pass a canonical `target` to `sweat_build`.
 | `sweat_asm` | Read disassembly, optionally for a `symbol`. |
 | `sweat_bloat` | Analyze binary size, optionally grouped with `by_module`. |
 
-### OCI images and motion on Linux
+### OCI images and motion
 
 Use `path` for input and `output` for a new destination. Check for
 [spack](../../apps/spack/README.md) or [smotion](../../apps/smotion/README.md)
@@ -209,4 +211,35 @@ This server provides `sweat/diagnostics`, `sweat/outline`, `sweat/hash`,
 `sweat/effect_set`, `sweat/failure_points`, `sweat/callers`, `sweat/callees`,
 `sweat/impls`, `sweat/inspect` and `sweat/format`. Use the standalone
 server for dictionary resources and SDK discovery, plus build workflows
-on Linux.
+on all SDK hosts.
+
+## Source navigation and guarded changes
+
+Set `SWEAT_MCP_READ_ONLY=1` before starting the server for an inspection
+session. Discovery and dispatch share a reduced catalog. The server omits
+write, build and execution workflows, including `sweat_edit`, and disables
+incremental check writes. This mode still allows rename previews. It does
+not constrain compiler reads to the write root.
+
+| Tool | Input and result |
+|---|---|
+| `sweat_symbol_at` | Supply `path`, `line` and `character` to retrieve a definition and hover information. |
+| `sweat_references` | Use the same position to find occurrences including the declaration. |
+| `sweat_rename` | Add `new_name` to preview a project-wide LSP WorkspaceEdit. No files are changed. |
+| `sweat_ast` | Supply a file or package path for flat syntax nodes, names and byte ranges. Node slots correspond to [the compiler AST](../../compiler/src/ast.swt). |
+| `sweat_impact` | Supply `path` and a function `symbol` to list matching functions, transitive callers and tests with their package and module. |
+| `sweat_edit` | Supply a `.swt` path, the entire `expected` source and the entire `replacement` source. The default is a preview. Set `apply` to true for an atomic file replacement under `SWEAT_MCP_ROOT`. |
+| `sweat_skills` | List the bundled names and version or pass `name` to read a [skill](../../docs/DEVELOPMENT_WORKFLOWS.md#install-agent-skills). |
+
+Positions use zero-based lines and UTF-16 columns. Impact analysis follows
+the static call graph and includes all functions matching the name.
+For example, in a module named `demo` the request below returns references
+for the symbol at the indicated position.
+
+```json
+{"name":"sweat_references","arguments":{"path":"src/main.swt","line":4,"character":12}}
+```
+
+The edit operation checks the source immediately before writing. An exact
+match is required, including line endings. On mismatch, reread the file and
+review the new diff. This check does not lock out competing writers.

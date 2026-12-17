@@ -1,11 +1,11 @@
-# Sweat Alpha 1.0 (1.0.0)
+# Sweat Alpha 1.1 (1.1.0)
 
 [Download and verify the signed archives](https://sweat.sh/downloads/).
-The [release source](https://github.com/taserob/sweat-lang/releases/tag/v1.0.0)
+The [release source](https://github.com/taserob/sweat-lang/releases/tag/v1.1.0)
 includes the compiler, developer tools, examples and test harnesses.
 
 For macOS ARM64 and Windows x64 use the
-[desktop guide](https://github.com/taserob/sweat-lang/blob/v1.0.0/docs/DESKTOP.md).
+[desktop guide](https://github.com/taserob/sweat-lang/blob/v1.1.0/docs/DESKTOP.md).
 
 ## Linux
 
@@ -92,7 +92,7 @@ Use small, repeatable inputs. The tools can miss errors in other executions.
 |---|---|
 | Linux x86-64 | Primary compiler host. Native tests and offline bootstrap. |
 | Linux ARM64 | Experimental compiler host. Rebuild and installer tested under QEMU. |
-| iOS 15+ on ARM64 | Device and Apple silicon simulator objects via `--emit-obj`. Use Xcode to link and sign. See the [iOS guide](https://github.com/taserob/sweat-lang/blob/v1.0.0/docs/IOS.md). |
+| iOS 15+ on ARM64 | Device and Apple silicon simulator objects via `--emit-obj`. Use Xcode to link and sign. See the [iOS guide](https://github.com/taserob/sweat-lang/blob/v1.1.0/docs/IOS.md). |
 | macOS ARM64 and Windows x64 | Experimental native compiler hosts. Use the full SDK for your platform. |
 | UEFI x64 and WebAssembly | Cross-compilation targets with platform-specific runtime limits. Check each library and system call on the intended target. |
 

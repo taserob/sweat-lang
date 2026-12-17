@@ -768,7 +768,7 @@ def check_instruction_encodings(compiler, td):
             "module sweatc.main", "use std.rt (buf_alloc, buf_free)", "use sweatc.mem (Arena)",
             "use sweatc.sys (write_all)", f"use sweatc.{backend} ({', '.join(sorted(imports))})",
             "fn main() io {", "  unsafe {", "    let buf = buf_alloc(8388608usize)",
-            "    var arena = Arena(base: buf.ptr, pos: 0usize, cap: buf.cap)",
+            "    var arena = Arena(base: buf.ptr, pos: 0usize, cap: buf.cap, committed: buf.cap)",
             f"    var code = {backend}_new(inout arena)", *calls,
             "    assert write_all(1, code.code.ptr, code.code.len)", "    buf_free(buf)", "  }", "}",
         ]) + "\n")

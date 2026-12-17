@@ -36,7 +36,13 @@ def verify_release_fixture(workflow, repo_root, scratch):
     assets = workflow["env"]["RELEASE_ASSETS"].split()
     jobs = workflow["jobs"]
     attestation = jobs["attest-release"]
-    assert set(attestation["needs"]) == {"smoke-macos-arm64", "smoke-windows-x64"}
+    assert set(attestation["needs"]) == {"smoke-linux", "smoke-macos-arm64", "smoke-windows-x64"}
+    linux = jobs["smoke-linux"]
+    assert linux["needs"] == "bootstrap-test-release"
+    assert {entry["host"]: entry["runner"] for entry in linux["strategy"]["matrix"]["include"]} == {
+        "linux-x86_64": "ubuntu-24.04",
+        "linux-aarch64": "ubuntu-24.04-arm",
+    }
     assert "refs/tags/v" in attestation["if"] and "'push'" in attestation["if"]
     steps = {step["name"]: step for step in attestation["steps"]}
     verify = steps["Verify release checksums"]

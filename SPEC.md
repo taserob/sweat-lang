@@ -1,6 +1,6 @@
 # Sweat language specification
 
-Alpha 1.0 (1.0.0). The self-hosted compiler lives in [compiler/](compiler/). Language and library compatibility may change during the preview.
+Alpha 1.1 (1.1.0). The self-hosted compiler lives in [compiler/](compiler/). Language and library compatibility may change during the preview.
 
 The language name is Sweat. Source files use `.swt`. The command is `sweat`, the cache directory is `.sweat/`, the manifest is `sweat.json`, and the lockfile is `sweat.lock`. Symbols use the prefix `_SW`.
 
@@ -549,7 +549,7 @@ import_spec: path AS IDENT
            | STRING AS IDENT
 import_name: path_seg (AS IDENT)?
 
-attr: AT path_seg LPAR (path_seg (COMMA path_seg)* COMMA?)? RPAR SEMI?
+attr: AT path_seg LPAR (STRING | path_seg (COMMA path_seg)* COMMA?)? RPAR SEMI?
 item: DOC* attr* (test_item | export_item | extern_item | vis? item_body)
 item_body: fn_item
          | struct_item
@@ -558,6 +558,7 @@ item_body: fn_item
          | trait_item
          | impl_item
          | type_item
+         | type_function
          | const_item
 
 vis: PUB (LPAR PKG RPAR)?
@@ -571,7 +572,7 @@ export_item: EXPORT STRING? fn_sig fn_body
 
 struct_item: RESOURCE? STRUCT IDENT type_params? where_clause? LBRACE struct_member* RBRACE
 error_item: IDENT IDENT type_params? where_clause? (LBRACE struct_member* RBRACE | SEMI)
-struct_member: DOC* vis? fn_item
+struct_member: DOC* attr* vis? fn_item
              | field
 field: DOC* vis? IDENT COLON type SEMI
 
@@ -592,7 +593,12 @@ impl_member: DOC* vis? assoc_type
            | DOC* vis? fn_sig fn_body
 
 type_item: TYPE IDENT type_params? EQ type SEMI
+type_function: COMPTIME FN IDENT LPAR type_input (COMMA type_input)* COMMA? RPAR ARROW TYPE type_block
+type_input: IDENT COLON TYPE
+type_block: LBRACE (type | type_if) SEMI? RBRACE
+type_if: IF line_expr type_block ELSE (type_block | type_if)
 const_item: CONST IDENT COLON type EQ line_expr SEMI
+          | CONST IDENT COLON type EQ COMPTIME (block | if_expr)
 
 extern_item: EXTERN STRING LBRACE extern_member* RBRACE
 extern_member: DOC* vis? FN IDENT LPAR eparams? RPAR ARROW type SEMI
@@ -615,6 +621,12 @@ effects: effect+
 effect: UNSAFE | ASYNC | FAILS type | path_seg
 
 type: fn_type | atom_type
+    | AT TYPE_OF LPAR line_expr RPAR
+    | AT FIELD_TYPE LPAR type COMMA field_key RPAR
+field_key: STRING | IDENT
+name_query: (FIELD_NAMES | REFL_VARIANTS | REFL_METHODS) LPAR type RPAR
+          | REFL_PARAMS LPAR type COMMA field_key RPAR
+          | REFL_ATTRIBUTES LPAR type (COMMA field_key)? RPAR
 fn_type: FN LPAR type_list? RPAR cleanup_effect? effects? ARROW type
 cleanup_effect: DROPS LPAR IO RPAR
 atom_type: path (LSQB generic_args RSQB)?
@@ -669,6 +681,9 @@ var_compound: VAR IDENT type_ann? EQ compound
 type_ann: COLON type
 
 compound: if_expr
+        | COMPTIME if_expr
+        | COMPTIME FOR IDENT IN AT name_query block
+        | COMPTIME block
         | match_expr
         | while_expr
         | for_expr
@@ -737,6 +752,14 @@ post_op: LPAR args? RPAR
        | QMARK
 
 atom: path_seg
+    | AT REFLECT LPAR type RPAR
+    | AT name_query
+    | AT REFL_DUMP LPAR line_expr RPAR
+    | AT EMBED_STR LPAR STRING RPAR
+    | AT EMBED_BYTES LPAR STRING (COMMA STRING)? RPAR
+    | AT FIELD_OFFSET LPAR type COMMA field_key RPAR
+    | AT FIELD_READ LPAR line_expr COMMA field_key RPAR
+    | AT COMPILE_ERROR LPAR STRING RPAR
     | SELF
     | literal
     | LPAR RPAR
@@ -753,6 +776,7 @@ place: place_atom (LSQB line_expr RSQB | DOT path_seg)*
 place_atom: path_seg | SELF | LPAR place RPAR
 
 args: arg (COMMA arg)* COMMA?
+    | DOTDOT arg_expr (COMMA named_arg)+ COMMA?
 arg: named_arg | positional_arg
 named_arg: IDENT COLON arg_expr
 positional_arg: INOUT? arg_expr
@@ -876,6 +900,22 @@ RBRACE: "}"
 LSQB: "["
 RSQB: "]"
 AT: "@"
+// Contextual tokens after @, or before a compile-time block or branch.
+COMPTIME: "comptime"
+TYPE_OF: "type_of"
+FIELD_TYPE: "field_type"
+FIELD_OFFSET: "field_offset"
+FIELD_NAMES: "field_names"
+REFL_VARIANTS: "variants"
+REFL_METHODS: "methods"
+REFL_PARAMS: "params"
+REFL_ATTRIBUTES: "attributes"
+REFL_DUMP: "dump"
+EMBED_STR: "embed_str"
+EMBED_BYTES: "embed_bytes"
+FIELD_READ: "field"
+COMPILE_ERROR: "compile_error"
+REFLECT: "size_of" | "align_of" | "field_count" | "type_name" | "layout_hash"
 ```
 
 Two notes on reading the grammar:
@@ -2020,7 +2060,15 @@ fn main() async io {
 - **Wasm32 continuations.** A non-tail or repeated `resume` can cross a statically resolved, acyclic call chain. A Boolean `if` with single-expression arms can suspend in its guard or in its arms. One frame along the call chain may select among mutually exclusive suspension sites. The selected arms can perform different operations or call different functions, including paths with different depths and live values. A straight-line function can suspend in successive statements. Its direct callers may have work before and after their waiting call. The call chain may carry owned parameters and locals through those suspensions, including across different result types. Along a path with successive suspension sites, parameters must be owned and arguments to waiting calls must be named values or literals. Each resume restores the values live at that site and reinstalls the handler for later operations. Effects before the site run once per entry into that part of the computation. Resuming inside an arm preserves the original branch choice without evaluating the guard again. Each resume continues from the suspended operation, preserves owned locals and arguments, and runs the remaining statements once. On a path with one suspension per frame, a `ref` or `inout` parameter may borrow a named place or an inline field. A borrow into a suspended caller points into that resume’s frame. A borrow from outside the handler retains its original address. The operation and handler may return different types. A second one-shot resume traps. Multishot capture traps before entering the clause if a live affine resource spans the suspension. A resource moved before suspension permits capture.
 - Wasm32 reports `E1401` before emitting a module when a non-tail or multishot continuation requires recursion, indirect calls, several potentially suspending calls within one caller, alternative suspension sites in several frames on the same path, unsupported control flow such as loops or pattern matching, or borrowed temporaries and other intermediate values the backend cannot preserve. A one-shot tail resume uses the existing Wasm call stack. An abortive clause unwinds suspended calls and runs their cleanup.
 - **Compile-time evaluation (`comptime`):** `comptime fn`, `comptime { ... }`, and `comptime <expr>` evaluate pure Sweat code (checked integer arithmetic across all widths, control flow, recursion, strings, arrays, lists, structs, tuples, enums) at compile time and fold results into zero-overhead constants (`E1302` on runtime values, `io`/`unsafe`/effects, overflow, or depth/step limits).
-- **Compile-time type reflection:** `@type_name(T) -> String`, `@size_of(T) -> Int`, `@align_of(T) -> Int`, `@field_count(T) -> Int`, and `@field_names(T) -> List[String]` resolve at compile time (including inside generic functions and `comptime` blocks).
+- **Compile-time reflection** includes `@type_name(T)`, `@size_of(T)`, `@align_of(T)`, `@field_count(T)`, `@field_names(T)` and `@layout_hash(T)`. For a visible struct field, `@field_offset(T, "name")` yields the target byte offset including padding, `@field_type(T, "name")` denotes its declared type and `@field(value, "name")` reads it under ordinary field-access rules. A quoted selector can be replaced by a comptime field binding.
+- **Type functions** declare one to four compile-time type arguments with `comptime fn Larger(A: type, B: type) -> type { if @size_of(A) >= @size_of(B) { A } else { B } }`. Apply them as `Larger[U16, U64]` in type positions. Each result is a type or a conditional with a constant Bool and an explicit else branch. Type equality uses resolved type identity, including transparent aliases. Only the selected result is instantiated. No type value is stored at runtime.
+- **Unevaluated types** use `@type_of(expr)` in local annotations and reflection operands. The expression is checked without running it or consuming a value. In a function signature the operand must name a preceding parameter.
+- **Static branches** use `comptime if` with a constant Bool. Each specialization parses all branches and checks only the selected block. The selected block may use runtime values. Ordinary `if` continues to check both arms. An active `@compile_error("message")` reports E1302.
+- **Declaration lists** return lists of strings. `@variants(E)` enumerates enum variants. `@methods(T)` lists visible inherent methods. `@params(T, "method")` lists parameters excluding the receiver. `@attributes(T)` and `@attributes(T, "method")` list attribute names and user labels declared with `@attr("label")`. All support compile-time iteration. A bound method name may replace a quoted selector.
+- **Struct updates** use `Point(..base, x: value)` for copyable structs. The base is evaluated once, then named fields are assigned on a copy in source order with the usual access and type checks. Duplicate overrides are errors.
+- **Embedded assets** use `@embed_str("path")` for UTF-8 text or `@embed_bytes("path")` for bytes. A second literal `"gzip"` on the byte form yields a compressed gzip stream. The path is relative to the source directory. Parent traversal and symbolic links are forbidden. Each input is limited to 16 MiB. Both forms can initialize constants. Byte values have the same copy semantics as byte literals.
+- **Expression debugging** uses `@dump(expr)` in an `io` context. It evaluates the expression once, prints the source position, expression and formatted value to standard error, and returns the value.
+- **Field iteration** expands `comptime for key in @field_names(T) { ... }` in functions into separately scoped blocks in declaration order. The binding becomes a constant string or a field selector. All fields must be visible. Rebinding the key is an error. Expansion is limited to 100,000 cloned nodes per program. See [compile-time programming](docs/METAPROGRAMMING.md).
 - **Hygienic compile-time `macro` definitions:** `macro name(a, b) { ... }` expands at parse time with `$param` substitution, expression/statement/item forms (`m(...)` and `m!(...)`), nested expansion, arity checking (`E0605`), and automatic `__m<id>` gensym hygiene for macro-local bindings.
 
 ```sweat2

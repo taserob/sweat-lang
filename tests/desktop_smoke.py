@@ -1,5 +1,10 @@
-"""Check an extracted desktop SDK on a native macOS or Windows host."""
+"""Exercise the same SDK workloads on each native Linux, macOS and Windows host."""
 import hashlib
+import zlib
+import platform
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 import json
 from contextlib import chdir
 import shutil
@@ -8,32 +13,67 @@ import subprocess
 import sys
 import tempfile
 
+from test_static_reflection import PROGRAM as REFLECTION
+from test_generated_inputs import ASSET, CARD, DDL, QUERY, MAIN
+from test_agent_workflows import SOURCE as QUERY_SOURCE
 from test_dot_f32 import SOURCE as DOT_SOURCE, expected_lines
+from test_operator_chains import sum_program
 
 
-def run(*argv, stdin=b"", status=0):
+PDF = """module pdf_sample
+use std.pdf (PdfWriter, PdfPage)
+use std.fs (write_string)
+fn main() io fails String {
+  var p = PdfPage.letter()
+  var points: List[(F64, F64)] = List.empty()
+  points.push((10.0, 10.0))
+  points.push((40.0, 20.0))
+  p.set_stroke_alpha(0.5)?
+  p.draw_polyline(points)?
+  p.link(10.0, 10.0, 30.0, 10.0, "https://sweat.sh/a(b)")?
+  var w = PdfWriter.new()
+  w.add_page(p)
+  let data = w.finish()?
+  write_string("sample.pdf", data.as_string()) else { fail "write failed" }
+}
+"""
+
+
+def invoke(*argv, stdin=b"", status=0, binary=False):
     result = subprocess.run(argv, input=stdin, capture_output=True, timeout=75)
     out = result.stdout.decode("utf-8", "replace").strip()
     err = result.stderr.decode("utf-8", "replace").strip()
-    print(Path(argv[0]).name, *argv[1:], result.returncode, out[:95], err[:140])
+    print(Path(argv[0]).name, *argv[1:], result.returncode, "" if binary else out[:95], err[:140])
     if result.returncode != status:
         raise RuntimeError((argv, result.returncode, out[:500], err[:500]))
-    return out
+    return result.stdout if binary else out
 
 
 def check(root):
     windows = sys.platform == "win32"
+    linux = sys.platform == "linux"
     ext = ".exe" if windows else ""
     tools = root / "bin"
+    exercised = set()
+
+    def run(executable, *args, **kwargs):
+        path = Path(executable)
+        if path.parent == tools and args not in (("--version",), ("--help",)):
+            exercised.add(path.stem)
+        return invoke(executable, *args, **kwargs)
+
     compiler = tools / ("sweat" + ext)
     version = json.loads((root / "compiler/sweat.json").read_text())["version"]
     assert run(compiler, "--version").split()[1] == version
+    manifest = json.loads((root / "docs/agent/mcp.json").read_text())
     for binary in sorted(tools.iterdir()):
-        if not windows:
+        if sys.platform == "darwin":
             run("codesign", "--verify", binary)
-        if binary.stem.startswith("s") and not binary.stem.startswith(("sweat", "swt_")):
+        if binary.stem.startswith("s") and not binary.stem.startswith(("sweat", "swt_", "spirv-")):
             assert binary.stem in run(binary, "--version")
     host = "windows-x64" if windows else "macos-aarch64"
+    if linux:
+        host = platform.machine() + "-linux"
     assert json.loads(run(compiler, "doctor", "--json"))["host"] == host
     for tool in ("gen-agent-dict", "gen-unicode", "gen-tables", "swt_to_stdlib"):
         run(tools / (tool + ext), "--help")
@@ -49,18 +89,244 @@ def check(root):
             for i, (method, params) in enumerate(requests, 1)
         ).encode()
         init, tools_list, reply = [json.loads(line)["result"] for line in run(*cmd, stdin=stdin).splitlines()]
-        assert init["serverInfo"]["version"]
+        assert init["serverInfo"]["version"] == version
         names = {entry["name"] for entry in tools_list["tools"]}
-        assert len(names) == (10 if len(cmd) == 2 else 8)
+        assert len(names) == len(tools_list["tools"])
+        assert names == set(manifest["compiler_tools" if len(cmd) == 2 else "tools"])
         assert name in names and not reply.get("isError"), reply
         return reply["content"][0]["text"]
+
+    server = tools / ("sweat-mcp" + ext)
+    Path(".sweat-version").write_text(version + "\n")
+    assert run(compiler, "--version").split()[1] == version
+    Path(".sweat-version").unlink()
+    assert len(json.loads(run(compiler, "skills", "list", "--json"))["skills"]) == 4
+    run(compiler, "skills", "add", "sweat")
+    run(compiler, "skills", "update")
+    assert Path(".agents/skills/sweat/SKILL.md").is_file()
+    run(compiler, "skills", "remove", "sweat")
+    Path("probe.swt").write_bytes(QUERY_SOURCE.encode())
+    position = dict(path="probe.swt", line=2, character=23)
+    for tool in ("sweat_symbol_at", "sweat_references", "sweat_rename"):
+        options = dict(position, new_name="doubled") if tool == "sweat_rename" else position
+        assert json.loads(mcp(server, name=tool, arguments=options))
+    assert json.loads(mcp(server, name="sweat_ast", arguments={"path": "probe.swt"}))["nodes"]
+    affected = mcp(server, name="sweat_impact", arguments=dict(path="probe.swt", symbol="twice"))
+    assert "calculation" in affected
+    assert "sweat-motion" in mcp(server, name="sweat_skills", arguments={})
+    edited = dict(path="probe.swt", expected=QUERY_SOURCE, replacement=REFLECTION, apply=True)
+    assert json.loads(mcp(server, name="sweat_edit", arguments=edited))["applied"]
+    run(compiler, "run", "probe.swt", "--human")
+    Path("chains.swt").write_text(sum_program(128))
+    run(compiler, "run", "chains.swt", "--human")
+    Path("pdf_sample.swt").write_bytes(PDF.encode())
+    run(compiler, "run", "pdf_sample.swt", "--human")
+    pdf = Path("sample.pdf").read_bytes()
+    assert b"/Subtype /Link" in pdf and b"https://sweat.sh/a(b)".hex().upper().encode() in pdf
+    ops = zlib.decompress(pdf.split(b"\nstream\n", 1)[1])
+    assert b"/SA50 gs" in ops and b"10 10 m 40 20 l S Q" in ops
+    Path("embed.swt").write_bytes(ASSET.encode())
+    Path("words").write_bytes(b"embedded")
+    Path("asset.bin").write_bytes(b"\xff\0embedded_payload!" * 128)
+    Path("unused").write_bytes(b"unused_asset_sentinel")
+    assert run(compiler, "run", "embed.swt", "--human").splitlines() == ["embedded"] * 2
+    generated = Path("generated")
+    generated.mkdir()
+    (generated / "sweat.json").write_text('{"name":"demo","src":"src","version":"0.0.0"}')
+    (generated / "src").mkdir()
+    (generated / "src/schema.sql").write_text(DDL)
+    (generated / "src/main.swt").write_bytes(MAIN.encode())
+    Path("card.html").write_text(CARD)
+    Path("find.sql").write_text(QUERY)
+    run(compiler, "generate", "html", "card.html", "--module", "demo.card", "-o", "generated/src/card.swt")
+    run(compiler, "generate", "sql", "find.sql", "--schema", "generated/src/schema.sql",
+        "--module", "demo.user", "-o", "generated/src/user.swt")
+    assert run(compiler, "run", generated, "--human") == "<h1>&lt;&amp;&gt;</h1> 1"
 
     guide = mcp(tools / ("sweat-mcp" + ext), name="sweat_guide", arguments={})
     assert "Sweat" in guide
     outline = mcp(compiler, "mcp", name="sweat/outline", arguments={"path": "examples/hello"})
     assert any(mod["module"] == "hello.main" for mod in json.loads(outline)["modules"])
     sdk = mcp(tools / ("sweat-mcp" + ext), name="sweat_tools", arguments={"available_only": True})
-    assert {item["name"] for item in json.loads(sdk)["tools"]} == {item.stem for item in tools.iterdir()}
+    catalog = mcp(tools / ("sweat-mcp" + ext), name="sweat_tools", arguments={})
+    for listing in (catalog, sdk):
+        assert sorted(item["name"] for item in json.loads(listing)["tools"]) == sorted(item.stem for item in tools.iterdir())
+    if windows:
+        run(compiler, "build", "examples/hello", "--link-c", "--no-cache", "-o", "linked.exe")
+        assert run(Path("linked.exe").resolve()) == "Hello, world!"
+        run(compiler, "build", "examples/hello", "-lfoo", status=2)
+
+    for name in ("sweat_check", "sweat_build"):
+        reply = mcp(tools / ("sweat-mcp" + ext), name=name, arguments={"path": "examples/hello"})
+        assert json.loads(reply)["ok"], reply
+
+    targets = ["x86_64-linux", "aarch64-linux", "macos-aarch64", "windows-x64", "wasm32"]
+    verified = json.loads(mcp(tools / ("sweat-mcp" + ext), name="sweat_verify",
+                              arguments={"path": "examples/hello", "targets": targets}))
+    assert verified["ok"] and verified["passed"] == len(targets), verified
+    assert [item["target"] for item in verified["results"]] == targets
+
+    saved = Path("saved build" + ext)
+    reply = mcp(tools / ("sweat-mcp" + ext), name="sweat_build",
+                arguments={"path": "examples/hello", "output": str(saved)})
+    assert json.loads(reply)["ok"] and run(saved.resolve()) == "Hello, world!"
+
+    def command(name, *args, **kwargs):
+        return run(tools / (name + ext), *args, **kwargs)
+
+    # Exercise separate writable globals and the software CRC table.
+    Path("globals.swt").write_text("""module globals
+use std.io (println)
+use std.compress (crc32)
+var first: [U32; 4096]
+var value: U32 = 42u32
+var second: [U32; 4096]
+var other: U32 = 7u32
+fn main() io {
+  assert first[0usize] == 0u32
+  assert value == 42u32
+  first[0usize] = 12u32
+  first[4095usize] = 5u32
+  second[0usize] = 99u32
+  value += 1u32
+  assert first[0usize] == 12u32 && second[0usize] == 99u32
+  assert first[4095usize] == 5u32 && value == 43u32 && other == 7u32
+  let data = "123456789123456789123456789123456789123456789123456789123456789123456789123456789123456789123456789123456789".as_bytes()
+  println("{crc32(data)}")
+}
+""")
+    globals_exe = Path("globals" + ext)
+    run(compiler, "build", "globals.swt", "--release", "--no-cache", "-o", globals_exe)
+    assert run(globals_exe.resolve()) == "501066584"
+
+    fixture = Path("sample data")
+    fixture.mkdir()
+    sample = fixture / "hello.txt"
+    sample.write_bytes(b"one\ntwo\n")
+    # A missing UCD must fail before either generator writes partial tables.
+    command("gen-tables", "--ucd", fixture, "--check", status=1)
+    command("gen-unicode", "--ucd", fixture, "--out", "partial.swt", status=1)
+    assert not Path("partial.swt").exists()
+    assert command("gen-agent-dict", "--source", "std.io").startswith("module std.io")
+    command("swt_to_stdlib", "examples/hello/src/main.swt", "hello", "--out", "embedded.swt")
+    assert "sweatc.stdlib_hello" in Path("embedded.swt").read_text()
+    assert command("sawk", "{print $2}", stdin=b"one two\n") == "two"
+    assert command("scut", "-f", "2", stdin=b"one\ttwo\n") == "two"
+    assert command("spaste", "-s", "-d,", sample) == "one,two"
+    assert command("suniq", stdin=b"a\na\nb\n") == "a\nb"
+    assert command("shead", "-n", "1", sample) == "one"
+    assert command("ssed", "s/one/three/", sample) == "three\ntwo"
+    assert command("stranslate", "a-z", "A-Z", stdin=b"abc") == "ABC"
+    assert command("syq", ".answer", stdin=b"answer: 42\n") == "42"
+    assert command("scsv", "-c", "value", stdin=b"name,value\na,42\n").splitlines() == ["value", "42"]
+    assert command("sb3sum", stdin=b"abc").split()[0] == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    assert command("spv", "-q", sample, binary=True) == sample.read_bytes()
+    assert command("stee", "copy.txt", stdin=sample.read_bytes(), binary=True) == sample.read_bytes()
+    command("scmp", sample, "copy.txt")
+    command("sdiff", sample, "copy.txt")
+    assert command("scomm", "-12", sample, "copy.txt") == "one\ntwo"
+    for codec in ("sgzip", "szstd"):
+        data = bytes(range(256)) * 8
+        compressed = command(codec, "-c", stdin=data, binary=True)
+        assert command(codec, "-dc", stdin=compressed, binary=True) == data
+    assert command("scat", sample) == "one\ntwo"
+    assert command("stail", "-n", "1", sample) == "two"
+    assert command("sstat", "-c", "%s", sample) == "8"
+    for name in ("sls", "stree"):
+        assert "hello.txt" in command(name, fixture)
+    assert "hello.txt" in command("sfd", "hello", fixture)
+    assert command("sdu", "-sb", sample).split()[0] == "8"
+    assert json.loads(command("sapi", "snapshot", "examples/hello", "--compiler", compiler))["kind"] == "package"
+    command("smotion", "generate", "--title", "SDK", "--out", "motion.json")
+    scene = json.loads(Path("motion.json").read_text())
+    assert scene["scene"] == "canvas" and "SDK" in json.dumps(scene)
+    media = shutil.which("ffmpeg") and shutil.which("ffprobe")
+    if os.environ.get("GITHUB_ACTIONS"):
+        assert media, "FFmpeg and ffprobe required for CI"
+    if media:
+        command("smotion", "render", "--backend", "cpu", "--scene", "tase", "--width", "160",
+                "--height", "96", "--fps", "10", "--duration", "0.2", "--no-audio", "--out", "clip.mp4")
+        video = json.loads(command("smotion", "probe", "clip.mp4"))
+        assert (video["width"], video["height"], video["fps"]) == (160, 96, 10)
+    context = Path("image")
+    context.mkdir()
+    (context / "Dockerfile").write_text("FROM scratch\nCOPY hello.txt /hello.txt\nCMD [\"/hello.txt\"]\n")
+    (context / "hello.txt").write_bytes(sample.read_bytes())
+    command("spack", "build", "image", "-o", "layout")
+    config = json.loads(command("spack", "inspect", "layout"))
+    assert config["Cmd"] == ["/hello.txt"], config
+    if not linux:
+        command("spack", "build", "image", "--runner", "bwrap", "-o", "denied", status=2)
+        assert not Path("denied").exists()
+    command("spack", "pack", "--copy", "image/hello.txt:/data", "-o", "oci.tar")
+    assert Path("oci.tar").stat().st_size > 1024
+    report = json.loads(command("sweat-audit", "examples/hello", "--json"))
+    assert report["schema"] == "sweat-audit-v1" and report["packages"]
+    restored = Path("restored")
+    restored.mkdir()
+    command("star", "-cf", "example.tar", fixture)
+    assert "hello.txt" in command("star", "-tf", "example.tar")
+    command("star", "-xf", "example.tar", "-C", restored)
+    assert (restored / sample).read_bytes() == sample.read_bytes()
+    command("star", "-xf", "example.tar", "-C", restored, status=2)
+    Path("linked").symlink_to(fixture, target_is_directory=True)
+    command("star", "-cf", "refused.tar", "linked/hello.txt", status=2)
+    Path("redirect.swt").symlink_to("examples/hello/src/main.swt")
+    command("sweat-audit", "redirect.swt", status=2)
+    prefix = Path("local install").resolve()
+    installed = prefix / "bin" / compiler.name
+    command("sweat-install", "install", "--prefix", prefix, "--version", "dev")
+    assert installed.samefile(compiler)
+    assert "dev" in command("sweat-install", "list", "--prefix", prefix)
+    command("sweat-install", "use", "dev", "--prefix", prefix)
+    for action in ("update", "status", "remove"):
+        command("sweat-install", action, "--prefix", prefix)
+    assert not installed.exists() and not installed.is_symlink()
+    installed.write_text("unrelated")
+    command("sweat-install", "install", "--prefix", prefix, status=1)
+    assert installed.read_text() == "unrelated"
+    assert version in command("stime", compiler, "--version")
+    words = ["", "space end\\", 'a\\"b', "two words"]
+    assert json.loads(command("stime", sys.executable, "-c",
+                              "import json,sys; print(json.dumps(sys.argv[1:]))", *words)) == words
+    assert version in command("stimeout", "5", compiler, "--version")
+    command("stimeout", "0.1", sys.executable, "-c", "import time; time.sleep(5)", status=124)
+    assert command("swatch", "-n", "0.01", "-c", "2", compiler, "--version").count(version) == 2
+    assert version in command("sxargs", compiler, stdin=b"--version\n")
+    assert version in command("sprof", "--", compiler, "--version")
+    memory = command("sfree", "-k").splitlines()[1].split()
+    total, used, available = map(int, [memory[1], memory[2], memory[-1]])
+    assert total > 0 and 0 <= used <= total and 0 <= available <= total
+    if not linux:
+        assert used + available == total
+    pid = str(os.getpid())
+    for name, extra in (("sps", []), ("stopmon", ["--interval-ms", "10", "-n", "2"])):
+        rows = command(name, "-p", pid, *extra).splitlines()
+        hits = [line.split() for line in rows if line.startswith(pid + "\t")]
+        assert len(hits) == (1 if name == "sps" else 2), rows
+        assert int(hits[0][4]) > 0 and "python" in hits[0][5].lower(), hits
+    shader = root / "tests/fixtures/shaders/sweat-ui/quad.spv"
+    command("spirv-to-sweat", "fixture", "generated.swt", "quad=" + shader.as_posix())
+    assert "quad" in Path("generated.swt").read_text()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "5")
+            self.end_headers()
+            self.wfile.write(b"hello")
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/message"
+            assert command("scurl", url) == "hello"
+            command("sget", url)
+            assert Path("message").read_bytes() == b"hello"
+        finally:
+            server.shutdown()
+            thread.join()
 
     digest = run(tools / ("ssha256sum" + ext), stdin=b"abc").split()[0]
     assert digest == hashlib.sha256(b"abc").hexdigest()
@@ -72,10 +338,23 @@ def check(root):
     run(compiler, "check", "compiler", "--human")
     executable = Path("hello" + ext)
     run(compiler, "build", "examples/hello", "--release", "--strip", "--human", "-o", executable)
-    if not windows:
+    if sys.platform == "darwin":
         run("codesign", "--verify", executable)
     assert run(executable.resolve()) == "Hello, world!"
     assert run(compiler, "run", "examples/hello", "--human").endswith("Hello, world!")
+    Path("docs.swt").write_text("""module docs
+/// ```sweat
+/// assert 2 + 3 == 5
+/// ```
+pub fn add(a: Int, b: Int) -> Int { a + b }
+fn bench_sum() -> Int { 7 }
+""")
+    doc = json.loads(run(compiler, "test", "docs.swt", "--doc", "--json"))
+    assert doc["passed"] == 1 and doc["failed"] == 0
+    for flags in ((), ("--save-baseline", "timing.json")):
+        timing = json.loads(run(compiler, "bench", "docs.swt", "--json", "--samples", "3", *flags))
+        assert timing["name"] == "bench_sum" and timing["iters"] > 0 and timing["elapsed_ns"] > 0
+    assert Path("timing.json").stat().st_size > 0
     Path("dot.swt").write_text(DOT_SOURCE)
     dot = Path("dot" + ext)
     run(compiler, "build", "dot.swt", "--release", "--no-cache", "--human", "-o", dot)
@@ -119,7 +398,9 @@ test "bye" {
     assert run(rebuilt.resolve(), "run", "examples/hello", "--human").endswith("Hello, world!")
     with chdir(root):
         run(tools / ("gen-studio" + ext), "--check")
-    print("Desktop SDK passed", sys.platform, version, hashlib.sha256(compiler.read_bytes()).hexdigest())
+    untested = {item.stem for item in tools.iterdir()} - exercised
+    assert not untested, f"add native workloads for {sorted(untested)}"
+    print("SDK passed", host, version, len(exercised), "commands", hashlib.sha256(compiler.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":

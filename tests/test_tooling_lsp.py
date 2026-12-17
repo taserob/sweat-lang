@@ -1024,7 +1024,7 @@ def test_vscode_extension():
 
     walk_tm(tm)
 
-    # Verify key Sweat 2.0 tokens match grammar patterns
+    # Verify key Sweat tokens match grammar patterns
     def matches_repo(key, sample):
         pat_list = repo[key].get("patterns", [repo[key]])
         for p in pat_list:
@@ -1053,7 +1053,7 @@ def test_vscode_extension():
         and len(bad_regexes) == 0
         and len(bad_includes) == 0
         and tokens_ok,
-        "editors/vscode/syntaxes/sweat.tmLanguage.json has valid regexes, repository refs, and Sweat 2.0 scopes",
+        "editors/vscode/syntaxes/sweat.tmLanguage.json has valid regexes, repository refs, and Sweat scopes",
         f"bad_regexes={bad_regexes}, bad_includes={bad_includes}, tokens_ok={tokens_ok}",
     )
 

@@ -168,6 +168,10 @@ $(DEV_TOOLS): $(STAGE2)
 
 sweat-mcp: build/sweat-mcp build/gen-agent-dict
 
+.PHONY: bench-development
+bench-development: bootstrap sweat-mcp
+	python3 tests/bench_development.py
+
 agent-dict: build/gen-agent-dict
 	build/gen-agent-dict
 
@@ -175,6 +179,8 @@ check-dev-tools: dev-tools
 	build/gen-agent-dict --check
 	build/gen-studio --check
 	python3 tests/test_dev_tools.py
+	python3 tests/test_agent_workflows.py
+	python3 tests/test_sdk_parity.py
 
 test-chart-browser: analytics
 	node tests/test_chart_browser.mjs
@@ -266,10 +272,14 @@ test: bootstrap browser sgrep sweat-ui check-spec test-performance test-sawk che
 	python3 tests/test_affected.py --compiler ./$(STAGE2)
 	python3 tests/test_build_cache.py --compiler ./$(STAGE2)
 	python3 tests/test_cas_vcs.py --compiler ./$(STAGE2)
+	SWEAT_BIN=./$(STAGE2) python3 tests/test_static_reflection.py
+	SWEAT_BIN=./$(STAGE2) python3 tests/test_project_pin.py
+	SWEAT_BIN=./$(STAGE2) python3 tests/test_generated_inputs.py
 	python3 tests/test_effects_meta.py --compiler ./$(STAGE2)
 	python3 tests/test_realtime.py --compiler ./$(STAGE2)
 	python3 tests/test_opt_regalloc.py --compiler ./$(STAGE2)
 	python3 tests/test_index_codegen.py --compiler ./$(STAGE2)
+	python3 tests/test_operator_chains.py --compiler ./$(STAGE2)
 	python3 tests/test_recursive_arrays.py --compiler ./$(STAGE2)
 	python3 tests/test_loop_simd.py --compiler ./$(STAGE2)
 	python3 tests/test_fixed_f64.py --compiler ./$(STAGE2)
@@ -325,7 +335,7 @@ test: bootstrap browser sgrep sweat-ui check-spec test-performance test-sawk che
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.0.0
+RELEASE_BASE = sweat-1.1.0
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256
@@ -407,29 +417,42 @@ preview: $(PREVIEW_COMPILER) $(PREVIEW_INSTALLER) check-dev-tools
 check-preview: preview
 	python3 tests/test_preview.py build/$(PREVIEW).tar.gz
 
-# Build the native part of a full SDK on Linux. Keep host-dependent tools
-# in the source tree when the target lacks their required operating system APIs.
+# All SDK targets share one inventory. Only code generation, linking and
+# the executable suffix vary by host. Check the actual archives before signing.
 SDK_TARGET ?= linux-x86_64
-DESKTOP_APPS = sawk sb3sum scmp scomm scsv scut sdiff sgrep sgzip shead sjq \
-	spaste spv ssed ssha256sum ssort stee stranslate suniq swc syq szstd
 SDK_BIN = build/sdk-$(SDK_TARGET)/bin
 SDK_SUFFIX =
 SDK_FLAGS =
-SDK_APPS = sgrep sprof sapi $(CLI_APPS) spack
-SDK_TOOLS = gen-agent-dict sweat-mcp gen-studio swt_to_stdlib gen-unicode gen-tables
-ifeq ($(SDK_TARGET),linux-x86_64)
-SDK_TOOLS += sweat-install sweat-audit spirv-to-sweat
-else ifeq ($(SDK_TARGET),linux-aarch64)
+SDK_APPS = sgrep sprof sapi $(CLI_APPS) spack smotion
+SDK_TOOLS = $(notdir $(DEV_TOOLS))
+AARCH64_CC ?= aarch64-linux-gnu-gcc
+ifeq ($(SDK_TARGET),linux-aarch64)
 SDK_FLAGS = --target aarch64
-SDK_TOOLS += sweat-install sweat-audit spirv-to-sweat
 else ifneq ($(filter $(SDK_TARGET),macos-aarch64 windows-x64),)
 SDK_FLAGS = --desktop-runtime --target $(SDK_TARGET)
-SDK_APPS = $(DESKTOP_APPS)
 ifeq ($(SDK_TARGET),windows-x64)
 SDK_SUFFIX = .exe
 endif
-else
+else ifneq ($(SDK_TARGET),linux-x86_64)
 $(error unsupported SDK_TARGET)
+endif
+SDK_COMMANDS = sweat $(SDK_APPS) $(SDK_TOOLS)
+
+.PHONY: sdk-tools sdk-commands check-sdk-parity check-sdk-inventory
+sdk-tools:
+	@echo $(SDK_TOOLS)
+
+sdk-commands:
+	@echo $(SDK_COMMANDS)
+
+check-sdk-inventory:
+	python3 tests/sdk_parity.py --inventory
+
+check-sdk-parity:
+	python3 tests/sdk_parity.py --archives "$(RELEASE_DIR)" --base "$(RELEASE_BASE)"
+
+ifeq ($(WITH_SDK),1)
+release-manifest sign-release: check-sdk-parity
 endif
 
 .PHONY: sdk-binaries
@@ -437,7 +460,7 @@ sdk-binaries: bootstrap
 	@set -eu; mkdir -p $(SDK_BIN); \
 	compile() { ./$(STAGE2) build "$$1" $(SDK_FLAGS) --release --strip --no-cache --human -o "$(SDK_BIN)/$$2$(SDK_SUFFIX)"; }; \
 	compile compiler sweat; \
-	for app in $(SDK_APPS); do compile "apps/$$app" "$$app"; done; \
+	for app in $(filter-out smotion,$(SDK_APPS)); do compile "apps/$$app" "$$app"; done; \
 	for tool in $(SDK_TOOLS); do \
 	  case "$$tool" in \
 	    gen-agent-dict) src=tools/agent-dict;; \
@@ -450,9 +473,15 @@ sdk-binaries: bootstrap
 	  esac; \
 	  compile "$$src" "$$tool"; \
 	done; \
-	if test "$(SDK_TARGET)" = linux-x86_64; then \
+	if test "$(SDK_TARGET)" = linux-aarch64; then \
+	  ./$(STAGE2) build apps/smotion $(SDK_FLAGS) --emit-obj --release --link-c --no-cache --human -o $(SDK_BIN)/../smotion.o; \
+	  $(AARCH64_CC) -pie -s -Wl,-z,noexecstack -o $(SDK_BIN)/smotion $(SDK_BIN)/../smotion.o -ldl; \
+	elif test "$(SDK_TARGET)" = linux-x86_64; then \
 	  ./$(STAGE2) build apps/smotion --release --strip --link-c --no-cache --human -o $(SDK_BIN)/smotion; \
+	else \
+	  compile apps/smotion smotion; \
 	fi
+	python3 tests/sdk_parity.py --built "$(SDK_TARGET)"
 
 .PHONY: check-release release-source release-manifest check-memory check-security check-soak sign-release verify-release
 check-memory: build/sweat
@@ -466,7 +495,7 @@ SOAK_SECONDS ?= 60
 check-soak: build/sweat
 	python3 tests/test_security_soak.py --compiler build/sweat --seconds "$(SOAK_SECONDS)"
 
-check-release:
+check-release: check-sdk-inventory
 	$(MAKE) check-preview PREVIEW_ARCH=x86_64
 	$(MAKE) check-preview PREVIEW_ARCH=aarch64
 	python3 tests/test_release.py
@@ -488,7 +517,7 @@ linux-sdk: sdk-binaries
 	trap 'rm -rf "$$tmp"' EXIT; \
 	tar -xzf build/$(RELEASE_BASE)-source.tar.gz -C "$$tmp"; \
 	mv "$$tmp/$(RELEASE_BASE)" "$$tmp/$$name"; mkdir "$$tmp/$$name/bin"; \
-	for exe in sweat $(SDK_APPS) $(SDK_TOOLS) $(if $(filter linux-x86_64,$(SDK_TARGET)),smotion); do \
+	for exe in $(SDK_COMMANDS); do \
 	  install -m 0755 "$(SDK_BIN)/$$exe" "$$tmp/$$name/bin/$$exe"; \
 	done; \
 	tar -C "$$tmp" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \

@@ -1228,6 +1228,163 @@ fn main() io fails String -> Unit {
     check(ok, "PDF indirect arrays and coordinates, stream order, cumulative limits and bad references", error)
 
 
+def test_pdf_strokes(sweat_bin, td):
+    source = r'''module main
+use std.pdf (PdfWriter, PdfPage)
+use std.fs (write_string)
+use std.rt (f64_from_bits)
+
+fn main() io fails String {
+  var p=PdfPage.new(100.0,100.0)
+  var w=PdfWriter.new()
+  let nan=f64_from_bits(0x7ff8000000000000u64)
+  let inf=f64_from_bits(0x7ff0000000000000u64)
+  for bad in [nan,inf,-1.0,1.01] {
+    if p.set_stroke_alpha(bad).is_ok() { fail "accepted invalid opacity" }
+  }
+  var points:List[(F64,F64)]=List.empty()
+  if p.draw_polyline(points).is_ok() { fail "empty path" }
+  points.push((10.25,20.0))
+  if p.draw_polyline(points).is_ok() { fail "one point" }
+  points.push((50.0,20.0))
+  for bad in [nan,inf,-1000000.1,1000000.1] {
+    var invalid=points
+    invalid.push((bad,0.0))
+    if p.draw_polyline(invalid).is_ok() { fail "invalid x" }
+    var invalid_y=points
+    invalid_y.push((0.0,bad))
+    if p.draw_polyline(invalid_y).is_ok() { fail "invalid y" }
+  }
+  p.set_stroke_alpha(1.0)?
+  p.set_line_width(10.0)
+  p.set_stroke_alpha(0.5)?
+  p.set_stroke_alpha(0.501)?
+  points.push((50.0,60.0))
+  p.draw_polyline(points)?
+  p.fill_rect(10.0,40.0,10.0,10.0)
+  p.set_stroke_alpha(1.0)?
+  p.draw_line(10.0,80.0,90.0,80.0)
+  p.set_stroke_alpha(0.5)?
+  p.set_stroke_alpha(0.0)?
+  p.stroke_rect(70.0,40.0,10.0,10.0)
+  w.add_page(p)
+  w.add_page(PdfPage.letter())
+  let data=w.finish()?
+  write_string("OUTPUT_PATH",data.as_string()) else { fail "write failed" }
+  var large=PdfPage.letter()
+  var many:List[(F64,F64)]=List.empty()
+  for _i in 0usize..100000usize { many.push((-1000000.0,1000000.0)) }
+  for _i in 0usize..4usize { large.draw_polyline(many)? }
+  if large.draw_polyline(many).is_ok() { fail "page budget" }
+  many.push((1.0,1.0))
+  if p.draw_polyline(many).is_ok() { fail "path limit" }
+}
+'''
+    path = os.path.join(td, "stroke.pdf")
+    ok, _, err = compile_and_run(sweat_bin, td, "test_pdf_strokes",
+                                 source.replace("OUTPUT_PATH", path))
+    check(ok, "PDF stroke opacity, finite coordinates, path count and byte limits", err)
+    if not ok:
+        return
+    with open(path, "rb") as stream:
+        pdf = stream.read()
+    check(pdf.count(b"/ExtGState <<") == 1 and pdf.count(b"/CA ") == 3
+          and b"/CA 0.5 " in pdf and b"/CA 1 " in pdf and b"/CA 0 " in pdf and b"/ca " not in pdf,
+          "PDF deduplicates stroking-only opacity in page-local resources")
+    ops = zlib.decompress(pdf.split(b"\nstream\n", 1)[1])
+    check(ops.count(b" gs\n") == 4 and ops.count(b" m ") == 2
+          and b"q 1 J 1 j 10.25 20 m 50 20 l 50 60 l S Q\n" in ops,
+          "PDF pen path uses one continuous stroke, scoped round joins and caps", repr(ops))
+    if shutil.which("pdftoppm"):
+        prefix = os.path.join(td, "strokes")
+        result = run_cmd(["pdftoppm", "-r", "72", "-singlefile", "-gray", path, prefix])
+        with PILImage.open(prefix + ".pgm") as img:
+            check(result.returncode == 0 and 124 <= img.getpixel((50, 80)) <= 130
+                  and img.getpixel((30, 80)) == img.getpixel((50, 80))
+                  and img.getpixel((15, 55)) == img.getpixel((50, 20)) == 0
+                  and img.getpixel((70, 55)) == 255,
+                  "Poppler renders uniform joins, opaque fills, reset and transparent stroke")
+
+
+def test_pdf_links(sweat_bin, td):
+    source = r'''module main
+use std.pdf (PdfWriter, PdfPage, PdfDoc)
+use std.fs (write_string)
+use std.image (Image, rgba)
+use std.rt (f64_from_bits)
+
+fn main() io fails String {
+  var p=PdfPage.letter()
+  let url="https://example.org/a(b)?x=one%20two&y=3#part"
+  let http="http://sub-2.example.org"
+  for bad in ["", "file:///tmp/a", "javascript:alert(1)", "//x", "https://", "https:///x",
+              "https://-x", "http://a-.b", "https://x..y/", "https://x.", "https://a:b@x",
+              "http://user@x", "http://x:80", "http://x\\evil", "http://x/a b", "http://x/a\n",
+              "https://h/é", "https://x/\"", "http://x/>", "http://x/<", "http://x/"+String.from_byte(0u8)] {
+    if p.link(0.0,0.0,1.0,1.0,bad).is_ok() { fail "accepted unsafe URL" }
+  }
+  var letters="a"
+  for _i in 0usize..11usize { letters=letters+letters }
+  if p.link(0.0,0.0,1.0,1.0,"http://"+letters.slice(0usize,64usize)).is_ok() { fail "long host label" }
+  if p.link(0.0,0.0,1.0,1.0,"http://a/"+letters.slice(0usize,2040usize)).is_ok() { fail "long URL" }
+  let nan=f64_from_bits(0x7ff8000000000000u64)
+  let infinity=f64_from_bits(0x7ff0000000000000u64)
+  if p.link(nan,0.0,1.0,1.0,url).is_ok() || p.link(0.0,0.0,1.0,infinity,url).is_ok() { fail "nonfinite rectangle" }
+  if (p.link(-1.0,0.0,1.0,1.0,url).is_ok() || p.link(0.0,0.0,0.0,1.0,url).is_ok() ||
+     p.link(0.0,0.0,1.0,0.001,url).is_ok() || p.link(0.0,790.0,1.0,3.0,url).is_ok() ||
+     p.link(612.0,0.0,1.0,1.0,url).is_ok()) { fail "invalid rectangle" }
+  var w=PdfWriter.new()
+  w.set_author("Alice")
+  p.draw_text(10.25,100.0,12.0,"Example")
+  p.draw_image(Image.new_rgba(2u32,2u32,rgba(1u8,2u8,3u8,255u8)),1.0,1.0,5.0,5.0)
+  w.add_page(p)
+  let plain=w.finish()?
+  if plain.as_string().contains("/Annots") { fail "unexpected annotations" }
+  p.link(10.25,97.5,45.75,14.0,url)?
+  p.link(600.0,780.0,12.0,12.0,http)?
+  w.add_page(p)
+  var last=PdfPage.a4()
+  last.link(1.0,1.0,6.0,4.0,"https://example.org/)/S/JavaScript/(")?
+  w.add_page(last)
+  let data=w.finish()?
+  let doc=PdfDoc.from_bytes(data)?
+  if doc.page_count()!=3usize || !doc.extract_page_text(1usize)?.contains("Example") { fail "damaged PDF" }
+  write_string("OUTPUT_PATH",data.as_string()) else { fail "write failed" }
+  var full=PdfPage.letter()
+  full.link(0.0,0.0,0.01,0.01,"http://a/"+letters.slice(0usize,2039usize))?
+  for _i in 1usize..1024usize { full.link(0.0,0.0,1.0,1.0,http)? }
+  if full.link(0.0,0.0,1.0,1.0,http).is_ok() { fail "too many links" }
+}
+'''
+    path = os.path.join(td, "links.pdf")
+    ok, _, err = compile_and_run(sweat_bin, td, "test_pdf_links",
+                                 source.replace("OUTPUT_PATH", path))
+    check(ok, "PDF HTTP(S) destinations, rectangle validation and link limits", err)
+    if not ok:
+        return
+    with open(path, "rb") as stream:
+        pdf = stream.read()
+    xref = int(pdf.rsplit(b"startxref\n", 1)[1].split()[0])
+    rows = pdf[xref:].split(b"trailer\n", 1)[0].splitlines()
+    check(all(pdf.startswith(f"{i} 0 obj\n".encode(), int(row.split()[0]))
+              for i, row in enumerate(rows[3:], 1)), "PDF link, image and metadata xrefs")
+    destinations = ["https://example.org/a(b)?x=one%20two&y=3#part",
+                    "http://sub-2.example.org", "https://example.org/)/S/JavaScript/("]
+    check(pdf.count(b"/Annots [") == 2 and pdf.count(b"/Subtype /Link") == 3
+          and b"/Rect [10.25 97.5 56 111.5]" in pdf and b"/JavaScript" not in pdf
+          and all(b"/URI <" + uri.encode().hex().upper().encode() + b">" in pdf
+                  for uri in destinations), "Borderless links isolate URI data from PDF syntax")
+    if shutil.which("pdfinfo"):
+        result = run_cmd(["pdfinfo", "-url", path])
+        rows = [line.split() for line in result.stdout.splitlines()[1:]]
+        check(result.returncode == 0 and rows == [[page, "Annotation", uri]
+              for page, uri in zip(["2", "2", "3"], destinations)],
+              "Poppler resolves the exact URL on each page", result.stdout + result.stderr)
+    if shutil.which("qpdf"):
+        result = run_cmd(["qpdf", "--check", path])
+        check(result.returncode == 0, "qpdf validates the linked document", result.stderr)
+
+
 def test_pdf_metadata(sweat_bin, td):
     # Include delimiter text, non-BMP scalars and a PDF-looking fragment. No
     # caller-supplied bytes may change the structure of the Info dictionary.
@@ -2276,6 +2433,8 @@ def main():
         test_typographic_metrics(sweat_bin, td)
         test_pdf(sweat_bin, td)
         test_pdf_metadata(sweat_bin, td)
+        test_pdf_links(sweat_bin, td)
+        test_pdf_strokes(sweat_bin, td)
         test_pdf_jpeg(sweat_bin, td)
         test_pdf_smask(sweat_bin, td)
         test_pdf_arrays(sweat_bin, td)
