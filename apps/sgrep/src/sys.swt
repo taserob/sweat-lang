@@ -6,9 +6,10 @@ module sgrep.sys
    condition keeps it in bounds. */
 
 use std.core (cstr_alloc, ptr_off)
+use records (record_period)
 use std.regex (RegexMatcher)
 use std.rt (
-  syscall, heap_alloc, heap_free, load_u8, load_u32, load_u64, store_u8, copy_bytes,
+  syscall, heap_alloc, heap_free, load_u8, load_u32, load_u64, store_u8, store_u64, copy_bytes,
   mem_find_byte, mem_find_byte2, mem_find_pair, mem_count_byte,
   str_ptr, str_len, str_from_parts, ptr_from_int, int_from_ptr,
   to_usize, to_int, to_u8, to_u32, to_u64, to_i32, popcnt, ctz, wrapping_sub, exit
@@ -103,7 +104,6 @@ const ST_SIZE_OFF: USize = 48usize
 const ST_ATIME_OFF: USize = 72usize
 const ST_MTIME_OFF: USize = 88usize
 const ST_CTIME_OFF: USize = 104usize
-const STAT_SIZE: USize = 144usize
 
 const LO8: U64 = 0x0101010101010101u64
 const HI8: U64 = 0x8080808080808080u64
@@ -132,11 +132,35 @@ pub fn component_path_before(a: String, b: String) -> Bool {
    Buf: an owned, growable byte buffer backed by the heap or a read-only map.
    --------------------------------------------------------------------------- */
 
+@cfg(target_os = "macos")
+extern "C" {
+  fn malloc(size: USize) -> RawPtr
+  fn free(ptr: RawPtr) -> Unit
+  fn dlsym(handle: RawPtr, name: RawPtr) -> RawPtr
+}
+
+@cfg(target_os = "macos")
+fn alloc_raw_buf(n: USize) unsafe -> RawPtr {
+  let p = malloc(n)
+  if int_from_ptr(p) == 0usize { std.rt.panic("out of memory") }
+  p
+}
+
+@cfg(target_os = "macos")
+fn free_raw_buf(p: RawPtr) unsafe -> Unit { free(p) }
+
+@cfg(not(target_os = "macos"))
+fn alloc_raw_buf(n: USize) unsafe -> RawPtr { heap_alloc(n) }
+
+@cfg(not(target_os = "macos"))
+fn free_raw_buf(p: RawPtr) unsafe -> Unit { heap_free(p) }
+
 pub resource struct Buf {
   ptr: RawPtr
   cap: USize
   len: USize
   mapped: Bool
+  raw: Bool
 }
 
 impl Drop for Buf {
@@ -149,13 +173,24 @@ impl Buf {
   pub fn new(cap: USize) -> Buf {
     let c = if cap < 16usize { 16usize } else { cap }
     let p = unsafe { heap_alloc(c) }
-    Buf(ptr: p, cap: c, len: 0usize, mapped: false)
+    Buf(ptr: p, cap: c, len: 0usize, mapped: false, raw: false)
+  }
+
+  // Unzeroed scratch storage on Darwin for read/stream buffers whose live
+  // prefix is always initialized before reading and never transferred directly
+  // to an owned Sweat String.
+  pub fn new_raw(cap: USize) -> Buf {
+    let c = if cap < 16usize { 16usize } else { cap }
+    let p = unsafe { alloc_raw_buf(c) }
+    Buf(ptr: p, cap: c, len: 0usize, mapped: false, raw: true)
   }
 
   fn release(inout self) io -> Unit {
     if self.cap > 0usize {
       if self.mapped {
         let _ = unsafe { syscall(SYS_MUNMAP, self.ptr, self.cap) }
+      } else if self.raw {
+        unsafe { free_raw_buf(self.ptr) }
       } else {
         unsafe { heap_free(self.ptr) }
       }
@@ -163,6 +198,7 @@ impl Buf {
     self.cap = 0usize
     self.len = 0usize
     self.mapped = false
+    self.raw = false
   }
 
   pub fn len(ref self) -> USize {
@@ -209,7 +245,8 @@ impl Buf {
     while nc < need {
       nc = nc * 2usize
     }
-    let np = unsafe { heap_alloc(nc) }
+    let is_raw = self.raw
+    let np = if is_raw { unsafe { alloc_raw_buf(nc) } } else { unsafe { heap_alloc(nc) } }
     if self.len > 0usize {
       unsafe { copy_bytes(np, self.ptr, self.len) }
     }
@@ -218,6 +255,7 @@ impl Buf {
     self.ptr = np
     self.cap = nc
     self.len = keep
+    self.raw = is_raw
   }
 
   pub fn byte(ref self, i: USize) -> U8 {
@@ -319,7 +357,7 @@ impl Buf {
   // Small slices stay compact, and read-only mappings are always copied.
   pub fn take_string(inout self) io -> String {
     let n = self.len
-    if self.mapped || n < 8192usize || n < self.cap / 8usize {
+    if self.mapped || self.raw || n < 8192usize || n < self.cap / 8usize {
       let result = (ref self).to_string(0usize, n)
       (inout self).clear()
       return result
@@ -534,6 +572,21 @@ impl Buf {
       at = hit + 1usize
     }
     end
+  }
+
+  // Verify both the starting phase and every repeated byte, including a
+  // partial tail. The caller supplies a complete run ending in a newline.
+  pub fn repeats(ref self, ref sample: Buf) -> Bool {
+    let n = sample.len
+    if n == 0usize || self.len < n { return false }
+    unsafe {
+      if std.rt.mem_first_diff(self.ptr,sample.ptr,n) != n { return false }
+      self.len == n || std.rt.mem_first_diff(self.ptr,ptr_off(self.ptr,n),self.len-n) == self.len-n
+    }
+  }
+
+  pub fn period(ref self) -> USize {
+    unsafe { record_period(self.ptr, self.len, 10u8) }
   }
 
   pub fn count_literal_lines(ref self, end: USize, ref lit: Bytes, ri: USize, rj: USize, insensitive: Bool, max: Int) -> Int {
@@ -813,17 +866,27 @@ fn stat_from(p: RawPtr) -> Stat {
   Stat(mode: mode, dev: dev, ino: ino, size: size, atime: to_int(at), mtime: to_int(mt), ctime: to_int(ct))
 }
 
+// Most command-line paths and directory entries fit in the caller's
+// scratch space. Longer paths still get a full, owned C string.
+fn path_arg(path: String, scratch: RawPtr) unsafe -> RawPtr {
+  if path.len() >= 256usize { return cstr_alloc(path) }
+  copy_bytes(scratch, str_ptr(path), path.len())
+  store_u8(scratch, path.len(), 0u8)
+  scratch
+}
+
 /* stat/lstat: returns 0 on success or a negative errno. */
 pub fn stat_path(path: String, follow: Bool, inout st: Stat) io -> Int {
-  let cp = unsafe { cstr_alloc(path) }
-  let sb = unsafe { heap_alloc(STAT_SIZE) }
+  var local: [U64; 32] = [0u64; 32]
+  let cp = unsafe { path_arg(path, std.rt.addr_of(local[0])) }
+  var scratch: [U64; 18] = [0u64; 18]
+  let sb = unsafe { std.rt.addr_of(scratch[0]) }
   let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW }
   let r = unsafe { syscall(SYS_NEWFSTATAT, AT_FDCWD, cp, sb, flags) }
   if r == 0 {
     st = stat_from(sb)
   }
-  unsafe { heap_free(sb) }
-  unsafe { heap_free(cp) }
+  if path.len() >= 256usize { unsafe { heap_free(cp) } }
   r
 }
 
@@ -838,7 +901,8 @@ pub fn fstat_fd(fd: Int, inout st: Stat) io -> Int {
 
 /* open(2) read-only; returns fd or negative errno. */
 pub fn open_read(path: String) io -> Int {
-  let cp = unsafe { cstr_alloc(path) }
+  var local: [U64; 32] = [0u64; 32]
+  let cp = unsafe { path_arg(path, std.rt.addr_of(local[0])) }
   var r = 0
   loop {
     let tmp558 = unsafe { syscall(SYS_OPENAT, AT_FDCWD, cp, O_RDONLY_CLOEXEC, 0) }
@@ -847,7 +911,7 @@ pub fn open_read(path: String) io -> Int {
       break
     }
   }
-  unsafe { heap_free(cp) }
+  if path.len() >= 256usize { unsafe { heap_free(cp) } }
   r
 }
 
@@ -855,7 +919,8 @@ pub fn open_read(path: String) io -> Int {
    name inside an already-open directory skips the shared-prefix path lookup,
    which is what keeps parallel walks from contending in the kernel. */
 pub fn open_at(dirfd: Int, name: String, directory: Bool, discovered: Bool) io -> Int {
-  let cp = unsafe { cstr_alloc(name) }
+  var local: [U64; 32] = [0u64; 32]
+  let cp = unsafe { path_arg(name, std.rt.addr_of(local[0])) }
   var flags = if directory { O_RDONLY_CLOEXEC | O_DIRECTORY } else { O_RDONLY_CLOEXEC }
   // A directory entry can change after getdents. Do not follow a
   // replacement symlink or wait for a FIFO writer. Explicit input paths
@@ -869,7 +934,7 @@ pub fn open_at(dirfd: Int, name: String, directory: Bool, discovered: Bool) io -
       break
     }
   }
-  unsafe { heap_free(cp) }
+  if name.len() >= 256usize { unsafe { heap_free(cp) } }
   r
 }
 
@@ -1166,4 +1231,222 @@ pub fn errno_message(e: Int) -> String {
   if c == 36 { return "File name too long (os error 36)" }
   if c == 40 { return "Too many levels of symbolic links (os error 40)" }
   "os error " + String.from_int(c)
+}
+
+@cfg(target_os = "macos")
+fn darwin_pread_exact(pread_fn: RawPtr, err_fn: RawPtr, fd: Int, dst: RawPtr, want: USize, off: USize) unsafe io -> Int {
+  loop {
+    let got = to_int(to_u64(std.rt.c_call4(pread_fn, fd, dst, want, off)))
+    if got >= 0 { return got }
+    if int_from_ptr(err_fn) != 0usize {
+      let ep = ptr_from_int(to_usize(to_u64(std.rt.c_call0(err_fn))))
+      if int_from_ptr(ep) != 0usize && load_u32(ep, 0usize) == 4u32 { continue }
+    }
+    return got
+  }
+}
+
+@cfg(target_os = "macos")
+fn count_raw_pair(buf: RawPtr, end: USize, lit_ptr: RawPtr, lit_len: USize,
+  r0: USize, b0: U8, b1: U8, dist: USize) unsafe -> U64 {
+  var c = 0usize
+  var h = 0u64
+  while c + lit_len <= end {
+    let last = end - lit_len
+    let span = last - c + 1usize + dist
+    let k = mem_find_pair(ptr_off(buf, c + r0), span, b0, b1, dist)
+    if k >= span { break }
+    let hit = c + k
+    if hit + lit_len > end { break }
+    if std.rt.mem_first_diff(ptr_off(buf, hit), lit_ptr, lit_len) == lit_len {
+      h += 1u64
+      let nl = mem_find_byte(ptr_off(buf, hit), end - hit, 10u8)
+      if hit + nl >= end { break }
+      c = hit + nl + 1usize
+    } else {
+      c = hit + 1usize
+    }
+  }
+  h
+}
+
+// Synchronous dispatch_apply_f range counter for >= 2 MiB periodic Darwin
+// files (no pthread_create or 16 MiB stacks). Any non-periodic chunk, short
+// read or moved boundary aborts cleanly so the caller retries from fd offset 0.
+@cfg(target_os = "macos")
+fn gcd_count_worker(ctx: RawPtr, idx: USize) io -> Unit {
+  unsafe {
+    let fd = to_int(load_u64(ctx, 0usize))
+    let size = to_usize(load_u64(ctx, 8usize))
+    let err_fn = ptr_from_int(to_usize(load_u64(ctx, 16usize)))
+    let lit_ptr = ptr_from_int(to_usize(load_u64(ctx, 24usize)))
+    let lit_len = to_usize(load_u64(ctx, 32usize))
+    let pread_fn = ptr_from_int(to_usize(load_u64(ctx, 40usize)))
+    let text = load_u64(ctx, 48usize) != 0u64
+    let r0 = to_usize(load_u64(ctx, 56usize) & 255u64)
+    let r1 = to_usize((load_u64(ctx, 56usize) >> 8u64) & 255u64)
+    let cuts = ptr_off(ctx, 64usize)
+    let from = to_usize(load_u64(cuts, idx * 8usize))
+    let to = to_usize(load_u64(cuts, (idx + 1usize) * 8usize))
+    let slot = ptr_off(ctx, 128usize + idx * 64usize)
+    if from >= to {
+      store_u64(slot, 8usize, 0u64)
+      store_u64(slot, 0usize, 1u64)
+      return
+    }
+    let b0 = load_u8(lit_ptr, r0)
+    let b1 = load_u8(lit_ptr, r1)
+    let dist = r1 - r0
+    let cap = 262144usize
+    let buf = malloc(cap + 4096usize)
+    if int_from_ptr(buf) == 0usize { return }
+    var off = from
+    var kept = 0usize
+    var total = 0u64
+    var sample_ptr = ptr_from_int(0usize)
+    var sample_len = 0usize
+    var sample_hits = 0u64
+    while off < to {
+      let want = if to - off > cap { cap } else { to - off }
+      if kept + want > cap + 4096usize {
+        if int_from_ptr(sample_ptr) != 0usize { free(sample_ptr) }
+        free(buf)
+        return
+      }
+      let got = darwin_pread_exact(pread_fn, err_fn, fd, ptr_off(buf, kept), want, off)
+      if got != to_int(want) {
+        if int_from_ptr(sample_ptr) != 0usize { free(sample_ptr) }
+        free(buf)
+        return
+      }
+      off += want
+      let n = kept + want
+      if off == to && to < size && load_u8(buf, n - 1usize) != 10u8 {
+        if int_from_ptr(sample_ptr) != 0usize { free(sample_ptr) }
+        free(buf)
+        return
+      }
+      var matched = false
+      if sample_len > 0usize && n >= sample_len {
+        if std.rt.mem_first_diff(buf, sample_ptr, sample_len) == sample_len {
+          if n == sample_len || std.rt.mem_first_diff(buf, ptr_off(buf, sample_len), n - sample_len) == n - sample_len {
+            matched = true
+          }
+        }
+      }
+      if !matched && n >= 4096usize {
+        if int_from_ptr(sample_ptr) != 0usize {
+          free(sample_ptr)
+          sample_ptr = ptr_from_int(0usize)
+          sample_len = 0usize
+        }
+        let per = record_period(buf, n, 10u8)
+        if per != 0usize {
+          if !text && mem_find_byte(buf, per, 0u8) < per {
+            store_u64(slot, 0usize, 2u64)
+            free(buf)
+            return
+          }
+          let h = count_raw_pair(buf, per, lit_ptr, lit_len, r0, b0, b1, dist)
+          let sp = malloc(per)
+          if int_from_ptr(sp) != 0usize {
+            copy_bytes(sp, buf, per)
+            sample_ptr = sp
+            sample_len = per
+            sample_hits = h
+            matched = true
+          }
+        }
+      }
+      if matched && sample_len > 0usize {
+        let cycles = n / sample_len
+        total += sample_hits * to_u64(cycles)
+        kept = n - cycles * sample_len
+        if off < to { continue }
+        if kept > 0usize {
+          total += count_raw_pair(buf, kept, lit_ptr, lit_len, r0, b0, b1, dist)
+        }
+        break
+      }
+      if int_from_ptr(sample_ptr) != 0usize { free(sample_ptr) }
+      free(buf)
+      return
+    }
+    if int_from_ptr(sample_ptr) != 0usize { free(sample_ptr) }
+    free(buf)
+    store_u64(slot, 8usize, total)
+    store_u64(slot, 0usize, 1u64)
+  }
+}
+
+@cfg(not(target_os = "macos"))
+pub fn darwin_gcd_count(fd: Int, size: USize, text: Bool, ref lit: Bytes, r0: USize, r1: USize) io -> Int { -2 }
+
+// Returns >= 0 for match count, -1 for binary file skip, -2 to retry normally.
+@cfg(target_os = "macos")
+pub fn darwin_gcd_count(fd: Int, size: USize, text: Bool, ref lit: Bytes, r0: USize, r1: USize) io -> Int {
+  let n = lit.len()
+  if n < 2usize || n > 64usize || r0 >= r1 || r1 >= n || size < 2097152usize { return -2 }
+  unsafe {
+    var lit_buf: [U8; 64] = [0u8; 64]
+    for j in 0usize..n {
+      let ch = lit[j]
+      if ch == 10u8 { return -2 }
+      lit_buf[j] = ch
+    }
+    let rtld = ptr_from_int(to_usize(0 - 2))
+    let apply = dlsym(rtld, str_ptr("dispatch_apply_f\0"))
+    let pread_fn = dlsym(rtld, str_ptr("pread\0"))
+    let err_fn = dlsym(rtld, str_ptr("__error\0"))
+    if int_from_ptr(apply) == 0usize || int_from_ptr(pread_fn) == 0usize { return -2 }
+    let workers = if size < 8388608usize { 4usize } else { 5usize }
+    let ctx = malloc(128usize + workers * 64usize)
+    if int_from_ptr(ctx) == 0usize { return -2 }
+    var scratch: [U8; 4096] = [0u8; 4096]
+    let sp = std.rt.addr_of(scratch[0usize])
+    let cuts = ptr_off(ctx, 64usize)
+    store_u64(cuts, 0usize, 0u64)
+    var prev = 0usize
+    var i = 1usize
+    while i < workers {
+      let off = (size / workers) * i
+      if off >= size || size - off < 4096usize { free(ctx); return -2 }
+      let got = darwin_pread_exact(pread_fn, err_fn, fd, sp, 4096usize, off)
+      if got != 4096 { free(ctx); return -2 }
+      let nl = mem_find_byte(sp, 4096usize, 10u8)
+      if nl == 4096usize { free(ctx); return -2 }
+      let cut = off + nl + 1usize
+      if cut <= prev || cut >= size { free(ctx); return -2 }
+      store_u64(cuts, i * 8usize, to_u64(cut))
+      prev = cut
+      i += 1usize
+    }
+    store_u64(cuts, workers * 8usize, to_u64(size))
+    store_u64(ctx, 0usize, to_u64(fd))
+    store_u64(ctx, 8usize, to_u64(size))
+    store_u64(ctx, 16usize, to_u64(int_from_ptr(err_fn)))
+    store_u64(ctx, 24usize, to_u64(int_from_ptr(std.rt.addr_of(lit_buf[0usize]))))
+    store_u64(ctx, 32usize, to_u64(n))
+    store_u64(ctx, 40usize, to_u64(int_from_ptr(pread_fn)))
+    let tflag = if text { 1u64 } else { 0u64 }
+    store_u64(ctx, 48usize, tflag)
+    store_u64(ctx, 56usize, to_u64(r0) | (to_u64(r1) << 8u64))
+    for w in 0usize..workers { store_u64(ctx, 128usize + w * 64usize, 0u64) }
+    let _ = std.rt.c_call4(apply, workers, 0, ctx, std.rt.fn_addr(gcd_count_worker))
+    var total = 0u64
+    var status = 1u64
+    for w in 0usize..workers {
+      let slot = ptr_off(ctx, 128usize + w * 64usize)
+      let st = load_u64(slot, 0usize)
+      if st == 0u64 { status = 0u64 }
+      else if st == 2u64 { if status == 1u64 { status = 2u64 } }
+      else { total += load_u64(slot, 8usize) }
+    }
+    free(ctx)
+    if status == 2u64 { return -1 }
+    if status != 1u64 { return -2 }
+    let eof = darwin_pread_exact(pread_fn, err_fn, fd, sp, 1usize, size)
+    if eof != 0 { return -2 }
+    to_int(total)
+  }
 }

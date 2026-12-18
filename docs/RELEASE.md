@@ -11,7 +11,7 @@ and base later snapshots on the preceding public release. Never merge a
 development branch into the public repository or mirror its tags.
 
 Alpha 1.0 (`v1.0.0`) is the versioning baseline. The 1.1 compiler reports
-`1.1.0` and the planned tag is `v1.1.0`. The numeric version identifies the exact release.
+`1.1.1` and the planned tag is `v1.1.1`. The numeric version identifies the exact release.
 The Alpha label indicates that language and library compatibility may change.
 For each subsequent release, increment the version and publish a new tag,
 manifest and signature. Keep previously signed archives intact.
@@ -54,7 +54,7 @@ together before choosing a version and freezing a release candidate.
    The signature rehearsal uses temporary copies and disposable keys.
    For one host, use `make check-preview` or
    `make check-preview PREVIEW_ARCH=aarch64`.
-5. In `build/`, run `sha256sum -c sweat-1.1.0-linux.sha256`.
+5. In `build/`, run `sha256sum -c sweat-1.1.1-linux.sha256`.
    The unsigned manifest covers both tarballs. Compare each archive's
    `SOURCE.sha256` against the corresponding checkout with
    `sha256sum -c /path/to/SOURCE.sha256` from the repository root. It
@@ -111,7 +111,7 @@ Run `python3 tests/desktop_smoke.py .` inside each extracted full SDK on its
 native host, including both Linux architectures. Use Python 3.11 or newer.
 
 For each desktop, extract the source archive into a fresh directory named
-`sweat-1.1.0-<target>`. Add the corresponding
+`sweat-1.1.1-<target>`. Add the corresponding
 `build/sdk-<target>/bin` directory. On Apple silicon, sign each executable
 with `codesign --force --sign -` and create a gzip-compressed tar archive.
 Use ZIP for Windows. Extract each archive on the target host and run
@@ -132,12 +132,12 @@ Only the maintainer authorizes signing.
 ```sh
 make release-source
 make release-manifest WITH_SOURCE=1 WITH_SDK=1
-(cd build && sha256sum -c sweat-1.1.0.sha256)
+(cd build && sha256sum -c sweat-1.1.1.sha256)
 make sign-release WITH_SOURCE=1 WITH_SDK=1 SIGNING_KEY=/absolute/path/to/release-key
 make verify-release WITH_SOURCE=1 WITH_SDK=1 ALLOWED_SIGNERS=/absolute/path/to/trusted-signers
 ```
 
-The detached signature covers `sweat-1.1.0.sha256`. Verify before
+The detached signature covers `sweat-1.1.1.sha256`. Verify before
 extracting any files. For a downloaded set, supply `RELEASE_DIR=/absolute/path/to/downloads`
 to `make verify-release WITH_SOURCE=1 WITH_SDK=1` along with `ALLOWED_SIGNERS`.
 The directory must hold all seven archives, the manifest and its signature.

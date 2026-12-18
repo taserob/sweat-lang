@@ -1,10 +1,11 @@
 module walk
 
+
 // Linux getdents64 and statx share their record layouts across x86-64 and arm64.
 use std.core (cstr_alloc, ptr_off)
 use std.rt (
-  syscall, heap_alloc, heap_free, load_u8, load_u32, load_u64, copy_bytes, store_u32, store_u64,
-  str_from_parts, str_ptr, store_u8, to_usize, to_u8, to_int, to_u64
+  syscall, heap_alloc, heap_free, mem_find_byte, mem_find_byte2, load_u8, load_u32, load_u64, copy_bytes, store_u32, store_u64,
+  str_from_parts, str_ptr, store_u8, to_i32, to_usize, to_u8, to_int, to_u64
 )
 
 @cfg(all(target_arch = "aarch64", target_os = "linux"))
@@ -99,17 +100,837 @@ fn inspect(path: String, flags: Int) io -> Entry {
   result
 }
 
+@cfg(target_os = "macos")
+extern "C" {
+  fn dlsym(handle: RawPtr, name: RawPtr) -> RawPtr
+  fn malloc(size: USize) -> RawPtr
+  fn free(ptr: RawPtr) -> Unit
+  fn __sw_darwin_varcall(target: RawPtr, a: Int, b: Int, c: Int, arg: Int) -> U64
+}
+
+@cfg(target_os = "macos")
+const DIRECTORY_BUFFER: USize = 65536usize
+@cfg(not(target_os = "macos"))
+const DIRECTORY_BUFFER: USize = 32768usize
+
+// Leave room after the root records for child name pointers (and lengths in
+// fast_paths). 32 KiB holds ~600 directory records, with 32 KiB left in the
+// 64 KiB buffer for the pointer table and EOF probe.
+@cfg(target_os = "macos")
+const ROOT_BUFFER: USize = 32768usize
+
+// Start leaf size workers with a single 16 KiB Apple Silicon page so small
+// and mixed directories stay in macOS 15 xzone_malloc's small zone, promoting
+// once to 64 KiB when a dense directory fills a batch. Omitting ATTR_CMN_ERROR
+// in bulk_sizes_leaves packs each regular-file record to 64 bytes (including
+// ATTR_FILE_LINKCOUNT) so 1,000-file groups fit in one 64 KiB batch without
+// exceeding XNU's 64 KiB buffer boundary.
+@cfg(target_os = "macos")
+const LEAF_INIT_BUFFER: USize = 16384usize
+@cfg(target_os = "macos")
+const LEAF_GROW_BUFFER: USize = 65536usize
+
+// Darwin AT_FDCWD (-2) and O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC (0x1100100).
+@cfg(target_os = "macos")
+const DARWIN_AT_FDCWD: Int = -2
+@cfg(target_os = "macos")
+const DARWIN_DIR_FLAGS: Int = 17826048
+
+@cfg(target_os = "macos")
+fn alloc_scratch(n: USize) unsafe -> RawPtr {
+  let p = malloc(n)
+  if std.rt.int_from_ptr(p) == 0usize { std.rt.panic("out of memory") }
+  p
+}
+
+@cfg(target_os = "macos")
+fn free_scratch(p: RawPtr) unsafe -> Unit { free(p) }
+
+@cfg(not(target_os = "macos"))
+fn alloc_scratch(n: USize) unsafe -> RawPtr { heap_alloc(n) }
+
+@cfg(not(target_os = "macos"))
+fn free_scratch(p: RawPtr) unsafe -> Unit { heap_free(p) }
+
+@cfg(target_os = "macos")
+fn darwin_eintr(err_fn: RawPtr) unsafe -> Bool {
+  if std.rt.int_from_ptr(err_fn) == 0usize { return false }
+  let ep = std.rt.ptr_from_int(to_usize(to_u64(std.rt.c_call0(err_fn))))
+  std.rt.int_from_ptr(ep) != 0usize && load_u32(ep, 0usize) == 4u32
+}
+
+@cfg(target_os = "macos")
+fn darwin_open_dir(openat_fn: RawPtr, err_fn: RawPtr, parent: Int, name: RawPtr) unsafe io -> Int {
+  loop {
+    let fd = to_int(to_i32(__sw_darwin_varcall(openat_fn, parent, to_int(std.rt.int_from_ptr(name)), DARWIN_DIR_FLAGS, 0)))
+    if fd >= 0 || !darwin_eintr(err_fn) { return fd }
+  }
+}
+
+@cfg(target_os = "macos")
+fn darwin_close_fd(close_fn: RawPtr, fd: Int) unsafe io -> Int {
+  to_int(to_i32(to_u64(std.rt.c_call1(close_fn, fd))))
+}
+
+// Fast leaf-only Darwin bulk size reduction. Requests RETURNED_ATTRS | NAME |
+// OBJTYPE (0x80000009) and LINKCOUNT | DATALENGTH (0x201). Omitting
+// ATTR_CMN_ERROR causes any per-entry error to fail the syscall immediately
+// (triggering clean fallback) while shrinking each entry by 4 bytes so
+// 1,000-file directories fit in one 64 KiB batch with 8-byte-aligned sizes.
+@cfg(target_os = "macos")
+fn bulk_sizes_leaves(fd: Int, inout buf: RawPtr, inout cap: USize, call: RawPtr, err_fn: RawPtr,
+  inout apparent: U64, inout files: U64) unsafe io -> Bool {
+  var attrs: [U32; 6] = [0u32; 6]
+  attrs[0] = 5u32
+  attrs[1] = 0x80000009u32
+  attrs[4] = 0x201u32
+  let common = 0x80000009u32
+  let file_attrs = 0x201u32
+  var total = 0u64
+  var seen = 0u64
+  var batches = 0
+  loop {
+    let b = buf
+    let c = cap
+    let count = to_int(to_i32(to_u64(std.rt.c_call5(call, fd, std.rt.addr_of(attrs[0usize]), b, c, 8))))
+    if count == 0 {
+      apparent += total
+      files += seen
+      return true
+    }
+    if count < 0 {
+      if darwin_eintr(err_fn) { continue }
+      return false
+    }
+    if count > to_int(c) / 48 { return false }
+    var offset = 0usize
+    for _ in 0..count {
+      if c - offset < 48usize { return false }
+      let entry = ptr_off(b, offset)
+      let size = to_usize(load_u32(entry, 0usize))
+      if size < 48usize || size > c - offset { return false }
+      if load_u32(entry, 4usize) != common || load_u32(entry, 16usize) != file_attrs { return false }
+      if load_u32(entry, 32usize) != 1u32 || load_u32(entry, 24usize) < 24u32 || load_u32(entry, 36usize) != 1u32 { return false }
+      total += load_u64(entry, 40usize)
+      seen += 1u64
+      offset += size
+    }
+    batches += 1
+    if batches == 1 && cap == LEAF_INIT_BUFFER && offset >= 12288usize {
+      let nb = malloc(LEAF_GROW_BUFFER)
+      if std.rt.int_from_ptr(nb) != 0usize {
+        free(buf)
+        buf = nb
+        cap = LEAF_GROW_BUFFER
+      }
+    }
+  }
+}
+
+// Darwin can supply the logical data length and link
+// count for a whole batch of files. Discard the entire tentative sum on a
+// symlink, hardlink, error or unsupported attribute. The ordinary walker
+// then starts from a fresh descriptor, preserving metadata and deduplication.
+@cfg(target_os = "macos")
+fn bulk_sizes(fd: Int, buf: RawPtr, call: RawPtr, openat_fn: RawPtr, close_fn: RawPtr,
+  apply_fn: RawPtr, err_fn: RawPtr, parallel: Bool, inout result: Listing) unsafe io -> Bool {
+  if std.rt.int_from_ptr(call) == 0usize { return false }
+  let capacity = if parallel { ROOT_BUFFER } else { DIRECTORY_BUFFER }
+  // attrlist: bitmap count, common, volume, directory, file, fork.
+  // RETURNED_ATTRS | ERROR | NAME | OBJTYPE, LINKCOUNT | DATALENGTH.
+  var attrs: [U32; 6] = [0u32; 6]
+  attrs[0] = 5u32
+  attrs[1] = 0xa0000009u32
+  attrs[4] = 0x201u32
+  let common = 0xa0000009u32
+  let file_attrs = 0x201u32
+  loop {
+    let count = to_int(to_i32(to_u64(std.rt.c_call5(call, fd, std.rt.addr_of(attrs[0usize]), buf, capacity, 8))))
+    if count == 0 { return true }
+    if count < 0 {
+      if darwin_eintr(err_fn) { continue }
+      return false
+    }
+    // The common attributes end after the vnode type. Directories can
+    // omit both file fields, with the variable name starting at byte 40.
+    if count > to_int(capacity) / 40 { return false }
+    // Each name pointer needs eight bytes per record of at least forty.
+    let batch = parallel && std.rt.int_from_ptr(openat_fn) != 0usize && std.rt.int_from_ptr(close_fn) != 0usize && DIRECTORY_BUFFER >= capacity + capacity / 5usize
+    var dirs = 0usize
+    var subtotal = 0u64
+    var files = 0u64
+    var offset = 0usize
+    for _ in 0..count {
+      if capacity - offset < 40usize { return false }
+      let entry = ptr_off(buf, offset)
+      let size = to_usize(load_u32(entry, 0usize))
+      if size < 40usize || size > capacity - offset { return false }
+      if load_u32(entry, 4usize) != common || load_u32(entry, 24usize) != 0u32 { return false }
+      // length (4), returned attribute set (20), error (4), name ref (8),
+      // vnode type (4), link count (4), data length (8). Packed to 4 bytes.
+      let kind = load_u32(entry, 36usize)
+      if kind == 2u32 {
+        let name_at = 28usize + to_usize(load_u32(entry, 28usize))
+        let n = to_usize(load_u32(entry, 32usize))
+        if name_at < 40usize || name_at >= size || n < 2usize || n > size - name_at { return false }
+        if load_u8(entry, name_at + n - 1usize) != 0u8 { return false }
+        if batch {
+          let addr = std.rt.int_from_ptr(ptr_off(entry, name_at))
+          store_u64(buf, capacity + dirs * 8usize, to_u64(addr))
+          dirs += 1usize
+        } else {
+          let data = heap_alloc(n)
+          copy_bytes(data, ptr_off(entry, name_at), n)
+          let name = str_from_parts(data, n - 1usize)
+          (inout result.items).push(basic(name, 4u8))
+        }
+      } else {
+        if kind != 1u32 || size < 52usize || load_u32(entry, 16usize) != file_attrs { return false }
+        if load_u32(entry, 28usize) < 24u32 || load_u32(entry, 40usize) != 1u32 { return false }
+        subtotal += load_u64(entry, 44usize)
+        files += 1u64
+      }
+      offset += size
+    }
+    result.apparent += subtotal
+    result.files += files
+    if dirs > 0usize && !reduce_children(fd, call, openat_fn, close_fn, apply_fn, err_fn, ptr_off(buf, capacity), dirs, inout result) {
+      return false
+    }
+  }
+}
+
+// dispatch_apply_f is synchronous. Each callback allocates its own SMALL-zone
+// unzeroed scratch buffer, scans a contiguous range of sibling directories for
+// APFS B-tree locality, and writes into a dedicated cache-line-aligned slot.
+// The caller holds the parent fd and all names until every callback returns.
+// No managed Sweat object crosses the callback boundary.
+@cfg(target_os = "macos")
+fn size_worker(context: RawPtr, index: USize) io -> Unit {
+  unsafe {
+    let parent = to_int(load_u64(context, 0usize))
+    let call = std.rt.ptr_from_int(to_usize(load_u64(context, 8usize)))
+    let count = to_usize(load_u64(context, 16usize))
+    let width = to_usize(load_u64(context, 24usize))
+    let names = std.rt.ptr_from_int(to_usize(load_u64(context, 32usize)))
+    let openat_fn = std.rt.ptr_from_int(to_usize(load_u64(context, 40usize)))
+    let close_fn = std.rt.ptr_from_int(to_usize(load_u64(context, 48usize)))
+    let err_fn = std.rt.ptr_from_int(to_usize(load_u64(context, 56usize)))
+    let slot = ptr_off(context, 64usize + index * 64usize)
+    var buf = malloc(LEAF_INIT_BUFFER)
+    if std.rt.int_from_ptr(buf) == 0usize { return }
+    var cap = LEAF_INIT_BUFFER
+    var apparent = 0u64
+    var files = 0u64
+    var i = index
+    while i < count {
+      let name = std.rt.ptr_from_int(to_usize(load_u64(names, i * 8usize)))
+      let fd = darwin_open_dir(openat_fn, err_fn, parent, name)
+      if fd < 0 { free(buf); return }
+      let ok = bulk_sizes_leaves(fd, inout buf, inout cap, call, err_fn, inout apparent, inout files)
+      let closed = darwin_close_fd(close_fn, fd)
+      if !ok || closed < 0 { free(buf); return }
+      i += width
+    }
+    free(buf)
+    store_u64(slot, 8usize, apparent)
+    store_u64(slot, 16usize, files)
+    store_u64(slot, 0usize, 1u64)
+  }
+}
+
+// Keep concurrent APFS readers bounded to 3 lanes; 4+ threads trigger XNU
+// APFS lock contention / lock-holder preemption on virtualized Apple silicon.
+@cfg(target_os = "macos")
+fn reduce_children(fd: Int, call: RawPtr, openat_fn: RawPtr, close_fn: RawPtr, apply_fn: RawPtr,
+  err_fn: RawPtr, names: RawPtr, count: USize, inout result: Listing) unsafe io -> Bool {
+  let jobs = if count < 3usize { count } else { 3usize }
+  var apply = apply_fn
+  if jobs > 1usize && std.rt.int_from_ptr(apply) == 0usize {
+    apply = dlsym(std.rt.ptr_from_int(to_usize(0 - 2)), str_ptr("dispatch_apply_f\0"))
+    if std.rt.int_from_ptr(apply) == 0usize { return false }
+  }
+  let context = malloc(64usize + jobs * 64usize)
+  if std.rt.int_from_ptr(context) == 0usize { return false }
+  store_u64(context, 0usize, to_u64(fd))
+  store_u64(context, 8usize, to_u64(std.rt.int_from_ptr(call)))
+  store_u64(context, 16usize, to_u64(count))
+  store_u64(context, 24usize, to_u64(jobs))
+  store_u64(context, 32usize, to_u64(std.rt.int_from_ptr(names)))
+  store_u64(context, 40usize, to_u64(std.rt.int_from_ptr(openat_fn)))
+  store_u64(context, 48usize, to_u64(std.rt.int_from_ptr(close_fn)))
+  store_u64(context, 56usize, to_u64(std.rt.int_from_ptr(err_fn)))
+  for i in 0usize..jobs { store_u64(context, 64usize + i * 64usize, 0u64) }
+  if jobs == 1usize {
+    size_worker(context, 0usize)
+  } else {
+    let _ = std.rt.c_call4(apply, jobs, 0, context, std.rt.fn_addr(size_worker))
+  }
+  for i in 0usize..jobs {
+    let slot = ptr_off(context, 64usize + i * 64usize)
+    // A failed group discards the entire tentative listing in logical_batch.
+    if load_u64(slot, 0usize) == 0u64 { free(context); return false }
+    result.apparent += load_u64(slot, 8usize)
+    result.files += load_u64(slot, 16usize)
+  }
+  free(context)
+  result.dirs += to_u64(count)
+  true
+}
+
+@cfg(not(target_os = "macos"))
+pub fn logical_summary(path: String) io -> Option[U64] { Option.none }
+
+// Direct single-pass logical byte total for a Darwin directory tree without
+// an upfront fstatat, Walker heap allocation or pthread pool. Returns none
+// for non-directories, symlinks, hardlinks, nested trees or errors so the
+// caller falls back to full traversal.
+@cfg(target_os = "macos")
+pub fn logical_summary(path: String) io -> Option[U64] {
+  let plen = path.len()
+  if plen == 0usize || plen >= 1024usize || path.contains("\0") { return Option.none }
+  if plen > 1usize && path.ends_with("/") { return Option.none }
+  unsafe {
+    let rtld = std.rt.ptr_from_int(to_usize(0 - 2))
+    let openat_fn = dlsym(rtld, str_ptr("openat\0"))
+    let close_fn = dlsym(rtld, str_ptr("close\0"))
+    let bulk_fn = dlsym(rtld, str_ptr("getattrlistbulk\0"))
+    let err_fn = dlsym(rtld, str_ptr("__error\0"))
+    if std.rt.int_from_ptr(openat_fn) == 0usize || std.rt.int_from_ptr(close_fn) == 0usize || std.rt.int_from_ptr(bulk_fn) == 0usize {
+      return Option.none
+    }
+    var cpath: [U8; 1024] = [0u8; 1024]
+    copy_bytes(std.rt.addr_of(cpath[0usize]), str_ptr(path), plen)
+    cpath[plen] = 0u8
+    let fd = darwin_open_dir(openat_fn, err_fn, DARWIN_AT_FDCWD, std.rt.addr_of(cpath[0usize]))
+    if fd < 0 { return Option.none }
+    let buf = malloc(DIRECTORY_BUFFER)
+    if std.rt.int_from_ptr(buf) == 0usize {
+      let _ = darwin_close_fd(close_fn, fd)
+      return Option.none
+    }
+    let empty_fn = std.rt.ptr_from_int(0usize)
+    var result = Listing(items: List.empty(), output: "", disk: 0u64, apparent: 0u64,
+      files: 0u64, dirs: 0u64, links: 0u64, retry: false)
+    let complete = bulk_sizes(fd, buf, bulk_fn, openat_fn, close_fn, empty_fn, err_fn, true, inout result)
+    let closed = darwin_close_fd(close_fn, fd)
+    free(buf)
+    if complete && closed == 0 && result.items.is_empty() {
+      return Option.some(result.apparent)
+    }
+    Option.none
+  }
+}
+
+@cfg(target_os = "macos")
+fn match_name_raw(np: RawPtr, n: USize, ext: RawPtr, ext_len: USize,
+  needle: RawPtr, length: USize, fold: Bool, initial: U8, upper: U8) unsafe -> Bool {
+  if ext_len > 0usize {
+    if n <= ext_len { return false }
+    var i = 0usize
+    while i < ext_len {
+      let c = load_u8(np, n - ext_len + i)
+      let b = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+      if b != load_u8(ext, i) { return false }
+      i += 1usize
+    }
+  }
+  if length > 0usize {
+    if n < length { return false }
+    var start = 0usize
+    let stop = n - length + 1usize
+    while start < stop {
+      let skip = mem_find_byte2(ptr_off(np, start), stop - start, initial, upper)
+      start += skip
+      if start == stop { return false }
+      var j = 1usize
+      while j < length {
+        var c = load_u8(np, start + j)
+        if fold && c >= 65u8 && c <= 90u8 { c += 32u8 }
+        if c != load_u8(needle, j) { break }
+        j += 1usize
+      }
+      if j == length { return true }
+      start += 1usize
+    }
+    return false
+  }
+  true
+}
+
+@cfg(target_os = "macos")
+fn write_all_stdout(ptr: RawPtr, len: USize) unsafe io -> Bool {
+  var sent = 0usize
+  while sent < len {
+    let n = syscall(1, 1, ptr_off(ptr, sent), len - sent)
+    if n == -4 { continue }
+    if n <= 0 { return false }
+    sent += to_usize(n)
+  }
+  true
+}
+
+// Single-threaded streaming Darwin path search via __getdirentries64
+// (VNOP_READDIR). Avoids thread/APFS lock contention on virtualized Apple
+// Silicon and skips fdopendir/fstat/fcntl/per-entry errno overhead. Before
+// writing to stdout, root open/read/EOF are validated transactionally; once
+// validated, arbitrary depth (up to 256), DT_UNKNOWN (via fstatat) and nested
+// open errors are all handled directly without needing fallback.
+@cfg(target_os = "macos")
+const FAST_OUT_BUF: USize = 32768usize
+@cfg(target_os = "macos")
+const FAST_ROOT_BUF: USize = 16384usize
+@cfg(target_os = "macos")
+const FAST_DIR_GROW: USize = 49152usize
+
+@cfg(target_os = "macos")
+fn darwin_errno(err_fn: RawPtr) unsafe -> Int {
+  if std.rt.int_from_ptr(err_fn) == 0usize { return 0 }
+  let ep = std.rt.ptr_from_int(to_usize(to_u64(std.rt.c_call0(err_fn))))
+  if std.rt.int_from_ptr(ep) == 0usize { return 0 }
+  to_int(load_u32(ep, 0usize))
+}
+
+@cfg(target_os = "macos")
+fn darwin_fstatat_kind(inout fstatat_fn: RawPtr, fd: Int, name: RawPtr) unsafe io -> U8 {
+  if std.rt.int_from_ptr(fstatat_fn) == 0usize {
+    let rtld = std.rt.ptr_from_int(to_usize(0 - 2))
+    fstatat_fn = dlsym(rtld, str_ptr("fstatat\0"))
+    if std.rt.int_from_ptr(fstatat_fn) == 0usize { return 0u8 }
+  }
+  var sb: [U64; 18] = [0u64; 18]
+  let rc = to_int(to_i32(to_u64(std.rt.c_call4(fstatat_fn, fd, name, std.rt.addr_of(sb[0usize]), 32))))
+  if rc != 0 { return 0u8 }
+  let mode = load_u32(std.rt.addr_of(sb[0usize]), 4usize) & 65535u32
+  to_u8((mode >> 12u32) & 15u32)
+}
+
+@cfg(target_os = "macos")
+fn emit_path_raw(out_buf: RawPtr, inout out_len: USize, pfx_ptr: RawPtr, pfx_len: USize,
+  name_ptr: RawPtr, name_len: USize, ending: U8) unsafe io -> Bool {
+  let rec = pfx_len + name_len + 1usize
+  if out_len + rec > FAST_OUT_BUF {
+    if out_len > 0usize {
+      if !write_all_stdout(out_buf, out_len) { return false }
+      out_len = 0usize
+    }
+    if rec > FAST_OUT_BUF {
+      var ok = true
+      if pfx_len > 0usize { ok = write_all_stdout(pfx_ptr, pfx_len) }
+      if ok && name_len > 0usize { ok = write_all_stdout(name_ptr, name_len) }
+      var end_byte: [U8; 1] = [ending]
+      if ok { ok = write_all_stdout(std.rt.addr_of(end_byte[0usize]), 1usize) }
+      return ok
+    }
+  }
+  if pfx_len > 0usize { copy_bytes(ptr_off(out_buf, out_len), pfx_ptr, pfx_len) }
+  copy_bytes(ptr_off(out_buf, out_len + pfx_len), name_ptr, name_len)
+  store_u8(out_buf, out_len + pfx_len + name_len, ending)
+  out_len += rec
+  true
+}
+
+@cfg(target_os = "macos")
+fn report_open_error(pfx_ptr: RawPtr, pfx_len: USize, name_ptr: RawPtr, name_len: USize, err: Int) unsafe io -> Unit {
+  let total = pfx_len + name_len
+  let data = heap_alloc(total + 1usize)
+  if pfx_len > 0usize { copy_bytes(data, pfx_ptr, pfx_len) }
+  copy_bytes(ptr_off(data, pfx_len), name_ptr, name_len)
+  store_u8(data, total, 0u8)
+  let display = str_from_parts(data, total)
+  std.io.eprintln("sfd: cannot open {display} (errno {err})")
+}
+
+// Cold recursive fallback for depth >= 3 so streaming fast_paths never aborts
+// on deep directory trees and shares the same stdout buffer.
+@cfg(target_os = "macos")
+fn walk_dents_deep(parent: Int, sub_ptr: RawPtr, sub_len: USize, pfx_ptr: RawPtr, pfx_len: USize,
+  depth: Int, min_depth: Int, max_depth: Int, dents_fn: RawPtr, openat_fn: RawPtr, close_fn: RawPtr,
+  err_fn: RawPtr, inout fstatat_fn: RawPtr, ext_ptr: RawPtr, ext_len: USize, lit_ptr: RawPtr,
+  lit_len: USize, fold: Bool, initial: U8, upper: U8, kind: U8, ending: U8, hidden: Bool,
+  out_buf: RawPtr, inout out_len: USize, inout written: Bool, inout failed: Bool) unsafe io -> Unit {
+  let cfd = darwin_open_dir(openat_fn, err_fn, parent, sub_ptr)
+  if cfd < 0 {
+    report_open_error(pfx_ptr, pfx_len, sub_ptr, sub_len, darwin_errno(err_fn))
+    failed = true
+    return
+  }
+  let buf = malloc(LEAF_INIT_BUFFER)
+  if std.rt.int_from_ptr(buf) == 0usize {
+    let _ = darwin_close_fd(close_fn, cfd)
+    failed = true
+    return
+  }
+  let dplen = pfx_len + sub_len + 1usize
+  var stack_pfx: [U8; 1024] = [0u8; 1024]
+  var heap_pfx = std.rt.ptr_from_int(0usize)
+  var next_pfx = std.rt.addr_of(stack_pfx[0usize])
+  if dplen > 1024usize {
+    heap_pfx = malloc(dplen)
+    if std.rt.int_from_ptr(heap_pfx) == 0usize {
+      free(buf)
+      let _ = darwin_close_fd(close_fn, cfd)
+      failed = true
+      return
+    }
+    next_pfx = heap_pfx
+  }
+  if pfx_len > 0usize { copy_bytes(next_pfx, pfx_ptr, pfx_len) }
+  copy_bytes(ptr_off(next_pfx, pfx_len), sub_ptr, sub_len)
+  store_u8(next_pfx, pfx_len + sub_len, 47u8)
+
+  var base = 0u64
+  loop {
+    let rc = to_int(to_u64(std.rt.c_call4(dents_fn, cfd, buf, LEAF_INIT_BUFFER, std.rt.addr_of(base))))
+    if rc == 0 { break }
+    if rc < 0 {
+      if darwin_eintr(err_fn) { continue }
+      report_open_error(pfx_ptr, pfx_len, sub_ptr, sub_len, darwin_errno(err_fn))
+      failed = true
+      break
+    }
+    let limit = to_usize(rc)
+    if limit > LEAF_INIT_BUFFER { failed = true; break }
+    var pos = 0usize
+    while pos < limit {
+      if limit - pos <= 21usize { failed = true; break }
+      let ino = load_u64(buf, pos)
+      let fields = load_u32(buf, pos + 16usize)
+      let reclen = to_usize(fields & 65535u32)
+      let n = to_usize(fields >> 16u32)
+      if reclen <= 21usize || reclen > limit - pos || n == 0usize || n >= reclen - 21usize {
+        failed = true
+        break
+      }
+      var dtype = load_u8(buf, pos + 20usize)
+      let np = ptr_off(buf, pos + 21usize)
+      if load_u8(np, n) != 0u8 { failed = true; break }
+      pos += reclen
+      if ino == 0u64 { continue }
+      let dot = load_u8(np, 0usize) == 46u8
+      if dot && (n == 1usize || (n == 2usize && load_u8(np, 1usize) == 46u8)) { continue }
+      if dot && !hidden { continue }
+      if dtype == 0u8 { dtype = darwin_fstatat_kind(inout fstatat_fn, cfd, np) }
+      if dtype == 4u8 {
+        if depth < max_depth && depth < 256 {
+          walk_dents_deep(cfd, np, n, next_pfx, dplen, depth + 1, min_depth, max_depth,
+            dents_fn, openat_fn, close_fn, err_fn, inout fstatat_fn, ext_ptr, ext_len,
+            lit_ptr, lit_len, fold, initial, upper, kind, ending, hidden,
+            out_buf, inout out_len, inout written, inout failed)
+          if !written { break }
+        }
+        continue
+      }
+      if depth < min_depth || dtype != kind { continue }
+      if !match_name_raw(np, n, ext_ptr, ext_len, lit_ptr, lit_len, fold, initial, upper) { continue }
+      written = emit_path_raw(out_buf, inout out_len, next_pfx, dplen, np, n, ending)
+      if !written { break }
+    }
+    if !written { break }
+  }
+  if std.rt.int_from_ptr(heap_pfx) != 0usize { free(heap_pfx) }
+  free(buf)
+  let _ = darwin_close_fd(close_fn, cfd)
+}
+
+@cfg(not(target_os = "macos"))
+pub fn fast_paths(path: String, prefix: String, extension: String, ending: U8, kind: U8,
+  hidden: Bool, literal: String, fold: Bool, min_depth: Int, max_depth: Int) io -> Option[Int] { Option.none }
+
+@cfg(target_os = "macos")
+pub fn fast_paths(path: String, prefix: String, extension: String, ending: U8, kind: U8,
+  hidden: Bool, literal: String, fold: Bool, min_depth: Int, max_depth: Int) io -> Option[Int] {
+  let plen = path.len()
+  let prefix_len = prefix.len()
+  if plen == 0usize || plen >= 1024usize || path.contains("\0") { return Option.none }
+  if prefix_len > 512usize || min_depth < 1 || max_depth < 1 { return Option.none }
+  if kind != 8u8 && kind != 10u8 { return Option.none }
+  unsafe {
+    let rtld = std.rt.ptr_from_int(to_usize(0 - 2))
+    let openat_fn = dlsym(rtld, str_ptr("openat\0"))
+    let close_fn = dlsym(rtld, str_ptr("close\0"))
+    var dents_fn = dlsym(rtld, str_ptr("__getdirentries64\0"))
+    if std.rt.int_from_ptr(dents_fn) == 0usize {
+      dents_fn = dlsym(rtld, str_ptr("getdirentries64\0"))
+    }
+    let err_fn = dlsym(rtld, str_ptr("__error\0"))
+    if std.rt.int_from_ptr(openat_fn) == 0usize || std.rt.int_from_ptr(close_fn) == 0usize || std.rt.int_from_ptr(dents_fn) == 0usize {
+      return Option.none
+    }
+    var cpath: [U8; 1024] = [0u8; 1024]
+    copy_bytes(std.rt.addr_of(cpath[0usize]), str_ptr(path), plen)
+    cpath[plen] = 0u8
+    let fd = darwin_open_dir(openat_fn, err_fn, DARWIN_AT_FDCWD, std.rt.addr_of(cpath[0usize]))
+    if fd < 0 { return Option.none }
+    // Keep all initial buffers within macOS 15 xzone_malloc's 32 KiB small zone.
+    // Layout of root_buf (32 KiB): [0..16384) dirents, [16384..27296) up to 682
+    // (ptr, len) dir entries, [28672..32768) page-aligned 4 KiB EOF probe.
+    let root_buf = malloc(FAST_OUT_BUF)
+    if std.rt.int_from_ptr(root_buf) == 0usize {
+      let _ = darwin_close_fd(close_fn, fd)
+      return Option.none
+    }
+    var base = 0u64
+    var nr = 0
+    loop {
+      nr = to_int(to_u64(std.rt.c_call4(dents_fn, fd, root_buf, FAST_ROOT_BUF, std.rt.addr_of(base))))
+      if nr >= 0 || !darwin_eintr(err_fn) { break }
+    }
+    if nr == 0 {
+      let closed = darwin_close_fd(close_fn, fd)
+      free(root_buf)
+      if closed == 0 { return Option.some(0) }
+      return Option.none
+    }
+    if nr < 0 || to_usize(nr) > FAST_ROOT_BUF {
+      let _ = darwin_close_fd(close_fn, fd)
+      free(root_buf)
+      return Option.none
+    }
+    var more = 0
+    loop {
+      more = to_int(to_u64(std.rt.c_call4(dents_fn, fd, ptr_off(root_buf, 28672usize), 4096usize, std.rt.addr_of(base))))
+      if more >= 0 || !darwin_eintr(err_fn) { break }
+    }
+    if more != 0 {
+      let _ = darwin_close_fd(close_fn, fd)
+      free(root_buf)
+      return Option.none
+    }
+    let out_buf = malloc(FAST_OUT_BUF)
+    if std.rt.int_from_ptr(out_buf) == 0usize {
+      let _ = darwin_close_fd(close_fn, fd)
+      free(root_buf)
+      return Option.none
+    }
+    var dir_cap = LEAF_INIT_BUFFER
+    var dir_buf = malloc(dir_cap)
+    if std.rt.int_from_ptr(dir_buf) == 0usize {
+      free(out_buf)
+      let _ = darwin_close_fd(close_fn, fd)
+      free(root_buf)
+      return Option.none
+    }
+
+    let limit = to_usize(nr)
+    let ext_ptr = str_ptr(extension)
+    let ext_len = extension.len()
+    let lit_ptr = str_ptr(literal)
+    let lit_len = literal.len()
+    let initial = if lit_len == 0usize { 0u8 } else { literal.byte_at(0usize) }
+    let upper = if fold && initial >= 97u8 && initial <= 122u8 { initial - 32u8 } else { initial }
+    let prefix_ptr = str_ptr(prefix)
+    var fstatat_fn = std.rt.ptr_from_int(0usize)
+    var out_len = 0usize
+    var dirs = 0usize
+    var pos = 0usize
+    var written = true
+    var failed = false
+    var parse_ok = true
+    var root_flushed = false
+    while pos < limit {
+      if limit - pos <= 21usize { parse_ok = false; break }
+      let ino = load_u64(root_buf, pos)
+      let fields = load_u32(root_buf, pos + 16usize)
+      let reclen = to_usize(fields & 65535u32)
+      let n = to_usize(fields >> 16u32)
+      if reclen <= 21usize || reclen > limit - pos || n == 0usize || n >= reclen - 21usize {
+        parse_ok = false
+        break
+      }
+      var dtype = load_u8(root_buf, pos + 20usize)
+      let np = ptr_off(root_buf, pos + 21usize)
+      if load_u8(np, n) != 0u8 { parse_ok = false; break }
+      pos += reclen
+      if ino == 0u64 { continue }
+      let dot = load_u8(np, 0usize) == 46u8
+      if dot && (n == 1usize || (n == 2usize && load_u8(np, 1usize) == 46u8)) { continue }
+      if dot && !hidden { continue }
+      if dtype == 0u8 { dtype = darwin_fstatat_kind(inout fstatat_fn, fd, np) }
+      if dtype == 4u8 {
+        if max_depth >= 2 {
+          if dirs >= 682usize { parse_ok = false; break }
+          store_u64(root_buf, FAST_ROOT_BUF + dirs * 16usize, to_u64(std.rt.int_from_ptr(np)))
+          store_u64(root_buf, FAST_ROOT_BUF + dirs * 16usize + 8usize, to_u64(n))
+          dirs += 1usize
+        }
+      } else if min_depth <= 1 && dtype == kind {
+        if !match_name_raw(np, n, ext_ptr, ext_len, lit_ptr, lit_len, fold, initial, upper) { continue }
+        if out_len + prefix_len + n + 1usize > FAST_OUT_BUF { root_flushed = true }
+        written = emit_path_raw(out_buf, inout out_len, prefix_ptr, prefix_len, np, n, ending)
+        if !written { break }
+      }
+    }
+    if !parse_ok {
+      free(dir_buf)
+      free(out_buf)
+      let _ = darwin_close_fd(close_fn, fd)
+      free(root_buf)
+      if root_flushed { return Option.some(1) }
+      return Option.none
+    }
+
+    var pfx: [U8; 1024] = [0u8; 1024]
+    let pfx_ptr = std.rt.addr_of(pfx[0usize])
+    if prefix_len > 0usize { copy_bytes(pfx_ptr, prefix_ptr, prefix_len) }
+    var i = 0usize
+    while written && i < dirs {
+      let sub_ptr = std.rt.ptr_from_int(to_usize(load_u64(root_buf, FAST_ROOT_BUF + i * 16usize)))
+      let sub_len = to_usize(load_u64(root_buf, FAST_ROOT_BUF + i * 16usize + 8usize))
+      if prefix_len + sub_len + 1usize > 1024usize {
+        walk_dents_deep(fd, sub_ptr, sub_len, prefix_ptr, prefix_len, 2, min_depth, max_depth,
+          dents_fn, openat_fn, close_fn, err_fn, inout fstatat_fn, ext_ptr, ext_len,
+          lit_ptr, lit_len, fold, initial, upper, kind, ending, hidden,
+          out_buf, inout out_len, inout written, inout failed)
+        i += 1usize
+        continue
+      }
+      copy_bytes(ptr_off(pfx_ptr, prefix_len), sub_ptr, sub_len)
+      store_u8(pfx_ptr, prefix_len + sub_len, 47u8)
+      let dplen = prefix_len + sub_len + 1usize
+      let cfd = darwin_open_dir(openat_fn, err_fn, fd, sub_ptr)
+      if cfd < 0 {
+        report_open_error(prefix_ptr, prefix_len, sub_ptr, sub_len, darwin_errno(err_fn))
+        failed = true
+        i += 1usize
+        continue
+      }
+      var cbase = 0u64
+      var batches = 0
+      loop {
+        let rc = to_int(to_u64(std.rt.c_call4(dents_fn, cfd, dir_buf, dir_cap, std.rt.addr_of(cbase))))
+        if rc == 0 { break }
+        if rc < 0 {
+          if darwin_eintr(err_fn) { continue }
+          report_open_error(prefix_ptr, prefix_len, sub_ptr, sub_len, darwin_errno(err_fn))
+          failed = true
+          break
+        }
+        let climit = to_usize(rc)
+        if climit > dir_cap { failed = true; break }
+        var cpos = 0usize
+        while cpos < climit {
+          if climit - cpos <= 21usize { failed = true; break }
+          let ino = load_u64(dir_buf, cpos)
+          let fields = load_u32(dir_buf, cpos + 16usize)
+          let reclen = to_usize(fields & 65535u32)
+          let n = to_usize(fields >> 16u32)
+          if reclen <= 21usize || reclen > climit - cpos || n == 0usize || n >= reclen - 21usize {
+            failed = true
+            break
+          }
+          var dtype = load_u8(dir_buf, cpos + 20usize)
+          let np = ptr_off(dir_buf, cpos + 21usize)
+          if load_u8(np, n) != 0u8 { failed = true; break }
+          cpos += reclen
+          if ino == 0u64 { continue }
+          let dot = load_u8(np, 0usize) == 46u8
+          if dot && (n == 1usize || (n == 2usize && load_u8(np, 1usize) == 46u8)) { continue }
+          if dot && !hidden { continue }
+          if dtype == 0u8 { dtype = darwin_fstatat_kind(inout fstatat_fn, cfd, np) }
+          if dtype == 4u8 {
+            if max_depth >= 3 {
+              walk_dents_deep(cfd, np, n, pfx_ptr, dplen, 3, min_depth, max_depth,
+                dents_fn, openat_fn, close_fn, err_fn, inout fstatat_fn, ext_ptr, ext_len,
+                lit_ptr, lit_len, fold, initial, upper, kind, ending, hidden,
+                out_buf, inout out_len, inout written, inout failed)
+              if !written { break }
+            }
+            continue
+          }
+          if min_depth > 2 || dtype != kind { continue }
+          if !match_name_raw(np, n, ext_ptr, ext_len, lit_ptr, lit_len, fold, initial, upper) { continue }
+          let rec = dplen + n + 1usize
+          if out_len + rec > FAST_OUT_BUF {
+            written = emit_path_raw(out_buf, inout out_len, pfx_ptr, dplen, np, n, ending)
+            if !written { break }
+            continue
+          }
+          copy_bytes(ptr_off(out_buf, out_len), pfx_ptr, dplen)
+          copy_bytes(ptr_off(out_buf, out_len + dplen), np, n)
+          store_u8(out_buf, out_len + dplen + n, ending)
+          out_len += rec
+        }
+        if !written { break }
+        batches += 1
+        if batches == 1 && dir_cap == LEAF_INIT_BUFFER && climit >= 12288usize {
+          let nb = malloc(FAST_DIR_GROW)
+          if std.rt.int_from_ptr(nb) != 0usize {
+            free(dir_buf)
+            dir_buf = nb
+            dir_cap = FAST_DIR_GROW
+          }
+        }
+      }
+      let _ = darwin_close_fd(close_fn, cfd)
+      i += 1usize
+    }
+    let _ = darwin_close_fd(close_fn, fd)
+    free(dir_buf)
+    free(root_buf)
+    if written && out_len > 0usize { written = write_all_stdout(out_buf, out_len) }
+    free(out_buf)
+    if !written { return Option.some(2) }
+    if failed { return Option.some(1) }
+    Option.some(0)
+  }
+}
+
+@cfg(not(target_os = "macos"))
+fn logical_batch(path: String, inout walker: Walker, parallel: Bool) io -> Option[Listing] { Option.none }
+
+@cfg(target_os = "macos")
+fn logical_batch(path: String, inout walker: Walker, parallel: Bool) io -> Option[Listing] {
+  if path.contains("\0") { return Option.none }
+  let fd = walker.open_directory(path)
+  if fd < 0 { return Option.none }
+  var result = Listing(items: List.empty(), output: "", disk: 0u64, apparent: 0u64,
+    files: 0u64, dirs: 0u64, links: 0u64, retry: false)
+  let _ = resolve_bulk(inout walker)
+  let complete = unsafe { bulk_sizes(fd, walker.buf, walker.bulk, walker.openat_fn, walker.close_fn, walker.apply_fn, walker.err_fn, parallel, inout result) }
+  let _ = unsafe { syscall(CLOSE, fd) }
+  if complete { return Option.some(result) }
+  Option.none
+}
+
+@cfg(not(target_os = "macos"))
+fn resolve_bulk(inout walker: Walker) io -> Bool { false }
+
+@cfg(target_os = "macos")
+fn resolve_bulk(inout walker: Walker) io -> Bool {
+  let unset = unsafe { std.rt.int_from_ptr(walker.bulk) == 0usize }
+  if unset {
+    unsafe {
+      let rtld = std.rt.ptr_from_int(to_usize(0 - 2))
+      walker.bulk = dlsym(rtld, str_ptr("getattrlistbulk\0"))
+      walker.openat_fn = dlsym(rtld, str_ptr("openat\0"))
+      walker.close_fn = dlsym(rtld, str_ptr("close\0"))
+      walker.apply_fn = dlsym(rtld, str_ptr("dispatch_apply_f\0"))
+      walker.err_fn = dlsym(rtld, str_ptr("__error\0"))
+    }
+  }
+  unsafe { std.rt.int_from_ptr(walker.bulk) != 0usize }
+}
+
 // Reuse syscall scratch space for the lifetime of a worker. No pointers
 // into it escape the read call.
 pub resource struct Walker {
+  parent: Int
+  prefix: String
+  bulk: RawPtr
+  openat_fn: RawPtr
+  close_fn: RawPtr
+  apply_fn: RawPtr
+  err_fn: RawPtr
   buf: RawPtr
   sb: RawPtr
 }
 
 impl Drop for Walker {
   fn drop(inout self) io -> Unit {
-    unsafe { heap_free(self.buf) }
-    unsafe { heap_free(self.sb) }
+    if self.parent >= 0 { let _ = unsafe { syscall(CLOSE, self.parent) } }
+    unsafe { free_scratch(self.buf) }
+    unsafe { free_scratch(self.sb) }
   }
 }
 
@@ -119,6 +940,7 @@ pub struct Listing {
   pub disk: U64
   pub apparent: U64
   pub files: U64
+  pub dirs: U64
   pub links: U64
   pub retry: Bool
 }
@@ -133,20 +955,55 @@ struct Mode {
   hidden: Bool
   prefix: String
   extension: String
+  literal: String
+  fold: Bool
   ending: U8
   kind: U8
 }
 
 fn normal(full: Bool) -> Mode {
   Mode(full: full, reduce: false, one_fs: false, device: 0u64, pack: false,
-    ignore: false, hidden: false, prefix: "", extension: "", ending: 10u8, kind: 0u8)
+    ignore: false, hidden: false, prefix: "", extension: "", literal: "", fold: false, ending: 10u8, kind: 0u8)
 }
 
 impl Walker {
   pub fn new() -> Walker {
-    let buf = unsafe { heap_alloc(32768usize) }
-    let sb = unsafe { heap_alloc(256usize) }
-    Walker(buf: buf, sb: sb)
+    let buf = unsafe { alloc_scratch(DIRECTORY_BUFFER) }
+    let sb = unsafe { alloc_scratch(256usize) }
+    let empty = unsafe { std.rt.ptr_from_int(0usize) }
+    Walker(parent: -100, prefix: "", bulk: empty, openat_fn: empty, close_fn: empty, apply_fn: empty, err_fn: empty, buf: buf, sb: sb)
+  }
+
+  // Pin a parent while processing siblings. Keep the display path intact
+  // and preserve O_NOFOLLOW on every child directory open.
+  pub fn pin_parent(inout self, path: String) io -> Unit {
+    let slash = path.last_index_of("/") else 0usize
+    if slash == 0usize || path.contains("\0") { return }
+    if self.parent >= 0 && slash+1usize == self.prefix.len() && path.starts_with(self.prefix) { return }
+    let cp = unsafe { cstr_alloc(path.slice(0usize,slash)) }
+    let fd = unsafe { syscall(OPENAT, -100, cp, DIR_FLAGS, 0) }
+    unsafe { heap_free(cp) }
+    if self.parent >= 0 { let _ = unsafe { syscall(CLOSE, self.parent) } }
+    self.parent = fd
+    self.prefix = path.slice(0usize,slash+1usize)
+  }
+
+  fn open_directory(ref self, path: String) io -> Int {
+    var parent = -100
+    var start = 0usize
+    if self.parent >= 0 && path.len() > self.prefix.len() && path.starts_with(self.prefix) {
+      let n = self.prefix.len()
+      let rest = path.len() - n
+      let slash = unsafe { mem_find_byte(ptr_off(str_ptr(path),n),rest,47u8) }
+      if slash == rest {
+        parent = self.parent
+        start = n
+      }
+    }
+    let cp = unsafe { cstr_alloc(path) }
+    let fd = unsafe { syscall(OPENAT, parent, ptr_off(cp,start), DIR_FLAGS, 0) }
+    unsafe { heap_free(cp) }
+    fd
   }
 
   pub fn list(inout self, path: String, full: Bool) io fails String -> List[Entry] {
@@ -164,11 +1021,33 @@ impl Walker {
     (inout self).read(path, mode)?
   }
 
+  // Like totals, except only the apparent byte count is requested.
+  pub fn logical_sizes(inout self, path: String) io fails String -> Listing {
+    (inout self).logical_tree(path, false)?
+  }
+
+  pub fn logical_tree(inout self, path: String, parallel: Bool) io fails String -> Listing {
+    match logical_batch(path, inout self, parallel) {
+      .some(listing) { return listing }
+      .none {}
+    }
+    (inout self).totals(path, false, 0u64)?
+  }
+
   // Pack ordinary filenames directly into output. A local ignore file
   // invalidates the speculative listing before any data reaches stdout.
   pub fn paths(inout self, path: String, prefix: String, extension: String, ending: U8, kind: U8, hidden: Bool, ignore: Bool) io fails String -> Listing {
+    (inout self).matching_paths(path, prefix, extension, ending, kind, hidden, ignore, "", false)?
+  }
+
+  // Match a fixed basename pattern while directory entries are still borrowed.
+  // For folded matches the caller supplies a lower-case needle.
+  pub fn matching_paths(inout self, path: String, prefix: String, extension: String, ending: U8,
+    kind: U8, hidden: Bool, ignore: Bool, literal: String, fold: Bool) io fails String -> Listing {
     var mode = normal(false)
     mode.pack = true
+    mode.literal = literal
+    mode.fold = fold
     mode.prefix = prefix
     mode.extension = extension
     mode.ending = ending
@@ -180,60 +1059,90 @@ impl Walker {
 
   fn read(inout self, path: String, ref mode: Mode) io fails String -> Listing {
     if path.contains("\0") { fail "invalid path" }
-    let cp = unsafe { cstr_alloc(path) }
-    let fd = unsafe { syscall(OPENAT, -100, cp, DIR_FLAGS, 0) }
-    unsafe { heap_free(cp) }
+    let fd = self.open_directory(path)
     if fd < 0 { fail "cannot open {path} (errno {0 - fd})" }
     let buf = self.buf
     let sb = self.sb
     var result = Listing(items: List.empty(), output: "", disk: 0u64, apparent: 0u64,
-      files: 0u64, links: 0u64, retry: false)
+      files: 0u64, dirs: 0u64, links: 0u64, retry: false)
     var cap = 0usize
     var used = 0usize
     var out = buf
     let prefix = mode.prefix
     let plen = prefix.len()
     let extension = mode.extension
+    let literal = mode.literal
+    let length = literal.len()
+    let needle = unsafe { str_ptr(literal) }
+    let initial = if length == 0usize { 0u8 } else { literal.byte_at(0usize) }
+    let upper = if mode.fold && initial >= 97u8 && initial <= 122u8 { initial - 32u8 } else { initial }
     let ext_len = extension.len()
     let ext = unsafe { str_ptr(extension) }
+    // A packed path search needs only names and vnode types. Darwin can
+    // return both without translating every record into a Linux dirent.
+    // On incomplete batches the caller retries the entire directory with
+    // the ordinary listing path before committing any matches.
+    let bulk = mode.pack && resolve_bulk(inout self)
+    var attrs: [U32; 6] = [0u32; 6]
+    attrs[0] = 5u32
+    attrs[1] = 0xa0000009u32
     var error_code = 0
     loop {
-      let nr = unsafe { syscall(GETDENTS, fd, buf, 32768usize) }
-      if nr == -4 {
-        continue
+      var limit = DIRECTORY_BUFFER
+      var left = 0
+      if bulk {
+        let count = unsafe { to_int(to_i32(to_u64(std.rt.c_call5(self.bulk,fd,std.rt.addr_of(attrs[0usize]),buf,DIRECTORY_BUFFER,8)))) }
+        if count == 0 { break }
+        if count < 0 || count > to_int(DIRECTORY_BUFFER) / 42 { result.retry = true; break }
+        left = count
+      } else {
+        let nr = unsafe { syscall(GETDENTS, fd, buf, DIRECTORY_BUFFER) }
+        if nr == -4 { continue }
+        if nr <= 0 { error_code = nr; break }
+        limit = to_usize(nr)
       }
-      if nr <= 0 {
-        error_code = nr
-        break
-      }
-      let limit = to_usize(nr)
       var pos = 0usize
-      while pos < limit {
-        if limit - pos < 20usize {
-          error_code = -5
-          break
-        }
-        let lo = unsafe { load_u8(buf, pos + 16usize) }
-        let hi = unsafe { load_u8(buf, pos + 17usize) }
-        let len = to_usize(lo) + 256usize * to_usize(hi)
-        if len < 20usize || len > limit - pos {
-          error_code = -5
-          break
-        }
-        let kind = unsafe { load_u8(buf, pos + 18usize) }
-        let np = unsafe { ptr_off(buf, pos + 19usize) }
-        pos += len
+      while (bulk && left > 0) || (!bulk && pos < limit) {
+        var kind = 0u8
+        var np = buf
         var n = 0usize
-        while n < len - 19usize {
-          let c = unsafe { load_u8(np, n) }
-          if c == 0u8 {
+        if bulk {
+          if limit - pos < 42usize { result.retry = true; break }
+          let entry = unsafe { ptr_off(buf,pos) }
+          let size = unsafe { to_usize(load_u32(entry,0usize)) }
+          let valid = unsafe { load_u32(entry,4usize) == attrs[1] && load_u32(entry,24usize) == 0u32 }
+          let name = unsafe { 28usize + to_usize(load_u32(entry,28usize)) }
+          let bytes = unsafe { to_usize(load_u32(entry,32usize)) }
+          if !valid || size > limit-pos || name < 40usize || name >= size || bytes < 2usize || bytes > size-name {
+            result.retry = true
             break
           }
-          n += 1usize
-        }
-        if n == len - 19usize {
-          error_code = -5
-          break
+          let base = unsafe { ptr_off(entry,name) }
+          np = base
+          n = bytes-1usize
+          let zero = unsafe { load_u8(np,n) }
+          if zero != 0u8 { result.retry = true; break }
+          let vnode = unsafe { load_u32(entry,36usize) }
+          if vnode == 1u32 { kind = 8u8 }
+          else if vnode == 2u32 { kind = 4u8 }
+          else if vnode == 5u32 { kind = 10u8 }
+          // Unknown file types use the existing metadata path below.
+          pos += size
+          left -= 1
+        } else {
+          if limit - pos < 20usize { error_code = -5; break }
+          let lo = unsafe { load_u8(buf, pos + 16usize) }
+          let hi = unsafe { load_u8(buf, pos + 17usize) }
+          let len = to_usize(lo) + 256usize * to_usize(hi)
+          if len < 20usize || len > limit - pos { error_code = -5; break }
+          let ty = unsafe { load_u8(buf, pos + 18usize) }
+          kind = ty
+          let base = unsafe { ptr_off(buf, pos + 19usize) }
+          np = base
+          pos += len
+          let namelen = unsafe { mem_find_byte(np, len - 19usize, 0u8) }
+          if namelen == len - 19usize { error_code = -5; break }
+          n = namelen
         }
         let dot = unsafe { load_u8(np, 0usize) == 46u8 }
         let parent = unsafe { n == 2usize && load_u8(np, 1usize) == 46u8 }
@@ -285,6 +1194,31 @@ impl Walker {
                 i += 1usize
               }
               if i < ext_len { continue }
+            }
+            if length > 0usize {
+              if n < length { continue }
+              var start = 0usize
+              var found = false
+              let stop = n - length + 1usize
+              while start < stop {
+                let skip = unsafe { mem_find_byte2(ptr_off(np,start),stop-start,initial,upper) }
+                start += skip
+                if start == stop { break }
+                var j = 1usize
+                while j < length {
+                  var c = unsafe { load_u8(np, start + j) }
+                  if mode.fold && c >= 65u8 && c <= 90u8 { c += 32u8 }
+                  let expected = unsafe { load_u8(needle, j) }
+                  if c != expected { break }
+                  j += 1usize
+                }
+                if j == length {
+                  found = true
+                  break
+                }
+                start += 1usize
+              }
+              if !found { continue }
             }
             // Reserve a spare byte for the terminal NUL of the owned String.
             let need = used + plen + n + 2usize

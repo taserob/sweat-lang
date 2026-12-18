@@ -205,6 +205,29 @@ def main():
                 od.stderr or od.stdout[:500],
             )
 
+        # Keep the desktop import table small, including on threaded targets.
+        desktop = os.path.join(td, "desktop_app")
+        result = run_cmd([compiler, "build", os.path.join(ROOT, "examples", "hello"),
+                          "--desktop-runtime", "--target", "macos-aarch64", "-g", "--no-cache", "-o", desktop, "--human"])
+        check(result.returncode == 0, "build desktop runtime for macOS", result.stderr)
+        if result.returncode == 0:
+            fixups = run_cmd([LLVM_OBJDUMP, "--macho", "--chained-fixups", desktop])
+            check(fixups.returncode == 0 and "imports_count  = 13" in fixups.stdout
+                  and "(_dlsym)" in fixups.stdout and "(_calloc)" in fixups.stdout,
+                  "desktop Mach-O keeps only the base GOT at launch", fixups.stderr)
+
+            stripped = os.path.join(td, "desktop_stripped")
+            result = run_cmd([compiler, "build", os.path.join(ROOT, "examples", "hello"),
+                              "--desktop-runtime", "--target", "macos-aarch64", "--strip",
+                              "--no-cache", "-o", stripped, "--human"])
+            check(result.returncode == 0, "build stripped desktop executable", result.stderr)
+            if result.returncode == 0:
+                symbols = run_cmd([LLVM_OBJDUMP, "--macho", "--syms", stripped])
+                check(symbols.returncode == 0 and "_main" in symbols.stdout
+                      and "_dlopen" in symbols.stdout and "_SW_alloc" not in symbols.stdout
+                      and os.path.getsize(stripped) < os.path.getsize(desktop),
+                      "strip removes local names and preserves the entry and imports", symbols.stderr)
+
         # 3. Live Linux execution (std.gui + std.pty + std.sandbox)
         print("\n=== 3. Live Linux Execution (std.gui + std.pty + std.sandbox, zero-libc PIE) ===")
         lf = os.path.join(td, "linux_app.swt")

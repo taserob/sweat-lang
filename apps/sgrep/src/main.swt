@@ -9,7 +9,7 @@ use std.thread (Thread, SyncChannel, AtomicInt, cpu_count)
 use sgrep.sys (
   Buf, DirEnt, open_read, open_at, read_dir_fd, AT_FDCWD, read_all, read_sized, read_some, read_at, close_fd, read_dir, stat_empty,
   stat_path, write_str, write_buf, exit_now, fd_mode, errno_message,
-  isatty, S_IFMT, S_IFDIR, DT_UNKNOWN, DT_DIR, DT_REG, fstat_fd, S_IFREG, S_IFIFO, S_IFSOCK, getcwd, component_path_before
+  isatty, darwin_gcd_count, S_IFMT, S_IFDIR, DT_UNKNOWN, DT_DIR, DT_REG, fstat_fd, S_IFREG, S_IFIFO, S_IFSOCK, getcwd, component_path_before
 )
 
 struct CapturePart {
@@ -110,7 +110,7 @@ struct WalkJob {
 }
 
 struct WorkerJob {
-  discovered: Bool
+  files: List[FileInput]
   walk: WalkJob
   walking: Bool
   sequence: USize
@@ -1607,10 +1607,18 @@ fn fixed_hits(
   (count, cursor)
 }
 
-/* Count-style search in 256 KiB reads. Unlimited literal occurrence counts
+@cfg(target_os = "macos")
+const STDIN_READ: USize = 65536usize
+@cfg(not(target_os = "macos"))
+const STDIN_READ: USize = 262144usize
+
+/* Count-style search in bounded reads. Unlimited literal occurrence counts
    can ignore line boundaries because no literal contains a newline. */
 fn search_stream(fd: Int, path: String, kind: Int, inout s: Search) io -> Unit {
-  var data = Buf.new(524288usize)
+  let window = if fd == 0 { STDIN_READ } else { 262144usize }
+  let fixed = window < 262144usize
+  let capacity = if fixed { window * 2usize } else { window }
+  var data = Buf.new_raw(capacity)
   var count = 0
   var overlap = 0usize
   if s.opts.mode == 6 {
@@ -1618,21 +1626,52 @@ fn search_stream(fd: Int, path: String, kind: Int, inout s: Search) io -> Unit {
       if p.len() > overlap { overlap = p.len() - 1usize }
     }
   }
-  var unused = Buf.new(16usize)
+  var scratch = Buf.new(16usize)
+  var cycle_hits = 0
   loop {
     let old_len = data.len()
-    let rc = read_some(fd, inout data, 262144usize)
+    // Match Darwin's 16 KiB PIPE_SIZE / st_blksize when verifying repeated
+    // input so producer writes and consumer reads stay 1:1 without partial-page
+    // splits. Amortize read calls at 64 KiB on irregular text.
+    // Both Darwin windows leave separate room for incomplete records.
+    let room = if fixed && s.opts.mode == 3 && scratch.len() > 0usize { 16384usize }
+      else if !fixed && old_len < window / 2usize { window - old_len } else { window }
+    let rc = read_some(fd, inout data, room)
     if rc < 0 {
       search_error(path + ": " + errno_message(rc), inout s)
       return
     }
-    if !s.opts.text && data.find_byte(old_len, data.len(), 0u8) < data.len() { return }
+    // A verified cycle covers the unfinished tail as well, so a single
+    // cycle suffices for binary detection. Count only complete lines.
+    if kind == 0 && s.opts.mode == 3 && s.opts.max < 0 && data.len() >= 4096usize {
+      // Only reuse the count if the whole block matches the previous
+      // newline-terminated sample. On a change, start discovery afresh.
+      if !data.repeats(scratch) {
+        (inout scratch).clear()
+        let period = data.period()
+        if period != 0usize {
+          if !s.opts.text && data.find_byte(0usize, period, 0u8) < period { return }
+          cycle_hits = count_lines(data, period, kind, inout s, -1)
+          (inout scratch).push_slice(data,0usize,period)
+        }
+      }
+      let period = scratch.len()
+      if period != 0usize {
+        let cycles = data.len() / period
+        count += cycle_hits * to_int(cycles)
+        // The verified partial tail equals the prefix byte for byte.
+        // Preserve it in place for the next read.
+        (inout data).truncate(data.len() - cycles * period)
+        if rc != 0 { continue }
+      }
+    }
+    if !s.opts.text && old_len < data.len() && data.find_byte(old_len, data.len(), 0u8) < data.len() { return }
     if s.opts.mode == 6 {
       // Wait until every competing needle at a given start has enough
       // input to resolve a tie, even across short reads and pipe writes.
       if rc != 0 && data.len() <= overlap { continue }
       let limit = if rc == 0 { data.len() } else { data.len() - overlap }
-      let (hits, consumed) = fixed_hits(path, 0, data, 0usize, data.len(), limit, inout unused, s)
+      let (hits, consumed) = fixed_hits(path, 0, data, 0usize, data.len(), limit, inout scratch, s)
       count += hits
       if rc == 0 { break }
       (inout data).discard_prefix(consumed)
@@ -1690,9 +1729,43 @@ fn literal_range(
   0
 }
 
+// Count a single literal on a line-aligned range. Negative results
+// distinguish binary data from a changed file or an impractical split.
+fn count_range(fd: Int, from: USize, to: USize, last: Bool, text: Bool, insensitive: Bool,
+  ref needle: Bytes, first: USize, second: USize) io -> Int {
+  var data = Buf.new_raw(524288usize)
+  var offset = from
+  var total = 0
+  while offset < to {
+    let want = if to - offset > 262144usize { 262144usize } else { to - offset }
+    if read_at(fd, inout data, want, offset) != to_int(want) { return -2 }
+    offset += want
+    let n = data.len()
+    if offset == to && !last && data.byte(n-1usize) != 10u8 { return -2 }
+    let period = data.period()
+    let checked = if period == 0usize { n } else { period }
+    if !text && data.find_byte(0usize, checked, 0u8) < checked { return -1 }
+    var end = n
+    if offset < to {
+      let newline = data.rfind_byte(0usize, n, 10u8)
+      if newline < 0 { return -2 }
+      end = to_usize(newline) + 1usize
+    }
+    if period == 0usize {
+      total += data.count_literal_lines(end, needle, first, second, insensitive, -1)
+    } else {
+      let hits = data.count_literal_lines(period, needle, first, second, insensitive, -1)
+      total += hits * to_int(end / period)
+      total += data.count_literal_lines(end % period, needle, first, second, insensitive, -1)
+    }
+    (inout data).discard_prefix(end)
+  }
+  total
+}
+
 /* Partition a large regular file at nearby line breaks. Only pread is used
    here, leaving the fd at zero if the file changes or splitting fails. */
-fn parallel_literals(fd: Int, size: USize, inout scratch: Buf, inout s: Search) io -> Bool {
+fn parallel_literals(fd: Int, size: USize, path: String, inout scratch: Buf, inout s: Search) io -> Bool {
   // Use the caller for the first range. A worker gets at least 2 MiB
   // of work, so smaller files avoid thread creation entirely.
   var workers = to_usize(s.opts.threads)
@@ -1713,6 +1786,30 @@ fn parallel_literals(fd: Int, size: USize, inout scratch: Buf, inout s: Search) 
   let pairs = s.opts.fixed_pairs
   let text = s.opts.text
   var handles: List[Thread] = List.empty()
+  if s.opts.mode == 3 {
+    if workers < 2usize || size / workers > 1073741824usize { return false }
+    let insensitive = s.opts.insensitive
+    for i in 1usize..workers {
+      let from = cuts[i]
+      let to = cuts[i+1usize]
+      let handle = Thread.start_io(fn() -> Int {
+        count_range(fd,from,to,to == size,text,insensitive,needles[0],pairs[0],pairs[1])
+      })
+      (inout handles).push(handle)
+    }
+    var total = count_range(fd,0usize,cuts[1],false,text,insensitive,needles[0],pairs[0],pairs[1])
+    for handle in handles {
+      let hits = handle.join()
+      if hits < 0 {
+        if hits != -1 || total >= 0 { total = hits }
+      } else if total >= 0 { total += hits }
+    }
+    (inout scratch).clear()
+    if total == -1 { return true }
+    if total < 0 || read_at(fd, inout scratch, 1usize, size) != 0 { return false }
+    report_count(path, total, inout s)
+    return true
+  }
   var queues: List[SyncChannel[List[String]]] = List.empty()
   for i in 1usize..workers {
     let from = cuts[i]
@@ -2337,7 +2434,16 @@ fn search_file_at(dirfd: Int, name: String, path: String, discovered: Bool, inou
   var file_size: USize = 0usize
   if !stdin {
     var st = stat_empty()
-    if fstat_fd(fd, inout st) == 0 && st.mode & S_IFMT == S_IFREG {
+    let status = fstat_fd(fd, inout st)
+    if status == 0 && st.mode & S_IFMT == S_IFDIR && !discovered && s.capture {
+      close_fd(fd)
+      // An explicit directory in a batch owns this position in the
+      // ordered output. Traverse it locally with normal ignore rules.
+      let root = WalkJob(path: path, rules: List.empty(), git: git_ancestor(path), depth: 0)
+      serial_tree(root, inout s)
+      return
+    }
+    if status == 0 && st.mode & S_IFMT == S_IFREG {
       known_size = true
       file_size = to_usize(st.size)
     } else if discovered {
@@ -2362,6 +2468,10 @@ fn search_file_at(dirfd: Int, name: String, path: String, discovered: Bool, inou
   if simple_fixed { kind = 0 }
   else if literal_regex { kind = 1 }
   else if dfa_regex { kind = 2 }
+  if stdin && simple_fixed && s.opts.mode == 3 && !s.opts.rich {
+    search_stream(fd, label, kind, inout s)
+    return
+  }
   if simple_fixed && s.opts.mode == 6 && s.opts.max < 0 && compressed == 0 && (!known_size || file_size > 1048576usize) {
     search_stream(fd, label, kind, inout s)
     if !stdin { close_fd(fd) }
@@ -2369,14 +2479,30 @@ fn search_file_at(dirfd: Int, name: String, path: String, discovered: Bool, inou
   }
   if known_size && file_size > 1048576usize && kind >= 0 && !s.opts.rich && compressed == 0 {
     if s.opts.mode > 0 {
-      search_stream(fd, path, kind, inout s)
+      if !s.capture && kind == 0 && s.opts.mode == 3 && !s.opts.insensitive && s.opts.max < 0 && s.opts.fixed_bytes.len() == 1usize && s.opts.paths.len() == 1usize && s.opts.threads > 1 && file_size >= 2097152usize {
+        let p0 = s.opts.fixed_pairs[0]
+        let p1 = s.opts.fixed_pairs[1]
+        let r0 = if p0 < p1 { p0 } else { p1 }
+        let r1 = if p0 < p1 { p1 } else { p0 }
+        let gc = darwin_gcd_count(fd, file_size, s.opts.text, s.opts.fixed_bytes[0], r0, r1)
+        if gc == -1 { close_fd(fd); return }
+        if gc >= 0 {
+          report_count(path, gc, inout s)
+          close_fd(fd)
+          return
+        }
+      }
+      let split = !s.capture && kind == 0 && s.opts.mode == 3 && s.opts.max < 0 && s.opts.fixed_bytes.len() == 1usize && s.opts.paths.len() == 1usize && s.opts.threads > 1 && file_size >= 8388608usize
+      if !split || !parallel_literals(fd, file_size, path, inout b, inout s) {
+        search_stream(fd, path, kind, inout s)
+      }
       close_fd(fd)
       return
     }
     // Only the top-level, unprefixed single-file search can partition work.
     // Directory workers already have a thread budget and hold prefixed output.
     let single = !s.capture && !s.show_path && s.opts.paths.len() == 1usize && s.opts.max < 0
-    if single && short_literals(kind, s.opts) && parallel_literals(fd, file_size, inout b, inout s) {
+    if single && short_literals(kind, s.opts) && parallel_literals(fd, file_size, path, inout b, inout s) {
       close_fd(fd)
       return
     }
@@ -2878,6 +3004,14 @@ fn path_before(a: FileInput, b: FileInput) -> Bool {
   component_path_before(a.path, b.path)
 }
 
+// Preserve negative errno values and mark directories separately from files.
+fn root_kind(path: String) io -> Int {
+  var st = stat_empty()
+  let rc = stat_path(path, true, inout st)
+  if rc == 0 && st.mode & S_IFMT == S_IFDIR { return 1 }
+  rc
+}
+
 fn start_workers(count: Int, o: Options, regexes: List[Regex], show: Bool) io -> Workers {
   let capacity = if count > 0 { to_usize(count) } else { 1usize }
   let completed: SyncChannel[WorkerCompletion] = SyncChannel.new(capacity)
@@ -2901,7 +3035,11 @@ fn start_workers(count: Int, o: Options, regexes: List[Regex], show: Bool) io ->
               state.diagnostics = ""
               if job.walking {
                 walk(job.walk.path, job.walk.rules, job.walk.git, job.walk.depth, inout state)
-              } else { search_file_at(AT_FDCWD, job.walk.path, job.walk.path, job.discovered, inout data, inout state) }
+              } else {
+                for file in job.files {
+                  search_file_at(AT_FDCWD, file.path, file.path, file.discovered, inout data, inout state)
+                }
+              }
               let result = WorkerResult(files: state.files, directories: state.directories,
                 found: state.found, errors: state.errors, output: (inout state.out).take_string(),
                 diagnostics: state.diagnostics)
@@ -2944,7 +3082,7 @@ fn parallel_walk(root: WalkJob, ref pool: Workers, inout s: Search) io -> Unit {
     while base < pending.len() {
       var n = 0usize
       while n < pool.inputs.len() && base + n < pending.len() {
-        let job = WorkerJob(discovered: true, walk: pending[base + n], walking: true, sequence: 0usize)
+        let job = WorkerJob(files: List.empty(), walk: pending[base + n], walking: true, sequence: 0usize)
         if !pool.inputs[n].send(job) { search_error("worker input closed", inout s) }
         n += 1usize
       }
@@ -2975,16 +3113,29 @@ fn parallel_search(ref pool: Workers, inout s: Search) io -> Unit {
   var idle: List[Bool] = List.empty()
   for _ in 0usize..window { ready.push(Option.none) }
   for _ in 0usize..pool.inputs.len() { idle.push(true) }
+  // Number ordered batches, keeping enough batches to occupy every worker.
+  // Quiet searches still stop after one hit without opening extra files.
+  var width = 1usize
+  if s.opts.mode != 4 && !s.opts.zip && s.files.len() >= window * 4usize {
+    width = s.files.len() / (window * 2usize)
+    if width > 16usize { width = 16usize }
+  }
+  var cursor = 0usize
   var next = 0usize
   var first = 0usize
   var running = 0usize
   loop {
     var worker = 0usize
-    while worker < pool.inputs.len() && next < s.files.len() && next - first < window {
+    while worker < pool.inputs.len() && cursor < s.files.len() && next - first < window {
       if s.opts.mode == 4 && s.found { break }
       if idle[worker] {
-        let job = WalkJob(path: s.files[next].path, rules: List.empty(), git: false, depth: 0)
-        if !pool.inputs[worker].send(WorkerJob(discovered: s.files[next].discovered, walk: job, walking: false, sequence: next)) {
+        var files: List[FileInput] = List.empty()
+        while cursor < s.files.len() && files.len() < width {
+          (inout files).push(s.files[cursor])
+          cursor += 1usize
+        }
+        let job = WalkJob(path: "", rules: List.empty(), git: false, depth: 0)
+        if !pool.inputs[worker].send(WorkerJob(files: files, walk: job, walking: false, sequence: next)) {
           search_error("worker input closed", inout s)
           return
         }
@@ -3150,10 +3301,14 @@ fn run() io -> Int {
     o.paths[path_index] = path
     path_index += 1usize
   }
+  // Multiple inputs always qualify for filename prefixes and parallel
+  // scheduling. Only a single root needs classification before pool setup.
   var directory = false
-  for p in o.paths {
+  var root_status = 0
+  if o.paths.len() == 1usize && o.paths[0] != "-" {
     var st = stat_empty()
-    if p != "-" && stat_path(p, true, inout st) == 0 && st.mode & S_IFMT == S_IFDIR { directory = true }
+    root_status = stat_path(o.paths[0], true, inout st)
+    directory = root_status == 0 && st.mode & S_IFMT == S_IFDIR
   }
   let show = o.filename == 1 || (o.filename == 0 && (o.vimgrep || directory || o.paths.len() > 1usize))
   var s = new_search(o, regexes, show, false)
@@ -3171,16 +3326,24 @@ fn run() io -> Int {
   // decompress on all workers. Listing paths never needs decompression.
   let tree = parallel && single && (!o.zip || o.mode == 5)
   let count = if parallel && !tree { o.threads } else { 0 }
+  // Large explicit lists can classify files with the worker's existing
+  // fstat after open. Global sorting, discovery and quiet searches need
+  // classification up front, as do inputs that skip reading entirely.
+  let defer_roots = count > 1 && o.paths.len() >= to_usize(count) * 16usize && !o.sort && !o.zip && o.mode != 4 && o.mode != 5 && o.max != 0
   let pool = start_workers(count, o, regexes, show)
   let input_paths = s.opts.paths
   for path in input_paths {
     if s.opts.mode == 4 && s.found { break }
-    var st = stat_empty()
-    let rc = if path == "-" { 0 } else { stat_path(path, true, inout st) }
+    var rc = root_status
+    var dir = directory
+    if !defer_roots && input_paths.len() > 1usize && path != "-" {
+      rc = root_kind(path)
+      dir = rc == 1
+    }
     if rc < 0 {
       error_message(path + ": " + errno_message(rc))
       s.errors = true
-    } else if path != "-" && st.mode & S_IFMT == S_IFDIR {
+    } else if dir {
       let git = git_ancestor(path)
       if tree {
         let root = WalkJob(path: path, rules: List.empty(), git: git, depth: 0)
@@ -3196,9 +3359,9 @@ fn run() io -> Int {
   if s.opts.sort {
     s.files = s.files.sort_by(path_before)
   }
-  if parallel && s.opts.mode != 5 { parallel_search(pool, inout s) }
+  if parallel && !tree && s.opts.mode != 5 { parallel_search(pool, inout s) }
   else {
-    var data = Buf.new(65536usize)
+    var data = Buf.new_raw(16usize)
     let files = s.files
     for file in files {
       if s.opts.mode == 4 && s.found { break }

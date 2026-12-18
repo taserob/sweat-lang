@@ -1,6 +1,7 @@
 """Validate std.io bounded delimiter reads across arbitrary refill boundaries."""
 from pathlib import Path
 import argparse
+import json
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,38 @@ const mod = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[
 wasi.start(new WebAssembly.Instance(mod, wasi.getImportObject()));
 """
 DATA = b"\0\1\0\x80\xff\xffabcd|ABCD" + b"z" * 32769 + b"|X\r\nY\ntail"
+
+
+def check_writer(compiler, tmp, flags, runner):
+    # Exercise the shared record writer independently of the narrower
+    # range of repeat lengths emitted by CLI query plans.
+    project = Path(tmp) / "repeat_check"
+    src = project / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    (project / "sweat.json").write_text(json.dumps({
+        "name": "repeat_check", "src": "src", "version": "0.0.0",
+        "dependencies": {"records": {"path": str(ROOT / "packages/records")}},
+    }))
+    (src / "main.swt").write_text("""module repeat_check.main
+use records (Reader, Writer)
+fn main() io fails String {
+  var reader = Reader.open("-")?
+  let n = (inout reader).fill(10u8)?
+  let text = reader.slice(0usize, n)
+  var out = Writer.new()
+  (inout out).repeat(text, 3usize)?
+  (inout out).write("|")?
+  (inout out).repeat(text, 5usize)?
+  (inout out).flush()?
+}
+""")
+    exe = Path(tmp) / "writer"
+    subprocess.run([compiler, "build", project, "--no-cache", "--human", "-o", exe, *flags],
+                   check=True, timeout=120)
+    for n in (0, 17, 65535, 65536, 65537, 131071, 131072, 262144, 262145):
+        word = (b"abcDEFg" * (n // 7 + 1))[:n]
+        out = subprocess.check_output([*runner, exe], input=word, timeout=30)
+        assert out == word * 3 + b"|" + word * 5, (n, len(out))
 
 
 def main():
@@ -38,6 +71,8 @@ def main():
                 out = subprocess.check_output([*runner, exe], input=DATA, timeout=30)
                 if out.strip() != b"records ok":
                     raise ValueError(f"{mode} buffer {cap}: {out!r}")
+            if mode != "wasm":
+                check_writer(args.compiler.resolve(), tmp, flags, runner)
             print(f"PASS {mode} binary records, bounded copies, aliases, empty input, EOF and recovery")
 
 

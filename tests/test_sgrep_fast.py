@@ -24,6 +24,30 @@ def check(binary, args, expected):
     assert result.stdout == expected, (args, len(result.stdout), len(expected))
 
 
+def stream_counts(binary):
+    cycle = b"alpha hit hit\nother\nother\nother\n"
+    block = cycle * 40000
+    # A subsequent block can have exactly the same period and a different
+    # count, even when the first lines and last bytes still match.
+    changed = block.replace(b"other", b"hit!!")
+    for data in [block, block + b"hit", block + b"hit\n" + block, block + b"\0", cycle * 300 + b"other",
+                 block + changed + block, block + changed.replace(b"!", b"\0") + block]:
+        result = subprocess.run([binary, "-F", "-c", "hit"], input=data, capture_output=True, timeout=15)
+        count = sum(b"hit" in row for row in data.splitlines())
+        expected = b"" if b"\0" in data else f"{count}\n".encode()
+        assert result.stdout == expected and not result.stderr, (result.stdout, result.stderr)
+        assert result.returncode == (0 if expected else 1)
+    # Aligning the two scan cursors can require several whole records.
+    # A changed byte anywhere past the sample must invalidate the cycle.
+    for size in (11, 18, 24, 40, 63, 64, 65):
+        row = b"hit" + b"_" * (size - 4) + b"\n"
+        data = bytearray(row * 1001)
+        for index in (17, 128, 999):
+            data[index * size] = ord("X")
+        result = subprocess.run([binary, "-Fc", "hit"], input=data, capture_output=True, timeout=15, check=True)
+        assert result.stdout == b"998\n" and not result.stderr, (size, result)
+
+
 def ranges(binary, root):
     path = root / "events"
     window = 256 * 1024
@@ -45,10 +69,22 @@ def ranges(binary, root):
         check(binary, ["-j4", *flags, pattern, path], b"")
     check(binary, ["-j4", "-a", pattern, path], expected[:-1] + b"\x00\n")
 
+    # Count ranges have separate binary detection, overlap and tail handling.
+    cycle = b"XYZ xyz\n" + b"miss\n" * 3
+    data = cycle * 480000 + b"tail XyZ"
+    for suffix, flags, expected in [(b"", [], b"480001\n"), (b"\x00", [], b""),
+                                    (b"\x00", ["-a"], b"480001\n")]:
+        path.write_bytes(data + suffix)
+        check(binary, ["-j4", "-Fic", *flags, "xyz", path], expected)
+    path.write_bytes(data[:5000000] + b"xyz\n" + data[5000000:])
+    expected = sum(b"xyz" in row.lower() for row in path.read_bytes().splitlines())
+    check(binary, ["-j3", "-Fic", "xyz", path], f"{expected}\n".encode())
+
     # No nearby line break at the nominal midpoint. Retrying must read
     # from byte zero rather than from the last boundary probe.
     line = b"xy" + b"q" * (5 * 1024 * 1024)
     path.write_bytes(b"xy first\n" + line)
+    check(binary, ["-j2", "-Fc", "xy", path], b"2\n")
     check(binary, ["-j2", "xy", path], b"xy first\n" + line + b"\n")
 
 
@@ -110,6 +146,54 @@ def wide_tree(binary, root):
     check(binary, ["-j4", "-g", "!src*/", "match", tree], wanted)
     (tree / ".ignore").write_text("src*/\n")
     check(binary, ["-j4", "match", tree], wanted)
+
+
+def explicit_roots(binary, root):
+    # Include duplicate files and directory arguments on worker boundaries.
+    tree = root / "explicit"
+    tree.mkdir()
+    args = []
+    expected = bytearray()
+    for i in range(97):
+        folder = tree / str(i)
+        folder.mkdir()
+        path = folder / "message"
+        path.write_bytes(b"match\n")
+        args.append(folder if i % 3 == 0 else path)
+        expected += bytes(path) + b":match\n"
+    args += args[:1]
+    expected += bytes(args[0] / "message") + b":match\n"
+    # Exercise both sides of the NUL-terminated path scratch buffer.
+    base = tree / ("p" * max(1, 175 - len(bytes(tree))))
+    base.mkdir()
+    for size in (255, 256, 257):
+        path = base / ("x" * (size - len(bytes(base)) - 1))
+        assert len(bytes(path)) == size
+        path.write_bytes(b"match\n")
+        args.append(path)
+        expected += bytes(path) + b":match\n"
+    check(binary, ["-j4", "-F", "match", *args], expected)
+    # Deferred classification must still respect ignore rules and preserve
+    # the position of directory arguments, including explicit symlinks.
+    deep = args[0] / "deep"
+    deep.mkdir()
+    (deep / ".ignore").write_text("skip\n")
+    (deep / "skip").write_bytes(b"match\n")
+    (deep / "hit").write_bytes(b"match\n")
+    link = tree / "link"
+    link.symlink_to(args[0], target_is_directory=True)
+    for mode in ([], ["-l"], ["-c"], ["-m1"], ["--sort", "path"]):
+        cmd = ["-F", *mode, "match", *args, link]
+        serial = subprocess.run([binary, "-j1", *cmd], capture_output=True, timeout=30, check=True)
+        assert not serial.stderr and b"/skip" not in serial.stdout
+        assert bytes(link / "deep/hit") in serial.stdout
+        check(binary, ["-j4", *cmd], serial.stdout)
+    (deep / "hit").unlink()
+    missing = tree / "missing"
+    for j in (1, 4):
+        result = subprocess.run([binary, f"-j{j}", "-F", "match", *args, missing],
+                                capture_output=True, timeout=20)
+        assert result.returncode == 2 and result.stdout == expected and bytes(missing) in result.stderr
 
 
 def discovery(binary, root):
@@ -184,10 +268,12 @@ def main():
                 [args.compiler.resolve(), "build", "apps/sgrep", "--release", "--no-cache",
                  "--features", "leak-check", "-o", binary], cwd=ROOT, check=True, timeout=120,
             )
+        stream_counts(binary)
         ranges(binary, root)
         bounded_counts(binary, root)
         tree(binary, root)
         wide_tree(binary, root)
+        explicit_roots(binary, root)
         discovery(binary, root)
         replaced_entry(binary, root, "link")
         replaced_entry(binary, root, "fifo")

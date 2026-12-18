@@ -191,6 +191,9 @@ def checks(cwd):
             compare("sfd", "-j", j, *options, "", "tree", unordered=True)
     for pattern in [[r"[0-9]\.rs$"], ["-g", "*.rs"], ["-F", "lib2"]]:
         compare("sfd", *pattern, "tree", unordered=True)
+    for pattern in [".jpg", ".JPG", "in1.", "jpg-extra", "op"]:
+        compare("sfd", "-H", "-I", "-F", pattern, "tree", unordered=True)
+    compare("sfd", "-H", "-I", "-F", "-t", "f", "-e", "jpg", "ic.", "tree", unordered=True)
     compare("sfd", "-a", "main1", "tree")
     compare("sfd", "--color=never", "main1", "tree")
     compare("sfd", "-c", "auto", "main1", "tree")
@@ -249,6 +252,21 @@ def checks(cwd):
     sdu = ROOT / "build/sdu"
     for workers in [1, 8, 32]:
         assert json.loads(run(cwd, [sdu, "--json", "-j", str(workers), "tree"])) == summary
+    # A single-child chain can finish locally or acquire workers later.
+    # Inodes seen before the split must still be deduplicated afterward.
+    chain = cwd / "chain"
+    fork = chain / "one" / "two"
+    fork.mkdir(parents=True)
+    (chain / "shared").write_bytes(b"123")
+    (fork / "local").write_bytes(b"4567")
+    assert int(run(cwd, [sdu, "-sb", "chain"]).split()[0]) == 7
+    for index in range(8):
+        sub = fork / str(index)
+        sub.mkdir()
+        (sub / "alias").hardlink_to(chain / "shared")
+        (sub / "data").write_bytes(b"x" * index)
+    for workers in [1, 4]:
+        assert int(run(cwd, [sdu, "-sb", "-j", str(workers), "chain"]).split()[0]) == 35
     report = json.loads(run(cwd, [sdu, "--json", "--by-ext", "--top", "1", "-a", "tree"]))
     assert report["total_bytes"] == apparent
     assert report["entries"][0]["path"] == "tree/sparse" and report["truncated"]
@@ -280,6 +298,68 @@ def checks(cwd):
                          ("-c", "to_entries | from_entries")]:
         compare("sjq", flags, query, data=records)
     compare("sjq", "-c", ".[]", data=b'[\n {"a":1},\n {"b":2}\n]\n')
+    # A late mismatch must retry the whole array without leaking a partial result.
+    series = b'{"node":{"key":"abc"},"id":0},' * 10000
+    for last in [b'{"node":{"key":""},"id":1}', b'{"node":{"key":"x\\ny"}}',
+                 b'{"node":{"key":4},"id":2}', b'{"node":{}}', b'{}']:
+        compare("sjq", "-r", ".[].node.key", data=b"[" + series + last + b"]")
+    compare("sjq", "-r", ".rows[].k", data=b'{"rows":[{"k":"one"},{"k":"two"}]}\n{"rows":[]}\n{"rows":[{"k":"three"}]}')
+    for last in [b']', b'{"node":{"key":"end"},"id":01}]', b'{"node":{"key":"oops}]}']:
+        assert not run(cwd, [ROOT / "build/sjq", "-r", ".[].node.key"], b"[" + series + last, success=False)
+
+    # Reuse projection storage across arrays, including a failed replay,
+    # a missing field and a later record larger than the original buffer.
+    chunks = [b'[{"name":"abc123456"}]', b'[]', b'[{"other":"ignored"}]',
+              b'[{"name":"test00001"},{"name":"test00002"},{"name":null}]',
+              b'[' + b'{"name":"value1234"},' * 750 + b'{"name":"tail"}]',
+              b'[{"name":"last","id":42}]']
+    compare("sjq", "-r", ".[].name", data=b"\n".join(chunks * 20))
+    # Exercise overlapping word loads and the last-item fallback at each width.
+    for width in (7, 8, 9, 15, 16, 17):
+        values = ["A" * width, "Z" * width, "B" * width] * 40
+        values += ["a" * (width - 1) + tail for tail in ('"', chr(92), chr(0), "é", " ", "x")]
+        compare("sjq", "-r", ".[].name", data=json.dumps(
+            [{"name": v} for v in values], separators=(",", ":"), ensure_ascii=False).encode())
+    # Exact and overlapping prefix/value/suffix windows. A seemingly
+    # similar key or a changed separator must not match the cached row.
+    for length in range(3, 9):
+        key = "a" * length
+        value = "1" * (16 - length)
+        row = json.dumps({key: value}, separators=(",", ":")).encode()
+        changed = row.replace(b'aa"', b'ab"')
+        compare("sjq", "-r", ".[]." + key,
+                data=b"[" + (row + b",") * 1024 + changed + b"," + row + b"]")
+        assert not run(cwd, [ROOT / "build/sjq", "-r", ".[]." + key],
+                       b"[" + (row + b",") * 1024 + row + b";" + row + b"]", success=False)
+    uniform = b'{"name":"123456789"},' * 20000
+    # Match groups of ASCII bytes, then change a byte in a range that
+    # also contains a quote or backslash. Escapes must be decoded in full.
+    for text in ('A12abP03x', 'A12ab\\\\03x', 'A12ab"03x', 'A12ab\x1f03x'):
+        names = ["B34cdP45a", "D56efP67b"] * 128 + [text, "end"]
+        compare("sjq", "-r", ".[].name", data=json.dumps(
+            [{"name": name} for name in names], separators=(",", ":")).encode())
+    for last in [b']', b'{"name":"broken}]', b'{"name":"bad' + bytes([1]) + b'char"}]']:
+        assert not run(cwd, [ROOT / "build/sjq", "-r", ".[].name"], b"[" + uniform + last, success=False)
+
+    # An optional integer after the string can change width. Require the
+    # closing braces, mandatory commas and valid numbers on every record.
+    nested = b'{"node":{"name":"abcdefghi","k":0}},' * 1024
+    for last in [b'{"node":{"name":"123456789","k":251}}',
+                 b'{"node":{"name":"different","k":-1}}',
+                 b'{"node":{"name":"last","k":20}}']:
+        compare("sjq", "-r", ".[].node.name", data=b"[" + nested + last + b"," + nested + last + b"]")
+    for bad in [b"01", b"", b"23.0.0", b"4x"]:
+        wrong = b'{"node":{"name":"abcdefghi","k":' + bad + b'}},'
+        data = b"[" + nested + wrong + nested[:-1] + b"]"
+        assert not run(cwd, [ROOT / "build/sjq", "-r", ".[].node.name"], data, success=False)
+
+    # Vary the phase across refills and retain the last record for END.
+    rows = (b"prefix,3\nprefix,3\nprefix,7\n" * 31001) + b"tail,23"
+    for program in ["{s+=$2} END {print s,NR,FNR,$1,$2}", "{print $1} END {print NR,$0}"]:
+        compare("sawk", "-F", ",", program, data=rows)
+    compare("sawk", "-F", ",", "{s+=$2} END {print s}", data=b"a,0.5\nb,-1.5\n" * 2000)
+    compare("sawk", "{print $1}", data=b"up\ndown\n" * 2000 + b"late\n" + b"up\ndown\n" * 2000)
+
     compare("sjq", "-r", ".a", data=b'{"a":"x\\ny"} {"a":"\\u2764"}')
     compare("sjq", "-n", "{a: 42}")
     compare("sjq", "--raw-output0", ".user.name", data=records)
@@ -289,6 +369,10 @@ def checks(cwd):
             '{"nested":[1,2]}', '{$str, $obj, value:$obj.nested[1]}')
     compare("sjq", "-nc", "--args", "$ARGS", 'abc', 'a b', '34')
     compare("sjq", "-nc", "--jsonargs", "$ARGS.positional", 'true', '[0]', '{"a":1}')
+    compare("sjq", "-nc", "[$ENV.LC_ALL,env.LC_ALL,$ARGS.positional]")
+    compare("sjq", "-nr", '"locale=\\($ENV.LC_ALL)"')
+    (cwd / "env.jq").write_text("env.LC_ALL")
+    compare("sjq", "-nr", "-f", "env.jq")
     (cwd / "values").write_bytes(b'{"id":1}\n{"id":2}\n')
     (cwd / "pick.jq").write_text("# filter\n{key:.id, items:$items, raw:$data}")
     compare("sjq", "--slurpfile", "items", "values", "--rawfile", "data", "values",

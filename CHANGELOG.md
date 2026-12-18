@@ -1,5 +1,26 @@
 # Changelog
 
+## Alpha 1.1 · 1.1.1
+
+- Accelerated the native CLI tools (`sgrep`, `sfd`, `sdu`, `sjq`, `sawk`) and
+  shared `packages/records` and `packages/walk` libraries across Linux, macOS
+  and Windows, with native AArch64 NEON scans and reduced macOS startup
+  overhead.
+- Eliminated APFS thread contention on macOS in `sfd` with a single-threaded
+  streaming `__getdirentries64` walker (handling arbitrary depth and
+  `DT_UNKNOWN` via `fstatat`) and in `sdu` with a 3-lane strided
+  `dispatch_apply_f` bulk size path using 64-byte leaf records (preserving
+  hardlink deduplication via `ATTR_FILE_LINKCOUNT`).
+- Accelerated `sgrep` fixed-string counting on macOS with `dispatch_apply_f` +
+  `pread` range counting for large files, unzeroed scratch buffers and
+  pipe-sized (`16 KiB`) stdin reads for repetitive streams.
+- Accelerated `sjq` projection and `records` I/O with three-word short-string
+  validation, reused projection buffers, lazy unzeroed scratch allocation on
+  macOS and a correctness fix guarding `Writer.repeat` after direct large
+  writes.
+- Expanded CLI, record-buffer and native desktop smoke test coverage across
+  all four SDK platforms.
+
 ## Alpha 1.1 · 1.1.0
 
 - Fixed a compiler crash on long arithmetic expressions. Flat sums of

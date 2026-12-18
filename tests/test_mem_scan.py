@@ -2,9 +2,9 @@
 """End-to-end test for the std.rt byte-scan intrinsics.
 
 `mem_find_byte`, `mem_find_byte2`, `mem_find_pair`, `mem_count_byte`,
-`mem_find_range` and `mem_find_run_range` lower
+`mem_find_range`, `mem_find_run_range` and `mem_first_diff` lower
 to runtime helpers with AVX2 (64 B unrolled), SSE2 and scalar paths behind the
-CPUID guard, and to scalar loops on AArch64. A seeded fuzz compares each with
+CPUID guard, and to NEON and scalar loops on AArch64. A seeded fuzz compares each with
 a byte-at-a-time reference over every alignment and tail length, in debug,
 release, --no-simd and AArch64 (QEMU) builds.
 """
@@ -24,7 +24,7 @@ PROG = r"""
 module memscan.main
 
 use std.io (println)
-use std.rt (heap_alloc, heap_free, store_u8, load_u8, mem_find_byte, mem_find_byte2, mem_find_pair, mem_count_byte, mem_find_range, mem_find_run_range, ptr_from_int, int_from_ptr, to_u8, to_usize)
+use std.rt (heap_alloc, heap_free, store_u8, load_u8, mem_first_diff, copy_bytes, mem_find_byte, mem_find_byte2, mem_find_pair, mem_count_byte, mem_find_range, mem_find_run_range, ptr_from_int, int_from_ptr, to_u8, to_usize)
 use std.core (ptr_off)
 
 fn ref_find(p: RawPtr, n: USize, b: U8) unsafe -> USize {
@@ -96,6 +96,7 @@ fn ref_run_range(p: RawPtr, n: USize, lo: U8, hi: U8, run: USize) unsafe -> USiz
 fn main() io -> Unit {
   let total = 600usize
   let buf = unsafe { heap_alloc(total + 64usize) }
+  let other = unsafe { heap_alloc(total + 64usize) }
   var seed = 12345usize
   var failures = 0
   var checks = 0
@@ -132,7 +133,14 @@ fn main() io -> Unit {
     let run = (seed / 31usize) % 21usize
     let r6 = unsafe { mem_find_run_range(p, n, lo, hi, run) }
     let e6 = unsafe { ref_run_range(p, n, lo, hi, run) }
-    checks += 6
+    let q = unsafe { ptr_off(other, 32usize - off) }
+    unsafe { copy_bytes(q, p, n) }
+    let equal = unsafe { mem_first_diff(p, q, n) }
+    let index = trial % (n + 1usize)
+    if index < n { unsafe { store_u8(q, index, load_u8(q, index) ^ 128u8) } }
+    let diff = unsafe { mem_first_diff(p, q, n) }
+    if equal != n || diff != index { failures += 1 }
+    checks += 8
     if r1 != e1 || r2 != e2 || r3 != e3 || r4 != e4 || r5 != e5 || r6 != e6 {
       failures += 1
       if failures < 5 {
@@ -150,7 +158,7 @@ fn main() io -> Unit {
   if zz != 0usize { failures += 1 }
   let e = unsafe { mem_find_byte(buf, 0usize, 97u8) }
   if e != 0usize { failures += 1 }
-  unsafe { heap_free(buf) }
+  unsafe { heap_free(buf); heap_free(other) }
   println("checks={checks} failures={failures}")
 }
 """
@@ -212,6 +220,7 @@ def main():
         qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
         if qemu:
             check_build(comp, src_dir, os.path.join(tmp, "a64"), ["--target", "aarch64-linux"], [qemu], "AArch64")
+            check_build(comp, src_dir, os.path.join(tmp, "a64-release"), ["--target", "aarch64-linux", "--release"], [qemu], "AArch64 release")
         else:
             print("  [SKIP] AArch64 scan helpers (QEMU not installed)")
     finally:

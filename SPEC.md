@@ -1,6 +1,6 @@
 # Sweat language specification
 
-Alpha 1.1 (1.1.0). The self-hosted compiler lives in [compiler/](compiler/). Language and library compatibility may change during the preview.
+Alpha 1.1 (1.1.1). The self-hosted compiler lives in [compiler/](compiler/). Language and library compatibility may change during the preview.
 
 The language name is Sweat. Source files use `.swt`. The command is `sweat`, the cache directory is `.sweat/`, the manifest is `sweat.json`, and the lockfile is `sweat.lock`. Symbols use the prefix `_SW`.
 

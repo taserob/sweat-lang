@@ -2,7 +2,7 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.1 (`1.1.0`).** Choose Linux, macOS on Apple silicon or Windows x64. The language,
+**Alpha 1.1 (`1.1.1`).** Choose Linux, macOS on Apple silicon or Windows x64. The language,
 standard library and package formats can change between preview builds.
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -69,7 +69,7 @@ fn main() async io {
 ## Quick Start
 
 [Download a signed SDK or Linux compiler and verify the archive](https://sweat.sh/downloads/)
-or get the [signed source archive](https://github.com/taserob/sweat-lang/releases/tag/v1.1.0).
+or get the [signed source archive](https://github.com/taserob/sweat-lang/releases/tag/v1.1.1).
 The public repository contains one snapshot per release. Development happens
 separately. Use a release tag when reporting bugs or proposing changes.
 

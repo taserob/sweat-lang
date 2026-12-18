@@ -24,7 +24,7 @@ directory containing `agent/dictionary.json`.
 
 ### Linux source builds and workflows
 
-From the [source release](https://github.com/taserob/sweat-lang/releases/tag/v1.1.0),
+From the [source release](https://github.com/taserob/sweat-lang/releases/tag/v1.1.1),
 run `make sweat-mcp` and use this configuration from the repository root.
 To build the optional companions, use `make spack` on Linux and
 `make smotion` on x86-64 Linux.

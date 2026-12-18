@@ -119,6 +119,8 @@ def check(root):
     run(compiler, "run", "probe.swt", "--human")
     Path("chains.swt").write_text(sum_program(128))
     run(compiler, "run", "chains.swt", "--human")
+    if sys.platform == "darwin":
+        run(compiler, "run", root / "tests/fixtures/desktop_heap.swt", "--human")
     Path("pdf_sample.swt").write_bytes(PDF.encode())
     run(compiler, "run", "pdf_sample.swt", "--human")
     pdf = Path("sample.pdf").read_bytes()
@@ -236,6 +238,134 @@ fn main() io {
         assert "hello.txt" in command(name, fixture)
     assert "hello.txt" in command("sfd", "hello", fixture)
     assert command("sdu", "-sb", sample).split()[0] == "8"
+    # Compare the optimized CLI paths on real files on every SDK host.
+    with tempfile.TemporaryDirectory(dir=".") as directory:
+        folders = Path(directory)
+        for i in range(8):
+            group = folders / f"part{i}"
+            group.mkdir()
+            (group / "MiXeD.log").write_bytes(b"abcd")
+        hits = command("sfd", "-H", "-I", "-t", "f", "-F", "ixed", folders).splitlines()
+        assert len(hits) == 8 and all(hit.endswith("MiXeD.log") for hit in hits)
+        assert command("sdu", "-sb", folders).split()[0] == "32"
+        if sys.platform == "darwin":
+            # Short directory names can produce compact Darwin records.
+            # A stat walk gives the same total, so check the reduction itself.
+            probe = Path("walk-probe")
+            (probe / "src").mkdir(parents=True)
+            shutil.copytree(root / "packages/walk", probe / "walk")
+            (probe / "sweat.json").write_text(json.dumps({
+                "name": "walk_probe", "src": "src", "version": "0.0.0",
+                "dependencies": {"walk": {"path": "walk"}},
+            }))
+            (probe / "src/main.swt").write_text("""module walk_probe.main
+use std.env (args)
+use walk (Walker)
+fn main() io fails String {
+  let paths = args()
+  var walker = Walker.new()
+  let listing = (inout walker).logical_tree(paths[1], true)?
+  assert listing.items.is_empty() && listing.dirs == 8u64
+  assert listing.files == 8u64 && listing.apparent == 32u64
+}
+""")
+            exe = probe.resolve() / "walk-check"
+            run(compiler, "build", probe, "--release", "--no-cache", "--human", "-o", exe)
+            run(exe, folders.resolve())
+            # Give workers uneven amounts of work and different subtotals.
+            # Losing a job or claiming one twice should change the total.
+            for i in range(8):
+                for j in range(1 << i):
+                    (folders / f"part{i}" / f"file{j}").write_bytes(b"x" * (i + 1))
+            expected = str(32 + sum((i + 1) * (1 << i) for i in range(8)))
+            for _ in range(3):
+                assert command("sdu", "-sb", folders).split()[0] == expected
+            # Force individual metadata lookup for a multiply-linked file.
+            (folders / "part1" / "alias").hardlink_to(folders / "part0" / "MiXeD.log")
+            assert command("sdu", "-sb", folders).split()[0] == expected
+    if sys.platform == "darwin":
+        # Exercise the worker pool on an uneven tree, then force a
+        # hard-link retry and verify no partial totals survive.
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            root_dir = Path(directory)
+            total = 0
+            for i in range(53):
+                folder = root_dir / f"d{i}"
+                folder.mkdir()
+                for j in range(260 + i):
+                    (folder / f"item{j}").touch()
+                total += (folder / "data").write_bytes(b"b" * (i + 1))
+            assert command("sdu", "-sb", root_dir).split()[0] == str(total)
+            # Mix sparse and dense siblings with a file in the parent.
+            total += (root_dir / "top").write_bytes(b"root file")
+            for i in range(53, 100):
+                folder = root_dir / f"d{i}"
+                folder.mkdir()
+                total += (folder / "data").write_bytes(b"b" * (i + 1))
+            assert command("sdu", "-sb", root_dir).split()[0] == str(total)
+            (root_dir / "d49" / "alias").hardlink_to(root_dir / "d3" / "data")
+            assert command("sdu", "-sb", root_dir).split()[0] == str(total)
+            # Verify logical_summary falls back cleanly on a file or symlink root.
+            assert command("sdu", "-sb", root_dir / "top").split()[0] == "9"
+            link_root = root_dir / "symroot"
+            link_root.symlink_to("d0")
+            assert command("sdu", "-sb", link_root).split()[0] == "2"
+        # Exercise Darwin fast_paths and its transactional fallback against -j 1.
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            search_root = Path(directory)
+            (search_root / "top.bin").write_bytes(b"a")
+            (search_root / ".hidden.bin").write_bytes(b"b")
+            hidden_dir = search_root / ".secret"
+            hidden_dir.mkdir()
+            (hidden_dir / "in.bin").write_bytes(b"c")
+            for i in range(10):
+                sub = search_root / f"s{i}"
+                sub.mkdir()
+                (sub / f"Item{i}.BIN").write_bytes(b"x")
+                (sub / f"skip{i}.txt").write_bytes(b"y")
+                (sub / ".dot.bin").write_bytes(b"z")
+            for flags in [
+                ["-H", "-I", "-t", "f", "-F", ".bin"],
+                ["-I", "-t", "f", "-F", ".bin"],
+                ["-H", "-I", "-t", "f", "-e", "bin", ""],
+                ["-H", "-I", "-t", "f", "--max-depth", "1", "-F", ".bin"],
+                ["-H", "-I", "-t", "f", "--min-depth", "2", "-F", ".bin"],
+            ]:
+                fast = sorted(command("sfd", *flags, search_root).splitlines())
+                ref = sorted(command("sfd", "-j", "1", *flags, search_root).splitlines())
+                assert fast == ref and fast, (flags, fast, ref)
+            fast0 = sorted(command("sfd", "-H", "-I", "-t", "f", "-0", "-F", ".bin", search_root, binary=True).split(b"\0"))
+            ref0 = sorted(command("sfd", "-j", "1", "-H", "-I", "-t", "f", "-0", "-F", ".bin", search_root, binary=True).split(b"\0"))
+            assert fast0 == ref0
+            # Depth-3 directories and min/max depth bounds must match -j 1 exactly.
+            deep = search_root / "s3" / "nested"
+            deep.mkdir()
+            (deep / "deep.bin").write_bytes(b"d")
+            for flags in [
+                ["-H", "-I", "-t", "f", "-F", ".bin"],
+                ["-H", "-I", "-t", "f", "--min-depth", "3", "-F", ".bin"],
+                ["-H", "-I", "-t", "f", "--max-depth", "2", "-F", ".bin"],
+            ]:
+                fast_deep = sorted(command("sfd", *flags, search_root).splitlines())
+                ref_deep = sorted(command("sfd", "-j", "1", *flags, search_root).splitlines())
+                assert fast_deep == ref_deep and fast_deep, (flags, fast_deep, ref_deep)
+            assert any(p.endswith("deep.bin") for p in sorted(command("sfd", "-H", "-I", "-t", "f", "--min-depth", "3", "-F", ".bin", search_root).splitlines()))
+            # Exercise Darwin GCD range counting (>= 2 MiB periodic, unterminated tail, non-periodic fallback, and binary NUL skip).
+            periodic = search_root / "periodic.txt"
+            periodic.write_bytes((b"fn compute(x)\n" + b"let variable = 42\n" * 3) * 40000 + b"fn tail_match")
+            assert command("sgrep", "-F", "-c", "fn ", periodic) == "40001"
+            assert command("sgrep", "-j", "1", "-F", "-c", "fn ", periodic) == "40001"
+            varied = search_root / "varied.txt"
+            varied.write_bytes(b"".join(f"line-{i:06d} {'fn ' if i % 7 == 0 else 'ok '}\n".encode() for i in range(130000)))
+            assert command("sgrep", "-F", "-c", "fn ", varied) == command("sgrep", "-j", "1", "-F", "-c", "fn ", varied)
+            binary_big = search_root / "binary.dat"
+            binary_big.write_bytes((b"fn compute(x)\n" + b"let\x00variable = 42\n") * 80000)
+            assert command("sgrep", "-F", "-c", "fn ", binary_big, status=1) == ""
+    rows = b"north,7\nsouth,3\n" * 20000 + b"last,9"
+    assert command("sawk", "-F", ",", "{s+=$2} END {print s,NR,$1}", stdin=rows) == "200009 40001 last"
+    assert command("sgrep", "-Fc", "south", stdin=rows) == "20000"
+    items = b'{"rows":[' + b'{"key":"value"},' * 20000 + b'{"key":"last"}]}'
+    assert command("sjq", "-r", ".rows[].key", stdin=items, binary=True) == b"value\n" * 20000 + b"last\n"
     assert json.loads(command("sapi", "snapshot", "examples/hello", "--compiler", compiler))["kind"] == "package"
     command("smotion", "generate", "--title", "SDK", "--out", "motion.json")
     scene = json.loads(Path("motion.json").read_text())

@@ -11,7 +11,19 @@ use std.path (basename, extension, normalize)
 use std.rt (to_usize)
 use std.proc (exit)
 use std.thread (Thread, SyncChannel, cpu_count)
-use walk (Walker, Entry, child, entries, info, glob_match, parse_size)
+use walk (Walker, Entry, child, entries, info, glob_match, parse_size, logical_summary)
+
+// Keep the default bulk-metadata queue bounded to 3 on Darwin to avoid
+// XNU APFS lock contention on 4+ concurrent metadata readers. Explicit
+// thread counts still take precedence on every platform.
+@cfg(target_os = "macos")
+const DEFAULT_MAX: USize = 3usize
+@cfg(target_os = "macos")
+const BULK: Bool = true
+@cfg(not(target_os = "macos"))
+const BULK: Bool = false
+@cfg(not(target_os = "macos"))
+const DEFAULT_MAX: USize = 32usize
 
 struct Options {
   source: String
@@ -93,10 +105,15 @@ fn size(e: Entry, apparent: Bool) -> U64 {
 fn summarize(inout walker: Walker, ref group: List[Directory], device: U64, ref o: Options) io -> Batch {
   var result = Batch(dirs: 0u64, children: List.empty(), shared: List.empty(), disk: 0u64, apparent: 0u64,
     files: 0u64, links: 0u64, error: "")
+  if BULK && group.len() > 1usize { (inout walker).pin_parent(group[0].path) }
   for job in group {
     result.dirs += 1u64
-    match (inout walker).totals(job.path, o.one_fs, device) {
+    let listing_result = if BULK && o.apparent && !o.json && !o.one_fs {
+      (inout walker).logical_tree(job.path, job.depth == 0 && o.threads == 0usize)
+    } else { (inout walker).totals(job.path, o.one_fs, device) }
+    match listing_result {
       .ok(listing) {
+        result.dirs += listing.dirs
         result.disk += listing.disk
         result.apparent += listing.apparent
         result.files += listing.files
@@ -138,14 +155,30 @@ fn worker(ref jobs: SyncChannel[List[Directory]], ref results: SyncChannel[Batch
   0
 }
 
+fn merge_batch(ref batch: Batch, inout pending: List[Directory], inout s: Scan) io -> Unit {
+  s.disk += batch.disk
+  s.apparent += batch.apparent
+  s.dirs += batch.dirs
+  s.files += batch.files
+  s.links += batch.links
+  if !batch.error.is_empty() {
+    eprintln("sdu: " + batch.error)
+    s.failed = true
+  }
+  for dir in batch.children { (inout pending).push(dir) }
+  for item in batch.shared {
+    if mark_seen(inout s.seen, item.dev, item.ino) {
+      s.disk += size(item, false)
+      s.apparent += size(item, true)
+    } else {
+      s.deduped_links += 1u64
+      s.deduped_disk += size(item, false)
+      s.deduped_apparent += size(item, true)
+    }
+  }
+}
+
 fn summary(path: String, root: Entry, ref o: Options, inout s: Scan) io -> U64 {
-  let jobs: SyncChannel[List[Directory]] = SyncChannel.new(64usize)
-  let results: SyncChannel[Batch] = SyncChannel.new(64usize)
-  var limit = o.threads
-  if limit == 0usize { limit = cpu_count() }
-  if limit > 32usize { limit = 32usize }
-  if limit < 1usize { limit = 1usize }
-  var threads: List[Thread] = List.empty()
   let device = root.dev
   let opts = o
   var pending: List[Directory] = List.empty()
@@ -153,50 +186,59 @@ fn summary(path: String, root: Entry, ref o: Options, inout s: Scan) io -> U64 {
   var active = 0
   s.disk = size(root, false)
   s.apparent = size(root, true)
-  let parallel = limit * 2usize
+  var local = Walker.new()
+  // Avoid creating channels or querying the CPU count when the local
+  // walker finishes the tree. This includes flat and bulk directory scans.
+  while pending.len() == 1usize {
+    let batch = summarize(inout local, pending, device, opts)
+    pending = List.empty()
+    merge_batch(batch, inout pending, inout s)
+  }
+  if pending.is_empty() { return if o.apparent { s.apparent } else { s.disk } }
+  let jobs: SyncChannel[List[Directory]] = SyncChannel.new(64usize)
+  let results: SyncChannel[Batch] = SyncChannel.new(64usize)
+  var limit = o.threads
+  if limit == 0usize {
+    limit = cpu_count()
+    if limit > DEFAULT_MAX { limit = DEFAULT_MAX }
+  }
+  if limit > 32usize { limit = 32usize }
+  if limit < 1usize { limit = 1usize }
+  var threads: List[Thread] = List.empty()
+  // Use the coordinator for single directories, including the root.
+  // A broad frontier is split once so workers need fewer queue handoffs.
   while !pending.is_empty() || active > 0 {
-    // Start workers only when the directory tree branches.
-    while threads.len() < limit && threads.len() < pending.len() {
+    if active == 0 && (pending.len() == 1usize || limit == 1usize) {
+      let group = pending
+      pending = List.empty()
+      if !results.send(summarize(inout local, group, device, opts)) { exit(2) }
+      active += 1
+    }
+    while threads.len() + 1usize < limit && threads.len() + 1usize < pending.len() {
       let handle = Thread.start_io(fn() -> Int { worker(jobs, results, device, opts) })
       (inout threads).push(handle)
     }
+    var width = if BULK { (pending.len() + limit - 1usize) / limit } else { pending.len() / (2usize * limit) }
+    if width < 1usize { width = 1usize }
+    if width > 32usize { width = 32usize }
     while active < 64 && !pending.is_empty() {
-      // Share a channel round trip across several directories only
-      // when there is enough work to keep the entire pool occupied.
       var group: List[Directory] = List.empty()
-      var width = pending.len() / parallel
-      if width < 1usize { width = 1usize }
-      if width > 8usize { width = 8usize }
+      if width > pending.len() { width = pending.len() }
       for _ in 0usize..width {
         let job = (inout pending).pop() else die("empty directory queue")
         (inout group).push(job)
       }
-      if !jobs.send(group) { exit(2) }
+      // The caller owns the last group. Like queued jobs, it has a
+      // reserved result slot, even if all workers finish first.
+      if pending.is_empty() || threads.is_empty() {
+        if !results.send(summarize(inout local, group, device, opts)) { exit(2) }
+      } else if !jobs.send(group) { exit(2) }
       active += 1
     }
     match results.recv() {
       .some(batch) {
         active -= 1
-        s.disk += batch.disk
-        s.apparent += batch.apparent
-        s.dirs += batch.dirs
-        s.files += batch.files
-        s.links += batch.links
-        if !batch.error.is_empty() {
-          eprintln("sdu: " + batch.error)
-          s.failed = true
-        }
-        for dir in batch.children { (inout pending).push(dir) }
-        for item in batch.shared {
-          if mark_seen(inout s.seen, item.dev, item.ino) {
-            s.disk += size(item, false)
-            s.apparent += size(item, true)
-          } else {
-            s.deduped_links += 1u64
-            s.deduped_disk += size(item, false)
-            s.deduped_apparent += size(item, true)
-          }
-        }
+        merge_batch(batch, inout pending, inout s)
       }
       .none { exit(2) }
     }
@@ -548,6 +590,22 @@ fn main() io -> Unit {
         exit(2)
       }
       j += 1usize
+    }
+  }
+  if BULK && o.apparent && !o.json && !o.one_fs && !o.ranked && !interactive && o.source.is_empty() && o.destination.is_empty() && o.exclude.is_empty() && !o.caches && !o.kernfs && o.threads == 0usize && (o.depth == 0 || plain) && paths.len() <= 1usize {
+    let target = if paths.is_empty() { "." } else { paths[0] }
+    if let total = logical_summary(target) {
+      if total >= o.threshold {
+        let units = (total + o.unit - 1u64) / o.unit
+        let value = if o.human { human(total) } else { "{units}" }
+        println("{value}\t{target}")
+      }
+      if o.grand {
+        let units = (total + o.unit - 1u64) / o.unit
+        let value = if o.human { human(total) } else { "{units}" }
+        println("{value}\ttotal")
+      }
+      return
     }
   }
   var doc = JsonDoc.empty_object()
