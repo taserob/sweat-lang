@@ -2,7 +2,7 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.1 (`1.1.1`).** Choose Linux, macOS on Apple silicon or Windows x64. The language,
+**Alpha 1.1 (`1.1.2`).** Choose Linux, macOS on Apple silicon or Windows x64. The language,
 standard library and package formats can change between preview builds.
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -69,7 +69,7 @@ fn main() async io {
 ## Quick Start
 
 [Download a signed SDK or Linux compiler and verify the archive](https://sweat.sh/downloads/)
-or get the [signed source archive](https://github.com/taserob/sweat-lang/releases/tag/v1.1.1).
+or get the [signed source archive](https://github.com/taserob/sweat-lang/releases/tag/v1.1.2).
 The public repository contains one snapshot per release. Development happens
 separately. Use a release tag when reporting bugs or proposing changes.
 
@@ -344,7 +344,7 @@ Sweat ships a compiler-extracted agent dictionary (public symbols from all 59 `s
 
 - **Files:** [AGENTS.md](AGENTS.md) · [docs/agent/llms.txt](docs/agent/llms.txt) · [docs/agent/llms-full.txt](docs/agent/llms-full.txt) · [docs/agent/dictionary.json](docs/agent/dictionary.json) · [docs/agent/mcp.json](docs/agent/mcp.json)
 - **Hosted online:** `https://sweat.sh/docs/` · `https://sweat.sh/llms.txt` · `https://sweat.sh/llms-full.txt` · `https://sweat.sh/agent/dictionary.json` · `https://sweat.sh/.well-known/mcp.json`
-- [Standalone MCP server](tools/sweat-mcp/README.md) with four resources and a 49-tool catalog on all four SDK hosts. Run `sweat_tools` to discover installed commands. Use `sweat_verify` to check several build targets in one call.
+- [Standalone MCP server](tools/sweat-mcp/README.md) with four resources and a 51-tool catalog on all four SDK hosts. Run `sweat_tools` to discover installed commands. Use `sweat_gate` for a one-shot check/lint/audit/leak-test/build scorecard and `sweat_verify` to check several build targets in one call.
 - The built-in `sweat mcp` server offers ten compiler queries on all four SDK hosts.
 - **Verify freshness:** `make check-dev-tools && python3 tests/test_agent_mcp.py`
 

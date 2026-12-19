@@ -2,12 +2,13 @@ module sweat_mcp.workflow
 
 use std.env (var_opt)
 use std.fs (is_dir, is_file, is_symlink, symlink_metadata)
-use std.json (JsonDoc, J_ARR)
+use std.json (JsonDoc, parse_unique_bounded, J_ARR, J_OBJ)
 use std.os (TempDir, rename_noreplace)
 use std.path (join, dirname)
 use std.rt (to_usize)
-use sweat_mcp.live (opt, flag, create_target, write_root, inside)
+use sweat_mcp.live (opt, flag, canonical, create_target, write_root, inside)
 use sweat_mcp.process (run, output_limit, LARGE_OUTPUT_LIMIT)
+use sweat_mcp.schema (HOST_WINDOWS)
 
 /// Canonical compiler targets shared by validation and discovery.
 pub const BUILD_TARGETS: String = "x86_64-linux,aarch64-linux,macos-aarch64,windows-x64,ios-arm64,ios-simulator-arm64,uefi-x64,wasm32"
@@ -193,15 +194,519 @@ fn verify(exe: String, path: String, ref args: JsonDoc) io fails String -> Strin
   summary + ",\"results\":[" + results.join(",") + "]}"
 }
 
+fn has_arg(ref args: JsonDoc, key: String) -> Bool {
+  (args.obj_get(args.root, key) else -1) >= 0
+}
+
+fn int_option(inout cmd: List[String], ref args: JsonDoc, key: String, switch_name: String, min: Int, max: Int) fails String -> Unit {
+  let id = args.obj_get(args.root, key) else { return }
+  let n = args.as_int(id) else { fail "expected integer {key}" }
+  if n < min || n > max { fail "{key} must be between {min} and {max}" }
+  cmd.push(switch_name)
+  cmd.push(String.from_int(n))
+}
+
+fn u64_option(inout cmd: List[String], ref args: JsonDoc, key: String, switch_name: String) fails String -> Unit {
+  let id = args.obj_get(args.root, key) else { return }
+  let n = args.as_u64(id) else { fail "expected unsigned integer {key}" }
+  cmd.push(switch_name)
+  cmd.push(String.from_u64(n))
+}
+
+fn is_simulation_report(ref raw: String) -> Bool {
+  if raw.is_empty() { return false }
+  let doc = parse_unique_bounded(raw, 262144usize) else { return false }
+  if doc.nodes[to_usize(doc.root)].kind != J_OBJ { return false }
+  doc.obj_get(doc.root, "operation").is_some() && doc.obj_get(doc.root, "status").is_some()
+}
+
+fn reject_args(ref args: JsonDoc, keys: String, message: String) fails String -> Unit {
+  for key in keys.split(",") {
+    if has_arg(args, key) { fail message }
+  }
+}
+
+fn simulate_with_mode(exe: String, path: String, mode: String, ref args: JsonDoc) io fails String -> String {
+  if (var_opt("SWEAT_MCP_EXEC") else "") != "1" {
+    fail "Executing project code requires SWEAT_MCP_EXEC=1 on a trusted workspace."
+  }
+  if mode != "simulate" && mode != "bfs" && mode != "trace" {
+    fail "mode must be simulate, bfs, or trace"
+  }
+
+  var sim_args: List[String] = List.empty()
+  sim_args.push("--json")
+  if flag(args, "plant_bug")? { sim_args.push("--plant-bug") }
+
+  if mode == "bfs" {
+    reject_args(args, "trace_file,strict_state,runs,seed,max_steps,exhaustive,replay",
+      "mode=bfs only accepts max_states, max_depth, jobs, check_deadlock, plant_bug, html, release, and feature flags")?
+    sim_args.push("--bfs")
+    int_option(inout sim_args, args, "max_states", "--max-states", 1, 10000000)?
+    int_option(inout sim_args, args, "max_depth", "--max-depth", 0, 4096)?
+    int_option(inout sim_args, args, "jobs", "--jobs", 1, 64)?
+    if flag(args, "check_deadlock")? { sim_args.push("--check-deadlock") }
+  } else if mode == "trace" {
+    reject_args(args, "max_states,max_depth,jobs,check_deadlock,save_trace,runs,seed,max_steps,exhaustive,replay",
+      "mode=trace only accepts trace_file, strict_state, plant_bug, html, release, and feature flags")?
+    let raw_trace = opt(args, "trace_file")?.trim()
+    if raw_trace.is_empty() { fail "mode=trace requires trace_file" }
+    if raw_trace.contains("\0") || raw_trace.len() > 4095usize { fail "invalid trace_file" }
+    let trace_path = canonical(raw_trace)?
+    if !inside(trace_path, write_root()?) { fail "trace_file is outside the permitted root" }
+    if !is_file(trace_path) { fail "trace_file must be an existing regular file" }
+    sim_args.push("--trace")
+    sim_args.push(trace_path)
+    if flag(args, "strict_state")? { sim_args.push("--strict-state") }
+  } else {
+    reject_args(args, "trace_file,strict_state,max_states,max_depth,jobs,check_deadlock,save_trace",
+      "mode=simulate only accepts runs, seed, max_steps, exhaustive, replay, plant_bug, html, release, and feature flags")?
+    int_option(inout sim_args, args, "runs", "--runs", 1, 1000000)?
+    u64_option(inout sim_args, args, "seed", "--seed")?
+    int_option(inout sim_args, args, "max_steps", "--max-steps", 1, 4096)?
+    if flag(args, "exhaustive")? { sim_args.push("--exhaustive") }
+    option(inout sim_args, args, "replay", "--replay")?
+  }
+
+  var html_dest = ""
+  var save_trace_dest = ""
+  var build_base = write_root()?
+  let raw_html = opt(args, "html")?.trim()
+  if !raw_html.is_empty() {
+    html_dest = create_target(raw_html)?
+    build_base = dirname(html_dest)
+  }
+  let raw_save = opt(args, "save_trace")?.trim()
+  if !raw_save.is_empty() {
+    save_trace_dest = create_target(raw_save)?
+    if !html_dest.is_empty() && save_trace_dest == html_dest {
+      fail "html and save_trace must use separate output paths"
+    }
+    if html_dest.is_empty() { build_base = dirname(save_trace_dest) }
+  }
+
+  let temp = TempDir.new_in(build_base, ".sweat_mcp_") else { fail "cannot create simulation directory" }
+  let bin_name = if HOST_WINDOWS { "model.exe" } else { "model" }
+  let artifact = join(temp.path, bin_name)
+  var html_tmp = ""
+  if !html_dest.is_empty() {
+    html_tmp = join(temp.path, "report.html")
+    sim_args.push("--html")
+    sim_args.push(html_tmp)
+  }
+  var save_trace_tmp = ""
+  var trace_temp: Option[TempDir] = Option.none
+  if !save_trace_dest.is_empty() {
+    if dirname(save_trace_dest) == build_base {
+      save_trace_tmp = join(temp.path, "counterexample.jsonl")
+    } else {
+      let t2 = TempDir.new_in(dirname(save_trace_dest), ".sweat_mcp_") else { fail "cannot create trace directory" }
+      save_trace_tmp = join(t2.path, "counterexample.jsonl")
+      trace_temp = Option.some(t2)
+    }
+    sim_args.push("--save-trace")
+    sim_args.push(save_trace_tmp)
+  }
+
+  var build_cmd: List[String] = List.empty()
+  build_cmd.push("build")
+  build_cmd.push(path)
+  build_cmd.push("--json")
+  if flag(args, "release")? { build_cmd.push("--release") }
+  feature_args(inout build_cmd, args)?
+  incremental_args(inout build_cmd, path)?
+  build_cmd.push("-o")
+  build_cmd.push(artifact)
+  let _ = execute(exe, build_cmd)?
+
+  let result = run(artifact, sim_args, output_limit(LARGE_OUTPUT_LIMIT), "")?
+  let out = result.stdout.trim()
+  if is_simulation_report(out) {
+    if !html_dest.is_empty() && is_file(html_tmp) {
+      rename_noreplace(html_tmp, html_dest) else { fail "could not publish HTML report without replacement" }
+    }
+    if !save_trace_dest.is_empty() && is_file(save_trace_tmp) {
+      rename_noreplace(save_trace_tmp, save_trace_dest) else { fail "could not publish trace without replacement" }
+    }
+    let _ = trace_temp
+    return out
+  }
+  let _ = trace_temp
+  let text = (result.stdout + "\n" + result.stderr).trim()
+  if !result.success {
+    if text.is_empty() { fail "sweat simulate failed" }
+    fail text
+  }
+  if text.is_empty() { return "{\"ok\":true}" }
+  text
+}
+
+fn simulate(exe: String, path: String, ref args: JsonDoc) io fails String -> String {
+  let raw_mode = opt(args, "mode")?.trim()
+  let mode = if raw_mode.is_empty() { "simulate" } else { raw_mode }
+  simulate_with_mode(exe, path, mode, args)?
+}
+
+fn bool_default(ref args: JsonDoc, key: String, fallback: Bool) fails String -> Bool {
+  if !has_arg(args, key) { return fallback }
+  flag(args, key)?
+}
+
+fn count_diag_severity(ref text: String, needle: String) -> USize {
+  var count: USize = 0usize
+  for line in text.split("\n") {
+    if line.contains(needle) { count += 1usize }
+  }
+  count
+}
+
+fn json_int_field(ref doc: JsonDoc, key: String, fallback: Int) -> Int {
+  match doc.obj_get(doc.root, key) {
+    .some(id) { doc.as_int(id) else fallback }
+    .none { fallback }
+  }
+}
+
+fn json_field_int(ref raw: String, limit: USize, key: String, fallback: Int) -> Int {
+  if raw.is_empty() { return fallback }
+  match parse_unique_bounded(raw, limit) {
+    .ok(doc) { json_int_field(doc, key, fallback) }
+    .err(_) { fallback }
+  }
+}
+
+fn json_field_bool(ref raw: String, limit: USize, key: String, fallback: Bool) -> Bool {
+  if raw.is_empty() { return fallback }
+  match parse_unique_bounded(raw, limit) {
+    .ok(doc) {
+      match doc.obj_get(doc.root, key) {
+        .some(id) { doc.as_bool(id) else fallback }
+        .none { fallback }
+      }
+    }
+    .err(_) { fallback }
+  }
+}
+
+fn json_field_str(ref raw: String, limit: USize, key: String, fallback: String) -> String {
+  if raw.is_empty() { return fallback }
+  match parse_unique_bounded(raw, limit) {
+    .ok(doc) {
+      match doc.obj_get(doc.root, key) {
+        .some(id) { doc.as_str(id) else fallback }
+        .none { fallback }
+      }
+    }
+    .err(_) { fallback }
+  }
+}
+
+fn gate_cmd(sub: String, path: String) -> List[String] {
+  var cmd: List[String] = List.empty()
+  cmd.push(sub)
+  cmd.push(path)
+  cmd
+}
+
+fn gate_safety_flags(inout cmd: List[String], forbid_unsafe: Bool, deny_must_use: Bool) -> Unit {
+  if forbid_unsafe { cmd.push("--forbid-unsafe") }
+  if deny_must_use { cmd.push("--deny-unused-must-use") }
+}
+
+fn gate_test_stage(
+  exe: String,
+  path: String,
+  ref args: JsonDoc,
+  stage: String,
+  fail_msg: String,
+  flag1: String,
+  flag2: String,
+  inout stages: List[String],
+  inout failures: List[String]
+) io fails String -> Unit {
+  var cmd = gate_cmd("test", path)
+  cmd.push(flag1)
+  if !flag2.is_empty() { cmd.push(flag2) }
+  cmd.push("--json")
+  feature_args(inout cmd, args)?
+  let res = run(exe, cmd, output_limit(LARGE_OUTPUT_LIMIT), "")?
+  if !res.success {
+    failures.push(fail_msg)
+    let txt = (res.stdout + "\n" + res.stderr).trim()
+    stages.push(stage.json_quote() + ":{\"ok\":false,\"diagnostics\":" + brief(txt).json_quote() + "}")
+  } else {
+    stages.push(stage.json_quote() + ":{\"ok\":true}")
+  }
+}
+
+fn gate_envelope(
+  ok: Bool,
+  path: String,
+  exec_on: Bool,
+  bytes_json: String,
+  has_budget: Bool,
+  max_bytes: U64,
+  budget_ok: Bool,
+  ref stages: List[String],
+  ref failures: List[String]
+) -> String {
+  var fail_items: List[String] = List.empty()
+  for f in failures { fail_items.push(f.json_quote()) }
+  let max_b_j = if has_budget { "{max_bytes}" } else { "null" }
+  ("{\"ok\":" + String.from_bool(ok) +
+    ",\"path\":" + path.json_quote() +
+    ",\"execEnabled\":" + String.from_bool(exec_on) +
+    ",\"bytes\":" + bytes_json +
+    ",\"maxBytes\":" + max_b_j +
+    ",\"budgetOk\":" + String.from_bool(budget_ok) +
+    ",\"stages\":{" + stages.join(",") +
+    "},\"failures\":[" + fail_items.join(",") + "]}")
+}
+
+fn gate(exe: String, path: String, ref args: JsonDoc) io fails String -> String {
+  let exec_on = (var_opt("SWEAT_MCP_EXEC") else "") == "1"
+  let forbid_unsafe = bool_default(args, "forbid_unsafe", true)?
+  let deny_must_use = bool_default(args, "deny_unused_must_use", true)?
+  let strict_sec = flag(args, "strict_security")?
+  let deny_warn = flag(args, "deny_warnings")?
+  let check_leaks = bool_default(args, "check_leaks", true)?
+  let do_race = flag(args, "race")?
+  let do_san = flag(args, "sanitize")?
+  let do_verify_cg = flag(args, "verify_codegen")?
+  let sim_mode = opt(args, "simulate_mode")?.trim()
+  if !sim_mode.is_empty() && sim_mode != "simulate" && sim_mode != "bfs" && sim_mode != "trace" {
+    fail "simulate_mode must be simulate, bfs, or trace"
+  }
+  if (do_race || do_san || !sim_mode.is_empty()) && !exec_on {
+    fail "Executing project code requires SWEAT_MCP_EXEC=1 on a trusted workspace."
+  }
+  var max_bytes: U64 = 0u64
+  var has_budget = false
+  match args.obj_get(args.root, "max_bytes") {
+    .some(id) {
+      let n = args.as_int(id) else { fail "expected integer max_bytes" }
+      if n < 1 || n > 1073741824 { fail "max_bytes must be between 1 and 1073741824" }
+      max_bytes = std.rt.to_u64(n)
+      has_budget = true
+    }
+    .none {}
+  }
+  var max_stack: U64 = 0u64
+  var has_stack_budget = false
+  match args.obj_get(args.root, "max_stack_bytes") {
+    .some(id) {
+      let n = args.as_int(id) else { fail "expected integer max_stack_bytes" }
+      if n < 1 || n > 67108864 { fail "max_stack_bytes must be between 1 and 67108864" }
+      max_stack = std.rt.to_u64(n)
+      has_stack_budget = true
+    }
+    .none {}
+  }
+  let do_verify = has_arg(args, "targets")
+  if do_verify { let _ = verify_targets(args)? }
+
+  var failures: List[String] = List.empty()
+  var stages: List[String] = List.empty()
+  var bytes_json = "null"
+  var budget_ok = true
+
+  // 1. Type / borrow / effect check
+  var chk_cmd = gate_cmd("check", path)
+  chk_cmd.push("--json")
+  gate_safety_flags(inout chk_cmd, forbid_unsafe, deny_must_use)
+  feature_args(inout chk_cmd, args)?
+  incremental_args(inout chk_cmd, path)?
+  let chk_res = run(exe, chk_cmd, output_limit(LARGE_OUTPUT_LIMIT), "")?
+  let chk_txt = (chk_res.stdout + "\n" + chk_res.stderr).trim()
+  if !chk_res.success {
+    failures.push("check failed")
+    stages.push("\"check\":{\"ok\":false,\"diagnostics\":" + brief(chk_txt).json_quote() + "}")
+    return gate_envelope(false, path, exec_on, "null", has_budget, max_bytes, false, stages, failures)
+  }
+  stages.push("\"check\":{\"ok\":true}")
+
+  // 2. Lint (always inspect security lints; fail if strict_security or deny_warnings)
+  var lint_cmd = gate_cmd("lint", path)
+  lint_cmd.push("--json")
+  lint_cmd.push("--strict-security")
+  gate_safety_flags(inout lint_cmd, forbid_unsafe, deny_must_use)
+  if deny_warn || strict_sec { lint_cmd.push("--deny-warnings") }
+  feature_args(inout lint_cmd, args)?
+  let lint_res = run(exe, lint_cmd, output_limit(LARGE_OUTPUT_LIMIT), "")?
+  let lint_txt = (lint_res.stdout + "\n" + lint_res.stderr).trim()
+  let lint_warns = count_diag_severity(lint_txt, "\"severity\":\"warning\"")
+  let lint_errs = count_diag_severity(lint_txt, "\"severity\":\"error\"")
+  if !lint_res.success {
+    failures.push("lint failed")
+    stages.push("\"lint\":{\"ok\":false,\"warnings\":{lint_warns},\"errors\":{lint_errs},\"diagnostics\":" + brief(lint_txt).json_quote() + "}")
+  } else {
+    let diag_extra = if lint_warns > 0usize { ",\"diagnostics\":" + brief(lint_txt).json_quote() } else { "" }
+    stages.push("\"lint\":{\"ok\":true,\"warnings\":{lint_warns},\"errors\":0" + diag_extra + "}")
+  }
+
+  // 3. Safety audit
+  var sa_cmd = gate_cmd("safety-audit", path)
+  sa_cmd.push("--json")
+  if forbid_unsafe { sa_cmd.push("--strict") }
+  let sa_res = run(exe, sa_cmd, output_limit(LARGE_OUTPUT_LIMIT), "")?
+  let sa_out = sa_res.stdout.trim()
+  let sa_findings = json_field_int(sa_out, 65536usize, "findings_count", 0)
+  if !sa_res.success {
+    failures.push("safety-audit failed")
+    stages.push("\"safetyAudit\":{\"ok\":false,\"findings\":{sa_findings},\"report\":" + brief(sa_out).json_quote() + "}")
+  } else {
+    stages.push("\"safetyAudit\":{\"ok\":true,\"findings\":{sa_findings}}")
+  }
+
+  // 4. Tests (--check-leaks when SWEAT_MCP_EXEC=1, else --list discovery)
+  var t_cmd = gate_cmd("test", path)
+  t_cmd.push("--json")
+  if exec_on {
+    if check_leaks { t_cmd.push("--check-leaks") }
+  } else {
+    t_cmd.push("--list")
+  }
+  feature_args(inout t_cmd, args)?
+  let t_res = run(exe, t_cmd, output_limit(LARGE_OUTPUT_LIMIT), "")?
+  let t_out = t_res.stdout.trim()
+  if exec_on {
+    var t_passed = 0
+    var t_failed = 0
+    if !t_out.is_empty() {
+      match parse_unique_bounded(t_out, 262144usize) {
+        .ok(doc) {
+          t_passed = json_int_field(doc, "passed", 0)
+          t_failed = json_int_field(doc, "failed", 0)
+        }
+        .err(_) {}
+      }
+    }
+    if !t_res.success {
+      failures.push("tests failed")
+      let t_diag = (t_res.stdout + "\n" + t_res.stderr).trim()
+      stages.push("\"test\":{\"ok\":false,\"executed\":true,\"checkLeaks\":" + String.from_bool(check_leaks) +
+        ",\"passed\":{t_passed},\"failed\":{t_failed},\"diagnostics\":" + brief(t_diag).json_quote() + "}")
+    } else {
+      stages.push("\"test\":{\"ok\":true,\"executed\":true,\"checkLeaks\":" + String.from_bool(check_leaks) +
+        ",\"passed\":{t_passed},\"failed\":{t_failed}}")
+    }
+  } else {
+    var discovered: USize = 0usize
+    if !t_out.is_empty() {
+      for ln in t_out.split("\n") {
+        if !ln.trim().is_empty() { discovered += 1usize }
+      }
+    }
+    stages.push("\"test\":{\"ok\":" + String.from_bool(t_res.success) + ",\"executed\":false,\"discovered\":{discovered}}")
+    if !t_res.success { failures.push("test discovery failed") }
+  }
+
+  // 5. Optional race detector
+  if do_race {
+    gate_test_stage(exe, path, args, "race", "race check failed", "--race", "", inout stages, inout failures)?
+  }
+
+  // 6. Optional sanitizer
+  if do_san {
+    gate_test_stage(exe, path, args, "sanitize", "sanitizer failed", "--sanitize", "--leak-check", inout stages, inout failures)?
+  }
+
+  // 7. Optional simulation (simulate / bfs / trace)
+  if !sim_mode.is_empty() {
+    match simulate_with_mode(exe, path, sim_mode, args) {
+      .ok(rep) {
+        let sim_ok = json_field_str(rep, 262144usize, "status", "") == "pass"
+        if !sim_ok { failures.push("simulation failed") }
+        stages.push("\"simulate\":{\"ok\":" + String.from_bool(sim_ok) + ",\"mode\":" + sim_mode.json_quote() + ",\"report\":" + rep + "}")
+      }
+      .err(msg) {
+        failures.push("simulation failed")
+        stages.push("\"simulate\":{\"ok\":false,\"mode\":" + sim_mode.json_quote() + ",\"diagnostics\":" + brief(msg).json_quote() + "}")
+      }
+    }
+  }
+
+  // 8. Stripped release build + optional max_bytes size ceiling
+  let is_lib_only = is_dir(path) && is_file(join(join(path, "src"), "lib.swt")) && !is_file(join(join(path, "src"), "main.swt"))
+  if is_lib_only && !has_budget {
+    stages.push("\"build\":{\"ok\":true,\"skipped\":true,\"reason\":\"library package\"}")
+  } else {
+    let temp = TempDir.new_in(write_root()?, ".sweat_mcp_") else { fail "cannot create build directory" }
+    let gate_name = if HOST_WINDOWS { "gate.exe" } else { "gate" }
+    let artifact = join(temp.path, gate_name)
+    var b_cmd = gate_cmd("build", path)
+    b_cmd.push("--release")
+    b_cmd.push("--strip")
+    b_cmd.push("--no-cache")
+    b_cmd.push("--human")
+    if do_verify_cg { b_cmd.push("--verify-codegen") }
+    gate_safety_flags(inout b_cmd, forbid_unsafe, deny_must_use)
+    feature_args(inout b_cmd, args)?
+    b_cmd.push("-o")
+    b_cmd.push(artifact)
+    let b_res = run(exe, b_cmd, output_limit(LARGE_OUTPUT_LIMIT), "")?
+    if !b_res.success || !is_file(artifact) || is_symlink(artifact) {
+      failures.push("release build failed")
+      let b_txt = (b_res.stdout + "\n" + b_res.stderr).trim()
+      stages.push("\"build\":{\"ok\":false,\"bytes\":null,\"diagnostics\":" + brief(b_txt).json_quote() + "}")
+      if has_budget { budget_ok = false }
+    } else {
+      let info = symlink_metadata(artifact) else { fail "cannot read build artifact size" }
+      let sz = info.size
+      bytes_json = "{sz}"
+      if has_budget && sz > max_bytes {
+        budget_ok = false
+        failures.push("binary size {sz} exceeds max_bytes {max_bytes}")
+      }
+      stages.push("\"build\":{\"ok\":" + String.from_bool(budget_ok) + ",\"bytes\":{sz}}")
+    }
+  }
+
+  // 9. Optional static stack-depth ceiling
+  if has_stack_budget {
+    var sd_cmd = gate_cmd("stack-depth", path)
+    sd_cmd.push("--max-bytes")
+    sd_cmd.push("{max_stack}")
+    sd_cmd.push("--json")
+    feature_args(inout sd_cmd, args)?
+    let sd_res = run(exe, sd_cmd, output_limit(LARGE_OUTPUT_LIMIT), "")?
+    let sd_out = sd_res.stdout.trim()
+    let sd_max = json_field_int(sd_out, 262144usize, "max_stack_bytes", -1)
+    let sd_ok = sd_res.success && json_field_bool(sd_out, 262144usize, "ok", false)
+    if !sd_ok {
+      failures.push("stack depth check failed")
+      let sd_diag = (sd_res.stdout + "\n" + sd_res.stderr).trim()
+      stages.push("\"stackDepth\":{\"ok\":false,\"maxStackBytes\":{sd_max},\"limit\":{max_stack},\"diagnostics\":" + brief(sd_diag).json_quote() + "}")
+    } else {
+      stages.push("\"stackDepth\":{\"ok\":true,\"maxStackBytes\":{sd_max},\"limit\":{max_stack}}")
+    }
+  }
+
+  // 10. Optional multi-target verify
+  if do_verify {
+    let v_json = verify(exe, path, args)?
+    let v_ok = json_field_bool(v_json, 262144usize, "ok", false)
+    if !v_ok { failures.push("multi-target verify failed") }
+    stages.push("\"verify\":" + v_json)
+  }
+
+  gate_envelope(failures.is_empty(), path, exec_on, bytes_json, has_budget, max_bytes, budget_ok, stages, failures)
+}
+
 /// Translate a catalog command into a bounded, direct compiler invocation.
 pub fn workflow(exe: String, tool: String, path: String, ref args: JsonDoc) io fails String -> String {
   if tool == "verify" { return verify(exe, path, args)? }
+  if tool == "simulate" { return simulate(exe, path, args)? }
+  if tool == "gate" { return gate(exe, path, args)? }
   var cmd: List[String] = List.empty()
   cmd.push(tool)
   if tool != "doctor" { cmd.push(path) }
   if tool == "init" {
     let template = opt(args, "template")?.trim()
-    if !template.is_empty() && template != "hello" && template != "cli" && template != "lib" && template != "service" {
+    let valid_t = (template.is_empty() || template == "hello" || template == "cli" ||
+      template == "lib" || template == "service" || template == "api-sqlite" ||
+      template == "cli-stream" || template == "verified-model")
+    if !valid_t {
       fail "unknown template"
     }
     option(inout cmd, args, "template", "--template")?
@@ -219,6 +724,7 @@ pub fn workflow(exe: String, tool: String, path: String, ref args: JsonDoc) io f
       fail "Executing project code requires SWEAT_MCP_EXEC=1 on a trusted workspace."
     }
     if list { cmd.push("--list") }
+    if tool == "test" && !list && flag(args, "check_leaks")? { cmd.push("--check-leaks") }
     if tool == "bench" || tool == "test" { option(inout cmd, args, "filter", "--filter")? }
     if tool == "api-check" { option(inout cmd, args, "features", "--features")? }
     if tool == "safety-audit" && flag(args, "strict")? { cmd.push("--strict") }

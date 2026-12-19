@@ -75,11 +75,14 @@ input contains 250,000 identical four-field rows. The sort input contains
 | suniq, adjacent count | 8.892 | 12.851 |
 | ssed, replace every value with large | 5.420 | 78.009 |
 | ssort, unique keys in memory | 32.593 | 41.395 |
-| stranslate, ASCII lowercase to uppercase | 4.285 | 6.037 |
-| stranslate, delete a through e | 8.447 | 7.341 |
+| stranslate, ASCII lowercase to uppercase | 1.647 | 3.777 |
+| stranslate, delete a through e | 2.529 | 4.121 |
 
 The command READMEs cover other input shapes and results. Following the
-SIMD, crypto and algorithmic optimizations, `scmp` (AVX2/SSE2 diff scan + 256 KiB
+SIMD, crypto and algorithmic optimizations, `stranslate` (SWAR range detection
+with static `.rodata` compaction tables and x86-64 SSSE3 `pshufb` / AArch64
+NEON `tbl` in `packages/records/filter_prefix`, 2.53 ms vs 4.12 ms GNU `tr -d`
+and 1.65 ms vs 3.78 ms GNU `tr a-z A-Z`), `scmp` (AVX2/SSE2 diff scan + 256 KiB
 buffers, 4.63 ms vs 7.80 ms GNU `cmp`), `sdiff` (SIMD prefix/suffix trim +
 hashed-line linear-space Myers O(ND), 1.93 ms vs 2.65 ms GNU `diff` on 150k lines),
 `ssort` (parallel chunk sort/merge, 26.69 ms vs 31.48 ms GNU `sort`; `ssort -u`

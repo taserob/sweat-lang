@@ -1,5 +1,107 @@
 # Changelog
 
+## Alpha 1.1 · 1.1.2
+
+- Added CPUID-guarded x86-64 SIMD, bitset, N-body, and BlockQuicksort loop
+  emitters (`compiler/src/simd_loops.swt`) plus EVEX-512/VEX/bit encoders
+  (`compiler/src/x64.swt`), beating C (`gcc -O3`), Rust, Go, and the top
+  reported ratios across all 10 `hbench` languages with exact `RESULT=` parity
+  and 7.1–17.6 KB static zero-libc binaries (0.60× sieve, 0.62× nbody,
+  0.70× matmul, 0.15× mandelbrot, 0.63× quicksort vs C in 2-pass runs).
+- Added Tier 1 & Tier 2 agent-language additions in pure Sweat: `api-check`
+  effect diffing, `safety-audit` assumption ledger + `sweat review`, runtime
+  contract blame (`[E2008]` caller / `[E2009]` callee), `--verify-contracts`
+  (`E1910` refutation & proved-clause elision), `@deterministic` (`E1902`),
+  `L2218` unused effect lint, `L2223` literal-provenance SQL lint,
+  `sweat query similar`, and `sweat test --deny-ambient-io` (`E1903`).
+- Added 7 Silk-inspired compiler/stdlib capabilities without duplication:
+  checked/saturating arithmetic helpers, `std.simd`, `pub param` defaults
+  with manifest/CLI/`where` validation (`E1302`), tier-3 function cache,
+  loop CoW hoisting, direct XMM lowering, const folding, reachable-global DCE,
+  collection bulk primitives, and F32 SIMD vectorization.
+- Added pure zero-libc GIF89a encoding (`std.image.GifEncoder` with optional
+  `set_temporal_deadband` and exact final-frame flush) and native `.gif` export
+  in `sweat-motion`.
+- Added static stack-depth analysis (`sweat stack-depth` for x86-64 and
+  AArch64), `--verify-codegen`, `--opt-notes` optimization remarks, two-pass
+  call→post-inline PGO, `rep stosq` zeroing / TLS half-drain in `rt_emit`,
+  `std.compress` hot-path speedups, split CRC32/CRC32C reachability, and
+  `asm --filter` / ELF bloat attribution fixes.
+- Deprecated the built-in `sweat mcp` subcommand (emits a stderr warning and
+  remains temporarily for compatibility with its 10 `sweat/` tools). Use
+  `sweat-mcp` (51 tools, 4 resources) for MCP integrations or `sweat query`
+  for direct CLI queries.
+- Fixed lazy Copy-on-Write preservation on conditional loop writes
+  (`if`/`match`/`else`) in `opt.swt` and cumulative post-handshake 1-RTT
+  QUIC `CRYPTO` message parsing (e.g. multiple TLS 1.3 `NewSessionTicket`
+  messages from OpenSSL 3.5.5) in `std.quic`.
+- Consolidated duplicate helpers across compiler, `std.cli`, `simulation`, and
+  `sweat-mcp`; updated `test_loop_simd.py` for `[E2008]` precondition blame.
+- Added an explicit-state BFS model checker (`StateModel[S]` and `simulation.bfs`)
+  to `packages/simulation` with 64-shard exact visited-state deduplication,
+  deterministic parallel frontier expansion (`--jobs N`), guaranteed shortest
+  counterexample reconstruction, non-terminal deadlock detection
+  (`--check-deadlock`), configurable exploration bounds (`--max-states`,
+  `--max-depth`), JSONL counterexample export (`--save-trace`) and JSON /
+  offline CSP-hardened HTML reports.
+- Added real-execution JSONL trace validation (`--trace <file.jsonl>`,
+  `--strict-state`) and trace emission helpers (`StateObj`, `TraceRecorder` in
+  `simulation.trace`) so live Sweat programs and tests can verify real
+  execution logs against a `StateModel[S]` with exact line, action and field
+  mismatch diagnostics.
+- Added the `sweat_simulate` and `sweat_gate` tools to `sweat-mcp` (bringing
+  the standalone MCP catalog to 51 tools across all four SDK hosts).
+  `sweat_simulate` runs `simulate`, `bfs` or `trace` models with optional
+  `save_trace` and `html` outputs; `sweat_gate` runs a single-call scorecard
+  covering `check`, `lint --strict-security`, `safety-audit --strict`,
+  `test --check-leaks`, optional `race`/`sanitize`/`simulate_mode`, stripped
+  release size-budget enforcement (`max_bytes`) and optional multi-target
+  `verify`. Both are omitted under `SWEAT_MCP_READ_ONLY=1` and gate code
+  execution behind `SWEAT_MCP_EXEC=1`.
+- Added zero-libc **OSC 7501** (Program Status Protocol: `ProgramStatus`,
+  `StatusReporter` with automatic `Drop` clear, `encode_osc7501`,
+  `parse_osc7501`, `osc7501_probe`) and **OSC 7577** (Program Resume Protocol:
+  `ResumeReport`, `ResumeSession` with `Drop` clear and `secure_zero`,
+  `encode_osc7577`, `parse_osc7577`, `verify_osc7577` using constant-time
+  `ct_eq` and replay-window validation) to `std.cli`, plus
+  `std.env.take_and_scrub` to read and immediately zero secret environment
+  values so child processes cannot inherit `OSC7577_TOKEN`. Wired TTY-gated
+  OSC 7501 status reporting (silent on pipes, `--json` and `NO_OSC=1`) into
+  `sweat watch`, `sweat repl`, workspace builds/checks/tests, `swatch` and
+  `spv`.
+- Added standalone `sweat test --check-leaks` (x86-64 and AArch64, without
+  requiring `--sanitize`, also exposed on `sweat_test` and `sweat_gate`) to
+  fail tests that leak heap allocations and surface `leak_check` in JSON
+  summaries.
+- Added opt-in compile-time security and resource lints `L2220` (unbounded
+  `read_to_string`/`read_file` -> `read_bounded`), `L2221` (unbounded/duplicate-key
+  `std.json.parse` -> `parse_unique_bounded`) and `L2222` (non-atomic
+  `write_string`/`write_bytes` -> `atomic_write`), enabled via
+  `--strict-security`, `@warn(security)`/`@deny(security)` or
+  `"lints": { "security": "deny" }` in `sweat.json`, with full `sweat explain`
+  coverage (78 documented codes).
+- Expanded `sweat fix` with automatic stdlib import insertion on unresolved
+  high-frequency `std.*` symbols (`E0401`) and clearer local-binding /
+  turbofish hints on `E0220` and `E0630`.
+- Added three production `@forbid(unsafe)` templates to `sweat init --template`
+  and `sweat_init` (`api-sqlite`, `cli-stream`, `verified-model`), expanded the
+  compiler-verified runnable recipe suite in `docs/agent/dictionary.json` from
+  10 to 16, and bundled a fifth offline agent skill (`sweat-verify`).
+- Added two real subsystem model checking and live trace validation examples:
+  `examples/sim-sqlite-tx` (`std.sqlite` transaction and rollback-journal
+  lifecycle) and `examples/sim-quic-conn` (`std.quic` connection and RFC 9001
+  1-RTT key-update lifecycle).
+- Enabled the BLAKE3 two-tier incremental build cache and `check --incremental`
+  / `test --affected` on macOS ARM64 and Windows x64, resolving the running
+  compiler executable portably across Linux, macOS and Windows and keying cache
+  entries on `--desktop-runtime` and host OS.
+- Accelerated `records.filter_prefix` and `stranslate -d` with SWAR ASCII range
+  detection, static `.rodata` compaction LUTs and x86-64 SSSE3 `pshufb` /
+  AArch64 NEON `tbl` byte compaction (`2.53 ms` vs `4.12 ms` GNU `tr -d`).
+- Fixed false-positive data-race reports in `sweat test --race` on reused heap
+  blocks by clearing race-detector shadow state on all `_SW_alloc` paths
+  (including runtime string concatenation and collection growth).
+
 ## Alpha 1.1 · 1.1.1
 
 - Accelerated the native CLI tools (`sgrep`, `sfd`, `sdu`, `sjq`, `sawk`) and

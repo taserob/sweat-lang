@@ -150,7 +150,12 @@ def main():
         assert "UI_SCRIPT_ERROR" in run([binary, "--script", script], cwd=work, expected=2)
         script.write_text("teleport 1 2\n")
         assert "UI_SCRIPT_ERROR" in run([binary, "--script", script], cwd=work, expected=2)
-        fonts = list(Path("/usr/share/fonts").rglob("*.ttf"))
+        preferred = [
+            Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+            Path("/usr/share/fonts/truetype/adwaita/AdwaitaSans-Regular.ttf"),
+            Path("/usr/share/fonts/liberation/LiberationSans-Regular.ttf"),
+        ]
+        fonts = [p for p in preferred if p.is_file()] + sorted(Path("/usr/share/fonts").rglob("*.ttf"))
         verify_library(compiler, work, fonts)
         if fonts:
             output = json.loads(run([binary, "--font", fonts[0], "--png", png], cwd=work))

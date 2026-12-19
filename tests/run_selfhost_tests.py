@@ -1564,9 +1564,10 @@ fn caller(x: Int) io fails String -> Int {
             and len(mlines[1]["result"]["tools"]) == 10
             and any(t.get("name") == "sweat/inspect" for t in mlines[1]["result"]["tools"])
             and not mlines[2]["result"]["isError"]
-            and "qsample" in mlines[2]["result"]["content"][0]["text"],
-            "sweat mcp JSON-RPC 2.0 initialize + tools/list + tools/call",
-            f"rc={mr.returncode}, out={mr.stdout[:300]}",
+            and "qsample" in mlines[2]["result"]["content"][0]["text"]
+            and "deprecated" in mr.stderr.lower(),
+            "sweat mcp JSON-RPC 2.0 initialize + tools/list + tools/call (with stderr deprecation warning)",
+            f"rc={mr.returncode}, out={mr.stdout[:300]}, err={mr.stderr[:200]}",
         )
 
         print("\n=== 8. Security Hardening: Static PIE, NX Stack, ASLR, Stack-Clash Probe ===")

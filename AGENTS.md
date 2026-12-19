@@ -5,7 +5,7 @@ This repository contains **Sweat**, an AI-first, human-readable, zero-libc nativ
 ## Agent Reference & Dictionary (Start Here)
 
 - **Compact primer (`llms.txt`):** [docs/agent/llms.txt](docs/agent/llms.txt) (syntax, top 17 pitfalls, 59 `std.*` modules — all zero-libc except `std.vulkan` and `std.ffi`'s `DynLib` (`--link-c`) — CLI workflow)
-- **Complete single-file reference:** [docs/agent/llms-full.txt](docs/agent/llms-full.txt) (compiler-extracted stdlib signatures, 75 diagnostic codes, 10 verified recipes)
+- **Complete single-file reference:** [docs/agent/llms-full.txt](docs/agent/llms-full.txt) (compiler-extracted stdlib signatures, 78 diagnostic codes, 16 verified recipes)
 - **Structured JSON dictionary:** [docs/agent/dictionary.json](docs/agent/dictionary.json)
 - **Authoritative EBNF grammar:** [docs/grammar.lark](docs/grammar.lark)
 - **Online mirror (for agents outside this repo):** `https://sweat.sh/llms.txt` · `https://sweat.sh/agent/dictionary.json` · `https://sweat.sh/.well-known/mcp.json`
@@ -25,10 +25,10 @@ On Linux, run `make sweat-mcp` and start the server from the repository root. Wi
 }
 ```
 
-- The [standalone server](tools/sweat-mcp/README.md) lists four resources and 49 tools across SDK hosts. Companion workflows require installed commands. Use `sweat_tools` with `available_only=true` to discover installed [SDK commands](tools/README.md#sdk-command-index), then `sweat_tool_help` for a command's purpose or usage.
-- Start with `sweat_check`, `sweat_lint`, `sweat_fix` (preview) and `sweat_build` (temporary unless you supply `output`). Use `sweat_verify` to compile for up to eight targets and compare output sizes and diagnostics without running binaries. Use `sweat_format` with `check=true` to avoid editing files. Set `SWEAT_MCP_ROOT` to restrict edit destinations.
-- Use `sweat_test` with `list=true` to discover tests. Running tests, programs, benchmarks, Dockerfile builds and motion previews requires `SWEAT_MCP_EXEC=1` in the server environment. Enable this only for trusted projects.
-- The built-in `sweat mcp` server provides 10 compiler tools under `sweat/`, including `sweat/diagnostics`, `sweat/inspect` and `sweat/format`.
+- The [standalone server](tools/sweat-mcp/README.md) lists four resources and 51 tools across SDK hosts. Companion workflows require installed commands. Use `sweat_tools` with `available_only=true` to discover installed [SDK commands](tools/README.md#sdk-command-index), then `sweat_tool_help` for a command's purpose or usage.
+- Start with `sweat_gate` for a single-call scorecard (`check` + `lint --strict-security` + `safety-audit --strict` + `test --check-leaks` + stripped release build + optional `max_bytes`/`targets`/`simulate_mode`), or call `sweat_check`, `sweat_lint`, `sweat_fix` (preview) and `sweat_build` (temporary unless you supply `output`) individually. Use `sweat_verify` to compile for up to eight targets and compare output sizes and diagnostics without running binaries. Use `sweat_format` with `check=true` to avoid editing files. Set `SWEAT_MCP_ROOT` to restrict edit destinations.
+- Use `sweat_test` with `list=true` to discover tests. Running tests, simulations (`sweat_simulate`), programs, benchmarks, Dockerfile builds and motion previews requires `SWEAT_MCP_EXEC=1` in the server environment. Enable this only for trusted projects.
+- The built-in `sweat mcp` subcommand is deprecated (use `sweat-mcp` for MCP or `sweat query` for CLI queries). It still serves 10 `sweat/` tools for backwards compatibility.
 
 - Use `sweat_symbol_at`, `sweat_references` and `sweat_rename` with zero-based line and UTF-16 character numbers. Rename returns a preview. Use `sweat_impact` to find affected callers and tests. Enable `SWEAT_MCP_READ_ONLY=1` for inspection sessions.
 - See [development workflows](docs/DEVELOPMENT_WORKFLOWS.md) for offline skills, compiler pins and typed SQL and HTML generation.

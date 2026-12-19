@@ -1,6 +1,6 @@
 # Sweat language specification
 
-Alpha 1.1 (1.1.1). The self-hosted compiler lives in [compiler/](compiler/). Language and library compatibility may change during the preview.
+Alpha 1.1 (1.1.2). The self-hosted compiler lives in [compiler/](compiler/). Language and library compatibility may change during the preview.
 
 The language name is Sweat. Source files use `.swt`. The command is `sweat`, the cache directory is `.sweat/`, the manifest is `sweat.json`, and the lockfile is `sweat.lock`. Symbols use the prefix `_SW`.
 
@@ -560,6 +560,7 @@ item_body: fn_item
          | type_item
          | type_function
          | const_item
+         | param_item
 
 vis: PUB (LPAR PKG RPAR)?
 
@@ -599,6 +600,7 @@ type_block: LBRACE (type | type_if) SEMI? RBRACE
 type_if: IF line_expr type_block ELSE (type_block | type_if)
 const_item: CONST IDENT COLON type EQ line_expr SEMI
           | CONST IDENT COLON type EQ COMPTIME (block | if_expr)
+param_item: PARAM IDENT COLON type EQ line_expr (WHERE line_expr)? SEMI
 
 extern_item: EXTERN STRING LBRACE extern_member* RBRACE
 extern_member: DOC* vis? FN IDENT LPAR eparams? RPAR ARROW type SEMI
@@ -902,6 +904,7 @@ RSQB: "]"
 AT: "@"
 // Contextual tokens after @, or before a compile-time block or branch.
 COMPTIME: "comptime"
+PARAM: "param"
 TYPE_OF: "type_of"
 FIELD_TYPE: "field_type"
 FIELD_OFFSET: "field_offset"

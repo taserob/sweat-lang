@@ -113,6 +113,9 @@ def transform(tmp):
                  (r'\001-\077',r'\201-\277'), ('a','b'), ('x','x')]:
         for n in [1023, 1024, 1025, 8195, 131071, 131072, 131073]:
             check('stranslate', [a, b], (bytes(range(256))*513)[:n], 'tr')
+    for pat in ['a-e', '0-9', r'\000-\010', 'aeio', 'z']:
+        for n in [255, 256, 257, 1024, 8195, 131072]:
+            check('stranslate', ['-d', pat], (bytes(range(256))*513)[:n], 'tr')
     print('PASS literal expressions, nonoverlap, octal ranges, deletion and binary data')
 
 

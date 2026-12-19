@@ -35,7 +35,7 @@ class AgentWorkflows(unittest.TestCase):
 
     def test_skills(self):
         listing = json.loads(self.skills("list", "--json"))
-        self.assertEqual(set(listing["skills"]), {"sweat", "sweat-mcp", "sweat-motion", "spack"})
+        self.assertEqual(set(listing["skills"]), {"sweat", "sweat-mcp", "sweat-motion", "spack", "sweat-verify"})
         self.skills("install", "--global")
         self.assertFalse((self.root / ".agents").exists())
         for name in listing["skills"]:
@@ -93,7 +93,7 @@ class AgentWorkflows(unittest.TestCase):
         self.env["SWEAT_MCP_READ_ONLY"] = "1"
         names = {t["name"] for t in self.request("tools/list")["result"]["tools"]}
         self.assertTrue({"sweat_references", "sweat_rename", "sweat_check"} <= names)
-        self.assertFalse({"sweat_edit", "sweat_format", "sweat_fix", "sweat_run", "sweat_build"} & names)
+        self.assertFalse({"sweat_edit", "sweat_format", "sweat_fix", "sweat_run", "sweat_simulate", "sweat_gate", "sweat_build"} & names)
         self.assertIn("error", self.request("tools/call", name="sweat_edit", arguments=args))
 
 

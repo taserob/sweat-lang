@@ -1135,7 +1135,7 @@ fn main() -> Unit {
   let _ = checked(-3)
 }
 """,
-            "panic: assertion failed at ",
+            "panic: precondition violated [E2008] blame=caller at ",
             ["in checked", "#0 checked (", "#1 main ("],
             "A6g. AArch64 PIE backtrace: violated requires contract",
         ),
@@ -1150,7 +1150,7 @@ fn main() -> Unit {
   let _ = bad_post(5)
 }
 """,
-            "panic: assertion failed at ",
+            "panic: postcondition violated [E2009] blame=callee at ",
             ["in bad_post", "#0 bad_post (", "#1 main ("],
             "A6h. AArch64 PIE backtrace: violated ensures/old contract",
         ),

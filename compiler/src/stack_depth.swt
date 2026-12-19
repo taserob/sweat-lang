@@ -1,0 +1,2184 @@
+module sweatc.stack_depth
+
+/* Static worst-case stack-depth analyzer (`sweat stack-depth`).
+   Combines exact compiled per-function frame sizes (x86-64 or AArch64) with
+   a whole-program static call graph, iterative Tarjan SCC cycle detection,
+   optional `--recursion` cycle bounds, and topological DAG longest-path DP. */
+
+use sweatc.host (HOST_AARCH64)
+use std.rt (
+  argc, argv,
+  load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
+  ptr_from_int, int_from_ptr, to_u32, to_u64, to_usize, wrapping_mul
+)
+use sweatc.sys (null_ptr, ptr_add, is_null, path_is_dir, stat_path, write_all)
+use sweatc.mem (
+  Str, Arena, ByteBuf, U32Vec, Interner,
+  str_empty, str_lit, str_from_cstr, str_eq, str_eq_lit, str_starts_with,
+  str_trim_ws, str_parse_u64,
+  arena_calloc, arena_strdup, arena_join_path,
+  bbuf_new, bbuf_push, bbuf_str, bbuf_lit, bbuf_u64_dec,
+  u32vec_new, u32vec_push, u32vec_get, u32vec_set,
+  interner_new, interner_intern, interner_get,
+  write_lit, write_str, json_push_str
+)
+use sweatc.diag (diag_new, diag_register_source, diag_flush)
+use sweatc.embed (assets_new, assets_scan, asset_tokens)
+use sweatc.ast (
+  Ast, ast_new, ast_add_file, ast_get, ast_list_len, ast_list_item,
+  NK_TEST, NK_FN_BODY, NK_CONTRACT,
+  CONTRACT_REQUIRES, CONTRACT_ENSURES,
+  NK_ST_LET, NK_ST_VAR, NK_ST_RET, NK_ST_FAIL, NK_ST_BREAK, NK_ST_ASSERT, NK_ST_ASSIGN, NK_ST_EXPR,
+  NK_EX_IDENT, NK_EX_SELF, NK_EX_OLD, NK_EX_ARRAY, NK_EX_ARRAY_REP, NK_EX_TUPLE, NK_EX_INOUT_P,
+  NK_EX_UNARY, NK_EX_BINARY, NK_EX_RANGE, NK_EX_CALL, NK_EX_ARG, NK_EX_INDEX, NK_EX_FIELD,
+  NK_EX_TURBO, NK_EX_TRY, NK_EX_CLOS, NK_EX_IF, NK_EX_MATCH, NK_EX_ARM, NK_EX_WHILE,
+  NK_EX_FOR, NK_EX_LOOP, NK_EX_SCOPE, NK_EX_WITH, NK_EX_SELECT, NK_EX_SELARM, NK_EX_UNSAFE,
+  NK_EX_BLOCK, NK_EX_ELSE, NK_EX_FMT, NK_EX_PERFORM, NK_EX_HANDLE, NK_EX_CT_LIST, NK_EX_ASM,
+  PMODE_OWNED, UN_SPAWN
+)
+use sweatc.parser (parse_module_cfg)
+use sweatc.types (
+  Program, program_new, sym_get, mod_get, ty_get, field_get, var_get,
+  fparam_get, meta_get, meth_get, meth_find_trait, ty_needs_drop,
+  SK_FN, SK_EXTERN_FN,
+  SF_EXPORT, SF_IS_CLOSURE, SF_EFF_BODY, SF_EFF_OP, SF_COMPTIME,
+  SF_NAKED, SF_INTERRUPT, SF_PANIC_HANDLER, SF_GLOBAL_ALLOC, SF_GLOBAL_DEALLOC,
+  TF_HAS_DROP,
+  TK_TY_STRUCT, TK_TY_ENUM, TK_TY_TUPLE, TK_TY_ARRAY, TK_TY_LIST, TK_TY_CHANNEL,
+  TK_TY_MUTEX, TK_TY_SYNC_MUTEX, TK_TY_SYNC_CHANNEL, TK_TY_BOX, TK_TY_WEAK, TK_TY_TASK,
+  TK_TY_FN, TK_TY_DYN, TK_TY_STRING, TK_TY_REF, TK_TY_INOUT,
+  MF_STRUCT_CTOR, MF_ENUM_CTOR, MF_BUILTIN_METHOD, MF_CLOSURE_CALL, MF_DYN_COERCE,
+  MF_DYN_CALL, MF_PROP_METHOD, MF_FN_REF, MF_RESUME_CALL,
+  INTR_NONE, INTR_FN_ADDR, INTR_THREAD_SPAWN,
+  INTR_M_LIST_MAP, INTR_M_LIST_FILTER, INTR_M_LIST_FOLD, INTR_M_LIST_SORT_BY,
+  INTR_M_LIST_ANY, INTR_M_LIST_ALL, INTR_M_LIST_FIND
+)
+use sweatc.lang_ext (ty_find_drop_fn, ty_find_second_drop_fn, collect_zeroize_synth_callees)
+use sweatc.effects_meta (handle_info_get)
+use sweatc.baremetal (bm_attr_get_sec)
+use sweatc.sys_eff (eff_const_bool)
+use sweatc.sema (program_add_module, sema_check_program, lower_assignment_places)
+use sweatc.codegen (codegen_opts_default, codegen_emit_elf)
+use sweatc.codegen_a64 (codegen_a64_emit_elf_frames)
+use sweatc.query (
+  srclist_new, srclist_push, srclist_fp, srclist_dm, srclist_owner, srclist_sort,
+  json_get_string, read_file_arena, discover_sources, load_embedded_stdlib_cfg
+)
+use sweatc.ws_ai (
+  ws_target_cfg, cfg_env_add_csv, cfg_env_resolve_manifest,
+  ws_find_ancestor_workspace, ws_collect_pkg_sources_ex, ws_stamp_mod_lints
+)
+
+const SD_NONE: U32 = 0xffffffffu32
+const SD_U64_MAX: U64 = 0xffffffffffffffffu64
+
+/* Root kinds */
+const RK_MAIN: U32 = 1u32
+const RK_EXPORT: U32 = 2u32
+const RK_GLOBAL: U32 = 3u32
+const RK_SPAWN: U32 = 4u32
+const RK_THREAD_SPAWN: U32 = 5u32
+const RK_BAREMETAL: U32 = 6u32
+const RK_LIB: U32 = 7u32
+
+fn sd_sat_add(x: U64, y: U64) -> U64 {
+  if x > SD_U64_MAX - y {
+    return SD_U64_MAX
+  }
+  x + y
+}
+
+fn sd_sat_mul(x: U64, y: U64) -> U64 {
+  if x == 0u64 || y == 0u64 {
+    return 0u64
+  }
+  if x > SD_U64_MAX / y {
+    return SD_U64_MAX
+  }
+  x * y
+}
+
+fn sd_slice(s: Str, lo: USize, hi: USize) unsafe -> Str {
+  if lo >= hi || lo >= s.len {
+    return str_empty()
+  }
+  let end = if hi > s.len { s.len } else { hi }
+  Str(ptr: ptr_add(s.ptr, lo), len: end - lo)
+}
+
+fn sd_u32(base: RawPtr, idx: U32) unsafe -> U32 {
+  load_u32(base, to_usize(idx) * 4usize)
+}
+
+fn sd_set_u32(base: RawPtr, idx: U32, v: U32) unsafe -> Unit {
+  store_u32(base, to_usize(idx) * 4usize, v)
+}
+
+fn sd_u64(base: RawPtr, idx: U32) unsafe -> U64 {
+  load_u64(base, to_usize(idx) * 8usize)
+}
+
+fn sd_set_u64(base: RawPtr, idx: U32, v: U64) unsafe -> Unit {
+  store_u64(base, to_usize(idx) * 8usize, v)
+}
+
+fn sd_str_get(base: RawPtr, idx: USize) unsafe -> Str {
+  let off = idx * 16usize
+  let p = ptr_from_int(to_usize(load_u64(base, off)))
+  let l = to_usize(load_u64(base, off + 8usize))
+  Str(ptr: p, len: l)
+}
+
+fn sd_str_set(base: RawPtr, idx: USize, s: Str) unsafe -> Unit {
+  let off = idx * 16usize
+  store_u64(base, off, to_u64(int_from_ptr(s.ptr)))
+  store_u64(base, off + 8usize, to_u64(s.len))
+}
+
+/* ---------- Function naming ---------- */
+
+fn sd_ty_kind_name(ref p: Program, tid: U32) unsafe -> String {
+  let k = ty_get(p, tid).kind
+  if k == TK_TY_STRING { return "String" }
+  if k == TK_TY_LIST { return "List" }
+  if k == TK_TY_BOX { return "Box" }
+  if k == TK_TY_WEAK { return "Weak" }
+  if k == TK_TY_CHANNEL { return "Channel" }
+  if k == TK_TY_MUTEX { return "Mutex" }
+  if k == TK_TY_SYNC_MUTEX { return "SyncMutex" }
+  if k == TK_TY_SYNC_CHANNEL { return "SyncChannel" }
+  if k == TK_TY_TASK { return "Task" }
+  ""
+}
+
+fn sd_push_ty_name(inout a: Arena, ref it: Interner, ref p: Program, inout b: ByteBuf, tid0: U32) unsafe -> Bool {
+  var tid = tid0
+  if tid != 0u32 && (ty_get(p, tid).kind == TK_TY_REF || ty_get(p, tid).kind == TK_TY_INOUT) {
+    tid = ty_get(p, tid).a
+  }
+  if tid == 0u32 { return false }
+  let kn = sd_ty_kind_name(p, tid)
+  if str_lit(kn).len > 0usize {
+    bbuf_lit(inout a, inout b, kn)
+    return true
+  }
+  let ns = ty_get(p, tid).name_sym
+  if ns != 0u32 {
+    bbuf_str(inout a, inout b, interner_get(it, ns))
+    return true
+  }
+  false
+}
+
+fn sd_mono_gen(ref p: Program, inst: U32) unsafe -> U32 {
+  var i: U32 = 0u32
+  while i < p.mono_fn_count {
+    let off = to_usize(i) * 32usize
+    if load_u32(p.mono_fn_ptr, off + 24usize) == inst {
+      return load_u32(p.mono_fn_ptr, off)
+    }
+    i += 1u32
+  }
+  0u32
+}
+
+fn sd_is_fnref_thunk(ref it: Interner, ref p: Program, sid: U32) unsafe -> Bool {
+  if sid == 0u32 { return false }
+  let s = sym_get(p, sid)
+  if (s.flags & SF_IS_CLOSURE) == 0u32 || s.name_sym == 0u32 { return false }
+  str_starts_with(interner_get(it, s.name_sym), "_SW_fnref_")
+}
+
+fn sd_fnref_target(ref ast: Ast, ref p: Program, sid: U32) unsafe -> U32 {
+  let s = sym_get(p, sid)
+  if s.node_id == 0u32 { return 0u32 }
+  let cn = ast_get(ast, s.node_id)
+  if cn.kind == NK_EX_CLOS && cn.d != 0u32 && ast_get(ast, cn.d).kind == NK_EX_CALL {
+    let tsid = meta_get(p, cn.d).sym_id
+    if tsid != 0u32 && sym_get(p, tsid).kind == SK_FN {
+      return tsid
+    }
+  }
+  0u32
+}
+
+fn sd_push_short_fn_name(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, inout b: ByteBuf, sid0: U32) unsafe -> Unit {
+  if sid0 == 0u32 {
+    bbuf_lit(inout a, inout b, "<unknown>")
+    return
+  }
+  let s0 = sym_get(p, sid0)
+  if sd_is_fnref_thunk(it, p, sid0) {
+    let tgt = sd_fnref_target(ast, p, sid0)
+    if tgt != 0u32 {
+      bbuf_lit(inout a, inout b, "<fnref:")
+      sd_push_short_fn_name(inout a, it, ast, p, inout b, tgt)
+      bbuf_lit(inout a, inout b, ">")
+      return
+    }
+  }
+  if (s0.flags & SF_IS_CLOSURE) != 0u32 {
+    if s0.name_sym != 0u32 {
+      bbuf_lit(inout a, inout b, "<closure:")
+      bbuf_str(inout a, inout b, interner_get(it, s0.name_sym))
+      bbuf_lit(inout a, inout b, ">")
+    } else {
+      bbuf_lit(inout a, inout b, "<closure>")
+    }
+    return
+  }
+  let gen = sd_mono_gen(p, sid0)
+  var mi: U32 = 0u32
+  while mi < p.meth_count {
+    let me = meth_get(p, mi)
+    if me.fn_sym_id != 0u32 && (me.fn_sym_id == sid0 || (gen != 0u32 && me.fn_sym_id == gen)) {
+      var pushed = false
+      if me.target_ty != 0u32 {
+        pushed = sd_push_ty_name(inout a, it, p, inout b, me.target_ty)
+      } else if me.target_gen_sym != 0u32 {
+        bbuf_str(inout a, inout b, interner_get(it, sym_get(p, me.target_gen_sym).name_sym))
+        pushed = true
+      } else if me.trait_sym_id != 0u32 {
+        bbuf_str(inout a, inout b, interner_get(it, sym_get(p, me.trait_sym_id).name_sym))
+        pushed = true
+      }
+      if pushed {
+        bbuf_lit(inout a, inout b, ".")
+      }
+      break
+    }
+    mi += 1u32
+  }
+  var ns = s0.name_sym
+  if gen != 0u32 {
+    ns = sym_get(p, gen).name_sym
+  }
+  if ns != 0u32 {
+    bbuf_str(inout a, inout b, interner_get(it, ns))
+  } else if s0.b != 0u32 {
+    bbuf_str(inout a, inout b, interner_get(it, s0.b))
+  } else {
+    bbuf_lit(inout a, inout b, "<anon>")
+  }
+}
+
+fn sd_build_short_name(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, sid: U32) unsafe -> Str {
+  var b = bbuf_new(inout a, 48usize)
+  sd_push_short_fn_name(inout a, it, ast, p, inout b, sid)
+  Str(ptr: b.ptr, len: b.len)
+}
+
+fn sd_build_qual_name(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, sid: U32, short_nm: Str) unsafe -> Str {
+  let s = sym_get(p, sid)
+  if (s.flags & SF_IS_CLOSURE) != 0u32 {
+    return short_nm
+  }
+  if s.owner_mod != 0u32 {
+    let mp = mod_get(p, s.owner_mod).path_sym
+    if mp != 0u32 {
+      let ms = interner_get(it, mp)
+      if ms.len > 0usize {
+        var b = bbuf_new(inout a, ms.len + short_nm.len + 2usize)
+        bbuf_str(inout a, inout b, ms)
+        bbuf_lit(inout a, inout b, ".")
+        bbuf_str(inout a, inout b, short_nm)
+        return Str(ptr: b.ptr, len: b.len)
+      }
+    }
+  }
+  short_nm
+}
+
+fn sd_bare_fn_name(ref it: Interner, ref p: Program, sid: U32) unsafe -> Str {
+  let s = sym_get(p, sid)
+  let gen = sd_mono_gen(p, sid)
+  var ns = s.name_sym
+  if gen != 0u32 {
+    ns = sym_get(p, gen).name_sym
+  }
+  if ns != 0u32 {
+    return interner_get(it, ns)
+  }
+  str_empty()
+}
+
+fn sd_root_kind_str(rk: U32) -> String {
+  if rk == RK_MAIN { return "main" }
+  if rk == RK_EXPORT { return "export" }
+  if rk == RK_GLOBAL { return "global" }
+  if rk == RK_SPAWN { return "spawn" }
+  if rk == RK_THREAD_SPAWN { return "thread_spawn" }
+  if rk == RK_BAREMETAL { return "baremetal" }
+  "lib"
+}
+
+/* ---------- Recursion bounds file parser ---------- */
+
+struct RecBounds {
+  rules_ptr: RawPtr /* stride 24B: [bound:u64@0, start:u64@8, count:u64@16] */
+  rules_len: USize
+  rules_cap: USize
+  names_ptr: RawPtr /* stride 16B: [ptr:u64@0, len:u64@8] */
+  names_len: USize
+  names_cap: USize
+}
+
+fn rec_bounds_new(inout a: Arena) unsafe -> RecBounds {
+  RecBounds(
+    rules_ptr: arena_calloc(inout a, 16usize * 24usize),
+    rules_len: 0usize,
+    rules_cap: 16usize,
+    names_ptr: arena_calloc(inout a, 32usize * 16usize),
+    names_len: 0usize,
+    names_cap: 32usize
+  )
+}
+
+fn rec_push_name(inout a: Arena, inout rb: RecBounds, nm: Str) unsafe -> Unit {
+  if rb.names_len >= rb.names_cap {
+    let ncap = rb.names_cap * 2usize
+    let np = arena_calloc(inout a, ncap * 16usize)
+    var i: USize = 0usize
+    while i < rb.names_len {
+      sd_str_set(np, i, sd_str_get(rb.names_ptr, i))
+      i += 1usize
+    }
+    rb.names_ptr = np
+    rb.names_cap = ncap
+  }
+  sd_str_set(rb.names_ptr, rb.names_len, nm)
+  rb.names_len += 1usize
+}
+
+fn rec_push_rule(inout a: Arena, inout rb: RecBounds, bound: U64, start: USize, count: USize) unsafe -> Unit {
+  if rb.rules_len >= rb.rules_cap {
+    let ncap = rb.rules_cap * 2usize
+    let np = arena_calloc(inout a, ncap * 24usize)
+    var i: USize = 0usize
+    while i < rb.rules_len {
+      let off = i * 24usize
+      store_u64(np, off + 0usize, load_u64(rb.rules_ptr, off + 0usize))
+      store_u64(np, off + 8usize, load_u64(rb.rules_ptr, off + 8usize))
+      store_u64(np, off + 16usize, load_u64(rb.rules_ptr, off + 16usize))
+      i += 1usize
+    }
+    rb.rules_ptr = np
+    rb.rules_cap = ncap
+  }
+  let off = rb.rules_len * 24usize
+  store_u64(rb.rules_ptr, off + 0usize, bound)
+  store_u64(rb.rules_ptr, off + 8usize, to_u64(start))
+  store_u64(rb.rules_ptr, off + 16usize, to_u64(count))
+  rb.rules_len += 1usize
+}
+
+fn rec_parse_file(inout a: Arena, path: Str, data: Str, inout rb: RecBounds) unsafe io -> Bool {
+  var pos: USize = 0usize
+  var line_no: U64 = 1u64
+  while pos < data.len {
+    let ls = pos
+    while pos < data.len && load_u8(data.ptr, pos) != 10u8 {
+      pos += 1usize
+    }
+    let raw = sd_slice(data, ls, pos)
+    if pos < data.len {
+      pos += 1usize
+    }
+    let line = str_trim_ws(raw)
+    if line.len == 0usize || load_u8(line.ptr, 0usize) == 35u8 {
+      line_no += 1u64
+      continue
+    }
+    var tp: USize = 0usize
+    var have_bound = false
+    var bound_val: U64 = 0u64
+    let nstart = rb.names_len
+    var ncnt: USize = 0usize
+    while tp < line.len {
+      while tp < line.len {
+        let ch = load_u8(line.ptr, tp)
+        if ch == 32u8 || ch == 9u8 { tp += 1usize } else { break }
+      }
+      if tp >= line.len { break }
+      if load_u8(line.ptr, tp) == 35u8 { break }
+      let ts = tp
+      while tp < line.len {
+        let ch = load_u8(line.ptr, tp)
+        if ch == 32u8 || ch == 9u8 { break }
+        tp += 1usize
+      }
+      let tok = sd_slice(line, ts, tp)
+      if !have_bound {
+        let (ok_b, bv) = str_parse_u64(tok)
+        if !ok_b || bv == 0u64 {
+          write_lit(2, "sweat stack-depth: invalid recursion bound in `")
+          write_str(2, path)
+          write_lit(2, "` at line ")
+          var lb = bbuf_new(inout a, 16usize)
+          bbuf_u64_dec(inout a, inout lb, line_no)
+          let _ = write_all(2, lb.ptr, lb.len)
+          write_lit(2, " (expected positive integer)\n")
+          return false
+        }
+        bound_val = bv
+        have_bound = true
+      } else {
+        rec_push_name(inout a, inout rb, tok)
+        ncnt += 1usize
+      }
+    }
+    if have_bound {
+      if ncnt == 0usize {
+        write_lit(2, "sweat stack-depth: missing function names in `")
+        write_str(2, path)
+        write_lit(2, "` at line ")
+        var lb = bbuf_new(inout a, 16usize)
+        bbuf_u64_dec(inout a, inout lb, line_no)
+        let _ = write_all(2, lb.ptr, lb.len)
+        write_lit(2, "\n")
+        return false
+      }
+      rec_push_rule(inout a, inout rb, bound_val, nstart, ncnt)
+    }
+    line_no += 1u64
+  }
+  true
+}
+
+fn rec_name_matches_fn(
+  ref it: Interner,
+  ref p: Program,
+  short_names: RawPtr,
+  qual_names: RawPtr,
+  fn_idx: U32,
+  pat: Str
+) unsafe -> Bool {
+  if str_eq(pat, sd_str_get(short_names, to_usize(fn_idx))) {
+    return true
+  }
+  if str_eq(pat, sd_str_get(qual_names, to_usize(fn_idx))) {
+    return true
+  }
+  let sid = u32vec_get(p.all_fns, to_usize(fn_idx))
+  let bare = sd_bare_fn_name(it, p, sid)
+  if bare.len > 0usize && str_eq(pat, bare) {
+    return true
+  }
+  false
+}
+
+fn rec_match_scc(
+  inout a: Arena,
+  ref it: Interner,
+  ref p: Program,
+  ref rb: RecBounds,
+  short_names: RawPtr,
+  qual_names: RawPtr,
+  ref scc_members: U32Vec,
+  mstart: U32,
+  mlen: U32
+) unsafe -> (Bool, U64) {
+  if rb.rules_len == 0usize || mlen == 0u32 {
+    return (false, 0u64)
+  }
+  /* Filter out compiler-synthesized _SW_fnref_* thunks unless all members are thunks. */
+  var user_mem = u32vec_new(inout a, to_usize(mlen) + 1usize)
+  var mi: U32 = 0u32
+  while mi < mlen {
+    let idx = u32vec_get(scc_members, to_usize(mstart + mi))
+    let sid = u32vec_get(p.all_fns, to_usize(idx))
+    if !sd_is_fnref_thunk(it, p, sid) {
+      u32vec_push(inout a, inout user_mem, idx)
+    }
+    mi += 1u32
+  }
+  if user_mem.len == 0usize {
+    mi = 0u32
+    while mi < mlen {
+      u32vec_push(inout a, inout user_mem, u32vec_get(scc_members, to_usize(mstart + mi)))
+      mi += 1u32
+    }
+  }
+  var found = false
+  var best_bound: U64 = 0u64
+  var ri: USize = 0usize
+  while ri < rb.rules_len {
+    let roff = ri * 24usize
+    let rbound = load_u64(rb.rules_ptr, roff + 0usize)
+    let rstart = to_usize(load_u64(rb.rules_ptr, roff + 8usize))
+    let rcnt = to_usize(load_u64(rb.rules_ptr, roff + 16usize))
+    /* Every cycle member must match at least one name in the rule. */
+    var all_members_ok = true
+    var ui: USize = 0usize
+    while ui < user_mem.len {
+      let uidx = u32vec_get(user_mem, ui)
+      var matched = false
+      var ni: USize = 0usize
+      while ni < rcnt {
+        if rec_name_matches_fn(it, p, short_names, qual_names, uidx, sd_str_get(rb.names_ptr, rstart + ni)) {
+          matched = true
+          break
+        }
+        ni += 1usize
+      }
+      if !matched {
+        all_members_ok = false
+        break
+      }
+      ui += 1usize
+    }
+    /* Every name in the rule must match at least one cycle member. */
+    var all_names_ok = all_members_ok
+    if all_names_ok {
+      var ni: USize = 0usize
+      while ni < rcnt {
+        let pat = sd_str_get(rb.names_ptr, rstart + ni)
+        var matched = false
+        ui = 0usize
+        while ui < user_mem.len {
+          if rec_name_matches_fn(it, p, short_names, qual_names, u32vec_get(user_mem, ui), pat) {
+            matched = true
+            break
+          }
+          ui += 1usize
+        }
+        if !matched {
+          all_names_ok = false
+          break
+        }
+        ni += 1usize
+      }
+    }
+    if all_names_ok {
+      if !found || rbound > best_bound {
+        best_bound = rbound
+        found = true
+      }
+    }
+    ri += 1usize
+  }
+  (found, best_bound)
+}
+
+/* ---------- Static call graph construction ---------- */
+
+struct SdGraph {
+  n: U32
+  opt_enabled: Bool
+  reachable: RawPtr
+  is_root: RawPtr
+  root_kind: RawPtr
+  roots: U32Vec
+  work: U32Vec
+  addr_mark: RawPtr
+  addr_fns: U32Vec
+  addr_arity: U32Vec
+  ind_call_fn: U32Vec
+  ind_call_arity: U32Vec
+  has_ind_tspawn: Bool
+  coerce: U32Vec
+  edges_u: U32Vec
+  edges_v: U32Vec
+  edge_ht: RawPtr
+  edge_ht_cap: USize
+  edge_ht_len: USize
+  has_self: RawPtr
+  cur: U32
+}
+
+fn sd_hash_u64(k: U64) -> U64 {
+  var h = k
+  h = h ^ (h >> 33u64)
+  h = wrapping_mul(h, 0xff51afd7ed558ccdu64)
+  h = h ^ (h >> 33u64)
+  h = wrapping_mul(h, 0xc4ceb9fe1a85ec53u64)
+  h ^ (h >> 33u64)
+}
+
+fn sd_edge_ht_insert(inout a: Arena, inout g: SdGraph, u: U32, v: U32) unsafe -> Bool {
+  let key = (to_u64(u) + 1u64) << 32u64 | (to_u64(v) + 1u64)
+  if g.edge_ht_len * 2usize >= g.edge_ht_cap {
+    let old_cap = g.edge_ht_cap
+    let old_ht = g.edge_ht
+    let ncap = old_cap * 2usize
+    let nht = arena_calloc(inout a, ncap * 8usize)
+    let nmask = ncap - 1usize
+    var oi: USize = 0usize
+    while oi < old_cap {
+      let ok = load_u64(old_ht, oi * 8usize)
+      if ok != 0u64 {
+        var sl = to_usize(sd_hash_u64(ok)) & nmask
+        while load_u64(nht, sl * 8usize) != 0u64 {
+          sl = (sl + 1usize) & nmask
+        }
+        store_u64(nht, sl * 8usize, ok)
+      }
+      oi += 1usize
+    }
+    g.edge_ht = nht
+    g.edge_ht_cap = ncap
+  }
+  let mask = g.edge_ht_cap - 1usize
+  var sl = to_usize(sd_hash_u64(key)) & mask
+  loop {
+    let cur = load_u64(g.edge_ht, sl * 8usize)
+    if cur == 0u64 {
+      store_u64(g.edge_ht, sl * 8usize, key)
+      g.edge_ht_len += 1usize
+      return true
+    }
+    if cur == key {
+      return false
+    }
+    sl = (sl + 1usize) & mask
+  }
+}
+
+fn sd_mark_reachable(inout a: Arena, inout g: SdGraph, idx: U32) unsafe -> Unit {
+  if idx >= g.n { return }
+  if load_u8(g.reachable, to_usize(idx)) == 0u8 {
+    store_u8(g.reachable, to_usize(idx), 1u8)
+    u32vec_push(inout a, inout g.work, idx)
+  }
+}
+
+fn sd_add_root_sid(inout a: Arena, ref p: Program, inout g: SdGraph, sid: U32, kind: U32) unsafe -> Unit {
+  if sid == 0u32 { return }
+  let s = sym_get(p, sid)
+  if s.kind != SK_FN || (s.flags & SF_COMPTIME) != 0u32 { return }
+  let idx = s.a
+  if idx >= g.n { return }
+  if load_u8(g.is_root, to_usize(idx)) == 0u8 {
+    store_u8(g.is_root, to_usize(idx), 1u8)
+    sd_set_u32(g.root_kind, idx, kind)
+    u32vec_push(inout a, inout g.roots, idx)
+  }
+  sd_mark_reachable(inout a, inout g, idx)
+}
+
+fn sd_add_edge_idx(inout a: Arena, inout g: SdGraph, u: U32, v: U32) unsafe -> Unit {
+  if u >= g.n || v >= g.n { return }
+  if u == v {
+    store_u8(g.has_self, to_usize(u), 1u8)
+  }
+  if sd_edge_ht_insert(inout a, inout g, u, v) {
+    u32vec_push(inout a, inout g.edges_u, u)
+    u32vec_push(inout a, inout g.edges_v, v)
+  }
+  sd_mark_reachable(inout a, inout g, v)
+}
+
+fn sd_add_callee_sid(inout a: Arena, ref p: Program, inout g: SdGraph, sid: U32) unsafe -> Unit {
+  if sid == 0u32 { return }
+  let cs = sym_get(p, sid)
+  if cs.kind == SK_FN {
+    if (cs.flags & SF_COMPTIME) != 0u32 { return }
+    sd_add_edge_idx(inout a, inout g, g.cur, cs.a)
+  } else if cs.kind == SK_EXTERN_FN {
+    var fi: USize = 0usize
+    while fi < p.all_fns.len {
+      let f = sym_get(p, u32vec_get(p.all_fns, fi))
+      if (f.flags & SF_EXPORT) != 0u32 && f.b == cs.b {
+        sd_add_edge_idx(inout a, inout g, g.cur, f.a)
+        break
+      }
+      fi += 1usize
+    }
+  }
+}
+
+fn sd_discover_addr_taken(inout a: Arena, ref p: Program, inout g: SdGraph, sid: U32) unsafe -> Unit {
+  if sid == 0u32 { return }
+  let s = sym_get(p, sid)
+  if s.kind != SK_FN || (s.flags & (SF_COMPTIME | SF_EFF_BODY | SF_EFF_OP)) != 0u32 { return }
+  let idx = s.a
+  if idx >= g.n { return }
+  if load_u8(g.addr_mark, to_usize(idx)) != 0u8 { return }
+  store_u8(g.addr_mark, to_usize(idx), 1u8)
+  var arity = s.d
+  if (s.flags & SF_IS_CLOSURE) != 0u32 && arity > 0u32 {
+    arity -= 1u32
+  }
+  u32vec_push(inout a, inout g.addr_fns, idx)
+  u32vec_push(inout a, inout g.addr_arity, arity)
+  /* Back-link any already-discovered indirect call sites with matching arity. */
+  var si: USize = 0usize
+  while si < g.ind_call_fn.len {
+    if u32vec_get(g.ind_call_arity, si) == arity {
+      sd_add_edge_idx(inout a, inout g, u32vec_get(g.ind_call_fn, si), idx)
+    }
+    si += 1usize
+  }
+  if arity == 0u32 && g.has_ind_tspawn {
+    sd_add_root_sid(inout a, p, inout g, sid, RK_THREAD_SPAWN)
+  }
+}
+
+fn sd_add_indirect_targets(inout a: Arena, inout g: SdGraph, arity: U32) unsafe -> Unit {
+  var dup = false
+  var si: USize = 0usize
+  while si < g.ind_call_fn.len {
+    if u32vec_get(g.ind_call_fn, si) == g.cur && u32vec_get(g.ind_call_arity, si) == arity {
+      dup = true
+      break
+    }
+    si += 1usize
+  }
+  if !dup {
+    u32vec_push(inout a, inout g.ind_call_fn, g.cur)
+    u32vec_push(inout a, inout g.ind_call_arity, arity)
+  }
+  var i: USize = 0usize
+  while i < g.addr_fns.len {
+    if u32vec_get(g.addr_arity, i) == arity {
+      sd_add_edge_idx(inout a, inout g, g.cur, u32vec_get(g.addr_fns, i))
+    }
+    i += 1usize
+  }
+}
+
+fn sd_add_dyn_targets(inout a: Arena, ref p: Program, inout g: SdGraph, nid: U32) unsafe -> Unit {
+  let m = meta_get(p, nid)
+  if m.sym_id == 0u32 || m.aux2 == 0u32 { return }
+  var dty = m.aux2
+  var dti = ty_get(p, dty)
+  if dti.kind == TK_TY_REF || dti.kind == TK_TY_INOUT {
+    dty = dti.a
+    dti = ty_get(p, dty)
+  }
+  if dti.kind != TK_TY_DYN { return }
+  let tr = dti.a
+  let mname = sym_get(p, m.sym_id).name_sym
+  /* Conservatively link ALL concrete `impl Trait` methods for (tr, mname). */
+  var mi: U32 = 0u32
+  while mi < p.meth_count {
+    let me = meth_get(p, mi)
+    if me.target_ty != 0u32 && me.trait_sym_id == tr && me.name_sym == mname && me.fn_sym_id != 0u32 {
+      sd_add_callee_sid(inout a, p, inout g, me.fn_sym_id)
+    }
+    mi += 1u32
+  }
+  /* Also include any coerced concrete types resolving default trait methods. */
+  var ci: USize = 0usize
+  while ci + 1usize < g.coerce.len {
+    if u32vec_get(g.coerce, ci + 1usize) == tr {
+      let tgt = meth_find_trait(p, u32vec_get(g.coerce, ci), tr, mname)
+      if tgt != 0u32 {
+        sd_add_callee_sid(inout a, p, inout g, tgt)
+      }
+    }
+    ci += 2usize
+  }
+}
+
+fn sd_type_drop_edges(inout a: Arena, ref p: Program, inout g: SdGraph, tid: U32, depth: U32, as_root: Bool) unsafe -> Unit {
+  if tid == 0u32 || depth >= 16u32 || !ty_needs_drop(p, tid) { return }
+  let ti = ty_get(p, tid)
+  if (ti.flags & TF_HAS_DROP) != 0u32 {
+    let dfn = ty_find_drop_fn(p, tid)
+    if dfn != 0u32 {
+      if as_root {
+        sd_add_root_sid(inout a, p, inout g, dfn, RK_GLOBAL)
+      } else {
+        sd_add_callee_sid(inout a, p, inout g, dfn)
+      }
+      let dfn2 = ty_find_second_drop_fn(p, tid, dfn)
+      if dfn2 != 0u32 {
+        if as_root {
+          sd_add_root_sid(inout a, p, inout g, dfn2, RK_GLOBAL)
+        } else {
+          sd_add_callee_sid(inout a, p, inout g, dfn2)
+        }
+      }
+    }
+  }
+  if ti.kind == TK_TY_STRUCT {
+    var fi: U32 = 0u32
+    while fi < ti.b {
+      sd_type_drop_edges(inout a, p, inout g, field_get(p, ti.a + fi).ty_id, depth + 1u32, as_root)
+      fi += 1u32
+    }
+  } else if ti.kind == TK_TY_ENUM {
+    var vi: U32 = 0u32
+    while vi < ti.b {
+      let v = var_get(p, ti.a + vi)
+      var fi: U32 = 0u32
+      while fi < v.field_count {
+        sd_type_drop_edges(inout a, p, inout g, field_get(p, v.fields_start + fi).ty_id, depth + 1u32, as_root)
+        fi += 1u32
+      }
+      vi += 1u32
+    }
+  } else if ti.kind == TK_TY_TUPLE {
+    var ei: U32 = 0u32
+    while ei < ti.b {
+      sd_type_drop_edges(inout a, p, inout g, u32vec_get(p.tuple_extra, to_usize(ti.a + ei * 2u32)), depth + 1u32, as_root)
+      ei += 1u32
+    }
+  } else if (ti.kind == TK_TY_ARRAY || ti.kind == TK_TY_LIST || ti.kind == TK_TY_CHANNEL ||
+             ti.kind == TK_TY_MUTEX || ti.kind == TK_TY_SYNC_MUTEX || ti.kind == TK_TY_SYNC_CHANNEL ||
+             ti.kind == TK_TY_BOX || ti.kind == TK_TY_WEAK || ti.kind == TK_TY_TASK) {
+    sd_type_drop_edges(inout a, p, inout g, ti.a, depth + 1u32, as_root)
+  }
+}
+
+fn sd_unwrap_fn_expr(ref ast: Ast, nid0: U32) unsafe -> U32 {
+  var cur = nid0
+  var guard: U32 = 0u32
+  while cur != 0u32 && guard < 16u32 {
+    let k = ast_get(ast, cur).kind
+    if k == NK_EX_INOUT_P || k == NK_EX_TURBO || k == NK_EX_ARG {
+      cur = ast_get(ast, cur).a
+    } else {
+      break
+    }
+    guard += 1u32
+  }
+  cur
+}
+
+fn sd_is_hof_builtin(intr: U32) -> Bool {
+  (intr == INTR_M_LIST_MAP || intr == INTR_M_LIST_FILTER || intr == INTR_M_LIST_FOLD ||
+   intr == INTR_M_LIST_SORT_BY || intr == INTR_M_LIST_ANY || intr == INTR_M_LIST_ALL ||
+   intr == INTR_M_LIST_FIND)
+}
+
+fn sd_walk_global_list(inout a: Arena, ref ast: Ast, ref p: Program, inout g: SdGraph, lid: U32) unsafe -> Unit {
+  let cnt = ast_list_len(ast, lid)
+  var i: USize = 0usize
+  while i < cnt {
+    sd_walk_global(inout a, ast, p, inout g, ast_list_item(ast, lid, i))
+    i += 1usize
+  }
+}
+
+fn sd_walk_global(inout a: Arena, ref ast: Ast, ref p: Program, inout g: SdGraph, nid: U32) unsafe -> Unit {
+  if nid == 0u32 { return }
+  let n = ast_get(ast, nid)
+  let m = meta_get(p, nid)
+  if m.ty_id != 0u32 && ty_needs_drop(p, m.ty_id) {
+    sd_type_drop_edges(inout a, p, inout g, m.ty_id, 0u32, true)
+  }
+  if (m.flags & MF_FN_REF) != 0u32 && m.sym_id != 0u32 {
+    sd_discover_addr_taken(inout a, p, inout g, m.sym_id)
+    sd_add_root_sid(inout a, p, inout g, m.sym_id, RK_GLOBAL)
+  }
+  if n.kind == NK_EX_CLOS && m.sym_id != 0u32 {
+    sd_discover_addr_taken(inout a, p, inout g, m.sym_id)
+    sd_add_root_sid(inout a, p, inout g, m.sym_id, RK_GLOBAL)
+    return
+  }
+  if n.kind == NK_EX_CALL {
+    if m.aux1 == INTR_FN_ADDR && m.aux2 != 0u32 {
+      sd_discover_addr_taken(inout a, p, inout g, m.aux2)
+      sd_add_root_sid(inout a, p, inout g, m.aux2, RK_GLOBAL)
+    } else if m.sym_id != 0u32 && (m.flags & (MF_STRUCT_CTOR | MF_ENUM_CTOR | MF_DYN_CALL | MF_BUILTIN_METHOD | MF_CLOSURE_CALL)) == 0u32 {
+      sd_add_root_sid(inout a, p, inout g, m.sym_id, RK_GLOBAL)
+    }
+    sd_walk_global(inout a, ast, p, inout g, n.a)
+    sd_walk_global_list(inout a, ast, p, inout g, n.b)
+    return
+  }
+  if n.kind == NK_EX_BLOCK || n.kind == NK_EX_TUPLE || n.kind == NK_EX_ARRAY || n.kind == NK_EX_CT_LIST {
+    sd_walk_global_list(inout a, ast, p, inout g, n.a)
+  } else if n.kind == NK_EX_BINARY || n.kind == NK_EX_RANGE || n.kind == NK_EX_INDEX || n.kind == NK_EX_ELSE || n.kind == NK_EX_ARRAY_REP {
+    sd_walk_global(inout a, ast, p, inout g, n.a)
+    sd_walk_global(inout a, ast, p, inout g, n.b)
+  } else if n.kind == NK_EX_IF {
+    sd_walk_global(inout a, ast, p, inout g, n.a)
+    sd_walk_global(inout a, ast, p, inout g, n.b)
+    sd_walk_global(inout a, ast, p, inout g, n.c)
+  } else if n.kind == NK_EX_UNARY || n.kind == NK_EX_FIELD || n.kind == NK_EX_ARG || n.kind == NK_EX_INOUT_P || n.kind == NK_EX_TURBO || n.kind == NK_EX_UNSAFE {
+    sd_walk_global(inout a, ast, p, inout g, n.a)
+  }
+}
+
+fn sd_walk_list(inout a: Arena, ref ast: Ast, ref p: Program, inout g: SdGraph, lid: U32) unsafe -> Unit {
+  let cnt = ast_list_len(ast, lid)
+  var i: USize = 0usize
+  while i < cnt {
+    sd_walk_node(inout a, ast, p, inout g, ast_list_item(ast, lid, i))
+    i += 1usize
+  }
+}
+
+fn sd_drop_owned_expr(inout a: Arena, ref ast: Ast, ref p: Program, inout g: SdGraph, eid: U32) unsafe -> Unit {
+  if eid == 0u32 { return }
+  let en = ast_get(ast, eid)
+  if en.kind == NK_EX_IDENT || en.kind == NK_EX_SELF {
+    return
+  }
+  let tid = meta_get(p, eid).ty_id
+  if tid != 0u32 && ty_needs_drop(p, tid) {
+    sd_type_drop_edges(inout a, p, inout g, tid, 0u32, false)
+  }
+}
+
+fn sd_walk_node(inout a: Arena, ref ast: Ast, ref p: Program, inout g: SdGraph, nid: U32) unsafe -> Unit {
+  if nid == 0u32 { return }
+  let n = ast_get(ast, nid)
+  let m = meta_get(p, nid)
+  if (m.flags & MF_FN_REF) != 0u32 && m.sym_id != 0u32 {
+    sd_discover_addr_taken(inout a, p, inout g, m.sym_id)
+  }
+  if n.kind == NK_EX_CLOS {
+    /* Creating a closure records it as address-taken, without calling its body on the current frame. */
+    if m.sym_id != 0u32 {
+      sd_discover_addr_taken(inout a, p, inout g, m.sym_id)
+    }
+    return
+  }
+  if n.kind == NK_EX_CALL {
+    if (m.flags & MF_DYN_CALL) != 0u32 {
+      sd_add_dyn_targets(inout a, p, inout g, nid)
+    } else if (m.flags & MF_CLOSURE_CALL) != 0u32 {
+      let cal = sd_unwrap_fn_expr(ast, n.a)
+      let cal_n = ast_get(ast, cal)
+      let cal_m = meta_get(p, cal)
+      if (cal_n.kind == NK_EX_CLOS || (cal_m.flags & MF_FN_REF) != 0u32) && cal_m.sym_id != 0u32 {
+        sd_add_callee_sid(inout a, p, inout g, cal_m.sym_id)
+      } else {
+        let arity = to_u32(ast_list_len(ast, n.b))
+        sd_add_indirect_targets(inout a, inout g, arity)
+      }
+    } else if (m.flags & MF_BUILTIN_METHOD) != 0u32 {
+      if sd_is_hof_builtin(m.aux1) {
+        let ac = ast_list_len(ast, n.b)
+        var ai: USize = 0usize
+        while ai < ac {
+          let arg_e = sd_unwrap_fn_expr(ast, ast_list_item(ast, n.b, ai))
+          var aty = meta_get(p, arg_e).ty_id
+          if aty != 0u32 && (ty_get(p, aty).kind == TK_TY_REF || ty_get(p, aty).kind == TK_TY_INOUT) {
+            aty = ty_get(p, aty).a
+          }
+          if aty != 0u32 && ty_get(p, aty).kind == TK_TY_FN {
+            let am = meta_get(p, arg_e)
+            if (ast_get(ast, arg_e).kind == NK_EX_CLOS || (am.flags & MF_FN_REF) != 0u32) && am.sym_id != 0u32 {
+              sd_add_callee_sid(inout a, p, inout g, am.sym_id)
+            } else {
+              sd_add_indirect_targets(inout a, inout g, ty_get(p, aty).b)
+            }
+          }
+          ai += 1usize
+        }
+      }
+    } else if m.aux1 == INTR_FN_ADDR && m.aux2 != 0u32 {
+      sd_discover_addr_taken(inout a, p, inout g, m.aux2)
+    } else if m.aux1 == INTR_THREAD_SPAWN {
+      if ast_list_len(ast, n.b) > 0usize {
+        let a0 = sd_unwrap_fn_expr(ast, ast_list_item(ast, n.b, 0usize))
+        let am0 = meta_get(p, a0)
+        if (ast_get(ast, a0).kind == NK_EX_CLOS || (am0.flags & MF_FN_REF) != 0u32) && am0.sym_id != 0u32 {
+          sd_add_root_sid(inout a, p, inout g, am0.sym_id, RK_THREAD_SPAWN)
+        } else {
+          g.has_ind_tspawn = true
+          var ii: USize = 0usize
+          while ii < g.addr_fns.len {
+            if u32vec_get(g.addr_arity, ii) == 0u32 {
+              let rsid = u32vec_get(p.all_fns, to_usize(u32vec_get(g.addr_fns, ii)))
+              sd_add_root_sid(inout a, p, inout g, rsid, RK_THREAD_SPAWN)
+            }
+            ii += 1usize
+          }
+        }
+      }
+    } else if m.aux1 == INTR_NONE && (m.flags & (MF_STRUCT_CTOR | MF_ENUM_CTOR | MF_RESUME_CALL)) == 0u32 {
+      sd_add_callee_sid(inout a, p, inout g, m.sym_id)
+    }
+    let cnk = ast_get(ast, n.a).kind
+    if cnk != NK_EX_IDENT && cnk != NK_EX_TURBO {
+      sd_walk_node(inout a, ast, p, inout g, n.a)
+    } else if cnk == NK_EX_TURBO {
+      sd_walk_node(inout a, ast, p, inout g, ast_get(ast, n.a).a)
+    }
+    sd_walk_list(inout a, ast, p, inout g, n.b)
+    return
+  }
+  if n.kind == NK_EX_FIELD {
+    if (m.flags & MF_DYN_CALL) != 0u32 {
+      sd_add_dyn_targets(inout a, p, inout g, nid)
+    } else if (m.flags & MF_PROP_METHOD) != 0u32 && m.sym_id != 0u32 {
+      sd_add_callee_sid(inout a, p, inout g, m.sym_id)
+    }
+    sd_walk_node(inout a, ast, p, inout g, n.a)
+    return
+  }
+  if n.kind == NK_EX_UNARY {
+    if n.flags == UN_SPAWN {
+      let cnid = n.a
+      if cnid != 0u32 {
+        let cm = meta_get(p, cnid)
+        if cm.sym_id != 0u32 {
+          sd_add_root_sid(inout a, p, inout g, cm.sym_id, RK_SPAWN)
+        }
+        if ast_get(ast, cnid).kind == NK_EX_CALL {
+          sd_walk_list(inout a, ast, p, inout g, ast_get(ast, cnid).b)
+        }
+      }
+      return
+    }
+    if m.sym_id != 0u32 && (m.flags & MF_DYN_CALL) == 0u32 {
+      sd_add_callee_sid(inout a, p, inout g, m.sym_id)
+    }
+    sd_walk_node(inout a, ast, p, inout g, n.a)
+    return
+  }
+  if ((n.kind == NK_EX_TRY || n.kind == NK_EX_FMT || n.kind == NK_EX_BINARY ||
+       n.kind == NK_EX_WITH || n.kind == NK_EX_FOR || n.kind == NK_ST_ASSIGN ||
+       n.kind == NK_ST_FAIL) && m.sym_id != 0u32 && (m.flags & MF_DYN_CALL) == 0u32) {
+    sd_add_callee_sid(inout a, p, inout g, m.sym_id)
+  }
+  if n.kind == NK_FN_BODY {
+    sd_walk_list(inout a, ast, p, inout g, n.a)
+    sd_walk_list(inout a, ast, p, inout g, n.b)
+  } else if n.kind == NK_CONTRACT {
+    if n.flags == CONTRACT_REQUIRES || n.flags == CONTRACT_ENSURES {
+      sd_walk_node(inout a, ast, p, inout g, n.a)
+    }
+  } else if n.kind == NK_EX_HANDLE {
+    if m.aux1 != 0u32 {
+      let hi = handle_info_get(p, m.aux1)
+      if hi.body_fn_sym != 0u32 {
+        sd_add_callee_sid(inout a, p, inout g, hi.body_fn_sym)
+      }
+      var oi: U32 = 0u32
+      while oi < hi.op_count {
+        let osid = u32vec_get(p.hand_ops_extra, to_usize(hi.ops_start + oi))
+        if osid != 0u32 {
+          sd_add_callee_sid(inout a, p, inout g, osid)
+        }
+        oi += 1u32
+      }
+    }
+  } else if n.kind == NK_EX_BLOCK || n.kind == NK_EX_TUPLE || n.kind == NK_EX_ARRAY || n.kind == NK_EX_CT_LIST || n.kind == NK_EX_SELECT {
+    sd_walk_list(inout a, ast, p, inout g, n.a)
+  } else if n.kind == NK_EX_ASM {
+    let oc = ast_list_len(ast, n.b)
+    var oi: USize = 0usize
+    while oi < oc {
+      let opn = ast_get(ast, ast_list_item(ast, n.b, oi))
+      sd_walk_node(inout a, ast, p, inout g, opn.a)
+      sd_walk_node(inout a, ast, p, inout g, opn.b)
+      oi += 1usize
+    }
+  } else if n.kind == NK_EX_PERFORM {
+    sd_walk_list(inout a, ast, p, inout g, n.b)
+  } else if n.kind == NK_EX_WITH {
+    sd_walk_node(inout a, ast, p, inout g, n.a)
+    sd_walk_node(inout a, ast, p, inout g, n.c)
+  } else if n.kind == NK_EX_SELARM {
+    sd_walk_node(inout a, ast, p, inout g, n.b)
+    sd_walk_node(inout a, ast, p, inout g, n.c)
+  } else if n.kind == NK_ST_EXPR {
+    sd_drop_owned_expr(inout a, ast, p, inout g, n.a)
+    sd_walk_node(inout a, ast, p, inout g, n.a)
+  } else if n.kind == NK_ST_ASSIGN {
+    let lty = meta_get(p, n.a).ty_id
+    if lty != 0u32 && ty_needs_drop(p, lty) {
+      sd_type_drop_edges(inout a, p, inout g, lty, 0u32, false)
+    }
+    sd_walk_node(inout a, ast, p, inout g, n.a)
+    sd_walk_node(inout a, ast, p, inout g, n.b)
+  } else if (n.kind == NK_EX_UNSAFE || n.kind == NK_EX_LOOP || n.kind == NK_EX_SCOPE ||
+             n.kind == NK_ST_RET || n.kind == NK_ST_FAIL || n.kind == NK_ST_BREAK ||
+             n.kind == NK_ST_ASSERT || n.kind == NK_EX_TRY ||
+             n.kind == NK_EX_FMT || n.kind == NK_EX_INOUT_P || n.kind == NK_EX_TURBO ||
+             n.kind == NK_EX_ARG || n.kind == NK_EX_OLD) {
+    sd_walk_node(inout a, ast, p, inout g, n.a)
+  } else if (n.kind == NK_EX_BINARY || n.kind == NK_EX_RANGE || n.kind == NK_EX_INDEX ||
+             n.kind == NK_EX_ELSE || n.kind == NK_EX_WHILE ||
+             n.kind == NK_EX_ARRAY_REP) {
+    if n.kind == NK_EX_WHILE && n.flags != 0u32 {
+      sd_drop_owned_expr(inout a, ast, p, inout g, n.a)
+    }
+    sd_walk_node(inout a, ast, p, inout g, n.a)
+    sd_walk_node(inout a, ast, p, inout g, n.b)
+  } else if n.kind == NK_EX_IF {
+    if n.flags != 0u32 {
+      sd_drop_owned_expr(inout a, ast, p, inout g, n.a)
+    }
+    sd_walk_node(inout a, ast, p, inout g, n.a)
+    var cb: I32 = -1i32
+    if g.opt_enabled && n.flags == 0u32 {
+      cb = eff_const_bool(ast, p, n.a)
+    }
+    if cb == 1i32 {
+      sd_walk_node(inout a, ast, p, inout g, n.b)
+    } else if cb == 0i32 {
+      sd_walk_node(inout a, ast, p, inout g, n.c)
+    } else {
+      sd_walk_node(inout a, ast, p, inout g, n.b)
+      sd_walk_node(inout a, ast, p, inout g, n.c)
+    }
+  } else if n.kind == NK_EX_FOR || n.kind == NK_EX_ARM {
+    if n.kind == NK_EX_FOR {
+      sd_drop_owned_expr(inout a, ast, p, inout g, n.b)
+    }
+    sd_walk_node(inout a, ast, p, inout g, n.a)
+    sd_walk_node(inout a, ast, p, inout g, n.b)
+    sd_walk_node(inout a, ast, p, inout g, n.c)
+  } else if n.kind == NK_EX_MATCH {
+    sd_drop_owned_expr(inout a, ast, p, inout g, n.a)
+    sd_walk_node(inout a, ast, p, inout g, n.a)
+    sd_walk_list(inout a, ast, p, inout g, n.b)
+  } else if n.kind == NK_ST_LET || n.kind == NK_ST_VAR {
+    if n.c != 0u32 {
+      let init_ty = meta_get(p, n.c).ty_id
+      if init_ty != 0u32 && ty_needs_drop(p, init_ty) {
+        sd_type_drop_edges(inout a, p, inout g, init_ty, 0u32, false)
+      }
+    }
+    sd_walk_node(inout a, ast, p, inout g, n.c)
+  }
+}
+
+fn sd_walk_fn(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, inout g: SdGraph, idx: U32) unsafe -> Unit {
+  g.cur = idx
+  let fsid = u32vec_get(p.all_fns, to_usize(idx))
+  let fs = sym_get(p, fsid)
+  if (fs.flags & (SF_IS_CLOSURE | SF_EFF_BODY | SF_EFF_OP)) == 0u32 {
+    var pi: U32 = 0u32
+    while pi < fs.d {
+      let fp = fparam_get(p, fs.c + pi)
+      if fp.mode == PMODE_OWNED {
+        sd_type_drop_edges(inout a, p, inout g, fp.ty_id, 0u32, false)
+      }
+      pi += 1u32
+    }
+  }
+  var zextra = u32vec_new(inout a, 4usize)
+  collect_zeroize_synth_callees(inout a, p, it, fsid, inout zextra)
+  var zi: USize = 0usize
+  while zi < zextra.len {
+    sd_add_callee_sid(inout a, p, inout g, u32vec_get(zextra, zi))
+    zi += 1usize
+  }
+  if fs.node_id == 0u32 { return }
+  let item = ast_get(ast, fs.node_id)
+  if (fs.flags & SF_EFF_BODY) != 0u32 {
+    sd_walk_node(inout a, ast, p, inout g, fs.node_id)
+  } else if item.kind == NK_TEST {
+    sd_walk_node(inout a, ast, p, inout g, item.a)
+  } else if item.kind == NK_EX_CLOS {
+    sd_walk_node(inout a, ast, p, inout g, item.d)
+  } else {
+    sd_walk_node(inout a, ast, p, inout g, item.b)
+  }
+}
+
+/* ---------- Main CLI command ---------- */
+
+fn sd_print_usage() unsafe io -> Unit {
+  write_lit(1, "Usage: sweat stack-depth [file.swt | dir] [--max-bytes N] [--recursion FILE] [--target x86_64-linux|aarch64-linux] [--release|--no-opt] [--features a,b] [--no-default-features] [--allow-unbounded] [--top N] [--json|--human]\n")
+}
+
+/// Run the `sweat stack-depth` static worst-case stack-depth analyzer CLI command.
+pub fn run_stack_depth_cmd(inout a: Arena) unsafe io -> Int {
+  var target = str_lit(".")
+  var has_target = false
+  var has_max_bytes = false
+  var max_bytes_limit: U64 = 0u64
+  var rec_file = str_empty()
+  var target_a64 = HOST_AARCH64
+  var opt_enabled = true
+  var no_default_features = false
+  var allow_unbounded = false
+  var top_n: USize = 10usize
+  var json = false
+  var cli_feats_bb = bbuf_new(inout a, 64usize)
+
+  let ac = argc()
+  var ai: USize = 2usize
+  while ai < ac {
+    let arg = str_from_cstr(argv(ai))
+    ai += 1usize
+    if str_eq_lit(arg, "--help") || str_eq_lit(arg, "-h") {
+      sd_print_usage()
+      return 0
+    } else if str_eq_lit(arg, "--release") {
+      opt_enabled = true
+    } else if str_eq_lit(arg, "--no-opt") {
+      opt_enabled = false
+    } else if str_eq_lit(arg, "--no-default-features") {
+      no_default_features = true
+    } else if str_eq_lit(arg, "--allow-unbounded") {
+      allow_unbounded = true
+    } else if str_eq_lit(arg, "--json") {
+      json = true
+    } else if str_eq_lit(arg, "--human") {
+      json = false
+    } else if str_eq_lit(arg, "--max-bytes") || str_starts_with(arg, "--max-bytes=") {
+      var vv = str_empty()
+      if str_eq_lit(arg, "--max-bytes") {
+        if ai >= ac {
+          write_lit(2, "sweat stack-depth: `--max-bytes` requires a byte count\n")
+          return 2
+        }
+        vv = str_from_cstr(argv(ai))
+        ai += 1usize
+      } else {
+        vv = sd_slice(arg, 12usize, arg.len)
+      }
+      let (ok_m, vm) = str_parse_u64(vv)
+      if !ok_m {
+        write_lit(2, "sweat stack-depth: invalid `--max-bytes` value `")
+        write_str(2, vv)
+        write_lit(2, "`\n")
+        return 2
+      }
+      has_max_bytes = true
+      max_bytes_limit = vm
+    } else if str_eq_lit(arg, "--recursion") || str_starts_with(arg, "--recursion=") {
+      if str_eq_lit(arg, "--recursion") {
+        if ai >= ac {
+          write_lit(2, "sweat stack-depth: `--recursion` requires a file path\n")
+          return 2
+        }
+        rec_file = str_from_cstr(argv(ai))
+        ai += 1usize
+      } else {
+        rec_file = sd_slice(arg, 12usize, arg.len)
+      }
+      if rec_file.len == 0usize {
+        write_lit(2, "sweat stack-depth: `--recursion` requires a non-empty file path\n")
+        return 2
+      }
+    } else if str_eq_lit(arg, "--target") || str_starts_with(arg, "--target=") {
+      var tv = str_empty()
+      if str_eq_lit(arg, "--target") {
+        if ai >= ac {
+          write_lit(2, "sweat stack-depth: `--target` requires x86_64-linux or aarch64-linux\n")
+          return 2
+        }
+        tv = str_from_cstr(argv(ai))
+        ai += 1usize
+      } else {
+        tv = sd_slice(arg, 9usize, arg.len)
+      }
+      if str_eq_lit(tv, "aarch64-linux") || str_eq_lit(tv, "aarch64") || str_eq_lit(tv, "arm64") {
+        target_a64 = true
+      } else if str_eq_lit(tv, "x86_64-linux") || str_eq_lit(tv, "x86_64") {
+        target_a64 = false
+      } else {
+        write_lit(2, "sweat stack-depth: unsupported target `")
+        write_str(2, tv)
+        write_lit(2, "` (expected x86_64-linux or aarch64-linux)\n")
+        return 2
+      }
+    } else if str_eq_lit(arg, "--features") || str_starts_with(arg, "--features=") {
+      var fv = str_empty()
+      if str_eq_lit(arg, "--features") {
+        if ai >= ac {
+          write_lit(2, "sweat stack-depth: `--features` requires a comma-separated feature list\n")
+          return 2
+        }
+        fv = str_from_cstr(argv(ai))
+        ai += 1usize
+      } else {
+        fv = sd_slice(arg, 11usize, arg.len)
+      }
+      if cli_feats_bb.len > 0usize {
+        bbuf_push(inout a, inout cli_feats_bb, 44u8)
+      }
+      bbuf_str(inout a, inout cli_feats_bb, fv)
+    } else if str_eq_lit(arg, "--top") || str_starts_with(arg, "--top=") {
+      var tv = str_empty()
+      if str_eq_lit(arg, "--top") {
+        if ai >= ac {
+          write_lit(2, "sweat stack-depth: `--top` requires a non-negative integer\n")
+          return 2
+        }
+        tv = str_from_cstr(argv(ai))
+        ai += 1usize
+      } else {
+        tv = sd_slice(arg, 6usize, arg.len)
+      }
+      let (ok_t, vt) = str_parse_u64(tv)
+      if !ok_t {
+        write_lit(2, "sweat stack-depth: invalid `--top` value `")
+        write_str(2, tv)
+        write_lit(2, "`\n")
+        return 2
+      }
+      top_n = to_usize(vt)
+    } else if !str_starts_with(arg, "-") && !has_target {
+      target = arg
+      has_target = true
+    } else {
+      write_lit(2, "sweat stack-depth: unknown argument `")
+      write_str(2, arg)
+      write_lit(2, "`\n")
+      return 2
+    }
+  }
+
+  let st_buf = arena_calloc(inout a, 256usize)
+  var rec_bounds = rec_bounds_new(inout a)
+  if rec_file.len > 0usize {
+    let rdata = read_file_arena(inout a, rec_file.ptr, st_buf)
+    if is_null(rdata.ptr) {
+      write_lit(2, "sweat stack-depth: cannot read recursion file `")
+      write_str(2, rec_file)
+      write_lit(2, "`\n")
+      return 2
+    }
+    if !rec_parse_file(inout a, rec_file, rdata, inout rec_bounds) {
+      return 2
+    }
+  }
+
+  /* 1. Discover & parse sources */
+  var it = interner_new(inout a)
+  var de = diag_new(inout a, json)
+  var cfg = ws_target_cfg(inout a, target_a64, false, false, false, false, false, false)
+  var sources = srclist_new(inout a)
+  var src_lints = u32vec_new(inout a, 16usize)
+  var own_start: USize = 0usize
+  var pkg_name = str_lit("main")
+  var single_file = false
+
+  if !path_is_dir(target.ptr, st_buf) {
+    if stat_path(target.ptr, st_buf, 0) < 0 {
+      write_lit(2, "sweat stack-depth: path not found `")
+      write_str(2, target)
+      write_lit(2, "`\n")
+      return 2
+    }
+    single_file = true
+    srclist_push(inout a, inout sources, arena_strdup(inout a, target), str_empty())
+    u32vec_push(inout a, inout src_lints, 0u32)
+  } else {
+    let man_p = arena_join_path(inout a, target, str_lit("sweat.json"))
+    let mdata = read_file_arena(inout a, man_p.ptr, st_buf)
+    if !is_null(mdata.ptr) {
+      let pn = json_get_string(inout a, mdata, "name")
+      if pn.len > 0usize { pkg_name = pn }
+      let sr = json_get_string(inout a, mdata, "src")
+      let src_rel = if sr.len > 0usize { sr } else { str_lit("src") }
+      cfg_env_resolve_manifest(inout a, inout cfg, mdata, no_default_features)
+      let anc = ws_find_ancestor_workspace(inout a, target, st_buf)
+      if !ws_collect_pkg_sources_ex(
+        inout a, inout de, target, pkg_name, src_rel, mdata, anc, cfg,
+        false, false, true, st_buf, inout sources, inout src_lints, inout own_start
+      ) {
+        diag_flush(de, 2)
+        return 1
+      }
+    } else {
+      discover_sources(inout a, inout de, pkg_name, target, str_empty(), st_buf, inout sources)
+      srclist_sort(sources)
+      var di_s: USize = 0usize
+      while di_s < sources.len {
+        u32vec_push(inout a, inout src_lints, 0u32)
+        di_s += 1usize
+      }
+    }
+  }
+  if cli_feats_bb.len > 0usize {
+    cfg_env_add_csv(inout a, inout cfg, Str(ptr: cli_feats_bb.ptr, len: cli_feats_bb.len))
+  }
+  if sources.len == 0usize {
+    write_lit(2, "sweat stack-depth: no `.swt` source files found\n")
+    return 2
+  }
+
+  let src_datas = arena_calloc(inout a, (sources.len + 1usize) * 16usize)
+  var assets = assets_new(inout a)
+  var si_r: USize = 0usize
+  while si_r < sources.len {
+    let fp = srclist_fp(sources, si_r)
+    let fdata = read_file_arena(inout a, fp.ptr, st_buf)
+    if is_null(fdata.ptr) {
+      write_lit(2, "sweat stack-depth: could not read `")
+      write_str(2, fp)
+      write_lit(2, "`\n")
+      return 2
+    }
+    store_u64(src_datas, si_r * 16usize + 0usize, to_u64(int_from_ptr(fdata.ptr)))
+    store_u64(src_datas, si_r * 16usize + 8usize, to_u64(fdata.len))
+    diag_register_source(inout a, inout de, fp, fdata)
+    assets_scan(inout a, inout it, inout de, inout assets, si_r, fp, fdata)
+    si_r += 1usize
+  }
+
+  var ast = ast_new(inout a)
+  var prog = program_new(inout a, inout it, pkg_name)
+  var si: USize = 0usize
+  while si < sources.len {
+    let fp = srclist_fp(sources, si)
+    let dm = srclist_dm(sources, si)
+    let fptr = ptr_from_int(to_usize(load_u64(src_datas, si * 16usize + 0usize)))
+    let flen = to_usize(load_u64(src_datas, si * 16usize + 8usize))
+    let fdata = Str(ptr: fptr, len: flen)
+    let err_b = de.error_count
+    let tl = asset_tokens(inout a, inout it, inout de, assets, si, fp, fdata)
+    if de.error_count == err_b {
+      let fid = ast_add_file(inout a, inout ast, fp, fdata.ptr, fdata.len)
+      let mod_node = parse_module_cfg(inout a, inout it, inout de, inout ast, fid, tl, cfg)
+      if si < src_lints.len {
+        ws_stamp_mod_lints(ast, mod_node, u32vec_get(src_lints, si))
+      }
+      let dsym = if single_file || dm.len == 0usize {
+        0u32
+      } else {
+        interner_intern(inout a, inout it, dm)
+      }
+      let _ = program_add_module(inout a, inout it, inout de, ast, inout prog, mod_node, dsym, srclist_owner(sources, si))
+    }
+    si += 1usize
+  }
+
+  if de.error_count == 0u32 {
+    load_embedded_stdlib_cfg(inout a, inout it, inout de, inout ast, inout prog, cfg)
+  }
+  if de.error_count == 0u32 {
+    let _ = sema_check_program(inout a, inout it, inout de, inout ast, inout prog, false)
+  }
+  if de.error_count > 0u32 {
+    diag_flush(de, 2)
+    return 1
+  }
+  lower_assignment_places(inout a, inout it, inout ast, inout prog)
+
+  /* 2. Compile into a discarded arena buffer to capture exact per-function stack frame sizes */
+  let frame_sizes = arena_calloc(inout a, (to_usize(prog.sym_count) + 1usize) * 4usize)
+  let cg_mark = a.pos
+  var cg_ok = false
+  if target_a64 {
+    cg_ok = codegen_a64_emit_elf_frames(inout a, it, inout de, ast, prog, null_ptr(), opt_enabled, frame_sizes)
+  } else {
+    var cg_opts = codegen_opts_default()
+    cg_opts.opt_enabled = opt_enabled
+    cg_opts.emit_dwarf = false
+    cg_opts.frame_sizes_out = frame_sizes
+    cg_ok = codegen_emit_elf(inout a, it, inout de, ast, prog, null_ptr(), cg_opts)
+  }
+  if !cg_ok || de.error_count > 0u32 {
+    diag_flush(de, 2)
+    return 1
+  }
+  a.pos = cg_mark
+
+  /* 3. Build static call graph */
+  let n = to_u32(prog.all_fns.len)
+  let n_us = to_usize(n)
+  var g = SdGraph(
+    n: n,
+    opt_enabled: opt_enabled,
+    reachable: arena_calloc(inout a, n_us + 1usize),
+    is_root: arena_calloc(inout a, n_us + 1usize),
+    root_kind: arena_calloc(inout a, (n_us + 1usize) * 4usize),
+    roots: u32vec_new(inout a, 16usize),
+    work: u32vec_new(inout a, 64usize),
+    addr_mark: arena_calloc(inout a, n_us + 1usize),
+    addr_fns: u32vec_new(inout a, 32usize),
+    addr_arity: u32vec_new(inout a, 32usize),
+    ind_call_fn: u32vec_new(inout a, 16usize),
+    ind_call_arity: u32vec_new(inout a, 16usize),
+    has_ind_tspawn: false,
+    coerce: u32vec_new(inout a, 16usize),
+    edges_u: u32vec_new(inout a, 128usize),
+    edges_v: u32vec_new(inout a, 128usize),
+    edge_ht: arena_calloc(inout a, 256usize * 8usize),
+    edge_ht_cap: 256usize,
+    edge_ht_len: 0usize,
+    has_self: arena_calloc(inout a, n_us + 1usize),
+    cur: 0u32
+  )
+
+  /* Pre-scan AST for dyn Trait coercions */
+  var nid: U32 = 1u32
+  while nid < ast.node_count {
+    let nm = meta_get(prog, nid)
+    if (nm.flags & MF_DYN_COERCE) != 0u32 {
+      u32vec_push(inout a, inout g.coerce, nm.aux1)
+      u32vec_push(inout a, inout g.coerce, nm.aux2)
+    }
+    nid += 1u32
+  }
+
+  /* Collect initial roots: main, exports, bare-metal hooks, module globals/statics */
+  if prog.entry_main != 0u32 {
+    sd_add_root_sid(inout a, prog, inout g, prog.entry_main, RK_MAIN)
+  }
+  if prog.panic_handler_sym != 0u32 {
+    sd_add_root_sid(inout a, prog, inout g, prog.panic_handler_sym, RK_BAREMETAL)
+  }
+  if prog.global_alloc_sym != 0u32 {
+    sd_add_root_sid(inout a, prog, inout g, prog.global_alloc_sym, RK_BAREMETAL)
+  }
+  if prog.global_dealloc_sym != 0u32 {
+    sd_add_root_sid(inout a, prog, inout g, prog.global_dealloc_sym, RK_BAREMETAL)
+  }
+  var fi: USize = 0usize
+  while fi < prog.all_fns.len {
+    let fsid = u32vec_get(prog.all_fns, fi)
+    let f = sym_get(prog, fsid)
+    if (f.flags & SF_EXPORT) != 0u32 {
+      sd_add_root_sid(inout a, prog, inout g, fsid, RK_EXPORT)
+    } else if ((f.flags & (SF_NAKED | SF_INTERRUPT | SF_PANIC_HANDLER | SF_GLOBAL_ALLOC | SF_GLOBAL_DEALLOC)) != 0u32 ||
+               (f.node_id != 0u32 && bm_attr_get_sec(ast, f.node_id) != 0u32)) {
+      sd_add_root_sid(inout a, prog, inout g, fsid, RK_BAREMETAL)
+    }
+    fi += 1usize
+  }
+  /* Module globals & static constants */
+  var gi: USize = 0usize
+  while gi < prog.all_globals.len + prog.all_sec_consts.len {
+    let gsid = if gi < prog.all_globals.len {
+      u32vec_get(prog.all_globals, gi)
+    } else {
+      u32vec_get(prog.all_sec_consts, gi - prog.all_globals.len)
+    }
+    let gs = sym_get(prog, gsid)
+    if gs.ty_id != 0u32 && ty_needs_drop(prog, gs.ty_id) {
+      sd_type_drop_edges(inout a, prog, inout g, gs.ty_id, 0u32, true)
+    }
+    if gs.node_id != 0u32 {
+      sd_walk_global(inout a, ast, prog, inout g, ast_get(ast, gs.node_id).b)
+    }
+    gi += 1usize
+  }
+  /* Library fallback when no entry/export root exists */
+  if g.roots.len == 0usize {
+    fi = 0usize
+    while fi < prog.all_fns.len {
+      let fsid = u32vec_get(prog.all_fns, fi)
+      let f = sym_get(prog, fsid)
+      if (f.owner_mod != 0u32 && mod_get(prog, f.owner_mod).is_builtin == 0u32 &&
+          (f.flags & (SF_IS_CLOSURE | SF_COMPTIME | SF_EFF_BODY | SF_EFF_OP)) == 0u32) {
+        sd_add_root_sid(inout a, prog, inout g, fsid, RK_LIB)
+      }
+      fi += 1usize
+    }
+  }
+
+  /* Expand call graph worklist (also discovers spawn / thread_spawn roots) */
+  var wi: USize = 0usize
+  while wi < g.work.len {
+    sd_walk_fn(inout a, it, ast, prog, inout g, u32vec_get(g.work, wi))
+    wi += 1usize
+  }
+
+  /* 4. Precompute human-readable short and qualified names for reachable functions */
+  let short_names = arena_calloc(inout a, (n_us + 1usize) * 16usize)
+  let qual_names = arena_calloc(inout a, (n_us + 1usize) * 16usize)
+  var reach_count: U64 = 0u64
+  var idx_u: U32 = 0u32
+  while idx_u < n {
+    if load_u8(g.reachable, to_usize(idx_u)) != 0u8 {
+      reach_count += 1u64
+      let fsid = u32vec_get(prog.all_fns, to_usize(idx_u))
+      let sn = sd_build_short_name(inout a, it, ast, prog, fsid)
+      let qn = sd_build_qual_name(inout a, it, ast, prog, fsid, sn)
+      sd_str_set(short_names, to_usize(idx_u), sn)
+      sd_str_set(qual_names, to_usize(idx_u), qn)
+    }
+    idx_u += 1u32
+  }
+
+  /* 5. Build CSR adjacency lists */
+  let m_edges = g.edges_u.len
+  let adj_head = arena_calloc(inout a, (n_us + 2usize) * 4usize)
+  var ei: USize = 0usize
+  while ei < m_edges {
+    let u = u32vec_get(g.edges_u, ei)
+    sd_set_u32(adj_head, u + 1u32, sd_u32(adj_head, u + 1u32) + 1u32)
+    ei += 1usize
+  }
+  idx_u = 0u32
+  while idx_u < n {
+    sd_set_u32(adj_head, idx_u + 1u32, sd_u32(adj_head, idx_u + 1u32) + sd_u32(adj_head, idx_u))
+    idx_u += 1u32
+  }
+  let adj_cur = arena_calloc(inout a, (n_us + 1usize) * 4usize)
+  idx_u = 0u32
+  while idx_u < n {
+    sd_set_u32(adj_cur, idx_u, sd_u32(adj_head, idx_u))
+    idx_u += 1u32
+  }
+  let adj_to = arena_calloc(inout a, (m_edges + 1usize) * 4usize)
+  ei = 0usize
+  while ei < m_edges {
+    let u = u32vec_get(g.edges_u, ei)
+    let v = u32vec_get(g.edges_v, ei)
+    let pos = sd_u32(adj_cur, u)
+    sd_set_u32(adj_to, pos, v)
+    sd_set_u32(adj_cur, u, pos + 1u32)
+    ei += 1usize
+  }
+
+  /* 6. Iterative Tarjan SCC detection on reachable subgraph
+        Emits SCCs in reverse topological order (callee SCC id < caller SCC id). */
+  let disc = arena_calloc(inout a, (n_us + 1usize) * 4usize)
+  let low = arena_calloc(inout a, (n_us + 1usize) * 4usize)
+  let on_stack = arena_calloc(inout a, n_us + 1usize)
+  let scc_id = arena_calloc(inout a, (n_us + 1usize) * 4usize)
+  idx_u = 0u32
+  while idx_u < n {
+    sd_set_u32(scc_id, idx_u, SD_NONE)
+    idx_u += 1u32
+  }
+  var t_stack = u32vec_new(inout a, 64usize)
+  var call_node = u32vec_new(inout a, 64usize)
+  var call_ei = u32vec_new(inout a, 64usize)
+  var scc_members = u32vec_new(inout a, n_us + 1usize)
+  var scc_mstart = u32vec_new(inout a, 64usize)
+  var scc_mlen = u32vec_new(inout a, 64usize)
+  var timer: U32 = 0u32
+  var scc_count: U32 = 0u32
+
+  var s_start: U32 = 0u32
+  while s_start < n {
+    if load_u8(g.reachable, to_usize(s_start)) == 0u8 || sd_u32(disc, s_start) != 0u32 {
+      s_start += 1u32
+      continue
+    }
+    timer += 1u32
+    sd_set_u32(disc, s_start, timer)
+    sd_set_u32(low, s_start, timer)
+    store_u8(on_stack, to_usize(s_start), 1u8)
+    u32vec_push(inout a, inout t_stack, s_start)
+    u32vec_push(inout a, inout call_node, s_start)
+    u32vec_push(inout a, inout call_ei, sd_u32(adj_head, s_start))
+
+    while call_node.len > 0usize {
+      let top = call_node.len - 1usize
+      let v = u32vec_get(call_node, top)
+      let cur_e = u32vec_get(call_ei, top)
+      let end_e = sd_u32(adj_head, v + 1u32)
+      if cur_e < end_e {
+        u32vec_set(call_ei, top, cur_e + 1u32)
+        let w = sd_u32(adj_to, cur_e)
+        if sd_u32(disc, w) == 0u32 {
+          timer += 1u32
+          sd_set_u32(disc, w, timer)
+          sd_set_u32(low, w, timer)
+          store_u8(on_stack, to_usize(w), 1u8)
+          u32vec_push(inout a, inout t_stack, w)
+          u32vec_push(inout a, inout call_node, w)
+          u32vec_push(inout a, inout call_ei, sd_u32(adj_head, w))
+        } else if load_u8(on_stack, to_usize(w)) != 0u8 {
+          let dw = sd_u32(disc, w)
+          if dw < sd_u32(low, v) {
+            sd_set_u32(low, v, dw)
+          }
+        }
+      } else {
+        call_node.len -= 1usize
+        call_ei.len -= 1usize
+        if sd_u32(low, v) == sd_u32(disc, v) {
+          let cid = scc_count
+          scc_count += 1u32
+          let ms = to_u32(scc_members.len)
+          var ml: U32 = 0u32
+          loop {
+            t_stack.len -= 1usize
+            let w = u32vec_get(t_stack, t_stack.len)
+            store_u8(on_stack, to_usize(w), 0u8)
+            sd_set_u32(scc_id, w, cid)
+            u32vec_push(inout a, inout scc_members, w)
+            ml += 1u32
+            if w == v { break }
+          }
+          u32vec_push(inout a, inout scc_mstart, ms)
+          u32vec_push(inout a, inout scc_mlen, ml)
+        }
+        if call_node.len > 0usize {
+          let pnode = u32vec_get(call_node, call_node.len - 1usize)
+          let lv = sd_u32(low, v)
+          if lv < sd_u32(low, pnode) {
+            sd_set_u32(low, pnode, lv)
+          }
+        }
+      }
+    }
+    s_start += 1u32
+  }
+
+  /* 7. Classify cycles, match `--recursion FILE`, compute overflow-safe SCC weights */
+  let sc_us = to_usize(scc_count)
+  let scc_is_cycle = arena_calloc(inout a, sc_us + 1usize)
+  let scc_unbounded = arena_calloc(inout a, sc_us + 1usize)
+  let scc_bound = arena_calloc(inout a, (sc_us + 1usize) * 8usize)
+  let scc_fsum = arena_calloc(inout a, (sc_us + 1usize) * 8usize)
+  let scc_weight = arena_calloc(inout a, (sc_us + 1usize) * 8usize)
+  var unbounded_sccs = u32vec_new(inout a, 8usize)
+  var bounded_sccs = u32vec_new(inout a, 8usize)
+
+  var cid: U32 = 0u32
+  while cid < scc_count {
+    let ms = u32vec_get(scc_mstart, to_usize(cid))
+    let ml = u32vec_get(scc_mlen, to_usize(cid))
+    var fsum: U64 = 0u64
+    var mi: U32 = 0u32
+    while mi < ml {
+      let fn_idx = u32vec_get(scc_members, to_usize(ms + mi))
+      let fsid = u32vec_get(prog.all_fns, to_usize(fn_idx))
+      let fsz = to_u64(load_u32(frame_sizes, to_usize(fsid) * 4usize))
+      fsum = sd_sat_add(fsum, fsz)
+      mi += 1u32
+    }
+    sd_set_u64(scc_fsum, cid, fsum)
+    var is_cyc = ml > 1u32
+    if !is_cyc && ml == 1u32 {
+      let only_idx = u32vec_get(scc_members, to_usize(ms))
+      if load_u8(g.has_self, to_usize(only_idx)) != 0u8 {
+        is_cyc = true
+      }
+    }
+    if is_cyc {
+      store_u8(scc_is_cycle, to_usize(cid), 1u8)
+      let (matched, bval) = rec_match_scc(inout a, it, prog, rec_bounds, short_names, qual_names, scc_members, ms, ml)
+      if matched {
+        sd_set_u64(scc_bound, cid, bval)
+        sd_set_u64(scc_weight, cid, sd_sat_mul(bval, fsum))
+        u32vec_push(inout a, inout bounded_sccs, cid)
+      } else {
+        store_u8(scc_unbounded, to_usize(cid), 1u8)
+        sd_set_u64(scc_bound, cid, 0u64)
+        sd_set_u64(scc_weight, cid, fsum)
+        u32vec_push(inout a, inout unbounded_sccs, cid)
+      }
+    } else {
+      sd_set_u64(scc_bound, cid, 1u64)
+      sd_set_u64(scc_weight, cid, fsum)
+    }
+    cid += 1u32
+  }
+
+  /* 8. Reverse-topological DAG longest-path DP (cid = 0 .. scc_count - 1) */
+  let dp = arena_calloc(inout a, (sc_us + 1usize) * 8usize)
+  let dp_next = arena_calloc(inout a, (sc_us + 1usize) * 4usize)
+  let dp_next_entry = arena_calloc(inout a, (sc_us + 1usize) * 4usize)
+  cid = 0u32
+  while cid < scc_count {
+    sd_set_u32(dp_next, cid, SD_NONE)
+    sd_set_u32(dp_next_entry, cid, SD_NONE)
+    let ms = u32vec_get(scc_mstart, to_usize(cid))
+    let ml = u32vec_get(scc_mlen, to_usize(cid))
+    var best_sub: U64 = 0u64
+    var best_ncid: U32 = SD_NONE
+    var best_entry: U32 = SD_NONE
+    var mi: U32 = 0u32
+    while mi < ml {
+      let u = u32vec_get(scc_members, to_usize(ms + mi))
+      var e = sd_u32(adj_head, u)
+      let e_end = sd_u32(adj_head, u + 1u32)
+      while e < e_end {
+        let v = sd_u32(adj_to, e)
+        let ncid = sd_u32(scc_id, v)
+        if ncid != cid && ncid < scc_count {
+          let cand = sd_u64(dp, ncid)
+          if cand > best_sub || (best_ncid == SD_NONE && (cand > 0u64 || load_u8(scc_is_cycle, to_usize(ncid)) != 0u8)) {
+            best_sub = cand
+            best_ncid = ncid
+            best_entry = v
+          }
+        }
+        e += 1u32
+      }
+      mi += 1u32
+    }
+    sd_set_u64(dp, cid, sd_sat_add(sd_u64(scc_weight, cid), best_sub))
+    sd_set_u32(dp_next, cid, best_ncid)
+    sd_set_u32(dp_next_entry, cid, best_entry)
+    cid += 1u32
+  }
+
+  /* Find worst-case root */
+  var max_stack_bytes: U64 = 0u64
+  var worst_root_idx: U32 = SD_NONE
+  var ri_root: USize = 0usize
+  while ri_root < g.roots.len {
+    let ridx = u32vec_get(g.roots, ri_root)
+    let rcid = sd_u32(scc_id, ridx)
+    if rcid < scc_count {
+      let rval = sd_u64(dp, rcid)
+      if worst_root_idx == SD_NONE || rval > max_stack_bytes {
+        max_stack_bytes = rval
+        worst_root_idx = ridx
+      }
+    }
+    ri_root += 1usize
+  }
+
+  /* Reconstruct deepest call chain:
+     Each entry: fn_idx (u32), is_cycle (u8), bound (u64) */
+  var chain_fn = u32vec_new(inout a, 32usize)
+  var chain_cyc = u32vec_new(inout a, 32usize)
+  let chain_bnd = arena_calloc(inout a, (sc_us + n_us + 8usize) * 8usize)
+  if worst_root_idx != SD_NONE {
+    var cur_cid = sd_u32(scc_id, worst_root_idx)
+    var cur_entry = worst_root_idx
+    var cguard: U32 = 0u32
+    while cur_cid != SD_NONE && cur_cid < scc_count && cguard <= scc_count {
+      let ms = u32vec_get(scc_mstart, to_usize(cur_cid))
+      let ml = u32vec_get(scc_mlen, to_usize(cur_cid))
+      let is_c = load_u8(scc_is_cycle, to_usize(cur_cid)) != 0u8
+      let cyc_flag = if is_c { 1u32 } else { 0u32 }
+      let bnd = sd_u64(scc_bound, cur_cid)
+      /* Emit cur_entry first if it belongs to cur_cid, then remaining members in reverse Tarjan pop order. */
+      if cur_entry != SD_NONE && sd_u32(scc_id, cur_entry) == cur_cid {
+        let ci_pos = chain_fn.len
+        u32vec_push(inout a, inout chain_fn, cur_entry)
+        u32vec_push(inout a, inout chain_cyc, cyc_flag)
+        store_u64(chain_bnd, ci_pos * 8usize, bnd)
+      }
+      var mi: U32 = ml
+      while mi > 0u32 {
+        mi -= 1u32
+        let fn_idx = u32vec_get(scc_members, to_usize(ms + mi))
+        if fn_idx != cur_entry {
+          let ci_pos = chain_fn.len
+          u32vec_push(inout a, inout chain_fn, fn_idx)
+          u32vec_push(inout a, inout chain_cyc, cyc_flag)
+          store_u64(chain_bnd, ci_pos * 8usize, bnd)
+        }
+      }
+      cur_entry = sd_u32(dp_next_entry, cur_cid)
+      cur_cid = sd_u32(dp_next, cur_cid)
+      cguard += 1u32
+    }
+  }
+
+  /* Collect and sort top-N largest individual frames */
+  var top_fns = u32vec_new(inout a, 32usize)
+  idx_u = 0u32
+  while idx_u < n {
+    if load_u8(g.reachable, to_usize(idx_u)) != 0u8 {
+      let fsid = u32vec_get(prog.all_fns, to_usize(idx_u))
+      let fsz = load_u32(frame_sizes, to_usize(fsid) * 4usize)
+      if fsz > 0u32 {
+        u32vec_push(inout a, inout top_fns, idx_u)
+      }
+    }
+    idx_u += 1u32
+  }
+  /* Insertion sort descending by frame_bytes (tie-break ascending by fn_idx) */
+  var ti_s: USize = 1usize
+  while ti_s < top_fns.len {
+    let cur_f = u32vec_get(top_fns, ti_s)
+    let cur_sz = load_u32(frame_sizes, to_usize(u32vec_get(prog.all_fns, to_usize(cur_f))) * 4usize)
+    var tj = ti_s
+    while tj > 0usize {
+      let prev_f = u32vec_get(top_fns, tj - 1usize)
+      let prev_sz = load_u32(frame_sizes, to_usize(u32vec_get(prog.all_fns, to_usize(prev_f))) * 4usize)
+      if prev_sz < cur_sz || (prev_sz == cur_sz && prev_f > cur_f) {
+        u32vec_set(top_fns, tj, prev_f)
+        tj -= 1usize
+      } else {
+        break
+      }
+    }
+    u32vec_set(top_fns, tj, cur_f)
+    ti_s += 1usize
+  }
+
+  let has_unbounded_fail = unbounded_sccs.len > 0usize && !allow_unbounded
+  let exceeded_limit = has_max_bytes && max_stack_bytes > max_bytes_limit
+  let overall_ok = !has_unbounded_fail && !exceeded_limit
+
+  /* 9. Format output (--json or --human) */
+  let tgt_str = if target_a64 { str_lit("aarch64-linux") } else { str_lit("x86_64-linux") }
+  let opt_str = if opt_enabled { str_lit("release") } else { str_lit("no-opt") }
+  var out = bbuf_new(inout a, 4096usize)
+
+  if json {
+    bbuf_lit(inout a, inout out, "{\"ok\":")
+    if overall_ok { bbuf_lit(inout a, inout out, "true") } else { bbuf_lit(inout a, inout out, "false") }
+    bbuf_lit(inout a, inout out, ",\"target\":")
+    json_push_str(inout a, inout out, tgt_str)
+    bbuf_lit(inout a, inout out, ",\"opt\":")
+    json_push_str(inout a, inout out, opt_str)
+    bbuf_lit(inout a, inout out, ",\"max_stack_bytes\":")
+    bbuf_u64_dec(inout a, inout out, max_stack_bytes)
+    bbuf_lit(inout a, inout out, ",\"max_bytes_limit\":")
+    if has_max_bytes {
+      bbuf_u64_dec(inout a, inout out, max_bytes_limit)
+    } else {
+      bbuf_lit(inout a, inout out, "null")
+    }
+    bbuf_lit(inout a, inout out, ",\"exceeded_limit\":")
+    if exceeded_limit { bbuf_lit(inout a, inout out, "true") } else { bbuf_lit(inout a, inout out, "false") }
+    bbuf_lit(inout a, inout out, ",\"allow_unbounded\":")
+    if allow_unbounded { bbuf_lit(inout a, inout out, "true") } else { bbuf_lit(inout a, inout out, "false") }
+    bbuf_lit(inout a, inout out, ",\"reachable_functions\":")
+    bbuf_u64_dec(inout a, inout out, reach_count)
+
+    /* unbounded_cycles */
+    bbuf_lit(inout a, inout out, ",\"unbounded_cycles\":[")
+    var ui_c: USize = 0usize
+    while ui_c < unbounded_sccs.len {
+      if ui_c > 0usize { bbuf_lit(inout a, inout out, ",") }
+      let ucid = u32vec_get(unbounded_sccs, ui_c)
+      let ms = u32vec_get(scc_mstart, to_usize(ucid))
+      let ml = u32vec_get(scc_mlen, to_usize(ucid))
+      bbuf_lit(inout a, inout out, "{\"members\":[")
+      var mi: U32 = ml
+      var first_m = true
+      while mi > 0u32 {
+        mi -= 1u32
+        let fidx = u32vec_get(scc_members, to_usize(ms + mi))
+        if !first_m { bbuf_lit(inout a, inout out, ",") }
+        json_push_str(inout a, inout out, sd_str_get(qual_names, to_usize(fidx)))
+        first_m = false
+      }
+      bbuf_lit(inout a, inout out, "],\"short_names\":[")
+      var hint_bb = bbuf_new(inout a, 64usize)
+      bbuf_lit(inout a, inout hint_bb, "10")
+      mi = ml
+      first_m = true
+      while mi > 0u32 {
+        mi -= 1u32
+        let fidx = u32vec_get(scc_members, to_usize(ms + mi))
+        let sn = sd_str_get(short_names, to_usize(fidx))
+        if !first_m { bbuf_lit(inout a, inout out, ",") }
+        json_push_str(inout a, inout out, sn)
+        let fsid_m = u32vec_get(prog.all_fns, to_usize(fidx))
+        if !sd_is_fnref_thunk(it, prog, fsid_m) {
+          bbuf_lit(inout a, inout hint_bb, " ")
+          bbuf_str(inout a, inout hint_bb, sn)
+        }
+        first_m = false
+      }
+      bbuf_lit(inout a, inout out, "],\"frame_bytes_sum\":")
+      bbuf_u64_dec(inout a, inout out, sd_u64(scc_fsum, ucid))
+      bbuf_lit(inout a, inout out, ",\"hint\":")
+      json_push_str(inout a, inout out, Str(ptr: hint_bb.ptr, len: hint_bb.len))
+      bbuf_lit(inout a, inout out, "}")
+      ui_c += 1usize
+    }
+
+    /* bounded_cycles */
+    bbuf_lit(inout a, inout out, "],\"bounded_cycles\":[")
+    var bi_c: USize = 0usize
+    while bi_c < bounded_sccs.len {
+      if bi_c > 0usize { bbuf_lit(inout a, inout out, ",") }
+      let bcid = u32vec_get(bounded_sccs, bi_c)
+      let ms = u32vec_get(scc_mstart, to_usize(bcid))
+      let ml = u32vec_get(scc_mlen, to_usize(bcid))
+      bbuf_lit(inout a, inout out, "{\"members\":[")
+      var mi: U32 = ml
+      var first_m = true
+      while mi > 0u32 {
+        mi -= 1u32
+        let fidx = u32vec_get(scc_members, to_usize(ms + mi))
+        if !first_m { bbuf_lit(inout a, inout out, ",") }
+        json_push_str(inout a, inout out, sd_str_get(qual_names, to_usize(fidx)))
+        first_m = false
+      }
+      bbuf_lit(inout a, inout out, "],\"short_names\":[")
+      mi = ml
+      first_m = true
+      while mi > 0u32 {
+        mi -= 1u32
+        let fidx = u32vec_get(scc_members, to_usize(ms + mi))
+        if !first_m { bbuf_lit(inout a, inout out, ",") }
+        json_push_str(inout a, inout out, sd_str_get(short_names, to_usize(fidx)))
+        first_m = false
+      }
+      bbuf_lit(inout a, inout out, "],\"bound\":")
+      bbuf_u64_dec(inout a, inout out, sd_u64(scc_bound, bcid))
+      bbuf_lit(inout a, inout out, ",\"frame_bytes_sum\":")
+      bbuf_u64_dec(inout a, inout out, sd_u64(scc_fsum, bcid))
+      bbuf_lit(inout a, inout out, ",\"total_bytes\":")
+      bbuf_u64_dec(inout a, inout out, sd_u64(scc_weight, bcid))
+      bbuf_lit(inout a, inout out, "}")
+      bi_c += 1usize
+    }
+
+    /* deepest_chain */
+    bbuf_lit(inout a, inout out, "],\"deepest_chain\":[")
+    var ci_d: USize = 0usize
+    while ci_d < chain_fn.len {
+      if ci_d > 0usize { bbuf_lit(inout a, inout out, ",") }
+      let fidx = u32vec_get(chain_fn, ci_d)
+      let fsid = u32vec_get(prog.all_fns, to_usize(fidx))
+      let fsz = to_u64(load_u32(frame_sizes, to_usize(fsid) * 4usize))
+      let is_c = u32vec_get(chain_cyc, ci_d) != 0u32
+      let bnd = load_u64(chain_bnd, ci_d * 8usize)
+      let mult = if is_c && bnd > 0u64 { bnd } else { 1u64 }
+      let contrib = sd_sat_mul(fsz, mult)
+      bbuf_lit(inout a, inout out, "{\"name\":")
+      json_push_str(inout a, inout out, sd_str_get(qual_names, to_usize(fidx)))
+      bbuf_lit(inout a, inout out, ",\"short_name\":")
+      json_push_str(inout a, inout out, sd_str_get(short_names, to_usize(fidx)))
+      bbuf_lit(inout a, inout out, ",\"frame_bytes\":")
+      bbuf_u64_dec(inout a, inout out, fsz)
+      bbuf_lit(inout a, inout out, ",\"is_cycle\":")
+      if is_c { bbuf_lit(inout a, inout out, "true") } else { bbuf_lit(inout a, inout out, "false") }
+      bbuf_lit(inout a, inout out, ",\"bound\":")
+      bbuf_u64_dec(inout a, inout out, bnd)
+      bbuf_lit(inout a, inout out, ",\"total_bytes\":")
+      bbuf_u64_dec(inout a, inout out, contrib)
+      bbuf_lit(inout a, inout out, "}")
+      ci_d += 1usize
+    }
+
+    /* top_frames */
+    bbuf_lit(inout a, inout out, "],\"top_frames\":[")
+    let top_lim = if top_n < top_fns.len { top_n } else { top_fns.len }
+    var ti_j: USize = 0usize
+    while ti_j < top_lim {
+      if ti_j > 0usize { bbuf_lit(inout a, inout out, ",") }
+      let fidx = u32vec_get(top_fns, ti_j)
+      let fsid = u32vec_get(prog.all_fns, to_usize(fidx))
+      let fsz = to_u64(load_u32(frame_sizes, to_usize(fsid) * 4usize))
+      bbuf_lit(inout a, inout out, "{\"name\":")
+      json_push_str(inout a, inout out, sd_str_get(qual_names, to_usize(fidx)))
+      bbuf_lit(inout a, inout out, ",\"short_name\":")
+      json_push_str(inout a, inout out, sd_str_get(short_names, to_usize(fidx)))
+      bbuf_lit(inout a, inout out, ",\"frame_bytes\":")
+      bbuf_u64_dec(inout a, inout out, fsz)
+      bbuf_lit(inout a, inout out, "}")
+      ti_j += 1usize
+    }
+
+    /* roots */
+    bbuf_lit(inout a, inout out, "],\"roots\":[")
+    ri_root = 0usize
+    while ri_root < g.roots.len {
+      if ri_root > 0usize { bbuf_lit(inout a, inout out, ",") }
+      let ridx = u32vec_get(g.roots, ri_root)
+      let rcid = sd_u32(scc_id, ridx)
+      let rmax = if rcid < scc_count { sd_u64(dp, rcid) } else { 0u64 }
+      bbuf_lit(inout a, inout out, "{\"name\":")
+      json_push_str(inout a, inout out, sd_str_get(qual_names, to_usize(ridx)))
+      bbuf_lit(inout a, inout out, ",\"short_name\":")
+      json_push_str(inout a, inout out, sd_str_get(short_names, to_usize(ridx)))
+      bbuf_lit(inout a, inout out, ",\"kind\":")
+      json_push_str(inout a, inout out, str_lit(sd_root_kind_str(sd_u32(g.root_kind, ridx))))
+      bbuf_lit(inout a, inout out, ",\"max_stack_bytes\":")
+      bbuf_u64_dec(inout a, inout out, rmax)
+      bbuf_lit(inout a, inout out, "}")
+      ri_root += 1usize
+    }
+    bbuf_lit(inout a, inout out, "]}\n")
+  } else {
+    bbuf_lit(inout a, inout out, "Stack depth analysis (")
+    bbuf_str(inout a, inout out, tgt_str)
+    bbuf_lit(inout a, inout out, ", ")
+    bbuf_str(inout a, inout out, opt_str)
+    bbuf_lit(inout a, inout out, "):\n  Reachable functions: ")
+    bbuf_u64_dec(inout a, inout out, reach_count)
+    bbuf_lit(inout a, inout out, "\n  Worst-case stack:    ")
+    bbuf_u64_dec(inout a, inout out, max_stack_bytes)
+    bbuf_lit(inout a, inout out, " B")
+    if has_max_bytes {
+      bbuf_lit(inout a, inout out, " (limit: ")
+      bbuf_u64_dec(inout a, inout out, max_bytes_limit)
+      bbuf_lit(inout a, inout out, " B)")
+      if exceeded_limit {
+        bbuf_lit(inout a, inout out, " [EXCEEDED by ")
+        bbuf_u64_dec(inout a, inout out, max_stack_bytes - max_bytes_limit)
+        bbuf_lit(inout a, inout out, " B]")
+      } else {
+        bbuf_lit(inout a, inout out, " [OK]")
+      }
+    }
+    bbuf_lit(inout a, inout out, "\n")
+
+    if unbounded_sccs.len > 0usize {
+      bbuf_lit(inout a, inout out, "\nUnbounded recursion cycles (")
+      bbuf_u64_dec(inout a, inout out, to_u64(unbounded_sccs.len))
+      bbuf_lit(inout a, inout out, "):\n")
+      var ui_h: USize = 0usize
+      while ui_h < unbounded_sccs.len {
+        let ucid = u32vec_get(unbounded_sccs, ui_h)
+        let ms = u32vec_get(scc_mstart, to_usize(ucid))
+        let ml = u32vec_get(scc_mlen, to_usize(ucid))
+        bbuf_lit(inout a, inout out, "  cycle: ")
+        var mi: U32 = ml
+        var first_idx: U32 = SD_NONE
+        while mi > 0u32 {
+          mi -= 1u32
+          let fidx = u32vec_get(scc_members, to_usize(ms + mi))
+          if first_idx == SD_NONE {
+            first_idx = fidx
+          } else {
+            bbuf_lit(inout a, inout out, " -> ")
+          }
+          bbuf_str(inout a, inout out, sd_str_get(qual_names, to_usize(fidx)))
+        }
+        if first_idx != SD_NONE {
+          bbuf_lit(inout a, inout out, " -> ")
+          bbuf_str(inout a, inout out, sd_str_get(qual_names, to_usize(first_idx)))
+        }
+        bbuf_lit(inout a, inout out, " (frame sum: ")
+        bbuf_u64_dec(inout a, inout out, sd_u64(scc_fsum, ucid))
+        bbuf_lit(inout a, inout out, " B)\n  hint: add to --recursion file: `10")
+        mi = ml
+        while mi > 0u32 {
+          mi -= 1u32
+          let fidx = u32vec_get(scc_members, to_usize(ms + mi))
+          let fsid_m = u32vec_get(prog.all_fns, to_usize(fidx))
+          if !sd_is_fnref_thunk(it, prog, fsid_m) {
+            bbuf_lit(inout a, inout out, " ")
+            bbuf_str(inout a, inout out, sd_str_get(short_names, to_usize(fidx)))
+          }
+        }
+        bbuf_lit(inout a, inout out, "`\n")
+        ui_h += 1usize
+      }
+    }
+
+    if chain_fn.len > 0usize {
+      bbuf_lit(inout a, inout out, "\nDeepest call chain (")
+      bbuf_u64_dec(inout a, inout out, max_stack_bytes)
+      bbuf_lit(inout a, inout out, " B):\n")
+      var ci_h: USize = 0usize
+      while ci_h < chain_fn.len {
+        let fidx = u32vec_get(chain_fn, ci_h)
+        let fsid = u32vec_get(prog.all_fns, to_usize(fidx))
+        let fsz = to_u64(load_u32(frame_sizes, to_usize(fsid) * 4usize))
+        let is_c = u32vec_get(chain_cyc, ci_h) != 0u32
+        let bnd = load_u64(chain_bnd, ci_h * 8usize)
+        if ci_h == 0usize {
+          bbuf_lit(inout a, inout out, "  ")
+        } else {
+          bbuf_lit(inout a, inout out, "  -> ")
+        }
+        bbuf_str(inout a, inout out, sd_str_get(qual_names, to_usize(fidx)))
+        bbuf_lit(inout a, inout out, "  ")
+        bbuf_u64_dec(inout a, inout out, fsz)
+        bbuf_lit(inout a, inout out, " B")
+        if is_c {
+          if bnd > 0u64 {
+            bbuf_lit(inout a, inout out, " [cycle x")
+            bbuf_u64_dec(inout a, inout out, bnd)
+            bbuf_lit(inout a, inout out, " = ")
+            bbuf_u64_dec(inout a, inout out, sd_sat_mul(fsz, bnd))
+            bbuf_lit(inout a, inout out, " B]")
+          } else {
+            bbuf_lit(inout a, inout out, " [cycle unbounded]")
+          }
+        }
+        bbuf_lit(inout a, inout out, "\n")
+        ci_h += 1usize
+      }
+    }
+
+    let top_lim = if top_n < top_fns.len { top_n } else { top_fns.len }
+    if top_lim > 0usize {
+      bbuf_lit(inout a, inout out, "\nLargest stack frames (top ")
+      bbuf_u64_dec(inout a, inout out, to_u64(top_lim))
+      bbuf_lit(inout a, inout out, "):\n")
+      var ti_h: USize = 0usize
+      while ti_h < top_lim {
+        let fidx = u32vec_get(top_fns, ti_h)
+        let fsid = u32vec_get(prog.all_fns, to_usize(fidx))
+        let fsz = to_u64(load_u32(frame_sizes, to_usize(fsid) * 4usize))
+        bbuf_lit(inout a, inout out, "  ")
+        bbuf_u64_dec(inout a, inout out, fsz)
+        bbuf_lit(inout a, inout out, " B  ")
+        bbuf_str(inout a, inout out, sd_str_get(qual_names, to_usize(fidx)))
+        bbuf_lit(inout a, inout out, "\n")
+        ti_h += 1usize
+      }
+    }
+  }
+
+  let _ = write_all(1, out.ptr, out.len)
+  if overall_ok { 0 } else { 1 }
+}

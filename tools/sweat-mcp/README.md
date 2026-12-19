@@ -4,8 +4,8 @@ Choose the stdio server for your task. Both catalogs ship on all four Sweat 1.1 
 
 | Server | Host | Tools | Purpose |
 |---|---|---:|---|
-| `sweat-mcp` | All SDK hosts | 49 | Dictionary, SDK discovery, compiler workflows, OCI images and motion |
-| [`sweat mcp`](#built-in-compiler-server) | All SDK hosts | 10 | Compiler queries and formatting |
+| `sweat-mcp` | All SDK hosts | 51 | Dictionary, SDK discovery, compiler workflows, model checking, OCI images and motion |
+| [`sweat mcp`](#built-in-compiler-server) *(deprecated)* | All SDK hosts | 10 | Legacy compiler-only subset; use `sweat-mcp` or `sweat query` |
 
 The standalone server also provides four reference resources on every host.
 Use `sweat_tools` to check local availability. Workflows requiring `spack` or
@@ -24,7 +24,7 @@ directory containing `agent/dictionary.json`.
 
 ### Linux source builds and workflows
 
-From the [source release](https://github.com/taserob/sweat-lang/releases/tag/v1.1.1),
+From the [source release](https://github.com/taserob/sweat-lang/releases/tag/v1.1.2),
 run `make sweat-mcp` and use this configuration from the repository root.
 To build the optional companions, use `make spack` on Linux and
 `make smotion` on x86-64 Linux.
@@ -129,16 +129,18 @@ Supply `path` for a file or package unless indicated. When supported,
 | Tool | Use |
 |---|---|
 | `sweat_doctor` | Check the host toolchain and cache. Takes no arguments. |
-| `sweat_init` | Create a new project directory with the `hello`, `cli`, `lib` or `service` template. |
+| `sweat_init` | Create a new project directory with the `hello`, `cli`, `lib`, `service`, `api-sqlite`, `cli-stream` or `verified-model` template. |
 | `sweat_tree` | Inspect the dependency tree. |
 | `sweat_check` | Check types, borrows and effects. Accepts inline `source` or `path`. |
 | `sweat_diagnostics` | Request structured compiler diagnostics for a path. |
-| `sweat_lint` | Check lint policy, optionally with `deny_warnings`. |
+| `sweat_lint` | Check lint policy, optionally with `deny_warnings` and `strict_security` (`L2220`–`L2222`). |
 | `sweat_fix` | Preview compiler fixes, then set `apply:true` to write them. |
 | `sweat_format` | Format inline `source` or a path. Use `check:true` for verification. |
 | `sweat_build` | Build temporarily or save to a new `output`. Options include `release`, `strip`, `target` and `emit_obj`. |
 | `sweat_verify` | Compile for multiple targets and compare sizes and diagnostics without executing code. |
-| `sweat_test` | Discover tests with `list:true` on a package or file, or run tests with optional `filter`. |
+| `sweat_test` | Discover tests with `list:true` on a package or file, or run tests with optional `filter` and `check_leaks`. |
+| `sweat_simulate` | Run a simulation model (`mode`: `simulate`, `bfs` or `trace`) and return structured JSON reports (`max_states`, `max_depth`, `jobs`, `check_deadlock`, `trace_file`, `strict_state`, `plant_bug`, `save_trace`, `html`). |
+| `sweat_gate` | One-shot verification scorecard: `check` + `lint` (with optional `strict_security`) + `safety-audit` + `test --check-leaks` (when `SWEAT_MCP_EXEC=1`, else discovery) + optional `race`/`sanitize`/`simulate_mode` + stripped release build (`max_bytes` ceiling) + optional multi-target `verify`. |
 | `sweat_run` | Build and run a program, optionally in `release` mode. |
 | `sweat_bench` | Run benchmarks, optionally with `filter`. |
 | `sweat_api_check` | Extract a public API snapshot as JSON. |
@@ -202,16 +204,18 @@ the complete reference, `sweat://dictionary/json` for structured lookup
 and `sweat://spec/grammar` for the grammar. The [agent page](https://sweat.sh/agent/)
 links to the same reference files over HTTPS.
 
-## Built-in compiler server
+## Built-in compiler server *(deprecated)*
 
-Set the client command to `sweat` (or `sweat.exe`) and the argument list
-to `["mcp"]`. Use paths relative to the project directory, such as
-`examples/hello`.
+`sweat mcp` is deprecated and prints a warning to stderr on startup. Use
+`sweat-mcp` for MCP integrations (it wraps all 10 tools plus 41 more and
+four reference resources) or `sweat query` for direct CLI queries.
+
+For backwards compatibility, set the client command to `sweat` (or
+`sweat.exe`) and the argument list to `["mcp"]`. Use paths relative to
+the project directory, such as `examples/hello`.
 This server provides `sweat/diagnostics`, `sweat/outline`, `sweat/hash`,
 `sweat/effect_set`, `sweat/failure_points`, `sweat/callers`, `sweat/callees`,
-`sweat/impls`, `sweat/inspect` and `sweat/format`. Use the standalone
-server for dictionary resources and SDK discovery, plus build workflows
-on all SDK hosts.
+`sweat/impls`, `sweat/inspect` and `sweat/format`.
 
 ## Source navigation and guarded changes
 

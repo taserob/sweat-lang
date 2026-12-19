@@ -335,7 +335,7 @@ test: bootstrap browser sgrep sweat-ui check-spec test-performance test-sawk che
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.1.1
+RELEASE_BASE = sweat-1.1.2
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256
@@ -390,6 +390,7 @@ preview: $(PREVIEW_COMPILER) $(PREVIEW_INSTALLER) check-dev-tools
 	sha256sum Makefile compiler/sweat.json compiler/src/*.swt tools/sweat-install.swt > "$$root/SOURCE.sha256"; \
 	install -Dm 0644 packages/README.md "$$root/packages/README.md"; \
 	for file in packages/simulation/README.md examples/sim-pool/sweat.json examples/sim-pool/src/main.swt examples/sim-counter/sweat.json examples/sim-counter/src/main.swt \
+	    examples/sim-sqlite-tx/sweat.json examples/sim-sqlite-tx/src/main.swt examples/sim-quic-conn/sweat.json examples/sim-quic-conn/src/main.swt \
 	    packages/sweat-motion/shaders/*.comp packages/sweat-motion/shaders/*.glsl packages/sweat-motion/assets/tase_wordmark_sdf.png \
 	    packages/sweat-motion/README.md packages/sweat-motion/COMPOSING.md packages/sweat-motion/ROADMAP.md \
 	    apps/smotion/sweat.json apps/smotion/src/*.swt apps/smotion/README.md \

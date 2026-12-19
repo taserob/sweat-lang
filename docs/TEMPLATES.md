@@ -12,6 +12,9 @@ external packages or downloads.
 | `cli` | Bounded parallel reduction with command-line arguments and tests | `src/main.swt` |
 | `lib` | Public function over a borrowed list with unit tests | `src/lib.swt` |
 | `service` | Concurrent loopback HTTP health endpoint and route tests | `src/main.swt` |
+| `api-sqlite` | Loopback HTTP + embedded SQLite JSON API with duplicate-key-free JSON parsing | `src/main.swt` |
+| `cli-stream` | Bounded line-streaming CLI with `atomic_write` and TTY-gated OSC 7501 status | `src/main.swt` |
+| `verified-model` | Standalone deterministic BFS state-machine invariant verifier | `src/main.swt` |
 
 Plain `sweat init` keeps the original hello-world manifest and greeting.
 
@@ -61,6 +64,43 @@ four workers. It caps headers at 32 entries and 8192 bytes, request bodies
 at 4096 bytes, keep-alive at 16 requests, and socket I/O timeouts at five
 seconds. Add appropriate transport security, authentication and operational
 controls before exposing a service to a network.
+
+## SQLite JSON API (`api-sqlite`)
+
+```sh
+sweat init notes --template api-sqlite
+sweat test notes --check-leaks
+sweat build notes --release --strip -o ./notes-api
+```
+
+Combines a loopback `std.http` server with embedded zero-libc `std.sqlite`
+and `std.json.parse_unique_bounded` (rejecting duplicate JSON keys). Passes
+`sweat lint --strict-security --deny-warnings` and `sweat test --check-leaks`.
+
+## Bounded Streaming CLI (`cli-stream`)
+
+```sh
+sweat init scanner --template cli-stream
+sweat test scanner --check-leaks
+sweat build scanner --release --strip -o ./scanner
+```
+
+Streams stdin or a file line-by-line with `BufReader.read_line_bounded`,
+writes optional output via `std.fs.atomic_write`, and emits TTY-gated
+OSC 7501 progress/status updates via `std.cli.StatusReporter`.
+
+## Verified State-Machine Model (`verified-model`)
+
+```sh
+sweat init proto --template verified-model
+sweat test proto --check-leaks
+sweat run proto
+sweat run proto -- --plant-bug
+```
+
+Runs an explicit-state BFS invariant check over a deterministic state machine
+with inline unit tests covering both passing invariants and planted bug
+counterexamples.
 
 ## File safety
 

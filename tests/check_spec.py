@@ -86,6 +86,8 @@ GRAMMAR_CASES = [
     ("io as field", "struct S {\n  io: Int\n}\n", False),
     ("io as path and effect", "use std.io\n\nfn f() io -> Unit {\n  io.println(Self.x)\n}\n", True),
     ("tuple index", "fn f() -> Unit {\n  let x = t.0\n}\n", False),
+    ("typed param with where", "pub param MAX_BUF: U32 = 4096u32 where MAX_BUF > 0u32 && MAX_BUF <= 65536u32\n", True),
+    ("param as identifier", "fn f(param: Int) -> Int {\n  let x = param\n  x\n}\n", True),
 ]
 
 
@@ -326,6 +328,8 @@ def lex_sweat(src: str):
                 emit(REFLECTION_TOKENS[word], word, start_line, start_col)
             elif word == "comptime" and re.match(r"\s*(?:if\b|for\b|fn\b|\{)", src[i:]):
                 emit("COMPTIME", word, start_line, start_col)
+            elif word == "param" and len(brace_stack) == 1 and last_tok_type in (None, "SEMI", "PUB", "RPAR") and re.match(r"\s*[A-Za-z_][A-Za-z0-9_]*\s*:", src[i:]):
+                emit("PARAM", word, start_line, start_col)
             elif ens_kw and word == "result":
                 emit("RESULT", word, start_line, start_col)
             elif ens_kw and word == "old":

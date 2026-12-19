@@ -74,7 +74,9 @@ def main():
             return result.stdout
 
         names = run("init", "--list-templates")
-        assert [line.split()[0] for line in names.splitlines()] == ["hello", "cli", "lib", "service"]
+        assert [line.split()[0] for line in names.splitlines()] == [
+            "hello", "cli", "lib", "service", "api-sqlite", "cli-stream", "verified-model"
+        ]
         assert names in run("init", "--help")
         assert not list(root.iterdir())
         for invalid in [
@@ -93,7 +95,7 @@ def main():
         run("fmt", plain, "--check")
         run("init", plain, status=2)
         built = {}
-        for template in ("hello", "cli", "lib", "service"):
+        for template in ("hello", "cli", "lib", "service", "api-sqlite", "cli-stream", "verified-model"):
             name = "demo-" + template
             path = root / "nested" / name
             run("init", "--template=" + template, path)
@@ -104,7 +106,8 @@ def main():
             assert list((path / "src").iterdir()) == [path / "src" / ("lib.swt" if template == "lib" else "main.swt")]
             run("fmt", path, "--check")
             run("check", path, "--forbid-unsafe", "--deny-unused-must-use")
-            run("test", path, "--human")
+            run("lint", path, "--strict-security", "--deny-warnings")
+            run("test", path, "--check-leaks", "--human")
             if template != "lib":
                 built[template] = root / ("run-" + template)
                 run("build", path, "--release", "--strip", "-o", built[template])
@@ -121,6 +124,15 @@ def main():
             run(bad, binary=service, status=2)
         if not opts.skip_listener:
             check_service(service)
+
+        # Exercise cli-stream and verified-model binaries
+        stream_res = subprocess.run([built["cli-stream"], "--match", "ok"], input="ok 1\nskip\nok 2\n",
+                                    capture_output=True, text=True, check=True, timeout=15)
+        assert json.loads(stream_res.stdout) == {"lines": 3, "matched": 2, "bytes": 12}
+        vm_ok = json.loads(run(binary=built["verified-model"]))
+        assert vm_ok["ok"] is True and vm_ok["states_visited"] > 0
+        vm_bug = json.loads(run("--plant-bug", binary=built["verified-model"], status=1))
+        assert vm_bug["ok"] is False and vm_bug["violation"]
 
         # Compile a real consumer of the generated library.
         dst = root / "consumer"

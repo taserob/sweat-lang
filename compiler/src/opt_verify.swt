@@ -1,0 +1,1473 @@
+module sweatc.opt_verify
+
+use std.rt (
+  Buf, buf_alloc, buf_free,
+  load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
+  ptr_from_int, to_int, to_i32, to_u8, to_u32, to_u64, to_usize, wrapping_sub
+)
+use sweatc.sys (is_null, write_all)
+use sweatc.mem (
+  Str, Arena, ByteBuf, Interner,
+  str_empty, str_lit, arena_alloc, arena_calloc,
+  bbuf_new, bbuf_push, bbuf_lit, bbuf_str, bbuf_u64_dec, bbuf_i64_dec,
+  json_push_str, u32vec_get, interner_new
+)
+use sweatc.ast (
+  Ast, ast_get, ast_list_len, ast_list_item,
+  NK_FN, NK_MEMBER, NK_FN_BODY,
+  NK_PAT_WILD, NK_PAT_VAR, NK_PAT_INT, NK_PAT_OR,
+  NK_ST_LET, NK_ST_VAR, NK_ST_RET, NK_ST_ASSIGN, NK_ST_EXPR,
+  NK_EX_INT, NK_EX_BOOL, NK_EX_IDENT, NK_EX_UNARY, NK_EX_BINARY, NK_EX_CALL,
+  NK_EX_ARG, NK_EX_IF, NK_EX_MATCH, NK_EX_WHILE, NK_EX_FOR, NK_EX_LOOP, NK_EX_BLOCK,
+  UN_NEG, UN_NOT
+)
+use sweatc.types (
+  Program, TypeInfo, FieldInfo, SymInfo,
+  program_new, ty_add, field_reserve, field_set, sym_add,
+  sym_get, ty_get, field_get, var_get, meta_get,
+  TY_BOOL, TY_I64, TY_F64,
+  TK_TY_STRUCT, TK_TY_ENUM, TK_TY_REF, TK_TY_INOUT, TK_TY_BOX,
+  TF_PACKED,
+  SK_FN, SK_CONST, SK_LOCAL, SK_PARAM,
+  SF_HAS_FAILS, SF_EFF_ASYNC, SF_CAPTURED_ENV, SF_IS_CLOSURE, SF_OVERALIGNED,
+  SF_NAKED, SF_INTERRUPT, SF_PANIC_HANDLER, SF_GLOBAL_ALLOC, SF_GLOBAL_DEALLOC,
+  SF_INLINE_ALWAYS, SF_INLINE_NEVER, SF_COLD,
+  MF_INOUT_RECV, MF_BOX_DEREF, MF_OP_OVERLOAD,
+  ty_is_scalar, ty_is_int, ty_is_signed_int, ty_is_unsigned_int, ty_needs_drop
+)
+use sweatc.effects_meta (fn_effs_count)
+use sweatc.opt (opt_inline_node_cost)
+use sweatc.regalloc (
+  RegAllocPlan, RaVerifyData, SROA_STRIDE,
+  RA_IV_STRIDE, RA_IVF_BAN, RA_IVF_FLOAT, RA_IVF_XCALL, RA_IVF_XGPR, RA_IVF_XUNSAFE_XMM,
+  ra_reg_x64, ra_reg_a64_gpr, ra_verify_data_empty, ra_plan_empty
+)
+
+/* =========================================================================
+   A. Post-Pass Register Allocation & SROA Translation Validator
+      Independently verifies linear-scan + SROA plans without trusting
+      allocator decisions.
+   ========================================================================= */
+
+fn ov_pt_between(pts: RawPtr, len: USize, st: U32, en: U32) unsafe -> Bool {
+  if is_null(pts) || len == 0usize || st >= en {
+    return false
+  }
+  var i: USize = 0usize
+  while i < len {
+    let cp = load_u32(pts, i * 4usize)
+    if st < cp && cp < en {
+      return true
+    }
+    i += 1usize
+  }
+  false
+}
+
+fn ov_err_lit(inout a: Arena, msg: String) unsafe -> (Bool, Str) {
+  var b = bbuf_new(inout a, 64usize)
+  bbuf_lit(inout a, inout b, msg)
+  (false, Str(ptr: b.ptr, len: b.len))
+}
+
+fn ov_err_slot(inout a: Arena, msg: String, slot: U32) unsafe -> (Bool, Str) {
+  var b = bbuf_new(inout a, 96usize)
+  bbuf_lit(inout a, inout b, msg)
+  bbuf_lit(inout a, inout b, " (slot ")
+  bbuf_u64_dec(inout a, inout b, to_u64(slot))
+  bbuf_lit(inout a, inout b, ")")
+  (false, Str(ptr: b.ptr, len: b.len))
+}
+
+fn ov_err_overlap(inout a: Arena, slot: U32, st1: U32, en1: U32, st2: U32, en2: U32) unsafe -> (Bool, Str) {
+  var b = bbuf_new(inout a, 128usize)
+  bbuf_lit(inout a, inout b, "overlapping intervals share physical slot ")
+  bbuf_u64_dec(inout a, inout b, to_u64(slot))
+  bbuf_lit(inout a, inout b, ": [")
+  bbuf_u64_dec(inout a, inout b, to_u64(st1))
+  bbuf_lit(inout a, inout b, "..")
+  bbuf_u64_dec(inout a, inout b, to_u64(en1))
+  bbuf_lit(inout a, inout b, "] vs [")
+  bbuf_u64_dec(inout a, inout b, to_u64(st2))
+  bbuf_lit(inout a, inout b, "..")
+  bbuf_u64_dec(inout a, inout b, to_u64(en2))
+  bbuf_lit(inout a, inout b, "]")
+  (false, Str(ptr: b.ptr, len: b.len))
+}
+
+fn ov_slot_valid_and_masked(
+  ref plan: RegAllocPlan,
+  is_a64: Bool,
+  no_simd: Bool,
+  rsl: U32,
+  is_float: Bool,
+  asm_clob_mask: U32
+) -> U32 {
+  /* Returns 0=ok, 1=bad slot range, 2=no_simd violation, 3=type/pool mismatch, 4=asm clobber, 5=missing saved mask bit */
+  if !is_a64 {
+    if rsl >= 1u32 && rsl <= 5u32 {
+      if is_float && no_simd {
+        return 2u32
+      }
+      let phys = ra_reg_x64(to_u8(rsl))
+      if (asm_clob_mask & (1u32 << phys)) != 0u32 {
+        return 4u32
+      }
+      if (plan.used_gpr_mask & (1u32 << (rsl - 1u32))) == 0u32 {
+        return 5u32
+      }
+      return 0u32
+    }
+    if rsl == 6u32 || rsl == 7u32 {
+      if is_float {
+        return 3u32
+      }
+      let phys = ra_reg_x64(to_u8(rsl))
+      if (asm_clob_mask & (1u32 << phys)) != 0u32 {
+        return 4u32
+      }
+      return 0u32
+    }
+    if rsl >= 16u32 && rsl <= 23u32 {
+      if no_simd {
+        return 2u32
+      }
+      if !is_float {
+        return 3u32
+      }
+      if (plan.used_xmm_mask & (1u32 << (rsl - 16u32))) == 0u32 {
+        return 5u32
+      }
+      return 0u32
+    }
+    return 1u32
+  }
+  /* AArch64 */
+  if rsl >= 1u32 && rsl <= 10u32 {
+    if is_float {
+      return 3u32
+    }
+    let phys = ra_reg_a64_gpr(to_u8(rsl))
+    if (asm_clob_mask & (1u32 << phys)) != 0u32 {
+      return 4u32
+    }
+    if (plan.used_gpr_mask & (1u32 << (rsl - 1u32))) == 0u32 {
+      return 5u32
+    }
+    return 0u32
+  }
+  if rsl >= 16u32 && rsl <= 23u32 {
+    if no_simd {
+      return 2u32
+    }
+    if !is_float {
+      return 3u32
+    }
+    if (plan.used_fpr_mask & (1u32 << (rsl - 16u32))) == 0u32 {
+      return 5u32
+    }
+    return 0u32
+  }
+  if rsl >= 24u32 && rsl <= 31u32 {
+    if no_simd {
+      return 2u32
+    }
+    if !is_float {
+      return 3u32
+    }
+    return 0u32
+  }
+  1u32
+}
+
+pub fn verify_regalloc_plan(
+  inout a: Arena,
+  ref p: Program,
+  ref plan: RegAllocPlan,
+  ref vd: RaVerifyData,
+  sym_reg_ptr: RawPtr
+) unsafe -> (Bool, Str) {
+  if !vd.valid {
+    if (plan.promoted_cnt != 0usize || plan.sroa_cnt != 0usize ||
+        plan.used_fpr_mask != 0u32 || plan.used_xmm_mask != 0u32 || plan.call_save_xmm_mask != 0u32) {
+      return ov_err_lit(inout a, "non-empty regalloc plan emitted for skipped function")
+    }
+    return (true, str_empty())
+  }
+
+  /* Verify every interval independently */
+  var i: USize = 0usize
+  while i < vd.iv_len {
+    let ioff = i * RA_IV_STRIDE
+    let sid = load_u32(vd.ivs, ioff + 0usize)
+    let sroa_idx = load_u32(vd.ivs, ioff + 4usize)
+    let st = load_u32(vd.ivs, ioff + 16usize)
+    let en = load_u32(vd.ivs, ioff + 20usize)
+    let fl = load_u32(vd.ivs, ioff + 28usize)
+    let rsl = load_u32(vd.ivs, ioff + 32usize)
+    let banned = (fl & RA_IVF_BAN) != 0u32
+    let is_fl = (fl & RA_IVF_FLOAT) != 0u32
+
+    /* Check 4: No banned/address-taken symbol has a non-zero register slot */
+    if banned {
+      if rsl != 0u32 {
+        return ov_err_slot(inout a, "banned or address-taken symbol assigned register", rsl)
+      }
+      if sroa_idx == 0xffffffffu32 && sid != 0u32 && !is_null(sym_reg_ptr) {
+        let sr = load_u8(sym_reg_ptr, to_usize(sid))
+        if sr != 0u8 {
+          return ov_err_slot(inout a, "banned or address-taken symbol present in sym_reg_ptr", to_u32(sr))
+        }
+      }
+    }
+
+    if rsl != 0u32 {
+      if st == 0xffffffffu32 || st > en {
+        return ov_err_slot(inout a, "assigned interval has invalid live range", rsl)
+      }
+      if sroa_idx != 0xffffffffu32 {
+        if to_usize(sroa_idx) >= vd.sroa_len {
+          return ov_err_lit(inout a, "SROA interval references out-of-range SROA index")
+        }
+        if load_u8(vd.sroa_ban, to_usize(sroa_idx)) != 0u8 {
+          return ov_err_slot(inout a, "banned SROA struct field assigned register", rsl)
+        }
+      } else if sid != 0u32 && !is_null(sym_reg_ptr) {
+        let sr = load_u8(sym_reg_ptr, to_usize(sid))
+        if to_u32(sr) != rsl {
+          return ov_err_slot(inout a, "interval register slot disagrees with sym_reg_ptr", rsl)
+        }
+      }
+
+      /* Check 5 + slot validity + asm clobbers */
+      let vrc = ov_slot_valid_and_masked(plan, vd.is_a64, vd.no_simd, rsl, is_fl, vd.asm_clob_mask)
+      if vrc == 1u32 {
+        return ov_err_slot(inout a, "invalid physical register slot", rsl)
+      }
+      if vrc == 2u32 {
+        return ov_err_slot(inout a, "SIMD/FP register assigned under --no-simd", rsl)
+      }
+      if vrc == 3u32 {
+        return ov_err_slot(inout a, "register slot class mismatches interval scalar/float type", rsl)
+      }
+      if vrc == 4u32 {
+        return ov_err_slot(inout a, "assigned register is clobbered by inline asm", rsl)
+      }
+      if vrc == 5u32 {
+        return ov_err_slot(inout a, "callee-saved/used register missing bit in plan saved_mask", rsl)
+      }
+
+      /* Check 2: Caller-saved register must not span any call_pt */
+      let spans_call = ((st < en && vd.call_ovf) || vd.fn_has_drop_or_async || (fl & RA_IVF_XCALL) != 0u32 ||
+                        ov_pt_between(vd.call_pts, vd.call_len, st, en))
+      if !vd.is_a64 {
+        if rsl == 6u32 || rsl == 7u32 {
+          if spans_call || vd.param_drops {
+            return ov_err_slot(inout a, "caller-saved GPR assigned to interval spanning call", rsl)
+          }
+        } else if rsl >= 16u32 && rsl <= 23u32 && spans_call {
+          if (plan.call_save_xmm_mask & (1u32 << (rsl - 16u32))) == 0u32 {
+            return ov_err_slot(inout a, "caller-saved XMM spanning call missing call_save_xmm_mask bit", rsl)
+          }
+          let spans_uxmm = ((st < en && vd.uxmm_ovf) || vd.fn_has_drop_or_async || vd.param_drops ||
+                            (fl & RA_IVF_XUNSAFE_XMM) != 0u32 ||
+                            ov_pt_between(vd.uxmm_pts, vd.uxmm_len, st, en))
+          if spans_uxmm {
+            return ov_err_slot(inout a, "XMM register spans unsafe XMM clobber point", rsl)
+          }
+        }
+      } else {
+        if rsl >= 24u32 && rsl <= 31u32 && spans_call {
+          return ov_err_slot(inout a, "caller-saved AArch64 FPR assigned to interval spanning call", rsl)
+        }
+      }
+
+      /* Check 3: Scratch GPR must not span any gpr_clob_pt */
+      if !vd.is_a64 && (rsl == 6u32 || rsl == 7u32) {
+        let spans_clob = ((st < en && vd.gpr_clob_ovf) || vd.fn_has_drop_or_async || vd.param_drops ||
+                          (fl & RA_IVF_XGPR) != 0u32 ||
+                          ov_pt_between(vd.gpr_clob_pts, vd.gpr_clob_len, st, en))
+        if spans_clob {
+          return ov_err_slot(inout a, "GPR scratch register assigned to interval spanning clobber point", rsl)
+        }
+      }
+    }
+    i += 1usize
+  }
+
+  /* Check 1: No two overlapping assigned intervals share the same physical slot */
+  i = 0usize
+  while i < vd.iv_len {
+    let ioff = i * RA_IV_STRIDE
+    let rsl_i = load_u32(vd.ivs, ioff + 32usize)
+    if rsl_i != 0u32 {
+      let st_i = load_u32(vd.ivs, ioff + 16usize)
+      let en_i = load_u32(vd.ivs, ioff + 20usize)
+      var j = i + 1usize
+      while j < vd.iv_len {
+        let joff = j * RA_IV_STRIDE
+        let rsl_j = load_u32(vd.ivs, joff + 32usize)
+        if rsl_j == rsl_i {
+          let st_j = load_u32(vd.ivs, joff + 16usize)
+          let en_j = load_u32(vd.ivs, joff + 20usize)
+          if st_i <= en_j && st_j <= en_i {
+            return ov_err_overlap(inout a, rsl_i, st_i, en_i, st_j, en_j)
+          }
+        }
+        j += 1usize
+      }
+    }
+    i += 1usize
+  }
+
+  /* Check 5b: Every inline-asm clobbered callee-saved GPR has its bit in used_gpr_mask */
+  if vd.asm_clob_mask != 0u32 {
+    if !vd.is_a64 {
+      var ck: U32 = 0u32
+      while ck < 5u32 {
+        let phys = ra_reg_x64(to_u8(1u32 + ck))
+        if (vd.asm_clob_mask & (1u32 << phys)) != 0u32 && (plan.used_gpr_mask & (1u32 << ck)) == 0u32 {
+          return ov_err_slot(inout a, "inline-asm clobbered callee-saved GPR missing from saved_mask", 1u32 + ck)
+        }
+        ck += 1u32
+      }
+    } else {
+      var ck: U32 = 0u32
+      while ck < 10u32 {
+        let phys = ra_reg_a64_gpr(to_u8(1u32 + ck))
+        if (vd.asm_clob_mask & (1u32 << phys)) != 0u32 && (plan.used_gpr_mask & (1u32 << ck)) == 0u32 {
+          return ov_err_slot(inout a, "inline-asm clobbered callee-saved AArch64 GPR missing from saved_mask", 1u32 + ck)
+        }
+        ck += 1u32
+      }
+    }
+  }
+
+  /* Check 4b: Promoted symbol list consistency with sym_reg_ptr and symbol properties */
+  var pk: USize = 0usize
+  while pk < plan.promoted_cnt {
+    let sid = load_u32(plan.promoted_syms, pk * 4usize)
+    if sid == 0u32 {
+      return ov_err_lit(inout a, "zero symbol id in plan.promoted_syms")
+    }
+    let s = sym_get(p, sid)
+    if (s.flags & (SF_CAPTURED_ENV | SF_OVERALIGNED)) != 0u32 {
+      return ov_err_lit(inout a, "captured or overaligned symbol promoted to register")
+    }
+    if !ty_is_scalar(p, s.ty_id) || ty_needs_drop(p, s.ty_id) {
+      return ov_err_lit(inout a, "non-scalar or droppable symbol promoted to register")
+    }
+    if !is_null(sym_reg_ptr) {
+      let sr = load_u8(sym_reg_ptr, to_usize(sid))
+      if sr == 0u8 {
+        return ov_err_lit(inout a, "promoted symbol missing from sym_reg_ptr")
+      }
+    }
+    pk += 1usize
+  }
+
+  /* Check 6: SROA structural integrity, valid field counts/offsets, and non-overlapping field register slots */
+  if plan.sroa_cnt > vd.sroa_len {
+    return ov_err_lit(inout a, "plan.sroa_cnt exceeds verified SROA table length")
+  }
+  var si: USize = 0usize
+  while si < plan.sroa_cnt {
+    let soff = si * SROA_STRIDE
+    let sid = load_u32(plan.sroa_ptr, soff + 0usize)
+    let sty = load_u32(plan.sroa_ptr, soff + 4usize)
+    let fc = load_u32(plan.sroa_ptr, soff + 8usize)
+    let active = load_u32(plan.sroa_ptr, soff + 12usize)
+    if active != 0u32 {
+      if load_u8(vd.sroa_ban, si) != 0u8 {
+        return ov_err_lit(inout a, "banned SROA struct marked active")
+      }
+      if sid == 0u32 || fc == 0u32 || fc > 4u32 {
+        return ov_err_lit(inout a, "SROA struct has invalid symbol id or field count")
+      }
+      if !is_null(sym_reg_ptr) && load_u8(sym_reg_ptr, to_usize(sid)) != 0u8 {
+        return ov_err_lit(inout a, "SROA-promoted struct also has scalar sym_reg_ptr slot")
+      }
+      let ti = ty_get(p, sty)
+      if ti.kind != TK_TY_STRUCT || (ti.flags & TF_PACKED) != 0u32 || ty_needs_drop(p, sty) || ti.b != fc || ti.size == 0u32 {
+        return ov_err_lit(inout a, "SROA entry references invalid, packed, droppable, or mismatched struct type")
+      }
+      var any_reg = false
+      var fi: U32 = 0u32
+      while fi < fc {
+        let f_i = field_get(p, ti.a + fi)
+        let fti = ty_get(p, f_i.ty_id)
+        if !ty_is_scalar(p, f_i.ty_id) || ty_needs_drop(p, f_i.ty_id) || fti.size == 0u32 {
+          return ov_err_lit(inout a, "SROA struct contains non-scalar or zero-sized field")
+        }
+        if f_i.offset > ti.size || fti.size > ti.size - f_i.offset {
+          return ov_err_lit(inout a, "SROA struct field offset/size exceeds struct layout bounds")
+        }
+        var fj = fi + 1u32
+        while fj < fc {
+          let f_j = field_get(p, ti.a + fj)
+          let ftj = ty_get(p, f_j.ty_id)
+          if f_i.offset < f_j.offset + ftj.size && f_j.offset < f_i.offset + fti.size {
+            return ov_err_lit(inout a, "SROA struct has overlapping field memory offsets")
+          }
+          fj += 1u32
+        }
+        let r_fi = load_u8(plan.sroa_ptr, soff + 16usize + to_usize(fi))
+        if r_fi != 0u8 {
+          any_reg = true
+          fj = fi + 1u32
+          while fj < fc {
+            let r_fj = load_u8(plan.sroa_ptr, soff + 16usize + to_usize(fj))
+            if r_fj == r_fi {
+              return ov_err_slot(inout a, "SROA struct fields share the same register slot", to_u32(r_fi))
+            }
+            fj += 1u32
+          }
+          /* Verify field reg matches its interval in vd.ivs */
+          var found_iv = false
+          var k: USize = 0usize
+          while k < vd.iv_len {
+            let koff = k * RA_IV_STRIDE
+            if load_u32(vd.ivs, koff + 4usize) == to_u32(si) && load_u32(vd.ivs, koff + 8usize) == fi {
+              found_iv = true
+              if load_u32(vd.ivs, koff + 32usize) != to_u32(r_fi) {
+                return ov_err_slot(inout a, "SROA field register disagrees with interval assignment", to_u32(r_fi))
+              }
+              break
+            }
+            k += 1usize
+          }
+          if !found_iv {
+            return ov_err_slot(inout a, "SROA field register has no corresponding interval", to_u32(r_fi))
+          }
+        }
+        fi += 1u32
+      }
+      if !any_reg {
+        return ov_err_lit(inout a, "active SROA struct has no register-allocated fields")
+      }
+    }
+    si += 1usize
+  }
+
+  (true, str_empty())
+}
+
+pub fn opt_verify_format_err(inout a: Arena, fn_name: Str, err_msg: Str) unsafe -> Str {
+  var b = bbuf_new(inout a, fn_name.len + err_msg.len + 64usize)
+  bbuf_lit(inout a, inout b, "codegen verification failed in `")
+  bbuf_str(inout a, inout b, fn_name)
+  bbuf_lit(inout a, inout b, "`: ")
+  bbuf_str(inout a, inout b, err_msg)
+  Str(ptr: b.ptr, len: b.len)
+}
+
+/* =========================================================================
+   B. Structured Optimization Notes (`--opt-notes`)
+      Zero allocation and zero output when `enabled == false`.
+   ========================================================================= */
+
+pub struct OptNotes {
+  pub enabled: Bool
+  pub json: Bool
+  pub buf: ByteBuf
+  pub count: USize
+}
+
+pub fn opt_notes_new(inout a: Arena, enabled: Bool, json: Bool) unsafe -> OptNotes {
+  if !enabled {
+    return OptNotes(
+      enabled: false,
+      json: false,
+      buf: ByteBuf(ptr: ptr_from_int(0usize), len: 0usize, cap: 0usize),
+      count: 0usize
+    )
+  }
+  OptNotes(
+    enabled: true,
+    json: json,
+    buf: bbuf_new(inout a, 1024usize),
+    count: 0usize
+  )
+}
+
+pub fn opt_note_record(
+  inout a: Arena,
+  inout notes: OptNotes,
+  pass_name: String,
+  fn_name: Str,
+  status: String,
+  reason: Str,
+  detail: Str
+) unsafe -> Unit {
+  if !notes.enabled {
+    return
+  }
+  var b = notes.buf
+  if notes.json {
+    bbuf_lit(inout a, inout b, "{\"kind\":\"opt_note\",\"pass\":")
+    json_push_str(inout a, inout b, str_lit(pass_name))
+    bbuf_lit(inout a, inout b, ",\"fn\":")
+    json_push_str(inout a, inout b, fn_name)
+    bbuf_lit(inout a, inout b, ",\"status\":")
+    json_push_str(inout a, inout b, str_lit(status))
+    bbuf_lit(inout a, inout b, ",\"reason\":")
+    json_push_str(inout a, inout b, reason)
+    bbuf_lit(inout a, inout b, ",\"detail\":")
+    json_push_str(inout a, inout b, detail)
+    bbuf_lit(inout a, inout b, "}\n")
+  } else {
+    bbuf_lit(inout a, inout b, "opt-note[")
+    bbuf_lit(inout a, inout b, pass_name)
+    bbuf_lit(inout a, inout b, "] ")
+    bbuf_str(inout a, inout b, fn_name)
+    bbuf_lit(inout a, inout b, ": ")
+    bbuf_lit(inout a, inout b, status)
+    if reason.len > 0usize {
+      bbuf_lit(inout a, inout b, " (")
+      bbuf_str(inout a, inout b, reason)
+      bbuf_lit(inout a, inout b, ")")
+    }
+    if detail.len > 0usize {
+      bbuf_lit(inout a, inout b, " ")
+      bbuf_str(inout a, inout b, detail)
+    }
+    bbuf_push(inout a, inout b, 10u8)
+  }
+  notes.buf = b
+  notes.count += 1usize
+}
+
+pub fn opt_notes_flush(ref notes: OptNotes) unsafe io -> Unit {
+  if !notes.enabled || notes.buf.len == 0usize {
+    return
+  }
+  let _ = write_all(2, notes.buf.ptr, notes.buf.len)
+}
+
+pub fn opt_note_inline_applied(
+  inout a: Arena,
+  inout notes: OptNotes,
+  caller_name: Str,
+  callee_name: Str,
+  always: Bool
+) unsafe -> Unit {
+  if !notes.enabled {
+    return
+  }
+  var db = bbuf_new(inout a, callee_name.len + 32usize)
+  bbuf_lit(inout a, inout db, "callee=")
+  bbuf_str(inout a, inout db, callee_name)
+  if always {
+    bbuf_lit(inout a, inout db, " (@inline(always))")
+  }
+  let detail = Str(ptr: db.ptr, len: db.len)
+  opt_note_record(inout a, inout notes, "inline", caller_name, "applied", str_lit("inlined"), detail)
+}
+
+fn ov_ast_calls_sym(ref ast: Ast, ref p: Program, nid: U32, target_sid: U32) unsafe -> Bool {
+  if nid == 0u32 { return false }
+  let n = ast_get(ast, nid)
+  let m = meta_get(p, nid)
+  if n.kind == NK_EX_CALL {
+    if m.sym_id == target_sid { return true }
+    if ov_ast_calls_sym(ast, p, n.a, target_sid) { return true }
+    let ac = ast_list_len(ast, n.b)
+    var i: USize = 0usize
+    while i < ac {
+      let arg = ast_get(ast, ast_list_item(ast, n.b, i))
+      if ov_ast_calls_sym(ast, p, arg.a, target_sid) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  if n.kind == NK_FN_BODY {
+    let sc = ast_list_len(ast, n.b)
+    var i: USize = 0usize
+    while i < sc {
+      if ov_ast_calls_sym(ast, p, ast_list_item(ast, n.b, i), target_sid) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  if n.kind == NK_EX_BLOCK {
+    let sc = ast_list_len(ast, n.a)
+    var i: USize = 0usize
+    while i < sc {
+      if ov_ast_calls_sym(ast, p, ast_list_item(ast, n.a, i), target_sid) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  if n.kind == NK_ST_LET || n.kind == NK_ST_VAR {
+    return ov_ast_calls_sym(ast, p, n.c, target_sid)
+  }
+  if n.kind == NK_ST_EXPR || n.kind == NK_ST_RET || n.kind == NK_EX_UNARY || n.kind == NK_EX_LOOP || n.kind == NK_EX_ARG {
+    return ov_ast_calls_sym(ast, p, n.a, target_sid)
+  }
+  if n.kind == NK_ST_ASSIGN || n.kind == NK_EX_BINARY || n.kind == NK_EX_WHILE {
+    return ov_ast_calls_sym(ast, p, n.a, target_sid) || ov_ast_calls_sym(ast, p, n.b, target_sid)
+  }
+  if n.kind == NK_EX_IF || n.kind == NK_EX_FOR {
+    return (ov_ast_calls_sym(ast, p, n.a, target_sid) ||
+            ov_ast_calls_sym(ast, p, n.b, target_sid) ||
+            ov_ast_calls_sym(ast, p, n.c, target_sid))
+  }
+  if n.kind == NK_EX_MATCH {
+    if ov_ast_calls_sym(ast, p, n.a, target_sid) { return true }
+    let ac = ast_list_len(ast, n.b)
+    var i: USize = 0usize
+    while i < ac {
+      let arm = ast_get(ast, ast_list_item(ast, n.b, i))
+      if ov_ast_calls_sym(ast, p, arm.c, target_sid) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  false
+}
+
+pub fn opt_note_inline_declined(
+  inout a: Arena,
+  inout notes: OptNotes,
+  ref ast: Ast,
+  ref p: Program,
+  caller_name: Str,
+  callee_name: Str,
+  callee_sid: U32,
+  cur_fn_sym: U32,
+  in_cycle: Bool,
+  inl_flag: U8,
+  inline_depth: U32,
+  max_inl_d: U32,
+  opt_enabled: Bool,
+  pgo_counts: Str
+) unsafe -> Unit {
+  if !notes.enabled {
+    return
+  }
+  let callee = sym_get(p, callee_sid)
+  var reason = str_lit("size_limit")
+  if !opt_enabled {
+    reason = str_lit("no_opt")
+  } else if callee_sid == cur_fn_sym || in_cycle {
+    reason = str_lit("recursive")
+  } else if inl_flag != 0u8 && inline_depth >= max_inl_d {
+    reason = str_lit("budget")
+  } else if (callee.flags & (SF_INLINE_NEVER | SF_COLD | SF_NAKED | SF_INTERRUPT | SF_PANIC_HANDLER | SF_GLOBAL_ALLOC | SF_GLOBAL_DEALLOC | SF_HAS_FAILS | SF_EFF_ASYNC | SF_IS_CLOSURE)) != 0u32 || fn_effs_count(p, callee_sid) > 0u32 {
+    reason = str_lit("attr")
+  } else if callee.d > 6u32 || ty_get(p, callee.ty_id).size > 24u32 {
+    reason = str_lit("size_limit")
+  } else {
+    var pgo_cold = false
+    let has_pgo = pgo_counts.len >= p.all_fns.len * 8usize && p.all_fns.len > 0usize
+    if has_pgo && to_usize(callee.a) < p.all_fns.len {
+      var max_cnt: U64 = 0u64
+      var mi: USize = 0usize
+      while mi < p.all_fns.len {
+        let c = load_u64(pgo_counts.ptr, mi * 8usize)
+        if c > max_cnt { max_cnt = c }
+        mi += 1usize
+      }
+      if max_cnt > 0u64 && load_u64(pgo_counts.ptr, to_usize(callee.a) * 8usize) == 0u64 {
+        pgo_cold = true
+      }
+    }
+    if pgo_cold {
+      reason = str_lit("pgo_cold")
+    } else if callee.node_id != 0u32 {
+      let item = ast_get(ast, callee.node_id)
+      if item.kind == NK_FN || item.kind == NK_MEMBER {
+        let cost = opt_inline_node_cost(ast, p, item.b, callee_sid)
+        if cost >= 9999u32 {
+          if ov_ast_calls_sym(ast, p, item.b, callee_sid) {
+            reason = str_lit("recursive")
+          } else {
+            reason = str_lit("size_limit")
+          }
+        } else if (callee.flags & SF_INLINE_ALWAYS) != 0u32 {
+          reason = str_lit("budget")
+        } else if cost > 28u32 {
+          reason = str_lit("size_limit")
+        } else {
+          reason = str_lit("budget")
+        }
+      } else {
+        reason = str_lit("attr")
+      }
+    }
+  }
+  var db = bbuf_new(inout a, callee_name.len + 16usize)
+  bbuf_lit(inout a, inout db, "callee=")
+  bbuf_str(inout a, inout db, callee_name)
+  let detail = Str(ptr: db.ptr, len: db.len)
+  opt_note_record(inout a, inout notes, "inline", caller_name, "declined", reason, detail)
+}
+
+pub fn opt_note_regalloc(
+  inout a: Arena,
+  inout notes: OptNotes,
+  fn_name: Str,
+  ref plan: RegAllocPlan,
+  ref vd: RaVerifyData,
+  opt_enabled: Bool
+) unsafe -> Unit {
+  if !notes.enabled {
+    return
+  }
+  if !opt_enabled {
+    opt_note_record(inout a, inout notes, "regalloc", fn_name, "declined", str_lit("no_opt"), str_empty())
+    return
+  }
+  if !vd.valid {
+    opt_note_record(inout a, inout notes, "regalloc", fn_name, "declined", str_lit("attr"), str_lit("effectful/naked"))
+    return
+  }
+  var reg_cnt: USize = 0usize
+  var sroa_field_cnt: USize = 0usize
+  var spilled_cnt: USize = 0usize
+  var i: USize = 0usize
+  while i < vd.iv_len {
+    let ioff = i * RA_IV_STRIDE
+    let sroa_idx = load_u32(vd.ivs, ioff + 4usize)
+    let st = load_u32(vd.ivs, ioff + 16usize)
+    let fl = load_u32(vd.ivs, ioff + 28usize)
+    let rsl = load_u32(vd.ivs, ioff + 32usize)
+    if (fl & RA_IVF_BAN) == 0u32 && st != 0xffffffffu32 {
+      if rsl != 0u32 {
+        reg_cnt += 1usize
+        if sroa_idx != 0xffffffffu32 {
+          sroa_field_cnt += 1usize
+        }
+      } else {
+        spilled_cnt += 1usize
+      }
+    }
+    i += 1usize
+  }
+  let _ = plan.promoted_cnt
+  var db = bbuf_new(inout a, 96usize)
+  bbuf_u64_dec(inout a, inout db, to_u64(reg_cnt))
+  bbuf_lit(inout a, inout db, " regs, ")
+  bbuf_u64_dec(inout a, inout db, to_u64(sroa_field_cnt))
+  bbuf_lit(inout a, inout db, " SROA fields")
+  if spilled_cnt > 0usize {
+    if vd.asm_clob_mask != 0u32 {
+      bbuf_lit(inout a, inout db, ", asm_clobber")
+    } else {
+      bbuf_lit(inout a, inout db, ", pool_full")
+    }
+    var rb = bbuf_new(inout a, 32usize)
+    bbuf_lit(inout a, inout rb, "spilled_")
+    bbuf_u64_dec(inout a, inout rb, to_u64(spilled_cnt))
+    bbuf_lit(inout a, inout rb, "_vars")
+    let reason = Str(ptr: rb.ptr, len: rb.len)
+    let detail = Str(ptr: db.ptr, len: db.len)
+    if reg_cnt == 0usize {
+      opt_note_record(inout a, inout notes, "regalloc", fn_name, "declined", reason, detail)
+    } else {
+      opt_note_record(inout a, inout notes, "regalloc", fn_name, "applied", reason, detail)
+    }
+    return
+  }
+  if reg_cnt == 0usize && vd.asm_clob_mask != 0u32 {
+    opt_note_record(inout a, inout notes, "regalloc", fn_name, "declined", str_lit("asm_clobber"), Str(ptr: db.ptr, len: db.len))
+    return
+  }
+  opt_note_record(inout a, inout notes, "regalloc", fn_name, "applied", str_lit("allocated"), Str(ptr: db.ptr, len: db.len))
+}
+
+pub fn opt_note_simd(
+  inout a: Arena,
+  inout notes: OptNotes,
+  fn_name: Str,
+  applied: Bool,
+  reason: Str,
+  detail: Str
+) unsafe -> Unit {
+  if !notes.enabled {
+    return
+  }
+  if applied {
+    opt_note_record(inout a, inout notes, "simd", fn_name, "applied", reason, detail)
+  } else {
+    opt_note_record(inout a, inout notes, "simd", fn_name, "declined", reason, detail)
+  }
+}
+
+pub fn opt_note_simd_steps(
+  inout a: Arena,
+  inout notes: OptNotes,
+  fn_name: Str,
+  applied: Bool,
+  reason: Str,
+  steps: U32
+) unsafe -> Unit {
+  if !notes.enabled {
+    return
+  }
+  var db = bbuf_new(inout a, 64usize)
+  bbuf_lit(inout a, inout db, "classifier loop")
+  if applied && steps > 0u32 {
+    bbuf_lit(inout a, inout db, " (steps=")
+    bbuf_u64_dec(inout a, inout db, to_u64(steps))
+    bbuf_lit(inout a, inout db, ")")
+  }
+  opt_note_simd(inout a, inout notes, fn_name, applied, reason, Str(ptr: db.ptr, len: db.len))
+}
+
+/* =========================================================================
+   C. `columns` Constant-Match Lookup Table Analysis (Target-Independent)
+      Detects dense integer / unit-enum `match` expressions whose arm bodies
+      are pure compile-time integer/bool constants and packs a `.rodata`
+      lookup table of width 1, 2, 4, or 8 bytes per entry.
+   ========================================================================= */
+
+pub struct MatchColumnsPlan {
+  pub valid: Bool
+  pub is_enum_tag: Bool
+  pub is_scrut_unsigned: Bool
+  pub scrut_ty: U32
+  pub res_ty: U32
+  pub elem_width: U32
+  pub is_res_signed: Bool
+  pub min_key_u64: U64
+  pub min_key_i64: Int
+  pub max_key_i64: Int
+  pub max_key_u64: U64
+  pub span: USize
+  pub case_cnt: USize
+  pub has_default: Bool
+  pub default_val: U64
+  pub table_bytes: RawPtr
+  pub table_len: USize
+}
+
+fn columns_plan_invalid() unsafe -> MatchColumnsPlan {
+  MatchColumnsPlan(
+    valid: false,
+    is_enum_tag: false,
+    is_scrut_unsigned: false,
+    scrut_ty: 0u32,
+    res_ty: 0u32,
+    elem_width: 0u32,
+    is_res_signed: false,
+    min_key_u64: 0u64,
+    min_key_i64: 0,
+    max_key_i64: 0,
+    max_key_u64: 0u64,
+    span: 0usize,
+    case_cnt: 0usize,
+    has_default: false,
+    default_val: 0u64,
+    table_bytes: ptr_from_int(0usize),
+    table_len: 0usize
+  )
+}
+
+pub fn columns_norm_val(val: U64, elem_width: U32, is_signed: Bool) -> U64 {
+  if elem_width == 1u32 {
+    let low = val & 0xffu64
+    if is_signed && (low & 0x80u64) != 0u64 {
+      return low | 0xffffffffffffff00u64
+    }
+    return low
+  }
+  if elem_width == 2u32 {
+    let low = val & 0xffffu64
+    if is_signed && (low & 0x8000u64) != 0u64 {
+      return low | 0xffffffffffff0000u64
+    }
+    return low
+  }
+  if elem_width == 4u32 {
+    let low = val & 0xffffffffu64
+    if is_signed && (low & 0x80000000u64) != 0u64 {
+      return low | 0xffffffff00000000u64
+    }
+    return low
+  }
+  val
+}
+
+fn columns_extract_pat_key(
+  ref ast: Ast,
+  ref p: Program,
+  pid: U32,
+  is_enum_tag: Bool,
+  is_unsigned: Bool,
+  inout ok: Bool,
+  inout out_u64: U64,
+  inout out_i64: Int
+) unsafe -> Unit {
+  if pid == 0u32 {
+    ok = false
+    return
+  }
+  let pn = ast_get(ast, pid)
+  let pm = meta_get(p, pid)
+  if is_enum_tag {
+    if pn.kind == NK_PAT_VAR && ast_list_len(ast, pn.a) == 0usize {
+      out_u64 = to_u64(pm.aux1)
+      out_i64 = to_int(pm.aux1)
+      return
+    }
+    ok = false
+    return
+  }
+  if pn.kind == NK_PAT_INT {
+    if (pn.flags & 1u32) != 0u32 {
+      if is_unsigned || pn.val > 0x8000000000000000u64 {
+        ok = false
+        return
+      }
+      let bits = wrapping_sub(0u64, pn.val)
+      out_u64 = bits
+      out_i64 = to_int(bits)
+      return
+    }
+    if is_unsigned {
+      out_u64 = pn.val
+      out_i64 = to_int(pn.val)
+      return
+    }
+    if pn.val > 0x7fffffffffffffffu64 {
+      ok = false
+      return
+    }
+    out_u64 = pn.val
+    out_i64 = to_int(pn.val)
+    return
+  }
+  ok = false
+}
+
+fn columns_extract_const_body(
+  ref ast: Ast,
+  ref p: Program,
+  body_nid: U32,
+  elem_width: U32,
+  is_res_signed: Bool,
+  inout ok: Bool
+) unsafe -> U64 {
+  if body_nid == 0u32 {
+    ok = false
+    return 0u64
+  }
+  var eid = body_nid
+  let bn = ast_get(ast, body_nid)
+  if bn.kind == NK_EX_BLOCK {
+    if ast_list_len(ast, bn.a) != 1usize {
+      ok = false
+      return 0u64
+    }
+    let st = ast_get(ast, ast_list_item(ast, bn.a, 0usize))
+    if st.kind != NK_ST_EXPR {
+      ok = false
+      return 0u64
+    }
+    eid = st.a
+  }
+  if eid == 0u32 {
+    ok = false
+    return 0u64
+  }
+  let en = ast_get(ast, eid)
+  let em = meta_get(p, eid)
+  if (em.flags & MF_OP_OVERLOAD) != 0u32 {
+    ok = false
+    return 0u64
+  }
+  if en.kind == NK_EX_INT {
+    return columns_norm_val(en.val, elem_width, is_res_signed)
+  }
+  if en.kind == NK_EX_BOOL {
+    let bv = if en.flags != 0u32 { 1u64 } else { 0u64 }
+    return columns_norm_val(bv, elem_width, is_res_signed)
+  }
+  if en.kind == NK_EX_UNARY && em.sym_id == 0u32 {
+    if en.flags == UN_NEG && ast_get(ast, en.a).kind == NK_EX_INT {
+      let neg_v = wrapping_sub(0u64, ast_get(ast, en.a).val)
+      return columns_norm_val(neg_v, elem_width, is_res_signed)
+    }
+    if en.flags == UN_NOT && ast_get(ast, en.a).kind == NK_EX_BOOL {
+      let bv = if ast_get(ast, en.a).flags != 0u32 { 0u64 } else { 1u64 }
+      return columns_norm_val(bv, elem_width, is_res_signed)
+    }
+  }
+  if en.kind == NK_EX_IDENT && em.sym_id != 0u32 {
+    let s = sym_get(p, em.sym_id)
+    if s.kind == SK_CONST && (ty_is_int(p, s.ty_id) || s.ty_id == TY_BOOL) {
+      return columns_norm_val(s.val, elem_width, is_res_signed)
+    }
+  }
+  ok = false
+  0u64
+}
+
+pub fn analyze_match_columns(
+  inout a: Arena,
+  ref ast: Ast,
+  ref p: Program,
+  nid: U32
+) unsafe -> MatchColumnsPlan {
+  let n = ast_get(ast, nid)
+  if n.kind != NK_EX_MATCH {
+    return columns_plan_invalid()
+  }
+  let m = meta_get(p, nid)
+  let raw_sty = meta_get(p, n.a).ty_id
+  let raw_sti = ty_get(p, raw_sty)
+  let is_ref_match = (m.flags & MF_INOUT_RECV) != 0u32 && (raw_sti.kind == TK_TY_REF || raw_sti.kind == TK_TY_INOUT)
+  let is_box_match = (m.flags & MF_BOX_DEREF) != 0u32 && raw_sti.kind == TK_TY_BOX
+  if is_ref_match || is_box_match {
+    return columns_plan_invalid()
+  }
+
+  let sty = raw_sty
+  let sti = raw_sti
+  var is_enum_tag = false
+  if sti.kind == TK_TY_ENUM && !ty_needs_drop(p, sty) && sti.size == 4u32 && sti.b > 0u32 {
+    is_enum_tag = true
+    var vi: U32 = 0u32
+    while vi < sti.b {
+      if var_get(p, sti.a + vi).field_count != 0u32 {
+        is_enum_tag = false
+        break
+      }
+      vi += 1u32
+    }
+  }
+  let is_int_scrut = ty_is_int(p, sty)
+  if !is_enum_tag && !is_int_scrut {
+    return columns_plan_invalid()
+  }
+  let is_unsigned = is_enum_tag || ty_is_unsigned_int(p, sty)
+
+  let rty = m.ty_id
+  if !ty_is_int(p, rty) && rty != TY_BOOL {
+    return columns_plan_invalid()
+  }
+  let rti = ty_get(p, rty)
+  let elem_w = rti.size
+  if elem_w != 1u32 && elem_w != 2u32 && elem_w != 4u32 && elem_w != 8u32 {
+    return columns_plan_invalid()
+  }
+  let is_res_signed = ty_is_signed_int(p, rty)
+
+  let ac = ast_list_len(ast, n.b)
+  if ac < 4usize || ac > 512usize {
+    return columns_plan_invalid()
+  }
+
+  /* Pass 1: validate every arm, extract bounds and optional default value */
+  var has_any = false
+  var min_u64: U64 = 0u64
+  var max_u64: U64 = 0u64
+  var min_i64: Int = 0
+  var max_i64: Int = 0
+  var has_default = false
+  var default_val: U64 = 0u64
+  var emit_arms: USize = ac
+  var i: USize = 0usize
+  while i < ac {
+    let arm = ast_get(ast, ast_list_item(ast, n.b, i))
+    if arm.b != 0u32 {
+      return columns_plan_invalid()
+    }
+    var bok = true
+    let bval = columns_extract_const_body(ast, p, arm.c, elem_w, is_res_signed, inout bok)
+    if !bok {
+      return columns_plan_invalid()
+    }
+    let pn = ast_get(ast, arm.a)
+    if pn.kind == NK_PAT_WILD {
+      has_default = true
+      default_val = bval
+      emit_arms = i
+      break
+    }
+    if pn.kind == NK_PAT_OR {
+      let sc = ast_list_len(ast, pn.a)
+      if sc == 0usize {
+        return columns_plan_invalid()
+      }
+      var j: USize = 0usize
+      while j < sc {
+        var pok = true
+        var ku: U64 = 0u64
+        var ki: Int = 0
+        columns_extract_pat_key(ast, p, ast_list_item(ast, pn.a, j), is_enum_tag, is_unsigned, inout pok, inout ku, inout ki)
+        if !pok {
+          return columns_plan_invalid()
+        }
+        if !has_any {
+          min_u64 = ku
+          max_u64 = ku
+          min_i64 = ki
+          max_i64 = ki
+          has_any = true
+        } else if is_unsigned {
+          if ku < min_u64 { min_u64 = ku; min_i64 = ki }
+          if ku > max_u64 { max_u64 = ku; max_i64 = ki }
+        } else {
+          if ki < min_i64 { min_i64 = ki; min_u64 = ku }
+          if ki > max_i64 { max_i64 = ki; max_u64 = ku }
+        }
+        j += 1usize
+      }
+    } else {
+      var pok = true
+      var ku: U64 = 0u64
+      var ki: Int = 0
+      columns_extract_pat_key(ast, p, arm.a, is_enum_tag, is_unsigned, inout pok, inout ku, inout ki)
+      if !pok {
+        return columns_plan_invalid()
+      }
+      if !has_any {
+        min_u64 = ku
+        max_u64 = ku
+        min_i64 = ki
+        max_i64 = ki
+        has_any = true
+      } else if is_unsigned {
+        if ku < min_u64 { min_u64 = ku; min_i64 = ki }
+        if ku > max_u64 { max_u64 = ku; max_i64 = ki }
+      } else {
+        if ki < min_i64 { min_i64 = ki; min_u64 = ku }
+        if ki > max_i64 { max_i64 = ki; max_u64 = ku }
+      }
+    }
+    i += 1usize
+  }
+  if !has_any {
+    return columns_plan_invalid()
+  }
+
+  let diff_u64 = if is_unsigned {
+    max_u64 - min_u64
+  } else {
+    wrapping_sub(to_u64(max_i64), to_u64(min_i64))
+  }
+  if diff_u64 > 255u64 {
+    return columns_plan_invalid()
+  }
+  let span = to_usize(diff_u64) + 1usize
+
+  /* Pass 2: populate table preserving first-arm-wins semantics and count distinct keys */
+  let vals = arena_alloc(inout a, span * 8usize)
+  let seen = arena_calloc(inout a, span)
+  var si: USize = 0usize
+  while si < span {
+    store_u64(vals, si * 8usize, default_val)
+    si += 1usize
+  }
+
+  var distinct_cnt: USize = 0usize
+  i = 0usize
+  while i < emit_arms {
+    let arm = ast_get(ast, ast_list_item(ast, n.b, i))
+    var bok = true
+    let bval = columns_extract_const_body(ast, p, arm.c, elem_w, is_res_signed, inout bok)
+    let pn = ast_get(ast, arm.a)
+    if pn.kind == NK_PAT_OR {
+      let sc = ast_list_len(ast, pn.a)
+      var j: USize = 0usize
+      while j < sc {
+        var pok = true
+        var ku: U64 = 0u64
+        var ki: Int = 0
+        columns_extract_pat_key(ast, p, ast_list_item(ast, pn.a, j), is_enum_tag, is_unsigned, inout pok, inout ku, inout ki)
+        let sl = if is_unsigned {
+          to_usize(ku - min_u64)
+        } else {
+          to_usize(wrapping_sub(to_u64(ki), to_u64(min_i64)))
+        }
+        if load_u8(seen, sl) == 0u8 {
+          store_u8(seen, sl, 1u8)
+          store_u64(vals, sl * 8usize, bval)
+          distinct_cnt += 1usize
+        }
+        j += 1usize
+      }
+    } else {
+      var pok = true
+      var ku: U64 = 0u64
+      var ki: Int = 0
+      columns_extract_pat_key(ast, p, arm.a, is_enum_tag, is_unsigned, inout pok, inout ku, inout ki)
+      let sl = if is_unsigned {
+        to_usize(ku - min_u64)
+      } else {
+        to_usize(wrapping_sub(to_u64(ki), to_u64(min_i64)))
+      }
+      if load_u8(seen, sl) == 0u8 {
+        store_u8(seen, sl, 1u8)
+        store_u64(vals, sl * 8usize, bval)
+        distinct_cnt += 1usize
+      }
+    }
+    i += 1usize
+  }
+
+  if distinct_cnt < 4usize {
+    return columns_plan_invalid()
+  }
+  if distinct_cnt * 2usize < span && span > 32usize {
+    return columns_plan_invalid()
+  }
+  let exhaustive_enum = is_enum_tag && min_u64 == 0u64 && span == to_usize(sti.b) && distinct_cnt == span
+  if !has_default && !exhaustive_enum {
+    return columns_plan_invalid()
+  }
+
+  /* Pack compact little-endian .rodata table */
+  let tlen = span * to_usize(elem_w)
+  let tbuf = arena_alloc(inout a, tlen)
+  si = 0usize
+  while si < span {
+    let v = load_u64(vals, si * 8usize)
+    if elem_w == 1u32 {
+      store_u8(tbuf, si, to_u8(v & 0xffu64))
+    } else if elem_w == 2u32 {
+      store_u8(tbuf, si * 2usize, to_u8(v & 0xffu64))
+      store_u8(tbuf, si * 2usize + 1usize, to_u8((v >> 8u64) & 0xffu64))
+    } else if elem_w == 4u32 {
+      store_u32(tbuf, si * 4usize, to_u32(v & 0xffffffffu64))
+    } else {
+      store_u64(tbuf, si * 8usize, v)
+    }
+    si += 1usize
+  }
+
+  MatchColumnsPlan(
+    valid: true,
+    is_enum_tag: is_enum_tag,
+    is_scrut_unsigned: is_unsigned,
+    scrut_ty: sty,
+    res_ty: rty,
+    elem_width: elem_w,
+    is_res_signed: is_res_signed,
+    min_key_u64: min_u64,
+    min_key_i64: min_i64,
+    max_key_i64: max_i64,
+    max_key_u64: max_u64,
+    span: span,
+    case_cnt: distinct_cnt,
+    has_default: has_default,
+    default_val: default_val,
+    table_bytes: tbuf,
+    table_len: tlen
+  )
+}
+
+pub fn opt_note_columns(
+  inout a: Arena,
+  inout notes: OptNotes,
+  fn_name: Str,
+  ref col: MatchColumnsPlan
+) unsafe -> Unit {
+  if !notes.enabled || !col.valid {
+    return
+  }
+  var db = bbuf_new(inout a, 96usize)
+  bbuf_u64_dec(inout a, inout db, to_u64(col.case_cnt))
+  bbuf_lit(inout a, inout db, " arms, range=")
+  if col.is_scrut_unsigned {
+    bbuf_u64_dec(inout a, inout db, col.min_key_u64)
+    bbuf_lit(inout a, inout db, "..")
+    bbuf_u64_dec(inout a, inout db, col.max_key_u64)
+  } else {
+    bbuf_i64_dec(inout a, inout db, col.min_key_i64)
+    bbuf_lit(inout a, inout db, "..")
+    bbuf_i64_dec(inout a, inout db, col.max_key_i64)
+  }
+  bbuf_lit(inout a, inout db, ", width=")
+  bbuf_u64_dec(inout a, inout db, to_u64(col.elem_width))
+  bbuf_lit(inout a, inout db, "B")
+  opt_note_record(inout a, inout notes, "columns", fn_name, "applied", str_lit("lookup_table"), Str(ptr: db.ptr, len: db.len))
+}
+
+/* =========================================================================
+   D. Validator Self-Test (verifies all 6 checks catch injected conflicts)
+   ========================================================================= */
+
+fn st_set_iv(
+  ivs: RawPtr,
+  idx: USize,
+  sid: U32,
+  sroa_idx: U32,
+  field_idx: U32,
+  ty_id: U32,
+  st: U32,
+  en: U32,
+  fl: U32,
+  rsl: U32
+) unsafe -> Unit {
+  let off = idx * RA_IV_STRIDE
+  store_u32(ivs, off + 0usize, sid)
+  store_u32(ivs, off + 4usize, sroa_idx)
+  store_u32(ivs, off + 8usize, field_idx)
+  store_u32(ivs, off + 12usize, ty_id)
+  store_u32(ivs, off + 16usize, st)
+  store_u32(ivs, off + 20usize, en)
+  store_u32(ivs, off + 24usize, 10u32)
+  store_u32(ivs, off + 28usize, fl)
+  store_u32(ivs, off + 32usize, rsl)
+  store_u32(ivs, off + 36usize, to_u32(idx))
+}
+
+pub fn opt_verify_self_test(inout a: Arena) unsafe -> (Bool, Str) {
+  var it = interner_new(inout a)
+  var p = program_new(inout a, inout it, str_lit("selftest"))
+
+  /* Create scalar locals s1, s2, s3 (Int) and f1 (F64) */
+  let s1 = sym_add(inout a, inout p, SymInfo(kind: SK_LOCAL, name_sym: 0u32, vis: 0u32, owner_mod: 0u32, ty_id: TY_I64, node_id: 0u32, flags: 0u32, a: 0u32, b: 0u32, c: 0u32, d: 0u32, method_vis_mod: 0u32, val: 0u64, extra: 0u64))
+  let s2 = sym_add(inout a, inout p, SymInfo(kind: SK_LOCAL, name_sym: 0u32, vis: 0u32, owner_mod: 0u32, ty_id: TY_I64, node_id: 0u32, flags: 0u32, a: 0u32, b: 0u32, c: 0u32, d: 0u32, method_vis_mod: 0u32, val: 0u64, extra: 0u64))
+  let f1 = sym_add(inout a, inout p, SymInfo(kind: SK_LOCAL, name_sym: 0u32, vis: 0u32, owner_mod: 0u32, ty_id: TY_F64, node_id: 0u32, flags: 0u32, a: 0u32, b: 0u32, c: 0u32, d: 0u32, method_vis_mod: 0u32, val: 0u64, extra: 0u64))
+
+  /* Create valid 2-field struct type for SROA */
+  let fstart = field_reserve(inout a, inout p, 2u32)
+  field_set(p, fstart + 0u32, FieldInfo(name_sym: 0u32, vis: 0u32, ty_id: TY_I64, offset: 0u32))
+  field_set(p, fstart + 1u32, FieldInfo(name_sym: 0u32, vis: 0u32, ty_id: TY_I64, offset: 8u32))
+  let pair_ty = ty_add(inout a, inout p, TypeInfo(kind: TK_TY_STRUCT, tclass: 0u32, size: 16u32, align: 8u32, name_sym: 0u32, owner_mod: 0u32, flags: 0u32, a: fstart, b: 2u32, c: 0u32, val: 0u64))
+  let s_pair = sym_add(inout a, inout p, SymInfo(kind: SK_LOCAL, name_sym: 0u32, vis: 0u32, owner_mod: 0u32, ty_id: pair_ty, node_id: 0u32, flags: 0u32, a: 0u32, b: 0u32, c: 0u32, d: 0u32, method_vis_mod: 0u32, val: 0u64, extra: 0u64))
+
+  /* 0. Baseline valid x86-64 plan (non-overlapping reuse of slot 1 + valid SROA on slots 2, 3) */
+  let sregs = arena_calloc(inout a, to_usize(p.sym_count) + 16usize)
+  let ivs = arena_calloc(inout a, 8usize * RA_IV_STRIDE)
+  let sroa = arena_calloc(inout a, 2usize * SROA_STRIDE)
+  let sban = arena_calloc(inout a, 2usize)
+  let calls = arena_calloc(inout a, 8usize * 4usize)
+  let clobs = arena_calloc(inout a, 8usize * 4usize)
+  store_u32(calls, 0usize, 15u32)
+  store_u32(clobs, 0usize, 15u32)
+
+  st_set_iv(ivs, 0usize, s1, 0xffffffffu32, 0u32, TY_I64, 2u32, 10u32, 0u32, 1u32)
+  st_set_iv(ivs, 1usize, s2, 0xffffffffu32, 0u32, TY_I64, 11u32, 20u32, 0u32, 1u32)
+  st_set_iv(ivs, 2usize, s_pair, 0u32, 0u32, TY_I64, 2u32, 20u32, 0u32, 2u32)
+  st_set_iv(ivs, 3usize, s_pair, 0u32, 1u32, TY_I64, 2u32, 20u32, 0u32, 3u32)
+  store_u8(sregs, to_usize(s1), 1u8)
+  store_u8(sregs, to_usize(s2), 1u8)
+  store_u32(sroa, 0usize, s_pair)
+  store_u32(sroa, 4usize, pair_ty)
+  store_u32(sroa, 8usize, 2u32)
+  store_u32(sroa, 12usize, 1u32)
+  store_u8(sroa, 16usize, 2u8)
+  store_u8(sroa, 17usize, 3u8)
+
+  let psyms = arena_calloc(inout a, 8usize * 4usize)
+  store_u32(psyms, 0usize, s1)
+  store_u32(psyms, 4usize, s2)
+  var plan = RegAllocPlan(
+    used_gpr_mask: 7u32,
+    used_fpr_mask: 0u32,
+    used_xmm_mask: 0u32,
+    call_save_xmm_mask: 0u32,
+    promoted_syms: psyms,
+    promoted_cnt: 2usize,
+    sroa_ptr: sroa,
+    sroa_cnt: 1usize
+  )
+  var vd = RaVerifyData(
+    valid: true,
+    is_a64: false,
+    no_simd: false,
+    ivs: ivs,
+    iv_len: 4usize,
+    sroa: sroa,
+    sroa_ban: sban,
+    sroa_len: 1usize,
+    call_pts: calls,
+    call_len: 1usize,
+    call_ovf: false,
+    gpr_clob_pts: clobs,
+    gpr_clob_len: 1usize,
+    gpr_clob_ovf: false,
+    uxmm_pts: ptr_from_int(0usize),
+    uxmm_len: 0usize,
+    uxmm_ovf: false,
+    asm_clob_mask: 0u32,
+    fn_has_drop_or_async: false,
+    param_drops: false
+  )
+  let (ok0, e0) = verify_regalloc_plan(inout a, p, plan, vd, sregs)
+  if !ok0 { return (false, e0) }
+
+  /* 1. Inject overlapping interval conflict on slot 1 */
+  store_u32(ivs, 1usize * RA_IV_STRIDE + 16usize, 10u32)
+  let (ok1, _) = verify_regalloc_plan(inout a, p, plan, vd, sregs)
+  store_u32(ivs, 1usize * RA_IV_STRIDE + 16usize, 11u32)
+  if ok1 { return (false, str_lit("missed overlapping interval conflict")) }
+
+  /* 2. Inject caller-saved GPR (slot 6 = R8) spanning call_pt=15 */
+  store_u32(ivs, 1usize * RA_IV_STRIDE + 32usize, 6u32)
+  store_u8(sregs, to_usize(s2), 6u8)
+  let (ok2, _) = verify_regalloc_plan(inout a, p, plan, vd, sregs)
+  store_u32(ivs, 1usize * RA_IV_STRIDE + 32usize, 1u32)
+  store_u8(sregs, to_usize(s2), 1u8)
+  if ok2 { return (false, str_lit("missed caller-saved GPR across call_pt")) }
+
+  /* 2b. Inject caller-saved AArch64 FPR (slot 24 = D16) spanning call_pt=15 */
+  var vd_a64 = vd
+  vd_a64.is_a64 = true
+  let ivs_a64 = arena_calloc(inout a, 2usize * RA_IV_STRIDE)
+  let sregs_a64 = arena_calloc(inout a, to_usize(p.sym_count) + 16usize)
+  st_set_iv(ivs_a64, 0usize, f1, 0xffffffffu32, 0u32, TY_F64, 5u32, 20u32, RA_IVF_FLOAT, 24u32)
+  store_u8(sregs_a64, to_usize(f1), 24u8)
+  vd_a64.ivs = ivs_a64
+  vd_a64.iv_len = 1usize
+  vd_a64.sroa_len = 0usize
+  let plan_a64 = ra_plan_empty(inout a)
+  let (ok2b, _) = verify_regalloc_plan(inout a, p, plan_a64, vd_a64, sregs_a64)
+  if ok2b { return (false, str_lit("missed AArch64 caller-saved FPR across call_pt")) }
+
+  /* 3. Inject scratch GPR (slot 6) spanning gpr_clob_pt=5 (with NO call_pt!) */
+  vd.call_len = 0usize
+  store_u32(clobs, 0usize, 5u32)
+  store_u32(ivs, 0usize * RA_IV_STRIDE + 32usize, 6u32)
+  store_u8(sregs, to_usize(s1), 6u8)
+  let (ok3, _) = verify_regalloc_plan(inout a, p, plan, vd, sregs)
+  store_u32(ivs, 0usize * RA_IV_STRIDE + 32usize, 1u32)
+  store_u8(sregs, to_usize(s1), 1u8)
+  store_u32(clobs, 0usize, 15u32)
+  vd.call_len = 1usize
+  if ok3 { return (false, str_lit("missed scratch GPR across gpr_clob_pt")) }
+
+  /* 4. Inject banned symbol with non-zero register slot */
+  store_u32(ivs, 0usize * RA_IV_STRIDE + 28usize, RA_IVF_BAN)
+  let (ok4, _) = verify_regalloc_plan(inout a, p, plan, vd, sregs)
+  store_u32(ivs, 0usize * RA_IV_STRIDE + 28usize, 0u32)
+  if ok4 { return (false, str_lit("missed banned symbol assigned register")) }
+
+  /* 5. Inject missing callee-saved bit in used_gpr_mask */
+  plan.used_gpr_mask = 3u32
+  let (ok5, _) = verify_regalloc_plan(inout a, p, plan, vd, sregs)
+  plan.used_gpr_mask = 7u32
+  if ok5 { return (false, str_lit("missed missing callee-saved bit in used_gpr_mask")) }
+
+  /* 6. Inject SROA duplicate field register slot */
+  store_u8(sroa, 17usize, 2u8)
+  let (ok6, _) = verify_regalloc_plan(inout a, p, plan, vd, sregs)
+  store_u8(sroa, 17usize, 3u8)
+  if ok6 { return (false, str_lit("missed SROA duplicate field register slot")) }
+
+  /* 6b. Inject SROA overlapping field memory offset */
+  field_set(p, fstart + 1u32, FieldInfo(name_sym: 0u32, vis: 0u32, ty_id: TY_I64, offset: 4u32))
+  let (ok6b, _) = verify_regalloc_plan(inout a, p, plan, vd, sregs)
+  field_set(p, fstart + 1u32, FieldInfo(name_sym: 0u32, vis: 0u32, ty_id: TY_I64, offset: 8u32))
+  if ok6b { return (false, str_lit("missed SROA overlapping field offsets")) }
+
+  (true, str_empty())
+}
+
+test "opt_verify validator catches injected regalloc and sroa conflicts" {
+  unsafe {
+    let buf: Buf = buf_alloc(4194304usize)
+    var a = Arena(base: buf.ptr, pos: 0usize, cap: buf.cap, committed: buf.cap)
+    let (ok, err) = opt_verify_self_test(inout a)
+    if !ok {
+      let _ = write_all(2, err.ptr, err.len)
+    }
+    buf_free(buf)
+    assert(ok)
+  }
+}

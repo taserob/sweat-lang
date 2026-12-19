@@ -1,0 +1,323 @@
+module sim_quic_conn.main
+
+use simulation (StateModel)
+use simulation.bfs (run_state)
+use simulation.trace (StateObj, TraceRecorder)
+use std.env (args)
+use std.io (eprintln, println)
+use std.pqc (secure_zero)
+use std.proc (exit)
+use std.quic (QuicFrame, QuicKeys, QUIC_FRAME_PING, derive_initial_secrets, hkdf_expand_label, derive_packet_keys, protect_short_packet, unprotect_short_packet, encode_frame, decode_frames)
+use std.rt (to_i32)
+
+// Pure value-state specification for `std.quic` connection lifecycle and RFC 9001 §6
+// 1-RTT key updates (mirroring `QuicStreamConnection.can_update` & `advance_write`).
+struct QuicState {
+  phase: String
+  confirmed: Bool
+  tx_gen: Int
+  rx_gen: Int
+  key_phase: Bool
+  tx_acked: Bool
+  open_streams: Int
+  packets_sent: Int
+  planted: Bool
+}
+
+struct QuicConnModel {}
+
+fn encode_quic_fields(phase: String, confirmed: Bool, tx_gen: Int, rx_gen: Int, key_phase: Bool, tx_acked: Bool, open_streams: Int, packets_sent: Int) -> String {
+  var obj = StateObj.new()
+  (inout obj).str("phase", phase)
+  (inout obj).bool("confirmed", confirmed)
+  (inout obj).int("tx_gen", tx_gen)
+  (inout obj).int("rx_gen", rx_gen)
+  (inout obj).bool("key_phase", key_phase)
+  (inout obj).bool("tx_acked", tx_acked)
+  (inout obj).int("open_streams", open_streams)
+  (inout obj).int("packets_sent", packets_sent)
+  obj.to_json()
+}
+
+impl StateModel[QuicState] for QuicConnModel {
+  fn init(ref self, planted: Bool) -> QuicState {
+    QuicState(
+      phase: "initial",
+      confirmed: false,
+      tx_gen: 0,
+      rx_gen: 0,
+      key_phase: false,
+      tx_acked: false,
+      open_streams: 0,
+      packets_sent: 0,
+      planted: planted
+    )
+  }
+
+  fn actions(ref self, ref state: QuicState) -> List[String] {
+    var ops: List[String] = List.empty()
+    if state.phase == "closed" { return ops }
+    if state.phase == "initial" {
+      (inout ops).push("complete_handshake")
+      return ops
+    }
+    if state.phase == "handshake" {
+      (inout ops).push("confirm_handshake")
+      (inout ops).push("close")
+      return ops
+    }
+    if state.phase == "draining" {
+      (inout ops).push("drain_complete")
+      return ops
+    }
+    // 1-RTT open phase
+    if state.open_streams < 2 { (inout ops).push("open_stream") }
+    if state.open_streams > 0 && state.packets_sent < 5 { (inout ops).push("send_stream") }
+    if !state.tx_acked && state.packets_sent > 0 && state.tx_gen == state.rx_gen {
+      (inout ops).push("ack_tx")
+    }
+    // RFC 9001 §6.1 / std.quic `can_update`: must be confirmed, symmetric gen, and prior gen acked.
+    let can_update = state.confirmed && state.tx_gen == state.rx_gen && state.tx_gen < 3 && (state.tx_gen == 0 || state.tx_acked)
+    if can_update { (inout ops).push("initiate_key_update") }
+    if state.rx_gen < state.tx_gen { (inout ops).push("peer_ack_key_update") }
+    (inout ops).push("close")
+    ops
+  }
+
+  fn step(ref self, ref state: QuicState, action: String) -> QuicState {
+    var s = state
+    if action == "complete_handshake" {
+      s.phase = "handshake"
+    } else if action == "confirm_handshake" {
+      s.phase = "open"
+      s.confirmed = true
+    } else if action == "open_stream" {
+      s.open_streams += 1
+    } else if action == "send_stream" {
+      s.packets_sent += 1
+    } else if action == "ack_tx" {
+      s.tx_acked = true
+    } else if action == "initiate_key_update" {
+      s.tx_gen += 1
+      s.tx_acked = false
+      // Planted fault: rotate the 1-RTT secret without toggling the header key_phase bit.
+      if !s.planted {
+        s.key_phase = !s.key_phase
+      }
+      if s.packets_sent < 5 { s.packets_sent += 1 }
+    } else if action == "peer_ack_key_update" {
+      s.rx_gen = s.tx_gen
+      s.tx_acked = true
+    } else if action == "close" {
+      s.phase = "draining"
+      s.open_streams = 0
+    } else if action == "drain_complete" {
+      s.phase = "closed"
+    }
+    s
+  }
+
+  fn check(ref self, ref state: QuicState) -> String {
+    if state.tx_gen < 0 || state.rx_gen < 0 || state.rx_gen > state.tx_gen || (state.tx_gen - state.rx_gen) > 1 {
+      return "1-RTT key generation skew exceeded 1"
+    }
+    let expected_phase = (state.tx_gen % 2) == 1
+    if state.key_phase != expected_phase {
+      return "1-RTT key phase bit desynchronized from key generation"
+    }
+    if state.tx_gen > 0 && !state.confirmed {
+      return "1-RTT key update initiated before handshake confirmation"
+    }
+    if state.phase != "open" && state.open_streams > 0 {
+      return "application stream remained open outside 1-RTT open phase"
+    }
+    ""
+  }
+
+  fn encode(ref self, ref state: QuicState) -> String {
+    encode_quic_fields(state.phase, state.confirmed, state.tx_gen, state.rx_gen,
+      state.key_phase, state.tx_acked, state.open_streams, state.packets_sent)
+  }
+
+  fn is_terminal(ref self, ref state: QuicState) -> Bool {
+    state.phase == "closed"
+  }
+}
+
+// Execute a live `std.quic` 1-RTT packet-protection & HKDF `"quic ku"` key-update
+// session and emit a JSONL trace that `--trace` validates against `QuicConnModel`.
+fn emit_live_trace(out_path: String) io fails String {
+  var rec = TraceRecorder.new()
+  let dcid = b"sweat-quic-cid01"
+
+  var phase = "initial"
+  var confirmed = false
+  var tx_gen = 0
+  var rx_gen = 0
+  var key_phase = false
+  var tx_acked = false
+  var open_streams = 0
+  var packets_sent = 0
+  var pn = 0u64
+
+  (inout rec).record_init(encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  // 1. Initial -> Handshake: derive real RFC 9001 initial secrets
+  var init_sec = derive_initial_secrets(dcid)
+  var tx_secret = hkdf_expand_label(init_sec.client_secret, "c ap traffic", 32usize)
+  var rx_secret = hkdf_expand_label(init_sec.client_secret, "c ap traffic", 32usize)
+  (inout init_sec).zeroize_all()
+  var tx_keys = derive_packet_keys(tx_secret, true)
+  var rx_keys = derive_packet_keys(rx_secret, true)
+  phase = "handshake"
+  (inout rec).record_step("complete_handshake", encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  // 2. Handshake -> Open (HANDSHAKE_DONE frame round-trip)
+  var hs_payload = Bytes.empty()
+  match encode_frame(inout hs_payload, QuicFrame.handshake_done()) { .ok(_) {} .err(e) { fail e.message } }
+  let hs_frames = match decode_frames(hs_payload) { .ok(fs) { fs } .err(e) { fail e.message } }
+  if hs_frames.len() != 1usize { fail "failed to decode HANDSHAKE_DONE frame" }
+  phase = "open"
+  confirmed = true
+  (inout rec).record_step("confirm_handshake", encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  // 3. Open a bidirectional stream and send/receive a protected 1-RTT STREAM packet
+  open_streams += 1
+  (inout rec).record_step("open_stream", encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  var stream_payload = Bytes.empty()
+  match encode_frame(inout stream_payload, QuicFrame.stream(0u64, 0u64, false, b"hello-gen0")) {
+    .ok(_) {}
+    .err(e) { fail e.message }
+  }
+  let pkt0 = match protect_short_packet(dcid, pn, stream_payload, tx_keys) {
+    .ok(p) { p }
+    .err(e) { fail e.message }
+  }
+  let dec0 = match unprotect_short_packet(pkt0, dcid.len(), rx_keys) {
+    .ok(p) { p }
+    .err(e) { fail e.message }
+  }
+  let frames0 = match decode_frames(dec0.payload) { .ok(fs) { fs } .err(e) { fail e.message } }
+  if frames0.len() != 1usize || String.from_bytes(frames0[0usize].data) != "hello-gen0" {
+    fail "1-RTT gen0 stream payload mismatch"
+  }
+  pn += 1u64
+  packets_sent += 1
+  (inout rec).record_step("send_stream", encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  // 4. Peer ACK packet 0
+  var ack_payload = Bytes.empty()
+  match encode_frame(inout ack_payload, QuicFrame.ack(0u64, 0u64)) { .ok(_) {} .err(e) { fail e.message } }
+  tx_acked = true
+  (inout rec).record_step("ack_tx", encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  // 5. Initiate 1-RTT key update (RFC 9001 §6 `"quic ku"` HKDF step, preserving hp) & send gen-1 packet
+  let next_tx_secret = hkdf_expand_label(tx_secret, "quic ku", 32usize)
+  secure_zero(inout tx_secret)
+  tx_secret = next_tx_secret
+  let tx_hp = tx_keys.hp
+  var old_tx_key = tx_keys.key
+  var old_tx_iv = tx_keys.iv
+  secure_zero(inout old_tx_key)
+  secure_zero(inout old_tx_iv)
+  var fresh_tx = derive_packet_keys(tx_secret, true)
+  secure_zero(inout fresh_tx.hp)
+  tx_keys = QuicKeys(key: fresh_tx.key, iv: fresh_tx.iv, hp: tx_hp, is_chacha: true)
+  tx_gen += 1
+  key_phase = !key_phase
+  tx_acked = false
+  var ping_payload = Bytes.empty()
+  match encode_frame(inout ping_payload, QuicFrame.ping()) { .ok(_) {} .err(e) { fail e.message } }
+  let pkt1 = match protect_short_packet(dcid, pn, ping_payload, tx_keys) {
+    .ok(p) { p }
+    .err(e) { fail e.message }
+  }
+  pn += 1u64
+  packets_sent += 1
+  (inout rec).record_step("initiate_key_update", encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  // 6. Peer advances receive keys to gen-1, verifies pkt1, and acknowledges key update
+  let next_rx_secret = hkdf_expand_label(rx_secret, "quic ku", 32usize)
+  secure_zero(inout rx_secret)
+  rx_secret = next_rx_secret
+  let rx_hp = rx_keys.hp
+  var old_rx_key = rx_keys.key
+  var old_rx_iv = rx_keys.iv
+  secure_zero(inout old_rx_key)
+  secure_zero(inout old_rx_iv)
+  var fresh_rx = derive_packet_keys(rx_secret, true)
+  secure_zero(inout fresh_rx.hp)
+  rx_keys = QuicKeys(key: fresh_rx.key, iv: fresh_rx.iv, hp: rx_hp, is_chacha: true)
+  let dec1 = match unprotect_short_packet(pkt1, dcid.len(), rx_keys) {
+    .ok(p) { p }
+    .err(e) { fail e.message }
+  }
+  let frames1 = match decode_frames(dec1.payload) { .ok(fs) { fs } .err(e) { fail e.message } }
+  if frames1.is_empty() || frames1[0usize].frame_type != QUIC_FRAME_PING {
+    fail "1-RTT gen1 key-update packet decode failed"
+  }
+  rx_gen = tx_gen
+  tx_acked = true
+  (inout rec).record_step("peer_ack_key_update", encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  // 7. Send encrypted stream data under rotated gen-1 keys
+  var stream1 = Bytes.empty()
+  match encode_frame(inout stream1, QuicFrame.stream(0u64, 10u64, true, b"after-ku")) {
+    .ok(_) {}
+    .err(e) { fail e.message }
+  }
+  let pkt2 = match protect_short_packet(dcid, pn, stream1, tx_keys) {
+    .ok(p) { p }
+    .err(e) { fail e.message }
+  }
+  let dec2 = match unprotect_short_packet(pkt2, dcid.len(), rx_keys) {
+    .ok(p) { p }
+    .err(e) { fail e.message }
+  }
+  let frames2 = match decode_frames(dec2.payload) { .ok(fs) { fs } .err(e) { fail e.message } }
+  if frames2.len() != 1usize || !frames2[0usize].fin || String.from_bytes(frames2[0usize].data) != "after-ku" {
+    fail "1-RTT gen1 stream payload mismatch"
+  }
+  packets_sent += 1
+  (inout rec).record_step("send_stream", encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  // 8. Close (CONNECTION_CLOSE frame) and drain to terminal closed state
+  var close_payload = Bytes.empty()
+  match encode_frame(inout close_payload, QuicFrame.connection_close(0u64, "done")) {
+    .ok(_) {}
+    .err(e) { fail e.message }
+  }
+  phase = "draining"
+  open_streams = 0
+  (inout rec).record_step("close", encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  secure_zero(inout tx_secret)
+  secure_zero(inout rx_secret)
+  (inout tx_keys).zeroize_keys()
+  (inout rx_keys).zeroize_keys()
+  phase = "closed"
+  (inout rec).record_step("drain_complete", encode_quic_fields(phase, confirmed, tx_gen, rx_gen, key_phase, tx_acked, open_streams, packets_sent))
+
+  rec.write_file(out_path)?
+  println("wrote " + "{rec.len()}" + " trace records to " + out_path)
+}
+
+fn drive() io -> Int {
+  let av = args()
+  if av.len() == 3usize && av[1] == "--emit-trace" {
+    match emit_live_trace(av[2]) {
+      .ok(_) { return 0 }
+      .err(e) { eprintln(e); return 3 }
+    }
+  }
+  let model = QuicConnModel()
+  match run_state.[QuicState, QuicConnModel](model, "quic-conn") {
+    .ok(code) { code }
+    .err(e) { eprintln(e); 3 }
+  }
+}
+
+fn main() io {
+  exit(to_i32(drive()))
+}

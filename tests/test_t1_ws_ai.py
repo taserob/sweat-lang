@@ -722,36 +722,66 @@ fn main() io -> Unit {
     typo_d = next((d for d in ds if d["code"] == "E0401"), None)
     check(
         typo_d is not None
+        and typo_d.get("confidence") == "high"
+        and typo_d.get("retry") is True
         and "did you mean `count`" in typo_d["message"]
         and len(typo_d["fixes"]) == 1
+        and typo_d["fixes"][0].get("confidence") == "medium"
         and typo_d["fixes"][0]["edits"][0]["new_text"] == "count",
-        "E0401 Levenshtein typo diagnostic suggests `count` with exact replacement fix-it",
+        "E0401 Levenshtein typo diagnostic suggests `count` at medium confidence with retry=true",
         repr(typo_d),
     )
 
-    # 4b. `sweat fix --dry-run` does NOT modify the file
+    # 4b. `sweat fix --dry-run` and `--plan` do NOT modify the file
     rdry = run_cmd([SWEAT, "fix", broken, "--dry-run", "--json"])
     dry_j = json.loads(rdry.stdout)
     check(
         rdry.returncode == 0
         and dry_j["dry_run"] is True
         and dry_j["fixes_applied"] >= 4
+        and dry_j.get("fixes_skipped", 0) >= 1
         and open(broken, encoding="utf-8").read() == orig_broken,
-        "sweat fix --dry-run reports fixes in JSON without modifying file",
+        "sweat fix --dry-run reports high fixes and skips medium typo without modifying file",
         rdry.stdout + rdry.stderr,
     )
+    rplan = run_cmd([SWEAT, "fix", broken, "--plan", "--json"])
+    plan_j = json.loads(rplan.stdout)
+    check(
+        rplan.returncode == 0
+        and plan_j["dry_run"] is True
+        and any(p["code"] == "E0401" and p["confidence"] == "medium" and p["auto_apply"] is False and "skipped_reason" in p for p in plan_j.get("plan", []))
+        and any(p["auto_apply"] is True and p["confidence"] == "high" for p in plan_j.get("plan", []))
+        and open(broken, encoding="utf-8").read() == orig_broken,
+        "sweat fix --plan emits graded repair plan with confidence, auto_apply, retry, and skipped_reason",
+        rplan.stdout + rplan.stderr,
+    )
 
-    # 4c. Live `sweat fix` repairs ALL bugs in one invocation!
-    rfix = run_cmd([SWEAT, "fix", broken, "--json"])
+    # 4c. Default `sweat fix` enforces the safety axiom (auto-applies high only, skips medium E0401 typo)
+    rfix_safe = run_cmd([SWEAT, "fix", broken, "--json"])
+    fix_safe_j = json.loads(rfix_safe.stdout)
+    safe_src = open(broken, encoding="utf-8").read()
+    check(
+        rfix_safe.returncode == 1
+        and fix_safe_j["fixes_applied"] >= 4
+        and fix_safe_j.get("fixes_skipped", 0) >= 1
+        and fix_safe_j["remaining_errors"] >= 1
+        and "var count = 5" in safe_src
+        and "cont" in safe_src,
+        "default sweat fix auto-applies deterministic high fixes and skips medium E0401 typo",
+        rfix_safe.stdout + rfix_safe.stderr + "\n--- AFTER SAFE FIX ---\n" + safe_src,
+    )
+
+    # 4d. `sweat fix --include-medium` repairs the remaining medium typo too!
+    rfix = run_cmd([SWEAT, "fix", broken, "--include-medium", "--json"])
     fix_j = json.loads(rfix.stdout)
     fixed_src = open(broken, encoding="utf-8").read()
     check(
         rfix.returncode == 0
         and fix_j["dry_run"] is False
         and fix_j["files_modified"] == 1
-        and fix_j["fixes_applied"] >= 6
+        and fix_j["fixes_applied"] >= 1
         and fix_j["remaining_errors"] == 0,
-        f"sweat fix repairs all 6 issues across multi-pass convergence (applied={fix_j.get('fixes_applied')}, rem={fix_j.get('remaining_errors')})",
+        f"sweat fix --include-medium finishes repairing medium E0401 typo (applied={fix_j.get('fixes_applied')}, rem={fix_j.get('remaining_errors')})",
         rfix.stdout + rfix.stderr + "\n--- FIXED ---\n" + fixed_src,
     )
     check(
@@ -848,7 +878,7 @@ fn main() -> Unit {
 }
 """,
     )
-    rfuns = run_cmd([SWEAT, "fix", funs_f, "--json"])
+    rfuns = run_cmd([SWEAT, "fix", funs_f, "--include-medium", "--json"])
     rfuns_j = json.loads(rfuns.stdout)
     funs_src = open(funs_f, encoding="utf-8").read()
     check(
@@ -866,7 +896,7 @@ fn main() -> Unit {
     write_text(os.path.join(fix_ws, "crates", "m1", "sweat.json"), json.dumps({"name": "m1", "src": "src"}))
     m1_f = os.path.join(fix_ws, "crates", "m1", "src", "lib.swt")
     write_text(m1_f, "module m1\n\npub fn bump() -> Int {\n  let total = 1\n  total += 2\n  totl\n}\n")
-    rfws = run_cmd([SWEAT, "fix", fix_ws, "--workspace", "--json"])
+    rfws = run_cmd([SWEAT, "fix", fix_ws, "--workspace", "--include-medium", "--json"])
     rfws_j = json.loads(rfws.stdout)
     check(
         rfws.returncode == 0

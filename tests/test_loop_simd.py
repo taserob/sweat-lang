@@ -169,7 +169,7 @@ def main():
         run(args.compiler, root, SOURCE, ["--no-simd"], 0, lines)
         run(args.compiler, root, TRAP, [], 1, [], "overflow")
         contract = TRAP.replace("  var t", "  requires x < 4.0\n  var t")
-        run(args.compiler, root, contract, [], 0, [], "assertion failed")
+        run(args.compiler, root, contract, [], 0, [], "precondition violated [E2008] blame=caller")
     print("SIMD classifier loops passed ordered comparisons, tails, bit packing, overflow and contracts")
 
 

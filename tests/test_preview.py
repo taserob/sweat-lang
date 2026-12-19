@@ -59,7 +59,7 @@ def verify(archive, temp):
             assert source.is_file() and not source.is_symlink()
             rel = str(source.relative_to(ROOT))
             files[rel] = rel
-    for model in ("pool", "counter"):
+    for model in ("pool", "counter", "sqlite-tx", "quic-conn"):
         for source in ("sweat.json", "src/main.swt"):
             path = f"examples/sim-{model}/{source}"
             files[path] = path

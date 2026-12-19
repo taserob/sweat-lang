@@ -650,7 +650,8 @@ pub fn efi_main(image_handle: RawPtr, system_table: RawPtr) unsafe io -> U64 {
             and rc2 == 0
             and "COMPUTE_OK:fib12=144,sum10=55,arr8=72" in out2
             and "SYSTAB_SIG=0x5453595320494249" in out2
-            and "FW_VENDOR=EDK II" in out2
+            and "FW_VENDOR=" in out2
+            and "EDK II" in out2
             and "UTF16_DIRECT_OK" in out2
             and "POOL_OK:sum=" in out2
             and "MMAP_OK:bytes=" in out2

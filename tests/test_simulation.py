@@ -93,6 +93,146 @@ def offline(pool, counter, tmp):
     print("Native model, CLI, bounded exploration, host protocol, reports and replay checks passed")
 
 
+def offline_state_models(sqlite_tx, quic_conn, tmp):
+    # 1. SQLite transaction & rollback-journal StateModel
+    sql1 = report(sqlite_tx, "--bfs", "--check-deadlock", "--jobs", "1")
+    sql4 = report(sqlite_tx, "--bfs", "--check-deadlock", "--jobs", "4")
+    assert sql1["operation"] == "bfs" and sql1["status"] == "pass"
+    assert sql1["statesVisited"] == 45 and sql1["transitionsExplored"] == 169
+    assert sql1["terminalStates"] == 6 and sql1["maxDepthReached"] == 7
+    assert sql4["statesVisited"] == sql1["statesVisited"]
+    assert sql4["transitionsExplored"] == sql1["transitionsExplored"]
+    assert sql4["terminalStates"] == sql1["terminalStates"]
+    via_cli = report(SWEAT, "test", "--simulate", "examples/sim-sqlite-tx", "--bfs", "--check-deadlock")
+    assert via_cli == sql1
+
+    sql_rec, sql_html, sql_saved = tmp / "sqlite-bug.json", tmp / "sqlite-bug.html", tmp / "sqlite-bug.jsonl"
+    sql_bug = report(sqlite_tx, "--bfs", "--plant-bug", "--jobs", "4",
+                     "--record", sql_rec, "--html", sql_html, "--save-trace", sql_saved, code=1)
+    assert json.loads(sql_rec.read_text()) == sql_bug
+    assert sql_bug["status"] == "fail" and sql_bug["failure"]["kind"] == "invariant"
+    assert sql_bug["failure"]["shortestSteps"] == 3
+    assert [s["step"]["op"] for s in sql_bug["steps"]] == ["begin", "put_a_10", "rollback"]
+    page = sql_html.read_text()
+    assert page.count("<details") == 3 and "<script" not in page and "uncommitted write" in page
+    # Replaying the saved BFS counterexample against --fixed catches the exact faulty field,
+    # while replaying against --plant-bug reproduces the invariant violation.
+    replay_fixed = report(sqlite_tx, "--fixed", "--trace", sql_saved, "--strict-state", code=1)
+    assert replay_fixed["failure"]["kind"] == "state_mismatch" and replay_fixed["failure"]["line"] == 4
+    assert (replay_fixed["failure"]["field"], replay_fixed["failure"]["expected"],
+            replay_fixed["failure"]["actual"]) == ("visible_a", "0", "10")
+    replay_bug = report(sqlite_tx, "--plant-bug", "--trace", sql_saved, "--strict-state", code=1)
+    assert replay_bug["failure"]["kind"] == "invariant_violation" and replay_bug["failure"]["line"] == 4
+
+    lim_s = report(sqlite_tx, "--bfs", "--max-states", "10", code=2)
+    assert lim_s["status"] == "incomplete" and lim_s["truncatedBy"] == "max_states" and lim_s["statesVisited"] == 10
+    lim_d = report(sqlite_tx, "--bfs", "--max-depth", "2", code=2)
+    assert lim_d["status"] == "incomplete" and lim_d["truncatedBy"] == "max_depth"
+
+    # Live std.sqlite trace emission + strict validation
+    sql_trace = tmp / "sqlite-live.jsonl"
+    invoke(sqlite_tx, "--emit-trace", sql_trace)
+    tr_html = tmp / "sqlite-trace.html"
+    tr_ok = report(SWEAT, "test", "--simulate", "examples/sim-sqlite-tx",
+                   "--trace", sql_trace, "--strict-state", "--html", tr_html)
+    assert tr_ok["operation"] == "trace" and tr_ok["status"] == "pass"
+    assert tr_ok["stepsValidated"] == 17 and tr_ok["initChecked"] is True
+    assert "<script" not in tr_html.read_text() and "Trace Validation" in tr_html.read_text()
+
+    # Trace divergence: state field mismatch
+    lines = sql_trace.read_text().splitlines()
+    mutated = list(lines)
+    mutated[2] = mutated[2].replace('"visible_a":10', '"visible_a":999')
+    drift_path = tmp / "sqlite-drift.jsonl"
+    drift_path.write_text("\n".join(mutated) + "\n")
+    tr_drift = report(sqlite_tx, "--trace", drift_path, code=1)
+    assert tr_drift["status"] == "fail" and tr_drift["failure"]["kind"] == "state_mismatch"
+    assert (tr_drift["failure"]["line"], tr_drift["failure"]["field"],
+            tr_drift["failure"]["expected"], tr_drift["failure"]["actual"]) == (3, "visible_a", "10", "999")
+
+    # Trace divergence: disabled action
+    dis_path = tmp / "sqlite-disabled.jsonl"
+    dis_path.write_text('{"action":"commit"}\n')
+    tr_dis = report(sqlite_tx, "--trace", dis_path, code=1)
+    assert tr_dis["failure"]["kind"] == "disabled_action" and tr_dis["failure"]["line"] == 1
+    assert "begin" in tr_dis["failure"]["allowedActions"]
+
+    # Strict mode rejects subset state
+    sub_path = tmp / "sqlite-subset.jsonl"
+    sub_path.write_text('{"action":"begin","state":{"in_tx":true}}\n')
+    assert report(sqlite_tx, "--trace", sub_path)["status"] == "pass"
+    tr_strict = report(sqlite_tx, "--trace", sub_path, "--strict-state", code=1)
+    assert tr_strict["failure"]["kind"] == "state_mismatch" and tr_strict["failure"]["actual"] == "<missing>"
+
+    # Malformed / empty / duplicate-key JSONL and invalid CLI options exit 3
+    for idx, bad in enumerate(['{"action":"begin"\n', "   \n", '{"action":"begin","action":"close"}\n', '{"state":{}}\n']):
+        p = tmp / f"bad-{idx}.jsonl"
+        p.write_text(bad)
+        invoke(sqlite_tx, "--trace", p, codes=(3,))
+    for bad_args in (["--trace", sql_trace, "--bfs"], ["--strict-state"], ["--jobs", "0"], ["--jobs", "65"],
+                     ["--max-states", "0"], ["--plant-bug", "--fixed"], ["--record", sql_rec, "--html", sql_rec]):
+        invoke(sqlite_tx, *bad_args, codes=(3,))
+
+    # 2. QUIC connection & 1-RTT key-update StateModel
+    q1 = report(quic_conn, "--bfs", "--check-deadlock", "--jobs", "1")
+    q4 = report(quic_conn, "--bfs", "--check-deadlock", "--jobs", "4")
+    assert q1["status"] == "pass" and q1["statesVisited"] == 151 and q1["transitionsExplored"] == 292
+    assert q1["terminalStates"] == 36
+    assert q4["statesVisited"] == q1["statesVisited"] and q4["transitionsExplored"] == q1["transitionsExplored"]
+
+    q_bug = report(quic_conn, "--bfs", "--plant-bug", "--jobs", "4", code=1)
+    assert q_bug["failure"]["kind"] == "invariant" and q_bug["failure"]["shortestSteps"] == 3
+    assert [s["step"]["op"] for s in q_bug["steps"]] == ["complete_handshake", "confirm_handshake", "initiate_key_update"]
+
+    q_trace = tmp / "quic-live.jsonl"
+    invoke(quic_conn, "--emit-trace", q_trace)
+    q_ok = report(quic_conn, "--trace", q_trace, "--strict-state")
+    assert q_ok["status"] == "pass" and q_ok["stepsValidated"] == 10 and q_ok["initChecked"] is True
+
+    qlines = q_trace.read_text().splitlines()
+    qmut = list(qlines)
+    qmut[6] = qmut[6].replace('"key_phase":true', '"key_phase":false')
+    qdrift = tmp / "quic-drift.jsonl"
+    qdrift.write_text("\n".join(qmut) + "\n")
+    q_fail = report(quic_conn, "--trace", qdrift, code=1)
+    assert q_fail["failure"]["kind"] == "state_mismatch" and q_fail["failure"]["line"] == 7
+    assert (q_fail["failure"]["field"], q_fail["failure"]["expected"], q_fail["failure"]["actual"]) == ("key_phase", "true", "false")
+    print("StateModel BFS, parallel worker parity, deadlock detection, and live SQLite/QUIC trace validation passed")
+
+
+def external_tools_state_model(model, tmp):
+    import shutil
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    assert qemu and shutil.which("valgrind"), "need qemu-aarch64 and valgrind"
+    arm, instrumented = model.with_suffix(".arm"), model.with_suffix(".vg")
+    build = [SWEAT, "build", f"examples/sim-{model.name}", "--release", "--no-cache"]
+    invoke(*build, "--target", "aarch64", "-o", arm)
+    invoke(*build, "--valgrind", "--hardened", "-o", instrumented)
+
+    ref_pass = report(model, "--bfs", "--check-deadlock", "--jobs", "4")
+    assert report(qemu, arm, "--bfs", "--check-deadlock", "--jobs", "4") == ref_pass
+    ref_bug = report(model, "--bfs", "--plant-bug", code=1)
+    assert report(qemu, arm, "--bfs", "--plant-bug", code=1) == ref_bug
+
+    trace_path = tmp / f"{model.name}-native.jsonl"
+    invoke(model, "--emit-trace", trace_path)
+    ref_trace = report(model, "--trace", trace_path, "--strict-state")
+    assert report(qemu, arm, "--trace", trace_path, "--strict-state") == ref_trace
+
+    for suffix, args, code in (("bfs", ["--bfs", "--check-deadlock", "--jobs", "4"], 0),
+                               ("bug", ["--bfs", "--plant-bug", "--html", tmp / f"{model.name}-vg.html"], 1),
+                               ("trace", ["--trace", trace_path, "--strict-state"], 0)):
+        log = tmp / f"{model.name}-{suffix}.memcheck"
+        checked = report("valgrind", "--leak-check=full", "--error-exitcode=97", f"--log-file={log}",
+                         instrumented, *args, code=code)
+        assert checked["status"] in ("pass", "fail")
+        assert "in use at exit: 0 bytes in 0 blocks" in log.read_text(), log.read_text()
+        assert "ERROR SUMMARY: 0 errors" in log.read_text(), log.read_text()
+
+    invoke("valgrind", "--tool=helgrind", "--error-exitcode=97", instrumented, "--bfs", "--check-deadlock", "--jobs", "4")
+    print(f"{model.name} passed cross-architecture, Valgrind memcheck and Helgrind BFS checks")
+
+
 def external_tools(model):
     import shutil
     qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
@@ -165,7 +305,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="sweat-simulation-") as directory:
         tmp = Path(directory)
         models = [tmp / "pool", tmp / "counter"]
-        for model in models:
+        state_models = [tmp / "sqlite-tx", tmp / "quic-conn"]
+        for model in models + state_models:
             invoke(SWEAT, "build", f"examples/sim-{model.name}", "--no-cache", "--release", "-o", model)
         if args.tear:
             assert invoke(args.tear, "--version").strip() == "tear 0.3.1"
@@ -173,6 +314,9 @@ if __name__ == "__main__":
                 differential(args.tear, model)
         else:
             offline(*models, tmp)
+            offline_state_models(*state_models, tmp)
         if args.native_tools:
             for model in models:
                 external_tools(model)
+            for model in state_models:
+                external_tools_state_model(model, tmp)

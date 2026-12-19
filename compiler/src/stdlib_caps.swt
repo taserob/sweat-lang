@@ -1,0 +1,546 @@
+module sweatc.stdlib_caps
+
+use sweatc.mem (Str, Arena, ByteBuf, bbuf_new, bbuf_lit, bbuf_as_cstr)
+
+pub fn stdlib_caps_src(inout a: Arena) unsafe -> Str {
+  var b = bbuf_new(inout a, 16384usize)
+  bbuf_lit(inout a, inout b, r###"/// Fine-grained algebraic capability effects, production/mock handlers,
+/// and effect-aware monotonic clock and retry combinators.
+///
+/// Higher-level service resilience (`CircuitBreaker`, `Lifecycle`, `FaultPlan`,
+/// `RetryPolicy`, and OTel-style `telemetry`) lives in `packages/service`.
+@forbid(unsafe)
+@deny(unused_must_use)
+module std.caps
+
+use std.rt (wrapping_sub, wrapping_mul, to_u64, panic)
+use std.time (now_unix_ms, monotonic_ns, sleep_ns)
+use std.log (LOG_DEBUG, LOG_INFO, LOG_WARN, LOG_ERROR, format_record)
+use std.io (eprintln)
+use std.fs (read_bounded, atomic_write_bytes)
+use std.pqc (random_bytes)
+
+/// Default byte cap used by `with_real_fs` when delegating to `std.fs.read_bounded` (64 MiB).
+pub const DEFAULT_MAX_READ_BYTES: USize = 67108864usize
+
+/* ---- Capability Effects ---- */
+
+/// Wall-clock, monotonic clock, and sleep capability.
+///
+/// Under `with_system_clock`, `now_ns()` delegates to `std.time.now_unix_ms() * 1_000_000u64`
+/// (millisecond resolution), while `monotonic_ns()` and `sleep_ns()` delegate directly to `std.time`.
+pub effect Clock {
+  fn now_ns() -> U64
+  fn monotonic_ns() -> U64
+  fn sleep_ns(ns: U64) -> Unit
+}
+
+/// Randomness capability producing 64-bit unsigned values.
+pub effect Random {
+  fn next_u64() -> U64
+}
+
+/// Structured logging capability accepting a level name and message.
+pub effect Logger {
+  fn log(level: String, msg: String) -> Unit
+}
+
+/// Byte-oriented filesystem capability with explicit `Result` errors.
+pub effect FileSystem {
+  fn read_bytes(path: String) -> Result[Bytes, String]
+  fn write_bytes(path: String, data: Bytes) -> Result[Unit, String]
+}
+
+/* ---- Capability Convenience Helpers ---- */
+
+/// Draws an unbiased value in `[lo, hi)` using the `Random` effect.
+/// Returns `lo` when `hi <= lo`.
+pub fn next_range(lo: U64, hi: U64) Random -> U64 {
+  if hi <= lo {
+    return lo
+  }
+  let span = hi - lo
+  if span == 1u64 {
+    return lo
+  }
+  let threshold = wrapping_sub(0u64, span) % span
+  loop {
+    let r = perform Random.next_u64()
+    if r >= threshold {
+      return lo + (r % span)
+    }
+  }
+}
+
+/// Emits a `"DEBUG"` message through the `Logger` effect.
+pub fn log_debug(msg: String) Logger -> Unit {
+  perform Logger.log("DEBUG", msg)
+}
+
+/// Emits an `"INFO"` message through the `Logger` effect.
+pub fn log_info(msg: String) Logger -> Unit {
+  perform Logger.log("INFO", msg)
+}
+
+/// Emits a `"WARN"` message through the `Logger` effect.
+pub fn log_warn(msg: String) Logger -> Unit {
+  perform Logger.log("WARN", msg)
+}
+
+/// Emits an `"ERROR"` message through the `Logger` effect.
+pub fn log_error(msg: String) Logger -> Unit {
+  perform Logger.log("ERROR", msg)
+}
+
+/* ---- Mock State Types ---- */
+
+fn sat_add_u64(a: U64, b: U64) -> U64 {
+  if b > 0xffffffffffffffffu64 - a {
+    return 0xffffffffffffffffu64
+  }
+  a + b
+}
+
+struct FakeClockState {
+  wall_ns: U64
+  mono_ns: U64
+  slept_ns: U64
+  sleep_calls: USize
+}
+
+/// Deterministic clock state shared across `with_fixed_clock` and `with_mock_caps`.
+pub struct FakeClock {
+  state: Box[FakeClockState]
+}
+
+impl FakeClock {
+  /// Creates a fake clock starting at `start_wall_ns` and `start_mono_ns`.
+  pub fn new(start_wall_ns: U64, start_mono_ns: U64) -> FakeClock {
+    let st = FakeClockState(wall_ns: start_wall_ns, mono_ns: start_mono_ns, slept_ns: 0u64, sleep_calls: 0usize)
+    FakeClock(state: Box.new(st))
+  }
+  /// Current fake wall-clock timestamp in nanoseconds.
+  pub fn wall_ns(ref self) -> U64 { self.state.get().wall_ns }
+  /// Current fake monotonic timestamp in nanoseconds.
+  pub fn mono_ns(ref self) -> U64 { self.state.get().mono_ns }
+  /// Total nanoseconds accumulated from `Clock.sleep_ns` calls.
+  pub fn slept_ns(ref self) -> U64 { self.state.get().slept_ns }
+  /// Number of `Clock.sleep_ns` calls observed.
+  pub fn sleep_calls(ref self) -> USize { self.state.get().sleep_calls }
+  /// Advances wall and monotonic clocks without recording a `sleep_ns` call.
+  pub fn advance(ref self, ns: U64) -> Unit {
+    let s = self.state.get()
+    self.state.set(FakeClockState(
+      wall_ns: sat_add_u64(s.wall_ns, ns),
+      mono_ns: sat_add_u64(s.mono_ns, ns),
+      slept_ns: s.slept_ns,
+      sleep_calls: s.sleep_calls
+    ))
+  }
+  fn record_sleep(ref self, ns: U64) -> Unit {
+    let s = self.state.get()
+    self.state.set(FakeClockState(
+      wall_ns: sat_add_u64(s.wall_ns, ns),
+      mono_ns: sat_add_u64(s.mono_ns, ns),
+      slept_ns: sat_add_u64(s.slept_ns, ns),
+      sleep_calls: s.sleep_calls + 1usize
+    ))
+  }
+}
+
+/// Structured log entry recorded by `with_capture_logger`.
+@derive(Debug, Eq)
+pub struct LogEntry {
+  pub level: String
+  pub msg: String
+}
+
+/// Captured log buffer shared across `with_capture_logger` and `with_mock_caps`.
+pub struct LogCapture {
+  entries: Box[List[LogEntry]]
+}
+
+impl LogCapture {
+  /// Creates an empty log capture buffer.
+  pub fn new() -> LogCapture {
+    let xs: List[LogEntry] = List.empty()
+    LogCapture(entries: Box.new(xs))
+  }
+  /// Appends a structured log entry.
+  pub fn push(ref self, level: String, msg: String) -> Unit {
+    var xs = self.entries.get()
+    xs.push(LogEntry(level: level, msg: msg))
+    self.entries.set(xs)
+  }
+  /// Returns a copy-on-write snapshot of all recorded log entries.
+  pub fn entries(ref self) -> List[LogEntry] { self.entries.get() }
+  /// Number of recorded log entries.
+  pub fn len(ref self) -> USize { self.entries.get().len() }
+  /// Removes all recorded log entries.
+  pub fn clear(ref self) -> Unit {
+    let xs: List[LogEntry] = List.empty()
+    self.entries.set(xs)
+  }
+}
+
+/// In-memory byte filesystem backed by `Map[String, Bytes]`.
+pub struct MemoryFs {
+  files: Box[Map[String, Bytes]]
+}
+
+impl MemoryFs {
+  /// Creates an empty in-memory filesystem.
+  pub fn new() -> MemoryFs {
+    let m: Map[String, Bytes] = Map.empty()
+    MemoryFs(files: Box.new(m))
+  }
+  /// Reads bytes for `path`, or returns `Result.err("not found: " + path)`.
+  pub fn read(ref self, path: String) -> Result[Bytes, String] {
+    let m = self.files.get()
+    match m.get(path) {
+      .some(bs) { Result.ok(bs) }
+      .none { Result.err("not found: " + path) }
+    }
+  }
+  /// Stores `data` at `path`, replacing any previous content.
+  pub fn write(ref self, path: String, data: Bytes) -> Unit {
+    var m = self.files.get()
+    m.set(path, data)
+    self.files.set(m)
+  }
+  /// Returns `true` when `path` is present in memory.
+  pub fn contains(ref self, path: String) -> Bool {
+    self.files.get().get(path).is_some()
+  }
+  /// Removes and returns bytes stored at `path`, if present.
+  pub fn remove(ref self, path: String) -> Option[Bytes] {
+    var m = self.files.get()
+    let prev = m.remove(path)
+    self.files.set(m)
+    prev
+  }
+  /// Number of files currently stored in memory.
+  pub fn len(ref self) -> USize {
+    self.files.get().len()
+  }
+}
+
+/* ---- Internal Production & PRNG Helpers ---- */
+
+fn xorshift64_star(inout state: U64) -> U64 {
+  var x = state
+  x = x ^ (x >> 12u64)
+  x = x ^ (x << 25u64)
+  x = x ^ (x >> 27u64)
+  state = x
+  wrapping_mul(x, 0x2545f4914f6cdd1du64)
+}
+
+fn seed_init(seed: U64) -> U64 {
+  if seed == 0u64 {
+    return 0x9e3779b97f4a7c15u64
+  }
+  seed
+}
+
+fn parse_log_level(level: String) -> Int {
+  if level == "ERROR" || level == "error" { return LOG_ERROR }
+  if level == "WARN" || level == "warn" || level == "WARNING" || level == "warning" { return LOG_WARN }
+  if level == "DEBUG" || level == "debug" { return LOG_DEBUG }
+  LOG_INFO
+}
+
+fn emit_std_log(service: String, min_level: Int, ref fields: Map[String, String], level: String, msg: String) io -> Unit {
+  let lvl = parse_log_level(level)
+  if lvl >= min_level {
+    let ts = now_unix_ms()
+    let line = format_record(service, lvl, msg, fields, ts)
+    eprintln(line)
+  }
+}
+
+fn os_random_u64() io -> U64 {
+  match random_bytes(8usize) {
+    .ok(bs) {
+      var out = 0u64
+      var i: USize = 0usize
+      while i < 8usize {
+        out = out | (to_u64(bs[i]) << (to_u64(i) * 8u64))
+        i += 1usize
+      }
+      out
+    }
+    .err(e) {
+      panic("std.caps os random failed: " + e.message)
+    }
+  }
+}
+
+fn real_read_bytes(path: String, max_read_bytes: USize) io -> Result[Bytes, String] {
+  match read_bounded(path, max_read_bytes) {
+    .ok(s) { Result.ok(s.as_bytes()) }
+    .err(e) { Result.err(e.message) }
+  }
+}
+
+fn real_write_bytes(path: String, ref data: Bytes) io -> Result[Unit, String] {
+  match atomic_write_bytes(path, data) {
+    .ok(_) { Result.ok(()) }
+    .err(e) { Result.err(e.message) }
+  }
+}
+
+/* ---- Production Handlers ---- */
+
+/// Runs `body` with `Clock` delegated to `std.time`.
+/// `Clock.now_ns()` delegates to `std.time.now_unix_ms() * 1_000_000u64`.
+pub fn with_system_clock[T](body: fn() Clock -> T) io -> T {
+  handle {
+    body()
+  } with Clock {
+    fn now_ns(resume) { resume(now_unix_ms() * 1000000u64) }
+    fn monotonic_ns(resume) { resume(monotonic_ns()) }
+    fn sleep_ns(ns, resume) {
+      sleep_ns(ns)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Random` delegated to OS entropy via `std.pqc.random_bytes`.
+pub fn with_os_random[T](body: fn() Random -> T) io -> T {
+  handle {
+    body()
+  } with Random {
+    fn next_u64(resume) { resume(os_random_u64()) }
+  }
+}
+
+/// Runs `body` with `Logger` delegated to `std.log.format_record` and `std.io.eprintln`.
+pub fn with_std_logger[T](service: String, min_level: Int, body: fn() Logger -> T) io -> T {
+  let fields: Map[String, String] = Map.empty()
+  handle {
+    body()
+  } with Logger {
+    fn log(level, msg, resume) {
+      emit_std_log(service, min_level, fields, level, msg)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `FileSystem` delegated to `std.fs.read_bounded` (capped at
+/// `max_read_bytes`, `O_NOFOLLOW`) and crash-atomic `std.fs.atomic_write_bytes`.
+pub fn with_real_fs_bounded[T](max_read_bytes: USize, body: fn() FileSystem -> T) io -> T {
+  handle {
+    body()
+  } with FileSystem {
+    fn read_bytes(path, resume) { resume(real_read_bytes(path, max_read_bytes)) }
+    fn write_bytes(path, data, resume) { resume(real_write_bytes(path, data)) }
+  }
+}
+
+/// Runs `body` with `FileSystem` delegated to `std.fs` using `DEFAULT_MAX_READ_BYTES`.
+pub fn with_real_fs[T](body: fn() FileSystem -> T) io -> T {
+  with_real_fs_bounded(DEFAULT_MAX_READ_BYTES, body)
+}
+
+/// Runs `body` with all four production capability handlers installed.
+/// Any subset of `{io, Clock, Random, Logger, FileSystem}` is accepted.
+pub fn with_system_caps[T](service: String, min_level: Int, max_read_bytes: USize, body: fn() io Clock, Random, Logger, FileSystem -> T) io -> T {
+  let fields: Map[String, String] = Map.empty()
+  handle {
+    body()
+  } with Clock {
+    fn now_ns(resume) { resume(now_unix_ms() * 1000000u64) }
+    fn monotonic_ns(resume) { resume(monotonic_ns()) }
+    fn sleep_ns(ns, resume) {
+      sleep_ns(ns)
+      resume(())
+    }
+  } with Random {
+    fn next_u64(resume) { resume(os_random_u64()) }
+  } with Logger {
+    fn log(level, msg, resume) {
+      emit_std_log(service, min_level, fields, level, msg)
+      resume(())
+    }
+  } with FileSystem {
+    fn read_bytes(path, resume) { resume(real_read_bytes(path, max_read_bytes)) }
+    fn write_bytes(path, data, resume) { resume(real_write_bytes(path, data)) }
+  }
+}
+
+/* ---- Deterministic Mock Handlers ---- */
+
+/// Runs `body` against a deterministic `FakeClock`.
+/// `Clock.sleep_ns(ns)` advances the fake clock immediately without sleeping.
+pub fn with_fixed_clock[T](ref clock: FakeClock, body: fn() Clock -> T) -> T {
+  handle {
+    body()
+  } with Clock {
+    fn now_ns(resume) { resume(clock.wall_ns()) }
+    fn monotonic_ns(resume) { resume(clock.mono_ns()) }
+    fn sleep_ns(ns, resume) {
+      clock.record_sleep(ns)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with deterministic xorshift64* randomness seeded by `seed`.
+pub fn with_seeded_random[T](seed: U64, body: fn() Random -> T) -> T {
+  var state = seed_init(seed)
+  handle {
+    body()
+  } with Random {
+    fn next_u64(resume) { resume(xorshift64_star(inout state)) }
+  }
+}
+
+/// Runs `body` capturing every `Logger.log` call into `cap`.
+pub fn with_capture_logger[T](ref cap: LogCapture, body: fn() Logger -> T) -> T {
+  handle {
+    body()
+  } with Logger {
+    fn log(level, msg, resume) {
+      cap.push(level, msg)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` against an in-memory `MemoryFs`.
+pub fn with_memory_fs[T](ref fs: MemoryFs, body: fn() FileSystem -> T) -> T {
+  handle {
+    body()
+  } with FileSystem {
+    fn read_bytes(path, resume) { resume(fs.read(path)) }
+    fn write_bytes(path, data, resume) {
+      fs.write(path, data)
+      resume(Result.ok(()))
+    }
+  }
+}
+
+/// Runs `body` with all four deterministic mock capability handlers installed.
+/// Any subset of `{Clock, Random, Logger, FileSystem}` is accepted.
+pub fn with_mock_caps[T](
+  ref clock: FakeClock,
+  seed: U64,
+  ref cap: LogCapture,
+  ref fs: MemoryFs,
+  body: fn() Clock, Random, Logger, FileSystem -> T
+) -> T {
+  var state = seed_init(seed)
+  handle {
+    body()
+  } with Clock {
+    fn now_ns(resume) { resume(clock.wall_ns()) }
+    fn monotonic_ns(resume) { resume(clock.mono_ns()) }
+    fn sleep_ns(ns, resume) {
+      clock.record_sleep(ns)
+      resume(())
+    }
+  } with Random {
+    fn next_u64(resume) { resume(xorshift64_star(inout state)) }
+  } with Logger {
+    fn log(level, msg, resume) {
+      cap.push(level, msg)
+      resume(())
+    }
+  } with FileSystem {
+    fn read_bytes(path, resume) { resume(fs.read(path)) }
+    fn write_bytes(path, data, resume) {
+      fs.write(path, data)
+      resume(Result.ok(()))
+    }
+  }
+}
+
+/* ---- Effect-Aware Resilience Helpers ---- */
+
+/// Failure reason returned by `retry_with_clock`.
+/// Note: `CircuitBreaker`, `Lifecycle`, `FaultPlan`, `RetryPolicy`, and OTel
+/// `telemetry` live in `packages/service` and are intentionally not duplicated here.
+pub enum RetryError[E] {
+  failed(E)
+  deadline_exceeded
+  invalid_config
+}
+
+/// Returns `true` when `Clock.monotonic_ns() >= deadline_ns`.
+pub fn is_past_deadline(deadline_ns: U64) Clock -> Bool {
+  perform Clock.monotonic_ns() >= deadline_ns
+}
+
+/// Returns nanoseconds remaining until `deadline_ns` via `Clock.monotonic_ns()`,
+/// saturating at `0u64` once the deadline has passed.
+pub fn remaining_ns(deadline_ns: U64) Clock -> U64 {
+  let now = perform Clock.monotonic_ns()
+  if now >= deadline_ns {
+    return 0u64
+  }
+  deadline_ns - now
+}
+
+/// Runs `operation(attempt)` (1-based) with deterministic exponential backoff
+/// using only `Clock.monotonic_ns()` and `Clock.sleep_ns()`.
+///
+/// Delays double after each failed attempt up to `max_delay_ns`. When
+/// `deadline_ns` is `.some(dl)`, no attempt or sleep starts at or after `dl`,
+/// and no sleep extends to or past `dl`. Under `with_fixed_clock`, retries
+/// execute in 0 ms wall time.
+///
+/// Note: `packages/service` owns `CircuitBreaker`, `Lifecycle`, `FaultPlan`,
+/// `RetryPolicy`, and OTel-style `telemetry`.
+pub fn retry_with_clock[T, Err, effect E](
+  max_attempts: USize,
+  initial_delay_ns: U64,
+  max_delay_ns: U64,
+  deadline_ns: Option[U64],
+  operation: fn(USize) Clock, E -> Result[T, Err]
+) Clock, E -> Result[T, RetryError[Err]] {
+  if max_attempts == 0usize || initial_delay_ns > max_delay_ns {
+    return Result.err(RetryError.[Err].invalid_config)
+  }
+  var attempt: USize = 1usize
+  var delay: U64 = initial_delay_ns
+  loop {
+    match deadline_ns {
+      .some(dl) {
+        if perform Clock.monotonic_ns() >= dl {
+          return Result.err(RetryError.[Err].deadline_exceeded)
+        }
+      }
+      .none {}
+    }
+    match operation(attempt) {
+      .ok(v) { return Result.ok(v) }
+      .err(e) {
+        if attempt >= max_attempts {
+          return Result.err(RetryError.[Err].failed(e))
+        }
+      }
+    }
+    let now = perform Clock.monotonic_ns()
+    match deadline_ns {
+      .some(dl) {
+        if now >= dl || delay >= dl - now {
+          return Result.err(RetryError.[Err].deadline_exceeded)
+        }
+      }
+      .none {}
+    }
+    if delay > 0u64 {
+      perform Clock.sleep_ns(delay)
+    }
+    let half_cap = max_delay_ns / 2u64
+    let next_delay = if delay > half_cap { max_delay_ns } else { delay * 2u64 }
+    delay = next_delay
+    attempt += 1usize
+  }
+}
+"###)
+  bbuf_as_cstr(inout a, inout b)
+}

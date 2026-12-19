@@ -76,6 +76,17 @@ class DeveloperTools(unittest.TestCase):
                 # This is the millisecond data behind the published chart.
                 self.check_review_samples(ROOT / path)
                 continue
+            if path in {
+                Path("tools/playground/.gitignore"),
+                Path("tools/playground/build.py"),
+                Path("tools/playground/index.html"),
+            }:
+                text = (ROOT / path).read_text()
+                if path.name == "index.html":
+                    self.assertIn("<!doctype html>", text.lower())
+                    self.assertNotIn("<script src=", text.lower())
+                    self.assertNotIn("https://", text.lower())
+                continue
             unexpected.append(str(path))
         self.assertEqual(unexpected, [])
 

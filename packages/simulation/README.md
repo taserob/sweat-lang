@@ -84,6 +84,76 @@ control arbitrary kernel preemption, timers, network traffic or hidden
 randomness. Passing schedules cover only the modeled transitions and
 bounds. Continue running independent stress and memory checks.
 
+## Explicit-state BFS model checking (`StateModel[S]`)
+
+For finite protocol and storage state machines, implement the pure value-state
+[StateModel[S] trait](src/lib.swt) and drive it with
+`simulation.bfs.run_state.[S, M](model, "name")` (also available via
+`simulation.runner.run_state`).
+
+Unlike decision-tree replay, BFS deduplicates visited states using a 64-shard
+exact canonical key table (`encode(state)`), explores level-by-level across
+`--jobs N` worker threads with deterministic ordering, guarantees the shortest
+counterexample trace on invariant failure or deadlock, and supports
+real-execution trace validation.
+
+```sh
+# Exhaustive BFS with deadlock detection and 4 worker threads
+sweat test --simulate examples/sim-sqlite-tx --bfs --check-deadlock --jobs 4 --json
+sweat test --simulate examples/sim-sqlite-tx --bfs --plant-bug --html sqlite-bug.html
+
+sweat test --simulate examples/sim-quic-conn --bfs --check-deadlock --jobs 4 --json
+sweat test --simulate examples/sim-quic-conn --bfs --plant-bug --json
+```
+
+| Option | Behavior |
+|---|---|
+| `--bfs` | Run explicit-state breadth-first exploration (default when `--trace` is omitted). |
+| `--max-states N` | Visited-state budget, default 100,000, maximum 10,000,000. Exceeding it exits 2 (`incomplete`). |
+| `--max-depth N` | Maximum BFS depth, default 64, maximum 4,096. Unvisited successors past the bound exit 2 (`incomplete`). |
+| `--jobs N` | Worker threads for frontier expansion, default 1, maximum 64. Output and shortest traces are deterministic across worker counts. |
+| `--check-deadlock` | Fail with `kind: "deadlock"` when a state has empty `actions(state)` and `is_terminal(state)` is false. |
+| `--plant-bug` / `--fixed` | Select the fault-injected or fixed model variant. |
+| `--trace FILE` | Replay and validate a real-execution JSONL trace file against the model. |
+| `--strict-state` | With `--trace`, require logged `"state"` objects to contain the exact key set of `encode(state)` instead of subset matching. |
+| `--save-trace FILE` | In BFS mode, save the initial state and shortest counterexample trace as JSONL compatible with `--trace`. |
+| `--json`, `--record FILE`, `--html FILE` | Print JSON, save JSON or save an offline CSP-hardened HTML timeline. |
+
+## Real-execution trace validation (`--trace`)
+
+Real Sweat programs, integration tests and services can emit newline-delimited
+JSON execution traces using `StateObj` and `TraceRecorder` from
+`simulation.trace`:
+
+```json
+{"init":true,"state":{"in_tx":false,"journal_active":false,"committed_a":0,"committed_b":0,"visible_a":0,"visible_b":0,"closed":false}}
+{"action":"begin","state":{"in_tx":true,"journal_active":false}}
+{"action":"put_a_10","state":{"visible_a":10,"journal_active":true}}
+{"action":"rollback","state":{"in_tx":false,"visible_a":0}}
+```
+
+Validate a recorded log against the BFS-verified model:
+
+```sh
+sweat test --simulate examples/sim-sqlite-tx --emit-trace sqlite.jsonl
+sweat test --simulate examples/sim-sqlite-tx --trace sqlite.jsonl --strict-state --json
+
+sweat test --simulate examples/sim-quic-conn --emit-trace quic.jsonl
+sweat test --simulate examples/sim-quic-conn --trace quic.jsonl --strict-state --json
+```
+
+For each line, the validator verifies the initial state, checks that `action`
+is enabled in `model.actions(state)`, advances `model.step(state, action)`,
+checks `model.check(next)` and compares logged `"state"` fields against
+`model.encode(next)`. Any divergence exits with status 1 and reports the exact
+1-based line number, divergence kind (`init_mismatch`, `disabled_action`,
+`invariant_violation` or `state_mismatch`), action name, field name and
+expected vs. actual values. Malformed JSONL or I/O errors exit with status 3.
+
+AI agents connected to `sweat-mcp` (with `SWEAT_MCP_EXEC=1`) can run `Model`
+simulations, `StateModel` BFS checks and JSONL trace validations directly via
+the `sweat_simulate` tool.
+
 ## Optional Tear interoperability
 
 The same executable serves [Tear 0.3.1](https://github.com/anomalyco/tear/tree/v0.3.1)

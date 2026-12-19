@@ -1,0 +1,796 @@
+module simulation.bfs
+
+use simulation (StateModel)
+use simulation.trace (StateObj, TraceRecorder, validate_file, format_trace_json, format_trace_html)
+use simulation.view (row, state_page)
+use std.env (args)
+use std.fs (atomic_write)
+use std.io (println)
+use std.rt (to_u64, to_usize, wrapping_mul)
+use std.strings (Builder)
+use std.thread (Thread, SyncMutex)
+
+const SHARD_COUNT: USize = 64usize
+const SHARD_MASK: U64 = 63u64
+const PARALLEL_THRESHOLD: USize = 16usize
+const MAX_REPORT_BYTES: USize = 16777216usize
+
+/// Configuration bounds for explicit-state BFS exploration.
+pub struct BfsConfig {
+  pub planted: Bool
+  pub max_states: USize
+  pub max_depth: USize
+  pub jobs: USize
+  pub check_deadlock: Bool
+}
+
+impl BfsConfig {
+  /// Default BFS configuration: 100,000 states, depth 64, 1 worker, deadlock check off.
+  pub fn defaults() -> BfsConfig {
+    BfsConfig(planted: false, max_states: 100000usize, max_depth: 64usize, jobs: 1usize, check_deadlock: false)
+  }
+}
+
+/// A single transition along a reconstructed BFS shortest counterexample.
+pub struct BfsStep {
+  pub index: USize
+  pub action: String
+  pub state: String
+  pub failure: String
+}
+
+/// Details of an invariant failure or unexpected deadlock found by BFS.
+pub struct BfsFailure {
+  pub kind: String
+  pub name: String
+  pub depth: USize
+  pub state: String
+}
+
+/// Outcome of explicit-state BFS model checking.
+pub struct BfsResult {
+  pub status: String
+  pub planted: Bool
+  pub states_visited: USize
+  pub transitions_explored: USize
+  pub max_depth_reached: USize
+  pub max_states: USize
+  pub max_depth: USize
+  pub jobs: USize
+  pub check_deadlock: Bool
+  pub terminal_states: USize
+  pub truncated_by: String
+  pub init_state: String
+  pub failure: Option[BfsFailure]
+  pub steps: List[BfsStep]
+}
+
+struct BfsNode {
+  parent: USize
+  has_parent: Bool
+  action: String
+  encoded: String
+  depth: USize
+}
+
+struct FrontierEntry[S] {
+  node_id: USize
+  state: S
+}
+
+struct Candidate[S] {
+  parent_id: USize
+  action: String
+  state: S
+  key: String
+  hash: U64
+}
+
+struct WorkerViolation {
+  kind: String
+  parent_id: USize
+  action: String
+  key: String
+  message: String
+}
+
+struct WorkerOut[S] {
+  candidates: List[Candidate[S]]
+  transitions: USize
+  terminals: USize
+  deadlock: Option[WorkerViolation]
+  violation: Option[WorkerViolation]
+  error: String
+}
+
+fn empty_worker_out[S]() -> WorkerOut[S] {
+  let cands: List[Candidate[S]] = List.empty()
+  WorkerOut(candidates: cands, transitions: 0usize, terminals: 0usize,
+    deadlock: Option.none, violation: Option.none, error: "")
+}
+
+// Fast 64-bit FNV-1a + SplitMix64 finalizer for shard routing.
+// Shard lookup still performs exact canonical string equality inside Map[String, U8].
+fn hash_key(ref key: String) -> U64 {
+  var h = 14695981039346656037u64
+  let n = key.len()
+  var i = 0usize
+  while i < n {
+    h = wrapping_mul(h ^ to_u64(key.byte_at(i)), 1099511628211u64)
+    i += 1usize
+  }
+  h = wrapping_mul(h ^ (h >> 30u64), 0xbf58476d1ce4e5b9u64)
+  h = wrapping_mul(h ^ (h >> 27u64), 0x94d049bb133111ebu64)
+  h ^ (h >> 31u64)
+}
+
+fn new_shards() -> List[Map[String, U8]] {
+  var shards: List[Map[String, U8]] = List.empty()
+  for _ in 0usize..SHARD_COUNT {
+    let m: Map[String, U8] = Map.empty()
+    (inout shards).push(m)
+  }
+  shards
+}
+
+fn shards_contains(ref shards: List[Map[String, U8]], ref key: String, h: U64) -> Bool {
+  let idx = to_usize(h & SHARD_MASK)
+  shards[idx].contains(key)
+}
+
+fn shards_insert(inout shards: List[Map[String, U8]], ref key: String, h: U64) -> Bool {
+  let idx = to_usize(h & SHARD_MASK)
+  if shards[idx].contains(key) { return false }
+  (inout shards[idx]).set(key, 1u8)
+  true
+}
+
+fn expand_slice[S, M: StateModel[S]](ref model: M, ref chunk: List[FrontierEntry[S]], check_deadlock: Bool) -> WorkerOut[S] {
+  var cands: List[Candidate[S]] = List.empty()
+  var local_seen: Map[String, U8] = Map.empty()
+  var transitions = 0usize
+  var terminals = 0usize
+  var deadlock: Option[WorkerViolation] = Option.none
+  var violation: Option[WorkerViolation] = Option.none
+  var err_msg = ""
+
+  var i = 0usize
+  while i < chunk.len() {
+    let entry = chunk[i]
+    i += 1usize
+    let acts = model.actions(entry.state)
+    if acts.is_empty() {
+      if model.is_terminal(entry.state) {
+        terminals += 1usize
+      } else if check_deadlock && deadlock.is_none() {
+        let key = model.encode(entry.state)
+        deadlock = Option.some(WorkerViolation(
+          kind: "deadlock",
+          parent_id: entry.node_id,
+          action: "",
+          key: key,
+          message: "deadlock: no enabled actions in non-terminal state"
+        ))
+        // Deadlock at depth d is strictly shorter than any violation at depth d+1.
+        break
+      }
+      continue
+    }
+
+    // If we already recorded an invariant failure at depth d+1 in this slice,
+    // only continue scanning for a shorter depth-d deadlock when check_deadlock is enabled.
+    if violation.is_some() { continue }
+
+    var j = 0usize
+    while j < acts.len() {
+      let act = acts[j]
+      j += 1usize
+      if act == "" {
+        err_msg = "empty action name"
+        break
+      }
+      let nxt = model.step(entry.state, act)
+      let key = model.encode(nxt)
+      transitions += 1usize
+      let inv = model.check(nxt)
+      if inv != "" {
+        violation = Option.some(WorkerViolation(
+          kind: "invariant",
+          parent_id: entry.node_id,
+          action: act,
+          key: key,
+          message: inv
+        ))
+        break
+      }
+      if !local_seen.contains(key) {
+        (inout local_seen).set(key, 1u8)
+        let h = hash_key(key)
+        (inout cands).push(Candidate(parent_id: entry.node_id, action: act, state: nxt, key: key, hash: h))
+      }
+    }
+    if err_msg != "" { break }
+    if violation.is_some() && !check_deadlock { break }
+  }
+
+  WorkerOut(candidates: cands, transitions: transitions, terminals: terminals,
+    deadlock: deadlock, violation: violation, error: err_msg)
+}
+
+fn reconstruct_prefix(ref nodes: List[BfsNode], node_id: USize) -> List[BfsStep] {
+  var rev: List[BfsStep] = List.empty()
+  var cur = node_id
+  loop {
+    let nd = nodes[cur]
+    if !nd.has_parent { break }
+    (inout rev).push(BfsStep(index: 0usize, action: nd.action, state: nd.encoded, failure: ""))
+    cur = nd.parent
+  }
+  var ordered: List[BfsStep] = List.empty()
+  var k = rev.len()
+  var step_idx = 0usize
+  while k > 0usize {
+    k -= 1usize
+    let item = rev[k]
+    (inout ordered).push(BfsStep(index: step_idx, action: item.action, state: item.state, failure: ""))
+    step_idx += 1usize
+  }
+  ordered
+}
+
+/// Explore the reachable state space of `model` level-by-level via sharded BFS.
+pub fn explore[S, M: StateModel[S]](ref model: M, ref cfg: BfsConfig) fails String -> BfsResult {
+  if cfg.max_states == 0usize { fail "--max-states must be at least 1" }
+  if cfg.jobs == 0usize || cfg.jobs > 64usize { fail "--jobs must be between 1 and 64" }
+
+  var shards = new_shards()
+  var nodes: List[BfsNode] = List.empty()
+  let s0 = model.init(cfg.planted)
+  let k0 = model.encode(s0)
+  let h0 = hash_key(k0)
+  let _ = shards_insert(inout shards, k0, h0)
+  (inout nodes).push(BfsNode(parent: 0usize, has_parent: false, action: "", encoded: k0, depth: 0usize))
+
+  let init_err = model.check(s0)
+  if init_err != "" {
+    let empty_steps: List[BfsStep] = List.empty()
+    let f = BfsFailure(kind: "invariant", name: init_err, depth: 0usize, state: k0)
+    return BfsResult(status: "fail", planted: cfg.planted, states_visited: 1usize,
+      transitions_explored: 0usize, max_depth_reached: 0usize, max_states: cfg.max_states,
+      max_depth: cfg.max_depth, jobs: cfg.jobs, check_deadlock: cfg.check_deadlock,
+      terminal_states: 0usize, truncated_by: "", init_state: k0,
+      failure: Option.some(f), steps: empty_steps)
+  }
+
+  var frontier: List[FrontierEntry[S]] = List.empty()
+  (inout frontier).push(FrontierEntry(node_id: 0usize, state: s0))
+
+  var transitions_total = 0usize
+  var terminals_total = 0usize
+  var depth = 0usize
+  var max_depth_reached = 0usize
+  var truncated_by = ""
+
+  while !frontier.is_empty() {
+    var outs: List[WorkerOut[S]] = List.empty()
+    let flen = frontier.len()
+    if cfg.jobs <= 1usize || flen < PARALLEL_THRESHOLD {
+      let one = expand_slice.[S, M](model, frontier, cfg.check_deadlock)
+      (inout outs).push(one)
+    } else {
+      let workers = if cfg.jobs < flen { cfg.jobs } else { flen }
+      var threads: List[Thread] = List.empty()
+      var slots: List[SyncMutex[WorkerOut[S]]] = List.empty()
+      var w = 0usize
+      while w < workers {
+        let start = (w * flen) / workers
+        let end = ((w + 1usize) * flen) / workers
+        var chunk: List[FrontierEntry[S]] = List.empty()
+        var ci = start
+        while ci < end {
+          (inout chunk).push(frontier[ci])
+          ci += 1usize
+        }
+        let slot = SyncMutex.new(empty_worker_out.[S]())
+        (inout slots).push(slot)
+        let m_copy = model
+        let check_dl = cfg.check_deadlock
+        let t = Thread.start(fn() -> Int {
+          let res = expand_slice.[S, M](m_copy, chunk, check_dl)
+          slot.lock()
+          slot.set(res)
+          slot.unlock()
+          0
+        })
+        (inout threads).push(t)
+        w += 1usize
+      }
+      var wi = 0usize
+      while wi < threads.len() {
+        let _ = threads[wi].join()
+        slots[wi].lock()
+        let out_w = slots[wi].get()
+        slots[wi].unlock()
+        (inout outs).push(out_w)
+        wi += 1usize
+      }
+    }
+
+    // Check errors and accumulate totals deterministically across worker order.
+    var oi = 0usize
+    while oi < outs.len() {
+      if outs[oi].error != "" { fail outs[oi].error }
+      transitions_total += outs[oi].transitions
+      terminals_total += outs[oi].terminals
+      oi += 1usize
+    }
+
+    // First check depth-d deadlocks across all workers (strictly shorter than depth d+1 violations).
+    oi = 0usize
+    while oi < outs.len() {
+      match outs[oi].deadlock {
+        .some(dl) {
+          var trace = reconstruct_prefix(nodes, dl.parent_id)
+          if !trace.is_empty() {
+            let last_idx = trace.len() - 1usize
+            let last = trace[last_idx]
+            trace[last_idx] = BfsStep(index: last.index, action: last.action, state: last.state, failure: dl.message)
+          }
+          let f = BfsFailure(kind: "deadlock", name: dl.message, depth: depth, state: dl.key)
+          return BfsResult(status: "fail", planted: cfg.planted, states_visited: nodes.len(),
+            transitions_explored: transitions_total, max_depth_reached: max_depth_reached,
+            max_states: cfg.max_states, max_depth: cfg.max_depth, jobs: cfg.jobs,
+            check_deadlock: cfg.check_deadlock, terminal_states: terminals_total,
+            truncated_by: "", init_state: k0, failure: Option.some(f), steps: trace)
+        }
+        .none {}
+      }
+      oi += 1usize
+    }
+
+    // Next check depth-(d+1) invariant violations in exact deterministic worker order.
+    oi = 0usize
+    while oi < outs.len() {
+      match outs[oi].violation {
+        .some(v) {
+          var trace = reconstruct_prefix(nodes, v.parent_id)
+          let step_idx = trace.len()
+          (inout trace).push(BfsStep(index: step_idx, action: v.action, state: v.key, failure: v.message))
+          let f = BfsFailure(kind: "invariant", name: v.message, depth: depth + 1usize, state: v.key)
+          return BfsResult(status: "fail", planted: cfg.planted, states_visited: nodes.len(),
+            transitions_explored: transitions_total, max_depth_reached: depth + 1usize,
+            max_states: cfg.max_states, max_depth: cfg.max_depth, jobs: cfg.jobs,
+            check_deadlock: cfg.check_deadlock, terminal_states: terminals_total,
+            truncated_by: "", init_state: k0, failure: Option.some(f), steps: trace)
+        }
+        .none {}
+      }
+      oi += 1usize
+    }
+
+    // If we are at max_depth, only mark incomplete when an unvisited successor actually exists.
+    if depth >= cfg.max_depth {
+      var has_unvisited = false
+      oi = 0usize
+      while oi < outs.len() && !has_unvisited {
+        var ci = 0usize
+        while ci < outs[oi].candidates.len() {
+          let cand = outs[oi].candidates[ci]
+          if !shards_contains(shards, cand.key, cand.hash) {
+            has_unvisited = true
+            break
+          }
+          ci += 1usize
+        }
+        oi += 1usize
+      }
+      if has_unvisited { truncated_by = "max_depth" }
+      break
+    }
+
+    var next_frontier: List[FrontierEntry[S]] = List.empty()
+    var hit_state_limit = false
+    oi = 0usize
+    while oi < outs.len() && !hit_state_limit {
+      var ci = 0usize
+      while ci < outs[oi].candidates.len() {
+        let cand = outs[oi].candidates[ci]
+        ci += 1usize
+        if shards_contains(shards, cand.key, cand.hash) { continue }
+        if nodes.len() >= cfg.max_states {
+          hit_state_limit = true
+          truncated_by = "max_states"
+          break
+        }
+        let _ = shards_insert(inout shards, cand.key, cand.hash)
+        let new_id = nodes.len()
+        (inout nodes).push(BfsNode(parent: cand.parent_id, has_parent: true,
+          action: cand.action, encoded: cand.key, depth: depth + 1usize))
+        (inout next_frontier).push(FrontierEntry(node_id: new_id, state: cand.state))
+      }
+      oi += 1usize
+    }
+
+    if hit_state_limit { break }
+    frontier = next_frontier
+    if !frontier.is_empty() {
+      depth += 1usize
+      max_depth_reached = depth
+    }
+  }
+
+  let status = if truncated_by != "" { "incomplete" } else { "pass" }
+  let empty_steps: List[BfsStep] = List.empty()
+  BfsResult(status: status, planted: cfg.planted, states_visited: nodes.len(),
+    transitions_explored: transitions_total, max_depth_reached: max_depth_reached,
+    max_states: cfg.max_states, max_depth: cfg.max_depth, jobs: cfg.jobs,
+    check_deadlock: cfg.check_deadlock, terminal_states: terminals_total,
+    truncated_by: truncated_by, init_state: k0, failure: Option.none, steps: empty_steps)
+}
+
+/// Format a BFS exploration outcome as a structured JSON report.
+pub fn format_bfs_json(ref res: BfsResult, name: String) fails String -> String {
+  var steps_b = Builder.new()
+  var i = 0usize
+  while i < res.steps.len() {
+    let st = res.steps[i]
+    if i > 0usize { (inout steps_b).push_str(",") }
+    let entry = ("{\"index\":" + "{st.index}" + ",\"step\":{\"op\":" + st.action.json_quote() +
+      "},\"state\":" + st.state.json_quote() + "}")
+    if !(inout steps_b).try_push_str(entry, MAX_REPORT_BYTES) { fail "BFS report exceeds 16 MiB" }
+    i += 1usize
+  }
+  let steps_json = "[" + steps_b.as_string() + "]"
+  var fail_json = "null"
+  match res.failure {
+    .some(f) {
+      fail_json = ("{\"kind\":" + f.kind.json_quote() + ",\"name\":" + f.name.json_quote() +
+        ",\"depth\":" + "{f.depth}" + ",\"shortestSteps\":" + "{res.steps.len()}" +
+        ",\"state\":" + f.state.json_quote() + ",\"steps\":" + steps_json + "}")
+    }
+    .none {}
+  }
+  let trunc_json = if res.truncated_by == "" { "null" } else { res.truncated_by.json_quote() }
+  ("{\"operation\":\"bfs\",\"testId\":" + name.json_quote() +
+    ",\"status\":" + res.status.json_quote() +
+    ",\"planted\":" + String.from_bool(res.planted) +
+    ",\"statesVisited\":" + "{res.states_visited}" +
+    ",\"transitionsExplored\":" + "{res.transitions_explored}" +
+    ",\"maxDepthReached\":" + "{res.max_depth_reached}" +
+    ",\"maxStates\":" + "{res.max_states}" +
+    ",\"maxDepth\":" + "{res.max_depth}" +
+    ",\"jobs\":" + "{res.jobs}" +
+    ",\"checkDeadlock\":" + String.from_bool(res.check_deadlock) +
+    ",\"terminalStates\":" + "{res.terminal_states}" +
+    ",\"truncatedBy\":" + trunc_json +
+    ",\"initState\":" + res.init_state.json_quote() +
+    ",\"failure\":" + fail_json +
+    ",\"steps\":" + steps_json + "}")
+}
+
+/// Format a BFS exploration outcome as an offline CSP-hardened HTML timeline.
+pub fn format_bfs_html(ref res: BfsResult, name: String) fails String -> String {
+  var rows = Builder.new()
+  if res.steps.is_empty() {
+    let init_fail = match res.failure {
+      .some(f) { f.name }
+      .none { "" }
+    }
+    let init_row = row(0usize, "init", res.init_state, init_fail)
+    if !(inout rows).try_push_str(init_row, MAX_REPORT_BYTES) { fail "HTML report exceeds 16 MiB" }
+  } else {
+    var i = 0usize
+    while i < res.steps.len() {
+      let st = res.steps[i]
+      if !(inout rows).try_push_str(row(st.index, st.action, st.state, st.failure), MAX_REPORT_BYTES) {
+        fail "HTML report exceeds 16 MiB"
+      }
+      i += 1usize
+    }
+  }
+  let fail_msg = match res.failure {
+    .some(f) { f.kind + ": " + f.name + " (shortest counterexample: {res.steps.len()} steps)" }
+    .none { if res.truncated_by != "" { "exploration truncated by " + res.truncated_by } else { "" } }
+  }
+  let dl_tag = if res.check_deadlock { " · deadlock check" } else { "" }
+  let summary = "{res.states_visited} unique states · {res.transitions_explored} transitions · depth {res.max_depth_reached} · jobs {res.jobs}{dl_tag}"
+  let variant = if res.planted { "--plant-bug " } else { "--fixed " }
+  let dl_flag = if res.check_deadlock { " --check-deadlock" } else { "" }
+  let cmd = variant + "--bfs --max-states {res.max_states} --max-depth {res.max_depth} --jobs {res.jobs}" + dl_flag
+  state_page(name, "BFS Model Check", res.status, summary, fail_msg, rows.as_string(), "Re-run model check", cmd)
+}
+
+/// Format a BFS outcome (initial state plus any counterexample steps) as JSONL
+/// compatible with `--trace`.
+pub fn format_bfs_jsonl(ref res: BfsResult) -> String {
+  var rec = TraceRecorder.new()
+  let init_is_obj = res.init_state.starts_with("{") && res.init_state.ends_with("}")
+  if init_is_obj {
+    (inout rec).record_init(res.init_state)
+  }
+  var i = 0usize
+  while i < res.steps.len() {
+    let st = res.steps[i]
+    let st_is_obj = st.state.starts_with("{") && st.state.ends_with("}")
+    if st_is_obj {
+      (inout rec).record_step(st.action, st.state)
+    } else {
+      (inout rec).record_action(st.action)
+    }
+    i += 1usize
+  }
+  rec.to_jsonl()
+}
+
+/// Parsed command-line options for `StateModel` BFS and `--trace` execution.
+pub struct StateOptions {
+  pub mode: String
+  pub trace_file: String
+  pub strict_state: Bool
+  pub bug: Bool
+  pub max_states: USize
+  pub max_depth: USize
+  pub jobs: USize
+  pub check_deadlock: Bool
+  pub json: Bool
+  pub record: String
+  pub html: String
+  pub save_trace: String
+}
+
+/// Parse CLI arguments for `StateModel` runs (`--bfs`, `--trace`, bounds, reports).
+pub fn parse_state_options(ref av: List[String]) fails String -> StateOptions {
+  var o = StateOptions(mode: "bfs", trace_file: "", strict_state: false, bug: false,
+    max_states: 100000usize, max_depth: 64usize, jobs: 1usize, check_deadlock: false,
+    json: false, record: "", html: "", save_trace: "")
+  var i = 1usize
+  var variant = false
+  var saw_bfs_flag = false
+  var saw_trace = false
+  var seen: List[String] = List.empty()
+
+  while i < av.len() {
+    let key = av[i]
+    for prior in seen { if key == prior { fail "duplicate option " + key } }
+    (inout seen).push(key)
+    i += 1usize
+
+    if key == "--json" { o.json = true; continue }
+    if key == "--bfs" { o.mode = "bfs"; saw_bfs_flag = true; continue }
+    if key == "--check-deadlock" { o.check_deadlock = true; saw_bfs_flag = true; continue }
+    if key == "--strict-state" { o.strict_state = true; continue }
+    if key == "--plant-bug" || key == "--fixed" {
+      if variant { fail "choose a single variant" }
+      variant = true
+      o.bug = key == "--plant-bug"
+      continue
+    }
+
+    if i >= av.len() { fail "missing argument for " + key }
+    let value = av[i]
+    if value == "" || value.starts_with("--") { fail "invalid argument for " + key }
+    i += 1usize
+
+    if key == "--trace" {
+      o.mode = "trace"
+      o.trace_file = value
+      saw_trace = true
+    } else if key == "--record" {
+      o.record = value
+    } else if key == "--html" {
+      o.html = value
+    } else if key == "--save-trace" {
+      o.save_trace = value
+      saw_bfs_flag = true
+    } else {
+      let n = value.parse_u64() else { fail "expected an unsigned integer for " + key }
+      if key == "--max-states" && n > 0u64 && n <= 10000000u64 {
+        o.max_states = to_usize(n)
+        saw_bfs_flag = true
+      } else if key == "--max-depth" && n <= 4096u64 {
+        o.max_depth = to_usize(n)
+        saw_bfs_flag = true
+      } else if key == "--jobs" && n > 0u64 && n <= 64u64 {
+        o.jobs = to_usize(n)
+        saw_bfs_flag = true
+      } else {
+        fail "unknown or out-of-range option " + key
+      }
+    }
+  }
+
+  if saw_trace && saw_bfs_flag {
+    fail "--trace cannot be combined with BFS options (--bfs, --max-states, --max-depth, --jobs, --check-deadlock, --save-trace)"
+  }
+  if o.strict_state && !saw_trace { fail "--strict-state requires --trace" }
+  if o.html != "" && o.html == o.record { fail "choose separate report paths" }
+  if o.save_trace != "" && (o.save_trace == o.record || o.save_trace == o.html) {
+    fail "choose separate report paths"
+  }
+  o
+}
+
+/// Execute a parsed `StateOptions` run (BFS or trace validation) and return its exit code.
+pub fn evaluate_state[S, M: StateModel[S]](ref model: M, name: String, ref opt: StateOptions) io fails String -> Int {
+  if opt.mode == "trace" {
+    let res = validate_file.[S, M](model, opt.trace_file, opt.bug, opt.strict_state)?
+    let report = format_trace_json(res, name)?
+    if opt.record != "" {
+      match atomic_write(opt.record, report + "\n") { .ok(_) {} .err(e) { fail e.message } }
+    }
+    if opt.html != "" {
+      let html = format_trace_html(res, name)?
+      match atomic_write(opt.html, html) { .ok(_) {} .err(e) { fail e.message } }
+    }
+    if opt.json {
+      println(report)
+    } else {
+      let status = if res.passed { "pass" } else { "fail" }
+      println("{name} trace {status} ({res.steps_validated} steps validated, {res.lines_processed} records)")
+      match res.failure {
+        .some(f) { println(f.message) }
+        .none {}
+      }
+    }
+    if !res.passed { return 1 }
+    return 0
+  }
+
+  let cfg = BfsConfig(planted: opt.bug, max_states: opt.max_states, max_depth: opt.max_depth,
+    jobs: opt.jobs, check_deadlock: opt.check_deadlock)
+  let res = explore.[S, M](model, cfg)?
+  let report = format_bfs_json(res, name)?
+  if opt.record != "" {
+    match atomic_write(opt.record, report + "\n") { .ok(_) {} .err(e) { fail e.message } }
+  }
+  if opt.html != "" {
+    let html = format_bfs_html(res, name)?
+    match atomic_write(opt.html, html) { .ok(_) {} .err(e) { fail e.message } }
+  }
+  if opt.save_trace != "" {
+    let jsonl = format_bfs_jsonl(res)
+    match atomic_write(opt.save_trace, jsonl) { .ok(_) {} .err(e) { fail e.message } }
+  }
+  if opt.json {
+    println(report)
+  } else {
+    println("{name} bfs {res.status} ({res.states_visited} unique states, {res.transitions_explored} transitions, depth {res.max_depth_reached})")
+    match res.failure {
+      .some(f) {
+        println(f.kind + ": " + f.name + " (shortest counterexample: {res.steps.len()} steps)")
+        var seq: List[String] = List.empty()
+        for st in res.steps { (inout seq).push(st.action) }
+        if !seq.is_empty() { println("steps: " + seq.join(" -> ")) }
+      }
+      .none {
+        if res.truncated_by != "" { println("incomplete: truncated by " + res.truncated_by) }
+      }
+    }
+  }
+  if res.status == "fail" { return 1 }
+  if res.status == "incomplete" { return 2 }
+  0
+}
+
+/// Parse `std.env.args()` and execute BFS model checking or `--trace` validation.
+pub fn run_state[S, M: StateModel[S]](ref model: M, name: String) io fails String -> Int {
+  let av = args()
+  let opt = parse_state_options(av)?
+  evaluate_state.[S, M](model, name, opt)?
+}
+
+// --- Inline unit tests ---
+
+struct GridState {
+  x: Int
+  y: Int
+  planted: Bool
+}
+
+struct GridModel {
+  max_x: Int
+  max_y: Int
+  allow_deadlock: Bool
+}
+
+impl StateModel[GridState] for GridModel {
+  fn init(ref self, planted: Bool) -> GridState {
+    GridState(x: 0, y: 0, planted: planted)
+  }
+
+  fn actions(ref self, ref state: GridState) -> List[String] {
+    var ops: List[String] = List.empty()
+    if self.allow_deadlock && state.x == 1 && state.y == 1 {
+      return ops
+    }
+    if state.x < self.max_x { (inout ops).push("right") }
+    if state.y < self.max_y { (inout ops).push("up") }
+    if state.x > 0 { (inout ops).push("left") }
+    if state.y > 0 { (inout ops).push("down") }
+    ops
+  }
+
+  fn step(ref self, ref state: GridState, action: String) -> GridState {
+    if action == "right" { return GridState(x: state.x + 1, y: state.y, planted: state.planted) }
+    if action == "left" { return GridState(x: state.x - 1, y: state.y, planted: state.planted) }
+    if action == "up" { return GridState(x: state.x, y: state.y + 1, planted: state.planted) }
+    if action == "down" { return GridState(x: state.x, y: state.y - 1, planted: state.planted) }
+    state
+  }
+
+  fn check(ref self, ref state: GridState) -> String {
+    if state.planted && state.x == 2 && state.y == 2 { return "forbidden corner (2,2)" }
+    ""
+  }
+
+  fn encode(ref self, ref state: GridState) -> String {
+    var obj = StateObj.new()
+    (inout obj).int("x", state.x)
+    (inout obj).int("y", state.y)
+    obj.to_json()
+  }
+
+  fn is_terminal(ref self, ref state: GridState) -> Bool {
+    false
+  }
+}
+
+test "BFS deduplicates cyclic state graph and finds shortest counterexample deterministically across jobs" {
+  let m = GridModel(max_x: 5, max_y: 5, allow_deadlock: false)
+  // 6x6 = 36 unique states with dense cycles (left/right/up/down); BFS visits each once.
+  let cfg1 = BfsConfig(planted: false, max_states: 1000usize, max_depth: 64usize, jobs: 1usize, check_deadlock: true)
+  let r1 = explore.[GridState, GridModel](m, cfg1) else panic("bfs failed")
+  assert r1.status == "pass" && r1.states_visited == 36usize && r1.max_depth_reached == 10usize
+
+  let cfg4 = BfsConfig(planted: false, max_states: 1000usize, max_depth: 64usize, jobs: 4usize, check_deadlock: true)
+  let r4 = explore.[GridState, GridModel](m, cfg4) else panic("parallel bfs failed")
+  assert r4.status == "pass" && r4.states_visited == r1.states_visited && r4.transitions_explored == r1.transitions_explored
+
+  // Planted bug at (2,2): shortest path must be exactly 4 steps regardless of jobs.
+  let bug1 = BfsConfig(planted: true, max_states: 1000usize, max_depth: 64usize, jobs: 1usize, check_deadlock: false)
+  let b1 = explore.[GridState, GridModel](m, bug1) else panic("bug bfs1 failed")
+  let bug4 = BfsConfig(planted: true, max_states: 1000usize, max_depth: 64usize, jobs: 4usize, check_deadlock: false)
+  let b4 = explore.[GridState, GridModel](m, bug4) else panic("bug bfs4 failed")
+  assert b1.status == "fail" && b1.steps.len() == 4usize
+  assert b4.status == "fail" && b4.steps.len() == 4usize
+  for i in 0usize..4usize {
+    assert b1.steps[i].action == b4.steps[i].action && b1.steps[i].state == b4.steps[i].state
+  }
+
+  // Budget truncation reports incomplete
+  let lim = BfsConfig(planted: false, max_states: 10usize, max_depth: 64usize, jobs: 1usize, check_deadlock: false)
+  let rl = explore.[GridState, GridModel](m, lim) else panic("limit bfs failed")
+  assert rl.status == "incomplete" && rl.truncated_by == "max_states" && rl.states_visited == 10usize
+
+  let dlim = BfsConfig(planted: false, max_states: 1000usize, max_depth: 3usize, jobs: 1usize, check_deadlock: false)
+  let rd = explore.[GridState, GridModel](m, dlim) else panic("depth limit bfs failed")
+  assert rd.status == "incomplete" && rd.truncated_by == "max_depth"
+}
+
+test "BFS deadlock detection finds shortest path to non-terminal sink" {
+  let m = GridModel(max_x: 3, max_y: 3, allow_deadlock: true)
+  // Without --check-deadlock, sink is ignored
+  let ok_cfg = BfsConfig(planted: false, max_states: 1000usize, max_depth: 64usize, jobs: 1usize, check_deadlock: false)
+  let r_ok = explore.[GridState, GridModel](m, ok_cfg) else panic("bfs failed")
+  assert r_ok.status == "pass"
+
+  // With --check-deadlock, (1,1) is caught at shortest depth 2
+  let dl_cfg = BfsConfig(planted: false, max_states: 1000usize, max_depth: 64usize, jobs: 2usize, check_deadlock: true)
+  let r_dl = explore.[GridState, GridModel](m, dl_cfg) else panic("deadlock bfs failed")
+  assert r_dl.status == "fail" && r_dl.steps.len() == 2usize
+  match r_dl.failure {
+    .some(f) { assert f.kind == "deadlock" && f.depth == 2usize }
+    .none { panic("expected deadlock failure") }
+  }
+}
+
+test "parallel BFS worker threads match single-threaded exploration identically" {
+  // 20x20 grid => 441 unique states and max frontier width 21 >= PARALLEL_THRESHOLD (16)
+  let m = GridModel(max_x: 20, max_y: 20, allow_deadlock: false)
+  let c1 = BfsConfig(planted: false, max_states: 2000usize, max_depth: 64usize, jobs: 1usize, check_deadlock: true)
+  let c4 = BfsConfig(planted: false, max_states: 2000usize, max_depth: 64usize, jobs: 4usize, check_deadlock: true)
+  let r1 = explore.[GridState, GridModel](m, c1) else panic("single bfs failed")
+  let r4 = explore.[GridState, GridModel](m, c4) else panic("parallel bfs failed")
+  assert r1.status == "pass" && r1.states_visited == 441usize && r1.max_depth_reached == 40usize
+  assert r4.status == "pass" && r4.states_visited == r1.states_visited && r4.transitions_explored == r1.transitions_explored
+}

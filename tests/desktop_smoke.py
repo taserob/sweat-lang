@@ -39,13 +39,16 @@ fn main() io fails String {
 """
 
 
-def invoke(*argv, stdin=b"", status=0, binary=False):
-    result = subprocess.run(argv, input=stdin, capture_output=True, timeout=75)
+def invoke(*argv, stdin=b"", status=0, binary=False, env=None, return_stderr=False):
+    run_env = None if env is None else {**os.environ, **env}
+    result = subprocess.run(argv, input=stdin, capture_output=True, timeout=75, env=run_env)
     out = result.stdout.decode("utf-8", "replace").strip()
     err = result.stderr.decode("utf-8", "replace").strip()
     print(Path(argv[0]).name, *argv[1:], result.returncode, "" if binary else out[:95], err[:140])
     if result.returncode != status:
         raise RuntimeError((argv, result.returncode, out[:500], err[:500]))
+    if return_stderr:
+        return (result.stdout if binary else out, err)
     return result.stdout if binary else out
 
 
@@ -78,7 +81,7 @@ def check(root):
     for tool in ("gen-agent-dict", "gen-unicode", "gen-tables", "swt_to_stdlib"):
         run(tools / (tool + ext), "--help")
 
-    def mcp(*cmd, name, arguments):
+    def mcp(*cmd, name, arguments, env=None):
         requests = [
             ("initialize", {}),
             ("tools/list", {}),
@@ -88,7 +91,7 @@ def check(root):
             json.dumps(dict(jsonrpc="2.0", id=i, method=method, params=params)) + "\n"
             for i, (method, params) in enumerate(requests, 1)
         ).encode()
-        init, tools_list, reply = [json.loads(line)["result"] for line in run(*cmd, stdin=stdin).splitlines()]
+        init, tools_list, reply = [json.loads(line)["result"] for line in run(*cmd, stdin=stdin, env=env).splitlines()]
         assert init["serverInfo"]["version"] == version
         names = {entry["name"] for entry in tools_list["tools"]}
         assert len(names) == len(tools_list["tools"])
@@ -100,7 +103,7 @@ def check(root):
     Path(".sweat-version").write_text(version + "\n")
     assert run(compiler, "--version").split()[1] == version
     Path(".sweat-version").unlink()
-    assert len(json.loads(run(compiler, "skills", "list", "--json"))["skills"]) == 4
+    assert len(json.loads(run(compiler, "skills", "list", "--json"))["skills"]) == 5
     run(compiler, "skills", "add", "sweat")
     run(compiler, "skills", "update")
     assert Path(".agents/skills/sweat/SKILL.md").is_file()
@@ -173,6 +176,62 @@ def check(root):
                 arguments={"path": "examples/hello", "output": str(saved)})
     assert json.loads(reply)["ok"] and run(saved.resolve()) == "Hello, world!"
 
+    # Incremental build cache works on all four native hosts (including desktop).
+    cached_exe = Path("cached_hello" + ext)
+    _, miss_err = run(compiler, "build", "examples/hello", "--incremental", "--cache-dir", "inc-cache",
+                      "-o", cached_exe, env={"SWEAT_CACHE_TRACE": "1"}, return_stderr=True)
+    assert "cache hit" not in miss_err and run(cached_exe.resolve()) == "Hello, world!"
+    _, hit_err = run(compiler, "build", "examples/hello", "--incremental", "--cache-dir", "inc-cache",
+                     "-o", cached_exe, env={"SWEAT_CACHE_TRACE": "1"}, return_stderr=True)
+    assert "cache hit" in hit_err and run(cached_exe.resolve()) == "Hello, world!"
+
+    # Explicit-state BFS, saved counterexamples, live trace validation and sweat_simulate MCP.
+    bfs_res = json.loads(mcp(server, name="sweat_simulate",
+                             arguments={"path": "examples/sim-sqlite-tx", "mode": "bfs",
+                                        "check_deadlock": True, "jobs": 2},
+                             env={"SWEAT_MCP_EXEC": "1"}))
+    assert bfs_res["status"] == "pass" and bfs_res["statesVisited"] == 45
+    ce_path = Path("sqlite-ce.jsonl")
+    bfs_bug = json.loads(mcp(server, name="sweat_simulate",
+                             arguments={"path": "examples/sim-sqlite-tx", "mode": "bfs",
+                                        "plant_bug": True, "save_trace": str(ce_path)},
+                             env={"SWEAT_MCP_EXEC": "1"}))
+    assert bfs_bug["status"] == "fail" and bfs_bug["failure"]["shortestSteps"] == 3 and ce_path.is_file()
+    ce_replay = json.loads(mcp(server, name="sweat_simulate",
+                               arguments={"path": "examples/sim-sqlite-tx", "mode": "trace",
+                                          "trace_file": str(ce_path), "strict_state": True},
+                               env={"SWEAT_MCP_EXEC": "1"}))
+    assert ce_replay["status"] == "fail" and ce_replay["failure"]["kind"] == "state_mismatch"
+    run(compiler, "test", "--simulate", "examples/sim-quic-conn", "--emit-trace", "quic-live.jsonl")
+    quic_tr = json.loads(mcp(server, name="sweat_simulate",
+                             arguments={"path": "examples/sim-quic-conn", "mode": "trace",
+                                        "trace_file": "quic-live.jsonl", "strict_state": True},
+                             env={"SWEAT_MCP_EXEC": "1"}))
+    assert quic_tr["status"] == "pass" and quic_tr["stepsValidated"] == 10
+
+    # Composite sweat_gate MCP scorecard, --check-leaks, and OSC 7501/7577 round-trip.
+    gate_res = json.loads(mcp(server, name="sweat_gate",
+                              arguments={"path": "examples/hello", "strict_security": True, "max_bytes": 131072},
+                              env={"SWEAT_MCP_EXEC": "1"}))
+    assert gate_res["ok"] and gate_res["budgetOk"] and gate_res["stages"]["test"]["checkLeaks"]
+    Path("osc_smoke.swt").write_text("""@forbid(unsafe)
+module osc_smoke
+use std.cli (ProgramStatus, encode_osc7501, parse_osc7501, encode_osc7577, verify_osc7577)
+fn main() io {
+  let w = encode_osc7501(ProgramStatus.working("smoke", "Run", 50)) else panic("enc")
+  let d = parse_osc7501(w) else panic("dec")
+  assert d.state == "working" && d.progress == 50 && d.title == "Run"
+  var av: List[String] = List.empty()
+  (inout av).push("smoke")
+  let r = encode_osc7577(42, 1700000000u64, av, "/tmp", b"k") else panic("enc7577")
+  let v = verify_osc7577(r, b"k", 1700000005u64, 60u64) else panic("ver7577")
+  assert v.pid == 42 && v.argv.len() == 1usize
+}
+""")
+    osc_exe = Path("osc_smoke" + ext)
+    run(compiler, "build", "osc_smoke.swt", "--forbid-unsafe", "-o", osc_exe)
+    run(osc_exe.resolve())
+
     def command(name, *args, **kwargs):
         return run(tools / (name + ext), *args, **kwargs)
 
@@ -219,6 +278,7 @@ fn main() io {
     assert command("shead", "-n", "1", sample) == "one"
     assert command("ssed", "s/one/three/", sample) == "three\ntwo"
     assert command("stranslate", "a-z", "A-Z", stdin=b"abc") == "ABC"
+    assert command("stranslate", "-d", "a-e", stdin=b"abcdefg\n" * 64) == ("fg\n" * 64).strip()
     assert command("syq", ".answer", stdin=b"answer: 42\n") == "42"
     assert command("scsv", "-c", "value", stdin=b"name,value\na,42\n").splitlines() == ["value", "42"]
     assert command("sb3sum", stdin=b"abc").split()[0] == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
@@ -536,6 +596,6 @@ test "bye" {
 if __name__ == "__main__":
     location = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     with tempfile.TemporaryDirectory(prefix="Sweat test ") as tmp, chdir(tmp):
-        for directory in ("compiler", "examples/hello"):
+        for directory in ("compiler", "examples/hello", "examples/sim-sqlite-tx", "examples/sim-quic-conn", "packages/simulation"):
             shutil.copytree(location / directory, directory)
         check(location)

@@ -1686,15 +1686,17 @@ fn main() io -> Unit {
                 if line.endswith(":") and not line.startswith(" "):
                     break
                 fn_body.append(line)
-        # Extract instructions strictly inside the loop (from first cmpq to back-edge jmp)
+        # Extract instructions strictly inside the inner loop (handles both rotated
+        # guarded do-while loops with a conditional back-edge and unrotated jmp loops).
+        import re
+        fn_addr_lines = [(int(m.group(1), 16), l) for l in fn_body if (m := re.match(r"^\s*([0-9a-f]+):", l))]
         loop_lines = []
-        in_loop = False
-        for l in fn_body:
-            if "\tcmp" in l:
-                in_loop = True
-            if in_loop:
-                loop_lines.append(l)
-                if "\tjmp" in l:
+        for addr, l in fn_addr_lines:
+            jm = re.search(r"\tj[a-z]+\s+(?:0x)?([0-9a-f]+)", l)
+            if jm:
+                tgt = int(jm.group(1), 16)
+                if tgt <= addr:
+                    loop_lines = [ln for a, ln in fn_addr_lines if tgt <= a <= addr]
                     break
         has_rbp_spill = any("(%rbp)" in l for l in loop_lines)
         check(
@@ -1780,6 +1782,21 @@ fn match_dense(k: Int) -> Int {
 }
 
 @inline(never)
+fn match_dense_jtbl(k: Int, x: Int) -> Int {
+  match k {
+    -2 { x + 101 }
+    -1 { x * 2 + 102 }
+    0 { x + 103 }
+    1 | 2 { x - 104 }
+    3 { x + 105 }
+    5 { x * 3 + 107 }
+    6 { x + 108 }
+    7 { x - 109 }
+    _ { x + 999 }
+  }
+}
+
+@inline(never)
 fn sum_u32_bce(ref xs: List[U32]) -> U64 {
   var acc: U64 = 0u64
   var i: USize = 0usize
@@ -1806,16 +1823,18 @@ fn run_all() io -> Unit {
   assert (-1 / 8) == 0
   assert (-1 % 8) == -1
 
-  // Dense match jump table including holes, OR arms, negative keys, and extreme out-of-range
+  // Dense match columns LUT + indirect jump table including holes, OR arms, negative keys, and extreme out-of-range
   var msum: Int = 0
   var k: Int = -5
   while k <= 10 {
     msum += match_dense(k)
+    msum += match_dense_jtbl(k, k + 7)
     k += 1
   }
   assert match_dense(-9223372036854775807 - 1) == 999
   assert match_dense(9223372036854775807) == 999
   assert match_dense(4) == 999
+  assert match_dense_jtbl(4, 10) == 1009
 
   // 32-bit BCE load/store
   var uxs: List[U32] = List.empty()
@@ -1896,17 +1915,20 @@ fn main() io {
                     rot_asm = extract_fn(ln.split("<")[1].split(">")[0])
                     break
         match_asm = ""
+        jtbl_asm = ""
         for ln in dis.splitlines():
-            if "match_dense" in ln and ln.endswith(":"):
+            if "match_dense_jtbl" in ln and ln.endswith(":"):
+                jtbl_asm = extract_fn(ln.split("<")[1].split(">")[0])
+            elif "match_dense" in ln and ln.endswith(":"):
                 match_asm = extract_fn(ln.split("<")[1].split(">")[0])
-                break
         has_imm_rot = ("$0xd," in rot_asm or "$0x7," in rot_asm) and ("rol" in rot_asm and "ror" in rot_asm)
-        has_jtbl = "jmp" in match_asm and "*%" in match_asm
+        has_col_lut = "(%rip)" in match_asm and ",8)" in match_asm and "jmp" not in match_asm.split("(%rip)")[1].split("mov")[0]
+        has_jtbl = "jmp" in jtbl_asm and "*%" in jtbl_asm
         has_pclmul = "pclmul" in dis
         check(
-            has_imm_rot and has_jtbl and has_pclmul,
-            "objdump proof: immediate rol/ror, dense match RIP jump table (jmp *%reg), and hardware pclmulqdq emitted",
-            f"imm_rot={has_imm_rot} jtbl={has_jtbl} pclmul={has_pclmul}",
+            has_imm_rot and has_col_lut and has_jtbl and has_pclmul,
+            "objdump proof: immediate rol/ror, dense match columns LUT, RIP jump table (jmp *%reg), and hardware pclmulqdq emitted",
+            f"imm_rot={has_imm_rot} col_lut={has_col_lut} jtbl={has_jtbl} pclmul={has_pclmul}",
         )
 
     # imul imm32 signed overflow trap check

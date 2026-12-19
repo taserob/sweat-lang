@@ -45,12 +45,13 @@ executables on each of the four hosts. All SDKs include the full release source.
 
 Desktop test timeouts stop the individual test process. A test that starts
 additional programs must clean them up. Windows builds workspace members in
-sequence. Desktop builds bypass the Linux incremental cache. Check the
+sequence. macOS ARM64 and Windows x64 support the BLAKE3 two-tier incremental
+build cache and `check --incremental` / `test --affected`. Check the
 specific libraries your program needs on your target host.
 
 ### SDK parity in 1.1
 
-The standalone MCP server exposes 49 tools and the compiler exposes ten.
+The standalone MCP server exposes 51 tools and the compiler exposes ten.
 Use `sweat_tools` with `available_only=true` to check your installation.
 The 1.1 compiler runs `sweat test --doc` and `sweat bench` locally on both
 desktop hosts. Use `sweat bench . --json --save-baseline timing.json`

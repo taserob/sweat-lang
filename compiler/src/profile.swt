@@ -13,18 +13,19 @@ use sweatc.mem (
   Arena, Str, ByteBuf, Interner, str_lit, str_eq, str_empty, arena_strdup, arena_alloc,
   arena_calloc, bbuf_new, bbuf_append, bbuf_str, bbuf_push, bbuf_lit, bbuf_u32_le, bbuf_u64_le,
   bbuf_u64_dec, bbuf_i64_dec, sha512_hex_str, u32vec_get, write_lit, write_str,
-  stage_output, discard_output, publish_output, tmp_dir_prefix, mem_getenv
+  stage_output, discard_output, publish_output, tmp_dir_prefix, mem_getenv, json_push_str
 )
 use sweatc.ast (Ast, ast_file_src, ast_file_name, ast_get)
-use sweatc.types (Program, sym_get)
-use sweatc.diag (DiagEngine, json_push_str, diag_flush)
+use sweatc.types (Program, SK_LOCAL, SK_PARAM, sym_get, sym_set_stack_off)
+use sweatc.diag (DiagEngine, diag_flush)
+use sweatc.opt (opt_analyze_inlines_pgo, opt_collect_inlined_callees)
 use sweatc.codegen (CodegenOpts, codegen_emit_elf, bt_fn_name)
 use sweatc.pkg_doc (path_dirname, path_basename)
 use sweatc.trace_emit (
   TRACE_LIMIT, TRACE_MAX_LIMIT, trace_header_bytes, trace_bytes_limit,
   TRACE_WAIT, TRACE_LOCKED, TRACE_READ, TRACE_RECV, TRACE_FREE
 )
-use sweatc.process (exec_wait, open_program)
+use sweatc.process (exec_wait, exec_wait_quiet, open_program)
 use sweatc.studio (studio_page)
 
 fn publish(inout a: Arena, dest: Str, ref data: ByteBuf) unsafe io -> Bool {
@@ -293,10 +294,49 @@ fn record_wait(item: RawPtr, elapsed: U64) unsafe -> Unit {
   if elapsed > load_u64(item, 16usize) { store_u64(item, 16usize, elapsed) }
 }
 
+struct ReportExtra {
+  inline_flags: RawPtr
+  has_inline_flags: Bool
+  two_pass: Bool
+  p1_counts: RawPtr
+  has_pgo_counts: Bool
+  p1_wall_ns: U64
+  p1_total_calls: U64
+}
+
+fn compute_wall_ns(data: RawPtr, records: RawPtr, limit: USize) unsafe -> U64 {
+  let total = load_u64(data, 0usize)
+  var len = limit
+  if total <= to_u64(limit) { len = to_usize(total) }
+  var start = 0u64
+  var stop = 0u64
+  var i = 0usize
+  while i < len {
+    let t = nanos(records, i * 64usize + 16usize)
+    if t != 0u64 && (start == 0u64 || t < start) { start = t }
+    if t > stop { stop = t }
+    i += 1usize
+  }
+  if stop >= start { return stop - start }
+  0u64
+}
+
+fn compute_total_calls(data: RawPtr, n: USize) unsafe -> U64 {
+  var sum = 0u64
+  var i = 1usize
+  while i <= n {
+    let c = load_u64(data, i * 8usize)
+    if c <= 0xffffffffffffffffu64 - sum { sum += c }
+    else { sum = 0xffffffffffffffffu64 }
+    i += 1usize
+  }
+  sum
+}
+
 /* Per-thread shadow stacks use one slot per entry event, with a bounded
    hash table of stack heads. Read the child data once into private memory
    before validating tags, indexing tables or computing totals. */
-fn report(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, data: RawPtr, records: RawPtr, rc: Int, timeline: Bool, limit: USize) unsafe -> ByteBuf {
+fn report(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, data: RawPtr, records: RawPtr, rc: Int, timeline: Bool, limit: USize, extra: ReportExtra) unsafe -> ByteBuf {
   let n = p.all_fns.len
   let total = load_u64(data, 0usize)
   let len = if total > to_u64(limit) { limit } else { to_usize(total) }
@@ -464,6 +504,8 @@ fn report(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, data: 
   field(inout a, inout b, ",\"threads\":", threads)
   field(inout a, inout b, ",\"invalid\":", malformed)
   field(inout a, inout b, ",\"unattributedBytes\":", load_u64(totals, 24usize))
+  var attr_buf = bbuf_new(inout a, 256usize)
+  var attr_emitted = false
   bbuf_lit(inout a, inout b, ",\"functions\":[")
   emitted = false
   i = 0usize
@@ -478,10 +520,13 @@ fn report(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, data: 
     let act_item = ptr_add(activity, i * 64usize)
     let f_alloc = load_u64(totals, i * 48usize + 24usize)
     let f_freed = load_u64(act_item, 56usize)
-    let f_live = if f_alloc >= f_freed { f_alloc - f_freed } else { 0u64 }
+    var f_live = 0u64
+    if f_alloc >= f_freed { f_live = f_alloc - f_freed }
+    let f_self = load_u64(totals, i * 48usize + 16usize)
+    let fn_nm = bt_fn_name(it, ast, p, sid)
     field(inout a, inout b, "{\"id\":", to_u64(i))
     bbuf_lit(inout a, inout b, ",\"name\":")
-    json_push_str(inout a, inout b, bt_fn_name(it, ast, p, sid))
+    json_push_str(inout a, inout b, fn_nm)
     bbuf_lit(inout a, inout b, ",\"file\":")
     json_push_str(inout a, inout b, ast_file_name(ast, item.file_id))
     field(inout a, inout b, ",\"line\":", to_u64(item.s_line))
@@ -490,13 +535,81 @@ fn report(inout a: Arena, ref it: Interner, ref ast: Ast, ref p: Program, data: 
     field(inout a, inout b, ",\"completed\":", load_u64(totals, i * 48usize + 40usize))
     field(inout a, inout b, ",\"wallNs\":", load_u64(totals, i * 48usize))
     field(inout a, inout b, ",\"cpuNs\":", load_u64(totals, i * 48usize + 8usize))
-    field(inout a, inout b, ",\"selfNs\":", load_u64(totals, i * 48usize + 16usize))
+    field(inout a, inout b, ",\"selfNs\":", f_self)
     field(inout a, inout b, ",\"allocatedBytes\":", f_alloc)
     field(inout a, inout b, ",\"liveBytes\":", f_live)
     field(inout a, inout b, ",\"allocations\":", load_u64(totals, i * 48usize + 32usize))
-    bbuf_push(inout a, inout b, 125u8)
+    bbuf_lit(inout a, inout b, ",\"inlined_callees\":[")
+    if extra.has_inline_flags {
+      let inl = opt_collect_inlined_callees(inout a, ast, p, sid, extra.inline_flags)
+      var ki: USize = 0usize
+      while ki < inl.len {
+        if ki > 0usize { bbuf_push(inout a, inout b, 44u8) }
+        let csid = u32vec_get(inl, ki)
+        json_push_str(inout a, inout b, bt_fn_name(it, ast, p, csid))
+        ki += 1usize
+      }
+      if inl.len > 0usize {
+        if attr_emitted { bbuf_push(inout a, inout attr_buf, 44u8) }
+        attr_emitted = true
+        bbuf_lit(inout a, inout attr_buf, "{\"caller\":")
+        json_push_str(inout a, inout attr_buf, fn_nm)
+        field(inout a, inout attr_buf, ",\"callerSelfNs\":", f_self)
+        field(inout a, inout attr_buf, ",\"callerCalls\":", calls)
+        bbuf_lit(inout a, inout attr_buf, ",\"callees\":[")
+        ki = 0usize
+        while ki < inl.len {
+          if ki > 0usize { bbuf_push(inout a, inout attr_buf, 44u8) }
+          let csid = u32vec_get(inl, ki)
+          let cfi = to_usize(sym_get(p, csid).a)
+          bbuf_lit(inout a, inout attr_buf, "{\"name\":")
+          json_push_str(inout a, inout attr_buf, bt_fn_name(it, ast, p, csid))
+          if extra.two_pass && cfi < n {
+            field(inout a, inout attr_buf, ",\"pass1Calls\":", load_u64(extra.p1_counts, cfi * 8usize))
+          } else if extra.has_pgo_counts && cfi < n {
+            field(inout a, inout attr_buf, ",\"pgoCalls\":", load_u64(extra.p1_counts, cfi * 8usize))
+          }
+          bbuf_push(inout a, inout attr_buf, 125u8)
+          ki += 1usize
+        }
+        bbuf_lit(inout a, inout attr_buf, "]}")
+      }
+    }
+    bbuf_lit(inout a, inout b, "]}")
   }
-  bbuf_lit(inout a, inout b, "]}\n")
+  bbuf_lit(inout a, inout b, "],\"inlined_attribution\":[")
+  bbuf_append(inout a, inout b, attr_buf.ptr, attr_buf.len)
+  bbuf_push(inout a, inout b, 93u8)
+  if extra.two_pass {
+    var p2_wall = 0u64
+    if stop >= start { p2_wall = stop - start }
+    let p2_calls = compute_total_calls(data, n)
+    var inl_fns = bbuf_new(inout a, 128usize)
+    var inl_fn_emitted = false
+    var fi: USize = 0usize
+    while fi < n {
+      let fsid = u32vec_get(p.all_fns, fi)
+      let c1 = load_u64(extra.p1_counts, fi * 8usize)
+      let c2 = load_u64(data, (fi + 1usize) * 8usize)
+      if extra.has_inline_flags && load_u8(extra.inline_flags, to_usize(fsid)) != 0u8 && c1 > 0u64 && c2 < c1 {
+        if inl_fn_emitted { bbuf_push(inout a, inout inl_fns, 44u8) }
+        inl_fn_emitted = true
+        json_push_str(inout a, inout inl_fns, bt_fn_name(it, ast, p, fsid))
+      }
+      fi += 1usize
+    }
+    bbuf_lit(inout a, inout b, ",\"two_pass\":true,\"two_pass_summary\":{\"pass1WallNs\":")
+    bbuf_u64_dec(inout a, inout b, extra.p1_wall_ns)
+    field(inout a, inout b, ",\"pass2WallNs\":", p2_wall)
+    field(inout a, inout b, ",\"pass1Calls\":", extra.p1_total_calls)
+    field(inout a, inout b, ",\"pass2Calls\":", p2_calls)
+    bbuf_lit(inout a, inout b, ",\"inlined_functions\":[")
+    bbuf_append(inout a, inout b, inl_fns.ptr, inl_fns.len)
+    bbuf_lit(inout a, inout b, "]},\"inlined_functions\":[")
+    bbuf_append(inout a, inout b, inl_fns.ptr, inl_fns.len)
+    bbuf_push(inout a, inout b, 93u8)
+  }
+  bbuf_lit(inout a, inout b, "}\n")
   b
 }
 
@@ -552,9 +665,104 @@ fn resolve_trace_limit(opt_limit: USize) unsafe -> USize {
   TRACE_LIMIT
 }
 
+fn reset_local_stack_offs(ref p: Program) unsafe -> Unit {
+  var sid: U32 = 1u32
+  while sid < p.sym_count {
+    let s = sym_get(p, sid)
+    if s.kind == SK_LOCAL || s.kind == SK_PARAM {
+      sym_set_stack_off(p, sid, 0i32)
+    }
+    sid += 1u32
+  }
+}
+
+struct ProfileRun {
+  ok: Bool
+  err_rc: Int
+  rc: Int
+  counts: RawPtr
+  records: RawPtr
+}
+
+fn exec_profile_pass(
+  inout a: Arena, ref it: Interner, inout de: DiagEngine, ref ast: Ast, ref p: Program,
+  options: CodegenOpts, limit: USize, target: Str, arg_start: USize, quiet_stdout: Bool
+) unsafe io -> ProfileRun {
+  let n = p.all_fns.len
+  let size = trace_bytes_limit(n, limit)
+  let title = str_lit("sweat-trace")
+  /* Linux x86-64 only. Seal the dimensions of the anonymous backing file
+     before exec. The generated entry point maps and immediately closes it. */
+  let fd = syscall(319, title.ptr, 2)
+  if fd < 3 || syscall(77, fd, size) != 0 || syscall(SYS_FCNTL, fd, 1033, 7) != 0 {
+    close_fd(fd)
+    write_lit(2, "sweat: cannot create sealed profile buffer\n")
+    return ProfileRun(ok: false, err_rc: 2, rc: 0, counts: ptr_from_int(0usize), records: ptr_from_int(0usize))
+  }
+  var stg_path = bbuf_new(inout a, 128usize)
+  let tdir = tmp_dir_prefix(inout a)
+  bbuf_str(inout a, inout stg_path, tdir)
+  bbuf_lit(inout a, inout stg_path, "sweat-profile")
+  bbuf_push(inout a, inout stg_path, 0u8)
+  let staged = stage_output(inout a, Str(ptr: stg_path.ptr, len: stg_path.len - 1usize))
+  if staged.dir_fd < 0 {
+    close_fd(fd)
+    write_lit(2, "sweat: cannot stage profile executable\n")
+    return ProfileRun(ok: false, err_rc: 2, rc: 0, counts: ptr_from_int(0usize), records: ptr_from_int(0usize))
+  }
+  var opts = options
+  opts.trace_fd = fd
+  opts.trace_limit = limit
+  let ok = codegen_emit_elf(inout a, it, inout de, ast, p, staged.file.ptr, opts)
+  diag_flush(de, 2)
+  let exe = open_program(staged.file)
+  discard_output(staged)
+  if !ok || de.error_count != 0u32 || exe < 0 {
+    close_fd(exe)
+    close_fd(fd)
+    write_lit(2, "sweat: cannot build profile executable\n")
+    return ProfileRun(ok: false, err_rc: 1, rc: 0, counts: ptr_from_int(0usize), records: ptr_from_int(0usize))
+  }
+  let args = arena_calloc(inout a, (argc() - arg_start + 2usize) * 8usize)
+  var prog_arg0 = staged.file
+  if target.len > 0usize { prog_arg0 = target }
+  store_u64(args, 0usize, to_u64(int_from_ptr(prog_arg0.ptr)))
+  var i = arg_start
+  while i < argc() {
+    store_u64(args, (i - arg_start + 1usize) * 8usize, to_u64(int_from_ptr(argv(i))))
+    i += 1usize
+  }
+  var rc = 0
+  if quiet_stdout {
+    rc = exec_wait_quiet(inout a, exe, staged.file.ptr, args)
+  } else {
+    rc = exec_wait(inout a, exe, staged.file.ptr, args)
+  }
+  close_fd(exe)
+  let header = trace_header_bytes(n)
+  let counts = arena_alloc(inout a, header)
+  var got = read_exact(fd, counts, header)
+  var records = counts
+  if got {
+    let total = load_u64(counts, 0usize)
+    var count = limit
+    if total <= to_u64(limit) { count = to_usize(total) }
+    records = arena_alloc(inout a, count * 64usize)
+    got = read_exact(fd, records, count * 64usize)
+  }
+  close_fd(fd)
+  if !got || load_u64(counts, 0usize) == 0u64 {
+    write_lit(2, "sweat: no profile data recorded\n")
+    var erc = 2
+    if rc != 0 { erc = rc }
+    return ProfileRun(ok: false, err_rc: erc, rc: rc, counts: counts, records: records)
+  }
+  ProfileRun(ok: true, err_rc: 0, rc: rc, counts: counts, records: records)
+}
+
 pub fn run_profile(
   inout a: Arena, ref it: Interner, inout de: DiagEngine, ref ast: Ast, ref p: Program,
-  options: CodegenOpts, dest: Str, train: Str, timeline: Bool, studio: Bool,
+  options: CodegenOpts, dest: Str, train: Str, timeline: Bool, studio: Bool, two_pass: Bool,
   target: Str, arg_start: USize
 ) unsafe io -> Int {
   let n = p.all_fns.len
@@ -568,67 +776,117 @@ pub fn run_profile(
     return 2
   }
   let limit = resolve_trace_limit(options.trace_limit)
-  let size = trace_bytes_limit(n, limit)
-  let title = str_lit("sweat-trace")
-  /* Linux x86-64 only. Seal the dimensions of the anonymous backing file
-     before exec. The generated entry point maps and immediately closes it. */
-  let fd = syscall(319, title.ptr, 2)
-  if fd < 3 || syscall(77, fd, size) != 0 || syscall(SYS_FCNTL, fd, 1033, 7) != 0 {
-    close_fd(fd)
-    write_lit(2, "sweat: cannot create sealed profile buffer\n")
-    return 2
+
+  if two_pass {
+    /* Pass 1: Call-count collection without inlining so even small hot helpers
+       receive accurate call counts before Pass 2 inlines them. */
+    var opts1 = options
+    opts1.no_inline = true
+    opts1.pgo_counts = str_empty()
+    let r1 = exec_profile_pass(inout a, it, inout de, ast, p, opts1, limit, target, arg_start, true)
+    if !r1.ok { return r1.err_rc }
+    if r1.rc != 0 {
+      let ex_fail = ReportExtra(
+        inline_flags: ptr_from_int(0usize),
+        has_inline_flags: false,
+        two_pass: false,
+        p1_counts: ptr_from_int(0usize),
+        has_pgo_counts: false,
+        p1_wall_ns: 0u64,
+        p1_total_calls: 0u64
+      )
+      var bf = report(inout a, it, ast, p, r1.counts, r1.records, r1.rc, timeline || studio, limit, ex_fail)
+      if studio { bf = studio_page(inout a, bf) }
+      if !publish(inout a, dest, bf) {
+        write_lit(2, "sweat: cannot write profile report\n")
+        return 2
+      }
+      write_lit(2, "sweat: wrote ")
+      write_str(2, dest)
+      write_lit(2, "\n")
+      return r1.rc
+    }
+    let p1_wall = compute_wall_ns(r1.counts, r1.records, limit)
+    let p1_calls = compute_total_calls(r1.counts, n)
+    let p1_counts_ptr = ptr_add(r1.counts, 8usize)
+    let p1_pgo = Str(ptr: p1_counts_ptr, len: n * 8usize)
+
+    /* Pass 2: Rebuild with Pass 1 PGO counts active so hot callees are inlined,
+       then measure post-inlining execution timings and remaining direct calls. */
+    reset_local_stack_offs(p)
+    var opts2 = options
+    opts2.no_inline = false
+    opts2.pgo_counts = p1_pgo
+    let r2 = exec_profile_pass(inout a, it, inout de, ast, p, opts2, limit, target, arg_start, false)
+    if !r2.ok { return r2.err_rc }
+    var inl_flags2 = ptr_from_int(0usize)
+    var has_inl2 = false
+    if opts2.opt_enabled {
+      inl_flags2 = opt_analyze_inlines_pgo(inout a, ast, p, opts2.pgo_counts)
+      has_inl2 = true
+    }
+    let ex2 = ReportExtra(
+      inline_flags: inl_flags2,
+      has_inline_flags: has_inl2,
+      two_pass: true,
+      p1_counts: p1_counts_ptr,
+      has_pgo_counts: true,
+      p1_wall_ns: p1_wall,
+      p1_total_calls: p1_calls
+    )
+    var b2 = report(inout a, it, ast, p, r2.counts, r2.records, r2.rc, timeline || studio, limit, ex2)
+    if studio { b2 = studio_page(inout a, b2) }
+    if !publish(inout a, dest, b2) {
+      write_lit(2, "sweat: cannot write profile report\n")
+      return 2
+    }
+    write_lit(2, "sweat: wrote ")
+    write_str(2, dest)
+    write_lit(2, "\n")
+    if r2.rc == 0 && train.len > 0usize {
+      /* Preserve Pass 1 call counts for functions inlined away in Pass 2 so
+         subsequent `sweat build --pgo` still inlines them; use Pass 2 counts
+         for non-inlined functions. */
+      let merged = arena_calloc(inout a, n * 8usize)
+      var mi: USize = 0usize
+      while mi < n {
+        let fsid = u32vec_get(p.all_fns, mi)
+        let c1 = load_u64(p1_counts_ptr, mi * 8usize)
+        let c2 = load_u64(r2.counts, (mi + 1usize) * 8usize)
+        var final_c = c2
+        if has_inl2 && load_u8(inl_flags2, to_usize(fsid)) != 0u8 && c1 > c2 {
+          final_c = c1
+        }
+        store_u64(merged, mi * 8usize, final_c)
+        mi += 1usize
+      }
+      if !save_pgo(inout a, it, ast, p, train, merged) {
+        write_lit(2, "sweat: cannot write PGO counters\n")
+        return 2
+      }
+    }
+    return r2.rc
   }
-  var stg_path = bbuf_new(inout a, 128usize)
-  let tdir = tmp_dir_prefix(inout a)
-  bbuf_str(inout a, inout stg_path, tdir)
-  bbuf_lit(inout a, inout stg_path, "sweat-profile")
-  bbuf_push(inout a, inout stg_path, 0u8)
-  let staged = stage_output(inout a, Str(ptr: stg_path.ptr, len: stg_path.len - 1usize))
-  if staged.dir_fd < 0 {
-    close_fd(fd)
-    write_lit(2, "sweat: cannot stage profile executable\n")
-    return 2
+
+  let run1 = exec_profile_pass(inout a, it, inout de, ast, p, options, limit, target, arg_start, false)
+  if !run1.ok { return run1.err_rc }
+  var inl_flags = ptr_from_int(0usize)
+  var has_inl = false
+  if options.opt_enabled && !options.no_inline {
+    inl_flags = opt_analyze_inlines_pgo(inout a, ast, p, options.pgo_counts)
+    has_inl = true
   }
-  var opts = options
-  opts.trace_fd = fd
-  opts.trace_limit = limit
-  let ok = codegen_emit_elf(inout a, it, inout de, ast, p, staged.file.ptr, opts)
-  diag_flush(de, 2)
-  let exe = open_program(staged.file)
-  discard_output(staged)
-  if !ok || de.error_count != 0u32 || exe < 0 {
-    close_fd(exe)
-    close_fd(fd)
-    write_lit(2, "sweat: cannot build profile executable\n")
-    return 1
-  }
-  let args = arena_calloc(inout a, (argc() - arg_start + 2usize) * 8usize)
-  let prog_arg0 = if target.len > 0usize { target } else { staged.file }
-  store_u64(args, 0usize, to_u64(int_from_ptr(prog_arg0.ptr)))
-  var i = arg_start
-  while i < argc() {
-    store_u64(args, (i - arg_start + 1usize) * 8usize, to_u64(int_from_ptr(argv(i))))
-    i += 1usize
-  }
-  let rc = exec_wait(inout a, exe, staged.file.ptr, args)
-  close_fd(exe)
-  let header = trace_header_bytes(n)
-  let counts = arena_alloc(inout a, header)
-  var got = read_exact(fd, counts, header)
-  var records = counts
-  if got {
-    let total = load_u64(counts, 0usize)
-    let count = if total > to_u64(limit) { limit } else { to_usize(total) }
-    records = arena_alloc(inout a, count * 64usize)
-    got = read_exact(fd, records, count * 64usize)
-  }
-  close_fd(fd)
-  if !got || load_u64(counts, 0usize) == 0u64 {
-    write_lit(2, "sweat: no profile data recorded\n")
-    if rc != 0 { return rc }
-    return 2
-  }
-  var b = report(inout a, it, ast, p, counts, records, rc, timeline || studio, limit)
+  let has_pgo = options.pgo_counts.len >= n * 8usize && n > 0usize
+  let ex1 = ReportExtra(
+    inline_flags: inl_flags,
+    has_inline_flags: has_inl,
+    two_pass: false,
+    p1_counts: options.pgo_counts.ptr,
+    has_pgo_counts: has_pgo,
+    p1_wall_ns: 0u64,
+    p1_total_calls: 0u64
+  )
+  var b = report(inout a, it, ast, p, run1.counts, run1.records, run1.rc, timeline || studio, limit, ex1)
   if studio { b = studio_page(inout a, b) }
   if !publish(inout a, dest, b) {
     write_lit(2, "sweat: cannot write profile report\n")
@@ -637,11 +895,11 @@ pub fn run_profile(
   write_lit(2, "sweat: wrote ")
   write_str(2, dest)
   write_lit(2, "\n")
-  if rc == 0 && train.len > 0usize && !save_pgo(inout a, it, ast, p, train, ptr_add(counts, 8usize)) {
+  if run1.rc == 0 && train.len > 0usize && !save_pgo(inout a, it, ast, p, train, ptr_add(run1.counts, 8usize)) {
     write_lit(2, "sweat: cannot write PGO counters\n")
     return 2
   }
-  rc
+  run1.rc
 }
 
 /* =========================================================================

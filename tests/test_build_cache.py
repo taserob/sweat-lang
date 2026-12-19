@@ -166,6 +166,25 @@ def check(compiler, root):
     assert "cache hit" in build() and "cache hit" in build("--features=fast")
     assert not list(cache.rglob(".sweat-build-*"))
 
+    # Desktop runtime targets (macOS ARM64 & Windows x64) support Tier-1 raw and
+    # Tier-2 AST caching and isolate minimal vs --desktop-runtime outputs.
+    desktop_src = root / "desktop.swt"
+    desktop_src.write_text('fn main() io { print("desktop-cache\\n") }\n')
+    for target in ("macos-aarch64", "windows-x64"):
+        min_out = root / f"min-{target}"
+        rt_out = root / f"rt-{target}"
+        assert "cache hit" not in build("--target", target, "--incremental", target=desktop_src, dest=min_out)
+        assert "cache hit" not in build("--target", target, "--desktop-runtime", "--incremental", target=desktop_src, dest=rt_out)
+        min_bytes = min_out.read_bytes()
+        rt_bytes = rt_out.read_bytes()
+        assert min_bytes != rt_bytes, f"{target} desktop-runtime output collided with minimal output"
+        assert "cache hit" in build("--target", target, "--desktop-runtime", "--incremental", target=desktop_src, dest=rt_out)
+        assert rt_out.read_bytes() == rt_bytes
+        desktop_src.write_text('fn main() io { print("desktop-cache\\n") } // trivia\n')
+        assert "cache hit ast" in build("--target", target, "--desktop-runtime", "--incremental", target=desktop_src, dest=rt_out)
+        assert rt_out.read_bytes() == rt_bytes
+        desktop_src.write_text('fn main() io { print("desktop-cache\\n") }\n')
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

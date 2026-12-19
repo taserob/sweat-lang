@@ -330,7 +330,8 @@ def check_workflows(env: dict[str, str]) -> None:
             (root / "sweat.json").unlink()
             listing = tool_text(proc, "sweat_test", path="report", list=True)
             check("mcp lists tests without execution", "parallel reduction" in listing)
-            for tool, args in (("sweat_test", {}), ("sweat_run", {}), ("sweat_bench", {}),
+            for tool, args in (("sweat_test", {}), ("sweat_simulate", {"mode": "bfs"}),
+                               ("sweat_run", {}), ("sweat_bench", {}),
                                ("sweat_spack_build", {"output": "app.oci"}),
                                ("sweat_motion_preview", {"output": "preview.mp4"})):
                 denied = mcp_tool(proc, tool, path="report", **args)
@@ -459,7 +460,7 @@ def main() -> int:
         r_tools = mcp_exchange(proc, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
         tnames = {t["name"] for t in r_tools["result"]["tools"]}
         tools = r_tools["result"]["tools"]
-        check("mcp advertises 49 distinct tools", len(tnames) == len(tools) == 49)
+        check("mcp advertises 51 distinct tools", len(tnames) == len(tools) == 51)
         check("all manifest tools advertised exactly once", tnames == set(manifest["tools"]) and
               len(manifest["tools"]) == len(tnames))
         check("mcp tool schemas declare every required argument",
@@ -467,10 +468,13 @@ def main() -> int:
                   set(t["inputSchema"].get("required", [])) <= t["inputSchema"]["properties"].keys()
                   for t in tools))
         properties = {t["name"]: t["inputSchema"]["properties"] for t in r_tools["result"]["tools"]}
-        check("mcp exposes build, test and SDK workflow options",
+        check("mcp exposes build, test, simulate, gate and SDK workflow options",
               {"incremental", "target", "output", "emit_obj", "desktop_runtime"} <= properties["sweat_build"].keys()
               and "backend" in properties["sweat_motion_preview"]
-              and {"list", "filter"} <= properties["sweat_test"].keys()
+              and {"list", "filter", "check_leaks"} <= properties["sweat_test"].keys()
+              and "strict_security" in properties["sweat_lint"]
+              and {"mode", "trace_file", "strict_state", "max_states", "max_depth", "jobs", "check_deadlock", "plant_bug", "html"} <= properties["sweat_simulate"].keys()
+              and {"forbid_unsafe", "strict_security", "check_leaks", "simulate_mode", "max_bytes", "targets"} <= properties["sweat_gate"].keys()
               and {"query", "available_only"} <= properties["sweat_tools"].keys()
               and {"path", "output", "platform", "tag"} <= properties["sweat_spack_pack"].keys())
         targets = properties["sweat_verify"]["targets"]
@@ -724,9 +728,97 @@ fn main() -> Unit {}
         proc.wait(timeout=10)
     check_subprocesses(env)
     check_workflows(env)
+    check_simulate(env)
 
     print(f"\nResult: {passed}/{passed + failed} passed, {failed} failed")
     return 0 if failed == 0 else 1
+
+
+def check_simulate(base_env: dict[str, str]) -> None:
+    env = dict(base_env)
+    env["SWEAT_MCP_EXEC"] = "1"
+    env["SWEAT_MCP_ROOT"] = str(ROOT)
+    with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="sweat_mcp_sim_") as td:
+        tmp = Path(td)
+        trace_ok = tmp / "sqlite.jsonl"
+        emitted = subprocess.run(
+            [str(SWEAT), "test", "--simulate", "examples/sim-sqlite-tx", "--emit-trace", str(trace_ok)],
+            cwd=ROOT, capture_output=True, text=True, timeout=60,
+        )
+        check("mcp sim fixture emits live sqlite trace", emitted.returncode == 0 and trace_ok.is_file(), emitted.stderr)
+        trace_drift = tmp / "sqlite-drift.jsonl"
+        trace_drift.write_text(trace_ok.read_text().replace('"visible_a":10', '"visible_a":999', 1))
+        html_out = tmp / "bfs.html"
+        saved_ce = tmp / "counterexample.jsonl"
+
+        with subprocess.Popen([MCP], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
+            sim_counter = tool_json(proc, "sweat_simulate", path="examples/sim-counter", mode="simulate", exhaustive=True)
+            check("mcp sweat_simulate runs Model exhaustive check",
+                  sim_counter["operation"] == "test" and sim_counter["status"] == "pass" and sim_counter["runs"] == 6)
+
+            bfs_ok = tool_json(proc, "sweat_simulate", path="examples/sim-sqlite-tx", mode="bfs",
+                               check_deadlock=True, jobs=2, max_states=1000, max_depth=32)
+            check("mcp sweat_simulate runs StateModel BFS pass",
+                  bfs_ok["operation"] == "bfs" and bfs_ok["status"] == "pass" and bfs_ok["statesVisited"] == 45)
+
+            bfs_bug = tool_json(proc, "sweat_simulate", path="examples/sim-sqlite-tx", mode="bfs",
+                                plant_bug=True, html=str(html_out), save_trace=str(saved_ce))
+            check("mcp sweat_simulate returns structured BFS counterexample, HTML report and saved JSONL trace",
+                  bfs_bug["status"] == "fail" and bfs_bug["failure"]["shortestSteps"] == 3
+                  and html_out.is_file() and "<script" not in html_out.read_text()
+                  and saved_ce.is_file())
+
+            replay_ce = tool_json(proc, "sweat_simulate", path="examples/sim-sqlite-tx", mode="trace",
+                                  trace_file=str(saved_ce), strict_state=True)
+            check("mcp sweat_simulate replays saved BFS counterexample against fixed model",
+                  replay_ce["status"] == "fail" and replay_ce["failure"]["kind"] == "state_mismatch"
+                  and replay_ce["failure"]["line"] == 4 and replay_ce["failure"]["field"] == "visible_a")
+
+            tr_pass = tool_json(proc, "sweat_simulate", path="examples/sim-sqlite-tx", mode="trace",
+                                trace_file=str(trace_ok), strict_state=True)
+            check("mcp sweat_simulate validates live JSONL trace",
+                  tr_pass["operation"] == "trace" and tr_pass["status"] == "pass" and tr_pass["stepsValidated"] == 17)
+
+            tr_fail = tool_json(proc, "sweat_simulate", path="examples/sim-sqlite-tx", mode="trace",
+                                trace_file=str(trace_drift), strict_state=True)
+            check("mcp sweat_simulate pinpoints trace field divergence",
+                  tr_fail["status"] == "fail" and tr_fail["failure"]["kind"] == "state_mismatch"
+                  and tr_fail["failure"]["line"] == 3 and tr_fail["failure"]["field"] == "visible_a")
+
+            check("mcp sweat_simulate rejects mixed BFS and trace options",
+                  mcp_tool(proc, "sweat_simulate", path="examples/sim-sqlite-tx", mode="bfs", trace_file=str(trace_ok))["isError"])
+            check("mcp sweat_simulate confines trace_file to SWEAT_MCP_ROOT",
+                  mcp_tool(proc, "sweat_simulate", path="examples/sim-sqlite-tx", mode="trace", trace_file="/etc/hosts")["isError"])
+            check("mcp sweat_simulate refuses overwriting existing HTML output",
+                  mcp_tool(proc, "sweat_simulate", path="examples/sim-sqlite-tx", mode="bfs", html=str(html_out))["isError"])
+
+            gate_ok = tool_json(proc, "sweat_gate", path="examples/hello", max_bytes=1024, max_stack_bytes=4096,
+                                verify_codegen=True, strict_security=True)
+            check("mcp sweat_gate passes clean project within max_bytes and max_stack_bytes budgets",
+                  gate_ok["ok"] and gate_ok["budgetOk"] and gate_ok["bytes"] <= 1024
+                  and gate_ok["stages"]["check"]["ok"] and gate_ok["stages"]["lint"]["ok"]
+                  and gate_ok["stages"]["safetyAudit"]["ok"] and gate_ok["stages"]["test"]["ok"]
+                  and gate_ok["stages"]["stackDepth"]["ok"]
+                  and 0 < gate_ok["stages"]["stackDepth"]["maxStackBytes"] <= 4096)
+
+            gate_stack_over = tool_json(proc, "sweat_gate", path="examples/hello", max_stack_bytes=1)
+            check("mcp sweat_gate catches max_stack_bytes ceiling violation",
+                  not gate_stack_over["ok"] and not gate_stack_over["stages"]["stackDepth"]["ok"]
+                  and any("stack depth" in f for f in gate_stack_over["failures"]))
+
+            gate_over = tool_json(proc, "sweat_gate", path="examples/hello", max_bytes=500)
+            check("mcp sweat_gate catches max_bytes ceiling violation",
+                  not gate_over["ok"] and not gate_over["budgetOk"]
+                  and any("exceeds max_bytes" in f for f in gate_over["failures"]))
+
+            gate_bfs = tool_json(proc, "sweat_gate", path="examples/sim-sqlite-tx",
+                                 simulate_mode="bfs", check_deadlock=True, max_states=1000)
+            check("mcp sweat_gate runs combined check+lint+audit+test+bfs+build",
+                  gate_bfs["ok"] and gate_bfs["stages"]["simulate"]["ok"]
+                  and gate_bfs["stages"]["simulate"]["report"]["statesVisited"] == 45)
+
+            check("mcp sweat_gate confines path to SWEAT_MCP_ROOT",
+                  mcp_tool(proc, "sweat_gate", path="/etc/hosts")["isError"])
 
 
 if __name__ == "__main__":
