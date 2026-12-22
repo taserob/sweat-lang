@@ -30,6 +30,24 @@ state. The JSON file contains the final trial or the minimized failure,
 including the replay token. State snapshots can contain application data.
 Use a fresh file path for each report. Existing files are replaced.
 
+### Compare a new run with the saved trial
+
+```sh
+sweat test --simulate examples/sim-counter --replay-record counter.json --twice --json
+```
+
+This command uses the model ID, seed, fault setting and choice tape in
+the native JSON report. It checks each chosen action **before** applying
+it, then compares the snapshot and finally the failure name. A changed
+action or state gives the first differing zero-based step and exits 3.
+Reproducing the recorded lost update exits 1. Use `--replay TOKEN` when
+you want to change the fault setting or check a repair.
+
+Only the recorded path runs. For an incomplete search a passing replay
+covers that one path. The runner reads up to 64 MiB, 65,536 JSON nodes and
+4,096 steps. It accepts `--twice` and `--json` with `--replay-record` and
+writes no report files. The model still runs its own actions.
+
 ## Reproduce a stale write
 
 ```sh
@@ -53,7 +71,8 @@ It checks the final tape again. A bounded search may find a local minimum.
 | `--exhaustive` | Walk every path to the depth limit or an empty choice list at the same seed. An exhausted trial budget returns `incomplete`. |
 | `--no-shrink` | Keep the original failing tape. |
 | `--replay TOKEN` or `--shrink TOKEN` | Run the recorded path once or try to reduce its failure. Use the original fault setting. |
-| `--twice` | With `--replay`, reset and replay twice. Compare the chosen actions, resulting snapshots and failure name. Divergence is a runner error. |
+| `--replay-record FILE` | Check the final or minimized trial from a native `--record` report using its recorded fault setting. |
+| `--twice` | With either replay mode, reset and replay twice. Compare the chosen actions, resulting snapshots and failure name. Divergence is a runner error. |
 | `--max-trials N` | Candidate budget for shrinking, default 1,000, maximum 100,000. |
 | `--json`, `--record FILE`, `--html FILE` | Print JSON, save JSON or save a standalone interactive report. |
 
@@ -111,13 +130,17 @@ sweat test --simulate examples/sim-quic-conn --bfs --plant-bug --json
 | `--bfs` | Run explicit-state breadth-first exploration (default when `--trace` is omitted). |
 | `--max-states N` | Visited-state budget, default 100,000, maximum 10,000,000. Exceeding it exits 2 (`incomplete`). |
 | `--max-depth N` | Maximum BFS depth, default 64, maximum 4,096. Unvisited successors past the bound exit 2 (`incomplete`). |
-| `--jobs N` | Worker threads for frontier expansion, default 1, maximum 64. Output and shortest traces are deterministic across worker counts. |
+| `--jobs N` | Worker threads for frontier expansion, default 1, maximum 64. The trace and counts match a serial search. Work done speculatively past a failure is excluded. |
 | `--check-deadlock` | Fail with `kind: "deadlock"` when a state has empty `actions(state)` and `is_terminal(state)` is false. |
 | `--plant-bug` / `--fixed` | Select the fault-injected or fixed model variant. |
 | `--trace FILE` | Replay and validate a real-execution JSONL trace file against the model. |
 | `--strict-state` | With `--trace`, require logged `"state"` objects to contain the exact key set of `encode(state)` instead of subset matching. |
 | `--save-trace FILE` | In BFS mode, save the initial state and shortest counterexample trace as JSONL compatible with `--trace`. |
 | `--json`, `--record FILE`, `--html FILE` | Print JSON, save JSON or save an offline CSP-hardened HTML timeline. |
+
+Report paths (`--record`, `--html`, `--save-trace`) must name distinct files.
+Existing symlink/hard-link aliases and lexical aliases (`./`, `..`,
+relative/absolute paths) are rejected before writing.
 
 ## Real-execution trace validation (`--trace`)
 
@@ -149,6 +172,18 @@ checks `model.check(next)` and compares logged `"state"` fields against
 1-based line number, divergence kind (`init_mismatch`, `disabled_action`,
 `invariant_violation` or `state_mismatch`), action name, field name and
 expected vs. actual values. Malformed JSONL or I/O errors exit with status 3.
+
+The input limit is 64 MiB and 1,000,000 physical lines. Each line may
+contain up to 1 MiB and 16,384 JSON nodes. Blank lines count toward the
+line limit and line numbers, but are skipped when counting records.
+The default text summary validates one record at a time from the bounded
+input file. It retains the counters and first divergence. Request `--json`,
+`--record` or `--html` to keep a timeline, subject to the 16 MiB report
+budget; an HTML-only report uses the same 16 MiB step-row budget and fails
+with `HTML report exceeds 16 MiB`. Input and report paths must name distinct
+files: lexical aliases (`./`, `..`, relative/absolute) and existing
+symlink or hard-link aliases are rejected before writing, leaving the input
+unchanged. Report outputs must also be distinct from each other.
 
 AI agents connected to `sweat-mcp` (with `SWEAT_MCP_EXEC=1`) can run `Model`
 simulations, `StateModel` BFS checks and JSONL trace validations directly via

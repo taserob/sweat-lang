@@ -71,6 +71,14 @@ def formats(exe, work):
         plain = run(exe, option, '--static', source)
         assert '<script' not in plain and 'A&lt;/div&gt;&lt;script&gt;' in plain
         assert plain == run(exe, '--static', option, '-', data=source.read_bytes())
+        # Repeated prefixes may switch between a quoted measurement, an
+        # ordinary number and a multiline label. Label widths can change too.
+        same = [('ABC', 'D', 1), ('ABC', 'D', 2.5), ('A', 'BCD', 3),
+                ('A', 'BCD', 4), ('ABC', 'D', 5), ('ABC', 'D\nE', 6)]
+        data = encode(same, sep).replace(b'2.5', b'"2.5"')
+        check(same, run(exe, option, '-', data=data))
+        zero = encode([('A', 'B', '-0.00')], sep)
+        assert run(exe, option, '-', data=zero) == run(exe, option, '-', data=zero.replace(b'-0.00', b'0'))
         run(exe, option, source, work)
         assert dataset((work / 'index.html').read_text()) == dataset(file_page)
         assert (work / 'chart.js').is_file() and (work / 'chart.css').is_file()
@@ -78,16 +86,36 @@ def formats(exe, work):
     # Cross several input buffers, including an unterminated final record.
     rows = [(f'City {i%17}', f'Day {i%5}', (i%81-40)/8) for i in range(20000)]
     check(rows, run(exe, '--csv', '-', data=encode(rows)[:-2]))
+    # Both tags and lengths agree. Only a byte in the middle of each
+    # label distinguishes the cache entries, across multiple machine words.
+    labels = ['é' + 'a' * 63 + c + 'x' * 65 for c in ('東', '京')]
+    rows = [(labels[a], labels[b], i + 1)
+            for i, (a, b) in enumerate([(0, 0), (0, 1), (1, 1), (0, 0), (0, 0)])]
+    check(rows, run(exe, '--csv', '-', data=encode(rows)))
+    check(rows, run(exe, '--tsv', '-', data=encode(rows, '\t', quoted=True)))
+    # The first fill is exactly 64 KiB plus room for CRLF. An incomplete
+    # second record must never acquire a digit or newline from stale storage.
+    block = b'A,B,1\n' + b'\n' * (65538 - 6)
+    check([('A', 'B', 1)], run(exe, '--csv', '-', data=block))
+    check([('A', 'B', 1), ('B', 'C', 2)], run(exe, '--csv', '-', data=block + b'B,C,2'))
+    run(exe, '--csv', '-', data=block + b'B,C,', invalid=True)
     # Put every byte of the multibyte label, doubled quote and CRLF on a boundary.
     split = [('東京"\r\nA', 'B,é', '-4.25')]
     for i in range(1, len(encode(split)) + 1):
-        data = b'\n' * (65536 - i) + encode(split)
+        data = b'\n' * (65538 - i) + encode(split)
         check(split, run(exe, '--csv', '-', data=data))
     sample = EXAMPLE / 'orders.json'
     assert run(exe, '-', data=sample.read_bytes()) == run(exe, sample)
 
 
 def rejects(exe, work):
+    # A slot hit must compare all bytes before skipping label validation.
+    for bad in (b'\x00', b'\xc0\x80', b'\xed\xa0\x80', b'\xf4\x90\x80\x80'):
+        label = b'x' * 64 + b'A' * len(bad) + b'xy'
+        invalid_label = b'x' * 64 + bad + b'xy'
+        for row in ((invalid_label, label), (label, invalid_label)):
+            data = b','.join((label, label, b'1\n')) + b','.join((*row, b'2'))
+            run(exe, '--csv', '-', data=data, invalid=True)
     for args in [('--csv',), ('--csv', '--tsv', '-'), ('--csv', '--static', '-', work),
                  ('--csv', '--csv', '-'), ('--tsv', '--ndjson', '-'), ('--csv', work / 'missing')]:
         run(exe, *args, invalid=True)
@@ -103,6 +131,9 @@ def rejects(exe, work):
         run(exe, '--csv', '-', data=data, invalid=True)
     run(exe, '--tsv', '-', data=b'A,B,1', invalid=True)
     run(exe, '--csv', '-', data=b'A\tB\t1', invalid=True)
+    for tail in (b'A,B', b'A,B,', b'A,B,"1"2', b'A,B,2,3', b'A;B,4',
+                 b'A,B,2e-', b'A,B,' + b'0' * 257, b'A\rB,3'):
+        run(exe, '--csv', '-', data=b'A,B,1\n' + tail, invalid=True)
     run(exe, '--csv', '-', work, data=b'A,B,1\nA,B,!', invalid=True)
     assert not (work / 'index.html').exists()
 

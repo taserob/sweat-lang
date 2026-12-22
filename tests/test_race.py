@@ -135,9 +135,11 @@ test "safe publication" {
   let t = Thread.start(fn() -> Int {
     b.set(42)
     ready.store(1)
+    ready.futex_wake(1)
     1
   })
-  while ready.load() != 1 {}
+  /* Keep waiting loads bounded when the publisher is preempted. */
+  while ready.load() != 1 { ready.futex_wait(0) }
   assert b.get() == 42
   assert ready.compare_exchange(1, 2)
   assert !ready.compare_exchange(1, 3)

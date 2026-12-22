@@ -1,14 +1,16 @@
 module sweatc.sys_eff
 
-use std.rt (load_u8, store_u8, to_u32, to_usize)
-use sweatc.mem (Arena, U32Vec, arena_calloc, u32vec_get, u32vec_push)
+use std.rt (load_u8, store_u8, ptr_from_int, to_u8, to_u64, to_u32, to_usize)
+use sweatc.codegen_plan (DeferredLabels, TypeHelpers, VTables)
+use sweatc.sys (is_null)
+use sweatc.mem (Arena, memcpy_raw, Interner, U32Vec, arena_calloc, u32vec_new, u32vec_get, u32vec_push, u32vec_set)
 use sweatc.ast (
-  Ast, Node, ast_get, ast_list_len, ast_list_item,
-  NK_FN, NK_EXPORT, NK_MEMBER, NK_TEST, NK_FN_BODY, NK_CONTRACT,
+  Ast, Node, ast_get, ast_kind, ast_list_len, ast_list_item,
+  NK_FN, NK_EXPORT, NK_MEMBER, NK_FN_BODY, NK_CONTRACT,
   CONTRACT_REQUIRES, CONTRACT_ENSURES,
   NK_PAT_BIND,
   NK_ST_LET, NK_ST_VAR, NK_ST_RET, NK_ST_FAIL, NK_ST_BREAK, NK_ST_CONT, NK_ST_ASSERT, NK_ST_ASSIGN, NK_ST_EXPR,
-  NK_EX_BOOL, NK_EX_IDENT, NK_EX_SELF, NK_EX_OLD, NK_EX_ARRAY, NK_EX_TUPLE, NK_EX_INOUT_P,
+  NK_EX_INT, NK_EX_BOOL, NK_EX_IDENT, NK_EX_SELF, NK_EX_RESULT, NK_EX_OLD, NK_EX_ARRAY, NK_EX_TUPLE, NK_EX_INOUT_P,
   NK_EX_UNARY, NK_EX_BINARY, NK_EX_RANGE, NK_EX_CALL, NK_EX_ARG, NK_EX_INDEX, NK_EX_FIELD,
   NK_EX_TURBO, NK_EX_TRY, NK_EX_CLOS, NK_EX_IF, NK_EX_MATCH, NK_EX_ARM, NK_EX_WHILE,
   NK_EX_FOR, NK_EX_LOOP, NK_EX_SCOPE, NK_EX_WITH, NK_EX_SELECT, NK_EX_SELARM, NK_EX_UNSAFE,
@@ -17,20 +19,20 @@ use sweatc.ast (
   PMODE_REF, PMODE_INOUT, BIN_EQ, BIN_NE, UN_SPAWN
 )
 use sweatc.types (
-  Program, sym_get, sym_abi_ret_ty, ty_get, field_get, var_get, fparam_get, meta_get, meth_get, cap_outer,
+  Program, sym_get, sym_body_node, sym_abi_ret_ty, ty_get, field_get, var_get, fparam_get, meta_get, call_intrinsic, meth_get, cap_ty, cap_outer, mod_get,
   TK_TY_STRUCT, TK_TY_ENUM, TK_TY_TUPLE, TK_TY_ARRAY, TK_TY_LIST, TK_TY_CHANNEL, TK_TY_MUTEX,
   TK_TY_SYNC_MUTEX, TK_TY_SYNC_CHANNEL, TK_TY_BOX, TK_TY_WEAK, TK_TY_FN, TK_TY_DYN, TK_TY_TASK,
-  TF_HAS_DROP, SK_FN, SK_EXTERN_FN, SK_LOCAL,
+  TF_HAS_DROP, TF_OPTION, SK_FN, SK_EXTERN_FN, SK_LOCAL,
   SF_EXPORT, SF_HAS_FAILS, SF_IS_CLOSURE, SF_CAPTURED_ENV, SF_CAPTURED_REF,
   SF_EFF_BODY, SF_EFF_OP, SF_COLD,
   SF_OVERALIGNED, SF_NAKED, SF_INTERRUPT, SF_PANIC_HANDLER, SF_GLOBAL_ALLOC, SF_GLOBAL_DEALLOC,
   MF_CONST_EVAL, MF_METHOD_CALL, MF_BUILTIN_METHOD, MF_CLOSURE_CALL, MF_DYN_COERCE, MF_DYN_CALL,
   MF_PROP_METHOD, MF_FN_REF, MF_BOX_DEREF, MF_ITER_FOR, MF_OP_OVERLOAD,
-  INTR_M_BOX_NEW, INTR_M_BOX_GET, INTR_M_BOX_SET, INTR_M_BOX_STRONG_COUNT, INTR_M_BOX_WEAK_COUNT,
+  INTR_NONE, INTR_M_BOX_NEW, INTR_M_BOX_GET, INTR_M_BOX_SET, INTR_M_BOX_STRONG_COUNT, INTR_M_BOX_WEAK_COUNT,
   INTR_M_TASK_JOIN, INTR_ADDR_OF, INTR_STR_PTR, INTR_FN_ADDR, INTR_LIKELY, INTR_UNLIKELY,
   ty_needs_drop
 )
-use sweatc.lang_ext (ty_find_drop_fn, ty_find_second_drop_fn)
+use sweatc.lang_ext (ty_find_drop_fn, ty_find_second_drop_fn, collect_zeroize_synth_callees)
 use sweatc.effects_meta (handle_info_get, fn_effs_count)
 use sweatc.baremetal (bm_attr_get_sec)
 
@@ -67,424 +69,419 @@ pub fn eff_const_bool(ref ast: Ast, ref p: Program, nid0: U32) unsafe -> I32 {
   -1i32
 }
 
-fn dce_mark_type_drops(ref ast: Ast, ref p: Program, reach: RawPtr, tid: U32, depth: U32, opt_enabled: Bool) unsafe -> Unit {
-  if tid == 0u32 || depth >= 16u32 || !ty_needs_drop(p, tid) {
-    return
+const DCE_INTR_WORDS: USize = 5usize
+
+// Direct dependency queries and transitive reachability share the same
+// edges. Set fold_branches only when the emitter also skips dead arms.
+struct CallWork {
+  seen: RawPtr
+  limit: USize
+  queue: U32Vec
+  fold_branches: Bool
+  wasm: Bool
+  type_seen: RawPtr
+  drop_types: U32Vec
+  // Allocated lazily for Wasm. Keep the backend's import and frame planning
+  // decisions out of the call graph by reporting the relevant node ids.
+  sites: U32Vec
+  intrinsics: [U64; DCE_INTR_WORDS]
+}
+
+fn call_work(ref p: Program, seen: RawPtr, queue: U32Vec, fold_branches: Bool) unsafe -> CallWork {
+  let empty = U32Vec(ptr: ptr_from_int(0usize), len: 0usize, cap: 0usize)
+  CallWork(seen: seen, limit: p.all_fns.len, queue: queue, fold_branches: fold_branches, wasm: false,
+           type_seen: ptr_from_int(0usize), drop_types: empty, sites: empty, intrinsics: [0u64; DCE_INTR_WORDS])
+}
+
+// Each intrinsic contributes the same import regardless of source location.
+// Report one site per known id. New ids outside the bitmap still reach Wasm.
+fn note_intrinsic(inout a: Arena, inout work: CallWork, intr: U32, nid: U32) unsafe -> Unit {
+  let word = to_usize(intr >> 6u32)
+  if word < DCE_INTR_WORDS {
+    let bit = 1u64 << to_u64(intr & 63u32)
+    if (work.intrinsics[word] & bit) != 0u64 { return }
+    work.intrinsics[word] = work.intrinsics[word] | bit
   }
+  u32vec_push(inout a, inout work.sites, nid)
+}
+
+fn dce_emit_target(inout a: Arena, inout work: CallWork, fn_idx: U32) unsafe -> Unit {
+  if to_usize(fn_idx) >= work.limit || load_u8(work.seen, to_usize(fn_idx)) != 0u8 { return }
+  store_u8(work.seen, to_usize(fn_idx), 1u8)
+  u32vec_push(inout a, inout work.queue, fn_idx)
+}
+
+// A drop hook can be arbitrarily deep, including behind a recursive Box.
+// Mark before enqueueing so each type is expanded at most once per walk.
+fn queue_drop_type(inout a: Arena, ref p: Program, inout work: CallWork, tid: U32) unsafe {
+  if tid == 0u32 || tid >= p.type_count { return }
+  if is_null(work.type_seen) {
+    work.type_seen = arena_calloc(inout a, (to_usize(p.type_count) + 7usize) / 8usize)
+  }
+  let slot = to_usize(tid >> 3u32)
+  let bit = 1u8 << to_u8(tid & 7u32)
+  let old = load_u8(work.type_seen, slot)
+  if (old & bit) != 0u8 { return }
+  store_u8(work.type_seen, slot, old | bit)
+  if ty_needs_drop(p, tid) { u32vec_push(inout a, inout work.drop_types, tid) }
+}
+
+fn expand_drop_type(inout a: Arena, ref p: Program, inout work: CallWork, tid: U32) unsafe {
   let ti = ty_get(p, tid)
   if (ti.flags & TF_HAS_DROP) != 0u32 {
     let dfn = ty_find_drop_fn(p, tid)
     if dfn != 0u32 {
-      eff_dce_mark_fn(ast, p, reach, sym_get(p, dfn).a, opt_enabled)
+      dce_emit_target(inout a, inout work, sym_get(p, dfn).a)
       let dfn2 = ty_find_second_drop_fn(p, tid, dfn)
       if dfn2 != 0u32 {
-        eff_dce_mark_fn(ast, p, reach, sym_get(p, dfn2).a, opt_enabled)
+        dce_emit_target(inout a, inout work, sym_get(p, dfn2).a)
       }
     }
   }
   if ti.kind == TK_TY_STRUCT {
-    var fi: U32 = 0u32
-    while fi < ti.b {
-      dce_mark_type_drops(ast, p, reach, field_get(p, ti.a + fi).ty_id, depth + 1u32, opt_enabled)
-      fi += 1u32
+    for fi in 0u32..ti.b {
+      queue_drop_type(inout a, p, inout work, field_get(p, ti.a + fi).ty_id)
     }
   } else if ti.kind == TK_TY_ENUM {
-    var vi: U32 = 0u32
-    while vi < ti.b {
+    for vi in 0u32..ti.b {
       let v = var_get(p, ti.a + vi)
-      var fi: U32 = 0u32
-      while fi < v.field_count {
-        dce_mark_type_drops(ast, p, reach, field_get(p, v.fields_start + fi).ty_id, depth + 1u32, opt_enabled)
-        fi += 1u32
+      for fi in 0u32..v.field_count {
+        queue_drop_type(inout a, p, inout work, field_get(p, v.fields_start + fi).ty_id)
       }
-      vi += 1u32
     }
   } else if ti.kind == TK_TY_TUPLE {
-    var ei: U32 = 0u32
-    while ei < ti.b {
-      dce_mark_type_drops(ast, p, reach, u32vec_get(p.tuple_extra, to_usize(ti.a + ei * 2u32)), depth + 1u32, opt_enabled)
-      ei += 1u32
+    for ei in 0u32..ti.b {
+      queue_drop_type(inout a, p, inout work, u32vec_get(p.tuple_extra, to_usize(ti.a + ei * 2u32)))
     }
-  } else if (ti.kind == TK_TY_ARRAY || ti.kind == TK_TY_LIST || ti.kind == TK_TY_CHANNEL ||
-             ti.kind == TK_TY_MUTEX || ti.kind == TK_TY_SYNC_MUTEX || ti.kind == TK_TY_SYNC_CHANNEL ||
-             ti.kind == TK_TY_BOX || ti.kind == TK_TY_WEAK || ti.kind == TK_TY_TASK) {
-    dce_mark_type_drops(ast, p, reach, ti.a, depth + 1u32, opt_enabled)
+  } else if (ti.kind == TK_TY_ARRAY || ti.kind == TK_TY_LIST || ti.kind == TK_TY_BOX || ti.kind == TK_TY_WEAK ||
+            (!work.wasm && (ti.kind == TK_TY_CHANNEL || ti.kind == TK_TY_MUTEX ||
+             ti.kind == TK_TY_SYNC_MUTEX || ti.kind == TK_TY_SYNC_CHANNEL || ti.kind == TK_TY_TASK))) {
+    queue_drop_type(inout a, p, inout work, ti.a)
   }
 }
 
-fn dce_mark_list(ref ast: Ast, ref p: Program, reach: RawPtr, lid: U32, opt_enabled: Bool) unsafe -> Unit {
-  let cnt = ast_list_len(ast, lid)
-  var i: USize = 0usize
-  while i < cnt {
-    dce_mark_node(ast, p, reach, ast_list_item(ast, lid, i), opt_enabled)
+fn walk_call_type_drops(inout a: Arena, ref p: Program, inout work: CallWork, tid: U32) unsafe {
+  queue_drop_type(inout a, p, inout work, tid)
+  if work.drop_types.len == 0usize { return }
+  var i = 0usize
+  while i < work.drop_types.len {
+    let current = u32vec_get(work.drop_types, i)
+    expand_drop_type(inout a, p, inout work, current)
     i += 1usize
   }
+  work.drop_types.len = 0usize
 }
 
-fn dce_mark_node(ref ast: Ast, ref p: Program, reach: RawPtr, nid: U32, opt_enabled: Bool) unsafe -> Unit {
-  if nid == 0u32 {
+// One cursor per native emission pass. The helper lists are append-only
+// and a function never goes from needed/emitted back to unmarked.
+pub struct DeferredCursor {
+  spawns: USize = 0usize
+  vtables: USize = 0usize
+  closures: USize = 0usize
+  drops: USize = 0usize
+}
+
+// Helpers emitted after the function bodies still need their spawn targets,
+// trait methods and drop hooks. Only newly registered helpers add edges.
+// The native emitters discover further calls when they generate each body.
+pub fn eff_mark_deferred(
+  inout a: Arena, ref p: Program, needed: RawPtr, inout cursor: DeferredCursor, drops: TypeHelpers,
+  ref spawns: DeferredLabels, ref closures: DeferredLabels, ref vtables: VTables
+) unsafe -> Bool {
+  let count = drops.request_count()
+  if (cursor.drops == count && cursor.spawns == spawns.len &&
+      cursor.vtables == vtables.entries.len && cursor.closures == closures.len) { return false }
+  let mark = a.pos
+  var work = call_work(p, needed, U32Vec(ptr: ptr_from_int(0usize), len: 0usize, cap: 0usize), false)
+  for i in cursor.spawns..spawns.len {
+    let (_, _, sid) = spawns.get(i)
+    if sid != 0u32 { dce_emit_target(inout a, inout work, sym_get(p, sid).a) }
+  }
+  for i in cursor.vtables..vtables.entries.len {
+    let (_, first, count) = vtables.entries.get(i)
+    for sl in 0u32..count {
+      let sid = u32vec_get(vtables.methods, to_usize(first + sl))
+      if sid != 0u32 { dce_emit_target(inout a, inout work, sym_get(p, sid).a) }
+    }
+  }
+  for i in cursor.closures..closures.len {
+    let (_, start, count) = closures.get(i)
+    for j in 0u32..count { walk_call_type_drops(inout a, p, inout work, cap_ty(p, start + j)) }
+  }
+  for i in cursor.drops..count {
+    walk_call_type_drops(inout a, p, inout work, drops.requested_type(i))
+  }
+  cursor.spawns = spawns.len
+  cursor.vtables = vtables.entries.len
+  cursor.closures = closures.len
+  cursor.drops = count
+  let discovered = work.queue.len != 0usize
+  a.pos = mark
+  discovered
+}
+
+/* Fixed-array/tuple equality calls element `eq` methods without storing a
+   method symbol on the binary node. Mark those methods reachable so demand
+   codegen emits their bodies. */
+fn walk_eq_callees(inout a: Arena, ref p: Program, inout work: CallWork, ty: U32, depth: U32) unsafe -> Unit {
+  if ty == 0u32 || depth > 24u32 { return }
+  let ti = ty_get(p, ty)
+  if ti.kind == TK_TY_ARRAY {
+    if ti.val != 0u64 { walk_eq_callees(inout a, p, inout work, ti.a, depth + 1u32) }
     return
   }
-  let n = ast_get(ast, nid)
-  let m = meta_get(p, nid)
-  if m.ty_id != 0u32 && ty_needs_drop(p, m.ty_id) {
-    dce_mark_type_drops(ast, p, reach, m.ty_id, 0u32, opt_enabled)
+  if ti.kind == TK_TY_TUPLE {
+    var j: U32 = 0u32
+    while j < ti.b {
+      let et = u32vec_get(p.tuple_extra, to_usize(ti.a + j * 2u32))
+      walk_eq_callees(inout a, p, inout work, et, depth + 1u32)
+      j += 1u32
+    }
+    return
   }
-  if (m.flags & MF_DYN_COERCE) != 0u32 {
-    let cty = m.aux1
-    let tr_sid = m.aux2
-    dce_mark_type_drops(ast, p, reach, cty, 0u32, opt_enabled)
+  if (ti.flags & TF_OPTION) != 0u32 {
+    walk_eq_callees(inout a, p, inout work, ti.c, depth + 1u32)
+    return
+  }
+  if ti.kind == TK_TY_BOX {
+    walk_eq_callees(inout a, p, inout work, ti.a, depth + 1u32)
+    return
+  }
+  if ti.kind == TK_TY_STRUCT || ti.kind == TK_TY_ENUM {
     var mi: U32 = 0u32
     while mi < p.meth_count {
       let me = meth_get(p, mi)
-      if me.target_ty == cty && me.trait_sym_id == tr_sid && me.fn_sym_id != 0u32 {
-        eff_dce_mark_fn(ast, p, reach, sym_get(p, me.fn_sym_id).a, opt_enabled)
+      if me.target_ty == ty && me.name_sym == p.s_eq && me.fn_sym_id != 0u32 {
+        dce_emit_target(inout a, inout work, sym_get(p, me.fn_sym_id).a)
+        break
       }
       mi += 1u32
     }
   }
-  if (m.flags & MF_FN_REF) != 0u32 && m.sym_id != 0u32 {
-    let fs_ref = sym_get(p, m.sym_id)
-    if fs_ref.kind == SK_FN {
-      eff_dce_mark_fn(ast, p, reach, fs_ref.a, opt_enabled)
-    }
-  }
-  if n.kind == NK_EX_CALL && m.aux1 == INTR_FN_ADDR && m.aux2 != 0u32 {
-    let fts = sym_get(p, m.aux2)
-    if fts.kind == SK_FN {
-      eff_dce_mark_fn(ast, p, reach, fts.a, opt_enabled)
-    }
-  }
-  if ((n.kind == NK_EX_CALL || n.kind == NK_EX_CLOS || n.kind == NK_EX_TRY || n.kind == NK_EX_FMT ||
-       n.kind == NK_EX_BINARY || n.kind == NK_EX_UNARY || n.kind == NK_EX_WITH || n.kind == NK_EX_FOR ||
-       n.kind == NK_ST_ASSIGN || n.kind == NK_ST_FAIL ||
-       (n.kind == NK_EX_FIELD && (m.flags & MF_PROP_METHOD) != 0u32)) &&
-      m.sym_id != 0u32 && (m.flags & MF_DYN_CALL) == 0u32) {
-    let cs = sym_get(p, m.sym_id)
-    if cs.kind == SK_FN {
-      eff_dce_mark_fn(ast, p, reach, cs.a, opt_enabled)
-    } else if cs.kind == SK_EXTERN_FN {
-      var fi: USize = 0usize
-      while fi < p.all_fns.len {
-        let f = sym_get(p, u32vec_get(p.all_fns, fi))
-        if (f.flags & SF_EXPORT) != 0u32 && f.b == cs.b {
-          eff_dce_mark_fn(ast, p, reach, f.a, opt_enabled)
-          break
-        }
-        fi += 1usize
-      }
-    }
-  }
-  if n.kind == NK_FN_BODY {
-    dce_mark_list(ast, p, reach, n.a, opt_enabled)
-    dce_mark_list(ast, p, reach, n.b, opt_enabled)
-  } else if n.kind == NK_CONTRACT {
-    if n.flags == CONTRACT_REQUIRES || n.flags == CONTRACT_ENSURES {
-      dce_mark_node(ast, p, reach, n.a, opt_enabled)
-    }
-  } else if n.kind == NK_EX_OLD {
-    dce_mark_node(ast, p, reach, n.a, opt_enabled)
-  } else if n.kind == NK_EX_WITH {
-    dce_mark_node(ast, p, reach, n.a, opt_enabled)
-    dce_mark_node(ast, p, reach, n.c, opt_enabled)
-  } else if n.kind == NK_EX_BLOCK || n.kind == NK_EX_TUPLE || n.kind == NK_EX_ARRAY || n.kind == NK_EX_CT_LIST || n.kind == NK_EX_SELECT {
-    dce_mark_list(ast, p, reach, n.a, opt_enabled)
-  } else if n.kind == NK_EX_ARRAY_REP {
-    dce_mark_node(ast, p, reach, n.a, opt_enabled)
-  } else if n.kind == NK_EX_ASM {
-    let oc = ast_list_len(ast, n.b)
-    var oi: USize = 0usize
-    while oi < oc {
-      let opn = ast_get(ast, ast_list_item(ast, n.b, oi))
-      dce_mark_node(ast, p, reach, opn.a, opt_enabled)
-      dce_mark_node(ast, p, reach, opn.b, opt_enabled)
-      oi += 1usize
-    }
-  } else if n.kind == NK_EX_PERFORM {
-    dce_mark_list(ast, p, reach, n.b, opt_enabled)
-  } else if n.kind == NK_EX_HANDLE {
-    if m.aux1 != 0u32 {
-      let hi = handle_info_get(p, m.aux1)
-      if hi.body_fn_sym != 0u32 {
-        eff_dce_mark_fn(ast, p, reach, sym_get(p, hi.body_fn_sym).a, opt_enabled)
-      }
-      var oi: U32 = 0u32
-      while oi < hi.op_count {
-        let osid = u32vec_get(p.hand_ops_extra, to_usize(hi.ops_start + oi))
-        if osid != 0u32 {
-          eff_dce_mark_fn(ast, p, reach, sym_get(p, osid).a, opt_enabled)
-        }
-        oi += 1u32
-      }
-    }
-  } else if (n.kind == NK_EX_UNSAFE || n.kind == NK_EX_LOOP || n.kind == NK_EX_SCOPE || n.kind == NK_EX_UNARY ||
-             n.kind == NK_ST_RET || n.kind == NK_ST_FAIL || n.kind == NK_ST_BREAK || n.kind == NK_ST_ASSERT ||
-             n.kind == NK_ST_EXPR || n.kind == NK_EX_TRY || n.kind == NK_EX_FMT || n.kind == NK_EX_INOUT_P ||
-             n.kind == NK_EX_TURBO) {
-    dce_mark_node(ast, p, reach, n.a, opt_enabled)
-  } else if n.kind == NK_EX_SELARM {
-    dce_mark_node(ast, p, reach, n.b, opt_enabled)
-    dce_mark_node(ast, p, reach, n.c, opt_enabled)
-  } else if n.kind == NK_EX_BINARY || n.kind == NK_EX_RANGE || n.kind == NK_EX_INDEX || n.kind == NK_EX_ELSE || n.kind == NK_ST_ASSIGN || n.kind == NK_EX_WHILE {
-    dce_mark_node(ast, p, reach, n.a, opt_enabled)
-    dce_mark_node(ast, p, reach, n.b, opt_enabled)
-  } else if n.kind == NK_EX_FIELD || n.kind == NK_EX_ARG {
-    dce_mark_node(ast, p, reach, n.a, opt_enabled)
-  } else if n.kind == NK_EX_CALL {
-    dce_mark_node(ast, p, reach, n.a, opt_enabled)
-    dce_mark_list(ast, p, reach, n.b, opt_enabled)
-  } else if n.kind == NK_EX_IF {
-    dce_mark_node(ast, p, reach, n.a, opt_enabled)
-    var cb: I32 = -1i32
-    if opt_enabled && n.flags == 0u32 {
-      cb = eff_const_bool(ast, p, n.a)
-    }
-    if cb == 1i32 {
-      dce_mark_node(ast, p, reach, n.b, opt_enabled)
-    } else if cb == 0i32 {
-      dce_mark_node(ast, p, reach, n.c, opt_enabled)
-    } else {
-      dce_mark_node(ast, p, reach, n.b, opt_enabled)
-      dce_mark_node(ast, p, reach, n.c, opt_enabled)
-    }
-  } else if n.kind == NK_EX_FOR || n.kind == NK_EX_ARM {
-    dce_mark_node(ast, p, reach, n.a, opt_enabled)
-    dce_mark_node(ast, p, reach, n.b, opt_enabled)
-    dce_mark_node(ast, p, reach, n.c, opt_enabled)
-  } else if n.kind == NK_EX_MATCH {
-    dce_mark_node(ast, p, reach, n.a, opt_enabled)
-    dce_mark_list(ast, p, reach, n.b, opt_enabled)
-  } else if n.kind == NK_ST_LET || n.kind == NK_ST_VAR {
-    dce_mark_node(ast, p, reach, n.c, opt_enabled)
-  } else if n.kind == NK_EX_CLOS {
-    dce_mark_node(ast, p, reach, n.d, opt_enabled)
-  }
 }
 
-pub fn eff_dce_mark_fn(ref ast: Ast, ref p: Program, reach: RawPtr, fn_idx: U32, opt_enabled: Bool) unsafe -> Unit {
-  if load_u8(reach, to_usize(fn_idx)) != 0u8 {
-    return
-  }
-  store_u8(reach, to_usize(fn_idx), 1u8)
-  let fsid = u32vec_get(p.all_fns, to_usize(fn_idx))
-  let fs = sym_get(p, fsid)
-  dce_mark_type_drops(ast, p, reach, sym_abi_ret_ty(fs), 0u32, opt_enabled)
-  var dpi: U32 = 0u32
-  while dpi < fs.d {
-    dce_mark_type_drops(ast, p, reach, fparam_get(p, fs.c + dpi).ty_id, 0u32, opt_enabled)
-    dpi += 1u32
-  }
-  let item = ast_get(ast, fs.node_id)
-  if (fs.flags & SF_EFF_BODY) != 0u32 {
-    dce_mark_node(ast, p, reach, fs.node_id, opt_enabled)
-  } else if item.kind == NK_TEST {
-    dce_mark_node(ast, p, reach, item.a, opt_enabled)
-  } else if item.kind == NK_EX_CLOS {
-    dce_mark_node(ast, p, reach, item.d, opt_enabled)
-  } else {
-    dce_mark_node(ast, p, reach, item.b, opt_enabled)
-  }
-}
-
-fn dce_emit_target(inout a: Arena, seen: RawPtr, inout out: U32Vec, fn_idx: U32) unsafe -> Unit {
-  if load_u8(seen, to_usize(fn_idx)) != 0u8 { return }
-  store_u8(seen, to_usize(fn_idx), 1u8)
-  u32vec_push(inout a, inout out, fn_idx)
-}
-
-fn dce_dir_type_drops(inout a: Arena, ref p: Program, seen: RawPtr, inout out: U32Vec, tid: U32, depth: U32) unsafe -> Unit {
-  if tid == 0u32 || depth >= 16u32 || !ty_needs_drop(p, tid) { return }
-  let ti = ty_get(p, tid)
-  if (ti.flags & TF_HAS_DROP) != 0u32 {
-    let dfn = ty_find_drop_fn(p, tid)
-    if dfn != 0u32 {
-      dce_emit_target(inout a, seen, inout out, sym_get(p, dfn).a)
-      let dfn2 = ty_find_second_drop_fn(p, tid, dfn)
-      if dfn2 != 0u32 {
-        dce_emit_target(inout a, seen, inout out, sym_get(p, dfn2).a)
-      }
-    }
-  }
-  if ti.kind == TK_TY_STRUCT {
-    var fi: U32 = 0u32
-    while fi < ti.b {
-      dce_dir_type_drops(inout a, p, seen, inout out, field_get(p, ti.a + fi).ty_id, depth + 1u32)
-      fi += 1u32
-    }
-  } else if ti.kind == TK_TY_ENUM {
-    var vi: U32 = 0u32
-    while vi < ti.b {
-      let v = var_get(p, ti.a + vi)
-      var fi: U32 = 0u32
-      while fi < v.field_count {
-        dce_dir_type_drops(inout a, p, seen, inout out, field_get(p, v.fields_start + fi).ty_id, depth + 1u32)
-        fi += 1u32
-      }
-      vi += 1u32
-    }
-  } else if ti.kind == TK_TY_TUPLE {
-    var ei: U32 = 0u32
-    while ei < ti.b {
-      dce_dir_type_drops(inout a, p, seen, inout out, u32vec_get(p.tuple_extra, to_usize(ti.a + ei * 2u32)), depth + 1u32)
-      ei += 1u32
-    }
-  } else if (ti.kind == TK_TY_ARRAY || ti.kind == TK_TY_LIST || ti.kind == TK_TY_CHANNEL ||
-             ti.kind == TK_TY_MUTEX || ti.kind == TK_TY_SYNC_MUTEX || ti.kind == TK_TY_SYNC_CHANNEL ||
-             ti.kind == TK_TY_BOX || ti.kind == TK_TY_WEAK || ti.kind == TK_TY_TASK) {
-    dce_dir_type_drops(inout a, p, seen, inout out, ti.a, depth + 1u32)
-  }
-}
-
-fn dce_dir_list(inout a: Arena, ref ast: Ast, ref p: Program, seen: RawPtr, inout out: U32Vec, lid: U32) unsafe -> Unit {
+fn walk_call_list(inout a: Arena, ref ast: Ast, ref p: Program, inout work: CallWork, lid: U32) unsafe -> Unit {
   let cnt = ast_list_len(ast, lid)
   var i: USize = 0usize
   while i < cnt {
-    dce_dir_node(inout a, ast, p, seen, inout out, ast_list_item(ast, lid, i))
+    walk_call_node(inout a, ast, p, inout work, ast_list_item(ast, lid, i))
     i += 1usize
   }
 }
 
-fn dce_dir_node(inout a: Arena, ref ast: Ast, ref p: Program, seen: RawPtr, inout out: U32Vec, nid: U32) unsafe -> Unit {
+fn walk_call_node(inout a: Arena, ref ast: Ast, ref p: Program, inout work: CallWork, nid: U32) unsafe -> Unit {
   if nid == 0u32 { return }
-  let n = ast_get(ast, nid)
   let m = meta_get(p, nid)
-  if m.ty_id != 0u32 && ty_needs_drop(p, m.ty_id) {
-    dce_dir_type_drops(inout a, p, seen, inout out, m.ty_id, 0u32)
+  if m.ty_id != 0u32 {
+    walk_call_type_drops(inout a, p, inout work, m.ty_id)
   }
   if (m.flags & MF_DYN_COERCE) != 0u32 {
     let cty = m.aux1
     let tr_sid = m.aux2
-    dce_dir_type_drops(inout a, p, seen, inout out, cty, 0u32)
+    // Wasm vtables borrow the concrete object. They expose only methods.
+    if !work.wasm { walk_call_type_drops(inout a, p, inout work, cty) }
     var mi: U32 = 0u32
     while mi < p.meth_count {
       let me = meth_get(p, mi)
       if me.target_ty == cty && me.trait_sym_id == tr_sid && me.fn_sym_id != 0u32 {
-        dce_emit_target(inout a, seen, inout out, sym_get(p, me.fn_sym_id).a)
+        dce_emit_target(inout a, inout work, sym_get(p, me.fn_sym_id).a)
       }
       mi += 1u32
     }
   }
   if (m.flags & MF_FN_REF) != 0u32 && m.sym_id != 0u32 {
     let fs_ref = sym_get(p, m.sym_id)
-    if fs_ref.kind == SK_FN { dce_emit_target(inout a, seen, inout out, fs_ref.a) }
+    if fs_ref.kind == SK_FN { dce_emit_target(inout a, inout work, fs_ref.a) }
   }
-  if n.kind == NK_EX_CALL && m.aux1 == INTR_FN_ADDR && m.aux2 != 0u32 {
-    let fts = sym_get(p, m.aux2)
-    if fts.kind == SK_FN { dce_emit_target(inout a, seen, inout out, fts.a) }
+  // Literals, identifiers, self and result have no children. References,
+  // coercions and drops above still contribute edges on these leaves.
+  let kind = ast_kind(ast, nid)
+  if kind >= NK_EX_INT && kind <= NK_EX_RESULT { return }
+  let n = ast_get(ast, nid)
+  if n.kind == NK_EX_BINARY && (n.flags == BIN_EQ || n.flags == BIN_NE) && (m.flags & MF_OP_OVERLOAD) == 0u32 {
+    let lty = meta_get(p, n.a).ty_id
+    let lti = ty_get(p, lty)
+    if lti.kind == TK_TY_ARRAY || lti.kind == TK_TY_TUPLE {
+      walk_eq_callees(inout a, p, inout work, lty, 0u32)
+    }
   }
-  if ((n.kind == NK_EX_CALL || n.kind == NK_EX_CLOS || n.kind == NK_EX_TRY || n.kind == NK_EX_FMT ||
+  if n.kind == NK_EX_CALL && m.aux1 != INTR_NONE {
+    let intr = call_intrinsic(m)
+    if work.wasm {
+      if intr != INTR_NONE { note_intrinsic(inout a, inout work, intr, nid) }
+    } else if intr == INTR_FN_ADDR && m.aux2 != 0u32 {
+      let fts = sym_get(p, m.aux2)
+      if fts.kind == SK_FN { dce_emit_target(inout a, inout work, fts.a) }
+    }
+  }
+  if (m.sym_id != 0u32 && (m.flags & MF_DYN_CALL) == 0u32 &&
+      (n.kind == NK_EX_CALL || n.kind == NK_EX_CLOS || n.kind == NK_EX_TRY || n.kind == NK_EX_FMT ||
        n.kind == NK_EX_BINARY || n.kind == NK_EX_UNARY || n.kind == NK_EX_WITH || n.kind == NK_EX_FOR ||
        n.kind == NK_ST_ASSIGN || n.kind == NK_ST_FAIL ||
-       (n.kind == NK_EX_FIELD && (m.flags & MF_PROP_METHOD) != 0u32)) &&
-      m.sym_id != 0u32 && (m.flags & MF_DYN_CALL) == 0u32) {
+       (n.kind == NK_EX_FIELD && (m.flags & MF_PROP_METHOD) != 0u32))) {
     let cs = sym_get(p, m.sym_id)
     if cs.kind == SK_FN {
-      dce_emit_target(inout a, seen, inout out, cs.a)
+      dce_emit_target(inout a, inout work, cs.a)
     } else if cs.kind == SK_EXTERN_FN {
       var fi: USize = 0usize
       while fi < p.all_fns.len {
         let f = sym_get(p, u32vec_get(p.all_fns, fi))
         if (f.flags & SF_EXPORT) != 0u32 && f.b == cs.b {
-          dce_emit_target(inout a, seen, inout out, f.a)
+          dce_emit_target(inout a, inout work, f.a)
           break
         }
         fi += 1usize
       }
     }
   }
-  if n.kind == NK_FN_BODY {
-    dce_dir_list(inout a, ast, p, seen, inout out, n.a)
-    dce_dir_list(inout a, ast, p, seen, inout out, n.b)
+  if n.kind == NK_EX_FIELD || n.kind == NK_EX_ARG {
+    walk_call_node(inout a, ast, p, inout work, n.a)
+  } else if n.kind == NK_EX_CALL {
+    walk_call_node(inout a, ast, p, inout work, n.a)
+    walk_call_list(inout a, ast, p, inout work, n.b)
+  } else if n.kind == NK_FN_BODY {
+    walk_call_list(inout a, ast, p, inout work, n.a)
+    walk_call_list(inout a, ast, p, inout work, n.b)
   } else if n.kind == NK_CONTRACT {
     if n.flags == CONTRACT_REQUIRES || n.flags == CONTRACT_ENSURES {
-      dce_dir_node(inout a, ast, p, seen, inout out, n.a)
+      walk_call_node(inout a, ast, p, inout work, n.a)
     }
   } else if n.kind == NK_EX_OLD {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.a)
+    walk_call_node(inout a, ast, p, inout work, n.a)
   } else if n.kind == NK_EX_WITH {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.a)
-    dce_dir_node(inout a, ast, p, seen, inout out, n.c)
-  } else if n.kind == NK_EX_BLOCK || n.kind == NK_EX_TUPLE || n.kind == NK_EX_ARRAY || n.kind == NK_EX_CT_LIST || n.kind == NK_EX_SELECT {
-    dce_dir_list(inout a, ast, p, seen, inout out, n.a)
+    walk_call_node(inout a, ast, p, inout work, n.a)
+    walk_call_node(inout a, ast, p, inout work, n.c)
+  } else if n.kind == NK_EX_BLOCK || n.kind == NK_EX_TUPLE || n.kind == NK_EX_ARRAY || n.kind == NK_EX_CT_LIST || (n.kind == NK_EX_SELECT && !work.wasm) {
+    walk_call_list(inout a, ast, p, inout work, n.a)
   } else if n.kind == NK_EX_ARRAY_REP {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.a)
-  } else if n.kind == NK_EX_ASM {
+    walk_call_node(inout a, ast, p, inout work, n.a)
+    if work.wasm { walk_call_node(inout a, ast, p, inout work, n.b) }
+  } else if n.kind == NK_EX_ASM && !work.wasm {
     let oc = ast_list_len(ast, n.b)
     var oi: USize = 0usize
     while oi < oc {
       let opn = ast_get(ast, ast_list_item(ast, n.b, oi))
-      dce_dir_node(inout a, ast, p, seen, inout out, opn.a)
-      dce_dir_node(inout a, ast, p, seen, inout out, opn.b)
+      walk_call_node(inout a, ast, p, inout work, opn.a)
+      walk_call_node(inout a, ast, p, inout work, opn.b)
       oi += 1usize
     }
   } else if n.kind == NK_EX_PERFORM {
-    dce_dir_list(inout a, ast, p, seen, inout out, n.b)
+    if work.wasm { u32vec_push(inout a, inout work.sites, nid) }
+    walk_call_list(inout a, ast, p, inout work, n.b)
   } else if n.kind == NK_EX_HANDLE {
+    if work.wasm { u32vec_push(inout a, inout work.sites, nid) }
     if m.aux1 != 0u32 {
       let hi = handle_info_get(p, m.aux1)
-      if hi.body_fn_sym != 0u32 { dce_emit_target(inout a, seen, inout out, sym_get(p, hi.body_fn_sym).a) }
+      if hi.body_fn_sym != 0u32 { dce_emit_target(inout a, inout work, sym_get(p, hi.body_fn_sym).a) }
       var oi: U32 = 0u32
       while oi < hi.op_count {
         let osid = u32vec_get(p.hand_ops_extra, to_usize(hi.ops_start + oi))
-        if osid != 0u32 { dce_emit_target(inout a, seen, inout out, sym_get(p, osid).a) }
+        if osid != 0u32 { dce_emit_target(inout a, inout work, sym_get(p, osid).a) }
         oi += 1u32
       }
     }
-  } else if (n.kind == NK_EX_UNSAFE || n.kind == NK_EX_LOOP || n.kind == NK_EX_SCOPE || n.kind == NK_EX_UNARY ||
+  } else if (n.kind == NK_EX_UNSAFE || n.kind == NK_EX_LOOP || (n.kind == NK_EX_SCOPE && !work.wasm) || n.kind == NK_EX_UNARY ||
              n.kind == NK_ST_RET || n.kind == NK_ST_FAIL || n.kind == NK_ST_BREAK || n.kind == NK_ST_ASSERT ||
              n.kind == NK_ST_EXPR || n.kind == NK_EX_TRY || n.kind == NK_EX_FMT || n.kind == NK_EX_INOUT_P ||
              n.kind == NK_EX_TURBO) {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.a)
-  } else if n.kind == NK_EX_SELARM {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.b)
-    dce_dir_node(inout a, ast, p, seen, inout out, n.c)
+    walk_call_node(inout a, ast, p, inout work, n.a)
+  } else if n.kind == NK_EX_SELARM && !work.wasm {
+    walk_call_node(inout a, ast, p, inout work, n.b)
+    walk_call_node(inout a, ast, p, inout work, n.c)
   } else if n.kind == NK_EX_BINARY || n.kind == NK_EX_RANGE || n.kind == NK_EX_INDEX || n.kind == NK_EX_ELSE || n.kind == NK_ST_ASSIGN || n.kind == NK_EX_WHILE {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.a)
-    dce_dir_node(inout a, ast, p, seen, inout out, n.b)
-  } else if n.kind == NK_EX_FIELD || n.kind == NK_EX_ARG {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.a)
-  } else if n.kind == NK_EX_CALL {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.a)
-    dce_dir_list(inout a, ast, p, seen, inout out, n.b)
+    walk_call_node(inout a, ast, p, inout work, n.a)
+    walk_call_node(inout a, ast, p, inout work, n.b)
+    if n.kind == NK_EX_RANGE && n.c != 0u32 { walk_call_node(inout a, ast, p, inout work, n.c) }
   } else if n.kind == NK_EX_IF {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.a)
-    dce_dir_node(inout a, ast, p, seen, inout out, n.b)
-    dce_dir_node(inout a, ast, p, seen, inout out, n.c)
+    walk_call_node(inout a, ast, p, inout work, n.a)
+    let folded = if work.fold_branches && n.flags == 0u32 { eff_const_bool(ast, p, n.a) } else { -1i32 }
+    if folded != 0i32 { walk_call_node(inout a, ast, p, inout work, n.b) }
+    if folded != 1i32 { walk_call_node(inout a, ast, p, inout work, n.c) }
   } else if n.kind == NK_EX_FOR || n.kind == NK_EX_ARM {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.a)
-    dce_dir_node(inout a, ast, p, seen, inout out, n.b)
-    dce_dir_node(inout a, ast, p, seen, inout out, n.c)
+    walk_call_node(inout a, ast, p, inout work, n.a)
+    walk_call_node(inout a, ast, p, inout work, n.b)
+    walk_call_node(inout a, ast, p, inout work, n.c)
   } else if n.kind == NK_EX_MATCH {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.a)
-    dce_dir_list(inout a, ast, p, seen, inout out, n.b)
+    walk_call_node(inout a, ast, p, inout work, n.a)
+    walk_call_list(inout a, ast, p, inout work, n.b)
   } else if n.kind == NK_ST_LET || n.kind == NK_ST_VAR {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.c)
+    walk_call_node(inout a, ast, p, inout work, n.c)
   } else if n.kind == NK_EX_CLOS {
-    dce_dir_node(inout a, ast, p, seen, inout out, n.d)
+    walk_call_node(inout a, ast, p, inout work, n.d)
   }
 }
 
-/* Collect all direct callee fn_indices referenced by fn_idx (without recursing
-   into callees), marking them in `seen` and appending newly seen indices to `out`. */
-pub fn eff_dce_collect_direct(inout a: Arena, ref ast: Ast, ref p: Program, seen: RawPtr, inout out: U32Vec, fn_idx: U32) unsafe -> Unit {
+fn collect_callees(inout a: Arena, ref ast: Ast, ref p: Program, inout work: CallWork, fn_idx: U32) unsafe -> Unit {
   let fsid = u32vec_get(p.all_fns, to_usize(fn_idx))
   let fs = sym_get(p, fsid)
-  dce_dir_type_drops(inout a, p, seen, inout out, sym_abi_ret_ty(fs), 0u32)
+  walk_call_type_drops(inout a, p, inout work, sym_abi_ret_ty(fs))
   var dpi: U32 = 0u32
   while dpi < fs.d {
-    dce_dir_type_drops(inout a, p, seen, inout out, fparam_get(p, fs.c + dpi).ty_id, 0u32)
+    walk_call_type_drops(inout a, p, inout work, fparam_get(p, fs.c + dpi).ty_id)
     dpi += 1u32
   }
   let item = ast_get(ast, fs.node_id)
-  if (fs.flags & SF_EFF_BODY) != 0u32 {
-    dce_dir_node(inout a, ast, p, seen, inout out, fs.node_id)
-  } else if item.kind == NK_TEST {
-    dce_dir_node(inout a, ast, p, seen, inout out, item.a)
-  } else if item.kind == NK_EX_CLOS {
-    dce_dir_node(inout a, ast, p, seen, inout out, item.d)
-  } else {
-    dce_dir_node(inout a, ast, p, seen, inout out, item.b)
+  walk_call_node(inout a, ast, p, inout work, sym_body_node(fs, item))
+}
+
+// Mark and append newly discovered callees. During semantic analysis
+// new types and drop methods can appear between consecutive functions.
+pub fn eff_dce_collect_direct(inout a: Arena, ref ast: Ast, ref p: Program, seen: RawPtr, inout out: U32Vec, fn_idx: U32) unsafe -> Unit {
+  let mark = a.pos
+  var work = call_work(p, seen, out, false)
+  collect_callees(inout a, ast, p, inout work, fn_idx)
+  // Only the caller's queue can outlive this walk. Retain its backing
+  // allocation when it grew; otherwise reclaim the type scratch immediately.
+  if work.queue.ptr == out.ptr { a.pos = mark }
+  out = work.queue
+}
+
+// Walk the call graph iteratively, including compiler-generated drops.
+// The temporary queue is private to this traversal.
+fn follow_calls(inout a: Arena, ref ast: Ast, ref p: Program, inout work: CallWork) unsafe -> Unit {
+  var i = 0usize
+  while i < work.queue.len {
+    let current = u32vec_get(work.queue, i)
+    collect_callees(inout a, ast, p, inout work, current)
+    i += 1usize
   }
+}
+
+pub fn eff_dce_mark_fn(inout a: Arena, ref ast: Ast, ref p: Program, reach: RawPtr, fn_idx: U32, opt_enabled: Bool) unsafe -> Unit {
+  if to_usize(fn_idx) >= p.all_fns.len || load_u8(reach, to_usize(fn_idx)) != 0u8 { return }
+  let saved = a.pos
+  var work = call_work(p, reach, u32vec_new(inout a, 32usize), opt_enabled)
+  dce_emit_target(inout a, inout work, fn_idx)
+  follow_calls(inout a, ast, p, inout work)
+  a.pos = saved
+}
+
+// Wasm always folds constant branches, including in --no-opt builds.
+// Discover synthesized callees as each function is visited so nested
+// helpers share the queue and never require another scan of all functions.
+pub fn eff_dce_wasm_sites(inout a: Arena, ref ast: Ast, ref p: Program, ref it: Interner, reach: RawPtr, ref roots: U32Vec) unsafe -> U32Vec {
+  var work = call_work(p, reach, u32vec_new(inout a, 32usize), true)
+  work.wasm = true
+  var i = 0usize
+  while i < roots.len {
+    dce_emit_target(inout a, inout work, u32vec_get(roots, i))
+    i += 1usize
+  }
+  var extra = u32vec_new(inout a, 8usize)
+  i = 0usize
+  while i < work.queue.len {
+    let current = u32vec_get(work.queue, i)
+    collect_callees(inout a, ast, p, inout work, current)
+    extra.len = 0usize
+    collect_zeroize_synth_callees(inout a, p, it, u32vec_get(p.all_fns, to_usize(current)), inout extra)
+    var j = 0usize
+    while j < extra.len {
+      dce_emit_target(inout a, inout work, sym_get(p, u32vec_get(extra, j)).a)
+      j += 1usize
+    }
+    i += 1usize
+  }
+  work.sites
 }
 
 pub fn eff_compute_reachability(
@@ -492,32 +489,190 @@ pub fn eff_compute_reachability(
   ref ast: Ast,
   ref p: Program,
   include_main: Bool,
-  include_exports: Bool,
-  opt_enabled: Bool
+  opt_enabled: Bool,
+  roots: RawPtr
+) unsafe -> RawPtr {
+  var unused = U32Vec(ptr: ptr_from_int(0usize), len: 0usize, cap: 0usize)
+  eff_reach_and_layout(inout a, ast, p, include_main, opt_enabled, roots, false, inout unused)
+}
+
+// Reverse newly discovered targets on the work stack, so that the first
+// source call (and main among the roots) is visited first.
+fn reverse_targets(ref queue: U32Vec, first: USize) unsafe {
+  var lo = first
+  var hi = queue.len
+  while lo + 1usize < hi {
+    hi -= 1usize
+    let tmp = u32vec_get(queue, lo)
+    u32vec_set(queue, lo, u32vec_get(queue, hi))
+    u32vec_set(queue, hi, tmp)
+    lo += 1usize
+  }
+}
+
+pub fn eff_reach_and_layout(
+  inout a: Arena, ref ast: Ast, ref p: Program, include_main: Bool, opt_enabled: Bool,
+  roots: RawPtr, order_calls: Bool, inout layout: U32Vec
 ) unsafe -> RawPtr {
   let reach = arena_calloc(inout a, p.all_fns.len + 1usize)
+  // Reserve the final order before the scratch mark. Each function is
+  // appended once, including any only discovered later by the backend.
+  if order_calls { layout = u32vec_new(inout a, p.all_fns.len) }
+  // The hot-page partition below writes into a second pre-mark buffer:
+  // anything allocated after the mark is rewound with a.pos = mark.
+  var ordered_layout = U32Vec(ptr: ptr_from_int(0usize), len: 0usize, cap: 0usize)
+  if order_calls { ordered_layout = u32vec_new(inout a, p.all_fns.len) }
+  let mark = a.pos
+  var work = call_work(p, reach, u32vec_new(inout a, 32usize), opt_enabled)
   if include_main && p.entry_main != 0u32 {
-    eff_dce_mark_fn(ast, p, reach, sym_get(p, p.entry_main).a, opt_enabled)
+    dce_emit_target(inout a, inout work, sym_get(p, p.entry_main).a)
   }
   if p.panic_handler_sym != 0u32 {
-    eff_dce_mark_fn(ast, p, reach, sym_get(p, p.panic_handler_sym).a, opt_enabled)
+    dce_emit_target(inout a, inout work, sym_get(p, p.panic_handler_sym).a)
   }
   if p.global_alloc_sym != 0u32 {
-    eff_dce_mark_fn(ast, p, reach, sym_get(p, p.global_alloc_sym).a, opt_enabled)
+    dce_emit_target(inout a, inout work, sym_get(p, p.global_alloc_sym).a)
   }
   if p.global_dealloc_sym != 0u32 {
-    eff_dce_mark_fn(ast, p, reach, sym_get(p, p.global_dealloc_sym).a, opt_enabled)
+    dce_emit_target(inout a, inout work, sym_get(p, p.global_dealloc_sym).a)
   }
   var fi: USize = 0usize
   while fi < p.all_fns.len {
     let f = sym_get(p, u32vec_get(p.all_fns, fi))
-    let is_exp = include_exports && (f.flags & SF_EXPORT) != 0u32
-    let is_bm_root = (f.flags & (SF_NAKED | SF_INTERRUPT | SF_PANIC_HANDLER | SF_GLOBAL_ALLOC | SF_GLOBAL_DEALLOC)) != 0u32 || bm_attr_get_sec(ast, f.node_id) != 0u32
-    if is_exp || is_bm_root {
-      eff_dce_mark_fn(ast, p, reach, f.a, opt_enabled)
+    let keep = (f.flags & (SF_EXPORT | SF_NAKED | SF_INTERRUPT | SF_PANIC_HANDLER | SF_GLOBAL_ALLOC | SF_GLOBAL_DEALLOC)) != 0u32 || bm_attr_get_sec(ast, f.node_id) != 0u32
+    if keep {
+      dce_emit_target(inout a, inout work, f.a)
     }
     fi += 1usize
   }
+  // Native codegen may omit inlined callees. Capture the entry points
+  // before expanding the graph needed to plan static data.
+  if !is_null(roots) { memcpy_raw(roots, reach, p.all_fns.len) }
+  if order_calls {
+    // Reuse the DCE walk for a depth-first layout. Keep the startup path
+    // on nearby pages without a second pass over function bodies.
+    reverse_targets(work.queue, 0usize)
+    while work.queue.len != 0usize {
+      let top = work.queue.len - 1usize
+      let idx = u32vec_get(work.queue, top)
+      work.queue.len = top
+      u32vec_push(inout a, inout layout, idx)
+      collect_callees(inout a, ast, p, inout work, idx)
+      reverse_targets(work.queue, top)
+    }
+    for i in 0usize..p.all_fns.len {
+      if load_u8(reach, i) == 0u8 { u32vec_push(inout a, inout layout, to_u32(i)) }
+    }
+    /* Hot-page partition of the DFS order: entry first, then the
+       non-cold builtin/stdlib helpers the entry path drives (string
+       and decimal conversion, buffered writers), then user functions,
+       then every @cold function at the tail. Buckets 1 and 2 stay
+       stable in DFS order. Inside bucket 0, functions are ordered by
+       true BFS call distance from main (edges from collect_callees,
+       the same edges the DFS and reachability walks use), stable by
+       DFS order within one distance: direct callees of main and the
+       StackBufWriter methods main drives come first, then their
+       callees, and deep transitive helpers last. That keeps the
+       >=9-digit parser decimal_digits (reached only through
+       decimal_int) in the hot bucket -- it is not @cold, so callers
+       like sjq/scsv stay fast -- but places it after the functions
+       the final flush needs (io_write_all_fd), so the whole driver
+       plus writer path fits the first code page. Distance 255 means
+       unreachable from main (or capped); those keep DFS order at the
+       end of bucket 0. Only the permutation changes; reachability
+       is untouched. All scratch here sits after the pre-mark buffers
+       and is rewound by a.pos = mark below. */
+    var ordered = ordered_layout
+    var oi = 0usize
+    let has_main = include_main && p.entry_main != 0u32
+    let main_fi = if has_main { sym_get(p, p.entry_main).a } else { 0xffffffffu32 }
+    if has_main {
+      for lp in 0usize..layout.len {
+        let lfi = u32vec_get(layout, lp)
+        if lfi == main_fi {
+          u32vec_set(ordered, oi, lfi)
+          oi += 1usize
+        }
+      }
+    }
+    var dist = ptr_from_int(0usize)
+    if has_main {
+      dist = arena_calloc(inout a, p.all_fns.len + 1usize)
+      var di = 0usize
+      while di <= p.all_fns.len {
+        store_u8(dist, di, 255u8)
+        di += 1usize
+      }
+      var bfs_seen = arena_calloc(inout a, p.all_fns.len + 1usize)
+      var bfs_q = u32vec_new(inout a, p.all_fns.len + 1usize)
+      var bfs_tmp = U32Vec(ptr: ptr_from_int(0usize), len: 0usize, cap: 0usize)
+      store_u8(bfs_seen, to_usize(main_fi), 1u8)
+      store_u8(dist, to_usize(main_fi), 0u8)
+      u32vec_push(inout a, inout bfs_q, main_fi)
+      var head = 0usize
+      while head < bfs_q.len {
+        let cur = u32vec_get(bfs_q, head)
+        head += 1usize
+        let curd = load_u8(dist, to_usize(cur))
+        bfs_tmp.len = 0usize
+        eff_dce_collect_direct(inout a, ast, p, bfs_seen, inout bfs_tmp, cur)
+        var tj = 0usize
+        while tj < bfs_tmp.len {
+          let t = u32vec_get(bfs_tmp, tj)
+          tj += 1usize
+          let nd = if curd >= 254u8 { 254u8 } else { curd + 1u8 }
+          store_u8(dist, to_usize(t), nd)
+          u32vec_push(inout a, inout bfs_q, t)
+        }
+      }
+    }
+    var bucket = 0u32
+    while bucket < 3u32 {
+      if bucket == 0u32 && has_main {
+        var dd = 0usize
+        while dd <= 255usize {
+          for lp in 0usize..layout.len {
+            let lfi = u32vec_get(layout, lp)
+            if lfi != main_fi && to_usize(load_u8(dist, to_usize(lfi))) == dd {
+              let fsid = u32vec_get(p.all_fns, to_usize(lfi))
+              let f = sym_get(p, fsid)
+              let is_builtin = f.owner_mod != 0u32 && mod_get(p, f.owner_mod).is_builtin != 0u32
+              if is_builtin && !eff_fn_is_cold(p, fsid) {
+                u32vec_set(ordered, oi, lfi)
+                oi += 1usize
+              }
+            }
+          }
+          dd += 1usize
+        }
+      } else {
+        for lp in 0usize..layout.len {
+          let lfi = u32vec_get(layout, lp)
+          if !(has_main && lfi == main_fi) {
+            let fsid = u32vec_get(p.all_fns, to_usize(lfi))
+            let f = sym_get(p, fsid)
+            let is_builtin = f.owner_mod != 0u32 && mod_get(p, f.owner_mod).is_builtin != 0u32
+            // bucket 0: hot builtin/stdlib, 1: hot user, 2: @cold tail
+            var b = 1u32
+            if eff_fn_is_cold(p, fsid) { b = 2u32 }
+            else if is_builtin { b = 0u32 }
+            if b == bucket {
+              u32vec_set(ordered, oi, lfi)
+              oi += 1usize
+            }
+          }
+        }
+      }
+      bucket += 1u32
+    }
+    if oi == layout.len {
+      ordered.len = oi
+      layout = ordered
+    }
+  } else {
+    follow_calls(inout a, ast, p, inout work)
+  }
+  a.pos = mark
   reach
 }
 
@@ -595,6 +750,7 @@ fn box_collect_cands(ref ast: Ast, ref p: Program, nid: U32, flags: RawPtr) unsa
   } else if n.kind == NK_EX_WHILE || n.kind == NK_EX_BINARY || n.kind == NK_EX_INDEX || n.kind == NK_EX_RANGE || n.kind == NK_EX_ELSE || n.kind == NK_ST_ASSIGN {
     box_collect_cands(ast, p, n.a, flags)
     box_collect_cands(ast, p, n.b, flags)
+    if n.kind == NK_EX_RANGE && n.c != 0u32 { box_collect_cands(ast, p, n.c, flags) }
   } else if n.kind == NK_EX_MATCH {
     box_collect_cands(ast, p, n.a, flags)
     box_collect_cands_list(ast, p, n.b, flags)
@@ -643,6 +799,7 @@ fn box_escape_all(ref ast: Ast, ref p: Program, nid: U32, flags: RawPtr) unsafe 
   } else if n.kind == NK_EX_INDEX || n.kind == NK_EX_BINARY || n.kind == NK_EX_RANGE || n.kind == NK_EX_ELSE {
     box_escape_all(ast, p, n.a, flags)
     box_escape_all(ast, p, n.b, flags)
+    if n.kind == NK_EX_RANGE && n.c != 0u32 { box_escape_all(ast, p, n.c, flags) }
   } else if n.kind == NK_EX_CALL {
     box_escape_all(ast, p, n.a, flags)
     box_escape_all_list(ast, p, n.b, flags)
@@ -710,7 +867,7 @@ fn box_check_node(ref ast: Ast, ref p: Program, nid: U32, flags: RawPtr, safe_bo
     return
   }
   if n.kind == NK_EX_CALL {
-    if (m.flags & (MF_BUILTIN_METHOD | MF_METHOD_CALL | MF_CLOSURE_CALL | MF_DYN_CALL)) == 0u32 && m.aux1 == INTR_ADDR_OF {
+    if call_intrinsic(m) == INTR_ADDR_OF {
       /* Taking a raw address of a Box or any field inside it (e.g. addr_of(b.x)) escapes the Box! */
       box_escape_all_list(ast, p, n.b, flags)
       return
@@ -787,6 +944,7 @@ fn box_check_node(ref ast: Ast, ref p: Program, nid: U32, flags: RawPtr, safe_bo
   } else if n.kind == NK_EX_WHILE || n.kind == NK_EX_INDEX || n.kind == NK_EX_RANGE || n.kind == NK_EX_ELSE {
     box_check_node(ast, p, n.a, flags, false)
     box_check_node(ast, p, n.b, flags, false)
+    if n.kind == NK_EX_RANGE && n.c != 0u32 { box_check_node(ast, p, n.c, flags, false) }
   } else if n.kind == NK_EX_MATCH {
     /* Match on Box uses gen_expr_to_slot -> RC touch, so walk scrutinee with safe=false */
     box_check_node(ast, p, n.a, flags, false)
@@ -860,21 +1018,17 @@ fn box_check_node(ref ast: Ast, ref p: Program, nid: U32, flags: RawPtr, safe_bo
 
 pub fn eff_analyze_box_escape(inout a: Arena, ref ast: Ast, ref p: Program) unsafe -> RawPtr {
   let flags = arena_calloc(inout a, to_usize(p.sym_count) + 16usize)
+  // A candidate's binding must have a concrete Box type. Most programs
+  // have none; in that case both tree walks can only leave zero flags.
+  var tid = 1u32
+  while tid < p.type_count && ty_get(p, tid).kind != TK_TY_BOX { tid += 1u32 }
+  if tid >= p.type_count { return flags }
   var fi: USize = 0usize
   while fi < p.all_fns.len {
     let fsid = u32vec_get(p.all_fns, fi)
     let fs = sym_get(p, fsid)
     let item = ast_get(ast, fs.node_id)
-    var root: U32 = 0u32
-    if (fs.flags & SF_EFF_BODY) != 0u32 {
-      root = fs.node_id
-    } else if item.kind == NK_TEST {
-      root = item.a
-    } else if item.kind == NK_EX_CLOS {
-      root = item.d
-    } else {
-      root = item.b
-    }
+    let root = sym_body_node(fs, item)
     if root != 0u32 {
       box_collect_cands(ast, p, root, flags)
       box_check_node(ast, p, root, flags, false)
@@ -1071,6 +1225,9 @@ fn tco_body_has_blocker(ref ast: Ast, ref p: Program, fn_sid: U32, nid: U32) uns
     return tco_body_has_blocker_list(ast, p, fn_sid, n.a)
   }
   if n.kind == NK_EX_IF || n.kind == NK_EX_FOR || n.kind == NK_EX_ARM {
+    return tco_body_has_blocker(ast, p, fn_sid, n.a) || tco_body_has_blocker(ast, p, fn_sid, n.b) || tco_body_has_blocker(ast, p, fn_sid, n.c)
+  }
+  if n.kind == NK_EX_RANGE && n.c != 0u32 {
     return tco_body_has_blocker(ast, p, fn_sid, n.a) || tco_body_has_blocker(ast, p, fn_sid, n.b) || tco_body_has_blocker(ast, p, fn_sid, n.c)
   }
   if n.kind == NK_EX_WHILE || n.kind == NK_EX_BINARY || n.kind == NK_EX_INDEX || n.kind == NK_EX_RANGE || n.kind == NK_EX_ELSE || n.kind == NK_ST_ASSIGN {

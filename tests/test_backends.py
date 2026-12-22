@@ -144,6 +144,148 @@ if (rc) process.exit(rc);
     return run_cmd([NODE, "--no-warnings", "-e", script])
 
 
+def check_target_program(compiler, td, name, source, description, compile_only=(), *, expected=None):
+    pkg = make_pkg(td, name, source)
+    for target in ("x86_64", "aarch64", "wasm32", *compile_only):
+        out = os.path.join(td, name + "-" + target)
+        for opt in ("--release", "--no-opt"):
+            result = build(compiler, pkg, out, ["--target", target, opt])
+            if result.returncode == 0 and target not in compile_only:
+                if target == "wasm32":
+                    result = run_wasm_wasi(out)
+                else:
+                    result = run_cmd(([QEMU] if target == "aarch64" else []) + [out])
+                if result.returncode == 0 and expected is not None:
+                    check((result.stdout, result.stderr) == expected,
+                          f"{target} {opt} exact output ({name})",
+                          f"stdout {result.stdout[:80]!r}, stderr {result.stderr[:80]!r}")
+            check(result.returncode == 0, f"{target} {opt} {description} ({name})", result.stderr)
+
+
+def test_print_lines(compiler, td):
+    # Exercise the byte boundary on either side of the short line buffer.
+    # Reuse the same string after each write to catch changes to shared data.
+    values = ["", "\n", "a\0b", "🍇", "π" * 32, *("x" * n for n in (1, 62, 63, 64, 65, 4097))]
+    literals = ", ".join(json.dumps(s, ensure_ascii=False).replace(r"\u0000", r"\0") for s in values)
+    source = f"""module print_lines.main
+use std.io (print, println, eprint, eprintln)
+fn main() io {{
+  let values: [String; {len(values)}] = [{literals}]
+  for value in values {{
+    println(value)
+    eprintln(value)
+    print(value)
+    eprint(value)
+    println(value)
+    eprintln(value)
+  }}
+  println("done")
+  eprintln("done")
+}}
+"""
+    output = "".join(s + "\n" + s + s + "\n" for s in values) + "done\n"
+    check_target_program(compiler, td, "print_lines", source, "literal and dynamic line output",
+                         ("macos-aarch64", "windows-x64"), expected=(output, output))
+
+
+def test_buffer_wipe(compiler, td):
+    source = """module buffer_wipe.main
+use std.pqc (secure_zero)
+use std.rt (fence_acquire, fence_release, heap_alloc_count, heap_live_count)
+fn check_wipe(n: USize) {
+  var b: Bytes = Bytes.empty()
+  for _ in 0usize..n { b.push(165u8) }
+  let saved = b
+  unsafe { fence_release() }
+  secure_zero(inout b)
+  unsafe { fence_acquire() }
+  assert b.len() == n && saved.len() == n
+  for i in 0usize..n {
+    assert saved[i] == 165u8 && b[i] == 0u8
+    b[i] = 255u8
+  }
+  let count = heap_alloc_count()
+  secure_zero(inout b)
+  assert heap_alloc_count() == count
+  for v in b { assert v == 0u8 }
+}
+fn main() {
+  for n in 0usize..66usize { check_wipe(n) }
+  assert heap_live_count() == 0
+}
+"""
+    check_target_program(compiler, td, "buffer_wipe", source, "fences and copy-on-write")
+
+
+def test_float_store_order(compiler, td):
+    # Compare the bits with a scalar expression on the same target. Distinct
+    # NaN payloads expose operand reversal. The odd lengths leave scalar tails.
+    for width, nan in ((32, 0x7fc00000), (64, 0x7ff8000000000000)):
+        name = f"store_order_{width}"
+        ty = f"F{width}"
+        bits = f"f{width}_bits"
+        value = f"f{width}_from_bits"
+        source = f"""module {name}.main
+use std.rt ({value}, {bits}, heap_live_count)
+
+fn same(ref c: List[{ty}], expected: {ty}) {{
+  for i in 0usize..c.len {{ assert {bits}(c[i]) == {bits}(expected) }}
+}}
+
+fn stores(n: Int, x: {ty}, y: {ty}, k: {ty}, m: {ty}) {{
+  var a = List[{ty}]()
+  var b = List[{ty}]()
+  for _ in 0..n {{ a.push(x); b.push(y) }}
+  var c = b
+  for i in 0..n {{ c[i] += a[i] * k }}
+  same(c, y + x * k)
+  same(b, y)
+  for i in 0..n {{ c[i] = a[i] * b[i] }}
+  same(c, x * y)
+  c = b
+  for i in 0..n {{ c[i] *= a[i] }}
+  same(c, y * x)
+  same(b, y)
+  for i in 0..n {{ c[i] = a[i] * k + b[i] }}
+  same(c, x * k + y)
+  for i in 0..n {{ c[i] = k * a[i] + b[i] }}
+  same(c, k * x + y)
+  for i in 0..n {{ c[i] = b[i] + k * a[i] }}
+  same(c, y + k * x)
+  for i in 0..n {{ c[i] = a[i] * k + b[i] * m }}
+  same(c, x * k + y * m)
+  // Start off-center so a partial vector and an empty range both occur.
+  var j = 1
+  while j < n {{
+    c[j] = b[j] * m + a[j] * k
+    j += 1
+  }}
+  assert j == n
+  for i in 0..n {{
+    let expected = if i == 0 {{ x * k + y * m }} else {{ y * m + x * k }}
+    assert {bits}(c[i]) == {bits}(expected)
+  }}
+  for i in 0..n {{ c[i] = k * a[i] }}
+  same(c, k * x)
+  for i in 0..n {{ c[i] = a[i] * k }}
+  same(c, x * k)
+}}
+
+fn main() {{
+  let minus = {value}({1 << (width - 1)}u{width})
+  let one = 1.0f{width}
+  for n in [1, 7, 8, 15, 16, 23, 24, 31, 53] {{
+    stores(n, {value}({nan + 1}u{width}), {value}({nan + 2}u{width}),
+              {value}({nan + 3}u{width}), {value}({nan + 4}u{width}))
+    stores(n, minus, minus, one, one)
+    stores(n, minus, 0.0f{width}, one, -one)
+  }}
+  assert heap_live_count() == 0
+}}
+"""
+        check_target_program(compiler, td, name, source, f"{ty} stores preserve NaN payloads and signed zero")
+
+
 def test_array_iteration(compiler, td):
     plain = """@forbid(unsafe)
 module arrays.main
@@ -190,23 +332,72 @@ fn main() {
   assert heap_live_count() == 0
 }
 """
-    for name, source in (("arrays", plain), ("array_values", owned)):
-        pkg = make_pkg(td, name, source)
-        targets = ["x86_64", "aarch64", "wasm32"]
-        if name == "arrays":
-            targets.extend(["macos-aarch64", "windows-x64", "uefi-x64"])
-        for target in targets:
-            out = os.path.join(td, name + "-" + target)
-            for opt in ("--release", "--no-opt"):
-                result = build(compiler, pkg, out, ["--target", target, opt])
-                if result.returncode == 0:
-                    if target == "wasm32":
-                        result = run_wasm_wasi(out)
-                    elif target in ("x86_64", "aarch64"):
-                        result = run_cmd(([QEMU] if target == "aarch64" else []) + [out])
-                check(result.returncode == 0, f"{target} {opt} fixed array loops ({name})", result.stderr)
+    repeats = """@forbid(unsafe)
+module array_repeats.main
+use std.rt (f32_bits, f32_from_bits, f64_bits, f64_from_bits, to_u8)
+
+struct Pattern { first: U64, second: U64 }
+@repr(packed)
+struct Guarded { start: U8, data: [Pattern; 36], stop: U8 }
+
+fn next_pattern(inout n: Int) -> Pattern {
+  n += 1
+  Pattern(first: 0x0123456789abcdefu64, second: 0xfedcba9876543210u64)
+}
+
+fn next_word(inout n: Int) -> U16 {
+  n += 1
+  0xa35fu16
+}
+
+fn main() {
+  var calls = 0
+  let one = [next_word(inout calls); 1]
+  let small = [next_word(inout calls); 7]
+  let eight = [-12345i16; 8]
+  let words = [next_word(inout calls); 257]
+  assert calls == 3
+  assert one[0usize] == 0xa35fu16
+  for v in small { assert v == 0xa35fu16 }
+  for v in eight { assert v == -12345i16 }
+  for v in words { assert v == 0xa35fu16 }
+  let nan = [f32_from_bits(0x7fc01234u32); 33]
+  let sign = [f64_from_bits(0x8000000000000000u64); 9]
+  for v in nan { assert f32_bits(v) == 0x7fc01234u32 }
+  for v in sign { assert f64_bits(v) == 0x8000000000000000u64 }
+  let signed = [-97i8; 67]
+  for v in signed { assert v == -97i8 }
+  let small_pair = [next_pattern(inout calls); 2]
+  let odd_pair = [next_pattern(inout calls); 257]
+  let guarded = Guarded(start: 3u8, stop: 5u8, data: [next_pattern(inout calls); 36])
+  assert calls == 6
+  assert guarded.start == 3u8 && guarded.stop == 5u8
+  for p in guarded.data {
+    assert p.first == 0x0123456789abcdefu64 && p.second == 0xfedcba9876543210u64
+  }
+  for p in odd_pair {
+    assert p.first == small_pair[1usize].first && p.second == small_pair[0usize].second
+  }
+  let odd = [[1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]; 11]
+  let full = [[4, 5, 6, 7]; 9]
+  let more = [[0xceu8; 33]; 3]
+  let wide = [[0x5bu8; 4097]; 3]
+  for i in 0usize..11usize {
+    for j in 0usize..15usize { assert odd[i][j] == to_u8(j + 1usize) }
+  }
+  assert full[8usize][0usize] == 4 && full[8usize][3usize] == 7
+  assert more[2usize][32usize] == 0xceu8
+  assert wide[1usize][0usize] == 0x5bu8 && wide[2usize][4096usize] == 0x5bu8
+}
+"""
+    for name, source in (("arrays", plain), ("array_values", owned), ("array_repeats", repeats)):
+        extra = ("macos-aarch64", "windows-x64", "uefi-x64") if name in ("arrays", "array_repeats") else ()
+        check_target_program(compiler, td, name, source, "fixed array loops", extra)
 
     cases = [
+        ("E1042", """struct Owned { first: Int, second: Int }
+impl Drop for Owned { fn drop(inout self) {} }
+fn main() { let _ = [Owned(first: 1, second: 2); 33] }"""),
         ("E1048", "fn main() { var xs = [1, 2, 3]; for x in xs { xs[0usize] = x } }"),
         ("E1044", """struct Item { v: Int }
 impl Drop for Item { fn drop(inout self) -> Unit {} }
@@ -220,7 +411,7 @@ fn main() { let xs = [Item(v: 1)]; for x in xs { assert x.v == 1 } }"""),
 
 def test_wasi_stdin(compiler, td):
     src = """use std.io (read_line, read_line_fd, BufReader)
-use std.rt (heap_live_count)
+use std.rt (heap_alloc_count, heap_live_count)
 
 fn expect(value: Option[String], want: String) {
   match value { .some(s) { assert s == want } .none { panic("expected a line") } }
@@ -247,6 +438,12 @@ fn read_input() io fails IoError -> Unit {
   assert (inout reader).read_all_bounded(0usize)? == ""
   match (inout reader).read_line()? { .none {} .some(_) { panic("expected buffered EOF") } }
   match read_line()? { .none {} .some(_) { panic("expected EOF") } }
+  // A fresh reader at EOF needs at most one staging buffer and one
+  // destination. WASI must not build either buffer with repeated pushes.
+  let before = heap_alloc_count()
+  var fresh = BufReader.new(0)
+  assert fresh.read_bytes(4096usize)?.is_empty()
+  assert heap_alloc_count() <= before + 2u64
 }
 
 fn main() io {
@@ -271,6 +468,7 @@ const {WASI} = require('node:wasi');
 const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
 const wasi = new WASI({version: 'preview1', returnOnExit: true});
 const imports = wasi.getImportObject();
+assert.deepEqual(WebAssembly.Module.imports(mod).map(x => x.name), ['fd_read']);
 const read = imports.wasi_snapshot_preview1.fd_read;
 let calls = 0;
 imports.wasi_snapshot_preview1.fd_read = (...args) => ++calls === 1 ? 27 : read(...args);
@@ -280,6 +478,231 @@ assert.ok(calls > 1);
         result = subprocess.run([NODE, "--no-warnings", "-e", script, wasm], input=data,
                                 capture_output=True, text=True, timeout=10)
     check(result.returncode == 0, "WASI stdin retries EINTR and preserves buffered lines, partial reads and EOF", result.stderr)
+
+
+def test_static_reachability(compiler, td):
+    # Omit a private array used only by an unreachable function. Later
+    # retained arrays must still point to the correct data after compaction.
+    pkg = make_pkg(td, "static_reach", """module static_reach.main
+@align(64)
+const DEAD: [U16; 32] = [0xdeadu16; 32]
+fn unused(i: Int) -> U16 { DEAD[i] }
+@align(128)
+const LIVE: [Int; 2] = [13, 23]
+@align(32)
+pub const PUBLIC: [U16; 16] = [0xbeefu16; 16]
+@section(".rodata.keep")
+const PLACED: [U16; 16] = [0xcafeu16; 16]
+trait Read { fn read(ref self) -> Int }
+struct Index { i: Int }
+impl Read for Index { fn read(ref self) -> Int { LIVE[self.i] } }
+fn dispatch(x: dyn Read) -> Int { x.read() }
+fn main() {
+  let value = Index(i: 1)
+  let callback: fn(dyn Read) -> Int = dispatch
+  assert callback(ref value) == 23
+}
+""")
+    for target in ("x86_64", "aarch64", "wasm32"):
+        out = os.path.join(td, "static_reach-" + target)
+        for mode in ("--release", "--no-opt"):
+            result = build(compiler, pkg, out, ["--target", target, mode, "--strip"])
+            label = f"{target} {mode} dead, public and sectioned arrays with live vtable reference"
+            if result.returncode:
+                check(False, label, result.stderr)
+                continue
+            data = Path(out).read_bytes()
+            present = (b"\xad\xde" * 32 in data, b"\xef\xbe" * 16 in data, b"\xfe\xca" * 16 in data)
+            if target == "wasm32":
+                result = run_wasm_wasi(out)
+            else:
+                result = run_cmd([QEMU, out] if target == "aarch64" else [out])
+            check(result.returncode == 0 and present == (mode == "--no-opt", True, True),
+                  label, f"present={present} {result.stderr}")
+
+
+def test_wasi_streams(compiler, td):
+    src = """@forbid(unsafe)
+module streams.main
+use std.io (BufReader, BufWriter, StackBufWriter)
+use std.rt (heap_live_count)
+
+fn run() io fails IoError {
+  var r = BufReader.with_capacity(0, 3usize)
+  let original = "????".as_bytes()
+  var dst = original
+  assert r.read_until_into(0u8, inout dst)? == 4usize
+  assert dst[0usize] == 120u8 && dst[3usize] == 0u8
+  assert original.as_string() == "????"
+  match r.read_until_into(0u8, inout dst) {
+    .err(e) { assert e.code == 27 && dst.as_string() == "long" }
+    .ok(_) { panic("expected limit") }
+  }
+  r.skip_until(0u8)?
+  let tail = r.read_all_bytes_bounded(4usize)?
+  assert tail.as_string() == "tail"
+  r.close()
+  assert r.as_raw_fd() == -1i32 && r.read_line().is_err()
+  var borrowed = BufWriter.with_capacity(1, 8usize)
+  borrowed.write_bytes(tail)?
+  borrowed.write_prefix(dst, 2usize)?
+  borrowed.write_int_line(-12)?
+  borrowed.write_line("hello world")?
+  borrowed.write_u64_line(U64.max)?
+  borrowed.close()?
+  assert borrowed.write("closed").is_err()
+  // WASI gives the first preopened directory descriptor 3.
+  var owned = BufReader.new(3)
+  owned.close()
+  owned.close()
+  var w = StackBufWriter.new(4)
+  w.write("abcdef")?
+  match w.flush() {
+    .err(e) { assert e.code == 6 && w.buffered() == 4usize }
+    .ok(_) { panic("expected would block") }
+  }
+  w.flush()?
+  w.write("!")?
+  match w.close() {
+    .err(e) { assert e.code == 8 }
+    .ok(_) { panic("expected close error") }
+  }
+  w.close()?
+  assert w.buffered() == 0usize && w.write("closed").is_err()
+  var failing = BufWriter.new(5)
+  failing.write("test")?
+  match failing.close() {
+    .err(e) { assert e.code == 6 }
+    .ok(_) { panic("expected flush error") }
+  }
+  failing.close()?
+  for fd in [6, 7] {
+    var bad = BufWriter.new(fd)
+    bad.write("bad count")?
+    match bad.close() {
+      .err(e) { assert e.code == 29 && bad.buffered() == 0usize }
+      .ok(_) { panic("expected bad count") }
+    }
+  }
+}
+
+fn main() io {
+  match run() { .ok(_) {} .err(e) { panic(e.message) } }
+  assert heap_live_count() == 0
+}
+"""
+    path = os.path.join(td, "streams.wasm")
+    script = """
+const assert = require('node:assert/strict');
+const {WASI} = require('node:wasi');
+const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+const dir = require('node:path').dirname(process.argv[1]);
+const wasi = new WASI({version: 'preview1', returnOnExit: true, preopens: {'/test': dir}});
+assert.deepEqual(WebAssembly.Module.imports(mod).map(x => x.name).sort(), ['fd_close', 'fd_read', 'fd_write']);
+const imports = wasi.getImportObject();
+const api = imports.wasi_snapshot_preview1;
+const {fd_write, fd_close} = api;
+const released = [], attempts = [];
+let instance;
+api.fd_close = fd => {
+  released.push(fd);
+  if (fd === 3) {
+    assert.equal(fd_close(fd), 0);
+    return 0;
+  }
+  return 8;
+};
+api.fd_write = (fd, iov, count, out) => {
+  if (fd === 1 || fd === 2) return fd_write(fd, iov, count, out);
+  assert.equal(count, 1);
+  const mem = Buffer.from(instance.exports.memory.buffer);
+  const ptr = mem.readUInt32LE(iov), len = mem.readUInt32LE(iov + 4);
+  if (fd === 4) {
+    attempts.push(mem.toString('utf8', ptr, ptr + len));
+    if (attempts.length === 1) return 27; // EINTR
+    if (attempts.length === 3) return 6; // EAGAIN after a short write
+    mem.writeUInt32LE(attempts.length === 2 ? 2 : len, out);
+    return 0;
+  }
+  if (fd === 5) return 6;
+  mem.writeUInt32LE(fd === 6 ? 0 : len + 1, out);
+  return 0;
+};
+instance = new WebAssembly.Instance(mod, imports);
+assert.equal(wasi.start(instance), 0);
+assert.deepEqual(released, [3, 4, 5, 6, 7]);
+assert.deepEqual(attempts, ['abcdef', 'abcdef', 'cdef', 'cdef', '!']);
+"""
+    for writer in ("BufWriter", "StackBufWriter"):
+        pkg = make_pkg(td, "streams", src.replace("StackBufWriter.new(4)", f"{writer}.new(4)"))
+        for mode in ("--release", "--no-opt"):
+            result = build(compiler, pkg, path, ["--target", "wasm32", mode])
+            if result.returncode == 0:
+                result = subprocess.run([NODE, "--no-warnings", "-e", script, path], input="xyz\0longer\0tail",
+                                        capture_output=True, text=True, timeout=10)
+            check(result.returncode == 0 and result.stdout == "taillo-12\nhello world\n18446744073709551615\n",
+                  f"WASI {writer}, partial writes and descriptor ownership {mode}", result.stderr)
+
+
+def test_wasm_reachability(compiler, td):
+    # This export needs the callback, trait implementation, drop and handler.
+    # Wasm folds the dead I/O branch even in a --no-opt build.
+    # Enum tags share storage with intrinsic IDs. Exercise the full byte
+    # range without pulling in any WASI imports from the constructors.
+    variants = "\n".join(f"  v{i}(Int)" for i in range(256))
+    calls = "\n".join(f"  let _ = Tag.v{i}(before)" for i in range(256))
+    pkg = make_pkg(td, "reach", """use std.io (println, BufReader, BufWriter)
+use std.time (sleep_ms)
+use std.uuid (v4)
+
+enum Tag {
+""" + variants + """
+}
+
+trait Read { fn read(ref self) -> Int }
+struct Guard { count: Box[Int] }
+impl Read for Guard { fn read(ref self) -> Int { self.count.get() } }
+impl Drop for Guard { fn drop(inout self) { self.count.set(self.count.get() + 1) } }
+fn read(x: dyn Read) -> Int { x.read() }
+fn guarded(counter: Box[Int]) -> Int {
+  let g = Guard(count: counter)
+  read(ref g)
+}
+
+effect Bonus { fn get() -> Int }
+fn bonus() Bonus -> Int { perform Bonus.get() }
+
+export "C" fn probe() io -> Int {
+  if false { println("dead"); sleep_ms(1u64); let _ = v4() }
+  if false {
+    var reader = BufReader.new(3)
+    reader.close()
+    var writer = BufWriter.new(4)
+    let _ = writer.close()
+  }
+  let counter = Box.new(4)
+  let callback: fn(Box[Int]) -> Int = guarded
+  let before = callback(counter)
+""" + calls + """
+  let value = Option.some(before)
+  let extra = handle { bonus() } with Bonus { fn get(resume) { resume(3) * 2 } }
+  assert value.unwrap_or(-1) == 4 && counter.get() == 5
+  extra
+}
+""", kind="lib")
+    path = os.path.join(td, "reach.wasm")
+    script = """
+const assert = require('node:assert/strict');
+const mod = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+assert.deepEqual(WebAssembly.Module.imports(mod), []);
+assert.equal(new WebAssembly.Instance(mod).exports.probe(), 6n);
+"""
+    for mode in ("--no-opt", "--release"):
+        result = build(compiler, pkg, path, ["--target", "wasm32", mode])
+        if result.returncode == 0:
+            result = run_cmd([NODE, "-e", script, path])
+        check(result.returncode == 0, f"Wasm reachable callbacks and effects without dead imports {mode}",
+              result.stderr)
 
 
 def test_wasi_clocks(compiler, td):
@@ -424,14 +847,164 @@ fn main() io { var ns = 0u64; let out = unsafe { addr_of(ns) }; let _ = unsafe {
               f"WASI clock intrinsic checks {name}", result.stderr)
 
 
+def test_wasi_random(compiler, td):
+    src = """use std.uuid (v4, v7)
+use std.pqc (random_bytes)
+use std.rt (heap_alloc_count, heap_live_count)
+fn sample(n: USize) io fails IoError -> Unit {
+  let b = random_bytes(n)?
+  assert b.len() == n
+}
+fn main() io fails IoError -> Unit {
+  let before = heap_alloc_count()
+  let a = v4()
+  let b = v7()
+  assert a.version() == 4u8 && a.variant() == 2u8
+  assert b.version() == 7u8 && b.variant() == 2u8 && b.timestamp_ms() > 0u64
+  sample(0usize)?
+  assert heap_alloc_count() == before
+  sample(4097usize)?
+  assert heap_alloc_count() == before + 1u64
+  assert heap_live_count() == 0
+}
+"""
+    check_target_program(compiler, td, "random_os", src, "stack UUIDs and direct OS random bytes")
+
+    lib = """use std.uuid (v4, v7)
+use std.pqc (random_bytes)
+use std.rt (heap_live_count, to_u8)
+export "C" fn four() io {
+  let id = v4()
+  assert id.hi == 0xf0f1f2f3f4f546f7u64 && id.lo == 0xb8f9fafbfcfdfeffu64
+}
+export "C" fn sample(n: USize) io -> Int {
+  var result = 0
+  match random_bytes(n) {
+    .ok(b) {
+      assert b.len() == n
+      for i in 0usize..n { assert b[i] == to_u8((i + 240usize) & 255usize) }
+    }
+    .err(e) { result = e.code }
+  }
+  assert heap_live_count() == 0
+  result
+}
+"""
+    seven = """export "C" fn seven() io {
+  let id = v7()
+  assert id.hi == 0x0123456789ab76f7u64 && id.lo == 0xb8f9fafbfcfdfeffu64
+}
+"""
+    paths = []
+    for name, program in (("random_only", lib), ("random_clock", lib + seven)):
+        paths.append(os.path.join(td, name + ".wasm"))
+        result = build(compiler, make_pkg(td, name, program, kind="lib"), paths[-1],
+                       ["--target", "wasm32", "--release"])
+        if result.returncode != 0:
+            break
+    if result.returncode == 0:
+        result = run_cmd([NODE, "-e", """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const modules = process.argv.slice(1).map(p => new WebAssembly.Module(fs.readFileSync(p)));
+const prefix = 'wasi_snapshot_preview1.';
+const imports = mod => WebAssembly.Module.imports(mod).map(x => x.module + '.' + x.name).sort();
+assert.deepEqual(imports(modules[0]), [prefix + 'random_get']);
+assert.deepEqual(imports(modules[1]), [prefix + 'clock_time_get', prefix + 'random_get']);
+let e, errors = [], reads = [];
+function random_get(out, len) {
+  reads.push(len);
+  const dst = new Uint8Array(e.memory.buffer, out, len);
+  for (let i = 0; i < len; i++) dst[i] = 240 + i;
+  return errors.shift() ?? 0;
+}
+function clock_time_get(id, precision, out) {
+  assert.equal(id, 0);
+  new DataView(e.memory.buffer).setBigUint64(out, 0x0123456789abn * 1000000n, true);
+  return 0;
+}
+const instantiate = mod => new WebAssembly.Instance(mod, {wasi_snapshot_preview1: {
+  random_get, clock_time_get
+}}).exports;
+e = instantiate(modules[0]);
+assert.equal(e.sample(0n), 0n);
+assert.deepEqual(reads, []);
+errors = [27, 27]; // WASI EINTR, twice
+assert.equal(e.sample(4097n), 0n);
+e.four();
+assert.deepEqual(reads, [4097, 4097, 4097, 16]);
+for (const code of [29, 65536, -1]) {
+  errors = [code];
+  assert.equal(e.sample(17n), BigInt(code >>> 0));
+}
+errors = [29];
+assert.throws(() => e.four(), WebAssembly.RuntimeError);
+e = instantiate(modules[1]);
+e.seven();
+errors = [65536];
+assert.throws(() => e.seven(), WebAssembly.RuntimeError);
+""", *paths])
+    check(result.returncode == 0, "WASI entropy imports, byte order, retries and errors", result.stderr)
+
+    call = "unsafe { wasi_random_get(out, 8u32) }"
+    source = """use std.rt (wasi_random_get)
+fn main() io { var buf = 0u64; let out = unsafe { addr_of(buf) }; let _ = CALL }
+"""
+    for name, target, program, code in (
+        ("native", "x86_64", source.replace("CALL", call), "wasi_random_get"),
+        ("arity", "wasm32", source.replace("CALL", call.replace(", 8u32", "")), "E0601"),
+        ("pointer", "wasm32", source.replace("CALL", call.replace("out", "8u32")), "E0601"),
+        ("length", "wasm32", source.replace("CALL", call.replace("8u32", "out")), "E0601"),
+        ("unsafe", "wasm32", source.replace("CALL", "wasi_random_get(out, 8u32)"), "E0801"),
+        ("io", "wasm32", source.replace("CALL", call).replace("main() io", "main()"), "E0801"),
+    ):
+        pkg = make_pkg(td, "entropy_" + name, program)
+        result = run_cmd([compiler, "check", pkg, "--target", target, "--human"])
+        check(result.returncode != 0 and code in result.stderr,
+              f"WASI random_get intrinsic checks {name}", result.stderr)
+
+
+def test_pool_portability(compiler, td):
+    src = """@forbid(unsafe)
+use pool (Pool, FrameBuffers)
+fn main() io {
+  var p: Pool[Int] = Pool.new(2usize)
+  var h = p.insert(11) else panic("insert")
+  let old = p.recycle(inout h, 13) else panic("recycle")
+  let item = p.remove(h) else panic("remove")
+  assert old == 11 && item == 13
+  assert FrameBuffers.new(3usize, 16usize).capacity() == 3usize
+}
+"""
+    pkg = Path(make_pkg(td, "portable_pool", src))
+    (pkg / "sweat.json").write_text(json.dumps({
+        "name": pkg.name, "entry": "src/main.swt",
+        "dependencies": {"pool": {"path": str(Path(ROOT) / "packages/pool")}}
+    }))
+    for target in ("wasm32", "windows-x64", "macos-aarch64"):
+        path = str(pkg / ("pool-" + target))
+        flags = ["--target", target, "--release"]
+        if target != "wasm32":
+            flags.append("--desktop-runtime")
+        result = build(compiler, str(pkg), path, flags)
+        if target == "wasm32" and result.returncode == 0:
+            result = run_wasm_wasi(path)
+        check(result.returncode == 0, f"{target} pool and frame owners with OS entropy", result.stderr)
+
+
 def core_string_conformance_program():
     source = [r"""module core_strings.main
 use std.io (println)
 use std.rt (f64_from_bits, heap_live_count, to_u32)
 const TAIL: String = comptime "éXYZ".slice(2usize, 100usize)
 const EMPTY: String = comptime "abc".slice(3usize, 1usize)
-fn number(bits: U64) io { println(String.from_f64(f64_from_bits(bits))) }
+fn number(bits: U64) io {
+  let value = f64_from_bits(bits)
+  println(String.from_f64(value))
+  println(String.from_f64_shortest(value))
+}
 fn main() io {
+  assert String.from_f64_shortest(0.125 / 16.0) == "0.0078125"
   assert "".first().is_none()
   assert TAIL == "éXYZ".slice(2usize, 100usize) && TAIL == "XYZ"
   assert EMPTY == "abc".slice(3usize, 1usize) && EMPTY == ""
@@ -450,12 +1023,18 @@ fn main() io {
     for exp in range(2048):
         bits = exp << 52
         bits_to_check.extend((bits, bits | 0x800fffffffffffff, bits | ((exp * 1099511628211) & ((1 << 52) - 1))))
-    # Adjacent binary64 values at a half-away rounding tie and a decimal carry.
-    for v in (0.0078125, 0.9999995, 999999999.9999995):
+    # The two values near 2**50 end in .25 and .75 exactly. The shortest
+    # decimals end in .2 and .8, testing nearest-even rounding both ways.
+    # Include fixed rounding carries and changes of notation on either side.
+    for v in (0.0078125, 0.9999995, 999999999.9999995, 2**50 + 0.25, 2**50 + 0.75,
+              1e-4, 1e16, 1e23, 1.0000000000000002):
         mid = int.from_bytes(struct.pack(">d", v), "big")
         for bits in [mid - 1, mid, mid + 1, mid | (1 << 63)]:
             bits_to_check.append(bits)
             source.append(f"  number({bits}u64)")
+    for bits in [1 << 63, 1, 2, 3, (1 << 52) - 1, 0x7fefffffffffffff, 0xfff0000000000000]:
+        bits_to_check.append(bits)
+        source.append(f"  number({bits}u64)")
     source.append("  assert heap_live_count() == 0u64\n}")
     expected = []
     for bits in bits_to_check:
@@ -469,6 +1048,8 @@ fn main() io {
             scaled = (2 * n * 1_000_000 + d) // (2 * d)
             prefix = "-" if bits >> 63 else ""
             expected.append(f"{prefix}{scaled // 1_000_000}.{scaled % 1_000_000:06d}")
+        # Python repr uses the same exponent cutoffs but adds .0 to integers.
+        expected.append("NaN" if value != value else repr(value).removesuffix(".0"))
     return "\n".join(source), expected
 
 
@@ -484,6 +1065,11 @@ def json_conformance_program():
         documents.append("{" + ",".join(fields) + "}")
     documents += [json.dumps(list(range(512))), '{"nested":' + documents[-1] + '}',
                   r'"ascii prefix ending in \u00e9"', r'"prefix\u0000suffix"', '"café"']
+    # Brackets and commas inside strings and empty containers inflate the
+    # reservation estimate. Whitespace and nested values exercise growth.
+    documents += [json.dumps([",[{\\" * 128, [], {}, "x"]),
+                  json.dumps({",[{" * 32: [[]] * 65, "tail": {"n": 5}}),
+                  "  " + json.dumps([[[i]] for i in range(65)])]
     rng = random.Random(7521)
     # Exercise the integer writer across the full signed range and digit boundaries.
     magnitudes = [10**p + offset for p in range(19) for offset in (-1, 0, 1)]
@@ -492,24 +1078,67 @@ def json_conformance_program():
     for _ in range(96):
         coefficient = rng.randint(-(10 ** 17), 10 ** 17)
         documents.append(f'{{"decimal":[{coefficient}.{rng.randrange(1000):03}e{rng.randrange(-90, 91):+}]}}')
-    documents += ['-0.000E-50', '1e400', '1E-400', ' -12.50e+3 \t', '"\\/\\b\\f"',
+    documents += ['-0', '-0.000E-50', '1e400', '1E-400', ' -12.50e+3 \t', '"\\/\\b\\f"',
+                  '[999999999999999999,1000000000000000000,9223372036854775808,-9223372036854775809]',
+                  '[10000000000000000000,99999999999999999999,1.0,0e0,1e-0]',
                   '"\\u0000\\u007f\\u07ff\\u0800\\ud800\\udc00\\udbff\\udfff"']
-    rejected = ["", "1.", "1e", "-.1", "00", "-01", "true false", "[]x", "[1,]", '"\\x"',
+    rejected = ["", "1.", "1e", "-.1", "00", "-01", "-00.1", "+0", "1e+", "1E-",
+                "18446744073709551616x", "9223372036854775807.", "true false", "[]x", "[1,]", '"\\x"',
                 "t", "tru", "frue", "fals", "false0", "nu", "nulls", "[nul]", "[trua]",
                 '"\\uD800"', '"\\uDC00"', '"\\u000"', '"\\uD800\\u0000"']
+    # Build an index over a reused prefix, then replace a decoded key
+    # across a growth boundary with a nested object using its own index.
+    fields = ",".join(f'"k{i}":{i}' for i in range(23))
+    wide = "{" + fields + "}"
+    repeated = "[" + wide + ",{" + fields + r',"\u006b0":' + wide + ',"k22":true}]'
+    documents.append(repeated)
+    # Repeated, shorter, and divergent prefixes on both sides of the object index.
+    for width in (1, 8, 16, 17, 32):
+        row = {f"field{i}": i for i in range(width)}
+        prefix = dict(list(row.items())[:-1])
+        documents.append(json.dumps([row, row, prefix, row, dict(prefix, suffix=True),
+                                     {"different": 1}, row, dict(row, extra=False)]))
+    documents += [r'[{"x":1},{"x":2,"\u0078":3}]', r'[{"":0,"n":{"α":1}},{"":2,"n":{"α":3}}]',
+                  r'[{"a":"\n","b":"x"},{"a":"\t","b":true}]']
+    rejected += ['[{"x":1},{"x":2,}]', '[{"x":1},{"x" 2}]', '[{"a":0},{"a":1,"b":}]',
+                 r'[{"\u0022":1},{""":2}]', r'[{"\u005c":1},{"\":2}]']
+    # Exercise each byte lane of the shared ASCII scan, including a final
+    # partial word and a closing quote followed by more input.
+    for size in range(8, 16):
+        prefix = "a" * size
+        documents.append(json.dumps([prefix, prefix + '"tail', prefix + "\\tail",
+                                     prefix + "é漢字", prefix + "\nrest"], ensure_ascii=False))
+        rejected.extend(['"' + prefix, '"' + prefix + r'\xinvalid"'])
+        # The bytes C2 A2 DC 80 contain the low seven bits of a quote,
+        # a backslash and a control. Keep real delimiters in every lane.
+        mixed = "¢\u0700" * 4 + prefix
+        documents.append(json.dumps([mixed, mixed + '"tail', {mixed: mixed + "\\tail"}],
+                                    ensure_ascii=False))
+    # Spilling short decoded strings must preserve escapes and UTF-8 on
+    # either side of the split, including surrogate pairs and NUL.
+    for size in (0, 30, 31, 32, 33, 64):
+        prefix = "x" * size
+        for ascii_only in (False, True):
+            documents.append(json.dumps([prefix + "\n", prefix + "\0é", "\t" + prefix + "漢",
+                                         "🙂" + prefix + "\\", prefix + "🙂\r"], ensure_ascii=ascii_only))
+        rejected.extend(['"' + prefix + r'\n\x"', '"' + prefix + r'\uD800!"'])
     source = ["""module json_values.main
-use std.json (JsonDoc, parse, parse_bounded, parse_unique_bounded)
+use std.json (JsonDoc, parse, parse_bounded, parse_unique_bounded, parse_unique_prefix, scan_number)
 use std.io (println)
-use std.rt (heap_alloc_count, heap_live_count)
+use std.rt (heap_alloc_count, heap_live_count, to_usize)
 fn scalar_array(raw: String) {
   let start = heap_alloc_count()
-  let doc = parse(raw) else { assert false; return }
+  let doc = parse_unique_bounded(raw, 1025usize) else { assert false; return }
   assert doc.arr_len(doc.root) == 1024usize
   // Storage grows geometrically. Neither direction needs per-token strings.
   assert heap_alloc_count() - start < 64u64
   let written = heap_alloc_count()
   assert doc.serialize() == raw
   assert heap_alloc_count() - written < 64u64
+  match parse_bounded(raw, 1024usize) {
+    .ok(_) { assert false }
+    .err(message) { assert message == "JSON node limit exceeded" }
+  }
 }
 fn roundtrip(raw: String) io {
   let doc = parse(raw) else { assert false; return }
@@ -533,7 +1162,142 @@ fn duplicate(raw: String) {
     .err(message) { assert message == "duplicate JSON object key" }
   }
 }
-fn json_limits() {
+fn retained_json() -> JsonDoc {
+  // The concatenated input dies on return. Both keys and values must survive.
+  let key = "start-" + "αβ"
+  let raw = "{\\"" + key + "\\":\\"héllo\\",\\"\\":\\"\\",\\"nested\\":[\\"x\\\\ty\\"]}"
+  parse_unique_bounded(raw, 5usize) else panic("valid object")
+}
+fn retained_prefix() -> JsonDoc {
+  let raw = "xx " + "{\\"field\\":\\"héllo\\",\\"n\\":1.25},null"
+  var pos = 2usize
+  let d = parse_unique_prefix(raw, inout pos, 3usize, 1) else panic("valid prefix")
+  assert raw.byte_at(pos) == 44u8
+  d
+}
+fn string_boundaries() {
+  let d = retained_json()
+  assert d.serialize() == "{\\"start-αβ\\":\\"héllo\\",\\"\\":\\"\\",\\"nested\\":[\\"x\\\\ty\\"]}"
+  assert retained_prefix().serialize() == "{\\"field\\":\\"héllo\\",\\"n\\":1.25}"
+  // A truncated scalar before a closing quote cannot use later input.
+  let raw = "\\"abcdefgh" + String.from_byte(0xe2u8) + "\\""
+  let before = heap_alloc_count()
+  match parse(raw) {
+    .ok(_) { assert false }
+    .err(message) { assert message == "invalid UTF-8 in JSON string" }
+  }
+  // Validate the unescaped span before allocating a decoded copy.
+  assert heap_alloc_count() == before
+  var pos = 2usize
+  match parse_unique_prefix("x " + raw + ",0", inout pos, 1usize, 1) {
+    .ok(_) { assert false }
+    .err(message) { assert message == "invalid UTF-8 in JSON string" && pos == 2usize }
+  }
+  let bad = "{\\"abcdefg" + String.from_byte(0xc2u8) + "\\":null}"
+  match parse_unique_bounded(bad, 2usize) {
+    .ok(_) { assert false }
+    .err(message) { assert message == "invalid UTF-8 in JSON string" }
+  }
+  let tail = String.from_byte(0x80u8) + "\\""
+  for prefix in ["", "abcdefghijklmnopqrstuvwxyz0123456789"] {
+    match parse("\\"" + prefix + "\\\\n" + tail) {
+      .ok(_) { assert false }
+      .err(message) { assert message == "invalid UTF-8 in JSON string" }
+    }
+  }
+}
+fn quoted_fields() {
+  // Builders can contain raw bytes that the parser would reject.
+  let bad = "tail" + String.from_byte(0xc2u8)
+  for value in ["", "abcdefg", "abcdefgh", "a\\"b\\\\c", "x\\0y", "é漢", bad] {
+    var d = JsonDoc.empty_object()
+    let id = d.add_str(value)
+    d.obj_set(d.root, value, id)
+    let q = value.json_quote()
+    let want = "{" + q + ":" + q + "}"
+    let got = d.serialize_bounded(want.len()) else panic("exact quote limit")
+    assert got == want
+    for bound in [q.len() + 1usize, want.len() - 1usize] {
+      match d.serialize_bounded(bound) {
+        .ok(_) { assert false }
+        .err(message) { assert message == "JSON output limit exceeded" }
+      }
+    }
+  }
+  var d = JsonDoc.empty_object()
+  let raw = "é\\n\\t\\""
+  let text = d.add_str(raw)
+  d.root = text
+  // The raw bytes fit, but the escaped string does not.
+  let raw_limit = raw.len() + 2usize
+  let before = heap_alloc_count()
+  match d.serialize_bounded(raw_limit) {
+    .ok(_) { assert false }
+    .err(_) {}
+  }
+  assert heap_alloc_count() == before
+  d.root = d.add_array()
+  for _ in 0..128 { d.arr_push(d.root, text) }
+  let expected = 1usize + 128usize * (raw.json_quote().len() + 1usize)
+  let initial = heap_alloc_count()
+  let result = d.serialize()
+  assert result.len() == expected && heap_alloc_count() - initial < 16u64
+}
+fn indexed_keys(raw: String) {
+  let start = heap_alloc_count()
+  let doc = parse_unique_bounded(raw, 1025usize) else panic("wide object")
+  // The parser owns one string per key. Only the bucket index and
+  // document lists grow with the object.
+  assert heap_alloc_count() - start < 1056u64
+  assert doc.serialize() == raw
+}
+fn repeated_keys(raw: String) {
+  let start = heap_alloc_count()
+  var doc = parse_unique_bounded(raw, 225usize) else panic("records")
+  // Each record keeps its own values. Repeated keys can share storage
+  // even when a nested object or its list of values grows.
+  assert heap_alloc_count() - start < 120u64
+  assert doc.serialize() == raw
+  let snapshot = doc
+  let right = doc.pointer("/1") else panic("second record")
+  let child = doc.pointer("/1/n") else panic("nested object")
+  doc.nodes[to_usize(right)].keys[0usize] = "renamed"
+  doc.nodes[to_usize(child)].keys[0usize] = "inner"
+  let extra = doc.add_int(17)
+  doc.obj_set(right, "extra", extra)
+  assert doc.pointer("/0/a").is_some() && doc.pointer("/1/a").is_none()
+  assert doc.pointer("/1/renamed").is_some() && doc.pointer("/2/renamed").is_none()
+  assert doc.pointer("/0/n/x").is_some() && doc.pointer("/1/n/x").is_none()
+  assert doc.pointer("/1/n/inner").is_some() && doc.pointer("/2/n/inner").is_none()
+  assert doc.pointer("/1/extra").unwrap_or(-1) == extra && doc.pointer("/0/extra").is_none()
+  assert snapshot.serialize() == raw
+}
+fn decimal_ranges() {
+  let token = "x-1.25E+03" + String.from_byte(0u8) + "9"
+  let initial = heap_alloc_count()
+  let (frac, decimal) = scan_number(token, 1usize)
+  assert frac == 10usize && decimal.is_none()
+  let (huge, absent) = scan_number(token, USize.max)
+  assert huge == USize.max && absent.is_none()
+  let (top, largest) = scan_number("x9223372036854775807,", 1usize)
+  let (bottom, smallest) = scan_number("x-9223372036854775808]", 1usize)
+  assert top == 20usize && largest.unwrap_or(0) == Int.max
+  assert bottom == 21usize && smallest.unwrap_or(0) == Int.min
+  // Failed scans keep the supplied offset even after consuming a sign
+  // or entering a fraction or exponent. A genuine zero still has a value.
+  for bad in ["x-", "x-00", "x0.", "x1e+", "x-3.14E-"] {
+    let (same, missing) = scan_number(bad, 1usize)
+    assert same == 1usize && missing.is_none()
+  }
+  let (zero_end, zero) = scan_number("x-0,", 1usize)
+  assert zero_end == 3usize && zero.unwrap_or(1) == 0
+  // Consume all digits, even if the low 64 bits alone would fit in Int.
+  for wide in ["9223372036854775808", "-9223372036854775809", "18446744073709551616",
+               "-18446744073709551617", "340282366920938463463374607431768211457"] {
+    let (end, value) = scan_number(wide, 0usize)
+    assert end == wide.len() && value.is_none()
+  }
+  assert heap_alloc_count() == initial
   let signed = "x-9223372036854775808,+42;"
   assert signed.parse_int_range(1usize, 21usize).unwrap_or(0) == Int.min
   assert signed.parse_int_range(22usize, 25usize).unwrap_or(0) == 42
@@ -545,6 +1309,65 @@ fn json_limits() {
   assert signed.parse_int_range(22usize, 999usize).is_none()
   assert "x9223372036854775807".parse_int_range(1usize, 20usize).unwrap_or(0) == Int.max
   assert "x-9223372036854775809".parse_int_range(1usize, 21usize).is_none()
+  let padded = "0000000000000000000000"
+  assert (padded + "-1").parse_int().is_none()
+  assert ("-" + padded + "9223372036854775808").parse_int().unwrap_or(0) == Int.min
+  assert (padded + "18446744073709551615").parse_u64().unwrap_or(0u64) == U64.max
+  assert (padded + "18446744073709551616").parse_u64().is_none()
+  // Distinct weights in the eight- and four-byte groups, at an odd offset.
+  let digits = "901827364550"
+  let framed = "x" + digits + "!"
+  let before = heap_alloc_count()
+  assert framed.parse_int_range(1usize, 13usize).unwrap_or(0) == 901827364550
+  assert framed.parse_u64_range(1usize, 13usize).unwrap_or(0u64) == 901827364550u64
+  assert heap_alloc_count() == before
+  for i in 0usize..digits.len() {
+    for byte in [0u8, 47u8, 58u8, 127u8, 128u8, 255u8] {
+      let bad = digits.slice(0usize, i) + String.from_byte(byte) + digits.slice(i + 1usize, digits.len())
+      assert bad.parse_int().is_none() && bad.parse_u64().is_none()
+    }
+  }
+}
+fn json_limits() {
+  // Parse consecutive values from the same backing text. The delimiter
+  // belongs to the caller. A failed read never advances the cursor.
+  let stream = "xx [1] , {\\"k\\":2}  "
+  var pos = 2usize
+  let head = parse_unique_prefix(stream, inout pos, 2usize, 127) else panic("prefix")
+  assert pos == 7usize && head.serialize() == "[1]"
+  pos += 1usize
+  let tail = parse_unique_prefix(stream, inout pos, 2usize, 0) else panic("suffix")
+  assert pos == stream.len() && tail.serialize() == "{\\"k\\":2}"
+  match parse_unique_prefix(stream, inout pos, 1usize, 0) {
+    .ok(_) { assert false }
+    .err(_) { assert pos == stream.len() }
+  }
+  pos = 1usize
+  let leaf = parse_unique_prefix("[42]", inout pos, 1usize, 128) else panic("scalar leaf")
+  assert pos == 3usize && leaf.as_int(leaf.root).unwrap_or(-1) == 42
+  for depth in [-1, 128, 129] {
+    pos = 2usize
+    match parse_unique_prefix(stream, inout pos, 2usize, depth) {
+      .ok(_) { assert false }
+      .err(_) { assert pos == 2usize }
+    }
+  }
+  pos = USize.max
+  match parse_unique_prefix(stream, inout pos, 2usize, 1) {
+    .ok(_) { assert false }
+    .err(_) { assert pos == USize.max }
+  }
+  pos = 2usize
+  match parse_unique_prefix(stream, inout pos, 1usize, 1) {
+    .ok(_) { assert false }
+    .err(msg) { assert pos == 2usize && msg == "JSON node limit exceeded" }
+  }
+  let dup = "x {\\"a\\":0,\\"\\\\u0061\\":1},false"
+  match parse_unique_prefix(dup, inout pos, 3usize, 1) {
+    .ok(_) { assert false }
+    .err(msg) { assert pos == 2usize && msg == "duplicate JSON object key" }
+  }
+  invalid(stream.slice(2usize, stream.len()))
   // The duplicate value is replaced, but its original node still occupies space.
   let raw = "{\\"a\\":[0],\\"a\\":true}"
   match parse_bounded(raw, 3usize) {
@@ -603,6 +1426,39 @@ fn json_limits() {
   let check = parse(text) else { assert false; return }
   assert check.serialize() == text
 }
+fn pointers() {
+  let raw = "{\\"list\\":[{\\"x\\":123},null],\\"\\":1,\\"a/b\\":2,\\"~\\":3,\\"~1\\":4,\\"00\\":5,\\"é\\":6,\\"~2\\":7,\\"é/~\\":8}"
+  let d = parse(raw) else { assert false; return }
+  let allocations = heap_alloc_count()
+  assert d.pointer("").unwrap_or(-1) == d.root
+  let x = d.pointer("/list/0/x") else { assert false; return }
+  assert d.as_int(x).unwrap_or(-1) == 123
+  assert d.pointer("/list/1").is_some()
+  assert d.pointer("/list/2").is_none() && d.pointer("/missing").is_none()
+  assert heap_alloc_count() == allocations
+  assert d.pointer("list").is_none() && d.pointer("#/list").is_none()
+  assert d.pointer("/list/").is_none() && d.pointer("/list/-").is_none()
+  assert d.pointer("/list/00").is_none() && d.pointer("/list/+1").is_none()
+  assert d.pointer("/list/-0").is_none() && d.pointer("/list/ 1").is_none()
+  assert d.pointer("/list/4294967296").is_none()
+  assert d.pointer("/list/18446744073709551615").is_none()
+  assert d.pointer("/list/18446744073709551616").is_none()
+  assert d.pointer("/list/1/x").is_none() && d.pointer("/list/0/x/0").is_none()
+  assert d.pointer("/~").is_none() && d.pointer("/~2").is_none()
+  assert d.pointer("/é").is_none()
+  assert d.pointer("/a%2Fb").is_none()
+  var expected = 0
+  for path in ["/", "/a~1b", "/~0", "/~01", "/00", "/é", "/~02", "/é~1~0"] {
+    expected += 1
+    let id = d.pointer(path) else { assert false; return }
+    assert d.as_int(id).unwrap_or(-1) == expected
+  }
+  var malformed = JsonDoc.empty_object()
+  malformed.obj_set(malformed.root, "x", -1)
+  assert malformed.pointer("/x").is_none()
+  malformed.root = 999
+  assert malformed.pointer("").is_none()
+}
 fn builder() io {
   var d = JsonDoc.empty_object()
   let a = d.add_array()
@@ -618,6 +1474,8 @@ fn builder() io {
   assert d.obj_get(d.root, "a").unwrap_or(-1) == a && d.arr_len(a) == 4usize
   assert d.arr_get(a, 1usize).unwrap_or(-1) == i && d.as_bool(t).unwrap_or(false)
   assert d.as_int(i).unwrap_or(0) == -42 && d.as_str(s).unwrap_or("") == "hello"
+  assert d.as_int(t).is_none() && d.as_str(i).is_none() && d.as_bool(s).is_none()
+  assert d.obj_get(d.root, "absent").is_none() && d.obj_get(a, "a").is_none()
   assert d.as_number_text(i).unwrap_or("") == "-42"
   let n = parse("42.00e-60") else { assert false; return }
   assert n.as_number_text(n.root).unwrap_or("") == "42.00e-60"
@@ -643,12 +1501,23 @@ fn builder() io {
   assert d.obj_get(d.root, "a").unwrap_or(-1) == i
 }
 fn main() io {
+  decimal_ranges()
   json_limits()
+  string_boundaries()
+  quoted_fields()
+  pointers()
   builder()"""]
     source.extend(f"  roundtrip({json.dumps(s, ensure_ascii=False)})" for s in documents)
     scalars = json.dumps([True, False, None, -1234] * 256, separators=(",", ":"))
     source.append(f"  scalar_array({json.dumps(scalars)})")
+    wide = json.dumps({f"k{i}": i for i in range(1024)}, separators=(",", ":"))
+    source.append(f"  indexed_keys({json.dumps(wide)})")
     source.extend(f"  invalid({json.dumps(s)})" for s in rejected)
+    rows = [{"a": i, "b": False, "c": i, "n": {"x": 2, "y": 3}} for i in range(32)]
+    records = json.dumps(rows, separators=(",", ":"))
+    source.append(f"  repeated_keys({json.dumps(records)})")
+    source.append(r'  invalid("[{\"\\u0001\":0},{\"" + String.from_byte(1u8) + "\":1}]")')
+    source.append(r'  duplicate("[{\"x\":1},{\"x\":2,\"\\u0078\":3}]")')
     # Exercise decoded duplicate keys in both the small and indexed object paths.
     for count in (0, 15, 16, 30):
         fields = "".join(f'"k{i}":{i},' for i in range(count))
@@ -657,6 +1526,8 @@ fn main() io {
     source.extend([r'  invalid("\"" + String.from_byte(1u8) + "\"")',
                    r'  invalid("\"" + String.from_byte(255u8) + "\"")',
                    r'  invalid("\"long ASCII prefix" + String.from_byte(255u8) + "\"")',
+                   r'  invalid("\"éabcdefghi" + String.from_byte(1u8) + "01234567\"")',
+                   r'  invalid("\"éabcdefghi" + String.from_byte(0x80u8) + "01234567\"")',
                    '  assert heap_live_count() == 0u64', '}'])
     expected = [{"a": [True, -42, "hello", None]}, *(json.loads(s, parse_float=Decimal) for s in documents)]
     return "\n".join(source) + "\n", expected
@@ -684,8 +1555,35 @@ def aarch64_encoding_cases():
         for op in ("ldar", "stlr", "ldaxr"):
             yield f"{op}64", (dst, lhs), f"{op} x{dst},[x{lhs}]"
         yield "stlxr64", (dst, lhs, rhs), f"stlxr w{dst},x{lhs},[x{rhs}]"
+        for slots in (-64, -1, 0, 2, 63):
+            args = (dst, lhs, rhs, f"{slots}i32")
+            pair = f"x{dst},x{lhs}"
+            offset, post = f"[x{rhs},#{slots * 8}]", f"[x{rhs}],#{slots * 8}"
+            for op in ("ldp", "stp"):
+                yield f"{op}_off", args, f"{op} {pair},{offset}"
+                yield f"{op}_post", args, f"{op} {pair},{post}"
+            yield "stp_pre", args, f"stp {pair},{offset}!"
+            yield "stp_d_pre", args, f"stp d{dst},d{lhs},{offset}!"
+            yield "ldp_d_post", args, f"ldp d{dst},d{lhs},{post}"
+            for op in ("ldp", "stp"):
+                yield f"{op}_q_post", args, f"{op} q{dst},q{lhs},[x{rhs}],#{slots * 16}"
+        # Unscaled byte displacements and the first and last large scaled offsets.
+        for name, suffix, reg, size in [
+            ("64", "", "x", 8), ("32", "", "w", 4), ("_d", "", "d", 8),
+            ("h", "h", "w", 2), ("b", "b", "w", 1),
+            ("sw", "sw", "x", 4), ("sh", "sh", "x", 2), ("sb", "sb", "x", 1),
+        ]:
+            for op in (("ld",) if suffix.startswith("s") else ("ld", "st")):
+                for offset in (-256, -1, 0, 255, 256, 4095 * size):
+                    mnemonic = op + ("ur" if offset < 256 else "r") + suffix
+                    yield op + "r" + name, (dst, lhs, f"{offset}i32"), f"{mnemonic} {reg}{dst},[x{lhs},#{offset}]"
         for offset in (-256, -1, 0, 255):
-            yield "ldrsb", (dst, lhs, f"{offset}i32"), f"ldursb x{dst},[x{lhs},#{offset}]"
+            args = (dst, lhs, f"{offset}i32")
+            for op in ("ldr", "str"):
+                post = f"[x{lhs}],#{offset}"
+                yield f"{op}b_post", args, f"{op}b w{dst},{post}"
+                yield f"{op}64_post", args, f"{op} x{dst},{post}"
+                yield f"{op}_q_post", args, f"{op} q{dst},{post}"
         for shift in (1, 16, 31):
             yield "asr32_imm", (dst, lhs, shift), f"asr w{dst},w{lhs},#{shift}"
         for imm in (0, 255, 4095):
@@ -699,6 +1597,17 @@ def aarch64_encoding_cases():
         for op in ("ldr", "str"):
             for offset in (0, 16, 4096, 65520):
                 yield f"{op}_q", (dst, lhs, offset), f"{op} q{dst},[x{lhs},#{offset}]"
+    # Unaligned, too negative, and past imm12 must compute the complete address.
+    yield "str64", (22, 29, "257i32"), "add x16,x29,#257\nstur x22,[x16]"
+    yield "ldrsh", (30, 31, "-257i32"), "sub x16,sp,#257\nldursh x30,[x16]"
+    yield "ldr32", (0, 31, "16388i32"), "add x16,sp,#4,lsl #12\nldr w0,[x16,#4]"
+    yield "str_d", (17, 29, "-4104i32"), "sub x16,x29,#2,lsl #12\nstr d17,[x16,#4088]"
+    yield "ldr64", (12, 29, "4097i32"), "movz x17,#4097\nadd x16,x29,x17,uxtx\nldur x12,[x16]"
+    yield "lea_disp", (16, 31, "-2147483648i32"), "movz x17,#32768,lsl #16\nsub x16,sp,x17,uxtx"
+    # A store value in X16 must not be clobbered by the address scratch.
+    yield "str64", (16, 29, "257i32"), "add x17,x29,#257\nstur x16,[x17]"
+    yield "str64", (16, 29, "-4104i32"), "sub x17,x29,#2,lsl #12\nstr x16,[x17,#4088]"
+    yield "strb", (16, 31, "-257i32"), "sub x17,sp,#257\nsturb w16,[x17]"
 
 
 def x86_encoding_cases():
@@ -743,6 +1652,354 @@ def x86_encoding_cases():
             yield "vmulpd_zm", (dst, lhs, 12, f"{offset}i32"), f"vmulpd zmm{dst},zmm{lhs},[r12{offset:+d}]"
 
 
+def check_argument_access(compiler, td):
+    package = make_pkg(td, "arguments", """module arguments.main
+use std.env (ArgView, arg_at, arg_count, arg_view, args)
+use std.rt (heap_live_count, heap_alloc_count, to_int)
+
+fn byte_sum(ref text: ArgView) -> Int {
+  var total = 0
+  var i = 0
+  while i < text.size {
+    total += text[i]
+    i += 1
+  }
+  var other = 0
+  for j in 0..text.size { other += text[j] }
+  assert other == total
+  var through_copy = 0
+  for byte in text { through_copy += byte }
+  assert through_copy == total
+  total
+}
+
+@inline(never)
+fn prefixes(view: ArgView) -> Int {
+  let s = view.to_string()
+  var a = 0
+  for i in 0usize..s.len() - 1usize { a += to_int(s.byte_at(i)) }
+  let copy = view
+  var b = 0
+  var j = 0usize
+  while j < copy.len() - 1usize {
+    b += to_int(copy.byte_at(j))
+    j += 1usize
+  }
+  var c = 0
+  for k in 0..view.size - 1 { c += view[k] }
+  assert a == b && b == c
+  a
+}
+
+@inline(never)
+fn first_repeat(view: ArgView) -> Int {
+  var seen = [0; 256]
+  for i in view.size {
+    let byte = view[i]
+    if seen[byte] != 0 { return i }
+    seen[byte] = 1
+  }
+  -1
+}
+
+@inline(never)
+fn neighbors(view: ArgView, mode: Int) -> Int {
+  var total = 0
+  if mode == 1 {
+    for i in 2..view.size - 1 { total += view[i - 3] }
+  } else if mode == 2 {
+    for i in 2..view.size - 1 { total += view[i + 2] }
+  } else if mode == 3 {
+    for i in 2usize..view.len() { total += to_int(view.byte_at(i - 3usize)) }
+  } else {
+    for i in 2..view.size - 1 { total += view[i - 2] * 3 + view[i + 1] }
+    let s = view.to_string()
+    for i in 2usize..s.len() - 1usize { total += to_int(s.byte_at(i - 2usize)) }
+    var j = 0usize
+    while j < view.len() - 1usize {
+      total += to_int(view.byte_at(j + 1usize))
+      j += 1usize
+    }
+    for i in 257..view.size - 257 { total += view[i - 257] + view[i + 257] }
+  }
+  total
+}
+
+fn check_bytes(view: ArgView) {
+  let before = heap_alloc_count()
+  var i = 0
+  var cursor = view
+  for b in cursor {
+    assert b == view[i]
+    i += 1
+    // The loop owns its copy even when the source advances independently.
+    assert cursor.next().unwrap_or(-1) == b
+  }
+  assert i == view.size && cursor.is_empty()
+  assert cursor.next().is_none() && cursor.next().is_none()
+  cursor = view
+  for b in inout cursor {
+    assert b == view[0]
+    break
+  }
+  var j = if view.is_empty() { 0 } else { 1 }
+  for b in inout cursor {
+    assert b == view[j]
+    j += 1
+  }
+  assert cursor.next().is_none() && j == view.size
+  assert heap_alloc_count() == before
+}
+
+fn verify() io {
+  let all = args()
+  assert all.len() == 10usize && arg_count() == all.len()
+  let retained = arg_at(3usize) else panic("missing")
+  for i in 0usize..all.len() {
+    let value = arg_at(i) else panic("argument")
+    assert value == all[i]
+    let view = arg_view(i) else panic("missing view")
+    assert view.len() == value.len() && view.is_empty() == value.is_empty()
+    assert view.size == to_int(value.len()) && view.to_string() == value
+    assert view.get(view.len()).is_none()
+    check_bytes(view)
+    var sum = 0
+    for j in 0usize..view.len() {
+      assert view.byte_at(j) == value.byte_at(j)
+      assert (view.get(j) else panic("missing byte")) == value.byte_at(j)
+      assert view[to_int(j)] == to_int(value.byte_at(j))
+      sum += to_int(value.byte_at(j))
+    }
+    assert sum == byte_sum(view)
+  }
+  assert retained == "café🍵"
+  assert arg_at(1usize).unwrap_or("missing") == ""
+  assert arg_at(4usize).unwrap_or("") == "--"
+  assert arg_at(10usize).is_none()
+  assert arg_at(0xffffffffffffffffusize).is_none()
+  let before = heap_alloc_count()
+  assert arg_view(arg_count()).is_none() && arg_view(USize.max).is_none()
+  let empty = arg_view(1usize) else panic("empty")
+  assert empty.is_empty && empty.parse_int().is_none() && empty.parse_u64().is_none()
+  let spaced = arg_view(2usize) else panic("spaces")
+  assert spaced.parse_int().is_none() && spaced.parse_u64().is_none()
+  assert spaced.subslice(2usize, USize.max).parse_int().unwrap_or(-1) == 4
+  let text = arg_view(3usize) else panic("UTF-8")
+  let part = text.subslice(3usize, 9usize)
+  assert part.size == 6 && part[0] == 195 && part[1] == 169
+  check_bytes(part)
+  assert part.subslice(6usize, 6usize).is_empty()
+  assert part.subslice(USize.max, 0usize).is_empty()
+  let low = arg_view(5usize) else panic("min")
+  let high = arg_view(6usize) else panic("max")
+  let umax = arg_view(7usize) else panic("unsigned")
+  let overflow = arg_view(8usize) else panic("overflow")
+  let digits = arg_view(9usize) else panic("leading zeros")
+  assert low.parse_int().unwrap_or(0) == Int.min && low.parse_u64().is_none()
+  assert high.parse_int().unwrap_or(0) == Int.max && high.parse_u64().is_none()
+  assert umax.parse_int().is_none() && umax.parse_u64().unwrap_or(0u64) == U64.max
+  assert overflow.parse_int().is_none() && overflow.parse_u64().is_none()
+  assert digits.parse_int().unwrap_or(-1) == 42 && digits.parse_u64().unwrap_or(0u64) == 42u64
+  assert heap_alloc_count() == before
+  assert part.subslice(2usize, USize.max).to_string() == "🍵"
+}
+
+fn main() io {
+  if arg_count() == 2usize {
+    let view = arg_view(1usize) else panic("missing")
+    let a = prefixes(view)
+    assert a == byte_sum(view) - view[view.size - 1]
+    let expected = if view.size < 2 { -1 } else { 1 }
+    assert first_repeat(view) == expected
+    return
+  }
+  if arg_count() == 3usize {
+    let view = arg_view(1usize) else panic("missing")
+    let index = arg_view(2usize) else panic("missing index")
+    let _ = view[index.parse_int().unwrap_or(0)]
+    return
+  }
+  if arg_count() == 4usize {
+    let view = arg_view(1usize) else panic("missing")
+    let mode = arg_view(2usize) else panic("missing mode")
+    let expected = arg_view(3usize) else panic("missing result")
+    assert neighbors(view, mode.parse_int().unwrap_or(-1)) == expected.parse_int().unwrap_or(-1)
+    return
+  }
+  let live = heap_live_count()
+  verify()
+  assert heap_live_count() == live
+}
+""")
+    for target, runner in (("x86_64-linux", []), ("aarch64-linux", [QEMU])):
+        for mode in ("--release", "--no-opt"):
+            label = f"argument access {target} {mode}"
+            exe = os.path.join(td, f"arguments-{target}{mode}")
+            result = build(compiler, package, exe, [
+                "--target", target, mode, "--strip", "--verify-codegen", "--forbid-unsafe",
+                "--features", "leak-check",
+            ])
+            check(result.returncode == 0, f"{label} builds", result.stderr)
+            if result.returncode == 0:
+                result = run_cmd([*runner, exe, "", "2 4", "café🍵", "--", str(-2**63),
+                                  f"+{2**63 - 1}", str(2**64 - 1), str(2**64), "0" * 40 + "42"])
+                check(result.returncode == 0, f"{label} agrees with args and releases copies", result.stderr)
+                # The sum must stop before the omitted byte, including at
+                # vector boundaries where the full length has an extra batch.
+                for n in (1, 15, 16, 17, 32, 33):
+                    result = run_cmd([*runner, exe, "A" * n])
+                    check(result.returncode == 0, f"{label} prefix of {n} bytes", result.stderr)
+                result = run_cmd([*runner, exe, ""])
+                check(result.returncode == 101 and "integer overflow" in result.stderr and
+                      "in prefixes" in result.stderr, f"{label} checked length subtraction", result.stderr)
+                # Use distinct bytes to distinguish a valid offset from i
+                # itself, including offsets outside a signed byte or imm9.
+                for text in ("x", "abc", "AéB", "café🍵" * 64):
+                    data = text.encode()
+                    expected = sum(data[i-2] * 4 + data[i+1] for i in range(2, len(data)-1))
+                    expected += sum(data[1:])
+                    expected += sum(data[i-257] + data[i+257] for i in range(257, len(data)-257))
+                    result = run_cmd([*runner, exe, text, "0", str(expected)])
+                    check(result.returncode == 0, f"{label} offsets in {len(data)} bytes", result.stderr)
+                for test, reason in [("1", "out of bounds"), ("2", "out of bounds"), ("3", "integer overflow")]:
+                    result = run_cmd([*runner, exe, "abcde", test, "-1"])
+                    check(result.returncode == 101 and reason in result.stderr and "neighbors (" in result.stderr,
+                          f"{label} checked offset {test}", result.stderr)
+                for text, index in [("abc", "-1"), ("abc", "3"), ("", "0"), ("a", str(2**63 - 1))]:
+                    result = run_cmd([*runner, exe, text, index])
+                    check(result.returncode == 101 and "out of bounds" in result.stderr,
+                          f"{label} traps on {text!r}[{index}]", result.stderr)
+
+
+def check_environment_lookup(compiler, td):
+    package = make_pkg(td, "env_access", r'''@forbid(unsafe)
+module env_access.main
+use std.env (all_env, take_and_scrub, var_opt)
+use std.rt (heap_alloc_count, heap_live_count)
+
+fn verify() io {
+  // Longer than any of the entries. Neither lookup may examine a byte
+  // beyond a shorter entry's NUL or copy unrelated values.
+  let long = "K".repeat(65536usize)
+  let before = heap_alloc_count()
+  assert var_opt(long).is_none() && take_and_scrub(long).is_none()
+  assert var_opt("MISS").is_none() && var_opt("KE").is_none()
+  assert var_opt("KEY\0suffix").is_none() && var_opt("KEY=x").is_none()
+  assert var_opt("").is_none()
+  assert var_opt("EMPTY").unwrap_or("missing") == ""
+  assert take_and_scrub("").is_none() && take_and_scrub("KEY=x").is_none()
+  assert take_and_scrub("KEY\0suffix").is_none() && take_and_scrub("EMPTY").is_none()
+  assert heap_alloc_count() == before
+
+  let saved = var_opt("KEY") else panic("missing")
+  assert heap_alloc_count() == before + 1u64
+  let bytes = take_and_scrub("KEY") else panic("missing bytes")
+  assert heap_alloc_count() == before + 2u64
+  assert saved == "x=" + "é".repeat(4096usize) && String.from_bytes(bytes) == saved
+  assert take_and_scrub("KEY").is_none()
+  assert var_opt("KEY").unwrap_or("missing") == ""
+  assert var_opt("KEYS").unwrap_or("") == "untouched"
+  assert var_opt("K").unwrap_or("") == "short"
+  let env = all_env()
+  for entry in env {
+    if entry.starts_with("KEY=") { assert entry == "KEY=" }
+  }
+}
+
+fn main() io {
+  let live = heap_live_count()
+  verify()
+  assert heap_live_count() == live
+}
+''')
+    env = {"K": "short", "KEYS": "untouched", "EMPTY": ""}
+    env.update({f"OTHER_{i}": "unused" for i in range(96)})
+    env["KEY"] = "x=" + "é" * 4096
+    for target, runner in (("x86_64-linux", []), ("aarch64-linux", [QEMU])):
+        for mode in ("--release", "--no-opt"):
+            label = f"environment lookup {target} {mode}"
+            exe = os.path.join(td, f"env-{target}{mode}")
+            result = build(compiler, package, exe, [
+                "--target", target, mode, "--strip", "--verify-codegen", "--forbid-unsafe",
+                "--features", "leak-check",
+            ])
+            check(result.returncode == 0, f"{label} builds", result.stderr)
+            if result.returncode == 0:
+                result = subprocess.run([*runner, exe], env=env, capture_output=True, text=True, timeout=30)
+                check(result.returncode == 0 and not result.stdout and not result.stderr,
+                      f"{label} copies only the matching value and scrubs it once", result)
+
+
+def check_environment_duplicates(compiler, td):
+    # A mapping cannot express the duplicate and nameless entries that execve
+    # permits. Use a separate process to install a synthetic native envp.
+    launch = r"""
+from ctypes import CDLL, POINTER, c_char_p, get_errno
+import os, sys
+entry = os.fsencode(sys.argv[1])
+env = [b"NOEQ", b"=nameless", b"", b"DUP=first", b"DUP=second", b"KEEP=a=b",
+       b"BLANK=", b"BLANK=later", b"BLANK=last", b"DUPS=other"]
+execve = CDLL(None, use_errno=True).execve
+execve.argtypes = (c_char_p, POINTER(c_char_p), POINTER(c_char_p))
+execve(entry, (c_char_p * 2)(entry, None), (c_char_p * (len(env) + 1))(*env, None))
+raise OSError(get_errno(), "execve")
+"""
+    package = make_pkg(td, "env_duplicates", r'''@forbid(unsafe)
+module env_duplicates.main
+use std.env (all_env, arg_count, current_exe, take_and_scrub, var_opt)
+use std.proc (Command)
+
+fn check_scrubbed(overridden: Bool) io {
+  let expected = if overridden { "DUP=new" } else { "DUP=" }
+  let copies = if overridden { 1 } else { 2 }
+  var dup = 0
+  var blank = 0
+  for entry in all_env() {
+    if entry.starts_with("DUP=") {
+      assert entry == expected
+      dup += 1
+    }
+    if entry.starts_with("BLANK=") { assert entry == "BLANK="; blank += 1 }
+  }
+  assert blank == 3 && dup == copies
+  assert var_opt("KEEP").unwrap_or("") == "a=b"
+  assert var_opt("DUPS").unwrap_or("") == "other"
+}
+
+fn main() io fails IoError -> Unit {
+  if arg_count() > 1usize { check_scrubbed(arg_count() == 3usize); return }
+  assert var_opt("").is_none() && var_opt("NOEQ").is_none() && var_opt("KEEP=a").is_none()
+  assert var_opt("DUP").unwrap_or("") == "first"
+  assert var_opt("BLANK").unwrap_or("missing") == ""
+  let first = take_and_scrub("DUP") else panic("missing first")
+  let second = take_and_scrub("BLANK") else panic("missing later")
+  assert String.from_bytes(first) == "first" && String.from_bytes(second) == "later"
+  assert take_and_scrub("DUP").is_none() && take_and_scrub("BLANK").is_none()
+  check_scrubbed(false)
+  var cmd = Command.new(current_exe()?)
+  (inout cmd).arg("child")
+  var child = cmd.spawn_child()?
+  let status = (inout child).wait()?
+  assert status.success()
+  (inout cmd).arg("override")
+  (inout cmd).env("DUP", "new")
+  var changed = cmd.spawn_child()?
+  let after = (inout changed).wait()?
+  assert after.success()
+}
+''')
+    for mode in ("--release", "--no-opt"):
+        label = f"native duplicate environment {mode}"
+        exe = os.path.join(td, f"env-dups{mode}")
+        result = build(compiler, package, exe, [mode, "--strip", "--verify-codegen", "--forbid-unsafe"])
+        check(result.returncode == 0, f"{label} builds", result.stderr)
+        if result.returncode == 0:
+            result = subprocess.run([sys.executable, "-c", launch, exe], capture_output=True,
+                                    text=True, timeout=30)
+            check(result.returncode == 0 and not result.stdout and not result.stderr,
+                  f"{label} scrubs all values and overrides all copies in a child", result)
+
+
 def check_instruction_encodings(compiler, td):
     assembler = shutil.which("llvm-mc")
     objcopy = shutil.which("llvm-objcopy")
@@ -765,10 +2022,10 @@ def check_instruction_encodings(compiler, td):
             operands = ", ".join(f"{arg}u32" if isinstance(arg, int) else arg for arg in arguments)
             calls.append(f"    {backend}_{name}(inout arena, inout code, {operands})")
         (source / "main.swt").write_text("\n".join([
-            "module sweatc.main", "use std.rt (buf_alloc, buf_free)", "use sweatc.mem (Arena)",
+            "module sweatc.main", "use std.rt (buf_alloc, buf_free)", "use sweatc.mem (arena_from_memory)",
             "use sweatc.sys (write_all)", f"use sweatc.{backend} ({', '.join(sorted(imports))})",
             "fn main() io {", "  unsafe {", "    let buf = buf_alloc(8388608usize)",
-            "    var arena = Arena(base: buf.ptr, pos: 0usize, cap: buf.cap, committed: buf.cap)",
+            "    var arena = arena_from_memory(buf.ptr, buf.cap)",
             f"    var code = {backend}_new(inout arena)", *calls,
             "    assert write_all(1, code.code.ptr, code.code.len)", "    buf_free(buf)", "  }", "}",
         ]) + "\n")
@@ -847,6 +2104,9 @@ def main():
 
     with tempfile.TemporaryDirectory() as td:
         check_instruction_encodings(compiler, td)
+        check_argument_access(compiler, td)
+        check_environment_lookup(compiler, td)
+        check_environment_duplicates(compiler, td)
         # renameat2 is syscall 316 on x86-64, but 276 on AArch64.
         rename = make_pkg(td, "no_replace", """module no_replace.main
 use std.env (args)
@@ -906,18 +2166,23 @@ fn main() io {
         check(result.returncode == 0, "Linux worker resource ceilings, dumpability and parent death",
               result.stdout + result.stderr)
 
-        assignment_fixture = os.path.join(ROOT, "tests", "fixtures", "assignment_places.swt")
-        for target in ("x86_64", "aarch64", "wasm32"):
-            for mode in ("--no-opt", "--release"):
-                output = os.path.join(td, "assignment-places-" + target)
-                result = build(compiler, assignment_fixture, output, ["--target", target, mode])
-                if result.returncode == 0:
-                    if target == "wasm32":
-                        result = run_wasm_wasi(output)
-                    else:
-                        result = run_cmd(([QEMU] if target == "aarch64" else []) + [output])
-                check(result.returncode == 0, f"{target} indexed assignment preserves owners and index order ({mode})",
-                      result.stderr)
+        for fixture, description in (
+            ("assignment_places", "indexed assignment preserves owners and index order"),
+            ("borrowed_callbacks", "borrowed callbacks preserve named functions and captured environments"),
+            ("nested_temp_view", "nested temporary views stay alive through the enclosing call"),
+            ("ref_match", "match ref enum dispatches on the pointee tag in statement, value and return position"),
+        ):
+            source = os.path.join(ROOT, "tests", "fixtures", fixture + ".swt")
+            for target in ("x86_64", "aarch64", "wasm32"):
+                for mode in ("--no-opt", "--release"):
+                    output = os.path.join(td, fixture + "-" + target)
+                    result = build(compiler, source, output, ["--target", target, mode])
+                    if result.returncode == 0:
+                        if target == "wasm32":
+                            result = run_wasm_wasi(output)
+                        else:
+                            result = run_cmd(([QEMU] if target == "aarch64" else []) + [output])
+                    check(result.returncode == 0, f"{target} {description} ({mode})", result.stderr)
 
         hello = os.path.join(ROOT, "examples", "hello")
         output = os.path.join(td, "running")
@@ -983,6 +2248,10 @@ fn main() {
   assert first(ref w) == 37 && second(ref w) == 38
   assert echo(w, "dispatch") == "dispatch"
   assert second(Wrapped.[Int](value: 7, n: 40)) == 41
+  assert first(Wrapped.[U8](value: 1u8, n: 42)) == 42
+  assert first(Wrapped.[U32](value: 2u32, n: 43)) == 43
+  assert first(Wrapped.[U64](value: 3u64, n: 44)) == 44
+  assert echo(w, "again") == "again" && second(ref w) == 38
   var xs: List[Int] = List.empty()
   (inout xs).push(19)
   let rows = Wrapped.[List[Int]](value: xs, n: 12)
@@ -1007,17 +2276,22 @@ fn main() {
             check(result.returncode == 0, f"{target} matches ctypes size and alignment for 64 nested generic records",
                   result.stderr)
 
-        # Cover small-copy tails, the 128-byte inline boundary and both aligned binding paths.
-        copy_src = ["module copy_values.main", "fn main() {"]
-        for width in (2, 3, 5, 7, 9, 16, 31, 127, 128, 129):
-            copy_src.extend([f"  let seed{width} = [93u8; {width}]",
-                             f"  let rows{width} = [seed{width}; 3]",
-                             "  @align(64)", f"  let first{width} = rows{width}[1]",
+        # Patterned rows expose swapped halves and skipped chunks. Odd widths
+        # misalign the second row at each copy-loop and tail boundary.
+        copy_src = ["module copy_values.main", "use std.rt (to_u8)",
+                    "@inline(never)", "fn echo[T](value: T) -> T { value }", "fn main() {"]
+        for width in (2, 3, 5, 7, 9, 15, 16, 17, 31, 127, 128, 129, 143, 159,
+                      255, 256, 257, 511, 512, 513, 4097):
+            copy_src.extend([f"  var seed{width} = [0u8; {width}]",
+                             f"  for i in 0..{width} {{ seed{width}[i] = to_u8((i * 71 + 13) % 251) }}",
+                             "  @align(64)", f"  let rows{width} = [seed{width}; 3]",
+                             "  @align(64)", f"  let first{width} = echo(rows{width}[1])",
                              "  @align(64)", f"  var last{width} = rows{width}[2]",
                              f"  last{width}[0] = 17u8",
                              f"  for i in 0..{width} {{",
-                             f"    assert first{width}[i] == 93u8",
-                             f"    if i > 0 {{ assert last{width}[i] == 93u8 }}",
+                             f"    assert first{width}[i] == seed{width}[i]",
+                             f"    assert rows{width}[2][i] == seed{width}[i]",
+                             f"    if i > 0 {{ assert last{width}[i] == seed{width}[i] }}",
                              "  }", f"  assert last{width}[0] == 17u8"])
         copy_pkg = make_pkg(td, "copy_values", "\n".join(copy_src + ["}", ""]))
         for target in ("x86_64", "aarch64"):
@@ -1055,6 +2329,7 @@ fn main() { var bonus = 5; assert sum(inout bonus) == 18 && bonus == 7 }
                 result = run_cmd([QEMU, output] if target == "aarch64" else [output])
             check(result.returncode == 0, f"{target} handler captures aligned locals and an inout parameter", result.stderr)
 
+        test_static_reachability(compiler, td)
         static_pkg = os.path.join(ROOT, "tests", "fixtures", "static_storage.swt")
         cleanup = ["module deep_cleanup.main", "use std.rt (heap_live_count)",
                    "var DROPS: Int = 0", "var SUM: Int", "struct Note { text: String, count: Int }",
@@ -1305,13 +2580,18 @@ fn main() {
         built = build(compiler, pkg, wide, ["--target", "aarch64"])
         ran = run_cmd([QEMU, "-s", "67108864", wide]) if built.returncode == 0 else built
         check(ran.returncode == 0, "AArch64 allocates and accesses a full 16 MiB stack array", ran.stderr)
-        mac_src = "module darwin_frame.main\nfn main() { let padding = [7u8; 16777216] }\n"
-        mac_pkg = make_pkg(td, "darwin_frame", mac_src)
-        mac = os.path.join(td, "wide_frame.macho")
-        built = build(compiler, mac_pkg, mac, ["--target", "macos-aarch64"])
-        dump = run_cmd([LLVM_OBJDUMP, "-d", mac]) if built.returncode == 0 else built
-        check(dump.returncode == 0 and "sub\tsp, sp, x17" in dump.stdout and "movk\tx17" in dump.stdout,
-              "Mach-O ARM64 emits a full-width stack adjustment for a 16 MiB frame", dump.stderr)
+        # At exactly 16 MiB a shifted MOVZ is enough. One aligned slot
+        # smaller needs both halfwords. Check the load *adjacent* to SUB
+        # SP, SP, X17, not an unrelated MOVK in the array initialization.
+        for size, load in ((16777216, (0xD2A02011,)),               # x17 = 0x100 << 16
+                           (16777200, (0xD29FFE11, 0xF2A01FF1))):  # x17 = 0xff:fff0
+            mac_src = f"module darwin_frame.main\nfn main() {{ let _padding = [7u8; {size}] }}\n"
+            mac_pkg = make_pkg(td, "darwin_frame", mac_src)
+            mac = Path(td) / f"wide_frame_{size}.macho"
+            built = build(compiler, mac_pkg, mac, ["--target", "macos-aarch64"])
+            adjust = struct.pack(f"<{len(load) + 1}I", *load, 0xCB3163FF)
+            check(built.returncode == 0 and adjust in mac.read_bytes(),
+                  f"Mach-O ARM64 adjusts SP by {size} bytes", built.stderr or f"missing {adjust.hex()}")
 
         frame_src = """module frame_limit.main
 fn main() {
@@ -1844,9 +3124,16 @@ export "C" fn sweat_compute(x: Int) -> Int {
         )
 
         print("\n=== 7. Native --target wasm32: Binary Validation & Standalone WASI hello ===")
+        test_wasm_reachability(compiler, td)
         test_wasi_clocks(compiler, td)
+        test_wasi_random(compiler, td)
+        test_pool_portability(compiler, td)
         test_array_iteration(compiler, td)
+        test_float_store_order(compiler, td)
+        test_buffer_wipe(compiler, td)
+        test_print_lines(compiler, td)
         test_wasi_stdin(compiler, td)
+        test_wasi_streams(compiler, td)
         w_hello = os.path.join(td, "hello.wasm")
         bwh = build(compiler, hello_dir, w_hello, ["--target", "wasm32"])
         sec_ok = False
@@ -3227,6 +4514,11 @@ fn run() io {
     assert mem_find_byte(buf, hlen, 88u8) == 29usize
     assert mem_find_byte2(buf, hlen, 90u8, 89u8) == 30usize
     assert mem_find_pair(buf, hlen, 104u8, 111u8, 4usize) == 17usize
+    var zero_digits = 0usize
+    for i in 0usize..hlen {
+      assert mem_count_byte(buf, i, 48u8) == zero_digits
+      if hay.byte_at(i) == 48u8 { zero_digits += 1usize }
+    }
     assert mem_count_byte(buf, hlen, 65u8) == 4usize
     assert mem_find_range(buf, hlen, 65u8, 90u8) == 29usize
     assert mem_find_run_range(buf, hlen, 65u8, 90u8, 4usize) == 49usize
@@ -3246,6 +4538,9 @@ fn run() io {
   var nz = 0
   for i in 0..53 { if bs[i] != 0u8 { nz += 1 } }
   assert nz == 35
+  var zero = U64.max - 17u64
+  for i in 1..53 { if bs[i] == 0u8 { zero += 1u64 } }
+  assert zero == U64.max
   println("WASM_SIMD128_OK")
 }
 fn main() io {
@@ -3592,6 +4887,18 @@ fn main() io -> Unit {
             ("shr_neg", "fn main() -> Unit {\n  var s = -1\n  let _ = 8 >> s\n}\n"),
             ("div_int_min", "fn main() -> Unit {\n  var a = Int.min\n  var b = -1\n  let _ = a / b\n}\n"),
             ("neg_int_min", "fn main() -> Unit {\n  var a = Int.min\n  let _ = -a\n}\n"),
+            ("count_signed_ovf", """fn main() {
+  let a = List.filled(16usize, 1u8)
+  var hits = Int.max - 15
+  for i in 0..16 { if a[i] != 0u8 { hits += 1 } }
+}
+"""),
+            ("count_tail_ovf", """fn main() {
+  let a = List.filled(17usize, 0u8)
+  var hits = U64.max - 16u64
+  for i in 0..17 { if a[i] == 0u8 { hits += 1u64 } }
+}
+"""),
             ("add_assign_ovf", "fn main() -> Unit {\n  var x: U8 = 250u8\n  x += 10u8\n}\n"),
         ]
         all_trapped = True

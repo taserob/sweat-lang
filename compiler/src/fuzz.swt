@@ -6,26 +6,32 @@ use std.rt (
 )
 use sweatc.host (
   HOST_AARCH64, SYS_READ, SYS_WRITE, SYS_EXECVE, SYS_WAIT4, SYS_DUP3, SYS_FCNTL,
-  SYS_KILL, SYS_PRCTL, SYS_GETPID, SYS_GETPPID, SYS_OPENAT, SYS_GETDENTS64, SYS_CLOCK_GETTIME,
+  SYS_KILL, SYS_PRCTL, SYS_GETPPID, SYS_OPENAT, SYS_GETDENTS64, SYS_CLOCK_GETTIME,
   O_DIRECTORY
 )
 use sweatc.sys (
   ptr_add, is_null, null_ptr, EINTR, O_CLOEXEC, O_RDONLY, O_WRONLY, AT_FDCWD,
-  fork_process, close_fd, write_all, write_file_bytes, unlink_at, mkdir_p_cstr, path_is_dir
+  fork_process, close_fd, write_all, write_file_bytes, unlink_at, mkdir_p_cstr, path_is_dir, process_id
 )
 use sweatc.process (build_envp_arr)
 use sweatc.mem (
-  Arena, Str, ByteBuf, U32Vec, Interner, arena_alloc, arena_calloc, memcpy_raw, memzero_raw,
+  Arena, Str, ByteBuf, Interner, arena_alloc, arena_calloc, memcpy_raw, memzero_raw,
   bbuf_new, bbuf_lit, bbuf_str, bbuf_push, bbuf_u64_dec, bbuf_i64_dec, bbuf_as_cstr,
-  u32vec_new, u32vec_get, u32vec_push, interner_get, interner_intern, tmp_create_file,
+  u32vec_get, interner_get, interner_intern, tmp_create_file,
   str_from_cstr, str_empty, str_eq_lit, str_starts_with, str_contains, str_parse_u64, str_lit, write_lit, arena_join_path, json_push_str
 )
-use sweatc.ast (Ast, ast_add_file, ast_get, ast_set, ast_list_len, ast_list_item, ast_node_span, NK_FN, NK_TY_PATH, VIS_PRIV, VIS_PKG)
+use sweatc.ast (
+  Ast, ast_add_file, ast_get, ast_set, ast_list_len, ast_list_item, ast_node_span,
+  NK_FN, NK_TY_PATH, VIS_PRIV, VIS_PKG, CONTRACT_REQUIRES,
+  NK_EX_BINARY, NK_EX_IDENT, NK_EX_CALL, NK_EX_FIELD, NK_EX_INT,
+  BIN_AND, BIN_EQ, BIN_LT, BIN_LE, BIN_GT, BIN_GE
+)
 use sweatc.diag (DiagEngine, diag_err, diag_flush)
 use sweatc.lexer (lex_file)
 use sweatc.parser (parse_module)
 use sweatc.types (Program, sym_get, mod_get, SF_IS_CLOSURE)
-use sweatc.sema (program_add_module, sema_check_program, lower_assignment_places)
+use sweatc.sema (program_add_module, sema_check_program, lower_typed_program)
+use sweatc.test_runner (next_word)
 use sweatc.ws_ai (CfgEnv)
 use sweatc.query (load_embedded_stdlib_cfg, read_file_arena)
 use sweatc.codegen (CodegenOpts, codegen_emit_host_elf)
@@ -194,7 +200,49 @@ fn valid_path(path: Str) unsafe -> Bool {
   path.len > 0usize
 }
 
-fn check_fuzz_sig(inout a: Arena, ref it: Interner, inout de: DiagEngine, ref ast: Ast, fn_id: U32) unsafe -> Bool {
+// A half-open interval of admissible input lengths for a single property.
+struct FuzzTarget {
+  name: U32
+  lo: USize
+  end: USize
+}
+
+// Infer only necessary bounds from conjuncts of requires. The original
+// contracts still run in the worker, including any unsupported expressions.
+fn length_bounds(ref it: Interner, ref ast: Ast, param: U32, id: U32, inout t: FuzzTarget) unsafe -> Unit {
+  let n = ast_get(ast, id)
+  if n.kind != NK_EX_BINARY { return }
+  if n.flags == BIN_AND {
+    length_bounds(it, ast, param, n.a, inout t)
+    length_bounds(it, ast, param, n.b, inout t)
+    return
+  }
+  let flipped = ast_get(ast, n.a).kind == NK_EX_INT
+  let lit = if flipped { ast_get(ast, n.a) } else { ast_get(ast, n.b) }
+  let call = if flipped { ast_get(ast, n.b) } else { ast_get(ast, n.a) }
+  if lit.kind != NK_EX_INT || call.kind != NK_EX_CALL || ast_list_len(ast, call.b) != 0usize { return }
+  let fld = ast_get(ast, call.a)
+  if fld.kind != NK_EX_FIELD || !str_eq_lit(interner_get(it, fld.sym), "len") { return }
+  let base = ast_get(ast, fld.a)
+  if base.kind != NK_EX_IDENT || base.sym != param { return }
+
+  // Saturate before adding one, even for the largest USize literal.
+  let limit = if lit.val > to_u64(MAX_INPUT) { MAX_INPUT + 1usize } else { to_usize(lit.val) }
+  let lt = n.flags == BIN_LT || n.flags == BIN_LE
+  let gt = n.flags == BIN_GT || n.flags == BIN_GE
+  let strict = n.flags == BIN_LT || n.flags == BIN_GT
+  if n.flags == BIN_EQ || (flipped && lt) || (!flipped && gt) {
+    let lower = if strict { limit + 1usize } else { limit }
+    if lower > t.lo { t.lo = lower }
+  }
+  if n.flags == BIN_EQ || (flipped && gt) || (!flipped && lt) {
+    let upper = if strict { limit } else { limit + 1usize }
+    if upper < t.end { t.end = upper }
+  }
+}
+
+fn check_fuzz_target(inout a: Arena, ref it: Interner, inout de: DiagEngine, ref ast: Ast,
+  fn_id: U32, replay: Bool, inout target: FuzzTarget) unsafe -> Bool {
   let fn_n = ast_get(ast, fn_id)
   if fn_n.a == 0u32 { return true }
   let sig = ast_get(ast, fn_n.a)
@@ -218,13 +266,24 @@ fn check_fuzz_sig(inout a: Arena, ref it: Interner, inout de: DiagEngine, ref as
       return false
     }
   }
+  let contracts = ast_get(ast, fn_n.b).a
+  for i in 0usize..ast_list_len(ast, contracts) {
+    let c = ast_get(ast, ast_list_item(ast, contracts, i))
+    if c.flags == CONTRACT_REQUIRES {
+      length_bounds(it, ast, p0.sym, c.a, inout target)
+    }
+  }
+  if !replay && target.lo >= target.end {
+    diag_err(inout a, inout de, "E0601", ast_node_span(ast, fn_id), "fuzz property preconditions allow no input length from 0 to 4096 bytes")
+    return false
+  }
   true
 }
 
 /* Compile one native executable for all properties. Uses bulk zeroed_bytes + copy_bytes
    instead of per-byte .push() loops for high throughput. */
 fn emit_runner(inout a: Arena, inout it: Interner, inout de: DiagEngine, ref ast: Ast, ref prog: Program,
-  filter: Str, inout names: U32Vec, inout src: ByteBuf) unsafe -> Bool {
+  filter: Str, replay: Bool, inout targets: List[FuzzTarget], inout src: ByteBuf) unsafe -> Bool {
   bbuf_lit(inout a, inout src, "module __sweat_fuzz_runner\nuse std.rt (buf_alloc, buf_free, zeroed_bytes, copy_bytes, addr_of, int_from_ptr, ptr_from_int, syscall, exit, load_u8, load_u32, store_u8, to_usize)\n")
   var dispatch = bbuf_new(inout a, 256usize)
   var mi: U32 = 1u32
@@ -250,8 +309,11 @@ fn emit_runner(inout a: Arena, inout it: Interner, inout de: DiagEngine, ref ast
         bbuf_str(inout a, inout full, name)
         let qualified = Str(ptr: full.ptr, len: full.len)
         if !str_contains(qualified, filter) { continue }
-        if !check_fuzz_sig(inout a, it, inout de, ast, iid) {
+        let sym = interner_intern(inout a, inout it, qualified)
+        var target = FuzzTarget(name: sym, lo: 0usize, end: MAX_INPUT + 1usize)
+        if !check_fuzz_target(inout a, it, inout de, ast, iid, replay, inout target) {
           sig_ok = false
+          continue
         }
         if !imported {
           if !valid_path(path) { return false }
@@ -267,14 +329,13 @@ fn emit_runner(inout a: Arena, inout it: Interner, inout de: DiagEngine, ref ast
           ast_set(ast, iid, node)
         }
         bbuf_lit(inout a, inout dispatch, "  if id == ")
-        bbuf_u64_dec(inout a, inout dispatch, to_u64(names.len))
+        bbuf_u64_dec(inout a, inout dispatch, to_u64(targets.len()))
         bbuf_lit(inout a, inout dispatch, "u32 { return target_")
         bbuf_u64_dec(inout a, inout dispatch, to_u64(mi))
         bbuf_lit(inout a, inout dispatch, ".")
         bbuf_str(inout a, inout dispatch, name)
         bbuf_lit(inout a, inout dispatch, "(input) }\n")
-        let sym = interner_intern(inout a, inout it, qualified)
-        u32vec_push(inout a, inout names, sym)
+        targets.push(target)
       }
     }
     mi += 1u32
@@ -345,7 +406,7 @@ fn start(inout w: Worker, quiet: Bool) unsafe io -> Bool {
   if syscall(socketpair, 1, 5 | O_CLOEXEC, 0, w.scratch) < 0 { return false }
   let r = to_int(load_u32(w.scratch, 0usize))
   let s = to_int(load_u32(w.scratch, 4usize))
-  let parent = syscall(SYS_GETPID)
+  let parent = process_id()
   let pid = fork_process()
   if pid == 0 {
     close_fd(r)
@@ -458,15 +519,6 @@ fn check_input(inout w: Worker, input: Str, quiet: Bool) unsafe io -> Int {
   256 + rc
 }
 
-/* SplitMix64, independent of the selected properties or their order. */
-fn next_word(inout state: U64) -> U64 {
-  state = wrapping_add(state, 0x9e3779b97f4a7c15u64)
-  var x = state
-  x = wrapping_mul(x ^ (x >> 30u64), 0xbf58476d1ce4e5b9u64)
-  x = wrapping_mul(x ^ (x >> 27u64), 0x94d049bb133111ebu64)
-  x ^ (x >> 31u64)
-}
-
 fn generate(inout state: U64, idx: U64, data: RawPtr) unsafe -> Str {
   if idx == 0u64 { return Str(ptr: data, len: 0usize) }
   if idx <= 3u64 {
@@ -485,6 +537,30 @@ fn generate(inout state: U64, idx: U64, data: RawPtr) unsafe -> Str {
     i += 8usize
   }
   Str(ptr: data, len: len)
+}
+
+// Try both endpoints and their immediate neighbors before sampling.
+// Keep any existing prefix, including mutated corpus inputs.
+fn fit_length(inout state: U64, idx: U64, input: Str, t: FuzzTarget) unsafe -> Str {
+  let count = t.end - t.lo
+  var len = input.len
+  if idx == 0u64 { len = t.lo }
+  else if idx == 1u64 { len = t.end - 1usize }
+  else if idx == 2u64 && count > 2usize { len = t.lo + 1usize }
+  else if idx == 3u64 && count > 3usize { len = t.end - 2usize }
+  else if len < t.lo || len >= t.end {
+    len = t.lo + to_usize(next_word(inout state) % to_u64(count))
+  }
+  var i = input.len
+  while i + 8usize <= len {
+    store_u64(input.ptr, i, next_word(inout state))
+    i += 8usize
+  }
+  while i < len {
+    store_u8(input.ptr, i, to_u8(next_word(inout state) & 255u64))
+    i += 1usize
+  }
+  Str(ptr: input.ptr, len: len)
 }
 
 /* AFL hit-count bucket classification + virgin_bits update */
@@ -767,13 +843,13 @@ fn mutate_from_corpus(
 
 /* Preserve the failure class throughout chunk deletion and byte reduction.
 Bound the number of executions for large or crashing counterexamples. */
-fn shrink(inout w: Worker, input: Str, status: Int, tmp: RawPtr) unsafe io -> Str {
+fn shrink(inout w: Worker, input: Str, status: Int, tmp: RawPtr, min_len: USize) unsafe io -> Str {
   var best = input
-  var chunk = best.len
+  var chunk = best.len - min_len
   var budget = if status == 1 { 2048 } else { 128 }
   while chunk > 0usize && budget > 0 {
     var i: USize = 0usize
-    while i + chunk <= best.len && budget > 0 {
+    while chunk <= best.len - min_len && i + chunk <= best.len && budget > 0 {
       memcpy_raw(tmp, best.ptr, i)
       memcpy_raw(ptr_add(tmp, i), ptr_add(best.ptr, i + chunk), best.len - i - chunk)
       let candidate = Str(ptr: tmp, len: best.len - chunk)
@@ -876,7 +952,7 @@ fn report(inout a: Arena, name: Str, json: Bool, guided: Bool, edges: USize, cor
   let _ = write_all(1, out.ptr, out.len)
 }
 
-fn drive(inout a: Arena, ref it: Interner, bin: Str, ref names: U32Vec, f: FuzzOptions, json: Bool) unsafe io -> Int {
+fn drive(inout a: Arena, ref it: Interner, bin: Str, ref targets: List[FuzzTarget], f: FuzzOptions, json: Bool) unsafe io -> Int {
   let args = arena_calloc(inout a, 16usize)
   store_u64(args, 0usize, to_u64(int_from_ptr(bin.ptr)))
   let sigaction = if HOST_AARCH64 { 134 } else { 13 }
@@ -909,8 +985,9 @@ fn drive(inout a: Arena, ref it: Interner, bin: Str, ref names: U32Vec, f: FuzzO
   let tmp = arena_alloc(inout a, MAX_INPUT)
   let time_sc = arena_calloc(inout a, 16usize)
   var failed = false
-  while to_usize(w.id) < names.len {
-    let name = interner_get(it, u32vec_get(names, to_usize(w.id)))
+  while to_usize(w.id) < targets.len() {
+    let target = targets[to_usize(w.id)]
+    let name = interner_get(it, target.name)
     var state = f.seed
     var runs: U64 = 0u64
     var status = 0
@@ -920,8 +997,10 @@ fn drive(inout a: Arena, ref it: Interner, bin: Str, ref names: U32Vec, f: FuzzO
     let virgin = if f.guided { arena_calloc(inout a, COV_MAP_SIZE) } else { null_ptr() }
     var total_edges: USize = 0usize
     var seed_idx: USize = 0usize
+    var supplied: U64 = 0u64
     if f.guided {
       load_corpus_dir(inout a, f.corpus_dir, entries, inout corpus_cnt)
+      supplied = to_u64(corpus_cnt)
       if corpus_cnt == 0usize {
         let _ = corpus_add(inout a, entries, inout corpus_cnt, str_empty())
       }
@@ -953,6 +1032,11 @@ fn drive(inout a: Arena, ref it: Interner, bin: Str, ref names: U32Vec, f: FuzzO
       } else {
         input = generate(inout state, runs, data)
       }
+      if !f.replay && (target.lo != 0usize || target.end != MAX_INPUT + 1usize) {
+        // Keep valid user-provided corpus entries intact before trying boundaries.
+        let idx = if runs < supplied { 4u64 } else { runs - supplied }
+        input = fit_length(inout state, idx, input, target)
+      }
       runs += 1u64
       status = check_input(inout w, input, false)
       if status != 0 { break }
@@ -972,11 +1056,11 @@ fn drive(inout a: Arena, ref it: Interner, bin: Str, ref names: U32Vec, f: FuzzO
     var best = input
     if status != 0 {
       failed = true
-      if status != 2 && !f.no_shrink {
+      if status != 2 && !f.no_shrink && input.len >= target.lo && input.len < target.end {
         /* Recheck in a quiet, fresh worker before reducing a failure. */
         let _ = stop(inout w, true)
         if check_input(inout w, input, true) == status {
-          best = shrink(inout w, input, status, tmp)
+          best = shrink(inout w, input, status, tmp, target.lo)
         }
       }
       if f.artifacts_dir.len > 0usize {
@@ -998,8 +1082,8 @@ pub fn run_fuzz_cmd(
   cfg: CfgEnv, json: Bool, cg_opts: CodegenOpts, filter: Str, f: FuzzOptions
 ) unsafe io -> Int {
   var src = bbuf_new(inout a, 2048usize)
-  var names = u32vec_new(inout a, 8usize)
-  if !emit_runner(inout a, inout it, inout de, ast, prog, filter, inout names, inout src) {
+  var targets: List[FuzzTarget] = List.empty()
+  if !emit_runner(inout a, inout it, inout de, ast, prog, filter, f.replay, inout targets, inout src) {
     write_lit(2, "sweat test --fuzz: invalid property module path\n")
     return 2
   }
@@ -1007,7 +1091,7 @@ pub fn run_fuzz_cmd(
     diag_flush(de, 2)
     return 1
   }
-  if names.len == 0usize {
+  if targets.len() == 0usize {
     write_lit(2, "sweat test --fuzz: no matching fn fuzz_name(input: Bytes) -> Bool properties\n")
     return 2
   }
@@ -1041,7 +1125,7 @@ pub fn run_fuzz_cmd(
     return 2
   }
   prog.entry_main = entry
-  lower_assignment_places(inout a, inout it, inout ast, inout prog)
+  lower_typed_program(inout a, inout it, inout ast, inout prog, cg_opts.opt_enabled)
   let bin = tmp_create_file(inout a, "sweat-fuzz-", "")
   if bin.len == 0usize {
     write_lit(2, "sweat test --fuzz: cannot create private temporary executable\n")
@@ -1067,7 +1151,7 @@ pub fn run_fuzz_cmd(
           wf.jobs = 1usize
           wf.seed = wrapping_add(f.seed, to_u64(wi))
           wf.cases = (f.cases + to_u64(nj) - 1u64) / to_u64(nj)
-          let wrc = drive(inout a, it, bin, names, wf, json)
+          let wrc = drive(inout a, it, bin, targets, wf, json)
           exit(to_i32_exit(wrc))
         }
         store_u64(pids, wi * 8usize, to_u64(pid))
@@ -1088,7 +1172,7 @@ pub fn run_fuzz_cmd(
         wi += 1usize
       }
     } else {
-      rc = drive(inout a, it, bin, names, f, json)
+      rc = drive(inout a, it, bin, targets, f, json)
     }
   }
   let _ = unlink_at(bin.ptr, 0)

@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Check vector byte searches and counts, scalar tails and original traps."""
+import argparse
+import platform
+import random
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+from test_native_layout import OBJDUMP, ROOT, build, line_of, run, write_source
+
+SOURCE = """module byte_search
+use std.core (StringView)
+use std.env (ArgView, arg_view)
+use std.io (println)
+use std.rt (addr_of, ptr_from_int, store_u8, store_u64, syscall, to_u64, to_usize)
+
+@inline(never)
+fn locate(s: ArgView, start: Int, delimiter: Int) -> Int {
+  var i = start
+  while (i < s.size &&
+      s[i] != delimiter) { i++ }
+  i
+}
+@inline(never)
+fn skip(s: ArgView, start: Int, delimiter: Int) -> Int {
+  var i = start
+  while i < s.size && delimiter == s[i] { i = i + 1 }
+  i
+}
+@inline(never)
+fn literal(s: String, start: USize) -> USize {
+  var i = start
+  while i < s.len() && s.byte_at(i) != 58u8 { i += 1usize }
+  i
+}
+@inline(never)
+fn unsigned_skip(s: ArgView, start: USize) -> USize {
+  var i = start
+  while i < s.len() && s.byte_at(i) == 255u8 { i += 1usize }
+  i
+}
+@inline(never)
+fn typed(s: ArgView, start: USize, needle: U8) -> USize {
+  var i = start
+  while i < s.len() && needle != s.byte_at(i) { i++ }
+  i
+}
+@inline(never)
+fn pivot_first(s: ArgView, start: Int) -> Int {
+  var i = start
+  while i < s.size && 58 != s[i] { i++ }
+  i
+}
+@inline(never)
+fn fields(s: ArgView) -> Int {
+  var i; var total
+  while i < s.size {
+    while i < s.size && s[i] == 58 { i++ }
+    let start = i
+    while i < s.size && s[i] != 58 { i++ }
+    if i > start { total += start + 1 }
+  }
+  total
+}
+@inline(never)
+fn shortened(s: StringView) -> Int {
+  var i
+  while i < s.size && s[i] != 58 { i++ }
+  i
+}
+@inline(never)
+fn foreign(s: String, short: String) -> USize {
+  var i = 0usize
+  while i < s.len() && short.byte_at(i) != 58u8 { i++ }
+  i
+}
+@inline(never)
+fn changing(s: ArgView) -> Int {
+  var i
+  while i < s.size && s[i] != i { i++ }
+  i
+}
+@inline(never)
+fn stride(s: ArgView) -> Int {
+  var i
+  while i < s.size && s[i] != 58 { i += 2 }
+  i
+}
+@inline(never)
+fn count_tests(s: ArgView) -> Int {
+  var i; var total
+  while i < s.size && s[i] != 58 { total += i; i++ }
+  total
+}
+@inline(never)
+fn other(s: ArgView, short: ArgView) -> Int {
+  var j
+  while j < s.size && short[j] != 58 { j++ }
+  j
+}
+@inline(never)
+fn first(s: ArgView, lo: Int, hi: Int, needle: Int) -> Int {
+  for i in lo..hi { if needle == s[i] { return i } }
+  -1
+}
+@inline(never)
+fn different(s: ArgView, needle: Int) -> Int {
+  for i in s.size { if s[i] != needle { return i } }
+  -1
+}
+@inline(never)
+fn pair(s: ArgView, lo: Int, a: Int, b: Int) -> Int {
+  for i in lo..s.size {
+    if a == s[i - 1] && s[i] == b { return i - 1 }
+  }
+  -1
+}
+@inline(never)
+fn string_pair(s: String) -> USize {
+  for i in 1usize..s.len() {
+    if s.byte_at(i - 1usize) == 58u8 && 97u8 == s.byte_at(i) { return i }
+  }
+  USize.max
+}
+@inline(never)
+fn note(inout visits: Int, pos: Int) -> Int { visits++; pos + 1 }
+@inline(never)
+fn action(s: ArgView, inout visits: Int) -> Int {
+  let owned = s.to_string()
+  for i in s.size { if s[i] == 58 { return note(inout visits, i) } }
+  assert owned.len() == s.len()
+  0
+}
+@inline(never)
+fn split_pair(s: ArgView, other: ArgView) -> Int {
+  for i in 1..s.size { if s[i - 1] == 58 && other[i] == 97 { return i } }
+  -1
+}
+@inline(never)
+fn inclusive(s: ArgView) -> Int {
+  for i in 0..=s.size { if s[i] == 58 { return i } }
+  -1
+}
+@inline(never)
+fn evolving(s: ArgView) -> Int {
+  for i in s.size { if s[i] == i { return i } }
+  -1
+}
+@inline(never)
+fn checked_hit(s: ArgView, x: Int) -> Int {
+  for i in s.size { if s[i] == 58 { return i + x } }
+  -1
+}
+@inline(never)
+fn prefix(s: ArgView, lo: Int, hi: Int) -> Int {
+  var i = lo
+  while i < hi && s[i] != s[hi] { i++ }
+  i
+}
+@inline(never)
+fn suffix(s: ArgView, lo: USize, hi: USize) -> USize {
+  var i = lo
+  while hi > i && s.byte_at(hi - 1usize) == s.byte_at(i) { i++ }
+  i
+}
+@inline(never)
+fn find_pair(s: ArgView, lo: Int, hi: Int) -> Int {
+  var i = lo
+  while i < hi && (s[i] != s[hi] || s[hi - 1] != s[i - 1]) { i++ }
+  i
+}
+@inline(never)
+fn skip_pair(s: ArgView, lo: Int, hi: Int) -> Int {
+  var i = lo
+  while hi > i && (s[i - 1] == s[hi - 1] || s[hi] == s[i]) { i++ }
+  i
+}
+@inline(never)
+fn mixed_pair(s: ArgView, lo: Int, hi: Int) -> Int {
+  var i = lo
+  while i < hi && (s[i] == s[hi] || s[hi - 1] != s[i - 1]) { i++ }
+  i
+}
+@inline(never)
+fn separate(s: ArgView, short: ArgView, hi: Int) -> Int {
+  var i
+  while i < hi && s[i] != short[hi] { i++ }
+  i
+}
+@inline(never)
+fn runs(s: ArgView, lo: Int, hi: Int, initial: Int) -> Int {
+  var hits = initial
+  for i in lo..hi {
+    if i == 0 || s[i] != s[i - 1] { hits += 2 }
+  }
+  hits
+}
+@inline(never)
+fn same(s: ArgView, lo: USize, hi: USize, initial: USize) -> USize {
+  var hits = initial
+  for i in lo..hi {
+    if s.byte_at(i - 1usize) == s.byte_at(i) { hits += 1usize }
+  }
+  hits
+}
+@inline(never)
+fn rises(s: ArgView, lo: Int, hi: Int) -> Int {
+  var hits
+  for i in lo..hi { if s[i - 1] < s[i] { hits += 2147483647 } }
+  hits
+}
+@inline(never)
+fn falls(s: ArgView, lo: Int) -> Int {
+  var hits
+  for i in lo..s.size { if s[i] < s[i - 1] { hits++ } }
+  hits
+}
+@inline(never)
+fn at_least(s: ArgView, lo: Int) -> Int {
+  var hits
+  for i in lo..s.size { if s[i] >= s[i - 1] { hits += 3 } }
+  hits
+}
+@inline(never)
+fn at_most(s: ArgView, lo: Int) -> Int {
+  var hits
+  for i in lo..s.size { if s[i - 1] >= s[i] { hits++ } }
+  hits
+}
+@inline(never)
+fn other_count(s: ArgView, short: ArgView) -> Int {
+  var hits
+  for i in 1..s.size { if s[i] != short[i - 1] { hits++ } }
+  hits
+}
+@inline(never)
+fn unguarded(s: ArgView) -> Int {
+  var hits
+  for i in s.size { if s[i] != s[i - 1] || i == 0 { hits++ } }
+  hits
+}
+@inline(never)
+fn large_step(s: ArgView) -> Int {
+  var hits
+  for i in 1..s.size { if s[i] == s[i - 1] { hits += 2147483648 } }
+  hits
+}
+@inline(never)
+fn weighted(s: ArgView, initial: Int) -> Int {
+  var hits = initial
+  for i in s.size { if i == 0 || s[i] == s[i - 1] { hits += 2147483647 } }
+  hits
+}
+// An anonymous read-only mapping supplies zero bytes without allocating
+// a 4 GiB buffer. The vector prefix alone overflows signed multiplication.
+// Scalar replay must still trap on the very first increment.
+fn wide_view(original: ArgView) unsafe io -> Int {
+  let size = 4294967313
+  let base = syscall(9, 0, size, 1, 34, -1, 0)
+  assert base > 0
+  var view = original
+  store_u64(addr_of(view), 0usize, to_u64(base))
+  store_u64(addr_of(view), 8usize, to_u64(size))
+  weighted(view, Int.max)
+}
+// Put the last byte immediately before an inaccessible page. A whole-block
+// load in any incomplete tail (even if masked afterwards) would fault here.
+fn page_end(original: ArgView) unsafe io {
+  let page = syscall(9, 0, 12288, 3, 34, -1, 0)
+  assert page > 0
+  assert syscall(10, page, 4096, 0, 0, 0, 0) == 0
+  assert syscall(10, page + 8192, 4096, 0, 0, 0, 0) == 0
+  let base = page + 4096
+  for i in 0usize..4096usize { store_u8(ptr_from_int(to_usize(base)), i, 255u8) }
+  for n in 0..=96 {
+    // ArgView is a non-owning pointer/length pair. Only this test fixture
+    // constructs a view of the mapping; no copy escapes the iteration.
+    var view = original
+    store_u64(addr_of(view), 0usize, to_u64(base + 4096 - n))
+    store_u64(addr_of(view), 8usize, to_u64(n))
+    assert view.size == n
+    assert locate(view, 0, 0) == n
+    assert skip(view, 0, 255) == n
+    assert unsigned_skip(view, 0usize) == to_usize(n)
+    assert typed(view, 0usize, 42u8) == to_usize(n)
+    assert first(view, 0, n, 42) == -1
+    assert different(view, 255) == -1
+    assert pair(view, 1, 255, 42) == -1
+    let expected = if n >= 2 { 0 } else { -1 }
+    assert pair(view, 1, 255, 255) == expected
+    if n > 0 { assert locate(view, 1, 127) == n }
+    assert suffix(view, 0usize, to_usize(n)) == to_usize(n)
+    assert prefix(view, n, n) == n
+    let run_count = if n == 0 { 0 } else { 2 }
+    let comparisons = if n == 0 { 0 } else { n - 1 }
+    assert runs(view, 0, n, 0) == run_count
+    if n > 0 {
+      // The first comparison is true. Reading view[n] would fault.
+      assert skip_pair(view, 1, n) == n
+      assert find_pair(view, 1, n - 1) == 1
+      assert same(view, 1usize, to_usize(n), 0usize) == to_usize(n - 1)
+    }
+    // A shifted load before the first byte would hit the leading guard.
+    store_u64(addr_of(view), 0usize, to_u64(base))
+    assert runs(view, 0, n, 0) == run_count
+    assert at_least(view, 1) == 3 * comparisons
+  }
+  // argv cannot contain NUL. Put two adjacent NULs in every possible
+  // lane, including the pair that straddles two consecutive blocks.
+  var binary = original
+  let data = base + 4096 - 81
+  store_u64(addr_of(binary), 0usize, to_u64(data))
+  store_u64(addr_of(binary), 8usize, 81u64)
+  let bytes = ptr_from_int(to_usize(data))
+  store_u8(bytes, 79usize, 0u8)
+  store_u8(bytes, 80usize, 0u8)
+  for lane in 16..32 {
+    store_u8(bytes, to_usize(lane), 0u8)
+    store_u8(bytes, to_usize(lane + 1), 0u8)
+    assert prefix(binary, 0, 80) == lane
+    assert find_pair(binary, 1, 80) == lane + 1
+    assert pair(binary, 1, 0, 0) == lane
+    assert runs(binary, 0, 81, 0) == 8
+    assert weighted(binary, -5) == 78 * 2147483647 - 5
+    assert rises(binary, 1, 81) == 2147483647
+    assert falls(binary, 1) == 2
+    store_u8(bytes, to_usize(lane), 255u8)
+    store_u8(bytes, to_usize(lane + 1), 255u8)
+  }
+  assert syscall(11, page, 12288, 0, 0, 0, 0) == 0
+}
+fn main() io {
+  let s = arg_view(1usize) else { return }
+  let a = arg_view(2usize) else { return }
+  let b = arg_view(3usize) else { return }
+  let start = a.parse_int().unwrap_or(0)
+  let delimiter = b.parse_int().unwrap_or(0)
+  if start == -2 { println("{other(s, s.subslice(0usize, 15usize))}"); return }
+  if start == -3 { println("{literal(s.to_string(), USize.max)} {unsigned_skip(s, USize.max)}"); return }
+  if start == -4 { println("{foreign(s.to_string(), s.subslice(0usize, 15usize).to_string())}"); return }
+  if start == -5 { unsafe { page_end(s) }; println("ok"); return }
+  if start == -6 { println("{first(s, -1, s.size, 58)}"); return }
+  if start == -7 { println("{first(s, 0, s.size + 1, 58)}"); return }
+  if start == -8 { println("{pair(s, 0, 58, 97)}"); return }
+  if start == -9 { println("{inclusive(s)}"); return }
+  if start == -10 { println("{checked_hit(s, Int.max)}"); return }
+  if start == -11 { println("{split_pair(s, s.subslice(0usize, 15usize))}"); return }
+  if start == -12 { println("{prefix(s, 0, s.size)}"); return }
+  if start == -13 { println("{find_pair(s, 0, s.size - 1)}"); return }
+  if start == -14 { println("{separate(s, s.subslice(0usize, 3usize), s.size - 1)}"); return }
+  if start == -15 { println("{runs(s, -1, s.size, 0)}"); return }
+  if start == -16 { println("{runs(s, 0, s.size + 1, 0)}"); return }
+  if start == -17 { println("{other_count(s, s.subslice(0usize, 3usize))}"); return }
+  if start == -18 { println("{unguarded(s)}"); return }
+  if start == -19 { println("{runs(s, 0, s.size, Int.max - delimiter)}"); return }
+  if start == -20 { println("{same(s, 1usize, s.len(), USize.max - to_usize(delimiter))}"); return }
+  if start == -21 { println("{find_pair(s, 0, 0)} {runs(s, -1, -1, 11)} {prefix(s, 0, -1)}"); return }
+  if start == -22 { println("{rises(s, 0, s.size)}"); return }
+  if start == -23 { println("{suffix(s, 0usize, s.len() + 1usize)}"); return }
+  if start == -24 { println("{runs(s, 0, s.size + 1, Int.max)}"); return }
+  if start == -25 { let value = unsafe { wide_view(s) }; println("{value}"); return }
+  let view = s.subslice(1usize, s.len())
+  let pos = locate(s, start, delimiter)
+  let text = s.to_string()
+  let end = if s.len() > 2usize { s.len() - 1usize } else { 1usize }
+  let part = text.view(1usize, end)
+  let pivot = s.get(0usize).unwrap_or(0u8)
+  println("{pos} {skip(s, start, delimiter)} {literal(s.to_string(), to_usize(start))} {unsigned_skip(s, to_usize(start))} {locate(view, start, delimiter)} {changing(s)} {stride(s)} {count_tests(s)}")
+  println("{typed(s, to_usize(start), pivot)} {pivot_first(s, start)} {fields(s)} {shortened(part)}")
+  let lo = if start > 0 { start } else { 1 }
+  var visits = 0
+  let called = action(s, inout visits)
+  println("{first(s, start, s.size - 1, delimiter)} {different(s, delimiter)} {pair(s, lo, delimiter, 97)} {string_pair(text)} {called} {visits} {evolving(s)}")
+  let hi = s.size - 1
+  println("{prefix(s, start, hi)} {suffix(s, to_usize(start), s.len())} {find_pair(s, lo, hi)} {skip_pair(s, lo, hi)} {mixed_pair(s, lo, hi)}")
+  println("{runs(s, start, s.size, -7)} {same(s, to_usize(lo), s.len(), 4usize)} {rises(s, lo, s.size)} {falls(s, lo)} {at_least(s, lo)} {at_most(s, lo)} {large_step(s)}")
+}
+"""
+
+
+def check_asm(exe, simd):
+    asm = run([OBJDUMP, "-d", exe])
+    assert asm.returncode == 0, asm
+    searches = ("locate", "skip", "literal", "unsigned_skip", "typed", "pivot_first",
+                "first", "different", "pair", "string_pair", "action", "checked_hit",
+                "prefix", "suffix", "find_pair", "skip_pair")
+    counts = ("runs", "same", "rises", "falls", "at_least", "at_most", "weighted")
+    for name in (*searches, *counts, "changing", "stride", "count_tests", "other", "shortened", "foreign",
+                 "split_pair", "evolving", "inclusive", "mixed_pair", "separate", "other_count",
+                 "unguarded", "large_step"):
+        match = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)",
+                          asm.stdout, re.M | re.S)
+        assert match, name
+        for insn, eligible in (("pcmpeqb", searches + counts), ("pmovmskb", searches),
+                               ("bsf", searches), ("psadbw", counts)):
+            assert (insn in match[1]) == (simd and name in eligible), (name, simd, match[1])
+        if simd and name in ("pair", "string_pair", "find_pair"):
+            assert match[1].count("pcmpeqb") == 2 and "pand" in match[1], match[1]
+        if simd and name == "skip_pair":
+            assert match[1].count("pcmpeqb") == 2 and "por" in match[1] and "$0xffff," in match[1], match[1]
+        if simd and name in counts:
+            assert match[1].count("movdqu") >= 2 and "paddq" in match[1], match[1]
+            if name in ("rises", "falls", "at_least", "at_most"):
+                assert ("pminub" if name in ("falls", "at_least") else "pmaxub") in match[1], match[1]
+            if name in ("runs", "rises", "at_least", "weighted"):
+                assert re.search(r"imul\s+[^\n]+%rax,%rax\n[^\n]*\bjo\s", match[1]), match[1]
+                assert match[1].count("jo ") >= 2, match[1]
+
+
+def oracle(data, start, needle):
+    def scan(data, pos, value, equal=False, step=1):
+        while pos < len(data) and (data[pos] == value) == equal:
+            pos += step
+        return pos
+
+    first = scan(data, 0, 58)
+    same = next((i for i, c in enumerate(data) if i == c), len(data))
+    fields = sum(m.start() + 1 for m in re.finditer(b"[^:]+", data))
+    limited = next((i for i in range(start, len(data) - 1) if data[i] == needle), -1)
+    diff = next((i for i, c in enumerate(data) if c != needle), -1)
+    pair = next((i - 1 for i in range(max(1, start), len(data))
+                 if data[i - 1] == needle and data[i] == 97), -1)
+    string_pair = data.find(b":a")
+    n = len(data)
+    lo = max(1, start)
+    hi = n - 1
+    prefix = next((i for i in range(start, hi) if data[i] == data[hi]), max(start, hi))
+    suffix = next((i for i in range(start, n) if data[i] != data[-1]), max(start, n))
+    def paired(equal, previous):
+        for i in range(lo, hi):
+            if ((data[i] == data[hi]) != equal and
+                    (data[i - 1] == data[hi - 1]) != previous):
+                return i
+        return max(lo, hi)
+    neighbors = list(zip(data[lo-1:], data[lo:]))
+    matches = sum(x == y for x, y in neighbors)
+    rises = sum(x < y for x, y in neighbors)
+    falls = sum(x > y for x, y in neighbors)
+    all_same = sum(x == y for x, y in zip(data, data[1:]))
+    return ((scan(data, start, needle), scan(data, start, needle, True),
+             scan(data, start, 58), scan(data, start, 255, True),
+             scan(data[1:], start, needle), same, scan(data, 0, 58, step=2),
+             first * (first - 1) // 2),
+            (scan(data, start, data[0] if data else 0), scan(data, start, 58),
+              fields, scan(data[1:-1], 0, 58)),
+            (limited, diff, pair, string_pair + 1 if string_pair >= 0 else 2**64 - 1,
+             data.find(b":") + 1, int(b":" in data), same if same < len(data) else -1),
+            (prefix, suffix, paired(False, False), paired(True, True), paired(True, False)),
+            (-7 + 2 * (rises + falls + (start == 0 and n > 0)), 4 + matches,
+             rises * 2147483647, falls, 3 * (rises + matches), falls + matches, all_same * 2147483648))
+
+
+def cases():
+    for n in (0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 47, 48, 49, 64, 255):
+        for start in (0, 1, 5, n + 1):
+            yield b"\xff" * n, start, 255
+            yield b"x" * n + b":a:", start, 58
+    for lane in range(16):
+        yield b"a" * (16 + lane) + b"::" + b"a" * 32, 0, 58
+        yield b"a" * (17 + lane) + b"!" + b"a" * 32, 1, 97
+        yield b"x" * lane + b":a" + b"x" * 32 + b":a", 0, 58
+        yield b"x" * (32 + lane) + b"\xffa" + b"x" * 32, 1, 255
+    # A signed needle outside the byte range must never be truncated.
+    for needle in (-1, -(1 << 63), 0, 256, 314, 2**16 + 58, 2**32 + 58,
+                   58 - 2**32, 2**63 - 1):
+        yield b":\xff" * 39, 0, needle
+    yield b"A" * 96, 0, 65
+    yield b":" * 33 + b"A" * 65 + b"::" + b"B" * 48 + b":", 3, 58
+    yield b"\xff" + b"a" * 35 + b"\xff:", 1, 255
+    yield b"\x80" * 32 + b"\xff", 1, 128
+    yield b"x" * 33, 2**63 - 1, 120
+    rng = random.Random(926)
+    for _ in range(48):
+        data = bytes(rng.choices([1, 2, 58, 127, 128, 254, 255], k=rng.randrange(15, 340)))
+        yield data, rng.randrange(6), rng.choice(data)
+
+
+def check(exe, source):
+    for data, start, needle in cases():
+        p = subprocess.run([exe, data, str(start), str(needle)], capture_output=True, timeout=5)
+        expected = "".join(" ".join(map(str, row)) + "\n" for row in oracle(data, start, needle))
+        assert (p.returncode, p.stdout, p.stderr) == (0, expected.encode(), b""), (p, expected)
+    for name, start, site, call in (("locate", -1, "s[i] != delimiter", "let pos = locate"),
+                                    ("locate", -(1 << 63), "s[i] != delimiter", "let pos = locate"),
+                                    ("other", -2, "short[j] != 58", "if start == -2")):
+        p = run([exe, "q" * 65, start, 81], timeout=5)
+        assert p.returncode == 101 and p.stdout == "", p
+        assert p.stderr.startswith("panic: ArgView.byte_at out of bounds at "), p
+        assert p.stderr.endswith(f"  #2 {name} ({source}:{line_of(SOURCE, site)})\n"
+                                 f"  #3 main ({source}:{line_of(SOURCE, call)})\n"), p
+    p = run([exe, "x" * 32, -3, 0])
+    assert (p.returncode, p.stdout, p.stderr) == (0, f"{2**64-1} {2**64-1}\n", ""), p
+    p = run([exe, "", -1, 256])
+    assert p.returncode == 101 and p.stderr.startswith("panic: ArgView.byte_at out of bounds at "), p
+    p = run([exe, "x" * 64, -4, 0])
+    assert p.returncode == 101 and p.stderr.startswith("panic: String.byte_at out of bounds at "), p
+    assert f"foreign ({source}:{line_of(SOURCE, 'short.byte_at(i)')})" in p.stderr, p
+    p = run([exe, "x", -5, 0])
+    assert (p.returncode, p.stdout, p.stderr) == (0, "ok\n", ""), p
+    for start, name, site, data in (
+            (-6, "first", "needle == s[i]", "x" * 64),
+            (-7, "first", "needle == s[i]", "x" * 64),
+            (-8, "pair", "a == s[i - 1]", "x" * 64),
+            (-9, "inclusive", "0..=s.size", "x" * 64),
+            (-11, "split_pair", "other[i] == 97", "x" * 31 + ":a" + "x" * 31),
+            (-12, "prefix", "s[i] != s[hi] {", "x" * 65),
+            (-13, "find_pair", "s[hi - 1] != s[i - 1]", "x" * 65),
+            (-14, "separate", "short[hi]", "x" * 65),
+            (-15, "runs", "hits += 2 }", "x" * 65),
+            (-16, "runs", "hits += 2 }", "x" * 65),
+            (-17, "other_count", "short[i - 1]", "x" * 65),
+            (-18, "unguarded", "s[i - 1] || i == 0", "x" * 65),
+            (-22, "rises", "hits += 2147483647", "x" * 65),
+            (-23, "suffix", "s.byte_at(hi - 1usize)", "x" * 65)):
+        p = run([exe, data, start, 0])
+        assert p.returncode == 101 and p.stdout == "", p
+        assert p.stderr.startswith("panic: ArgView.byte_at out of bounds at "), p
+        assert f"{name} ({source}:{line_of(SOURCE, site)})" in p.stderr, p
+    p = run([exe, "x" * 31 + ":" + "a" * 32, -7, 0])
+    assert (p.returncode, p.stdout, p.stderr) == (0, "31\n", ""), p
+    p = run([exe, "x" * 31 + ":" + "a" * 32, -10, 0])
+    assert p.returncode == 101 and p.stderr.startswith("panic: integer overflow at "), p
+    assert f"checked_hit ({source}:{line_of(SOURCE, 'return i + x')})" in p.stderr, p
+    for case, name, site, data in ((-19, "runs", "hits += 2 }", "xy" * 49),
+                                    (-20, "same", "hits += 1usize", "x" * 97),
+                                    (-24, "runs", "hits += 2 }", "x" * 65)):
+        for room in (0, 1, 15, 16, 31, 32, 70):
+            p = run([exe, data, case, room])
+            assert p.returncode == 101 and p.stderr.startswith("panic: integer overflow at "), p
+            assert f"{name} ({source}:{line_of(SOURCE, site)})" in p.stderr, p
+    p = run([exe, "", -21, 0])
+    assert (p.returncode, p.stdout, p.stderr) == (0, "0 11 0\n", ""), p
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", default=ROOT / "build/sweat-stage2")
+    parser.add_argument("--large-view", action="store_true",
+                        help="also exercise scaled-count overflow with a sparse 4 GiB mapping")
+    args = parser.parse_args()
+    compiler = Path(args.compiler).resolve()
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        print("Byte search lowering tests require x86-64 Linux")
+        return
+    with tempfile.TemporaryDirectory(prefix="sweat-search-") as tmp:
+        work = Path(tmp)
+        src = write_source(work, "main.swt", SOURCE)
+        for flags in (["--no-opt"], ["--release", "--strip"], ["--release", "--strip", "--no-simd"],
+                      ["--release", "-g"], ["--release", "--strip", "--verify-codegen"]):
+            exe = work / "search"
+            build(compiler, src, exe, [*flags, "--no-cache"])
+            check_asm(exe, "--strip" in flags and "--no-simd" not in flags)
+            check(exe, src)
+            if args.large_view and flags == ["--release", "--strip"]:
+                p = run([exe, "", -25, 0], timeout=60)
+                assert p.returncode == 101 and p.stderr.startswith("panic: integer overflow at "), p
+                assert f"weighted ({src}:{line_of(SOURCE, 's[i] == s[i - 1] { hits += 2147483647')})" in p.stderr, p
+                print("byte search: scaled overflow above 2**32 hits passed")
+            print("byte search:", " ".join(flags), "passed")
+
+
+if __name__ == "__main__":
+    main()

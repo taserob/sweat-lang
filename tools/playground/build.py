@@ -4,8 +4,6 @@
 Stages a gitignored directory (tools/playground/.stage/) containing:
   - symlinks to the unmodified real compiler modules under compiler/src/
   - symlinks to tools/playground/src/{main,sys,ws_ai}.swt
-  - a minimally patched mem.swt with only the 12 unused host-OS syscall/envp
-    lines (temp-file, getenv, output-staging helpers) stubbed for wasm32.
 """
 
 from __future__ import annotations
@@ -27,6 +25,7 @@ COMPILER_MODULES = (
     "a64",
     "ast",
     "baremetal",
+    "codegen_plan",
     "codegen_wasm",
     "diag",
     "dwarf",
@@ -36,13 +35,17 @@ COMPILER_MODULES = (
     "host",
     "lang_ext",
     "lexer",
+    "mem",
     "opt",
     "parser",
     "realtime",
+    "rt_layout",
     "sema",
     "sys_eff",
     "type_ext",
     "types",
+    "typo",
+    "valgrind",
     "version",
     "wasm",
     "x64",
@@ -62,59 +65,6 @@ COMPILER_MODULES = (
 
 SHIM_MODULES = ("main", "sys", "ws_ai")
 
-# Exact replacements for the 12 wasm32-unsupported syscall/envp lines in compiler/src/mem.swt.
-MEM_PATCHES = (
-    (
-        "    let r = syscall(SYS_GETRANDOM, ptr_add(bytes, got), 16usize - got, 0)",
-        "    let r = -1",
-    ),
-    (
-        "    let ep = envp(i)",
-        "    let ep = null_ptr()",
-    ),
-    (
-        "    let fd = syscall(SYS_OPENAT, AT_FDCWD, p.ptr, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 384)",
-        "    let fd = -1",
-    ),
-    (
-        "      let _ = syscall(SYS_CLOSE, fd)",
-        "      close_fd(fd)",
-    ),
-    (
-        "    let r = syscall(SYS_MKDIRAT, AT_FDCWD, p.ptr, 448)",
-        "    let r = -1",
-    ),
-    (
-        "  let fd = syscall(SYS_OPENAT, AT_FDCWD, dir.ptr, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)",
-        "  let fd = -1",
-    ),
-    (
-        "  let uid = to_u32(syscall(SYS_GETEUID))",
-        "  let uid = 0u32",
-    ),
-    (
-        "  let ours = (syscall(SYS_FSTAT, fd, st) == 0 && load_u32(st, STAT_UID_OFFSET) == uid &&",
-        "  let ours = (false && load_u32(st, STAT_UID_OFFSET) == uid &&",
-    ),
-    (
-        "  bbuf_u64_dec(inout a, inout address, to_u64(syscall(SYS_GETPID)))",
-        "  bbuf_u64_dec(inout a, inout address, 0u64)",
-    ),
-    (
-        "  let image = syscall(SYS_OPENAT, fd, name.ptr, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 420)",
-        "  let image = -1",
-    ),
-    (
-        "  let _ = syscall(SYS_UNLINKAT, stage.dir_fd, name.ptr, 0)",
-        "  let _ = unlink_at(name.ptr, 0)",
-    ),
-    (
-        "  let name = str_lit(\"artifact\")\n  let ready = (stat == -2 || regular) && syscall(SYS_RENAMEAT, stage.dir_fd, name.ptr, AT_FDCWD, target.ptr) == 0",
-        "  let _name = str_lit(\"artifact\")\n  let ready = (stat == -2 || regular) && false",
-    ),
-)
-
-
 def find_compiler(explicit: str | None) -> str:
     candidates = []
     if explicit:
@@ -132,20 +82,6 @@ def find_compiler(explicit: str | None) -> str:
     raise SystemExit("could not find executable sweat-stage2 compiler; pass --compiler or set SWEAT")
 
 
-def write_patched_mem(dst: Path) -> None:
-    text = (COMPILER_SRC / "mem.swt").read_text(encoding="utf-8")
-    for old, new in MEM_PATCHES:
-        count = text.count(old)
-        if count != 1:
-            raise SystemExit(
-                f"expected exactly 1 match for mem.swt patch target, found {count}: {old!r}"
-            )
-        text = text.replace(old, new, 1)
-    # Remove the now-unused syscall/envp imports from mem.swt so strict lints stay clean.
-    text = text.replace("buf_alloc, syscall, envp, load_u8", "buf_alloc, load_u8", 1)
-    dst.write_text(text, encoding="utf-8")
-
-
 def stage_sources() -> None:
     if STAGE_DIR.exists():
         shutil.rmtree(STAGE_DIR)
@@ -153,25 +89,22 @@ def stage_sources() -> None:
     stage_src.mkdir(parents=True)
     shutil.copy2(HERE / "sweat.json", STAGE_DIR / "sweat.json")
 
-    for mod in COMPILER_MODULES:
-        src = COMPILER_SRC / f"{mod}.swt"
-        if not src.is_file():
-            raise SystemExit(f"missing compiler module: {src}")
-        os.symlink(src, stage_src / f"{mod}.swt")
-
-    for mod in SHIM_MODULES:
-        src = HERE / "src" / f"{mod}.swt"
-        if not src.is_file():
-            raise SystemExit(f"missing playground shim: {src}")
-        os.symlink(src, stage_src / f"{mod}.swt")
-
-    write_patched_mem(stage_src / "mem.swt")
+    for base, modules in ((COMPILER_SRC, COMPILER_MODULES), (HERE / "src", SHIM_MODULES)):
+        for mod in modules:
+            src = base / f"{mod}.swt"
+            if not src.is_file():
+                raise SystemExit(f"missing module: {src}")
+            os.symlink(src, stage_src / src.name)
 
 
 def _read_uleb(buf: bytes, pos: int) -> tuple[int, int]:
     val = 0
     shift = 0
     while True:
+        if pos >= len(buf):
+            raise SystemExit("truncated wasm: unexpected end of file in LEB128 field")
+        if shift >= 64:
+            raise SystemExit("invalid wasm: LEB128 field exceeds 64 bits")
         b = buf[pos]
         pos += 1
         val |= (b & 0x7F) << shift
@@ -184,6 +117,10 @@ def _read_sleb(buf: bytes, pos: int) -> tuple[int, int]:
     val = 0
     shift = 0
     while True:
+        if pos >= len(buf):
+            raise SystemExit("truncated wasm: unexpected end of file in LEB128 field")
+        if shift >= 64:
+            raise SystemExit("invalid wasm: LEB128 field exceeds 64 bits")
         b = buf[pos]
         pos += 1
         val |= (b & 0x7F) << shift
@@ -235,6 +172,8 @@ def expand_wasm_shadow_stack(wasm_path: Path, min_stack_bytes: int) -> tuple[int
     while pos < len(data):
         sid = data[pos]
         sec_len, pos = _read_uleb(data, pos + 1)
+        if pos + sec_len > len(data):
+            raise SystemExit(f"truncated wasm: section {sid} extends past end of file")
         sections.append((sid, data[pos : pos + sec_len]))
         pos += sec_len
 
@@ -259,9 +198,11 @@ def expand_wasm_shadow_stack(wasm_path: Path, min_stack_bytes: int) -> tuple[int
         raise SystemExit(f"expected >= 7 globals, got {gcnt}")
     globals_info: list[tuple[int, int, int, int]] = []
     for _ in range(gcnt):
+        if p + 2 >= len(gp):
+            raise SystemExit("truncated wasm: global entry extends past end of section")
         vt, mut, op = gp[p], gp[p + 1], gp[p + 2]
         init, p = _read_sleb(gp, p + 3)
-        if gp[p] != 0x0B:
+        if p >= len(gp) or gp[p] != 0x0B:
             raise SystemExit("unexpected global init expr terminator")
         p += 1
         globals_info.append((vt, mut, op, init))

@@ -1,6 +1,6 @@
 # Sweat language specification
 
-Alpha 1.1 (1.1.2). The self-hosted compiler lives in [compiler/](compiler/). Language and library compatibility may change during the preview.
+Alpha 1.1 (1.1.5). The self-hosted compiler lives in [compiler/](compiler/). Language and library compatibility may change during the preview.
 
 The language name is Sweat. Source files use `.swt`. The command is `sweat`, the cache directory is `.sweat/`, the manifest is `sweat.json`, and the lockfile is `sweat.lock`. Symbols use the prefix `_SW`.
 
@@ -15,7 +15,7 @@ This document is normative for lexing, semantics, canonical form, and compiler o
 Sweat has three readers of one source file: a person, an agent writing the next edit, and a compiler that checks the edit and runs it without a garbage collector.
 
 1. A person can read a function cold. The surface is functions, structs, enums, `if`, `match`, and braces.
-2. An agent can emit it under a constrained decoder. The token grammar is context-free. Every construct has one canonical formatting. Keywords are short. Programmers do not write statement terminators.
+2. An agent can emit it under a constrained decoder. The token grammar is context-free. Every construct has one canonical formatting. Keywords are short. A newline normally ends a statement.
 3. Safe code meets Rust's safety bar without a lifetime surface: no null, no use-after-free, no data race, sum types, exhaustive `match`. A borrow cannot be returned or stored. That is the trade for deleting lifetimes.
 4. The compiler does its own work. A debug rebuild recompiles a changed function and relinks. Callers rebuild when that function's interface hash changes, not when only its body changes. Monomorphs are cached. Neither path calls LLVM, Cranelift, GCC, or another language's code generator. This draft does not claim a measured compile time.
 5. The core stays small. Libraries and tools carry the features.
@@ -220,7 +220,7 @@ fn all_eq[T: Eq](ref xs: List[T], item: T) -> Bool {
 }
 ```
 
-Type arguments use square brackets, never angle brackets, so `<` stays a comparison. Explicit type application is a dot before the brackets: `List.empty.[Int]()`. Indexing stays `xs[i]`. Parameter types and the return type are required on `fn` items. Types of locals are inferred. `!` binds tighter than `==` and looser than a call chain, so `!xs.at(i).eq(item)` means `!(xs.at(i).eq(item))`.
+Type arguments use square brackets, never angle brackets, so `<` stays a comparison. Explicit type application is a dot before the brackets: `List.empty.[Int]()`. Indexing stays `xs[i]`. Ordinary `fn` items specify parameter types; omitting the result type means `Unit`. A one-line short function such as `square x = x*x` defaults both omitted types to `Int`. Local types can be inferred. `!` binds tighter than `==` and looser than a call chain, so `!xs.at(i).eq(item)` means `!(xs.at(i).eq(item))`.
 
 ### 4.6 Closures
 
@@ -386,7 +386,7 @@ true false
 
 `io` is a keyword and a path segment, so `std.io` and the effect `io` are both written `io`. No other keyword is a path segment. `Self` is a path segment. `self` is only the method receiver.
 
-`old` and `result` are keywords only while the lexer is inside an `ensures` condition (section 6.3). Everywhere else they are ordinary identifiers.
+`old` and `result` are keywords only while the lexer is inside an `ensures` condition (section 6.3). Everywhere else they are ordinary identifiers. `sum`, `count`, `max`, `all`, `any`, `min`, and `by` are not keywords either (sections 12 and 12.4): each has one contextual spelling in the position its section gives it and remains a legal binding, field, and function name everywhere else.
 
 There is no raw-identifier escape. A keyword cannot be a name. `io` and `Self` are path segments, never names: a declaration, field, variant, parameter, binding, or import alias named `io` or `Self` is `E0205`. The grammar writes every such name as `IDENT` and keeps `path_seg` for paths, postfix `.name`, and effects. There is no `move` keyword.
 
@@ -402,7 +402,7 @@ There is no raw-identifier escape. A keyword cannot be a name. `io` and `Self` a
 
 **Unit and booleans.** `()` is the unit value. `true` and `false` are keywords.
 
-**Hashes in source.** A content hash is a string literal of 64 lowercase hex digits in `use "<hex>" as name`. A `#` character that does not open a raw string is `E0005`. It is reserved so a later draft can add a hash sigil without breaking ASCII identifiers.
+**Hashes in source.** A content hash is a string literal of 64 lowercase hex digits in `use "<hex>" as name`. A `#` character that opens a raw string (section 5.4, Strings) stays part of that literal; a standalone `#` that does not open a raw string is the prefix length operator (section 12.3), token `HASH`. A run of `#` characters that is not a well-formed raw-string delimiter is `E0005`.
 
 ### 5.5 Operators and delimiters
 
@@ -411,17 +411,23 @@ There is no raw-identifier escape. A keyword cannot be a name. `io` and `Self` a
 + - * / %
 == != < <= > >=
 && || ! & | ^ << >>
-+= -= *= /= %=
++= -= *= /= %= :=
 .. ..=
 ```
 
-The character `;` is the token `TYPESEMI`. It is legal only inside `[T; N]`. A `;` used as a statement terminator does not parse.
+The token `:=` is a mutable binding operator in statement position: `name := expr` is a local binding equivalent to `var name = expr` with an inferred type. It is legal only in a block or short function body, not at top level, and it cannot take a type annotation; `name: T := expr`, `let name := expr`, and `var name := expr` do not parse. The compound assignment operators `min=` and `max=` (section 12) are the identifiers `min`/`max` immediately adjacent to `=`; `place min= rhs` writes `min(place, rhs)` back to `place`. A spaced `min =` is an ordinary assignment to a variable named `min`. Neither `min`, `max`, nor the `for` step word `by` (section 12.2) is a keyword: all three remain legal identifiers everywhere else.
 
-`+` is not a prefix. `-` and `!` are prefixes. Comparisons do not chain: `a < b < c` does not parse (`E0210`). `spawn` is a prefix and binds tighter than `+`, so `spawn a + b` is `(spawn a) + b`.
+The character `;` produces `TYPESEMI`. It separates statements on one line, struct fields, trait method signatures, and the two parts of `[T; N]` or `[value; N]`. Extern struct fields and associated types remain newline-terminated. A leading `;`, an empty `;;`, or a `;` after `module`, an import, a contract, or a braced top-level item is invalid.
+
+At statement depth a newline, end of file, or closing `}` still inserts `SEMI` after `;`. A simple statement accepts `SEMI`, `TYPESEMI`, or `TYPESEMI SEMI`. A compound statement or a binding ending in a compound, an `else` block, or a `comptime` block or branch ends at `}`. In a normal block it may take one `;` only when another statement follows on the same line. A `return` or `fail` with such a right-hand side takes no `;`. The same restriction applies to a standalone `else` block or `comptime` block or branch. Section 6.2 gives the rules for short functions.
+
+`+` is not a prefix. `-` and `!` are prefixes. Comparisons do not chain: `a < b < c` does not parse (`E0210`). `spawn` is a prefix and binds tighter than `+`, so `spawn a + b` is `(spawn a) + b`. The conditional expression `cond ? then : else` (section 12.5) adds no token beyond `?` and `:`; the containment forms `x in lo..hi`, `x in lo..=hi`, and `x in [e0, ...]` (section 12.6) put the existing `in` keyword at comparison precedence.
+
+Two adjacent `+` tokens or two adjacent `-` tokens after an expression may form a statement-only postfix update, `x++` or `x--`, when the pair ends a statement (or is a bare control body before `else`). The two operator tokens must be physically adjacent on one line. `x--y` remains `x - (-y)` when the token after the pair can begin an operand, so legacy subtraction spellings are unchanged. Section 12 gives the semantics and boundaries.
 
 ## 6. Lexing and statement terminators
 
-Programmers never write statement terminators. The lexer inserts `SEMI`. It is a deterministic scan: one integer for the depth of `()` and `[]`, and a stack of the depths at which `{` was opened. It does not call the parser. The parser's grammar over those tokens is context-free (section 8). `{}` do not change the parenthesis depth. Indentation is not a token.
+The lexer inserts `SEMI` automatically. An explicit `;` produces the distinct token `TYPESEMI`. The scan uses one integer for the depth of `()` and `[]`, and a stack of the depths at which `{` was opened. It does not call the parser. The parser's grammar over those tokens is context-free (section 8). `{}` do not change the parenthesis depth. Indentation is not a token.
 
 ### 6.1 Brackets and braces
 
@@ -434,7 +440,7 @@ Programmers never write statement terminators. The lexer inserts `SEMI`. It is a
 
 The file itself is treated as a block opened at parenthesis depth 0.
 
-At a newline, and also immediately before `}`:
+At a newline, at end of file, and immediately before `}`:
 
 - If the current line has produced a token other than `DOC`, and
 - the parenthesis depth equals the depth recorded for the current brace block, and
@@ -445,14 +451,30 @@ emit `SEMI`.
 Consequences:
 
 - A newline after a finished statement emits `SEMI`. `}` on its own line does not need a semicolon before it, because the previous line already ended.
-- A one-line block `{ 1 }` also parses: the lexer emits `SEMI` before that `}`. Canonical form still puts `}` on its own line. Both parse. `sweat fmt` prints the multiline form.
+- A one-line block `{ 1 }` also parses: the lexer emits `SEMI` before that `}`.
 - `{}` emits no `SEMI`. The last token is `{`.
 - A newline inside `()` or `[]` does not emit `SEMI` while the depth is above the enclosing block. Argument lists break across lines.
 - A `{` that opens inside parentheses, such as a closure argument, records that deeper parenthesis depth. Statements inside the braces still terminate. The surrounding call stays open.
 
 Blank lines and comment-only lines do not emit `SEMI`. There is no implicit line continuation past an operator: a trailing `+` at depth 0 ends the statement, and the next line does not parse as a continuation.
 
-A compound statement (`if`, `match`, `while`, `for`, `loop`, `scope`, `with`, `select`, `unsafe`, and a block closure used as a statement) ends at its closing `}` and has no `SEMI` after it. The grammar is a concatenation of `simple SEMI` and `compound`, not a separator between all statements.
+A compound statement (`if`, `match`, `while`, `for`, `loop`, `scope`, `with`, `select`, `unsafe`, and a block closure used as a statement) ends at its closing `}` and has no `SEMI` after it. The grammar is a concatenation of `simple term` and `compound`, not a separator between all statements.
+
+From the function name through the last body token, a short function occupies one physical line. A newline inside the signature, a braced block, a string, or an intervening block comment causes `E0200`. Attributes and documentation may appear on earlier lines. A trailing block comment after the last body token may span lines.
+
+Inside a short function, including its nested blocks, a binding or assignment consumes the longest possible right-hand expression. A following statement may start directly with a token that cannot extend that expression, as in `double x = y:=x y+y`. Use `;` before a token that could continue it. For example, write `y:=x; -y` to avoid subtraction and `y:=x; (y+1)*2` to avoid a call. A braced control statement ends at `}` and may be followed directly by another statement. A final compound or compound-ending binding may take a trailing `;` at the end of a short function. Nested blocks follow the normal trailing-`;` rule.
+
+A local `var name` starts at zero. The same statement boundaries apply as for `var name = 0`. For example, `sum n = var total for i in n total+=i; total` is a short function. Use `;` before a following `-`, `(` or `[`. The Sweat 1.1.5 forms `var name[N]`, `var name[N]: ElemTy`, and mixed lists `var a, b` / `var table[257], best` (sections 10.3 and 14.2) have the same boundaries: the `[` must touch the name, and no initializer or annotation may follow a list.
+
+A control body may be one simple statement on its header's physical line: after `if`, `else`, `while`, or `for` (including `if let`, `while let`, and `else if` chains), an assignment, statement-only postfix update, `return` with an optional expression, `break` without a value, or `continue`. A bare body has the same scope as `{ stmt }`. Use braces for bindings, expression statements, `assert`, `fail`, or `break value`. The header keyword and all tokens of the simple statement must share one physical line. A newline inside that span, including one inside a block comment, is `E0200`. An unparenthesized `else` closes the enclosing `if`, so a top-level fallback expression in a bare body needs parentheses, as in `if c x = (g() else 7)`.
+
+`while` and `for` also accept a single nested `if`, `while`, or `for` starting on the loop header's physical line, as in `for i in n if i % 2 == 0 sum += i`. The nested control follows its own body and separator rules. A braced inner body can span lines. An `if` or `else` arm needs braces around a nested control, except for the usual `else if` chain.
+
+In a short function (including its nested blocks and `:` bodies below), a completed bare statement may run into the next statement on the same line without `;`, provided the next token cannot continue the preceding expression. That covers a statement-only postfix update (`x++ x`, `x++ x++ x`), a `return expr` (`if x < 0 return -1 x`, where `x` is the following statement), and a bare `if`/`for`/`while` whose body is one bare statement (`if c x = 1 x = 2`, `while i > 0 i-- i`). A following `-`, `(`, `[`, or any other binary/postfix continuation still belongs to the preceding expression and keeps requiring `;` (`x++ -1`, `x++ (y)` are `E0200`), as does a following statement after a plain expression statement, `assert`, `fail`, `break`, or `continue`. Outside a short function this relaxation does not apply: in a normal `fn` block a bare body or postfix update still ends only at a newline, `;`, `}`, or an `else` that closes a bare `if` body.
+
+A control in a one-line short function may take a tail-of-scope `:` body instead of braces: `while c: stmt stmt`, `for pat = iter: stmt`, `if c: stmt else: stmt`, and `loop: stmt` run statements on the header's own line to the end of the enclosing scope (the enclosing `}` or the end of the line). Nested `:` bodies run to the end of the outer body, and an if-then `:` body stops before its `else`, which keeps a single owner for that `else`. A `:` body is legal only inside a short function; a colon on a later line, or a `:` body in a normal multiline `fn`, is `E0200`. Use `{ ... }` for a multiline body.
+
+After any bare statement, a following statement requires an explicit `;` or a newline, even inside a short function and at the end of an `else if` chain. An `else` may directly follow the then-body. A trailing block comment may span lines before the separator or `else`; a newline inside that comment does not itself separate statements. A statement-only postfix update follows the same rule and ends only at a newline, `;`, `}`, end of file, or an `else` that closes a bare `if` body; another statement on the same line requires `;`. Macro expansion uses the existing macro logical-line mapping; direct source is checked against physical lines.
 
 `else` is parsed after the `}` that closed the `if` block. The dangling-else ambiguity does not arise. Both of these parse, and the formatter prints the first:
 
@@ -509,7 +531,7 @@ RBRACE
 - The opening `{` is the last token on the header line.
 - The matching `}` is on its own line, except the forms `} else {` and `} else if`, which occupy one line.
 - Indent is exactly two spaces per brace level. The parser ignores a different indent; the formatter does not.
-- One statement per line. A compound statement uses the shapes in the tour.
+- Prefer one statement per line in ordinary blocks. The formatter writes spaces around operators (`x + 1`, `a := x`). A short function stays on one physical line and retains omitted types. Its operators are tight (`x+1`, `a:=x`), and a space separates adjacent statements. An explicit separator within a line is written `; `. The formatter removes a trailing `;` at the end of a line and preserves separators inside a single-line `struct` or `trait` form. A postfix update is written tight to its target (`x++`, `x--`). An unbraced control body stays on its header line; if another statement follows on that line, write `; `. Sweat 1.1.5 forms keep their tight spellings in short functions: `v min= x` / `v max= x` (the `=` glued to `min`/`max`), `#s`, `for x = s` / `for i = n by k` tight in short lines and spaced (`for i = 1..=n`) in ordinary lines, `->v=` / `->v: Int=` and the initializer colon in `->v=1:body`, `while c:body` tail colons, and compact commas in short `var` lists and `for i, x` heads (`var table[257],best`). A `min=`/`max=` written in an ordinary block keeps its glued `=`.
 - No blank line inside a block. One blank line between top-level items. No blank line between a signature and its body.
 - Imports are sorted by path, one per line, with selected names sorted inside `()`. Both sorts compare bytes, so uppercase names come before lowercase names. The current `sweat fmt` keeps the written import order. Canonical examples are sorted by hand.
 - Effects stay between `)` and `->`, in this order: effect variables in the order of their `effect` parameters, then `unsafe`, `async`, `io`, then at most one `fails` type. The formatter reorders. The checker accepts any order so the reorder can be a machine-applicable fix (`E0804`).
@@ -531,15 +553,17 @@ Canonical form does not reorder match arms, struct fields, enum variants, or sta
 ```lark
 // Sweat grammar, draft 0.2. Normative syntax.
 // Lark EBNF. The lexer in SPEC.md section 6 produces these tokens.
-// Programmers do not write statement terminators. The lexer inserts SEMI.
-// The character ";" is the token TYPESEMI and is legal only in [T; N].
+// The lexer inserts SEMI at statement boundaries described in section 6.
+// The character ";" is the token TYPESEMI: it separates statements on one line,
+// struct fields, and trait method signatures, and separates a type from an
+// array length in [T; N].
 //
 // file is a program. snippet is the entry the spec checker uses for tests.
 
 start: file
 
-file: module_decl? import_decl* item*
-snippet: module_decl? import_decl* (item | stmt)+
+file: (attr* module_decl)? import_decl* item*
+snippet: (attr* module_decl)? import_decl* (item | stmt)+
 
 module_decl: DOC* MODULE path SEMI
 import_decl: DOC* vis? USE import_spec SEMI
@@ -549,9 +573,12 @@ import_spec: path AS IDENT
            | STRING AS IDENT
 import_name: path_seg (AS IDENT)?
 
-attr: AT path_seg LPAR (STRING | path_seg (COMMA path_seg)* COMMA?)? RPAR SEMI?
+attr: AT path_seg (LPAR (STRING | attr_arg (COMMA attr_arg)* COMMA?)? RPAR)? SEMI?
+attr_arg: path_seg | UNSAFE
 item: DOC* attr* (test_item | export_item | extern_item | vis? item_body)
 item_body: fn_item
+         | comptime_fn_item
+         | short_fn_item
          | struct_item
          | error_item
          | enum_item
@@ -560,21 +587,48 @@ item_body: fn_item
          | type_item
          | type_function
          | const_item
+         | var_item
          | param_item
 
 vis: PUB (LPAR PKG RPAR)?
 
 fn_item: fn_sig fn_body
-fn_sig: FN IDENT type_params? (LPAR params? RPAR)? effects? (ARROW type)? where_clause?
+comptime_fn_item: COMPTIME fn_sig fn_body
+fn_sig: FN IDENT type_params? LPAR params? RPAR effects? fn_result_clause?
+// Named result (`-> out: Int`, optionally `= init` before or after an
+// optional where clause; the before-where form requires the clause so the
+// two initializer positions stay unambiguous). Plain `-> Type` is one
+// derivation; `IDENT COLON` cannot start a type, so named is distinct.
+fn_result_clause: ARROW type where_clause?
+                | ARROW IDENT COLON type where_clause? EQ line_expr
+                | ARROW IDENT COLON type EQ line_expr where_clause
+                | ARROW IDENT COLON type where_clause?
+method_sig: fn_sig | FN IDENT type_params? effects? fn_result_clause?
 fn_body: LBRACE contract* stmt* RBRACE
+short_fn_item: short_fn_sig EQ short_body
+             | short_fn_init_sig COLON short_body
+short_fn_sig: IDENT LPAR short_params? RPAR short_result?
+            | IDENT short_param short_result?
+// `ARROW type` also covers the untyped named form `->v` (a one-segment
+// path): the checker verifies a following untyped named initializer
+// (`->v=init:`) starts lowercase or `_`; uppercase stays a plain type.
+short_result: ARROW type | ARROW IDENT COLON type
+short_fn_init_sig: IDENT LPAR short_params? RPAR short_init_result
+                 | IDENT short_param short_init_result
+short_init_result: ARROW IDENT EQ line_expr
+                 | ARROW IDENT COLON type EQ line_expr
+short_params: short_param (COMMA short_param)* COMMA?
+short_param: (REF | INOUT)? IDENT (COLON type)?
 
 test_item: TEST STRING block
 export_item: EXPORT STRING? fn_sig fn_body
 
 struct_item: RESOURCE? STRUCT IDENT type_params? where_clause? LBRACE struct_member* RBRACE
 error_item: IDENT IDENT type_params? where_clause? (LBRACE struct_member* RBRACE | SEMI)
-struct_member: DOC* attr* vis? fn_item
-             | field
+struct_member: DOC* attr* vis? method_sig fn_body
+             | struct_field
+struct_field: DOC* vis? IDENT COLON type (EQ line_expr)? field_sep
+field_sep: SEMI | TYPESEMI SEMI? | COMMA SEMI?
 field: DOC* vis? IDENT COLON type SEMI
 
 enum_item: RESOURCE? ENUM IDENT type_params? where_clause? LBRACE variant* RBRACE
@@ -584,14 +638,14 @@ named_fields: IDENT COLON type (COMMA IDENT COLON type)* COMMA?
 
 trait_item: UNSAFE? TRAIT IDENT type_params? (COLON bounds)? where_clause? LBRACE trait_member* RBRACE
 trait_member: DOC* vis? assoc_type
-            | DOC* vis? fn_sig (SEMI | fn_body)
+            | DOC* vis? method_sig (term | fn_body)
 assoc_type: TYPE IDENT (EQ type)? SEMI
 
 impl_item: UNSAFE? IMPL type_params? impl_head LBRACE impl_member* RBRACE
 impl_head: type FOR type where_clause?
          | type where_clause?
 impl_member: DOC* vis? assoc_type
-           | DOC* vis? fn_sig fn_body
+           | DOC* vis? method_sig fn_body
 
 type_item: TYPE IDENT type_params? EQ type SEMI
 type_function: COMPTIME FN IDENT LPAR type_input (COMMA type_input)* COMMA? RPAR ARROW TYPE type_block
@@ -599,6 +653,9 @@ type_input: IDENT COLON TYPE
 type_block: LBRACE (type | type_if) SEMI? RBRACE
 type_if: IF line_expr type_block ELSE (type_block | type_if)
 const_item: CONST IDENT COLON type EQ line_expr SEMI
+// Top-level mutable global: type annotation required, initializer optional
+// (zero-initialized). Untyped `var x` / `var x = 1` at top level is E0200.
+var_item: VAR IDENT COLON type (EQ line_expr)? SEMI
           | CONST IDENT COLON type EQ COMPTIME (block | if_expr)
 param_item: PARAM IDENT COLON type EQ line_expr (WHERE line_expr)? SEMI
 
@@ -655,37 +712,105 @@ block: LBRACE stmt* RBRACE
 stmt: let_line
     | let_closure
     | let_compound
+    | let_red_braced
+    | let_else
+    | let_comptime
+    | short_binding_line
+    | short_binding_closure
+    | short_binding_compound
+    | short_binding_else
+    | short_binding_comptime
     | var_line
+    | var_red_braced
+    | var_list_stmt
     | var_closure
     | var_compound
-    | RETURN SEMI
-    | RETURN line_expr SEMI
-    | RETURN closure_line SEMI
+    | var_else
+    | var_comptime
+    | RETURN term
+    | RETURN line_expr_no_else_block term
+    | RETURN closure_line term
     | RETURN compound
-    | FAIL line_expr SEMI
+    | RETURN red_braced_expr
+    | RETURN else_block_expr
+    | RETURN comptime_expr
+    | FAIL line_expr_no_else_block term
+    | FAIL closure_line term
     | FAIL compound
-    | BREAK SEMI
-    | BREAK line_expr SEMI
-    | CONTINUE SEMI
-    | ASSERT line_expr SEMI
-    | line_expr assign_tail? SEMI
-    | compound
+    | FAIL red_braced_expr
+    | FAIL else_block_expr
+    | FAIL comptime_expr
+    | BREAK term
+    | BREAK line_expr term
+    | CONTINUE term
+    | ASSERT line_expr term
+    | line_expr_no_else_block assign_tail? term
+    | bare_place assign_op red_braced_expr TYPESEMI?
+    | postfix_stmt term
+    | else_block_expr
+    | comptime_expr
+    | closure_line SEMI
+    | compound TYPESEMI?
 
-assign_tail: assign_op line_expr
+assign_tail: assign_op line_expr | minmax_assign_op line_expr
 assign_op: EQ | PLUSEQ | MINUSEQ | STAREQ | SLASHEQ | PERCENTEQ
+// `place min= rhs` / `place max= rhs`: IDENT `min`/`max` glued to `=`.
+// The checker verifies the value and physical adjacency (like postfix).
+minmax_assign_op: IDENT EQ
 
-let_line: LET pattern type_ann? EQ line_expr SEMI
-let_closure: LET pattern type_ann? EQ closure_line SEMI
-let_compound: LET pattern type_ann? EQ compound
-var_line: VAR IDENT type_ann? EQ line_expr SEMI
-var_closure: VAR IDENT type_ann? EQ closure_line SEMI
-var_compound: VAR IDENT type_ann? EQ compound
+// Statement-only postfix update. The two operator tokens must be physically
+// adjacent; the spec checker enforces that adjacency. `x--y` remains `x - (-y)`.
+postfix_stmt: bare_expr postfix_update
+postfix_update: PLUS PLUS
+              | MINUS MINUS
+
+// Bare single-statement control bodies. `bare_expr` excludes top-level `else`
+// fallback; parenthesize a fallback expression. `bare_body` requires a term
+// after the statement, so a following statement needs an explicit `;` or
+// newline. A bare body may instead be followed directly by `else`.
+bare_stmt: bare_assign
+         | bare_place postfix_update
+         | RETURN bare_expr?
+         | BREAK
+         | CONTINUE
+bare_assign: bare_place bare_assign_op bare_expr
+bare_assign_op: assign_op | minmax_assign_op
+bare_place: (IDENT | SELF) (LSQB line_expr RSQB | DOT path_seg)*
+bare_expr: cond_expr
+bare_body: bare_stmt term
+
+term: SEMI
+    | TYPESEMI SEMI?
+
+let_line: LET pattern type_ann? EQ line_expr_no_else_block term
+let_closure: LET pattern type_ann? EQ closure_line term
+let_compound: LET pattern type_ann? EQ compound TYPESEMI?
+let_red_braced: LET pattern type_ann? EQ red_braced_expr TYPESEMI?
+let_else: LET pattern type_ann? EQ else_block_expr TYPESEMI?
+let_comptime: LET pattern type_ann? EQ comptime_expr TYPESEMI?
+short_binding_line: IDENT COLONEQ line_expr_no_else_block term
+short_binding_closure: IDENT COLONEQ closure_line term
+short_binding_compound: IDENT COLONEQ compound TYPESEMI?
+short_binding_else: IDENT COLONEQ else_block_expr TYPESEMI?
+short_binding_comptime: IDENT COLONEQ comptime_expr TYPESEMI?
+var_line: VAR var_elem term
+        | VAR IDENT type_ann? EQ line_expr_no_else_block term
+// Zero-initialized locals list (`var a, b`, mixed with array shorthand).
+// No initializer or annotation may follow the list.
+var_list_stmt: VAR var_list term
+var_list: var_elem (COMMA var_elem)+
+var_elem: IDENT var_array_suffix?
+// `var table[257]` / `var table[257]: ElemTy`: bracket must touch the
+// name; the checker verifies adjacency of IDENT and `[`.
+var_array_suffix: LSQB line_expr RSQB type_ann?
+var_closure: VAR IDENT type_ann? EQ closure_line term
+var_compound: VAR IDENT type_ann? EQ compound TYPESEMI?
+var_red_braced: VAR IDENT type_ann? EQ red_braced_expr TYPESEMI?
+var_else: VAR IDENT type_ann? EQ else_block_expr TYPESEMI?
+var_comptime: VAR IDENT type_ann? EQ comptime_expr TYPESEMI?
 type_ann: COLON type
 
 compound: if_expr
-        | COMPTIME if_expr
-        | COMPTIME FOR IDENT IN AT name_query block
-        | COMPTIME block
         | match_expr
         | while_expr
         | for_expr
@@ -695,18 +820,36 @@ compound: if_expr
         | select_expr
         | unsafe_expr
         | closure_block
+comptime_expr: COMPTIME if_expr
+             | COMPTIME FOR IDENT IN AT name_query block
+             | COMPTIME block
+else_block_expr: or_expr ELSE block
+line_expr_no_else_block: cond_expr (ELSE line_expr)?
 
-if_expr: IF line_expr block else_clause?
-       | IF LET pattern EQ line_expr block else_clause?
+if_expr: IF line_expr if_body
+       | IF LET pattern EQ line_expr if_body
+if_body: block else_clause?
+       | bare_body else_clause?
+       | bare_stmt else_clause
 else_clause: ELSE if_expr
            | ELSE block
+           | ELSE bare_body
 
 match_expr: MATCH line_expr LBRACE arm+ RBRACE
 arm: pattern (IF line_expr)? block
 
-while_expr: WHILE line_expr block
-          | WHILE LET pattern EQ line_expr block
-for_expr: FOR pattern IN line_expr block
+while_expr: WHILE line_expr while_body
+          | WHILE LET pattern EQ line_expr while_body
+while_body: block | bare_body | nested_control
+for_expr: FOR for_pattern for_sep (line_expr | INOUT place) for_step? for_body
+// `for i, x in coll` binds index and element; `(a, b)` stays a tuple pattern.
+for_pattern: IDENT COMMA IDENT | pattern
+for_sep: IN | EQ
+// Contextual `by step`: the checker verifies the IDENT is spelled `by`
+// (`by` is not a reserved keyword and is a legal variable name elsewhere).
+for_step: IDENT line_expr
+for_body: block | bare_body | nested_control
+nested_control: if_expr | while_expr | for_expr
 loop_expr: LOOP block
 scope_expr: SCOPE block
 with_expr: WITH line_expr AS pattern block
@@ -724,12 +867,247 @@ closure_head: effects ARROW type
 cparams: cparam (COMMA cparam)* COMMA?
 cparam: (REF | INOUT)? IDENT (COLON type)?
 
-line_expr: or_expr (ELSE (block | line_expr))?
+// Short signatures and bodies share one line. The grammar cannot see physical
+// line spans inside a braced block, string, or block comment; the spec checker
+// checks token line numbers. After an expression-RHS binding or assignment, a
+// directly following statement must start with a token that cannot continue the
+// right-hand side; safe_* restricts that first token.
+short_body: short_binding_expr short_self_tail
+          | short_assign short_self_tail
+          | short_return_req short_return_tail
+          | short_req short_req_tail
+          | short_bare_compound_stmt short_safe_body
+          | short_compound_stmt short_compound_tail
+          | short_ret_compound short_no_term_tail
+          | short_else_expr short_no_term_tail
+          | short_comptime_expr short_no_term_tail
+          | postfix_stmt short_postfix_tail
+          | closure_line SEMI
+short_safe_body: short_binding_expr short_self_tail
+               | short_safe_assign short_self_tail
+               | short_safe_return_req short_return_tail
+               | short_safe_req short_req_tail
+               | short_bare_compound_stmt short_safe_body
+               | short_compound_stmt_safe short_compound_tail
+               | short_ret_compound short_no_term_tail
+               | safe_else_expr short_no_term_tail
+               | short_comptime_expr short_no_term_tail
+               | short_safe_postfix short_postfix_tail
+               | closure_line SEMI
+short_self_tail: short_end
+               | short_sep short_body
+               | short_safe_body
+short_return_tail: short_end
+                 | short_sep short_body
+                 | short_safe_body
+short_req_tail: short_end
+              | short_sep short_body
+short_compound_tail: short_end
+                   | short_sep short_body
+                   | short_body?
+short_no_term_tail: short_body?
+short_postfix_tail: short_end
+                  | short_sep short_body
+                  | short_safe_body
+short_safe_postfix: safe_or_expr postfix_update
+short_end: SEMI
+         | TYPESEMI SEMI
+short_sep: TYPESEMI
+short_binding_expr: LET pattern type_ann? EQ (short_line_expr | closure_line)
+                  | VAR var_elem
+                  | VAR var_list
+                  | VAR IDENT type_ann? EQ (short_line_expr | closure_line)
+                  | IDENT COLONEQ (short_line_expr | closure_line)
+short_binding_compound_core: LET pattern type_ann? EQ short_compound_like
+                           | VAR IDENT type_ann? EQ short_compound_like
+                           | IDENT COLONEQ short_compound_like
+short_compound_like: short_compound
+                   | short_else_expr
+                   | short_comptime_expr
+short_compound_stmt: short_compound
+                   | short_binding_compound_core
+short_compound_stmt_safe: short_compound
+                        | short_binding_compound_core
+short_assign: line_expr assign_tail
+short_safe_assign: safe_line_expr assign_tail
+short_return_req: RETURN
+                | RETURN short_line_expr
+                | RETURN closure_line
+short_req: FAIL short_line_expr
+         | FAIL closure_line
+         | BREAK
+         | BREAK line_expr
+         | CONTINUE
+         | ASSERT line_expr
+         | short_line_expr
+short_safe_return_req: RETURN
+                     | RETURN short_line_expr
+                     | RETURN closure_line
+short_safe_req: FAIL short_line_expr
+              | FAIL closure_line
+              | BREAK
+              | BREAK line_expr
+              | CONTINUE
+              | ASSERT line_expr
+              | safe_short_line_expr
+short_line_expr: cond_expr (ELSE line_expr)?
+short_else_expr: or_expr ELSE short_block
+safe_short_line_expr: safe_cond_expr (ELSE line_expr)?
+safe_else_expr: safe_or_expr ELSE short_block
+short_ret_compound: RETURN short_compound_like
+                  | FAIL short_compound_like
+
+
+// Semicolon-free bare compounds in short functions: a bare control body
+// (bare_stmt, no term) may run into a following statement that starts
+// with a safe_* token (see the list alternatives requiring a safe body).
+// The term-required forms above remain the only option in normal fns and
+// at end of line/`}`/`else`, so the two shapes never both parse.
+short_bare_compound_stmt: short_if_bare_expr
+                        | short_while_bare_expr
+                        | short_for_bare_expr
+short_if_bare_expr: IF line_expr short_bare_if_body
+                  | IF LET pattern EQ line_expr short_bare_if_body
+short_bare_if_body: bare_stmt
+                  | bare_stmt ELSE bare_stmt
+                  | bare_stmt ELSE short_if_bare_expr
+                  | short_block ELSE bare_stmt
+                  | short_block ELSE short_if_bare_expr
+short_while_bare_expr: WHILE line_expr short_bare_loop_body
+                     | WHILE LET pattern EQ line_expr short_bare_loop_body
+short_for_bare_expr: FOR for_pattern for_sep (line_expr | INOUT place) for_step? short_bare_loop_body
+short_bare_loop_body: bare_stmt
+                    | short_if_bare_expr
+                    | short_while_bare_expr
+                    | short_for_bare_expr
+
+// Single-line tail-of-scope `:` bodies, short functions only (the checker
+// verifies the colon is on the header line and tail-greediness: following
+// statements in the enclosing list belong to the colon body, which runs
+// to the enclosing `}`/end of line; an if-then colon stops before else).
+colon_body: COLON colon_block_stmts
+colon_block_stmts: short_binding_expr colon_self_tail
+                 | short_assign colon_self_tail
+                 | short_return_req colon_return_tail
+                 | short_req colon_req_tail
+                 | short_compound_stmt colon_compound_tail
+                 | short_bare_compound_stmt colon_bare_tail
+                 | short_ret_compound colon_no_term_tail
+                 | short_else_expr colon_no_term_tail
+                 | short_comptime_expr colon_no_term_tail
+                 | postfix_stmt colon_postfix_tail
+                 | closure_line SEMI
+colon_safe_stmts: short_binding_expr colon_self_tail
+                | short_safe_assign colon_self_tail
+                | short_safe_return_req colon_return_tail
+                | short_safe_req colon_req_tail
+                | short_compound_stmt_safe colon_compound_tail
+                | short_bare_compound_stmt colon_bare_tail
+                | short_ret_compound colon_no_term_tail
+                | safe_else_expr colon_no_term_tail
+                | short_comptime_expr colon_no_term_tail
+                | short_safe_postfix colon_postfix_tail
+colon_self_tail: colon_term colon_block_stmts? | colon_safe_stmts |
+colon_return_tail: colon_term colon_block_stmts? | colon_safe_stmts |
+colon_req_tail: colon_term colon_block_stmts? |
+colon_compound_tail: colon_block_stmts? | TYPESEMI colon_block_stmts | TYPESEMI SEMI
+colon_no_term_tail: colon_block_stmts? | TYPESEMI colon_block_stmts | TYPESEMI SEMI
+colon_postfix_tail: colon_term colon_block_stmts? | colon_safe_stmts |
+colon_bare_tail: colon_safe_stmts |
+colon_term: TYPESEMI SEMI? | SEMI
+
+// Blocks inside a short function use the same short-body whitespace boundary
+// rule after a complete binding or assignment, but the enclosing brace ends
+// each statement list instead of the physical line.
+short_block: LBRACE short_block_stmts? RBRACE
+short_block_stmts: short_binding_expr short_block_self_tail
+                 | short_assign short_block_self_tail
+                 | short_return_req short_block_return_tail
+                 | short_req short_block_req_tail
+                 | short_bare_compound_stmt short_block_safe_stmts
+                 | short_compound_stmt short_block_compound_tail
+                 | short_ret_compound short_block_stmts?
+                 | short_else_expr short_block_stmts?
+                 | short_comptime_expr short_block_stmts?
+                 | postfix_stmt short_block_postfix_tail
+                 | closure_line SEMI
+short_block_safe_stmts: short_binding_expr short_block_self_tail
+                      | short_safe_assign short_block_self_tail
+                      | short_safe_return_req short_block_return_tail
+                      | short_safe_req short_block_req_tail
+                      | short_bare_compound_stmt short_block_safe_stmts
+                      | short_compound_stmt_safe short_block_compound_tail
+                      | short_ret_compound short_block_stmts?
+                      | safe_else_expr short_block_stmts?
+                      | short_comptime_expr short_block_stmts?
+                      | short_safe_postfix short_block_postfix_tail
+                      | closure_line SEMI
+short_block_self_tail: term short_block_stmts?
+                     | short_block_safe_stmts
+short_block_req_tail: term short_block_stmts?
+short_block_compound_tail: short_block_stmts?
+                         | short_sep short_block_stmts
+short_block_postfix_tail: term short_block_stmts? | short_block_safe_stmts
+short_block_return_tail: term short_block_stmts? | short_block_safe_stmts
+short_compound: short_if_expr
+              | short_match_expr
+              | short_while_expr
+              | short_for_expr
+              | short_loop_expr
+              | short_scope_expr
+              | short_with_expr
+              | short_select_expr
+              | short_unsafe_expr
+              | short_closure_block
+short_comptime_expr: COMPTIME short_if_expr
+                   | COMPTIME FOR IDENT IN AT name_query short_block
+                   | COMPTIME short_block
+short_if_expr: IF line_expr short_if_body
+             | IF LET pattern EQ line_expr short_if_body
+short_if_body: short_block short_else_clause?
+             | bare_body short_else_clause?
+             | bare_stmt short_else_clause
+             | colon_body short_else_clause?
+short_else_clause: ELSE short_if_expr
+                 | ELSE short_block
+                 | ELSE bare_body
+                 | ELSE colon_body
+short_match_expr: MATCH line_expr LBRACE short_arm+ RBRACE
+short_arm: pattern (IF line_expr)? short_block
+short_while_expr: WHILE line_expr short_while_body
+                | WHILE LET pattern EQ line_expr short_while_body
+short_while_body: short_block | bare_body | short_nested_control | colon_body
+short_for_expr: FOR for_pattern for_sep (line_expr | INOUT place) for_step? short_for_body
+short_for_body: short_block | bare_body | short_nested_control | colon_body
+short_nested_control: short_if_expr | short_while_expr | short_for_expr
+short_loop_expr: LOOP short_block | LOOP colon_body
+short_scope_expr: SCOPE short_block
+short_with_expr: WITH line_expr AS pattern short_block
+short_unsafe_expr: UNSAFE short_block
+short_select_expr: SELECT LBRACE short_select_arm+ RBRACE
+short_select_arm: DEFAULT short_block
+                | pattern EQ line_expr short_block
+                | line_expr short_block
+short_closure_block: FN LPAR cparams? RPAR closure_head short_block
+
+line_expr: cond_expr (ELSE (block | line_expr))?
+// Ternary conditional (`cond ? then : else`, right-associative through the
+// else branch). It sits looser than `||` and is unambiguous against the
+// postfix `?`: a postfix `?` is consumed inside `or_expr`, and a ternary
+// `?` is recognised only when a same-line `:` follows at the same nesting
+// depth (the checker rejects the dual postfix reading of a ternary-shaped
+// `?` inside an `all`/`any` colon tail; see check_spec.py).
+cond_expr: or_expr (QMARK line_expr COLON line_expr)?
 or_expr: and_expr (OROR and_expr)*
 and_expr: cmp_expr (ANDAND cmp_expr)*
 cmp_expr: range_expr cmp_tail?
 cmp_tail: cmp_op range_expr
+          | IN in_rhs
 cmp_op: EQEQ | BANGEQ | LT | LE | GT | GE
+// Containment at comparison precedence: `x in lo..hi`, `x in lo..=hi`, or
+// `x in [e0, e1, ...]`. The checker requires a range tail or an array
+// literal here, so `x in 5` and `x in coll` do not parse as containment.
+in_rhs: range_expr | array_lit
 range_expr: bit_or range_tail?
 range_tail: (DOTDOT | DOTDOTEQ) bit_or
 bit_or: bit_xor (PIPE bit_xor)*
@@ -745,6 +1123,8 @@ prefix: BANG prefix
       | MINUS prefix
       | REF prefix
       | SPAWN prefix
+      | HASH prefix
+      | COMPTIME prefix
       | postfix
 postfix: atom post_op*
 post_op: LPAR args? RPAR
@@ -753,7 +1133,7 @@ post_op: LPAR args? RPAR
        | DOT LSQB generic_args RSQB
        | QMARK
 
-atom: path_seg
+atom: reduction_expr | path_seg
     | AT REFLECT LPAR type RPAR
     | AT name_query
     | AT REFL_DUMP LPAR line_expr RPAR
@@ -776,6 +1156,64 @@ literal: INT | FLOAT | STRING | CHAR | BYTES | TRUE | FALSE
 array_lit: LSQB (line_expr (COMMA line_expr)* COMMA?)? RSQB
 place: place_atom (LSQB line_expr RSQB | DOT path_seg)*
 place_atom: path_seg | SELF | LPAR place RPAR
+
+// Sweat 1.1.5 (V6) contextual reductions and quantifiers. `sum`, `count`,
+// `max`, `all`, and `any` are ordinary identifiers, not keywords: the
+// checker (check_spec.py) requires the head identifier to be spelled one
+// of those five, allows a `(seed)` only after `max`, and requires each
+// clause pattern to be an identifier, an `i, x` pair, or a parenthesized
+// pattern followed by `=`/`in` -- exactly the shapes that can start a
+// reduction `for` clause, so every other use of these names (variables,
+// functions, calls such as `sum(10)`) keeps its ordinary meaning. Clauses
+// chain as nested loops, an optional `if guard` filters iterations, and
+// the body is `{ ... }` or a single-line `:` tail (the shared `colon_body`
+// statement-list machinery; the colon must share the reduction head's
+// physical line). Inside an `all`/`any` colon tail a top-level `?` stops
+// the tail so a following ternary binds outside the quantifier.
+reduction_expr: red_name red_seed? red_clause (FOR red_clause)* red_guard? red_body
+red_name: IDENT
+red_seed: LPAR line_expr RPAR
+red_clause: for_pattern for_sep (line_expr | INOUT place) for_step?
+red_guard: IF line_expr
+red_body: block | short_block | colon_body
+// A braced reduction as a whole statement right-hand side: like a compound,
+// it ends at `}` and takes no terminator (the checker requires the braced
+// body; colon-tail reductions use the ordinary line-expression forms).
+red_braced_expr: reduction_expr
+
+// A line expression whose first token cannot continue a previous RHS.
+safe_line_expr: safe_cond_expr (ELSE line_expr)?
+safe_cond_expr: safe_or_expr (QMARK line_expr COLON line_expr)?
+safe_or_expr: safe_and_expr (OROR and_expr)*
+safe_and_expr: safe_cmp_expr (ANDAND cmp_expr)*
+safe_cmp_expr: safe_range_expr cmp_tail?
+safe_range_expr: safe_bit_or range_tail?
+safe_bit_or: safe_bit_xor (PIPE bit_xor)*
+safe_bit_xor: safe_bit_and (CARET bit_and)*
+safe_bit_and: safe_shift (AMP shift)*
+safe_shift: safe_add (shift_op add)*
+safe_add: safe_mul (add_op mul)*
+safe_mul: safe_prefix (mul_op prefix)*
+safe_prefix: BANG prefix
+           | REF prefix
+           | SPAWN prefix
+           | HASH prefix
+           | COMPTIME prefix
+           | safe_postfix
+safe_postfix: safe_atom post_op*
+safe_atom: reduction_expr | path_seg
+         | AT REFLECT LPAR type RPAR
+         | AT name_query
+         | AT REFL_DUMP LPAR line_expr RPAR
+         | AT EMBED_STR LPAR STRING RPAR
+         | AT EMBED_BYTES LPAR STRING (COMMA STRING)? RPAR
+         | AT FIELD_OFFSET LPAR type COMMA field_key RPAR
+         | AT FIELD_READ LPAR line_expr COMMA field_key RPAR
+         | AT COMPILE_ERROR LPAR STRING RPAR
+         | SELF
+         | literal
+         | RESULT
+         | OLD LPAR line_expr RPAR
 
 args: arg (COMMA arg)* COMMA?
     | DOTDOT arg_expr (COMMA named_arg)+ COMMA?
@@ -894,6 +1332,7 @@ DOTDOT: ".."
 DOTDOTEQ: "..="
 QMARK: "?"
 COLON: ":"
+COLONEQ: ":="
 COMMA: ","
 LPAR: "("
 RPAR: ")"
@@ -902,6 +1341,7 @@ RBRACE: "}"
 LSQB: "["
 RSQB: "]"
 AT: "@"
+HASH: "#"
 // Contextual tokens after @, or before a compile-time block or branch.
 COMPTIME: "comptime"
 PARAM: "param"
@@ -918,13 +1358,15 @@ EMBED_STR: "embed_str"
 EMBED_BYTES: "embed_bytes"
 FIELD_READ: "field"
 COMPILE_ERROR: "compile_error"
-REFLECT: "size_of" | "align_of" | "field_count" | "type_name" | "layout_hash"
+REFLECT: "size_of" | "align_of" | "field_count" | "type_name" | "layout_hash" | "len_of"
 ```
 
-Two notes on reading the grammar:
+Four notes on reading the grammar:
 
 - `select_arm` has two forms, `pattern EQ line_expr block` and `line_expr block`. They share prefixes such as literals, names, and parenthesized lists, so an LR(1) or LL(1) parser cannot pick one from the next token. Earley parses the grammar as written. The self-hosted parser scans ahead at bracket depth 0: an `EQ` before the next `{`, `}`, or `SEMI` selects the receive form. A rewrite of `select_arm` into LR(1) form would obscure the rule, so the grammar keeps it.
 - The terminals `INT`, `FLOAT`, `STRING`, `CHAR`, and `BYTES` are illustrative. They omit hex and binary integers, suffixes, escapes, and raw strings. Section 5.4 and the lexer in section 6 define the real tokens.
+- The grammar cannot see physical line spans inside a braced block, string, or block comment, and it does not encode token whitespace. `short_fn_item` therefore accepts some token sequences that the compiler rejects because the body spans multiple lines; the spec checker additionally checks token line numbers for `short_fn_item` and resolves the grammar ambiguity between a same-line statement after a compound and a following top-level short function by line. The grammar accepts `;` and commas between struct fields and `;` after trait method signatures, matching the compiler; extern struct fields and associated types remain newline-terminated. Attribute names and argument shapes are not distinguished by the grammar; the compiler rejects unknown attributes and attributes that require arguments (for example, `@inline` without `(always)` or `(never)`).
+- The grammar also cannot encode token adjacency or the physical-line rule for bare control bodies. The spec checker requires the two operator tokens of `postfix_update` to be adjacent on one line. It checks the physical line from each header keyword through the last token of a simple body (excluding the separator) or through the keyword of a nested control. Macro syntax and macro logical-line mapping are not modeled by this grammar or checker; the compiler applies the same rules to macro-expanded logical lines.
 
 ## 9. Names, modules, packages
 
@@ -969,6 +1411,8 @@ Enum variants have the enum's visibility. Fields have their own `pub` or `pub(pk
 ### 9.3 Resolution
 
 A path `a.b.c` is a module path, a type, a function, or a value, decided after resolution, not by the parser. The parser builds a path out of segments. Dots in an expression are postfix operations, not a single path token. The checker treats a chain of dots as one path when every segment resolves that way.
+
+For a value receiver, `job.run(x)` and `(job.run)(x)` use the same lookup order. Methods take precedence. If no method resolves, the compiler can call a visible `fn` field. It evaluates the receiver once and takes the function value before evaluating the arguments. The call has the field's effects and failure type. To select a field that shares a method's name, bind it first with `let f = job.run`, then call `f(x)`. Function values accept positional arguments by value.
 
 Lookup order at a name: local bindings from inner to outer, then the current module's items, then imports, then the prelude. A shadow is allowed. An import that collides with a local item of the same module is `E0408` rather than a silent shadow, because the import was written to be used.
 
@@ -1020,17 +1464,21 @@ Inside `hello`, the current package's modules are `hello....`. A dependency `ser
 
 `Int.min` and `Int.max` exist, as do `min` and `max` on every sized integer spelling. They are constants, so `abs` can reject `Int.min` without writing a literal that does not fit.
 
+`Int` has one checked absolute-value method, `x.abs()`: it is `0 - x` when `x < 0` and `x` otherwise, so `Int.min.abs()` traps (the negation is not representable) in debug and release alike, and in `comptime` code it is a compile-time error (`E1301`). No other integer type has an `abs` method (`E0401`); write the branch or widen to `Int` for those. The method is spelled in the standard library, not the parser: reductions such as `sum i=1..#s: d.abs()` need no special-case form.
+
 Integer overflow, division by zero, and a shift whose count is not in `0 .. bitwidth` trap in debug and in release. `wrapping_add` and the other `wrapping_*` methods do not trap. `unsafe` intrinsics `std.rt.unchecked_add` and friends exist for code that has already proved the operation cannot overflow. Silent wrap is not the default. A release build must not change the meaning of `+`.
 
 Indexing a `List` or an array with `xs[i]` traps when `i` is out of range, in debug and in release. `xs.get(i)` returns `Option`. Bounds checks are not a contract. The optimizer may delete one only when it proves the index is in range, including by using a `requires` that is actually checked on that path. It must not delete one because of `--assume-requires`.
 
 `String` has no integer indexing. `s.bytes()` and `s.chars()` are iterators. Byte indexing goes through `Bytes`.
 
+A struct or enum, including one behind `Box`, with a method `fn index(ref self, key: T) -> R` can be indexed as `value[key]`. The method takes exactly two parameters: `ref self` and a by-value or `ref` key; `inout` on the receiver or key is rejected (`E0601`). When built-in array or `List` indexing does not apply and the key is not a range, the compiler lowers `value[key]` to `value.index(key)`. A range key uses slice syntax and does not call `index`. Receiver and key are evaluated once, left to right; the method's visibility, effects, and `fails` type apply. The result is a temporary value, not a place: it cannot be assigned through or passed as `inout` (`E0660`), or explicitly borrowed with `ref` or addressed with `addr_of` (`E0601`); bind it to a local first. An explicit `(inout value)[key]` receiver is also `E0601`.
+
 ### 10.2 Products and sums
 
 A struct is a product. An enum is a closed sum. A tuple `(A, B, C)` is an anonymous product of two or more fields. `(A)` is a parenthesized type. `()` is `Unit`. A tuple is read by destructuring, `let (a, b) = t`, or by a tuple pattern in `match`. Indexing a tuple field, `t.0`, is not supported and is `E0206`. Struct values have no destructuring pattern either: `let Point(x: a, y: b) = p` is `E0206`, so bind the value and read `p.x`. `()` is not a pattern. Bind a `Unit` value to `_`.
 
-Fixed arrays `[T; N]` have a const integer length. `N` is a line expression the checker evaluates as a constant. There are no user-defined const-generic parameters in this draft. `[T; N]` is the only place a type depends on a number. An array literal `[e, ...]` has type `[T; N]` when every element has type `T` and `N` is the number of elements. `[]` is illegal without a type ascription: `let xs: [Int; 0] = []`. There are no varargs. A function that wants a sequence takes a `List`, a `Slice`, or an array. This draft does not provide `List.from_array` for every `N`, because that would be a user const-generic. Build a list with `List.empty()` and `push`.
+Fixed arrays `[T; N]` have a const integer length. `N` is a line expression the checker evaluates as a constant. There are no user-defined const-generic parameters in this draft. `[T; N]` is the only place a type depends on a number. An array literal `[e, ...]` has type `[T; N]` when every element has type `T` and `N` is the number of elements. `[]` is illegal without a type ascription: `let xs: [Int; 0] = []`. There are no varargs. A function that wants a sequence takes a `List`, a `Slice`, or an array. This draft does not provide `List.from_array` for every `N`, because that would be a user const-generic. Build a list with `List.empty()` and `push`. A zero-filled fixed array can also be declared directly as `var name[N]` (section 14.2), which is the repeat form `[0; N]` with element type `Int`, or `ElemTy` when written `var name[N]: ElemTy`.
 
 ```sweat
 module arr
@@ -1042,7 +1490,7 @@ fn zeros() -> [Int; 4] {
 }
 ```
 
-`Slice[T]` and `Str` are bound types (section 14). They are not stored in fields.
+`std.core.Slice[T]` is an owned view of a list and can be stored in a field. `Str` is a bound type and cannot be stored in a field (section 14).
 
 ### 10.3 Generics
 
@@ -1071,7 +1519,17 @@ fn ints() -> List[Int] {
 }
 ```
 
-A function item must write every parameter type and the return type. A local `let` or `var` may omit the type. The formatter leaves it omitted. A `var` without an initial value is illegal. There is no uninitialized binding.
+An ordinary `fn` item specifies each parameter type except the receiver. Omitting `-> Unit` gives the same signature and the compiler checks the body against `Unit`.
+
+A short function is a top-level item `name(params) [-> Type] = body`, or `name x [-> Type] = body` with one unparenthesized parameter. The signature and body must fit on one physical line. Each parameter may carry `ref` or `inout` and a `: Type` annotation. Omitted parameter and result types each default to `Int` only as described next. A short function may be `pub` and carry attributes and doc comments. It cannot declare type parameters, effects, a `where` clause, or a `self` receiver. The unparenthesized typed form `param Name: Type = expr` declares a compile-time parameter. Write `param(Name: Type) = expr` or `param Name = expr` for a short function named `param`.
+
+A non-`pub` short function with an unannotated parameter is call-site polymorphic: each omitted parameter type becomes a fresh type parameter (at most four), inferred from call sites by the generic machinery and monomorphized per concrete type, so `square x = x * x` serves `Int`, `U64`, and float callers. A `pub` short function keeps the `Int` default for omitted types, and an explicitly annotated parameter is never polymorphic. A call whose argument type cannot satisfy the inferred parameter is `E0601`.
+
+**Named result parameters.** A function signature may name its result: `fn f(x: Int) -> out: Int { ... }`, short `f x->out=...`, and typed short `f(x)->out: Int=...`. The named variable is in scope for the whole body (contracts see it), a bare `return` returns it, an explicit `return expr` returns `expr` instead, and when the body falls off the end the variable is the implicit tail value. Without an initializer the variable starts at the zero of its type (`0` for integers, `0.0` for floats, `false`, `'\0'`); a zero-initialized named result must therefore have an integer, float, `Bool`, or `Char` type, or `E0601`. With an initializer the result starts at that value and any type is allowed: long form `fn f(x: Int) -> out: Int = 1 { ... }` (the initializer may also follow an optional `where` clause), typed short form `f x->out: Int=1:body`, and untyped short form `f x->out=1:body`, where the untyped name must start lowercase or `_` (an uppercase word there is a plain return type). The short untyped initializer is recognized by lookahead: after `->name=` a `:` at depth zero on the same line, before any statement-opening token (`{`, `for`, `while`, `if`, `loop`, `match`, `else`, `return`, `var`, `let`, `:=`, `=`), selects `->name=init:body`; otherwise that `=` is the short-body separator and the result is zero-initialized, as in `q n->v=x:=n while ...`, `f x->v=for i=1..=x:v+=i` (the `for` owns its colon), and `f x->v=1:if c v++` (initializer `1`, body the `if`). The initializer is checked like a `var` initializer in its own scope (it may not read the result variable itself) and a type mismatch is `E0601`; an initializer on a declaration with no body (a trait or effect signature) is `E0601`. Named results work on methods, generic functions, and `comptime fn`s; a closure inside the body gets a fresh context, so a bare `return` in the closure does not return the outer named result.
+
+A local `let` or `var` may omit the type. The mutable local binding `name := expr` is equivalent to `var name = expr` with an inferred type. It cannot carry a type annotation or appear at top level. The formatter leaves inferred local types omitted.
+
+The local declaration `var name` is shorthand for `var name = 0`. It creates a mutable `Int` and initializes it to zero each time execution reaches the declaration, including on each loop iteration. `let`, `:=` and typed local `var` declarations require an explicit initial value. Top-level `var` declarations keep their separate type and storage rules.
 
 Inference is Hindley-Milner inside a body, with expected types pushed inward from the signature, from `let` ascriptions, and from function-parameter types. It does not invent a signature. If a local has no unique solution, the diagnostic asks for an ascription (`E0630`).
 
@@ -1237,6 +1695,31 @@ The value of a block is the value of its last statement when that statement is a
 
 The self-hosted compiler accepts `for x in [1, 2, 3] { ... }` and loops over named fixed arrays. It evaluates the sequence once and borrows it for the loop. Elements bind in index order, with the same irrefutable patterns and sharing rules as `List` iteration. An empty array runs the body zero times. Mutation through the borrowed place is `E1048`, and copying a resource element is `E1044`. The compiler uses the array length directly and needs no intermediate list. The macOS, Windows and UEFI backends currently require elements with a copyable layout for this loop.
 
+When the iterable of `for pattern in expr` has an integer type and is not written with the explicit `inout` marker, the loop is a count loop. It evaluates `expr` once before the body and snapshots its value, then binds the irrefutable pattern to successive integers from zero up to the snapshot, exclusive, with the same integer type as `expr`; an integer literal uses its inferred integer type, normally `Int`. A zero or negative signed count runs the body zero times. The loop bindings are immutable (`E0660` on assignment), and the body must have type `Unit` (`E0650`). Integer literals are range-checked for their type (`E0601`). Reading an `inout` parameter or a `ref` binding by name is allowed and snapshots its current value; an explicit `inout` operand (`for i in inout n`) is not a count loop, so an `inout` integer reports `E0601`. A non-integer operand such as a float, `Bool`, or `String` is not a count loop and reports `E0601` unless it uses another `for` form (range, fixed array, `List`, or iterator). A range such as `0..n` is a range loop, not an integer count loop; it uses range semantics instead of count lowering.
+
+`for pat = iter` is the same loop with `=` in place of `in` (Lua/Julia style), in every form below and in the count and range forms above; the two separators build the identical loop. `for x in s` (or `for x = s`) over an `ArgView` binds each byte directly: the length is snapshotted once and, when the body does not mutate the receiver, the loop is the counted loop over that snapshot with the byte load bounds-elided as in the counted-scan shape; a body that mutates the receiver reads a snapshot copy, preserving iterator-copy semantics. `for i, x in coll` binds the index and the element together — `i` is `Int` for an `ArgView` and `USize` for a `List`, `Bytes`, or array, and `x` is the element (a byte, as `Int`, for an `ArgView`); a parenthesized `(a, b)` pattern still destructures each element as a tuple. A counted or range loop may carry a contextual step, `for i in lo..hi by step`, `for i in lo..=hi by step`, or `for i in n by step`: `by` is an ordinary identifier spelled `by` in this one position, not a keyword, so `by` remains a legal variable name as the iterable, as an endpoint, and as the step itself (`for i in 0..by by by { ... }`). The step is evaluated once before the loop, must have the same integer type as the endpoints (`E0601`), a constant step of zero or less is `E0601`, and a runtime step that is not positive traps. Stepping advances by span comparison, so stepping at `Int.max` never overflows. A step on any other loop form (a direct, indexed, list, array, or iterator loop) is `E0601`.
+
+```sweat
+module loops115
+
+use std.env (ArgView)
+
+sum_bytes n->v=0:for i = n by 2 v += i
+
+fn scan(s: ArgView) -> Int {
+  var lo: Int = 255
+  var hi: Int = 0
+  for x = s {
+    lo min= x
+    hi max= x
+  }
+  for i, x = s {
+    if x != s[i] { return -1 }
+  }
+  #s + hi - lo
+}
+```
+
 For iterators, `for pattern in expr` desugars through lang items. In the sketch below, `pattern`, `expr`, and `body` stand for the pieces the programmer wrote. They are not identifiers in the expansion.
 
 ```text
@@ -1258,7 +1741,13 @@ The real desugaring uses a fresh name, not `iter`, and preserves `break` and `co
 
 `return expr` returns success from the innermost function or closure, not from a `loop`. A bare `return` is `return ()`. `fail expr` leaves through the `fails` channel of that same function or closure. A short closure has no `return` or `fail` statement. It is a single line expression and uses `?` for failure. A block closure may `return` and `fail`.
 
-Assignment parses as a line expression, then `=` or a compound assignment, then a line expression. The checker accepts the left side only when it is a mutable place (`E0660` otherwise). Mutable places are `var` locals, owned parameters, `inout` parameters, and fields and indexes of those. `let` locals and `ref` parameters are not mutable places. Assignment does not use the `inout` keyword. `p.x = 3`, `xs[i] = v`, and `xs[i].field = v` are assignments. The parser does not distinguish a place from any other left-hand expression.
+Assignment parses as a line expression, then `=` or a compound assignment, then a line expression. The checker accepts the left side only when it is a mutable place (`E0660` otherwise). Mutable places are `var` locals, owned parameters, `inout` parameters, and fields and indexes of those. `let` locals and `ref` parameters are not mutable places. Assignment does not use the `inout` keyword. `p.x = 3`, `xs[i] = v`, and `xs[i].field = v` are assignments. The parser does not distinguish a place from any other left-hand expression. Two further compound operators write a branchless minimum or maximum: `place min= rhs` is `place = min(place, rhs)` and `place max= rhs` is `place = max(place, rhs)`, with the place and the right-hand side each evaluated once (place first, as for the other compound operators; a trap in the right-hand side happens before the compare). The operands must have the same ordered type — a sized integer, `Char`, or float; `Bool` and mismatched types are `E0601`. For floats an unordered (NaN) comparison keeps the current place value. On x86-64 the integer form is a compare and a conditional move in place, with no branch in the enclosing loop.
+
+A statement may also be a statement-only postfix update on a mutable place: `place++` is exactly `place += 1`, and `place--` is exactly `place -= 1`. It is not an expression and has no value; it cannot appear in another expression, as a binding initializer, as a return value, or as an argument. The two operator tokens must be adjacent on one physical line. Its end boundary is a newline, `;`, `}`, end of file, or an `else` that closes a bare `if` body; before another statement on the same line it requires `;`. `x--y` remains subtraction followed by unary negation when the token after the pair can begin an operand. The place, type, checked overflow/underflow, and single-evaluation rules are exactly those of `+= 1` and `-= 1`; overflow traps at the same source line.
+
+After `if`, `else`, `while`, or `for` (including `if let`, `while let`, and `else if` chains), a body may be `{ ... }` or one simple statement on the header's physical line. The simple statement is an assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`) or statement-only postfix update, `return` with an optional expression, `break` without a value, or `continue`. A top-level fallback expression in a bare body must be parenthesized (`if c x = (g() else 7)`), because unparenthesized `else` closes the enclosing `if`. After a simple body, a following statement requires an explicit `;` or newline, even inside a short function and at the end of an `else if` chain; an `else` may directly follow the then-body.
+
+Only `while` and `for` may have a single nested `if`, `while`, or `for` as their unbraced body. The inner keyword must share the loop header's physical line. The inner control consumes its own separator, if required, and its body follows the same rules recursively. These restrictions leave an unambiguous owner for `else`. A bare body lowers to the same `NK_EX_BLOCK` list as `{ stmt }`, with identical scope and drop behavior. The line check includes newlines in block comments up to the last simple statement token or the nested keyword (`E0200`); trailing comments may span lines without separating statements. Macro expansion uses the existing macro logical-line mapping. All other bodies require braces, except the short-function `:` tail bodies and the semicolon-free short bare statements of section 6.2. The assignment forms of a bare body include `min=` and `max=` (section 12).
 
 ### 12.1 `?`
 
@@ -1275,9 +1764,120 @@ Both of these are legal repairs for a `Result` used in a function that returns `
 - add `fails` and change the written return type to the success type
 - match on `.ok` and `.err` explicitly
 
+A `?` after a `Bool` condition is instead the conditional expression `cond ? then : else` (section 12.5) whenever an expression can follow the `?` and a matching `:` appears on the same physical line at the same nesting depth before any statement terminator; in every other position the `?` is the postfix operator of this section. So `inner()?` stays propagation, while `c ? inner()? : 0` reads the first `?` as conditional and the second as propagation, and `x?` at the end of a line is never a conditional missing its arms.
+
 ### 12.2 Ranges
 
-`a .. b` is exclusive. `a ..= b` is inclusive. The type is `Range[T]` from `std.ops`, for integer `T`. Range is the only production that uses `..`, so it does not collide with floats (section 5.4).
+`a .. b` is exclusive. `a ..= b` is inclusive. The type is `Range[T]` from `std.ops`, for integer `T`. Range is the only production that uses `..`, so it does not collide with floats (section 5.4). As a `for` iterable a range may carry a contextual `by step` (section 12). A range may also be the right operand of containment, `x in lo..hi` or `x in lo..=hi` (section 12.6).
+
+### 12.3 Prefix length `#expr`
+
+`#` is a prefix operator, binding like the other prefix operators, that reads the length of its operand: `#expr`. On an `ArgView` it is the `size` field and has type `Int`; on a `String`, `StringView`, `Bytes`, `List[T]`, or any other type with a `len()` method it is that `len()` call and has type `USize`; on a fixed array `[T; N]` it is `USize` `N`. Any other operand type is `E0601`. The desugaring is the identical node the spelled form produces, so length-driven optimizations (counted scans, table bounds) see exactly `s.size`/`s.len()`. A bound (generic) operand type stays native in the generic template and desugars at instantiation; in `comptime` code `#` on a constant string, array, or list evaluates at compile time. `#` outside a raw string is this operator, including inside interpolation (`"{#s}"`); `##s` is not two length operators — a `#` run that does not open a raw string ended by a quote is `E0005` (section 5.4).
+
+```sweat
+module hashlen
+
+fn twice(s: String) -> USize {
+  #s * 2usize
+}
+
+fn first_is_digit(s: String) -> Bool {
+  #s > 0usize && s.byte_at(0usize) >= 48u8
+}
+```
+
+### 12.4 Reductions and quantifiers: `sum`, `count`, `max`, `all`, `any`
+
+A reduction is a contextual expression built from ordinary `for` clauses. Zero new keywords are reserved: `sum`, `count`, `max`, `all`, and `any` are reductions only when the identifier is followed (after the optional `max(...)` seed below) by a clause pattern and an `=` or `in` separator; in every other position they are ordinary names, so `var sum = 5`, a function `fn sum(n: Int) -> Int`, and a call `sum(10)` all keep their usual meaning.
+
+```
+sum         clause [for clause]* [if guard] body
+count       clause [for clause]* [if guard] body
+max         clause [for clause]* [if guard] body
+max(seed)   clause [for clause]* [if guard] body
+all         clause [for clause]* [if guard] body
+any         clause [for clause]* [if guard] body
+clause      = pattern (`=` | `in`) iterable [`by` step]
+body        = `{` statements `}` | `:` tail-statements (one line)
+```
+
+Each clause is exactly a `for` header (section 12): the pattern is an identifier, an `i, x` index/element pair, or a parenthesized pattern; the iterable is any `for` iterable, evaluated once when its clause is entered (an inner clause's iterable is re-evaluated per outer iteration, as nested `for` loops). Clauses chain as nested loops, outermost first. The optional `if guard` is a `Bool` expression evaluated at the innermost clause per iteration; when it is false, neither the preceding body statements nor the tail expression run for that iteration.
+
+The body runs per surviving iteration. Statements before the last expression statement run first, in order, each iteration; the last expression statement is the tail value. A body with no expression statement has tail type `Unit`. `break` and `continue` target the innermost reduction loop; `return` returns from the enclosing function or closure. Results, with the accumulator updated after the body statements:
+
+| Form | Accumulator start | Per-iteration update | Empty iteration set |
+|---|---|---|---|
+| `sum` | `0` | checked `acc += tail` | `0` |
+| `count` | `0` | `acc += 1` when tail is true | `0` |
+| `max` | `0`, or the `(seed)` | `acc max= tail` | seed (`0` unseeded, so an all-negative set yields `0`) |
+| `all` | `true` | first false tail sets `false` and stops | `true` |
+| `any` | `false` | first true tail sets `true` and stops | `false` |
+
+`all` and `any` stop evaluating the body statements and tail for later iterations once the result is decided. `sum` and `max` tails must have the accumulator's integer type (`Int` unless the seed or the loop values pin another integer type; an `ArgView` element is an `Int` byte); `count`, `all`, and `any` tails must be `Bool` (`E0601` otherwise, as for a non-`Bool` seed or guard). All arithmetic is checked exactly as the spelled-out accumulator loop: an overflowing `sum` tail or accumulation traps at the reduction's line. A reduction is an ordinary expression in every expression position (binding, call argument, index, parenthesized operand), and it evaluates in `comptime` code with the same rules. Only `max` takes a seed: `sum(5) i=1..3: i` does not parse as a reduction.
+
+A `:` body starts on the reduction head's physical line (use `{ ... }` for a multiline body) and its statements run to the end of that line or to the enclosing `}`, `)`, `]`, or `,`; following statements on the same line inside a short function belong to the tail. Inside an `all`/`any` colon tail, a top-level `?` ends the tail, so a ternary after it binds outside the quantifier: `all i=1..10: i < 10 ? 1 : 0` is `(all i=1..10: i < 10) ? 1 : 0`. In a `sum`/`count`/`max` tail the `?` belongs to the tail: `sum i=1..3: i > 1 ? i : 0` sums `0 + 2`. Parenthesize to make a tail-internal ternary explicit inside `all`/`any`.
+
+The desugaring is a block with one hygienic accumulator, the nested `for` loops, the guard as an `if`, the preceding statements, the update above, and the accumulator as the block tail. A single-clause `all`/`any` over an exclusive range or a count with a side-effect-free bound and a pure test instead folds the test into the counted `while` condition, so the spelled-out and reduction forms share the same counted-scan, table, and byte-search proofs.
+
+```sweat
+module reductions115
+
+use std.env (ArgView)
+
+fn stats(s: ArgView) -> Int {
+  var acc = 0
+  acc += sum i=1..=10: i
+  acc += count i=1..100: i % 3 == 0
+  acc += max i=#s: i
+  acc += max(0) c=s: c
+  acc += sum i=1..4 for j=1..3: i * j
+  acc += sum i=1..#s: d := s[i] - s[i - 1]; d.abs()
+  if (all i=#s: s[i] != 0) { acc += 1 }
+  if (any i=1..10: i == 3) { acc += 1 }
+  acc
+}
+```
+
+### 12.5 Conditional expression `cond ? then : else`
+
+`cond ? then : else` is an expression: `cond` must be `Bool` (`E0601`), the two branch types join as for `if`/`else`, and only the selected branch is evaluated. It is right-associative through the else branch (`a ? 1 : b ? 2 : 3` is `a ? 1 : (b ? 2 : 3)`), binds looser than `||` (`x > 0 && y > 0 ? 1 : 0` conditions on the whole conjunction), and tighter than a following top-level `else` fallback. It lowers to the same node as `if cond { then } else { else }`, so trap-free scalar branches may emit a branchless select. A bare-body assignment or `return` may carry a ternary on the same line (`if c x = a ? 1 : 2` with no following `else`); an unparenthesized `else` after the else branch still closes an enclosing bare `if`, so such a body needs parentheses or braces.
+
+```sweat
+module ternary115
+
+fn pick(c: Bool, x: Int) -> Int {
+  var acc = x > 0 && c ? 1 : 0
+  acc += c ? 10 : 20
+  acc += x == 1 ? 100 : x == 2 ? 200 : 300
+  acc
+}
+```
+
+### 12.6 Containment `x in lo..hi`, `x in lo..=hi`, `x in [e0, ...]`
+
+Containment sits at comparison precedence and yields `Bool`. The right operand must be a range (`lo..hi` exclusive, `lo..=hi` inclusive) or an array literal; anything else is `E0200` (`x in 5` and `x in some_list` do not parse -- write a loop for collection membership). It desugars with the left operand evaluated exactly once, first:
+
+```
+x in lo..=hi    ==  { var v = x; v >= lo && v <= hi }
+x in lo..hi     ==  { var v = x; v >= lo && v < hi }
+x in [a, b]     ==  { var v = x; v == a || v == b }
+x in []         ==  { let v = x; false }
+```
+
+Endpoints and elements then evaluate left to right with the usual `&&`/`||` short-circuit, so `1 in [1, 1 / z]` is true without evaluating the division, while `2 in [1, 1 / z]` traps. Operand, endpoint, and element types must be mutually comparable (`E0601` otherwise). Containment evaluates in `comptime` code like the comparison it desugars to.
+
+```sweat
+module contains115
+
+fn classify(x: Int) -> Int {
+  var acc = 0
+  if x in 1..=5 { acc += 1 }
+  if 5 in 1..5 { acc += 1000 }
+  if x in [1, 7, 9] { acc += 10 }
+  if 3 in [] { acc += 100 }
+  acc
+}
+```
 
 ## 13. Failure, absence, panic
 
@@ -1340,9 +1940,9 @@ Every concrete type is exactly one of these. The class is computed from the fiel
 | Class | When | Copy at a second use | Mutation |
 | --- | --- | --- | --- |
 | `Copy` | Every field is `Copy`, and the type is not marked `resource`. Scalars, arrays of `Copy`, such structs and enums | Bitwise copy | In place on a `var` or `inout` place |
-| Structural | No resource fields, and not `Copy`. `String`, `List[Int]`, `Box[T]` for structural `T` | Reference-count increment (O(1) share) | Copy-on-write of that object, then in place. Nested structural fields stay shared until they themselves are written |
+| Structural | No resource fields, and not `Copy`. `String`, `List[Int]`, `Slice[Int]`, `Box[T]` for structural `T` | Reference-count increment (O(1) share) | Copy-on-write of that object, then in place. Nested structural fields stay shared until they themselves are written |
 | Resource | Any field is a resource, or the type is `resource struct` / `resource enum`. `File`, `Task`, a `List` of resources | Illegal. The use moves | In place. Sharing does not exist, so the object is unique |
-| Bound | `ref T`, `inout T`, `Slice[T]`, `Str`, a non-escaping `fn(...)`, a `with` guard | Not a value that is copied. The borrow is reborrowed only for a call that does not store it | `inout` is exclusive |
+| Bound | `ref T`, `inout T`, `Str`, a non-escaping `fn(...)`, a `with` guard | Not a value that is copied. The borrow is reborrowed only for a call that does not store it | `inout` is exclusive |
 
 A field whose type is bound is a type error `E1042`. That single ban is what deletes lifetimes: a struct cannot hold the borrow that would need a lifetime parameter.
 
@@ -1380,6 +1980,8 @@ fn demo() -> Unit {
 `push` takes `inout self`, so the binding `a` stays the owner. Nothing else shares it, the reference count stays 1, and each push updates the list in place. The programmer does not write `move`. A by-value use that is not the last use shares a structural value, copies a `Copy` value, and is `E1044` for a resource. The last by-value use moves.
 
 `sweat query copies`, and the MCP tool `sweat/copies`, list the spans where a structural value is shared or where a write may copy because uniqueness is not known. The cost stays visible without a `move` keyword.
+
+Two zero-initialization shorthands declare mutable locals. `var name[N]` is a zero-filled fixed array of length `N` (a const integer expression), element type `Int` by default or the type written after the bracket, `var name[N]: ElemTy`; it is exactly `var name: [ElemTy; N] = [0; N]` with a fresh zero on each execution of the declaration, and the `[` must touch the name — a spaced `var name [N]` is `E0200`. A comma list `var a, b` declares several zero-initialized `Int` locals at once, and list elements may mix the plain and array forms in any order: `var table[257], best` and `var best, table[257]` both bind a `[Int; 257]` zero array and a zero `Int`, each behaving exactly like the corresponding separate `var` statement (own scope entry, drop, and shadowing — a repeated name shadows the earlier binding, as sequential `var` statements do). No initializer, annotation, or `:=` may follow a list (`var a, b = 1` and `var a, b: Int` are `E0200`), and a trailing comma is `E0200`.
 
 ```sweat
 module moved
@@ -1437,7 +2039,7 @@ Reuse is an optimization. The observable rule is the value semantics in section 
 - `p.manhattan()` takes `ref self` with no keyword at the call.
 - `let r = ref xs` creates a local bound name. `r` dies at the end of the block, and `xs` cannot be moved or passed `inout` while `r` is live (`E1048`).
 
-A call may borrow distinct direct fields of one inline struct separately. For example, `panel.controls.refresh(inout panel.children)` can take an exclusive receiver and a second exclusive argument. The same field twice, a field and its parent, and projections through boxes or collection indexes retain the shared-root restriction.
+A call may borrow disjoint fields of one inline struct separately, including nested fields. For example, `panel.controls.refresh(inout panel.stats.count)` can take an exclusive receiver and a second exclusive argument. Both paths must consist entirely of stored struct fields and differ at a field within their common depth. A field and its parent overlap, as do two uses of the same field. Paths through boxes, collection indexes or computed properties retain the shared-root restriction.
 
 Arguments are evaluated left to right into temporaries. An `inout` argument records its place during that walk and does not start the exclusive borrow until every argument has been evaluated. Borrows are then taken left to right. A structural `inout` place is made unique with the copy-on-write rule at that moment. Then the call runs.
 
@@ -1465,7 +2067,7 @@ Interior pointers are not returned. The pattern that would return a borrow of an
 - a non-escaping callback, `xs.with(i, fn(ref elem) elem.len())`
 - an assignment into the place, `xs[i] = v`
 
-`Slice[T]` is produced only as a bound parameter or as the binding of `with`. `fn head(xs: Slice[Int]) -> Int` is legal. `fn head(xs: Slice[Int]) -> Slice[Int]` is `E1042`.
+For a shareable `List[T]`, `Slice.all(xs)` and `Slice.from_list(xs, start, end)` retain a snapshot of the list and its selected range. The resulting `std.core.Slice[T]` can outlive the source binding. A function may return it or store it in a struct. Later changes to the source list preserve the view. The checked expression `xs[lo..hi]` on a list yields a `List[T]`.
 
 ### 14.6 Closures and `dyn fn`
 
@@ -1512,6 +2114,8 @@ An `unsafe { ... }` block may appear in any function, safe or not. Inside the bl
 - call `std.rt.alias_mut`, which creates a second `inout` and is instant undefined behavior if used to build a data race or a use-after-free
 
 `unsafe` does not turn off overflow checks or bounds checks. Those have their own intrinsics. A safe function may take a `RawPtr` and pass it along. It must not dereference it. Forging a pointer from a borrow (`std.rt.ptr_from_ref`) is `unsafe` because the pointer can outlive the borrow if the programmer lets it.
+
+A `RawPtr` does not keep its owner alive. For example, binding the pointer returned by `str_ptr(make_string())` does not extend the temporary string's lifetime past the initializer. A fresh shared temporary passed to a view-returning call stays alive through the enclosing expression consuming that view (including views wrapped in `Option`, `Result`, tuples, or arrays consumed via `?`, `else`, `match`, or `if let`), whereas binding a `RawPtr` alone does not extend it past the statement. Bind the owner first and keep it alive and unchanged while using the pointer, or keep an owning `StringView`. Passing a resource by value transfers its drop obligation to the callee, even if the result contains a raw pointer.
 
 ## 15. Safety argument
 
@@ -1701,6 +2305,8 @@ Sweat functions use the System V AMD64 convention so a primitive `export "C"` ne
 - Integer and pointer arguments: RDI, RSI, RDX, RCX, R8, R9, then stack, right to left in the stack slot sense of System V.
 - Floating arguments: XMM0–XMM7.
 - Integer returns: RAX, and RDX when the System V classification says so. Larger returns use a hidden sret pointer.
+- Aggregates of at most 16 bytes at a C boundary (`extern "C"` calls and `export` functions on non-Windows x86-64) follow the System V eightbyte classification: each eightbyte is INTEGER when any leaf is an integer, boolean, character or pointer type, and SSE when its leaves are all `F32`/`F64`; SSE eightbytes travel in successive XMM registers, INTEGER eightbytes in successive GPRs, and the whole aggregate moves to the stack when either class runs out of registers. A partial last eightbyte occupies only its own bytes. Aggregates above 16 bytes use stack arguments and a hidden sret pointer, as in C. Sweat-internal calls do not use this classification: aggregates of at most 16 bytes travel as a GPR pair (RAX/RDX when returning) on both sides, so internal code keeps one convention regardless of field types.
+- Packed layouts classify like natural ones while every field stays naturally aligned. An aggregate with a field at an offset that is not a multiple of the field's natural alignment (for example a `@repr(C, packed)` `F64` field at offset 1) is in the MEMORY class at a C boundary: it is passed on the stack and returned through a hidden sret pointer, exactly as in C, at any size up to 16 bytes as well as above. Sweat-internal calls keep the unified convention for the same layouts, and `ref`/`inout` parameters pass by pointer on both paths. Aggregates aligned up to 16 bytes classify in registers like other aggregates; when one spills to the stack, its slot is aligned to the aggregate's alignment. The `c_call*` intrinsics require the C signature to match the call exactly and take and return scalars only: an aggregate argument is `E0601`, and aggregate-by-value C functions must be called through `extern "C"` declarations rather than `c_call*`.
 - A `fails` function returns like a struct `{ tag: I32, pad, value }` under those rules. `tag` 0 is success, 1 is failure. The value occupies the success type or the error type, overlapping, sized to the larger. This is why a call's type is `Result`.
 - Caller-saved and callee-saved registers match System V. The compiler honors the 128-byte red zone in leaf functions.
 - The stack is 16-byte aligned at a call.
@@ -1757,7 +2363,7 @@ A fix with `is_machine_applicable: true` is the unique local edit that typecheck
 | `sweat/format` | path | canonical source |
 | `sweat/outline` | path | items with spans and both hashes |
 
-Queries take hashes so a rename does not invalidate an agent's notes. The hash in `use "<hash>"` and in these arguments is the body hash unless the tool says otherwise.
+Queries take hashes so a rename does not invalidate an agent's notes. The hash in `use "<hash>"` and in these arguments is the body hash unless the tool says otherwise. The standalone `sweat-mcp` server additionally offers `sweat_bit_audit` (one-call layouts, ELF pages/security, optimizer-proof counts, stack depth, and bloat for a package) and the `sweat://architecture/bits` resource (the bit-level architecture guide, also at `https://sweat.sh/agent/architecture.md`); see `docs/agent/mcp.json` for the server's full tool and resource list.
 
 ### 19.3 Content hashes
 
@@ -1803,15 +2409,15 @@ The hash version is part of the tag. Changing the encoding bumps `v1` to `v2` an
 
 ### 19.5 Notes for an agent emitting Sweat
 
-- Write the return type and every parameter type. Omit local types when the right-hand side determines them.
+- Specify the parameter types of ordinary `fn` items and the result type when it differs from `Unit`. Omit local types when the right-hand side determines them. A one-line short function (parenthesized or single unparenthesized parameter) may omit parameter and return types; they mean `Int`. Use `name := expr` for a mutable local binding.
 - Put effects between `)` and `->`, in canonical order. Put `where` after the return type.
-- Put `{` at the end of the header. Put `}` on its own line, except `} else {` and `} else if`. Indent two spaces. Do not write a statement terminator. The only `;` is the one in `[T; N]`.
+- Put `{` at the end of the header. Put `}` on its own line, except `} else {` and `} else if`. Indent two spaces. Prefer newlines to `;`; `;` separates statements on one line, struct fields, and trait method signatures, and appears in `[T; N]`. A short function body stays on one physical line.
 - Do not write `pass` or `move`. An empty block is `{}`.
 - Mark a free `inout` argument as `inc(inout n)`. Mark an `inout` receiver as `(inout p).method(...)`. Call a `ref` method as `p.method(...)`.
 - Write variant patterns with a leading dot: `.some(v)`, `.none`. Write constructors outside `match` as `Option.some(x)` and `Option.none`.
 - A call that `fails` has type `Result`. Propagate with `?`. Do not assume the call's type is the success type.
 - Prefer `fail` and `?` over a hand-rolled `Result` return when the function is the thing that fails. Do not invent a `Cancelled` error.
-- Do not return a `ref`, a `Slice`, or a guard. Return an owned value, or take a non-escaping closure.
+- Do not return a `ref` or a guard. Return an owned value, or take a non-escaping closure.
 - Put `spawn` inside `scope`. A bare `spawn` is enough when the scope should own the task. Give channels a capacity. Do not write `List.of`. Use `List.empty()` and `(inout xs).push(v)`.
 - A short closure is a whole argument or a whole right-hand side: `xs.map(fn(x) x + n)`. It is not an atom. A long closure uses the block form, still as an argument, not an `if` inside the parentheses.
 
@@ -1890,7 +2496,7 @@ A compiler needs more than integer structs and static strings. Stage 0 therefore
 - `extern "C"` of the integer and pointer types. Stage 0 links nothing, so a call to an `extern "C"` function resolves to an `export` function with the same C symbol in the package being compiled. A call with no such `export` is `E1401`. `extern` structs need no symbol and always work.
 - Intrinsics:
   - `std.io.println` of a string literal, effect `io`. It writes the bytes and a newline, retries a short write, and panics if the kernel returns an error.
-  - `std.rt.syscall` with a syscall number and up to six integer arguments, effect `unsafe io`.
+  - `std.rt.syscall` with a syscall number and up to six integer arguments, effect `unsafe io`. The number is the **target kernel's native syscall number**, passed through unchanged in literal, constant, computed and variable form on every backend; portable code selects numbers with `@cfg(target_arch = ...)` (for example `sweatc.host` `SYS_*`, which the compiler itself uses). The one exception is code inside the builtin `std.*` modules, whose sources hardcode x86-64 Linux numbers: when the target is AArch64 Linux the backend translates those numbers at compile time (every builtin `std.*` callsite uses a literal or named constant). Bare x86-64 numbers in user code are therefore x86-64 programs on every target, never silently renumbered.
   - `std.rt.load_u8`, `std.rt.load_u64`, `std.rt.store_u8`, `std.rt.store_u64`. The address is `RawPtr` plus a byte offset. Effect `unsafe`. Misalignment is undefined behavior.
   - `std.rt.buf_alloc(cap: USize) unsafe io -> Buf` and `std.rt.buf_free(buf: Buf) unsafe io -> Unit`. Allocation is `mmap` (syscall 9) of an anonymous private mapping. Free is `munmap` (syscall 11).
   - `std.rt.str_ptr(s: String) -> RawPtr` and `std.rt.str_len(s: String) -> USize` read the pointer and byte length of a static string literal. With no methods in Stage 0, they are the only way to inspect a string.
@@ -2001,9 +2607,11 @@ Sweat preserves every foundational invariant of Sections 1–24 (zero-libc stati
 ### 25.1 Ergonomic Syntax, Core Ownership Features, Type System, & Executable Contracts
 
 - **Optional `module` header & optional `-> Unit` return annotation:** single-file programs may omit `module name`, and `Unit`-returning functions may omit `-> Unit`.
+- **Short one-line functions, `:=` bindings, semicolon separators, integer-count `for`, and `index` methods:** a top-level short function is `name(x, y: T) [-> R] = body` or `name x: T [-> R] = body`, fits on one physical line, defaults omitted parameter and return types to `Int`, and has no type parameters, effects, `where` clause, or `self` receiver. `name := expr` is a mutable local binding with an inferred type and no type annotation. A binding or assignment with an expression right-hand side can be followed directly by another statement on the same line only when the next token cannot continue the right-hand side; otherwise use `;` (or a newline in a normal block; in a short function body only `;`, since a newline ends the body). A braced compound ends at `}` and can be followed by another statement on the same line. `for i in n` over an integer evaluates `n` once and iterates the integers from 0 up to `n` (exclusive) with the same integer type; negative signed counts run zero times, an explicit `inout` integer operand is rejected (`E0601`), and a range such as `0..n` is a range loop, not an integer count loop. A user-defined `fn index(ref self, key: T) -> R` method (with a by-value or `ref` key) lowers `value[key]` on a struct, enum, or `Box` of one to a method call and yields a temporary value that cannot be borrowed or assigned through.
 - **Shorthand `error` declarations:** `error EmptyInput` declares a unit error struct (or `error ParseErr { line: Int }` for structured errors).
 - **Inline struct methods & default struct field values:** `fn` items may appear directly inside `struct` bodies and are lowered to a companion `impl` (zero-argument methods may omit `()` and implicitly bind `ref self`). Struct fields may declare default values (`struct ServerCfg { host: String = "127.0.0.1", port: Int = 8080 }`), supporting empty, partial, and generic construction with full deterministic RC cleanup.
 - **String interpolation, raw strings, & dedented multiline strings:** `"{expr}"` formats `String`, `Bytes` (lowercase hex), integers, floats, `Bool`, `Char`, and any type implementing `debug(ref self) -> String` (desugared into a balanced `O(log N)` concat tree). Raw strings (`r"..."`, `r#"..."#`, `r##"..."##`) suppress escape processing, and triple-quoted multiline strings (`"""..."""`, `r"""..."""`, `r#"""..."""#`) strip common leading indentation at lex time.
+- **Shortening a collection.** A mutable `List[T]` or `Bytes` accepts `truncate(limit: USize) -> Unit`. The receiver and bound are each evaluated once, in that order. The retained prefix has length `min(previous_length, limit)`. Removed elements drop from last to first. Other copies keep their original length and contents.
 - **Checked slice syntax:** `xs[lo..hi]`, `xs[..hi]`, `xs[lo..]`, `xs[..]`, `xs[lo..=hi]`, and `xs[..=hi]` produce checked owned slices on `List[T]`, `String` (enforcing UTF-8 character boundaries), and `Bytes` with runtime bounds/boundary traps (`rc=101`) and zero heap leaks (uniformly implemented across x86-64, AArch64, and Wasm32).
 - **`else` unwrap operator:** `expr else fallback` unwraps `Option[T]` or `Result[T, E]` without ceremony; `expr else { return }` supports diverging control flow.
 - **Direct generic constructors & auto-borrow:** `Channel[String](4)`, `List[Int]()`, `Box[Int](42)`, and `Weak[Int]()` construct directly, and `ref`/`inout` method receivers auto-borrow at call sites.
@@ -2059,11 +2667,13 @@ fn main() async io {
 - **Effect-polymorphic closures & HOFs:** closures support explicit user effects (`fn(x: Int) Log -> Int`, `fn(x: Int) Log { ... }`), body effect inference, and sound effect subtyping (`fn(T) -> U` coerces to `fn(T) Log -> U`, never vice versa). All `List` HOFs (`map`, `filter`, `fold`, `sort_by`, `any`, `all`, `find`) and user generic HOFs (`fn apply[T, U, effect E](x: T, f: fn(T) E -> U) E -> U`) propagate callback effect rows statically (`E0801` if unhandled) and unwind cleanly with 0 leaks on aborting handlers.
 - **Multi-shot algebraic continuations on Linux x86-64 and AArch64 (`multishot`):** `handle { ... } with Eff multishot { ... }` supports calling `resume(...)` zero, one, or multiple times (including arbitrarily nested one-shot and `multishot` handlers) using refcounted segmented fiber-stack snapshots and exact per-call-site RC stack maps (`MsFrame`), guaranteeing 0 heap leaks, balanced `mmap`/`munmap` fiber-stack reclamation, multi-threaded per-TID TLS isolation, and runtime rejection (`rc=101`) if a live `CLASS_RESOURCE` (`Drop`) value spans a captured multi-shot continuation. One-shot handlers remain zero-overhead and trap on double `resume`.
 - **Native handler stack depth.** On x86-64 and AArch64 each `handle` runs its body on a separately `mmap`ed fiber stack: 256 KiB, demand-paged, with a 4 KiB `PROT_NONE` guard page below it (the same layout as `Thread.start` stacks). `RLIMIT_STACK` (`ulimit -s`) does not change this budget. Recursion inside a handled body therefore has about 1/32 of the depth available to unhandled code on a default 8 MiB main stack. Frames are constant per level and do not grow per `perform`/`resume`. Measured on x86-64 (debug and `--release` are equal): a 48 B frame for `descend(n - 1) + 1` gives 5,457 levels, and mutually recursive `odd`/`even` with a `String` local (128 B + 208 B per pair) gives 1,558 levels. AArch64 gives 5,455 and 1,721 levels. A non-tail `resume(v) + k` nests the next operation clause on the caller's stack, which grows with `RLIMIT_STACK` (about 144 B per operation on x86-64). Overflowing a fiber hits its guard page and the process dies with `SIGSEGV`. This is the same policy as ordinary stack overflow in Sweat. There is no `sigaltstack` handler that converts an overflow into a panic. Use iteration, or an explicit work list, for recursion depths above about 1,500 levels inside a `handle`.
+- The argument to `resume` has the operation's return type. The value of `resume`, the clause's tail expression, and any explicit `return` in the clause have the result type of the entire `handle` expression. A `return` in the handled body itself is an error (`E0601`).
+- A view-returning expression in a `perform` argument keeps a fresh temporary owner alive only through that enclosing `perform` expression in the handled computation. A clause may dereference the resulting `RawPtr` before calling `resume`, and the continuation may dereference a view returned by `perform` after `resume`. Clause code after `resume(...)` returns must not dereference a `RawPtr` whose only owner was a continuation-frame temporary, because the continuation has already completed and dropped it; bind the owner outside the `handle` or pass an owning `String`/`StringView` instead. For that fresh `RawPtr`-only temporary, longer retention under `multishot` snapshots or Wasm staging is not guaranteed.
 - A handler body and its operation clauses borrow captured locals from the enclosing scope. Reading an affine capture or passing it by reference preserves its owner. Moving it out of the capture is diagnosed as `E1048`.
 - **Wasm32 continuations.** A non-tail or repeated `resume` can cross a statically resolved, acyclic call chain. A Boolean `if` with single-expression arms can suspend in its guard or in its arms. One frame along the call chain may select among mutually exclusive suspension sites. The selected arms can perform different operations or call different functions, including paths with different depths and live values. A straight-line function can suspend in successive statements. Its direct callers may have work before and after their waiting call. The call chain may carry owned parameters and locals through those suspensions, including across different result types. Along a path with successive suspension sites, parameters must be owned and arguments to waiting calls must be named values or literals. Each resume restores the values live at that site and reinstalls the handler for later operations. Effects before the site run once per entry into that part of the computation. Resuming inside an arm preserves the original branch choice without evaluating the guard again. Each resume continues from the suspended operation, preserves owned locals and arguments, and runs the remaining statements once. On a path with one suspension per frame, a `ref` or `inout` parameter may borrow a named place or an inline field. A borrow into a suspended caller points into that resume’s frame. A borrow from outside the handler retains its original address. The operation and handler may return different types. A second one-shot resume traps. Multishot capture traps before entering the clause if a live affine resource spans the suspension. A resource moved before suspension permits capture.
 - Wasm32 reports `E1401` before emitting a module when a non-tail or multishot continuation requires recursion, indirect calls, several potentially suspending calls within one caller, alternative suspension sites in several frames on the same path, unsupported control flow such as loops or pattern matching, or borrowed temporaries and other intermediate values the backend cannot preserve. A one-shot tail resume uses the existing Wasm call stack. An abortive clause unwinds suspended calls and runs their cleanup.
 - **Compile-time evaluation (`comptime`):** `comptime fn`, `comptime { ... }`, and `comptime <expr>` evaluate pure Sweat code (checked integer arithmetic across all widths, control flow, recursion, strings, arrays, lists, structs, tuples, enums) at compile time and fold results into zero-overhead constants (`E1302` on runtime values, `io`/`unsafe`/effects, overflow, or depth/step limits).
-- **Compile-time reflection** includes `@type_name(T)`, `@size_of(T)`, `@align_of(T)`, `@field_count(T)`, `@field_names(T)` and `@layout_hash(T)`. For a visible struct field, `@field_offset(T, "name")` yields the target byte offset including padding, `@field_type(T, "name")` denotes its declared type and `@field(value, "name")` reads it under ordinary field-access rules. A quoted selector can be replaced by a comptime field binding.
+- **Compile-time reflection** includes `@type_name(T)`, `@size_of(T)`, `@align_of(T)`, `@field_count(T)`, `@field_names(T)`, `@layout_hash(T)` and `@len_of(T)` (the length of a fixed-size array type `T`). For a visible struct field, `@field_offset(T, "name")` yields the target byte offset including padding, `@field_type(T, "name")` denotes its declared type and `@field(value, "name")` reads it under ordinary field-access rules. A quoted selector can be replaced by a comptime field binding.
 - **Type functions** declare one to four compile-time type arguments with `comptime fn Larger(A: type, B: type) -> type { if @size_of(A) >= @size_of(B) { A } else { B } }`. Apply them as `Larger[U16, U64]` in type positions. Each result is a type or a conditional with a constant Bool and an explicit else branch. Type equality uses resolved type identity, including transparent aliases. Only the selected result is instantiated. No type value is stored at runtime.
 - **Unevaluated types** use `@type_of(expr)` in local annotations and reflection operands. The expression is checked without running it or consuming a value. In a function signature the operand must name a preceding parameter.
 - **Static branches** use `comptime if` with a constant Bool. Each specialization parses all branches and checks only the selected block. The selected block may use runtime values. Ordinary `if` continues to check both arms. An active `@compile_error("message")` reports E1302.

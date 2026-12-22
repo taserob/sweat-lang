@@ -114,6 +114,42 @@ class Inputs(unittest.TestCase):
                 asset.unlink()
                 self.assertIn("words", self.invoke("check", ".", "--incremental", reject=True))
 
+    def test_eager_token_lifetimes(self):
+        # The dense list outgrows the initial token estimate and overwrites
+        # the first module's slots. The macro body has to survive both that
+        # growth and the shorter files that follow it.
+        macro = self.src / "aa.swt"
+        macro.write_text("module demo.aa\nmacro increase(x) { $x + 7 }\n")
+        dense = self.src / "cc.swt"
+        dense.write_text("module demo.cc\npub fn dense() -> Int { let a = [" +
+                         "1," * 2047 + "6]\n a[2047] }\n")
+        words = self.src / "words"
+        words.write_text("first")
+        (self.src / "file.swt").write_text(
+            'module demo.file\npub fn word() -> String { @embed_str("words") }\n')
+        self.main.write_text("""module demo.main
+use demo.cc (dense)
+use demo.file (word)
+use std.io (println)
+fn main() io {
+  let value = increase!(dense())
+  println("{word()}: {value}")
+}
+""")
+        self.assertEqual(self.invoke("run", ".").strip(), "first: 13")
+        self.invoke("check", ".", "--incremental")
+        words.write_text("second")
+        macro.write_text(macro.read_text().replace("+ 7", "+ 9"))
+        self.assertEqual(self.invoke("run", ".").strip(), "second: 15")
+        self.invoke("check", ".", "--incremental")
+        # A malformed file must not leave stale tokens in a later stream,
+        # or change the source location of either diagnostic.
+        dense.write_bytes(b"module demo.cc\n\xff\n")
+        self.main.write_text("module demo.main\n\nfn main() { let = 42 }\n")
+        errors = self.invoke("check", ".", "--incremental", reject=True)
+        self.assertIn("cc.swt:2:1", errors)
+        self.assertIn("main.swt:3:", errors)
+
     def test_assets(self):
         text = self.src / "words"
         text.write_text("first {literal} ✓")

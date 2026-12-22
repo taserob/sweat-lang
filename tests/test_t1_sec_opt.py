@@ -442,10 +442,14 @@ module main
 use std.net (Epoll, TcpListener, UnixListener)
 use std.fs (write_string, read_to_string)
 use std.rt (syscall, heap_live_count)
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_FCNTL: Int = 25
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_FCNTL: Int = 72
 
 fn has_cloexec(fd: I32) io -> Bool {{
   /* F_GETFD = 1, FD_CLOEXEC = 1 */
-  let fl = unsafe {{ syscall(72, fd, 1, 0) }}
+  let fl = unsafe {{ syscall(SYS_FCNTL, fd, 1, 0) }}
   fl >= 0 && (fl & 1) == 1
 }}
 
@@ -708,7 +712,7 @@ fn main() io -> Unit {
 
 def test_ordered_reductions(compiler, tmpdir):
     source = """
-use std.rt (f64_bits, to_f64, to_int, heap_live_count)
+use std.rt (f64_bits, f64_from_bits, to_f64, to_int, heap_live_count)
 use std.io (println)
 
 fn fold(ref a: List[F64], ref b: List[F64], lo: USize) io {
@@ -725,18 +729,22 @@ fn mix(ref a: List[F64], ref b: List[F64], inout c: List[F64], lo: USize, x: F64
   for i in lo..a.len() { c[i] = a[i] * x + b[i] * y }
 }
 
+fn check_mix(ref a: List[F64], ref b: List[F64], lo: USize, x: F64, y: F64) {
+  var c = a
+  mix(a, b, inout c, lo, x, y)
+  for i in 0usize..a.len {
+    let expected = if i < lo { a[i] } else { a[i] * x + b[i] * y }
+    assert f64_bits(c[i]) == f64_bits(expected)
+  }
+}
+
 fn inputs() io {
   var a: List[F64] = List.empty()
   var b: List[F64] = List.empty()
   for n in 0usize..131usize {
     let lo = n % 4usize
     fold(a, b, lo)
-    var c = a
-    mix(a, b, inout c, lo, 0.1, -3.7)
-    for i in 0usize..n {
-      let expected = if i < lo { a[i] } else { a[i] * 0.1 + b[i] * -3.7 }
-      assert f64_bits(c[i]) == f64_bits(expected)
-    }
+    check_mix(a, b, lo, 0.1, -3.7)
     let v = match n % 4usize {
       0usize { 1.0e16 }
       2usize { -1.0e16 }
@@ -744,6 +752,18 @@ fn inputs() io {
     }
     a.push(v)
     b.push(to_f64(to_int(n) - 50) / 11.0)
+  }
+  // Reach the streaming path at every offset in a cache line. Both
+  // the peeled head and the tail must agree with scalar arithmetic.
+  let nan = f64_from_bits(0x7ff8000000000001u64)
+  for i in a.len..720029usize {
+    let sample = if i % 2usize == 0usize { nan } else { -0.0 }
+    a.push(sample)
+    b.push(-0.0)
+  }
+  for lo in 0usize..8usize {
+    let x = if lo % 2usize == 0usize { 0.125 } else { f64_from_bits(0x7ff8000000000002u64) }
+    check_mix(a, b, lo, x, 1.0)
   }
 }
 fn main() io {
@@ -760,6 +780,77 @@ fn main() io {
             expected = run.stdout
         check(ok and run.stdout == expected, f"{name} ordered sums, dot products and weighted mixes",
               build.stderr if run is None else run.stderr)
+
+
+    # These ordered reductions need only SSE2. Choose a nonzero start,
+    # several full blocks and a tail without pulling in a SIMD runtime helper.
+    strict = """
+module ordered
+fn one(ref a: List[F32], ref b: List[F32]) -> F32 {
+  var sum = 0.5f32
+  var dot = 0.0f32
+  for i in 1usize..a.len { sum += a[i] }
+  for i in 1usize..a.len { dot += a[i] * b[i] }
+  sum + dot
+}
+fn two(ref a: List[F64]) -> F64 {
+  var sum = 0.5
+  var squares = 0.0
+  for i in 1usize..a.len { sum += a[i] }
+  for i in 1usize..a.len { squares += a[i] * a[i] }
+  sum + squares
+}
+fn main() {
+  var a = List[F32]()
+  var b = List[F32]()
+  var c = List[F64]()
+  for _ in 0..36 { a.push(2.0f32); b.push(3.0f32); c.push(2.0) }
+  assert one(a,b) == 280.5f32
+  assert two(c) == 210.5
+}
+"""
+    build, run, binary = compile_and_run(compiler, tmpdir, "ordered_only", strict, ["--release"])
+    asm = subprocess.check_output(["objdump", "-d", binary], text=True) if run is not None else ""
+    check(run is not None and run.returncode == 0 and "cpuid" not in asm and "xgetbv" not in asm,
+          "ordered F32 and F64 reductions omit unused CPU feature detection",
+          build.stderr if run is None else run.stderr)
+
+    # The fixed input bounds the trip count even with a dynamic output and limit.
+    bounded = """
+use std.simd (f32_mul)
+fn combine(ref a: [F64; 128], ref b: List[F64], inout c: List[F64], n: USize, x: F64, y: F64) {
+  for i in 1usize..n { c[i] = a[i] * x + b[i] * y }
+}
+fn main() {
+  let a: [F64; 128] = [2.0; 128]
+  var b = List[F64]()
+  for _ in 0..129 { b.push(3.0) }
+  var c = b
+  combine(a, b, inout c, 128usize, 0.5, 1.0)
+  for i in 0usize..c.len {
+    let expected = if i == 0usize || i == 128usize { 3.0 } else { 4.0 }
+    assert c[i] == expected
+    assert b[i] == 3.0
+  }
+  var left = List[F32]()
+  var right = List[F32]()
+  for _ in 0..19 { left.push(2.0f32) }
+  for _ in 0..17 { right.push(3.0f32) }
+  var product = left
+  f32_mul(inout product, left, right)
+  for i in 0usize..left.len {
+    let expected = if i < right.len { 6.0f32 } else { 2.0f32 }
+    assert product[i] == expected
+    assert left[i] == 2.0f32
+  }
+}
+"""
+    build, run, binary = compile_and_run(compiler, tmpdir, "bounded_stores", bounded, ["--release"])
+    asm = subprocess.check_output(["objdump", "-d", binary], text=True) if run is not None else ""
+    check(run is not None and run.returncode == 0 and "vmulpd" in asm and "vaddpd" in asm
+          and "vmulps" in asm and "vmovntpd" not in asm and "sfence" not in asm,
+          "fixed arrays and std.simd.f32_mul use cached vectors and preserve bounds",
+          build.stderr if run is None else run.stderr)
 
 
 def test_avx512_differential_and_nosimd(compiler, tmpdir):
@@ -937,6 +1028,28 @@ fn make_str(n: USize, flip_at: Int) -> String {
   }
 }
 
+fn check_stores(big_n: USize) -> Int {
+  var ba: List[F64] = List.empty()
+  var bb: List[F64] = List.empty()
+  var bc: List[F64] = List.empty()
+  for i in 0usize..big_n {
+    ba.push(to_f64(to_int(i % 8usize)) * 0.25)
+    bb.push(to_f64(to_int((i + 3usize) % 8usize)) * 0.5)
+    bc.push(0.0)
+  }
+  k_saxpy(ba, bb, inout bc, 1.5, 3usize)
+  for i in 0usize..big_n {
+    let expected = if i < 3usize { 0.0 } else { ba[i] * 1.5 + bb[i] }
+    assert bc[i] == expected
+  }
+  let big_saxpy = k_sum(bc, 0usize)
+  k_add(ba, bb, inout bc)
+  let big_add = k_sum(bc, 0usize)
+  k_scale(ba, inout bc, 2.0)
+  let big_scale = k_sum(bc, 0usize)
+  f64_to_int((big_saxpy + big_add + big_scale) * 4.0)
+}
+
 fn run_simd_diff() -> Int {
   var total_hash: Int = 0
 
@@ -992,24 +1105,9 @@ fn run_simd_diff() -> Int {
     n += 1usize
   }
 
-  /* 2. Large N=300,000 streaming non-temporal (vmovntpd) SAXPY / ADD / SCALE + 64B alignment peel */
-  let big_n: USize = 300000usize
-  var ba: List[F64] = List.empty()
-  var bb: List[F64] = List.empty()
-  var bc: List[F64] = List.empty()
-  for i in 0usize..big_n {
-    ba.push(to_f64(to_int(i % 8usize)) * 0.25)
-    bb.push(to_f64(to_int((i + 3usize) % 8usize)) * 0.5)
-    bc.push(0.0)
-  }
-  k_saxpy(ba, bb, inout bc, 1.5, 3usize)
-  let big_saxpy = k_sum(bc, 0usize)
-  k_add(ba, bb, inout bc)
-  let big_add = k_sum(bc, 0usize)
-  k_scale(ba, inout bc, 2.0)
-  let big_scale = k_sum(bc, 0usize)
-  /* Verify peeled head elements [0..2] untouched on start=3, and exact tail elements [big_n-5..big_n) */
-  total_hash += f64_to_int((big_saxpy + big_add + big_scale) * 4.0)
+  /* 2. Exercise cached and streaming stores, including an odd tail. */
+  total_hash += check_stores(300000usize)
+  total_hash += check_stores(1048609usize)
 
   /* 3. Strided U8 fill (AVX-512F masked-zero p=2,3,5,7 + 8x dual-pointer p=1,4,6,11,13 + non-zero val) & U8 count */
   let steps: [USize; 9] = [1usize, 2usize, 3usize, 4usize, 5usize, 6usize, 7usize, 11usize, 13usize]
@@ -1094,7 +1192,7 @@ fn main() io -> Unit {
     )
     check(
         b_noopt.returncode == 0 and r_noopt is not None and r_noopt.returncode == 0 and out_rel == out_noopt,
-        f"Bit-exact differential parity: --release ({out_rel}) == --no-opt ({out_noopt}) across 0..130 & N=300k",
+        f"Bit-exact differential parity: --release ({out_rel}) == --no-opt ({out_noopt}) across 0..130, cached and streaming stores",
         f"rel={out_rel} noopt={out_noopt}",
     )
     check(

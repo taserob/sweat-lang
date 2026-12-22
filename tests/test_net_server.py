@@ -24,6 +24,7 @@ import os
 import re
 import socket
 import ssl
+import statistics
 import struct
 import subprocess
 import sys
@@ -250,30 +251,30 @@ fn read_or_empty(ref s: TcpStream, n: USize) io -> String {
   }
 }
 
+fn timed_work(workers: USize) io -> (U64, Int) {
+  let total = AtomicInt.new(0)
+  let start = monotonic_ns()
+  let result = parallel_for(workers, 16usize, fn(idx: USize) -> Int {
+    let r = burn_work(to_int(idx) + 1, 250000)
+    let _ = total.fetch_add(r)
+    r
+  })
+  let elapsed = monotonic_ns() - start
+  assert result == total.load()
+  (elapsed, result)
+}
+
 fn run_tests() io fails IoError -> Unit {
-  // 1a. Multi-core speedup: 1 worker vs 4 workers on identical CPU-bound work
-  let total_1 = AtomicInt.new(0)
-  let t0 = monotonic_ns()
-  let n1 = parallel_for(1usize, 16usize, fn(idx: USize) -> Int {
-    let r = burn_work(to_int(idx) + 1, 250000)
-    let _ = total_1.fetch_add(r)
-    r
-  })
-  let dt1 = monotonic_ns() - t0
-
-  let total_4 = AtomicInt.new(0)
-  let t1 = monotonic_ns()
-  let n4 = parallel_for(4usize, 16usize, fn(idx: USize) -> Int {
-    let r = burn_work(to_int(idx) + 1, 250000)
-    let _ = total_4.fetch_add(r)
-    r
-  })
-  let dt4 = monotonic_ns() - t1
-
-  assert n1 == total_1.load()
-  assert n4 == total_4.load()
-  assert total_1.load() == total_4.load()
-  println("SPEEDUP_1W_NS=" + String.from_u64(dt1) + " SPEEDUP_4W_NS=" + String.from_u64(dt4))
+  // 1a. Alternate which pool runs first to balance scheduler and startup costs.
+  for trial in 0..9 {
+    let first = if trial % 2 == 0 { 1usize } else { 4usize }
+    let (a, x) = timed_work(first)
+    let (b, y) = timed_work(5usize - first)
+    assert x == y
+    let dt1 = if first == 1usize { a } else { b }
+    let dt4 = if first == 1usize { b } else { a }
+    println("SPEEDUP_1W_NS=" + String.from_u64(dt1) + " SPEEDUP_4W_NS=" + String.from_u64(dt4))
+  }
 
   // 1b. Explicit work-stealing verification: submit 128 tasks exclusively to worker 0
   let pool = TaskPool.new(4usize)
@@ -410,13 +411,12 @@ pub fn main() io -> Unit {
     ok, out, err = compile_and_run(sweat_bin, td, "test_exec", src, timeout=30)
     check(ok, "M:N TaskPool speedup + work-stealing + EpollReactor (0 PT_INTERP, 0 leaks)", err)
     if ok:
-        m = re.search(r"SPEEDUP_1W_NS=(\d+)\s+SPEEDUP_4W_NS=(\d+)", out)
-        if m:
-            dt1, dt4 = int(m.group(1)), int(m.group(2))
-            ratio = dt1 / max(1, dt4)
-            check(ratio >= 1.5, f"Multi-core speedup 4W vs 1W ({ratio:.2f}x: {dt1/1e6:.1f}ms -> {dt4/1e6:.1f}ms)", out)
+        pairs = [(int(a), int(b)) for a, b in re.findall(r"SPEEDUP_1W_NS=(\d+)\s+SPEEDUP_4W_NS=(\d+)", out)]
+        if len(pairs) == 9 and all(a > 0 and b > 0 for a, b in pairs):
+            ratio = statistics.median(a / b for a, b in pairs)
+            check(ratio >= 1.5, f"Multi-core speedup 4W vs 1W (median {ratio:.2f}x across {len(pairs)} pairs)", out)
         else:
-            check(False, "Multi-core speedup timing output missing", out)
+            check(False, "Multi-core speedup timing output incomplete or invalid", out)
         ms = re.search(r"WORK_STEALS=(\d+)", out)
         steals = int(ms.group(1)) if ms else 0
         check(steals > 0, f"Work-stealing deque verified (steals={steals}/128)", out)
@@ -1658,6 +1658,14 @@ pub fn main() io -> Unit {
                 check(fin and op == 0x1 and pl == b"PY_ECHO:frag1-frag2-frag3",
                       f"{proto}:// fragmented message reassembly (3 frames)")
 
+                # Validate the assembled text, even when a scalar spans frames.
+                text = "A🚀\0B".encode()
+                ws.send_frame(0x1, text[:3], fin=False)
+                ws.send_frame(0x0, text[3:], fin=True)
+                fin, op, msk, pl = ws.recv_frame()
+                check(fin and op == 0x1 and pl == b"PY_ECHO:" + text,
+                      f"{proto}:// split UTF-8 scalar and embedded NUL")
+
                 # Ping -> automatic Pong with identical payload
                 ws.send_frame(0x9, b"hb-99")
                 fin, op, msk, pl = ws.recv_frame()
@@ -1665,7 +1673,7 @@ pub fn main() io -> Unit {
                       f"{proto}:// Ping -> automatic Pong with exact payload")
 
                 # Close handshake
-                ws.send_frame(0x8, struct.pack("!H", 1000))
+                ws.send_frame(0x8, struct.pack("!H", 1000) + "完了".encode())
                 try:
                     fin, op, msk, pl = ws.recv_frame()
                     close_ok = (op == 0x8)

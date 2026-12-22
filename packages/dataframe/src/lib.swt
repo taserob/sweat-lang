@@ -2,15 +2,20 @@ module dataframe
 
 use charts (Dashboard)
 use std.io (BufReader)
-use std.math (abs, is_finite)
-use std.rt (to_f64, to_int, to_u64)
-use std.sqlite (squ_parse_real)
+use std.math (checked_add, is_finite)
+use std.rt (f64_bits, to_f64, to_u64, to_usize, wrapping_sub)
+use std.toml (parse_f64_range)
 use std.unicode (decode_str_at)
 
 const MAX_INPUT: USize = 67108864usize
-const MAX_FIELD: USize = 1048576usize
-const MAX_CELLS: USize = 8388608usize
+pub(pkg) const MAX_TEXT: USize = 1048576usize
+pub(pkg) const MAX_COLUMNS: USize = 1024usize
+pub(pkg) const MAX_CELLS: USize = 8388608usize
+pub(pkg) const MAX_GROUPS: USize = 262144usize
+const SAMPLE_ROWS: USize = 8usize
+const RESERVE_CELLS: USize = 262144usize
 
+/// Native type of a nullable column.
 @derive(Eq)
 pub enum Kind {
   text
@@ -36,13 +41,24 @@ impl Column {
       reals: List.empty(), flags: List.empty())
   }
 
-  fn append(inout self, ref data: String, ref cell: Field) -> Bool {
+  // The validity bytes may be shared between columns, so reserve only
+  // the active value buffer when the number of incoming rows is known.
+  pub(pkg) fn reserve_values(inout self, count: USize) {
     match self.kind {
-      .text { (inout self.strings).push(cell.text(data)) }
+      .text { self.strings.reserve(count) }
+      .integer { self.integers.reserve(count) }
+      .real { self.reals.reserve(count) }
+      .boolean { self.flags.reserve(count) }
+    }
+  }
+
+  fn append(inout self, ref data: String, ref cell: Field, inout cache: TextCache) -> Bool {
+    match self.kind {
+      .text { (inout self.strings).push(cell.cached_text(data, inout cache)) }
       .integer {
         var number = 0
         if !cell.missing {
-          let n = cell.integer(data) else { return false }
+          let n = data.parse_int_range(cell.start, cell.end) else { return false }
           number = n
         }
         (inout self.integers).push(number)
@@ -50,8 +66,7 @@ impl Column {
       .real {
         var number = 0.0
         if !cell.missing {
-          let n = squ_parse_real(data, cell.start, cell.end) else { return false }
-          if !is_finite(n) { return false }
+          let n = parse_f64_range(data, cell.start, cell.end) else { return false }
           number = n
         }
         (inout self.reals).push(number)
@@ -67,9 +82,26 @@ impl Column {
     true
   }
 
-  fn number(ref self, i: USize) fails String -> F64 {
-    if self.kind == Kind.real { return self.reals[i] }
-    let x = self.integers[i]
+  // A dense page or batch has no per-row validity decisions to make.
+  pub(pkg) fn append_present(inout self, count: USize) {
+    if self.present.is_empty() { self.present = Bytes.filled(count, 1u8); return }
+    self.present.reserve(count)
+    for _ in 0usize..count { self.present.push(1u8) }
+  }
+
+  // Called only on numeric columns, after testing the validity byte.
+  pub(pkg) fn number(ref self, i: USize) fails String -> F64 {
+    measurement!(self, i, self.kind == Kind.real)
+  }
+}
+
+// Resolve the column kind once per group operation and keep checked integer
+// conversions on the same path as stream measurements.
+macro measurement(col, i, real) {
+  if $real {
+    $col.reals[$i]
+  } else {
+    let x = $col.integers[$i]
     if x < -9007199254740991 || x > 9007199254740991 {
       fail "integer exceeds safe chart precision, use sum_int"
     }
@@ -86,12 +118,49 @@ struct Field {
   next: USize
 }
 
-// Scalar fields parse directly from the input. Only headers and stored text
-// need a string. Doubled quotes cannot be valid numbers or booleans.
+// One bounded table per parse, shared across columns. Check the full field
+// before reusing an entry, even if the lengths and sampled bytes agree.
+const TEXT_SLOTS: USize = 32usize
+
+struct TextEntry {
+  start: USize
+  width: USize
+  value: String
+}
+
+struct TextCache {
+  slots: List[TextEntry]
+  misses: USize
+}
+
 impl Field {
+  fn cached_text(ref self, ref data: String, inout cache: TextCache) -> String {
+    // Compare the encoded bytes so a hit also saves decoding doubled quotes.
+    // Stop probing after 64 excess misses on high-cardinality inputs.
+    if cache.misses >= 64usize { return self.text(data) }
+    let len = self.end - self.start
+    if len == 0usize { return "" }
+    if len > 64usize { return self.text(data) }
+    let last = self.end - 1usize
+    let a = to_usize(data.byte_at(last))
+    let b = if len > 1usize { to_usize(data.byte_at(last - 1usize)) } else { 0usize }
+    let slot = ((a + (b << 4usize)) ^ to_usize(data.byte_at(self.start))) & (TEXT_SLOTS - 1usize)
+    if cache.slots.is_empty() {
+      cache.slots = List.filled(TEXT_SLOTS, TextEntry(start: 0usize, width: 0usize, value: ""))
+    }
+    if self.equals_at(data, data, cache.slots[slot].start, cache.slots[slot].width) {
+      if cache.misses > 0usize { cache.misses -= 1usize }
+      return cache.slots[slot].value
+    }
+    cache.misses += 1usize
+    let value = self.text(data)
+    cache.slots[slot] = TextEntry(start: self.start, width: len, value: value)
+    value
+  }
+
   fn text(ref self, ref data: String) -> String {
-    if !self.escaped { return data.slice(self.start, self.end) }
-    var decoded = Bytes.empty()
+    if !self.escaped { return data[self.start..self.end] }
+    var decoded = Bytes.with_capacity(self.end - self.start)
     var pos = self.start
     while pos < self.end {
       let byte = data.byte_at(pos)
@@ -103,31 +172,15 @@ impl Field {
   }
 
   fn equals(ref self, ref data: String, ref literal: String) -> Bool {
-    if self.end - self.start != literal.len() { return false }
-    for i in 0usize..literal.len() {
-      if data.byte_at(self.start + i) != literal.byte_at(i) { return false }
-    }
-    true
+    self.equals_at(data, literal, 0usize, literal.len())
   }
 
-  fn integer(ref self, ref data: String) -> Option[Int] {
-    if self.start == self.end { return Option.none }
-    var i = self.start
-    let sign = data.byte_at(i)
-    let negative = sign == 45u8
-    if negative || sign == 43u8 { i += 1usize }
-    if i == self.end { return Option.none }
-    var magnitude = 0u64
-    while i < self.end {
-      let b = data.byte_at(i)
-      if b < 48u8 || b > 57u8 || magnitude > 922337203685477580u64 { return Option.none }
-      magnitude = magnitude * 10u64 + to_u64(b - 48u8)
-      i += 1usize
+  fn equals_at(ref self, ref data: String, ref other: String, start: USize, width: USize) -> Bool {
+    if self.end - self.start != width { return false }
+    for i in 0usize..width {
+      if data.byte_at(self.start + i) != other.byte_at(start + i) { return false }
     }
-    if negative && magnitude == 9223372036854775808u64 { return Option.some(Int.min) }
-    if magnitude > 9223372036854775807u64 { return Option.none }
-    if negative { return Option.some(0 - to_int(magnitude)) }
-    Option.some(to_int(magnitude))
+    true
   }
 }
 
@@ -139,9 +192,18 @@ fn field(ref data: String, offset: USize, delimiter: U8) fails String -> Field {
   var pos = start
   var escaped = false
   var closed = false
+  // Input is capped at MAX_INPUT, so this addition fits even on wasm32.
+  let limit = start + MAX_TEXT
+  // ASCII above both the delimiter and the quote cannot be a NUL,
+  // a line ending, or part of a UTF-8 sequence.
+  let plain_after = if delimiter > 34u8 { delimiter } else { 34u8 }
   while pos < n {
-    if pos - start > MAX_FIELD { fail "field too large" }
+    if pos > limit { fail "field too large" }
     let c = data.byte_at(pos)
+    if c > plain_after && c < 128u8 {
+      pos += 1usize
+      continue
+    }
     if c == 0u8 { fail "NUL at byte {pos}" }
     if !quoted && (c == delimiter || c == 10u8 || c == 13u8) { break }
     if c == 34u8 {
@@ -162,7 +224,7 @@ fn field(ref data: String, offset: USize, delimiter: U8) fails String -> Field {
     }
     pos += width
   }
-  if pos - start > MAX_FIELD { fail "field too large" }
+  if pos > limit { fail "field too large" }
   if quoted && !closed { fail "unterminated field at byte {offset}" }
   let missing = !quoted && pos == start
   let end = pos
@@ -183,16 +245,361 @@ fn field(ref data: String, offset: USize, delimiter: U8) fails String -> Field {
   Field(start: start, end: end, escaped: escaped, missing: missing, more: more, next: pos)
 }
 
+// Consecutive row ids need only an offset and a length. A selection
+// with gaps shares its ordered index across slices instead.
+pub(pkg) struct Rows {
+  ids: List[USize]
+  start: USize
+  size: USize
+}
+
+// Resolve an absolute position after accounting for any slice offset.
+macro row_id(ids, dense, pos) {
+  if $dense { $pos } else { $ids[$pos] }
+}
+
+impl Rows {
+  pub(pkg) fn dense(count: USize) -> Rows {
+    Rows(ids: List.empty(), start: 0usize, size: count)
+  }
+
+  pub(pkg) fn selected(ids: List[USize]) -> Rows {
+    let n = ids.len()
+    Rows(ids: ids, start: 0usize, size: n)
+  }
+
+  pub(pkg) fn len(ref self) -> USize { self.size }
+
+  pub(pkg) fn is_dense(ref self) -> Bool { self.ids.is_empty() }
+
+  // Callers iterate within the view or check the requested offset first.
+  @inline(always)
+  pub(pkg) fn at(ref self, offset: USize) -> USize {
+    let pos = self.start + offset
+    row_id!(self.ids, self.is_dense(), pos)
+  }
+}
+
+/// One typed key in a stable multi-key ordering.
+pub enum Order {
+  ascending(String)
+  descending(String)
+}
+
+struct SortField {
+  column: USize
+  descending: Bool
+}
+
+// Compare one resolved key. Nulls sort after present values in either
+// direction; equal values (including -0.0 and 0.0) fall through to the
+// next key. DataFrame real columns hold finite values only.
+fn compare_key(ref col: Column, a: USize, b: USize, descending: Bool) -> Int {
+  let a_missing = col.present[a] == 0u8
+  let b_missing = col.present[b] == 0u8
+  if a_missing || b_missing {
+    if a_missing == b_missing { return 0 }
+    if a_missing { return 1 }
+    return -1
+  }
+  let value = match col.kind {
+    .text {
+      let x = ref col.strings[a]
+      let y = ref col.strings[b]
+      if x < y { -1 } else if y < x { 1 } else { 0 }
+    }
+    .integer {
+      let x = col.integers[a]
+      let y = col.integers[b]
+      if x < y { -1 } else if y < x { 1 } else { 0 }
+    }
+    .real {
+      let x = col.reals[a]
+      let y = col.reals[b]
+      if x < y { -1 } else if y < x { 1 } else { 0 }
+    }
+    .boolean {
+      let x = col.flags[a]
+      let y = col.flags[b]
+      if x == y { 0 } else if !x { -1 } else { 1 }
+    }
+  }
+  if descending { 0 - value } else { value }
+}
+
+/// An ordered selection of rows over shared typed columns.
 pub struct DataFrame {
   pub(pkg) names: List[String]
   pub(pkg) columns: List[Column]
-  pub(pkg) rows: List[USize]
+  pub(pkg) rows: Rows
 }
 
+// Resolve requested names against the complete source schema once. The
+// mask drives decoding in file order. Positions retain the caller's order.
+pub(pkg) struct Projection {
+  names: List[String]
+  mask: Bytes
+  order: List[USize]
+}
+
+impl Projection {
+  pub(pkg) fn all() -> Projection {
+    Projection(names: List.empty(), mask: Bytes.empty(), order: List.empty())
+  }
+
+  pub(pkg) fn check(ref names: List[String], ref source: String) fails String -> Unit {
+    if names.is_empty() || names.len() > MAX_COLUMNS { fail "invalid {source} column selection" }
+  }
+
+  pub(pkg) fn resolve(ref names: List[String], ref positions: Map[String, USize],
+    ref source: String) fails String -> Projection {
+    if names.is_empty() { return Projection.all() }
+    var mask = Bytes.filled(positions.len(), 0u8)
+    var order: List[USize] = List.with_capacity(names.len())
+    for name in names {
+      let i = positions.get(name) else { fail "unknown {source} column" }
+      if mask[i] != 0u8 { fail "duplicate {source} column" }
+      mask[i] = 1u8
+      order.push(i)
+    }
+    Projection(names: names, mask: mask, order: order)
+  }
+
+  pub(pkg) fn keeps(ref self, i: USize) -> Bool {
+    self.mask.is_empty() || self.mask[i] != 0u8
+  }
+
+  pub(pkg) fn apply(ref self, ref frame: DataFrame) -> DataFrame {
+    if self.order.is_empty() { return frame }
+    var columns: List[Column] = List.with_capacity(self.order.len())
+    for i in self.order { columns.push(frame.columns[i]) }
+    DataFrame(names: self.names, columns: columns, rows: frame.rows)
+  }
+}
+
+// Keep the first row inline until a second row needs an index.
+struct GroupRows {
+  first: USize
+  ids: List[USize]
+}
+
+/// Row partitions ordered by the first appearance of each non-null key.
 pub struct Groups {
   frame: DataFrame
   keys: List[String]
-  members: List[List[USize]]
+  members: List[GroupRows]
+}
+
+// Grouping and joins each index one key type. Keep numbers native and
+// format labels only when a new group is created.
+pub(pkg) struct KeyIndex {
+  // A join validates both kinds before building or probing the index.
+  is_text: Bool
+  is_int: Bool
+  text: Map[String, USize]
+  numbers: Map[Int, USize]
+  // A join must retain each chain head even when the key fits the small index.
+  labels: List[String]
+  heads: [USize; SMALL_GROUPS]
+}
+
+macro numeric_key(col, row, integer) {
+  if $integer { $col.integers[$row] } else if $col.flags[$row] { 1 } else { 0 }
+}
+
+// Scan a handful of repeating keys directly. Promote to a hash table
+// only on the ninth distinct key.
+const SMALL_GROUPS: USize = 8usize
+
+// Existing small groups always have an index, so append immediately
+// and continue the row loop. Otherwise return the existing or new slot.
+macro append_or_find_group(index, keys, key, n, members, row) {
+  if $n <= SMALL_GROUPS {
+    var slot = 0usize
+    while slot < $n && $keys[slot] != $key { slot += 1usize }
+    if slot < $n {
+      (inout $members[slot].ids).push($row)
+      continue
+    }
+    if slot == SMALL_GROUPS {
+      for k in 0usize..SMALL_GROUPS { $index.set($keys[k], k) }
+      $index.set($key, slot)
+    }
+    slot
+  } else if $n == MAX_GROUPS {
+    // At the limit, accept existing keys without growing the map.
+    $index.get($key).unwrap_or($n)
+  } else {
+    $index.get_or_insert($key, $n)
+  }
+}
+
+fn text_slot(ref keys: List[String], ref key: String) -> USize {
+  for id in 0usize..keys.len() { if keys[id] == key { return id } }
+  keys.len()
+}
+
+// Count distinct keys in the prefix already indexed. On high-cardinality
+// input, skip repeated hash-table growth. Only the bucket array is sized
+// speculatively, capped at twice MAX_GROUPS entries even for a large join.
+pub(pkg) const INDEX_SAMPLE: USize = 2048usize
+
+impl KeyIndex {
+  pub(pkg) fn reserve_dense(inout self, size: USize) {
+    if size <= INDEX_SAMPLE * 2usize { return }
+    let hint = if size < MAX_GROUPS { size } else { MAX_GROUPS }
+    if self.text.len() >= INDEX_SAMPLE / 2usize { self.text.rehash(hint * 2usize) }
+    if self.numbers.len() >= INDEX_SAMPLE / 2usize { self.numbers.rehash(hint * 2usize) }
+  }
+
+  pub(pkg) fn new(kind: Kind) -> KeyIndex {
+    KeyIndex(is_text: kind == Kind.text, is_int: kind == Kind.integer,
+      text: Map.empty(), numbers: Map.empty(), labels: List.empty(), heads: [0usize; SMALL_GROUPS])
+  }
+
+  pub(pkg) fn lookup(ref self, ref col: Column, row: USize, missing: USize) -> USize {
+    if col.present[row] == 0u8 { return missing }
+    if self.is_text {
+      if self.labels.is_empty() { return self.text.get(col.strings[row]).unwrap_or(missing) }
+      let id = text_slot(self.labels, col.strings[row])
+      return if id < self.labels.len() { self.heads[id] } else { missing }
+    }
+    self.numbers.get(numeric_key!(col, row, self.is_int)).unwrap_or(missing)
+  }
+
+  // Replace only the head. The caller links it to the previous row.
+  pub(pkg) fn insert(inout self, ref col: Column, row: USize, value: USize) -> Option[USize] {
+    if !self.is_text {
+      return self.numbers.insert(numeric_key!(col, row, self.is_int), value)
+    }
+    if self.text.is_empty() {
+      let id = text_slot(self.labels, col.strings[row])
+      if id < self.labels.len() {
+        let old = self.heads[id]
+        self.heads[id] = value
+        return Option.some(old)
+      }
+      if id < SMALL_GROUPS {
+        self.heads[id] = value
+        self.labels.push(col.strings[row])
+        return Option.none
+      }
+      for i in 0usize..SMALL_GROUPS { self.text.set(self.labels[i], self.heads[i]) }
+      self.labels = List.empty()
+    }
+    self.text.insert(col.strings[row], value)
+  }
+}
+
+// Resolve the type before the row to preserve error precedence. Read only
+// the selected field instead of retaining all of the column's buffers.
+macro read_cell(frame, name, row, kind, field) {
+  {
+    let col = text_slot($frame.names, $name)
+    if col == $frame.names.len() { fail "unknown column" }
+    let column = ref $frame.columns[col]
+    match column.kind {
+      .$kind {}
+      _ { fail "wrong column type" }
+    }
+    let rows = ref $frame.rows
+    if $row >= rows.size { fail "row out of bounds" }
+    let i = rows.at($row)
+    if column.present[i] == 0u8 { return Option.none }
+    Option.some(column.$field[i])
+  }
+}
+
+macro matches_value(present, values, row, expected) {
+  $present[$row] != 0u8 && $values[$row] == $expected
+}
+
+// Translate a checked signed interval to unsigned offsets from its
+// lower bound. Wrapping subtraction handles ranges that cross zero.
+macro matches_integer(present, values, row, start, span) {
+  {
+    let x = to_u64($values[$row])
+    wrapping_sub(x, $start) <= $span && $present[$row] != 0u8
+  }
+}
+
+macro matches_interval(present, values, row, low, high) {
+  {
+    let x = $values[$row]
+    $present[$row] != 0u8 && x >= $low && x <= $high
+  }
+}
+
+// Share the columns and move the selected row index directly into the view.
+macro make_view(frame, index) {
+  DataFrame(names: $frame.names, columns: $frame.columns, rows: $index)
+}
+
+// Reuse the entire row index for a range already checked by the caller.
+macro subview(frame, offset, size) {
+  make_view!($frame, Rows(ids: $frame.rows.ids, start: $frame.rows.start + $offset, size: $size))
+}
+
+// Limit the initial row index estimate and the single-rule prefix size.
+const SHORT_PREFIX: USize = 64usize
+
+// Dispatch once. In either case the predicate sees the column row id.
+macro visit_rows(input, begin, stop, row, body) {
+  {
+    let end = $input.start + $stop
+    if $input.is_dense() {
+      for $row in $input.start + $begin..end { $body }
+    } else {
+      for j in $input.start + $begin..end {
+        let $row = $input.ids[j]
+        $body
+      }
+    }
+  }
+}
+
+// When a second run starts, copy the first run and reserve a slot
+// for the new match.
+fn index_run(ref input: Rows, first: USize, count: USize, inout rows: List[USize]) {
+  // Leading misses and at least one gap cannot be part of the result.
+  let available = input.size - first - 1usize
+  let hint = if count < SHORT_PREFIX { SHORT_PREFIX } else { count + 1usize }
+  let capacity = if hint < available { hint } else { available }
+  rows.reserve(capacity)
+  visit_rows!(input, first, first + count, id, rows.push(id))
+}
+
+// Until a gap appears, all matches are a slice of the input view.
+// Allocate an index only when another match follows that gap.
+macro select_row(input, first, n, gap, rows, row, accept) {
+  if $accept {
+    if $gap {
+      if $rows.is_empty() { index_run($input, $first, $n, inout $rows) }
+      $rows.push($row)
+    } else {
+      $n += 1usize
+    }
+  } else if $n == 0usize {
+    $first += 1usize
+  } else {
+    $gap = true
+  }
+}
+
+macro filter_rows(frame, row, accept) {
+  {
+    let input = ref $frame.rows
+    if input.size == 0usize { return $frame }
+    var first = 0usize
+    var n = 0usize
+    var gap = false
+    var chosen: List[USize] = List.empty()
+    visit_rows!(input, 0usize, input.size, $row,
+      select_row!(input, first, n, gap, chosen, $row, $accept))
+    if n == input.size { return $frame }
+    if chosen.is_empty() { return $frame.slice(first, n) }
+    $frame.view(chosen)
+  }
 }
 
 impl DataFrame {
@@ -208,12 +615,12 @@ impl DataFrame {
 
   fn parse_delimited(ref data: String, ref schema: List[Kind], delimiter: U8) fails String -> DataFrame {
     let width = schema.len()
-    if width == 0usize || width > 1024usize { fail "expected 1 to 1024 columns" }
+    if width == 0usize || width > MAX_COLUMNS { fail "expected 1 to {MAX_COLUMNS} columns" }
     if data.len() > MAX_INPUT { fail "delimited input too large" }
-    var names: List[String] = List.empty()
-    var columns: List[Column] = List.empty()
-    var rows: List[USize] = List.empty()
-    var seen: Map[String, Bool] = Map.empty()
+    var names: List[String] = List.with_capacity(width)
+    var columns: List[Column] = List.with_capacity(width)
+    var row = 0usize
+    var seen: Set[String] = Set.with_capacity(width)
     var pos = 0usize
     if data.len() >= 3usize && data.byte_at(0usize) == 239u8 && data.byte_at(1usize) == 187u8 && data.byte_at(2usize) == 191u8 {
       pos = 3usize
@@ -222,27 +629,41 @@ impl DataFrame {
       let header = field(data, pos, delimiter)?
       pos = header.next
       let name = header.text(data)
-      if name.is_empty() || seen.contains(name) { fail "duplicate or empty header" }
+      if name.is_empty() || !seen.insert(name) { fail "duplicate or empty header" }
       if header.more != (i + 1usize < width) { fail "wrong number of columns" }
-      (inout seen).set(name, true)
       (inout names).push(name)
       (inout columns).push(Column.new(schema[i]))
     }
+    let start = pos
+    var cache = TextCache(slots: List.empty(), misses: 0usize)
     let max_rows = MAX_CELLS / width
     while pos < data.len() {
-      let row = rows.len()
       if row >= max_rows { fail "cell limit exceeded" }
       for j in 0usize..width {
         let cell = field(data, pos, delimiter)?
         pos = cell.next
         if cell.more != (j + 1usize < width) { fail "wrong field count at record {row + 2usize}" }
-        if !(inout columns[j]).append(data, cell) {
+        if !(inout columns[j]).append(data, cell, inout cache) {
           fail "invalid value at record {row + 2usize}, column {j + 1usize}"
         }
       }
-      (inout rows).push(row)
+      row += 1usize
+      // Sample complete rows before reserving space. Cap the extra capacity
+      // across all columns even when later records are much longer.
+      if row == SAMPLE_ROWS {
+        // Even an empty record consumes its line terminator.
+        let estimate = (data.len() - pos) / ((pos - start) / SAMPLE_ROWS)
+        let budget = RESERVE_CELLS / width
+        let extra = if estimate < budget { estimate } else { budget }
+        if extra > 64usize {
+          for i in 0usize..width {
+            columns[i].reserve_values(extra)
+            columns[i].present.reserve(extra)
+          }
+        }
+      }
     }
-    DataFrame(names: names, columns: columns, rows: rows)
+    DataFrame(names: names, columns: columns, rows: Rows.dense(row))
   }
 
   @cfg(target_os = "linux")
@@ -272,147 +693,203 @@ impl DataFrame {
   pub fn len(ref self) -> USize { self.rows.len() }
   pub fn names(ref self) -> List[String] { self.names }
 
-  fn find(ref self, name: String) fails String -> Column {
+  /// Select distinct named columns in order and share the current rows.
+  pub fn select_columns(ref self, ref names: List[String]) fails String -> DataFrame {
+    Projection.check(names, "DataFrame")?
+    var positions: Map[String, USize] = Map.with_capacity(self.names.len())
+    for i in 0usize..self.names.len() { positions.set(self.names[i], i) }
+    let plan = Projection.resolve(names, positions, "DataFrame")?
+    plan.apply(self)
+  }
+
+  fn position(ref self, ref name: String) fails String -> USize {
     for i in 0usize..self.names.len() {
-      if self.names[i] == name { return self.columns[i] }
+      if self.names[i] == name { return i }
     }
     fail "unknown column"
   }
 
-  pub fn kind(ref self, name: String) fails String -> Kind {
-    let col = self.find(name)?
-    col.kind
+  pub(pkg) fn find(ref self, ref name: String) fails String -> Column {
+    let i = self.position(name)?
+    self.columns[i]
   }
 
-  fn of_kind(ref self, name: String, kind: Kind) fails String -> Column {
+  pub fn kind(ref self, name: String) fails String -> Kind {
+    let i = self.position(name)?
+    self.columns[i].kind
+  }
+
+  fn typed_position(ref self, ref name: String, kind: Kind) fails String -> USize {
+    let i = self.position(name)?
+    if self.columns[i].kind != kind { fail "wrong column type" }
+    i
+  }
+
+  fn numeric(ref self, ref name: String) fails String -> Column {
     let col = self.find(name)?
-    if col.kind != kind { fail "wrong column type" }
+    if col.kind != Kind.integer && col.kind != Kind.real { fail "expected numeric column" }
     col
   }
 
   pub fn text(ref self, name: String, row: USize) fails String -> Option[String] {
-    let col = self.of_kind(name, Kind.text)?
-    if row >= self.rows.len() { fail "row out of bounds" }
-    let i = self.rows[row]
-    if col.present[i] == 0u8 { return Option.none }
-    Option.some(col.strings[i])
+    read_cell!(self, name, row, text, strings)
   }
 
   pub fn integer(ref self, name: String, row: USize) fails String -> Option[Int] {
-    let col = self.of_kind(name, Kind.integer)?
-    if row >= self.rows.len() { fail "row out of bounds" }
-    let i = self.rows[row]
-    if col.present[i] == 0u8 { return Option.none }
-    Option.some(col.integers[i])
+    read_cell!(self, name, row, integer, integers)
   }
 
   pub fn real(ref self, name: String, row: USize) fails String -> Option[F64] {
-    let col = self.of_kind(name, Kind.real)?
-    if row >= self.rows.len() { fail "row out of bounds" }
-    let i = self.rows[row]
-    if col.present[i] == 0u8 { return Option.none }
-    Option.some(col.reals[i])
+    read_cell!(self, name, row, real, reals)
   }
 
   pub fn boolean(ref self, name: String, row: USize) fails String -> Option[Bool] {
-    let col = self.of_kind(name, Kind.boolean)?
-    if row >= self.rows.len() { fail "row out of bounds" }
-    let i = self.rows[row]
-    if col.present[i] == 0u8 { return Option.none }
-    Option.some(col.flags[i])
+    read_cell!(self, name, row, boolean, flags)
   }
 
+  // Decoders call this only after accepting every column of the batch.
+  pub(pkg) fn append_rows(inout self, count: USize) {
+    self.rows.size += count
+  }
+
+  @inline(always)
   fn view(ref self, rows: List[USize]) -> DataFrame {
-    DataFrame(names: self.names, columns: self.columns, rows: rows)
+    make_view!(self, Rows.selected(rows))
+  }
+
+  /// Share at most count rows starting at offset in the current view.
+  /// Offsets past the end produce an empty frame with the same schema.
+  pub fn slice(ref self, offset: USize, count: USize) -> DataFrame {
+    let n = self.len()
+    if offset >= n || count == 0usize { return make_view!(self, Rows.dense(0usize)) }
+    let size = if count < n - offset { count } else { n - offset }
+    subview!(self, offset, size)
   }
 
   pub fn filter_text(ref self, name: String, value: String) fails String -> DataFrame {
-    let col = self.of_kind(name, Kind.text)?
-    var selected: List[USize] = List.empty()
-    for i in self.rows {
-      if col.present[i] != 0u8 && col.strings[i] == value { (inout selected).push(i) }
-    }
-    self.view(selected)
+    let col = self.typed_position(name, Kind.text)?
+    let present = ref self.columns[col].present
+    let values = ref self.columns[col].strings
+    filter_rows!(self, i, matches_value!(present, values, i, value))
   }
 
   pub fn filter_bool(ref self, name: String, value: Bool) fails String -> DataFrame {
-    let col = self.of_kind(name, Kind.boolean)?
-    var selected: List[USize] = List.empty()
-    for i in self.rows {
-      if col.present[i] != 0u8 && col.flags[i] == value { (inout selected).push(i) }
-    }
-    self.view(selected)
+    let col = self.typed_position(name, Kind.boolean)?
+    let present = ref self.columns[col].present
+    let values = ref self.columns[col].flags
+    filter_rows!(self, i, matches_value!(present, values, i, value))
   }
 
   pub fn filter_null(ref self, name: String, missing: Bool) fails String -> DataFrame {
-    let col = self.find(name)?
-    var selected: List[USize] = List.empty()
-    for i in self.rows {
-      if (col.present[i] == 0u8) == missing { (inout selected).push(i) }
-    }
-    self.view(selected)
+    let col = self.position(name)?
+    let present = ref self.columns[col].present
+    filter_rows!(self, i, (present[i] == 0u8) == missing)
   }
 
   pub fn filter_int(ref self, name: String, low: Int, high: Int) fails String -> DataFrame {
-    let col = self.of_kind(name, Kind.integer)?
+    let col = self.typed_position(name, Kind.integer)?
     if low > high { fail "invalid interval" }
-    var selected: List[USize] = List.empty()
-    for i in self.rows {
-      if col.present[i] != 0u8 && col.integers[i] >= low && col.integers[i] <= high {
-        (inout selected).push(i)
-      }
-    }
-    self.view(selected)
+    let present = ref self.columns[col].present
+    let values = ref self.columns[col].integers
+    let start = to_u64(low)
+    let span = wrapping_sub(to_u64(high), start)
+    filter_rows!(self, i, matches_integer!(present, values, i, start, span))
   }
 
   pub fn filter_real(ref self, name: String, low: F64, high: F64) fails String -> DataFrame {
-    let col = self.of_kind(name, Kind.real)?
+    let col = self.typed_position(name, Kind.real)?
     if !is_finite(low) || !is_finite(high) || low > high { fail "invalid interval" }
-    var selected: List[USize] = List.empty()
-    for i in self.rows {
-      if col.present[i] != 0u8 && col.reals[i] >= low && col.reals[i] <= high {
-        (inout selected).push(i)
+    let present = ref self.columns[col].present
+    let values = ref self.columns[col].reals
+    filter_rows!(self, i, matches_interval!(present, values, i, low, high))
+  }
+
+  /// Return a stable view ordered by the listed keys. Columns and cell
+  /// storage are shared with this frame. Missing values sort last in both
+  /// directions. An empty key list leaves the current row order unchanged.
+  pub fn order_by(ref self, ref keys: List[Order]) fails String -> DataFrame {
+    if keys.is_empty() { return self }
+    var fields: List[SortField] = List.with_capacity(keys.len())
+    for key in keys {
+      match key {
+        .ascending(name) {
+          (inout fields).push(SortField(column: self.position(name)?, descending: false))
+        }
+        .descending(name) {
+          (inout fields).push(SortField(column: self.position(name)?, descending: true))
+        }
       }
     }
-    self.view(selected)
+    let n = self.len()
+    if n < 2usize { return self }
+    var ids: List[USize] = List.with_capacity(n)
+    for pos in 0usize..n { (inout ids).push(self.rows.at(pos)) }
+    let sorted = ids.sort_by(fn(a: USize, b: USize) -> Int {
+      for field in fields {
+        let col = ref self.columns[field.column]
+        let order = compare_key(col, a, b, field.descending)
+        if order != 0 { return order }
+      }
+      0
+    })
+    self.view(sorted)
   }
 
   pub fn group_all(ref self) -> Groups {
-    var keys: List[String] = List.empty()
-    var members: List[List[USize]] = List.empty()
-    (inout keys).push("All")
-    (inout members).push(self.rows)
-    Groups(frame: self, keys: keys, members: members)
+    Groups(frame: self, keys: List.from(["All"]), members: List.empty())
   }
 
   pub fn group_by(ref self, name: String) fails String -> Groups {
     let col = self.find(name)?
     if col.kind == Kind.real { fail "expected a text, integer or boolean key" }
-    var index: Map[String, USize] = Map.empty()
+    var index = KeyIndex.new(col.kind)
+    let is_int = index.is_int
+    let is_text = index.is_text
+    var small = [0; SMALL_GROUPS]
     var keys: List[String] = List.empty()
-    var members: List[List[USize]] = List.empty()
-    for i in self.rows {
+    var members: List[GroupRows] = List.empty()
+    let dense = self.rows.is_dense()
+    let sample_end = self.rows.start + INDEX_SAMPLE
+    for pos in self.rows.start..self.rows.start + self.rows.size {
+      if pos == sample_end { index.reserve_dense(self.rows.size) }
+      let i = row_id!(self.rows.ids, dense, pos)
       if col.present[i] == 0u8 { continue }
-      let key = match col.kind {
-        .text { col.strings[i] }
-        .integer { String.from_int(col.integers[i]) }
-        .boolean { String.from_bool(col.flags[i]) }
-        .real { fail "invalid key" }
+      let n = members.len()
+      let id = if is_text {
+        let key = ref col.strings[i]
+        append_or_find_group!(index.text, keys, key, n, members, i)
+      } else {
+        let key = numeric_key!(col, i, is_int)
+        let slot = append_or_find_group!(index.numbers, small, key, n, members, i)
+        if slot == n && slot < SMALL_GROUPS { small[slot] = key }
+        slot
       }
-      let id = index.get(key).unwrap_or(keys.len())
-      if id == keys.len() {
-        if id >= 262144usize { fail "too many groups" }
-        (inout index).set(key, id)
-        (inout keys).push(key)
-        let bucket: List[USize] = List.empty()
-        (inout members).push(bucket)
+      if id == n {
+        if n == MAX_GROUPS { fail "too many groups" }
+        if is_text {
+          // On promotion the insertion-ordered map already holds all labels.
+          if n < SMALL_GROUPS { keys.push(col.strings[i]) }
+        } else if is_int {
+          keys.push(String.from_int(col.integers[i]))
+        } else {
+          keys.push(String.from_bool(col.flags[i]))
+        }
+        members.push(GroupRows(first: i, ids: List.empty()))
+        if n < SMALL_GROUPS { (inout members[n].ids).push(i) }
+      } else {
+        if members[id].ids.is_empty() {
+          let first = members[id].first
+          (inout members[id].ids).push(first)
+        }
+        (inout members[id].ids).push(i)
       }
-      (inout members[id]).push(i)
     }
+    if is_text && members.len() > SMALL_GROUPS { keys = index.text.keys() }
     Groups(frame: self, keys: keys, members: members)
   }
 }
 
+/// Summary of the non-null measurements in a group or stream window.
 pub struct Metric {
   pub count: USize
   pub sum: F64
@@ -421,30 +898,65 @@ pub struct Metric {
   pub max: F64
 }
 
+// Neumaier summation. Clear the sign bit to compare magnitudes.
+// Keep both parts in scalar locals inside the grouped and rolling scans.
+macro sum_error(a, b, next) {
+  if (f64_bits($a) & 0x7fffffffffffffffu64) >= (f64_bits($b) & 0x7fffffffffffffffu64) {
+    ($a - $next) + $b
+  } else {
+    ($b - $next) + $a
+  }
+}
+
+macro add_compensated(total, correction, value) {
+  let x = $value
+  let next = $total + x
+  let error = sum_error!($total, x, next)
+  $correction += error
+  $total = next
+}
+
+@inline(always)
+pub(pkg) fn sum_roundoff(a: F64, b: F64, next: F64) -> F64 {
+  sum_error!(a, b, next)
+}
+
+// Resolve the dense or selected view once, then skip null entries.
+macro visit_present(bucket, col, i, body) {
+  visit_rows!($bucket, 0usize, $bucket.size, $i, if $col.present[$i] == 0u8 { continue } $body)
+}
+
 impl Groups {
+  // group_all keeps one key and uses the frame directly, even for an
+  // empty frame. Ordinary grouping has one nonempty bucket per key.
+  fn bucket(ref self, k: USize) -> Rows {
+    if self.members.is_empty() { return self.frame.rows }
+    let rows = ref self.members[k]
+    if rows.ids.is_empty() { return Rows(ids: List.empty(), start: rows.first, size: 1usize) }
+    Rows.selected(rows.ids)
+  }
+
   pub fn keys(ref self) -> List[String] { self.keys }
 
   pub fn counts(ref self) -> List[USize] {
-    var out: List[USize] = List.empty()
-    for bucket in self.members { (inout out).push(bucket.len()) }
+    var out: List[USize] = List.with_capacity(self.keys.len())
+    for k in 0usize..self.keys.len() { (inout out).push(self.bucket(k).len()) }
     out
   }
 
   pub fn sum_int(ref self, name: String) fails String -> List[Option[Int]] {
-    let col = self.frame.of_kind(name, Kind.integer)?
-    var out: List[Option[Int]] = List.empty()
-    for bucket in self.members {
+    let pos = self.frame.typed_position(name, Kind.integer)?
+    let col = self.frame.columns[pos]
+    var out: List[Option[Int]] = List.with_capacity(self.keys.len())
+    for k in 0usize..self.keys.len() {
+      let bucket = self.bucket(k)
       var any = false
       var total = 0
-      for i in bucket {
-        if col.present[i] == 0u8 { continue }
-        let x = col.integers[i]
-        if (x > 0 && total > Int.max - x) || (x < 0 && total < Int.min - x) {
-          fail "integer sum overflow"
-        }
-        total += x
+      visit_present!(bucket, col, i,
+        let next = checked_add(total, col.integers[i]) else { fail "integer sum overflow" }
+        total = next;
         any = true
-      }
+      )
       if any { (inout out).push(Option.some(total)) } else { (inout out).push(Option.none) }
     }
     out
@@ -452,28 +964,30 @@ impl Groups {
 
   /// Neumaier summation, min, max and count in one pass over each group.
   pub fn aggregate(ref self, name: String) fails String -> List[Option[Metric]] {
-    let col = self.frame.find(name)?
-    if col.kind != Kind.integer && col.kind != Kind.real { fail "expected numeric column" }
-    var out: List[Option[Metric]] = List.empty()
-    for bucket in self.members {
+    let col = self.frame.numeric(name)?
+    let real = col.kind == Kind.real
+    var out: List[Option[Metric]] = List.with_capacity(self.keys.len())
+    for k in 0usize..self.keys.len() {
+      let bucket = self.bucket(k)
       var n = 0usize
-      var acc = Accumulator(total: 0.0, correction: 0.0)
+      var total = 0.0
+      var correction = 0.0
       var low = 0.0
       var high = 0.0
-      for i in bucket {
-        if col.present[i] == 0u8 { continue }
-        let x = col.number(i)?
-        if n == 0usize || x < low { low = x }
-        if n == 0usize || x > high { high = x }
-        (inout acc).add(x)
+      visit_present!(bucket, col, i,
+        let x = measurement!(col, i, real);
+        if n == 0usize { low = x; high = x }
+        else if x < low { low = x }
+        else if x > high { high = x }
+        add_compensated!(total, correction, x);
         n += 1usize
-      }
+      )
       if n == 0usize {
         (inout out).push(Option.none)
       } else {
-        let total = acc.total + acc.correction
-        if !is_finite(total) { fail "nonfinite aggregate" }
-        let stats = Metric(count: n, sum: total, mean: total / to_f64(n), min: low, max: high)
+        let result = total + correction
+        if !is_finite(result) { fail "nonfinite aggregate" }
+        let stats = Metric(count: n, sum: result, mean: result / to_f64(n), min: low, max: high)
         (inout out).push(Option.some(stats))
       }
     }
@@ -483,19 +997,27 @@ impl Groups {
   /// Pass the original measurements to Charts, preserving medians and p95.
   pub fn dashboard(ref self, name: String, title: String, unit: String) fails String -> Dashboard {
     if self.keys.len() > 4096usize { fail "too many chart categories" }
-    let col = self.frame.find(name)?
-    if col.kind != Kind.integer && col.kind != Kind.real { fail "expected numeric column" }
+    let col = self.frame.numeric(name)?
+    let real = col.kind == Kind.real
     var board = Dashboard.new(title, "", unit)
     var any = false
+    var samples: List[F64] = List.empty()
     for k in 0usize..self.keys.len() {
-      var samples: List[F64] = List.empty()
-      for i in self.members[k] {
-        if col.present[i] == 0u8 { continue }
-        let x = col.number(i)?
-        (inout samples).push(x)
+      let bucket = self.bucket(k)
+      if (real && bucket.is_dense() && bucket.start == 0usize && bucket.size == col.reals.len() &&
+          col.present.find_byte(0u8, 0usize).is_none()) {
+        // The full dense column already has the right representation.
+        // Partitioning mixed data detaches this copy on the first write.
+        samples = col.reals
+      } else {
+        samples.truncate(0usize)
+        visit_present!(bucket, col, i,
+          let x = measurement!(col, i, real);
+          (inout samples).push(x)
+        )
       }
       if samples.len() == 0usize { continue }
-      if !(inout board).add_samples(self.keys[k], name, samples) { fail "invalid chart data" }
+      if !(inout board).add_samples_in_place(self.keys[k], name, inout samples) { fail "invalid chart data" }
       any = true
     }
     if !any { fail "chart has no values" }
@@ -503,6 +1025,7 @@ impl Groups {
   }
 }
 
+/// A typed filter with inclusive numeric bounds.
 pub enum Predicate {
   text(String)
   boolean(Bool)
@@ -511,90 +1034,505 @@ pub enum Predicate {
   missing(Bool)
 }
 
+// The query owns a fixed frame, so a column position remains valid.
+// Keep checked operands here to borrow the text directly in every scan.
+// Missing tests use expected. Other tests use the column's native kind.
 struct Rule {
-  column: Column
-  predicate: Predicate
+  index: USize
+  check_missing: Bool
+  expected: Bool
+  text: String
+  int_low: U64
+  int_span: U64
+  real_low: F64
+  real_high: F64
 }
 
-impl Rule {
-  fn accepts(ref self, i: USize) -> Bool {
-    let valid = self.column.present[i] != 0u8
-    match self.predicate {
-      .missing(value) { !valid == value }
-      .text(value) { valid && self.column.strings[i] == value }
-      .boolean(value) { valid && self.column.flags[i] == value }
-      .integer(low, high) { valid && self.column.integers[i] >= low && self.column.integers[i] <= high }
-      .real(low, high) { valid && self.column.reals[i] >= low && self.column.reals[i] <= high }
+// One 2 KiB stack buffer shared by all rules.
+const BLOCK: USize = 256usize
+
+// Check a handful of rows before scanning a full block of chained filters.
+const FIRST_BLOCK: USize = 4usize
+
+// Compact just the live prefix. The write position never overtakes the read position.
+macro keep_match(rows, kept, row, accept) {
+  if $accept {
+    $rows[$kept] = $row
+    $kept += 1usize
+  }
+}
+
+// The first rule reads dense rows or the input's index directly.
+// Only subsequent rules read survivors from the stack buffer.
+enum BlockSource {
+  dense(USize)
+  indexed(USize)
+  survivors
+}
+
+macro compact_rows(rows, count, row, accept, source, ids) {
+  {
+    var kept = 0usize
+    match $source {
+      .dense(start) {
+        for $row in start..start + $count {
+          keep_match!($rows, kept, $row, $accept)
+        }
+      }
+      .indexed(base) {
+        for j in base..base + $count {
+          let $row = $ids[j]
+          keep_match!($rows, kept, $row, $accept)
+        }
+      }
+      .survivors {
+        for j in 0usize..$count {
+          let $row = $rows[j]
+          keep_match!($rows, kept, $row, $accept)
+        }
+      }
+    }
+    kept
+  }
+}
+
+// Borrow each buffer once before entering a typed loop. The action gets
+// its input and count, the row binding and test, then two loop options.
+macro apply_rule(rule, frame, action, rows, count, option, output) {
+  {
+    let column = ref $frame.columns[$rule.index]
+    let present = ref column.present
+    if $rule.check_missing {
+      let value = $rule.expected
+      $action!($rows, $count, i, (present[i] == 0u8) == value, $option, $output)
+    } else {
+      match column.kind {
+        .text {
+          let values = ref column.strings
+          let value = ref $rule.text
+          $action!($rows, $count, i, matches_value!(present, values, i, value), $option, $output)
+        }
+        .boolean {
+          let values = ref column.flags
+          let value = $rule.expected
+          $action!($rows, $count, i, matches_value!(present, values, i, value), $option, $output)
+        }
+        .integer {
+          let values = ref column.integers
+          let low = $rule.int_low
+          let span = $rule.int_span
+          $action!($rows, $count, i, matches_integer!(present, values, i, low, span), $option, $output)
+        }
+        .real {
+          let values = ref column.reals
+          let low = $rule.real_low
+          let high = $rule.real_high
+          $action!($rows, $count, i, matches_interval!(present, values, i, low, high), $option, $output)
+        }
+      }
     }
   }
 }
 
+macro add_prefix(row, accept, limit, collect, rows, n) {
+  if $accept {
+    if $collect {
+      if $n == 0usize { $rows.reserve($limit) }
+      $rows.push($row)
+    }
+    $n += 1usize
+    if $n == $limit { break }
+  }
+}
+
+macro prefix_rows(input, limit, row, accept, collect, rows) {
+  {
+    var n = 0usize
+    visit_rows!($input, 0usize, $input.size, $row, add_prefix!($row, $accept, $limit, $collect, $rows, n))
+    n
+  }
+}
+
+macro single_row(input, count, row, accept, option, output) {
+  {
+    let $row = $input
+    $accept
+  }
+}
+
+// Search a view by its absolute position. Convert to a relative
+// position only on success. A miss returns the exclusive end.
+macro find_row(input, begin, row, accept, stop, target) {
+  {
+    let end = $input.start + $stop
+    if $input.is_dense() {
+      for $row in $input.start + $begin..end {
+        if ($accept) == $target { return $row - $input.start }
+      }
+    } else {
+      for j in $input.start + $begin..end {
+        let $row = $input.ids[j]
+        if ($accept) == $target { return j - $input.start }
+      }
+    }
+    $stop
+  }
+}
+
+macro check_all(query, row) {
+  {
+    var accepted = true
+    for r in 0usize..$query.rules.len() {
+      let rule = ref $query.rules[r]
+      if !apply_rule!(rule, $query.frame, single_row, $row, _, _, _) {
+        accepted = false
+        break
+      }
+    }
+    accepted
+  }
+}
+
+impl Rule {
+  fn prefix(ref self, ref frame: DataFrame, limit: USize, collect: Bool, inout rows: List[USize]) -> USize {
+    apply_rule!(self, frame, prefix_rows, frame.rows, limit, collect, rows)
+  }
+
+  // Dispatch once per block, then compare the same column for every survivor.
+  fn compact(ref self, ref frame: DataFrame, inout rows: [USize; BLOCK], n: USize, source: BlockSource) -> USize {
+    let ids = ref frame.rows.ids
+    apply_rule!(self, frame, compact_rows, rows, n, source, ids)
+  }
+
+  fn search(ref self, ref frame: DataFrame, begin: USize, stop: USize, target: Bool) -> USize {
+    let input = ref frame.rows
+    // find_byte reads to the end of the buffer. Only a dense suffix
+    // can use it without looking past the current block or slice.
+    if self.check_missing && input.is_dense() {
+      let present = ref frame.columns[self.index].present
+      let first = input.start + begin
+      let wanted = if self.expected == target { 0u8 } else { 1u8 }
+      if begin < stop && present[first] == wanted { return begin }
+      if input.start + stop == present.len() {
+        return present.find_byte(wanted, first).unwrap_or(present.len()) - input.start
+      }
+    }
+    apply_rule!(self, frame, find_row, input, begin, stop, target)
+  }
+}
+
+/// An ordered set of filters evaluated when a result is requested.
 pub struct Query {
   frame: DataFrame
   rules: List[Rule]
 }
 
 impl Query {
-  /// Resolve names once when the query is built. Scanning starts at collect.
+  /// Resolve names once when the query is built. No rows are scanned here.
   pub fn new(ref frame: DataFrame) -> Query {
     Query(frame: frame, rules: List.empty())
   }
 
   pub fn filter(inout self, name: String, predicate: Predicate) fails String -> Unit {
-    let col = self.frame.find(name)?
+    let index = self.frame.position(name)?
+    let kind = self.frame.columns[index].kind
+    var rule = Rule(index: index, check_missing: false, expected: false,
+      text: "", int_low: 0u64, int_span: 0u64, real_low: 0.0, real_high: 0.0)
     let valid = match predicate {
-      .missing(_) { true }
-      .text(_) { col.kind == Kind.text }
-      .boolean(_) { col.kind == Kind.boolean }
-      .integer(low, high) { col.kind == Kind.integer && low <= high }
-      .real(low, high) { col.kind == Kind.real && is_finite(low) && is_finite(high) && low <= high }
+      .missing(value) {
+        rule.check_missing = true
+        rule.expected = value
+        true
+      }
+      .text(value) {
+        rule.text = value
+        kind == Kind.text
+      }
+      .boolean(value) {
+        rule.expected = value
+        kind == Kind.boolean
+      }
+      .integer(low, high) {
+        rule.int_low = to_u64(low)
+        rule.int_span = wrapping_sub(to_u64(high), rule.int_low)
+        kind == Kind.integer && low <= high
+      }
+      .real(low, high) {
+        rule.real_low = low
+        rule.real_high = high
+        kind == Kind.real && is_finite(low) && is_finite(high) && low <= high
+      }
     }
     if !valid { fail "invalid predicate for column" }
-    (inout self.rules).push(Rule(column: col, predicate: predicate))
+    (inout self.rules).push(rule)
   }
 
-  pub fn collect(ref self) -> DataFrame { self.take(self.frame.len()) }
+  // Search in view order. The frame length marks exhausted input.
+  @inline(always)
+  fn next_match(ref self, begin: USize) -> USize {
+    let rules = self.rules.len()
+    if rules == 1usize {
+      return self.rules[0usize].search(self.frame, begin, self.frame.len(), true)
+    }
+    if rules == 0usize { return begin }
+    self.find_result(begin, self.frame.rows.size, true)
+  }
 
-  /// One scan, one output index. Stop as soon as enough rows match.
-  pub fn take(ref self, count: USize) -> DataFrame {
-    if self.rules.len() == 0usize && count >= self.frame.len() { return self.frame }
-    var rows: List[USize] = List.empty()
-    for i in self.frame.rows {
-      if rows.len() >= count { break }
-      var accepted = true
-      for r in 0usize..self.rules.len() {
-        if !self.rules[r].accepts(i) {
-          accepted = false
+  // A true target finds a match, a false target the first rejection.
+  fn find_result(ref self, begin: USize, stop: USize, target: Bool) -> USize {
+    let input = ref self.frame.rows
+    let dense = input.is_dense()
+    let ids = ref input.ids
+    for pos in input.start + begin..input.start + stop {
+      let row = row_id!(ids, dense, pos)
+      if check_all!(self, row) == target { return pos - input.start }
+    }
+    stop
+  }
+
+  fn scan_rows(ref self, begin: USize, need: USize, inout rows: List[USize], collect: Bool) -> USize {
+    var start = begin
+    for i in 0usize..need {
+      let at = self.next_match(start)
+      if at == self.frame.len() { return i }
+      if collect { rows.push(self.frame.rows.at(at)) }
+      start = at + 1usize
+    }
+    need
+  }
+
+  fn select_block(ref self, inout block: [USize; BLOCK], offset: USize, size: USize) -> USize {
+    // Row ids increase strictly, even in a filtered view. If every id in
+    // the block is consecutive, read the first rule's range directly.
+    let base = self.frame.rows.start + offset
+    var source = BlockSource.dense(base)
+    if !self.frame.rows.is_dense() && size > 0usize {
+      let ids = ref self.frame.rows.ids
+      let start = ids[base]
+      // Endpoints alone do not prove density: a gap compensated by a
+      // duplicate elsewhere in the block would silently read wrong rows.
+      // Require every id in the block to be consecutive.
+      var consecutive = true
+      for k in 0usize..size {
+        if ids[base + k] != start + k {
+          consecutive = false
           break
         }
       }
-      if accepted { (inout rows).push(i) }
+      if consecutive {
+        source = BlockSource.dense(start)
+      } else {
+        source = BlockSource.indexed(base)
+      }
     }
-    self.frame.view(rows)
+    var kept = self.rules[0usize].compact(self.frame, inout block, size, source)
+    for r in 1usize..self.rules.len() {
+      if kept == 0usize { break }
+      kept = self.rules[r].compact(self.frame, inout block, kept, BlockSource.survivors)
+    }
+    kept
+  }
+
+  // Copy accepted rows only after a rejection forces us to split the input.
+  fn scan(ref self, limit: USize, collect: Bool, inout rows: List[USize]) -> USize {
+    let input = ref self.frame.rows
+    // A single presence test on dense rows can count matching bytes.
+    // Check at most the requested prefix. If every row passes, take can
+    // share that prefix. Partial results still need ordered row ids.
+    if self.rules.len() == 1usize {
+      let rule = ref self.rules[0usize]
+      if rule.check_missing && input.is_dense() {
+        let present = ref self.frame.columns[rule.index].present
+        let wanted = if rule.expected { 0u8 } else { 1u8 }
+        let hits = present.count_byte_range(wanted, input.start, limit)
+        if hits == limit || (limit == input.size && (!collect || hits == 0usize)) { return hits }
+      }
+    }
+    var block = [0usize; BLOCK]
+    var offset = 0usize
+    var matched = 0usize
+    while offset < input.len() && matched < limit {
+      let need = limit - matched
+      if need == 1usize && limit < input.len() {
+        // The preceding full blocks may still be shared with the input.
+        if collect && matched == offset && matched != 0usize {
+          rows.reserve(limit)
+          for j in 0usize..offset { rows.push(input.at(j)) }
+        }
+        let kept = self.scan_rows(offset, need, inout rows, collect)
+        return matched + kept
+      }
+      var size = input.len() - offset
+      if size > BLOCK { size = BLOCK }
+      if size > need { size = need }
+      let kept = self.select_block(inout block, offset, size)
+      if collect && (matched < offset || kept < size) {
+        if rows.is_empty() && matched + kept != 0usize {
+          // A short result fits one block. For larger results, estimate
+          // from the first survivors and cap speculative space.
+          var remaining = input.len() - offset
+          if remaining > need { remaining = need }
+          if remaining > BLOCK {
+            var blocks = remaining / size
+            if blocks > BLOCK { blocks = BLOCK }
+            remaining = kept * blocks
+          }
+          rows.reserve(matched + remaining)
+          for i in 0usize..matched { rows.push(input.at(i)) }
+        } else {
+          rows.reserve(kept)
+        }
+        for i in 0usize..kept { rows.push(block[i]) }
+      }
+      offset += size
+      matched += kept
+    }
+    matched
+  }
+
+  @inline(always)
+  fn short_prefix(ref self, count: USize) -> Bool {
+    count <= SHORT_PREFIX && count < self.frame.len() && self.rules.len() == 1usize
+  }
+
+  // The caller has handled the single-rule prefix path.
+  @inline(always)
+  fn bounded(ref self, count: USize, collect: Bool, inout rows: List[USize]) -> USize {
+    if count <= 2usize && count < self.frame.len() {
+      return self.scan_rows(0usize, count, inout rows, collect)
+    }
+    let limit = if count < self.frame.len() { count } else { self.frame.len() }
+    self.scan(limit, collect, inout rows)
+  }
+
+  // Test the first rows before preparing the block. Increase the size
+  // gradually so an early match needs only a short scan of each column.
+  fn any_match(ref self) -> Bool {
+    let input = ref self.frame.rows
+    let probe = if input.size < FIRST_BLOCK { input.size } else { FIRST_BLOCK }
+    var offset = self.find_result(0usize, probe, true)
+    if offset < probe { return true }
+    if offset == input.size { return false }
+    var block = [0usize; BLOCK]
+    var limit = SHORT_PREFIX
+    while offset < input.size {
+      let size = if input.size - offset < limit { input.size - offset } else { limit }
+      if self.select_block(inout block, offset, size) != 0usize { return true }
+      offset += size
+      limit = BLOCK
+    }
+    false
+  }
+
+  /// Zero-based position of the first matching row in the query's input view.
+  pub fn position(ref self) -> Option[USize] {
+    let at = self.next_match(0usize)
+    if at == self.frame.len() { return Option.none }
+    Option.some(at)
+  }
+
+  /// Keep every matching row in input order.
+  pub fn collect(ref self) -> DataFrame {
+    self.take(self.frame.rows.size)
+  }
+
+  /// Stop after the first count matches, even partway through a block.
+  pub fn take(ref self, count: USize) -> DataFrame {
+    if count == 0usize { return make_view!(self.frame, Rows.dense(0usize)) }
+    if self.rules.is_empty() {
+      let input = ref self.frame.rows
+      if count >= input.size { return self.frame }
+      return subview!(self.frame, 0usize, count)
+    }
+    if count == 1usize {
+      let at = self.next_match(0usize)
+      if at == self.frame.len() { return make_view!(self.frame, Rows.dense(0usize)) }
+      return make_view!(self.frame, Rows(ids: List.empty(), start: self.frame.rows.at(at), size: 1usize))
+    }
+    if self.short_prefix(count) {
+      var short: List[USize] = List.empty()
+      let hits = self.rules[0usize].prefix(self.frame, count, true, inout short)
+      return make_view!(self.frame, Rows(ids: short, start: 0usize, size: hits))
+    }
+    var rows: List[USize] = List.empty()
+    let n = self.bounded(count, true, inout rows)
+    // An empty index with a positive count denotes a shared prefix.
+    if rows.is_empty() { return self.frame.slice(0usize, n) }
+    make_view!(self.frame, Rows(ids: rows, start: 0usize, size: n))
+  }
+
+  /// Count matches without allocating a list of row indices.
+  @inline(always)
+  pub fn count(ref self) -> USize {
+    let n = self.frame.len()
+    if self.rules.is_empty() { return n }
+    var rows: List[USize] = List.empty()
+    self.scan(n, false, inout rows)
+  }
+
+  /// Stop at the requested match count without building a row index.
+  @inline(always)
+  pub fn count_up_to(ref self, count: USize) -> USize {
+    var rows: List[USize] = List.empty()
+    if count == 0usize { return 0usize }
+    if self.rules.is_empty() { return if count < self.frame.len() { count } else { self.frame.len() } }
+    if count == 1usize {
+      return if self.next_match(0usize) == self.frame.len() { 0usize } else { 1usize }
+    }
+    if self.short_prefix(count) {
+      return self.rules[0usize].prefix(self.frame, count, false, inout rows)
+    }
+    self.bounded(count, false, inout rows)
+  }
+
+  /// Stop after the first match or matching block.
+  @inline(always)
+  pub fn any(ref self) -> Bool {
+    let rules = self.rules.len()
+    if rules == 0usize { return self.frame.len() != 0usize }
+    if rules == 1usize {
+      let end = self.frame.len()
+      return self.rules[0usize].search(self.frame, 0usize, end, true) != end
+    }
+    self.any_match()
+  }
+
+  /// Stop after the first rejection. Empty inputs return true.
+  @inline(always)
+  pub fn all(ref self) -> Bool {
+    if self.rules.len() == 0usize { return true }
+    if self.rules.len() == 1usize {
+      return self.rules[0usize].search(self.frame, 0usize, self.frame.len(), false) == self.frame.len()
+    }
+    self.all_rows()
+  }
+
+  fn all_rows(ref self) -> Bool {
+    let input = ref self.frame.rows
+    // Reject early before scanning a whole block. A successful block
+    // needs no row index because every column sees the same rows.
+    let probe = if input.size < FIRST_BLOCK { input.size } else { FIRST_BLOCK }
+    if self.find_result(0usize, probe, false) < probe { return false }
+    if probe == input.size { return true }
+    var offset = probe
+    var limit = SHORT_PREFIX
+    while offset < input.size {
+      let stop = if input.size - offset < limit { input.size } else { offset + limit }
+      for r in 0usize..self.rules.len() {
+        if self.rules[r].search(self.frame, offset, stop, false) < stop { return false }
+      }
+      offset = stop
+      limit = BLOCK
+    }
+    true
   }
 }
 
+/// Summary of a trailing window within a group.
 pub struct Window {
   pub count: USize
   pub sum: F64
   pub mean: F64
-}
-
-struct Accumulator {
-  total: F64
-  correction: F64
-}
-
-impl Accumulator {
-  fn add(inout self, x: F64) {
-    let next = self.total + x
-    if abs(self.total) >= abs(x) {
-      self.correction += (self.total - next) + x
-    } else {
-      self.correction += (x - next) + self.total
-    }
-    self.total = next
-  }
 }
 
 impl Groups {
@@ -602,36 +1540,40 @@ impl Groups {
   /// but do not contribute to the count or sum. No samples means no value.
   pub fn rolling(ref self, name: String, width: USize) fails String -> List[List[Option[Window]]] {
     if width == 0usize { fail "window must have at least one row" }
-    let col = self.frame.find(name)?
-    if col.kind != Kind.integer && col.kind != Kind.real { fail "expected numeric column" }
-    var result: List[List[Option[Window]]] = List.empty()
-    for bucket in self.members {
-      var values: List[Option[Window]] = List.empty()
-      var acc = Accumulator(total: 0.0, correction: 0.0)
+    let col = self.frame.numeric(name)?
+    let real = col.kind == Kind.real
+    var result: List[List[Option[Window]]] = List.with_capacity(self.keys.len())
+    for k in 0usize..self.keys.len() {
+      let bucket = self.bucket(k)
+      var values: List[Option[Window]] = List.with_capacity(bucket.len())
+      var total = 0.0
+      var correction = 0.0
       var count = 0usize
-      for j in 0usize..bucket.len() {
-        if j >= width {
-          let old = bucket[j - width]
+      let dense = bucket.is_dense()
+      for pos in bucket.start..bucket.start + bucket.size {
+        if pos - bucket.start >= width {
+          let old = row_id!(bucket.ids, dense, pos - width)
           if col.present[old] != 0u8 {
             count -= 1usize
             if count == 0usize {
-              acc = Accumulator(total: 0.0, correction: 0.0)
+              total = 0.0
+              correction = 0.0
             } else {
-              let x = col.number(old)?
-              (inout acc).add(0.0 - x)
+              let x = measurement!(col, old, real)
+              add_compensated!(total, correction, 0.0 - x)
             }
           }
         }
-        let i = bucket[j]
+        let i = row_id!(bucket.ids, dense, pos)
         if col.present[i] != 0u8 {
-          let x = col.number(i)?
-          (inout acc).add(x)
+          let x = measurement!(col, i, real)
+          add_compensated!(total, correction, x)
           count += 1usize
         }
         if count == 0usize {
           (inout values).push(Option.none)
         } else {
-          let sum = acc.total + acc.correction
+          let sum = total + correction
           if !is_finite(sum) { fail "nonfinite window" }
           let w = Window(count: count, sum: sum, mean: sum / to_f64(count))
           (inout values).push(Option.some(w))

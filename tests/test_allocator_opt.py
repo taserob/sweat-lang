@@ -1,6 +1,6 @@
 """Verify zero-libc slab allocator optimizations on x86-64 Linux:
-1. 64-bit `rep stosq` exact zero-initialization across all slab classes (16..2048)
-   and large cached mmap blocks (4 KiB..256 KiB), in both single-threaded and
+1. Exact zero-initialization with direct and repeated stores across all slab classes (16..2048)
+   and large cached mmap blocks (4 KiB..520 KiB), in both single-threaded and
    multi-threaded builds.
 2. Kernel-zeroed fresh-carved block (`0xdeadf00e`) zero-init on both TLS fast pop
    and global slab freelist pop after thread exit.
@@ -24,14 +24,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
-SINGLE_THREAD_PROGRAM = r'''module main
-
-use std.rt (
-  heap_alloc, heap_free, heap_live_count, heap_alloc_count, heap_free_count,
-  int_from_ptr, load_u8, load_u64, store_u8, to_u8
-)
-
-fn check_all_zero(p: RawPtr, n: USize) unsafe -> Unit {
+ALLOCATION_CHECKS = r'''fn check_all_zero(p: RawPtr, n: USize) unsafe -> Unit {
   var i = 0usize
   while i + 8usize <= n {
     assert load_u64(p, i) == 0u64
@@ -52,7 +45,121 @@ fn poison_all(p: RawPtr, n: USize, seed: USize) unsafe -> Unit {
   }
 }
 
-test "single-threaded slab classes and boundaries rep stosq zeroing" {
+// Compare each requested size with its independently rounded class.
+// Reuse a fully dirtied block so a partial clear cannot mask a stale tail.
+fn check_slab_sizes() {
+  var width = 16usize
+  for n in 0usize..2049usize {
+    if width < n { width *= 2usize }
+    let bytes = if n == 0usize { 16usize } else { n }
+    unsafe {
+      let p = heap_alloc(width)
+      poison_all(p, width, n)
+      let expected = int_from_ptr(p)
+      heap_free(p)
+      let q = heap_alloc(n)
+      assert int_from_ptr(q) == expected
+      check_all_zero(q, bytes)
+      heap_free(q)
+    }
+  }
+}
+
+// Keep live neighbors around a dirtied block while reusing the same
+// class. A short clear must initialize the tail and stop at the boundary.
+fn check_neighbor_blocks() {
+  for n in [16usize, 32usize, 64usize, 128usize, 256usize] {
+    unsafe {
+      let left = heap_alloc(n)
+      let block = heap_alloc(n)
+      let right = heap_alloc(n)
+      store_u8(left, n - 1usize, 17u8)
+      store_u8(right, 0usize, 93u8)
+      let original = int_from_ptr(block)
+      poison_all(block, n, n)
+      heap_free(block)
+      let reused = heap_alloc(n)
+      assert int_from_ptr(reused) == original
+      check_all_zero(reused, n)
+      assert load_u8(left, n - 1usize) == 17u8 && load_u8(right, 0usize) == 93u8
+      heap_free(right)
+      heap_free(reused)
+      heap_free(left)
+    }
+  }
+}
+
+test "a reused mapping clears every tail and a later larger request" {
+  let base_live = heap_live_count()
+  let full = 8176usize
+  for tail in 0usize..8usize {
+    let short = 4096usize + tail
+    unsafe {
+      let block = heap_alloc(full)
+      let addr = int_from_ptr(block)
+      poison_all(block, full, tail)
+      heap_free(block)
+
+      let middle = heap_alloc(short)
+      assert int_from_ptr(middle) == addr
+      check_all_zero(middle, short)
+      poison_all(middle, short, tail + 1usize)
+      heap_free(middle)
+
+      let whole = heap_alloc(full)
+      assert int_from_ptr(whole) == addr
+      check_all_zero(whole, full)
+      heap_free(whole)
+    }
+  }
+  assert heap_live_count() == base_live
+}
+
+fn check_mapping_bin(width: USize, small: USize, large: USize) {
+  let base_live = heap_live_count()
+  let victim = width / 2usize - 1usize
+  unsafe {
+    // The smallest mapping is in the middle, so
+    // replacing the first or last slot unconditionally would lose a fit.
+    var ptrs: List[USize] = List.empty()
+    for i in 0usize..width {
+      let size = if i == victim { small } else { small + 4096usize }
+      (inout ptrs).push(int_from_ptr(heap_alloc(size)))
+    }
+    let big = heap_alloc(large)
+    let addr = int_from_ptr(big)
+    poison_all(big, large, 7usize)
+    for p in ptrs { heap_free(ptr_from_int(p)) }
+    heap_free(big)
+    // A smaller request must get the replacement at its original base.
+    // Keep all blocks live to catch accidental aliasing or a duplicate slot.
+    var live: List[USize] = List.empty()
+    for i in 0usize..width {
+      let block = heap_alloc(small)
+      let expected = if i == victim { addr } else { ptrs[i] }
+      assert int_from_ptr(block) == expected
+      check_all_zero(block, small)
+      (inout live).push(int_from_ptr(block))
+    }
+    for p in live { heap_free(ptr_from_int(p)) }
+    let whole = heap_alloc(large)
+    assert int_from_ptr(whole) == addr
+    check_all_zero(whole, large)
+    heap_free(whole)
+  }
+  assert heap_live_count() == base_live
+}
+'''
+
+SINGLE_THREAD_PROGRAM = r'''module main
+
+use std.rt (
+  heap_alloc, heap_free, heap_live_count, heap_alloc_count, heap_free_count,
+  int_from_ptr, ptr_from_int, load_u8, load_u64, store_u8, to_u8
+)
+
+''' + ALLOCATION_CHECKS + r'''
+test "single-threaded slab classes and boundaries zeroing" {
   let base_live = heap_live_count()
   let classes: [USize; 8] = [16usize, 32usize, 64usize, 128usize, 256usize, 512usize, 1024usize, 2048usize]
   for c in 0usize..8usize {
@@ -77,26 +184,8 @@ test "single-threaded slab classes and boundaries rep stosq zeroing" {
     }
   }
 
-  let bounds: [USize; 18] = [
-    0usize, 1usize, 7usize, 15usize, 17usize, 31usize, 33usize, 63usize, 65usize,
-    127usize, 129usize, 255usize, 257usize, 511usize, 513usize, 1023usize, 1025usize, 2047usize
-  ]
-  for idx in 0usize..18usize {
-    let req = bounds[idx]
-    let check_n = if req == 0usize { 16usize } else { req }
-    unsafe {
-      let p1 = heap_alloc(req)
-      check_all_zero(p1, check_n)
-      poison_all(p1, check_n, idx + 50usize)
-      let addr1 = int_from_ptr(p1)
-      heap_free(p1)
-
-      let p2 = heap_alloc(req)
-      assert int_from_ptr(p2) == addr1
-      check_all_zero(p2, check_n)
-      heap_free(p2)
-    }
-  }
+  check_slab_sizes()
+  check_neighbor_blocks()
   assert heap_live_count() == base_live
   assert heap_alloc_count() == heap_free_count()
 }
@@ -116,7 +205,7 @@ test "single-threaded large cached blocks rep stosq zeroing" {
       let addr1 = int_from_ptr(p1)
       heap_free(p1)
 
-      // Single-threaded 1-slot cache (BSS_LARGE_PTR) must reuse addr1 and clear RSI-16 bytes.
+      // The matching bin or large slot must reuse addr1 and zero the payload.
       let p2 = heap_alloc(sz)
       assert int_from_ptr(p2) == addr1
       check_all_zero(p2, sz)
@@ -147,6 +236,44 @@ test "single-threaded large cached blocks rep stosq zeroing" {
   assert heap_live_count() == base_live
   assert heap_alloc_count() == heap_free_count()
 }
+
+test "a full serial mapping bin evicts its smallest block" {
+  check_mapping_bin(4usize, 65520usize, 98288usize)
+}
+
+test "single-page mappings stay independent across cache refills and evictions" {
+  let base = heap_live_count()
+  let before = heap_alloc_count()
+  unsafe {
+    var slots = [0usize; 17]
+    for i in 0usize..17usize {
+      let p = heap_alloc(4080usize)
+      check_all_zero(p, 4080usize)
+      store_u8(p, 4079usize, to_u8(i + 1usize))
+      slots[i] = int_from_ptr(p)
+    }
+    // Free enough pages to overflow the bin. Adjacent pages stay live.
+    for i in 0usize..17usize {
+      if i % 2usize == 0usize { heap_free(ptr_from_int(slots[i])) }
+    }
+    for i in 0usize..17usize {
+      if i % 2usize == 0usize {
+        let p = heap_alloc(2049usize)
+        check_all_zero(p, 2049usize)
+        store_u8(p, 2048usize, to_u8(i + 1usize))
+        slots[i] = int_from_ptr(p)
+      }
+    }
+    for i in 0usize..17usize {
+      let p = ptr_from_int(slots[i])
+      let last = if i % 2usize == 0usize { 2048usize } else { 4079usize }
+      assert load_u8(p, last) == to_u8(i + 1usize)
+      heap_free(p)
+    }
+  }
+  assert heap_alloc_count() - before == 26u64
+  assert heap_live_count() == base
+}
 '''
 
 MULTI_THREAD_FRESH_PROGRAM = r'''module main
@@ -157,25 +284,50 @@ use std.rt (
 )
 use std.thread (Thread)
 
-fn check_all_zero(p: RawPtr, n: USize) unsafe -> Unit {
-  var i = 0usize
-  while i + 8usize <= n {
-    assert load_u64(p, i) == 0u64
-    i += 8usize
-  }
-  while i < n {
-    assert load_u8(p, i) == 0u8
-    i += 1usize
+''' + ALLOCATION_CHECKS + r'''
+fn refill_slots(inout slots: [USize; 768], start: USize, end: USize, width: USize) {
+  for i in start..end {
+    unsafe {
+      let p = heap_alloc(width)
+      check_all_zero(p, width)
+      store_u8(p, 0usize, to_u8(i))
+      store_u8(p, width - 1usize, to_u8(i / 256usize + 1usize))
+      slots[i] = int_from_ptr(p)
+    }
   }
 }
 
-fn poison_all(p: RawPtr, n: USize, seed: USize) unsafe -> Unit {
-  var i = 0usize
-  while i < n {
-    let b = to_u8(((i * 37usize + seed * 13usize + 17usize) & 255usize) | 1usize)
-    store_u8(p, i, b)
-    i += 1usize
+fn release_slots(ref slots: [USize; 768], start: USize, end: USize, width: USize) {
+  for i in start..end {
+    unsafe {
+      let p = ptr_from_int(slots[i])
+      assert load_u8(p, 0usize) == to_u8(i)
+      assert load_u8(p, width - 1usize) == to_u8(i / 256usize + 1usize)
+      heap_free(p)
+    }
   }
+}
+
+test "refill after popping past a split keeps live blocks out of later transfers" {
+  let before = heap_live_count()
+  let result = Thread.start(fn() -> Int {
+    check_slab_sizes()
+    check_neighbor_blocks()
+    var slots = [0usize; 768]
+    for width in [16usize, 32usize, 64usize, 128usize, 256usize, 512usize, 1024usize, 2048usize] {
+      refill_slots(inout slots, 0usize, 768usize, width)
+      // Keep the old split live, fill past the cap with different
+      // blocks and request enough to take back several entire batches.
+      release_slots(slots, 0usize, 209usize, width)
+      refill_slots(inout slots, 0usize, 196usize, width)
+      release_slots(slots, 209usize, 768usize, width)
+      refill_slots(inout slots, 196usize, 768usize, width)
+      release_slots(slots, 0usize, 768usize, width)
+    }
+    0
+  }).join()
+  assert result == 0
+  assert heap_live_count() == before
 }
 
 fn worker_fresh_and_dirty(worker_id: Int) -> Int {
@@ -198,7 +350,7 @@ fn worker_fresh_and_dirty(worker_id: Int) -> Int {
     for k in 0usize..200usize {
       unsafe { heap_free(ptr_from_int(ptrs[k])) }
     }
-    // Reallocate 200 dirty (0xdeadf00d) blocks through emit_tls_alloc_fast rep stosq.
+    // Reallocate 200 dirty (0xdeadf00d) blocks through emit_tls_alloc_fast.
     var ptrs2: List[USize] = List.empty()
     for k in 0usize..200usize {
       unsafe {
@@ -332,6 +484,81 @@ test "multi-threaded large mapping bin reuse rep stosq zeroing" {
   assert total == 4 * 26
   assert heap_live_count() == base_live
   assert heap_alloc_count() == heap_free_count()
+}
+
+test "one- and two-page mappings share overflow capacity safely" {
+  let before = heap_live_count()
+  var slots = [0usize; 56]
+  // Saturate the reserve with single pages. Two-page blocks need
+  // space to replace them and can later satisfy either request.
+  for n in [4080usize, 8176usize, 4080usize, 8176usize] {
+    unsafe {
+      for i in 0usize..56usize {
+        let block = heap_alloc(n)
+        check_all_zero(block, n)
+        store_u8(block, n - 1usize, to_u8(i + 1usize))
+        slots[i] = int_from_ptr(block)
+      }
+      for i in 0usize..56usize {
+        let block = ptr_from_int(slots[i])
+        assert load_u8(block, n - 1usize) == to_u8(i + 1usize)
+        heap_free(block)
+      }
+      for i in 0usize..56usize {
+        let block = heap_alloc(n)
+        assert int_from_ptr(block) == slots[i]
+        check_all_zero(block, n)
+      }
+      for p in slots { heap_free(ptr_from_int(p)) }
+    }
+  }
+  assert heap_live_count() == before
+}
+
+test "a full threaded mapping bin evicts its smallest block" {
+  check_mapping_bin(8usize, 262128usize, 393200usize)
+}
+
+test "bounded reuse across the half-megabyte mapping boundary" {
+  let before = heap_live_count()
+  unsafe {
+    // A 512 KiB payload needs 129 pages including its header. Only six
+    // entries may hold these. A 64-page request can use up to 128 pages.
+    let big = 524288usize
+    let half = 64usize * 4096usize - 16usize
+    var saved = [0usize; 7]
+    for i in 0usize..7usize {
+      let block = heap_alloc(big)
+      poison_all(block, big, i)
+      saved[i] = int_from_ptr(block)
+    }
+    let larger = int_from_ptr(heap_alloc(130usize * 4096usize - 16usize))
+    var smaller = [0usize; 2]
+    for i in 0usize..2usize {
+      let block = heap_alloc(128usize * 4096usize - 16usize)
+      poison_all(block, half, i)
+      smaller[i] = int_from_ptr(block)
+    }
+    for p in saved { heap_free(ptr_from_int(p)) }
+    for p in smaller { heap_free(ptr_from_int(p)) }
+    heap_free(ptr_from_int(larger))
+    for p in smaller {
+      let block = heap_alloc(half)
+      assert int_from_ptr(block) == p
+      check_all_zero(block, half)
+    }
+    for i in 0usize..6usize {
+      let block = heap_alloc(big)
+      assert int_from_ptr(block) == saved[i]
+      check_all_zero(block, big)
+    }
+    let last = heap_alloc(130usize * 4096usize - 16usize)
+    assert int_from_ptr(last) == larger
+    heap_free(last)
+    for i in 0usize..6usize { heap_free(ptr_from_int(saved[i])) }
+    for p in smaller { heap_free(ptr_from_int(p)) }
+  }
+  assert heap_live_count() == before
 }
 '''
 
@@ -619,23 +846,23 @@ def check_hello_sizes(compiler: Path, temp: Path):
 
 
 def exercise(compiler: Path, temp: Path):
-    # 1: Pure single-threaded slab & large rep stosq zeroing
+    # 1: Pure single-threaded slab and large zeroing
     st_src = temp / "single_thread_zero.swt"
     st_src.write_text(SINGLE_THREAD_PROGRAM)
     for extra in ([], ["--check-leaks"]):
         p = run_cmd([str(compiler), "test", str(st_src), "--json", *extra], cwd=temp)
         assert p.returncode == 0, ("single-thread", extra, p.returncode, p.stdout, p.stderr)
         res = json.loads(p.stdout)
-        assert res["ok"] and res["passed"] == 2 and res["failed"] == 0, ("single-thread", extra, res)
+        assert res["ok"] and res["passed"] == 5 and res["failed"] == 0, ("single-thread", extra, res)
 
-    # 2: Multi-threaded fresh-carved (0xdeadf00e) & dirty rep stosq zeroing
+    # 2: Multi-threaded fresh-carved (0xdeadf00e) & dirty block zeroing
     mt_src = temp / "multi_thread_fresh.swt"
     mt_src.write_text(MULTI_THREAD_FRESH_PROGRAM)
     for extra in ([], ["--check-leaks"]):
         p = run_cmd([str(compiler), "test", str(mt_src), "--json", *extra], cwd=temp)
         assert p.returncode == 0, ("multi-thread", extra, p.returncode, p.stdout, p.stderr)
         res = json.loads(p.stdout)
-        assert res["ok"] and res["passed"] == 3 and res["failed"] == 0, ("multi-thread", extra, res)
+        assert res["ok"] and res["passed"] == 8 and res["failed"] == 0, ("multi-thread", extra, res)
 
     # 3: Double-free traps (dirty 0xdeadf00d + fresh-carved 0xdeadf00e)
     for name, src in DOUBLE_FREE_CASES.items():
@@ -685,7 +912,7 @@ def main():
         return
     with tempfile.TemporaryDirectory() as temp:
         exercise(args.compiler.resolve(), Path(temp))
-    print("Allocator optimization tests passed (rep stosq zeroing, 0xdeadf00e fresh-carved, "
+    print("Allocator optimization tests passed (slab and mapping zeroing, 0xdeadf00e fresh-carved, "
           "double-free guards, 4x4 half-drain stress [normal/--check-leaks/--race], hello 840B/792B)")
 
 

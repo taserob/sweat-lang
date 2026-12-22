@@ -163,6 +163,22 @@ use std.compress (
   gzip_compress, gzip_decompress, gzip_decompress_with_limits,
   Deflater, Inflater
 )
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_OPENAT: Int = 56
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_OPENAT: Int = 257
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_READ: Int = 63
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_READ: Int = 0
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_WRITE: Int = 64
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_WRITE: Int = 1
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_CLOSE: Int = 3
 
 fn cstr(s: String) unsafe -> RawPtr {{
   let n = str_len(s)
@@ -180,12 +196,12 @@ fn cstr(s: String) unsafe -> RawPtr {{
 fn read_bin(path: String) io -> Bytes {{
   var out: Bytes = Bytes.empty()
   let cp = unsafe {{ cstr(path) }}
-  let fd = unsafe {{ syscall(2, cp, 0, 0) }}
+  let fd = unsafe {{ syscall(SYS_OPENAT, -100, cp, 0, 0) }}
   unsafe {{ heap_free(cp) }}
   if fd < 0 {{ return out }}
   let buf = unsafe {{ heap_alloc(65536usize) }}
   loop {{
-    let n = unsafe {{ syscall(0, fd, buf, 65536) }}
+    let n = unsafe {{ syscall(SYS_READ, fd, buf, 65536) }}
     if n <= 0 {{ break }}
     var i: USize = 0usize
     let nu = to_usize(n)
@@ -197,14 +213,14 @@ fn read_bin(path: String) io -> Bytes {{
   }}
   unsafe {{
     heap_free(buf)
-    let _ = syscall(3, fd, 0, 0)
+    let _ = syscall(SYS_CLOSE, fd, 0, 0)
   }}
   out
 }}
 
 fn write_bin(path: String, ref data: Bytes) io -> Bool {{
   let cp = unsafe {{ cstr(path) }}
-  let fd = unsafe {{ syscall(2, cp, 577, 420) }}
+  let fd = unsafe {{ syscall(SYS_OPENAT, -100, cp, 577, 420) }}
   unsafe {{ heap_free(cp) }}
   if fd < 0 {{ return false }}
   let n = data.len()
@@ -213,12 +229,12 @@ fn write_bin(path: String, ref data: Bytes) io -> Bool {{
   if n > 0usize {{
     let p = unsafe {{ addr_of(data[0usize]) }}
     while off < n {{
-      let w = unsafe {{ syscall(1, fd, ptr_from_int(int_from_ptr(p) + off), n - off) }}
+      let w = unsafe {{ syscall(SYS_WRITE, fd, ptr_from_int(int_from_ptr(p) + off), n - off) }}
       if w <= 0 {{ ok = false; break }}
       off += to_usize(w)
     }}
   }}
-  let _ = unsafe {{ syscall(3, fd, 0, 0) }}
+  let _ = unsafe {{ syscall(SYS_CLOSE, fd, 0, 0) }}
   ok
 }}
 
@@ -562,6 +578,22 @@ fn main() io -> Unit {{
 # =========================================================================
 
 _FILE_IO_HELPERS = """
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_OPENAT: Int = 56
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_OPENAT: Int = 257
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_READ: Int = 63
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_READ: Int = 0
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_WRITE: Int = 64
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_WRITE: Int = 1
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_CLOSE: Int = 3
 fn zt_cstr(s: String) unsafe -> RawPtr {
   let n = str_len(s)
   let p = heap_alloc(n + 1usize)
@@ -578,14 +610,14 @@ fn zt_cstr(s: String) unsafe -> RawPtr {
 fn zt_read_file(path: String) io -> Bytes {
   var out: Bytes = Bytes.empty()
   let cp = unsafe { zt_cstr(path) }
-  let fd = unsafe { syscall(2, cp, 0, 0) }
+  let fd = unsafe { syscall(SYS_OPENAT, -100, cp, 0, 0) }
   unsafe { heap_free(cp) }
   if fd < 0 {
     return out
   }
   let buf = unsafe { heap_alloc(65536usize) }
   loop {
-    let n = unsafe { syscall(0, fd, buf, 65536) }
+    let n = unsafe { syscall(SYS_READ, fd, buf, 65536) }
     if n <= 0 {
       break
     }
@@ -599,14 +631,14 @@ fn zt_read_file(path: String) io -> Bytes {
   }
   unsafe {
     heap_free(buf)
-    let _ = syscall(3, fd, 0, 0)
+    let _ = syscall(SYS_CLOSE, fd, 0, 0)
   }
   out
 }
 
 fn zt_write_file(path: String, ref data: Bytes) io -> Bool {
   let cp = unsafe { zt_cstr(path) }
-  let fd = unsafe { syscall(2, cp, 577, 420) }
+  let fd = unsafe { syscall(SYS_OPENAT, -100, cp, 577, 420) }
   unsafe { heap_free(cp) }
   if fd < 0 {
     return false
@@ -617,7 +649,7 @@ fn zt_write_file(path: String, ref data: Bytes) io -> Bool {
   if n > 0usize {
     let p = unsafe { addr_of(data[0usize]) }
     while off < n {
-      let w = unsafe { syscall(1, fd, ptr_from_int(int_from_ptr(p) + off), n - off) }
+      let w = unsafe { syscall(SYS_WRITE, fd, ptr_from_int(int_from_ptr(p) + off), n - off) }
       if w <= 0 {
         ok = false
         break
@@ -625,7 +657,7 @@ fn zt_write_file(path: String, ref data: Bytes) io -> Bool {
       off += to_usize(w)
     }
   }
-  let _ = unsafe { syscall(3, fd, 0, 0) }
+  let _ = unsafe { syscall(SYS_CLOSE, fd, 0, 0) }
   ok
 }
 """
@@ -1070,6 +1102,26 @@ fn main() io -> Unit {{
 
 SWEAT_IO_HELPERS = """use std.io (println)
 use std.rt (syscall, heap_alloc, heap_free, heap_live_count, str_ptr, str_len, str_from_parts, load_u8, store_u8, addr_of, ptr_from_int, int_from_ptr, to_u8, to_u16, to_u32, to_u64, to_usize, to_int)
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_OPENAT: Int = 56
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_OPENAT: Int = 257
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_READ: Int = 63
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_READ: Int = 0
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_WRITE: Int = 64
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_WRITE: Int = 1
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_CLOSE: Int = 3
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_FCNTL: Int = 25
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_FCNTL: Int = 72
 
 fn t_cstr(s: String) unsafe -> RawPtr {
   let n = str_len(s)
@@ -1087,14 +1139,14 @@ fn t_cstr(s: String) unsafe -> RawPtr {
 fn t_read_file(path: String) io -> Bytes {
   var out: Bytes = Bytes.empty()
   let cp = unsafe { t_cstr(path) }
-  let fd = unsafe { syscall(257, -100, cp, 524288, 0) }
+  let fd = unsafe { syscall(SYS_OPENAT, -100, cp, 524288, 0) }
   unsafe { heap_free(cp) }
   if fd < 0 {
     return out
   }
   let buf = unsafe { heap_alloc(65536usize) }
   loop {
-    let n = unsafe { syscall(0, fd, buf, 65536) }
+    let n = unsafe { syscall(SYS_READ, fd, buf, 65536) }
     if n <= 0 {
       break
     }
@@ -1108,14 +1160,14 @@ fn t_read_file(path: String) io -> Bytes {
   }
   unsafe {
     heap_free(buf)
-    let _ = syscall(3, fd, 0, 0)
+    let _ = syscall(SYS_CLOSE, fd, 0, 0)
   }
   out
 }
 
 fn t_write_file(path: String, ref data: Bytes) io -> Bool {
   let cp = unsafe { t_cstr(path) }
-  let fd = unsafe { syscall(257, -100, cp, 1 | 64 | 512 | 524288, 420) }
+  let fd = unsafe { syscall(SYS_OPENAT, -100, cp, 1 | 64 | 512 | 524288, 420) }
   unsafe { heap_free(cp) }
   if fd < 0 {
     return false
@@ -1126,7 +1178,7 @@ fn t_write_file(path: String, ref data: Bytes) io -> Bool {
   if n > 0usize {
     let p = unsafe { addr_of(data[0usize]) }
     while off < n {
-      let w = unsafe { syscall(1, fd, ptr_from_int(int_from_ptr(p) + off), n - off) }
+      let w = unsafe { syscall(SYS_WRITE, fd, ptr_from_int(int_from_ptr(p) + off), n - off) }
       if w <= 0 {
         ok = false
         break
@@ -1134,7 +1186,7 @@ fn t_write_file(path: String, ref data: Bytes) io -> Bool {
       off += to_usize(w)
     }
   }
-  let _ = unsafe { syscall(3, fd, 0, 0) }
+  let _ = unsafe { syscall(SYS_CLOSE, fd, 0, 0) }
   ok
 }
 
@@ -1194,6 +1246,7 @@ def _make_raw_tar_header(
     prefix: bytes = b"",
     base256_size: bool = False,
     base256_mtime: bool = False,
+    signed_checksum: bool = False,
 ) -> bytes:
     hdr = bytearray(512)
     hdr[0 : min(len(name), 100)] = name[:100]
@@ -1220,7 +1273,7 @@ def _make_raw_tar_header(
     hdr[257 : 257 + len(magic)] = magic
     hdr[263 : 263 + len(version)] = version
     hdr[345 : 345 + min(len(prefix), 155)] = prefix[:155]
-    csum = sum(hdr)
+    csum = sum(memoryview(hdr).cast("b")) if signed_checksum else sum(hdr)
     hdr[148:156] = f"{csum:06o}\x00 ".encode("ascii")
     return bytes(hdr)
 
@@ -1426,6 +1479,13 @@ def test_archive(build_and_run, td):
     )
     open(gpax_path, "wb").write(gpax_raw)
 
+    # Some legacy writers sum signed bytes. Exercise both sides of the checksum field.
+    signed_path = os.path.join(ar_td, "signed.tar")
+    signed_hdr = _make_raw_tar_header("café".encode(), typeflag=b"2",
+                                      linkname="été".encode(), signed_checksum=True)
+    with open(signed_path, "wb") as output:
+        output.write(signed_hdr + b"\x00" * 1024)
+
     # Bad checksum tar
     bad_csum_path = os.path.join(ar_td, "bad_csum.tar")
     bad_hdr = bytearray(_make_raw_tar_header(b"bad.txt", size=3))
@@ -1487,6 +1547,7 @@ fn run_all() io -> Unit {{
   dump_tar("PAX", {_sw_str(pax_path)})
   dump_tar("B256", {_sw_str(b256_path)})
   dump_tar("GPAX", {_sw_str(gpax_path)})
+  dump_tar("SIGNED", {_sw_str(signed_path)})
   dump_tar("BADCSUM", {_sw_str(bad_csum_path)})
   write_sw_tars()
 }}
@@ -1521,6 +1582,7 @@ fn main() io -> Unit {{
         check(f"GPAX:E:from_global.txt|file|5|0||{zlib.crc32(b'12345')&0xffffffff:08x}" in lines, "TAR global PAX 'g' applies to entry 1")
         check(f"GPAX:E:from_x_override.txt|file|4|0||{zlib.crc32(b'abcd')&0xffffffff:08x}" in lines, "TAR per-file PAX 'x' overrides 'g'")
         check(f"GPAX:E:from_global.txt|file|5|0||{zlib.crc32(b'67890')&0xffffffff:08x}" in lines, "TAR global PAX 'g' persists after 'x'")
+        check("SIGNED:E:café|symlink|0|1700000000|été|00000000" in lines, "TAR legacy signed checksum")
         check(any(ln.startswith("BADCSUM:ERR:") for ln in lines), "TAR bad checksum rejected")
         check("LIVE:0" in lines, "TAR interop heap_live_count() == 0")
 
@@ -1938,7 +2000,7 @@ fn count_open_fds() io -> Int {
   var cnt: Int = 0
   var fd: Int = 0
   while fd < 256 {
-    let r = unsafe { syscall(72, fd, 1, 0) }
+    let r = unsafe { syscall(SYS_FCNTL, fd, 1, 0) }
     if r >= 0 {
       cnt += 1
     }
@@ -2368,6 +2430,18 @@ use std.io (println)
 use std.time (monotonic_ns)
 use std.rt (syscall, heap_alloc, heap_free, str_ptr, str_len, load_u8, store_u8, to_int, to_u64, to_usize)
 use std.compress (crc32, adler32, zlib_compress, zlib_decompress, zstd_decompress)
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_OPENAT: Int = 56
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_OPENAT: Int = 257
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_READ: Int = 63
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_READ: Int = 0
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_CLOSE: Int = 3
 
 fn cstr(s: String) unsafe -> RawPtr {{
   let n = str_len(s)
@@ -2382,18 +2456,18 @@ fn cstr(s: String) unsafe -> RawPtr {{
 fn read_bin(path: String) io -> Bytes {{
   var out: Bytes = Bytes.empty()
   let cp = unsafe {{ cstr(path) }}
-  let fd = unsafe {{ syscall(2, cp, 0, 0) }}
+  let fd = unsafe {{ syscall(SYS_OPENAT, -100, cp, 0, 0) }}
   unsafe {{ heap_free(cp) }}
   if fd < 0 {{ return out }}
   let buf = unsafe {{ heap_alloc(65536usize) }}
   loop {{
-    let n = unsafe {{ syscall(0, fd, buf, 65536) }}
+    let n = unsafe {{ syscall(SYS_READ, fd, buf, 65536) }}
     if n <= 0 {{ break }}
     var i: USize = 0usize
     let nu = to_usize(n)
     while i < nu {{ let b = unsafe {{ load_u8(buf, i) }}; (inout out).push(b); i += 1usize }}
   }}
-  unsafe {{ heap_free(buf); let _ = syscall(3, fd, 0, 0) }}
+  unsafe {{ heap_free(buf); let _ = syscall(SYS_CLOSE, fd, 0, 0) }}
   out
 }}
 

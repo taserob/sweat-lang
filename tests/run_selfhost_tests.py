@@ -116,6 +116,114 @@ def test_frontend_growth(td):
           "truncated return type preserves the EOF diagnostic span", result.stderr)
 
 
+def test_operator_precedence(td):
+    # All pairs of ordinary binary operators. Source spans expose the parsed
+    # grouping even when different groupings would evaluate to the same value.
+    groups = ("|", "^", "&", "<< >>", "+ -", "* / %")
+    rank = {op: n for n, group in enumerate(groups) for op in group.split()}
+    declarations = []
+    expected = []
+    for left in rank:
+        for right in rank:
+            expr = f"a {left} b {right} c"
+            declarations.append(f"fn f{len(declarations)}(a: Int, b: Int, c: Int) -> Int {{ {expr} }}")
+            expected.extend([f"a {left} b" if rank[left] >= rank[right] else f"b {right} c", expr])
+    path = os.path.join(td, "operators.swt")
+    source = "\n".join(declarations) + "\n"
+    with open(path, "w") as f:
+        f.write(source)
+    result = run_cmd([SWEAT, "query", "ast", path])
+    nodes = json.loads(result.stdout)["nodes"] if result.returncode == 0 else []
+    actual = [source[slice(*n["bytes"])] for n in nodes if n["kind"] == "EX_BINARY"]
+    check(actual == expected, "all 100 binary operator pairs preserve precedence and left associativity",
+          result.stderr or str([(a, b) for a, b in zip(actual, expected) if a != b][:5]))
+
+    _, err = build_and_run(td, "operators_runtime", """
+fn index(n: Int) -> Int { n }
+fn main() {
+  assert 18 / 3 * 2 % 7 == 5 && 1 << 2 + 1 == 8
+  assert 16 >> 2 >> 1 == 2 && 1 | 3 ^ 2 & 2 == 1
+  assert 2 + 3 * 5 - 8 == 9
+  let s = "abcdef"
+  assert s[..=index(n: 1 + 1)] == "abc" && s[1 + 1..] == "cdef"
+  assert s[1 + 1..2 * 2] == "cd" && s[..] == s
+}
+""")
+    check(err is None, "arithmetic, named arguments and slice endpoints execute correctly", err)
+    check_diag(td, "chained_comparison", "fn f() -> Bool { 1 + 1 < 3 < 4 }\n", "E0210")
+    check_diag(td, "operator_depth", "fn f() -> Int { 1" + " | 1" * 80 + " }\n", "E0204")
+
+
+def test_lexer_literals(td):
+    # Char tokens carry a scalar, including inside constants and match patterns.
+    source = r'''use std.rt (to_u32)
+const CJK: Char = '中'
+const DISTINCT: Bool = 'é' != 'ê'
+fn main() {
+  assert DISTINCT && 'é' == '\u{e9}' && CJK == '\u{4e2d}'
+  assert to_u32('🚀') == 128640u32 && '\0' == '\u{0}'
+  let tag = match '\u{1f680}' { '😀' { 1 } '🚀' { 2 } _ { 0 } }
+  assert tag == 2
+  assert 0xFFFF_FFFF_FFFF_FFFFu64 == U64.max && 0B1010_0010u8 == 162u8
+  assert 1.2_5E+2f64 == 125.0 && 0.5e-1f32 == 0.05f32
+  assert 7f32 == 7.0f32 && 9f64 == 9.0
+  let offset = comptime { -3isize }
+  let count = comptime { 0x20usize }
+  assert offset == -3isize && count == 32usize
+  assert '<CRLF>' == '\n' && '<CR>' == '\n'
+  assert "é<CRLF>中\n🚀<CR>!" == "é\n中\n🚀\n!"
+  assert b"\u{e9}\n🚀".as_string() == "é\n🚀"
+  assert b##"é"#\n"##.as_string() == "é\"#\\n"
+  assert ##"é"#\n"## == r##"é"#\n"##
+  let lines = """
+    é\n
+      中\"
+    🚀
+    """
+  assert lines == "é\n\n  中\"\n🚀"
+  assert r##"""a"""#b\n"""## == "a\"\"\"#b\\n"
+}
+'''.replace("<CRLF>", "\r\n").replace("<CR>", "\r")
+    _, err = build_and_run(td, "lexer_literals", source)
+    check(err is None, "literal scalars, delimiters, escapes and newline normalization", err)
+    for name, literal, diagnostic in [
+        ("empty_char", "''", "E0009"),
+        ("tab_char", "'\t'", "E0001"),
+        ("surrogate_char", r"'\u{d800}'", "E0004"),
+        ("unterminated_hash", 'r##"é"#', "E0007"),
+        ("missing_hex", "0x", "E0009"),
+        ("missing_binary", "0b__u8", "E0009"),
+        ("bad_binary", "0b102", "E0009"),
+        ("missing_exponent", "1.0e+", "E0009"),
+        ("integer_suffix_on_float", "1.3u8", "E0008"),
+        ("float_suffix_on_binary", "0b1f64", "E0008"),
+        ("unsupported_integer_width", "42i24", "E0008"),
+        ("unsupported_float_width", "1.0f16", "E0008"),
+        ("extra_suffix_prefix", "2xf32", "E0008"),
+        ("literal_overflow", "18446744073709551616u64", "E0601"),
+    ]:
+        check_diag(td, name, f"fn main() {{ let _ = {literal} }}\n", diagnostic)
+
+    param = """pub param CH: Char = 'a'
+pub param COUNT: U64 = 1u64
+pub param GAIN: F64 = 0.0
+fn main() { assert CH == '🚀' && COUNT == 255u64 && GAIN == -0.25 }
+"""
+    path = os.path.join(td, "literal_params.swt")
+    with open(path, "w") as f:
+        f.write(param)
+    result = run_cmd([SWEAT, "run", path, "--param", "CH=🚀", "--param", "COUNT=0xF_F",
+                      "--param", "GAIN=-25e-2"])
+    check(result.returncode == 0, "typed parameter overrides agree with source literals", result.stderr)
+    check_diag(td, "many_chars", param, "E1302", ["--param", "CH=éê"])
+    check_diag(td, "bad_integer_param", param, "E1302", ["--param", "COUNT=0b102"])
+    check_diag(td, "bad_float_param", param, "E1302", ["--param", "GAIN=1.2.3"])
+    check_diag(td, "bad_float_suffix", param, "E1302", ["--param", "GAIN=1.2xf64"])
+    check_diag(td, "missing_param_exponent", param, "E1302", ["--param", "GAIN=1e-"])
+    if os.name == "posix":
+        check_diag(td, "bad_utf8_char", param, "E1302", ["--param", b"CH=\xed\xa0\x80"])
+
+
 def test_scalar_constants(td):
     declarations = ["module scalar_constants"]
     assertions = []
@@ -441,6 +549,8 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="sweat-phaseb-") as td:
         test_frontend_growth(td)
+        test_operator_precedence(td)
+        test_lexer_literals(td)
         test_scalar_constants(td)
         test_spec_audit(td)
         for suffix in ("", "()"):
@@ -531,6 +641,23 @@ fn main() { assert wrap(7).get() == 7 }
             ("nested_unsafe", "fn(fn() unsafe -> Int) -> Int", "fn(fn() -> Int) -> Int"),
         ]:
             check_diag(td, "callback_" + name, f"module callbacks\nfn convert(f: {actual}) -> {expected} {{ f }}\n", "E0601")
+
+        for name, sig, call, code in [
+            ("io", "() io", "job.run()", "E0801"),
+            ("async", "() async", "(job.run)()", "E0801"),
+            ("unsafe", "() unsafe", "job.run()", "E0801"),
+            ("effect", "() Notice", "job.run()", "E0801"),
+            ("failure", "() fails Bool", "job.run()", "E0601"),
+            ("count", "(Int)", "job.run()", "E0601"),
+            ("type", "(Int)", "job.run(true)", "E0601"),
+            ("label", "(Int)", "job.run(n: 1)", "E0601"),
+            ("inout", "(Int)", "job.run(inout n)", "E0601"),
+        ]:
+            check_diag(td, "field_callback_" + name, f"""module callbacks
+effect Notice {{ fn tick() }}
+struct Job {{ run: fn{sig} -> Int }}
+fn bad(job: Job, n: Int) -> Int {{ {call} }}
+""", code)
 
         callback_defs = """module effect_calls
 fn read_value() io -> Int { 7 }
@@ -932,8 +1059,9 @@ fn apply[E](f: fn(Int) fails E -> Int, n: Int) fails E -> Int { f(n)? }
 fn callbacks() fails Bool -> Int {
   let cb: Fallible[Bool] = checked
   let h = Handler.[Fallible[Bool]](cb: cb)
-  let recovered = h.run(0) else { 41 }
+  let recovered = h.cb(0) else { 41 }
   assert recovered == 41
+  assert (h.cb)(1)? == 2
   h.run(2)? + apply(cb, 3)?
 }
 fn main() {
@@ -3380,6 +3508,17 @@ struct Pair[A, B] {
   second: B
 }
 
+@derive(Eq, Hash, Json, Debug)
+struct Vec3 {
+  vals: [Int; 3]
+  tag: Int
+}
+
+@derive(Eq, Hash, Json, Debug)
+struct Grid {
+  rows: [[Int; 3]; 2]
+}
+
 fn run_derive() io {
   let p1 = Point(x: 3, y: 4)
   let p2 = Point(x: 3, y: 4)
@@ -3417,6 +3556,26 @@ fn run_derive() io {
   assert g1.hash() == g2.hash()
   assert g1.to_json() == "{\\"first\\":7,\\"second\\":\\"ok\\"}"
   assert "{g1}" == "Pair(first: 7, second: ok)"
+
+  /* Fixed-size array fields: last/middle elements participate everywhere. */
+  let v1 = Vec3(vals: [1, 2, 3], tag: 7)
+  assert v1 == Vec3(vals: [1, 2, 3], tag: 7)
+  assert v1 != Vec3(vals: [1, 2, 99], tag: 7)
+  assert v1 != Vec3(vals: [1, 99, 3], tag: 7)
+  assert v1.hash() == Vec3(vals: [1, 2, 3], tag: 7).hash()
+  assert v1.hash() != Vec3(vals: [1, 2, 99], tag: 7).hash()
+  assert "{v1}" == "Vec3(vals: [1, 2, 3], tag: 7)"
+  assert v1.to_json() == "{\\"vals\\":[1,2,3],\\"tag\\":7}"
+  assert parse(v1.to_json()).is_ok()
+  var vlabels: Map[Vec3, String] = Map.empty()
+  (inout vlabels).set(v1, "vec")
+  assert vlabels.get(Vec3(vals: [1, 2, 3], tag: 7)).unwrap_or("") == "vec"
+  assert vlabels.get(Vec3(vals: [1, 2, 99], tag: 7)).is_none()
+  let gr1 = Grid(rows: [[1, 2, 3], [4, 5, 6]])
+  assert gr1 != Grid(rows: [[1, 2, 3], [4, 5, 99]])
+  assert gr1.hash() != Grid(rows: [[1, 2, 3], [4, 5, 99]]).hash()
+  assert "{gr1}" == "Grid(rows: [[1, 2, 3], [4, 5, 6]])"
+  assert gr1.to_json() == "{\\"rows\\":[[1,2,3],[4,5,6]]}"
 
   print("derive-ok")
 }

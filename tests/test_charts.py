@@ -15,11 +15,39 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / 'examples/analytics'
 PROGRAM = r'''module check_charts.main
-use charts (Dashboard, summarize)
+use charts (Dashboard, summarize, summarize_in_place)
 use std.io (println)
-use std.rt (heap_live_count, to_f64, f64_from_bits)
+use std.rt (heap_alloc_count, heap_live_count, to_f64, f64_from_bits)
+
+fn check_in_place() {
+  var data: List[F64] = List.with_capacity(257usize)
+  for i in 0..257 { data.push(to_f64(i * 23 % 257)) }
+  let expected = summarize(data) else panic("summary")
+  let before = heap_alloc_count()
+  let actual = summarize_in_place(inout data) else panic("in-place summary")
+  assert heap_alloc_count() == before
+  assert actual.count == 257usize && actual.sum == expected.sum && actual.mean == expected.mean
+  assert actual.median == 128.0 && actual.p95 == 244.0 && actual.min == 0.0 && actual.max == 256.0
+
+  // A shared list detaches on mutation. Duplicate and invalid groups
+  // leave the supplied samples in their original order.
+  var labels = List.from([4.0, -2.0, 3.0, 0.0])
+  let original = labels
+  var board = Dashboard.new("Test", "", "")
+  assert board.add_samples_in_place("a", "b,c", inout labels)
+  assert original[0usize] == 4.0 && original[1usize] == -2.0
+  var other = original
+  assert !board.add_samples_in_place("a", "b,c", inout other)
+  assert other[0usize] == 4.0 && other[1usize] == -2.0
+  assert board.add_samples_in_place("a,b", "c", inout other)
+  var bad = List.from([4.0, -2.0, 3.0, f64_from_bits(0x7ff0000000000000u64)])
+  assert !board.add_samples_in_place("bad", "s", inout bad)
+  assert bad[0usize] == 4.0 && bad[1usize] == -2.0
+  assert board.add("bad", "s", 5.0)
+}
 
 fn checks() io {
+  check_in_place()
   var values: List[F64] = List.empty()
   assert summarize(values).is_none()
   var board = Dashboard.new("Data & cost", "Local", "USD")

@@ -95,6 +95,48 @@ def check_diag(td, name, src, expect_code, extra_flags=None):
     )
 
 
+def check_handler_results(td):
+    # `resume` takes the operation result but returns the handle result.
+    # Early exits (including bare returns) must agree with the latter.
+    template = """module main
+effect Ask[T] { fn ask(x: Int) -> T }
+fn main() {
+  let answer = handle {
+    BODY
+  } with Ask[String] SHOTS {
+    fn ask(x, resume) { CLAUSE }
+  }
+  assert answer
+}
+"""
+    body = 'let text = perform Ask[String].ask(1)\n    text == "ok"'
+    loop = "loop { let _ = perform Ask[String].ask(1) }"
+
+    def program(clause, expr=body, shots=""):
+        return template.replace("BODY", expr).replace("CLAUSE", clause).replace("SHOTS", shots)
+
+    for name, clause in (
+        ("abort_op_type", 'return "ok"'),
+        ("bare_abort", "return"),
+        ("conditional_abort", 'if x > 0 { return "ok" }\n      resume("ok")'),
+        ("match_abort", 'match x { 1 { return "ok" } _ { true } }'),
+        ("resume_argument", "return resume(true)"),
+    ):
+        check_diag(td, name, program(clause), "E0601")
+    check_diag(td, "multi_abort", program('return "ok"', shots="multishot"), "E0601")
+    check_diag(td, "conflicting_abort", program('if x > 0 { return true }\n      "ok"', loop), "E0601")
+    check_diag(td, "discarded_resume", program(
+        'if x > 0 { return true }\n      let _ = resume("ok")', loop), "E0601")
+    for name, text in (
+        ("abort_correct_type", program("return true")),
+        ("return_resume", program('return resume("ok")')),
+        ("infer_abort", program("return true", loop)),
+        ("infer_resume", program('if x > 0 { return true }\n      resume("ok")', loop)),
+    ):
+        _, _, err = build_and_run(td, name, text, extra_build_flags=["--release", "--strip"])
+        check(err is None, name, err)
+
+
 def main():
     global SWEAT
     ap = argparse.ArgumentParser()
@@ -108,7 +150,14 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="sweat-eff-meta-") as td:
         print("=== 1. Algebraic Effects & Handlers ===")
+        check_handler_results(td)
 
+        check_diag(td, "missing_operation", """module missing_operation
+fn main() { perform Missing() }
+""", "E0200")
+        check_diag(td, "missing_parameter_type", """module missing_parameter_type
+fn declared(x) {}
+""", "E0608")
         check_diag(td, "effect_parameter_limit", """module effect_parameter_limit
 effect Columns[A, B, C, D, E] {
   fn last() -> E
@@ -875,6 +924,40 @@ fn main() io {
             err or f"out={r.stdout!r}",
         )
 
+        # Arguments and handler bodies can be the only references to globals.
+        r, _, err = build_and_run(
+            td, "effglobals",
+            """module effglobals
+use std.io (println)
+var ARG: Int = 12
+var BODY: Int = 30
+
+effect Add[T] {
+  fn adjust(n: T) -> T
+}
+
+fn compute() unsafe -> Int {
+  let answer = handle {
+    perform Add[Int].adjust(ARG)
+  } with Add[Int] {
+    fn adjust(n, resume) { resume(n + BODY) }
+  }
+  answer
+}
+fn main() io {
+  let answer = unsafe { compute() }
+  assert answer == 42
+  println("{answer}")
+}
+""",
+            extra_build_flags=["--release", "--strip"],
+        )
+        check(
+            err is None and r.stdout.strip() == "42",
+            "Retain globals referenced only by perform arguments and handler clauses",
+            err or f"out={r.stdout!r}",
+        )
+
         # 1.7 Compile-fail tests for static effect checking (E0801)
         check_diag(
             td,
@@ -1595,6 +1678,26 @@ fn main() {
 """,
             "E0605",
         )
+
+        # One error must stop pending sibling expansions. Interpolation
+        # reparses the string after the containing macro parser returns.
+        limits = {
+            "expr": "macro a() { a!() + a!() }\nfn main() { let _ = a!() }",
+            "items": "macro a() { b!() b!() }\nmacro b() { a!() a!() }\na!()\nfn main() {}",
+            "string": 'macro a() { "{a!()}{a!()}" }\nfn main() { let _ = a!() }',
+            "mutual": 'macro a() { "{b!()}" }\nmacro b() { a!() }\nfn main() { let _ = b!() }',
+            "arguments": ("macro d(x) { $x + $x }\nfn main() { let _ = "
+                          + "d!(" * 22 + "1" + ")" * 22 + " }"),
+            "tokens": ("macro repeated(x) { " + " + ".join(["$x"] * 1024)
+                       + " }\nfn main() { let _ = repeated!(" + "+".join(["1"] * 512) + ") }"),
+        }
+        for name, src in limits.items():
+            path = os.path.join(td, f"macro_limit_{name}.swt")
+            with open(path, "w") as f:
+                f.write(src + "\n")
+            r = run_cmd([SWEAT, "check", path, "--json", "--no-cache"])
+            codes = [json.loads(line).get("code") for line in r.stderr.splitlines() if line.startswith("{")]
+            check(r.returncode == 1 and codes == ["E1501"], f"shared macro limit: {name}", r.stderr[:400])
 
         print("\n=== 5. Regression Tests (Effect Soundness, Comptime Overflow/Depth, Multithreaded TLS, Generic Comptime) ===")
         # 5.1 Effect soundness: first-class fn value, HOF .map(), closure effect decl, trait impl effect mismatch

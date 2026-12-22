@@ -99,6 +99,15 @@ def exercise(work, writer, app):
             if other != fmt:
                 render(other, path, error=b"")
 
+    # Same length, first, middle and last bytes. A later invalid byte must
+    # still be rejected, even after a repeated label has been decoded.
+    for fmt, path in fixtures("tti", HEADER + "aX0bZ,x,1\naY0bZ,x,2\naX0bZ,x,3\n"):
+        rows = dataset(render(fmt, path))
+        assert [r[:4] for r in rows] == [["aX0bZ", "x", 2, 4], ["aY0bZ", "x", 1, 2]]
+        data = bytearray(path.read_bytes())
+        data[data.rindex(b"aX0bZ") + 1] = 0xFF
+        render(fmt, bytes(data), error=b"UTF-8")
+
     # Resolve names independently of order and keep both safe integer endpoints exact.
     limit = 2**53 - 1
     csv = f"value,series,category\n{limit},A,north\n{-limit},A,south\n"

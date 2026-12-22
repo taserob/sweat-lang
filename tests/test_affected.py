@@ -114,6 +114,54 @@ def check(compiler, root, target, *args, hits=0, success=True):
     return p
 
 
+def template_imports(compiler, root):
+    # A library can expose a generic without instantiating it locally.
+    root = root / "templates"
+    root.mkdir()
+    f = root / "generic_use.swt"
+    source = """@warn(unused_imports)
+module generic_use
+use std.io (println as show)
+/// Render a value.
+pub fn render[T](item: T) io { show("ok") }
+"""
+    client = "/// Instantiate the template.\npub fn client() io { render.[Int](1) }\n"
+    for program in (source, source + client):
+        f.write_text(program)
+        run(compiler, root, "lint", f, "--deny-warnings")
+        f.write_text(program.replace("as show)", "as show, eprintln)"))
+        unused = run(compiler, root, "lint", f, "--deny-warnings", "--json", success=False)
+        records = [json.loads(line) for line in unused.stderr.splitlines() if line.startswith("{")]
+        assert [r["code"] for r in records] == ["L2213"], unused
+        assert records[0]["primary"]["start"]["col"] == 30, unused
+
+    # Names can be used in a signature or captured by a nested closure.
+    f.write_text(source.replace("/// Render", "use std.vecmath (Vec3 as Point)\n/// Render")
+                 .replace("item: T", "item: T, point: Point")
+                 .replace('show("ok")', 'let nested = fn() io { show("ok") }; nested()'))
+    run(compiler, root, "lint", f, "--deny-warnings")
+
+    # Builtin constructors bypass module lookup even if an import has that spelling.
+    f.write_text("""module builtin_names
+use std.io (println as List, eprintln as Option)
+fn values[T](v: T) {
+  let xs: Option[List[T]] = Option.none
+  let _ = xs
+}
+""")
+    unused = run(compiler, root, "lint", f, "--deny-warnings", "--json", success=False)
+    assert unused.stderr.count("L2213") == 2, unused
+
+    # A local with the same spelling must still leave the import unused.
+    f.write_text(source)
+    assert "L2213" not in check(compiler, root, f).stderr
+    check(compiler, root, f, hits=1)
+    f.write_text(source.replace('show("ok")', 'let show = item; let _ = show; std.io.println("ok")'))
+    assert check(compiler, root, f).stderr.count("L2213") == 1
+    f.write_text(source.replace('"ok"', '"again"'))
+    assert "L2213" not in check(compiler, root, f).stderr
+
+
 def checks(compiler, root):
     f = root / "checked.swt"
     f.write_text("fn f() -> Int { 1 }")
@@ -280,6 +328,26 @@ def soundness(compiler, root):
     rt_bad = check(compiler, root, rt_f, success=False)
     assert "E1901" in rt_bad.stderr, rt_bad
 
+    # Realtime checks traverse builtins appended after the user item map
+    # was allocated. Their node IDs must never index that map.
+    tiny = root / "rt_map.swt"
+    source = ("@realtime\nfn pass_through(x: Int) -> Int { x }\n"
+              "fn main() { let _ = pass_through(42) }\n")
+    tiny.write_text(source)
+    check(compiler, root, tiny)
+    check(compiler, root, tiny, hits=1)
+    tiny.write_text(source.replace("42", "43"))
+    check(compiler, root, tiny)
+    check(compiler, root, tiny, hits=1)
+    tests = (source + 'test "direct" { assert pass_through(7) > 0 }\n'
+             'test "other" { assert 1 == 1 }\n')
+    tiny.write_text(tests)
+    selected(compiler, root, tiny, ["direct", "other"], 0)
+    selected(compiler, root, tiny, [], 2)
+    tiny.write_text(tests.replace("{ x }", "{ x + 1 }"))
+    selected(compiler, root, tiny, ["direct"], 1)
+    selected(compiler, root, tiny, [], 2)
+
 
 def benchmark(compiler, root):
     """Include compiler startup, fixture checks and test execution, exclude edits."""
@@ -329,6 +397,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         single(exe, Path(temp))
         callbacks(exe, Path(temp))
+        template_imports(exe, Path(temp))
         checks(exe, Path(temp))
         workspace(exe, Path(temp))
         soundness(exe, Path(temp))

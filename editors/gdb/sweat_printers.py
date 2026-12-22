@@ -144,8 +144,30 @@ class SweatListPrinter:
         return "array"
 
 
+def _map_slots(table):
+    """Yield live dense indices, including binaries with the old byte flags."""
+    packed = _has_field(table, "removed")
+    flags = table["removed" if packed else "alive"]
+    ptr = int(flags["ptr"])
+    width = 8 if packed else 1
+    slots = min(int(table["keys"]["len"]), int(table["vals"]["len"]), int(flags["len"]) * width)
+    remaining = min(int(table["count"]), MAX_CONTAINER_ITEMS)
+    if not ptr or not remaining:
+        return
+    for start in range(0, slots, MAX_CONTAINER_ITEMS):
+        n = min(slots - start, MAX_CONTAINER_ITEMS)
+        raw = gdb.selected_inferior().read_memory(ptr + start // width, (n + width - 1) // width).tobytes()
+        for i in range(n):
+            live = not (raw[i // 8] & (1 << (i % 8))) if packed else raw[i] != 0
+            if live:
+                yield start + i
+                remaining -= 1
+                if not remaining:
+                    return
+
+
 class SweatMapPrinter:
-    """Pretty-printer for Sweat `Map<K, V>` ({buckets, keys, vals, alive, count, used_slots})."""
+    """Pretty-printer for Sweat `Map<K, V>`."""
 
     def __init__(self, val):
         self.val = val
@@ -156,23 +178,12 @@ class SweatMapPrinter:
         return f"{name} (len={count})"
 
     def children(self):
-        keys = self.val["keys"]
-        vals = self.val["vals"]
-        alive = self.val["alive"]
-        total_slots = int(keys["len"])
-        k_ptr = keys["ptr"]
-        v_ptr = vals["ptr"]
-        a_ptr = alive["ptr"]
-        if total_slots == 0 or int(k_ptr) == 0 or int(v_ptr) == 0 or int(a_ptr) == 0:
-            return
-        emitted = 0
-        for idx in range(total_slots):
-            if emitted >= MAX_CONTAINER_ITEMS:
-                break
-            if int((a_ptr + idx).dereference()) != 0:
-                yield (f"k{emitted}", (k_ptr + idx).dereference())
-                yield (f"v{emitted}", (v_ptr + idx).dereference())
-                emitted += 1
+        k_ptr = self.val["keys"]["ptr"]
+        v_ptr = self.val["vals"]["ptr"]
+        if int(k_ptr) and int(v_ptr):
+            for i, slot in enumerate(_map_slots(self.val)):
+                yield (f"k{i}", (k_ptr + slot).dereference())
+                yield (f"v{i}", (v_ptr + slot).dereference())
 
     def display_hint(self):
         return "map"
@@ -191,20 +202,10 @@ class SweatSetPrinter:
 
     def children(self):
         inner = self.val["inner"]
-        keys = inner["keys"]
-        alive = inner["alive"]
-        total_slots = int(keys["len"])
-        k_ptr = keys["ptr"]
-        a_ptr = alive["ptr"]
-        if total_slots == 0 or int(k_ptr) == 0 or int(a_ptr) == 0:
-            return
-        emitted = 0
-        for idx in range(total_slots):
-            if emitted >= MAX_CONTAINER_ITEMS:
-                break
-            if int((a_ptr + idx).dereference()) != 0:
-                yield (f"[{emitted}]", (k_ptr + idx).dereference())
-                emitted += 1
+        k_ptr = inner["keys"]["ptr"]
+        if int(k_ptr):
+            for i, slot in enumerate(_map_slots(inner)):
+                yield (f"[{i}]", (k_ptr + slot).dereference())
 
     def display_hint(self):
         return "array"

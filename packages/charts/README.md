@@ -79,10 +79,19 @@ Its content security policy permits only the script matching the SHA-256
 hash that Sweat computes when generating the file.
 
 `charts.summarize(values)` returns an optional `Summary` with count, sum,
-mean, median, nearest-rank p95, min and max. Ascending, descending and
+mean, median, nearest-rank p95, min and max. Neumaier compensation preserves
+small terms in sums such as `[1e16, 1, -1e16]`, which yields `1`. Results can
+still round. Ascending, descending and
 constant samples take one pass and constant extra space. Other groups use
 exact rank selection on a private copy. A partition budget triggers a heap
 sort of the remaining range, bounding the worst case at O(n log n).
+
+If the input order can change, `summarize_in_place(inout values)` and
+`board.add_samples_in_place(category, series, inout values)` can reuse a
+uniquely owned list for rank selection. Both validate and sum in the original
+order. A successful call can reorder the list. Rejected inputs keep their
+order. Use `summarize` and `add_samples` to preserve the input order on success.
+
 Only aggregate values and labels are included in the
 report. Filtering hides values visually and does not remove data from the
 file. Use appropriate units for the six fractional digits in Sweat's numeric

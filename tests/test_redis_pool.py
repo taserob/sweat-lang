@@ -16,7 +16,7 @@ from test_redis import duplex, frame, receive
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = r'''module redis_pool_check.main
 use redis (Batch, Client, Command, RedisError, Reply)
-use redis.pool (Pool, PoolHandle)
+use redis.pool (Pool, PoolHandle, PoolStats)
 use std.fs (read_dir)
 use std.os (getuid)
 use std.env (args)
@@ -122,7 +122,7 @@ fn stress(handle: PoolHandle) io {
         let rows = handle.transaction(updates, 3000u64) else panic("worker transaction")
         assert rows.len() == 2usize
         assert String.from_int(integer(rows[0usize])) == text(rows[1usize])
-        let stats = handle.stats()
+        let stats: PoolStats = handle.stats()
         assert stats.idle + stats.leased == 2usize
       }
       16

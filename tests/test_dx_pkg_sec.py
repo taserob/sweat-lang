@@ -748,10 +748,12 @@ fn inspect_target(
   opt_none: Option[Int],
   b: Box[Int],
   w_live: Weak[Int],
-  w_dead: Weak[Int]
+  w_dead: Weak[Int],
+  seen: Set[Int]
 ) io -> Unit {
   let nested = Option.some("nested-ok")
   println(s)
+  let _ = seen.len()
   let _ = xs.len()
   let _ = m.len()
   let _ = opt_some.is_some()
@@ -775,13 +777,18 @@ fn main() io -> Unit {
   (inout xs).push(33)
   var m: Map[String, Int] = Map.empty()
   (inout m).set("k1", 101)
+  var seen: Set[Int] = Set.empty()
+  for i in 0..10 { let _ = seen.insert(i) }
+  for i in 0..8 { m.set("skip-{i}", i) }
   (inout m).set("k2", 202)
+  for i in 0..8 { let _ = m.remove("skip-{i}") }
+  for i in [0, 7, 8] { let _ = seen.remove(i) }
   let opt_some: Option[Int] = Option.some(77)
   let opt_none: Option[Int] = Option.none
   let b = Box.new(88)
   let w_live = b.downgrade()
   let w_dead = make_expired_weak()
-  inspect_target(s, xs, m, opt_some, opt_none, b, w_live, w_dead)
+  inspect_target(s, xs, m, opt_some, opt_none, b, w_live, w_dead, seen)
 }
 """)
     rb = run_cmd([SWEAT, "build", src_f, "-g", "-o", bin_f, "--human"])
@@ -801,7 +808,7 @@ fn main() io -> Unit {
             "-ex",
             f"source {printers_py}",
             "-ex",
-            f"break {src_f}:15",
+            f"break {src_f}:16",
             "-ex",
             "run",
             "-ex",
@@ -822,6 +829,8 @@ fn main() io -> Unit {
             "print w_dead",
             "-ex",
             "print nested",
+            "-ex",
+            "print seen",
             bin_f,
         ]
     )
@@ -830,6 +839,8 @@ fn main() io -> Unit {
     check('$1 = "sweat-gdb-ok"' in out, "GDB pretty-prints Sweat String", out)
     check("List<Int> (len=3, cap=8) = {11, 22, 33}" in out, "GDB pretty-prints Sweat List<Int>", out)
     check('Map<String, Int> (len=2) = {["k1"] = 101, ["k2"] = 202}' in out, "GDB pretty-prints Sweat Map<String, Int>", out)
+    check("Set (len=7) = {1, 2, 3, 4, 5, 6, 9}" in out,
+          "GDB skips removed set elements across marker bytes", out)
     check("Option.some = {value = 77}" in out and "$5 = Option.none" in out, "GDB pretty-prints Sweat Option<Int> (.some and .none)", out)
     check("Box(strong=" in out and "value = 88" in out, "GDB pretty-prints Sweat Box<Int> with refcounts & value", out)
     check("Weak(strong=" in out and "Weak(expired," in out, "GDB pretty-prints Sweat Weak<Int> (both live & expired)", out)
@@ -875,7 +886,8 @@ def test_ci_and_vscode():
         and "840" in ci_txt
         and "792" in ci_txt
         and "upload-artifact" in ci_txt
-        and "INTERP" in ci_txt,
+        and "python3 tests/elf_checks.py build/sweat-stage2" in ci_txt
+        and "python3 tests/elf_checks.py dist/sweat-linux-" in ci_txt,
         "CI workflow covers Stage 0, bootstrap fixpoint, full make test, make pqc, 840B/792B & 0-PT_INTERP gates, and release upload",
     )
 

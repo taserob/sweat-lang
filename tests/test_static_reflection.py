@@ -83,7 +83,29 @@ fn inc(inout count: Int) -> Int {
   count += 1
   count
 }
+resource struct Token { n: Int }
+fn consume(value: Token) -> Int { value.n }
+fn shadowing() {
+  let x = 17u32
+  let keep = Token(n: 23)
+  let n: @type_of(consume(keep)) = 23
+  assert consume(keep) == n
+  if x == 17u32 {
+    let x = 5u16
+    let a = x + 1u16
+    let b = a + 1u16
+    let c = b + 1u16
+    let d = c + 1u16
+    let e = d + 1u16
+    let f: @type_of(comptime { let x = 8u8; x }) = 9u8
+    let y: @type_of(x) = e
+    assert f == 9u8 && y == 10u16 && x == 5u16
+  }
+  let z: @type_of(x) = 18u32
+  assert x + 1u32 == z
+}
 fn main() io {
+  shadowing()
   let wide: Wide = 9u64
   let small: Wider[U16, U8] = 8u16
   let data: Pair[Length, U32] = [1u32, 2u32]

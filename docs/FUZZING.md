@@ -52,15 +52,44 @@ even-length hexadecimal. It selects one initial case per property and excludes
 `--seed` and `--cases`. Passing a secret here can expose it in process listings,
 shell history and test logs.
 
+## Generate inputs within a length contract
+
+Put length limits in `requires` on the property itself. This example has
+an intentional off-by-one error in the last line.
+
+```swt
+fn fuzz_payload(payload: Bytes) -> Bool {
+  requires payload.len() >= 257usize && payload.len() <= 271usize
+  payload.len() < 271usize
+}
+```
+
+Save it as `payload.swt` and run `sweat test payload.swt --fuzz --cases 2`.
+Sweat tries 257 bytes and then 271 bytes. The second case fails. If both
+pass, the next lengths are 258 and 270. The generator then samples within
+the range. A fixed width such as `requires payload.len() == 12usize`
+keeps every generated and reduced input at that width.
+
+Sweat recognizes comparisons between the parameter's `.len()` and an
+integer literal using `==`, `<`, `<=`, `>` or `>=` in either order. It
+intersects bounds joined by `&&` or separate `requires` clauses with the
+0–4,096 byte limit. An empty intersection reports `E0601`. Other expressions
+such as `||` remain runtime checks and may fail on generated inputs.
+
+With `--corpus`, valid saved inputs run before the boundary cases.
+`--input` always runs the supplied bytes directly. If the replay length is
+outside the declared range, Sweat keeps that input intact for diagnosis.
+
 ## Generation and reporting
 
 - Each property starts its own SplitMix64 stream. The default seed is 1 and
   the default case count is 1,000. Seeds are decimal unsigned 64-bit integers.
   Case counts range from 1 to 1,000,000 per property.
-- Cases start with the empty string, single bytes `00`, `ff`, `80`, and a
-  4,096-byte random buffer. Later cases favor short inputs with periodic
-  longer ones. The stream is independent of filtering and property order.
-  Generation does not use execution coverage.
+- Without a narrower length contract, cases start with the empty string,
+  single bytes `00`, `ff`, `80`, and a 4,096-byte random buffer. Later cases
+  favor short inputs with periodic longer ones. The stream is independent of
+  filtering and property order.
+  Use `--guided` to enable coverage feedback on x86-64 Linux.
 - `--filter` matches a substring of the qualified property name. Dependencies
   are available to properties. Only the selected package contributes targets.
 - `--json` writes one JSON object per property to stdout. Worker output goes to

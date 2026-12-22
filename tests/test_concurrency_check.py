@@ -170,6 +170,9 @@ fn paths() {
   let c = witness.race else panic("witness")
   assert c.prior_task == 0usize && c.prior.kind == Kind.write
   assert c.task == 1usize && c.current.kind == Kind.read
+  // Anchor the draw order as ready tasks finish. A same-seed comparison
+  // alone would miss a change that invalidates saved schedules.
+  let expected = [1usize, 2usize, 1usize, 0usize, 0usize, 2usize]
   var seen = 0usize
   for i in 0u64..64u64 {
     let sample = seeded(tasks, 0usize, 1usize, i) else panic("seed")
@@ -178,6 +181,7 @@ fn paths() {
     assert copy.schedule.len() == 6usize && !copy.race.is_none()
     if copy.schedule[0usize] == 1usize { seen += 1usize }
     for j in 0usize..6usize {
+      if i == 0u64 { assert sample.schedule[j] == expected[j] }
       assert again.schedule[j] == sample.schedule[j] && copy.schedule[j] == sample.schedule[j]
     }
   }

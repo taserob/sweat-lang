@@ -21,12 +21,18 @@ def main():
         feed = root / "advisories"
         runs = 0
 
-        def audit(status, *args, with_feed=True):
+        # Default containment must not depend on the caller's environment:
+        # strip the outside-workspace opt-in unless a call sets it explicitly.
+        def audit(status, *args, with_feed=True, env=None):
             nonlocal runs
             cmd = [compiler, "audit", *args]
             if with_feed:
                 cmd.extend(["--advisories", feed])
-            r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=5)
+            child_env = dict(os.environ)
+            child_env.pop("SWEAT_ALLOW_OUTSIDE_WORKSPACE", None)
+            if env:
+                child_env.update(env)
+            r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=5, env=child_env)
             assert r.returncode == status, (cmd, r.returncode, r.stdout, r.stderr)
             if status == 2:
                 assert r.stderr and not r.stdout, (cmd, r.stdout, r.stderr)
@@ -44,12 +50,16 @@ def main():
 
         # Two names for the same transitive library. Match the actual package
         # exactly once, even through an alias or an optional dependency.
+        # Path dependencies must stay inside the audited package by default
+        # (see the outside-root regression block below); nested siblings are
+        # the contained layout, so a/b/lib live under app/ here. Their own
+        # "../lib" edges then resolve to app/lib, still inside the root.
         app = root / "app"
-        a = root / "a"
-        b = root / "b"
-        lib = root / "lib"
+        a = app / "a"
+        b = app / "b"
+        lib = app / "lib"
         manifest(root, name="independent")
-        manifest(app, name="app", dependencies={"a": "../a", "b": {"path": "../b"}})
+        manifest(app, name="app", dependencies={"a": "a", "b": {"path": "b"}})
         manifest(a, name="a", version="0.1.3", deps={"alias": "../lib"})
         manifest(b, name="b", version="1.0.0", dependencies={"lib": {"path": "../lib", "optional": True}})
         manifest(lib, name="lib", version="1.2.10+local.01")
@@ -89,9 +99,13 @@ def main():
         }
         manifest(work, workspace=config)
         manifest(external, name="external", version="1.2.1")
+        # The shared library is inside the workspace root so the default
+        # containment accepts worker's "../../lib" edge (work/lib).
+        shared = work / "lib"
+        manifest(shared, name="lib", version="1.0.0")
         manifest(base, name="base", version="2.0.0", dependencies={"alias": {"workspace": True}})
         manifest(client, name="client", deps={"base": "workspace"})
-        manifest(worker, name="worker", deps={"lib": "../../../lib", "base": True})
+        manifest(worker, name="worker", deps={"lib": "../../lib", "base": True})
         manifest(members / "skip", name="bad", deps={"broken": "does-not-exist"})
         records("TEST-1 high external 1.0.0 *", "TEST-2 low lib * *", "TEST-3 high base * *")
 
@@ -124,6 +138,41 @@ def main():
         manifest(work, workspace={"members": ["members/base"]})
         manifest(client, name="client", deps={"base": "workspace"})
         audit(2, client)
+
+        # Outside-root path dependencies are rejected by default, for both a
+        # lone package (containment root = the package) and a workspace
+        # (containment root = the workspace). A prefix-sharing sibling is
+        # still outside. The same graphs resolve only with the explicit
+        # SWEAT_ALLOW_OUTSIDE_WORKSPACE=1 opt-in; an absolute path *inside*
+        # the audited root needs no opt-in.
+        opt_in = {"SWEAT_ALLOW_OUTSIDE_WORKSPACE": "1"}
+        escape_app = root / "escape-app"
+        escape_lib = root / "escape-lib"
+        manifest(escape_lib, name="lib", version="1.2.3")
+        manifest(escape_app, name="escape-app", deps={"lib": "../escape-lib"})
+        records("TEST high lib * *")
+        audit(2, escape_app)
+        out = json.loads(audit(1, escape_app, "--json", env=opt_in))
+        assert out["dependencies"] == 1 and out["findings"][0]["package"] == "lib"
+        manifest(escape_app, name="escape-app", deps={"lib": str(escape_lib)})
+        audit(2, escape_app)
+        inner = escape_app / "inner"
+        manifest(inner, name="lib", version="1.2.3")
+        manifest(escape_app, name="escape-app", deps={"lib": str(inner)})
+        out = json.loads(audit(1, escape_app, "--json"))
+        assert out["dependencies"] == 1 and out["findings"][0]["package"] == "lib"
+        prefix_lib = root / "escape-app-evil"
+        manifest(prefix_lib, name="lib", version="1.2.3")
+        manifest(escape_app, name="escape-app", deps={"lib": "../escape-app-evil"})
+        audit(2, escape_app)
+        escape_ws = root / "escape-ws"
+        ws_member = escape_ws / "member"
+        manifest(escape_ws, workspace={"members": ["member"]})
+        manifest(ws_member, name="member", deps={"lib": "../../escape-lib"})
+        audit(2, escape_ws)
+        audit(2, ws_member)
+        out = json.loads(audit(1, escape_ws, "--json", env=opt_in))
+        assert out["dependencies"] == 1 and out["findings"][0]["package"] == "lib"
 
         # Numeric ordering, prerelease identifiers, bounds and build metadata.
         ordered = [
@@ -192,7 +241,7 @@ def main():
             audit(2, app, "--json")
 
         manifest(lib, name="lib", version="1.2.3")
-        (root / "link").symlink_to(lib, target_is_directory=True)
+        (app / "link").symlink_to(lib, target_is_directory=True)
         manifest(b, name="b", version="1.0.0", dependencies={"lib": "../link"})
         audit(2, app)
         manifest(b, name="b", version="1.0.0")

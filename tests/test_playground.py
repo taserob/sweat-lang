@@ -161,6 +161,25 @@ assert.equal(badCompile.wasm.length, 0);
 const badLines = badCompile.diag.trim().split("\n").map((l) => JSON.parse(l));
 assert.equal(badLines[0].code, "E0401");
 
+// The browser and the desktop compiler use the same typo diagnostics.
+const source = `struct Item { count: Int }
+fn main() {
+  let _ = Item(cout /* keep */ :
+    42)
+}
+`;
+const typo = runMode("check", source);
+assert.equal(typo.rc, 1, typo.diag);
+const diagnostic = JSON.parse(typo.diag);
+assert.equal(diagnostic.code, "E0401");
+assert.equal(diagnostic.fixes.length, 1);
+const fix = diagnostic.fixes[0];
+assert.equal(fix.is_machine_applicable, false);
+const [edit] = fix.edits;
+assert.equal(source.slice(edit.start.byte, edit.end.byte), "cout");
+assert.equal(edit.new_text, "count");
+assert.equal(runMode("check", source.replace("cout", edit.new_text)).rc, 0);
+
 console.log(JSON.stringify({
   compiler_bytes: bytes.length,
   hello_wasm_bytes: helloRes.wasm.length,
@@ -189,6 +208,8 @@ def main() -> int:
         if build.returncode != 0:
             return build.returncode
 
+        staged = BUILD_SCRIPT.parent / ".stage" / "src" / "mem.swt"
+        assert staged.samefile(REPO_ROOT / "compiler/src/mem.swt")
         run = subprocess.run(
             [node, "--no-warnings", "-e", NODE_DRIVER, str(wasm_out), str(user_out)],
             capture_output=True,

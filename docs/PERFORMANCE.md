@@ -7,13 +7,17 @@ where the program will run. These tools target Linux x86-64 and AArch64.
 make test-performance sprof
 make bench-workloads
 python3 tests/test_concurrency.py --repeat 100 --aarch64
-python3 tests/test_concurrency.py --baseline-compiler /path/to/old/sweat --runs 21
+python3 tests/test_concurrency.py --baseline-compiler /path/to/old/sweat --runs 21 --paired-interval
 ```
 
 The optional AArch64 execution requires QEMU. The benchmark compares native
 executables built from the same source with caching disabled. It alternates
-the execution order and verifies every checksum. Use at least 20 runs to
-distinguish the nearest-rank p95 from the maximum. Use [sprof](../apps/sprof/README.md)
+the execution order and verifies every checksum. With at least ten paired
+runs, `--paired-interval` shows the percentage change in median latency
+and its 95% bootstrap interval. An interval spanning zero leaves the
+direction uncertain. The chunk comparison uses only the current compiler.
+Use at least 20 runs to distinguish the nearest-rank p95 from the maximum.
+Use [sprof](../apps/sprof/README.md)
 for process CPU, memory, I/O and scheduling counters. Use the
 [workload runner](WORKLOADS.md) to compare throughput and p95 latency across
 worker counts and input sizes. Set a regression threshold on a stable host
@@ -56,7 +60,9 @@ Use `std.thread.parallel_for` for a single independent range. Reuse a
 `TaskPool` when a server or simulation repeats the work. Each index is
 visited once in an unspecified order. Workers claim contiguous chunks and
 accumulate locally. The result is the wrapping sum of the returned integers.
-A nested range on the same pool runs on its calling worker.
+Standalone loops count the calling thread as one worker. With one worker
+they run locally without spawning a thread. A nested range on the same pool
+runs on its calling worker.
 
 ```sweat
 module ranges
@@ -72,26 +78,152 @@ fn main() io {
     }) else panic("pool closed")
     assert sum == 499500
   }
+  let batched = pool.parallel_chunks(1000usize, 128usize, fn(start: USize, end: USize) -> Int {
+    var subtotal = 0
+    for i in start..end { subtotal += to_int(i) }
+    subtotal
+  }) else panic("pool closed")
+  assert batched == 499500
   pool.shutdown()
 }
 ```
+
+Use `parallel_chunks(workers, count, width, body)` or the pool method above
+when the per-item callback costs more than the useful work. Each call gets
+one disjoint range `[start, end)`. In this example there are seven ranges
+of 128 items and a final range of 104. The width must be positive even when
+the count is zero. An empty range makes no calls. Larger chunks reduce
+callback overhead but can leave workers idle if expensive items cluster.
+
+Use `parallel_collect(lanes, body)` for one result per partition. It returns
+a list in lane order, even when later jobs finish first. Lane zero runs on
+the caller. With zero lanes the list is empty and the callback never runs.
+Each additional lane starts one OS thread, so choose a bounded worker
+count independent of input size.
+
+```sweat
+module partitions
+
+use std.thread (parallel_collect)
+
+fn main() {
+  let paths = parallel_collect(3usize, fn(i: USize) -> String { "part-{i}" })
+  assert paths[0] == "part-0" && paths[2] == "part-2"
+}
+```
+
+The call inherits the callback's invocation effects. Results must be
+copyable and captured values must have pure cleanup. Synchronize any
+shared mutable state. Only the order of the returned list is guaranteed.
+
+Use `parallel_find` when you need the lowest matching index. Workers search
+contiguous chunks. Each worker checks for an earlier match between groups
+of up to 32 tests and skips the rest of its chunk if it finds one.
+Earlier chunks still have to finish. A complete miss returns `none`. An
+empty range makes no calls. A closed pool returns an error even for an
+empty range, so callers can distinguish rejection from a miss.
+
+```sweat
+module search_example
+
+use std.thread (TaskPool, parallel_find)
+
+fn main() io {
+  let matches = fn(i: USize) -> Bool { i == 17usize || i == 45usize }
+  let first = parallel_find(4usize, 1000usize, matches)
+  assert first.unwrap_or(1000usize) == 17usize
+
+  let pool = TaskPool.new(4usize)
+  match pool.parallel_find(1000usize, matches) {
+    .ok(found) { assert found.unwrap_or(1000usize) == 17usize }
+    .err(message) { panic(message) }
+  }
+  pool.shutdown()
+}
+```
+
+Predicates may run concurrently and out of order. A worker can still test
+later indices after another worker finds a match. Use independent tests and
+synchronize shared state. For cheap predicates or frequent matches near
+the start, a serial loop can be faster. Set `workers` to one for serial
+evaluation or zero to use the available CPU count.
+
+If you already manage the workers, give each one the same
+`std.thread.ParallelRange` and a shared `AtomicInt` initialized to zero.
+`ParallelRange.new(count, lanes, chunks_per_lane, body)` starts no threads.
+The two positive sizing arguments cap the total number of chunks at
+`lanes * chunks_per_lane`. Any worker can finish the remaining work.
+
+```sweat
+module cooperative
+
+use std.thread (AtomicInt, ParallelRange, Thread)
+use std.rt (to_int, wrapping_add)
+
+fn main() io {
+  let batch = ParallelRange.new(1000usize, 2usize, 16usize, fn(i: USize) -> Int {
+    to_int(i)
+  })
+  let next = AtomicInt.new(0)
+  let helper = Thread.start_io(fn() -> Int { batch.drain(next) })
+  let here = batch.drain(next)
+  assert wrapping_add(here, helper.join()) == 499500
+}
+```
+
+Each `drain` returns the wrapping sum for just its own work. The cursor can
+advance past the last chunk. Wait for every worker to finish before you
+reset it to zero for another batch. Keep the same cursor for the entire
+batch and synchronize any writes to shared data in the callback.
 
 For tiny tasks a serial loop can win. Start with one worker and increase the
 count until throughput stops improving or tail latency exceeds the budget.
 Include thread startup costs in short-lived CLI measurements. For a long-lived
 pool, measure steady state and shutdown independently. Before parking, an
-idle pool worker checks the enqueue counter up to 32 more times. This
+idle pool worker checks the enqueue counter up to 128 more times. This
 short polling interval can reduce sleep and wake calls during bursts.
+
+## Run a callback once
+
+Use `std.thread.Once` when multiple threads can start the same operation.
+Copies share the guard. One caller runs its callback on the calling thread
+and gets `true`. The others wait for completion and get `false`. After
+completion, `call_once` only reads the guard before returning.
+
+```sweat
+use std.thread (AtomicInt, Once, Thread)
+
+fn main() io {
+  let start = Once.new()
+  let result = AtomicInt.new(0)
+  let init = fn() -> Unit { result.store(42) }
+  let helper = Thread.start_io(fn() -> Int {
+    let _ = start.call_once(init)
+    result.load()
+  })
+  let _ = start.call_once(init)
+  assert start.is_completed() && result.load() == 42
+  assert helper.join() == 42
+}
+```
+
+`is_completed()` is false while the callback runs. The callback must
+return normally. Calling `call_once` recursively with the same guard
+would wait for itself. Use a new guard for a new operation.
 
 ## Backpressure and shutdown
 
 | Operation | Behavior |
 |---|---|
 | `SyncChannel.try_send(value)` | Returns false if full or closed. Consumes the supplied value on either outcome. It can contend on the internal lock. |
+| `SyncChannel.try_send_or_return(value)` | Returns `none` on success or `some(value)` if full or closed. Retry with the returned value, including a resource. Like `try_send`, this can contend on the internal lock. |
+| `SyncChannel.try_recv()` | Returns `none` when empty. A buffered value is still available after close. A nonempty channel can contend on the internal lock. |
 | `pool.try_submit(task)` | Returns false if both queues are full or admission is closed. It never waits for queue capacity. |
 | `pool.submit_checked(task)` | External producers can block for space. Returns false on rejection. |
 | `pool.spawn_checked(task)` | Returns a handle for accepted work and `none` on rejection. |
 | `pool.parallel_for(count, body)` | Returns `some(sum)` for a completed range. If no worker can be admitted for a nonempty range, returns `none`. |
+| `pool.parallel_chunks(count, width, body)` | Same admission and wrapping sum as `parallel_for`, with one callback per chunk. |
+| `pool.parallel_find(count, predicate)` | Returns `ok(some(index))` for a match, `ok(none)` for a miss and `err(message)` if the pool rejected the search. |
 
 `submit` and `submit_to` discard rejection. A rejected legacy `spawn_task`
 handle joins immediately with zero. Use `spawn_checked` to distinguish
@@ -162,12 +294,23 @@ and front-loaded compute costs respectively. The last number in a loop
 label gives the worker count. Queue labels give workers followed by producers.
 Each producer submits 8,192 tasks. The queue timer includes producer thread
 creation and draining the pool, with worker creation and shutdown excluded.
+The [channel benchmark](../tests/concurrency/poll.swt) measures one million
+empty receive attempts and 250,000 successful pairs in each mode. The
+[chunk benchmark](../tests/concurrency/chunks.swt) alternates the order
+of per-item and batched callbacks on one four-worker pool. It runs both
+variants with the current compiler so an older baseline needs no chunk API.
 
 ## Threaded allocation measurements
 
 The Linux x86-64 runtime can reuse freed page mappings in threaded programs
 using the default allocator. Seven size classes cover page-rounded sizes
-from 4 KiB up to, but excluding, 512 KiB. Each class can hold eight mappings.
+from 4 KiB through 516 KiB, including the header for a 512 KiB buffer.
+Each class holds up to eight mappings. One- and two-page requests also
+share a reserve of 48 slots. The last class limits 129-page mappings to
+six slots so that two entries remain available to serve 64-page requests.
+A hit never exceeds twice the requested mapping size. On a full bin, a
+larger mapping can replace the smallest eligible entry. Larger sizes
+outside the bins share one slot.
 The allocator releases its lock before clearing a reused block or calling
 `mmap` or `munmap`. Reuse can reduce system calls while retaining memory
 after the application frees a block. Measure peak and steady-state memory
@@ -246,7 +389,16 @@ python3 tests/test_concurrency.py --baseline-compiler "$OLD" --runs 31
 python3 tests/bench_workloads.py --baseline-compiler "$OLD" --workers 4,8 \
     --case mixed --case stream --case json --scale 2 --chunk-kib 64 --runs 21
 python3 tests/bench_json.py --baseline-compiler "$OLD" --runs 11
+python3 tests/bench_json.py --quotes --baseline-compiler "$OLD" --runs 15
 ```
+
+The default JSON benchmark checks parsing and serialization. `--quotes`
+checks `String.json_quote()` on 85,831 byte strings, including every
+one-byte and two-byte input. It compares the decoded strings with Python's
+UTF-8 replacement behavior and checks for byte-identical output across
+builds. It then reports median batch time and allocations per call for ten
+input shapes. Compare the same row across builds. Shorter inputs run more
+times per batch. The measurements exclude input, output and two warmups.
 
 ## Compare standard library workloads with Go and Rust
 

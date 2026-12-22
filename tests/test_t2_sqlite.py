@@ -2784,6 +2784,7 @@ FEATURE_CORPUS = [('window',
    "SELECT json_array_length('[1,2,3]'), json_array_length('{\"a\":[4,5]}', '$.a'), json_quote('hi\"there')",
    "SELECT json_set('{\"a\":1}', '$.a', 2, '$.b', 3), json_insert('{\"a\":1}', '$.a', 2, '$.b', 3), json_replace('{\"a\":1}', '$.a', 2, '$.b', 3)",
    "SELECT json_remove('[10,20,30]', '$[1]'), json_patch('{\"a\":1,\"b\":2}', '{\"b\":null,\"c\":3}')",
+   "SELECT json_extract('[[1,2],[3,4]]', '$[#-1][0]'), json_extract('[10,20]', '$[0]'), json_set('[10,20]', '$[#]', 30)",
    "SELECT key, value, type, atom, fullkey, path FROM json_each('{\"a\":1,\"b\":\"two\"}') ORDER BY key",
    "SELECT key, value, type, fullkey, path FROM json_tree('{\"a\":[1,2]}') ORDER BY fullkey",
    "SELECT d.id, j.key, j.value FROM docs d, json_each(d.body, '$.a') j ORDER BY d.id, j.key",
@@ -4517,7 +4518,8 @@ def check_vacuum_memory(argv, path):
         """)
     original_size = path.stat().st_size
     with lock_worker(argv, path, max_peak_kib=original_size // 2048) as sweat:
-        assert sweat("VACUUM") == "ok"
+        result = sweat("VACUUM")
+        assert result == "ok", ("VACUUM", result)
     assert path.stat().st_size < original_size * 0.6
     with closing(sqlite3.connect(path)) as stock:
         assert stock.execute("SELECT count(*),max(id),sum(length(data)) FROM t").fetchone() == (24000,24000,21600000)

@@ -12,11 +12,13 @@ SWEAT = ROOT / "build/sweat"
 TOKEN = "tpbt1_VFBCVAEBAAAAAAAAACoDAAECAAAAAAACBAAAAAAABAUAAAAAUPXWgA"
 
 
-def invoke(*cmd, codes=(0,), stdin=None):
+def invoke(*cmd, codes=(0,), stdin=None, error=None):
     env = os.environ.copy()
     env.pop("TEAR_CHANNEL_FDS", None)
     p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, input=stdin, timeout=30)
     assert p.returncode in codes, (cmd, p.returncode, p.stderr[:500], p.stdout[:500])
+    if error is not None:
+        assert not p.stdout and p.stderr.strip() == error, (p.stdout[:500], p.stderr[:500])
     return p.stdout
 
 
@@ -24,12 +26,61 @@ def report(*args, code=0):
     return json.loads(invoke(*args, "--json", codes=(code,)))
 
 
+def record_replay(pool, counter, tmp, minimized):
+    saved = tmp / "saved run.json"
+    invoke(pool, "--replay-record", saved, codes=(3,))
+    saved.write_text(json.dumps(minimized, sort_keys=True))
+    replayed = report(pool, "--replay-record", saved, code=1)
+    assert replayed == report(pool, "--plant-bug", "--replay", TOKEN, code=1)
+    assert replayed["steps"] == minimized["steps"]
+    invoke(counter, "--replay-record", saved, codes=(3,), error="record belongs to another model")
+    for opts in (["--replay", TOKEN], ["--shrink", TOKEN], ["--plant-bug"], ["--fixed"],
+                 ["--seed", "1"], ["--max-trials", "1"], ["--no-shrink"], ["--record", saved],
+                 ["--html", saved], ["--replay-record", saved]):
+        invoke(pool, "--replay-record", saved, *opts, codes=(3,))
+    assert json.loads(saved.read_text()) == minimized
+
+    def reject(obj, error=None):
+        saved.write_text(json.dumps(obj))
+        invoke(pool, "--replay-record", saved, "--json", codes=(3,), error=error)
+
+    failure = minimized["failure"]
+    reject(dict(minimized, failure=dict(failure, kind={"kind": "assert", "name": "different"})),
+           "recorded failure changed after 3 steps")
+    reject(dict(minimized, failure=dict(failure, replayToken="stale")))
+    reject(dict(minimized, failure=dict(failure, seed=0)))
+    nested = list(failure["steps"])
+    nested[1] = dict(nested[1], state="different")
+    reject(dict(minimized, failure=dict(failure, steps=nested)), "conflicting failure data at step 1")
+    reject(dict(replayed, token="stale"))
+    reject(dict(replayed, status="pass"))
+
+    # A token cannot detect an equal-width reordering or changed snapshots.
+    fixed = report(pool, "--fixed", "--replay", TOKEN, "--record", saved)
+    assert report(pool, "--replay-record", saved) == fixed
+    first, second, last = fixed["steps"]
+    for edit, message in ((dict(step={"op": "changed"}), "recorded action changed at step 1"),
+                          (dict(state="changed"), "recorded state changed at step 1"),
+                          (dict(index=0), "invalid recorded step 1")):
+        reject(dict(fixed, steps=[first, dict(second, **edit), last]), message)
+    for edit in (dict(steps=None), dict(steps=[first]), dict(steps=[first] * 4097),
+                 dict(steps=[dict(first, state=None), second, last]), dict(seed=41),
+                 dict(planted=0), dict(operation="bfs"), dict(status="fail")):
+        reject(dict(fixed, **edit))
+    for raw in ("{", "[]", '{"seed":42,' + json.dumps(fixed)[1:]):
+        saved.write_text(raw)
+        invoke(pool, "--replay-record", saved, codes=(3,))
+
+
 def offline(pool, counter, tmp):
     path = "examples/sim-counter"
     total = report(SWEAT, "test", "--simulate", path, "--exhaustive")
     assert (total["status"], total["runs"], total["totalSteps"]) == ("pass", 6, 24)
     assert total == report(SWEAT, "test", path, "--simulate", "--exhaustive", "--runs", "6")
-    assert report(counter, "--exhaustive", "--runs", "5", code=2)["status"] == "incomplete"
+    partial = tmp / "partial.json"
+    incomplete = report(counter, "--exhaustive", "--runs", "5", "--record", partial, code=2)
+    assert incomplete["status"] == "incomplete"
+    assert report(counter, "--replay-record", partial)["steps"] == incomplete["steps"]
     assert report(counter, "--exhaustive", "--max-steps", "1")["runs"] == 2
     invoke(SWEAT, "test", "--simulate", "examples/hello", codes=(2,))
     invoke(SWEAT, "test", "--simulate", path, "--runs", "0", codes=(3,))
@@ -38,6 +89,8 @@ def offline(pool, counter, tmp):
     fault = report(SWEAT, "test", "--simulate", path, "--plant-bug", "--exhaustive",
                    "--record", record, "--html", html, code=1)
     assert json.loads(record.read_text()) == fault
+    assert report(SWEAT, "test", "--simulate", path, "--replay-record", record, "--twice", code=1) == report(
+        counter, "--plant-bug", "--replay", fault["lastReplayToken"], "--twice", code=1)
     assert fault["runs"] == 2 and fault["failure"]["kind"]["name"] == "lost increment"
     assert fault["steps"][-1]["state"] == "observed=1 expected=2"
     page = html.read_text()
@@ -55,19 +108,23 @@ def offline(pool, counter, tmp):
     assert [s["step"]["op"] for s in minimized["steps"]] == ["insert", "recycle", "write-stale"]
     assert report(pool, *case, code=1)["failure"] == minimized["failure"]
     assert report(pool, *case, "--max-trials", "1", code=1)["failure"]["shrinkTrials"] == 1
-    assert report(pool, "--plant-bug", "--replay", TOKEN, code=1)["steps"] == minimized["steps"]
+    record_replay(pool, counter, tmp, minimized)
     assert report(pool, "--fixed", "--replay", TOKEN)["status"] == "pass"
     drift = tmp / "unstable"
     invoke(SWEAT, "build", "tests/simulation", "--no-cache", "-o", drift)
-    tape = report(drift, "--runs", "1")["lastReplayToken"]
+    tape = report(drift, "--runs", "1", "--record", record)["lastReplayToken"]
+    invoke(drift, "--replay-record", record, codes=(3,), error="recorded state changed at step 0")
     assert report(drift, "--replay", tape)["steps"][-1]["state"] == "done"
-    invoke(drift, "--replay", tape, "--twice", codes=(3,))
+    invoke(drift, "--replay", tape, "--twice", codes=(3,), error="recorded state changed at step 0")
     invoke(drift, "--twice", codes=(3,))
-    longest = report(pool, "--runs", "1", "--max-steps", "4096")
+    longest = report(pool, "--runs", "1", "--max-steps", "4096", "--record", record)
     assert len(longest["steps"]) == 4096
-    assert report(pool, "--replay", longest["lastReplayToken"], "--twice")["steps"] == longest["steps"]
+    twice = report(pool, "--replay", longest["lastReplayToken"], "--twice")
+    assert twice["steps"] == longest["steps"]
+    assert twice == report(pool, "--replay-record", record, "--twice")
     large = str(2**64 - 1)
-    assert report(pool, "--seed", large, "--runs", "1")["seed"] == int(large)
+    assert report(pool, "--seed", large, "--runs", "1", "--record", record)["seed"] == int(large)
+    assert report(pool, "--replay-record", record)["seed"] == int(large)
     for args in (["--runs", "0"], ["--max-steps", "4097"], ["--runs", "1", "--runs", "2"],
                  ["--seed", str(2**64)], ["--max-trials", "0"], ["--schedule", "unknown"],
                  ["--plant-bug", "--fixed"], ["--replay", TOKEN, "--exhaustive"],
@@ -91,6 +148,171 @@ def offline(pool, counter, tmp):
                 " " * 1048577]:
         invoke(pool, "--serve", stdin=bad + "\n", codes=(3,))
     print("Native model, CLI, bounded exploration, host protocol, reports and replay checks passed")
+
+
+def trace_boundaries(model, tmp):
+    trace = tmp / "bounds.jsonl"
+    record = tmp / "bounds.json"
+    html = tmp / "bounds.html"
+    args = [model, "--trace", trace]
+    begin, rollback = b'{"action":"begin"}', b'{"action":"rollback"}'
+    init = b'{"init":true}'
+    raw = init + b'\r\n \r\n' + begin + b'\n' + rollback
+    trace.write_bytes(raw)
+    summary = "sqlite-tx trace pass (2 steps validated, 3 records)\n"
+    assert invoke(*args) == summary
+    detailed = report(*args)
+    assert [s["line"] for s in detailed["steps"]] == [3, 4]
+    assert invoke(*args, "--record", record) == summary
+    assert json.loads(record.read_text()) == detailed
+    assert invoke(*args, "--html", html) == summary
+    assert html.read_text().count("<details") == 2
+    for flag in ("--record", "--html"):
+        invoke(*args, flag, trace, codes=(3,), error="choose separate trace and report paths")
+        assert trace.read_bytes() == raw
+
+    # Alias collisions are checked by file identity and lexical path fallback.
+    alias_dir = tmp / "aliases"
+    out_dir = alias_dir / "out"
+    out_dir.mkdir(parents=True)
+    real_trace = alias_dir / "trace.jsonl"
+    real_trace.write_bytes(raw)
+    aliases = [str(alias_dir) + "/./trace.jsonl", str(out_dir) + "/../trace.jsonl"]
+    rel_trace = os.path.relpath(real_trace, ROOT)
+    if rel_trace != str(real_trace):
+        aliases.append(rel_trace)
+    for alias in aliases:
+        for flag in ("--record", "--html"):
+            invoke(model, "--trace", real_trace, flag, alias, codes=(3,),
+                   error="choose separate trace and report paths")
+            assert real_trace.read_bytes() == raw
+    hard = alias_dir / "trace-hard.jsonl"
+    try:
+        os.link(real_trace, hard)
+    except OSError:
+        hard = None
+    if hard is not None:
+        for flag in ("--record", "--html"):
+            invoke(model, "--trace", real_trace, flag, hard, codes=(3,),
+                   error="choose separate trace and report paths")
+            assert real_trace.read_bytes() == raw and hard.read_bytes() == raw
+    sym = alias_dir / "trace-link.jsonl"
+    try:
+        os.symlink(real_trace.name, sym)
+    except OSError:
+        sym = None
+    if sym is not None:
+        for flag in ("--record", "--html"):
+            invoke(model, "--trace", real_trace, flag, sym, codes=(3,),
+                   error="choose separate trace and report paths")
+            assert real_trace.read_bytes() == raw
+    out_a = out_dir / "result.json"
+    lexical_out = str(out_dir) + "/./result.json"
+    invoke(model, "--trace", real_trace, "--record", out_a, "--html", lexical_out,
+           codes=(3,), error="choose separate report paths")
+    assert not out_a.exists()
+    link_dir = alias_dir / "out-link"
+    try:
+        os.symlink(out_dir.name, link_dir, target_is_directory=True)
+    except OSError:
+        link_dir = None
+    if link_dir is not None:
+        invoke(model, "--trace", real_trace, "--record", out_a,
+               "--html", link_dir / "result.json", codes=(3,),
+               error="choose separate report paths")
+        assert not out_a.exists()
+    existing = out_dir / "existing.json"
+    existing.write_bytes(b"keep")
+    other = out_dir / "other.html"
+    linked = False
+    try:
+        os.link(existing, other)
+        linked = True
+    except OSError:
+        try:
+            os.symlink(existing.name, other)
+            linked = True
+        except OSError:
+            pass
+    if linked:
+        invoke(model, "--trace", real_trace, "--record", existing, "--html", other,
+               codes=(3,), error="choose separate report paths")
+        assert existing.read_bytes() == b"keep"
+    invoke(model, "--bfs", "--record", out_a, "--html", lexical_out,
+           codes=(3,), error="choose separate report paths")
+    invoke(model, "--bfs", "--record", out_a, "--save-trace", lexical_out,
+           codes=(3,), error="choose separate report paths")
+    assert not out_a.exists()
+    if link_dir is not None:
+        invoke(model, "--bfs", "--html", out_a, "--save-trace", link_dir / "result.json",
+               codes=(3,), error="choose separate report paths")
+        assert not out_a.exists()
+
+    for data, error in (
+        (b"", "trace file contains no records"),
+        (b"\t \r\n\n\r", "trace file contains no records"),
+        (b"\r\n\n {", "line 3: invalid JSONL record: expected JSON string"),
+        (b'{"action":"begin","action":"commit"}', "line 1: invalid JSONL record: duplicate JSON object key"),
+        (b"[]", "line 1: expected a JSON object"),
+        (b'{"init":0}', "line 1: `init` must be a boolean"),
+        (b'{"init":true,"action":"begin"}', "line 1: `init` record must not also contain `action`"),
+        (begin + b"\n" + init, "line 2: `init` record must appear once before action steps"),
+        (init + b"\n\n" + init, "line 3: `init` record must appear once before action steps"),
+        (b'{"state":{}}', "line 1: missing required string field `action`"),
+        (b'{"action":0}', "line 1: `action` must be a string"),
+        (b'{"action":""}', "line 1: `action` must not be empty"),
+        (b'{"action":"begin","state":null}', "line 1: `state` must be a JSON object"),
+        (b'{"init":true,"state":1}', "line 1: `state` must be a JSON object"),
+    ):
+        trace.write_bytes(data)
+        for opts in ([], ["--json"]):
+            invoke(*args, *opts, codes=(3,), error=error)
+
+    for data, line, steps, records, reason in (
+        (begin + b"\r\n\r\n" + begin, 3, 1, 2, "action `begin` is not enabled in current state"),
+        (b'\n{"action":"begin","state":{"in_tx":false}}\r\n', 2, 0, 1,
+         "state field `in_tx` diverged after `begin` (expected true, got false)"),
+        (b'{"init":true,"state":{"closed":true}}', 1, 0, 1,
+         "initial state field `closed` diverged (expected false, got true)"),
+    ):
+        trace.write_bytes(data)
+        message = f"line {line}: {reason}"
+        assert invoke(*args, codes=(1,)) == (
+            f"sqlite-tx trace fail ({steps} steps validated, {records} records)\n{message}\n")
+        result = report(*args, code=1)
+        assert result["failure"]["message"] == message
+        assert (result["failure"]["line"], result["failure"]["stepIndex"]) == (line, steps)
+
+    # The limit counts physical lines, even after an early divergence.
+    for ending in (b"", b"\n"):
+        trace.write_bytes(b"\n" * 999_999 + init + ending)
+        assert invoke(*args) == "sqlite-tx trace pass (0 steps validated, 1 records)\n"
+    for data in (b"\n" * 1_000_000 + init, rollback + b"\n" * 1_000_001):
+        trace.write_bytes(data)
+        invoke(*args, codes=(3,), error="trace exceeds 1,000,000 lines")
+    padded = init.ljust(1 << 20)
+    for ending in (b"\n", b"\r\n", b"\r", b""):
+        trace.write_bytes(padded + ending)
+        invoke(*args)
+        trace.write_bytes(b"\n" + padded + b" " + ending)
+        invoke(*args, codes=(3,), error="line 2: exceeds 1 MiB limit")
+    # Root object, init flag, data array and 16,381 array elements.
+    prefix = b'{"init":true,"data":[' + b"0," * 16_380
+    trace.write_bytes(prefix + b"0]}")
+    invoke(*args)
+    trace.write_bytes(prefix + b"0,0]}")
+    invoke(*args, codes=(3,), error="line 1: invalid JSONL record: JSON node limit exceeded")
+    with trace.open("wb") as f:
+        f.truncate((64 << 20) + 1)
+    invoke(*args, codes=(3,), error=f"cannot read trace {trace}: file exceeds max_bytes limit")
+
+    # A summary has no timeline and must not hit the detailed report limit.
+    trace.write_bytes((begin + b"\n" + rollback + b"\n") * 50_000)
+    assert invoke(*args) == "sqlite-tx trace pass (100000 steps validated, 100000 records)\n"
+    invoke(*args, "--json", codes=(3,), error="trace report exceeds 16 MiB")
+    large_html = tmp / "large.html"
+    invoke(*args, "--html", large_html, codes=(3,), error="HTML report exceeds 16 MiB")
+    assert not large_html.exists()
 
 
 def offline_state_models(sqlite_tx, quic_conn, tmp):
@@ -164,11 +386,7 @@ def offline_state_models(sqlite_tx, quic_conn, tmp):
     tr_strict = report(sqlite_tx, "--trace", sub_path, "--strict-state", code=1)
     assert tr_strict["failure"]["kind"] == "state_mismatch" and tr_strict["failure"]["actual"] == "<missing>"
 
-    # Malformed / empty / duplicate-key JSONL and invalid CLI options exit 3
-    for idx, bad in enumerate(['{"action":"begin"\n', "   \n", '{"action":"begin","action":"close"}\n', '{"state":{}}\n']):
-        p = tmp / f"bad-{idx}.jsonl"
-        p.write_text(bad)
-        invoke(sqlite_tx, "--trace", p, codes=(3,))
+    trace_boundaries(sqlite_tx, tmp)
     for bad_args in (["--trace", sql_trace, "--bfs"], ["--strict-state"], ["--jobs", "0"], ["--jobs", "65"],
                      ["--max-states", "0"], ["--plant-bug", "--fixed"], ["--record", sql_rec, "--html", sql_rec]):
         invoke(sqlite_tx, *bad_args, codes=(3,))

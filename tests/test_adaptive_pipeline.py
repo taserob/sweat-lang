@@ -105,22 +105,22 @@ fn decisions() {
 
 fn identity(i: USize) io -> Int { to_int(i) }
 
-fn fixed() io {
-  var pool = AdaptivePool.new(4usize, 4usize, 500000u64) else panic("config")
+fn fixed(workers: USize) io {
+  var pool = AdaptivePool.new(workers, workers, 500000u64) else panic("config")
   let gate = AtomicInt.new(0)
   let end = monotonic_ns() + 5000000000u64
-  let count = pool.parallel_for(4usize, fn(i: USize) -> Int {
+  let count = pool.parallel_for(workers, fn(i: USize) -> Int {
     let _ = gate.fetch_add(1)
-    while gate.load() != 4 { assert monotonic_ns() < end }
+    while gate.load() != to_int(workers) { assert monotonic_ns() < end }
     1
   })
-  assert count == 4
+  assert count == to_int(workers)
   let _ = pool.parallel_for(8195usize, identity)
   let alloc = heap_alloc_count()
   for _ in 0..100 {
     let v = pool.parallel_for(8195usize, identity)
     assert v == 8195 * 8194 / 2
-    assert pool.workers() == 4usize
+    assert pool.workers() == workers
   }
   assert heap_alloc_count() == alloc
 }
@@ -150,7 +150,8 @@ fn stress() io {
 
 fn main() io {
   decisions()
-  fixed()
+  fixed(1usize)
+  fixed(4usize)
   stress()
   assert heap_live_count() == 0
   println("sizing ok")

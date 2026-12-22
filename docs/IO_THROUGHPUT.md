@@ -5,6 +5,11 @@ belongs to one stream. Give each worker its own stream or coordinate access
 with a lock. Copying the wrapper shares the underlying file descriptor and
 file position. It does not duplicate a file or synchronize concurrent users.
 
+For numeric columns, use [`write_int` and `write_u64`](COLLECTIONS.md#write-decimal-numbers-to-a-stream)
+to format decimal values without temporary strings. The `_line` methods
+also write the newline. Measure both paths with
+`python3 tests/test_io_throughput.py --benchmark`.
+
 ## Reuse one buffer
 
 For a blocking transfer, allocate once and write only the prefix filled
@@ -36,6 +41,10 @@ indicates EOF when the destination has nonzero length. The unread suffix
 retains its old contents. A shared destination detaches on mutation, so
 keep a unique owner when reusing storage. `write_prefix` rejects counts
 larger than the buffer.
+
+The default 4 KiB staging buffer is allocated on the first refill.
+A reader used only for direct reads can skip this allocation entirely.
+Use `BufReader.with_capacity(fd, n)` to allocate staging space up front.
 
 Use `read_bytes(n)` to fill a newly owned buffer up to `n` bytes or EOF.
 The reader uses direct reads for requests from its staging buffer size up
@@ -155,6 +164,12 @@ other copies after one copy closes the descriptor.
 `BufWriter.close()` attempts a final flush, releases the owned descriptor
 even on failure, and returns the first error. For retryable writes,
 call `flush()` before closing and handle a pending suffix there.
+
+On WASI Preview 1, use `new` or `with_capacity` with a descriptor supplied
+by the host. The same ownership rules apply. A reachable `close()` needs
+the `fd_close` import, even when a call borrows a standard stream and skips
+the host close. Buffered reads and writes use `fd_read` and `fd_write`.
+Path-based opening and creation remain unavailable on this target.
 
 ## Scatter and gather on Linux
 

@@ -24,7 +24,7 @@ use std.os (getuid)
 use std.rt (heap_live_count, to_int)
 use std.fs (read_dir)
 use std.thread (Thread)
-use postgres.pool (Pool, PoolHandle, Lease)
+use postgres.pool (Pool, PoolHandle, PoolStats, Lease)
 use postgres.migrations (Migration, migrate)
 use std.io (println)
 use std.time (monotonic_ns, sleep_ms)
@@ -145,7 +145,7 @@ fn contention(handle: PoolHandle) io {
         q.bind(value)
         let rows = db.query(q) else panic("concurrent query")
         assert first(rows) == value
-        let snapshot = handle.stats()
+        let snapshot: PoolStats = handle.stats()
         assert snapshot.leased > 0usize && snapshot.leased + snapshot.idle == 2usize
         db.release() else panic("concurrent release")
       }

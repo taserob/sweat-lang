@@ -103,9 +103,15 @@ test-pipeline-tools: $(PIPELINE_APPS) swc scat
 bench-pipeline-tools: $(PIPELINE_APPS) swc scat
 	@set -e; for suite in $(PIPELINE_TESTS); do python3 tests/test_$$suite.py --bench; done
 
-test-cli-tools: test-sgrep test-sawk test-pipeline-tools $(CLI_APPS)
+test-cli-tools: test-sgrep test-sawk test-sjq test-pipeline-tools $(CLI_APPS)
 	python3 tests/test_cli_benchmark.py
 	python3 tests/test_cli_tools.py
+	python3 tests/test_scomm.py
+
+.PHONY: test-sjq
+test-sjq: sjq
+	python3 tests/test_sjq_groups.py
+	python3 tests/test_sjq_projection.py
 
 test-sawk: bootstrap
 	python3 tests/test_sawk_numbers.py --compiler ./$(STAGE2)
@@ -136,7 +142,7 @@ test-sweat-motion: smotion
 	./$(STAGE2) test packages/sweat-motion --link-c --human
 
 test-sgrep: sgrep
-	python3 tests/test_sgrep.py --compiler ./$(STAGE2)
+	python3 tests/test_sgrep.py --compiler ./$(STAGE2) --no-build
 	python3 tests/test_sgrep_fast.py --compiler ./$(STAGE2)
 
 test-sweat-ui: sweat-ui
@@ -179,8 +185,10 @@ check-dev-tools: dev-tools
 	build/gen-agent-dict --check
 	build/gen-studio --check
 	python3 tests/test_dev_tools.py
+	python3 tests/check_doc_examples.py --compiler ./$(STAGE2)
 	python3 tests/test_agent_workflows.py
 	python3 tests/test_sdk_parity.py
+	python3 tests/test_sdk_linux_elf.py
 
 test-chart-browser: analytics
 	node tests/test_chart_browser.mjs
@@ -247,28 +255,62 @@ test-performance: bootstrap check-dev-tools
 	python3 tests/test_io_throughput.py --compiler ./$(STAGE2)
 	python3 tests/test_memory_pool.py --compiler ./$(STAGE2)
 	python3 tests/test_hotloop_opt.py --compiler ./$(STAGE2)
+	python3 tests/test_levenshtein.py --compiler ./$(STAGE2) --aarch64
 	python3 tests/test_string_borrow.py --compiler ./$(STAGE2)
+	python3 tests/test_string_operands.py --compiler ./$(STAGE2)
+	python3 tests/test_string_view.py --compiler ./$(STAGE2)
+	python3 tests/test_set_operations.py --compiler ./$(STAGE2)
+	python3 tests/test_list_pipeline.py --compiler ./$(STAGE2)
 	python3 tests/test_frame_metrics.py --compiler ./$(STAGE2)
 	python3 tests/test_render_graph.py --compiler ./$(STAGE2)
 	python3 tests/test_shader_reload.py --compiler ./$(STAGE2)
 	python3 tests/test_sprof.py --compiler ./$(STAGE2)
 	SWEAT_AUDIT=build/sweat-audit python3 tests/test_safety_audit.py
+	python3 tests/test_bench_workloads.py
+	python3 tests/bench_json.py --compiler ./$(STAGE2) --quotes --runs 1
 	python3 tests/bench_workloads.py --compiler ./$(STAGE2) --workers 1,4 --runs 1 --warmup 0
 
 bench-workloads: bootstrap
 	python3 tests/test_concurrency.py --compiler ./$(STAGE2) --benchmark
 	python3 tests/bench_workloads.py --compiler ./$(STAGE2)
 
-test: bootstrap browser sgrep sweat-ui check-spec test-performance test-sawk check-simulation
+# Compiler and SDK regressions also run independently of the larger application suites.
+REGRESSION_TESTS = a64_hfa_abi a64_syscall agent_diag_tools allocator_opt api_contracts \
+                   bindgen_long_double bloat_crc_dce bounded_text_read bounded_var_remainder \
+                   byte_classification caps cleanup_parity \
+                   compress_rattle gif_encode list_bulk_opts nested_temp_view opt_verify \
+                   osc_and_gate pgo_twopass query_impact range_safety stack_depth verify_and_blame wasm_list_fusion \
+                   x64_hfa_abi
+
+.PHONY: test-regressions
+test-regressions: bootstrap sweat-mcp test-sjq
+	@set -e; for suite in $(REGRESSION_TESTS); do \
+		echo "Running tests/test_$$suite.py"; \
+		python3 tests/test_$$suite.py --compiler "$(abspath $(STAGE2))"; \
+	done
+	SWEAT_BIN="$(abspath $(STAGE2))" python3 tests/test_derive_lengths.py
+	SWEAT="$(abspath $(STAGE2))" python3 tests/test_silk_core.py
+	python3 tests/test_playground.py "$(abspath $(STAGE2))"
+
+test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-regressions test-sawk check-simulation
 	python3 tests/run_stage0_tests.py
 	python3 tests/run_selfhost_tests.py --compiler ./$(STAGE2)
 	python3 tests/test_lang_core.py --compiler ./$(STAGE2)
+	python3 tests/test_short_functions.py --compiler ./$(STAGE2)
+	python3 tests/test_typo_distance.py --compiler ./$(STAGE2)
+	python3 tests/test_compiler_text.py --compiler ./$(STAGE2)
 	python3 tests/test_diag_bt.py --compiler ./$(STAGE2)
+	python3 tests/test_native_layout.py --compiler ./$(STAGE2)
+	python3 tests/test_debug_unwind.py --compiler ./$(STAGE2)
+	python3 tests/test_entry_abi.py --compiler ./$(STAGE2)
+	python3 tests/test_optimized_views.py --compiler ./$(STAGE2)
+	python3 tests/test_byte_search.py --compiler ./$(STAGE2)
 	python3 tests/test_crypto_tls.py --compiler ./$(STAGE2)
 	python3 tests/test_stdlib_sync.py --compiler ./$(STAGE2)
 	python3 tests/test_differential.py --compiler ./$(STAGE2)
 	python3 tests/test_backends.py --compiler ./$(STAGE2)
 	python3 tests/test_tooling_lsp.py --compiler ./$(STAGE2)
+	python3 tests/test_lsp_positions.py --compiler ./$(STAGE2)
 	python3 tests/test_affected.py --compiler ./$(STAGE2)
 	python3 tests/test_build_cache.py --compiler ./$(STAGE2)
 	python3 tests/test_cas_vcs.py --compiler ./$(STAGE2)
@@ -278,7 +320,10 @@ test: bootstrap browser sgrep sweat-ui check-spec test-performance test-sawk che
 	python3 tests/test_effects_meta.py --compiler ./$(STAGE2)
 	python3 tests/test_realtime.py --compiler ./$(STAGE2)
 	python3 tests/test_opt_regalloc.py --compiler ./$(STAGE2)
+	python3 tests/test_loop_end_hoist.py --compiler ./$(STAGE2)
+	python3 tests/test_frame_lifetime.py --compiler ./$(STAGE2)
 	python3 tests/test_index_codegen.py --compiler ./$(STAGE2)
+	python3 tests/test_index_methods.py --compiler ./$(STAGE2)
 	python3 tests/test_operator_chains.py --compiler ./$(STAGE2)
 	python3 tests/test_recursive_arrays.py --compiler ./$(STAGE2)
 	python3 tests/test_loop_simd.py --compiler ./$(STAGE2)
@@ -316,8 +361,6 @@ test: bootstrap browser sgrep sweat-ui check-spec test-performance test-sawk che
 	python3 tests/test_t3_proto_taseos.py --compiler ./$(STAGE2)
 	python3 tests/test_input_rt.py --compiler ./$(STAGE2)
 	python3 tests/test_cross_os_gui_pty_sandbox.py
-	python3 tests/test_sgrep.py --compiler ./$(STAGE2)
-	python3 tests/test_sgrep_fast.py --compiler ./$(STAGE2)
 	python3 tests/test_sweat_ui.py --compiler ./$(STAGE2)
 	python3 tests/test_std_kms.py --compiler ./$(STAGE2)
 	python3 tests/test_vulkan.py --compiler ./$(STAGE2)
@@ -335,7 +378,7 @@ test: bootstrap browser sgrep sweat-ui check-spec test-performance test-sawk che
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.1.2
+RELEASE_BASE = sweat-1.1.5
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256
@@ -344,6 +387,10 @@ RELEASE_FILES += $(RELEASE_BASE)-source.tar.gz
 RELEASE_SUMS = $(RELEASE_BASE).sha256
 endif
 ifeq ($(WITH_SDK),1)
+# All four archives are produced by `make sdk-package SDK_TARGET=<host>`
+# (linux-sdk is the Linux-only shortcut). Per docs/RELEASE.md the macOS
+# and Windows archives must still be extracted, signed/tested on their
+# native host, and repacked before signing; packaging alone does not sign.
 RELEASE_FILES += $(RELEASE_BASE)-linux-x86_64-sdk.tar.gz $(RELEASE_BASE)-linux-aarch64-sdk.tar.gz \
 	$(RELEASE_BASE)-macos-aarch64.tar.gz $(RELEASE_BASE)-windows-x64.zip
 RELEASE_SUMS = $(RELEASE_BASE).sha256
@@ -476,13 +523,13 @@ sdk-binaries: bootstrap
 	done; \
 	if test "$(SDK_TARGET)" = linux-aarch64; then \
 	  ./$(STAGE2) build apps/smotion $(SDK_FLAGS) --emit-obj --release --link-c --no-cache --human -o $(SDK_BIN)/../smotion.o; \
-	  $(AARCH64_CC) -pie -s -Wl,-z,noexecstack -o $(SDK_BIN)/smotion $(SDK_BIN)/../smotion.o -ldl; \
+	  $(AARCH64_CC) -pie -s -Wl,-z,relro,-z,now,-z,noexecstack -o $(SDK_BIN)/smotion $(SDK_BIN)/../smotion.o -ldl; \
 	elif test "$(SDK_TARGET)" = linux-x86_64; then \
 	  ./$(STAGE2) build apps/smotion --release --strip --link-c --no-cache --human -o $(SDK_BIN)/smotion; \
 	else \
 	  compile apps/smotion smotion; \
 	fi
-	python3 tests/sdk_parity.py --built "$(SDK_TARGET)"
+	python3 tests/sdk_parity.py --built "$(SDK_TARGET)" --built-dir "$(SDK_BIN)"
 
 .PHONY: check-release release-source release-manifest check-memory check-security check-soak sign-release verify-release
 check-memory: build/sweat
@@ -503,27 +550,70 @@ check-release: check-sdk-inventory
 	$(MAKE) release-manifest
 
 # Run from the reviewed snapshot commit. Archiving a tree omits Git metadata.
+# Refuse a dirty tree so the archive cannot silently diverge from the
+# reviewed sources the binaries were built from; ALLOW_DIRTY=1 overrides.
 release-source:
-	@set -eu; mkdir -p build; tmp=$$(mktemp build/.source.XXXXXXXX); \
+	@set -eu; if test "$(ALLOW_DIRTY)" != "1" && test -n "$$(git status --porcelain)"; then \
+	  echo "release-source: refusing to archive a dirty tree (git status --porcelain is non-empty)." >&2; \
+	  echo "Commit or stash the changes, or re-run with ALLOW_DIRTY=1 to override." >&2; \
+	  git status --short; exit 2; fi; \
+	mkdir -p build; tmp=$$(mktemp build/.source.XXXXXXXX); \
 	trap 'rm -f "$$tmp" "$$tmp.gz"' EXIT; \
 	git -c tar.umask=0022 archive --format=tar --mtime=2000-01-01T00:00:00Z --prefix=$(RELEASE_BASE)/ 'HEAD^{tree}' > "$$tmp"; \
 	gzip -n -9 -c "$$tmp" > "$$tmp.gz"; chmod 0644 "$$tmp.gz"; \
 	mv -fT "$$tmp.gz" build/$(RELEASE_BASE)-source.tar.gz
 
 # Package only the reviewed source archive and the freshly built binary set.
-.PHONY: linux-sdk
-linux-sdk: sdk-binaries
-	@set -eu; case "$(SDK_TARGET)" in linux-*) ;; *) echo "linux-sdk requires a Linux SDK_TARGET" >&2; exit 2;; esac; \
-	name=$(RELEASE_BASE)-$(SDK_TARGET)-sdk; tmp=$$(mktemp -d build/.sdk.XXXXXXXX); \
+# Depends on release-source so the tarball is always freshly archived from
+# HEAD (and the dirty-tree guard above applies) instead of trusting a
+# possibly stale build/$(RELEASE_BASE)-source.tar.gz.
+# Archive names follow docs/RELEASE.md / tests/sdk_parity.py: Linux SDKs
+# carry a -sdk suffix, macOS is a plain tar.gz, Windows is a .zip. The
+# macOS/Windows archives still need native signing/testing before release.
+.PHONY: sdk-package linux-sdk
+sdk-package: release-source sdk-binaries
+	@set -eu; \
+	case "$(SDK_TARGET)" in \
+	  linux-*) name=$(RELEASE_BASE)-$(SDK_TARGET)-sdk; format=tar ;; \
+	  macos-*) name=$(RELEASE_BASE)-$(SDK_TARGET); format=tar ;; \
+	  windows-*) name=$(RELEASE_BASE)-$(SDK_TARGET); format=zip ;; \
+	  *) echo "sdk-package: unsupported SDK_TARGET $(SDK_TARGET)" >&2; exit 2 ;; \
+	esac; \
+	tmp=$$(mktemp -d build/.sdk.XXXXXXXX); \
 	trap 'rm -rf "$$tmp"' EXIT; \
 	tar -xzf build/$(RELEASE_BASE)-source.tar.gz -C "$$tmp"; \
 	mv "$$tmp/$(RELEASE_BASE)" "$$tmp/$$name"; mkdir "$$tmp/$$name/bin"; \
 	for exe in $(SDK_COMMANDS); do \
-	  install -m 0755 "$(SDK_BIN)/$$exe" "$$tmp/$$name/bin/$$exe"; \
+	  install -m 0755 "$(SDK_BIN)/$$exe$(SDK_SUFFIX)" "$$tmp/$$name/bin/$$exe$(SDK_SUFFIX)"; \
 	done; \
-	tar -C "$$tmp" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-	  --mode='u+rwX,go+rX,go-w' -cf "$$tmp/sdk.tar" "$$name"; \
-	gzip -n -9 "$$tmp/sdk.tar"; mv -fT "$$tmp/sdk.tar.gz" "build/$$name.tar.gz"
+	if test "$$format" = zip; then \
+	  printf '%s\n' \
+	    'import os, sys, zipfile' \
+	    'root, out = sys.argv[1], sys.argv[2]' \
+	    'base = os.path.dirname(root)' \
+	    'entries = []' \
+	    'for dirpath, _dirs, files in os.walk(root):' \
+	    '    for f in files:' \
+	    '        full = os.path.join(dirpath, f)' \
+	    '        entries.append((os.path.relpath(full, base), full))' \
+	    'with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:' \
+	    '    for arc, full in sorted(entries):' \
+	    '        info = zipfile.ZipInfo(arc, date_time=(1980, 1, 1, 0, 0, 0))' \
+	    '        info.create_system = 3' \
+	    '        info.external_attr = (0o100755 if os.access(full, os.X_OK) else 0o100644) << 16' \
+	    '        info.compress_type = zipfile.ZIP_DEFLATED' \
+	    '        zf.writestr(info, open(full, "rb").read(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)' \
+	    > "$$tmp/mkzip.py"; \
+	  python3 "$$tmp/mkzip.py" "$$tmp/$$name" "build/$$name.zip"; \
+	else \
+	  tar -C "$$tmp" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+	    --mode='u+rwX,go+rX,go-w' -cf "$$tmp/sdk.tar" "$$name"; \
+	  gzip -n -9 "$$tmp/sdk.tar"; mv -fT "$$tmp/sdk.tar.gz" "build/$$name.tar.gz"; \
+	fi
+
+linux-sdk:
+	@case "$(SDK_TARGET)" in linux-*) ;; *) echo "linux-sdk requires a Linux SDK_TARGET" >&2; exit 2;; esac
+	$(MAKE) --no-print-directory sdk-package SDK_TARGET=$(SDK_TARGET)
 
 release-manifest:
 	@set -eu; cd "$$RELEASE_DIR"; tmp=$$(mktemp .sums.XXXXXXXX); trap 'rm -f "$$tmp"' EXIT; \

@@ -40,6 +40,17 @@ def check(runner, directory):
         compare(query, mixed, "-F,")
         compare(query, mixed.replace(b"\n", b":"), "-F,", "-v", "RS=:")
         compare(query, mixed.replace(b",", b" \t "))
+    # A field can span an entire word, end in the next one or be
+    # followed by more whitespace than fits in a word. Include a missing
+    # final field and newlines used as blanks under a custom RS.
+    spaced = b"|".join(
+        b" " * i + b"abc" + b"\t" * (1 + i) + b"d" * (i + 1) + b"\n42"
+        for i in range(32)
+    ) + b"||   |last"
+    for query in (freq, "{n+=NF} END {print NR,FNR,NF,n}", "{a[$2]++}" + end):
+        compare(query, spaced, "-v", "RS=|")
+    compare("{n+=NF} END {print NR,NF,n}", b"one " + b"x" * 262145 + b" 3\n  last")
+
     compare(freq, b"one,two\n\n", "-F,")
     compare(freq, b"one,two\n", "-F,")
     compare(freq, b"\n", "-F,")

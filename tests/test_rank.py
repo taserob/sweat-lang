@@ -8,8 +8,8 @@ from test_backends import QEMU, run_wasm_wasi
 
 SOURCE = r'''@forbid(unsafe)
 module selection
-use std.collections (nth_int, select_nth_unstable, sort_ints)
-use std.rt (heap_alloc_count, heap_live_count, to_int, to_usize)
+use std.collections (nth_int, select_nth_unstable, select_nth_unstable_range, sort_ints)
+use std.rt (f64_bits, f64_from_bits, heap_alloc_count, heap_live_count, to_int, to_usize)
 use std.io (println)
 
 fn check(ref xs: List[Int], rank: USize) io {
@@ -28,10 +28,48 @@ fn check(ref xs: List[Int], rank: USize) io {
   println(String.from_int(actual))
 }
 
+fn ranges() {
+  var data: List[Int] = List.empty()
+  data.push(9999)
+  for i in 0..1024 { data.push(i * 73 % 1024) }
+  data.push(-9999)
+  let original = data
+  let before = heap_alloc_count()
+  assert select_nth_unstable_range(inout data, 1usize, 1usize, 1usize).is_none()
+  assert select_nth_unstable_range(inout data, 2usize, 1usize, 1usize).is_none()
+  assert select_nth_unstable_range(inout data, 1usize, 9usize, 0usize).is_none()
+  assert select_nth_unstable_range(inout data, 1usize, 9usize, 9usize).is_none()
+  assert select_nth_unstable_range(inout data, 1usize, 1027usize, 5usize).is_none()
+  assert heap_alloc_count() == before
+  for rank in [1usize, 18usize, 512usize, 973usize, 1024usize] {
+    var work = data
+    let pivot = select_nth_unstable_range(inout work, 1usize, 1025usize, rank) else panic("range")
+    assert pivot == to_int(rank) - 1 && work[rank] == pivot
+    assert work[0usize] == 9999 && work[1025usize] == -9999
+    for i in 1usize..rank { assert work[i] <= pivot }
+    for i in (rank + 1usize)..1025usize { assert work[i] >= pivot }
+    sort_ints(inout work)
+    for i in 1usize..1025usize { assert work[i] == to_int(i) - 1 }
+  }
+  for i in 0usize..data.len() { assert data[i] == original[i] }
+}
+
 fn cases() io {
+  ranges()
+  var signed: List[F64] = List.empty()
+  signed.push(0.0)
+  signed.push(-1.0)
+  signed.push(f64_from_bits(9223372036854775808u64))
+  signed.push(-1.0)
+  let high_zero = select_nth_unstable(inout signed, 3usize) else panic("zero")
+  assert f64_bits(high_zero) == 9223372036854775808u64
   var words: List[String] = List.empty()
   for i in 0..91 { words.push(String.from_int(i * 37 % 47)) }
   let original = words
+  var edges = words
+  let low = select_nth_unstable(inout edges, 0usize) else panic("min")
+  let high = select_nth_unstable(inout edges, 90usize) else panic("max")
+  assert low == "0" && high == "9"
   let mid = select_nth_unstable(inout words, 45usize) else panic("string")
   assert words[45usize] == mid
   for i in 0usize..91usize {

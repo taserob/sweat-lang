@@ -36,6 +36,11 @@ import subprocess
 import sys
 import tempfile
 
+if __package__:
+    from .language_cases import LANGUAGE_CASES
+else:
+    from language_cases import LANGUAGE_CASES
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU_A64 = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64") or "/usr/bin/qemu-aarch64"
 NODE = shutil.which("node") or "/usr/bin/node"
@@ -185,6 +190,13 @@ fn main() io -> Unit {
     ran = run_a64(shift_bin) if built.returncode == 0 else built
     check(ran.returncode == 0 and ran.stdout.splitlines() == ["i8 ok", "i16 ok", "i32 ok", "u16 ok"],
           "AArch64 variable left shifts retain their declared width and sign", ran.stderr + ran.stdout)
+
+    for path, expected, label in LANGUAGE_CASES:
+        binary = os.path.join(td, path.stem)
+        built = build_a64(compiler, path, binary)
+        ran = run_a64(binary) if built.returncode == 0 else built
+        check(ran.returncode == 0 and ran.stdout.strip() == expected,
+              f"{label} [AArch64]", ran.stderr or repr(ran.stdout))
 
     # A1. Drop trait & with RAII (LIFO, drop flags, Enter, wildcard, early return/?/fail/break, 0 leaks)
     print("\n--- A1. AArch64 Drop Trait & with RAII ---")
@@ -1155,6 +1167,25 @@ fn main() -> Unit {
             "A6h. AArch64 PIE backtrace: violated ensures/old contract",
         ),
     ]
+    # The flag-setting register operations must trap on signed overflow,
+    # unsigned carry and borrow. A count of 64 cannot fit the instruction.
+    for name, ty, expr, args, reason in [
+        ("signed", "Int", "x + (y >> 63)", "Int.min, -1", "integer overflow"),
+        ("carry", "U64", "x + (y << 63u64)", "0x8000000000000000u64, 1u64", "integer overflow"),
+        ("borrow", "U64", "x - (y >> 63u64)", "0u64, 0x8000000000000000u64", "integer overflow"),
+        ("count", "Int", "x ^ (y >> 64)", "1, 2", "shift out of range"),
+    ]:
+        bt_cases.append((
+            f"a6_bt_shift_{name}",
+            f"""module main
+@inline(never)
+fn shifted(x: {ty}, y: {ty}) -> {ty} {{ {expr} }}
+fn main() {{ let _ = shifted({args}) }}
+""",
+            f"panic: {reason} at ",
+            ["in shifted", "#0 shifted (", "#1 main ("],
+            f"AArch64 shifted operand preserves {name} trap and backtrace",
+        ))
     for cname, csrc, want_pfx, want_subs, label in bt_cases:
         cp = make_a64_file(td, cname, csrc)
         cb = os.path.join(td, cname + "_bin")
@@ -1246,1209 +1277,9 @@ def run_wasm_suite(compiler, td):
     print("\n" + "=" * 72)
     print("PART B: Wasm32 Wave 2 Feature Parity (Node WebAssembly + WASI)")
     print("=" * 72)
-    # =====================================================================
-    print("=== 1. Wasm32 Custom Destructors (Drop) & with RAII Blocks ===")
-    drop_src = """
-use std.io (print)
-use std.rt (heap_live_count)
-
-struct Log {
-  events: List[Int]
-}
-
-struct Guard {
-  id: Int
-  label: String
-  log: Box[Log]
-}
-
-impl Drop for Guard {
-  fn drop(inout self) {
-self.log.events.push(self.id)
-  }
-}
-
-fn consume_guard(g: Guard) -> Int {
-  let id = g.id
-  id
-}
-
-fn rewrap_guard(g: Guard, new_id: Int) -> Guard {
-  let lg = g.log
-  Guard(id: new_id, label: "rewrap-" + g.label, log: lg)
-}
-
-fn early_ret_drop(log: Box[Log], flag: Bool) -> Int {
-  let g1 = Guard(id: 10, label: "a", log: log)
-  if flag {
-let g2 = Guard(id: 11, label: "b", log: log)
-return g1.id + g2.id
-  }
-  99
-}
-
-struct MyErr { code: Int }
-
-fn maybe_fail(ok_flag: Bool) fails MyErr -> Int {
-  if !ok_flag {
-fail MyErr(code: 7)
-  }
-  42
-}
-
-fn try_fail_drop(log: Box[Log], ok_flag: Bool) fails MyErr -> Int {
-  let g = Guard(id: 20, label: "try", log: log)
-  let v = maybe_fail(ok_flag)?
-  v + g.id
-}
-
-fn cond_move(log: Box[Log], do_move: Bool) -> Int {
-  let g = Guard(id: 30, label: "cond", log: log)
-  if do_move {
-return consume_guard(g)
-  }
-  0
-}
-
-struct Holder {
-  g: Guard
-  tag: Int
-}
-
-struct GenGuard[T] {
-  id: Int
-  payload: T
-  log: Box[Log]
-}
-
-impl[T] Drop for GenGuard[T] {
-  fn drop(inout self) {
-self.log.events.push(self.id)
-  }
-}
-
-struct Lock {
-  id: Int
-  log: Box[Log]
-}
-
-impl Enter for Lock {
-  fn enter(inout self) -> Unit {
-self.log.events.push(self.id)
-  }
-}
-
-impl Drop for Lock {
-  fn drop(inout self) {
-self.log.events.push(0 - self.id)
-  }
-}
-
-struct Pool {
-  handle: Int
-  log: Box[Log]
-}
-
-impl Enter for Pool {
-  fn enter(inout self) -> Int {
-self.log.events.push(self.handle)
-self.handle * 10
-  }
-}
-
-impl Drop for Pool {
-  fn drop(inout self) {
-self.log.events.push(0 - self.handle)
-  }
-}
-
-fn with_early_return(log: Box[Log]) -> Int {
-  with Lock(id: 50, log: log) as lk {
-if lk.id == 50 {
-  return 123
-}
-0
-  }
-}
-
-fn with_try_fail(log: Box[Log]) fails MyErr -> Int {
-  with Lock(id: 60, log: log) as _ {
-let v = maybe_fail(false)?
-v
-  }
-}
-
-enum DropEnum {
-  alive(id: Int, msg: String, log: Box[Log])
-  dead(Int, Box[Log])
-}
-
-impl Drop for DropEnum {
-  fn drop(inout self) {
-match self {
-  .alive(id: i, msg: _, log: lg) {
-    var ml = lg
-    ml.events.push(i)
-  }
-  .dead(i, lg) {
-    var ml = lg
-    ml.events.push(i)
-  }
-}
-  }
-}
-
-struct StrPool {
-  prefix: String
-  log: Box[Log]
-}
-
-impl Enter for StrPool {
-  fn enter(inout self) -> String {
-self.log.events.push(90)
-self.prefix + ":open"
-  }
-}
-
-impl Drop for StrPool {
-  fn drop(inout self) {
-self.log.events.push(-90)
-  }
-}
-
-struct GuardPool {
-  log: Box[Log]
-}
-
-impl Enter for GuardPool {
-  fn enter(inout self) -> Guard {
-self.log.events.push(100)
-Guard(id: -101, label: "handle", log: self.log)
-  }
-}
-
-impl Drop for GuardPool {
-  fn drop(inout self) {
-self.log.events.push(-100)
-  }
-}
-
-struct ZeroDrop {}
-
-impl Drop for ZeroDrop {
-  fn drop(inout self) {
-/* 0-size Drop struct: verifies 0-size slot + drop-flag + param + expr discard */
-  }
-}
-
-fn take_zero_drop(z: ZeroDrop) -> Int {
-  let _ = z
-  7
-}
-
-fn run_all() io {
-  var log = Box.new(Log(events: List.empty()))
-  let z0 = ZeroDrop()
-  assert take_zero_drop(z0) == 7
-  let _ = ZeroDrop()
-
-  /* 1a. LIFO scope exit */
-  if true {
-let _a = Guard(id: 1, label: "one", log: log)
-let _b = Guard(id: 2, label: "two", log: log)
-  }
-  assert log.events.len() == 2usize
-  assert log.events[0] == 2 && log.events[1] == 1
-
-  /* 1b. Overwrite & self-transforming overwrite */
-  if true {
-var g = Guard(id: 3, label: "v1", log: log)
-g = Guard(id: 4, label: "v2", log: log)
-assert log.events.len() == 3usize && log.events[2] == 3
-g = rewrap_guard(g, 5)
-assert log.events.len() == 4usize && log.events[3] == 4
-  }
-  assert log.events.len() == 5usize && log.events[4] == 5
-
-  /* 1c. Early return LIFO drops */
-  assert early_ret_drop(log, true) == 21
-  assert log.events.len() == 7usize && log.events[5] == 11 && log.events[6] == 10
-
-  /* 1d. ? / fail propagation */
-  assert try_fail_drop(log, false).is_err()
-  assert log.events.len() == 8usize && log.events[7] == 20
-  assert try_fail_drop(log, true).is_ok()
-  assert log.events.len() == 9usize && log.events[8] == 20
-
-  /* 1e. Conditional move drop flag */
-  assert cond_move(log, true) == 30
-  assert log.events.len() == 10usize && log.events[9] == 30
-  assert cond_move(log, false) == 0
-  assert log.events.len() == 11usize && log.events[10] == 30
-
-  /* 1f. Match moving resource out of Option */
-  if true {
-let og = Option.some(Guard(id: 40, label: "opt", log: log))
-match og {
-  .some(inner) { assert inner.id == 40 }
-  .none { assert false }
-}
-assert log.events.len() == 12usize && log.events[11] == 40
-  }
-  assert log.events.len() == 12usize
-
-  /* 1g. Nested Drop struct + Generic impl[T] Drop */
-  if true {
-let h = Holder(g: Guard(id: 41, label: "held", log: log), tag: 9)
-assert h.tag == 9
-let gg = GenGuard.[String](id: 42, payload: "hello", log: log)
-assert gg.payload == "hello"
-  }
-  assert log.events.len() == 14usize && log.events[12] == 42 && log.events[13] == 41
-
-  /* 1h. with block as value expr + break in loop */
-  let wval = with Guard(id: 45, label: "raii", log: log) as g {
-g.id = 46
-g.id + 100
-  }
-  assert wval == 146
-  assert log.events.len() == 15usize && log.events[14] == 46
-
-  var bi = 0
-  while bi < 3 {
-bi += 1
-with Guard(id: 47, label: "brk", log: log) as _ {
-  if bi == 2 { break }
-}
-  }
-  assert bi == 2
-  assert log.events.len() == 17usize && log.events[15] == 47 && log.events[16] == 47
-
-  /* 1i. with Enter -> Unit (early return & ? fail) */
-  assert with_early_return(log) == 123
-  assert log.events.len() == 19usize && log.events[17] == 50 && log.events[18] == -50
-  assert with_try_fail(log).is_err()
-  assert log.events.len() == 21usize && log.events[19] == 60 && log.events[20] == -60
-
-  /* 1j. with Enter -> handle + nested with */
-  let pval = with Pool(handle: 70, log: log) as h {
-with Lock(id: 71, log: log) as _ { h + 5 }
-  }
-  assert pval == 705
-  assert log.events.len() == 25usize
-  assert log.events[21] == 70 && log.events[22] == 71 && log.events[23] == -71 && log.events[24] == -70
-
-  /* 1k. Custom Drop on enum */
-  if true {
-let _e1 = DropEnum.alive(id: 80, msg: "hello", log: log)
-let _e2 = DropEnum.dead(81, log)
-  }
-  assert log.events.len() == 27usize && log.events[25] == 81 && log.events[26] == 80
-
-  /* 1l. Enter returning droppable String handle */
-  let hlen = with StrPool(prefix: "conn", log: log) as conn_name {
-assert conn_name == "conn:open"
-conn_name.len()
-  }
-  assert hlen == 9usize
-  assert log.events.len() == 29usize && log.events[27] == 90 && log.events[28] == -90
-
-  /* 1m. Deferred wildcard drops in `with ... as _` */
-  let n0 = log.events.len()
-  with Guard(id: 201, label: "wild-guard", log: log) as _ {
-log.events.push(200)
-  }
-  assert log.events[n0] == 200 && log.events[n0 + 1usize] == 201
-
-  let n1 = log.events.len()
-  with GuardPool(log: log) as _ {
-log.events.push(220)
-  }
-  assert log.events[n1] == 100 && log.events[n1 + 1usize] == 220 && log.events[n1 + 2usize] == -101 && log.events[n1 + 3usize] == -100
-
-  let n2 = log.events.len()
-  with (Guard(id: 241, label: "g1", log: log), Guard(id: 242, label: "g2", log: log)) as (a, _) {
-let _ = consume_guard(a)
-log.events.push(240)
-  }
-  assert log.events[n2] == 241 && log.events[n2 + 1usize] == 240 && log.events[n2 + 2usize] == 242
-
-  /* 1n. Unique List[Guard] push/index/pop/drop + if let / while let + with continue */
-  let n3 = log.events.len()
-  if true {
-var gs: List[Guard] = List.empty()
-gs.push(Guard(id: 251, label: "a", log: log))
-gs.push(Guard(id: 252, label: "b", log: log))
-assert gs[0].id == 251
-match gs.pop() {
-  .some(popped) { assert popped.id == 252 }
-  .none { assert false }
-}
-assert log.events.len() == n3 + 1usize && log.events[n3] == 252
-  }
-  assert log.events.len() == n3 + 2usize && log.events[n3 + 1usize] == 251
-
-  let n4 = log.events.len()
-  if true {
-let og2 = Option.some(Guard(id: 260, label: "iflet", log: log))
-if let .some(g) = og2 {
-  assert g.id == 260
-}
-assert log.events.len() == n4 + 1usize && log.events[n4] == 260
-  }
-  assert log.events.len() == n4 + 1usize
-
-  let n5 = log.events.len()
-  if true {
-var gs2: List[Guard] = List.empty()
-gs2.push(Guard(id: 261, label: "w1", log: log))
-gs2.push(Guard(id: 262, label: "w2", log: log))
-var wsum = 0
-while let .some(g) = gs2.pop() {
-  wsum += g.id
-}
-assert wsum == 523
-assert log.events.len() == n5 + 2usize && log.events[n5] == 262 && log.events[n5 + 1usize] == 261
-  }
-
-  let n6 = log.events.len()
-  var ci = 0
-  while ci < 3 {
-ci += 1
-with Guard(id: 270 + ci, label: "cont", log: log) as _ {
-  if ci == 2 { continue }
-}
-  }
-  assert log.events.len() == n6 + 3usize
-  assert log.events[n6] == 271 && log.events[n6 + 1usize] == 272 && log.events[n6 + 2usize] == 273
-
-  print("drop-with-ok")
-}
-
-fn main() io {
-  run_all()
-  assert heap_live_count() == 0
-}
-"""
-    build_and_run_wasm(
-        compiler, td, "w_drop_with", drop_src, "drop-with-ok",
-        "Drop trait & with RAII (LIFO, drop flags, Enter, enum Drop, List[Guard], 0 leaks)",
-    )
-
-    # =====================================================================
-    print("\n=== 2. Wasm32 Heap Indirection (Box[T] & Weak[T]) ===")
-    box_src = """
-use std.io (print)
-use std.rt (heap_live_count)
-
-enum Expr {
-  lit(Int)
-  neg(Box[Expr])
-  add(Box[Expr], Box[Expr])
-  mul(Box[Expr], Box[Expr])
-}
-
-impl Expr {
-  fn eval(ref self) -> Int {
-match self {
-  .lit(v) { v }
-  .neg(e) { 0 - e.eval() }
-  .add(l, r) { l.eval() + r.eval() }
-  .mul(l, r) { l.eval() * r.eval() }
-}
-  }
-}
-
-fn eval_box_match(b: Box[Expr]) -> Int {
-  match b {
-.lit(v) { v }
-.neg(e) { 0 - e.eval() }
-.add(l, r) { l.eval() + r.eval() }
-.mul(l, r) { l.eval() * r.eval() }
-  }
-}
-
-struct ListNode {
-  val: Int
-  next: Option[Box[ListNode]]
-}
-
-fn sum_list(cur: Option[Box[ListNode]]) -> Int {
-  match cur {
-.none { 0 }
-.some(node) { node.val + sum_list(node.next) }
-  }
-}
-
-struct TreeNode {
-  name: String
-  parent: Weak[TreeNode]
-  children: List[Box[TreeNode]]
-}
-
-struct DropItem {
-  tag: Int
-  counter: Box[Int]
-}
-
-impl Drop for DropItem {
-  fn drop(inout self) {
-self.counter.set(self.counter.get() + self.tag)
-  }
-}
-
-struct Dept {
-  title: String
-  members: List[Box[Person]]
-}
-
-struct Person {
-  name: String
-  dept: Weak[Dept]
-}
-
-struct BinTree {
-  val: Int
-  left: Option[Box[BinTree]]
-  right: Option[Box[BinTree]]
-}
-
-fn make_tree(depth: Int, v: Int) -> Box[BinTree] {
-  if depth <= 0 {
-return Box.new(BinTree(val: v, left: Option.none, right: Option.none))
-  }
-  Box.new(BinTree(
-val: v,
-left: Option.some(make_tree(depth - 1, v)),
-right: Option.some(make_tree(depth - 1, v))
-  ))
-}
-
-fn count_tree(t: Box[BinTree]) -> Int {
-  let lc = match t.left {
-.none { 0 }
-.some(l) { count_tree(l) }
-  }
-  let rc = match t.right {
-.none { 0 }
-.some(r) { count_tree(r) }
-  }
-  t.val + lc + rc
-}
-
-struct BoxCounter {
-  n: Int
-}
-
-impl BoxCounter {
-  fn peek(ref self) -> Int { self.n }
-  fn inc(inout self, d: Int) { self.n += d }
-  fn take_val(self) -> Int { self.n }
-}
-
-fn run_all() io {
-  /* 2a. Recursive enum AST + auto-deref match */
-  let e = Box.new(Expr.mul(
-Box.new(Expr.add(Box.new(Expr.lit(3)), Box.new(Expr.lit(4)))),
-Box[Expr](Expr.neg(Box.new(Expr.lit(6))))
-  ))
-  assert e.eval() == -42
-  assert eval_box_match(e) == -42
-  assert e.strong_count() == 1u64
-  assert e.weak_count() == 0u64
-
-  /* 2b. Recursive linked list + field read/write */
-  var n3 = Box.new(ListNode(val: 30, next: Option.none))
-  var n2 = Box.new(ListNode(val: 20, next: Option.some(n3)))
-  var n1 = Box.new(ListNode(val: 10, next: Option.some(n2)))
-  n2.val = 25
-  assert sum_list(Option.some(n1)) == 65
-
-  /* 2c. Box.get / set / strong_count / auto-deref == & fmt & Box[List[Int]] */
-  let bi = Box.new(100)
-  let bi2 = bi
-  assert bi.strong_count() == 2u64
-  bi2.set(200)
-  assert bi.get() == 200
-  assert bi == Box.new(200)
-  assert bi != Box.new(199)
-  assert "{bi}" == "200"
-  let bs = Box.new("hel" + "lo")
-  assert bs == Box.new("hello")
-  assert "{bs}" == "hello"
-  var bl = Box.new(List[Int]())
-  bl.push(10)
-  bl.push(20)
-  let bl_snap = bl.get()
-  assert bl.len() == 2usize && bl_snap[0] == 10 && bl_snap[1] == 20
-
-  /* 2c2. Auto-deref method calls on Box[T]: ref self, inout self, owned self, temps & Weak clones */
-  var ctr = Box.new(BoxCounter(n: 5))
-  ctr.inc(3)
-  assert ctr.peek() == 8
-  assert ctr.take_val() == 8
-  assert ctr.peek() == 8
-  assert Box.new(42).get() == 42
-  assert Option.some(Box.new(9)) == Option.some(Box.new(9))
-  assert Option.some(Box.new(9)) != Option.some(Box.new(10))
-  let ew: Weak[Int] = Weak.empty()
-  assert ew.strong_count() == 0u64 && ew.weak_count() == 0u64 && ew.upgrade().is_none()
-  var wc1: Weak[Int] = Weak.empty()
-  var wc2: Weak[Int] = Weak.empty()
-  if true {
-let bx = Box.new(123)
-wc1 = bx.downgrade()
-wc2 = wc1
-assert bx.weak_count() == 2u64
-  }
-  assert wc1.strong_count() == 0u64 && wc1.weak_count() == 2u64
-  assert wc2.upgrade().is_none()
-
-  /* 2d. Cyclic parent <-> child graph via Weak -> 0 leaks */
-  var dangling: Weak[TreeNode] = Weak.empty()
-  if true {
-var root = Box.new(TreeNode(name: "root", parent: Weak.empty(), children: List.empty()))
-let wroot = root.downgrade()
-assert root.strong_count() == 1u64 && root.weak_count() == 1u64
-let c1 = Box.new(TreeNode(name: "child-1", parent: wroot, children: List.empty()))
-let c2 = Box.new(TreeNode(name: "child-2", parent: root.downgrade(), children: List.empty()))
-root.children.push(c1)
-root.children.push(c2)
-assert root.weak_count() == 3u64
-match root.children[0].parent.upgrade() {
-  .some(p) {
-    assert p.name == "root"
-    assert p.strong_count() == 2u64
-  }
-  .none { assert false }
-}
-assert root.strong_count() == 1u64
-dangling = root.downgrade()
-  }
-  assert dangling.strong_count() == 0u64
-  assert dangling.weak_count() == 1u64
-  assert dangling.upgrade().is_none()
-  assert dangling.upgrade() == Option.none
-
-  /* 2e. Box[DropItem] runs inner Drop while Weak survives */
-  let drops = Box.new(0)
-  var wd: Weak[DropItem] = Weak.empty()
-  if true {
-let b = Box.new(DropItem(tag: 77, counter: drops))
-wd = b.downgrade()
-assert drops.get() == 0
-  }
-  assert drops.get() == 77
-  assert wd.upgrade().is_none()
-
-  /* 2f. Mutually recursive Dept <-> Person cycle */
-  var wdept: Weak[Dept] = Weak.empty()
-  if true {
-var eng = Box.new(Dept(title: "eng", members: List.empty()))
-eng.members.push(Box.new(Person(name: "alice", dept: eng.downgrade())))
-eng.members.push(Box.new(Person(name: "bob", dept: eng.downgrade())))
-match eng.members[1].dept.upgrade() {
-  .some(d) { assert d.title == "eng" }
-  .none { assert false }
-}
-wdept = eng.downgrade()
-  }
-  assert wdept.upgrade().is_none()
-
-  /* 2g. 2047-node binary tree stress test */
-  let bt = make_tree(10, 1)
-  assert count_tree(bt) == 2047
-
-  print("box-weak-ok")
-}
-
-fn main() io {
-  run_all()
-  assert heap_live_count() == 0
-}
-"""
-    build_and_run_wasm(
-        compiler, td, "w_box_weak", box_src, "box-weak-ok",
-        "Box[T] & Weak[T] (AST, linked list, cycles, DropItem, auto-deref, 2047-node tree, 0 leaks)",
-    )
-
-    # =====================================================================
-    print("\n=== 3. Wasm32 Operator Overloading (Add/Sub/Mul/Div/Rem/Neg/Eq/Ord) ===")
-    ops_src = """
-use std.io (print)
-use std.rt (heap_live_count)
-
-enum Ordering {
-  less
-  equal
-  greater
-}
-
-struct Vec2 {
-  x: Int
-  y: Int
-}
-
-impl Add for Vec2 {
-  type Output = Vec2
-  fn add(ref self, other: Vec2) -> Self.Output {
-Vec2(x: self.x + other.x, y: self.y + other.y)
-  }
-}
-
-impl Sub for Vec2 {
-  fn sub(ref self, other: Vec2) -> Vec2 {
-Vec2(x: self.x - other.x, y: self.y - other.y)
-  }
-}
-
-impl Mul for Vec2 {
-  fn mul(ref self, other: Vec2) -> Vec2 {
-Vec2(x: self.x * other.x, y: self.y * other.y)
-  }
-}
-
-impl Mul[Int] for Vec2 {
-  fn mul(ref self, s: Int) -> Vec2 {
-Vec2(x: self.x * s, y: self.y * s)
-  }
-}
-
-impl Div[Int] for Vec2 {
-  fn div(ref self, s: Int) -> Vec2 {
-Vec2(x: self.x / s, y: self.y / s)
-  }
-}
-
-impl Rem[Int] for Vec2 {
-  fn rem(ref self, s: Int) -> Vec2 {
-Vec2(x: self.x % s, y: self.y % s)
-  }
-}
-
-impl Neg for Vec2 {
-  fn neg(ref self) -> Vec2 {
-Vec2(x: 0 - self.x, y: 0 - self.y)
-  }
-}
-
-impl Eq for Vec2 {
-  fn eq(ref self, ref other: Vec2) -> Bool {
-self.x == other.x && self.y == other.y
-  }
-}
-
-struct Score { pts: Int }
-impl Ord for Score {
-  fn cmp(ref self, ref other: Score) -> Ordering {
-if self.pts < other.pts { Ordering.less }
-else if self.pts > other.pts { Ordering.greater }
-else { Ordering.equal }
-  }
-}
-
-struct Temp { c: Int }
-impl Ord for Temp {
-  fn cmp(ref self, ref other: Temp) -> Int {
-self.c - other.c
-  }
-}
-
-struct Weight { kg: Int }
-impl Ord for Weight {
-  fn lt(ref self, ref other: Weight) -> Bool {
-self.kg < other.kg
-  }
-}
-
-struct BigLabel {
-  tag: String
-  a: Int
-  b: Int
-}
-
-impl Add for BigLabel {
-  fn add(ref self, ref other: BigLabel) -> BigLabel {
-BigLabel(tag: self.tag + "+" + other.tag, a: self.a + other.a, b: self.b + other.b)
-  }
-}
-
-impl Eq for BigLabel {
-  fn eq(ref self, ref other: BigLabel) -> Bool {
-self.tag == other.tag && self.a == other.a && self.b == other.b
-  }
-}
-
-struct Tracked {
-  id: Int
-  drops: Box[Int]
-}
-
-impl Drop for Tracked {
-  fn drop(inout self) {
-self.drops.set(self.drops.get() + 1)
-  }
-}
-
-impl Eq for Tracked {
-  fn eq(ref self, ref other: Tracked) -> Bool {
-self.id == other.id
-  }
-}
-
-fn run_all() io {
-  let a = Vec2(x: 3, y: 4)
-  let b = Vec2(x: 1, y: 2)
-  assert a + b == Vec2(x: 4, y: 6)
-  assert a - b == Vec2(x: 2, y: 2)
-  assert a * b == Vec2(x: 3, y: 8)
-  assert a * 3 == Vec2(x: 9, y: 12)
-  assert (a * 3) / 3 == a
-  assert Vec2(x: 10, y: 7) % 4 == Vec2(x: 2, y: 3)
-  assert -a == Vec2(x: -3, y: -4)
-  assert a != b
-  assert (a + b) * 2 - (-b) == Vec2(x: 9, y: 14)
-
-  var acc = Vec2(x: 1, y: 2)
-  acc += Vec2(x: 5, y: 6)
-  acc -= Vec2(x: 1, y: 1)
-  acc *= 2
-  acc /= 2
-  acc %= 4
-  assert acc == Vec2(x: 1, y: 3)
-
-  let s1 = Score(pts: 10)
-  let s2 = Score(pts: 20)
-  let s3 = Score(pts: 10)
-  assert s1 < s2 && s1 <= s2 && s1 <= s3 && s2 > s1 && s2 >= s1 && s1 >= s3
-  assert !(s2 < s1) && !(s1 > s2)
-  var cur_s = Score(pts: 0)
-  var wcnt = 0
-  while cur_s < Score(pts: 4) {
-cur_s = Score(pts: cur_s.pts + 1)
-wcnt += 1
-  }
-  assert wcnt == 4
-
-  let t1 = Temp(c: -5)
-  let t2 = Temp(c: 15)
-  assert t1 < t2 && t1 <= t2 && t2 > t1 && t2 >= t1 && !(t1 > t2)
-
-  let w1 = Weight(kg: 50)
-  let w2 = Weight(kg: 80)
-  let w3 = Weight(kg: 50)
-  assert w1 < w2 && w1 <= w2 && w1 <= w3 && w2 > w1 && w2 >= w1 && w1 >= w3
-  assert !(w2 <= w1) && !(w1 > w3)
-
-  var l1 = BigLabel(tag: "alpha", a: 10, b: 20)
-  let l2 = BigLabel(tag: "beta", a: 30, b: 40)
-  l1 += l2
-  assert l1 == BigLabel(tag: "alpha+beta", a: 40, b: 60)
-
-  let dcnt = Box.new(0)
-  if true {
-let tr1 = Tracked(id: 7, drops: dcnt)
-let tr2 = Tracked(id: 7, drops: dcnt)
-let tr3 = Tracked(id: 8, drops: dcnt)
-assert tr1 == tr2 && tr1 != tr3 && dcnt.get() == 0
-  }
-  assert dcnt.get() == 3
-
-  print("ops-ok")
-}
-
-fn main() io {
-  run_all()
-  assert heap_live_count() == 0
-}
-"""
-    build_and_run_wasm(
-        compiler, td, "w_ops", ops_src, "ops-ok",
-        "Operator overloading (+,-,*,/,%,neg,==,!=,Ord enum/Int/lt,+=/-=/*=/%=,BigLabel,Drop Eq, 0 leaks)",
-    )
-
-    # =====================================================================
-    print("\n=== 4. Wasm32 @derive(Eq, Hash, Json, Debug) on enums ===")
-    enum_src = """
-use std.io (print)
-use std.rt (heap_live_count)
-use std.core (Map)
-use std.json (parse)
-
-@derive(Eq, Hash, Json, Debug)
-enum Color {
-  red
-  green
-  blue
-}
-
-@derive(Eq, Hash, Json, Debug)
-enum Shape {
-  point
-  circle(r: Int)
-  rect(w: Int, h: Int)
-  pair(Int, String)
-}
-
-@derive(Eq, Hash, Json, Debug)
-enum Maybe[T] {
-  nothing
-  just(T)
-}
-
-@derive(Eq, Hash, Json, Debug)
-enum Expr {
-  lit(Int)
-  neg(Box[Expr])
-  add(Box[Expr], Box[Expr])
-}
-
-@derive(Eq, Hash, Json, Debug)
-enum Envelope {
-  empty
-  colored(Color, Shape)
-}
-
-@derive(Eq, Hash, Json)
-enum OptBox {
-  none_case
-  some_case(Option[Box[Color]], Option[String], F64)
-}
-
-@derive(Eq, Hash, Json)
-enum OptBoxInt {
-  empty
-  full(Option[Box[Color]], Option[String], Box[String], Bool, Int)
-}
-
-fn run_all() io {
-  let c1 = Color.red
-  let c2 = Color.red
-  let c3 = Color.blue
-  assert c1 == c2 && c1 != c3
-  assert c1.hash() == c2.hash()
-  assert c1.debug() == "Color.red"
-  assert "{c3}" == "Color.blue"
-  let cj = c1.to_json()
-  assert cj == "\\"red\\""
-  assert parse(cj).is_ok()
-
-  let s1 = Shape.rect(w: 3, h: 4)
-  let s2 = Shape.rect(w: 3, h: 4)
-  let s3 = Shape.circle(r: 5)
-  let s4 = Shape.pair(9, "hi")
-  assert s1 == s2 && s1 != s3
-  assert s1.debug() == "Shape.rect(w: 3, h: 4)"
-  assert s3.debug() == "Shape.circle(r: 5)"
-  assert s4.debug() == "Shape.pair(9, hi)"
-  assert Shape.point.debug() == "Shape.point"
-  assert parse(s1.to_json()).is_ok()
-  assert parse(s3.to_json()).is_ok()
-  assert parse(s4.to_json()).is_ok()
-  assert parse(Shape.point.to_json()).is_ok()
-
-  var mp: Map[Shape, String] = Map.empty()
-  (inout mp).set(Shape.point, "origin")
-  (inout mp).set(Shape.circle(r: 5), "ball")
-  (inout mp).set(Shape.rect(w: 3, h: 4), "box")
-  (inout mp).set(Shape.pair(9, "hi"), "tuple")
-  assert (mp.get(Shape.point) else "") == "origin"
-  assert (mp.get(Shape.circle(r: 5)) else "") == "ball"
-  assert (mp.get(Shape.rect(w: 3, h: 4)) else "") == "box"
-  assert (mp.get(Shape.pair(9, "hi")) else "") == "tuple"
-  assert mp.get(Shape.circle(r: 6)).is_none()
-
-  let m1 = Maybe.[Int].just(42)
-  let m2 = Maybe.[Int].just(42)
-  let m3: Maybe[Int] = Maybe.[Int].nothing
-  assert m1 == m2 && m1 != m3
-  assert m1.debug() == "Maybe.just(42)" && m3.debug() == "Maybe.nothing"
-  assert parse(m1.to_json()).is_ok() && parse(m3.to_json()).is_ok()
-
-  let env1 = Envelope.colored(Color.green, Shape.rect(w: 2, h: 8))
-  let env2 = Envelope.colored(Color.green, Shape.rect(w: 2, h: 8))
-  let env3 = Envelope.colored(Color.red, Shape.rect(w: 2, h: 8))
-  assert env1 == env2 && env1 != env3
-  assert env1.hash() == env2.hash()
-  assert env1.debug() == "Envelope.colored(Color.green, Shape.rect(w: 2, h: 8))"
-  assert parse(env1.to_json()).is_ok()
-
-  let e1 = Expr.add(Box.new(Expr.lit(1)), Box.new(Expr.neg(Box.new(Expr.lit(2)))))
-  let e2 = Expr.add(Box.new(Expr.lit(1)), Box.new(Expr.neg(Box.new(Expr.lit(2)))))
-  let e3 = Expr.add(Box.new(Expr.lit(1)), Box.new(Expr.lit(2)))
-  assert e1 == e2 && e1 != e3
-  assert e1.hash() == e2.hash()
-  assert e1.debug() == "Expr.add(Expr.lit(1), Expr.neg(Expr.lit(2)))"
-  assert parse(e1.to_json()).is_ok()
-
-  let ob1 = OptBox.some_case(Option.some(Box.new(Color.green)), Option.some("ok"), 2.5)
-  let ob2 = OptBox.some_case(Option.some(Box.new(Color.green)), Option.some("ok"), 2.5)
-  let ob3 = OptBox.some_case(Option.none, Option.none, 2.5)
-  assert ob1 == ob2 && ob1 != ob3
-  assert ob1.hash() == ob2.hash()
-  assert ob1.to_json() == "{\\"some_case\\":[\\"green\\",\\"ok\\",2.500000]}"
-  assert ob3.to_json() == "{\\"some_case\\":[null,null,2.500000]}"
-
-  let obi1 = OptBoxInt.full(Option.some(Box.new(Color.blue)), Option.some("hi"), Box.new("boxed"), true, 99)
-  let obi2 = OptBoxInt.full(Option.some(Box.new(Color.blue)), Option.some("hi"), Box.new("boxed"), true, 99)
-  let obi3 = OptBoxInt.full(Option.none, Option.none, Box.new("other"), false, 0)
-  assert obi1 == obi2 && obi1 != obi3
-  assert obi1.hash() == obi2.hash()
-  assert parse(obi1.to_json()).is_ok()
-  assert parse(obi3.to_json()).is_ok()
-
-  print("enum-derive-ok")
-}
-
-fn main() io {
-  run_all()
-  assert heap_live_count() == 0
-}
-"""
-    build_and_run_wasm(
-        compiler, td, "w_enum_derive", enum_src, "enum-derive-ok",
-        "@derive(Eq, Hash, Json, Debug) on enums (unit/named/generic/nested/Box/Option/F64/Map/json.parse, 0 leaks)",
-    )
-
-    # =====================================================================
-    print("\n=== 5. Wasm32 Custom Iterator Trait ===")
-    iter_src = """
-use std.io (print)
-use std.rt (heap_live_count)
-
-trait Iterator {
-  type Item
-  fn next(inout self) -> Option[Self.Item]
-}
-
-struct RangeStep {
-  cur: Int
-  end: Int
-  step: Int
-}
-
-impl Iterator for RangeStep {
-  type Item = Int
-  fn next(inout self) -> Option[Self.Item] {
-if self.cur >= self.end {
-  return Option.none
-}
-let v = self.cur
-self.cur += self.step
-Option.some(v)
-  }
-}
-
-struct RepeatStr {
-  prefix: String
-  idx: Int
-  limit: Int
-}
-
-impl Iterator for RepeatStr {
-  type Item = String
-  fn next(inout self) -> Option[String] {
-if self.idx >= self.limit {
-  return Option.none
-}
-let k = self.idx
-self.idx += 1
-Option.some("{self.prefix}-{k}")
-  }
-}
-
-struct DropIter {
-  cur: Int
-  end: Int
-  dropped: Box[Int]
-}
-
-impl Iterator for DropIter {
-  type Item = Int
-  fn next(inout self) -> Option[Int] {
-if self.cur >= self.end {
-  return Option.none
-}
-let v = self.cur
-self.cur += 1
-Option.some(v)
-  }
-}
-
-impl Drop for DropIter {
-  fn drop(inout self) {
-self.dropped.set(self.dropped.get() + 1)
-  }
-}
-
-struct PairIter[T] {
-  first: T
-  second: T
-  state: Int
-}
-
-impl[T] Iterator for PairIter[T] {
-  type Item = T
-  fn next(inout self) -> Option[Self.Item] {
-if self.state == 0 {
-  self.state = 1
-  return Option.some(self.first)
-}
-if self.state == 1 {
-  self.state = 2
-  return Option.some(self.second)
-}
-Option.none
-  }
-}
-
-fn early_return_iter(dropped: Box[Int]) -> Int {
-  let it = DropIter(cur: 1, end: 100, dropped: dropped)
-  for x in it {
-if x == 3 {
-  return x * 10
-}
-  }
-  0
-}
-
-fn run_all() io {
-  var sum = 0
-  for x in RangeStep(cur: 0, end: 10, step: 2) {
-if x == 4 { continue }
-sum += x
-  }
-  assert sum == 16
-
-  var rs = RangeStep(cur: 1, end: 10, step: 2)
-  var part1 = 0
-  for x in inout rs {
-part1 += x
-if x == 5 { break }
-  }
-  assert part1 == 9
-  var part2 = 0
-  for x in (inout rs) {
-part2 += x
-  }
-  assert part2 == 16
-
-  var prod_sum = 0
-  for a in RangeStep(cur: 1, end: 4, step: 1) {
-for b in RangeStep(cur: 10, end: 30, step: 10) {
-  prod_sum += a * b
-}
-  }
-  assert prod_sum == 180
-
-  var joined = ""
-  for s in RepeatStr(prefix: "item", idx: 0, limit: 3) {
-joined = joined + s + ";"
-  }
-  assert joined == "item-0;item-1;item-2;"
-  for _ in RepeatStr(prefix: "drop", idx: 0, limit: 4) {}
-
-  var gcat = ""
-  for s in PairIter.[String](first: "foo", second: "bar", state: 0) {
-gcat = gcat + s
-  }
-  assert gcat == "foobar"
-
-  let dc = Box.new(0)
-  var dsum = 0
-  for x in DropIter(cur: 1, end: 5, dropped: dc) {
-dsum += x
-if x == 2 { break }
-  }
-  assert dsum == 3 && dc.get() == 1
-  assert early_return_iter(dc) == 30
-  assert dc.get() == 2
-
-  print("iter-ok")
-}
-
-fn main() io {
-  run_all()
-  assert heap_live_count() == 0
-}
-"""
-    build_and_run_wasm(
-        compiler, td, "w_iter", iter_src, "iter-ok",
-        "Custom Iterator trait (owned, inout break/resume, nested, String, generic, DropIter, 0 leaks)",
-    )
-
-    # =====================================================================
-    print("\n=== 6. Wasm32 Executable Contracts (requires, ensures, old, unreachable traps) ===")
-    contracts_ok_src = """
-use std.io (print)
-use std.rt (heap_live_count)
-
-fn safe_div(a: Int, b: Int) -> Int {
-  requires b != 0
-  ensures result * b + (a % b) == a
-  a / b
-}
-
-fn clamp_pos(x: Int) -> Int {
-  ensures result >= 0
-  if x < 0 {
-return 0
-  }
-  x
-}
-
-fn bump(inout n: Int, delta: Int) {
-  requires delta > 0
-  ensures n == old(n) + delta
-  n += delta
-}
-
-fn append_tag(inout s: String, tag: String) -> String {
-  requires tag.len() > 0usize
-  ensures result == old(s) + ":" + tag
-  ensures s == result
-  s = s + ":" + tag
-  s
-}
-
-struct BadInput { msg: String }
-
-fn parse_pos(x: Int) fails BadInput -> Int {
-  requires x > -100
-  ensures result > 0
-  if x <= 0 {
-fail BadInput(msg: "non-positive")
-  }
-  x
-}
-
-fn run_all() io {
-  assert safe_div(20, 3) == 6
-  assert clamp_pos(-5) == 0
-  assert clamp_pos(9) == 9
-  var x = 10
-  bump(inout x, 5)
-  assert x == 15
-  var msg = "hello"
-  let out = append_tag(inout msg, "world")
-  assert out == "hello:world" && msg == "hello:world"
-  let result = 7
-  let old = 8
-  assert result + old == 15
-  assert (parse_pos(5) else -1) == 5
-  assert parse_pos(0).is_err()
-  print("contracts-ok")
-}
-
-fn main() io {
-  run_all()
-  assert heap_live_count() == 0
-}
-"""
-    build_and_run_wasm(
-        compiler, td, "w_contracts_ok", contracts_ok_src, "contracts-ok",
-        "Passing requires + ensures (result, old(Int), old(String), fails Ok/Err, 0 leaks)",
-    )
+    for path, expected, label in LANGUAGE_CASES:
+        build_and_run_wasm(compiler, td, f"w_{path.stem}", path.read_text(encoding="utf-8"),
+                           expected, f"{label} [WASI]")
 
     contract_traps = [
         ("req_fail", "violated `requires` traps with Wasm unreachable", """
@@ -4139,6 +2970,24 @@ fn main() io -> Unit {
         b_lc.stderr or r_lc.stderr or repr(r_lc.stdout),
     )
 
+    # The system linker also emits local symbols for its randomly named input.
+    # Keep dynamic imports while stripping the local table. The last flag wins.
+    for label, flags, stripped in (
+        ("strip", ["-g", "--strip"], True),
+        ("debug", ["--strip", "-g"], False),
+    ):
+        linked = os.path.join(td, f"libc_{label}.bin")
+        result = build(compiler, libc_f, linked, ["--link-c", *flags])
+        sections = run_cmd([READELF, "-SW", linked]) if result.returncode == 0 else result
+        ran = run_cmd([linked]) if result.returncode == 0 else result
+        check(
+            sections.returncode == 0 and ".dynsym" in sections.stdout
+            and (".symtab" in sections.stdout) != stripped
+            and ran.returncode == 0 and ran.stdout.strip() == "libc-ok:12",
+            f"--link-c {' '.join(flags)} honors the last debug option and retains libc imports",
+            result.stderr or sections.stderr or ran.stderr or sections.stdout,
+        )
+
     # 4d. Multi-file package with `sweat bindgen --module ffi_pkg.bindings -o src/bindings.swt`
     pkg_dir = os.path.join(td, "ffi_pkg")
     os.makedirs(os.path.join(pkg_dir, "src"), exist_ok=True)
@@ -4204,7 +3053,17 @@ def run_codegen_diff_suite(compiler: str, td: str):
 module main
 
 use std.io (println)
-use std.rt (f64_bits, f64_to_int, heap_live_count, to_f32, to_f64, to_int)
+use std.rt (f32_bits, f64_bits, f64_to_int, heap_live_count, to_f32, to_f64, to_int)
+
+const HALF_MIN32: F32 = -1.401298464324817e-45f32 / 2.0f32
+const TIE_MIN32: F32 = 4.203895392974451e-45f32 / 2.0f32
+const TIE_MIN64: F64 = -1.4821969375237396e-323 / 2.0
+const THIRD64: F64 = 4.9406564584124654e-324 / 1.4821969375237396e-323
+const HUGE64: F64 = 1.7976931348623157e308 / -0.5
+const TIE_SUM64: F64 = 1.0 + 1.1102230246251565e-16
+const STICKY_PRODUCT64: F64 = 1.0000000000000002 * 1.5000000000000002
+const FAR_DIFF64: F64 = 1.0 - 4.9406564584124654e-324
+const CANCEL32: F32 = 1.17549435e-38f32 - 1.17549421e-38f32
 
 fn tco_sum(n: Int, acc: Int) -> Int {
   if n <= 0 { acc } else { tco_sum(n - 1, acc + n) }
@@ -4239,6 +3098,37 @@ fn tco_unit(n: Int, inout out: Int) -> Unit {
 fn zero_f64(x: F64) -> F64 { x - x }
 
 fn run_parity() io -> Unit {
+  /* Rounding either of the first two literals through F64 changes
+     the F32 result. They straddle consecutive ties around 1. */
+  assert f32_bits(1.0000000596046448f32) == 0x3f800001u32
+  assert f32_bits(1.0000001788139343f32) == 0x3f800001u32
+  assert f64_bits(9007199254740993.0) == 0x4340000000000000u64
+  assert f64_bits(9007199254740995.0) == 0x4340000000000002u64
+  /* A 19-digit prefix and both sides of the power-of-five limit. */
+  assert f64_bits(0.9999999999999999999e19) == 0x43e158e460913d00u64
+  assert f64_bits(0.2e28) == 0x4599d971e4fe8402u64
+  assert f64_bits(0.3e28) == 0x45a363156bbee301u64
+  assert f64_bits(0.1e-26) == 0x3a53ce9a36f23c10u64
+  assert f64_bits(0.1e-27) == 0x3a1fb0f6be506019u64
+  /* Just below and above half the smallest subnormal. */
+  assert f32_bits(7.006492321624085e-46f32) == 0u32
+  assert f32_bits(7.006492321624086e-46f32) == 1u32
+  assert f64_bits(2.4703282292062327e-324) == 0u64
+  assert f64_bits(2.4703282292062328e-324) == 1u64
+
+  /* Constant division rounds signs, subnormals and overflowing quotients. */
+  assert f32_bits(HALF_MIN32) == 0x80000000u32
+  assert f32_bits(TIE_MIN32) == 2u32
+  assert f64_bits(TIE_MIN64) == 0x8000000000000002u64
+  assert f64_bits(THIRD64) == 0x3fd5555555555555u64
+  assert f64_bits(HUGE64) == 0xfff0000000000000u64
+
+  /* Ties, a low product bit past halfway, and cancellation across limbs. */
+  assert f64_bits(TIE_SUM64) == 0x3ff0000000000000u64
+  assert f64_bits(STICKY_PRODUCT64) == 0x3ff8000000000003u64
+  assert f64_bits(FAR_DIFF64) == 0x3ff0000000000000u64
+  assert f32_bits(CANCEL32) == 1u32
+
   /* F1: Unsigned integer -> F64 / F32 above I64::MAX + single-rounding boundary */
   let umax: U64 = 18446744073709551615u64
   let top_bit: U64 = 1u64 << 63

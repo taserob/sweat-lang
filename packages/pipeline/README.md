@@ -81,7 +81,9 @@ fn main() io {
   by exactly that count on retry. At the end of the list it returns zero.
   A larger offset fails with `PipeError.invalid_range`.
 * `recv_batch(limit)` returns a new list containing between one and
-  `limit` items. `recv_into(inout buffer)` fills an existing list from the
+  `limit` items. It reserves space for the number of queued items it can
+  transfer, so a large limit alone does not force a large allocation.
+  `recv_into(inout buffer)` fills an existing list from the
   start and returns the number written. Read only this prefix. The suffix
   is unchanged. Use a uniquely owned buffer to avoid a copy-on-write
   allocation. For numeric types, booleans, strings and bytes the transfer
@@ -118,8 +120,10 @@ python3 tests/test_pipeline.py --aarch64
 ```
 
 The first command checks FIFO order, nonblocking batches, wakeups, deadlines,
-cancellation, reentrant cleanup, exactly-once delivery, and zero additional allocations for 128,000 integers
-in preallocated buffers. The optional benchmark times 200,000 ordered
+cancellation, reentrant cleanup and exactly-once delivery. It also checks that
+a fresh 128-integer batch needs at most one allocation and that transferring
+128,000 integers through preallocated buffers needs none.
+The optional benchmark times 200,000 ordered
 integers using one producer and one consumer, verifies every value, and
 reports allocations and median duration over seven runs after one warmup.
 It includes thread startup and joining, excluding input and queue creation.
@@ -157,9 +161,12 @@ fn process(ref batches: List[List[Bytes]]) io fails String -> Int {
   Helpers start lazily and only participate when there are enough items.
 * `parallel_for(count, body)` calls the body once per index in `0..count`
   in unspecified order and returns the wrapping sum of its integer results.
-  Each helper has one job slot and one result slot. Threads claim chunks
-  through a shared counter. Keep iterations independent. Waiting for another
-  iteration can deadlock, particularly when running with one worker.
+  Each helper has one job slot and one result slot. With multiple workers,
+  [`std.thread.ParallelRange`](../../docs/PERFORMANCE.md#parallel-loops)
+  splits a batch into at most 64 chunks per participating worker and
+  shares the work through a single counter. One worker runs the loop
+  locally. Keep iterations independent. Waiting for another iteration
+  can deadlock, particularly when running with one worker.
 * Call `pool.window()` after a batch. It returns `some(WorkerWindow)` when
   that call closed a measurement window, otherwise `none`. The window
   reports `workers`, `next_workers`, `items_per_second` and `p95_ns`.

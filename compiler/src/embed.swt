@@ -1,50 +1,188 @@
 module sweatc.embed
 
 use std.compress (gzip_compress)
-use std.fs (is_file, is_symlink, read_bounded)
-use std.path (dirname, join)
-use std.rt (mem_find_pair)
-use sweatc.sys (ptr_add)
-use sweatc.lexer (TokList, lex_file, toklist_get, toklist_kind, toklist_sym, tok_span, toklist_payload,
+use std.rt (mem_find_pair, syscall, load_u8, load_u32, store_u8, heap_alloc, copy_bytes, str_from_parts, to_usize)
+use sweatc.host (SYS_OPENAT, SYS_READ, SYS_NEWFSTATAT, STAT_MODE_OFFSET, O_NOFOLLOW)
+use sweatc.sys (ptr_add, AT_FDCWD, O_RDONLY, O_CLOEXEC, S_IFMT, S_IFREG, close_fd, file_size, read_exact, open_dir_nofollow)
+use sweatc.lexer (TokList, TokenBuffer, lex_file, lex_batch_file, toklist_get, toklist_kind, toklist_sym, tok_span, toklist_payload,
                   TK_AT, TK_IDENT, TK_LPAR, TK_STRING, TK_COMMA)
-use sweatc.mem (Str, Interner, Arena, ByteBuf, str_lit, str_eq_lit, str_starts_with, interner_get, interner_intern,
-                arena_strdup, bbuf_new, bbuf_str, sha256_hex_str, utf8_validate)
+use sweatc.mem (Str, Interner, Arena, ByteBuf, str_empty, str_lit, str_eq_lit, str_starts_with, interner_get, interner_intern,
+                arena_strdup, arena_alloc, bbuf_new, bbuf_push, bbuf_str, sha256_hex_str, utf8_validate)
 use sweatc.diag (DiagEngine, diag_err)
+
+const S_IFLNK_EMBED: U32 = 40960u32
 
 /// Per-compilation snapshots of the sources containing asset references.
 pub struct Assets {
   sources: List[USize]
   lexed: List[TokList]
   hashes: ByteBuf
+  longest_plain: USize
+  tokens: Option[TokenBuffer]
 }
 
 /// Start collecting asset dependencies.
 pub fn assets_new(inout a: Arena) unsafe -> Assets {
-  Assets(sources: List.empty(), lexed: List.empty(), hashes: bbuf_new(inout a, 64usize))
+  Assets(sources: List.empty(), lexed: List.empty(), hashes: bbuf_new(inout a, 64usize),
+         longest_plain: 0usize, tokens: Option.none)
+}
+
+fn asset_bytes_from_raw(ptr: RawPtr, len: USize) unsafe -> Bytes {
+  if len == 0usize { return Bytes.empty() }
+  let buf = heap_alloc(len + 1usize)
+  copy_bytes(buf, ptr, len)
+  store_u8(buf, len, 0u8)
+  str_from_parts(buf, len).as_bytes()
+}
+
+fn asset_is_sep(c: U8) -> Bool {
+  c == 47u8 || c == 92u8
+}
+
+/* Diagnostic only: after an O_NOFOLLOW open has already failed, lstat the
+   offending component (AT_SYMLINK_NOFOLLOW) to tell a symlink apart from a
+   merely missing or non-regular component. The result never re-opens or
+   accepts anything, so a race here can only change the message. */
+fn asset_is_symlink_at(inout a: Arena, dirfd: Int, name: RawPtr) unsafe io -> Bool {
+  let st = arena_alloc(inout a, 256usize)
+  if syscall(SYS_NEWFSTATAT, dirfd, name, st, 256) != 0 { return false }
+  (load_u32(st, STAT_MODE_OFFSET) & S_IFMT) == S_IFLNK_EMBED
+}
+
+/* Read an asset below the source directory without following symlinks and
+   without a check-then-open race: every component is opened relative to
+   the previous directory descriptor with O_NOFOLLOW (like audit's
+   read_local), and the final file is statted and read through its own
+   descriptor. Returns (false, empty, has_symlink, escapes_source) on any
+   missing, linked, non-regular or over-limit component. */
+fn asset_read_pinned(inout a: Arena, source: Str, relative: Str) unsafe io -> (Bool, Str, Bool, Bool) {
+  /* Validate the relative parts before opening anything. */
+  var vi = 0usize
+  while vi < relative.len {
+    var vj = vi
+    while vj < relative.len && load_u8(relative.ptr, vj) != 47u8 { vj += 1usize }
+    let part = Str(ptr: ptr_add(relative.ptr, vi), len: vj - vi)
+    if str_eq_lit(part, "..") { return (false, str_empty(), false, true) }
+    if part.len == 0usize && vi == 0usize { return (false, str_empty(), false, true) }
+    var bad_part = part.len == 0usize
+    if !bad_part {
+      let last_b = load_u8(part.ptr, part.len - 1usize)
+      bad_part = str_eq_lit(part, ".") || str_eq_lit(part, "..") || last_b == 46u8 || last_b == 32u8
+    }
+    if bad_part { return (false, str_empty(), false, false) }
+    vi = vj + 1usize
+  }
+  if vi == 0usize { return (false, str_empty(), false, false) }
+  /* Base directory: source up to its last separator. */
+  var base_len = source.len
+  while base_len > 0usize && !asset_is_sep(load_u8(source.ptr, base_len - 1usize)) {
+    base_len -= 1usize
+  }
+  if base_len > 0usize { base_len -= 1usize }
+  var dirfd: Int = AT_FDCWD
+  var ok = true
+  var has_symlink = false
+  var si = 0usize
+  let is_abs = source.len > 0usize && load_u8(source.ptr, 0usize) == 47u8
+  if is_abs {
+    let nd = open_dir_nofollow(AT_FDCWD, str_lit("/").ptr)
+    if nd < 0 {
+      ok = false
+    } else {
+      dirfd = nd
+      si = 1usize
+    }
+  }
+  while ok && si < base_len {
+    while si < base_len && asset_is_sep(load_u8(source.ptr, si)) { si += 1usize }
+    if si >= base_len { break }
+    var sj = si
+    while sj < base_len && !asset_is_sep(load_u8(source.ptr, sj)) { sj += 1usize }
+    let seg = Str(ptr: ptr_add(source.ptr, si), len: sj - si)
+    si = sj
+    if seg.len == 1usize && load_u8(seg.ptr, 0usize) == 46u8 { continue }
+    let seg_cstr = arena_strdup(inout a, seg)
+    let nd = open_dir_nofollow(dirfd, seg_cstr.ptr)
+    if nd < 0 {
+      if asset_is_symlink_at(inout a, dirfd, seg_cstr.ptr) { has_symlink = true }
+      ok = false
+      break
+    }
+    if dirfd != AT_FDCWD { close_fd(dirfd) }
+    dirfd = nd
+  }
+  /* Relative components: directories except the last, which is the file. */
+  var data = str_empty()
+  var ri = 0usize
+  while ok && ri < relative.len {
+    var rj = ri
+    while rj < relative.len && load_u8(relative.ptr, rj) != 47u8 { rj += 1usize }
+    let part = Str(ptr: ptr_add(relative.ptr, ri), len: rj - ri)
+    let is_last = rj >= relative.len
+    ri = rj + 1usize
+    if !is_last {
+      let part_cstr = arena_strdup(inout a, part)
+      let nd = open_dir_nofollow(dirfd, part_cstr.ptr)
+      if nd < 0 {
+        if asset_is_symlink_at(inout a, dirfd, part_cstr.ptr) { has_symlink = true }
+        ok = false
+        break
+      }
+      if dirfd != AT_FDCWD { close_fd(dirfd) }
+      dirfd = nd
+    } else {
+      let part_cstr = arena_strdup(inout a, part)
+      let fd = syscall(SYS_OPENAT, dirfd, part_cstr.ptr, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | 2048, 0)
+      if fd < 0 {
+        if asset_is_symlink_at(inout a, dirfd, part_cstr.ptr) { has_symlink = true }
+        ok = false
+        break
+      }
+      let st = arena_alloc(inout a, 256usize)
+      let size = file_size(fd, st)
+      if size < 0 || to_usize(size) > 16777216usize || (load_u32(st, STAT_MODE_OFFSET) & S_IFMT) != S_IFREG {
+        ok = false
+      } else {
+        let buf = arena_alloc(inout a, to_usize(size))
+        if read_exact(fd, buf, to_usize(size)) && syscall(SYS_READ, fd, st, 1usize) == 0 {
+          data = Str(ptr: buf, len: to_usize(size))
+        } else {
+          ok = false
+        }
+      }
+      close_fd(fd)
+    }
+  }
+  if dirfd != AT_FDCWD { close_fd(dirfd) }
+  (ok, data, has_symlink, false)
 }
 
 fn read_asset(inout a: Arena, source: Str, relative: Str, text: Bool, gzip: Bool) unsafe io fails String -> Str {
   if relative.len == 0usize || relative.len > 2048usize { fail "invalid asset path" }
-  let name = String.from_cstr(arena_strdup(inout a, relative).ptr)
-  if name.len() != relative.len || name.contains("\\") || name.contains(":") { fail "invalid asset path" }
-  var path = dirname(String.from_cstr(arena_strdup(inout a, source).ptr).replace("\\", "/"))
-  for part in name.split("/") {
-    if part.is_empty() || part == "." || part == ".." || part.ends_with(".") || part.ends_with(" ") {
-      fail "asset path must stay below the source directory"
-    }
-    path = join(path, part)
-    if is_symlink(path) { fail "asset paths cannot contain symlinks" }
+  var bi = 0usize
+  while bi < relative.len {
+    let c = load_u8(relative.ptr, bi)
+    if c == 92u8 || c == 58u8 { fail "invalid asset path" }
+    bi += 1usize
   }
-  if !is_file(path) { fail "missing or non-regular embedded file" }
-  let raw = read_bounded(path, 16777216usize) else { fail "cannot read embedded file (16 MiB limit)" }
-  if text && utf8_validate(str_lit(raw).ptr, raw.len()) >= 0 { fail "embedded text is not UTF-8" }
+  let (ok, raw, has_symlink, escapes_source) = asset_read_pinned(inout a, source, relative)
+  if !ok {
+    if has_symlink { fail "embedded file path contains a symlink" }
+    if escapes_source { fail "embedded file path must stay within the source directory" }
+    fail "missing or non-regular embedded file"
+  }
+  if text && utf8_validate(raw.ptr, raw.len) >= 0 { fail "embedded text is not UTF-8" }
   if gzip {
-    let bytes = raw.as_bytes()
-    let packed = gzip_compress(bytes, 6)
-    let result = packed.as_string()
-    return arena_strdup(inout a, str_lit(result))
+    let packed = gzip_compress(asset_bytes_from_raw(raw.ptr, raw.len), 6)
+    var outb = bbuf_new(inout a, packed.len() + 16usize)
+    var gi = 0usize
+    while gi < packed.len() {
+      bbuf_push(inout a, inout outb, packed[gi])
+      gi += 1usize
+    }
+    return arena_strdup(inout a, Str(ptr: outb.ptr, len: outb.len))
   }
-  arena_strdup(inout a, str_lit(raw))
+  arena_strdup(inout a, raw)
 }
 
 // Most sources have no assets. Search for the 'm' and '_' of embed_ in
@@ -68,7 +206,10 @@ fn may_embed(src: Str) unsafe -> Bool {
 /// and attach the interned payload only to the path token's integer slot.
 pub fn assets_scan(inout a: Arena, inout it: Interner, inout de: DiagEngine, inout files: Assets,
                    index: USize, path: Str, src: Str) unsafe io {
-  if !may_embed(src) { return }
+  if !may_embed(src) {
+    if src.len > files.longest_plain { files.longest_plain = src.len }
+    return
+  }
   let tl = lex_file(inout a, inout it, inout de, path, src.ptr, src.len)
   files.sources.push(index)
   files.lexed.push(tl)
@@ -100,18 +241,20 @@ pub fn asset_key(inout a: Arena, ref files: Assets, manifest: Str) unsafe -> Str
   Str(ptr: data.ptr,len: data.len)
 }
 
-/// Return the snapshot from the cache probe, or lex a regular file.
-pub fn asset_tokens(inout a: Arena, inout it: Interner, inout de: DiagEngine, ref files: Assets,
-                     index: USize, path: Str, src: Str) unsafe -> TokList {
+/// A plain file's tokens are valid until the next call on this batch.
+/// Parse eagerly and finish affected-source hashing before advancing.
+/// Macro registration copies its body; embed snapshots stay separate.
+pub(pkg) fn asset_batch_tokens(inout a: Arena, inout it: Interner, inout de: DiagEngine, inout files: Assets,
+                               index: USize, path: Str, src: Str) unsafe -> TokList {
   for i in 0usize..files.sources.len() {
     if files.sources[i] == index { return files.lexed[i] }
   }
-  lex_file(inout a,inout it,inout de,path,src.ptr,src.len)
+  lex_batch_file(inout a, inout it, inout de, path, src, files.longest_plain, inout files.tokens)
 }
 
 /// Resolve assets for analysis commands without a cache probe.
 pub fn lex_source(inout a: Arena, inout it: Interner, inout de: DiagEngine, path: Str, src: Str) unsafe io -> TokList {
   var files = assets_new(inout a)
   assets_scan(inout a,inout it,inout de,inout files,0usize,path,src)
-  asset_tokens(inout a,inout it,inout de,files,0usize,path,src)
+  asset_batch_tokens(inout a,inout it,inout de,inout files,0usize,path,src)
 }

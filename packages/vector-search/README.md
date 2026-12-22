@@ -9,8 +9,8 @@ favor earlier insertions among the rows examined.
 | `CosineIndex` | Normalized F64 rows, exhaustive scan | Exact ranking, small collections and reference results |
 | `HnswIndex` | Normalized F32 rows, HNSW with adaptive inverted lists | Repeated queries over large collections when some misses are acceptable |
 
-This package revision uses `std.math.dot_f32`. Use the compiler from
-Alpha 1.0 (`1.0.0`) or build it from this checkout.
+This package revision uses `std.math.dot_f32` and `std.math.dot_f64`.
+Build the compiler from this checkout with `make bootstrap`.
 
 ## Exact search
 

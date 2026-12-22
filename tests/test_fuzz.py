@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import platform
 import subprocess
 import tempfile
 
@@ -38,6 +39,30 @@ def exercise(compiler, root):
     summary, = fuzz("--forbid-unsafe", "--deny-unused-must-use")
     assert summary == dict(kind="fuzz", ok=True, name="main.fuzz_base64", cases=1000, seed=1)
     fuzz("--input", "fF" * 4096)
+
+    # A conditional move must not erase the coverage of either assignment.
+    target.write_text("""fn fuzz_select(data: Bytes) -> Bool {
+  var r = 0
+  if data.len() > 0usize {
+    let b = data[0usize]
+    if b > 128u8 {
+      r = 10
+    } else {
+      r = 20
+    }
+    if b < 100u8 {
+      r += 1
+    }
+  }
+  r >= 0
+}
+""")
+    guided = ("--guided", "--seed", "0", "--cases", "20")
+    control, = fuzz(*guided, "--no-opt")
+    optimized, = fuzz(*guided)
+    assert optimized["ok"] and optimized["edges"] == control["edges"], (control, optimized)
+    if platform.machine() == "x86_64":
+        assert optimized["edges"] > 0
 
     target.write_text("""use std.io (println)
 fn __fuzz_entry() -> Unit { assert false }
@@ -99,6 +124,80 @@ fn fuzz_empty(data: Bytes) -> Bool { data.len() > 0usize }
     run("--fuzz", code=1)
     target.write_text('test "ordinary" { assert true }\n')
     run("--fuzz", code=2)
+
+    # A precondition on the property itself defines valid input lengths.
+    # Test the endpoints first, even for a range the default stream rarely hits.
+    target.write_text("""fn fuzz_span(data: Bytes) -> Bool {
+  requires data.len() > 256usize && data.len() <= 271usize
+  data.len() >= 257usize && data.len() <= 271usize
+}
+fn fuzz_limit(data: Bytes) -> Bool {
+  requires 257usize <= data.len()
+  requires 272usize > data.len()
+  data.len() != 271usize
+}
+fn fuzz_adjacent(data: Bytes) -> Bool {
+  requires data.len() >= 257usize && data.len() < 272usize
+  data.len() != 270usize
+}
+fn fuzz_exact(data: Bytes) -> Bool {
+  requires 12usize == data.len()
+  ensures result
+  data.len() != 12usize
+}
+fn fuzz_max(data: Bytes) -> Bool {
+  requires data.len() >= 4096usize && data.len() <= 18446744073709551615usize
+  data.len() == 4096usize
+}
+fn fuzz_zero(data: Bytes) -> Bool {
+  requires data.len() < 1usize
+  data.len() == 0usize
+}
+fn fuzz_disjunction(data: Bytes) -> Bool {
+  requires data.len() == 4usize || data.len() == 6usize
+  true
+}
+""")
+    for extra in ((), ("--guided",)):
+        span, = fuzz("--filter", "span", "--cases", "1000", *extra)
+        assert span["ok"] and span["cases"] == 1000
+    for pattern in ("max", "zero"):
+        end, = fuzz("--filter", pattern, "--cases", "8")
+        assert end["ok"]
+    for pattern, case, size in (("limit", 2, 271), ("adjacent", 4, 270)):
+        bad, = fuzz("--filter", pattern, "--cases", "4", code=1)
+        assert bad["reason"] == "false" and bad["cases"] == case
+        assert len(bytes.fromhex(bad["input"])) == bad["original_bytes"] == size
+
+    # Shrinking a postcondition failure below its required length would turn
+    # it into a caller error with the same exit code, breaking reproduction.
+    fixed, = fuzz("--filter", "exact", "--cases", "1", code=1)
+    assert fixed["reason"] == "exit" and fixed["input"] == "00" * 12
+    replay = run("--fuzz", "--json", "--filter", "exact", "--input", fixed["input"], code=1)
+    assert "E2009" in replay.stderr and "E2008" not in replay.stderr
+    invalid = run("--fuzz", "--json", "--filter", "exact", "--input", "ff01", code=1)
+    assert "E2008" in invalid.stderr and json.loads(invalid.stdout)["input"] == "ff01"
+    # An OR is not a conjunction of bounds. Keep enforcing it at runtime.
+    unsupported = run("--fuzz", "--filter", "disjunction", "--cases", "1", code=1)
+    assert "E2008" in unsupported.stderr
+
+    target.write_text("""fn fuzz_seed(data: Bytes) -> Bool {
+  requires data.len() >= 2usize && data.len() <= 5usize
+  data.len() != 3usize || data[0usize] != 42u8
+}
+""")
+    corpus = root / "corpus"
+    corpus.mkdir()
+    (corpus / "three").write_bytes(b"***")
+    item, = fuzz("--corpus", corpus, "--cases", "1", "--no-shrink", code=1)
+    assert item["input"] == "2a2a2a"
+
+    for condition in ("b.len() > 18446744073709551615usize", "b.len() == 4097usize",
+                      "b.len() < 0usize", "b.len() >= 7usize && b.len() < 7usize"):
+        target.write_text("fn fuzz_empty(b: Bytes) -> Bool {\n  requires " + condition + "\n  true\n}\n")
+        empty = run("--fuzz", "--json", "--cases", "1", code=1)
+        diagnostic = json.loads(empty.stderr)
+        assert diagnostic["code"] == "E0601" and "no input length" in diagnostic["message"]
 
     # Only run properties in the requested package, even when a dependency
     # declares one with the same name.

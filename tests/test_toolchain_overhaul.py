@@ -65,6 +65,34 @@ def test_phase1_cli_fix_explain_sarif(sweat, td):
     check(rexp.returncode == 0 and {"E0003", "E0804", "L2213", "L2217"}.issubset(codes),
           "sweat explain --list --json lists E0003..L2217", rexp.stderr)
 
+    # Missing, empty and duplicate values have distinct errors.
+    for cmd, flags, message in (
+        ("check", ["--color"], "requires auto"),
+        ("check", ["--color="], "invalid `--color` value"),
+        ("test", ["--max-allocs"], "requires a count"),
+        ("test", ["--max-allocs=1", "--max-allocs"], "duplicate --max-allocs"),
+    ):
+        result = run_cmd([sweat, cmd, *flags], cwd=td)
+        check(result.returncode == 2 and message in result.stderr, f"{cmd} {flags} diagnoses {message}", result.stderr)
+
+    huge = str(1 << 64)
+    for cmd, flag in (("fmt", "--width"), ("bench", "--warmup"), ("bench", "--samples")):
+        for flags in ([flag, huge], [f"{flag}={huge}"]):
+            result = run_cmd([sweat, cmd, *flags], cwd=td)
+            check(result.returncode == 2 and f"`{flag}` must be" in result.stderr,
+                  f"{cmd} rejects oversized {flags} without a panic", result.stderr)
+
+    forward = td / "forward.swt"
+    forward.write_text(
+        'module forward\nfn main() io { print(String.from_int(value!(9))) }\n'
+        '@cfg(feature = "fast")\nmacro value(x) { $x + 8 }\n'
+        '@cfg(not(feature = "fast"))\nmacro value(x) { $x + 2 }\n'
+    )
+    for flags, expected in ((["--features", "fast"], "17"), (["--features=slow"], "11")):
+        result = run_cmd([sweat, "run", forward, *flags], cwd=td)
+        check(result.returncode == 0 and result.stdout.strip() == expected,
+              f"{flags} selects the enabled forward macro", result.stderr)
+
     bad = td / "sarif_bad.swt"
     bad.write_text("module sarif_bad\nfn bad() -> Int { true }\n")
     rs = run_cmd([sweat, "check", bad, "--sarif"])
@@ -109,14 +137,70 @@ def test_phase2_subcommands_lints_pkg(sweat, td):
           "sweat lint detects L2213 (unused import), L2214 (unused var), L2215 (unreachable), L2216 (redundant bool)",
           l_out[:400])
 
+    derived = td / "derived_bindings.swt"
+    derived.write_text("""@derive(Hash, Debug, Json)
+struct Empty {}
+@derive(Hash)
+enum Choice {
+  first
+  payload(Int)
+  last
+}
+fn main() {
+  var item = Choice.last
+  let seed = 14695981039346656037u64
+  let prime = 1099511628211u64
+  assert item.hash() == std.rt.wrapping_mul(seed ^ 2u64, prime)
+  assert Choice.first.hash() == std.rt.wrapping_mul(seed, prime)
+  let tag = std.rt.wrapping_mul(seed ^ 1u64, prime)
+  assert Choice.payload(7).hash() == std.rt.wrapping_mul(tag ^ std.rt.hash_val(7), prime)
+  let e = Empty()
+  assert e.hash() == seed
+  assert e.debug() == "Empty()" && e.to_json() == "{}"
+}
+""")
+    lint = run_cmd([sweat, "lint", derived, "--json"])
+    records = [json.loads(line) for line in (lint.stdout + lint.stderr).splitlines() if line.startswith("{")]
+    unused = [d for d in records if d["code"] == "L2214"]
+    check(lint.returncode == 0 and len(unused) == 1 and unused[0]["primary"]["start"]["line"] == 10
+          and any(e["new_text"] == "let" for fix in unused[0]["fixes"] for e in fix["edits"]),
+          "L2214 reports only the handwritten var and offers a let fix", repr(records))
+    ran = run_cmd([sweat, "run", derived, "--no-cache"])
+    check(ran.returncode == 0, "Derived empty values and enum tags preserve their results", ran.stderr)
+
     for sh in ("bash", "zsh", "fish"):
         rc = run_cmd([sweat, "completions", sh])
         check(rc.returncode == 0 and "sweat" in rc.stdout and len(rc.stdout) > 100,
               f"sweat completions {sh} generates script", rc.stderr)
+        asm_case = "from asm'" if sh == "fish" else "asm)"
+        check(any(asm_case in line and "strip" in line and "opt-notes" in line
+                  for line in rc.stdout.splitlines()), f"sweat completions {sh} lists asm --strip")
+
+        if sh == "bash" and shutil.which("bash"):
+            probe = run_cmd(["bash", "--noprofile", "--norc"], stdin_data=rc.stdout + """
+COMP_WORDS=(sweat asm --str)
+COMP_CWORD=2
+_sweat_completions
+echo "${COMPREPLY[@]}"
+""")
+            check(probe.returncode == 0 and probe.stdout.strip() == "--strip",
+                  "Bash completes sweat asm --str", probe.stderr)
 
     rd = run_cmd([sweat, "doctor", "--json"])
     doc_j = json.loads(rd.stdout) if rd.returncode == 0 else {}
     check(rd.returncode == 0 and "tools" in doc_j and "host" in doc_j, "sweat doctor --json reports host checks", rd.stderr)
+
+    project = td / "cache_depths"
+    directory = project / ".sweat" / "cache"
+    for depth in range(14):
+        directory.mkdir(parents=True)
+        (directory / "entry").write_bytes(b"x" * (depth + 1))
+        directory = directory / "sub"
+    stats = run_cmd([sweat, "doctor", "--json"], cwd=project)
+    cached = json.loads(stats.stdout)["project"]
+    check(stats.returncode == 0 and (cached["cache_files"], cached["cache_bytes"]) == (13, 91)
+          and len(list(project.rglob("entry"))) == 14,
+          "doctor counts cache entries through depth 12 without removing files", stats.stderr)
 
     exp_f = td / "exp_demo.swt"
     exp_f.write_text("@derive(Eq, Debug)\nstruct Pt { x: Int, y: Int }\nfn main() { let p = Pt(x: 1, y: 2); let _ = p.x }\n")
@@ -203,6 +287,12 @@ def test_phase6_7_test_runner_cov_profile(sweat, td):
     )
     rl = run_cmd([sweat, "test", tdir, "--list"])
     check(rl.returncode == 0 and "alpha" in rl.stdout and "beta" in rl.stdout, "sweat test --list lists tests", rl.stdout)
+    # SplitMix64 wraps during the shuffle, immediately for the largest seed.
+    for seed, order in [(1, ["skipped_one", "alpha", "panics_ok", "beta"]),
+                        (2**64 - 1, ["skipped_one", "beta", "panics_ok", "alpha"])]:
+        shuffled = run_cmd([sweat, "test", tdir, "--shuffle-seed", str(seed), "--list"])
+        check(shuffled.returncode == 0 and shuffled.stdout.splitlines() == order,
+              f"sweat test shuffles deterministically with seed {seed}", shuffled.stdout + shuffled.stderr)
     rj = run_cmd([sweat, "test", tdir, "-j", "2", "--format", "junit"])
     check(rj.returncode == 0 and "<testsuite" in rj.stdout and "<skipped" in rj.stdout,
           "sweat test -j 2 --format junit handles parallel run, @ignore, and @should_panic", rj.stdout + rj.stderr)

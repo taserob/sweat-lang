@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import random
 import statistics
 import subprocess
 import sys
@@ -140,33 +141,77 @@ def load_baseline(path, settings):
     return baseline
 
 
+def latency_change(before, after):
+    return 100 * (after / before - 1)
+
+
+def latency_summary(times):
+    """Median and nearest-rank p95, preserving trial order for paired analysis."""
+    ordered = sorted(times)
+    n = len(ordered)
+    if not n:
+        raise ValueError("expected at least one timing")
+    middle = n // 2
+    median = ordered[middle] if n % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+    return median, ordered[(95 * n - 1) // 100]
+
+
+def validate_interval(parser, args):
+    if args.paired_interval and (not args.baseline_compiler or args.runs < 10):
+        parser.error("--paired-interval needs --baseline-compiler and at least 10 runs")
+
+
+def paired_interval(before, after, cycles):
+    """Resample pairs of processes together, keeping their cycles intact."""
+    if cycles < 1 or len(before) != len(after) or not before or len(before) % cycles:
+        raise ValueError("expected complete paired workload runs")
+    pairs = [(before[i:i + cycles], after[i:i + cycles]) for i in range(0, len(before), cycles)]
+    rng = random.Random(427)
+    changes = []
+    for _ in range(2000):
+        sample = rng.choices(pairs, k=len(pairs))
+        old = statistics.median(t for a, _ in sample for t in a)
+        new = statistics.median(t for _, b in sample for t in b)
+        changes.append(latency_change(old, new))
+    cuts = statistics.quantiles(changes, n=40, method="inclusive")
+    return cuts[0], cuts[-1]
+
+
 def report(args, settings, reference, samples, baseline, hashes):
     results = []
-    print("workload    workers  median ms     p95 ms     throughput      speedup   latency Δ")
+    print("workload    workers  median ms     p95 ms     throughput      speedup   latency Δ"
+          + ("   paired 95% interval" if args.paired_interval else ""))
     for (case, n), times in samples.items():
         unit, amount, expected = reference[case]
-        elapsed = statistics.median(times)
-        p95 = sorted(times)[math.ceil(len(times) * 0.95) - 1]
+        elapsed, p95 = latency_summary(times)
         rate = amount * 1e9 / elapsed
         speedup = statistics.median(samples[case, 1]) / elapsed if (case, 1) in samples else None
         change = None
         regressed = False
-        if baseline:
+        if baseline or args.baseline_compiler:
             prev = baseline.get((case, n))
             if prev is None or prev["checksum"] != expected:
                 raise ValueError(f"missing or incompatible baseline for {case}/{n}")
             old = prev["median_ns"]
             if type(old) not in (float, int) or old <= 0 or not math.isfinite(old):
                 raise ValueError(f"invalid baseline median for {case}/{n}")
-            change = 100 * (elapsed / old - 1)
+            change = latency_change(old, elapsed)
             regressed = args.max_regression_pct is not None and change > args.max_regression_pct
         scaling = "-" if speedup is None else f"{speedup:.2f}x"
         delta = "-" if change is None else f"{change:+.1f}%"
+        row = dict(case=case, workers=n, checksum=expected, samples_ns=times, median_ns=elapsed,
+                   p95_ns=p95, rate=rate, unit=unit, speedup=speedup,
+                   latency_change_pct=change, regressed=regressed)
+        interval = ""
+        if args.baseline_compiler:
+            row.update(baseline_median_ns=old, baseline_samples_ns=prev["samples_ns"])
+            if args.paired_interval:
+                lo, hi = paired_interval(prev["samples_ns"], times, args.cycles)
+                row["latency_change_ci95_pct"] = [lo, hi]
+                interval = f"   [{lo:+.1f}%, {hi:+.1f}%]"
+        results.append(row)
         print(f"{case:<10} {n:8} {elapsed / 1e6:10.3f} {p95 / 1e6:10.3f} "
-              f"{rate:10.2f} {unit:<9} {scaling:>6} {delta:>10}" + (" REGRESSION" if regressed else ""))
-        results.append(dict(case=case, workers=n, checksum=expected, samples_ns=times, median_ns=elapsed,
-                            p95_ns=p95, rate=rate, unit=unit, speedup=speedup,
-                            latency_change_pct=change, regressed=regressed))
+              f"{rate:10.2f} {unit:<9} {scaling:>6} {delta:>10}{interval}" + (" REGRESSION" if regressed else ""))
 
     if args.output:
         payload = dict(schema=SCHEMA, settings=settings, machine=platform.machine(), system=platform.system(),
@@ -175,9 +220,6 @@ def report(args, settings, reference, samples, baseline, hashes):
                        results=results)
         if args.baseline_compiler:
             payload.update(baseline_compiler=str(args.baseline_compiler.resolve()), baseline_binary_sha256=hashes[1])
-            for row in results:
-                prev = baseline[row["case"], row["workers"]]
-                row.update(baseline_median_ns=prev["median_ns"], baseline_samples_ns=prev["samples_ns"])
         args.output.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
     return int(any(row["regressed"] for row in results))
 
@@ -198,6 +240,8 @@ def main():
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--baseline-compiler", type=Path, help="alternate runs with an older compiler build")
     comparison.add_argument("--baseline", type=Path, help="compare with a prior JSON report")
+    parser.add_argument("--paired-interval", action="store_true",
+                        help="estimate a 95%% bootstrap interval with --baseline-compiler and at least 10 runs")
     parser.add_argument("--max-regression-pct", type=float, help="fail when median latency increases beyond this percent")
     args = parser.parse_args()
     args.compiler = args.compiler.resolve()
@@ -214,6 +258,7 @@ def main():
         parser.error("runs and timeout must be positive and warmup nonnegative")
     if not 1 <= args.cycles <= 10000:
         parser.error("--cycles must be between 1 and 10000")
+    validate_interval(parser, args)
     if args.max_regression_pct is not None:
         if not (args.baseline or args.baseline_compiler) or args.max_regression_pct < 0 or not math.isfinite(args.max_regression_pct):
             parser.error("--max-regression-pct needs a baseline and a finite, nonnegative limit")

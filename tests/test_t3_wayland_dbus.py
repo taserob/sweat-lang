@@ -70,6 +70,34 @@ def compile_and_run(sweat_bin, td, name, source, args=None, timeout=30):
 
 FD_HELPER = r'''
 use std.fs (read_dir)
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_FCNTL: Int = 25
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_FCNTL: Int = 72
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_LSEEK: Int = 62
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_LSEEK: Int = 8
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_READ: Int = 63
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_READ: Int = 0
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_CLOSE: Int = 3
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_WRITE: Int = 64
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_WRITE: Int = 1
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_MEMFD_CREATE: Int = 279
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_MEMFD_CREATE: Int = 319
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_DUP: Int = 23
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_DUP: Int = 32
 fn count_open_fds() io -> USize {
   match read_dir("/proc/self/fd") {
     .ok(xs) { xs.len() }
@@ -187,7 +215,7 @@ fn run_inner() io fails IoError -> Unit {
   /* Unfinished WlBufWriter Drop also cleans up dup'd FD without touching shm */
   var wfd2 = WlBufWriter.new(11u32, 0u16)
   (inout wfd2).put_fd(shm.as_raw_fd())?
-  let fcheck = unsafe { std.rt.syscall(72, shm.as_raw_fd(), 1, 0) }
+  let fcheck = unsafe { std.rt.syscall(SYS_FCNTL, shm.as_raw_fd(), 1, 0) }
   assert(fcheck >= 0)
 }
 
@@ -707,7 +735,7 @@ use std.io (println)
 use std.dbus (
   DBUS_LITTLE_ENDIAN, DBUS_BIG_ENDIAN,
   DbusWriter, DbusReader, DbusMessage,
-  dbus_validate_object_path, dbus_validate_signature, dbus_hex_encode_uid
+  dbus_validate_object_path, dbus_validate_signature, dbus_hex_encode_uid, dbus_is_valid_utf8
 )
 
 fn ping_message() -> DbusMessage {
@@ -795,6 +823,13 @@ fn run_all() io fails IoError -> Unit {
   test_endian(DBUS_LITTLE_ENDIAN)?
   test_endian(DBUS_BIG_ENDIAN)?
 
+  let utf = Bytes.from_string("xé漢\0")
+  assert dbus_is_valid_utf8(utf, 1usize, 5usize)
+  assert !dbus_is_valid_utf8(utf, 1usize, 4usize)
+  assert !dbus_is_valid_utf8(utf, 1usize, 6usize)
+  assert !dbus_is_valid_utf8(utf, 1usize, 0xffffffffffffffffusize)
+  assert !dbus_is_valid_utf8(utf, 8usize, 0usize)
+
   assert(dbus_hex_encode_uid(0u32) == "30")
   assert(dbus_hex_encode_uid(1000u32) == "31303030")
   assert(dbus_validate_object_path("/"))
@@ -847,8 +882,8 @@ use std.dbus (
 ''' + FD_HELPER + r'''
 fn read_fd_bytes(fd: I32) io fails IoError -> String {
   let buf = unsafe { heap_alloc(65usize) }
-  let _ = unsafe { syscall(8, fd, 0, 0) }
-  let n = unsafe { syscall(0, fd, buf, 64) }
+  let _ = unsafe { syscall(SYS_LSEEK, fd, 0, 0) }
+  let n = unsafe { syscall(SYS_READ, fd, buf, 64) }
   if n < 0 {
     unsafe { heap_free(buf) }
     fail IoError(code: 0 - n, message: "read fd failed")
@@ -928,7 +963,7 @@ fn run_broker(sock_path: String) io fails IoError -> Unit {
   assert(fd_idx == 0u32)
   let recv_fd = (inout m4).take_fd(0usize)?
   let fd_text = read_fd_bytes(recv_fd)?
-  let _ = unsafe { syscall(3, recv_fd) }
+  let _ = unsafe { syscall(SYS_CLOSE, recv_fd) }
   assert(fd_text == "DBUS_FD_SECRET_PAYLOAD")
 
   var r4 = DbusMessage.method_return(m4.serial, ":1.42", (inout conn).alloc_serial())
@@ -1001,15 +1036,15 @@ fn make_payload_memfd(text: String) io fails IoError -> I32 {
     store_u8(nb, 1usize, 98u8)
     store_u8(nb, 2usize, 0u8)
   }
-  let fd = unsafe { syscall(319, nb, 1) }
+  let fd = unsafe { syscall(SYS_MEMFD_CREATE, nb, 1) }
   unsafe { heap_free(nb) }
   if fd < 0 {
     fail IoError(code: 0 - fd, message: "memfd failed")
   }
   let n = str_len(text)
-  let wr = unsafe { syscall(1, fd, str_ptr(text), n) }
+  let wr = unsafe { syscall(SYS_WRITE, fd, str_ptr(text), n) }
   if wr < 0 {
-    let _ = unsafe { syscall(3, fd) }
+    let _ = unsafe { syscall(SYS_CLOSE, fd) }
     fail IoError(code: 0 - wr, message: "write memfd failed")
   }
   to_i32(fd)
@@ -1372,6 +1407,10 @@ use std.dbus (
   dbus_hex_encode_uid
 )
 use std.os (getuid)
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_MEMFD_CREATE: Int = 279
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_MEMFD_CREATE: Int = 319
 
 fn run_adv() io fails IoError -> Unit {
   /* 1. Empty struct () rejected directly in validate_signature_body */
@@ -1432,7 +1471,7 @@ fn run_adv() io fails IoError -> Unit {
 
   let nb = unsafe { heap_alloc(4usize) }
   unsafe { store_u8(nb, 0usize, 112u8); store_u8(nb, 1usize, 0u8) }
-  let mfd = unsafe { syscall(319, nb, 1) }
+  let mfd = unsafe { syscall(SYS_MEMFD_CREATE, nb, 1) }
   unsafe { heap_free(nb) }
   assert(mfd >= 0)
   var m2 = DbusMessage.signal("/a", "a.b", "Second", 2u32)
@@ -1526,7 +1565,7 @@ fn run_tests() io fails IoError -> Unit {
 
   /* Padded stride (24 bytes per row, 4px wide) backed by 6x2=48 byte shm */
   var backing = WlShmBuffer.create(6u32, 2u32, WL_SHM_FORMAT_ARGB8888)?
-  let pad_fd = unsafe { std.rt.syscall(32, backing.as_raw_fd()) }
+  let pad_fd = unsafe { std.rt.syscall(SYS_DUP, backing.as_raw_fd()) }
   if pad_fd < 0 {
     fail IoError(code: 1, message: "dup failed")
   }
@@ -1618,7 +1657,7 @@ fn run_tests() io fails IoError -> Unit {
   (inout wide).close()
 
   /* Read-only mapping must reject blit_rgba */
-  let ro_fd = unsafe { std.rt.syscall(32, shm.as_raw_fd()) }
+  let ro_fd = unsafe { std.rt.syscall(SYS_DUP, shm.as_raw_fd()) }
   if ro_fd >= 0 {
     var ro = WlShmBuffer.from_fd(std.rt.to_i32(ro_fd), 4u32, 3u32, 16u32, WL_SHM_FORMAT_ARGB8888, false)?
     match ro.blit_rgba(rgba, 4u32, 3u32) {
@@ -1791,6 +1830,18 @@ use std.wayland (
 use std.unix (UnixStream)
 use std.io (println)
 use std.rt (syscall, heap_alloc, heap_free, heap_live_count, load_u8, store_u8, str_from_parts, to_usize)
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_CLOSE: Int = 3
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_WRITE: Int = 64
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_WRITE: Int = 1
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_READ: Int = 63
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_READ: Int = 0
 
 fn run_clip() io fails IoError -> Unit {
   // 1. Evdev US QWERTY keymap checks
@@ -1823,7 +1874,7 @@ fn run_clip() io fails IoError -> Unit {
 
   let (rfd, wfd) = wl_pipe_cloexec()?
   cli.wl_data_offer_receive(30u32, "text/plain;charset=utf-8", wfd)?
-  let _ = unsafe { syscall(3, wfd) }
+  let _ = unsafe { syscall(SYS_CLOSE, wfd) }
   cli.wl_data_offer_finish(30u32)?
 
   let m1 = (inout srv).recv_message()?
@@ -1860,13 +1911,13 @@ fn run_clip() io fails IoError -> Unit {
     store_u8(wbuf, 3usize, 65u8)
     store_u8(wbuf, 4usize, 84u8)
   }
-  let wn = unsafe { syscall(1, peer_wfd, wbuf, 5usize) }
+  let wn = unsafe { syscall(SYS_WRITE, peer_wfd, wbuf, 5usize) }
   unsafe { heap_free(wbuf) }
-  let _ = unsafe { syscall(3, peer_wfd) }
+  let _ = unsafe { syscall(SYS_CLOSE, peer_wfd) }
   assert wn == 5
   let rbuf = unsafe { heap_alloc(6usize) }
-  let rn = unsafe { syscall(0, rfd, rbuf, 5usize) }
-  let _ = unsafe { syscall(3, rfd) }
+  let rn = unsafe { syscall(SYS_READ, rfd, rbuf, 5usize) }
+  let _ = unsafe { syscall(SYS_CLOSE, rfd) }
   assert rn == 5
   unsafe { store_u8(rbuf, 5usize, 0u8) }
   let clip_txt = unsafe { str_from_parts(rbuf, to_usize(rn)) }

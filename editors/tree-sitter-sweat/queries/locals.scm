@@ -2,7 +2,11 @@
 [
   (source_file)
   (block)
+  (bare_body)
   (function_declaration)
+  (short_function_declaration)
+  (param_short_function_declaration)
+  (macro_short_function_declaration)
   (closure_expression)
   (match_arm)
   (for_expression)
@@ -16,6 +20,15 @@
 (parameter
   name: (identifier) @local.definition.parameter)
 
+(short_parameter
+  name: (identifier) @local.definition.parameter)
+
+(short_parameter_untyped
+  name: (identifier) @local.definition.parameter)
+
+(short_parameter_mode_typed
+  name: (identifier) @local.definition.parameter)
+
 (closure_parameter
   (identifier) @local.definition.parameter)
 
@@ -25,10 +38,22 @@
 (var_statement
   name: (identifier) @local.definition.var)
 
+(short_binding_statement
+  name: (identifier) @local.definition.var)
+
 (for_expression
   pattern: (pattern (identifier) @local.definition.var))
 
 (function_signature
+  name: (identifier) @local.definition.function)
+
+(short_function_declaration
+  name: (identifier) @local.definition.function)
+
+(macro_short_function_declaration
+  name: (identifier) @local.definition.function)
+
+(param_short_function_declaration
   name: (identifier) @local.definition.function)
 
 (struct_declaration

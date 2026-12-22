@@ -9,8 +9,9 @@ Windows executables have an additional `.exe` suffix. See
 process accounting and host dependencies, and the [benchmark workloads](https://sweat.sh/benchmarks/)
 for timings. Each release must pass the [SDK inventory and archive checks](../docs/RELEASE.md#verify-the-sdks).
 
-The [standalone MCP server](sweat-mcp/README.md) lists 49 tools
-on all four hosts. Companion workflows require installed commands. Use `sweat_tools` with
+The [standalone MCP server](sweat-mcp/README.md) offers the same
+[tool catalog](../docs/agent/mcp.json) on all four hosts.
+Companion workflows require installed commands. Use `sweat_tools` with
 `available_only=true` to see which SDK commands the server can find.
 Use `sweat_verify` for [multi-target builds](sweat-mcp/README.md#verify-several-targets-in-one-call).
 
@@ -78,8 +79,8 @@ harness uses Python and binutils.
 
 | Executable under `build/` | What it does |
 |---|---|
-| [gen-agent-dict](agent-dict/) | Extracts APIs, `///` docs, and 75 diagnostics from compiler source, combines them with [guide text](agent-dict/guide.json), and writes `docs/agent/` (supports `--root`). |
-| [sweat-mcp](sweat-mcp/) | Serves four resources and a 49-tool MCP catalog on each SDK host. See the [server guide](sweat-mcp/README.md). |
+| [gen-agent-dict](agent-dict/) | Extracts APIs, `///` docs, and diagnostics from compiler source, combines them with [guide text](agent-dict/guide.json), and writes `docs/agent/` (supports `--root`). |
+| [sweat-mcp](sweat-mcp/) | Serves the tools and resources in the [MCP manifest](../docs/agent/mcp.json). See the [server guide](sweat-mcp/README.md). |
 | [sweat-audit](sweat_audit/) | [Reviews source and dependency boundaries](../docs/SAFETY_AUDIT.md) in a file, package or workspace (supports `std.vulkan`, multi-arg `@forbid`, file-level `@forbid(unsafe)`, and `--anchor-symbols` baselines). |
 | [sweat-install](sweat-install.swt) | Toolchain manager (`install`, `update`, `use <label>`, `list`, `status`, `remove`, `--version`, `--prefix=DIR`) managing compiler and companion tool symlinks. |
 | [gen-studio](gen-studio/) | Embeds the offline Studio browser report (including `--diff` and live heap views) in the compiler and computes its script hash. |
@@ -110,7 +111,7 @@ the grammar digest.
 
 Build with `make sweat-mcp` and follow the [setup and tool reference](sweat-mcp/README.md).
 Leave `SWEAT_MCP_EXEC` unset unless you trust the project. Set it to `1`
-to run tests, programs, benchmarks, Dockerfile builds and motion previews.
+to run tests, programs, simulations, benchmarks, Dockerfile builds and motion previews.
 The server finds the dictionary relative to its executable. It can invoke
 the adjacent `gen-agent-dict --stdout` if the dictionary is absent.
 Set `SWEAT_BIN` to select a trusted compiler. Run it in a trusted checkout.

@@ -72,6 +72,34 @@ def test_grammar_json_schema_and_diag(compiler: str) -> None:
                     check_pos(ed["end"])
 
 
+def test_invalid_source_position(compiler: str) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "bytes.swt"
+        for newline in (b"\r", b"\n", b"\r\n"):
+            for bad in (b"\xff", b"\xc2", b"\xe0\x80", b"\xf4\x90\x80\x80", b"\x80x"):
+                line = "// π🍃"
+                prefix = b"module bytes" + newline * 2 + line.encode()
+                path.write_bytes(prefix + bad)
+                result = run(compiler, "check", str(path), "--json")
+                assert result.returncode == 1, result
+                error = json.loads(result.stderr)
+                assert error["code"] == "E0006", error
+                for i, key in enumerate(("start", "end")):
+                    assert error["primary"][key] == dict(
+                        line=3, col=len(line) + 1 + i, byte=len(prefix) + i), error
+                result = run(compiler, "check", str(path), "--human", "--color", "never")
+                assert result.returncode == 1 and "bytes.swt:3:6" in result.stderr, result
+                assert "3 | " + line + "\ufffd" in result.stderr, result
+                result = run(compiler, "check", str(path), "--sarif")
+                assert result.returncode == 1, result
+                report, = json.loads(result.stderr)["runs"]
+                assert report["columnKind"] == "unicodeCodePoints", report
+                issue, = report["results"]
+                assert issue["ruleId"] == "E0006", issue
+                assert issue["locations"][0]["physicalLocation"]["region"] == dict(
+                    startLine=3, startColumn=6, endLine=3, endColumn=7), issue
+
+
 def test_grammar_lark_and_gbnf(compiler: str) -> None:
     lr = run(compiler, "grammar", "--format", "lark")
     assert lr.returncode == 0, lr.stderr
@@ -129,6 +157,41 @@ def test_context_cmd(compiler: str) -> None:
     assert math.ceil(len(r3.stdout.encode("utf-8")) / 4) <= 150
     assert "ceil(bytes/4)" in r3.stdout
 
+    with tempfile.TemporaryDirectory() as td:
+        def query(text):
+            result = run(compiler, "context", text, "--path", td, "--json", "--budget", "300")
+            assert result.returncode == 0, result.stderr
+            data = json.loads(result.stdout)
+            assert data["query"] == text
+            assert data["token_estimate"] == math.ceil(len(result.stdout.encode()) / 4) <= 300
+            return data["sections"]
+
+        # A module name matches every declaration. Later exact names must
+        # survive the per-module limit, with exact casing breaking ties.
+        for q, expected in [
+            ("std.math sqrt", "pub fn sqrt("),
+            ("STD.MATH::sQrT", "pub fn sqrt("),
+            ("std.math.pi", "pub fn pi("),
+            ("std.math.PI", "pub const PI:"),
+            ("std.collections.lower_bound", "pub fn lower_bound["),
+        ]:
+            hits = query(q)
+            assert 0 < len(hits) <= 16 and hits[0]["kind"] == "stdlib", (q, hits)
+            assert expected in hits[0]["content"], (q, hits[0])
+
+        # Exercise the source-file cap as well. A name in an argument
+        # list, comment, or path must not outrank the declaration itself.
+        source = Path(td, "needle.swt")
+        prefix = [f"pub fn needle_{i}(needle: Int) {{}}" for i in range(40)]
+        lines = prefix + ["/// old", "/// one", "/// two", "/// three", "@inline(never)", "pub fn needle[T](",
+                          "  value: T,", ") -> T { value }"]
+        source.write_bytes("\r\n".join(lines).encode())
+        hits = query("needle")
+        assert hits[0]["title"] == f"{source}:46", hits
+        assert hits[0]["content"] == "/// one\n/// two\n/// three\npub fn needle[T]( value: T, ) -> T { value }"
+        assert hits[1]["title"] == f"{source}:1" and hits[2]["title"] == f"{source}:2"
+        assert hits == query("needle")
+
     assert run(compiler, "context", "--budget", "0").returncode == 2
     assert run(compiler, "grammar", "--format", "invalid").returncode == 2
 
@@ -139,6 +202,7 @@ def main() -> None:
     args = ap.parse_args()
     compiler = os.path.abspath(args.compiler)
     test_grammar_json_schema_and_diag(compiler)
+    test_invalid_source_position(compiler)
     test_grammar_lark_and_gbnf(compiler)
     test_context_cmd(compiler)
     print("PASS: test_agent_diag_tools.py")

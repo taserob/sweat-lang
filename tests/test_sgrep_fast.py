@@ -48,6 +48,35 @@ def stream_counts(binary):
         assert result.stdout == b"998\n" and not result.stderr, (size, result)
 
 
+def literal_widths(binary, root):
+    # Near misses at every byte catch partial verification of overlapping words.
+    path = root / "literal-widths"
+    for width in (2, 7, 8, 9, 15, 16, 17):
+        needle = b"abcdefghijklmnopq"[:width]
+        path.write_bytes(needle[:-1])
+        check(binary, ["-Fc", needle, path], b"")
+        rows = [needle[:i] + b"!" + needle[i + 1:] for i in range(width)]
+        rows.extend(b"_" * offset + needle + needle for offset in range(8))
+        path.write_bytes(b"\n".join(rows))
+        check(binary, ["-Fc", needle, path], b"8\n")
+        check(binary, ["-Fc", "-m3", needle, path], b"3\n")
+
+
+def literal_only(binary, root):
+    path = root / "matches"
+    # Short lines, a match across a scan boundary and a final partial line.
+    # Neither a line break nor the next group may join two partial needles.
+    gap = b"ab\nc\n" * 7500
+    path.write_bytes(gap + b"abcABCd\n" + b"x" * 65535 + b"Abcd\n" + gap + b"abc")
+    opts = ["-F", "-i", "-o", "-e", "abcd", "-e", "abc"]
+    hits = [b"abc", b"ABCd", b"Abcd", b"abc"]
+    check(binary, [*opts, path], b"".join(x + b"\n" for x in hits))
+    check(binary, [*opts, "-H", "-0", path], b"".join(bytes(path) + b"\0" + x + b"\n" for x in hits))
+    check(binary, [*opts, "-m1", path], b"abc\nABCd\n")
+    check(binary, ["-F", "-o", "-n", "abc", path], b"15001:abc\n30003:abc\n")
+    check(binary, ["-F", "-o", "-r", "[$0]", "abc", path], b"[abc]\n[abc]\n")
+
+
 def ranges(binary, root):
     path = root / "events"
     window = 256 * 1024
@@ -269,6 +298,8 @@ def main():
                  "--features", "leak-check", "-o", binary], cwd=ROOT, check=True, timeout=120,
             )
         stream_counts(binary)
+        literal_widths(binary, root)
+        literal_only(binary, root)
         ranges(binary, root)
         bounded_counts(binary, root)
         tree(binary, root)

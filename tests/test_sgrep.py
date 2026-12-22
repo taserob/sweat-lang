@@ -139,6 +139,10 @@ def benchmark(binary, rg, fixture, bgrep=None):
         (f"{large_label} fixed dense-hit count", fixture, ["-F", "-c", "ordinary", str(large)]),
         ("20k matches in one line, literal count", fixture, ["-F", "--count-matches", "abc", str(dense)]),
         ("20k matches in one line, regex count", fixture, ["--count-matches", "a.c", str(dense)]),
+        ("20k matches, absent pattern first", fixture,
+         ["--count-matches", "-e", "z.z", "-e", "a.c", str(dense)]),
+        ("20k matches, first pattern wins", fixture,
+         ["--count-matches", "-e", "a.c", "-e", "b.c", "-e", "c.a", str(dense)]),
         ("compiler fixed output", ROOT, ["--no-ignore", "-n", "-F", "pub fn ", str(compiler_src)]),
         ("compiler regex count", ROOT, ["--no-ignore", "-c", r"fn [a-z_][a-z_0-9]*\(", str(compiler_src)]),
         ("compiler regex count without literal", ROOT, ["--no-ignore", "-c", r"^[ ]{0,8}[a-z_]{8}", str(compiler_src)]),
@@ -313,9 +317,11 @@ def main():
             ),
             "stream-regex.txt": b"plain line\n" * 120000 + b"id_42 tail\n" + b"name_x = 1;\n" * 3,
             "class-runs.txt": b"123456789\n123456\nx1234567z\n\nabc_\nzabc_\nabc_!\n!!!\n1234567",
+            "class-start.txt": b"123456 a\n.123456\n12345\n67890\n123x123456\n\x00123456\nx123456",
             "rich-prefilter-hit.txt": b"x" * (262144 - 3) + b"1234567\n" + b"x" * 1048576,
             "rich-prefilter-case.txt": b"x" * 1048576 + b" ABCDEFG\n",
             "rich-prefilter-miss.txt": b"x" * 1048576 + b"\n",
+            "rich-prefilter-runs.txt": b"123\n4567\n" * 120000 + b"12345678 9876543",
             "dfa-fallback.txt": b"\n".join(
                 bytes(word) for word in itertools.product(b"ab", repeat=12)
             ) + b"\n",
@@ -331,6 +337,8 @@ def main():
         cases = [
             ["-c", "[a-z]_[0-9]", "split.txt"], ["-n", "[a-z]_[0-9]", "split.txt"],
             ["-c", "[0-9]{7}", "class-runs.txt"], ["-c", "^[0-9]{7}", "class-runs.txt"],
+            ["-ac", "[0-9]{6}", "class-start.txt"], ["-acm2", "[0-9]{6}", "class-start.txt"],
+            ["-aon", "[0-9]{6}", "class-start.txt"], ["-ac", "[0-9]{7}", "class-start.txt"],
             ["-o", "[0-9]{7}", "class-runs.txt"], ["--count-matches", "[0-9]{3}", "class-runs.txt"],
             ["-c", "^[0-9]{7}$", "class-runs.txt"],
             ["-n", "[0-9]{7}$", "class-runs.txt"],
@@ -339,6 +347,9 @@ def main():
             ["-cm1", "[a-z_]{4}$", "class-runs.txt"],
             ["-o", "([a-z_]{4}$|!!!)", "class-runs.txt"],
             ["-o", "[0-9]{7}", "rich-prefilter-hit.txt"], ["-o", "[0-9]{7}", "rich-prefilter-miss.txt"],
+            ["-on", "[0-9]{7}", "rich-prefilter-runs.txt"],
+            ["--count-matches", "[0-9]{7}", "rich-prefilter-runs.txt"],
+            ["-o", "[0-9]{9}", "rich-prefilter-runs.txt"],
             ["-io", "[a-g]{7}", "rich-prefilter-case.txt"],
             ["-io", "[A-z]", "mixed-ranges.txt"],
             ["-io", "[Z-a]", "mixed-ranges.txt"],
@@ -552,6 +563,9 @@ def main():
             ["--count-matches", "-i", "ABAB", "stream-spans.txt"],
             ["--count-matches", "-F", "abc", "dense-spans.txt"],
             ["--count-matches", "a.c", "dense-spans.txt"],
+            # Keep an absent pattern and a later hit across earlier matches.
+            ["--count-matches", "-e", "z.z", "-e", "a.c", "dense-spans.txt"],
+            ["--count-matches", "-e", "a.c", "-e", "b.c", "-e", "c.a", "dense-spans.txt"],
             ["--count-matches", "-F", "-m1", "a", "one.txt"],
             ["-ioc", "a", "one.txt"],
             ["--count-matches", "-i", "-F", "BETA", "one.txt", "other.txt"],
@@ -669,6 +683,24 @@ def main():
                 serial.returncode, serial.stdout, serial.stderr
             ), (flag, actual.stderr)
             passed += 1
+        # sgrep's glob dialect keeps brackets literal. Rules in a child
+        # directory can anchor names locally and override earlier rules.
+        glob_tree = fixture / "glob-tree"
+        (glob_tree / "sub/deep").mkdir(parents=True)
+        (glob_tree / "sub/.ignore").write_text("/root.txt\r\n*.tmp\n!deep/keep.tmp\n[a].txt\n")
+        for name in ["root.txt", "deep/root.txt", "drop.tmp", "deep/keep.tmp", "[a].txt", "a.txt"]:
+            (glob_tree / "sub" / name).write_text("test\n")
+        for flags, expected in [
+            ([], ["a.txt", "deep/keep.tmp", "deep/root.txt"]),
+            (["-g", "*.txt", "-g", "!a.txt"], ["[a].txt", "deep/root.txt", "root.txt"]),
+            (["-g", "[a].txt"], ["[a].txt"]),
+        ]:
+            actual = run([binary, "--files", *flags, "glob-tree"], fixture)
+            assert actual.returncode == 0 and not actual.stderr, (flags, actual.stderr)
+            assert sorted(actual.stdout.decode().splitlines()) == [
+                "glob-tree/sub/" + path for path in expected
+            ], (flags, actual.stdout)
+            passed += 1
         # Exercise many more jobs than workers, including output larger than one buffer.
         many = fixture / "many"
         many.mkdir()
@@ -777,7 +809,10 @@ def main():
             (["--json", "-A", "1", "alpha"], b"alpha beta alpha\ngamma\ndelta\n"),
             (["--json", "-v", "alpha"], b"alpha\nbeta\n"),
             (["--json", "-r", "[$0]", "alpha"], b"alpha beta alpha\n"),
+            (["--json", "-r", 'name="${1}"\t$$:$2', "([a-z]+)=([0-9]+)"], b"foo=42 bar=7\n"),
             (["--json", "alpha", "one.txt", "other.txt"], None),
+            (["--json", "-e", "z.z", "-e", "a.c", "-e", "a."], b"abcabczazabc\nabc\n"),
+            (["--json", "-e", "a+", "-e", "$"], "aaé🙂aa\n".encode()),
         ]:
             actual = run([binary, *case], fixture, stdin_data)
             expected = run([rg, "--threads=1", *case], fixture, stdin_data)
@@ -789,12 +824,29 @@ def main():
         # -r / --replace parity with rg (including $0, $$, capture groups $1/$2, -o, -n, --vimgrep).
         for case, stdin_data in [
             (["-r", "[$0]", "alpha"], b"alpha beta alpha\ngamma\n"),
+            (["-r", "[$0]", "-e", "a.", "-e", "a.c", "-e", "c.a"], b"abcabcaca\n"),
             (["--replace=$$$0", "alpha"], b"alpha\n"),
             (["-r", "$2:$1", "([a-z]+)=([0-9]+)"], b"foo=42 bar=7\n"),
             (["-o", "-r", "${2}_${1}", "([a-z]+)=([0-9]+)"], b"foo=42 bar=7\n"),
             (["-n", "-r", "X", "alpha", "one.txt"], None),
             (["--vimgrep", "-r", "X", "alpha", "one.txt"], None),
             (["-F", "-r", "Z", "alpha"], b"alpha beta\n"),
+            (["-F", "-r", "", "alpha"], b"alpha beta alpha\n"),
+            (["-F", "-o", "-m1", "-n", "-r", "long" * 80 + "[$0]", "alpha"],
+             b"miss\nalpha beta alpha\nalpha\n"),
+            (["-F", "-o", "-i", "-H", "-0", "alpha", "one.txt"], None),
+            (["-F", "-o", "-r", "$$$0", "-e", "a", "-e", "ab"], b"ababa\n"),
+            (["-r", "[$0]", "-m1", "-A2", "alpha"], b"alpha\nx alpha alpha z\nlast\n"),
+            (["--vimgrep", "-r", "[$0]", "alpha"], b"alpha beta alpha\n"),
+            (["--vimgrep", "-o", "alpha"], b"alpha beta alpha\n"),
+            (["--vimgrep", "-o", "-r", "[$0]", "alpha"], b"alpha beta alpha\n"),
+            (["--vimgrep", "-o", "-F", "-r", "", "alpha"], b"alpha beta alpha\n"),
+            (["--vimgrep", "-o", "-r", "$2", "([a-z]+)=([0-9]+)"], b"foo=42 bar=7\n"),
+            (["--vimgrep", "-v", "-r", "[$0]", "abc"], b"abc\nother\n"),
+            (["--vimgrep", "-F", "-r", "", "alpha"], b"alpha beta alpha\n"),
+            (["--vimgrep", "-r", "$2", "([a-z]+)=([0-9]+)"], b"foo=42 bar=7\n"),
+            (["-i", "-o", "-r", "$2 $$ ${1} ${0} $3", "([a-z]+)=([0-9]+)"], b"Foo=42 BAR=7\n"),
+            (["-r", "π${0}☂", "-F", "ab"], b"ab a ab\n"),
         ]:
             actual = run([binary, *case], fixture, stdin_data)
             expected = run([rg, "--threads=1", *case], fixture, stdin_data)

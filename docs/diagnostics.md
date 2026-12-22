@@ -134,7 +134,7 @@ Lint range `L2000–L2999`. Reserved in this draft:
 | E0804 | Effects not in canonical order (machine-applicable reorder) |
 | E0807 | Blocking `io` called from `async` without `blocking` |
 | E0810 | Effect variable has no unique instantiation |
-| E0901 | Non-exhaustive match |
+| E0901 | Non-exhaustive `match`. Guarded arms can be skipped. The diagnostic suggests one unguarded pattern, such as `.some(false)`, or reports that coverage analysis reached its depth limit. |
 | E0902 | Refutable pattern in `let` or `var` |
 | E0904 | Mixed bare `break` and `break` with a value |
 | E1040 | `inout` aliasing another argument |

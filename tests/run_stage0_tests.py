@@ -679,7 +679,7 @@ fn f() -> Int {
     expect_diag("tab -> E0001", "module m\n\tfn f() -> Unit {}\n", "E0001")
     expect_diag("trailing space -> E0003", "module m \n", "E0003")
     expect_diag("unknown escape -> E0004", 'module m\nfn f() -> String {\n  "\\q"\n}\n', "E0004")
-    expect_diag("reserved # -> E0005", "module m\n#foo\n", "E0005")
+    expect_diag("reserved ## -> E0005", "module m\n##foo\n", "E0005")
     expect_diag("unclosed string -> E0007", 'module m\nfn f() -> String {\n  "abc\n}\n', "E0007")
     expect_diag("orphan doc comment -> E0203", "module m\nfn f() -> Unit {\n  /// stray\n}\n", "E0203")
     expect_diag("chained comparisons -> E0210", "module m\nfn f(a: Int, b: Int, c: Int) -> Bool {\n  a < b < c\n}\n", "E0210")
@@ -733,8 +733,11 @@ fn f(c: Color) -> Int {
 
 
 def test_parse_all_spec_blocks():
-    print("\n=== 5. Stage 0 Full-Grammar Parse Check on All 32 SPEC.md Blocks ===")
+    print("\n=== 5. Stage 0 Full-Grammar Parse Check on All SPEC.md Blocks ===")
     spec_text = SPEC.read_text(encoding="utf-8")
+    # Minimum-count guard (mirrors tests/check_spec.py): regex-found blocks
+    # must equal the '^```sweat$' fence count and stay >= 32 (current count).
+    fence_count = len(re.findall(r"^```sweat$", spec_text, re.MULTILINE))
     pos = 0
     idx = 0
     bad = 0
@@ -755,8 +758,13 @@ def test_parse_all_spec_blocks():
                 bad += 1
                 fail(f"SPEC block #{idx} (line {start_line})", f"lex/parse error: {lex_parse_errs}")
             pos += m.end()
-    if bad == 0:
-        ok(f"Stage 0 compatibility parser parsed all {idx}/32 SPEC.md sweat blocks with 0 lex/parse errors")
+    if idx != fence_count:
+        fail("SPEC block count",
+             f"regex found {idx} sweat blocks but SPEC.md has {fence_count} ```sweat fences")
+    elif idx < 32:
+        fail("SPEC block count", f"only {idx} SPEC.md sweat blocks found, expected at least 32")
+    if bad == 0 and idx == fence_count and idx >= 32:
+        ok(f"Stage 0 compatibility parser parsed all {idx}/{fence_count} SPEC.md sweat blocks with 0 lex/parse errors")
 
 
 def test_seed_integrity():
@@ -802,7 +810,7 @@ def test_encoder_primitives():
         if result.returncode:
             fail("bootstrap encoder reference vectors", result.stderr)
         else:
-            ok("18 x86 instruction encodings and unaligned 64-bit patch match reference bytes")
+            ok("30 x86 instruction encodings and unaligned 64-bit patch match reference bytes")
 
 
 def test_nested_borrow_state():

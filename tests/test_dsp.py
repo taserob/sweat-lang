@@ -7,14 +7,15 @@
      (numpy/Python) reference to report max ULP error per function. Exactly
      rounded functions (sqrt, fma, rounding, min/max, ...) must match bit for bit.
      F64 extras (exp2, sincos, copysign, lerp, fract, clamp, hardware sqrt) are
-     checked as well.
+     checked as well. math_nan.swt checks generated NaN signs, input payloads
+     and signed zero directly on each target.
   2. tests/fixtures/dsp/dsp_reference.swt dumps std.dsp outputs that are checked
      against scipy.signal (RBJ biquad designs, freqz, lfilter, get_window),
      numpy.fft (fft/ifft/rfft/irfft), an independent float64 polyphase reference
      plus sine SNR / stop-band levels for the resampler, and TPDF statistics.
   3. tests/fixtures/dsp/dsp_no_alloc.swt asserts zero heap allocations across all
      per-sample/per-block std.dsp paths.
-Both harnesses must produce bit-identical output on x86-64 (debug and release)
+The numerical harnesses must produce bit-identical output on x86-64 (debug and release)
 and Wasm32 (node WASI); AArch64 is cross-compiled (and run when qemu-aarch64 is
 available).
 """
@@ -42,7 +43,7 @@ np.seterr(all="ignore")
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIX = os.path.join(HERE, "fixtures", "dsp")
 NODE = shutil.which("node")
-QEMU_A64 = shutil.which("qemu-aarch64")
+QEMU_A64 = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
 PASS = 0
 FAIL = 0
 
@@ -113,7 +114,8 @@ def run_targets(compiler, td, name, src):
         check(elf_ok, f"{name}: aarch64 binary is a zero-libc static PIE", why)
         if QEMU_A64:
             r = subprocess.run([QEMU_A64, a64], capture_output=True, text=True, timeout=1200)
-            check(r.returncode == 0 and r.stdout == out, f"{name}: aarch64 (qemu) output bit-identical to x86-64")
+            check(r.returncode == 0 and r.stdout == out, f"{name}: aarch64 (qemu) output bit-identical to x86-64",
+                  r.stderr[-2000:])
     return out
 
 
@@ -510,6 +512,7 @@ def main():
     compiler = os.path.abspath(args.compiler)
     with tempfile.TemporaryDirectory(prefix="sweat_dsp_") as td:
         print("\n=== 1. std.math F32 accuracy (x86-64 / wasm32 / aarch64) ===")
+        run_targets(compiler, td, "math_nan", os.path.join(FIX, "math_nan.swt"))
         out = run_targets(compiler, td, "f32_accuracy", os.path.join(FIX, "f32_accuracy.swt"))
         if out:
             analyze_f32(out)

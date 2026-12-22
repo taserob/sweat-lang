@@ -1,6 +1,6 @@
 # Sweat Wasm32 Browser Playground
 
-Zero-backend browser playground that compiles and runs Sweat directly inside WebAssembly using Sweat's **real, unmodified** compiler frontend and Wasm32 backend (`lexer.swt`, `parser.swt`, `ast.swt`, `diag.swt`, `types.swt`, `sema.swt`, `opt.swt`, `wasm.swt`, `codegen_wasm.swt`).
+Zero-backend browser playground that compiles and runs Sweat directly inside WebAssembly using Sweat's **real, unmodified** compiler frontend and Wasm32 backend (`lexer.swt`, `parser.swt`, `ast.swt`, `diag.swt`, `types.swt`, `typo.swt`, `sema.swt`, `opt.swt`, `wasm.swt`, `codegen_wasm.swt`).
 
 No forked lexer, parser, typechecker, or Wasm emitter lives in this directory.
 
@@ -8,15 +8,11 @@ No forked lexer, parser, typechecker, or Wasm emitter lives in this directory.
 
 Running `python3 tools/playground/build.py` creates a gitignored staging package under `tools/playground/.stage/` containing:
 
-- **22 unmodified core compiler modules** symlinked directly from `compiler/src/`:
-  `a64`, `ast`, `baremetal`, `codegen_wasm`, `diag`, `dwarf`, `effects_meta`, `elf`, `elf_obj`, `host`, `lang_ext`, `lexer`, `opt`, `parser`, `realtime`, `sema`, `sys_eff`, `type_ext`, `types`, `version`, `wasm`, `x64`.
-- **11 unmodified embedded stdlib source modules** symlinked from `compiler/src/`:
-  `stdlib_src`, `stdlib_text`, `stdlib_extra`, `stdlib_collections`, `stdlib_strings`, `stdlib_crypto2`, `stdlib_linux`, `stdlib_pqc_sig`, `stdlib_rt_sched`, `stdlib_server`, `stdlib_tls` (unreachable modules are stripped by Wasm DCE).
+- **Unmodified compiler and embedded standard library modules** symlinked directly from [compiler/src](../../compiler/src). The [build script](build.py) lists the modules. The compiler removes unreachable functions.
 - **3 tiny playground modules** in `tools/playground/src/`:
   - `main.swt` — exports the stateless-global Wasm API (`pg_init`, `pg_input_ptr`, `pg_check`, `pg_compile`, `pg_diag_ptr`, `pg_diag_len`, `pg_wasm_ptr`, `pg_wasm_len`, `pg_warn_count`) and lazily loads embedded stdlib modules (`std.core`, `std.io`, `std.math`, `std.strings`, `std.collections`, `std.unicode`, `std.json`, `std.path`, `std.base64`, `std.uuid`, `std.regex`, `std.time`, `std.log`).
-  - `sys.swt` — minimal Wasm32 shim for `sweatc.sys` whose `write_file_bytes` captures emitted `.wasm` bytes directly into an in-memory descriptor instead of touching the host filesystem.
-  - `ws_ai.swt` — minimal pure shim for the subset of `sweatc.ws_ai` imported by `parser.swt` and `sema.swt` (`CfgEnv`, lint flags, `forbid(unsafe)` check, and `E0401`/`E0801`/`E0660`/`E1802` diagnostic emitters), avoiding host CLI and native backends.
-- **Patched `mem.swt` (generated at build time only, never committed)**: replaces the 12 unused host-OS `syscall`/`envp` lines (temp files, `getenv`, output staging) with safe Wasm stubs. Exact line matching ensures the build fails loudly if `compiler/src/mem.swt` drifts.
+  - `sys.swt` — minimal Wasm32 shim for `sweatc.sys` whose `write_file_bytes` captures emitted `.wasm` bytes directly into an in-memory descriptor without touching the host filesystem. File operations and environment access in the shared memory module use the same shim.
+  - `ws_ai.swt` — minimal pure shim for the subset of `sweatc.ws_ai` imported by `parser.swt` and `sema.swt` (`CfgEnv`, lint flags, `forbid(unsafe)` check, and `E0801`/`E0660`/`E1802` diagnostic emitters), avoiding host CLI and native backends.
 
 After `sweat-stage2` emits `sweatc-playground.wasm`, `build.py` expands Wasm sections 5 (`memory`) and 6 (`WG_SP`, `WG_HEAP_CUR`, `WG_HEAP_END`) so the playground compiler has an 8 MiB shadow stack instead of `codegen_wasm.swt`'s default 512 KiB (needed for deep recursive `sema` frames when checking larger stdlib modules like `std.math` and `std.base64`).
 

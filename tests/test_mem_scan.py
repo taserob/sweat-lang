@@ -3,7 +3,7 @@
 
 `mem_find_byte`, `mem_find_byte2`, `mem_find_pair`, `mem_count_byte`,
 `mem_find_range`, `mem_find_run_range` and `mem_first_diff` lower
-to runtime helpers with AVX2 (64 B unrolled), SSE2 and scalar paths behind the
+to runtime helpers with AVX2, SSE2 and scalar paths behind the
 CPUID guard, and to NEON and scalar loops on AArch64. A seeded fuzz compares each with
 a byte-at-a-time reference over every alignment and tail length, in debug,
 release, --no-simd and AArch64 (QEMU) builds.
@@ -149,6 +149,37 @@ fn main() io -> Unit {
     }
     trial += 1usize
   }
+  // Exercise every first-hit lane and tail, including a second matching
+  // lane in a later vector. Random inputs rarely reach the long loop.
+  unsafe {
+    let zeros = ptr_off(other, 3usize)
+    for i in 0usize..514usize {
+      store_u8(buf, i, 0u8)
+      store_u8(zeros, i, 0u8)
+    }
+    for n in 1usize..514usize {
+      if mem_find_byte(buf, n, 255u8) != n { failures += 1 }
+      store_u8(buf, n - 1usize, 255u8)
+      let gap = 1usize + n / 3usize
+      let at = if gap < n { n - 1usize - gap } else { n }
+      if mem_find_pair(buf, n, 0u8, 255u8, gap) != at { failures += 1 }
+      // The final count vector can overlap a previous block. Every lane
+      // before the marker matches zero and must be counted exactly once.
+      if mem_count_byte(buf, n, 0u8) != n - 1usize { failures += 1 }
+      if mem_count_byte(buf, n, 255u8) != 1usize { failures += 1 }
+      checks += 4
+      for i in 0usize..n {
+        store_u8(buf, i, 255u8)
+        if mem_find_byte(buf, n, 255u8) != i { failures += 1 }
+        if mem_find_byte2(buf, n, 127u8, 255u8) != i { failures += 1 }
+        // The marker at n - 1 remains live. Report i before a
+        // mismatch in a later lane or the second half of a block.
+        if mem_first_diff(buf, zeros, n) != i { failures += 1 }
+        store_u8(buf, i, 0u8)
+        checks += 3
+      }
+    }
+  }
   // Byte values with the high bit set and zero must also work.
   unsafe { store_u8(buf, 0usize, 0u8) }
   unsafe { store_u8(buf, 100usize, 255u8) }
@@ -158,6 +189,25 @@ fn main() io -> Unit {
   if zz != 0usize { failures += 1 }
   let e = unsafe { mem_find_byte(buf, 0usize, 97u8) }
   if e != 0usize { failures += 1 }
+  // Ascending bytes cover every first lane and all unsigned bounds,
+  // including equal and reversed endpoints. A two-byte run needs lo < hi.
+  for i in 0usize..256usize { unsafe { store_u8(buf, i, to_u8(i)) } }
+  for lo in 0usize..256usize {
+    for hi in 0usize..256usize {
+      let one = if lo <= hi { lo } else { 256usize }
+      let two = if lo < hi { lo } else { 256usize }
+      unsafe {
+        if mem_find_range(buf, 256usize, to_u8(lo), to_u8(hi)) != one { failures += 1 }
+        if mem_find_run_range(buf, 256usize, to_u8(lo), to_u8(hi), 2usize) != two { failures += 1 }
+      }
+      checks += 2
+    }
+  }
+  unsafe {
+    if mem_find_range(buf, 0usize, 0u8, 255u8) != 0usize { failures += 1 }
+    if mem_find_run_range(buf, 256usize, 255u8, 0u8, 0usize) != 0usize { failures += 1 }
+  }
+  checks += 2
   unsafe { heap_free(buf); heap_free(other) }
   println("checks={checks} failures={failures}")
 }

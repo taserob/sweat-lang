@@ -2,7 +2,7 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.1 (`1.1.2`).** Choose Linux, macOS on Apple silicon or Windows x64. The language,
+**Alpha 1.1 (`1.1.5`).** Choose Linux, macOS on Apple silicon or Windows x64. The language,
 standard library and package formats can change between preview builds.
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -69,7 +69,7 @@ fn main() async io {
 ## Quick Start
 
 [Download a signed SDK or Linux compiler and verify the archive](https://sweat.sh/downloads/)
-or get the [signed source archive](https://github.com/taserob/sweat-lang/releases/tag/v1.1.2).
+or get the [signed source archive](https://github.com/taserob/sweat-lang/releases/tag/v1.1.5).
 The public repository contains one snapshot per release. Development happens
 separately. Use a release tag when reporting bugs or proposing changes.
 
@@ -138,9 +138,9 @@ declaration reflection, embedded assets, struct updates and `@dump`.
 Sweat ships a complete, batteries-included CLI toolchain inside one zero-libc binary:
 
 - **Everyday workflow:** `sweat check`/`lint` (`--color`, `--sarif`, `--json`), `sweat fix`, `sweat fmt` (`--diff`, `--stdin`), `sweat watch`, `sweat clean`, `sweat doctor`, `sweat completions <bash|zsh|fish>`, and interactive `sweat repl` (raw-mode editing, history, `:doc`, `:time`, `:vars`).
-- **Inspection & docs:** `sweat expand` (`@derive`/macro/comptime dump), `sweat asm`, `sweat bloat`, `sweat inspect --json`, `sweat doc` (HTML with offline search index + Markdown), `sweat test --doc` (executable doctests), `sweat safety-audit`, and `sweat api-check`.
+- **Inspection & docs:** `sweat expand` (`@derive`/macro/comptime dump), `sweat asm`, `sweat bloat`, `sweat inspect --json`, `sweat doc` (HTML with offline search index + Markdown), `sweat test --doc` (executable doctests), `sweat safety-audit`, [API and contract snapshots](docs/DEVELOPMENT_WORKFLOWS.md#check-public-contracts), and [stack budgets](docs/STACK_DEPTH.md).
 - **Package lifecycle:** `sweat init`, `add`, `remove`, `update`, `fetch`/`install`, `tree`, `outdated`, `vendor`, `lock --workspace`, `pack` (`.tar.gz`/`.tar.zst`/`.swpkg`), `keygen`/`sign`/`verify`, `publish`, `resolve`, and `audit` (OSV/JSON feeds).
-- **Testing, profiling & security:** `sweat test` (`-j N` parallel, `--timeout-ms`, `--format junit|tap`, `@ignore`/`@should_panic`, `--coverage-html`/`--coverage-min`, `--affected`), `sweat bench` (`--save-baseline`/`--baseline`), `sweat profile --diff`/`--merge` + `make studio` ([Sweat Studio](docs/PROFILING.md)) + `--pgo`, [race checks](docs/RACE.md), [memory checks + LSan](docs/SANITIZE.md), coverage-guided [fuzz tests](docs/FUZZING.md), [stress tests](docs/STRESS.md), and [`sweat security`](docs/SECURITY_TESTING.md).
+- **Testing, profiling & security:** `sweat test` (`-j N` parallel, `--timeout-ms`, `--format junit|tap`, `@ignore`/`@should_panic`, `--coverage-html`/`--coverage-min`, `--affected`, [`--max-allocs`](docs/TEST_ALLOCATIONS.md)), `sweat bench` (`--save-baseline`/`--baseline`), `sweat profile --diff`/`--merge` + `make studio` ([Sweat Studio](docs/PROFILING.md)) + `--pgo`, [race checks](docs/RACE.md), [memory checks + LSan](docs/SANITIZE.md), coverage-guided [fuzz tests](docs/FUZZING.md), [stress tests](docs/STRESS.md), and [`sweat security`](docs/SECURITY_TESTING.md).
 - **Codegen & editors:** `sweat bindgen` (`-I`, `-D`, `#ifdef`, `#pragma pack`, bitfields, `--target`), `sweat wl-scan` (`--client`/`--server`/`--both`), `sweat cas`/`wt`/`merge` (`cas log`, `--write-conflicts`), plus VS Code, GDB, LLDB, and Tree-sitter integrations under [`editors/`](editors/).
 
 ### Interactive charts
@@ -186,7 +186,7 @@ foreign calls and real-time declarations across local packages.
 Build the [sweat-ui](packages/sweat-ui/README.md) demo with `make sweat-ui`
 and run its focused tests with `make test-sweat-ui`.
 
-### Limiting JSON input and output
+### Reading and limiting JSON
 
 Use `std.json.parse_unique_bounded(raw, 65536usize)` for configuration
 that must reject duplicate keys, including equivalent Unicode escapes.
@@ -194,6 +194,15 @@ that must reject duplicate keys, including equivalent Unicode escapes.
 for each duplicate key. Both count the root, each container and all
 values, including overwritten ones. Limit the input bytes separately
 when reading a file or network stream.
+
+`doc.pointer("/items/0/name")` returns the node ID of `name` in the
+first item. An empty pointer selects the root. Missing or invalid paths
+return `none`, while a JSON `null` has its own node ID. Use the
+[RFC 6901 string form](https://www.rfc-editor.org/rfc/rfc6901.html)
+with `~1` for a slash and `~0` for a tilde inside an object key.
+For example, `/a~1b` selects the key `a/b`. Array indices start at zero
+and reject signs or leading zeroes. Ordinary paths require no heap
+allocation.
 
 `doc.serialize_bounded(1048576usize)` fails if the encoded result would
 exceed 1 MiB. The serializer writes into a single growing buffer. It
@@ -294,8 +303,9 @@ See the [compile-time programming guide](docs/METAPROGRAMMING.md) for field quer
 - **Optimizer:** Linear-scan regalloc (`x86-64` & `AArch64`), zero-spill hot-loop & immediate ALU/rotate/pow2-div codegen, 32-bit BCE, RIP-relative `match` jump tables, SROA, LICM, `Box` stack promotion, self-TCO, whole-program DCE, **AVX-512F / AVX2+FMA / NEON** SIMD, and two-tier BLAKE3-256 `--incremental` builds.
 - **Native targets** include `x86_64-linux` (840 B PIE), `aarch64-linux` (792 B PIE), `wasm32` (Wasm 1.0 MVP / WASI), `uefi-x64` (`BOOTX64.EFI` PE32+), `macos-aarch64` (Mach-O), `windows-x64` (PE32+), plus [iOS device and simulator objects](docs/IOS.md) and `--kernel`/`--freestanding` Ring-0/EL1 mode (`@repr(C, packed)`, `@align`, `@naked`, `@interrupt`, `volatile_*`, zero-external-assembler `asm!`), opt-in `--link-c`, `std.ffi.DynLib`, `sweat bindgen`, and zero-libc hot code reload (`sweat build --dylib` + `std.hotreload`, [example](examples/hot-reload/)). The macOS, Windows and UEFI backends support a subset of the language. [Target restrictions and build checks](compiler/README.md#choosing-a-target)
 
-### Standard Library (59 Modules)
+### Standard Library
 
+The [generated library reference](docs/agent/llms-full.txt) lists every public signature.
 Use [collections and text processing](docs/COLLECTIONS.md) for double-ended
 queues, priority queues, sorted lookups, set operations, reusable text buffers
 and lazy line parsing. The guide includes the search benchmark and optional
@@ -303,13 +313,15 @@ Go and Rust comparisons.
 
 | Domain | Modules |
 |---|---|
-| **Core & Runtime** | `std.core`, `std.collections`, `std.strings`, `std.io`, `std.fs` (`fsync` `atomic_write`/`atomic_write_bytes`), `std.path`, `std.env`, `std.time` (absolute-deadline sleep, `FramePacer`, `FixedTimestep`), `std.math`, `std.cli`, `std.log` |
-| **Concurrency & Systems** | `std.thread` (M:N work-stealing `TaskPool`, futex `SyncMutex`/`SyncChannel`, SCHED_FIFO/RR/DEADLINE, CPU affinity, `mlockall`), `std.arena`, `std.ring`, `std.ffi`, `std.hotreload`, `std.sandbox` (Linux Landlock/seccomp, macOS Seatbelt SBPL, Windows Job Objects + Restricted Token) |
+| **Core & Runtime** | `std.core`, `std.collections`, `std.strings`, `std.io`, `std.fs` (`fsync` `atomic_write`/`atomic_write_bytes`), `std.path`, `std.env`, `std.time` (absolute-deadline sleep, `FramePacer`, `FixedTimestep`), `std.math`, `std.simd`, `std.cli`, `std.log` |
+| **Concurrency & Systems** | `std.thread` (M:N work-stealing `TaskPool`, futex `SyncMutex`/`SyncChannel`, SCHED_FIFO/RR/DEADLINE, CPU affinity, `mlockall`), `std.arena`, `std.ring`, `std.caps`, `std.ffi`, `std.hotreload`, `std.sandbox` (Linux Landlock/seccomp, macOS Seatbelt SBPL, Windows Job Objects + Restricted Token) |
 | **Cross-OS Desktop, PTY & IPC** | `std.gui` (unified `GuiWindow` + `NativeSurfaceHandle`), `std.pty` (unified `CrossPty`), `std.input` (evdev gamepads: normalised state, hot-plug, rumble), `std.wayland` (Linux SHM/clipboard/HiDPI/evdev + `sweat wl-scan`), `std.cocoa` (macOS AppKit/CoreGraphics/Darwin PTY/Seatbelt), `std.win32` (Windows HWND/StretchDIBits/HiDPI/ConPTY/Job Objects), `std.dbus`, `std.unix`, `std.proc`, `std.os` |
 | **Post-Quantum & Modern Crypto** | `std.pqc` (`ML-KEM-1024`, `ML-DSA-87`, `X25519`, `Ed25519`, `AES-128/256-GCM` with AES-NI + PCLMULQDQ, `BLAKE3`, `BLAKE2b`, `ChaCha20-Poly1305`, `Argon2id`, `SHA-2`/`SHA-3`, `ct_eq`, 64-bit `secure_zero`), `std.zeroize` |
 | **Networking & Protocols** | `std.net` (IPv4/IPv6), `std.dns`, `std.url`, `std.tls` (TLS 1.3 client & server), `std.http`, `std.ws`, `std.quic` (QUIC v1 packet codecs and certificate-verified IPv4 sockets via `QuicClient.connect_verified_ipv4` and `QuicStreamListener`, with multiplexed bidirectional streams and automatic 1-RTT key rotation), `std.mail` (MIME/SMTP+STARTTLS/IMAP) |
-| **Data, Storage & Text** | `std.sqlite` (embedded SQLite Format v3), `std.compress` (DEFLATE/zlib/gzip/Zstd/CRC32), `std.archive` (TAR/ZIP), `std.bin` (Postcard 1.x), `std.json`, `std.toml`, `std.xml`, `std.regex`, `std.unicode` (16.0.0), `std.datetime` (TZif), `std.base64`, `std.uuid` |
-| **Media, Graphics & GPU UI** | `std.image` (PNG/JPEG + 2D primitives), `std.font` (TrueType/OpenType + `GlyphCache`), `std.pdf` (PDF 1.7), `std.vecmath` (F32 Vec/Quat/Mat4, projections, frustum culling, sRGB), `std.dsp` (biquads, FFT, windows, resampler, dither), `std.audio` (ALSA PCM playback/capture, real-time `AudioStream` with opt-in `SCHED_FIFO`/`mlockall`, WAV codec), `std.flac` (RFC 9639 FLAC decoder/encoder), `std.vulkan` (Vulkan 1.3 compute/graphics + Wayland swapchain through the system loader; FFI, needs `--link-c`), plus [`packages/sweat-ui`](packages/sweat-ui/) (GPUI/Rune-style GPU UI library) |
+| **Data, Storage & Text** | `std.sqlite` (embedded SQLite Format v3), `std.compress` (DEFLATE/zlib/gzip/Zstd/CRC32), `std.xz` (XZ decoding), `std.archive` (TAR/ZIP), `std.bin` (Postcard 1.x), `std.json`, `std.toml`, `std.xml`, `std.regex`, `std.unicode` (16.0.0), `std.datetime` (TZif), `std.base64`, `std.uuid` |
+| **Media, Graphics & GPU UI** | `std.image` (PNG/JPEG, GIF encoding, 2D primitives), `std.kms` (Linux DRM/KMS), `std.font` (TrueType/OpenType + `GlyphCache`), `std.pdf` (PDF 1.7), `std.vecmath` (F32 Vec/Quat/Mat4, projections, frustum culling, sRGB), `std.dsp` (biquads, FFT, windows, resampler, dither), `std.audio` (ALSA PCM playback/capture, real-time `AudioStream` with opt-in `SCHED_FIFO`/`mlockall`, WAV codec), `std.flac` (RFC 9639 FLAC decoder/encoder), `std.vulkan` (Vulkan 1.3 compute/graphics + Wayland swapchain through the system loader; FFI, needs `--link-c`), plus [`packages/sweat-ui`](packages/sweat-ui/) (GPUI/Rune-style GPU UI library) |
+
+Use `std.env.arg_at(i)` on native targets to copy a single command-line argument. Index zero is the program name. A missing argument returns `none` and an empty argument returns `some("")`. Use `std.env.args()` when you need the whole list.
 
 `std.json` keeps fractions, exponents and integers outside the signed 64-bit range as decimal text. Use `JsonDoc.as_int` for representable integers and `JsonDoc.as_number_text` when precision matters. The parser accepts one complete document and decodes UTF-16 escape pairs into UTF-8. The `std.pqc` HKDF expand functions return empty bytes if the requested output exceeds 255 hash blocks.
 
@@ -340,12 +352,14 @@ Go and Rust comparisons.
 
 ## AI Agents & MCP
 
-Sweat ships a compiler-extracted agent dictionary (public symbols from all 59 `std.*` modules — zero-libc except `std.vulkan` and `std.ffi`'s `DynLib`, which use `--link-c` — 75 diagnostic codes, 17 pitfalls, and 10 verified recipes) plus a zero-dependency MCP server:
+The [agent dictionary](docs/agent/dictionary.json) includes compiler-extracted standard library signatures, diagnostics, common pitfalls and verified recipes. The [primer](docs/agent/llms.txt) lists the current counts.
 
 - **Files:** [AGENTS.md](AGENTS.md) · [docs/agent/llms.txt](docs/agent/llms.txt) · [docs/agent/llms-full.txt](docs/agent/llms-full.txt) · [docs/agent/dictionary.json](docs/agent/dictionary.json) · [docs/agent/mcp.json](docs/agent/mcp.json)
 - **Hosted online:** `https://sweat.sh/docs/` · `https://sweat.sh/llms.txt` · `https://sweat.sh/llms-full.txt` · `https://sweat.sh/agent/dictionary.json` · `https://sweat.sh/.well-known/mcp.json`
 - [Standalone MCP server](tools/sweat-mcp/README.md) with four resources and a 51-tool catalog on all four SDK hosts. Run `sweat_tools` to discover installed commands. Use `sweat_gate` for a one-shot check/lint/audit/leak-test/build scorecard and `sweat_verify` to check several build targets in one call.
-- The built-in `sweat mcp` server offers ten compiler queries on all four SDK hosts.
+- Pass `verify_contracts=true` to `sweat_check` or `sweat_gate` to see which clauses the compiler proved, refuted or kept as runtime checks.
+- Run `sweat query impact compiler str_eq` to list affected callers and tests. A qualified name such as `sweatc.mem.str_eq` selects a single module. The same filter works with `callers`, `callees`, `effect_set` and `failure_points`.
+- The built-in `sweat mcp` server is deprecated. Use `sweat-mcp` for MCP clients or `sweat query` for command-line queries.
 - **Verify freshness:** `make check-dev-tools && python3 tests/test_agent_mcp.py`
 
 ---

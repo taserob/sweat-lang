@@ -210,6 +210,9 @@ def main():
         exe = work / 'numeric'
         subprocess.run([compiler, 'test', ROOT / 'packages/numeric', '--human'], check=True, timeout=30)
         for flag in ['--release', '--no-opt']:
+            subprocess.run([compiler, 'build', ROOT / 'tests/fixtures/decimal_f64.swt',
+                            '--no-cache', '--human', '-o', exe, flag], check=True, timeout=60)
+            subprocess.run([exe], check=True, timeout=30)
             subprocess.run([compiler, 'build', work, '--no-cache', '--human', '-o', exe, flag],
                            check=True, timeout=60)
             proc = subprocess.run([exe, data], capture_output=True, text=True, timeout=45)

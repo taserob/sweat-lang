@@ -119,7 +119,7 @@ use std.env (args)
 use std.fs (read_to_string, write_string)
 use std.time (sleep_ms)
 use std.rt (c_call_i64, c_call_f64, c_call_void, addr_of, load_u64, ptr_from_int, to_usize, to_int, to_u64, to_u32)
-use std.hotreload (HotModule, Reloader, EM_X86_64, EM_AARCH64)
+use std.hotreload (HotModule, Reloader, EM_X86_64, EM_AARCH64, HR_ERR_FORMAT, HR_ERR_INVALID)
 
 @repr(C)
 struct State {
@@ -152,6 +152,32 @@ fn mode_load(ref xs: List[String]) unsafe io -> Unit {
     }
     i += 1usize
   }
+}
+
+fn mode_bytes(path: String) unsafe io fails IoError -> Unit {
+  let data = read_to_string(path)?
+  var bytes: List[U8] = List.empty()
+  match HotModule.load_bytes(bytes, EM_X86_64, false) {
+    .ok(_) { panic("empty module") }
+    .err(e) { assert e.code == HR_ERR_FORMAT }
+  }
+  bytes.extend(data)
+  var shared = bytes
+  let m = HotModule.load_bytes(bytes, EM_X86_64, false)?
+  assert String.from_bytes(bytes) == data && String.from_bytes(shared) == data
+  // Mutate the only remaining input handle. The image and its names are owned.
+  shared = List.empty()
+  let entry = m.addr("update")
+  assert entry != 0u64
+  let first = load_u64(ptr_from_int(to_usize(entry)), 0usize)
+  for i in 0usize..bytes.len() { bytes[i] = 0u8 }
+  assert m.addr("update") == entry && m.has("heap_sum")
+  assert load_u64(ptr_from_int(to_usize(entry)), 0usize) == first
+  match HotModule.load_for(path + "\0suffix", EM_X86_64, false) {
+    .ok(_) { panic("NUL in path") }
+    .err(e) { assert e.code == HR_ERR_INVALID }
+  }
+  println("bytes ok")
 }
 
 fn mode_game(path: String) unsafe io fails IoError -> Unit {
@@ -279,6 +305,8 @@ fn main() unsafe io -> Unit {
   }
   let r = if mode == "game" {
     mode_game(xs[2])
+  } else if mode == "bytes" {
+    mode_bytes(xs[2])
   } else if mode == "rel" {
     mode_rel(xs[2])
   } else if mode == "watch" {
@@ -494,6 +522,9 @@ fn main() io -> Unit {
     if r.returncode != 0:
         return finish()
 
+    out = run([probe, "bytes", game_so]).stdout
+    check("load_bytes owns its image, preserves shared input and rejects empty input and paths with NUL", "bytes ok" in out, out)
+
     out = run([probe, "game", game_so]).stdout
     check("calls exported fn with host state", "update 10 20 frame=2 pos=2.000000 hp=98" in out, out[:1500])
     check("module heap + string formatting works", "heap_sum 14857" in out, out[:1500])
@@ -506,13 +537,23 @@ fn main() io -> Unit {
         maps = out.split("MAPS-BEGIN", 1)[1].split("MAPS-END", 1)[0]
         rng = [l for l in out.splitlines() if l.startswith("range ")]
         lo, hi = (int(x) for x in rng[0].split()[1:3])
-        mod = []
-        for l in maps.strip().splitlines():
-            a, b = (int(x, 16) for x in l.split()[0].split("-"))
-            if a >= lo and b <= hi:
-                mod.append(l.split()[1])
-        check("no rwx mapping in the whole process", not any(l.split()[1].startswith("rwx") for l in maps.strip().splitlines()), maps)
-        check("module mapped r-x / r-- / rw- (W^X)", "r-xp" in mod and "rw-p" in mod and "r--p" in mod and not any("w" in p and "x" in p for p in mod), mod)
+        mod = set()
+        covered = 0
+        writable_exec = []
+        for line in maps.strip().splitlines():
+            span, perms = line.split()[:2]
+            if "w" in perms and "x" in perms:
+                writable_exec.append(line)
+            # Linux can merge the last data mapping with adjacent anonymous
+            # pages. Count only the part of each mapping inside the module.
+            a, b = (int(x, 16) for x in span.split("-"))
+            overlap = min(b, hi) - max(a, lo)
+            if overlap > 0:
+                mod.add(perms)
+                covered += overlap
+        check("no rwx mapping in the whole process", not writable_exec, writable_exec)
+        check("module mapped r-x / r-- / rw- (W^X)",
+              covered == hi - lo and mod == {"r-xp", "rw-p", "r--p"}, maps)
     else:
         check("/proc/self/maps read", False, out)
 

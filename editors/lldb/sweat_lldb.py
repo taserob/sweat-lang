@@ -136,6 +136,34 @@ def sweat_map_summary(valobj, _internal_dict):
     return f"len={count}"
 
 
+def _map_slots(table, total):
+    """Yield live dense indices, including binaries with the old byte flags."""
+    flags = table.GetChildMemberWithName("removed")
+    packed = flags.IsValid()
+    if not packed:
+        flags = table.GetChildMemberWithName("alive")
+    flags = _non_synth(flags)
+    ptr = flags.GetChildMemberWithName("ptr").GetValueAsUnsigned(0)
+    width = 8 if packed else 1
+    slots = min(total, flags.GetChildMemberWithName("len").GetValueAsUnsigned(0) * width)
+    remaining = min(table.GetChildMemberWithName("count").GetValueAsUnsigned(0), MAX_CONTAINER_ITEMS)
+    if not ptr or not remaining:
+        return
+    for start in range(0, slots, MAX_CONTAINER_ITEMS):
+        n = min(slots - start, MAX_CONTAINER_ITEMS)
+        size = (n + width - 1) // width
+        raw = _read_bytes(table, ptr + start // width, size)
+        if not raw or len(raw) < size:
+            return
+        for i in range(n):
+            live = not (raw[i // 8] & (1 << (i % 8))) if packed else raw[i] != 0
+            if live:
+                yield start + i
+                remaining -= 1
+                if not remaining:
+                    return
+
+
 class SweatMapSynthProvider:
     """Synthetic children provider for Sweat `Map<K, V>`."""
 
@@ -161,41 +189,24 @@ class SweatMapSynthProvider:
     def update(self):
         self.entries = []
         v = _non_synth(self.valobj)
-        keys = v.GetChildMemberWithName("keys")
-        vals = v.GetChildMemberWithName("vals")
-        alive = v.GetChildMemberWithName("alive")
-        if not (keys.IsValid() and vals.IsValid() and alive.IsValid()):
-            return False
-        total = keys.GetChildMemberWithName("len").GetValueAsUnsigned(0)
+        keys = _non_synth(v.GetChildMemberWithName("keys"))
+        vals = _non_synth(v.GetChildMemberWithName("vals"))
+        total = min(keys.GetChildMemberWithName("len").GetValueAsUnsigned(0),
+                    vals.GetChildMemberWithName("len").GetValueAsUnsigned(0))
         k_ptr = keys.GetChildMemberWithName("ptr")
         v_ptr = vals.GetChildMemberWithName("ptr")
-        a_ptr = alive.GetChildMemberWithName("ptr")
-        if total == 0 or k_ptr.GetValueAsUnsigned(0) == 0 or v_ptr.GetValueAsUnsigned(0) == 0 or a_ptr.GetValueAsUnsigned(0) == 0:
+        if not total or not k_ptr.GetValueAsUnsigned(0) or not v_ptr.GetValueAsUnsigned(0):
             return False
         k_ty = k_ptr.GetType().GetPointeeType()
         v_ty = v_ptr.GetType().GetPointeeType()
-        a_ty = a_ptr.GetType().GetPointeeType()
-        k_sz = k_ty.GetByteSize()
-        v_sz = v_ty.GetByteSize()
-        a_sz = max(1, a_ty.GetByteSize())
-        emitted = 0
-        for idx in range(total):
-            if emitted >= MAX_CONTAINER_ITEMS:
-                break
-            flag = a_ptr.CreateChildAtOffset("_a", idx * a_sz, a_ty).GetValueAsUnsigned(0)
-            if flag != 0:
-                k_val = k_ptr.CreateChildAtOffset(f"key[{emitted}]", idx * k_sz, k_ty)
-                v_val = v_ptr.CreateChildAtOffset(f"val[{emitted}]", idx * v_sz, v_ty)
-                self.entries.append(k_val)
-                self.entries.append(v_val)
-                emitted += 1
+        for i, slot in enumerate(_map_slots(v, total)):
+            self.entries.append(k_ptr.CreateChildAtOffset(f"key[{i}]", slot * k_ty.GetByteSize(), k_ty))
+            self.entries.append(v_ptr.CreateChildAtOffset(f"val[{i}]", slot * v_ty.GetByteSize(), v_ty))
         return False
 
 
 def sweat_set_summary(valobj, _internal_dict):
-    v = _non_synth(valobj)
-    count = v.GetChildMemberWithName("inner").GetChildMemberWithName("count").GetValueAsUnsigned(0)
-    return f"len={count}"
+    return sweat_map_summary(_non_synth(valobj).GetChildMemberWithName("inner"), _internal_dict)
 
 
 class SweatSetSynthProvider:
@@ -217,25 +228,15 @@ class SweatSetSynthProvider:
     def update(self):
         self.items = []
         v = _non_synth(self.valobj)
-        inner = v.GetChildMemberWithName("inner")
-        keys = inner.GetChildMemberWithName("keys")
-        alive = inner.GetChildMemberWithName("alive")
-        if not (keys.IsValid() and alive.IsValid()):
-            return False
+        inner = _non_synth(v.GetChildMemberWithName("inner"))
+        keys = _non_synth(inner.GetChildMemberWithName("keys"))
         total = keys.GetChildMemberWithName("len").GetValueAsUnsigned(0)
         k_ptr = keys.GetChildMemberWithName("ptr")
-        a_ptr = alive.GetChildMemberWithName("ptr")
-        if total == 0 or k_ptr.GetValueAsUnsigned(0) == 0 or a_ptr.GetValueAsUnsigned(0) == 0:
+        if not total or not k_ptr.GetValueAsUnsigned(0):
             return False
         k_ty = k_ptr.GetType().GetPointeeType()
-        a_ty = a_ptr.GetType().GetPointeeType()
-        k_sz = k_ty.GetByteSize()
-        a_sz = max(1, a_ty.GetByteSize())
-        for idx in range(total):
-            if len(self.items) >= MAX_CONTAINER_ITEMS:
-                break
-            if a_ptr.CreateChildAtOffset("_a", idx * a_sz, a_ty).GetValueAsUnsigned(0) != 0:
-                self.items.append(k_ptr.CreateChildAtOffset(f"[{len(self.items)}]", idx * k_sz, k_ty))
+        for i, slot in enumerate(_map_slots(inner, total)):
+            self.items.append(k_ptr.CreateChildAtOffset(f"[{i}]", slot * k_ty.GetByteSize(), k_ty))
         return False
 
 

@@ -164,6 +164,52 @@ fn reuse() io {
   }
   assert heap_alloc_count() == initial
   assert destination[127usize] == 127
+
+  // A fresh batch reserves just the available prefix, regardless of the limit.
+  let _ = p.send_batch(source, 0usize) else panic("send")
+  let before = heap_alloc_count()
+  let batch = p.recv_batch(0xffffffffffffffffusize) else panic("recv")
+  assert heap_alloc_count() - before <= 1u64
+  assert batch.len() == 128usize && batch[127usize] == 127
+}
+
+// Release several sleepers before a close or a cancellation can wake them.
+// Exercise both a multi-slot transition and consecutive single-slot commits.
+fn wake_group(sending: Bool) io {
+  let p: Pipeline[Int] = Pipeline.new(6usize)
+  let values = List.filled(6usize, 7)
+  if sending { let _ = p.send_batch(values, 0usize) else panic("fill") }
+  let deadline = monotonic_ns() + 10000000000u64
+  var group: List[Thread] = List.empty()
+  for _ in 0..6 {
+    let job = Thread.start_io(fn() -> Int {
+      if sending { p.send_until(9, deadline) else panic("send") }
+      else { assert (p.recv_until(deadline) else panic("recv")) == 7 }
+      1
+    })
+    (inout group).push(job)
+  }
+  loop {
+    let s = p.stats()
+    if s.waiting_senders + s.waiting_receivers == 6usize { break }
+    assert monotonic_ns() < deadline
+    sleep_ns(100000u64)
+  }
+  if sending {
+    let prefix = p.recv_batch(3usize) else panic("prefix")
+    assert prefix.len() == 3usize
+    for _ in 0..3 { assert (p.recv() else panic("single")) == 7 }
+  } else {
+    assert (p.send_batch(values, 3usize) else panic("prefix")) == 3usize
+    for _ in 0..3 { p.send(7) else panic("single") }
+  }
+  for i in 0usize..group.len() { assert group[i].join() == 1 }
+  assert monotonic_ns() < deadline
+  let s = p.stats()
+  assert s.waiting_senders + s.waiting_receivers == 0usize
+  assert s.send_waits + s.recv_waits == 6u64
+  assert s.send_timeouts + s.recv_timeouts == 0u64
+  assert s.received == 6u64 && s.sent == s.received + to_u64(s.queued)
 }
 
 fn blocked(sending: Bool, cancel: Bool) io {
@@ -330,6 +376,8 @@ fn main() io {
   reentrant()
   immediate_batches()
   reuse()
+  wake_group(false)
+  wake_group(true)
   blocked(true, false)
   blocked(false, false)
   blocked(true, true)

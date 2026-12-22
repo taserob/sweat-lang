@@ -2,9 +2,10 @@ module vector_search.hnsw
 
 @forbid(unsafe)
 
-use vector_search (Hit, normalization)
-use std.math (dot_f32, sqrt_f32, exp, sqrt)
-use std.rt (f32_bits, f32_from_bits, to_f32, to_f64, to_u32, to_u64, to_usize, wrapping_add, wrapping_mul)
+use vector_search (Hit, initial_capacity, normalization)
+use std.collections (BinaryHeap)
+use std.math (dot_f32, sqrt_f32, exp, sqrt, splitmix64)
+use std.rt (f32_bits, f32_from_bits, to_f32, to_f64, to_u32, to_u64, to_usize)
 
 /// Reuse one scratch buffer per reader. Each block covers 64 row IDs.
 /// Reset only blocks visited by the previous search.
@@ -19,23 +20,26 @@ impl HnswScratch {
   }
 
   fn begin(inout self, rows: USize) {
-    while !self.touched.is_empty() {
-      let word = self.touched.pop() else panic("missing visited block")
-      self.seen[to_usize(word)] = 0u64
-    }
+    for i in 0usize..self.touched.len() { self.seen[to_usize(self.touched[i])] = 0u64 }
+    self.touched.truncate(0usize)
     let blocks = (rows + 63usize) / 64usize
     for _i in self.seen.len()..blocks { self.seen.push(0u64) }
   }
+}
 
-  @inline(always)
-  fn visit(inout self, row: USize) -> Bool {
-    let word = row / 64usize
-    let bit = 1u64 << to_u64(row % 64usize)
-    let prior = self.seen[word]
-    if prior & bit != 0u64 { return false }
-    if prior == 0u64 { self.touched.push(to_u32(word)) }
-    self.seen[word] = prior | bit
-    true
+// A traversal sees the same row through many neighbors. Test its bit
+// at the call site so a repeated visit need not enter another function.
+macro visit(scratch, row) {
+  {
+    let id = $row
+    let word = id / 64usize
+    let bit = 1u64 << to_u64(id % 64usize)
+    let prior = $scratch.seen[word]
+    if prior & bit != 0u64 { false } else {
+      if prior == 0u64 { $scratch.touched.push(to_u32(word)) }
+      $scratch.seen[word] = prior | bit
+      true
+    }
   }
 }
 
@@ -59,68 +63,30 @@ fn unpack_score(item: U64) -> F32 {
   f32_from_bits(bits)
 }
 
-// The frontier holds ranks, the retained set holds inverted ranks.
-fn enqueue(inout heap: List[U64], item: U64) {
-  var i = heap.len()
-  (inout heap).push(item)
-  while i > 0usize {
-    let parent = (i - 1usize) / 2usize
-    if heap[parent] >= item { break }
-    heap[i] = heap[parent]
-    i = parent
-  }
-  heap[i] = item
-}
-
-fn replace_root(inout heap: List[U64], item: U64, end: USize) {
-  var i = 0usize
-  while i < end / 2usize {
-    var child = i * 2usize + 1usize
-    if child + 1usize < end && heap[child + 1usize] > heap[child] { child += 1usize }
-    if heap[child] <= item { break }
-    heap[i] = heap[child]
-    i = child
-  }
-  heap[i] = item
-}
-
-// Retain a bounded set of the highest ranks as a max-heap of inverted keys.
+// The frontier visits the highest rank first. A retained min heap
+// exposes its worst rank, the cutoff for accepting another candidate.
 @inline(always)
-fn retain(inout best: List[U64], item: U64, limit: USize) -> Bool {
-  let key = item ^ REVERSE
+fn retain(inout best: BinaryHeap[U64], item: U64, limit: USize) -> Bool {
   if best.len() < limit {
-    enqueue(inout best, key)
-  } else if key < best[0usize] {
-    replace_root(inout best, key, limit)
-  } else { return false }
-  true
+    best.push(item)
+    return true
+  }
+  best.push_pop(item) != item
 }
 
-fn closest_first(inout inverted: List[U64]) {
-  var end = inverted.len()
-  while end > 1usize {
-    end -= 1usize
-    let worst = inverted[0usize]
-    replace_root(inout inverted, inverted[end], end)
-    inverted[end] = worst
-  }
+@inline(always)
+fn worst(ref best: BinaryHeap[U64]) -> U64 {
+  best.peek() else panic("empty retained heap")
 }
 
 // Only stop early in dense graphs, and only after finding enough hits.
 const CLUSTER_GAP: F32 = 0.25f32
-const REVERSE: U64 = 0xffffffffffffffffu64
 
 fn unit_vector(ref v: List[F64], width: USize) fails String -> List[F32] {
   let (scale, inverse) = normalization(v, width)?
-  var unit: List[F32] = List.empty()
+  var unit: List[F32] = List.with_capacity(initial_capacity(width))
   for i in 0usize..width { unit.push(to_f32((v[i] / scale) * inverse)) }
   unit
-}
-
-// Use the same reduction for graph construction, pruning and queries.
-@inline(always)
-fn similarity(ref a: List[F32], left: USize, ref b: List[F32], right: USize, width: USize) -> F32 {
-  bound(dot_f32(a, left, b, right, width))
 }
 
 @inline(always)
@@ -145,14 +111,20 @@ impl Graph {
     self.offsets[row] + self.m + level * (self.m + 1usize)
   }
 
+  // Use the same raw reduction for placement, traversal and scans.
+  @inline(always)
+  fn dot(ref self, row: USize, ref q: List[F32]) -> F32 {
+    dot_f32(self.values, row * self.width, q, 0usize, self.width)
+  }
+
   @inline(always)
   fn score(ref self, row: USize, ref q: List[F32]) -> U64 {
-    rank(row, similarity(self.values, row * self.width, q, 0usize, self.width))
+    rank(row, bound(self.dot(row, q)))
   }
 
   @inline(always)
   fn between(ref self, a: USize, b: USize) -> F32 {
-    similarity(self.values, a * self.width, self.values, b * self.width, self.width)
+    bound(dot_f32(self.values, a * self.width, self.values, b * self.width, self.width))
   }
 
   fn greedy(ref self, ref q: List[F32], start: U64, level: USize) -> U64 {
@@ -169,58 +141,65 @@ impl Graph {
     }
   }
 
+  // Return the retained heap. Construction needs the entire ranking,
+  // while a query over singletons can select only the requested prefix.
   fn layer(ref self, ref q: List[F32], start: U64, level: USize, ef: USize,
-    required: USize, inout scratch: HnswScratch) -> List[U64] {
+    required: USize, inout scratch: HnswScratch) -> BinaryHeap[U64] {
     scratch.begin(self.offsets.len())
-    let _ = scratch.visit(row_id(start))
+    let _ = visit!(scratch, row_id(start))
     var lower = -2.0f32
-    var frontier: List[U64] = List.empty()
-    var best: List[U64] = List.empty()
-    frontier.push(start)
-    best.push(start ^ REVERSE)
+    // Seed both heaps for one expansion. A query may request a very wide beam.
+    let degree = 2usize * self.m
+    let first = if ef < degree { ef } else { degree }
+    let slots = initial_capacity(first)
+    var frontier: BinaryHeap[U64] = BinaryHeap.with_capacity(slots, false)
+    var best: BinaryHeap[U64] = BinaryHeap.with_capacity(slots, true)
+    best.push(start)
+    var current = start
     var peak = start
-    while !frontier.is_empty() {
-      let current = frontier[0usize]
-      if best.len() == ef && current < (best[0usize] ^ REVERSE) { break }
+    // Every packed rank is positive, so zero can denote an empty
+    // pending slot or a disabled cutoff until the retained heap fills.
+    var cutoff = if ef == 1usize { start } else { 0u64 }
+    loop {
+      if current < cutoff { break }
       if required != 0usize {
         if current > peak { peak = current }
         if best.len() >= required && unpack_score(current) < unpack_score(peak) - CLUSTER_GAP { break }
       }
-      let last = frontier.pop() else panic("empty frontier")
-      let size = frontier.len()
-      if size != 0usize { replace_root(inout frontier, last, size) }
       let base = self.start(row_id(current), level)
       let count = to_usize(self.edges[base])
+      // Defer the last insertion and fuse it with the next removal.
+      // A single successor can then bypass the queue entirely.
+      var pending = 0u64
       for j in 0usize..count {
         let row = to_usize(self.edges[base + 1usize + j])
-        if !scratch.visit(row) { continue }
-        let dot = dot_f32(self.values, row * self.width, q, 0usize, self.width)
+        if !visit!(scratch, row) { continue }
+        let dot = self.dot(row, q)
         if dot < lower { continue }
         let candidate = rank(row, bound(dot))
         if !retain(inout best, candidate, ef) { continue }
-        if best.len() == ef { lower = threshold(best[0usize]) }
+        if best.len() == ef {
+          cutoff = worst(best)
+          lower = threshold(cutoff)
+        }
+        if pending != 0u64 { frontier.push(pending) }
         // Discard stale entries in bulk. At most ef can still qualify.
         if frontier.len() >= ef * 2usize {
-          var filtered: List[U64] = List.empty()
-          for i in 0usize..frontier.len() {
-            let f = frontier[i]
-            if f >= (best[0usize] ^ REVERSE) { enqueue(inout filtered, f) }
+          var filtered: BinaryHeap[U64] = BinaryHeap.with_capacity(initial_capacity(ef), false)
+          for f in frontier.to_list() {
+            if f >= cutoff { filtered.push(f) }
           }
           frontier = filtered
         }
-        enqueue(inout frontier, candidate)
+        pending = candidate
+      }
+      if pending != 0u64 {
+        current = frontier.push_pop(pending)
+      } else {
+        let next = frontier.pop() else { break }
+        current = next
       }
     }
-    closest_first(inout best)
-    best
-  }
-
-  fn scan(ref self, ref q: List[F32], k: USize) -> List[U64] {
-    var best: List[U64] = List.empty()
-    for i in 0usize..self.offsets.len() {
-      let _ = retain(inout best, self.score(i, q), k)
-    }
-    closest_first(inout best)
     best
   }
 
@@ -229,7 +208,7 @@ impl Graph {
   fn diversify(inout self, base: USize, ref candidates: List[U64], limit: USize) {
     var count = 0usize
     for i in 0usize..candidates.len() {
-      let item = candidates[i] ^ REVERSE
+      let item = candidates[i]
       let score = unpack_score(item)
       let row = row_id(item)
       var keep = true
@@ -262,14 +241,13 @@ impl Graph {
         self.edges[other + size + 1usize] = to_u32(row)
         self.edges[other] = to_u32(size + 1usize)
       } else {
-        var choices: List[U64] = List.empty()
+        var choices: BinaryHeap[U64] = BinaryHeap.with_capacity(size + 1usize, true)
         for i in 0usize..size {
           let id = to_usize(self.edges[other + 1usize + i])
-          enqueue(inout choices, rank(id, self.between(neighbor, id)) ^ REVERSE)
+          choices.push(rank(id, self.between(neighbor, id)))
         }
-        enqueue(inout choices, rank(row, self.between(neighbor, row)) ^ REVERSE)
-        closest_first(inout choices)
-        self.diversify(other, choices, cap)
+        choices.push(rank(row, self.between(neighbor, row)))
+        self.diversify(other, choices.take_sorted(), cap)
       }
     }
   }
@@ -278,11 +256,7 @@ impl Graph {
 // SplitMix64 drives geometric promotion with probability 1/M per level.
 // A fixed cap bounds allocation even for a run of zero digits.
 fn random_level(inout seed: U64, m: USize) -> USize {
-  seed = wrapping_add(seed, 0x9e3779b97f4a7c15u64)
-  var z = seed
-  z = wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
-  z = wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
-  z = z ^ (z >> 31u64)
+  var z = splitmix64(inout seed)
   var level = 0usize
   while level < 32usize && z % to_u64(m) == 0u64 {
     level += 1usize
@@ -301,9 +275,11 @@ struct Leaf {
 }
 
 impl Leaf {
-  fn append(inout self, id: USize, ref data: List[F32], start: USize, width: USize) {
-    self.ids.push(to_u32(id))
-    for j in 0usize..width { self.vectors.push(data[start + j]) }
+  // Move the original row before its graph slot becomes a centroid.
+  fn promote(inout self, ref centers: List[F32], left: USize, width: USize) {
+    self.ids.push(to_u32(self.first))
+    self.vectors.reserve(initial_capacity(2usize * width))
+    for j in 0usize..width { self.vectors.push(centers[left + j]) }
   }
 
   // Refresh on powers of two. The total number of vectors reread over
@@ -321,21 +297,26 @@ impl Leaf {
     for i in 0usize..width { centers[start + i] *= scale }
   }
 
-  fn gather(ref self, ref q: List[F32], center: U64, k: USize, inout best: List[U64]) {
+  fn gather(ref self, ref q: List[F32], center: U64, k: USize, inout best: BinaryHeap[U64]) {
     if self.ids.is_empty() {
       let _ = retain(inout best, rank(self.first, unpack_score(center)), k)
       return
     }
     let width = q.len()
     var lower = -2.0f32
-    if best.len() == k { lower = threshold(best[0usize]) }
+    if best.len() == k { lower = threshold(worst(best)) }
     var left = 0usize
     for j in 0usize..self.ids.len() {
       let score = dot_f32(self.vectors, left, q, 0usize, width)
       left += width
       if score >= lower {
         let key = rank(to_usize(self.ids[j]), bound(score))
-        if retain(inout best, key, k) && best.len() == k { lower = threshold(best[0usize]) }
+        if retain(inout best, key, k) {
+          if best.len() == k { lower = threshold(worst(best)) }
+        } else if lower == 1.0f32 {
+          // A perfect score already lost the tie. Later row IDs are larger.
+          break
+        }
       }
     }
   }
@@ -352,7 +333,7 @@ fn admission(width: USize) -> F32 {
 
 // A dot product rounded just below -1 still ties a clamped score of -1.
 fn threshold(worst: U64) -> F32 {
-  let score = unpack_score(worst ^ REVERSE)
+  let score = unpack_score(worst)
   if score == -1.0f32 { -2.0f32 } else { score }
 }
 
@@ -396,58 +377,65 @@ impl HnswIndex {
   // Return the vertex count if a new vertex is needed. Scan small graphs
   // directly, otherwise start with greedy descent and inspect nearby open
   // leaves if the closest one is full.
-  fn placement(ref self, ref q: List[F32]) -> USize {
+  // When a new vertex is needed, preserve the entry point reached at
+  // level zero. Most insertions can then skip a second greedy descent.
+  fn placement(ref self, ref q: List[F32]) -> (USize, U64) {
     let nodes = self.leaves.len()
-    if nodes == 0usize || self.capacity <= 1usize { return nodes }
-    let width = self.graph.width
+    if nodes == 0usize || self.capacity <= 1usize { return (nodes, 0u64) }
     var best = self.gate
     var target = nodes
     if nodes <= self.breadth {
       for i in 0usize..nodes {
         if self.leaves[i].ids.len() >= self.capacity { continue }
-        let score = dot_f32(self.graph.values, i * width, q, 0usize, width)
+        let score = self.graph.dot(i, q)
         if score > best {
           best = score
           target = i
         }
       }
-      return target
+      return (target, 0u64)
     }
-    var next = self.graph.score(self.entry, q)
-    var layer = self.top
-    loop {
-      next = self.graph.greedy(q, next, layer)
-      if layer == 0usize { break }
-      layer -= 1usize
-    }
-    if unpack_score(next) <= best { return nodes }
+    let entry = self.entry_at(q, 0usize)
+    let next = self.graph.greedy(q, entry, 0usize)
+    if unpack_score(next) <= best { return (nodes, entry) }
     let nearest = row_id(next)
-    if self.leaves[nearest].ids.len() < self.capacity { return nearest }
+    if self.leaves[nearest].ids.len() < self.capacity { return (nearest, entry) }
     let start = self.graph.start(nearest, 0usize)
     let degree = to_usize(self.graph.edges[start])
     for i in 0usize..degree {
       let node = to_usize(self.graph.edges[start + 1usize + i])
       if self.leaves[node].ids.len() >= self.capacity { continue }
-      let score = dot_f32(self.graph.values, node * width, q, 0usize, width)
+      let score = self.graph.dot(node, q)
       if score > best {
         best = score
         target = node
       }
     }
-    target
+    (target, entry)
+  }
+
+  fn entry_at(ref self, ref q: List[F32], height: USize) -> U64 {
+    var current = self.graph.score(self.entry, q)
+    var level = self.top
+    while level > height {
+      current = self.graph.greedy(q, current, level)
+      level -= 1usize
+    }
+    current
   }
 
   fn attach(inout self, target: USize, id: USize, ref q: List[F32]) {
     let width = self.graph.width
     let left = target * width
+    let bytes = 4usize * (width + 1usize)
     if self.leaves[target].ids.is_empty() {
-      let first = self.leaves[target].first
       let original = self.graph.values
-      (inout self.leaves[target]).append(first, original, left, width)
-      self.payload += 4usize * (width + 1usize)
+      (inout self.leaves[target]).promote(original, left, width)
+      self.payload += bytes
     }
-    (inout self.leaves[target]).append(id, q, 0usize, width)
-    self.payload += 4usize * (width + 1usize)
+    self.leaves[target].ids.push(to_u32(id))
+    self.leaves[target].vectors.extend(q)
+    self.payload += bytes
     let size = self.leaves[target].ids.len()
     if (size & (size - 1usize)) == 0usize {
       let leaf = self.leaves[target]
@@ -463,7 +451,7 @@ impl HnswIndex {
     let m = self.graph.m
     let row = self.graph.offsets.len()
     self.rows += 1usize
-    let target = self.placement(q)
+    let (target, entry) = self.placement(q)
     if target < row {
       self.attach(target, id, q)
       return id
@@ -472,20 +460,17 @@ impl HnswIndex {
     let height = random_level(inout self.seed, m)
     let base = self.graph.edges.len()
     self.graph.offsets.push(base)
-    for i in 0usize..q.len() { self.graph.values.push(q[i]) }
+    if row == 0usize { self.graph.values = q } else { self.graph.values.extend(q) }
     let slots = 2usize * m + 1usize + height * (m + 1usize)
     for _i in 0usize..slots { self.graph.edges.push(0u32) }
     if row > 0usize {
-      var current = self.graph.score(self.entry, q)
-      var level = self.top
-      while level > height {
-        current = self.graph.greedy(q, current, level)
-        level -= 1usize
-      }
+      var current = if height == 0usize && entry != 0u64 { entry } else { self.entry_at(q, height) }
+      var level = if height < self.top { height } else { self.top }
       let ef = if self.breadth < row { self.breadth } else { row }
       loop {
-        let candidates = self.graph.layer(q, current, level, ef, 0usize, inout self.scratch)
-        current = candidates[0usize] ^ REVERSE
+        var retained = self.graph.layer(q, current, level, ef, 0usize, inout self.scratch)
+        let candidates = retained.take_sorted()
+        current = candidates[0usize]
         self.graph.connect(row, level, candidates)
         if level == 0usize { break }
         level -= 1usize
@@ -498,6 +483,32 @@ impl HnswIndex {
     id
   }
 
+  // A nonzero required count enables the dense leaf cutoff. For a
+  // bounded top-k scan, reject dots below the worst retained score.
+  fn scan(ref self, ref q: List[F32], limit: USize, required: USize) -> BinaryHeap[U64] {
+    var best: BinaryHeap[U64] = BinaryHeap.with_capacity(limit, true)
+    var lower = -2.0f32
+    for i in 0usize..self.leaves.len() {
+      let dot = self.graph.dot(i, q)
+      if dot < lower { continue }
+      let score = bound(dot)
+      if !retain(inout best, rank(i, score), limit) { continue }
+      if required != 0usize {
+        // A leaf that can fill the result on its own precedes every
+        // center below this bound, even if a closer center appears later.
+        let cutoff = score - CLUSTER_GAP
+        // A raw dot just below -1 still ties a clamped cutoff of -1.
+        if (cutoff > -1.0f32 && cutoff > lower &&
+            (required == 1usize || self.leaves[i].ids.len() >= required)) {
+          lower = cutoff
+        }
+      } else if best.len() == limit {
+        lower = threshold(worst(best))
+      }
+    }
+    best
+  }
+
   /// Larger ef explores more routes. Use search_with to reuse visited blocks.
   pub fn search(ref self, ref vector: List[F64], k: USize, ef: USize) fails String -> List[Hit] {
     var scratch = HnswScratch.new()
@@ -506,44 +517,49 @@ impl HnswIndex {
 
   pub fn search_with(ref self, ref vector: List[F64], k: USize, ef: USize, inout scratch: HnswScratch) fails String -> List[Hit] {
     if ef < k { fail "ef must be at least k" }
-    let q = unit_vector(vector, self.graph.width)?
     let rows = self.len()
-    if rows == 0usize || k == 0usize { return List.empty() }
+    if rows == 0usize || k == 0usize {
+      let _ = normalization(vector, self.graph.width)?
+      return List.empty()
+    }
+    let q = unit_vector(vector, self.graph.width)?
     let count = if k < rows { k } else { rows }
     let nodes = self.leaves.len()
     let dense = rows / nodes >= self.graph.m
-    var hits: List[U64] = List.empty()
+    let required = if dense && ef < rows { count } else { 0usize }
+    var retained: BinaryHeap[U64] = BinaryHeap.min_heap()
     if ef >= nodes {
       // All representatives fit in the beam. Score them directly.
       let keep = if nodes == rows { count } else { nodes }
-      hits = self.graph.scan(q, keep)
+      retained = self.scan(q, keep, required)
     } else {
-      var current = self.graph.score(self.entry, q)
-      var level = self.top
-      while level > 0usize {
-        current = self.graph.greedy(q, current, level)
-        level -= 1usize
-      }
-      let required = if dense { count } else { 0usize }
-      hits = self.graph.layer(q, current, 0usize, ef, required, inout scratch)
+      let current = self.entry_at(q, 0usize)
+      retained = self.graph.layer(q, current, 0usize, ef, required, inout scratch)
       // Pruning can disconnect a component. Keep enough representatives
       // to return the requested number of results even on degenerate data.
-      if hits.len() < count { hits = self.graph.scan(q, count) }
+      if retained.len() < count { retained = self.scan(q, count, 0usize) }
     }
+    // Only singleton vertices already correspond one-to-one with results.
+    if nodes == rows { retained.truncate(count) }
+    // A dense cutoff needs the sorted prefix. When scanning all
+    // retained centers, only the final ranking needs sorting. Traverse
+    // the min heap backwards so children precede their parents.
+    let ordered = nodes == rows || required != 0usize
+    var hits = if ordered { retained.take_sorted() } else { retained.to_list() }
     if nodes < rows {
-      var best: List[U64] = List.empty()
-      let cutoff = unpack_score(hits[0usize] ^ REVERSE) - CLUSTER_GAP
+      var best: BinaryHeap[U64] = BinaryHeap.with_capacity(count, true)
+      let cutoff = unpack_score(hits[0usize]) - CLUSTER_GAP
       for j in 0usize..hits.len() {
-        let key = hits[j] ^ REVERSE
-        if dense && ef < rows && best.len() >= count && unpack_score(key) < cutoff { break }
+        let position = if ordered { j } else { hits.len() - 1usize - j }
+        let key = hits[position]
+        if required != 0usize && best.len() >= required && unpack_score(key) < cutoff { break }
         self.leaves[row_id(key)].gather(q, key, count, inout best)
       }
-      closest_first(inout best)
-      hits = best
+      hits = best.take_sorted()
     }
-    var result: List[Hit] = List.empty()
+    var result: List[Hit] = List.with_capacity(count)
     for i in 0usize..count {
-      let item = hits[i] ^ REVERSE
+      let item = hits[i]
       result.push(Hit(row: row_id(item), score: to_f64(unpack_score(item))))
     }
     result
@@ -551,6 +567,7 @@ impl HnswIndex {
 }
 
 test "packed ranks order signed scores and break ties by row" {
+  assert rank(0xfffffffeusize, -1.0f32) > 0u64
   assert rank(3usize, -1.0f32) < rank(4usize, -0.5f32)
   assert rank(3usize, -0.5f32) < rank(4usize, -0.0f32)
   assert rank(3usize, -0.0f32) == rank(3usize, 0.0f32)
@@ -608,4 +625,77 @@ test "a full leaf starts another vertex and keeps each original ID" {
   let all = index.search(v, 1025usize, 1025usize) else panic("full")
   assert all.len() == 1025usize
   for i in 0usize..all.len() { assert all[i].row == i }
+}
+
+test "mixed leaves preserve row order on perfect and partial ties" {
+  var index = HnswIndex.new(2usize, 4usize, 8usize, 51u64) else panic("new")
+  let q = List.from([1.0, 0.0])
+  let north = List.from([0.0, 1.0])
+  let south = List.from([0.0, -1.0])
+  let west = List.from([-1.0, 0.0])
+  for row in [q, north, q, south, north, q, west, q] { assert index.insert(row).is_ok() }
+  let expected = [0usize, 2usize, 5usize, 7usize, 1usize, 3usize, 4usize, 6usize]
+  for k in [2usize, 5usize, 8usize] {
+    let hits = index.search(q, k, 8usize) else panic("search")
+    assert hits.len() == k
+    for i in 0usize..k { assert hits[i].row == expected[i] }
+  }
+}
+
+test "dense scans keep cutoff ties, later peaks and short leaves" {
+  var graph = HnswIndex.new(2usize, 2usize, 8usize, 7u64) else panic("new")
+  // A leading singleton cannot fill a two-hit query.
+  let q = List.from([1.0, 0.0])
+  assert graph.insert(q).is_ok()
+  for _i in 0usize..3usize {
+    assert graph.insert(List.from([0.0, 1.0])).is_ok()
+    assert graph.insert(List.from([-1.0, 0.0])).is_ok()
+  }
+  let short = graph.search(q, 2usize, 3usize) else panic("short")
+  assert short[0usize].row == 0usize && short[1usize].row == 1usize
+  // Score 0 can now fill the result, skipping -1 but keeping -0.25.
+  assert graph.insert(List.from([-1.0, sqrt(15.0)])).is_ok()
+  let unit = List.from([1.0f32, 0.0f32])
+  let kept = graph.scan(unit, 4usize, 2usize)
+  assert kept.len() == 3usize
+  var found = false
+  for key in kept.to_list() {
+    if row_id(key) == 3usize { found = true }
+  }
+  assert found
+  let late = graph.search(List.from([-1.0, 0.0]), 2usize, 4usize) else panic("late")
+  assert late[0usize].row == 2usize && late[1usize].row == 4usize
+  let all = graph.search(q, 8usize, 8usize) else panic("full")
+  assert all.len() == 8usize && all[7usize].row == 6usize
+}
+
+test "an antipodal center still ties the clamped cutoff of minus one" {
+  var index = HnswIndex.new(2usize, 2usize, 8usize, 7u64) else panic("new")
+  // Rotate the query by a cosine of -0.75. The next center is its
+  // opposite, where F32 rounding gives a raw dot just below -1.
+  let r = sqrt(7.0)
+  assert index.insert(List.from([-3.0 - 39.0 * r, -117.0 + r])).is_ok()
+  for _i in 0usize..3usize { assert index.insert(List.from([-1.0, -39.0])).is_ok() }
+  let q = unit_vector(List.from([1.0, 39.0]), 2usize) else panic("query")
+  assert index.graph.dot(0usize, q) == -0.75f32
+  assert index.graph.dot(1usize, q) < -1.0f32
+  let kept = index.scan(q, 2usize, 1usize)
+  assert kept.len() == 2usize
+}
+
+test "trimming a retained heap preserves equal scores and earlier row IDs" {
+  var heap: BinaryHeap[U64] = BinaryHeap.min_heap()
+  for i in 0usize..67usize {
+    let score = if i % 3usize == 0usize { 0.5f32 } else { -0.5f32 }
+    heap.push(rank(i, score))
+  }
+  var all = heap
+  let sorted = all.take_sorted()
+  for k in 1usize..heap.len() {
+    var copy = heap
+    copy.truncate(k)
+    let selected = copy.take_sorted()
+    assert selected.len() == k
+    for i in 0usize..k { assert selected[i] == sorted[i] }
+  }
 }

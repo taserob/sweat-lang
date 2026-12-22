@@ -67,7 +67,7 @@ fn main() io {
 """
 
 
-def parse_swpgo002(path: Path) -> dict[str, int]:
+def parse_swpgo002(path: Path) -> list[tuple[str, int]]:
     data = path.read_bytes()
     assert len(data) >= 272, len(data)
     assert data[:8] == b"SWPGO002", data[:8]
@@ -76,15 +76,24 @@ def parse_swpgo002(path: Path) -> dict[str, int]:
     assert data[body_end:] == expected_sha, "SWPGO002 SHA-512 checksum mismatch"
     saved_n = struct.unpack_from("<Q", data, 136)[0]
     pos = 144
-    counts: dict[str, int] = {}
+    counts = []
     for _ in range(saved_n):
         nlen, cnt = struct.unpack_from("<IQ", data, pos)
         pos += 12
         name = data[pos : pos + nlen].decode("utf-8")
         pos += nlen
-        counts[name] = cnt
+        counts.append((name, cnt))
     assert pos == body_end, (pos, body_end)
     return counts
+
+
+def encode_swpgo002(header: bytes, rows: list[tuple[str, int]]) -> bytes:
+    body = bytearray(header + struct.pack("<Q", len(rows)))
+    for name, count in rows:
+        raw = name.encode()
+        body.extend(struct.pack("<IQ", len(raw), count))
+        body.extend(raw)
+    return bytes(body) + hashlib.sha512(body).hexdigest().encode()
 
 
 def verify_hello_sizes(compiler: Path, wd: Path) -> None:
@@ -217,7 +226,8 @@ def main() -> None:
         }, callee_map
 
         # Verify SWPGO002 preserves Pass 1 counts for inlined-away functions and Pass 2 counts for others.
-        pgo_counts = parse_swpgo002(pgo_out)
+        pgo_rows = parse_swpgo002(pgo_out)
+        pgo_counts = dict(pgo_rows)
         assert pgo_counts["small_step"] == 200, pgo_counts
         assert pgo_counts["medium_pgo_step"] == 200, pgo_counts
         assert pgo_counts["leaf_mix"] == 200, pgo_counts
@@ -231,6 +241,16 @@ def main() -> None:
         pgo_bin = wd / "prog_bin"
         sweat("build", src, "--release", "--no-cache", "-o", base_bin)
         sweat("build", src, "--release", "--no-cache", "--pgo", pgo_out, "-o", pgo_bin)
+        # Swap two unique symbols, preserving positions of duplicate library names.
+        hot = pgo_rows.index(("medium_pgo_step", 200))
+        cold = pgo_rows.index(("cold_unused", 0))
+        pgo_rows[hot], pgo_rows[cold] = pgo_rows[cold], pgo_rows[hot]
+        header = pgo_out.read_bytes()[:136]
+        reordered = wd / "reordered.pgo"
+        reordered.write_bytes(encode_swpgo002(header, pgo_rows))
+        reordered_bin = wd / "reordered_bin"
+        sweat("build", src, "--release", "--no-cache", "--pgo", reordered, "-o", reordered_bin)
+        assert reordered_bin.read_bytes() == pgo_bin.read_bytes()
         for exe in (base_bin, pgo_bin):
             assert assert_zero_libc_pie(exe)[0]
             assert run(exe, "200") == out_single
@@ -298,7 +318,7 @@ def main() -> None:
         sweat("profile", src, "--two-pass", "--save-pgo", pgo_b, "-o", prof_b, "--", "100")
         merged_pgo = wd / "merged.pgo"
         sweat("profile", "--merge", pgo_out, pgo_b, "-o", merged_pgo)
-        merged_counts = parse_swpgo002(merged_pgo)
+        merged_counts = dict(parse_swpgo002(merged_pgo))
         assert merged_counts["small_step"] == 300, merged_counts
         assert merged_counts["medium_pgo_step"] == 300, merged_counts
         assert merged_counts["leaf_mix"] == 300, merged_counts
@@ -307,6 +327,36 @@ def main() -> None:
         merged_bin = wd / "merged_bin"
         sweat("build", src, "--release", "--no-cache", "--pgo", merged_pgo, "-o", merged_bin)
         assert run(merged_bin, "200") == out_single
+
+        # A matching position wins even after an earlier mismatch. Otherwise
+        # the first matching name wins and candidate-only records are ignored.
+        ref, other = wd / "ref.pgo", wd / "other.pgo"
+        ref.write_bytes(encode_swpgo002(header, [("a", 2), ("a", 3), ("b", 4), ("old", 1)]))
+        other.write_bytes(encode_swpgo002(header, [("b", 8), ("a", 16), ("a", 32), ("new", 64)]))
+        sweat("profile", "--merge", ref, other, "-o", merged_pgo)
+        expected = [("a", 34), ("a", 19), ("b", 12), ("old", 1)]
+        assert merged_pgo.read_bytes() == encode_swpgo002(header, expected)
+
+        # Reuse one input buffer across different lengths and a reordered
+        # file. Counts saturate at u64::MAX, including an unaligned field.
+        limit = (1 << 64) - 1
+        third = wd / "third.pgo"
+        third.write_bytes(encode_swpgo002(header, [("b", limit), ("a", limit), ("extra" * 30, 9)]))
+        sweat("profile", "--merge", ref, other, third, other, "-o", merged_pgo)
+        expected = [("a", 66), ("a", limit), ("b", limit), ("old", 1)]
+        assert merged_pgo.read_bytes() == encode_swpgo002(header, expected)
+
+        def legacy(counts):
+            body = b"SWPGO001" + header[8:] + struct.pack("<3Q", *counts)
+            return body + hashlib.sha512(body).hexdigest().encode()
+
+        ref.write_bytes(legacy((limit - 1, 0, 2)))
+        other.write_bytes(legacy((1, 3, 0)))
+        sweat("profile", "--merge", ref, other, other, "-o", merged_pgo)
+        assert merged_pgo.read_bytes() == legacy((limit, 6, 2))
+        # A rejected final input must leave an existing destination intact.
+        sweat("profile", "--merge", ref, other, third, "-o", merged_pgo, rc=2)
+        assert merged_pgo.read_bytes() == legacy((limit, 6, 2))
 
         diff_text = sweat("profile", "--diff", prof_two, prof_b)
         assert "Profile diff:" in diff_text and "kept_fn" in diff_text

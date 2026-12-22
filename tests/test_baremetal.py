@@ -315,6 +315,18 @@ export fn abi_clob_r12(x: U64) unsafe -> U64 {
   x + 7u64
 }
 
+export fn abi_nested() async -> Int {
+  let src: Channel[Int] = Channel.new(1usize)
+  let v = select {
+    _ = src.recv() { 1 }
+    default {
+      unsafe { asm!("nop", clobber("r13"), options(nomem, nostack)) }
+      91
+    }
+  }
+  v
+}
+
 fn main() io -> Unit {
   /* 1. Struct layout sizes & alignments */
   assert(@size_of(RegC) == 24)
@@ -378,7 +390,7 @@ fn main() io -> Unit {
     outs = {}
     for mode, flag in [("release", "--release"), ("no-opt", "--no-opt")]:
         b = os.path.join(td, f"bm_user_{mode}")
-        r = run([SWEAT, "build", p, flag, "--no-cache", "--human", "-o", b])
+        r = run([SWEAT, "build", p, flag, "--no-cache", "--human", "--verify-codegen", "-o", b])
         if r.returncode != 0:
             fail(f"bm_user ({mode}) failed to compile", r.stdout + r.stderr)
             return
@@ -397,21 +409,20 @@ fn main() io -> Unit {
     else:
         fail("--release != --no-opt parity mismatch", str(outs))
 
-    # Disassembly check: --no-opt MUST still save/restore callee-saved %rbx in abi_do_cpuid and %r12 in abi_clob_r12!
-    dis_noopt = run(["llvm-objdump", "-d", os.path.join(td, "bm_user_no-opt")]).stdout
-    m_cpuid = re.search(r"<abi_do_cpuid>:(.*?)(?:\n\n|\Z)", dis_noopt, re.S)
-    m_r12 = re.search(r"<abi_clob_r12>:(.*?)(?:\n\n|\Z)", dis_noopt, re.S)
-    if m_cpuid and re.search(r"movq\s+%rbx,\s*-0x[0-9a-f]+\(%rbp\)", m_cpuid.group(1)) and re.search(r"movq\s+-0x[0-9a-f]+\(%rbp\),\s*%rbx", m_cpuid.group(1)):
-        ok("--no-opt SysV ABI check: abi_do_cpuid saves and restores %rbx in prologue/epilogue")
-    else:
-        fail("--no-opt abi_do_cpuid missing %rbx save/restore", m_cpuid.group(1) if m_cpuid else dis_noopt[:800])
-    if m_r12 and re.search(r"movq\s+%r12,\s*-0x[0-9a-f]+\(%rbp\)", m_r12.group(1)) and re.search(r"movq\s+-0x[0-9a-f]+\(%rbp\),\s*%r12", m_r12.group(1)):
-        ok("--no-opt SysV ABI check: abi_clob_r12 saves and restores %r12 in prologue/epilogue")
-    else:
-        fail("--no-opt abi_clob_r12 missing %r12 save/restore", m_r12.group(1) if m_r12 else dis_noopt[:800])
+    # The default arm contains the only mention of r13 in abi_nested.
+    for mode in ("no-opt", "release"):
+        dis = run(["llvm-objdump", "-d", os.path.join(td, f"bm_user_{mode}")]).stdout
+        for name, reg in (("abi_do_cpuid", "rbx"), ("abi_clob_r12", "r12"), ("abi_nested", "r13")):
+            match = re.search(rf"<{name}>:(.*?)(?:\n\n|\Z)", dis, re.S)
+            block = match.group(1) if match else ""
+            slot = r"(-0x[0-9a-f]+\(%rbp\))"
+            save = re.search(rf"movq\s+%{reg},\s*{slot}", block)
+            if save and re.search(rf"movq\s+{re.escape(save[1])},\s*%{reg}\b", block[save.end():]):
+                ok(f"--{mode} {name} saves and restores %{reg}")
+            else:
+                fail(f"--{mode} {name} missing %{reg} save/restore", block or dis[:800])
 
-    # Disassembly check: test_volatile_loop in --release MUST contain lfence, sfence, mfence, pause
-    dis = run(["llvm-objdump", "-d", os.path.join(td, "bm_user_release")]).stdout
+    # Inspect the release disassembly for volatile barriers.
     m = re.search(r"<[^>]*test_volatile_loop[^>]*>:(.*?)(?:\n\n|\Z)", dis, re.S)
     if m and all(op in m.group(1) for op in ("lfence", "sfence", "mfence", "pause")):
         ok("optimizer preserved lfence/sfence/mfence/pause inside --release loop")

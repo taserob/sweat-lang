@@ -1081,6 +1081,10 @@ use std.rt (heap_live_count, syscall)
 use std.thread (Thread)
 use std.pqc (ct_is_all_zero)
 use std.quic (QuicServer, QuicClient)
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_FCNTL: Int = 25
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_FCNTL: Int = 72
 
 fn bytes_eq_str(ref b: Bytes, s: String) -> Bool {
   let sb = s.as_bytes()
@@ -1150,7 +1154,7 @@ fn run_live() io -> Int {
     let _ = th.join()
     return 16
   }
-  let fd_chk = unsafe { syscall(72, conn.sock.fd, 1, 0) }
+  let fd_chk = unsafe { syscall(SYS_FCNTL, conn.sock.fd, 1, 0) }
   if fd_chk >= 0 {
     let _ = th.join()
     return 17

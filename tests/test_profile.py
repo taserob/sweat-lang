@@ -35,6 +35,34 @@ ACTIVITY = '''module lock.main
 use std.thread (AtomicInt, SyncMutex, Thread)
 use std.time (sleep_ms)
 use std.rt (syscall, str_ptr, addr_of, load_u32, to_int)
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_PIPE: Int = 58
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_PIPE: Int = 22
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_WRITE: Int = 64
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_WRITE: Int = 1
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_READ: Int = 63
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_READ: Int = 0
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_CLOSE: Int = 3
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_SOCKETPAIR: Int = 199
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_SOCKETPAIR: Int = 53
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_SENDTO: Int = 206
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_SENDTO: Int = 44
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_RECVFROM: Int = 207
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_RECVFROM: Int = 45
 fn main() io {
   let ready = AtomicInt.new(0)
   let m = SyncMutex.new(1)
@@ -53,24 +81,87 @@ fn main() io {
     var fds = 0u64
     var buf = 0u64
     let p = addr_of(fds)
-    assert syscall(22,p) == 0
+    assert syscall(SYS_PIPE,p) == 0
     let r = to_int(load_u32(p,0usize))
     let w = to_int(load_u32(p,4usize))
-    assert syscall(1,w,str_ptr("test"),4) == 4
-    assert syscall(0,r,addr_of(buf),8) == 4
-    assert syscall(1,-1,str_ptr("test"),4) < 0
-    let _ = syscall(3,r)
-    let _ = syscall(3,w)
-    assert syscall(53,1,1,0,p) == 0
+    assert syscall(SYS_WRITE,w,str_ptr("test"),4) == 4
+    assert syscall(SYS_READ,r,addr_of(buf),8) == 4
+    assert syscall(SYS_WRITE,-1,str_ptr("test"),4) < 0
+    let _ = syscall(SYS_CLOSE,r)
+    let _ = syscall(SYS_CLOSE,w)
+    assert syscall(SYS_SOCKETPAIR,1,1,0,p) == 0
     let a = to_int(load_u32(p,0usize))
     let b = to_int(load_u32(p,4usize))
-    assert syscall(44,a,str_ptr("seven!!"),7,0,0,0) == 7
-    assert syscall(45,b,addr_of(buf),8,0,0,0) == 7
-    let _ = syscall(3,a)
-    let _ = syscall(3,b)
+    assert syscall(SYS_SENDTO,a,str_ptr("seven!!"),7,0,0,0) == 7
+    assert syscall(SYS_RECVFROM,b,addr_of(buf),8,0,0,0) == 7
+    let _ = syscall(SYS_CLOSE,a)
+    let _ = syscall(SYS_CLOSE,b)
   }
 }
 '''
+
+def check_diff(sweat, wd):
+    def save(path, rows):
+        funcs = [dict(name=name, calls=calls, cpuNs=cpu, selfNs=calls * 2,
+                      wallNs=calls * 5, allocatedBytes=calls * 3, freedBytes=calls * 7)
+                 for name, calls, cpu in rows]
+        path.write_text(json.dumps(dict(functions=funcs), separators=(',', ':')))
+
+    old, new = wd / 'old.json', wd / 'new.json'
+
+    def diff():
+        return json.loads(sweat('profile', '--diff', old, new, '--json'))['functions']
+
+    # Every new duplicate uses the first baseline record. Both removed
+    # duplicates remain. Moving the largest delta displaces a behind both bs.
+    save(old, [('a', 1, 2), ('b', 2, 3), ('b', 3, 8), ('gone', 4, 1),
+               ('gone', 5, 1), ('large', 6, 50)])
+    save(new, [('a', 7, 3), ('b', 8, 4), ('b', 9, 2), ('large', 10, 0), ('added', 11, 1)])
+    expected = [('large', 6, 10, -50), ('b', 2, 8, 1), ('b', 2, 9, -1), ('a', 1, 7, 1),
+                ('added', 0, 11, 1), ('gone', 4, 0, -1), ('gone', 5, 0, -1)]
+    rows = diff()
+    assert [(r['name'], r['oldCalls'], r['newCalls'], r['deltaCpuNs']) for r in rows] == expected
+    for r in rows:
+        delta = r['newCalls'] - r['oldCalls']
+        assert (r['deltaSelfNs'], r['deltaAllocatedBytes']) == (2 * delta, 3 * delta)
+    text = sweat('profile', '--diff', old, new)
+    assert [line.split(' | ')[0] for line in text.splitlines()[4:]] == [r['name'] for r in rows]
+
+    save(old, [])
+    save(new, [])
+    assert diff() == []
+    save(new, [('added', 9, 2)])
+    assert [(r['oldCalls'], r['newCalls']) for r in diff()] == [(0, 9)]
+    save(old, [('removed', 5, 1), ('removed', 6, 2)])
+    save(new, [])
+    assert [(r['oldCalls'], r['newCalls']) for r in diff()] == [(6, 0), (5, 0)]
+    # Quoted braces and escaped quotes in file paths must not cut off
+    # counters or hide the start of the next function.
+    save(old, [])
+    paths = ['x' * n + r'}\\}"}\end' for n in (0, 1, 15, 31, 32, 63, 64, 127)]
+    paths.append('x}' * 64 + 'x\\' * 64)
+    funcs = [dict(name=f'path{i}', file=path, calls=i + 1, cpuNs=i + 1)
+             for i, path in enumerate(paths)]
+    new.write_text(json.dumps(dict(functions=funcs), separators=(',', ':')))
+    assert [(r['name'], r['newCalls']) for r in diff()] == [
+        (f'path{i}', i + 1) for i in reversed(range(len(paths)))]
+
+    # Short records outgrow an initial estimate based on byte length.
+    # Selection swaps can displace tied rows, unlike a stable sort.
+    compact = [dict(name=f's{i}', cpuNs=(11 * i + i // 5) % 9) for i in range(137)]
+    new.write_text(json.dumps(dict(functions=compact), separators=(',', ':')))
+    for i in range(len(compact)):
+        best = max(range(i, len(compact)), key=lambda j: compact[j]['cpuNs'])
+        compact[i], compact[best] = compact[best], compact[i]
+    assert [r['name'] for r in diff()] == [r['name'] for r in compact]
+
+    # Exercise name collisions and a power-of-two sort boundary.
+    save(old, [(f'f{i}', i, i) for i in range(2051)])
+    save(new, [(f'f{i}', i + 1, i * 2) for i in range(2050, -1, -1)])
+    rows = diff()
+    assert [(r['name'], r['oldCalls'], r['deltaCpuNs']) for r in rows] == [
+        (f'f{i}', i, i) for i in range(2050, -1, -1)]
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -96,6 +187,7 @@ def main():
             print('Verified rejection on unsupported host')
             return
 
+        check_diff(sweat, wd)
         profile = wd / 'train.pgo'
         assert sweat('profile', src, '--save-pgo', profile, '--', '40') == '120\n'
         report = json.loads((wd / 'profile.json').read_text())
@@ -109,7 +201,8 @@ def main():
         assert functions['rare']['calls'] == 1
         assert sum(f['allocatedBytes'] for f in functions.values()) > 0
         assert sum(f['selfNs'] for f in functions.values()) == functions['main']['cpuNs']
-        assert profile.stat().st_mode & 0o077 == 0
+        for path in (profile, wd / 'profile.json', wd / 'trace.json'):
+            assert path.stat().st_mode & 0o777 == 0o600, path
         baseline, guided = wd / 'baseline', wd / 'guided'
         sweat('build', src, '-o', baseline)
         sweat('build', src, '--pgo', profile, '--incremental', '-o', guided)

@@ -4,10 +4,12 @@ Tree-sitter grammar and editor queries (`highlights.scm`, `locals.scm`, `folds.s
 
 ## Generating the Parser
 
+Tested with Tree-sitter CLI **0.26.9** (generated parser ABI 15).
+
 ```bash
 cd editors/tree-sitter-sweat
-npx tree-sitter-cli generate
-npx tree-sitter-cli test
+npx tree-sitter-cli@0.26.9 generate
+npx tree-sitter-cli@0.26.9 test
 ```
 
 ## Neovim (`nvim-treesitter` + `nvim-lspconfig`)
@@ -21,7 +23,7 @@ local parser_config = require("nvim-treesitter.parsers").get_parser_configs()
 parser_config.sweat = {
   install_info = {
     url = "/path/to/sweat/editors/tree-sitter-sweat",
-    files = { "src/parser.c" },
+    files = { "src/parser.c", "src/scanner.c" },
   },
   filetype = "sweat",
 }

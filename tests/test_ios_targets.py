@@ -244,6 +244,42 @@ export "C" fn test_call() unsafe io -> Int { syscall(1, 0) }
     assert "E1401" in err and "iOS" in err
     assert out.read_bytes() == previous
     print("PASS Linux cache isolation, unsupported modes and Linux intrinsics")
+    # The standalone Mach-O/PE emitters (mcg_*/pecg_* in macho_pe.swt) have
+    # no vtable emission: a dyn Trait dispatch must fail with E1401 at the
+    # coercion/call span instead of panicking on an unbound code label when
+    # fixups are resolved. The iOS object path (codegen_a64) does emit
+    # vtables, so the same program must still build there.
+    dyn = root / "dyn_trait.swt"
+    dyn.write_text('''module dyn_trait
+use std.io (println)
+trait Shape {
+  fn area(ref self) -> Int
+}
+struct Rect {
+  w: Int
+  h: Int
+}
+impl Shape for Rect {
+  fn area(ref self) -> Int {
+    self.w * self.h
+  }
+}
+fn main() io -> Unit {
+  let r = Rect(w: 3, h: 4)
+  let d: dyn Shape = ref r
+  println("area=" + String.from_int(d.area()))
+}
+''')
+    for target in ("macos-aarch64", "aarch64-apple-darwin", "windows-x64", "uefi-x64"):
+        desktop = root / f"dyn.{target}"
+        err = run(compiler, "build", dyn, "--target", target, "--no-cache", "-o", desktop, status=1)
+        assert "E1401" in err and "dyn" in err, err
+        assert "panic" not in err and "invalid code label" not in err, err
+        assert not desktop.exists(), target
+    ios_obj = root / "dyn-ios.o"
+    run(compiler, "build", dyn, "--target", "ios-arm64", "--emit-obj", "--no-cache", "-o", ios_obj)
+    assert unpack_from("<I", ios_obj.read_bytes(), 0)[0] == 0xFEEDFACF
+    print("PASS dyn Trait diagnoses E1401 (no panic) on standalone Mach-O/PE targets, still emits iOS object")
 
 
 if __name__ == "__main__":

@@ -559,6 +559,45 @@ def test_verify_codegen_multi_feature(compiler, qemu, tmpdir):
     print("   OK: --verify-codegen succeeded on x86-64, AArch64, run, and asm")
 
 
+def test_function_storage(compiler, qemu, tmpdir):
+    """Reuse allocator plans and cross two RC escape generation boundaries."""
+    src = Path(tmpdir) / "many_functions.swt"
+    lines = ["use std.rt (heap_live_count)", "struct Pair { x: Int, y: Int }"]
+    calls = []
+    for i in range(260):
+        lines.append(f"""@inline(never)
+fn keep{i}(s: String) -> String {{
+  let alias = s
+  alias
+}}
+@inline(never)
+fn work{i}(s: String, x: Int) -> Int {{
+  let alias = s
+  var p = Pair(x: x, y: {i})
+  for _ in 0..3 {{ p.x += p.y }}
+  assert alias.len() == 3usize
+  p.x
+}}""")
+        calls.append(f"  assert work{i}(keep{i}(s), 1) == {1 + i * 3}")
+    lines.extend(["fn exercise() {", "  let s = String.from_int(123)", *calls, "}",
+                  "fn main() { exercise(); assert heap_live_count() == 0 }"])
+    src.write_text("\n".join(lines) + "\n")
+    for arch in ("x86_64", "aarch64"):
+        exe = Path(tmpdir) / ("many_" + arch)
+        common = [str(src), "--no-cache", "--json", "--timings", "--target", arch + "-linux"]
+        check = run([compiler, "check", *common])
+        require_ok(check, "check many functions")
+        build = run([compiler, "build", *common, "--release", "--strip", "--verify-codegen", "-o", str(exe)])
+        require_ok(build, "verify many functions")
+        peak = json.loads(build.stdout)["arena_peak_bytes"] - json.loads(check.stdout)["arena_peak_bytes"]
+        # A private 16 KiB register allocator per function alone would add
+        # more than 8 MiB. Include code, fixups and verification in this cap.
+        assert 0 < peak < 8 * 1024 * 1024, (arch, peak)
+        if arch == "x86_64" or qemu:
+            require_ok(run([str(exe)] if arch == "x86_64" else [qemu, str(exe)]), "run many functions")
+        print(f"   OK: {arch} repeated RC and allocator plans ({peak} bytes above check)")
+
+
 def test_real_packages_and_sizes(compiler, tmpdir):
     print("3. Testing examples/hello sizes (840 B x64 / 792 B a64) & packages/simulation...")
     hello_x64 = Path(tmpdir) / "hello_x64"
@@ -650,6 +689,28 @@ def test_opt_notes(compiler, tmpdir):
     require_ok(r_asm, "sweat asm --opt-notes")
     assert "opt-note[columns] match_cols:" in r_asm.stderr
     print("   OK: --opt-notes human, NDJSON, --no-opt, AArch64, asm, and silent-by-default verified")
+
+
+def test_a64_output_modes(compiler, tmpdir):
+    src = Path(tmpdir) / "modes.swt"
+    src.write_text("""module modes
+export "C" fn adjust(x: Int) -> Int { x * 3 + 1 }
+fn main() { assert adjust(3) == 10 }
+""")
+    for target, flag in (("macos-aarch64", "--desktop-runtime"),
+                         ("ios-arm64", "--emit-obj"),
+                         ("ios-simulator-arm64", "--emit-obj"),
+                         ("aarch64-linux", "--dylib")):
+        cmd = [compiler, "build", str(src), "--no-cache", "--target", target, flag,
+               "--verify-codegen", "-o", str(Path(tmpdir) / "out")]
+        for mode in ("--release", "--no-opt"):
+            result = run([*cmd, mode, "--opt-notes", "--json"])
+            require_ok(result, f"{target} {flag} {mode}")
+            notes = [json.loads(line) for line in result.stderr.splitlines() if line.strip()]
+            regs = [n for n in notes if n["kind"] == "opt_note" and n["pass"] == "regalloc"
+                    and n["fn"] == "adjust"]
+            assert len(regs) == 1, (target, mode, result.stderr)
+            assert (regs[0]["reason"] == "no_opt") == (mode == "--no-opt"), (target, mode, regs)
 
 
 def test_columns_correctness_and_asm(compiler, qemu, tmpdir):
@@ -780,8 +841,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sweat-opt-verify-") as tmpdir:
         test_validator_selftest(compiler)
         test_verify_codegen_multi_feature(compiler, qemu, tmpdir)
+        test_function_storage(compiler, qemu, tmpdir)
         test_real_packages_and_sizes(compiler, tmpdir)
         test_opt_notes(compiler, tmpdir)
+        test_a64_output_modes(compiler, tmpdir)
         test_columns_correctness_and_asm(compiler, qemu, tmpdir)
 
     print("ALL opt_verify tests PASSED!")

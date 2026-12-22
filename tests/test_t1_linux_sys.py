@@ -19,6 +19,7 @@
 
 import argparse
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -94,7 +95,7 @@ fn count_open_fds() io -> USize {
 }
 
 fn has_cloexec(fd: I32) io -> Bool {
-  let fl = unsafe { std.rt.syscall(72, fd, 1, 0) }
+  let fl = unsafe { std.rt.syscall(SYS_FCNTL, fd, 1, 0) }
   fl >= 0 && (fl & 1) == 1
 }
 '''
@@ -117,12 +118,28 @@ use std.unix (
   UnixListener, UnixStream, UnixDatagram, PeerCred, RecvFds,
   parse_scm_rights_cmsg, SHUT_WR
 )
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_READ: Int = 63
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_READ: Int = 0
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_CLOSE: Int = 3
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_FCNTL: Int = 25
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_FCNTL: Int = 72
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_LSEEK: Int = 62
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_LSEEK: Int = 8
 {FD_HELPER}
 
 fn read_all_raw_fd(fd: I32) io -> String {{
-  let _ = unsafe {{ syscall(8, fd, 0, 0) }}
+  let _ = unsafe {{ syscall(SYS_LSEEK, fd, 0, 0) }}
   let buf = unsafe {{ heap_alloc(256usize) }}
-  let nr = unsafe {{ syscall(0, fd, buf, 255usize) }}
+  let nr = unsafe {{ syscall(SYS_READ, fd, buf, 255usize) }}
   if nr <= 0 {{
     unsafe {{ heap_free(buf) }}
     return ""
@@ -154,7 +171,7 @@ fn test_stream_and_abstract(sock_path: String) io fails IoError -> Unit {{
     if true {{
       let fast = UnixStream.connect_nonblocking(sock_path)?
       let remote = listener.accept()?
-      let flags = unsafe {{ syscall(72, fast.as_raw_fd(), 3, 0) }}
+      let flags = unsafe {{ syscall(SYS_FCNTL, fast.as_raw_fd(), 3, 0) }}
       if flags < 0 || (flags & 2048) == 0 || !has_cloexec(fast.as_raw_fd()) {{
         fail IoError(code: 1, message: "nonblocking connect missing flags")
       }}
@@ -277,7 +294,7 @@ fn test_scm_rights_and_pair() io fails IoError -> Unit {{
     let sent = a.send_with_fds(hdr, fds_out)?
     if sent != 3usize {{ fail IoError(code: 1, message: "send_with_fds short send") }}
     /* Close sender's copy BEFORE receiver reads, proving kernel transferred ownership */
-    let _ = unsafe {{ syscall(3, mfd) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, mfd) }}
 
     let rec = b.recv_with_fds(64usize, 4usize)?
     if rec.data.as_string() != "FD1" || rec.fds.len() != 1usize || rec.cmsg_truncated {{
@@ -285,11 +302,11 @@ fn test_scm_rights_and_pair() io fails IoError -> Unit {{
     }}
     let rfd = rec.fds[0usize]
     if !has_cloexec(rfd) {{
-      let _ = unsafe {{ syscall(3, rfd) }}
+      let _ = unsafe {{ syscall(SYS_CLOSE, rfd) }}
       fail IoError(code: 1, message: "SCM_RIGHTS received FD missing FD_CLOEXEC!")
     }}
     let secret = read_all_raw_fd(rfd)
-    let _ = unsafe {{ syscall(3, rfd) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, rfd) }}
     if secret != "SWEAT_ZERO_LIBC_SECRET_PAYLOAD_42" {{
       fail IoError(code: 1, message: "memfd secret mismatch: " + secret)
     }}
@@ -304,9 +321,9 @@ fn test_scm_rights_and_pair() io fails IoError -> Unit {{
     (inout fds3).push(m3)
     let hdr3 = Bytes.from_string("MULTI")
     let _ = a.send_with_fds(hdr3, fds3)?
-    let _ = unsafe {{ syscall(3, m1) }}
-    let _ = unsafe {{ syscall(3, m2) }}
-    let _ = unsafe {{ syscall(3, m3) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, m1) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, m2) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, m3) }}
 
     let rec3 = b.recv_with_fds(64usize, 8usize)?
     if rec3.data.as_string() != "MULTI" || rec3.fds.len() != 3usize || rec3.cmsg_truncated {{
@@ -319,9 +336,9 @@ fn test_scm_rights_and_pair() io fails IoError -> Unit {{
     let s1 = read_all_raw_fd(rec3.fds[0usize])
     let s2 = read_all_raw_fd(rec3.fds[1usize])
     let s3 = read_all_raw_fd(rec3.fds[2usize])
-    let _ = unsafe {{ syscall(3, rec3.fds[0usize]) }}
-    let _ = unsafe {{ syscall(3, rec3.fds[1usize]) }}
-    let _ = unsafe {{ syscall(3, rec3.fds[2usize]) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, rec3.fds[0usize]) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, rec3.fds[1usize]) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, rec3.fds[2usize]) }}
     if !ok_all || s1 != "ALPHA_1" || s2 != "BETA_2" || s3 != "GAMMA_3" {{
       fail IoError(code: 1, message: "multi-FD content or CLOEXEC mismatch")
     }}
@@ -336,13 +353,13 @@ fn test_scm_rights_and_pair() io fails IoError -> Unit {{
     (inout fds_tr).push(t3)
     let hdr_tr = Bytes.from_string("TR")
     let _ = a.send_with_fds(hdr_tr, fds_tr)?
-    let _ = unsafe {{ syscall(3, t1) }}
-    let _ = unsafe {{ syscall(3, t2) }}
-    let _ = unsafe {{ syscall(3, t3) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, t1) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, t2) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, t3) }}
     let rec_tr = b.recv_with_fds(64usize, 1usize)?
     var ti: USize = 0usize
     while ti < rec_tr.fds.len() {{
-      let _ = unsafe {{ syscall(3, rec_tr.fds[ti]) }}
+      let _ = unsafe {{ syscall(SYS_CLOSE, rec_tr.fds[ti]) }}
       ti += 1usize
     }}
     if rec_tr.fds.len() > 1usize || !rec_tr.cmsg_truncated {{
@@ -509,6 +526,30 @@ use std.proc (
   SignalFd, SignalInfo, sig_mask, kill_pid, ignore_sigpipe,
   SIGTERM, SIGKILL, SIGUSR1, SIGPIPE
 )
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_WRITE: Int = 64
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_WRITE: Int = 1
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_PIPE2: Int = 59
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_PIPE2: Int = 293
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_CLOSE: Int = 3
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_DUP3: Int = 24
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_DUP3: Int = 292
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_WAIT4: Int = 260
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_WAIT4: Int = 61
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_FCNTL: Int = 25
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_FCNTL: Int = 72
 {FD_HELPER}
 
 fn test_command_full(work_dir: String) io fails IoError -> Unit {{
@@ -630,7 +671,7 @@ fn test_command_full(work_dir: String) io fails IoError -> Unit {{
       }}
     }}
     /* Check zero unreaped zombie children (wait4(-1, NULL, WNOHANG, NULL) == -ECHILD (-10)) */
-    let zr = unsafe {{ syscall(61, -1, ptr_from_int(0usize), 1, ptr_from_int(0usize)) }}
+    let zr = unsafe {{ syscall(SYS_WAIT4, -1, ptr_from_int(0usize), 1, ptr_from_int(0usize)) }}
     if zr != -10 {{
       fail IoError(code: 1, message: "zombie child leaked after failed spawn! wait4=" + String.from_int(zr))
     }}
@@ -646,7 +687,7 @@ fn test_command_full(work_dir: String) io fails IoError -> Unit {{
         if e.code != 2 {{ fail IoError(code: 1, message: "expected ENOENT=2 for bad cwd") }}
       }}
     }}
-    let zr = unsafe {{ syscall(61, -1, ptr_from_int(0usize), 1, ptr_from_int(0usize)) }}
+    let zr = unsafe {{ syscall(SYS_WAIT4, -1, ptr_from_int(0usize), 1, ptr_from_int(0usize)) }}
     if zr != -10 {{
       fail IoError(code: 1, message: "zombie leaked after bad cwd")
     }}
@@ -672,15 +713,15 @@ fn test_command_full(work_dir: String) io fails IoError -> Unit {{
   /* Adversarial FD aliasing & stdio clobbering tests (Repro A, B, C) */
   if true {{
     /* Repro A: stdin_fd(1) + stdout_fd(2) + stderr_fd(1) */
-    let saved1 = unsafe {{ syscall(72, 1, 1030, 10) }}
-    let saved2 = unsafe {{ syscall(72, 2, 1030, 10) }}
+    let saved1 = unsafe {{ syscall(SYS_FCNTL, 1, 1030, 10) }}
+    let saved2 = unsafe {{ syscall(SYS_FCNTL, 2, 1030, 10) }}
     if saved1 < 0 || saved2 < 0 {{ fail IoError(code: 1, message: "save fd 1/2 failed") }}
     let f1 = TempFile.new("sweat-ra1")?
     let f2 = TempFile.new("sweat-ra2")?
     f1.write_string("FROM_FD1\\n")?
     f1.seek_start()?
-    let _ = unsafe {{ syscall(33, f1.as_raw_fd(), 1) }}
-    let _ = unsafe {{ syscall(33, f2.as_raw_fd(), 2) }}
+    let _ = unsafe {{ syscall(SYS_DUP3, f1.as_raw_fd(), 1, 0) }}
+    let _ = unsafe {{ syscall(SYS_DUP3, f2.as_raw_fd(), 2, 0) }}
     var ca = Command.new("/bin/sh")
     (inout ca).arg("-c")
     (inout ca).arg("read line; printf 'OUT:%s' \\"$line\\"; printf 'ERR:%s' \\"$line\\" >&2")
@@ -688,10 +729,10 @@ fn test_command_full(work_dir: String) io fails IoError -> Unit {{
     (inout ca).stdout_fd(2i32)
     (inout ca).stderr_fd(1i32)
     let ra_res = ca.spawn_child()
-    let _ = unsafe {{ syscall(33, saved1, 1) }}
-    let _ = unsafe {{ syscall(33, saved2, 2) }}
-    let _ = unsafe {{ syscall(3, saved1) }}
-    let _ = unsafe {{ syscall(3, saved2) }}
+    let _ = unsafe {{ syscall(SYS_DUP3, saved1, 1, 0) }}
+    let _ = unsafe {{ syscall(SYS_DUP3, saved2, 2, 0) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, saved1) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, saved2) }}
     var ch_a = ra_res?
     let st_a = (inout ch_a).wait()?
     if !st_a.success() {{ fail IoError(code: 1, message: "Repro A child failed") }}
@@ -702,10 +743,10 @@ fn test_command_full(work_dir: String) io fails IoError -> Unit {{
     }}
 
     /* Repro B: target file on fd 0 + stdin_pipe() + stdout_fd(0) + stderr_fd(0) */
-    let saved0 = unsafe {{ syscall(72, 0, 1030, 10) }}
+    let saved0 = unsafe {{ syscall(SYS_FCNTL, 0, 1030, 10) }}
     if saved0 < 0 {{ fail IoError(code: 1, message: "save fd 0 failed") }}
     let fb = TempFile.new("sweat-rb")?
-    let _ = unsafe {{ syscall(33, fb.as_raw_fd(), 0) }}
+    let _ = unsafe {{ syscall(SYS_DUP3, fb.as_raw_fd(), 0, 0) }}
     var cb = Command.new("/bin/sh")
     (inout cb).arg("-c")
     (inout cb).arg("read line; printf 'OUT:%s\\n' \\"$line\\"; printf 'ERR:%s\\n' \\"$line\\" >&2")
@@ -713,8 +754,8 @@ fn test_command_full(work_dir: String) io fails IoError -> Unit {{
     (inout cb).stdout_fd(0i32)
     (inout cb).stderr_fd(0i32)
     let rb_res = cb.spawn_child()
-    let _ = unsafe {{ syscall(33, saved0, 0) }}
-    let _ = unsafe {{ syscall(3, saved0) }}
+    let _ = unsafe {{ syscall(SYS_DUP3, saved0, 0, 0) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, saved0) }}
     var ch_b = rb_res?
     ch_b.write_stdin_str("PIPE_OK\\n")?
     (inout ch_b).close_stdin()
@@ -727,19 +768,19 @@ fn test_command_full(work_dir: String) io fails IoError -> Unit {{
     }}
 
     /* Repro C: inherited fd 0 + stdout_fd(0) (must NOT close inherited fd 0!) */
-    let saved0c = unsafe {{ syscall(72, 0, 1030, 10) }}
+    let saved0c = unsafe {{ syscall(SYS_FCNTL, 0, 1030, 10) }}
     if saved0c < 0 {{ fail IoError(code: 1, message: "save fd 0c failed") }}
     let fc = TempFile.new("sweat-rc")?
     fc.write_string("INHERIT_FD0\\n")?
     fc.seek_start()?
-    let _ = unsafe {{ syscall(33, fc.as_raw_fd(), 0) }}
+    let _ = unsafe {{ syscall(SYS_DUP3, fc.as_raw_fd(), 0, 0) }}
     var cc = Command.new("/bin/sh")
     (inout cc).arg("-c")
     (inout cc).arg("read line; printf 'GOT:%s' \\"$line\\"")
     (inout cc).stdout_fd(0i32)
     let rc_res = cc.spawn_child()
-    let _ = unsafe {{ syscall(33, saved0c, 0) }}
-    let _ = unsafe {{ syscall(3, saved0c) }}
+    let _ = unsafe {{ syscall(SYS_DUP3, saved0c, 0, 0) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, saved0c) }}
     var ch_c = rc_res?
     let st_c = (inout ch_c).wait()?
     if !st_c.success() {{ fail IoError(code: 1, message: "Repro C child failed") }}
@@ -761,15 +802,15 @@ fn test_signals() io fails IoError -> Unit {{
   ignore_sigpipe()?
   if true {{
     let fds = unsafe {{ std.rt.heap_alloc(8usize) }}
-    let _ = unsafe {{ syscall(293, fds, 524288) }}
+    let _ = unsafe {{ syscall(SYS_PIPE2, fds, 524288) }}
     let rfd_u = unsafe {{ std.rt.load_u32(fds, 0usize) }}
     let wfd_u = unsafe {{ std.rt.load_u32(fds, 4usize) }}
     unsafe {{ std.rt.heap_free(fds) }}
-    let _ = unsafe {{ syscall(3, to_i32(rfd_u)) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, to_i32(rfd_u)) }}
     let b = unsafe {{ std.rt.heap_alloc(4usize) }}
-    let wr = unsafe {{ syscall(1, to_i32(wfd_u), b, 4usize) }}
+    let wr = unsafe {{ syscall(SYS_WRITE, to_i32(wfd_u), b, 4usize) }}
     unsafe {{ std.rt.heap_free(b) }}
-    let _ = unsafe {{ syscall(3, to_i32(wfd_u)) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, to_i32(wfd_u)) }}
     if wr != -32 {{
       fail IoError(code: 1, message: "expected -EPIPE (-32) after ignore_sigpipe")
     }}
@@ -835,15 +876,24 @@ fn main() io -> Unit {{
 
 
 def test_can_write(sweat_bin, td):
-    print("\n=== std.fs.can_write — effective write access without opening the target ===")
+    print("\n=== std.fs access checks without opening the target ===")
     src = r'''module main
 
-use std.fs (can_write)
+use std.env (arg_count)
+use std.fs (can_execute, can_write)
 use std.io (println)
 use std.rt (heap_live_count)
 
 fn main() io {
   let before = heap_live_count()
+  assert can_execute(".") && can_execute("run") && can_execute("exec-link")
+  assert !can_execute("owned") && !can_execute("link") && !can_execute("loop")
+  assert !can_execute("") && !can_execute("run\0tail") && !can_execute("dangling")
+  if arg_count() > 1usize {
+    assert !can_write("owned")
+    assert heap_live_count() == before
+    return
+  }
   assert can_write(".") && can_write("owned") && can_write("link")
   assert can_write("pipe")
   assert !can_write("") && !can_write("missing") && !can_write("dangling")
@@ -863,6 +913,10 @@ fn main() io {
             with open(path, "wb") as f:
                 f.write(b"untouched")
         os.chmod(readonly, 0o400)
+        os.chmod(owned, 0o600)
+        with open(os.path.join(root, "run"), "wb") as f:
+            os.fchmod(f.fileno(), 0o700)
+        os.symlink("run", os.path.join(root, "exec-link"))
         os.symlink("owned", os.path.join(root, "link"))
         os.symlink("missing", os.path.join(root, "dangling"))
         os.symlink("loop", os.path.join(root, "loop"))
@@ -873,6 +927,13 @@ fn main() io {
         check(result.returncode == 0 and result.stdout.strip() == expected,
               "effective permissions, FIFO, symlinks, NUL rejection and heap balance",
               result.stdout + result.stderr)
+        if shutil.which("strace"):
+            for err in ("ENOSYS", "EPERM"):
+                result = run_cmd(["strace", "-qq", "-e", "trace=faccessat2",
+                                  "-e", f"inject=faccessat2:error={err}", exe, "restricted"],
+                                 cwd=root, timeout=5)
+                check(result.returncode == 0 and err in result.stderr,
+                      f"only execute checks fall back on faccessat2 {err}", result.stderr)
         with open(owned, "rb") as f:
             check(f.read() == b"untouched" and not os.path.lexists(os.path.join(root, "missing")),
                   "the probe neither truncates nor creates files")
@@ -913,13 +974,37 @@ use std.os (
   netlink_list_interfaces, parse_netlink_rtm_newlink, interface_ipv4, interface_ipv4_cidr,
   IFF_TUN, IFF_TAP, IFF_NO_PI, TUNSETIFF
 )
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_OPENAT: Int = 56
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_OPENAT: Int = 257
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_NEWFSTATAT: Int = 79
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_NEWFSTATAT: Int = 262
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_UNLINKAT: Int = 35
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_UNLINKAT: Int = 263
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_CLOSE: Int = 57
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_CLOSE: Int = 3
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const SYS_FCNTL: Int = 25
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const SYS_FCNTL: Int = 72
+@cfg(all(target_arch = "aarch64", not(target_os = "linux")))
+const ST_MODE_OFF: USize = 16usize
+@cfg(not(all(target_arch = "aarch64", not(target_os = "linux"))))
+const ST_MODE_OFF: USize = 24usize
 {FD_HELPER}
 
 fn stat_mode_perm(path: String) io fails IoError -> U32 {{
   let cp = unsafe {{ cstr_alloc(path) }}
   let sb = unsafe {{ heap_alloc(144usize) }}
-  let r = unsafe {{ syscall(262, -100, cp, sb, 256) }}
-  let m = unsafe {{ load_u32(sb, 24usize) }}
+  let r = unsafe {{ syscall(SYS_NEWFSTATAT, -100, cp, sb, 256) }}
+  let m = unsafe {{ load_u32(sb, ST_MODE_OFF) }}
   unsafe {{
     heap_free(cp)
     heap_free(sb)
@@ -1063,18 +1148,18 @@ fn test_flock_mmap_poll_timers() io fails IoError -> Unit {{
   if true {{
     let tf = TempFile.new("sweat-flk")?
     let cp = unsafe {{ cstr_alloc(tf.path()) }}
-    let fd2 = unsafe {{ syscall(257, -100, cp, 2 | 524288, 0) }}
+    let fd2 = unsafe {{ syscall(SYS_OPENAT, -100, cp, 2 | 524288, 0) }}
     unsafe {{ heap_free(cp) }}
     if fd2 < 0 {{ fail IoError(code: 0 - fd2, message: "reopen for flock failed") }}
     flock_fd(tf.as_raw_fd(), LOCK_EX | LOCK_NB)?
     match flock_fd(to_i32(fd2), LOCK_EX | LOCK_NB) {{
       .ok(_) {{
-        let _ = unsafe {{ syscall(3, fd2) }}
+        let _ = unsafe {{ syscall(SYS_CLOSE, fd2) }}
         fail IoError(code: 1, message: "second LOCK_EX|LOCK_NB should fail EWOULDBLOCK")
       }}
       .err(e) {{
         if e.code != 11 {{
-          let _ = unsafe {{ syscall(3, fd2) }}
+          let _ = unsafe {{ syscall(SYS_CLOSE, fd2) }}
           fail IoError(code: 1, message: "expected EWOULDBLOCK=11")
         }}
       }}
@@ -1082,7 +1167,7 @@ fn test_flock_mmap_poll_timers() io fails IoError -> Unit {{
     flock_fd(tf.as_raw_fd(), LOCK_UN)?
     flock_fd(to_i32(fd2), LOCK_EX | LOCK_NB)?
     flock_fd(to_i32(fd2), LOCK_UN)?
-    let _ = unsafe {{ syscall(3, fd2) }}
+    let _ = unsafe {{ syscall(SYS_CLOSE, fd2) }}
   }}
 
   /* mmap_anon + madvise_dontneed + munmap_raw */
@@ -1338,7 +1423,7 @@ fn test_fs_meta_and_temp(sent_file: String, sent_dir: String) io fails IoError -
     let td_swap = TempDir.new("sweat-td-swap")?
     swap_path = td_swap.path()
     let cp_s = unsafe {{ cstr_alloc(swap_path) }}
-    let _ = unsafe {{ syscall(263, -100, cp_s, 512) }}
+    let _ = unsafe {{ syscall(SYS_UNLINKAT, -100, cp_s, 512) }}
     unsafe {{ heap_free(cp_s) }}
     symlink(sent_dir, swap_path)?
   }}

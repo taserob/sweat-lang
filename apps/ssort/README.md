@@ -7,30 +7,53 @@ A final record without LF receives one. Embedded NULs and CRs are data.
 ```sh
 build/ssort -S8M log.keys | build/suniq -c
 build/ssort -ru -- old.keys new.keys
+build/ssort --stable -t, -k2,2n first.csv second.csv
 ```
 
-Use `-r` to reverse the ordering, `-u` to emit each key once, `-n` for numeric
-ordering, `-f` for ASCII case-folding, `-t SEP` and `-k SPEC` for field/key
+Use `-r` to reverse the ordering, `-u` to keep the first input record for each
+distinct key, `-n` for numeric ordering, `-f` for ASCII case-folding,
+`-t SEP` and `-k SPEC` for field/key
 selection, `-o FILE` for output redirection, and `--parallel=N` / `-j N` for
-multi-threaded parallel chunk sort and merge (enabled automatically within
-memory bounds). The default preserves duplicates. Full locale collation is
+parallel sorting (enabled automatically within memory bounds).
+The default preserves duplicates. Full locale collation is
 outside this subset.
+
+`-s` or `--stable` preserves the input order of records whose keys compare
+equal. This works with `-r`, across files in argument order and when merging
+temporary runs. In the example above, rows with the same numeric value in
+column two stay in input order. Add `-u` to retain just the first such row.
+By default, the full record breaks ties. The separator is literal and there
+is no CSV quoting or header handling.
+
+An explicit key inherits `-n`, `-f` and `-r` when it has no modifiers.
+For example, `-r -k1,1n` orders the first field numerically in ascending
+order and breaks ties by reversing the whole-line comparison. Character
+positions count leading spaces and tabs. Attach `b` to the start or end
+position to skip blanks at that endpoint, as in `-k2.1b,2.3b`.
 
 ## Memory and disk
 
 `-S` accepts a positive byte count with an optional binary `K` or `M` suffix.
-The default is `64M`. Each distinct key in a chunk costs an estimated 144 bytes
-plus the key length. Repeats increment a counter. The target excludes buffer
-space, allocator overhead and oversized records. A whole record must fit in
-memory. The hash table adds work on inputs with mostly distinct records.
+The default is `64M`. A chunk includes the input bytes and a 16-byte index
+entry per record, including repeats. The same target applies to keyed,
+numeric and case-insensitive sorts. Allow extra memory for I/O buffers,
+allocation growth, worker stacks and oversized records. A whole record
+must fit in memory. A keyed sort caches the selected field span in the
+index. The same space can hold a short text key or the leading digits of
+a decimal. When those digits tie, the sorter compares any remaining digits
+at full precision. Already ordered chunks skip sorting. For byte ordering,
+workers sort disjoint ranges in place. Keyed sorts divide the same worker
+budget between partitions. Each byte bucket partition uses two 8 KiB arrays and
+can subdivide an oversized bucket once. Each candidate prefix is checked
+against the actual bytes, including embedded NULs.
 
 Choose a writable, disk-backed `TMPDIR` for large jobs, especially when
-`/tmp` is memory-backed. The program creates a temporary directory even for
-small inputs. It writes sorted chunks and merges pairs, keeping at most one
-run per level and using two readers per merge. Allow about twice the
+`/tmp` is memory-backed. Once a chunk reaches the target the program
+writes sorted chunks to a temporary directory. It merges groups of 16
+runs at each level in input order. Allow about twice the
 LF-terminated input size in scratch space. Small budgets increase merge passes.
 
-## Local measurements
+## Historical local measurements
 
 Linux x86-64 release build, C locale, median of three timed runs after a
 warmup with output discarded. The input was 150,000 LF-terminated keys

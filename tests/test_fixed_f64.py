@@ -104,10 +104,11 @@ fn main() io {
 """
 
 
-def reference():
-    def bits(value):
-        return struct.unpack("=Q", struct.pack("=d", value))[0]
+def bits(value):
+    return struct.unpack("=Q", struct.pack("=d", value))[0]
 
+
+def reference():
     step = 0.007
     for n in range(-3, 19):
         a = [0.75, 1.25, 1.5, 3.0, 0.0, 0.0, 0.0, 0.0]
@@ -182,7 +183,36 @@ fn main() io {
 """
 
 
-def check(compiler, root, source, packed=None, trap=None, wide=None):
+ROWS = """
+struct Point {
+  x: F64
+  y: F64
+  z: F64
+
+  fn project(ref q: Point) -> F64 { self.x * q.x + self.y * q.y + self.z * q.z }
+  fn square -> F64 { self.x * self.x + self.y * self.y + self.z * self.z }
+}
+
+fn total(ref pts: List[Point], ref q: Point, lo: USize, hi: USize) -> F64 {
+  var acc = -0.0
+  for i in lo..hi { acc += pts[i].project(q) + pts[i].square() }
+  acc
+}
+
+fn main() io {
+  var pts = List[Point]()
+  let values = [1.0, -1.0, -0.0, 0.25, 1.0e-200, f64_from_bits(1u64),
+                f64_from_bits(0x7ff0000000000000u64), f64_from_bits(0x7ff8000000000007u64)]
+  for i in 0usize..8usize { pts.push(Point(x: values[i], y: values[i % 2usize], z: 1.0)) }
+  let q = Point(x: 1.0e20, y: -1.0e20, z: 1.0)
+  for lo in 0usize..9usize {
+    for hi in 0usize..9usize { println("{f64_bits(total(pts, q, lo, hi))}") }
+  }
+}
+"""
+
+
+def check(compiler, root, source, packed=None, trap=None, wide=None, ops=("sqrtpd", "divpd")):
     src, exe = root / "main.swt", root / "fixed"
     src.write_text(HEADER + source)
     outputs = []
@@ -191,7 +221,7 @@ def check(compiler, root, source, packed=None, trap=None, wide=None):
                         *extra, "-o", exe], check=True, timeout=45)
         asm = subprocess.check_output(["objdump", "-d", exe], text=True, timeout=20)
         if packed is not None:
-            for op in ("sqrtpd", "divpd"):
+            for op in ops:
                 present = bool(re.search(rf"\b{op}\b", asm))
                 assert present == (packed and not extra), (op, extra, present)
         if wide is not None:
@@ -203,7 +233,7 @@ def check(compiler, root, source, packed=None, trap=None, wide=None):
         else:
             assert run.returncode == 0 and run.stdout, (extra, run)
         outputs.append(run.stdout.splitlines())
-        if wide and not extra:
+        if (wide or packed) and not extra and not trap:
             qemu = shutil.which("qemu-x86_64") or shutil.which("qemu-x86_64-static")
             if qemu:
                 for cpu in ("Haswell", "Nehalem"):
@@ -225,6 +255,14 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         assert check(args.compiler, root, PAIRS, True) == list(reference())
+        ops = ("movhpd", "mulpd", "addpd")
+        rows = check(args.compiler, root, ROWS, True, ops=ops)
+        assert rows[2] == str(bits(8.0))
+        assert check(args.compiler, root, ROWS.replace(".square()", ".square"), True, ops=ops) == rows
+        regrouped = ROWS.replace("self.y * q.y + self.z * q.z", "(self.y * q.y + self.z * q.z)")
+        assert check(args.compiler, root, regrouped, False, ops=ops)[2] == str(bits(6.0))
+        check(args.compiler, root, ROWS.replace("hi in 0usize..9usize", "hi in 9usize..10usize"),
+              True, "bounds", ops=ops)
         check(args.compiler, root, TRIPLES, wide=True)
         check(args.compiler, root, TRIPLES.replace("a[k + 2usize] -= z", "a[k + 1usize] -= z"), wide=False)
         check(args.compiler, root, SPECIAL, True)

@@ -1,6 +1,7 @@
 """Compare native summaries with a full sort, optionally time a baseline package."""
 
 import argparse
+from fractions import Fraction
 import json
 import math
 from pathlib import Path
@@ -85,20 +86,16 @@ def number(x):
 def reference(values):
     if not values or not all(map(math.isfinite, values)):
         return None
-    # Preserve the native compensated summation order, even for cancellation.
-    total = correction = 0.0
-    for value in values:
-        adjusted = value - correction
-        updated = total + adjusted
-        correction = (updated - total) - adjusted
-        total = updated
-    if not math.isfinite(total):
+    # Use an independent high-accuracy reference on these fixtures.
+    try:
+        total = math.fsum(values)
+    except OverflowError:
         return None
     ordered = sorted(values)
     n = len(values)
     middle = ordered[n // 2]
     if n % 2 == 0:
-        middle = ordered[n // 2 - 1] * 0.5 + middle * 0.5
+        middle = float((Fraction(ordered[n // 2 - 1]) + Fraction(middle)) / 2)
     return (n, total, total / n, middle, ordered[(95 * n + 99) // 100 - 1],
             ordered[0], ordered[-1])
 
@@ -108,7 +105,10 @@ def cases():
     high = float.fromhex('0x1.fffffffffffffp1023')
     tiny = math.ulp(0.0)
     yield from ([], [high], [high, high], [-high, -high], [-high, high],
-                [tiny, tiny], [1e16, 1.0, 1.0, -1e16], [-0.0, 0.0, -0.0])
+                [tiny, tiny], [1e16, 1.0, 1.0, -1e16], [-0.0, 0.0, -0.0],
+                [1e16, 1.0, -1e16], [1.0, 1e100, 1.0, -1e100],
+                [tiny, 5 * tiny], [-tiny, -tiny], [-3.0 * 2**970, high],
+                [-high, high * 0.625, high * 0.625, high * 0.625])
     for invalid in (math.inf, -math.inf, math.nan):
         yield [invalid]
         yield [2.0, 5.0, 0.0, invalid]
@@ -191,9 +191,14 @@ def main():
         compiler = opts.compiler.resolve()
         package = ROOT / 'packages/charts'
         release = ('--release', '--strip')
+        # Numeric comparison treats the two signs of zero as equal.
+        ties = work / 'ties.txt'
+        prepare(ties, [(0, [-0.0] * 10 + [-1.0] + [0.0] * 9)])
         for name, flags in [('debug', ('--no-opt', '--features', 'leak-check')), ('release', release)]:
             exe = build(compiler, work, package, name, flags)
             run(exe, fixture, expected)
+            row = subprocess.check_output([exe, ties], text=True, timeout=60).split()
+            assert list(map(int, row[3:5])) == [bits(0.0), bits(-0.0)]
         print(f'{len(expected)} chart summary cases passed in debug and release builds')
         if opts.benchmark or opts.baseline:
             programs = {'candidate': exe}

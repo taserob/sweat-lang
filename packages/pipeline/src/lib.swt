@@ -51,9 +51,17 @@ pub struct Pipeline[T] {
   writable: AtomicInt
 }
 
+// A transfer moves at most one full ring. Each batch visits at most two
+// contiguous runs and commit advances the cursor just once.
 @inline(always)
-fn advance(pos: USize, capacity: USize) -> USize {
-  if pos + 1usize == capacity { 0usize } else { pos + 1usize }
+fn advance(pos: USize, n: USize, capacity: USize) -> USize {
+  let remaining = capacity - pos
+  if n < remaining { pos + n } else { n - remaining }
+}
+
+@inline(always)
+fn prefix_len(requested: USize, available: USize) -> USize {
+  if requested < available { requested } else { available }
 }
 
 // Overwriting a value of an arbitrary type can release the last reference
@@ -68,34 +76,54 @@ fn direct_write[T]() -> Bool {
   }
 }
 
+@inline(always)
+fn pop_slot[T](ref slot: Box[Option[T]]) -> T {
+  let item = slot.get() else panic("pipeline slot unexpectedly empty")
+  slot.set(Option.none)
+  item
+}
+
 fn signal(ref sequence: AtomicInt, count: Int) io -> Unit {
   let _ = sequence.fetch_add(1)
   sequence.futex_wake(count)
 }
 
-// Success returns with the mutex held until the caller commits one slot.
-// On failure there is no reservation. Registration and sampling the wakeup
-// generation happen under the predicate lock, closing the check-to-wait race.
-fn acquire(ref state: SyncMutex[State], ref sequence: AtomicInt, sending: Bool, wait: Wait) io fails PipeError -> State {
+// Each transfer holds the lock from its first state read through commit.
+// Only a blocked transfer releases it and needs to read the state again.
+fn lock_queue(ref state: SyncMutex[State], ref wait: Wait) -> Bool {
+  match wait {
+    .immediate { state.try_lock() }
+    _ {
+      state.lock()
+      true
+    }
+  }
+}
+
+@inline(always)
+fn can_send(ref s: State) -> Bool {
+  !s.stats.closed && s.stats.queued < s.stats.capacity
+}
+
+// Receivers may drain a closed pipe. Cancellation closes and empties
+// it under the lock before releasing the remaining slots.
+@inline(always)
+fn can_recv(ref s: State) -> Bool {
+  s.stats.queued != 0usize
+}
+
+// Called with the lock held when the operation cannot proceed. Register
+// and sample the wakeup generation before unlocking. A successful return
+// leaves the lock held so the transfer can commit the waiter decrement.
+fn wait_ready(ref state: SyncMutex[State], ref sequence: AtomicInt, sending: Bool, ref wait: Wait, inout s: State) io fails PipeError -> Unit {
   var waited = false
   loop {
-    match wait {
-      .immediate { if !state.try_lock() { fail PipeError.would_block } }
-      _ { state.lock() }
-    }
-    var s = state.get()
-    if waited {
-      if sending { s.stats.waiting_senders -= 1usize }
-      else { s.stats.waiting_receivers -= 1usize }
-    }
-    if s.stats.cancelled || (s.stats.closed && (sending || s.stats.queued == 0usize)) {
-      state.set(s)
+    if s.stats.closed {
+      if waited { state.set(s) }
       state.unlock()
       if s.stats.cancelled { fail PipeError.cancelled }
       fail PipeError.closed
     }
-    if sending && s.stats.queued < s.stats.capacity { return s }
-    if !sending && s.stats.queued > 0usize { return s }
     match wait {
       .immediate {
         state.unlock()
@@ -128,19 +156,30 @@ fn acquire(ref state: SyncMutex[State], ref sequence: AtomicInt, sending: Bool, 
       .forever { sequence.futex_wait(expected) }
       .immediate { panic("unreachable wait") }
     }
+    state.lock()
+    s = state.get()
+    if sending { s.stats.waiting_senders -= 1usize }
+    else { s.stats.waiting_receivers -= 1usize }
+    if (sending && can_send(s)) || (!sending && can_recv(s)) { return }
   }
 }
 
-// Each slot made available can satisfy one opposite waiter. Batch
-// transfers use one wake syscall, bounded by the number of slots moved.
+// Waiters register only while their side is blocked. If a lone waiter
+// already had room or data, the transition to ready already scheduled
+// its wake. For multiple waiters keep waking up to one per slot moved.
 fn commit(ref state: SyncMutex[State], ref sequence: AtomicInt, inout s: State, sending: Bool, n: USize) io -> Unit {
   var wake = s.stats.waiting_senders
+  let occupied = s.stats.queued
   if sending {
+    s.tail = advance(s.tail, n, s.stats.capacity)
     s.stats.sent += to_u64(n)
     s.stats.queued += n
     if s.stats.queued > s.stats.peak { s.stats.peak = s.stats.queued }
     wake = s.stats.waiting_receivers
+    if wake == 1usize && occupied != 0usize { wake = 0usize }
   } else {
+    if wake == 1usize && occupied != s.stats.capacity { wake = 0usize }
+    s.head = advance(s.head, n, s.stats.capacity)
     s.stats.received += to_u64(n)
     s.stats.queued -= n
   }
@@ -154,10 +193,9 @@ fn commit(ref state: SyncMutex[State], ref sequence: AtomicInt, inout s: State, 
 impl[T] Pipeline[T] {
   pub fn new(capacity: USize) -> Pipeline[T] {
     if capacity == 0usize { panic("pipeline requires at least one slot") }
-    var slots: List[Box[Option[T]]] = List.empty()
+    var slots: List[Box[Option[T]]] = List.with_capacity(capacity)
     for _ in 0usize..capacity {
-      let empty: Option[T] = Option.none
-      (inout slots).push(Box.new(empty))
+      (inout slots).push(Box.new(Option.none))
     }
     let stats = PipelineStats(
       capacity: capacity, queued: 0usize, peak: 0usize,
@@ -178,24 +216,18 @@ impl[T] Pipeline[T] {
   }
 
   fn put(ref self, value: T, wait: Wait) io fails PipeError -> Unit {
-    var s = acquire(self.state, self.writable, true, wait)?
+    if !lock_queue(self.state, wait) { fail PipeError.would_block }
+    var s = self.state.get()
+    if !can_send(s) { wait_ready(self.state, self.writable, true, wait, inout s)? }
     self.slots[s.tail].set(Option.some(value))
-    s.tail = advance(s.tail, s.stats.capacity)
     commit(self.state, self.readable, inout s, true, 1usize)
   }
 
-  @inline(always)
-  fn pop_slot(ref self, inout s: State) -> T {
-    let item = self.slots[s.head].get() else panic("pipeline slot unexpectedly empty")
-    let empty: Option[T] = Option.none
-    self.slots[s.head].set(empty)
-    s.head = advance(s.head, s.stats.capacity)
-    item
-  }
-
   fn take(ref self, wait: Wait) io fails PipeError -> T {
-    var s = acquire(self.state, self.readable, false, wait)?
-    let item = self.pop_slot(inout s)
+    if !lock_queue(self.state, wait) { fail PipeError.would_block }
+    var s = self.state.get()
+    if !can_recv(s) { wait_ready(self.state, self.readable, false, wait, inout s)? }
+    let item = pop_slot(self.slots[s.head])
     commit(self.state, self.writable, inout s, false, 1usize)
     item
   }
@@ -203,13 +235,21 @@ impl[T] Pipeline[T] {
   fn put_many(ref self, ref values: List[T], offset: USize, wait: Wait) io fails PipeError -> USize {
     if offset > values.len() { fail PipeError.invalid_range }
     if offset == values.len() { return 0usize }
-    var s = acquire(self.state, self.writable, true, wait)?
+    if !lock_queue(self.state, wait) { fail PipeError.would_block }
+    var s = self.state.get()
+    if !can_send(s) { wait_ready(self.state, self.writable, true, wait, inout s)? }
     let free = s.stats.capacity - s.stats.queued
-    var n = values.len() - offset
-    if n > free { n = free }
-    for i in 0usize..n {
-      self.slots[s.tail].set(Option.some(values[offset + i]))
-      s.tail = advance(s.tail, s.stats.capacity)
+    let n = prefix_len(values.len() - offset, free)
+    var moved = 0usize
+    var tail = s.tail
+    while moved < n {
+      let count = prefix_len(n - moved, s.stats.capacity - tail)
+      let start = offset + moved
+      for i in 0usize..count {
+        self.slots[tail + i].set(Option.some(values[start + i]))
+      }
+      moved += count
+      tail = 0usize
     }
     commit(self.state, self.readable, inout s, true, n)
     n
@@ -217,26 +257,32 @@ impl[T] Pipeline[T] {
 
   fn take_many(ref self, inout items: List[T], limit: USize, wait: Wait) io fails PipeError -> USize {
     if limit == 0usize { fail PipeError.invalid_range }
-    var s = acquire(self.state, self.readable, false, wait)?
-    var n = s.stats.queued
-    if n > limit { n = limit }
-    if items.is_empty() {
-      for _ in 0usize..n {
-        let item = self.pop_slot(inout s)
-        (inout items).push(item)
+    if !lock_queue(self.state, wait) { fail PipeError.would_block }
+    var s = self.state.get()
+    if !can_recv(s) { wait_ready(self.state, self.readable, false, wait, inout s)? }
+    let n = prefix_len(limit, s.stats.queued)
+    // Reserve only the available prefix and defer replacing caller-owned
+    // resources until commit unlocks the queue. Their cleanup may reenter.
+    let direct = !items.is_empty() && direct_write.[T]()
+    var incoming: List[T] = if direct { List.empty() } else { List.with_capacity(n) }
+    var moved = 0usize
+    var head = s.head
+    while moved < n {
+      let count = prefix_len(n - moved, s.stats.capacity - head)
+      if direct {
+        for i in 0usize..count { items[moved + i] = pop_slot(self.slots[head + i]) }
+      } else {
+        for i in 0usize..count { (inout incoming).push(pop_slot(self.slots[head + i])) }
       }
-    } else if direct_write.[T]() {
-      for i in 0usize..n { items[i] = self.pop_slot(inout s) }
-    } else {
-      // A displaced resource may call back into this pipe from Drop.
-      // Stage only the live prefix and commit before running user code.
-      var incoming: List[T] = List.empty()
-      for _ in 0usize..n { (inout incoming).push(self.pop_slot(inout s)) }
-      commit(self.state, self.writable, inout s, false, n)
-      for i in 0usize..n { items[i] = incoming[i] }
-      return n
+      moved += count
+      head = 0usize
     }
     commit(self.state, self.writable, inout s, false, n)
+    if direct { return n }
+    if items.is_empty() { items = incoming }
+    else {
+      for i in 0usize..n { items[i] = incoming[i] }
+    }
     n
   }
 
@@ -331,9 +377,8 @@ impl[T] Pipeline[T] {
     // Cancellation grants exclusive ownership of the remaining slots.
     // Release their contents after unlocking so cleanup never stalls waiters.
     for _ in 0usize..drop_count {
-      let empty: Option[T] = Option.none
-      self.slots[s.head].set(empty)
-      s.head = advance(s.head, s.stats.capacity)
+      self.slots[s.head].set(Option.none)
+      s.head = advance(s.head, 1usize, s.stats.capacity)
     }
   }
 

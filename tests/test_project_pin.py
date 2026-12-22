@@ -44,6 +44,16 @@ class ProjectPin(unittest.TestCase):
             for bad in ("", "../bin", "/tmp/other", "nightly\nother", "a" * 65, "a\0b"):
                 nearer.write_text(bad)
                 self.assertIn("invalid toolchain", run("--version", code=2))
+            nearer.unlink()
+            for target in (pin, root / "missing"):
+                nearer.symlink_to(target)
+                self.assertIn("expected a regular file", run("--version", code=2))
+                nearer.unlink()
+            nearer.mkdir()
+            env["SWEAT_IGNORE_PIN_OTHER"] = "1"
+            for setting in ("", "0", "10", "1=2"):
+                env["SWEAT_IGNORE_PIN"] = setting
+                self.assertIn("expected a regular file", run("--version", code=2))
             env["SWEAT_IGNORE_PIN"] = "1"
             self.assertEqual(run("--version"), version)
 

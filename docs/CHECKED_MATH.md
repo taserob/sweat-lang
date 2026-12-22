@@ -65,13 +65,13 @@ solver result fails the run.
 
 These are proofs about the arithmetic models. They assume two’s-complement
 wrapping, arithmetic right shifts and the usual quotient and remainder laws.
-The proof suite also compiles a tiny program for each of 62 divisors and
+The proof suite also compiles a tiny program for each of 65 divisors and
 checks the actual x86-64 multiply, shift and remainder instruction sequences.
-It reads the signed multiplier and shift from each binary and proves that the
-modeled sequence truncates toward zero for every signed 64-bit dividend.
-It rejects unknown sequences. This covers the tested lowering under the
-modeled x86-64 instruction semantics. It does not establish correctness of
-the entire compiler or every possible divisor.
+It reads the multiplier, shifts and adjustments from each binary and proves
+the quotient and remainder for every signed and unsigned 64-bit dividend.
+It rejects unknown sequences. The proof covers those divisors under the
+modeled x86-64 instruction semantics. The AArch64 checks execute the same
+boundary cases against a Python reference.
 
 ## Verification and cost
 
@@ -90,10 +90,15 @@ checks heap allocation counts around the seven arithmetic calls.
 On optimized x86-64, a direct checked operation on simple operands followed
 by `.unwrap_or(integer_literal)` can use arithmetic flags and conditional
 moves. Adjacent local bindings of checked division and remainder on the
-same variables can share one guarded IDIV. The compiler also uses a
-multiply and shift for division or remainder by a positive, non-power-of-two
-`Int` constant through 2,147,483,647. The tests cover 17,050 constant
-quotient and remainder pairs, both fallback paths and separate Option values.
+same variables can share one guarded IDIV. On x86-64 and AArch64, the compiler
+can replace division and remainder by positive, non-power-of-two constants
+through 2,147,483,647 with a multiply and shift. Both targets use the same
+reciprocal calculation for signed 64-bit and unsigned integer types.
+For some full-width unsigned inputs, the calculation needs an extra bit.
+For an even divisor, the compiler can first shift the dividend right by one.
+For an odd divisor, it averages the high product and the dividend without
+overflow. The tests cover 41,192 quotient and remainder pairs per native
+target, including divisors that still use ordinary division.
 
 Run the benchmark pinned to one available CPU, for example
 `taskset -c 7 python3 tests/test_checked_math.py --compiler build/sweat-stage2 --bench`.

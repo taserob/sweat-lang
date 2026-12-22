@@ -1073,8 +1073,12 @@ def test_package_visibility(td):
                "pub fn item() -> Item { Item(value: 7) }\n"
                "pub(pkg) fn within() -> Int { item().value }\n"
                "impl Item { pub(pkg) fn local_value(ref self) -> Int { self.value } }\n"
+               "pub struct Callback { pub(pkg) run: fn() -> Int }\n"
+               "pub fn callback() -> Callback { Callback(run: within) }\n"
                "pub struct Holder[T] { pub value: T }\n"
-               "impl[T] Holder[T] { pub(pkg) fn get(ref self) -> T { self.value } }\n"
+               "impl[T] Holder[T] { pub(pkg) fn get(ref self) -> T { self.value }\n"
+               "  pub(pkg) fn local(x: T) -> Self { Self(value: x) }\n"
+               "  pub fn make(x: T) -> Self { Self(value: x) } }\n"
                "pub trait Readable { pub(pkg) fn read(ref self) -> Int }\n"
                "impl Readable for Item { fn read(ref self) -> Int { self.value } }\n")
     write_text(os.path.join(provider, "src/internal.swt"),
@@ -1089,10 +1093,15 @@ def test_package_visibility(td):
         ("re-export of restricted item", "use provider.internal (sibling)", "sibling()", False),
         ("transitive re-export of restricted binding", "use provider.api (factory)", "factory().value", False),
         ("field read", "use provider (item)", "item().value", False),
+        ("field call", "use provider (callback)", "(callback().run)()", False),
         ("field construction", "use provider (Item)", "Item(value: 1).value", False),
         ("method", "use provider (item)", "item().local_value()", False),
         ("property method", "use provider (item)", "item().local_value", False),
         ("generic method", "use provider (Holder)", "Holder.[Int](value: 1).get()", False),
+        ("generic static method", "use provider (Holder)", "Holder.local(1)", False),
+        ("explicit static method", "use provider (Holder)", "Holder.local.[Int](1)", False),
+        ("imported static method", "use provider (Holder as H)", "H.make(3).value", True),
+        ("qualified generic method", "use provider\nfn chosen() -> provider.Holder[U8] { provider.Holder.make(3) }", "chosen().value", True),
         ("trait method", "use provider (Readable, item)", "item().read()", False),
         ("dynamic trait property", "use provider (Readable, item)\nfn read_it(v: dyn Readable) -> Int { v.read }", "read_it(item())", False),
         ("public re-export and package-local accesses", "use provider.api (legal)", "legal()", True),
@@ -1101,10 +1110,82 @@ def test_package_visibility(td):
         write_text(os.path.join(client, "src/main.swt"),
                    f"module client.main\n{imports}\nfn main() {{ let _ = {expr} }}\n")
         result = run_cmd([SWEAT, "check", client, "--json"])
-        code = "E0412" if name in {"qualified access", "method", "property method", "generic method", "trait method", "dynamic trait property"} else "E0401"
+        code = "E0412" if name in {
+            "qualified access", "method", "property method", "generic method", "generic static method",
+            "explicit static method", "trait method", "dynamic trait property",
+        } else "E0401"
         denied = result.returncode == 1 and has_diag_code(result.stderr, code)
         check(result.returncode == 0 if allowed else denied,
               f"package visibility for {name}", result.stderr)
+
+
+def test_static_method_inference(td):
+    path = os.path.join(td, "static_methods.swt")
+    decl = """module static_methods
+use std.core (Slice)
+trait Allowed {}
+struct Cell[T] { x: T }
+impl[A] Cell[A] {
+  pub fn make(x: A) -> Self { Self(x: x) }
+  pub fn copy(v: Self) -> Self { v }
+  pub fn get(ref self) -> A { self.x }
+  pub fn with_list(x: A, values: List[A]) -> Self { Self(x: values.get(0usize).unwrap_or(x)) }
+  pub fn noop() {}
+  pub fn note(x: A) io -> Self { Self(x: x) }
+  pub fn checked(x: A) -> Self where A: Allowed { Self(x: x) }
+  pub fn apply(x: A, f: fn(A) -> A) -> Self { Self(x: f(x)) }
+}
+impl[E] Cell[E] { pub fn recover(f: fn() fails E -> Int) -> Int { f() else { 0 } } }
+impl[B: Allowed] Cell[B] { pub fn guarded(x: B) -> Self { Self(x: x) } }
+impl[B] Cell[List[B]] { pub fn one(x: B) -> Self { Self(x: List.from([x])) } }
+struct Pair[L,R] { first: L, second: R }
+impl[X,Y] Pair[Y,X] {
+  pub fn flip(x: X, y: Y) -> Self { Self(first: y, second: x) }
+}
+"""
+    write_text(path, decl + """fn checked() fails Bool -> Int { 7 }
+fn next(inout n: Int) -> Int { n += 1; n }
+fn main() {
+  let xs = List.from([1, 2, 3])
+  let all = Slice.all(xs)
+  let part = Slice.from_list(xs, 0usize, 2usize)
+  assert all.len() == 3usize && part.len() == 2usize
+  assert Slice.all.[Int](xs).len() == Slice.[Int].all(xs).len()
+  let known: Cell[U8] = Cell.make(1)
+  assert known.x == 1u8 && Cell.make.[U8](2).x == 2u8
+  assert Cell.copy(known).x == 1u8
+  assert Cell.one(3).x[0] == 3
+  assert Cell.recover(checked) == 7
+  assert Cell.with_list(7, List.empty()).get() == 7
+  assert Cell.apply(3, fn(x: Int) -> Int { x + 2 }).x == 5
+  let mixed = Pair.flip(4, true)
+  assert mixed.first && mixed.second == 4
+  var count = 0
+  let pair = Pair.flip(next(inout count), next(inout count))
+  assert count == 2 && pair.first == 2 && pair.second == 1
+}
+""")
+    result = run_cmd([SWEAT, "run", path, "--json"])
+    check(result.returncode == 0, "static methods infer impl parameters in receiver order", result.stderr)
+    for code, body, extra in [
+        ("E0630", "Cell.noop()", ""),
+        ("E0601", "let _ = Cell.make()", ""),
+        ("E0601", "let _ = Cell.get(3)", ""),
+        ("E0601", "let _ = Cell.make.[Int,Int](3)", ""),
+        ("E0601", "let _ = Cell.make.[Bool](3)", ""),
+        ("E0601", "let x: Cell[Bool] = Cell.make(3)", ""),
+        ("E0610", "let _ = Cell.guarded(3)", ""),
+        ("E0610", "let _ = Cell.checked(3)", ""),
+        ("E0801", "let _ = Cell.note(3)", ""),
+        ("E1044", "let r = R(n: 1); let _ = Cell.make(r); let _ = r",
+         "struct R { n: Int }\nimpl Drop for R { fn drop(inout self) {} }"),
+        ("E0640", "let _ = Cell.make(3)", "impl[T] Cell[List[T]] { pub fn make(x: T) -> Self { Self(x: List.from([x])) } }"),
+        ("E0640", "let _ = Cell.make(3)", "impl Cell[Int] { pub fn make(x: Int) -> Self { Self(x: x) } }"),
+    ]:
+        write_text(path, decl + extra + "\nfn main() { " + body + " }\n")
+        result = run_cmd([SWEAT, "check", path, "--json"])
+        check(result.returncode == 1 and has_diag_code(result.stderr, code),
+              f"static method {body} reports {code}", result.stderr)
 
 
 def test_method_selection(td):
@@ -1616,6 +1697,7 @@ def main():
         test_impl_package_ownership(td)
         test_package_visibility(td)
         test_method_selection(td)
+        test_static_method_inference(td)
         test_adversarial_regressions(td)
 
     print(f"\nTOTAL: {PASS} passed, {FAIL} failed")

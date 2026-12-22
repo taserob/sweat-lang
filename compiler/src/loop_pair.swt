@@ -1,0 +1,822 @@
+module sweatc.loop_pair
+
+// Combine pairs of list producers and independent adjacent reductions.
+// All analysis uses resolved symbols. Leave the scheduler, callback ABI and
+// the original scalar function in place for tails and unequal bounds.
+use std.rt (to_u32, to_u64, to_usize)
+use sweatc.mem (Arena, Interner, U32Vec, str_lit, str_eq_lit, intern_lit, interner_get, u32vec_get, u32vec_new, u32vec_push)
+use sweatc.ast (
+  Ast, Node, ast_get, ast_kind, ast_set, ast_add, ast_node_span, node_empty,
+  ast_list_len, ast_list_item, ast_make_list, NK_LIST, NK_FN, NK_FN_BODY,
+  NK_ST_EXPR, NK_ST_RET, NK_ST_LET, NK_ST_VAR, NK_ST_ASSIGN, NK_PAT_BIND, NK_PAT_WILD,
+  NK_EX_INT, NK_EX_BOOL, NK_EX_BINARY, NK_EX_IDENT, NK_EX_CALL, NK_EX_ARG, NK_EX_BLOCK, NK_EX_CLOS,
+  NK_EX_FIELD, NK_EX_INDEX, NK_PAT_TUPLE, NK_EX_CHAR, NK_EX_FLOAT,
+  NK_EX_IF, NK_EX_FOR, NK_EX_RANGE, PMODE_OWNED, ASN_EQ, BIN_LT, BIN_EQ, BIN_GE, BIN_BITOR, BIN_SHL, BIN_SHR, BIN_OR, BIN_NE
+)
+use sweatc.types (
+  TK_TY_STRUCT, TY_BYTES, field_get, mono_ty_find,
+  MF_ITER_FOR, MF_LIST_INDEX, TK_TY_LIST, TK_TY_REF, TK_TY_INOUT, mono_fn_find, sym_empty, ty_get, ty_range, MF_BUILTIN_METHOD, MF_PROP_METHOD, INTR_M_LIST_LEN,
+  Program, NodeMeta, sym_get, sym_add, sym_pmode, fparam_get, mod_get, mod_find_local_sym,
+  find_module_by_path_sym, prog_ensure_meta, meta_get, meta_set, cap_outer, cap_inner, cap_ty,
+  SK_LOCAL, SK_PARAM, SK_FN, SK_INTRINSIC, SF_EFF_IO, SF_EFF_ASYNC, SF_HAS_FAILS, SF_EFF_UNSAFE,
+  SF_INLINE_NEVER, SF_NAKED, SF_IS_CLOSURE, SF_COLD, SF_MUTATED, SF_CAPTURED_REF, SF_CAPTURED_ENV, SF_OVERALIGNED,
+  TY_I64, TY_U64, TY_BOOL, TY_USIZE, TY_NEVER, TY_UNIT, INTR_WRAPPING_ADD, INTR_TO_INT, INTR_TO_USIZE, INTR_TO_U64
+)
+use sweatc.effects_meta (fn_effs_count)
+use sweatc.opt_verify (opt_notes_new, opt_note_record, opt_notes_flush)
+use sweatc.opt (total_int_arithmetic, closure_expr, loop_sym_mutated, zip_input, opt_pipeline_body, opt_read_place, ListPipeline, new_pipeline)
+
+fn scalar(ty: U32) -> Bool {
+  ty == TY_I64 || ty == TY_U64 || ty == TY_USIZE || ty == TY_BOOL
+}
+
+fn arg(ref t: Ast, args: U32, i: USize) unsafe -> U32 {
+  ast_get(t, ast_list_item(t, args, i)).a
+}
+
+// No contracts, managed values, user effects, aliases, inline barriers or
+// exceptional exits. Only explicit free functions with ordinary value arguments.
+fn statements(ref t: Ast, ref p: Program, sid: U32) unsafe -> U32 {
+  if sid == 0u32 { return 0u32 }
+  let f = sym_get(p, sid)
+  if (f.kind != SK_FN || f.d > 4u32 || f.node_id == 0u32 || !scalar(f.ty_id) ||
+      (f.flags & (SF_EFF_IO | SF_EFF_UNSAFE | SF_EFF_ASYNC | SF_HAS_FAILS | SF_INLINE_NEVER |
+                  SF_COLD | SF_NAKED | SF_IS_CLOSURE)) != 0u32 || fn_effs_count(p, sid) != 0u32) { return 0u32 }
+  let item = ast_get(t, f.node_id)
+  if item.kind != NK_FN || item.b == 0u32 { return 0u32 }
+  let body = ast_get(t, item.b)
+  if body.kind != NK_FN_BODY || ast_list_len(t, body.a) != 0usize { return 0u32 }
+  for i in 0u32..f.d {
+    let pm = fparam_get(p, f.c + i)
+    if pm.mode != PMODE_OWNED || !scalar(pm.ty_id) { return 0u32 }
+  }
+  body.b
+}
+
+fn guard_stmt(ref t: Ast, st: Node) unsafe -> U32 {
+  if st.kind != NK_ST_EXPR || ast_kind(t, st.a) != NK_EX_IF { return 0u32 }
+  let g = ast_get(t, st.a)
+  if g.flags != 0u32 || g.c != 0u32 { return 0u32 }
+  let items = ast_get(t, g.b).a
+  if ast_list_len(t, items) != 1usize { return 0u32 }
+  ast_list_item(t, items, 0usize)
+}
+
+// Only a step function with literal thresholds can change the trip count
+// across lanes. Adjacent indices then disagree at most once per threshold.
+fn step_bound(ref t: Ast, ref p: Program, id: U32, index: U32, width: USize, inout check_bounds: Bool) unsafe -> Bool {
+  let n = ast_get(t, id)
+  let m = meta_get(p, id)
+  if (n.kind != NK_EX_CALL || m.aux1 != 0u32 || m.flags != 0u32 || ast_kind(t, n.a) != NK_EX_IDENT ||
+      ast_list_len(t, n.b) != 1usize || meta_get(p, arg(t, n.b, 0usize)).sym_id != index ||
+      ast_kind(t, arg(t, n.b, 0usize)) != NK_EX_IDENT) { return false }
+  let body = statements(t, p, m.sym_id)
+  let len = ast_list_len(t, body)
+  if len < 1usize || len > 4usize { return false }
+  let fun = sym_get(p, m.sym_id)
+  if fun.d != 1u32 || fparam_get(p, fun.c).ty_id != TY_USIZE { return false }
+  let x = fparam_get(p, fun.c).param_sym_id
+  for i in 0usize..len {
+    var st = ast_get(t, ast_list_item(t, body, i))
+    if i + 1usize < len {
+      let g = guard_stmt(t, st)
+      if g == 0u32 || ast_kind(t, g) != NK_ST_RET { return false }
+      let cond = ast_get(t, st.a).a
+      let c = ast_get(t, cond)
+      if (c.kind != NK_EX_BINARY || c.flags < BIN_LT || c.flags > BIN_GE || meta_get(p, cond).flags != 0u32 || meta_get(p, cond).sym_id != 0u32 ||
+          ast_kind(t, c.a) != NK_EX_IDENT || meta_get(p, c.a).sym_id != x || ast_kind(t, c.b) != NK_EX_INT) { return false }
+      // Group starts are multiples of width. A threshold on a boundary
+      // cannot split a group. For <= and >, the cut follows the literal.
+      let offset = ast_get(t, c.b).val % to_u64(width)
+      if c.flags == BIN_LT || c.flags == BIN_GE {
+        if offset != 0u64 { check_bounds = true }
+      } else if offset != to_u64(width - 1usize) { check_bounds = true }
+      st = ast_get(t, g)
+    }
+    if (st.kind != NK_ST_RET && st.kind != NK_ST_EXPR) || ast_kind(t, st.a) != NK_EX_INT { return false }
+  }
+  true
+}
+
+// A uniform expression can only use constants and loop-invariant arguments.
+// With index == 0 accept any local scalar. Every accepted operation is total.
+fn total(ref t: Ast, ref p: Program, id: U32, index: U32) unsafe -> Bool {
+  if id == 0u32 { return false }
+  let x = ast_get(t, id)
+  let m = meta_get(p, id)
+  if m.flags != 0u32 || !scalar(m.ty_id) { return false }
+  if x.kind == NK_EX_INT || x.kind == NK_EX_BOOL { return true }
+  if x.kind == NK_EX_IDENT {
+    let s = sym_get(p, m.sym_id)
+    if s.kind == SK_PARAM { return index != m.sym_id }
+    return s.kind == SK_LOCAL && (index == 0u32 || (s.flags & SF_CAPTURED_ENV) != 0u32)
+  }
+  if x.kind == NK_EX_BINARY && m.sym_id == 0u32 && x.flags <= BIN_SHR {
+    if x.flags >= BIN_SHL && (ast_kind(t, x.b) != NK_EX_INT || ast_get(t, x.b).val >= 64u64) { return false }
+    return total(t, p, x.a, index) && total(t, p, x.b, index)
+  }
+  if (x.kind != NK_EX_CALL || m.sym_id == 0u32 || ast_kind(t, x.a) != NK_EX_IDENT ||
+      sym_get(p, m.sym_id).kind != SK_INTRINSIC ||
+      (!total_int_arithmetic(m.aux1) && m.aux1 != INTR_TO_INT && m.aux1 != INTR_TO_USIZE && m.aux1 != INTR_TO_U64)) { return false }
+  for i in 0usize..ast_list_len(t, x.b) {
+    if !total(t, p, arg(t, x.b, i), index) { return false }
+  }
+  true
+}
+
+fn assignment(ref t: Ast, ref p: Program, st: Node) unsafe -> U32 {
+  if st.kind != NK_ST_ASSIGN || st.flags != ASN_EQ || ast_kind(t, st.a) != NK_EX_IDENT { return 0u32 }
+  let m = meta_get(p, st.a)
+  let dst = sym_get(p, m.sym_id)
+  if m.flags != 0u32 || dst.kind != SK_LOCAL || (dst.flags & SF_CAPTURED_ENV) != 0u32 || !scalar(dst.ty_id) { return 0u32 }
+  m.sym_id
+}
+
+const MAX_LANES: USize = 4usize
+
+fn kernel(ref t: Ast, ref p: Program, body: U32, index: U32, direct: Bool, size: U32, inout check_bounds: Bool) unsafe -> USize {
+  let len = ast_list_len(t, body)
+  if len < 3usize || len > 10usize { return 0usize }
+  let st = ast_get(t, ast_list_item(t, body, len - 2usize))
+  if st.kind != NK_ST_EXPR || ast_kind(t, st.a) != NK_EX_FOR { return 0usize }
+  let l = ast_get(t, st.a)
+  let r = ast_get(t, l.b)
+  if (ast_kind(t, l.a) != NK_PAT_WILD || r.kind != NK_EX_RANGE || r.flags != 0u32 ||
+      ast_kind(t, r.a) != NK_EX_INT || ast_get(t, r.a).val != 0u64 ||
+      (ast_kind(t, r.b) != NK_EX_INT && ast_kind(t, r.b) != NK_EX_IDENT) || !total(t, p, r.b, 0u32)) { return 0usize }
+  let bound = meta_get(p, r.b).sym_id
+  if bound == index { return 0usize }
+  let step = ast_get(t, l.c).a
+  let n = ast_list_len(t, step)
+  if n == 0usize || n > 6usize { return 0usize }
+  // Four live accumulators leave one preserved counter register.
+  // Keep pairs for tiny loops and multi-state recurrences. A direct
+  // closure needs its code cloned into every possible tail, so keep
+  // pairs there too unless the count excludes all tails.
+  var width = MAX_LANES
+  let fixed = ast_kind(t, size) == NK_EX_INT
+  if ((direct && (!fixed || ast_get(t, size).val % to_u64(width) != 0u64)) ||
+      n > 3usize || (fixed && ast_get(t, size).val < 4u64) ||
+      (ast_kind(t, r.b) == NK_EX_INT && ast_get(t, r.b).val < 4u64)) { width = 2usize }
+  var state = 0u32
+  for i in 0usize..n {
+    let y = ast_get(t, ast_list_item(t, step, i))
+    let dst = assignment(t, p, y)
+    if dst == 0u32 || !total(t, p, y.b, 0u32) { return 0usize }
+    if state != 0u32 && state != dst { width = 2usize }
+    state = dst
+  }
+  let tail = ast_get(t, ast_list_item(t, body, len - 1usize))
+  if (tail.kind != NK_ST_EXPR && tail.kind != NK_ST_RET) || !total(t, p, tail.a, 0u32) { return 0usize }
+  for i in 0usize..(len - 2usize) {
+    let id = ast_list_item(t, body, i)
+    let x = ast_get(t, id)
+    var dst = 0u32
+    var value = x.c
+    if x.kind == NK_ST_LET || x.kind == NK_ST_VAR {
+      if x.kind == NK_ST_LET && ast_kind(t, x.a) != NK_PAT_BIND { return 0usize }
+      dst = meta_get(p, binding_id(x, id)).sym_id
+      if dst == 0u32 || (sym_get(p, dst).flags & SF_OVERALIGNED) != 0u32 { return 0usize }
+    } else {
+      let g = guard_stmt(t, x)
+      if g == 0u32 || !total(t, p, ast_get(t, x.a).a, index) { return 0usize }
+      let y = ast_get(t, g)
+      if y.kind == NK_ST_RET {
+        if direct || !total(t, p, y.a, 0u32) { return 0usize }
+        continue
+      }
+      dst = assignment(t, p, y)
+      if dst == 0u32 { return 0usize }
+      value = y.b
+    }
+    if dst == bound {
+      if !total(t, p, value, index) {
+        if direct || !step_bound(t, p, value, index, width, inout check_bounds) { return 0usize }
+      }
+    } else if !total(t, p, value, 0u32) { return 0usize }
+  }
+  width
+}
+
+fn binding_id(ref x: Node, id: U32) -> U32 {
+  if x.kind == NK_ST_LET { x.a } else { id }
+}
+
+struct Lane {
+  syms: [U32; 16]
+  exprs: [U32; 16]
+  len: USize
+}
+
+fn lane() -> Lane { Lane(syms: [0u32; 16], exprs: [0u32; 16], len: 0usize) }
+
+fn bind(inout map: Lane, sid: U32, id: U32) -> Unit {
+  map.syms[map.len] = sid
+  map.exprs[map.len] = id
+  map.len += 1usize
+}
+
+// New locals never enter module lookup. Rewrites leave unrelated bindings intact.
+struct Pair {
+  t: Ast
+  p: Program
+  site: U32
+  add: U32
+}
+
+fn emit(inout a: Arena, inout q: Pair, n: Node, m: NodeMeta) unsafe -> U32 {
+  let id = ast_add(inout a, inout q.t, n)
+  prog_ensure_meta(inout a, inout q.p, q.t.node_count)
+  meta_set(q.p, id, m)
+  id
+}
+
+fn make(inout a: Arena, inout q: Pair, k: U32, ty: U32, op: U32, l: U32, r: U32) unsafe -> U32 {
+  var x = node_empty(k, ast_get(q.t, q.site).file_id, ast_node_span(q.t, q.site))
+  x.a = l
+  x.b = r
+  var m = NodeMeta(ty_id: ty, sym_id: 0u32, flags: 0u32, aux1: 0u32, aux2: 0u32, const_val: 0u64)
+  if k == NK_EX_INT {
+    x.val = to_u64(op)
+  } else if k == NK_EX_FIELD {
+    x.sym = op
+    m.flags = MF_PROP_METHOD | MF_BUILTIN_METHOD
+    m.aux1 = INTR_M_LIST_LEN
+    m.aux2 = meta_get(q.p, l).ty_id
+  } else if k == NK_EX_INDEX { m.flags = MF_LIST_INDEX }
+  else if k == NK_EX_FOR || k == NK_EX_IF { x.c = op }
+  else if k == NK_ST_LET { x.c = r; x.b = 0u32 }
+  else if k == NK_PAT_BIND || k == NK_EX_IDENT || k == NK_EX_CALL {
+    m.sym_id = op
+    if k != NK_EX_CALL { x.sym = sym_get(q.p, op).name_sym }
+    else if op == q.add { m.aux1 = INTR_WRAPPING_ADD }
+  } else { x.flags = op }
+  emit(inout a, inout q, x, m)
+}
+
+fn list(inout a: Arena, inout q: Pair, ref ids: U32Vec) unsafe -> U32 {
+  let file = ast_get(q.t, q.site).file_id
+  let sp = ast_node_span(q.t, q.site)
+  let id = ast_make_list(inout a, inout q.t, file, sp, ids)
+  prog_ensure_meta(inout a, inout q.p, q.t.node_count)
+  id
+}
+
+fn binary_call(inout a: Arena, inout q: Pair, sid: U32, ty: U32, x: U32, y: U32) unsafe -> U32 {
+  var args = u32vec_new(inout a, 2usize)
+  let l = make(inout a, inout q, NK_EX_ARG, 0u32, 0u32, x, 0u32)
+  let r = make(inout a, inout q, NK_EX_ARG, 0u32, 0u32, y, 0u32)
+  u32vec_push(inout a, inout args, l)
+  u32vec_push(inout a, inout args, r)
+  let ids = list(inout a, inout q, args)
+  let f = make(inout a, inout q, NK_EX_IDENT, 0u32, sid, 0u32, 0u32)
+  make(inout a, inout q, NK_EX_CALL, ty, sid, f, ids)
+}
+
+fn plus(inout a: Arena, inout q: Pair, x: U32, y: U32) unsafe -> U32 {
+  let sid = q.add
+  binary_call(inout a, inout q, sid, TY_I64, x, y)
+}
+
+fn block(inout a: Arena, inout q: Pair, k: U32, value: U32) unsafe -> U32 {
+  let ty = if k == NK_ST_RET { TY_NEVER } else { meta_get(q.p, value).ty_id }
+  let st = make(inout a, inout q, k, ty, 0u32, value, 0u32)
+  var ids = u32vec_new(inout a, 1usize)
+  u32vec_push(inout a, inout ids, st)
+  let one = list(inout a, inout q, ids)
+  make(inout a, inout q, NK_EX_BLOCK, ty, 0u32, one, 0u32)
+}
+
+fn copy(inout a: Arena, inout q: Pair, ref map: Lane, id: U32) unsafe -> U32 {
+  if id == 0u32 { return 0u32 }
+  var x = ast_get(q.t, id)
+  let m = meta_get(q.p, id)
+  if x.kind == NK_EX_IDENT {
+    for i in 0usize..map.len {
+      if map.syms[i] == m.sym_id { return map.exprs[i] }
+    }
+    return id
+  }
+  if x.kind == NK_EX_INT || x.kind == NK_EX_BOOL || x.kind == NK_EX_FLOAT || x.kind == NK_EX_CHAR { return id }
+  if x.kind == NK_LIST {
+    let len = ast_list_len(q.t, id)
+    var ids = u32vec_new(inout a, len)
+    for i in 0usize..len {
+      let item = ast_list_item(q.t, id, i)
+      let dup = copy(inout a, inout q, map, item)
+      u32vec_push(inout a, inout ids, dup)
+    }
+    return list(inout a, inout q, ids)
+  }
+  if x.kind == NK_EX_FOR || x.kind == NK_EX_IF { x.c = copy(inout a, inout q, map, x.c) }
+  if x.kind != NK_EX_FOR && x.kind != NK_EX_CALL { x.a = copy(inout a, inout q, map, x.a) }
+  if x.kind == NK_EX_CALL || x.kind == NK_EX_BINARY || x.kind == NK_ST_ASSIGN || x.kind == NK_EX_IF || x.kind == NK_EX_FOR || x.kind == NK_EX_RANGE {
+    x.b = copy(inout a, inout q, map, x.b)
+  }
+  if x.kind == NK_EX_RANGE && x.c != 0u32 { x.c = copy(inout a, inout q, map, x.c) }
+  if x.kind == NK_EX_FOR && x.d != 0u32 { x.d = copy(inout a, inout q, map, x.d) }
+  emit(inout a, inout q, x, m)
+}
+
+fn local(inout a: Arena, inout q: Pair, inout map: Lane, id: U32) unsafe -> U32 {
+  var x = ast_get(q.t, id)
+  if x.kind == NK_ST_EXPR { return copy(inout a, inout q, map, id) }
+  x.c = copy(inout a, inout q, map, x.c)
+  let bind_id = binding_id(x, id)
+  var m = meta_get(q.p, bind_id)
+  let orig = m.sym_id
+  var s = sym_get(q.p, orig)
+  s.node_id = q.t.node_count
+  m.sym_id = sym_add(inout a, inout q.p, s)
+  if x.kind == NK_ST_LET {
+    let pat = ast_get(q.t, x.a)
+    x.a = emit(inout a, inout q, pat, m)
+  }
+  let sm = if x.kind == NK_ST_VAR { m } else { meta_get(q.p, id) }
+  let st = emit(inout a, inout q, x, sm)
+  let var_id = make(inout a, inout q, NK_EX_IDENT, s.ty_id, m.sym_id, 0u32, 0u32)
+  bind(inout map, orig, var_id)
+  st
+}
+
+fn on_true(inout a: Arena, inout q: Pair, inout out: U32Vec, predicate: U32, value: U32) unsafe -> Unit {
+  let ret = block(inout a, inout q, NK_ST_RET, value)
+  let guard = make(inout a, inout q, NK_EX_IF, TY_UNIT, 0u32, predicate, ret)
+  let st = make(inout a, inout q, NK_ST_EXPR, TY_UNIT, 0u32, guard, 0u32)
+  u32vec_push(inout a, inout out, st)
+}
+
+fn single_tail(inout a: Arena, inout q: Pair, inout extra: Lane, body: U32, call: U32) unsafe -> U32 {
+  if call != 0u32 {
+    let rest = copy(inout a, inout q, extra, call)
+    return block(inout a, inout q, NK_ST_EXPR, rest)
+  }
+  let n = ast_list_len(q.t, body)
+  var result = u32vec_new(inout a, n)
+  for i in 0usize..(n - 1usize) {
+    let sid = ast_list_item(q.t, body, i)
+    let st = local(inout a, inout q, inout extra, sid)
+    u32vec_push(inout a, inout result, st)
+  }
+  let tail = ast_get(q.t, ast_list_item(q.t, body, n - 1usize)).a
+  let value = copy(inout a, inout q, extra, tail)
+  let st = make(inout a, inout q, NK_ST_EXPR, TY_I64, 0u32, value, 0u32)
+  u32vec_push(inout a, inout result, st)
+  let ids = list(inout a, inout q, result)
+  make(inout a, inout q, NK_EX_BLOCK, TY_I64, 0u32, ids, 0u32)
+}
+
+fn returned_sum(inout a: Arena, inout q: Pair, ref lanes: [Lane; MAX_LANES], width: USize, tail: U32) unsafe -> U32 {
+  var sum = copy(inout a, inout q, lanes[0usize], tail)
+  for j in 1usize..width {
+    let value = copy(inout a, inout q, lanes[j], tail)
+    sum = plus(inout a, inout q, sum, value)
+  }
+  sum
+}
+
+fn lane_index(inout a: Arena, inout q: Pair, base: U32, j: USize) unsafe -> U32 {
+  if j == 0usize { return base }
+  let offset = make(inout a, inout q, NK_EX_INT, TY_USIZE, to_u32(j), 0u32, 0u32)
+  make(inout a, inout q, NK_EX_BINARY, TY_USIZE, BIN_BITOR, base, offset)
+}
+
+fn lower(inout a: Arena, inout q: Pair, id: U32, cb: U32, index: U32, call: U32, body: U32, check_bounds: Bool, width: USize) unsafe -> Unit {
+  let site = ast_get(q.t, id)
+  let first = arg(q.t, site.b, 1usize)
+  let m = meta_get(q.p, cb)
+  let bits = if width == 4usize { 2u32 } else { 1u32 }
+  let shift = make(inout a, inout q, NK_EX_INT, TY_USIZE, bits, 0u32, 0u32)
+  let chunk = make(inout a, inout q, NK_EX_IDENT, TY_USIZE, index, 0u32, 0u32)
+  let base = make(inout a, inout q, NK_EX_BINARY, TY_USIZE, BIN_SHL, chunk, shift)
+  let empty = lane()
+  var inputs = [empty; MAX_LANES]
+  var lanes = [empty; MAX_LANES]
+  for j in 0usize..width {
+    let pos = lane_index(inout a, inout q, base, j)
+    bind(inout inputs[j], index, pos)
+    if call == 0u32 {
+      lanes[j] = inputs[j]
+    } else {
+      let fncall = ast_get(q.t, call)
+      let f = sym_get(q.p, meta_get(q.p, call).sym_id)
+      for i in 0u32..f.d {
+        let x = arg(q.t, fncall.b, to_usize(i))
+        let s = fparam_get(q.p, f.c + i).param_sym_id
+        let value = copy(inout a, inout q, inputs[j], x)
+        bind(inout lanes[j], s, value)
+      }
+    }
+  }
+  let len = ast_list_len(q.t, body)
+  let loop_id = ast_get(q.t, ast_list_item(q.t, body, len - 2usize)).a
+  var loop_node = ast_get(q.t, loop_id)
+  var rg = ast_get(q.t, loop_node.b)
+  let bound = meta_get(q.p, rg.b).sym_id
+  // Sharing the stored limit also requires that the loop itself
+  // cannot change it. Each lane otherwise retains its own locals.
+  let shared = !check_bounds && bound != 0u32 && !loop_sym_mutated(q.t, q.p, loop_node.c, bound, false)
+  var out = u32vec_new(inout a, len * width + 2usize)
+  for i in 0usize..(len - 2usize) {
+    let sid = ast_list_item(q.t, body, i)
+    let st = ast_get(q.t, sid)
+    let g = guard_stmt(q.t, st)
+    if g != 0u32 && ast_kind(q.t, g) == NK_ST_RET {
+      let cond = ast_get(q.t, st.a).a
+      let lc = copy(inout a, inout q, lanes[0usize], cond)
+      let value = ast_get(q.t, g).a
+      let sum = returned_sum(inout a, inout q, lanes, width, value)
+      on_true(inout a, inout q, inout out, lc, sum)
+    } else {
+      let dst = if g != 0u32 { assignment(q.t, q.p, ast_get(q.t, g)) } else { meta_get(q.p, binding_id(st, sid)).sym_id }
+      let once = shared && dst == bound
+      let copies = if once { 1usize } else { width }
+      for j in 0usize..copies {
+        let value = local(inout a, inout q, inout lanes[j], sid)
+        u32vec_push(inout a, inout out, value)
+      }
+      if once && g == 0u32 {
+        let limit = lanes[0usize].exprs[lanes[0usize].len - 1usize]
+        for j in 1usize..width { bind(inout lanes[j], dst, limit) }
+      }
+    }
+  }
+
+  let left_end = copy(inout a, inout q, lanes[0usize], rg.b)
+  if check_bounds {
+    var mismatch = 0u32
+    for j in 1usize..width {
+      let other = copy(inout a, inout q, lanes[j], rg.b)
+      let diff = make(inout a, inout q, NK_EX_BINARY, TY_BOOL, BIN_NE, left_end, other)
+      if j == 1usize { mismatch = diff } else { mismatch = make(inout a, inout q, NK_EX_BINARY, TY_BOOL, BIN_OR, mismatch, diff) }
+    }
+    let sum = returned_sum(inout a, inout q, inputs, width, call)
+    on_true(inout a, inout q, inout out, mismatch, sum)
+  }
+  rg.b = left_end
+  let rm = meta_get(q.p, loop_node.b)
+  loop_node.b = emit(inout a, inout q, rg, rm)
+  let items = ast_get(q.t, loop_node.c).a
+  let n = ast_list_len(q.t, items)
+  var steps = u32vec_new(inout a, n * width)
+  for j in 0usize..width {
+    for i in 0usize..n {
+      let src = ast_list_item(q.t, items, i)
+      let dst = copy(inout a, inout q, lanes[j], src)
+      u32vec_push(inout a, inout steps, dst)
+    }
+  }
+  let stmts = list(inout a, inout q, steps)
+  loop_node.c = make(inout a, inout q, NK_EX_BLOCK, TY_UNIT, 0u32, stmts, 0u32)
+  let lm = meta_get(q.p, loop_id)
+  let combined = emit(inout a, inout q, loop_node, lm)
+  let stmt = make(inout a, inout q, NK_ST_EXPR, TY_UNIT, 0u32, combined, 0u32)
+  u32vec_push(inout a, inout out, stmt)
+  let tail = ast_get(q.t, ast_list_item(q.t, body, len - 1usize)).a
+  let sum = returned_sum(inout a, inout q, lanes, width, tail)
+  let last = make(inout a, inout q, NK_ST_EXPR, TY_I64, 0u32, sum, 0u32)
+  u32vec_push(inout a, inout out, last)
+  let joined = list(inout a, inout q, out)
+  var clos = ast_get(q.t, cb)
+  clos.d = make(inout a, inout q, NK_EX_BLOCK, TY_I64, 0u32, joined, 0u32)
+  ast_set(q.t, cb, clos)
+
+  // Round down without overflow. The caller evaluates remaining indices
+  // in ascending order, using the original scalar code.
+  let groups = make(inout a, inout q, NK_EX_BINARY, TY_USIZE, BIN_SHR, first, shift)
+  let size_id = ast_list_item(q.t, site.b, 1usize)
+  var size = ast_get(q.t, size_id)
+  size.a = groups
+  ast_set(q.t, size_id, size)
+  let fixed = ast_kind(q.t, first) == NK_EX_INT
+  let tails = if fixed { to_usize(ast_get(q.t, first).val) % width } else { width - 1usize }
+  if tails == 0usize { return }
+  let cm = meta_get(q.p, id)
+  var result = emit(inout a, inout q, site, cm)
+  let start = make(inout a, inout q, NK_EX_BINARY, TY_USIZE, BIN_SHL, groups, shift)
+  let z = make(inout a, inout q, NK_EX_INT, TY_I64, 0u32, 0u32, 0u32)
+  let no = block(inout a, inout q, NK_ST_EXPR, z)
+  var captures = lane()
+  for i in 0u32..m.aux2 {
+    let outer = cap_outer(q.p, m.aux1 + i)
+    let inner = cap_inner(q.p, m.aux1 + i)
+    let ty = cap_ty(q.p, m.aux1 + i)
+    let src = make(inout a, inout q, NK_EX_IDENT, ty, outer, 0u32, 0u32)
+    bind(inout captures, inner, src)
+  }
+  for j in 0usize..tails {
+    let end = lane_index(inout a, inout q, start, j)
+    var extra = captures
+    bind(inout extra, index, end)
+    var rest = single_tail(inout a, inout q, inout extra, body, call)
+    if !fixed {
+      let left = make(inout a, inout q, NK_EX_BINARY, TY_BOOL, BIN_LT, end, first)
+      rest = make(inout a, inout q, NK_EX_IF, TY_I64, no, left, rest)
+    }
+    result = plus(inout a, inout q, result, rest)
+  }
+  ast_set(q.t, id, ast_get(q.t, result))
+  meta_set(q.p, id, meta_get(q.p, result))
+}
+
+fn stable(ref p: Program, sid: U32) unsafe -> Bool {
+  if sid == 0u32 { return false }
+  let s = sym_get(p, sid)
+  ((s.kind == SK_LOCAL || s.kind == SK_PARAM) && scalar(s.ty_id) &&
+   sym_pmode(s) == PMODE_OWNED && (s.flags & (SF_MUTATED | SF_CAPTURED_REF)) == 0u32)
+}
+
+fn try_pair(inout a: Arena, inout q: Pair, id: U32) unsafe -> USize {
+  let x = ast_get(q.t, id)
+  if x.kind != NK_EX_CALL || ast_list_len(q.t, x.b) != 3usize || meta_get(q.p, id).flags != 0u32 { return 0usize }
+  let cb = arg(q.t, x.b, 2usize)
+  let clos = ast_get(q.t, cb)
+  if clos.kind != NK_EX_CLOS { return 0usize }
+  let m = meta_get(q.p, cb)
+  if m.aux2 > 4u32 || m.sym_id == 0u32 { return 0usize }
+  let fun = sym_get(q.p, m.sym_id)
+  if fun.d != 2u32 || fun.ty_id != TY_I64 || fun.node_id != cb { return 0usize }
+  let index = fparam_get(q.p, fun.c + 1u32).param_sym_id
+  // Inline only a forwarding call with plain scalar actuals. Repeating
+  // compound arguments within the inner loop can erase any scheduling gain.
+  let call = closure_expr(q.t, clos.d)
+  var body = 0u32
+  var induction = index
+  if call == 0u32 {
+    if ast_kind(q.t, clos.d) != NK_EX_BLOCK { return 0usize }
+    body = ast_get(q.t, clos.d).a
+  } else {
+    let n = ast_get(q.t, call)
+    let cm = meta_get(q.p, call)
+    if (n.kind != NK_EX_CALL || cm.flags != 0u32 || cm.aux1 != 0u32 || cm.sym_id == 0u32 ||
+        ast_kind(q.t, n.a) != NK_EX_IDENT) { return 0usize }
+    let f = sym_get(q.p, cm.sym_id)
+    body = statements(q.t, q.p, cm.sym_id)
+    if body == 0u32 || f.ty_id != TY_I64 || ast_list_len(q.t, n.b) != to_usize(f.d) { return 0usize }
+    induction = 0u32
+    for i in 0u32..f.d {
+      let value = arg(q.t, n.b, to_usize(i))
+      let k = ast_kind(q.t, value)
+      if k != NK_EX_IDENT && k != NK_EX_INT && k != NK_EX_BOOL { return 0usize }
+      if !total(q.t, q.p, value, 0u32) { return 0usize }
+      if k == NK_EX_IDENT && meta_get(q.p, value).sym_id == index {
+        if induction != 0u32 { return 0usize }
+        induction = fparam_get(q.p, f.c + i).param_sym_id
+      }
+    }
+  }
+  var check_bounds = false
+  if induction == 0u32 { return 0usize }
+  for i in 0u32..m.aux2 {
+    if !stable(q.p, cap_outer(q.p, m.aux1 + i)) { return 0usize }
+  }
+  let size = arg(q.t, x.b, 1usize)
+  if ast_kind(q.t, size) != NK_EX_INT && (ast_kind(q.t, size) != NK_EX_IDENT || !stable(q.p, meta_get(q.p, size).sym_id)) { return 0usize }
+  if ast_kind(q.t, size) == NK_EX_INT && ast_get(q.t, size).val < 2u64 { return 0usize }
+  let width = kernel(q.t, q.p, body, induction, call == 0u32, size, inout check_bounds)
+  if width == 0usize { return 0usize }
+  q.site = id
+  lower(inout a, inout q, id, cb, index, call, body, check_bounds, width)
+  width
+}
+
+// Generated bindings are local to the rewritten block and the range.
+fn temporary(inout a: Arena, inout q: Pair, name: U32, ty: U32, owner: U32) unsafe -> U32 {
+  var s = sym_empty()
+  s.kind = SK_LOCAL
+  s.name_sym = name
+  s.ty_id = ty
+  s.owner_mod = owner
+  s.node_id = q.t.node_count
+  let sid = sym_add(inout a, inout q.p, s)
+  make(inout a, inout q, NK_PAT_BIND, ty, sid, 0u32, 0u32)
+}
+
+fn save_value(inout a: Arena, inout q: Pair, inout stmts: U32Vec, value: U32, name: U32, owner: U32) unsafe -> U32 {
+  let ty = meta_get(q.p, value).ty_id
+  let pat = temporary(inout a, inout q, name, ty, owner)
+  let st = make(inout a, inout q, NK_ST_LET, TY_UNIT, 0u32, pat, value)
+  u32vec_push(inout a, inout stmts, st)
+  let sid = meta_get(q.p, pat).sym_id
+  make(inout a, inout q, NK_EX_IDENT, ty, sid, 0u32, 0u32)
+}
+
+fn zip_list_type(ref p: Program, source: U32) unsafe -> U32 {
+  let ty = meta_get(p, source).ty_id
+  let t = ty_get(p, ty)
+  if t.kind == TK_TY_REF || t.kind == TK_TY_INOUT { t.a } else { ty }
+}
+
+// Give each stage one temporary even when its input appears twice in
+// the expression. This keeps generated code linear in the chain length.
+fn zip_stages(inout a: Arena, inout q: Pair, ref plan: ListPipeline, inout stmts: U32Vec, source: U32, name: U32, owner: U32) unsafe -> U32 {
+  var value = source
+  var j = plan.count
+  while j != 0usize {
+    j -= 1usize
+    let (param, expr) = opt_pipeline_body(q.t, q.p, plan.stages[j])
+    let arg_id = save_value(inout a, inout q, inout stmts, value, name, owner)
+    var map = lane()
+    bind(inout map, param, arg_id)
+    value = copy(inout a, inout q, map, expr)
+  }
+  value
+}
+
+// Keep the iterator and its cursor by value unless a fresh zip can be
+// replaced entirely with list snapshots. Validate the builtin structure
+// before projecting fields. A user-defined Pairs is never eligible.
+fn pair_layout(ref it: Interner, ref p: Program, ty: U32, pairs: U32) unsafe -> Bool {
+  let t = ty_get(p, ty)
+  if pairs == 0u32 || t.kind != TK_TY_STRUCT || t.b != 5u32 { return false }
+  let names = ["left", "right", "removed", "pos", "end"]
+  for i in 0u32..5u32 {
+    let name = field_get(p, t.a + i).name_sym
+    if !str_eq_lit(interner_get(it, name), names[to_usize(i)]) { return false }
+  }
+  let l = ty_get(p, field_get(p, t.a).ty_id)
+  let r = ty_get(p, field_get(p, t.a + 1u32).ty_id)
+  (l.kind == TK_TY_LIST && r.kind == TK_TY_LIST &&
+   field_get(p, t.a + 2u32).ty_id == TY_BYTES &&
+   field_get(p, t.a + 3u32).ty_id == TY_USIZE &&
+   field_get(p, t.a + 4u32).ty_id == TY_USIZE &&
+   mono_ty_find(p, pairs, 2u32, l.a, r.a, 0u32, 0u32) == ty)
+}
+
+fn projection(inout a: Arena, inout q: Pair, value: U32, index: U32) unsafe -> U32 {
+  let ty = meta_get(q.p, value).ty_id
+  let f = field_get(q.p, ty_get(q.p, ty).a + index)
+  var node = node_empty(NK_EX_FIELD, ast_get(q.t, q.site).file_id, ast_node_span(q.t, q.site))
+  node.a = value
+  node.sym = f.name_sym
+  let m = NodeMeta(ty_id: f.ty_id, sym_id: 0u32, flags: 0u32, aux1: index, aux2: ty, const_val: 0u64)
+  emit(inout a, inout q, node, m)
+}
+
+fn fresh_zip(ref t: Ast, ref p: Program, source: U32, target: U32, inout plans: [ListPipeline; 2]) unsafe -> Bool {
+  if target == 0u32 || ast_kind(t, source) != NK_EX_CALL { return false }
+  let call = meta_get(p, source)
+  let args = ast_get(t, source).b
+  if call.sym_id == 0u32 || call.flags != 0u32 || ast_list_len(t, args) != 2usize { return false }
+  let l = ty_get(p, zip_list_type(p, arg(t, args, 0usize)))
+  let r = ty_get(p, zip_list_type(p, arg(t, args, 1usize)))
+  if (l.kind != TK_TY_LIST || r.kind != TK_TY_LIST ||
+      mono_fn_find(p, target, 2u32, l.a, r.a, 0u32, 0u32) != call.sym_id) { return false }
+  // An effectful sibling expression could otherwise mutate the first
+  // input before its snapshot.
+  plans[0usize] = zip_input(t, p, arg(t, args, 0usize), l.a)
+  plans[1usize] = zip_input(t, p, arg(t, args, 1usize), r.a)
+  opt_read_place(t, p, plans[0usize].input) && opt_read_place(t, p, plans[1usize].input)
+}
+
+fn mask_condition(inout a: Arena, inout it: Interner, inout q: Pair, inout outer: U32Vec, iter: U32, i: U32, owner: U32, len_name: U32, live: U32) unsafe -> U32 {
+  // The same mask and predicate as Pairs.next. An empty mask covers
+  // the entire snapshot even if the original map later loses entries.
+  let mask = projection(inout a, inout q, iter, 2u32)
+  let size = make(inout a, inout q, NK_EX_FIELD, TY_USIZE, len_name, mask, 0u32)
+  let zero = make(inout a, inout q, NK_EX_INT, TY_USIZE, 0u32, 0u32, 0u32)
+  let unmasked = make(inout a, inout q, NK_EX_BINARY, TY_BOOL, BIN_EQ, size, zero)
+  let mask_name = intern_lit(inout a, inout it, "$dense")
+  let dense = save_value(inout a, inout q, inout outer, unmasked, mask_name, owner)
+  let present = binary_call(inout a, inout q, live, TY_BOOL, mask, i)
+  make(inout a, inout q, NK_EX_BINARY, TY_BOOL, BIN_OR, dense, present)
+}
+
+fn try_pairs(inout a: Arena, inout it: Interner, inout q: Pair, id: U32, zip_fn: U32, pairs: U32, live: U32) unsafe -> U32 {
+  let n = ast_get(q.t, id)
+  let m = meta_get(q.p, id)
+  // An inout iterator must publish its position, including on a break.
+  if m.flags != MF_ITER_FOR || ast_kind(q.t, n.a) != NK_PAT_TUPLE { return 0u32 }
+  let pat = ast_get(q.t, n.a).a
+  if ast_list_len(q.t, pat) != 2usize { return 0u32 }
+  let first = ast_list_item(q.t, pat, 0usize)
+  let last = ast_list_item(q.t, pat, 1usize)
+  let fk = ast_kind(q.t, first)
+  let lk = ast_kind(q.t, last)
+  if ((fk != NK_PAT_BIND && fk != NK_PAT_WILD) || (lk != NK_PAT_BIND && lk != NK_PAT_WILD) ||
+      (fk == NK_PAT_WILD && lk == NK_PAT_WILD)) { return 0u32 }
+  let empty = new_pipeline(0u32, TY_UNIT)
+  var plans = [empty, empty]
+  let direct = fresh_zip(q.t, q.p, n.b, zip_fn, inout plans)
+  if !direct && (live == 0u32 || meta_get(q.p, n.b).ty_id != m.aux2 || !pair_layout(it, q.p, m.aux2, pairs)) { return 0u32 }
+  let bind_id = if fk == NK_PAT_BIND { first } else { last }
+  let owner = sym_get(q.p, meta_get(q.p, bind_id).sym_id).owner_mod
+  q.site = id
+  let idx = intern_lit(inout a, inout it, "$index")
+  let cursor = temporary(inout a, inout q, idx, TY_USIZE, owner)
+  let ix = meta_get(q.p, cursor).sym_id
+  let i = make(inout a, inout q, NK_EX_IDENT, TY_USIZE, ix, 0u32, 0u32)
+  var outer = u32vec_new(inout a, 5usize)
+  var iter = 0u32
+  if !direct {
+    let name = intern_lit(inout a, inout it, "$pairs")
+    iter = save_value(inout a, inout q, inout outer, n.b, name, owner)
+    for side in 0usize..2usize {
+      let part = projection(inout a, inout q, iter, to_u32(side))
+      plans[side] = new_pipeline(part, ty_get(q.p, meta_get(q.p, part).ty_id).a)
+    }
+  }
+  let old = ast_get(q.t, n.c).a
+  let count = ast_list_len(q.t, old)
+  var out = u32vec_new(inout a, count + 2usize + plans[0usize].count + plans[1usize].count)
+  let len_name = intern_lit(inout a, inout it, "len")
+  var sizes = [0u32, 0u32]
+  for side in 0usize..2usize {
+    let name = if side == 0usize { intern_lit(inout a, inout it, "$left") } else { intern_lit(inout a, inout it, "$right") }
+    let plan = plans[side]
+    let binding = ast_list_item(q.t, pat, side)
+    if !direct && ast_kind(q.t, binding) == NK_PAT_WILD { continue }
+    // Both forms use list snapshots. The normal indexed-loop optimizer
+    // can then cache the two headers without reloading iterator fields.
+    var read = plan.input
+    var info = meta_get(q.p, read)
+    let ty = zip_list_type(q.p, read)
+    if info.ty_id != ty {
+      info.ty_id = ty
+      read = emit(inout a, inout q, ast_get(q.t, read), info)
+    }
+    let values = save_value(inout a, inout q, inout outer, read, name, owner)
+    if direct {
+      sizes[side] = make(inout a, inout q, NK_EX_FIELD, TY_USIZE, len_name, values, 0u32)
+      if ast_kind(q.t, binding) == NK_PAT_WILD { continue }
+    }
+    let part = make(inout a, inout q, NK_EX_INDEX, plan.elem, 0u32, values, i)
+    let value = zip_stages(inout a, inout q, plan, inout out, part, name, owner)
+    let st = make(inout a, inout q, NK_ST_LET, TY_UNIT, 0u32, binding, value)
+    u32vec_push(inout a, inout out, st)
+  }
+  for k in 0usize..count { u32vec_push(inout a, inout out, ast_list_item(q.t, old, k)) }
+  let statements = list(inout a, inout q, out)
+  var body = make(inout a, inout q, NK_EX_BLOCK, TY_UNIT, 0u32, statements, 0u32)
+  var lo = 0u32
+  var end = 0u32
+  if direct {
+    lo = make(inout a, inout q, NK_EX_INT, TY_USIZE, 0u32, 0u32, 0u32)
+    let shorter = make(inout a, inout q, NK_EX_BINARY, TY_BOOL, BIN_LT, sizes[0usize], sizes[1usize])
+    let yes = block(inout a, inout q, NK_ST_EXPR, sizes[0usize])
+    let no = block(inout a, inout q, NK_ST_EXPR, sizes[1usize])
+    end = make(inout a, inout q, NK_EX_IF, TY_USIZE, no, shorter, yes)
+  } else {
+    lo = projection(inout a, inout q, iter, 3u32)
+    end = projection(inout a, inout q, iter, 4u32)
+    let cond = mask_condition(inout a, inout it, inout q, inout outer, iter, i, owner, len_name, live)
+    let guard = make(inout a, inout q, NK_EX_IF, TY_UNIT, 0u32, cond, body)
+    body = block(inout a, inout q, NK_ST_EXPR, guard)
+  }
+  let range_ty = ty_range(inout a, inout q.p, TY_USIZE)
+  let rg = make(inout a, inout q, NK_EX_RANGE, range_ty, 0u32, lo, end)
+  let walk = make(inout a, inout q, NK_EX_FOR, TY_UNIT, body, cursor, rg)
+  let stmt = make(inout a, inout q, NK_ST_EXPR, TY_UNIT, 0u32, walk, 0u32)
+  u32vec_push(inout a, inout outer, stmt)
+  var root = node_empty(NK_EX_BLOCK, n.file_id, ast_node_span(q.t, id))
+  root.a = list(inout a, inout q, outer)
+  ast_set(q.t, id, root)
+  meta_set(q.p, id, NodeMeta(ty_id: TY_UNIT, sym_id: 0u32, flags: 0u32, aux1: 0u32, aux2: 0u32, const_val: 0u64))
+  if direct { zip_fn } else { pairs }
+}
+
+
+fn builtin(inout a: Arena, inout it: Interner, ref p: Program, path: String, name: String) unsafe -> U32 {
+  let module_id = find_module_by_path_sym(p, intern_lit(inout a, inout it, path))
+  if module_id == 0u32 || mod_get(p, module_id).is_builtin == 0u32 { return 0u32 }
+  mod_find_local_sym(p, module_id, intern_lit(inout a, inout it, name))
+}
+
+pub fn lower_paired_loops(inout a: Arena, inout it: Interner, inout ast: Ast, inout p: Program, notes_enabled: Bool, json: Bool) unsafe io -> Unit {
+  let target = builtin(inout a, inout it, p, "std.thread", "parallel_for")
+  let zip_fn = builtin(inout a, inout it, p, "std.collections", "zip")
+  let pairs = mod_find_local_sym(p, p.mod_std_core, intern_lit(inout a, inout it, "Pairs"))
+  let live = mod_find_local_sym(p, p.mod_std_core, intern_lit(inout a, inout it, "map_slot_live"))
+  if target == 0u32 && zip_fn == 0u32 && pairs == 0u32 { return }
+  let add = mod_find_local_sym(p, p.mod_std_rt, intern_lit(inout a, inout it, "wrapping_add"))
+  var notes = opt_notes_new(inout a, notes_enabled, json)
+  var q = Pair(t: ast, p: p, add: add, site: 0u32)
+  for id in 1u32..ast.node_count {
+    let k = ast_kind(q.t, id)
+    if k == NK_EX_FOR {
+      let kind = try_pairs(inout a, inout it, inout q, id, zip_fn, pairs, live)
+      if kind != 0u32 && notes_enabled {
+        if kind == zip_fn {
+          opt_note_record(inout a, inout notes, "zip", str_lit("std.collections.zip"),
+                          "applied", str_lit("pair of lists"), str_lit("snapshot and indexed loop"))
+        } else {
+          opt_note_record(inout a, inout notes, "pairs", str_lit("std.core.Pairs"),
+                          "applied", str_lit("owned iterator"), str_lit("indexed loop over live entries"))
+        }
+      }
+    } else if k == NK_EX_CALL && target != 0u32 && add != 0u32 && meta_get(q.p, id).sym_id == target {
+      let args = ast_get(q.t, id).b
+      let width = try_pair(inout a, inout q, id)
+      if notes_enabled && width != 0usize {
+        let detail = if width == 4usize { str_lit("std.thread.parallel_for, four lanes") } else { str_lit("std.thread.parallel_for, two lanes") }
+        let cb = arg(q.t, args, 2usize)
+        let name = sym_get(q.p, meta_get(q.p, cb).sym_id).name_sym
+        opt_note_record(inout a, inout notes, "unroll-and-jam", interner_get(it, name),
+                        "applied", str_lit("independent integer reductions"), detail)
+      }
+    }
+  }
+  opt_notes_flush(notes)
+  p = q.p
+  ast = q.t
+}

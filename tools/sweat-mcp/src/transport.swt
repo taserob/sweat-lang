@@ -15,12 +15,19 @@ pub struct Input {
   pos: USize
   end: USize
   pub framed: Bool
+  // A framing error with no known Content-Length leaves the body
+  // length unknown, so the session cannot safely continue.
+  pub fatal: Bool
+  // Whether the last line() failure began like a header. `line`
+  // discards overlong/invalid bytes, so `next` needs this prefix
+  // verdict to avoid treating a framed body as a plain request.
+  line_header: Bool
 }
 
 impl Input {
   pub fn stdin() -> Input {
     Input(reader: BufReader.new(0), chunk: zeroed_bytes(16384usize),
-      pos: 0usize, end: 0usize, framed: false)
+      pos: 0usize, end: 0usize, framed: false, fatal: false, line_header: false)
   }
 
   fn refill(inout self) io -> Bool {
@@ -29,7 +36,47 @@ impl Input {
     self.end != 0usize
   }
 
+  // Byte-wise header test for a line `line` could not return (too
+  // long or invalid UTF-8): a token name followed by ':' within a
+  // header-sized prefix, or an explicit Content-Length name even
+  // when its colon fell beyond the retained prefix.
+  fn header_prefix(bytes: Bytes) -> Bool {
+    var start = 0usize
+    while start < bytes.len() && (bytes[start] == 32u8 || bytes[start] == 9u8) {
+      start += 1usize
+    }
+    if start >= bytes.len() { return false }
+    let first = bytes[start]
+    if first == 123u8 || first == 91u8 || first == 34u8 { return false }
+    var token = false
+    var i = start
+    let stop = if bytes.len() < start + 8192usize { bytes.len() } else { start + 8192usize }
+    while i < stop {
+      let b = bytes[i]
+      if b == 58u8 { return token }
+      if b == 32u8 || b == 9u8 {
+        // Padding may precede the colon.
+      } else if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 {
+        token = true
+      } else { return false }
+      i += 1usize
+    }
+    if !token { return false }
+    let want = "content-length"
+    let needle = want.as_bytes()
+    if bytes.len() - start < needle.len() { return false }
+    var j = 0usize
+    while j < needle.len() {
+      let b = bytes[start + j]
+      let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+      if lower != needle[j] { return false }
+      j += 1usize
+    }
+    true
+  }
+
   fn line(inout self, limit: USize) io fails String -> Option[String] {
+    self.line_header = false
     var bytes = Bytes.empty()
     var overflow = false
     loop {
@@ -45,8 +92,14 @@ impl Input {
       if bytes.len() >= limit { overflow = true }
       else { bytes.push(b) }
     }
-    if overflow { fail "MCP input line exceeds size limit" }
-    if !is_valid_utf8(bytes) { fail "invalid UTF-8" }
+    if overflow {
+      self.line_header = Input.header_prefix(bytes)
+      fail "MCP input line exceeds size limit"
+    }
+    if !is_valid_utf8(bytes) {
+      self.line_header = Input.header_prefix(bytes)
+      fail "invalid UTF-8"
+    }
     Option.some(String.from_bytes(bytes))
   }
 
@@ -67,10 +120,14 @@ impl Input {
 
   // Once Content-Length is known, a bad extra header must not leave
   // its body to be interpreted as the next newline-delimited request.
-  fn headers(inout self, initial: USize) io fails String -> String {
-    var used = initial
-    var problem = ""
-    if used > HEADER_LIMIT { problem = "oversized MCP header" }
+  fn frame(inout self, initial_bytes: USize, initial_count: U64) io fails String -> String {
+    var used = initial_bytes
+    var problem = if used > HEADER_LIMIT { "oversized MCP header" } else { "" }
+    var count = initial_count
+    // `framed` means header framing was detected (used for replies);
+    // `known` means a valid Content-Length lets us drain the body.
+    var known = count > 0u64
+    if known { self.framed = true }
     loop {
       let next = match (inout self).line(HEADER_LIMIT) {
         .ok(value) { value }
@@ -87,12 +144,39 @@ impl Input {
         problem = "oversized MCP header"
         continue
       }
-      let colon = header.index_of(":") else 0usize
-      let name = header.slice(0usize,colon).trim()
-      if name.is_empty() { problem = "invalid MCP header" }
-      else if name.to_lower() == "content-length" { problem = "duplicate Content-Length" }
+      let hc = header.index_of(":") else 0usize
+      let hname = header.slice(0usize,hc).trim()
+      if hname.is_empty() {
+        problem = "invalid MCP header"
+      } else if hname.to_lower() == "content-length" {
+        if known {
+          problem = "duplicate Content-Length"
+        } else {
+          // Header framing detected: reply framed, and stay fatal
+          // until a valid length makes the body drainable.
+          self.framed = true
+          self.fatal = true
+          match Input.parse_length(header.slice(hc + 1usize,header.len())) {
+            .ok(v) {
+              count = v
+              known = true
+              self.fatal = false
+            }
+            .err(msg) { problem = msg }
+          }
+        }
+      }
     }
-    problem
+    if known {
+      let payload = (inout self).body(to_usize(count))?
+      if !problem.is_empty() { fail problem }
+      return payload
+    }
+    // Unknown/invalid Content-Length: the body cannot be drained, so
+    // it must not be reinterpreted as the next request.
+    self.fatal = true
+    if !problem.is_empty() { fail problem }
+    fail "missing Content-Length"
   }
 
   fn parse_length(raw_val: String) fails String -> U64 {
@@ -123,71 +207,55 @@ impl Input {
 
   pub fn next(inout self) io fails String -> Option[String] {
     self.framed = false
+    self.fatal = false
     loop {
-      let line = (inout self).line(FRAME_LIMIT + 1usize)? else { return Option.none }
+      var line_error = ""
+      let first: Option[String] = match (inout self).line(FRAME_LIMIT + 1usize) {
+        .ok(value) { value }
+        .err(message) {
+          line_error = message
+          // A failed line that began as a header has an unknown
+          // body boundary: reply framed, then close. Plain
+          // newline-delimited failures were drained to their
+          // newline, so the session can safely continue.
+          if self.line_header {
+            self.framed = true
+            self.fatal = true
+          }
+          Option.none
+        }
+      }
+      if !line_error.is_empty() { fail line_error }
+      let line = first else { return Option.none }
       let raw = line.trim()
       if raw.is_empty() { continue }
-      if raw.len() > FRAME_LIMIT { fail "MCP input line exceeds size limit" }
       let colon = raw.index_of(":") else 0usize
       let hdr_name = if colon > 0usize { raw.slice(0usize,colon).trim().to_lower() } else { "" }
+      if raw.len() > FRAME_LIMIT {
+        if hdr_name == "content-length" || Input.is_other_header(raw) {
+          self.framed = true
+          self.fatal = true
+        }
+        fail "MCP input line exceeds size limit"
+      }
+      // Content-Length may follow other headers. Zero is never a valid
+      // length, so it marks a first header that did not supply the count.
+      var count = 0u64
       if hdr_name == "content-length" {
-        let count = Input.parse_length(raw.slice(colon + 1usize,raw.len()))?
+        // Mark framing (and fatality) before parsing so an invalid
+        // length yields a framed error and ends the session instead
+        // of leaving the body to be read as a new request.
         self.framed = true
-        let problem = (inout self).headers(line.len() + 1usize)?
-        let payload = (inout self).body(to_usize(count))?
-        if !problem.is_empty() { fail problem }
-        return Option.some(payload)
-      }
-      if !Input.is_other_header(raw) {
+        self.fatal = true
+        count = Input.parse_length(raw.slice(colon + 1usize,raw.len()))?
+        self.fatal = false
+      } else if !Input.is_other_header(raw) {
         return Option.some(raw)
+      } else {
+        self.framed = true
       }
-      // Header-order-agnostic framed block (e.g., Content-Type before Content-Length).
-      var used = line.len() + 1usize
-      var problem = if used > HEADER_LIMIT { "oversized MCP header" } else { "" }
-      var has_len = false
-      var count: U64 = 0u64
-      loop {
-        let next = match (inout self).line(HEADER_LIMIT) {
-          .ok(value) { value }
-          .err(message) {
-            problem = message
-            continue
-          }
-        }
-        let header = next else { fail "truncated MCP header" }
-        if header.is_empty() || header == "\r" { break }
-        if !problem.is_empty() { continue }
-        used += header.len() + 1usize
-        if used > HEADER_LIMIT {
-          problem = "oversized MCP header"
-          continue
-        }
-        let hc = header.index_of(":") else 0usize
-        let hname = header.slice(0usize,hc).trim()
-        if hname.is_empty() {
-          problem = "invalid MCP header"
-        } else if hname.to_lower() == "content-length" {
-          if has_len {
-            problem = "duplicate Content-Length"
-          } else {
-            match Input.parse_length(header.slice(hc + 1usize,header.len())) {
-              .ok(v) {
-                count = v
-                has_len = true
-                self.framed = true
-              }
-              .err(msg) { problem = msg }
-            }
-          }
-        }
-      }
-      if has_len {
-        let payload = (inout self).body(to_usize(count))?
-        if !problem.is_empty() { fail problem }
-        return Option.some(payload)
-      }
-      if !problem.is_empty() { fail problem }
-      fail "missing Content-Length"
+      let payload = (inout self).frame(line.len() + 1usize, count)?
+      return Option.some(payload)
     }
   }
 }

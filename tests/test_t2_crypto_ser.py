@@ -481,11 +481,11 @@ fn run_all() io -> Int {{
     .none {{}}
   }}
 
-  // Strict length checks
+  // Strict length checks. Wrong-length AEAD encrypts now panic in the
+  // stdlib (rc=101) instead of returning empty, so they are verified as
+  // separate panicking programs in test_chacha below; hchacha20 still
+  // returns empty for a bad-length nonce.
   let empty = Bytes.empty()
-  if chacha20poly1305_encrypt(empty, n282, a282, pt242).len() != 0usize {{ bad += 1 }}
-  if chacha20poly1305_encrypt(k282, empty, a282, pt242).len() != 0usize {{ bad += 1 }}
-  if xchacha20poly1305_encrypt(k282, n282, a282, pt242).len() != 0usize {{ bad += 1 }}
   if hchacha20(k282, n282).len() != 0usize {{ bad += 1 }}
   match chacha20poly1305_decrypt(k282, n282, a282, a282) {{
     .some(_) {{ bad += 1 }}
@@ -509,6 +509,39 @@ fn main() io -> Unit {{
         "ChaCha20/Poly1305/HChaCha20/XChaCha20 RFC 8439 + draft A.3.1 + 40 OpenSSL 3.6.5 cross-verify + tamper (0 leaks)",
         f"{err} {out} ossl={len(ossl_expected)}",
     )
+
+    # Wrong-length AEAD encrypts panic (rc=101) in the stdlib rather than
+    # returning empty bytes; each case needs its own program because the
+    # panic aborts the process.
+    key32 = 'bytes_from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")'
+    nonce12 = 'bytes_from_hex("070000004041424344454647")'
+    bad_len_cases = [
+        ("t2_chacha_bad_key",
+         f"chacha20poly1305_encrypt(Bytes.empty(), {nonce12}, Bytes.empty(), \"hi\".as_bytes())",
+         "chacha20poly1305_encrypt: key must be 32 bytes"),
+        ("t2_chacha_bad_nonce",
+         f"chacha20poly1305_encrypt({key32}, Bytes.empty(), Bytes.empty(), \"hi\".as_bytes())",
+         "chacha20poly1305_encrypt: key must be 32 bytes"),
+        ("t2_xchacha_bad_nonce",
+         f"xchacha20poly1305_encrypt({key32}, {nonce12}, Bytes.empty(), \"hi\".as_bytes())",
+         "xchacha20poly1305_encrypt: key must be 32 bytes"),
+    ]
+    for case_name, call, needle in bad_len_cases:
+        bad_src = f"""module {case_name}.main
+use std.pqc (chacha20poly1305_encrypt, xchacha20poly1305_encrypt, bytes_from_hex)
+
+fn main() -> Unit {{
+  let _ = {call}
+}}
+"""
+        bad_bin, bad_err = compile_sweat(sweat_bin, td, case_name, bad_src)
+        if bad_bin is None:
+            check(False, f"{case_name} panics on wrong-length encrypt", bad_err)
+            continue
+        run = run_cmd([bad_bin])
+        check(run.returncode == 101 and needle in run.stderr,
+              f"{case_name} panics on wrong-length encrypt (rc=101)",
+              f"rc={run.returncode} stdout={run.stdout!r} stderr={run.stderr!r}")
 
 
 # ========================================================================

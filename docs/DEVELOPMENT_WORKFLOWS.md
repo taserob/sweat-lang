@@ -5,6 +5,24 @@ and use `./build/sweat-stage2` for `sweat` in
 these examples. See also [compile-time programming](METAPROGRAMMING.md)
 and the [MCP server guide](../tools/sweat-mcp/README.md).
 
+## Find a declaration offline
+
+`sweat context` searches project declarations, the embedded standard
+library and diagnostic explanations. It ranks exact names ahead of
+incidental mentions in a signature or comment. For example, `std.math.pi`
+finds the function first and `std.math.PI` finds the constant first.
+The search also accepts `std.math pi` and falls back to case-insensitive
+matches.
+
+```sh
+sweat context std.collections.lower_bound --budget 300
+sweat context "std.math sqrt" --json --budget 300
+sweat context E0801 --json
+```
+
+Pass `--path` to limit the project files scanned. The budget estimates one
+token per four bytes, rounded up. A section that does not fit is skipped.
+
 ## Pin an installed compiler
 
 Put one version or installation label on a line in `.sweat-version` in your
@@ -26,6 +44,86 @@ prefix. Registration requires symlink support. A project can select a
 registered label but cannot supply a path. Missing versions fail without a
 download. Use `SWEAT_IGNORE_PIN=1` to run the current compiler explicitly.
 
+## Check public contracts
+
+Save this example as `sample.swt` and use a compiler built from this
+checkout. The caller must supply a nonnegative value.
+
+```sweat
+module sample
+
+pub fn nonnegative(x: Int) -> Int {
+  requires x >= 0
+  ensures result >= 0
+  x
+}
+```
+
+Save the baseline before editing. Run the comparison after changing the
+function. Both commands also accept a package directory.
+
+```sh
+sweat api-check sample.swt --contracts --snapshot sample.api
+sweat api-check sample.swt --contracts --check sample.api --json
+```
+
+Use the same feature flags in both commands. Legacy snapshots cover public
+signatures and effects. To include `requires` and `ensures` clauses, regenerate
+the baseline with `--contracts`. The comparison ignores whitespace and comments
+between tokens and preserves clause order. For example, changing `requires x >= 0`
+to `requires x > 0` produces a `contracts_changed` entry with both versions
+and exit status 1. Even a logically equivalent rewrite can require review.
+The `breaking` field continues to flag removals and wider effects.
+
+Use `sweat check sample.swt --verify-contracts --json` to run the static
+verifier separately. A refuted clause produces E1910. Clauses the compiler
+cannot prove stay in the generated runtime checks. Each item in `clauses`
+has a one-based `line` and `col`. The `site` distinguishes a declaration
+from a call. For a refuted call, `declaration` points back to the specific
+clause so that two failures on one line can be reviewed independently.
+
+Use `sweat check sample.swt --verify-contracts=direct --json` to include
+proved and residual preconditions at direct calls too. For example:
+
+```sweat
+fn withdraw(balance: Int, amount: Int) -> Int {
+  requires amount <= balance
+  ensures result >= 0
+  balance - amount
+}
+fn spend(n: Int) -> Int {
+  withdraw(1000, 250) + withdraw(1000, n)
+}
+```
+
+The report marks the first call `proved` and the second `residual`.
+Changing `250` to `1250` gives `E1910` with `amount=1250`. Each total counts
+rows in `clauses`; filter on `site` to separate calls from declarations.
+The call checker uses integer and Boolean literals and parameter type bounds.
+It visits direct calls in typed function and test bodies, including method
+calls written as properties, without trying to prove that each call is
+reachable. Indirect calls, dynamic dispatch, implicit operators, global
+initializers and calls inside contract clauses are outside this report.
+A successful call-site proof never removes the callee's runtime precondition.
+Postconditions describe successful returns. If the verifier finds no such
+return or cannot follow the control flow, it leaves the clause `residual`.
+
+At a workspace root, `sweat check --workspace --verify-contracts --json`
+returns one report in dependency order. Use `-p NAME` to check one member
+and its dependencies. Identical findings from shared dependencies appear
+once. Distinct call sites, failed clauses and counterexamples stay visible.
+The verifier checks each selected member even with `--incremental` and
+collects the report serially even with `-j`. A type error prevents a complete
+report, so the command prints diagnostics only.
+
+The verifier uses integer ranges from types, preconditions and guards to
+bound products and quotients. For example, `requires n >= 0 && n <= 1000 && parts >= 2`
+lets it prove `ensures n / parts <= 500`. It keeps a runtime check if
+the expression in the clause could divide by zero or overflow its type.
+For `x >= 0`, the verifier can also prove that the result of `x % 10` is
+between 0 and 9. Remainder operations in clauses still run. Proving a bound
+on `result` leaves checked arithmetic in the function body intact.
+
 ## Install agent skills
 
 ```sh
@@ -38,10 +136,10 @@ sweat skills install --global
 sweat skills remove spack --global
 ```
 
-The four bundled workflows cover the language, `sweat-mcp`, `sweat-motion`
-and `spack`. Project skills live in `.agents/skills/NAME/SKILL.md` under
+The bundled workflows cover the language, `sweat-mcp`, `sweat-motion`,
+`spack` and `sweat-verify`. Project skills live in `.agents/skills/NAME/SKILL.md` under
 the working directory. Global skills use the same layout under the home
-directory. `install` without a name writes all four. `update` refreshes
+directory. `install` without a name writes every bundled skill. `update` refreshes
 installed skills. Changes to the installed text invalidate its recorded
 SHA-256 checksum, so replacement and removal stop to protect local edits.
 Save customizations separately before reinstalling. No network is needed.
@@ -119,6 +217,8 @@ detect stale source without writing it.
 ## Reload a single function on Linux
 
 Build a trusted ELF module using `sweat build game.swt --dylib -o game.so`.
+Native libraries and objects without a Sweat process entry point see empty
+argument and environment lists. Pass any required settings from the host.
 Keep state in the host and export `sweat_hot_layout() -> U64` returning
 `@layout_hash(State)`. In an unsafe I/O context, use the following pattern
 with the [example module](../examples/hot-reload/game.swt).
@@ -141,7 +241,42 @@ convention. Resolve the pointer again after a swap and never swap while a
 call is active. This uses the Linux x86-64 and ARM64 ELF loader and
 requires trusted code. See the [reload tests](../tests/test_hotreload.py).
 
+## Inspect a stripped Linux build
+
+Use the same target and optimization flags with `asm` and `build`.
+
+```sh
+sweat asm examples/hello --release --strip --fn main --target aarch64-linux
+sweat asm tests/concurrency/reductions.swt --release --strip --opt-notes --json
+```
+
+Omitting `--strip` requests DWARF debug information, which can change the
+instructions selected by the optimizer. With `--strip`, Sweat reads the
+function names, addresses and sizes from the stripped ELF symbol table.
+An inlined function may have no separate body. Use `--fn` or `--filter`
+to match part of a function name or its mangled symbol. When a suitable
+disassembler is unavailable, `asm` shows the machine code in hexadecimal.
+With `--json --opt-notes`, stdout contains the function array and stderr
+contains one JSON object per optimization note.
+
 ## Measure development workflows
+
+Use `--timings` with `build`, `check` or `lint` to see where compilation
+time goes. For example, compare a clean build with two cached builds.
+
+```sh
+sweat build examples/hello --timings --no-cache
+sweat build examples/hello --timings --incremental
+sweat build examples/hello --timings --incremental
+```
+
+On success stdout contains one JSON object. Diagnostics stay on stderr.
+`phases_ns` lists the work performed in order, including cache hits.
+`total_ns` is the sum of those elapsed times, starting after option parsing.
+Workspaces report one aggregate `workspace` phase. `arena_peak_bytes`
+measures the compiler arena's highest allocation offset. This includes
+reserved table space and can exceed resident memory. Run
+`check --verify-contracts` separately since it uses stdout for its report.
 
 Run `make bench-development` from a clean Linux x86-64 checkout with
 Python 3 and Node.js with WASI support. The harness pins itself and its

@@ -4,6 +4,7 @@
 import argparse
 import concurrent.futures
 import json
+import os
 import signal
 import time
 from pathlib import Path
@@ -25,9 +26,17 @@ def main():
         reg = ["--registry", store, "--pubkey", pub]
         count = 0
 
-        def run(*args, status=0):
+        # Default containment must not depend on the caller's environment:
+        # strip the outside-workspace opt-in unless a call sets it explicitly.
+        # (Only `audit` enforces containment; build/lock/run keep resolving
+        # sibling and registry-store paths as before.)
+        def run(*args, status=0, env=None):
             nonlocal count
-            r = subprocess.run([compiler, *args], capture_output=True, text=True, cwd=root, timeout=30)
+            child_env = dict(os.environ)
+            child_env.pop("SWEAT_ALLOW_OUTSIDE_WORKSPACE", None)
+            if env:
+                child_env.update(env)
+            r = subprocess.run([compiler, *args], capture_output=True, text=True, cwd=root, timeout=30, env=child_env)
             assert r.returncode == status, (args, status, r.returncode, r.stderr, r.stdout)
             if status and args[0] != "audit":
                 assert r.stderr and not r.stdout, (args, r.stderr, r.stdout)
@@ -107,7 +116,13 @@ def main():
         run("lock", app, "--check")
         run("run", app, "--human")
         (root / "feed").write_text("sweat-advisories-v1 1\nTEST-1 high sample * 1.2.11\n")
-        audit = json.loads(run("audit", app, "--advisories", "feed", "--json", status=1))
+        # `add` records registry dependencies as absolute paths into the
+        # store, outside the consumer package. Default audit containment
+        # rejects that escape; the operator opts in explicitly for this
+        # intentional layout, and only for this call.
+        run("audit", app, "--advisories", "feed", "--json", status=2)
+        audit = json.loads(run("audit", app, "--advisories", "feed", "--json", status=1,
+                               env={"SWEAT_ALLOW_OUTSIDE_WORKSPACE": "1"}))
         assert audit["dependencies"] == 2 and audit["findings"][0]["package"] == "sample"
 
         before = (manifest.read_bytes(), lock.read_bytes())

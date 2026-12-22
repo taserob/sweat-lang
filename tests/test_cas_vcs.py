@@ -479,6 +479,21 @@ fn main() io -> Unit {
     r_elf = run_cmd(["readelf", "-l", out_bin])
     check("DYN" in r_elf.stdout and "INTERP" not in r_elf.stdout, "binary built from DB is static PIE with zero PT_INTERP")
 
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    images = []
+    for mode in ("--release", "--no-opt"):
+        result = run_cmd([SWEAT, "cas", "build", "main", "--target", "aarch64-linux",
+                          "--strip", mode, "-o", out_bin], cwd=work)
+        check(result.returncode == 0, f"AArch64 CAS build {mode}", result.stderr)
+        if result.returncode == 0:
+            with open(out_bin, "rb") as image:
+                images.append(image.read())
+            if qemu:
+                result = run_cmd([qemu, out_bin])
+                check(result.returncode == 0 and result.stdout.strip() == "dot=110",
+                      f"AArch64 CAS output {mode}", result.stdout + result.stderr)
+    check(len(images) == 2 and images[0] != images[1], "AArch64 CAS respects --no-opt")
+
 
 # =========================================================================
 # 5. Zero-Cost Worktrees (`sweat wt`) & Semantic Diff

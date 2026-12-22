@@ -75,7 +75,7 @@ use std.os (mmap_anon, munmap_raw)
 use std.image (Image)
 use std.rt (
   load_u8, store_u8, load_u32, store_u32, fill_alpha, copy_bytes,
-  to_u64, to_u8, to_u32, to_usize
+  to_u64, to_u8, to_u32, to_i32, to_usize, heap_alloc_count
 )
 
 const BUFFERS: U32 = @BUFFERS@u32
@@ -96,7 +96,74 @@ fn scalar_fill(ptr: RawPtr, n: USize, color: U32) -> Unit {
 @SCALAR@
 }
 
+fn check_solid_fills() {
+  // Exercise odd/even tails, short and bulk spans, and both clipped edges.
+  for run in 1u32..68u32 {
+    let width = run + 2u32
+    let base = Image.new_rgba(width, 5u32, 0x10203040u32)
+    var solid = base
+    var opaque = base
+    var mixed = base
+    (inout solid).fill_rect(1u32, 1u32, run, 0xffffffffu32, 0x55667788u32)
+    (inout opaque).fill_rect_alpha(-1i32, 1i32, to_i32(run + 1u32), 3i32, 0x556677ffu32)
+    (inout mixed).fill_rect_alpha(-1i32, -1i32, 2i32, 2i32, 0x50607080u32)
+    for y in 0u32..5u32 {
+      for x in 0u32..width {
+        let a = if y > 0u32 && x > 0u32 && x <= run { 0x55667788u32 } else { 0x10203040u32 }
+        let b = if y > 0u32 && y < 4u32 && x < run { 0x556677ffu32 } else { 0x10203040u32 }
+        let c = if x == 0u32 && y == 0u32 { 0x304050a0u32 } else { 0x10203040u32 }
+        assert solid.get_pixel(x, y) == a
+        assert opaque.get_pixel(x, y) == b
+        assert mixed.get_pixel(x, y) == c
+        assert base.get_pixel(x, y) == 0x10203040u32
+      }
+    }
+  }
+}
+
+fn check_shared_images() {
+  // A whole-frame write must preserve both Image and Bytes snapshots.
+  // The odd-width rows exercise the aligned bulk copy and the tail.
+  let original = Image.new_rgba(19u32, 3u32, 0x11223344u32)
+  let saved = original.pixels
+  var dst = original
+  let src = Image.new_rgba(19u32, 3u32, 0xAABBCCDDu32)
+  assert (inout dst).replace_with(src)
+  for i in 0usize..dst.pixels.len() {
+    assert dst.pixels[i] == src.pixels[i]
+    assert saved[i] == original.pixels[i]
+  }
+  for y in 0u32..3u32 {
+    for x in 0u32..19u32 {
+      assert original.get_pixel(x, y) == 0x11223344u32
+      assert dst.get_pixel(x, y) == 0xAABBCCDDu32
+    }
+  }
+  // Replacing a unique destination does not allocate.
+  let before = heap_alloc_count()
+  assert (inout dst).replace_with(original)
+  assert heap_alloc_count() == before
+  assert src.get_pixel(0u32, 0u32) == 0xAABBCCDDu32
+
+  // Replacing between aliases must preserve future value semantics.
+  var alias = src
+  assert (inout alias).replace_with(src)
+  (inout alias).set_pixel(0u32, 0u32, 0u32)
+  assert src.get_pixel(0u32, 0u32) == 0xAABBCCDDu32
+
+  // A malformed public image is rejected before detaching or copying.
+  let bad = Image(width: 0xffffffffu32, height: 0xffffffffu32, pixels: saved)
+  var invalid = bad
+  let mark = heap_alloc_count()
+  assert !(inout invalid).replace_with(bad)
+  (inout invalid).fill_rect(0u32, 0u32, 1u32, 1u32, 0u32)
+  (inout invalid).fill_rect_alpha(0i32, 0i32, 1i32, 1i32, 0xffu32)
+  assert heap_alloc_count() == mark
+}
+
 fn main() io -> Unit {
+  check_shared_images()
+  check_solid_fills()
   let cap = MAX_PX * 4usize
   let ma = unsafe { mmap_anon(cap, 3) }
   let a = match ma { .ok(p) { p } .err(e) { println("mmap: " + e.message); return } }
@@ -253,9 +320,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=SWEAT)
     args = ap.parse_args()
-    comp = args.compiler
+    with tempfile.TemporaryDirectory(prefix="sweat-fill-alpha-") as tmp:
+        return run_checks(args.compiler, tmp)
 
-    tmp = tempfile.mkdtemp(prefix="sweat-fill-alpha-")
+
+def run_checks(comp, tmp):
     src_dir = write_pkg(tmp, "fillalpha", "fillalpha", 64)
     out = os.path.join(tmp, "fillalpha-bin")
 

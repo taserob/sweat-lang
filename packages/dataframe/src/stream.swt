@@ -1,11 +1,8 @@
 module dataframe.stream
 
-use dataframe (Column, DataFrame, Kind, Metric)
-use std.math (abs, is_finite)
+use dataframe (Rows, Column, DataFrame, Kind, Metric, sum_roundoff, MAX_CELLS, MAX_GROUPS)
+use std.math (is_finite)
 use std.rt (to_f64, to_int)
-use std.unicode (decode_str_at)
-
-const MAX_GROUPS: USize = 262144usize
 
 struct Summary {
   n: USize
@@ -23,17 +20,22 @@ fn single(value: Option[F64]) fails String -> Summary {
   Summary(n: 1usize, sum: x, correction: 0.0, low: x, high: x)
 }
 
-fn combine(ref a: Summary, ref b: Summary) fails String -> Summary {
-  if a.n == 0usize { return b }
-  if b.n == 0usize { return a }
-  if a.n > 0x7fffffffffffffffusize - b.n { fail "measurement count overflow" }
+// Ring counts are bounded by width. Event-time buckets check their
+// count before entering this update, which can still overflow the sum.
+@inline(always)
+fn combine(inout a: Summary, ref b: Summary) -> Bool {
+  if a.n == 0usize { a = b; return true }
+  if b.n == 0usize { return true }
   let sum = a.sum + b.sum
-  let error = if abs(a.sum) >= abs(b.sum) { (a.sum - sum) + b.sum } else { (b.sum - sum) + a.sum }
+  let error = sum_roundoff(a.sum, b.sum, sum)
   let correction = a.correction + b.correction + error
-  if !is_finite(sum + correction) { fail "measurement sum overflow" }
-  let low = if a.low < b.low { a.low } else { b.low }
-  let high = if a.high > b.high { a.high } else { b.high }
-  Summary(n: a.n + b.n, sum: sum, correction: correction, low: low, high: high)
+  if !is_finite(sum + correction) { return false }
+  a.n += b.n
+  a.sum = sum
+  a.correction = correction
+  if a.low >= b.low { a.low = b.low }
+  if a.high <= b.high { a.high = b.high }
+  true
 }
 
 fn metric(ref s: Summary) -> Option[Metric] {
@@ -43,19 +45,17 @@ fn metric(ref s: Summary) -> Option[Metric] {
 }
 
 fn column(ref frame: DataFrame, ref name: String) fails String -> Column {
-  for i in 0usize..frame.names.len() {
-    if frame.names[i] == name { return frame.columns[i] }
-  }
-  fail "unknown stream column"
+  frame.find(name) else { fail "unknown stream column" }
 }
 
 fn sample(ref col: Column, row: USize) fails String -> Option[F64] {
   if col.present[row] == 0u8 { return Option.none }
-  if col.kind == Kind.real { return Option.some(col.reals[row]) }
-  let x = col.integers[row]
-  if x < -9007199254740991 || x > 9007199254740991 { fail "measurement exceeds safe integer precision" }
-  Option.some(to_f64(x))
+  let x = col.number(row) else { fail "measurement exceeds safe integer precision" }
+  Option.some(x)
 }
+
+// At most 2^20 leaves. The root stays local and needs no path entry.
+const PATH_LENGTH: USize = 20usize
 
 // Each key uses a segment tree over a circular buffer. Replacing a leaf
 // touches log2(width) summaries without rescanning or subtracting a
@@ -67,34 +67,34 @@ struct Ring {
 
 impl Ring {
   fn new(width: USize) -> Ring {
-    var nodes: List[Summary] = List.empty()
-    for _ in 0usize..width * 2usize { nodes.push(empty()) }
+    let nodes: List[Summary] = List.filled(width * 2usize, empty())
     Ring(next: width, nodes: nodes)
   }
 
-  fn put(inout self, ref leaf: Summary) fails String -> Option[Metric] {
+  fn put(inout self, ref leaf: Summary, inout path: [Summary; PATH_LENGTH]) fails String -> Option[Metric] {
     // Compute first, then commit so an overflow cannot corrupt the tree.
-    var path = [empty(); 21]
-    path[0usize] = leaf
+    var current = leaf
     var i = self.next
     var depth = 0usize
     while i > 1usize {
-      let next = combine(path[depth], self.nodes[i ^ 1usize])?
+      path[depth] = current
       depth += 1usize
-      path[depth] = next
+      if !combine(inout current, self.nodes[i ^ 1usize]) { fail "measurement sum overflow" }
       i /= 2usize
     }
+    // A future update only reads siblings. The root is never a sibling.
     i = self.next
-    for j in 0usize..depth + 1usize {
+    for j in 0usize..depth {
       self.nodes[i] = path[j]
       i /= 2usize
     }
     self.next += 1usize
     if self.next == self.nodes.len() { self.next = self.nodes.len() / 2usize }
-    metric(path[depth])
+    metric(current)
   }
 }
 
+/// Fixed-width trailing measurements for each active key in arrival order.
 pub struct Rolling {
   width: USize
   max_keys: USize
@@ -115,6 +115,11 @@ impl Rolling {
 
   /// Null occupies one position without contributing a measurement.
   pub fn push(inout self, key: String, value: Option[F64]) fails String -> Option[Metric] {
+    var path = [empty(); PATH_LENGTH]
+    self.update(key, value, inout path)?
+  }
+
+  fn update(inout self, ref key: String, value: Option[F64], inout path: [Summary; PATH_LENGTH]) fails String -> Option[Metric] {
     if key.len() > 256usize { fail "stream key too long" }
     let leaf = single(value)?
     let slot = self.index.get(key).unwrap_or(self.rings.len())
@@ -124,7 +129,7 @@ impl Rolling {
       self.names.push(key)
       self.rings.push(Ring.new(self.width))
     }
-    self.rings[slot].put(leaf)?
+    self.rings[slot].put(leaf, inout path)?
   }
 
   /// Transactional batch with one trailing result per selected input row.
@@ -135,11 +140,13 @@ impl Rolling {
       fail "expected text key and numeric measurement"
     }
     var staged = self
-    var results: List[Option[Metric]] = List.empty()
-    for row in frame.rows {
+    var path = [empty(); PATH_LENGTH]
+    var results: List[Option[Metric]] = List.with_capacity(frame.len())
+    for pos in 0usize..frame.len() {
+      let row = frame.rows.at(pos)
       if k.present[row] == 0u8 { fail "null rolling key" }
       let observation = sample(v, row)?
-      let current = staged.push(k.strings[row], observation)?
+      let current = staged.update(k.strings[row], observation, inout path)?
       results.push(current)
     }
     self = staged
@@ -191,12 +198,15 @@ impl Bucket {
       self.values.push(leaf)
       return true
     }
-    let next = combine(self.values[slot], leaf)?
-    self.values[slot] = next
+    if self.values[slot].n > 0x7fffffffffffffffusize - leaf.n {
+      fail "measurement count overflow"
+    }
+    if !combine(inout self.values[slot], leaf) { fail "measurement sum overflow" }
     false
   }
 }
 
+/// Final statistics for a key over the half-open interval [start, end).
 pub struct ClosedWindow {
   pub key: String
   pub start: Int
@@ -204,6 +214,7 @@ pub struct ClosedWindow {
   pub stats: Option[Metric]
 }
 
+/// Event-time windows closed by advancing stream progress.
 pub struct TimeWindows {
   width: Int
   lateness: Int
@@ -302,7 +313,8 @@ impl TimeWindows {
     }
     var staged = self
     var late = 0usize
-    for row in frame.rows {
+    for pos in 0usize..frame.len() {
+      let row = frame.rows.at(pos)
       if k.present[row] == 0u8 || t.present[row] == 0u8 { fail "null stream key or timestamp" }
       let observation = sample(v, row)?
       let accepted = staged.push(k.strings[row], t.integers[row], observation)?
@@ -339,35 +351,22 @@ impl TimeWindows {
 /// One native row per closed group. Null-only groups report count zero
 /// with missing sum, mean, min and max.
 pub fn window_frame(ref windows: List[ClosedWindow]) fails String -> DataFrame {
-  if windows.len() > 1048576usize { fail "window frame too large" }
-  var rows: List[USize] = List.empty()
-  var columns: List[Column] = List.empty()
-  var names: List[String] = List.empty()
-  names.push("key")
-  names.push("start")
-  names.push("end")
-  names.push("count")
-  names.push("sum")
-  names.push("mean")
-  names.push("min")
-  names.push("max")
+  if windows.len() > MAX_CELLS / 8usize { fail "window frame too large" }
+  let n = windows.len()
+  let names: List[String] = List.from(["key", "start", "end", "count", "sum", "mean", "min", "max"])
+  var columns: List[Column] = List.with_capacity(names.len())
   columns.push(Column.new(Kind.text))
   for _ in 1..4 { columns.push(Column.new(Kind.integer)) }
   for _ in 4..8 { columns.push(Column.new(Kind.real)) }
+  for i in 0usize..columns.len() { columns[i].reserve_values(n) }
+  var measured = Bytes.with_capacity(n)
   for i in 0usize..windows.len() {
     let w = windows[i]
     if w.key.len() > 256usize || w.start < 0 || w.end <= w.start { fail "invalid window" }
-    var p = 0usize
-    while p < w.key.len() {
-      let rune = decode_str_at(w.key, p)
-      if !rune.valid { fail "invalid UTF-8 window key" }
-      p += rune.len
-    }
-    rows.push(i)
+    if !w.key.is_valid_utf8() { fail "invalid UTF-8 window key" }
     columns[0usize].strings.push(w.key)
     columns[1usize].integers.push(w.start)
     columns[2usize].integers.push(w.end)
-    for j in 0usize..4usize { columns[j].present.push(1u8) }
     match w.stats {
       .some(m) {
         if m.count == 0usize || m.count > 0x7fffffffffffffffusize { fail "invalid measurement count" }
@@ -377,16 +376,19 @@ pub fn window_frame(ref windows: List[ClosedWindow]) fails String -> DataFrame {
         columns[5usize].reals.push(m.mean)
         columns[6usize].reals.push(m.min)
         columns[7usize].reals.push(m.max)
-        for j in 4usize..8usize { columns[j].present.push(1u8) }
+        measured.push(1u8)
       }
       .none {
         columns[3usize].integers.push(0)
-        for j in 4usize..8usize {
-          columns[j].reals.push(0.0)
-          columns[j].present.push(0u8)
-        }
+        for j in 4usize..8usize { columns[j].reals.push(0.0) }
+        measured.push(0u8)
       }
     }
   }
-  DataFrame(names: names, columns: columns, rows: rows)
+  // The first four columns are always present. All four measurements
+  // are either present together or null together, so share each mask.
+  let present = Bytes.filled(n, 1u8)
+  for j in 0usize..4usize { columns[j].present = present }
+  for j in 4usize..8usize { columns[j].present = measured }
+  DataFrame(names: names, columns: columns, rows: Rows.dense(n))
 }

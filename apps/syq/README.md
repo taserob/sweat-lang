@@ -20,14 +20,24 @@ Use `--` to end option parsing. `--help` and `--version` exit successfully.
   compact mode. `-r` emits decoded strings followed by a newline, including
   any newlines already in the string. Other values remain JSON. `-s` slurps
   all YAML documents in a stream into a JSON array.
+* Input is loaded whole and bounded at 256 MiB; larger inputs fail with an error.
 * `-e` returns 1 for a final false or null, 4 for no results and 0 otherwise.
   Without it a successful query returns 0. YAML errors return 1. Option,
   filter, type and I/O errors return 2.
 * The recursive-descent query AST supports `.`, `.name`, `.["odd.key"]`,
   zero-based `.[0]`, `.[]`, slices, pipes (`|`), comma (`,`), parenthesized
   expressions, arithmetic/comparisons/boolean operators, `select(...)`,
-  `keys`, `length`, `type`, `map(...)`, and object/array constructors. Missing
-  keys and indices produce null. Empty or comment-only input produces no results.
+  `keys`, `length`, `type`, `map(...)`, `sort`, `unique`, `sort_by(...)`, and
+  object/array constructors. Missing keys and indices produce null. Empty or
+  comment-only input produces no results.
+* `sort`, `unique` and `sort_by(expr)` use jq's total value order: null,
+  booleans, numbers, strings, arrays, then objects. Numbers compare exactly
+  without F64 rounding, arrays compare element-wise, and objects compare
+  sorted keys then values so structural equality ignores map insertion order.
+  Sorting is stable, so equal keys keep input order, and a missing sort key is
+  null. Each sort key is cached once per element instead of being reparsed on
+  every comparison. A `sort_by` key expression must produce one value per
+  element.
 
 ## YAML subset
 
@@ -50,7 +60,11 @@ stay text.
 
 This is a subset parser. Directives, custom tags, and complex non-string keys
 are unsupported. Alias expansion is bounded against billion-laughs bombs,
-nesting is capped at 64, and the JSON tree is capped at 1,000,000 nodes.
+nesting is capped at 64, and each input document is capped at 1,000,000
+JSON nodes. Slurping several documents uses their combined node counts
+plus the enclosing array. Quoted keys and scalar literals use a one-node
+limit. Duplicate input keys are rejected. In an object constructed by a
+filter, a later assignment to the same key takes precedence.
 
 ## Verification and local timing
 

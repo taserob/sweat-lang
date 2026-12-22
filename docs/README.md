@@ -16,6 +16,8 @@
 | [diagnostics.md](diagnostics.md) | Structured JSON diagnostic & fix-it schema (`--json` / `--human`) |
 | [TEMPLATES.md](TEMPLATES.md) | Start a concurrent CLI, library or HTTP service |
 | [NESTED_POOL.md](NESTED_POOL.md) | Join child tasks in bounded worker pools |
+| [Stack depth](STACK_DEPTH.md) | Set stack budgets and inspect direct recursive calls |
+| [Test allocations](TEST_ALLOCATIONS.md) | Measure and limit allocations per native unit test |
 | [Bootstrap](../bootstrap/README.md) | Sweat seed, checksums and reproducible builds |
 | [PERFORMANCE.md](PERFORMANCE.md) | Tuning worker counts, file transfers and frame latency |
 | [PROFILING.md](PROFILING.md) | CPU, lock and I/O profiles, Studio and profile-guided builds |
@@ -34,7 +36,7 @@
 
 ## AI Agent Reference (`docs/agent/`)
 
-Run `make agent-dict` to extract the public symbols for 59 standard library modules, 47 diagnostic codes and 10 verified recipes.
+Run `make agent-dict` to refresh public standard library symbols, diagnostics and verified recipes. The [generated primer](agent/llms.txt) lists the current counts.
 
 | File | Purpose |
 |---|---|

@@ -7,6 +7,23 @@ allocator lock in the package. Both manifests forbid unsafe code.
 
 Add a local dependency using `sweat add pool --path /path/to/sweat/packages/pool`.
 
+## Session slots
+
+The separate `pool.sessions` module supports shared, bounded session pools.
+Redis and PostgreSQL use it for admission, deadlines and closing idle
+sessions. Each client owns its connections, validates protocol state and
+decides whether a returned session can be reused.
+
+* `SessionSlots.new(capacity)` accepts 1 through 64 slots. Supply unique
+  nonnegative IDs with `put(id, false)`. Never share an ID between leases.
+* `acquire(wait_ms)` returns an idle ID or an error. A zero wait polls once.
+  A wait above one hour is invalid. If all sessions have been retired,
+  callers get `closed` until the owner replenishes the pool.
+* Pair each successful acquisition with one `put(id, true)` or retire the
+  lease with `put(-1, true)`. Dispose of a live ID yourself if `put` rejects it.
+* `close(dispose)` permanently stops admission. The first caller disposes
+  of idle IDs outside the lock. Outstanding leases still belong to callers.
+
 ## Records
 
 ```swt
@@ -82,9 +99,15 @@ without a copy, [Dispatch.update_crc32c_prefix](../dispatch/) accepts
 
 Keep the scratch buffer uniquely owned and finish using each returned
 `Block` before reusing its storage. Retaining a copy is safe but subsequent
-writes can trigger copy-on-write allocations. Initialization uses
-`std.uuid.v4` and allocates memory. The zero-allocation checks cover the
-steady-state workloads below. These APIs have no `@realtime` guarantee.
+writes can trigger copy-on-write allocations. Initialization allocates
+slot and buffer storage. The zero-allocation checks cover the steady-state
+workloads below. These APIs have no `@realtime` guarantee.
+
+`Pool` and `FrameBuffers` use `std.uuid.v4` to identify their owner. UUID
+generation uses stack storage and requires OS randomness. WASI Preview 1
+hosts must supply `random_get`. On Windows and macOS, build with
+`--desktop-runtime`. Construction panics if the host fails to provide
+random bytes.
 
 ## Verification
 

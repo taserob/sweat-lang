@@ -1,0 +1,446 @@
+"""Check compiler text buffers, packed tokens, JSON and byte searches."""
+import argparse
+import json
+from pathlib import Path
+import random
+import subprocess
+import tempfile
+
+from test_backends import QEMU
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = r'''module sweatc.main
+
+use std.env (args)
+use std.rt (buf_free, load_u8, store_u8, to_u8, to_u32, to_u64, to_usize)
+use sweatc.sys (is_null, null_ptr, ptr_add, write_all)
+use sweatc.mem (Arena, compiler_buffer, compiler_arena, arena_from_memory, arena_alloc, arena_calloc,
+  name_record,
+  CodeLabels, name_index, name_find, store_record_name,
+  Str, interner_new, interner_get, bbuf_new, bbuf_append, bbuf_lit, bbuf_push, bbuf_u64_dec, bbuf_i64_dec, u64_dec_len, json_push_str,
+  str_lit, str_contains, str_cmp, str_eq, str_eq_lit, str_find_range, str_starts_with, str_ends_with)
+use sweatc.json_scan (json_match_key, json_read_str, json_skip_str, json_skip_val, json_skip_ws)
+use sweatc.diag (diag_new, diag_register_source, diag_byte_to_line_col)
+use sweatc.ast (PMODE_OWNED, PMODE_REF, PMODE_INOUT)
+use sweatc.types (sym_empty, sym_pmode_flags, sym_pmode, sym_const_state, SF_MUTATED, SF_ADDR_TAKEN)
+use sweatc.x64 (CC_NE, x64_new, x64_new_label, x64_bind_label, x64_nop, x64_jcc, x64_jmp, x64_relax_function,
+  x64_jtbl_dispatch, x64_begin_jtbl, x64_emit_jtbl_entry)
+use sweatc.lexer (Tok, TokList, toklist_push, toklist_kind, toklist_sym, toklist_span, toklist_get,
+  toklist_set_span, toklist_payload, lex_file,
+  TK_FN, TK_IDENT, TK_ENSURES, TK_OLD, TK_DOT, TK_RESULT, TK_SEMI, TK_BANG, TK_DOLLAR, TK_PERCENT,
+  TK_AMP, TK_LPAR, TK_RPAR, TK_STAR, TK_PLUS, TK_COMMA, TK_MINUS, TK_SLASH, TK_COLON, TK_TYPESEMI,
+  TK_LT, TK_EQ, TK_GT, TK_QMARK, TK_AT, TK_LSQB, TK_RSQB, TK_CARET, TK_LBRACE, TK_RBRACE, TK_PIPE,
+  TK_EQEQ, TK_BANGEQ, TK_LE, TK_GE, TK_PLUSEQ, TK_MINUSEQ, TK_STAREQ, TK_SLASHEQ, TK_PERCENTEQ,
+  TK_ARROW, TK_ANDAND, TK_OROR, TK_LSHIFT, TK_RSHIFT, TK_DOTDOT, TK_DOTDOTEQ, TK_STRING, TK_INT,
+  TK_EOF)
+
+// Exercise the exact signed-byte boundaries independently of instruction
+// selection and register allocation in a particular source-level example.
+fn branch_limits(inout a: Arena) unsafe {
+  let mark = a.pos
+  for n in [126usize, 127usize, 128usize] {
+    for forward in [true, false] {
+      var x = x64_new(inout a)
+      x.relax_enabled = true
+      let target = x64_new_label(inout a, inout x)
+      if forward { x64_jcc(inout a, inout x, CC_NE, target) }
+      else { x64_bind_label(inout x, target) }
+      for _ in 0usize..n { x64_nop(inout a, inout x) }
+      if forward { x64_bind_label(inout x, target) }
+      else { x64_jmp(inout a, inout x, target) }
+      let old = x.code.len
+      let map = x64_relax_function(inout a, inout x, 0usize, 0usize, 0usize, 0usize, 0usize)
+      assert map.remap(old) == x.code.len
+      if forward && n <= 127usize {
+        assert x.code.len == n + 2usize && x.fixup_len == 0usize
+        assert load_u8(x.code.ptr, 0usize) == 0x75u8 && load_u8(x.code.ptr, 1usize) == to_u8(n)
+      } else if !forward && n == 126usize {
+        assert x.code.len == n + 2usize && x.fixup_len == 0usize
+        assert load_u8(x.code.ptr, n) == 0xebu8 && load_u8(x.code.ptr, n + 1usize) == 0x80u8
+      } else {
+        assert x.code.len == old && x.fixup_len == 1usize
+      }
+      a.pos = mark
+    }
+  }
+}
+
+// Distances use the smallest unsigned width that fits *before* shrinking
+// the arms. The bytes must describe the final layout, with or without cuts.
+fn table_limits(inout a: Arena) unsafe {
+  let mark = a.pos
+  for n in [255usize, 256usize, 65535usize, 65536usize] {
+    for shrink in [true, false] {
+      var x = x64_new(inout a)
+      x.relax_enabled = true
+      let table = x64_new_label(inout a, inout x)
+      let first = x64_new_label(inout a, inout x)
+      let last = x64_new_label(inout a, inout x)
+      let pc = x64_jtbl_dispatch(inout a, inout x, table)
+      let arms = x.code.len
+      x64_bind_label(inout x, first)
+      while x.code.len < arms + n - 6usize { x64_nop(inout a, inout x) }
+      if shrink { x64_jmp(inout a, inout x, last) }
+      else { for _ in 0..5 { x64_nop(inout a, inout x) } }
+      x64_bind_label(inout x, last)
+      x64_nop(inout a, inout x)
+      let width = x64_begin_jtbl(inout a, inout x, pc, arms)
+      let want = if n < 256usize { 1u32 } else if n < 65536usize { 2u32 } else { 4u32 }
+      assert width == want
+      x64_bind_label(inout x, table)
+      let base = x.code.len
+      x64_emit_jtbl_entry(inout a, inout x, base, first, width)
+      x64_emit_jtbl_entry(inout a, inout x, base, last, width)
+      let map = x64_relax_function(inout a, inout x, 0usize, 0usize, 0usize, 0usize, 0usize)
+      let distance = if shrink { n - 5usize } else { n }
+      let pos = map.remap(base)
+      assert pos == arms + distance && x.code.len == pos + 2usize * to_usize(width)
+      assert x.fixup_len == 1usize // only the RIP-relative table address remains
+      for i in 0usize..to_usize(width) {
+        let shift = i * 8usize
+        assert load_u8(x.code.ptr, pos + i) == to_u8(distance >> shift)
+        assert load_u8(x.code.ptr, pos + to_usize(width) + i) == to_u8(1usize >> shift)
+      }
+      a.pos = mark
+    }
+  }
+}
+
+fn native_tables(inout arena: Arena) unsafe {
+  // Mutation and address escape are independent of the parameter ABI.
+  for mode in [PMODE_OWNED, PMODE_REF, PMODE_INOUT] {
+    var s = sym_empty()
+    s.flags = sym_pmode_flags(mode)
+    assert (s.flags & (SF_MUTATED | SF_ADDR_TAKEN)) == 0u32 && sym_pmode(s) == mode
+    s.flags = s.flags | SF_MUTATED
+    assert (s.flags & SF_ADDR_TAKEN) == 0u32 && sym_pmode(s) == mode
+    s.flags = s.flags | SF_ADDR_TAKEN
+    assert sym_pmode(s) == mode && sym_const_state(s) == 0u32
+  }
+  var labels = CodeLabels.new(inout arena, 1usize)
+  let entry = labels.reserve(inout arena, 1usize)
+  assert !labels.bound(entry)
+  labels.bind(entry, 0usize)
+  let first = labels.reserve(inout arena, 64usize)
+  assert first == entry + 1usize && labels.bound(entry) && labels.offset(entry) == 0u64
+  for i in first..labels.len { assert !labels.bound(i) }
+  assert !labels.bound(labels.len)
+  labels.bind(first, 32usize)
+  labels.bind(first, 80usize)
+  assert labels.offset(first) == 80u64
+
+  let records = arena_alloc(inout arena, 72usize)
+  let a = str_lit("first")
+  let b = str_lit("second")
+  store_record_name(records, a)
+  store_record_name(ptr_add(records, 24usize), b)
+  store_record_name(ptr_add(records, 48usize), a)
+  var names = name_index(records, 3usize, 24usize)
+  let mark = arena.pos
+  assert name_find(inout arena, inout names, a, 2usize) == 2usize
+  assert arena.pos == mark
+  assert name_find(inout arena, inout names, b, 0usize) == 1usize
+  let indexed = arena.pos
+  assert name_find(inout arena, inout names, a, 3usize) == 0usize
+  assert name_find(inout arena, inout names, a, 2usize) == 2usize
+  assert name_find(inout arena, inout names, str_lit("absent"), 3usize) == 3usize
+  assert arena.pos == indexed
+}
+
+fn diagnostic_sources(inout arena: Arena) unsafe {
+  var de = diag_new(inout arena, true)
+  // Cross several source table growths. Look up older entries after every
+  // growth, including a byte inside CRLF and a non-ASCII column.
+  let names = arena_alloc(inout arena, 514usize)
+  let src = str_lit("a\r\nβ\r🌊\nx")
+  for i in 0usize..257usize {
+    store_u8(names, 2usize * i, to_u8(65usize + i / 26usize))
+    store_u8(names, 2usize * i + 1usize, to_u8(65usize + i % 26usize))
+    let file = Str(ptr: ptr_add(names, i * 2usize), len: 2usize)
+    diag_register_source(inout arena, inout de, file, src)
+    let before = arena.pos
+    let (ln, col) = diag_byte_to_line_col(inout arena, inout de, file, src, 10usize)
+    assert ln == 3u32 && col == 2u32 && arena.pos > before
+    let indexed = arena.pos
+    let first = Str(ptr: names, len: 2usize)
+    let (cr, crcol) = diag_byte_to_line_col(inout arena, inout de, first, src, 2usize)
+    assert cr == 1u32 && crcol == 3u32 && arena.pos == indexed
+  }
+  let stable = arena.pos
+  for i in 0usize..257usize {
+    let file = Str(ptr: ptr_add(names, (256usize - i) * 2usize), len: 2usize)
+    let (ln, col) = diag_byte_to_line_col(inout arena, inout de, file, src, 99usize)
+    assert ln == 4u32 && col == 2u32
+  }
+  assert arena.pos == stable
+
+  // An index borrowing eleven records also supports appending names.
+  let records = arena_alloc(inout arena, 11usize * 16usize)
+  for i in 0usize..11usize {
+    let file = Str(ptr: ptr_add(names, i * 2usize), len: 2usize)
+    store_record_name(ptr_add(records, 16usize * i), file)
+  }
+  var growing = name_index(records, 11usize, 16usize)
+  for i in 11usize..257usize {
+    let file = Str(ptr: ptr_add(names, i * 2usize), len: 2usize)
+    let entry = name_record(inout arena, inout growing, file, true)
+    assert !is_null(entry) && growing.count == i + 1usize
+  }
+  for i in 0usize..257usize {
+    let file = Str(ptr: ptr_add(names, i * 2usize), len: 2usize)
+    assert name_find(inout arena, inout growing, file, growing.count) == i
+  }
+
+  // Replace the same path in-place. Every re-registration invalidates the
+  // previous line table, even with equal source addresses and lengths.
+  let path = str_lit("AA")
+  let edit = Str(ptr: arena_alloc(inout arena, 2usize), len: 2usize)
+  store_u8(edit.ptr, 0usize, 10u8)
+  store_u8(edit.ptr, 1usize, 97u8)
+  diag_register_source(inout arena, inout de, path, edit)
+  let (line1, col1) = diag_byte_to_line_col(inout arena, inout de, path, edit, 2usize)
+  assert line1 == 2u32 && col1 == 2u32
+  store_u8(edit.ptr, 0usize, 98u8)
+  let mark = arena.pos
+  for _ in 0..1000 { diag_register_source(inout arena, inout de, path, edit) }
+  assert arena.pos == mark
+  let (line2, col2) = diag_byte_to_line_col(inout arena, inout de, path, edit, 2usize)
+  assert line2 == 1u32 && col2 == 3u32
+  let (old, old_col) = diag_byte_to_line_col(inout arena, inout de, path, src, 12usize)
+  assert old == 4u32 && old_col == 2u32
+  let (miss, miss_col) = diag_byte_to_line_col(inout arena, inout de, str_lit("missing"), src, 5usize)
+  assert miss == 2u32 && miss_col == 2u32
+}
+
+fn lexical_tokens(inout arena: Arena) unsafe {
+  var it = interner_new(inout arena)
+  var de = diag_new(inout arena, true)
+  // fn and gy collide in the short spelling cache. old and result must
+  // change kinds inside ensures, except after a dot.
+  let source = str_lit("fn gy fn old result ensures old .old result .result\nold result ! $ % & ( ) * + , - . / : ; < = > ? @ [ ] ^ { } | == != <= >= += -= *= /= %= -> && || << >> .. ..= \"01234567\\n🌊abcdefghijklmnop\" r#\"01234567\\nabcdefgh\"# 42u32")
+  let list = lex_file(inout arena, inout it, inout de, str_lit("lex.swt"), source.ptr, source.len)
+  assert de.error_count == 0u32
+  let expected = [
+    TK_FN, TK_IDENT, TK_FN, TK_IDENT, TK_IDENT, TK_ENSURES, TK_OLD, TK_DOT, TK_IDENT, TK_RESULT,
+    TK_DOT, TK_IDENT, TK_SEMI, TK_IDENT, TK_IDENT, TK_BANG, TK_DOLLAR, TK_PERCENT, TK_AMP, TK_LPAR,
+    TK_RPAR, TK_STAR, TK_PLUS, TK_COMMA, TK_MINUS, TK_DOT, TK_SLASH, TK_COLON, TK_TYPESEMI, TK_LT,
+    TK_EQ, TK_GT, TK_QMARK, TK_AT, TK_LSQB, TK_RSQB, TK_CARET, TK_LBRACE, TK_RBRACE, TK_PIPE,
+    TK_EQEQ, TK_BANGEQ, TK_LE, TK_GE, TK_PLUSEQ, TK_MINUSEQ, TK_STAREQ, TK_SLASHEQ, TK_PERCENTEQ,
+    TK_ARROW, TK_ANDAND, TK_OROR, TK_LSHIFT, TK_RSHIFT, TK_DOTDOT, TK_DOTDOTEQ, TK_STRING,
+    TK_STRING, TK_INT, TK_SEMI, TK_EOF
+  ]
+  var i = 0usize
+  for k in expected {
+    assert toklist_kind(list, i) == k
+    i += 1usize
+  }
+  assert i == list.len
+  assert toklist_kind(list, USize.max) == TK_EOF
+  let end = toklist_span(list, USize.max)
+  assert end.s_byte == to_u32(source.len) && end.e_byte == end.s_byte
+  assert toklist_sym(list, 0usize) == toklist_sym(list, 2usize)
+  assert str_eq_lit(interner_get(it, toklist_sym(list, 1usize)), "gy")
+  assert str_eq_lit(interner_get(it, toklist_sym(list, list.len - 5usize)), "01234567\n🌊abcdefghijklmnop")
+  assert str_eq_lit(interner_get(it, toklist_sym(list, list.len - 4usize)), "01234567\\nabcdefgh")
+  let number = toklist_get(list, list.len - 3usize)
+  assert number.s_line == 2u32 && number.int_val == 42u64 && number.e_byte == to_u32(source.len)
+}
+
+fn packed_tokens(inout arena: Arena) unsafe {
+  let file = str_lit("example.swt")
+  var list = TokList(file: file, ptr: null_ptr(), len: 0usize, cap: 0usize,
+    src_ptr: file.ptr, src_len: file.len, origins: null_ptr(), desc: null_ptr())
+  // Exercise every tag bit, both overflow states and growth of the backing array.
+  for i in 0usize..512usize {
+    let tag = to_u32(i % 256usize)
+    toklist_push(inout arena, inout list, Tok(kind: tag, sym: U32.max - tag,
+      s_line: 1u32, s_col: 2u32, s_byte: 3u32, e_line: 4u32, e_col: 5u32, e_byte: U32.max,
+      int_suf: 255u32 - tag, overflow: i >= 256usize, int_val: U64.max - to_u64(i)))
+  }
+  toklist_set_span(list, 255usize, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32)
+  toklist_payload(list, 256usize, U32.max)
+  for i in 0usize..512usize {
+    let tag = to_u32(i % 256usize)
+    let t = toklist_get(list, i)
+    let sp = toklist_span(list, i)
+    assert str_eq(sp.file, file)
+    assert sp.s_line == t.s_line && sp.s_col == t.s_col && sp.s_byte == t.s_byte
+    assert sp.e_line == t.e_line && sp.e_col == t.e_col && sp.e_byte == t.e_byte
+    assert t.kind == tag && toklist_kind(list, i) == t.kind
+    assert t.sym == U32.max - tag && toklist_sym(list, i) == t.sym
+    assert t.int_suf == 255u32 - tag && t.overflow == (i >= 256usize)
+    let payload = if i == 256usize { to_u64(U32.max) } else { U64.max - to_u64(i) }
+    assert t.int_val == payload
+    if i == 255usize {
+      assert t.s_line == 7u32 && t.s_col == 8u32 && t.s_byte == 9u32
+      assert t.e_line == 10u32 && t.e_col == 11u32 && t.e_byte == 12u32
+    } else {
+      assert t.s_line == 1u32 && t.s_col == 2u32 && t.s_byte == 3u32
+      assert t.e_line == 4u32 && t.e_col == 5u32 && t.e_byte == U32.max
+    }
+  }
+}
+
+fn main() io {
+  unsafe {
+    let buf = compiler_buffer(1048576usize)
+    var a = compiler_arena(buf)
+    branch_limits(inout a)
+    table_limits(inout a)
+    // Overlap two dirty ranges, an alignment gap and untouched pages.
+    let p = arena_alloc(inout a, 5usize)
+    let q = arena_alloc(inout a, 8193usize)
+    for i in 0usize..5usize { store_u8(p, i, 255u8) }
+    for i in 0usize..8193usize { store_u8(q, i, 255u8) }
+    a.pos = 5usize
+    let first = arena_calloc(inout a, 32usize)
+    assert load_u8(p, 4usize) == 255u8 && load_u8(q, 32usize) == 255u8
+    for i in 0usize..32usize { assert load_u8(first, i) == 0u8 }
+    a.pos = 0usize
+    let both = arena_calloc(inout a, 10000usize)
+    for i in 0usize..10000usize { assert load_u8(both, i) == 0u8 }
+    // A buffer provided by a caller need not start zeroed.
+    store_u8(both, 0usize, 255u8)
+    var reused = arena_from_memory(both, 10000usize)
+    assert load_u8(arena_calloc(inout reused, 1usize), 0usize) == 0u8
+    // Append an unaligned slice of the completed prefix, with and
+    // without growth. The prefix must survive a change of backing store.
+    for n in [0usize, 1usize, 7usize, 8usize, 15usize, 16usize, 17usize,
+              31usize, 32usize, 33usize, 64usize, 127usize, 128usize, 129usize] {
+      var part = bbuf_new(inout a, 64usize)
+      for i in 0usize..n + 1usize { bbuf_push(inout a, inout part, to_u8(i)) }
+      let src = ptr_add(part.ptr, 1usize)
+      bbuf_append(inout a, inout part, src, n)
+      assert part.len == n * 2usize + 1usize
+      for i in 0usize..n {
+        assert load_u8(part.ptr, i + 1usize) == to_u8(i + 1usize)
+        assert load_u8(part.ptr, n + 1usize + i) == to_u8(i + 1usize)
+      }
+    }
+    // Compact an initialized span inside the same backing store.
+    // The last native block would reread overwritten source bytes.
+    var shifted = bbuf_new(inout a, 64usize)
+    for i in 0usize..18usize { bbuf_push(inout a, inout shifted, to_u8(i)) }
+    shifted.len = 0usize
+    let from = ptr_add(shifted.ptr, 1usize)
+    bbuf_append(inout a, inout shifted, from, 17usize)
+    for i in 0usize..17usize { assert load_u8(shifted.ptr, i) == to_u8(i + 1usize) }
+    var out = bbuf_new(inout a, 64usize)
+    // The first two-digit value crosses the 64-byte buffer boundary.
+    for _ in 0..63 { bbuf_push(inout a, inout out, 32u8) }
+    for number in [NUMBERS] {
+      let offset = out.len
+      bbuf_u64_dec(inout a, inout out, number)
+      assert out.len - offset == u64_dec_len(number)
+      bbuf_push(inout a, inout out, 10u8)
+    }
+    bbuf_i64_dec(inout a, inout out, Int.min)
+    // Interleave borrowed strings and temporary values across buffer growth.
+    for i in 0..64 {
+      let key = "key{i}"
+      bbuf_lit(inout a, inout out, key)
+      bbuf_lit(inout a, inout out, ":{i} ")
+      bbuf_lit(inout a, inout out, key)
+    }
+    let bytes = arena_alloc(inout a, 256usize)
+    for i in 0usize..256usize { store_u8(bytes, i, to_u8(i)) }
+    json_push_str(inout a, inout out, Str(ptr: bytes, len: 256usize))
+    let argv = args()
+    for i in 1usize..argv.len() {
+      let text = str_lit(argv[i])
+      let (end, value) = json_read_str(inout a, text, 0usize)
+      assert !is_null(value.ptr) && end == text.len && load_u8(value.ptr, value.len) == 0u8
+      assert json_skip_str(text, 0usize) == end && json_skip_val(text, 0usize) == end
+      let mark = a.pos
+      let (next, matched) = json_match_key(inout a, text, 0usize, value)
+      assert matched && next == end && mark == a.pos
+      let (skip, other) = json_match_key(inout a, text, 0usize, str_lit("non-matching key"))
+      assert !other && skip == end && mark == a.pos
+      assert write_all(1, value.ptr, value.len)
+      json_push_str(inout a, inout out, value)
+    }
+    assert write_all(1, out.ptr, out.len)
+    let nested = str_lit(" \t\r\n[1, {\"key\":\"\\\"}[]\",\"k\":[[]]}] ,2")
+    assert json_skip_ws(nested, 0usize) == 4usize
+    assert json_skip_val(nested, 0usize) == nested.len - 3usize
+    let partial = str_lit("\"unterminated\\")
+    let (stop, missing) = json_read_str(inout a, partial, 0usize)
+    assert stop == partial.len && is_null(missing.ptr)
+    let (past, match_empty) = json_match_key(inout a, partial, 0usize, str_lit(""))
+    assert past == partial.len && !match_empty
+    assert json_skip_str(partial, 0usize) > partial.len
+    assert json_skip_val(partial, 0usize) == partial.len
+    let hay = str_lit("HAYSTACK")
+    assert str_contains(hay, str_lit("")) && str_starts_with(hay, "") && str_ends_with(hay, "")
+    assert str_starts_with(hay, "abc") && str_ends_with(hay, "abc")
+    assert !str_starts_with(hay, "bc") && !str_ends_with(hay, "ab")
+    assert str_eq(hay, hay) && str_cmp(hay, hay) == 0
+    assert str_cmp(str_lit(""), hay) == -1 && str_cmp(hay, str_lit("abc")) == 1
+    assert str_cmp(str_lit("a\0z"), str_lit("a\0x")) == 1
+    assert str_cmp(str_lit("Z"), str_lit("µ")) == -1
+    SEARCHES
+    native_tables(inout a)
+    diagnostic_sources(inout a)
+    lexical_tokens(inout a)
+    packed_tokens(inout a)
+    buf_free(buf)
+  }
+}
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", default=ROOT / "build/sweat-stage2", type=Path)
+    args = parser.parse_args()
+    rng = random.Random(9301)
+    values = ["", "a", "🙂", "\b\f\t\n\r\"\\/\0", "µ水" * 127, "x" * 4096 + "\n" + "z" * 4096]
+    # Force the escaped path, then cross a buffer boundary with ordinary
+    # bytes, a surrogate pair, an escape or the trailing zero.
+    values += ["\n" + "x" * (n - 1) + tail for n in (61, 62, 63, 64, 65, 127, 128)
+               for tail in ("", "x", "🌊", "\t")]
+    values += ["".join(rng.choices('Aab42\\"🌊水ê\0\r\t', k=rng.randrange(128))) for _ in range(96)]
+    encoded = [json.dumps(v, ensure_ascii=ascii_only) for v in values for ascii_only in (True, False)]
+    encoded.extend([r'"\/"', r'"\ud800"', r'"\udc00"', r'"\ud800\u0041"'])
+    decoded = [v for v in values for _ in range(2)] + ["/", "�", "�", "�A"]
+    numbers = [10, 0, 2**64 - 1] + [10**p + i for p in range(20) for i in (-1, 0, 1)]
+    expected = "".join(decoded).encode() + b" " * 63
+    expected += "".join(f"{n}\n" for n in numbers).encode() + str(-(2**63)).encode()
+    expected += "".join(f"key{i}:{i} key{i}" for i in range(64)).encode()
+    expected += json.dumps(bytes(range(128)).decode() + "�" * 128).replace(r"\u007f", "\x7f").encode()
+    expected += "".join(json.dumps(v, ensure_ascii=False) for v in decoded).encode()
+    hay = "abc" + "a" * 127 + "x" + "a" * 127 + "abc"
+    checks = []
+    for n in (0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 255):
+        other = hay[:n] + "b" + hay[n + 1:]
+        if hay == other:
+            other = hay[:n] + "a" + hay[n + 1:]
+        checks.append(f'assert !str_eq_lit(hay, "{other}") && '
+                      f'str_cmp(hay, str_lit("{other}")) == {1 if hay > other else -1}')
+    for needle in ("", "a", "x", "abc", "ba", "aaaaxaa", "aaaaab", "a" * 33, hay + "x"):
+        for start in (0, 1, 64, 129, 131, 258, len(hay)):
+            for end in (start, min(start + 15, len(hay)), len(hay) - 1, len(hay)):
+                pos = hay.find(needle, start, end) if needle else -1
+                checks.append(f'assert str_find_range(hay, {start}usize, {end}usize, str_lit("{needle}"))'
+                              f' == {end if pos < 0 else pos}usize')
+    with tempfile.TemporaryDirectory() as tmp:
+        package = Path(tmp)
+        src = package / "src"
+        src.mkdir()
+        (package / "sweat.json").write_text('{"name":"sweatc","src":"src"}')
+        for name in ("host", "sys", "mem", "json_scan", "lexer", "type_ext", "ast", "diag",
+                     "types", "version", "elf", "dwarf", "x64", "a64"):
+            (src / f"{name}.swt").symlink_to(ROOT / "compiler" / "src" / f"{name}.swt")
+        source = SOURCE.replace("NUMBERS", ", ".join(f"{v}u64" for v in numbers))
+        (src / "main.swt").write_text(source.replace("HAYSTACK", hay).replace("SEARCHES", "\n    ".join(checks)))
+        exe = package / "runner"
+        for target, mode, prefix in (("x86_64", "--no-opt", []), ("x86_64", "--release", []),
+                                     ("aarch64", "--release", [QEMU])):
+            subprocess.run([args.compiler, "build", package, "--no-cache", "--human", "--target",
+                            target, mode, "-o", exe], check=True, timeout=45)
+            assert subprocess.check_output([*prefix, exe, *encoded], timeout=15) == expected
+            print(f"{target} {mode} passed lexer and 512 packed tokens, {len(encoded)} JSON strings and {len(checks)} bounded searches")
+
+
+if __name__ == "__main__":
+    main()

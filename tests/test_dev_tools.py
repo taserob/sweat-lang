@@ -118,7 +118,7 @@ class DeveloperTools(unittest.TestCase):
                 self.assertNotIn(b"INTERP", headers)
                 self.assertNotIn(b"RWE", headers)
                 self.assertIn(b"GNU_STACK", headers)
-        for source in ("tools/gen-studio", "tools/swt_to_stdlib.swt",
+        for source in ("tools/agent-dict", "tools/gen-studio", "tools/swt_to_stdlib.swt",
                        "tools/gen_unicode_tables.swt"):
             run("build/sweat-stage2", "test", source, "--human")
 

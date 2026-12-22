@@ -58,9 +58,14 @@ Reuse one client per concurrent worker. The timeout argument is in milliseconds 
 
 ## Connection pooling
 
+The SDK includes the shared [session slots](../pool/README.md#session-slots)
+package. If you copy this package separately, keep `pool` beside `postgres`
+so the relative dependency in `sweat.json` resolves.
+
 `postgres.pool` opens a fixed number of authenticated connections. Keep the owner alive in the service and pass copies of `pool.handle()` to workers.
 
 ```sweat
+use postgres (Query, Results, PgError)
 use postgres.pool (Pool, PoolHandle)
 
 pub fn start_pool(uid: U32, ref password: Bytes) io fails PgError -> Pool {
@@ -88,6 +93,7 @@ pub fn report(handle: PoolHandle, region: String) io fails PgError -> Results {
 Use a dedicated database client and a trusted migration role separate from the application role. The migration role must be able to create its history schema and alter the application objects. Pass the complete ordered history on each deployment.
 
 ```sweat
+use postgres (Client, PgError)
 use postgres.migrations (Migration, migrate)
 
 pub fn upgrade(inout db: Client) io fails PgError -> USize {

@@ -31,14 +31,18 @@ fn main() io {
 
 The output is `Total 15`. The cursor owns a shared copy of its input. Each
 range uses byte offsets in the original string and excludes its end. Calling
-`next()` or iterating with `for row in lines(input)` returns owned strings
-instead. Both styles advance the same cursor.
+`next()` or iterating with `for row in lines(input)` returns owned strings.
+`next_view()` returns a view of the next field. All three methods advance
+the same cursor.
 
 * `lines(text)` accepts LF and CRLF. A final terminator adds no extra row.
   Empty input has no rows. A lone carriage return stays in the data.
 * `split(text, separator)` preserves empty fields, including the one after
   a final separator. An empty separator yields the whole input once,
   matching `String.split`.
+* `split_ascii_whitespace(text)` skips empty fields and separates words on
+  space, horizontal tab, LF, form feed and CR. Vertical tab and NUL stay in
+  the data. Like `split` and `lines`, it supports `next_view()`.
 * `Builder.new()` starts empty. `reserve(n)` makes room for at least n
   additional bytes. A successful `try_push_str(text, limit)` leaves the
   total length at or below the byte limit. A failed append changes nothing.
@@ -46,6 +50,63 @@ instead. Both styles advance the same cursor.
 * `as_string()` copies the written prefix. `clear()` keeps the allocation
   and does not erase old bytes. If builders share storage, the first write
   can allocate a private copy.
+
+## Keep a field without copying it
+
+`text.view(start, end)` returns a `std.core.StringView`. Use it to pass a
+field to another function or keep it after a cursor advances. The view
+retains the source string, so even a temporary input stays alive.
+
+```sweat
+@forbid(unsafe)
+module amounts
+
+use std.core (StringView)
+use std.strings (lines)
+
+fn amount(ref row: StringView) -> Int {
+  let (name, value) = row.split_once("=") else panic("missing separator")
+  if name.is_empty() { panic("empty name") }
+  value.parse_int() else panic("invalid amount")
+}
+
+fn main() {
+  var rows = lines("tax=12\r\ncredit=-4\n")
+  var total = 0
+  loop {
+    let row = rows.next_view() else { break }
+    total += amount(row)
+  }
+  assert total == 8
+}
+```
+
+* `view` and `subslice(start, end)` clamp both byte offsets to the input
+  length and exclude the end. Reversed ranges are empty. A boundary can
+  fall inside a UTF-8 character.
+* `len()` counts bytes. `get(i)` returns `Option[U8]` and gives `none` for an
+  out-of-range index. All offsets, including results from `index_of(pattern)`,
+  `last_index_of(pattern)` and `find_byte(byte, start)`, are relative to the view.
+* `split_once(separator)` and `rsplit_once(separator)` exclude the first
+  or last separator and return two views. An empty separator matches at
+  the beginning for `split_once` and at the end for `rsplit_once`.
+* `parse_int()` accepts an optional sign. `parse_u64()` accepts only
+  decimal digits. Both reject empty fields, whitespace and overflow.
+  If you already have byte offsets, use `text.parse_int_range(start, end)`
+  or `text.parse_u64_range(start, end)`. They exclude the end and reject
+  reversed or out-of-bounds ranges. None of these operations copies a field.
+* `json_quote()` writes the field as a JSON string, including the surrounding
+  quotes, in one allocation. It reads only the view's bytes. A UTF-8
+  sequence cut by either boundary gets the same replacement characters as
+  `view.to_string().json_quote()`.
+* Even a small view keeps the entire input alive. Use `to_string()` to copy
+  a field before storing it long-term, then drop the view. `String.slice`
+  and `String.as_bytes` still make independent copies.
+
+Run `python3 tests/test_string_view.py --bench` after bootstrapping to compare
+time and heap allocations for 50,000 rows on x86-64 and Wasm. The benchmark
+alternates `next()` and `next_view()` on both line and whitespace cursors,
+checks all totals and reports medians over nine runs after a warmup.
 
 ## Find, split and replace
 
@@ -55,14 +116,21 @@ All search positions are zero-based byte offsets. Methods on `String` and
 | Call | Result |
 |---|---|
 | `index_of(pattern)` | First match as `Option[USize]` |
+| `last_index_of(pattern)` | Last match, including overlapping matches |
 | `index_of_from(pattern, start)` | First match at or after start, in original coordinates |
 | `find_byte(byte, start)` | First matching byte at or after start |
 | `count_byte(byte)` | Total matching bytes |
 
 A start past the end returns `Option.none`. An empty pattern at a valid
-start matches there. On strings, `last_index_of` includes overlapping
-matches and returns the length for an empty pattern. For example,
+start matches there. On both strings and byte arrays, `last_index_of`
+returns the length for an empty pattern. For example,
 `"ababa".last_index_of("aba")` returns `Option.some(2usize)`.
+
+On `Bytes`, `sum_range(start, len)` adds the unsigned byte values into a
+`U64` without copying. Like `count_byte_range(byte, start, len)`, it stops
+at the end of the buffer and returns zero for an empty range or a start
+at or beyond the end. For example, `b"ABC".sum_range(1usize, 8usize)`
+returns `133u64`.
 
 `split_once` and `rsplit_once` return an optional pair of strings without
 the separator. `strip_suffix` returns the prefix only if the suffix matches.
@@ -73,9 +141,185 @@ decoded character. Invalid UTF-8 consumes one byte at a time. For example,
 
 Search uses a byte scan for single-byte needles. Longer patterns filter
 candidates using two positions and switch to the Two-Way algorithm after
-four failed verifications. This bounds the worst-case work linearly in
-input and pattern length with constant auxiliary space. Replacement counts
-matches first so it can allocate the final string once.
+four failed verifications. On long inputs, one more scan checks the two
+suffix starts computed by Two-Way when those positions differ. This helps
+when the pattern's endpoints are common but its interior is distinctive.
+Worst-case work stays linear in input and pattern length with constant
+auxiliary space. Replacement counts matches first so it can allocate the
+final string once.
+
+## Check and reuse reserved storage
+
+For `List[T]` and `Bytes`, `capacity()` returns the number of element slots
+in the current allocation. Only the first `len()` elements are readable.
+Both queries also work as properties. They never allocate or detach a copy.
+
+```sweat
+fn main() {
+  var bytes = Bytes.with_capacity(64usize)
+  bytes.extend("row")
+  assert bytes.len == 3usize && bytes.capacity >= 64usize
+  let room = bytes.capacity() - bytes.len()
+  bytes.reserve(room + 1usize)
+  assert bytes.capacity() >= 65usize
+}
+```
+
+`reserve(n)` makes room for at least `n` additional elements. The growth
+factor can vary. A write to shared storage can allocate even when there
+is spare capacity. `std.strings.Builder` uses the same byte buffer and
+reports capacity in bytes.
+
+## Shorten a list or byte buffer
+
+Use `truncate(limit)` on a mutable `List[T]` or `Bytes` to keep at most
+the first `limit` elements. It returns `Unit`. A limit at least as large as
+the current length leaves the collection unchanged.
+
+```sweat
+fn main() {
+  var scores = List.from([17, 11, 8, 5])
+  let snapshot = scores
+  scores.truncate(2usize)
+  scores.push(10)
+  assert scores[2usize] == 10 && snapshot[2usize] == 8
+}
+```
+
+For elements without cleanup, truncation changes only the length. A
+later write still respects copy-on-write. Managed values are released
+from the end, just as with repeated `pop()`. Truncating a byte buffer
+does not erase the bytes held in its storage.
+
+## Combine list operations
+
+Use `xs.filter(fn(x) { x > 0 }).len()` to count positive values. For scalar
+lists, optimized x86-64, AArch64 and Wasm builds can count matches directly and
+skip allocating a temporary list. The same applies to `.len` and
+`.is_empty()` immediately after `filter` or `map`.
+
+The predicate still runs once per element in order, even when the first
+element matches. Use `xs.any(fn(x) { x > 0 })` when you want to stop at
+the first match.
+
+```sweat
+@forbid(unsafe)
+module statistics
+
+fn main() {
+  let xs = List.from([0, 2, 7, 8, 7])
+  let total = xs.filter(fn(x) { x > 2 }).map(fn(x) { x & 3 }).fold(0, fn(sum, x) { sum + x })
+  assert total == 6
+  assert xs.map(fn(x) { x % 2 }).find(fn(x) { x == 1 }).unwrap_or(0) == 1
+}
+```
+
+Simple scalar `map` and `filter` chains can share one traversal with
+`fold`, `find`, `any`, `all` or a count. The compiler keeps intermediate
+lists when it cannot preserve evaluation order, including closures with
+captures and operations that might skip or reorder a panic. Use
+`python3 tests/test_list_pipeline.py --baseline-compiler /path/to/old/sweat`
+to compare allocation counts, output, executable size and running time.
+
+## Read overlapping windows or adjacent batches
+
+`windows(xs, width)` and `chunks(xs, width)` yield `Slice[T]` views of a
+list snapshot. They visit the input lazily and share its storage. You can
+keep an individual view after the cursor goes away. A later write to the
+source list preserves the snapshot and may allocate a private copy.
+
+Here are the half-open ranges for a five-element list.
+
+| Iterator | Ranges |
+| --- | --- |
+| `windows(xs, 3usize)` | `0..3`, `1..4`, `2..5` |
+| `chunks(xs, 3usize)` | `0..3`, `3..5` |
+
+Use `Windows.new(view, width, step, partial)` to choose a stride or work
+on a subrange. A step larger than the width leaves gaps. With `partial`
+set to `true`, each start inside the view yields a window, even when only
+a short tail remains. With `false`, only full windows qualify. Empty input
+yields nothing. A zero width or step panics even on empty input.
+
+```sweat
+@forbid(unsafe)
+module batches
+
+use std.collections (Windows, windows)
+use std.core (Slice)
+
+fn main() {
+  var xs = List.from([4, 9, 3, 7, 8])
+  var rises = 0
+  for pair in windows(xs, 2usize) {
+    if pair.get(1usize).unwrap_or(0) > pair.get(0usize).unwrap_or(0) {
+      rises += 1
+    }
+  }
+  assert rises == 3
+
+  let view: Slice[Int] = Slice.from_list(xs, 1usize, 5usize)
+  var cursor: Windows[Int] = Windows.new(view, 3usize, 2usize, true)
+  let (lo, hi) = cursor.next_range() else panic("missing first window")
+  assert lo == 0usize && hi == 3usize
+  xs[3usize] = 99
+  let tail = cursor.next() else panic("missing tail")
+  assert tail.len() == 2usize && tail.get(0usize).unwrap_or(0) == 7
+}
+```
+
+`next_range()` and `next()` advance the same cursor. Range indices
+are zero-based within the input view and the end index is exclusive. A
+plain `for part in cursor` iterates a copy. Use `for part in inout cursor`
+to resume with the next window after a `break`.
+
+## Compute offsets in one pass
+
+`scan(values, seed, step)` returns the seed and each successive result of
+`step(accumulator, item)`, from left to right. It reserves the output list
+once. Empty input produces a list containing only the seed. Use `fold`
+when only the final value matters.
+
+```sweat
+@forbid(unsafe)
+module offsets
+
+use std.collections (scan)
+
+fn main() {
+  let fields = List.from(["é", "cat", ""])
+  let bytes = scan(fields, 0usize, fn(pos: USize, field: String) -> USize {
+    pos + field.len()
+  })
+  // Field i spans bytes[i]..bytes[i + 1] in the concatenated text.
+  assert bytes[0usize] == 0usize && bytes[1usize] == 2usize
+  assert bytes[2usize] == 5usize && bytes[3usize] == 5usize
+}
+```
+
+## Write decimal numbers to a stream
+
+```sweat
+@forbid(unsafe)
+module report
+use std.io (BufWriter)
+
+fn report() io fails IoError {
+  var out = BufWriter.new(1)
+  out.write_int(-7)?
+  out.write(",")?
+  out.write_u64_line(42u64)?
+  out.flush()?
+}
+
+fn main() io {
+  match report() { .ok(_) {} .err(e) { panic(e.message) } }
+}
+```
+
+`write_int` and `write_u64` format directly into the buffered output
+without constructing a temporary string. The `_line` variants append LF.
+Flush once at the end of a batch to report any pending write errors.
 
 ## Choose a queue
 
@@ -83,7 +327,7 @@ matches first so it can allocate the final string once.
 @forbid(unsafe)
 module queues
 
-use std.collections (BinaryHeap, Deque, lower_bound, upper_bound, binary_search)
+use std.collections (BinaryHeap, Deque, equal_range, binary_search)
 
 fn main() {
   var pending: Deque[Int] = Deque.with_capacity(3usize)
@@ -91,8 +335,8 @@ fn main() {
   pending.push_front(2)
   pending.push_back(4)
   let ordered = pending.to_list()
-  assert lower_bound(ordered, 4) == 1usize
-  assert upper_bound(ordered, 4) == 3usize
+  let (first, end) = equal_range(ordered, 4)
+  assert first == 1usize && end == 3usize
   assert binary_search(ordered, 7).is_none()
 
   var jobs: BinaryHeap[Int] = BinaryHeap.from_list(ordered, false)
@@ -116,10 +360,46 @@ fn main() {
   [bounded pipeline](../packages/pipeline/README.md).
 * On ascending lists, `lower_bound` finds the first element at least as
   large as the key and `upper_bound` the first larger element. Either may
-  return the length. `binary_search` returns the first equal index or
+  return the length. `equal_range` returns both bounds as a half-open
+  interval. For a missing key both indices are the insertion position.
+  `binary_search` returns the first equal index or
   `Option.none`. `partition_point` finds the end of a prefix satisfying
   a predicate. These take logarithmic time. `is_sorted` and
   `reverse(inout values)` take linear time.
+
+## Insert keys and retrieve previous values
+
+When you know how many distinct keys to expect, use
+`Map.with_capacity(n)` or `Set.with_capacity(n)`. A fresh collection
+can accept that many distinct entries without growing its storage.
+Zero reserves no storage. Copies, deletions and the keys or values
+themselves can still require allocations. For counts from a file or
+network input, check the size against your application's limits first.
+
+Use `get_or_insert` to give each distinct key its first position. It
+evaluates the default argument on every call, even for existing keys.
+Use `insert` to replace a value and retrieve the previous one. Both share
+the normal insertion path and avoid a second lookup on a missing key.
+
+```sweat
+@forbid(unsafe)
+module positions
+
+fn main() {
+  var first: Map[String, Int] = Map.with_capacity(2usize)
+  assert first.get_or_insert("blue", 3) == 3
+  assert first.get_or_insert("blue", 7) == 3
+  let snapshot = first
+  assert first.insert("blue", 9).unwrap_or(-1) == 3
+  assert first.insert("green", 2).is_none()
+  assert snapshot.get("blue").unwrap_or(-1) == 3
+  assert first.get("blue").unwrap_or(-1) == 9
+}
+```
+
+Replacing an entry preserves its position. Reinserting a removed key puts it
+last. Values follow the normal copy-on-write rules. Use `set` when you do
+not need the old value, or `set_io` if cleanup needs I/O.
 
 ## Combine sets
 
@@ -129,6 +409,10 @@ Import `Set` and `Map` from `std.core`. Both support `clear()`.
 The surviving left-hand elements retain insertion order, followed by any
 right-only elements in insertion order. Use `is_subset` or `is_disjoint`
 when only the relationship matters.
+
+To accumulate batches into a mutable set, call `result.union_with(batch)`.
+It reuses reserved capacity and appends missing keys in batch order.
+The source set and any earlier copies of `result` remain unchanged.
 
 ## Measure on your machine
 

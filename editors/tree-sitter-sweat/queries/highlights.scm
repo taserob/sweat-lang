@@ -15,6 +15,12 @@
 (function_signature
   name: (identifier) @function)
 
+(short_function_declaration
+  name: (identifier) @function)
+
+(param_short_function_declaration
+  name: (identifier) @function)
+
 (type_function_declaration
   name: (identifier) @type.definition)
 
@@ -39,6 +45,15 @@
 (macro_declaration
   name: (identifier) @function.macro)
 
+(macro_invocation
+  name: (identifier) @function.macro)
+
+(item_macro_invocation
+  name: (identifier) @function.macro)
+
+(macro_short_function_declaration
+  name: (identifier) @function)
+
 (const_declaration
   name: (identifier) @constant)
 
@@ -50,6 +65,27 @@
 
 (parameter
   name: (identifier) @variable.parameter)
+
+(short_parameter
+  name: (identifier) @variable.parameter)
+
+(short_parameter_untyped
+  name: (identifier) @variable.parameter)
+
+(short_parameter_mode_typed
+  name: (identifier) @variable.parameter)
+
+(macro_parameters
+  (identifier) @variable.parameter)
+
+(short_binding_statement
+  name: (identifier) @variable)
+
+(var_statement
+  name: (identifier) @variable)
+
+(let_statement
+  pattern: (pattern (identifier) @variable))
 
 ; Calls & fields
 (postfix_expression
@@ -106,23 +142,21 @@
   "for"
   "type"
   "const"
-  "static"
   "let"
   "var"
-  "val"
   "effect"
   "macro"
   "extern"
   "export"
   "resource"
   "test"
-  "bench"
   "where"
   "requires"
   "ensures"
   "example"
   "assert"
   "comptime"
+  "param"
   "asm!"
 ] @keyword
 
@@ -131,6 +165,8 @@
   "pkg"
   "ref"
   "inout"
+  "mut"
+  "multishot"
   "dyn"
 ] @keyword.modifier
 
@@ -158,9 +194,11 @@
 [
   "self"
   "Self"
-  "result"
-  "old"
 ] @variable.builtin
+
+; Statement-only postfix updates
+(postfix_statement
+  operator: (postfix_operator) @operator)
 
 ; Operators & punctuation
 [
@@ -178,6 +216,7 @@
   "*="
   "/="
   "%="
+  ":="
   "<<"
   ">>"
   "="

@@ -5,6 +5,7 @@ import json
 import os
 import platform
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -17,7 +18,83 @@ fn main() io { print(String.from_int(MODE)) }
 """
 
 
+def check_compiler_replacement(compiler, root):
+    """Invalidate all tiers on an in-place compiler edit with restored mtime."""
+    if platform.system() != "Linux":
+        return
+    exe, cache = root / "compiler-copy", root / "compiler-cache"
+    src = root / "identity.swt"
+    src.write_text(FEATURE + 'test "identity" { assert MODE == 1 }\n')
+    shutil.copyfile(compiler, exe)
+    # Put a safe edit location outside the loadable ELF sections and
+    # outside both 64 KiB samples. Neither the file size nor inode changes.
+    with exe.open("ab") as f:
+        f.write(bytes(192 * 1024))
+    exe.chmod(0o755)
+    before = exe.stat()
+
+    def run(command):
+        opts = {"build": ["--incremental", "-o", root / "identity"],
+                "check": ["--incremental"], "test": ["--affected"]}[command]
+        p = subprocess.run([exe, command, src, "--cache-dir", cache, *opts],
+                           env={**os.environ, "SWEAT_CACHE_TRACE": "1"}, cwd=root,
+                           check=True, text=True, capture_output=True, timeout=15)
+        return "cache hit" in p.stderr
+
+    def exercise():
+        for command in ("build", "check", "test"):
+            assert not run(command), (command, "stale hit after compiler change")
+            assert run(command), (command, "no warm hit")
+
+    exercise()
+    with exe.open("r+b") as f:
+        f.seek(-96 * 1024, os.SEEK_END)
+        f.write(b"x")
+    os.utime(exe, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = exe.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino, before.st_size, before.st_mtime_ns)
+    exercise()
+
+    # On coarse timestamps the compiler rehashes on every invocation.
+    if after.st_ctime_ns % 1_000_000_000:
+        memo = cache / "exe-hash"
+        saved = memo.read_bytes()
+        assert len(saved) == 192 and saved.startswith(b"SWEATEX2")
+        # A syntactically valid corruption of the cached full digest must
+        # also cause a rehash. The correct underlying artifact is still hot.
+        changed = b"1" if saved[80:81] == b"0" else b"0"
+        for invalid in (saved[:80] + changed + saved[81:], saved[:-1], b"v=1\n"):
+            memo.write_bytes(invalid)
+            assert run("build")
+            assert memo.read_bytes() == saved
+
+
+def check_batch_storage(compiler, root):
+    """Extra plain files should share the batch's token capacity."""
+    folder = root / "batch"
+    src = folder / "src"
+    src.mkdir(parents=True)
+    (folder / "sweat.json").write_text('{"name":"batch"}')
+    (src / "main.swt").write_text("module batch.main\nfn main() {}\n")
+    padding = "x" * 32768
+
+    def peak(count):
+        for i in range(count):
+            (src / f"m{i}.swt").write_text(f"module batch.m{i}\n//{padding}\n")
+        out = subprocess.check_output([compiler, "check", folder, "--no-cache", "--json", "--timings"],
+                                      cwd=root, timeout=10)
+        return json.loads(out)["arena_peak_bytes"]
+
+    first, many = peak(1), peak(20)
+    # The source copy and size-based AST reservation currently use ~18
+    # bytes per input byte. A retained token buffer per file adds ~13.
+    assert many - first < 24 * 19 * len(padding), (first, many)
+
+
 def check(compiler, root):
+    check_compiler_replacement(compiler, root)
+    check_batch_storage(compiler, root)
     source = root / "sample.swt"
     out = root / "out"
     cache = root / "cache"
@@ -33,8 +110,57 @@ def check(compiler, root):
         result = subprocess.check_output([dest], cwd=root, text=True, timeout=5)
         assert result.strip() == str(value), result
 
+    def timed(cmd, target, *flags):
+        result = subprocess.run([compiler, cmd, target, "--json", "--timings", *flags],
+                                cwd=root, capture_output=True, text=True, timeout=10, check=True)
+        report = json.loads(result.stdout)
+        phases = report["phases_ns"]
+        assert report["arena_peak_bytes"] > 0
+        assert all(type(v) is int and v >= 0 for v in phases.values()), report
+        assert sum(phases.values()) == report["total_ns"] > 0, report
+        return list(phases)
+
+    source.write_text(FEATURE)
+    flags = ["--incremental", "--cache-dir", root / "timed-cache"]
+    analysis = ["resolve", "input", "parse", "stdlib", "analysis"]
+    assert timed("check", source, *flags) == analysis
+    assert timed("check", source, *flags) == ["resolve", "check_cache_hit"]
+    assert timed("lint", source) == analysis
+    assert timed("build", source, "-o", out, "--no-cache") == analysis + ["lower", "codegen"]
+    timed_image = out.read_bytes()
+    assert timed("build", source, "-o", out, *flags)[-1] == "codegen"
+    assert timed("build", source, "-o", out, *flags) == ["resolve", "raw_cache_hit"]
+    source.write_text(FEATURE.replace("io {", "io {  "))
+    assert timed("build", source, "-o", out, *flags) == ["resolve", "input", "parse", "ast_cache_hit"]
+    # A cache hit can restore an executable into a new output tree. The
+    # formatting edit must also refresh the raw reference for the next build.
+    restored = root / "new" / "from-ast" / "program"
+    source.write_text(FEATURE + " // formatting")
+    assert timed("build", source, "-o", restored, *flags)[-1] == "ast_cache_hit"
+    assert restored.read_bytes() == timed_image
+    expect(1, restored)
+    raw = root / "new" / "from-raw" / "program"
+    assert timed("build", source, "-o", raw, *flags) == ["resolve", "raw_cache_hit"]
+    assert raw.read_bytes() == timed_image
+    expect(1, raw)
+    if os.name == "posix":
+        for dest in (restored, raw):
+            assert dest.stat().st_mode & 0o777 == 0o755
+            assert not list(dest.parent.glob(".sweat-build-*"))
+        # The previous destination can be open while the cache publishes
+        # its replacement. Another link to that inode must keep its contents.
+        preserved = root / "old-output"
+        raw.write_bytes(b"previous")
+        os.link(raw, preserved)
+        with raw.open("rb") as opened:
+            assert timed("build", source, "-o", raw, *flags) == ["resolve", "raw_cache_hit"]
+            assert opened.read() == preserved.read_bytes() == b"previous"
+        assert raw.read_bytes() == timed_image
+        assert not list(raw.parent.glob(".sweat-build-*"))
+
     source.write_text(FEATURE)
     assert "cache hit" not in build("--incremental")
+    assert timed_image == out.read_bytes()
     expect(1)
     assert "cache hit" not in build("--features", "fast", "--incremental")
     expect(100)
@@ -63,6 +189,12 @@ def check(compiler, root):
         expect(1)
 
     source.write_text('fn main() io { unsafe { print("hi") } }')
+    err = subprocess.run([compiler, "check", source, "--timings", "--forbid-unsafe", "--json"],
+                         cwd=root, text=True, capture_output=True, timeout=10)
+    assert err.returncode == 1 and not err.stdout and "E1801" in err.stderr, err
+    conflict = subprocess.run([compiler, "check", source, "--timings", "--verify-contracts"],
+                              cwd=root, text=True, capture_output=True, timeout=10)
+    assert conflict.returncode == 2 and not conflict.stdout and "--timings" in conflict.stderr
     build()
     for flags in [("--incremental", "--forbid-unsafe"), ("--forbid-unsafe", "--incremental")]:
         assert "E1801" in build(*flags, success=False)
@@ -99,6 +231,10 @@ def check(compiler, root):
     (dep / "src/lib.swt").write_text("module dep\npub fn get() -> Int { unsafe { 2 } }")
     manifest = dep / "sweat.json"
     manifest.write_text('{"name":"dep"}')
+    workspace = root / "sweat.json"
+    workspace.write_text(json.dumps({"workspace": {"members": ["dep", "app"]}}))
+    assert timed("check", root, "--workspace") == ["workspace"]
+    workspace.unlink()
     build(target=app)
     expect(102)
     build("--no-default-features", "--incremental", target=app)
@@ -113,6 +249,16 @@ def check(compiler, root):
     expect(104)
     assert "cache hit" in build(target=app)
     expect(104)
+    # Resolve module paths before looking up generated code. A failure
+    # must leave the working output untouched.
+    valid = lib.read_text()
+    for wrong, count in [("unexpected", 1), ("std.unexpected", 2)]:
+        lib.write_text(valid.replace("module dep", f"module {wrong}"))
+        error = build("--json", target=app, success=False)
+        assert [json.loads(line)["code"] for line in error.splitlines()] == ["E0410"] * count, error
+        expect(104)
+    lib.write_text(valid)
+
     manifest.write_text('{"name":"dep","lints":{"unsafe":"forbid"}}')
     assert "E1801" in build(target=app, success=False)
 
@@ -191,4 +337,4 @@ if __name__ == "__main__":
     parser.add_argument("--compiler", type=Path, default=Path("build/sweat-stage2"))
     with tempfile.TemporaryDirectory() as tmp:
         check(parser.parse_args().compiler.resolve(), Path(tmp))
-    print("Build cache policy, diagnostics, source locations, integrity and concurrency passed")
+    print("Build cache policy, compiler identity, diagnostics, source locations, integrity and concurrency passed")

@@ -9,7 +9,7 @@ Add `"dispatch": { "path": "../../packages/dispatch" }` to the application's
 `dependencies` in `sweat.json`. Adjust the path to the application.
 
 ```sweat
-module example.main
+module dispatch_demo.main
 
 use dispatch (Dispatch)
 

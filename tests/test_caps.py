@@ -437,7 +437,7 @@ use std.caps (
 )
 use std.log (LOG_INFO)
 use std.io (println)
-use std.rt (heap_live_count)
+use std.rt (heap_alloc_count, heap_live_count)
 
 fn check_prod_clock() io -> Bool {{
   with_system_clock(fn() {{
@@ -517,7 +517,9 @@ fn check_prod_caps_composed() io -> Bool {{
 
 fn main() io {{
   assert check_prod_clock()
+  let before = heap_alloc_count()
   assert check_prod_random()
+  assert heap_alloc_count() == before
   check_prod_logger()
   assert check_prod_fs()
   assert check_prod_caps_composed()
@@ -546,6 +548,18 @@ fn main() io {{
             "production handlers (system clock, OS random, std.log JSON filtering, real fs binary+bounded, with_system_caps)",
             perr or f"out={pr.stdout!r}, err={pr.stderr!r}, logs={log_msgs}",
         )
+
+        # Importing std.caps historically made fully qualified std.pqc names
+        # available even without a separate use declaration.
+        for name, declaration in [
+            ("expression", "fn sample() io fails IoError -> Bytes { std.pqc.random_bytes(1usize)? }"),
+            ("type", "fn identity(x: std.pqc.Sha512) -> std.pqc.Sha512 { x }"),
+        ]:
+            path = os.path.join(td, "caps_qualified_" + name + ".swt")
+            with open(path, "w") as f:
+                f.write("use std.caps (Random)\n" + declaration + "\nfn main() {}\n")
+            result = run_cmd([SWEAT, "check", path, "--human"])
+            check(result.returncode == 0, f"std.caps preserves qualified std.pqc {name}", result.stderr)
 
         print("\n=== 3. Static Effect Soundness (E0801) ===")
         bad_src = """module caps_unhandled
@@ -599,7 +613,8 @@ fn main() {}
 
         wasm_clock_src = """@forbid(unsafe)
 module caps_wasm_clock
-use std.caps (Clock, Logger, with_system_clock, with_std_logger, log_info)
+use std.caps (Clock, Logger, Random, with_system_clock, with_std_logger, with_os_random, log_info)
+use std.rt (heap_alloc_count)
 use std.log (LOG_INFO)
 use std.io (println)
 fn main() io {
@@ -614,6 +629,9 @@ fn main() io {
     log_info("wasi-ok")
   })
   assert ok_c
+  let before = heap_alloc_count()
+  let _ = with_os_random(fn() { perform Random.next_u64() })
+  assert heap_alloc_count() == before
   println("caps-wasm-sys-ok")
 }
 """
@@ -624,7 +642,7 @@ fn main() io {
         bw2 = run_cmd([SWEAT, "build", wasm_clock_swt, "--target", "wasm32", "--forbid-unsafe", "--no-cache", "-o", wasm_clock_out, "--human"], timeout=60)
         if bw2.returncode == 0 and NODE:
             rw2 = run_wasm_wasi(wasm_clock_out)
-            check(rw2.returncode == 0 and rw2.stdout.strip() == "caps-wasm-sys-ok", "wasm32-wasi system clock + std logger (node WASI)", f"rc={rw2.returncode}, out={rw2.stdout!r}, err={rw2.stderr!r}")
+            check(rw2.returncode == 0 and rw2.stdout.strip() == "caps-wasm-sys-ok", "wasm32-wasi system clock + OS random + std logger (node WASI)", f"rc={rw2.returncode}, out={rw2.stdout!r}, err={rw2.stderr!r}")
         else:
             check(bw2.returncode == 0, "wasm32-wasi system clock + std logger compile", bw2.stderr.strip())
 

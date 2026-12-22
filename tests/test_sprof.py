@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -15,12 +14,19 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "apps" / "sprof"
 
 
-def compile_app(compiler, target, *flags):
-    subprocess.run([compiler, "build", APP, "--release", "--strip", "--no-cache",
+def compile_app(compiler, target, *flags, app=APP):
+    subprocess.run([compiler, "build", app, "--release", "--strip", "--no-cache",
                     *flags, "-o", target, "--human"], check=True, cwd=ROOT, timeout=60)
     headers = subprocess.check_output(["readelf", "-lW", target], text=True)
     assert "INTERP" not in headers and " RWE " not in headers, headers
     assert any("GNU_STACK" in line and " RW " in line for line in headers.splitlines()), headers
+
+
+def median(values):
+    # Keep both middle values exact even above 2**53.
+    ordered = sorted(values)
+    n = len(ordered)
+    return (ordered[(n - 1) // 2] + ordered[n // 2]) // 2
 
 
 def check_stats(command, runs):
@@ -37,15 +43,78 @@ def check_stats(command, runs):
         "p95_wall_ns": times[(runs * 95 - 1) // 100],
         "p99_wall_ns": times[(runs * 99 - 1) // 100],
         "peak_rss_kib": max(s["peak_rss_kib"] for s in samples),
-        "median_cpu_us": int(statistics.median(s["user_us"] + s["system_us"] for s in samples)),
+        "median_cpu_us": median(s["user_us"] + s["system_us"] for s in samples),
     }
     for key in ["wall_ns", "user_us", "system_us", "minor_faults", "major_faults",
                 "input_blocks", "output_blocks", "voluntary_switches", "involuntary_switches"]:
-        expected["median_" + key] = int(statistics.median(s[key] for s in samples))
+        expected["median_" + key] = median(s[key] for s in samples)
     assert expected == command["summary"], (expected, command["summary"])
 
 
+def check_fixed_samples(compiler, root):
+    # Exercise selection on tied, shuffled, sorted and reverse-sorted data
+    # without launching a process per sample or relying on kernel counters.
+    app = root / "fixture"
+    shutil.copytree(APP / "src", app / "src")
+    shutil.copy(APP / "sweat.json", app)
+    (app / "src/main.swt").write_text("""module sprof.main
+use sprof.linux (Sample)
+use sprof.report (report)
+use std.io (println)
+use std.rt (heap_live_count, to_u64)
+
+fn main() io {
+  for n in [1usize, 2usize, 15usize, 16usize, 17usize, 42usize, 257usize, 1024usize] {
+    var data: List[Sample] = List.with_capacity(n)
+    var seed = 42u64
+    for i in 0usize..n {
+      let v = to_u64(i)
+      seed = (seed * 16807u64) % 2147483647u64
+      let x = seed % to_u64(n)
+      let high = 18446744073709551615u64
+      let blocks = if i < n / 2usize { 0u64 } else { high }
+      // Put the upper median at the pivot with an unsorted lower partition.
+      let split = if i > 0usize && i < n / 2usize { to_u64(n / 2usize - i) } else { v }
+      data.push(Sample(wall_ns: x + 1u64, user_us: x, system_us: v, peak_rss_kib: v,
+        minor_faults: 0u64, major_faults: high - x, input_blocks: x % 3u64,
+        output_blocks: blocks,
+        voluntary_switches: to_u64(n) - v, involuntary_switches: split, exit_code: 0i32, signal: 0i32))
+    }
+    println(report(List.from([data]), 0usize, true))
+    if n == 1usize {
+      var s = data[0usize]
+      var times: List[Sample] = List.empty()
+      for ns in [1u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 100u64] {
+        s.wall_ns = ns
+        times.push(s)
+      }
+      s.wall_ns = 0u64
+      let zero = List.filled(times.len(), s)
+      let groups = List.from([times, zero, times])
+      println(report(groups, 0usize, true))
+    }
+  }
+  assert heap_live_count() == 0
+}
+""")
+    binary = root / "report"
+    compile_app(compiler, binary, app=app)
+    reports = subprocess.check_output([binary], cwd=root, timeout=30).splitlines()
+    # B has a zero median. C must still compare against A, with exact ties.
+    comparison = json.loads(reports.pop(1))
+    assert comparison["median_wall_ratio_a_over_b"] is None
+    assert [s["outliers"] for s in comparison["statistics"]] == [2, 0, 2]
+    b, c = comparison["comparisons"]
+    assert b["candidate"] == "B" and b["median_wall_ratio"] is None and b["mann_whitney_u"] == 0
+    assert c["candidate"] == "C" and c["median_wall_ratio"] == 1 and c["mann_whitney_u"] == 40.5
+    for line, n in zip(reports, (1, 2, 15, 16, 17, 42, 257, 1024), strict=True):
+        command = json.loads(line)["commands"][0]
+        check_stats(command, n)
+        assert [s["peak_rss_kib"] for s in command["samples"]] == list(range(n))
+
+
 def checks(compiler, root):
+    check_fixed_samples(compiler, root)
     binary = root / "sprof"
     compile_app(compiler, binary)
 

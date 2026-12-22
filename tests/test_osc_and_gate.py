@@ -4,7 +4,7 @@
   2. OSC 7577 (Program Resume Protocol) encode/parse/verify(ct_eq)/skew/env scrub
   3. TTY-gated OSC 7501 emission in sweat watch / swatch / spv (silent on pipes & NO_OSC=1)
   4. Cross-target compilation of std.cli OSC 7501/7577 (aarch64-linux + QEMU, macOS, Windows, wasm32)
-  5. sweat test --check-leaks (clean pass, leak fail + JSON leak_check, @should_panic)
+  5. sweat test --check-leaks and --max-allocs (temporary allocations, threads, @should_panic)
   6. Security/resource lints L2220, L2221, L2222 (--strict-security, sweat.json, @allow, explain)
   7. Smarter sweat fix (multi-symbol stdlib auto-import + io effect) and E0220/E0630 hints
 """
@@ -231,6 +231,91 @@ def run_in_pty(cmd: list[str], env: dict[str, str], timeout: float = 15.0) -> tu
     return rc, b"".join(chunks)
 
 
+def check_allocation_budgets(compiler, root):
+    src = root / "allocations.swt"
+    src.write_text("""module t
+use std.rt (heap_alloc, heap_free, heap_alloc_count, exit)
+
+fn temp() -> Unit { unsafe { heap_free(heap_alloc(64usize)) } }
+test "pure" { assert 1 + 1 == 2 }
+test "one" {
+  let before = heap_alloc_count()
+  temp()
+  assert heap_alloc_count() - before == 1u64
+}
+test "two" { temp(); temp() }
+test "early" { temp(); exit(0i32) }
+@should_panic
+test "expected" { temp(); panic("intentional") }
+@ignore
+test "ignored" { temp() }
+""")
+
+    def run(*args):
+        return subprocess.run([compiler, "test", str(src), *args],
+                              capture_output=True, text=True, timeout=20)
+
+    clean = run("--check-leaks", "--json")
+    check("freed temporaries pass leak checking",
+          clean.returncode == 0 and json.loads(clean.stdout)["passed"] == 5,
+          clean.stdout + clean.stderr)
+    one = run("--check-leaks", "--max-allocs", "1", "-j", "3", "--coverage", "--json")
+    result = json.loads(one.stdout)
+    bad = [t for t in result["tests"] if t["status"] == "fail"]
+    check("--max-allocs applies independently to parallel tests, including freed allocations",
+          one.returncode == 1 and result["passed"] == 4 and len(bad) == 1 and "coverage" in result
+          and bad[0]["name"] == "two" and bad[0]["reason"] == "allocation_limit"
+          and bad[0]["max_allocs"] == 1 and bad[0]["allocation_attempt"] == 2,
+          one.stdout + one.stderr)
+    zero = run("--max-allocs=0", "--include-ignored", "--json")
+    result = json.loads(zero.stdout)
+    failures = {t["name"] for t in result["tests"] if t.get("reason") == "allocation_limit"}
+    check("zero budget catches early exit and @should_panic without failing allocation-free tests",
+          zero.returncode == 1 and result["passed"] == 1
+          and failures == {"one", "two", "early", "expected", "ignored"},
+          zero.stdout + zero.stderr)
+    for fmt, marker in (("human", "heap allocation #2 exceeds --max-allocs 1"),
+                        ("junit", 'message="allocation_limit"'), ("tap", "reason: allocation_limit")):
+        report = run("--max-allocs=1", "--filter", "two", "--format", fmt)
+        check(f"{fmt} reports allocation budget failures",
+              report.returncode == 1 and marker in report.stdout + report.stderr,
+              report.stdout + report.stderr)
+    for args in (["--max-allocs"], ["--max-allocs="], ["--max-allocs=-1"],
+                 ["--max-allocs=9223372036854775808"], ["--max-allocs=18446744073709551616"],
+                 ["--max-allocs=1", "--max-allocs=2"],
+                 *[["--max-allocs=0", flag] for flag in
+                   ("--affected", "--race", "--stress", "--fuzz", "--doc", "--list", "--stage0")]):
+        invalid = run(*args)
+        check(f"reject invalid budget options {args}",
+              invalid.returncode == 2 and "--max-allocs" in invalid.stderr, invalid.stderr)
+
+    src.write_text("""module t
+use std.rt (heap_alloc, heap_free)
+use std.thread (Thread)
+test "worker" {
+  let t = Thread.start(fn() -> Int {
+    for _ in 0..1000 { unsafe { heap_free(heap_alloc(64usize)) } }
+    1
+  })
+  assert t.join() == 1
+}
+""")
+    worker = run("--max-allocs=999", "--json")
+    check("worker-thread allocations count even on thread-local allocator paths",
+          worker.returncode == 1 and json.loads(worker.stdout)["tests"][0].get("allocation_attempt") == 1000,
+          worker.stdout + worker.stderr)
+
+    src.write_text("""module t
+@global_allocator
+fn custom(_size: USize, _align: USize) unsafe -> RawPtr { std.rt.ptr_from_int(0usize) }
+test "custom" { assert true }
+""")
+    custom = run("--max-allocs=0")
+    check("custom allocators require an explicit unsupported diagnostic",
+          custom.returncode == 2 and "--max-allocs requires the built-in allocator" in custom.stderr,
+          custom.stdout + custom.stderr)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", type=Path, default=ROOT / "build/sweat-stage2")
@@ -389,6 +474,8 @@ def main() -> int:
               and "sweat leak-check: memory leak detected" in d_lk["tests"][0].get("leak_check", ""),
               rc_lk.stdout + rc_lk.stderr)
 
+        check_allocation_budgets(compiler, root)
+
         # 5. Security/resource lints L2220, L2221, L2222
         sec_dir = root / "sec_pkg"
         (sec_dir / "src").mkdir(parents=True)
@@ -478,6 +565,7 @@ def main() -> int:
               and "api-sqlite|cli-stream|verified-model" in help_txt
               and "--strict-security" in help_txt
               and "--check-leaks" in help_txt
+              and "--max-allocs N" in help_txt
               and "--bfs" in help_txt
               and "--trace" in help_txt,
               help_txt[:600])
@@ -488,6 +576,7 @@ def main() -> int:
                   rc_sh.returncode == 0
                   and f"{pfx}strict-security" in rc_sh.stdout
                   and f"{pfx}check-leaks" in rc_sh.stdout
+                  and f"{pfx}max-allocs" in rc_sh.stdout
                   and "api-sqlite" in rc_sh.stdout
                   and "cli-stream" in rc_sh.stdout
                   and "verified-model" in rc_sh.stdout

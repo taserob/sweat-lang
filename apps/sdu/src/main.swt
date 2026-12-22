@@ -2,16 +2,15 @@ module sdu.main
 
 use std.env (args)
 use std.os (isatty)
-use sdu.view (Row, human, ordered, browse)
-use std.json (JsonDoc)
-use sdu.snapshot (snapshot, snapshot_root, item, encode_item, save)
+use sdu.view (Row, human, ordered, keep_best, browse)
+use sdu.snapshot (Snapshot, snapshot, encode_item, save)
 use std.io (println, eprintln, BufWriter)
 use std.fs (is_file, read_bounded)
 use std.path (basename, extension, normalize)
 use std.rt (to_usize)
 use std.proc (exit)
 use std.thread (Thread, SyncChannel, cpu_count)
-use walk (Walker, Entry, child, entries, info, glob_match, parse_size, logical_summary)
+use walk (Walker, Entry, child, entries, info, Glob, parse_size, logical_summary)
 
 // Keep the default bulk-metadata queue bounded to 3 on Darwin to avoid
 // XNU APFS lock contention on 4+ concurrent metadata readers. Explicit
@@ -47,18 +46,25 @@ struct Options {
   sort: String
   threads: USize
   threshold: U64
-  exclude: List[String]
+  exclude: List[Glob]
   caches: Bool
   kernfs: Bool
   grand: Bool
 }
 
+@derive(Eq, Hash)
+struct FileId {
+  dev: U64
+  ino: U64
+}
+
 struct Scan {
   parts: List[String]
   rows: List[Row]
+  row_count: USize
   extensions: Map[String, Row]
-  seen: Map[U64, Set[U64]]
-  seen_dirs: Map[U64, Set[U64]]
+  seen: Set[FileId]
+  seen_dirs: Set[FileId]
   failed: Bool
   disk: U64
   apparent: U64
@@ -70,12 +76,17 @@ struct Scan {
   deduped_apparent: U64
 }
 
-fn mark_seen(inout table: Map[U64, Set[U64]], dev: U64, ino: U64) -> Bool {
+fn new_scan() -> Scan {
+  Scan(parts: List.empty(), rows: List.empty(), row_count: 0usize, extensions: Map.empty(), seen: Set.empty(), seen_dirs: Set.empty(),
+    disk: 0u64, apparent: 0u64, failed: false, files: 0u64, dirs: 0u64, links: 0u64,
+    deduped_links: 0u64, deduped_disk: 0u64, deduped_apparent: 0u64)
+}
+
+// One set avoids detaching and copying a device's entire set of inodes
+// on every insertion. An inode number alone is only unique per device.
+fn mark_seen(inout table: Set[FileId], dev: U64, ino: U64) -> Bool {
   if ino == 0u64 { return true }
-  var inodes = table.get(dev) else Set.empty()
-  let inserted = (inout inodes).insert(ino)
-  (inout table).set(dev, inodes)
-  inserted
+  (inout table).insert(FileId(dev: dev, ino: ino))
 }
 
 struct Directory {
@@ -94,10 +105,22 @@ struct Batch {
   error: String
 }
 
-fn size(e: Entry, apparent: Bool) -> U64 {
+fn size(ref e: Entry, apparent: Bool) -> U64 {
   if !apparent { return e.disk }
   if e.kind == 4u8 { return 0u64 }
   e.size
+}
+
+fn sum_bytes(a: U64, b: U64) io -> U64 {
+  if b > U64.max - a { die("byte total exceeds U64") }
+  a + b
+}
+
+fn print_size(path: String, total: U64, ref o: Options) io -> Unit {
+  // Round up without overflowing even at the largest valid byte count.
+  let units = if total == 0u64 { 0u64 } else { (total - 1u64) / o.unit + 1u64 }
+  let value = if o.human { human(total) } else { "{units}" }
+  println("{value}\t{path}")
 }
 
 // Summary workers reduce each directory locally. Only directories and
@@ -255,7 +278,7 @@ fn die(msg: String) io -> Never {
 
 fn excluded(path: String, ref item: Entry, ref o: Options) io -> Bool {
   for pattern in o.exclude {
-    if glob_match(pattern, item.name) || glob_match(pattern, path) { return true }
+    if pattern.matches(item.name) || pattern.matches(path) { return true }
   }
   if item.kind != 4u8 { return false }
   if o.kernfs {
@@ -273,7 +296,7 @@ fn excluded(path: String, ref item: Entry, ref o: Options) io -> Bool {
 
 fn add_row(path: String, kind: String, depth: Int, count: U64, disk: U64, apparent: U64, ref o: Options, inout s: Scan) -> Unit {
   let total = if o.apparent { apparent } else { disk }
-  if o.by_ext && kind != "dir" && kind != "hardlink" {
+  if o.by_ext && !o.paths_only && o.top != 0 && kind != "dir" && kind != "hardlink" {
     let ext = extension(path) else ""
     let label = if ext.is_empty() { "(no ext)" } else { "." + ext.to_lower() }
     var row = s.extensions.get(label) else Row(index: 0usize, path: label, kind: "extension", depth: 1,
@@ -286,24 +309,31 @@ fn add_row(path: String, kind: String, depth: Int, count: U64, disk: U64, appare
   }
   if depth > o.depth || total < o.threshold || (depth == 0 && !o.tree) { return }
   if o.by_ext && !o.json && !o.paths_only && !o.tree && !o.flat { return }
-  let row = Row(index: s.rows.len(), path: path, kind: kind, depth: depth, count: count, bytes: total, disk: disk, apparent: apparent)
-  (inout s.rows).push(row)
+  let index = s.row_count
+  s.row_count += 1usize
+  if o.top == 0 { return }
+  let row = Row(index: index, path: path, kind: kind, depth: depth, count: count, bytes: total, disk: disk, apparent: apparent)
+  if !o.tree {
+    keep_best(inout s.rows, row, o.top, o.sort)
+  } else if o.top < 0 || index < to_usize(o.top) {
+    (inout s.rows).push(row)
+  } else {
+    // The tree renders postorder in reverse. Only its last N rows survive.
+    s.rows[index % s.rows.len()] = row
+  }
 }
 
-// Ranked views select rows after traversal, so thresholds and --top never
-// alter the aggregate or the totals of their ancestors.
+// Filtering and retention affect the display only. Every visited entry
+// contributes to the aggregates and the totals of its ancestors.
 fn report(ref o: Options, ref s: Scan) io -> String {
   var out = BufWriter.new(1)
   var rows = s.rows
   if !o.tree { rows = ordered(rows, o.sort) }
   var extra = ""
   var parts: List[String] = List.empty()
-  var shown = 0
   for i in 0usize..rows.len() {
-    if shown == o.top { break }
-    let at = if o.tree { rows.len() - 1usize - i } else { i }
+    let at = if o.tree { (s.row_count - 1usize - i) % rows.len() } else { i }
     let row = rows[at]
-    shown += 1
     if o.json {
       let path = row.path.json_quote()
       let name = basename(row.path).json_quote()
@@ -325,22 +355,19 @@ fn report(ref o: Options, ref s: Scan) io -> String {
     }
   }
   if o.json {
-    let n = rows.len()
+    let n = s.row_count
     extra = ",\"entries\":[" + parts.join(",") + "],\"total_entries\":{n}"
-    if to_usize(shown) < n { extra = extra + ",\"truncated\":true" }
+    if rows.len() < n { extra = extra + ",\"truncated\":true" }
   }
   if o.by_ext && !o.paths_only {
     var extensions: List[Row] = List.empty()
     for key in s.extensions.keys() {
       let row = s.extensions.get(key) else die("missing extension")
-      if row.bytes >= o.threshold { (inout extensions).push(row) }
+      if row.bytes >= o.threshold { keep_best(inout extensions, row, o.top, o.sort) }
     }
     extensions = ordered(extensions, o.sort)
     parts = List.empty()
-    shown = 0
     for row in extensions {
-      if shown == o.top { break }
-      shown += 1
       if o.json {
         let name = row.path.json_quote()
         (inout parts).push("{\"ext\":{name},\"bytes\":{row.bytes},\"count\":{row.count}}")
@@ -355,7 +382,7 @@ fn report(ref o: Options, ref s: Scan) io -> String {
   extra
 }
 
-fn visit(path: String, e: Entry, depth: Int, ref doc: JsonDoc, id: Int, ref o: Options, inout s: Scan) io -> U64 {
+fn visit(path: String, e: Entry, depth: Int, inout doc: Snapshot, ref o: Options, inout s: Scan) io -> U64 {
   if e.kind == 0u8 || depth > 256 {
     eprintln("sdu: cannot inspect {path}")
     s.failed = true
@@ -368,7 +395,7 @@ fn visit(path: String, e: Entry, depth: Int, ref doc: JsonDoc, id: Int, ref o: O
   if !o.destination.is_empty() {
     let name = if depth == 0 { path } else { e.name }
     if depth > 0 { (inout s.parts).push(",") }
-    (inout s.parts).push(encode_item(name,e))
+    (inout s.parts).push(encode_item(name, e))
   }
   if e.kind == 10u8 { s.links += 1u64 }
   else if !directory { s.files += 1u64 }
@@ -378,30 +405,34 @@ fn visit(path: String, e: Entry, depth: Int, ref doc: JsonDoc, id: Int, ref o: O
   if !directory && !o.links && (o.multiple || e.links > 1u32) {
     if !mark_seen(inout s.seen, e.dev, e.ino) {
       s.deduped_links += 1u64
-      s.deduped_disk += size(e, false)
-      s.deduped_apparent += size(e, true)
+      s.deduped_disk = sum_bytes(s.deduped_disk, size(e, false))
+      s.deduped_apparent = sum_bytes(s.deduped_apparent, size(e, true))
       if o.ranked && o.destination.is_empty() && (o.tree || o.flat || o.files) {
         add_row(path, "hardlink", depth, 1u64, 0u64, 0u64, o, inout s)
       }
       return 0u64
     }
   }
-  s.disk += size(e, false)
-  s.apparent += size(e, true)
+  s.disk = sum_bytes(s.disk, size(e, false))
+  s.apparent = sum_bytes(s.apparent, size(e, true))
   var total = size(e, o.apparent)
-  let simple = id < 0 && o.destination.is_empty() && !o.ranked && o.exclude.is_empty() && !o.caches && !o.kernfs
+  let simple = o.source.is_empty() && o.destination.is_empty() && !o.ranked && o.exclude.is_empty() && !o.caches && !o.kernfs
   if simple && directory && depth == 0 && !o.multiple && (o.json || o.depth == 0) {
     total = summary(path, e, o, inout s)
   } else if directory {
     s.dirs += 1u64
-    if id >= 0 {
-      for i in 1usize..doc.arr_len(id) {
-        let sub = doc.arr_get(id,i) else die("invalid snapshot")
-        let entry = item(doc,sub,e.dev,false)
-        let name = child(path,entry.name)
-        if o.one_fs && entry.dev != e.dev { continue }
-        if excluded(name, entry, o) { continue }
-        total += visit(name, entry, depth + 1, doc, sub, o, inout s)
+    if !o.source.is_empty() {
+      // Summaries need only metadata. Avoid repeatedly copying a long
+      // parent path when no filter or output can use the child's path.
+      let need_path = o.ranked || !o.exclude.is_empty() || o.kernfs || (!o.json && o.destination.is_empty() && depth < o.depth)
+      loop {
+        let entry = (inout doc).next_child(e.dev) else { break }
+        let name = if need_path { child(path, entry.name) } else { entry.name }
+        if (o.one_fs && entry.dev != e.dev) || excluded(name, entry, o) {
+          (inout doc).skip_children(entry)
+          continue
+        }
+        total += visit(name, entry, depth + 1, inout doc, o, inout s)
       }
     } else {
       match entries(path, true) {
@@ -412,7 +443,7 @@ fn visit(path: String, e: Entry, depth: Int, ref doc: JsonDoc, id: Int, ref o: O
             }
             let name = child(path, item.name)
             if excluded(name, item, o) { continue }
-            total += visit(name, item, depth + 1, doc, -1, o, inout s)
+            total += visit(name, item, depth + 1, inout doc, o, inout s)
           }
         }
         .err(msg) {
@@ -430,9 +461,8 @@ fn visit(path: String, e: Entry, depth: Int, ref doc: JsonDoc, id: Int, ref o: O
     let kind = if directory { "dir" } else if e.kind == 10u8 { "symlink" } else { "file" }
     add_row(path, kind, depth, s.files + s.links - count, s.disk - disk, s.apparent - apparent, o, inout s)
   } else if !o.json && total >= o.threshold && depth <= o.depth && (directory || depth == 0 || o.files) {
-    let units = (total + o.unit - 1u64) / o.unit
-    let value = if o.human { human(total) } else { "{units}" }
-    println("{value}\t{path}")
+    // The import caller prints its root only after checking the final ']'.
+    if depth > 0 || o.source.is_empty() { print_size(path, total, o) }
   }
   total
 }
@@ -444,6 +474,7 @@ fn main() io -> Unit {
     tree: false, paths_only: false, end: "\n", by_ext: false, top: -1, threads: 0usize, threshold: 0u64,
     exclude: List.empty(), caches: false, kernfs: false, sort: "size", grand: false)
   var paths: List[String] = List.empty()
+  var snapshot_limit = 268435456usize
   var pos = 1usize
   var flags = true
   var plain = false
@@ -464,6 +495,8 @@ fn main() io -> Unit {
       println("  --tui browse one scan interactively   --no-tui print a summary")
       println("  -s summary   -a apparent size   -b apparent bytes   -h human readable")
       println("  -o FILE export ncdu v1   -f FILE read a saved scan   use - for standard I/O")
+      println("  --snapshot-limit SIZE   maximum import size (default 256 MiB)")
+      println("                          up to 65536 JSON values per metadata record")
       println("  --top N   --flat   --tree   --by-ext   --paths-only   -0   --sort size|name|count")
       println("  -j THREADS   -E GLOB   --exclude-caches   --exclude-kernfs   --min-bytes SIZE")
       println("  -l count hard links separately   -x one filesystem   -k KiB")
@@ -491,13 +524,18 @@ fn main() io -> Unit {
       }
       continue
     }
-    if arg == "--top" || arg == "--min-bytes" || arg == "--threshold" || arg == "-t" || arg == "-j" || arg == "--threads" || arg == "-E" || arg == "--exclude" || arg == "--sort" {
+    if arg == "--top" || arg == "--min-bytes" || arg == "--threshold" || arg == "-t" || arg == "-j" || arg == "--threads" || arg == "-E" || arg == "--exclude" || arg == "--sort" || arg == "--snapshot-limit" {
       if pos == argv.len() { die("missing value for " + arg) }
       let value = argv[pos]
       pos += 1usize
-      if arg == "-E" || arg == "--exclude" { (inout o.exclude).push(value) }
+      if arg == "-E" || arg == "--exclude" { (inout o.exclude).push(Glob.new(value)) }
+      else if arg == "--snapshot-limit" {
+        let limit = parse_size(value, true) else die("invalid snapshot limit")
+        if limit == 0u64 { die("snapshot limit must be positive") }
+        snapshot_limit = to_usize(limit)
+      }
       else if arg == "--min-bytes" || arg == "--threshold" || arg == "-t" {
-        o.threshold = parse_size(value,true) else die("invalid size")
+        o.threshold = parse_size(value, true) else die("invalid size")
       } else if arg == "--sort" {
         if value != "name" && value != "count" && value != "size" { die("unknown sort order") }
         o.sort = value
@@ -595,27 +633,19 @@ fn main() io -> Unit {
   if BULK && o.apparent && !o.json && !o.one_fs && !o.ranked && !interactive && o.source.is_empty() && o.destination.is_empty() && o.exclude.is_empty() && !o.caches && !o.kernfs && o.threads == 0usize && (o.depth == 0 || plain) && paths.len() <= 1usize {
     let target = if paths.is_empty() { "." } else { paths[0] }
     if let total = logical_summary(target) {
-      if total >= o.threshold {
-        let units = (total + o.unit - 1u64) / o.unit
-        let value = if o.human { human(total) } else { "{units}" }
-        println("{value}\t{target}")
-      }
-      if o.grand {
-        let units = (total + o.unit - 1u64) / o.unit
-        let value = if o.human { human(total) } else { "{units}" }
-        println("{value}\ttotal")
-      }
+      if total >= o.threshold { print_size(target, total, o) }
+      if o.grand { print_size("total", total, o) }
       return
     }
   }
-  var doc = JsonDoc.empty_object()
-  var id = -1
+  var doc = Snapshot.empty()
+  var saved: Option[Entry] = Option.none
   if !o.source.is_empty() {
     if !paths.is_empty() || o.caches { die("cannot combine -f with paths or --exclude-caches") }
-    doc = snapshot(o.source)
-    id = snapshot_root(doc)
-    let root = item(doc,id,0u64,true)
+    doc = snapshot(o.source, snapshot_limit)
+    let root = (inout doc).item(0u64, true)
     (inout paths).push(root.name)
+    saved = Option.some(root)
   }
   if paths.is_empty() { (inout paths).push(".") }
   if interactive {
@@ -631,11 +661,10 @@ fn main() io -> Unit {
   if o.top < 0 && !o.tree && !o.paths_only { o.top = 20 }
   if plain && !o.ranked { o.depth = 0 }
   var grand = 0u64
-  var scan = Scan(parts: List.empty(), rows: List.empty(), extensions: Map.empty(), seen: Map.empty(), seen_dirs: Map.empty(),
-    disk: 0u64, apparent: 0u64, failed: false, files: 0u64, dirs: 0u64, links: 0u64,
-    deduped_links: 0u64, deduped_disk: 0u64, deduped_apparent: 0u64)
+  var scan = new_scan()
   for path in paths {
     scan.rows = List.empty()
+    scan.row_count = 0usize
     scan.extensions = Map.empty()
     scan.disk = 0u64
     scan.apparent = 0u64
@@ -645,8 +674,21 @@ fn main() io -> Unit {
     scan.deduped_links = 0u64
     scan.deduped_disk = 0u64
     scan.deduped_apparent = 0u64
-    let entry = if id < 0 { info(path) } else { item(doc,id,0u64,true) }
-    let total = visit(path, entry, 0, doc, id, o, inout scan)
+    let entry = saved else info(path)
+    let plain_import = !o.source.is_empty() && !o.ranked && !o.json && o.destination.is_empty()
+    // Only listings with child rows write before the root is complete.
+    // Validate structure and totals with exactly the same filters first.
+    if plain_import && entry.kind == 4u8 && o.depth > 0 {
+      var check = doc
+      var quiet = o
+      quiet.json = true
+      var scratch = new_scan()
+      let _ = visit(path, entry, 0, inout check, quiet, inout scratch)
+      (inout check).finish()
+    }
+    let total = visit(path, entry, 0, inout doc, o, inout scan)
+    if !o.source.is_empty() { (inout doc).finish() }
+    if plain_import && total >= o.threshold { print_size(path, total, o) }
     if interactive {
       if scan.failed { exit(1) }
       if scan.rows.is_empty() { die("no entries match the selected threshold") }
@@ -654,9 +696,9 @@ fn main() io -> Unit {
       return
     }
     if !o.destination.is_empty() && !scan.failed { save(o.destination, scan.parts) }
-    grand += total
+    if o.grand { grand = sum_bytes(grand, total) }
     var extra = ""
-    if o.ranked { extra = report(o,scan) }
+    if o.ranked { extra = report(o, scan) }
     if o.json {
       let sizes = ",\"total_bytes\":{total},\"disk_bytes\":{scan.disk},\"apparent_bytes\":{scan.apparent}"
       let dedup_bytes = if o.apparent { scan.deduped_apparent } else { scan.deduped_disk }
@@ -664,11 +706,7 @@ fn main() io -> Unit {
       println("{\"root\":" + path.json_quote() + sizes + counts + extra + "}")
     }
   }
-  if o.grand && !o.json {
-    let units = (grand + o.unit - 1u64) / o.unit
-    let value = if o.human { human(grand) } else { "{units}" }
-    println("{value}\ttotal")
-  }
+  if o.grand && !o.json { print_size("total", grand, o) }
   if scan.failed {
     exit(1)
   }

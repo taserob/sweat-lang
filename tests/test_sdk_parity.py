@@ -1,4 +1,5 @@
 """Catch drift before packaging and exercise the release archive checks."""
+import contextlib
 import io
 from hashlib import sha256
 from pathlib import Path
@@ -6,7 +7,9 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
+import sdk_parity
 from sdk_parity import ROOT, HOSTS, catalog, check_archive, check_binaries, commands, compare, native
 
 
@@ -21,9 +24,17 @@ def header(host):
         data[:8] = bytes.fromhex("cffaedfe0c000001")
         data[12] = 2
     else:
+        # Static PIE with a non-executable stack and executable load.
         data[:6] = b"\x7fELF\x02\x01"
         data[16] = 3
         data[18] = 62 if host == "linux-x86_64" else 183
+        data[32:40] = (64).to_bytes(8, "little")    # e_phoff
+        data[54:56] = (56).to_bytes(2, "little")    # e_phentsize
+        data[56:58] = (2).to_bytes(2, "little")     # e_phnum
+        data[64:68] = (0x6474E551).to_bytes(4, "little")  # PT_GNU_STACK
+        data[68:72] = (6).to_bytes(4, "little")     # p_flags: PF_R|PF_W (NX)
+        data[120:124] = (1).to_bytes(4, "little")   # PT_LOAD
+        data[124:128] = (5).to_bytes(4, "little")   # PF_R|PF_X
     return bytes(data)
 
 
@@ -55,6 +66,20 @@ class Parity(unittest.TestCase):
                 (directory / "stale").touch()
                 with self.assertRaises(ValueError):
                     check_binaries(directory, host, ["sweat"])
+
+    def test_built_dir_override(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(sdk_parity, "catalog", return_value=["sweat"]), \
+                patch.object(sdk_parity, "commands", return_value=["sweat"]), \
+                patch.object(sdk_parity, "check_binaries") as check:
+            with patch("sys.argv", ["sdk_parity.py", "--built", "linux-x86_64", "--built-dir", tmp]):
+                sdk_parity.main()
+            check.assert_called_once_with(Path(tmp), "linux-x86_64", ["sweat"])
+        with patch("sys.argv", ["sdk_parity.py", "--inventory", "--built-dir", tmp]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                sdk_parity.main()
+            self.assertEqual(error.exception.code, 2)
 
     def test_archive(self):
         manifest = (ROOT / "docs/agent/mcp.json").read_bytes()

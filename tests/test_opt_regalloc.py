@@ -6,13 +6,17 @@ and CAS-Backed BLAKE3-256 Incremental Compilation Cache (--incremental).
 
 import argparse
 import glob
+import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+
+from test_sys_efficiency import disasm_symbol, find_symbol
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64") or "/usr/bin/qemu-aarch64"
@@ -68,6 +72,96 @@ def build_and_compare(compiler, td, name, src, extra_opt=None, expect_stdout=Non
     if expect_stdout is not None and e1.stdout.strip() != expect_stdout:
         return b_opt, e1.stdout, f"unexpected stdout: got {e1.stdout.strip()!r}, want {expect_stdout!r}"
     return b_opt, e1.stdout.strip(), None
+
+
+def test_wildcard_range(compiler, td):
+    src = """module wildcard_range
+use std.io (println)
+struct Visit { number: Int }
+impl Drop for Visit { fn drop(inout self) io { println("drop {self.number}") } }
+fn bound(inout calls: Int, n: Int) -> Int {
+  calls += 1
+  n
+}
+fn count(n: Int) -> Int {
+  var calls = 0
+  var total = 0
+  for _ in 0..bound(inout calls, n) {
+    for _ in 0usize..3usize { total += 1 }
+  }
+  assert calls == 1
+  total
+}
+fn exits(n: Int) io -> Int {
+  var i = 0
+  for _ in 0..n {
+    i += 1
+    let visit = Visit(number: i)
+    if visit.number == 1 { continue }
+    if n == 2 { break }
+    return 99
+  }
+  i
+}
+@inline(never)
+fn span(first: Int, last: Int) -> Int {
+  var i = 0
+  var total = 0
+  for _ in first..last {
+    i += 1
+    if i == 2 { continue }
+    total += i
+    if i == 5 { break }
+  }
+  total
+}
+@inline(never)
+fn tick(n: Int) -> Int { n + 1 }
+fn clobber(first: Int, last: Int) -> Int {
+  var i = 0
+  for _ in first..last { i = tick(i) }
+  i
+}
+fn main() io {
+  let high = 9223372036854775807
+  let low = -high - 1
+  assert span(-3, 1) == 8 && span(1, -3) == 0
+  assert span(low, high) == 13 && span(high, high) == 0
+  assert span(high, low) == 0 && span(high - 2, high) == 1
+  var steps = 0
+  for _ in 18446744073709551615u64..0u64 { steps += 1 }
+  for _ in 18446744073709551614u64..=18446744073709551615u64 { steps += 1 }
+  assert steps == 2
+  assert clobber(-4, 7) == 11
+  var near_top = 0
+  for _ in 18446744073709551612u64..18446744073709551615u64 { near_top += 1 }
+  assert near_top == 3
+  assert count(-9) == 0 && count(0) == 0
+  assert count(1) == 3 && count(37) == 111
+  assert exits(1) == 1
+  assert exits(2) == 2
+  assert exits(3) == 99
+  var n = 5
+  for _ in 0..n { n -= 1 }
+  for _ in 0..=2 { n += 1 }
+  for _ in 2..5 { n += 10 }
+  for _ in 0u64..18446744073709551615u64 {
+    n += 100
+    break
+  }
+  assert n == 133
+}
+"""
+
+    def inspect(exe, target):
+        if target != "aarch64" or not os.path.isfile(LLVM_OBJDUMP) or not shutil.which("nm"):
+            return
+        symbol = find_symbol(exe, "7clobber_")
+        body = disasm_symbol(exe, symbol) if symbol else ""
+        check(re.search(r"\bsubs\s+(x\d+),\s*\1,\s*#(?:0x)?1\b", body) and "b.ne" in body,
+              "AArch64 wildcard range keeps its countdown across calls", body)
+
+    check_target_modes(compiler, td, "wildcard_range", src, "drop 1\ndrop 1\ndrop 2\ndrop 1\ndrop 2\n", inspect)
 
 
 def test_short_circuit_drop_order(compiler, td):
@@ -258,9 +352,10 @@ fn main() io {
     b_opt, out, err = build_and_compare(compiler, td, "ra_pressure", src_pressure)
     has_regs = False
     if b_opt and os.path.exists(OBJDUMP):
-        dis = run_cmd([OBJDUMP, "-d", b_opt]).stdout
-        idx = dis.find("heavy_pressure")
-        fn_dis = dis[idx:idx + 6000] if idx != -1 else dis
+        # A depth-first layout puts the first call before the definition.
+        # Inspect the actual function, regardless of the size of its caller.
+        symbol = find_symbol(b_opt, "14heavy_pressure_")
+        fn_dis = run_cmd([OBJDUMP, f"--disassemble={symbol}", b_opt]).stdout if symbol else ""
         has_regs = ("%rbx" in fn_dis or "%r12" in fn_dis) and ("%xmm8" in fn_dis or "%xmm9" in fn_dis)
     check(
         err is None and out.startswith("pressure:") and has_regs,
@@ -716,6 +811,118 @@ fn main() io {
         f"SROA (self-swap, pass/return by value, multi-live method receivers, escaping/@derive/inout safety, {out}, 0 leaks)",
         err or "",
     )
+
+
+def test_repeated_reduction(compiler, td):
+    """Pure reductions run once after the entry guard. Stateful calls remain in the loop."""
+    source = """module repeated_call
+use std.rt (heap_alloc_count, to_int)
+
+var visits: Int = 0
+struct Pair {
+  x: F64
+  y: F64
+  fn weight -> F64 { self.x * self.x + self.y }
+}
+
+@inline(never)
+fn sum(ref xs: List[Int], start: Int) -> Int {
+  var v = start
+  for i in 0usize..xs.len() { v += xs[i] }
+  v
+}
+@inline(never)
+fn weighted(ref pts: List[Pair]) -> F64 {
+  var value = 0.0
+  for i in 0usize..pts.len() { value += pts[i].weight() }
+  value
+}
+@inline(never)
+fn update(ref xs: List[Int]) -> Int {
+  var v = 0
+  for i in 0usize..xs.len() { v += xs[i] }
+  visits += 1
+  v + visits
+}
+@inline(never)
+fn allocate(ref xs: List[Int]) -> Int {
+  var copy = List[Int]()
+  for i in 0usize..xs.len() { copy.push(xs[i]) }
+  copy[0]
+}
+fn bound(inout n: Int) -> Int {
+  n += 1
+  3
+}
+@inline(never)
+fn positive(ref xs: [I32; 3]) -> Int {
+  var v = 0
+  var i = 0usize
+  while i < 3usize {
+    if xs[i] > 0i32 { v += to_int(xs[i]) }
+    i += 1usize
+  }
+  v
+}
+@inline(never)
+fn first(ref xs: List[Int]) -> Int {
+  var v = 0
+  for _ in 0..1 { v += xs[0] }
+  v
+}
+
+fn exercise(ref xs: List[Int], ref pts: List[Pair], start: Int, end: Int) {
+  var v = 0
+  var n = 0
+  for _ in 1..=bound(inout n) { v += sum(xs, start) }
+  assert n == 1 && v == 21
+  var y = 0.0
+  for _ in 0..3 { y += weighted(pts) }
+  assert y == 19.5
+  let empty = List[Int]()
+  for _ in end..start { v += first(empty) }
+  assert v == 21
+
+  for _ in 0..3 { v += sum(xs, v) }
+  assert v == 210
+  let values = [1i32, -7i32, 3i32]
+  var z = 0
+  for _ in 0usize..4usize { z -= positive(values) }
+  assert z == -16
+  var w = 0
+  for i in 0..3 { w += sum(xs, i) }
+  assert w == 21
+  for _ in 0..3 { w += update(xs) }
+  assert visits == 3 && w == 45
+  let before = heap_alloc_count()
+  for _ in 0..3 { w += allocate(xs) }
+  assert w == 51 && heap_alloc_count() == before + 3u64
+}
+
+fn main() {
+  exercise(List.from([2, 4]), List.from([Pair(x: 2.0, y: 2.5)]), 1, 3)
+}
+"""
+    check_target_modes(compiler, td, "repeated_call", source, release_flags=("--strip",))
+
+    # Make the empty list access reachable. Both builds must identify the
+    # first failing call and its original loop source location.
+    src = os.path.join(td, "repeated_trap.swt")
+    with open(src, "w") as out:
+        out.write(source.replace("end..start", "start..end"))
+    traces = []
+    for mode, count in [("--no-opt", 0), ("--release", 4)]:
+        exe = os.path.join(td, "repeated_trap")
+        build = run_cmd([compiler, "build", src, "--no-cache", mode, "--strip",
+                         "--verify-codegen", "--opt-notes", "-o", exe])
+        assert build.returncode == 0, build.stderr
+        check(build.stderr.count("invariant reduction") == count,
+              f"Repeated call decisions [{mode}]", build.stderr)
+        run = run_cmd([exe])
+        assert run.returncode != 0, f"missing bounds trap [{mode}]"
+        traces.append(run.stderr)
+    check(traces[0] == traces[1] and "in first" in traces[1],
+          "Repeated call preserves bounds trap location", repr(traces))
 
 
 def test_licm(compiler, td):
@@ -1282,36 +1489,43 @@ fn main() io {
     with open(src_p, "w") as f:
         f.write(base_src)
 
+    def cache_hits(source, output, edits=None):
+        """Time five warm builds. Every invocation must hit the expected tier."""
+        directory = os.path.dirname(source)
+        command = [compiler, "build", source, "-o", output, "--incremental"]
+        tier = "ast " if edits else ""
+        trace = re.compile(rf"^sweat: cache hit {tier}[0-9a-f]{{32}}$", re.MULTILINE)
+        elapsed, failures = [], []
+        for i in range(1, 6):
+            if edits:
+                with open(source, "w") as f:
+                    f.write(edits(i))
+            start = time.perf_counter()
+            result = run_cmd(command, env=env_trace, cwd=directory)
+            elapsed.append((time.perf_counter() - start) * 1000.0)
+            if result.returncode or not trace.search(result.stderr):
+                failures.append((i, result.returncode, result.stderr))
+        return statistics.median(elapsed), failures
+
     # 7a. Cold build -> warm unchanged Tier-1 hit in < 5 ms
     rc_cold = run_cmd([compiler, "build", src_p, "-o", out_p, "--incremental"], env=env_trace, cwd=inc_dir)
     cold_bytes = open(out_p, "rb").read() if rc_cold.returncode == 0 else b""
     cold_run = run_cmd([out_p]).stdout.strip() if rc_cold.returncode == 0 else ""
-    t1_times = []
-    t1_traces = []
-    for _ in range(5):
-        t0 = time.perf_counter()
-        r = run_cmd([compiler, "build", src_p, "-o", out_p, "--incremental"], env=env_trace, cwd=inc_dir)
-        t1_times.append((time.perf_counter() - t0) * 1000.0)
-        t1_traces.append(r.stderr.strip())
-    t1_med = statistics.median(t1_times)
+    t1_med, t1_failures = cache_hits(src_p, out_p)
     warm_bytes = open(out_p, "rb").read() if os.path.exists(out_p) else b""
     check(
         rc_cold.returncode == 0
         and cold_run == "inc:67"
-        and all("sweat: cache hit " in tr for tr in t1_traces)
+        and not t1_failures
         and warm_bytes == cold_bytes
         and t1_med < 5.0,
         f"Tier-1 unchanged --incremental cache hit in {t1_med:.2f} ms (< 5 ms), byte-identical artifact",
-        f"cold_rc={rc_cold.returncode} med={t1_med:.2f}ms traces={t1_traces!r}",
+        f"cold_rc={rc_cold.returncode} med={t1_med:.2f}ms failures={t1_failures!r}",
     )
 
     # 7b. Relocate source lines once, then vary comments and indentation in place.
-    t2_times = []
-    t2_traces = []
-    for k in range(6):
-        with open(src_p, "w") as f:
-            f.write(
-                f"""/* Formatting + comment iteration {k} */
+    def format_edit(k):
+        return f"""/* Formatting + comment iteration {k} */
 module app
 
 // Inline struct method comment {k}
@@ -1328,23 +1542,20 @@ fn main() io {{
     print("inc:" + String.from_int(c.compute(10)))
 }}
 """
-            )
-        t0 = time.perf_counter()
-        r = run_cmd([compiler, "build", src_p, "-o", out_p, "--incremental"], env=env_trace, cwd=inc_dir)
-        if k == 0:
-            check(r.returncode == 0 and "cache hit" not in r.stderr,
-                  "Moving method bodies to new lines refreshes trap and debug information", r.stderr)
-            continue
-        t2_times.append((time.perf_counter() - t0) * 1000.0)
-        t2_traces.append(r.stderr.strip())
-    t2_med = statistics.median(t2_times)
+
+    with open(src_p, "w") as f:
+        f.write(format_edit(0))
+    moved = run_cmd([compiler, "build", src_p, "-o", out_p, "--incremental"], env=env_trace, cwd=inc_dir)
+    check(moved.returncode == 0 and "cache hit" not in moved.stderr,
+          "Moving method bodies to new lines refreshes trap and debug information", moved.stderr)
+    t2_med, t2_failures = cache_hits(src_p, out_p, format_edit)
     t2_run = run_cmd([out_p]).stdout.strip()
     check(
         t2_run == "inc:67"
-        and all("sweat: cache hit ast " in tr for tr in t2_traces)
+        and not t2_failures
         and t2_med < 5.0,
         f"Tier-2 comment/formatting-only edit hits canonical AST BLAKE3 cache in {t2_med:.2f} ms (< 5 ms)",
-        f"med={t2_med:.2f}ms traces={t2_traces!r} run={t2_run!r}",
+        f"med={t2_med:.2f}ms failures={t2_failures!r} run={t2_run!r}",
     )
 
     # 7c. Semantic edit inside inline struct method invalidates cache cleanly
@@ -1467,7 +1678,12 @@ macro unused_long(x) {
   (($x + 1) + ($x + 2)) + (($x + 3) + 19)
 }
 
+macro literal_fields(x) {
+  ($x == 18446744073709551615u64 && r"\\n" == "\\\\n" && '水' == '水')
+}
+
 fn main() io {
+  assert literal_fields!(U64.max)
   let v = poly16!(4)
   print("mac:" + String.from_int(v))
 }
@@ -1484,12 +1700,11 @@ fn main() io {
     moved = run_cmd([compiler, "build", mac_src_p, "-o", mac_out_p, "--incremental"], env=env_trace, cwd=mac_dir)
     check(moved.returncode == 0 and "cache hit" not in moved.stderr,
           "Moved macro expansion refreshes source locations", moved.stderr)
-    with open(mac_src_p, "w") as f:
-        f.write(mac_comment.replace("line 1", "first").replace("    (($x", "  (($x"))
-    t0 = time.perf_counter()
-    rm_ast = run_cmd([compiler, "build", mac_src_p, "-o", mac_out_p, "--incremental"], env=env_trace, cwd=mac_dir)
-    rm_ast_ms = (time.perf_counter() - t0) * 1000.0
-    rm_out2 = run_cmd([mac_out_p]).stdout.strip() if rm_ast.returncode == 0 else ""
+    def macro_edit(k):
+        return mac_comment.replace("line 1", f"first {k}").replace("    (($x", "  (($x")
+
+    rm_ast_ms, rm_failures = cache_hits(mac_src_p, mac_out_p, macro_edit)
+    rm_out2 = run_cmd([mac_out_p]).stdout.strip() if not rm_failures else ""
 
     # Mutate the final trailing token (+ 19 -> + 23) of the UNUSED 18+ token macro -> inc_canon_macros MUST miss!
     with open(mac_src_p, "w") as f:
@@ -1504,8 +1719,7 @@ fn main() io {
     check(
         rm_cold.returncode == 0
         and rm_out1 == "mac:71"
-        and rm_ast.returncode == 0
-        and "sweat: cache hit ast " in rm_ast.stderr
+        and not rm_failures
         and rm_ast_ms < 5.0
         and rm_out2 == "mac:71"
         and rm_unused_miss.returncode == 0
@@ -1513,8 +1727,8 @@ fn main() io {
         and rm_used_miss.returncode == 0
         and "cache hit" not in rm_used_miss.stderr
         and rm_out3 == "mac:75",
-        f"Macro Tier-2 AST comment/indentation hit ({rm_ast_ms:.2f} ms < 5 ms) + trailing-token invalidation (mac:71 -> mac:75)",
-        f"cold={rm_cold.returncode}/{rm_out1!r} ast={rm_ast.stderr!r}/{rm_ast_ms:.2f}ms unused={rm_unused_miss.stderr!r} used={rm_used_miss.stderr!r}/{rm_out3!r}",
+        f"Macro Tier-2 AST comment/indentation hit (median {rm_ast_ms:.2f} ms, limit 5 ms) + trailing-token invalidation (mac:71 -> mac:75)",
+        f"cold={rm_cold.returncode}/{rm_out1!r} failures={rm_failures!r}/{rm_ast_ms:.2f}ms unused={rm_unused_miss.stderr!r} used={rm_used_miss.stderr!r}/{rm_out3!r}",
     )
 
 
@@ -1688,7 +1902,6 @@ fn main() io -> Unit {
                 fn_body.append(line)
         # Extract instructions strictly inside the inner loop (handles both rotated
         # guarded do-while loops with a conditional back-edge and unrotated jmp loops).
-        import re
         fn_addr_lines = [(int(m.group(1), 16), l) for l in fn_body if (m := re.match(r"^\s*([0-9a-f]+):", l))]
         loop_lines = []
         for addr, l in fn_addr_lines:
@@ -1707,6 +1920,20 @@ fn main() io -> Unit {
 
     # Adversarial trap preservation checks (must all trap with rc=101 under --release)
     trap_cases = [
+        ("strided_u8_overflow", """@inline(never)
+fn fill(inout data: List[U8], n: U8, step: U8) -> U8 {
+  var i = 0u8
+  while i < n {
+    data[i] = 0u8
+    i += step
+  }
+  i
+}
+fn main() {
+  var data = List.filled(255usize, 1u8)
+  let _ = fill(inout data, 249u8, 128u8)
+}
+"""),
         ("u64_imm_add_ovf", "fn f(x: U64) -> U64 { x + 1u64 }\nfn main() -> Unit { let _ = f(18446744073709551615u64) }\n"),
         ("i64_imm_sub_ovf", "fn f(x: Int) -> Int { x - 1 }\nfn main() -> Unit { let _ = f(-9223372036854775807 - 1) }\n"),
         ("u32_imm_add_ovf", "fn f(x: U32) -> U32 { x + 1u32 }\nfn main() -> Unit { let _ = f(4294967295u32) }\n"),
@@ -1735,7 +1962,7 @@ fn main() io -> Unit {
             break
     check(
         traps_ok,
-        f"All {len(trap_cases)} immediate ALU, 32-bit +=/-=, and shift-count traps preserved (rc=101)",
+        f"All {len(trap_cases)} narrow stride, immediate ALU, 32-bit +=/-=, and shift-count traps preserved (rc=101)",
         trap_err,
     )
 
@@ -2066,7 +2293,13 @@ def test_deep_float_expr_scratch_regs(compiler, td):
     """Pure F64/F32 chains nest scratch XMM registers dst+1..XMM6; the spill path
     at XMM6+ must not reuse a lower scratch register that still holds a live LHS."""
     src = """use std.io (println)
-use std.rt (to_f64)
+use std.rt (to_f64, f64_bits, f64_from_bits, f64_to_int)
+@inline(never)
+fn bits(x: Int) -> U64 { f64_bits(to_f64(x) - to_f64(x) + 2.5) }
+@inline(never)
+fn nested(x: Int) -> Int {
+  f64_to_int((to_f64(x) + 1.0) + f64_from_bits(bits(x)))
+}
 fn f(r: F64) -> F64 {
   r + r * (r + r * (r + r * (r + 0.25)))
 }
@@ -2080,13 +2313,1676 @@ fn k(r: F32) -> F32 {
   r - r / (r - r * (r - r / (r - r * (r - 0.75f32 / (r + 0.125f32)))))
 }
 fn main() io -> Unit {
+  assert nested(10) == 13
   println("{f(0.5)} {g(0.5)} {h(0.5)} {to_f64(k(0.5f32))}")
 }
 """
     want = "0.968750 1.664063 -0.418919 -0.418919"
-    for flags, tag in ((None, "default"), (["--release"], "release")):
+    for flags, tag in ((None, "default"), (["--release"], "release"), (["--release", "--strip"], "strip")):
         _, _, err = build_and_compare(compiler, td, f"deep_float_{tag}", src, extra_opt=flags, expect_stdout=want)
         check(err is None, f"deep nested float literal expressions keep live scratch XMMs ({tag})", err or "")
+
+
+def test_scaled_offsets(compiler, td):
+    """A folded address must still check the multiplication before the store value."""
+    for width in (4, 8):
+        bits = width * 8
+        for op in ("load", "computed", "store"):
+            product = f"{'(i + 0usize)' if op == 'computed' else 'i'} * {width}usize"
+            call = (f"store_u{bits}(p,\n    {product},\n    to_u{bits}(x / z))" if op == "store"
+                    else f"let _ = load_u{bits}(p,\n    {product})")
+            text = f"""module scaled
+use std.rt (addr_of, load_u{bits}, store_u{bits}, to_u{bits}, to_u64)
+@inline(never)
+fn access(p: RawPtr, i: USize, x: Int, z: Int) unsafe -> U64 {{
+  let a = to_u64(load_u{bits}(p, 0usize)) + to_u64(i)
+  let b = to_u64(load_u{bits}(p, 0usize)) + to_u64(i)
+  {call}
+  a + b + to_u64(x + z)
+}}
+fn main() {{
+  var buf = [0u64; 8]
+  let _ = unsafe {{ access(addr_of(buf[0]), {(1 << 64) // width}usize, 1, 0) }}
+}}
+"""
+            path = os.path.join(td, "scaled.swt")
+            exe = os.path.join(td, "scaled")
+            with open(path, "w") as f:
+                f.write(text)
+            line = text[:text.index(product)].count("\n") + 1
+            for mode in (["--no-opt"], ["--release", "--strip"]):
+                p = run_cmd([compiler, "build", path, "--no-cache", *mode, "-o", exe])
+                if p.returncode == 0:
+                    p = run_cmd([exe], timeout=5)
+                check(p.returncode == 101 and f"integer overflow at {path}:{line} in access" in p.stderr,
+                      f"scaled {op} u{bits} {mode} traps at product", p.stderr)
+
+
+def check_target_modes(compiler, td, name, source, expected="", inspect=None, release_flags=()):
+    from test_backends import run_wasm_wasi
+
+    src = os.path.join(td, name + ".swt")
+    with open(src, "w") as out:
+        out.write(source)
+    for target in ("x86_64", "aarch64", "wasm32"):
+        if target == "aarch64" and not os.path.isfile(QEMU):
+            continue
+        if target == "wasm32" and not shutil.which("node"):
+            continue
+        exe = os.path.join(td, name + "_" + target)
+        for mode in ("--release", "--no-opt"):
+            verify = ["--verify-codegen", *release_flags] if mode == "--release" else []
+            run = run_cmd([compiler, "build", src, "--no-cache", "--target", target, mode, *verify, "--features", "leak-check", "-o", exe])
+            if run.returncode == 0:
+                run = run_wasm_wasi(exe) if target == "wasm32" else run_cmd([QEMU, exe] if target == "aarch64" else [exe])
+            ok = run.returncode == 0 and run.stdout == expected
+            check(ok, f"{name} [{target} {mode}]", run.stderr or repr(run.stdout))
+            if ok and mode == "--release" and target != "wasm32" and inspect:
+                inspect(exe, target)
+
+
+def test_assignment_ops(compiler, td):
+    check_target_modes(compiler, td, "assignment_ops", """module assignment_ops
+use std.rt (checked_sub, saturating_add, wrapping_sub)
+struct Boxed { n: Int }
+impl Add for Boxed {
+  fn add(ref self, other: Boxed) -> Boxed { Boxed(n: self.n - other.n) }
+}
+@inline(never)
+fn signed(x: I32, y: I32) -> I32 {
+  var n = x
+  n += y
+  n -= 2147483647i32
+  n += n
+  n
+}
+@inline(never)
+fn aliases(inout i: Int) -> Int {
+  i += 1
+  17
+}
+@inline(never)
+fn update(x: Int, y: Int) -> Int {
+  var n = x
+  n = n + y
+  n = n - 2147483648
+  n *= 5
+  n /= y
+  n %= 7
+  n
+}
+fn main() {
+  assert signed(2147483640i32, 3i32) == -8i32
+  assert update(2147483652, 2) == 1
+  var u = 4294967293u32
+  u += 2u32
+  u -= 2147483647u32
+  assert u == 2147483648u32
+  var n = 4
+  n = n + aliases(inout n)
+  assert n == 21
+  // A simple right operand observes an earlier write. A call on the
+  // right cannot change the value already read on the left.
+  assert wrapping_sub(aliases(inout n), n) == -5 && n == 22
+  assert saturating_add(n, aliases(inout n)) == 39 && n == 23
+  match checked_sub(aliases(inout n), n) {
+    .some(v) { assert v == -7 && n == 24 }
+    .none { assert false }
+  }
+  var b = Boxed(n: 33)
+  b += Boxed(n: 4)
+  assert b.n == 29
+  b.n *= 3
+  b.n /= 4
+  b.n %= 5
+  assert b.n == 1
+}
+""")
+
+
+def test_constant_comparisons(compiler, td):
+    """Use allocated operands for named and literal thresholds without narrowing wider values."""
+    def inspect(exe, target):
+        if not os.path.isfile(LLVM_OBJDUMP) or not shutil.which("nm"):
+            return
+        sym = find_symbol(exe, "5tally_")
+        body = disasm_symbol(exe, sym) if sym else ""
+        if target == "x86_64":
+            pattern = r"\bcmpq?\s+\$(?:0x1000|4096),\s+%r(?!ax)\w+"
+        else:
+            pattern = r"\bcmp\s+x\d+,\s+#(?:0x1000|4096|(?:0x)?1,\s+lsl\s+#(?:12|0xc))\b"
+        check(re.search(pattern, body), f"Compare the named page size directly [{target}]", body)
+        sym = find_symbol(exe, "6signed_")
+        body = disasm_symbol(exe, sym) if sym else ""
+        pattern = r"\bcmpq?\s+\$-(?:0x1000|4096)," if target == "x86_64" else r"\bcmn\s+x\d+,"
+        check(re.search(pattern, body), f"Compare a negative threshold directly [{target}]", body)
+        if target == "aarch64":
+            sym = find_symbol(exe, "5words_")
+            body = disasm_symbol(exe, sym) if sym else ""
+            check(body and not re.search(r"\bmovk\b", body), "Single move for sparse and inverted constants", body)
+
+    check_target_modes(compiler, td, "thresholds", """module thresholds
+const PAGE: Int = 4096
+const TOP: U64 = 0x80000000u64
+const BYTE: U8 = 255u8
+@inline(never)
+fn tally(start: Int, end: Int) -> Int {
+  var count = 0
+  for i in start..end {
+    if i < PAGE { count += 1 }
+    if i == 4095 { count += 8 }
+    if i >= 4097 { count += 2 }
+  }
+  count
+}
+@inline(never)
+fn words(n: Int) -> U64 {
+  if n == 0 { return 0x1234ffffu64 }
+  if n == 1 { return 0xffff1234ffffffffu64 }
+  if n == 2 { return 0x1234000000000000u64 }
+  0xffffffffffffffffu64
+}
+@inline(never)
+fn signed(x: Int, y: U64) -> Bool {
+  x >= -4096 && x <= -1 && y > 0xffffffff80000000u64
+}
+@inline(never)
+fn edges(x: U64, n: I8, inout seen: Int) {
+  assert x == TOP && x > 0x7fffffffu64 && x < 0xffffffffffffffffu64
+  assert n < 0i8 && n >= -128i8
+  assert next(inout seen) == PAGE
+}
+@inline(never)
+fn next(inout seen: Int) -> Int {
+  seen += 1
+  seen
+}
+fn main() {
+  assert (words(0) >> 16u64) == 0x1234u64
+  assert ((words(1) >> 32u64) & 0xffffu64) == 0x1234u64
+  assert (words(2) >> 48u64) == 0x1234u64
+  assert (words(3) >> 63u64) == 1u64
+  assert signed(-4096, 0xffffffffffffffffu64) && signed(-1, 0xffffffff80000001u64)
+  assert !signed(-4097, 0xffffffffffffffffu64) && !signed(0, 0xffffffffffffffffu64)
+  assert !signed(-1, 0xffffffff80000000u64) && !signed(-1, 0xffffffffu64)
+  assert tally(4093, 4099) == 15
+  var seen = 4095
+  edges(0x80000000u64, -128i8, inout seen)
+  assert seen == 4096
+  let a: [U8; 4] = [128u8, 255u8, 0u8, 127u8]
+  var count = 0
+  for i in 0usize..4usize {
+    if a[i] == BYTE { count += 2 }
+  }
+  assert count == 2
+}
+""", inspect=inspect)
+
+
+def test_integer_fields(compiler, td):
+    """Integer bindings may extract fields only from a direct, in-range operand."""
+    def check_fields(exe, target):
+        if not os.path.isfile(LLVM_OBJDUMP) or not shutil.which("nm"):
+            return
+        symbol = find_symbol(exe, "5lanes_")
+        body = disasm_symbol(exe, symbol) if symbol else ""
+        pattern = r"\bmovzb[lq]?\s+%\w+,\s+%r" if target == "x86_64" else r"\bubfx\b"
+        check(re.search(pattern, body), f"Extract into allocated register [{target}]", body)
+
+    check_target_modes(compiler, td, "bit_fields", """module bit_fields
+@inline(never)
+fn lanes(first: Int, last: Int) -> Int {
+  var sum = 0
+  for n in first..last {
+    let byte = n & 255
+    let mid = (n >> 8) & 4095
+    var high = (n >> 16) & 65535
+    high += byte
+    sum += high + mid
+  }
+  sum
+}
+@inline(never)
+fn edges(x: Int, u: U64, word: I32) {
+  let high = (x >> 60) & 255
+  let sign = (x >> 63) & 1
+  let low = (x >> 32) & 0xffffffff
+  let disjoint = (u >> 7u64) & 0x1001u64
+  let top = (word >> 28i32) & 255i32
+  let copy = low
+  assert high == 255 && sign == 1 && copy == 4294967295
+  assert disjoint == 0x1001u64 && top == 255i32
+}
+@inline(never)
+fn once(inout count: Int) -> Int {
+  count += 1
+  0x123456789
+}
+fn main() {
+  assert lanes(-4, 3) == 279537
+  assert lanes(65532, 65539) == 2808
+  assert lanes(305419896, 305419900) == 23566
+  assert lanes(9, 8) == 0
+  edges(-7, 0xffffffffffffffffu64, -8i32)
+  var count = 0
+  let low = (once(inout count) >> 8) & 255
+  assert low == 0x67 && count == 1
+}
+""", inspect=check_fields)
+
+
+def test_float_ops(compiler, td):
+    check_target_modes(compiler, td, "float_ops", """module float_ops
+use std.rt (f32_bits, f64_bits)
+struct Wide { head: F64, near: F64, pad: [U64; 20], far: F64 }
+struct Pair { a: F32, b: F64 }
+fn mix(ref left: Wide, ref right: Wide) -> F64 {
+  left.head * right.far + left.near + right.head * left.far
+}
+@inline(never)
+fn stack(x: F64, y: F64) -> F64 {
+  let a = Wide(head: x, near: 5.0, pad: [0u64; 20], far: 11.0)
+  let b = Wide(head: y, near: 7.0, pad: [0u64; 20], far: 13.0)
+  var n = mix(a, b)
+  n += a.head * b.near + b.far
+  n
+}
+@inline(never)
+fn indexed(inout a: [F32; 2], i: USize, y: F32) {
+  a[i] = a[i] / y
+  a[i] -= y
+  a[i] = y * a[i]
+}
+@inline(never)
+fn signs(x: F32, y: F64) -> Pair {
+  var p = Pair(a: x, b: y)
+  p.a *= -2.0f32
+  p.b /= 2.0
+  p
+}
+fn main() {
+  assert stack(3.0, 2.0) == 100.0
+  var a = [0.0f32, 18.0f32]
+  indexed(inout a, 1usize, 3.0f32)
+  assert a[0] == 0.0f32 && a[1] == 9.0f32
+  let p = signs(0.0f32, -0.0)
+  assert f32_bits(p.a) == 0x80000000u32
+  assert f64_bits(p.b) == 0x8000000000000000u64
+}
+""")
+
+
+def test_float_inline_refs(compiler, td):
+    # Only direct floating-point field loads can use a pinned struct address.
+    # The other paths need real argument slots, and evaluating an inout list
+    # element can call the allocator after one or two refs are already live.
+    check_target_modes(compiler, td, "float_inline_refs", """module float_inline_refs
+use std.rt (f64_from_bits)
+struct Sample { bits: U64, x: F64 }
+fn scalar(ref v: F64) -> F64 { v + 0.0 }
+fn from_bits(ref a: Sample, ref b: Sample) -> F64 {
+  f64_from_bits(a.bits) * f64_from_bits(b.bits)
+}
+fn indexed(ref a: [U64; 2], ref i: USize) -> F64 { f64_from_bits(a[i]) }
+fn fields(ref a: Sample, ref b: Sample) -> F64 { a.x * b.x + b.x }
+fn four(ref a: Sample, ref b: Sample, ref c: Sample, ref d: Sample) -> F64 {
+  (a.x * b.x + f64_from_bits(c.bits)) - (b.x / d.x)
+}
+fn copy_first(ref a: Sample, inout t: Sample) -> F64 { f64_from_bits(a.bits) + t.x }
+fn copy_second(ref a: Sample, ref b: Sample, inout t: Sample) -> F64 { b.x + t.x }
+fn main() {
+  let bits = [0x3ff0000000000000u64, 0x4000000000000000u64]
+  let a = Sample(bits: bits[0], x: 3.5)
+  let b = Sample(bits: bits[1], x: 2.0)
+  let v = 1.5
+  let i = 1usize
+  let x = scalar(v) + 0.5
+  let y = from_bits(a, b) + 1.0
+  let z = indexed(bits, i) + 3.0
+  assert x == 2.0 && y == 3.0 && z == 5.0
+  assert 0.5 + four(a, b, a, b) == 7.5
+  var data = List.from([a, b])
+  var total = 0.0
+  for k in 0usize..2usize { total += fields(data[k], b) + fields(data[k], a) }
+  assert total == 41.25
+  let before = data
+  let first = copy_first(a, inout data[1]) + 0.0
+  let again = data
+  let second = 1.0 + copy_second(b, a, inout data[1])
+  assert first == 3.0 && second == 6.5
+  assert before[1].x == 2.0 && again[0].x == 3.5
+}
+""")
+
+    # The read is inside the inlined function. An index failure during
+    # argument evaluation would instead belong to the caller.
+    src = os.path.join(td, "float_ref_trap.swt")
+    with open(src, "w") as f:
+        f.write("""use std.rt (f64_from_bits)
+fn get(ref a: [U64; 3], ref i: USize) -> F64 {
+  f64_from_bits(a[i])
+}
+fn main() {
+  let a = [0u64; 3]
+  let i = 3usize
+  let v = get(a, i) + 0.0
+  assert v == 0.0
+}
+""")
+    expected = (f"panic: index out of bounds at {src}:3 in get\n"
+                f"  #0 get ({src}:3)\n  #1 main ({src}:8)\n")
+    exe = os.path.join(td, "float_ref_trap")
+    for flags in (["--no-opt"], ["--release", "--strip"], ["--release", "--fast-math"],
+                  ["--release", "--hardened"], ["--release", "-g"]):
+        run = run_cmd([compiler, "build", src, "--no-cache", *flags, "-o", exe])
+        if run.returncode == 0:
+            run = run_cmd([exe])
+        check(run.returncode == 101 and run.stderr == expected,
+              f"float reference bounds and frames [{' '.join(flags)}]", run.stderr)
+
+
+def test_float_reductions(compiler, td):
+    check_target_modes(compiler, td, "float_reductions", """module float_reductions
+struct Point { x: F64, y: F64 }
+impl Add for Point {
+  type Output = F64
+  fn add(ref self, other: Point) -> F64 { self.x * 10.0 + other.y }
+}
+@inline(never)
+fn overloaded() -> F64 {
+  let a = Point(x: 1.5, y: 0.5)
+  let b = Point(x: 2.5, y: 4.0)
+  let value: F64 = a + b
+  value
+}
+@inline(never)
+fn sum_points(ref a: [Point; 8], lo: USize, hi: USize) -> F64 {
+  let b = Point(x: 0.0, y: 1.0)
+  var acc = 0.0
+  for i in lo..hi { acc += a[i] + b }
+  acc
+}
+@inline(never)
+fn pair(lo: USize) -> F64 {
+  let a = [1.0; 8]
+  let b = [2.0; 8]
+  var acc = 0.0
+  for i in lo..3usize { acc += a[i] + b[i] }
+  acc
+}
+@inline(never)
+fn closed(lo: U64) -> F64 {
+  let a = [1.0; 8]
+  var acc = 0.0
+  for i in lo..=3u64 { acc += a[i] }
+  acc
+}
+@inline(never)
+fn dependent(lo: USize) -> F64 {
+  let a = [1.0; 8]
+  var acc = 1.0
+  for i in lo..6usize { acc += a[i] * acc }
+  acc
+}
+fn main() {
+  let points = [Point(x: 1.0, y: 0.5); 8]
+  assert overloaded() == 19.0
+  assert sum_points(points, 0usize, 5usize) == 55.0
+  assert sum_points(points, USize.max, 0usize) == 0.0
+  assert pair(USize.max) == 0.0 && pair(USize.max - 1usize) == 0.0
+  assert closed(U64.max) == 0.0 && closed(U64.max - 1u64) == 0.0
+  assert pair(0usize) == 9.0 && pair(1usize) == 6.0 && pair(2usize) == 3.0
+  assert closed(0u64) == 4.0 && closed(3u64) == 1.0 && closed(4u64) == 0.0
+  assert dependent(0usize) == 64.0 && dependent(5usize) == 2.0
+}
+""", release_flags=("--fast-math",))
+
+
+def test_result_buffer(compiler, td):
+    """Forward exact large results, respecting borrowed temporaries and owned fields."""
+    source = """module result_buffer
+use std.io (println)
+use std.rt (heap_live_count)
+
+struct Packet { text: String, values: List[Int], sum: Int, padding: [Int; 64] }
+struct Stamp { text: String, id: Int }
+impl Drop for Stamp {
+  fn drop(inout self) io { println("drop {self.id} {self.text}") }
+}
+
+@inline(never)
+fn assemble(ref s: Stamp, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Packet {
+  Packet(text: s.text, values: List.from([a, b, c, d, e, f]), sum: a + b + c + d + e + f, padding: [a; 64])
+}
+
+@inline(never)
+fn relay(label: String, a: Int) io -> Packet {
+  let outer = Stamp(text: label, id: 1)
+  return assemble(Stamp(text: "{outer.text}!", id: 2), a, a + 1, 3, 4, 5, 6)
+}
+
+impl Packet {
+  @inline(never)
+  fn extra(ref self, b: Int) -> Packet {
+    var copy = self
+    copy.values.push(b)
+    copy.sum += b
+    copy
+  }
+
+  @inline(never)
+  fn grow(ref self) -> Packet { self.extra(self.sum) }
+}
+
+struct Row { id: Int, packet: Packet }
+
+@inline(never)
+fn fetch(inout rows: List[Row], i: USize) fails String -> Packet {
+  rows[i].packet
+}
+
+@inline(never)
+fn first(ref rows: List[Row]) -> Packet { rows[0usize].packet }
+
+@inline(never)
+fn unpack(row: Row) io fails String -> Packet {
+  let _stamp = Stamp(text: row.packet.text, id: row.id)
+  row.packet
+}
+
+// Only the successful path transfers the last owner. The second
+// return and the error path must still dispose of the original.
+@inline(never)
+fn choose(p: Packet, n: Int) fails String -> Packet {
+  if n == 0 { return p }
+  if n < 0 { fail p.text }
+  var copy = p
+  copy.values.push(n)
+  copy
+}
+
+@inline(never)
+fn identity(s: String) -> String { s }
+
+@inline(never)
+fn keep(fn_arg: fn() -> String) -> fn() -> String { fn_arg }
+
+@inline(never)
+fn handed(item: Option[Packet]) -> Option[Packet] { item }
+
+fn exercise(n: Int) io {
+  let original = relay("item {n}", n)
+  assert original.sum == 21
+  let larger = original.grow()
+  assert original.values.len() == 6usize
+  assert larger.values.len() == 7usize && larger.values[6usize] == 21
+  assert larger.text == "item 1!" && larger.sum == 42
+  assert larger.values[1usize] == 2 && larger.values[5usize] == 6
+  assert larger.padding[63usize] == 1
+  var rows = List.from([Row(id: 3, packet: original), Row(id: 4, packet: larger)])
+  let snapshot = first(rows)
+  let found = fetch(inout rows, 1usize) else { return }
+  rows[0usize].packet = found
+  assert rows[0usize].packet.sum == 42 && snapshot.sum == 21
+  let saved = unpack(rows[0usize]) else { return }
+  rows = List.empty()
+  assert saved.values[6usize] == 21 && saved.text == snapshot.text
+  assert saved.padding[63usize] == 1 && snapshot.values.len() == 6usize
+  let kept = choose(original, 0) else panic("early return")
+  let appended = choose(original, 7) else panic("local return")
+  assert kept.values.len() == 6usize && appended.values[6usize] == 7
+  match choose(original, -1) {
+    .ok(_) { panic("missing error") }
+    .err(msg) { assert msg == original.text }
+  }
+  let item = handed(Option.some(kept)) else panic("missing packet")
+  assert handed(Option.none).is_none() && item.sum == original.sum
+  let text = identity("owned-{n}")
+  let get = keep(fn() -> String { text })
+  assert get() == "owned-1"
+  println("result {larger.sum}")
+}
+
+fn main() io {
+  exercise(1)
+  assert heap_live_count() == 0
+}
+"""
+    check_target_modes(compiler, td, "result_buffer", source, "drop 2 item 1!\ndrop 1 item 1\ndrop 3 item 1!\nresult 42\n")
+    # Each wrapper needs less than the array alone. Check the individual
+    # frame, since the called function still constructs a complete Packet.
+    for target in ("x86_64", "aarch64"):
+        run = run_cmd([compiler, "stack-depth", os.path.join(td, "result_buffer.swt"),
+                       "--release", "--target", target, "--top", "50", "--json"])
+        frames = {}
+        if run.returncode == 0:
+            frames = {f["short_name"]: f["frame_bytes"] for f in json.loads(run.stdout)["top_frames"]}
+        check(all(frames.get(name, 512) < 512 for name in ("relay", "Packet.grow", "fetch", "first")),
+              f"return buffer forwarding [{target}]", run.stderr or repr(frames))
+
+
+def test_bitwise_operands(compiler, td):
+    src = """module bitwise_operands
+use std.rt (to_u64, wrapping_add, wrapping_sub)
+
+const MASK: U64 = 0x8000000000000001u64
+const ONES: U64 = 0xffffffffffffffffu64
+
+@inline(never)
+fn invert(high: U64, low: U32, signed: Int) {
+  assert (high ^ ONES) == 0x7ffffffffffffffeu64
+  assert to_u64(U32.max ^ low) == 0xfffffffeu64
+  assert (high ^ 0xffffffffu64) == 0x80000000fffffffeu64
+  assert (signed ^ (-1)) == Int.max
+}
+
+@inline(never)
+fn mix(value: Int) -> Int {
+  var state = value
+  for _ in 0..9 { state = state ^ (state >> 3) }
+  state
+}
+
+@inline(never)
+fn unsigned(value: U64, ref other: U64) -> U64 {
+  let high = value | (value << 63u64)
+  let low = (other >> 1u64) & value
+  (high ^ low) ^ MASK
+}
+
+@inline(never)
+fn shifted(x: Int, y: Int, high: U64) {
+  assert x + (y >> 63) == 22
+  assert x - (y << 2) == 59
+  assert x > (y >> 0) && x <= (x << 1)
+  assert (x & (y >> 63)) == 23
+  assert wrapping_add(Int.max, x << 1) == Int.min + 45
+  assert wrapping_sub(0u64, high >> 63u64) == 0xffffffffffffffffu64
+  assert (high >> 63u64) == 1u64
+}
+
+fn change(inout value: Int) -> Int {
+  value = 1
+  3
+}
+
+fn main() {
+  invert(MASK, 1u32, Int.min)
+  assert mix(255) == 224
+  assert mix(-256) == 224
+  let other = 10u64
+  assert unsigned(7u64, other) == 3u64
+  shifted(23, -9, MASK)
+  var value = 11
+  assert ((-1) ^ change(inout value)) == -4 && value == 1
+  value = 11
+  let before = value ^ change(inout value)
+  assert before == 8 && value == 1
+  value = 11
+  assert (change(inout value) ^ (value << 1)) == 1
+}
+"""
+
+    def inspect(exe, target):
+        if not os.path.isfile(LLVM_OBJDUMP) or not shutil.which("nm"):
+            return
+        symbol = find_symbol(exe, "6invert_")
+        body = disasm_symbol(exe, symbol) if symbol else ""
+        if target == "x86_64":
+            check(re.search(r"\bnotq\b", body) and re.search(r"\bnotl\b", body),
+                  "x86-64 inverts 64- and 32-bit operands at the correct widths", body)
+            return
+        check(re.search(r"\bmvn\s+x\d+\b", body) and re.search(r"\bmvn\s+w\d+\b", body),
+              "AArch64 inverts 64- and 32-bit operands at the correct widths", body)
+        symbol = find_symbol(exe, "3mix_")
+        body = disasm_symbol(exe, symbol) if symbol else ""
+        check(re.search(r"\beor\s+x\d+,\s*x\d+,\s*x\d+,\s*asr\s+#(?:0x)?3\b", body),
+              "AArch64 folds a signed shift into the XOR", body)
+
+    check_target_modes(compiler, td, "bitwise_operands", src, inspect=inspect)
+
+
+def test_wrapping_reductions(compiler, td):
+    """Only loop-invariant wrapping additions and subtractions can use a single product."""
+    def inspect(exe, target):
+        if target != "x86_64" or not os.path.isfile(LLVM_OBJDUMP) or not shutil.which("nm"):
+            return
+        symbol = find_symbol(exe, "7advance_")
+        body = disasm_symbol(exe, symbol) if symbol else ""
+        check(len(re.findall(r"\bimulq?\s", body)) == 1 and not re.search(r"\bjne\s", body),
+              "Repeated wrapping addition uses one trip-count product", body)
+
+    check_target_modes(compiler, td, "wrapping_reductions", """module wrapping_reductions
+use std.rt (wrapping_add, wrapping_sub)
+
+@inline(never)
+fn advance(x: Int, delta: Int, first: Int, end: Int) -> Int {
+  var v = x
+  for _ in first..end { v = wrapping_add(v, delta) }
+  v
+}
+
+@inline(never)
+fn shifted(x: U64, inc: U64, n: Int) -> U64 {
+  var v = x
+  for _ in 0..n {
+    v = wrapping_sub(wrapping_add(v, inc >> 1u64), 0x8000000000000001u64)
+    v = wrapping_add(v, 19u64)
+  }
+  v
+}
+
+@inline(never)
+fn dependent(n: Int) -> Int {
+  var a = 2
+  var b = 3
+  for _ in 0..n {
+    a = wrapping_add(a, b)
+    b = wrapping_add(b, 1)
+  }
+  a
+}
+
+fn captured(n: Int) -> Int {
+  let f = fn(x: Int) -> Int {
+    var v = x
+    for _ in 0..n { v = wrapping_add(v, n) }
+    v
+  }
+  f(3)
+}
+
+fn main() {
+  assert advance(Int.max, 2, -2, 3) == Int.min + 9
+  assert advance(-7, 123, 1, 1) == -7
+  assert advance(-7, 123, 5, -3) == -7
+  assert advance(7, -3, -10, -2) == -17
+  assert shifted(5u64, 0xffffffffffffffffu64, 9) == 158u64
+  assert dependent(7) == 44
+  assert captured(19) == 364 && captured(-1) == 3
+}
+""", inspect=inspect, release_flags=("--strip",))
+
+
+def test_contract_capture_slots(compiler, td):
+    """A postcondition can have nested old() values and more than 64 captures."""
+
+    # The array repeat and nested capture exercise different AST paths.
+    # The final 65 predicates force the per-function slots to grow.
+    source = """module captures
+fn bump(inout n: Int) {
+  ensures n == [old(n); 2][0] + 1
+  ensures n == old(old(n)) + 1
+""" + "  ensures n == old(n) + 1\n" * 65 + """  n += 1
+}
+fn main() {
+  var n = 5
+  bump(inout n)
+  assert n == 6
+}
+"""
+    check_target_modes(compiler, td, "captures", source)
+
+
+def test_range_snapshot(compiler, td):
+    """Saving the range once also applies to loops with hoisted bounds checks."""
+    check_target_modes(compiler, td, "range_snapshot", """module range_snapshot
+@inline(never)
+fn read(first: USize, last: USize, shrink: Bool) -> Int {
+  let values = [1, 2, 4, 8, 16, 32, 64, 128]
+  var lo = first
+  var hi = last
+  var sum = 0
+  for i in lo..hi {
+    sum += values[i]
+    lo = last
+    if shrink { hi = first }
+  }
+  sum
+}
+@inline(never)
+fn clear(inout stop: USize) { stop = 0usize }
+fn through_alias(ref values: List[Int], inout stop: USize) -> Int {
+  var sum = 0
+  for i in 0usize..stop {
+    sum += values[i]
+    clear(inout stop)
+  }
+  sum
+}
+fn main() {
+  assert read(1usize, 8usize, true) == 254
+  assert read(1usize, 8usize, false) == 254
+  assert read(4usize, 3usize, true) == 0
+  let values = List.from([1, 2, 4, 8])
+  var stop = values.len()
+  assert through_alias(values, inout stop) == 15 && stop == 0usize
+  let captured = fn() -> Int {
+    var end = values.len()
+    var sum = 0
+    for i in 0usize..end {
+      sum += values[i]
+      end = 0usize
+    }
+    sum
+  }
+  assert captured() == 15
+}
+""")
+
+
+def test_counted_backedge(compiler, td):
+    """Entry and continuation use the same snapshot, even across calls and cleanup."""
+    source = """module counted_backedge
+use std.rt (to_int)
+var drops: Int = 0
+struct Guard { id: Int }
+impl Drop for Guard { fn drop(inout self) { drops = drops * 10 + self.id } }
+@inline(never)
+fn span(lo: Int, hi: Int) -> Int {
+  var total = 0
+  for i in lo..hi { total += i }
+  total
+}
+@inline(never)
+fn spilled(inout end: Int) -> Int {
+  var total = 0
+  for i in 0..end {
+    if i == 1 { end = -1; continue }
+    total += i
+  }
+  total
+}
+@inline(never)
+fn narrow(lo: I8, hi: I8) -> Int {
+  var total = 0
+  for i in lo..hi { total += to_int(i) }
+  total
+}
+@inline(never)
+fn last(lo: U8, hi: U8) -> Int {
+  var total = 0
+  for i in lo..=hi { total += to_int(i) }
+  total
+}
+@inline(never)
+fn big(lo: USize) -> USize {
+  var total = 0usize
+  for i in lo..2147483648usize { total += i }
+  total
+}
+@inline(never)
+fn cleanup(n: Int) -> Int {
+  var total = 0
+  var end = n
+  for i in 0..end {
+    end = 0
+    let g = Guard(id: i + 1)
+    if i == 1 { continue }
+    if i == 4 { break }
+    total += g.id
+  }
+  total
+}
+@inline(never)
+fn nested(n: Int) -> Int {
+  var total = 0
+  for i in n {
+    let get = fn() -> Int { i }
+    for j in get()..n {
+      if j == 1 { continue }
+      total += span(i, j)
+    }
+  }
+  total
+}
+"""
+    # Vary the distance to the rotated branch target across rel8/rel32.
+    for size in (38, 43):
+        source += f"""@inline(never)
+fn edge{size}(n: Int, start: Int) -> Int {{
+  var x = start
+  for i in n {{
+""" + "    x = x ^ i\n" * size + """  }
+  x
+}
+"""
+    source += """fn main() {
+  assert span(-4, 3) == -7 && span(5, 4) == 0 && span(1, 1) == 0
+  var end = 5
+  assert spilled(inout end) == 9 && end == -1
+  assert spilled(inout end) == 0 && end == -1
+  assert narrow(-128i8, -124i8) == -506 && narrow(124i8, 127i8) == 375
+  assert last(254u8, 255u8) == 509 && last(255u8, 254u8) == 0
+  assert big(2147483646usize) == 4294967293usize
+  assert cleanup(7) == 8 && drops == 12345
+  assert nested(4) == 10 && nested(-1) == 0
+  assert edge38(5, 2) == 2 && edge43(5, 2) == 6
+}
+"""
+
+    def inspect(exe, target):
+        if target != "x86_64" or not os.path.isfile(OBJDUMP) or not shutil.which("nm"):
+            return
+        symbol = find_symbol(exe, "4span_")
+        body = run_cmd([OBJDUMP, "-d", "--disassemble=" + symbol, exe]).stdout if symbol else ""
+        pairs = re.findall(r"\bcmp\s+(%\w+,%\w+)", body)
+        check(len(pairs) == 2 and pairs[0] == pairs[1] and re.search(r"\bjl\s", body),
+              "x86-64 dynamic signed range compares live registers at entry and backedge", body)
+        check(pairs and not re.search(r"\bmov\s+" + pairs[0].split(",")[0] + r",-0x[\da-f]+\(%rbp\)", body),
+              "x86-64 unchanged endpoint needs no redundant stack copy", body)
+        symbol = find_symbol(exe, "7spilled_")
+        body = run_cmd([OBJDUMP, "-d", "--disassemble=" + symbol, exe]).stdout if symbol else ""
+        pairs = re.findall(r"\bcmp\s+(-0x[\da-f]+\(%rbp\),%\w+|%\w+,%\w+)", body)
+        check(len(pairs) == 2 and pairs[0] == pairs[1] and re.search(r"\bjl\s", body),
+              "x86-64 borrowed endpoint uses one frame snapshot at entry and backedge", body)
+
+    check_target_modes(compiler, td, "counted_backedge", source, inspect=inspect, release_flags=["--strip"])
+
+
+def test_signed_difference(compiler, td):
+    """A sign fact can discharge signed subtraction, never array bounds or unsigned carry."""
+    source = """module differences
+@inline(never)
+fn distance(end: Int) -> Int {
+  var d = 0
+  for i in 1..=end {
+    for j in i..=end { d += j - i }
+  }
+  d
+}
+@inline(never)
+fn edges(end: Int) -> Int {
+  var d = 0
+  for i in 9223372036854775806..=end {
+    if i != end { continue }
+    d = 0 - i
+  }
+  d
+}
+@inline(never)
+fn offset(start: Int, end: Int) -> Int {
+  for i in start..=end { return i - 1 }
+  0
+}
+fn main() {
+  assert distance(-1) == 0 && distance(5) == 20
+  assert edges(1) == 0 && edges(Int.max) == -Int.max
+  assert offset(-3, 0) == -4 && offset(Int.max, Int.max) == Int.max - 1
+}
+"""
+
+    def inspect(exe, target):
+        if target != "x86_64" or not os.path.isfile(OBJDUMP) or not shutil.which("nm"):
+            return
+        for name, count in (("distance", 1), ("offset", 1)):
+            symbol = find_symbol(exe, f"{len(name)}{name}_")
+            body = run_cmd([OBJDUMP, "-d", "--disassemble=" + symbol, exe]).stdout if symbol else ""
+            check(len(re.findall(r"\bjo\s", body)) == count,
+                  f"x86-64 {name} checks only operations that can overflow", body)
+
+    check_target_modes(compiler, td, "differences", source, inspect=inspect, release_flags=["--strip"])
+
+    # A write through a borrowed argument can invalidate an apparent lower
+    # bound. A valid difference can also be negative and fail a later index.
+    traps = {
+        "negative": ("for i in Int.min..0 { return i - 1 }", "integer overflow"),
+        "reverse": ("for i in Int.min..0 { return 0 - i }", "integer overflow"),
+        "unsigned": ("for i in 0usize..2usize { return to_int(i - 1usize) }", "integer overflow"),
+        "addition": ("for i in 1..=n { return i + Int.max }", "integer overflow"),
+        "borrow": ("for i in n { overwrite(i); return i - 1 }", "integer overflow"),
+        "upper": ("let a = [0; 2]; for i in n { if i == 2 { return a[i] } }", "out of bounds"),
+        "lower": ("let a = [0; 2]; for i in n { return a[i - 1] }", "out of bounds"),
+    }
+    text = """module signed_traps
+use std.env (arg_count)
+use std.rt (addr_of, store_u64, to_int)
+@inline(never)
+fn overwrite(ref x: Int) { unsafe { store_u64(addr_of(x), 0usize, 0x8000000000000000u64) } }
+"""
+    for name, (stmt, _) in traps.items():
+        text += f"@inline(never)\nfn {name}(n: Int) -> Int {{\n  {stmt}\n  0\n}}\n"
+    text += "fn main() io {\n"
+    for k, name in enumerate(traps, 1):
+        text += f"  if arg_count() == {k}usize {{ let _ = {name}(3) }}\n"
+    path = os.path.join(td, "signed_traps.swt")
+    exe = os.path.join(td, "signed_traps")
+    with open(path, "w") as out:
+        out.write(text + "}\n")
+    for mode in (["--no-opt"], ["--release", "--strip"]):
+        p = run_cmd([compiler, "build", path, "--no-cache", *mode, "-o", exe])
+        if p.returncode:
+            check(False, f"signed trap build [{mode}]", p.stderr)
+            continue
+        for k, (name, (stmt, reason)) in enumerate(traps.items()):
+            line = text.splitlines().index("  " + stmt) + 1
+            p = run_cmd([exe] + ["x"] * k, timeout=5)
+            check(p.returncode == 101 and f"{reason} at {path}:{line} in {name}" in p.stderr,
+                  f"checked difference {name} [{mode}]", p.stderr)
+
+
+def test_while_condition(compiler, td):
+    """Entry, continue and fallthrough evaluate one condition after the previous body's drops."""
+    source = """module while_condition
+var log: Int = 0
+struct Guard { id: Int }
+impl Drop for Guard { fn drop(inout self) { log = log * 10 + self.id } }
+@inline(never)
+fn advance(inout i: Int, n: Int) -> Bool {
+  i += 1
+  log = log * 10 + i
+  i <= n
+}
+@inline(never)
+fn visit(n: Int, stop: Int) -> Int {
+  var i = 0
+  var total = 0
+  log = 0
+  while advance(inout i, n) && i < 5 {
+    let g = Guard(id: i + 4)
+    if i == 2 { continue }
+    if i == stop { break }
+    total += g.id - 4
+  }
+  total
+}
+@inline(never)
+fn countdown(n: Int) -> Int {
+  var i = n
+  var total = 0
+  while i > 0 {
+    i -= 1
+    if i == 1 { continue }
+    total += i
+  }
+  total
+}
+fn main() {
+  assert visit(0, 0) == 0 && log == 1
+  assert visit(3, 0) == 4 && log == 1526374
+  assert visit(4, 3) == 1 && log == 152637
+  assert visit(8, 0) == 8 && log == 152637485
+  assert countdown(-1) == 0 && countdown(6) == 14
+  var xs = List.from([1, 2, 3])
+  var seen = 0
+  while let .some(x) = xs.pop() {
+    if x == 2 { continue }
+    seen = seen * 10 + x
+  }
+  assert seen == 31 && xs.len == 0usize
+}
+"""
+
+    def inspect(exe, target):
+        if target != "x86_64" or not os.path.isfile(OBJDUMP) or not shutil.which("nm"):
+            return
+        symbol = find_symbol(exe, "5visit_")
+        body = run_cmd([OBJDUMP, "-d", "--disassemble=" + symbol, exe]).stdout if symbol else ""
+        calls = re.findall(r"^\s*([0-9a-f]+):.*\bcall\s+.*7advance_", body, re.M)
+        branches = [(int(pc, 16), int(dst, 16)) for pc, dst in
+                    re.findall(r"^\s*([0-9a-f]+):.*\bj\w+\s+([0-9a-f]+)\s+", body, re.M)]
+        check(len(calls) == 1 and any(dst < int(calls[0], 16) < pc for pc, dst in branches),
+              "x86-64 while has a single condition call on the backedge", body)
+
+    check_target_modes(compiler, td, "while_condition", source, inspect=inspect, release_flags=["--strip"])
+
+    path = os.path.join(td, "while_trap.swt")
+    exe = os.path.join(td, "while_trap")
+    with open(path, "w") as out:
+        out.write("""module while_trap
+@inline(never)
+fn run(n: Int) {
+  var i = 0
+  while n + i > 0 {
+    i += 1
+    if i == 2 { continue }
+    assert i < 2
+  }
+}
+fn main() { run(Int.max - 1) }
+""")
+    for mode in (["--no-opt"], ["--release", "--strip"]):
+        p = run_cmd([compiler, "build", path, "--no-cache", *mode, "-o", exe])
+        if p.returncode == 0:
+            p = run_cmd([exe], timeout=5)
+        check(p.returncode == 101 and f"integer overflow at {path}:5 in run" in p.stderr,
+              f"while condition panic after continue [{mode}]", p.stderr)
+
+
+def test_byte_loops(compiler, td):
+    """Constant fills preserve the final index, untouched bytes, and CoW behavior."""
+    check_target_modes(compiler, td, "byte_loops", """module byte_loops
+use std.rt (heap_alloc_count, heap_live_count, to_int)
+@inline(never)
+fn mark(inout a: List[U8], start: USize, end: USize, by: USize) -> USize {
+  var i = start
+  while i < end {
+    a[i] = 0u8
+    i += by
+  }
+  i
+}
+@inline(never)
+fn fixed(inout a: [Bool; 521], start: Int, end: Int) -> Int {
+  var i = start
+  while i < end {
+    a[i] = false
+    i += 6
+  }
+  i
+}
+@inline(never)
+fn reset(inout a: List[U8], start: USize, end: USize) {
+  for i in start..end { a[i] = 211u8 }
+}
+@inline(never)
+fn clear(inout a: List[U8], start: Int, end: Int) -> Int {
+  var i = start
+  while i < end {
+    a[i] = 0u8
+    i += 1
+  }
+  i
+}
+@inline(never)
+fn count(ref a: List[U8]) -> Int {
+  var found = 7
+  for i in 0usize..a.len { if a[i] != 0u8 { found += 1 } }
+  found
+}
+fn exercise() {
+  let original = List.filled(521usize, 161u8)
+  for by in 1usize..13usize {
+    for end in [1usize, 3usize, 4usize, 258usize, 259usize, 260usize, 517usize] {
+      var a = original
+      let before = heap_alloc_count()
+      let final = mark(inout a, 3usize, end, by)
+      let edits = if end <= 3usize { 0usize } else { (end - 3usize + by - 1usize) / by }
+      assert final == 3usize + edits * by
+      if edits == 0usize { assert heap_alloc_count() == before }
+      else { assert heap_alloc_count() == before + 1u64 }
+      assert count(a) == 528 - to_int(edits)
+      for i in 0usize..a.len {
+        let touched = i >= 3usize && i < end && (i - 3usize) % by == 0usize
+        let expected = if touched { 0u8 } else { 161u8 }
+        assert a[i] == expected && original[i] == 161u8
+      }
+    }
+  }
+  var copy = original
+  let before = heap_alloc_count()
+  reset(inout copy, 9usize, 3usize)
+  assert clear(inout copy, 7, 7) == 7
+  assert heap_alloc_count() == before
+  reset(inout copy, 2usize, 519usize)
+  assert clear(inout copy, 6, 515) == 515
+  assert heap_alloc_count() == before + 1u64
+  assert original[6] == 161u8 && copy[6] == 0u8 && copy[515] == 211u8
+  var flags = [true; 521]
+  assert fixed(inout flags, 1, 519) == 523
+  for i in 0usize..521usize { assert flags[i] == (i % 6usize != 1usize) }
+}
+fn main() {
+  exercise()
+  assert heap_live_count() == 0
+}
+""", release_flags=("--strip",))
+
+
+def test_guarded_updates(compiler, td):
+    """A single mutable List may keep its detached base in a saved register."""
+    def check_base(exe, target):
+        if not os.path.isfile(LLVM_OBJDUMP) or not shutil.which("nm"):
+            return
+        symbol = find_symbol(exe, "5shift_")
+        body = disasm_symbol(exe, symbol) if symbol else ""
+        # The indexed load and store should use the same preserved base.
+        pattern = (r"\(%(?:rbx|r1[2-5]),%\w+,8\)" if target == "x86_64" else
+                   r"\[x(?:19|2[0-8]), x\d+, lsl #(?:0x)?3\]")
+        operands = re.findall(pattern, body)
+        check(len(operands) >= 2 and operands[0] == operands[1], f"Reuse guarded List base [{target}]", body)
+
+    check_target_modes(compiler, td, "list_update", """module list_update
+use std.rt (heap_alloc_count, heap_live_count)
+@inline(never)
+fn shift(inout xs: List[Int], first: USize, end: USize, by: Int) {
+  for i in first..end { xs[i] = xs[i] + by }
+}
+@inline(never)
+fn visit(x: Int, inout visits: Int) -> Int {
+  visits += 1
+  x * 7 - visits
+}
+@inline(never)
+fn edit(inout xs: List[Int], n: USize) -> Int {
+  var visits = 0
+  for i in 0usize..n { xs[i] = visit(xs[i], inout visits) }
+  visits
+}
+@inline(never)
+fn crowded(inout xs: List[Int], n: USize, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) {
+  for i in 0usize..n { xs[i] = xs[i] * a + b - c + d - e + f }
+}
+fn check() {
+  let source = List.from([-3, 4, 5, 6])
+  var copy = source
+  let before = heap_alloc_count()
+  shift(inout copy, 4usize, 4usize, 10)
+  shift(inout copy, 3usize, 1usize, 20)
+  assert heap_alloc_count() == before
+  shift(inout copy, 1usize, 4usize, -3)
+  assert copy[0] == -3 && copy[1] == 1 && copy[2] == 2 && copy[3] == 3
+  assert source[1] == 4 && source[2] == 5 && source[3] == 6
+  assert edit(inout copy, copy.len()) == 4
+  assert copy[0] == -22 && copy[1] == 5 && copy[2] == 11 && copy[3] == 17
+  crowded(inout copy, 3usize, 2, 3, 4, 5, 6, 7)
+  assert copy[0] == -39 && copy[1] == 15 && copy[2] == 27 && copy[3] == 17
+  var small = List.from([-4i16, 5i16, 6i16])
+  for i in 0usize..3usize { small[i] = small[i] * 3i16 }
+  assert small[0] == -12i16 && small[1] == 15i16 && small[2] == 18i16
+}
+fn main() {
+  check()
+  assert heap_live_count() == 0
+}
+""", inspect=check_base)
+
+
+def test_indexed_bindings(compiler, td):
+    """Copy list and array elements once, preserving cleanup and argument order."""
+    check_target_modes(compiler, td, "indexed_bindings", """module indexed_bindings
+use std.rt (heap_live_count)
+struct Item { id: Int, name: String, values: [Int; 64] }
+
+@inline(never)
+fn collect(ref records: List[Item]) -> String {
+  var held = ""
+  var total = 0
+  for item in records {
+    total += item.id + item.values[63usize]
+    if item.id == 1 { continue }
+    held = item.name
+    break
+  }
+  assert total == 6
+  held
+}
+@inline(never)
+fn combine(op: fn(Int, Int) -> Int, ref values: List[Int]) -> Int {
+  var state = 0
+  for value in values { state = op(state, value) }
+  state
+}
+@inline(never)
+fn decimals(op: fn(F64, F64) -> F64, ref values: [F64; 2]) -> F64 {
+  var state = 0.5
+  for value in values { state = op(state, value) }
+  state
+}
+fn replace(inout n: Int) -> Int {
+  n = 8
+  3
+}
+@inline(never)
+fn arguments(op: fn(Int, Int) -> Int) {
+  var n = 2
+  assert op(n, replace(inout n)) == 23 && n == 8
+}
+fn check() {
+  arguments(fn(a, b) a * 10 + b)
+  let tag = String.from_int(12)
+  let records = List.from([Item(id: 1, name: tag, values: [7; 64]),
+                           Item(id: 2, name: tag + "x", values: [-4; 64])])
+  let held = collect(records)
+  assert held == "12x"
+  let pairs = [(tag, 4), (held, 5)]
+  var sum = 0
+  for (key, value) in pairs {
+    assert key == tag || key == held
+    sum += value
+  }
+  assert sum == 9
+  let radix = 10
+  assert combine(fn(a, b) a * radix + b, List.from([1, 2, 3])) == 123
+  assert decimals(fn(a, b) a + b, [1.25, -0.75]) == 1.0
+}
+fn main() {
+  check()
+  assert heap_live_count() == 0
+}
+""")
+    # Two copies of the array field alone would consume 1024 bytes.
+    check_native_stack(compiler, td, "indexed_bindings", "collect=1024", "One copy of a large loop element")
+
+
+def check_native_stack(compiler, td, name, budget, description):
+    for target in ("x86_64", "aarch64"):
+        result = run_cmd([compiler, "stack-depth", os.path.join(td, name + ".swt"),
+                          "--target", target, "--release", "--budget", budget])
+        check(result.returncode == 0, f"{description} [{target}]",
+              result.stdout + result.stderr)
+
+
+def test_inline_locals(compiler, td):
+    """A local has distinct live ranges for every expansion, even in one expression."""
+    check_target_modes(compiler, td, "inline_locals", """module inline_locals
+use std.rt (addr_of, load_u64, wrapping_add, wrapping_mul)
+
+@inline(always)
+fn blend(x: U64) -> U64 {
+  let lane = x ^ 0x99003311u64
+  if (lane & 7u64) == 0u64 { return lane }
+  let pair = wrapping_mul(lane, 13u64)
+  let lo = pair & 0xffffu64
+  let hi = pair >> 16u64
+  wrapping_add(lo, hi)
+}
+
+@inline(never)
+fn reduce(n: U64) -> U64 {
+  var total = 0u64
+  for i in 0u64..n {
+    total = wrapping_add(total, blend(i))
+  }
+  total
+}
+
+@inline(always)
+fn outer(x: U64) -> U64 { blend(x) ^ 255u64 }
+
+@inline(always)
+fn read_back(x: U64) -> U64 {
+  let value = x + 7u64
+  unsafe { load_u64(addr_of(value), 0usize) }
+}
+
+@inline(never)
+fn next(inout x: U64) -> U64 {
+  x += 1u64
+  x
+}
+
+@inline(never)
+fn pressure(a: U64, b: U64, c: U64, d: U64, e: U64, f: U64) -> U64 {
+  var n = 0u64
+  var total = 0u64
+  for i in 0u64..65u64 {
+    let first = blend(next(inout n))
+    let second = blend(blend(i))
+    assert read_back(i) == i + 7u64
+    total += first * a + second * b + outer(c + i) * d + e * f
+  }
+  assert n == 65u64
+  total + blend(n)
+}
+
+fn main() {
+  assert reduce(0u64) == 0u64
+  assert reduce(65u64) == 20566668399u64
+  assert pressure(2u64, 3u64, 4u64, 5u64, 6u64, 7u64) == 213366190252u64
+}
+""")
+    # On x86 the frame would need 112 bytes if all four helper locals spilled.
+    run = run_cmd([compiler, "stack-depth", os.path.join(td, "inline_locals.swt"),
+                   "--target", "x86_64", "--release", "--budget", "reduce=96"])
+    check(run.returncode == 0, "Register allocation for inline integer locals", run.stdout + run.stderr)
+
+
+def test_result_fields(compiler, td):
+    """Copy borrowed fields directly, retaining their shared data on both native targets."""
+    check_target_modes(compiler, td, "result_fields", """module result_fields
+use std.rt (heap_live_count)
+
+struct Payload { words: [Int; 64], title: String, items: List[String] }
+struct Part { index: USize, data: Payload }
+struct Packet { prefix: [U8; 4104], part: Part }
+
+@inline(never)
+fn projected(ref p: Packet) -> Payload { p.part.data }
+@inline(never)
+fn boxed(ref p: Box[Part]) -> Payload { p.data }
+@inline(never)
+fn tail(ref p: Packet) -> List[String] { p.part.data.items }
+@inline(never)
+fn copy(ref value: Payload) -> Payload { value }
+
+fn checks() {
+  let value = Payload(words: [23; 64], title: String.from_int(37), items: List.from([String.from_int(55)]))
+  let part = Part(index: 11usize, data: value)
+  var p = Packet(prefix: [19u8; 4104], part: part)
+  let names = tail(p)
+  let payload = projected(p)
+  let wrapped = boxed(Box.new(part))
+  p.part.data.words[3usize] = 42
+  p.part.data.title = "changed"
+  p.part.data.items[0usize] = "other"
+  assert names[0usize] == "55" && copy(payload).items[0usize] == "55"
+  assert payload.words[3usize] == 23 && payload.title == "37"
+  assert wrapped.title == payload.title && wrapped.words[63usize] == 23
+  assert p.part.data.items[0usize] == "other"
+}
+fn main() io {
+  let before = heap_live_count()
+  checks()
+  assert heap_live_count() == before
+}
+""")
+    # The payload's array alone needs 512 bytes if a temporary is materialized.
+    check_native_stack(compiler, td, "result_fields", "projected=256", "Return a nested field without a temporary")
+
+
+def test_indexed_callbacks(compiler, td):
+    """Closed scalar steps inline in independent indexed loops. Dynamic ones keep their behavior."""
+    source = """module callback_loop
+
+use std.collections (scan)
+use std.rt (heap_live_count, heap_alloc_count)
+struct Offset { value: Int }
+type Step = fn(Int, Int) -> Int
+
+fn reduce(ref xs: List[Int], op: Step) -> Int {
+  var total = 17
+  for x in xs { total = op(total, x) }
+  total
+}
+fn switch(ref xs: List[Int], op: Step) -> Int {
+  var total = 0
+  for x in xs {
+    total = op(total, x)
+    op = subtract
+  }
+  total
+}
+fn subtract(a: Int, b: Int) -> Int { a - b }
+@inline(never)
+fn closed(ref xs: List[Int]) {
+  let before = heap_alloc_count()
+  let sums = scan(xs, 4, fn(a: Int, b: Int) -> Int { a + b })
+  let digits = scan(xs, 0, fn(a: Int, b: Int) -> Int { a * 10 + b })
+  assert heap_alloc_count() - before == 2u64
+  assert sums[0] == 4 && sums[1] == 7 && sums[2] == 9 && sums[3] == 10
+  assert digits[0] == 0 && digits[1] == 3 && digits[2] == 32 && digits[3] == 321
+  assert reduce(xs, fn(a, b) { a - b }) == 11
+  assert reduce(xs, fn(a, b) { b - a }) == -15
+  let down = scan(xs, 9, fn(a, b) a - b)
+  assert down[0] == 9 && down[3] == 3
+  assert reduce(xs, fn(a, b) b - a) == -15
+}
+var calls: Int = 0
+fn observe(a: Int, b: Int) -> Int {
+  calls = calls * 10 + b
+  a + b
+}
+fn check() {
+  let xs = List.from([3, 2, 1])
+  closed(xs)
+  assert switch(xs, fn(a, b) { a + b }) == 0
+  assert reduce(xs, fn(a, b) { observe(a, b) }) == 23 && calls == 321
+  let box = Box.new(Offset(value: 12))
+  assert reduce(xs, fn(a, b) { a + b + box.value }) == 59
+  let words = scan(List.from(["b", "c"]), "a", fn(a: String, b: String) -> String { a + b })
+  assert words[1] == "ab" && words[2] == "abc"
+}
+fn main() {
+  check()
+  assert heap_live_count() == 0
+}
+"""
+
+    def check_loop(exe, target):
+        if target != "x86_64" or not os.path.isfile(LLVM_OBJDUMP) or not shutil.which("nm"):
+            return
+        symbol = find_symbol(exe, "6closed_")
+        body = disasm_symbol(exe, symbol) if symbol else ""
+        check(body and not re.search(r"\bcallq?\s+(?:\*|.*(?:4scan_|6reduce_))", body),
+              "Closed scalar steps have no call to scan, reduce or an indirect callback", body)
+
+    check_target_modes(compiler, td, "callback_loop", source, inspect=check_loop)
+
+    # Checked arithmetic must still name the callback, its caller and their source lines.
+    trap = os.path.join(td, "indexed_overflow.swt")
+    with open(trap, "w") as out:
+        out.write("""module overflow
+use std.collections (scan)
+fn main() {
+  let xs = List.from([0, 1])
+  let sums = scan(xs, 9223372036854775807, fn(a: Int, b: Int) -> Int { a + b })
+  assert sums.len() == 3usize
+}
+""")
+    traces = []
+    for mode in ("--no-opt", "--release"):
+        exe = os.path.join(td, "indexed_overflow")
+        build = run_cmd([compiler, "build", trap, "--no-cache", mode, "-o", exe])
+        run = run_cmd([exe]) if build.returncode == 0 else build
+        check(run.returncode == 101 and "integer overflow" in run.stderr, f"Indexed callback traps [{mode}]", run.stderr)
+        traces.append(run.stderr)
+    check(traces[0] == traces[1] and "scan" in traces[1], "Indexed callback keeps its panic frames", traces[1])
+
+
+def test_inline_list_result(compiler, td):
+    """Keep returned lists and callbacks alive when their local owners go out of scope."""
+    check_target_modes(compiler, td, "transfer_checks", """module transfer_checks
+use std.rt (heap_live_count)
+use std.io (println)
+type Step = fn(Int, Int) -> Int
+
+struct Watch { id: Int }
+impl Drop for Watch { fn drop(inout self) io { println("drop {self.id}") } }
+
+fn edited(input: List[Int]) -> List[Int] {
+  var data = input
+  data.push(11)
+  data
+}
+fn alias(input: List[String]) -> List[String] {
+  let copy = input
+  copy
+}
+fn same(ref input: List[String]) -> List[String] {
+  let copy = input
+  copy
+}
+fn preserve(ref input: List[String]) -> List[String] {
+  var copy = input
+  let extra = input
+  copy.push(extra[0])
+  copy
+}
+fn once(ref xs: List[Int], op: Step) -> List[Step] {
+  var steps: List[Step] = List.empty()
+  for x in xs { if op(0, x) > 0 { steps.push(op) } }
+  steps
+}
+fn early(ref xs: List[Int], op: Step) -> List[Int] {
+  var output: List[Int] = List.empty()
+  for x in xs {
+    if x == 0 { return output }
+    output.push(op(3, x))
+  }
+  output
+}
+fn marked(ref xs: List[Int], op: Step) io -> List[Box[Watch]] {
+  var output: List[Box[Watch]] = List.empty()
+  for x in xs {
+    output.push(Box.new(Watch(id: op(x, x))))
+  }
+  output
+}
+fn check() io {
+  let a = String.from_int(123)
+  var s = List.from([a])
+  var t = alias(s)
+  s.push("x")
+  let u = same(t)
+  t.push("y")
+  assert s.join("") == "123x" && t.join("") == "123y" && u.join("") == "123"
+  let z = preserve(t)
+  assert z.join("") == "123y123"
+  let values = List.from([1, 2])
+  let changed = edited(values)
+  assert values.len() == 2usize && changed[2] == 11
+  let h = once(values, fn(a, b) { a + b })
+  assert h.len() == 2usize && h[0](3, 4) == 7
+  let first = early(List.from([3, 0, 2]), fn(a, b) { a + b })
+  assert first.len() == 1usize && first[0] == 6
+  let second = early(values, fn(a, b) { a + b })
+  assert second.len() == 2usize && second[1] == 5
+  let held = marked(values, fn(a, b) { a + b })
+  assert held.len() == 2usize && held[0].id == 2 && held[1].id == 4
+}
+fn main() io {
+  check()
+  assert heap_live_count() == 0
+}
+""", "drop 2\ndrop 4\n")
+
+
+def test_callback_arguments(compiler, td):
+    source = """module callbacks_active
+use std.rt (to_int, wrapping_add, wrapping_mul, wrapping_sub)
+
+@inline(never)
+fn fold(op: fn(Int) -> Int, n: Int) -> Int {
+  var sum = 9
+  for i in 0..n { sum = wrapping_add(sum, op(i)) }
+  sum
+}
+
+type Many = fn(Int, Int, Int, Int, Int, Int, Int, Int, I8) -> Int
+@inline(never)
+fn wide(op: Many, last: I8) -> Int {
+  var sum = 0
+  for i in 0..5 { sum = wrapping_add(sum, op(i, i, i, i, i, i, i, i, last)) }
+  sum
+}
+
+fn replace(inout value: Int) -> Int {
+  value = 100
+  1
+}
+
+@inline(never)
+fn changes(op: fn(Int, Int) -> Int) -> Int {
+  var total = 1
+  for _ in 0..3 { total = wrapping_add(total, op(total, replace(inout total))) }
+  total
+}
+
+@inline(never)
+fn mix(x: Int, mask: Int, factor: Int) -> Int {
+  var n = x
+  for _ in 0..4 {
+    n = wrapping_mul(n, factor)
+    n = wrapping_sub(n, mask)
+    n = n ^ (n >> 3)
+    n = n & mask
+    n = n | factor
+  }
+  n
+}
+
+fn main() {
+  let k = 4
+  assert fold(fn(i) { i + k }, 12) == 123
+  assert fold(fn(i) { i }, -1) == 9
+  assert fold(fn(i) { wrapping_add(Int.max, i) }, 2) == 8
+  assert wide(fn(a, b, c, d, e, f, g, h, j) { a + b + c + d + e + f + g + h + to_int(j) }, -3i8) == 65
+  assert changes(fn(x, y) { x + y }) == 15
+  assert mix(-29, 4095, 7) == 3631
+}
+"""
+
+    def inspect(exe, target):
+        if not os.path.isfile(LLVM_OBJDUMP) or not shutil.which("nm"):
+            return
+        symbol = find_symbol(exe, "4fold_")
+        body = disasm_symbol(exe, symbol) if symbol else ""
+        if target == "x86_64":
+            source = r"\bmovq?\s+%r(?:bx|1[2-5]),\s*%rsi"
+            update = r"\baddq?\s+%rax,\s*%r(?:bx|1[2-5])"
+        else:
+            source = r"\bmov\s+x1,\s*x(?:19|2[0-8])"
+            update = r"\badd\s+(x\d+),\s*\1,\s*x0"
+        check(re.search(source, body) and re.search(update, body),
+              f"Indirect callback keeps index and sum in preserved registers [{target}]", body)
+
+    check_target_modes(compiler, td, "callbacks_active", source, inspect=inspect)
+
+
+def test_callback_ownership(compiler, td):
+    """Unchanged callbacks stay alive across calls, replacements still run in order."""
+    source = """module callbacks
+use std.io (println)
+use std.rt (heap_live_count)
+struct Track { id: Int }
+impl Drop for Track { fn drop(inout self) io { println("drop {self.id}") } }
+type Op = fn(Int) drops(io) -> Int
+fn make(id: Int) -> Op {
+  let track = Box.new(Track(id: id))
+  fn(x) { track.id + x }
+}
+@inline(never)
+fn invoke(op: Op, x: Int) io -> Int {
+  op(x) + op(1) + op(2)
+}
+@inline(never)
+fn borrowed(ref op: Op, x: Int) -> Int { op(x) }
+struct Stored { id: Int, op: Op }
+@inline(never)
+fn stored(item: Stored, x: Int) io -> Int {
+  item.op(x) + item.op(1) + item.op(2)
+}
+fn replace(inout op: Op) io -> Int {
+  op = make(13)
+  3
+}
+fn switch_callback(op: Op) io {
+  // Evaluate the original callback before replacing it inside the argument.
+  assert op(replace(inout op)) == 14
+  assert op(3) == 16
+}
+struct Big { a: Int, b: Int, c: Int }
+fn answers(pair: fn(Int) -> (Int, Int), big: fn(Int) -> Big, text: fn() -> String, real: fn(F64) -> F64) {
+  let (a, b) = pair(2)
+  assert a == 2 && b == 3
+  let result = big(5)
+  assert result.a + result.b + result.c == 18
+  assert text() == "prefix!"
+  assert real(2.0) == 4.0
+}
+fn call_all() io {
+  let local = make(5)
+  assert local(2) == 7
+  assert borrowed(local, 8) == 13
+  assert invoke(make(7), 3) == 27
+  assert stored(Stored(id: 9, op: make(9)), 3) == 33
+  switch_callback(make(11))
+  let nested = fn(x: Int) -> Int { local(x) }
+  assert nested(3) == 8
+  let s = "prefix"
+  answers(fn(i) { (i, i + 1) }, fn(i) { Big(a: i, b: i + 1, c: i + 2) }, fn() { s + "!" }, fn(f) { f + f })
+}
+fn main() io {
+  call_all()
+  assert heap_live_count() == 0
+}
+"""
+
+    def check_calls(exe, target):
+        if not os.path.isfile(LLVM_OBJDUMP) or not shutil.which("nm"):
+            return
+        for name in ("invoke", "stored"):
+            symbol = find_symbol(exe, f"6{name}_")
+            body = disasm_symbol(exe, symbol) if symbol else ""
+            # The three calls precede a single parameter drop. A copy on every
+            # invocation would interleave direct retain/release calls with them.
+            calls = re.findall(r"\b(?:callq?|blr?)\s+([^\n]+)", body)
+            indirect = "*" if target == "x86_64" else "x"
+            check(len(calls) >= 3 and all(c.startswith(indirect) for c in calls[:3]),
+                  f"Stable callback in {name} has no per-call retain/release [{target}]", body)
+
+    check_target_modes(compiler, td, "callbacks", source, "drop 7\ndrop 9\ndrop 11\ndrop 13\ndrop 5\n", check_calls)
 
 
 def main():
@@ -2101,9 +3997,34 @@ def main():
     print(f"Running test_opt_regalloc.py using {compiler}")
     with tempfile.TemporaryDirectory(prefix="sweat_opt_ra_") as td:
         test_hello_size_invariants(compiler, td)
+        test_contract_capture_slots(compiler, td)
+        test_assignment_ops(compiler, td)
+        test_constant_comparisons(compiler, td)
+        test_integer_fields(compiler, td)
+        test_float_ops(compiler, td)
+        test_float_inline_refs(compiler, td)
+        test_float_reductions(compiler, td)
+        test_result_buffer(compiler, td)
+        test_bitwise_operands(compiler, td)
+        test_wrapping_reductions(compiler, td)
+        test_range_snapshot(compiler, td)
+        test_counted_backedge(compiler, td)
+        test_signed_difference(compiler, td)
+        test_while_condition(compiler, td)
+        test_guarded_updates(compiler, td)
+        test_byte_loops(compiler, td)
+        test_indexed_bindings(compiler, td)
+        test_inline_locals(compiler, td)
+        test_result_fields(compiler, td)
+        test_indexed_callbacks(compiler, td)
+        test_inline_list_result(compiler, td)
+        test_callback_arguments(compiler, td)
+        test_callback_ownership(compiler, td)
+        test_wildcard_range(compiler, td)
         test_short_circuit_drop_order(compiler, td)
         test_linear_scan_regalloc(compiler, td)
         test_sroa(compiler, td)
+        test_repeated_reduction(compiler, td)
         test_licm(compiler, td)
         test_simd_vectorization(compiler, td)
         test_simd_str_eq(compiler, td)
@@ -2113,6 +4034,7 @@ def main():
         test_shared_buffer_indices(compiler, td)
         test_drop_after_scalar_definition(compiler, td)
         test_deep_float_expr_scratch_regs(compiler, td)
+        test_scaled_offsets(compiler, td)
 
     print(f"\n=== Optimizer & RegAlloc Test Summary: {passed} passed, {failed} failed ===")
     return 0 if failed == 0 else 1

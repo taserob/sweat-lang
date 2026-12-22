@@ -11,7 +11,7 @@ and base later snapshots on the preceding public release. Never merge a
 development branch into the public repository or mirror its tags.
 
 Alpha 1.0 (`v1.0.0`) is the versioning baseline. The 1.1 compiler reports
-`1.1.2` and the planned tag is `v1.1.2`. The numeric version identifies the exact release.
+`1.1.5` and the planned tag is `v1.1.5`. The numeric version identifies the exact release.
 The Alpha label indicates that language and library compatibility may change.
 For each subsequent release, increment the version and publish a new tag,
 manifest and signature. Keep previously signed archives intact.
@@ -49,15 +49,19 @@ together before choosing a version and freezing a release candidate.
    record the duration and result of `make check-soak SOAK_SECONDS=7200`.
    Run `make check-release` with
    GNU tar, gzip, Python 3.10+, GNU readelf, QEMU user mode and OpenSSH.
-   The release check builds Linux x86-64 and ARM64 archives. It checks
+   The release check builds the Linux x86-64 and ARM64 *preview* archives
+   (`sweat-1.1.5-linux-<arch>.tar.gz`: compiler, installer and bundled
+   packages only — it does not build the SDK archives). It checks
    CLI, LSP, MCP and debug versions, type-checks each bundled package,
    exercises the installer, and rebuilds each compiler with itself.
    The signature rehearsal uses temporary copies and disposable keys.
    For one host, use `make check-preview` or
    `make check-preview PREVIEW_ARCH=aarch64`.
-5. In `build/`, run `sha256sum -c sweat-1.1.2-linux.sha256`.
-   The unsigned manifest covers both tarballs. Compare each archive's
-   `SOURCE.sha256` against the corresponding checkout with
+5. In `build/`, run `sha256sum -c sweat-1.1.5-linux.sha256`.
+   That unsigned rehearsal manifest, written by `check-release`, covers
+   only the two preview tarballs; the signed seven-archive manifest is
+   created later (see *Signing a reviewed build*). Compare each preview
+   archive's `SOURCE.sha256` against the corresponding checkout with
    `sha256sum -c /path/to/SOURCE.sha256` from the repository root. It
    records the Makefile, compiler manifest, compiler sources and installer.
 6. Record target coverage. Linux ARM64 under QEMU is emulated. Cross-building
@@ -82,45 +86,86 @@ releases and their signatures unchanged.
 Run `make check-sdk-inventory` before preparing a release. It compares
 the application packages, developer tools and MCP inventory by name.
 Each `make sdk-binaries` also checks the files and native headers in the
-target's build directory. Start with an empty directory when removing or
-renaming a tool. Desktop CI requires a workload for every command, checks
-both MCP catalogs and exercises CPU video encoding with FFmpeg.
+target's build directory. For Linux it additionally checks the ELF
+program headers of every command: the target architecture, `ET_DYN` (PIE),
+an executable `PT_LOAD`, exactly one non-executable `PT_GNU_STACK`,
+no writable-executable segment, and
+no `PT_INTERP`/`PT_DYNAMIC` — except `smotion`, which must have exactly
+one `PT_INTERP`, a `PT_GNU_RELRO` segment and `BIND_NOW`. The dedicated
+regressions for these checks are in `tests/test_sdk_linux_elf.py`.
+For an isolated dry run, `python3 tests/sdk_parity.py --built linux-x86_64
+--built-dir /path/to/bin` applies the same checks outside `build/`.
+Start each target from an empty `build/sdk-<target>` directory (remove
+it first; `sdk-binaries` does not clean stale or partial sets), in
+particular when removing or renaming a tool. Desktop CI requires a
+workload for every command, checks both MCP catalogs and exercises CPU
+video encoding with FFmpeg.
 Run `make check-sdk-parity` with the source archive and all four SDK archives in `RELEASE_DIR`
 (default `build`). The full manifest and signing targets run this check
-with `WITH_SDK=1`. It verifies binary names, formats, architectures and
-the bundled MCP manifest. It compares every SDK source file against the source
-archive by path and SHA-256. Keep the native test logs for the same builds.
+with `WITH_SDK=1`. It verifies binary names, formats, architectures
+(including the Linux ELF checks above, streamed from the archives
+without extracting them), and the bundled MCP manifest. It compares
+every SDK source file against the source archive by path and SHA-256.
+Keep the native test logs for the same builds.
 A successful inventory check alone cannot establish runtime compatibility.
 
 The ARM64 Linux Motion build requires an AArch64 GNU C cross-linker
 (`AARCH64_CC`, default `aarch64-linux-gnu-gcc`) and matching glibc development
-files. The compiler emits a Sweat object. The linker resolves the dynamic
-loader functions for Vulkan. The compiler and other SDK tools retain their
-normal build paths.
+files (on Debian/Ubuntu: `gcc-aarch64-linux-gnu` and
+`libc6-dev-arm64-cross`). The compiler emits a Sweat object. The linker
+resolves the dynamic loader functions for Vulkan. The x86-64 Motion build
+likewise needs the system C compiler at `/usr/bin/cc`, which the compiler
+invokes for `--link-c`. On either Linux architecture the linked `smotion`
+must be a PIE with `PT_GNU_RELRO` and `BIND_NOW` (link with
+`-z relro -z now`); the parity check above rejects it otherwise. The
+compiler and other SDK tools retain their normal build paths.
 
-From a clean checkout of the release snapshot on Linux x86-64, run
+From a clean checkout of the release snapshot on Linux x86-64 (the
+source archive is made from `HEAD` and `make release-source` refuses a
+dirty tree), start every target from an empty build directory, then run
 
 ```sh
+rm -rf build/sdk-linux-x86_64 build/sdk-linux-aarch64 \
+       build/sdk-macos-aarch64 build/sdk-windows-x64
 make release-source
 make linux-sdk SDK_TARGET=linux-x86_64
 make linux-sdk SDK_TARGET=linux-aarch64
+make sdk-package SDK_TARGET=windows-x64
 make sdk-binaries SDK_TARGET=macos-aarch64
-make sdk-binaries SDK_TARGET=windows-x64
 ```
 
-Run `python3 tests/desktop_smoke.py .` inside each extracted full SDK on its
+`linux-sdk` is the Linux shortcut for `sdk-package`. Both depend on a
+freshly made source archive, so the explicit `make release-source` above
+is a checkpoint, not an extra prerequisite: each packaging run
+re-archives the source (identical output) before packing.
+`sdk-package` also produces the Windows ZIP directly; do not pack that
+archive by hand. Extract every SDK and run
+`python3 tests/desktop_smoke.py .` inside each extracted full SDK on its
 native host, including both Linux architectures. Use Python 3.11 or newer.
 
-For each desktop, extract the source archive into a fresh directory named
-`sweat-1.1.2-<target>`. Add the corresponding
-`build/sdk-<target>/bin` directory. On Apple silicon, sign each executable
-with `codesign --force --sign -` and create a gzip-compressed tar archive.
-Use ZIP for Windows. Extract each archive on the target host and run
+The macOS binaries from `sdk-binaries` (or from a draft
+`make sdk-package SDK_TARGET=macos-aarch64`) are unsigned: extract the
+source archive into a fresh directory named `sweat-1.1.5-macos-aarch64`,
+add `build/sdk-macos-aarch64/bin`, sign each executable on Apple silicon
+with `codesign --force --sign -`, verify each signature with
+`codesign --verify`, and only then create the final tarball, with the
+same normalizing flags `sdk-package` uses:
+
+```sh
+cd <staging-parent>   # containing the signed sweat-1.1.5-macos-aarch64/ tree
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+  --mode='u+rwX,go+rX,go-w' -cf sweat-1.1.5-macos-aarch64.tar sweat-1.1.5-macos-aarch64
+gzip -n -9 sweat-1.1.5-macos-aarch64.tar
+# move sweat-1.1.5-macos-aarch64.tar.gz into build/ under exactly this name
+```
+
+Extract each final archive on its target host and run
 `python3 tests/desktop_smoke.py /path/to/extracted-sdk`. Compare the source
-files to the reviewed snapshot. Check every Windows executable against the
-cross-build and every Mac signature with `codesign --verify`. Put the exact
-tested archives alongside the Linux downloads in `build/`. Keep the original
-test results and document any platform limits.
+files to the reviewed snapshot. Check every Windows executable against
+`build/sdk-windows-x64/bin` (exact hashes) and every Mac signature with
+`codesign --verify`. Put the exact tested archives alongside the Linux
+downloads in `build/`. Keep the original test results and document any
+platform limits.
 
 ## Signing a reviewed build
 
@@ -130,19 +175,32 @@ the source archive with Git supporting `archive --mtime` and GNU gzip.
 Review all seven archives and compare reproducible outputs with an independent build.
 Only the maintainer authorizes signing.
 
+The signed manifest covers exactly seven archives, all in `build/`:
+`sweat-1.1.5-linux-x86_64.tar.gz` and `sweat-1.1.5-linux-aarch64.tar.gz`
+(the previews left by `make check-release` in the same build directory —
+re-run it in this directory if they are absent),
+`sweat-1.1.5-source.tar.gz`, `sweat-1.1.5-linux-x86_64-sdk.tar.gz`,
+`sweat-1.1.5-linux-aarch64-sdk.tar.gz`, the repacked signed
+`sweat-1.1.5-macos-aarch64.tar.gz`, and `sweat-1.1.5-windows-x64.zip`.
+`make release-manifest WITH_SOURCE=1 WITH_SDK=1` first runs
+`make check-sdk-parity`, so the source archive and all four SDK archives
+must already be present (and pass the native checks) before it can
+write the manifest. There is no Linux-only signed manifest: omitting
+`WITH_SOURCE=1 WITH_SDK=1` selects the local two-preview rehearsal
+(`sweat-1.1.5-linux.sha256`) instead.
+
 ```sh
 make release-source
 make release-manifest WITH_SOURCE=1 WITH_SDK=1
-(cd build && sha256sum -c sweat-1.1.2.sha256)
+(cd build && sha256sum -c sweat-1.1.5.sha256)
 make sign-release WITH_SOURCE=1 WITH_SDK=1 SIGNING_KEY=/absolute/path/to/release-key
 make verify-release WITH_SOURCE=1 WITH_SDK=1 ALLOWED_SIGNERS=/absolute/path/to/trusted-signers
 ```
 
-The detached signature covers `sweat-1.1.2.sha256`. Verify before
+The detached signature covers `sweat-1.1.5.sha256`. Verify before
 extracting any files. For a downloaded set, supply `RELEASE_DIR=/absolute/path/to/downloads`
 to `make verify-release WITH_SOURCE=1 WITH_SDK=1` along with `ALLOWED_SIGNERS`.
 The directory must hold all seven archives, the manifest and its signature.
-Omitting `WITH_SOURCE=1 WITH_SDK=1` selects the local two-archive Linux rehearsal.
 
 The trusted signers file must come from a trusted channel. Its entry begins
 with `taserob namespaces="sweat-release" ssh-ed25519` followed by the public

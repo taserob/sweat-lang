@@ -191,10 +191,18 @@ def module_constants(generated):
 
 
 FAKE_TEMPLATE = r"""
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_PREAD64: Int = 67
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_PREAD64: Int = 17
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_PWRITE64: Int = 68
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_PWRITE64: Int = 18
 fn kms_fake_slot(fd: I32, slot: Int) unsafe io -> U32 {
   let b = heap_alloc(8usize)
   store_u32(b, 0usize, 0u32)
-  let _ = syscall(17, to_int(fd), b, 4usize, 65536 + slot * 4)
+  let _ = syscall(SYS_PREAD64, to_int(fd), b, 4usize, 65536 + slot * 4)
   let v = load_u32(b, 0usize)
   heap_free(b)
   v
@@ -203,7 +211,7 @@ fn kms_fake_slot(fd: I32, slot: Int) unsafe io -> U32 {
 fn kms_fake_store(fd: I32, slot: Int, v: U32) unsafe io -> Unit {
   let b = heap_alloc(8usize)
   store_u32(b, 0usize, v)
-  let _ = syscall(18, to_int(fd), b, 4usize, 65536 + slot * 4)
+  let _ = syscall(SYS_PWRITE64, to_int(fd), b, 4usize, 65536 + slot * 4)
   heap_free(b)
 }
 

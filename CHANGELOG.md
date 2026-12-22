@@ -1,5 +1,209 @@
 # Changelog
 
+## Alpha 1.1 · 1.1.5
+
+### Language & Expressiveness
+- Added adjacent branchless `min=` and `max=` compound assignment operators (`cmov`/`csel`/`select` across x86-64, AArch64, WebAssembly, Mach-O, PE, and comptime) with zero keyword conflicts.
+- Added zero-initialized fixed-array shorthand (`var table[257]`, `var buf[64]: U8`) and mixed comma-separated zero-init declarations (`var a, b`, `var table[257], best`).
+- Added call-site polymorphic non-`pub` short functions (`f x = ...`), semicolon-free short-function bare statements, single-line tail-of-scope `:` control blocks (`while x>0: x/=5 v+=x`), and named return parameters with optional initializers (`fn f(n: Int) -> v: Int = 1`, short `f n->v=1:...`).
+- Added direct byte iteration (`for x in s`), indexed iteration (`for i, x in coll`), Lua/Julia-style `for pat = iter`, contextual strided ranges (`for i = 0..n by 2`, zero new keywords), prefix length `#expr`, contextual checked reductions & quantifiers (`sum`, `count`, `max`, `all`, `any`), ternary `cond ? a : b` (preserving postfix `?` error propagation), checked `Int.abs()`, and single-eval containment (`x in a..=b`, `x in a..b`, `x in [e0, e1, ...]`).
+
+### Compiler, Runtime & Bit-Level Architecture
+- Added Hot-Page Zero-Fault ELF layout (BFS distance ordering inside the hot stdlib bucket, early `_SW_write_fd` after `_start`, `@cold` tail placement), QWORD `rep stosq` zeroing for `[0; N]` and `opt_zeroed_result`, page-safe 16-byte aligned SSE2 `cstr_len` (scalar under `--valgrind`), loop-free `0..999` inline fast path in `StackBufWriter.write_int_line`, and call-free leaf single-push + frameless non-panicking leaves.
+- Added proof-gated x86-64 passes preserving checked arithmetic, bounds checks, and exact trap lines: SSE2 two-offset byte-prefix scan + 16-byte match-skip (`opt_prefix_scan_skip`), loop-carried `prev = arr[j-1]` STLF elimination + leaf register hoist, 0-branch guarded DP updates (`cmovge`/`cmovl`), parity XOR branchless updates, 2-way paired unsigned-magic modular product batching, 2× counted/strided loop unrolling, bitmask `OR`-match dispatch (`movabs; bt`), and RIP-relative direct-call match dispatch tables (`call *%r10`, zero relocations).
+- Added x86-64 `--valgrind` fiber stack registration (`VG_STACK_REGISTER`/`VG_STACK_DEREGISTER`) and selective `DROP_KIND_KEPT_VIEW` scrutinee cleanup across x86-64, AArch64, and WebAssembly; tightened compiler arena/RSS/wall footprint (direct record slots, 28-byte `NodeMeta`, lazy diagnostics).
+- Added `sweat://architecture/bits` (5th MCP resource, also via `sweat_guide(topic="architecture")`) and `sweat_bit_audit` (52nd standalone MCP tool, read-only safe) for single-call struct padding, ELF page/security, optimizer proof, stack-depth, bloat, and trust-boundary audits.
+
+### Standard Library, CLI & Tooling (since 1.1.2)
+
+- Added `ssort -s` and `--stable` to preserve input order for equal keys,
+  including reverse sorts and external merges. The sorter caches field
+  locations, short keys and numeric prefixes, recognizes ordered chunks
+  and skips shared byte prefixes. Decimal comparisons retain full precision.
+  Byte and keyed sorts can divide disjoint ranges among workers. The record
+  tools now share a single write loop for partial and interrupted writes.
+- `scut` and `spaste` share buffered output for verified repeating records.
+  `syq` reuses trimmed YAML lines while retaining indentation and quoted
+  whitespace. Scalar and key parsing now have a one-node limit.
+- Added `std.collections.scan` for running totals and offsets. The new
+  `equal_range` returns both ends of a sorted key's run and shares its
+  search loop with `lower_bound`, `upper_bound` and `partition_point`.
+  `Set.union_with` can reuse reserved storage across batches.
+- Added `DataFrame.slice(offset, count)` for shared views. Tables with
+  consecutive rows no longer need a row index. Unfiltered prefixes and
+  `take(1)` share the input columns without allocating an index.
+- Repeated array literals now use a direct 16-bit store on x86-64.
+  Both native backends keep the copy loop in registers. WebAssembly
+  copies small elements with integer loads and stores, preserving
+  floating-point bit patterns and evaluating the initializer once.
+- Added `std.thread.Once` for synchronous one-time callbacks. Task pool
+  shutdown and reactor stop now share its completion protocol. Workers
+  briefly poll for additional tasks before sleeping during a burst.
+- Shared lease bookkeeping, deadlines and waiter notifications between
+  the Redis and PostgreSQL clients in `pool.sessions`. Both clients now
+  depend on the existing sibling `packages/pool` directory. Uncontended
+  acquisition and zero-wait polls skip the clock.
+- Added `std.env.arg_at(index)` to copy one native command-line argument
+  without allocating a list. `sfree` now stops reading arguments as soon
+  as it can answer `--help` or `--version`.
+- Added `std.thread.parallel_find` and `TaskPool.parallel_find` for ordered
+  search. Both return the lowest matching index. Workers use small initial
+  chunks to share front-loaded work in automatically scheduled ranges.
+- Consolidated the native register allocators and shared function body
+  selection across compiler passes. Struct field accesses now use direct
+  interval lookups. Native code preserves declared assembly clobbers in
+  `select` arms even with optimization disabled.
+- Reduced register moves for 64-bit XOR expressions on x86-64.
+- Added `std.thread.ParallelRange` for callers that already manage workers.
+  Standalone loops, `TaskPool` and `pipeline.adaptive` share its chunk
+  scheduling and wrapping reduction. Workers reuse one callback owner
+  across the range.
+- Optimized repeated calls through stable, owned function values on
+  x86-64, AArch64 and WebAssembly. Calls that may replace the function
+  or unwind retain the existing ownership checks.
+- Added `JsonDoc.pointer` for RFC 6901 lookups. Ordinary keys borrow
+  the path bytes, and escaped keys are decoded once. JSON construction
+  and parsing now share node insertion and object updates. Short
+  integers are parsed while scanning the token.
+- Consolidated the x86-64 channel wait and wake paths. The first
+  contender pauses once before marking a mutex contended. Unlock now
+  uses the atomic decrement's zero flag to skip a redundant comparison.
+- Shared regex match selection across `sgrep` counting, printing, JSON
+  and replacements. Multi-pattern searches reuse pending matches and
+  misses within a line and stop checking patterns once the first one
+  matches at the current offset.
+- Added `StringView.json_quote()`. Views and strings now share one UTF-8
+  encoder that allocates the exact output length. Invalid UTF-8 at a
+  view boundary follows the same replacement rules as a copied slice.
+- Shared the unanchored ASCII range scan across regex search and line
+  counting. Checking each candidate from the end skips impossible starts
+  while preserving overlapping matches and the first matching line.
+- Reduced compiler token storage from 48 to 40 bytes and shared the
+  token layout with macro expansion and the incremental build cache.
+  Diagnostic output now batches plain text and writes decimal fields
+  directly into the output buffer.
+- Reused the editor's compiler arena when switching between documents.
+  Closing an unsaved document invalidates the cached project so the next
+  query reads the file from disk.
+- Shared the wildcard matcher across `sfd`, `sdu` and `sgrep`. The tools
+  now prepare patterns before walking directories. `sgrep` still treats
+  brackets and backslashes literally, while `sfd` and `sdu` support
+  character classes and escapes. Large-file regex probes in `sgrep` now
+  use the line counter to stop at the first possible match.
+- Fixed `sfd` and `sdu` size parsing at the unsigned 64-bit limit and
+  for large fractional units whose intermediate products overflowed.
+- Bounded `sdu` snapshot imports from files and stdin and rejected duplicate
+  JSON keys. The default byte limit is 256 MiB. Use `--snapshot-limit` to
+  raise it for larger scans.
+- Added `String.parse_u64_range` and `StringView.parse_u64`. A shared
+  decimal parser handles signed and unsigned limits. CSV, SQLite JSON
+  paths, `sawk` formats and `spack` metadata now parse fields in place.
+- Added `last_index_of` to `StringView` and `Bytes`, and `rsplit_once`
+  to `StringView`. Path operations search backward without making
+  intermediate path strings. Split cursors use direct byte search for
+  single-byte separators.
+
+- Added `--timings` to `build`, `check` and `lint` for JSON phase times,
+  cache hits and peak arena usage. Parsing now reserves space from source
+  sizes. The compiler avoids clearing fresh zero-filled pages twice.
+- Shared a name index across profile diffs and PGO merges. Ordered PGO
+  inputs still use the direct path.
+- Fixed intermittent diagnostics in incremental checks. Standard-library
+  and generated syntax nodes now bypass the table of cached user items
+  during type checking and affected test selection.
+- Added allocation-free `Query.count_up_to(n)` and `Query.position()`.
+  The latter returns the first matching position in the current view.
+- Added `std.thread.parallel_chunks` and `TaskPool.parallel_chunks` for
+  half-open ranges. Standalone parallel loops now use the caller as one
+  worker. Nested loops on the same pool run without a shared cursor.
+- Shared channel receive logic and skipped locking on empty `try_recv`
+  calls. Bounded pipelines reserve only the ready batch size and avoid
+  redundant wakeups for a lone waiter.
+- Task pools reserve work with one atomic increment. A closed pool keeps
+  its sign bit set while late producers roll back their reservations.
+- Improved mapping reuse in threaded Linux x86-64 programs. Full bins
+  retain their larger entries within the existing eight-slot limit.
+- Short x86-64 `copy_bytes` calls skip the AVX2 feature check. Small
+  fields and trailing bytes use loads and stores within the requested
+  range, including unaligned data at the end of a page.
+- Reduced temporary strings and map lookups when `sjq` counts repeated
+  scalar group keys. Both scanners now share token validation and accept
+  signed decimals for grouping. Repeated projections now compare runs of
+  literal bytes in one step.
+- Added `starts_with`, `ends_with`, `strip_prefix` and `strip_suffix` on
+  `StringView`. The strip methods return a view of the original string.
+  String joins borrow items when measuring length. WebAssembly uses
+  the same runtime search, comparison and copy operations as native code.
+- Fixed WebAssembly string lifetimes. Pointers derived from temporaries
+  keep their owner through the enclosing use. Optimized reads of borrowed
+  string headers share the native backends' eligibility checks.
+- Optimized x86-64 loops that discard the index in `0..end`. They count
+  down from the saved bound and test for completion in the same step.
+- Added checked UTF-8 byte ranges and single-copy decoding with
+  `String.from_utf8_range`. Arrow, Parquet and wire readers now share
+  validation. Wayland and D-Bus still reject interior NUL bytes.
+- Chart imports now share label validation, cache indexing and sample
+  insertion. CSV, TSV and NDJSON compare cached labels in the input buffer.
+- Improved `ssort` comparisons for records with a common prefix. The last
+  word comparison stays inside both records, including partial words.
+- Added DataFrame query `count()`, `any()` and `all()`. Bounded queries
+  now filter in batches. Small numeric groups avoid a hash table, and
+  CSV and TSV readers reuse short repeated text, including escaped quotes.
+  Grouped measurements share checked numeric conversions. Streaming windows
+  reuse a work buffer across each batch. Parquet writers reserve page space
+  up front and select the encoding loop once per page.
+- Fixed native string comparisons and concatenation when the right
+  operand replaces the left string. Comparisons of indexed strings can
+  borrow the elements when evaluation preserves their lifetime.
+- Shared the live-key traversal across set operations and skipped
+  deleted entries without creating temporary lists.
+- Fixed copy-on-write handling for skipped loop writes and later mutations
+  of shared lists. Optimized native and Wasm builds combine scalar list
+  operations when they can preserve effects and panic order. Native loops
+  can skip redundant checks on byte reads bounded by the same string.
+- Added retained string views, `next_view()` on text cursors and buffered
+  integer writers. Improved search on inputs with many partial matches.
+- Restored reverse declaration order for field destruction and fixed Wasm
+  cleanup when a later constructor argument exits early.
+- Added per-function stack budgets, per-test allocation limits, optional
+  public contract comparisons and module-qualified caller queries.
+  Stack analysis recognizes self-calls compiled into jumps. Impact queries
+  now traverse the reverse dependency graph once.
+- Extended contract verification for branches and result bounds. Kept
+  runtime checks across mutation and potentially overflowing expressions.
+  Added opt-in verification to MCP checks and gates.
+- Fixed a compiler crash in generic effect handlers and retained globals
+  referenced only by effect arguments or handler bodies. Property tests
+  now generate and shrink inputs within simple declared length bounds.
+- Unified literal parsing in the lexer and parameter overrides. Malformed
+  numbers and invalid Unicode scalars now produce diagnostics. Updated
+  Tree-sitter coverage for parameters and string literals.
+- Passed `--strip` through to the Linux x86-64 system linker, removing
+  local symbol tables and temporary object names from linked output.
+- Added `Map.insert` and `Map.get_or_insert` for single-lookup updates.
+  JSON object parsing and DataFrame text grouping use the new operations.
+- Added `Map.with_capacity` and `Set.with_capacity` and packed deletion
+  markers into one bit per entry. DataFrame readers reserve space for
+  column names after validating the schema width. Subset and disjoint
+  checks skip deleted keys without allocating a list. GDB and LLDB
+  support both the old and new map layouts.
+- Consolidated operator parsing, JSON string decoding, native frame
+  planning and `old()` capture across backends. Nested captures, repeated
+  array expressions and clauses with more than 64 captures now work.
+- Fixed method typo edits that overlapped arguments, line and column
+  calculations in fixes and UTF-16 positions in editor requests.
+- Sped up `profile --diff` by indexing function names and preserving
+  tie order with a tournament tree. `sprof` selects medians directly.
+- Reduced allocations in map growth, string joins, queues and DataFrame
+  grouping, filtering and rolling windows. The Levenshtein example now
+  handles long inputs in linear space.
+- Made `ssort` respect the sort buffer setting for keyed, numeric and
+  case-insensitive comparisons, keeping the first equal record with `-u`.
+  Fixed repeated reads from pipes in the pipeline tools.
+- Made MCP simulation results and gate reports reflect command failures.
+  Added Markdown examples and missing regression suites to `make test`.
+  The test harness and Linux CI now share the same ELF checks.
+
 ## Alpha 1.1 · 1.1.2
 
 - Added CPUID-guarded x86-64 SIMD, bitset, N-body, and BlockQuicksort loop

@@ -79,9 +79,78 @@ class AgentWorkflows(unittest.TestCase):
         nodes = self.call("ast", path="probe.swt")["nodes"]
         self.assertTrue(any(n["kind"] == "FN" and n.get("name") == "twice" for n in nodes))
         impact = self.call("impact", path="probe.swt", symbol="twice")["affected"]
+        self.assertEqual(self.call("impact", path="probe.swt", symbol="probe.twice")["affected"], impact)
         self.assertIn("main", [x.get("function") for x in impact])
         self.assertIn("calculation", [x.get("test") for x in impact])
+        nearest = self.call("impact", path="probe.swt", symbol="twice", limit=2)
+        self.assertTrue(nearest["truncated"])
+        self.assertEqual([(r["function"], r["distance"]) for r in nearest["affected"]],
+                         [("twice", 0), ("use_it", 1)])
+        for value in (0, False, "2", 2**32):
+            error = self.call("impact", path="probe.swt", symbol="twice", limit=value, fail=True)
+            self.assertIn("limit", error)
         self.assertEqual(self.call("skills"), json.loads(self.skills("list", "--json")))
+
+    def test_read_only_check(self):
+        self.env["SWEAT_MCP_READ_ONLY"] = "1"
+        self.assertTrue(self.call("check", path="probe.swt")["ok"])
+        verification = self.call("check", path="probe.swt", verify_contracts=True)
+        self.assertEqual(verification["contracts"], {"proved": 0, "refuted": 0, "residual": 0, "clauses": []})
+        self.assertFalse((self.root / ".sweat").exists())
+        self.env["SWEAT_MCP_READ_ONLY"] = "0"
+        self.assertTrue(self.call("check", path="probe.swt")["ok"])
+        self.assertTrue((self.root / ".sweat/cache/checks").is_dir())
+
+    def test_gate_budgets(self):
+        path = self.src.name
+        for key, maximum in (("max_bytes", 1073741824), ("max_stack_bytes", 67108864)):
+            for value in (False, 0, maximum + 1):
+                self.assertIn(key, self.call("gate", path=path, fail=True, **{key: value}))
+        self.assertFalse((self.root / ".sweat").exists())
+        gate = self.call("gate", path=path, max_bytes=1073741824, max_stack_bytes=67108864,
+                         targets=["wasm32"])
+        self.assertTrue(gate["ok"])
+        self.assertEqual(gate["maxBytes"], 1073741824)
+        self.assertEqual(gate["stages"]["stackDepth"]["limit"], 67108864)
+        self.assertEqual(gate["stages"]["verify"], self.call("verify", path=path, targets=["wasm32"]))
+
+    def test_allocation_limit(self):
+        self.env["SWEAT_MCP_EXEC"] = "1"
+        path = self.src.name
+        self.assertIn("list=true", self.call("test", path=path, list=True, max_allocs=0, fail=True))
+        for tool in ("test", "gate"):
+            for value in (-1, "0", False, 2**63):
+                self.assertIn("max_allocs", self.call(tool, path=path, max_allocs=value, fail=True))
+        self.assertIn("max_allocs", self.call("gate", path=path, max_allocs=0, race=True, fail=True))
+        self.assertFalse((self.root / ".sweat").exists())
+
+        self.src.write_text(SOURCE + """test "list" {
+  var xs: List[Int] = List.empty()
+  (inout xs).push(42)
+  assert xs.len() == 1usize
+}
+""")
+        self.assertEqual(self.call("test", path=path, filter="calculation", max_allocs=0)["passed"], 1)
+        self.assertEqual(self.call("test", path=path, max_allocs=2**63 - 1)["passed"], 2)
+        failed = json.loads(self.call("test", path=path, filter="list", max_allocs=0, fail=True))
+        case = failed["tests"][0]
+        self.assertEqual((case["reason"], case["max_allocs"], case["allocation_attempt"]),
+                         ("allocation_limit", 0, 1))
+
+        # Repeat against the same source to catch accidentally cached test results.
+        plain = self.call("gate", path=path)
+        self.assertTrue(plain["ok"])
+        self.assertNotIn("maxAllocs", plain["stages"]["test"])
+        limited = self.call("gate", path=path, max_allocs=0)
+        stage = limited["stages"]["test"]
+        self.assertFalse(limited["ok"])
+        self.assertTrue(stage["checkLeaks"])
+        self.assertEqual((stage["maxAllocs"], stage["passed"], stage["failed"]), (0, 1, 1))
+        self.assertIn("allocation_limit", stage["diagnostics"])
+        relaxed = self.call("gate", path=path, max_allocs=1, check_leaks=False)
+        self.assertTrue(relaxed["ok"])
+        self.assertFalse(relaxed["stages"]["test"]["checkLeaks"])
+        self.assertEqual(relaxed["stages"]["test"]["maxAllocs"], 1)
 
     def test_edit(self):
         args = dict(path="probe.swt", expected=SOURCE, replacement=SOURCE + "// edit\n")

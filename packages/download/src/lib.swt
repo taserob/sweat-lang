@@ -89,6 +89,18 @@ fn set_socket_timeout(fd: I32, ms: I32) io {
   }
 }
 
+// Sockets are created SOCK_NONBLOCK (2048) so connect can time out.
+// Clear O_NONBLOCK (preserving other status flags) once connected;
+// otherwise blocking write_all/read paths fail with EAGAIN on large
+// transfers once a socket buffer fills.
+fn clear_nonblock(fd: Int) io -> Int {
+  let fl = unsafe { syscall(SYS_FCNTL, fd, 3, 0) }
+  if fl < 0 { return fl }
+  let cleared = if (fl & 2048) != 0 { fl - 2048 } else { fl }
+  let r = unsafe { syscall(SYS_FCNTL, fd, 4, cleared) }
+  r
+}
+
 fn connect_ipv6_timeout(ref addr16: Bytes, port: U32, timeout_ms: I32) io fails String -> TcpStream {
   if addr16.len() != 16usize || port == 0u32 || port > 65535u32 || timeout_ms <= 0i32 {
     fail "invalid IPv6 address, port, or timeout"
@@ -135,10 +147,7 @@ fn connect_ipv6_timeout(ref addr16: Bytes, port: U32, timeout_ms: I32) io fails 
       }
     }
   }
-  if rc == 0 {
-    let f = unsafe { syscall(SYS_FCNTL, fd, 4, 0) }
-    rc = f
-  }
+  if rc == 0 { rc = clear_nonblock(fd) }
   if rc < 0 {
     let _ = unsafe { syscall(SYS_CLOSE, fd) }
     fail "IPv6 connection failed or timed out"
@@ -616,6 +625,9 @@ fn open_input(
 ) io -> Input {
   let timeout = remaining(clock, connect)
   var tcp = connect_host(url.host, url.port, timeout, family)
+  // Defensive: also undo SOCK_NONBLOCK on stdlib IPv4 connects, whatever
+  // path produced this stream, before any blocking I/O or TLS upgrade.
+  if clear_nonblock(to_int(tcp.fd)) < 0 { die("cannot restore blocking socket") }
   var conn = Transport.plain(tcp)
   if url.scheme == "https" {
     let hs_wait = remaining(clock, idle)
@@ -701,14 +713,31 @@ fn h2_execute(
   var inf = Inflater.new_gzip(0x3fffffffffffffffusize)
   var is_gzip = false
   var hdr_lines: List[H2Header] = List.empty()
+  var expected_len = -1
+  var body_len = 0usize
+  var awaiting_continuation = false
+  var continuation_stream = 0u32
+  var hdr_pending_end_stream = false
 
   loop {
     let fh = (inout input).read_exact_bytes(9usize)
     let flen = (to_usize(fh[0usize]) << 16usize) | (to_usize(fh[1usize]) << 8usize) | to_usize(fh[2usize])
+    /* This client never negotiates a larger SETTINGS_MAX_FRAME_SIZE, so
+    the RFC 9113 default of 16384 octets is the hard frame limit. */
+    if flen > 16384usize { die("HTTP/2 frame too large") }
     let ftype = fh[3usize]
     let fflags = fh[4usize]
     let fsid = ((to_u32(fh[5usize]) & 127u32) << 24u32) | (to_u32(fh[6usize]) << 16u32) | (to_u32(fh[7usize]) << 8u32) | to_u32(fh[8usize])
     let payload = if flen > 0usize { (inout input).read_exact_bytes(flen) } else { Bytes.empty() }
+
+    /* A header block is HEADERS followed by CONTINUATION frames with
+    nothing interleaved (RFC 9113 §4.3). */
+    if awaiting_continuation && (ftype != H2_CONTINUATION || fsid != continuation_stream) {
+      die("HTTP/2 header block not followed by CONTINUATION")
+    }
+    if ftype == H2_CONTINUATION && !awaiting_continuation {
+      die("unexpected HTTP/2 CONTINUATION")
+    }
 
     if ftype == H2_SETTINGS {
       if (fflags & H2_FLAG_ACK) == 0u8 {
@@ -726,8 +755,9 @@ fn h2_execute(
     }
     if ftype == H2_WINDOW_UPDATE { continue }
     if ftype == H2_GOAWAY {
-      if !got_hdrs { die("HTTP/2 GOAWAY before response") }
-      break
+      /* Reaching GOAWAY means END_STREAM was never seen on this stream
+      (that breaks the loop), so the response is truncated. */
+      die("HTTP/2 GOAWAY before END_STREAM")
     }
     if ftype == H2_RST_STREAM && fsid == stream_id {
       die("HTTP/2 stream reset")
@@ -750,41 +780,55 @@ fn h2_execute(
           off += 5usize
         }
       }
+      /* Cap the reassembled header block (HEADERS + CONTINUATIONs). */
+      if hdr_block.len() + (end - off) > 65536usize { die("HTTP/2 header block too large") }
       for pi in off..end { (inout hdr_block).push(payload[pi]) }
-      if (fflags & H2_FLAG_END_HEADERS) != 0u8 {
-        let decoded = hpack_decode_block(hdr_block, inout dyn_names, inout dyn_vals) else die("HPACK decode failed")
-        hdr_block = Bytes.empty()
-        if !got_hdrs {
-          got_hdrs = true
-          hdr_lines = decoded
-          for h in hdr_lines {
-            if h.name == ":status" { status = number(h.value) }
-            else if h.name == "location" { location = h.value }
-            else if h.name == "content-encoding" { content_enc = h.value.to_lower() }
+      let block_end_stream = hdr_pending_end_stream || (fflags & H2_FLAG_END_STREAM) != 0u8
+      if (fflags & H2_FLAG_END_HEADERS) == 0u8 {
+        awaiting_continuation = true
+        continuation_stream = fsid
+        hdr_pending_end_stream = block_end_stream
+        continue
+      }
+      awaiting_continuation = false
+      hdr_pending_end_stream = false
+      let decoded = hpack_decode_block(hdr_block, inout dyn_names, inout dyn_vals) else die("HPACK decode failed")
+      hdr_block = Bytes.empty()
+      if !got_hdrs {
+        got_hdrs = true
+        hdr_lines = decoded
+        for h in hdr_lines {
+          if h.name == ":status" { status = number(h.value) }
+          else if h.name == "location" { location = h.value }
+          else if h.name == "content-encoding" { content_enc = h.value.to_lower() }
+          else if h.name.to_lower() == "content-length" {
+            let n = number(h.value)
+            if expected_len >= 0 && expected_len != n { die("ambiguous HTTP/2 content-length") }
+            expected_len = n
           }
-          if status < 200 || status > 599 { die("invalid HTTP/2 status") }
-          is_redirect = follow && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()
-          if !is_redirect {
-            if strict && status >= 400 { die("HTTP {status}") }
-            if path != "-" {
-              out = output(path, offset, implicit_excl)
-            }
-            opened_out = true
-            is_gzip = compressed && content_enc == "gzip"
-            if include_hdrs || head_only {
-              out.write("HTTP/2 {status}\r\n") else die("write failed")
-              for h in hdr_lines {
-                if !h.name.starts_with(":") {
-                  out.write(h.name + ": " + h.value + "\r\n") else die("write failed")
-                }
+        }
+        if status < 200 || status > 599 { die("invalid HTTP/2 status") }
+        is_redirect = follow && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !location.is_empty()
+        if !is_redirect {
+          if strict && status >= 400 { die("HTTP {status}") }
+          if path != "-" {
+            out = output(path, offset, implicit_excl)
+          }
+          opened_out = true
+          is_gzip = compressed && content_enc == "gzip"
+          if include_hdrs || head_only {
+            out.write("HTTP/2 {status}\r\n") else die("write failed")
+            for h in hdr_lines {
+              if !h.name.starts_with(":") {
+                out.write(h.name + ": " + h.value + "\r\n") else die("write failed")
               }
-              out.write("\r\n") else die("write failed")
-              out.flush() else die("flush failed")
             }
+            out.write("\r\n") else die("write failed")
+            out.flush() else die("flush failed")
           }
         }
       }
-      if (fflags & H2_FLAG_END_STREAM) != 0u8 { break }
+      if block_end_stream { break }
       continue
     }
 
@@ -798,6 +842,7 @@ fn h2_execute(
         if pad > end - off { die("invalid DATA padding") }
         end -= pad
       }
+      body_len += end - off
       if payload.len() > 0usize {
         let wu0 = h2_window_update(0u32, to_u32(payload.len()))
         let wus = h2_window_update(stream_id, to_u32(payload.len()))
@@ -809,6 +854,14 @@ fn h2_execute(
       }
       if (fflags & H2_FLAG_END_STREAM) != 0u8 { break }
     }
+  }
+
+  /* END_STREAM reached: transfer octets (excluding padding, including
+  gzip coding) must match content-length when it applies. HEAD relays
+  no body and 204/304 carry no body, so their content-length (the
+  would-be/smaller representation length) is exempt. */
+  if expected_len >= 0 && !head_only && method != "HEAD" && status != 204 && status != 304 && body_len != to_usize(expected_len) {
+    die("HTTP/2 content-length mismatch")
   }
 
   if opened_out {
@@ -1186,8 +1239,7 @@ pub fn run(tool: String) io {
     var out = output(path, offset, implicit && !resume)
     if include_hdrs || head_only {
       out.write("HTTP/1.1 {code}\r\n") else die("write failed")
-      for hk in response.headers.keys() {
-        let hv = response.headers.get(hk).unwrap_or("")
+      for (hk, hv) in response.headers.entries() {
         out.write(hk + ": " + hv + "\r\n") else die("write failed")
       }
       out.write("\r\n") else die("write failed")

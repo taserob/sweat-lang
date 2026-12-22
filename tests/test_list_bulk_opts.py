@@ -23,7 +23,7 @@ PROGRAM = r'''
 module main
 
 use std.io (print)
-use std.rt (to_f32, to_f64, to_u8, to_u16, to_usize, f64_to_int)
+use std.rt (to_f32, to_f64, to_u8, to_u16, to_usize, f64_to_int, heap_alloc_count)
 
 const W: USize = 8usize
 const H: USize = 6usize
@@ -48,6 +48,58 @@ fn make_temp_bytes() -> Bytes {
   b.push(65u8)
   b.push(66u8)
   b
+}
+
+struct Branch {
+  id: Int
+  children: List[Branch]
+}
+
+fn metric_sum(ref values: List[Int], ref spare: Bytes, n: USize) -> USize {
+  var total = 0usize
+  for i in 0usize..n {
+    total += values.capacity - values.len()
+    total += spare.capacity() - spare.len
+    if spare.is_empty && values[i] > 0 { total += 1usize }
+  }
+  total
+}
+
+fn test_capacity_and_aliases() {
+  var xs: List[Int] = List.with_capacity(19usize)
+  for _ in 0..11 { xs.push(2) }
+  let spare = Bytes.with_capacity(5usize)
+  assert metric_sum(xs, spare, xs.len()) == (xs.capacity() - xs.len() + spare.capacity + 1usize) * xs.len()
+  let none: List[Int] = List.empty()
+  assert none.is_empty && none.capacity == 0usize && none.capacity() == 0usize
+  var names: List[String] = List.with_capacity(4usize)
+  assert names.len == 0usize && names.capacity() >= 4usize
+  names.push("abc" + "de")
+  let space = names.capacity
+  let copy = names
+  let start = heap_alloc_count()
+  assert !names.is_empty() && names.capacity() == space && copy.len() == 1usize
+  assert heap_alloc_count() == start
+  names.reserve(space)
+  assert names.capacity >= space + 1usize
+  assert copy.capacity() == space && copy[0usize] == "abcde"
+  let boxed = Box.new(names)
+  assert boxed.capacity() == names.capacity() && boxed.capacity == names.capacity
+  var bytes = Bytes.with_capacity(10usize)
+  bytes.extend("abcde")
+  let prefix = bytes
+  bytes.truncate(2usize)
+  assert bytes.capacity == prefix.capacity() && prefix.len() == 5usize
+  bytes.extend(prefix)
+  assert bytes.as_string() == "ababcde" && prefix.as_string() == "abcde"
+  bytes.extend(bytes)
+  assert bytes.as_string() == "ababcdeababcde" && bytes.capacity() >= bytes.len()
+  // Growing the outer list can relocate the header of the source list.
+  var nodes: List[Branch] = List.with_capacity(1usize)
+  nodes.push(Branch(id: 1, children: List.from([Branch(id: 2, children: List.empty())])))
+  nodes.extend(nodes[0usize].children)
+  assert nodes.len() == 2usize && nodes[1usize].id == 2
+  assert nodes[0usize].children[0usize].id == 2
 }
 
 fn test_with_capacity() -> Int {
@@ -130,6 +182,10 @@ fn test_from() -> Int {
   0
 }
 
+fn append_text(inout out: Bytes, ref s: String) {
+  (inout out).extend(s)
+}
+
 fn test_reserve_and_extend_cow() -> Int {
   /* Basic reserve + CoW isolation */
   var a = List.from([1, 2, 3])
@@ -165,7 +221,137 @@ fn test_reserve_and_extend_cow() -> Int {
   buf.extend(make_temp_bytes())
   buf.extend(buf)
   if snap.len() != 3usize || buf.len() != 16usize || buf[0usize] != 0x47u8 || buf[7usize] != 66u8 || buf[8usize] != 0x47u8 || buf[15usize] != 66u8 { return 35 }
+
+  // Extending from a String copies the exact bytes without an intermediate list.
+  var text = Bytes.with_capacity(32usize)
+  let source = "é\0λ"
+  let before = heap_alloc_count()
+  text.extend("a")
+  append_text(inout text, source)
+  let saved = text
+  text.extend("")
+  if heap_alloc_count() != before { return 36 }
+  text.extend("t" + String.from_int(7))
+  if saved.as_string() != "aé\0λ" || text.as_string() != "aé\0λt7" { return 37 }
+  var bytes: List[U8] = List.empty()
+  bytes.extend(String.from_byte(255u8))
+  if bytes.len() != 1usize || bytes[0usize] != 255u8 { return 38 }
+
+  var digits = Bytes.with_capacity(64usize)
+  let start = heap_alloc_count()
+  digits.push_int(Int.min)
+  digits.push(44u8)
+  digits.push_u64(U64.max)
+  if !digits.try_push_int(-7, 43usize) { return 39 }
+  let snapshot = digits
+  if digits.try_push_int(10, 44usize) || digits.try_push_int(0, 0usize) { return 40 }
+  if heap_alloc_count() != start { return 41 }
+  digits.push_int(0)
+  if snapshot.as_string() != "-9223372036854775808,18446744073709551615-7" { return 42 }
+  if digits.as_string() != snapshot.as_string() + "0" { return 43 }
   0
+}
+
+struct SliceState { values: List[Int], labels: List[String] }
+struct Item { value: Int, log: Box[Int] }
+impl Drop for Item {
+  fn drop(inout self) { self.log.set(self.log.get() * 10 + self.value) }
+}
+
+fn once(counter: Box[Int], value: USize) -> USize {
+  counter.set(counter.get() + 1)
+  value
+}
+
+fn shorten[T](inout xs: List[T], n: USize) { xs.truncate(n) }
+
+// This tuple and its Box types are first instantiated inside the body.
+// Destruction flags for new types are resolved after checking the body.
+fn truncate_shared(log: Box[Int]) {
+  var xs: List[(Int, Box[Item])] = List.empty()
+  for i in 1..4 { xs.push((i, Box.new(Item(value: 1, log: log)))) }
+  let alias = xs
+  xs.truncate(0usize)
+  assert xs.is_empty() && alias.len() == 3usize && log.get() == 0
+}
+
+fn copied_ranges(ref token: Box[Int]) {
+  let rows = List.filled(4usize, token)
+  assert token.strong_count() == 5u64
+  let span = rows[1usize..3usize]
+  assert token.strong_count() == 7u64
+  let sorted = span.sort_by(fn(a: Box[Int], b: Box[Int]) -> Int { a.get() - b.get() })
+  assert token.strong_count() == 9u64
+  var snapshot = rows
+  snapshot.extend(sorted)
+  assert token.strong_count() == 15u64
+  assert snapshot.len() == 6usize && rows.len() == 4usize
+}
+
+fn test_truncate() {
+  let drops = Box.new(0)
+  truncate_shared(drops)
+  assert drops.get() == 111
+  var items = List.from([1, 2, 3])
+  var old = items
+  let count = Box.new(0)
+  let before = heap_alloc_count()
+  items.truncate(3usize)
+  items.truncate(18446744073709551615usize)
+  assert items.len() == 3usize
+  items.truncate(once(count, 1usize))
+  assert count.get() == 1
+  assert heap_alloc_count() == before
+  assert items.len() == 1usize && items[0usize] == 1
+  old[0usize] = 7
+  items.push(9)
+  assert old[0usize] == 7 && old[1usize] == 2 && old[2usize] == 3
+  assert items[0usize] == 1 && items[1usize] == 9
+  items.truncate(0usize)
+  items.truncate(0usize)
+  assert items.is_empty()
+  var bytes = Bytes.empty()
+  bytes.extend("abcd")
+  let full = bytes
+  bytes.truncate(2usize)
+  bytes.push(33u8)
+  assert bytes.len() == 3usize && bytes[2usize] == 33u8
+  assert full.len() == 4usize && full[2usize] == 99u8
+
+  var group = List.from([SliceState(values: old, labels: List.from(["a" + "1", "b" + "2"]))])
+  let prior = group
+  group[once(count, 0usize)].values.truncate(once(count, 2usize))
+  assert count.get() == 3
+  assert group[0usize].values.len() == 2usize && prior[0usize].values.len() == 3usize
+  (inout group[0usize].labels).truncate(1usize)
+  group[0usize].labels.push("cc")
+  assert group[0usize].labels[1usize] == "cc" && prior[0usize].labels[1usize] == "b2"
+
+  var boxed = Box.new(List.from([22, 33, 44]))
+  boxed.truncate(1usize)
+  assert boxed.get().len() == 1usize
+  var names = Box.new(List.from(["a" + "1", "b" + "2"]))
+  names.truncate(1)
+  assert names.get().len() == 1usize && names.get()[0usize] == "a1"
+  let keep = Box.new(22)
+  copied_ranges(keep)
+  assert keep.strong_count() == 1u64
+  var owners = List.from([keep, keep, keep])
+  assert keep.strong_count() == 4u64
+  owners.truncate(6usize)
+  assert keep.strong_count() == 4u64
+  shorten(inout owners, 1usize)
+  assert keep.strong_count() == 2u64
+  owners.truncate(0usize)
+  assert keep.strong_count() == 1u64
+
+  let log = Box.new(0)
+  var guards: List[Item] = List.empty()
+  for i in 1..4 { guards.push(Item(value: i, log: log)) }
+  guards.truncate(1usize)
+  assert log.get() == 32 && guards[0usize].value == 1
+  guards.truncate(0usize)
+  assert log.get() == 321
 }
 
 fn test_2d_loops_and_xmm() -> Int {
@@ -206,6 +392,8 @@ fn main() io -> Unit {
   let r2 = test_filled()
   let r3 = test_from()
   let r4 = test_reserve_and_extend_cow()
+  test_truncate()
+  test_capacity_and_aliases()
   let r5 = test_2d_loops_and_xmm()
   if r1 != 0 || r2 != 0 || r3 != 0 || r4 != 0 || r5 != 0 {
     print("FAIL r1={r1} r2={r2} r3={r3} r4={r4} r5={r5}")
@@ -213,6 +401,216 @@ fn main() io -> Unit {
   }
   print("OK")
 }
+'''
+
+# Compare allocation identity as well as values. A needless detach preserves
+# the contents, so checking only element values cannot catch this regression.
+LAZY_COW_PROGRAM = r'''
+module main
+use std.rt (addr_of)
+
+fn shares_storage(ref xs: List[Int], ref ys: List[Int]) -> Bool {
+  unsafe { addr_of(xs[0usize]) == addr_of(ys[0usize]) }
+}
+
+fn fill(inout xs: List[Int], start: USize, end: USize) {
+  for i in start..end { xs[i] = 4 }
+  var i = start
+  while i < end {
+    xs[i] = 5
+    i += 1usize
+  }
+  for _ in start..end { xs[0usize] = 6 }
+}
+
+fn update(inout xs: List[Int], enabled: Bool) -> Int {
+  var total = 0
+  for i in 0usize..xs.len() {
+    if enabled { xs[i] += 1 }
+    total += xs[i]
+  }
+  var i = 0usize
+  while i < xs.len() {
+    if enabled { xs[i] += 2 }
+    total += xs[i]
+    i = i + 1usize
+  }
+  total
+}
+
+fn skip(inout xs: List[Int], n: USize) {
+  for i in 0usize..xs.len() {
+    for _ in 0usize..n { xs[i] = 7 }
+  }
+  for i in 0usize..xs.len() {
+    if i >= n { break }
+    xs[i] = 8
+  }
+  for _ in 1usize..=n { xs[0usize] = 9 }
+}
+
+/* In stripped x86-64 builds a fixed-array first parameter enables the
+   small-loop path. The loop's cached list pointer must expire on exit. */
+@inline(never)
+fn read_after(ref weights: [Int; 2], inout xs: List[Int]) -> Int {
+  var total = 0
+  for i in 0usize..2usize {
+    total += xs[i + 1usize]
+  }
+  xs[1usize] = weights[0usize]
+  total + xs[1usize]
+}
+
+fn main() {
+  let saved = List.from([0, 2, 3])
+  var values = saved
+  let weights = [8, 9]
+  assert read_after(weights, inout values) == 13
+  assert values[1usize] == 8 && saved[1usize] == 2
+
+  let original = List.filled(4usize, 1)
+  var xs = original
+  fill(inout xs, 2usize, 2usize)
+  fill(inout xs, 3usize, 1usize)
+  assert shares_storage(xs, original)
+  assert update(inout xs, false) == 8
+  assert shares_storage(xs, original)
+  skip(inout xs, 0usize)
+  assert shares_storage(xs, original)
+  assert update(inout xs, true) == 24
+  assert !shares_storage(xs, original)
+  assert xs[3usize] == 4 && original[3usize] == 1
+  xs = original
+  fill(inout xs, 1usize, 3usize)
+  assert xs[0usize] == 6 && xs[1usize] == 5 && original[1usize] == 1
+  xs = original
+  skip(inout xs, 1usize)
+  assert xs[0usize] == 9 && xs[1usize] == 7 && original[0usize] == 1
+}
+'''
+
+FILTER_COUNT_PROGRAM = r'''
+module main
+use std.rt (heap_alloc_count, heap_live_count)
+
+fn checks() {
+  let xs = List.filled(4096usize, 7)
+  let empty: List[Int] = List.empty()
+  let before = heap_alloc_count()
+  assert xs.filter(fn(x) { x == 7 }).len() == xs.len()
+  assert xs.filter(fn(x) { x != 7 }).len == 0usize
+  assert xs.filter(fn(x) { x < 0 }).is_empty()
+  assert !xs.filter(fn(x) { x > 0 }).is_empty()
+  assert empty.filter(fn(x) { x > 0 }).is_empty()
+  assert heap_alloc_count() == before
+
+  let min = 2
+  let ys = List.from([1, 2, 3, 4])
+  assert ys.filter(fn(x) { x > min }).len() == 2usize
+  // A stored result still needs its own backing list.
+  var selected = ys.filter(fn(x) { x > min })
+  selected[0usize] = 99
+  assert selected.len() == 2usize && selected[0usize] == 99 && ys[2usize] == 3
+  let words = List.from(["one", "two", "three"])
+  assert words.filter(fn(s) { s.len() > 3usize }).len() == 1usize
+}
+
+fn main() {
+  checks()
+  assert heap_live_count() == 0
+}
+'''
+
+AFFINE_SWEEPS = r'''
+module main
+use std.rt (heap_alloc_count)
+fn passes(value: Int, n: USize) {
+  var xs = List.from([value, -17, 2, 45])
+  let snap = xs
+  let before = heap_alloc_count()
+  for k in 2..7 {
+    for i in 0usize..n { xs[i] = xs[i] * 2 - k }
+  }
+  let copies = if n == 0usize { 0u64 } else { 1u64 }
+  assert heap_alloc_count() == before + copies
+  for i in 0usize..xs.len() {
+    var expected = snap[i]
+    if i < n {
+      for k in 2..7 { expected = expected * 2 - k }
+    }
+    assert xs[i] == expected
+  }
+  assert snap[0usize] == value && snap[1usize] == -17
+}
+fn wildcard() {
+  var xs = List.from([-3, 0, 1])
+  for _ in 0..5 {
+    for i in 0usize..xs.len() { xs[i] *= 3 }
+  }
+  assert xs[0usize] == -729 && xs[1usize] == 0 && xs[2usize] == 243
+}
+fn compound() {
+  // The upper bound for repeated subtraction can include Int.max.
+  var xs = List.from([Int.max - 19, 0, 1])
+  for k in 1..8 {
+    for i in 0usize..xs.len() { xs[i] -= k }
+  }
+  assert xs[0usize] == Int.max - 47 && xs[1usize] == -28 && xs[2usize] == -27
+}
+fn commuted() {
+  var xs = List.from([-3, 0, 1])
+  for _k in 3..8 {
+    for i in 0usize..xs.len() { xs[i] = 5 + 2 * xs[i] }
+  }
+  assert xs[0usize] == 59 && xs[1usize] == 155 && xs[2usize] == 187
+}
+fn calls(inout count: Int) -> USize {
+  count += 1
+  1usize
+}
+fn decline() {
+  var xs = List.from([1, 1, 1])
+  var count = 0
+  for k in 0..4 {
+    for i in 0usize..calls(inout count) { xs[i] += k }
+  }
+  assert count == 4 && xs[0usize] == 7
+  for k in 1..5 {
+    for i in 1usize..xs.len() { xs[i] = xs[i] + k }
+  }
+  assert xs[0usize] == 7 && xs[1usize] == 11
+  for _ in 0..4 {
+    for i in 0usize..xs.len() { xs[i] = xs[i] + xs[0usize] }
+  }
+  assert xs[0usize] == 112 && xs[1usize] == 221
+  // The composed coefficient is too large for a signed immediate.
+  for _ in 0..32 {
+    for i in 0usize..xs.len() { xs[i] *= 2 }
+  }
+  assert xs[0usize] == 112 * 4294967296
+}
+fn main() {
+  passes(2147483647, 0usize)
+  passes(2147483647, 4usize)
+  passes(-2147483648, 1usize)
+  passes(2, 3usize)
+  passes(2147483648, 4usize)
+  wildcard()
+  compound()
+  commuted()
+  decline()
+}
+'''
+
+AFFINE_ERRORS = r'''fn fill(n: USize) {
+  var xs = List.from([1152921504606846980])
+  for _ in 0..3 {
+    for i in 0usize..n {
+      xs[i] = xs[i] * 2 - 5
+    }
+  }
+}
+fn main() { fill(LIMITusize) }
 '''
 
 OVERFLOW_PROGRAM = r'''
@@ -415,6 +813,97 @@ def main():
             if "check-leaks" in label:
                 ok = ok and ("leak" not in r.stderr.lower())
             check(f"{label} run", ok, f"rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+
+        invalid_src = os.path.join(tmp, "wrong_element.swt")
+        with open(invalid_src, "w") as f:
+            f.write('module main\nfn main() { var xs = List.from([0, 1]); xs.extend("bad") }\n')
+        result = run([comp, "check", invalid_src, "--human"])
+        check("extend rejects String for non-byte lists",
+              result.returncode != 0 and "`extend` argument type mismatch" in result.stderr, result.stderr)
+
+        with open(invalid_src, "w") as f:
+            f.write('module main\nfn main() { let xs = Bytes.empty(); let _ = xs.capacity(1usize) }\n')
+        result = run([comp, "check", invalid_src, "--human"])
+        check("capacity takes no arguments", result.returncode != 0
+              and "E0601" in result.stderr and "capacity" in result.stderr, result.stderr)
+
+        # The optimizer may hoist capacity but it cannot use it as an index bound.
+        for case, program in [
+            ("spare slots", """
+  var buf = Bytes.with_capacity(16usize)
+  buf.push(0u8)
+  var total = 0u8
+  for i in 0usize..buf.capacity() { total += buf[i] }
+  assert total == 0u8"""),
+            ("reserve overflow", """
+  var xs = List.from([42])
+  xs.reserve(18446744073709551615usize)"""),
+        ]:
+            with open(invalid_src, "w") as f:
+                f.write("module main\nfn main() {" + program + "\n}\n")
+            for label, flags, runner in modes:
+                if "check-leaks" in label:
+                    continue
+                artifact = os.path.join(tmp, "must-trap")
+                build = run([comp, "build", invalid_src, "-o", artifact, "--no-cache"] + flags)
+                if build.returncode != 0:
+                    check(f"{label} {case} build", False, build.stderr)
+                    continue
+                result = run(runner + [artifact])
+                trap = ("unreachable" in result.stderr if "wasm32" in label else
+                        result.returncode == 101 and "panic:" in result.stderr)
+                check(f"{label} {case} traps", result.returncode != 0 and trap, result.stderr)
+
+        native_modes = [("x86_64", [], []), ("x86_64_stripped", ["--strip"], [])]
+        if QEMU:
+            native_modes.append(("aarch64", ["--target", "aarch64-linux"], [QEMU]))
+        for case, program in [("lazy_cow", LAZY_COW_PROGRAM), ("filter_count", FILTER_COUNT_PROGRAM)]:
+            native_src = os.path.join(tmp, case + ".swt")
+            with open(native_src, "w") as f:
+                f.write(program)
+            for label, flags, runner in native_modes:
+                binary = os.path.join(tmp, f"{case}_{label}")
+                b = run([comp, "build", native_src, "--release", "--verify-codegen",
+                         "--check-leaks", "--no-cache", "-o", binary] + flags)
+                if b.returncode:
+                    check(f"{label} {case} build", False, b.stderr.strip())
+                    continue
+                r = run(runner + [binary])
+                check(f"{label} {case}", r.returncode == 0 and "leak" not in r.stderr.lower(), r.stderr.strip())
+
+        # A stripped x86-64 build can fuse a checked affine sweep after
+        # proving every prefix safe. Other builds still run the same source.
+        sweep_src = os.path.join(tmp, "sweeps.swt")
+        sweep_bin = os.path.join(tmp, "sweeps")
+        with open(sweep_src, "w") as f:
+            f.write(AFFINE_SWEEPS)
+        for mode in ("--release", "--no-opt"):
+            b = run([comp, "build", sweep_src, mode, "--strip", "--verify-codegen",
+                     "--no-cache", "--opt-notes", "-o", sweep_bin])
+            if b.returncode:
+                check(f"affine sweeps {mode} build", False, b.stderr.strip())
+                continue
+            notes = [line for line in (b.stdout + b.stderr).splitlines() if "[affine-sweep]" in line]
+            expected = ["passes", "wildcard", "compound", "commuted"] if mode == "--release" else []
+            check(f"affine sweeps {mode} selection", len(notes) == len(expected) and
+                  all(any(f"] {name}:" in note for note in notes) for name in expected), repr(notes))
+            r = run([sweep_bin])
+            check(f"affine sweeps {mode} results and CoW", r.returncode == 0, r.stderr.strip())
+
+        # Pass three multiplies to 2**63 + 2 before subtracting five. The
+        # final result alone fits. A second element fails bounds on pass one.
+        for n, reason in [(1, "integer overflow"), (2, "index out of bounds")]:
+            with open(sweep_src, "w") as f:
+                f.write(AFFINE_ERRORS.replace("LIMIT", str(n)))
+            b = run([comp, "build", sweep_src, "--release", "--strip", "--verify-codegen",
+                     "--no-cache", "--opt-notes", "-o", sweep_bin])
+            if b.returncode:
+                check(f"affine sweeps {reason} build", False, b.stderr.strip())
+                continue
+            r = run([sweep_bin])
+            check(f"affine sweeps {reason}", "[affine-sweep] fill:" in b.stdout + b.stderr and
+                  r.returncode == 101 and reason in r.stderr and "sweeps.swt:5 in fill" in r.stderr,
+                  r.stderr.strip())
 
         # 2. Verify const folding preserves signed overflow traps
         ov_src = os.path.join(tmp, "overflow.swt")

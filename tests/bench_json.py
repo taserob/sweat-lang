@@ -1,8 +1,9 @@
-"""Measure JSON parsing and serialization at increasing widths, excluding file I/O."""
+"""Measure JSON parsing, serialization or string quoting, excluding I/O."""
 
 import argparse
 import json
 from pathlib import Path
+import random
 from statistics import median
 import subprocess
 import tempfile
@@ -58,24 +59,129 @@ fn main() io {
 '''
 
 
+QUOTES = r'''@forbid(unsafe)
+module json_quotes
+use std.env (args)
+use std.io (BufReader, println)
+use std.rt (heap_alloc_count, heap_live_count, to_usize)
+use std.time (monotonic_ns)
+
+fn run() io {
+  let timed = args().len() > 1usize
+  var reader = BufReader.new(0)
+  let data = reader.read_all_bounded(8388608usize) else panic("input")
+  var pos = 0usize
+  while pos < data.len() {
+    let width = to_usize(data.byte_at(pos)) * 256usize + to_usize(data.byte_at(pos + 1usize))
+    pos += 2usize
+    assert width <= data.len() - pos
+    let value = data.slice(pos, pos + width)
+    pos += width
+    if !timed {
+      println(value.json_quote())
+      continue
+    }
+    let calls = 2500000usize / (width + 10usize)
+    var bytes = 0usize
+    let before = heap_alloc_count()
+    let start = monotonic_ns()
+    for _ in 0usize..calls { bytes += value.json_quote().len() }
+    let ns = monotonic_ns() - start
+    let allocs = heap_alloc_count() - before
+    println("{calls} {bytes} {ns} {allocs}")
+  }
+}
+
+fn main() io {
+  run()
+  assert heap_live_count() == 0
+}
+'''
+
+
+def quote_cases():
+    rng = random.Random(4117)
+    yield b""
+    for width in (1, 2):
+        for i in range(1 << (8 * width)):
+            yield i.to_bytes(width, "big")
+    for offset in range(24):
+        for byte in range(256):
+            yield b"A" * offset + bytes([byte]) + b"a" * 24
+    for _ in range(12500):
+        yield rng.randbytes(rng.randrange(128))
+    multilingual = b'\0\x7f"\t' + ("🙂水💧é" * 110).encode()
+    for length in range(1390):
+        yield multilingual[:length]
+    yield from (b"\t" * 65535, b"a" * 65535, b"\xff" * 65535, ("😀" * 16000).encode())
+
+
+def benchmark_quotes(binaries, runs):
+    # Length prefixes keep all byte values, including zero and line breaks.
+    def pack(values):
+        return b"".join(len(v).to_bytes(2, "big") + v for v in values)
+
+    groups = {
+        "empty": b"", "short": b"symbol", "label": b"module.message_12345",
+        "path": b"src/lib/file_02/parse/string.cpp", "ascii": b"0123456789abcdefghijklmnopqrstuv" * 128,
+        "sparse": (b"abc d" + b"1234567890" * 6 + b"\n") * 128, "control": b"\0\t\n\r\0\t" * 128,
+        "backslash": b"c:\\data\\folder\\" * 128, "unicode": "💧水🚀🥹é".encode() * 128,
+        "mixed": 'hello 😀 test\n☻\0"'.encode() * 128,
+    }
+    cases = list(quote_cases())
+    samples = pack(groups.values())
+    data = pack(cases) + samples
+    reference = None
+    for exe in binaries:
+        output = subprocess.check_output([exe], input=data, timeout=30)
+        if reference is None:
+            lines = output.removesuffix(b"\n").split(b"\n")
+            assert len(lines) == len(cases) + len(groups)
+            for raw, line in zip(cases + list(groups.values()), lines):
+                assert json.loads(line) == raw.decode("utf-8", "replace"), raw[:32]
+            lengths = [len(line) for line in lines[len(cases):]]
+            reference = output
+        else:
+            assert output == reference, "JSON string encoding changed between builds"
+    print(f"Verified {len(cases):,} byte strings and all {len(groups)} timed inputs")
+    results = {(name, exe): [] for name in groups for exe in binaries}
+    for trial in range(runs + 2):
+        for exe in (binaries if trial % 2 else reversed(binaries)):
+            rows = subprocess.check_output([exe, "time"], input=samples, timeout=30).splitlines()
+            assert len(rows) == len(groups)
+            for name, row, length in zip(groups, rows, lengths):
+                calls, size, ns, count = map(int, row.split())
+                assert calls > 0 and ns > 0 and size == length * calls
+                if trial >= 2:
+                    results[name, exe].append((ns / 1e6, count / calls))
+    print("case        build    batch ms  allocations per call")
+    for (name, exe), records in results.items():
+        times, allocations = zip(*records)
+        print(f"{name:11} {exe.name:7} {median(times):9.3f} {median(allocations):21.2f}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/sweat-stage2")
     parser.add_argument("--baseline-compiler", type=Path)
     parser.add_argument("--runs", type=int, default=7)
+    parser.add_argument("--quotes", action="store_true", help="check arbitrary bytes and time String.json_quote")
     opts = parser.parse_args()
     if opts.runs < 1:
         parser.error("runs must be positive")
     with tempfile.TemporaryDirectory(prefix="sweat-json-") as tmp:
         work = Path(tmp)
         source = work / "wide.swt"
-        source.write_text(SOURCE)
+        source.write_text(QUOTES if opts.quotes else SOURCE)
         binaries = []
         for name, compiler in [("after", opts.compiler), ("before", opts.baseline_compiler)]:
             if compiler:
                 binaries.append(work / name)
                 subprocess.run([compiler.resolve(), "build", source, "--no-cache", "--human",
                                 "--release", "--strip", "-o", binaries[-1]], check=True, timeout=60)
+        if opts.quotes:
+            benchmark_quotes(binaries, opts.runs)
+            return
         path = work / "input.json"
         print("shape  width  build      parse ms  allocations   serialize ms  allocations")
         for width in (128, 1024, 4096):

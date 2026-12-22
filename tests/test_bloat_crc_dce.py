@@ -7,6 +7,8 @@
 
 import argparse
 import json
+import os
+import platform
 import re
 import shutil
 import subprocess
@@ -37,10 +39,11 @@ def check(cond: bool, name: str, detail: str = "") -> None:
             print(f"         {detail}")
 
 
-def run_cmd(cmd, cwd=None, timeout=60):
+def run_cmd(cmd, cwd=None, timeout=60, env=None):
     return subprocess.run(
         [str(c) for c in cmd],
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -187,6 +190,17 @@ def test_crc_reachability_and_vectors(compiler: Path, tmp: Path) -> None:
           "crc32c_only computes exact small (<64B), large (512B), and chunked CRC32C vectors",
           f"expected={exp2!r} got={r2.stdout.strip()!r} stderr={r2.stderr!r}")
 
+    # Exercise the software polynomial step even when both hardware
+    # checksums are available on this host.
+    for src, expected in ((crc32_src, exp1), (crc32c_src, exp2)):
+        output = tmp / (src.stem + "_scalar")
+        built = run_cmd([compiler, "build", src, "-o", output, "--release", "--no-cache", "--no-simd"])
+        check(built.returncode == 0, f"{src.stem} builds with --no-simd", built.stdout + built.stderr)
+        if built.returncode == 0:
+            result = run_cmd([output])
+            check(result.returncode == 0 and result.stdout.strip() == expected,
+                  f"{src.stem} scalar short, large, and split vectors", result.stdout + result.stderr)
+
     nm = shutil.which("nm")
     check(nm is not None, "host `nm` tool available")
     if nm:
@@ -232,6 +246,80 @@ def test_crc_reachability_and_vectors(compiler: Path, tmp: Path) -> None:
                   "crc32c_only omits CK_CRC32_TAB and CK_CRC32_READY from .bss")
             check("CK_CRC32C_TAB" in nm2.stdout,
                   "crc32c_only retains CK_CRC32C_TAB in .bss")
+
+
+def test_crc32_guard_pages(compiler: Path, tmp: Path) -> None:
+    if platform.machine() != "x86_64" or sys.platform != "linux":
+        return
+    # Every suffix ends at the inaccessible page, with all possible offsets
+    # from the vector alignment. The empty suffix points into that page.
+    src = tmp / "crc_boundaries.swt"
+    src.write_text("""module crc_boundaries
+use std.compress (crc32_raw)
+use std.core (ptr_off)
+use std.io (println)
+use std.rt (syscall, ptr_from_int, store_u8, to_u8, to_usize)
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_MMAP: Int = 222
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_MMAP: Int = 9
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_MPROTECT: Int = 226
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_MPROTECT: Int = 10
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_MUNMAP: Int = 215
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_MUNMAP: Int = 11
+fn probe(ptr: RawPtr, n: USize) unsafe io {
+  let seed = 0x13579bdfu32
+  let start = ptr_off(ptr, 65536usize - n)
+  let split = n / 3usize
+  let part = crc32_raw(seed, start, split)
+  let crc = crc32_raw(seed, start, n)
+  assert crc == crc32_raw(part, ptr_off(start, split), n - split)
+  let prefix = crc32_raw(seed, ptr, n)
+  println("{crc} {prefix}")
+}
+fn main() io {
+  unsafe {
+    let base = syscall(SYS_MMAP, 0, 73728, 0, 34, -1, 0)
+    assert base > 0
+    let ptr = ptr_from_int(to_usize(base) + 4096usize)
+    assert syscall(SYS_MPROTECT, ptr, 65536, 3) == 0
+    for i in 0usize..65536usize {
+      store_u8(ptr, i, to_u8((i * 101usize + i / 29usize) & 255usize))
+    }
+    for i in 0usize..769usize { probe(ptr, i) }
+    for n in [4095usize, 4096usize, 4097usize, 65535usize, 65536usize] { probe(ptr, n) }
+    assert syscall(SYS_MUNMAP, base, 73728) == 0
+  }
+}
+""")
+    data = bytes((i * 101 + i // 29) & 255 for i in range(65536))
+    expected = "".join(
+        f"{zlib.crc32(data[len(data)-n:], 0x13579bdf)} {zlib.crc32(data[:n], 0x13579bdf)}\n"
+        for n in [*range(769), 4095, 4096, 4097, 65535, 65536]
+    )
+    qemu = shutil.which("qemu-x86_64-static") or shutil.which("qemu-x86_64")
+    for mode in ([], ["--no-simd"]):
+        exe = tmp / ("scalar_crc" if mode else "auto_crc")
+        r = run_cmd([compiler, "build", src, "--release", "--no-cache", "--human", *mode, "-o", exe])
+        check(r.returncode == 0, f"build {exe.name}", r.stderr)
+        if r.returncode:
+            continue
+        if shutil.which("objdump"):
+            r = run_cmd(["objdump", "-d", exe])
+            check(r.returncode == 0 and ("vpclmul" in r.stdout) == (not mode),
+                  f"{exe.name} respects SIMD selection for VPCLMULQDQ", r.stderr)
+        runners = [("host", [])]
+        if qemu and not mode:
+            for feature in ("vpclmulqdq", "avx2", "xsave", "pclmulqdq"):
+                runners.append((f"without {feature}", [qemu, "-cpu", "max,-" + feature]))
+        for label, command in runners:
+            r = run_cmd([*command, exe])
+            check(r.returncode == 0 and r.stdout == expected,
+                  f"{exe.name} CRC32 matches zlib at both guard pages, {label}", r.stderr)
 
 
 def test_bloat_section_attribution(compiler: Path, tmp: Path) -> None:
@@ -330,6 +418,46 @@ def test_bloat_section_attribution(compiler: Path, tmp: Path) -> None:
               f"lines={crc_tab_lines}")
 
 
+def test_inline_reachability(compiler: Path, tmp: Path) -> None:
+    """A cold function must be able to discover a new, non-cold callee."""
+    src = tmp / "live.swt"
+    src.write_text("""module live
+use std.io (println)
+@inline(always)
+fn add_small(x: Int) -> Int { x + 1 }
+@inline(never)
+fn keep_called(x: Int) -> Int { add_small(x) }
+@cold
+@inline(never)
+fn cold_path(n: Int) -> Int { keep_called(n) }
+fn main() io {
+  let value = cold_path(40) + add_small(0)
+  println("{value}")
+}
+""")
+    for target in ("x86_64", "aarch64"):
+        binary = tmp / f"live-{target}"
+        result = run_cmd([compiler, "build", src, "--target", target, "--no-cache", "--release", "--strip",
+                          "--opt-notes", "--human", "-o", binary])
+        # Register allocation reports only standalone bodies, whether or not
+        # a register was assigned. Fully inlined calls have no separate body.
+        notes = result.stdout + result.stderr
+        check(result.returncode == 0 and "callee=add_small" in notes
+              and "[regalloc] keep_called:" in notes and "[regalloc] add_small:" not in notes,
+              f"{target} keeps the cold path's callee and omits fully inlined bodies", notes[:1200])
+        if result.returncode:
+            continue
+        asm = run_cmd([compiler, "asm", src, "--target", target, "--strip", "--fn=add_small", "--json"])
+        check(asm.returncode == 0 and json.loads(asm.stdout) == [],
+              f"{target} asm --strip omits fully inlined functions", asm.stderr)
+        native = platform.machine() in (("aarch64", "arm64") if target == "aarch64" else ("x86_64", "amd64"))
+        emulator = shutil.which(f"qemu-{target}-static") or shutil.which(f"qemu-{target}")
+        if native or emulator:
+            result = run_cmd([binary] if native else [emulator, binary])
+            check(result.returncode == 0 and result.stdout == "42\n",
+                  f"{target} executes the call from the cold path", result.stderr)
+
+
 def test_asm_fn_and_filter_alias(compiler: Path, tmp: Path) -> None:
     print("\n=== 3. `sweat asm --fn` and `--filter` alias ===")
     src = tmp / "asm_demo.swt"
@@ -397,6 +525,41 @@ def test_asm_fn_and_filter_alias(compiler: Path, tmp: Path) -> None:
           f"rc={rmiss.returncode} stderr={rmiss.stderr!r}")
 
 
+def test_asm_stripped(compiler: Path, tmp: Path) -> None:
+    # Exercise the built-in hex dump on either host, without relying on a
+    # system disassembler or parsing architecture-specific instruction syntax.
+    env = dict(os.environ, PATH=str(tmp / "no-objdump"))
+    for target in ("x86_64-linux", "aarch64-linux"):
+        for src in (ROOT / "examples/hello", ROOT / "tests/concurrency/reductions.swt"):
+            binary = tmp / "stripped"
+            flags = ["--target", target, "--release", "--strip", "--verify-codegen", "--opt-notes", "--json"]
+            build = run_cmd([compiler, "build", src, *flags, "--no-cache", "-o", binary])
+            asm = run_cmd([compiler, "asm", src, *flags], env=env)
+            label = f"{target} asm --strip {src.name}"
+            check(build.returncode == asm.returncode == 0, label, build.stderr + asm.stderr)
+            if build.returncode or asm.returncode:
+                continue
+            check(asm.stderr == build.stderr, f"{label} matches build optimization notes", asm.stderr)
+            if src.name == "reductions.swt":
+                notes = [json.loads(line) for line in asm.stderr.splitlines()]
+                check(any(n.get("pass") == "unroll-and-jam" and n["status"] == "applied" for n in notes),
+                      f"{label} includes paired reductions")
+            functions = json.loads(asm.stdout)
+            image = binary.read_bytes()
+            # The executable segment starts at file offset and virtual address zero.
+            mismatches = []
+            for fn in functions:
+                start, size = fn["addr"], fn["size"]
+                code = b"".join(bytes.fromhex(line.split(":", 1)[1]) for line in fn["asm"].splitlines())
+                if not (len(code) == size > 0 and code == image[start:start + size]):
+                    mismatches.append(fn["name"])
+            check(functions and not mismatches, f"{label} matches every function byte", repr(mismatches))
+            main = next(fn for fn in functions if fn["name"].endswith(".main"))
+            filtered = run_cmd([compiler, "asm", src, *flags, "--filter=" + main["symbol"]], env=env)
+            check(filtered.returncode == 0 and json.loads(filtered.stdout) == [main],
+                  f"{label} preserves names and raw symbol filtering", filtered.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     default_compiler = ROOT / "build/sweat-stage2"
@@ -411,8 +574,11 @@ def main() -> int:
     with TemporaryDirectory(prefix="sweat-bloat-crc-") as td:
         tmp = Path(td)
         test_crc_reachability_and_vectors(compiler, tmp)
+        test_crc32_guard_pages(compiler, tmp)
+        test_inline_reachability(compiler, tmp)
         test_bloat_section_attribution(compiler, tmp)
         test_asm_fn_and_filter_alias(compiler, tmp)
+        test_asm_stripped(compiler, tmp)
 
     print(f"\n========================================")
     print(f"test_bloat_crc_dce: {PASS} passed, {FAIL} failed")

@@ -40,6 +40,14 @@ class BenchmarkChecks(unittest.TestCase):
                     cli.time_cases(None, Path("blood"), [("sgrep", ["pattern", "file"])],
                                    None, ordered=True)
 
+    def test_disk_mismatch_reports_both_byte_counts(self):
+        case = [("sdu", ["--json", "bench"])]
+        summary = dict(root="bench", total_bytes=266240, disk_bytes=266240)
+        outputs = [b"262144\tbench\n", json.dumps(summary).encode()]
+        with patch.object(cli, "run", side_effect=outputs):
+            with self.assertRaisesRegex(AssertionError, "expected bytes.*262144.*got.*266240"):
+                cli.time_cases(None, None, case, None, ordered=False)
+
     def test_disk_metadata_must_agree_even_if_total_matches(self):
         case = [("sdu", ["--json", "bench"])]
         for bad in [dict(file_count=2), dict(error_count=1), dict(total_bytes=4096.0)]:

@@ -403,6 +403,86 @@ def test_doc_generator(td):
         r_mm.stderr,
     )
 
+    mm_html = os.path.join(td, "docs_mm_html")
+    r_mm_html = run_cmd([SWEAT, "doc", doc_pkg, "--format", "html", "--out", mm_html])
+    with open(os.path.join(mm_html, "docpkg.extra.html")) as f:
+        extra = f.read()
+    with open(os.path.join(mm_html, "index.html")) as f:
+        index = f.read()
+    check(
+        r_mm_html.returncode == 0
+        and '<a href="index.html">' in extra
+        and "sub_helper" in extra and "scaled_sum" not in extra
+        and "sub_helper" in index and "scaled_sum" in index,
+        "HTML module pages have their own body and a link to the complete index",
+        r_mm_html.stderr,
+    )
+
+    # Top-level spans include the first comment. Field spans start below it.
+    source = os.path.join(td, "doc_edges.swt")
+    with open(source, "wb") as f:
+        f.write((
+            "/// File overview\r\nmodule doc_edges\r\n\r\n"
+            "/// First π\r\n///\r\n/// Last\r\n@derive(Eq)\r\npub struct Sample {\r\n"
+            "  /// Field one\r\n  /// Field two\r\n  pub x: Int\r\n  pub y: Int\r\n}\r\n"
+            "///\r\npub fn empty() {}\r\npub fn missing() {}\r\n"
+        ).encode())
+    inspection = run_cmd([SWEAT, "inspect", source, "--json"])
+    module = json.loads(inspection.stdout)["modules"][0]
+    item = module["structs"][0]
+    lint = run_cmd([SWEAT, "lint", source, "--human"])
+    rendered = run_cmd([SWEAT, "doc", source])
+    check(
+        inspection.returncode == lint.returncode == rendered.returncode == 0
+        and module["doc"] == "File overview"
+        and item["doc"] == "First π\n\nLast" and item["doc"] in rendered.stdout
+        and [field["doc"] for field in item["fields"]] == ["Field one\nField two", None]
+        and "Field one\nField two" in rendered.stdout
+        and [fn["doc"] for fn in module["functions"]] == [None, None]
+        and lint.stderr.count("L2204") == 1 and "pub fn missing()" in lint.stderr,
+        "Doc and inspect agree on CRLF, attributes and fields, and an empty /// satisfies missing_docs",
+        inspection.stderr + lint.stderr + rendered.stderr,
+    )
+
+
+def test_doc_anchors(td):
+    pkg = os.path.join(td, "index")
+    os.makedirs(os.path.join(pkg, "src"))
+    with open(os.path.join(pkg, "sweat.json"), "w") as f:
+        json.dump({"name": "index", "version": "1.0.0", "src": "src"}, f)
+    for filename, module in (("lib", "index"), ("left", "index.left"), ("right", "index.right")):
+        with open(os.path.join(pkg, "src", filename + ".swt"), "w") as f:
+            f.write(f"module {module}\n\npub fn offset(x: Int) -> Int {{ x }}\n")
+
+    md = run_cmd([SWEAT, "doc", pkg])
+    targets = re.findall(r"\]\(#([^)]+)\)", md.stdout)
+    anchors = re.findall(r'<a name="([^"]+)"></a>', md.stdout)
+    check(
+        md.returncode == 0 and len(targets) == len(set(targets)) == 3
+        and sorted(targets) == sorted(anchors),
+        "Every Markdown module link has a unique explicit anchor, including dotted names",
+        md.stderr + md.stdout[:500],
+    )
+    html = run_cmd([SWEAT, "doc", pkg, "--format", "html"])
+    ids = re.findall(r' id="([^"]+)"', html.stdout)
+    check(
+        html.returncode == 0 and len(ids) == len(set(ids)) and "item-offset" in ids
+        and html.stdout.count('data-name="offset"') == 3
+        and all(f'href="#{target}"' in html.stdout and target in ids for target in targets),
+        "Combined HTML shares module anchors and disambiguates repeated declaration names",
+        html.stderr,
+    )
+    out = os.path.join(td, "doc_pages")
+    pages = run_cmd([SWEAT, "doc", pkg, "--format", "html", "--out", out])
+    with open(os.path.join(out, "index.html")) as f:
+        links = re.findall(r'<li><a href="([^"]+)">', f.read())
+    check(
+        pages.returncode == 0 and len(links) == len(set(links)) == 3 and "index.html" not in links
+        and all('id="item-offset"' in open(os.path.join(out, link)).read() for link in links),
+        "A module named index gets its own page and standalone item anchors stay local",
+        pages.stderr,
+    )
+
 
 def test_filter_and_bench(td):
     print("\n=== 3. Test Filter (sweat test --filter) & Benchmark Runner (sweat bench) ===")
@@ -538,7 +618,8 @@ def test_filter_and_bench(td):
             '  let ml = "line1\n    indented\n\n\nline5;\n  end"\n'
             '  let raw = r#"{\n    "x": 1;\n  }"#\n'
             '  let arr = [7u8;\n    4];;\n'
-            '  0\n'
+            '  if arr[0] == 0u8 { return 0 }\n'
+            '    -1\n'
             '}\n'
         )
     r_fm = run_cmd([SWEAT, "fmt", fmt_f])
@@ -555,6 +636,7 @@ def test_filter_and_bench(td):
         and '"line1\n    indented\n\n\nline5;\n  end"' in fmt_out
         and 'r#"{\n    "x": 1;\n  }"#' in fmt_out
         and "[7u8;\n    4]\n" in fmt_out
+        and "\n  -1\n}" in fmt_out
         and r_bad_fmt.returncode != 0,
         "sweat fmt preserves multi-line/raw strings and bracket semicolons, strips ;; idempotently, and rejects unsafe src",
         f"fmt_out={fmt_out!r}, bad_fmt={r_bad_fmt.stderr!r}",
@@ -1084,6 +1166,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sweat_tooling_lsp_") as td:
         test_package_manager(td)
         test_doc_generator(td)
+        test_doc_anchors(td)
         test_filter_and_bench(td)
         test_lsp_polish(td)
     test_vscode_extension()

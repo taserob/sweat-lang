@@ -925,6 +925,10 @@ fn main() io {
             f"""module io_test
 use std.io (println, read_line, BufReader, BufWriter)
 use std.rt (heap_live_count, to_u64)
+@cfg(all(target_arch = "aarch64", not(target_os = "macos")))
+const SYS_OPENAT: Int = 56
+@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
+const SYS_OPENAT: Int = 257
 
 fn run_io() io fails IoError -> Unit {{
   /* 4a. stdin read_line (CRLF, LF, empty line, final line without LF, EOF) */
@@ -991,7 +995,7 @@ fn run_io() io fails IoError -> Unit {{
   /* 4d. Small-capacity BufWriter.with_capacity(fd, 8) + BufReader.with_capacity(fd, 7) */
   let small_path = "{io_file}.small"
   let cp_w = unsafe {{ std.core.cstr_alloc(small_path) }}
-  let wfd = unsafe {{ std.rt.syscall(257, -100, cp_w, 1 | 64 | 512 | 524288, 420) }}
+  let wfd = unsafe {{ std.rt.syscall(SYS_OPENAT, -100, cp_w, 1 | 64 | 512 | 524288, 420) }}
   unsafe {{ std.rt.heap_free(cp_w) }}
   assert wfd >= 0
   var sbw = BufWriter.with_capacity(wfd, 8usize)
@@ -1001,7 +1005,7 @@ fn run_io() io fails IoError -> Unit {{
   (inout sbw).close()?
 
   let cp_r = unsafe {{ std.core.cstr_alloc(small_path) }}
-  let rfd = unsafe {{ std.rt.syscall(257, -100, cp_r, 524288, 0) }}
+  let rfd = unsafe {{ std.rt.syscall(SYS_OPENAT, -100, cp_r, 524288, 0) }}
   unsafe {{ std.rt.heap_free(cp_r) }}
   assert rfd >= 0
   var sbr = BufReader.with_capacity(rfd, 7usize)
@@ -1037,7 +1041,7 @@ fn main() io fails IoError -> Unit {{
 
         rr, err = build_and_run(td, "path_test", """module path_test
 use std.path (join, dirname, basename, extension, normalize, is_abs, with_ext)
-use std.rt (heap_live_count)
+use std.rt (heap_live_count, heap_alloc_count)
 
 fn run_path() io {
   assert is_abs("/usr/bin")
@@ -1086,6 +1090,35 @@ fn run_path() io {
   assert with_ext("/a.b/foo", "txt") == "/a.b/foo.txt"
   assert with_ext("/a/b/foo.txt", "") == "/a/b/foo"
   assert with_ext(".bashrc", "bak") == ".bashrc.bak"
+  assert with_ext("//", "txt") == "/"
+  assert with_ext("/a.b///etc.///", ".toml") == "/a.b///etc.toml"
+  assert with_ext("/a.b///.files///", "") == "/a.b///.files"
+  assert dirname("///") == "/" && basename("///") == "/"
+  assert dirname("///foo///") == "/" && basename("///foo///") == "foo"
+  assert extension("a/b.///").is_none()
+  let before = heap_alloc_count()
+  assert extension("/dir.ext///.name/").is_none()
+  assert basename("README") == "README"
+  assert dirname("file.txt") == "."
+  assert heap_alloc_count() == before
+  assert extension("file.tar.gz///").unwrap_or("") == "gz"
+  assert heap_alloc_count() == before + 1u64
+
+  // Exercise every position in a word and the remaining prefix.
+  for n in 1usize..25usize {
+    let tail = "abcdefghijklmnopqrstuvwx".slice(0usize, n)
+    let plain = "parent.ext/" + tail
+    assert basename(plain) == tail && extension(plain).is_none()
+    assert extension("parent.ext/." + tail).is_none()
+    assert extension("name." + tail).unwrap_or("") == tail
+  }
+  let mark = heap_alloc_count()
+  assert with_ext("dir/.file.tar.gz///", "xz") == "dir/.file.tar.xz"
+  assert heap_alloc_count() == mark + 1u64
+  assert with_ext("dir/archive", ".txt") == "dir/archive.txt"
+  assert heap_alloc_count() == mark + 2u64
+  assert with_ext("dir/.hidden", ".") == "dir/.hidden"
+  assert heap_alloc_count() == mark + 2u64
 
   print("path-ok")
 }
@@ -1516,6 +1549,20 @@ fn main() io -> Unit {
   assert re.find_at(s, 1usize).is_none()
   assert re.find_at(s, 10usize).is_none()
   assert Regex.compile("[").find_at(s, 0usize).is_none()
+  // ASCII classes can use the fixed-width scan after a nonzero offset.
+  // The offset is absolute and must still be a UTF-8 character boundary.
+  let range = Regex.compile("[a-z]{3}")
+  let tail = range.find_at(s, 3usize).unwrap_or(missing)
+  assert tail.start == 6usize && tail.end == 9usize && tail.text == "abc"
+  assert range.find_at(s, 1usize).is_none() && range.find_at(s, 7usize).is_none()
+  assert range.find_at(s, s.len()).is_none() && range.find_at(s, USize.max).is_none()
+  assert Regex.compile("[ac]").find_at(s, 3usize).unwrap_or(missing).start == 4usize
+  assert Regex.compile("^[a-z]").find_at(s, 2usize).is_none()
+  assert Regex.compile("[a-z]{3}$").find_at(s, 2usize).unwrap_or(missing).start == 6usize
+  let both = Regex.compile("^[ab]{2}$")
+  assert both.find_at("ab", 0usize).unwrap_or(missing).end == 2usize
+  assert both.find_at("aab", 1usize).is_none() && both.find_at("aab", 0usize).is_none()
+  assert Regex.compile("[α-ω]").find_at("éβ", 2usize).unwrap_or(missing).text == "β"
   print("offset-ok")
 }
 """)
@@ -1538,6 +1585,42 @@ fn first(pat: String, text: String) -> Int {
 }
 
 fn main() io -> Unit {
+  // The first candidate has a matching last byte but fails in the middle.
+  // The valid run starts immediately after that mismatch and overlaps it.
+  let digits = Regex.compile("[0-9]{4}")
+  let input = "12x34\np12x34567 8901\n2345"
+  let run = digits.find(input) else panic("missing overlapping run")
+  assert run.start == 10usize && run.end == 14usize && run.text == "3456"
+  assert first("[0-9]{4}", input) == 6
+  assert count("[0-9]{4}", input) == 2
+  assert count("[0-9]{4}", "123\n456\n") == 0
+  assert count("[0-9]", "\n1\n23\n") == 2
+  assert count("[0-9]{4}", "123x4567") == 1
+  // The last possible start can be an immediate hit, a miss or the
+  // first hit after an out-of-range byte. Include unterminated tails.
+  assert count("[0-9]", "x") == 0
+  assert count("[0-9]{4}", "123") == 0
+  assert count("[0-9]{4}", "x123") == 0
+  assert count("[0-9]{4}", "1234\nx5678\nabc\n1234") == 3
+  assert first("[0-9]{4}", "123\nx5678") == 4
+  // Exact-width class runs can skip to two LF boundaries. Short lines
+  // between them never form a match, even if the class includes LF.
+  let exact = "^[a-z_]{3}$"
+  assert count(exact, "abc\n_\nd\nxyz\nab_\\r\n___") == 3
+  assert first(exact, "\na\nb\n___\n") == 5
+  assert count("^[a-z\\n]{3}$", "\na\nb\nabc\n") == 1
+  assert count("^[0-9]$", "\n1\n22\n3") == 2
+  assert first("^[a-z_]{16}$", "wrong width\nabcdefghijklmnop\n") == 12
+  assert first("^[0-9]{2}", "x34\n12x") == 4 && first("[0-9]{2}$", "x34\n12x") == 0
+  assert first(exact, "longer\na_b") == 7
+  assert count(exact, "abc") == 1 && count(exact, "xabc") == 0
+  let tail = digits.find("x1234") else panic("missing final run")
+  assert tail.start == 1usize && tail.end == 5usize
+  var limited = digits.matcher() else panic("matcher")
+  unsafe {
+    assert (inout limited).count_matching_lines_raw(str_ptr(input), str_len(input), 0) == 0
+    assert (inout limited).count_matching_lines_raw(str_ptr(input), str_len(input), 1) == 1
+  }
   let text = "abc\nxabc\n  abcdefgh\nzz\n\nend"
   print(String.from_int(count("^abc", text)) + ",")
   print(String.from_int(count("abc", text)) + ",")
@@ -1566,6 +1649,13 @@ fn main() io -> Unit {
         with open(f_reg, "w") as fh:
             fh.write("regular-file")
         ok_nested = os.path.join(td, "ok_mkdir_nested", "a", "b")
+        hidden = os.path.join(td, ".hidden")
+        os.makedirs(os.path.join(hidden, "inside"))
+        alias = os.path.join(td, "alias")
+        os.symlink(".hidden/inside", alias)
+        broken = os.path.join(td, "broken")
+        os.symlink("absent", broken)
+        oversized = f_reg + "/component" * 500
 
         rr, err = build_and_run(td, "stdlib_batch4", rf"""module stdlib_batch4
 use std.regex (Regex)
@@ -1725,6 +1815,16 @@ fn test_fs_and_json() io -> Int {{
   if mkdir_all("{ok_nested}").is_err() {{ return 52 }}
   if mkdir_all("{ok_nested}").is_err() {{ return 53 }}
   if !is_dir("{ok_nested}") {{ return 54 }}
+  /* Resolve links before .. and create even the components traversed by .. */
+  if mkdir_all("{alias}/created/../sibling//leaf/").is_err() {{ return 57 }}
+  if !is_dir("{hidden}/inside/created") || !is_dir("{hidden}/inside/sibling/leaf") {{ return 58 }}
+  if mkdir_all("{alias}/../other").is_err() || !is_dir("{hidden}/other") {{ return 59 }}
+  if !mkdir_all("{broken}/child").is_err() {{ return 60 }}
+  if mkdir_all("{alias}").is_err() || mkdir_all("").is_err() {{ return 61 }}
+  match mkdir_all("{oversized}") {{
+    .ok(_) {{ return 62 }}
+    .err(e) {{ if e.message != "mkdir failed: {f_reg}" {{ return 63 }} }}
+  }}
 
   /* J1: String.json_quote replaces ill-formed UTF-8 bytes with \ufffd so output is valid JSON */
   let raw_bad = percent_decode("ok%FF%C3(end")

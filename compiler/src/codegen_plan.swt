@@ -1,0 +1,703 @@
+module sweatc.codegen_plan
+
+use std.rt (to_i32, to_usize, to_u32, to_u64, ptr_from_int, load_u32, store_u32, load_u64, store_u64)
+use sweatc.opt (direct_value_binding, opt_result_place)
+use sweatc.sys (is_null)
+use sweatc.mem (Str, Arena, CodeLabels, arena_alloc, arena_calloc, memcpy_raw, U32Vec, u32vec_get, u32vec_push, u32vec_set)
+use sweatc.ast (
+  Ast, Node, NK_TEST, NK_EX_CLOS, ast_get, ast_list_len, ast_list_item, CONTRACT_ENSURES, NK_FN_BODY,
+  NK_PAT_BIND, NK_PAT_TUPLE, NK_PAT_OR, NK_PAT_VAR,
+  NK_ST_LET, NK_ST_VAR, NK_ST_RET, NK_ST_EXPR, NK_ST_ASSIGN,
+  NK_EX_OLD, NK_EX_CALL, NK_EX_BINARY, NK_EX_RANGE, NK_EX_INDEX, NK_EX_ELSE, NK_EX_IDENT, NK_EX_SELF,
+  NK_EX_ARRAY_REP, NK_EX_UNARY, NK_EX_FIELD, NK_EX_TRY, NK_EX_FMT, NK_EX_INOUT_P,
+  NK_EX_UNSAFE, NK_EX_TURBO, NK_EX_TUPLE, NK_EX_ARRAY, NK_EX_BLOCK, NK_EX_IF, NK_EX_FOR, NK_EX_MATCH
+)
+use sweatc.types (
+  Program, SymInfo, SK_LOCAL, SF_HAS_FAILS, ty_is_aggregate, meth_get, meth_find_trait, MF_CONTRACT_PROVED, MF_CONST_EVAL, MF_ENUM_CTOR, MF_PROP_METHOD, MF_FN_REF,
+  meta_get, sym_get, sym_get_stack_off, sym_set_stack_off,
+  ty_get, reserve_frame_slot, ty_needs_drop, ty_needs_retain, CLASS_RESOURCE, TF_HAS_DROP, var_get, field_get,
+  ty_is_view_return, ty_is_result, ty_is_option
+)
+
+// Both native targets represent a pending drop as a stack slot, type,
+// depth, optional flag, relative-address bit and kept-view kind.
+pub const DROP_STRIDE: USize = 24usize
+
+// Kind 1 marks the duplicate ticket keep_view_argument registers for a
+// fresh argument whose backing a view result may borrow. Match/if-let
+// scrutinee drains promote only these tickets to the enclosing depth;
+// every other scrutinee temporary keeps statement lifetime.
+pub const DROP_KIND_KEPT_VIEW: U32 = 1u32
+
+pub struct DropStack {
+  pub ptr: RawPtr
+  pub len: USize
+  cap: USize
+}
+
+impl DropStack {
+  pub fn new(inout a: Arena) unsafe -> DropStack {
+    let cap = 64usize
+    DropStack(ptr: arena_alloc(inout a, cap * DROP_STRIDE), len: 0usize, cap: cap)
+  }
+
+  // Indices are one-based so a zero ticket requires no cleanup.
+  pub fn register(inout self, inout a: Arena, ref p: Program, depth: U32, slot: I32, ty: U32) unsafe -> USize {
+    (inout self).register_flag(inout a, p, depth, slot, ty, 0i32, false)
+  }
+
+  pub fn register_flag(inout self, inout a: Arena, ref p: Program, depth: U32,
+                       slot: I32, ty: U32, flag: I32, relative: Bool) unsafe -> USize {
+    if !ty_needs_drop(p, ty) { return 0usize }
+    if self.len == self.cap {
+      self.cap *= 2usize
+      let next = arena_alloc(inout a, self.cap * DROP_STRIDE)
+      memcpy_raw(next, self.ptr, self.len * DROP_STRIDE)
+      self.ptr = next
+    }
+    let off = self.len * DROP_STRIDE
+    store_u32(self.ptr, off, to_u32(slot))
+    store_u32(self.ptr, off + 4usize, ty)
+    store_u32(self.ptr, off + 8usize, depth)
+    store_u32(self.ptr, off + 12usize, to_u32(flag))
+    let bit = if relative { 1u32 } else { 0u32 }
+    store_u32(self.ptr, off + 16usize, bit)
+    store_u32(self.ptr, off + 20usize, 0u32)
+    self.len += 1usize
+    self.len
+  }
+
+  // Same registration as register(), tagged so a scrutinee drain can
+  // promote it instead of dropping it before match arms run.
+  pub fn register_kept_view(inout self, inout a: Arena, ref p: Program, depth: U32, slot: I32, ty: U32) unsafe -> USize {
+    let ticket = self.register_flag(inout a, p, depth, slot, ty, 0i32, false)
+    if ticket != 0usize { store_u32(self.ptr, (ticket - 1usize) * DROP_STRIDE + 20usize, DROP_KIND_KEPT_VIEW) }
+    ticket
+  }
+
+  pub fn cancel(inout self, ticket: USize) unsafe {
+    if ticket == 0usize || ticket > self.len { return }
+    store_u32(self.ptr, (ticket - 1usize) * DROP_STRIDE + 4usize, 0u32)
+    while self.len > 0usize && load_u32(self.ptr, (self.len - 1usize) * DROP_STRIDE + 4usize) == 0u32 {
+      self.len -= 1usize
+    }
+  }
+
+  // Partial arguments and fields remain owned until every expression
+  // succeeds. A later expression can still return early through ?.
+  pub fn finish_temps(inout self, ids: RawPtr, count: USize) unsafe {
+    var i = count
+    while i > 0usize {
+      i -= 1usize
+      (inout self).cancel(to_usize(load_u32(ids, i * 4usize)))
+    }
+  }
+
+  pub fn above(ref self, depth: U32) unsafe -> Bool {
+    self.len != 0usize && load_u32(self.ptr, (self.len - 1usize) * DROP_STRIDE + 8usize) > depth
+  }
+
+  // Large aggregates are copied before any other cleanup. A return
+  // in registers reads the slot after cleanup, so only transfer the
+  // sole owner and require the exact, non-fallible register ABI.
+  pub fn result_source(ref self, ref ast: Ast, ref p: Program, id: U32, ref f: SymInfo, memory: Bool) unsafe -> (U32, I32, I32) {
+    let none = (0u32, 0i32, 0i32)
+    if !memory {
+      if self.len != 1usize || (f.flags & SF_HAS_FAILS) != 0u32 { return none }
+      let size = ty_get(p, f.ty_id).size
+      if (size != 8u32 && size != 16u32) || !ty_is_aggregate(p, f.ty_id) { return none }
+    }
+    let (source, payload) = opt_result_place(ast, p, id, f)
+    if source == 0u32 { return none }
+    let slot = self.owned_result_slot(ast, p, id, f.ty_id, 0u32)
+    if slot == 0i32 && !memory { return none }
+    (source, payload, slot)
+  }
+
+  // Transfer the top owner to the caller. No other destructor can run
+  // between the retain and release we remove. A borrowed operand, field,
+  // captured variable or conditional drop must keep the ordinary copy.
+  // Inline returns also stay inside their own scope.
+  pub fn owned_result_slot(ref self, ref ast: Ast, ref p: Program, id: U32, ty: U32,
+                           depth: U32) unsafe -> I32 {
+    if self.len == 0usize { return 0i32 }
+    let off = (self.len - 1usize) * DROP_STRIDE
+    if load_u32(self.ptr, off + 4usize) != ty { return 0i32 }
+    let sid = direct_value_binding(ast, p, id, ty)
+    if sid == 0u32 { return 0i32 }
+    let slot = sym_get_stack_off(p, sid)
+    if (slot == 0i32 || to_i32(load_u32(self.ptr, off)) != slot ||
+        load_u32(self.ptr, off + 12usize) != 0u32 || load_u32(self.ptr, off + 16usize) != 0u32 ||
+        (depth != 0u32 && (sym_get(p, sid).kind != SK_LOCAL || load_u32(self.ptr, off + 8usize) != depth))) {
+      return 0i32
+    }
+    slot
+  }
+}
+
+// A Result/Option wrapper is owning whenever any payload needs a drop
+// (for example Result[Str, String] from a `fails String` callee), even
+// though the payload the enclosing expression unwraps with ?, else or
+// match is a non-owning view. Look through such wrappers (recursively
+// for nested Results) for a view payload; other owning aggregates keep
+// the ordinary transfer rules.
+fn view_payload_is_view(ref p: Program, result: U32, depth: U32) unsafe -> Bool {
+  if ty_is_view_return(p, result) { return true }
+  if depth == 0u32 || !(ty_is_result(p, result) || ty_is_option(p, result)) { return false }
+  let ti = ty_get(p, result)
+  var v = 0u32
+  while v < ti.b {
+    let vr = var_get(p, ti.a + v)
+    var i = 0u32
+    while i < vr.field_count {
+      let child = field_get(p, vr.fields_start + i).ty_id
+      if view_payload_is_view(p, child, depth - 1u32) { return true }
+      i += 1u32
+    }
+    v += 1u32
+  }
+  false
+}
+
+// A plain pointer result can refer to a fresh argument's backing storage.
+// Keep its shared owner through the enclosing expression. Place reads
+// already have an owner; a resource or user destructor must never be
+// duplicated. Owning results follow the ordinary transfer rules.
+pub fn keep_view_argument(ref ast: Ast, ref p: Program, expr: U32, param: U32, result: U32) unsafe -> Bool {
+  if !view_payload_is_view(p, result, 4u32) || !ty_needs_retain(p, param) || (ty_get(p, param).flags & TF_HAS_DROP) != 0u32 {
+    return false
+  }
+  let k = ast_get(ast, expr).kind
+  k != NK_EX_IDENT && k != NK_EX_SELF && k != NK_EX_FIELD && k != NK_EX_INDEX && k != NK_EX_UNARY && k != NK_EX_INOUT_P
+}
+
+pub struct CodegenOpts {
+  pub trace_fd: Int
+  pub trace_limit: USize
+  pub sanitize: Bool
+  pub leak_check: Bool
+  pub valgrind: Bool
+  pub hardened: Bool
+  pub race_enabled: Bool
+  pub race_fd: Int
+  pub pgo_counts: Str
+  pub opt_enabled: Bool
+  pub no_inline: Bool
+  pub emit_dwarf: Bool
+  pub emit_obj: Bool
+  pub shared_lib: Bool
+  pub external_link: Bool
+  pub cov_enabled: Bool
+  pub cov_exclude_tests: Bool
+  pub fuzz_cov: Bool
+  pub cov_out_path: Str
+  pub cov_meta_path: Str
+  pub freestanding: Bool
+  pub kernel_mode: Bool
+  pub no_simd: Bool
+  pub fast_math: Bool
+  pub no_red_zone: Bool
+  pub link_base: U64
+  pub dylib: Bool
+  pub target_win64: Bool
+  pub frame_sizes_out: RawPtr
+  pub verify_codegen: Bool
+  pub opt_notes: Bool
+  pub opt_notes_json: Bool
+  pub fn_cache_dir: Str
+  pub fn_cache_fp: Str
+  pub fn_cache_trace: Bool
+}
+
+// Resource elements cannot be duplicated. Only shared, managed values
+// need a callback to retain copies and release the old list.
+pub fn list_copy_element(ref p: Program, elem: U32) unsafe -> U32 {
+  if ty_needs_retain(p, elem) { elem } else { 0u32 }
+}
+
+// Index type-specific retain and drop helpers by type id. Zero means unused.
+// Reserve a low bit for pending emission, keeping the label after binding.
+pub struct TypeHelpers {
+  slots: RawPtr
+  requests: RawPtr
+}
+
+impl TypeHelpers {
+  pub fn new(inout a: Arena, count: USize) unsafe -> TypeHelpers {
+    TypeHelpers(slots: arena_calloc(inout a, count * 8usize), requests: ptr_from_int(0usize))
+  }
+
+  // Drop helpers can call user code. Log their first requests so reachability
+  // can visit just the new types. Each slot can enter the log only once:
+  // take() clears the pending bit but keeps the nonzero label.
+  pub fn drops(inout a: Arena, count: USize) unsafe -> TypeHelpers {
+    let ids = arena_alloc(inout a, (count + 1usize) * 4usize)
+    store_u32(ids, 0usize, 0u32)
+    TypeHelpers(slots: arena_calloc(inout a, count * 8usize), requests: ids)
+  }
+
+  pub fn request_count(self) unsafe -> USize {
+    assert !is_null(self.requests)
+    to_usize(load_u32(self.requests, 0usize))
+  }
+
+  pub fn requested_type(self, index: USize) unsafe -> U32 {
+    assert index < self.request_count()
+    load_u32(self.requests, (index + 1usize) * 4usize)
+  }
+
+  @inline(never)
+  pub fn request(self, inout a: Arena, inout labels: CodeLabels, tid: U32) unsafe -> USize {
+    let off = to_usize(tid) * 8usize
+    let word = load_u64(self.slots, off)
+    if word != 0u64 { return to_usize((word >> 1u64) - 1u64) }
+    let label = labels.reserve(inout a, 1usize)
+    store_u64(self.slots, off, ((to_u64(label) + 1u64) << 1u64) | 1u64)
+    if !is_null(self.requests) {
+      let count = load_u32(self.requests, 0usize) + 1u32
+      store_u32(self.requests, to_usize(count) * 4usize, tid)
+      store_u32(self.requests, 0usize, count)
+    }
+    label
+  }
+
+  // Type ids start at one. Slot zero holds the single range visitor
+  // shared by all element types when the program needs one.
+  pub fn range_label(self, inout a: Arena, inout labels: CodeLabels) unsafe -> USize {
+    self.request(inout a, inout labels, 0u32)
+  }
+
+  pub fn take_range(self) unsafe -> (Bool, USize) {
+    self.take(0u32)
+  }
+
+  pub fn take(self, tid: U32) unsafe -> (Bool, USize) {
+    let off = to_usize(tid) * 8usize
+    let word = load_u64(self.slots, off)
+    if (word & 1u64) == 0u64 { return (false, 0usize) }
+    store_u64(self.slots, off, word - 1u64)
+    (true, to_usize((word >> 1u64) - 1u64))
+  }
+}
+
+// Delayed helpers are identified by a label and two payload words. The
+// two native backends use identical records for sort callbacks, closure
+// destructors, spawn thunks and vtables. Most programs need none of them.
+const DEFERRED_STRIDE: USize = 16usize
+
+pub struct DeferredLabels {
+  items: RawPtr
+  pub len: USize
+  cap: USize
+}
+
+impl DeferredLabels {
+  pub fn new() unsafe -> DeferredLabels {
+    DeferredLabels(items: ptr_from_int(0usize), len: 0usize, cap: 0usize)
+  }
+
+  pub fn add(inout self, inout a: Arena, label: USize, first: U32, second: U32) unsafe -> Unit {
+    if self.len == self.cap {
+      let cap = if self.cap == 0usize { 4usize } else { self.cap * 2usize }
+      let items = arena_alloc(inout a, cap * DEFERRED_STRIDE)
+      if self.len > 0usize { memcpy_raw(items, self.items, self.len * DEFERRED_STRIDE) }
+      self.items = items
+      self.cap = cap
+    }
+    let off = self.len * DEFERRED_STRIDE
+    store_u64(self.items, off, to_u64(label))
+    store_u32(self.items, off + 8usize, first)
+    store_u32(self.items, off + 12usize, second)
+    self.len += 1usize
+  }
+
+  pub fn get(ref self, i: USize) unsafe -> (USize, U32, U32) {
+    let off = i * DEFERRED_STRIDE
+    (to_usize(load_u64(self.items, off)), load_u32(self.items, off + 8usize), load_u32(self.items, off + 12usize))
+  }
+
+  pub fn intern(inout self, inout a: Arena, inout labels: CodeLabels, first: U32, second: U32) unsafe -> USize {
+    for i in 0usize..self.len {
+      let (label, x, y) = self.get(i)
+      if first == x && second == y { return label }
+    }
+    let label = labels.reserve(inout a, 1usize)
+    self.add(inout a, label, first, second)
+    label
+  }
+}
+
+// Each entry covers a range of method symbols. The two words immediately
+// before that range are the concrete type and trait used to look it up.
+// Resolve the slots once, so reachability and emission use the same targets.
+pub struct VTables {
+  pub entries: DeferredLabels
+  pub methods: U32Vec
+}
+
+impl VTables {
+  pub fn new() unsafe -> VTables {
+    VTables(entries: DeferredLabels.new(), methods: U32Vec(ptr: ptr_from_int(0usize), len: 0usize, cap: 0usize))
+  }
+
+  pub fn intern(inout self, inout a: Arena, inout labels: CodeLabels, ref p: Program, ty: U32, trait_sid: U32) unsafe -> USize {
+    for i in 0usize..self.entries.len {
+      let (label, first, _) = self.entries.get(i)
+      let key = to_usize(first) - 2usize
+      if u32vec_get(self.methods, key) == ty && u32vec_get(self.methods, key + 1usize) == trait_sid { return label }
+    }
+    u32vec_push(inout a, inout self.methods, ty)
+    u32vec_push(inout a, inout self.methods, trait_sid)
+    let first = self.methods.len
+    for mi in 0u32..p.meth_count {
+      let me = meth_get(p, mi)
+      if me.target_ty == 0u32 && me.target_gen_sym == 0u32 && me.trait_sym_id == trait_sid && me.name_sym != 0u32 {
+        let slot = first + to_usize(me.trait_arg0)
+        while self.methods.len <= slot { u32vec_push(inout a, inout self.methods, 0u32) }
+        if u32vec_get(self.methods, slot) == 0u32 { u32vec_set(self.methods, slot, me.name_sym) }
+      }
+    }
+    for i in first..self.methods.len {
+      let name = u32vec_get(self.methods, i)
+      if name != 0u32 { u32vec_set(self.methods, i, meth_find_trait(p, ty, trait_sid, name)) }
+    }
+    let label = labels.reserve(inout a, 1usize)
+    (inout self.entries).add(inout a, label, to_u32(first), to_u32(self.methods.len - first))
+    label
+  }
+}
+
+/* Identifier and field syntax also represents computed values. In
+   particular, a named function denotes a thunk and null environment,
+   never a local slot. Materialize the pair when it is borrowed. */
+pub fn borrow_has_storage(flags: U32) -> Bool {
+  (flags & (MF_CONST_EVAL | MF_ENUM_CTOR | MF_PROP_METHOD | MF_FN_REF)) == 0u32
+}
+
+/* Native inlining temporarily assigns caller frame slots to callee locals.
+   Clear these offsets before another expansion or a standalone emission. */
+fn reset_pat_local_offs(ref ast: Ast, ref p: Program, pid: U32) unsafe -> Unit {
+  if pid == 0u32 {
+    return
+  }
+  let pn = ast_get(ast, pid)
+  if pn.kind == NK_PAT_BIND {
+    let sid = meta_get(p, pid).sym_id
+    if sid != 0u32 {
+      sym_set_stack_off(p, sid, 0i32)
+    }
+    return
+  }
+  if pn.kind == NK_PAT_TUPLE || pn.kind == NK_PAT_OR {
+    let sc = ast_list_len(ast, pn.a)
+    var i: USize = 0usize
+    while i < sc {
+      reset_pat_local_offs(ast, p, ast_list_item(ast, pn.a, i))
+      i += 1usize
+    }
+    return
+  }
+  if pn.kind == NK_PAT_VAR {
+    let fc = ast_list_len(ast, pn.a)
+    var i: USize = 0usize
+    while i < fc {
+      let pfn = ast_get(ast, ast_list_item(ast, pn.a, i))
+      reset_pat_local_offs(ast, p, pfn.a)
+      i += 1usize
+    }
+  }
+}
+
+pub fn reset_inline_local_offs(ref ast: Ast, ref p: Program, nid: U32) unsafe -> Unit {
+  if nid == 0u32 {
+    return
+  }
+  let n = ast_get(ast, nid)
+  if n.kind == NK_FN_BODY {
+    let sc = ast_list_len(ast, n.b)
+    var i: USize = 0usize
+    while i < sc {
+      reset_inline_local_offs(ast, p, ast_list_item(ast, n.b, i))
+      i += 1usize
+    }
+    return
+  }
+  if n.kind == NK_EX_BLOCK {
+    let sc = ast_list_len(ast, n.a)
+    var i: USize = 0usize
+    while i < sc {
+      reset_inline_local_offs(ast, p, ast_list_item(ast, n.a, i))
+      i += 1usize
+    }
+    return
+  }
+  if n.kind == NK_ST_LET {
+    reset_pat_local_offs(ast, p, n.a)
+    reset_inline_local_offs(ast, p, n.c)
+    return
+  }
+  if n.kind == NK_ST_VAR {
+    let sid = meta_get(p, nid).sym_id
+    if sid != 0u32 {
+      sym_set_stack_off(p, sid, 0i32)
+    }
+    reset_inline_local_offs(ast, p, n.c)
+    return
+  }
+  if n.kind == NK_EX_FOR {
+    reset_pat_local_offs(ast, p, n.a)
+    reset_inline_local_offs(ast, p, n.b)
+    reset_inline_local_offs(ast, p, n.c)
+    return
+  }
+  if n.kind == NK_EX_IF {
+    reset_inline_local_offs(ast, p, n.a)
+    reset_inline_local_offs(ast, p, n.b)
+    reset_inline_local_offs(ast, p, n.c)
+    return
+  }
+  if n.kind == NK_ST_EXPR || n.kind == NK_ST_RET || n.kind == NK_EX_UNSAFE {
+    reset_inline_local_offs(ast, p, n.a)
+    return
+  }
+  if n.kind == NK_ST_ASSIGN || n.kind == NK_EX_BINARY {
+    reset_inline_local_offs(ast, p, n.a)
+    reset_inline_local_offs(ast, p, n.b)
+    return
+  }
+  if n.kind == NK_EX_RANGE {
+    reset_inline_local_offs(ast, p, n.a)
+    reset_inline_local_offs(ast, p, n.b)
+    if n.c != 0u32 { reset_inline_local_offs(ast, p, n.c) }
+    return
+  }
+}
+
+pub fn alloc_pat_locals(ref ast: Ast, ref p: Program, inline_depth: U32, inout frame_used: U32, pid: U32) unsafe -> Unit {
+  if pid == 0u32 {
+    return
+  }
+  let pn = ast_get(ast, pid)
+  if pn.kind == NK_PAT_BIND {
+    let sid = meta_get(p, pid).sym_id
+    if sid != 0u32 && (inline_depth > 0u32 || sym_get_stack_off(p, sid) == 0i32) {
+      let ti = ty_get(p, sym_get(p, sid).ty_id)
+      sym_set_stack_off(p, sid, reserve_frame_slot(inout frame_used, ti.size, ti.align))
+    }
+    return
+  }
+  if pn.kind == NK_PAT_TUPLE || pn.kind == NK_PAT_OR {
+    let sc = ast_list_len(ast, pn.a)
+    var i: USize = 0usize
+    while i < sc {
+      alloc_pat_locals(ast, p, inline_depth, inout frame_used, ast_list_item(ast, pn.a, i))
+      i += 1usize
+    }
+    return
+  }
+  if pn.kind == NK_PAT_VAR {
+    let fc = ast_list_len(ast, pn.a)
+    var i: USize = 0usize
+    while i < fc {
+      let pfn = ast_get(ast, ast_list_item(ast, pn.a, i))
+      alloc_pat_locals(ast, p, inline_depth, inout frame_used, pfn.a)
+      i += 1usize
+    }
+  }
+}
+
+fn pattern_binding(ref ast: Ast, ref p: Program, pid: U32) unsafe -> U32 {
+  if pid == 0u32 || ast_get(ast, pid).kind != NK_PAT_BIND { return 0u32 }
+  meta_get(p, pid).sym_id
+}
+
+// next() owns its Option until the next iteration. A plain binding can
+// use that payload directly. Destructuring still needs distinct locals.
+pub fn bind_iterator_payload(ref ast: Ast, ref p: Program, pid: U32, off: I32) unsafe -> Unit {
+  let sid = pattern_binding(ast, p, pid)
+  if sid != 0u32 && sym_get_stack_off(p, sid) == 0i32 {
+    sym_set_stack_off(p, sid, off)
+  }
+}
+
+// A whole owned value needs a single drop on the new binding. Patterns
+// that only select part of a managed value still retain the selected fields.
+pub fn moves_whole_value(ref ast: Ast, ref p: Program, pid: U32, sty: U32) unsafe -> Bool {
+  if ty_get(p, sty).tclass == CLASS_RESOURCE { return true }
+  let sid = pattern_binding(ast, p, pid)
+  sid != 0u32 && sym_get(p, sid).ty_id == sty && ty_needs_drop(p, sty)
+}
+
+/* Lists and arrays copy each element into the loop binding. A simple
+   binding can receive the copy directly. Destructuring needs the whole
+   element until all subpatterns have read it. */
+pub fn alloc_indexed_element(ref ast: Ast, ref p: Program, inline_depth: U32, inout frame_used: U32, pid: U32, elem_ty: U32) unsafe -> I32 {
+  alloc_pat_locals(ast, p, inline_depth, inout frame_used, pid)
+  let sid = pattern_binding(ast, p, pid)
+  if sid != 0u32 { return sym_get_stack_off(p, sid) }
+  let ti = ty_get(p, elem_ty)
+  reserve_frame_slot(inout frame_used, ti.size, ti.align)
+}
+
+/* Store the node and frame offset together in capture order. Nested old()
+   values must be available before emitting their enclosing expression.
+   Reuse the vector across functions, growing it only as needed. */
+pub fn find_old_slot(ref slots: U32Vec, nid: U32) unsafe -> U32 {
+  var i = 0usize
+  while i < slots.len {
+    if u32vec_get(slots, i) == nid {
+      return u32vec_get(slots, i + 1usize)
+    }
+    i += 2usize
+  }
+  0u32
+}
+
+fn collect_old(inout a: Arena, ref ast: Ast, inout slots: U32Vec, nid: U32) unsafe -> Unit {
+  if nid == 0u32 { return }
+  let n = ast_get(ast, nid)
+  if n.kind == NK_EX_OLD {
+    collect_old(inout a, ast, inout slots, n.a)
+    u32vec_push(inout a, inout slots, nid)
+    u32vec_push(inout a, inout slots, 0u32)
+  } else if n.kind == NK_EX_CALL {
+    collect_old(inout a, ast, inout slots, n.a)
+    let ac = ast_list_len(ast, n.b)
+    var i: USize = 0usize
+    while i < ac {
+      collect_old(inout a, ast, inout slots, ast_get(ast, ast_list_item(ast, n.b, i)).a)
+      i += 1usize
+    }
+  } else if n.kind == NK_EX_BINARY || n.kind == NK_EX_RANGE || n.kind == NK_EX_INDEX || n.kind == NK_EX_ELSE || n.kind == NK_EX_ARRAY_REP || n.kind == NK_ST_ASSIGN {
+    collect_old(inout a, ast, inout slots, n.a)
+    collect_old(inout a, ast, inout slots, n.b)
+    if n.kind == NK_EX_RANGE && n.c != 0u32 { collect_old(inout a, ast, inout slots, n.c) }
+  } else if n.kind == NK_EX_UNARY || n.kind == NK_EX_FIELD || n.kind == NK_EX_TRY || n.kind == NK_EX_FMT || n.kind == NK_EX_INOUT_P || n.kind == NK_EX_UNSAFE || n.kind == NK_EX_TURBO {
+    collect_old(inout a, ast, inout slots, n.a)
+  } else if n.kind == NK_EX_TUPLE || n.kind == NK_EX_ARRAY || n.kind == NK_EX_BLOCK {
+    let count = ast_list_len(ast, n.a)
+    var i = 0usize
+    while i < count {
+      collect_old(inout a, ast, inout slots, ast_list_item(ast, n.a, i))
+      i += 1usize
+    }
+  } else if n.kind == NK_EX_IF {
+    collect_old(inout a, ast, inout slots, n.a)
+    collect_old(inout a, ast, inout slots, n.b)
+    collect_old(inout a, ast, inout slots, n.c)
+  } else if n.kind == NK_EX_MATCH {
+    collect_old(inout a, ast, inout slots, n.a)
+    let ac = ast_list_len(ast, n.b)
+    var i: USize = 0usize
+    while i < ac {
+      let arm = ast_get(ast, ast_list_item(ast, n.b, i))
+      collect_old(inout a, ast, inout slots, arm.b)
+      collect_old(inout a, ast, inout slots, arm.c)
+      i += 1usize
+    }
+  } else if n.kind == NK_ST_LET || n.kind == NK_ST_VAR {
+    collect_old(inout a, ast, inout slots, n.c)
+  } else if n.kind == NK_ST_EXPR || n.kind == NK_ST_RET {
+    collect_old(inout a, ast, inout slots, n.a)
+  }
+}
+
+/* Determine the contract list and whether any postconditions remain once,
+   before emitting the body. Early returns can then skip repeated AST scans. */
+pub fn plan_contracts(inout a: Arena, ref ast: Ast, ref p: Program, ref item: Node, inout slots: U32Vec, inout ensures_list: U32) unsafe -> U32 {
+  if item.kind == NK_TEST || item.kind == NK_EX_CLOS || item.b == 0u32 { return 0u32 }
+  let contracts_list = ast_get(ast, item.b).a
+  if contracts_list == 0u32 { return 0u32 }
+  let cc = ast_list_len(ast, contracts_list)
+  if cc == 0usize { return 0u32 }
+  var i: USize = 0usize
+  while i < cc {
+    let cid = ast_list_item(ast, contracts_list, i)
+    let cn = ast_get(ast, cid)
+    if cn.flags == CONTRACT_ENSURES && (meta_get(p, cid).flags & MF_CONTRACT_PROVED) == 0u32 {
+      ensures_list = contracts_list
+      collect_old(inout a, ast, inout slots, cn.a)
+    }
+    i += 1usize
+  }
+  contracts_list
+}
+
+/* A move binds a resource to a symbol or leaves it for cleanup (sid == 0).
+   Keep offsets relative to the source so native and Wasm frames can use
+   their own addressing conventions. Both immediate and deferred cleanup
+   must visit the same fields in declaration order. */
+fn add_move(inout a: Arena, inout moves: U32Vec, sid: U32, offset: U32, ty: U32) unsafe -> Unit {
+  u32vec_push(inout a, inout moves, sid)
+  u32vec_push(inout a, inout moves, offset)
+  u32vec_push(inout a, inout moves, ty)
+}
+
+pub fn collect_moves(inout a: Arena, ref ast: Ast, ref p: Program, inout moves: U32Vec, pid: U32, offset: U32, sty: U32) unsafe -> Unit {
+  if !ty_needs_drop(p, sty) {
+    return
+  }
+  if pid == 0u32 {
+    add_move(inout a, inout moves, 0u32, offset, sty)
+    return
+  }
+  let pn = ast_get(ast, pid)
+  if pn.kind == NK_PAT_BIND {
+    add_move(inout a, inout moves, meta_get(p, pid).sym_id, offset, sty)
+    return
+  }
+  if pn.kind == NK_PAT_TUPLE {
+    let sti = ty_get(p, sty)
+    let sc = ast_list_len(ast, pn.a)
+    var i: USize = 0usize
+    while i < sc {
+      let et = u32vec_get(p.tuple_extra, to_usize(sti.a) + i * 2usize)
+      let eo = u32vec_get(p.tuple_extra, to_usize(sti.a) + i * 2usize + 1usize)
+      collect_moves(inout a, ast, p, inout moves, ast_list_item(ast, pn.a, i), offset + eo, et)
+      i += 1usize
+    }
+    return
+  }
+  if pn.kind == NK_PAT_OR {
+    if ast_list_len(ast, pn.a) > 0usize {
+      collect_moves(inout a, ast, p, inout moves, ast_list_item(ast, pn.a, 0usize), offset, sty)
+    } else {
+      add_move(inout a, inout moves, 0u32, offset, sty)
+    }
+    return
+  }
+  if pn.kind == NK_PAT_VAR {
+    let sti = ty_get(p, sty)
+    let vidx = meta_get(p, pid).aux1
+    let vi = var_get(p, sti.a + vidx)
+    if vi.field_count == 0u32 {
+      if (sti.flags & TF_HAS_DROP) != 0u32 {
+        add_move(inout a, inout moves, 0u32, offset, sty)
+      }
+      return
+    }
+    let pc = ast_list_len(ast, pn.a)
+    var fi: U32 = 0u32
+    while fi < vi.field_count {
+      let fld = field_get(p, vi.fields_start + fi)
+      var sub_pid: U32 = 0u32
+      if vi.is_named != 0u32 {
+        var pi: USize = 0usize
+        while pi < pc {
+          let pfn = ast_get(ast, ast_list_item(ast, pn.a, pi))
+          if pfn.sym == fld.name_sym {
+            sub_pid = pfn.a
+            break
+          }
+          pi += 1usize
+        }
+      } else if to_usize(fi) < pc {
+        sub_pid = ast_get(ast, ast_list_item(ast, pn.a, to_usize(fi))).a
+      }
+      collect_moves(inout a, ast, p, inout moves, sub_pid, offset + fld.offset, fld.ty_id)
+      fi += 1u32
+    }
+    return
+  }
+  add_move(inout a, inout moves, 0u32, offset, sty)
+}

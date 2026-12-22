@@ -2179,10 +2179,18 @@ def test_gui_primitives_and_glyph_cache(sweat_bin, td):
     print("\n=== 8. GUI 2D Primitives (Rounded Rect, Stroke, Line, Clipped Blit) & GlyphCache ===")
     src = f'''module test_gui_glyph_cache
 use std.image (Image, rgba)
-use std.font (Font, GlyphCache)
+use std.font (Font, GlyphBitmap, GlyphCache)
 use std.fs (read_to_string)
 use std.io (println)
-use std.rt (heap_live_count)
+use std.rt (heap_alloc_count, heap_live_count, to_u32)
+
+fn same_bitmap(ref a: GlyphBitmap, ref b: GlyphBitmap) -> Bool {{
+  if a.width != b.width || a.height != b.height {{ return false }}
+  if a.bearing_x != b.bearing_x || a.bearing_y != b.bearing_y {{ return false }}
+  if a.advance_x != b.advance_x || a.alpha.len() != b.alpha.len() {{ return false }}
+  for i in 0usize..a.alpha.len() {{ if a.alpha[i] != b.alpha[i] {{ return false }} }}
+  true
+}}
 
 fn run_gui() io fails String -> Unit {{
   var canvas = Image.new_rgba(128u32, 96u32, rgba(20u8, 24u8, 32u8, 255u8))
@@ -2219,6 +2227,43 @@ fn run_gui() io fails String -> Unit {{
   assert adv2 > 5.0f32
   (inout cache).clear()
   assert cache.len() == 0usize && cache.hits() == 0u64 && cache.misses() == 0u64
+
+  // Near sizes and font-local glyph IDs must have distinct entries.
+  let mono_data = read_to_string("{MONO_FONT}") else {{ fail "read second font failed" }}
+  let mono = Font.from_bytes(mono_data.as_bytes())?
+  let gid = font.glyph_id(87u32)
+  assert gid > 0u32 && gid < to_u32(mono.num_glyphs())
+  let first = cache.get_or_rasterize(font, gid, 16.0f32)?
+  let near = cache.get_or_rasterize(font, gid, 16.02f32)?
+  assert same_bitmap(near, font.rasterize_glyph(gid, 16.02f32)?)
+  assert cache.len() == 2usize && cache.misses() == 2u64
+  let before = heap_alloc_count()
+  assert same_bitmap(first, cache.get_or_rasterize(font, gid, 16.0f32)?)
+  assert cache.hits() == 1u64 && heap_alloc_count() == before
+  var copy = cache
+  let other = cache.get_or_rasterize(mono, gid, 16.0f32)?
+  assert same_bitmap(other, mono.rasterize_glyph(gid, 16.0f32)?)
+  assert cache.misses() == 3u64 && cache.len() == 1usize
+  assert same_bitmap(first, copy.get_or_rasterize(font, gid, 16.0f32)?)
+  assert copy.len() == 2usize && copy.hits() == 2u64
+  match cache.get_or_rasterize(font, gid, 0.0f32) {{
+    .ok(_) {{ fail "invalid size accepted" }}
+    .err(_) {{}}
+  }}
+  assert same_bitmap(other, cache.get_or_rasterize(mono, gid, 16.0f32)?)
+  assert cache.hits() == 2u64
+  // A cache hit does not change FIFO eviction order.
+  var fifo = GlyphCache.new(2usize)
+  for id in [1u32, 2u32, 1u32, 3u32, 2u32, 1u32] {{
+    let _ = fifo.get_or_rasterize(font, id, 14.0f32)?
+  }}
+  assert fifo.hits() == 2u64 && fifo.misses() == 4u64
+  var single = GlyphCache.new(1usize)
+  for id in [1u32, 2u32, 3u32, 2u32, 2u32] {{
+    let bm = single.get_or_rasterize(font, id, 14.0f32)?
+    assert same_bitmap(bm, font.rasterize_glyph(id, 14.0f32)?)
+  }}
+  assert single.hits() == 1u64 && single.misses() == 4u64
 }}
 
 fn main() io fails String -> Unit {{

@@ -1,8 +1,8 @@
 module sweatc.x64
 
-use std.rt (load_u8, load_u32, load_u64, store_u8, store_u32, store_u64, to_int, to_i32, to_u8, to_u32, to_u64, to_usize, wrapping_add, wrapping_mul)
+use std.rt (load_u8, load_u32, load_u64, store_u8, store_u32, store_u64, to_int, to_i32, to_u8, to_u32, to_u64, to_usize, wrapping_add, wrapping_mul, ctz, rotr)
 use sweatc.sys (ptr_add)
-use sweatc.mem (Str, Arena, ByteBuf, str_eq, memcpy_raw, fast_hash64, arena_alloc, arena_calloc, bbuf_new, bbuf_push, bbuf_append, bbuf_u32_le, bbuf_u64_le, bbuf_patch_u32)
+use sweatc.mem (Str, Arena, ByteBuf, CodeLabels, str_eq, memcpy_raw, fast_hash64, arena_alloc, arena_calloc, bbuf_new, bbuf_push, bbuf_append, bbuf_reserve, bbuf_u32_le, bbuf_u64_le, bbuf_patch_u32)
 
 /* Registers */
 pub const RAX: U32 = 0u32
@@ -59,16 +59,19 @@ pub const XMM14: U32 = 14u32
 pub const XMM15: U32 = 15u32
 
 pub const FIXUP_CODE_REL32: U32 = 0u32
+pub const FIXUP_CANCELLED: U32 = 99u32
 pub const FIXUP_RODATA_RIP32: U32 = 1u32
 pub const FIXUP_BSS_RIP32: U32 = 2u32
 pub const FIXUP_EXT_PLT32: U32 = 3u32
 pub const FIXUP_CUSTOM_RIP32: U32 = 4u32
 pub const FIXUP_WIN_IAT_RIP32: U32 = 5u32
 pub const FIXUP_WIN_GLOB_RIP32: U32 = 6u32
+// Resolved within x64_relax_function, before caching or linking the body.
+const FIXUP_LOCAL_TABLE: U32 = 7u32
 
-/* Label entry = 16 bytes: offset (u64@0), defined (u32@8), pad (u32@12) */
-const LBL_STRIDE: USize = 16usize
-/* Fixup entry = 32 bytes: kind (u32@0), pad@4, patch_off (u64@8), next_rip (u64@16), target (u64@24) */
+/* Fixup entry = 32 bytes: kind (u32@0), short branch opcode (u8@4),
+   bytes saved (u8@5), table width (u8@6), patch_off (u64@8), next_rip (u64@16), target (u64@24).
+   Calls, addresses and jump table entries have no short opcode. */
 pub const FIX_STRIDE: USize = 32usize
 /* Rodata dedup hash bucket = 16 bytes: used_plus_1_len (u64@0), off (u64@8) -> 0 means empty */
 const ROBUCKET_STRIDE: USize = 16usize
@@ -76,9 +79,7 @@ const ROBUCKET_STRIDE: USize = 16usize
 pub struct X64Asm {
   pub code: ByteBuf
   pub rodata: ByteBuf
-  pub labels_ptr: RawPtr
-  pub label_len: USize
-  pub label_cap: USize
+  pub labels: CodeLabels
   pub fixups_ptr: RawPtr
   pub fixup_len: USize
   pub fixup_cap: USize
@@ -87,18 +88,53 @@ pub struct X64Asm {
   pub ro_ht_used: USize
   pub last_call_end: USize
   pub label_epoch: U64
+  pub local_label_start: USize
   pub peep_enabled: Bool
+  pub relax_enabled: Bool
+  pub place_loops: Bool = false
+  pub code_base_mod32: USize = 0usize
   pub last_mr64_end: USize
   pub last_mr64_disp: I32
   pub last_mr64_src: U32
   pub win64_syscall_lbl_plus1: USize
 }
 
+// A counted loop snapshots its end once. A nonnegative imm32 or a live,
+// unchanged register can serve as that snapshot in both vector and scalar
+// loops. A frame slot is mandatory for every other expression.
+pub struct X64Bound {
+  pub slot: I32
+  pub reg: U32 = RSP
+  pub imm: I32 = -1i32
+}
+
+impl X64Bound {
+  pub fn load(ref self, inout a: Arena, inout x: X64Asm, dst: U32) unsafe {
+    if self.slot != 0i32 {
+      x64_mov_rm64(inout a, inout x, dst, RBP, self.slot)
+    } else if self.imm >= 0i32 {
+      x64_mov_ri32(inout a, inout x, dst, to_u32(self.imm))
+    } else {
+      assert self.reg != RSP
+      x64_mov_rr(inout a, inout x, dst, self.reg)
+    }
+  }
+
+  pub fn compare(ref self, inout a: Arena, inout x: X64Asm, idx: U32) unsafe {
+    if self.imm >= 0i32 {
+      x64_cmp_ri(inout a, inout x, idx, self.imm)
+    } else if self.reg != RSP {
+      x64_cmp_rr(inout a, inout x, idx, self.reg)
+    } else {
+      assert self.slot != 0i32
+      x64_cmp_rm64(inout a, inout x, idx, RBP, self.slot)
+    }
+  }
+}
+
 pub fn x64_new(inout a: Arena) unsafe -> X64Asm {
   let code = bbuf_new(inout a, 65536usize)
   let rodata = bbuf_new(inout a, 8192usize)
-  let lcap: USize = 1024usize
-  let lp = arena_calloc(inout a, lcap * LBL_STRIDE)
   let fcap: USize = 2048usize
   let fp = arena_calloc(inout a, fcap * FIX_STRIDE)
   let hcap: USize = 4096usize
@@ -106,9 +142,7 @@ pub fn x64_new(inout a: Arena) unsafe -> X64Asm {
   X64Asm(
     code: code,
     rodata: rodata,
-    labels_ptr: lp,
-    label_len: 0usize,
-    label_cap: lcap,
+    labels: CodeLabels.new(inout a, 1024usize),
     fixups_ptr: fp,
     fixup_len: 0usize,
     fixup_cap: fcap,
@@ -117,7 +151,9 @@ pub fn x64_new(inout a: Arena) unsafe -> X64Asm {
     ro_ht_used: 0usize,
     last_call_end: 0usize,
     label_epoch: 1u64,
+    local_label_start: 0usize,
     peep_enabled: false,
+    relax_enabled: false,
     last_mr64_end: 0usize,
     last_mr64_disp: 0i32,
     last_mr64_src: 0u32,
@@ -125,29 +161,14 @@ pub fn x64_new(inout a: Arena) unsafe -> X64Asm {
   )
 }
 
+@inline(never)
 pub fn x64_new_label(inout a: Arena, inout x: X64Asm) unsafe -> USize {
-  if x.label_len >= x.label_cap {
-    let ncap = x.label_cap * 2usize
-    let np = arena_calloc(inout a, ncap * LBL_STRIDE)
-    memcpy_raw(np, x.labels_ptr, x.label_len * LBL_STRIDE)
-    x.labels_ptr = np
-    x.label_cap = ncap
-  }
-  let id = x.label_len
-  x.label_len += 1usize
-  let off = id * LBL_STRIDE
-  store_u64(x.labels_ptr, off + 0usize, 0u64)
-  store_u32(x.labels_ptr, off + 8usize, 0u32)
-  id
+  (inout x.labels).reserve(inout a, 1usize)
 }
 
+@inline(never)
 pub fn x64_bind_label(inout x: X64Asm, lbl: USize) unsafe -> Unit {
-  if lbl >= x.label_len {
-    std.rt.panic("x64: invalid label\n")
-  }
-  let off = lbl * LBL_STRIDE
-  store_u64(x.labels_ptr, off + 0usize, to_u64(x.code.len))
-  store_u32(x.labels_ptr, off + 8usize, 1u32)
+  x.labels.bind(lbl, x.code.len)
   x.label_epoch = wrapping_add(x.label_epoch, 1u64)
   x.last_mr64_end = 0usize
 }
@@ -249,6 +270,7 @@ fn add_fixup(inout a: Arena, inout x: X64Asm, kind: U32, patch_off: USize, next_
   }
   let off = x.fixup_len * FIX_STRIDE
   store_u32(x.fixups_ptr, off + 0usize, kind)
+  store_u32(x.fixups_ptr, off + 4usize, 0u32)
   store_u64(x.fixups_ptr, off + 8usize, to_u64(patch_off))
   store_u64(x.fixups_ptr, off + 16usize, to_u64(next_rip))
   store_u64(x.fixups_ptr, off + 24usize, to_u64(target))
@@ -257,8 +279,66 @@ fn add_fixup(inout a: Arena, inout x: X64Asm, kind: U32, patch_off: USize, next_
 
 pub fn x64_cancel_fixup(inout x: X64Asm, idx: USize) unsafe -> Unit {
   if idx < x.fixup_len {
-    store_u32(x.fixups_ptr, idx * FIX_STRIDE, 99u32)
+    store_u32(x.fixups_ptr, idx * FIX_STRIDE, FIXUP_CANCELLED)
   }
+}
+
+// A static PIE whose only writable word is the saved initial RSP can read
+// that address from main's frame instead. Inspect the final references,
+// including cached code, thunks and function pointers. Only _start may
+// reference main; every load of the saved pointer must be in that frame.
+// The two encodings have identical sizes, so no code or metadata moves.
+pub(pkg) fn x64_fold_entry_sp(inout x: X64Asm, start: USize, main: USize, main_end: USize, disp: U32) unsafe -> Bool {
+  if !x.labels.bound(main) || disp < 16u32 || disp > 0x7fffffffu32 { return false }
+  let body = to_usize(x.labels.offset(main))
+  if body <= start || body + 4usize > main_end || main_end > x.code.len { return false }
+  let code = x.code.ptr
+  // push rbp; mov rbp,rsp
+  if load_u32(code, body) != 0xe5894855u32 { return false }
+  var saved = false
+  var called = false
+  for i in 0usize..x.fixup_len {
+    let off = i * FIX_STRIDE
+    let kind = load_u32(x.fixups_ptr, off)
+    if kind != FIXUP_CODE_REL32 && kind != FIXUP_BSS_RIP32 { continue }
+    let target = to_usize(load_u64(x.fixups_ptr, off + 24usize))
+    let po = to_usize(load_u64(x.fixups_ptr, off + 8usize))
+    if kind == FIXUP_CODE_REL32 {
+      if target != main { continue }
+      if called || po <= start || po >= body || load_u8(code, po - 1usize) != 0xe8u8 { return false }
+      called = true
+    } else {
+      if target != 0usize || po < 3usize || po + 4usize > x.code.len || load_u8(code, po - 3usize) != 0x48u8 { return false }
+      if po == start + 3usize {
+        // mov [rip+disp32],rsp
+        if saved || load_u8(code, po - 2usize) != 0x89u8 || load_u8(code, po - 1usize) != 0x25u8 { return false }
+        saved = true
+      } else if (po < body + 3usize || po + 4usize > main_end ||
+                 load_u8(code, po - 2usize) != 0x8bu8 || (load_u8(code, po - 1usize) & 0xc7u8) != 5u8) {
+        return false
+      }
+    }
+  }
+  if !saved || !called { return false }
+  for i in 0usize..x.fixup_len {
+    let off = i * FIX_STRIDE
+    if load_u32(x.fixups_ptr, off) != FIXUP_BSS_RIP32 { continue }
+    let po = to_usize(load_u64(x.fixups_ptr, off + 8usize))
+    if po == start + 3usize {
+      // Replace the unused store with a single seven-byte NOP.
+      store_u8(code, start, 0x0fu8)
+      store_u8(code, start + 1usize, 0x1fu8)
+      store_u8(code, start + 2usize, 0x80u8)
+      bbuf_patch_u32(x.code, po, 0u32)
+    } else {
+      // mov reg,[rip+disp32] -> lea reg,[rbp+disp32]
+      store_u8(code, po - 2usize, 0x8du8)
+      store_u8(code, po - 1usize, load_u8(code, po - 1usize) | 0x80u8)
+      bbuf_patch_u32(x.code, po, disp)
+    }
+    x64_cancel_fixup(inout x, i)
+  }
+  true
 }
 
 pub fn x64_resolve_fixups(inout x: X64Asm, rodata_delta: USize, bss_delta: USize) unsafe -> Unit {
@@ -266,16 +346,16 @@ pub fn x64_resolve_fixups(inout x: X64Asm, rodata_delta: USize, bss_delta: USize
   while i < x.fixup_len {
     let foff = i * FIX_STRIDE
     let kind = load_u32(x.fixups_ptr, foff + 0usize)
-    if kind == 99u32 { i += 1usize; continue }
+    if kind == FIXUP_CANCELLED { i += 1usize; continue }
     let patch_off = to_usize(load_u64(x.fixups_ptr, foff + 8usize))
     let next_rip = to_int(load_u64(x.fixups_ptr, foff + 16usize))
     let target = to_usize(load_u64(x.fixups_ptr, foff + 24usize))
     var rel: Int = 0
     if kind == FIXUP_CODE_REL32 {
-      if target >= x.label_len || load_u32(x.labels_ptr, target * LBL_STRIDE + 8usize) == 0u32 {
+      if !x.labels.bound(target) {
         std.rt.panic("x64: undefined label\n")
       }
-      let loff = to_int(load_u64(x.labels_ptr, target * LBL_STRIDE + 0usize))
+      let loff = to_int(x.labels.offset(target))
       rel = loff - next_rip
     } else if kind == FIXUP_RODATA_RIP32 {
       rel = to_int(rodata_delta + target) - next_rip
@@ -292,15 +372,16 @@ pub fn x64_resolve_fixups_win(inout x: X64Asm, rodata_delta: USize, bss_delta: U
   while i < x.fixup_len {
     let foff = i * FIX_STRIDE
     let kind = load_u32(x.fixups_ptr, foff + 0usize)
+    if kind == FIXUP_CANCELLED { i += 1usize; continue }
     let patch_off = to_usize(load_u64(x.fixups_ptr, foff + 8usize))
     let next_rip = to_int(load_u64(x.fixups_ptr, foff + 16usize))
     let target = to_usize(load_u64(x.fixups_ptr, foff + 24usize))
     var rel: Int = 0
     if kind == FIXUP_CODE_REL32 {
-      if target >= x.label_len || load_u32(x.labels_ptr, target * LBL_STRIDE + 8usize) == 0u32 {
+      if !x.labels.bound(target) {
         std.rt.panic("x64: undefined label\n")
       }
-      let loff = to_int(load_u64(x.labels_ptr, target * LBL_STRIDE + 0usize))
+      let loff = to_int(x.labels.offset(target))
       rel = loff - next_rip
     } else if kind == FIXUP_RODATA_RIP32 {
       rel = to_int(rodata_delta + target) - next_rip
@@ -326,10 +407,10 @@ pub fn x64_resolve_fixups_obj(inout x: X64Asm) unsafe -> Unit {
       let patch_off = to_usize(load_u64(x.fixups_ptr, foff + 8usize))
       let next_rip = to_int(load_u64(x.fixups_ptr, foff + 16usize))
       let target = to_usize(load_u64(x.fixups_ptr, foff + 24usize))
-      if target >= x.label_len || load_u32(x.labels_ptr, target * LBL_STRIDE + 8usize) == 0u32 {
+      if !x.labels.bound(target) {
         std.rt.panic("x64: undefined label\n")
       }
-      let loff = to_int(load_u64(x.labels_ptr, target * LBL_STRIDE + 0usize))
+      let loff = to_int(x.labels.offset(target))
       bbuf_patch_u32(x.code, patch_off, to_u32(loff - next_rip))
     }
     i += 1usize
@@ -468,22 +549,17 @@ pub fn x64_rep_movsb(inout a: Arena, inout x: X64Asm) unsafe -> Unit {
   x.label_epoch = wrapping_add(x.label_epoch, 1u64)
 }
 
-pub fn x64_rep_stosb(inout a: Arena, inout x: X64Asm) unsafe -> Unit {
+pub fn x64_rep_stos(inout a: Arena, inout x: X64Asm, width: U32) unsafe -> Unit {
   c_push(inout a, inout x, 0xf3u8)
-  c_push(inout a, inout x, 0xaau8)
-  x.label_epoch = wrapping_add(x.label_epoch, 1u64)
-}
-
-pub fn x64_rep_stosd(inout a: Arena, inout x: X64Asm) unsafe -> Unit {
-  c_push(inout a, inout x, 0xf3u8)
-  c_push(inout a, inout x, 0xabu8)
-  x.label_epoch = wrapping_add(x.label_epoch, 1u64)
-}
-
-pub fn x64_rep_stosq(inout a: Arena, inout x: X64Asm) unsafe -> Unit {
-  c_push(inout a, inout x, 0xf3u8)
-  c_push(inout a, inout x, 0x48u8)
-  c_push(inout a, inout x, 0xabu8)
+  if width == 2u32 {
+    c_push(inout a, inout x, 0x66u8)
+  } else if width == 8u32 {
+    c_push(inout a, inout x, 0x48u8)
+  } else if width != 1u32 && width != 4u32 {
+    std.rt.panic("x64: invalid store width\n")
+  }
+  let opcode = if width == 1u32 { 0xaau8 } else { 0xabu8 }
+  c_push(inout a, inout x, opcode)
   x.label_epoch = wrapping_add(x.label_epoch, 1u64)
 }
 
@@ -523,14 +599,27 @@ pub fn x64_mov_ri32(inout a: Arena, inout x: X64Asm, dst: U32, imm: U32) unsafe 
     x64_xor32_rr(inout a, inout x, dst, dst)
     return
   }
+  mov_imm32(inout a, inout x, dst, imm)
+}
+
+fn mov_imm32(inout a: Arena, inout x: X64Asm, dst: U32, imm: U32) unsafe {
   emit_rex(inout a, inout x, false, 0u32, 0u32, dst, false)
   c_push(inout a, inout x, to_u8(0xb8u32 + (dst & 7u32)))
   c_u32(inout a, inout x, imm)
 }
 
 pub fn x64_mov_ri64(inout a: Arena, inout x: X64Asm, dst: U32, imm: U64) unsafe -> Unit {
+  if imm == 0u64 {
+    x64_xor32_rr(inout a, inout x, dst, dst)
+    return
+  }
+  x64_mov_ri64_keep_flags(inout a, inout x, dst, imm)
+}
+
+// Between a comparison and CMOV, even zero must be loaded with MOV.
+pub fn x64_mov_ri64_keep_flags(inout a: Arena, inout x: X64Asm, dst: U32, imm: U64) unsafe {
   if imm <= 0xffffffffu64 {
-    x64_mov_ri32(inout a, inout x, dst, to_u32(imm))
+    mov_imm32(inout a, inout x, dst, to_u32(imm))
     return
   }
   let s = to_int(imm)
@@ -546,8 +635,23 @@ pub fn x64_mov_ri64(inout a: Arena, inout x: X64Asm, dst: U32, imm: U64) unsafe 
   c_u64(inout a, inout x, imm)
 }
 
+pub fn x64_forwardable_slot(ref x: X64Asm, disp: I32) -> Bool {
+  x.peep_enabled && x.last_mr64_end != 0usize && x.code.len == x.last_mr64_end && disp == x.last_mr64_disp
+}
+
+// The slot holds the address of a List with drop-free elements.
+// RAX holds the requested maximum length. Only the local header changes.
+pub fn x64_truncate_list(inout a: Arena, inout x: X64Asm, slot: I32) unsafe {
+  let done = x64_new_label(inout a, inout x)
+  x64_mov_rm64(inout a, inout x, RCX, RBP, slot)
+  x64_cmp_rm64(inout a, inout x, RAX, RCX, 8i32)
+  x64_jcc(inout a, inout x, CC_AE, done)
+  x64_mov_mr64(inout a, inout x, RCX, 8i32, RAX)
+  x64_bind_label(inout x, done)
+}
+
 pub fn x64_mov_rm64(inout a: Arena, inout x: X64Asm, dst: U32, base: U32, disp: I32) unsafe -> Unit {
-  if x.peep_enabled && base == RBP && x.last_mr64_end != 0usize && x.code.len == x.last_mr64_end && disp == x.last_mr64_disp {
+  if base == RBP && x64_forwardable_slot(x, disp) {
     if dst == x.last_mr64_src {
       return
     }
@@ -559,10 +663,41 @@ pub fn x64_mov_rm64(inout a: Arena, inout x: X64Asm, dst: U32, base: U32, disp: 
   emit_modrm_mem(inout a, inout x, dst, base, disp)
 }
 
+fn alu64_rm(inout a: Arena, inout x: X64Asm, opcode: U8, reg: U32, base: U32, disp: I32) unsafe {
+  emit_rex(inout a, inout x, true, reg, 0u32, base, false)
+  c_push(inout a, inout x, opcode)
+  emit_modrm_mem(inout a, inout x, reg, base, disp)
+}
+
+pub fn x64_cmp_rm64(inout a: Arena, inout x: X64Asm, reg: U32, base: U32, disp: I32) unsafe -> Unit {
+  alu64_rm(inout a, inout x, 0x3bu8, reg, base, disp)
+}
+
+pub fn x64_addsub_rm64(inout a: Arena, inout x: X64Asm, add: Bool, reg: U32, base: U32, disp: I32) unsafe {
+  let op = if add { 0x03u8 } else { 0x2bu8 }
+  alu64_rm(inout a, inout x, op, reg, base, disp)
+}
+
+pub fn x64_imul_rm64(inout a: Arena, inout x: X64Asm, reg: U32, base: U32, disp: I32) unsafe {
+  emit_rex(inout a, inout x, true, reg, 0u32, base, false)
+  c_push(inout a, inout x, 0x0fu8)
+  c_push(inout a, inout x, 0xafu8)
+  emit_modrm_mem(inout a, inout x, reg, base, disp)
+}
+
+// Read the entire discriminant. The short immediate is sign-extended, so
+// tags from 128 through 255 also need the full four-byte encoding.
+pub fn x64_cmp32_mi(inout a: Arena, inout x: X64Asm, base: U32, disp: I32, imm: U32) unsafe {
+  let short = imm <= 127u32 || imm >= 0xffffff80u32
+  emit_rex(inout a, inout x, false, 0u32, 0u32, base, false)
+  let op = if short { 0x83u8 } else { 0x81u8 }
+  c_push(inout a, inout x, op)
+  emit_modrm_mem(inout a, inout x, 7u32, base, disp)
+  if short { c_push(inout a, inout x, to_u8(imm)) } else { c_u32(inout a, inout x, imm) }
+}
+
 pub fn x64_xor_rm64(inout a: Arena, inout x: X64Asm, dst: U32, base: U32, disp: I32) unsafe -> Unit {
-  emit_rex(inout a, inout x, true, dst, 0u32, base, false)
-  c_push(inout a, inout x, 0x33u8)
-  emit_modrm_mem(inout a, inout x, dst, base, disp)
+  alu64_rm(inout a, inout x, 0x33u8, dst, base, disp)
 }
 
 pub fn x64_mov_mr64(inout a: Arena, inout x: X64Asm, base: U32, disp: I32, src: U32) unsafe -> Unit {
@@ -646,15 +781,16 @@ pub fn x64_movsxd_rm32(inout a: Arena, inout x: X64Asm, dst: U32, base: U32, dis
   emit_modrm_mem(inout a, inout x, dst, base, disp)
 }
 
+// Writing a 32-bit destination also clears its high half.
 pub fn x64_movzx_r64_r8(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
-  emit_rex(inout a, inout x, true, dst, 0u32, src, src >= 4u32)
+  emit_rex(inout a, inout x, false, dst, 0u32, src, src >= 4u32)
   c_push(inout a, inout x, 0x0fu8)
   c_push(inout a, inout x, 0xb6u8)
   emit_modrm_rr(inout a, inout x, dst, src)
 }
 
 pub fn x64_movzx_r64_r16(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
-  emit_rex(inout a, inout x, true, dst, 0u32, src, false)
+  emit_rex(inout a, inout x, false, dst, 0u32, src, false)
   c_push(inout a, inout x, 0x0fu8)
   c_push(inout a, inout x, 0xb7u8)
   emit_modrm_rr(inout a, inout x, dst, src)
@@ -681,6 +817,10 @@ pub fn x64_movsxd_r64_r32(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) u
 }
 
 pub fn x64_lea_rm(inout a: Arena, inout x: X64Asm, dst: U32, base: U32, disp: I32) unsafe -> Unit {
+  if disp == 0i32 {
+    x64_mov_rr(inout a, inout x, dst, base)
+    return
+  }
   emit_rex(inout a, inout x, true, dst, 0u32, base, false)
   c_push(inout a, inout x, 0x8du8)
   emit_modrm_mem(inout a, inout x, dst, base, disp)
@@ -761,6 +901,11 @@ pub fn x64_add_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe ->
 }
 
 pub fn x64_sub_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
+  if dst == src {
+    // r32 - r32 = 0 also zero-extends the upper half with the same flags.
+    x64_sub32_rr(inout a, inout x, dst, src)
+    return
+  }
   alu64_rr(inout a, inout x, 0x29u8, dst, src)
 }
 
@@ -773,6 +918,11 @@ pub fn x64_or_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> 
 }
 
 pub fn x64_xor_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
+  if dst == src {
+    // r32 xor r32 zeroes the full register and sets the same flags as r64.
+    x64_xor32_rr(inout a, inout x, dst, src)
+    return
+  }
   alu64_rr(inout a, inout x, 0x31u8, dst, src)
 }
 
@@ -782,6 +932,23 @@ pub fn x64_cmp_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe ->
 
 pub fn x64_test_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
   alu64_rr(inout a, inout x, 0x85u8, dst, src)
+}
+
+// Only ZF is observed. A small mask needs just the low byte. SPL through
+// DIL require a REX prefix even when its extension bits are all zero.
+pub fn x64_test_mask(inout a: Arena, inout x: X64Asm, reg: U32, mask: U32) unsafe {
+  let byte = mask <= 255u32
+  if reg == RAX {
+    let opcode = if byte { 0xa8u8 } else { 0xa9u8 }
+    c_push(inout a, inout x, opcode)
+  } else {
+    emit_rex(inout a, inout x, false, 0u32, 0u32, reg, byte && reg >= 4u32)
+    let opcode = if byte { 0xf6u8 } else { 0xf7u8 }
+    c_push(inout a, inout x, opcode)
+    emit_modrm_rr(inout a, inout x, 0u32, reg)
+  }
+  if byte { c_push(inout a, inout x, to_u8(mask)) }
+  else { c_u32(inout a, inout x, mask) }
 }
 
 pub fn x64_imul_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
@@ -920,101 +1087,105 @@ pub fn x64_sub8_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -
   emit_modrm_rr(inout a, inout x, src, dst)
 }
 
-/* Immediate ALU 64-bit */
-fn alu64_ri(inout a: Arena, inout x: X64Asm, ext: U32, dst: U32, imm: I32) unsafe -> Unit {
-  emit_rex(inout a, inout x, true, 0u32, 0u32, dst, false)
+// The register-immediate ALU operations share the same group number
+// in 32 and 64 bits. Prefer a sign-extended byte, then the accumulator
+// form (no ModRM byte) for EAX/RAX and a full immediate.
+fn alu_ri(inout a: Arena, inout x: X64Asm, wide: Bool, ext: U32, dst: U32, imm: I32) unsafe {
+  // TEST preserves the value and sets all flags used by our branches
+  // (AF is undefined). A writing 32-bit operation must still zero-extend.
+  let identity = ((imm == 0i32 && (ext == 0u32 || ext == 1u32 || ext == 5u32 || ext == 6u32)) ||
+                  (imm == -1i32 && ext == 4u32))
+  if (ext == 7u32 && imm == 0i32) || (wide && identity) {
+    emit_rex(inout a, inout x, wide, dst, 0u32, dst, false)
+    c_push(inout a, inout x, 0x85u8)
+    emit_modrm_rr(inout a, inout x, dst, dst)
+    return
+  }
+  emit_rex(inout a, inout x, wide, 0u32, 0u32, dst, false)
   if imm >= -128i32 && imm <= 127i32 {
     c_push(inout a, inout x, 0x83u8)
     emit_modrm_rr(inout a, inout x, ext, dst)
     c_push(inout a, inout x, to_u8(imm))
+    return
+  }
+  if dst == RAX {
+    c_push(inout a, inout x, to_u8(5u32 | (ext << 3u32)))
   } else {
     c_push(inout a, inout x, 0x81u8)
     emit_modrm_rr(inout a, inout x, ext, dst)
-    c_u32(inout a, inout x, to_u32(imm))
   }
+  c_u32(inout a, inout x, to_u32(imm))
 }
 
 pub fn x64_add_ri(inout a: Arena, inout x: X64Asm, dst: U32, imm: I32) unsafe -> Unit {
-  alu64_ri(inout a, inout x, 0u32, dst, imm)
+  alu_ri(inout a, inout x, true, 0u32, dst, imm)
 }
 
 pub fn x64_and_ri(inout a: Arena, inout x: X64Asm, dst: U32, imm: I32) unsafe -> Unit {
-  alu64_ri(inout a, inout x, 4u32, dst, imm)
+  // A nonnegative mask clears the high bits and the sign flag at either width.
+  alu_ri(inout a, inout x, imm < 0i32, 4u32, dst, imm)
 }
 
 pub fn x64_sub_ri(inout a: Arena, inout x: X64Asm, dst: U32, imm: I32) unsafe -> Unit {
-  alu64_ri(inout a, inout x, 5u32, dst, imm)
+  alu_ri(inout a, inout x, true, 5u32, dst, imm)
 }
 
 pub fn x64_xor_ri(inout a: Arena, inout x: X64Asm, dst: U32, imm: I32) unsafe -> Unit {
-  alu64_ri(inout a, inout x, 6u32, dst, imm)
+  alu_ri(inout a, inout x, true, 6u32, dst, imm)
 }
 
 pub fn x64_cmp_ri(inout a: Arena, inout x: X64Asm, dst: U32, imm: I32) unsafe -> Unit {
-  alu64_ri(inout a, inout x, 7u32, dst, imm)
+  alu_ri(inout a, inout x, true, 7u32, dst, imm)
+}
+
+// Add or subtract a boolean held in CF. Both ADC and SBB set OF and CF
+// for the checked update, including when the increment is zero.
+pub fn x64_count_carry(inout a: Arena, inout x: X64Asm, dst: U32, add: Bool, invert: Bool) unsafe {
+  if invert { c_push(inout a, inout x, 0xf5u8) } // CMC
+  let op = if add { 2u32 } else { 3u32 }
+  alu_ri(inout a, inout x, true, op, dst, 0i32)
+}
+
+fn shift_ri(inout a: Arena, inout x: X64Asm, wide: Bool, op: U32, dst: U32, cnt: U8) unsafe {
+  // A 32-bit shift by zero still clears the upper half of the register.
+  if wide && cnt == 0u8 { return }
+  emit_rex(inout a, inout x, wide, 0u32, 0u32, dst, false)
+  let opcode = if cnt == 1u8 { 0xd1u8 } else { 0xc1u8 }
+  c_push(inout a, inout x, opcode)
+  emit_modrm_rr(inout a, inout x, op, dst)
+  if cnt != 1u8 { c_push(inout a, inout x, cnt) }
 }
 
 pub fn x64_shl_ri(inout a: Arena, inout x: X64Asm, dst: U32, cnt: U8) unsafe -> Unit {
-  emit_rex(inout a, inout x, true, 0u32, 0u32, dst, false)
-  c_push(inout a, inout x, 0xc1u8)
-  emit_modrm_rr(inout a, inout x, 4u32, dst)
-  c_push(inout a, inout x, cnt)
+  shift_ri(inout a, inout x, true, 4u32, dst, cnt)
 }
 
 pub fn x64_shr_ri(inout a: Arena, inout x: X64Asm, dst: U32, cnt: U8) unsafe -> Unit {
-  emit_rex(inout a, inout x, true, 0u32, 0u32, dst, false)
-  c_push(inout a, inout x, 0xc1u8)
-  emit_modrm_rr(inout a, inout x, 5u32, dst)
-  c_push(inout a, inout x, cnt)
+  shift_ri(inout a, inout x, true, 5u32, dst, cnt)
 }
 
 pub fn x64_sar_ri(inout a: Arena, inout x: X64Asm, dst: U32, cnt: U8) unsafe -> Unit {
-  emit_rex(inout a, inout x, true, 0u32, 0u32, dst, false)
-  c_push(inout a, inout x, 0xc1u8)
-  emit_modrm_rr(inout a, inout x, 7u32, dst)
-  c_push(inout a, inout x, cnt)
-}
-
-fn alu32_ri(inout a: Arena, inout x: X64Asm, ext: U32, dst: U32, imm: I32) unsafe -> Unit {
-  emit_rex(inout a, inout x, false, 0u32, 0u32, dst, false)
-  if imm >= -128i32 && imm <= 127i32 {
-    c_push(inout a, inout x, 0x83u8)
-    emit_modrm_rr(inout a, inout x, ext, dst)
-    c_push(inout a, inout x, to_u8(imm))
-  } else {
-    c_push(inout a, inout x, 0x81u8)
-    emit_modrm_rr(inout a, inout x, ext, dst)
-    c_u32(inout a, inout x, to_u32(imm))
-  }
+  shift_ri(inout a, inout x, true, 7u32, dst, cnt)
 }
 
 pub fn x64_add32_ri(inout a: Arena, inout x: X64Asm, dst: U32, imm: I32) unsafe -> Unit {
-  alu32_ri(inout a, inout x, 0u32, dst, imm)
+  alu_ri(inout a, inout x, false, 0u32, dst, imm)
 }
 
 pub fn x64_sub32_ri(inout a: Arena, inout x: X64Asm, dst: U32, imm: I32) unsafe -> Unit {
-  alu32_ri(inout a, inout x, 5u32, dst, imm)
+  alu_ri(inout a, inout x, false, 5u32, dst, imm)
 }
 
 pub fn x64_shl32_ri(inout a: Arena, inout x: X64Asm, dst: U32, cnt: U8) unsafe -> Unit {
-  emit_rex(inout a, inout x, false, 0u32, 0u32, dst, false)
-  c_push(inout a, inout x, 0xc1u8)
-  emit_modrm_rr(inout a, inout x, 4u32, dst)
-  c_push(inout a, inout x, cnt)
+  shift_ri(inout a, inout x, false, 4u32, dst, cnt)
 }
 
 pub fn x64_shr32_ri(inout a: Arena, inout x: X64Asm, dst: U32, cnt: U8) unsafe -> Unit {
-  emit_rex(inout a, inout x, false, 0u32, 0u32, dst, false)
-  c_push(inout a, inout x, 0xc1u8)
-  emit_modrm_rr(inout a, inout x, 5u32, dst)
-  c_push(inout a, inout x, cnt)
+  shift_ri(inout a, inout x, false, 5u32, dst, cnt)
 }
 
 pub fn x64_sar32_ri(inout a: Arena, inout x: X64Asm, dst: U32, cnt: U8) unsafe -> Unit {
-  emit_rex(inout a, inout x, false, 0u32, 0u32, dst, false)
-  c_push(inout a, inout x, 0xc1u8)
-  emit_modrm_rr(inout a, inout x, 7u32, dst)
-  c_push(inout a, inout x, cnt)
+  shift_ri(inout a, inout x, false, 7u32, dst, cnt)
 }
 
 pub fn x64_setcc(inout a: Arena, inout x: X64Asm, cc: U32, dst: U32) unsafe -> Unit {
@@ -1024,19 +1195,242 @@ pub fn x64_setcc(inout a: Arena, inout x: X64Asm, cc: U32, dst: U32) unsafe -> U
   emit_modrm_rr(inout a, inout x, 0u32, dst)
 }
 
-pub fn x64_jmp(inout a: Arena, inout x: X64Asm, lbl: USize) unsafe -> Unit {
-  c_push(inout a, inout x, 0xe9u8)
+// A bound label in the current function moves with its branch, including
+// when the function is restored from cache. Leave forward and external
+// targets to the normal rel32 fixups. A short jump is two bytes, so the
+// furthest representable backward target starts 126 bytes before the opcode.
+fn short_backedge(inout a: Arena, inout x: X64Asm, opcode: U8, lbl: USize) unsafe -> Bool {
+  if lbl < x.local_label_start || !x.labels.bound(lbl) { return false }
+  let target = to_usize(x.labels.offset(lbl))
+  if target > x.code.len || x.code.len - target > 126usize { return false }
+  let displacement = to_u8(254usize - (x.code.len - target))
+  c_push(inout a, inout x, opcode)
+  c_push(inout a, inout x, displacement)
+  true
+}
+
+fn branch_fixup(inout a: Arena, inout x: X64Asm, opcode: U8, lbl: USize) unsafe {
   let po = x.code.len
   c_u32(inout a, inout x, 0u32)
   add_fixup(inout a, inout x, FIXUP_CODE_REL32, po, x.code.len, lbl)
+  if x.relax_enabled { store_u8(x.fixups_ptr, (x.fixup_len - 1usize) * FIX_STRIDE + 4usize, opcode) }
+}
+
+pub fn x64_jmp(inout a: Arena, inout x: X64Asm, lbl: USize) unsafe -> Unit {
+  if !x.relax_enabled && x.peep_enabled && short_backedge(inout a, inout x, 0xebu8, lbl) { return }
+  c_push(inout a, inout x, 0xe9u8)
+  branch_fixup(inout a, inout x, 0xebu8, lbl)
 }
 
 pub fn x64_jcc(inout a: Arena, inout x: X64Asm, cc: U32, lbl: USize) unsafe -> Unit {
+  let opcode = to_u8(0x70u32 + cc)
+  if !x.relax_enabled && x.peep_enabled && short_backedge(inout a, inout x, opcode, lbl) { return }
   c_push(inout a, inout x, 0x0fu8)
   c_push(inout a, inout x, to_u8(0x80u32 + cc))
-  let po = x.code.len
-  c_u32(inout a, inout x, 0u32)
-  add_fixup(inout a, inout x, FIXUP_CODE_REL32, po, x.code.len, lbl)
+  branch_fixup(inout a, inout x, opcode, lbl)
+}
+
+// For each shortened instruction, in emission order: original end PC and
+// cumulative bytes removed. All labels, source PCs and surviving fixups
+// refer to positions outside the rewritten branch instructions.
+pub struct BranchMap {
+  changes: RawPtr
+  pub len: USize
+  pub origins: U32 = 0xffffffffu32
+}
+
+impl BranchMap {
+  pub fn remap(ref self, pc: USize) unsafe -> USize {
+    var lo = 0usize
+    var hi = self.len
+    while lo < hi {
+      let mid = (lo + hi) / 2usize
+      if load_u64(self.changes, mid * 16usize) <= to_u64(pc) {
+        lo = mid + 1usize
+      } else {
+        hi = mid
+      }
+    }
+    if lo == 0usize { return pc }
+    pc - to_usize(load_u64(self.changes, lo * 16usize - 8usize))
+  }
+}
+
+fn branch_size(opcode: U8) -> USize {
+  if opcode == 0xebu8 { 5usize } else { 6usize }
+}
+
+// Shrinking one branch can only shorten distances across it. Stop early on
+// pathological chains: a missed candidate remains a valid long branch.
+fn relax_pass(ref x: X64Asm, labels: USize, first: USize, frame_cut: USize, inout map: BranchMap) unsafe -> Bool {
+  let fx = x.fixups_ptr
+  var changed = false
+  for i in first..x.fixup_len {
+    let off = i * FIX_STRIDE
+    let op = load_u8(fx, off + 4usize)
+    if op == 0u8 || load_u32(fx, off) != FIXUP_CODE_REL32 { continue }
+    let size = branch_size(op)
+    let saved = to_usize(load_u8(fx, off + 5usize))
+    if saved == size { continue }
+    let dest = to_usize(load_u64(fx, off + 24usize))
+    if dest < labels || !x.labels.bound(dest) { continue }
+    let end = map.remap(to_usize(load_u64(fx, off + 16usize)))
+    let target = map.remap(to_usize(x.labels.offset(dest)))
+    var cut = saved
+    if target == end {
+      cut = size // branch to the very next instruction
+    } else if saved == 0usize {
+      // A forward target moves with the end of this instruction. For a
+      // backward target the new displacement is relative to the short end.
+      let next = if target > end { end } else { end - size + 2usize }
+      let disp = to_int(target) - to_int(next)
+      if disp >= -128 && disp <= 127 { cut = size - 2usize }
+    }
+    if cut != saved {
+      store_u8(fx, off + 5usize, to_u8(cut))
+      changed = true
+    }
+  }
+  if !changed { return false }
+  // Retain the prologue entry, if any, before rebuilding branch entries.
+  map.len = 0usize
+  if frame_cut != 0usize { map.len = 1usize }
+  var removed = frame_cut
+  for i in first..x.fixup_len {
+    let off = i * FIX_STRIDE
+    let cut = load_u8(fx, off + 5usize)
+    if cut == 0u8 { continue }
+    removed += to_usize(cut)
+    store_u64(map.changes, map.len * 16usize, load_u64(fx, off + 16usize))
+    store_u64(map.changes, map.len * 16usize + 8usize, to_u64(removed))
+    map.len += 1usize
+  }
+  true
+}
+
+// Run after frame/probe patching, before symbol, cache or debug serialization.
+// The caller releases the scratch map after translating the source PCs.
+pub fn x64_relax_function(inout a: Arena, inout x: X64Asm, start: USize, labels: USize, first: USize, frame_end: USize, frame_cut: USize) unsafe -> BranchMap {
+  let fx = x.fixups_ptr
+  var map = BranchMap(changes: arena_alloc(inout a, (x.fixup_len - first + 1usize) * 16usize), len: 0usize)
+  if frame_cut != 0usize {
+    store_u64(map.changes, 0usize, to_u64(frame_end))
+    store_u64(map.changes, 8usize, to_u64(frame_cut))
+    map.len = 1usize
+  }
+  var rounds = 0u32
+  while rounds < 16u32 && relax_pass(x, labels, first, frame_cut, inout map) { rounds += 1u32 }
+  if map.len != 0usize {
+    for id in labels..x.labels.len {
+      if x.labels.bound(id) { x.labels.bind(id, map.remap(to_usize(x.labels.offset(id)))) }
+    }
+  }
+  // The optional short frame instruction is already in place. memcpy_raw
+  // copies forward, so the downward moves below may overlap their sources.
+  var src = if frame_cut != 0usize { frame_end } else { start }
+  var dst = src - frame_cut
+  var keep = first
+  var last_head = start
+  for i in first..x.fixup_len {
+    let off = i * FIX_STRIDE
+    if load_u32(fx, off) == FIXUP_CANCELLED { continue }
+    let end = to_usize(load_u64(fx, off + 16usize))
+    let cut = to_usize(load_u8(fx, off + 5usize))
+    // Both long and short local backedges describe a loop in the final
+    // layout. Inner loops close first; prefer them to their enclosing loops.
+    if x.place_loops && load_u8(fx, off + 4usize) != 0u8 && load_u32(fx, off) == FIXUP_CODE_REL32 {
+      let label = to_usize(load_u64(fx, off + 24usize))
+      if label >= labels && x.labels.bound(label) {
+        let head = to_usize(x.labels.offset(label))
+        let tail = map.remap(end)
+        if head >= last_head && head < tail {
+          // Each set bit is a function origin modulo 32 that avoids
+          // fetching an extra block. Never discard the last choice.
+          let fits = 0xffffffffu32 >> to_u32((tail - head - 1usize) & 31usize)
+          let both = map.origins & rotr(fits, to_u32((head - start) & 31usize))
+          if both != 0u32 { map.origins = both }
+          last_head = head + 1usize
+        }
+      }
+    }
+    if cut == 0usize {
+      let patch = to_usize(load_u64(fx, off + 8usize))
+      if load_u32(fx, off) == FIXUP_LOCAL_TABLE {
+        // All arms precede the table. Store the final backwards distance
+        // in the original bytes, before the next copy moves them down.
+        let label = to_usize(load_u64(fx, off + 24usize))
+        let width = to_usize(load_u8(fx, off + 6usize))
+        assert label >= labels && x.labels.bound(label) && patch >= src
+        var delta = map.remap(end) - to_usize(x.labels.offset(label))
+        for j in 0usize..width {
+          store_u8(x.code.ptr, patch + j, to_u8(delta))
+          delta = delta >> 8usize
+        }
+        assert delta == 0usize
+        continue
+      }
+      let out = keep * FIX_STRIDE
+      if keep != i { memcpy_raw(ptr_add(fx, out), ptr_add(fx, off), FIX_STRIDE) }
+      store_u64(fx, out + 8usize, to_u64(map.remap(patch)))
+      store_u64(fx, out + 16usize, to_u64(map.remap(end)))
+      keep += 1usize
+      continue
+    }
+    let op = load_u8(fx, off + 4usize)
+    let size = branch_size(op)
+    let count = end - size - src
+    if src != dst { memcpy_raw(ptr_add(x.code.ptr, dst), ptr_add(x.code.ptr, src), count) }
+    dst += count
+    src = end
+    if cut != size {
+      let label = to_usize(load_u64(fx, off + 24usize))
+      let disp = to_int(x.labels.offset(label)) - to_int(dst + 2usize)
+      assert disp >= -128 && disp <= 127
+      store_u8(x.code.ptr, dst, op)
+      store_u8(x.code.ptr, dst + 1usize, to_u8(disp))
+      dst += 2usize
+    }
+  }
+  if dst != src { memcpy_raw(ptr_add(x.code.ptr, dst), ptr_add(x.code.ptr, src), x.code.len - src) }
+  x.code.len = dst + (x.code.len - src)
+  x.fixup_len = keep
+  x.last_call_end = map.remap(x.last_call_end)
+  map
+}
+
+pub(pkg) fn x64_loop_pad(ref x: X64Asm, start: USize, origins: U32) -> USize {
+  if x.code_base_mod32 == 0usize { return 0usize }
+  let p32 = to_usize(ctz(rotr(origins, to_u32((start + x.code_base_mod32) & 31usize))))
+  // V4 size: 32B loop-head alignment costs up to 31 pad bytes at every
+  // function entry. Dropping a pad of 16+ by 16 keeps the chosen loop
+  // head 16B-aligned while reclaiming the high half of the pad range.
+  if origins != 0u32 && p32 >= 16usize { p32 - 16usize } else { p32 }
+}
+
+// Move a whole body after relaxation. All already-resolved local offsets,
+// including jump tables, are invariant under this translation.
+pub(pkg) fn x64_move_function(inout a: Arena, inout x: X64Asm, start: USize, pad: USize,
+                              label: USize, labels: USize, first: USize) unsafe {
+  bbuf_reserve(inout a, inout x.code, pad)
+  var pos = x.code.len
+  while pos > start {
+    pos -= 1usize
+    store_u8(x.code.ptr, pos + pad, load_u8(x.code.ptr, pos))
+  }
+  let end = x.code.len
+  x.code.len = start
+  x64_pad_code(inout a, inout x, pad)
+  x.code.len = end + pad
+  x.labels.bind(label, start + pad)
+  for id in labels..x.labels.len {
+    if x.labels.bound(id) { x.labels.bind(id, to_usize(x.labels.offset(id)) + pad) }
+  }
+  for i in first..x.fixup_len {
+    let off = i * FIX_STRIDE
+    store_u64(x.fixups_ptr, off + 8usize, load_u64(x.fixups_ptr, off + 8usize) + to_u64(pad))
+    store_u64(x.fixups_ptr, off + 16usize, load_u64(x.fixups_ptr, off + 16usize) + to_u64(pad))
+  }
+  if x.last_call_end > start { x.last_call_end += pad }
 }
 
 pub fn x64_call(inout a: Arena, inout x: X64Asm, lbl: USize) unsafe -> Unit {
@@ -1046,6 +1440,49 @@ pub fn x64_call(inout a: Arena, inout x: X64Asm, lbl: USize) unsafe -> Unit {
   add_fixup(inout a, inout x, FIXUP_CODE_REL32, po, x.code.len, lbl)
   x.last_call_end = x.code.len
   x.label_epoch = wrapping_add(x.label_epoch, 1u64)
+}
+
+// Reserve the longest possible adjustment until all spills and outgoing
+// arguments are known. Keep the fixup in instruction order. The probe is
+// private stack machinery: it cannot call user code or raise a Sweat panic.
+pub(pkg) fn x64_reserve_frame(inout a: Arena, inout x: X64Asm, probe: USize) unsafe -> USize {
+  let idx = x.fixup_len
+  mov_imm32(inout a, inout x, R11, 0u32)
+  let prev = x.last_call_end
+  x64_call(inout a, inout x, probe)
+  x.last_call_end = prev
+  idx
+}
+
+// Patch mov r11d,imm32; call probe, or replace it with a compact adjustment.
+// Only the leading prologue may shrink: the branch map starts with its cut.
+pub(pkg) fn x64_finish_frame(inout x: X64Asm, idx: USize, end: USize, bytes: U32,
+                            probe: Bool, compact: Bool, padding_only: Bool) unsafe -> USize {
+  let start = end - 11usize
+  if probe {
+    bbuf_patch_u32(x.code, start + 2usize, bytes)
+    return 0usize
+  }
+  x64_cancel_fixup(inout x, idx)
+  if compact && bytes == 0u32 { return 11usize }
+  if compact && bytes == 8u32 && padding_only {
+    // A one-byte push reserves the alignment word before the actual
+    // register saves. No slot references this word; LEAVE discards it.
+    store_u8(x.code.ptr, start, 0x53u8) // push rbx
+    return 10usize
+  }
+  store_u8(x.code.ptr, start, 0x48u8)
+  store_u8(x.code.ptr, start + 2usize, 0xecu8)
+  if compact && bytes <= 127u32 {
+    store_u8(x.code.ptr, start + 1usize, 0x83u8)
+    store_u8(x.code.ptr, start + 3usize, to_u8(bytes))
+    return 7usize
+  }
+  store_u8(x.code.ptr, start + 1usize, 0x81u8)
+  bbuf_patch_u32(x.code, start + 3usize, bytes)
+  if compact { return 4usize }
+  bbuf_patch_u32(x.code, start + 7usize, 0x00401f0fu32) // four-byte NOP
+  0usize
 }
 
 pub fn x64_call_ext(inout a: Arena, inout x: X64Asm, ext_idx: USize) unsafe -> Unit {
@@ -1103,12 +1540,9 @@ pub fn x64_movsd_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe 
   emit_sse_rr(inout a, inout x, 0xf2u8, 0x10u8, false, dst, src)
 }
 
+@inline(never)
 pub fn x64_movsd_xm(inout a: Arena, inout x: X64Asm, xdst: U32, base: U32, disp: I32) unsafe -> Unit {
-  c_push(inout a, inout x, 0xf2u8)
-  emit_rex(inout a, inout x, false, xdst, 0u32, base, false)
-  c_push(inout a, inout x, 0x0fu8)
-  c_push(inout a, inout x, 0x10u8)
-  emit_modrm_mem(inout a, inout x, xdst, base, disp)
+  x64_sse_arith_xm(inout a, inout x, 0xf2u8, 0x10u8, xdst, base, disp)
 }
 
 pub fn x64_movsd_mx(inout a: Arena, inout x: X64Asm, base: U32, disp: I32, xsrc: U32) unsafe -> Unit {
@@ -1119,12 +1553,9 @@ pub fn x64_movsd_mx(inout a: Arena, inout x: X64Asm, base: U32, disp: I32, xsrc:
   emit_modrm_mem(inout a, inout x, xsrc, base, disp)
 }
 
+@inline(never)
 pub fn x64_movss_xm(inout a: Arena, inout x: X64Asm, xdst: U32, base: U32, disp: I32) unsafe -> Unit {
-  c_push(inout a, inout x, 0xf3u8)
-  emit_rex(inout a, inout x, false, xdst, 0u32, base, false)
-  c_push(inout a, inout x, 0x0fu8)
-  c_push(inout a, inout x, 0x10u8)
-  emit_modrm_mem(inout a, inout x, xdst, base, disp)
+  x64_sse_arith_xm(inout a, inout x, 0xf3u8, 0x10u8, xdst, base, disp)
 }
 
 pub fn x64_movss_mx(inout a: Arena, inout x: X64Asm, base: U32, disp: I32, xsrc: U32) unsafe -> Unit {
@@ -1149,24 +1580,31 @@ pub fn x64_movups_mx(inout a: Arena, inout x: X64Asm, base: U32, disp: I32, xsrc
   emit_modrm_mem(inout a, inout x, xsrc, base, disp)
 }
 
+@inline(never)
 pub fn x64_addss_xm(inout a: Arena, inout x: X64Asm, xdst: U32, base: U32, disp: I32) unsafe -> Unit {
-  c_push(inout a, inout x, 0xf3u8)
-  emit_rex(inout a, inout x, false, xdst, 0u32, base, false)
-  c_push(inout a, inout x, 0x0fu8)
-  c_push(inout a, inout x, 0x58u8)
-  emit_modrm_mem(inout a, inout x, xdst, base, disp)
+  x64_sse_arith_xm(inout a, inout x, 0xf3u8, 0x58u8, xdst, base, disp)
 }
 
+@inline(never)
 pub fn x64_mulss_xm(inout a: Arena, inout x: X64Asm, xdst: U32, base: U32, disp: I32) unsafe -> Unit {
-  c_push(inout a, inout x, 0xf3u8)
-  emit_rex(inout a, inout x, false, xdst, 0u32, base, false)
-  c_push(inout a, inout x, 0x0fu8)
-  c_push(inout a, inout x, 0x59u8)
-  emit_modrm_mem(inout a, inout x, xdst, base, disp)
+  x64_sse_arith_xm(inout a, inout x, 0xf3u8, 0x59u8, xdst, base, disp)
 }
 
 pub fn x64_xorps_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
   emit_sse_rr(inout a, inout x, 0u8, 0x57u8, false, dst, src)
+}
+
+@inline(never)
+pub fn x64_movhpd_xm(inout a: Arena, inout x: X64Asm, dst: U32, base: U32, disp: I32) unsafe -> Unit {
+  x64_sse_arith_xm(inout a, inout x, 0x66u8, 0x16u8, dst, base, disp)
+}
+
+pub fn x64_addpd_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
+  emit_sse_rr(inout a, inout x, 0x66u8, 0x58u8, false, dst, src)
+}
+
+pub fn x64_mulpd_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
+  emit_sse_rr(inout a, inout x, 0x66u8, 0x59u8, false, dst, src)
 }
 
 pub fn x64_addsd_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
@@ -1271,19 +1709,33 @@ fn emit_modrm_sib(inout a: Arena, inout x: X64Asm, reg: U32, base: U32, idx: U32
 
 // Integer [base + index * element_size + displacement]. An RSP index
 // encodes a constant offset with no scaled register.
-pub fn x64_array_access(inout a: Arena, inout x: X64Asm, store: Bool, size: U32, signed32: Bool, reg: U32, base: U32, index: U32, disp: I32) unsafe {
-  let scale = if size == 8u32 { 3u32 } else if size == 4u32 { 2u32 } else { 0u32 }
-  emit_rex(inout a, inout x, size == 8u32 || (signed32 && !store), reg, index, base, size == 1u32 && store && reg >= 4u32)
-  if size == 1u32 && !store {
+pub fn x64_array_access(inout a: Arena, inout x: X64Asm, store: Bool, size: U32, signed: Bool, reg: U32, base: U32, index: U32, disp: I32) unsafe {
+  let scale = if size == 8u32 { 3u32 } else if size == 4u32 { 2u32 } else if size == 2u32 { 1u32 } else { 0u32 }
+  if size == 2u32 && store { c_push(inout a, inout x, 0x66u8) }
+  emit_rex(inout a, inout x, size == 8u32 || (signed && !store), reg, index, base, size == 1u32 && store && reg >= 4u32)
+  if size <= 2u32 && !store {
+    // MOVZX B6/B7 and MOVSX BE/BF extend directly from the indexed load.
+    var opcode = if size == 1u32 { 0xb6u8 } else { 0xb7u8 }
+    if signed { opcode = opcode | 8u8 }
     c_push(inout a, inout x, 0x0fu8)
-    c_push(inout a, inout x, 0xb6u8)
+    c_push(inout a, inout x, opcode)
   } else if store {
     let opcode = if size == 1u32 { 0x88u8 } else { 0x89u8 }
     c_push(inout a, inout x, opcode)
   } else {
-    let opcode = if signed32 { 0x63u8 } else { 0x8bu8 }
+    let opcode = if signed && size == 4u32 { 0x63u8 } else { 0x8bu8 }
     c_push(inout a, inout x, opcode)
   }
+  indexed_disp(inout a, inout x, reg, base, index, scale, disp)
+  if store { x.label_epoch = wrapping_add(x.label_epoch, 1u64) }
+}
+
+// ADD/SUB a 32- or 64-bit array element, leaving the overflow flags live.
+pub fn x64_array_addsub(inout a: Arena, inout x: X64Asm, add: Bool, wide: Bool, reg: U32, base: U32, index: U32, disp: I32) unsafe {
+  let op = if add { 0x03u8 } else { 0x2bu8 }
+  let scale = if wide { 3u32 } else { 2u32 }
+  emit_rex(inout a, inout x, wide, reg, index, base, false)
+  c_push(inout a, inout x, op)
   indexed_disp(inout a, inout x, reg, base, index, scale, disp)
 }
 
@@ -1295,7 +1747,10 @@ pub fn x64_or_array32(inout a: Arena, inout x: X64Asm, reg: U32, base: U32, inde
 }
 
 fn indexed_disp(inout a: Arena, inout x: X64Asm, reg: U32, base: U32, index: U32, scale: U32, disp: I32) unsafe {
-  if disp == 0i32 {
+  if index == RSP {
+    // No index: only RSP/R12 bases require a SIB byte.
+    emit_modrm_mem(inout a, inout x, reg, base, disp)
+  } else if disp == 0i32 {
     emit_modrm_sib(inout a, inout x, reg, base, index, scale)
   } else {
     let short = disp >= -128i32 && disp <= 127i32
@@ -1306,12 +1761,10 @@ fn indexed_disp(inout a: Arena, inout x: X64Asm, reg: U32, base: U32, index: U32
   }
 }
 
-pub fn x64_cmp_byte_index(inout a: Arena, inout x: X64Asm, index: U32, disp: I32, imm: U8) unsafe {
-  emit_rex(inout a, inout x, false, 0u32, index, RBP, false)
+pub fn x64_cmp_byte_index(inout a: Arena, inout x: X64Asm, base: U32, index: U32, disp: I32, imm: U8) unsafe {
+  emit_rex(inout a, inout x, false, 0u32, index, base, false)
   c_push(inout a, inout x, 0x80u8)
-  c_push(inout a, inout x, 0xbcu8)
-  c_push(inout a, inout x, to_u8(((index & 7u32) << 3u32) | 5u32))
-  c_u32(inout a, inout x, to_u32(disp))
+  indexed_disp(inout a, inout x, 7u32, base, index, 0u32, disp)
   c_push(inout a, inout x, imm)
 }
 
@@ -1340,17 +1793,106 @@ pub fn x64_movsxd_rm32_sib(inout a: Arena, inout x: X64Asm, dst: U32, base: U32,
   emit_modrm_sib(inout a, inout x, dst, base, idx, sc)
 }
 
-pub fn x64_emit_jtbl_entry(inout a: Arena, inout x: X64Asm, tbl_base_off: USize, target_lbl: USize) unsafe -> Unit {
+// Match arms are emitted before the table. A byte or halfword often
+// suffices for every unsigned distance, even before branch shortening.
+pub fn x64_jtbl_dispatch(inout a: Arena, inout x: X64Asm, table: USize) unsafe -> USize {
+  x64_lea_label(inout a, inout x, R10, table)
+  let pc = x.code.len
+  if x.relax_enabled {
+    // Reserve the indexed load until all arms have been emitted.
+    for _ in 0usize..5usize { x64_nop(inout a, inout x) }
+    x64_sub_rr(inout a, inout x, R10, R11)
+  } else {
+    x64_movsxd_rm32_sib(inout a, inout x, R11, R10, RAX, 2u32)
+    x64_add_rr(inout a, inout x, R10, R11)
+  }
+  x64_jmp_r(inout a, inout x, R10)
+  pc
+}
+
+pub fn x64_begin_jtbl(inout a: Arena, inout x: X64Asm, pc: USize, arms: USize) unsafe -> U32 {
+  if !x.relax_enabled {
+    x64_align_code(inout a, inout x, 4usize)
+    return 4u32
+  }
+  let base = x.code.len
+  let distance = base - arms
+  let width = if distance <= 255usize { 1u32 } else if distance <= 65535usize { 2u32 } else { 4u32 }
+  x.code.len = pc
+  x64_array_access(inout a, inout x, false, width, false, R11, R10, RAX, 0i32)
+  if width == 4u32 { x64_nop(inout a, inout x) }
+  assert x.code.len == pc + 5usize
+  x.code.len = base
+  width
+}
+
+// Direct-call match table: each 4-byte entry holds
+// target - entry_addr (FIXUP_CODE_REL32 with next_rip == patch_off),
+// so the dispatch reconstructs the callee address in R10 from the
+// table base and index alone. Entries track function moves and
+// branch relaxation exactly like direct call rel32s (same fixup kind
+// and cache serialization), and need no relocation in a static PIE.
+pub fn x64_emit_call_entry(inout a: Arena, inout x: X64Asm, target_lbl: USize) unsafe -> Unit {
   let po = x.code.len
   c_u32(inout a, inout x, 0u32)
-  add_fixup(inout a, inout x, FIXUP_CODE_REL32, po, tbl_base_off, target_lbl)
+  add_fixup(inout a, inout x, FIXUP_CODE_REL32, po, po, target_lbl)
+}
+
+pub fn x64_calltbl_dispatch(inout a: Arena, inout x: X64Asm, table: USize) unsafe -> Unit {
+  x64_lea_label(inout a, inout x, R10, table)
+  x64_movsxd_rm32_sib(inout a, inout x, R11, R10, RAX, 2u32)
+  x64_lea_sib(inout a, inout x, R10, R10, RAX, 2u32)
+  x64_add_rr(inout a, inout x, R10, R11)
+}
+
+pub fn x64_emit_jtbl_entry(inout a: Arena, inout x: X64Asm, tbl_base_off: USize, target_lbl: USize, width: U32) unsafe -> Unit {
+  let po = x.code.len
+  if x.relax_enabled {
+    for _ in 0u32..width { c_push(inout a, inout x, 0u8) }
+    add_fixup(inout a, inout x, FIXUP_LOCAL_TABLE, po, tbl_base_off, target_lbl)
+    store_u8(x.fixups_ptr, (x.fixup_len - 1usize) * FIX_STRIDE + 6usize, to_u8(width))
+  } else {
+    c_u32(inout a, inout x, 0u32)
+    add_fixup(inout a, inout x, FIXUP_CODE_REL32, po, tbl_base_off, target_lbl)
+  }
+}
+
+// Share a long jump to the match exit with following arms in rel8 range.
+// Keep each call and its return PC distinct, and never form jump chains.
+pub fn x64_share_exits(inout a: Arena, inout x: X64Asm, first: USize, exit: USize) unsafe {
+  if !x.relax_enabled { return }
+  var bridge = 0usize
+  var pc = 0usize
+  for i in first..x.fixup_len {
+    let off = i * FIX_STRIDE
+    let fx = x.fixups_ptr
+    if (load_u32(fx, off) != FIXUP_CODE_REL32 || load_u8(fx, off + 4usize) != 0xebu8 ||
+        load_u64(fx, off + 24usize) != to_u64(exit)) { continue }
+    let end = to_usize(load_u64(fx, off + 16usize))
+    if x.code.len - end <= 127usize { break }
+    let site = end - 5usize
+    if bridge == 0usize || site - pc > 126usize {
+      pc = site
+      bridge = x64_new_label(inout a, inout x)
+      x.labels.bind(bridge, pc)
+    } else {
+      store_u64(fx, off + 24usize, to_u64(bridge))
+    }
+  }
 }
 
 pub fn x64_movzx_rm8_sib(inout a: Arena, inout x: X64Asm, dst: U32, base: U32, idx: U32) unsafe -> Unit {
-  emit_rex(inout a, inout x, true, dst, idx, base, false)
+  // A 32-bit destination zero-extends the byte to the full 64-bit register.
+  emit_rex(inout a, inout x, false, dst, idx, base, false)
   c_push(inout a, inout x, 0x0fu8)
   c_push(inout a, inout x, 0xb6u8)
   emit_modrm_sib(inout a, inout x, dst, base, idx, 0u32)
+}
+
+pub fn x64_cmp8_rm_sib(inout a: Arena, inout x: X64Asm, lhs: U32, base: U32, idx: U32, disp: I32) unsafe {
+  emit_rex(inout a, inout x, false, lhs, idx, base, (lhs & 7u32) >= 4u32)
+  c_push(inout a, inout x, 0x3au8)
+  indexed_disp(inout a, inout x, lhs, base, idx, 0u32, disp)
 }
 
 pub fn x64_mov_mr8_sib_sc(inout a: Arena, inout x: X64Asm, base: U32, idx: U32, sc: U32, src: U32) unsafe -> Unit {
@@ -1415,24 +1957,18 @@ pub fn x64_movsd_rodata(inout a: Arena, inout x: X64Asm, xdst: U32, roff: USize)
   add_fixup(inout a, inout x, FIXUP_RODATA_RIP32, po, x.code.len, roff)
 }
 
+@inline(never)
 pub fn x64_addsd_xm(inout a: Arena, inout x: X64Asm, xdst: U32, base: U32, disp: I32) unsafe -> Unit {
-  c_push(inout a, inout x, 0xf2u8)
-  emit_rex(inout a, inout x, false, xdst, 0u32, base, false)
-  c_push(inout a, inout x, 0x0fu8)
-  c_push(inout a, inout x, 0x58u8)
-  emit_modrm_mem(inout a, inout x, xdst, base, disp)
+  x64_sse_arith_xm(inout a, inout x, 0xf2u8, 0x58u8, xdst, base, disp)
 }
 
+@inline(never)
 pub fn x64_mulsd_xm(inout a: Arena, inout x: X64Asm, xdst: U32, base: U32, disp: I32) unsafe -> Unit {
-  c_push(inout a, inout x, 0xf2u8)
-  emit_rex(inout a, inout x, false, xdst, 0u32, base, false)
-  c_push(inout a, inout x, 0x0fu8)
-  c_push(inout a, inout x, 0x59u8)
-  emit_modrm_mem(inout a, inout x, xdst, base, disp)
+  x64_sse_arith_xm(inout a, inout x, 0xf2u8, 0x59u8, xdst, base, disp)
 }
 
-/* Scalar SSE arithmetic with a memory operand: `prefix 0F op xdst, [base+disp]`
-   (prefix F2 = sd, F3 = ss; op 58 add, 59 mul, 5C sub, 5E div). */
+/* SSE loads and arithmetic with a memory operand: `prefix 0F op xdst, [base+disp]`
+   (prefix F2 = sd, F3 = ss, 66 = pd). */
 pub fn x64_sse_arith_xm(inout a: Arena, inout x: X64Asm, prefix: U8, op: U8, xdst: U32, base: U32, disp: I32) unsafe -> Unit {
   c_push(inout a, inout x, prefix)
   emit_rex(inout a, inout x, false, xdst, 0u32, base, false)
@@ -1443,29 +1979,11 @@ pub fn x64_sse_arith_xm(inout a: Arena, inout x: X64Asm, prefix: U8, op: U8, xds
 
 /* 32-bit `cmp r32, imm` & `and r32, imm` (for CPUID & vpmovmskb checks) */
 pub fn x64_cmp32_ri(inout a: Arena, inout x: X64Asm, dst: U32, imm: I32) unsafe -> Unit {
-  emit_rex(inout a, inout x, false, 0u32, 0u32, dst, false)
-  if imm >= -128i32 && imm <= 127i32 {
-    c_push(inout a, inout x, 0x83u8)
-    emit_modrm_rr(inout a, inout x, 7u32, dst)
-    c_push(inout a, inout x, to_u8(imm))
-  } else {
-    c_push(inout a, inout x, 0x81u8)
-    emit_modrm_rr(inout a, inout x, 7u32, dst)
-    c_u32(inout a, inout x, to_u32(imm))
-  }
+  alu_ri(inout a, inout x, false, 7u32, dst, imm)
 }
 
 pub fn x64_and32_ri(inout a: Arena, inout x: X64Asm, dst: U32, imm: I32) unsafe -> Unit {
-  emit_rex(inout a, inout x, false, 0u32, 0u32, dst, false)
-  if imm >= -128i32 && imm <= 127i32 {
-    c_push(inout a, inout x, 0x83u8)
-    emit_modrm_rr(inout a, inout x, 4u32, dst)
-    c_push(inout a, inout x, to_u8(imm))
-  } else {
-    c_push(inout a, inout x, 0x81u8)
-    emit_modrm_rr(inout a, inout x, 4u32, dst)
-    c_u32(inout a, inout x, to_u32(imm))
-  }
+  alu_ri(inout a, inout x, false, 4u32, dst, imm)
 }
 
 /* CPU feature detection & AVX2 / FMA VEX encoders (Pass 5) */
@@ -1675,18 +2193,6 @@ pub fn x64_vpcmpeqb_y(inout a: Arena, inout x: X64Asm, dst: U32, s1: U32, s2: U3
   emit_modrm_rr(inout a, inout x, dst, s2)
 }
 
-pub fn x64_vpmaxub_y(inout a: Arena, inout x: X64Asm, dst: U32, s1: U32, s2: U32) unsafe -> Unit {
-  emit_vex(inout a, inout x, dst, 0u32, s2, 1u32, 0u32, s1, 1u32, 1u32)
-  c_push(inout a, inout x, 0xdeu8)
-  emit_modrm_rr(inout a, inout x, dst, s2)
-}
-
-pub fn x64_vpminub_y(inout a: Arena, inout x: X64Asm, dst: U32, s1: U32, s2: U32) unsafe -> Unit {
-  emit_vex(inout a, inout x, dst, 0u32, s2, 1u32, 0u32, s1, 1u32, 1u32)
-  c_push(inout a, inout x, 0xdau8)
-  emit_modrm_rr(inout a, inout x, dst, s2)
-}
-
 pub fn x64_vpcmpeqb_ym(inout a: Arena, inout x: X64Asm, dst: U32, s1: U32, base: U32, disp: I32) unsafe -> Unit {
   emit_vex(inout a, inout x, dst, 0u32, base, 1u32, 0u32, s1, 1u32, 1u32)
   c_push(inout a, inout x, 0x74u8)
@@ -1818,12 +2324,23 @@ pub fn x64_movdqu_xm(inout a: Arena, inout x: X64Asm, dst: U32, base: U32, disp:
   emit_modrm_mem(inout a, inout x, dst, base, disp)
 }
 
+/* Aligned 16-byte SSE2 load (66 0F 6F). Only for addresses already
+   rounded down to 16 bytes: such a block never crosses a 4 KiB page. */
+pub fn x64_movdqa_xm(inout a: Arena, inout x: X64Asm, dst: U32, base: U32, disp: I32) unsafe -> Unit {
+  c_push(inout a, inout x, 0x66u8)
+  emit_rex(inout a, inout x, false, dst, 0u32, base, false)
+  c_push(inout a, inout x, 0x0fu8)
+  c_push(inout a, inout x, 0x6fu8)
+  emit_modrm_mem(inout a, inout x, dst, base, disp)
+}
+
 pub fn x64_movdqu_mx(inout a: Arena, inout x: X64Asm, base: U32, disp: I32, src: U32) unsafe -> Unit {
   c_push(inout a, inout x, 0xf3u8)
   emit_rex(inout a, inout x, false, src, 0u32, base, false)
   c_push(inout a, inout x, 0x0fu8)
   c_push(inout a, inout x, 0x7fu8)
   emit_modrm_mem(inout a, inout x, src, base, disp)
+  x.label_epoch = wrapping_add(x.label_epoch, 1u64)
 }
 
 pub fn x64_pxor_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
@@ -1832,6 +2349,14 @@ pub fn x64_pxor_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -
   c_push(inout a, inout x, 0x0fu8)
   c_push(inout a, inout x, 0xefu8)
   emit_modrm_rr(inout a, inout x, dst, src)
+}
+
+pub fn x64_psadbw_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
+  emit_sse_rr(inout a, inout x, 0x66u8, 0xf6u8, false, dst, src)
+}
+
+pub fn x64_paddq_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
+  emit_sse_rr(inout a, inout x, 0x66u8, 0xd4u8, false, dst, src)
 }
 
 pub fn x64_pmaxub_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
@@ -2095,11 +2620,12 @@ pub fn x64_sha256msg2_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) un
 
 /* PAND xmm, xmm: 66 0F DB /r */
 pub fn x64_pand_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
-  c_push(inout a, inout x, 0x66u8)
-  emit_rex(inout a, inout x, false, dst, 0u32, src, false)
-  c_push(inout a, inout x, 0x0fu8)
-  c_push(inout a, inout x, 0xdbu8)
-  emit_modrm_rr(inout a, inout x, dst, src)
+  emit_sse_rr(inout a, inout x, 0x66u8, 0xdbu8, false, dst, src)
+}
+
+/* PANDN xmm, xmm: dst = ~dst & src */
+pub fn x64_pandn_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
+  emit_sse_rr(inout a, inout x, 0x66u8, 0xdfu8, false, dst, src)
 }
 
 /* PSRLD xmm, imm8: 66 0F 72 /2 ib */
@@ -2151,9 +2677,25 @@ pub fn x64_shufps_rri(inout a: Arena, inout x: X64Asm, dst: U32, src: U32, imm: 
 }
 
 pub fn x64_align_code(inout a: Arena, inout x: X64Asm, align: USize) unsafe -> Unit {
-  while (x.code.len & (align - 1usize)) != 0usize {
-    c_push(inout a, inout x, 0x90u8)
+  // The optimized PIE path places loop heads after shortening branches.
+  // Padding them now would be both redundant and displaced by relaxation.
+  if x.place_loops { return }
+  let mask = align - 1usize
+  x64_pad_code(inout a, inout x, (align - ((x.code.len + x.code_base_mod32) & mask)) & mask)
+}
+
+pub(pkg) fn x64_pad_code(inout a: Arena, inout x: X64Asm, n: USize) unsafe {
+  // Execution falls through this padding on the first iteration. Use
+  // x86-64 multi-byte NOPs so a 32-byte boundary costs at most 7 instructions.
+  while n >= 8usize {
+    c_u64(inout a, inout x, 0x0000000000841f0fu64)
+    n -= 8usize
   }
+  if n >= 4usize {
+    c_u32(inout a, inout x, 0x00401f0fu32)
+    n -= 4usize
+  }
+  for _ in 0usize..n { c_push(inout a, inout x, 0x90u8) }
 }
 
 /* 512-bit AVX-512F EVEX emitters (used behind runtime CPUID+XGETBV AVX-512F guard) */
@@ -2720,16 +3262,7 @@ pub fn x64_dec_r(inout a: Arena, inout x: X64Asm, r: U32) unsafe -> Unit {
 }
 
 pub fn x64_or_ri(inout a: Arena, inout x: X64Asm, dst: U32, imm: I32) unsafe -> Unit {
-  emit_rex(inout a, inout x, true, 0u32, 0u32, dst, false)
-  if imm >= -128i32 && imm <= 127i32 {
-    c_push(inout a, inout x, 0x83u8)
-    emit_modrm_rr(inout a, inout x, 1u32, dst)
-    c_push(inout a, inout x, to_u8(imm))
-  } else {
-    c_push(inout a, inout x, 0x81u8)
-    emit_modrm_rr(inout a, inout x, 1u32, dst)
-    c_u32(inout a, inout x, to_u32(imm))
-  }
+  alu_ri(inout a, inout x, true, 1u32, dst, imm)
 }
 
 /* =========================================================================
@@ -2755,6 +3288,15 @@ pub fn x64_bsf64_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe 
   c_push(inout a, inout x, 0x0fu8)
   c_push(inout a, inout x, 0xbcu8)
   emit_modrm_rr(inout a, inout x, dst, src)
+}
+
+/* BT r64, r64: CF = bit `index` of `base`. Callers range-check the
+   index below 64 first (the hardware masks it to 6 bits). */
+pub fn x64_bt_rr(inout a: Arena, inout x: X64Asm, base: U32, index: U32) unsafe -> Unit {
+  emit_rex(inout a, inout x, true, index, 0u32, base, false)
+  c_push(inout a, inout x, 0x0fu8)
+  c_push(inout a, inout x, 0xa3u8)
+  emit_modrm_rr(inout a, inout x, index, base)
 }
 
 pub fn x64_bsf32_rr(inout a: Arena, inout x: X64Asm, dst: U32, src: U32) unsafe -> Unit {
@@ -3015,6 +3557,14 @@ pub fn x64_vpcmpgtq_y(inout a: Arena, inout x: X64Asm, dst: U32, lhs: U32, rhs: 
   emit_vex(inout a, inout x, dst, 0u32, rhs, 2u32, 0u32, lhs, 1u32, 1u32)
   c_push(inout a, inout x, 0x37u8)
   emit_modrm_rr(inout a, inout x, dst, rhs)
+}
+
+// VPCLMULQDQ ymm, ymm, ymm, imm8. Two independent 128-bit lanes.
+pub fn x64_vpclmulqdq_y(inout a: Arena, inout x: X64Asm, dst: U32, s1: U32, s2: U32, imm: U8) unsafe {
+  emit_vex(inout a, inout x, dst, 0u32, s2, 3u32, 0u32, s1, 1u32, 1u32)
+  c_push(inout a, inout x, 0x44u8)
+  emit_modrm_rr(inout a, inout x, dst, s2)
+  c_push(inout a, inout x, imm)
 }
 
 // VEX.256.66.0F3A.W1 00 /r ib

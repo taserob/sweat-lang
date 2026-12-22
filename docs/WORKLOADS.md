@@ -15,7 +15,7 @@ python3 tests/bench_json.py --baseline-compiler /path/to/old/sweat --runs 15
 
 # Alternate old and new executables on identical input in one session
 python3 tests/bench_workloads.py --baseline-compiler /path/to/old/sweat \
-    --workers 1,2,4,8 --runs 15 --output /tmp/paired.json
+    --workers 1,2,4,8 --runs 31 --paired-interval --output /tmp/paired.json
 
 # Save measurements before a compiler or runtime change
 python3 tests/bench_workloads.py --workers 1,2,4,8 --runs 7 --output /tmp/before.json
@@ -106,6 +106,16 @@ worker count. A baseline may contain extra cases. Performance failures are
 opt-in through `--max-regression-pct`. Compare on the same host under similar
 load and repeat suspect results before drawing conclusions. More threads can
 reduce throughput when workers compete for CPU time or memory bandwidth.
+
+With `--baseline-compiler` and at least ten measured runs, add
+`--paired-interval` to estimate how much the latency change varies.
+The runner resamples matched pairs of processes 2,000 times with a fixed
+seed. All cycles from a process stay together. It recomputes the ratio
+of median latencies for each resample and saves the 2.5th and 97.5th
+percentiles of the percentage change in `latency_change_ci95_pct`.
+An interval that includes zero leaves the direction uncertain. The
+interval cannot account for a systematic difference in conditions.
+The regression threshold still uses the observed median change.
 
 For example, on a machine with 32 logical CPUs, `--case mixed --workers 8`
 creates 40 worker threads plus the coordinator. Try 4 and 6 workers per

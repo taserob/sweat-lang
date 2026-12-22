@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end test for the `copy_bytes` runtime intrinsic (std.rt).
 
-`copy_bytes(dst, src, len)` is how Sweat programs copy memory at memcpy speed:
-the compiler emits a call to `_SW_copy_bytes`, an AVX2 128 B/iteration loop
-behind the CPUID guard with an SSE2 fallback and 8 B / 1 B tails. This checks
-it is exact for every tail class, for overlapping-free copies up to 4 MiB, and
-that the runtime is only emitted when the intrinsic is used.
+Check every short length and the tails of the native copy loops up to 64 KiB.
+An unmapped page follows each buffer to check the upper bound of both reads
+and writes. Repeat with SIMD disabled and under emulation where available.
 """
 import argparse
 import os
@@ -25,76 +23,98 @@ module copybytes.main
 
 use std.io (println)
 use std.os (mmap_anon, munmap_raw)
-use std.rt (load_u8, store_u8, copy_bytes, to_u64, to_u8)
+use std.rt (load_u8, store_u8, copy_bytes, mem_first_diff, int_from_ptr, ptr_from_int, to_u8)
+
+fn offset(p: RawPtr, n: USize) unsafe -> RawPtr {
+  ptr_from_int(int_from_ptr(p) + n)
+}
+
+fn check(a: RawPtr, b: RawPtr, start: USize, n: USize, cap: USize) unsafe -> U64 {
+  let end = start + n
+  if start > 0usize { store_u8(b, start - 1usize, 170u8) }
+  if end < cap { store_u8(b, end, 170u8) }
+  for i in start..end { store_u8(b, i, load_u8(a, i) ^ 255u8) }
+  copy_bytes(offset(b, start), offset(a, start), n)
+  if start > 0usize && load_u8(b, start - 1usize) != 170u8 { return 1u64 }
+  if end < cap && load_u8(b, end) != 170u8 { return 1u64 }
+  for i in start..end {
+    if load_u8(b, i) != load_u8(a, i) { return 1u64 }
+  }
+  0u64
+}
+
+fn pointer(inout order: Int, digit: Int, p: RawPtr) -> RawPtr {
+  order = order * 10 + digit
+  p
+}
+
+fn length(inout order: Int, n: USize) -> USize {
+  order = order * 10 + 3
+  n
+}
+
+// Preserve earlier arguments across later calls as well as direct loads.
+fn arguments(dst: RawPtr, src: RawPtr, n: USize) unsafe {
+  var order = 0
+  copy_bytes(pointer(inout order, 1, dst), pointer(inout order, 2, src), length(inout order, n))
+  assert order == 123
+  order = 0
+  let equal = mem_first_diff(pointer(inout order, 1, dst), pointer(inout order, 2, src), length(inout order, n))
+  assert order == 123 && equal == n
+  store_u8(dst, 0usize, 255u8)
+  copy_bytes(dst, src, n)
+  assert mem_first_diff(dst, src, n) == n
+  // A variable changed by the second argument must be read afterwards.
+  var count = 0usize
+  copy_bytes(dst, select_source(src, inout count), count)
+  assert count == 3usize && load_u8(dst, 0usize) == 1u8
+  assert load_u8(dst, 2usize) == 3u8 && load_u8(dst, 3usize) == 3u8
+  count = 0usize
+  assert mem_first_diff(dst, select_source(src, inout count), count) == 3usize
+}
+
+fn select_source(src: RawPtr, inout count: USize) unsafe -> RawPtr {
+  count = 3usize
+  offset(src, 1usize)
+}
 
 fn main() io -> Unit {
   var sizes: List[USize] = List.empty()
-  (inout sizes).push(0usize)
-  (inout sizes).push(1usize)
-  (inout sizes).push(2usize)
-  (inout sizes).push(7usize)
-  (inout sizes).push(8usize)
-  (inout sizes).push(9usize)
-  (inout sizes).push(15usize)
-  (inout sizes).push(16usize)
-  (inout sizes).push(17usize)
-  (inout sizes).push(31usize)
-  (inout sizes).push(32usize)
-  (inout sizes).push(33usize)
-  (inout sizes).push(63usize)
-  (inout sizes).push(64usize)
-  (inout sizes).push(65usize)
-  (inout sizes).push(127usize)
-  (inout sizes).push(128usize)
-  (inout sizes).push(129usize)
-  (inout sizes).push(255usize)
-  (inout sizes).push(256usize)
-  (inout sizes).push(1000usize)
-  (inout sizes).push(4096usize)
-  (inout sizes).push(65536usize)
-  var bad: U64 = 0u64
-  let cap: USize = 65536usize
-  let ma = unsafe { mmap_anon(cap, 3) }
+  for i in 0usize..258usize { sizes.push(i) }
+  for n in [511usize, 512usize, 1000usize, 4095usize, 4096usize, 65535usize, 65536usize] {
+    sizes.push(n)
+  }
+  var bad = 0u64
+  let cap = 65536usize
+  let ma = unsafe { mmap_anon(2usize * cap, 3) }
   let a = match ma { .ok(p) { p } .err(e) { println("mmap: " + e.message); return } }
-  let mb = unsafe { mmap_anon(cap, 3) }
+  let mb = unsafe { mmap_anon(2usize * cap, 3) }
   let b = match mb { .ok(p) { p } .err(e) { println("mmap: " + e.message); return } }
-  var i: USize = 0usize
-  while i < cap {
-    let v = to_u8(to_u64(i) & 255u64)
-    unsafe { store_u8(a, i, v) }
-    unsafe { store_u8(b, i, 0u8) }
-    i += 1usize
-  }
-  var si: USize = 0usize
-  while si < sizes.len() {
-    let n = sizes[si]
-    var k: USize = 0usize
-    while k < cap {
-      unsafe { store_u8(b, k, 170u8) }
-      k += 1usize
-    }
-    k = 0usize
-    unsafe { copy_bytes(b, a, n) }
-    k = 0usize
-    while k < n {
-      let x = unsafe { load_u8(b, k) }
-      let y = unsafe { load_u8(a, k) }
-      if x != y {
-        bad = bad + 1u64
-      }
-      k += 1usize
-    }
-    /* nothing past the copy may be touched */
-    if n < cap {
-      let guard = unsafe { load_u8(b, n) }
-      if guard != 170u8 {
-        bad = bad + 1u64
+  unsafe {
+    assert munmap_raw(offset(a, cap), cap).is_ok()
+    assert munmap_raw(offset(b, cap), cap).is_ok()
+    for i in 0usize..cap { store_u8(a, i, to_u8(i & 255usize)) }
+    arguments(b, a, 17usize)
+    for n in sizes {
+      bad += check(a, b, 0usize, n, cap)
+      // Includes a zero-length copy at the first unmapped byte.
+      bad += check(a, b, cap - n, n, cap)
+      // Copy between differently aligned pointers with the destination at
+      // the guard page, then check the last byte of every tail.
+      let edge = offset(b, cap - n)
+      copy_bytes(edge, a, n)
+      // Check each operand against the unmapped page, including n=0.
+      assert mem_first_diff(edge, a, n) == n
+      assert mem_first_diff(a, edge, n) == n
+      if n > 0usize {
+        store_u8(edge, n - 1usize, load_u8(a, n - 1usize) ^ 1u8)
+        assert mem_first_diff(edge, a, n) == n - 1usize
+        assert mem_first_diff(a, edge, n) == n - 1usize
       }
     }
-    si += 1usize
+    assert munmap_raw(a, cap).is_ok()
+    assert munmap_raw(b, cap).is_ok()
   }
-  let _ = unsafe { munmap_raw(a, cap) }
-  let _ = unsafe { munmap_raw(b, cap) }
   if bad == 0u64 {
     println("copy_bytes ok")
   } else {
@@ -126,7 +146,11 @@ def main():
     args = ap.parse_args()
     comp = args.compiler
 
-    tmp = tempfile.mkdtemp(prefix="sweat-copy-bytes-")
+    with tempfile.TemporaryDirectory(prefix="sweat-copy-bytes-") as tmp:
+        return exercise(comp, tmp)
+
+
+def exercise(comp, tmp):
     src_dir = os.path.join(tmp, "pkg")
     os.makedirs(os.path.join(src_dir, "src"), exist_ok=True)
     with open(os.path.join(src_dir, "sweat.json"), "w") as f:
@@ -148,6 +172,23 @@ def main():
     else:
         ok("copy_bytes is exact for every tail class")
 
+    release = os.path.join(tmp, "copybytes-release")
+    r = run([comp, "build", src_dir, "--release", "--no-cache", "-o", release])
+    if r.returncode == 0:
+        r = run([release])
+    if r.returncode != 0 or "copy_bytes ok" not in r.stdout:
+        fail("release copy_bytes argument order and bounds", (r.stdout + r.stderr)[-800:])
+    else:
+        ok("release copy_bytes argument order and bounds")
+
+    x86 = shutil.which("qemu-x86_64-static") or shutil.which("qemu-x86_64")
+    if x86:
+        r = run([x86, "-cpu", "Nehalem", out])
+        if r.returncode != 0 or "copy_bytes ok" not in r.stdout:
+            fail("copy_bytes without AVX2", (r.stdout + r.stderr)[-800:])
+        else:
+            ok("copy_bytes without AVX2")
+
     no_simd = os.path.join(tmp, "copybytes-no-simd")
     r = run([comp, "build", src_dir, "--no-simd", "-o", no_simd])
     if r.returncode != 0:
@@ -166,16 +207,16 @@ def main():
 
     qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
     if qemu:
-        arm = os.path.join(tmp, "copybytes-aarch64")
-        r = run([comp, "build", src_dir, "--target", "aarch64-linux", "-o", arm])
-        if r.returncode != 0:
-            fail("AArch64 copy_bytes builds", (r.stdout + r.stderr)[-1500:])
-        else:
-            r = run([qemu, arm])
+        for mode, flags in (("default", []), ("release", ["--release"]),
+                            ("scalar", ["--release", "--no-simd"])):
+            arm = os.path.join(tmp, "copybytes-aarch64-" + mode)
+            r = run([comp, "build", src_dir, "--target", "aarch64-linux", *flags, "-o", arm])
+            if r.returncode == 0:
+                r = run([qemu, arm])
             if r.returncode != 0 or "copy_bytes ok" not in r.stdout:
-                fail("AArch64 copy_bytes is exact", (r.stdout + r.stderr)[-800:])
+                fail(f"AArch64 copy_bytes ({mode})", (r.stdout + r.stderr)[-800:])
             else:
-                ok("AArch64 copy_bytes is exact")
+                ok(f"AArch64 copy_bytes is exact ({mode})")
     else:
         print("  [SKIP] AArch64 copy_bytes (QEMU not installed)")
 

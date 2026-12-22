@@ -77,13 +77,24 @@ def valid(exe, work):
     first = b'{"category":"A","series":"B","value":-3}'
     second = '{"category":"😀","series":"B","value":2.5e+1}'.encode()
     third = br'{"category":"\ud83d\ude00","series":"B","value":-15E-1}'
-    padding = b' ' * (65536 - 2 - len(first) - 2 - second.index(b'\xf0'))
+    padding = b' ' * (65538 - 2 - len(first) - 2 - second.index(b'\xf0'))
     data = first + padding + b'\r\n' + second + b'\n\n' + third
     assert rows(success(invoke(exe, data))) == [
         ['A', 'B', 1, -3, -3, -3, -3, -3, -3],
         ['😀', 'B', 2, 23.5, 11.75, 11.75, 25, -1.5, 25]]
     limit = first.ljust(65536)
     assert rows(success(invoke(exe, limit + b'\r\n' + first)))[0][2] == 2
+    incomplete = invoke(exe, limit + b'\r\n' + first[:-1])
+    assert incomplete.returncode == 1 and not incomplete.stdout and incomplete.stderr
+    assert rows(success(invoke(exe, limit + b'\r\n')))[0][2] == 1
+    # Use the same labels via the general decoder and compact records.
+    # A prefix hit must still handle whitespace, fractions and exponents.
+    tests = [br'{"category":"\u0041","series":"B","value":1}',
+             first, first.replace(b'-3', b'2.5'), first.replace(b'-3', b' 15e-1 ')]
+    assert rows(success(invoke(exe, b'\n'.join(tests)))) == [
+        ['A', 'B', 4, 2, 0.5, 1.25, 2.5, -3, 2.5]]
+    zero = first.replace(b'-3', b'-0.0')
+    assert success(invoke(exe, zero)) == success(invoke(exe, first.replace(b'-3', b'0')))
 
 
 def invalid(exe):
@@ -99,6 +110,9 @@ def invalid(exe):
         good.replace(b'A', b'\t'), good.replace(b'A', b'\x00'),
         good.replace(b'A', br'\u0000'), good.replace(b'A', br'\ud800'),
         good.replace(b'A', br'\udc00'), good.replace(b'A', br'\q'),
+        good.replace(b'category', b'categ0ry'), good.replace(b'series', b'ser1es'),
+        good.replace(b'value', b'v4lue'), good.replace(b'","', b'";"'),
+        good.replace(b'1}', b'2]'), good.replace(b'1}', b'2}x}'),
         good.replace(b'A', b'X' * 16385), b' ' * 65537 + b'\n',
         prefix + b'[' * 130 + b'1' + b']' * 130 + b'}',
     ]

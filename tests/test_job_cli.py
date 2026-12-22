@@ -1,4 +1,5 @@
 """Live pipeline and child status regressions. Add --bench for local timings."""
+import os
 from pathlib import Path
 from select import select
 from statistics import median
@@ -77,6 +78,73 @@ def test_status():
     run('stimeout', '.03', 'sh', '-c', 'trap "exit 0" TERM; while :; do :; done', status=124)
 
 
+def test_resolve():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        bad_dir, good_dir, link_dir, link_good_dir, dir_dir = (
+            root / 'bad', root / 'good', root / 'link', root / 'link-good',
+            root / 'dir')
+        for path in (bad_dir, good_dir, link_dir, link_good_dir, dir_dir):
+            path.mkdir()
+        bad = bad_dir / 'tool'
+        good = good_dir / 'tool'
+        bad.write_text('#!/bin/sh\necho earlier\n')
+        good.write_text('#!/bin/sh\necho later\n')
+        bad.chmod(0o644)
+        good.chmod(0o755)
+        bad_link = link_dir / 'tool'
+        os.symlink('../bad/tool', bad_link)
+        os.symlink('../good/tool', link_good_dir / 'tool')
+        (dir_dir / 'tool').mkdir(mode=0o755)
+        base_path = f'{root / "missing"}:{bad_dir}:{good_dir}:/usr/bin:/bin'
+        env = dict(os.environ, PATH=base_path)
+        result = sp.run([BIN / 'sxargs', 'tool'], input=b'x\n',
+                        capture_output=True, timeout=5, env=env)
+        assert (result.returncode, result.stdout) == (0, b'later\n'), result
+        result = sp.run([BIN / 'stime', 'tool'], input=b'',
+                        capture_output=True, timeout=5, env=env)
+        assert (result.returncode, result.stdout) == (0, b'later\n'), result
+
+        # A symlink to a non-executable file is skipped like the target itself.
+        link_env = dict(os.environ, PATH=f'{link_dir}:{good_dir}:/usr/bin:/bin')
+        result = sp.run([BIN / 'sxargs', 'tool'], input=b'x\n',
+                        capture_output=True, timeout=5, env=link_env)
+        assert (result.returncode, result.stdout) == (0, b'later\n'), result
+
+        # Executable directories are not commands; executable symlinks are.
+        for path, expected in [
+            (f'{dir_dir}:{good_dir}:/usr/bin:/bin', (0, b'later\n')),
+            (f'{link_good_dir}:/usr/bin:/bin', (0, b'later\n')),
+        ]:
+            result = sp.run([BIN / 'sxargs', 'tool'], input=b'x\n',
+                            capture_output=True, timeout=5,
+                            env=dict(os.environ, PATH=path))
+            assert (result.returncode, result.stdout) == expected, result
+
+        # Found only non-executable on PATH: still a launch failure (126).
+        bad_env = dict(os.environ, PATH=str(bad_dir))
+        result = sp.run([BIN / 'sxargs', 'tool'], input=b'x\n',
+                        capture_output=True, timeout=5, env=bad_env)
+        assert result.returncode == 126, result
+        result = sp.run([BIN / 'stime', 'tool'], input=b'',
+                        capture_output=True, timeout=5, env=bad_env)
+        assert result.returncode == 126, result
+
+        # Absent PATH command, absent explicit path and non-executable explicit path.
+        missing_env = dict(os.environ, PATH=str(root / 'missing'))
+        for tool, args, expected in [
+            ('sxargs', ['no-such-sweat-job-command'], 127),
+            ('sxargs', [str(root / 'missing' / 'tool')], 127),
+            ('sxargs', [str(bad)], 126),
+            ('stime', ['no-such-sweat-job-command'], 127),
+            ('stime', [str(root / 'missing' / 'tool')], 127),
+            ('stime', [str(bad)], 126),
+        ]:
+            result = sp.run([BIN / tool, *args], input=b'x\n',
+                            capture_output=True, timeout=5, env=missing_env)
+            assert result.returncode == expected, (tool, args, result)
+
+
 def benchmark():
     names = b'file with spaces\0' * 8192
     for name, args, data in [
@@ -100,6 +168,7 @@ if __name__ == '__main__':
     test_live_dispatch()
     test_reaping()
     test_status()
-    print('PASS live dispatch, worker limit, early exit, argument bounds and child status')
+    test_resolve()
+    print('PASS live dispatch, worker limit, early exit, argument bounds, child status and path resolution')
     if '--bench' in sys.argv:
         benchmark()

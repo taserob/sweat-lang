@@ -90,6 +90,320 @@ def check_diag(td, name, src, expect_code):
     )
 
 
+def check_literal_ranges(td):
+    # A folded unary node can precede its literal in the arena. Preserve
+    # signed minima for both node orders and after argument coercion.
+    source = """fn narrow(x: I8) -> I8 { x }
+fn main() {
+  let x: I8 = comptime { 0 - 128 }
+  let y: I64 = comptime { -9223372036854775807 - 1 }
+  assert narrow(-128) == x
+  assert y == -9223372036854775808
+}
+"""
+    _, _, err = build_and_run(td, "folded_minima", source, extra_flags=["--release", "--strip"])
+    check(not err, "signed minima survive folding and argument coercion", err)
+
+    source = """fn narrow(x: I8) -> I8 { x }
+fn unsigned(x: U32) -> U32 { x }
+fn main() {
+  let a = narrow(128)
+  let b = narrow(-129)
+  let c = unsigned(4294967296)
+  if a == 300 && a == b && c == 0u32 { return }
+}
+"""
+    path = os.path.join(td, "literal_order.swt")
+    with open(path, "w") as f:
+        f.write(source)
+    r = run_cmd([SWEAT, "check", path, "--json", "--no-cache"])
+    errors = [json.loads(line) for line in r.stderr.splitlines() if line.startswith("{")]
+    spans = [x["primary"] for x in errors]
+    values = [source[s["start"]["byte"]:s["end"]["byte"]] for s in spans]
+    check(r.returncode == 1 and [x["code"] for x in errors] == ["E0601"] * 4
+          and values == ["128", "129", "4294967296", "300"],
+          "late literal diagnostics preserve operand spans and order", r.stderr[:900])
+    check_diag(td, "folded_negative_overflow",
+               "fn main() { let bad: I8 = comptime { 0 - 129 } }\n", "E0601")
+
+
+def check_sparse_substitutions(td):
+    # Static method templates have no all_fns index of their own. Keep both
+    # Self types across sparse symbol IDs, including late instantiations.
+    prefix = """struct Left { v: Int }
+struct Right { v: Int }
+impl Left { fn make[T](x: T, n: Int) -> Self { Self(v: n) } }
+impl Right { fn make[T](x: T, n: Int) -> Self { Self(v: n + 1) } }
+fn id[T](x: T) -> T { x }
+fn filler(x: Int) -> Int {
+"""
+    prefix += "".join(f"  let _x{i} = x\n" for i in range(4250)) + "  x\n}\n"
+    late = prefix + """fn main() {
+  assert Left.make(17u8, 4).v == 4
+  assert Right.make(false, 4).v == 5
+  assert id(filler(9)) == 9
+}
+"""
+    _, _, err = build_and_run(td, "sparse_methods", late, extra_flags=["--release", "--strip"])
+    check(not err, "sparse generic methods preserve distinct Self types", err)
+
+    def peak(src):
+        path = os.path.join(td, "measure_substs.swt")
+        with open(path, "w") as f:
+            f.write(src)
+        p = run_cmd([SWEAT, "check", path, "--json", "--timings", "--no-cache"])
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout)["arena_peak_bytes"]
+
+    extra = peak(late) - peak(prefix + "fn main() { assert filler(9) == 9 }\n")
+    # A flat table indexed by the last symbol ID costs over 600 KiB here.
+    check(extra < 256 * 1024, "late generic calls allocate only used substitution pages",
+          f"added {extra} bytes")
+
+    # Four impl parameters plus four associated types fill all eight
+    # name/type pairs in a substitution. Force the page directory to grow
+    # twice while method bodies using the earlier entries are still pending.
+    full = """trait Four {
+  type First
+  type Second
+  type Third
+  type Last
+  fn last(ref self) -> Self.Last
+}
+struct Quad[A, B, C, D] { a: A, b: B, c: C, d: D }
+impl[A, B, C, D] Four for Quad[A, B, C, D] {
+  type First = A
+  type Second = B
+  type Third = C
+  type Last = D
+  fn last(ref self) -> Self.Last {
+    let _a: Self.First = self.a
+    let _b: Self.Second = self.b
+    let _c: Self.Third = self.c
+    let result: Self.Last = self.d
+    result
+  }
+}
+fn main() {
+  let q: Quad[Int, U8, Bool, String] = Quad(a: 1, b: 2u8, c: false, d: "hello")
+  assert q.last() == "hello"
+"""
+    full += "".join(f"  let _n{i} = {i}\n" for i in range(1400))
+    full += """  let p: Quad[Bool, U16, Int, U32] = Quad(a: false, b: 1u16, c: 3, d: 4u32)
+  assert p.last() == 4u32
+"""
+    full += "".join(f"  let _m{i} = {i}\n" for i in range(3100))
+    full += """  let r: Quad[U8, String, U32, Int] = Quad(a: 1u8, b: "s", c: 7u32, d: -4)
+  assert r.last() == -4 && q.last() == "hello"
+}
+"""
+    _, _, err = build_and_run(td, "full_substitutions", full, extra_flags=["--release", "--strip"])
+    check(not err, "eight substitution entries survive repeated directory growth", err)
+    check_diag(td, "wrong_last_type", full.replace("Self.Last = self.d", "Self.Last = self.a"), "E0601")
+
+
+def check_call_borrows(td):
+    def expect(name, src, codes=(), spans=None):
+        path = os.path.join(td, name + ".swt")
+        with open(path, "w") as f:
+            f.write(src)
+        r = run_cmd([SWEAT, "check", path, "--json", "--no-cache"])
+        errors = [d for line in (r.stdout + "\n" + r.stderr).splitlines()
+                  if line.startswith("{") and (d := json.loads(line))["severity"] == "error"]
+        actual = [e["code"] for e in errors]
+        ok = r.returncode == int(bool(codes)) and actual == list(codes)
+        if ok and spans:
+            def text(span):
+                return src[span["start"]["byte"]:span["end"]["byte"]]
+            ok = (text(errors[0]["primary"]), text(errors[0]["notes"][0]["span"])) == spans
+        check(ok, name, f"rc={r.returncode}, errors={actual[:10]}, {r.stderr[:650]}")
+
+    # Use distinct places across both the inline and spilled parts of the
+    # borrow lists. A method receiver and a boxed field each add roots.
+    def wide(args, receiver=""):
+        params = ", ".join(f"{arg.split()[0]} a{i}: Int" for i, arg in enumerate(args))
+        head = "struct Pair { a: Int, b: Int }\n"
+        if receiver:
+            head += f"impl Pair {{ fn visit({receiver} self, {params}) {{}} }}\n"
+        else:
+            head += f"fn visit({params}) {{}}\n"
+        locals_ = "".join(f"var x{i} = {i}\n" for i in range(len(args)))
+        prefix = {"ref": "bx.", "inout": "(inout bx).", "": ""}[receiver]
+        return (head + "fn main() {\nvar p = Pair(a: 1, b: 2)\nvar bx = Box.new(p)\n"
+                + locals_ + prefix + "visit(" + ", ".join(args) + ")\n}\n")
+
+    writers = [f"inout x{i}" for i in range(200)]
+    readers = [f"ref x{i}" for i in range(80)]
+    expect("wide_distinct", wide(writers))
+    expect("wide_disjoint_fields", wide(writers[:63] + ["inout p.a", "inout p.b"]))
+    expect("wide_repeated_reads", wide(["inout p.a"] + ["ref p.b"] * 80))
+    for n in (16, 17, 64, 65, 200):
+        expect(f"wide_write_{n}", wide(writers[:n-1] + ["inout x0"]), ["E1040"])
+    expect("wide_last_pair", wide(writers[:79] + ["inout x78"]), ["E1040"])
+    expect("wide_late_reader", wide(["inout p.a"] + readers + ["ref p.a"]), ["E1040"])
+    expect("wide_early_reader", wide(["ref p.a"] + writers + ["inout p.a"]), ["E1040"])
+    for n in (13, 61, 64):
+        # Include cases where the final heap and local roots straddle a boundary.
+        args = writers[:n] + ["inout bx.a"]
+        expect(f"wide_box_{n}", wide(["inout bx.a"] + args), ["E1040"] * 2)
+        expect(f"wide_receiver_{n}", wide(args, "inout"), ["E1040"] * 2)
+    expect("wide_read_receiver", wide(writers[:70] + ["inout bx.a"], "ref"), ["E1040"] * 2)
+    expect("wide_repeated_writer", wide(["inout x0"] * 200), ["E1040"] * 64)
+
+    # Follow repeated fields and cycles without losing a late Box or IO drop.
+    base = """struct Holder { n: Int, inner: Box[Int] }
+struct Tree { kids: List[Tree], more: List[Tree], leaf: Box[Int] }
+fn visit(tree: Tree, ref n: Int) -> Int { n }
+fn see(ref b: Box[Int]) {}
+fn main() {
+  let h = Box.new(Holder(n: 1, inner: Box.new(2)))
+  let t = Tree(kids: List.empty(), more: List.empty(), leaf: Box.new(3))
+"""
+    expect("recursive_box_first", base + "  let _ = visit(t, ref h.n)\n}\n",
+           ["E1040"], ("t", "ref h.n"))
+    expect("borrow_own_slot", base + "  see(ref h.inner)\n}\n")
+    expect("active_box_priority", base + "  let r = ref h.n\n  see(ref h.inner)\n  assert r == 1\n}\n",
+           ["E1048"], ("see(ref h.inner)", "let r = ref h.n"))
+    expect("recursive_drop_io", """struct Loud { n: Int }
+impl Drop for Loud { fn drop(inout self) io {} }
+struct Tree { kids: List[Tree], more: List[Tree], a: Loud, b: Loud }
+fn consume(t: Tree) {}
+fn main() {}
+""", ["E0801"])
+    decls = "".join(f"  var x{i} = {i}\n" for i in range(10))
+    arms = "".join(f"    {i} {{ ref x{i} }}\n" for i in range(10))
+    expect("joined_reference_growth", "fn choose(k: Int) {\n" + decls +
+           "  let v = match k {\n" + arms + "    _ { ref x0 }\n  }\n"
+           "  x0 = 10\n  x9 = 19\n  assert v >= 0\n}\nfn main() {}\n", ["E1048"] * 2)
+
+
+def check_match_witnesses(td):
+    variants = "enum State { off\n ready\n data(active: Bool, count: Int) }\n"
+    cases = (
+        ("bool", "Bool", "false { 0 }", "true"),
+        ("guard", "Bool", "_ if ready { 1 } true { 0 }", "false"),
+        ("option", "Option[Bool]", ".some(true) { 1 } .none { 0 }", ".some(false)"),
+        ("payload", "Option[Bool]", ".none { 0 }", ".some(_)"),
+        ("tuple", "(Bool, Bool)", "(true, true) { 1 } (false, _) { 0 }", "(true, false)"),
+        ("enum", "State", ".off | .data(active: _, count: _) { 0 }", ".ready"),
+        ("named", "State", ".off | .ready { 0 } .data(count: _, active: false) { 1 }",
+         ".data(active: true, count: _)"),
+        ("scalar", "Int", "0 { 0 }", "_"),
+        ("long", "Large", ".off { 0 }", "_"),
+    )
+    for name, ty, arms, pattern in cases:
+        path = os.path.join(td, f"match_{name}.swt")
+        decl = variants if ty == "State" else ""
+        if ty == "Large":
+            decl = "enum Large { off\n " + "x" * 200 + " }\n"
+        start = decl + f"fn f(x: {ty}, ready: Bool) -> Int {{ match x {{ {arms} "
+        end = "} }\nfn main() {}\n"
+        with open(path, "w") as f:
+            f.write(start + end)
+        r = run_cmd([SWEAT, "check", path, "--json"])
+        human = run_cmd([SWEAT, "check", path, "--human"])
+        diags = [json.loads(line) for line in r.stderr.splitlines()]
+        msg = diags[0]["message"] if diags else ""
+        check(r.returncode == human.returncode == 1 and len(diags) == 1
+              and diags[0]["code"] == "E0901" and diags[0]["fixes"] == []
+              and f"`{pattern}`" in msg and "unguarded" in msg and len(msg.encode()) <= 160
+              and msg in human.stderr, f"match {name} suggests {pattern} in JSON and text", r.stderr)
+        with open(path, "w") as f:
+            f.write(start + pattern + " { 2 } " + end)
+        fixed = run_cmd([SWEAT, "check", path, "--json"])
+        check(fixed.returncode == 0, f"match {name} is exhaustive with {pattern}", fixed.stderr)
+
+    # The analysis budget can be exhausted even with a wildcard. No case is known missing.
+    path = os.path.join(td, "match_limit.swt")
+    with open(path, "w") as f:
+        f.write("fn f(x: (" + ", ".join(["Int"] * 65) + ")) -> Int { match x { _ { 1 } } }\nfn main() {}\n")
+    r = run_cmd([SWEAT, "check", path, "--json"])
+    check(r.returncode == 1 and "E0901" in r.stderr and "depth limit" in r.stderr
+          and "unguarded" not in r.stderr, "match limit reports no spurious case", r.stderr)
+
+
+def check_pattern_duplicate_bindings(td):
+    def errors_for(name, src):
+        path = os.path.join(td, f"{name}.swt")
+        with open(path, "w") as f:
+            f.write(src)
+        r = run_cmd([SWEAT, "check", path, "--json"])
+        diags = []
+        for line in (r.stdout + "\n" + r.stderr).splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                diags.append(json.loads(line))
+            except Exception:
+                pass
+        return r, [d for d in diags if d.get("severity") == "error"]
+
+    duplicate_cases = (
+        ("dup_match_tuple", "module dup_match_tuple\nfn f(p: (Int, Int)) -> Int { match p { (x, x) { x + x } } }\nfn main() {}\n"),
+        ("dup_let_tuple", "module dup_let_tuple\nfn main() { let (x, x) = (1, 2); let _ = x }\n"),
+        ("dup_if_let_tuple", "module dup_if_let_tuple\nfn main() { if let (x, x) = (1, 2) { let _ = x } }\n"),
+        ("dup_for_tuple", "module dup_for_tuple\nfn main() { for (x, x) in [(1, 2)] { let _ = x } }\n"),
+        ("dup_variant_fields", "module dup_variant_fields\nenum E { a(x: Int, y: Int) }\nfn f(e: E) -> Int { match e { .a(x: v, y: v) { v + v } } }\nfn main() {}\n"),
+        ("dup_or_alt", "module dup_or_alt\nfn f(p: (Int, Int)) -> Int { match p { (x, x) | (x, x) { x } } }\nfn main() {}\n"),
+        ("dup_nested_or_path", "module dup_nested_or_path\nfn f(p: ((Int, Int), Int)) -> Int { match p { ((x | x), x) { x } } }\nfn main() {}\n"),
+    )
+    for name, src in duplicate_cases:
+        r, errs = errors_for(name, src)
+        check(
+            r.returncode != 0 and len(errs) == 1
+            and errs[0].get("code") == "E0601"
+            and "duplicate binding" in errs[0].get("message", ""),
+            f"pattern duplicate {name} -> one E0601",
+            f"rc={r.returncode}, errors={errs}, stderr={r.stderr.strip()[:240]}",
+        )
+
+    r, errs = errors_for(
+        "or_type_mismatch",
+        "module or_type_mismatch\nfn f(p: (Int, Bool)) -> Int { match p { (x, _) | (_, x) { x } } }\nfn main() {}\n",
+    )
+    check(
+        r.returncode != 0 and len(errs) == 1
+        and errs[0].get("code") == "E0601"
+        and "same type" in errs[0].get("message", ""),
+        "OR pattern alternatives still require matching binding types",
+        f"rc={r.returncode}, errors={errs}, stderr={r.stderr.strip()[:240]}",
+    )
+
+    _, _, err = build_and_run(td, "pattern_bind_ok", """module pattern_bind_ok
+enum E {
+  a(v: Int)
+  b(v: Int)
+}
+fn pick(e: E) -> Int {
+  match e { .a(v: x) | .b(v: x) { x } }
+}
+fn either(p: (Int, Int)) -> Int {
+  match p {
+    (0, x) | (x, 1) { x }
+    _ { 0 }
+  }
+}
+fn wild(p: (Int, Int)) -> Int { match p { (_, _) { 7 } } }
+fn arms(p: (Int, Int)) -> Int { match p { (x, _) { x } (_, x) { x } } }
+fn with_param(x: Int, p: (Int, Int)) -> Int { let (x, _) = p; x + 1 }
+fn main() {
+  assert pick(E.a(v: 3)) == 3
+  assert pick(E.b(v: 4)) == 4
+  assert either((0, 5)) == 5
+  assert either((2, 1)) == 2
+  assert either((2, 2)) == 0
+  assert wild((1, 2)) == 7
+  assert arms((8, 9)) == 8
+  assert with_param(1, (2, 3)) == 3
+  let (x, _) = (10, 11)
+  let (x, _) = (12, 13)
+  assert x == 12
+}
+""")
+    check(err is None, "pattern duplicate check allows wildcards, OR reuse, and distinct scopes", err or "")
+
+
 def check_trait_solver_limits(td):
     nested = "let w0 = 1\n" + "".join(f"  let w{i} = W(v: w{i - 1})\n" for i in range(1, 41)) + "  emit(w40)"
     _, _, err = build_and_run(td, "deep_conditional_impl", f"""module deep_conditional_impl
@@ -860,6 +1174,38 @@ fn run_tests() {
   }
   assert log2.len == 15usize && cnt > 15
 
+  /* A filtered count must still evaluate every predicate in source order,
+     even when the first match is enough to answer is_empty(). */
+  var seen = 0
+  handle {
+    let xs = make_ints()
+    assert !xs.filter(fn(x) { let _ = perform Count.tick(x); x == 3 }).is_empty()
+    assert xs.filter(fn(x) { let _ = perform Count.tick(x); x > 2 }).len == 3usize
+  } with Count {
+    fn tick(n, resume) { seen = seen * 10 + n; resume(0) }
+  }
+  assert seen == 3141531415
+
+  seen = 0
+  handle {
+    let xs = make_ints()
+    assert xs.map(fn(x) { let _ = perform Count.tick(x); 0 }).len() == 5usize
+    assert !xs.map(fn(x) { let _ = perform Count.tick(x); 0 }).is_empty()
+  } with Count {
+    fn tick(n, resume) { seen = seen * 10 + n; resume(0) }
+  }
+  assert seen == 3141531415
+
+  /* Observable stages keep eager order. The map must wait for the last tick. */
+  seen = 0
+  handle {
+    let xs = make_ints()
+    assert xs.filter(fn(x) { let _ = perform Count.tick(x); x == 1 }).map(fn(x) { let _ = perform Count.tick(7); 0 }).len == 2usize
+  } with Count {
+    fn tick(n, resume) { seen = seen * 10 + n; resume(0) }
+  }
+  assert seen == 3141577
+
   /* Effect-polymorphic user HOFs (pure + single + multi-effect union) */
   assert apply(21, fn(x) { x * 2 }) == 42
   var log3: List[String] = List.empty()
@@ -976,6 +1322,9 @@ fn transfer(x: Loud) -> Loud { x }
             ("early_return", "fn bad(x: Loud) -> Int { return observe(ref x) }"),
             ("borrowed_temporary", "fn bad() -> Int { observe(Loud(n: 1)) }"),
             ("field_temporary", "fn bad() -> Int { Loud(n: 2).n }"),
+            ("callback_temporary", """struct Job { item: Loud, run: fn() -> Int }
+fn make() -> Job { Job(item: Loud(n: 2), run: fn() 1) }
+fn bad() -> Int { make().run() }"""),
             ("try_release", "fn bad(x: Loud, y: Option[Int]) -> Option[Loud] { let _ = y?\n Option.some(x) }"),
             ("loop_may_skip", "fn bad(x: Loud, yes: Bool) -> Loud { while yes { return x }\n Loud(n: 2) }"),
             ("effect_unwind", "effect Stop { fn stop() }\nfn bad(x: Loud) Stop -> Loud { perform Stop.stop()\n x }"),
@@ -1040,12 +1389,32 @@ fn main() io { use_values()
         ran, _, err = build_and_run(td, "drop_erased_capture", erased)
         check(err is None and ran.stdout == "closed 5\nclosed 9\n",
               "qualifier survives aliases and forwarding, borrowed invocation stays pure, captures close exactly once", err)
-        thread_src = "use std.thread (Thread, TaskPool)\n" + callbacks + """fn pure_thread() -> Int {
+        thread_src = "use std.thread (Thread, TaskPool, ParallelRange, AtomicInt, parallel_chunks, parallel_find)\n" + callbacks + """fn pure_thread() -> Int {
   let worker = Thread.start(fn() -> Int { 4 })
   worker.join()
 }
+fn loud_range(n: Int) -> fn(USize, USize) drops(io) io -> Int {
+  let box = Box.new(Loud(n: n))
+  fn(start: USize, end: USize) -> Int { box.n }
+}
+fn loud_search(n: Int) -> fn(USize) drops(io) io -> Bool {
+  let box = Box.new(Loud(n: n))
+  fn(i: USize) -> Bool { box.n == 7 }
+}
+fn make_range() io -> ParallelRange {
+  let box = Box.new(Loud(n: 4))
+  ParallelRange.new(37usize, 3usize, 4usize, fn(i: USize) -> Int { box.n })
+}
+fn share_range() io {
+  let batch = make_range()
+  let cursor = AtomicInt.new(0)
+  let worker = Thread.start_io(fn() -> Int { batch.drain(cursor) })
+  let subtotal = batch.drain(cursor)
+  assert subtotal + worker.join() == 148
+}
 fn main() io {
   assert pure_thread() == 4
+  share_range()
   run_workers()
   assert heap_live_count() == 0
 }
@@ -1055,13 +1424,27 @@ fn run_workers() io {
   let pool = TaskPool.new(1usize)
   let task = pool.spawn_task(loud())
   assert task.join() == 9
+  assert pool.parallel_chunks(7usize, 2usize, loud_range(6)).unwrap_or(0) == 24
   pool.shutdown()
+  assert pool.parallel_chunks(7usize, 2usize, loud_range(8)).is_none()
+  assert parallel_chunks(2usize, 0usize, 2usize, loud_range(5)) == 0
+  assert parallel_chunks(2usize, 7usize, 2usize, loud_range(3)) == 12
+  assert parallel_find(2usize, 257usize, loud_search(7)).unwrap_or(1usize) == 0usize
+  assert parallel_find(2usize, 0usize, loud_search(10)).is_none()
+  assert pool.parallel_find(257usize, loud_search(11)).is_err()
 }
 """
         ran, _, err = build_and_run(td, "thread_capture_cleanup", thread_src)
-        check(err is None and ran.stdout == "closed 9\nclosed 9\n", "Thread.start_io and TaskPool close each worker capture once", err)
+        closes = "closed 4\nclosed 9\nclosed 9\nclosed 6\nclosed 8\nclosed 5\nclosed 3\nclosed 7\nclosed 10\nclosed 11\n"
+        check(err is None and ran.stdout == closes, "Threads, ranges, chunks and searches close each capture once, even when empty or rejected", err)
+        check_diag(td, "range_requires_cleanup_io", "use std.thread (ParallelRange)\n"
+                   + "fn bad(batch: ParallelRange) {}\nfn main() {}\n", "E0801")
         check_diag(td, "thread_requires_cleanup_io", "use std.thread (Thread)\n" + callbacks
                    + "fn bad() -> Int { Thread.start_io(loud()).join() }\nfn main() {}\n", "E0801")
+        check_diag(td, "collect_invokes_io", "use std.thread (parallel_collect, current_thread_id)\n"
+                   + "fn main() { let _ = parallel_collect(2usize, fn(i: USize) io -> I32 { current_thread_id() }) }\n", "E0801")
+        check_diag(td, "collect_cleanup_io", "use std.thread (parallel_collect)\n" + callbacks
+                   + "fn main() io { let f = loud(); let _ = parallel_collect(2usize, fn(i: USize) -> Int { f() }) }\n", "E0801")
         map_src = callbacks + """fn replace_values() io {
   var values: Map[Int, Callback] = Map.empty()
   values.set_io(1, loud())
@@ -1783,6 +2166,16 @@ fn main() io {
             "resource struct Token { id: Int }\nfn take(t: Token) -> Int { t.id }\nfn main() { let t = Token(id: 1); let _ = take(t); let _ = take(t) }\n",
             "E1044",
         )
+        # Check both sides of the eight-slot snapshot boundary and both
+        # input orders when a branch moves an outer resource.
+        for pad, branch in ((6, "if b { take(t) }"),
+                            (7, "if b {} else { take(t) }"),
+                            (15, "match b { true {} false { take(t) } }")):
+            locals_before = "".join(f"let _x{i} = {i}; " for i in range(pad))
+            check_diag(td, f"branch_move_{pad}",
+                       "resource struct Ticket { id: Int }\nfn take(t: Ticket) {}\n"
+                       "fn checked(b: Bool) { " + locals_before +
+                       "let t = Ticket(id: 3); " + branch + "; take(t) }\nfn main() {}\n", "E1044")
         check_diag(
             td,
             "loop_backedge_move",
@@ -1800,6 +2193,7 @@ fn main() io {
         sibling_fields = """
 struct Counter { n: Int }
 struct Session { panel: Counter, count: Int, items: List[Int], saved: List[Int] }
+struct Workspace { left: Session, right: Session, total: Int }
 impl Counter {
   fn step(inout self, inout other: Int) { self.n += 1; other += 2 }
 }
@@ -1808,6 +2202,13 @@ fn advance(inout s: Session) {
   s.panel.step(inout s.count)
   copy(s.saved, inout s.items)
 }
+fn increment(inout a: Int, inout b: Int) { a += 1; b += 2 }
+fn update(inout w: Workspace) {
+  w.left.panel.step(inout w.right.panel.n)
+  increment(inout w.left.panel.n, inout w.left.count)
+  increment(inout w.total, inout w.right.panel.n)
+  copy(w.left.saved, inout w.right.items)
+}
 fn main() {
   var values: List[Int] = List.empty()
   values.push(7)
@@ -1815,11 +2216,15 @@ fn main() {
   advance(inout s)
   assert s.panel.n == 2 && s.count == 4
   assert s.items.len() == 2usize && s.items[1usize] == 7 && s.saved.len() == 1usize
+  var w = Workspace(left: s, right: s, total: 0)
+  update(inout w)
+  assert w.left.panel.n == 4 && w.right.panel.n == 6 && w.left.count == 6 && w.total == 1
+  assert w.left.saved.len() == 1usize && w.right.items.len() == 3usize && s.items.len() == 2usize
 }
 """
-        for flags in ([], ["--release"]):
-            _, _, err = build_and_run(td, "sibling_fields", sibling_fields, extra_flags=flags)
-            check(err is None, f"exclusive receiver and sibling fields preserve value semantics {flags}", err or "")
+        for tag, flags, runner in [*native_modes, ("release", ["--release"], ())]:
+            _, _, err = build_and_run(td, f"sibling_fields_{tag}", sibling_fields, extra_flags=flags, runner=runner)
+            check(err is None, f"disjoint fields preserve value semantics ({tag})", err or "")
         prefix = "struct Pair { a: Int, b: Int }\nfn two(inout a: Int, inout b: Int) {}\n"
         for name, call in (
             ("repeated_field", "two(inout p.a, inout p.a)"),
@@ -1833,6 +2238,16 @@ fn main() {
                    "two(inout xs[0usize].a, inout xs[0usize].b) }\n", "E1040")
         check_diag(td, "boxed_siblings", prefix +
                    "fn main() { let p = Box.new(Pair(a: 1, b: 2)); two(inout p.a, inout p.b) }\n", "E1040")
+        nested = prefix + "struct Outer { p: Pair, n: Int }\nfn both(inout p: Pair, inout n: Int) {}\n"
+        for name, call in (
+            ("nested_same", "two(inout o.p.a, inout o.p.a)"),
+            ("nested_parent", "both(inout o.p, inout o.p.a)"),
+            ("nested_read", "read(o.p, inout o.p.b)"),
+        ):
+            check_diag(td, name, nested + "fn read(ref p: Pair, inout n: Int) {}\n"
+                       + "fn main() { var o = Outer(p: Pair(a: 1, b: 2), n: 3); " + call + " }\n", "E1040")
+        check_diag(td, "indexed_suffix", prefix + "struct T { xs: List[Pair], n: Int }\n"
+                   "fn main() { var t = T(xs: List.empty(), n: 1); two(inout t.xs[0usize].a, inout t.n) }\n", "E1040")
         check_diag(
             td,
             "list_ref_aliases_inout",
@@ -1857,18 +2272,11 @@ fn main() {
             "struct Bag { items: List[Int], sum: Int }\nfn step(inout b: Bag, x: Int) { b.sum += x }\nfn main() { var b = Bag(items: List.empty(), sum: 0); for x in b.items { step(inout b, x) } }\n",
             "E1048",
         )
-        check_diag(
-            td,
-            "nested_match_non_exhaustive_option_bool",
-            "fn f(x: Option[Bool]) -> Int { match x { .some(true) { 1 } .none { 0 } } }\nfn main() { let _ = f(Option.some(false)) }\n",
-            "E0901",
-        )
-        check_diag(
-            td,
-            "nested_match_non_exhaustive_tuple",
-            "fn f(p: (Bool, Bool)) -> Int { match p { (true, true) { 1 } (false, _) { 0 } } }\nfn main() { let _ = f((true, false)) }\n",
-            "E0901",
-        )
+        check_literal_ranges(td)
+        check_sparse_substitutions(td)
+        check_call_borrows(td)
+        check_match_witnesses(td)
+        check_pattern_duplicate_bindings(td)
         check_diag(
             td,
             "box_set_while_borrowed",

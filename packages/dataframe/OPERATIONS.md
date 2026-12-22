@@ -62,7 +62,7 @@ fn main() io {
 
 The join scans left rows in input order. Each row emits its matching right rows in their original order, or its null-extended row when requested. Unmatched right rows follow in original order. Duplicate keys produce every pair. Semi and anti share the original left columns. The other modes materialize all left columns, then all right columns with a `right.` prefix, including the right key. An existing left name that collides with a prefixed right name causes an error.
 
-The right side supplies the hash index. Expected work is linear in input keys and output cells. Prefer a smaller right side when output order and semantics permit. Space includes one index entry per distinct right key and, for paired output, a row link per right row. Row limits are checked during matching, before materializing columns. A result exceeding `max_rows`, 1,024 columns or 8,388,608 cells fails without returning a partial result. A zero row limit only allows an empty result.
+The right side supplies the lookup index. For text keys the join compares up to eight distinct values directly, then switches to a hash table on the ninth. Integer and boolean joins always use a hash table. Expected work is linear in input keys and output cells. Prefer a smaller right side when output order and semantics permit. Space includes one index entry per distinct right key and, for paired output, a row link per right row. Row limits are checked during matching, before materializing columns. A result exceeding `max_rows`, 1,024 columns or 8,388,608 cells fails without returning a partial result. A zero row limit only allows an empty result.
 
 ## Event-time windows
 

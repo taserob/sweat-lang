@@ -18,8 +18,103 @@ CHECK = r'''
 @forbid(unsafe)
 module io_throughput
 
-use std.io (BufReader, BufWriter, read_vectored, write_vectored)
-use std.rt (heap_live_count, zeroed_bytes)
+use std.io (BufReader, BufWriter, StackBufWriter, STACK_WRITER_CAP, read_vectored, write_vectored)
+use std.rt (heap_alloc_count, heap_live_count, zeroed_bytes)
+
+fn numbers() io fails IoError {
+  for cap in [0usize, 1usize, 2usize, 7usize, 19usize, 20usize, 21usize, 4096usize] {
+    var w = BufWriter.with_capacity(1, cap)
+    let before = heap_alloc_count()
+    for n in [Int.min, -100, -9, 0, 9, 10, 100, Int.max] {
+      w.write_int(n)?
+      w.write("=")?
+      w.write_int_line(n)?
+    }
+    for n in [0u64, 99u64, 4294967296u64, 9223372036854775808u64, U64.max] {
+      w.write_u64(n)?
+      w.write("=")?
+      w.write_u64_line(n)?
+    }
+    // Exercise every two-digit suffix, including embedded zeroes.
+    for n in 100..200 { w.write_int_line(n)? }
+    w.flush()?
+    assert heap_alloc_count() == before
+  }
+  var w = BufWriter.with_capacity(1, 20usize)
+  w.write_int(Int.min)?
+  assert w.buffered() == 20usize
+  w.flush()?
+  w.write("|")?
+  var other = w
+  other.write_int(-42)?
+  w.write_u64(17u64)?
+  other.flush()?
+  w.close()?
+  assert w.write_int(0).is_err() && w.write_u64_line(0u64).is_err()
+  // Filling a fixed buffer, copying it, appending and flushing need no heap.
+  let before = heap_alloc_count()
+  var local = StackBufWriter.new(1)
+  for _ in 0usize..(STACK_WRITER_CAP - 21usize) { local.write("a")? }
+  local.write_int_line(Int.min)?
+  assert local.buffered() == STACK_WRITER_CAP
+  local.write_int(1)?
+  assert local.buffered() == 1usize
+  var copy = local
+  copy.write_u64_line(U64.max)?
+  copy.flush()?
+  local.write_u64(42u64)?
+  local.write_line("!")?
+  local.close()?
+  assert local.write_int(1).is_err()
+  assert heap_alloc_count() == before
+  let over = "b".repeat(STACK_WRITER_CAP + 1usize)
+  copy.write(over)?
+  assert copy.buffered() == 0usize
+  copy.write_prefix("xyz".as_bytes(), 2usize)?
+  copy.close()?
+  // Reserve both sides of every decimal width change. A number that
+  // fits exactly stays pending, while one extra byte must flush first.
+  var edge = StackBufWriter.new(1)
+  var scale = 1
+  for i in 0..19 {
+    for n in [scale - 1, scale, -scale, -scale + 1] {
+      let need = String.from_int(n).len() + 1usize
+      for extra in 0usize..2usize {
+        edge.write(".".repeat(STACK_WRITER_CAP - need + extra))?
+        edge.write_int_line(n)?
+        if extra == 0usize { assert edge.buffered() == STACK_WRITER_CAP }
+        else { assert edge.buffered() == need }
+        edge.flush()?
+      }
+    }
+    if i != 18 { scale *= 10 }
+  }
+  for n in [9999999999999999999u64, 10000000000000000000u64, U64.max] {
+    let plain = String.from_u64(n).len()
+    for extra in 0usize..2usize {
+      edge.write(".".repeat(STACK_WRITER_CAP - plain - 1usize + extra))?
+      edge.write_u64_line(n)?
+      if extra == 0usize { assert edge.buffered() == STACK_WRITER_CAP }
+      else { assert edge.buffered() == plain + 1usize }
+      edge.flush()?
+    }
+    for extra in 0usize..2usize {
+      edge.write(".".repeat(STACK_WRITER_CAP - plain + extra))?
+      edge.write_u64(n)?
+      if extra == 0usize { assert edge.buffered() == STACK_WRITER_CAP }
+      else { assert edge.buffered() == plain }
+      edge.flush()?
+    }
+  }
+  for fd in [-1, 2147483648] {
+    var bad = StackBufWriter.new(fd)
+    assert bad.write_int(0).is_err() && bad.buffered() == 0usize
+    assert bad.write_int_line(0).is_err() && bad.buffered() == 0usize
+    assert bad.write_u64(0u64).is_err() && bad.buffered() == 0usize
+    assert bad.write_u64_line(0u64).is_err() && bad.buffered() == 0usize
+    assert bad.write("x").is_err()
+  }
+}
 
 fn run() io fails IoError -> Unit {
   // The outer list and its repeated elements both require detachment.
@@ -100,6 +195,7 @@ fn run() io fails IoError -> Unit {
     .err(e) { assert e.code == 9 }
     .ok(_) { assert false }
   }
+  numbers()?
 }
 fn main() io -> Unit {
   match run() { .ok(_) {} .err(e) { panic(e.message) } }
@@ -112,7 +208,7 @@ fn main() io -> Unit {
 PARTIAL = r'''
 @forbid(unsafe)
 module io_partial
-use std.io (BufReader, BufWriter, write_vectored, read_vectored, eprintln)
+use std.io (BufReader, BufWriter, StackBufWriter, STACK_WRITER_CAP, write_vectored, read_vectored, eprintln)
 use std.rt (heap_live_count, zeroed_bytes)
 
 fn run() io fails IoError -> Unit {
@@ -127,6 +223,17 @@ fn run() io fails IoError -> Unit {
     .ok(_) { assert false }
   }
   assert w.buffered() == 4096usize
+  match w.write_int_line(Int.min) {
+    .err(e) { assert e.code == 11 && w.buffered() == 4096usize }
+    .ok(_) { assert false }
+  }
+  var local = StackBufWriter.new(1)
+  local.write(".".repeat(STACK_WRITER_CAP - 5usize))?
+  local.write_int_line(-999)?
+  match local.write_int_line(Int.min) {
+    .err(e) { assert e.code == 11 && local.buffered() == STACK_WRITER_CAP }
+    .ok(_) { assert false }
+  }
   eprintln("ready")
   var ack = zeroed_bytes(4usize)
   assert (inout r).read_into(inout ack)? == 1usize
@@ -150,6 +257,12 @@ fn run() io fails IoError -> Unit {
   assert incoming[0][1usize] == 43u8 && incoming[0][2usize] == 0u8
   assert ack[1usize] == 0u8
   assert write_vectored(1, parts, first)? == 4096usize
+  eprintln("ready")
+  assert r.read_bytes(1usize)?.len() == 1usize
+  local.write_int_line(Int.min)?
+  assert local.buffered() == 21usize
+  local.flush()?
+  assert local.buffered() == 0usize
 }
 fn main() io -> Unit {
   match run() { .ok(_) {} .err(e) { panic(e.message) } }
@@ -219,7 +332,7 @@ module io_limits
 use std.fs (read_bounded, read_to_string, read_dir, write_string, atomic_write, atomic_write_bytes,
             remove_file, mkdir_all, exists, file_size, walk_dir)
 use std.io (BufReader, BufWriter)
-use std.rt (heap_live_count)
+use std.rt (heap_alloc_count, heap_live_count)
 
 fn check_files() io fails IoError -> Unit {
   let bad = "input.bin" + String.from_byte(0u8) + ".invalid"
@@ -237,6 +350,22 @@ fn check_files() io fails IoError -> Unit {
     assert read_bounded("sample", n + 1usize)? == payload
     assert read_bounded("sample", n - 1usize).is_err()
     assert read_to_string("sample")? == payload
+  }
+  // Check both sides of the short-block compaction boundary. A mostly
+  // full direct read can return the original allocation, including at EOF.
+  for n in [0usize, 1usize, 2048usize, 2049usize, 4095usize, 4096usize] {
+    let payload = original.slice(0usize, n)
+    write_string("sample", payload)?
+    var r = BufReader.open("sample")?
+    let before = heap_alloc_count()
+    let block = r.read_bytes(4096usize)?
+    if n > 2048usize { assert heap_alloc_count() == before + 1u64 }
+    assert block.len() == n && block.as_string() == payload
+    assert r.read_bytes(4096usize)?.is_empty()
+    r.close()
+    var changed = block
+    changed.push(90u8)
+    assert changed[n] == 90u8 && block.as_string() == payload
   }
   match read_to_string(bad) {
     .ok(_) { panic("accepted NUL") }
@@ -270,6 +399,13 @@ fn check_close() io fails IoError -> Unit {
     (inout writer).close()?
     assert (inout writer).write("closed").is_err()
     assert read_to_string("sample")? == "ok"
+    // The digits fit exactly. A failed flush for LF must retain them.
+    var exact = BufWriter.create_with_capacity("/dev/full", 20usize)?
+    match exact.write_u64_line(U64.max) {
+      .ok(_) { panic("missing write error") }
+      .err(e) { assert e.code == 28 && exact.buffered() == 20usize }
+    }
+    assert exact.close().is_err()
     var full = BufWriter.create("/dev/full")?
     (inout full).write("buffered")?
     assert (inout full).flush().is_err() && full.buffered() == 8usize
@@ -283,8 +419,56 @@ fn check_close() io fails IoError -> Unit {
   }
 }
 
+fn check_byte_blocks() io fails IoError -> Unit {
+  // A direct-only default reader need not allocate a staging buffer.
+  let before = heap_alloc_count()
+  var unused = BufReader.new(0)
+  assert unused.read_bytes(0usize)?.is_empty()
+  assert heap_alloc_count() == before
+  unused.close()
+  var primed = BufReader.with_capacity(0, 0usize)
+  assert heap_alloc_count() == before + 1u64
+  primed.close()
+
+  // Stage a header, consume a second small field, then cross a refill.
+  let payload = "abcdefgh".repeat(512usize)
+  write_string("sample", "abCD" + payload + "tail\n")?
+  var reader = BufReader.open("sample")?
+  let first = reader.read_bytes(2usize)?
+  let mark = heap_alloc_count()
+  let second = reader.read_bytes(2usize)?
+  assert heap_alloc_count() == mark + 1u64
+  let block = reader.read_bytes(4096usize)?
+  assert reader.read_line()?.unwrap_or("") == "tail"
+  assert reader.read_bytes(1usize)?.is_empty()
+  reader.close()
+  assert first.as_string() == "ab" && second.as_string() == "CD"
+  assert block.as_string() == payload
+}
+
 fn check_positions() io fails IoError -> Unit {
   write_string("position", "abc\ndefgh")?
+  // A bounded fill consumes buffered bytes first. Bad ranges and empty
+  // destinations must neither detach the destination nor advance the file.
+  var ranges = BufReader.open_regular("position")?
+  assert ranges.read_bytes(1usize)?.as_string() == "a"
+  var window = "------".as_bytes()
+  let original = window
+  let start = heap_alloc_count()
+  assert ranges.read_fill_range(inout window, 6usize, 0usize)? == 0usize
+  assert ranges.read_fill_range(inout window, 7usize, 0usize).is_err()
+  assert ranges.read_fill_range(inout window, 1usize, USize.max).is_err()
+  assert ranges.read_fill_range(inout window, USize.max, 1usize).is_err()
+  assert heap_alloc_count() == start
+  assert ranges.read_fill_range(inout window, 1usize, 3usize)? == 3usize
+  assert window.as_string() == "-bc\n--" && original.as_string() == "------"
+  assert ranges.read_fill_range(inout window, 0usize, 6usize)? == 5usize
+  assert window.as_string() == "defgh-"
+  assert ranges.read_fill_range(inout window, 1usize, 1usize)? == 0usize
+  assert ranges.read_fill_range(inout window, 3usize, 4usize).is_err()
+  ranges.close()
+  assert ranges.read_fill_range(inout window, 0usize, 0usize).is_err()
+
   var reader = BufReader.open_regular("position")?
   assert (inout reader).read_line()?.unwrap_or("") == "abc"
   var dst = "???".as_bytes()
@@ -315,6 +499,7 @@ fn check_positions() io fails IoError -> Unit {
 
 fn check_stream() io fails IoError -> Unit {
   check_positions()?
+  check_byte_blocks()?
 
   var r = BufReader.with_capacity(0, 3usize)
   var pipe_dst = "??".as_bytes()
@@ -449,6 +634,21 @@ def check_line_limits(compiler, directory):
 
 def check(compiler, directory):
     check_line_limits(compiler, directory)
+    values = [-2**63, -100, -9, 0, 9, 10, 100, 2**63-1, 0, 99, 2**32, 2**63, 2**64-1]
+    pairs = b"".join(f"{n}={n}\n".encode() for n in values)
+    suffixes = b"".join(f"{n}\n".encode() for n in range(100, 200))
+    numbers = (pairs + suffixes) * 8 + b"-9223372036854775808|-42|17"
+    numbers += b"a" * (1024 - 21) + b"-9223372036854775808\n118446744073709551615\n142!\n"
+    numbers += b"b" * 1025 + b"xy"
+    for i in range(19):
+        scale = 10**i
+        for n in (scale - 1, scale, -scale, 1 - scale):
+            line = f"{n}\n".encode()
+            numbers += line.rjust(1024, b".") + line.rjust(1025, b".")
+    for n in (9999999999999999999, 10000000000000000000, 2**64 - 1):
+        for suffix in (b"\n", b""):
+            value = str(n).encode() + suffix
+            numbers += value.rjust(1024, b".") + value.rjust(1025, b".")
     pattern = bytes(i % 256 for i in range(262))
     data = b"abcde" + pattern + b"12345abc\r\n\nleft" + b"z" * (65535 - 9) + b"right\r\n"
     data += b"x" * 65537 + b"last"
@@ -466,7 +666,8 @@ def check(compiler, directory):
             exe = build(compiler, directory, "check", CHECK, target, opt)
             with source.open("rb") as stream:
                 p = subprocess.run([*runner, exe], stdin=stream, capture_output=True, timeout=20)
-            assert p.returncode == 0 and p.stdout == b"bcde" + pattern + b"2345Y2345X" + b"x" * 65537, p
+            expected = b"bcde" + pattern + b"2345Y2345X" + b"x" * 65537 + numbers
+            assert p.returncode == 0 and p.stdout == expected, (target, opt, p.stderr, p.stdout[-500:])
             data = b"ab\r\n\r\n\n12345\r-too-long\nend\nabcdefg"
             exe = build(compiler, directory, "bounds", BOUNDS, target, opt)
             subprocess.run([*runner, exe], input=data, cwd=directory, check=True, timeout=15)
@@ -481,19 +682,19 @@ def check(compiler, directory):
             sample = (pattern * 256)[:n]
             got = subprocess.run([*runner, exe], input=sample, capture_output=True, timeout=10)
             assert got.returncode == 0 and got.stdout == sample, (n, got.stderr)
-        print(f"PASS {target} buffered and vectored I/O, shared buffers, EOF and errors")
+        print(f"PASS {target} buffered and vectored I/O, allocation-free integers, shared buffers, EOF and errors")
         exe = build(compiler, directory, "partial", PARTIAL, target)
         with subprocess.Popen([*runner, exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, bufsize=0, preexec_fn=pipe_setup) as proc:
             try:
-                for tag in b"ABA":
+                for tag in b"ABAB":
                     assert select.select([proc.stderr], [], [], 10)[0], "timeout waiting for writer"
                     marker = proc.stderr.readline()
                     assert marker == b"ready\n", marker
                     assert proc.stdout.read(4096) == bytes([tag]) + bytes(4095)
                     proc.stdin.write(b"+")
                 assert proc.wait(timeout=10) == 0, proc.stderr.read()
-                assert proc.stdout.read() == b"B" + bytes(4095)
+                assert proc.stdout.read() == b"." * (1024 - 5) + b"-999\n-9223372036854775808\n"
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -505,8 +706,60 @@ def pipe_setup():
     os.set_blocking(1, False)
 
 
+def benchmark_numbers(compiler, directory, baseline):
+    """Compare decimal writes with string interpolation on the same signed and unsigned pairs."""
+    template = r'''module decimal_bench
+use std.io (BufWriter, eprintln)
+use std.rt (heap_alloc_count, to_u64)
+
+fn run() io fails IoError {
+  var w = BufWriter.new(1)
+  let before = heap_alloc_count()
+  for i in 0..250000 {
+    let n = i - 125000
+    let u = U64.max - to_u64(i)
+    OUTPUT
+  }
+  w.flush()?
+  let allocations = heap_alloc_count() - before
+  eprintln("{allocations}")
+}
+fn main() io { match run() { .ok(_) {} .err(e) { panic(e.message) } } }
+'''
+    variants = {
+        "interpolated": (baseline or compiler, 'w.write("{n}")?\n    w.write(",")?\n    w.write_line("{u}")?'),
+        "decimal": (compiler, 'w.write_int(n)?\n    w.write(",")?\n    w.write_u64_line(u)?'),
+    }
+    expected = b"".join(f"{i - 125000},{2**64 - 1 - i}\n".encode() for i in range(250000))
+    binaries = {}
+    counts = {}
+    samples = {name: [] for name in variants}
+    for name, (tool, output) in variants.items():
+        src = directory / "numbers.swt"
+        src.write_text(template.replace("OUTPUT", output))
+        exe = directory / name
+        subprocess.run([tool, "build", src, "--release", "--strip", "--no-cache", "-o", exe],
+                       check=True, timeout=60)
+        result = subprocess.run([exe], capture_output=True, check=True, timeout=30)
+        assert result.stdout == expected, name
+        counts[name] = int(result.stderr)
+        binaries[name] = exe
+    assert counts["decimal"] == 0
+    for trial in range(8):
+        for name in (reversed(binaries) if trial % 2 else binaries):
+            start = perf_counter()
+            subprocess.run([binaries[name]], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           check=True, timeout=30)
+            if trial:
+                samples[name].append(perf_counter() - start)
+    for name, exe in binaries.items():
+        print(f"{name} 500k integers {1000 * median(samples[name]):.2f} ms "
+              f"{counts[name]} allocations {exe.stat().st_size} stripped bytes")
+
+
 def benchmark(compiler, directory, baseline):
     """Measure a regular-file transfer, including program startup and checked output."""
+    benchmark_numbers(compiler, directory, baseline)
     programs = {
         "bounded file": """let data = std.fs.read_bounded("benchmark.bin", 16777216usize)?
     (inout w).write(data)?""",

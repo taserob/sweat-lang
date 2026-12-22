@@ -3,9 +3,10 @@ module sweatc.elf
 use std.rt (load_u32, load_u64, store_u32, store_u64, ptr_from_int, int_from_ptr, to_int, to_u8, to_u32, to_u64, to_usize)
 use sweatc.sys (write_file_bytes)
 use sweatc.mem (Str, Arena, ByteBuf, memcpy_raw, arena_alloc, bbuf_new, bbuf_push, bbuf_append, bbuf_str, bbuf_lit, bbuf_u16_le, bbuf_u32_le, bbuf_u64_le)
-use sweatc.dwarf (DwarfSections, dwarf_empty_sections)
+use sweatc.dwarf (DwarfSections, dwarf_empty_sections, dwarf_elf_capacity)
 use sweatc.a64 (
-  A64Asm, A64_LBL_STRIDE, A64_FIX_STRIDE,
+  A64Asm, A64_FIX_STRIDE,
+  A64_FIX_ADR_RO, A64_FIX_ADR_LBL,
   A64_FIX_ADRP_BSS, A64_FIX_ADD_BSS_LO12,
   A64_FIX_ADRP_RO, A64_FIX_ADD_RO_LO12,
   A64_FIX_ADRP_LBL, A64_FIX_ADD_LBL_LO12,
@@ -42,6 +43,7 @@ const STT_NOTYPE: U32 = 0u32
 const STT_FUNC: U32 = 2u32
 const STT_SECTION: U32 = 3u32
 
+const R_AARCH64_ADR_PREL_LO21: U64 = 274u64
 const R_AARCH64_ADR_PREL_PG_HI21: U64 = 275u64
 const R_AARCH64_ADD_ABS_LO12_NC: U64 = 277u64
 const R_AARCH64_CALL26: U64 = 283u64
@@ -92,32 +94,45 @@ fn elf_page_up(v: U64) -> U64 {
   (v + 0xfffu64) & 0xfffffffffffff000u64
 }
 
-pub fn elf_pie_text_vaddr(bss_size: USize) -> U64 {
-  let phnum: USize = if bss_size > 0usize {
-    4usize
-  } else {
-    2usize
-  }
-  to_u64(64usize + 56usize * phnum)
+// The writer and both instruction fixup passes must agree on all three bases.
+pub struct PieLayout {
+  pub text_off: USize
+  pub rodata_off: USize
+  pub ro_delta: USize
+  pub bss_delta: USize
+  pub phnum: U32
+  pub separate_ro: Bool
 }
 
-pub fn elf_rodata_vaddr_delta(text_len: USize, bss_size: USize) -> USize {
-  if bss_size > 0usize {
-    text_len + 0x1000usize
-  } else {
-    text_len
+pub fn elf_pie_layout(text_len: USize, rodata_len: USize, bss_size: USize, keep_ro: Bool, stable_text_mod32: Bool) -> PieLayout {
+  // Removing the final writable slot must not turn read-only data executable.
+  let separate_ro = rodata_len != 0usize && (bss_size != 0usize || keep_ro)
+  var phnum = 2u32 // RX text and NX stack
+  if separate_ro { phnum += 1u32 }
+  if bss_size != 0usize { phnum += 1u32 }
+  // x86-64 loop placement needs a stable 16 mod 32 text base before the final
+  // decision about separate read-only and writable loads. Other targets keep
+  // their existing 16-byte layout.
+  var start = (64usize + 56usize * to_usize(phnum) + 15usize) & 0xfffffffffffffff0usize
+  if stable_text_mod32 { start = start | 16usize }
+  if bss_size == 0usize && !separate_ro {
+    return PieLayout(text_off: start, rodata_off: start + text_len, ro_delta: text_len,
+                     bss_delta: 0usize, phnum: phnum, separate_ro: false)
   }
-}
-
-pub fn elf_bss_vaddr_delta(text_len: USize, rodata_len: USize, bss_size: USize) -> USize {
-  if bss_size == 0usize {
-    return 0usize
+  // A separate PF_R mapping must not share a virtual page with RX. Usually
+  // leave a virtual gap and pack the file. If starting partway through a page
+  // would map an extra page, align the file and virtual addresses together.
+  let end = start + text_len
+  var off = end
+  var addr = end + 4096usize
+  let leading = end & 4095usize
+  if rodata_len > 0usize && (leading == 0usize || leading + rodata_len > to_usize(elf_page_up(to_u64(rodata_len)))) {
+    off = to_usize(elf_page_up(to_u64(end)))
+    addr = off
   }
-  /* Phdrs: PT_LOAD RX (.text) + PT_LOAD R (.rodata) + PT_LOAD RW (.bss) + PT_GNU_STACK NX = 4 phdrs */
-  let text_off: USize = 64usize + 56usize * 4usize
-  let rodata_vaddr = to_u64(text_off + text_len + 0x1000usize)
-  let bss_vaddr = to_usize(elf_page_up(rodata_vaddr + to_u64(rodata_len)))
-  bss_vaddr - text_off
+  let bss = to_usize(elf_page_up(to_u64(addr + rodata_len)))
+  PieLayout(text_off: start, rodata_off: off, ro_delta: addr - start, bss_delta: bss - start,
+            phnum: phnum, separate_ro: separate_ro)
 }
 
 fn put_pad(inout a: Arena, inout b: ByteBuf, align: USize) unsafe -> Unit {
@@ -199,40 +214,21 @@ pub fn elf_write_pie_ex(
   ref text: ByteBuf,
   ref rodata: ByteBuf,
   bss_size: USize,
+  ref layout: PieLayout,
   entry_text_off: USize,
   ref syms: ElfSymList,
   ref dw: DwarfSections
 ) unsafe io -> Bool {
   let ehdr_size: USize = 64usize
   let phdr_size: USize = 56usize
-  /* Minimal (bss_size == 0, e.g. 840 B hello): 2 phdrs (PT_LOAD RX + PT_GNU_STACK NX).
-     Non-minimal (bss_size > 0): separate strictly read-only PF_R .rodata segment (never W, never X!)
-     at vaddr = rodata_off + 0x1000 (0 bytes file padding, strictly page-disjoint from RX .text!). */
-  let sep_ro = bss_size > 0usize && rodata.len > 0usize
-  var phnum: U32 = 2u32
-  if bss_size > 0usize {
-    if sep_ro {
-      phnum = 4u32
-    } else {
-      phnum = 3u32
-    }
-  }
-  let text_off: USize = if bss_size > 0usize {
-    ehdr_size + phdr_size * 4usize
-  } else {
-    ehdr_size + phdr_size * 2usize
-  }
+  let text_off = layout.text_off
   let text_vaddr = to_u64(text_off)
   let text_end = text_off + text.len
-  let rodata_off = text_end
-  let rodata_vaddr = if bss_size > 0usize {
-    to_u64(rodata_off + 0x1000usize)
-  } else {
-    to_u64(rodata_off)
-  }
+  let rodata_off = layout.rodata_off
+  let rodata_vaddr = text_vaddr + to_u64(layout.ro_delta)
   let load_filesz = rodata_off + rodata.len
   let bss_vaddr = if bss_size > 0usize {
-    elf_page_up(rodata_vaddr + to_u64(rodata.len))
+    text_vaddr + to_u64(layout.bss_delta)
   } else {
     0u64
   }
@@ -327,11 +323,7 @@ pub fn elf_write_pie_ex(
     i += 1usize
   }
 
-  let dw_extra = if dw.has_dwarf {
-    dw.debug_abbrev.len + dw.debug_info.len + dw.debug_line.len + dw.debug_str.len + dw.debug_frame.len + dw.debug_gdb_scripts.len + 768usize
-  } else {
-    0usize
-  }
+  let dw_extra = dwarf_elf_capacity(dw)
 
   /* Assemble ELF binary */
   var out = bbuf_new(inout a, load_filesz + shstrtab.len + symtab.len + strtab.len + dw_extra + 1024usize)
@@ -341,6 +333,7 @@ pub fn elf_write_pie_ex(
     z += 1usize
   }
   bbuf_append(inout a, inout out, text.ptr, text.len)
+  if out.len < rodata_off { put_pad(inout a, inout out, 4096usize) }
   bbuf_append(inout a, inout out, rodata.ptr, rodata.len)
 
   let shstrtab_off = out.len
@@ -443,23 +436,18 @@ pub fn elf_write_pie_ex(
   bbuf_u32_le(inout a, inout eh, 0u32)
   bbuf_u16_le(inout a, inout eh, to_u32(ehdr_size))
   bbuf_u16_le(inout a, inout eh, to_u32(phdr_size))
-  bbuf_u16_le(inout a, inout eh, phnum)
+  bbuf_u16_le(inout a, inout eh, layout.phnum)
   bbuf_u16_le(inout a, inout eh, 64u32)
   bbuf_u16_le(inout a, inout eh, shnum)
   bbuf_u16_le(inout a, inout eh, shstrndx)
 
+  let rx_len = if layout.separate_ro { to_u64(text_end) } else { to_u64(load_filesz) }
+  put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, 0u64, 0u64, 0u64, rx_len, rx_len, 0x1000u64)
+  if layout.separate_ro {
+    put_phdr(inout a, inout eh, PT_LOAD, PF_R, to_u64(rodata_off), rodata_vaddr, rodata_vaddr, to_u64(rodata.len), to_u64(rodata.len), 0x1000u64)
+  }
   if bss_size > 0usize {
-    /* Phdr 0: PT_LOAD RX (Ehdr + Phdrs + .text ONLY — never .rodata!) */
-    put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, 0u64, 0u64, 0u64, to_u64(text_end), to_u64(text_end), 0x1000u64)
-    /* Phdr 1: PT_LOAD R (strictly read-only .rodata — never W, never X!) */
-    if sep_ro {
-      put_phdr(inout a, inout eh, PT_LOAD, PF_R, to_u64(rodata_off), rodata_vaddr, rodata_vaddr, to_u64(rodata.len), to_u64(rodata.len), 0x1000u64)
-    }
-    /* Phdr 2: PT_LOAD RW (.bss) */
     put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_W, 0u64, bss_vaddr, bss_vaddr, 0u64, to_u64(bss_size), 0x1000u64)
-  } else {
-    /* Minimal zero-BSS PIE: Phdr 0 PT_LOAD RX (.text + .rodata) at base vaddr 0x0 */
-    put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, 0u64, 0u64, 0u64, to_u64(load_filesz), to_u64(load_filesz), 0x1000u64)
   }
 
   /* Final Phdr: PT_GNU_STACK (PF_R | PF_W -> explicit non-executable stack) */
@@ -479,7 +467,8 @@ pub fn elf_write_pie(
   ref syms: ElfSymList
 ) unsafe io -> Bool {
   let dw = dwarf_empty_sections(inout a)
-  elf_write_pie_ex(inout a, out_cstr, EM_X86_64, text, rodata, bss_size, entry_text_off, syms, dw)
+  let layout = elf_pie_layout(text.len, rodata.len, bss_size, false, false)
+  elf_write_pie_ex(inout a, out_cstr, EM_X86_64, text, rodata, bss_size, layout, entry_text_off, syms, dw)
 }
 
 fn put_rela_a64(inout a: Arena, inout b: ByteBuf, r_offset: U64, sym_idx: U64, r_type: U64, r_addend: Int) unsafe -> Unit {
@@ -619,7 +608,12 @@ pub fn elf_write_obj_a64(
     let kind = load_u32(x.fixups_ptr, foff + 0usize)
     let coff = load_u64(x.fixups_ptr, foff + 8usize)
     let target = load_u64(x.fixups_ptr, foff + 16usize)
-    if kind == A64_FIX_ADRP_RO {
+    if kind == A64_FIX_ADR_RO {
+      put_rela_a64(inout a, inout rela, coff, 2u64, R_AARCH64_ADR_PREL_LO21, to_int(target))
+    } else if kind == A64_FIX_ADR_LBL {
+      let loff = to_int(x.labels.offset(to_usize(target)))
+      put_rela_a64(inout a, inout rela, coff, 1u64, R_AARCH64_ADR_PREL_LO21, loff)
+    } else if kind == A64_FIX_ADRP_RO {
       put_rela_a64(inout a, inout rela, coff, 2u64, R_AARCH64_ADR_PREL_PG_HI21, to_int(target))
     } else if kind == A64_FIX_ADD_RO_LO12 {
       put_rela_a64(inout a, inout rela, coff, 2u64, R_AARCH64_ADD_ABS_LO12_NC, to_int(target))
@@ -628,10 +622,10 @@ pub fn elf_write_obj_a64(
     } else if kind == A64_FIX_ADD_BSS_LO12 {
       put_rela_a64(inout a, inout rela, coff, 3u64, R_AARCH64_ADD_ABS_LO12_NC, to_int(target))
     } else if kind == A64_FIX_ADRP_LBL {
-      let loff = to_int(load_u64(x.labels_ptr, to_usize(target) * A64_LBL_STRIDE))
+      let loff = to_int(x.labels.offset(to_usize(target)))
       put_rela_a64(inout a, inout rela, coff, 1u64, R_AARCH64_ADR_PREL_PG_HI21, loff)
     } else if kind == A64_FIX_ADD_LBL_LO12 {
-      let loff = to_int(load_u64(x.labels_ptr, to_usize(target) * A64_LBL_STRIDE))
+      let loff = to_int(x.labels.offset(to_usize(target)))
       put_rela_a64(inout a, inout rela, coff, 1u64, R_AARCH64_ADD_ABS_LO12_NC, loff)
     } else if kind == A64_FIX_EXT_CALL26 {
       put_rela_a64(inout a, inout rela, coff, to_u64(ext_base_sym) + target, R_AARCH64_CALL26, 0)
@@ -639,11 +633,7 @@ pub fn elf_write_obj_a64(
     i += 1usize
   }
 
-  let dw_extra = if dw.has_dwarf {
-    dw.debug_abbrev.len + dw.debug_info.len + dw.debug_line.len + dw.debug_str.len + dw.debug_frame.len + dw.debug_gdb_scripts.len + 768usize
-  } else {
-    0usize
-  }
+  let dw_extra = dwarf_elf_capacity(dw)
 
   var out = bbuf_new(inout a, 64usize + x.code.len + x.rodata.len + rela.len + symtab.len + strtab.len + shstrtab.len + dw_extra + 1024usize)
   var z: USize = 0usize

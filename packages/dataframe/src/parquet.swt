@@ -1,18 +1,18 @@
 module dataframe.parquet
 
 // Flat Parquet columns. All page, metadata and cursor offsets are byte counts.
-use dataframe (Column, DataFrame, Kind)
+use dataframe (Rows, Column, DataFrame, Projection, Kind, MAX_CELLS, MAX_COLUMNS, MAX_TEXT)
 use std.math (is_finite)
-use std.rt (to_int, to_u8, to_u32, to_u64, to_usize, f64_bits, f64_from_bits)
-use std.unicode (is_valid_utf8)
+use std.rt (to_int, to_u8, to_u32, to_usize, f64_from_bits)
+use dataframe.binary (put32, u32 as le32, u64, null_count, write_payload, Payload, TextIndex)
 use std.compress (crc32, gzip_decompress, zstd_decompress)
 
 const MAX_FILE: USize = 134217728usize
-const MAX_CELLS: USize = 8388608usize
 const MAX_PAGE: USize = 16777216usize
-const MAX_TEXT: USize = 1048576usize
 const MAX_HEADER: USize = 1048576usize
 const MAX_FOOTER: USize = 16777216usize
+const PAGE_ROWS: USize = 65536usize
+const TEXT_TARGET: USize = 8388608usize
 const MISSING: USize = 4294967295usize
 
 fn physical(kind: Kind) -> USize {
@@ -21,26 +21,6 @@ fn physical(kind: Kind) -> USize {
     .integer { 2usize }
     .real { 5usize }
     .text { 6usize }
-  }
-}
-
-fn append_text(inout b: Bytes, ref s: String) {
-  for i in 0usize..s.len() { (inout b).push(s.byte_at(i)) }
-}
-
-fn put32(inout b: Bytes, value: USize) {
-  var x = value
-  for _ in 0usize..4usize {
-    (inout b).push(to_u8(x & 255usize))
-    x = x >> 8usize
-  }
-}
-
-fn put64(inout b: Bytes, value: U64) {
-  var x = value
-  for _ in 0usize..8usize {
-    (inout b).push(to_u8(x & 255u64))
-    x = x >> 8u64
   }
 }
 
@@ -62,7 +42,7 @@ fn number(inout b: Bytes, tag: U8, value: USize) {
 
 fn binary(inout b: Bytes, ref s: String) {
   varint(inout b, s.len())
-  append_text(inout b, s)
+  (inout b).extend(s)
 }
 
 fn structs(inout b: Bytes, size: USize) {
@@ -137,24 +117,45 @@ fn write_metadata(inout b: Bytes, ref frame: DataFrame, ref offsets: List[USize]
   (inout b).push(0u8)
 }
 
-// Use one RLE run for a uniform page, otherwise one bit-packed run.
-// Nulls occupy no space in the PLAIN payload.
-fn write_page(inout b: Bytes, ref rows: List[USize], ref col: Column, start: USize) fails String -> USize {
-  var end = start
+// Text pages may reach the payload target before the row limit.
+// Keep their exact boundaries and sizes for the emission pass.
+struct PageLayout {
+  start: USize
+  end: USize
+  uniform: Bool
+  present: USize
+  levels: USize
+  run: USize
+  length: USize
+}
+
+fn layout_page(ref rows: Rows, ref col: Column, start: USize) -> PageLayout {
+  let limit = if rows.len() - start > PAGE_ROWS { start + PAGE_ROWS } else { rows.len() }
+  var end = limit
   var bytes = 0usize
   var present = 0usize
-  while end < rows.len() && end - start < 65536usize && bytes < 8388608usize {
-    let i = rows[end]
-    if col.present[i] != 0u8 {
-      present += 1usize
-      if col.kind == Kind.text { bytes += 4usize + col.strings[i].len() }
+  if col.kind == Kind.text && rows.is_dense() && null_count(rows, start, limit, col) == 0usize {
+    var i = rows.at(start)
+    end = start
+    while end < limit && bytes < TEXT_TARGET {
+      bytes += 4usize + col.strings[i].len()
+      end += 1usize
+      i += 1usize
     }
-    end += 1usize
-  }
-  if col.kind == Kind.boolean {
-    bytes = (present + 7usize) / 8usize
-  } else if col.kind != Kind.text {
-    bytes = present * 8usize
+    present = end - start
+  } else if col.kind == Kind.text {
+    end = start
+    while end < limit && bytes < TEXT_TARGET {
+      let i = rows.at(end)
+      if col.present[i] != 0u8 {
+        present += 1usize
+        bytes += 4usize + col.strings[i].len()
+      }
+      end += 1usize
+    }
+  } else {
+    present = limit - start - null_count(rows, start, limit, col)
+    if col.kind == Kind.boolean { bytes = (present + 7usize) / 8usize } else { bytes = present * 8usize }
   }
   let n = end - start
   let groups = (n + 7usize) / 8usize
@@ -164,6 +165,14 @@ fn write_page(inout b: Bytes, ref rows: List[USize], ref col: Column, start: USi
   if run >= 128usize { levels += 1usize }
   if run >= 16384usize { levels += 1usize }
   let length = 4usize + levels + bytes
+  PageLayout(start: start, end: end, uniform: uniform, present: present, levels: levels, run: run, length: length)
+}
+
+// Use one RLE run for a uniform page, otherwise one bit-packed run.
+// Nulls occupy no space in the PLAIN payload.
+fn write_page(inout b: Bytes, ref rows: Rows, ref col: Column, ref page: PageLayout) fails String -> Unit {
+  let n = page.end - page.start
+  let length = page.length
   if b.len() + 64usize + length > MAX_FILE { fail "Parquet output too large" }
   number(inout b, 0x15u8, 0usize)
   number(inout b, 0x15u8, length)
@@ -175,66 +184,51 @@ fn write_page(inout b: Bytes, ref rows: List[USize], ref col: Column, start: USi
   number(inout b, 0x15u8, 3usize)
   (inout b).push(0u8)
   (inout b).push(0u8)
-  put32(inout b, levels)
-  varint(inout b, run)
-  var bits = 0u8
-  var shift = 0u8
-  if uniform {
-    let flag = if present == 0usize { 0u8 } else { 1u8 }
+  put32(inout b, page.levels)
+  varint(inout b, page.run)
+  if page.uniform {
+    let flag = if page.present == 0usize { 0u8 } else { 1u8 }
     (inout b).push(flag)
-    if present == 0usize { return end }
+    if page.present == 0usize { return }
   } else {
-    for j in start..end {
-      bits = bits | (col.present[rows[j]] << shift)
-      shift += 1u8
-      if shift == 8u8 {
-        (inout b).push(bits)
-        bits = 0u8
-        shift = 0u8
-      }
-    }
-    if shift != 0u8 { (inout b).push(bits) }
+    write_payload(inout b, rows, page.start, page.end, col, Payload.validity)
   }
-  bits = 0u8
-  shift = 0u8
-  for j in start..end {
-    let i = rows[j]
-    if !uniform && col.present[i] == 0u8 { continue }
-    match col.kind {
-      .text {
-        put32(inout b, col.strings[i].len())
-        append_text(inout b, col.strings[i])
-      }
-      .integer { put64(inout b, to_u64(col.integers[i])) }
-      .real { put64(inout b, f64_bits(col.reals[i])) }
-      .boolean {
-        if col.flags[i] { bits = bits | (1u8 << shift) }
-        shift += 1u8
-        if shift == 8u8 {
-          (inout b).push(bits)
-          bits = 0u8
-          shift = 0u8
-        }
-      }
-    }
-  }
-  if shift != 0u8 { (inout b).push(bits) }
-  end
+  let mode = if page.uniform { Payload.plain } else { Payload.non_null }
+  write_payload(inout b, rows, page.start, page.end, col, mode)
 }
 
 /// Encode selected rows as an uncompressed Parquet file.
 pub fn encode_file(ref frame: DataFrame) fails String -> Bytes {
-  var b = Bytes.empty()
-  append_text(inout b, "PAR1")
-  var offsets: List[USize] = List.empty()
+  let width = frame.columns.len()
+  let per_column = (frame.len() + PAGE_ROWS - 1usize) / PAGE_ROWS
+  var pages: List[PageLayout] = List.with_capacity(width * per_column)
   var names = 0usize
-  for j in 0usize..frame.columns.len() {
+  var payload = 0usize
+  for j in 0usize..width {
     names += frame.names[j].len()
     if names > MAX_FOOTER / 2usize { fail "Parquet column names too long" }
-    let offset = b.len()
-    (inout offsets).push(offset)
     var i = 0usize
-    while i < frame.len() { i = write_page(inout b, frame.rows, frame.columns[j], i)? }
+    while i < frame.len() {
+      let page = layout_page(frame.rows, frame.columns[j], i)
+      payload += page.length
+      if payload + 64usize > MAX_FILE { fail "Parquet output too large" }
+      pages.push(page)
+      i = page.end
+    }
+  }
+  // Size the output once. Header and footer allowances are only hints.
+  // Validate the actual byte counts when writing.
+  let page_bytes = payload + 64usize * pages.len()
+  let estimate = page_bytes + 2usize * names + 96usize * width + 64usize
+  let capacity = if estimate > MAX_FILE { MAX_FILE } else { estimate }
+  var b = Bytes.with_capacity(capacity)
+  (inout b).extend("PAR1")
+  var offsets: List[USize] = List.with_capacity(width + 1usize)
+  var column = 0usize
+  for page in pages {
+    if page.start == 0usize { offsets.push(b.len()) }
+    write_page(inout b, frame.rows, frame.columns[column], page)?
+    if page.end == frame.len() { column += 1usize }
   }
   let start = b.len()
   (inout offsets).push(start)
@@ -242,7 +236,7 @@ pub fn encode_file(ref frame: DataFrame) fails String -> Bytes {
   let size = b.len() - start
   if size > MAX_FOOTER || b.len() + 8usize > MAX_FILE { fail "Parquet output too large" }
   put32(inout b, size)
-  append_text(inout b, "PAR1")
+  (inout b).extend("PAR1")
   b
 }
 
@@ -259,10 +253,13 @@ struct Field {
   wire: U8
 }
 
-fn le32(ref b: Bytes, p: USize) -> USize {
-  let low = to_usize(b[p]) | (to_usize(b[p + 1usize]) << 8usize)
-  let high = to_usize(b[p + 2usize]) | (to_usize(b[p + 3usize]) << 8usize)
-  low | (high << 16usize)
+macro text_start(c, n) {
+  {
+    if $n > MAX_TEXT { fail "Parquet text too large" }
+    let pos = $c.pos
+    (inout $c).advance($n)?
+    pos
+  }
 }
 
 impl Cursor {
@@ -295,22 +292,18 @@ impl Cursor {
   fn wide(inout self) fails String -> U64 {
     let p = self.pos
     (inout self).advance(8usize)?
-    to_u64(le32(self.data, p)) | (to_u64(le32(self.data, p + 4usize)) << 32u64)
+    u64(self.data, p)
   }
 
   fn bytes(inout self, size: USize) fails String -> Bytes {
     let start = self.pos
     (inout self).advance(size)?
-    var out = Bytes.empty()
-    for i in start..self.pos { (inout out).push(self.data[i]) }
-    out
+    self.data.copy_range(start, size)
   }
 
   fn string(inout self, n: USize) fails String -> String {
-    if n > MAX_TEXT { fail "Parquet text too large" }
-    let b = (inout self).bytes(n)?
-    if !is_valid_utf8(b) { fail "invalid Parquet UTF-8" }
-    String.from_bytes(b)
+    let start = text_start!(self, n)
+    String.from_utf8_range(self.data, start, n) else { fail "invalid Parquet UTF-8" }
   }
 
   fn var32(inout self) fails String -> USize {
@@ -415,10 +408,11 @@ fn logical_string(inout c: Cursor) fails String -> Unit {
   if inner != 0u8 || outer != 0u8 { fail "invalid Parquet logical type" }
 }
 
-fn schema(inout c: Cursor, inout frame: DataFrame, inout nullable: List[Bool]) fails String -> Unit {
-  let size = (inout c).list(12u8, 1025usize)?
+fn schema(inout c: Cursor, inout frame: DataFrame, inout nullable: List[Bool],
+  ref wanted: List[String]) fails String -> Projection {
+  let size = (inout c).list(12u8, MAX_COLUMNS + 1usize)?
   if size < 2usize { fail "empty Parquet schema" }
-  var seen: Map[String, Bool] = Map.empty()
+  var positions: Map[String, USize] = Map.with_capacity(size - 1usize)
   for j in 0usize..size {
     var prev = 0usize
     var name = ""
@@ -448,7 +442,7 @@ fn schema(inout c: Cursor, inout frame: DataFrame, inout nullable: List[Bool]) f
       if tag != MISSING || children != size - 1usize || utf8 { fail "expected flat Parquet schema" }
       continue
     }
-    if children != 0usize || repetition > 1usize || seen.contains(name) { fail "invalid Parquet column" }
+    if children != 0usize || repetition > 1usize || positions.insert(name, j - 1usize).is_some() { fail "invalid Parquet column" }
     if (tag == 6usize) != utf8 { fail "invalid Parquet string annotation" }
     let kind = match tag {
       0usize { Kind.boolean }
@@ -457,11 +451,11 @@ fn schema(inout c: Cursor, inout frame: DataFrame, inout nullable: List[Bool]) f
       6usize { Kind.text }
       _ { fail "unsupported Parquet column type" }
     }
-    (inout seen).set(name, true)
     (inout nullable).push(repetition == 1usize)
     (inout frame.names).push(name)
     (inout frame.columns).push(Column.new(kind))
   }
+  Projection.resolve(wanted, positions, "Parquet")?
 }
 
 struct Chunk {
@@ -721,43 +715,65 @@ fn hybrid(inout c: Cursor, width: USize, count: USize) fails String -> List[USiz
         value = value | (to_usize(b) << (i * 8usize))
       }
       if value > mask { fail "out of range Parquet run" }
+      // Reserve only for runs whose lengths and payloads have been checked.
+      values.reserve(n)
       for _ in 0usize..n { (inout values).push(value) }
     } else {
       if n > (remaining + 7usize) / 8usize || n * width > c.left() { fail "invalid Parquet packed length" }
+      let end = c.pos + n * width
+      let packed = n * 8usize
+      let used = if packed > remaining { remaining } else { packed }
+      values.reserve(used)
       var bits = 0usize
       var available = 0usize
-      for i in 0usize..n * 8usize {
+      for _ in 0usize..used {
         while available < width {
           bits = bits | (to_usize(c.data[c.pos]) << available)
           c.pos += 1usize
           available += 8usize
         }
-        if i < remaining { (inout values).push(bits & mask) }
+        (inout values).push(bits & mask)
         bits = bits >> width
         available -= width
       }
+      // Consume any final packed padding without interpreting it.
+      c.pos = end
     }
   }
   if c.left() != 0usize { fail "trailing Parquet run bytes" }
   values
 }
 
-fn plain(inout c: Cursor, inout col: Column) fails String -> Unit {
+// Validate omitted values with the same checks as retained values.
+macro read_double(c) {
+  {
+    let raw = (inout $c).wide()?
+    let value = f64_from_bits(raw)
+    if !is_finite(value) { fail "nonfinite Parquet value" }
+    value
+  }
+}
+
+fn plain(inout c: Cursor, inout col: Column, count: USize, inout index: TextIndex) fails String -> Unit {
   match col.kind {
     .text {
-      let n = (inout c).word()?
-      let s = (inout c).string(n)?
-      (inout col.strings).push(s)
+      for _ in 0usize..count {
+        let n = (inout c).word()?
+        let start = text_start!(c, n)
+        if !(inout index).append(c.data, start, n, inout col.strings) { fail "invalid Parquet UTF-8" }
+      }
     }
     .integer {
-      let value = (inout c).wide()?
-      (inout col.integers).push(to_int(value))
+      for _ in 0usize..count {
+        let value = (inout c).wide()?
+        (inout col.integers).push(to_int(value))
+      }
     }
     .real {
-      let raw = (inout c).wide()?
-      let x = f64_from_bits(raw)
-      if !is_finite(x) { fail "nonfinite Parquet value" }
-      (inout col.reals).push(x)
+      for _ in 0usize..count {
+        let x = read_double!(c)
+        (inout col.reals).push(x)
+      }
     }
     .boolean { fail "unexpected Parquet boolean" }
   }
@@ -773,22 +789,72 @@ fn missing(inout col: Column) {
   }
 }
 
+// Dictionary entries and non-null PLAIN pages use the same dense sequence.
+fn read_plain(inout values: Cursor, inout col: Column, count: USize, inout index: TextIndex) fails String -> Unit {
+  plain(inout values, inout col, count, inout index)?
+  col.append_present(count)
+}
+
+fn reserve_page(inout col: Column, ref values: Cursor, slots: USize, count: USize, encoded: Bool) {
+  // Reserve for validated pages. Leave undersized plain payloads to
+  // the existing cursor checks without allocating for their full count.
+  let minimum = if col.kind == Kind.text { 4usize } else { 8usize }
+  if encoded || col.kind == Kind.boolean || count <= values.left() / minimum {
+    // Dense pages append their validity bytes together after decoding.
+    if count != slots { col.present.reserve(slots) }
+    col.reserve_values(slots)
+  }
+}
+
 fn dictionary(inout values: Cursor, ref page: Page, inout dict: Column) fails String -> Unit {
   if dict.kind == Kind.boolean || (page.encoding != 0usize && page.encoding != 2usize) || page.count > 1048576usize {
     fail "unsupported Parquet dictionary"
   }
-  for _ in 0usize..page.count {
-    plain(inout values, inout dict)?
-    (inout dict.present).push(1u8)
-  }
+  reserve_page(inout dict, values, page.count, page.count, false)
+  var index = TextIndex.new()
+  read_plain(inout values, inout dict, page.count, inout index)?
   if values.left() != 0usize { fail "trailing Parquet dictionary bytes" }
 }
 
+// Both retained and omitted dictionaries must account for every text byte.
+macro dictionary_value(col, dict, id, expanded, keep) {
+  if $id >= $dict.present.len() { fail "invalid Parquet dictionary index" }
+  match $dict.kind {
+    .integer { if $keep { (inout $col.integers).push($dict.integers[$id]) } }
+    .real { if $keep { (inout $col.reals).push($dict.reals[$id]) } }
+    .text {
+      $expanded += $dict.strings[$id].len()
+      if $expanded > MAX_FILE { fail "Parquet dictionary expansion limit" }
+      if $keep { (inout $col.strings).push($dict.strings[$id]) }
+    }
+    .boolean { fail "invalid Parquet boolean dictionary" }
+  }
+}
+
+// Levels and encoded runs have already been checked. For PLAIN integers
+// and bits every pattern is legal, so only the byte count matters.
+fn validate_values(inout values: Cursor, kind: Kind, count: USize, encoding: USize) fails String -> Unit {
+  if encoding == 0usize {
+    match kind {
+      .integer { values.advance(count * 8usize)? }
+      .boolean { values.advance((count + 7usize) / 8usize)? }
+      .real { for _ in 0usize..count { let _ = read_double!(values) } }
+      .text {
+        for _ in 0usize..count {
+          let n = values.word()?
+          let start = text_start!(values, n)
+          if !values.data.is_valid_utf8_range(start, n) { fail "invalid Parquet UTF-8" }
+        }
+      }
+    }
+  }
+  if values.left() != 0usize { fail "trailing Parquet values" }
+}
+
 fn data_page(inout values: Cursor, inout levels: Cursor, ref page: Page, nullable: Bool,
-  inout col: Column, ref dict: Column, inout expanded: USize) fails String -> Unit {
+  inout col: Column, ref dict: Column, inout expanded: USize, keep: Bool, inout index: TextIndex) fails String -> Unit {
   var flags: List[USize] = List.empty()
   var count = page.count
-  var all_present = !nullable
   if nullable {
     // A single repeated level is common. Avoid one large array per page.
     let mark = levels.pos
@@ -796,8 +862,7 @@ fn data_page(inout values: Cursor, inout levels: Cursor, ref page: Page, nullabl
     if first == page.count * 2usize && levels.left() == 1usize {
       let value = (inout levels).byte()?
       if value > 1u8 { fail "invalid Parquet definition level" }
-      all_present = value == 1u8
-      if !all_present { count = 0usize }
+      if value == 0u8 { count = 0usize }
     } else {
       levels.pos = mark
       flags = hybrid(inout levels, 1usize, page.count)?
@@ -823,14 +888,33 @@ fn data_page(inout values: Cursor, inout levels: Cursor, ref page: Page, nullabl
   } else if page.encoding != 0usize {
     fail "unsupported Parquet data encoding"
   }
+  let dense = count == page.count
+  if keep { reserve_page(inout col, values, page.count, count, encoded) }
+  if encoded && (dense || !keep) {
+    // Hybrid decoding consumed the entire page, including packed padding.
+    for id in indices { dictionary_value!(col, dict, id, expanded, keep) }
+    if keep { col.append_present(count) }
+    return
+  }
+  if !keep {
+    validate_values(inout values, col.kind, count, page.encoding)?
+    return
+  }
   var used = 0usize
   var bits = 0u8
+  if dense && page.encoding == 0usize && col.kind != Kind.boolean {
+    read_plain(inout values, inout col, count, inout index)?
+    if values.left() != 0usize { fail "trailing Parquet values" }
+    return
+  }
   for i in 0usize..page.count {
-    if !all_present && (count == 0usize || flags[i] == 0usize) {
-      missing(inout col)
-      continue
+    if !dense {
+      if count == 0usize || flags[i] == 0usize {
+        missing(inout col)
+        continue
+      }
+      (inout col.present).push(1u8)
     }
-    (inout col.present).push(1u8)
     if col.kind == Kind.boolean {
       if page.encoding == 3usize {
         (inout col.flags).push(indices[used] != 0usize)
@@ -841,29 +925,21 @@ fn data_page(inout values: Cursor, inout levels: Cursor, ref page: Page, nullabl
       }
     } else if encoded {
       let id = indices[used]
-      if id >= dict.present.len() { fail "invalid Parquet dictionary index" }
-      match col.kind {
-        .integer { (inout col.integers).push(dict.integers[id]) }
-        .real { (inout col.reals).push(dict.reals[id]) }
-        .text {
-          expanded += dict.strings[id].len()
-          if expanded > MAX_FILE { fail "Parquet dictionary expansion limit" }
-          (inout col.strings).push(dict.strings[id])
-        }
-        .boolean { fail "invalid Parquet boolean dictionary" }
-      }
+      dictionary_value!(col, dict, id, expanded, true)
     } else {
-      plain(inout values, inout col)?
+      plain(inout values, inout col, 1usize, inout index)?
     }
     used += 1usize
   }
   if values.left() != 0usize { fail "trailing Parquet values" }
+  if dense { col.append_present(count) }
 }
 
-fn pages(ref b: Bytes, ref info: Chunk, inout col: Column, nullable: Bool, inout expanded: USize) fails String -> Unit {
+fn pages(ref b: Bytes, ref info: Chunk, inout col: Column, nullable: Bool, inout expanded: USize, keep: Bool) fails String -> Unit {
   let end = info.start + info.compressed
   var source = Cursor(data: b, pos: info.start, end: end)
   var dict = Column.new(col.kind)
+  var index = TextIndex.new()
   var total = 0usize
   var rows = 0usize
   var seen_data = false
@@ -917,7 +993,7 @@ fn pages(ref b: Bytes, ref info: Chunk, inout col: Column, nullable: Bool, inout
       let n = (inout values).word()?
       levels = (inout values).sub(n)?
     }
-    data_page(inout values, inout levels, page, nullable, inout col, dict, inout expanded)?
+    data_page(inout values, inout levels, page, nullable, inout col, dict, inout expanded, keep, inout index)?
   }
   if rows != info.count || total != info.size { fail "Parquet page totals disagree" }
 }
@@ -929,7 +1005,7 @@ struct Budget {
   expanded: USize
 }
 
-fn group(inout c: Cursor, inout frame: DataFrame, ref nullable: List[Bool], inout budget: Budget, remaining: USize) fails String -> Unit {
+fn group(inout c: Cursor, inout frame: DataFrame, ref nullable: List[Bool], inout budget: Budget, remaining: USize, ref plan: Projection) fails String -> Unit {
   var prev = 0usize
   var count = MISSING
   var size = MISSING
@@ -943,7 +1019,7 @@ fn group(inout c: Cursor, inout frame: DataFrame, ref nullable: List[Bool], inou
     match f.id {
       1usize {
         expect(f, 9u8)?
-        let n = (inout c).list(12u8, 1024usize)?
+        let n = (inout c).list(12u8, MAX_COLUMNS)?
         if n != frame.columns.len() { fail "wrong Parquet group width" }
         for j in 0usize..n {
           let info = chunk(inout c, frame.names[j], frame.columns[j].kind)?
@@ -969,14 +1045,13 @@ fn group(inout c: Cursor, inout frame: DataFrame, ref nullable: List[Bool], inou
   if budget.decoded > MAX_FILE { fail "Parquet decompression limit" }
   for i in 0usize..chunks.len() {
     if chunks[i].count != count { fail "wrong Parquet chunk row count" }
-    pages(c.data, chunks[i], inout frame.columns[i], nullable[i], inout budget.expanded)?
+    let keep = plan.keeps(i)
+    pages(c.data, chunks[i], inout frame.columns[i], nullable[i], inout budget.expanded, keep)?
   }
-  let base = frame.rows.len()
-  for i in 0usize..count { (inout frame.rows).push(base + i) }
+  frame.append_rows(count)
 }
 
-/// Read a complete bounded Parquet file, materializing all row groups.
-pub fn decode_file(ref data: Bytes) fails String -> DataFrame {
+fn decode(ref data: Bytes, ref wanted: List[String]) fails String -> DataFrame {
   let n = data.len()
   if n < 13usize || n > MAX_FILE { fail "invalid Parquet file length" }
   if le32(data, 0usize) != 0x31524150usize || le32(data, n - 4usize) != 0x31524150usize { fail "invalid Parquet magic" }
@@ -985,8 +1060,9 @@ pub fn decode_file(ref data: Bytes) fails String -> DataFrame {
   let start = n - 8usize - size
   var c = Cursor(data: data, pos: start, end: n - 8usize)
   var budget = Budget(start: 4usize, end: start, decoded: 0usize, expanded: 0usize)
-  var frame = DataFrame(names: List.empty(), columns: List.empty(), rows: List.empty())
+  var frame = DataFrame(names: List.empty(), columns: List.empty(), rows: Rows.dense(0usize))
   var nullable: List[Bool] = List.empty()
+  var plan = Projection.all()
   var version = 0usize
   var rows = MISSING
   var seen_groups = false
@@ -996,7 +1072,10 @@ pub fn decode_file(ref data: Bytes) fails String -> DataFrame {
     if f.id == 0usize { break }
     match f.id {
       1usize { version = (inout c).num(f, 5u8)? }
-      2usize { expect(f, 9u8)?; schema(inout c, inout frame, inout nullable)? }
+      2usize {
+        expect(f, 9u8)?
+        plan = schema(inout c, inout frame, inout nullable, wanted)?
+      }
       3usize { rows = (inout c).num(f, 6u8)? }
       4usize {
         expect(f, 9u8)?
@@ -1004,7 +1083,7 @@ pub fn decode_file(ref data: Bytes) fails String -> DataFrame {
         let groups = (inout c).list(12u8, 65536usize)?
         for _ in 0usize..groups {
           let remaining = rows - frame.len()
-          group(inout c, inout frame, nullable, inout budget, remaining)?
+          group(inout c, inout frame, nullable, inout budget, remaining, plan)?
         }
         seen_groups = true
       }
@@ -1015,5 +1094,18 @@ pub fn decode_file(ref data: Bytes) fails String -> DataFrame {
   if c.pos != c.end || !seen_groups || (version != 1usize && version != 2usize) || frame.len() != rows {
     fail "invalid Parquet footer"
   }
-  frame
+  plan.apply(frame)
+}
+
+/// Read a complete bounded Parquet file, materializing all row groups.
+pub fn decode_file(ref data: Bytes) fails String -> DataFrame {
+  let all: List[String] = List.empty()
+  decode(data, all)?
+}
+
+/// Read all rows and return only the named columns, in requested order.
+/// Names must be unique and nonempty. Omitted columns are still validated.
+pub fn decode_columns(ref data: Bytes, ref names: List[String]) fails String -> DataFrame {
+  Projection.check(names, "Parquet")?
+  decode(data, names)?
 }

@@ -45,6 +45,23 @@ def project(tmp):
             check('scut', ['-s', '-f'+sel], data)
     for n in (1, 2, 5):
         check('spaste', ['-']*n, b'ab\ncd\n'*100000 + b'z')
+    # Reuse a projection only for a verified period. Include a fragment
+    # of the next cycle, trailing empty columns, and a late mismatch.
+    for term, flags in ((b'\n', []), (b'\0', ['-z'])):
+        cycle = term.join([b'aa\tbb\t', b'solo', b'\t\tcc\tdd', b''])
+        a.write_bytes(cycle * 16919 + b'aa\tb')
+        b.write_bytes(cycle * 1000 + b'aa\tbb\tchanged' + term)
+        for fields in ('1,3', '2,4', '1-2,4-', '9-'):
+            check('scut', [*flags, '-s', '-f' + fields, a, b])
+        check('scut', [*flags, '-f1,3'], cycle * 691 + b'aa\t')
+        check('scut', [*flags, '-s', '-f1,3'], (b'plain' + term) * 4096)
+        # Paste periods may differ in bytes or row counts. Reuse output
+        # only when both periods end on the same row.
+        a.write_bytes(cycle * 27013 + b'last')
+        for other in ([b'x', b'', b'y'], [b'1', b'2'], [b'single']):
+            b.write_bytes((term.join(other) + term) * 18801)
+            check('spaste', [*flags, '-d,', a, b])
+            check('spaste', [*flags, b, a])
     print('PASS field selections, binary separators, large records, serial and parallel paste')
 
 
@@ -59,6 +76,22 @@ def ordered(tmp):
     print('PASS ordering, forced multi-level spills, adjacent duplicates and counts')
 
 
+def output_failures():
+    # The shared writer must propagate both flush failures and failed
+    # direct writes without changing the commands' existing diagnostics.
+    with open('/dev/full', 'wb') as full:
+        for size in (8, 300000):
+            data = b'x' * size + b'\n'
+            for tool, args, code, message in (
+                ('scut', ['-f1'], 1, b'scut: write failed\n'),
+                ('ssed', ['s/x/y/'], 1, b'ssed: write failed\n'),
+                ('sdiff', ['-', '/dev/null'], 2, b'sdiff: write error\n'),
+            ):
+                p = subprocess.run([BIN / tool, *args], input=data, stdout=full,
+                                   stderr=subprocess.PIPE, timeout=10, env=ENV)
+                assert (p.returncode, p.stderr) == (code, message), (tool, size, p)
+
+
 def ends(tmp):
     a = tmp / 'log'
     for data in [b'', b'\n', b'\n\n', b'A\n\x00\r\nlast', b'AA\x00\x00B', b'x'*32767+b'\n'+b'y'*32768+b'\n\nend']:
@@ -69,17 +102,26 @@ def ends(tmp):
                 check(tool, [*opts, a])
         check('shead', ['-c', '5'], data)
     check('shead', ['-q', '-c2', '-', '-'], b'abcdefgh')
+    for sep, opts in [(b'\n', []), (b'\0', ['-z'])]:
+        data = (b'x' * 31 + sep) * 3072 + b'end'
+        a.write_bytes(data)
+        for count in (1024, 1025, 3073):
+            for tool in ['shead', 'stail']:
+                check(tool, [*opts, '-n', str(count), a])
     fifo = tmp/'named.fifo'
     os.mkfifo(fifo)
-    with subprocess.Popen([BIN/'stail', '-n2', fifo], stdout=subprocess.PIPE) as p:
-        try:
-            with fifo.open('wb') as fp:
-                fp.write(b'skip\nkeep\npartial')
-            got, _ = p.communicate(timeout=5)
-            assert p.returncode == 0 and got == b'keep\npartial', (p.returncode, got)
-        finally:
-            if p.poll() is None:
-                p.kill()
+    for tool, flag, expected in [('stail', '-n2', b'keep\npartial'),
+                                 ('ssort', '-S1', b'keep\npartial\nskip\n')]:
+        with subprocess.Popen([BIN/tool, flag, fifo], stdout=subprocess.PIPE) as p:
+            try:
+                # Bound the writer's open as well as the reader's completion.
+                subprocess.run(['tee', fifo], input=b'skip\nkeep\npartial',
+                               stdout=subprocess.DEVNULL, check=True, timeout=5)
+                got, _ = p.communicate(timeout=5)
+                assert p.returncode == 0 and got == expected, (tool, p.returncode, got)
+            finally:
+                if p.poll() is None:
+                    p.kill()
     import select
     a.write_bytes(b'old\nlast\n')
     with subprocess.Popen([BIN/'stail', '-F', '-n1', a], stdout=subprocess.PIPE) as p:
@@ -107,6 +149,23 @@ def transform(tmp):
     data = b'x\nno\x00yes\n\n' + b'xxxxy' * 100000 + b'\nx\nx'
     for expr in ['s/x/z/g', 's/x/z/', 's#xx#new#g', 's/xy//g', 's/^unmatched/foo/']:
         check('ssed', [expr], data, 'sed')
+    # Include pending output, a partial cycle, a late mismatch between
+    # identical rows and an unterminated final record.
+    repeated, changed = tmp / 'repeated', tmp / 'changed'
+    cycle = b'xyxy\n\n\x00xy\r\nabcxy\n'
+    repeated.write_bytes(cycle * 18001 + b'xyxy\n')
+    changed.write_bytes(cycle * 4999 + b'xxxy\n' + cycle[5:] + cycle * 4 + b'xy')
+    for expr in ('s/xy/yx/g', 's/xy/X/', 's/xy//g', 's#xy#longer#g', 's/zz/yy/g', 's/xy/xy/g'):
+        check('ssed', ['-e', expr, '-', repeated, changed], b'xyxy\n', 'sed')
+    # Failure to open or read a later file must preserve previous output,
+    # stop before the last path and propagate a failed flush.
+    for bad, message in ((tmp / 'missing', b'cannot open'), (tmp, b'read failed')):
+        cmd = [BIN / 'ssed', 's/xy/X/g', '-', bad, changed]
+        p = subprocess.run(cmd, input=b'xyxy\n', capture_output=True, timeout=10, env=ENV)
+        assert (p.returncode, p.stdout) == (1, b'XX\n') and p.stderr.startswith(b'ssed: ' + message), p
+        with open('/dev/full', 'wb') as full:
+            p = subprocess.run(cmd, input=b'xyxy\n', stdout=full, stderr=subprocess.PIPE, timeout=10, env=ENV)
+            assert (p.returncode, p.stderr) == (1, b'ssed: write failed\n'), p
     for opts in [['a-z','A-Z'], ['-d', r'\000-\010'], ['a-c','X'], ['0-9','x']]:
         check('stranslate', opts, bytes(range(256))*2200, 'tr')
     for a, b in [('A-Z','a-z'), ('a-z','A-Z'), ('a-c','A-C'), ('0-9','x'),
@@ -185,6 +244,7 @@ if __name__ == '__main__':
         tmp = Path(td)
         project(tmp)
         ordered(tmp)
+        output_failures()
         ends(tmp)
         transform(tmp)
         commands(tmp)

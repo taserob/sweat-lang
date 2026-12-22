@@ -184,10 +184,20 @@ Use `--flat` for ranked entries, `--tree` for indentation, `--by-ext` for
 extension totals, or `--paths-only` and `-0` for paths. Ranked views use bytes
 unless `-h` is set. `--top N`, `--sort size|name|count` and `--min-bytes SIZE`
 control display. The default is 20 entries, unlimited for trees and paths.
+With `--top N`, the scan retains at most N display rows per root. Extension
+totals still track each distinct extension. JSON `total_entries` counts all
+matching entries before truncation.
 `-E GLOB`, `--exclude-caches` and `--exclude-kernfs` prune the scan itself.
 Save a single scan as ncdu JSON v1 with `-o FILE` or report a saved scan with
-`-f FILE`. Both accept `-` for standard I/O. Snapshots are buffered in
-memory and importing uses the standard JSON parser's 128-level nesting limit.
+`-f FILE`. Both accept `-` for standard I/O. Imports keep the input bytes in
+memory and parse one metadata record at a time. Duplicate decoded JSON keys
+and NUL bytes in names are rejected. The default input limit is 256 MiB.
+Use `--snapshot-limit 1GiB` for a larger trusted scan. The entire document
+may contain one JSON value per four bytes of the configured limit, with a
+minimum allowance of 1,024 values. Containers count as values. Each header
+field and each metadata record may contain up to 65,536 values, and nesting
+is limited to 128 levels. Hard-link tracking, detailed reports and exports
+need additional memory. Plain listings validate the scan before printing.
 
 A single directory summary without exclusions uses up to 32 workers.
 Use `-j N` to set the limit. The coordinator counts
@@ -219,8 +229,13 @@ Use `-R` for raw lines or `-Rs` for a single input string. `--raw-output0`
 terminates results with NUL and rejects embedded NULs. `--unbuffered` flushes
 after each result. Load filters with `-f` and bind data with `--arg`, `--argjson`,
 `--rawfile`, `--slurpfile`, `--args` and `--jsonargs`. Access bindings by name
-or through `$ARGS`. Group counts using `-s 'group_by(.key) | map(length)'`
-retain the distinct keys and their counts.
+or through `$ARGS`.
+
+With `-s 'group_by(.key) | map(length)'`, sjq keeps the distinct scalar
+keys and their counts. For compact records with the same structure, it
+counts repeated keys in each input block before updating the totals.
+The output follows jq key order. Equivalent numbers such as `1` and
+`1.0` share a count, while the string `"1"` has its own group.
 
 For a compact, single-line array of objects, `sjq -c .` can validate the
 input and copy it directly without building a JSON tree. It checks every

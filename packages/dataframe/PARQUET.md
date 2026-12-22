@@ -35,7 +35,29 @@ fn main() io {
 }
 ```
 
-For a dashboard, call `paid.group_by("region")?` and then `groups.dashboard("net", "Paid sales", "USD")?`. For conversion between Parquet and Arrow IPC, pass the frame to `dataframe.arrow.encode_stream`.
+To convert Parquet to Arrow IPC, pass the frame to `dataframe.arrow.encode_stream`.
+
+## Read selected columns
+
+When a dashboard uses only three fields from a wide file, import `decode_columns` from `dataframe.parquet` and pass the names in the desired output order.
+
+```sweat
+module sales
+
+use dataframe.parquet (decode_columns)
+
+pub fn paid_sales(ref raw: Bytes) fails String -> String {
+  let orders = decode_columns(raw, List.from(["region", "net", "paid"]))?
+  let paid = orders.filter_bool("paid", true)?
+  let groups = paid.group_by("region")?
+  let board = groups.dashboard("net", "Paid sales", "USD")?
+  board.html()
+}
+```
+
+The list must be nonempty and contain distinct, exact column names. Unknown names fail. The returned frame preserves all rows across row groups, including nulls.
+
+Projection avoids building output values and validity buffers for omitted columns. The reader still consumes the whole file, decompresses pages and validates every column. Input limits apply to the complete source table. Temporary dictionaries and decoding buffers can still use memory for omitted columns.
 
 ## Interoperability
 

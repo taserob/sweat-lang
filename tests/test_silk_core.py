@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,7 +18,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SWEAT = os.environ.get("SWEAT", str(ROOT / "build/sweat-stage2"))
-QEMU_A64 = "/usr/bin/qemu-aarch64-static"
+QEMU_A64 = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
 NODE = shutil.which("node")
 
 WASI_RUNNER = r"""
@@ -46,7 +47,7 @@ def compile_and_run_targets(tmp: Path, name: str, src: str, expected_stdout: str
     out_x64 = run([str(exe_x64)])
     assert out_x64.stdout == expected_stdout, f"{name} x86-64 mismatch:\nGOT:\n{out_x64.stdout}\nEXP:\n{expected_stdout}"
     # 2. AArch64 (QEMU)
-    if Path(QEMU_A64).exists():
+    if QEMU_A64:
         exe_a64 = tmp / f"{name}-a64"
         run([SWEAT, "build", str(swt), "--no-cache", "--target", "aarch64-linux", "-o", str(exe_a64), *extra_flags, "--human"])
         out_a64 = run([QEMU_A64, str(exe_a64)])
@@ -471,52 +472,189 @@ fn main() io -> Unit {{
 """)
 
     env = dict(os.environ, SWEAT_CACHE_TRACE="1")
+    def compare_builds(*flags: str, min_hits: int = 0):
+        cached, fresh = tmp / "cached", tmp / "fresh"
+        common = [SWEAT, "build", str(pkg), "--release", "--strip", "--human", *flags]
+        result = run([*common, "--cache-dir", str(cache_dir), "-o", str(cached)], env=env)
+        run([*common, "--no-cache", "-o", str(fresh)])
+        stats = re.search(r"fn-cache: hits=(\d+) misses=(\d+)", result.stderr)
+        assert stats and int(stats[1]) >= min_hits, result.stderr
+        output = run([str(cached)]).stdout
+        assert output == run([str(fresh)]).stdout
+        assert cached.read_bytes() == fresh.read_bytes(), result.stderr
+        return result, output
+
     write_src(10, 5, 3)
-    out_c1 = tmp / "fc1"
-    out_n1 = tmp / "fn1"
-    r1 = run([SWEAT, "build", str(pkg), "--release", "--strip", "--cache-dir", str(cache_dir), "-o", str(out_c1), "--human"], env=env)
-    run([SWEAT, "build", str(pkg), "--release", "--strip", "--no-cache", "-o", str(out_n1), "--human"])
-    assert "fn-cache" in r1.stderr and "misses=" in r1.stderr, f"expected fn-cache trace on build 1:\n{r1.stderr}"
-    assert run([str(out_c1)]).stdout == run([str(out_n1)]).stdout
-    assert out_c1.read_bytes() == out_n1.read_bytes(), "cached build 1 should be byte-identical to --no-cache"
-
-    # Edit only beta(): alpha() MUST hit Tier 3, binary MUST stay byte-identical to --no-cache!
+    compare_builds()
+    # An edit to beta must preserve at least the independent alpha entry.
     write_src(25, 5, 3)
-    out_c2 = tmp / "fc2"
-    out_n2 = tmp / "fn2"
-    r2 = run([SWEAT, "build", str(pkg), "--release", "--strip", "--cache-dir", str(cache_dir), "-o", str(out_c2), "--human"], env=env)
-    run([SWEAT, "build", str(pkg), "--release", "--strip", "--no-cache", "-o", str(out_n2), "--human"])
-    assert "hits=" in r2.stderr and "hits=0 " not in r2.stderr, f"expected Tier 3 fn-cache hits on build 2:\n{r2.stderr}"
-    assert run([str(out_c2)]).stdout == run([str(out_n2)]).stdout
-    assert out_c2.read_bytes() == out_n2.read_bytes(), "Tier 3 replayed build 2 should be byte-identical to --no-cache"
-
-    # Edit inlined small_helper(): caller MUST invalidate and match --no-cache!
+    r2, _ = compare_builds(min_hits=1)
+    # Inlined callee edits and CLI parameter overrides must invalidate callers.
     write_src(25, 99, 3)
-    out_c3 = tmp / "fc3"
-    out_n3 = tmp / "fn3"
-    run([SWEAT, "build", str(pkg), "--release", "--strip", "--cache-dir", str(cache_dir), "-o", str(out_c3), "--human"], env=env)
-    run([SWEAT, "build", str(pkg), "--release", "--strip", "--no-cache", "-o", str(out_n3), "--human"])
-    assert run([str(out_c3)]).stdout == run([str(out_n3)]).stdout
-    assert out_c3.read_bytes() == out_n3.read_bytes(), "inlined callee edit must invalidate caller cleanly"
+    compare_builds()
+    compare_builds("--param", "K=10")
 
-    # Override param K via CLI --param: cache MUST invalidate!
-    out_c4 = tmp / "fc4"
-    out_n4 = tmp / "fn4"
-    run([SWEAT, "build", str(pkg), "--release", "--strip", "--cache-dir", str(cache_dir), "--param", "K=10", "-o", str(out_c4), "--human"], env=env)
-    run([SWEAT, "build", str(pkg), "--release", "--strip", "--no-cache", "--param", "K=10", "-o", str(out_n4), "--human"])
-    assert run([str(out_c4)]).stdout == run([str(out_n4)]).stdout
-    assert out_c4.read_bytes() == out_n4.read_bytes(), "--param override must invalidate cache cleanly"
+    # Reordering same-typed fields and variants leaves sizes and offsets
+    # identical. A replayed accessor or pattern must use the new declaration.
+    for fields, tags in [
+        ("first: Int, second: Int", "one\n  two"),
+        ("second: Int, first: Int", "one\n  two"),
+        ("second: Int, first: Int", "two\n  one"),
+    ]:
+        (pkg / "src/main.swt").write_text(f"""
+use std.io (println)
+struct Pair {{ {fields} }}
+enum Mark {{
+  {tags}
+  data({fields})
+}}
+@inline(never)
+fn first(ref pair: Pair) -> Int {{ pair.first }}
+@inline(never)
+fn read(mark: Mark) -> Int {{
+  match mark {{
+    .one {{ 1 }}
+    .two {{ 2 }}
+    .data(first: x, second: _) {{ x }}
+  }}
+}}
+fn main() io {{
+  let p = Pair(first: 10, second: 20)
+  let n = first(p) + read(Mark.one) + read(Mark.data(first: 100, second: 200))
+  println("{{n}}")
+}}
+""")
+        _, output = compare_builds()
+        assert output.strip() == "111"
+
+    # Type aliases can change element widths and bounds behind the same
+    # parameter names. Compare machine code even if the printed value matches.
+    for pair, length in [("(Int, U8)", 2), ("(U8, Int)", 2), ("(U8, Int)", 3)]:
+        (pkg / "src/main.swt").write_text(f"""
+use std.io (println)
+use std.rt (to_int)
+type Pair = {pair}
+type Values = [Int; {length}]
+@inline(never)
+fn read(p: Pair, ref values: Values, i: Int) -> Int {{
+  let (x, _) = p
+  to_int(x) + values[i]
+}}
+fn main() io {{
+  let values: Values = [10; {length}]
+  println("{{read((5, 22), values, 1)}}")
+}}
+""")
+        _, output = compare_builds()
+        assert output.strip() == "15"
+
+    # Exercise path metadata, loop dependencies and line records on replay.
+    # The unrelated edit must keep the loop and its direct call reusable.
+    for idx, (k, step, other) in enumerate([(3, 5, 10), (3, 5, 20), (3, 8, 20), (7, 8, 20)]):
+        (pkg / "src/main.swt").write_text(f"""
+use std.io (println)
+pub param K: Int = {k}
+@align(64)
+const TABLE: [Int; 4] = [3, 7, 13, 29]
+@inline(never)
+fn read(i: Int) -> Int {{ TABLE[i] }}
+@inline(never)
+fn step(x: Int) -> Int {{ x + {step} }}
+@inline(never)
+fn work(x: Int) -> Int {{
+  var acc = x
+  for i in 0..10 {{
+    acc += step(i) + K
+  }}
+  acc
+}}
+@inline(never)
+fn other(x: Int) -> Int {{ x + {other} }}
+fn main() io {{ println("{{work(1) + other(2) + read(1)}}") }}
+""")
+        _, output = compare_builds(min_hits=2 if idx == 1 else 0)
+        assert output.strip() == str(1 + sum(range(10)) + 10 * (step + k) + 2 + other + 7)
+
+    # A cached literal is also available to later emitters. Cover both
+    # one literal and multiple literals in the first function's body.
+    for first in ['"same"', 'if flag { "same" } else { "another" }']:
+        for value in [1, 2]:
+            (pkg / "src/main.swt").write_text(f"""
+use std.io (println)
+@inline(never)
+fn first(flag: Bool) -> String {{ {first} }}
+@inline(never)
+fn second(flag: Bool) -> String {{ if flag {{ "same" }} else {{ "other{value}" }} }}
+fn main() io {{
+  println(first(true))
+  println(second(true))
+}}
+""")
+            _, output = compare_builds(min_hits=1 if value == 2 and first == '"same"' else 0)
+            assert output.splitlines() == ["same", "same"]
+
+    # Reorder only part of an out-of-line call chain. Cached calls must resolve
+    # against the current name table, and keep their callees live after replay.
+    chain = [f"@inline(never)\nfn k{i}(x: Int) -> Int {{ k{i-1}(x) + {i} }}\n" for i in range(1, 48)]
+    for step in range(3):
+        if step:
+            chain[11:16] = chain[14:16] + chain[11:14]
+        (pkg / "src/main.swt").write_text(
+            "use std.io (println)\n"
+            f"@inline(never)\nfn k0(x: Int) -> Int {{ x + {step} }}\n"
+            + "".join(chain)
+            + 'fn main() io { println("{k47(10)}") }\n'
+        )
+        _, output = compare_builds(min_hits=20 if step else 0)
+        assert output.strip() == str(10 + step + sum(range(1, 48)))
+
+    # Keep both the caller and reduction untouched. Editing an out-of-line
+    # helper can change whether the reduction is safe to reuse.
+    for update, expected in [("n += 1", "15 0"), ("calls += 1", "12 3"), ("n += 3", "21 0")]:
+        (pkg / "src/main.swt").write_text(f"""use std.io (println)
+var calls: Int = 0
+@inline(never)
+fn finish(value: Int) -> Int {{
+  var n = value
+  {update}
+  n
+}}
+@inline(never)
+fn total(ref xs: List[Int]) -> Int {{
+  var n = 0
+  for i in 0usize..xs.len() {{ n += xs[i] }}
+  finish(n)
+}}
+@inline(never)
+fn repeat(ref xs: List[Int]) -> Int {{
+  var n = 0
+  for _ in 0..3 {{ n += total(xs) }}
+  n
+}}
+fn main() io {{
+  let result = repeat(List.from([1, 3]))
+  println("{{result}} {{calls}}")
+}}
+""")
+        _, output = compare_builds()
+        assert output.strip() == expected
 
     return r2.stderr.strip()
 
 
 def main():
+    targets = ["x86-64"]
+    if QEMU_A64:
+        targets.append("aarch64")
+    if NODE:
+        targets.append("wasm32")
+    tested = ", ".join(targets)
     with tempfile.TemporaryDirectory(prefix="sweat_silk_") as td:
         tmp = Path(td)
         test_sat_checked(tmp)
-        print("PASS sat_checked (x86-64, aarch64, wasm32, comptime)")
+        print(f"PASS sat_checked ({tested}, comptime)")
         test_simd(tmp)
-        print("PASS std.simd (x86-64, aarch64, wasm32, opt-notes)")
+        print(f"PASS std.simd ({tested}, opt-notes)")
         test_pub_param(tmp)
         print("PASS pub param (defaults, sweat.json, CLI, where, E1302)")
         trace = test_tier3_fn_cache(tmp)

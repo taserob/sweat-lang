@@ -53,6 +53,10 @@ An unexpected UID returns `RedisError.peer`. A rejected AUTH returns `RedisError
 
 ## Reusable batches and connection pooling
 
+The SDK includes the shared [session slots](../pool/README.md#session-slots)
+package. If you copy this package separately, keep `pool` beside `redis`
+so the relative dependency in `sweat.json` resolves.
+
 Use `redis.pool` when concurrent workers share a bounded set of connections. A `Batch` validates and encodes its commands once. Workers can share the same immutable batch, and each exchange reads exactly one reply per command. The pool never stores the payload between checkouts.
 
 ```sweat

@@ -1,0 +1,211 @@
+module pool.sessions
+
+use std.thread (AtomicInt, SyncMutex, Thread)
+use std.time (monotonic_ns, sleep_ms)
+
+/// Snapshot of a bounded pool. Retired sessions count toward capacity only.
+pub struct PoolStats {
+  pub capacity: USize
+  pub idle: USize
+  pub leased: USize
+  pub waiting: USize
+  pub closed: Bool
+}
+
+/// Bad wait duration, no usable sessions, or a deadline reached while busy.
+@derive(Eq)
+pub enum AcquireError {
+  invalid
+  closed
+  timeout
+}
+
+/// A shared idle stack for nonnegative session IDs. The owning client
+/// manages their lifetime and is responsible for supplying unique IDs.
+pub struct SessionSlots {
+  slots: List[Box[Int]]
+  state: SyncMutex[PoolStats]
+  changed: AtomicInt
+}
+
+impl SessionSlots {
+  pub fn new(capacity: USize) -> Option[SessionSlots] {
+    if capacity == 0usize || capacity > 64usize { return Option.none }
+    var slots: List[Box[Int]] = List.with_capacity(capacity)
+    for _ in 0usize..capacity { slots.push(Box.new(-1)) }
+    let stats = PoolStats(capacity: capacity, idle: 0usize, leased: 0usize, waiting: 0usize, closed: false)
+    Option.some(SessionSlots(slots: slots, state: SyncMutex.new(stats), changed: AtomicInt.new(0)))
+  }
+
+  /// Close admission and dispose of each idle ID once, outside the lock.
+  /// The caller still owns all outstanding leases.
+  pub fn close(ref self, dispose: fn(Int) io -> Unit) io -> Unit {
+    self.state.lock()
+    var stats = self.state.get()
+    if stats.closed {
+      self.state.unlock()
+      return
+    }
+    let count = stats.idle
+    stats.closed = true
+    stats.idle = 0usize
+    self.state.set(stats)
+    self.state.unlock()
+    if stats.waiting > 0usize { self.signal(2147483647) }
+    // Once closed, no worker can access these idle slots.
+    for i in 0usize..count {
+      dispose(self.slots[i].get())
+      self.slots[i].set(-1)
+    }
+  }
+
+  pub fn stats(ref self) -> PoolStats {
+    self.state.lock()
+    let stats = self.state.get()
+    self.state.unlock()
+    stats
+  }
+
+  fn signal(ref self, count: Int) io -> Unit {
+    let _ = self.changed.fetch_add(1)
+    self.changed.futex_wake(count)
+  }
+
+  /// Use returning=false to add a new session. Use true to return a
+  /// lease, with a negative ID to retire it. A false result leaves
+  /// disposal of any live ID to the caller.
+  pub fn put(ref self, id: Int, returning: Bool) io -> Bool {
+    self.state.lock()
+    var stats = self.state.get()
+    if returning {
+      if stats.leased == 0usize { self.state.unlock(); return false }
+      stats.leased -= 1usize
+    } else if id < 0 || stats.idle + stats.leased == stats.capacity {
+      self.state.unlock()
+      return false
+    }
+    let stored = !stats.closed && id >= 0
+    if stored {
+      self.slots[stats.idle].set(id)
+      stats.idle += 1usize
+    }
+    self.state.set(stats)
+    self.state.unlock()
+    // A negative ID retires a lease. Wake every waiter when the last
+    // usable session disappears, even if the owner may replenish later.
+    if stats.waiting > 0usize {
+      if stats.leased + stats.idle == 0usize { self.signal(2147483647) }
+      else if stored { self.signal(1) }
+    }
+    stored
+  }
+
+  /// Take a lease, waiting at most one hour. Zero skips the clock and wait.
+  pub fn acquire(ref self, wait_ms: U64) io fails AcquireError -> Int {
+    if wait_ms > 3600000u64 { fail AcquireError.invalid }
+    // Start the clock at the first sign of contention. An uncontended
+    // checkout needs no clock read. All retries share the same deadline.
+    let budget = wait_ms * 1000000u64
+    var deadline = 0u64
+    if !self.state.try_lock() {
+      if budget > 0u64 { deadline = monotonic_ns() + budget }
+      self.state.lock()
+    }
+    var waiting = false
+    loop {
+      var stats = self.state.get()
+      if waiting { stats.waiting -= 1usize }
+      if stats.closed || stats.idle + stats.leased == 0usize {
+        self.state.set(stats)
+        self.state.unlock()
+        fail AcquireError.closed
+      }
+      if stats.idle > 0usize {
+        stats.idle -= 1usize
+        stats.leased += 1usize
+        let id = self.slots[stats.idle].get()
+        self.slots[stats.idle].set(-1)
+        self.state.set(stats)
+        self.state.unlock()
+        return id
+      }
+      let now = if budget == 0u64 { 0u64 } else { monotonic_ns() }
+      if deadline == 0u64 { deadline = now + budget }
+      if now >= deadline {
+        self.state.set(stats)
+        self.state.unlock()
+        fail AcquireError.timeout
+      }
+      // Check the predicate and sample the wake generation under the
+      // same lock. A signal before futex_wait_until prevents sleeping.
+      let generation = self.changed.load()
+      stats.waiting += 1usize
+      self.state.set(stats)
+      self.state.unlock()
+      waiting = true
+      self.changed.futex_wait_until(generation, deadline)
+      self.state.lock()
+    }
+  }
+}
+
+test "bounded sessions keep ownership on rejection and close idle IDs once" {
+  assert SessionSlots.new(0usize).is_none()
+  assert SessionSlots.new(65usize).is_none()
+  let slots = SessionSlots.new(2usize) else panic("capacity")
+  assert !slots.put(10, true)
+  assert !slots.put(-1, false)
+  assert slots.put(10, false) && slots.put(20, false)
+  assert (slots.acquire(0u64) else -1) == 20
+  assert !slots.put(30, false)
+  assert (slots.acquire(0u64) else -1) == 10
+  match slots.acquire(3600001u64) {
+    .ok(_) { panic("invalid wait accepted") }
+    .err(e) { assert e == AcquireError.invalid }
+  }
+  for wait_ms in 0u64..2u64 {
+    match slots.acquire(wait_ms) {
+      .ok(_) { panic("unexpected lease") }
+      .err(e) { assert e == AcquireError.timeout }
+    }
+  }
+  assert slots.put(10, true)
+  let disposed = AtomicInt.new(0)
+  slots.close(fn(id: Int) -> Unit {
+    assert slots.stats().closed
+    assert disposed.fetch_add(id) == 0
+  })
+  slots.close(fn(id: Int) -> Unit { panic("disposed twice") })
+  assert !slots.put(20, true) && !slots.put(30, false)
+  let stats = slots.stats()
+  assert disposed.load() == 10 && stats.closed
+  assert stats.waiting == 0usize && stats.idle == 0usize && stats.leased == 0usize
+}
+
+test "retiring the last session wakes every pool waiter" {
+  let handle = SessionSlots.new(1usize) else panic("capacity")
+  assert handle.put(17, false)
+  assert (handle.acquire(0u64) else -1) == 17
+  var threads: List[Thread] = List.empty()
+  for _ in 0..4 {
+    let waiter = Thread.start_io(fn() -> Int {
+        match handle.acquire(3000u64) {
+          .ok(_) { panic("unexpected lease") }
+          .err(e) { assert e == AcquireError.closed }
+        }
+        1
+    })
+    threads.push(waiter)
+  }
+  let deadline = monotonic_ns() + 2000000000u64
+  while handle.stats().waiting < 4usize {
+    assert monotonic_ns() < deadline
+    sleep_ms(1u64)
+  }
+  assert !handle.put(-1, true)
+  for waiter in threads { assert waiter.join() == 1 }
+  assert handle.stats().waiting == 0usize
+  assert handle.put(18, false)
+  assert (handle.acquire(0u64) else -1) == 18
+  assert !handle.put(-1, true)
+}

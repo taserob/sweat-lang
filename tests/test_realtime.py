@@ -369,6 +369,34 @@ fn main() -> Unit {
 }
 """, "`Biquad.process_block`, which writes through a `List` element", "`apply_gain`, which writes through a `List` element")
 
+    # The root is never called from main. Following it must materialize the
+    # generic library body, retain its source location and report the chain.
+    rt = neg("rt_generic_library", """
+fn step(a: Int, b: Int) -> Int { a + b }
+
+fn through[T](ref xs: List[T], seed: T, f: fn(T, T) -> T) -> USize {
+  scan(xs, seed, f).len()
+}
+
+@realtime
+fn evaluate(ref xs: List[Int]) -> USize {
+  through(xs, 0, step)
+}
+""", "via `evaluate` -> `through` -> `scan`", imports="use std.collections (scan)\n")
+    check(any(note.get("span", {}).get("file") == "<std>/collections.swt"
+              for d in rt for note in d.get("notes", [])),
+          "generic call-chain note keeps the library source", str(rt))
+
+    # Loading a library with realtime roots must never hide errors in an
+    # unused user function, at either parsing or type-checking time.
+    for name, expr, code in (("parse", "1 +", "E0200"), ("type", "true", "E0601")):
+        rc, ds = diags("rt_unused_" + name, """use std.dsp (db_to_gain)
+fn unused() -> Int { %s }
+fn main() -> Unit { let _ = db_to_gain(0.0) }
+""" % expr)
+        check(rc == 1 and any(d.get("code") == code and d["primary"]["start"]["line"] == 2
+                              for d in ds), "unused function " + name + " error", str(ds))
+
     # --- allocation ---
     neg("alloc_direct_push", """
 @realtime
@@ -557,6 +585,19 @@ fn main() io -> Unit {
     check(not any(d.get("code") == "E1901" for d in ds), "extern marked @realtime_assume is accepted", str(ds))
 
     # --- generics, dyn, closures, recursion ---
+    # A generic member node must never qualify an unrelated function
+    # whose symbol has the same numeric ID.
+    collision = """module names
+fn pad() { let _ = List.from([%s]) }
+struct Pocket[T] { x: T }
+impl[T] Pocket[T] { fn get(ref self) -> T { self.x } }
+fn plain0(inout xs: List[Int]) { xs.push(1) }
+@realtime
+fn callback(inout xs: List[Int]) { plain0(inout xs) }
+""" % ",".join(["0"] * 127)
+    rt = expect_e1901("method_owner", collision, "via `callback` -> `plain0`")
+    check(any(n["message"].startswith("`plain0` calls `List.push`") for d in rt for n in d["notes"]),
+          "realtime call-site note uses the free function name", str(rt))
     neg("generic_instantiation", """
 fn grow[T](inout xs: List[T], v: T) -> Unit {
   xs.push(v)

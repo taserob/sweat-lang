@@ -17,6 +17,30 @@ def check(cwd, sawk):
         assert actual == expected, (query, data[:64], len(actual), len(expected),
                                     actual[-100:], expected[-100:])
 
+    # A separator can have both anchored and unanchored alternatives.
+    # A new search starts at the next field, but ^ stays at byte zero.
+    for pattern in ('^x|,', '(^x)|,'):
+        compare('BEGIN {FS="' + pattern + '"} {print NF,$1,$2,$3,$4}', b'x1,xx2,3\nx4,x5,6')
+        compare('BEGIN {RS="' + pattern + '"} {print NR,$0}', b'x1,xx2,3')
+        compare('{n=split($0,f,/' + pattern + '/); print n,f[1],f[2],f[3],f[4]}', b'x1,xx2,3')
+    compare('NR==1 {RS="^x|,"} {print NR,length($0),substr($0,1,2)}',
+            b'a' * 262143 + b'\nx1,xx2,3')
+
+    # Exercise empty matches, repeated and trailing separators, invalid
+    # UTF-8 next to a separator, and changes between records and getline.
+    compare('BEGIN {FS="x*"} {print NF,$1,$2,$3}', 'éxäxxγ'.encode())
+    compare('BEGIN {FS="[,;]"} {print NF,$1,$2,$3,$4}', b'a,\x80b;c,\n')
+    compare('BEGIN {FS="::"} {print NF,$1,$2,$3,$NF}', b'::a::::b::\n' + b'x::' * 1024)
+    compare('BEGIN {RS="--"} {print NR,$0; RS="[,;]+"}', b'a--b,,;c;last')
+    compare('BEGIN {RS="[,:]+"; while ((getline line)>0) print NR,line}', b'a::b,c::d')
+    compare('BEGIN {FS="::"} {print NF,$1,$2; FS="[,;]+"}', b'a::b\nc,,;d')
+    for sep in ('//', '/ /', '/::/', '/[,;]+/', '"::"', '""'):
+        compare('{n=split($0,f,' + sep + '); print n,f[1],f[2],f[n]}', b'abc\na::b::\na  b\na,b;;c\n\n')
+    for name, message in [('FS', b'invalid separator regex'), ('RS', b'invalid record separator regex')]:
+        query = 'BEGIN {' + name + '="a["} {print NF}'
+        bad = subprocess.run([sawk, query], input=b'row\n', capture_output=True, cwd=cwd, timeout=10)
+        assert (bad.returncode, bad.stdout, bad.stderr) == (2, b'', b'sawk: ' + message + b'\n')
+
     # Exercise all batch plans sharing the literal-pattern classifier.
     for program in AWK_CASES.values():
         compare(program, csv_rows(250))

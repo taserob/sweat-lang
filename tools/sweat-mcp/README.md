@@ -4,10 +4,10 @@ Choose the stdio server for your task. Both catalogs ship on all four Sweat 1.1 
 
 | Server | Host | Tools | Purpose |
 |---|---|---:|---|
-| `sweat-mcp` | All SDK hosts | 51 | Dictionary, SDK discovery, compiler workflows, model checking, OCI images and motion |
+| `sweat-mcp` | All SDK hosts | 52 | Dictionary, SDK discovery, compiler workflows, model checking, OCI images and motion |
 | [`sweat mcp`](#built-in-compiler-server) *(deprecated)* | All SDK hosts | 10 | Legacy compiler-only subset; use `sweat-mcp` or `sweat query` |
 
-The standalone server also provides four reference resources on every host.
+The standalone server also provides five reference resources on every host.
 Use `sweat_tools` to check local availability. Workflows requiring `spack` or
 `smotion` return an error when the corresponding binary is absent.
 Compiler subcommands retain their [host limitations](../../docs/DESKTOP.md).
@@ -24,7 +24,7 @@ directory containing `agent/dictionary.json`.
 
 ### Linux source builds and workflows
 
-From the [source release](https://github.com/taserob/sweat-lang/releases/tag/v1.1.2),
+From the [source release](https://github.com/taserob/sweat-lang/releases/tag/v1.1.5),
 run `make sweat-mcp` and use this configuration from the repository root.
 To build the optional companions, use `make spack` on Linux and
 `make smotion` on x86-64 Linux.
@@ -105,7 +105,7 @@ lists produce a tool error. Use `sweat_build` to retain an artifact.
 
 Use MCP `tools/list` for the full input schemas. The
 [manifest](../../docs/agent/mcp.json) lists standalone operations in `tools`,
-built-in queries in `compiler_tools` and the four resource
+built-in queries in `compiler_tools` and the five resource
 URIs in `resources`.
 
 ### Language and SDK discovery on every host
@@ -131,21 +131,55 @@ Supply `path` for a file or package unless indicated. When supported,
 | `sweat_doctor` | Check the host toolchain and cache. Takes no arguments. |
 | `sweat_init` | Create a new project directory with the `hello`, `cli`, `lib`, `service`, `api-sqlite`, `cli-stream` or `verified-model` template. |
 | `sweat_tree` | Inspect the dependency tree. |
-| `sweat_check` | Check types, borrows and effects. Accepts inline `source` or `path`. |
+| `sweat_check` | Check types, borrows and effects. Accepts inline `source` or `path`, with optional `verify_contracts`. |
 | `sweat_diagnostics` | Request structured compiler diagnostics for a path. |
 | `sweat_lint` | Check lint policy, optionally with `deny_warnings` and `strict_security` (`L2220`–`L2222`). |
 | `sweat_fix` | Preview compiler fixes, then set `apply:true` to write them. |
 | `sweat_format` | Format inline `source` or a path. Use `check:true` for verification. |
 | `sweat_build` | Build temporarily or save to a new `output`. Options include `release`, `strip`, `target` and `emit_obj`. |
 | `sweat_verify` | Compile for multiple targets and compare sizes and diagnostics without executing code. |
-| `sweat_test` | Discover tests with `list:true` on a package or file, or run tests with optional `filter` and `check_leaks`. |
+| `sweat_test` | Discover tests with `list:true` on a package or file, or run tests with optional `filter`, `check_leaks` and `max_allocs`. |
 | `sweat_simulate` | Run a simulation model (`mode`: `simulate`, `bfs` or `trace`) and return structured JSON reports (`max_states`, `max_depth`, `jobs`, `check_deadlock`, `trace_file`, `strict_state`, `plant_bug`, `save_trace`, `html`). |
-| `sweat_gate` | One-shot verification scorecard: `check` + `lint` (with optional `strict_security`) + `safety-audit` + `test --check-leaks` (when `SWEAT_MCP_EXEC=1`, else discovery) + optional `race`/`sanitize`/`simulate_mode` + stripped release build (`max_bytes` ceiling) + optional multi-target `verify`. |
+| `sweat_gate` | One-shot verification scorecard: `check` + `lint` (with optional `strict_security`) + `safety-audit` + `test --check-leaks` (when `SWEAT_MCP_EXEC=1`, else discovery) + optional `race`/`sanitize`/`simulate_mode` + stripped release build (`max_bytes` ceiling) + optional static stack-depth ceiling (`max_stack_bytes`) + optional multi-target `verify`. |
+| `sweat_bit_audit` | Bit-complete audit: exact struct/enum layouts with padding waste %, stripped-release ELF security (`pie`/`zero_interp`/`zero_rwx`/`nx_stack`) and 4 KiB page accounting parsed from the built binary, `--opt-notes` optimizer proof hit/miss counts, static stack depth, bloat top-10 and safety trust boundaries in one JSON scorecard (`max_bytes`/`max_stack_bytes` ceilings; `forbid_unsafe` default true). Builds into a deleted temp dir, never executes the artifact, and remains available under `SWEAT_MCP_READ_ONLY=1`. |
 | `sweat_run` | Build and run a program, optionally in `release` mode. |
 | `sweat_bench` | Run benchmarks, optionally with `filter`. |
 | `sweat_api_check` | Extract a public API snapshot as JSON. |
 | `sweat_safety_audit` | Report explicit trust boundaries, optionally in `strict` mode. |
 | `sweat_doc` | Generate Markdown API documentation in memory. |
+
+Set `verify_contracts:true` on `sweat_check` or `sweat_gate` to verify contracts
+during the compiler check. This option bypasses the ordinary check cache
+and works without `SWEAT_MCP_EXEC`. For a whole workspace, pass
+`workspace:true` and its root `path` to `sweat_check`. Shared findings
+appear once. A workspace with no contracts returns zero counts and an
+empty clause list. A type error prevents a complete report.
+`sweat_check` returns `contracts` with per-clause results and available
+counterexamples. The gate summarizes `proved`, `refuted` and `residual` counts
+in `stages.check.contracts`. A refutation produces `E1910` and stops the gate.
+Residual clauses remain unproved and do not fail the check.
+
+Set `max_allocs` on `sweat_test` or `sweat_gate` to limit heap allocations
+per native unit test. Use `max_allocs:0` to require allocation-free tests.
+This requires `SWEAT_MCP_EXEC=1` and the built-in allocator. Omit the limit
+when listing tests. A failed test reports `reason: "allocation_limit"` and
+the first disallowed `allocation_attempt`. The gate reports the limit in
+`stages.test.maxAllocs`. The test and sanitizer stages use that limit; the
+gate rejects combining it with `race`, matching the CLI. Leak checks remain
+independent.
+
+Set `max_stack_bytes` on `sweat_gate` to run `sweat stack-depth` after the
+release build and enforce a static worst-case call-stack ceiling in bytes
+(1..67108864). The gate passes the same feature selection to the analyzer,
+which models the host release target. The result appears in
+`stages.stackDepth` with `ok`, `maxStackBytes` and `limit`; a failed ceiling
+adds a `stack depth check failed` entry to `failures`.
+
+Set `mode` on `sweat_simulate` or `simulate_mode` on `sweat_gate` to match the
+model. Use `simulate` for a `Model` and either `bfs` or `trace` for a `StateModel`.
+Both tools preserve counterexamples and incomplete runs as JSON reports.
+If the program emits plain text or reports a different operation, the server
+returns a diagnostic and skips publishing any HTML or trace files.
 
 For faster repeated builds, leave `incremental` enabled. The server uses the
 local compiler cache when available. Set `incremental:false` for a fresh build.
@@ -160,6 +194,18 @@ When cross-compiling, pass a canonical `target` to `sweat_build`.
 
 ### Code inspection
 
+For `sweat_effect_set`, `sweat_failure_points`, `sweat_callers`,
+`sweat_callees` and `sweat_impact`, supply the function name as `symbol`.
+Use `module.function` to select one module when several define the same name.
+
+For a smaller impact report, pass a positive integer `limit` to `sweat_impact`
+or run `sweat query impact PATH SYMBOL --limit N`. This returns at most N rows
+in breadth-first order. Each row has a `distance` counting resolved calls
+from a matching function (zero), including implicit cleanup calls. A top-level
+`truncated` flag indicates whether additional rows exist. The limit bounds
+the report, and the compiler still indexes the call graph. Omit the limit
+for the original fields and declaration order.
+
 | Tool | Use |
 |---|---|
 | `sweat_inspect` | Read modules, types, symbols, effects and concrete struct layouts with byte offsets, sizes, alignment and padding. |
@@ -171,7 +217,7 @@ When cross-compiling, pass a canonical `target` to `sweat_build`.
 | `sweat_callees` | Find functions called by a function. |
 | `sweat_impls` | List implementation blocks, optionally filtered by `symbol`. |
 | `sweat_expand` | Inspect generated code, optionally for an `item`. |
-| `sweat_asm` | Read disassembly, optionally for a `symbol`. |
+| `sweat_asm` | Read disassembly, optionally for a `symbol`. Use `strip=true` to see the code selected by `build --strip`. |
 | `sweat_bloat` | Analyze binary size, optionally grouped with `by_module`. |
 
 ### OCI images and motion
@@ -201,14 +247,15 @@ need the corresponding codecs and rendering support on the host.
 
 Read `sweat://guide/llms` for the compact guide, `sweat://guide/full` for
 the complete reference, `sweat://dictionary/json` for structured lookup
-and `sweat://spec/grammar` for the grammar. The [agent page](https://sweat.sh/agent/)
+`sweat://spec/grammar` for the grammar, and `sweat://architecture/bits` for the
+bit-complete binary/type/optimizer architecture. The [agent page](https://sweat.sh/agent/)
 links to the same reference files over HTTPS.
 
 ## Built-in compiler server *(deprecated)*
 
 `sweat mcp` is deprecated and prints a warning to stderr on startup. Use
-`sweat-mcp` for MCP integrations (it wraps all 10 tools plus 41 more and
-four reference resources) or `sweat query` for direct CLI queries.
+`sweat-mcp` for MCP integrations (it wraps all 10 tools plus 42 more and
+five reference resources) or `sweat query` for direct CLI queries.
 
 For backwards compatibility, set the client command to `sweat` (or
 `sweat.exe`) and the argument list to `["mcp"]`. Use paths relative to
@@ -231,12 +278,12 @@ not constrain compiler reads to the write root.
 | `sweat_references` | Use the same position to find occurrences including the declaration. |
 | `sweat_rename` | Add `new_name` to preview a project-wide LSP WorkspaceEdit. No files are changed. |
 | `sweat_ast` | Supply a file or package path for flat syntax nodes, names and byte ranges. Node slots correspond to [the compiler AST](../../compiler/src/ast.swt). |
-| `sweat_impact` | Supply `path` and a function `symbol` to list matching functions, transitive callers and tests with their package and module. |
+| `sweat_impact` | Supply `path` and a function `symbol` to list matching functions, transitive callers and tests with their package and module. Optional `limit` returns the nearest matches first. |
 | `sweat_edit` | Supply a `.swt` path, the entire `expected` source and the entire `replacement` source. The default is a preview. Set `apply` to true for an atomic file replacement under `SWEAT_MCP_ROOT`. |
 | `sweat_skills` | List the bundled names and version or pass `name` to read a [skill](../../docs/DEVELOPMENT_WORKFLOWS.md#install-agent-skills). |
 
 Positions use zero-based lines and UTF-16 columns. Impact analysis follows
-the static call graph and includes all functions matching the name.
+the static call graph and includes all functions matching a bare name.
 For example, in a module named `demo` the request below returns references
 for the symbol at the indicated position.
 

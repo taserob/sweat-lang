@@ -11,7 +11,9 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLS = {"sfd": "fd", "sdu": "du", "sjq": "jq", "sawk": "awk"}
+# Debian and Ubuntu install fd as fdfind.
+FD = "fdfind" if not shutil.which("fd") and shutil.which("fdfind") else "fd"
+TOOLS = {"sfd": FD, "sdu": "du", "sjq": "jq", "sawk": "awk"}
 FILTER = "select(.status >= 400) | {id: .user.id, path, ms}"
 SUM = "{ s += $3 } END { print s }"
 
@@ -145,6 +147,113 @@ def terminal_check(cwd):
         os.close(slave)
 
 
+def snapshot_checks(cwd, sdu):
+    """Exercise the incremental reader, including errors discovered after valid entries."""
+    def read(raw, *flags):
+        return run(cwd, [sdu, "-f", "-", *flags], raw)
+
+    def reject(raw, *flags):
+        p = subprocess.run([sdu, "-f", "-", *flags], cwd=cwd, input=raw,
+                           capture_output=True, timeout=10)
+        assert p.returncode == 2 and not p.stdout and p.stderr.startswith(b"sdu:"), (
+            flags, raw[:150], p.returncode, p.stdout[:150], p.stderr[:150])
+
+    tree = b''' [1, 0, {"ok":[1,{},[null]]},
+        [{"name":"r","dev":1},
+         [{"name":"skip","dev":2},[{"name":"sub"},{"name":"a","dsize":300}]],
+         {"name":"after","dsize":7,"asize":9}]] \r\n'''
+    for flags in (("-x",), ("-E", "skip"), ("-E", "r/skip")):
+        result = json.loads(read(tree, *flags, "--json"))
+        assert result["file_count"] == 1 and result["dir_count"] == 1 and result["disk_bytes"] == 7
+        assert read(tree, *flags, "--all", "-b") == b"9\tr/after\n9\tr\n"
+        assert read(tree, *flags, "-sb") == b"9\tr\n"
+        assert json.loads(read(tree, *flags, "-o", "-"))[3][1]["name"] == "after"
+        reject(tree.replace(b'"a"', b'".."'), *flags)
+        reject(tree.replace(b'"a"', br'"a","nam\u0065":"b"'), *flags, "--json")
+    for bad in (tree.rstrip()[:-1], tree + b"0", tree + b"\0", tree.rstrip()[:-1] + b",0]",
+                tree.replace(b"7,", b"7 "), tree.replace(b"}]] ", b"},]] "),
+                tree.replace(b'"after"', b'"\xff"'), tree.replace(b'"r"', br'"r\u0000"'),
+                tree.replace(b'"after"', br'"a\u0000b"'), tree.replace(b'"after"', b'"a/b"'),
+                tree.replace(b'"dsize":7', b'"dsize":18446744073709551615')):
+        for flags in (("--all",), ("--json",), ("-s",), ("-o", "-"), ("-0",)):
+            reject(bad, *flags)
+    target = cwd / "unchanged.json"
+    target.write_bytes(b"original")
+    reject(tree + b"0", "-o", target)
+    assert target.read_bytes() == b"original"
+    big = b'[1,0,{},{"name":"file","dsize":18446744073709551615}]'
+    assert read(big, "-c") == b"18014398509481984\tfile\n18014398509481984\ttotal\n"
+
+    def nested(levels):
+        return b'[1,0,{},' + b'[{"name":"x"},' * levels + b'{"name":"leaf"}' + b']' * (levels + 1)
+
+    assert json.loads(read(nested(126), "--json"))["dir_count"] == 126
+    reject(nested(127), "--json")
+    # The outer array, two numbers, header object, directory array and
+    # both sets of (object, name, array) consume 11 of the 1024 nodes.
+    exact = (b'[1,0,{},[{"name":"r","extra":[' + b"0," * 505 + b'0]},'
+             b'{"name":"f","extra":[' + b"1," * 506 + b'1]}]]')
+    assert json.loads(read(exact, "--json", "--snapshot-limit", "4KiB"))["file_count"] == 1
+    reject(exact.replace(b"1]}]]", b"1,1]}]]"), "--json", "--snapshot-limit", "4KiB")
+    header = b'[1,0,[' + b"0," * 65534 + b'0],{"name":"r"}]'
+    assert json.loads(read(header, "--json"))["root"] == "r"
+    reject(header.replace(b"0],", b"0,0],"), "--json")
+
+    # The inode number can be reused on a second device. Child records
+    # inherit their directory's device; returning to the parent restores it.
+    links = (b'[1,0,{},[{"name":"r","dev":1},{"name":"x","ino":5,"hlnkc":true,"dsize":4},'
+             b'[{"name":"dev","dev":2},{"name":"y","ino":5,"nlink":2,"dsize":8}],'
+             b'{"name":"z","ino":5,"nlink":2,"dsize":4}]]')
+    result = json.loads(read(links, "--json"))
+    assert (result["disk_bytes"], result["hardlink_dedup_count"], result["hardlink_dedup_bytes"]) == (12, 1, 4)
+    assert json.loads(read(links, "--json", "-l"))["disk_bytes"] == 16
+    assert json.loads(read(links, "--json", "-x"))["disk_bytes"] == 4
+
+    # Late winners, repeated paths and ties exercise both heap directions.
+    # A tree uses reverse postorder even when --top wraps more than once.
+    children = [{"name": f"n{i % 7}.t{i % 3}", "dsize": (i * 37) % 11, "asize": i}
+                for i in range(70)]
+    ranked = json.dumps([1, 0, {}, [{"name": "d"}, *children]]).encode()
+    for sort in ("size", "name", "count"):
+        def key(entry):
+            return (0 if sort == "name" else -entry["dsize"], entry["name"])
+
+        expected = [row["asize"] for row in sorted(children, key=key)]
+        full = json.loads(read(ranked, "--by-ext", "--json", "--sort", sort, "--top", str(2**63-1)))
+        assert [e["apparent_bytes"] for e in full["entries"]] == expected
+        for count in (0, 1, 2, 7, 20, 69, 70, 71):
+            result = json.loads(read(ranked, "--by-ext", "--json", "--sort", sort, "--top", str(count)))
+            assert result["entries"] == full["entries"][:count]
+            assert result["by_ext"] == full["by_ext"][:count]
+            assert result["total_entries"] == 70 and result.get("truncated", False) == (count < 70)
+            result = json.loads(read(ranked, "--tree", "--json", "--sort", sort, "--top", str(count)))
+            assert [row["apparent_bytes"] for row in result["entries"]] == [sum(range(70)), *range(69, -1, -1)][:count]
+            assert result["total_entries"] == 71 and result.get("truncated", False) == (count < 71)
+    by_count = b'[1,0,{},[{"name":"d"},[{"name":"b"},{"name":"a"},{"name":"x"}],{"name":"big","dsize":7}]]'
+    assert read(by_count, "--sort", "count", "--top", "1", "-0") == b"d/b\0"
+
+    # A complete JsonDoc for these nodes requires more than the process
+    # budget. Parsing one record at a time fits, even at the exact byte limit.
+    import resource
+    count = 120_000
+    path = cwd / "large-snapshot.json"
+    path.write_bytes(b'[1,0,{},[{"name":"r"}' +
+                     b',{"name":"f","dsize":1,"asize":2,"mtime":3}' * count + b']]')
+
+    def memory_limit():
+        resource.setrlimit(resource.RLIMIT_AS, (64 << 20, 64 << 20))
+
+    for flags in ([], ["--flat", "--top", "20"], ["--tree", "--top", "20"]):
+        p = subprocess.run([sdu, "-f", path, "--json", "--snapshot-limit", str(path.stat().st_size), *flags],
+                           cwd=cwd, capture_output=True, timeout=20, preexec_fn=memory_limit)
+        assert p.returncode == 0 and not p.stderr, (p.returncode, p.stderr[:300])
+        result = json.loads(p.stdout)
+        assert result["file_count"] == result["disk_bytes"] == count and result["apparent_bytes"] == 2 * count
+        if flags:
+            assert result["total_entries"] == count + ("--tree" in flags)
+            assert result["truncated"] and len(result["entries"]) == 20
+
+
 def checks(cwd):
     terminal_check(cwd)
     count = 0
@@ -198,6 +307,12 @@ def checks(cwd):
     compare("sfd", "--color=never", "main1", "tree")
     compare("sfd", "-c", "auto", "main1", "tree")
     sfd = ROOT / "build/sfd"
+    for size in ("0.006kB", "0.005859375KiB"):
+        assert run(cwd, [sfd, "-S", size, "main1", "tree"]) == b"tree/src/main1.rs\n"
+    for size in ("18446744073709551615B", "18.446744073EB", "15.999999999EiB"):
+        assert run(cwd, [sfd, "-S", "-" + size, "main1", "tree"]) == b"tree/src/main1.rs\n"
+    for size in ("18446744073709551616B", "18.446744074EB", "16EiB", "0.0012345678k", "1.2", ".1M", "1.K", "1.2.3k"):
+        run(cwd, [sfd, "-S", size, "main1", "tree"], success=False)
     assert run(cwd, [sfd, "-c", "always", "main[0-9]", "tree"]) == b"tree/src/\x1b[1;32mmain1\x1b[0m.rs\n"
     assert run(cwd, [sfd, "--color=always", "-pF", "src/main", "tree"]) == b"tree/\x1b[1;32msrc/main\x1b[0m1.rs\n"
     assert run(cwd, [sfd, "-calways", "-g", "main*.rs", "tree"]) == b"tree/src/\x1b[1;32mmain1.rs\x1b[0m\n"
@@ -282,8 +397,36 @@ def checks(cwd):
     assert json.loads(run(cwd, [sdu, "--import-file", "snapshot.json", "--json"])) == summary
     saved = b'[1,0,{},[{"name":"no-such-path","dsize":7},{"name":"file","dsize":3,"asize":42}]]'
     assert json.loads(run(cwd, [sdu, "-f", "-", "--json"], saved))["disk_bytes"] == 10
+    (cwd / "saved.json").write_bytes(saved)
+    for src in ("-", "saved.json"):
+        args = [sdu, "-f", src, "--json", "--snapshot-limit"]
+        assert json.loads(run(cwd, [*args, str(len(saved))], saved))["disk_bytes"] == 10
+        run(cwd, [*args, str(len(saved) - 1)], saved, success=False)
+    for limit in ("0", "-1", "bogus", "18446744073709551616", "16EiB"):
+        run(cwd, [sdu, "-f", "-", "--snapshot-limit", limit], saved, success=False)
+    assert json.loads(run(cwd, [sdu, "-f", "-", "--json", "--snapshot-limit", "15.5EiB"], saved))["disk_bytes"] == 10
+    duplicate = saved.replace(b'"dsize":7', br'"dsize":7,"dsiz\u0065":9')
+    run(cwd, [sdu, "-f", "-"], duplicate, success=False)
+    dense = saved.replace(b"{}", b'{"extra":[' + b"0," * 1024 + b"0]}")
+    run(cwd, [sdu, "-f", "-", "--snapshot-limit", "4KiB"], dense, success=False)
+    assert json.loads(run(cwd, [sdu, "-f", "-", "--json", "--snapshot-limit", "8KiB"], dense))["disk_bytes"] == 10
+    assert json.loads(run(cwd, [sdu, "-f", "-", "--json", "--snapshot-limit", "1GiB"], dense))["disk_bytes"] == 10
+    assert json.loads(run(cwd, [sdu, "-f", "-", "--json"], dense))["disk_bytes"] == 10
+    run(cwd, [sdu, "-f", "-", "--snapshot-limit", str(len(dense) - 1)], dense, success=False)
+    # Minimal legitimate entries pack ~7 bytes per JSON node, denser
+    # than one node per sixteen bytes at any scale. An exact byte limit
+    # must still accept them; one byte less must not.
+    many_files = b",".join(b'{"name":"f%d","dsize":1}' % i for i in range(1000))
+    many_dirs = b",".join(b'[{"name":"d%d","dsize":0}]' % i for i in range(1000))
+    many = b'[1,0,{},[{"name":"many","dsize":0},' + many_files + b"," + many_dirs + b"]]"
+    assert json.loads(run(cwd, [sdu, "-f", "-", "--json", "--snapshot-limit", str(len(many))], many))["disk_bytes"] == 1000
+    (cwd / "many.json").write_bytes(many)
+    result = json.loads(run(cwd, [sdu, "-f", "many.json", "--json", "--snapshot-limit", str(len(many))]))
+    assert result["disk_bytes"] == 1000 and result["file_count"] == 1000 and result["dir_count"] == 1001
+    run(cwd, [sdu, "-f", "many.json", "--snapshot-limit", str(len(many) - 1)], success=False)
     for invalid in [b"{}", b'[2,0,{},[]]', b'[1,0,{},[{"name":"x"},{"name":".."}]]']:
         run(cwd, [sdu, "-f", "-"], invalid, success=False)
+    snapshot_checks(cwd, sdu)
     assert int(run(cwd, [sdu, "-sb", "-E", "sparse", "tree"]).split()[0]) == apparent - (8 << 20)
     (tree / "skip/CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     assert int(run(cwd, [sdu, "-sb", "--exclude-caches", "tree"]).split()[0]) == apparent - 6
@@ -469,6 +612,27 @@ def checks(cwd):
     assert got == [
         "gitrepo/sub/deep/", "gitrepo/sub/deep/ok.rs", "gitrepo/sub/filex.log", "gitrepo/sub/keep.bak"
     ], got
+    # The leading slash belongs to the rule's directory, even when the
+    # stripped pattern contains only a basename. Later negation still wins.
+    (gitrepo / "sub/.fdignore").write_text("/root.txt\n*.tmp\n!deep/keep.tmp\n")
+    for name in ["root.txt", "deep/root.txt", "top.tmp", "deep/keep.tmp", "deep/skip.tmp"]:
+        (gitrepo / "sub" / name).write_text("test\n")
+    expected = sorted(got + ["gitrepo/sub/deep/root.txt", "gitrepo/sub/deep/keep.tmp"])
+    for jobs in ("1", "4"):
+        actual = run(cwd, [sfd, "-j", jobs, "", "gitrepo/sub"])
+        assert sorted(actual.decode().splitlines()) == expected, (jobs, actual)
+    # Apply ancestor and local rooted rules relative to the defining directory.
+    # Anchored single components must stop there. A double star may cross it.
+    (gitrepo / ".gitignore").write_text("/sub/deep/*.log\n!/sub/deep/keep.log\n/root.rs\n")
+    (gitrepo / "sub/.fdignore").write_text("/file?.rs\n/**.cache\n")
+    for name in ("file1.rs", "deep/file1.rs", "deep/keep.log", "deep/hide.log", "deep/one.cache", "root.rs"):
+        (gitrepo / "sub" / name).write_text("x")
+    for jobs in ("1", "4"):
+        for root in ("gitrepo/sub", "gitrepo/./sub", str(gitrepo / "sub")):
+            lines = run(cwd, [sfd, "-j", jobs, "", root]).decode().splitlines()
+            names = {str(Path(line).relative_to(root)) for line in lines}
+            assert {"deep/file1.rs", "deep/keep.log", "root.rs"} <= names, (root, names)
+            assert names.isdisjoint({"file1.rs", "deep/hide.log", "deep/one.cache"}), (root, names)
     env_ls = dict(os.environ, LS_COLORS="di=01;34:ex=01;32:*.rs=36")
     colored = subprocess.check_output([sfd, "-c", "always", "", "tree"], cwd=cwd, env=env_ls)
     assert b"\x1b[01;34mtree/src\x1b[0m/" in colored
@@ -545,6 +709,54 @@ def checks(cwd):
     compare("sawk", "BEGIN {s=1} {s += $2} END {print s,NR,NF,$1}", data=data)
     compare("sawk", "-F,", "{total += $2} END {print total}",
             data=b"".join(f"row,{rng.randrange(-1000, 1000)},100\n".encode() for _ in range(4096)))
+    # Computed numbers use six significant digits by default. Preserve
+    # the spelling of raw fields and use the same conversion for keys.
+    compare("sawk", '{x=$1+0; a[x]++; print $1,x,x "",a[x]}',
+            data=b"0003.2500\n0.00008\n150619.1\n100007.5\n100008.5\n999999.5\n")
+    compare("sawk", 'BEGIN {print -100008.5, 1/100000, 2^58, 2^58 ""}')
+    compare("sawk", 'BEGIN {printf "%.0f|%.0f|%.2f|%.2f|%+.2f\\n",2.5,3.5,2.675,0.005,-1.125}')
+    compare("sawk", 'BEGIN {printf "%g|%#g|%#.1G|%.4g|%.4g\\n",999999.5,999999.5,9.99,0.0000999996,9.99996}')
+    compare("sawk", 'BEGIN {printf "%+010.4g|%.17g|%.17e|%.18f|%#.0f\\n",-12345.6,1/7,1/3,1/10,2.5}')
+    # Long values must agree between arithmetic, predicates and grouped
+    # sums. Fractional and suffixed tokens keep the numeric prefix.
+    large = (b"a,288230376151711744\nb,288230376151711743\nc,288230376151711712\n"
+             b"d,288230376151711776\nx,-0.10000000000000001\ny,1.05e+2kg\nz,1e-")
+    compare("sawk", "-F,", '$2 == 288230376151711744 {print $1}', data=large)
+    compare("sawk", "-F,", '{a[$1]+=$2} END {print a["a"],a["c"],a["y"],a["z"]}', data=large)
+    compare("sawk", "-F,", '{a[$1]+=$2} END {print a["u"],a["huge"],a["pad"]; printf "%.17g\\n",a["frac"]}',
+            data=(b"u,9500000000000001025\nhuge,18446744073709551616\n"
+                  b"pad,00000000000000000000288230376151711744\nfrac,0.9007199254740993"))
+    compare("sawk", "-F,", '{s+=$2} END {print s}', data=b"x,288230376151711744\ny,-288230376151711712")
+    compare("sawk", "-F,", '{x=$2+0; printf "%s|%.17g|%d\\n",$2,x,($2==x)}', data=large)
+    compare("sawk", 'BEGIN {printf "%g|%.17g|%G|%F\\n",.5e+2,1.E-3,-0,-0.0}')
+    compare("sawk", '{printf "%g|%010E|%-10F|%.17g\\n",$1,$1,$1,$1+0}',
+            data=b"-0\n-1e-999\n5e-324\n1.7976931348623157e308\n1e999\n-1e999\n")
+    compare("sawk", r'{x=$1+0; print $1,x; printf "% e|%+G|%08X|%-8d\n",x,x,x,x}',
+            data=b"1e999\n-1e999\n+InF\n-iNF\n+nan\n-NAN\ninf\n+infmore\n")
+    for fmt, value in [("%*d", "-9223372036854775808"), ("%*d", "+inf"),
+                       ("%.*g", "-nan"), ("%.*g", "1e999")]:
+        run(cwd, [ROOT / "build/sawk", f'{{printf "{fmt}",$1,2}}'],
+            (value + "\n").encode(), success=False)
+    # Integer formats truncate toward zero. Cover Int.min and both
+    # sides of the unsigned conversion limit without overflowing negation.
+    compare("sawk", r'{printf "%d|%u|%#o|%#.5o|%#.0o|%#.4x|%08X\n",$1,$1,$1,$1,$1,$1,$1}',
+            data=(b"0\n1\n-1\n-0.125\n-9223372036854775808\n9223372036854775808\n"
+                  b"9500000000000001025\n18446744073709551616\n-1e20\n1e999"))
+    compare("sawk", r'BEGIN {printf "%%|%c|%9c|%-9c|%c|%s\n",0,65,66,255,"end"}')
+    compare("sawk", r'BEGIN {print sprintf("%0*.*d|%-*.*s|%*.*f|%0*.*x",8,4,17,9,2,"abcd",-10,3,2.125,12,5,31)}')
+    compare("sawk", r'BEGIN {printf "%02048d|%3000.64x|%-3000s\n",-42,255,"hello"}')
+    # Unsigned overflow uses general notation. Check the old precision
+    # boundary, the parser limit, subnormals and halfway rounding.
+    compare("sawk", r'{printf "%#25.19o|%#25.19u|%#25.19x|%#25.19X\n",$1,$1,$1,$1}',
+            data=b"1e80\n-1e300\n18446744073709551616\n1.7976931348623157e308")
+    compare("sawk", r'{print sprintf("%.*g|%#.64G|%.64e|%.64f",19,$1,$1,$1,$1)}',
+            data=b"0.1\n-0\n1e64\n5e-324\n1.7976931348623157e308")
+    compare("sawk", r'BEGIN {printf "%.19f|%.19f|%.18e|%.64g\n",1/1048576,3/1048576,1/7,1/3}')
+    compare("sawk", r'BEGIN {printf "%.17g|%.6g|%.17e|%.18f\n",1.05e-6,1.23e-17,5e286,1/7}')
+    # Direct one-field and paired projections must use the same %d conversion.
+    values = b"x,-3.25\ny,0012\nz,9500000000000001025\na,-1e20\nb,1e999\nc,1.05e+2kg\nd,"
+    compare("sawk", "-F,", r'{printf "%d\n",$2}', data=values)
+    compare("sawk", "-F,", r'{printf "%s:%d\n",$1,$2}', data=values)
     compare("sawk", "-v", "min=4", "$2 >= min", data=data)
     for program in [
             'NR==1, NR==2 {print NR,$1}',
@@ -566,6 +778,14 @@ def checks(cwd):
     compare("sawk", "-v", "RS=[;:]+", "{print NR, NF, $1}", data=b"aa bb::cc:;d;;;")
     compare("sawk", 'BEGIN {RS="[,;]+"} {print NR, $0}', data=b"ab;;cd,ef,g")
     compare("sawk", 'BEGIN {RS=""} {print NR, NF, $0}', data=b"\n\na b\nc\n\nxx y\n\n\nz\n")
+    # A separator set before processing may still be changed by a rule,
+    # a function or an associative array loop. getline shares its cursor.
+    events = b"x,1:y,2:k,3;z,4;z,5"
+    compare("sawk", "-F,", 'BEGIN{RS=":"} {s+=$2} END{print s,NR,NF,$0,RS}', data=b"x,1:y,2:k,3")
+    compare("sawk", 'BEGIN{RS=":"; getline x} {print x,NR,FNR,$0}', data=events)
+    compare("sawk", 'BEGIN{RS=":"} NR==2 {RS=";"} {print NR,$0}', data=events)
+    compare("sawk", 'function change(){RS=";"} BEGIN{RS=":"} NR==2 {change()} {print NR,$0}', data=events)
+    compare("sawk", 'BEGIN{RS=":";a[";"]=1} NR==2 {for(RS in a) print RS} {print NR,$0}', data=events)
     compare("sawk", 'NR==1 {RS=":"} {print NR,$0}', data=b"head\na:b:c")
     compare("sawk", 'BEGIN {getline first; print first,NR,NF} {print NR,NF,$1}', data=data)
     compare("sawk", 'BEGIN {while ((getline x) > 0) print NR,x; print getline x}', data=data)
@@ -580,6 +800,15 @@ def checks(cwd):
     uneven = b",a,,\n\nx,y,z\none\none,two\n1,2,3\n4,5,6,7,8\n9,10,11"
     for query in [SUM, "{print $1}", "{print $1,$3,$5}", "{print $3,$4}"]:
         compare("sawk", "-F,", query, data=uneven)
+    # Dense separator masks, long gaps and short records exercise the
+    # same literal-column scan for projections, predicates and sums.
+    deep = b"\n".join([b"short", b"", b",,next"] + [
+        b",".join([b"key", b"x" * width] + [b"", b"7"] * 30 + [b"mark", b"3.5", b"ok"])
+        for width in (7, 8, 9, 63, 64, 65, 1025)
+    ] + [b"end,,"])
+    for query in ["{print $63}", "{print $2,$64}", "{print $2,$3,$63}", "{print $65,$1,$1}",
+                  '$65 == "ok" {print $1,$63}', "$64 < 10 {print $0}", "{s+=$64}"]:
+        compare("sawk", "-F,", query + " END {print s,NR,FNR,NF,$0}", data=deep)
     # A two-column projection can copy short spans together. Interleave
     # empty, short, noncanonical numeric and long fields across buffer edges.
     rng = random.Random(27647)
@@ -604,6 +833,43 @@ def checks(cwd):
                   '/two/ {n++} END {print n}', '/[0-9]+/ {a[$1]++} END {print a[1]}',
                   '{n+=NF} END {print n}', '/nothing/ {n++} END {print n,NR}']:
         compare("sawk", "-F,", query, data=uneven, unordered=True)
+    # Literal array reads may repeat or share a long prefix and suffix.
+    # Check full keys, misses and END state across refills and a final partial line.
+    groups = (b"warehouse-A-end,2,3\nwarehouse-B-end,0,0\nwarehouse-A-etc,1,9\n"
+              b"warehouse-A-end-more,3,5\nx,warehouse-A-end,9\n\n") * 3200
+    groups += b"warehouse-A-end," + b"q" * 262145 + b",2\nwarehouse-A-end,2,0.5"
+    for program in [
+            'BEGIN {a["warehouse-A-end"]=3} {a[$1]++} '
+            'END {print a["warehouse-A-end"],a["warehouse-A-end"],a["warehouse-B-end"],NR,FNR,NF,$0}',
+            '{a[$1]+=$3} END {print a["warehouse-A-end"],a["warehouse-B-end"],"[" a["warehouse-C-end"] "]"}',
+            '{a[$1]++} END {k="x"; print length(a),a["warehouse-A-end"],a[k]}']:
+        compare("sawk", "-F,", program, data=groups)
+    compare("sawk", "-F,", 'BEGIN {RS="|"} {a[$0]++} END {print a["k,a"],a["k,b"],NR,$0}',
+            data=b"k,a|k,aa|k,b||k,a")
+    # Adding a block subtotal would change binary64 rounding.
+    compare("sawk", "-F,", 'BEGIN {a["x"]=9007199254740992} {a[$1]++} '
+            'END {print a["x"]==9007199254740992,NR}', data=b"x,1\n" * 70000)
+    compare("sawk", "-F,", '{a[$1]+=$2} END {print a["x"],a["y"],NR,FNR,NF,$0}',
+            data=b"x,9007199254740992\nx,1\nx,-9007199254740992\ny,1\n" * 8000 + b"x,1")
+    # Literal word probes must check both boundaries, deduplicate repeated
+    # reads, count the first word once and publish i after the final record.
+    freq = '{for (i=1;i<=NF;i++) a[$i]++} '
+    compare("sawk", "-F,", 'BEGIN {a["alpha"]=3} ' + freq +
+            'END {print a["alpha"],a["beta"],a["alpha"],i,NR,NF,$0}',
+            data=b"alpha,beta,alphax,xalpha,,beta\n\nalpha,x,alpha,beta")
+    compare("sawk", "-v", "RS=:", freq + 'END {print a["red"],a["blue"],i,NF,$0}',
+            data=b"red   blue\tred\nblue:blue\tred redder::")
+    compare("sawk", "-F,", freq + 'END {print a["alpha"],length(a),("other" in a),i}',
+            data=b"alpha,,other\nbeta,alpha,\n")
+    # A dense block may overflow the frequency table before sparse blocks.
+    # Keep the running totals in one place after that transition.
+    words = (b"alpha,beta,alpha,beta\n" * 200 +
+             b"".join(f"item{j},alpha\n".encode() for j in range(5000)) +
+             b"x,y,z\n" * 45000 + b"alpha,beta,x\n" * 22000)
+    (cwd / "word-input").write_bytes(words)
+    compare("sawk", "-F,", freq + 'END {print a["alpha"],a["beta"],i,NF,NR,$0}', "word-input")
+    compare("sawk", "-F,", 'BEGIN {a["alpha"]=9007199254740992} ' + freq +
+            'END {print a["alpha"]==9007199254740992,a["beta"],i}', "word-input")
     mixed = b"longprefixA,003\nlongprefixB,-2\nlongprefixA,5.5\nlongprefixB,n/a\n,1\n"
     for program in ['{total[$1]+=$2} END {for(k in total) print k,total[k]}',
                     '{for(i=1;i<=NF;i++) a[$i]++} END {for(k in a) print k,a[k]}']:
@@ -768,10 +1034,14 @@ def time_cases(cwd, blood, cases, only, ordered, du_metadata=None, runs=5, outpu
                 start = time.perf_counter()
                 out = run(cwd, cmd)
                 elapsed = time.perf_counter() - start
-                if normalize(cmd, out) != ref:
-                    raise AssertionError((cmd, "output differs from", oracle, "round", i + 1))
+                actual = normalize(cmd, out)
+                if actual != ref:
+                    mismatch = (cmd, "output differs from", oracle, "round", i + 1)
+                    if tool == "sdu":
+                        mismatch += ("expected bytes", ref, "got", actual)
+                    raise AssertionError(mismatch)
                 # Release the pipe buffer outside the next command's timed interval.
-                del out
+                del out, actual
                 if i >= 2:
                     samples[Path(cmd[0]).name].append(1000 * elapsed)
         label = " ".join(args)

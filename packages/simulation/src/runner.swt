@@ -1,14 +1,21 @@
 module simulation.runner
 
-use simulation (Model, StateModel, serve)
+use simulation (Model, StateModel, serve, field)
 use simulation.bfs (run_state as run_state_bfs)
 use simulation.tape (Tape, Pick, MAX_CHOICES, MAX_STEPS, encode, decode, run_seed, draw)
 use std.env (args, var_opt)
 use std.io (println)
-use simulation.view (row, page)
-use std.fs (atomic_write)
+use simulation.view
+use simulation.trace (MAX_TRACE_BYTES)
+use std.fs (atomic_write, read_bounded)
+use std.json (JsonDoc, parse_unique_bounded, J_NULL, J_ARR)
 use std.strings (Builder)
-use std.rt (to_usize)
+use std.rt (to_int, to_usize)
+
+struct Observation {
+  action: String
+  state: String
+}
 
 struct Options {
   runs: USize
@@ -23,11 +30,83 @@ struct Options {
   html: String
   exhaustive: Bool
   twice: Bool
+  from_record: Bool
+  expected: List[Observation]
+  expected_failure: String
 }
 
-fn options(ref av: List[String]) fails String -> Options {
+fn required_member(ref doc: JsonDoc, node: Int, key: String) fails String -> Int {
+  doc.obj_get(node, key) else { fail "missing record field " + key }
+}
+
+fn required_text(ref doc: JsonDoc, node: Int, key: String) fails String -> String {
+  let id = required_member(doc, node, key)?
+  doc.as_str(id) else { fail "invalid record field " + key }
+}
+
+fn read_step(ref doc: JsonDoc, steps: Int, i: USize) fails String -> Observation {
+  let step = doc.arr_get(steps, i) else { fail "missing recorded step" }
+  let index = required_member(doc, step, "index")?
+  let op = required_member(doc, step, "step")?
+  let action = field(doc, op, "op")
+  if doc.as_int(index).unwrap_or(-1) != to_int(i) || action == "" { fail "invalid recorded step {i}" }
+  let state = required_text(doc, step, "state")?
+  Observation(action: action, state: state)
+}
+
+// Token picks store widths and indices. Native reports also identify the
+// model, variant, chosen actions and snapshots. Read those before any reset.
+fn load_record(inout cfg: Options, name: String) io fails String {
+  let raw = read_bounded(cfg.token, MAX_TRACE_BYTES) else { fail "cannot read simulation record (64 MiB limit)" }
+  // A failed report can contain two copies of 4,096 five-node steps.
+  let doc = parse_unique_bounded(raw, 65536usize)?
+  let root = doc.root
+  let operation = field(doc, root, "operation")
+  if operation != "test" && operation != "replay" && operation != "shrink" { fail "expected a native model record" }
+  if required_text(doc, root, "testId")? != name { fail "record belongs to another model" }
+  let token = field(doc, root, "lastReplayToken")
+  if token == "" { fail "missing replay token" }
+  if operation == "replay" && field(doc, root, "token") != token { fail "conflicting replay tokens" }
+  let seed = required_member(doc, root, "seed")?
+  let planted = required_member(doc, root, "planted")?
+  let steps = required_member(doc, root, "steps")?
+  let failure = required_member(doc, root, "failure")?
+  let status = field(doc, root, "status")
+  let seed_value = doc.as_u64(seed) else { fail "invalid record seed" }
+  let bug = doc.as_bool(planted) else { fail "invalid record variant" }
+  cfg.seed = seed_value
+  cfg.bug = bug
+  cfg.token = token
+  if doc.nodes[to_usize(steps)].kind != J_ARR || doc.arr_len(steps) > MAX_STEPS { fail "invalid recorded steps" }
+  var fault_steps = steps
+  if status == "fail" {
+    let kind = required_member(doc, failure, "kind")?
+    cfg.expected_failure = field(doc, kind, "name")
+    if cfg.expected_failure == "" || field(doc, kind, "kind") != "assert" { fail "invalid recorded failure" }
+    let fault_seed = required_member(doc, failure, "seed")?
+    let nested_seed = doc.as_u64(fault_seed) else { fail "invalid recorded failure seed" }
+    fault_steps = required_member(doc, failure, "steps")?
+    if (field(doc, failure, "replayToken") != token || nested_seed != cfg.seed ||
+        doc.nodes[to_usize(fault_steps)].kind != J_ARR || doc.arr_len(fault_steps) != doc.arr_len(steps)) {
+      fail "inconsistent recorded failure"
+    }
+  } else if (status != "pass" && status != "incomplete") || doc.nodes[to_usize(failure)].kind != J_NULL {
+    fail "invalid record status"
+  }
+  for i in 0usize..doc.arr_len(steps) {
+    let step = read_step(doc, steps, i)?
+    if fault_steps != steps {
+      let other = read_step(doc, fault_steps, i)?
+      if other.action != step.action || other.state != step.state { fail "conflicting failure data at step {i}" }
+    }
+    (inout cfg.expected).push(step)
+  }
+}
+
+fn options(ref av: List[String], name: String) io fails String -> Options {
   var o = Options(runs: 50usize, steps: 32usize, trials: 1000usize, seed: 1u64, bug: false,
-    token: "", shrink: true, json: false, record: "", html: "", exhaustive: false, twice: false)
+    token: "", shrink: true, json: false, record: "", html: "", exhaustive: false, twice: false,
+    from_record: false, expected: List.empty(), expected_failure: "")
   var i = 1usize
   var variant = false
   var generation = false
@@ -52,9 +131,10 @@ fn options(ref av: List[String]) fails String -> Options {
     let value = av[i]
     if value == "" || value.starts_with("--") { fail "invalid argument for " + key }
     i += 1usize
-    if key == "--replay" || key == "--shrink" {
+    if key == "--replay" || key == "--replay-record" || key == "--shrink" {
       if o.token != "" { fail "choose replay or shrink" }
       o.token = value
+      o.from_record = key == "--replay-record"
       o.shrink = key == "--shrink"
     } else if key == "--record" { o.record = value }
     else if key == "--html" { o.html = value }
@@ -75,9 +155,15 @@ fn options(ref av: List[String]) fails String -> Options {
     }
   }
   if o.token != "" && (generation || no_shrink) { fail "replay and shrink use the recorded choices and seed" }
-  if o.twice && (o.token == "" || o.shrink) { fail "--twice requires --replay" }
+  if o.twice && (o.token == "" || o.shrink) { fail "--twice requires --replay or --replay-record" }
   if o.html != "" && o.html == o.record { fail "choose separate report paths" }
   if o.exhaustive { for key in seen { if key == "--schedule" { fail "choose random or exhaustive scheduling" } } }
+  if o.from_record {
+    for key in seen { if key == "--max-trials" { fail "replay does not shrink" } }
+    if variant { fail "--replay-record uses the recorded fault setting" }
+    if o.record != "" || o.html != "" { fail "--replay-record is read-only" }
+    load_record(inout o, name)?
+  }
   if no_shrink { o.shrink = false }
   o
 }
@@ -87,6 +173,7 @@ struct Trial {
   failure: String
   trace: String
   rows: String
+  observations: List[Observation]
 }
 
 fn play[T: Model](inout model: T, ref input: Tape, ref cfg: Options, generate: USize, strict: Bool, record: Bool) io fails String -> Trial {
@@ -94,6 +181,11 @@ fn play[T: Model](inout model: T, ref input: Tape, ref cfg: Options, generate: U
   var failure = model.check()
   var rng = input.seed
   var picks: List[Pick] = List.empty()
+  // Keep raw observations for a second pass only when no file supplied
+  // them. Never format the same JSON and HTML twice.
+  var observations: List[Observation] = List.empty()
+  let compare = !cfg.expected.is_empty()
+  let capture = record && cfg.twice && !cfg.from_record
   var trace = Builder.new()
   var rows = Builder.new()
   let limit = if generate > 0usize { generate } else { input.picks.len() }
@@ -113,22 +205,26 @@ fn play[T: Model](inout model: T, ref input: Tape, ref cfg: Options, generate: U
     }
     let action = choices[idx]
     if action == "" { fail "empty action name" }
+    if compare && cfg.expected[i].action != action { fail "recorded action changed at step {i}" }
     (inout picks).push(Pick(index: idx, width: width))
     (inout model).act(action)
     failure = model.check()
-    if record {
-      if i > 0usize { (inout trace).push_str(",") }
+    if record || compare {
       let state = model.snapshot()
-      let entry = "{\"index\":" + "{i}" + ",\"step\":{\"op\":" + action.json_quote() + "},\"state\":" + state.json_quote() + "}"
-      if !(inout trace).try_push_str(entry, 16777216usize) { fail "trace exceeds 16 MiB" }
-      if cfg.html != "" && !(inout rows).try_push_str(row(i, action, state, failure), 16777216usize) { fail "HTML exceeds 16 MiB" }
+      if compare && cfg.expected[i].state != state { fail "recorded state changed at step {i}" }
+      if record {
+        if capture { (inout observations).push(Observation(action: action, state: state)) }
+        if !view.append_step(inout trace, i, action, state) { fail "trace exceeds 16 MiB" }
+        if cfg.html != "" && !(inout rows).try_push_str(view.row(i, action, state, failure), view.MAX_REPORT_BYTES) { fail "HTML exceeds 16 MiB" }
+      }
     }
     i += 1usize
   }
   if strict && i != limit { fail "stale replay token, model ended early" }
+  if cfg.from_record && failure != cfg.expected_failure { fail "recorded failure changed after {i} steps" }
   if generate > 0usize && i < input.picks.len() { fail "model ended before reaching the next branch" }
   let tape = Tape(seed: input.seed, drain: input.drain, picks: picks)
-  Trial(tape: tape, failure: failure, trace: trace.as_string(), rows: rows.as_string())
+  Trial(tape: tape, failure: failure, trace: trace.as_string(), rows: rows.as_string(), observations: observations)
 }
 
 fn smaller(ref candidate: Tape, ref best: Tape) -> Bool {
@@ -228,6 +324,9 @@ fn evaluate[T: Model](inout model: T, name: String, ref cfg: Options) io fails S
     var generate = cfg.steps
     if cfg.token != "" {
       input = decode(cfg.token)?
+      if cfg.from_record && (input.seed != cfg.seed || input.picks.len() != cfg.expected.len()) {
+        fail "record seed or step count does not match the token"
+      }
       generate = 0usize
     }
     let replay = cfg.token != "" && !cfg.shrink
@@ -247,9 +346,11 @@ fn evaluate[T: Model](inout model: T, name: String, ref cfg: Options) io fails S
     if best.failure != "" && cfg.shrink { trials = minimize(inout model, cfg, inout best)? }
     var saved = best
     if !replay || cfg.twice {
-      saved = play(inout model, best.tape, cfg, 0usize, true, true)?
-      if saved.failure != best.failure { fail "non-reproducible outcome" }
-      if cfg.twice && saved.trace != best.trace { fail "actions or state diverged across replays" }
+      var check = cfg
+      if cfg.twice && !cfg.from_record { check.expected = best.observations }
+      let again = play(inout model, best.tape, check, 0usize, true, !replay)?
+      if again.failure != best.failure { fail "non-reproducible outcome" }
+      if !replay { saved = again }
     }
     let token = encode(saved.tape)
     let trial_seed = saved.tape.seed
@@ -279,7 +380,7 @@ fn evaluate[T: Model](inout model: T, name: String, ref cfg: Options) io fails S
       match atomic_write(cfg.record, report + "\n") { .ok(_) {} .err(e) { fail e.message } }
     }
     if cfg.html != "" {
-      let html = page(name, status, saved.failure, token, trial_seed, count, cfg.bug, saved.rows)
+      let html = view.page(name, status, saved.failure, token, trial_seed, count, cfg.bug, saved.rows)
       match atomic_write(cfg.html, html) { .ok(_) {} .err(e) { fail e.message } }
     }
     if cfg.json { println(report) }
@@ -308,7 +409,7 @@ pub fn run[T: Model](inout model: T, name: String) io fails String -> Int {
     serve(inout model, name)?
     return 0
   }
-  let cfg = options(av)?
+  let cfg = options(av, name)?
   evaluate(inout model, name, cfg)?
 }
 
