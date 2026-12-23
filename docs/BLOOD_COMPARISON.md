@@ -99,9 +99,20 @@ passed AArch64 Linux smoke tests under QEMU.
 | [bjq](https://blood-lang.org/bjq) | [sjq](../apps/README.md#sjq) supports bindings, reductions, user definitions with filter parameters (`def f(g): ...`), `try`/`catch`/`?`/`error`, `while`/`until`/`limit`, `paths`/`getpath`/`setpath`/`delpaths`, `$ENV`/`env`, `@sh`, updates, F64 arithmetic/`%`/unary `-`/`std.math`, `and`/`or`/`not`/`elif`, `"\(...)"` interpolation and `sub`/`gsub` capture filters. | Module imports and streaming parser mode remain narrower than full jq. |
 | [bawk](https://blood-lang.org/bawk) | [sawk](../apps/README.md#sawk) supports user functions, arrays, regex separators, `getline`, `>`/`>>` and shell pipe (`|` / `cmd | getline` / `--safe`) redirection with `close()`, scientific notation, and POSIX `printf`/`sprintf` flags and specifiers. | Full POSIX locale collation and `|&` coprocesses remain unsupported. |
 
-## Sweat 1.2.0 CLI measurements (22 December 2026)
+## Sweat 1.2.0 CLI measurements (23 December 2026)
 
-The table below records the final 1.2.0 lab run (`final27h`). It covers
+The single-threaded `sdu` summary now uses the directory scanner without
+collecting individual output rows. Before this change, Sweat led on 25 of
+27 medians. In the rerun it led on 27 of 27, with all output checks passing
+and 717 of 810 individual pairs faster. On `tree_sb_1t` the medians were
+9.787 ms for Sweat and 10.263 ms for Blood; on `tree_sk_1t` they were
+9.804 ms and 10.332 ms. The closest result (`sha256_batch`, 60.098 vs
+60.698 ms) was within about 1%. These are local CLI measurements, subject
+to host noise. The harness checked `tree_b_1t` after sorting output lines.
+
+### Earlier run (22 December 2026)
+
+The table below records the earlier lab run (`final27h`). It covers
 27 races: Blood's canonical 24 workloads (26 comparisons) plus 3
 supplemental regex workloads (`corpus_log_regex_*`, marked below). Each
 race ran 30 ABBA pairs after 3 warmups, with both tools pinned to CPU 12.

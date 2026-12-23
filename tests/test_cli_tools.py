@@ -365,6 +365,11 @@ def checks(cwd):
         "loop", "missing", "sparse"])
     assert int(run(cwd, [ROOT / "build/sdu", "-sb", "tree"]).split()[0]) == summary["apparent_bytes"] == apparent
     sdu = ROOT / "build/sdu"
+    # The one-thread summary scan must include directory blocks, suppress
+    # child rows, and preserve hard-link and apparent-size semantics.
+    for flags in ("-sk", "-slk"):
+        assert run(cwd, [sdu, "-j", "1", flags, "tree"]) == run(cwd, ["du", flags, "tree"])
+    assert run(cwd, [sdu, "-j", "1", "-sb", "tree"]) == f"{apparent}\ttree\n".encode()
     for workers in [1, 8, 32]:
         assert json.loads(run(cwd, [sdu, "--json", "-j", str(workers), "tree"])) == summary
     # A single-child chain can finish locally or acquire workers later.
@@ -382,6 +387,7 @@ def checks(cwd):
         (sub / "data").write_bytes(b"x" * index)
     for workers in [1, 4]:
         assert int(run(cwd, [sdu, "-sb", "-j", str(workers), "chain"]).split()[0]) == 35
+    assert run(cwd, [sdu, "-slb", "-j", "1", "chain"]) == b"59\tchain\n"
     report = json.loads(run(cwd, [sdu, "--json", "--by-ext", "--top", "1", "-a", "tree"]))
     assert report["total_bytes"] == apparent
     assert report["entries"][0]["path"] == "tree/sparse" and report["truncated"]
