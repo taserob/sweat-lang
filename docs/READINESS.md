@@ -11,7 +11,7 @@ for repeating them and recording the exact compiler and archive digests.
 | Cross-platform compatibility | Partial | Linux x86-64 runs natively. Linux ARM64 rebuilds the compiler and runs the preview under QEMU. The [desktop smoke tests](../tests/desktop_smoke.py) check local development on macOS ARM64 and Windows x64. [Desktop limits](DESKTOP.md) apply. UEFI and Wasm have separate backend tests. |
 | Installation | Ready on tested Linux targets | A clean prefix, paths with spaces, repeated installation, removal and preservation of unrelated files and symlinks are covered by the [preview tests](../tests/test_preview.py). |
 | Release infrastructure | Local process ready | Both compilers rebuild themselves and the archives carry source checksums. The [signature rehearsal](../tests/test_release.py) uses disposable keys. A distributed build needs a maintainer signature and a separately trusted public key. |
-| Package ecosystem | Early | All SDKs include [27 first-party packages](../packages/README.md), dependency locking and signed local registry support. Independent maintainers, third-party compatibility and adoption require evidence outside this repository. |
+| Package ecosystem | Early | The 1.1.7 SDKs include [29 first-party packages](../packages/README.md), dependency locking and signed local registry support. Independent maintainers, third-party compatibility and adoption require evidence outside this repository. |
 
 ## Release workloads on 2026-12-14
 

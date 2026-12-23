@@ -1,0 +1,294 @@
+"""Descriptor-pinned std.fs.File / std.os.read_fd APIs (GAP-04/15/16/19 slice).
+
+Builds a small safe client (--forbid-unsafe --deny-unused-must-use) with the
+integrated compiler (SWEAT_BIN or build/sweat-stage2) and runs it against
+temp files only. Covers OpenFlags safe defaults, RESOLVE_BENEATH
+multi-component opens, create_new, bounded readlink_at, stat_at_nofollow
+FileStamp sharing, in-place sysfs writes, read_fd COW detach, the pinned
+GAP-19 open helpers, and leaked-fd churn.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+COMPILER = Path(os.environ.get("SWEAT_BIN", str(ROOT / "build" / "sweat-stage2"))).resolve()
+
+SWEAT_SRC = r'''
+module descriptor_files.main
+
+use std.env (args)
+use std.fs (Directory, File, DeviceFile, OpenFlags, metadata, open_rw, open_create_excl_nofollow, open_append_nofollow, mkdir_all, write_string, read_to_string, exists, read_dir)
+use std.io (println)
+use std.os (read_fd, symlink)
+use std.rt (heap_alloc_count)
+
+fn check(cond: Bool, msg: String) -> Unit {
+  if !cond { panic(msg) }
+}
+
+fn to_bytes(s: String) -> Bytes {
+  var out: Bytes = Bytes.empty()
+  for i in 0usize..s.len() { (inout out).push(s.byte_at(i)) }
+  out
+}
+
+fn zero_buf(n: USize) -> Bytes {
+  var out: Bytes = Bytes.empty()
+  for _i in 0usize..n { (inout out).push(0u8) }
+  out
+}
+
+fn count_open_fds() io -> USize {
+  match read_dir("/proc/self/fd") { .ok(files) { files.len() } .err(e) { panic(e.message) } }
+}
+
+fn timestamps() io fails IoError {
+  var dir = Directory.open(".")?
+  let short = "timestamp-extra".slice(0usize, 9usize)
+  let ordinary = OpenFlags.read_only()
+  let before = heap_alloc_count()
+  for _ in 0..32 {
+    let st = metadata(short)?
+    assert st.mtime_ns == 1700000000123456789i64
+    let a = dir.stat_at_nofollow(short)?
+    assert a.mtime_sec == 1700000000u64 && a.mtime_nsec == 123456789u64
+    let b = dir.metadata(short)?
+    assert b.modified == a.mtime_sec && b.size == st.size
+    var f = dir.open_at(short, ordinary)?
+    let c = f.file_stamp()?
+    assert a.same_as(c)
+    f.close()
+  }
+  assert heap_alloc_count() == before
+  if exists("before-epoch") { assert metadata("before-epoch")?.mtime_ns == -250000001i64 }
+}
+
+fn run(work: String) io fails IoError -> Unit {
+  timestamps()?
+  let root = work + "/root"
+  mkdir_all(root + "/sub/deep")?
+  write_string(root + "/hello.txt", "abcdefghij")?
+  write_string(root + "/sub/deep/data.txt", "deep")?
+  var dir = Directory.open(root)?
+
+  // Safe OpenFlags defaults; cloexec=false is rejected pre-syscall.
+  let dflt = OpenFlags(read: true)
+  check(dflt.no_follow && dflt.resolve_beneath && dflt.cloexec, "safe flag defaults")
+  var bad_cloexec = OpenFlags.read_only()
+  bad_cloexec.cloexec = false
+  match dir.open_at("hello.txt", bad_cloexec) {
+    .ok(_) { panic("cloexec=false open succeeded") }
+    .err(e) { check(e.code == 22, "cloexec=false EINVAL") }
+  }
+
+  // RESOLVE_BENEATH multi-component open; symlinks, absolute, .. rejected.
+  var deep = dir.open_at("sub/deep/data.txt", OpenFlags.read_only())?
+  var buf = zero_buf(4usize)
+  check(deep.read_exact(inout buf, 0usize, 4usize)? == 4usize, "read_exact returns len")
+  check(buf[0usize] == 100u8 && buf[3usize] == 112u8, "beneath read bytes")
+  deep.close()
+  symlink("sub", root + "/sub-link")?
+  match dir.open_at("sub-link/deep/data.txt", OpenFlags.read_only()) {
+    .ok(_) { panic("beneath followed symlink component") }
+    .err(_) { }
+  }
+  match dir.open_at("/" + root + "/hello.txt", OpenFlags.read_only()) {
+    .ok(_) { panic("absolute open_at succeeded") }
+    .err(e) { check(e.code == 22, "absolute open_at EINVAL") }
+  }
+  match dir.open_at("sub/../hello.txt", OpenFlags.read_only()) {
+    .ok(_) { panic("dotdot open_at succeeded") }
+    .err(e) { check(e.code == 22, "dotdot open_at EINVAL") }
+  }
+  var plain = OpenFlags.read_only()
+  plain.no_follow = false
+  plain.resolve_beneath = false
+  var pf = dir.open_at("sub-link/deep/data.txt", plain)?
+  pf.close()
+  // File.open has the same confinement as open_at, based at cwd.
+  let rel = "root/sub/deep/data.txt"
+  let redirect = "root/sub-link/deep/data.txt"
+  var cf = File.open(rel, dflt)?
+  assert cf.file_stamp()?.size == 4u64
+  cf.close()
+  cf.close()
+  assert cf.as_raw_fd() == -1i32 && cf.file_stamp().is_err()
+  assert File.open(redirect, dflt).is_err()
+  assert File.open("root/sub/../hello.txt", dflt).is_err()
+  assert File.open(work + "/" + rel, dflt).is_err()
+  assert File.open(rel + "\0suffix", plain).is_err()
+  assert File.open(rel, OpenFlags(read: true, mode: 384u32)).is_err()
+  var trusted = File.open(work + "/" + redirect, plain)?
+  trusted.close()
+  // Simulate a device with an ordinary file, never touching /dev.
+  assert open_rw(work + "/" + redirect).is_err()
+  assert DeviceFile.open_rdwr(redirect).is_err()
+  var rw = open_rw(work + "/" + rel)?
+  let desc = rw.as_raw_fd()
+  assert desc >= 0i32
+  assert read_fd(desc, inout buf, 0usize, 1usize)? == 1usize
+  rw.write_all("ata".as_bytes())?
+  rw.close()
+  assert read_to_string(rel)? == "data"
+
+  // create_new with a partial literal (defaults fill the rest).
+  var nf = dir.open_at("new.txt", OpenFlags(write: true, create_new: true, mode: 384u32))?
+  nf.write_all(to_bytes("XYZ"))?
+  nf.close()
+  match dir.open_at("new.txt", OpenFlags(write: true, create_new: true, mode: 384u32)) {
+    .ok(_) { panic("second create_new succeeded") }
+    .err(e) { check(e.code == 17, "create_new EEXIST") }
+  }
+  let nst = dir.stat_at_nofollow("new.txt")?
+  check((nst.mode & 511u32) == 384u32 && nst.size == 3u64, "create_new mode/size")
+
+  // Symlink leaf: default no_follow rejects; stat/readlink describe the link.
+  symlink("hello.txt", root + "/link.txt")?
+  assert open_rw(root + "/link.txt").is_err()
+  assert open_append_nofollow(root + "/link.txt", 384u32).is_err()
+  assert dir.stat_at_nofollow("sub/attr").is_err()
+  assert dir.readlink_at("link.txt", 0usize).is_err()
+  assert dir.readlink_at("link.txt", 1048577usize).is_err()
+  match dir.open_at("link.txt", OpenFlags.read_only()) {
+    .ok(_) { panic("no_follow symlink open succeeded") }
+    .err(e) { check(e.code == 40, "no_follow ELOOP") }
+  }
+  check(dir.readlink_at("link.txt", 9usize)? == "hello.txt", "readlink exact fit")
+  match dir.readlink_at("link.txt", 8usize) {
+    .ok(_) { panic("over-bound readlink succeeded") }
+    .err(e) { check(e.code == 36, "readlink over bound ENAMETOOLONG") }
+  }
+  let lst = dir.stat_at_nofollow("link.txt")?
+  check((lst.mode & 61440u32) == 40960u32 && lst.size == 9u64, "stat symlink nofollow")
+  symlink("missing-target", root + "/dangling")?
+  check(dir.stat_at_nofollow("dangling")?.size == 14u64, "stat dangling symlink")
+
+  // read_exact EOF keeps prefix; std.os.read_fd detaches shared buffers.
+  var hf = dir.open_at("hello.txt", OpenFlags.read_only())?
+  var big = zero_buf(16usize)
+  match hf.read_exact(inout big, 0usize, 16usize) {
+    .ok(_) { panic("read_exact past EOF succeeded") }
+    .err(e) { check(e.code == 5, "read_exact EOF EIO") }
+  }
+  check(big[0usize] == 97u8 && big[9usize] == 106u8, "read_exact prefix preserved")
+  hf.close()
+  var rf = dir.open_at("hello.txt", OpenFlags.read_only())?
+  var shared = zero_buf(4usize)
+  var alias = shared
+  check(read_fd(rf.as_raw_fd(), inout alias, 0usize, 4usize)? == 4usize, "read_fd count")
+  check(alias[0usize] == 97u8 && shared[0usize] == 0u8, "read_fd COW detach")
+  match read_fd(rf.as_raw_fd(), inout alias, 3usize, 2usize) {
+    .ok(_) { panic("read_fd overrun succeeded") }
+    .err(e) { check(e.code == 22, "read_fd overrun EINVAL") }
+  }
+  rf.close()
+
+  // In-place sysfs helper: multi-component, truncating, symlink-proof.
+  write_string(root + "/sub/attr", "old-value")?
+  var sf = dir.open_sysfs_rw_nofollow("sub/attr")?
+  sf.write_all(to_bytes("z"))?
+  sf.close()
+  check(read_to_string(root + "/sub/attr")? == "z", "sysfs truncate rewrite")
+
+  // GAP-19 pinned helpers: symlink parents rejected, append works.
+  mkdir_all(root + "/pinned")?
+  mkdir_all(work + "/real")?
+  symlink(work + "/real", root + "/pinned-link")?
+  match open_create_excl_nofollow(root + "/pinned-link/leak.txt", 384u32) {
+    .ok(_) { panic("pinned create through symlink parent succeeded") }
+    .err(_) { }
+  }
+  check(!exists(work + "/real/leak.txt"), "symlink parent created nothing")
+  var af = open_append_nofollow(root + "/pinned/log.txt", 384u32)?
+  af.write_all(to_bytes("a\n"))?
+  af.close()
+  var af2 = open_append_nofollow(root + "/pinned/log.txt", 384u32)?
+  af2.write_all(to_bytes("b\n"))?
+  af2.close()
+  check(read_to_string(root + "/pinned/log.txt")? == "a\nb\n", "pinned append content")
+  var cf2 = open_create_excl_nofollow(root + "/pinned/new1.txt", 384u32)?
+  cf2.write_all(to_bytes("P1"))?
+  cf2.close()
+  match open_create_excl_nofollow(root + "/pinned/new1.txt", 384u32) {
+    .ok(_) { panic("pinned create twice succeeded") }
+    .err(e) { check(e.code == 17, "pinned create EEXIST") }
+  }
+
+  // No leaked descriptors after open/close churn.
+  let fds_before = count_open_fds()
+  for _i in 0usize..16usize {
+    var d2 = Directory.open(root)?
+    var xf = d2.open_at("hello.txt", OpenFlags.read_only())?
+    xf.close()
+    d2.close()
+  }
+  check(count_open_fds() == fds_before, "leaked fds after churn")
+  dir.close()
+  println("ALL OK")
+}
+
+fn main() io -> Unit {
+  let a = args()
+  if a.len() < 2usize { panic("usage: descriptor_files <workdir>") }
+  match run(a[1usize]) {
+    .ok(_) { }
+    .err(e) { panic(e.message) }
+  }
+}
+'''
+
+
+def _run(cmd, **kw):
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=180, **kw)
+
+
+class DescriptorFiles(unittest.TestCase):
+    def test_descriptor_pinned_file_apis(self):
+        with tempfile.TemporaryDirectory(prefix="descriptor-files-") as td:
+            td = Path(td)
+            pkg = td / "pkg"
+            (pkg / "src").mkdir(parents=True)
+            (pkg / "sweat.json").write_text(
+                '{"name": "descriptor_files", "version": "0.1.0", "src": "src", '
+                '"lints": {"unsafe": "forbid", "unused_must_use": "deny"}}\n'
+            )
+            (pkg / "src" / "main.swt").write_text(SWEAT_SRC)
+            env = dict(os.environ, TMPDIR=str(td))
+            flags = ["--no-cache", "--forbid-unsafe", "--deny-unused-must-use"]
+            proc = _run([COMPILER, "check", pkg, "--json", *flags], env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+            for arch in ("x86_64", "aarch64"):
+                client = td / f"client-{arch}"
+                cmd = [COMPILER, "build", pkg, "--target", f"{arch}-linux", *flags,
+                       "--release", "--strip", "-o", client]
+                proc = _run(cmd, env=env)
+                self.assertEqual(proc.returncode, 0, f"{cmd}: {proc.stdout[-2000:]} {proc.stderr[-2000:]}")
+                if arch == "aarch64" and not qemu:
+                    print("SKIP AArch64 execution: no QEMU")
+                    continue
+                work = td / arch
+                work.mkdir()
+                for name, ns in [("timestamp", 1700000000123456789), ("before-epoch", -250000001)]:
+                    f = work / name
+                    f.write_bytes(b"abcdef")
+                    os.utime(f, ns=(0, ns))
+                    if ns < 0 and f.stat().st_mtime_ns != ns:
+                        f.unlink()  # Some scratch filesystems cannot store negative timestamps.
+                cmd = ([qemu] if arch == "aarch64" else []) + [client, work]
+                proc = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 0, f"{arch}: {proc.stdout[-2000:]} {proc.stderr[-2000:]}")
+                self.assertIn("ALL OK", proc.stdout)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compiler", type=Path, default=COMPILER)
+    opts, rest = parser.parse_known_args()
+    COMPILER = opts.compiler.resolve()
+    unittest.main(argv=[__file__, *rest])

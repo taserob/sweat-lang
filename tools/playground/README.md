@@ -6,9 +6,9 @@ No forked lexer, parser, typechecker, or Wasm emitter lives in this directory.
 
 ## How It Works
 
-Running `python3 tools/playground/build.py` creates a gitignored staging package under `tools/playground/.stage/` containing:
+Running `python3 tools/playground/build.py` creates a private temporary package and removes it after compilation. This keeps the sources outside the served directory and lets the compiler enforce its usual no-symlink rule. The package contains:
 
-- **Unmodified compiler and embedded standard library modules** symlinked directly from [compiler/src](../../compiler/src). The [build script](build.py) lists the modules. The compiler removes unreachable functions.
+- **Unmodified compiler and embedded standard library modules** copied byte for byte from [compiler/src](../../compiler/src). The [build script](build.py) lists the modules. The compiler removes unreachable functions.
 - **3 tiny playground modules** in `tools/playground/src/`:
   - `main.swt` — exports the stateless-global Wasm API (`pg_init`, `pg_input_ptr`, `pg_check`, `pg_compile`, `pg_diag_ptr`, `pg_diag_len`, `pg_wasm_ptr`, `pg_wasm_len`, `pg_warn_count`) and lazily loads embedded stdlib modules (`std.core`, `std.io`, `std.math`, `std.strings`, `std.collections`, `std.unicode`, `std.json`, `std.path`, `std.base64`, `std.uuid`, `std.regex`, `std.time`, `std.log`).
   - `sys.swt` — minimal Wasm32 shim for `sweatc.sys` whose `write_file_bytes` captures emitted `.wasm` bytes directly into an in-memory descriptor without touching the host filesystem. File operations and environment access in the shared memory module use the same shim.

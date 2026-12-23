@@ -1,0 +1,663 @@
+module sweat_ui.cache_paint
+
+use sweat_ui.color (Color, Theme)
+use sweat_ui.element (ElementTree, Element, ElementStyle)
+use sweat_ui.gpu (same_font_source)
+use sweat_ui.layout (Rect)
+use sweat_ui.scene (Scene, QuadPrimitive, TextPrimitive, DrawRef, PRIM_QUAD, PRIM_TEXT)
+use sweat_ui.text (TextEngine)
+use sweat_ui.widgets (UiContext)
+
+/* SWT-093: per-element paint caching for ElementTree.draw.
+
+   ElementTree.draw does three things per element each frame:
+   1. registers a hit region (InputState regions are cleared every
+      begin_frame, so this MUST happen every frame),
+   2. resolves pending clicks in FIFO input order (duplicates preserved;
+      clicked_id fallback only when the queue is empty), re-evaluated
+      live every frame,
+   3. paints one solid quad + one ellipsis-clipped text run (pure function
+      of element fields, focus state, theme border_focus, effective clip
+      (scene ∩ element, explicitly empty included), z_cursor and the text
+      engine). Visibility gating reuses the shared Element.visible_bounds().
+
+   Only (3) is cached. (1) and (2) run live on every draw, in the original
+   order, so hit-testing and action parity hold by construction; the inline
+   tests additionally assert scene and action parity over scripted frames.
+
+   A cache slot is reused only on exact equality of every input to (3):
+   key, bounds, effective clip, background/foreground/border colors,
+   radius, border width, font size, label, effective (focus-resolved)
+   border, disabled, focusable, action, z_cursor and the caller's text
+   epoch. (The raw element clip is fingerprinted only through its effect
+   on the effective clip; scale/generation do not affect painting and are
+   excluded.) Slots are
+   aligned by element position: a reordered tree simply misses and
+   overwrites slots, never serves a wrong entry.
+
+   Text epoch: retain the font chain and detect replacements by comparing
+   the shared font data. Theme changes other than
+   border_focus do not affect ElementTree painting and need no action;
+   border_focus is part of the per-entry fingerprint. */
+
+fn color_eq(a: Color, b: Color) -> Bool {
+  a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+}
+
+fn rect_eq(a: Rect, b: Rect) -> Bool {
+  a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+}
+
+/// One cached element paint (quad + text) with its exact-match fingerprint fields.
+pub struct PaintEntry {
+  pub valid: Bool
+  pub key: U32
+  pub bounds: Rect
+  pub clip: Rect
+  pub background: Color
+  pub foreground: Color
+  pub border_eff: Color
+  pub radius: F64
+  pub border_width: F64
+  pub font_size: F64
+  pub label: String
+  pub disabled: Bool
+  pub focusable: Bool
+  pub action: U32
+  pub z_index: I32
+  pub epoch: U64
+  pub quad: QuadPrimitive
+  pub text: TextPrimitive
+}
+
+fn empty_entry() -> PaintEntry {
+  PaintEntry(
+    valid: false,
+    key: 0u32,
+    bounds: Rect.zero(),
+    clip: Rect.zero(),
+    background: Color.transparent(),
+    foreground: Color.transparent(),
+    border_eff: Color.transparent(),
+    radius: 0.0,
+    border_width: 0.0,
+    font_size: 0.0,
+    label: "",
+    disabled: false,
+    focusable: false,
+    action: 0u32,
+    z_index: 0i32,
+    epoch: 0u64,
+    quad: QuadPrimitive.solid(Rect.zero(), Rect.zero(), Color.transparent(), 0.0),
+    text: TextPrimitive(x: 0.0, y: 0.0, clip: Rect.zero(), text: "", color: Color.transparent(), size_px: 0.0, z_index: 0i32)
+  )
+}
+
+impl PaintEntry {
+  fn matches(ref self, node: Element, clip: Rect, border_eff: Color, border_width: F64, z_index: I32, epoch: U64) -> Bool {
+    self.valid
+      && self.key == node.key
+      && rect_eq(self.bounds, node.bounds)
+      && rect_eq(self.clip, clip)
+      && color_eq(self.background, node.style.background)
+      && color_eq(self.foreground, node.style.foreground)
+      && color_eq(self.border_eff, border_eff)
+      && self.radius == node.style.radius
+      && self.border_width == border_width
+      && self.font_size == node.style.font_size
+      && self.label == node.label
+      && self.disabled == node.disabled
+      && self.focusable == node.focusable
+      && self.action == node.action
+      && self.z_index == z_index
+      && self.epoch == epoch
+  }
+}
+
+/// Per-element paint cache for ElementTree.draw; hit/action stay live.
+pub struct ElementPaintCache {
+  pub entries: List[PaintEntry]
+  pub epoch: U64
+  pub hits: USize
+  pub misses: USize
+  last_text: TextEngine
+}
+
+fn same_fonts(ref old: TextEngine, ref next: TextEngine) -> Bool {
+  if old.font_is_none() != next.font_is_none() || old.fallback_count() != next.fallback_count() {
+    return false
+  }
+  match old.font {
+    .some(a) {
+      match next.font {
+        .some(b) { if !same_font_source(a.source_bytes(), b.source_bytes()) { return false } }
+        .none { return false }
+      }
+    }
+    .none {}
+  }
+  for i in 0usize..old.fallback_count() {
+    if !same_font_source(old.fallbacks[i].source_bytes(), next.fallbacks[i].source_bytes()) { return false }
+  }
+  true
+}
+
+impl ElementPaintCache {
+  pub fn new() -> ElementPaintCache {
+    ElementPaintCache(entries: List.empty(), epoch: 1u64, hits: 0usize, misses: 0usize,
+      last_text: TextEngine.new())
+  }
+
+  pub fn reset_stats(inout self) -> Unit {
+    self.hits = 0usize
+    self.misses = 0usize
+  }
+
+  pub fn invalidate_text(inout self) -> Unit {
+    self.epoch += 1u64
+  }
+
+  pub fn invalidate_all(inout self) -> Unit {
+    self.entries = List.empty()
+    self.last_text = TextEngine.new()
+    self.epoch += 1u64
+  }
+
+  /* Drop-in replacement for ElementTree.draw with identical hit
+     registration, action collection and scene output. Action resolution
+     mirrors the integrated draw exactly: pending clicks are drained once
+     and resolved in FIFO input order (duplicates preserved, later-sibling
+     clicks not reordered into paint order), dropping clicks whose shared
+     visible rect (Element.visible_bounds ∩ scene clip) is empty; the
+     clicked_id fallback fires only when the pending queue was empty.
+     The per-element effective clip (scene clip ∩ element clip when
+     published, explicitly empty clips included) drives hit registration
+     gating/clip, quad clip and text clip exactly as the integrated draw.
+     Element.scale/generation are device/reconciliation metadata the draw
+     never reads, so they are deliberately not paint fingerprints: a
+     scale-only change replays identical prims (asserted in tests). */
+  pub fn draw(inout self, inout tree: ElementTree, inout ctx: UiContext, text: TextEngine) -> Unit {
+    tree.register_input(inout ctx)
+    if !same_fonts(self.last_text, text) {
+      self.invalidate_text()
+      self.last_text = text
+    }
+    if self.entries.len() > tree.nodes.len() { self.entries.truncate(tree.nodes.len()) }
+    var i = 0usize
+    while i < tree.nodes.len() {
+      let node = tree.nodes[i]
+      let style = node.style
+      var eff_clip = ctx.scene.current_clip()
+      if node.has_clip || !node.clip.is_empty() { eff_clip = eff_clip.intersect(node.clip) }
+      var border = style.border
+      var bw = style.border_width
+      if ctx.input.is_focused(node.key) {
+        border = ctx.theme.border_focus
+        bw = 2.0
+      }
+      let clip = eff_clip
+      let z = ctx.scene.z_cursor
+      while self.entries.len() <= i {
+        self.entries.push(empty_entry())
+      }
+      var entry = self.entries[i]
+      if entry.matches(node, clip, border, bw, z, self.epoch) {
+        self.hits += 1usize
+        let qidx = ctx.scene.quads.len()
+        ctx.scene.quads.push(entry.quad)
+        ctx.scene.draws.push(DrawRef(kind: PRIM_QUAD, index: qidx, z_index: entry.quad.z_index))
+        let tidx = ctx.scene.texts.len()
+        ctx.scene.texts.push(entry.text)
+        ctx.scene.draws.push(DrawRef(kind: PRIM_TEXT, index: tidx, z_index: entry.text.z_index))
+      } else {
+        self.misses += 1usize
+        ctx.scene.push_clip(eff_clip)
+        ctx.scene.push_quad(node.bounds, style.background, style.radius, bw, border)
+        let label = text.ellipsis(node.label, style.font_size, node.bounds.w - 16.0)
+        ctx.scene.push_clip(node.bounds)
+        ctx.scene.push_text(node.bounds.x + 8.0, node.bounds.y + 8.0, label, style.foreground, style.font_size)
+        ctx.scene.pop_clip()
+        ctx.scene.pop_clip()
+        entry = PaintEntry(
+          valid: true,
+          key: node.key,
+          bounds: node.bounds,
+          clip: clip,
+          background: style.background,
+          foreground: style.foreground,
+          border_eff: border,
+          radius: style.radius,
+          border_width: bw,
+          font_size: style.font_size,
+          label: node.label,
+          disabled: node.disabled,
+          focusable: node.focusable,
+          action: node.action,
+          z_index: z,
+          epoch: self.epoch,
+          quad: ctx.scene.quads[ctx.scene.quads.len() - 1usize],
+          text: ctx.scene.texts[ctx.scene.texts.len() - 1usize]
+        )
+        self.entries[i] = entry
+      }
+      i += 1usize
+    }
+  }
+}
+
+/* Conservative repaint damage: union of shared visible bounds
+   (Element.visible_bounds, empty-aware via Rect.union) of added, removed,
+   moved or repaint-relevant-changed elements (matched by key).
+   Rect.zero() when nothing visibly changed. Callers should still repaint
+   the union plus any already-dirty region; this helper only covers the
+   element tree and logical (unscaled) coordinates. */
+/// Union of visible bounds that changed between two element trees (zero if none).
+pub fn paint_damage(ref old_tree: ElementTree, ref new_tree: ElementTree) -> Rect {
+  var result = Rect.zero()
+  var i = 0usize
+  while i < new_tree.nodes.len() {
+    let node = new_tree.nodes[i]
+    var prev = Element.new(0u32, "", Rect.zero(), ElementStyle.new(Color.transparent(), Color.transparent()))
+    var has_prev = false
+    var j = 0usize
+    while j < old_tree.nodes.len() {
+      if old_tree.nodes[j].key == node.key {
+        prev = old_tree.nodes[j]
+        has_prev = true
+      }
+      j += 1usize
+    }
+    if !has_prev {
+      result = result.union(node.visible_bounds())
+    } else {
+      let changed = !rect_eq(prev.bounds, node.bounds)
+        || prev.label != node.label
+        || !color_eq(prev.style.background, node.style.background)
+        || !color_eq(prev.style.foreground, node.style.foreground)
+        || !color_eq(prev.style.border, node.style.border)
+        || prev.style.radius != node.style.radius
+        || prev.style.border_width != node.style.border_width
+        || prev.style.font_size != node.style.font_size
+        || prev.disabled != node.disabled
+        || prev.has_clip != node.has_clip
+        || !rect_eq(prev.clip, node.clip)
+      if changed {
+        result = result.union(prev.visible_bounds())
+        result = result.union(node.visible_bounds())
+      }
+    }
+    i += 1usize
+  }
+  var k = 0usize
+  while k < old_tree.nodes.len() {
+    let old_node = old_tree.nodes[k]
+    var present = false
+    var m = 0usize
+    while m < new_tree.nodes.len() {
+      if new_tree.nodes[m].key == old_node.key { present = true }
+      m += 1usize
+    }
+    if !present {
+      result = result.union(old_node.visible_bounds())
+    }
+    k += 1usize
+  }
+  result
+}
+
+/* ---------------- inline tests: paint/action/hit parity ------------------ */
+
+fn color_field_eq(a: Color, b: Color) -> Bool {
+  color_eq(a, b)
+}
+
+fn quad_eq(a: QuadPrimitive, b: QuadPrimitive) -> Bool {
+  rect_eq(a.bounds, b.bounds) && rect_eq(a.clip, b.clip)
+    && color_field_eq(a.fill, b.fill) && color_field_eq(a.fill_end, b.fill_end)
+    && color_field_eq(a.border_color, b.border_color) && color_field_eq(a.shadow_color, b.shadow_color)
+    && a.corner_radius == b.corner_radius && a.border_width == b.border_width
+    && a.shadow_blur == b.shadow_blur && a.shadow_offset_y == b.shadow_offset_y
+    && a.has_gradient == b.has_gradient && a.grad_horizontal == b.grad_horizontal
+    && a.z_index == b.z_index
+}
+
+fn text_prim_eq(a: TextPrimitive, b: TextPrimitive) -> Bool {
+  a.x == b.x && a.y == b.y && rect_eq(a.clip, b.clip) && a.text == b.text
+    && color_field_eq(a.color, b.color) && a.size_px == b.size_px && a.z_index == b.z_index
+}
+
+fn scenes_eq(a: Scene, b: Scene) -> Bool {
+  if a.quads.len() != b.quads.len() || a.texts.len() != b.texts.len() || a.draws.len() != b.draws.len() { return false }
+  if !rect_eq(a.viewport, b.viewport) { return false }
+  var i = 0usize
+  while i < a.quads.len() {
+    if !quad_eq(a.quads[i], b.quads[i]) { return false }
+    i += 1usize
+  }
+  var j = 0usize
+  while j < a.texts.len() {
+    if !text_prim_eq(a.texts[j], b.texts[j]) { return false }
+    j += 1usize
+  }
+  var k = 0usize
+  while k < a.draws.len() {
+    let da = a.draws[k]
+    let db = b.draws[k]
+    if da.kind != db.kind || da.index != db.index || da.z_index != db.z_index { return false }
+    k += 1usize
+  }
+  true
+}
+
+fn sample_tree() -> ElementTree {
+  var tree = ElementTree.new()
+  let dark = ElementStyle.new(Color.rgb(31u8, 38u8, 48u8), Color.rgb(240u8, 246u8, 252u8))
+  let accent = ElementStyle.new(Color.rgb(47u8, 129u8, 247u8), Color.rgb(255u8, 255u8, 255u8))
+  let ok1 = tree.push(Element.new(1u32, "button", Rect.new(10.0, 10.0, 160.0, 40.0), accent).text("RUN BUILD").on_click(101u32))
+  assert ok1
+  let ok2 = tree.push(Element.new(2u32, "label", Rect.new(10.0, 60.0, 220.0, 28.0), dark).text("A very long label that will be ellipsized beyond bounds"))
+  assert ok2
+  let ok3 = tree.push(Element.new(3u32, "button", Rect.new(10.0, 98.0, 160.0, 40.0), dark).text("INSPECT").on_click(102u32))
+  assert ok3
+  var disabled_el = Element.new(4u32, "button", Rect.new(190.0, 98.0, 160.0, 40.0), dark).text("ABORT").on_click(103u32)
+  disabled_el.disabled = true
+  let ok4 = tree.push(disabled_el)
+  assert ok4
+  tree
+}
+
+fn fresh_ctx() -> UiContext {
+  UiContext.new(640.0, 400.0, Theme.dark())
+}
+
+test "paint cache second frame is all hits with identical scene" {
+  var tree = sample_tree()
+  var cache = ElementPaintCache.new()
+  let text = TextEngine.new()
+  var ctx_cached = fresh_ctx()
+  cache.draw(inout tree, inout ctx_cached, text)
+  assert cache.misses == 4usize && cache.hits == 0usize
+  ctx_cached.begin_frame(640.0, 400.0)
+  cache.reset_stats()
+  cache.draw(inout tree, inout ctx_cached, text)
+  assert cache.hits == 4usize && cache.misses == 0usize
+  var ctx_plain = fresh_ctx()
+  tree.draw(inout ctx_plain, text)
+  assert scenes_eq(ctx_cached.scene, ctx_plain.scene)
+}
+
+test "paint cache preserves hit testing and click actions" {
+  var tree = sample_tree()
+  var cache = ElementPaintCache.new()
+  let text = TextEngine.new()
+  var ctx = fresh_ctx()
+  cache.draw(inout tree, inout ctx, text)
+  /* second frame from cache, then a click delivered between frames */
+  ctx.begin_frame(640.0, 400.0)
+  cache.draw(inout tree, inout ctx, text)
+  assert ctx.input.hit_test(100.0, 30.0) == 1u32
+  assert ctx.input.hit_test(100.0, 118.0) == 3u32
+  /* disabled element paints but never hits */
+  assert ctx.input.hit_test(270.0, 118.0) == 0u32
+  let down = ctx.input.on_mouse_down(100.0, 30.0)
+  assert down == 1u32
+  let up = ctx.input.on_mouse_up(100.0, 30.0)
+  assert up == 1u32
+  cache.draw(inout tree, inout ctx, text)
+  assert tree.actions.len() == 1usize && tree.actions[0usize] == 101u32
+  /* action must fire exactly once: end_frame consumes the click (as
+     UiApp.end_frame does), so the next draw collects nothing */
+  ctx.input.end_frame()
+  cache.draw(inout tree, inout ctx, text)
+  assert tree.actions.len() == 0usize
+}
+
+fn click_at(inout ctx: UiContext, x: F64, y: F64) -> Unit {
+  let _d = ctx.input.on_mouse_down(x, y)
+  let _u = ctx.input.on_mouse_up(x, y)
+}
+
+fn actions_eq(a: List[U32], b: List[U32]) -> Bool {
+  if a.len() != b.len() { return false }
+  var i = 0usize
+  while i < a.len() {
+    if a[i] != b[i] { return false }
+    i += 1usize
+  }
+  true
+}
+
+test "FIFO duplicate and reverse clicks match full draw exactly" {
+  var tree = sample_tree()
+  var cache = ElementPaintCache.new()
+  let text = TextEngine.new()
+  var ctx = fresh_ctx()
+  cache.draw(inout tree, inout ctx, text)
+  /* queue in input order: INSPECT (later sibling), RUN BUILD, RUN BUILD */
+  click_at(inout ctx, 90.0, 118.0)
+  click_at(inout ctx, 90.0, 30.0)
+  click_at(inout ctx, 90.0, 30.0)
+  cache.draw(inout tree, inout ctx, text)
+  let got_cached = tree.actions
+  assert got_cached.len() == 3usize
+  assert got_cached[0usize] == 102u32 && got_cached[1usize] == 101u32 && got_cached[2usize] == 101u32
+  /* identical sequence through the integrated full draw */
+  var plain_ctx = fresh_ctx()
+  tree.draw(inout plain_ctx, text)
+  click_at(inout plain_ctx, 90.0, 118.0)
+  click_at(inout plain_ctx, 90.0, 30.0)
+  click_at(inout plain_ctx, 90.0, 30.0)
+  tree.draw(inout plain_ctx, text)
+  assert actions_eq(got_cached, tree.actions)
+}
+
+test "submit fallback fires once only when pending queue is empty" {
+  var tree = sample_tree()
+  var cache = ElementPaintCache.new()
+  let text = TextEngine.new()
+  var ctx = fresh_ctx()
+  cache.draw(inout tree, inout ctx, text)
+  ctx.begin_frame(640.0, 400.0)
+  cache.draw(inout tree, inout ctx, text)
+  /* pending-click path: exactly one action, no fallback double-fire */
+  click_at(inout ctx, 90.0, 118.0)
+  assert ctx.input.focused_id == 3u32
+  cache.draw(inout tree, inout ctx, text)
+  assert tree.actions.len() == 1usize && tree.actions[0usize] == 102u32
+  ctx.input.end_frame()
+  /* submit fallback: Enter sets clicked_id, queue empty -> fires at paint */
+  let _act = ctx.input.on_key(13u32, 0u32)
+  cache.draw(inout tree, inout ctx, text)
+  assert tree.actions.len() == 1usize && tree.actions[0usize] == 102u32
+  ctx.input.end_frame()
+  cache.draw(inout tree, inout ctx, text)
+  assert tree.actions.len() == 0usize
+}
+
+test "explicitly empty clip drops queued clicks and hit regions" {
+  var tree = sample_tree()
+  var cache = ElementPaintCache.new()
+  let text = TextEngine.new()
+  var ctx = fresh_ctx()
+  cache.draw(inout tree, inout ctx, text)
+  /* queue a button click while it is still visible */
+  click_at(inout ctx, 90.0, 30.0)
+  assert ctx.input.pending_click_count(1u32) == 1usize
+  /* publish an explicitly empty clip: the whole control is hidden */
+  var hidden = tree.nodes[0usize]
+  hidden = hidden.with_clip(Rect.zero())
+  assert hidden.is_clipped_away()
+  tree.nodes[0usize] = hidden
+  /* begin_frame clears stale regions; the queued click carries over */
+  ctx.begin_frame(640.0, 400.0)
+  cache.draw(inout tree, inout ctx, text)
+  assert tree.actions.len() == 0usize
+  assert ctx.input.hit_test(90.0, 30.0) == 0u32
+  /* identical sequence through the integrated full draw */
+  var plain_ctx = fresh_ctx()
+  var plain_tree = sample_tree()
+  plain_tree.draw(inout plain_ctx, text)
+  click_at(inout plain_ctx, 90.0, 30.0)
+  let phidden = plain_tree.nodes[0usize].with_clip(Rect.zero())
+  plain_tree.nodes[0usize] = phidden
+  plain_ctx.begin_frame(640.0, 400.0)
+  plain_tree.draw(inout plain_ctx, text)
+  assert plain_tree.actions.len() == 0usize
+  /* submit fallback is gated by the same empty visible rect */
+  ctx.input.focused_id = 1u32
+  plain_ctx.input.focused_id = 1u32
+  let _a1 = ctx.input.on_key(13u32, 0u32)
+  let _a2 = plain_ctx.input.on_key(13u32, 0u32)
+  cache.draw(inout tree, inout ctx, text)
+  plain_tree.draw(inout plain_ctx, text)
+  assert tree.actions.len() == 0usize && plain_tree.actions.len() == 0usize
+  assert scenes_eq(ctx.scene, plain_ctx.scene)
+}
+
+test "partial element clip shrinks hits to the effective clip" {
+  var tree = sample_tree()
+  var cache = ElementPaintCache.new()
+  let text = TextEngine.new()
+  let clipped = tree.nodes[0usize].with_clip(Rect.new(10.0, 10.0, 80.0, 40.0))
+  tree.nodes[0usize] = clipped
+  var ctx = fresh_ctx()
+  cache.draw(inout tree, inout ctx, text)
+  assert ctx.input.hit_test(30.0, 30.0) == 1u32
+  /* inside bounds but in the clipped-away half: no hit */
+  assert ctx.input.hit_test(150.0, 30.0) == 0u32
+  /* scene clip intersects further: eff clip x-range becomes 10..50 */
+  ctx.begin_frame(640.0, 400.0)
+  ctx.scene.push_clip(Rect.new(0.0, 0.0, 50.0, 400.0))
+  cache.reset_stats()
+  cache.draw(inout tree, inout ctx, text)
+  assert ctx.input.hit_test(30.0, 30.0) == 1u32
+  assert ctx.input.hit_test(70.0, 30.0) == 0u32
+  /* scene parity vs full draw under the same clips */
+  var plain_ctx = fresh_ctx()
+  plain_ctx.scene.push_clip(Rect.new(0.0, 0.0, 50.0, 400.0))
+  tree.draw(inout plain_ctx, text)
+  assert scenes_eq(ctx.scene, plain_ctx.scene)
+}
+
+test "scale and generation changes keep paint cache hits" {
+  var tree = sample_tree()
+  var cache = ElementPaintCache.new()
+  let text = TextEngine.new()
+  var ctx = fresh_ctx()
+  cache.draw(inout tree, inout ctx, text)
+  let scaled = tree.nodes[0usize].with_scale(2.5).with_generation(7u64)
+  assert scaled.scaled_visible().w == scaled.bounds.w * 2.5
+  tree.nodes[0usize] = scaled
+  ctx.begin_frame(640.0, 400.0)
+  cache.reset_stats()
+  cache.draw(inout tree, inout ctx, text)
+  /* draw never reads scale/generation: prims replay, no misses */
+  assert cache.misses == 0usize && cache.hits == 4usize
+  var plain_ctx = fresh_ctx()
+  tree.draw(inout plain_ctx, text)
+  assert scenes_eq(ctx.scene, plain_ctx.scene)
+}
+
+test "focus change and clip change miss and stay in parity" {
+  var tree = sample_tree()
+  var cache = ElementPaintCache.new()
+  let text = TextEngine.new()
+  var ctx = fresh_ctx()
+  cache.draw(inout tree, inout ctx, text)
+  let _hit = ctx.input.on_mouse_down(100.0, 118.0)
+  assert ctx.input.focused_id == 3u32
+  ctx.begin_frame(640.0, 400.0)
+  cache.reset_stats()
+  cache.draw(inout tree, inout ctx, text)
+  /* element 3 gained focus: its effective border changed -> exactly 1 miss */
+  assert cache.misses == 1usize && cache.hits == 3usize
+  var seq_plain = fresh_ctx()
+  seq_plain.input.focused_id = 3u32
+  tree.draw(inout seq_plain, text)
+  let focused = seq_plain.scene.quads[2usize]
+  assert focused.border_width == 2.0
+  assert color_eq(focused.border_color, Theme.dark().border_focus)
+  assert scenes_eq(ctx.scene, seq_plain.scene)
+  /* clip change invalidates every element */
+  ctx.begin_frame(640.0, 400.0)
+  ctx.scene.push_clip(Rect.new(0.0, 0.0, 120.0, 400.0))
+  cache.reset_stats()
+  cache.draw(inout tree, inout ctx, text)
+  assert cache.misses == 4usize
+  ctx.scene.pop_clip()
+}
+
+test "label, bounds and disabled edits miss exactly the edited element" {
+  var tree = sample_tree()
+  var cache = ElementPaintCache.new()
+  let text = TextEngine.new()
+  var ctx = fresh_ctx()
+  cache.draw(inout tree, inout ctx, text)
+  ctx.begin_frame(640.0, 400.0)
+  var edited = tree.nodes[0usize]
+  edited.label = "STOP"
+  tree.nodes[0usize] = edited
+  cache.reset_stats()
+  cache.draw(inout tree, inout ctx, text)
+  assert cache.misses == 1usize && cache.hits == 3usize
+  ctx.begin_frame(640.0, 400.0)
+  var moved = tree.nodes[2usize]
+  moved.bounds = Rect.new(300.0, 98.0, 160.0, 40.0)
+  tree.nodes[2usize] = moved
+  cache.reset_stats()
+  cache.draw(inout tree, inout ctx, text)
+  assert cache.misses == 1usize && cache.hits == 3usize
+  ctx.begin_frame(640.0, 400.0)
+  var dis = tree.nodes[3usize]
+  dis.disabled = false
+  tree.nodes[3usize] = dis
+  cache.reset_stats()
+  cache.draw(inout tree, inout ctx, text)
+  assert cache.misses == 1usize && cache.hits == 3usize
+  assert ctx.input.hit_test(270.0, 118.0) == 4u32
+  /* final parity against uncached draw in a fresh context */
+  var plain_ctx = fresh_ctx()
+  tree.draw(inout plain_ctx, text)
+  assert scenes_eq(ctx.scene, plain_ctx.scene)
+  /* text epoch forces a full miss */
+  ctx.begin_frame(640.0, 400.0)
+  cache.invalidate_text()
+  cache.reset_stats()
+  cache.draw(inout tree, inout ctx, text)
+  assert cache.misses == 4usize && cache.hits == 0usize
+}
+
+test "paint damage unions added removed and moved bounds" {
+  let before = sample_tree()
+  var after = sample_tree()
+  let same = paint_damage(before, after)
+  assert same.w == 0.0 && same.h == 0.0
+  var moved = after.nodes[0usize]
+  moved.bounds = Rect.new(300.0, 10.0, 160.0, 40.0)
+  after.nodes[0usize] = moved
+  let dmg = paint_damage(before, after)
+  /* union of old (10,10,160,40) and new (300,10,160,40) */
+  assert dmg.x == 10.0 && dmg.y == 10.0 && dmg.w == 450.0 && dmg.h == 40.0
+  let removed = ElementTree.new()
+  let dmg2 = paint_damage(before, removed)
+  assert dmg2.x == 10.0 && dmg2.y == 10.0 && dmg2.w == 340.0 && dmg2.h == 128.0
+  let dmg3 = paint_damage(removed, before)
+  assert dmg3.x == 10.0 && dmg3.y == 10.0 && dmg3.w == 340.0 && dmg3.h == 128.0
+}
+
+test "paint damage follows visible bounds under clip changes" {
+  let before = sample_tree()
+  var after = sample_tree()
+  /* shrink element 1 to its left half: damage covers the full old visible */
+  after.nodes[0usize] = after.nodes[0usize].with_clip(Rect.new(10.0, 10.0, 80.0, 40.0))
+  let dmg = paint_damage(before, after)
+  assert dmg.x == 10.0 && dmg.y == 10.0 && dmg.w == 160.0 && dmg.h == 40.0
+  /* hide it entirely: damage is exactly the previously visible rect */
+  var hidden_tree = sample_tree()
+  hidden_tree.nodes[0usize] = hidden_tree.nodes[0usize].with_clip(Rect.zero())
+  let dmg2 = paint_damage(before, hidden_tree)
+  assert dmg2.x == 10.0 && dmg2.y == 10.0 && dmg2.w == 160.0 && dmg2.h == 40.0
+  /* already hidden in both trees: no visible damage */
+  let dmg3 = paint_damage(hidden_tree, hidden_tree)
+  assert dmg3.w == 0.0 && dmg3.h == 0.0
+}

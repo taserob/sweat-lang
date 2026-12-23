@@ -1,0 +1,565 @@
+module sweat_ui.runner
+
+use std.time (sleep_ms, monotonic_ms)
+use sweat_ui.work (Work, Request)
+use sweat_ui.router (ev_pointer_move, ev_key_down, ev_wheel)
+use sweat_ui.app (UiApp)
+use sweat_ui.color (Theme)
+use sweat_ui.element (ElementTree)
+use sweat_ui.text (TextEngine)
+
+/* Typed Elm/Blood-style UI loop over UiApp + ElementTree.
+
+  The consumer owns a `Model` and a `Msg` enum. `view` is a pure function
+  from model to a fresh ElementTree, `update` is the reducer: it receives
+  the current model, one message, and the commands accumulated so far, and
+  returns the next model plus updated commands. The reducer is
+  effect-polymorphic (`effect E`), so it may perform a user-defined
+  capability (see the `Announce` example in RUNNER.md); the host program
+  must handle that capability around the run, or the compiler rejects the
+  program (E0801). The runner itself performs `io` only through UiApp.
+
+  Callbacks receive the model by value (Sweat fn-types have no inout
+  parameters), so models should be Copy-friendly value state, as in the
+  gallery and in typical TEA programs. See RUNNER.md for the full recipe. */
+
+/// Commands a reducer may issue while handling one message (Blood `Cmds` subset).
+pub struct Cmds[Msg] {
+  pub queue: List[Msg]
+  pub requests: List[Request[Msg]]
+  pub focus_key: Option[U32]
+  pub quit: Bool
+  /// Request another frame even if no input arrived (Blood `invalidate`).
+  pub frame: Bool
+}
+
+impl[Msg] Cmds[Msg] {
+  /// Empty command set: no follow-up messages, no quit, no extra frame.
+  pub fn new() -> Cmds[Msg] {
+    Cmds(queue: List.empty(), requests: List.empty(), focus_key: Option.none, quit: false, frame: false)
+  }
+
+  /// Enqueue a follow-up message, dispatched after the current one, in order.
+  pub fn send(inout self, msg: Msg) -> Unit { self.queue.push(msg) }
+
+  /// Ask the loop to stop after the current dispatch drains. Remaining
+  /// queued messages are dropped and the window is closed by the runner.
+  pub fn request_quit(inout self) -> Unit { self.quit = true }
+
+  /// Mark the app dirty so the loop presents another frame without input.
+  pub fn invalidate(inout self) -> Unit { self.frame = true }
+
+  /// Resolve the requested key against the next view. Zero clears focus.
+  pub fn focus(inout self, key: U32) { self.focus_key = Option.some(key) }
+
+  pub fn after(inout self, slot: USize, delay_ms: U64, message: Msg) {
+    self.requests.push(Request.after(slot: slot, delay_ms: delay_ms, message: message))
+  }
+
+  /// The application host claims this command and supplies a typed reply.
+  pub fn start(inout self, slot: USize, message: Msg) {
+    self.requests.push(Request.start(slot: slot, message: message))
+  }
+
+  pub fn cancel(inout self, slot: USize) { self.requests.push(Request.cancel(slot: slot)) }
+}
+
+/// Result of one reducer call: the next model plus the updated commands.
+pub struct Update[M, Msg] {
+  pub model: M
+  pub cmds: Cmds[Msg]
+}
+
+/// Bounds and pacing for a run. A zero bound is unlimited for that dimension,
+/// except that a native run with both `max_frames` and `max_idle` zero runs
+/// until the window closes or the reducer quits (a normal desktop app).
+pub struct RunnerConfig {
+  /// Maximum presented frames; 0 = unbounded (script length still bounds headless runs).
+  pub max_frames: USize
+  /// Maximum total reducer dispatches; 0 = unbounded.
+  pub max_dispatches: USize
+  /// Maximum messages one dispatch may generate in total; 0 = unbounded.
+  pub max_cmds_per_step: USize
+  /// Native loop only: stop after this many consecutive idle iterations; 0 = unbounded.
+  pub max_idle: USize
+  /// Native loop only: sleep this many milliseconds per idle iteration.
+  pub idle_ms: U64
+}
+
+impl RunnerConfig {
+  pub fn new(max_frames: USize, max_dispatches: USize, max_cmds_per_step: USize, max_idle: USize, idle_ms: U64) -> RunnerConfig {
+    RunnerConfig(max_frames: max_frames, max_dispatches: max_dispatches,
+      max_cmds_per_step: max_cmds_per_step, max_idle: max_idle, idle_ms: idle_ms)
+  }
+
+  /// Production bounds: generous dispatch/command ceilings, 16 ms idle pacing,
+  /// no frame or idle ceiling.
+  pub fn standard() -> RunnerConfig {
+    RunnerConfig.new(0usize, 100000usize, 1024usize, 0usize, 16u64)
+  }
+
+  /// Production bounds with an explicit frame and dispatch ceiling.
+  pub fn bounded(max_frames: USize, max_dispatches: USize) -> RunnerConfig {
+    RunnerConfig.new(max_frames, max_dispatches, 1024usize, 0usize, 16u64)
+  }
+
+  /// Deterministic test bounds: small ceilings, an idle ceiling so a native
+  /// pump over a quiet window terminates, and a 1 ms idle sleep.
+  pub fn for_tests(max_frames: USize, max_dispatches: USize) -> RunnerConfig {
+    RunnerConfig.new(max_frames, max_dispatches, 256usize, 8usize, 1u64)
+  }
+}
+
+/// One deterministic headless input. Steps are applied in order, each
+/// followed by exactly one presented frame.
+pub enum ScriptStep {
+  advance(ms: U64)
+  click(x: F64, y: F64)
+  pointer_move(x: F64, y: F64)
+  key(code: U32, mods: U32)
+  wheel(delta: F64)
+  resize(width: I32, height: I32)
+  frame
+}
+
+/// Script step: press and release the pointer at (x, y) within the next frame.
+pub fn step_click(x: F64, y: F64) -> ScriptStep { ScriptStep.click(x: x, y: y) }
+/// Script step: move the pointer to (x, y) without pressing.
+pub fn step_move(x: F64, y: F64) -> ScriptStep { ScriptStep.pointer_move(x: x, y: y) }
+/// Script step: deliver a key-down with modifier bitmask to the input state.
+pub fn step_key(code: U32, mods: U32) -> ScriptStep { ScriptStep.key(code: code, mods: mods) }
+/// Script step: deliver a wheel delta to the input state.
+pub fn step_wheel(delta: F64) -> ScriptStep { ScriptStep.wheel(delta: delta) }
+/// Script step: resize the app surface; fails the run if the renderer rejects it.
+pub fn step_resize(width: I32, height: I32) -> ScriptStep { ScriptStep.resize(width: width, height: height) }
+/// Script step: present one more frame with no new input.
+pub fn step_frame() -> ScriptStep { ScriptStep.frame }
+/// Advance the script clock without sleeping.
+pub fn step_advance(ms: U64) -> ScriptStep { ScriptStep.advance(ms: ms) }
+
+/// Final report of a run. The runner has already closed the window when an
+/// Outcome exists: `closed` is true on every path, including failures.
+pub struct Outcome[M] {
+  pub model: M
+  pub frames: USize
+  pub dispatches: USize
+  pub quit: Bool
+  pub exhausted: Bool
+  pub failed: Bool
+  pub closed: Bool
+  pub reason: String
+  pub tree_json: String
+}
+
+impl[M] Outcome[M] {
+  /// 0 for a clean quit or exhaustion of inputs/bounds, 2 for any failure
+  /// (window never opened, present failed, resize rejected, bound exceeded).
+  pub fn exit_code(ref self) -> I32 {
+    if self.failed { return 2i32 }
+    0i32
+  }
+}
+
+/// Stateful loop driver. Prefer the free `run_headless` / `run_native`
+/// wrappers; use Runner directly for manual dispatch stepping (Blood
+/// `ui.App` + `ui.dispatch` style).
+pub struct Runner[M, Msg] {
+  pub app: UiApp
+  pub model: M
+  pub tree: ElementTree
+  pub cfg: RunnerConfig
+  /// Text engine used for element labels; replace before running to use a font.
+  pub text: TextEngine
+  pub frames: USize
+  pub dispatches: USize
+  pub inbox: List[Msg]
+  pub requests: List[Request[Msg]]
+  pub focus_key: Option[U32]
+  pub clock_ms: U64
+  pub quit: Bool
+  pub failed: Bool
+  pub exhausted: Bool
+  pub reason: String
+  pub closed: Bool
+  pub last_tree_json: String
+}
+
+impl[M, Msg] Runner[M, Msg] {
+  /// Headless runner (the FakeShell analogue): no native window is opened.
+  pub fn headless(title: String, width: I32, height: I32, theme: Theme, model: M, cfg: RunnerConfig) io -> Runner[M, Msg] {
+    let app = UiApp.headless(title, width, height, theme)
+    Runner.with_app(app, model, cfg)
+  }
+
+  /// Native-window runner over `UiApp.open`.
+  pub fn open(title: String, width: I32, height: I32, theme: Theme, model: M, cfg: RunnerConfig) io -> Runner[M, Msg] {
+    let app = UiApp.open(title, width, height, theme)
+    Runner.with_app(app, model, cfg)
+  }
+
+  /// Runner over a caller-created app (any size/theme, headless or native).
+  /// The runner takes ownership and closes the app exactly once.
+  pub fn with_app(app: UiApp, model: M, cfg: RunnerConfig) -> Runner[M, Msg] {
+    Runner(app: app, model: model, tree: ElementTree.new(), cfg: cfg, text: TextEngine.new(),
+      frames: 0usize, dispatches: 0usize, inbox: List.empty(), requests: List.empty(),
+      focus_key: Option.none, clock_ms: 0u64, quit: false, failed: false,
+      exhausted: false, reason: "", closed: false, last_tree_json: "")
+  }
+
+  /// Close the window. Idempotent; safe to call after any failure.
+  pub fn close(inout self) io -> Unit {
+    if !self.closed {
+      self.closed = true
+      self.inbox = List.empty()
+      self.requests = List.empty()
+      self.app.close()
+    }
+  }
+
+  /// Record a failure and stop the loop. Cleanup (close) still happens in
+  /// `finish` or `present_frame`, never by panicking.
+  pub fn mark_failed(inout self, reason: String) -> Unit {
+    if !self.failed {
+      self.failed = true
+      self.reason = reason
+    }
+  }
+
+  /// Queue an external message for the native loop to dispatch before the
+  /// next presented frame. Returns false once the run is over.
+  pub fn send(inout self, msg: Msg) -> Bool {
+    if self.quit || self.failed || self.closed { return false }
+    self.inbox.push(msg)
+    true
+  }
+
+  /// Apply one deterministic script step to the input state. Returns false
+  /// (and marks the run failed) when the app rejects the step, e.g. a resize
+  /// the renderer cannot back.
+  pub fn apply_step(inout self, step: ScriptStep) -> Bool {
+    if self.closed || self.quit || self.failed { return false }
+    match step {
+      .advance(ms: delta) {
+        if delta > 0xffffffffffffffffu64 - self.clock_ms {
+          self.mark_failed("script clock overflow")
+          return false
+        }
+        self.clock_ms += delta
+      }
+      .click(x: px, y: py) {
+        let _ = self.app.events.enqueue_click(px, py, 1u32, 0u32)
+      }
+      .pointer_move(x: px, y: py) { let _ = self.app.enqueue_event(ev_pointer_move(px, py, 0u32)) }
+      .key(code: c, mods: m) { let _ = self.app.enqueue_event(ev_key_down(c, m)) }
+      .wheel(delta: d) {
+        let ev = ev_wheel(self.app.ctx.input.mouse_x, self.app.ctx.input.mouse_y, d, 0u32)
+        let _ = self.app.enqueue_event(ev)
+      }
+      .resize(width: w, height: h) {
+        if !self.app.resize(w, h) {
+          self.mark_failed("resize rejected")
+          return false
+        }
+      }
+      .frame {}
+    }
+    if self.app.events.overflowed {
+      self.mark_failed("event queue overflow")
+      return false
+    }
+    let _ = self.app.route_queued_events()
+    true
+  }
+
+  /// Close the window and build the final Outcome, taking the model back.
+  pub fn finish(self) io -> Outcome[M] {
+    var r = self
+    r.close()
+    Outcome(model: r.model, frames: r.frames, dispatches: r.dispatches, quit: r.quit,
+      exhausted: r.exhausted, failed: r.failed, closed: r.closed, reason: r.reason,
+      tree_json: r.last_tree_json)
+  }
+}
+
+/// Dispatch one message through the reducer, then drain the commands it
+/// produced (breadth-first, in order) under the configured bounds.
+/// Returns false when the loop should stop (quit requested or a bound failed).
+pub fn dispatch[M, Msg, effect E](inout r: Runner[M, Msg], msg: Msg,
+    update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg]) E -> Bool {
+  if r.closed || r.quit || r.failed { return false }
+  var work: List[Msg] = List.empty()
+  work.push(msg)
+  var generated = 0usize
+  var cursor = 0usize
+  while cursor < work.len() {
+    if r.cfg.max_dispatches > 0usize && r.dispatches >= r.cfg.max_dispatches {
+      r.mark_failed("dispatch bound exceeded")
+      return false
+    }
+    let current = work[cursor]
+    cursor += 1usize
+    let out = update(r.model, current, Cmds.new())
+    r.model = out.model
+    r.dispatches += 1usize
+    generated += out.cmds.queue.len() + out.cmds.requests.len()
+    if r.cfg.max_cmds_per_step > 0usize && generated > r.cfg.max_cmds_per_step {
+      r.mark_failed("command bound exceeded")
+      return false
+    }
+    // Actions run after presentation clears the dirty bit. A reducer can
+    // change the model even when it emits no commands.
+    r.app.state.mark_dirty()
+    if out.cmds.focus_key.is_some() { r.focus_key = out.cmds.focus_key }
+    for request in out.cmds.requests { r.requests.push(request) }
+    var i = 0usize
+    while i < out.cmds.queue.len() {
+      work.push(out.cmds.queue[i])
+      i += 1usize
+    }
+    if out.cmds.quit {
+      r.quit = true
+      return false
+    }
+  }
+  true
+}
+
+/// Process one clock reading. New commands take effect before the next
+/// due message, so a reducer can cancel a second timer at the same time.
+pub fn advance[M, Msg, effect E](inout r: Runner[M, Msg], inout work: Work[Msg], now_ms: U64,
+    update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg]) E -> Bool {
+  if r.closed || r.quit || r.failed { return false }
+  if !work.advance_to(now_ms) {
+    r.mark_failed("clock moved backwards or work closed")
+    return false
+  }
+  var delivered = 0usize
+  while !r.quit && !r.failed {
+    let pending = r.requests
+    r.requests = List.empty()
+    for request in pending {
+      if !work.submit(request) {
+        r.mark_failed("work slot or deadline rejected")
+        return false
+      }
+    }
+    let message = work.pop_due() else { return true }
+    delivered += 1usize
+    if r.cfg.max_cmds_per_step > 0usize && delivered > r.cfg.max_cmds_per_step {
+      r.mark_failed("timer bound exceeded")
+      return false
+    }
+    if !dispatch(inout r, message, update) { return false }
+  }
+  false
+}
+
+fn tick[M, Msg, effect E](inout r: Runner[M, Msg], inout work: Work[Msg], now_ms: U64,
+    update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg]) E -> Bool {
+  if !advance(inout r, inout work, now_ms, update) { return false }
+  if work.services() != 0usize {
+    r.mark_failed("service command requires a manual host")
+    return false
+  }
+  true
+}
+
+/// Dispatch every queued external message (native loop inbox).
+fn drain_inbox[M, Msg, effect E](inout r: Runner[M, Msg],
+    update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg]) E -> Unit {
+  var pending = r.inbox
+  r.inbox = List.empty()
+  var i = 0usize
+  while i < pending.len() {
+    if r.quit || r.failed { return }
+    let _ = dispatch(inout r, pending[i], update)
+    i += 1usize
+  }
+}
+
+/// Present one frame: build the tree from the model, paint it, then dispatch
+/// the messages mapped from this frame's clicked action tokens, in order.
+/// Returns false when the loop should stop.
+pub fn present_frame[M, Msg, effect E](inout r: Runner[M, Msg],
+    view: fn(M) -> ElementTree,
+    update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+    on_action: fn(U32) -> Option[Msg]) io, E -> Bool {
+  if r.closed || r.quit || r.failed { return false }
+  if !r.app.window.is_open() {
+    r.mark_failed("window not open")
+    r.close()
+    return false
+  }
+  if r.cfg.max_frames > 0usize && r.frames >= r.cfg.max_frames {
+    r.mark_failed("frame bound exceeded")
+    return false
+  }
+  r.app.begin_frame()
+  r.app.ctx.text = r.text
+  r.tree = view(r.model)
+  match r.focus_key {
+    .some(key) {
+      var focused = 0u32
+      for node in r.tree.nodes {
+        if node.key == key && node.focusable && !node.disabled { focused = key }
+      }
+      r.app.ctx.input.focused_id = focused
+      r.focus_key = Option.none
+    }
+    .none {}
+  }
+  r.app.draw_tree(inout r.tree)
+  r.last_tree_json = r.tree.to_json(r.app.ctx.input.focused_id)
+  let actions = r.tree.actions
+  if !r.app.end_frame() {
+    r.mark_failed("present failed")
+    r.close()
+    return false
+  }
+  r.frames += 1usize
+  var i = 0usize
+  while i < actions.len() {
+    if r.quit || r.failed { return false }
+    match on_action(actions[i]) {
+      .some(msg) { let _ = dispatch(inout r, msg, update) }
+      .none {}
+    }
+    i += 1usize
+  }
+  !r.quit && !r.failed
+}
+
+/// Headless deterministic run: dispatch `initial` messages, present one
+/// frame, then apply each script step followed by one frame, until the
+/// script ends, the reducer quits, or a bound fails. Always closes the app.
+pub fn run_script[M, Msg, effect E](inout r: Runner[M, Msg],
+    steps: List[ScriptStep], initial: List[Msg],
+    view: fn(M) -> ElementTree,
+    update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+    on_action: fn(U32) -> Option[Msg]) io, E -> Unit {
+  if r.closed || r.quit || r.failed { return }
+  if !r.app.window.is_open() {
+    r.mark_failed("open failed")
+    r.close()
+    return
+  }
+  var i = 0usize
+  while i < initial.len() {
+    if r.quit || r.failed { return }
+    let _ = dispatch(inout r, initial[i], update)
+    i += 1usize
+  }
+  if r.quit || r.failed { return }
+  var work: Work[Msg] = Work.new(64usize)
+  if !tick(inout r, inout work, r.clock_ms, update) { return }
+  let _ = present_frame(inout r, view, update, on_action)
+  if r.quit || r.failed { return }
+  var s = 0usize
+  while s < steps.len() {
+    if !tick(inout r, inout work, r.clock_ms, update) { return }
+    if !r.apply_step(steps[s]) { return }
+    if !tick(inout r, inout work, r.clock_ms, update) { return }
+    let _ = present_frame(inout r, view, update, on_action)
+    if r.quit || r.failed { return }
+    s += 1usize
+  }
+  if tick(inout r, inout work, r.clock_ms, update) { r.exhausted = true }
+}
+
+/// Native pump loop: poll the OS window, dispatch queued external messages,
+/// present a frame only when dirty, and sleep `cfg.idle_ms` when idle.
+/// Runs until the window closes, the reducer quits, or a bound ends it.
+pub fn run_native[M, Msg, effect E](inout r: Runner[M, Msg],
+    view: fn(M) -> ElementTree,
+    update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+    on_action: fn(U32) -> Option[Msg]) io, E -> Unit {
+  if r.closed || r.quit || r.failed { return }
+  if !r.app.window.is_open() {
+    r.mark_failed("open failed")
+    r.close()
+    return
+  }
+  var idle = 0usize
+  var first = true
+  var work: Work[Msg] = Work.new(64usize)
+  while !r.quit && !r.failed {
+    let running = r.app.pump_events()
+    if !running { break }
+    drain_inbox(inout r, update)
+    if r.quit || r.failed { break }
+    let now = monotonic_ms()
+    if !tick(inout r, inout work, now, update) { break }
+    let dirty = first || r.app.state.needs_redraw()
+    if dirty {
+      idle = 0usize
+      let _ = present_frame(inout r, view, update, on_action)
+      first = false
+      if r.quit || r.failed { break }
+      if r.cfg.max_frames > 0usize && r.frames >= r.cfg.max_frames {
+        r.exhausted = true
+        break
+      }
+      continue
+    }
+    idle += 1usize
+    if r.cfg.max_idle > 0usize && idle >= r.cfg.max_idle {
+      r.exhausted = true
+      break
+    }
+    var delay = r.cfg.idle_ms
+    match work.next_at() {
+      .some(at) { if at > now && at - now < delay { delay = at - now } }
+      .none {}
+    }
+    if delay > 0u64 { sleep_ms(delay) }
+  }
+}
+
+/// Headless convenience wrapper (Blood `ui.app.run` analogue): opens a
+/// headless UiApp of the given size/theme, runs the script, closes the app,
+/// and returns the final model with run counters.
+pub fn run_headless[M, Msg, effect E](title: String, width: I32, height: I32, theme: Theme,
+    model: M, initial: List[Msg], steps: List[ScriptStep], cfg: RunnerConfig,
+    view: fn(M) -> ElementTree,
+    update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+    on_action: fn(U32) -> Option[Msg]) io, E -> Outcome[M] {
+  var r: Runner[M, Msg] = Runner.[M, Msg].headless(title, width, height, theme, model, cfg)
+  run_script(inout r, steps, initial, view, update, on_action)
+  r.finish()
+}
+
+/// Native convenience wrapper: opens a real UiApp window and pumps it until
+/// close/quit/bound. The app is closed on every exit path.
+pub fn run_native_app[M, Msg, effect E](title: String, width: I32, height: I32, theme: Theme,
+    model: M, initial: List[Msg], cfg: RunnerConfig,
+    view: fn(M) -> ElementTree,
+    update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+    on_action: fn(U32) -> Option[Msg]) io, E -> Outcome[M] {
+  var r: Runner[M, Msg] = Runner.[M, Msg].open(title, width, height, theme, model, cfg)
+  var i = 0usize
+  while i < initial.len() {
+    if r.quit || r.failed { break }
+    let _ = dispatch(inout r, initial[i], update)
+    i += 1usize
+  }
+  if !r.quit && !r.failed { run_native(inout r, view, update, on_action) }
+  r.finish()
+}
+
+/// Native pump over a caller-created app (headless or opened). Useful for
+/// bounded smoke tests of the pump without a display. Closes the app.
+pub fn run_native_with_app[M, Msg, effect E](app: UiApp,
+    model: M, initial: List[Msg], cfg: RunnerConfig,
+    view: fn(M) -> ElementTree,
+    update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+    on_action: fn(U32) -> Option[Msg]) io, E -> Outcome[M] {
+  var r: Runner[M, Msg] = Runner.[M, Msg].with_app(app, model, cfg)
+  var i = 0usize
+  while i < initial.len() {
+    if r.quit || r.failed { break }
+    let _ = dispatch(inout r, initial[i], update)
+    i += 1usize
+  }
+  if !r.quit && !r.failed { run_native(inout r, view, update, on_action) }
+  r.finish()
+}

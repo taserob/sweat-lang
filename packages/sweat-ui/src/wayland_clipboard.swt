@@ -1,0 +1,1535 @@
+module sweat_ui.wayland_clipboard
+
+use std.net (set_nonblocking)
+use std.os (poll_fd, read_fd, write_fd, POLLIN, POLLOUT, POLLHUP, POLLERR)
+use std.proc (ignore_sigpipe)
+use std.rt (to_u32, to_u8, to_i32)
+use std.time (monotonic_ms)
+use std.unicode (is_valid_utf8)
+use std.unix (UnixStream)
+use std.wayland (
+  WlConnection, WlMessage, WlBufReader, WlBufWriter,
+  WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE, WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE,
+  WL_DATA_SOURCE_OFFER, WL_DATA_SOURCE_DESTROY, WL_DATA_SOURCE_TARGET,
+  WL_DATA_SOURCE_SEND, WL_DATA_SOURCE_CANCELLED,
+  WL_DATA_OFFER_DESTROY, WL_DATA_OFFER_OFFER,
+  WL_DATA_DEVICE_SET_SELECTION, WL_DATA_DEVICE_RELEASE,
+  WL_DATA_DEVICE_DATA_OFFER, WL_DATA_DEVICE_SELECTION,
+  wl_close_fd, wl_pipe_cloexec
+)
+
+/* wl_data_device clipboard (text/plain) over std.wayland, bound at
+ * version 2 (so wl_data_device.release exists; the manager itself has
+ * no destroy before v4 and is simply abandoned at disconnect).
+ *
+ * Optional and inert until bind_manager succeeds: hosts without a
+ * wl_data_device_manager global keep working, copy/paste just report
+ * ClipCopy.unavailable / ClipPaste.unavailable.
+ *
+ * The clipboard never owns the WlConnection: the host passes the one
+ * shared connection it already owns (DesktopWindow passes its
+ * TextInputV3 connection) to every call, so object ids and receive
+ * buffering stay single-sourced. All entry points are nonblocking:
+ * pipe ends are set O_NONBLOCK, transfers are serviced with poll(2)
+ * at timeout 0, and a stalled transfer expires after
+ * CLIP_TRANSFER_TIMEOUT_MS instead of wedging the event loop.
+ *
+ * Safety contract:
+ *  - Bounded UTF-8 text/plain only. Copies and reads are capped at
+ *    CLIP_MAX_BYTES (1 MiB, the multi-line editor limit); oversize,
+ *    invalid UTF-8 and embedded NUL payloads are rejected/discarded,
+ *    never truncated into a delivery. Only the UTF-8 mime labels
+ *    (text/plain;charset=utf-8, text/plain, UTF8_STRING) are offered
+ *    and accepted.
+ *  - Explicit gestures only. Copy and paste require keyboard focus
+ *    (note_keyboard_enter / note_keyboard_leave) and the caller must
+ *    pass the serial of the input event that triggered the request
+ *    (key press, pointer button or keyboard enter, tracked via
+ *    note_gesture_serial); a stale serial is rejected without any
+ *    wire traffic. Call these only from a real user-gesture handler
+ *    (Ctrl+C / Ctrl+V / cut / menu item), never from a timer.
+ *  - No secret leakage. This layer cannot know a field is secret, so
+ *    never pass secret plaintext to copy_text. DesktopWindow's
+ *    clipboard_copy_field / clipboard_cut_field go through
+ *    TextField.copy_selection, which yields nothing for secret
+ *    fields (cut still deletes locally).
+ *  - Robust fd cleanup: every received fd is taken from the
+ *    connection queue or closed (including on parse failure and for
+ *    unwanted mimes), the paste write end is closed after being
+ *    sent, pending fds are closed on completion, cancellation,
+ *    expiry, selection change, focus loss and shutdown. SIGPIPE is
+ *    ignored once (std.proc.ignore_sigpipe) so a vanished reader
+ *    surfaces as an EPIPE error instead of killing the process.
+ *
+ * Selection ownership: while our source stays current the host must
+ * keep servicing transfers (DesktopWindow.poll_events does) or
+ * other clients' pastes stall until CLIP_TRANSFER_TIMEOUT_MS.
+ * Destroying the source (shutdown) clears the selection; there is
+ * no wlr-data-control persistence, so closing the window loses the
+ * selection unless an external clipboard manager holds it. */
+
+pub const CLIP_IFACE_MANAGER: String = "wl_data_device_manager"
+pub const CLIP_BOUND_VERSION: U32 = 2u32
+pub const CLIP_MIME_UTF8: String = "text/plain;charset=utf-8"
+pub const CLIP_MIME_PLAIN: String = "text/plain"
+pub const CLIP_MIME_UTF8_STRING: String = "UTF8_STRING"
+pub const CLIP_MAX_BYTES: USize = 1048576usize
+pub const CLIP_MAX_MIMES: USize = 32usize
+pub const CLIP_MAX_MIME_BYTES: USize = 128usize
+pub const CLIP_MAX_PENDING_WRITES: USize = 4usize
+pub const CLIP_READ_CHUNK: USize = 4096usize
+pub const CLIP_READ_CHUNKS_PER_SERVICE: USize = 64usize
+pub const CLIP_TRANSFER_TIMEOUT_MS: U64 = 5000u64
+
+/* wl_data_device event opcodes not named in std.wayland. */
+pub const CLIP_DEVICE_ENTER: U16 = 1u16
+pub const CLIP_DEVICE_LEAVE: U16 = 2u16
+pub const CLIP_DEVICE_MOTION: U16 = 3u16
+pub const CLIP_DEVICE_DROP: U16 = 4u16
+
+@derive(Eq)
+pub enum ClipCopy {
+  copied
+  cleared
+  unavailable
+  needs_focus
+  stale_gesture
+  too_large
+  invalid_text
+  no_selection
+  secret
+}
+
+@derive(Eq)
+pub enum ClipPaste {
+  started
+  unavailable
+  needs_focus
+  stale_gesture
+  no_selection
+  no_acceptable_mime
+  busy
+}
+
+/* Terminal paste outcomes are delivered once by take_paste; `waiting`
+ * covers both "nothing requested" and "read still in flight". */
+@derive(Eq)
+pub enum ClipPasteResult {
+  waiting
+  text(value: String)
+  too_large
+  invalid_text
+  cancelled
+  failed
+}
+
+pub struct ClipPendingWrite {
+  pub fd: I32
+  pub offset: USize
+  pub started_ms: U64
+}
+
+pub struct WaylandClipboard {
+  pub manager: U32
+  pub device: U32
+  pub bound_version: U32
+  pub source: U32
+  pub retired_source: U32
+  pub source_text: Bytes
+  pub offer: U32
+  pub incoming_offer: U32
+  pub dnd_offer: U32
+  pub offer_mimes: List[String]
+  pub incoming_mimes: List[String]
+  pub keyboard_focused: Bool
+  pub last_serial: U32
+  pub pending_read_fd: I32
+  pub pending_read_offer: U32
+  pub pending_read_mime: String
+  pub pending_read_data: Bytes
+  pub pending_read_started_ms: U64
+  pub pending_writes: List[ClipPendingWrite]
+  pub paste_result: ClipPasteResult
+  pub pipe_safe: Bool
+  pub copies_sent: USize
+  pub reads_started: USize
+  pub dropped_sends: USize
+  pub expired_transfers: USize
+  pub write_errors: USize
+  pub invalid_messages: USize
+}
+
+pub fn wlclip_new() -> WaylandClipboard {
+  WaylandClipboard(
+    manager: 0u32, device: 0u32, bound_version: 0u32, source: 0u32, retired_source: 0u32,
+    source_text: Bytes.empty(), offer: 0u32, incoming_offer: 0u32,
+    dnd_offer: 0u32, offer_mimes: List.empty(), incoming_mimes: List.empty(),
+    keyboard_focused: false, last_serial: 0u32, pending_read_fd: -1i32,
+    pending_read_offer: 0u32, pending_read_mime: "", pending_read_data: Bytes.empty(),
+    pending_read_started_ms: 0u64, pending_writes: List.empty(),
+    paste_result: ClipPasteResult.waiting, pipe_safe: false, copies_sent: 0usize,
+    reads_started: 0usize, dropped_sends: 0usize, expired_transfers: 0usize,
+    write_errors: 0usize, invalid_messages: 0usize
+  )
+}
+
+/* ---------- request encoders (io: WlBufWriter has an io destructor) ---------- */
+
+pub fn clip_encode_offer_destroy(offer: U32) io fails IoError -> WlMessage {
+  var w = WlBufWriter.new(offer, WL_DATA_OFFER_DESTROY)
+  w.finish()?
+}
+
+pub fn clip_encode_source_destroy(source: U32) io fails IoError -> WlMessage {
+  var w = WlBufWriter.new(source, WL_DATA_SOURCE_DESTROY)
+  w.finish()?
+}
+
+pub fn clip_encode_device_release(device: U32) io fails IoError -> WlMessage {
+  var w = WlBufWriter.new(device, WL_DATA_DEVICE_RELEASE)
+  w.finish()?
+}
+
+/* ---------- text validation ---------- */
+
+fn bytes_contain_nul(ref data: Bytes) -> Bool {
+  var i = 0usize
+  while i < data.len() {
+    if data[i] == 0u8 { return true }
+    i += 1usize
+  }
+  false
+}
+
+/* Deliverable clipboard text: strict UTF-8 (std.unicode rejects
+ * overlong forms and surrogates) with no embedded NUL. Bounds are
+ * checked by callers against CLIP_MAX_BYTES. */
+pub fn clip_bytes_valid_text(ref data: Bytes) -> Bool {
+  if bytes_contain_nul(data) { return false }
+  is_valid_utf8(data)
+}
+
+fn lower_byte(c: U8) -> U8 {
+  if c >= 65u8 && c <= 90u8 { return to_u8(to_u32(c) + 32u32) }
+  c
+}
+
+fn mime_eq(a: String, b: String) -> Bool {
+  let ab = Bytes.from_string(a)
+  let bb = Bytes.from_string(b)
+  if ab.len() != bb.len() { return false }
+  var i = 0usize
+  while i < ab.len() {
+    if lower_byte(ab[i]) != lower_byte(bb[i]) { return false }
+    i += 1usize
+  }
+  true
+}
+
+pub fn clip_mime_acceptable(mime: String) -> Bool {
+  mime_eq(mime, CLIP_MIME_UTF8) || mime_eq(mime, CLIP_MIME_PLAIN) || mime_eq(mime, CLIP_MIME_UTF8_STRING)
+}
+
+/* ---------- the stateful client ---------- */
+
+fn clip_remember_mime(list: List[String], mime: String) -> List[String] {
+  var out = list
+  if out.len() >= CLIP_MAX_MIMES { return out }
+  if mime.len() > CLIP_MAX_MIME_BYTES { return out }
+  out.push(mime)
+  out
+}
+
+impl WaylandClipboard {
+  pub fn available(ref self) -> Bool {
+    self.manager != 0u32 && self.device != 0u32
+  }
+
+  fn ensure_pipe_safe(inout self) io -> Unit {
+    if self.pipe_safe { return }
+    // Only latch the flag on success: marking a failed ignore as
+    // done would leave every later pipe write one reader-close
+    // away from SIGPIPE killing the process. A failure is retried
+    // on the next transfer service instead.
+    match ignore_sigpipe() {
+      .ok(_) { self.pipe_safe = true }
+      .err(_) {}
+    }
+  }
+
+  /* Bind wl_data_device_manager (at most v2) and create the per-seat
+   * data device. Fails with no state change beyond the documented
+   * fields when the seat is missing or objects are already bound. */
+  pub fn bind_manager(inout self, inout conn: WlConnection, registry: U32, global_name: U32, version: U32, seat: U32) io fails IoError -> Unit {
+    if self.manager != 0u32 { fail IoError(code: 22, message: "clipboard: manager already bound") }
+    if version == 0u32 { fail IoError(code: 22, message: "clipboard: advertised version 0 is invalid") }
+    if seat == 0u32 { fail IoError(code: 22, message: "clipboard: no seat object") }
+    var ver = version
+    if ver > CLIP_BOUND_VERSION { ver = CLIP_BOUND_VERSION }
+    // Roll the fields back on any failure so a failed bind leaves
+    // the clipboard cleanly unavailable (and retryable) instead of
+    // half-bound with a manager id but no device.
+    let mgr = conn.alloc_id()?
+    match conn.wl_registry_bind(registry, global_name, CLIP_IFACE_MANAGER, ver, mgr) {
+      .ok(_) {}
+      .err(e) { fail e }
+    }
+    self.manager = mgr
+    self.bound_version = ver
+    let dev = match conn.alloc_id() {
+      .ok(v) { v }
+      .err(e) {
+        self.manager = 0u32
+        self.bound_version = 0u32
+        fail e
+      }
+    }
+    match conn.wl_data_device_manager_get_data_device(self.manager, dev, seat) {
+      .ok(_) { self.device = dev }
+      .err(e) {
+        self.manager = 0u32
+        self.bound_version = 0u32
+        fail e
+      }
+    }
+  }
+
+  /* Keyboard focus gained on our surface with the enter serial. */
+  pub fn note_keyboard_enter(inout self, serial: U32) -> Unit {
+    self.keyboard_focused = true
+    if serial != 0u32 { self.last_serial = serial }
+  }
+
+  /* Drop a completed-but-not-yet-taken paste text: delivering it
+   * after the world moved on (blur, selection change, explicit
+   * cancel from a stale-target check) would paste bytes the
+   * gesture no longer covers. Terminal non-text outcomes are
+   * already inert and are left to be taken once. */
+  fn discard_undelivered_text(inout self) -> Unit {
+    match self.paste_result {
+      .text(value: _) { self.paste_result = ClipPasteResult.cancelled }
+      _ {}
+    }
+  }
+
+  /* Keyboard focus lost: a paste read still in flight is cancelled
+   * (its bytes are dropped, never delivered without focus), and a
+   * completed-but-untaken text is discarded the same way. */
+  pub fn note_keyboard_leave(inout self) io -> Unit {
+    self.keyboard_focused = false
+    if self.pending_read_fd >= 0i32 {
+      self.finish_read(ClipPasteResult.cancelled)
+    } else {
+      self.discard_undelivered_text()
+    }
+  }
+
+  /* Latest input serial from a key press, pointer button press or
+   * pointer enter. Only this serial (while still focused) may be
+   * presented to copy/paste; anything newer supersedes it. */
+  pub fn note_gesture_serial(inout self, serial: U32) -> Unit {
+    if serial != 0u32 { self.last_serial = serial }
+  }
+
+  fn gesture_denial(ref self, serial: U32) -> ClipCopy {
+    if !self.available() { return ClipCopy.unavailable }
+    if !self.keyboard_focused { return ClipCopy.needs_focus }
+    if serial == 0u32 || serial != self.last_serial { return ClipCopy.stale_gesture }
+    ClipCopy.copied
+  }
+
+  fn send_best_effort(ref self, inout conn: WlConnection, ref msg: WlMessage) io -> Unit {
+    match conn.send_message(ref msg) {
+      .ok(_) {}
+      .err(_) {}
+    }
+  }
+
+  fn destroy_offer_best_effort(ref self, inout conn: WlConnection, offer: U32) io -> Unit {
+    if offer == 0u32 { return }
+    match clip_encode_offer_destroy(offer) {
+      .ok(msg) { self.send_best_effort(inout conn, ref msg) }
+      .err(_) {}
+    }
+  }
+
+  fn destroy_source_best_effort(ref self, inout conn: WlConnection, source: U32) io -> Unit {
+    if source == 0u32 { return }
+    match clip_encode_source_destroy(source) {
+      .ok(msg) { self.send_best_effort(inout conn, ref msg) }
+      .err(_) {}
+    }
+  }
+
+  fn close_pending_writes(inout self) io -> Unit {
+    var i = 0usize
+    while i < self.pending_writes.len() {
+      wl_close_fd(self.pending_writes[i].fd)
+      i += 1usize
+    }
+    self.pending_writes = List.empty()
+  }
+
+  fn finish_read(inout self, result: ClipPasteResult) io -> Unit {
+    if self.pending_read_fd >= 0i32 {
+      wl_close_fd(self.pending_read_fd)
+    }
+    self.pending_read_fd = -1i32
+    self.pending_read_offer = 0u32
+    self.pending_read_mime = ""
+    self.pending_read_data = Bytes.empty()
+    self.pending_read_started_ms = 0u64
+    self.paste_result = result
+  }
+
+  /* Copy `text` to the selection. `serial` must be the latest input
+   * serial (see above); rejections send nothing. An empty text
+   * clears the selection. Copying again destroys the previous
+   * source object after the new selection is installed and drops
+   * writes still pending for it. Transport failures fail with
+   * IoError and leave the previous source (if any) installed. */
+  pub fn copy_text(inout self, inout conn: WlConnection, text: String, serial: U32) io fails IoError -> ClipCopy {
+    let gate = self.gesture_denial(serial)
+    if gate != ClipCopy.copied { return gate }
+    if text.is_empty() {
+      conn.wl_data_device_set_selection(self.device, 0u32, serial)?
+      self.close_pending_writes()
+      let old = self.source
+      self.source = 0u32
+      self.source_text = Bytes.empty()
+      if old != 0u32 { self.retired_source = old }
+      self.destroy_source_best_effort(inout conn, old)
+      return ClipCopy.cleared
+    }
+    let data = Bytes.from_string(text)
+    if data.len() > CLIP_MAX_BYTES { return ClipCopy.too_large }
+    if !clip_bytes_valid_text(data) { return ClipCopy.invalid_text }
+    self.ensure_pipe_safe()
+    if !self.pipe_safe { fail IoError(code: 1, message: "clipboard: cannot protect transfer from SIGPIPE") }
+    let new_source = conn.alloc_id()?
+    match conn.wl_data_device_manager_create_data_source(self.manager, new_source) {
+      .ok(_) {}
+      .err(e) {
+        self.retired_source = new_source
+        self.destroy_source_best_effort(inout conn, new_source)
+        fail e
+      }
+    }
+    match conn.wl_data_source_offer(new_source, CLIP_MIME_UTF8) {
+      .ok(_) {}
+      .err(e) {
+        self.retired_source = new_source
+        self.destroy_source_best_effort(inout conn, new_source)
+        fail e
+      }
+    }
+    match conn.wl_data_device_set_selection(self.device, new_source, serial) {
+      .ok(_) {}
+      .err(e) {
+        self.retired_source = new_source
+        self.destroy_source_best_effort(inout conn, new_source)
+        fail e
+      }
+    }
+    self.close_pending_writes()
+    let old = self.source
+    self.source = new_source
+    self.source_text = data
+    self.copies_sent += 1usize
+    if old != 0u32 { self.retired_source = old }
+    self.destroy_source_best_effort(inout conn, old)
+    ClipCopy.copied
+  }
+
+  /* The offer mime we would accept for a paste, echoed back exactly
+   * as offered (case-insensitive match, preferred order UTF-8 labels
+   * first). None when there is no current text offer. */
+  pub fn preferred_mime(ref self) -> Option[String] {
+    var wanted_i = 0usize
+    while wanted_i < 3usize {
+      var wanted = CLIP_MIME_PLAIN
+      if wanted_i == 0usize { wanted = CLIP_MIME_UTF8 }
+      if wanted_i == 2usize { wanted = CLIP_MIME_UTF8_STRING }
+      var i = 0usize
+      while i < self.offer_mimes.len() {
+        let m = self.offer_mimes[i]
+        if mime_eq(m, wanted) { return Option.some(m) }
+        i += 1usize
+      }
+      wanted_i += 1usize
+    }
+    Option.none
+  }
+
+  /* Start an async paste read from the current selection offer.
+   * Never reads here: the pipe is created nonblocking, handed to
+   * the compositor, and bytes arrive via service_transfers /
+   * take_paste. Only one read may be in flight (busy). */
+  pub fn request_paste(inout self, inout conn: WlConnection, serial: U32) io fails IoError -> ClipPaste {
+    let gate_copy = self.gesture_denial(serial)
+    if gate_copy == ClipCopy.unavailable { return ClipPaste.unavailable }
+    if gate_copy == ClipCopy.needs_focus { return ClipPaste.needs_focus }
+    if gate_copy == ClipCopy.stale_gesture { return ClipPaste.stale_gesture }
+    if self.pending_read_fd >= 0i32 { return ClipPaste.busy }
+    if self.offer == 0u32 { return ClipPaste.no_selection }
+    let mime = self.preferred_mime() else { return ClipPaste.no_acceptable_mime }
+    let pipe = wl_pipe_cloexec()?
+    let rfd = pipe.0
+    let wfd = pipe.1
+    match set_nonblocking(rfd) {
+      .ok(_) {}
+      .err(e) {
+        wl_close_fd(rfd)
+        wl_close_fd(wfd)
+        fail e
+      }
+    }
+    self.paste_result = ClipPasteResult.waiting
+    match conn.wl_data_offer_accept(self.offer, serial, mime) {
+      .ok(_) {}
+      .err(e) {
+        wl_close_fd(rfd)
+        wl_close_fd(wfd)
+        fail e
+      }
+    }
+    match conn.wl_data_offer_receive(self.offer, mime, wfd) {
+      .ok(_) {}
+      .err(e) {
+        wl_close_fd(rfd)
+        wl_close_fd(wfd)
+        fail e
+      }
+    }
+    /* The compositor duplicates wfd to the source; ours must close
+     * so the read side sees EOF when the source is done. */
+    wl_close_fd(wfd)
+    self.pending_read_fd = rfd
+    self.pending_read_offer = self.offer
+    self.pending_read_mime = mime
+    self.pending_read_data = Bytes.empty()
+    self.pending_read_started_ms = monotonic_ms()
+    self.reads_started += 1usize
+    ClipPaste.started
+  }
+
+  /* Discard an in-flight paste read, if any; the terminal outcome
+   * becomes ClipPasteResult.cancelled exactly once. A completed
+   * but untaken text is discarded too, so a caller cancelling on
+   * a focus/target/revision change can never have stale bytes
+   * delivered by a later take_paste. */
+  pub fn cancel_paste(inout self) io -> Unit {
+    if self.pending_read_fd >= 0i32 {
+      self.finish_read(ClipPasteResult.cancelled)
+    } else {
+      self.discard_undelivered_text()
+    }
+  }
+
+  fn complete_read(inout self) io -> Unit {
+    let data = self.pending_read_data
+    if data.len() > CLIP_MAX_BYTES {
+      self.finish_read(ClipPasteResult.too_large)
+      return
+    }
+    if !clip_bytes_valid_text(data) {
+      self.finish_read(ClipPasteResult.invalid_text)
+      return
+    }
+    let text = String.from_bytes(data)
+    self.finish_read(ClipPasteResult.text(value: text))
+  }
+
+  /* Nonblocking transfer service with a 0 ms poll: writes as much
+   * of each pending source payload as the reader accepts (EAGAIN
+   * keeps the entry, EPIPE/other errors drop it) and reads bounded
+   * chunks of a pending paste. Entries older than
+   * CLIP_TRANSFER_TIMEOUT_MS are closed and counted expired. Call
+   * from every event-loop iteration while a transfer may pend. */
+  pub fn service_transfers(inout self) io -> Unit {
+    if !self.pending_writes.is_empty() {
+      self.ensure_pipe_safe()
+      if !self.pipe_safe { self.close_pending_writes() }
+    }
+    let now = monotonic_ms()
+    var alive: List[ClipPendingWrite] = List.empty()
+    var wi = 0usize
+    while wi < self.pending_writes.len() {
+      var w = self.pending_writes[wi]
+      var keep = true
+      if now >= w.started_ms && now - w.started_ms > CLIP_TRANSFER_TIMEOUT_MS {
+        wl_close_fd(w.fd)
+        self.expired_transfers += 1usize
+        keep = false
+      } else if w.offset >= self.source_text.len() {
+        wl_close_fd(w.fd)
+        keep = false
+      } else {
+        match poll_fd(w.fd, POLLOUT, 0i32) {
+          .ok(rev) {
+            if (rev & (POLLOUT | POLLHUP | POLLERR)) != 0u16 {
+              match write_fd(w.fd, self.source_text, w.offset) {
+                .ok(n) {
+                  if n == 0usize {
+                    keep = true
+                  } else {
+                    w.offset += n
+                    if w.offset >= self.source_text.len() {
+                      wl_close_fd(w.fd)
+                      keep = false
+                    }
+                  }
+                }
+                .err(e) {
+                  if e.code == 11 || e.code == 4 {
+                    keep = true
+                  } else {
+                    wl_close_fd(w.fd)
+                    self.write_errors += 1usize
+                    keep = false
+                  }
+                }
+              }
+            }
+          }
+          .err(e) {
+            if e.code == 4 {
+              // EINTR: keep the entry for the next service pass.
+              keep = true
+            } else {
+              wl_close_fd(w.fd)
+              self.write_errors += 1usize
+              keep = false
+            }
+          }
+        }
+      }
+      if keep { alive.push(w) }
+      wi += 1usize
+    }
+    self.pending_writes = alive
+
+    if self.pending_read_fd < 0i32 { return }
+    // Defense in depth: never read paste bytes without keyboard
+    // focus, even if a caller services transfers directly between
+    // the leave dispatch and its own target check.
+    if !self.keyboard_focused {
+      self.finish_read(ClipPasteResult.cancelled)
+      return
+    }
+    if now >= self.pending_read_started_ms && now - self.pending_read_started_ms > CLIP_TRANSFER_TIMEOUT_MS {
+      self.expired_transfers += 1usize
+      self.finish_read(ClipPasteResult.cancelled)
+      return
+    }
+    var chunks = 0usize
+    while chunks < CLIP_READ_CHUNKS_PER_SERVICE && self.pending_read_fd >= 0i32 {
+      chunks += 1usize
+      match poll_fd(self.pending_read_fd, POLLIN, 0i32) {
+        .ok(rev) {
+          if rev == 0u16 { break }
+          if (rev & (POLLIN | POLLHUP | POLLERR)) == 0u16 { break }
+        }
+        .err(e) {
+          if e.code == 4 {
+            break
+          }
+          self.finish_read(ClipPasteResult.failed)
+          break
+        }
+      }
+      var scratch = Bytes.filled(CLIP_READ_CHUNK, 0u8)
+      match read_fd(self.pending_read_fd, inout scratch, 0usize, CLIP_READ_CHUNK) {
+        .ok(n) {
+          if n == 0usize {
+            self.complete_read()
+            break
+          }
+          var bi = 0usize
+          while bi < n {
+            self.pending_read_data.push(scratch[bi])
+            bi += 1usize
+          }
+          if self.pending_read_data.len() > CLIP_MAX_BYTES {
+            self.finish_read(ClipPasteResult.too_large)
+            break
+          }
+        }
+        .err(e) {
+          if e.code == 11 || e.code == 4 {
+            // EAGAIN: no bytes yet. EINTR: interrupted, retry on
+            // the next service pass rather than failing the paste.
+            break
+          }
+          self.finish_read(ClipPasteResult.failed)
+          break
+        }
+      }
+    }
+  }
+
+  /* Service transfers, then consume the paste outcome: a terminal
+   * result is returned exactly once, everything else is waiting. */
+  pub fn take_paste(inout self) io -> ClipPasteResult {
+    self.service_transfers()
+    let r = self.paste_result
+    self.paste_result = ClipPasteResult.waiting
+    r
+  }
+
+  fn clear_source(inout self, inout conn: WlConnection) io -> Unit {
+    self.close_pending_writes()
+    let old = self.source
+    self.source = 0u32
+    self.source_text = Bytes.empty()
+    if old != 0u32 { self.retired_source = old }
+    self.destroy_source_best_effort(inout conn, old)
+  }
+
+  /* Feed one received message. Returns true when the message belongs
+   * to the clipboard device, the current/incoming offer, or our
+   * source. The fd of a source.send event is always taken from the
+   * connection queue (before parsing) or closed, so a malformed
+   * event can never shift the ancillary queue for later messages.
+   * Drag-and-drop is rejected: the DnD offer is destroyed at once. */
+  pub fn handle_message(inout self, inout conn: WlConnection, ref msg: WlMessage) io -> Bool {
+    let id = msg.header.object_id
+    let op = msg.header.opcode
+    if self.device != 0u32 && id == self.device {
+      if op == WL_DATA_DEVICE_DATA_OFFER {
+        var r = WlBufReader.from_bytes(msg.payload)
+        let new_id = r.read_new_id() else {
+          self.invalid_messages += 1usize
+          return true
+        }
+        if self.incoming_offer != 0u32 && self.incoming_offer != new_id {
+          let stale = self.incoming_offer
+          self.destroy_offer_best_effort(inout conn, stale)
+        }
+        self.incoming_offer = new_id
+        self.incoming_mimes = List.empty()
+        return true
+      }
+      if op == WL_DATA_DEVICE_SELECTION {
+        var r = WlBufReader.from_bytes(msg.payload)
+        let chosen = r.read_object() else {
+          self.invalid_messages += 1usize
+          return true
+        }
+        if self.pending_read_fd >= 0i32 {
+          self.finish_read(ClipPasteResult.cancelled)
+        } else {
+          self.discard_undelivered_text()
+        }
+        let old = self.offer
+        if chosen == self.incoming_offer && chosen != 0u32 {
+          self.offer = chosen
+          self.offer_mimes = self.incoming_mimes
+        } else if chosen != 0u32 && chosen == old {
+          self.offer = chosen
+        } else if chosen != 0u32 {
+          self.offer = chosen
+          self.offer_mimes = List.empty()
+        } else {
+          self.offer = 0u32
+          self.offer_mimes = List.empty()
+        }
+        self.incoming_offer = 0u32
+        self.incoming_mimes = List.empty()
+        if old != 0u32 && old != self.offer {
+          self.destroy_offer_best_effort(inout conn, old)
+        }
+        return true
+      }
+      if op == CLIP_DEVICE_ENTER {
+        var r = WlBufReader.from_bytes(msg.payload)
+        let _ = r.read_u32() else { return true }
+        let _surface = r.read_object() else { return true }
+        let _x = r.read_fixed() else { return true }
+        let _y = r.read_fixed() else { return true }
+        let offer_id = r.read_object() else { return true }
+        if offer_id != 0u32 {
+          self.dnd_offer = offer_id
+          self.destroy_offer_best_effort(inout conn, offer_id)
+          self.dnd_offer = 0u32
+          if self.incoming_offer == offer_id {
+            self.incoming_offer = 0u32
+            self.incoming_mimes = List.empty()
+          }
+        }
+        return true
+      }
+      if op == CLIP_DEVICE_LEAVE || op == CLIP_DEVICE_DROP || op == CLIP_DEVICE_MOTION {
+        if self.dnd_offer != 0u32 {
+          let stale = self.dnd_offer
+          self.dnd_offer = 0u32
+          self.destroy_offer_best_effort(inout conn, stale)
+        }
+        return true
+      }
+      return true
+    }
+    if id != 0u32 && (id == self.offer || id == self.incoming_offer) {
+      if op == WL_DATA_OFFER_OFFER {
+        var r = WlBufReader.from_bytes(msg.payload)
+        let mime = r.read_string() else {
+          self.invalid_messages += 1usize
+          return true
+        }
+        if id == self.incoming_offer {
+          self.incoming_mimes = clip_remember_mime(self.incoming_mimes, mime)
+        } else {
+          self.offer_mimes = clip_remember_mime(self.offer_mimes, mime)
+        }
+        return true
+      }
+      /* source_actions / action (v3+) and anything else: ignore. */
+      return true
+    }
+    if self.retired_source != 0u32 && id == self.retired_source && id != self.source {
+      // A send queued for a source we have since replaced or
+      // destroyed still carries its pipe fd in wire order. Take
+      // and close it (before any payload parsing) or it would be
+      // mistaken for the next fd-carrying event's descriptor.
+      if op == WL_DATA_SOURCE_SEND {
+        match conn.take_fd() {
+          .ok(fd) { wl_close_fd(fd) }
+          .err(_) { self.invalid_messages += 1usize }
+        }
+        self.dropped_sends += 1usize
+      }
+      return true
+    }
+    if self.source != 0u32 && id == self.source {
+      if op == WL_DATA_SOURCE_TARGET {
+        return true
+      }
+      if op == WL_DATA_SOURCE_SEND {
+        /* Take the fd first: it sits in the connection ancillary
+         * queue regardless of payload validity. */
+        match conn.take_fd() {
+          .ok(fd) {
+            var r = WlBufReader.from_bytes(msg.payload)
+            let mime = r.read_string() else {
+              wl_close_fd(fd)
+              self.dropped_sends += 1usize
+              return true
+            }
+            let acceptable = clip_mime_acceptable(mime) && !self.source_text.is_empty() && self.pending_writes.len() < CLIP_MAX_PENDING_WRITES
+            if !acceptable {
+              wl_close_fd(fd)
+              self.dropped_sends += 1usize
+              return true
+            }
+            match set_nonblocking(fd) {
+              .ok(_) {
+                self.pending_writes.push(ClipPendingWrite(fd: fd, offset: 0usize, started_ms: monotonic_ms()))
+              }
+              .err(_) {
+                wl_close_fd(fd)
+                self.dropped_sends += 1usize
+              }
+            }
+          }
+          .err(_) {
+            self.invalid_messages += 1usize
+          }
+        }
+        return true
+      }
+      if op == WL_DATA_SOURCE_CANCELLED {
+        self.clear_source(inout conn)
+        return true
+      }
+      return true
+    }
+    false
+  }
+
+  /* Destroy our objects and close every pending fd. Best effort:
+   * transport errors are ignored so shutdown is safe during window
+   * close. The manager object itself is abandoned (no destroy
+   * request exists before wl_data_device_manager v4). */
+  pub fn shutdown(inout self, inout conn: WlConnection) io -> Unit {
+    if self.pending_read_fd >= 0i32 {
+      wl_close_fd(self.pending_read_fd)
+      self.pending_read_fd = -1i32
+    }
+    self.pending_read_offer = 0u32
+    self.pending_read_mime = ""
+    self.pending_read_data = Bytes.empty()
+    self.close_pending_writes()
+    let src = self.source
+    self.source = 0u32
+    self.source_text = Bytes.empty()
+    if src != 0u32 { self.retired_source = src }
+    self.destroy_source_best_effort(inout conn, src)
+    let off = self.offer
+    self.offer = 0u32
+    self.offer_mimes = List.empty()
+    self.destroy_offer_best_effort(inout conn, off)
+    let inc = self.incoming_offer
+    self.incoming_offer = 0u32
+    self.incoming_mimes = List.empty()
+    if inc != 0u32 && inc != off {
+      self.destroy_offer_best_effort(inout conn, inc)
+    }
+    let dnd = self.dnd_offer
+    self.dnd_offer = 0u32
+    if dnd != 0u32 && dnd != off && dnd != inc {
+      self.destroy_offer_best_effort(inout conn, dnd)
+    }
+    if self.device != 0u32 && self.bound_version >= 2u32 {
+      match clip_encode_device_release(self.device) {
+        .ok(msg) { self.send_best_effort(inout conn, ref msg) }
+        .err(_) {}
+      }
+    }
+    self.device = 0u32
+    self.manager = 0u32
+    self.bound_version = 0u32
+    self.keyboard_focused = false
+    self.last_serial = 0u32
+    self.paste_result = ClipPasteResult.waiting
+  }
+}
+
+/* ---------- deterministic mock-compositor conformance tests ---------- */
+
+fn mock_pair() io fails IoError -> (WlConnection, WlConnection) {
+  let pair = UnixStream.pair()?
+  let (a, b) = pair
+  let client = WlConnection.from_stream(a, false)
+  let server = WlConnection.from_stream(b, true)
+  (client, server)
+}
+
+/* Mock compositor senders mirroring the wl_data_device XML. */
+fn mock_send(inout server: WlConnection, object: U32, op: U16, build: List[String]) io fails IoError -> Unit {
+  var w = WlBufWriter.new(object, op)
+  var i = 0usize
+  while i < build.len() {
+    let kind = build[i]
+    if kind == "mime" {
+      w.put_string(build[i + 1usize])?
+      i += 2usize
+    } else if kind == "obj" {
+      w.put_object(parse_u32(build[i + 1usize]))?
+      i += 2usize
+    } else if kind == "new" {
+      w.put_new_id(parse_u32(build[i + 1usize]))?
+      i += 2usize
+    } else if kind == "num" {
+      w.put_u32(parse_u32(build[i + 1usize]))?
+      i += 2usize
+    } else {
+      w.put_fixed(parse_i32(build[i + 1usize]))?
+      i += 2usize
+    }
+  }
+  let msg = w.finish()?
+  server.send_message(msg)?
+}
+
+fn parse_u32(s: String) -> U32 {
+  to_u32(s.parse_int() else 0)
+}
+
+fn parse_i32(s: String) -> I32 {
+  to_i32(s.parse_int() else 0)
+}
+
+fn mock_recv(inout server: WlConnection) io fails IoError -> WlMessage {
+  server.recv_message()?
+}
+
+fn mock_bind(inout client: WlConnection, inout server: WlConnection, inout clip: WaylandClipboard) io fails IoError -> Unit {
+  clip.bind_manager(inout client, 2u32, 7u32, 3u32, 3u32)?
+  assert clip.bound_version == 2u32
+  let bind_msg = mock_recv(inout server)?
+  var br = WlBufReader.from_bytes(bind_msg.payload)
+  assert br.read_u32()? == 7u32
+  assert br.read_string()? == CLIP_IFACE_MANAGER
+  assert br.read_u32()? == 2u32
+  assert br.read_new_id()? == clip.manager
+  let dev_msg = mock_recv(inout server)?
+  assert dev_msg.header.object_id == clip.manager
+  assert dev_msg.header.opcode == WL_DATA_DEVICE_MANAGER_GET_DATA_DEVICE
+  var dr = WlBufReader.from_bytes(dev_msg.payload)
+  assert dr.read_new_id()? == clip.device
+  assert dr.read_object()? == 3u32
+}
+
+fn mock_client_handle(inout client: WlConnection, inout clip: WaylandClipboard) io fails IoError -> Bool {
+  let msg = client.recv_message()?
+  clip.handle_message(inout client, ref msg)
+}
+
+fn mock_send_source_send(inout server: WlConnection, source: U32, mime: String, inout read_fd_out: I32) io fails IoError -> Unit {
+  let pipe = wl_pipe_cloexec()?
+  let rfd = pipe.0
+  let wfd = pipe.1
+  set_nonblocking(rfd)?
+  var w = WlBufWriter.new(source, WL_DATA_SOURCE_SEND)
+  w.put_string(mime)?
+  let msg = w.finish()?
+  let raw = msg.encode()?
+  var fds: List[I32] = List.empty()
+  fds.push(wfd)
+  server.send_raw(raw, fds)?
+  wl_close_fd(wfd)
+  read_fd_out = rfd
+}
+
+fn mock_read_all(fd: I32) io fails IoError -> String {
+  var out = Bytes.empty()
+  var guard = 0
+  while guard < 100 {
+    guard += 1
+    match poll_fd(fd, POLLIN, 100i32) {
+      .ok(rev) {
+        if rev == 0u16 { break }
+      }
+      .err(_) { break }
+    }
+    var scratch = Bytes.filled(4096usize, 0u8)
+    match read_fd(fd, inout scratch, 0usize, 4096usize) {
+      .ok(n) {
+        if n == 0usize { break }
+        var i = 0usize
+        while i < n {
+          out.push(scratch[i])
+          i += 1usize
+        }
+      }
+      .err(e) {
+        if e.code == 11 { continue }
+        fail e
+      }
+    }
+  }
+  String.from_bytes(out)
+}
+
+fn mock_write_all(fd: I32, data: Bytes) io fails IoError -> Unit {
+  set_nonblocking(fd)?
+  var off = 0usize
+  var guard = 0
+  while off < data.len() && guard < 10000 {
+    guard += 1
+    match write_fd(fd, data, off) {
+      .ok(n) {
+        if n == 0usize {
+          let _ = poll_fd(fd, POLLOUT, 10i32)
+        } else {
+          off += n
+        }
+      }
+      .err(e) {
+        if e.code == 11 || e.code == 4 {
+          let _ = poll_fd(fd, POLLOUT, 10i32)
+        } else {
+          fail e
+        }
+      }
+    }
+  }
+  assert off == data.len()
+}
+
+test "clipboard request encoders follow XML opcodes" {
+  let od = clip_encode_offer_destroy(9u32) else panic("offer destroy")
+  assert od.header.object_id == 9u32 && od.header.opcode == WL_DATA_OFFER_DESTROY
+  assert od.payload.is_empty()
+  let sd = clip_encode_source_destroy(10u32) else panic("source destroy")
+  assert sd.header.object_id == 10u32 && sd.header.opcode == WL_DATA_SOURCE_DESTROY
+  assert sd.payload.is_empty()
+  let rel = clip_encode_device_release(11u32) else panic("release")
+  assert rel.header.object_id == 11u32 && rel.header.opcode == WL_DATA_DEVICE_RELEASE
+  assert rel.payload.is_empty()
+  assert CLIP_MAX_BYTES == 1048576usize
+  assert clip_mime_acceptable("text/plain;charset=utf-8")
+  assert clip_mime_acceptable("TEXT/PLAIN")
+  assert clip_mime_acceptable("UTF8_STRING")
+  assert !clip_mime_acceptable("image/png")
+  assert !clip_mime_acceptable("text/plain;charset=iso-8859-1")
+}
+
+test "clipboard text validation rejects nul, invalid and overlong utf8" {
+  let empty = Bytes.empty()
+  assert clip_bytes_valid_text(empty)
+  var jp = Bytes.empty()
+  jp.push(230u8)
+  jp.push(156u8)
+  jp.push(184u8)
+  assert clip_bytes_valid_text(jp)
+  var nul = Bytes.empty()
+  nul.push(97u8)
+  nul.push(0u8)
+  nul.push(98u8)
+  assert !clip_bytes_valid_text(nul)
+  var bad = Bytes.empty()
+  bad.push(255u8)
+  assert !clip_bytes_valid_text(bad)
+  var overlong = Bytes.empty()
+  overlong.push(192u8)
+  overlong.push(175u8)
+  assert !clip_bytes_valid_text(overlong)
+  var surrogate = Bytes.empty()
+  surrogate.push(237u8)
+  surrogate.push(160u8)
+  surrogate.push(128u8)
+  assert !clip_bytes_valid_text(surrogate)
+  var stray = Bytes.empty()
+  stray.push(128u8)
+  assert !clip_bytes_valid_text(stray)
+}
+
+test "clipboard copy wire sequence source send and cancellation" {
+  let pair = mock_pair() else panic("pair")
+  let (client_conn, server_conn) = pair
+  var client = client_conn
+  var server = server_conn
+  var clip = wlclip_new()
+  mock_bind(inout client, inout server, inout clip) else panic("bind")
+  clip.note_keyboard_enter(42u32)
+  let status = clip.copy_text(inout client, "hello", 42u32) else panic("copy")
+  match status {
+    .copied {}
+    .cleared { assert false }
+    .unavailable { assert false }
+    .needs_focus { assert false }
+    .stale_gesture { assert false }
+    .too_large { assert false }
+    .invalid_text { assert false }
+    .no_selection { assert false }
+    .secret { assert false }
+  }
+  let source = clip.source
+  assert source != 0u32
+  let create_msg = mock_recv(inout server) else panic("recv create")
+  assert create_msg.header.object_id == clip.manager
+  assert create_msg.header.opcode == WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE
+  var cr = WlBufReader.from_bytes(create_msg.payload)
+  assert (cr.read_new_id() else panic("source id")) == source
+  let offer_msg = mock_recv(inout server) else panic("recv offer")
+  assert offer_msg.header.object_id == source && offer_msg.header.opcode == WL_DATA_SOURCE_OFFER
+  var orr = WlBufReader.from_bytes(offer_msg.payload)
+  assert (orr.read_string() else panic("mime")) == CLIP_MIME_UTF8
+  let set_msg = mock_recv(inout server) else panic("recv set selection")
+  assert set_msg.header.object_id == clip.device
+  assert set_msg.header.opcode == WL_DATA_DEVICE_SET_SELECTION
+  var sr = WlBufReader.from_bytes(set_msg.payload)
+  assert (sr.read_object() else panic("set source")) == source
+  assert (sr.read_u32() else panic("set serial")) == 42u32
+  assert clip.copies_sent == 1usize
+
+  /* Wrong mime: fd is closed at once, nothing is queued. */
+  var junk_read = -1i32
+  mock_send_source_send(inout server, source, "image/png", inout junk_read) else panic("send junk")
+  assert (mock_client_handle(inout client, inout clip) else panic("handle junk"))
+  assert clip.dropped_sends == 1usize
+  assert clip.pending_writes.len() == 0usize
+  let junk_text = mock_read_all(junk_read) else panic("read junk")
+  assert junk_text == ""
+  wl_close_fd(junk_read)
+
+  /* Right mime: bytes are written nonblocking on service. */
+  var read_fd = -1i32
+  mock_send_source_send(inout server, source, CLIP_MIME_UTF8, inout read_fd) else panic("send")
+  assert (mock_client_handle(inout client, inout clip) else panic("handle send"))
+  assert clip.pending_writes.len() == 1usize
+  clip.service_transfers()
+  assert clip.pending_writes.len() == 0usize
+  let read_text = mock_read_all(read_fd) else panic("read hello")
+  assert read_text == "hello"
+  wl_close_fd(read_fd)
+
+  /* Second copy installs a new source, then destroys the old one. */
+  let status2 = clip.copy_text(inout client, "second", 42u32) else panic("copy2")
+  match status2 {
+    .copied {}
+    _ { assert false }
+  }
+  let _c2 = mock_recv(inout server) else panic("recv create2")
+  let _o2 = mock_recv(inout server) else panic("recv offer2")
+  let _s2 = mock_recv(inout server) else panic("recv set2")
+  let destroy_old = mock_recv(inout server) else panic("recv destroy old")
+  assert destroy_old.header.object_id == source
+  assert destroy_old.header.opcode == WL_DATA_SOURCE_DESTROY
+  let source2 = clip.source
+  assert source2 != source
+
+  /* A late send for the retired first source still carries its
+   * fd: it must be taken and closed, not left to be mistaken for
+   * the next send's descriptor. */
+  assert clip.retired_source == source
+  var stale_read = -1i32
+  mock_send_source_send(inout server, source, CLIP_MIME_UTF8, inout stale_read) else panic("send stale")
+  assert (mock_client_handle(inout client, inout clip) else panic("handle stale"))
+  assert clip.dropped_sends == 2usize
+  assert clip.pending_writes.len() == 0usize
+  let stale_text = mock_read_all(stale_read) else panic("read stale")
+  assert stale_text == ""
+  wl_close_fd(stale_read)
+  /* The current source's send then gets its own fd and payload. */
+  var read2 = -1i32
+  mock_send_source_send(inout server, source2, CLIP_MIME_UTF8, inout read2) else panic("send2")
+  assert (mock_client_handle(inout client, inout clip) else panic("handle send2"))
+  clip.service_transfers()
+  let read2_text = mock_read_all(read2) else panic("read second")
+  assert read2_text == "second"
+  wl_close_fd(read2)
+
+  /* Cancellation clears the source and destroys it. */
+  mock_send(inout server, source2, WL_DATA_SOURCE_CANCELLED, List.empty()) else panic("cancel send")
+  assert (mock_client_handle(inout client, inout clip) else panic("handle cancel"))
+  assert clip.source == 0u32
+  assert clip.source_text.is_empty()
+  let destroy2 = mock_recv(inout server) else panic("recv destroy2")
+  assert destroy2.header.object_id == source2
+  assert destroy2.header.opcode == WL_DATA_SOURCE_DESTROY
+  clip.shutdown(inout client)
+}
+
+test "clipboard copy rejects stale gesture blur and oversize silently" {
+  let pair = mock_pair() else panic("pair")
+  let (client_conn, server_conn) = pair
+  var client = client_conn
+  var server = server_conn
+  var clip = wlclip_new()
+  mock_bind(inout client, inout server, inout clip) else panic("bind")
+  /* No focus yet. */
+  match clip.copy_text(inout client, "x", 42u32) {
+    .ok(.needs_focus) {}
+    .ok(_) { assert false }
+    .err(_) { assert false }
+  }
+  clip.note_keyboard_enter(42u32)
+  /* Stale serial. */
+  match clip.copy_text(inout client, "x", 41u32) {
+    .ok(.stale_gesture) {}
+    .ok(_) { assert false }
+    .err(_) { assert false }
+  }
+  /* Zero serial. */
+  match clip.copy_text(inout client, "x", 0u32) {
+    .ok(.stale_gesture) {}
+    .ok(_) { assert false }
+    .err(_) { assert false }
+  }
+  /* Oversize: one byte over the cap. */
+  var big = ""
+  var i = 0usize
+  while i < CLIP_MAX_BYTES + 1usize {
+    big += "a"
+    i += 1usize
+  }
+  match clip.copy_text(inout client, big, 42u32) {
+    .ok(.too_large) {}
+    .ok(_) { assert false }
+    .err(_) { assert false }
+  }
+  /* Embedded NUL. */
+  var with_nul = "ab"
+  with_nul += String.from_byte(0u8)
+  match clip.copy_text(inout client, with_nul, 42u32) {
+    .ok(.invalid_text) {}
+    .ok(_) { assert false }
+    .err(_) { assert false }
+  }
+  /* Focus loss blocks even the current serial. */
+  clip.note_keyboard_leave()
+  match clip.copy_text(inout client, "x", 42u32) {
+    .ok(.needs_focus) {}
+    .ok(_) { assert false }
+    .err(_) { assert false }
+  }
+  /* None of the rejections may have produced wire traffic. */
+  let ready = poll_fd(server.stream.fd, POLLIN, 0i32) else panic("poll")
+  assert ready == 0u16
+  assert clip.source == 0u32
+  assert clip.copies_sent == 0usize
+  clip.shutdown(inout client)
+}
+
+fn mock_offer(client_device: U32, inout server: WlConnection, mimes: List[String]) io fails IoError -> U32 {
+  let offer = server.alloc_id()?
+  mock_send(inout server, client_device, WL_DATA_DEVICE_DATA_OFFER, ["new", "{offer}"])?
+  var i = 0usize
+  while i < mimes.len() {
+    mock_send(inout server, offer, WL_DATA_OFFER_OFFER, ["mime", mimes[i]])?
+    i += 1usize
+  }
+  mock_send(inout server, client_device, WL_DATA_DEVICE_SELECTION, ["obj", "{offer}"])?
+  offer
+}
+
+test "clipboard paste wire sequence delivers text and rejects busy" {
+  let pair = mock_pair() else panic("pair")
+  let (client_conn, server_conn) = pair
+  var client = client_conn
+  var server = server_conn
+  var clip = wlclip_new()
+  mock_bind(inout client, inout server, inout clip) else panic("bind")
+  clip.note_keyboard_enter(99u32)
+  let offer = mock_offer(clip.device, inout server, ["image/png", CLIP_MIME_UTF8]) else panic("offer")
+  var handled = 0
+  while handled < 4 {
+    assert (mock_client_handle(inout client, inout clip) else panic("handle offer"))
+    handled += 1
+  }
+  assert clip.offer == offer
+  match clip.preferred_mime() {
+    .some(m) { assert m == CLIP_MIME_UTF8 }
+    .none { assert false }
+  }
+  /* Stale serial starts nothing. */
+  match clip.request_paste(inout client, 98u32) {
+    .ok(.stale_gesture) {}
+    .ok(_) { assert false }
+    .err(_) { assert false }
+  }
+  match clip.request_paste(inout client, 99u32) {
+    .ok(.started) {}
+    .ok(_) { assert false }
+    .err(_) { assert false }
+  }
+  /* Second request while in flight is busy. */
+  match clip.request_paste(inout client, 99u32) {
+    .ok(.busy) {}
+    .ok(_) { assert false }
+    .err(_) { assert false }
+  }
+  let accept_msg = mock_recv(inout server) else panic("recv accept")
+  assert accept_msg.header.object_id == offer
+  assert accept_msg.header.opcode == 0u16
+  var ar = WlBufReader.from_bytes(accept_msg.payload)
+  assert (ar.read_u32() else panic("accept serial")) == 99u32
+  assert (ar.read_string() else panic("accept mime")) == CLIP_MIME_UTF8
+  let recv_msg = mock_recv(inout server) else panic("recv receive")
+  assert recv_msg.header.object_id == offer
+  assert recv_msg.header.opcode == 1u16
+  var rr = WlBufReader.from_bytes(recv_msg.payload)
+  assert (rr.read_string() else panic("receive mime")) == CLIP_MIME_UTF8
+  let write_fd = server.take_fd() else panic("take write fd")
+  mock_write_all(write_fd, Bytes.from_string("pasted!")) else panic("write pasted")
+  wl_close_fd(write_fd)
+  match clip.take_paste() {
+    .text(value: t) { assert t == "pasted!" }
+    _ { assert false }
+  }
+  assert clip.pending_read_fd == -1i32
+  /* Terminal result is consumed exactly once. */
+  match clip.take_paste() {
+    .waiting {}
+    _ { assert false }
+  }
+
+  /* A completed-but-untaken text is discarded by an explicit
+   * cancel (stale target/revision) and by focus loss, never
+   * delivered late. */
+  match clip.request_paste(inout client, 99u32) {
+    .ok(.started) {}
+    _ { assert false }
+  }
+  let _a2 = mock_recv(inout server) else panic("recv accept2")
+  let _r2 = mock_recv(inout server) else panic("recv receive2")
+  let wfd2 = server.take_fd() else panic("take fd2")
+  mock_write_all(wfd2, Bytes.from_string("late-cello")) else panic("write late")
+  wl_close_fd(wfd2)
+  var spins2 = 0
+  var completed2 = false
+  while spins2 < 200 && !completed2 {
+    spins2 += 1
+    clip.service_transfers()
+    match clip.paste_result {
+      .text(value: _) { completed2 = true }
+      _ {}
+    }
+  }
+  assert completed2
+  clip.cancel_paste()
+  match clip.take_paste() {
+    .cancelled {}
+    _ { assert false }
+  }
+  match clip.request_paste(inout client, 99u32) {
+    .ok(.started) {}
+    _ { assert false }
+  }
+  let _a3 = mock_recv(inout server) else panic("recv accept3")
+  let _r3 = mock_recv(inout server) else panic("recv receive3")
+  let wfd3 = server.take_fd() else panic("take fd3")
+  mock_write_all(wfd3, Bytes.from_string("blur-me")) else panic("write blur")
+  wl_close_fd(wfd3)
+  var spins3 = 0
+  var completed3 = false
+  while spins3 < 200 && !completed3 {
+    spins3 += 1
+    clip.service_transfers()
+    match clip.paste_result {
+      .text(value: _) { completed3 = true }
+      _ {}
+    }
+  }
+  assert completed3
+  clip.note_keyboard_leave()
+  match clip.take_paste() {
+    .cancelled {}
+    _ { assert false }
+  }
+  clip.shutdown(inout client)
+}
+
+test "clipboard paste discards invalid utf8 and oversize reads" {
+  let pair = mock_pair() else panic("pair")
+  let (client_conn, server_conn) = pair
+  var client = client_conn
+  var server = server_conn
+  var clip = wlclip_new()
+  mock_bind(inout client, inout server, inout clip) else panic("bind")
+  clip.note_keyboard_enter(7u32)
+
+  /* Invalid UTF-8 payload is discarded, not delivered. */
+  let offer1 = mock_offer(clip.device, inout server, [CLIP_MIME_PLAIN]) else panic("offer1")
+  var h1 = 0
+  while h1 < 3 {
+    assert (mock_client_handle(inout client, inout clip) else panic("handle1"))
+    h1 += 1
+  }
+  assert clip.offer == offer1
+  match clip.request_paste(inout client, 7u32) {
+    .ok(.started) {}
+    _ { assert false }
+  }
+  let _a1 = mock_recv(inout server) else panic("recv accept1")
+  let _r1 = mock_recv(inout server) else panic("recv receive1")
+  let wfd1 = server.take_fd() else panic("take fd1")
+  var bad = Bytes.empty()
+  bad.push(255u8)
+  bad.push(65u8)
+  mock_write_all(wfd1, bad) else panic("write bad")
+  wl_close_fd(wfd1)
+  match clip.take_paste() {
+    .invalid_text {}
+    _ { assert false }
+  }
+  assert clip.pending_read_fd == -1i32
+
+  /* Oversize payload aborts at the cap and closes the read end. */
+  let offer2 = mock_offer(clip.device, inout server, [CLIP_MIME_UTF8]) else panic("offer2")
+  var h2 = 0
+  while h2 < 3 {
+    assert (mock_client_handle(inout client, inout clip) else panic("handle2"))
+    h2 += 1
+  }
+  assert clip.offer == offer2
+  /* Replacing the offer destroyed the previous one. */
+  let destroy1 = mock_recv(inout server) else panic("recv destroy1")
+  assert destroy1.header.object_id == offer1
+  assert destroy1.header.opcode == WL_DATA_OFFER_DESTROY
+  match clip.request_paste(inout client, 7u32) {
+    .ok(.started) {}
+    _ { assert false }
+  }
+  let _a2 = mock_recv(inout server) else panic("recv accept2")
+  let _r2 = mock_recv(inout server) else panic("recv receive2")
+  let wfd2 = server.take_fd() else panic("take fd2")
+  var big = Bytes.empty()
+  var i = 0usize
+  while i < CLIP_MAX_BYTES + 16usize {
+    big.push(66u8)
+    i += 1usize
+  }
+  /* Interleave writes with client reads: the pipe buffer is far
+   * smaller than the payload, so a blind write-all would stall. */
+  let _nb = set_nonblocking(wfd2)
+  var woff = 0usize
+  var wguard = 0
+  while woff < big.len() && wguard < 10000 {
+    wguard += 1
+    clip.service_transfers()
+    match write_fd(wfd2, big, woff) {
+      .ok(n) {
+        if n == 0usize {
+          let _ = poll_fd(wfd2, POLLOUT, 10i32)
+        } else {
+          woff += n
+        }
+      }
+      .err(e) {
+        if e.code == 11 || e.code == 4 {
+          let _ = poll_fd(wfd2, POLLOUT, 10i32)
+        } else {
+          /* EPIPE: the client hit the cap and closed its read end
+           * (SIGPIPE is ignored, so this is a plain error). */
+          woff = big.len()
+        }
+      }
+    }
+  }
+  wl_close_fd(wfd2)
+  var spins = 0
+  var too_large = false
+  while spins < 200 && !too_large {
+    spins += 1
+    match clip.take_paste() {
+      .too_large { too_large = true }
+      .waiting {}
+      _ { assert false }
+    }
+  }
+  assert too_large
+  assert clip.pending_read_fd == -1i32
+  clip.shutdown(inout client)
+}
+
+test "clipboard selection null clears and image only offers cannot paste" {
+  let pair = mock_pair() else panic("pair")
+  let (client_conn, server_conn) = pair
+  var client = client_conn
+  var server = server_conn
+  var clip = wlclip_new()
+  mock_bind(inout client, inout server, inout clip) else panic("bind")
+  clip.note_keyboard_enter(5u32)
+  /* No selection yet. */
+  match clip.request_paste(inout client, 5u32) {
+    .ok(.no_selection) {}
+    _ { assert false }
+  }
+  let offer = mock_offer(clip.device, inout server, ["image/png"]) else panic("offer")
+  var h = 0
+  while h < 3 {
+    assert (mock_client_handle(inout client, inout clip) else panic("handle"))
+    h += 1
+  }
+  assert clip.offer == offer
+  match clip.request_paste(inout client, 5u32) {
+    .ok(.no_acceptable_mime) {}
+    _ { assert false }
+  }
+  /* Focus loss alone blocks a paste start. */
+  clip.note_keyboard_leave()
+  match clip.request_paste(inout client, 5u32) {
+    .ok(.needs_focus) {}
+    _ { assert false }
+  }
+  clip.note_keyboard_enter(5u32)
+  /* selection(null) clears the offer and destroys it client-side. */
+  let _null_sel = mock_send(inout server, clip.device, WL_DATA_DEVICE_SELECTION, ["obj", "0"])
+  assert (mock_client_handle(inout client, inout clip) else panic("handle null"))
+  assert clip.offer == 0u32
+  let destroy_msg = mock_recv(inout server) else panic("recv destroy")
+  assert destroy_msg.header.object_id == offer
+  assert destroy_msg.header.opcode == WL_DATA_OFFER_DESTROY
+  match clip.request_paste(inout client, 5u32) {
+    .ok(.no_selection) {}
+    _ { assert false }
+  }
+  /* shutdown releases the device at bound v2. */
+  clip.shutdown(inout client)
+  assert clip.device == 0u32 && clip.manager == 0u32
+  let release_msg = mock_recv(inout server) else panic("recv release")
+  assert release_msg.header.opcode == WL_DATA_DEVICE_RELEASE
+}

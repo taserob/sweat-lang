@@ -1,4 +1,8 @@
-"""Sweat Language Index adapter: shared trees as compact, safe one-line kernels.
+"""Sweat 1.1.7 development adapter for Language Index: shared trees as one-line kernels.
+
+The generated source requires the 1.1.7 formatter. Release pins are empty
+until the matching signed toolchain is available. The 1.1.5 submission
+and its pinned source are maintained separately.
 
 Attribution: the 96 shared tree programs and catalogue harness come from
 Language Index (https://github.com/ParkerrDev/language-index); no upstream
@@ -19,7 +23,7 @@ cache read at most three times is inlined as direct ``s.size`` reads (the
 ``ArgView`` parameter is immutable, so the reads are identical and a counted
 loop still snapshots its bound once); caches read more often stay.
 
-Sweat 1.1.5 canonical rewrites (each is generic and rule-checked):
+Canonical rewrites (each is generic and rule-checked):
 
 * Polymorphic short signatures: a text kernel is ``q{index} s = ...``
   (no ``: Arg`` annotation) and the numeric form is ``q{index} n = ...``.
@@ -62,13 +66,16 @@ Sweat 1.1.5 canonical rewrites (each is generic and rule-checked):
   of a kernel) merge into the formatter's ``var a, b`` form. Each name
   stays declared in the same scope, initialized to zero ``Int``.
 
-Sweat 1.1.5 V2 canonical rewrites (each generic and rule-checked):
+V2 canonical rewrites (each generic and rule-checked):
 
 * Direct byte iteration ``for x in s``: a counted loop over ``len(s)``
   whose first statement binds ``x = s[i]`` and which never reads ``i``
   again becomes ``for x in s`` over the remaining body (the tree name
-  ``x`` is kept). When the index is used again it becomes indexed
-  iteration ``for i,x in s`` (compact comma, as in short functions).
+  ``x`` is kept), only when ``x`` is not read after the loop and is
+  never stored to in the remaining body (pattern bindings are
+  loop-scoped and immutable, unlike tree variables). When the index
+  is used again it becomes indexed iteration ``for i,x in s``
+  (compact comma, as in short functions).
   And when a counted loop reads ``i`` solely inside ``s[i]``, every
   ``s[i]`` is replaced by ``i`` itself and the loop becomes
   ``for i in s`` with ``i`` as the byte value (not the index): this is
@@ -85,7 +92,7 @@ Sweat 1.1.5 V2 canonical rewrites (each generic and rule-checked):
   order), and inside one-line short functions every ``var`` list and
   ``for i,x`` comma is compact (``var i,v``, ``for i,x in s``).
 
-Sweat 1.1.5 V3 canonical rewrites (each generic and rule-checked):
+V3 canonical rewrites (each generic and rule-checked):
 
 * Prefix length ``#s``: ``len(s)`` and an inlined ``len(s)`` cache read
   emit as ``#s`` -- on ``ArgView`` this is exactly ``s.size`` (``Int``),
@@ -98,7 +105,7 @@ Sweat 1.1.5 V3 canonical rewrites (each generic and rule-checked):
   ``var name`` initialized it, and the implicit tail returns it, so
   every assignment, ``return`` and read keeps its meaning.
 
-Sweat 1.1.5 V6 canonical rewrites (each generic and rule-checked):
+V6 canonical rewrites (each generic and rule-checked):
 
 * Reduction expressions: a top-level accumulator declaration (zero, or
   an entry-safe initializer for ``max``) immediately followed by one
@@ -109,23 +116,56 @@ Sweat 1.1.5 V6 canonical rewrites (each generic and rule-checked):
   expression ``sum``/``count``/``max(seed)`` with the pre-update body
   statements kept verbatim and the update operand as the tail. The
   accumulator name must have no other store or load anywhere in the
-  kernel, so no iteration, evaluation order, or trap changes: the
-  parser desugars reductions to the same checked loops, compound
-  assignments, and bounds checks.
+  kernel, clause variables must not be read after the loop, a
+  materialized inner accumulator must not be loaded inside its own
+  loop, and a nonzero ``count`` seed of at most one moves to a final
+  add only over one clause with at most ``Int.max`` visits, so no iteration, evaluation order, or
+  trap changes: the parser desugars reductions to the same checked
+  loops, compound assignments, and bounds checks. Substituting a
+  reduction into the return expression is used only when the single
+  accumulator load is evaluated first and unconditionally there;
+  otherwise (multiple reads, or a load behind earlier trapping
+  subexpressions, short-circuit guards, or ternary branches) the
+  reduction is materialized into the accumulator at the loop's own
+  position, where its traps precede the return expression's. Per SPEC 12.4 a reduction guard
+  shields the entire body (preceding statements included), so a guard
+  is emitted only when the original ``if`` wrapped the pre-statements
+  and the update together. When the pre-statements sit outside the
+  update's ``if`` they run every iteration and the predicate folds into
+  the tail instead (``count`` tail = predicate, ``sum`` tail =
+  ``G ? E : 0``); a ``max`` update in that shape folds to ``G ? E : seed``
+  only with an entry-safe seed (V7 below), and any decrement
+  accumulator (``v -= E``: ``init - sum(...)`` reorders the checked
+  subtractions and can miss an overflow trap), stays an ordinary loop.
+  Descending searches keep their original order and early exit: the
+  border kernel's descending search is not reversed into an ascending
+  ``max`` scan (its inner prefix condition becomes an ``all`` test, V7),
+  and an accumulator update
+  followed by trailing body statements is never hoisted ahead of them
+  (that would reorder traps).
 * Ternary conditional: a block ending ``if G { return A } return B``
   (or the ``else`` form) becomes ``return G?A:B``, and
   ``if G { v = A } else { v = B }`` becomes ``v = G?A:B``. The
   condition and branches evaluate in exactly the original order.
 * Checked absolute value: ``if E < 0 { v -= E } else { v += E }``
-  (and the mirrored ``>`` form) becomes ``v += E.abs()``. ``E`` is
-  AST-identical in all three places and is evaluated once, exactly
-  as the checked comparison evaluated it first; ``Int.abs()`` traps
-  on ``Int.min`` exactly like the original subtraction.
+  (and the mirrored ``>`` form) becomes ``v += E.abs()`` only when
+  ``E`` is AST-identical in all three places, evaluates once exactly
+  as the checked comparison evaluated it first, and is provably
+  greater than ``Int.min`` over byte/literal arithmetic (``v -=
+  Int.min`` is in range for ``v < 0``, so ``.abs()`` would otherwise
+  add a trap). For a return of ``x<0?-x:x``, the checked negation
+  itself traps at ``Int.min``, so ``x.abs()`` preserves that trap.
+  Both forms exclude aliases emitted as ``#s``.
+* In an adjacent pair ``x:=E; v+=F(x)`` (also other compound updates),
+  inline an arithmetic temporary with exactly one store and one load
+  only when that load is unconditional and precedes every potentially
+  trapping part of ``F``. The update target must be a simple name.
 * Containment: ``E >= LO && E <= HI`` becomes ``E in LO..=HI`` (and
   ``E >= LO && E < HI`` becomes ``E in LO..HI``) when both comparisons
   share the identical left operand ``E``. The desugaring binds ``E``
   once, so evaluation order, short-circuiting, and every trap are
-  preserved.
+  preserved. A disjunction of equality tests of one name against
+  three or more distinct integer literals becomes ``x in [a, b, c]``.
 * Driver dispatch: kernels are called from one-line short dispatch
   functions ``run_num(k: Int, n: Int) = match k {...}`` and ``run_txt(k: Int, s: ArgView) = match k
   {...}`` instead of two inline matches in ``main``; the catalogue
@@ -138,21 +178,74 @@ Sweat 1.1.5 V6 canonical rewrites (each generic and rule-checked):
   the end of the kernel line), which is exactly the braced statements;
   an ``if`` then-body stops before ``else`` as the grammar requires.
 
-Sweat 1.1.5 V4 canonical rewrites (each generic and rule-checked):
+V7 canonical rewrites (each generic and rule-checked):
+
+* Outside-guard ``max`` tail fold: an accumulator update under a trailing
+  ``if G`` whose pre-statements sit outside the ``if`` (the V6 shape that
+  stayed an ordinary loop for ``max``) becomes the tail ``G ? E : seed``
+  once the caller supplies the reduction seed and it is entry-safe (an
+  in-range literal, ``n``, ``#s``, or ``-literal``; parameters are never
+  assigned in a tree, so the fallback re-evaluates to the same value and
+  cannot trap). The accumulator starts at the seed and ``max`` only
+  raises it, so folding the seed in on guard-false iterations is a no-op;
+  ``E`` is still evaluated only when ``G`` holds, after the
+  pre-statements, exactly as the ``if`` did.
+* Prefix search as ``all`` test: ``j = INIT; while j < B && P { j++ };
+  if j == B { return A }`` in one statement list becomes
+  ``if (all j=INIT..B: P) return A`` when ``INIT <= B`` is structurally
+  proved (identical bounds, signed-literal bounds, a zero start against
+  ``len(s)``, the enclosing counted-loop variable against its own bound,
+  or a literal start against a ``name > lit``/``name >= lit`` conjunct of
+  the enclosing ``while`` test) with no store to the compared names since
+  that loop was entered -- entering a loop body replaces the proof
+  context, so facts from before the loop can never go stale at a
+  backedge. ``j`` is stored only by the declaration and the increment
+  and read only by the three pattern statements, the returned value
+  does not read ``j``, and no reduction occurs in INIT/bound/``P``. The
+  ``all`` clause evaluates INIT then the bound snapshot, exactly the
+  declaration then the first ``while`` test, and evaluates ``P`` for the
+  same indices in the same order until it first fails or the bound is
+  reached; the empty range (``INIT == B``) matches the ``while`` exiting
+  immediately with ``j == B``. The parenthesized reduction test stops
+  the colon tail before the ``return``.
+
+V4 canonical rewrites (each generic and rule-checked):
 
 * Every loop emits the ``for pat = iter`` spelling (``for i=#s``,
   ``for x=s``, ``for i,x=s``, ``for i=1..=n``), the same AST node as
-  ``for pat in iter``, and every short kernel emits a tight ``=``
-  (``q8 n=...`` like ``q0 n->v=...``).
+  ``for pat in iter``. Sweat 1.1.7 ``fmt`` spaces plain short declarations
+  (``q4 n = ...``) and keeps named results attached (``q0 n->v=...``).
 * Named result initializer: when the returned accumulator's first
   top-level binding is a simple entry-safe initializer instead of
   literal zero -- an integer literal, the numeric parameter ``n``, or
-  the length ``#s`` -- and the name is never read before that binding,
+  the length ``#s`` -- and the name is never read or written before it,
   the kernel declares ``->name=init:`` instead of ``->name=``. The
   named variable is bound at entry with exactly that initializer
   (``n`` and ``s`` are never assigned in a kernel tree, and on the
   driver's ``ArgView`` ``#s`` is the ``Int`` ``s.size``), so every
   later assignment, ``return`` and read keeps its meaning.
+
+Further checks for stores, byte loads and reductions:
+
+* Adjacent zero-fill store: ``table[K] = 0`` (literal ``0 <= K <= 256``)
+  immediately after the ``var table[257]`` declaration is dropped. The
+  declaration zero-fills every cell on every call and there is no
+  intervening statement at all -- no rebind, store, or aliasing write
+  can have changed ``table[K]`` -- and a literal in-range index cannot
+  trap. Stores after any intervening statement are kept.
+* Biased byte temp: a counted loop whose first statement binds
+  ``x := s[i] - C`` (or ``+ C``, literal ``0 <= C <= 255``) converts to
+  the indexed/direct byte loop with every remaining load of ``x``
+  replaced by ``elem - C`` (resp. ``elem + C``), under the same gates
+  as the exact ``x := s[i]`` form: ``x`` must never be read after the
+  loop and never stored to/bound/``min=``/``max=``-assigned in the
+  remaining body. The bias on a byte value (0..255) cannot trap, so
+  moving it from the definition point to each use point preserves
+  every trap outcome.
+* A reduction can replace a single, unconditional accumulator load in
+  the following ``return``. Earlier operands must be unable to trap or
+  observe any store made by the loop. Later operands can read the final
+  values of the loop's other variables, except clause bindings.
 
 The driver borrows argv through ``ArgView`` to avoid copying text. An invalid
 or missing selector exits without output. Separate numeric and text loops
@@ -383,9 +476,33 @@ def validate_tree(nodes, task=None):
 
 # --- AST helpers ---
 
+def _children(node):
+    """Walk both Python AST fields and our rewritten namedtuple fields.
+
+    ast.iter_child_nodes silently skips a rewritten statement in a body
+    list, and a rewritten expression in an otherwise ordinary AST node.
+    """
+    if isinstance(node, ast.AST):
+        fields = (value for _, value in ast.iter_fields(node))
+    elif isinstance(node, tuple) and hasattr(node, "_fields"):
+        fields = node
+    else:
+        return
+    for field in fields:
+        for item in field if isinstance(field, list) else (field,):
+            if isinstance(item, ast.AST) or (isinstance(item, tuple) and hasattr(item, "_fields")):
+                yield item
+
+
+def _walk_nodes(node):
+    yield node
+    for child in _children(node):
+        yield from _walk_nodes(child)
+
+
 def _names(n, ctx=None):
     return set() if n is None else {
-        x.id for x in ast.walk(n)
+        x.id for x in _walk_nodes(n)
         if isinstance(x, ast.Name) and (ctx is None or isinstance(x.ctx, ctx))
     }
 
@@ -850,26 +967,6 @@ def _bound_is_len_s(bound, defs):
             and _is_len_s(defs[bound.id][1]))
 
 
-def _deep_nodes(node):
-    if isinstance(node, (ForRange, ByteFor, IndexedFor, MinMaxAssign,
-                         ast.AST)):
-        yield node
-        for child in ast.iter_child_nodes(node):
-            yield from _deep_nodes(child)
-        if isinstance(node, ast.AST):
-            for f in node._fields:
-                v = getattr(node, f)
-                if isinstance(v, tuple) and hasattr(v, "_fields"):
-                    yield from _deep_nodes(v)
-                elif isinstance(v, list):
-                    for item in v:
-                        if isinstance(item, tuple) and hasattr(item, "_fields"):
-                            yield from _deep_nodes(item)
-    elif isinstance(node, (list, tuple)):
-        for child in node:
-            yield from _deep_nodes(child)
-
-
 def _binds_name(node, name):
     if isinstance(node, ForRange) and node.var == name:
         return True
@@ -886,7 +983,7 @@ def _subst_byte(node, var):
             and node.value.id == "s" and isinstance(node.slice, ast.Name) \
             and node.slice.id == var:
         return ast.Name(id=var, ctx=ast.Load())
-    if isinstance(node, (ForRange, ByteFor, IndexedFor, MinMaxAssign)):
+    if isinstance(node, tuple) and hasattr(node, "_fields"):
         return node._replace(**{
             f: _subst_byte(getattr(node, f), var) for f in node._fields})
     if isinstance(node, ast.AST):
@@ -897,11 +994,32 @@ def _subst_byte(node, var):
     return node
 
 
-def _byte_rewrite(var, init, bound, body, defs):
-    """Counted ``len(s)`` loop -> direct byte / indexed loop, when exact."""
+def _byte_rewrite(var, init, bound, body, defs, root=None, while_node=None):
+    """Counted ``len(s)`` loop -> direct byte / indexed loop, when exact.
+
+    The elem-binding form is rejected when ``elem`` is read after the
+    loop (a Sweat pattern binding does not outlive the loop, unlike the
+    tree's function-scoped variable) or stored to anywhere in the
+    remaining body (pattern bindings are immutable, ``E0660``); the
+    counted form is the conservative fallback in both cases."""
     if not (_lit(init, 0) and _bound_is_len_s(bound, defs)):
         return None
     first = body[0] if body else None
+    # Biased first load ``x := s[var] - C`` / ``+ C`` (literal
+    # ``0 <= C <= 255``): treat as the exact load plus a bias. A byte
+    # (0..255) +/- C with |C| <= 255 cannot trap, so substituting
+    # ``elem - C`` (resp. ``+ C``) at the remaining loads preserves
+    # every trap. Only with a root loop to prove ``elem`` is dead
+    # after the loop (the gates below prove it is never stored to).
+    bias = None
+    if (isinstance(first, ast.Assign) and isinstance(first.value, ast.BinOp)
+            and isinstance(first.value.op, (ast.Sub, ast.Add))
+            and isinstance(first.value.left, ast.Subscript)
+            and _lit(first.value.right) and 0 <= first.value.right.value <= 255
+            and root is not None and while_node is not None):
+        bias = (type(first.value.op), first.value.right.value)
+        first = copy.copy(first)
+        first.value = first.value.left
     if (isinstance(first, ast.Assign) and len(first.targets) == 1
             and isinstance(first.targets[0], ast.Name)
             and first.targets[0].id not in ("s", "table", "n", var)
@@ -912,20 +1030,40 @@ def _byte_rewrite(var, init, bound, body, defs):
             and first.value.slice.id == var):
         elem = first.targets[0].id
         rest = body[1:]
+        if root is not None and while_node is not None \
+                and _live_after_loop(root, while_node, elem):
+            return None
+        for st in rest:
+            for x in _walk_nodes(st):
+                if _binds_name(x, elem) \
+                        or (isinstance(x, Reduction)
+                            and elem in {v for c in x.clauses
+                                         for v in _clause_vars(c)}) \
+                        or (isinstance(x, MinMaxAssign)
+                            and isinstance(x.target, ast.Name)
+                            and x.target.id == elem) \
+                        or (isinstance(x, ast.Name) and x.id == elem
+                            and isinstance(x.ctx, ast.Store)):
+                    return None
+        if bias is not None:
+            bop, cval = bias
+            biased = ast.BinOp(left=ast.Name(id=elem, ctx=ast.Load()),
+                               op=bop(), right=ast.Constant(value=cval))
+            rest = [_subst(st, elem, copy.deepcopy(biased)) for st in rest]
         used = any(isinstance(x, ast.Name) and x.id == var
                    and isinstance(x.ctx, ast.Load)
-                   for st in rest for x in _deep_nodes(st))
+                   for st in rest for x in _walk_nodes(st))
         used = used or any(isinstance(x, MinMaxAssign)
                            and isinstance(x.target, ast.Name)
                            and x.target.id == var
-                           for st in rest for x in _deep_nodes(st))
+                           for st in rest for x in _walk_nodes(st))
         if used:
             return IndexedFor(var, elem, rest)
         return ByteFor(elem, rest)
     # `i` read solely as `s[i]`: substitute the byte value for the index.
     bad = False
     for st in body:
-        for x in _deep_nodes(st):
+        for x in _walk_nodes(st):
             if _binds_name(x, var):
                 bad = True
             elif isinstance(x, MinMaxAssign) and isinstance(x.target, ast.Name) \
@@ -937,30 +1075,76 @@ def _byte_rewrite(var, init, bound, body, defs):
     if bad:
         return None
 
-    def loads_ok(node, in_slice=False):
+    def loads_ok(node):
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) \
                 and node.value.id == "s" and isinstance(node.slice, ast.Name) \
                 and node.slice.id == var:
-            return loads_ok(node.value, in_slice)
+            return True
         if isinstance(node, ast.Name) and node.id == var \
                 and isinstance(node.ctx, ast.Load):
-            return in_slice
-        if isinstance(node, (ForRange, ByteFor, IndexedFor, MinMaxAssign,
-                             ast.AST)):
-            return all(loads_ok(c, in_slice) for c in ast.iter_child_nodes(node))
-        return True
+            return False
+        return all(loads_ok(c) for c in _children(node))
 
     if all(loads_ok(st) for st in body):
         return ByteFor(var, _subst_byte(body, var))
     return None
 
 
-
 # --- V6 canonical rewrites: ternary, abs, reductions ---
 
-def _abs_rewrite(test, body, orelse):
+def _abs_interval(e):
+    """``(lo, hi)`` for ``e`` over byte/literal arithmetic, else ``None``.
+
+    Only expressions whose values stay away from the extremes are
+    bounded: literals, ``s[...]`` bytes, and ``+``/``-``/``*`` of those.
+    Names, ``len(s)`` (``#s`` has no ``.abs()`` method), and ``table``
+    reads are unbounded for this proof."""
+    if _lit(e):
+        return e.value, e.value
+    if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) \
+            and e.value.id == "s":
+        return 0, 255
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.USub):
+        iv = _abs_interval(e.operand)
+        return None if iv is None else -iv[1], -iv[0]
+    if isinstance(e, ast.BinOp) and isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)):
+        x, y = _abs_interval(e.left), _abs_interval(e.right)
+        if x is None or y is None:
+            return None
+        if isinstance(e.op, ast.Add):
+            return x[0] + y[0], x[1] + y[1]
+        if isinstance(e.op, ast.Sub):
+            return x[0] - y[1], x[1] - y[0]
+        products = (x[0] * y[0], x[0] * y[1], x[1] * y[0], x[1] * y[1])
+        return min(products), max(products)
+    return None
+
+
+def _name_abs_interval(name, root):
+    """Interval for a name whose only store in the whole tree is one
+    assignment with a bounded value: every runtime value is then the
+    hoisted zero or that assignment's value."""
+    values = []
+    for node in ast.walk(ast.Module(body=root, type_ignores=[])):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name) \
+                and node.targets[0].id == name:
+            values.append(node.value)
+        elif isinstance(node, ast.AugAssign) \
+                and isinstance(node.target, ast.Name) \
+                and node.target.id == name:
+            return None
+    if len(values) != 1:
+        return None
+    return _abs_interval(values[0])
+
+
+def _abs_rewrite(test, body, orelse, root=None):
     """``if E < 0 { v -= E } else { v += E }`` (or the mirrored ``>``)
-    becomes ``v += E.abs()``. ``E`` must be AST-identical everywhere."""
+    becomes ``v += E.abs()``, only when ``E`` is AST-identical in all
+    three places and provably greater than ``Int.min`` (``v -= INT_MIN``
+    is in range for ``v < 0``, so an unconditional ``.abs()`` would add
+    a trap the original does not have)."""
     if len(body) != 1 or len(orelse) != 1:
         return None
     if not (isinstance(test, ast.Compare) and len(test.ops) == 1
@@ -978,6 +1162,11 @@ def _abs_rewrite(test, body, orelse):
             and isinstance(add.target, ast.Name)
             and sub.target.id == add.target.id
             and _same_ast(e, sub.value) and _same_ast(e, add.value)):
+        return None
+    iv = _abs_interval(e)
+    if iv is None and root is not None and isinstance(e, ast.Name):
+        iv = _name_abs_interval(e.id, root)
+    if iv is None or iv[0] <= INT_MIN:
         return None
     return ast.AugAssign(target=sub.target, op=ast.Add(), value=AbsE(e))
 
@@ -1016,33 +1205,6 @@ def _ternary_rewrite(ss):
                                             value=Tern(st.test, a.value, b.value))
                     changed = True
                     break
-            if not st.orelse and len(st.body) == 2:
-                # ``if G { x += E1; if G2 { x += E2 } }`` merges to
-                # ``if G x += E1 + (G2 ? E2 : 0)`` (same merge the
-                # while-sum rewrite applies to its tail): neither term
-                # mentions x, and the ternary keeps E2 short-circuited
-                # behind G2 exactly as the nested ``if`` did.
-                a1, inner = st.body
-                if isinstance(a1, ast.AugAssign) and type(a1.op) is ast.Add \
-                        and isinstance(a1.target, ast.Name) \
-                        and isinstance(inner, ast.If) and not inner.orelse \
-                        and len(inner.body) == 1 \
-                        and isinstance(inner.body[0], ast.AugAssign) \
-                        and type(inner.body[0].op) is ast.Add \
-                        and isinstance(inner.body[0].target, ast.Name) \
-                        and inner.body[0].target.id == a1.target.id \
-                        and a1.target.id not in _names(a1.value) \
-                        and a1.target.id not in _names(inner.body[0].value) \
-                        and a1.target.id not in _names(inner.test):
-                    merged = ast.AugAssign(
-                        target=a1.target, op=ast.Add(),
-                        value=ast.BinOp(left=a1.value, op=ast.Add(),
-                                        right=Tern(inner.test,
-                                                   inner.body[0].value,
-                                                   ast.Constant(0))))
-                    out[i] = ast.If(test=st.test, body=[merged], orelse=[])
-                    changed = True
-                    break
             if not st.orelse and len(st.body) == 1 and isinstance(st.body[0], ast.Return) \
                     and i + 1 < len(out) and isinstance(out[i + 1], ast.Return):
                 out[i:i + 2] = [ast.Return(Tern(st.test, st.body[0].value,
@@ -1065,41 +1227,58 @@ def _entry_safe(e):
 
 
 def _match_update(body, name):
-    """Innermost loop body -> (kind, guard, pre, tail) or None."""
+    """Innermost loop body -> (kind, guard, pre, tail) or None.
+
+    A guard taken from an ``if`` wrapping the whole body (pre-statements
+    included) stays the reduction guard: under SPEC 12.4 a false guard
+    shields the entire body, exactly as the wrapping ``if`` did. A guard
+    taken from a trailing ``if`` whose preceding statements sit OUTSIDE
+    the ``if`` must not become the reduction guard, because those
+    statements run on every iteration in the original loop while a
+    reduction guard would skip them. Those forms drop the guard and fold
+    the predicate into the tail (``count`` tail = predicate, ``sum`` tail
+    = ``G ? E : 0``, both evaluated after the pre-statements, ``E`` only
+    when ``G`` holds); a ``max`` update returns the ``max-guard`` marker
+    and ``_loop_match`` folds it to ``G ? E : seed`` only with an
+    entry-safe seed supplied by the caller. Decrement accumulators
+    (``v -= E``) are
+    never folded: ``init - sum(...)`` reorders the checked subtractions
+    and can miss an overflow trap the sequential form raises."""
     guard = None
+    outside = False
     if len(body) == 1 and isinstance(body[0], ast.If) and not body[0].orelse:
         guard, body = body[0].test, body[0].body
     elif body and isinstance(body[-1], ast.If) and not body[-1].orelse \
             and len(body[-1].body) == 1:
+        outside = True
         guard = body[-1].test
         body = body[:-1] + body[-1].body
     if not body:
         return None
     last = body[-1]
+    pre = body[:-1]
     if isinstance(last, ast.AugAssign) and isinstance(last.target, ast.Name) \
             and last.target.id == name and isinstance(last.op, ast.Add):
         if _lit(last.value, 1):
-            if guard is not None and not body[:-1]:
+            if outside:
+                return ("count", None, pre, guard)
+            if guard is not None and not pre:
                 # `if G v++` with no pre-statements is `count ...: G`.
-                return ("count", None, [], guard, False)
-            return ("count", guard, body[:-1], ast.Constant(True), False)
+                return ("count", None, [], guard)
+            return ("count", guard, pre, ast.Constant(True))
         if name in _names(last.value):
             return None
-        return ("sum", guard, body[:-1], last.value, False)
-    if isinstance(last, ast.AugAssign) and isinstance(last.target, ast.Name) \
-            and last.target.id == name and isinstance(last.op, ast.Sub):
-        if _lit(last.value, 1):
-            return ("count", guard, body[:-1], ast.Constant(True), True)
-        if name in _names(last.value):
-            return None
-        return ("sum", guard, body[:-1], last.value, True)
+        if outside:
+            return ("sum", None, pre, Tern(guard, last.value, ast.Constant(0)))
+        return ("sum", guard, pre, last.value)
     if isinstance(last, MinMaxAssign) and isinstance(last.target, ast.Name) \
             and last.target.id == name and not last.is_min:
         if name in _names(last.value):
             return None
-        return ("max", guard, body[:-1], last.value, False)
+        if outside:
+            return ("max-guard", guard, pre, last.value)
+        return ("max", guard, pre, last.value)
     return None
-
 
 
 _NEG_OPS = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq, ast.Lt: ast.GtE,
@@ -1175,145 +1354,115 @@ def _prefix_match(loop, body, name):
     inner = ForRange(j, init, bound, False, [], 1)
     allred = Reduction("all", [inner], None, [], p_expr, None)
     if _lit(upd.value, 1):
-        return ("count", [loop], None, [], allred, False)
+        return ("count", [loop], None, [], allred)
     if j not in _names(upd.value):
-        return ("sum", [loop], None, [], Tern(allred, upd.value, ast.Constant(0)), False)
+        return ("sum", [loop], None, [], Tern(allred, upd.value, ast.Constant(0)))
     return None
 
 
-def _hoisted_match(body, name):
-    """Accumulator update mid-body with trailing statements that store
-    nothing the guard or tail reads: the update becomes the reduction
-    tail and the trailing statements move into the body prefix.
-    ``v -= E`` forms come back negated (``init - sum`` / ``init - count``)."""
-    for k, st in enumerate(body):
-        guard, upd = None, st
-        if isinstance(st, ast.If) and not st.orelse and len(st.body) == 1:
-            guard, upd = st.test, st.body[0]
-        kind, tail, neg = None, None, False
-        if isinstance(upd, ast.AugAssign) and isinstance(upd.target, ast.Name) \
-                and upd.target.id == name:
-            if isinstance(upd.op, ast.Add) and _lit(upd.value, 1):
-                kind, tail = "count", ast.Constant(True)
-            elif isinstance(upd.op, ast.Add):
-                kind, tail = "sum", upd.value
-            elif isinstance(upd.op, ast.Sub) and _lit(upd.value, 1):
-                kind, tail, neg = "count", ast.Constant(True), True
-            elif isinstance(upd.op, ast.Sub):
-                kind, tail, neg = "sum", upd.value, True
-        elif isinstance(upd, MinMaxAssign) and isinstance(upd.target, ast.Name) \
-                and upd.target.id == name and not upd.is_min:
-            kind, tail = "max", upd.value
-        if kind is None or name in _names(tail):
-            continue
-        trailing = body[k + 1:]
-        read_vars = _names(guard) | _names(tail)
-        stores = set()
-        for tstmt in trailing:
-            for node in _walk_nodes(tstmt):
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                    stores.add(node.id)
-                elif isinstance(node, (ast.Assign, ast.AugAssign, MinMaxAssign)):
-                    tgt = node.targets[0] if isinstance(node, ast.Assign) else node.target
-                    if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
-                        stores.add(tgt.value.id)
-                elif isinstance(node, (ForRange, ByteFor)):
-                    stores.add(node.var)
-                elif isinstance(node, IndexedFor):
-                    stores.update((node.index, node.elem))
-        if stores & read_vars:
-            continue
-        pre = list(body[:k]) + list(trailing)
-        if kind == "count" and guard is not None and not pre:
-            return ("count", None, [], guard, True)
-        return (kind, guard, pre, tail, neg)
-    return None
+def _count_seed_ok(value, clauses):
+    """Preserve checked overflow timing when moving a seed outside `count`.
 
+    Zero keeps the same partial sums. Otherwise the unseeded count must
+    fit, even for a negative seed. With at most INT_MAX visits and a seed
+    of at most one, any positive overflow can only occur on the last visit.
+    Nested ranges can multiply those bounds; a negative start can enlarge
+    even a single range beyond INT_MAX.
+    """
+    if _lit(value, 0):
+        return True
+    if _lit(value):
+        seed = value.value
+    elif isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.USub) \
+            and _lit(value.operand):
+        seed = -value.operand.value
+    else:
+        return False
+    if not INT_MIN <= seed <= 1 or len(clauses) != 1:
+        return False
+    clause, = clauses
+    if isinstance(clause, (ByteFor, IndexedFor)):
+        return True
+    if not (isinstance(clause, ForRange) and clause.step >= 1 and _is_len_s(clause.bound)):
+        return False
+    return (_is_len_s(clause.init) or
+            (_lit(clause.init) and clause.init.value >= int(clause.inclusive)))
 
 
 def _materialize(stmts, guard, tail):
-    """Replace ``acc2 = INIT; LOOP(acc2 += ...)`` statement pairs inside
-    a reduction body prefix with ``acc2 = INIT + (reduction)`` (or the
-    seeded ``max`` / negated forms). Same-position evaluation, so INIT
-    needs no entry-safety proof; later reads of ``acc2`` are kept."""
+    """Replace ``acc2 = INIT; LOOP(acc2 += ...)`` pairs inside a reduction
+    body prefix with ``acc2 = INIT + (reduction)``, the seeded ``max``,
+    or a plain ``sum`` for a literal zero INIT (a nonzero sum seed
+    reorders the checked partial sums and can miss an overflow trap; a
+    nonzero count seed is gated by ``_count_seed_ok`` because the final
+    add would otherwise move the crossing trap behind later body
+    traps). INIT is evaluated at the declaration's original position,
+    so it needs no entry-safety proof. The pair is left as an ordinary
+    loop when the accumulator is loaded inside its own loop (prefix,
+    guard, tail, or clause bounds read the running value, which a
+    reduction accumulator cannot reproduce) or when inner clause
+    variables are read after the pair."""
     out = []
     i = 0
     while i < len(stmts):
         replaced = None
-        for has_decl in (True, False):
-            if has_decl:
-                if i + 1 >= len(stmts):
-                    continue
-                decl, loop = stmts[i], stmts[i + 1]
-                if not (isinstance(decl, ast.Assign) and len(decl.targets) == 1
-                        and isinstance(decl.targets[0], ast.Name)):
-                    continue
+        if i + 1 < len(stmts):
+            decl, loop = stmts[i], stmts[i + 1]
+            if (isinstance(decl, ast.Assign) and len(decl.targets) == 1
+                    and isinstance(decl.targets[0], ast.Name)):
                 name = decl.targets[0].id
-            else:
-                decl, loop = None, stmts[i]
-                # Accumulator candidate: an update target inside the loop.
-                name = None
-                if isinstance(loop, (ForRange, ByteFor, IndexedFor)):
-                    for node in _walk_nodes(loop):
-                        if isinstance(node, (ast.AugAssign, MinMaxAssign)) \
-                                and isinstance(node.target, ast.Name):
-                            name = node.target.id
-                            break
-                if name is None:
-                    continue
-            if name in ("n", "s", "table") or not isinstance(
-                    loop, (ForRange, ByteFor, IndexedFor)):
-                continue
-            matched = _loop_match(loop, name)
-            if matched is None:
-                continue
-            kind2, clauses2, guard2, pre2, tail2, neg2 = matched
-            allowed = set()
-            for node in _walk_nodes(loop):
-                if isinstance(node, (ast.AugAssign, MinMaxAssign)) \
-                        and isinstance(node.target, ast.Name) \
-                        and node.target.id == name:
-                    allowed.add(id(node.target))
-            if decl is not None:
-                allowed.add(id(decl.targets[0]))
-            # No use of acc2 before the pair; no other store anywhere.
-            uses_before = any(
-                isinstance(node, ast.Name) and node.id == name
-                for st in stmts[:i] for node in _walk_nodes(st))
-            if uses_before:
-                continue
-            stores_ok = True
-            for st in list(stmts) + ([guard] if guard is not None else []) + [tail]:
-                if st is None:
-                    continue
-                for node in _walk_nodes(st):
-                    if isinstance(node, (ast.AugAssign, MinMaxAssign)) \
-                            and isinstance(node.target, ast.Name) \
-                            and node.target.id == name \
-                            and id(node.target) not in allowed:
-                        stores_ok = False
-                    elif isinstance(node, ast.Name) and node.id == name \
-                            and isinstance(node.ctx, ast.Store) \
-                            and id(node) not in allowed:
-                        stores_ok = False
-            if not stores_ok:
-                continue
-            seed2 = None
-            if kind2 == "max":
-                seed2 = decl.value if decl is not None else ast.Constant(0)
-            red2 = Reduction(kind2, clauses2, guard2, pre2, tail2, seed2)
-            if neg2:
-                init2 = decl.value if decl is not None else ast.Constant(0)
-                value2 = ast.BinOp(left=init2, op=ast.Sub(), right=red2)
-            elif kind2 in ("sum", "count") and decl is not None \
-                    and not _lit(decl.value, 0):
-                value2 = ast.BinOp(left=decl.value, op=ast.Add(), right=red2)
-            else:
-                value2 = red2
-            replaced = (ast.Assign(
-                targets=[ast.Name(id=name, ctx=ast.Store())], value=value2),
-                2 if has_decl else 1)
-            break
+                if name not in ("n", "s", "table") and isinstance(
+                        loop, (ForRange, ByteFor, IndexedFor)):
+                    matched = _loop_match(loop, name, decl.value)
+                    if matched is not None:
+                        kind2, clauses2, guard2, pre2, tail2 = matched
+                        loads_in_loop = any(
+                            isinstance(node, ast.Name) and node.id == name
+                            and isinstance(node.ctx, ast.Load)
+                            for node in _walk_nodes(loop))
+                        clause_vars2 = {v for c in clauses2
+                                        for v in _clause_vars(c)}
+                        reads_after = any(
+                            _names(x) & clause_vars2
+                            for x in list(stmts[i + 2:])
+                            + ([guard] if guard is not None else []) + [tail])
+                        if not (kind2 == "sum" and not _lit(decl.value, 0)) \
+                                and not loads_in_loop and not reads_after \
+                                and not (kind2 == "count"
+                                         and not _count_seed_ok(decl.value,
+                                                              clauses2)):
+                            allowed = {id(decl.targets[0])}
+                            update_id = _update_target_id(clauses2)
+                            if update_id is None:
+                                allowed = set()
+                            else:
+                                allowed.add(update_id)
+                            uses_before = any(
+                                isinstance(node, ast.Name) and node.id == name
+                                for st in stmts[:i] for node in _walk_nodes(st))
+                            stores_ok = True
+                            for st in list(stmts) + ([guard] if guard is not None else []) + [tail]:
+                                if st is None:
+                                    continue
+                                for node in _walk_nodes(st):
+                                    if isinstance(node, (ast.AugAssign, MinMaxAssign)) \
+                                            and isinstance(node.target, ast.Name) \
+                                            and node.target.id == name \
+                                            and id(node.target) not in allowed:
+                                        stores_ok = False
+                                    elif isinstance(node, ast.Name) and node.id == name \
+                                            and isinstance(node.ctx, ast.Store) \
+                                            and id(node) not in allowed:
+                                        stores_ok = False
+                            if not uses_before and stores_ok:
+                                seed2 = decl.value if kind2 == "max" else None
+                                red2 = Reduction(kind2, clauses2, guard2, pre2, tail2, seed2)
+                                if kind2 == "count" and not _lit(decl.value, 0):
+                                    value2 = ast.BinOp(left=decl.value, op=ast.Add(), right=red2)
+                                else:
+                                    value2 = red2
+                                replaced = (ast.Assign(
+                                    targets=[ast.Name(id=name, ctx=ast.Store())], value=value2), 2)
         if replaced is not None:
             out.append(replaced[0])
             i += replaced[1]
@@ -1323,56 +1472,31 @@ def _materialize(stmts, guard, tail):
     return out
 
 
-
-def _inside_hoisted_match(body, name):
-    """Update inside ``if G { ... upd ... trail }`` where ``trail``
-    stores nothing ``G`` or the tail reads: trail moves into the
-    prefix under the same guard, update becomes the reduction tail."""
-    for k, st in enumerate(body):
-        if not (isinstance(st, ast.If) and not st.orelse and st.body):
-            continue
-        for u, upd in enumerate(st.body):
-            kind, tail, neg = None, None, False
-            if isinstance(upd, ast.AugAssign) and isinstance(upd.target, ast.Name) \
-                    and upd.target.id == name:
-                if isinstance(upd.op, ast.Add) and _lit(upd.value, 1):
-                    kind, tail = "count", ast.Constant(True)
-                elif isinstance(upd.op, ast.Add):
-                    kind, tail = "sum", upd.value
-                elif isinstance(upd.op, ast.Sub) and _lit(upd.value, 1):
-                    kind, tail, neg = "count", ast.Constant(True), True
-                elif isinstance(upd.op, ast.Sub):
-                    kind, tail, neg = "sum", upd.value, True
-            elif isinstance(upd, MinMaxAssign) and isinstance(upd.target, ast.Name) \
-                    and upd.target.id == name and not upd.is_min:
-                kind, tail = "max", upd.value
-            if kind is None or name in _names(tail):
-                continue
-            trail = st.body[u + 1:]
-            read_vars = _names(st.test) | _names(tail)
-            stores = set()
-            for tstmt in list(trail) + list(body[k + 1:]):
-                for node in _walk_nodes(tstmt):
-                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                        stores.add(node.id)
-                    elif isinstance(node, (ast.Assign, ast.AugAssign, MinMaxAssign)):
-                        tgt = node.targets[0] if isinstance(node, ast.Assign) else node.target
-                        if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
-                            stores.add(tgt.value.id)
-            if stores & read_vars:
-                continue
-            inner_pre = list(st.body[:u]) + list(trail)
-            pre = list(body[:k])
-            if inner_pre:
-                pre.append(ast.If(test=st.test, body=inner_pre, orelse=[]))
-            pre += list(body[k + 1:])
-            if kind == "count" and not pre:
-                return ("count", None, [], st.test, neg)
-            return (kind, st.test, pre, tail, neg)
+def _update_target_id(clauses):
+    """``id()`` of the matched accumulator-update target node in the
+    innermost clause body (``_match_update``/``_prefix_match`` shapes),
+    or ``None``. Only this store may be whitelisted for an accumulator;
+    any other store to the same name (e.g. a prefix ``v += E``) makes
+    the reduction reject, since the reduction accumulator cannot
+    reproduce interleaved stores."""
+    body = clauses[-1].body
+    if len(body) == 3 and isinstance(body[0], ast.Assign) \
+            and isinstance(body[1], ast.While) \
+            and isinstance(body[2], ast.If) and len(body[2].body) == 1 \
+            and isinstance(body[2].body[0], ast.AugAssign):
+        return id(body[2].body[0].target)
+    if len(body) == 1 and isinstance(body[0], ast.If) and not body[0].orelse:
+        body = body[0].body
+    elif body and isinstance(body[-1], ast.If) and not body[-1].orelse \
+            and len(body[-1].body) == 1:
+        body = body[:-1] + body[-1].body
+    if body and isinstance(body[-1], (ast.AugAssign, MinMaxAssign)) \
+            and isinstance(body[-1].target, ast.Name):
+        return id(body[-1].target)
     return None
 
 
-def _loop_match(loop, name):
+def _loop_match(loop, name, seed_expr=None):
     clauses, body = [loop], loop.body
     while len(body) == 1 and isinstance(body[0], (ForRange, ByteFor, IndexedFor)):
         clauses.append(body[0])
@@ -1382,38 +1506,21 @@ def _loop_match(loop, name):
         if prefixed is not None:
             return prefixed
     matched = _match_update(body, name)
-    if matched is not None:
-        kind, guard, pre, tail, neg = matched
-        return kind, clauses, guard, _materialize(pre, guard, tail), tail, neg
-    hoisted = _hoisted_match(body, name)
-    if hoisted is None:
+    if matched is None:
         return None
-    kind, guard, pre, tail, neg = hoisted
-    return kind, clauses, guard, _materialize(pre, guard, tail), tail, neg
-
-
-def _walk_nodes(n):
-    """Every AST/namedtuple node under ``n`` (loops are namedtuples)."""
-    yield n
-    if isinstance(n, ast.AST):
-        for c in ast.iter_child_nodes(n):
-            yield from _walk_nodes(c)
-        for f in n._fields:
-            v = getattr(n, f)
-            if isinstance(v, tuple) and hasattr(v, "_fields"):
-                yield from _walk_nodes(v)
-            elif isinstance(v, list):
-                for item in v:
-                    if isinstance(item, tuple) and hasattr(item, "_fields"):
-                        yield from _walk_nodes(item)
-    elif isinstance(n, tuple) and hasattr(n, "_fields"):
-        for f in n._fields:
-            v = getattr(n, f)
-            if isinstance(v, list):
-                for item in v:
-                    yield from _walk_nodes(item)
-            elif isinstance(v, (ast.AST, tuple)):
-                yield from _walk_nodes(v)
+    kind, guard, pre, tail = matched
+    if kind == "max-guard":
+        # The guard wraps only the update, so it cannot become the
+        # reduction guard (that would skip the pre-statements). Fold it
+        # into the tail with the seed as the guard-false value: the
+        # accumulator starts at the seed and only rises, so the fallback
+        # is a no-op, and an entry-safe seed re-evaluates to the same
+        # trapless value on every iteration.
+        if seed_expr is None or not _entry_safe(seed_expr):
+            return None
+        tail = Tern(guard, tail, copy.deepcopy(seed_expr))
+        return "max", clauses, None, _materialize(pre, None, tail), tail
+    return kind, clauses, guard, _materialize(pre, guard, tail), tail
 
 
 def _acc_allowed(tree, name, allowed_ids):
@@ -1430,7 +1537,6 @@ def _clause_vars(loop):
     if isinstance(loop, IndexedFor):
         return {loop.index, loop.elem}
     return {loop.var}
-
 
 
 def _any_prefix(loop, clauses, body, ret):
@@ -1569,22 +1675,304 @@ def _subst_mut(n, name, repl):
     return n
 
 
-def _apply_ternary(ss):
-    """Apply `_ternary_rewrite` to a statement list and nested blocks.
-    Runs after the walk (byte-loop rewrites included) so ternary nodes
-    never hide loop-header reads from those analyses."""
-    ss = _ternary_rewrite(ss)
-    for i, st in enumerate(ss):
-        if isinstance(st, ast.If):
-            st.body = _apply_ternary(st.body)
-            st.orelse = _apply_ternary(st.orelse)
-        elif isinstance(st, ast.While):
-            st.body = _apply_ternary(st.body)
-            st.orelse = _apply_ternary(st.orelse)
-        elif isinstance(st, (ForRange, ByteFor, IndexedFor)):
-            ss[i] = st._replace(body=_apply_ternary(st.body))
-    return ss
+def _absolute_return(t, defs):
+    """Checked negation, unlike `v -= x`, traps precisely when `abs` does."""
+    test = t.test
+    if (isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.Lt)
+            and _lit(test.comparators[0], 0) and isinstance(test.left, ast.Name)
+            and not _bound_is_len_s(test.left, defs)
+            and isinstance(t.then, ast.UnaryOp) and isinstance(t.then.op, ast.USub)
+            and isinstance(t.then.operand, ast.Name) and isinstance(t.els, ast.Name)
+            and test.left.id == t.then.operand.id == t.els.id):
+        return AbsE(test.left)
+    return t
 
+
+def _inline_update(decl, update, root):
+    """Keep the original operation order, including traps on either side."""
+    if not (isinstance(decl, ast.Assign) and isinstance(decl.targets[0], ast.Name)
+            and isinstance(decl.value, (ast.BinOp, ast.Subscript))
+            and isinstance(update, (ast.AugAssign, MinMaxAssign))
+            and isinstance(update.target, ast.Name)):
+        return None
+    name = decl.targets[0].id
+    if (name == "table" or _name_uses(root, name) != (1, 1)
+            or not _subst_first(update.value, name)):
+        return None
+    value = _subst(update.value, name, decl.value)
+    if isinstance(update, MinMaxAssign):
+        return update._replace(value=value)
+    return ast.AugAssign(target=update.target, op=update.op, value=value)
+
+
+def _same_expr(a, b):
+    """Structural AST equality (ignoring ``ctx``), exact for our custom
+    nodes too: ``ast.unparse`` can collapse distinct custom nodes (and
+    ``1``/``True``-style spellings), so proofs compare trees directly."""
+    if hasattr(a, "_fields") or hasattr(b, "_fields"):
+        if type(a) is not type(b):
+            return False
+        return all(f == "ctx" or _same_expr(getattr(a, f), getattr(b, f))
+                   for f in a._fields)
+    if isinstance(a, list) or isinstance(b, list):
+        return isinstance(a, list) and isinstance(b, list) \
+            and len(a) == len(b) \
+            and all(_same_expr(x, y) for x, y in zip(a, b))
+    return type(a) is type(b) and a == b
+
+
+def _signed_lit(e):
+    """Signed integer value of a literal expression, else ``None``."""
+    if _is_int_min_literal(e):
+        return INT_MIN
+    if _lit(e):
+        return e.value
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.USub) \
+            and _lit(e.operand):
+        return -e.operand.value
+    return None
+
+
+def _stmt_stored_names(st):
+    names = set(_names(st, ast.Store))
+    for node in _walk_nodes(st):
+        if isinstance(node, (ForRange, ByteFor)):
+            names.add(node.var)
+        elif isinstance(node, IndexedFor):
+            names.update((node.index, node.elem))
+        elif isinstance(node, (ast.AugAssign, MinMaxAssign)) \
+                and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        if isinstance(node, ast.Assign) \
+                and any(isinstance(t, ast.Subscript) for t in node.targets):
+            names.add("table")
+        elif isinstance(node, (ast.AugAssign, MinMaxAssign)) \
+                and isinstance(node.target, ast.Subscript):
+            names.add("table")
+    return names
+
+
+# Proof context for `_prefix_ifall`, deliberately narrow: only facts
+# re-established every time the enclosing loop body is entered, so they
+# cannot go stale at a backedge. Entering a loop body *replaces* the
+# context (an outer fact may mention a name the body assigns later, and
+# would be wrong on the next iteration); entering an ``if`` keeps it
+# (no backedge is crossed, and sequential store filtering applies).
+#   ("clause", var, bound_expr, step)  from a ForRange header
+#   ("while", ((name, "Gt"|"GtE", literal), ...))  from a While test
+def _while_facts(test):
+    """``name > lit`` / ``name >= lit`` conjuncts of a ``while`` test."""
+    values = test.values if isinstance(test, ast.BoolOp) \
+        and isinstance(test.op, ast.And) else [test]
+    facts = []
+    for v in values:
+        if not (isinstance(v, ast.Compare) and len(v.ops) == 1):
+            continue
+        op, left, right = type(v.ops[0]), v.left, v.comparators[0]
+        lval, rval = _signed_lit(left), _signed_lit(right)
+        if isinstance(left, ast.Name) and rval is not None:
+            if op is ast.Gt:
+                facts.append((left.id, "Gt", rval))
+            elif op is ast.GtE:
+                facts.append((left.id, "GtE", rval))
+        elif isinstance(right, ast.Name) and lval is not None:
+            if op is ast.Lt:  # lit < name
+                facts.append((right.id, "Gt", lval))
+            elif op is ast.LtE:  # lit <= name
+                facts.append((right.id, "GtE", lval))
+    return tuple(dict.fromkeys(facts))
+
+
+def _ctx_names(ctx):
+    if ctx is None:
+        return frozenset()
+    if ctx[0] == "clause":
+        return frozenset({ctx[1]} | _names(ctx[2]))
+    return frozenset(name for name, _op, _litval in ctx[1])
+
+
+def _drop_ctx(ctx, stored):
+    """Drop proof context invalidated by stores to ``stored`` names."""
+    if ctx is None or not stored:
+        return ctx
+    if ctx[0] == "clause":
+        return None if _ctx_names(ctx) & stored else ctx
+    kept = tuple(f for f in ctx[1] if f[0] not in stored)
+    return ("while", kept)
+
+
+def _init_le_bound(init, bound, ctx):
+    """``init <= bound`` from identical/signed-literal bounds, a zero
+    start against a literal or ``len(s)`` bound, the enclosing counted
+    clause variable against its own bound, or a literal start against
+    an enclosing ``while``-test lower bound on the bound name. All
+    comparisons are structural (``_same_expr``), never textual."""
+    if _same_expr(init, bound):
+        return True
+    ival, bval = _signed_lit(init), _signed_lit(bound)
+    if ival is not None and bval is not None:
+        return ival <= bval
+    if ival == 0 and _is_len_s(bound):
+        return True
+    if ctx is None:
+        return False
+    if ctx[0] == "clause":
+        _tag, var, cbound, step = ctx
+        return isinstance(init, ast.Name) and init.id == var \
+            and type(step) is int and step >= 1 \
+            and _same_expr(bound, cbound)
+    if ival is not None and isinstance(bound, ast.Name):
+        return any(name == bound.id and litval >= ival
+                   for name, _op, litval in ctx[1])
+    return False
+
+
+def _load_count(node, name):
+    return sum(1 for x in _walk_nodes(node)
+               if isinstance(x, ast.Name) and x.id == name
+               and isinstance(x.ctx, ast.Load))
+
+
+def _prefix_ifall(ss, i, root, ctx):
+    """``j = INIT; while j < B && P { j++ }; if j == B { return A }`` ->
+    ``if (all j=INIT..B: P) return A`` at ``ss[i]``, or ``(None, None)``.
+
+    The ``all`` clause evaluates INIT then a snapshot of the bound,
+    exactly the order of the declaration then the first ``while`` test;
+    the bound cannot change during the scan (the only store is ``j++``
+    and ``j`` is excluded from the bound, ``P`` is a pure tree
+    expression, and reductions -- whose pre-statements store -- are
+    rejected in INIT/bound/``P``), so the snapshot matches every
+    re-evaluation. ``P`` is evaluated for the same indices in the same
+    order until it first fails or the bound is reached, and
+    ``INIT <= B`` is proved (see ``_init_le_bound``) so the empty range
+    (``all`` true) is exactly the ``while`` exiting at once with
+    ``j == B``. ``j`` must have no store or load outside the three
+    pattern statements and the returned value must not read it, since
+    the clause binding does not outlive the test.
+    """
+    if i + 2 >= len(ss):
+        return None, None
+    decl, wh, ifst = ss[i], ss[i + 1], ss[i + 2]
+    if not (isinstance(decl, ast.Assign) and len(decl.targets) == 1
+            and isinstance(decl.targets[0], ast.Name)):
+        return None, None
+    j = decl.targets[0].id
+    if j in ("n", "s", "table") or j in _names(decl.value):
+        return None, None
+    if not (isinstance(wh, ast.While) and not wh.orelse
+            and isinstance(wh.test, ast.BoolOp)
+            and isinstance(wh.test.op, ast.And) and len(wh.test.values) >= 2):
+        return None, None
+    head = wh.test.values[0]
+    if not (isinstance(head, ast.Compare) and len(head.ops) == 1
+            and isinstance(head.ops[0], ast.Lt)
+            and isinstance(head.left, ast.Name) and head.left.id == j):
+        return None, None
+    bound = head.comparators[0]
+    if j in _names(bound):
+        return None, None
+    if not (len(wh.body) == 1 and isinstance(wh.body[0], ast.AugAssign)
+            and isinstance(wh.body[0].target, ast.Name)
+            and wh.body[0].target.id == j
+            and isinstance(wh.body[0].op, ast.Add)
+            and _lit(wh.body[0].value, 1)):
+        return None, None
+    rest = wh.test.values[1:]
+    p_expr = rest[0] if len(rest) == 1 else ast.BoolOp(op=ast.And(), values=rest)
+    if not (isinstance(ifst, ast.If) and not ifst.orelse
+            and len(ifst.body) == 1 and isinstance(ifst.body[0], ast.Return)
+            and isinstance(ifst.test, ast.Compare) and len(ifst.test.ops) == 1
+            and isinstance(ifst.test.ops[0], ast.Eq)
+            and isinstance(ifst.test.left, ast.Name)
+            and ifst.test.left.id == j
+            and _same_expr(ifst.test.comparators[0], bound)):
+        return None, None
+    a_value = ifst.body[0].value
+    if a_value is None or j in _names(a_value):
+        return None, None
+    if any(isinstance(x, Reduction)
+           for e in (decl.value, bound, p_expr) for x in _walk_nodes(e)):
+        return None, None
+    if not _init_le_bound(decl.value, bound, ctx):
+        return None, None
+    pattern_loads = _load_count(wh.test, j) + _load_count(ifst.test, j)
+    if _name_uses(root, j) != (2, pattern_loads):
+        return None, None
+    clause = ForRange(j, decl.value, bound, False, [], 1)
+    red = Reduction("all", [clause], None, [], p_expr, None)
+    return ast.If(test=red, body=[ast.Return(a_value)], orelse=[]), j
+
+
+def _rewrite_values(ss, root, defs):
+    """Rewrite after loop analysis, before materializing reductions."""
+    ss = _ternary_rewrite(ss)
+    out = []
+    for st in ss:
+        if isinstance(st, (ast.If, ast.While)):
+            st = type(st)(test=st.test, body=_rewrite_values(st.body, root, defs),
+                          orelse=_rewrite_values(st.orelse, root, defs))
+        elif isinstance(st, (ForRange, ByteFor, IndexedFor)):
+            st = st._replace(body=_rewrite_values(st.body, root, defs))
+        elif isinstance(st, ast.Return) and isinstance(st.value, Tern):
+            st = ast.Return(_absolute_return(st.value, defs))
+        if out:
+            merged = _inline_update(out[-1], st, root)
+            if merged is not None:
+                out[-1] = merged
+                continue
+        out.append(st)
+    return out
+
+
+def _prefix_ifall_pass(ss, root, ctx=None):
+    """Apply ``_prefix_ifall`` in every statement list after reductions.
+
+    Running after ``_reduction_rewrite`` lets the existing fused forms
+    (``_any_prefix``/``_prefix_match``) win where they apply; the
+    standalone ``if (all ...)`` form only remains for patterns those
+    fusions reject (a returned value reading a clause variable, or a
+    pattern inside an ordinary ``while``). ``ctx`` is the narrow proof
+    context described above ``_while_facts``: entering a ``while`` body
+    replaces it with that loop's own test facts and entering a counted
+    loop body replaces it with the clause fact, so a fact established
+    *before* a loop is never used inside it (a store later in the body
+    would make it stale at the backedge). Entering an ``if`` keeps the
+    context. Within each list the context is dropped as soon as a
+    preceding statement stores to a name it mentions, index variables
+    included. Reduction interiors are not entered: their clause lists
+    were already matched as wholes by the reduction rewrites.
+    """
+    out = []
+    live = ctx
+    idx = 0
+    while idx < len(ss):
+        pat, pj = _prefix_ifall(ss, idx, root, live)
+        if pat is not None:
+            out.append(pat)
+            live = _drop_ctx(live, {pj})
+            idx += 3
+            continue
+        st = ss[idx]
+        if isinstance(st, ast.If):
+            st = type(st)(test=st.test,
+                          body=_prefix_ifall_pass(st.body, root, live),
+                          orelse=_prefix_ifall_pass(st.orelse, root, live))
+        elif isinstance(st, ast.While):
+            st = type(st)(test=st.test,
+                          body=_prefix_ifall_pass(
+                              st.body, root, ("while", _while_facts(st.test))),
+                          orelse=_prefix_ifall_pass(st.orelse, root, None))
+        elif isinstance(st, ForRange):
+            body_ctx = ("clause", st.var, st.bound, st.step) \
+                if type(st.step) is int and st.step >= 1 else None
+            st = st._replace(body=_prefix_ifall_pass(st.body, root, body_ctx))
+        elif isinstance(st, (ByteFor, IndexedFor)):
+            st = st._replace(body=_prefix_ifall_pass(st.body, root, None))
+        out.append(st)
+        live = _drop_ctx(live, _stmt_stored_names(st))
+        idx += 1
+    return out
 
 
 def _table_zero_drop(ss):
@@ -1594,6 +1982,18 @@ def _table_zero_drop(ss):
     zero-filled, so the loop only rewrites zeros with zeros."""
     out = []
     for i, st in enumerate(ss):
+        # Adjacent literal zero store: the declaration immediately
+        # before it zero-filled ``table[K]`` and no statement intervenes
+        # (no rebind/store/alias), so the store only rewrites 0 with 0.
+        if (i > 0 and _is_table_zero_decl(ss[i - 1])
+                and isinstance(st, ast.Assign) and len(st.targets) == 1
+                and isinstance(st.targets[0], ast.Subscript)
+                and isinstance(st.targets[0].value, ast.Name)
+                and st.targets[0].value.id == "table"
+                and _lit(st.targets[0].slice)
+                and 0 <= st.targets[0].slice.value <= 256
+                and _lit(st.value, 0)):
+            continue
         if _is_table_zero_loop(st) and _var_reads_bound(ss, i + 1, st.var):
             decl_at = -1
             for d in range(i - 1, -1, -1):
@@ -1619,6 +2019,47 @@ def _table_zero_drop(ss):
     return out
 
 
+def _safe_before(e):
+    """True when evaluating ``e`` cannot trap: a name, an in-range
+    literal, ``len(s)``, or a constant-foldable expression."""
+    if isinstance(e, ast.Name) or _is_len_s(e):
+        return True
+    if isinstance(e, ast.Constant) and _is_int(e.value) and _in_range(e.value):
+        return True
+    return type(_evaluate_expression(e, {})) is int
+
+
+def _subst_first(e, name, written=frozenset()):
+    """Can a computation move to this unconditional load of ``name``?
+
+    The path to the load may cross only nontrapping operands that do
+    not read a name written by the computation. Short-circuit and
+    ternary branches can skip a load, so only their tests qualify.
+    """
+    if isinstance(e, ast.Name):
+        return e.id == name and isinstance(e.ctx, ast.Load)
+    if isinstance(e, (ast.Constant, ast.Call)):
+        return False
+    if isinstance(e, ast.UnaryOp):
+        return isinstance(e.op, (ast.USub, ast.Not)) \
+            and _subst_first(e.operand, name, written)
+    if isinstance(e, AbsE):
+        return _subst_first(e.inner, name, written)
+    if isinstance(e, ast.Subscript):
+        return _subst_first(e.slice, name, written)
+    if isinstance(e, Tern):
+        return _subst_first(e.test, name, written)
+    if isinstance(e, ast.BoolOp):
+        return bool(e.values) and _subst_first(e.values[0], name, written)
+    if isinstance(e, (ast.BinOp, ast.Compare)):
+        left = e.left
+        right = e.right if isinstance(e, ast.BinOp) else e.comparators[0]
+        return _subst_first(left, name, written) or (
+            _safe_before(left) and _names(left).isdisjoint(written | {name})
+            and _subst_first(right, name, written))
+    return False
+
+
 def _reduction_rewrite_once(ss, parameter):
     for i in range(len(ss) - 1):
         loop, ret = ss[i], ss[i + 1]
@@ -1640,10 +2081,6 @@ def _reduction_rewrite_once(ss, parameter):
         for name in candidates:
             if name in (parameter, "table", "n", "s"):
                 continue
-            matched = _loop_match(loop, name)
-            if matched is None:
-                continue
-            kind, clauses, guard, pre, tail, neg = matched
             decl, decl_idx = None, -1
             for d in range(i):
                 st = ss[d]
@@ -1652,48 +2089,62 @@ def _reduction_rewrite_once(ss, parameter):
                         and st.targets[0].id == name:
                     decl, decl_idx = st, d
                     break
+            seed_expr = decl.value if decl is not None else ast.Constant(0)
+            matched = _loop_match(loop, name, seed_expr)
+            if matched is None:
+                continue
+            kind, clauses, guard, pre, tail = matched
             if decl is not None and not _entry_safe(decl.value):
+                continue
+            if kind == "sum" and decl is not None and not _lit(decl.value, 0):
+                # A nonzero sum seed reorders the checked partial sums
+                # (`seed + sum(...)` vs sequential adds can differ on
+                # overflow); leave the ordinary loop.
+                continue
+            if kind == "count" and decl is not None \
+                    and not _count_seed_ok(decl.value, clauses):
+                # `seed + count(...)` would move the crossing overflow
+                # to a final add behind later body/guard traps.
                 continue
             allowed_ret = {id(node) for node in _walk_nodes(ret.value)
                            if isinstance(node, ast.Name) and node.id == name}
             allowed = set(allowed_ret)
-            for node in _walk_nodes(loop):
-                if isinstance(node, (ast.AugAssign, MinMaxAssign)) \
-                        and isinstance(node.target, ast.Name) \
-                        and node.target.id == name:
-                    allowed.add(id(node.target))
+            update_id = _update_target_id(clauses)
+            if update_id is None:
+                continue
+            allowed.add(update_id)
             if decl is not None:
                 allowed.add(id(decl.targets[0]))
             if not _acc_allowed(ss, name, allowed):
+                continue
+            clause_vars = {v for c in clauses for v in _clause_vars(c)}
+            if _names(ret.value) & clause_vars:
+                # Clause bindings do not outlive the reduction; the
+                # tree's loop variables would (index by liveness, elem
+                # variables by no check at all before this point).
                 continue
             seed = None
             if kind == "max":
                 seed = decl.value if decl is not None else ast.Constant(0)
             red = Reduction(kind, clauses, guard, pre, tail, seed)
-            if neg:
-                init = decl.value if decl is not None else ast.Constant(0)
-                repl = ast.BinOp(left=init, op=ast.Sub(), right=red)
-            elif kind in ("sum", "count") and decl is not None \
+            if kind == "count" and decl is not None \
                     and not _lit(decl.value, 0):
                 repl = ast.BinOp(left=decl.value, op=ast.Add(), right=red)
             else:
                 repl = red
-            loop_stores = {node.id for node in _walk_nodes(loop)
-                           if isinstance(node, ast.Name)
-                           and isinstance(node.ctx, ast.Store)}
-            for clause in clauses:
-                if isinstance(clause, IndexedFor):
-                    loop_stores.update((clause.index, clause.elem))
-                else:
-                    loop_stores.add(clause.var)
-            loop_stores.discard(name)
-            subst_unsafe = bool((_names(ret.value) - {name}) & loop_stores)
-            if len(allowed_ret) == 1 and not subst_unsafe:
+            # A prefix assignment may feed another operand of the return.
+            # That operand must still be evaluated after the reduction.
+            written = _names(loop, ast.Store) | clause_vars
+            if _name_uses([ret], name) == (0, 1) \
+                    and _subst_first(ret.value, name, written):
                 new_ret = ast.Return(_subst(ret.value, name, repl))
                 out = ss[:i] + [new_ret] + ss[i + 2:]
             else:
-                # Accumulator read several times in the return expression:
-                # materialize it once instead of duplicating the reduction.
+                # Accumulator read several times in the return
+                # expression, or substitution would move its checked
+                # evaluation behind earlier/short-circuited return
+                # subexpressions: materialize it once at the loop
+                # position instead.
                 assign = ast.Assign(
                     targets=[ast.Name(id=name, ctx=ast.Store())], value=repl)
                 out = ss[:i] + [assign, ret] + ss[i + 2:]
@@ -1703,364 +2154,13 @@ def _reduction_rewrite_once(ss, parameter):
     return None
 
 
-def _border_rewrite(ss):
-    """Descending prefix search -> ``max(0) k=1..INIT: all i=0..k ? k : 0``.
-
-    Shape: ``[size = len(s)] k = size-1; while k > 0 { i = 0;
-    while i < k && P { i++ } if i == k { return k } k-- } return 0``.
-    The largest matching ``k`` is the first found descending, and is
-    exactly the maximum over all checked ``k``."""
-    for d in range(len(ss) - 2):
-        decl, wh, ret = ss[d], ss[d + 1], ss[d + 2]
-        if len(ss) != d + 3:
-            continue
-        if not (isinstance(decl, ast.Assign) and len(decl.targets) == 1
-                and isinstance(decl.targets[0], ast.Name)
-                and isinstance(wh, ast.While) and not wh.orelse
-                and isinstance(ret, ast.Return) and _lit(ret.value, 0)):
-            continue
-        k = decl.targets[0].id
-        init = decl.value
-        if not (isinstance(init, ast.BinOp) and isinstance(init.op, ast.Sub)
-                and _lit(init.right, 1)):
-            continue
-        left = init.left
-        if _is_len_s(left):
-            pass
-        elif isinstance(left, ast.Name) and any(
-                isinstance(st, ast.Assign) and len(st.targets) == 1
-                and isinstance(st.targets[0], ast.Name)
-                and st.targets[0].id == left.id and _is_len_s(st.value)
-                for st in ss[:d]):
-            pass
-        else:
-            continue
-        if not (isinstance(wh.test, ast.Compare) and len(wh.test.ops) == 1
-                and isinstance(wh.test.ops[0], ast.Gt)
-                and isinstance(wh.test.left, ast.Name) and wh.test.left.id == k
-                and _lit(wh.test.comparators[0], 0)):
-            continue
-        body = wh.body
-        if len(body) != 4:
-            continue
-        idecl, iwh, ifst, kdec = body
-        if not (isinstance(idecl, ast.Assign) and len(idecl.targets) == 1
-                and isinstance(idecl.targets[0], ast.Name) and _lit(idecl.value, 0)
-                and isinstance(iwh, ast.While) and not iwh.orelse
-                and isinstance(ifst, ast.If) and not ifst.orelse and len(ifst.body) == 1
-                and isinstance(ifst.body[0], ast.Return)
-                and isinstance(ifst.body[0].value, ast.Name)
-                and ifst.body[0].value.id == k
-                and isinstance(kdec, ast.AugAssign) and isinstance(kdec.op, ast.Sub)
-                and isinstance(kdec.target, ast.Name) and kdec.target.id == k
-                and _lit(kdec.value, 1)):
-            continue
-        i = idecl.targets[0].id
-        if i == k:
-            continue
-        test = iwh.test
-        if not (isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And)
-                and len(test.values) >= 2):
-            continue
-        head = test.values[0]
-        if not (isinstance(head, ast.Compare) and len(head.ops) == 1
-                and isinstance(head.ops[0], ast.Lt)
-                and isinstance(head.left, ast.Name) and head.left.id == i
-                and isinstance(head.comparators[0], ast.Name)
-                and head.comparators[0].id == k):
-            continue
-        rest = test.values[1:]
-        p_expr = rest[0] if len(rest) == 1 else ast.BoolOp(op=ast.And(), values=rest)
-        if not (len(iwh.body) == 1 and isinstance(iwh.body[0], ast.AugAssign)
-                and isinstance(iwh.body[0].target, ast.Name)
-                and iwh.body[0].target.id == i
-                and isinstance(iwh.body[0].op, ast.Add) and _lit(iwh.body[0].value, 1)
-                and isinstance(ifst.test, ast.Compare) and len(ifst.test.ops) == 1
-                and isinstance(ifst.test.ops[0], ast.Eq)
-                and isinstance(ifst.test.left, ast.Name) and ifst.test.left.id == i
-                and isinstance(ifst.test.comparators[0], ast.Name)
-                and ifst.test.comparators[0].id == k):
-            continue
-        inner = ForRange(i, ast.Constant(0), ast.Name(id=k, ctx=ast.Load()), False, [], 1)
-        allred = Reduction("all", [inner], None, [], p_expr, None)
-        tail = Tern(allred, ast.Name(id=k, ctx=ast.Load()), ast.Constant(0))
-        outer = ForRange(k, ast.Constant(1), init, True, [], 1)
-        red = Reduction("max", [outer], None, [], tail, ast.Constant(0))
-        return ss[:d] + [ast.Return(red)]
-    return None
-
-
-
-def _while_bound(p_var, test):
-    """Monotone while-test -> (range_hi, negated_test) or None.
-    ``p < B`` ranges to ``B``. Nonlinear tests (``p*p <= B``) are NOT
-    rewritten: ranging to ``B`` would change O(sqrt(B)) to O(B) and
-    evaluate ``p*p`` past the first failing value, changing overflow
-    trap behavior. Requires a nonnegative constant start at the caller."""
-    if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
-        return None
-    left, op, right = test.left, test.ops[0], test.comparators[0]
-    if isinstance(left, ast.Name) and left.id == p_var and isinstance(op, ast.Lt):
-        return right, _negate(test), False
-    return None
-
-
-def _while_all_rewrite(ss):
-    """``p = INIT; while P(p) { if G { return A } p++ } return B`` ->
-    ``return all p=INIT..HI: NEG(P) || NEG(G) ? B : A``."""
-    for i in range(1, len(ss) - 1):
-        decl, wh, ret = ss[i - 1], ss[i], ss[i + 1]
-        if not (isinstance(decl, ast.Assign) and len(decl.targets) == 1
-                and isinstance(decl.targets[0], ast.Name)
-                and _lit(decl.value) and decl.value.value >= 0
-                and isinstance(wh, ast.While) and not wh.orelse
-                and isinstance(ret, ast.Return) and ret.value is not None):
-            continue
-        p_var, init = decl.targets[0].id, decl.value
-        bound = _while_bound(p_var, wh.test)
-        if bound is None:
-            continue
-        hi, neg_test, inclusive = bound
-        if len(wh.body) != 2:
-            continue
-        guard_stmt, inc = wh.body
-        if not (isinstance(guard_stmt, ast.If) and not guard_stmt.orelse
-                and len(guard_stmt.body) == 1
-                and isinstance(guard_stmt.body[0], ast.Return)
-                and isinstance(inc, ast.AugAssign) and isinstance(inc.op, ast.Add)
-                and isinstance(inc.target, ast.Name) and inc.target.id == p_var
-                and _lit(inc.value, 1)):
-            continue
-        a_value = guard_stmt.body[0].value
-        if a_value is None or p_var in _names(a_value) or p_var in _names(ret.value):
-            continue
-        clause = ForRange(p_var, init, hi, inclusive, [], 1)
-        tail = ast.BoolOp(op=ast.Or(), values=[neg_test, _negate(guard_stmt.test)])
-        red = Reduction("all", [clause], None, [], tail, None)
-        return ss[:i - 1] + [ast.Return(Tern(red, ret.value, a_value))] + ss[i + 2:]
-    return None
-
-
-def _while_sum_rewrite(ss):
-    """``i = INIT; while P(i) { if G { acc += E1 [if G2 { acc += E2 }] }
-    i++ }`` -> ``sum i=INIT..HI if P && G: E1 [+ (G2 ? E2 : 0)]``."""
-    for i in range(1, len(ss) - 1):
-        wh, ret = ss[i], ss[i + 1]
-        if not (isinstance(wh, ast.While) and not wh.orelse
-                and isinstance(ret, ast.Return)
-                and isinstance(ret.value, ast.Name)):
-            continue
-        acc = ret.value.id
-        if acc in ("n", "s", "table"):
-            continue
-        if len(wh.body) != 2:
-            continue
-        if_stmt, inc = wh.body
-        if not (isinstance(if_stmt, ast.If) and not if_stmt.orelse
-                and 1 <= len(if_stmt.body) <= 2
-                and isinstance(inc, ast.AugAssign) and isinstance(inc.op, ast.Add)
-                and isinstance(inc.target, ast.Name)):
-            continue
-        i_var = inc.target.id
-        if not _lit(inc.value, 1):
-            continue
-        bound = _while_bound(i_var, wh.test)
-        if bound is None:
-            continue
-        hi, _neg_t, inclusive = bound
-        decl, decl_idx = None, -1
-        init = None
-        for d in range(i):
-            st = ss[d]
-            if isinstance(st, ast.Assign) and len(st.targets) == 1 \
-                    and isinstance(st.targets[0], ast.Name) \
-                    and st.targets[0].id == i_var:
-                decl, decl_idx, init = st, d, st.value
-                break
-        if init is None or not _lit(init) or init.value < 0:
-            continue
-        inner = if_stmt.body
-        if not (isinstance(inner[0], ast.AugAssign) and isinstance(inner[0].op, ast.Add)
-                and isinstance(inner[0].target, ast.Name)
-                and inner[0].target.id == acc):
-            continue
-        e1 = inner[0].value
-        if acc in _names(e1):
-            continue
-        tail = e1
-        if len(inner) == 2:
-            second = inner[1]
-            if not (isinstance(second, ast.If) and not second.orelse
-                    and len(second.body) == 1
-                    and isinstance(second.body[0], ast.AugAssign)
-                    and isinstance(second.body[0].op, ast.Add)
-                    and isinstance(second.body[0].target, ast.Name)
-                    and second.body[0].target.id == acc
-                    and acc not in _names(second.body[0].value)):
-                continue
-            tail = ast.BinOp(left=e1, op=ast.Add(),
-                             right=Tern(second.test, second.body[0].value,
-                                        ast.Constant(0)))
-        allowed = {id(ret.value), id(inner[0].target)}
-        if len(inner) == 2:
-            allowed.add(id(inner[1].body[0].target))
-        acc_decl_idx = -1
-        for d in range(i):
-            st = ss[d]
-            if isinstance(st, ast.Assign) and len(st.targets) == 1 \
-                    and isinstance(st.targets[0], ast.Name) \
-                    and st.targets[0].id == acc:
-                if not _lit(st.value, 0):
-                    allowed = None
-                    break
-                acc_decl_idx = d
-                allowed.add(id(st.targets[0]))
-                break
-        if allowed is None or not _acc_allowed(ss, acc, allowed):
-            continue
-        guard = ast.BoolOp(op=ast.And(), values=[wh.test, if_stmt.test])
-        red = Reduction("sum", [ForRange(i_var, init, hi, inclusive, [], 1)],
-                        guard, [], tail, None)
-        out = ss[:i] + [ast.Return(red)] + ss[i + 2:]
-        for drop in sorted((decl_idx, acc_decl_idx), reverse=True):
-            if drop >= 0:
-                del out[drop]
-        return out
-    return None
-
-
-
-def _while_steps_rewrite(ss):
-    """Two-pointer loop -> counted ``sum`` over the step count.
-
-    ``while L <= R { pre; if G { pre1; acc += E1; L++ }
-    else { pre2; acc += E2; R-- } }`` with ``L = 0`` and ``R = LEN-1``
-    runs exactly ``LEN`` iterations (``R-L`` drops by one each step),
-    so it becomes ``sum i=0..LEN: pre; if G { pre1; L++ }
-    else { pre2; R-- } G?E1:E2``."""
-    for i in range(len(ss) - 1):
-        wh, ret = ss[i], ss[i + 1]
-        if not (isinstance(wh, ast.While) and not wh.orelse
-                and isinstance(ret, ast.Return)
-                and isinstance(ret.value, ast.Name)):
-            continue
-        acc = ret.value.id
-        if acc in ("n", "s", "table"):
-            continue
-        test = wh.test
-        if not (isinstance(test, ast.Compare) and len(test.ops) == 1
-                and isinstance(test.ops[0], ast.LtE)
-                and isinstance(test.left, ast.Name)
-                and isinstance(test.comparators[0], ast.Name)):
-            continue
-        lo_name, hi_name = test.left.id, test.comparators[0].id
-        if len(wh.body) < 2:
-            continue
-        if_stmt = wh.body[-1]
-        if not (isinstance(if_stmt, ast.If) and if_stmt.body and if_stmt.orelse):
-            continue
-        branches = []
-        ok = True
-        for branch, inc_var, inc_op in ((if_stmt.body, lo_name, ast.Add),
-                                        (if_stmt.orelse, hi_name, ast.Sub)):
-            last = branch[-1]
-            if not (isinstance(last, ast.AugAssign) and isinstance(last.op, inc_op)
-                    and isinstance(last.target, ast.Name)
-                    and last.target.id == inc_var and _lit(last.value, 1)):
-                ok = False
-                break
-            upd = branch[-2] if len(branch) >= 2 else None
-            if not (isinstance(upd, ast.AugAssign) and isinstance(upd.op, ast.Add)
-                    and isinstance(upd.target, ast.Name)
-                    and upd.target.id == acc and acc not in _names(upd.value)):
-                ok = False
-                break
-            branches.append((list(branch[:-2]), upd.value))
-        if not ok:
-            continue
-        (pre1, e1), (pre2, e2) = branches
-        # L = 0 and R = LEN-1 declarations before the loop.
-        lo_decl = hi_decl = None
-        for st in ss[:i]:
-            if isinstance(st, ast.Assign) and len(st.targets) == 1 \
-                    and isinstance(st.targets[0], ast.Name) \
-                    and st.targets[0].id in (lo_name, hi_name):
-                if st.targets[0].id == lo_name and _lit(st.value, 0):
-                    lo_decl = st
-                elif st.targets[0].id == hi_name and isinstance(st.value, ast.BinOp) \
-                        and isinstance(st.value.op, ast.Sub) and _lit(st.value.right, 1):
-                    hi_decl = st
-        if lo_decl is None or hi_decl is None:
-            continue
-        counter = None
-        for cand in ("i", "i1", "i2", "i3"):
-            if cand not in _names(ast.Module(body=ss, type_ignores=[])):
-                counter = cand
-                break
-        if counter is None:
-            continue
-        allowed = {id(ret.value)}
-        for node in _walk_nodes(wh):
-            if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) \
-                    and node.target.id == acc:
-                allowed.add(id(node.target))
-        acc_decl_idx = -1
-        for d, st in enumerate(ss[:i]):
-            if isinstance(st, ast.Assign) and len(st.targets) == 1 \
-                    and isinstance(st.targets[0], ast.Name) \
-                    and st.targets[0].id == acc and _lit(st.value, 0):
-                acc_decl_idx = d
-                allowed.add(id(st.targets[0]))
-                break
-        if acc_decl_idx < 0 or not _acc_allowed(ss, acc, allowed):
-            continue
-        # L/R stores: only the declarations and the branch increments.
-        ptr_ok = True
-        for node in _walk_nodes(wh):
-            if isinstance(node, ast.Name) and node.id in (lo_name, hi_name) \
-                    and isinstance(node.ctx, ast.Store):
-                if not (isinstance(node, ast.Name) and id(node) in allowed):
-                    # branch increments are AugAssign targets in `allowed`
-                    # only for acc; check them structurally below.
-                    pass
-        for branch in (if_stmt.body, if_stmt.orelse):
-            for st in branch[:-2]:
-                if _names(st) & {lo_name, hi_name} and any(
-                        isinstance(n, ast.Name) and n.ctx.__class__ is ast.Store
-                        for n in _walk_nodes(st)):
-                    # pre-branch stores to L/R would break the step proof
-                    for n in _walk_nodes(st):
-                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) \
-                                and n.id in (lo_name, hi_name):
-                            ptr_ok = False
-        if not ptr_ok:
-            continue
-        new_if = ast.If(test=if_stmt.test,
-                        body=pre1 + [ast.AugAssign(
-                            target=ast.Name(id=lo_name, ctx=ast.Store()),
-                            op=ast.Add(), value=ast.Constant(1))],
-                        orelse=pre2 + [ast.AugAssign(
-                            target=ast.Name(id=hi_name, ctx=ast.Store()),
-                            op=ast.Sub(), value=ast.Constant(1))])
-        pre = list(wh.body[:-1]) + [new_if]
-        clause = ForRange(counter, ast.Constant(0), hi_decl.value.left, False, [], 1)
-        red = Reduction("sum", [clause], None, pre,
-                        Tern(if_stmt.test, e1, e2), None)
-        out = ss[:i] + [ast.Return(red)] + ss[i + 2:]
-        del out[acc_decl_idx]
-        return out
-    return None
-
-
 def _reduction_rewrite(ss, parameter):
     while True:
-        rewritten = (_reduction_rewrite_once(ss, parameter) or _any_rewrite_once(ss)
-                     or _border_rewrite(ss) or _while_all_rewrite(ss)
-                     or _while_sum_rewrite(ss))
+        rewritten = (_reduction_rewrite_once(ss, parameter)
+                     or _any_rewrite_once(ss))
         if rewritten is None:
             return ss
         ss = rewritten
-
 
 
 def _is_table_zero_decl(st):
@@ -2165,7 +2265,8 @@ def rewrite_tree(nodes, task=None):
                     bound = ast.BinOp(left=bound, op=ast.Add(), right=ast.Constant(1))
                     inclusive = False
                 walked = walk(c.body, declared | {c.var})
-                byte = (_byte_rewrite(c.var, c.init, bound, walked, defs)
+                byte = (_byte_rewrite(c.var, c.init, bound, walked, defs,
+                                      nodes, c.while_node)
                         if c.step == 1 and not c.offset else None)
                 if byte is not None:
                     out.append(byte)
@@ -2179,7 +2280,8 @@ def rewrite_tree(nodes, task=None):
                 else:
                     walked_body = walk(st.body, declared)
                     walked_orelse = walk(st.orelse, declared)
-                    out.append(_abs_rewrite(st.test, walked_body, walked_orelse)
+                    out.append(_abs_rewrite(st.test, walked_body, walked_orelse,
+                                            nodes)
                                or ast.If(test=st.test, body=walked_body,
                                          orelse=walked_orelse))
             elif isinstance(st, ast.While):
@@ -2194,12 +2296,14 @@ def rewrite_tree(nodes, task=None):
                     declared.add(st.target.id)
         return out
 
-    walked = _apply_ternary(walk(nodes, initial))
+    walked = walk(nodes, initial)
+    walked = _rewrite_values(walked, walked, defs)
     walked = _table_zero_drop(walked)
     parameter = "n" if task is None or task in NUMERIC else "s"
     if task is None:
         parameter = "n"
-    return _reduction_rewrite(walked, parameter)
+    reduced = _reduction_rewrite(walked, parameter)
+    return _prefix_ifall_pass(reduced, reduced)
 
 
 # --- lexical scope analysis for generic tree variables ---
@@ -2222,7 +2326,21 @@ def _hoisted_names(nodes, parameter):
         return any(name in scope for scope in scopes)
 
     def read(e):
-        unbound.update(name for name in _names(e, ast.Load) if not visible(name))
+        # Loads under a nested reduction are walked with that
+        # reduction's own scopes (its pre-statements and clause
+        # bindings assign names that later reads outside the
+        # reduction may need hoisted); loads elsewhere are plain.
+        def rec(n):
+            if isinstance(n, Reduction):
+                walk([n])
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                if not visible(n.id):
+                    unbound.add(n.id)
+            else:
+                for c in _children(n):
+                    rec(c)
+        if e is not None:
+            rec(e)
 
     def nested(ss, *bindings):
         scopes.append(set(bindings))
@@ -2289,9 +2407,8 @@ def _hoisted_names(nodes, parameter):
                         assigned.add(clause.elem)
                         scopes[-1].add(clause.index)
                         scopes[-1].add(clause.elem)
+                read(st.guard)
                 walk(st.pre)
-                if st.guard is not None:
-                    read(st.guard)
                 read(st.tail)
                 scopes.pop()
             elif isinstance(st, ast.Return):
@@ -2366,25 +2483,9 @@ def _name_uses(nodes, name):
                 stores += 1
             elif isinstance(n.ctx, ast.Load):
                 loads += 1
-        elif isinstance(n, ast.AST):
-            for child in ast.iter_child_nodes(n):
+        else:
+            for child in _children(n):
                 walk(child)
-            for field in n._fields:
-                v = getattr(n, field)
-                if isinstance(v, tuple) and hasattr(v, "_fields"):
-                    walk(v)
-                elif isinstance(v, list):
-                    for item in v:
-                        if isinstance(item, tuple) and hasattr(item, "_fields"):
-                            walk(item)
-        elif isinstance(n, tuple) and hasattr(n, "_fields"):
-            for f in n._fields:
-                v = getattr(n, f)
-                if isinstance(v, list):
-                    for item in v:
-                        walk(item)
-                elif isinstance(v, (ast.AST, tuple)):
-                    walk(v)
 
     for stmt in nodes:
         walk(stmt)
@@ -2435,6 +2536,20 @@ def _contains_pattern(values):
     return left_c.left, left_c.comparators[0], right_c.comparators[0], inclusive
 
 
+def _membership_pattern(values):
+    """An ordered list of distinct literals tested against the same name."""
+    if len(values) < 3:
+        return None
+    members = []
+    for item in values:
+        if not (isinstance(item, ast.Compare) and isinstance(item.ops[0], ast.Eq)
+                and isinstance(item.left, ast.Name) and _lit(item.comparators[0])
+                and item.left.id == values[0].left.id):
+            return None
+        members.append(item.comparators[0].value)
+    return members if len(set(members)) == len(members) else None
+
+
 class Emitter:
     def __init__(self, task, nodes):
         self.nodes, self.numeric = nodes, task in NUMERIC
@@ -2460,7 +2575,7 @@ class Emitter:
         if not isinstance(nodes[-1].value, ast.Name):
             return None, None, None
         name = nodes[-1].value.id
-        if name in (parameter, "table") or name in self.hoisted:
+        if name in (parameter, "table") or name in self.hoisted or name[0].isupper():
             return None, None, None
         for st in nodes:
             if isinstance(st, ForRange) and st.var == name:
@@ -2475,10 +2590,13 @@ class Emitter:
             if isinstance(st, ast.Assign) and len(st.targets) == 1 \
                     and isinstance(st.targets[0], ast.Name) \
                     and st.targets[0].id == name:
+                # Hoisting a reset across a nested assignment would let
+                # the preceding block overwrite the final result.
+                if _name_uses(nodes[:index], name) != (0, 0):
+                    break
                 if _lit(st.value, 0):
                     decl = st
-                elif all(name not in _names(before, ast.Load)
-                         for before in nodes[:index]):
+                else:
                     # Entry-safe initializer: integer literal, the
                     # numeric parameter, or the length `#s` (a len(s)
                     # call or its inlined cache alias). Parameters are
@@ -2502,7 +2620,7 @@ class Emitter:
                     break
         if decl is None:
             return None, None, None
-        if sum(1 for st in nodes if st is not decl) < 2:
+        if not any(st is not decl and st is not self.inline_stmt for st in nodes[:-1]):
             return None, None, None
         return name, decl, init_text
 
@@ -2533,7 +2651,16 @@ class Emitter:
                 cond = self.expr(n.test)
             else:
                 cond = self.operand(n.test, 1, False)
-            return cond + "?" + self.expr(n.then) + ":" + self.expr(n.els)
+            # A reduction's colon tail would swallow the ``:``/``?``
+            # separators, so parenthesize reductions in branch
+            # position (the condition form stops before ``?``).
+            then = self.expr(n.then)
+            els = self.expr(n.els)
+            if isinstance(n.then, Reduction):
+                then = "(" + then + ")"
+            if isinstance(n.els, Reduction):
+                els = "(" + els + ")"
+            return cond + "?" + then + ":" + els
         if isinstance(n, Reduction):
             return self._reduction_text(n)
         if _is_int_min_literal(n):
@@ -2567,6 +2694,10 @@ class Emitter:
                         + self.operand(lo, own, True)
                         + ("..=" if inclusive else "..")
                         + self.operand(hi, own, True))
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, ast.Or):
+            members = _membership_pattern(n.values)
+            if members is not None:
+                return self.expr(n.values[0].left) + " in [" + ", ".join(map(str, members)) + "]"
         if isinstance(n, ast.BoolOp):
             return OPS[type(n.op)].join(
                 self.operand(v, self.level(n), True) for v in n.values)
@@ -2594,8 +2725,11 @@ class Emitter:
             # Tail-of-scope `:` body: runs to the end of the enclosing
             # scope, which is exactly this block's statements.
             return ":" + " ".join(rows)
-        return ("" if self.named_init is not None else "=") + " ".join(rows) if top \
-            else (" {" + " ".join(rows) + "}")
+        if not top:
+            return " {" + " ".join(rows) + "}"
+        # An initialized named result already has its '=' in the header.
+        sep = "" if self.named_init is not None else "=" if self.named_ret else " = "
+        return sep + " ".join(rows)
 
     def _rows(self, ss, top, tail=False):
         self.scopes.append(set())
@@ -2692,14 +2826,25 @@ class Emitter:
         if isinstance(n, ast.While) and n.orelse:
             raise ValueError("while-else cannot be emitted")
         if isinstance(n, ast.If):
-            row, rest = "if " + self.expr(n.test) + self.block(n.body, tail=tail), n.orelse
+            # A reduction test needs parentheses: its colon tail would
+            # otherwise swallow the following statement (`return ...`).
+            test = self.expr(n.test)
+            if isinstance(n.test, Reduction):
+                test = "(" + test + ")"
+            row, rest = "if " + test + self.block(n.body, tail=tail), n.orelse
             while len(rest) == 1 and isinstance(rest[0], ast.If):
                 inner = rest[0]
-                row += " else if " + self.expr(inner.test) + self.block(inner.body, tail=tail)
+                itest = self.expr(inner.test)
+                if isinstance(inner.test, Reduction):
+                    itest = "(" + itest + ")"
+                row += " else if " + itest + self.block(inner.body, tail=tail)
                 rest = inner.orelse
             return row + (" else" + self.block(rest, tail=tail) if rest else "")
         if isinstance(n, ast.While):
-            return "while " + self.expr(n.test) + self.block(n.body, loop=True, tail=tail)
+            test = self.expr(n.test)
+            if isinstance(n.test, Reduction):
+                test = "(" + test + ")"
+            return "while " + test + self.block(n.body, loop=True, tail=tail)
         if isinstance(n, (ForRange, ByteFor, IndexedFor)):
             return "for " + self._loop_head(n) + self.block(n.body, loop=True, tail=tail)
         if isinstance(n, MinMaxAssign):
@@ -2729,7 +2874,7 @@ class Emitter:
                 return "var table[257]"
             value = "[0;257]" if t.id == "table" else self.expr(n.value)
             if isinstance(n.value, Reduction):
-                value = "(" + value + ")" 
+                value = "(" + value + ")"
             if self.declared(t.id):
                 return name + "=" + value
             self.scopes[-1].add(t.id)

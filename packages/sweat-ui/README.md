@@ -4,6 +4,21 @@ Zero-libc native UI library with a deterministic, unattended component gallery.
 The default renderer is **CPU software**, not GPU acceleration. Native window
 handles and loader probes do not prove a hardware backend exists.
 
+Try [Sweat Studio](../../examples/ui-studio/README.md) for a command
+palette, [shortcut recording and raised keycaps](SHORTCUTS.md),
+animated switches, permission rows and timed confirmation. The
+[settings example](../../examples/ui-settings/README.md) demonstrates
+live text editing, [AT-SPI and Orca](ATSPI.md) and clipboard integration.
+
+Use the [typed message runner](RUNNER.md) to connect a model to the
+event loop or replay a headless script. [Event routing](ROUTER.md) covers
+native and scripted `UiEvent`s, focus scopes, shortcuts and pointer
+capture. [Semantic snapshots](SEMANTICS.md)
+let tests inspect labels, focus, geometry and changes between frames.
+[Bounded text editing](EDIT.md) (`sweat_ui.edit`, `edit_ime`, `edit_multi`)
+provides single-line fields for settings screens, secret masking, IME
+composition state and shared multi-line documents with per-view scroll.
+
 ## Run
 
 From the repository root, with the bootstrapped self-hosted compiler:
@@ -23,6 +38,10 @@ the demo still paints once and exits (it is not a persistent desktop app).
 No font file is bundled; without one the renderer uses its bitmap fallback.
 
 ## Frame size and draw order
+
+`app.set_frame_cache(true)` enables [incremental CPU rendering](CACHE.md).
+The runner still resolves input and rebuilds the view each frame. The
+settings example enables caching and accepts `--no-frame-cache` for comparison.
 
 `UiApp.headless` and `UiApp.open` accept 1 through 8192 pixels on each
 axis. Check `app.window.is_open()` after creation. Unsupported sizes
@@ -48,14 +67,20 @@ Wrapping treats LF, CR and CRLF as line breaks and preserves empty lines.
 | Module | Working facilities |
 |---|---|
 | `color` | RGBA colors, blending, dark/light theme tokens |
-| `layout` | Row/column flex layout, fixed/percent sizes, gaps, padding, absolute nodes |
+| `layout` | Row/column flex and grid layout, fixed/percent sizes, gaps, padding, absolute nodes, intrinsic sizing, shared clip/visible rects and display scale |
+| `keyed`, `virtual`, `geometry` | Keyed reconciliation with retained per-key state, variable-height virtual rows with stable anchors and nested scrolling, layout-to-element publishing (see [LAYOUT.md](LAYOUT.md)) |
 | `scene`, `gpu` | Rounded rectangles, borders, gradients, shadows, clipping, text and RGBA snapshots |
 | `text` | Optional `std.font.Font` measurement; grapheme-safe width wrapping, explicit newlines, ellipsis and clipped multiline drawing |
-| `element` | Unique nonzero keys, styles, labels, parent metadata, action-token click handlers, JSON tree, clipped scroll coordinates and overlay helpers |
-| `input` | Clipped topmost hit testing, pointer capture/click matching, Tab/Shift-Tab focus and Enter activation |
+| `element` | Unique nonzero keys, published clip and scale, validated tree publication, ordered actions, JSON, nested scrolling and overlay helpers |
+| `input` | Clipped topmost hit testing, pointer capture/click matching, Tab/Shift-Tab focus, Enter activation, disabled/scoped regions, pending click/text/cancel queues |
+| `router` | One ordered bounded `UiEvent` queue for native (`std.gui`) and scripted input: key repeat/modifiers, committed-text dedup, wheel/buttons/cancel, modal focus scopes with opener/fallback restore, shortcut precedence (see [ROUTER.md](ROUTER.md)) |
 | `widgets` | Cards, buttons, badges, progress, toggles, grapheme-aware text editor and visible-row virtual lists |
+| `edit`, `edit_ime`, `edit_multi` | Bounded single/multi-line editors: grapheme selection and word movement, one-step paste, bounded undo/clipboard, secret fields, IME composition with Wayland, Cocoa and Windows IMM32 adapters, shared versioned documents with independent per-view scroll (see [EDIT.md](EDIT.md)) |
 | `anim` | Spring, easing tween, cubic-bezier inversion, ordered keyframes and keyed tween scheduler |
 | `app` | Explicit headless/native surfaces, event pumping, frame lifecycle, PNG export |
+| `desktop`, `desktop_input`, `desktop_buffer` | Real Linux Wayland CPU window over a `UiApp`: nonblocking event polling, dedicated reusable `wl_shm` buffers, keyboard text and pointer translation, configure/fullscreen/scale handling. See [DESKTOP.md](DESKTOP.md); `UiApp.open` itself stays headless on Linux |
+| `native_window` | Borrow HWND, NSWindow or NSView handles and Wayland protocol IDs. See [NATIVE_WINDOW.md](NATIVE_WINDOW.md). |
+| `file_dialog` | Open or save through the Linux desktop portal. See [FILE_DIALOG.md](FILE_DIALOG.md). |
 | `components`, `harness` | Component gallery, deterministic scripts, PNG and semantic JSON export |
 
 `Element.new(key, role, rect, style).text(label).on_click(action)` builds a
@@ -102,9 +127,9 @@ created in the working directory.
 
 ## Boundaries
 
-Text wrapping breaks at grapheme boundaries, not word or Unicode line-break
-opportunities. There is no complex-script shaping, bidi, IME, automatic
-accessibility bridge, recursive keyed reconciliation, or callback runtime.
+The default text engine wraps at grapheme boundaries. See [editing](EDIT.md)
+for IME support and [layout](LAYOUT.md) for keyed flat-tree reconciliation,
+grid sizing and variable-height virtual rows.
 JSON is semantic test metadata, not an OS accessibility tree. The gallery
 does not claim every widget in other UI frameworks. Hardware acceleration,
 when explicitly enabled by a separately validated renderer backend, must be

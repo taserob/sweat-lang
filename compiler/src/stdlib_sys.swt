@@ -5,7 +5,8 @@ use sweatc.mem (Str, Arena, bbuf_new, bbuf_lit, bbuf_as_cstr, str_lit)
 /* Embedded `std.arena` — Zero-libc bump Arena allocator (heap/mmap & bare-metal fixed buffer). */
 pub fn stdlib_arena_src(inout a: Arena) unsafe -> Str {
   str_lit(r###"module std.arena
-use std.rt (heap_alloc, heap_free, store_u8, ptr_from_int, int_from_ptr, to_usize, panic)
+use std.rt (heap_alloc, heap_free, store_u8, load_u8, copy_bytes, ptr_from_int, int_from_ptr, to_usize, panic, str_ptr, str_from_parts, addr_of)
+use std.core (ptr_off)
 
 pub struct Arena {
   base: RawPtr
@@ -147,6 +148,314 @@ impl Arena {
   pub fn base_ptr(ref self) -> RawPtr {
     self.base
   }
+
+  /* Rollback checkpoint: the current bump position. `rollback_to` restores
+     it, reclaiming every allocation made since in O(1). A checkpoint newer
+     than the current position is refused (returns false, no change). */
+  @inline(always)
+  pub fn checkpoint(ref self) -> USize {
+    self.pos
+  }
+
+  @inline(always)
+  pub fn rollback_to(inout self, mark: USize) -> Bool {
+    if mark > self.pos {
+      return false
+    }
+    self.pos = mark
+    true
+  }
+}
+
+/* Scoped scratch storage (SWT-051). A `Scratch` owns one bump buffer (an
+   `Arena`) that a parser fills with short-lived token copies and reclaims
+   with mark/rollback or a full reset. Callers never see `RawPtr`: the only
+   values handed out are opaque `ScratchView` tokens (owner id, generation,
+   offset, length) that are resolved back to bytes exclusively through
+   `Scratch` methods, which revalidate the token against the live buffer.
+   A token that escapes its scope — returned, stored, captured, or simply
+   used after rollback/reset — resolves to `Option.none`/`false` instead of
+   dangling memory. The handle is a local resource: pass it `inout` down
+   the parser call chain and the lexical borrow checker rejects returning
+   it, storing it in an aggregate, capturing it in a closure or task, or
+   resuming it out of a handler (E1042/E1044/E0601). Dropping the handle
+   at scope exit frees the buffer on every path, including `return`,
+   `fail`, `?`, and early `break`. (A callback parameter cannot be
+   declared `inout` — fn types carry no borrow kinds — so the `with`
+   guard form below is the callback-shaped entry point.) */
+
+// Retain a distinct one-byte allocation in every token. The allocator
+// cannot recycle this identity while an old view or mark exists.
+fn scratch_owner() -> String {
+  unsafe {
+    let cell = heap_alloc(1usize)
+    store_u8(cell, 0usize, 0u8)
+    str_from_parts(cell, 1usize)
+  }
+}
+
+pub struct ScratchMark {
+  id: String
+  pos: USize
+  gen: U64
+}
+
+pub struct ScratchView {
+  id: String
+  gen: U64
+  off: USize
+  len: USize
+}
+
+pub struct Scratch {
+  arena: Arena
+  id: String
+  gen: U64
+  high: USize
+}
+
+impl Scratch {
+  pub fn new(cap: USize) -> Scratch {
+    let a = Arena.new_mmap(cap)
+    Scratch(arena: a, id: scratch_owner(), gen: 0u64, high: 0usize)
+  }
+
+  /* Wrap an existing arena as scratch storage. The scratch takes ownership
+     of the arena; dropping the scratch frees its buffer. */
+  pub fn from_arena(arena: Arena) -> Scratch {
+    let used = arena.pos
+    Scratch(arena: arena, id: scratch_owner(), gen: 0u64, high: used)
+  }
+
+  @inline(always)
+  fn bump_high(inout self) -> Unit {
+    if self.arena.pos > self.high {
+      self.high = self.arena.pos
+    }
+  }
+
+  @inline(always)
+  fn view_at(ref self, off: USize, len: USize) -> ScratchView {
+    ScratchView(id: self.id, gen: self.gen, off: off, len: len)
+  }
+
+  fn valid_view(ref self, v: ScratchView) -> Bool {
+    if str_ptr(v.id) != str_ptr(self.id) || v.gen != self.gen {
+      return false
+    }
+    if v.off > self.arena.pos {
+      return false
+    }
+    v.len <= self.arena.pos - v.off
+  }
+
+  pub fn valid(ref self, v: ScratchView) -> Bool {
+    self.valid_view(v)
+  }
+
+  /* Checkpoint the bump position for `rollback`. */
+  @inline(always)
+  pub fn mark(ref self) -> ScratchMark {
+    ScratchMark(id: self.id, pos: self.arena.pos, gen: self.gen)
+  }
+
+  /* A successful rollback invalidates all views and marks, including
+     those before m. Reusing the same offsets cannot revive old tokens. */
+  pub fn rollback(inout self, m: ScratchMark) -> Bool {
+    if str_ptr(m.id) != str_ptr(self.id) || m.gen != self.gen {
+      return false
+    }
+    if m.pos > self.arena.pos {
+      return false
+    }
+    self.gen += 1u64
+    self.arena.pos = m.pos
+    true
+  }
+
+  /* Reclaim the whole buffer and advance the generation, invalidating
+     every outstanding view and mark at once. */
+  pub fn reset(inout self) -> Unit {
+    self.gen += 1u64
+    self.arena.reset()
+  }
+
+  /* Reserve `n` zero-filled bytes. The returned view is valid until the
+     next successful rollback or reset. */
+  pub fn alloc(inout self, n: USize) -> Option[ScratchView] {
+    let off = self.arena.pos
+    match self.arena.alloc_bytes(n) {
+      .some(p) {
+        var i: USize = 0usize
+        while i < n {
+          unsafe { store_u8(p, i, 0u8) }
+          i += 1usize
+        }
+        (inout self).bump_high()
+        Option.some(self.view_at(off, n))
+      }
+      .none { Option.none }
+    }
+  }
+
+  /* Copy a string's bytes into scratch and return a view of the copy. */
+  pub fn copy_str(inout self, ref s: String) -> Option[ScratchView] {
+    let n = s.len()
+    let off = self.arena.pos
+    match self.arena.alloc_bytes(n) {
+      .some(p) {
+        if n > 0usize {
+          unsafe { copy_bytes(p, str_ptr(s), n) }
+        }
+        (inout self).bump_high()
+        Option.some(self.view_at(off, n))
+      }
+      .none { Option.none }
+    }
+  }
+
+  /* Copy a byte buffer into scratch and return a view of the copy. */
+  pub fn copy_bytes(inout self, ref b: Bytes) -> Option[ScratchView] {
+    let n = b.len()
+    let off = self.arena.pos
+    match self.arena.alloc_bytes(n) {
+      .some(p) {
+        if n > 0usize {
+          unsafe { copy_bytes(p, ptr_off(addr_of(b[0usize]), 0usize), n) }
+        }
+        (inout self).bump_high()
+        Option.some(self.view_at(off, n))
+      }
+      .none { Option.none }
+    }
+  }
+
+  /* Overwrite the start of a live view with `s` when it fits (in-place
+     parser normalization). Returns false for stale views or short space. */
+  pub fn write_str(inout self, v: ScratchView, ref s: String) -> Bool {
+    if !self.valid_view(v) {
+      return false
+    }
+    let n = s.len()
+    if n > v.len {
+      return false
+    }
+    if n > 0usize {
+      unsafe { copy_bytes(ptr_off(self.arena.base, v.off), str_ptr(s), n) }
+    }
+    true
+  }
+
+  pub fn view_len(ref self, v: ScratchView) -> Option[USize] {
+    if self.valid_view(v) {
+      Option.some(v.len)
+    } else {
+      Option.none
+    }
+  }
+
+  pub fn byte_at(ref self, v: ScratchView, i: USize) -> Option[U8] {
+    if !self.valid_view(v) || i >= v.len {
+      return Option.none
+    }
+    let b = unsafe { load_u8(ptr_off(self.arena.base, v.off), i) }
+    Option.some(b)
+  }
+
+  pub fn set_byte(inout self, v: ScratchView, i: USize, b: U8) -> Bool {
+    if !self.valid_view(v) || i >= v.len {
+      return false
+    }
+    unsafe { store_u8(ptr_off(self.arena.base, v.off), i, b) }
+    true
+  }
+
+  /* Byte-for-byte comparison against a string without materializing. */
+  pub fn eq_str(ref self, v: ScratchView, ref s: String) -> Bool {
+    if !self.valid_view(v) {
+      return false
+    }
+    let n = s.len()
+    if n != v.len {
+      return false
+    }
+    if n == 0usize {
+      return true
+    }
+    var i: USize = 0usize
+    let base = self.arena.base
+    let sp = str_ptr(s)
+    while i < n {
+      let a = unsafe { load_u8(base, v.off + i) }
+      let b = unsafe { load_u8(sp, i) }
+      if a != b {
+        return false
+      }
+      i += 1usize
+    }
+    true
+  }
+
+  /* Materialize an owned byte copy of a live view. This is the only way
+     bytes leave the scratch: the result is an ordinary `Bytes` that may
+     outlive the scope freely. */
+  pub fn bytes(ref self, v: ScratchView) -> Option[Bytes] {
+    if !self.valid_view(v) {
+      return Option.none
+    }
+    var out: Bytes = Bytes.empty()
+    var i: USize = 0usize
+    while i < v.len {
+      let b = unsafe { load_u8(self.arena.base, v.off + i) }
+      (inout out).push(b)
+      i += 1usize
+    }
+    Option.some(out)
+  }
+
+  /* Materialize an owned `String` copy of a live view (see `bytes`). */
+  pub fn text(ref self, v: ScratchView) -> Option[String] {
+    match self.bytes(v) {
+      .some(b) { Option.some(String.from_bytes(ref b)) }
+      .none { Option.none }
+    }
+  }
+
+  @inline(always)
+  pub fn used(ref self) -> USize {
+    self.arena.pos
+  }
+
+  @inline(always)
+  pub fn capacity(ref self) -> USize {
+    self.arena.cap
+  }
+
+  /* Peak `used` observed since creation (rollback does not lower it,
+     reset does not clear it). This is the scratch working-set bound a
+     parser can budget against. */
+  @inline(always)
+  pub fn high_water(ref self) -> USize {
+    self.high
+  }
+}
+
+/* `with` guard form: `with scratch_scope(cap) as s { ... }` binds a fresh
+   `Scratch` for the block. The handle drops at block exit on every path
+   (normal completion, `return`, `fail`, `?`, `break`), freeing the buffer
+   and leaving any escaped views unresolvable. */
+pub struct ScratchScope {
+  cap: USize
+}
+
+impl Enter for ScratchScope {
+  fn enter(inout self) -> Scratch {
+    Scratch.new(self.cap)
+  }
+}
+
+pub fn scratch_scope(cap: USize) -> ScratchScope {
+  ScratchScope(cap: cap)
 }
 "###)
 }

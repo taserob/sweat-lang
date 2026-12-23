@@ -43,8 +43,24 @@ def verify(archive, temp):
               ROOT / "tools/sweat-install.swt"]
     receipt = "".join(f"{sha256(f.read_bytes()).hexdigest()}  {f.relative_to(ROOT)}\n" for f in inputs)
     packages = sorted((ROOT / "packages").glob("*/sweat.json"))
+    files["packages/fibers/README.md"] = "packages/fibers/README.md"
+    files["packages/property/README.md"] = "packages/property/README.md"
     files["packages/simulation/README.md"] = "packages/simulation/README.md"
+    for path in ("simulation/PROGRESS.md", "simulation/VIRTUAL_TIME.md", "simulation/SERVICE_TESTING.md"):
+        files["packages/" + path] = "packages/" + path
     for pattern in (
+        "packages/sweat-ui/*.md", "packages/sweat-ui/bench/sweat.json",
+        "packages/sweat-ui/bench/src/*.swt", "packages/sweat-ui/examples/keyed-rows/sweat.json",
+        "packages/sweat-ui/examples/keyed-rows/src/*.swt",
+        "packages/sweat-ui/tests/cocoa_ime_smoke/sweat.json",
+        "packages/sweat-ui/tests/cocoa_ime_smoke/src/*.swt",
+        "packages/sweat-ui/tests/cocoa_ime_smoke/README.md",
+        "packages/sweat-ui/tests/native_window_smoke/sweat.json",
+        "packages/sweat-ui/tests/native_window_smoke/src/*.swt",
+        "packages/sweat-ui/tests/native_window_smoke/README.md",
+        "examples/ui-settings/sweat.json",
+        "examples/ui-settings/src/*.swt", "examples/ui-settings/README.md",
+        "examples/ui-studio/sweat.json", "examples/ui-studio/src/*.swt", "examples/ui-studio/README.md",
         "packages/sweat-motion/shaders/*.comp", "packages/sweat-motion/shaders/*.glsl",
         "packages/sweat-motion/assets/tase_wordmark_sdf.png", "packages/sweat-motion/README.md",
         "packages/sweat-motion/COMPOSING.md", "packages/sweat-motion/ROADMAP.md",
@@ -73,6 +89,10 @@ def verify(archive, temp):
         files[file] = file
     for file in ("llms.txt", "llms-full.txt", "dictionary.json"):
         files["docs/" + file] = "docs/agent/" + file
+    for source_rel in files.values():
+        source = ROOT / source_rel
+        assert source.is_file() and not source.is_symlink(), source_rel
+        assert source.resolve().is_relative_to(ROOT), source_rel
     bundle = temp / name
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
@@ -114,6 +134,7 @@ def verify(archive, temp):
     native(compiler, "check", "reports", cwd=temp)
     native(compiler, "test", "reports", cwd=temp)
     native(compiler, "build", "reports", "--release", "--strip", "-o", "reports-cli", cwd=temp)
+    assert native("./reports-cli", "3", cwd=temp).strip() == "14"
     assert native("./reports-cli", cwd=temp).strip() == "333383335000"
     native(compiler, "build", "reports", "-g", "--no-cache", "-o", "reports-debug", cwd=temp)
     assert "sweatc " + version in run("readelf", "--debug-dump=info", "reports-debug", cwd=temp)
@@ -129,6 +150,19 @@ def verify(archive, temp):
         assert f"| `{mod}` | [{pkg.name}]({pkg.name}/)" in catalog
         native(compiler, "check", pkg, cwd=temp)
     native(compiler, "check", "apps/smotion", cwd=bundle)
+    native(compiler, "check", "examples/ui-settings", cwd=bundle)
+    native(compiler, "check", "examples/ui-studio", cwd=bundle)
+    # Nested sweat-ui consumers shipped with the docs that build them
+    # (CACHE.md bench, LAYOUT.md keyed-rows, cocoa_ime_smoke README).
+    # Their sweat_ui -> pool dependency closure is in the archive.
+    for nested in ("bench", "examples/keyed-rows", "tests/cocoa_ime_smoke", "tests/native_window_smoke"):
+        native(compiler, "check", f"packages/sweat-ui/{nested}", cwd=bundle)
+    native(compiler, "build", "packages/sweat-ui/examples/keyed-rows", "--no-cache",
+           "-o", "keyed-rows", cwd=bundle)
+    assert native("./keyed-rows", cwd=bundle).strip() == "KEYED_ROWS_EXAMPLE_OK"
+    native(compiler, "build", "packages/sweat-ui/tests/cocoa_ime_smoke", "--no-cache",
+           "-o", "cocoa-ime-smoke", cwd=bundle)
+    assert '"ok":true' in native("./cocoa-ime-smoke", cwd=bundle)
     native(compiler, "build", "examples/sim-counter", "--release", "-o", "counter", cwd=bundle)
     report = json.loads(native("./counter", "--exhaustive", "--json", cwd=bundle))
     assert (report["status"], report["runs"], report["totalSteps"]) == ("pass", 6, 24)

@@ -1,0 +1,728 @@
+module simulation.transport
+
+use simulation.virtual_time (CoopTask, Step)
+use std.net (TcpListener, TcpStream)
+
+// Bounded replay transport (SWT-061).
+//
+// `FakeTransport` replays a fixed script of events — connect ok/refused,
+// partial writes, partial reads, timeouts and disconnects — with every
+// step and byte counted against a `TransportConfig`. No socket is
+// opened and no wall clock is read: a `timeout_after(ms)` event advances
+// the caller's virtual clock, and the exchange fails with `timeout`
+// when that clock passes the caller's deadline.
+//
+// Two drivers share the same primitives:
+// - `exchange` is a synchronous loop over a virtual clock starting at
+//   0ms, with an optional step-count cancellation point.
+// - `TransportTask` is a `simulation.virtual_time.CoopTask`: each poll
+//   consumes one scripted event, timeouts become `Step.sleep`, and
+//   cancelling the task (or finishing it) closes the transport through
+//   `cleanup`, exactly once.
+//
+// Retry rule: an attempt may be repeated only when the request is
+// idempotent or when no byte of it was accepted yet. A non-idempotent
+// request whose write partially landed is therefore never sent twice;
+// `FakeTransport.outbox_text()` shows the accepted bytes verbatim so a
+// test can assert the payload appears exactly once. Every path —
+// success, failure, cancellation, exhaustion — closes the transport
+// once (`close_count` stays 1 however often `close` is called).
+//
+// `loopback_exchange` runs the same request/response shape over a real
+// TCP loopback socket; comparing its result with a scripted fake proves
+// the fake reassembles split reads the same way a byte stream does.
+
+/// One scripted transport event.
+pub enum Script {
+  connect_ok
+  connect_refused
+  partial_write(accepted: USize)
+  partial_read(data: String)
+  timeout_after(ms: U64)
+  disconnect
+}
+
+/// Bounds enforced by the fake: script steps consumed, request bytes,
+/// response bytes and bytes per read.
+pub struct TransportConfig {
+  pub max_script_steps: USize
+  pub max_payload_bytes: USize
+  pub max_response_bytes: USize
+  pub max_read_chunk: USize
+}
+
+impl TransportConfig {
+  pub fn defaults() -> TransportConfig {
+    TransportConfig(max_script_steps: 10000usize, max_payload_bytes: 65536usize,
+      max_response_bytes: 1048576usize, max_read_chunk: 8192usize)
+  }
+}
+
+/// Outcome of one primitive transport operation.
+pub enum OpOutcome {
+  accepted(n: USize)
+  chunk(data: String)
+  refused
+  timed_out(ms: U64)
+  disconnected
+  exhausted
+  bound_exceeded
+  closed
+}
+
+fn outcome_status(ref outcome: OpOutcome) -> String {
+  match outcome {
+    .accepted(n: _) { "ok" }
+    .chunk(data: _) { "ok" }
+    .refused { "connect_refused" }
+    .timed_out(ms: _) { "timeout" }
+    .disconnected { "disconnected" }
+    .exhausted { "script_exhausted" }
+    .bound_exceeded { "bound_exceeded" }
+    .closed { "closed" }
+  }
+}
+
+fn sat_add_ms(a: U64, b: U64) -> U64 {
+  if b > 18446744073709551615u64 - a { return 18446744073709551615u64 }
+  a + b
+}
+
+enum Take {
+  event(ev: Script)
+  failed(outcome: OpOutcome)
+}
+
+struct TransportState {
+  cfg: TransportConfig
+  script: List[Script]
+  pos: USize
+  read_buffer: String
+  outbox: String
+  trace: List[String]
+  steps_used: USize
+  closed: Bool
+  close_count: USize
+  connects: USize
+}
+
+/// Scripted, bounded transport fake. Box-backed like the other fakes:
+/// clones share state, so a test can keep a probe handle while a
+/// `TransportTask` (copied into a scope) drives the transport.
+pub struct FakeTransport {
+  state: Box[TransportState]
+}
+
+impl FakeTransport {
+  /// Build a fake over `script` with explicit bounds. Any zero bound is
+  /// rejected: an unbounded fake would hang or grow without limit.
+  pub fn new(script: List[Script], cfg: TransportConfig) fails String -> FakeTransport {
+    if cfg.max_script_steps == 0usize { fail "max_script_steps must be at least 1" }
+    if cfg.max_payload_bytes == 0usize { fail "max_payload_bytes must be at least 1" }
+    if cfg.max_response_bytes == 0usize { fail "max_response_bytes must be at least 1" }
+    if cfg.max_read_chunk == 0usize { fail "max_read_chunk must be at least 1" }
+    FakeTransport(state: Box.new(TransportState(cfg: cfg, script: script, pos: 0usize,
+          read_buffer: "", outbox: "", trace: List.empty(), steps_used: 0usize,
+          closed: false, close_count: 0usize, connects: 0usize)))
+  }
+
+  /// Build a fake with `TransportConfig.defaults()` bounds.
+  pub fn with_script(script: List[Script]) fails String -> FakeTransport {
+    FakeTransport.new(script, TransportConfig.defaults())?
+  }
+
+  pub fn config(ref self) -> TransportConfig { self.state.get().cfg }
+  pub fn trace(ref self) -> List[String] { self.state.get().trace }
+  pub fn outbox_text(ref self) -> String { self.state.get().outbox }
+  pub fn steps_used(ref self) -> USize { self.state.get().steps_used }
+  pub fn connects(ref self) -> USize { self.state.get().connects }
+  pub fn is_closed(ref self) -> Bool { self.state.get().closed }
+  pub fn close_count(ref self) -> USize { self.state.get().close_count }
+
+  /// Close the transport. Idempotent: the close is counted once, so
+  /// `close_count()` can never exceed 1.
+  pub fn close(ref self) -> Unit {
+    var s = self.state.get()
+    if s.closed { return }
+    s.closed = true
+    s.close_count += 1usize
+    s.trace.push("close")
+    self.state.set(s)
+  }
+
+  // Consume the next script event, or report why none is available.
+  fn take(ref self) -> Take {
+    var s = self.state.get()
+    if s.closed {
+      s.trace.push("closed")
+      self.state.set(s)
+      return Take.failed(outcome: OpOutcome.closed)
+    }
+    if s.steps_used >= s.cfg.max_script_steps {
+      s.trace.push("bound_exceeded")
+      self.state.set(s)
+      return Take.failed(outcome: OpOutcome.bound_exceeded)
+    }
+    if s.pos >= s.script.len() {
+      s.trace.push("exhausted")
+      self.state.set(s)
+      return Take.failed(outcome: OpOutcome.exhausted)
+    }
+    let ev = s.script[s.pos]
+    s.pos += 1usize
+    s.steps_used += 1usize
+    self.state.set(s)
+    Take.event(ev: ev)
+  }
+
+  fn record(ref self, line: String) -> Unit {
+    var s = self.state.get()
+    s.trace.push(line)
+    self.state.set(s)
+  }
+
+  pub fn op_connect(ref self) -> OpOutcome {
+    let taken = self.take()
+    match taken {
+      .failed(outcome: oc) { oc }
+      .event(ev: ev) {
+        match ev {
+          .connect_ok {
+            var s = self.state.get()
+            s.connects += 1usize
+            self.state.set(s)
+            self.record("connect:ok")
+            OpOutcome.accepted(n: 0usize)
+          }
+          .connect_refused {
+            var s = self.state.get()
+            s.connects += 1usize
+            self.state.set(s)
+            self.record("connect:refused")
+            OpOutcome.refused
+          }
+          .timeout_after(ms: ms) {
+            self.record("timeout:{ms}")
+            OpOutcome.timed_out(ms: ms)
+          }
+          .disconnect {
+            self.record("disconnect")
+            OpOutcome.disconnected
+          }
+          .partial_write(accepted: _) {
+            self.record("unexpected:partial_write")
+            OpOutcome.disconnected
+          }
+          .partial_read(data: _) {
+            self.record("unexpected:partial_read")
+            OpOutcome.disconnected
+          }
+        }
+      }
+    }
+  }
+
+  pub fn op_write(ref self, data: String, offset: USize) -> OpOutcome {
+    if data.len() > self.state.get().cfg.max_payload_bytes {
+      self.record("bound_exceeded")
+      return OpOutcome.bound_exceeded
+    }
+    if offset > data.len() {
+      self.record("bound_exceeded")
+      return OpOutcome.bound_exceeded
+    }
+    let taken = self.take()
+    match taken {
+      .failed(outcome: oc) { oc }
+      .event(ev: ev) {
+        match ev {
+          .partial_write(accepted: want) {
+            let remaining = data.len() - offset
+            let n = if want < remaining { want } else { remaining }
+            var s = self.state.get()
+            s.outbox = s.outbox + data.slice(offset, offset + n)
+            self.state.set(s)
+            self.record("write:{n}")
+            OpOutcome.accepted(n: n)
+          }
+          .timeout_after(ms: ms) {
+            self.record("timeout:{ms}")
+            OpOutcome.timed_out(ms: ms)
+          }
+          .disconnect {
+            self.record("disconnect")
+            OpOutcome.disconnected
+          }
+          .connect_ok {
+            self.record("unexpected:connect_ok")
+            OpOutcome.disconnected
+          }
+          .connect_refused {
+            self.record("unexpected:connect_refused")
+            OpOutcome.disconnected
+          }
+          .partial_read(data: _) {
+            self.record("unexpected:partial_read")
+            OpOutcome.disconnected
+          }
+        }
+      }
+    }
+  }
+
+  pub fn op_read(ref self) -> OpOutcome {
+    var buffered = self.state.get().read_buffer
+    if buffered.is_empty() {
+      let taken = self.take()
+      match taken {
+        .failed(outcome: oc) { return oc }
+        .event(ev: ev) {
+          match ev {
+            .partial_read(data: d) {
+              var s = self.state.get()
+              s.read_buffer = d
+              self.state.set(s)
+              buffered = d
+            }
+            .timeout_after(ms: ms) {
+              self.record("timeout:{ms}")
+              return OpOutcome.timed_out(ms: ms)
+            }
+            .disconnect {
+              self.record("disconnect")
+              return OpOutcome.disconnected
+            }
+            .connect_ok {
+              self.record("unexpected:connect_ok")
+              return OpOutcome.disconnected
+            }
+            .connect_refused {
+              self.record("unexpected:connect_refused")
+              return OpOutcome.disconnected
+            }
+            .partial_write(accepted: _) {
+              self.record("unexpected:partial_write")
+              return OpOutcome.disconnected
+            }
+          }
+        }
+      }
+    }
+    let cap = self.state.get().cfg.max_read_chunk
+    let n = if buffered.len() < cap { buffered.len() } else { cap }
+    let chunk = buffered.slice(0usize, n)
+    var s = self.state.get()
+    s.read_buffer = buffered.slice(n, buffered.len())
+    self.state.set(s)
+    self.record("read:{n}")
+    OpOutcome.chunk(data: chunk)
+  }
+}
+
+// --- Synchronous exchange over a virtual clock ---
+
+/// Result of one synchronous `exchange` run.
+pub struct Exchange {
+  pub status: String
+  pub response: String
+  pub attempts: USize
+  pub bytes_written: USize
+  pub finish_ms: U64
+  pub close_count: USize
+  pub trace: List[String]
+}
+
+fn exchange_result(status: String, response: String, attempts: USize, written: USize, clock: U64, ref t: FakeTransport) -> Exchange {
+  Exchange(status: status, response: response, attempts: attempts, bytes_written: written,
+    finish_ms: clock, close_count: t.close_count(), trace: t.trace())
+}
+
+/// Drive one request/response exchange against the fake, starting a
+/// virtual clock at 0ms. `expected_len` bytes must arrive for success,
+/// or 0 to read until disconnect (EOF). A `timeout_after` event advances
+/// the virtual clock; passing `deadline_ms` fails the attempt with
+/// `timeout`. `cancel_at_step` (0 = never) aborts with `cancelled`
+/// after that many transport operations of this exchange. The transport
+/// is closed exactly once on every path.
+pub fn exchange(inout t: FakeTransport, payload: String, expected_len: USize, idempotent: Bool, deadline_ms: U64, max_attempts: USize, cancel_at_step: USize) -> Exchange {
+  var clock = 0u64
+  var ops = 0usize
+  var total_written = 0usize
+  if max_attempts == 0usize {
+    t.close()
+    return exchange_result("bound_exceeded", "", 0usize, 0usize, clock, t)
+  }
+  let cfg = t.config()
+  if payload.len() > cfg.max_payload_bytes || expected_len > cfg.max_response_bytes {
+    t.close()
+    return exchange_result("bound_exceeded", "", 0usize, 0usize, clock, t)
+  }
+  var attempt = 0usize
+  while attempt < max_attempts {
+    attempt += 1usize
+    var written = 0usize
+    var response = ""
+    var failure = ""
+    var retryable = true
+    // Connect phase.
+    if cancel_at_step > 0usize && ops >= cancel_at_step {
+      t.close()
+      return exchange_result("cancelled", response, attempt, total_written, clock, t)
+    }
+    ops += 1usize
+    match t.op_connect() {
+      .accepted(n: _) {}
+      .refused { failure = "connect_refused" }
+      .timed_out(ms: ms) {
+        clock = sat_add_ms(clock, ms)
+        failure = if clock > deadline_ms { "timeout" } else { "disconnected" }
+      }
+      other { failure = outcome_status(other) }
+    }
+    // Write phase.
+    while failure == "" && written < payload.len() {
+      if cancel_at_step > 0usize && ops >= cancel_at_step {
+        t.close()
+        return exchange_result("cancelled", response, attempt, total_written, clock, t)
+      }
+      ops += 1usize
+      match t.op_write(payload, written) {
+        .accepted(n: n) {
+          written += n
+          total_written += n
+        }
+        .timed_out(ms: ms) {
+          clock = sat_add_ms(clock, ms)
+          if clock > deadline_ms { failure = "timeout" }
+        }
+        other { failure = outcome_status(other) }
+      }
+    }
+    // Read phase.
+    var eof = false
+    while failure == "" && !eof && (expected_len == 0usize || response.len() < expected_len) {
+      if cancel_at_step > 0usize && ops >= cancel_at_step {
+        t.close()
+        return exchange_result("cancelled", response, attempt, total_written, clock, t)
+      }
+      ops += 1usize
+      match t.op_read() {
+        .chunk(data: d) {
+          if response.len() + d.len() > cfg.max_response_bytes {
+            failure = "bound_exceeded"
+          } else {
+            response = response + d
+          }
+        }
+        .timed_out(ms: ms) {
+          clock = sat_add_ms(clock, ms)
+          if clock > deadline_ms { failure = "timeout" }
+        }
+        .disconnected {
+          if expected_len == 0usize {
+            eof = true
+          } else {
+            failure = "disconnected"
+          }
+        }
+        other { failure = outcome_status(other) }
+      }
+    }
+    if failure == "" {
+      t.close()
+      return exchange_result("ok", response, attempt, total_written, clock, t)
+    }
+    retryable = idempotent || written == 0usize
+    let not_terminal = failure != "script_exhausted" && failure != "bound_exceeded" && failure != "closed"
+    let can_retry = retryable && attempt < max_attempts && not_terminal
+    if !can_retry {
+      t.close()
+      return exchange_result(failure, response, attempt, total_written, clock, t)
+    }
+  }
+  t.close()
+  exchange_result("timeout", "", attempt, total_written, clock, t)
+}
+
+// --- Cooperative task driver (virtual clock via simulation.virtual_time) ---
+
+/// A `CoopTask` that drives a `FakeTransport` one scripted event per
+/// poll. `timeout_after` events become `Step.sleep`, so a whole
+/// split-read/timeout/retry exchange replays in virtual time with no
+/// socket and no wall-clock sleep. Cancellation closes the transport
+/// through `cleanup`.
+pub struct TransportTask {
+  pub transport: FakeTransport
+  pub payload: String
+  pub expected_len: USize
+  pub idempotent: Bool
+  pub deadline_ms: U64
+  pub max_attempts: USize
+  phase: Int
+  written: USize
+  response: String
+  attempts: USize
+  wake_at: U64
+  has_wake: Bool
+  pending_failure: String
+  cleanups: USize
+}
+
+impl TransportTask {
+  pub fn new(transport: FakeTransport, payload: String, expected_len: USize, idempotent: Bool, deadline_ms: U64, max_attempts: USize) -> TransportTask {
+    TransportTask(transport: transport, payload: payload, expected_len: expected_len,
+      idempotent: idempotent, deadline_ms: deadline_ms, max_attempts: max_attempts,
+      phase: 0, written: 0usize, response: "", attempts: 1usize,
+      wake_at: 0u64, has_wake: false, pending_failure: "", cleanups: 0usize)
+  }
+
+  /// Total accepted response bytes of the current/last attempt.
+  pub fn response_text(ref self) -> String { self.response }
+
+  fn can_retry(ref self, failure: String) -> Bool {
+    if failure == "script_exhausted" || failure == "bound_exceeded" || failure == "closed" {
+      return false
+    }
+    if self.attempts >= self.max_attempts { return false }
+    self.idempotent || self.written == 0usize
+  }
+
+  fn retry_or_fail(inout self, failure: String) -> Step {
+    if self.can_retry(failure) {
+      self.attempts += 1usize
+      self.phase = 0
+      self.written = 0usize
+      self.response = ""
+      self.pending_failure = ""
+      Step.yield_now
+    } else {
+      Step.failed(reason: failure)
+    }
+  }
+
+  fn on_timeout(inout self, now_ms: U64, ms: U64) -> Step {
+    self.wake_at = sat_add_ms(now_ms, ms)
+    self.has_wake = true
+    if self.wake_at > self.deadline_ms {
+      self.pending_failure = "timeout"
+    } else {
+      self.pending_failure = ""
+    }
+    Step.sleep(ms: ms)
+  }
+}
+
+impl CoopTask for TransportTask {
+  fn poll(inout self, now_ms: U64) -> Step {
+    if self.has_wake {
+      self.has_wake = false
+      if self.pending_failure != "" {
+        let failure = self.pending_failure
+        self.pending_failure = ""
+        return (inout self).retry_or_fail(failure)
+      }
+      // Woke from a sub-deadline timeout: continue the same phase.
+    }
+    if self.phase == 1 && self.written >= self.payload.len() {
+      self.phase = 2
+    }
+    if self.phase == 2 && self.expected_len > 0usize && self.response.len() >= self.expected_len {
+      return Step.done(value: self.response)
+    }
+    if self.phase == 0 {
+      match self.transport.op_connect() {
+        .accepted(n: _) {
+          self.phase = 1
+          Step.yield_now
+        }
+        .refused { (inout self).retry_or_fail("connect_refused") }
+        .timed_out(ms: ms) { (inout self).on_timeout(now_ms, ms) }
+        other { (inout self).retry_or_fail(outcome_status(other)) }
+      }
+    } else if self.phase == 1 {
+      match self.transport.op_write(self.payload, self.written) {
+        .accepted(n: n) {
+          self.written += n
+          Step.yield_now
+        }
+        .timed_out(ms: ms) { (inout self).on_timeout(now_ms, ms) }
+        other { (inout self).retry_or_fail(outcome_status(other)) }
+      }
+    } else {
+      match self.transport.op_read() {
+        .chunk(data: d) {
+          self.response = self.response + d
+          Step.yield_now
+        }
+        .timed_out(ms: ms) { (inout self).on_timeout(now_ms, ms) }
+        .disconnected {
+          if self.expected_len == 0usize {
+            Step.done(value: self.response)
+          } else {
+            (inout self).retry_or_fail("disconnected")
+          }
+        }
+        other { (inout self).retry_or_fail(outcome_status(other)) }
+      }
+    }
+  }
+
+  fn cleanup(inout self) {
+    self.cleanups += 1usize
+    self.transport.close()
+  }
+
+  fn cleanup_count(ref self) -> USize { self.cleanups }
+}
+
+// --- Real loopback comparison ---
+
+/// Run the same shape of exchange over a real TCP loopback socket: dial
+/// 127.0.0.1 on an ephemeral port, write `payload`, read the echo back
+/// in chunks of at most `max_chunk` bytes until `expected_len` bytes
+/// arrive or EOF, then close client, server and listener once each.
+/// Comparing the result with a scripted fake exchange shows the fake
+/// reassembles split reads exactly like a byte stream.
+pub fn loopback_exchange(payload: String, expected_len: USize, max_chunk: USize) io fails IoError -> String {
+  let listener = TcpListener.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32)?
+  let port = listener.local_port()
+  let client = TcpStream.connect_ipv4(127u8, 0u8, 0u8, 1u8, port)?
+  let server = listener.accept()?
+  client.write_all(payload)?
+  server.write_all(payload)?
+  var response = ""
+  while response.len() < expected_len {
+    let chunk = client.read_chunk(max_chunk)?
+    if chunk.is_empty() { break }
+    response = response + chunk
+  }
+  client.close()
+  server.close()
+  listener.close()
+  response
+}
+
+// --- Inline unit tests ---
+
+fn split_timeout_script() -> List[Script] {
+  var script: List[Script] = List.empty()
+  script.push(Script.connect_ok)
+  script.push(Script.partial_write(accepted: 4usize))
+  script.push(Script.partial_read(data: "hel"))
+  script.push(Script.timeout_after(ms: 50u64))
+  script.push(Script.connect_ok)
+  script.push(Script.partial_write(accepted: 4usize))
+  script.push(Script.partial_read(data: "hello"))
+  script.push(Script.disconnect)
+  script
+}
+
+test "transport replays split response timeout and idempotent retry" {
+  var t = FakeTransport.with_script(split_timeout_script()) else panic("transport config rejected")
+  let ex = exchange(inout t, "ping", 5usize, true, 40u64, 2usize, 0usize)
+  assert ex.status == "ok" && ex.response == "hello" && ex.attempts == 2usize
+  assert ex.finish_ms == 50u64 && ex.close_count == 1usize && t.close_count() == 1usize
+  assert ex.bytes_written == 8usize && t.outbox_text() == "pingping"
+  assert ex.trace[ex.trace.len() - 1usize] == "close"
+}
+
+test "transport never duplicates a non-idempotent write" {
+  var t = FakeTransport.with_script(split_timeout_script()) else panic("transport config rejected")
+  let ex = exchange(inout t, "ping", 5usize, false, 40u64, 3usize, 0usize)
+  assert ex.status == "timeout" && ex.attempts == 1usize
+  assert ex.bytes_written == 4usize && t.outbox_text() == "ping"
+  assert ex.close_count == 1usize && t.is_closed()
+  assert ex.finish_ms == 50u64
+}
+
+test "transport retries a refused connect and reads until disconnect" {
+  var script: List[Script] = List.empty()
+  script.push(Script.connect_refused)
+  script.push(Script.connect_ok)
+  script.push(Script.partial_write(accepted: 2usize))
+  script.push(Script.partial_read(data: "abc"))
+  script.push(Script.disconnect)
+  var t = FakeTransport.with_script(script) else panic("transport config rejected")
+  // Nothing was written before the refusal, so even a non-idempotent
+  // request may retry; expected_len=0 reads to EOF (disconnect).
+  let ex = exchange(inout t, "go", 0usize, false, 1000u64, 2usize, 0usize)
+  assert ex.status == "ok" && ex.response == "abc" && ex.attempts == 2usize
+  assert t.outbox_text() == "go" && ex.close_count == 1usize
+}
+
+test "transport cancellation closes once and stops mid-exchange" {
+  var t = FakeTransport.with_script(split_timeout_script()) else panic("transport config rejected")
+  // Cancel after connect + write, before the first read.
+  let ex = exchange(inout t, "ping", 5usize, true, 40u64, 2usize, 2usize)
+  assert ex.status == "cancelled" && ex.close_count == 1usize && t.close_count() == 1usize
+  assert t.outbox_text() == "ping"
+}
+
+test "transport bounds and exhaustion are reported, not hidden" {
+  var tiny = TransportConfig.defaults()
+  tiny.max_payload_bytes = 2usize
+  var t = FakeTransport.new(split_timeout_script(), tiny) else panic("transport config rejected")
+  let ex = exchange(inout t, "ping", 5usize, true, 40u64, 2usize, 0usize)
+  assert ex.status == "bound_exceeded" && ex.attempts == 0usize && ex.close_count == 1usize
+  assert t.outbox_text() == ""
+
+  var steps = TransportConfig.defaults()
+  steps.max_script_steps = 2usize
+  var t2 = FakeTransport.new(split_timeout_script(), steps) else panic("transport config rejected")
+  let ex2 = exchange(inout t2, "ping", 5usize, true, 40u64, 2usize, 0usize)
+  assert ex2.status == "bound_exceeded" && ex2.close_count == 1usize
+
+  let empty: List[Script] = List.empty()
+  var t3 = FakeTransport.with_script(empty) else panic("transport config rejected")
+  let ex3 = exchange(inout t3, "ping", 5usize, true, 40u64, 2usize, 0usize)
+  assert ex3.status == "script_exhausted" && ex3.attempts == 1usize && ex3.close_count == 1usize
+
+  var zero = TransportConfig.defaults()
+  zero.max_script_steps = 0usize
+  assert FakeTransport.new(split_timeout_script(), zero).is_err()
+}
+
+test "transport task replays timeout and retry under the cooperative scheduler" {
+  let probe = FakeTransport.with_script(split_timeout_script()) else panic("transport config rejected")
+  let task = TransportTask.new(probe, "ping", 5usize, true, 40u64, 2usize)
+  var scope: simulation.virtual_time.Scope[TransportTask] = simulation.virtual_time.Scope.new()
+  let id = (inout scope).add("request", task)
+  let rep = (inout scope).run_seeded(3u64, 1000usize) else panic("virtual exchange failed")
+  assert rep.now_ms == 50u64
+  match rep.outcomes[id] {
+    .completed(value: v) { assert v == "hello" }
+    .cancelled { panic("request must complete, not cancel") }
+    .failed(reason: r) { panic("request must not fail: " + r) }
+    .blocked(reason: r) { panic("request must not block: " + r) }
+  }
+  assert (inout scope).cleanups_of(id) == 1usize
+  assert probe.close_count() == 1usize && probe.outbox_text() == "pingping"
+}
+
+test "transport task cancellation joins once and closes transport once" {
+  let probe = FakeTransport.with_script(split_timeout_script()) else panic("transport config rejected")
+  let task = TransportTask.new(probe, "ping", 5usize, true, 40u64, 2usize)
+  var scope: simulation.virtual_time.Scope[TransportTask] = simulation.virtual_time.Scope.new()
+  let id = (inout scope).add("request", task)
+  (inout scope).cancel(id)
+  (inout scope).cancel(id)
+  assert (inout scope).cleanups_of(id) == 1usize
+  assert probe.close_count() == 1usize
+  let rep = (inout scope).run_seeded(3u64, 1000usize) else panic("join run failed")
+  match rep.outcomes[id] {
+    .cancelled {}
+    .completed(value: v) { panic("cancelled request completed " + v) }
+    .failed(reason: r) { panic("cancelled request failed " + r) }
+    .blocked(reason: r) { panic("cancelled request blocked " + r) }
+  }
+  assert probe.close_count() == 1usize
+  assert (inout scope).cleanups_of(id) == 1usize
+}
+
+test "transport loopback matches the scripted fake response" {
+  var t = FakeTransport.with_script(split_timeout_script()) else panic("transport config rejected")
+  let ex = exchange(inout t, "ping", 5usize, true, 40u64, 2usize, 0usize)
+  assert ex.status == "ok"
+  let live = loopback_exchange("hello", 5usize, 2usize) else panic("loopback exchange failed")
+  assert live == ex.response
+}

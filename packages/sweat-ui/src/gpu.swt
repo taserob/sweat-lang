@@ -2,15 +2,22 @@ module sweat_ui.gpu
 
 use std.rt (
   heap_alloc, heap_free, load_u8, fill_u32, zeroed_bytes, copy_bytes, addr_of,
-  int_from_ptr, ptr_from_int, to_usize, to_u32, to_i32, to_int, f64_to_int, to_f64
+  int_from_ptr, ptr_from_int, to_usize, to_u32, to_u8, to_i32, to_int, f64_to_int, to_f64
 )
+use std.uuid (Uuid, v4)
 use std.gui (NativeSurfaceHandle)
 use std.image (Image, rgba)
 use std.math (sqrt)
 use sweat_ui.color (Color)
 use sweat_ui.layout (Rect)
+use sweat_ui.damage (cacheable, scene_damage)
 use sweat_ui.scene (Scene, QuadPrimitive, TextPrimitive)
-use sweat_ui.scene (PRIM_QUAD, PRIM_TEXT)
+use sweat_ui.scene (PRIM_QUAD, PRIM_TEXT, PRIM_SPRITE)
+use sweat_ui.backend_present (
+  BackendReport, BufferReceipt, VulkanAtlas, AtlasRect, GlyphInstance,
+  classify_scene, vulkan_limits_reason, ATLAS_MAX_DIM, ATLAS_MAX_TEXELS,
+  BACKEND_CPU, BACKEND_VULKAN
+)
 use sweat_ui.raster (blend_pixel, draw_sprite)
 use std.font (Font, GlyphCache)
 use std.rt (to_f32)
@@ -40,6 +47,22 @@ pub struct GpuCapabilities {
   pub native_surface_bound: Bool
 }
 
+struct CpuFrame {
+  scene: Scene
+  background: U32
+  font_bytes: Bytes
+  width: I32
+  height: I32
+}
+
+// Both byte buffers remain alive throughout the comparison. Equal storage
+// is sufficient because font data is immutable and Bytes is copy-on-write.
+pub fn same_font_source(ref a: Bytes, ref b: Bytes) -> Bool {
+  if a.len() != b.len() { return false }
+  if a.is_empty() { return true }
+  unsafe { int_from_ptr(addr_of(a[0usize])) == int_from_ptr(addr_of(b[0usize])) }
+}
+
 pub struct GpuRenderer {
   pub caps: GpuCapabilities
   pub width: I32
@@ -48,7 +71,27 @@ pub struct GpuRenderer {
   pub rgba_cap: USize
   pub quads_drawn: U64
   pub texts_drawn: U64
+  pub sprites_drawn: U64
+  pub glyph_cells_drawn: U64
   pub frames_rendered: U64
+  pub frames_reused: U64
+  pub frames_partial: U64
+  cached: Option[CpuFrame]
+  // Private, never returned or shared. to_image() exports a separate copy.
+  snapshot: Bytes
+  pub frames_handed_off: U64
+  pub frames_presented: U64
+  pub frames_discarded: U64
+  pub generation: U64
+  pub renderer_id: Uuid
+  pub next_handoff_id: U64
+  pub pending_generation: U64
+  pub pending_handoff_id: U64
+  pub pending_width: I32
+  pub pending_height: I32
+  pub pending_backend: String
+  pub pending_pixels: Bytes
+  pub injected_vk_result: I32
   pub font: Option[Font]
   pub glyph_cache: GlyphCache
   pub backend_error: String
@@ -215,7 +258,11 @@ fn sdf_rounded_box(px: F64, py: F64, hx: F64, hy: F64, r: F64) -> F64 {
 }
 
 impl GpuRenderer {
-  /* Used by the executable's backend smoke test, not by the frame loop. */
+  /* Used by the executable's backend smoke test, not by the frame loop.
+     Compares a mixed quad/text/sprite scene against the CPU reference,
+     then proves offscreen hand-off never counts as presentation (only
+     a generation-checked host receipt does), injects a device loss,
+     and forces oversize/resize fallbacks. */
   pub fn validate_vulkan_reference(inout self) io -> Bool {
     self.resize(64i32, 64i32)
     var scene = Scene.new(64.0, 64.0)
@@ -228,10 +275,52 @@ impl GpuRenderer {
     scene.push_shadow_quad(Rect.new(12.0, 14.0, 38.0, 32.0),
       Color.rgba(40u8, 50u8, 200u8, 110u8), 5.0, 1.0, Color.rgb(250u8, 230u8, 20u8),
       Color.rgba(15u8, 20u8, 30u8, 130u8), 6.0, 3.0)
+    scene.push_text(10.0, 10.0, "A", Color.rgb(255u8, 255u8, 255u8), 14.0)
+    var image = Image.new(2u32, 2u32)
+    image.set_pixel_rgba(0u32, 0u32, 240u8, 30u8, 30u8, 255u8)
+    image.set_pixel_rgba(1u32, 0u32, 30u8, 240u8, 30u8, 128u8)
+    image.set_pixel_rgba(0u32, 1u32, 30u8, 30u8, 240u8, 255u8)
+    image.set_pixel_rgba(1u32, 1u32, 240u8, 240u8, 30u8, 64u8)
+    scene.push_sprite(Rect.new(40.0, 40.0, 8.0, 8.0), image, 255u8)
     let clear = Color.rgba(30u8, 70u8, 10u8, 30u8)
     self.render_scene(scene, clear)
     let reference = self.to_image()
+    let presented_before = self.frames_presented
+    let handed_before = self.frames_handed_off
     if !self.render_scene_vulkan(scene, clear) { return false }
+    if self.frames_presented != presented_before || self.frames_handed_off != handed_before + 1u64 {
+      self.backend_error = "offscreen hand-off must never count as presented"
+      return false
+    }
+    if !self.caps.supports_glyph_atlas {
+      self.backend_error = "Vulkan mixed scene did not report glyph atlas"
+      return false
+    }
+    match self.last_receipt() {
+      .some(rc) {
+        var stale_handoff = rc
+        stale_handoff.handoff_id = rc.handoff_id + 1u64
+        var foreign = rc
+        foreign.renderer_id = Uuid(hi: rc.renderer_id.hi + 1u64, lo: rc.renderer_id.lo)
+        if self.accept_host_receipt(stale_handoff) || self.accept_host_receipt(foreign) || !self.accept_host_receipt(rc) || self.accept_host_receipt(rc) {
+          self.backend_error = "host receipt identity check failed"
+          return false
+        }
+        if self.frames_presented != presented_before + 1u64 {
+          self.backend_error = "host receipt did not count as presented"
+          return false
+        }
+      }
+      .none {
+        self.backend_error = "Vulkan success left no host receipt"
+        return false
+      }
+    }
+    self.inject_vk_failure(-4i32)
+    if self.render_scene_vulkan(scene, clear) || !self.backend_error.contains("device-lost") || self.frames_presented != presented_before + 1u64 {
+      self.backend_error = "injected device loss misreported"
+      return false
+    }
     let actual = self.to_image()
     var i = 0usize
     while i < reference.pixels.len() {
@@ -243,24 +332,29 @@ impl GpuRenderer {
       }
       i += 1usize
     }
-    scene.push_text(10.0, 10.0, "A", Color.rgb(255u8, 255u8, 255u8), 7.0)
-    if self.render_scene_vulkan(scene, clear) || self.caps.api != GPU_API_SOFTWARE || self.caps.hardware_accelerated {
-      self.backend_error = "Vulkan text fallback misreported capabilities"
+    self.resize(5000i32, 64i32)
+    if self.render_scene_vulkan(scene, clear) || self.caps.api != GPU_API_SOFTWARE || self.frames_presented != presented_before + 1u64 {
+      self.backend_error = "Vulkan oversize fallback misreported"
+      self.resize(64i32, 64i32)
       return false
     }
-    var sprites = Scene.new(64.0, 64.0)
-    var image = Image.new(1u32, 1u32)
-    image.set_pixel_rgba(0u32, 0u32, 200u8, 50u8, 20u8, 128u8)
-    sprites.push_sprite(Rect.new(1.0, 1.0, 5.0, 5.0), image, 255u8)
-    if self.render_scene_vulkan(sprites, Color.transparent()) || self.caps.api != GPU_API_SOFTWARE {
-      self.backend_error = "Vulkan sprite fallback misreported capabilities"
+    if !self.backend_error.contains("4096") {
+      self.backend_error = "Vulkan oversize fallback lacked dimension reason"
+      self.resize(64i32, 64i32)
       return false
     }
-    let result = self.to_image().get_pixel(2u32, 2u32)
-    if result != rgba(200u8, 50u8, 20u8, 128u8) {
-      self.backend_error = "CPU sprite fallback/readback mismatch"
+    self.resize(48i32, 48i32)
+    self.render_scene(scene, clear)
+    if self.width != 48i32 || self.height != 48i32 || !self.has_buffer() {
+      self.backend_error = "resize left renderer without a buffer"
       return false
     }
+    let small = self.to_image()
+    if small.width != 48u32 || small.height != 48u32 {
+      self.backend_error = "resize snapshot size mismatch"
+      return false
+    }
+    self.resize(64i32, 64i32)
     self.backend_error = ""
     true
   }
@@ -271,17 +365,57 @@ impl GpuRenderer {
       self.backend_error = "invalid render buffer"
       return false
     }
-    match render_offscreen(to_u32(self.width), to_u32(self.height), scene, clear_color, self.rgba_ptr) {
-      .ok(hardware) {
-        self.caps.api = GPU_API_VULKAN
-        self.caps.api_name = "Vulkan offscreen compute"
-        self.caps.hardware_accelerated = hardware
-        self.caps.max_texture_dim = 4096u32
-        self.caps.native_surface_bound = false
-        self.backend_error = ""
-        self.quads_drawn += to_u64_s(scene.quads.len())
-        self.frames_rendered += 1u64
-        return true
+    if self.pending_generation != 0u64 {
+      self.backend_error = "buffer awaiting host receipt (generation {self.pending_generation}): accept the handed-off buffer before reuse"
+      return false
+    }
+    if self.injected_vk_result != 0i32 {
+      let injected = self.injected_vk_result
+      self.injected_vk_result = 0i32
+      self.backend_error = injected_error(injected)
+      self.render_scene(scene, clear_color)
+      return false
+    }
+    let reason = vulkan_limits_reason(self.width, self.height)
+    if !reason.is_empty() {
+      self.backend_error = reason
+      self.render_scene(scene, clear_color)
+      return false
+    }
+    if self.next_handoff_id >= 0xffffffffffffffffu64 {
+      self.backend_error = "handoff identity exhausted: refusing to hand off without a unique receipt identity"
+      self.render_scene(scene, clear_color)
+      return false
+    }
+    match self.build_vulkan_atlas(scene) {
+      .ok(atlas) {
+        match render_offscreen(to_u32(self.width), to_u32(self.height), scene, clear_color, self.rgba_ptr, atlas) {
+          .ok(hardware) {
+            self.ensure_renderer_id()
+            self.caps.api = GPU_API_VULKAN
+            self.caps.api_name = "Vulkan offscreen compute"
+            self.caps.hardware_accelerated = hardware
+            self.caps.max_texture_dim = 4096u32
+            self.caps.supports_glyph_atlas = true
+            self.caps.native_surface_bound = false
+            self.backend_error = ""
+            self.quads_drawn += to_u64_s(scene.quads.len())
+            self.texts_drawn += to_u64_s(scene.texts.len())
+            self.sprites_drawn += to_u64_s(scene.sprites.len())
+            self.glyph_cells_drawn += to_u64_s(atlas.glyphs.len())
+            self.frames_rendered += 1u64
+            self.frames_handed_off += 1u64
+            self.pending_generation = self.generation
+            self.pending_handoff_id = self.next_handoff_id
+            self.next_handoff_id += 1u64
+            self.pending_width = self.width
+            self.pending_height = self.height
+            self.pending_backend = BACKEND_VULKAN
+            self.pending_pixels = self.to_image().pixels
+            return true
+          }
+          .err(error) { self.backend_error = error }
+        }
       }
       .err(error) { self.backend_error = error }
     }
@@ -289,11 +423,239 @@ impl GpuRenderer {
     false
   }
 
+  /* Renders with the preferred backend and reports the actual outcome.
+     Offscreen-only results never report presentation: `presented` is
+     always false here and a Vulkan success is reported as `handed_off`
+     plus a generation-checked BufferReceipt — only
+     accept_host_receipt counts a presentation. While a hand-off is
+     unreceipted, reuse is refused without touching host pixels. */
+  pub fn render_scene_report(inout self, ref scene: Scene, clear_color: Color, prefer_vulkan: Bool) io -> BackendReport {
+    let mix = classify_scene(scene)
+    if self.pending_generation != 0u64 {
+      var attempted = BACKEND_CPU
+      if prefer_vulkan { attempted = BACKEND_VULKAN }
+      return BackendReport(
+        backend: attempted,
+        hardware_accelerated: false,
+        rendered: false,
+        presented: false,
+        handed_off: false,
+        device_lost: false,
+        fallback_reason: "buffer awaiting host receipt (generation {self.pending_generation}): accept the handed-off buffer before reuse",
+        generation: self.generation,
+        renderer_id: self.renderer_id,
+        handoff_id: 0u64,
+        width: self.width,
+        height: self.height,
+        quads: mix.quads,
+        texts: mix.texts,
+        sprites: mix.sprites,
+        glyph_cells: mix.text_chars,
+        clipped_draws: mix.clipped_draws,
+        frames_rendered: self.frames_rendered,
+        frames_handed_off: self.frames_handed_off,
+        frames_presented: self.frames_presented,
+        frames_discarded: self.frames_discarded
+      )
+    }
+    let cells_before = self.glyph_cells_drawn
+    var ok = false
+    if prefer_vulkan {
+      ok = self.render_scene_vulkan(scene, clear_color)
+    } else {
+      self.render_scene(scene, clear_color)
+    }
+    var report = BackendReport(
+      backend: BACKEND_CPU,
+      hardware_accelerated: false,
+      rendered: self.has_buffer(),
+      presented: false,
+      handed_off: false,
+      device_lost: self.backend_error.contains("device-lost"),
+      fallback_reason: "CPU reference requested",
+      generation: self.generation,
+      renderer_id: self.renderer_id,
+      handoff_id: 0u64,
+      width: self.width,
+      height: self.height,
+      quads: mix.quads,
+      texts: mix.texts,
+      sprites: mix.sprites,
+      glyph_cells: mix.text_chars,
+      clipped_draws: mix.clipped_draws,
+      frames_rendered: self.frames_rendered,
+      frames_handed_off: self.frames_handed_off,
+      frames_presented: self.frames_presented,
+      frames_discarded: self.frames_discarded
+    )
+    if ok {
+      report.backend = BACKEND_VULKAN
+      report.hardware_accelerated = self.caps.hardware_accelerated
+      report.handed_off = true
+      report.handoff_id = self.pending_handoff_id
+      report.fallback_reason = ""
+      report.glyph_cells = to_usize(self.glyph_cells_drawn - cells_before)
+    } else if prefer_vulkan {
+      report.fallback_reason = self.backend_error
+    }
+    report
+  }
+
   @cfg(not(all(feature = "vulkan", target_os = "linux")))
   pub fn render_scene_vulkan(inout self, ref scene: Scene, clear_color: Color) io -> Bool {
+    if self.pending_generation != 0u64 {
+      self.backend_error = "buffer awaiting host receipt (generation {self.pending_generation}): accept the handed-off buffer before reuse"
+      return false
+    }
+    if self.injected_vk_result != 0i32 {
+      let injected = self.injected_vk_result
+      self.injected_vk_result = 0i32
+      self.backend_error = injected_error(injected)
+      self.render_scene(scene, clear_color)
+      return false
+    }
+    if self.next_handoff_id >= 0xffffffffffffffffu64 {
+      self.backend_error = "handoff identity exhausted: refusing to hand off without a unique receipt identity"
+      self.render_scene(scene, clear_color)
+      return false
+    }
     self.backend_error = "Vulkan requires Linux, --features vulkan and --link-c"
     self.render_scene(scene, clear_color)
     false
+  }
+
+  /* Shelf-packs every sprite image and glyph cell into one atlas.
+     Glyph placement mirrors rasterize_text exactly (pen truncation,
+     bearings, kerning, 5x7 fallback blocks) so the GPU samples the
+     same destination rects the CPU reference draws. Font rasterization
+     itself stays on the host via GlyphCache; compositing moves to GPU. */
+  fn build_vulkan_atlas(inout self, ref scene: Scene) fails String -> VulkanAtlas {
+    var texels: List[U32] = List.empty()
+    var cur_h = 0usize
+    var x = 0u32
+    var y = 0u32
+    var row_h = 0u32
+    var rects: List[AtlasRect] = List.empty()
+    var glyphs: List[GlyphInstance] = List.empty()
+    var si = 0usize
+    while si < scene.sprites.len() {
+      let image = scene.sprites[si].image
+      let iw = image.width
+      let ih = image.height
+      if iw == 0u32 || ih == 0u32 {
+        let rect = atlas_place(inout x, inout y, inout row_h, 1u32, 1u32)?
+        atlas_ensure(inout texels, inout cur_h, to_usize(rect.y + 1u32))?
+        rects.push(rect)
+      } else {
+        let rect = atlas_place(inout x, inout y, inout row_h, iw, ih)?
+        atlas_ensure(inout texels, inout cur_h, to_usize(rect.y + ih))?
+        var sy = 0u32
+        while sy < ih {
+          var sx = 0u32
+          while sx < iw {
+            let packed = image.get_pixel(sx, sy)
+            let c = Color.rgba(to_u8(packed >> 24u32), to_u8((packed >> 16u32) & 255u32), to_u8((packed >> 8u32) & 255u32), to_u8(packed & 255u32))
+            texels[to_usize(rect.y + sy) * to_usize(ATLAS_MAX_DIM) + to_usize(rect.x + sx)] = c.to_u32()
+            sx += 1u32
+          }
+          sy += 1u32
+        }
+        rects.push(rect)
+      }
+      si += 1usize
+    }
+    var ti = 0usize
+    while ti < scene.texts.len() {
+      let tp = scene.texts[ti]
+      match self.font {
+        .some(font) {
+          let size = to_f32(tp.size_px)
+          let metrics = font.metrics(size)
+          let baseline = tp.y + to_f64(metrics.ascent)
+          var pen = tp.x
+          var previous = 0u32
+          var started = false
+          for cp in tp.text.codepoints() {
+            let gid = font.glyph_id(cp)
+            if started { pen += to_f64(font.kern(previous, gid, size)) }
+            started = true
+            previous = gid
+            match self.glyph_cache.get_or_rasterize(font, gid, size) {
+              .ok(bitmap) {
+                if bitmap.width > 0u32 && bitmap.height > 0u32 {
+                  let rect = atlas_place(inout x, inout y, inout row_h, bitmap.width, bitmap.height)?
+                  atlas_ensure(inout texels, inout cur_h, to_usize(rect.y + bitmap.height))?
+                  var gy = 0u32
+                  while gy < bitmap.height {
+                    var gx = 0u32
+                    while gx < bitmap.width {
+                      let alpha = bitmap.alpha[to_usize(gy) * to_usize(bitmap.width) + to_usize(gx)]
+                      texels[to_usize(rect.y + gy) * to_usize(ATLAS_MAX_DIM) + to_usize(rect.x + gx)] = 16777215u32 | (to_u32(alpha) << 24u32)
+                      gx += 1u32
+                    }
+                    gy += 1u32
+                  }
+                  glyphs.push(GlyphInstance(
+                    text_index: ti,
+                    dest_x: to_i32(f64_to_int(pen)) + bitmap.bearing_x,
+                    dest_y: to_i32(f64_to_int(baseline)) - bitmap.bearing_y,
+                    dest_w: to_i32(bitmap.width),
+                    dest_h: to_i32(bitmap.height),
+                    clip: tp.clip,
+                    tint: tp.color,
+                    src: rect
+                  ))
+                }
+                pen += to_f64(bitmap.advance_x)
+              }
+              .err(_) { pen += tp.size_px * 0.6 }
+            }
+          }
+        }
+        .none {
+          var scale = f64_to_int(tp.size_px / 7.0)
+          if scale < 1 { scale = 1 }
+          if scale > 6 { scale = 6 }
+          let sc = to_i32(scale)
+          let bx = to_i32(f64_to_int(tp.x))
+          let by = to_i32(f64_to_int(tp.y))
+          let n = tp.text.len()
+          let sp = std.rt.str_ptr(tp.text)
+          var ci = 0usize
+          while ci < n {
+            let ch = unsafe { load_u8(sp, ci) }
+            let rect = atlas_place(inout x, inout y, inout row_h, 5u32, 7u32)?
+            atlas_ensure(inout texels, inout cur_h, to_usize(rect.y + 7u32))?
+            var row = 0
+            while row < 7 {
+              let bits = glyph_row_5x7(ch, row)
+              var col = 0
+              while col < 5 {
+                let bit = (bits >> to_u32(4 - col)) & 1u32
+                var mask = 0u32
+                if bit != 0u32 { mask = 255u32 }
+                texels[to_usize(rect.y + to_u32(row)) * to_usize(ATLAS_MAX_DIM) + to_usize(rect.x + to_u32(col))] = 16777215u32 | (mask << 24u32)
+                col += 1
+              }
+              row += 1
+            }
+            glyphs.push(GlyphInstance(
+              text_index: ti,
+              dest_x: bx + to_i32(ci) * 6i32 * sc,
+              dest_y: by,
+              dest_w: 5i32 * sc,
+              dest_h: 7i32 * sc,
+              clip: tp.clip,
+              tint: tp.color,
+              src: rect
+            ))
+            ci += 1usize
+          }
+        }
+      }
+      ti += 1usize
+    }
+    VulkanAtlas(texels: texels, width: ATLAS_MAX_DIM, height: y + row_h, sprite_rects: rects, glyphs: glyphs)
   }
 
   pub fn new(ref surf: NativeSurfaceHandle) -> GpuRenderer {
@@ -306,6 +668,10 @@ impl GpuRenderer {
     if h > 8192i32 { h = 8192i32 }
     let cap = to_usize(w) * to_usize(h) * 4usize
     let ptr = unsafe { heap_alloc(cap) }
+    /* No renderer identity yet: assigning one needs IO (UUID v4), so
+       it is deferred to the first offscreen hand-off (see
+       ensure_renderer_id). Construction and the CPU default render
+       path do no identity work at all. */
     GpuRenderer(
       caps: caps,
       width: w,
@@ -314,7 +680,26 @@ impl GpuRenderer {
       rgba_cap: cap,
       quads_drawn: 0u64,
       texts_drawn: 0u64,
+      sprites_drawn: 0u64,
+      glyph_cells_drawn: 0u64,
       frames_rendered: 0u64,
+      frames_reused: 0u64,
+      frames_partial: 0u64,
+      cached: Option.none,
+      snapshot: Bytes.empty(),
+      frames_handed_off: 0u64,
+      frames_presented: 0u64,
+      frames_discarded: 0u64,
+      generation: 1u64,
+      renderer_id: Uuid.nil(),
+      next_handoff_id: 1u64,
+      pending_generation: 0u64,
+      pending_handoff_id: 0u64,
+      pending_width: 0i32,
+      pending_height: 0i32,
+      pending_backend: "",
+      pending_pixels: Bytes.empty(),
+      injected_vk_result: 0i32,
       font: Option.none,
       glyph_cache: GlyphCache.new(256usize),
       backend_error: ""
@@ -323,6 +708,11 @@ impl GpuRenderer {
 
   pub fn resize(inout self, w: I32, h: I32) -> Unit {
     if !valid_size(w, h) { return }
+    if (w != self.width || h != self.height) && self.generation >= 0xffffffffffffffffu64 {
+      // Generation exhausted: refuse rather than wrap into a stale
+      // generation that an old receipt could collide with.
+      return
+    }
     let need = to_usize(w) * to_usize(h) * 4usize
     if need > self.rgba_cap {
       unsafe {
@@ -333,8 +723,100 @@ impl GpuRenderer {
       }
       self.rgba_cap = need
     }
+    if w != self.width || h != self.height {
+      // A new size stales presentation acceptance for any handed-off
+      // frame (its generation no longer matches), but the host-owned
+      // pixel snapshot survives: it can still be read and discarded,
+      // never presented. No use-after-free: host pixels are the
+      // snapshot copy, not the live buffer freed/reallocated here.
+      self.generation += 1u64
+    }
     self.width = w
     self.height = h
+  }
+
+  /* One-shot VkResult fault injection for tests: the next Vulkan
+     attempt fails exactly as if the named call returned that result
+     (device-lost, out-of-date, out-of-memory are tagged like real
+     VkResults) and falls back to CPU without presenting. */
+  pub fn inject_vk_failure(inout self, result: I32) -> Unit {
+    self.injected_vk_result = result
+  }
+
+  /* Assign this renderer's identity on first offscreen hand-off:
+     a random UUID v4 from the OS (collision-free across threads,
+     renderers and processes, unlike any sampled counter/address).
+     Runs only in an io hand-off context; CPU construction/render
+     never pays for it. */
+  fn ensure_renderer_id(inout self) io -> Unit {
+    if self.renderer_id.eq(Uuid.nil()) { self.renderer_id = v4() }
+  }
+
+  fn same_renderer(ref self, other: Uuid) -> Bool {
+    self.renderer_id.hi == other.hi && self.renderer_id.lo == other.lo
+  }
+
+  pub fn last_receipt(ref self) -> Option[BufferReceipt] {
+    if self.pending_handoff_id == 0u64 { return Option.none }
+    Option.some(BufferReceipt(generation: self.pending_generation,
+      renderer_id: self.renderer_id, handoff_id: self.pending_handoff_id,
+      width: self.pending_width, height: self.pending_height, backend: self.pending_backend))
+  }
+
+  fn clear_pending(inout self) -> Unit {
+    self.pending_generation = 0u64
+    self.pending_handoff_id = 0u64
+    self.pending_width = 0i32
+    self.pending_height = 0i32
+    self.pending_backend = ""
+    self.pending_pixels = Bytes.empty()
+  }
+
+  fn receipt_matches(ref self, receipt: BufferReceipt) -> Bool {
+    if self.pending_handoff_id == 0u64 { return false }
+    if !self.same_renderer(receipt.renderer_id) { return false }
+    if receipt.handoff_id != self.pending_handoff_id { return false }
+    if receipt.width != self.pending_width || receipt.height != self.pending_height { return false }
+    if receipt.backend != self.pending_backend { return false }
+    true
+  }
+
+  /* Host-owned pixel snapshot for a handed-off frame: a copy the host
+     may keep across resize or renderer destruction (the renderer never
+     aliases it). Identity-checked (renderer + hand-off); a stale
+     generation still reads its snapshot safely but cannot present. */
+  pub fn host_pixels(ref self, receipt: BufferReceipt) -> Option[Bytes] {
+    if self.pending_handoff_id == 0u64 { return Option.none }
+    if !self.same_renderer(receipt.renderer_id) { return Option.none }
+    if receipt.handoff_id != self.pending_handoff_id { return Option.none }
+    Option.some(self.pending_pixels)
+  }
+
+  /* Explicit host receipt (presentation): the host confirms it
+     accepted and presents the handed-off frame. Only an exact
+     renderer, hand-off, generation, size and backend match counts;
+     stale (previous frame / foreign renderer / pre-resize), doubled
+     or mismatched receipts are rejected with no side effects. Until
+     the hand-off is accepted or discarded the renderer refuses reuse
+     (see the render guards). */
+  pub fn accept_host_receipt(inout self, receipt: BufferReceipt) -> Bool {
+    if !self.receipt_matches(receipt) { return false }
+    if receipt.generation != self.pending_generation { return false }
+    if receipt.generation != self.generation { return false }
+    self.clear_pending()
+    self.frames_presented += 1u64
+    true
+  }
+
+  /* Release without presenting: the host discards the handed-off
+     frame (e.g. a stale pre-resize snapshot it has finished with).
+     Identity-checked like acceptance, but counts as discarded, never
+     presented, and frees the renderer for reuse. */
+  pub fn discard_handoff(inout self, receipt: BufferReceipt) -> Bool {
+    if !self.receipt_matches(receipt) { return false }
+    self.clear_pending()
+    self.frames_discarded += 1u64
+    true
   }
 
   pub fn has_buffer(ref self) -> Bool {
@@ -545,24 +1027,86 @@ impl GpuRenderer {
     }
   }
 
+  pub fn forget_frame(inout self) {
+    self.cached = Option.none
+    self.snapshot = Bytes.empty()
+  }
+
   pub fn render_scene(inout self, ref scene: Scene, clear_color: Color) -> Unit {
+    self.forget_frame()
+    self.render_cpu(scene, clear_color, false)
+  }
+
+  /// Reuse at most one CPU frame. The snapshot owns its pixels: a caller
+  /// clearing the public surface between frames cannot corrupt a cache hit.
+  pub fn render_cached(inout self, ref scene: Scene, clear_color: Color) -> Unit {
+    let fits = self.has_buffer() && to_usize(self.width) * to_usize(self.height) <= 4194304usize
+    let keep = fits && cacheable(scene)
+    if !keep { self.forget_frame() }
+    self.render_cpu(scene, clear_color, keep)
+  }
+
+  fn render_cpu(inout self, ref scene: Scene, clear_color: Color, keep: Bool) -> Unit {
     if !self.has_buffer() {
       self.backend_error = "invalid render buffer"
+      return
+    }
+    if self.pending_generation != 0u64 {
+      self.backend_error = "buffer awaiting host receipt (generation {self.pending_generation}): accept the handed-off buffer before reuse"
       return
     }
     self.caps.api = GPU_API_SOFTWARE
     self.caps.api_name = "CPU reference rasterizer"
     self.caps.hardware_accelerated = false
     self.caps.max_texture_dim = 8192u32
-    self.clear(clear_color)
+    let surface = Rect.new(0.0, 0.0, to_f64(self.width), to_f64(self.height))
+    var dirty = surface
+    var font_bytes = Bytes.empty()
+    if keep {
+      match self.font {
+        .some(f) { font_bytes = f.source_bytes() }
+        .none {}
+      }
+      match self.cached {
+        .some(prev) {
+          let len = to_usize(self.width) * to_usize(self.height) * 4usize
+          if prev.width == self.width && prev.height == self.height
+              && self.snapshot.len() == len && prev.background == clear_color.to_u32()
+              && same_font_source(prev.font_bytes, font_bytes) {
+            dirty = scene_damage(prev.scene, scene, surface)
+            if dirty.w < surface.w || dirty.h < surface.h {
+              // Both dimensions are positive, len is the checked active
+              // buffer size, and the private snapshot holds exactly len.
+              unsafe { copy_bytes(self.rgba_ptr, addr_of(self.snapshot[0usize]), len) }
+              if dirty.is_empty() {
+                self.frames_reused += 1u64
+                return
+              }
+            }
+          }
+        }
+        .none {}
+      }
+    }
+    let partial = (dirty.w < surface.w || dirty.h < surface.h) && self.fill_rect(dirty, clear_color)
+    if partial { self.frames_partial += 1u64 }
+    else { self.clear(clear_color) }
     let order = scene.ordered_draws()
     var i = 0usize
     while i < order.len() {
       let draw = order[i]
       if draw.kind == PRIM_QUAD {
-        self.rasterize_quad(scene.quads[draw.index])
+        if partial {
+          var q = scene.quads[draw.index]
+          q.clip = q.clip.intersect(dirty)
+          if !q.clip.is_empty() { self.rasterize_quad(q) }
+        } else { self.rasterize_quad(scene.quads[draw.index]) }
       } else if draw.kind == PRIM_TEXT {
-        self.rasterize_text(scene.texts[draw.index])
+        if partial {
+          var t = scene.texts[draw.index]
+          t.clip = t.clip.intersect(dirty)
+          if !t.clip.is_empty() { self.rasterize_text(t) }
+        } else { self.rasterize_text(scene.texts[draw.index]) }
       } else {
         draw_sprite(self.rgba_ptr, self.width, self.height, scene.sprites[draw.index])
       }
@@ -570,7 +1114,17 @@ impl GpuRenderer {
     }
     self.quads_drawn += to_u64_s(scene.quads.len())
     self.texts_drawn += to_u64_s(scene.texts.len())
+    self.sprites_drawn += to_u64_s(scene.sprites.len())
     self.frames_rendered += 1u64
+    if keep {
+      // Reuse the allocation on changed frames. Only this renderer owns
+      // the snapshot; the checked live buffer is a separate allocation.
+      let len = to_usize(self.width) * to_usize(self.height) * 4usize
+      if self.snapshot.len() != len { self.snapshot = zeroed_bytes(len) }
+      unsafe { copy_bytes(addr_of(self.snapshot[0usize]), self.rgba_ptr, len) }
+      self.cached = Option.some(CpuFrame(scene: scene, background: clear_color.to_u32(),
+        font_bytes: font_bytes, width: self.width, height: self.height))
+    }
   }
 
   pub fn to_image(ref self) -> Image {
@@ -588,4 +1142,37 @@ impl GpuRenderer {
 
 fn to_u64_s(v: USize) -> U64 {
   std.rt.to_u64(v)
+}
+
+/* Tags an injected VkResult exactly like vk.swt's check() tags real
+   ones, so report classification cannot tell the two apart. */
+fn injected_error(result: I32) -> String {
+  if result == -4i32 { return "device-lost: injected vkQueueSubmit: VkResult -4" }
+  if result == -1000001004i32 { return "out-of-date: injected vkQueueSubmit: VkResult -1000001004" }
+  if result == -1i32 || result == -2i32 { return "out-of-memory: injected vkQueueSubmit: VkResult {result}" }
+  "injected vkQueueSubmit: VkResult {result}"
+}
+
+fn atlas_place(inout x: U32, inout y: U32, inout row_h: U32, w: U32, h: U32) fails String -> AtlasRect {
+  if w > ATLAS_MAX_DIM || h > ATLAS_MAX_DIM { fail "glyph/sprite exceeds atlas limit 2048" }
+  if x + w > ATLAS_MAX_DIM {
+    x = 0u32
+    y += row_h
+    row_h = 0u32
+  }
+  if y + h > ATLAS_MAX_DIM { fail "glyph/sprite atlas exceeds 2048x2048" }
+  let rect = AtlasRect(x: x, y: y, w: w, h: h)
+  x += w
+  if h > row_h { row_h = h }
+  rect
+}
+
+fn atlas_ensure(inout texels: List[U32], inout cur_h: USize, need_h: USize) fails String -> Unit {
+  if need_h * to_usize(ATLAS_MAX_DIM) > ATLAS_MAX_TEXELS { fail "glyph/sprite atlas exceeds texel budget" }
+  while cur_h < need_h {
+    for _ in 0usize..to_usize(ATLAS_MAX_DIM) {
+      texels.push(0u32)
+    }
+    cur_h += 1usize
+  }
 }

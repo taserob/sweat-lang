@@ -124,6 +124,108 @@ For `x >= 0`, the verifier can also prove that the result of `x % 10` is
 between 0 and 9. Remainder operations in clauses still run. Proving a bound
 on `result` leaves checked arithmetic in the function body intact.
 
+## Read a failed assertion
+
+Run `sweat test . --json` or call `sweat_test` on a trusted project.
+For a failing direct integer or boolean comparison such as
+`assert twice(7) == 15`, the test record can include:
+
+```json
+{"assert_values":{"left":"14","op":"==","right":"15"}}
+```
+
+The operands are evaluated once in source order. Strings keep 64-bit
+values exact in JSON clients. The original panic location and call
+frames are in `output`. If evaluation itself traps, look there for the
+cause. Compound conditions, overloaded comparisons and other operand
+types use the usual assertion diagnostic. Only the native unit-test
+harness prints the values; ordinary builds keep the original panic text.
+
+The runner extracts these details from the captured diagnostic. They
+can be absent if the output was truncated or interleaved. Use the test
+status to determine success. See also [allocation reports and budgets](TEST_ALLOCATIONS.md).
+
+## Replay a shrunk property failure
+
+A failing property test that announces its shrunk record with the
+[property package](../packages/property/README.md)'s `announce_record` helper gets a bounded
+`replay` object in its JSON record — `token`, `test`, `schedule`,
+`generator`, `seed` and the embedded `swpr1` `record`. The token binds the
+test identity and the selected-test schedule (the ordered names after
+filter/shuffle), not just the recorded choices. Replay it in a clean
+process with the CLI or MCP:
+
+```sh
+sweat test . --replay swtr1:...
+```
+
+```json
+{"path":".","replay":"swtr1:..."}
+```
+
+Repeat the original `--filter`/`--shuffle`/`--shuffle-seed` flags so the
+selected list matches the recorded schedule. A reordered task list, and a
+renamed or vanished selected test, reject as `schedule_mismatch` before any
+test executes (`test_mismatch` is reported only when a checksum-valid token
+names a test absent from an otherwise matching schedule); inside the replay
+process the property package rejects a changed generator or bounds as
+`generator_mismatch`/`bound_mismatch`. Only
+the recorded test runs, with the record injected through
+`SWEAT_TEST_REPLAY` for `run_or_replay_with`. MCP replay requires
+`SWEAT_MCP_EXEC=1` and is rejected with `list:true`, keeping discovery
+execution-free. See the [property package guide](../packages/property/README.md) for the full
+contract and limits.
+
+## Explain affected test selection
+
+With cache tracing on, `test --affected` explains on stderr why each test
+was selected:
+
+```sh
+SWEAT_CACHE_TRACE=1 sweat test . --affected --json
+```
+
+```text
+sweat: affected selected "transitive" reason=transitive-changed via="base"
+```
+
+One line is printed per selected test, with the test name and any `via`
+definition printed as JSON strings (quotes, backslashes and control
+characters are escaped, so a hostile test name cannot split the line).
+When nothing is selected through
+the exact raw-byte cache hit, the line is
+`sweat: affected selected none reason=raw-unchanged` instead. In workspace
+runs the lines repeat for each member as it is processed. Without tracing,
+no reason lines are printed and selection is unchanged.
+
+| Reason | Meaning |
+|---|---|
+| `test-changed` | The test item's own body digest changed. |
+| `new-test` | The test has no matching item in the baseline. |
+| `transitive-changed via="name"` | A changed definition reached the test through cached call edges. `name` is the first dirty definition found by the reverse search that affected the test. |
+| `transitive-new via="name"` | As above, but the dirty definition is new to the baseline. |
+| `fingerprint-changed` | The test's reachable fingerprint is unseen (for example a newly discovered call edge, a callback or generic instantiation, or another reachable digest change) but no single dirty definition was recorded. |
+| `untracked-test` | The test is not one of the isolated baseline items, so selection fell back to its fingerprint conservatively. |
+
+Some changes never get a precise definition: they invalidate the shared
+interface hash, or the baseline itself cannot be trusted. Every selected
+test then reports one fallback reason instead of guessing a cause:
+
+| Reason | Meaning |
+|---|---|
+| `fallback-no-baseline` | There is no saved baseline for this invocation. |
+| `fallback-corrupt-baseline` | A baseline file exists but fails checksum, magic, or size validation. |
+| `fallback-previous-not-clean` | The previous saved run was not clean (for example it emitted warnings), so its verdicts are rechecked rather than reused. Fingerprint-equal tests can still be skipped. |
+| `fallback-realtime` | The baseline program contains `@realtime` code, which is never selectively trusted. |
+| `fallback-interface-changed` | Shared/interface state changed: signatures, imports, constants, contract clauses, generic items, or added/removed definitions. Adding a previously absent overload lands here, so the whole suite is selected just as a full run would select it. |
+
+A failed test run never advances the baseline, so a failing test is
+selected again on the next run instead of reusing the failed verdict.
+Provenance follows the call edges stored in the baseline: a brand-new edge
+is reported as `fingerprint-changed` on the run that discovers it and is
+then persisted for later runs. If several definitions changed, `via` names
+the first dirty root the reverse search reached, not every cause.
+
 ## Install agent skills
 
 ```sh
@@ -259,7 +361,46 @@ disassembler is unavailable, `asm` shows the machine code in hexadecimal.
 With `--json --opt-notes`, stdout contains the function array and stderr
 contains one JSON object per optimization note.
 
+To find built-in list and fixed-array element subscripts whose native trap
+branch was emitted, build with `--opt-notes --no-cache`. Look for
+`opt-note[bounds-check]` and the quoted path, line and column. The
+location is the start of the subscript expression, with a one-based
+line and a one-based Unicode-scalar column. With `--json`, select
+`pass` equal to `bounds-check` and read the same location from
+`evidence`. Notes follow code-emission order (not source order) and
+can repeat for one location. A branch may belong only to a fallback,
+and slice expressions themselves, loop-entry guards, byte and string
+methods and user-defined `index` dispatch are not recorded; the Wasm
+emitter records none of these. Check the
+[coverage limits](PERFORMANCE.md#optimizer-evidence) before
+interpreting the count.
+
 ## Measure development workflows
+
+Add `--progress` to `build`, `check` or `lint` for live updates on stderr.
+For example, to monitor a build and keep its final timings in a separate file:
+
+```sh
+sweat build examples/hello --progress --timings --no-cache > timings.json
+sweat check --workspace -j 4 --progress --json 2> check.jsonl
+```
+
+Progress defaults to plain text, including when redirected. With `--json`
+or `SWEAT_DIAG=json`, each progress line is an object such as
+`{"kind":"progress","phase":"parse","current":1,"total":582}`. Look for
+`kind` to distinguish these events from diagnostics. `--human` selects text.
+`--sarif` requires a separate invocation without progress.
+
+`read` and `parse` report one-based source positions, including the first
+and last and up to 15 intermediate positions per phase and package. The
+compiler then reports the phases it enters or the cache hit that lets it
+skip them. For large native builds, `codegen` also reports emitted functions
+against the initial estimate of reachable functions, in at most 16 updates.
+Extra callees can be discovered later, so reaching the estimate does not
+mean the build is complete. No source path appears in a progress line. For parallel workspace
+jobs the parent reports members started (`member`) and jobs completed
+(`completed`); diagnostics follow in dependency order. `-p PKG` counts one
+member. `finished` indicates success. Always check the command's exit status.
 
 Use `--timings` with `build`, `check` or `lint` to see where compilation
 time goes. For example, compare a clean build with two cached builds.

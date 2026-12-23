@@ -1,10 +1,12 @@
 module hashcli
-use hashcli.sha256 (digest)
+use hashcli.sha256 (digest, digest_file)
 use std.env (args)
 use std.io (BufReader, BufWriter, eprintln, println)
 use std.proc (exit)
-use std.pqc (Blake3Hasher, bytes_to_hex)
+use std.fs (metadata)
+use std.pqc (Blake3Hasher, bytes_to_hex, blake3_file_mapped)
 use std.rt (to_usize, zeroed_bytes)
+use std.thread (cpu_count, parallel_collect)
 
 fn supported(path: String) -> Bool {
   /* Real filesystem paths may contain backslashes, newlines and CRs;
@@ -68,18 +70,75 @@ fn unescape_name(name: String) -> Option[String] {
   Option.some(String.from_bytes(raw))
 }
 
+fn mapped_blake(path: String, threads: USize) io -> Option[String] {
+  match blake3_file_mapped(path, threads) {
+    .ok(digest) {
+      match digest {
+        .some(d) { Option.some(bytes_to_hex(d)) }
+        .none { Option.none }
+      }
+    }
+    .err(_) { Option.none }
+  }
+}
+
 fn checksum(path: String, blake: Bool, threads: USize) io fails IoError -> String {
   if !supported(path) { fail IoError(code: 22, message: "unsupported path") }
+  if path != "-" {
+    if blake {
+      match mapped_blake(path, threads) {
+        .some(h) { return h }
+        .none {}
+      }
+    } else {
+      match digest_file(path) {
+        .some(h) { return h }
+        .none {}
+      }
+    }
+  }
+  if blake && threads > 1usize && path != "-" {
+    match metadata(path) {
+      .ok(m) {
+        if (m.mode & 61440u32) == 32768u32 && m.size >= 1048576u64 {
+          return hash_file_blake(path, to_usize(m.size), threads)?
+        }
+      }
+      .err(_) {}
+    }
+  }
   var input = if path == "-" { BufReader.new(0) } else { BufReader.open(path)? }
   let result = hash_stream(inout input, blake, threads)
   input.close()
   result?
 }
 
+/* Parallel BLAKE3 over a regular file in large windows. Each window is
+   completely filled (read_fill_range loops over short reads), so the
+   worker threads spawned by update_prefix_parallel join once per
+   32 MiB window instead of once per 2 MiB — and chunk-boundary
+   alignment is handled inside update_prefix_parallel for any window
+   content, keeping output identical to the serial hasher. The window
+   is the whole file when it fits in 128 MiB (one join round). */
+fn hash_file_blake(path: String, size: USize, threads: USize) io fails IoError -> String {
+  var input = BufReader.open(path)?
+  var state = Blake3Hasher.new()
+  let window: USize = if size < 8388608usize { size } else { 8388608usize }
+  var buf = zeroed_bytes(window)
+  loop {
+    let n = (inout input).read_fill_range(inout buf, 0usize, buf.len())?
+    if n == 0usize { break }
+    (inout state).update_prefix_parallel(buf, n, threads)
+    if n < buf.len() { break }
+  }
+  input.close()
+  bytes_to_hex(state.finalize())
+}
+
 fn hash_stream(inout input: BufReader, blake: Bool, threads: USize) io fails IoError -> String {
   if !blake { return digest(inout input)? }
   var state = Blake3Hasher.new()
-  let cap: USize = if threads > 1usize { 2097152usize } else { 262144usize }
+  let cap: USize = if threads > 1usize { 8388608usize } else { 262144usize }
   var buf = zeroed_bytes(cap)
   loop {
     let n = (inout input).read_into(inout buf)?
@@ -156,6 +215,93 @@ fn verify(inout input: BufReader, file: String, blake: Bool, quiet: Bool, thread
   seen && ok
 }
 
+fn format_line(file: String, hash: String) -> String {
+  if needs_escape(file) {
+    return "\\" + hash + "  " + escape_name(file)
+  }
+  hash + "  " + file
+}
+
+struct BatchItem {
+  line: Option[String]
+  err: Option[String]
+}
+
+/* Hash many regular files concurrently (one lane per worker), each file
+   serially inside its lane. Lanes cover contiguous index ranges and
+   results are emitted afterwards in exact argument order, with the
+   same per-file stderr messages and failure status as the sequential
+   loop. Stdin ("-") batches stay sequential in the caller. */
+fn hash_batch(ref paths: List[String], blake: Bool, threads: USize, name: String) io -> Bool {
+  var lanes = threads
+  if lanes > paths.len() { lanes = paths.len() }
+  if lanes < 1usize { lanes = 1usize }
+  let total = paths.len()
+  let run_paths = paths
+  let lanes_out = parallel_collect(lanes, fn(lane: USize) io -> List[BatchItem] {
+    var items: List[BatchItem] = List.empty()
+    let start = lane * total / lanes
+    let end = (lane + 1usize) * total / lanes
+    var i = start
+    while i < end {
+      let p = run_paths[i]
+      // Give large BLAKE3 files extra inner workers without oversubscribing.
+      var inner = 1usize
+      if blake && threads > lanes {
+        match metadata(p) {
+          .ok(m) {
+            if m.size >= 33554432u64 {
+              inner = 8usize
+            } else if m.size >= 8388608u64 {
+              inner = 4usize
+            }
+            if inner > threads { inner = threads }
+          }
+          .err(_) {}
+        }
+      }
+      match checksum(p, blake, inner) {
+        .ok(h) { items.push(BatchItem(line: Option.some(format_line(p, h)), err: Option.none)) }
+        .err(e) { items.push(BatchItem(line: Option.none, err: Option.some(name + ": " + p + ": " + e.message))) }
+      }
+      i += 1usize
+    }
+    items
+  })
+  var out = BufWriter.new(1)
+  var failed = false
+  var li = 0usize
+  while li < lanes_out.len() {
+    var items = lanes_out[li]
+    var i = 0usize
+    while i < items.len() {
+      match items[i].line {
+        .some(text) {
+          match out.write_line(text) {
+            .ok(_) {}
+            .err(_) { failed = true }
+          }
+        }
+        .none {}
+      }
+      match items[i].err {
+        .some(msg) {
+          eprintln(msg)
+          failed = true
+        }
+        .none {}
+      }
+      i += 1usize
+    }
+    li += 1usize
+  }
+  match out.flush() {
+    .ok(_) {}
+    .err(_) { failed = true }
+  }
+  failed
+}
+
 fn process(file: String, blake: Bool, check: Bool, quiet: Bool, threads: USize) io fails IoError -> Bool {
   var out = BufWriter.new(1)
   if check {
@@ -166,11 +312,7 @@ fn process(file: String, blake: Bool, check: Bool, quiet: Bool, threads: USize) 
     return result?
   }
   let hash = checksum(file, blake, threads)?
-  if needs_escape(file) {
-    out.write_line("\\" + hash + "  " + escape_name(file))?
-  } else {
-    out.write_line(hash + "  " + file)?
-  }
+  out.write_line(format_line(file, hash))?
   out.flush()?
   true
 }
@@ -185,13 +327,20 @@ fn parse_threads(s: String) -> Option[USize] {
   }
 }
 
+fn default_threads() io -> USize {
+  let c = cpu_count()
+  if c == 0usize { return 4usize }
+  if c > 32usize { return 32usize }
+  c
+}
+
 pub fn run(name: String, blake: Bool) io {
   let argv = args()
   var paths: List[String] = List.empty()
   var flags = true
   var check = false
   var quiet = false
-  var threads: USize = if blake { 4usize } else { 1usize }
+  var threads: USize = default_threads()
   var i: USize = 1usize
   while i < argv.len() {
     let arg = argv[i]
@@ -251,12 +400,18 @@ pub fn run(name: String, blake: Bool) io {
   }
   if paths.is_empty() { paths.push("-") }
   var failed = false
-  for path in paths {
-    match process(path, blake, check, quiet, threads) {
-      .ok(ok) { if !ok { failed = true } }
-      .err(e) {
-        eprintln(name + ": " + path + ": " + e.message)
-        failed = true
+  var has_stdin = false
+  for p in paths { if p == "-" { has_stdin = true } }
+  if !check && threads > 1usize && paths.len() > 1usize && !has_stdin {
+    failed = hash_batch(ref paths, blake, threads, name)
+  } else {
+    for path in paths {
+      match process(path, blake, check, quiet, threads) {
+        .ok(ok) { if !ok { failed = true } }
+        .err(e) {
+          eprintln(name + ": " + path + ": " + e.message)
+          failed = true
+        }
       }
     }
   }

@@ -17,13 +17,13 @@ use sweatc.mem (
   Arena, ByteBuf, Str, U32Vec, Interner, str_lit, str_empty, str_eq, str_eq_lit, str_cmp, str_from_cstr,
   bbuf_new, bbuf_lit, bbuf_append, bbuf_str, bbuf_u32_le, bbuf_u64_le, bbuf_u64_dec,
   u32vec_new, u32vec_get, u32vec_set, u32vec_push, arena_alloc, arena_calloc, arena_join_path, interner_get, memcpy_raw,
-  write_lit
+  write_lit, json_push_str
 )
 use sweatc.ast (Ast, ast_get, ast_list_item, ast_list_len, NK_FN, NK_IMPL, NK_MEMBER, NK_TEST, FN_COMPTIME)
 use sweatc.lexer (TokList, toklist_get, TK_DOC, TK_SEMI, TK_LBRACE)
 use sweatc.types (Program, sym_get)
 use sweatc.cas_vcs (blake3_hex_str)
-use sweatc.sys_eff (eff_dce_mark_fn, eff_compute_reachability)
+use sweatc.sys_eff (eff_dce_mark_fn, eff_compute_reachability, ReachEst)
 
 const V5_HDR_LEN: USize = 96usize
 const V5_FLAG_CLEAN: U32 = 1u32
@@ -168,6 +168,9 @@ pub struct Affected {
   bodies_checked: USize
   has_dep_iface: Bool
   snapshot_ready: Bool
+  trace: Bool
+  old_corrupt: Bool
+  origin: RawPtr
 }
 
 fn framed(inout a: Arena, inout b: ByteBuf, s: Str) unsafe -> Unit {
@@ -193,7 +196,8 @@ pub fn affected_new(inout a: Arena, enabled: Bool, dir: Str, root: Str, manifest
     dirty: z, affected_mask: z, new_to_old: z, old_to_new: z,
     replay_imp: u32vec_new(inout a, 0usize), save_imp_uses: u32vec_new(inout a, 0usize),
     save_edges: u32vec_new(inout a, 0usize), save_tests: bbuf_new(inout a, 0usize),
-    has_realtime: false, bodies_checked: 0usize, has_dep_iface: false, snapshot_ready: false
+    has_realtime: false, bodies_checked: 0usize, has_dep_iface: false, snapshot_ready: false,
+    trace: false, old_corrupt: false, origin: z
   )
   if !enabled { return ctx }
 
@@ -221,6 +225,8 @@ pub fn affected_new(inout a: Arena, enabled: Bool, dir: Str, root: Str, manifest
       norm_len += 1usize
     } else if str_eq_lit(arg, "--color") || str_eq_lit(arg, "-j") || str_eq_lit(arg, "--jobs") {
       i += 1usize
+    } else if checking && (str_eq_lit(arg, "--progress") || str_eq_lit(arg, "--timings")) {
+      // Observing a check must not invalidate an otherwise clean baseline.
     } else if !str_eq_lit(arg, "--json") && !str_eq_lit(arg, "--human") && !str_eq_lit(arg, "--sarif") {
       store_u64(norm_ptr, norm_len * 16usize + 0usize, to_u64(int_from_ptr(arg.ptr)))
       store_u64(norm_ptr, norm_len * 16usize + 8usize, to_u64(arg.len))
@@ -470,17 +476,170 @@ pub fn affected_source(inout a: Arena, inout ctx: Affected, ref it: Interner, re
   ctx.common_h = ch
 }
 
-// Cache files contain a 16-byte H128 checksum followed by a compact binary v5
-// payload (96B header + 32B/item + 12B/imp_use + 8B/edge + 32B/test).
+// SWT-056 checked compact links. Cache files contain a 16-byte H128 checksum
+// followed by a compact binary SWB6 payload (96B header + 32B/item +
+// 12B/imp_use + 8B/edge + 32B/test). Imp-use owners and edge endpoints are
+// compact relative links: u32 indices whose byte target is
+// items_off + index*32. swb6_validate checks every link against its owner
+// section before any view of the payload is exposed; the loader and the
+// saver both run it, and any failure discards the whole baseline (full
+// recheck / no write), never a partially trusted one. See docs/COMPACT_LINKS.md.
+
+fn swb6_dup_slot(table: RawPtr, mask: USize, hash: U64, mode: U32, base: RawPtr, stride: USize, cand: USize, inout slot_out: USize) unsafe -> Bool {
+  // mode 0: 16-byte key at record start; mode 2: edge pair; mode 3: imp triple.
+  var slot = to_usize(hash) & mask
+  // Excessive collisions in a malformed image must fall back to a full
+  // check rather than forcing an unbounded search per record.
+  var probes = 0usize
+  loop {
+    if probes >= 128usize { return true }
+    probes += 1usize
+    let cur = load_u32(table, slot * 4usize)
+    if cur == 0u32 {
+      slot_out = slot
+      return false
+    }
+    let ex = to_usize(cur - 1u32)
+    var same = false
+    if mode == 0u32 {
+      same = h128_ptr_eq(ptr_add(base, cand * stride), ptr_add(base, ex * stride))
+    } else {
+      same = load_u32(base, cand * stride) == load_u32(base, ex * stride)
+      same = same && load_u32(base, cand * stride + 4usize) == load_u32(base, ex * stride + 4usize)
+      if mode == 3u32 {
+        same = same && load_u32(base, cand * stride + 8usize) == load_u32(base, ex * stride + 8usize)
+      }
+    }
+    if same {
+      slot_out = slot
+      return true
+    }
+    slot = (slot + 1usize) & mask
+  }
+}
+
+fn swb6_table(inout a: Arena, n: USize) unsafe -> RawPtr {
+  var cap: USize = 16usize
+  while cap < n * 2usize { cap *= 2usize }
+  arena_calloc(inout a, cap * 4usize)
+}
+
+fn swb6_validate(inout a: Arena, p: RawPtr, total: USize) unsafe -> Bool {
+  if total < V5_HDR_LEN { return false }
+  if load_u8(p, 0usize) != 83u8 || load_u8(p, 1usize) != 87u8 || load_u8(p, 2usize) != 66u8 || load_u8(p, 3usize) != 54u8 { return false }
+  if load_u32(p, 4usize) != 0u32 { return false }
+  if (load_u32(p, 56usize) & 0xfffffff8u32) != 0u32 { return false }
+  var zi: USize = 76usize
+  while zi < V5_HDR_LEN {
+    if load_u8(p, zi) != 0u8 { return false }
+    zi += 1usize
+  }
+  let n_items = to_usize(load_u32(p, 60usize))
+  let n_imp = to_usize(load_u32(p, 64usize))
+  let n_edges = to_usize(load_u32(p, 68usize))
+  let n_tests = to_usize(load_u32(p, 72usize))
+  if n_items > 1000000usize || n_imp > 4000000usize || n_edges > 4000000usize || n_tests > 1000000usize { return false }
+  let items_off = V5_HDR_LEN
+  let imp_off = items_off + n_items * 32usize
+  let edges_off = imp_off + n_imp * 12usize
+  let tests_off = edges_off + n_edges * 8usize
+  if total != tests_off + n_tests * 32usize { return false }
+  // Owner rule: item and test keys are unique within their section.
+  if n_items > 0usize {
+    let table = swb6_table(inout a, n_items)
+    var cap: USize = 16usize
+    while cap < n_items * 2usize { cap *= 2usize }
+    let mask = cap - 1usize
+    let base = ptr_add(p, items_off)
+    var i: USize = 0usize
+    while i < n_items {
+      var h = h128_new(0x53574236u64)
+      h128_bytes(inout h, ptr_add(base, i * 32usize), 16usize)
+      let hf = h128_finish(h)
+      var slot: USize = 0usize
+      if swb6_dup_slot(table, mask, hf.a ^ hf.b, 0u32, base, 32usize, i, inout slot) { return false }
+      store_u32(table, slot * 4usize, to_u32(i + 1usize))
+      i += 1usize
+    }
+  }
+  // Owner rule: imp-use field 0 links into items; fields 1/2 are foreign
+  // module/import ordinals resolved (bounds-checked) at replay, not cache links.
+  if n_imp > 0usize {
+    let table = swb6_table(inout a, n_imp)
+    var cap: USize = 16usize
+    while cap < n_imp * 2usize { cap *= 2usize }
+    let mask = cap - 1usize
+    let base = ptr_add(p, imp_off)
+    var i: USize = 0usize
+    while i < n_imp {
+      if to_usize(load_u32(base, i * 12usize + 0usize)) >= n_items { return false }
+      var h = h128_new(0x53574237u64)
+      h128_mix_u64(inout h, to_u64(load_u32(base, i * 12usize + 0usize)))
+      h128_mix_u64(inout h, to_u64(load_u32(base, i * 12usize + 4usize)))
+      h128_mix_u64(inout h, to_u64(load_u32(base, i * 12usize + 8usize)))
+      let hf = h128_finish(h)
+      var slot: USize = 0usize
+      if swb6_dup_slot(table, mask, hf.a ^ hf.b, 3u32, base, 12usize, i, inout slot) { return false }
+      store_u32(table, slot * 4usize, to_u32(i + 1usize))
+      i += 1usize
+    }
+  }
+  // Owner rule: edge endpoints link into items, never to themselves, never
+  // repeated. Recursive cycles through other items are legal call graphs.
+  if n_edges > 0usize {
+    let table = swb6_table(inout a, n_edges)
+    var cap: USize = 16usize
+    while cap < n_edges * 2usize { cap *= 2usize }
+    let mask = cap - 1usize
+    let base = ptr_add(p, edges_off)
+    var i: USize = 0usize
+    while i < n_edges {
+      let src = load_u32(base, i * 8usize + 0usize)
+      let dst = load_u32(base, i * 8usize + 4usize)
+      if to_usize(src) >= n_items || to_usize(dst) >= n_items || src == dst { return false }
+      var h = h128_new(0x53574238u64)
+      h128_mix_u64(inout h, to_u64(src))
+      h128_mix_u64(inout h, to_u64(dst))
+      let hf = h128_finish(h)
+      var slot: USize = 0usize
+      if swb6_dup_slot(table, mask, hf.a ^ hf.b, 2u32, base, 8usize, i, inout slot) { return false }
+      store_u32(table, slot * 4usize, to_u32(i + 1usize))
+      i += 1usize
+    }
+  }
+  if n_tests > 0usize {
+    let table = swb6_table(inout a, n_tests)
+    var cap: USize = 16usize
+    while cap < n_tests * 2usize { cap *= 2usize }
+    let mask = cap - 1usize
+    let base = ptr_add(p, tests_off)
+    var i: USize = 0usize
+    while i < n_tests {
+      var h = h128_new(0x53574239u64)
+      h128_bytes(inout h, ptr_add(base, i * 32usize), 16usize)
+      let hf = h128_finish(h)
+      var slot: USize = 0usize
+      if swb6_dup_slot(table, mask, hf.a ^ hf.b, 0u32, base, 32usize, i, inout slot) { return false }
+      store_u32(table, slot * 4usize, to_u32(i + 1usize))
+      i += 1usize
+    }
+  }
+  true
+}
 fn affected_load_old(inout a: Arena, inout ctx: Affected, st: RawPtr) unsafe io -> Unit {
   if ctx.old_loaded || ctx.path.len == 0usize { return }
   ctx.old_loaded = true
   let data = cache_read(inout a, ctx.path, 67108864usize, st)
+  if data.len > 0usize { ctx.old_corrupt = true }
   if data.len < 16usize + V5_HDR_LEN { return }
   let content = Str(ptr: ptr_add(data.ptr, 16usize), len: data.len - 16usize)
   let expected_cs = h128_load(data.ptr, 0usize)
   let actual_cs = h128_of_bytes(content.ptr, content.len)
   if !h128_eq(expected_cs, actual_cs) { return }
+  // Checked compact links: validate tag, lengths and every owner link
+  // before ctx.old exposes a view of this payload. Any failure leaves
+  // old_valid false (old_corrupt stays true) so callers fully recheck.
+  if !swb6_validate(inout a, content.ptr, content.len) { return }
   let p = content.ptr
   if load_u8(p, 0usize) != 83u8 || load_u8(p, 1usize) != 87u8 || load_u8(p, 2usize) != 66u8 || load_u8(p, 3usize) != 54u8 { return }
   if load_u32(p, 4usize) != 0u32 { return }
@@ -498,6 +657,7 @@ fn affected_load_old(inout a: Arena, inout ctx: Affected, st: RawPtr) unsafe io 
   if content.len != total { return }
   ctx.old = content
   ctx.old_valid = true
+  ctx.old_corrupt = false
   ctx.old_clean = (flags & V5_FLAG_CLEAN) != 0u32
   ctx.old_has_rt = (flags & V5_FLAG_REALTIME) != 0u32
   ctx.old_raw_hash = h128_load(p, 8usize)
@@ -594,6 +754,7 @@ pub fn affected_print_iface_trace(inout a: Arena, member: Str, checked: USize, t
 
 // Tier-1 exact raw-byte hit for `test --affected`.
 pub fn affected_probe(inout a: Arena, inout ctx: Affected, ref de: DiagEngine, json: Bool, trace: Bool, st: RawPtr, inout unchanged: USize) unsafe io -> Bool {
+  ctx.trace = trace
   if ctx.path.len == 0usize { return false }
   ensure_raw_hashes(inout ctx)
   affected_load_old(inout a, inout ctx, st)
@@ -603,6 +764,7 @@ pub fn affected_probe(inout a: Arena, inout ctx: Affected, ref de: DiagEngine, j
   unchanged += count
   if count > 0usize { print_selection(inout a, json, count, count) }
   if trace { write_lit(2, "sweat: cache hit affected\n") }
+  if ctx.trace { write_lit(2, "sweat: affected selected none reason=raw-unchanged\n") }
   true
 }
 
@@ -669,6 +831,14 @@ fn affected_match_items(inout a: Arena, inout ctx: Affected, ref node_to_item: U
   }
   ctx.iface_match = true
   ctx.dirty_count = 0usize
+  if ctx.trace {
+    ctx.origin = arena_alloc(inout a, (n_cur + 1usize) * 4usize)
+    i = 0usize
+    while i <= n_cur {
+      store_u32(ctx.origin, i * 4usize, 0xffffffffu32)
+      i += 1usize
+    }
+  }
   ctx.new_to_old = arena_alloc(inout a, (n_cur + 1usize) * 4usize)
   ctx.old_to_new = arena_alloc(inout a, (ctx.old_n_items + 1usize) * 4usize)
   i = 0usize
@@ -710,11 +880,13 @@ fn affected_match_items(inout a: Arena, inout ctx: Affected, ref node_to_item: U
       } else {
         store_u8(ctx.dirty, i, 1u8)
         store_u8(ctx.affected_mask, i, 1u8)
+        if ctx.trace { store_u32(ctx.origin, i * 4usize, to_u32(i)) }
         ctx.dirty_count += 1usize
       }
     } else {
       store_u8(ctx.dirty, i, 1u8)
       store_u8(ctx.affected_mask, i, 1u8)
+      if ctx.trace { store_u32(ctx.origin, i * 4usize, to_u32(i)) }
       ctx.dirty_count += 1usize
     }
     i += 1usize
@@ -781,6 +953,7 @@ fn affected_match_items(inout a: Arena, inout ctx: Affected, ref node_to_item: U
         let src = to_usize(load_u32(rev_src, to_usize(e) * 4usize))
         if load_u8(ctx.affected_mask, src) == 0u8 {
           store_u8(ctx.affected_mask, src, 1u8)
+          if ctx.trace { store_u32(ctx.origin, src * 4usize, load_u32(ctx.origin, cur_d * 4usize)) }
           u32vec_push(inout a, inout q, to_u32(src))
         }
         e = load_u32(rev_nxt, to_usize(e) * 4usize)
@@ -851,6 +1024,59 @@ fn old_tests_contains_fp(ref ctx: Affected, fp: H128) unsafe -> Bool {
   false
 }
 
+fn fallback_reason(ref ctx: Affected) unsafe -> Str {
+  if ctx.iface_match { return str_empty() }
+  if !ctx.old_valid {
+    if ctx.old_corrupt { return str_lit("fallback-corrupt-baseline") }
+    return str_lit("fallback-no-baseline")
+  }
+  if !ctx.old_clean { return str_lit("fallback-previous-not-clean") }
+  if ctx.old_has_rt { return str_lit("fallback-realtime") }
+  str_lit("fallback-interface-changed")
+}
+
+fn print_affected_reason(inout a: Arena, name: Str, reason: Str, via: Str, has_via: Bool) unsafe io -> Unit {
+  var msg = bbuf_new(inout a, 128usize)
+  bbuf_lit(inout a, inout msg, "sweat: affected selected ")
+  json_push_str(inout a, inout msg, name)
+  bbuf_lit(inout a, inout msg, " reason=")
+  bbuf_str(inout a, inout msg, reason)
+  if has_via {
+    bbuf_lit(inout a, inout msg, " via=")
+    json_push_str(inout a, inout msg, via)
+  }
+  bbuf_lit(inout a, inout msg, "\n")
+  let _ = write_all(2, msg.ptr, msg.len)
+}
+
+fn print_test_reason(inout a: Arena, ref ctx: Affected, ref it: Interner, ref ast: Ast, tslot: USize, name: U32) unsafe io -> Unit {
+  var reason = str_lit("fingerprint-changed")
+  var via = str_empty()
+  var has_via = false
+  let fb = fallback_reason(ctx)
+  if fb.len > 0usize { reason = fb }
+  else if tslot == 0usize { reason = str_lit("untracked-test") }
+  else if int_from_ptr(ctx.new_to_old) != 0usize && load_u32(ctx.new_to_old, (tslot - 1usize) * 4usize) == 0xffffffffu32 { reason = str_lit("new-test") }
+  else if load_u8(ctx.dirty, tslot - 1usize) != 0u8 { reason = str_lit("test-changed") }
+  else if load_u8(ctx.affected_mask, tslot - 1usize) != 0u8 {
+    var org: U32 = 0xffffffffu32
+    if int_from_ptr(ctx.origin) != 0usize { org = load_u32(ctx.origin, (tslot - 1usize) * 4usize) }
+    if org != 0xffffffffu32 && to_usize(org) < ctx.ids.len {
+      if int_from_ptr(ctx.new_to_old) != 0usize && load_u32(ctx.new_to_old, to_usize(org) * 4usize) == 0xffffffffu32 {
+        reason = str_lit("transitive-new")
+      } else {
+        reason = str_lit("transitive-changed")
+      }
+      let osym = ast_get(ast, u32vec_get(ctx.ids, to_usize(org))).sym
+      if osym != 0u32 {
+        via = interner_get(it, osym)
+        has_via = true
+      }
+    }
+  }
+  print_affected_reason(inout a, interner_get(it, name), reason, via, has_via)
+}
+
 pub fn affected_select(inout a: Arena, inout ctx: Affected, ref it: Interner, ref ast: Ast, inout p: Program, json: Bool) unsafe io -> USize {
   if ctx.path.len == 0usize || p.all_tests.len == 0usize { return 0usize }
   let slots = arena_calloc(inout a, (to_usize(ast.node_count) + 1usize) * 4usize)
@@ -890,7 +1116,8 @@ pub fn affected_select(inout a: Arena, inout ctx: Affected, ref it: Interner, re
       reach = arena_calloc(inout a, p.all_fns.len + 1usize)
     }
     memcpy_raw(reach, roots, p.all_fns.len)
-    eff_dce_mark_fn(inout a, ast, p, reach, sym_get(p, sid).a, false)
+    var unused_est = ReachEst(src: 0usize, nodes: 0usize, fns: 0usize, all_fns: 0usize)
+    eff_dce_mark_fn(inout a, ast, p, reach, sym_get(p, sid).a, false, inout unused_est)
     var th = h128_new(0x778899aau64)
     h128_mix_u64(inout th, common.a)
     h128_mix_u64(inout th, common.b)
@@ -910,6 +1137,7 @@ pub fn affected_select(inout a: Arena, inout ctx: Affected, ref it: Interner, re
     }
     let fp = h128_finish(th)
     if !old_tests_contains_fp(ctx, fp) {
+      if ctx.trace { print_test_reason(inout a, ctx, it, ast, tslot, name) }
       u32vec_push(inout a, inout selected, name)
       u32vec_push(inout a, inout selected, sid)
     }
@@ -986,6 +1214,11 @@ pub fn affected_save(inout a: Arena, ref ctx: Affected, st: RawPtr, scratch: Raw
     bbuf_append(inout a, inout payload, ctx.save_tests.ptr, ctx.save_tests.len)
   }
 
+  // Never publish a baseline our own loader would reject.
+  if !swb6_validate(inout a, payload.ptr, payload.len) {
+    write_lit(2, "sweat: incremental baseline failed validation; not saved\n")
+    return
+  }
   let cs = h128_of_bytes(payload.ptr, payload.len)
   var out = bbuf_new(inout a, payload.len + 16usize)
   h128_store_buf(inout a, inout out, cs)

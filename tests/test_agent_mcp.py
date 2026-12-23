@@ -13,6 +13,7 @@ Verifies:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -22,15 +23,49 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MCP = ROOT / "build" / "sweat-mcp"
+# Scratch builds (for example under build/.gap-mcp-tests/) can be exercised
+# without touching the in-tree binaries by pointing SWEAT_MCP_BIN /
+# SWEAT_BIN (and SWEAT_DOCS_DIR, preserved through the environment) at them.
+# Defaults are exactly the historical in-tree locations.
+MCP = Path(os.environ.get("SWEAT_MCP_BIN") or ROOT / "build" / "sweat-mcp").resolve()
+DICT_GEN = MCP.with_name("gen-agent-dict")
+if not DICT_GEN.is_file():
+    DICT_GEN = ROOT / "build" / "gen-agent-dict"
+DOCS_ROOT = Path(os.environ.get("SWEAT_DOCS_DIR") or ROOT / "docs").resolve()
+# The read-only catalog, in tools/list order. Everything else (25 tools) is
+# hidden by Catalog.add when SWEAT_MCP_READ_ONLY=1: sweat_edit is the newest
+# of the hidden writes, sweat_read stays visible for inspection sessions.
+READ_ONLY_TOOLS = [
+    "sweat_onboarding", "sweat_guide", "sweat_list_modules", "sweat_module",
+    "sweat_search", "sweat_explain", "sweat_recipe", "sweat_check",
+    "sweat_inspect", "sweat_outline", "sweat_hash", "sweat_effect_set",
+    "sweat_failure_points", "sweat_callers", "sweat_callees", "sweat_impls",
+    "sweat_diagnostics", "sweat_lint", "sweat_bit_audit", "sweat_doctor",
+    "sweat_audit",
+    "sweat_symbol_at", "sweat_references", "sweat_rename", "sweat_ast",
+    "sweat_impact", "sweat_skills", "sweat_read", "sweat_tools",
+    "sweat_tool_help",
+]
+HIDDEN_READ_ONLY_TOOLS = [
+    "sweat_fix", "sweat_format", "sweat_init", "sweat_build", "sweat_verify",
+    "sweat_test", "sweat_simulate", "sweat_gate", "sweat_run", "sweat_bench",
+    "sweat_tree", "sweat_expand", "sweat_bloat", "sweat_asm",
+    "sweat_api_check", "sweat_safety_audit", "sweat_doc", "sweat_edit",
+    "sweat_spack_inspect", "sweat_spack_pack", "sweat_spack_build",
+    "sweat_motion_probe", "sweat_motion_inspect", "sweat_motion_beats",
+    "sweat_motion_preview",
+]
 VERIFY_TARGETS = ["x86_64-linux", "aarch64-linux", "wasm32", "uefi-x64",
                   "macos-aarch64", "windows-x64", "ios-arm64", "ios-simulator-arm64"]
 CATALOG = ROOT / "tools/agent-dict/src/catalog.swt"
 MODULE_DESCRIPTIONS = set(re.findall(r'if name == "(std\.\w+)"', CATALOG.read_text()))
 
-SWEAT = ROOT / "build" / "sweat-stage2"
-if not SWEAT.exists():
-    SWEAT = ROOT / "build" / "sweat-stage3"
+if os.environ.get("SWEAT_BIN"):
+    SWEAT = Path(os.environ["SWEAT_BIN"]).expanduser().resolve()
+else:
+    SWEAT = ROOT / "build" / "sweat-stage2"
+    if not SWEAT.exists():
+        SWEAT = ROOT / "build" / "sweat-stage3"
 
 passed = 0
 failed = 0
@@ -96,6 +131,42 @@ def tool_json(proc: subprocess.Popen, tool: str, **arguments):
     return json.loads(tool_text(proc, tool, **arguments))
 
 
+def check_intrinsics(runtime: dict) -> None:
+    # Use the advertised types and effects as caller signatures. These
+    # functions are checked only: none of the low-level calls may execute.
+    functions = runtime["functions"]
+    prelude = ["module runtime_calls", "use std.rt (Buf)", "fn callback() -> Int { 0 }"]
+    by_target = {"x86_64-linux": [], "wasm32": []}
+    names = []
+    for sig in functions:
+        call = sig.split(" /*", 1)[0]
+        parsed = re.fullmatch(r"fn (\w+)(?:\[[^]]+\])?\((.*)\)([^()]*) -> (\S+)", call)
+        assert parsed, sig
+        name, params, effects, result = parsed.groups()
+        names.append(name)
+        params = re.sub(r"\b[ST]\b", "Int", params)
+        result = re.sub(r"\bT\b", "Int", result)
+        args = ", ".join(arg.split(":")[0] for arg in params.split(", ") if arg)
+        if name == "fn_addr":
+            params, args = "", "callback"
+        target = "wasm32" if name.startswith("wasi_") else "x86_64-linux"
+        by_target[target].append(f"fn check_{name}({params}){effects} -> {result} {{ std.rt.{name}({args}) }}")
+    registered = re.findall(r'add_intr\([^\n]*p\.mod_std_rt, "(\w+)"', (ROOT / "compiler/src/types.swt").read_text())
+    check("dictionary runtime matches public compiler registrations",
+          names == [item for item in registered if item != "envp_base"]
+          and len(set(names)) == len(names) and runtime["symbol_count"] == len(names) + 1
+          and runtime["structs"] == [{"name": "Buf", "methods": [],
+                                      "fields": ["pub ptr: RawPtr", "pub len: USize", "pub cap: USize"]}])
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "runtime_calls.swt"
+        for target, calls in by_target.items():
+            path.write_text("\n".join(prelude + calls + ["fn main() {}"]) + "\n")
+            p = subprocess.run([SWEAT, "check", path, "--human", "--target", target],
+                               capture_output=True, text=True, timeout=30)
+            check(f"compiler accepts {len(calls)} {target} runtime call shapes",
+                  bool(calls) and p.returncode == 0, p.stderr[:2000])
+
+
 def check_search_ranking(proc: subprocess.Popen) -> None:
     def hits(query, **kwargs):
         return tool_text(proc, "sweat_search", query=query, **kwargs).splitlines()[1:]
@@ -103,6 +174,30 @@ def check_search_ranking(proc: subprocess.Popen) -> None:
     top = hits("ZIP", kind="fn", limit=1)
     check("mcp exact generic function before type mentions",
           len(top) == 1 and "`std.collections`: `fn zip[" in top[0])
+    io = tool_text(proc, "sweat_module", name="std.io")
+    for name in ("println", "print", "eprintln", "eprint"):
+        sig = f"fn {name}(s: String) io -> Unit"
+        match = hits(name, kind="fn", module="io", limit=1)
+        check(f"mcp std.io {name} intrinsic in module and search",
+              sig in io and len(match) == 1 and sig in match[0])
+    rt = tool_text(proc, "sweat_module", name="rt")
+    check("mcp runtime module documents visibility, resource and effects",
+          "envp_base" not in rt and "Buf is a resource" in rt and "fn async_yield() async -> Unit" in rt
+          and "fn syscall(number: Int) unsafe io -> Int" in rt and "wasi_" in rt)
+    index = tool_text(proc, "sweat_module", name="std.rt", compact=True)
+    core = tool_text(proc, "sweat_module", name="core", compact=True)
+    check("mcp compact module indexes include only names and lookup guidance",
+          len(index) < len(rt) // 2 and "`to_usize`" in index and "fn to_usize" not in index
+          and "envp_base" not in index and "sweat_search" in index
+          and "`Map[K, V]`" in core and "`String`" in core and "fn split_once" not in core)
+    check("mcp rejects non-boolean compact option", mcp_tool(proc, "sweat_module", name="io", compact=1)["isError"])
+    for name, sig in (("to_int", "[T](x: T) -> Int"), ("to_usize", "[T](x: T) -> USize"),
+                      ("checked_add", "[T](a: T, b: T) -> Option[T]"), ("heap_alloc_count", "() -> U64"),
+                      ("alloc_scope_begin", "(max_alloc_bytes: U64, max_copy_bytes: U64) -> U64")):
+        expected = f"fn {name}{sig}"
+        check(f"mcp finds std.rt.{name}", expected in rt and
+              expected in "".join(hits(name, kind="fn", module="rt", limit=1)) and
+              expected in "".join(hits(f"std.rt.{name}", limit=1)))
     split = hits("split_once", kind="fn", module="core")
     check("mcp exact builtin and struct methods before longer names",
           len(split) >= 3 and all("fn split_once(" in row for row in split[:2])
@@ -115,6 +210,38 @@ def check_search_ranking(proc: subprocess.Popen) -> None:
     structs = hits("zip", kind="struct", module="archive")
     check("mcp kind filter keeps structure results",
           bool(structs) and all("[struct] `std.archive.Zip" in row for row in structs))
+    for query, expected in (
+        ("exit process code", "`std.proc`: `fn exit("),
+        ("std.proc.exit", "`std.proc`: `fn exit("),
+        ("Map.get", "Map[K, V]`: `fn get("),
+        ("std.core.Map.get", "Map[K, V]`: `fn get("),
+        ("get map", "Map[K, V]`: `fn get("),
+        ("parse integer", "fn parse_int("),
+        ("integer\u2003parse", "fn parse_int("),
+        ("parse int from string", "fn parse_int("),
+        ("pars int", "fn parse_int("),
+        ("sleep milliseconds", "fn sleep_ms("),
+        ("sort integers", "fn sort_ints("),
+        ("eprint stderr", "`std.io`: `fn eprint("),
+        ("standard output print", "`std.io`: `fn print("),
+        ("std.io stdin", "`std.io`: `fn read_line("),
+        ("std.rt args argv", "`std.rt`: `fn argv("),
+        ("std.env command line arguments count", "`std.env`: `fn arg_count("),
+    ):
+        rows = hits(query, limit=1)
+        check(f"mcp search ranks {query!r}", len(rows) == 1 and expected in rows[0], str(rows))
+    check("mcp matches environment variable abbreviations",
+          "fn var_opt(" in "".join(hits("environment variable", kind="fn", limit=3)))
+    check("mcp search avoids mid-word matches and requires all meaningful terms",
+          "from_f64_shortest" not in "".join(hits("test fn"))
+          and not hits("exit unknownzz") and not hits("map keyzzy"))
+    broad = hits("string", limit=100)
+    check("mcp deterministic bounded ranking", len(broad) == 100 and broad == hits("string", limit=100))
+    for query in (" ".join(["a"] * 65), ".".join(["a"] * 65), "界" * 1366):
+        r = mcp_tool(proc, "sweat_search", query=query)
+        check("mcp bounds search terms and bytes", r["isError"] and "at most" in r["content"][0]["text"])
+    check("mcp accepts search boundaries",
+          not hits("x" * 4096) and not hits(" ".join(["unknownzz"] * 64)))
 
 
 def check_fatal_frame(label: str, packet: bytes) -> None:
@@ -227,14 +354,19 @@ def check_subprocesses(env: dict[str, str]) -> None:
         # generator must read the server's own repository and never modify it.
         (root / "build").mkdir()
         (root / "docs").mkdir()
-        for rel in ("build/sweat-mcp", "build/gen-agent-dict", "docs/grammar.lark"):
-            shutil.copy2(ROOT / rel, root / rel)
+        for rel, source in (("build/sweat-mcp", MCP), ("build/gen-agent-dict", DICT_GEN),
+                            ("docs/grammar.lark", DOCS_ROOT / "grammar.lark")):
+            shutil.copy2(source, root / rel)
         for rel in ("compiler", "tools"):
             (root / rel).symlink_to(ROOT / rel)
         caller = root / "caller"
         caller.mkdir()
+        # This scenario pins beside-the-binary docs resolution, so a
+        # caller-supplied SWEAT_DOCS_DIR must not leak into the child.
+        beside_env = dict(env)
+        beside_env.pop("SWEAT_DOCS_DIR", None)
         result = subprocess.run(
-            [root / "build/sweat-mcp"], cwd=caller, env=env, timeout=30, check=True,
+            [root / "build/sweat-mcp"], cwd=caller, env=beside_env, timeout=30, check=True,
             input=(b'{"id":1,"method":"resources/read","params":{"uri":"sweat://dictionary/json"}}\n'
                    b'{"id":2,"method":"resources/read","params":{"uri":"sweat://guide/llms"}}\n'),
             capture_output=True,
@@ -245,6 +377,18 @@ def check_subprocesses(env: dict[str, str]) -> None:
               body == (ROOT / "docs/agent/dictionary.json").read_text()
               and not (root / "docs/agent/dictionary.json").exists())
         check("mcp reports a missing primer resource", missing.get("error", {}).get("code") == -32603)
+        (root / "docs/grammar.lark").unlink()
+        for scenario in ("missing sources", "missing generator"):
+            if scenario == "missing generator":
+                (root / "build/gen-agent-dict").unlink()
+            result = subprocess.run(
+                [root / "build/sweat-mcp"], cwd=caller, timeout=30,
+                env=dict(env, SWEAT_DOCS_DIR=str(root / "docs")),
+                input=b"", capture_output=True,
+            )
+            check(f"mcp explains how to install a missing dictionary ({scenario})",
+                  result.returncode != 0 and b"SWEAT_DOCS_DIR" in result.stderr
+                  and b"docs/" in result.stderr and not result.stdout)
 
         # The child writes more than a pipe buffer on each descriptor. A
         # sequential drain deadlocks. The output cap splits a UTF-8 character.
@@ -437,6 +581,1019 @@ def check_edit_scope(proc: subprocess.Popen, root: Path) -> None:
     check("mcp denied writes leave file unchanged", outside.read_text(encoding="utf-8") == original)
 
 
+def check_read_edit(proc: subprocess.Popen, root: Path) -> None:
+    """sweat_read revisions drive guarded fragment edits; paths stay inside
+    the working directory / write root and regular .swt files only."""
+    guarded = root / "guarded"
+    (guarded / "sub").mkdir(parents=True)
+    target = guarded / "main.swt"
+    original = "module guarded\n// café ⚡\nfn main() -> Unit { let x = 1 }\n"
+    target.write_text(original, encoding="utf-8")
+    (guarded / "sub" / "inner.swt").write_text("module inner\n", encoding="utf-8")
+    (guarded / "note.txt").write_text("hello\n", encoding="utf-8")
+    outside = root.parent / "guarded_outside.swt"
+    outside.write_text("module outside\n", encoding="utf-8")
+
+    def read_ok(path):
+        return tool_json(proc, "sweat_read", path=path)
+
+    body = read_ok("guarded/main.swt")
+    revision = hashlib.sha256(original.encode("utf-8")).hexdigest()
+    check("mcp sweat_read returns normalized path, byte count, text and revision",
+          body == {"path": "guarded/main.swt", "bytes": len(original.encode("utf-8")),
+                   "revision": revision, "text": original}, str(body)[:200])
+    check("mcp sweat_read normalizes a ./ prefix",
+          read_ok("./guarded/main.swt") == body)
+    check("mcp sweat_read reads a nested file",
+          read_ok("guarded/sub/inner.swt")["text"] == "module inner\n")
+
+    (guarded / "link.swt").symlink_to(target)
+    (guarded / "dirlink").symlink_to(guarded / "sub", target_is_directory=True)
+    os.link(target, guarded / "hard.swt")
+    (guarded / "dir.swt").mkdir()
+    (guarded / "badutf.swt").write_bytes(b"module badutf\n\xff\n")
+    (guarded / "big.swt").write_text("module big\n" + "a" * 4194304, encoding="utf-8")
+    rejected = [
+        ("absolute inside the root", str(target)),
+        ("absolute outside the root", str(outside)),
+        ("parent escape", "../guarded_outside.swt"),
+        ("embedded parent component", "guarded/../guarded/main.swt"),
+        ("empty component", "guarded//main.swt"),
+        ("backslash separator", "guarded\\main.swt"),
+        ("home-relative path", "~/main.swt"),
+        ("trailing-space path", "guarded/main.swt "),
+        ("non-.swt extension", "guarded/note.txt"),
+        ("uppercase extension", "guarded/main.SWT"),
+        ("no extension", "guarded/sub"),
+        ("bare extension", ".swt"),
+        ("missing file", "guarded/missing.swt"),
+        ("directory named .swt", "guarded/dir.swt"),
+        ("symlinked file", "guarded/link.swt"),
+        ("hardlinked file", "guarded/hard.swt"),
+        ("invalid UTF-8", "guarded/badutf.swt"),
+        ("oversized source", "guarded/big.swt"),
+    ]
+    for label, path in rejected:
+        refused = mcp_tool(proc, "sweat_read", path=path)
+        check(f"mcp sweat_read rejects {label}", refused["isError"], refused["content"][0]["text"][:160])
+    refused = mcp_tool(proc, "sweat_read", path="guarded/dirlink/inner.swt")
+    check("mcp sweat_read rejects a symlinked directory component",
+          refused["isError"] and "cannot open source directory" in refused["content"][0]["text"],
+          refused["content"][0]["text"][:160])
+    refused = mcp_tool(proc, "sweat_read", path=123)
+    check("mcp sweat_read rejects a non-string path",
+          refused["isError"] and "path" in refused["content"][0]["text"])
+    refused = mcp_tool(proc, "sweat_read", path="guarded/main.swt ")
+    check("mcp sweat_read explains its relative-path rule",
+          refused["isError"] and "relative .swt path" in refused["content"][0]["text"])
+    check("mcp sweat_read rejections leave every fixture unchanged",
+          target.read_text(encoding="utf-8") == original and outside.read_text(encoding="utf-8") == "module outside\n")
+
+    # Whole-file edits: expected must be the complete current text.
+    updated = original.replace("let x = 1", "let x = 2")
+    preview = tool_json(proc, "sweat_edit", path="guarded/main.swt",
+                          expected=original, replacement=updated)
+    check("mcp sweat_edit whole-file preview echoes the replacement and writes nothing",
+          preview == {"applied": False, "path": str(target.resolve()), "replacement": updated}
+          and target.read_text(encoding="utf-8") == original, str(preview)[:200])
+    absolute_preview = tool_json(proc, "sweat_edit", path=str(target),
+                                   expected=original, replacement=updated)
+    check("mcp sweat_edit whole-file preview accepts an absolute in-root path",
+          absolute_preview == preview)
+    stale = mcp_tool(proc, "sweat_edit", path="guarded/main.swt",
+                       expected="stale\n", replacement=updated)
+    check("mcp sweat_edit whole-file stale expected is rejected",
+          stale["isError"] and "source changed or expected is not the entire file" in stale["content"][0]["text"])
+    applied = tool_json(proc, "sweat_edit", path="guarded/main.swt",
+                          expected=original, replacement=updated, apply=True)
+    check("mcp sweat_edit whole-file apply writes the replacement",
+          applied["applied"] is True and target.read_text(encoding="utf-8") == updated)
+
+    # Fragment edits are guarded by the sweat_read revision (SHA-256).
+    current = updated
+    revision = read_ok("guarded/main.swt")["revision"]
+    frag_preview = tool_json(proc, "sweat_edit", path="guarded/main.swt",
+                               expected="let x = 2", replacement="let x = 3", revision=revision)
+    frag_updated = current.replace("let x = 2", "let x = 3")
+    frag_revision = hashlib.sha256(frag_updated.encode("utf-8")).hexdigest()
+    check("mcp sweat_edit fragment preview returns full text and the new revision",
+          frag_preview["applied"] is False and frag_preview["replacement"] == frag_updated
+          and frag_preview["revision"] == frag_revision
+          and target.read_text(encoding="utf-8") == current, str(frag_preview)[:200])
+    compact = tool_json(proc, "sweat_edit", path="guarded/main.swt",
+                          expected="let x = 2", replacement="let x = 3",
+                          revision=revision, compact=True)
+    check("mcp sweat_edit compact fragment preview reports bytes instead of echoing source",
+          compact == {"applied": False, "path": "guarded/main.swt", "revision": frag_revision,
+                      "bytes": len(frag_updated.encode("utf-8")), "changed": True}
+          and target.read_text(encoding="utf-8") == current, str(compact)[:200])
+    unchanged = tool_json(proc, "sweat_edit", path="guarded/main.swt",
+                            expected="let x = 2", replacement="let x = 2",
+                            revision=revision, compact=True)
+    check("mcp sweat_edit compact no-op fragment reports changed=false",
+          unchanged["changed"] is False and unchanged["bytes"] == len(current.encode("utf-8"))
+          and unchanged["revision"] == revision)
+    frag_applied = tool_json(proc, "sweat_edit", path=compact["path"],
+                               expected="let x = 2", replacement="let x = 3",
+                               revision=revision, apply=True)
+    check("mcp sweat_edit fragment apply writes only that fragment",
+          frag_applied["applied"] is True and frag_applied["revision"] == frag_revision
+          and frag_applied["path"] == "guarded/main.swt"
+          and read_ok(frag_applied["path"])["revision"] == frag_revision
+          and target.read_text(encoding="utf-8") == frag_updated)
+
+    # Stale or bogus revisions, ambiguous/missing fragments and absolute
+    # fragment paths are all rejected without touching the file.
+    for label, changes, needle in [
+        ("stale revision", dict(expected="let x = 3", replacement="let x = 4", revision=revision),
+         "source revision changed"),
+        ("bogus revision", dict(expected="let x = 3", replacement="let x = 4", revision="0" * 64),
+         "source revision changed"),
+        ("absolute fragment path", dict(path=str(target), expected="let x = 3",
+                                         replacement="let x = 4", revision=frag_revision),
+         "relative .swt path"),
+        ("missing fragment", dict(expected="let y = 9", replacement="let y = 0", revision=frag_revision),
+         "expected fragment not found"),
+        ("empty fragment", dict(expected="", replacement="x", revision=frag_revision),
+         "nonempty fragment"),
+    ]:
+        args = {"path": "guarded/main.swt"}
+        args.update(changes)
+        refused = mcp_tool(proc, "sweat_edit", **args)
+        check(f"mcp sweat_edit rejects {label}",
+              refused["isError"] and needle in refused["content"][0]["text"],
+              refused["content"][0]["text"][:160])
+    check("mcp sweat_edit fragment rejections leave the file unchanged",
+          target.read_text(encoding="utf-8") == frag_updated)
+    target.write_text("module guarded\nfn a() -> Int { 11 }\nfn b() -> Int { 111 }\n", encoding="utf-8")
+    revision = read_ok("guarded/main.swt")["revision"]
+    refused = mcp_tool(proc, "sweat_edit", path="guarded/main.swt", expected="11",
+                         replacement="2", revision=revision)
+    check("mcp sweat_edit rejects an ambiguous fragment",
+          refused["isError"] and "more than once" in refused["content"][0]["text"],
+          refused["content"][0]["text"][:160])
+    target.write_text("module guarded\nfn a() -> Int { 111 }\n", encoding="utf-8")
+    revision = read_ok("guarded/main.swt")["revision"]
+    refused = mcp_tool(proc, "sweat_edit", path="guarded/main.swt", expected="11",
+                         replacement="2", revision=revision)
+    check("mcp sweat_edit rejects an overlapping fragment",
+          refused["isError"] and "more than once" in refused["content"][0]["text"],
+          refused["content"][0]["text"][:160])
+
+    # Guarded edit paths and argument validation (whole-file mode).
+    whole = target.read_text(encoding="utf-8")
+    for label, path in [
+        ("absolute outside the root", str(outside)),
+        ("parent escape", "../guarded_outside.swt"),
+        ("existing non-.swt file", "guarded/note.txt"),
+        ("directory named .swt", "guarded/dir.swt"),
+        ("missing file", "guarded/missing.swt"),
+        ("symlinked file", "guarded/link.swt"),
+    ]:
+        refused = mcp_tool(proc, "sweat_edit", path=path, expected=whole, replacement="x", apply=True)
+        check(f"mcp sweat_edit rejects {label}", refused["isError"], refused["content"][0]["text"][:160])
+    check("mcp sweat_edit path rejections leave every fixture unchanged",
+          target.read_text(encoding="utf-8") == whole
+          and outside.read_text(encoding="utf-8") == "module outside\n"
+          and (guarded / "note.txt").read_text(encoding="utf-8") == "hello\n")
+    for label, args, needle in [
+        ("missing expected", dict(path="guarded/main.swt", replacement="x"), "expected and replacement are required"),
+        ("missing replacement", dict(path="guarded/main.swt", expected=whole), "expected and replacement are required"),
+        ("non-boolean apply", dict(path="guarded/main.swt", expected=whole, replacement="x", apply="true"), "apply must be a boolean"),
+        ("non-boolean compact", dict(path="guarded/main.swt", expected=whole, replacement="x", compact=1), "compact must be a boolean"),
+        ("non-string expected", dict(path="guarded/main.swt", expected=1, replacement="x"), "expected"),
+        ("non-string replacement", dict(path="guarded/main.swt", expected=whole, replacement=2), "replacement"),
+    ]:
+        refused = mcp_tool(proc, "sweat_edit", **args)
+        check(f"mcp sweat_edit rejects {label}",
+              refused["isError"] and needle in refused["content"][0]["text"],
+              refused["content"][0]["text"][:160])
+
+    # A working directory outside SWEAT_MCP_ROOT may not use sweat_read,
+    # even for a file that exists relative to that directory.
+    elsewhere = root.parent / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "main.swt").write_text("module elsewhere\n", encoding="utf-8")
+    env = dict(os.environ, SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(root),
+               SWEAT_DOCS_DIR=str(DOCS_ROOT))
+    env.pop("SWEAT_MCP_READ_ONLY", None)
+    env.pop("SWEAT_MCP_EXEC", None)
+    with subprocess.Popen([MCP], cwd=elsewhere, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, env=env) as outside_proc:
+        refused = mcp_tool(outside_proc, "sweat_read", path="main.swt")
+        check("mcp sweat_read rejects a working directory outside the root",
+              refused["isError"] and "working directory is outside SWEAT_MCP_ROOT" in refused["content"][0]["text"],
+              refused["content"][0]["text"][:160])
+        refused = mcp_tool(outside_proc, "sweat_edit", path="main.swt",
+                             expected="module elsewhere\n", replacement="module hacked\n", apply=True)
+        check("mcp sweat_edit rejects a working directory outside the root", refused["isError"])
+        check("mcp outside-root edit leaves the file unchanged",
+              (elsewhere / "main.swt").read_text(encoding="utf-8") == "module elsewhere\n")
+
+
+def check_oneshot(base_env: dict[str, str]) -> None:
+    """`sweat-mcp --call TOOL [JSON|-]`: exit 0 success (a gate scorecard is
+    data, even with ok:false), 1 tool failure on stdout, 2 usage/parse
+    failures on stderr with no stdout. Byte and JSON-node limits enforced."""
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp) / "workspace"
+        ws.mkdir()
+        (ws / "main.swt").write_text("module main\nfn main() -> Unit {}\n", encoding="utf-8")
+        (ws / "bad.swt").write_text('module main\nfn main() -> Unit { print("x") }\n', encoding="utf-8")
+        style = "module style\nfn main() { var f = true; assert f == true }\n"
+        (ws / "style.swt").write_text(style, encoding="utf-8")
+        fixtures = {p.name: p.read_bytes() for p in ws.iterdir()}
+
+        def fresh(**changes):
+            env = dict(base_env)
+            for key in ("SWEAT_MCP_EXEC", "SWEAT_MCP_READ_ONLY", "SWEAT_MCP_ROOT"):
+                env.pop(key, None)
+            env["SWEAT_BIN"] = str(SWEAT)
+            env["SWEAT_MCP_ROOT"] = str(ws)
+            if not env.get("SWEAT_DOCS_DIR"):
+                env["SWEAT_DOCS_DIR"] = str(DOCS_ROOT)
+            for key, value in changes.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+            return env
+
+        def call(args, inp=None, **changes):
+            result = subprocess.run([str(MCP), *args], cwd=ws,
+                                    input=inp if inp is not None else b"",
+                                    capture_output=True, timeout=60, env=fresh(**changes))
+            return (result.returncode, result.stdout.decode("utf-8", "replace"),
+                    result.stderr.decode("utf-8", "replace"))
+
+        def expect(label, args, code, stdout_needles=(), stderr_needles=(), inp=None, **changes):
+            rc, out, err = call(args, inp, **changes)
+            ok = rc == code and all(n in out for n in stdout_needles) and all(n in err for n in stderr_needles)
+            if code == 2:
+                ok = ok and out == ""
+            if code == 0 and stderr_needles == ():
+                ok = ok and err == ""
+            check(f"oneshot {label}", ok, f"rc={rc} out={out[:200]!r} err={err[:200]!r}")
+            return rc, out, err
+
+        _, help_out, _ = expect("help documents the call form and limits",
+                                ["--help"], 0, ("Usage: sweat-mcp [--help | --call TOOL [JSON|-]]",
+                                                "65536 bytes on the command line, 8 MiB on stdin, 65536 JSON nodes",
+                                                "Exit 0 for success, exit 1 for tool or I/O failure"))
+        check("oneshot -h matches --help", call(["-h"]) == (0, help_out, ""))
+        expect("help with an extra argument is a usage error", ["--help", "x"], 2,
+               stderr_needles=("unknown argument: --help", "Usage:"))
+        expect("unknown flag is a usage error", ["--bogus"], 2, stderr_needles=("unknown argument: --bogus",))
+        expect("over-long unknown flag is not echoed", ["x" * 200], 2,
+               stderr_needles=("(over 128 bytes)",))
+        expect("missing tool name", ["--call"], 2, stderr_needles=("missing tool name",))
+        expect("empty --call= tool name", ["--call="], 2, stderr_needles=("missing tool name",))
+        expect("too many arguments", ["--call", "sweat_onboarding", "{}", "extra"], 2,
+               stderr_needles=("too many arguments",))
+
+        rc, onboard_out, _ = call(["--call", "sweat_onboarding"])
+        onboard = json.loads(onboard_out)
+        check("oneshot onboarding defaults to {} and exits 0 without stderr",
+              rc == 0 and onboard["ok"] is True and onboard["server"]["visibleTools"] == 55)
+        check("oneshot --call=TOOL form and explicit {} match the default",
+              call(["--call=sweat_onboarding"])[1] == onboard_out
+              and call(["--call", "sweat_onboarding", "{}"])[1] == onboard_out)
+        _, help_read, _ = call(["--call", "sweat_tool_help", '{"name":"sweat_read"}'])
+        read_schema = json.loads(help_read)
+        check("oneshot tool help returns the sweat_read schema verbatim",
+              read_schema["name"] == "sweat_read"
+              and read_schema["inputSchema"]["required"] == ["path"]
+              and "Relative .swt path" in read_schema["inputSchema"]["properties"]["path"]["description"])
+        _, help_edit, _ = call(["--call", "sweat_tool_help", '{"name":"sweat_edit"}'])
+        edit_schema = json.loads(help_edit)
+        check("oneshot tool help returns the sweat_edit schema with its revision option",
+              edit_schema["name"] == "sweat_edit"
+              and edit_schema["inputSchema"]["required"] == ["path", "expected", "replacement"]
+              and edit_schema["inputSchema"]["properties"]["revision"]["type"] == "string"
+              and edit_schema["inputSchema"]["properties"]["compact"]["type"] == "boolean")
+
+        expect("inline JSON search", ["--call", "sweat_search", '{"query":"parse integer","limit":1}'], 0,
+               ("Matches for `parse integer` (1 of ", "fn parse_int("))
+        expect("stdin JSON search via -", ["--call", "sweat_search", "-"], 0,
+               ("Matches for `parse integer` (1 of ", "fn parse_int("), inp=b'{"query":"parse integer","limit":1}\n')
+        _, read_out, _ = call(["--call", "sweat_read", '{"path":"main.swt"}'])
+        revision = json.loads(read_out)["revision"]
+        edit_payload = json.dumps({"path": "main.swt", "expected": "fn main() -> Unit {}",
+                                     "replacement": "fn main() {} ", "revision": revision}).encode()
+        rc, edit_out, _ = call(["--call", "sweat_edit", "-"], edit_payload)
+        edit_body = json.loads(edit_out)
+        check("oneshot stdin fragment edit previews with the read revision",
+              rc == 0 and edit_body["applied"] is False and "fn main() {} " in edit_body["replacement"]
+              and (ws / "main.swt").read_text(encoding="utf-8") == "module main\nfn main() -> Unit {}\n",
+              edit_out[:200])
+
+        expect("unknown tool exits 2 on stderr", ["--call", "sweat_nope", "{}"], 2,
+               stderr_needles=("Unknown tool: sweat_nope",))
+        expect("unknown argument exits 2 before running",
+               ["--call", "sweat_search", '{"query":"x","bogus":1}'], 2,
+               stderr_needles=('Unknown argument "bogus" for sweat_search',))
+        expect("onboarding takes no arguments oneshot", ["--call", "sweat_onboarding", '{"x":1}'], 2,
+               stderr_needles=("sweat_onboarding takes no arguments.",))
+        expect("missing required argument is a tool failure (exit 1, stdout)",
+               ["--call", "sweat_search", "{}"], 1, ("Missing required argument `query`.",))
+        expect("compiler failure is a tool failure (exit 1, stdout)",
+               ["--call", "sweat_check", '{"source":"module main\\nfn main() -> Unit { print(\\"x\\") }\\n"}'], 1,
+               ('"code":"E0801"',))
+        expect("missing read file is a tool failure", ["--call", "sweat_read", '{"path":"missing.swt"}'], 1,
+               ("cannot open regular source file",))
+        expect("unknown diagnostic is a tool failure", ["--call", "sweat_explain", '{"code":"E9999"}'], 1,
+               ("unknown error code `E9999`",))
+        expect("exec-gated tool reports its policy as a tool failure",
+               ["--call", "sweat_run", '{"path":"main.swt"}'], 1, ("SWEAT_MCP_EXEC=1",))
+        _, lint_out, _ = call(["--call", "sweat_lint", '{"path":"style.swt","structured":true}'])
+        lint_body = json.loads(lint_out)
+        check("oneshot structured lint succeeds with warnings as data",
+              lint_body["ok"] is True and {d["code"] for d in lint_body["diagnostics"]} == {"L2214", "L2216"})
+        rc, lint_out, _ = call(["--call", "sweat_lint",
+                                  '{"path":"style.swt","structured":true,"deny_warnings":true}'])
+        lint_body = json.loads(lint_out)
+        check("oneshot denied lint exits 1 with the structured report on stdout",
+              rc == 1 and lint_body["ok"] is False
+              and all(d["severity"] == "error" for d in lint_body["diagnostics"]))
+        rc, gate_out, _ = call(["--call", "sweat_gate",
+                                  '{"path":"style.swt","structured":true,"deny_warnings":true}'])
+        gate_body = json.loads(gate_out)
+        check("oneshot gate scorecard is data: ok:false still exits 0",
+              rc == 0 and gate_body["ok"] is False and "lint failed" in gate_body["failures"])
+        rc, gate_out, _ = call(["--call", "sweat_gate", '{"path":"main.swt"}'])
+        check("oneshot clean gate exits 0 with ok:true",
+              rc == 0 and json.loads(gate_out)["ok"] is True)
+
+        for label, payload, needle in [
+            ("empty inline JSON", "", "Parse error: unexpected EOF in JSON"),
+            ("truncated object", "{", "Parse error:"),
+            ("trailing comma", '{"query":"x",}', "Parse error:"),
+            ("duplicate keys", '{"query":"x","query":"y"}', "Parse error: duplicate JSON object key"),
+            ("two JSON values", "{} {}", "Parse error: trailing data after JSON value"),
+            ("array arguments", "[]", "Tool arguments must be a JSON object"),
+            ("string arguments", '"x"', "Tool arguments must be a JSON object"),
+            ("null arguments", "null", "Tool arguments must be a JSON object"),
+        ]:
+            expect(f"parse error: {label}", ["--call", "sweat_search", payload], 2,
+                   stderr_needles=(needle,))
+        expect("parse error: empty stdin", ["--call", "sweat_search", "-"], 2,
+               stderr_needles=("Parse error: unexpected EOF in JSON",), inp=b"")
+        expect("parse error: whitespace-only stdin", ["--call", "sweat_search", "-"], 2,
+               stderr_needles=("Parse error: unexpected EOF in JSON",), inp=b"  \n")
+        expect("parse error: invalid UTF-8 stdin", ["--call", "sweat_search", "-"], 2,
+               stderr_needles=("invalid UTF-8",), inp=b'{"query":"\xff"}\n')
+        expect("parse error: array stdin", ["--call", "sweat_search", "-"], 2,
+               stderr_needles=("Tool arguments must be a JSON object",), inp=b"[]")
+
+        inline_base = '{"query":"parse integer","limit":1}'
+        expect("inline JSON at exactly 65536 bytes is accepted",
+               ["--call", "sweat_search", inline_base + " " * (65536 - len(inline_base))], 0,
+               ("fn parse_int(",))
+        expect("inline JSON at 65537 bytes suggests stdin",
+               ["--call", "sweat_search", inline_base + " " * (65537 - len(inline_base))], 2,
+               stderr_needles=("tool arguments exceed 65536 bytes; pass - and read from stdin",))
+        stdin_base = b'{"query":"parse integer","limit":1}'
+        stdin_exact = stdin_base + b" " * (8 * 1024 * 1024 - len(stdin_base))
+        expect("stdin JSON at exactly 8 MiB is accepted", ["--call", "sweat_search", "-"], 0,
+               ("fn parse_int(",), inp=stdin_exact)
+        expect("stdin JSON over 8 MiB is rejected", ["--call", "sweat_search", "-"], 2,
+               stderr_needles=("tool arguments exceed 8 MiB",), inp=stdin_exact + b" ")
+        expect("deeply nested stdin JSON hits the nesting limit",
+               ["--call", "sweat_search", "-"], 2,
+               stderr_needles=("Parse error: JSON nesting depth exceeded",),
+               inp=('{"query":' + "[" * 140 + "]" * 140 + "}").encode())
+        # {"pad":[...]} costs two nodes (object + array): 65534 items parse
+        # (then fail unknown-argument validation), 65535 exceeds 65536 nodes.
+        expect("JSON at the 65536-node boundary parses (then fails key validation)",
+               ["--call", "sweat_search", "-"], 2,
+               stderr_needles=('Unknown argument "pad" for sweat_search',),
+               inp=json.dumps({"pad": [0] * 65534}).encode())
+        expect("JSON over the 65536-node boundary is a parse error",
+               ["--call", "sweat_search", "-"], 2,
+               stderr_needles=("Parse error: JSON node limit exceeded",),
+               inp=json.dumps({"pad": [0] * 65535}).encode())
+
+        expect("read-only oneshot hides sweat_edit as an unknown tool",
+               ["--call", "sweat_edit", '{"path":"main.swt","expected":"x","replacement":"y"}'], 2,
+               stderr_needles=("Unknown tool: sweat_edit",), SWEAT_MCP_READ_ONLY="1")
+        rc, read_out, _ = call(["--call", "sweat_read", '{"path":"main.swt"}'], SWEAT_MCP_READ_ONLY="1")
+        check("read-only oneshot still serves sweat_read with a revision",
+              rc == 0 and json.loads(read_out)["revision"] == revision)
+        check("oneshot usage/parse/limit failures never modify fixtures",
+              {p.name: p.read_bytes() for p in ws.iterdir() if p.is_file() and p.name in fixtures} == fixtures)
+
+
+def check_onboarding(base_env: dict[str, str]) -> None:
+    def fresh_env(**changes):
+        env = dict(base_env)
+        for key in ("SWEAT_MCP_EXEC", "SWEAT_MCP_READ_ONLY", "SWEAT_MCP_OUTPUT_LIMIT", "SWEAT_MCP_ROOT"):
+            env.pop(key, None)
+        # An explicit docs dir keeps isolated test binaries (copied out of
+        # build/) pointed at this checkout's dictionary. A caller-supplied
+        # SWEAT_DOCS_DIR (scratch docs copy) takes precedence.
+        if not env.get("SWEAT_DOCS_DIR"):
+            env["SWEAT_DOCS_DIR"] = str(DOCS_ROOT)
+        for key, value in changes.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+        return env
+
+    def launch(env, cwd, binary=None):
+        return subprocess.Popen([binary or MCP], cwd=cwd, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, env=env)
+
+    def onboard(proc, framed=False):
+        if framed:
+            reply = mcp_exchange(proc, {"jsonrpc": "2.0", "id": "onb", "method": "tools/call",
+                                        "params": {"name": "sweat_onboarding", "arguments": {}}}, framed=True)
+            assert reply["id"] == "onb"
+            result = reply["result"]
+        else:
+            result = mcp_tool(proc, "sweat_onboarding")
+        assert not result["isError"], result
+        text = result["content"][0]["text"]
+        return text, json.loads(text)
+
+    def visible_tools(proc):
+        reply = mcp_exchange(proc, {"jsonrpc": "2.0", "id": "list", "method": "tools/list"})
+        return {t["name"]: t for t in reply["result"]["tools"]}
+
+    def leak_free(name, text, needles):
+        bad = [n for n in needles if n and n in text]
+        check(name, not bad, f"leaked {bad[:1]}")
+
+    def replay(proc, calls, label):
+        failures = []
+        for call in calls:
+            result = mcp_tool(proc, call["tool"], **call["arguments"])
+            if result["isError"]:
+                failures.append((call["tool"], result["content"][0]["text"][:160]))
+        check(label, not failures, str(failures))
+
+    def snapshot(root):
+        return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
+
+    needles_base = [str(ROOT), str(MCP), str(SWEAT)]
+    home = os.environ.get("HOME", "")
+    if len(home) > 3:
+        needles_base.append(home)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp) / "workspace"
+        ws.mkdir()
+        needles = needles_base + [str(ws), str(ws.parent)]
+
+        # Fresh empty workspace, default policy: inline smoke only, no
+        # package calls, init guidance kept separate from nextCalls.
+        env = fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(ws))
+        with launch(env, ws) as proc:
+            init = mcp_exchange(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            version = init["result"]["serverInfo"]["version"]
+            protocol = init["result"]["protocolVersion"]
+            tools = visible_tools(proc)
+            check("mcp onboarding advertised first with no arguments",
+                  next(iter(tools)) == "sweat_onboarding"
+                  and tools["sweat_onboarding"]["inputSchema"]["properties"] == {}
+                  and "required" not in tools["sweat_onboarding"]["inputSchema"])
+            text, data = onboard(proc)
+            _, framed_data = onboard(proc, framed=True)
+            check("mcp onboarding identical over framed transport", framed_data == data)
+            check("mcp onboarding server block", data["ok"] is True and data["server"] == {
+                "name": "sweat-mcp", "version": version, "protocolVersion": protocol,
+                "visibleTools": len(tools), "resourceCount": 5})
+            pol = data["policies"]
+            check("mcp onboarding default policies", pol["readOnly"] is False and pol["execEnabled"] is False
+                  and pol["writeRootConfigured"] is True and pol["writeRootValid"] is True
+                  and pol["writeRootSource"] == "SWEAT_MCP_ROOT" and pol["writesConfinedToRoot"] is True
+                  and pol["compilerBinConfigured"] is True and pol["outputLimitConfigured"] is False)
+            compiler_label = SWEAT.name.removesuffix(".exe") if os.name == "nt" else SWEAT.name
+            if compiler_label not in {"sweat", "sweat-stage1", "sweat-stage2", "sweat-stage3"}:
+                compiler_label = "custom"
+            check("mcp onboarding compiler classification",
+                  data["compiler"] == {"available": True, "source": "SWEAT_BIN",
+                                        "name": compiler_label})
+            resources = mcp_exchange(proc, {"jsonrpc": "2.0", "id": 9, "method": "resources/list"})
+            check("mcp onboarding docs block", data["docs"]["dictionary"] is True
+                  and all(data["docs"][k] for k in ("primer", "architecture", "fullReference", "grammar"))
+                  and [r["uri"] for r in data["docs"]["resources"]] ==
+                  [r["uri"] for r in resources["result"]["resources"]])
+            catalog = tool_json(proc, "sweat_tools")
+            by_name = {t["name"]: t for t in catalog["tools"]}
+            listed = {t["name"] for t in catalog["tools"] if t["available"]}
+            check("mcp onboarding SDK summary matches sweat_tools",
+                  data["sdk"]["catalogCount"] == catalog["count"]
+                  and data["sdk"]["availableCount"] == len(listed) == len(data["sdk"]["available"])
+                  and set(data["sdk"]["available"]) == listed
+                  and data["sdk"]["companions"] == {"spack": by_name["spack"]["available"],
+                                                     "smotion": by_name["smotion"]["available"]})
+            wf = data["workflows"]
+            flat = [name for cat in wf.values() for name in cat["tools"]]
+            check("mcp onboarding workflows partition the catalog",
+                  set(wf) == {"discovery", "source", "compiler", "build", "writes", "execution", "sdk"}
+                  and set(flat) == set(tools) and len(flat) == len(tools))
+            check("mcp onboarding source workflow is sweat_read alone",
+                  wf["source"]["tools"] == ["sweat_read"] and wf["source"]["state"] == "available"
+                  and "No compiler or execution permission is needed" in wf["source"]["note"])
+            check("mcp onboarding workflow categories derive from routing",
+                  set(wf["discovery"]["tools"]) == {"sweat_onboarding", "sweat_guide", "sweat_list_modules",
+                                                    "sweat_module", "sweat_search", "sweat_explain", "sweat_recipe"}
+                  and {"sweat_check", "sweat_doctor", "sweat_inspect", "sweat_outline", "sweat_skills"}
+                  <= set(wf["compiler"]["tools"])
+                  and set(wf["build"]["tools"]) == {"sweat_build", "sweat_verify", "sweat_bit_audit"}
+                  and set(wf["writes"]["tools"]) == {"sweat_init", "sweat_fix", "sweat_format", "sweat_edit"}
+                  and set(wf["execution"]["tools"]) ==
+                  {"sweat_run", "sweat_bench", "sweat_test", "sweat_simulate", "sweat_gate"}
+                  and set(wf["sdk"]["tools"]) == {"sweat_tools", "sweat_tool_help", "sweat_spack_inspect",
+                                                  "sweat_spack_pack", "sweat_spack_build", "sweat_motion_probe",
+                                                  "sweat_motion_inspect", "sweat_motion_beats", "sweat_motion_preview"})
+            check("mcp onboarding exec-gated state without SWEAT_MCP_EXEC",
+                  wf["execution"]["state"] == "requires_exec"
+                  and "list=true" in wf["execution"]["note"] and "sweat_gate without race" in wf["execution"]["note"]
+                  and wf["writes"]["state"] == "available" and wf["compiler"]["state"] == "available"
+                  and wf["sdk"]["state"] == ("partial" if listed & {"spack", "smotion"} else "discovery_only"))
+            check("mcp onboarding empty-workspace project and guidance",
+                  data["project"] == {"detected": False, "kind": "none", "target": None,
+                                       "workingDirectoryInRoot": True, "eligible": False}
+                  and data["packageCalls"] == []
+                  and [g["code"] for g in data["guidance"]] == ["empty_workspace"]
+                  and "sweat_init" in data["guidance"][0]["action"]
+                  and 'pass path "app"' in data["guidance"][0]["action"]
+                  and "creates nothing" in data["guidance"][0]["action"])
+            calls = data["nextCalls"]
+            by_tool = {c["tool"]: c for c in calls}
+            check("mcp onboarding empty-workspace next calls are runnable",
+                  [c["tool"] for c in calls] == ["sweat_guide", "sweat_tools", "sweat_doctor", "sweat_check"]
+                  and all(c["tool"] in tools for c in calls)
+                  and by_tool["sweat_check"]["arguments"]["source"].startswith("module main")
+                  and "<package-or-file>" not in text and "<" not in json.dumps(calls))
+            replay(proc, calls, "mcp onboarding replays empty-workspace nextCalls verbatim")
+            check("mcp onboarding replay leaves empty workspace empty", snapshot(ws) == set())
+            for tool in ("sweat_run", "sweat_test", "sweat_bench", "sweat_simulate"):
+                denied = mcp_tool(proc, tool, path="missing")
+                check(f"mcp reports {tool} execution policy before resolving project",
+                      denied["isError"] and "SWEAT_MCP_EXEC=1" in denied["content"][0]["text"])
+            codes = {i["code"]: i for i in data["remediation"]}
+            check("mcp onboarding default remediation",
+                  "exec_disabled" in codes and codes["exec_disabled"]["severity"] == "info"
+                  and "SWEAT_MCP_EXEC=1" in codes["exec_disabled"]["action"]
+                  and not ({"compiler_missing", "root_invalid", "root_mismatch", "docs_incomplete", "read_only"} & codes.keys())
+                  and all(i["severity"] in ("blocking", "warning", "info") and i["message"] and i["action"]
+                          for i in data["remediation"]))
+            leak_free("mcp onboarding leaks no paths (default)", text, needles)
+
+        # Exec policy on: execution workflows become available.
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(ws), SWEAT_MCP_EXEC="1"), ws) as proc:
+            text, data = onboard(proc)
+            check("mcp onboarding exec-enabled policies",
+                  data["policies"]["execEnabled"] is True
+                  and data["workflows"]["execution"]["state"] == "available"
+                  and "SWEAT_MCP_EXEC=1 is enabled" in data["workflows"]["execution"]["note"]
+                  and "exec_disabled" not in {i["code"] for i in data["remediation"]})
+            leak_free("mcp onboarding leaks no paths (exec)", text, needles)
+
+        # Minimal package via sweat_init: packageCalls target "." and
+        # replay verbatim with no cache or artifact left behind.
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(ws)), ws) as proc:
+            tool_text(proc, "sweat_init", path="app")
+        pkg = ws / "app"
+        pkg_needles = needles + [str(pkg)]
+        for root_value, label in ((str(pkg), "package root"), (str(ws), "parent root")):
+            with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=root_value), pkg) as proc:
+                text, data = onboard(proc)
+                by_tool = {c["tool"]: c for c in data["packageCalls"]}
+                check(f"mcp onboarding package candidate ({label})",
+                      data["project"] == {"detected": True, "kind": "package_candidate", "target": ".",
+                                           "workingDirectoryInRoot": True, "eligible": True}
+                      and [g["code"] for g in data["guidance"]] == ["confirm_package"]
+                      and [c["tool"] for c in data["nextCalls"]] == [
+                          "sweat_guide", "sweat_tools", "sweat_doctor", "sweat_check"]
+                      and list(by_tool) == ["sweat_read", "sweat_build", "sweat_test"]
+                      and by_tool["sweat_read"]["arguments"] == {"path": "src/main.swt"}
+                      and by_tool["sweat_build"]["arguments"] == {"path": ".", "incremental": False}
+                      and by_tool["sweat_test"]["arguments"] == {"path": ".", "list": True}
+                      and "<" not in json.dumps(data["packageCalls"]))
+                before = snapshot(pkg)
+                replay(proc, data["nextCalls"], f"mcp onboarding replays package nextCalls verbatim ({label})")
+                replay(proc, data["packageCalls"], f"mcp onboarding replays confirmed package calls ({label})")
+                check(f"mcp onboarding package replay leaves no artifacts ({label})", snapshot(pkg) == before)
+                leak_free(f"mcp onboarding leaks no paths (package {label})", text, pkg_needles)
+
+        # Working directory outside the configured root: package detected but
+        # confined recommendations suppressed.
+        other = Path(tmp) / "other-root"
+        other.mkdir()
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(other)), pkg) as proc:
+            text, data = onboard(proc)
+            codes = {i["code"]: i for i in data["remediation"]}
+            check("mcp onboarding root mismatch suppresses package calls",
+                  data["project"]["detected"] is True and data["project"]["target"] is None
+                  and data["project"]["workingDirectoryInRoot"] is False
+                  and data["project"]["eligible"] is False
+                  and data["workflows"]["source"] == {
+                      "state": "root_mismatch", "tools": ["sweat_read"],
+                      "note": "Read .swt files relative to a working directory inside the write root. "
+                              "No compiler or execution permission is needed."}
+                  and not ({"sweat_build", "sweat_test", "sweat_read"} & {c["tool"] for c in data["nextCalls"]})
+                  and data["packageCalls"] == [] and codes["root_mismatch"]["severity"] == "warning")
+            replay(proc, data["nextCalls"], "mcp onboarding replays mismatch nextCalls verbatim")
+            leak_free("mcp onboarding leaks no paths (mismatch)", text, pkg_needles + [str(other)])
+
+        # Manifest without a standard entrypoint: unsupported, no package calls.
+        unsupported_ws = Path(tmp) / "unsupported"
+        unsupported_ws.mkdir()
+        (unsupported_ws / "sweat.json").write_text('{"workspace":{"members":[]}}')
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(unsupported_ws)), unsupported_ws) as proc:
+            text, data = onboard(proc)
+            check("mcp onboarding unsupported layout",
+                  data["project"]["kind"] == "unsupported" and data["project"]["detected"] is False
+                  and data["packageCalls"] == []
+                  and data["project"]["eligible"] is False
+                  and [g["code"] for g in data["guidance"]] == ["unsupported_project"]
+                  and not ({"sweat_build", "sweat_test", "sweat_read"} & {c["tool"] for c in data["nextCalls"]}))
+            before = snapshot(unsupported_ws)
+            replay(proc, data["nextCalls"], "mcp onboarding replays unsupported nextCalls verbatim")
+            check("mcp onboarding unsupported replay leaves files unchanged", snapshot(unsupported_ws) == before)
+
+        # A workspace can also have a stray src/main.swt. Metadata alone
+        # cannot establish that "." is the right package to build.
+        (unsupported_ws / "src").mkdir()
+        (unsupported_ws / "src/main.swt").write_text("fn main() {}\n")
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT)), unsupported_ws) as proc:
+            _, data = onboard(proc)
+            check("mcp onboarding keeps unconfirmed package calls separate",
+                  data["project"]["kind"] == "package_candidate"
+                  and [item["code"] for item in data["guidance"]] == ["confirm_package"]
+                  and not any("path" in call["arguments"] for call in data["nextCalls"]))
+            replay(proc, data["nextCalls"], "mcp workspace recommendations are safe to replay")
+
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_READ_ONLY="1"), pkg) as proc:
+            _, data = onboard(proc)
+            check("mcp read-only package suggestions contain only source inspection",
+                  not data["project"]["eligible"] and
+                  [call["tool"] for call in data["packageCalls"]] == ["sweat_read"])
+
+        # The tools reject linked manifests. Metadata alone is enough to
+        # withhold package suggestions before the client attempts a build.
+        linked = Path(tmp) / "linked"
+        linked.mkdir()
+        (linked / "sweat.json").symlink_to(pkg / "sweat.json")
+        (linked / "src").mkdir()
+        (linked / "src/main.swt").write_text("module main\nfn main() {}\n")
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT)), linked) as proc:
+            _, data = onboard(proc)
+            check("mcp onboarding withholds calls for a linked manifest",
+                  data["project"]["kind"] == "unsupported" and not data["project"]["eligible"]
+                  and data["packageCalls"] == []
+                  and not ({"sweat_test", "sweat_build", "sweat_read"} & {c["tool"] for c in data["nextCalls"]}))
+
+        # Read-only with exec enabled: execution stays hidden, SDK companion
+        # operations hidden, no init guidance.
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(ws),
+                              SWEAT_MCP_READ_ONLY="1", SWEAT_MCP_EXEC="1"), ws) as proc:
+            tools = visible_tools(proc)
+            text, data = onboard(proc)
+            flat = [name for cat in data["workflows"].values() for name in cat["tools"]]
+            execution = data["workflows"]["execution"]
+            check("mcp onboarding read-only catalog",
+                  data["policies"]["readOnly"] is True and data["policies"]["execEnabled"] is True
+                  and "sweat_onboarding" in tools
+                  and not ({"sweat_build", "sweat_run", "sweat_edit", "sweat_init", "sweat_test", "sweat_gate"} & tools.keys())
+                  and data["server"]["visibleTools"] == len(tools) and set(flat) == set(tools))
+            check("mcp read-only catalog is exactly the 30 inspection tools in order",
+                  list(tools) == READ_ONLY_TOOLS and len(tools) == 30
+                  and data["server"]["visibleTools"] == 30
+                  and len(HIDDEN_READ_ONLY_TOOLS) == 25
+                  and len(READ_ONLY_TOOLS) + len(HIDDEN_READ_ONLY_TOOLS) == 55
+                  and not (set(READ_ONLY_TOOLS) & set(HIDDEN_READ_ONLY_TOOLS))
+                  and data["workflows"]["source"]["tools"] == ["sweat_read"])
+            hidden_failures = []
+            for hidden in HIDDEN_READ_ONLY_TOOLS:
+                reply = mcp_exchange(proc, {"jsonrpc": "2.0", "id": hidden, "method": "tools/call",
+                                              "params": {"name": hidden, "arguments": {"path": "main.swt"}}})
+                if reply.get("error", {}).get("code") != -32601 or hidden not in reply["error"]["message"]:
+                    hidden_failures.append((hidden, reply))
+            check("mcp read-only mode rejects every hidden tool as unknown (-32601)",
+                  not hidden_failures, str(hidden_failures)[:200])
+            ro_read = tool_json(proc, "sweat_read", path="app/src/main.swt")
+            ro_lint = tool_json(proc, "sweat_lint", path="app/src/main.swt", structured=True)
+            check("mcp read-only mode still serves sweat_read and structured lint",
+                  ro_read["path"] == "app/src/main.swt" and ro_read["text"]
+                  and ro_lint == {"ok": True, "diagnostics": []})
+            check("mcp onboarding read-only+exec workflows",
+                  execution["state"] == "hidden_read_only" and execution["tools"] == []
+                  and "SWEAT_MCP_READ_ONLY=1" in execution["note"] and "SWEAT_MCP_EXEC=1" in execution["note"]
+                  and data["workflows"]["build"]["tools"] == ["sweat_bit_audit"]
+                  and data["workflows"]["build"]["state"] == "read_only_restricted"
+                  and data["workflows"]["sdk"]["tools"] == ["sweat_tools", "sweat_tool_help"]
+                  and data["workflows"]["sdk"]["state"] == "discovery_only"
+                  and data["workflows"]["writes"] == {"state": "hidden_read_only", "tools": [],
+                                                      "note": "Write-capable tools are hidden while SWEAT_MCP_READ_ONLY=1."}
+                  and data["guidance"] == []
+                  and "read_only" in {i["code"] for i in data["remediation"]}
+                  and not ({"sweat_build", "sweat_test", "sweat_read"} & {c["tool"] for c in data["nextCalls"]}))
+            leak_free("mcp onboarding leaks no paths (read-only)", text, needles)
+            replay(proc, data["nextCalls"], "mcp onboarding replays read-only nextCalls verbatim")
+
+        # Invalid root over a detected package: every confined category gated.
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(pkg / "missing")), pkg) as proc:
+            text, data = onboard(proc)
+            codes = {i["code"]: i for i in data["remediation"]}
+            check("mcp onboarding invalid root is actionable",
+                  data["ok"] is False and data["policies"]["writeRootValid"] is False
+                  and data["project"]["detected"] is True and data["project"]["target"] is None
+                  and data["project"]["eligible"] is False
+                  and data["workflows"]["source"]["state"] == "root_invalid"
+                  and data["workflows"]["source"]["tools"] == ["sweat_read"]
+                  and data["workflows"]["writes"]["state"] == "root_invalid"
+                  and data["workflows"]["build"]["state"] == "root_invalid"
+                  and data["workflows"]["execution"]["state"] == "root_invalid"
+                  and data["workflows"]["sdk"]["state"] == "root_invalid"
+                  and codes["root_invalid"]["severity"] == "blocking" and data["packageCalls"] == []
+                  and data["compiler"]["available"] is True
+                  and not ({"sweat_build", "sweat_test", "sweat_read"} & {c["tool"] for c in data["nextCalls"]}))
+            leak_free("mcp onboarding leaks no paths (bad root)", text, pkg_needles + [str(pkg / "missing")])
+
+        # Working directory as root when SWEAT_MCP_ROOT is unset.
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT)), ws) as proc:
+            _, data = onboard(proc)
+            check("mcp onboarding working-directory root",
+                  data["policies"]["writeRootConfigured"] is False
+                  and data["policies"]["writeRootSource"] == "working_directory"
+                  and data["policies"]["writeRootValid"] is True and data["ok"] is True)
+
+        for setting, configured in (("", False), ("  ", True)):
+            with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=setting), pkg) as proc:
+                _, data = onboard(proc)
+                read = mcp_tool(proc, "sweat_read", path="src/main.swt")
+                check(f"mcp root policy matches source access for {setting!r}",
+                      data["policies"]["writeRootConfigured"] is configured
+                      and data["policies"]["writeRootValid"] is not configured
+                      and read["isError"] is configured and data["ok"] is not configured)
+
+        # No compiler beside an isolated server and none configured, exec on:
+        # execution unavailable despite policy, edit-only writes partial.
+        isolated = Path(tmp) / "isolated"
+        isolated.mkdir()
+        shutil.copy2(MCP, isolated / "sweat-mcp")
+        env = fresh_env(SWEAT_BIN=None, SWEAT_MCP_ROOT=str(ws), PATH="", SWEAT_MCP_EXEC="1")
+        with launch(env, ws, binary=isolated / "sweat-mcp") as proc:
+            text, data = onboard(proc)
+            codes = {i["code"]: i for i in data["remediation"]}
+            check("mcp onboarding missing compiler with exec enabled",
+                  data["ok"] is False and data["compiler"] == {"available": False, "name": None, "source": "none"}
+                  and data["workflows"]["compiler"]["state"] == "unavailable"
+                  and data["workflows"]["build"]["state"] == "unavailable"
+                  and data["workflows"]["execution"]["state"] == "unavailable"
+                  and data["workflows"]["writes"]["state"] == "partial"
+                  and "sweat_edit" in data["workflows"]["writes"]["note"]
+                  and data["workflows"]["sdk"]["state"] == "discovery_only"
+                  and data["workflows"]["source"]["state"] == "available"
+                  and data["workflows"]["source"]["tools"] == ["sweat_read"]
+                  and codes["compiler_missing"]["severity"] == "blocking"
+                  and "exec_disabled" not in codes
+                  and [c["tool"] for c in data["nextCalls"]] == ["sweat_guide", "sweat_tools"]
+                  and data["docs"]["dictionary"] is True and data["sdk"]["companions"]["spack"] is False)
+            leak_free("mcp onboarding leaks no paths (no compiler)", text, needles)
+            replay(proc, data["nextCalls"], "mcp onboarding without a compiler offers working discovery calls")
+
+        # A misspelled or non-executable pin must not silently select another
+        # compiler for either live workflows or SDK discovery/help.
+        fallback = isolated / "sweat"
+        fallback.write_text('#!/bin/sh\nprintf ran > "$0.invoked"\nexit 1\n')
+        fallback.chmod(0o755)
+        disabled = isolated / "disabled"
+        disabled.touch(mode=0o644)
+        link = isolated / "linked"
+        link.symlink_to(disabled)
+        for pin in (isolated / "absent", disabled, link):
+            env = fresh_env(SWEAT_BIN=str(pin), PATH=str(isolated))
+            with launch(env, ws, binary=isolated / "sweat-mcp") as proc:
+                text, data = onboard(proc)
+                codes = {i["code"]: i for i in data["remediation"]}
+                check(f"mcp rejects invalid compiler pin ({pin.name})",
+                      not data["ok"] and data["policies"]["compilerBinConfigured"]
+                      and not data["compiler"]["available"] and "sweat" not in data["sdk"]["available"]
+                      and codes["compiler_bin_invalid"]["severity"] == "blocking"
+                      and mcp_tool(proc, "sweat_check", source="fn main() {}")["isError"]
+                      and mcp_tool(proc, "sweat_tool_help", name="sweat")["isError"]
+                      and not fallback.with_suffix(".invoked").exists())
+                leak_free("mcp onboarding hides invalid compiler pin", text, needles + [str(pin)])
+        with launch(fresh_env(SWEAT_BIN=None, PATH=""), ws, binary=isolated / "sweat-mcp") as proc:
+            _, data = onboard(proc)
+            check("mcp discovers bundled compiler again after removing pin",
+                  data["ok"] and data["compiler"]["source"] == "bundled"
+                  and "sweat" in data["sdk"]["available"])
+        fallback.unlink()
+
+        # The request must not run even a purported compiler. Startup has
+        # an independent dictionary fallback; supply that file explicitly.
+        docs = isolated / "docs"
+        (docs / "agent").mkdir(parents=True)
+        shutil.copy2(ROOT / "docs/agent/dictionary.json", docs / "agent")
+        custom = isolated / "private-toolchain"
+        custom.write_text("#!/bin/sh\nprintf ran > \"$0.invoked\"\nexit 1\n")
+        custom.chmod(0o755)
+        with launch(fresh_env(SWEAT_BIN=str(custom), SWEAT_DOCS_DIR=str(docs)), ws) as proc:
+            text, data = onboard(proc)
+            check("mcp onboarding inspects a custom compiler without invoking it",
+                  data["compiler"] == {"available": True, "name": "custom", "source": "SWEAT_BIN"}
+                  and custom.name not in text and not custom.with_suffix(".invoked").exists())
+            guide = next(c for c in data["nextCalls"] if c["tool"] == "sweat_guide")
+            check("mcp onboarding falls back to dictionary syntax for a missing primer",
+                  guide["arguments"] == {"topic": "syntax"}
+                  and "docs_incomplete" in {i["code"] for i in data["remediation"]}
+                  and not mcp_tool(proc, guide["tool"], **guide["arguments"])["isError"])
+
+        # Optional companions gate only their own SDK operations.
+        for name in ("spack", "smotion"):
+            dummy = isolated / name
+            dummy.write_text("#!/bin/sh\nexit 0\n")
+            dummy.chmod(0o755)
+            env = fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(ws), SWEAT_MCP_EXEC="1")
+            with launch(env, ws, binary=isolated / "sweat-mcp") as proc:
+                _, data = onboard(proc)
+                if name == "spack":
+                    check("mcp onboarding spack-only companions",
+                          data["sdk"]["companions"] == {"spack": True, "smotion": False}
+                          and data["workflows"]["sdk"]["state"] == "partial"
+                          and "smotion is not" in data["workflows"]["sdk"]["note"])
+                else:
+                    check("mcp onboarding both companions with exec",
+                          data["sdk"]["companions"] == {"spack": True, "smotion": True}
+                          and data["workflows"]["sdk"]["state"] == "available")
+        with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(ws)), ws,
+                    binary=isolated / "sweat-mcp") as proc:
+            _, data = onboard(proc)
+            check("mcp onboarding both companions without exec",
+                  data["workflows"]["sdk"]["state"] == "partial"
+                  and "SWEAT_MCP_EXEC=1" in data["workflows"]["sdk"]["note"])
+
+
+def check_tool_keys(proc: subprocess.Popen, root: Path) -> None:
+    source = root / "untouched.swt"
+    original = b'module untouched\nfn main() io{print("hello")}\n'
+    source.write_bytes(original)
+    cases = [
+        ("sweat_init", {"path": "untouched", "help": True}, "template"),
+        ("sweat_format", {"path": source.name, "checkk": True}, "check"),
+        ("sweat_test", {"path": source.name, "check_leak": True}, "check_leaks"),
+        ("sweat_onboarding", {"x": 1}, "takes no arguments"),
+        ("sweat_build", {"path": source.name, 'unknown "key"': 1, "output": "unwanted"}, "output"),
+        ("sweat_read", {"path": source.name, "revision": "abc"}, "path"),
+        ("sweat_edit", {"path": source.name, "expected": "", "replacement": "x", "appl": True}, "apply"),
+        ("sweat_fix", {"path": source.name, "lintt": True}, "lint"),
+        ("sweat_lint", {"path": source.name, "strict_securityy": True}, "strict_security"),
+        ("sweat_gate", {"path": source.name, "deny_warning": True}, "deny_warnings"),
+    ]
+    for idx, (tool, arguments, hint) in enumerate(cases):
+        response = mcp_exchange(proc, {"jsonrpc": "2.0", "id": idx, "method": "tools/call",
+                                      "params": {"name": tool, "arguments": arguments}}, framed=bool(idx % 2))
+        err = response.get("error", {})
+        check(f"mcp rejects undeclared {tool} arguments",
+              err.get("code") == -32602 and hint in err["message"] and tool in err["message"])
+    check("mcp rejected tool calls leave the project unchanged",
+          source.read_bytes() == original and not (root / "untouched").exists()
+          and not (root / "unwanted").exists() and not any(root.glob(".sweat_mcp_*")))
+
+
+def check_program_args(proc: subprocess.Popen, root: Path) -> None:
+    (root / "argv.swt").write_text("""module argv
+use std.env (args)
+use std.io (println)
+fn main() io {
+  let words = args()
+  println("{words.len()}")
+  for i in 1usize..words.len() { println(words[i].json_quote()) }
+}
+""")
+    tools = mcp_exchange(proc, {"jsonrpc": "2.0", "id": 16, "method": "tools/list"})["result"]["tools"]
+    schema = next(t for t in tools if t["name"] == "sweat_run")["inputSchema"]["properties"]["args"]
+    check("mcp describes program arguments",
+          schema["type"] == "array" and schema["maxItems"] == 128
+          and schema["items"] == {"type": "string", "maxLength": 4096})
+    run = next(t for t in tools if t["name"] == "sweat_run")["inputSchema"]["properties"]
+    check("mcp describes structured program output", run["structured"]["type"] == "boolean")
+    for case, args in [
+        ("empty", []),
+        ("literal", ["--", "-o", "extra-output", "--release", "--features", "--no-cache", "--json",
+                     "--target", "wasm32", "--help", "", "  ", "a b", 'a"b', "a\\", "a\tb", "a\nb",
+                     "café", "東京", "$HOME", "*", ";"]),
+        ("max count", [""] * 128),
+        ("max bytes", ["x" * 4096] * 8),
+    ]:
+        result = tool_text(proc, "sweat_run", path="argv.swt", release=True, args=args).splitlines()
+        check(f"mcp delivers {case} program args", int(result[0]) == len(args) + 1
+              and [json.loads(line) for line in result[1:]] == args
+              and not (root / "extra-output").exists() and not any(root.glob(".sweat_mcp_*")))
+    for args, reason in [("one", "array"), (None, "array"), ([None], "string"), ([1], "string"),
+                         (["x\0y"], "NUL"), ([""] * 129, "128"), (["é" * 2049], "4096"),
+                         (["x" * 4096] * 8 + ["y"], "32768")]:
+        # A compile error would mask the validation message if the compiler ran first.
+        result = mcp_tool(proc, "sweat_run", path="bad.swt", args=args)
+        check(f"mcp rejects invalid program args ({reason}) before compilation",
+              result["isError"] and reason in result["content"][0]["text"]
+              and not any(root.glob(".sweat_mcp_*")))
+
+
+def check_run_streams(proc: subprocess.Popen, root: Path) -> None:
+    (root / "streams.swt").write_text(r'''module streams
+use std.env (args)
+use std.io (println, eprintln)
+use std.proc (exit)
+fn main() io {
+  let words = args()
+  println("  echo: {words[1usize]}")
+  eprintln("err\tline")
+  if words[1usize] == "panic" { panic("test panic") }
+  if words[1usize] == "exit" { exit(2) }
+}
+''')
+    def structured(arg):
+        return tool_json(proc, "sweat_run", path="streams.swt", args=[arg], structured=True)
+
+    value = 'a,b"c\\d\n日本  '
+    check("mcp structured run preserves streams and whitespace",
+          structured(value) == {"ok": True, "exit_code": 0,
+                                "stdout": f"  echo: {value}\n", "stderr": "err\tline\n"})
+    check("mcp structured run preserves nonzero status and streams",
+          structured("exit") == {"ok": False, "exit_code": 2,
+                                 "stdout": "  echo: exit\n", "stderr": "err\tline\n"})
+    panic = structured("panic")
+    check("mcp structured run reports panic and backtrace",
+          not panic["ok"] and panic["exit_code"] == 101 and panic["stdout"] == "  echo: panic\n"
+          and "test panic" in panic["stderr"] and "streams.swt" in panic["stderr"])
+    diag = tool_json(proc, "sweat_run", path="bad.swt", structured=True)
+    check("mcp structured run preserves compiler diagnostics",
+          not diag["ok"] and diag["exit_code"] == 1 and diag["stdout"] == ""
+          and json.loads(diag["stderr"].splitlines()[0])["code"] == "E0801")
+    check("mcp default run still returns merged text and fails on exit 2",
+          all(tool_text(proc, "sweat_run", path="streams.swt", args=["abc"], **opts)
+              == "echo: abc\n\nerr\tline" for opts in ({}, {"structured": False}))
+          and mcp_tool(proc, "sweat_run", path="streams.swt", args=["exit"])["isError"])
+    invalid = mcp_tool(proc, "sweat_run", path="bad.swt", structured="yes")
+    check("mcp validates structured before compilation", invalid["isError"]
+          and "structured" in invalid["content"][0]["text"] and not any(root.glob(".sweat_mcp_*")))
+
+
+def check_optimizer_reports(env: dict[str, str], root: Path) -> None:
+    # The compiler emits JSON lines on stderr. This sample exceeds the
+    # short-command capture limit, including when TMPDIR is very short.
+    src = root / 'résumé "bounds".swt'
+    access = "  /* é */ result += xs[i]\n"
+    src.write_text(
+        "@inline(never) fn at(ref xs: [Int; 2], i: USize) -> Int {\n  var result = 0\n"
+        + access * 430 + "  result\n}\n"
+        "fn main() { let xs = [7, 9]; assert at(xs, 1usize) == 3870 }\n", encoding="utf-8")
+
+    def audit(**extra):
+        settings = {**env, **extra}
+        with subprocess.Popen([MCP], cwd=root, env=settings, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as proc:
+            return tool_json(proc, "sweat_bit_audit", path=src.name)
+
+    env = dict(env)
+    env.pop("SWEAT_MCP_OUTPUT_LIMIT", None)
+    report = audit()
+    proofs = report["optimizer_proofs"]
+    bounds = proofs["bounds_checks"]
+    check("mcp captures long optimizer reports and separates emitted checks from decisions",
+          report["ok"] and proofs["complete"] and not proofs["truncated"]
+          and proofs["total"] == proofs["applied"] + proofs["declined"]
+          and "bounds-check" not in proofs["by_pass"]
+          and all(n["pass"] != "bounds-check" for n in proofs["declined_notes"])
+          and bounds["count"] == 430 and len(bounds["sites"]) == 10
+          and all(site["fn"] == "at" and Path(site["file"]) == src
+                  and (site["line"], site["column"]) == (line, access.index("xs[") + 1)
+                  for line, site in enumerate(bounds["sites"], 3)), str(proofs)[:500])
+
+    report = audit(SWEAT_MCP_OUTPUT_LIMIT="65536")
+    proofs = report["optimizer_proofs"]
+    check("mcp marks truncated optimizer evidence incomplete even on a successful build",
+          not report["ok"] and report["binary"]["ok"] and proofs["truncated"]
+          and not proofs["complete"] and 0 < proofs["bounds_checks"]["count"] < 430
+          and any("optimizer report truncated" in f for f in report["failures"]))
+
+    # Corrupt just the last note, after the ten reported locations.
+    wrapper = root / "emit-bad-note"
+    wrapper.write_text("""#!/usr/bin/env python3
+import os, subprocess, sys
+rc = subprocess.call([os.environ["REAL_COMPILER"], *sys.argv[1:]])
+if "--opt-notes" in sys.argv:
+    print('{"kind":"opt_note","pass":"bounds-check","status":"emitted","reason":"subscript","evidence":{}}',
+          file=sys.stderr)
+sys.exit(rc)
+""")
+    wrapper.chmod(0o700)
+    report = audit(SWEAT_BIN=str(wrapper), REAL_COMPILER=str(SWEAT))
+    proofs = report["optimizer_proofs"]
+    check("mcp validates bounds records past the site sample",
+          not report["ok"] and report["binary"]["ok"] and not proofs["truncated"]
+          and not proofs["complete"] and proofs["bounds_checks"]["count"] == 430
+          and any("optimizer report contains invalid data" in f for f in report["failures"]))
+
+
 def check_workflows(env: dict[str, str]) -> None:
     with tempfile.TemporaryDirectory(prefix="sweat agent ") as tmp:
         root = Path(tmp) / "workspace"
@@ -447,6 +1604,7 @@ def check_workflows(env: dict[str, str]) -> None:
         (root / "micro.swt").write_text("module micro\nfn bench_loop() -> Int { 7 }\n")
         env = dict(env, SWEAT_MCP_ROOT=str(root))
         env.pop("SWEAT_MCP_EXEC", None)
+        check_optimizer_reports(env, root)
         with subprocess.Popen([MCP], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
             (root / "layout.swt").write_text("module layout\nstruct Header { tag: U8, size: U32 }\n")
             layout = tool_json(proc, "sweat_inspect", path="layout.swt")["modules"][0]["structs"][0]
@@ -460,10 +1618,142 @@ def check_workflows(env: dict[str, str]) -> None:
             check("mcp reports unsuccessful builds",
                   mcp_tool(proc, "sweat_build", path="bad.swt", output="broken")["isError"]
                   and not (root / "broken").exists())
-            tool_text(proc, "sweat_init", path="report", template="cli")
+            created = tool_text(proc, "sweat_init", path="report", template="cli")
             check("mcp creates package once", (root / "report/src/main.swt").is_file() and
+                  "src/main.swt: module report.main" in created and
                   mcp_tool(proc, "sweat_init", path="report")["isError"])
             check("mcp lint clean package", tool_json(proc, "sweat_lint", path="report", forbid_unsafe=True)["ok"])
+            style = root / "style.swt"
+            style.write_text("module style\nfn main() { var f = true; assert f == true }\n")
+            lint = tool_json(proc, "sweat_lint", path=style.name, structured=True)
+            check("mcp structured lint collects multiple warnings and their edits",
+                  lint["ok"] and {d["code"] for d in lint["diagnostics"]} == {"L2214", "L2216"}
+                  and all(d["severity"] == "warning" and d["fixes"] for d in lint["diagnostics"]))
+            denied = mcp_tool(proc, "sweat_lint", path=style.name, structured=True, deny_warnings=True)
+            denied_body = json.loads(denied["content"][0]["text"])
+            check("mcp structured lint retains enforcement", denied["isError"] and not denied_body["ok"]
+                  and len(denied_body["diagnostics"]) == 2
+                  and all(d["severity"] == "error" for d in denied_body["diagnostics"]))
+            legacy = tool_text(proc, "sweat_lint", path=style.name, structured=False)
+            check("mcp default lint preserves JSON lines",
+                  [json.loads(line) for line in legacy.splitlines()] == lint["diagnostics"])
+
+            # Structured fix reports: lint fixes repair L2214/L2216 while the
+            # unfixable L2211 unused-local warning remains and is reported.
+            fixme = root / "fixme.swt"
+            fixme_text = "module fixme\nfn main() { var f = true; assert f == true; let unused = 3 }\n"
+            fixme.write_text(fixme_text)
+            fixme_lint = tool_json(proc, "sweat_lint", path=fixme.name, structured=True)
+            check("mcp structured lint reports the unfixable warning alongside fixable ones",
+                  fixme_lint["ok"] and {d["code"] for d in fixme_lint["diagnostics"]} == {"L2211", "L2214", "L2216"}
+                  and all(d["severity"] == "warning" for d in fixme_lint["diagnostics"]))
+            plain_fix = tool_json(proc, "sweat_fix", path=fixme.name)
+            check("mcp sweat_fix without lint leaves style warnings alone and reports the rest",
+                  plain_fix["dry_run"] is True and plain_fix["fixes_applied"] == 0
+                  and plain_fix["remaining_errors"] == 0 and plain_fix["remaining_warnings"] == 1
+                  and plain_fix["unfixed_count"] == 1
+                  and [d["code"] for d in plain_fix["unfixed_diagnostics"]] == ["L2211"]
+                  and fixme.read_text() == fixme_text, str(plain_fix)[:300])
+            lint_fix = tool_json(proc, "sweat_fix", path=fixme.name, lint=True)
+            check("mcp sweat_fix lint preview reports remaining warnings and unfixed diagnostics",
+                  lint_fix["dry_run"] is True and lint_fix["files_modified"] == 1
+                  and lint_fix["fixes_applied"] == 2 and lint_fix["fixes_skipped"] == 1
+                  and {a["code"] for a in lint_fix["applied"]} == {"L2214", "L2216"}
+                  and lint_fix["remaining_errors"] == 0 and lint_fix["remaining_warnings"] == 1
+                  and lint_fix["unfixed_count"] == 1
+                  and [d["code"] for d in lint_fix["unfixed_diagnostics"]] == ["L2211"]
+                  and lint_fix["unfixed_diagnostics"][0]["severity"] == "warning"
+                  and fixme.read_text() == fixme_text, str(lint_fix)[:300])
+            applied_fix = tool_json(proc, "sweat_fix", path=fixme.name, lint=True, apply=True)
+            fixed_text = "module fixme\nfn main() { let f = true; assert f; let unused = 3 }\n"
+            check("mcp sweat_fix lint apply writes the style fixes and keeps the warning",
+                  applied_fix["dry_run"] is False and applied_fix["fixes_applied"] == 2
+                  and applied_fix["remaining_warnings"] == 1
+                  and fixme.read_text() == fixed_text, str(applied_fix)[:300])
+            after_fix = tool_json(proc, "sweat_lint", path=fixme.name, structured=True)
+            check("mcp structured lint after a lint fix reports only the remaining warning",
+                  after_fix["ok"] and [d["code"] for d in after_fix["diagnostics"]] == ["L2211"])
+            for field in ("lint", "apply"):
+                rejected = mcp_tool(proc, "sweat_fix", path=fixme.name, **{field: "true"})
+                check(f"mcp sweat_fix rejects a non-boolean {field}",
+                      rejected["isError"] and f"{field} must be a boolean" in rejected["content"][0]["text"])
+            badtype = root / "badtype.swt"
+            badtype_text = "module badtype\nfn take(x: I32) {}\nfn main() { let n = 1; take(n) }\n"
+            badtype.write_text(badtype_text)
+            error_fix = tool_json(proc, "sweat_fix", path=badtype.name, lint=True)
+            check("mcp sweat_fix reports unfixable errors in unfixed_diagnostics without a tool error",
+                  error_fix["fixes_applied"] == 0 and error_fix["remaining_errors"] == 1
+                  and error_fix["remaining_warnings"] == 0 and error_fix["unfixed_count"] == 1
+                  and error_fix["unfixed_diagnostics"][0]["code"] == "E0601"
+                  and error_fix["unfixed_diagnostics"][0]["severity"] == "error"
+                  and error_fix["unfixed_diagnostics"][0]["fixes"] == []
+                  and badtype.read_text() == badtype_text, str(error_fix)[:300])
+
+            # Strict-security lints (L2220-L2222) are opt-in for sweat_lint,
+            # always counted by sweat_gate, and fail the gate only when the
+            # strict gate asks to deny warnings.
+            sec = root / "sec.swt"
+            sec.write_text(
+                "module sec\n"
+                "use std.fs (read_to_string, write_string)\n"
+                "use std.json (parse)\n"
+                "fn work(p: String) io -> Unit {\n"
+                "  let s = read_to_string(p) else \"\"\n"
+                "  let _ = parse(s)\n"
+                "  let _ = write_string(p, s)\n"
+                "}\n"
+                'fn main() io -> Unit { work("/nonexistent") }\n')
+            sec_off = tool_json(proc, "sweat_lint", path=sec.name, structured=True, deny_warnings=True)
+            check("mcp structured lint without strict_security ignores L2220-L2222",
+                  sec_off == {"ok": True, "diagnostics": []})
+            sec_on = tool_json(proc, "sweat_lint", path=sec.name, structured=True, strict_security=True)
+            check("mcp structured strict-security lint warns L2220-L2222 with no fixes",
+                  sec_on["ok"] and {d["code"] for d in sec_on["diagnostics"]} == {"L2220", "L2221", "L2222"}
+                  and all(d["severity"] == "warning" and d["fixes"] == [] for d in sec_on["diagnostics"]))
+            sec_denied = mcp_tool(proc, "sweat_lint", path=sec.name, structured=True,
+                                    strict_security=True, deny_warnings=True)
+            sec_body = json.loads(sec_denied["content"][0]["text"])
+            check("mcp structured strict-security lint denied promotes warnings to errors",
+                  sec_denied["isError"] and not sec_body["ok"]
+                  and {d["code"] for d in sec_body["diagnostics"]} == {"L2220", "L2221", "L2222"}
+                  and all(d["severity"] == "error" for d in sec_body["diagnostics"]))
+            gate_sec = tool_json(proc, "sweat_gate", path=sec.name, structured=True)
+            check("mcp gate counts strict-security warnings but passes without strict_security",
+                  gate_sec["ok"] and gate_sec["failures"] == []
+                  and gate_sec["stages"]["lint"]["ok"] is True
+                  and gate_sec["stages"]["lint"]["warnings"] == 3
+                  and gate_sec["stages"]["lint"]["errors"] == 0
+                  and {d["code"] for d in gate_sec["stages"]["lint"]["diagnostics"]} == {"L2220", "L2221", "L2222"})
+            gate_strict = tool_json(proc, "sweat_gate", path=sec.name, structured=True, strict_security=True)
+            check("mcp strict gate fails on L2220-L2222 as structured lint errors",
+                  not gate_strict["ok"] and gate_strict["failures"] == ["lint failed"]
+                  and gate_strict["stages"]["lint"]["ok"] is False
+                  and gate_strict["stages"]["lint"]["warnings"] == 0
+                  and gate_strict["stages"]["lint"]["errors"] == 3
+                  and {d["code"] for d in gate_strict["stages"]["lint"]["diagnostics"]} == {"L2220", "L2221", "L2222"}
+                  and all(d["severity"] == "error" for d in gate_strict["stages"]["lint"]["diagnostics"]))
+            gate_style = tool_json(proc, "sweat_gate", path=style.name, structured=True)
+            check("mcp gate passes style warnings by default and counts them",
+                  gate_style["ok"] and gate_style["stages"]["lint"]["warnings"] == 2
+                  and gate_style["stages"]["lint"]["errors"] == 0)
+            gate_style_denied = tool_json(proc, "sweat_gate", path=style.name, structured=True, deny_warnings=True)
+            check("mcp gate deny_warnings fails style warnings as lint errors",
+                  not gate_style_denied["ok"] and "lint failed" in gate_style_denied["failures"]
+                  and gate_style_denied["stages"]["lint"]["errors"] == 2
+                  and {d["code"] for d in gate_style_denied["stages"]["lint"]["diagnostics"]} == {"L2214", "L2216"})
+            for name in ("sweat_lint", "sweat_check"):
+                rejected = mcp_tool(proc, name, path="bad.swt", structured="yes")
+                check(name + " validates structured before compilation",
+                      rejected["isError"] and "structured" in rejected["content"][0]["text"])
+                result = mcp_tool(proc, name, path="bad.swt", structured=True)
+                body = json.loads(result["content"][0]["text"])
+                check(name + " reports compiler errors in the diagnostics array",
+                      result["isError"] and not body["ok"] and body["diagnostics"][0]["code"] == "E0801")
+            bad_types = mcp_tool(proc, "sweat_check", structured=True, source=(
+                "fn take(x: I32) {}\nfn main() { let n = 1; take(n) }\n"))
+            error = json.loads(bad_types["content"][0]["text"])["diagnostics"][0]
+            check("mcp inline check shows expected and actual types", bad_types["isError"] and
+                  error["code"] == "E0601" and "expected `I32`, got `Int`" in error["message"])
             check("mcp dependency tree", tool_json(proc, "sweat_tree", path="report")["name"] == "report")
             check("mcp API check", tool_json(proc, "sweat_api_check", path="report")["items"] == [])
             audit = tool_json(proc, "sweat_safety_audit", path="report")
@@ -486,9 +1776,12 @@ def check_workflows(env: dict[str, str]) -> None:
             check("mcp rejects a mistyped assembly flag",
                   mcp_tool(proc, "sweat_asm", path="report", strip="yes")["isError"])
             build = tool_json(proc, "sweat_build", path="report", output="app", release=True, strip=True)
-            check("mcp builds executable", build["ok"] and build["output"] and os.access(root / "app", os.X_OK))
+            check("mcp builds executable", build["ok"] and build["output"] and os.access(root / "app", os.X_OK)
+                  and build["bytes"] == (root / "app").stat().st_size
+                  and build["target"] in ("x86_64-linux", "aarch64-linux"))
             temporary = tool_json(proc, "sweat_build", path="report", incremental=False)
             check("mcp temporary build", temporary["ok"] and temporary["output"] is None
+                  and temporary["bytes"] > 0 and temporary["target"] == build["target"]
                   and not any(root.glob(".sweat_mcp_*")))
             for target in ("ios-arm64", "ios-simulator-arm64", "macos-aarch64", "windows-x64"):
                 ios = target.startswith("ios-")
@@ -499,13 +1792,15 @@ def check_workflows(env: dict[str, str]) -> None:
                 matches = (artifact.startswith(b"MZ") if target == "windows-x64" else
                            artifact.startswith(b"\xcf\xfa\xed\xfe") and
                            int.from_bytes(artifact[12:16], "little") == (1 if ios else 2))
-                check(f"mcp cross-compiles for {target}", cross["ok"] and matches)
+                check(f"mcp cross-compiles for {target}", cross["ok"] and matches
+                      and cross["bytes"] == len(artifact) and cross["target"] == target)
             for output in ("app", "../outside", "alias/outside"):
                 check(f"mcp refuses build output {output}",
                       mcp_tool(proc, "sweat_build", path="report", output=output)["isError"])
             check("mcp confines package creation", mcp_tool(proc, "sweat_init", path="alias/outside")["isError"]
                   and not (root.parent / "outside").exists())
             check_edit_scope(proc, root)
+            check_read_edit(proc, root)
             check("mcp rejects mistyped options", mcp_tool(proc, "sweat_build", path="report", strip="yes")["isError"])
             check("mcp refuses invalid targets",
                   mcp_tool(proc, "sweat_build", path="report", target="unknown")["isError"])
@@ -519,9 +1814,12 @@ def check_workflows(env: dict[str, str]) -> None:
             (root / "sweat.json").unlink()
             listing = tool_text(proc, "sweat_test", path="report", list=True)
             check("mcp lists tests without execution", "parallel reduction" in listing)
-            for tool, args in (("sweat_test", {}), ("sweat_gate", {"max_allocs": 0}),
+            for tool, args in (("sweat_test", {}), ("sweat_test", {"report_allocs": True}),
+                               ("sweat_test", {"report_alloc_sites": True}),
+                               ("sweat_gate", {"report_alloc_sites": True}),
+                               ("sweat_gate", {"max_allocs": 0}),
                                ("sweat_simulate", {"mode": "bfs"}),
-                               ("sweat_run", {}), ("sweat_bench", {}),
+                               ("sweat_run", {"args": [None]}), ("sweat_bench", {}),
                                ("sweat_spack_build", {"output": "app.oci"}),
                                ("sweat_motion_preview", {"output": "preview.mp4"})):
                 denied = mcp_tool(proc, tool, path="report", **args)
@@ -537,6 +1835,29 @@ def check_workflows(env: dict[str, str]) -> None:
             tests = tool_json(proc, "sweat_test", path="report", filter="empty")
             check("mcp runs filtered tests", tests["ok"] and tests["passed"] == 1)
             check("mcp runs CLI", tool_text(proc, "sweat_run", path="report") == "333383335000")
+            check_program_args(proc, root)
+            check_run_streams(proc, root)
+            check_tool_keys(proc, root)
+            guide = tool_text(proc, "sweat_guide", topic="testing")
+            cli = tool_text(proc, "sweat_guide", topic="cli")
+            check("mcp CLI and testing guides explain arguments, streams and native targets",
+                  'name:"cli_tests"' in cli and "index zero" in cli and "args" in cli
+                  and all("structured:true" in page and "exit_code" in page
+                          and "arg_view" in page and "aarch64-linux" in page for page in (cli, guide)))
+            sample = guide.split("```sweat\n", 1)[1].split("```", 1)[0]
+            check("mcp testing guide tracks the CLI recipe",
+                  sample in tool_text(proc, "sweat_recipe", name="cli_tests"))
+            (root / "pair.swt").write_text(sample)
+            check("mcp testing guide example passes leak checks",
+                  tool_json(proc, "sweat_test", path="pair.swt", check_leaks=True)["passed"] == 2)
+            check("mcp CLI example handles arguments and named errors",
+                  tool_text(proc, "sweat_run", path="pair.swt", args=["count=2"]) == "count: 2"
+                  and tool_json(proc, "sweat_run", path="pair.swt", args=["=2"], structured=True)
+                  == {"ok": False, "exit_code": 2, "stdout": "", "stderr": "missing key\n"})
+            bit = tool_json(proc, "sweat_bit_audit", path="pair.swt")
+            check("mcp labels bloat's two build sizes",
+                  bit["bloat"]["profile"] == "unstripped" and
+                  bit["bloat"]["file_bytes"] > bit["bloat"]["stripped_bytes"] == bit["binary"]["bytes"])
             bench = tool_json(proc, "sweat_bench", path="micro.swt", filter="loop")
             check("mcp runs benchmark", bench["name"] == "bench_loop" and bench["iters"] > 0)
             if "spack" in installed:
@@ -559,7 +1880,7 @@ def main() -> int:
 
     # 1. Freshness & integrity
     res = subprocess.run(
-        [str(ROOT / "build/gen-agent-dict"), "--check"], cwd=ROOT,
+        [str(DICT_GEN), "--check"], cwd=ROOT,
         capture_output=True,
         text=True,
     )
@@ -575,6 +1896,7 @@ def main() -> int:
     check("zero empty stdlib modules", len(zeros) == 0, f"empty={zeros}")
     check("symbol count > 1800", lang["symbol_count"] > 1800, f"got {lang['symbol_count']}")
     check("diagnostics count >= 40", lang["diagnostic_count"] >= 40, f"got {lang['diagnostic_count']}")
+    check_intrinsics(next(m for m in d["modules"] if m["name"] == "std.rt"))
     check("AGENTS.md exists", (ROOT / "AGENTS.md").is_file())
     check("docs/agent/llms.txt exists", (ROOT / "docs" / "agent" / "llms.txt").is_file())
     check("docs/agent/llms-full.txt exists", (ROOT / "docs" / "agent" / "llms-full.txt").is_file())
@@ -652,13 +1974,43 @@ def main() -> int:
         r_tools = mcp_exchange(proc, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
         tnames = {t["name"] for t in r_tools["result"]["tools"]}
         tools = r_tools["result"]["tools"]
-        check("mcp advertises 52 distinct tools", len(tnames) == len(tools) == 52)
+        check("mcp advertises 55 distinct tools", len(tnames) == len(tools) == 55
+              and "sweat_read" in tnames and "sweat_edit" in tnames)
         check("all manifest tools advertised exactly once", tnames == set(manifest["tools"]) and
               len(manifest["tools"]) == len(tnames))
+        properties = {t["name"]: t["inputSchema"]["properties"] for t in tools}
         check("mcp tool schemas declare every required argument",
               all(t["description"] and t["inputSchema"]["type"] == "object" and
                   set(t["inputSchema"].get("required", [])) <= t["inputSchema"]["properties"].keys()
                   for t in tools))
+        check("mcp tool schemas are closed objects with known property types",
+              all(t["inputSchema"].get("additionalProperties") is False
+                  and all(p.get("type") in ("string", "boolean", "integer", "array")
+                          for p in t["inputSchema"]["properties"].values())
+                  for t in tools))
+        read_schema = next(t for t in tools if t["name"] == "sweat_read")["inputSchema"]
+        edit_schema = next(t for t in tools if t["name"] == "sweat_edit")["inputSchema"]
+        check("mcp exposes the guarded read/edit schema contract",
+              read_schema["required"] == ["path"] and set(read_schema["properties"]) == {"path"}
+              and read_schema["properties"]["path"]["type"] == "string"
+              and "4 MiB" in next(t for t in tools if t["name"] == "sweat_read")["description"]
+              and "No .., links or absolute paths" in read_schema["properties"]["path"]["description"]
+              and edit_schema["required"] == ["path", "expected", "replacement"]
+              and edit_schema["properties"]["revision"]["type"] == "string"
+              and "fragment" in edit_schema["properties"]["revision"]["description"]
+              and "relative path" in edit_schema["properties"]["revision"]["description"]
+              and edit_schema["properties"]["apply"]["type"] == "boolean"
+              and edit_schema["properties"]["compact"]["type"] == "boolean")
+        check("mcp exposes structured lint, fix and strict-gate options in the schema",
+              properties["sweat_lint"]["structured"]["type"] == "boolean"
+              and properties["sweat_lint"]["deny_warnings"]["type"] == "boolean"
+              and "L2220-L2222" in properties["sweat_lint"]["strict_security"]["description"]
+              and properties["sweat_fix"]["lint"]["type"] == "boolean"
+              and "remaining_warnings" in properties["sweat_fix"]["lint"]["description"]
+              and "unfixed_diagnostics" in properties["sweat_fix"]["lint"]["description"]
+              and properties["sweat_gate"]["strict_security"]["type"] == "boolean"
+              and properties["sweat_gate"]["deny_warnings"]["type"] == "boolean"
+              and properties["sweat_gate"]["structured"]["type"] == "boolean")
         properties = {t["name"]: t["inputSchema"]["properties"] for t in r_tools["result"]["tools"]}
         check("mcp advertises stripped assembly", properties["sweat_asm"]["strip"]["type"] == "boolean")
         check("mcp exposes contract verification on check and gate",
@@ -666,6 +2018,11 @@ def main() -> int:
         check("mcp exposes the native per-test allocation range on test and gate",
               all((field["type"], field["minimum"], field["maximum"]) == ("integer", 0, 2**63 - 1)
                   for field in (properties["sweat_test"]["max_allocs"], properties["sweat_gate"]["max_allocs"])))
+        check("mcp exposes per-test allocation reporting",
+              properties["sweat_test"]["report_allocs"]["type"] == "boolean")
+        check("mcp exposes allocation sites on test and gate",
+              all(properties[tool]["report_alloc_sites"]["type"] == "boolean"
+                  for tool in ("sweat_test", "sweat_gate")))
         check("mcp exposes bit audit budgets",
               {"path", "features", "no_default_features", "forbid_unsafe"} <= properties["sweat_bit_audit"].keys()
               and (properties["sweat_bit_audit"]["max_bytes"]["maximum"],
@@ -690,7 +2047,8 @@ def main() -> int:
         targets = properties["sweat_verify"]["targets"]
         check("mcp exposes the supported verification targets",
               targets["type"] == "array" and targets["uniqueItems"] and
-              sorted(targets["items"]["enum"]) == sorted(VERIFY_TARGETS))
+              sorted(targets["items"]["enum"]) == sorted(VERIFY_TARGETS) and
+              "arg_view" in targets["description"] and "wasm32" in targets["description"])
         check("mcp advertises matching compiler feature selection",
               all({"features", "no_default_features"} <= properties[name].keys()
                   for name in ("sweat_fix", "sweat_check", "sweat_inspect"))
@@ -701,6 +2059,10 @@ def main() -> int:
             {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "sweat_guide", "arguments": {"topic": "pitfalls"}}},
         )
         check("mcp tool sweat_guide(pitfalls)", not r_guide["result"]["isError"] and "Option.none" in r_guide["result"]["content"][0]["text"])
+        pitfalls = r_guide["result"]["content"][0]["text"]
+        check("mcp shows named enum payloads, tuple projection and destructuring",
+              ".invalid(msg: m)" in pitfalls and ".invalid(msg)" in pitfalls
+              and "pair.0" in pitfalls and "let (key, _value) = pair" in pitfalls)
         r_arch = mcp_exchange(
             proc,
             {"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": {"name": "sweat_guide", "arguments": {"topic": "architecture"}}},
@@ -718,6 +2080,11 @@ def main() -> int:
               and bit_audit["safety"]["findings_count"] == 0, str(bit_audit)[:400])
         check("mcp sweat_bit_audit rejects paths outside the root",
               mcp_tool(proc, "sweat_bit_audit", path="/etc/hosts")["isError"])
+        library = tool_json(proc, "sweat_bit_audit", path=str(ROOT / "packages/vector-search"))
+        proofs = library["optimizer_proofs"]
+        check("mcp distinguishes a skipped library build from zero emitted checks",
+              library["ok"] and proofs["skipped"] and not proofs["complete"]
+              and not proofs["truncated"] and proofs["bounds_checks"] is None)
 
         r_mods = mcp_exchange(
             proc,
@@ -917,6 +2284,8 @@ fn main() -> Unit {}
             proc.stdin.close()
         proc.wait(timeout=10)
     check_subprocesses(env)
+    check_onboarding(env)
+    check_oneshot(env)
     check_workflows(env)
     check_simulate(env)
 

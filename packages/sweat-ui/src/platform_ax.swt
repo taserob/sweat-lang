@@ -1,0 +1,564 @@
+module sweat_ui.platform_ax
+
+use std.rt (to_usize)
+use sweat_ui.platform_common (ERR_OK, ERR_INVALID_SNAPSHOT, ERR_STALE, ERR_DISPOSED, ERR_DISABLED, ERR_NOT_FOUND, ERR_NOT_FOCUSABLE, ERR_NO_ACTION, ERR_UNSUPPORTED, ERR_NATIVE_UNAVAILABLE, HostTable,
+  RoutedMessage, routed_fail, route_common, validate_snapshot, focus_fallback,
+  ax_frame, ax_backing_frame, AxFrame, ROUTE_INVOKE, ROUTE_TOGGLE, ROUTE_SET_VALUE, ROUTE_FOCUS, ROUTE_INCREMENT)
+use sweat_ui.semantics (SemanticSnapshot, SemNode, SemRole, sem_role_name)
+use sweat_ui.accessibility (AccessSnapshot, AccessNode, AccessRequest, audit_access, resolve_request,
+  AK_INVOKE, AK_FOCUS, AK_TOGGLE, AK_SET_VALUE, AK_SET_CHECKED)
+
+/* SWT-085 macOS NSAccessibility adapter over sweat_ui.semantics and
+   sweat_ui.accessibility snapshots. This module is the PURE model: it maps
+   each validated node to an AX element record (AX role, AXTitle, flipped
+   AppKit-points frame, supported actions, extended value/state/range
+   fields) and routes VoiceOver/client actions back as typed
+   RoutedMessages. It contains no unsafe code and no FFI, and it never
+   creates NSObject NSAccessibility elements: register_native() here
+   returns ERR_NATIVE_UNAVAILABLE by design, on every host.
+
+   The actual optional native AppKit bridge lives in the separate
+   sweat_ui.ax_native module (ax_native.swt), which a consumer must
+   import and attach explicitly; see PLATFORM_AX_NATIVE.md. Importing
+   this module alone loads no native code and enables nothing. */
+
+pub const AXACT_PRESS: U32 = 1u32
+pub const AXACT_FOCUS: U32 = 2u32
+pub const AXACT_SET_VALUE: U32 = 4u32
+pub const AXACT_INCREMENT: U32 = 8u32
+pub const AXACT_TOGGLE: U32 = 16u32
+
+/* Access-route rejection codes beyond platform_common's 0..9, produced
+   when routing an AccessRequest through resolve_request. */
+pub const AXERR_WRONG_WINDOW: U32 = 10u32
+pub const AXERR_AMBIGUOUS: U32 = 11u32
+pub const AXERR_HIDDEN: U32 = 12u32
+pub const AXERR_MODAL_BLOCKED: U32 = 13u32
+pub const AXERR_INVALID_VALUE: U32 = 14u32
+pub const AXERR_UNKNOWN_STATE: U32 = 15u32
+
+/* NSAccessibilityRole constant names. AppKit has no Heading, Switch,
+   ListItem, Alert or Status role: headings/list items/alerts/statuses
+   surface as static text (alerts are additionally announced via the
+   native layer's notification path), switches as a check box whose
+   press toggles. Unknown snapshot roles become AXGroupRole with the
+   original name in raw_role. */
+pub fn ax_role(role: SemRole) -> String {
+  match role {
+    .alert { "AXStaticTextRole" }
+    .button { "AXButtonRole" }
+    .checkbox { "AXCheckBoxRole" }
+    .dialog { "AXWindowRole" }
+    .group { "AXGroupRole" }
+    .heading { "AXStaticTextRole" }
+    .image { "AXImageRole" }
+    .link { "AXLinkRole" }
+    .list { "AXListRole" }
+    .listitem { "AXStaticTextRole" }
+    .menuitem { "AXMenuItemRole" }
+    .progress { "AXProgressIndicatorRole" }
+    .radio { "AXRadioButtonRole" }
+    .region { "AXGroupRole" }
+    .scroll { "AXScrollBarRole" }
+    .slider { "AXSliderRole" }
+    .status { "AXStaticTextRole" }
+    .switch { "AXCheckBoxRole" }
+    .tab { "AXTabRole" }
+    .text { "AXStaticTextRole" }
+    .textbox { "AXTextFieldRole" }
+    .unknown(_name) { "AXGroupRole" }
+  }
+}
+
+/* Supported-action bitmask. A progress indicator is read-only, so
+   set_value/increment on it are ERR_UNSUPPORTED. Text fields use the
+   single-line AXTextFieldRole; the snapshot has no multiline marker. */
+pub fn ax_actions(role: SemRole, focusable: Bool) -> U32 {
+  let name = sem_role_name(role)
+  var actions = 0u32
+  if name == "button" || name == "link" || name == "menuitem" || name == "tab" {
+    actions += AXACT_PRESS
+  }
+  if name == "checkbox" || name == "switch" || name == "radio" {
+    actions += AXACT_PRESS + AXACT_TOGGLE
+  }
+  if name == "textbox" { actions += AXACT_SET_VALUE }
+  if name == "slider" { actions += AXACT_SET_VALUE + AXACT_INCREMENT }
+  if focusable { actions += AXACT_FOCUS }
+  actions
+}
+
+/* Action bitmask for an extended AccessNode, derived from its effective
+   AK_* actions_mask (not from the role alone): AK_INVOKE maps to press,
+   AK_TOGGLE to toggle, AK_SET_VALUE to set-value (plus increment on
+   sliders, whose step semantics the reducer owns), AK_FOCUS to focus. */
+pub fn ax_actions_for_access(node: AccessNode) -> U32 {
+  var actions = 0u32
+  if node.actions_mask & AK_INVOKE != 0u32 { actions += AXACT_PRESS }
+  if node.actions_mask & AK_TOGGLE != 0u32 { actions += AXACT_TOGGLE }
+  if node.actions_mask & AK_SET_VALUE != 0u32 {
+    actions += AXACT_SET_VALUE
+    if sem_role_name(node.role) == "slider" { actions += AXACT_INCREMENT }
+  }
+  if node.actions_mask & AK_FOCUS != 0u32 { actions += AXACT_FOCUS }
+  actions
+}
+
+fn blank_text(s: String) -> Bool {
+  var i = 0usize
+  while i < s.len() {
+    let b = s.byte_at(i)
+    if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 { return false }
+    i += 1usize
+  }
+  true
+}
+
+pub struct AxElement {
+  pub key: U32
+  pub parent: U32
+  pub role: String
+  pub raw_role: String
+  pub title: String
+  pub name: String
+  pub description: String
+  pub frame: AxFrame
+  pub enabled: Bool
+  pub focused: Bool
+  pub actions: U32
+  pub action: U32
+  pub value_text: String
+  pub value_num: F64
+  pub has_value_num: Bool
+  pub has_value_text: Bool
+  pub checked_state: U32
+  pub selected: Bool
+  pub expanded: Bool
+  pub has_range: Bool
+  pub min_value: F64
+  pub max_value: F64
+  pub step: F64
+  pub secret: Bool
+  pub hidden: Bool
+  pub live: U32
+  pub actions_mask: U32
+}
+
+pub fn ax_element_from_node(node: SemNode, window_height: F64) -> AxElement {
+  AxElement(
+    key: node.key,
+    parent: node.parent,
+    role: ax_role(node.role),
+    raw_role: sem_role_name(node.role),
+    title: node.label,
+    name: node.label,
+    description: "",
+    frame: ax_frame(node.bounds, window_height),
+    enabled: !node.disabled,
+    focused: node.focused,
+    actions: ax_actions(node.role, node.focusable),
+    action: node.action,
+    value_text: "",
+    value_num: 0.0,
+    has_value_num: false,
+    has_value_text: false,
+    checked_state: 0u32,
+    selected: false,
+    expanded: false,
+    has_range: false,
+    min_value: 0.0,
+    max_value: 0.0,
+    step: 0.0,
+    secret: false,
+    hidden: false,
+    live: 0u32,
+    actions_mask: 0u32
+  )
+}
+
+/* Extended record for one exposed AccessNode. The title is the node's
+   effective accessible name (falling back to its label); secret values
+   are taken through exposed_value_text() so a hand-built node can never
+   leak a secret value into an element record. */
+pub fn ax_element_from_access(node: AccessNode, window_height: F64) -> AxElement {
+  var title = node.name
+  if blank_text(title) { title = node.label }
+  AxElement(
+    key: node.key,
+    parent: node.parent,
+    role: ax_role(node.role),
+    raw_role: sem_role_name(node.role),
+    title: title,
+    name: title,
+    description: node.description,
+    frame: ax_frame(node.bounds, window_height),
+    enabled: !node.disabled,
+    focused: node.focused,
+    actions: ax_actions_for_access(node),
+    action: node.action,
+    value_text: node.exposed_value_text(),
+    value_num: node.value_num,
+    has_value_num: node.has_value_num,
+    has_value_text: node.has_value_text,
+    checked_state: node.checked_state,
+    selected: node.selected,
+    expanded: node.expanded,
+    has_range: node.has_range,
+    min_value: node.min_value,
+    max_value: node.max_value,
+    step: node.step,
+    secret: node.secret,
+    hidden: node.hidden,
+    live: node.live,
+    actions_mask: node.actions_mask
+  )
+}
+
+/* Effective-hidden and modal-scope walks over an AccessSnapshot's
+   first-occurrence parent chain (the same rules resolve_request uses;
+   duplicated here because accessibility.swt keeps its walks private). */
+fn access_node_hidden(ref snap: AccessSnapshot, key: U32) -> Bool {
+  var cur_idx = snap.index_of(key)
+  var steps = 0usize
+  while cur_idx >= 0i32 && steps <= snap.nodes.len() {
+    let cur = snap.nodes[to_usize(cur_idx)]
+    if cur.hidden { return true }
+    if cur.parent == 0u32 { return false }
+    cur_idx = snap.index_of(cur.parent)
+    steps += 1usize
+  }
+  false
+}
+
+fn access_within_modal(ref snap: AccessSnapshot, key: U32) -> Bool {
+  let modal = snap.modal_key
+  if modal == 0u32 { return true }
+  var cur_idx = snap.index_of(key)
+  var steps = 0usize
+  while cur_idx >= 0i32 && steps <= snap.nodes.len() {
+    let cur = snap.nodes[to_usize(cur_idx)]
+    if cur.key == modal { return true }
+    if cur.parent == 0u32 { return false }
+    cur_idx = snap.index_of(cur.parent)
+    steps += 1usize
+  }
+  false
+}
+
+/* A node is exposed to a host accessibility tree when it is not
+   effectively hidden and lies inside any modal scope. */
+pub fn ax_access_exposed(ref snap: AccessSnapshot, key: U32) -> Bool {
+  if snap.index_of(key) < 0i32 { return false }
+  if access_node_hidden(ref snap, key) { return false }
+  access_within_modal(ref snap, key)
+}
+
+pub struct AxAdapter {
+  pub table: HostTable
+  pub elements: List[AxElement]
+  pub window_height: F64
+  pub access_generation: U64
+  pub has_access: Bool
+  pub current_access: AccessSnapshot
+  pub excluded_count: U32
+}
+
+impl AxAdapter {
+  pub fn new() -> AxAdapter {
+    AxAdapter(table: HostTable.new(), elements: List.empty(), window_height: 0.0,
+      access_generation: 0u64, has_access: false,
+      current_access: AccessSnapshot.new(0u32, 0u64, 0u32), excluded_count: 0u32)
+  }
+  pub fn generation(ref self) -> U32 { self.table.generation }
+  pub fn len(ref self) -> USize { self.elements.len() }
+  pub fn alive_count(ref self) -> U32 { self.table.alive_count() }
+  pub fn find_element(ref self, key: U32) -> Option[AxElement] {
+    var i = 0usize
+    while i < self.elements.len() {
+      if self.elements[i].key == key { return Option.some(self.elements[i]) }
+      i += 1usize
+    }
+    Option.none
+  }
+  /* Backing-store pixels for a published element (points * scale). */
+  pub fn backing_frame(ref self, key: U32, backing_scale: F64) -> Option[AxFrame] {
+    var i = 0usize
+    while i < self.elements.len() {
+      if self.elements[i].key == key {
+        return Option.some(ax_backing_frame(self.elements[i].frame, backing_scale))
+      }
+      i += 1usize
+    }
+    Option.none
+  }
+  /* Validate, then atomically replace all elements. A snapshot with
+   audit errors leaves previous elements and generation untouched
+   and returns ERR_INVALID_SNAPSHOT. */
+  pub fn publish(inout self, ref snap: SemanticSnapshot, window_height: F64) -> U32 {
+    let report = validate_snapshot(ref snap)
+    if !report.valid() { return ERR_INVALID_SNAPSHOT }
+    var elements: List[AxElement] = List.empty()
+    var keys: List[U32] = List.empty()
+    var i = 0usize
+    while i < snap.nodes.len() {
+      elements.push(ax_element_from_node(snap.nodes[i], window_height))
+      keys.push(snap.nodes[i].key)
+      i += 1usize
+    }
+    self.elements = elements
+    self.window_height = window_height
+    self.excluded_count = 0u32
+    self.has_access = false
+    self.access_generation = 0u64
+    self.current_access = AccessSnapshot.new(0u32, 0u64, 0u32)
+    let _ = self.table.publish_keys(keys)
+    ERR_OK
+  }
+  /* Validate an extended AccessSnapshot with audit_access, then
+   atomically replace all elements with the exposed nodes only:
+   effectively-hidden nodes and nodes outside the modal scope are
+   counted in excluded_count and never reach a host tree. An invalid
+   snapshot leaves previous elements, generations and the stored
+   current snapshot untouched (ERR_INVALID_SNAPSHOT). The snapshot is
+   retained (current_access) so access routing and the optional
+   native layer share exactly the validated tree that was published. */
+  pub fn publish_access(inout self, ref snap: AccessSnapshot, window_height: F64) -> U32 {
+    let report = audit_access(ref snap)
+    if !report.valid() { return ERR_INVALID_SNAPSHOT }
+    var elements: List[AxElement] = List.empty()
+    var keys: List[U32] = List.empty()
+    var excluded = 0u32
+    var i = 0usize
+    while i < snap.nodes.len() {
+      let node = snap.nodes[i]
+      if ax_access_exposed(ref snap, node.key) {
+        elements.push(ax_element_from_access(node, window_height))
+        keys.push(node.key)
+      } else {
+        excluded += 1u32
+      }
+      i += 1usize
+    }
+    self.elements = elements
+    self.window_height = window_height
+    self.excluded_count = excluded
+    self.has_access = true
+    self.access_generation = snap.generation
+    self.current_access = snap
+    let _ = self.table.publish_keys(keys)
+    ERR_OK
+  }
+  pub fn retire(inout self, key: U32) -> Bool { self.table.retire(key) }
+  pub fn dispose(inout self) -> U32 {
+    let removed = self.table.dispose()
+    self.elements = List.empty()
+    removed
+  }
+  pub fn restored_focus(ref self, ref snap: SemanticSnapshot, lost_key: U32) -> U32 {
+    focus_fallback(ref snap, lost_key)
+  }
+  /* Focus restoration over an AccessSnapshot: the lost key wins when
+   still present, focusable, enabled, exposed; otherwise the next such
+   node in snapshot order after it, wrapping; if the key is absent, a
+   still-valid exposed snapshot focus wins, else the first; 0 if none. */
+  pub fn restored_focus_access(ref self, ref snap: AccessSnapshot, lost_key: U32) -> U32 {
+    if lost_key == 0u32 { return snap.focused }
+    let idx = snap.index_of(lost_key)
+    if idx >= 0i32 {
+      let at = to_usize(idx)
+      if ax_access_focusable(ref snap, lost_key) { return lost_key }
+      var i = at + 1usize
+      while i < snap.nodes.len() {
+        let k = snap.nodes[i].key
+        if ax_access_focusable(ref snap, k) { return k }
+        i += 1usize
+      }
+      var j = 0usize
+      while j < at {
+        let k2 = snap.nodes[j].key
+        if ax_access_focusable(ref snap, k2) { return k2 }
+        j += 1usize
+      }
+      return 0u32
+    }
+    if snap.focused != 0u32 && ax_access_focusable(ref snap, snap.focused) { return snap.focused }
+    var k = 0usize
+    while k < snap.nodes.len() {
+      let key2 = snap.nodes[k].key
+      if ax_access_focusable(ref snap, key2) { return key2 }
+      k += 1usize
+    }
+    0u32
+  }
+  fn action_ok(ref self, key: U32, need: U32) -> U32 {
+    var i = 0usize
+    while i < self.elements.len() {
+      if self.elements[i].key == key {
+        if self.elements[i].actions & need == 0u32 { return ERR_UNSUPPORTED }
+        return ERR_OK
+      }
+      i += 1usize
+    }
+    ERR_UNSUPPORTED
+  }
+  pub fn press(ref self, ref snap: SemanticSnapshot, key: U32, generation: U32) -> RoutedMessage {
+    let routed = route_common(ref self.table, ref snap, key, generation, ROUTE_INVOKE, "")
+    if routed.err != ERR_OK { return routed }
+    let gate = self.action_ok(key, AXACT_PRESS)
+    if gate != ERR_OK { return routed_fail(gate, key, generation) }
+    routed
+  }
+  pub fn toggle(ref self, ref snap: SemanticSnapshot, key: U32, generation: U32) -> RoutedMessage {
+    let routed = route_common(ref self.table, ref snap, key, generation, ROUTE_TOGGLE, "")
+    if routed.err != ERR_OK { return routed }
+    let gate = self.action_ok(key, AXACT_TOGGLE)
+    if gate != ERR_OK { return routed_fail(gate, key, generation) }
+    routed
+  }
+  pub fn set_focus(ref self, ref snap: SemanticSnapshot, key: U32, generation: U32) -> RoutedMessage {
+    route_common(ref self.table, ref snap, key, generation, ROUTE_FOCUS, "")
+  }
+  pub fn set_value(ref self, ref snap: SemanticSnapshot, key: U32, generation: U32, value: String) -> RoutedMessage {
+    let routed = route_common(ref self.table, ref snap, key, generation, ROUTE_SET_VALUE, value)
+    if routed.err != ERR_OK { return routed }
+    let gate = self.action_ok(key, AXACT_SET_VALUE)
+    if gate != ERR_OK { return routed_fail(gate, key, generation) }
+    routed
+  }
+  /* value is the requested new value as text; the app reducer owns
+  clamping/step semantics for AXIncrement/AXDecrement. */
+  pub fn increment(ref self, ref snap: SemanticSnapshot, key: U32, generation: U32, value: String) -> RoutedMessage {
+    let routed = route_common(ref self.table, ref snap, key, generation, ROUTE_INCREMENT, value)
+    if routed.err != ERR_OK { return routed }
+    let gate = self.action_ok(key, AXACT_INCREMENT)
+    if gate != ERR_OK { return routed_fail(gate, key, generation) }
+    routed
+  }
+  /* Route one validated AccessRequest against a supplied AccessSnapshot
+     through resolve_request, after the adapter lifecycle gates
+     (disposed, retired/never-published key). The RoutedMessage carries
+     the adapter-local table generation for legacy consumers; the U64
+     snapshot generation remains the authority inside resolve. */
+  pub fn route_access(ref self, ref snap: AccessSnapshot, ref req: AccessRequest) -> RoutedMessage {
+    let gen32 = self.table.generation
+    if self.table.disposed { return routed_fail(ERR_DISPOSED, req.key, gen32) }
+    if !self.has_access { return routed_fail(ERR_INVALID_SNAPSHOT, req.key, gen32) }
+    if req.generation != self.access_generation { return routed_fail(ERR_STALE, req.key, gen32) }
+    /* A published element that was retired between publishes is stale;
+       a key absent from the published elements is left to resolve
+       against the supplied snapshot so hidden/modal/not-found keep
+       their precise codes instead of collapsing into stale. */
+    var present = false
+    var pi = 0usize
+    while pi < self.elements.len() {
+      if self.elements[pi].key == req.key { present = true }
+      pi += 1usize
+    }
+    if present {
+      let alive = self.table.check(req.key, gen32)
+      if alive != ERR_OK { return routed_fail(ERR_STALE, req.key, gen32) }
+    }
+    let res = resolve_request(ref snap, ref req)
+    if !res.ok { return routed_fail(ax_map_reject(res.code), req.key, gen32) }
+    var kind = ROUTE_INVOKE
+    if res.kind == AK_FOCUS { kind = ROUTE_FOCUS }
+    if res.kind == AK_TOGGLE { kind = ROUTE_TOGGLE }
+    if res.kind == AK_SET_VALUE { kind = ROUTE_SET_VALUE }
+    var value = ""
+    if res.has_value_text { value = res.value_text }
+    if res.has_value_num { value = "{res.value_num}" }
+    if res.kind == AK_SET_CHECKED {
+      kind = ROUTE_TOGGLE
+      value = res.checked_state == 2u32 ? "true" : "false"
+    }
+    RoutedMessage(err: ERR_OK, kind: kind, key: req.key, action: res.action, value: value, generation: gen32)
+  }
+  pub fn press_access(ref self, ref snap: AccessSnapshot, key: U32, generation: U64) -> RoutedMessage {
+    let req = AccessRequest.invoke(snap.window, generation, key)
+    self.route_access(ref snap, ref req)
+  }
+  pub fn toggle_access(ref self, ref snap: AccessSnapshot, key: U32, generation: U64) -> RoutedMessage {
+    let req = AccessRequest.toggle(snap.window, generation, key)
+    self.route_access(ref snap, ref req)
+  }
+  pub fn set_focus_access(ref self, ref snap: AccessSnapshot, key: U32, generation: U64) -> RoutedMessage {
+    let req = AccessRequest.focus(snap.window, generation, key)
+    self.route_access(ref snap, ref req)
+  }
+  pub fn set_value_text_access(ref self, ref snap: AccessSnapshot, key: U32, generation: U64, value: String) -> RoutedMessage {
+    let req = AccessRequest.set_text(snap.window, generation, key, value)
+    self.route_access(ref snap, ref req)
+  }
+  pub fn set_value_number_access(ref self, ref snap: AccessSnapshot, key: U32, generation: U64, value: F64) -> RoutedMessage {
+    let req = AccessRequest.set_number(snap.window, generation, key, value)
+    self.route_access(ref snap, ref req)
+  }
+  pub fn set_checked_access(ref self, ref snap: AccessSnapshot, key: U32, generation: U64, checked: Bool) -> RoutedMessage {
+    let req = AccessRequest.set_checked(snap.window, generation, key, checked)
+    self.route_access(ref snap, ref req)
+  }
+  /* Step a numeric node from its snapshot value: base is the node's
+     value_num when present else its range minimum; one step is the
+     node's step when positive else 1.0. Resolution (range clamp,
+     noop detection, role gates) still happens in resolve_request. */
+  pub fn increment_access(ref self, ref snap: AccessSnapshot, key: U32, generation: U64, steps: F64) -> RoutedMessage {
+    var target = 0.0
+    match snap.find(key) {
+      .some(node) {
+        var base = node.min_value
+        if node.has_value_num { base = node.value_num }
+        var step = node.step
+        if !(step > 0.0) { step = 1.0 }
+        target = base + steps * step
+      }
+      .none {}
+    }
+    let req = AccessRequest.set_number(snap.window, generation, key, target)
+    self.route_access(ref snap, ref req)
+  }
+  /* This pure module registers no native bridge by design; the opt-in
+     native attach lives in sweat_ui.ax_native (explicit unsafe io). */
+  pub fn native_bridge_available(ref self) -> Bool { false }
+  pub fn register_native(ref self) -> U32 { ERR_NATIVE_UNAVAILABLE }
+  pub fn to_json(ref self) -> String {
+    var elements = ""
+    var i = 0usize
+    while i < self.elements.len() {
+      let el = self.elements[i]
+      let role = el.role.json_quote()
+      let raw_role = el.raw_role.json_quote()
+      let title = el.title.json_quote()
+      let name = el.name.json_quote()
+      let description = el.description.json_quote()
+      let value_text = el.value_text.json_quote()
+      if i > 0usize { elements = elements + "," }
+      elements = elements + "{\"key\":{el.key},\"parent\":{el.parent},\"role\":{role},\"raw_role\":{raw_role},\"title\":{title},\"name\":{name},\"description\":{description},\"x\":{el.frame.x},\"y\":{el.frame.y},\"width\":{el.frame.w},\"height\":{el.frame.h},\"enabled\":{el.enabled},\"focused\":{el.focused},\"actions\":{el.actions},\"action\":{el.action},\"value_text\":{value_text},\"value_num\":{el.value_num},\"has_value_num\":{el.has_value_num},\"has_value_text\":{el.has_value_text},\"checked_state\":{el.checked_state},\"selected\":{el.selected},\"expanded\":{el.expanded},\"has_range\":{el.has_range},\"min_value\":{el.min_value},\"max_value\":{el.max_value},\"step\":{el.step},\"secret\":{el.secret},\"live\":{el.live},\"actions_mask\":{el.actions_mask}}"
+      i += 1usize
+    }
+    "{\"native\":\"ax\",\"generation\":{self.table.generation},\"access_generation\":{self.access_generation},\"has_access\":{self.has_access},\"excluded\":{self.excluded_count},\"disposed\":{self.table.disposed},\"window_height\":{self.window_height},\"elements\":[{elements}]}"
+  }
+}
+
+fn ax_access_focusable(ref snap: AccessSnapshot, key: U32) -> Bool {
+  let idx = snap.index_of(key)
+  if idx < 0i32 { return false }
+  let node = snap.nodes[to_usize(idx)]
+  if !node.focusable || node.disabled { return false }
+  ax_access_exposed(ref snap, key)
+}
+
+fn ax_map_reject(code: U32) -> U32 {
+  if code == 2u32 { return ERR_STALE }
+  if code == 5u32 { return ERR_DISABLED }
+  if code == 3u32 { return ERR_NOT_FOUND }
+  if code == 8u32 { return ERR_NOT_FOCUSABLE }
+  if code == 9u32 { return ERR_UNSUPPORTED }
+  if code == 10u32 { return ERR_NO_ACTION }
+  if code == 1u32 { return AXERR_WRONG_WINDOW }
+  if code == 4u32 { return AXERR_AMBIGUOUS }
+  if code == 6u32 { return AXERR_HIDDEN }
+  if code == 7u32 { return AXERR_MODAL_BLOCKED }
+  if code == 11u32 { return AXERR_INVALID_VALUE }
+  if code == 12u32 { return AXERR_UNKNOWN_STATE }
+  ERR_UNSUPPORTED
+}

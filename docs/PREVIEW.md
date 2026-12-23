@@ -1,20 +1,20 @@
-# Sweat Alpha 1.1 (1.1.5)
+# Sweat Alpha 1.1 (1.1.7 preview)
 
-[Download and verify the signed archives](https://sweat.sh/downloads/).
-The [release source](https://github.com/taserob/sweat-lang/releases/tag/v1.1.5)
-includes the compiler, developer tools, examples and test harnesses.
-
-For macOS ARM64 and Windows x64 use the
-[desktop guide](https://github.com/taserob/sweat-lang/blob/v1.1.5/docs/DESKTOP.md).
+This guide ships with the Linux preview. For macOS ARM64 or Windows x64,
+choose a full SDK. For public [downloads](https://sweat.sh/downloads/),
+verify the signature and the archive checksum before extracting. A local
+checksum alone verifies archive integrity only.
 
 ## Linux
 
 Choose the Linux archive that matches `uname -m` (`x86_64` or `aarch64`).
 It includes the self-hosted compiler, standard library, CLI, offline API
-reference and [27 packages](packages/README.md). Linux x86-64 is the
+reference and [29 packages](packages/README.md). Linux x86-64 is the
 primary host. ARM64 testing used QEMU.
 
-From the extracted directory, use a fresh project directory and run
+## Quick Start
+
+From the extracted directory, create a new `reports` project:
 
 ```sh
 ./bin/sweat --version
@@ -22,10 +22,12 @@ From the extracted directory, use a fresh project directory and run
 ./bin/sweat check reports
 ./bin/sweat test reports
 ./bin/sweat build reports --release --strip -o reports-cli
-./reports-cli
+./reports-cli 3
 ```
 
-The sample runs a concurrent sum of squares and prints `333383335000`.
+The sample prints `14`, the sum of the squares of 1, 2 and 3. Open
+`reports/src/main.swt` to see the program and its tests. Run `./reports-cli`
+without arguments to sum the first 10,000 squares.
 
 To try [deterministic model tests](packages/simulation/README.md), run
 `./bin/sweat test --simulate examples/sim-counter --exhaustive`.
@@ -62,10 +64,8 @@ sweat --version
 
 The installer creates a link at `$HOME/.local/bin/sweat`. It leaves
 existing files and other installations alone. Pass `--prefix /absolute/path`
-to use a different prefix on each command. To switch versions, run
-`./bin/sweat-install remove` from the current folder and install from the
-new folder. Keep the previous folder to roll back using the same steps.
-Keep projects and their path dependencies together when moving them.
+to use a different prefix on each command. To remove the link, run
+`./bin/sweat-install remove` from the same folder.
 
 Read `docs/llms.txt` for syntax and commands, `docs/llms-full.txt` for the
 complete API reference and `docs/dictionary.json` for structured data.
@@ -88,17 +88,16 @@ Use small, repeatable inputs. The tools can miss errors in other executions.
 
 ## Compatibility
 
-| Platform | Coverage in this release |
+| Platform | Preview coverage |
 |---|---|
 | Linux x86-64 | Primary compiler host. Native tests and offline bootstrap. |
 | Linux ARM64 | Experimental compiler host. Rebuild and installer tested under QEMU. |
-| iOS 15+ on ARM64 | Device and Apple silicon simulator objects via `--emit-obj`. Use Xcode to link and sign. See the [iOS guide](https://github.com/taserob/sweat-lang/blob/v1.1.5/docs/IOS.md). |
+| iOS 15+ on ARM64 | Device and Apple silicon simulator objects via `--emit-obj`. Use Xcode to link and sign. See the [iOS guide](https://github.com/taserob/sweat-lang/blob/v1.1.7/docs/IOS.md). |
 | macOS ARM64 and Windows x64 | Experimental native compiler hosts. Use the full SDK for your platform. |
 | UEFI x64 and WebAssembly | Cross-compilation targets with platform-specific runtime limits. Check each library and system call on the intended target. |
 
 Preview syntax, library APIs, package formats and the native ABI can change.
-Keep a copy of the compiler and the corresponding source revision with
-your project. Rebuild dependencies when changing compiler versions.
+Record the compiler version and source revision for reproducible builds.
 
 This preview is for evaluation. See SECURITY.md for reporting instructions,
 CHANGELOG.md for changes and LICENSE for the license.

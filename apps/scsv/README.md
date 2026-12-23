@@ -21,18 +21,25 @@ python3 tests/test_scsv_cli.py --bench
 - `--no-header` treats the first row as data and requires numeric selectors.
   Numeric selectors always denote positions. Duplicate header names resolve
   to the first match. Use positions for names containing selector punctuation.
+- `-d DELIM`, `-dDELIM` or `--delimiter DELIM` reads a single-byte field
+  delimiter other than comma (default). `\t` denotes a tab. Quote, CR, LF
+  and NUL delimiters are rejected. Output is always comma-separated.
 - `--` ends options. `--help` and `--version` print command information.
 
 ## Format and limits
 
-Use a single comma-delimited file. Quote fields with double quotes and
-double any literal quotes inside them. Embedded line breaks are preserved.
-Outside quotes, CR, LF and CRLF end records. Empty physical records are
-skipped. Output uses minimal quoting and CRLF. There is no dialect
-detection, encoding conversion, BOM removal or type inference.
+Use a single file with one field delimiter (comma unless `-d` is given).
+Quote fields with double quotes and double any literal quotes inside
+them. Embedded line breaks are preserved. Outside quotes, CR, LF and
+CRLF end records. Empty physical records are skipped. Output uses
+minimal quoting and CRLF. There is no dialect detection, encoding
+conversion, BOM removal or type inference.
 
-The reader processes 64 KiB blocks, retaining one logical record at a time
-with a 16 MiB limit before its terminator and at most 65,536 columns.
+The reader processes 256 KiB blocks, retaining one logical record at a
+time with a 16 MiB limit before its terminator and at most 65,536
+columns. Unquoted records are projected directly from buffered spans
+without per-field allocations; records containing quotes use the full
+RFC 4180 parser.
 All records must have the same width. Empty input succeeds without resolving
 column names. Invalid options exit 2. Malformed records, unresolved columns
 and I/O errors exit 1. Earlier output may already have been written.

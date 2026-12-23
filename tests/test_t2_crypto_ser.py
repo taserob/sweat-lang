@@ -151,7 +151,7 @@ def test_blake3(sweat_bin, td):
     src = f'''module t2_b3.main
 use std.io
 use std.rt (to_u8, heap_live_count)
-use std.pqc (blake3_256, blake3_hex, blake3_xof, blake3_keyed, blake3_derive_key, Blake3Hasher, bytes_to_hex)
+use std.pqc (blake3_256, blake3_hex, blake3_xof, blake3_keyed, blake3_derive_key, Blake3Hasher, Sha256Hasher, bytes_to_hex)
 
 fn make_pat(n: USize) -> Bytes {{
   var b: Bytes = Bytes.empty()
@@ -183,6 +183,8 @@ fn run_all() io -> Int {{
   // Streaming prime-chunked 102400 B
   let big = make_pat(102400usize)
   var st = Blake3Hasher.new()
+  var sha = Sha256Hasher.new()
+  var slices = Blake3Hasher.new()
   var pos: USize = 0usize
   var step: USize = 1usize
   while pos < big.len() {{
@@ -192,17 +194,24 @@ fn run_all() io -> Int {{
     var j: USize = 0usize
     while j < take {{ (inout piece).push(big[pos + j]); j += 1usize }}
     (inout st).update(piece)
+    sha.update_slice(big, pos, take)
+    slices.update_slice(big, pos, take)
     pos += take
     step = (step * 7usize + 13usize) % 2053usize + 1usize
   }}
   if bytes_to_hex(st.finalize_xof(131usize)) != "{hxof_102400}" {{
     io.println("FAIL streaming 102400"); bad += 1
   }}
+  slices.update_slice(big, big.len(), 0usize)
+  sha.update_slice(big, big.len(), 0usize)
+  assert bytes_to_hex(slices.finalize_xof(131usize)) == "{hxof_102400}"
+  assert bytes_to_hex(sha.finalize()) == "{hashlib.sha256(bytes(i % 251 for i in range(102400))).hexdigest()}"
   // Streaming keyed
   match Blake3Hasher.new_keyed(key) {{
     .some(kh0) {{
       var kh = kh0
-      (inout kh).update(big)
+      kh.update_prefix(big, 11usize)
+      kh.update_slice(big, 11usize, big.len() - 11usize)
       if bytes_to_hex(kh.finalize()) != "1c35d1a5811083fd7119f5d5d1ba027b4d01c0c6c49fb6ff2cf75393ea5db4a7" {{
         io.println("FAIL streaming keyed"); bad += 1
       }}
@@ -230,6 +239,24 @@ fn main() io -> Unit {{
 '''
     out, err = compile_and_run(sweat_bin, td, "t2_b3", src, extra_args=["--release"])
     check(err == "" and "B3_OK bad=0 live=0" in out, "BLAKE3 official vectors (0..102400, hash/XOF/keyed/derive_key/streaming, 0 leaks)", f"{err} {out}")
+
+    # update_prefix clamps; update_slice must check the whole requested
+    # range even when len is zero or off + len would wrap.
+    for hasher in ("Sha256Hasher", "Blake3Hasher"):
+        for i, (off, length) in enumerate(((4, 0), (3, 1), (1, 2**64 - 1), (2**64 - 1, 1))):
+            source = f"""use std.pqc ({hasher})
+fn main() {{
+  let data = b"abc"
+  var h = {hasher}.new()
+  h.update_prefix(data, 20usize)
+  h.update_slice(data, {off}usize, {length}usize)
+}}
+"""
+            binary, err = compile_sweat(sweat_bin, td, f"slice_{hasher}_{i}", source,
+                                        ["--release", "--forbid-unsafe", "--deny-unused-must-use"])
+            result = run_cmd([binary], timeout=10) if binary else None
+            check(result is not None and result.returncode == 101 and "hash slice out of bounds" in result.stderr,
+                  f"{hasher} rejects slice ({off}, {length})", err or str(result))
 
     # DCE check on minimal blake3_hex binary
     min_src = '''module min_b3.main

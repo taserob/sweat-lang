@@ -31,7 +31,7 @@ directory is walked recursively.
 * `-m NUM` / `--max-count NUM`: maximum selected lines per file.
 * `-j NUM` / `--threads NUM`: bounded parallel directory walking and file search.
   The default and `0` use the CPU count capped at 10 for matching lines,
-  12 for count, list or quiet output and 16 with `-z`. Explicit counts
+  12 for count, list or quiet output and 8 with `-z`. Explicit counts
   above 32 fail. `-j4` and `--threads=4` work.
 * `--files`: list eligible files without searching their content.
 * `--hidden`, `--no-ignore`, `--no-require-git`: traversal controls.

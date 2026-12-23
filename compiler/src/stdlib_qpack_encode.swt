@@ -1,0 +1,183 @@
+module sweatc.stdlib_qpack_encode
+
+use sweatc.mem (Arena, ByteBuf, bbuf_lit)
+
+pub fn append_qpack_encode(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+/// Choose the compression policy before sending HTTP/3 SETTINGS.
+pub enum QpackMode {
+  fixed
+  dynamic
+}
+
+/// Cumulative outbound byte counts and references, plus current table
+/// sizes (RFC 9204 accounting, including 32 bytes of overhead per entry).
+pub struct QpackStats {
+  pub header_bytes: U64
+  pub instruction_bytes: U64
+  pub encoder_bytes: U64
+  pub decoder_bytes: U64
+  pub references: U64
+}
+
+fn qpack_capacity(mode: QpackMode) -> U64 {
+  match mode {
+    .fixed { 0u64 }
+    .dynamic { 4096u64 }
+  }
+}
+
+// Keep one value per allowed name. A changing value cannot evict a
+// referenced entry, and custom credentials, URLs and cookies stay literal.
+fn qpack_candidate(name: String, value: String) -> Bool {
+  if qpack_never_index_name(name) { return false }
+  if value.len() < 8usize || value.len() > 512usize { return false }
+  if !(name == "accept" || name == "accept-language" || name == "cache-control" ||
+       name == "content-type" || name == "server" || name == "user-agent") { return false }
+  for i in 0usize..value.len() {
+    let c = value.byte_at(i)
+    if c < 32u8 || c > 126u8 { return false }
+  }
+  true
+}
+
+struct QpackSender {
+  capacity: U64
+  entries: List[Http3Header]
+  used: U64
+  known: U64
+  references: U64
+  outstanding: List[U64]
+  partial: Bytes
+}
+
+impl QpackSender {
+  fn new() -> QpackSender {
+    QpackSender(capacity: 0u64, entries: List.empty(), used: 0u64, known: 0u64,
+      references: 0u64, outstanding: List.empty(), partial: Bytes.empty())
+  }
+
+  // RFC 9204 section 4.4. Process complete instructions only. At most
+  // one incomplete integer can survive a call, even on fragmented input.
+  fn feedback(inout self, ref chunk: Bytes) fails QuicError {
+    var buf = self.partial
+    buf.extend(chunk)
+    var pos = 0usize
+    while pos < buf.len() {
+      let first = buf[pos]
+      let ack = (first & 128u8) != 0u8
+      let cancel = !ack && (first & 64u8) != 0u8
+      let bits = if ack { 7u8 } else { 6u8 }
+      let mask = if ack { 127u8 } else { 63u8 }
+      var end = pos + 1usize
+      if (first & mask) == mask {
+        while end < buf.len() && (buf[end] & 128u8) != 0u8 {
+          end += 1usize
+          if end - pos >= 10usize { fail QuicError(code: 514, message: "QPACK feedback integer overflow") }
+        }
+        if end == buf.len() { break }
+      }
+      let dec = qpack_decode_prefixed_int(buf, pos, bits)?
+      pos = dec.next_pos
+      if ack || cancel {
+        var keep: List[U64] = List.empty()
+        var found = false
+        for id in self.outstanding {
+          if id == dec.value && (cancel || !found) { found = true }
+          else { keep.push(id) }
+        }
+        if ack && !found { fail QuicError(code: 514, message: "unknown QPACK section acknowledgement") }
+        self.outstanding = keep
+      } else {
+        if dec.value == 0u64 || dec.value > to_u64(self.entries.len()) - self.known {
+          fail QuicError(code: 514, message: "invalid QPACK insert count increment")
+        }
+        self.known += dec.value
+      }
+    }
+    self.partial = q_bytes_slice(buf, pos, buf.len())
+  }
+
+  fn insert(inout self, inout instructions: Bytes, name: String, value: String) {
+    let size = 32u64 + to_u64(name.len()) + to_u64(value.len())
+    if size > self.capacity - self.used { return }
+    if self.used == 0u64 {
+      qpack_push_prefixed_int(inout instructions, 5u8, 0x20u8, self.capacity)
+    }
+    qpack_push_prefixed_int(inout instructions, 5u8, 0x40u8, to_u64(name.len()))
+    instructions.extend(name.as_bytes())
+    qpack_push_prefixed_int(inout instructions, 7u8, 0u8, to_u64(value.len()))
+    instructions.extend(value.as_bytes())
+    self.entries.push(Http3Header(name: name, value: value))
+    self.used += size
+  }
+
+  // No header depends on a pending insertion. Base is the highest
+  // referenced absolute index plus one, so Delta Base is always zero.
+  fn encode(inout self, id: U64, ref headers: List[Http3Header]) fails QuicError -> (Bytes, Bytes) {
+    if self.capacity == 0u64 { return (qpack_encode_headers(headers), Bytes.empty()) }
+    var indices: List[U64] = List.empty()
+    var instructions = Bytes.empty()
+    var required = 0u64
+    for h in headers {
+      let name = qpack_name_lower(h.name)
+      var index = 0u64
+      if qpack_candidate(name, h.value) {
+        var seen = false
+        for i in 0usize..self.entries.len() {
+          let entry = self.entries[i]
+          if entry.name == name {
+            seen = true
+            let n = to_u64(i) + 1u64
+            if n <= self.known && entry.value == h.value { index = n }
+            break
+          }
+        }
+        if !seen {
+          // Static exact matches are already compact.
+          var exact = false
+          var seen_name = false
+          for i in 0usize..99usize {
+            if let pair = qpack_static_entry(i) {
+              let (n, v) = pair
+              if n == name {
+                seen_name = true
+                if v == h.value { exact = true; break }
+              } else if seen_name {
+                break
+              }
+            }
+          }
+          if !exact { self.insert(inout instructions, name, h.value) }
+        }
+      }
+      if index > required { required = index }
+      indices.push(index)
+    }
+    if required == 0u64 { return (qpack_encode_headers(headers), instructions) }
+    if self.outstanding.len() >= 128usize {
+      // Too many sections await decoder acknowledgment: emit this one
+      // statically instead of blocking on feedback. Insertions queued
+      // above still ship, and later sections reference them once the
+      // decoder's acknowledgments drain the outstanding list.
+      return (qpack_encode_headers(headers), instructions)
+    }
+    self.outstanding.push(id)
+    var block = Bytes.empty()
+    // The table never evicts: required <= capacity / 32, so the RFC
+    // modulo uses the same count for any larger peer maximum as well.
+    qpack_push_prefixed_int(inout block, 8u8, 0u8, required + 1u64)
+    block.push(0u8)
+    for i in 0usize..headers.len() {
+      if indices[i] == 0u64 {
+        qpack_static_field(inout block, headers[i])
+      } else {
+        qpack_push_prefixed_int(inout block, 6u8, 0x80u8, required - indices[i])
+        self.references += 1u64
+      }
+    }
+    (block, instructions)
+  }
+}
+"###)
+}

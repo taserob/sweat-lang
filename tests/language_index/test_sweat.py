@@ -75,9 +75,9 @@ class ValidationRejectionTests(unittest.TestCase):
 
     def test_int_min_literal_is_valid_and_not_a_trap(self):
         self.assertEqual(emitter("return -9223372036854775808\n"),
-                         "q0 n=-9223372036854775808")
+                         "q0 n = -9223372036854775808")
         self.assertEqual(emitter("return -(-9223372036854775808)\n"),
-                         "q0 n=-(-9223372036854775808)")
+                         "q0 n = -(-9223372036854775808)")
         expr = ast.parse("-9223372036854775808").body[0].value
         self.assertEqual(adapter._evaluate_expression(expr, {}), adapter.INT_MIN)
         # A valid Int.min assignment must not be mistaken for a definite trap.
@@ -417,7 +417,7 @@ class ProofTests(unittest.TestCase):
                 "    x = i\n"
                 "return 0\n"
             ),
-            "q0 n=var i if n>0 {for i=n {}} else {x:=i} 0",
+            "q0 n = var i if n>0 {for i=n {}} else {x:=i} 0",
         )
         self.assertEqual(
             emitter(
@@ -428,26 +428,26 @@ class ProofTests(unittest.TestCase):
                 "    i += 1\n"
                 "return x\n"
             ),
-            "q0 n=var i,x if n>0 x=i for i=n {} x",
+            "q0 n = var i,x if n>0 x=i for i=n {} x",
         )
 
     def test_emitter_shapes_and_precedence(self):
         self.assertEqual(
             emitter("if n > 0:\n    x = 1\nelse:\n    x = 2\nreturn x\n"),
-            "q0 n=x:=n>0?1:2 x",
+            "q0 n = x:=n>0?1:2 x",
         )
-        self.assertEqual(emitter("x = 0\nreturn -x\n"), "q0 n=var x; -x")
-        self.assertEqual(emitter("x = 0\nreturn (x + n) * 2\n"), "q0 n=var x; (x+n)*2")
+        self.assertEqual(emitter("x = 0\nreturn -x\n"), "q0 n = var x; -x")
+        self.assertEqual(emitter("x = 0\nreturn (x + n) * 2\n"), "q0 n = var x; (x+n)*2")
         self.assertEqual(emitter("x = 0\nx = 0\nreturn x\n"), "q0 n->x=x=0")
-        self.assertEqual(emitter("x = n - n\nreturn x\n"), "q0 n=x:=n-n x")
-        self.assertEqual(emitter("x = 1\nreturn -1\n"), "q0 n=x:=1; -1")
-        self.assertEqual(emitter("x = n\nreturn (x + 1) * 2\n"), "q0 n=x:=n; (x+1)*2")
+        self.assertEqual(emitter("x = n - n\nreturn x\n"), "q0 n = x:=n-n x")
+        self.assertEqual(emitter("x = 1\nreturn -1\n"), "q0 n = x:=1; -1")
+        self.assertEqual(emitter("x = n\nreturn (x + 1) * 2\n"), "q0 n = x:=n; (x+1)*2")
         self.assertEqual(emitter("x = n\nx += 2\nreturn (x - 1) * 3\n"),
-                         "q0 n=x:=n x+=2; (x-1)*3")
-        self.assertEqual(emitter("return -(-n)\n"), "q0 n=-(-n)")
+                         "q0 n = x:=n x+=2; (x-1)*3")
+        self.assertEqual(emitter("return -(-n)\n"), "q0 n = -(-n)")
         self.assertEqual(
             adapter.Emitter("edit", rewrite("return len(s)\n", "edit")).render(12),
-            "q12 s=#s",
+            "q12 s = #s",
         )
         with self.assertRaises(ValueError):
             adapter.Emitter("zeros", ast.parse("x = 1\n").body).render(0)
@@ -456,28 +456,28 @@ class ProofTests(unittest.TestCase):
         nodes = rewrite("i = 0\nwhile i < n:\n    j = 0\n    while j < n:\n"
                         "        x = i + j\n        j += 1\n    i += 1\nreturn x\n")
         self.assertEqual(adapter.Emitter("zeros", nodes).render(0),
-                         "q0 n=var x for i=n for j=n x=i+j x")
+                         "q0 n = var x for i=n for j=n x=i+j x")
 
     def test_single_statement_bodies_and_separators(self):
         cases = {
-            "x = 1\nx -= 1\nreturn -x\n": "q0 n=x:=1 x--; -x",
-            "if n > 0:\n    x = 1\nreturn 0\n": "q0 n=if n>0 {x:=1} 0",
+            "x = 1\nx -= 1\nreturn -x\n": "q0 n = x:=1 x--; -x",
+            "if n > 0:\n    x = 1\nreturn 0\n": "q0 n = if n>0 {x:=1} 0",
             "if n > 0:\n    x += 1\n    x += 1\nreturn x\n":
-                "q0 n=var x if n>0 {x++ x++} x",
+                "q0 n = var x if n>0 {x++ x++} x",
             "if n > 0:\n    x += 1\nelse:\n    x -= 1\nreturn x\n":
-                "q0 n=var x if n>0 x++ else x-- x",
-            "if n > 0:\n    return 1\nreturn 0\n": "q0 n=n>0?1:0",
+                "q0 n = var x if n>0 x++ else x-- x",
+            "if n > 0:\n    return 1\nreturn 0\n": "q0 n = n>0?1:0",
             "if n > 0:\n    return 1\n    x = 2\nreturn 0\n":
-                "q0 n=if n>0 {return 1 x:=2} 0",
-            "return 1\nreturn 0\n": "q0 n=return 1 0",
+                "q0 n = if n>0 {return 1 x:=2} 0",
+            "return 1\nreturn 0\n": "q0 n = return 1 0",
             "if n > 0:\n    if n > 1:\n        x = 1\nreturn 0\n":
-                "q0 n=if n>0 {if n>1 {x:=1}} 0",
+                "q0 n = if n>0 {if n>1 {x:=1}} 0",
             "x = n\nwhile x > 0:\n    if x > 1:\n        x -= 1\n    else:\n        return x\nreturn 0\n":
-                "q0 n=x:=n while x>0 if x>1 x-- else return x 0",
+                "q0 n = x:=n while x>0 if x>1 x-- else return x 0",
             "x = n\nif n > 0:\n    while x > 1:\n        x -= 1\nelse:\n    x += 1\nreturn x\n":
                 "q0 n->x=n:if n>0 {while x>1 x--} else x++",
             "table = [0] * 257\ntable[0] = table[0] + 1\nreturn table[0]\n":
-                "q0 n=var table[257] table[0]++ table[0]",
+                "q0 n = var table[257] table[0]++ table[0]",
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
@@ -491,7 +491,7 @@ class ProofTests(unittest.TestCase):
         ):
             with self.subTest(expr=expr):
                 self.assertEqual(emitter(f"table = [0] * 257\nreturn table[{expr}]"),
-                                 f"q0 n=var table[257] table[{expected}]")
+                                 f"q0 n = var table[257] table[{expected}]")
 
     def test_scalar_compounds(self):
         for op in ("+", "-", "*", "//", "%"):
@@ -511,14 +511,14 @@ class ProofTests(unittest.TestCase):
         # byte value directly (`sum i=s:`); loops that also use the
         # index itself stay counted (`sum i=#s:`).
         for lo, condition, term, expected in [
-            (0, "i < len(s)", "s[i]", "q0 s=sum i=s:i"),
-            (0, "i < len(s)", "s[i] * s[i]", "q0 s=sum i=s:i*i"),
-            (0, "i < len(s)", "s[s[i]]", "q0 s=sum i=s:s[i]"),
-            (0, "i < len(s)", "s[i] + i", "q0 s=sum i=#s:s[i]+i"),
-            (0, "i < len(s)", "s[i+1]", "q0 s=sum i=#s:s[i+1]"),
-            (0, "i < len(s)", "2", "q0 s=sum i=s:2"),
-            (1, "i < len(s)", "s[i]", "q0 s=sum i=1..#s:s[i]"),
-            (0, "i + 1 < len(s)", "s[i]", "q0 s=sum i=#s-1:s[i]"),
+            (0, "i < len(s)", "s[i]", "q0 s = sum i=s:i"),
+            (0, "i < len(s)", "s[i] * s[i]", "q0 s = sum i=s:i*i"),
+            (0, "i < len(s)", "s[s[i]]", "q0 s = sum i=s:s[i]"),
+            (0, "i < len(s)", "s[i] + i", "q0 s = sum i=#s:s[i]+i"),
+            (0, "i < len(s)", "s[i+1]", "q0 s = sum i=#s:s[i+1]"),
+            (0, "i < len(s)", "2", "q0 s = sum i=s:2"),
+            (1, "i < len(s)", "s[i]", "q0 s = sum i=1..#s:s[i]"),
+            (0, "i + 1 < len(s)", "s[i]", "q0 s = sum i=#s-1:s[i]"),
         ]:
             source = f"v = 0\ni = {lo}\nwhile {condition}:\n    v += {term}\n    i += 1\nreturn v\n"
             with self.subTest(source=source):
@@ -528,20 +528,20 @@ class ProofTests(unittest.TestCase):
         # A len(s) cache read at most three times emits direct #s reads;
         # hotter, reassigned or pre-read caches keep the declaration.
         self.assertEqual(emitter("size = len(s)\nreturn size\n", task="edit"),
-                         "q0 s=#s")
+                         "q0 s = #s")
         self.assertEqual(
             emitter("size = len(s)\nx = size + size + size\nreturn x\n", task="edit"),
-            "q0 s=x:=#s+#s+#s x")
+            "q0 s = x:=#s+#s+#s x")
         self.assertEqual(
             emitter("size = len(s)\nx = size + size + size + size\nreturn x\n",
                     task="edit"),
-            "q0 s=size:=#s x:=size+size+size+size x")
+            "q0 s = size:=#s x:=size+size+size+size x")
         self.assertEqual(
             emitter("size = len(s)\nsize = 1\nreturn size\n", task="edit"),
             "q0 s->size=#s:size=1")
         self.assertEqual(
             emitter("x = size\nsize = len(s)\nreturn x\n", task="edit"),
-            "q0 s=var size x:=size size=#s x")
+            "q0 s = var size x:=size size=#s x")
 
     def test_byte_scan_nested_scopes(self):
         template = ("v = 0\ni = 0\nwhile i < len(s):\n    j = 0\n"
@@ -606,10 +606,10 @@ class V115RewriteTests(unittest.TestCase):
                 "q0 n->v=10:v=n<v?n:1",
             # multi-statement body
             "v = 10\nx = 1\nif n < v:\n    x = n\n    v = n\nreturn v + x\n":
-                "q0 n=v:=10 x:=1 if n<v {x=n v=n} v+x",
+                "q0 n = v:=10 x:=1 if n<v {x=n v=n} v+x",
             # subscript (table element) target, not a plain name
             "table = [0] * 257\nif n < table[0]:\n    table[0] = n\nreturn table[0]\n":
-                "q0 n=var table[257] if n<table[0] table[0]=n table[0]",
+                "q0 n = var table[257] if n<table[0] table[0]=n table[0]",
             # compared expression differs from assigned expression
             "v = 10\nif n < v:\n    v = n + 1\nreturn v\n":
                 "q0 n->v=10:if n<v v=n+1",
@@ -621,10 +621,10 @@ class V115RewriteTests(unittest.TestCase):
             # undeclared LHS: not rewritten; the emitter hoists `var v`
             # and keeps the original guarded assignment.
             "if n < v:\n    v = n\nreturn v\n":
-                "q0 n=var v if n<v v=n v",
+                "q0 n = var v if n<v v=n v",
             # declared only inside an earlier branch: not visible here
             "if n > 0:\n    v = 1\nif n < v:\n    v = n\nreturn v\n":
-                "q0 n=var v if n>0 v=1 if n<v v=n v",
+                "q0 n = var v if n>0 v=1 if n<v v=n v",
             # assigned expression is the target itself
             "v = 10\nif v < v:\n    v = v\nreturn v\n":
                 "q0 n->v=10:if v<v v=v",
@@ -646,18 +646,18 @@ class V115RewriteTests(unittest.TestCase):
     def test_semicolon_free_and_continuation_boundaries(self):
         cases = {
             # `;` kept: a following `-` would extend the previous RHS.
-            "x = 5\nx -= 1\nreturn -x\n": "q0 n=x:=5 x--; -x",
+            "x = 5\nx -= 1\nreturn -x\n": "q0 n = x:=5 x--; -x",
             "if n > 0:\n    return 1\nreturn -1\n":
-                "q0 n=n>0?1:-1",
+                "q0 n = n>0?1:-1",
             "x = 0\nif n > 0:\n    x += 1\nreturn -x\n":
-                "q0 n=var x if n>0 x++; -x",
+                "q0 n = var x if n>0 x++; -x",
             # `;` kept before a parenthesized tail expression.
             "x = 1\nx += 1\nreturn (x + n) * 2\n":
-                "q0 n=x:=1 x++; (x+n)*2",
+                "q0 n = x:=1 x++; (x+n)*2",
             # Dropped before identifier/digit statements.
-            "x = 5\nx -= 1\nreturn x - n\n": "q0 n=x:=5 x-- x-n",
+            "x = 5\nx -= 1\nreturn x - n\n": "q0 n = x:=5 x-- x-n",
             "if n > 0:\n    return 1\nreturn 0\n":
-                "q0 n=n>0?1:0",
+                "q0 n = n>0?1:0",
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
@@ -666,20 +666,20 @@ class V115RewriteTests(unittest.TestCase):
     def test_var_list_merging_and_scope(self):
         cases = {
             "x = 0\ny = 0\nz = 1\nreturn x + y + z\n":
-                "q0 n=var x,y z:=1 x+y+z",
+                "q0 n = var x,y z:=1 x+y+z",
             "a = 0\nb = 0\nc = 0\nreturn a + b + c\n":
-                "q0 n=var a,b,c a+b+c",
+                "q0 n = var a,b,c a+b+c",
             # Non-consecutive declarations are not merged.
             "x = 0\nz = 1\ny = 0\nreturn x + y + z\n":
-                "q0 n=var x z:=1 var y x+y+z",
+                "q0 n = var x z:=1 var y x+y+z",
             # Both merged names remain in scope and assignable.
             "x = 0\ny = 0\nx = 3\ny = 4\nreturn x + y\n":
-                "q0 n=var x,y x=3 y=4 x+y",
+                "q0 n = var x,y x=3 y=4 x+y",
             # `var table[257]` merges with an adjacent zero-init `var`.
             "table = [0] * 257\nx = 0\nreturn table[x]\n":
-                "q0 n=var table[257],x table[x]",
+                "q0 n = var table[257],x table[x]",
             "x = 0\ntable = [0] * 257\nreturn table[x]\n":
-                "q0 n=var x,table[257] table[x]",
+                "q0 n = var x,table[257] table[x]",
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
@@ -741,33 +741,33 @@ class V2IterationRewriteTests(unittest.TestCase):
         self.assertEqual(
             emitter("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i]\n"
                     "    v += x\n    i += 1\nreturn v\n", task="edit"),
-            "q0 s=sum x=s:x")
+            "q0 s = sum x=s:x")
 
     def test_byte_binding_keeps_index_when_used_after(self):
         self.assertEqual(
             emitter("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i]\n"
                     "    v += x + i\n    i += 1\nreturn v\n", task="edit"),
-            "q0 s=sum i,x=s:x+i")
+            "q0 s = sum i,x=s:x+i")
         # A later `s[i-1]` read also keeps the indexed form.
         self.assertEqual(
             emitter("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i]\n"
                     "    if i > 0:\n        v += x - s[i-1]\n    i += 1\nreturn v\n",
                     task="edit"),
-            "q0 s=sum i,x=s if i>0:x-s[i-1]")
+            "q0 s = sum i,x=s if i>0:x-s[i-1]")
 
     def test_strided_loops(self):
         self.assertEqual(
             emitter("v = 0\ni = 0\nwhile i < len(s):\n    v += s[i]\n"
                     "    i += 2\nreturn v\n", task="edit"),
-            "q0 s=sum i=#s by 2:s[i]")
+            "q0 s = sum i=#s by 2:s[i]")
         self.assertEqual(
             emitter("v = 0\ni = 2\nwhile i + 2 < len(s):\n    v += s[i]\n"
                     "    i += 2\nreturn v\n", task="edit"),
-            "q0 s=sum i=2..#s-2 by 2:s[i]")
+            "q0 s = sum i=2..#s-2 by 2:s[i]")
         self.assertEqual(
             emitter("v = 0\ni = 0\nwhile i < 100:\n    v += i\n"
                     "    i += 2\nreturn v\n"),
-            "q0 n=sum i=100 by 2:i")
+            "q0 n = sum i=100 by 2:i")
         # An unknown bound near Int.max cannot prove the +2 step safe:
         # the loop stays a `while`, exactly as the step-1 proofs require.
         self.assertEqual(
@@ -795,11 +795,13 @@ class V2IterationRewriteTests(unittest.TestCase):
             "q0 n->v=if n>0:v+=2 v+=3 else:v+=4 v+=5")
         self.assertEqual(
             emitter("v = 0\nreturn len(s)\n", task="edit"),
-            "q0 s=var v #s")
+            "q0 s = var v #s")
 
-    def test_v4_for_eq_tight_eq_and_named_init(self):
+    def test_v4_for_eq_canonical_eq_and_named_init(self):
         # V4: every loop emits `for pat = iter`, every short kernel
-        # emits a tight `=`, and an accumulator whose first binding is
+        # emits the canonical `=` (a plain declaration is spaced
+        # `q0 s = ...`, a named result stays glued `q0 n->v=...`;
+        # GAP-26), and an accumulator whose first binding is
         # a simple entry-safe initializer (literal, `n`, or `#s`)
         # declares `->name=init:` instead of `->name=`.
         self.assertEqual(
@@ -817,7 +819,7 @@ class V2IterationRewriteTests(unittest.TestCase):
         self.assertEqual(
             emitter("v = 0\ni = 0\nwhile i < len(s):\n    v += i\n"
                     "    i += 1\nreturn v\n", task="edit"),
-            "q0 s=sum i=#s:i")
+            "q0 s = sum i=#s:i")
 
     def test_strided_compiled_probe(self):
         if COMPILER is None:
@@ -840,6 +842,425 @@ class V2IterationRewriteTests(unittest.TestCase):
                                     text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "2450\n")
+
+
+class GuardSemanticsTests(unittest.TestCase):
+    """SPEC 12.4 guard shielding: a reduction guard skips the whole body
+    (preceding statements included), so only an ``if`` wrapping both the
+    pre-statements and the update may become a guard. Outside-prefix
+    forms fold the predicate into the tail (``count``/``sum``) or stay
+    ordinary loops (``max``, decrements, nonzero sum seeds)."""
+
+    def test_outside_prefix_count_predicate_becomes_tail(self):
+        # The toggle runs on every iteration; putting it under the comma
+        # guard would never toggle on a quote byte (csv_fields shape).
+        self.assertEqual(
+            emitter("q = 0\nv = 0\ni = 0\nwhile i < len(s):\n"
+                    "    if s[i] == 34:\n        q = 1 - q\n"
+                    "    if s[i] == 44 and q == 0:\n        v += 1\n"
+                    "    i += 1\nreturn v\n", task="edit"),
+            "q0 s = var q count i=s:if i==34 q=1-q i==44&&q==0")
+
+    def test_outside_prefix_sum_tail_is_conditional(self):
+        self.assertEqual(
+            emitter("v = 0\ni = 0\nwhile i < n:\n    x = i * 2\n"
+                    "    if i > 1:\n        v += x\n    i += 1\nreturn v\n"),
+            "q0 n = sum i=n:x:=i*2 i>1?x:0")
+
+    def test_inside_if_prefix_keeps_guard(self):
+        # Pre-statements inside the update's `if` are shielded by the
+        # guard exactly as written, so the guard form is exact.
+        self.assertEqual(
+            emitter("v = 0\ni = 0\nwhile i < n:\n    if i > 1:\n"
+                    "        x = i * 2\n        v += x + x\n    i += 1\nreturn v\n"),
+            "q0 n = sum i=n if i>1:x:=i*2 x+x")
+
+    def test_outside_prefix_max_folds_seed_into_tail(self):
+        # window shape: `v += digit` runs before the `i >= 4` test, so a
+        # guarded max would skip the accumulation for i < 4. The tail
+        # fold keeps the pre-statements and yields the seed while the
+        # guard is false; the accumulator starts at the seed and only
+        # rises, so the fallback is a no-op (V7).
+        self.assertEqual(
+            emitter("v = 0\nbest = 0\ni = 0\nwhile i < n:\n    v += i\n"
+                    "    if i >= 2 and v > best:\n        best = v\n"
+                    "    i += 1\nreturn best\n"),
+            "q0 n = var v max i=n:v+=i i>=2?v:0")
+        # A negative literal seed folds the same way.
+        self.assertEqual(
+            emitter("v = 0\nbest = -5\ni = 0\nwhile i < n:\n    v += i\n"
+                    "    if i > 100 and v > best:\n        best = v\n"
+                    "    i += 1\nreturn best\n"),
+            "q0 n = var v max(-5) i=n:v+=i i>100?v:-5")
+        # A seed that is not entry-safe cannot be re-evaluated as the
+        # fallback, so the loop stays ordinary.
+        self.assertIn("if i>=2 best max=v", emitter(
+            "v = 0\nw = n\nbest = w + 1\ni = 0\nwhile i < n:\n    v += i\n"
+            "    if i >= 2 and v > best:\n        best = v\n"
+            "    i += 1\nreturn best\n"))
+
+    def test_descending_search_order_preserved(self):
+        # The outer search still descends with its early exit; only the
+        # inner prefix scan becomes an `all` test (V7), never a reversed
+        # ascending `max` scan.
+        rendered = emitter(
+            "size = len(s)\nk = size - 1\nwhile k > 0:\n    i = 0\n"
+            "    while i < k and s[i] == s[size - k + i]:\n        i += 1\n"
+            "    if i == k:\n        return k\n    k -= 1\nreturn 0\n",
+            task="border")
+        self.assertEqual(
+            rendered,
+            "q0 s = k:=#s-1 while k>0 {if (all i=k:s[i]==s[#s-k+i]) "
+            "return k k--} 0")
+        self.assertNotIn("max k=", rendered)
+
+    def test_prefix_search_becomes_all_test(self):
+        # period shape: the start is the enclosing counted-loop variable,
+        # which is below the shared bound inside the loop body.
+        self.assertEqual(
+            emitter("size = len(s)\ni = 1\nwhile i < size:\n"
+                    "    j = i\n"
+                    "    while j < size and s[j] == s[j - i]:\n        j += 1\n"
+                    "    if j == size:\n        return i\n    i += 1\n"
+                    "return size\n", task="period"),
+            "q0 s->size=#s:for i=1..#s if (all j=i..#s:s[j]==s[j-i]) return i")
+
+    def test_prefix_search_rejections(self):
+        # INIT <= bound unprovable: an empty range would disagree with
+        # the while exiting at INIT != bound.
+        self.assertIn("while j<3&&n>0 j++", emitter(
+            "j = n + 1\ni = 0\nwhile i < n:\n"
+            "    while j < 3 and n > 0:\n        j += 1\n"
+            "    if j == 3:\n        return 1\n    i += 1\nreturn 0\n"))
+        # The scan variable is read after the pattern.
+        self.assertIn("while j<#s&&s[j]==s[j-i] j++", emitter(
+            "size = len(s)\ni = 1\nwhile i < size:\n"
+            "    j = i\n"
+            "    while j < size and s[j] == s[j - i]:\n        j += 1\n"
+            "    if j == size:\n        return i\n    i += 1\nreturn j\n",
+            task="period"))
+        # The returned value reads the scan variable, which an `all`
+        # clause does not bind outside its test.
+        self.assertIn("if j==#s return j", emitter(
+            "size = len(s)\ni = 1\nwhile i < size:\n"
+            "    j = i\n"
+            "    while j < size and s[j] == s[j - i]:\n        j += 1\n"
+            "    if j == size:\n        return j\n    i += 1\nreturn 0\n",
+            task="period"))
+        # Reassignment before the pattern invalidates the start proof.
+        self.assertIn("while j<size&&s[j]==s[j-i] j++", emitter(
+            "size = len(s)\ni = 1\nwhile i < size:\n"
+            "    if s[0] == 0:\n        i = size + 5\n"
+            "    j = i\n"
+            "    while j < size and s[j] == s[j - i]:\n        j += 1\n"
+            "    if j == size:\n        return i\n    i += 1\nreturn 0\n",
+            task="period"))
+
+    def test_prefix_search_facts_do_not_cross_backedges(self):
+        # `start <= n` holds on entry, but `start += 10` later in the
+        # body makes it stale on the next iteration (start jumps past
+        # n, the scan exits at once with j != n, and no return fires).
+        # Only facts re-established at each loop entry may be used, so
+        # the scan stays a while.
+        rendered = emitter(
+            "start = 1\nk = 3\nif start <= n:\n    while k > 0:\n"
+            "        j = start\n"
+            "        while j < n and j < 2:\n            j += 1\n"
+            "        if j == n:\n            return 1\n"
+            "        start += 10\n        k -= 1\nreturn 0\n")
+        self.assertIn("while j<n&&j<2 j++", rendered)
+        self.assertNotIn("all j=", rendered)
+        # Negative literals are compared by signed value, not spelling:
+        # start -1 against `k > 0` folds, against `k > -5` it must not.
+        self.assertIn("if (all j=-1..k:j<2) return 1", emitter(
+            "k = n\nwhile k > 0:\n    j = -1\n"
+            "    while j < k and j < 2:\n        j += 1\n"
+            "    if j == k:\n        return 1\n    k -= 1\nreturn 0\n"))
+        self.assertIn("while j<k&&j<2 j++", emitter(
+            "k = n\nwhile k > -5:\n    j = -1\n"
+            "    while j < k and j < 2:\n        j += 1\n"
+            "    if j == k:\n        return 1\n    k -= 1\nreturn 0\n"))
+        # Both bounds negative literals: -3 <= -1 folds.
+        self.assertIn("if (all j=-3..-1:j<2) return 1", emitter(
+            "k = n\nwhile k > 0:\n    j = -3\n"
+            "    while j < -1 and j < 2:\n        j += 1\n"
+            "    if j == -1:\n        return 1\n    k -= 1\nreturn 0\n"))
+
+    def test_same_expr_is_structural(self):
+        same = adapter._same_expr
+        self.assertTrue(same(ast.parse("x + 1").body[0].value,
+                             ast.parse("x + 1").body[0].value))
+        self.assertFalse(same(ast.Constant(True), ast.Constant(1)))
+        self.assertTrue(same(ast.Name(id="x", ctx=ast.Load()),
+                             ast.Name(id="x", ctx=ast.Store())))
+        self.assertFalse(same(
+            adapter.Tern(ast.Constant(True), ast.Constant(1), ast.Constant(0)),
+            adapter.Reduction("all", [], None, [], ast.Constant(1), None)))
+
+    def test_v7_compiled_probes(self):
+        if COMPILER is None:
+            self.skipTest("pass --compiler or set SWEAT_COMPILER to compile probes")
+
+        def build_and_run(name, kernel, expr, want_rc=0, want_out=None):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                src = root / f"{name}.swt"
+                src.write_text(
+                    "module probe\nuse std.io (println)\n\n" + kernel
+                    + "\n\nfn main() io -> Unit {\n  println(\"{" + expr + "}\")\n}\n")
+                binary = root / name
+                run_checked(
+                    [COMPILER, "build", src, "--release", "--strip",
+                     "--forbid-unsafe", "--no-cache", "-o", binary],
+                    root, work_environment(root), 180, f"{name} build")
+                result = subprocess.run([binary], cwd=root, capture_output=True,
+                                        text=True, timeout=10)
+                self.assertEqual(result.returncode, want_rc, result.stderr)
+                if want_out is not None:
+                    self.assertEqual(result.stdout, want_out)
+                    self.assertEqual(result.stderr, "")
+
+        # Outside-guard max: E traps at i == 1 and must never be
+        # evaluated while the guard is false; the negative seed must
+        # survive when the guard never holds.
+        kernel = emitter(
+            "v = 0\nbest = 0\ni = 0\nwhile i < n:\n    v += i\n"
+            "    if i >= 2 and 10 // (i - 1) > best:\n"
+            "        best = 10 // (i - 1)\n    i += 1\nreturn best\n")
+        self.assertIn("i>=2?10/(i-1):0", kernel)
+        build_and_run("v7trap", kernel, "q0(4) + q0(2) * 100", want_out="10\n")
+        kernel = emitter(
+            "v = 0\nbest = -5\ni = 0\nwhile i < n:\n    v += i\n"
+            "    if i > 100 and v > best:\n        best = v\n"
+            "    i += 1\nreturn best\n")
+        self.assertIn("max(-5)", kernel)
+        build_and_run("v7seed", kernel, "q0(3) + 10 * q0(0)", want_out="-55\n")
+        # Prefix search: the descending scan still returns the first
+        # bound the inner condition reaches, in the original order.
+        kernel = emitter(
+            "k = n - 1\nwhile k > 0:\n    j = 0\n"
+            "    while j < k and j < 10:\n        j += 1\n"
+            "    if j == k:\n        return k\n    k -= 1\nreturn 0\n")
+        self.assertIn("if (all j=k:j<10) return k", kernel)
+        build_and_run("v7prefix", kernel,
+                      "q0(5) + 10 * q0(100) + 100 * q0(1) + 1000 * q0(0)",
+                      want_out="104\n")
+
+    def test_update_not_hoisted_over_trailing_statements(self):
+        # The trapping update must stay ahead of the trailing store:
+        # hoisting the update into a reduction tail ahead of the prefix
+        # would evaluate the store first and change the trap.
+        self.assertEqual(
+            emitter("table = [0] * 257\nv = 0\ni = 0\nwhile i < 3:\n"
+                    "    v += 10 // i\n    table[300] = 1\n    i += 1\nreturn v\n"),
+            "q0 n->v=var table[257] for i=3:v+=10/i table[300]=1")
+
+    def test_decrement_and_nonzero_seed_sum_not_folded(self):
+        # `init - sum(...)` would compute INT_MIN + 1 without trapping;
+        # the sequential form traps on the first subtraction.
+        self.assertEqual(
+            emitter("v = 0\ni = 0\nwhile i < 2:\n    if i == 0:\n"
+                    "        v -= -9223372036854775808\n    else:\n"
+                    "        v -= 1\n    i += 1\nreturn v\n"),
+            "q0 n->v=for i=2 v-=i==0?-9223372036854775808:1")
+        self.assertEqual(
+            emitter("v = 9223372036854775807\ni = 0\nwhile i < n:\n"
+                    "    v += i\n    i += 1\nreturn v\n"),
+            "q0 n->v=9223372036854775807:for i=n v+=i")
+
+
+class AbsByteAndSubstitutionTrapTests(unittest.TestCase):
+    """`.abs()` only over provably non-`Int.min` byte arithmetic (the
+    official byte-difference shape keeps it); byte-element bindings
+    stay counted loops when the element outlives the loop or is
+    stored to; reduction substitution into a return expression is
+    materialized at the loop position whenever the accumulator load
+    is not evaluated first and unconditionally there."""
+
+    def test_abs_only_when_int_min_impossible(self):
+        # `v -= INT_MIN` is in range for v < 0; `.abs()` would trap.
+        self.assertEqual(
+            emitter("v = n\nif n < 0:\n    v -= n\nelse:\n    v += n\nreturn v\n"),
+            "q0 n->v=n:if n<0 v-=n else v+=n")
+        # `#s` has no `.abs()` method.
+        self.assertEqual(
+            emitter("v = 5\nif len(s) < 0:\n    v -= len(s)\n"
+                    "else:\n    v += len(s)\nreturn v\n", task="edit"),
+            "q0 s->v=5:if #s<0 v-=#s else v+=#s")
+        # A name assigned once from a byte difference keeps the fold.
+        self.assertEqual(
+            emitter("v = 5\ni = 1\nd = s[i] - s[i - 1]\n"
+                    "if d < 0:\n    v -= d\nelse:\n    v += d\nreturn v\n",
+                    task="edit"),
+            "q0 s->v=5:i:=1 v+=(s[i]-s[i-1]).abs()")
+
+    def test_return_abs_preserves_checked_negation(self):
+        self.assertEqual(emitter("if n < 0:\n    return -n\nreturn n"), "q0 n = n.abs()")
+        self.assertNotIn(".abs()", emitter("if n < 0:\n    return -n\nreturn 0"))
+        self.assertEqual(
+            emitter("size = len(s)\nif size < 0:\n    return -size\nreturn size", task="edit"),
+            "q0 s = #s<0?-#s:#s")
+
+    def test_inline_update_preserves_order_and_single_use(self):
+        self.assertEqual(emitter("v = 0\nx = n * 2\nv += n * x\nreturn v"),
+                         "q0 n->v=v+=n*(n*2)")
+        self.assertEqual(emitter("v = 1\nx = n + 1\nif x > v:\n    v = x\nreturn v"),
+                         "q0 n->v=1:v max=n+1")
+        self.assertIn("d:=s[i] v+=10/(i-2)+d", emitter(
+            "v = 0\ni = 2\nd = s[i]\nv += 10 // (i - 2) + d\nreturn v", task="edit"))
+        for update in ("v += x + x", "if n > 1:\n    v += x", "x += 1\nv += x",
+                       "v += 1\nv += x", "table[0] += x"):
+            self.assertIn("x:=n*2", emitter(
+                "table = [0] * 257\nv = 0\nx = n * 2\n" + update + "\nreturn v"), update)
+
+    def test_literal_membership_preserves_order(self):
+        def cond(test):
+            return emitter(f"if {test}:\n    return 1\nreturn 0")
+        self.assertEqual(cond("n == 10 or n == 2 or n == 3"), "q0 n = n in [10, 2, 3]?1:0")
+        for test in ("n == 1 or n == 2", "n == 1 or n == 2 or n == 1",
+                     "n == 1 or n == 2 or n + 1 == 3", "n == 1 or n == 2 or n == n"):
+            self.assertNotIn(" in [", cond(test))
+
+    def test_byte_element_outliving_or_stored_stays_counted(self):
+        self.assertEqual(
+            emitter("i = 0\nwhile i < len(s):\n    x = s[i]\n    i += 1\n"
+                    "return x\n", task="edit"),
+            "q0 s = var x for i=#s x=s[i] x")
+        self.assertEqual(
+            emitter("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i]\n"
+                    "    x = x + 1\n    v = x\n    i += 1\nreturn v\n",
+                    task="edit"),
+            "q0 s->v=for i=#s:x:=s[i] x++ v=x")
+
+    def test_reduction_clause_and_prefix_vars_in_return(self):
+        # The byte element is a clause variable: it cannot be read
+        # after the reduction, so the counted clause keeps `x` as a
+        # plain prefix variable (hoisted; its last value persists).
+        self.assertEqual(
+            emitter("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i]\n"
+                    "    v += x + i\n    i += 1\nreturn v + x\n", task="edit"),
+            "q0 s = var x; (sum i=#s:x=s[i] x+i)+x")
+        self.assertEqual(
+            emitter("v = 0\ni = 0\nwhile i < n:\n    y = i + 1\n"
+                    "    x = y * 2\n    v += x\n    i += 1\nreturn v + x\n"),
+            "q0 n = var x; (sum i=n:y:=i+1 x=y*2 x)+x")
+
+    def test_guard_sees_previous_value_before_prefix(self):
+        self.assertEqual(
+            emitter("v = 0\ni = 0\nwhile i < len(s):\n    if x > 0:\n"
+                    "        x = s[i]\n        v += 1\n    i += 1\nreturn v\n", task="edit"),
+            "q0 s = var x count i=s if x>0:x=i true")
+
+    def test_nested_loop_bindings_and_mutations(self):
+        nested = ("    j = 0\n    while j < len(s):\n        k = 0\n"
+                  "        while k < len(s):\n            v += {} + {}\n"
+                  "            k += 1\n        j += 1\n    i += 1\nreturn v\n")
+        head = "v = 0\ni = 0\nwhile i < len(s):\n"
+        self.assertEqual(
+            emitter(head + nested.format("i", "s[k]"), task="edit"),
+            "q0 s = sum i=#s for j=s for k=s:i+k")
+        self.assertEqual(
+            emitter(head + "    b = s[i]\n" + nested.format("b", "i"), task="edit"),
+            "q0 s = sum i,b=s for j=s for k=s:b+i")
+        self.assertEqual(
+            emitter(head + "    b = s[i]\n    j = 0\n    while j < len(s):\n"
+                    "        if s[j] > b:\n            b = s[j]\n        j += 1\n"
+                    "    v += b\n    i += 1\nreturn v\n", task="edit"),
+            "q0 s = sum i=#s:b:=(max(s[i]) j=s:j) b")
+
+    def test_nonzero_count_seed_requires_single_bounded_range(self):
+        byte = adapter.ByteFor("i", [])
+        end = ast.parse("len(s)", mode="eval").body
+        start = adapter.ForRange("j", ast.Constant(0), end, False, [])
+        allowed = adapter._count_seed_ok
+        self.assertTrue(allowed(ast.Constant(0), [byte, start]))
+        for seed in (ast.Constant(1), ast.parse("-9223372036854775807", mode="eval").body):
+            self.assertTrue(allowed(seed, [byte]))
+            self.assertTrue(allowed(seed, [start]))
+            self.assertFalse(allowed(seed, [byte, start]))
+            self.assertFalse(allowed(seed, [start._replace(inclusive=True)]))
+            self.assertTrue(allowed(seed, [start._replace(init=ast.Constant(1), inclusive=True)]))
+            for origin in ("-9223372036854775808", "0 - len(s)", "x"):
+                self.assertFalse(allowed(seed, [start._replace(init=ast.parse(origin, mode="eval").body)]))
+
+    def test_materialized_accumulator_not_read_in_own_loop(self):
+        self.assertEqual(
+            emitter("v = 0\ni = 0\nwhile i < n:\n    a = 0\n    j = 0\n"
+                    "    while j < 4:\n        if a < 2:\n            a += 1\n"
+                    "        j += 1\n    v += a\n    i += 1\nreturn v\n"),
+            "q0 n = sum i=n:var a for j=4 if a<2 a++ a")
+
+    def test_count_seed_and_substitution_trap_order(self):
+        # A large literal seed over a literal bound would defer the
+        # crossing overflow behind the third iteration's trap.
+        self.assertEqual(
+            emitter("v = 9223372036854775806\ni = 0\nwhile i < 4:\n"
+                    "    x = 10 // (2 - i)\n    v += 1\n    i += 1\nreturn v\n"),
+            "q0 n->v=9223372036854775806:for i=4:x:=10/(2-i) v++")
+        # Accumulator behind a trapping left operand, and behind a
+        # ternary branch: materialize at the loop position instead of
+        # substituting behind `table[300]` / the branch condition.
+        self.assertEqual(
+            emitter("table = [0] * 257\nv = 0\ni = 0\nwhile i < 3:\n"
+                    "    x = 10 // (i - 1)\n    v += x\n    i += 1\n"
+                    "return table[300] + v\n"),
+            "q0 n = var table[257] v:=(sum i=3:10/(i-1)) table[300]+v")
+        self.assertEqual(
+            emitter("v = 0\ni = 0\nwhile i < 3:\n    x = 10 // (i - 1)\n"
+                    "    v += x\n    i += 1\nif n > 0:\n    return v\n"
+                    "return 7\n"),
+            "q0 n = v:=(sum i=3:10/(i-1)) n>0?v:7")
+        # A prefix store to the accumulator is not the matched update.
+        self.assertEqual(
+            emitter("v = 0\ni = 0\nwhile i < n:\n    v += 2\n    v += i\n"
+                    "    i += 1\nreturn v\n"),
+            "q0 n->v=for i=n:v+=2 v+=i")
+
+
+class StoreOrderTests(unittest.TestCase):
+    def test_zero_store_requires_fresh_table_and_literal_in_bounds(self):
+        table = "table = [0] * 257\n"
+        self.assertEqual(emitter(table + "table[0] = 0\nreturn table[0]"),
+                         "q0 n = var table[257] table[0]")
+        for change in ("table[0] = 5", "table[1] = 5", "x = 1"):
+            self.assertIn("table[0]=0", emitter(
+                table + change + "\ntable[0] = 0\nreturn table[0]"))
+        for store in ("table[0]=1", "table[257]=0", "table[n]=0"):
+            self.assertIn(store, emitter(table + store + "\nreturn table[0]"))
+
+    def test_byte_offset_requires_immutable_local_dead_after_loop(self):
+        loop = "v = 0\ni = 0\nwhile i < len(s):\n    x = s[i] "
+        for op, update, result in [("- 48", "x + i", "sum i,x=s:x-48+i"),
+                                   ("- 48", "x", "sum x=s:x-48"),
+                                   ("+ 5", "x", "sum x=s:x+5")]:
+            src = loop + op + "\n    v += " + update + "\n    i += 1\nreturn v"
+            self.assertEqual(emitter(src, task="edit"), "q0 s = " + result)
+        self.assertEqual(
+            emitter("i = 0\nwhile i < len(s):\n    x = s[i] - 48\n"
+                    "    i += 1\nreturn x\n", task="edit"),
+            "q0 s = var x for i=#s x=s[i]-48 x")
+        self.assertEqual(
+            emitter(loop + "- 48\n    x = x + 1\n    v = x\n"
+                    "    i += 1\nreturn v\n", task="edit"),
+            "q0 s->v=for i=#s:x:=s[i]-48 x++ v=x")
+
+    def test_reduction_must_precede_reads_of_other_loop_stores(self):
+        body = ("x = 0\ny = 0\ni = 0\nwhile i < len(s):\n    x += s[i]\n"
+                "    y += i * i\n    i += 1\n")
+        self.assertEqual(
+            emitter(body + "return len(s) * y - x * x", task="edit"),
+            "q0 s = var x #s*(sum i=#s:x+=s[i] i*i)-x*x")
+        for expr in ("x + y", "x * x + len(s) * y", "y * y - x * x"):
+            with self.subTest(expr=expr):
+                self.assertIn("y:=(sum i=#s:x+=s[i] i*i)",
+                              emitter(body + "return " + expr, task="edit"))
+
+    def test_named_result_requires_initial_assignment_and_nonempty_body(self):
+        self.assertEqual(emitter("if n > 1:\n    x = n\nx = 0\nreturn x"),
+                         "q0 n = if n>1 {x:=n} var x x")
+        self.assertEqual(emitter("size = len(s)\ny = 5\nreturn y", task="edit"),
+                         "q0 s = y:=5 y")
+        self.assertEqual(emitter("Y = 2\nY += n\nreturn Y"), "q0 n = Y:=2 Y+=n Y")
 
 
 class SharedTreeTests(unittest.TestCase):
@@ -923,18 +1344,18 @@ class SharedTreeTests(unittest.TestCase):
         self.assertIn("use std.env (arg_count, arg_view, ArgView)", source)
         self.assertIn("use std.io (StackBufWriter)", source)
         self.assertIn("q0 n->v=x:=n while x>0:x/=5 v+=x", source)
-        self.assertIn("q12 s=count i=#s:", source)
-        self.assertIn("q4 n=if n<2 return 0 p:=2 while p*p<=n {if n%p==0 return 0 p++} 1", source)
-        self.assertIn("q3 n->v=i:=1 while i*i<=n:if n%i==0 v+=i+(i*i<n?n/i:0) i++", source)
-        self.assertIn("q42 s=var table[257] max i=#s:", source)
+        self.assertIn("q12 s = count i=#s:", source)
+        self.assertIn("q4 n = if n<2 return 0 p:=2 while p*p<=n {if n%p==0 return 0 p++} 1", source)
+        self.assertIn("q3 n->v=i:=1 while i*i<=n:if n%i==0 {v+=i if i*i<n v+=n/i} i++", source)
+        self.assertIn("q42 s = var table[257] max i=#s:", source)
         self.assertIn("v%=1000003", source)
-        self.assertIn("table[k]++", source)
+        self.assertIn("table[k-48]++", source)
         self.assertIn("for i=s ", source)
         self.assertIn("any i,x=s:", source)
-        self.assertEqual(source.count("#s"), 61)
+        self.assertEqual(source.count("#s"), 62)
         self.assertEqual(source.count(" by 2"), 7)
-        self.assertIn("q74 s=var y x:=(sum i=s:y+=i*i i) #s*y-x*x", source)
-        self.assertEqual(sum(k.count("var ") for k in kernels.values()), 44)
+        self.assertIn("q74 s = var x #s*(sum i=s:x+=i i*i)-x*x", source)
+        self.assertEqual(sum(k.count("var ") for k in kernels.values()), 43)
         self.assertEqual(source.count("var table[257]"), 12)
         self.assertEqual(source.count(" min="), 5)
         self.assertEqual(source.count(" max="), 7)
@@ -975,8 +1396,8 @@ class SharedTreeTests(unittest.TestCase):
         )
         self.assertEqual(sum(counts.values()), 96)
         self.assertEqual(compounds, 5)
-        self.assertEqual(len(inlined), 33)
-        self.assertTrue(set(inlined).isdisjoint({"period", "rotation"}))
+        self.assertEqual(len(inlined), 34)
+        self.assertTrue(set(inlined).isdisjoint({"rotation"}))
 
     def test_generic_compiled_probe(self):
         if COMPILER is None:

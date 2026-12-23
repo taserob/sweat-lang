@@ -1,0 +1,1487 @@
+module sweat_ui.terminal
+
+use std.rt (to_int, to_usize)
+use std.unicode (char_to_utf8, decode_utf8_at, grapheme_iter, str_width)
+use sweat_ui.color (Color, Theme)
+
+/* Zero-libc terminal surface (SWT-095), independent of any GUI.
+
+   Layers, bottom-up:
+   - Sanitizing: untrusted text is reduced to printable grapheme clusters.
+     Escape, C0/C1 controls, OSC/DCS introducers, DEL and bidi controls are
+     dropped whole-cluster, so text placed in cells can never change the
+     state of the real terminal. The byte encoder re-sanitizes at emit time
+     as defense in depth (even a hand-poked cell cannot inject).
+   - TermBuffer: a cols x rows grid of styled cells. Wide graphemes occupy
+     their std.unicode display width (head cell + continuation cells) and
+     are never split across a row edge. The same model renders at the
+     prescribed 80x24 and 40x12 sizes (and anything in between).
+   - TermFocus: frame-based focus registration (same pattern as
+     sweat_ui.input), preserving the focused id across frames.
+   - Keys: decode_key/decode_keys turn raw input bytes into TermKey values
+     (arrows, mouse SGR, bracketed paste, Alt, Ctrl, incomplete trailing
+     sequences are reported rather than guessed).
+   - TermRenderer: diffs a TermBuffer against the last presented frame and
+     appends only the changed runs to a caller-owned Bytes. An unchanged
+     frame appends zero bytes.
+
+   Nothing here touches a tty, a window, or the event loop. Integration:
+   build a TermBuffer each frame, call renderer.render(inout buf, inout
+   out), write `out` (see sweat_ui.terminal_tty for a Linux session), feed
+   decoded keys to your model. Zero-libc: std.rt/std.unicode only. */
+
+pub const TERM_MAX_COLS: USize = 1024usize
+pub const TERM_MAX_ROWS: USize = 512usize
+
+const ESC_BYTE: U8 = 27u8
+
+fn clamp_usize(v: USize, lo: USize, hi: USize) -> USize {
+  if v < lo { return lo }
+  if v > hi { return hi }
+  v
+}
+
+pub fn term_size_valid(cols: USize, rows: USize) -> Bool {
+  cols >= 1usize && cols <= TERM_MAX_COLS && rows >= 1usize && rows <= TERM_MAX_ROWS
+}
+
+/* ------------------------------------------------------------------ */
+/* Styles and theme                                                    */
+/* ------------------------------------------------------------------ */
+
+/* One terminal cell style. A fg/bg with alpha 0 means "terminal default"
+   and is encoded by omitting that color (no 38/48 sequence). */
+pub struct TermStyle {
+  pub fg: Color
+  pub bg: Color
+  pub bold: Bool
+  pub dim: Bool
+  pub underline: Bool
+  pub reverse: Bool
+}
+
+impl TermStyle {
+  pub fn standard() -> TermStyle {
+    TermStyle(fg: Color.transparent(), bg: Color.transparent(), bold: false,
+      dim: false, underline: false, reverse: false)
+  }
+
+  pub fn plain(fg: Color, bg: Color) -> TermStyle {
+    TermStyle(fg: fg, bg: bg, bold: false, dim: false, underline: false, reverse: false)
+  }
+
+  pub fn with_bold(self, on: Bool) -> TermStyle {
+    var s = self
+    s.bold = on
+    s
+  }
+
+  pub fn with_dim(self, on: Bool) -> TermStyle {
+    var s = self
+    s.dim = on
+    s
+  }
+
+  pub fn with_underline(self, on: Bool) -> TermStyle {
+    var s = self
+    s.underline = on
+    s
+  }
+
+  pub fn with_reverse(self, on: Bool) -> TermStyle {
+    var s = self
+    s.reverse = on
+    s
+  }
+
+  pub fn same_as(ref self, ref other: TermStyle) -> Bool {
+    self.bold == other.bold && self.dim == other.dim
+      && self.underline == other.underline && self.reverse == other.reverse
+      && self.fg.r == other.fg.r && self.fg.g == other.fg.g
+      && self.fg.b == other.fg.b && self.fg.a == other.fg.a
+      && self.bg.r == other.bg.r && self.bg.g == other.bg.g
+      && self.bg.b == other.bg.b && self.bg.a == other.bg.a
+  }
+
+  pub fn is_default(ref self) -> Bool { self.same_as(TermStyle.standard()) }
+}
+
+/* Palette for the terminal surface, derived from the GUI Theme tokens so a
+   settings model can share one theme across GUI and terminal rendering. */
+pub struct TermTheme {
+  pub fg: Color
+  pub bg: Color
+  pub muted: Color
+  pub accent: Color
+  pub border: Color
+  pub focus_fg: Color
+  pub focus_bg: Color
+  pub danger: Color
+  pub success: Color
+  pub warning: Color
+}
+
+impl TermTheme {
+  pub fn from_theme(theme: Theme) -> TermTheme {
+    TermTheme(fg: theme.text_primary, bg: theme.bg_canvas, muted: theme.text_muted,
+      accent: theme.accent, border: theme.border_subtle, focus_fg: theme.accent_text,
+      focus_bg: theme.accent, danger: theme.danger, success: theme.success,
+      warning: theme.warning)
+  }
+
+  pub fn dark() -> TermTheme { TermTheme.from_theme(Theme.dark()) }
+  pub fn light() -> TermTheme { TermTheme.from_theme(Theme.light()) }
+
+  pub fn normal(ref self) -> TermStyle { TermStyle.plain(self.fg, self.bg) }
+  pub fn muted(ref self) -> TermStyle { TermStyle.plain(self.muted, self.bg) }
+  pub fn accent(ref self) -> TermStyle { TermStyle.plain(self.accent, self.bg) }
+  pub fn border(ref self) -> TermStyle { TermStyle.plain(self.border, self.bg) }
+  pub fn title(ref self) -> TermStyle { TermStyle.plain(self.fg, self.bg).with_bold(true) }
+  pub fn danger(ref self) -> TermStyle { TermStyle.plain(self.danger, self.bg) }
+  pub fn focused(ref self) -> TermStyle { TermStyle.plain(self.focus_fg, self.focus_bg).with_bold(true) }
+}
+
+/* ------------------------------------------------------------------ */
+/* Sanitizing untrusted text                                           */
+/* ------------------------------------------------------------------ */
+
+/* Codepoints that must never reach a terminal as cell text: ESC and other
+   C0 controls, DEL+C1 (includes the single-byte CSI at U+009B and OSC at
+   U+009D), line/paragraph separators handled structurally by callers,
+   bidi embedding/override/isolate controls and the Arabic letter mark,
+   and the byte-order mark. ZWJ/ZWNJ are allowed inside a wider cluster
+   (emoji sequences) but a standalone zero-width cluster is dropped by
+   the width rule in clean_cluster. */
+fn hostile_cp(cp: U32) -> Bool {
+  if cp == 0x1bu32 { return true }
+  if cp < 0x20u32 { return true }
+  if cp >= 0x7fu32 && cp <= 0x9fu32 { return true }
+  if cp == 0x61cu32 || cp == 0x200eu32 || cp == 0x200fu32 { return true }
+  if cp >= 0x202au32 && cp <= 0x202eu32 { return true }
+  if cp >= 0x2066u32 && cp <= 0x2069u32 { return true }
+  if cp == 0xfeffu32 { return true }
+  if cp == 0x2028u32 || cp == 0x2029u32 { return true }
+  false
+}
+
+fn cluster_hostile(text: String, start: USize, end: USize) -> Bool {
+  for cp in text.view(start, end).codepoints() {
+    if hostile_cp(cp) { return true }
+  }
+  false
+}
+
+/* Returns the cluster unchanged when it is safe and visible, else "".
+   Tab/CR/LF are reported hostile here; structural writers handle them
+   before calling, and sanitize_text maps them to a space. */
+fn clean_cluster(cluster: String) -> String {
+  if cluster.is_empty() { return "" }
+  if cluster_hostile(cluster, 0usize, cluster.len()) { return "" }
+  if str_width(cluster) == 0usize { return "" }
+  cluster
+}
+
+pub fn has_terminal_controls(s: String) -> Bool {
+  for cp in s.view(0usize, s.len()).codepoints() {
+    if hostile_cp(cp) { return true }
+  }
+  false
+}
+
+/* Reduce arbitrary text to a single safe line: CR/LF/TAB become one
+   space each, hostile and zero-width standalone clusters are dropped,
+   everything else (including combining marks and ZWJ emoji) is kept
+   as whole graphemes. This is the form labels/values must use. */
+pub fn sanitize_text(s: String) -> String {
+  /* Linear-time builder: hostile inputs can be arbitrarily large
+     (unbounded paste), so per-grapheme string concatenation (which
+     would be quadratic) must not be used here. */
+  var out = Bytes.empty()
+  for span in grapheme_iter(s) {
+    let cluster = s.slice(span.start, span.end)
+    let first = s.byte_at(span.start)
+    if first == 9u8 || first == 10u8 || first == 13u8 {
+      out.push(32u8)
+      continue
+    }
+    let clean = clean_cluster(cluster)
+    var i = 0usize
+    while i < clean.len() {
+      out.push(clean.byte_at(i))
+      i += 1usize
+    }
+  }
+  String.from_bytes(out)
+}
+
+/* Sanitize raw bytes: invalid UTF-8 bytes become U+FFFD, then the same
+   rules as sanitize_text apply. Byte-oriented hostile input (for example
+   a pasted or network-supplied label) cannot smuggle escape sequences. */
+pub fn sanitize_bytes(ref data: Bytes) -> String {
+  var raw = Bytes.empty()
+  var pos = 0usize
+  while pos < data.len() {
+    let d = decode_utf8_at(data, pos)
+    if d.valid && d.len > 0usize {
+      var i = 0usize
+      while i < d.len && pos + i < data.len() {
+        raw.push(data[pos + i])
+        i += 1usize
+      }
+      pos += d.len
+    } else {
+      raw.extend(Bytes.from_string("\u{fffd}"))
+      pos += 1usize
+    }
+  }
+  sanitize_text(String.from_bytes(raw))
+}
+
+/* Terminal display width (cells) of the sanitized form of s. */
+pub fn display_width(s: String) -> USize { str_width(sanitize_text(s)) }
+
+/* Longest sanitized prefix of s fitting in max_cols cells; a grapheme
+   that would straddle the edge is dropped entirely. */
+pub fn fit_text(s: String, max_cols: USize) -> String {
+  if max_cols == 0usize { return "" }
+  let clean = sanitize_text(s)
+  var used = 0usize
+  var out = ""
+  for span in grapheme_iter(clean) {
+    let cluster = clean.slice(span.start, span.end)
+    let w = str_width(cluster)
+    if w == 0usize { continue }
+    if w > max_cols - used { break }
+    out = out + cluster
+    used += w
+  }
+  out
+}
+
+/* fit_text with a trailing ellipsis when anything was dropped. */
+pub fn ellipsis_text(s: String, max_cols: USize) -> String {
+  if max_cols == 0usize { return "" }
+  let clean = sanitize_text(s)
+  if str_width(clean) <= max_cols { return clean }
+  if max_cols == 1usize { return "…" }
+  let head = fit_text(clean, max_cols - 1usize)
+  head + "…"
+}
+
+/* ------------------------------------------------------------------ */
+/* Cell buffer                                                         */
+/* ------------------------------------------------------------------ */
+
+pub struct TermCell {
+  pub text: String
+  pub width: USize
+  pub cont: Bool
+  pub style: TermStyle
+}
+
+impl TermCell {
+  pub fn blank(style: TermStyle) -> TermCell {
+    TermCell(text: " ", width: 1usize, cont: false, style: style)
+  }
+
+  pub fn same_as(ref self, ref other: TermCell) -> Bool {
+    self.text == other.text && self.width == other.width && self.cont == other.cont
+      && self.style.same_as(other.style)
+  }
+
+  pub fn is_default_blank(ref self) -> Bool {
+    !self.cont && self.width == 1usize && self.text == " " && self.style.is_default()
+  }
+}
+
+pub struct TermBuffer {
+  pub cols: USize
+  pub rows: USize
+  pub cells: List[TermCell]
+  pub cursor_x: USize
+  pub cursor_y: USize
+  pub cursor_visible: Bool
+}
+
+impl TermBuffer {
+  /* Sizes are clamped to [1, TERM_MAX_COLS] x [1, TERM_MAX_ROWS]. */
+  pub fn new(cols: USize, rows: USize) -> TermBuffer {
+    TermBuffer.with_style(cols, rows, TermStyle.standard())
+  }
+
+  pub fn with_style(cols: USize, rows: USize, style: TermStyle) -> TermBuffer {
+    let c = clamp_usize(cols, 1usize, TERM_MAX_COLS)
+    let r = clamp_usize(rows, 1usize, TERM_MAX_ROWS)
+    var cells: List[TermCell] = List.with_capacity(c * r)
+    var i = 0usize
+    while i < c * r {
+      cells.push(TermCell.blank(style))
+      i += 1usize
+    }
+    TermBuffer(cols: c, rows: r, cells: cells, cursor_x: 0usize, cursor_y: 0usize,
+      cursor_visible: true)
+  }
+
+  pub fn snapshot(ref self) -> TermBuffer {
+    var cells: List[TermCell] = List.with_capacity(self.cells.len())
+    var i = 0usize
+    while i < self.cells.len() {
+      cells.push(self.cells[i])
+      i += 1usize
+    }
+    TermBuffer(cols: self.cols, rows: self.rows, cells: cells,
+      cursor_x: self.cursor_x, cursor_y: self.cursor_y, cursor_visible: self.cursor_visible)
+  }
+
+  pub fn in_bounds(ref self, x: USize, y: USize) -> Bool { x < self.cols && y < self.rows }
+
+  fn index_of(ref self, x: USize, y: USize) -> USize { y * self.cols + x }
+
+  pub fn cell(ref self, x: USize, y: USize) -> Option[TermCell] {
+    if !self.in_bounds(x, y) { return Option.none }
+    Option.some(self.cells[self.index_of(x, y)])
+  }
+
+  pub fn cell_text(ref self, x: USize, y: USize) -> String {
+    match self.cell(x, y) {
+      .some(c) { c.text }
+      .none { "" }
+    }
+  }
+
+  pub fn is_continuation(ref self, x: USize, y: USize) -> Bool {
+    match self.cell(x, y) {
+      .some(c) { c.cont }
+      .none { false }
+    }
+  }
+
+  pub fn set_cursor(inout self, x: USize, y: USize, visible: Bool) -> Unit {
+    self.cursor_x = clamp_usize(x, 0usize, self.cols - 1usize)
+    self.cursor_y = clamp_usize(y, 0usize, self.rows - 1usize)
+    self.cursor_visible = visible
+  }
+
+  pub fn clear(inout self, style: TermStyle) -> Unit {
+    var i = 0usize
+    while i < self.cells.len() {
+      self.cells[i] = TermCell.blank(style)
+      i += 1usize
+    }
+  }
+
+  /* Blank a wide grapheme touching index i (head or continuation) so no
+     orphan continuation cells survive a partial overwrite. */
+  fn clear_wide_at(inout self, i: USize) -> Unit {
+    if i >= self.cells.len() { return }
+    let cell = self.cells[i]
+    if cell.cont {
+      var head = i
+      while head > 0usize && self.cells[head].cont { head -= 1usize }
+      let style = self.cells[head].style
+      var k = head
+      while k <= i {
+        self.cells[k] = TermCell.blank(style)
+        k += 1usize
+      }
+      return
+    }
+    if cell.width > 1usize {
+      var k = i + 1usize
+      let stop = i + cell.width
+      while k < stop && k < self.cells.len() {
+        self.cells[k] = TermCell.blank(cell.style)
+        k += 1usize
+      }
+      self.cells[i] = TermCell.blank(cell.style)
+    }
+  }
+
+  /* Place one already-cleaned cluster. Returns cells consumed (0 when it
+     does not fit; the caller decides whether to wrap or drop). */
+  fn put_cluster(inout self, x: USize, y: USize, cluster: String, style: TermStyle) -> USize {
+    if !self.in_bounds(x, y) { return 0usize }
+    let w = str_width(cluster)
+    if w == 0usize { return 0usize }
+    if x + w > self.cols { return 0usize }
+    let i = self.index_of(x, y)
+    self.clear_wide_at(i)
+    if w > 1usize {
+      var k = 1usize
+      while k < w {
+        self.clear_wide_at(i + k)
+        k += 1usize
+      }
+    }
+    self.cells[i] = TermCell(text: cluster, width: w, cont: false, style: style)
+    var k = 1usize
+    while k < w {
+      self.cells[i + k] = TermCell(text: "", width: 0usize, cont: true, style: style)
+      k += 1usize
+    }
+    w
+  }
+
+  fn put_blank(inout self, x: USize, y: USize, style: TermStyle) -> Unit {
+    if !self.in_bounds(x, y) { return }
+    let i = self.index_of(x, y)
+    self.clear_wide_at(i)
+    self.cells[i] = TermCell.blank(style)
+  }
+
+  /* Write a cell directly (single grapheme; hostile text is sanitized
+     first, so this is as safe as write_text). Returns false out of bounds
+     or when the grapheme does not fit on the row. */
+  pub fn set_cell(inout self, x: USize, y: USize, text: String, style: TermStyle) -> Bool {
+    let clean = clean_cluster(sanitize_text(text))
+    if clean.is_empty() { return false }
+    self.put_cluster(x, y, clean, style) > 0usize
+  }
+
+  /* Write text starting at (x, y) on one logical line. LF moves to the
+     start of the next row, CR to column x's left margin (the start
+     column given here), TAB advances to the next multiple-of-8 stop.
+     Does not wrap: a grapheme that does not fit is dropped and the rest
+     of the row is left untouched. Returns the (x, y) after the text. */
+  pub fn write_text(inout self, x: USize, y: USize, text: String, style: TermStyle) -> (USize, USize) {
+    var cx = x
+    var cy = y
+    for span in grapheme_iter(text) {
+      let cluster = text.slice(span.start, span.end)
+      let first = text.byte_at(span.start)
+      if first == 10u8 {
+        cx = x
+        cy += 1usize
+        continue
+      }
+      if first == 13u8 {
+        cx = x
+        continue
+      }
+      if first == 9u8 {
+        let next = cx + (8usize - (cx % 8usize))
+        if next > self.cols { cx = self.cols } else { cx = next }
+        continue
+      }
+      let clean = clean_cluster(cluster)
+      if clean.is_empty() { continue }
+      if cy >= self.rows { break }
+      let used = self.put_cluster(cx, cy, clean, style)
+      if used == 0usize {
+        if cx < self.cols && str_width(clean) == 1usize {
+          /* Single-width at the edge cannot happen (put_cluster only
+             refuses past the last column); keep scanning harmlessly. */
+          cx += 1usize
+          continue
+        }
+        break
+      }
+      cx += used
+    }
+    (cx, cy)
+  }
+
+  /* Grapheme-wrap text into the (x, y, max_w, max_h) area. A wide
+     grapheme that does not fit the remaining row moves to the next row
+     (the gap is blanked with `style`); a grapheme wider than max_w is
+     skipped. Returns the number of rows used (0 when clipped away). */
+  pub fn write_wrapped(inout self, x: USize, y: USize, max_w: USize, max_h: USize, text: String, style: TermStyle) -> USize {
+    if max_w == 0usize || max_h == 0usize || y >= self.rows { return 0usize }
+    var cx = x
+    var cy = y
+    var rows_used = 1usize
+    for span in grapheme_iter(text) {
+      let cluster = text.slice(span.start, span.end)
+      let first = text.byte_at(span.start)
+      if first == 10u8 || first == 13u8 {
+        if first == 10u8 {
+          cx = x
+          cy += 1usize
+          rows_used += 1usize
+          if cy >= y + max_h || cy >= self.rows { return rows_used - 1usize }
+        } else {
+          cx = x
+        }
+        continue
+      }
+      if first == 9u8 {
+        cx += 1usize
+        continue
+      }
+      let clean = clean_cluster(cluster)
+      if clean.is_empty() { continue }
+      let w = str_width(clean)
+      if w > max_w { continue }
+      if cx + w > x + max_w || cx + w > self.cols {
+        var bx = cx
+        while bx < x + max_w && bx < self.cols {
+          self.put_blank(bx, cy, style)
+          bx += 1usize
+        }
+        cx = x
+        cy += 1usize
+        rows_used += 1usize
+        if cy >= y + max_h || cy >= self.rows { return rows_used - 1usize }
+      }
+      let used = self.put_cluster(cx, cy, clean, style)
+      if used > 0usize { cx += used }
+    }
+    if cy >= y + max_h { return max_h }
+    rows_used
+  }
+
+  pub fn fill_rect(inout self, x: USize, y: USize, w: USize, h: USize, style: TermStyle) -> Unit {
+    var dy = 0usize
+    while dy < h {
+      var dx = 0usize
+      while dx < w {
+        self.put_blank(x + dx, y + dy, style)
+        dx += 1usize
+      }
+      dy += 1usize
+    }
+  }
+
+  pub fn hline(inout self, x: USize, y: USize, len: USize, style: TermStyle) -> Unit {
+    self.fill_rect(x, y, len, 1usize, style)
+  }
+
+  /* Border box with ─ │ ┌ ┐ └ ┘. Degenerate 1- or 2-cell boxes shrink
+     to the cells that exist instead of failing. */
+  pub fn draw_box(inout self, x: USize, y: USize, w: USize, h: USize, style: TermStyle) -> Unit {
+    if w == 0usize || h == 0usize { return }
+    var dx = 0usize
+    while dx < w {
+      let _ = self.put_cluster(x + dx, y, "─", style)
+      if h > 1usize { let _ = self.put_cluster(x + dx, y + h - 1usize, "─", style) }
+      dx += 1usize
+    }
+    var dy = 0usize
+    while dy < h {
+      let _ = self.put_cluster(x, y + dy, "│", style)
+      if w > 1usize { let _ = self.put_cluster(x + w - 1usize, y + dy, "│", style) }
+      dy += 1usize
+    }
+    let _ = self.put_cluster(x, y, "┌", style)
+    if w > 1usize { let _ = self.put_cluster(x + w - 1usize, y, "┐", style) }
+    if h > 1usize {
+      let _ = self.put_cluster(x, y + h - 1usize, "└", style)
+      if w > 1usize { let _ = self.put_cluster(x + w - 1usize, y + h - 1usize, "┘", style) }
+    }
+  }
+
+  pub fn draw_box_titled(inout self, x: USize, y: USize, w: USize, h: USize, style: TermStyle, title: String, title_style: TermStyle) -> Unit {
+    self.draw_box(x, y, w, h, style)
+    if w > 4usize && h > 2usize {
+      let label = ellipsis_text(title, w - 4usize)
+      if !label.is_empty() { let _ = self.write_text(x + 2usize, y, label, title_style) }
+    }
+  }
+
+  /* Head cells only (continuations contribute nothing), trailing blanks
+     trimmed. Suitable for tests and headless snapshots. */
+  pub fn row_text(ref self, y: USize) -> String {
+    if y >= self.rows { return "" }
+    var out = ""
+    var x = 0usize
+    while x < self.cols {
+      let c = self.cells[self.index_of(x, y)]
+      if !c.cont { out = out + c.text }
+      x += 1usize
+    }
+    while out.ends_with(" ") {
+      out = out.slice(0usize, out.len() - 1usize)
+    }
+    out
+  }
+
+  pub fn plain_text(ref self) -> String {
+    var out = ""
+    var y = 0usize
+    while y < self.rows {
+      if y > 0usize { out = out + "\n" }
+      out = out + self.row_text(y)
+      y += 1usize
+    }
+    out
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Focus                                                               */
+/* ------------------------------------------------------------------ */
+
+/* Frame-based focus ring, mirroring sweat_ui.input.InputState: call
+   begin_frame, register_focus for each enabled control in draw order,
+   then end_frame to drop ids that vanished. The previously focused id
+   is kept when it is still registered; otherwise the first registered
+   control takes focus. Id 0 is never focusable. */
+pub struct TermFocus {
+  pub order: List[U32]
+  pub current: U32
+}
+
+impl TermFocus {
+  pub fn new() -> TermFocus {
+    TermFocus(order: List.empty(), current: 0u32)
+  }
+
+  pub fn begin_frame(inout self) -> Unit {
+    self.order = List.empty()
+  }
+
+  pub fn register(inout self, id: U32) -> Unit {
+    if id == 0u32 { return }
+    var i = 0usize
+    while i < self.order.len() {
+      if self.order[i] == id { return }
+      i += 1usize
+    }
+    self.order.push(id)
+  }
+
+  pub fn end_frame(inout self) -> Unit {
+    if self.order.is_empty() {
+      self.current = 0u32
+      return
+    }
+    var i = 0usize
+    while i < self.order.len() {
+      if self.order[i] == self.current { return }
+      i += 1usize
+    }
+    self.current = self.order[0usize]
+  }
+
+  pub fn is_focused(ref self, id: U32) -> Bool { id != 0u32 && self.current == id }
+
+  pub fn focused_index(ref self) -> Option[USize] {
+    var i = 0usize
+    while i < self.order.len() {
+      if self.order[i] == self.current { return Option.some(i) }
+      i += 1usize
+    }
+    Option.none
+  }
+
+  pub fn focus(inout self, id: U32) -> Bool {
+    if id == 0u32 { return false }
+    var i = 0usize
+    while i < self.order.len() {
+      if self.order[i] == id {
+        self.current = id
+        return true
+      }
+      i += 1usize
+    }
+    false
+  }
+
+  pub fn focus_next(inout self) -> U32 {
+    if self.order.is_empty() {
+      self.current = 0u32
+      return 0u32
+    }
+    match self.focused_index() {
+      .some(i) {
+        let nxt = (i + 1usize) % self.order.len()
+        self.current = self.order[nxt]
+      }
+      .none { self.current = self.order[0usize] }
+    }
+    self.current
+  }
+
+  pub fn focus_prev(inout self) -> U32 {
+    if self.order.is_empty() {
+      self.current = 0u32
+      return 0u32
+    }
+    match self.focused_index() {
+      .some(i) {
+        var prv = self.order.len() - 1usize
+        if i > 0usize { prv = i - 1usize }
+        self.current = self.order[prv]
+      }
+      .none { self.current = self.order[self.order.len() - 1usize] }
+    }
+    self.current
+  }
+
+  /* Tab/BackTab move focus. Returns true when the key was consumed. */
+  pub fn handle_key(inout self, key: TermKey) -> Bool {
+    match key {
+      .tab { let _ = self.focus_next(); true }
+      .backtab { let _ = self.focus_prev(); true }
+      _ { false }
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Keys                                                                */
+/* ------------------------------------------------------------------ */
+
+pub enum TermKey {
+  ch(text: String)
+  enter
+  escape
+  tab
+  backtab
+  backspace
+  delete
+  left
+  right
+  up
+  down
+  home
+  end
+  page_up
+  page_down
+  insert
+  function(n: Int)
+  ctrl(letter: String)
+  alt_ch(text: String)
+  mouse(col: Int, row: Int, button: Int, pressed: Bool)
+  paste(text: String)
+  resize(cols: Int, rows: Int)
+  unknown
+}
+
+pub enum TermIntent {
+  none
+  submit
+  cancel
+  focus_next
+  focus_prev
+  backspace
+  delete
+  left
+  right
+  up
+  down
+  home
+  end
+  page_up
+  page_down
+  ch(text: String)
+  paste(text: String)
+  ctrl(letter: String)
+  alt_ch(text: String)
+  mouse(col: Int, row: Int, button: Int, pressed: Bool)
+  resize(cols: Int, rows: Int)
+  other
+}
+
+pub fn intent_of(key: TermKey) -> TermIntent {
+  match key {
+    .ch(text: t) { TermIntent.ch(text: t) }
+    .enter { TermIntent.submit }
+    .escape { TermIntent.cancel }
+    .tab { TermIntent.focus_next }
+    .backtab { TermIntent.focus_prev }
+    .backspace { TermIntent.backspace }
+    .delete { TermIntent.delete }
+    .left { TermIntent.left }
+    .right { TermIntent.right }
+    .up { TermIntent.up }
+    .down { TermIntent.down }
+    .home { TermIntent.home }
+    .end { TermIntent.end }
+    .page_up { TermIntent.page_up }
+    .page_down { TermIntent.page_down }
+    .insert { TermIntent.other }
+    .function(n: picked) { let _ = picked; TermIntent.other }
+    .ctrl(letter: l) { TermIntent.ctrl(letter: l) }
+    .alt_ch(text: t) { TermIntent.alt_ch(text: t) }
+    .mouse(col: c, row: r, button: b, pressed: p) { TermIntent.mouse(col: c, row: r, button: b, pressed: p) }
+    .paste(text: t) { TermIntent.paste(text: t) }
+    .resize(cols: c, rows: r) { TermIntent.resize(cols: c, rows: r) }
+    .unknown { TermIntent.other }
+  }
+}
+
+pub struct TermKeyDecode {
+  pub key: TermKey
+  pub consumed: USize
+  pub incomplete: Bool
+}
+
+fn key_unknown(consumed: USize) -> TermKeyDecode {
+  TermKeyDecode(key: TermKey.unknown, consumed: consumed, incomplete: false)
+}
+
+fn key_incomplete() -> TermKeyDecode {
+  TermKeyDecode(key: TermKey.unknown, consumed: 0usize, incomplete: true)
+}
+
+fn bytes_slice_string(ref data: Bytes, start: USize, end: USize) -> String {
+  var out = Bytes.empty()
+  var i = start
+  while i < end && i < data.len() {
+    out.push(data[i])
+    i += 1usize
+  }
+  String.from_bytes(out)
+}
+
+fn parse_uint_prefix(s: String) -> Int {
+  var v = 0
+  var i = 0usize
+  var any = false
+  while i < s.len() {
+    let b = s.byte_at(i)
+    if b < 48u8 || b > 57u8 { break }
+    any = true
+    /* Saturate far beyond any real coordinate so hostile parameter
+       floods cannot overflow checked Int arithmetic. */
+    if v <= 1000000 { v = v * 10 + to_int(b - 48u8) }
+    i += 1usize
+  }
+  if any { v } else { -1 }
+}
+
+fn parse_uint_at(s: String, start: USize) -> Int {
+  if start >= s.len() { return -1 }
+  parse_uint_prefix(s.slice(start, s.len()))
+}
+
+fn fn_number(params: String) -> TermKey {
+  let n = parse_uint_prefix(params)
+  if n == 11 { return TermKey.function(n: 1) }
+  if n == 12 { return TermKey.function(n: 2) }
+  if n == 13 { return TermKey.function(n: 3) }
+  if n == 14 { return TermKey.function(n: 4) }
+  if n == 15 { return TermKey.function(n: 5) }
+  if n == 17 { return TermKey.function(n: 6) }
+  if n == 18 { return TermKey.function(n: 7) }
+  if n == 19 { return TermKey.function(n: 8) }
+  if n == 20 { return TermKey.function(n: 9) }
+  if n == 21 { return TermKey.function(n: 10) }
+  if n == 23 { return TermKey.function(n: 11) }
+  if n == 24 { return TermKey.function(n: 12) }
+  TermKey.unknown
+}
+
+fn find_bytes(ref data: Bytes, needle: String, from: USize) -> Option[USize] {
+  let n = needle.len()
+  if n == 0usize || data.len() < n { return Option.none }
+  var i = from
+  while i + n <= data.len() {
+    var j = 0usize
+    var ok = true
+    while j < n {
+      if data[i + j] != needle.byte_at(j) {
+        ok = false
+        break
+      }
+      j += 1usize
+    }
+    if ok { return Option.some(i) }
+    i += 1usize
+  }
+  Option.none
+}
+
+fn utf8_expected(lead: U8) -> USize {
+  if lead >= 240u8 { return 4usize }
+  if lead >= 224u8 { return 3usize }
+  if lead >= 192u8 { return 2usize }
+  1usize
+}
+
+/* Decode one key event from the front of `data`. When the bytes end in
+   the middle of a sequence (lone ESC, partial CSI/OSC/UTF-8, unterminated
+   bracketed paste), returns incomplete=true with consumed=0 so a stream
+   reader can wait for more bytes. Modifier parameters on CSI keys (for
+   example ESC[1;5A) keep the base key; this is documented, not parsed. */
+pub fn decode_key(ref data: Bytes) -> TermKeyDecode { decode_key_ex(data, false) }
+
+/* As decode_key, but a trailing partial sequence is flushed: a lone ESC
+   becomes Escape, partial CSI/OSC becomes Unknown consuming the rest. */
+pub fn decode_key_flush(ref data: Bytes) -> TermKeyDecode { decode_key_ex(data, true) }
+
+fn decode_escape(ref data: Bytes, force: Bool) -> TermKeyDecode {
+  let n = data.len()
+  if n < 2usize {
+    if force { return TermKeyDecode(key: TermKey.escape, consumed: 1usize, incomplete: false) }
+    return key_incomplete()
+  }
+  let b2 = data[1usize]
+  if b2 == 91u8 {
+    return decode_csi(data, force)
+  }
+  if b2 == 93u8 {
+    return decode_osc(data, force)
+  }
+  if b2 == 79u8 {
+    if n < 3usize {
+      if force { return key_unknown(n) }
+      return key_incomplete()
+    }
+    let b3 = data[2usize]
+    var key = TermKey.unknown
+    if b3 == 65u8 { key = TermKey.up }
+    else if b3 == 66u8 { key = TermKey.down }
+    else if b3 == 67u8 { key = TermKey.right }
+    else if b3 == 68u8 { key = TermKey.left }
+    else if b3 == 72u8 { key = TermKey.home }
+    else if b3 == 70u8 { key = TermKey.end }
+    else if b3 == 80u8 { key = TermKey.function(n: 1) }
+    else if b3 == 81u8 { key = TermKey.function(n: 2) }
+    else if b3 == 82u8 { key = TermKey.function(n: 3) }
+    else if b3 == 83u8 { key = TermKey.function(n: 4) }
+    return TermKeyDecode(key: key, consumed: 3usize, incomplete: false)
+  }
+  if b2 == ESC_BYTE {
+    return TermKeyDecode(key: TermKey.escape, consumed: 1usize, incomplete: false)
+  }
+  if b2 == 13u8 || b2 == 10u8 {
+    return TermKeyDecode(key: TermKey.alt_ch(text: "\r"), consumed: 2usize, incomplete: false)
+  }
+  if b2 < 32u8 || b2 == 127u8 {
+    return key_unknown(2usize)
+  }
+  let d = decode_utf8_at(data, 1usize)
+  if d.valid && d.len > 0usize {
+    let text = char_to_utf8(d.cp)
+    return TermKeyDecode(key: TermKey.alt_ch(text: text), consumed: 1usize + d.len, incomplete: false)
+  }
+  if !force && utf8_expected(b2) > n - 1usize { return key_incomplete() }
+  key_unknown(2usize)
+}
+
+fn decode_osc(ref data: Bytes, force: Bool) -> TermKeyDecode {
+  let n = data.len()
+  var i = 2usize
+  while i < n {
+    let b = data[i]
+    if b == 7u8 {
+      return key_unknown(i + 1usize)
+    }
+    if b == ESC_BYTE {
+      if i + 1usize < n && data[i + 1usize] == 92u8 {
+        return key_unknown(i + 2usize)
+      }
+      if i + 1usize >= n && !force { return key_incomplete() }
+    }
+    i += 1usize
+  }
+  if force { return key_unknown(n) }
+  key_incomplete()
+}
+
+fn decode_csi(ref data: Bytes, force: Bool) -> TermKeyDecode {
+  let n = data.len()
+  var i = 2usize
+  while i < n {
+    let b = data[i]
+    if b >= 48u8 && b <= 63u8 {
+      i += 1usize
+      continue
+    }
+    if b >= 32u8 && b <= 47u8 {
+      i += 1usize
+      continue
+    }
+    if b >= 64u8 && b <= 126u8 {
+      let params = bytes_slice_string(data, 2usize, i)
+      let fin = b
+      let total = i + 1usize
+      if params == "200" && fin == 126u8 {
+        return decode_paste(data, force, total)
+      }
+      if params.starts_with("<") && (fin == 77u8 || fin == 109u8) {
+        let body = params.slice(1usize, params.len())
+        let first = parse_uint_prefix(body)
+        let bcol = body.index_of(";")
+        var key = TermKey.unknown
+        match bcol {
+          .some(sep) {
+            let rest = body.slice(sep + 1usize, body.len())
+            let crow = parse_uint_prefix(rest)
+            let scol = rest.index_of(";")
+            match scol {
+              .some(sep2) {
+                let cbtn = parse_uint_prefix(rest.slice(sep2 + 1usize, rest.len()))
+                if first >= 0 && crow >= 0 && cbtn >= 0 {
+                  key = TermKey.mouse(col: crow - 1, row: cbtn - 1, button: first, pressed: fin == 77u8)
+                }
+              }
+              .none { key = TermKey.unknown }
+            }
+          }
+          .none { key = TermKey.unknown }
+        }
+        return TermKeyDecode(key: key, consumed: total, incomplete: false)
+      }
+      var key = TermKey.unknown
+      if fin == 65u8 { key = TermKey.up }
+      else if fin == 66u8 { key = TermKey.down }
+      else if fin == 67u8 { key = TermKey.right }
+      else if fin == 68u8 { key = TermKey.left }
+      else if fin == 72u8 { key = TermKey.home }
+      else if fin == 70u8 { key = TermKey.end }
+      else if fin == 90u8 { key = TermKey.backtab }
+      else if fin == 126u8 {
+        let p = parse_uint_prefix(params)
+        if p == 1 || p == 7 { key = TermKey.home }
+        else if p == 2 { key = TermKey.insert }
+        else if p == 3 { key = TermKey.delete }
+        else if p == 4 || p == 8 { key = TermKey.end }
+        else if p == 5 { key = TermKey.page_up }
+        else if p == 6 { key = TermKey.page_down }
+        else { key = fn_number(params) }
+      } else if fin == 80u8 && params == "1" { key = TermKey.function(n: 1) }
+      return TermKeyDecode(key: key, consumed: total, incomplete: false)
+    }
+    if force { return key_unknown(i) }
+    return key_incomplete()
+  }
+  if force { return key_unknown(n) }
+  key_incomplete()
+}
+
+fn decode_paste(ref data: Bytes, force: Bool, start: USize) -> TermKeyDecode {
+  let terminator = String.from_byte(ESC_BYTE) + "[201~"
+  match find_bytes(data, terminator, start) {
+    .some(at) {
+      let raw = bytes_slice_string(data, start, at)
+      let text = sanitize_text(raw)
+      return TermKeyDecode(key: TermKey.paste(text: text), consumed: at + terminator.len(), incomplete: false)
+    }
+    .none {
+      if force {
+        let raw = bytes_slice_string(data, start, data.len())
+        let text = sanitize_text(raw)
+        return TermKeyDecode(key: TermKey.paste(text: text), consumed: data.len(), incomplete: false)
+      }
+      return key_incomplete()
+    }
+  }
+}
+
+fn decode_key_ex(ref data: Bytes, force: Bool) -> TermKeyDecode {
+  if data.is_empty() { return key_unknown(0usize) }
+  let b = data[0usize]
+  if b == ESC_BYTE { return decode_escape(data, force) }
+  if b == 13u8 || b == 10u8 {
+    return TermKeyDecode(key: TermKey.enter, consumed: 1usize, incomplete: false)
+  }
+  if b == 9u8 {
+    return TermKeyDecode(key: TermKey.tab, consumed: 1usize, incomplete: false)
+  }
+  if b == 127u8 || b == 8u8 {
+    return TermKeyDecode(key: TermKey.backspace, consumed: 1usize, incomplete: false)
+  }
+  if b >= 1u8 && b <= 26u8 {
+    let letter = String.from_byte(96u8 + b)
+    return TermKeyDecode(key: TermKey.ctrl(letter: letter), consumed: 1usize, incomplete: false)
+  }
+  if b < 32u8 { return key_unknown(1usize) }
+  let d = decode_utf8_at(data, 0usize)
+  if d.valid && d.len > 0usize {
+    let text = char_to_utf8(d.cp)
+    return TermKeyDecode(key: TermKey.ch(text: text), consumed: d.len, incomplete: false)
+  }
+  if !force && b >= 192u8 && utf8_expected(b) > data.len() { return key_incomplete() }
+  key_unknown(1usize)
+}
+
+/* Decode every complete event in `data`; a trailing partial sequence is
+   left undecided (flush with decode_key_flush if the stream is dry). */
+pub fn decode_keys(ref data: Bytes) -> List[TermKey] {
+  var out: List[TermKey] = List.empty()
+  var rest = data
+  loop {
+    if rest.is_empty() { break }
+    let d = decode_key_ex(rest, false)
+    if d.incomplete || d.consumed == 0usize { break }
+    out.push(d.key)
+    var next = Bytes.empty()
+    var i = d.consumed
+    while i < rest.len() {
+      next.push(rest[i])
+      i += 1usize
+    }
+    rest = next
+  }
+  out
+}
+
+/* ------------------------------------------------------------------ */
+/* Diff renderer                                                       */
+/* ------------------------------------------------------------------ */
+
+fn emit_byte(inout out: Bytes, b: U8) -> Unit { out.push(b) }
+
+fn emit_str(inout out: Bytes, s: String) -> Unit {
+  var i = 0usize
+  while i < s.len() {
+    out.push(s.byte_at(i))
+    i += 1usize
+  }
+}
+
+fn emit_csi_pos(inout out: Bytes, row: USize, col: USize) -> Unit {
+  emit_byte(inout out, ESC_BYTE)
+  emit_byte(inout out, 91u8)
+  out.push_int(to_int(row) + 1)
+  emit_byte(inout out, 59u8)
+  out.push_int(to_int(col) + 1)
+  emit_byte(inout out, 72u8)
+}
+
+fn emit_sgr(inout out: Bytes, style: TermStyle) -> Unit {
+  emit_byte(inout out, ESC_BYTE)
+  emit_byte(inout out, 91u8)
+  emit_str(inout out, "0")
+  if style.bold { emit_str(inout out, ";1") }
+  if style.dim { emit_str(inout out, ";2") }
+  if style.underline { emit_str(inout out, ";4") }
+  if style.reverse { emit_str(inout out, ";7") }
+  if style.fg.a > 0u8 {
+    emit_str(inout out, ";38;2;{to_int(style.fg.r)};{to_int(style.fg.g)};{to_int(style.fg.b)}")
+  }
+  if style.bg.a > 0u8 {
+    emit_str(inout out, ";48;2;{to_int(style.bg.r)};{to_int(style.bg.g)};{to_int(style.bg.b)}")
+  }
+  emit_byte(inout out, 109u8)
+}
+
+/* Sanitized text for one head cell at emit time (defense in depth). */
+fn emit_cell_text(cell: TermCell) -> String {
+  let clean = sanitize_text(cell.text)
+  if clean.is_empty() { return " " }
+  clean
+}
+
+pub struct TermRenderer {
+  pub front: TermBuffer
+  pub started: Bool
+  pub cursor_x: USize
+  pub cursor_y: USize
+  pub cursor_visible: Bool
+}
+
+impl TermRenderer {
+  pub fn new() -> TermRenderer {
+    TermRenderer(front: TermBuffer.new(1usize, 1usize), started: false,
+      cursor_x: 0usize, cursor_y: 0usize, cursor_visible: true)
+  }
+
+  /* Force the next frame to be a full repaint (for example after the
+     terminal was resized or another program wrote to the screen). */
+  pub fn invalidate(inout self) -> Unit { self.started = false }
+
+  fn emit_run(inout self, back: TermBuffer, row: USize, first: USize, last: USize, inout out: Bytes, inout active: TermStyle) -> Unit {
+    emit_csi_pos(inout out, row, first)
+    var x = first
+    while x <= last {
+      let cell = back.cells[row * back.cols + x]
+      if !cell.cont {
+        if !cell.style.same_as(active) {
+          emit_sgr(inout out, cell.style)
+          active = cell.style
+        }
+        emit_str(inout out, emit_cell_text(cell))
+      }
+      x += 1usize
+    }
+  }
+
+  /* Append the bytes needed to show `back` to `out` (which is reused and
+     only ever appended to). Returns the number of bytes appended; an
+     unchanged frame appends none. Style state is always left reset. */
+  pub fn render(inout self, ref back: TermBuffer, inout out: Bytes) -> USize {
+    let before = out.len()
+    let full = !self.started || self.front.cols != back.cols || self.front.rows != back.rows
+    var active = TermStyle.standard()
+    var emitted = false
+    if full {
+      emit_byte(inout out, ESC_BYTE)
+      emit_str(inout out, "[?25l[H[2J")
+      emitted = true
+      var y = 0usize
+      while y < back.rows {
+        var last: Int = -1
+        var x = 0usize
+        while x < back.cols {
+          let c = back.cells[y * back.cols + x]
+          if !(c.is_default_blank()) { last = to_int(x) }
+          x += 1usize
+        }
+        if last >= 0 {
+          self.emit_run(back, y, 0usize, to_usize(last), inout out, inout active)
+        }
+        y += 1usize
+      }
+    } else {
+      var y = 0usize
+      while y < back.rows {
+        var first: Int = -1
+        var last_changed: Int = -1
+        var last_content: Int = -1
+        var x = 0usize
+        while x < back.cols {
+          let i = y * back.cols + x
+          let now = back.cells[i]
+          if !now.same_as(self.front.cells[i]) {
+            if first < 0 { first = to_int(x) }
+            last_changed = to_int(x)
+          }
+          if !now.is_default_blank() { last_content = to_int(x) }
+          x += 1usize
+        }
+        if first >= 0 {
+          emitted = true
+          let f = to_usize(first)
+          if last_content >= first {
+            self.emit_run(back, y, f, to_usize(last_content), inout out, inout active)
+          } else {
+            emit_csi_pos(inout out, y, f)
+          }
+          if last_changed > last_content {
+            if !active.is_default() {
+              emit_sgr(inout out, TermStyle.standard())
+              active = TermStyle.standard()
+            }
+            emit_byte(inout out, ESC_BYTE)
+            emit_str(inout out, "[K")
+          }
+        }
+        y += 1usize
+      }
+    }
+    let cursor_moved = !self.started || full || self.cursor_x != back.cursor_x
+      || self.cursor_y != back.cursor_y || self.cursor_visible != back.cursor_visible
+    if emitted && !active.is_default() {
+      emit_sgr(inout out, TermStyle.standard())
+      active = TermStyle.standard()
+    }
+    if emitted || cursor_moved {
+      emit_csi_pos(inout out, back.cursor_y, back.cursor_x)
+      if back.cursor_visible {
+        emit_byte(inout out, ESC_BYTE)
+        emit_str(inout out, "[?25h")
+      } else {
+        emit_byte(inout out, ESC_BYTE)
+        emit_str(inout out, "[?25l")
+      }
+    }
+    self.front = back.snapshot()
+    self.started = true
+    self.cursor_x = back.cursor_x
+    self.cursor_y = back.cursor_y
+    self.cursor_visible = back.cursor_visible
+    out.len() - before
+  }
+}
+
+/* Convenience: allocate and return the diff bytes for one frame. */
+pub fn render_frame(inout renderer: TermRenderer, ref back: TermBuffer) -> Bytes {
+  var out = Bytes.empty()
+  let _ = renderer.render(back, inout out)
+  out
+}
+
+/* ------------------------------------------------------------------ */
+/* Tests                                                               */
+/* ------------------------------------------------------------------ */
+
+fn bytes_contain_seq(ref data: Bytes, needle: String) -> Bool {
+  match find_bytes(data, needle, 0usize) {
+    .some(_) { true }
+    .none { false }
+  }
+}
+
+fn plain_style() -> TermStyle {
+  TermStyle.plain(Color.rgb(220u8, 220u8, 220u8), Color.rgb(16u8, 16u8, 16u8))
+}
+
+test "sanitizer drops escape, OSC, C1 and bidi controls" {
+  let esc = String.from_byte(27u8)
+  let bel = String.from_byte(7u8)
+  let hostile = esc + "[31mRED" + esc + "[0m" + esc + "]8;;https://evil.example" + bel + "ok"
+    + "\u{9b}33m" + "\u{202e}rev" + "\u{0}nul" + "\u{7f}del"
+  let clean = sanitize_text(hostile)
+  assert clean == "[31mRED[0m]8;;https://evil.exampleok33mrevnuldel"
+  assert has_terminal_controls(hostile)
+  assert !has_terminal_controls(clean)
+  assert sanitize_text("a\tb\nc\rd") == "a b c d"
+  assert sanitize_text("plain") == "plain"
+  assert sanitize_bytes(Bytes.from_string(hostile)) == clean
+  var bad = Bytes.from_string("a")
+  bad.push(27u8)
+  bad.extend(Bytes.from_string("[31m"))
+  bad.push(255u8)
+  bad.extend(Bytes.from_string("b"))
+  assert sanitize_bytes(bad) == "a[31m�b"
+}
+
+test "wide graphemes occupy correct cells at both prescribed sizes" {
+  for dims in [(80usize, 24usize), (40usize, 12usize)] {
+    var buf = TermBuffer.new(dims.0, dims.1)
+    let st = plain_style()
+    let end = buf.write_text(0usize, 0usize, "a世界👩‍💻e\u{301}z", st)
+    assert end.0 == 9usize
+    assert buf.cell_text(0usize, 0usize) == "a"
+    assert buf.cell_text(1usize, 0usize) == "世"
+    assert buf.is_continuation(2usize, 0usize)
+    assert buf.cell_text(2usize, 0usize) == ""
+    assert buf.cell_text(3usize, 0usize) == "界"
+    assert buf.is_continuation(4usize, 0usize)
+    assert buf.cell_text(5usize, 0usize) == "👩‍💻"
+    assert buf.is_continuation(6usize, 0usize)
+    assert buf.cell_text(7usize, 0usize) == "e\u{301}"
+    assert buf.cell_text(8usize, 0usize) == "z"
+    assert buf.row_text(0usize) == "a世界👩‍💻e\u{301}z"
+    assert str_width(buf.row_text(0usize)) == 9usize
+    // A wide grapheme at the last column is dropped, never split.
+    let last_end = buf.write_text(dims.0 - 1usize, 1usize, "世", st)
+    assert last_end.0 == dims.0 - 1usize
+    assert buf.row_text(1usize) == ""
+  }
+  let tiny = TermBuffer.new(0usize, 0usize)
+  assert tiny.cols == 1usize && tiny.rows == 1usize
+  let huge = TermBuffer.new(99999usize, 99999usize)
+  assert huge.cols == TERM_MAX_COLS && huge.rows == TERM_MAX_ROWS
+}
+
+test "wrap respects width and clips vertically" {
+  var buf = TermBuffer.new(10usize, 3usize)
+  let st = plain_style()
+  let used = buf.write_wrapped(0usize, 0usize, 10usize, 3usize, "abcdefgh世界ij", st)
+  assert used == 2usize
+  assert buf.row_text(0usize) == "abcdefgh世"
+  assert buf.row_text(1usize) == "界ij"
+  var clipped_buf = TermBuffer.new(10usize, 3usize)
+  let clipped = clipped_buf.write_wrapped(0usize, 0usize, 4usize, 1usize, "abcdefgh", st)
+  assert clipped == 1usize
+  assert clipped_buf.row_text(0usize) == "abcd"
+  assert clipped_buf.row_text(1usize) == ""
+}
+
+test "unchanged frame writes no bytes and diffs are incremental" {
+  var buf = TermBuffer.new(80usize, 24usize)
+  let st = plain_style()
+  let _ = buf.write_text(0usize, 0usize, "Settings", st.with_bold(true))
+  buf.set_cursor(3usize, 0usize, true)
+  var renderer = TermRenderer.new()
+  var out = Bytes.empty()
+  let first = renderer.render(buf, inout out)
+  assert first > 0usize && out.len() == first
+  var again = Bytes.empty()
+  assert renderer.render(buf, inout again) == 0usize
+  assert again.is_empty()
+  let _ = buf.write_text(9usize, 0usize, "!", st)
+  let diff = renderer.render(buf, inout again)
+  assert diff > 0usize && diff < first
+  buf.set_cursor(10usize, 0usize, true)
+  var cur = Bytes.empty()
+  let cmoved = renderer.render(buf, inout cur)
+  assert cmoved > 0usize
+}
+
+test "encoder cannot be injected through hostile cells" {
+  let esc = String.from_byte(27u8)
+  var buf = TermBuffer.new(40usize, 12usize)
+  let st = plain_style()
+  let hostile = esc + "[31mPWNED" + esc + "]0;evil" + String.from_byte(7u8)
+  let _ = buf.write_text(0usize, 0usize, hostile, st)
+  assert buf.row_text(0usize).contains("PWNED")
+  assert !buf.row_text(0usize).contains(esc)
+  // Even a directly poked hostile cell is defused at emit time.
+  buf.cells[5usize] = TermCell(text: esc + "[31mX", width: 1usize, cont: false, style: st)
+  var renderer = TermRenderer.new()
+  let bytes = render_frame(inout renderer, buf)
+  assert !bytes_contain_seq(bytes, esc + "[31m")
+  assert !bytes_contain_seq(bytes, esc + "]")
+  assert !bytes_contain_seq(bytes, esc + "[0;evil")
+}
+
+test "key decoder handles arrows mouse paste and partial sequences" {
+  let esc = String.from_byte(27u8)
+  let raw = Bytes.from_string(esc + "[A" + esc + "[200~hel" + esc + "[201~" + esc + "[<0;3;2M" + "x" + esc + "[Z" + "\u{4e16}")
+  let keys = decode_keys(raw)
+  assert keys.len() == 6usize
+  match intent_of(keys[0usize]) {
+    .up { assert true }
+    _ { assert false }
+  }
+  match keys[1usize] {
+    .paste(text: t) { assert t == "hel" }
+    _ { assert false }
+  }
+  match keys[2usize] {
+    .mouse(col: c, row: r, button: b, pressed: p) { assert c == 2 && r == 1 && b == 0 && p }
+    _ { assert false }
+  }
+  match keys[3usize] {
+    .ch(text: t) { assert t == "x" }
+    _ { assert false }
+  }
+  match keys[4usize] {
+    .backtab { assert true }
+    _ { assert false }
+  }
+  match keys[5usize] {
+    .ch(text: t) { assert t == "世" }
+    _ { assert false }
+  }
+  let partial = Bytes.from_string(esc + "[")
+  let d = decode_key(partial)
+  assert d.incomplete && d.consumed == 0usize
+  let lone = Bytes.from_string(esc)
+  let flushed = decode_key_flush(lone)
+  match flushed.key {
+    .escape { assert flushed.consumed == 1usize }
+    _ { assert false }
+  }
+  let arrows = Bytes.from_string(esc + "[B" + esc + "OA" + "\r" + "\u{7f}" + String.from_byte(3u8))
+  let aks = decode_keys(arrows)
+  assert aks.len() == 5usize
+  match aks[4usize] {
+    .ctrl(letter: l) { assert l == "c" }
+    _ { assert false }
+  }
+}
+
+test "focus registration preserves selection across frames" {
+  var focus = TermFocus.new()
+  focus.begin_frame()
+  focus.register(10u32)
+  focus.register(20u32)
+  focus.register(20u32)
+  focus.register(0u32)
+  focus.end_frame()
+  assert focus.current == 10u32 && focus.order.len() == 2usize
+  assert focus.handle_key(TermKey.tab)
+  assert focus.current == 20u32
+  assert focus.handle_key(TermKey.backtab)
+  assert focus.current == 10u32
+  focus.begin_frame()
+  focus.register(20u32)
+  focus.register(30u32)
+  focus.end_frame()
+  assert focus.current == 20u32
+  focus.begin_frame()
+  focus.register(30u32)
+  focus.end_frame()
+  assert focus.current == 30u32
+  assert !focus.handle_key(TermKey.enter)
+}
+
+test "box and plain text snapshot at 40x12" {
+  var buf = TermBuffer.new(40usize, 12usize)
+  let theme = TermTheme.dark()
+  buf.clear(theme.normal())
+  buf.draw_box_titled(0usize, 0usize, 40usize, 12usize, theme.border(), "Settings", theme.title())
+  let _ = buf.write_text(2usize, 1usize, "Volume", theme.normal())
+  let plain = buf.plain_text()
+  assert plain.contains("┌─Settings─")
+  assert plain.contains("Volume")
+  assert plain.contains("└")
+  assert buf.row_text(12usize) == ""
+}

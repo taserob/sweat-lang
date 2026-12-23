@@ -1,0 +1,1399 @@
+module sweat_ui.desktop
+
+use std.rt (to_u32, to_i32, to_int, to_usize, to_u64)
+use std.env (var_opt)
+use std.os (poll_fd, POLLIN)
+use std.time (monotonic_ms)
+use std.unix (UnixStream)
+use std.wayland (
+  WlConnection, WlMessage, WlBufReader, WlBufWriter,
+  WL_DISPLAY_ID, WL_DISPLAY_ERROR, WL_REGISTRY_GLOBAL, WL_CALLBACK_DONE,
+  WL_BUFFER_RELEASE, WL_SURFACE_SET_BUFFER_SCALE,
+  WL_OUTPUT_SCALE, WL_OUTPUT_DONE,
+  XDG_WM_BASE_PING, XDG_SURFACE_CONFIGURE, XDG_TOPLEVEL_CONFIGURE, XDG_TOPLEVEL_CLOSE,
+  WL_SEAT_CAPABILITIES, WL_KEYBOARD_KEYMAP, WL_KEYBOARD_ENTER, WL_KEYBOARD_LEAVE,
+  WL_KEYBOARD_KEY, WL_KEYBOARD_MODIFIERS, WL_KEYBOARD_RELEASE,
+  WL_POINTER_RELEASE,
+  WL_POINTER_ENTER, WL_POINTER_LEAVE, WL_POINTER_MOTION, WL_POINTER_BUTTON, WL_POINTER_AXIS,
+  wl_fixed_to_f64, wl_close_fd, wl_read_keymap
+)
+use sweat_ui.app (UiApp)
+use sweat_ui.desktop_input (
+  DesktopEvent, desktop_event, apply_event, parse_toplevel_states, states_contain,
+  xkb_mods_to_sweat, xkb_caps_locked, key_text, suppress_ime_duplicate_text,
+  KeyRepeat, key_repeat_new, key_repeat_configure, key_repeat_press,
+  key_repeat_release, key_repeat_mods, key_repeat_focus, key_repeat_cancel,
+  key_repeat_cancel_for_ime, key_repeat_poll, key_repeat_until_ms,
+  TOPLEVEL_STATE_FULLSCREEN,
+  DESKTOP_EV_MOTION, DESKTOP_EV_DOWN, DESKTOP_EV_UP, DESKTOP_EV_AXIS, DESKTOP_EV_KEY,
+  DESKTOP_EV_RESIZE, DESKTOP_EV_CONFIGURE, DESKTOP_EV_CLOSE, DESKTOP_EV_SCALE,
+  DESKTOP_EV_FOCUS, DESKTOP_EV_BLUR, DESKTOP_EV_LEAVE, DESKTOP_EV_IME
+)
+use sweat_ui.desktop_buffer (DesktopBufferPool, physical_size, scale_scene)
+use sweat_ui.wayland_text_input (
+  TextInputV3, ti3_new, TI3_IFACE, TI3_CAUSE_OTHER,
+  TI3_HINT_NONE, TI3_HINT_HIDDEN_TEXT, TI3_HINT_SENSITIVE_DATA,
+  TI3_PURPOSE_NORMAL, TI3_PURPOSE_PASSWORD, TI3_MAX_SURROUNDING_BYTES,
+  ti3_clamp_i32, ti3_clamp_nonnegative_i32
+)
+use sweat_ui.edit (TextField, ImeRect)
+use sweat_ui.wayland_clipboard (
+  WaylandClipboard, wlclip_new, CLIP_IFACE_MANAGER, ClipCopy, ClipPaste, ClipPasteResult
+)
+
+/* Real Linux Wayland CPU window for a settings-style application.
+
+   Unlike UiApp.open (whose GuiWindow is headless on Linux), this
+   window owns a wl_surface + xdg_toplevel on a real compositor,
+   presents the UiApp CPU renderer through dedicated wl_shm buffers
+   (desktop_buffer) and translates compositor events into
+   DesktopEvent values plus UiApp input (desktop_input).
+
+   Typical loop:
+
+     var win = DesktopWindow.open_env("Settings", 640, 400)?
+     var app = UiApp.headless("Settings", 640, 400, Theme.dark())
+     while win.is_open() {
+       let events = win.pump_app(inout app, 16)?
+       let _ = events
+       if app.state.needs_redraw() {
+         app.begin_frame()
+         // draw into app.ctx ...
+         let _ = win.present(inout app)?
+       }
+     }
+     win.close()
+
+   The connection is set nonblocking after connect; every wait goes
+   through poll(2) with an explicit timeout, so poll_events never
+   blocks longer than its budget (plus one in-flight message).
+   Configure events are acknowledged as they are dispatched, the
+   compositor-suggested size drives UiApp.resize, fullscreen is only
+   reported once a configure state confirms it, and wl_output scale
+   drives wl_surface_set_buffer_scale + physical buffer size.
+
+   Text input v3 (zwp_text_input_manager_v3, when advertised) is
+   owned through the same single connection: DesktopWindow.ime is
+   the sole owner of the WlConnection (TextInputV3.conn), and every
+   other protocol user in this window goes through it, so object-id
+   allocation and receive buffering can never split. Incoming IME
+   batches arrive as DESKTOP_EV_IME events with DesktopEvent.ime
+   set; sync_editor pushes the focused TextField's state. Router
+   consumers translate with desktop_input.desktop_events.
+
+   Clipboard (wl_data_device, text/plain UTF-8 only) is optional and
+   lives in sweat_ui.wayland_clipboard, owned here as `clip` over
+   the same connection: copy_field/cut_field/request_paste below.
+   Copy and paste need keyboard focus plus the serial of the input
+   event that triggered them (win.gesture_serial(), tracked from
+   key/button/enter events) and must only be called from a real
+   user-gesture handler. Secret fields never reach the wire through
+   the field helpers. Transfers are serviced nonblocking from
+   poll_events; call clipboard_take_paste_result every frame after a paste
+   request and paste the delivered text into the focused field.
+
+   Key repeat: the seat is bound at min(advertised, 4), so a v4+
+   wl_seat yields wl_keyboard.repeat_info, which drives a bounded
+   client-side repeat engine (desktop_input.KeyRepeat): at most one
+   synthesized repeat per poll, monotonically timed, rate clamped
+   to 50 Hz and delay to 2000 ms, disabled by a zero rate. Only the
+   most recently pressed eligible key repeats (editing/navigation
+   keys and printable text without Ctrl/Alt/Super; never Tab,
+   Enter, Escape or shortcuts), the events carry repeat_key and no
+   serial, and the repeat cancels on release, focus loss, a textual
+   IME batch, keyboard removal, close and editor focus changes
+   reported through sync_editor. A seat below v4 never sends
+   repeat_info and therefore never repeats. Binding stays below
+   v5, so pointer events are still not frame-grouped.
+
+   Limitations: Linux/Wayland only; US evdev keyboard text for the
+   physical-key path (see desktop_input); first wl_output supplies
+   the scale; seat is bound at min(advertised, 4) (no frame-grouped
+   pointer events, no touch/tablet, no DnD here); the xkb keymap
+   text is read and retained (keymap_text) but not parsed. When a
+   seat capability is removed the client releases wl_pointer /
+   wl_keyboard (bound v3+) and forgets the objects, resetting
+   keyboard modifiers, keymap text, repeat configuration and
+   clipboard focus/gesture state; a regained capability creates
+   fresh objects. Call close(); dropping the window without
+   close() leaks server-side wl_buffer objects until the
+   connection drops. */
+
+const MAX_DISPATCH: Int = 8192
+/* wl_keyboard.repeat_info (since version 4): int32 rate, int32 delay.
+   Not exported by std.wayland yet, so the opcode lives here. */
+const WL_KEYBOARD_REPEAT_INFO: U16 = 5u16
+const APP_ID: String = "sweat_ui_desktop"
+
+fn problem(message: String) -> IoError {
+  IoError(code: 5, message: "desktop window: " + message)
+}
+
+pub struct DesktopWindow {
+  pub width: I32
+  pub height: I32
+  pub scale: I32
+  pub fullscreen: Bool
+  pub configured: Bool
+  pub closed: Bool
+  pub keymap_text: String
+  ime: TextInputV3
+  clip: WaylandClipboard
+  sync_field_id: U32
+  sync_focused: Bool
+  sync_secret: Bool
+  sync_sent: Bool
+  sync_version: U64
+  sync_caret_byte: USize
+  sync_anchor_byte: USize
+  sync_rect_x: I32
+  sync_rect_y: I32
+  sync_rect_w: I32
+  sync_rect_h: I32
+  wm: U32
+  surface: U32
+  xdg: U32
+  toplevel: U32
+  shm: U32
+  seat: U32
+  keyboard: U32
+  pointer: U32
+  seat_version: U32
+  output: U32
+  pool: DesktopBufferPool
+  mouse_x: F64
+  mouse_y: F64
+  mods: U32
+  caps_lock: Bool
+  key_repeat: KeyRepeat
+  applied_scale: I32
+  want_fullscreen: Bool
+  pending_events: List[DesktopEvent]
+}
+
+impl DesktopWindow {
+  /// Open on the compositor listening at `path` (a socket path).
+  /// width/height are logical surface pixels (1..=8192).
+  pub fn open(path: String, title: String, width: I32, height: I32) io fails IoError -> DesktopWindow {
+    if width < 1i32 || width > 8192i32 || height < 1i32 || height > 8192i32 {
+      fail problem("invalid window size")
+    }
+    let conn = WlConnection.connect(path)?
+    conn.stream.set_nonblocking(true)?
+    var win = DesktopWindow(
+      width: width, height: height, scale: 1i32, fullscreen: false,
+      configured: false, closed: false, keymap_text: "",
+      ime: ti3_new(conn, 0u32),
+      clip: wlclip_new(),
+      sync_field_id: 0u32, sync_focused: false, sync_secret: false,
+      sync_sent: false, sync_version: 0u64, sync_caret_byte: 0usize,
+      sync_anchor_byte: 0usize, sync_rect_x: 0i32, sync_rect_y: 0i32,
+      sync_rect_w: 0i32, sync_rect_h: 0i32,
+      wm: 0u32, surface: 0u32, xdg: 0u32, toplevel: 0u32,
+      shm: 0u32, seat: 0u32, keyboard: 0u32, pointer: 0u32, seat_version: 0u32, output: 0u32,
+      pool: DesktopBufferPool.new()?, mouse_x: 0.0, mouse_y: 0.0,
+      mods: 0u32, caps_lock: false, key_repeat: key_repeat_new(),
+      applied_scale: 0i32, want_fullscreen: false,
+      pending_events: List.empty()
+    )
+    win.initialize(title)?
+    win
+  }
+
+  /// Open using WAYLAND_DISPLAY / XDG_RUNTIME_DIR from the environment.
+  pub fn open_env(title: String, width: I32, height: I32) io fails IoError -> DesktopWindow {
+    let display = var_opt("WAYLAND_DISPLAY")
+    var path = ""
+    match display {
+      .some(d) {
+        if d.starts_with("/") {
+          path = d
+        } else if !d.is_empty() {
+          let runtime = var_opt("XDG_RUNTIME_DIR") else {
+            fail problem("XDG_RUNTIME_DIR is not set")
+          }
+          path = runtime + "/" + d
+        }
+      }
+      .none {}
+    }
+    if path.is_empty() {
+      let runtime = var_opt("XDG_RUNTIME_DIR") else {
+        fail problem("WAYLAND_DISPLAY and XDG_RUNTIME_DIR are not set")
+      }
+      path = runtime + "/wayland-0"
+    }
+    DesktopWindow.open(path, title, width, height)?
+  }
+
+  pub fn is_open(ref self) -> Bool {
+    !self.closed && self.surface != 0u32
+  }
+
+  // Only meaningful on this window's Wayland connection.
+  pub(pkg) fn protocol_ids(ref self) -> (U32, U32, U32) {
+    (self.surface, self.xdg, self.toplevel)
+  }
+
+  fn try_recv(inout self) io fails IoError -> Option[WlMessage] {
+    match self.ime.conn.recv_message() {
+      .ok(msg) { Option.some(msg) }
+      .err(e) {
+        if e.code == 11 { return Option.none }
+        fail e
+      }
+    }
+  }
+
+  /// Next complete message, waiting with poll() in 100 ms slices.
+  /// Fails after roughly three seconds without a complete message.
+  fn next_wait(inout self) io fails IoError -> WlMessage {
+    var polls = 0
+    while polls <= 30 {
+      match self.try_recv()? {
+        .some(msg) { return msg }
+        .none {}
+      }
+      let _ = poll_fd(self.ime.conn.stream.fd, POLLIN, 100i32)?
+      polls += 1
+    }
+    fail problem("timed out waiting for the compositor")
+  }
+
+  fn wait_object(inout self, id: U32) io fails IoError -> Unit {
+    var guard = 0
+    while guard < MAX_DISPATCH {
+      let msg = self.next_wait()?
+      let arrived = msg.header.object_id == id
+      let _ = self.dispatch(msg)?
+      if arrived { return }
+      guard += 1
+    }
+    fail problem("compositor event limit exceeded while waiting")
+  }
+
+  fn sync_roundtrip(inout self) io fails IoError -> Unit {
+    let id = self.ime.conn.alloc_id()?
+    self.ime.conn.wl_display_sync(id)?
+    self.wait_object(id)?
+  }
+
+  fn initialize(inout self, title: String) io fails IoError -> Unit {
+    let registry = self.ime.conn.alloc_id()?
+    self.ime.conn.wl_display_get_registry(registry)?
+    let done = self.ime.conn.alloc_id()?
+    self.ime.conn.wl_display_sync(done)?
+    var compositor = 0u32
+    var wm_global = 0u32
+    var shm_global = 0u32
+    var seat_global = 0u32
+    var seat_version = 0u32
+    var output_global = 0u32
+    var output_version = 0u32
+    var ti_global = 0u32
+    var ti_version = 0u32
+    var dm_global = 0u32
+    var dm_version = 0u32
+    var finished = false
+    var guard = 0
+    while !finished && guard < MAX_DISPATCH {
+      guard += 1
+      let msg = self.next_wait()?
+      let is_done = msg.header.object_id == done
+      if msg.header.object_id == registry && msg.header.opcode == WL_REGISTRY_GLOBAL {
+        var r = WlBufReader.from_bytes(msg.payload)
+        let name = r.read_u32()?
+        let iface = r.read_string()?
+        let version = r.read_u32()?
+        if iface == "wl_compositor" && version >= 4u32 { compositor = name }
+        if iface == "xdg_wm_base" && version >= 1u32 { wm_global = name }
+        if iface == "wl_shm" && version >= 1u32 { shm_global = name }
+        if iface == "wl_seat" && seat_global == 0u32 {
+          seat_global = name
+          seat_version = version
+        }
+        if iface == "wl_output" && output_global == 0u32 {
+          output_global = name
+          output_version = version
+        }
+        if iface == TI3_IFACE && ti_global == 0u32 {
+          ti_global = name
+          ti_version = version
+        }
+        if iface == CLIP_IFACE_MANAGER && dm_global == 0u32 {
+          dm_global = name
+          dm_version = version
+        }
+      } else if !is_done {
+        let _ = self.dispatch(msg)?
+      }
+      if is_done { finished = true }
+    }
+    if !finished { fail problem("registry did not complete") }
+    if compositor == 0u32 || wm_global == 0u32 || shm_global == 0u32 {
+      fail problem("requires wl_compositor v4, xdg_wm_base and wl_shm")
+    }
+    let comp = self.ime.conn.alloc_id()?
+    self.wm = self.ime.conn.alloc_id()?
+    self.shm = self.ime.conn.alloc_id()?
+    self.ime.conn.wl_registry_bind(registry, compositor, "wl_compositor", 4u32, comp)?
+    self.ime.conn.wl_registry_bind(registry, wm_global, "xdg_wm_base", 1u32, self.wm)?
+    self.ime.conn.wl_registry_bind(registry, shm_global, "wl_shm", 1u32, self.shm)?
+    if seat_global != 0u32 && seat_version >= 1u32 {
+      // Bind min(advertised, 4) and remember it: v4+ enables
+      // wl_keyboard.repeat_info, v3+ makes wl_pointer.release and
+      // wl_keyboard.release legal (see the capabilities handler),
+      // and staying below v5 avoids wl_pointer.frame events and
+      // compositor-side repeated keys (v10).
+      let bind_version = if seat_version > 4u32 { 4u32 } else { seat_version }
+      self.seat_version = bind_version
+      self.seat = self.ime.conn.alloc_id()?
+      self.ime.conn.wl_registry_bind(registry, seat_global, "wl_seat", bind_version, self.seat)?
+    }
+    if dm_global != 0u32 && self.seat != 0u32 {
+      // Best effort like text-input-v3 above: a compositor that
+      // advertises the manager but rejects the bind simply leaves
+      // clip unavailable and the window still works.
+      match self.clip.bind_manager(inout self.ime.conn, registry, dm_global, dm_version, self.seat) {
+        .ok(_) {}
+        .err(_) {}
+      }
+    }
+    if ti_global != 0u32 && self.seat != 0u32 {
+      // Best effort: a compositor that advertises text-input-v3 but
+      // rejects the bind simply leaves ime.object == 0, and
+      // sync_editor becomes a no-op. The window itself still works.
+      self.ime.seat = self.seat
+      match self.ime.bind_manager(registry, ti_global, ti_version) {
+        .ok(_) {
+          match self.ime.create_text_input() {
+            .ok(_) {}
+            .err(_) {}
+          }
+        }
+        .err(_) {}
+      }
+    }
+    if output_global != 0u32 {
+      self.output = self.ime.conn.alloc_id()?
+      let bind_version = if output_version >= 2u32 { 2u32 } else { 1u32 }
+      self.ime.conn.wl_registry_bind(registry, output_global, "wl_output", bind_version, self.output)?
+    }
+    self.surface = self.ime.conn.alloc_id()?
+    self.xdg = self.ime.conn.alloc_id()?
+    self.toplevel = self.ime.conn.alloc_id()?
+    self.ime.conn.wl_compositor_create_surface(comp, self.surface)?
+    self.ime.conn.xdg_wm_base_get_xdg_surface(self.wm, self.xdg, self.surface)?
+    self.ime.conn.xdg_surface_get_toplevel(self.xdg, self.toplevel)?
+    self.ime.conn.xdg_toplevel_set_title(self.toplevel, title)?
+    self.ime.conn.xdg_toplevel_set_app_id(self.toplevel, APP_ID)?
+    self.ime.conn.wl_surface_commit(self.surface)?
+    self.wait_object(self.xdg)?
+    if !self.configured { fail problem("initial xdg_surface.configure did not arrive") }
+    self.sync_roundtrip()?
+  }
+
+  fn push_event(events: List[DesktopEvent], ev: DesktopEvent) -> List[DesktopEvent] {
+    var out = events
+    let n = out.len()
+    if ev.kind == DESKTOP_EV_MOTION && n > 0usize && out[n - 1usize].kind == DESKTOP_EV_MOTION {
+      out[n - 1usize] = ev
+    } else {
+      out.push(ev)
+    }
+    out
+  }
+
+  fn dispatch(inout self, ref msg: WlMessage) io fails IoError -> List[DesktopEvent] {
+    var events: List[DesktopEvent] = List.empty()
+    let id = msg.header.object_id
+    let op = msg.header.opcode
+    if id == WL_DISPLAY_ID && op == WL_DISPLAY_ERROR {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let object = r.read_u32()?
+      let code = r.read_u32()?
+      let message = r.read_string()?
+      fail problem("protocol error on {object} ({code}): {message}")
+    }
+    if id == WL_DISPLAY_ID {
+      // sync callbacks and delete_id need no action: ids are not reused.
+      return events
+    }
+    if self.ime.object != 0u32 && id == self.ime.object {
+      match self.ime.handle_message(ref msg) {
+        .some(batch) {
+          // A textual IME batch supersedes physical repeats: cancel
+          // before delivery so no synthesized text can duplicate it.
+          key_repeat_cancel_for_ime(inout self.key_repeat, batch)
+          var ev = desktop_event(DESKTOP_EV_IME)
+          ev.ime = Option.some(batch)
+          events = DesktopWindow.push_event(events, ev)
+        }
+        .none {}
+      }
+      return events
+    }
+    if self.clip.handle_message(inout self.ime.conn, ref msg) {
+      return events
+    }
+    if op == WL_BUFFER_RELEASE && self.pool.release(id) {
+      return events
+    }
+    if id == self.wm && op == XDG_WM_BASE_PING {
+      var r = WlBufReader.from_bytes(msg.payload)
+      self.ime.conn.xdg_wm_base_pong(self.wm, r.read_u32()?)?;
+      return events
+    }
+    if id == self.xdg && op == XDG_SURFACE_CONFIGURE {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let serial = r.read_u32()?
+      self.ime.conn.xdg_surface_ack_configure(self.xdg, serial)?
+      self.configured = true
+      var ev = desktop_event(DESKTOP_EV_CONFIGURE)
+      ev.width = self.width
+      ev.height = self.height
+      events = DesktopWindow.push_event(events, ev)
+      return events
+    }
+    if id == self.toplevel && op == XDG_TOPLEVEL_CONFIGURE {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let w = r.read_i32()?
+      let h = r.read_i32()?
+      let arr = r.read_array()?
+      let states = parse_toplevel_states(arr)
+      self.fullscreen = states_contain(states, TOPLEVEL_STATE_FULLSCREEN)
+      var ev = desktop_event(DESKTOP_EV_CONFIGURE)
+      if w > 0i32 && h > 0i32 && w <= 8192i32 && h <= 8192i32 {
+        if w != self.width || h != self.height {
+          ev.kind = DESKTOP_EV_RESIZE
+        }
+        self.width = w
+        self.height = h
+      }
+      ev.width = self.width
+      ev.height = self.height
+      events = DesktopWindow.push_event(events, ev)
+      return events
+    }
+    if id == self.toplevel && op == XDG_TOPLEVEL_CLOSE {
+      key_repeat_focus(inout self.key_repeat, false)
+      self.closed = true
+      events = DesktopWindow.push_event(events, desktop_event(DESKTOP_EV_CLOSE))
+      return events
+    }
+    if id == self.output && op == WL_OUTPUT_SCALE {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let v = r.read_i32()?
+      if v >= 1i32 && v <= 16i32 && v != self.scale {
+        self.scale = v
+        self.applied_scale = 0i32
+        var ev = desktop_event(DESKTOP_EV_SCALE)
+        ev.code = to_u32(to_int(v))
+        ev.delta = to_f64_from_int(v)
+        ev.width = self.width
+        ev.height = self.height
+        events = DesktopWindow.push_event(events, ev)
+      }
+      return events
+    }
+    if id == self.output && op == WL_OUTPUT_DONE {
+      return events
+    }
+    if id == self.seat && self.seat != 0u32 && op == WL_SEAT_CAPABILITIES {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let caps = r.read_u32()?
+      // Removals first. Per wl_seat.capabilities the client destroys
+      // the device object with its release request (since v3) when
+      // the capability goes away; below v3 no release exists, so
+      // the object is simply forgotten. Either way the id is
+      // dropped at once: a retained v<=4 object may restart sending
+      // events if the capability is regained, which must never be
+      // relied on. A regained capability creates fresh objects
+      // below, and the compositor re-sends keymap/repeat_info on
+      // the new wl_keyboard before any key.
+      if self.pointer != 0u32 && (caps & 1u32) == 0u32 {
+        let old_pointer = self.pointer
+        self.pointer = 0u32
+        self.clip.last_serial = 0u32
+        if self.seat_version >= 3u32 {
+          var w = WlBufWriter.new(old_pointer, WL_POINTER_RELEASE)
+          self.ime.conn.send_message(w.finish()?)?;
+        }
+        events = DesktopWindow.push_event(events, desktop_event(DESKTOP_EV_LEAVE))
+      }
+      if self.keyboard != 0u32 && (caps & 2u32) == 0u32 {
+        let old_keyboard = self.keyboard
+        self.keyboard = 0u32
+        // No stale keyboard configuration survives removal:
+        // modifiers/caps, the retained keymap text and the whole
+        // repeat configuration (enabled rate/delay included) reset,
+        // and clipboard focus/gesture state is cancelled exactly
+        // as on wl_keyboard.leave.
+        self.mods = 0u32
+        self.caps_lock = false
+        self.keymap_text = ""
+        self.key_repeat = key_repeat_new()
+        self.clip.note_keyboard_leave()
+        self.sync_focused = false
+        self.clip.last_serial = 0u32
+        if self.seat_version >= 3u32 {
+          var w = WlBufWriter.new(old_keyboard, WL_KEYBOARD_RELEASE)
+          self.ime.conn.send_message(w.finish()?)?;
+        }
+        events = DesktopWindow.push_event(events, desktop_event(DESKTOP_EV_BLUR))
+      }
+      if self.pointer == 0u32 && (caps & 1u32) != 0u32 {
+        self.pointer = self.ime.conn.alloc_id()?
+        self.ime.conn.wl_seat_get_pointer(self.seat, self.pointer)?
+      }
+      if self.keyboard == 0u32 && (caps & 2u32) != 0u32 {
+        self.keyboard = self.ime.conn.alloc_id()?
+        self.ime.conn.wl_seat_get_keyboard(self.seat, self.keyboard)?
+      }
+      return events
+    }
+    if id == self.keyboard && self.keyboard != 0u32 && op == WL_KEYBOARD_KEYMAP {
+      // wl_keyboard.keymap always carries one fd in the ancillary
+      // queue, even for an unsupported/no-keymap format: consume it
+      // FIRST, in wire order, or it would shift the queue and be
+      // mistaken for a later clipboard pipe fd. Close it on every
+      // parse-failure path as well as after a successful read.
+      let fd = self.ime.conn.take_fd()?
+      self.keymap_text = ""
+      var r = WlBufReader.from_bytes(msg.payload)
+      let format = match r.read_u32() {
+        .ok(v) { v }
+        .err(e) {
+          wl_close_fd(fd)
+          fail e
+        }
+      }
+      var size = 0u32
+      match r.read_u32() {
+        .ok(v) { size = v }
+        .err(e) {
+          wl_close_fd(fd)
+          fail e
+        }
+      }
+      if format == 1u32 {
+        match wl_read_keymap(fd, size) {
+          .ok(text) { self.keymap_text = text }
+          .err(_) {}
+        }
+      }
+      wl_close_fd(fd)
+      return events
+    }
+    if id == self.keyboard && self.keyboard != 0u32 && op == WL_KEYBOARD_ENTER {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let enter_serial = r.read_u32()?
+      let enter_surface = r.read_u32()?
+      // Clipboard focus is only ours when the enter names this
+      // surface; a seat keyboard can in principle report another
+      // surface of the same client, which must not arm gestures.
+      if enter_surface != self.surface { return events }
+      self.clip.note_keyboard_enter(enter_serial)
+      key_repeat_focus(inout self.key_repeat, true)
+      events = DesktopWindow.push_event(events, desktop_event(DESKTOP_EV_FOCUS))
+      return events
+    }
+    if id == self.keyboard && self.keyboard != 0u32 && op == WL_KEYBOARD_LEAVE {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let _ = r.read_u32()?
+      let leave_surface = r.read_u32()?
+      if leave_surface != self.surface { return events }
+      self.clip.note_keyboard_leave()
+      key_repeat_focus(inout self.key_repeat, false)
+      // Leave and re-enter can arrive in one drain. Renew the complete
+      // input state even if the editor itself never changed.
+      self.sync_focused = false
+      events = DesktopWindow.push_event(events, desktop_event(DESKTOP_EV_BLUR))
+      return events
+    }
+    if id == self.keyboard && self.keyboard != 0u32 && op == WL_KEYBOARD_MODIFIERS {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let _ = r.read_u32()?
+      let depressed = r.read_u32()?
+      let latched = r.read_u32()?
+      let locked = r.read_u32()?
+      self.mods = xkb_mods_to_sweat(depressed, latched)
+      self.caps_lock = xkb_caps_locked(locked)
+      key_repeat_mods(inout self.key_repeat, self.mods, self.caps_lock)
+      return events
+    }
+    if id == self.keyboard && self.keyboard != 0u32 && op == WL_KEYBOARD_REPEAT_INFO {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let rate = r.read_i32()?
+      let delay = r.read_i32()?
+      let _ = key_repeat_configure(inout self.key_repeat, rate, delay)
+      return events
+    }
+    if id == self.keyboard && self.keyboard != 0u32 && op == WL_KEYBOARD_KEY {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let key_serial = r.read_u32()?
+      let _ = r.read_u32()?
+      let code = r.read_u32()?
+      let pressed = r.read_u32()? == 1u32
+      if pressed { self.clip.note_gesture_serial(key_serial) }
+      var ev = desktop_event(DESKTOP_EV_KEY)
+      ev.code = code
+      ev.pressed = pressed
+      ev.mods = self.mods
+      ev.x = self.mouse_x
+      ev.y = self.mouse_y
+      if pressed {
+        ev.text = key_text(code, self.mods, self.caps_lock)
+        // Arm the repeat engine from this real press only. Repeat
+        // events are synthesized in poll_events and never reach
+        // this branch, so they never update the gesture serial.
+        let _ = key_repeat_press(inout self.key_repeat, code, self.mods, ev.text, monotonic_ms())
+      } else {
+        key_repeat_release(inout self.key_repeat, code)
+      }
+      events = DesktopWindow.push_event(events, ev)
+      return events
+    }
+    if id == self.pointer && self.pointer != 0u32 && op == WL_POINTER_ENTER {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let enter_serial = r.read_u32()?
+      let enter_surface = r.read_u32()?
+      if enter_surface != self.surface { return events }
+      self.clip.note_gesture_serial(enter_serial)
+      self.mouse_x = wl_fixed_to_f64(r.read_fixed()?)
+      self.mouse_y = wl_fixed_to_f64(r.read_fixed()?)
+      var ev = desktop_event(DESKTOP_EV_MOTION)
+      ev.x = self.mouse_x
+      ev.y = self.mouse_y
+      events = DesktopWindow.push_event(events, ev)
+      return events
+    }
+    if id == self.pointer && self.pointer != 0u32 && op == WL_POINTER_LEAVE {
+      events = DesktopWindow.push_event(events, desktop_event(DESKTOP_EV_LEAVE))
+      return events
+    }
+    if id == self.pointer && self.pointer != 0u32 && op == WL_POINTER_MOTION {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let _ = r.read_u32()?
+      self.mouse_x = wl_fixed_to_f64(r.read_fixed()?)
+      self.mouse_y = wl_fixed_to_f64(r.read_fixed()?)
+      var ev = desktop_event(DESKTOP_EV_MOTION)
+      ev.x = self.mouse_x
+      ev.y = self.mouse_y
+      events = DesktopWindow.push_event(events, ev)
+      return events
+    }
+    if id == self.pointer && self.pointer != 0u32 && op == WL_POINTER_BUTTON {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let button_serial = r.read_u32()?
+      let _ = r.read_u32()?
+      let code = r.read_u32()?
+      let pressed = r.read_u32()? == 1u32
+      if pressed {
+        self.clip.note_gesture_serial(button_serial)
+        // A pointer press may move editor focus; never let a held
+        // key keep repeating into whatever it lands on. The key
+        // must be pressed again to repeat in the new context.
+        key_repeat_cancel(inout self.key_repeat)
+      }
+      var ev = desktop_event(if pressed { DESKTOP_EV_DOWN } else { DESKTOP_EV_UP })
+      ev.code = code
+      ev.pressed = pressed
+      ev.x = self.mouse_x
+      ev.y = self.mouse_y
+      events = DesktopWindow.push_event(events, ev)
+      return events
+    }
+    if id == self.pointer && self.pointer != 0u32 && op == WL_POINTER_AXIS {
+      var r = WlBufReader.from_bytes(msg.payload)
+      let axis = r.read_u32()?
+      let value = wl_fixed_to_f64(r.read_fixed()?)
+      if axis == 1u32 {
+        var ev = desktop_event(DESKTOP_EV_AXIS)
+        ev.code = axis
+        ev.delta = value
+        ev.x = self.mouse_x
+        ev.y = self.mouse_y
+        events = DesktopWindow.push_event(events, ev)
+      }
+      return events
+    }
+    events
+  }
+
+  /// Drain the socket directly (no pending queue): wait up to
+  /// first_wait_ms for the first message, then dispatch every
+  /// immediately-available message. Used by present() so its buffer
+  /// wait blocks on the socket instead of spinning on requeued
+  /// pending events.
+  fn drain_socket(inout self, first_wait_ms: I32) io fails IoError -> List[DesktopEvent] {
+    var events: List[DesktopEvent] = List.empty()
+    if self.closed { return events }
+    let budget = if first_wait_ms < 0i32 { 0i32 } else { first_wait_ms }
+    var waited = false
+    var guard = 0
+    while guard < MAX_DISPATCH {
+      match self.try_recv()? {
+        .some(msg) {
+          let batch = self.dispatch(msg)?
+          var i = 0usize
+          while i < batch.len() {
+            events = DesktopWindow.push_event(events, batch[i])
+            i += 1usize
+          }
+          if self.closed { break }
+        }
+        .none {
+          if !events.is_empty() || waited || budget == 0i32 { break }
+          waited = true
+          let ready = poll_fd(self.ime.conn.stream.fd, POLLIN, budget)?
+          if ready == 0u16 { break }
+        }
+      }
+      guard += 1
+    }
+    events
+  }
+
+  /// Poll for compositor events up to timeout_ms (0 = drain only,
+  /// negative treated as 0). Queued pending events (dispatched while
+  /// present() waited for a buffer) return immediately, merged with
+  /// a nonblocking drain; otherwise waits for the first message,
+  /// then drains every immediately-available message. Ping/configure
+  /// replies are sent during dispatch. Motion events coalesce
+  /// within one batch, and physical key text consumed by a completed
+  /// IME batch in the same drain is suppressed (see
+  /// suppress_ime_duplicate_text).
+  ///
+  /// Key repeat: a held eligible key re-fires as a synthetic
+  /// DESKTOP_EV_KEY with repeat_key true. The wait is shortened to
+  /// the next due repeat (never past the caller's budget), and at
+  /// most one repeat is appended per call, after the drain has had
+  /// its chance to cancel it (release, blur, close, keyboard
+  /// removal and textual IME batches all cancel during dispatch),
+  /// so a stale repeat can never follow its cancelling event and a
+  /// stalled caller never inherits a catch-up flood.
+  pub fn poll_events(inout self, timeout_ms: I32) io fails IoError -> List[DesktopEvent] {
+    var events = self.pending_events
+    self.pending_events = List.empty()
+    if self.closed { return events }
+    let budget = if timeout_ms < 0i32 { 0i32 } else { timeout_ms }
+    var wait_ms = if events.is_empty() { budget } else { 0i32 }
+    let until_due = key_repeat_until_ms(self.key_repeat, monotonic_ms())
+    if until_due < to_u64(wait_ms) { wait_ms = to_i32(until_due) }
+    let batch = self.drain_socket(wait_ms)?
+    var i = 0usize
+    while i < batch.len() {
+      events = DesktopWindow.push_event(events, batch[i])
+      i += 1usize
+    }
+    suppress_ime_duplicate_text(inout events)
+    if !self.closed {
+      match key_repeat_poll(inout self.key_repeat, monotonic_ms()) {
+        .some(ev) {
+          var rev = ev
+          rev.x = self.mouse_x
+          rev.y = self.mouse_y
+          events = DesktopWindow.push_event(events, rev)
+        }
+        .none {}
+      }
+    }
+    self.clip.service_transfers()
+    events
+  }
+
+  /// Poll and apply events to a UiApp (pointer, wheel, resize, focus
+  /// keys). The returned events still let the app route key text to
+  /// its focused editor and observe configure/scale/close directly.
+  pub fn pump_app(inout self, inout app: UiApp, timeout_ms: I32) io fails IoError -> List[DesktopEvent] {
+    let events = self.poll_events(timeout_ms)?
+    var i = 0usize
+    while i < events.len() {
+      let _ = apply_event(inout app, events[i])
+      i += 1usize
+    }
+    events
+  }
+
+  /// Request fullscreen on the compositor-chosen output. The request
+  /// is confirmed only when a later configure state contains
+  /// fullscreen; check `fullscreen` after polling.
+  pub fn request_fullscreen(inout self) io fails IoError -> Unit {
+    if self.closed || self.toplevel == 0u32 { fail problem("window is closed") }
+    self.want_fullscreen = true
+    self.ime.conn.xdg_toplevel_set_fullscreen(self.toplevel, 0u32)?
+  }
+
+  pub fn request_windowed(inout self) io fails IoError -> Unit {
+    if self.closed || self.toplevel == 0u32 { fail problem("window is closed") }
+    self.want_fullscreen = false
+    self.ime.conn.xdg_toplevel_unset_fullscreen(self.toplevel)?
+  }
+
+  pub fn toggle_fullscreen(inout self) io fails IoError -> Unit {
+    if self.want_fullscreen {
+      self.request_windowed()?
+    } else {
+      self.request_fullscreen()?
+    }
+  }
+
+  pub fn set_title(inout self, title: String) io fails IoError -> Unit {
+    if self.closed || self.toplevel == 0u32 { fail problem("window is closed") }
+    self.ime.conn.xdg_toplevel_set_title(self.toplevel, title)?
+  }
+
+  /// Synchronize the focused text editor with text-input-v3.
+  ///
+  /// Single owner: all traffic goes through self.ime (the only
+  /// WlConnection owner); nothing is sent when the compositor has
+  /// no text-input manager or no seat (ime.object == 0). Only
+  /// changes are sent: focus gain/loss, field identity, secret
+  /// flag, document version, caret/anchor byte offsets and the
+  /// clamped cursor rectangle are tracked, and a steady-state call
+  /// with none of those changed (and no dirty IME state) sends
+  /// nothing. Focus gain sends enable, surrounding text (unless
+  /// secret), content type and cursor rectangle, then commits;
+  /// steady edits resend surrounding text plus rectangle and
+  /// commit; focus loss disables and commits.
+  ///
+  /// Secret handling: a secret field's text is never read for the
+  /// wire, never sent as surrounding text, and its content type is
+  /// hint hidden+sensitive with purpose password. Switching a
+  /// focused field from non-secret to secret first clears the IM's
+  /// copy with an empty surrounding text (while still non-secret),
+  /// then marks the client secret, so plaintext is not left behind
+  /// in the input method. Surrounding text over 4000 bytes is
+  /// windowed to the last 4000 bytes on a code-point boundary.
+  ///
+  /// Repeat safety: calling with focused false, or with a field
+  /// other than the one last synced as focused, cancels any armed
+  /// key repeat, so a held key can never keep editing a field the
+  /// focus has moved away from (repeats that do fire are routed by
+  /// the consumer to its currently focused editor).
+  pub fn sync_editor(inout self, ref field: TextField, focused: Bool, rect: ImeRect) io fails IoError -> Unit {
+    if !focused || !self.key_repeat.focused {
+      key_repeat_cancel(inout self.key_repeat)
+    } else if self.sync_sent && self.sync_field_id != 0u32 && self.sync_field_id != field.id {
+      key_repeat_cancel(inout self.key_repeat)
+    }
+    if self.ime.object == 0u32 {
+      self.sync_focused = false
+      self.sync_sent = false
+      self.sync_field_id = 0u32
+      return
+    }
+    let rect_x = ti3_clamp_i32(rect.x)
+    let rect_y = ti3_clamp_i32(rect.y)
+    let rect_w = ti3_clamp_nonnegative_i32(rect.w)
+    let rect_h = ti3_clamp_nonnegative_i32(rect.h)
+    // wlroots drops enable before wl_keyboard.enter. Use the seat's
+    // actual focus (independent of the configured key repeat rate).
+    if !focused || !self.key_repeat.focused {
+      if self.sync_focused || self.sync_sent {
+        self.ime.focus_out()?
+      }
+      self.sync_focused = false
+      self.sync_sent = false
+      self.sync_field_id = 0u32
+      return
+    }
+    let caret_pos = field.doc.clamp_pos(field.view.caret)
+    let anchor_pos = if field.view.has_anchor {
+      field.doc.clamp_pos(field.view.anchor)
+    } else { caret_pos }
+    let caret_byte = editor_byte_offset(ref field, caret_pos.line, caret_pos.col)
+    let anchor_byte = editor_byte_offset(ref field, anchor_pos.line, anchor_pos.col)
+    var hint = TI3_HINT_NONE
+    var purpose = TI3_PURPOSE_NORMAL
+    if field.secret {
+      hint = TI3_HINT_HIDDEN_TEXT | TI3_HINT_SENSITIVE_DATA
+      purpose = TI3_PURPOSE_PASSWORD
+    }
+    let secret_changed = self.sync_sent && field.secret != self.sync_secret
+    let focus_gain = !self.sync_focused || self.sync_field_id != field.id || secret_changed
+    if focus_gain {
+      if secret_changed && field.secret && !self.sync_secret {
+        self.ime.secret = false
+        self.ime.update_surrounding_text("", 0usize, 0usize, TI3_CAUSE_OTHER)?
+        self.ime.commit_state()?
+      }
+      self.ime.secret = field.secret
+      var text = ""
+      var cursor_byte = 0usize
+      var anchor_byte2 = 0usize
+      if !field.secret {
+        let full = field.doc.text()
+        let windowed = ime_surrounding_window(full, caret_byte, anchor_byte)
+        text = windowed.0
+        cursor_byte = windowed.1
+        anchor_byte2 = windowed.2
+      }
+      self.ime.focus_in(text, cursor_byte, anchor_byte2, TI3_CAUSE_OTHER, rect, hint, purpose)?
+    } else {
+      // Wait for text-input enter before sending incremental updates.
+      if self.sync_sent && !self.ime.focused { return }
+      let changed_text = field.doc.version() != self.sync_version
+      let changed_caret = caret_byte != self.sync_caret_byte || anchor_byte != self.sync_anchor_byte
+      let changed_rect = rect_x != self.sync_rect_x || rect_y != self.sync_rect_y || rect_w != self.sync_rect_w || rect_h != self.sync_rect_h
+      if !changed_text && !changed_caret && !changed_rect && !self.ime.state_dirty {
+        return
+      }
+      self.ime.secret = field.secret
+      if changed_text || changed_caret || self.ime.state_dirty {
+        if !field.secret {
+          let full = field.doc.text()
+          let windowed = ime_surrounding_window(full, caret_byte, anchor_byte)
+          self.ime.update_surrounding_text(windowed.0, windowed.1, windowed.2, TI3_CAUSE_OTHER)?
+        }
+        if self.ime.state_dirty {
+          self.ime.update_content_type(hint, purpose)?
+        }
+      }
+      if changed_rect || changed_text || changed_caret || self.ime.state_dirty {
+        self.ime.update_cursor_rectangle(rect)?
+      }
+      self.ime.commit_state()?
+    }
+    self.sync_field_id = field.id
+    self.sync_focused = true
+    self.sync_secret = field.secret
+    self.sync_sent = true
+    self.sync_version = field.doc.version()
+    self.sync_caret_byte = caret_byte
+    self.sync_anchor_byte = anchor_byte
+    self.sync_rect_x = rect_x
+    self.sync_rect_y = rect_y
+    self.sync_rect_w = rect_w
+    self.sync_rect_h = rect_h
+  }
+
+
+  /* ---------- clipboard (wl_data_device, text/plain UTF-8) ----------
+   *
+   * Copy/paste are explicit-gesture only: call them from the Ctrl+C /
+   * Ctrl+X / Ctrl+V (or menu) handler, passing win.gesture_serial()
+   * captured from that input event. Both require keyboard focus on
+   * this window and that serial to still be the latest input serial;
+   * rejections send nothing. Paste is asynchronous: after
+   * ClipPaste.started, call clipboard_take_paste_result() every frame (it also
+   * services the read) and paste a delivered text into the focused
+   * field yourself by matching on the result.
+   * poll_events already services source writes for other
+   * clients nonblocking. Secret fields are protected by the field
+   * helpers: copy_field returns ClipCopy.secret and cut_field still
+   * deletes locally, neither emitting plaintext. Never pass secret
+   * text to clipboard_copy_text. Bounds and fd hygiene live in
+   * sweat_ui.wayland_clipboard (1 MiB cap, UTF-8/NUL validation,
+   * transfer expiry, cleanup on blur/close). Closing the window
+   * destroys the selection source, so the selection is lost unless
+   * an external clipboard manager retained it. */
+
+  pub fn clipboard_available(ref self) -> Bool {
+    self.clip.available()
+  }
+
+  pub fn clipboard_focused(ref self) -> Bool {
+    self.clip.keyboard_focused
+  }
+
+  /// Serial of the most recent key press, pointer button press,
+  /// keyboard enter or pointer enter on this window (0 before any).
+  /// Pass it to the copy/paste calls below from the gesture handler.
+  pub fn gesture_serial(ref self) -> U32 {
+    self.clip.last_serial
+  }
+
+  /// Copy raw text to the selection. The text must not be secret
+  /// (use clipboard_copy_field for editor fields); it is rejected
+  /// when over 1 MiB or not valid NUL-free UTF-8. Empty text clears
+  /// the selection.
+  pub fn clipboard_copy_text(inout self, text: String, serial: U32) io fails IoError -> ClipCopy {
+    self.clip.copy_text(inout self.ime.conn, text, serial)?
+  }
+
+  /// Copy the field's selected text (TextField.copy_selection):
+  /// secret fields yield ClipCopy.secret, no/oversize selection
+  /// yields ClipCopy.no_selection, and nothing is sent either way.
+  pub fn clipboard_copy_field(inout self, ref field: TextField, serial: U32) io fails IoError -> ClipCopy {
+    if field.secret { return ClipCopy.secret }
+    let payload = field.copy_selection()
+    match payload {
+      .some(text) { self.clip.copy_text(inout self.ime.conn, text, serial)? }
+      .none { ClipCopy.no_selection }
+    }
+  }
+
+  /// Copy then delete the selection locally, but only when the copy
+  /// was accepted by the clipboard layer. A secret field still
+  /// deletes locally (mirroring TextField.cut_selection) yet returns
+  /// ClipCopy.secret and emits nothing.
+  pub fn clipboard_cut_field(inout self, inout field: TextField, serial: U32) io fails IoError -> ClipCopy {
+    if field.secret {
+      let _ = field.cut_selection()
+      return ClipCopy.secret
+    }
+    let payload = field.copy_selection()
+    match payload {
+      .none { ClipCopy.no_selection }
+      .some(text) {
+        let status = self.clip.copy_text(inout self.ime.conn, text, serial)?
+        match status {
+          .copied { let _ = field.cut_selection() }
+          _ {}
+        }
+        status
+      }
+    }
+  }
+
+  /// Start an async paste from the current selection offer.
+  /// ClipPaste.started means bytes will arrive via
+  /// take_paste_result; every other status starts nothing.
+  pub fn clipboard_request_paste(inout self, serial: U32) io fails IoError -> ClipPaste {
+    self.clip.request_paste(inout self.ime.conn, serial)?
+  }
+
+  /// Consume a finished paste: ClipPasteResult.text carries the
+  /// bounded, validated text exactly once; too_large / invalid_text
+  /// / cancelled / failed are likewise delivered once, and waiting
+  /// covers both idle and still-reading. Call every frame after a
+  /// paste request (it services the transfer without blocking).
+  pub fn clipboard_take_paste_result(inout self) io -> ClipPasteResult {
+    self.clip.take_paste()
+  }
+
+  /// Abandon an in-flight paste read (focus loss does this too).
+  pub fn clipboard_cancel_paste(inout self) io -> Unit {
+    self.clip.cancel_paste()
+  }
+
+  /// Present the app's current scene through a dedicated wl_shm
+  /// buffer. Returns false without consuming the input frame when
+  /// the window is unconfigured/closed or both buffers are still
+  /// held by the compositor (poll again and retry). While waiting
+  /// for a buffer release the socket is serviced directly: a close
+  /// aborts the frame, and a resize/scale recomputes the physical
+  /// size before retrying so no stale-sized buffer is attached.
+  /// On success the input frame ends and the app is marked clean,
+  /// mirroring UiApp.end_frame; the GuiWindow present is not used.
+  pub fn present(inout self, inout app: UiApp) io fails IoError -> Bool {
+    if self.closed || !self.configured || !self.is_open() || app.gpu.pending_generation != 0u64 { return false }
+    if app.width != self.width || app.height != self.height {
+      if !app.resize(self.width, self.height) { return false }
+    }
+    var pw = physical_size(self.width, self.scale)
+    var ph = physical_size(self.height, self.scale)
+    if pw <= 0i32 || ph <= 0i32 { fail problem("physical buffer size out of range") }
+    var slot = self.pool.acquire(inout self.ime.conn, self.shm, to_u32(to_int(pw)), to_u32(to_int(ph)))?
+    var tries = 0
+    while slot < 0i32 && tries < 8 {
+      // Both buffers busy: block on the socket (never on the pending
+      // queue, so this cannot busy-spin requeueing events), service
+      // releases, and queue the events for the next poll_events.
+      // A resize/scale/close arriving here takes effect at once:
+      // close aborts the frame and the physical size is recomputed
+      // before retrying, so a stale-sized buffer is never attached.
+      let batch = self.drain_socket(16)?
+      var bi = 0usize
+      while bi < batch.len() {
+        self.pending_events = DesktopWindow.push_event(self.pending_events, batch[bi])
+        bi += 1usize
+      }
+      if self.closed || !self.is_open() { return false }
+      let pw_next = physical_size(self.width, self.scale)
+      let ph_next = physical_size(self.height, self.scale)
+      if pw_next <= 0i32 || ph_next <= 0i32 { fail problem("physical buffer size out of range") }
+      pw = pw_next
+      ph = ph_next
+      if app.width != self.width || app.height != self.height {
+        if !app.resize(self.width, self.height) { return false }
+      }
+      slot = self.pool.acquire(inout self.ime.conn, self.shm, to_u32(to_int(pw)), to_u32(to_int(ph)))?
+      tries += 1
+    }
+    if slot < 0i32 { return false }
+    let idx = to_usize(to_int(slot))
+    var resized_gpu = false
+    if app.gpu.width != pw || app.gpu.height != ph {
+      app.gpu.resize(pw, ph)
+      if app.gpu.width != pw || app.gpu.height != ph || !app.gpu.has_buffer() {
+        fail problem("cannot allocate scaled framebuffer")
+      }
+      resized_gpu = true
+    }
+    let scene = if self.scale == 1i32 { app.ctx.scene }
+      else { scale_scene(app.ctx.scene, to_f64_from_int(self.scale)) }
+    if !app.render_cpu_frame(scene) {
+      if resized_gpu { app.gpu.resize(self.width, self.height) }
+      fail problem("cannot render desktop framebuffer")
+    }
+    let image = app.gpu.to_image()
+    if resized_gpu {
+      app.gpu.resize(self.width, self.height)
+    }
+    self.pool.slots[idx].storage.blit_rgba(image.pixels, to_u32(to_int(pw)), to_u32(to_int(ph)))?
+    let buffer = self.pool.slots[idx].wl_buffer
+    if self.applied_scale != self.scale {
+      self.ime.conn.wl_surface_set_buffer_scale(self.surface, self.scale)?
+      self.applied_scale = self.scale
+    }
+    self.ime.conn.wl_surface_attach(self.surface, buffer, 0i32, 0i32)?
+    // A transport failure during damage/commit leaves ownership uncertain.
+    // Only release or teardown may make this slot reusable after attach.
+    self.pool.slots[idx].in_use = true
+    self.ime.conn.wl_surface_damage_buffer(self.surface, 0i32, 0i32, pw, ph)?
+    self.ime.conn.wl_surface_commit(self.surface)?
+    app.state.mark_clean()
+    app.ctx.input.end_frame()
+    true
+  }
+
+  /// Detach, destroy buffers, toplevel and surface, then close the
+  /// connection. Best effort: transport errors are ignored so close
+  /// is safe to call on a failed window. Idempotent.
+  pub fn close(inout self) io -> Unit {
+    key_repeat_focus(inout self.key_repeat, false)
+    if self.surface != 0u32 {
+      match self.ime.conn.wl_surface_attach(self.surface, 0u32, 0i32, 0i32) {
+        .ok(_) {}
+        .err(_) {}
+      }
+      match self.ime.conn.wl_surface_commit(self.surface) {
+        .ok(_) {}
+        .err(_) {}
+      }
+    }
+    if self.ime.object != 0u32 {
+      match self.ime.destroy_object() {
+        .ok(_) {}
+        .err(_) {}
+      }
+    }
+    if self.ime.manager != 0u32 {
+      match self.ime.destroy_manager() {
+        .ok(_) {}
+        .err(_) {}
+      }
+    }
+    self.clip.shutdown(inout self.ime.conn)
+    self.pool.destroy_all(inout self.ime.conn)
+    if self.toplevel != 0u32 {
+      var w = WlBufWriter.new(self.toplevel, 0u16)
+      match w.finish() {
+        .ok(msg) {
+          match self.ime.conn.send_message(msg) {
+            .ok(_) {}
+            .err(_) {}
+          }
+        }
+        .err(_) {}
+      }
+      self.toplevel = 0u32
+    }
+    if self.xdg != 0u32 {
+      var w = WlBufWriter.new(self.xdg, 0u16)
+      match w.finish() {
+        .ok(msg) {
+          match self.ime.conn.send_message(msg) {
+            .ok(_) {}
+            .err(_) {}
+          }
+        }
+        .err(_) {}
+      }
+      self.xdg = 0u32
+    }
+    if self.surface != 0u32 {
+      var w = WlBufWriter.new(self.surface, 0u16)
+      match w.finish() {
+        .ok(msg) {
+          match self.ime.conn.send_message(msg) {
+            .ok(_) {}
+            .err(_) {}
+          }
+        }
+        .err(_) {}
+      }
+      self.surface = 0u32
+    }
+    self.ime.conn.close()
+    self.closed = true
+    self.configured = false
+  }
+}
+
+fn to_f64_from_int(v: I32) -> F64 {
+  std.rt.to_f64(std.rt.to_int(v))
+}
+
+/// Byte offset of (line, col) in the document's joined text
+/// (lines joined with "\n", matching Document.text()).
+fn editor_byte_offset(ref field: TextField, line: USize, col: USize) -> USize {
+  var off = 0usize
+  var i = 0usize
+  while i < line && i < field.doc.line_count() {
+    off += field.doc.line(i).len() + 1usize
+    i += 1usize
+  }
+  off + col
+}
+
+/// Window surrounding text to TI3_MAX_SURROUNDING_BYTES, keeping the
+/// tail (caret side) and snapping the start to a code-point boundary.
+fn ime_surrounding_window(text: String, cursor: USize, anchor: USize) -> (String, USize, USize) {
+  if text.len() <= TI3_MAX_SURROUNDING_BYTES {
+    return (text, cursor, anchor)
+  }
+  var start = text.len() - TI3_MAX_SURROUNDING_BYTES
+  while start < text.len() && (text.byte_at(start) & 192u8) == 128u8 {
+    start += 1usize
+  }
+  let window = text.slice(start, text.len())
+  let c = if cursor >= start { cursor - start } else { 0usize }
+  let a = if anchor >= start { anchor - start } else { 0usize }
+  (window, c, a)
+}
+
+test "desktop window requires sane sizes" {
+  assert physical_size(320i32, 2i32) == 640i32
+  var ev = desktop_event(DESKTOP_EV_KEY)
+  ev.code = 30u32
+  ev.pressed = true
+  ev.text = key_text(ev.code, ev.mods, false)
+  assert ev.text == "a"
+  assert to_usize(to_u32(to_int(3i32))) == 3usize
+  assert WL_CALLBACK_DONE == 0u16
+  assert WL_SURFACE_SET_BUFFER_SCALE == 8u16
+}
+
+test "desktop ime surrounding window bounds and boundaries" {
+  let small = ime_surrounding_window("hello", 5usize, 0usize)
+  assert small.0 == "hello" && small.1 == 5usize && small.2 == 0usize
+  var long = ""
+  var i = 0
+  while i < 2500 {
+    long += "ab"
+    i += 1
+  }
+  assert long.len() == 5000usize
+  let windowed = ime_surrounding_window(long, 5000usize, 4998usize)
+  assert windowed.0.len() <= 4000usize
+  assert windowed.1 == windowed.0.len()
+  assert windowed.2 + 2usize == windowed.1
+  var unicode = ""
+  var j = 0
+  while j < 1600 {
+    unicode += "\u{306B}"
+    j += 1
+  }
+  assert unicode.len() == 4800usize
+  let uwindow = ime_surrounding_window(unicode, 4800usize, 0usize)
+  assert uwindow.0.len() <= 4000usize
+  assert (uwindow.0.byte_at(0usize) & 192u8) != 128u8
+  assert uwindow.1 == uwindow.0.len()
+}
+
+/* Socketpair mock for seat capability dispatch: the client end is
+   owned by a hand-built DesktopWindow (dispatch only needs the
+   connection, seat ids and protocol state), the server end reads
+   the requests dispatch sends back. */
+fn seat_mock_pair() io fails IoError -> (WlConnection, WlConnection) {
+  let pair = UnixStream.pair()?
+  let (a, b) = pair
+  let client = WlConnection.from_stream(a, false)
+  let server = WlConnection.from_stream(b, true)
+  (client, server)
+}
+
+fn seat_caps_msg(seat: U32, caps: U32) io fails IoError -> WlMessage {
+  var w = WlBufWriter.new(seat, WL_SEAT_CAPABILITIES)
+  w.put_u32(caps)?
+  w.finish()?
+}
+
+fn seat_mock_window(conn: WlConnection, seat_version: U32, rep: KeyRepeat) io fails IoError -> DesktopWindow {
+  DesktopWindow(
+    width: 640i32, height: 400i32, scale: 1i32, fullscreen: false,
+    configured: true, closed: false, keymap_text: "xkb_keymap { }",
+    ime: ti3_new(conn, 9u32), clip: wlclip_new(),
+    sync_field_id: 0u32, sync_focused: false, sync_secret: false,
+    sync_sent: false, sync_version: 0u64, sync_caret_byte: 0usize,
+    sync_anchor_byte: 0usize, sync_rect_x: 0i32, sync_rect_y: 0i32,
+    sync_rect_w: 0i32, sync_rect_h: 0i32,
+    wm: 0u32, surface: 5u32, xdg: 0u32, toplevel: 0u32,
+    shm: 0u32, seat: 9u32, keyboard: 10u32, pointer: 11u32,
+    seat_version: seat_version, output: 0u32,
+    pool: DesktopBufferPool.new()?, mouse_x: 0.0, mouse_y: 0.0,
+    mods: 3u32, caps_lock: true, key_repeat: rep,
+    applied_scale: 0i32, want_fullscreen: false,
+    pending_events: List.empty()
+  )
+}
+
+test "desktop seat capability removal releases devices and resets state" {
+  var rep = key_repeat_new()
+  assert key_repeat_configure(inout rep, 25i32, 500i32)
+  key_repeat_focus(inout rep, true)
+  assert key_repeat_press(inout rep, 105u32, 0u32, "", 1000u64)
+  let pair = seat_mock_pair() else panic("pair")
+  let (client_conn, server_conn) = pair
+  var server = server_conn
+  var win = seat_mock_window(client_conn, 4u32, rep) else panic("window")
+  win.clip.note_keyboard_enter(77u32)
+  assert win.clip.keyboard_focused && win.clip.last_serial == 77u32
+  assert win.key_repeat.active && win.key_repeat.enabled
+  // Capability removal at bound v4: release both device objects,
+  // synthesize leave+blur, and reset every piece of stale state.
+  let caps_msg = seat_caps_msg(9u32, 0u32) else panic("caps")
+  let events = win.dispatch(caps_msg) else panic("dispatch")
+  assert win.pointer == 0u32 && win.keyboard == 0u32
+  assert win.mods == 0u32 && !win.caps_lock && win.keymap_text == ""
+  assert !win.key_repeat.enabled && !win.key_repeat.focused && !win.key_repeat.active
+  assert !win.clip.keyboard_focused && win.clip.last_serial == 0u32
+  var saw_leave = false
+  var saw_blur = false
+  for ev in events {
+    if ev.kind == DESKTOP_EV_LEAVE { saw_leave = true }
+    if ev.kind == DESKTOP_EV_BLUR { saw_blur = true }
+  }
+  assert saw_leave && saw_blur
+  let rel_ptr = server.recv_message() else panic("pointer release")
+  assert rel_ptr.header.object_id == 11u32 && rel_ptr.header.opcode == WL_POINTER_RELEASE
+  let rel_kb = server.recv_message() else panic("keyboard release")
+  assert rel_kb.header.object_id == 10u32 && rel_kb.header.opcode == WL_KEYBOARD_RELEASE
+  // Regained capability: fresh objects are created (new ids), and
+  // the repeat engine stays disabled until a new repeat_info.
+  let regained = seat_caps_msg(9u32, 3u32) else panic("regain caps")
+  let _ = win.dispatch(regained) else panic("regain dispatch")
+  assert win.pointer != 0u32 && win.pointer != 11u32
+  assert win.keyboard != 0u32 && win.keyboard != 10u32
+  assert !win.key_repeat.enabled
+  let get_ptr = server.recv_message() else panic("get_pointer")
+  assert get_ptr.header.object_id == 9u32
+  var pr = WlBufReader.from_bytes(get_ptr.payload)
+  assert (pr.read_new_id() else panic("pointer id")) == win.pointer
+  let get_kb = server.recv_message() else panic("get_keyboard")
+  var kr = WlBufReader.from_bytes(get_kb.payload)
+  assert (kr.read_new_id() else panic("keyboard id")) == win.keyboard
+  // Bound below v3 there is no release request: objects are
+  // forgotten and state resets, but nothing is sent.
+  let pair2 = seat_mock_pair() else panic("pair2")
+  let (client2, server2_conn) = pair2
+  var server2 = server2_conn
+  var win2 = seat_mock_window(client2, 2u32, rep) else panic("window2")
+  win2.clip.note_keyboard_enter(88u32)
+  let caps2 = seat_caps_msg(9u32, 0u32) else panic("caps2")
+  let events2 = win2.dispatch(caps2) else panic("dispatch2")
+  assert win2.pointer == 0u32 && win2.keyboard == 0u32
+  assert win2.mods == 0u32 && win2.keymap_text == ""
+  assert !win2.key_repeat.enabled && !win2.key_repeat.active
+  assert !win2.clip.keyboard_focused && win2.clip.last_serial == 0u32
+  assert events2.len() == 2usize
+  server2.stream.set_nonblocking(true) else panic("nonblocking")
+  match server2.recv_message() {
+    .ok(_) { assert false }
+    .err(_) {}
+  }
+}

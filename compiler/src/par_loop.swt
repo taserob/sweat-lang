@@ -1,0 +1,446 @@
+module sweatc.par_loop
+
+/* Real parallel lowering for `par for` / `par simd for` (Sweat 1.1.7).
+
+   Sema (`sweatc.loop_indep`) has already proved annotated loops
+   independent (E0661 otherwise); this module consumes that proof plus
+   its own pattern check — the shared `sweatc.masked_simd` analysis and
+   the single shared kernel emitter (`emit_masked_kernel_mode`: scalar
+   / SSE2 / AVX2) — and dispatches disjoint chunks to OS threads on
+   x86-64 Linux. The caller runs chunk 0; workers run an inline thunk
+   over heap descriptors (RC=1, null destructor word) spawned through
+   the existing sized thread runtime, whose env-drop semantics free the
+   descriptor on both child exit and spawn failure. Spawn failure runs
+   that chunk on the caller inline. Every other target/mode/shape
+   emits nothing and the ordinary scalar loop runs unchanged.
+
+   Bounds: a variable bound is runtime-guarded against the proven
+   minimum array length before dispatch; literal bounds were already
+   proved against both lengths by sema and by the shared analysis. */
+
+use std.rt (load_u8, to_u8, to_u32, to_i32, to_usize)
+use sweatc.mem (Arena, Str, str_lit)
+use sweatc.ast (Ast, FOR_SIMD, ast_get)
+use sweatc.types (
+  Program, sym_get, sym_get_stack_off, ty_get,
+  TK_TY_ARRAY, TK_TY_REF, TK_TY_INOUT
+)
+use sweatc.opt (opt_reg_x64, opt_reg_fpr, opt_is_gpr_slot, opt_is_fpr_slot)
+use sweatc.masked_simd (
+  MaskedPlan, empty_plan, masked_analyze, masked_fail_reason,
+  emit_masked_kernel_mode, inv_broadcasts
+)
+use sweatc.x64 (
+  X64Asm, X64Bound, RAX, RCX, RDX, RSI, RDI, RBP, RSP, R8, R9, R10, R11,
+  CC_B, CC_BE, CC_A, CC_AE, CC_E, CC_NE, CC_LE,
+  x64_new_label, x64_bind_label, x64_raw_byte, x64_call, x64_jmp, x64_jcc,
+  x64_mov_ri32, x64_mov_rr, x64_mov_mr64, x64_mov_rm64,
+  x64_mov_mr32, x64_movzx_rm8_sib, x64_mov_rm32,
+  x64_movq_xr, x64_movsd_xm, x64_movsd_mx,
+  x64_vbroadcastss_yx, x64_vzeroupper, x64_lea_rm, x64_lea_label,
+  x64_add_ri, x64_add_rr, x64_sub_ri, x64_sub_rr, x64_cmp_ri, x64_cmp_rr, x64_test_rr,
+  x64_xor32_rr, x64_and_ri, x64_shl_ri, x64_shr_ri, x64_imul_rr,
+  x64_push, x64_leave, x64_ret, x64_syscall
+)
+
+pub const PAR_WORKERS: U32 = 4u32
+pub const PAR_MIN_N: U64 = 8192u64
+/* Frame carved below RSP by the hook (multiple of 16 preserves the
+   call-site alignment the surrounding frame already maintains):
+   0..64 xmm8-15 save, 64=N, 72=chunk, 80..112 handles[1..3] at 80+k*8,
+   112 descriptor temp, 120 chunk start temp, 128..256 cpu mask (reused
+   for the chunk count after probing), 256..272 caller-saved R8/R9. */
+pub const PAR_FRAME_BYTES: U32 = 272u32
+const OFF_R8: I32 = 256i32
+const OFF_R9: I32 = 264i32
+const OFF_N: I32 = 64i32
+const OFF_CHUNK: I32 = 72i32
+const OFF_HANDLES: I32 = 80i32
+const OFF_DESC: I32 = 112i32
+const OFF_START: I32 = 120i32
+const OFF_COUNT: I32 = 128i32
+const OFF_MASK: I32 = 128i32
+
+fn pk_pshufd0(inout a: Arena, inout x: X64Asm, reg: U32) unsafe {
+  x64_raw_byte(inout a, inout x, 0x66u8)
+  if reg >= 8u32 { x64_raw_byte(inout a, inout x, to_u8(0x40u32 | ((reg >> 3u32) << 2u32) | (reg >> 3u32))) }
+  x64_raw_byte(inout a, inout x, 0x0fu8)
+  x64_raw_byte(inout a, inout x, 0x70u8)
+  x64_raw_byte(inout a, inout x, to_u8(0xc0u32 | ((reg & 7u32) << 3u32) | (reg & 7u32)))
+  x64_raw_byte(inout a, inout x, 0u8)
+}
+
+fn pk_broadcast_wide(inout a: Arena, inout x: X64Asm, reg: U32, wide: Bool) unsafe {
+  if wide {
+    x64_vbroadcastss_yx(inout a, inout x, reg, reg)
+  } else {
+    pk_pshufd0(inout a, inout x, reg)
+  }
+}
+
+/* Load an invariant's F32 bits into RAX (descriptor fill). */
+fn load_inv_to_rax(inout a: Arena, inout x: X64Asm, ref p: Program, regs: RawPtr, sid: U32) unsafe {
+  let slot = load_u8(regs, to_usize(sid))
+  if opt_is_fpr_slot(slot) {
+    x64_mov_rm32(inout a, inout x, RAX, RSP, to_i32((opt_reg_fpr(slot) - 8u32) * 8u32))
+  } else if opt_is_gpr_slot(slot) {
+    let reg = opt_reg_x64(slot)
+    if reg == R8 || reg == R9 {
+      let off = if reg == R8 { OFF_R8 } else { OFF_R9 }
+      x64_mov_rm32(inout a, inout x, RAX, RSP, off)
+    } else {
+      x64_mov_rr(inout a, inout x, RAX, reg)
+    }
+  } else {
+    x64_mov_rm32(inout a, inout x, RAX, RBP, sym_get_stack_off(p, sid))
+  }
+}
+
+fn inv_ok(ref p: Program, regs: RawPtr, sid: U32) unsafe -> Bool {
+  let slot = load_u8(regs, to_usize(sid))
+  opt_is_fpr_slot(slot) || opt_is_gpr_slot(slot) || sym_get_stack_off(p, sid) != 0i32
+}
+
+/* Broadcast thunk invariants from descriptor slots (+32..), RCX=desc. */
+fn broadcast_invs_desc(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, wide: Bool) unsafe {
+  for i in 0u32..pl.ninv {
+    x64_mov_rm32(inout a, inout x, RAX, RCX, 32i32 + to_i32(i) * 8i32)
+    x64_movq_xr(inout a, inout x, 12u32 + i, RAX)
+    pk_broadcast_wide(inout a, inout x, 12u32 + i, wide)
+  }
+}
+
+/* RDI=src ptr, RSI=dst ptr, RDX=count for chunk k (k literal 0..3). */
+fn emit_setup_ptrs(inout a: Arena, inout x: X64Asm, src_off: I32, dst_off: I32, k: U32) unsafe {
+  let zero_count = x64_new_label(inout a, inout x)
+  let done_count = x64_new_label(inout a, inout x)
+  if k == 0u32 {
+    x64_xor32_rr(inout a, inout x, R10, R10)
+  } else {
+    x64_mov_rm64(inout a, inout x, R10, RSP, OFF_CHUNK)
+    x64_mov_ri32(inout a, inout x, RAX, k)
+    x64_imul_rr(inout a, inout x, R10, RAX)
+  }
+  x64_mov_rm64(inout a, inout x, RDX, RSP, OFF_N)
+  x64_cmp_rr(inout a, inout x, RDX, R10)
+  x64_jcc(inout a, inout x, CC_B, zero_count)
+  x64_sub_rr(inout a, inout x, RDX, R10)
+  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_CHUNK)
+  x64_cmp_rr(inout a, inout x, RCX, RDX)
+  x64_jcc(inout a, inout x, CC_AE, done_count)
+  x64_mov_rr(inout a, inout x, RDX, RCX)
+  x64_jmp(inout a, inout x, done_count)
+  x64_bind_label(inout x, zero_count)
+  x64_xor32_rr(inout a, inout x, RDX, RDX)
+  x64_bind_label(inout x, done_count)
+  x64_mov_rr(inout a, inout x, RAX, R10)
+  x64_shl_ri(inout a, inout x, RAX, 2u8)
+  x64_lea_rm(inout a, inout x, RDI, RBP, src_off)
+  x64_add_rr(inout a, inout x, RDI, RAX)
+  x64_lea_rm(inout a, inout x, RSI, RBP, dst_off)
+  x64_add_rr(inout a, inout x, RSI, RAX)
+}
+
+fn restore_leaf_regs(inout a: Arena, inout x: X64Asm) unsafe {
+  x64_mov_rm64(inout a, inout x, R8, RSP, OFF_R8)
+  x64_mov_rm64(inout a, inout x, R9, RSP, OFF_R9)
+}
+
+fn emit_inline_chunk(inout a: Arena, inout x: X64Asm, ref p: Program, regs: RawPtr, ref pl: MaskedPlan, src_off: I32, dst_off: I32, k: U32, features: USize, simd: Bool) unsafe {
+  restore_leaf_regs(inout a, inout x)
+  let done = x64_new_label(inout a, inout x)
+  if simd {
+    let narrow = x64_new_label(inout a, inout x)
+    x64_call(inout a, inout x, features)
+    x64_cmp_ri(inout a, inout x, RAX, 1i32)
+    x64_jcc(inout a, inout x, CC_B, narrow)
+    emit_setup_ptrs(inout a, inout x, src_off, dst_off, k)
+    inv_broadcasts(inout a, inout x, p, regs, pl, true)
+    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 2u32)
+    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
+    x64_vzeroupper(inout a, inout x)
+    x64_jmp(inout a, inout x, done)
+    x64_bind_label(inout x, narrow)
+    emit_setup_ptrs(inout a, inout x, src_off, dst_off, k)
+    inv_broadcasts(inout a, inout x, p, regs, pl, false)
+    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 1u32)
+    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
+  } else {
+    emit_setup_ptrs(inout a, inout x, src_off, dst_off, k)
+    inv_broadcasts(inout a, inout x, p, regs, pl, false)
+    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
+  }
+  x64_bind_label(inout x, done)
+}
+
+fn emit_spawn(inout a: Arena, inout x: X64Asm, ref p: Program, regs: RawPtr, ref pl: MaskedPlan, src_off: I32, dst_off: I32, k: U32, alloc_lbl: USize, spawn_lbl: USize, thunk_lbl: USize) unsafe {
+  let skip = x64_new_label(inout a, inout x)
+  let chunk_le = x64_new_label(inout a, inout x)
+  let have_count = x64_new_label(inout a, inout x)
+  let done = x64_new_label(inout a, inout x)
+  let handle_off = OFF_HANDLES + to_i32(k) * 8i32
+  x64_mov_rm64(inout a, inout x, R10, RSP, OFF_CHUNK)
+  x64_mov_ri32(inout a, inout x, RAX, k)
+  x64_imul_rr(inout a, inout x, R10, RAX)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_START, R10)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_N)
+  x64_cmp_rr(inout a, inout x, RAX, R10)
+  x64_jcc(inout a, inout x, CC_BE, skip)
+  x64_sub_rr(inout a, inout x, RAX, R10)
+  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_CHUNK)
+  x64_cmp_rr(inout a, inout x, RCX, RAX)
+  x64_jcc(inout a, inout x, CC_BE, chunk_le)
+  x64_jmp(inout a, inout x, have_count)
+  x64_bind_label(inout x, chunk_le)
+  x64_mov_rr(inout a, inout x, RAX, RCX)
+  x64_bind_label(inout x, have_count)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_COUNT, RAX)
+  x64_mov_ri32(inout a, inout x, RDI, 80u32)
+  x64_call(inout a, inout x, alloc_lbl)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_DESC, RAX)
+  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_DESC)
+  x64_xor32_rr(inout a, inout x, RDX, RDX)
+  x64_mov_mr64(inout a, inout x, RCX, 0i32, RDX)
+  x64_mov_ri32(inout a, inout x, RDX, 1u32)
+  x64_mov_mr32(inout a, inout x, RCX, -16i32, RDX)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_START)
+  x64_shl_ri(inout a, inout x, RAX, 2u8)
+  x64_lea_rm(inout a, inout x, RCX, RBP, src_off)
+  x64_add_rr(inout a, inout x, RCX, RAX)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_DESC)
+  x64_mov_mr64(inout a, inout x, RAX, 8i32, RCX)
+  x64_lea_rm(inout a, inout x, RCX, RBP, dst_off)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_START)
+  x64_shl_ri(inout a, inout x, RAX, 2u8)
+  x64_add_rr(inout a, inout x, RCX, RAX)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_DESC)
+  x64_mov_mr64(inout a, inout x, RAX, 16i32, RCX)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_COUNT)
+  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_DESC)
+  x64_mov_mr64(inout a, inout x, RCX, 24i32, RAX)
+  for i in 0u32..pl.ninv {
+    load_inv_to_rax(inout a, inout x, p, regs, pl.inv_syms[to_usize(i)])
+    x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_DESC)
+    x64_mov_mr32(inout a, inout x, RCX, 32i32 + to_i32(i) * 8i32, RAX)
+  }
+  x64_mov_rm64(inout a, inout x, RSI, RSP, OFF_DESC)
+  x64_lea_label(inout a, inout x, RDI, thunk_lbl)
+  x64_mov_ri32(inout a, inout x, RDX, 262144u32)
+  x64_call(inout a, inout x, spawn_lbl)
+  x64_mov_mr64(inout a, inout x, RSP, handle_off, RAX)
+  x64_jmp(inout a, inout x, done)
+  x64_bind_label(inout x, skip)
+  x64_bind_label(inout x, done)
+}
+
+/* Leaves the sched_getaffinity CPU count in RCX (0 on failure). */
+fn emit_cpu_probe(inout a: Arena, inout x: X64Asm) unsafe {
+  let byte_loop = x64_new_label(inout a, inout x)
+  let bit_loop = x64_new_label(inout a, inout x)
+  let next_byte = x64_new_label(inout a, inout x)
+  let done = x64_new_label(inout a, inout x)
+  let fail_lbl = x64_new_label(inout a, inout x)
+  x64_mov_ri32(inout a, inout x, RAX, 204u32)
+  x64_xor32_rr(inout a, inout x, RDI, RDI)
+  x64_mov_ri32(inout a, inout x, RSI, 128u32)
+  x64_lea_rm(inout a, inout x, RDX, RSP, OFF_MASK)
+  x64_syscall(inout a, inout x)
+  x64_cmp_ri(inout a, inout x, RAX, 0i32)
+  x64_jcc(inout a, inout x, CC_LE, fail_lbl)
+  x64_mov_rr(inout a, inout x, R8, RAX)
+  x64_xor32_rr(inout a, inout x, RCX, RCX)
+  x64_xor32_rr(inout a, inout x, R10, R10)
+  x64_bind_label(inout x, byte_loop)
+  x64_cmp_rr(inout a, inout x, R10, R8)
+  x64_jcc(inout a, inout x, CC_AE, done)
+  x64_lea_rm(inout a, inout x, RAX, RSP, OFF_MASK)
+  x64_movzx_rm8_sib(inout a, inout x, R11, RAX, R10)
+  x64_test_rr(inout a, inout x, R11, R11)
+  x64_jcc(inout a, inout x, CC_E, next_byte)
+  x64_bind_label(inout x, bit_loop)
+  x64_mov_rr(inout a, inout x, RAX, R11)
+  x64_and_ri(inout a, inout x, RAX, 1i32)
+  x64_add_rr(inout a, inout x, RCX, RAX)
+  x64_shr_ri(inout a, inout x, R11, 1u8)
+  x64_jcc(inout a, inout x, CC_NE, bit_loop)
+  x64_bind_label(inout x, next_byte)
+  x64_add_ri(inout a, inout x, R10, 1i32)
+  x64_jmp(inout a, inout x, byte_loop)
+  x64_bind_label(inout x, fail_lbl)
+  x64_xor32_rr(inout a, inout x, RCX, RCX)
+  x64_bind_label(inout x, done)
+}
+
+fn emit_load_desc_fields(inout a: Arena, inout x: X64Asm) unsafe {
+  x64_mov_rm64(inout a, inout x, RCX, RBP, -8i32)
+  x64_mov_rm64(inout a, inout x, RDI, RCX, 8i32)
+  x64_mov_rm64(inout a, inout x, RSI, RCX, 16i32)
+  x64_mov_rm64(inout a, inout x, RDX, RCX, 24i32)
+}
+
+fn emit_thunk(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, thunk_lbl: USize, after_lbl: USize, features: USize, simd: Bool) unsafe {
+  x64_jmp(inout a, inout x, after_lbl)
+  x64_bind_label(inout x, thunk_lbl)
+  x64_push(inout a, inout x, RBP)
+  x64_mov_rr(inout a, inout x, RBP, RSP)
+  x64_sub_ri(inout a, inout x, RSP, 64i32)
+  x64_mov_mr64(inout a, inout x, RBP, -8i32, RDI)
+  let t_done = x64_new_label(inout a, inout x)
+  if simd {
+    let t_narrow = x64_new_label(inout a, inout x)
+    x64_call(inout a, inout x, features)
+    x64_cmp_ri(inout a, inout x, RAX, 1i32)
+    x64_jcc(inout a, inout x, CC_B, t_narrow)
+    emit_load_desc_fields(inout a, inout x)
+    broadcast_invs_desc(inout a, inout x, pl, true)
+    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 2u32)
+    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
+    x64_vzeroupper(inout a, inout x)
+    x64_jmp(inout a, inout x, t_done)
+    x64_bind_label(inout x, t_narrow)
+    emit_load_desc_fields(inout a, inout x)
+    broadcast_invs_desc(inout a, inout x, pl, false)
+    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 1u32)
+    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
+  } else {
+    emit_load_desc_fields(inout a, inout x)
+    broadcast_invs_desc(inout a, inout x, pl, false)
+    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
+  }
+  x64_bind_label(inout x, t_done)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_leave(inout a, inout x)
+  x64_ret(inout a, inout x)
+  x64_bind_label(inout x, after_lbl)
+}
+
+fn save_restore_xmm(inout a: Arena, inout x: X64Asm, save: Bool) unsafe {
+  for j in 0u32..8u32 {
+    if save {
+      x64_movsd_mx(inout a, inout x, RSP, to_i32(j * 8u32), 8u32 + j)
+    } else {
+      x64_movsd_xm(inout a, inout x, 8u32 + j, RSP, to_i32(j * 8u32))
+    }
+  }
+}
+
+/* Stack offset of a non-borrowed fixed array, or 0 when par dispatch
+   cannot address it directly (borrowed arrays stay on the scalar loop;
+   the serial masked hook may still apply to `par simd` loops). */
+fn direct_array_off(ref p: Program, sid: U32) unsafe -> I32 {
+  let s = sym_get(p, sid)
+  let t = ty_get(p, s.ty_id)
+  if t.kind != TK_TY_ARRAY { return 0i32 }
+  sym_get_stack_off(p, sid)
+}
+
+pub fn emit_par_loop_ex(
+  inout a: Arena,
+  inout x: X64Asm,
+  ref ast: Ast,
+  ref p: Program,
+  regs: RawPtr,
+  nid: U32,
+  idx: U32,
+  cur_slot: I32,
+  ref bound: X64Bound,
+  features: USize,
+  alloc_lbl: USize,
+  spawn_sized_lbl: USize,
+  join_lbl: USize,
+  simd_enabled: Bool,
+  inout out_reason: Str,
+  inout out_steps: U32
+) unsafe -> Bool {
+  out_steps = 0u32
+  var pl = empty_plan()
+  if !masked_analyze(ast, p, nid, inout pl) {
+    out_reason = masked_fail_reason(pl.fail_code)
+    return false
+  }
+  if pl.min_len > 2147483647u64 {
+    out_reason = masked_fail_reason(2u32)
+    return false
+  }
+  let src_off = direct_array_off(p, pl.src_sym)
+  let dst_off = direct_array_off(p, pl.dst_sym)
+  if src_off == 0i32 || dst_off == 0i32 {
+    out_reason = masked_fail_reason(9u32)
+    return false
+  }
+  for i in 0u32..pl.ninv {
+    if !inv_ok(p, regs, pl.inv_syms[to_usize(i)]) {
+      out_reason = masked_fail_reason(11u32)
+      return false
+    }
+  }
+  let nflags = ast_get(ast, nid).flags
+  let simd = simd_enabled && (nflags & FOR_SIMD) != 0u32
+  let scalar_lbl = x64_new_label(inout a, inout x)
+  let cleanup_lbl = x64_new_label(inout a, inout x)
+  let thunk_lbl = x64_new_label(inout a, inout x)
+  let after_thunk_lbl = x64_new_label(inout a, inout x)
+  x64_sub_ri(inout a, inout x, RSP, to_i32(PAR_FRAME_BYTES))
+  // The register allocator sees the original call-free loop. Preserve
+  // live caller-saved slots across the CPU probe and runtime calls.
+  x64_mov_mr64(inout a, inout x, RSP, OFF_R8, R8)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_R9, R9)
+  save_restore_xmm(inout a, inout x, true)
+  bound.load(inout a, inout x, RAX)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_N, RAX)
+  x64_cmp_ri(inout a, inout x, RAX, to_i32(pl.min_len))
+  x64_jcc(inout a, inout x, CC_A, cleanup_lbl)
+  x64_cmp_ri(inout a, inout x, RAX, to_i32(PAR_MIN_N))
+  x64_jcc(inout a, inout x, CC_B, cleanup_lbl)
+  emit_cpu_probe(inout a, inout x)
+  x64_cmp_ri(inout a, inout x, RCX, 2i32)
+  x64_jcc(inout a, inout x, CC_B, cleanup_lbl)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_N)
+  x64_add_ri(inout a, inout x, RAX, 3i32)
+  x64_shr_ri(inout a, inout x, RAX, 2u8)
+  x64_add_ri(inout a, inout x, RAX, 7i32)
+  x64_and_ri(inout a, inout x, RAX, -8i32)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_CHUNK, RAX)
+  x64_xor32_rr(inout a, inout x, RCX, RCX)
+  for k in 1u32..PAR_WORKERS {
+    x64_mov_mr64(inout a, inout x, RSP, OFF_HANDLES + to_i32(k) * 8i32, RCX)
+  }
+  for k in 1u32..PAR_WORKERS {
+    emit_spawn(inout a, inout x, p, regs, pl, src_off, dst_off, k, alloc_lbl, spawn_sized_lbl, thunk_lbl)
+  }
+  emit_inline_chunk(inout a, inout x, p, regs, pl, src_off, dst_off, 0u32, features, simd)
+  for k in 1u32..PAR_WORKERS {
+    let do_inline = x64_new_label(inout a, inout x)
+    let joined = x64_new_label(inout a, inout x)
+    x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_HANDLES + to_i32(k) * 8i32)
+    x64_test_rr(inout a, inout x, RAX, RAX)
+    x64_jcc(inout a, inout x, CC_E, do_inline)
+    x64_mov_rr(inout a, inout x, RDI, RAX)
+    x64_call(inout a, inout x, join_lbl)
+    x64_jmp(inout a, inout x, joined)
+    x64_bind_label(inout x, do_inline)
+    emit_inline_chunk(inout a, inout x, p, regs, pl, src_off, dst_off, k, features, simd)
+    x64_bind_label(inout x, joined)
+  }
+  restore_leaf_regs(inout a, inout x)
+  x64_mov_rm64(inout a, inout x, R10, RSP, OFF_N)
+  if opt_is_gpr_slot(load_u8(regs, to_usize(idx))) {
+    x64_mov_rr(inout a, inout x, opt_reg_x64(load_u8(regs, to_usize(idx))), R10)
+  } else {
+    x64_mov_mr64(inout a, inout x, RBP, cur_slot, R10)
+  }
+  save_restore_xmm(inout a, inout x, false)
+  x64_add_ri(inout a, inout x, RSP, to_i32(PAR_FRAME_BYTES))
+  x64_jmp(inout a, inout x, scalar_lbl)
+  emit_thunk(inout a, inout x, pl, thunk_lbl, after_thunk_lbl, features, simd)
+  x64_bind_label(inout x, cleanup_lbl)
+  restore_leaf_regs(inout a, inout x)
+  save_restore_xmm(inout a, inout x, false)
+  x64_add_ri(inout a, inout x, RSP, to_i32(PAR_FRAME_BYTES))
+  x64_jmp(inout a, inout x, scalar_lbl)
+  x64_bind_label(inout x, scalar_lbl)
+  let reason = if simd { str_lit("parallel_simd_for") } else { str_lit("parallel_for") }
+  out_reason = reason
+  if simd { out_steps = 1u32 }
+  true
+}

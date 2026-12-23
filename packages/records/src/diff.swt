@@ -4,8 +4,9 @@ use records.raw (SYS_CLOSE, SYS_OPENAT, SYS_READ, write_all)
 use std.core (cstr_alloc, ptr_off)
 use std.rt (
   syscall, heap_alloc, heap_free, copy_bytes, load_u8, load_u32, load_u64,
-  store_u8, store_u64, mem_find_byte, mem_count_byte, mem_first_diff,
-  wrapping_mul, to_int, to_u8, to_u64, to_usize
+  store_u8, store_u32, store_u64, mem_find_byte, mem_count_byte, mem_first_diff,
+  wrapping_mul, wrapping_add, wrapping_sub, ctz, clz, ptr_from_int, int_from_ptr,
+  to_int, to_u8, to_u32, to_u64, to_usize
 )
 
 /* Target-native syscall number (see records.raw). */
@@ -18,7 +19,36 @@ const STAT_MODE_OFF: USize = 16usize
 @cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))
 const STAT_MODE_OFF: USize = 24usize
 
-const OUT_CAP: USize = 65536usize
+@cfg(all(target_os = "linux", target_arch = "aarch64"))
+const SYS_MMAP_DIFF: Int = 222
+@cfg(all(target_os = "linux", not(target_arch = "aarch64")))
+const SYS_MMAP_DIFF: Int = 9
+@cfg(all(target_os = "linux", target_arch = "aarch64"))
+const SYS_MUNMAP_DIFF: Int = 215
+@cfg(all(target_os = "linux", not(target_arch = "aarch64")))
+const SYS_MUNMAP_DIFF: Int = 11
+
+// Read-only file mapping (Linux); null on any failure or non-Linux
+// target, in which case callers fall back to read().
+@cfg(target_os = "linux")
+fn mmap_file(fd: Int, len: USize) unsafe io -> RawPtr {
+  let r = syscall(SYS_MMAP_DIFF, ptr_from_int(0usize), len, 1, 2, fd, 0)
+  if r < 0 && r >= -4095 { return ptr_from_int(0usize) }
+  ptr_from_int(to_usize(r))
+}
+
+@cfg(not(target_os = "linux"))
+fn mmap_file(fd: Int, len: USize) unsafe io -> RawPtr { ptr_from_int(0usize) }
+
+@cfg(target_os = "linux")
+fn unmap_file(ptr: RawPtr, len: USize) unsafe io {
+  let _ = syscall(SYS_MUNMAP_DIFF, ptr, len)
+}
+
+@cfg(not(target_os = "linux"))
+fn unmap_file(ptr: RawPtr, len: USize) unsafe io {}
+
+const OUT_CAP: USize = 262144usize
 
 /* Inputs larger than 512 MiB are rejected rather than grown without bound. */
 const MAX_INPUT: USize = 536870912usize
@@ -27,10 +57,15 @@ struct RawBuf {
   ptr: RawPtr
   len: USize
   cap: USize
+  mapped: Bool
 }
 
-fn raw_free(b: RawBuf) unsafe {
-  if b.cap > 0usize { heap_free(b.ptr) }
+fn raw_free(b: RawBuf) unsafe io {
+  if b.mapped {
+    unmap_file(b.ptr, b.len)
+  } else if b.cap > 0usize {
+    heap_free(b.ptr)
+  }
 }
 
 fn read_all(path: String) io fails String -> RawBuf {
@@ -48,19 +83,29 @@ fn read_all(path: String) io fails String -> RawBuf {
       close_fd = true
     }
     var cap: USize = 65536usize
+    var fsz0: USize = 0usize
     if close_fd {
       let st = heap_alloc(144usize)
       let fr = syscall(SYS_FSTAT, fd, st, 0, 0, 0, 0)
       if fr == 0 {
         let mode = load_u32(st, STAT_MODE_OFF)
         if (mode & 0xf000u32) == 0x8000u32 {
-          let fsz = to_usize(load_u64(st, 48usize))
-          if fsz > 0usize && fsz <= MAX_INPUT {
-            cap = fsz + 64usize
+          fsz0 = to_usize(load_u64(st, 48usize))
+          if fsz0 > 0usize && fsz0 <= MAX_INPUT {
+            cap = fsz0 + 64usize
           }
         }
       }
       heap_free(st)
+      // Zero-copy read-only mapping for a single regular file; the
+      // buffer is never written. Any failure falls through to read().
+      if fsz0 > 0usize && fsz0 <= MAX_INPUT {
+        let mp = mmap_file(fd, fsz0)
+        if int_from_ptr(mp) != 0usize {
+          let _ = syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+          return RawBuf(ptr: mp, len: fsz0, cap: fsz0, mapped: true)
+        }
+      }
     }
     var ptr = heap_alloc(cap)
     var len: USize = 0usize
@@ -92,7 +137,7 @@ fn read_all(path: String) io fails String -> RawBuf {
       }
     }
     if close_fd { let _ = syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0) }
-    RawBuf(ptr: ptr, len: len, cap: cap)
+    RawBuf(ptr: ptr, len: len, cap: cap, mapped: false)
   }
 }
 
@@ -174,7 +219,8 @@ fn out_label(inout o: OutBuf, a: USize, b: USize) unsafe io fails String {
   }
 }
 
-/* Compact line descriptor array: 24 bytes per line [off: U64, len: U64, hash: U64] */
+/* Compact line descriptor array: 16 bytes per line [off: U32, len: U32, hash: U64];
+   offsets fit U32 because inputs are capped at 512 MiB. */
 struct LineIndex {
   buf: RawPtr
   recs: RawPtr
@@ -182,41 +228,92 @@ struct LineIndex {
   cap: USize
 }
 
+@inline(always)
+fn hash_combine(h: U64, len: USize) -> U64 {
+  h ^ wrapping_mul(to_u64(len), 0x9e3779b185ebca87u64)
+}
+
+// Single-chain word-wise hash; the tail word is anchored at len-8
+// (overlapping the previous word) instead of a per-byte tail loop.
+@inline(always)
 fn hash_line(p: RawPtr, len: USize) unsafe -> U64 {
   var h: U64 = 0xcbf29ce484222325u64
   var i: USize = 0usize
   while i + 8usize <= len {
-    h = wrapping_mul(h ^ load_u64(p, i), 0x100000001b3u64)
+    h = wrapping_mul(h ^ load_u64(p, i), 0x9e3779b185ebca87u64)
     i += 8usize
   }
-  while i < len {
-    h = wrapping_mul(h ^ to_u64(load_u8(p, i)), 0x100000001b3u64)
-    i += 1usize
+  if len >= 8usize {
+    if i < len {
+      h = wrapping_mul(h ^ load_u64(p, len - 8usize), 0x9e3779b185ebca87u64)
+    }
+  } else {
+    while i < len {
+      h = wrapping_mul(h ^ to_u64(load_u8(p, i)), 0x9e3779b185ebca87u64)
+      i += 1usize
+    }
   }
-  h ^ to_u64(len)
+  hash_combine(h, len)
+}
+
+@inline(always)
+fn scan_line(buf: RawPtr, pos: USize, end: USize) unsafe -> (USize, U64) {
+  let rem = end - pos
+  if rem < 8usize {
+    let nl = mem_find_byte(ptr_off(buf, pos), rem, 10u8)
+    let llen = if nl < rem { nl + 1usize } else { rem }
+    return (llen, hash_line(ptr_off(buf, pos), llen))
+  }
+  // SWAR newline scan fused with the line hash: each scanned word is
+  // folded as it is tested (raw_word reused, no second pass).
+  var h: U64 = 0xcbf29ce484222325u64
+  var scan = pos
+  loop {
+    if scan + 8usize <= end && scan - pos < 32usize {
+      let wraw = load_u64(buf, scan)
+      let w = wraw ^ 0x0a0a0a0a0a0a0a0au64
+      let m = wrapping_sub(w, 0x0101010101010101u64) & (w ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+      if m != 0u64 {
+        let k = to_usize(ctz(m) >> 3u64)
+        let llen = (scan - pos) + k + 1usize
+        if k == 7usize {
+          h = wrapping_mul(h ^ wraw, 0x9e3779b185ebca87u64)
+        } else if llen >= 8usize {
+          h = wrapping_mul(h ^ load_u64(buf, pos + llen - 8usize), 0x9e3779b185ebca87u64)
+        } else {
+          var bi: USize = 0usize
+          while bi < llen {
+            h = wrapping_mul(h ^ to_u64(load_u8(buf, pos + bi)), 0x9e3779b185ebca87u64)
+            bi += 1usize
+          }
+        }
+        return (llen, hash_combine(h, llen))
+      }
+      h = wrapping_mul(h ^ wraw, 0x9e3779b185ebca87u64)
+      scan += 8usize
+      continue
+    }
+    let tail = end - scan
+    let nl = mem_find_byte(ptr_off(buf, scan), tail, 10u8)
+    let llen = if nl < tail { (scan - pos) + nl + 1usize } else { rem }
+    return (llen, hash_line(ptr_off(buf, pos), llen))
+  }
 }
 
 fn index_lines(buf: RawPtr, start: USize, end: USize) unsafe -> LineIndex {
-  var cap: USize = 256usize
-  var recs = heap_alloc(cap * 24usize)
+  // Exact line count first (one AVX2 pass) so recs never regrows.
+  var cap = mem_count_byte(ptr_off(buf, start), end - start, 10u8)
+  if end > start && load_u8(buf, end - 1usize) != 10u8 { cap += 1usize }
+  if cap == 0usize { cap = 1usize }
+  var recs = heap_alloc(cap << 4usize)
   var count: USize = 0usize
   var pos = start
   while pos < end {
-    let rem = end - pos
-    let nl = mem_find_byte(ptr_off(buf, pos), rem, 10u8)
-    let llen = if nl < rem { nl + 1usize } else { rem }
-    if count == cap {
-      let ncap = cap * 2usize
-      let nrecs = heap_alloc(ncap * 24usize)
-      copy_bytes(nrecs, recs, count * 24usize)
-      heap_free(recs)
-      recs = nrecs
-      cap = ncap
-    }
-    let r = count * 24usize
-    store_u64(recs, r, to_u64(pos))
-    store_u64(recs, r + 8usize, to_u64(llen))
-    store_u64(recs, r + 16usize, hash_line(ptr_off(buf, pos), llen))
+    let (llen, hline) = scan_line(buf, pos, end)
+    let r = count << 4usize
+    store_u32(recs, r, to_u32(pos))
+    store_u32(recs, r + 4usize, to_u32(llen))
+    store_u64(recs, r + 8usize, hline)
     count += 1usize
     pos += llen
   }
@@ -224,20 +321,42 @@ fn index_lines(buf: RawPtr, start: USize, end: USize) unsafe -> LineIndex {
 }
 
 @inline(always)
-fn li_off(ref l: LineIndex, i: USize) unsafe -> USize { to_usize(load_u64(l.recs, i * 24usize)) }
+fn li_off(ref l: LineIndex, i: USize) unsafe -> USize { to_usize(load_u32(l.recs, i << 4usize)) }
 @inline(always)
-fn li_len(ref l: LineIndex, i: USize) unsafe -> USize { to_usize(load_u64(l.recs, i * 24usize + 8usize)) }
+fn li_len(ref l: LineIndex, i: USize) unsafe -> USize { to_usize(load_u32(l.recs, (i << 4usize) + 4usize)) }
 @inline(always)
-fn li_hash(ref l: LineIndex, i: USize) unsafe -> U64 { load_u64(l.recs, i * 24usize + 16usize) }
+fn li_hash(ref l: LineIndex, i: USize) unsafe -> U64 { load_u64(l.recs, (i << 4usize) + 8usize) }
 
 @inline(always)
 fn lines_eq(ref a: LineIndex, i: USize, ref b: LineIndex, j: USize) unsafe -> Bool {
-  if li_hash(a, i) != li_hash(b, j) { return false }
-  let la = li_len(a, i)
-  if la != li_len(b, j) { return false }
-  let oa = li_off(a, i)
-  let ob = li_off(b, j)
-  mem_first_diff(ptr_off(a.buf, oa), ptr_off(b.buf, ob), la) == la
+  let ra = i << 4usize
+  let rb = j << 4usize
+  if load_u64(a.recs, ra + 8usize) != load_u64(b.recs, rb + 8usize) { return false }
+  let la = to_usize(load_u32(a.recs, ra + 4usize))
+  if la != to_usize(load_u32(b.recs, rb + 4usize)) { return false }
+  let oa = to_usize(load_u32(a.recs, ra))
+  let ob = to_usize(load_u32(b.recs, rb))
+  if la > 64usize {
+    return mem_first_diff(ptr_off(a.buf, oa), ptr_off(b.buf, ob), la) == la
+  }
+  // Verify every byte directly (safe at the end of an unpadded mmap
+  // because every 8-byte load stays within [off, off + la)).
+  if la >= 8usize {
+    if load_u64(a.buf, oa) != load_u64(b.buf, ob) { return false }
+    var k: USize = 8usize
+    while k + 8usize < la {
+      if load_u64(a.buf, oa + k) != load_u64(b.buf, ob + k) { return false }
+      k += 8usize
+    }
+    if load_u64(a.buf, oa + la - 8usize) != load_u64(b.buf, ob + la - 8usize) { return false }
+    return true
+  }
+  var k: USize = 0usize
+  while k < la {
+    if load_u8(a.buf, oa + k) != load_u8(b.buf, ob + k) { return false }
+    k += 1usize
+  }
+  true
 }
 
 /* Linear-space divide-and-conquer Myers O((N+M)D) diff -> marks matched lines in match_a/match_b (1=kept, 0=changed) */
@@ -259,7 +378,9 @@ fn myers_middle_snake(
   ref b: LineIndex, b0: USize, m: USize,
   vf: RawPtr, vb: RawPtr, max_v: USize
 ) unsafe -> Snake {
-  let delta: Int = to_int_u(n) - to_int_u(m)
+  let n_i = to_int_u(n)
+  let m_i = to_int_u(m)
+  let delta: Int = n_i - m_i
   let odd = (delta & 1) != 0
   let limit = wave_limit(n, m)
   let off: Int = to_int_u(max_v)
@@ -279,14 +400,14 @@ fn myers_middle_snake(
       var y = x - k
       let sx = x
       let sy = y
-      while x < to_int_u(n) && y < to_int_u(m) && lines_eq(a, a0 + to_usize(x), b, b0 + to_usize(y)) {
+      while x < n_i && y < m_i && lines_eq(a, a0 + to_usize(x), b, b0 + to_usize(y)) {
         x += 1
         y += 1
       }
       store_i64_at(vf, off + k, x)
       if odd && k >= delta - (d - 1) && k <= delta + (d - 1) {
         let rev_k = delta - k
-        let bx = to_int_u(n) - load_i64_at(vb, off + rev_k)
+        let bx = n_i - load_i64_at(vb, off + rev_k)
         if x >= bx {
           return Snake(ok: true, x: a0 + to_usize(sx), y: b0 + to_usize(sy), u: a0 + to_usize(x), v: b0 + to_usize(y))
         }
@@ -303,9 +424,9 @@ fn myers_middle_snake(
         bx_rev = load_i64_at(vb, off + k - 1) + 1
       }
       var by_rev = bx_rev - k
-      let eu = to_int_u(n) - bx_rev
-      let ev = to_int_u(m) - by_rev
-      while bx_rev < to_int_u(n) && by_rev < to_int_u(m) && lines_eq(a, a0 + n - 1usize - to_usize(bx_rev), b, b0 + m - 1usize - to_usize(by_rev)) {
+      let eu = n_i - bx_rev
+      let ev = m_i - by_rev
+      while bx_rev < n_i && by_rev < m_i && lines_eq(a, a0 + n - 1usize - to_usize(bx_rev), b, b0 + m - 1usize - to_usize(by_rev)) {
         bx_rev += 1
         by_rev += 1
       }
@@ -313,9 +434,9 @@ fn myers_middle_snake(
       if !odd && k >= delta - d && k <= delta + d {
         let fwd_k = delta - k
         let fx = load_i64_at(vf, off + fwd_k)
-        let bx = to_int_u(n) - bx_rev
+        let bx = n_i - bx_rev
         if fx >= bx {
-          let by = to_int_u(m) - by_rev
+          let by = m_i - by_rev
           return Snake(ok: true, x: a0 + to_usize(bx), y: b0 + to_usize(by), u: a0 + to_usize(eu), v: b0 + to_usize(ev))
         }
       }
@@ -388,12 +509,181 @@ fn myers_solve(
   }
 }
 
+/* Hash-table greedy anchor matching for large mostly-equal segments:
+   unchanged lines resync in order, edits are skipped by looking the
+   current line up in the other side's hash table (smallest skip wins).
+   Returns false (leaving keeps untouched) when duplicate lines make
+   the greedy choice ambiguous, so the caller can fall back to Myers. */
+@inline(always)
+fn slot_insert(
+  ref idx: LineIndex, base0: USize, rel: USize, tab: RawPtr, mask: USize, shift: U64
+) unsafe -> Bool {
+  let h = li_hash(idx, base0 + rel)
+  var slot = to_usize(wrapping_mul(h, 0x9e3779b97f4a7c15u64) >> shift)
+  var off = slot << 3usize
+  loop {
+    let v = load_u64(tab, off)
+    if v == 0u64 {
+      store_u64(tab, off, to_u64(rel + 1usize))
+      return false
+    }
+    let e = to_usize(v - 1u64)
+    if li_hash(idx, base0 + e) == h && lines_eq(idx, base0 + e, idx, base0 + rel) {
+      return true
+    }
+    if slot == mask { slot = 0usize; off = 0usize } else { slot += 1usize; off += 8usize }
+  }
+}
+
+@inline(always)
+fn slot_find(
+  ref src: LineIndex, s0: USize, srel: USize,
+  ref dst: LineIndex, d0: USize, tab: RawPtr, mask: USize, shift: U64
+) unsafe -> (Bool, USize) {
+  let h = li_hash(src, s0 + srel)
+  var slot = to_usize(wrapping_mul(h, 0x9e3779b97f4a7c15u64) >> shift)
+  var off = slot << 3usize
+  loop {
+    let v = load_u64(tab, off)
+    if v == 0u64 { return (false, 0usize) }
+    let drel = to_usize(v - 1u64)
+    if li_hash(dst, d0 + drel) == h && lines_eq(src, s0 + srel, dst, d0 + drel) {
+      return (true, drel)
+    }
+    if slot == mask { slot = 0usize; off = 0usize } else { slot += 1usize; off += 8usize }
+  }
+}
+
+fn mark_matches_greedy(
+  ref a: LineIndex, a0: USize, n: USize,
+  ref b: LineIndex, b0: USize, m: USize,
+  keep_a: RawPtr, keep_b: RawPtr
+) unsafe -> Bool {
+  if n == 0usize || m == 0usize { return true }
+  let big = if n > m { n } else { m }
+  if big > 4000000usize { return false }
+  var cap_pow: USize = 16usize
+  let need = big * 2usize + 16usize
+  while cap_pow < need { cap_pow *= 2usize }
+  let mask = cap_pow - 1usize
+  var lg: U64 = 0u64
+  while (1usize << to_usize(lg)) < cap_pow { lg += 1u64 }
+  let shift = 64u64 - lg
+  let tab_a = heap_alloc(cap_pow * 8usize)
+  let tab_b = heap_alloc(cap_pow * 8usize)
+  var zo: USize = 0usize
+  let zlim = cap_pow << 3usize
+  while zo < zlim {
+    store_u64(tab_a, zo, 0u64)
+    store_u64(tab_b, zo, 0u64)
+    zo += 8usize
+  }
+  var dups: USize = 0usize
+  var vi: USize = 0usize
+  while vi < n {
+    if slot_insert(a, a0, vi, tab_a, mask, shift) { dups += 1usize }
+    vi += 1usize
+  }
+  vi = 0usize
+  while vi < m {
+    if slot_insert(b, b0, vi, tab_b, mask, shift) { dups += 1usize }
+    vi += 1usize
+  }
+  if dups > 1024usize {
+    heap_free(tab_a)
+    heap_free(tab_b)
+    return false
+  }
+  var i: USize = 0usize
+  var j: USize = 0usize
+  while i < n && j < m {
+    if lines_eq(a, a0 + i, b, b0 + j) {
+      store_u8(keep_a, a0 + i, 1u8)
+      store_u8(keep_b, b0 + j, 1u8)
+      i += 1usize
+      j += 1usize
+      continue
+    }
+    let (fb, jb) = slot_find(a, a0, i, b, b0, tab_b, mask, shift)
+    let (fa, ia) = slot_find(b, b0, j, a, a0, tab_a, mask, shift)
+    if fb && jb > j && (!fa || ia <= i || jb - j <= ia - i) {
+      j = jb
+      continue
+    }
+    if fa && ia > i {
+      i = ia
+      continue
+    }
+    // Replacement (or no resync found): consume one line from each.
+    i += 1usize
+    j += 1usize
+  }
+  heap_free(tab_a)
+  heap_free(tab_b)
+  true
+}
+
+
+/* Window resync for large segments: match lines in order; at a
+   mismatch, resync by skipping up to 8 lines on either side (the
+   common single-line change/insert/delete shapes). Aborts (returns
+   false, caller resets the segment keeps) when replacements streak
+   past the window, so larger edits use the hash-table path. */
+fn mark_matches_window(
+  ref a: LineIndex, a0: USize, n: USize,
+  ref b: LineIndex, b0: USize, m: USize,
+  keep_a: RawPtr, keep_b: RawPtr
+) unsafe -> Bool {
+  var i: USize = 0usize
+  var j: USize = 0usize
+  var streak: USize = 0usize
+  while i < n && j < m {
+    if lines_eq(a, a0 + i, b, b0 + j) {
+      store_u8(keep_a, a0 + i, 1u8)
+      store_u8(keep_b, b0 + j, 1u8)
+      i += 1usize
+      j += 1usize
+      streak = 0usize
+      continue
+    }
+    var resynced = false
+    var k: USize = 1usize
+    while k <= 8usize && !resynced {
+      if i + k < n && lines_eq(a, a0 + i + k, b, b0 + j) {
+        i += k
+        resynced = true
+      } else if j + k < m && lines_eq(a, a0 + i, b, b0 + j + k) {
+        j += k
+        resynced = true
+      }
+      k += 1usize
+    }
+    if resynced {
+      streak = 0usize
+      continue
+    }
+    i += 1usize
+    j += 1usize
+    streak += 1usize
+    if streak > 8usize { return false }
+  }
+  true
+}
+
 fn mark_matches(
   ref a: LineIndex, a0: USize, n: USize,
   ref b: LineIndex, b0: USize, m: USize,
   keep_a: RawPtr, keep_b: RawPtr
 ) unsafe {
   if n == 0usize || m == 0usize { return }
+  if n > 4096usize || m > 4096usize {
+    if mark_matches_window(a, a0, n, b, b0, m, keep_a, keep_b) { return }
+    var zi2 = a0
+    while zi2 < a0 + n { store_u8(keep_a, zi2, 0u8); zi2 += 1usize }
+    zi2 = b0
+    while zi2 < b0 + m { store_u8(keep_b, zi2, 0u8); zi2 += 1usize }
+    if mark_matches_greedy(a, a0, n, b, b0, m, keep_a, keep_b) { return }
+  }
   // Each wave visits diagonals -d..d and reads their immediate neighbors.
   // Recursive subproblems only decrease n + m, so reuse these two buffers.
   let offset = wave_limit(n, m) + 1usize
@@ -450,7 +740,7 @@ struct EditHunk {
 fn emit_unified(
   inout o: OutBuf, first: String, second: String,
   ref a: LineIndex, ref b: LineIndex,
-  ref hunks: List[EditHunk], context: USize
+  ref hunks: List[EditHunk], context: USize, base_lines: USize
 ) unsafe io fails String {
   if hunks.len() == 0usize { return }
   // A line consumes at least one input byte. Clamp here for all callers,
@@ -481,8 +771,8 @@ fn emit_unified(
     let b_end = if b_sat < b.count { b_sat } else { b.count }
     let a_cnt = a_end - a_start
     let b_cnt = b_end - b_start
-    let a_hdr = if a_cnt == 0usize { a_start } else { a_start + 1usize }
-    let b_hdr = if b_cnt == 0usize { b_start } else { b_start + 1usize }
+    let a_hdr = if a_cnt == 0usize { base_lines + a_start } else { base_lines + a_start + 1usize }
+    let b_hdr = if b_cnt == 0usize { base_lines + b_start } else { base_lines + b_start + 1usize }
     out_str(inout o, "@@ -")?
     out_usize(inout o, a_hdr)?
     if a_cnt != 1usize {
@@ -525,10 +815,648 @@ fn emit_unified(
   }
 }
 
+// Find the last LF in [lo, end), scanning backwards word-wise.
+// SWAR zero-byte hits above the true newline are verified and
+// skipped, so candidates are always real LF bytes.
+fn find_prev_nl(buf: RawPtr, end: USize, lo: USize) unsafe -> (Bool, USize) {
+  var e = end
+  while e > lo {
+    let cs = if e - lo >= 8usize { e - 8usize } else { lo }
+    let clen = e - cs
+    if clen == 8usize {
+      let w = load_u64(buf, cs) ^ 0x0a0a0a0a0a0a0a0au64
+      var m = wrapping_sub(w, 0x0101010101010101u64) & (w ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+      while m != 0u64 {
+        let bitpos = 63u32 - clz(m)
+        let idx = cs + to_usize(bitpos >> 3u32)
+        if load_u8(buf, idx) == 10u8 { return (true, idx) }
+        m = m ^ (1u64 << to_u64(bitpos))
+      }
+      e = cs
+    } else {
+      var i = e
+      while i > cs {
+        i -= 1usize
+        if load_u8(buf, i) == 10u8 { return (true, i) }
+      }
+      e = cs
+    }
+  }
+  (false, lo)
+}
+
+// Start of the line containing byte `pos` (pos may == len at EOF).
+fn line_start_before(buf: RawPtr, pos: USize, lo: USize) unsafe -> USize {
+  let (found, idx) = find_prev_nl(buf, pos, lo)
+  if found { idx + 1usize } else { lo }
+}
+
+// Common byte suffix of both buffers (word-wise backwards), advanced
+// to the next offset that is a line start in both files. Returns the
+// (a_start, b_start) of the equal trailing line sequence (possibly EOF).
+fn suffix_trim_start(
+  ap: RawPtr, alen: USize, bp: RawPtr, blen: USize
+) unsafe -> (USize, USize) {
+  let mlen = if alen < blen { alen } else { blen }
+  var s: USize = 0usize
+  var ea = alen
+  var eb = blen
+  while ea >= 8usize && eb >= 8usize {
+    if load_u64(ap, ea - 8usize) != load_u64(bp, eb - 8usize) { break }
+    ea -= 8usize
+    eb -= 8usize
+    s += 8usize
+  }
+  while s < mlen && load_u8(ap, alen - 1usize - s) == load_u8(bp, blen - 1usize - s) {
+    s += 1usize
+  }
+  let csa = alen - s
+  let csb = blen - s
+  var r: USize = 0usize
+  while r < s {
+    var boundary = false
+    if r > 0usize {
+      boundary = load_u8(ap, csa + r - 1usize) == 10u8
+    } else {
+      boundary = (csa == 0usize || load_u8(ap, csa - 1usize) == 10u8) && (csb == 0usize || load_u8(bp, csb - 1usize) == 10u8)
+    }
+    if boundary { break }
+    r += 1usize
+  }
+  (csa + r, csb + r)
+}
+
+// Start of the last line within [lo, end).
+fn last_line_start(buf: RawPtr, end: USize, lo: USize) unsafe -> USize {
+  var e2 = end
+  if e2 > lo && load_u8(buf, e2 - 1usize) == 10u8 { e2 -= 1usize }
+  let (found, idx) = find_prev_nl(buf, e2, lo)
+  if found { idx + 1usize } else { lo }
+}
+
+fn open_fd(path: String) unsafe io fails String -> Int {
+  if path == "-" { return 0 }
+  let cs = cstr_alloc(path)
+  var fd = -4
+  while fd == -4 {
+    let r = syscall(SYS_OPENAT, -100, cs, 0, 0, 0, 0)
+    fd = r
+  }
+  heap_free(cs)
+  if fd < 0 { fail path + ": cannot open" }
+  fd
+}
+
+fn fill_chunk(fd: Int, buf: RawPtr, want: USize, path: String) unsafe io fails String -> USize {
+  var got = 0usize
+  while got < want {
+    let n = syscall(SYS_READ, fd, ptr_off(buf, got), want - got, 0, 0, 0)
+    if n == -4 { continue }
+    if n < 0 { fail path + ": read error" }
+    if n == 0 { break }
+    got += to_usize(n)
+  }
+  got
+}
+
+// Brief-mode comparison without materializing either file:
+// stream both inputs in 64 KiB chunks and stop at the first
+// difference (or the shorter EOF). Enforces the same 512 MiB
+// input cap as read_all.
+fn files_differ_chunked(first: String, second: String) unsafe io fails String -> Bool {
+  let fa = open_fd(first)?
+  let fb = open_fd(second)?
+  let ba = heap_alloc(65536usize)
+  let bb = heap_alloc(65536usize)
+  var total = 0usize
+  var differ = false
+  var done = false
+  while !done {
+    let na = fill_chunk(fa, ba, 65536usize, first)?
+    total += na
+    if total > MAX_INPUT {
+      heap_free(ba)
+      heap_free(bb)
+      if first != "-" { let _ = syscall(SYS_CLOSE, fa, 0, 0, 0, 0, 0) }
+      if second != "-" { let _ = syscall(SYS_CLOSE, fb, 0, 0, 0, 0, 0) }
+      fail first + ": input exceeds 512 MiB limit"
+    }
+    if na == 0usize {
+      let nb1 = fill_chunk(fb, bb, 1usize, second)?
+      differ = nb1 > 0usize
+      done = true
+    } else {
+      let nb = fill_chunk(fb, bb, na, second)?
+      let m = if na < nb { na } else { nb }
+      if mem_first_diff(ba, bb, m) < m {
+        differ = true
+        done = true
+      } else if nb < na {
+        differ = true
+        done = true
+      } else if na < 65536usize {
+        let nb1 = fill_chunk(fb, bb, 1usize, second)?
+        differ = nb1 > 0usize
+        done = true
+      }
+    }
+  }
+  heap_free(ba)
+  heap_free(bb)
+  if first != "-" { let _ = syscall(SYS_CLOSE, fa, 0, 0, 0, 0, 0) }
+  if second != "-" { let _ = syscall(SYS_CLOSE, fb, 0, 0, 0, 0, 0) }
+  differ
+}
+
+
+/* AVX2 streaming sync-diff: walk both buffers with mem_first_diff over
+   the long identical stretches, and only at a mismatch search a small
+   window (<=8 lines per side) for a resync point confirmed by the next
+   2 matching lines (or exact joint EOF) with no earlier skipped line
+   equal to the anchor. Byte-exact span compares only. Any failure
+   bails out before anything is emitted, and the caller falls back to
+   the indexed Myers path. Eligible only when both inputs are
+   non-empty and end with "\n" (no trailing-NL edge cases). */
+struct StreamOp {
+  a0: USize
+  a1: USize
+  aoff0: USize
+  aoff1: USize
+  b0: USize
+  b1: USize
+  boff0: USize
+  boff1: USize
+}
+
+fn span_eq(
+  ap: RawPtr, ao: USize, al: USize, bp: RawPtr, bo: USize, bl: USize
+) unsafe -> Bool {
+  if al != bl { return false }
+  mem_first_diff(ptr_off(ap, ao), ptr_off(bp, bo), al) == al
+}
+
+fn stream_emit_range(
+  inout o: OutBuf, buf: RawPtr, start: USize, end: USize, prefix: U8
+) unsafe io fails String {
+  var pos = start
+  while pos < end {
+    let nl = mem_find_byte(ptr_off(buf, pos), end - pos, 10u8)
+    let le = if nl < end - pos { pos + nl + 1usize } else { end }
+    out_byte(inout o, prefix)?
+    out_bytes(inout o, ptr_off(buf, pos), le - pos)?
+    pos = le
+  }
+}
+
+fn stream_emit_range2(
+  inout o: OutBuf, buf: RawPtr, start: USize, end: USize, p1: U8, p2: U8
+) unsafe io fails String {
+  var pos = start
+  while pos < end {
+    let nl = mem_find_byte(ptr_off(buf, pos), end - pos, 10u8)
+    let le = if nl < end - pos { pos + nl + 1usize } else { end }
+    out_byte(inout o, p1)?
+    out_byte(inout o, p2)?
+    out_bytes(inout o, ptr_off(buf, pos), le - pos)?
+    pos = le
+  }
+}
+
+fn stream_trio(ref eqm: [U8; 256], na: USize, nb: USize, x: USize, y: USize) unsafe -> Bool {
+  if x + 2usize >= na || y + 2usize >= nb { return false }
+  eqm[(x << 4usize) + y] == 1u8 && eqm[((x + 1usize) << 4usize) + (y + 1usize)] == 1u8 && eqm[((x + 2usize) << 4usize) + (y + 2usize)] == 1u8
+}
+
+fn stream_trio_unique(ref eqm: [U8; 256], na: USize, nb: USize, x: USize, y: USize) unsafe -> Bool {
+  var ux: USize = 0usize
+  while ux <= x + 2usize {
+    var uy: USize = 0usize
+    while uy <= y + 2usize {
+      var skip_diag = false
+      if ux == x && uy == y { skip_diag = true }
+      if ux > x && uy > y && ux - x == uy - y { skip_diag = true }
+      if !skip_diag && stream_trio(eqm, na, nb, ux, uy) { return false }
+      uy += 1usize
+    }
+    ux += 1usize
+  }
+  true
+}
+
+fn stream_anchor_unique(
+  ap: RawPtr, pa: USize, ref ao: [USize; 13], bp: RawPtr, pb: USize, ref bo: [USize; 13], x: USize, y: USize
+) unsafe -> Bool {
+  var t: USize = 0usize
+  while t < 3usize {
+    let aoff_t = ao[x + t]
+    let alen_t = ao[x + t + 1usize] - aoff_t
+    var ca: USize = 0usize
+    var u: USize = 0usize
+    while u <= x + 2usize {
+      if span_eq(ap, pa + ao[u], ao[u + 1usize] - ao[u], ap, pa + aoff_t, alen_t) { ca += 1usize }
+      u += 1usize
+    }
+    var cb: USize = 0usize
+    var v: USize = 0usize
+    while v <= y + 2usize {
+      if span_eq(bp, pb + bo[v], bo[v + 1usize] - bo[v], ap, pa + aoff_t, alen_t) { cb += 1usize }
+      v += 1usize
+    }
+    if ca != 1usize || cb != 1usize { return false }
+    t += 1usize
+  }
+  true
+}
+
+fn stream_range_has(
+  ap: RawPtr, pa: USize, ref ao: [USize; 13], lo: USize, hi: USize, tp: RawPtr, toff: USize, tlen: USize
+) unsafe -> Bool {
+  var u = lo
+  while u < hi {
+    if span_eq(ap, pa + ao[u], ao[u + 1usize] - ao[u], tp, toff, tlen) { return true }
+    u += 1usize
+  }
+  false
+}
+
+fn stream_cross_has(
+  ap: RawPtr, pa: USize, ref ao: [USize; 13], alo: USize, ahi: USize,
+  bp: RawPtr, pb: USize, ref bo: [USize; 13], blo: USize, bhi: USize
+) unsafe -> Bool {
+  var x = alo
+  while x < ahi {
+    var y = blo
+    while y < bhi {
+      if span_eq(ap, pa + ao[x], ao[x + 1usize] - ao[x], bp, pb + bo[y], bo[y + 1usize] - bo[y]) { return true }
+      y += 1usize
+    }
+    x += 1usize
+  }
+  false
+}
+
+fn stream_suffix_ops(
+  ap: RawPtr, alen: USize, bp: RawPtr, blen: USize, pa: USize, pb: USize, la: USize, lb: USize, inout ops: List[StreamOp]
+) unsafe {
+  let a_idx = index_lines(ap, pa, alen)
+  let b_idx = index_lines(bp, pb, blen)
+  let an = a_idx.count
+  let bn = b_idx.count
+  let keep_a = heap_alloc(an + 1usize)
+  let keep_b = heap_alloc(bn + 1usize)
+  var zi: USize = 0usize
+  while zi < an { store_u8(keep_a, zi, 0u8); zi += 1usize }
+  zi = 0usize
+  while zi < bn { store_u8(keep_b, zi, 0u8); zi += 1usize }
+  mark_matches(a_idx, 0usize, an, b_idx, 0usize, bn, keep_a, keep_b)
+  var ii: USize = 0usize
+  var jj: USize = 0usize
+  while ii < an || jj < bn {
+    if ii < an && jj < bn && load_u8(keep_a, ii) != 0u8 && load_u8(keep_b, jj) != 0u8 {
+      ii += 1usize
+      jj += 1usize
+      continue
+    }
+    let x = ii
+    let y = jj
+    while ii < an && load_u8(keep_a, ii) == 0u8 { ii += 1usize }
+    while jj < bn && load_u8(keep_b, jj) == 0u8 { jj += 1usize }
+    let aoff0 = if x < an { li_off(a_idx, x) } else { alen }
+    let aoff1 = if ii < an { li_off(a_idx, ii) } else { alen }
+    let boff0 = if y < bn { li_off(b_idx, y) } else { blen }
+    let boff1 = if jj < bn { li_off(b_idx, jj) } else { blen }
+    (inout ops).push(StreamOp(a0: la + x, a1: la + ii, aoff0: aoff0, aoff1: aoff1, b0: lb + y, b1: lb + jj, boff0: boff0, boff1: boff1))
+  }
+  heap_free(keep_a)
+  heap_free(keep_b)
+  heap_free(a_idx.recs)
+  heap_free(b_idx.recs)
+}
+
+fn try_stream_diff(
+  ref ab: RawBuf, ref bb: RawBuf, first_label: String, second_label: String, unified: Bool, ctx: USize
+) unsafe io fails String -> Bool {
+  if ab.len == 0usize || bb.len == 0usize { return false }
+  if load_u8(ab.ptr, ab.len - 1usize) != 10u8 { return false }
+  if load_u8(bb.ptr, bb.len - 1usize) != 10u8 { return false }
+  let ap = ab.ptr
+  let bp = bb.ptr
+  let alen = ab.len
+  let blen = bb.len
+  var ops: List[StreamOp] = List.empty()
+  var pa: USize = 0usize
+  var pb: USize = 0usize
+  var la: USize = 0usize
+  var lb: USize = 0usize
+  var done = false
+  while !done {
+    let rem_a = alen - pa
+    let rem_b = blen - pb
+    let min_rem = if rem_a < rem_b { rem_a } else { rem_b }
+    let d = if min_rem == 0usize { 0usize } else { mem_first_diff(ptr_off(ap, pa), ptr_off(bp, pb), min_rem) }
+    if pa + d == alen && pb + d == blen { done = true; break }
+    let sp = line_start_before(ap, pa + d, pa)
+    let synced = sp - pa
+    if synced > 0usize {
+      let cnt = mem_count_byte(ptr_off(ap, pa), synced, 10u8)
+      la += cnt
+      lb += cnt
+      pa += synced
+      pb += synced
+    }
+    // Offsets of the next <=12 line starts on each side (relative).
+    var ao: [USize; 13] = [0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize]
+    var bo: [USize; 13] = [0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize]
+    var na: USize = 0usize
+    var posa = pa
+    while na < 12usize && posa < alen {
+      let nl = mem_find_byte(ptr_off(ap, posa), alen - posa, 10u8)
+      if nl >= alen - posa { break }
+      posa += nl + 1usize
+      na += 1usize
+      ao[na] = posa - pa
+    }
+    let _eofa = posa == alen
+    var nb: USize = 0usize
+    var posb = pb
+    while nb < 12usize && posb < blen {
+      let nl = mem_find_byte(ptr_off(bp, posb), blen - posb, 10u8)
+      if nl >= blen - posb { break }
+      posb += nl + 1usize
+      nb += 1usize
+      bo[nb] = posb - pb
+    }
+    let _eofb = posb == blen
+    if pa == alen || pb == blen {
+      stream_suffix_ops(ap, alen, bp, blen, pa, pb, la, lb, inout ops)
+      break
+    }
+    // Form search: a single resync op confirmed by a unique trio
+    // anchor, or a two-op sequence (close edits) ending in one.
+    // Accepted only when exactly one form passes every guard;
+    // otherwise the exact indexed suffix matcher takes over.
+    var eqm: [U8; 256] = [0u8; 256]
+    var ex: USize = 0usize
+    while ex < na {
+      var ey: USize = 0usize
+      while ey < nb {
+        if span_eq(ap, pa + ao[ex], ao[ex + 1usize] - ao[ex], bp, pb + bo[ey], bo[ey + 1usize] - bo[ey]) {
+          eqm[(ex << 4usize) + ey] = 1u8
+        }
+        ey += 1usize
+      }
+      ex += 1usize
+    }
+    var form_count: USize = 0usize
+    var form_kind: USize = 0usize
+    var s_da: USize = 0usize
+    var s_db: USize = 0usize
+    var t_da1: USize = 0usize
+    var t_db1: USize = 0usize
+    var t_t1: USize = 0usize
+    var t_a2: USize = 0usize
+    var t_b2: USize = 0usize
+    var ssum: USize = 1usize
+    while ssum <= 8usize {
+      var da: USize = 0usize
+      while da <= ssum {
+        let db = ssum - da
+        if da < na && db < nb && eqm[(da << 4usize) + db] == 1u8 {
+          let aoff_a = pa + ao[da]
+          let alen_a = ao[da + 1usize] - ao[da]
+          if !stream_range_has(ap, pa, ao, 0usize, da, ap, aoff_a, alen_a) && !stream_range_has(bp, pb, bo, 0usize, db, ap, aoff_a, alen_a) && !stream_cross_has(ap, pa, ao, 0usize, da, bp, pb, bo, 0usize, db) {
+            if stream_trio(eqm, na, nb, da, db) && stream_trio_unique(eqm, na, nb, da, db) && stream_anchor_unique(ap, pa, ao, bp, pb, bo, da, db) {
+              form_count += 1usize
+              if form_count == 1usize { form_kind = 1usize; s_da = da; s_db = db }
+            }
+          }
+        }
+        da += 1usize
+      }
+      ssum += 1usize
+    }
+    var ssum1: USize = 1usize
+    while ssum1 <= 8usize {
+      var da1: USize = 0usize
+      while da1 <= ssum1 {
+        let db1 = ssum1 - da1
+        if da1 < na && db1 < nb && eqm[(da1 << 4usize) + db1] == 1u8 {
+          let aoff_1 = pa + ao[da1]
+          let alen_1 = ao[da1 + 1usize] - ao[da1]
+          if !stream_range_has(ap, pa, ao, 0usize, da1, ap, aoff_1, alen_1) && !stream_range_has(bp, pb, bo, 0usize, db1, ap, aoff_1, alen_1) && !stream_cross_has(ap, pa, ao, 0usize, da1, bp, pb, bo, 0usize, db1) {
+            var t1: USize = 0usize
+            var t1_more = true
+            while t1_more && da1 + t1 < na && db1 + t1 < nb {
+              if eqm[((da1 + t1) << 4usize) + (db1 + t1)] == 1u8 { t1 += 1usize } else { t1_more = false }
+            }
+            if t1 < 3usize {
+              let base_a = da1 + t1
+              let base_b = db1 + t1
+              var ssum2: USize = 1usize
+              while ssum2 <= 8usize {
+                var da2: USize = 0usize
+                while da2 <= ssum2 {
+                  let db2 = ssum2 - da2
+                  let a2 = base_a + da2
+                  let b2 = base_b + db2
+                  if a2 < na && b2 < nb && eqm[(a2 << 4usize) + b2] == 1u8 {
+                    let aoff_2 = pa + ao[a2]
+                    let alen_2 = ao[a2 + 1usize] - ao[a2]
+                    let g_ok = !stream_range_has(ap, pa, ao, 0usize, da1, ap, aoff_2, alen_2) && !stream_range_has(ap, pa, ao, base_a, a2, ap, aoff_2, alen_2) && !stream_range_has(bp, pb, bo, 0usize, db1, ap, aoff_2, alen_2) && !stream_range_has(bp, pb, bo, base_b, b2, ap, aoff_2, alen_2) && !stream_cross_has(ap, pa, ao, 0usize, da1, bp, pb, bo, 0usize, db1) && !stream_cross_has(ap, pa, ao, 0usize, da1, bp, pb, bo, base_b, b2) && !stream_cross_has(ap, pa, ao, base_a, a2, bp, pb, bo, 0usize, db1) && !stream_cross_has(ap, pa, ao, base_a, a2, bp, pb, bo, base_b, b2)
+                    if g_ok && stream_trio(eqm, na, nb, a2, b2) && stream_trio_unique(eqm, na, nb, a2, b2) && stream_anchor_unique(ap, pa, ao, bp, pb, bo, a2, b2) {
+                      form_count += 1usize
+                      if form_count == 1usize { form_kind = 2usize; t_da1 = da1; t_db1 = db1; t_t1 = t1; t_a2 = a2; t_b2 = b2 }
+                    }
+                  }
+                  da2 += 1usize
+                }
+                ssum2 += 1usize
+              }
+            }
+          }
+        }
+        da1 += 1usize
+      }
+      ssum1 += 1usize
+    }
+    if form_count != 1usize {
+      stream_suffix_ops(ap, alen, bp, blen, pa, pb, la, lb, inout ops)
+      break
+    }
+    if form_kind == 1usize {
+      (inout ops).push(StreamOp(a0: la, a1: la + s_da, aoff0: pa, aoff1: pa + ao[s_da], b0: lb, b1: lb + s_db, boff0: pb, boff1: pb + bo[s_db]))
+      pa += ao[s_da]
+      pb += bo[s_db]
+      la += s_da
+      lb += s_db
+    } else {
+      (inout ops).push(StreamOp(a0: la, a1: la + t_da1, aoff0: pa, aoff1: pa + ao[t_da1], b0: lb, b1: lb + t_db1, boff0: pb, boff1: pb + bo[t_db1]))
+      (inout ops).push(StreamOp(a0: la + t_da1 + t_t1, a1: la + t_a2, aoff0: pa + ao[t_da1 + t_t1], aoff1: pa + ao[t_a2], b0: lb + t_db1 + t_t1, b1: lb + t_b2, boff0: pb + bo[t_db1 + t_t1], boff1: pb + bo[t_b2]))
+      pa += ao[t_a2]
+      pb += bo[t_b2]
+      la += t_a2
+      lb += t_b2
+    }
+  }
+  // GNU-style slide-down: a pure insertion/deletion run slides down
+  // over following identical lines (blank-line alignment preference).
+  if ops.len() > 0usize {
+    var soi: USize = 0usize
+    while soi < ops.len() {
+      var sop = ops[soi]
+      let has_next = soi + 1usize < ops.len()
+      let next_a0 = if has_next { ops[soi + 1usize].a0 } else { 999999999usize }
+      let next_b0 = if has_next { ops[soi + 1usize].b0 } else { 999999999usize }
+      if sop.a0 == sop.a1 && sop.b0 < sop.b1 {
+        var sliding = true
+        while sliding && sop.boff1 < blen && sop.aoff0 < alen && sop.a0 + 1usize <= next_a0 {
+          let l1 = mem_find_byte(ptr_off(bp, sop.boff1), blen - sop.boff1, 10u8) + 1usize
+          let l0 = mem_find_byte(ptr_off(bp, sop.boff0), blen - sop.boff0, 10u8) + 1usize
+          if span_eq(bp, sop.boff1, l1, bp, sop.boff0, l0) {
+            sop.a0 += 1usize
+            sop.a1 += 1usize
+            sop.b0 += 1usize
+            sop.b1 += 1usize
+            sop.aoff0 += mem_find_byte(ptr_off(ap, sop.aoff0), alen - sop.aoff0, 10u8) + 1usize
+            sop.aoff1 = sop.aoff0
+            sop.boff0 += l0
+            sop.boff1 += l1
+          } else { sliding = false }
+        }
+      } else if sop.b0 == sop.b1 && sop.a0 < sop.a1 {
+        var sliding = true
+        while sliding && sop.aoff1 < alen && sop.boff0 < blen && sop.b0 + 1usize <= next_b0 {
+          let l1 = mem_find_byte(ptr_off(ap, sop.aoff1), alen - sop.aoff1, 10u8) + 1usize
+          let l0 = mem_find_byte(ptr_off(ap, sop.aoff0), alen - sop.aoff0, 10u8) + 1usize
+          if span_eq(ap, sop.aoff1, l1, ap, sop.aoff0, l0) {
+            sop.b0 += 1usize
+            sop.b1 += 1usize
+            sop.a0 += 1usize
+            sop.a1 += 1usize
+            sop.boff0 += mem_find_byte(ptr_off(bp, sop.boff0), blen - sop.boff0, 10u8) + 1usize
+            sop.boff1 = sop.boff0
+            sop.aoff0 += l0
+            sop.aoff1 += l1
+          } else { sliding = false }
+        }
+      }
+      ops[soi] = sop
+      soi += 1usize
+    }
+  }
+  var o = out_new()
+  if unified {
+    let ctx_e = if ctx > alen + blen { alen + blen } else { ctx }
+    out_str(inout o, "--- " + first_label + "\n")?
+    out_str(inout o, "+++ " + second_label + "\n")?
+    var hi: USize = 0usize
+    while hi < ops.len() {
+      var hj = hi
+      while hj + 1usize < ops.len() && ops[hj + 1usize].a0 <= ops[hj].a1 + ctx_e * 2usize {
+        hj += 1usize
+      }
+      let fop = ops[hi]
+      let lop = ops[hj]
+      var a_start_off = fop.aoff0
+      var a_before: USize = 0usize
+      while a_before < ctx_e && a_start_off > 0usize {
+        a_start_off = last_line_start(ap, a_start_off, 0usize)
+        a_before += 1usize
+      }
+      var b_start_off = fop.boff0
+      var b_before: USize = 0usize
+      while b_before < ctx_e && b_start_off > 0usize {
+        b_start_off = last_line_start(bp, b_start_off, 0usize)
+        b_before += 1usize
+      }
+      var a_end_off = lop.aoff1
+      var a_after: USize = 0usize
+      while a_after < ctx_e && a_end_off < alen {
+        let nl = mem_find_byte(ptr_off(ap, a_end_off), alen - a_end_off, 10u8)
+        if nl >= alen - a_end_off { a_end_off = alen } else { a_end_off += nl + 1usize }
+        a_after += 1usize
+      }
+      var b_end_off = lop.boff1
+      var b_after: USize = 0usize
+      while b_after < ctx_e && b_end_off < blen {
+        let nl = mem_find_byte(ptr_off(bp, b_end_off), blen - b_end_off, 10u8)
+        if nl >= blen - b_end_off { b_end_off = blen } else { b_end_off += nl + 1usize }
+        b_after += 1usize
+      }
+      let a_start_line = fop.a0 - a_before
+      let b_start_line = fop.b0 - b_before
+      let a_cnt = (lop.a1 + a_after) - a_start_line
+      let b_cnt = (lop.b1 + b_after) - b_start_line
+      let a_hdr = if a_cnt == 0usize { a_start_line } else { a_start_line + 1usize }
+      let b_hdr = if b_cnt == 0usize { b_start_line } else { b_start_line + 1usize }
+      out_str(inout o, "@@ -")?
+      out_usize(inout o, a_hdr)?
+      if a_cnt != 1usize {
+        out_byte(inout o, 44u8)?
+        out_usize(inout o, a_cnt)?
+      }
+      out_str(inout o, " +")?
+      out_usize(inout o, b_hdr)?
+      if b_cnt != 1usize {
+        out_byte(inout o, 44u8)?
+        out_usize(inout o, b_cnt)?
+      }
+      out_str(inout o, " @@\n")?
+      stream_emit_range(inout o, ap, a_start_off, fop.aoff0, 32u8)?
+      var k = hi
+      while k <= hj {
+        let op = ops[k]
+        stream_emit_range(inout o, ap, op.aoff0, op.aoff1, 45u8)?
+        stream_emit_range(inout o, bp, op.boff0, op.boff1, 43u8)?
+        if k < hj {
+          stream_emit_range(inout o, ap, op.aoff1, ops[k + 1usize].aoff0, 32u8)?
+        }
+        k += 1usize
+      }
+      stream_emit_range(inout o, ap, lop.aoff1, a_end_off, 32u8)?
+      hi = hj + 1usize
+    }
+  } else {
+    var oi: USize = 0usize
+    while oi < ops.len() {
+      let op = ops[oi]
+      out_label(inout o, op.a0, op.a1)?
+      if op.a0 == op.a1 { out_byte(inout o, 97u8)? }
+      else if op.b0 == op.b1 { out_byte(inout o, 100u8)? }
+      else { out_byte(inout o, 99u8)? }
+      out_label(inout o, op.b0, op.b1)?
+      out_byte(inout o, 10u8)?
+      stream_emit_range2(inout o, ap, op.aoff0, op.aoff1, 60u8, 32u8)?
+      if op.a0 != op.a1 && op.b0 != op.b1 {
+        out_str(inout o, "---\n")?
+      }
+      stream_emit_range2(inout o, bp, op.boff0, op.boff1, 62u8, 32u8)?
+      oi += 1usize
+    }
+  }
+  let fl = out_flush(inout o)
+  heap_free(o.ptr)
+  fl?
+  true
+}
+
 /// Return true for equal inputs. Report differences on stdout using the requested format.
-pub fn diff_files(first: String, second: String, quiet: Bool, unified: Bool, ctx: USize) io fails String -> Bool {
+pub fn diff_files(first: String, second: String, first_label: String, second_label: String, quiet: Bool, unified: Bool, ctx: USize) io fails String -> Bool {
   // Both operands refer to the same stream. Like diff, leave it unread.
   if first == "-" && second == "-" { return true }
+  if quiet {
+    let differ = unsafe { files_differ_chunked(first, second)? }
+    if !differ { return true }
+    var o = unsafe { out_new() }
+    let r = unsafe { out_str(inout o, "Files " + first_label + " and " + second_label + " differ\n") }
+    let f = match r {
+      .ok(_) { unsafe { out_flush(inout o) } }
+      .err(e) { Result.err(e) }
+    }
+    unsafe { heap_free(o.ptr) }
+    f?
+    return false
+  }
   let ab = read_all(first)?
   let bb_ok = match read_all(second) {
     .ok(v) { v }
@@ -545,55 +1473,77 @@ pub fn diff_files(first: String, second: String, quiet: Bool, unified: Bool, ctx
       raw_free(bb_ok)
       return true
     }
-    var o = out_new()
-    if quiet {
-      let r = out_str(inout o, "Files " + first + " and " + second + " differ\n")
-      let f = match r {
-        .ok(_) { out_flush(inout o) }
-        .err(e) { Result.err(e) }
-      }
-      heap_free(o.ptr)
+    let streamed = try_stream_diff(ab, bb_ok, first_label, second_label, unified, ctx)?
+    if streamed {
       raw_free(ab)
       raw_free(bb_ok)
-      f?
       return false
     }
+    var o = out_new()
 
     /* Back up diff_at to the start of its line */
-    var pfx_end = diff_at
-    while pfx_end > 0usize && load_u8(ab.ptr, pfx_end - 1usize) != 10u8 {
-      pfx_end -= 1usize
-    }
+    let pfx_end = line_start_before(ab.ptr, diff_at, 0usize)
     let base = mem_count_byte(ab.ptr, pfx_end, 10u8)
 
-    /* Trim matching suffix lines from the ends (only while both remain > pfx_end) */
+    /* Trim matching suffix lines from the ends in one word-wise pass. */
     var a_end = ab.len
     var b_end = bb_ok.len
-    while a_end > pfx_end && b_end > pfx_end {
-      if load_u8(ab.ptr, a_end - 1usize) != load_u8(bb_ok.ptr, b_end - 1usize) { break }
-      /* Find start of trailing line in a and b */
-      var as0 = a_end - 1usize
-      while as0 > pfx_end && load_u8(ab.ptr, as0 - 1usize) != 10u8 { as0 -= 1usize }
-      var bs0 = b_end - 1usize
-      while bs0 > pfx_end && load_u8(bb_ok.ptr, bs0 - 1usize) != 10u8 { bs0 -= 1usize }
-      let al = a_end - as0
-      let bl = b_end - bs0
-      if al != bl { break }
-      if mem_first_diff(ptr_off(ab.ptr, as0), ptr_off(bb_ok.ptr, bs0), al) != al { break }
-      a_end = as0
-      b_end = bs0
+    let (ta, tb) = suffix_trim_start(ab.ptr, ab.len, bb_ok.ptr, bb_ok.len)
+    if ta >= pfx_end && tb >= pfx_end {
+      a_end = ta
+      b_end = tb
     }
 
     if unified {
-      let a_idx = index_lines(ab.ptr, 0usize, ab.len)
-      let b_idx = index_lines(bb_ok.ptr, 0usize, bb_ok.len)
-      let mid_a0 = base
-      let mid_b0 = base
-      var sfx_extra: USize = 0usize
-      if a_end < ab.len && load_u8(ab.ptr, ab.len - 1usize) != 10u8 { sfx_extra = 1usize }
-      let sfx_lines = mem_count_byte(ptr_off(ab.ptr, a_end), ab.len - a_end, 10u8) + sfx_extra
-      let mid_n = a_idx.count - mid_a0 - sfx_lines
-      let mid_m = b_idx.count - mid_b0 - sfx_lines
+      // Index only the differing middle plus `ctx` context lines
+      // on each side; headers are offset by the skipped prefix
+      // line count (base_lines below).
+      let pre_lines = if ctx < base { ctx } else { base }
+      var a_ctx_start = pfx_end
+      var pre_i = 0usize
+      while pre_i < pre_lines {
+        a_ctx_start = last_line_start(ab.ptr, a_ctx_start, 0usize)
+        pre_i += 1usize
+      }
+      var b_ctx_start = pfx_end
+      pre_i = 0usize
+      while pre_i < pre_lines {
+        b_ctx_start = last_line_start(bb_ok.ptr, b_ctx_start, 0usize)
+        pre_i += 1usize
+      }
+      var a_ctx_end = a_end
+      var ext_i = 0usize
+      while ext_i < ctx && a_ctx_end < ab.len {
+        let rel = mem_find_byte(ptr_off(ab.ptr, a_ctx_end), ab.len - a_ctx_end, 10u8)
+        if a_ctx_end + rel >= ab.len {
+          a_ctx_end = ab.len
+          break
+        }
+        a_ctx_end += rel + 1usize
+        ext_i += 1usize
+      }
+      var b_ctx_end = b_end
+      ext_i = 0usize
+      while ext_i < ctx && b_ctx_end < bb_ok.len {
+        let rel = mem_find_byte(ptr_off(bb_ok.ptr, b_ctx_end), bb_ok.len - b_ctx_end, 10u8)
+        if b_ctx_end + rel >= bb_ok.len {
+          b_ctx_end = bb_ok.len
+          break
+        }
+        b_ctx_end += rel + 1usize
+        ext_i += 1usize
+      }
+      let a_idx = index_lines(ab.ptr, a_ctx_start, a_ctx_end)
+      let b_idx = index_lines(bb_ok.ptr, b_ctx_start, b_ctx_end)
+      let mid_a0 = pre_lines
+      let mid_b0 = pre_lines
+      var mid_n = mem_count_byte(ptr_off(ab.ptr, pfx_end), a_end - pfx_end, 10u8)
+      var mid_m = mem_count_byte(ptr_off(bb_ok.ptr, pfx_end), b_end - pfx_end, 10u8)
+      // A final unterminated line contributes no LF but is still a line.
+      let pa = a_end > pfx_end && a_end == ab.len && ab.len > 0usize && load_u8(ab.ptr, ab.len - 1usize) != 10u8
+      if pa { mid_n += 1usize }
+      let pb = b_end > pfx_end && b_end == bb_ok.len && bb_ok.len > 0usize && load_u8(bb_ok.ptr, bb_ok.len - 1usize) != 10u8
+      if pb { mid_m += 1usize }
       let keep_a = heap_alloc(a_idx.count + 1usize)
       let keep_b = heap_alloc(b_idx.count + 1usize)
       var zi: USize = 0usize
@@ -626,7 +1576,7 @@ pub fn diff_files(first: String, second: String, quiet: Bool, unified: Bool, ctx
         while j < bm_end && load_u8(keep_b, j) == 0u8 { j += 1usize }
         (inout hunks).push(EditHunk(a0: x, a1: i, b0: y, b1: j))
       }
-      let res = emit_unified(inout o, first, second, a_idx, b_idx, hunks, ctx)
+      let res = emit_unified(inout o, first_label, second_label, a_idx, b_idx, hunks, ctx, base - pre_lines)
       let fl = match res {
         .ok(_) { out_flush(inout o) }
         .err(e) { Result.err(e) }

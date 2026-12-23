@@ -1,8 +1,8 @@
 """Check release command sets and native headers without extracting archives.
 
 Linux binaries also get ELF program-header checks (stack, segments,
-interpreter/dynamic expectations); only the ELF header, program headers
-and, for ``smotion``, the dynamic section are read, via seeking.
+interpreter/dynamic expectations). Full releases also compare each Linux
+preview's compiler and installer against the corresponding SDK.
 """
 import argparse
 from collections import Counter
@@ -207,6 +207,14 @@ def digest(stream):
     return result.digest()
 
 
+def _safe_relative(path, entry):
+    parts = path.split("/")
+    if (not path or path.startswith("/") or "\\" in path
+            or any(part in ("", ".", "..") for part in parts)):
+        raise ValueError(f"unsafe archive path: {entry}")
+    return path
+
+
 def source_files(directory, base):
     files = {}
     with tarfile.open(directory / (base + "-source.tar.gz"), "r:gz") as archive:
@@ -216,18 +224,47 @@ def source_files(directory, base):
             path = entry.name.removeprefix(base + "/")
             if path == entry.name or not entry.isfile() or path in files:
                 raise ValueError(f"invalid source entry: {entry.name}")
+            _safe_relative(path, entry.name)
             with archive.extractfile(entry) as stream:
                 files[path] = digest(stream)
     return files
 
 
-def check_archive(directory, base, host, expected, source):
+PREVIEW_COMMANDS = ("sweat", "sweat-install")
+
+
+def check_preview(directory, name, sdk_hashes):
+    prefix = name + "/bin/"
+    found = []
+    with tarfile.open(directory / (name + ".tar.gz"), "r:gz") as preview:
+        for member in preview:
+            _safe_relative(member.name, member.name)
+            if member.name != name and not member.name.startswith(name + "/"):
+                raise ValueError(f"unexpected preview path: {member.name}")
+            if member.isdir():
+                if member.name.startswith(prefix):
+                    raise ValueError(f"unexpected preview bin directory: {member.name}")
+                continue
+            if not member.isfile() or member.name in (name, name + "/bin"):
+                raise ValueError(f"invalid preview entry: {member.name}")
+            if not member.name.startswith(prefix):
+                continue
+            command = member.name[len(prefix):]
+            found.append(command)
+            with preview.extractfile(member) as stream:
+                if not member.mode & 0o111 or digest(stream) != sdk_hashes.get(command):
+                    raise ValueError(f"preview executable differs from SDK: {member.name}")
+    compare(name + " preview", PREVIEW_COMMANDS, found)
+
+
+def check_archive(directory, base, host, expected, source, previews=False):
     windows = host == "windows-x64"
     name = f"{base}-{host}" + ("-sdk" if host.startswith("linux-") else "")
     archive = directory / (name + (".zip" if windows else ".tar.gz"))
     prefix = name + "/bin/"
     found = []
     bundled = set()
+    sdk_hashes = {}
 
     with zipfile.ZipFile(archive) if windows else tarfile.open(archive, "r:gz") as package:
         for member in package.infolist() if windows else package:
@@ -245,7 +282,10 @@ def check_archive(directory, base, host, expected, source):
             with stream:
                 if not path.startswith(prefix):
                     relative = path.removeprefix(name + "/")
-                    if relative == path or relative in bundled or source.get(relative) != digest(stream):
+                    if relative == path:
+                        raise ValueError(f"{host}: unexpected, duplicate or stale source file {path}")
+                    _safe_relative(relative, path)
+                    if relative in bundled or source.get(relative) != digest(stream):
                         raise ValueError(f"{host}: unexpected, duplicate or stale source file {path}")
                     bundled.add(relative)
                     continue
@@ -255,6 +295,9 @@ def check_archive(directory, base, host, expected, source):
                     if issues:
                         raise ValueError(
                             f"wrong native executable format at {path}: {'; '.join(issues)}")
+                    if previews and command in PREVIEW_COMMANDS:
+                        stream.seek(0)
+                        sdk_hashes[command] = digest(stream)
                 elif not native(stream.read(4096), host):
                     raise ValueError(f"wrong native executable format at {path}")
                 found.append(command)
@@ -262,6 +305,8 @@ def check_archive(directory, base, host, expected, source):
     compare(host + " source files", source.keys(), bundled)
     if source.get("docs/agent/mcp.json") != sha256((ROOT / "docs/agent/mcp.json").read_bytes()).digest():
         raise ValueError(f"{host}: missing, duplicated or stale MCP manifest")
+    if previews and host.startswith("linux-"):
+        check_preview(directory, f"{base}-{host}", sdk_hashes)
 
 
 def main():
@@ -273,9 +318,12 @@ def main():
     parser.add_argument("--built-dir", type=Path,
                         help="validate an isolated bin directory with --built instead of build/sdk-HOST/bin")
     parser.add_argument("--base")
+    parser.add_argument("--previews", action="store_true", help="also require matching Linux previews")
     args = parser.parse_args()
     if args.archives and not args.base:
         parser.error("--archives requires --base")
+    if args.previews and not args.archives:
+        parser.error("--previews requires --archives")
     if args.built_dir and not args.built:
         parser.error("--built-dir requires --built")
     expected = catalog()
@@ -289,7 +337,7 @@ def main():
                 directory = args.built_dir or ROOT / "build" / ("sdk-" + host) / "bin"
                 check_binaries(directory, host, expected)
             if args.archives:
-                check_archive(args.archives, args.base, host, expected, source)
+                check_archive(args.archives, args.base, host, expected, source, args.previews)
             print(f"{host} {len(names)}/{len(expected)}")
         except (ValueError, OSError, zipfile.BadZipFile, tarfile.TarError) as error:
             errors.append(str(error))

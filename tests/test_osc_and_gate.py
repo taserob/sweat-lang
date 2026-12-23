@@ -4,7 +4,7 @@
   2. OSC 7577 (Program Resume Protocol) encode/parse/verify(ct_eq)/skew/env scrub
   3. TTY-gated OSC 7501 emission in sweat watch / swatch / spv (silent on pipes & NO_OSC=1)
   4. Cross-target compilation of std.cli OSC 7501/7577 (aarch64-linux + QEMU, macOS, Windows, wasm32)
-  5. sweat test --check-leaks and --max-allocs (temporary allocations, threads, @should_panic)
+  5. sweat test --check-leaks, --max-allocs and --report-allocs
   6. Security/resource lints L2220, L2221, L2222 (--strict-security, sweat.json, @allow, explain)
   7. Smarter sweat fix (multi-symbol stdlib auto-import + io effect) and E0220/E0630 hints
 """
@@ -244,6 +244,7 @@ test "one" {
   assert heap_alloc_count() - before == 1u64
 }
 test "two" { temp(); temp() }
+test "big" { unsafe { heap_free(heap_alloc(4096usize)) } }
 test "early" { temp(); exit(0i32) }
 @should_panic
 test "expected" { temp(); panic("intentional") }
@@ -257,13 +258,26 @@ test "ignored" { temp() }
 
     clean = run("--check-leaks", "--json")
     check("freed temporaries pass leak checking",
-          clean.returncode == 0 and json.loads(clean.stdout)["passed"] == 5,
+          clean.returncode == 0 and json.loads(clean.stdout)["passed"] == 6,
           clean.stdout + clean.stderr)
+    check("allocation reporting is opt-in",
+          all("allocations" not in t for t in json.loads(clean.stdout)["tests"]))
+    reported = run("--check-leaks", "--report-allocs", "--json", "-j", "3")
+    check("only returning tests have measured counts, including zero",
+          reported.returncode == 0 and
+          {t["name"]: t.get("allocations") for t in json.loads(reported.stdout)["tests"]} ==
+          {"pure": 0, "one": 1, "two": 2, "big": 1, "early": None, "expected": None, "ignored": None},
+          reported.stdout + reported.stderr)
+    check("alloc_bytes reports cumulative requested bytes for the same returning tests",
+          reported.returncode == 0 and
+          {t["name"]: t.get("alloc_bytes") for t in json.loads(reported.stdout)["tests"]} ==
+          {"pure": 0, "one": 64, "two": 128, "big": 4096, "early": None, "expected": None, "ignored": None},
+          reported.stdout + reported.stderr)
     one = run("--check-leaks", "--max-allocs", "1", "-j", "3", "--coverage", "--json")
     result = json.loads(one.stdout)
     bad = [t for t in result["tests"] if t["status"] == "fail"]
     check("--max-allocs applies independently to parallel tests, including freed allocations",
-          one.returncode == 1 and result["passed"] == 4 and len(bad) == 1 and "coverage" in result
+          one.returncode == 1 and result["passed"] == 5 and len(bad) == 1 and "coverage" in result
           and bad[0]["name"] == "two" and bad[0]["reason"] == "allocation_limit"
           and bad[0]["max_allocs"] == 1 and bad[0]["allocation_attempt"] == 2,
           one.stdout + one.stderr)
@@ -272,8 +286,32 @@ test "ignored" { temp() }
     failures = {t["name"] for t in result["tests"] if t.get("reason") == "allocation_limit"}
     check("zero budget catches early exit and @should_panic without failing allocation-free tests",
           zero.returncode == 1 and result["passed"] == 1
-          and failures == {"one", "two", "early", "expected", "ignored"},
+          and failures == {"one", "two", "big", "early", "expected", "ignored"},
           zero.stdout + zero.stderr)
+    bytes_run = run("--max-alloc-bytes=1000", "--json")
+    result = json.loads(bytes_run.stdout)
+    bad = [t for t in result["tests"] if t["status"] == "fail"]
+    check("--max-alloc-bytes distinguishes equal counts with different sizes",
+          bytes_run.returncode == 1 and result["passed"] == 5 and len(bad) == 1 and
+          bad[0]["name"] == "big" and bad[0]["reason"] == "allocation_bytes_limit"
+          and bad[0]["max_alloc_bytes"] == 1000 and "allocations" not in bad[0]
+          and "alloc_bytes" not in bad[0],
+          bytes_run.stdout + bytes_run.stderr)
+    exact = run("--max-alloc-bytes=4096", "--filter", "big", "--json")
+    check("--max-alloc-bytes is inclusive at the exact cumulative size",
+          exact.returncode == 0 and json.loads(exact.stdout)["passed"] == 1,
+          exact.stdout + exact.stderr)
+    over = run("--max-alloc-bytes=4095", "--filter", "big")
+    check("human output reports byte-budget failures",
+          over.returncode == 1 and "requested bytes exceed --max-alloc-bytes 4095" in over.stdout + over.stderr,
+          over.stdout + over.stderr)
+    for args in (["--max-alloc-bytes"], ["--max-alloc-bytes="], ["--max-alloc-bytes=-1"],
+                 ["--max-alloc-bytes=9223372036854775808"],
+                 ["--max-alloc-bytes=1", "--max-alloc-bytes=2"],
+                 ["--max-alloc-bytes=0", "--race"], ["--max-alloc-bytes=0", "--doc"]):
+        invalid = run(*args)
+        check(f"reject invalid byte-budget options {args}",
+              invalid.returncode == 2 and "--max-alloc-bytes" in invalid.stderr, invalid.stderr)
     for fmt, marker in (("human", "heap allocation #2 exceeds --max-allocs 1"),
                         ("junit", 'message="allocation_limit"'), ("tap", "reason: allocation_limit")):
         report = run("--max-allocs=1", "--filter", "two", "--format", fmt)
@@ -287,7 +325,11 @@ test "ignored" { temp() }
                    ("--affected", "--race", "--stress", "--fuzz", "--doc", "--list", "--stage0")]):
         invalid = run(*args)
         check(f"reject invalid budget options {args}",
-              invalid.returncode == 2 and "--max-allocs" in invalid.stderr, invalid.stderr)
+               invalid.returncode == 2 and "--max-allocs" in invalid.stderr, invalid.stderr)
+    for flag in ("--affected", "--race", "--stress", "--fuzz", "--doc", "--list", "--stage0"):
+        invalid = run("--report-allocs", flag)
+        check(f"reject reporting with {flag}",
+              invalid.returncode == 2 and "--report-allocs" in invalid.stderr, invalid.stderr)
 
     src.write_text("""module t
 use std.rt (heap_alloc, heap_free)
@@ -304,6 +346,15 @@ test "worker" {
     check("worker-thread allocations count even on thread-local allocator paths",
           worker.returncode == 1 and json.loads(worker.stdout)["tests"][0].get("allocation_attempt") == 1000,
           worker.stdout + worker.stderr)
+    measured = run("--report-allocs", "--json")
+    count = json.loads(measured.stdout)["tests"][0]["allocations"]
+    exact = run("--report-allocs", "--max-allocs", str(count), "--json")
+    short = run("--report-allocs", "--max-allocs", str(count - 1), "--json")
+    bad = json.loads(short.stdout)["tests"][0]
+    check("threaded reports and caps count the same allocation requests",
+          measured.returncode == exact.returncode == 0 and count >= 1000 and
+          json.loads(exact.stdout)["tests"][0]["allocations"] == count and
+          short.returncode == 1 and bad["allocation_attempt"] == count and "allocations" not in bad)
 
     src.write_text("""module t
 @global_allocator
@@ -314,6 +365,9 @@ test "custom" { assert true }
     check("custom allocators require an explicit unsupported diagnostic",
           custom.returncode == 2 and "--max-allocs requires the built-in allocator" in custom.stderr,
           custom.stdout + custom.stderr)
+    custom = run("--report-allocs")
+    check("custom allocators decline reporting",
+          custom.returncode == 2 and "built-in allocator" in custom.stderr)
 
 
 def main() -> int:
@@ -538,12 +592,23 @@ def main() -> int:
         check("auto-fixed file compiles and runs cleanly",
               rf_run.returncode == 0 and len(rf_run.stdout.strip()) == 64, rf_run.stdout + rf_run.stderr)
 
-        # Check enhanced E0220 message
+        # Check enhanced E0220 message (an ordinary `if`/`match` argument
+        # is now valid; other compounds keep the extraction rule)
         e220 = root / "e220.swt"
-        e220.write_text('module m\nuse std.io (println)\nfn main() io { println(if true { "a" } else { "b" }) }\n')
+        e220.write_text('module m\nuse std.io (println)\nfn main() io { println(while true { "a" }) }\n')
         r220 = subprocess.run([compiler, "check", str(e220), "--human"], capture_output=True, text=True)
         check("E0220 includes concrete local-binding hint",
               r220.returncode != 0 and "E0220" in r220.stderr and "let v = if" in r220.stderr, r220.stderr)
+        e220_ok = root / "e220_ok.swt"
+        e220_ok.write_text('module m\nuse std.io (println)\nfn main() io { println(if true { "a" } else { "b" }) }\n')
+        r220_ok = subprocess.run([compiler, "check", str(e220_ok), "--human"], capture_output=True, text=True)
+        check("ordinary if argument compiles without E0220",
+              r220_ok.returncode == 0, r220_ok.stdout + r220_ok.stderr)
+        e220_ok2 = root / "e220_ok2.swt"
+        e220_ok2.write_text('module m\nuse std.io (println)\nfn main() io { println(match true { true { "a" } false { "b" } }) }\n')
+        r220_ok2 = subprocess.run([compiler, "check", str(e220_ok2), "--human"], capture_output=True, text=True)
+        check("match argument compiles without E0220",
+              r220_ok2.returncode == 0, r220_ok2.stdout + r220_ok2.stderr)
 
         # 7. Overflow-safe CLI integer parsing (returns exit 2 instead of trapping)
         huge = "99999999999999999999999999999"
@@ -566,6 +631,7 @@ def main() -> int:
               and "--strict-security" in help_txt
               and "--check-leaks" in help_txt
               and "--max-allocs N" in help_txt
+              and "--report-allocs" in help_txt
               and "--bfs" in help_txt
               and "--trace" in help_txt,
               help_txt[:600])
@@ -577,6 +643,7 @@ def main() -> int:
                   and f"{pfx}strict-security" in rc_sh.stdout
                   and f"{pfx}check-leaks" in rc_sh.stdout
                   and f"{pfx}max-allocs" in rc_sh.stdout
+                  and f"{pfx}report-allocs" in rc_sh.stdout
                   and "api-sqlite" in rc_sh.stdout
                   and "cli-stream" in rc_sh.stdout
                   and "verified-model" in rc_sh.stdout

@@ -10,7 +10,8 @@
    > TLS_CACHE_CAP * 8 blocks per class) exercising TLS half-drain under normal,
    `--check-leaks`, and `--race` modes with zero leaks and exact heap accounting.
 5. `examples/hello --release --strip --no-cache` binary size invariants
-   (840 B x86-64, 792 B AArch64).
+    (840 B x86-64, 792 B AArch64).
+6. First-page slab boundaries, reuse across a refill, and data limits.
 """
 
 import argparse
@@ -20,6 +21,8 @@ from pathlib import Path
 import platform
 import subprocess
 import tempfile
+
+from elf_checks import PF_R, PF_W, PF_X, PT_LOAD, assert_zero_libc_pie, parse_elf64
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -845,7 +848,84 @@ def check_hello_sizes(compiler: Path, temp: Path):
     assert a64_size == 792, f"examples/hello AArch64 size {a64_size} != 792"
 
 
+def first_page(compiler: Path, temp: Path):
+    import resource
+
+    src, exe = temp / "first_page.swt", temp / "first_page"
+    src.write_text(r'''module first_page
+use std.env (arg_count)
+use std.rt (heap_alloc, heap_free, int_from_ptr, load_u8, store_u8, heap_live_count)
+
+fn main() io {
+  let n = arg_count()
+  unsafe {
+    // 352 fixed bytes + five 64-byte bins + four slab headers + all
+    // four payloads fill one page. Keep every block live across refill.
+    let a = heap_alloc(2048usize)
+    let b = heap_alloc(1024usize)
+    let c = heap_alloc(256usize)
+    let d = heap_alloc(32usize)
+    let base = int_from_ptr(a)
+    assert base % 4096usize == 688usize
+    assert int_from_ptr(b) == base + 2064usize
+    assert int_from_ptr(c) == base + 3104usize
+    assert int_from_ptr(d) == base + 3376usize
+    for i in 0usize..2048usize {
+      assert load_u8(a, i) == 0u8
+      store_u8(a, i, 99u8)
+    }
+    store_u8(d, 31usize, 77u8)
+    if n > 1usize {
+      let extra = heap_alloc(16usize)
+      assert int_from_ptr(extra) / 4096usize != base / 4096usize
+      assert load_u8(extra, 0usize) == 0u8
+      heap_free(extra)
+    }
+    assert load_u8(a, 2047usize) == 99u8 && load_u8(d, 31usize) == 77u8
+    heap_free(a)
+    let again = heap_alloc(2048usize)
+    assert int_from_ptr(again) == base
+    for i in 0usize..2048usize { assert load_u8(again, i) == 0u8 }
+    heap_free(again)
+    heap_free(b)
+    heap_free(c)
+    heap_free(d)
+    assert heap_live_count() == 0
+  }
+}
+''')
+
+    def build(*flags):
+        result = run_cmd([compiler, "build", src, "--release", "--strip", *flags, "-o", exe], temp)
+        assert result.returncode == 0, result
+        valid, error = assert_zero_libc_pie(exe)
+        assert valid, error
+        loads = [h for h in parse_elf64(exe)[2] if h[0] == PT_LOAD]
+        assert [h[1] for h in loads] == [PF_R | PF_X, PF_R, PF_R | PF_W], loads
+        assert loads[-1][3] % 4096 == 0 and loads[-1][4] == 0, loads
+        return loads[-1][5]
+
+    def limited():
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        resource.setrlimit(resource.RLIMIT_DATA, (4096, 4096))
+
+    for flags in (("--no-cache",), (), ()):
+        assert build(*flags) == 4096
+        for args in ([], ["refill"]):
+            result = run_cmd([exe, *args], temp)
+            assert result.returncode == 0 and not result.stderr, result
+    exact = subprocess.run([exe], preexec_fn=limited, capture_output=True, timeout=10)
+    assert exact.returncode == 0 and not exact.stderr, exact
+    # Where RLIMIT_DATA covers anonymous mmap, requesting another block
+    # must take the ordinary checked allocation failure path.
+    more = subprocess.run([exe, "refill"], preexec_fn=limited, capture_output=True, timeout=10)
+    assert more.returncode == 0 or (more.returncode == 101 and b"panic" in more.stderr), more
+    assert build("--no-cache", "--hardened") != 4096
+    assert build("--no-cache", "--link-base", "0") == 672
+
+
 def exercise(compiler: Path, temp: Path):
+    first_page(compiler, temp)
     # 1: Pure single-threaded slab and large zeroing
     st_src = temp / "single_thread_zero.swt"
     st_src.write_text(SINGLE_THREAD_PROGRAM)

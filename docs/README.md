@@ -2,16 +2,32 @@
 
 > **Looking for instant search?** Browse the full interactive documentation online at **[sweat.sh/docs](https://sweat.sh/docs/)**.
 
+## Start a project
+
+[Build and test a command-line program](../README.md#quick-start) or
+[connect a coding agent](../tools/sweat-mcp/README.md#set-up-the-standalone-server).
+
 ## Core References
 
 | Document | Description |
 |---|---|
-| [Developer preview](PREVIEW.md) | Install, switch and remove the standalone Linux archives |
+| [Developer preview](PREVIEW.md) | Install the standalone Linux compiler and run a first project |
 | [Readiness](READINESS.md) | Local results, gaps and independent verification |
 | [Offline packages](../packages/README.md) | Package catalog and first project |
 | [Release checklist](RELEASE.md) | Local verification, compatibility and roadmap |
+| [Blood, Odin, Goose and WasmShake](LANGUAGE_COMPARISON.md) | Changes in 1.1.7, measured results and proposals with acceptance tests |
+| [WebAssembly exports](WASM_EXPORTS.md) | Select the functions a JavaScript or WASI host needs |
+| [Replay storage failures](STORAGE_REPLAY.md) | Check file replacement before and after simulated restarts |
+| [Process capabilities](PROCESS_CAPS.md) | Test environment access and console streams with typed handlers |
+| [Scratch storage](SCOPED_SCRATCH.md) | Bound temporary parser memory and copy out survivors |
+| [Simulation](../packages/simulation/README.md) | Replay timers, check progress and test FIFO histories |
+| [UI runner](../packages/sweat-ui/RUNNER.md) | Test typed messages and [accessibility metadata](../packages/sweat-ui/SEMANTICS.md) |
+| [Executable evidence](EVIDENCE.md) | Check recorded claims against the compiler, inputs and output |
+| [Cache validation](COMPACT_LINKS.md) | Inspect baseline checks and fallback behavior |
+| [Fresh results](FRESH_RESULTS.md) | Identify fixed-size return values that avoid a copy |
+| [Typed property tests](../packages/property/README.md) | Generate and shrink test cases and replay failures |
 | [Collections and text](COLLECTIONS.md) | Queues, heaps, lookup, set operations, builders, lazy parsing and benchmarks |
-| [SPEC.md](../SPEC.md) | Normative Sweat language specification (32 verified grammar blocks) |
+| [SPEC.md](../SPEC.md) | Normative Sweat language specification and checked examples |
 | [grammar.lark](grammar.lark) | Authoritative EBNF token & syntax grammar (checked byte-identical to `SPEC.md` §8) |
 | [diagnostics.md](diagnostics.md) | Structured JSON diagnostic & fix-it schema (`--json` / `--human`) |
 | [TEMPLATES.md](TEMPLATES.md) | Start a concurrent CLI, library or HTTP service |

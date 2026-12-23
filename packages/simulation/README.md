@@ -1,5 +1,12 @@
 # Deterministic model tests
 
+Use [virtual time](VIRTUAL_TIME.md) to replay a race between timers, or
+[check progress and queue histories](PROGRESS.md) to find a starvation
+cycle or an impossible sequence of results. For service-shaped tests —
+isolated clock/file/env/console/network fixtures, a bounded scripted
+transport with loopback comparison, and CAS/KV history checking — see
+[SERVICE_TESTING.md](SERVICE_TESTING.md).
+
 A model offers actions in a stable order. The native Sweat runner chooses
 one at a time and checks an invariant after reset and every action.
 A replay token preserves the trial seed, choice indices and choice counts.

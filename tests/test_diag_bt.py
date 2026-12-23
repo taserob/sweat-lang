@@ -516,19 +516,19 @@ fn main() io -> Unit {
             rfxj.stderr,
         )
 
-        # 3e. Multi-line span (short 5-line E0220 + long >4-line fmt E0700 elision)
+        # 3e. Multi-line span (short 3-line E0220 + long >4-line fmt E0700 elision)
         ml_f = os.path.join(td, "multiline.swt")
         with open(ml_f, "w") as f:
-            f.write("module t\nfn g(x: Int) -> Unit {\n  let _ = x\n}\nfn main() -> Unit {\n  g(if true {\n    1\n  } else {\n    2\n  })\n}\n")
+            f.write("module t\nfn g(x: Int) -> Unit {\n  let _ = x\n}\nfn main() -> Unit {\n  g(while true {\n    1\n  })\n}\n")
         rml = run_cmd([SWEAT, "check", ml_f, "--human"])
         check(
             rml.returncode == 1
             and "error[E0220]: " in rml.stderr
-            and " 6 |   g(if true {" in rml.stderr
-            and "   |     ^~~~~~~~~" in rml.stderr
-            and " 8 |   } else {" in rml.stderr
-            and "10 |   })" in rml.stderr,
-            "--human renders multi-line span cleanly across lines 6..10",
+            and " 6 |   g(while true {" in rml.stderr
+            and "   |     ^~~~~~~~~~~~" in rml.stderr
+            and " 7 |     1" in rml.stderr
+            and " 8 |   })" in rml.stderr,
+            "--human renders multi-line span cleanly across lines 6..8",
             rml.stderr,
         )
 

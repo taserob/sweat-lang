@@ -100,6 +100,40 @@ For an odd divisor, it averages the high product and the dividend without
 overflow. The tests cover 41,192 quotient and remainder pairs per native
 target, including divisors that still use ordinary division.
 
+For a recurrence such as `v = (v * 31 + i % 251) % 1000003`, the native
+backends can use a shorter remainder sequence when the compiler proves a
+nonnegative bound. The proof checks the initial values and every write,
+including writes later in the loop that affect the next iteration. A
+nonnegative ascending unit range also bounds its index from below. The
+compiler keeps the original overflow and subscript checks unless it proves
+them separately. An unsupported write or an exhausted analysis budget
+discards the proof.
+
+On x86-64 a positive, unchanged variable divisor also permits a short
+sequence. If the compiler proves `0 <= x < k * m` for `1 <= k <= 4`,
+`x % m` needs at most `k - 1` conditional subtractions. This applies to
+plain local dividends and to checked sums and products. The proof uses
+mathematical bounds; the program never has to evaluate `k * m`.
+
+On x86-64, a loop of the form `if p && a[i] >= v { v = a[i] + 1 }`
+can use independent accumulators for alternate iterations. The predicate
+must be independent of `v`. Each iteration still evaluates it before the
+comparison. If `a[i] < v`, then `a[i] + 1 <= v`: a smaller accumulator
+cannot raise the final maximum in this case. At the type maximum both
+comparisons succeed, so overflow traps at the same update. The dual
+uses `<=` and `- 1` for the minimum. Direct assignments also qualify.
+`tests/prove_checked_math.py` checks the emitted signed or unsigned merge
+condition against this invariant for both parities.
+
+The trapping magnitude shape `if x < 0 { -x } else { x }` (including
+`Int.abs()` and the `0 - x` form) compiles to a single negation and
+select on optimized x86-64 (`NEG`/`CMOVS`) and AArch64 (`SUBS`/`CSEL`).
+The overflow trap fires only for `Int.min`, and its location is the
+negation. `--opt-notes --json` records the optimization as pass
+`checked-magnitude`, reason `same_integer`, with a `negation_line` in
+the evidence object. This is separate from `checked_abs(x)` above,
+which returns `Option.none` for `Int.min`.
+
 Run the benchmark pinned to one available CPU, for example
 `taskset -c 7 python3 tests/test_checked_math.py --compiler build/sweat-stage2 --bench`.
 Each program generates two million identical operand pairs, applies all

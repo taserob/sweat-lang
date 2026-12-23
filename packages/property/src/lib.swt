@@ -1,0 +1,1080 @@
+module property
+
+use std.compress (crc32c)
+use std.env (var_opt)
+use std.math (splitmix64)
+use std.rt (to_int, to_u64, to_usize, wrapping_sub)
+use std.strings (Builder)
+
+// Bounded typed choices with a versioned, strictly checked replay
+// record and deterministic shrinking that preserves the failing property's
+// identity. A property draws every choice from a Source in a fixed order;
+// the source either generates choices from a seed (recording each pick) or
+// replays a recorded tape, rejecting any width the tape did not record.
+
+pub const VERSION: Int = 1
+pub const MAX_PICKS: USize = 4096usize
+pub const MAX_WIDTH: USize = 16777216usize
+pub const MAX_RUNS: USize = 100000usize
+pub const MAX_SHRINK_TRIALS: USize = 100000usize
+pub const MAX_ID_LEN: USize = 64usize
+pub const MAX_TOKEN_LEN: USize = 131072usize
+
+// Endpoints for int_in stay well inside Int so span arithmetic cannot trap.
+const MAX_ENDPOINT: Int = 1000000000
+
+@derive(Eq)
+pub enum ReplayError {
+  ok
+  malformed
+  unsupported_version
+  test_mismatch
+  generator_mismatch
+  bound_mismatch
+  choice_out_of_range
+  exhausted
+  trailing
+  too_large
+  bad_width
+  failure_mismatch
+}
+
+// One recorded choice: index drawn from a width-wide bound.
+@derive(Eq)
+pub struct Pick {
+  pub index: USize
+  pub width: USize
+}
+
+// A versioned replay record. failure is the stable slug the property
+// returned for this case; replay must reproduce exactly that slug.
+pub struct Record {
+  pub test_id: String
+  pub gen_id: String
+  pub failure: String
+  pub seed: U64
+  pub picks: List[Pick]
+}
+
+pub struct Failure {
+  pub test_id: String
+  pub gen_id: String
+  pub name: String
+  pub record: String
+  pub original: String
+  pub trials: USize
+}
+
+pub enum Outcome {
+  passed(cases: USize)
+  failed(info: Failure)
+  replay_rejected(error: ReplayError)
+  bad_setup(error: ReplayError)
+}
+
+// A property is deterministic and draws only through the Source, in the
+// same order on every evaluation. Return "" for pass or a stable slug
+// naming the failure (failure identity is part of the record).
+pub trait Property {
+  fn check(inout self, inout src: Source) -> String
+}
+
+enum Mode {
+  seeded
+  strict
+  tolerant
+}
+
+pub struct Source {
+  test_id: String
+  gen_id: String
+  seed: U64
+  state: U64
+  mode: Mode
+  picks: List[Pick]
+  pos: USize
+  error: ReplayError
+}
+
+// Unbiased bounded draw (rejection sampling), adapted from simulation.tape.
+fn draw_index(inout state: U64, width: USize) -> USize {
+  if width <= 1usize { return 0usize }
+  let w = to_u64(width)
+  let threshold = wrapping_sub(0u64, w) % w
+  loop {
+    let value = splitmix64(inout state)
+    if value >= threshold { return to_usize(value % w) }
+  }
+}
+
+fn run_seed_value(seed: U64, run: USize) -> U64 {
+  var stream = seed ^ 0x52554e5f53454544u64
+  var action = splitmix64(inout stream) ^ to_u64(run)
+  splitmix64(inout action)
+}
+
+impl Source {
+  pub fn error(ref self) -> ReplayError { self.error }
+
+  pub fn seed(ref self) -> U64 { self.seed }
+
+  pub fn consumed(ref self) -> USize { self.pos }
+
+  pub fn tape(ref self) -> List[Pick] {
+    var out: List[Pick] = List.empty()
+    for pick in self.picks { (inout out).push(pick) }
+    out
+  }
+
+  fn set_error(inout self, error: ReplayError) {
+    if self.error == ReplayError.ok { self.error = error }
+  }
+
+  // Draw an index in [0, width). Width must be in [1, MAX_WIDTH].
+  pub fn pick(inout self, width: USize) -> USize {
+    if self.error != ReplayError.ok { return 0usize }
+    if width == 0usize || width > MAX_WIDTH {
+      self.set_error(ReplayError.bad_width)
+      return 0usize
+    }
+    match self.mode {
+      .seeded {
+        if self.picks.len() >= MAX_PICKS {
+          self.set_error(ReplayError.too_large)
+          return 0usize
+        }
+        let index = draw_index(inout self.state, width)
+        (inout self.picks).push(Pick(index: index, width: width))
+        self.pos += 1usize
+        index
+      }
+      .strict {
+        if self.pos >= self.picks.len() {
+          self.set_error(ReplayError.exhausted)
+          return 0usize
+        }
+        let rec = self.picks[self.pos]
+        if rec.width != width {
+          self.set_error(ReplayError.bound_mismatch)
+          return 0usize
+        }
+        self.pos += 1usize
+        rec.index
+      }
+      .tolerant {
+        if self.pos >= self.picks.len() {
+          self.set_error(ReplayError.exhausted)
+          return 0usize
+        }
+        let rec = self.picks[self.pos]
+        self.pos += 1usize
+        if rec.width == 0usize { return 0usize }
+        rec.index % width
+      }
+    }
+  }
+
+  // Draw an integer in [lo, hi). Empty/inverted ranges and ranges wider
+  // than MAX_WIDTH (or endpoints beyond +/-1000000000) stick a bad_width
+  // error on the source and return lo.
+  pub fn int_in(inout self, lo: Int, hi: Int) -> Int {
+    if self.error != ReplayError.ok { return lo }
+    if hi <= lo || lo < -MAX_ENDPOINT || hi > MAX_ENDPOINT || hi - lo > to_int(MAX_WIDTH) {
+      self.set_error(ReplayError.bad_width)
+      return lo
+    }
+    let index = self.pick(to_usize(hi - lo))
+    if self.error != ReplayError.ok { return lo }
+    lo + to_int(index)
+  }
+
+  pub fn bool_choice(inout self) -> Bool { self.pick(2usize) == 1usize }
+
+  // Draw an enum variant index in [0, variants).
+  pub fn enum_index(inout self, variants: USize) -> USize { self.pick(variants) }
+
+  // Draw a sequence length in [0, max_len], then draw that many elements
+  // with further choices from the same source.
+  pub fn seq_len(inout self, max_len: USize) -> USize {
+    if max_len >= MAX_WIDTH {
+      self.set_error(ReplayError.bad_width)
+      return 0usize
+    }
+    self.pick(max_len + 1usize)
+  }
+}
+
+// A recording source driven by seed. Construct it through seeded_source
+// or replay_source; the fields are private so tapes cannot be forged
+// behind the source's back (records are built with encode_record).
+pub fn seeded_source(test_id: String, gen_id: String, seed: U64) -> Source {
+  Source(test_id: test_id, gen_id: gen_id, seed: seed, state: seed, mode: Mode.seeded,
+    picks: List.empty(), pos: 0usize, error: ReplayError.ok)
+}
+
+// Strictly decode record and bind it to test_id/gen_id. Fails with
+// test_mismatch/generator_mismatch before any choice is consumed, and
+// with the decode error for malformed or unsupported records.
+pub fn replay_source(record: String, test_id: String, gen_id: String) fails ReplayError -> Source {
+  let rec = decode_record(record)?
+  if rec.test_id != test_id { fail ReplayError.test_mismatch }
+  if rec.gen_id != gen_id { fail ReplayError.generator_mismatch }
+  Source(test_id: rec.test_id, gen_id: rec.gen_id, seed: rec.seed, state: 0u64, mode: Mode.strict,
+    picks: rec.picks, pos: 0usize, error: ReplayError.ok)
+}
+
+fn slug_ok(ref s: String) -> Bool {
+  let n = s.len()
+  if n == 0usize || n > MAX_ID_LEN { return false }
+  var i = 0usize
+  while i < n {
+    let b = to_int(s.byte_at(i))
+    let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+    if !ok { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn hex_digit(n: Int) -> String {
+  match n {
+    0 { "0" } 1 { "1" } 2 { "2" } 3 { "3" } 4 { "4" }
+    5 { "5" } 6 { "6" } 7 { "7" } 8 { "8" } 9 { "9" }
+    10 { "a" } 11 { "b" } 12 { "c" } 13 { "d" } 14 { "e" }
+    _ { "f" }
+  }
+}
+
+fn hex32(v: U32) -> String {
+  var out = ""
+  var shift = 28u32
+  loop {
+    out = out + hex_digit(to_int((v >> shift) & 15u32))
+    if shift == 0u32 { break }
+    shift -= 4u32
+  }
+  out
+}
+
+fn hex_val(b: U8) -> Int {
+  let v = to_int(b)
+  if v >= 48 && v <= 57 { return v - 48 }
+  if v >= 97 && v <= 102 { return v - 87 }
+  -1
+}
+
+fn parse_hex8(ref s: String) -> Option[U64] {
+  if s.len() != 8usize { return Option.none }
+  var value = 0u64
+  var i = 0usize
+  while i < 8usize {
+    let d = hex_val(s.byte_at(i))
+    if d < 0 { return Option.none }
+    value = value * 16u64 + to_u64(d)
+    i += 1usize
+  }
+  Option.some(value)
+}
+
+fn crc_of(ref s: String) -> U32 { crc32c(Bytes.from_string(s)) }
+
+fn short_hash(ref s: String) -> String { hex32(crc_of(s)) }
+
+// Generator ids bind a replay to the exact bounds that produced it. Build
+// them with these helpers (or any stable slug that encodes every bound and
+// the draw order); name must itself be a slug.
+pub fn int_id(name: String, lo: Int, hi: Int) -> String {
+  "{name}-i{lo}-{hi}-" + short_hash("{name}:{lo}:{hi}")
+}
+
+pub fn choice_id(name: String, width: USize) -> String {
+  "{name}-c{width}-" + short_hash("{name}:{width}")
+}
+
+pub fn seq_id(name: String, max_len: USize, elem_id: String) -> String {
+  "{name}-s{max_len}-" + short_hash("{name}:{max_len}:{elem_id}")
+}
+
+pub fn combine_id(name: String, first: String, second: String) -> String {
+  "{name}-j" + short_hash("{name}:{first}:{second}")
+}
+
+fn picks_field(ref picks: List[Pick]) -> String {
+  if picks.len() == 0usize { return "-" }
+  var out = Builder.new()
+  var sep = ""
+  for pick in picks {
+    let entry = "{pick.index}x{pick.width}"
+    (inout out).push_str(sep)
+    (inout out).push_str(entry)
+    sep = ","
+  }
+  out.as_string()
+}
+
+fn payload_of(ref test_id: String, ref gen_id: String, ref failure: String, seed: U64, ref picks: String) -> String {
+  "{test_id}:{gen_id}:{failure}:{seed}:{picks}"
+}
+
+// Canonical token: swpr1:<crc32c hex>:<test>:<gen>:<failure>:<seed>:<picks>
+// where picks is "-" or comma-joined indexxwidth pairs. Ids and failure
+// names are slugs, so the colon fields cannot smuggle extra structure.
+pub fn encode_record(ref rec: Record) fails ReplayError -> String {
+  if !slug_ok(rec.test_id) || !slug_ok(rec.gen_id) || !slug_ok(rec.failure) {
+    fail ReplayError.malformed
+  }
+  if rec.picks.len() > MAX_PICKS { fail ReplayError.too_large }
+  for pick in rec.picks {
+    if pick.width == 0usize || pick.width > MAX_WIDTH { fail ReplayError.bad_width }
+    if pick.index >= pick.width { fail ReplayError.choice_out_of_range }
+  }
+  let picks = picks_field(rec.picks)
+  let payload = payload_of(rec.test_id, rec.gen_id, rec.failure, rec.seed, picks)
+  let token = "swpr1:" + hex32(crc_of(payload)) + ":" + payload
+  if token.len() > MAX_TOKEN_LEN { fail ReplayError.too_large }
+  token
+}
+
+// Strict decoder: exact field count, slug ids, canonical decimal spelling
+// and lowercase crc (enforced by re-encoding), per-pick bounds, and no
+// trailing bytes. A token from another version is unsupported_version.
+pub fn decode_record(ref token: String) fails ReplayError -> Record {
+  if token.len() == 0usize || token.len() > MAX_TOKEN_LEN { fail ReplayError.malformed }
+  let fields = token.split(":")
+  if fields.len() != 7usize { fail ReplayError.malformed }
+  if fields[0usize] != "swpr1" {
+    if fields[0usize].starts_with("swpr") { fail ReplayError.unsupported_version }
+    fail ReplayError.malformed
+  }
+  let want_crc = parse_hex8(fields[1usize]) else { fail ReplayError.malformed }
+  let test_id = fields[2usize]
+  let gen_id = fields[3usize]
+  let failure = fields[4usize]
+  if !slug_ok(test_id) || !slug_ok(gen_id) || !slug_ok(failure) { fail ReplayError.malformed }
+  let seed = fields[5usize].parse_u64() else { fail ReplayError.malformed }
+  let payload = payload_of(test_id, gen_id, failure, seed, fields[6usize])
+  if to_u64(crc_of(payload)) != want_crc { fail ReplayError.malformed }
+  var picks: List[Pick] = List.empty()
+  if fields[6usize] != "-" {
+    for part in fields[6usize].split(",") {
+      let pair = part.split("x")
+      if pair.len() != 2usize { fail ReplayError.malformed }
+      let index = pair[0usize].parse_int() else { fail ReplayError.malformed }
+      let width = pair[1usize].parse_int() else { fail ReplayError.malformed }
+      if width < 1 || width > to_int(MAX_WIDTH) { fail ReplayError.bad_width }
+      if index < 0 || index >= width { fail ReplayError.choice_out_of_range }
+      (inout picks).push(Pick(index: to_usize(index), width: to_usize(width)))
+      if picks.len() > MAX_PICKS { fail ReplayError.too_large }
+    }
+  }
+  let rec = Record(test_id: test_id, gen_id: gen_id, failure: failure, seed: seed, picks: picks)
+  let canonical = encode_record(rec)?
+  if canonical != token { fail ReplayError.malformed }
+  rec
+}
+
+fn encode_or_empty(ref rec: Record) -> String {
+  match encode_record(rec) {
+    .ok(token) { token }
+    .err(_) { "" }
+  }
+}
+
+struct Eval {
+  failure: String
+  consumed: USize
+  error: ReplayError
+}
+
+fn eval_with[P: Property](inout prop: P, ref test_id: String, ref gen_id: String, seed: U64, ref picks: List[Pick], mode: Mode) -> Eval {
+  var src = Source(test_id: test_id, gen_id: gen_id, seed: seed, state: 0u64, mode: mode,
+    picks: picks, pos: 0usize, error: ReplayError.ok)
+  let failure = (inout prop).check(inout src)
+  Eval(failure: failure, consumed: src.pos, error: src.error)
+}
+
+fn clone_picks(ref picks: List[Pick]) -> List[Pick] {
+  var out: List[Pick] = List.empty()
+  for pick in picks { (inout out).push(pick) }
+  out
+}
+
+fn truncated(ref picks: List[Pick], n: USize) -> List[Pick] {
+  var out: List[Pick] = List.empty()
+  var i = 0usize
+  while i < n && i < picks.len() {
+    (inout out).push(picks[i])
+    i += 1usize
+  }
+  out
+}
+
+// A shrink candidate must fail with the identical failure slug under both
+// tolerant search (widths coerced, surplus picks allowed) and a strict
+// replay of its consumed prefix. The returned tape is that strict prefix,
+// so the final record always replays exactly.
+fn accepted[P: Property](inout prop: P, ref test_id: String, ref gen_id: String, seed: U64, ref cand: List[Pick], ref want: String) -> Option[List[Pick]] {
+  let tolerant = eval_with(inout prop, test_id, gen_id, seed, cand, Mode.tolerant)
+  if tolerant.error != ReplayError.ok || tolerant.failure != want { return Option.none }
+  let strict = eval_with(inout prop, test_id, gen_id, seed, cand, Mode.strict)
+  if strict.error != ReplayError.ok || strict.failure != want { return Option.none }
+  Option.some(truncated(cand, strict.consumed))
+}
+
+// Deterministic greedy shrink: lower each pick toward zero (0, half, then
+// one-down, repeated), then try deleting each pick, until a fixpoint or
+// the trial budget. Fixed scan order; no randomness, no wall clock.
+fn shrink_picks[P: Property](inout prop: P, ref test_id: String, ref gen_id: String, seed: U64, ref initial: List[Pick], ref want: String, budget: USize) -> (List[Pick], USize) {
+  var best = clone_picks(initial)
+  var trials = 0usize
+  var improved = true
+  while improved && trials < budget {
+    improved = false
+    var pos = 0usize
+    while pos < best.len() && trials < budget {
+      var lowered = true
+      while lowered && trials < budget && pos < best.len() {
+        lowered = false
+        let cur = best[pos].index
+        if cur > 0usize {
+          var k = 0usize
+          while k < 3usize && !lowered && trials < budget {
+            var value = 0usize
+            if k == 1usize { value = cur / 2usize }
+            else if k == 2usize { value = cur - 1usize }
+            if value < cur {
+              trials += 1usize
+              var cand = clone_picks(best)
+              cand[pos] = Pick(index: value, width: best[pos].width)
+              match accepted(inout prop, test_id, gen_id, seed, cand, want) {
+                .some(next) {
+                  best = next
+                  lowered = true
+                  improved = true
+                }
+                .none {}
+              }
+            }
+            k += 1usize
+          }
+        }
+      }
+      pos += 1usize
+    }
+    var deleted = true
+    while deleted && trials < budget {
+      deleted = false
+      var i = 0usize
+      while i < best.len() && !deleted && trials < budget {
+        trials += 1usize
+        var cand: List[Pick] = List.empty()
+        var j = 0usize
+        while j < best.len() {
+          if j != i { (inout cand).push(best[j]) }
+          j += 1usize
+        }
+        match accepted(inout prop, test_id, gen_id, seed, cand, want) {
+          .some(next) {
+            best = next
+            deleted = true
+            improved = true
+          }
+          .none {}
+        }
+        i += 1usize
+      }
+    }
+  }
+  (best, trials)
+}
+
+fn failure_outcome(ref test_id: String, ref gen_id: String, ref name: String, ref record: String, ref original: String, trials: USize) -> Outcome {
+  Outcome.failed(info: Failure(test_id: test_id, gen_id: gen_id, name: name, record: record, original: original, trials: trials))
+}
+
+// Run up to runs seeded cases. The first failure is shrunk within
+// shrink_budget candidate trials and returned with both records.
+pub fn run[P: Property](inout prop: P, test_id: String, gen_id: String, seed: U64, runs: USize, shrink_budget: USize) -> Outcome {
+  if !slug_ok(test_id) || !slug_ok(gen_id) { return Outcome.bad_setup(error: ReplayError.malformed) }
+  if runs == 0usize || runs > MAX_RUNS || shrink_budget > MAX_SHRINK_TRIALS {
+    return Outcome.bad_setup(error: ReplayError.too_large)
+  }
+  var i = 0usize
+  while i < runs {
+    let case_seed = run_seed_value(seed, i)
+    var src = seeded_source(test_id, gen_id, case_seed)
+    let name = (inout prop).check(inout src)
+    if src.error != ReplayError.ok { return Outcome.bad_setup(error: src.error) }
+    if name != "" {
+      if !slug_ok(name) { return Outcome.bad_setup(error: ReplayError.malformed) }
+      let picks = src.tape()
+      let original_rec = Record(test_id: test_id, gen_id: gen_id, failure: name, seed: case_seed, picks: picks)
+      let original = encode_or_empty(original_rec)
+      if original == "" { return Outcome.bad_setup(error: ReplayError.malformed) }
+      let (shrunk, trials) = shrink_picks(inout prop, test_id, gen_id, case_seed, picks, name, shrink_budget)
+      let shrunk_rec = Record(test_id: test_id, gen_id: gen_id, failure: name, seed: case_seed, picks: shrunk)
+      let record = encode_or_empty(shrunk_rec)
+      if record == "" { return Outcome.bad_setup(error: ReplayError.malformed) }
+      return failure_outcome(test_id, gen_id, name, record, original, trials)
+    }
+    i += 1usize
+  }
+  Outcome.passed(cases: runs)
+}
+
+// Strictly replay one record: identity, bounds, exact consumption, the
+// recorded seed, and the recorded failure slug must all match. On success
+// the decoded record is returned; otherwise the outcome to report (a
+// rejection, bad setup, or a pass when the case no longer fails, e.g.
+// after fixing the bug under test).
+fn strict_record[P: Property](inout prop: P, record: String, test_id: String, gen_id: String) -> Result[Record, Outcome] {
+  let rec = match decode_record(record) {
+    .ok(value) { value }
+    .err(error) { return Result.err(Outcome.replay_rejected(error: error)) }
+  }
+  if rec.test_id != test_id { return Result.err(Outcome.replay_rejected(error: ReplayError.test_mismatch)) }
+  if rec.gen_id != gen_id { return Result.err(Outcome.replay_rejected(error: ReplayError.generator_mismatch)) }
+  let ev = eval_with(inout prop, rec.test_id, rec.gen_id, rec.seed, rec.picks, Mode.strict)
+  if ev.error != ReplayError.ok { return Result.err(Outcome.replay_rejected(error: ev.error)) }
+  if ev.consumed != rec.picks.len() { return Result.err(Outcome.replay_rejected(error: ReplayError.trailing)) }
+  if ev.failure == "" { return Result.err(Outcome.passed(cases: 1usize)) }
+  if !slug_ok(ev.failure) { return Result.err(Outcome.bad_setup(error: ReplayError.malformed)) }
+  if ev.failure != rec.failure { return Result.err(Outcome.replay_rejected(error: ReplayError.failure_mismatch)) }
+  Result.ok(rec)
+}
+
+// Replay one record strictly.
+pub fn replay[P: Property](inout prop: P, record: String, test_id: String, gen_id: String) -> Outcome {
+  match strict_record(inout prop, record, test_id, gen_id) {
+    .ok(rec) { failure_outcome(rec.test_id, rec.gen_id, rec.failure, record, record, 0usize) }
+    .err(outcome) { outcome }
+  }
+}
+
+// Replay a failing record and shrink it within the trial budget.
+pub fn shrink[P: Property](inout prop: P, record: String, test_id: String, gen_id: String, shrink_budget: USize) -> Outcome {
+  if shrink_budget > MAX_SHRINK_TRIALS { return Outcome.bad_setup(error: ReplayError.too_large) }
+  let rec = match strict_record(inout prop, record, test_id, gen_id) {
+    .ok(value) { value }
+    .err(outcome) { return outcome }
+  }
+  let (shrunk, trials) = shrink_picks(inout prop, rec.test_id, rec.gen_id, rec.seed, rec.picks, rec.failure, shrink_budget)
+  let shrunk_rec = Record(test_id: rec.test_id, gen_id: rec.gen_id, failure: rec.failure, seed: rec.seed, picks: shrunk)
+  let shrunk_token = encode_or_empty(shrunk_rec)
+  if shrunk_token == "" { return Outcome.bad_setup(error: ReplayError.malformed) }
+  failure_outcome(rec.test_id, rec.gen_id, rec.failure, shrunk_token, record, trials)
+}
+
+// ---- Replayable test reports (SWT-060) -----------------------------------
+//
+// `sweat test` turns a failing test's output line of the form
+// `sweat-property-record: swpr1:...` into a bounded `swtr1:` replay token in
+// its JSON/human report, binding the record to the test identity and the
+// selected-test schedule. `sweat test --replay <token>` validates that
+// envelope before running anything, then injects the record into the clean
+// replay process as the REPLAY_ENV_VAR environment variable. A property test
+// opts in by announcing its shrunk failure record and by evaluating through
+// run_or_replay_with / replay_token_from_env instead of run alone.
+
+pub const REPLAY_ENV_VAR: String = "SWEAT_TEST_REPLAY"
+pub const RECORD_PREFIX: String = "sweat-property-record: "
+
+// The output line a failing test prints so the test runner can lift the
+// record into its report. Returns "" when the record does not decode, so a
+// malformed announcement can never masquerade as a replayable failure.
+pub fn announce_record(ref record: String) -> String {
+  match decode_record(record) {
+    .ok(_) { RECORD_PREFIX + record }
+    .err(_) { "" }
+  }
+}
+
+// Stable slug for a replay error, matching the names used in this package's
+// documentation and in `sweat test --replay` reports.
+pub fn error_name(ref error: ReplayError) -> String {
+  match error {
+    .ok { "ok" }
+    .malformed { "malformed" }
+    .unsupported_version { "unsupported_version" }
+    .test_mismatch { "test_mismatch" }
+    .generator_mismatch { "generator_mismatch" }
+    .bound_mismatch { "bound_mismatch" }
+    .choice_out_of_range { "choice_out_of_range" }
+    .exhausted { "exhausted" }
+    .trailing { "trailing" }
+    .too_large { "too_large" }
+    .bad_width { "bad_width" }
+    .failure_mismatch { "failure_mismatch" }
+  }
+}
+
+// The record injected by `sweat test --replay`, or "" in an ordinary run.
+// The compiler sets REPLAY_ENV_VAR only for the single replayed test in a
+// fresh process; it is never inherited from a normal test run.
+pub fn replay_token_from_env() io -> String {
+  var_opt(REPLAY_ENV_VAR) else ""
+}
+
+// Run seeded generation normally, or strictly replay `token` when a replay
+// harness supplied one. An empty token is exactly `run`; a non-empty token
+// is passed to `replay` unchanged, so stale generators, changed bounds and
+// wrong failure identities reject instead of silently testing another case.
+pub fn run_or_replay_with[P: Property](inout prop: P, token: String, test_id: String, gen_id: String, seed: U64, runs: USize, shrink_budget: USize) -> Outcome {
+  if token.is_empty() { return run(inout prop, test_id, gen_id, seed, runs, shrink_budget) }
+  replay(inout prop, token, test_id, gen_id)
+}
+
+// ---- Tests -------------------------------------------------------------
+
+fn failed_info(ref outcome: Outcome) -> Failure {
+  match outcome {
+    .passed(cases: _) { panic("expected a property failure, got a pass") }
+    .failed(info: info) { info }
+    .replay_rejected(error: _) { panic("expected a property failure, got a replay rejection") }
+    .bad_setup(error: _) { panic("expected a property failure, got bad setup") }
+  }
+}
+
+fn expect_passed(ref outcome: Outcome, cases: USize) {
+  match outcome {
+    .passed(cases: got) { assert got == cases }
+    .failed(info: _) { panic("expected a pass, got a property failure") }
+    .replay_rejected(error: _) { panic("expected a pass, got a replay rejection") }
+    .bad_setup(error: _) { panic("expected a pass, got bad setup") }
+  }
+}
+
+fn expect_rejected(ref outcome: Outcome, want: ReplayError) {
+  match outcome {
+    .passed(cases: _) { panic("expected a replay rejection, got a pass") }
+    .failed(info: _) { panic("expected a replay rejection, got a property failure") }
+    .replay_rejected(error: got) { assert got == want }
+    .bad_setup(error: _) { panic("expected a replay rejection, got bad setup") }
+  }
+}
+
+fn expect_bad_setup(ref outcome: Outcome, want: ReplayError) {
+  match outcome {
+    .passed(cases: _) { panic("expected bad setup, got a pass") }
+    .failed(info: _) { panic("expected bad setup, got a property failure") }
+    .replay_rejected(error: _) { panic("expected bad setup, got a replay rejection") }
+    .bad_setup(error: got) { assert got == want }
+  }
+}
+
+// Planted pagination bug: the last row of every full page is dropped.
+struct Pagination {
+  planted: Bool
+}
+
+fn paginate(rows: Int, page_size: Int, planted: Bool) -> List[List[Int]] {
+  var pages: List[List[Int]] = List.empty()
+  var start = 0
+  while start < rows {
+    var page: List[Int] = List.empty()
+    var i = start
+    while i < start + page_size && i < rows {
+      (inout page).push(i)
+      i += 1
+    }
+    if planted && page_size >= 1 && page.len() == to_usize(page_size) {
+      page.truncate(page.len() - 1usize)
+    }
+    (inout pages).push(page)
+    start += page_size
+  }
+  pages
+}
+
+impl Property for Pagination {
+  fn check(inout self, inout src: Source) -> String {
+    let page_size = (inout src).int_in(1, 5)
+    let rows = (inout src).int_in(0, 9)
+    let pages = paginate(rows, page_size, self.planted)
+    var next = 0
+    for page in pages {
+      for row in page {
+        if row != next { return "pagination-missing-row" }
+        next += 1
+      }
+    }
+    if next != rows { return "pagination-missing-row" }
+    ""
+  }
+}
+
+fn pagination_gen() -> String {
+  combine_id("pagination", int_id("page-size", 1, 5), int_id("rows", 0, 9))
+}
+
+struct Threshold {
+  limit: Int
+}
+
+impl Property for Threshold {
+  fn check(inout self, inout src: Source) -> String {
+    let value = (inout src).int_in(0, 10)
+    if value >= self.limit { return "high" }
+    ""
+  }
+}
+
+// Two failure identities: shrinking "beta" must never accept "alpha".
+struct TwoModes {
+  offset: Int
+}
+
+impl Property for TwoModes {
+  fn check(inout self, inout src: Source) -> String {
+    let value = (inout src).int_in(self.offset, self.offset + 6)
+    if value == self.offset + 5 { return "beta" }
+    if value == self.offset { return "alpha" }
+    ""
+  }
+}
+
+fn sorted_copy(ref xs: List[Int]) -> List[Int] {
+  var out: List[Int] = List.empty()
+  for x in xs { (inout out).push(x) }
+  var i = 0usize
+  while i < out.len() {
+    var best = i
+    var j = i + 1usize
+    while j < out.len() {
+      if out[j] < out[best] { best = j }
+      j += 1usize
+    }
+    if best != i {
+      let tmp = out[i]
+      out[i] = out[best]
+      out[best] = tmp
+    }
+    i += 1usize
+  }
+  out
+}
+
+struct SortedSeq {}
+
+impl Property for SortedSeq {
+  fn check(inout self, inout src: Source) -> String {
+    let n = (inout src).seq_len(8usize)
+    var xs: List[Int] = List.empty()
+    var i = 0usize
+    while i < n {
+      (inout xs).push((inout src).int_in(0, 21))
+      i += 1usize
+    }
+    let sorted = sorted_copy(xs)
+    // The useful check: sorted_copy output is nondecreasing.
+    var m = 1usize
+    while m < sorted.len() {
+      if sorted[m - 1usize] > sorted[m] { return "not-sorted" }
+      m += 1usize
+    }
+    ""
+  }
+}
+
+test "seeded sources are deterministic and respect bounds" {
+  var a = seeded_source("t", "g", 42u64)
+  var b = seeded_source("t", "g", 42u64)
+  var i = 0usize
+  while i < 200usize {
+    let x = (inout a).int_in(-3, 7)
+    let y = (inout b).int_in(-3, 7)
+    assert x == y && x >= -3 && x < 7
+    let choice = (inout a).enum_index(4usize)
+    let choice_b = (inout b).enum_index(4usize)
+    assert choice == choice_b && choice < 4usize
+    let flag = (inout a).bool_choice()
+    let flag_b = (inout b).bool_choice()
+    assert flag == flag_b
+    i += 1usize
+  }
+  assert (inout a).error() == ReplayError.ok
+  assert (inout a).tape().len() == (inout b).tape().len()
+}
+
+test "int_in reaches both endpoints and seq_len respects its bound" {
+  var src = seeded_source("t", "g", 7u64)
+  var seen_lo = false
+  var seen_hi = false
+  var i = 0usize
+  while i < 500usize {
+    let value = (inout src).int_in(2, 5)
+    assert value >= 2 && value < 5
+    if value == 2 { seen_lo = true }
+    if value == 4 { seen_hi = true }
+    i += 1usize
+  }
+  assert seen_lo && seen_hi
+  var seqs = seeded_source("t", "g", 99u64)
+  var k = 0usize
+  while k < 200usize {
+    let n = (inout seqs).seq_len(6usize)
+    assert n <= 6usize
+    k += 1usize
+  }
+}
+
+test "invalid bounds stick a bad_width error" {
+  var src = seeded_source("t", "g", 1u64)
+  let value = (inout src).int_in(5, 5)
+  assert value == 5 && (inout src).error() == ReplayError.bad_width
+  var wide = seeded_source("t", "g", 1u64)
+  let _ignored = (inout wide).pick(0usize)
+  assert (inout wide).error() == ReplayError.bad_width
+}
+
+test "correct pagination passes generated cases" {
+  var prop = Pagination(planted: false)
+  let outcome = run(inout prop, "pagination-pages", pagination_gen(), 42u64, 50usize, 1000usize)
+  expect_passed(outcome, 50usize)
+}
+
+test "planted pagination bug shrinks to one row and replays" {
+  var prop = Pagination(planted: true)
+  let gen = pagination_gen()
+  let outcome = run(inout prop, "pagination-pages", gen, 42u64, 50usize, 1000usize)
+  let info = failed_info(outcome)
+  assert info.name == "pagination-missing-row"
+  assert info.trials > 0usize
+  let rec = decode_record(info.record) else panic("shrunk record must decode")
+  assert rec.picks.len() == 2usize
+  // Draw order is page-size then row count. Page size index 0 is size 1
+  // and row index 1 is one row (index 0 is zero rows, which passes): the
+  // smallest failing pagination case.
+  assert rec.picks[0usize].index == 0usize && rec.picks[0usize].width == 4usize
+  assert rec.picks[1usize].index == 1usize && rec.picks[1usize].width == 9usize
+  let original = decode_record(info.original) else panic("original record must decode")
+  assert original.failure == "pagination-missing-row"
+  // The shrunk record replays through the same failing assertion.
+  let replayed = replay(inout prop, info.record, "pagination-pages", gen)
+  let again = failed_info(replayed)
+  assert again.name == "pagination-missing-row" && again.record == info.record
+  // Against the fixed paginator the same record passes: the regression check.
+  var fixed = Pagination(planted: false)
+  expect_passed(replay(inout fixed, info.record, "pagination-pages", gen), 1usize)
+  // A fresh run with the same seed shrinks to the identical record.
+  var prop2 = Pagination(planted: true)
+  let rerun = run(inout prop2, "pagination-pages", gen, 42u64, 50usize, 1000usize)
+  assert failed_info(rerun).record == info.record
+}
+
+test "replay strictness covers every rejection kind" {
+  var prop = Threshold(limit: 5)
+  let gen = int_id("value", 0, 10)
+  let outcome = run(inout prop, "threshold", gen, 42u64, 200usize, 100usize)
+  let info = failed_info(outcome)
+  // Same failing assertion replays.
+  let ok = replay(inout prop, info.record, "threshold", gen)
+  assert failed_info(ok).name == "high"
+  // A different test or generator id is rejected before consuming picks.
+  expect_rejected(replay(inout prop, info.record, "other-test", gen), ReplayError.test_mismatch)
+  expect_rejected(replay(inout prop, info.record, "threshold", int_id("value", 0, 20)), ReplayError.generator_mismatch)
+  // A tape whose recorded width disagrees with the generator bound.
+  var wrong_width = decode_record(info.record) else panic("record must decode")
+  wrong_width.picks[0usize] = Pick(index: wrong_width.picks[0usize].index, width: 11usize)
+  let wrong_token = encode_record(wrong_width) else panic("encode")
+  expect_rejected(replay(inout prop, wrong_token, "threshold", gen), ReplayError.bound_mismatch)
+  // Leftover picks are trailing data.
+  var trailing = decode_record(info.record) else panic("record must decode")
+  (inout trailing.picks).push(Pick(index: 0usize, width: 2usize))
+  let trailing_token = encode_record(trailing) else panic("encode")
+  expect_rejected(replay(inout prop, trailing_token, "threshold", gen), ReplayError.trailing)
+  // A short tape is exhausted.
+  var short = decode_record(info.record) else panic("record must decode")
+  short.picks = List.empty()
+  let short_token = encode_record(short) else panic("encode")
+  expect_rejected(replay(inout prop, short_token, "threshold", gen), ReplayError.exhausted)
+  // A different recorded failure slug does not match the replayed one.
+  var renamed = decode_record(info.record) else panic("record must decode")
+  renamed.failure = "low"
+  let renamed_token = encode_record(renamed) else panic("encode")
+  expect_rejected(replay(inout prop, renamed_token, "threshold", gen), ReplayError.failure_mismatch)
+  // Tampered and future-version tokens never decode.
+  let tampered = info.record + "x"
+  match decode_record(tampered) {
+    .ok(_) { panic("tampered token must not decode") }
+    .err(error) { assert error == ReplayError.malformed }
+  }
+  let future = "swpr2" + info.record.slice(5usize, info.record.len())
+  match decode_record(future) {
+    .ok(_) { panic("future token must not decode") }
+    .err(error) { assert error == ReplayError.unsupported_version }
+  }
+  // Hand-built payload with an out-of-range choice (valid crc).
+  let payload = "threshold:" + gen + ":high:1:5x3"
+  let forged = "swpr1:" + hex32(crc_of(payload)) + ":" + payload
+  match decode_record(forged) {
+    .ok(_) { panic("out-of-range token must not decode") }
+    .err(error) { assert error == ReplayError.choice_out_of_range }
+  }
+}
+
+test "shrink preserves the failing property identity" {
+  var prop = TwoModes(offset: 0)
+  let gen = choice_id("value", 6usize)
+  var picks_beta: List[Pick] = List.empty()
+  (inout picks_beta).push(Pick(index: 5usize, width: 6usize))
+  let beta = encode_record(Record(test_id: "two-modes", gen_id: gen, failure: "beta", seed: 7u64, picks: picks_beta)) else panic("encode")
+  let beta_info = failed_info(shrink(inout prop, beta, "two-modes", gen, 100usize))
+  assert beta_info.name == "beta"
+  let beta_rec = decode_record(beta_info.record) else panic("decode")
+  // Lowering toward alpha (index 0) is rejected, so beta stays at 5.
+  assert beta_rec.picks[0usize].index == 5usize
+  var picks_alpha: List[Pick] = List.empty()
+  (inout picks_alpha).push(Pick(index: 0usize, width: 6usize))
+  let alpha = encode_record(Record(test_id: "two-modes", gen_id: gen, failure: "alpha", seed: 7u64, picks: picks_alpha)) else panic("encode")
+  let alpha_info = failed_info(shrink(inout prop, alpha, "two-modes", gen, 100usize))
+  assert alpha_info.name == "alpha"
+}
+
+test "shrinking a hand-built pagination record is deterministic" {
+  var prop = Pagination(planted: true)
+  let gen = pagination_gen()
+  var picks: List[Pick] = List.empty()
+  (inout picks).push(Pick(index: 2usize, width: 4usize))
+  (inout picks).push(Pick(index: 7usize, width: 9usize))
+  let token = encode_record(Record(test_id: "pagination-pages", gen_id: gen, failure: "pagination-missing-row", seed: 9u64, picks: picks)) else panic("encode")
+  let first = failed_info(shrink(inout prop, token, "pagination-pages", gen, 1000usize))
+  let second = failed_info(shrink(inout prop, token, "pagination-pages", gen, 1000usize))
+  assert first.record == second.record
+  assert first.original == token
+  let rec = decode_record(first.record) else panic("decode")
+  assert rec.picks.len() == 2usize && rec.picks[0usize].index == 0usize && rec.picks[1usize].index == 1usize
+}
+
+test "sequence property passes and bad ids are bad setup" {
+  var prop = SortedSeq()
+  let gen = seq_id("values", 8usize, int_id("value", 0, 21))
+  expect_passed(run(inout prop, "sorted-seq", gen, 3u64, 100usize, 100usize), 100usize)
+  let bad = run(inout prop, "bad:id", gen, 3u64, 10usize, 10usize)
+  expect_bad_setup(bad, ReplayError.malformed)
+  let too_many = run(inout prop, "sorted-seq", gen, 3u64, 0usize, 10usize)
+  expect_bad_setup(too_many, ReplayError.too_large)
+}
+
+// Records the seed its source was built with, then fails like Threshold.
+struct SeedProbe {
+  seen: U64
+}
+
+impl Property for SeedProbe {
+  fn check(inout self, inout src: Source) -> String {
+    self.seen = (inout src).seed()
+    let value = (inout src).int_in(0, 10)
+    if value >= 5 { return "high" }
+    ""
+  }
+}
+
+test "replay and shrink observe the recorded seed" {
+  let gen = int_id("value", 0, 10)
+  var probe = SeedProbe(seen: 0u64)
+  let info = failed_info(run(inout probe, "threshold", gen, 42u64, 200usize, 100usize))
+  let rec = decode_record(info.record) else panic("decode")
+  assert rec.seed != 0u64 && probe.seen == rec.seed
+  probe.seen = 0u64
+  let replayed = failed_info(replay(inout probe, info.record, "threshold", gen))
+  assert replayed.name == "high" && probe.seen == rec.seed
+  probe.seen = 0u64
+  let shrunk = failed_info(shrink(inout probe, info.original, "threshold", gen, 100usize))
+  assert shrunk.name == "high" && probe.seen == rec.seed
+}
+
+struct SeqHasBig {}
+
+impl Property for SeqHasBig {
+  fn check(inout self, inout src: Source) -> String {
+    let n = (inout src).seq_len(8usize)
+    var big = false
+    var i = 0usize
+    while i < n {
+      let value = (inout src).int_in(0, 10)
+      if value >= 9 { big = true }
+      i += 1usize
+    }
+    if big { return "seq-has-big" }
+    ""
+  }
+}
+
+fn index_sum(ref picks: List[Pick]) -> USize {
+  var total = 0usize
+  for pick in picks { total += pick.index }
+  total
+}
+
+test "generated failing sequence replays and shrinks" {
+  let gen = seq_id("values", 8usize, int_id("value", 0, 10))
+  var prop = SeqHasBig()
+  let info = failed_info(run(inout prop, "seq-has-big", gen, 42u64, 200usize, 1000usize))
+  assert info.name == "seq-has-big" && info.trials > 0usize
+  // The generated (not hand-built) failing tape replays the same failure.
+  let replayed = failed_info(replay(inout prop, info.record, "seq-has-big", gen))
+  assert replayed.name == "seq-has-big" && replayed.record == info.record
+  let original = decode_record(info.original) else panic("decode original")
+  let shrunk = decode_record(info.record) else panic("decode shrunk")
+  assert index_sum(shrunk.picks) < index_sum(original.picks)
+  // Exactly one element is >= 9, and it sits at the minimum value 9.
+  var big_count = 0usize
+  var i = 1usize
+  while i < shrunk.picks.len() {
+    if shrunk.picks[i].index >= 9usize {
+      big_count += 1usize
+      assert shrunk.picks[i].index == 9usize
+    }
+    i += 1usize
+  }
+  assert big_count == 1usize
+}
+
+test "replay_source binds identity before drawing" {
+  var picks: List[Pick] = List.empty()
+  (inout picks).push(Pick(index: 3usize, width: 10usize))
+  let token = encode_record(Record(test_id: "direct", gen_id: int_id("v", 0, 10), failure: "high", seed: 5u64, picks: picks)) else panic("encode")
+  match replay_source(token, "direct", int_id("v", 0, 20)) {
+    .ok(_) { panic("wrong generator must fail") }
+    .err(error) { assert error == ReplayError.generator_mismatch }
+  }
+  var src = replay_source(token, "direct", int_id("v", 0, 10)) else panic("replay source")
+  assert (inout src).int_in(0, 10) == 3
+  assert (inout src).consumed() == 1usize
+}
+
+test "run_or_replay_with replays records and rejects stale generators" {
+  let gen = int_id("value", 0, 10)
+  var prop = Threshold(limit: 5)
+  let info = failed_info(run(inout prop, "threshold", gen, 4u64, 50usize, 1000usize))
+  // An empty token is an ordinary seeded run and shrinks to the same record.
+  let seeded = failed_info(run_or_replay_with(inout prop, "", "threshold", gen, 4u64, 50usize, 1000usize))
+  assert seeded.record == info.record
+  // A record token replays exactly the one recorded case.
+  let replayed = failed_info(run_or_replay_with(inout prop, info.record, "threshold", gen, 4u64, 50usize, 1000usize))
+  assert replayed.name == info.name && replayed.record == info.record && replayed.trials == 0usize
+  // Bounds changed after recording: the generator id moved, so the stale
+  // record rejects before any choice is consumed.
+  expect_rejected(
+    run_or_replay_with(inout prop, info.record, "threshold", int_id("value", 0, 11), 4u64, 50usize, 1000usize),
+    ReplayError.generator_mismatch)
+  // A token recorded for another test identity rejects the same way.
+  expect_rejected(
+    run_or_replay_with(inout prop, info.record, "other-test", gen, 4u64, 50usize, 1000usize),
+    ReplayError.test_mismatch)
+}
+
+test "announcement lines and error names are stable" {
+  let gen = int_id("value", 0, 10)
+  var prop = Threshold(limit: 5)
+  let info = failed_info(run(inout prop, "threshold", gen, 4u64, 50usize, 1000usize))
+  let line = announce_record(info.record)
+  assert line.starts_with(RECORD_PREFIX)
+  assert line.slice(RECORD_PREFIX.len(), line.len()) == info.record
+  assert announce_record("not-a-record").is_empty()
+  assert error_name(ReplayError.ok) == "ok"
+  assert error_name(ReplayError.generator_mismatch) == "generator_mismatch"
+  assert error_name(ReplayError.bound_mismatch) == "bound_mismatch"
+  assert error_name(ReplayError.failure_mismatch) == "failure_mismatch"
+}

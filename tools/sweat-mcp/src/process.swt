@@ -2,7 +2,7 @@ module sweat_mcp.process
 
 use std.env (var_opt)
 use sweat_mcp.schema (HOST_WINDOWS)
-use std.fs (is_file, symlink_metadata)
+use std.fs (can_execute, is_file)
 use std.io (BufReader)
 use std.os (poll_fds, PollFd, POLLIN)
 use std.path (join)
@@ -10,9 +10,12 @@ use std.proc (Child, Command, SIGKILL, kill_pid, monotonic_ms, sleep_ms)
 use std.rt (zeroed_bytes, to_int)
 use std.unicode (is_valid_utf8)
 
+/// Default capture size for short replies and ordinary stderr.
 pub const OUTPUT_LIMIT: USize = 65536usize
+/// Default stdout capture size for reports and source listings.
 pub const LARGE_OUTPUT_LIMIT: USize = 2097152usize
 
+/// Apply the configured report limit within the server's memory bounds.
 pub fn output_limit(default_limit: USize) io -> USize {
   let raw = (var_opt("SWEAT_MCP_OUTPUT_LIMIT") else "").trim()
   if raw.is_empty() { return default_limit }
@@ -25,13 +28,15 @@ pub fn output_limit(default_limit: USize) io -> USize {
 fn executable(path: String) io -> Bool {
   if !is_file(path) { return false }
   if HOST_WINDOWS { return path.ends_with(".exe") }
-  let meta = symlink_metadata(path) else { return false }
-  (meta.mode & 73u32) != 0u32
+  can_execute(path)
 }
 
+/// A nonempty SWEAT_BIN pins the compiler. Only search for an unpinned one.
 pub fn compiler(bin: String) io -> String {
   let supplied = var_opt("SWEAT_BIN") else ""
-  if executable(supplied) { return supplied }
+  if !supplied.is_empty() {
+    return if executable(supplied) { supplied } else { "" }
+  }
   let suffix = if HOST_WINDOWS { ".exe" } else { "" }
   for name in "sweat-stage2:sweat-stage3:sweat-stage1:sweat".split(":") {
     let path = join(bin,name + suffix)
@@ -70,10 +75,13 @@ fn drain(inout stream: Pipe, inout chunk: Bytes, limit: USize) io fails String -
   }
 }
 
-fn text(ref stream: Pipe) -> String {
+fn text(ref stream: Pipe, inout valid: Bool) -> String {
   let raw = String.from_bytes(stream.data)
   if !stream.truncated {
-    if !is_valid_utf8(stream.data) { return "invalid UTF-8 in compiler output" }
+    if !is_valid_utf8(stream.data) {
+      valid = false
+      return "invalid UTF-8 in compiler output"
+    }
     return raw
   }
   // A byte cap may bisect a multi-byte character.
@@ -84,16 +92,27 @@ fn text(ref stream: Pipe) -> String {
     if end == 0usize { break }
     end -= 1usize
   }
+  valid = false
   "invalid UTF-8 in compiler output"
 }
 
+/// Exit status and bounded output from a completed child process.
 pub struct Output {
   pub success: Bool
+  pub exit_code: Int
   pub stdout: String
   pub stderr: String
+  pub truncated: Bool
+  pub valid_utf8: Bool
 }
 
 impl Output {
+  /// Preserve whitespace and stream boundaries, including on nonzero exits.
+  pub fn run_json(ref self) -> String {
+    ("{\"ok\":" + String.from_bool(self.success) + ",\"exit_code\":" + String.from_int(self.exit_code) +
+     ",\"stdout\":" + self.stdout.json_quote() + ",\"stderr\":" + self.stderr.json_quote() + "}")
+  }
+
   /// Compiler diagnostics in stdout-first order. Avoid copying the entire
   /// report to append an empty stream and immediately trim it again.
   pub fn combined(ref self) -> String {
@@ -103,7 +122,7 @@ impl Output {
   }
 }
 
-fn capture(inout child: Child, limit: USize, request_deadline: U64) io fails String -> Output {
+fn capture(inout child: Child, limit: USize, err_limit: USize, request_deadline: U64) io fails String -> Output {
   // Per-command cap is 30s; a caller deadline (0 = none) can only tighten it.
   let started = monotonic_ms()
   var deadline = started + 30000u64
@@ -126,14 +145,20 @@ fn capture(inout child: Child, limit: USize, request_deadline: U64) io fails Str
     for fd in ready {
       if fd.revents == 0u16 { continue }
       if fd.fd == child.stdout_fd { drain(inout out,inout chunk,limit)? }
-      else { drain(inout err,inout chunk,OUTPUT_LIMIT)? }
+      else { drain(inout err,inout chunk,err_limit)? }
     }
   }
   loop {
     let result = (inout child).try_wait() else { fail "failed to wait for compiler" }
     match result {
       .some(status) {
-        return Output(success: status.success(), stdout: text(out), stderr: text(err))
+        // Match the CLI's convention for a child terminated by a signal.
+        let code = if status.signal > 0i32 { 128 + to_int(status.signal) } else { to_int(status.code) }
+        var valid = true
+        let stdout = text(out, inout valid)
+        let stderr = text(err, inout valid)
+        return Output(success: status.success(), exit_code: code, stdout: stdout, stderr: stderr,
+          truncated: out.truncated || err.truncated, valid_utf8: valid)
       }
       .none {}
     }
@@ -142,6 +167,7 @@ fn capture(inout child: Child, limit: USize, request_deadline: U64) io fails Str
   }
 }
 
+/// Run a single child under the per-command timeout.
 pub fn run(exe: String, ref args: List[String], limit: USize, cwd: String) io fails String -> Output {
   run_until(exe, args, limit, cwd, 0u64)?
 }
@@ -150,6 +176,12 @@ pub fn run(exe: String, ref args: List[String], limit: USize, cwd: String) io fa
 /// `request_deadline` (monotonic ms, 0 = none) is set, the remaining
 /// time in the caller's overall per-request budget.
 pub fn run_until(exe: String, ref args: List[String], limit: USize, cwd: String, request_deadline: U64) io fails String -> Output {
+  run_with_limits(exe, args, limit, OUTPUT_LIMIT, cwd, request_deadline)?
+}
+
+/// Some compiler commands write their structured report on stderr.
+pub fn run_with_limits(exe: String, ref args: List[String], limit: USize, err_limit: USize, cwd: String,
+                       request_deadline: U64) io fails String -> Output {
   if request_deadline > 0u64 && monotonic_ms() >= request_deadline { fail "sweat command exceeded per-request deadline" }
   if exe.is_empty() { fail "sweat compiler binary not found (build with make bootstrap or set SWEAT_BIN)" }
   var command = Command.new(exe)
@@ -161,7 +193,7 @@ pub fn run_until(exe: String, ref args: List[String], limit: USize, cwd: String,
   command.stderr_pipe()
   var child = command.spawn_child() else { fail "failed to execute sweat" }
   child.close_stdin()
-  match capture(inout child,limit,request_deadline) {
+  match capture(inout child,limit,err_limit,request_deadline) {
     .ok(result) { result }
     .err(message) {
       // setsid isolates this invocation. Reap it after terminating its

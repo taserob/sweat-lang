@@ -100,6 +100,32 @@ def check(root):
         return reply["content"][0]["text"]
 
     server = tools / ("sweat-mcp" + ext)
+    onboarding = json.loads(mcp(server, name="sweat_onboarding", arguments={}))
+    assert onboarding["ok"] and onboarding["compiler"]["available"], onboarding
+    assert onboarding["server"]["visibleTools"] == len(manifest["tools"])
+    assert onboarding["server"]["resourceCount"] == len(manifest["resources"])
+    assert set(onboarding["sdk"]["available"]) == {item.stem for item in tools.iterdir()}
+    smoke = next(call for call in onboarding["nextCalls"] if call["tool"] == "sweat_check")
+    assert json.loads(mcp(server, name=smoke["tool"], arguments=smoke["arguments"]))["ok"]
+
+    # Run the documented first project in a fresh workspace using the
+    # extracted SDK. The default gate must discover both tests without
+    # executing any code from the project.
+    def call(tool, **arguments):
+        if windows and arguments:
+            return run(server, "--call", tool, "-", stdin=json.dumps(arguments).encode() + b"\r\n",
+                       env={"SWEAT_MCP_EXEC": "0"})
+        return run(server, "--call", tool, json.dumps(arguments), env={"SWEAT_MCP_EXEC": "0"})
+
+    assert json.loads(call("sweat_onboarding"))["compiler"]["available"]
+    call("sweat_init", path="agent_demo", template="cli")
+    assert Path("agent_demo/sweat.json").is_file()
+    assert json.loads(call("sweat_check", path="agent_demo"))["ok"]
+    preview = json.loads(call("sweat_build", path="agent_demo"))
+    assert preview["ok"] and preview["bytes"] > 0 and preview["output"] is None
+    gate = json.loads(call("sweat_gate", path="agent_demo"))
+    discovery = gate["stages"]["test"]
+    assert gate["ok"] and discovery["executed"] is False and discovery["discovered"] == 2, gate
     Path(".sweat-version").write_text(version + "\n")
     assert run(compiler, "--version").split()[1] == version
     Path(".sweat-version").unlink()
@@ -114,12 +140,25 @@ def check(root):
         options = dict(position, new_name="doubled") if tool == "sweat_rename" else position
         assert json.loads(mcp(server, name=tool, arguments=options))
     assert json.loads(mcp(server, name="sweat_ast", arguments={"path": "probe.swt"}))["nodes"]
-    affected = mcp(server, name="sweat_impact", arguments=dict(path="probe.swt", symbol="twice"))
-    assert "calculation" in affected
+    affected = json.loads(mcp(server, name="sweat_impact", arguments=dict(path="probe.swt", symbol="twice")))
+    assert affected["matched"] and affected["complete"] and not affected["truncated"]
+    assert any(row.get("test") == "calculation" for row in affected["affected"])
     assert "sweat-motion" in mcp(server, name="sweat_skills", arguments={})
-    edited = dict(path="probe.swt", expected=QUERY_SOURCE, replacement=REFLECTION, apply=True)
+    source = json.loads(mcp(server, name="sweat_read", arguments={"path": "probe.swt"}))
+    assert source["text"] == QUERY_SOURCE and source["revision"] == hashlib.sha256(QUERY_SOURCE.encode()).hexdigest()
+    fragment = dict(path=source["path"], revision=source["revision"], expected="n + n", replacement="n * 2")
+    preview = json.loads(mcp(server, name="sweat_edit", arguments=fragment))
+    assert not preview["applied"] and Path("probe.swt").read_bytes() == QUERY_SOURCE.encode()
+    applied = json.loads(mcp(server, name="sweat_edit", arguments=dict(fragment, apply=True)))
+    updated = QUERY_SOURCE.replace("n + n", "n * 2")
+    assert applied["applied"] and applied["path"] == "probe.swt"
+    assert preview["revision"] == applied["revision"] == hashlib.sha256(updated.encode()).hexdigest()
+    assert Path("probe.swt").read_bytes() == updated.encode()
+    edited = dict(path="probe.swt", expected=updated, replacement=REFLECTION, apply=True)
     assert json.loads(mcp(server, name="sweat_edit", arguments=edited))["applied"]
     run(compiler, "run", "probe.swt", "--human")
+    shutil.copyfile(root / "tests/fixtures/fixed_stack.swt", "fixed_stack.swt")
+    run(compiler, "run", "fixed_stack.swt", "--release", "--human")
     Path("chains.swt").write_text(sum_program(128))
     run(compiler, "run", "chains.swt", "--human")
     if sys.platform == "darwin":
@@ -281,6 +320,25 @@ fn main() io {
     assert command("stranslate", "-d", "a-e", stdin=b"abcdefg\n" * 64) == ("fg\n" * 64).strip()
     assert command("syq", ".answer", stdin=b"answer: 42\n") == "42"
     assert command("scsv", "-c", "value", stdin=b"name,value\na,42\n").splitlines() == ["value", "42"]
+    assert command("sbat", "-p", "--color=never", sample) == "one\ntwo"
+    assert command("sfzf", "tw", stdin=b"one\ntwo\nthree\n") == "two"
+    assert json.loads(command("sloc", "--json", "examples/hello"))["total"]["code"] > 0
+    assert command("ssd", "-F", "one", "uno", stdin=b"one two\n") == "uno two"
+    assert "<h1>Hi</h1>" in command("smd", "--html", stdin=b"# Hi\n")
+    proto_file = fixture / "ping.proto"
+    proto_file.write_text('syntax = "proto3"; message Ping { int32 id = 1; }\n')
+    env_file = fixture / "sample.env"
+    env_file.write_text("FOO=bar\n")
+    assert "struct Ping" in command("sproto", proto_file)
+    assert command("stoml", "get", "-r", "pkg.name", stdin=b'[pkg]\nname = "sweat"\n') == "sweat"
+    assert command("ssqlite", ":memory:", "SELECT 6 * 7;") == "42"
+    assert "hello" in command("sterm", "--headless", "--dump-text", stdin=b"\x1b[32mhello\x1b[0m\n")
+    assert "sweat" in command("sweat-tools", "list", "--bin-dir", tools, "--json")
+    assert command("senv", "get", "-f", env_file, "FOO") == "bar"
+    assert command("shex", "-p", stdin=b"Hi") == "4869"
+    assert command("sbase", "--base64", stdin=b"hello") == "aGVsbG8="
+    jwt_tok = command("sjwt", "sign", "--alg", "HS256", "--secret", "k", "--payload", '{"sub":"u1"}')
+    assert json.loads(command("sjwt", "verify", "--alg", "HS256", "--secret", "k", jwt_tok))["sub"] == "u1"
     assert command("sb3sum", stdin=b"abc").split()[0] == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
     assert command("spv", "-q", sample, binary=True) == sample.read_bytes()
     assert command("stee", "copy.txt", stdin=sample.read_bytes(), binary=True) == sample.read_bytes()

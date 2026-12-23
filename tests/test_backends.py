@@ -1635,7 +1635,8 @@ def x86_encoding_cases():
             for op in ("rol", "ror"):
                 yield f"{op}{width}_cl", (dst,), f"{op} {reg},cl"
         for op in ("addsd", "subsd", "mulsd", "divsd", "addss", "subss", "mulss", "divss",
-                   "ucomiss", "cvtsd2ss", "cvtss2sd", "xorpd", "movss", "movsd"):
+                   "ucomiss", "cvtsd2ss", "cvtss2sd", "xorpd", "movss", "movsd",
+                   "psubb", "psadbw", "pminub", "pmaxub", "pcmpeqb", "por", "pandn"):
             yield f"{op}_rr", (dst, src[0]), f"{op} xmm{dst},xmm{src[0]}"
         yield "movd_xr", (dst, src[0]), f"movd xmm{dst},{src[1]}"
         yield "movd_rx", (dst, src[0]), f"movd {names[2]},xmm{src[0]}"
@@ -2014,7 +2015,7 @@ def check_instruction_encodings(compiler, td):
         source.mkdir(parents=True)
         (package / "sweat.json").write_text('{"name":"sweatc","src":"src"}')
         for name in ("sys", "host", "mem", backend):
-            (source / f"{name}.swt").symlink_to(Path(ROOT) / "compiler" / "src" / f"{name}.swt")
+            shutil.copyfile(Path(ROOT) / "compiler" / "src" / f"{name}.swt", source / f"{name}.swt")
         cases = list(generator())
         imports = {f"{backend}_{name}" for name, _, _ in cases} | {f"{backend}_new"}
         calls = []
@@ -4083,8 +4084,8 @@ fn main() io {
 }
 """)
         targets = [("x86-64", [], [])]
-        if shutil.which("qemu-aarch64-static"):
-            targets.append(("aarch64", ["--target", "aarch64-linux"], ["qemu-aarch64-static"]))
+        if os.path.exists(QEMU):
+            targets.append(("aarch64", ["--target", "aarch64-linux"], [QEMU]))
         for arch, targ, runner in targets:
             for mode in ([], ["--release"]):
                 exe = os.path.join(td, f"fiber_depth_{arch}")

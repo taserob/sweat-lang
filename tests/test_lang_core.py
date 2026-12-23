@@ -83,6 +83,23 @@ def test_language_cases(td):
                 f"{label} [{mode}]",
                 err or f"got stdout={rr.stdout.strip()!r}, expected={expected!r}",
             )
+    for name, signature, code in (
+        ("owned_eq", "self, other: Item", "E1044"),
+        ("mutable_eq", "inout self, ref other: Item", "E0601"),
+    ):
+        check_diag(td, name, f"""
+struct Item {{ n: Int }}
+impl Drop for Item {{ fn drop(inout self) {{}} }}
+impl Item {{ fn eq({signature}) -> Bool {{ self.n == other.n }} }}
+fn main() {{ let x = (Item(n: 1), 2); let _ = x == x }}
+""", code)
+    check_diag(td, "moved_before_eq", """
+struct Item { n: Int }
+impl Drop for Item { fn drop(inout self) {} }
+impl Item { fn eq(ref self, ref other: Item) -> Bool { self.n == other.n } }
+fn take(x: (Item, Int)) -> (Item, Int) { x }
+fn main() { let x = (Item(n: 1), 2); let _ = x == take(x) }
+""", "E1044")
 
 
 def check_diag(td, name, src, expect_code):

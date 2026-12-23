@@ -12,7 +12,7 @@
      mmap_anon/madvise_dontneed/munmap_raw, poll_fds + TimerFd + EventFd, chmod/chown/
      symlink/rename_path/rename_noreplace/statvfs/IDs/prctl/getrlimit_nofile, TempFile (0600 + Drop unlink),
      TempDir (0700 + symlink-safe Drop preserving external sentinels), live Netlink
-     RTM_GETLINK (lo interface) + TUN constants + malformed netlink safety
+     RTM_GETLINK (lo interface) + TUN constants + malformed netlink safety, netlink uevent recv-only socket, EPOLLPRI add_pri registration and UnixStream.shutdown validation (synthetic fixtures only, no live system events)
   4. Invariants — 0 PT_INTERP, 0 RWX, NX GNU_STACK, 0 heap leaks (heap_live_count()==0),
      0 FD leaks (/proc/self/fd before == after), examples/hello 840 B (x64) & 792 B (A64).
 """
@@ -20,6 +20,7 @@
 import argparse
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -1702,6 +1703,342 @@ fn main() io {{
     check(ok and "EPOLL_ATOMIC_OK" in out, "std.os.Epoll (RAII Drop + EventFd/TimerFd) & std.fs.atomic_write/atomic_write_bytes (0 leaks)", err or out)
 
 
+UEVENT_MAIN_SRC = r'''module test_uevent_epollpri
+use std.io (println, BufReader)
+use std.fs (read_dir)
+use std.rt (to_int)
+use std.os (Epoll, EPOLLIN, EPOLLPRI, POLLPRI, TempFile, epoll_add_pri, poll_fd)
+use std.unix (
+  UnixStream, SHUT_RD, SHUT_WR, SHUT_RDWR,
+  NetlinkSocket, UEVENT_GROUP_KERNEL, NETLINK_MAX_RECV_BYTES,
+  netlink_uevent_open, netlink_recv
+)
+
+fn count_open_fds() io -> USize {
+  match read_dir("/proc/self/fd") {
+    .ok(xs) { xs.len() }
+    .err(_) { 999999usize }
+  }
+}
+
+fn shape_ok(ref d: Bytes) -> Bool {
+  var i = 0usize
+  var have_at = false
+  var have_nul = false
+  while i < d.len() {
+    let b = d[i]
+    if b == 0u8 {
+      have_nul = true
+      break
+    }
+    if b == 64u8 && i >= 1usize {
+      have_at = true
+    }
+    i += 1usize
+  }
+  have_nul && have_at
+}
+
+fn run_tests() io fails IoError -> Unit {
+  assert EPOLLPRI == 2u32 && POLLPRI == 2u16
+  assert SHUT_RD == 0i32 && SHUT_WR == 1i32 && SHUT_RDWR == 2i32
+
+  // UnixStream.shutdown: invalid how rejected, stream stays usable;
+  // SHUT_WR delivers buffered bytes then EOF.
+  let (pa, pb) = UnixStream.pair()?
+  var b = pb
+  pa.write_all(b"x")?
+  var bad = -1
+  match pa.shutdown(99i32) {
+    .ok(_) {}
+    .err(e) { bad = e.code }
+  }
+  assert bad == 22
+  match pa.shutdown(-1i32) {
+    .ok(_) {}
+    .err(e) { bad = e.code }
+  }
+  assert bad == 22
+  pa.write_all(b"y")?
+  pa.shutdown(SHUT_WR)?
+  let d1 = b.read(64usize)?
+  assert d1.len() == 2usize && d1[0usize] == 120u8 && d1[1usize] == 121u8
+  assert b.read(64usize)?.len() == 0usize
+  b.shutdown(SHUT_RDWR)?
+  assert pa.read(64usize)?.len() == 0usize
+
+  let (c1, c2raw) = UnixStream.pair()?
+  var c2 = c2raw
+  c2.close()
+  match c2.shutdown(SHUT_WR) {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 9 }
+  }
+  assert c1.as_raw_fd() >= 0i32
+
+  // EPOLLPRI registration: socketpair ok, negative fd EBADF,
+  // regular file (fake sysfs) surfaces EPERM, general add unchanged.
+  var ep = Epoll.new()?
+  epoll_add_pri(ep, pa.as_raw_fd(), 88u64)?
+  ep.add(b.as_raw_fd(), EPOLLIN, 7u64)?
+  match ep.add_pri(-1i32, 1u64) {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 9 }
+  }
+  var fake = TempFile.new("ueventfake-")?
+  match ep.add_pri(fake.fd, 55u64) {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 1 }
+  }
+  let rev = poll_fd(pa.as_raw_fd(), POLLPRI, 0i32)?
+  assert (rev & POLLPRI) == 0u16
+  match BufReader.open("/sys/kernel/uevent_seqnum") {
+    .ok(reader0) {
+      var reader = reader0
+      match ep.add_pri(reader.as_raw_fd(), 66u64) {
+        .ok(_) {}
+        .err(e) { assert e.code == 1 }
+      }
+      reader.close()
+    }
+    .err(_) {}
+  }
+  ep.close()
+
+  // Netlink uevent: group/bound validation, then none or a genuine
+  // seeded-or-kernel datagram in action@devpath shape (no live event
+  // is required or inspected).
+  match netlink_uevent_open(0u32) {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 22 }
+  }
+  match netlink_uevent_open(3u32) {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 22 }
+  }
+  var sock: NetlinkSocket = netlink_uevent_open(UEVENT_GROUP_KERNEL)?
+  assert sock.as_raw_fd() >= 0i32
+  match sock.recv(0usize) {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 22 }
+  }
+  match netlink_recv(sock, NETLINK_MAX_RECV_BYTES + 1usize) {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 22 }
+  }
+  match netlink_recv(sock, 4096usize) {
+    .ok(v) {
+      match v {
+        .some(d) { assert shape_ok(d) }
+        .none {}
+      }
+    }
+    .err(e) { assert false }
+  }
+  sock.close()
+  match sock.recv(4096usize) {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 9 }
+  }
+  sock.close()
+}
+
+fn main() io -> Unit {
+  let h0 = count_open_fds()
+  match run_tests() {
+    .ok(_) {}
+    .err(e) {
+      println("ERR:" + e.message)
+      assert false
+    }
+  }
+  assert count_open_fds() == h0
+  println("UEVENT_EPOLLPRI_OK")
+}'''
+
+UEVENT_HELPER_SRC = r'''module test_uevent_forged
+use std.io (println)
+use std.os (Epoll, EPOLLIN)
+use std.unix (NetlinkSocket, UEVENT_GROUP_KERNEL, netlink_uevent_open, netlink_recv)
+
+fn report_recv(ref sock: NetlinkSocket) io -> Unit {
+  match netlink_recv(sock, 8192usize) {
+    .ok(v) {
+      match v {
+        .some(_) { println("RECV_SOME") }
+        .none { println("RECV_NONE") }
+      }
+    }
+    .err(e) { println("RECV_ERR " + String.from_int(e.code)) }
+  }
+}
+
+fn main() io -> Unit {
+  match netlink_uevent_open(UEVENT_GROUP_KERNEL) {
+    .ok(sock) {
+      println("UEVENT_READY")
+      match Epoll.new() {
+        .ok(ep) {
+          match ep.add(sock.as_raw_fd(), EPOLLIN, 1u64) {
+            .ok(_) {
+              match ep.wait(4usize, 3000i32) {
+                .ok(_) { report_recv(sock) }
+                .err(e) { println("WAIT_ERR " + String.from_int(e.code)) }
+              }
+            }
+            .err(e) { println("ADD_ERR " + String.from_int(e.code)) }
+          }
+        }
+        .err(e) { println("EPOLL_ERR " + String.from_int(e.code)) }
+      }
+    }
+    .err(e) { println("OPEN_ERR " + String.from_int(e.code)) }
+  }
+}'''
+
+# Deterministic NetlinkSocket.recv cap-64 regression. The kernel refuses
+# userspace datagrams on NETLINK_KOBJECT_UEVENT without CAP_NET_ADMIN, so
+# this fixture must not inject on the real uevent socket. Instead it opens
+# a real NetlinkSocket, queues 65 synthetic AF_UNIX datagrams (sender
+# family != AF_NETLINK, so strict validation discards them), then dup3s
+# the queued socket onto the NetlinkSocket's fd number (as_raw_fd). The
+# recv loop under test is unchanged. No privilege or live uevent needed.
+UEVENT_CAP64_SRC = r'''module test_netlink_cap64
+use std.io (println)
+use std.fs (read_dir)
+use std.proc (pid)
+use std.rt (syscall, to_int)
+use std.os (POLLIN, poll_fd)
+use std.unix (UnixDatagram, NetlinkSocket, UEVENT_GROUP_KERNEL, netlink_uevent_open)
+
+@cfg(all(target_arch = "aarch64", target_os = "linux"))
+const SYS_DUP3: Int = 24
+@cfg(not(all(target_arch = "aarch64", target_os = "linux")))
+const SYS_DUP3: Int = 292
+
+fn count_open_fds() io -> USize {
+  match read_dir("/proc/self/fd") {
+    .ok(xs) { xs.len() }
+    .err(_) { 999999usize }
+  }
+}
+
+fn recv_is_none(ref sock: NetlinkSocket) io -> Bool {
+  match sock.recv(4096usize) {
+    .ok(v) {
+      match v {
+        .some(_) { false }
+        .none { true }
+      }
+    }
+    .err(e) {
+      println("CAP64_RECV_ERR " + String.from_int(e.code))
+      false
+    }
+  }
+}
+
+fn run_tests() io fails IoError -> Unit {
+  var sock: NetlinkSocket = netlink_uevent_open(UEVENT_GROUP_KERNEL)?
+  let nl_fd = sock.as_raw_fd()
+  assert nl_fd >= 0i32
+  let name = "nlcap64-" + String.from_int(pid())
+  var rx = UnixDatagram.bind_abstract(name)?
+  rx.set_nonblocking(true)?
+  let rx_fd = rx.as_raw_fd()
+  var tx = UnixDatagram.unbound()?
+  let payload = b"add@/devices/fake0\x00ACTION=add\x00"
+  var i = 0usize
+  while i < 65usize {
+    let _ = tx.send_to_abstract(payload, name)?
+    i += 1usize
+  }
+  assert (poll_fd(rx_fd, POLLIN, 0i32)? & POLLIN) != 0u16
+  let dr = unsafe { syscall(SYS_DUP3, rx_fd, nl_fd, 524288) }
+  if dr != to_int(nl_fd) {
+    fail IoError(code: 5, message: "cap64 dup3 substitution failed")
+  }
+  // First call discards exactly 64 untrusted datagrams and returns none.
+  // The buggy loop consumed the 65th before checking its budget, so the
+  // socket must still be readable here; a retry then drains that last
+  // datagram and leaves the queue empty.
+  assert recv_is_none(sock)
+  assert (poll_fd(sock.as_raw_fd(), POLLIN, 0i32)? & POLLIN) != 0u16
+  assert recv_is_none(sock)
+  assert (poll_fd(sock.as_raw_fd(), POLLIN, 0i32)? & POLLIN) == 0u16
+  tx.close()
+  rx.close()
+  sock.close()
+}
+
+fn main() io -> Unit {
+  let h0 = count_open_fds()
+  match run_tests() {
+    .ok(_) {}
+    .err(e) {
+      println("ERR:" + e.message)
+      assert false
+    }
+  }
+  assert count_open_fds() == h0
+  println("NETLINK_CAP64_OK")
+}'''
+
+
+def test_netlink_uevent_epollpri_shutdown(sweat_bin, td):
+    print("\n=== 6. Netlink uevent recv-only + EPOLLPRI add_pri + UnixStream.shutdown ===")
+    exe, err = compile_sweat(sweat_bin, td, "test_uevent_epollpri", UEVENT_MAIN_SRC,
+                             ["--forbid-unsafe", "--deny-unused-must-use"])
+    if err:
+        check(False, "netlink uevent + EPOLLPRI + shutdown (forbid-unsafe build)", err)
+        return
+    r = run_cmd([exe], timeout=60)
+    check(r.returncode == 0 and "UEVENT_EPOLLPRI_OK" in r.stdout,
+          "netlink uevent recv-only + EPOLLPRI + UnixStream.shutdown validation (0 fd leaks)",
+          r.stdout + r.stderr)
+
+    # Forged non-kernel sender fixture: a userspace datagram aimed at the
+    # uevent socket must never be delivered as a kernel event. The kernel
+    # may refuse the send itself (EPERM); either way the helper sees none.
+    helper, err = compile_sweat(sweat_bin, td, "test_uevent_forged", UEVENT_HELPER_SRC,
+                                ["--forbid-unsafe", "--deny-unused-must-use"])
+    if err:
+        check(False, "forged uevent helper build", err)
+        return
+    proc = subprocess.Popen([helper], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    first = ""
+    out = ""
+    try:
+        first = proc.stdout.readline() if proc.stdout else ""
+        if "UEVENT_READY" in first:
+            try:
+                sender = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 15)
+                sender.sendto(b"add@/devices/fake0\x00ACTION=add\x00DEVPATH=/devices/fake0\x00", (proc.pid, 0))
+                sender.close()
+            except OSError:
+                pass
+        rest, _ = proc.communicate(timeout=20)
+        out = first + (rest or "")
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out = first
+    check("RECV_NONE" in out and proc.poll() == 0,
+          "forged non-kernel uevent discarded (no live system events)", out)
+
+    # Cap-64 regression (unsafe allowed only for the dup3 fd substitution
+    # documented above UEVENT_CAP64_SRC): 65 queued untrusted datagrams,
+    # first recv returns none leaving the 65th queued, retry drains it.
+    cap, err = compile_sweat(sweat_bin, td, "test_netlink_cap64", UEVENT_CAP64_SRC)
+    if err:
+        check(False, "netlink cap64 regression build", err)
+        return
+    r = run_cmd([cap], timeout=60)
+    check(r.returncode == 0 and "NETLINK_CAP64_OK" in r.stdout,
+          "netlink recv stops before consuming a 65th untrusted datagram (none/retry, 0 fd leaks)",
+          r.stdout + r.stderr)
+
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default="./build/sweat-stage2")
@@ -1722,6 +2059,7 @@ def main():
               "std.fs.Directory anchored traversal, metadata and streaming Drop", stream.stdout + stream.stderr)
         test_unsafe_gating_and_hello_size(sweat_bin, td)
         test_epoll_and_atomic_write(sweat_bin, td)
+        test_netlink_uevent_epollpri_shutdown(sweat_bin, td)
 
     print(f"\n=== SUMMARY: {PASS} passed, {FAIL} failed ===")
     sys.exit(0 if FAIL == 0 else 1)

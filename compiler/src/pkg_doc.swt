@@ -57,7 +57,8 @@ use sweatc.query (
 use sweatc.process (build_envp_arr, spawn_desktop, exec_and_wait, exec_capture_drain)
 use sweatc.ws_ai (
   emit_desktop_binary, CfgEnv, cfg_env_default, cfg_env_clone, cfg_env_add_csv, cfg_env_resolve_manifest,
-  ws_manifest_has_workspace, ws_load_workspace, ws_mem_dir, ws_mem_name, ws_mem_mdata
+  ws_manifest_has_workspace, ws_load_workspace, ws_mem_dir, ws_mem_name, ws_mem_mdata,
+  ws_canonical_dir, ws_canon_within_roots, ws_dep_link_canonical
 )
 
 const S_IFLNK_PD: U32 = 40960u32
@@ -215,8 +216,12 @@ pub fn normalize_path_str(inout a: Arena, path: Str) unsafe -> Str {
     return str_lit(".")
   }
   let is_abs = load_u8(path.ptr, 0usize) == 47u8
-  let seg_ptrs = arena_calloc(inout a, 256usize * 8usize)
-  let seg_lens = arena_calloc(inout a, 256usize * 8usize)
+  /* Path-dependent scratch: each pushed component occupies at least one
+     byte plus a separator, so len/2+2 slots always suffice. The previous
+     fixed 256 slots silently truncated longer paths. */
+  let seg_cap = path.len / 2usize + 2usize
+  let seg_ptrs = arena_calloc(inout a, seg_cap * 8usize)
+  let seg_lens = arena_calloc(inout a, seg_cap * 8usize)
   var seg_cnt: USize = 0usize
   var i: USize = 0usize
   while i < path.len {
@@ -248,7 +253,7 @@ pub fn normalize_path_str(inout a: Arena, path: Str) unsafe -> Str {
         continue
       }
     }
-    if seg_cnt < 256usize {
+    if seg_cnt < seg_cap {
       store_u64(seg_ptrs, seg_cnt * 8usize, to_u64(int_from_ptr(seg.ptr)))
       store_u64(seg_lens, seg_cnt * 8usize, to_u64(seg.len))
       seg_cnt += 1usize
@@ -276,6 +281,33 @@ pub fn normalize_path_str(inout a: Arena, path: Str) unsafe -> Str {
     }
   }
   bbuf_as_cstr(inout a, inout b)
+}
+
+/* Comparison-only fast path: true implies normalize_path_str(path) equals
+   path byte-for-byte, so callers may str_eq it against a normalized target
+   without allocating. Never return `path` itself as a normalized result:
+   unlike normalize_path_str's result it may not be NUL-terminated.
+   Conservative: claiming a path needs normalization when it does not only
+   costs the fallback call. */
+pub fn path_is_normalized(path: Str) unsafe -> Bool {
+  if path.len == 0usize { return false }
+  if path.len >= 2usize && load_u8(path.ptr, 0usize) == 46u8 && load_u8(path.ptr, 1usize) == 47u8 { return false }
+  if path.len > 1usize && load_u8(path.ptr, path.len - 1usize) == 47u8 { return false }
+  var i: USize = 0usize
+  while i < path.len {
+    if load_u8(path.ptr, i) == 47u8 && i + 1usize < path.len {
+      let n = load_u8(path.ptr, i + 1usize)
+      if n == 47u8 { return false }
+      if n == 46u8 {
+        if i + 2usize >= path.len { return false }
+        let n2 = load_u8(path.ptr, i + 2usize)
+        if n2 == 47u8 { return false }
+        if n2 == 46u8 && (i + 3usize >= path.len || load_u8(path.ptr, i + 3usize) == 47u8) { return false }
+      }
+    }
+    i += 1usize
+  }
+  true
 }
 
 pub fn path_basename(path: Str) unsafe -> Str {
@@ -616,26 +648,54 @@ fn find_dep_src_root(inout a: Arena, dep_dir: Str, dep_name: Str, st_buf: RawPtr
   (dep_pkg_name, dep_dir)
 }
 
-fn compute_dep_sha512_rec(
+fn resolve_dep_rec(
   inout a: Arena,
   dep_dir: Str,
   dep_name: Str,
   st_buf: RawPtr,
-  inout stack: DepList
+  inout stack: DepList,
+  inout cache: DepList,
+  want_hash: Bool
 ) unsafe io -> (Bool, Str, Str) {
   if pd_has_nul_or_ctrl(dep_dir) || !path_is_dir(dep_dir.ptr, st_buf) {
     return (false, str_empty(), dep_name)
   }
-  if pd_tree_has_symlink(inout a, dep_dir, st_buf) {
-    write_lit(2, "sweat: rejected symlink in dependency directory `")
-    write_str(2, dep_dir)
-    write_lit(2, "`\n")
-    return (false, str_empty(), dep_name)
+  /* GAP-29: a symlinked dependency directory (member or transitive
+     path dep) is hashed at its kernel-canonical target only when
+     that target lies inside an explicit `--allow-symlink-root`.
+     With no roots this is a no-op and the O_NOFOLLOW tree walk
+     below keeps rejecting the link. */
+  var dep_dir_c = dep_dir
+  let ndir0 = normalize_path_str(inout a, dep_dir)
+  if pd_path_is_symlink(ndir0.ptr, st_buf) || pd_path_is_symlink(dep_dir.ptr, st_buf) {
+    let (canon_ok, canon_dir) = ws_canonical_dir(inout a, dep_dir, st_buf)
+    if canon_ok && ws_canon_within_roots(canon_dir) {
+      dep_dir_c = canon_dir
+    }
   }
+  dep_dir = dep_dir_c
   let ndir = normalize_path_str(inout a, dep_dir)
   if deplist_find(stack, ndir) < stack.len {
     write_lit(2, "sweat: cyclic dependency detected at `")
     write_str(2, ndir)
+    write_lit(2, "`\n")
+    return (false, str_empty(), dep_name)
+  }
+  // Cache successful visits for this resolve only. An empty digest means
+  // the tree was validated without hashing. A locked edge must upgrade
+  // such an entry, including every transitive dependency. Always resolve
+  // the name again: a manifest-less directory can have several aliases.
+  let ci = deplist_find(cache, ndir)
+  if ci < cache.len && (!want_hash || deplist_sha(cache, ci).len == 128usize) {
+    let (fresh_name, fresh_root) = find_dep_src_root(inout a, dep_dir, dep_name, st_buf)
+    if fresh_root.len == 0usize {
+      return (false, str_empty(), dep_name)
+    }
+    return (true, deplist_sha(cache, ci), fresh_name)
+  }
+  if pd_tree_has_symlink(inout a, dep_dir, st_buf) {
+    write_lit(2, "sweat: rejected symlink in dependency directory `")
+    write_str(2, dep_dir)
     write_lit(2, "`\n")
     return (false, str_empty(), dep_name)
   }
@@ -650,15 +710,28 @@ fn compute_dep_sha512_rec(
   if srcs.len == 0usize {
     return (false, str_empty(), dep_pkg_name)
   }
-  var acc = bbuf_new(inout a, 1024usize)
+  let initial = if want_hash { 1024usize } else { 64usize }
+  var acc = bbuf_new(inout a, initial)
+  let digest = if want_hash { arena_alloc(inout a, 128usize) } else { null_ptr() }
   var i: USize = 0usize
   while i < srcs.len {
     let fp = srclist_fp(srcs, i)
+    // Both modes must detect unreadable sources. Keep at most one
+    // file's contents in scratch space, even when verifying a lock.
+    let mark = a.pos
     let fdata = read_file_arena(inout a, fp.ptr, st_buf)
     if is_null(fdata.ptr) {
+      a.pos = mark
       return (false, str_empty(), dep_pkg_name)
     }
+    if !want_hash {
+      a.pos = mark
+      i += 1usize
+      continue
+    }
     let fh = sha512_hex_str(inout a, fdata.ptr, fdata.len)
+    memcpy_raw(digest, fh.ptr, 128usize)
+    a.pos = mark
     var rel = fp
     if fp.len > src_root.len && str_eq(Str(ptr: fp.ptr, len: src_root.len), src_root) {
       var off = src_root.len
@@ -669,7 +742,7 @@ fn compute_dep_sha512_rec(
     }
     bbuf_str(inout a, inout acc, rel)
     bbuf_push(inout a, inout acc, 58u8)
-    bbuf_str(inout a, inout acc, fh)
+    bbuf_append(inout a, inout acc, digest, 128usize)
     bbuf_push(inout a, inout acc, 10u8)
     i += 1usize
   }
@@ -691,17 +764,24 @@ fn compute_dep_sha512_rec(
             return (false, str_empty(), dep_pkg_name)
           }
           if spath.len > 0usize {
-            let srdir = resolve_dep_dir(inout a, dep_dir, spath)
-            let (sok, ssha, _) = compute_dep_sha512_rec(inout a, srdir, sname, st_buf, inout stack)
+            let srdir0 = resolve_dep_dir(inout a, dep_dir, spath)
+            let (dep_link_ok, srdir) = ws_dep_link_canonical(inout a, dep_dir, srdir0, spath, st_buf, true)
+            if !dep_link_ok {
+              stack.len = saved_len
+              return (false, str_empty(), dep_pkg_name)
+            }
+            let (sok, ssha, _) = resolve_dep_rec(inout a, srdir, sname, st_buf, inout stack, inout cache, want_hash)
             if !sok {
               stack.len = saved_len
               return (false, str_empty(), dep_pkg_name)
             }
-            bbuf_lit(inout a, inout acc, "dep:")
-            bbuf_str(inout a, inout acc, sname)
-            bbuf_push(inout a, inout acc, 58u8)
-            bbuf_str(inout a, inout acc, ssha)
-            bbuf_push(inout a, inout acc, 10u8)
+            if want_hash {
+              bbuf_lit(inout a, inout acc, "dep:")
+              bbuf_str(inout a, inout acc, sname)
+              bbuf_push(inout a, inout acc, 58u8)
+              bbuf_str(inout a, inout acc, ssha)
+              bbuf_push(inout a, inout acc, 10u8)
+            }
           }
           si += 1usize
         }
@@ -709,14 +789,23 @@ fn compute_dep_sha512_rec(
       }
     }
   }
-  let pkg_hash = sha512_hex_str(inout a, acc.ptr, acc.len)
+  let pkg_hash = if want_hash { sha512_hex_str(inout a, acc.ptr, acc.len) } else { str_empty() }
+  deplist_set_or_add(inout a, inout cache, ndir, str_empty(), pkg_hash)
   (true, pkg_hash, dep_pkg_name)
 }
 
 /* Compute deterministic Merkle SHA-512 over all `.swt` files and transitive deps in a dependency package */
 pub fn compute_dep_sha512(inout a: Arena, dep_dir: Str, dep_name: Str, st_buf: RawPtr) unsafe io -> (Bool, Str, Str) {
+  var cache = deplist_new(inout a)
+  resolve_dep_cached(inout a, dep_dir, dep_name, st_buf, inout cache, true)
+}
+
+// Only lock verification consumes the digest during source discovery.
+// Cycle, symlink, path and readability checks run in either mode.
+pub fn resolve_dep_cached(inout a: Arena, dep_dir: Str, dep_name: Str, st_buf: RawPtr,
+                          inout cache: DepList, want_hash: Bool) unsafe io -> (Bool, Str, Str) {
   var stack = deplist_new(inout a)
-  compute_dep_sha512_rec(inout a, dep_dir, dep_name, st_buf, inout stack)
+  resolve_dep_rec(inout a, dep_dir, dep_name, st_buf, inout stack, inout cache, want_hash)
 }
 
 fn collect_transitive_deps_rec(
@@ -738,8 +827,9 @@ fn collect_transitive_deps_rec(
     let sname = deplist_name(subdeps, si)
     let spath = deplist_path(subdeps, si)
     if spath.len > 0usize && pd_is_safe_dep_name(sname) && !pd_has_nul_or_ctrl(spath) {
-      let srdir = normalize_path_str(inout a, resolve_dep_dir(inout a, dep_dir, spath))
-      if deplist_find(seen, srdir) >= seen.len {
+      let srdir0 = normalize_path_str(inout a, resolve_dep_dir(inout a, dep_dir, spath))
+      let (dep_link_ok, srdir) = ws_dep_link_canonical(inout a, dep_dir, srdir0, spath, st_buf, false)
+      if dep_link_ok && deplist_find(seen, srdir) >= seen.len {
         deplist_push(inout a, inout seen, srdir, sname, str_empty())
         let (sok, ssha, _) = compute_dep_sha512(inout a, srdir, sname, st_buf)
         if sok {
@@ -836,7 +926,12 @@ pub fn write_sweat_lock_with_manifest(
       let dn = deplist_name(valid_deps, di)
       let dp = deplist_path(valid_deps, di)
       var dsha = deplist_sha(valid_deps, di)
-      let rdir = resolve_dep_dir(inout a, pkg_root, dp)
+      var rdir = resolve_dep_dir(inout a, pkg_root, dp)
+      let (dep_link_ok, rdir_checked) = ws_dep_link_canonical(inout a, pkg_root, rdir, dp, st_buf, true)
+      if !dep_link_ok {
+        return 2
+      }
+      rdir = rdir_checked
       if dsha.len == 0usize {
         let (dok, comp_sha, _) = compute_dep_sha512(inout a, rdir, dn, st_buf)
         if !dok {
@@ -948,11 +1043,16 @@ pub fn write_sweat_lock_with_manifest(
   0
 }
 
-fn srclist_has_norm_path(inout a: Arena, ref sl: SourceList, p: Str) unsafe -> Bool {
+/* Membership test by normalized path: the candidate is normalized once,
+   and already-normalized entries (the common case for discovered paths)
+   compare directly with no per-entry allocation. */
+pub fn srclist_has_normalized_path(inout a: Arena, ref sl: SourceList, p: Str) unsafe -> Bool {
   let np = normalize_path_str(inout a, p)
   var i: USize = 0usize
   while i < sl.len {
-    if str_eq(normalize_path_str(inout a, srclist_fp(sl, i)), np) {
+    let fp = srclist_fp(sl, i)
+    let nfp = if path_is_normalized(fp) { fp } else { normalize_path_str(inout a, fp) }
+    if str_eq(nfp, np) {
       return true
     }
     i += 1usize
@@ -968,6 +1068,7 @@ fn collect_dep_sources_rec(
   verify_lock: Bool,
   st_buf: RawPtr,
   inout visited: DepList,
+  inout cache: DepList,
   inout out_sources: SourceList
 ) unsafe io -> Bool {
   let deps = parse_json_deps(inout a, mdata)
@@ -992,8 +1093,13 @@ fn collect_dep_sources_rec(
       write_lit(2, "sweat: E1502: rejected unsafe dependency name or path in `sweat.json`\n")
       return false
     }
-    let rdir = resolve_dep_dir(inout a, pkg_root, dpath)
-    let (ok, actual_sha, dep_pkg_name) = compute_dep_sha512(inout a, rdir, dname, st_buf)
+    var rdir = resolve_dep_dir(inout a, pkg_root, dpath)
+    let (dep_link_ok, rdir_checked) = ws_dep_link_canonical(inout a, pkg_root, rdir, dpath, st_buf, true)
+    if !dep_link_ok {
+      return false
+    }
+    rdir = rdir_checked
+    let (ok, actual_sha, dep_pkg_name) = resolve_dep_cached(inout a, rdir, dname, st_buf, inout cache, verify_lock && has_lock)
     if !ok {
       if verify_lock {
         write_lit(2, "sweat: E1502: dependency `")
@@ -1048,7 +1154,7 @@ fn collect_dep_sources_rec(
         let fpk = srclist_fp(dsrcs, k)
         let is_dep_main = str_ends_with(fpk, "/main.swt") || str_eq_lit(fpk, "main.swt")
         if !(has_non_main && is_dep_main) {
-          if !srclist_has_norm_path(inout a, out_sources, fpk) {
+          if !srclist_has_normalized_path(inout a, out_sources, fpk) {
             srclist_copy(inout a, inout out_sources, dsrcs, k)
           }
         }
@@ -1057,7 +1163,7 @@ fn collect_dep_sources_rec(
       let dman_p = arena_join_path(inout a, rdir, str_lit("sweat.json"))
       let dmdata = read_file_arena(inout a, dman_p.ptr, st_buf)
       if !is_null(dmdata.ptr) {
-        if !collect_dep_sources_rec(inout a, inout de, rdir, dmdata, verify_lock, st_buf, inout visited, inout out_sources) {
+        if !collect_dep_sources_rec(inout a, inout de, rdir, dmdata, verify_lock, st_buf, inout visited, inout cache, inout out_sources) {
           return false
         }
       }
@@ -1078,9 +1184,10 @@ pub fn pkg_load_and_verify_deps(
   inout out_sources: SourceList
 ) unsafe io -> Bool {
   var visited = deplist_new(inout a)
+  var cache = deplist_new(inout a)
   let root_norm = normalize_path_str(inout a, pkg_root)
   deplist_push(inout a, inout visited, root_norm, str_empty(), str_empty())
-  collect_dep_sources_rec(inout a, inout de, pkg_root, mdata, verify_lock, st_buf, inout visited, inout out_sources)
+  collect_dep_sources_rec(inout a, inout de, pkg_root, mdata, verify_lock, st_buf, inout visited, inout cache, inout out_sources)
 }
 
 /* =========================================================================
@@ -1159,6 +1266,11 @@ pub fn run_init_cmd(inout a: Arena) unsafe io -> Int {
     write_str(1, name)
     write_lit(1, "` in ")
     write_str(1, target)
+    write_lit(1, "\n  sweat.json\n  crates/")
+    write_str(1, name)
+    write_lit(1, "/src/main.swt: module ")
+    write_str(1, name)
+    write_lit(1, ".main")
     write_lit(1, "\n")
     return 0
   }
@@ -1167,6 +1279,12 @@ pub fn run_init_cmd(inout a: Arena) unsafe io -> Int {
   write_str(1, name)
   write_lit(1, "` in ")
   write_str(1, target)
+  write_lit(1, "\n  sweat.json\n")
+  let lib = str_eq_lit(kind, "lib")
+  let label = if lib { "  src/lib.swt: module " } else { "  src/main.swt: module " }
+  write_lit(1, label)
+  write_str(1, name)
+  if !lib { write_lit(1, ".main") }
   write_lit(1, "\n")
   0
 }
@@ -1437,7 +1555,12 @@ pub fn pd_commit_manifest_and_lock(
       di += 1usize
       continue
     }
-    let dr = resolve_dep_dir(inout a, pkg_dir, dp)
+    var dr = resolve_dep_dir(inout a, pkg_dir, dp)
+    let (dep_link_ok, dr_checked) = ws_dep_link_canonical(inout a, pkg_dir, dr, dp, st_buf, true)
+    if !dep_link_ok {
+      return 2
+    }
+    dr = dr_checked
     let (dok, dsha, _) = compute_dep_sha512(inout a, dr, dn, st_buf)
     if !dok {
       write_lit(2, "sweat: failed to hash dependency `")
@@ -1591,7 +1714,12 @@ pub fn run_add_cmd(inout a: Arena) unsafe io -> Int {
     return 2
   }
 
-  let rdir = resolve_dep_dir(inout a, pkg_dir, dep_path)
+  var rdir = resolve_dep_dir(inout a, pkg_dir, dep_path)
+  let (dep_link_ok, rdir_checked) = ws_dep_link_canonical(inout a, pkg_dir, rdir, dep_path, st_buf, true)
+  if !dep_link_ok {
+    return 2
+  }
+  rdir = rdir_checked
   let fallback_nm = sanitize_ident(inout a, path_basename(rdir))
   let query_nm = if dep_name.len > 0usize { dep_name } else { fallback_nm }
   let (ok, dep_sha, dep_pkg_name) = compute_dep_sha512(inout a, rdir, query_nm, st_buf)
@@ -3605,6 +3733,23 @@ pub fn print_test_filter_summary(
   bbuf_lit(inout a, inout b, " skipped (")
   bbuf_u64_dec(inout a, inout b, to_u64(total))
   bbuf_lit(inout a, inout b, " total)\n")
+  let _ = write_all(1, b.ptr, b.len)
+}
+
+pub fn print_test_result_summary(
+  inout a: Arena,
+  passed: USize,
+  failed: USize,
+  ignored: USize
+) unsafe io -> Unit {
+  var b = bbuf_new(inout a, 96usize)
+  bbuf_lit(inout a, inout b, "test result: ")
+  bbuf_u64_dec(inout a, inout b, to_u64(passed))
+  bbuf_lit(inout a, inout b, " passed; ")
+  bbuf_u64_dec(inout a, inout b, to_u64(failed))
+  bbuf_lit(inout a, inout b, " failed; ")
+  bbuf_u64_dec(inout a, inout b, to_u64(ignored))
+  bbuf_lit(inout a, inout b, " ignored\n")
   let _ = write_all(1, b.ptr, b.len)
 }
 

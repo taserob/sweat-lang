@@ -1,0 +1,628 @@
+module simulation.virtual_time
+
+use simulation.tape (Pick, Tape, draw, encode, decode)
+use std.rt (to_usize)
+
+// Virtual-time cooperative scoped tasks (SWT-054).
+//
+// A task is a poll-based state machine: each `poll` returns one `Step` and
+// never blocks the caller. The scheduler owns the clock. It records every
+// scheduling choice (which runnable task ran next, out of how many) as a
+// `simulation.tape` pick, so a seeded run encodes to the same `tpbt1_`
+// replay token used by the rest of the simulation package, and a replay
+// rejects tapes whose widths, order or length do not match the run.
+//
+// A scope is structured concurrency for tests: `run_*` joins every task and
+// `race_*` cancels the losers when the winner completes. Either way every
+// task reaches a terminal outcome and its `cleanup` runs exactly once —
+// on completion, failure, cancellation or unsupported blocking I/O.
+// Cleanup is therefore the place to release resources, like a drop guard.
+
+/// Default bound on scheduler polls in one run. A task that yields forever
+/// trips this instead of hanging a test.
+pub const DEFAULT_MAX_STEPS: USize = 100000usize
+
+/// One cooperative step returned by a task poll. Returning a step is the
+/// only way a task waits: virtual time advances only through `sleep`.
+pub enum Step {
+  done(value: String)
+  sleep(ms: U64)
+  yield_now
+  blocked(reason: String)
+  failed(reason: String)
+}
+
+/// Terminal outcome of a spawned task.
+pub enum Outcome {
+  completed(value: String)
+  cancelled
+  failed(reason: String)
+  blocked(reason: String)
+}
+
+/// A cooperative task. `poll` must be quick, must not block, and must not
+/// perform real I/O or read a real clock: report waiting time with
+/// `Step.sleep`, cooperative yields with `Step.yield_now`, and anything
+/// that would block on I/O with `Step.blocked` so the run is flagged.
+pub trait CoopTask {
+  fn poll(inout self, now_ms: U64) -> Step
+  fn cleanup(inout self) {}
+  fn cleanup_count(ref self) -> USize { 0usize }
+}
+
+/// Snapshot of one finished run: final virtual time, race winner (if any),
+/// per-task outcomes in spawn order, the recorded scheduling choices and a
+/// human-readable event trace.
+pub struct Report {
+  pub now_ms: U64
+  pub winner: USize
+  pub has_winner: Bool
+  pub steps: USize
+  pub outcomes: List[Outcome]
+  pub choices: List[Pick]
+  pub trace: List[String]
+}
+
+fn sat_add(a: U64, b: U64) -> U64 {
+  if b > 18446744073709551615u64 - a { return 18446744073709551615u64 }
+  a + b
+}
+
+fn outcome_word(ref outcome: Outcome) -> String {
+  match outcome {
+    .completed(value: v) { "completed " + v }
+    .cancelled { "cancelled" }
+    .failed(reason: r) { "failed " + r }
+    .blocked(reason: r) { "blocked " + r }
+  }
+}
+
+/// Encode recorded choices as a `tpbt1_` replay token (the format shared
+/// with `simulation.tape`), bound to `seed`.
+pub fn encode_choices(seed: U64, ref report: Report) -> String {
+  encode(Tape(seed: seed, drain: false, picks: report.choices))
+}
+
+/// Decode a replay token back into its recorded picks. Rejects anything
+/// `simulation.tape` rejects: corrupt, noncanonical or unsupported tapes.
+pub fn decode_choices(token: String) fails String -> List[Pick] {
+  let tape = decode(token)?
+  tape.picks
+}
+
+/// A scope of cooperative tasks of one type `T`. Mix task kinds by writing
+/// a task enum and implementing `CoopTask` by dispatch, as usual in Sweat.
+/// A scope is single-use: spawn all tasks, then run it once.
+pub struct Scope[T: CoopTask] {
+  tasks: List[T]
+  names: List[String]
+  deadlines: List[U64]
+  armed: List[Bool]
+  outcomes: List[Option[Outcome]]
+  cleaned: List[Bool]
+  clock: U64
+  ran: Bool
+  winner: USize
+  has_winner: Bool
+  steps: USize
+  choices: List[Pick]
+  trace: List[String]
+}
+
+impl[T: CoopTask] Scope[T] {
+  pub fn new() -> Scope[T] {
+    Scope(tasks: List.empty(), names: List.empty(), deadlines: List.empty(),
+      armed: List.empty(), outcomes: List.empty(), cleaned: List.empty(),
+      clock: 0u64, ran: false, winner: 0usize, has_winner: false,
+      steps: 0usize, choices: List.empty(), trace: List.empty())
+  }
+
+  /// Add a task; returns its spawn-order id for outcome/cleanup queries.
+  pub fn add(inout self, name: String, task: T) -> USize {
+    let id = self.tasks.len()
+    (inout self.tasks).push(task)
+    (inout self.names).push(name)
+    (inout self.deadlines).push(0u64)
+    (inout self.armed).push(false)
+    (inout self.outcomes).push(Option.none)
+    (inout self.cleaned).push(false)
+    id
+  }
+
+  pub fn len(ref self) -> USize { self.tasks.len() }
+
+  /// Current virtual time in milliseconds. Never reads the real clock.
+  pub fn now_ms(ref self) -> U64 { self.clock }
+
+  pub fn name_of(ref self, id: USize) -> String {
+    if id >= self.names.len() { return "" }
+    self.names[id]
+  }
+
+  pub fn is_terminal(ref self, id: USize) -> Bool {
+    if id >= self.outcomes.len() { return true }
+    self.outcomes[id].is_some()
+  }
+
+  pub fn outcome_of(ref self, id: USize) -> Option[Outcome] {
+    if id >= self.outcomes.len() { return Option.none }
+    self.outcomes[id]
+  }
+
+  /// How many times the task's `cleanup` has run. The scope guarantees
+  /// this is exactly one for every task that reached a terminal outcome.
+  pub fn cleanups_of(ref self, id: USize) -> USize {
+    if id >= self.tasks.len() { return 0usize }
+    self.tasks[id].cleanup_count()
+  }
+
+  fn log(inout self, line: String) {
+    (inout self.trace).push("t={self.clock} " + line)
+  }
+
+  // Terminal transition: record the outcome and run cleanup once. Later
+  // cancels of the same task are no-ops, so cleanup cannot run twice.
+  fn finish(inout self, id: USize, outcome: Outcome) {
+    if self.outcomes[id].is_some() { return }
+    let word = outcome_word(outcome)
+    self.outcomes[id] = Option.some(outcome)
+    (inout self).log(self.names[id] + " " + word)
+    if !self.cleaned[id] {
+      self.cleaned[id] = true
+      (inout self.tasks[id]).cleanup()
+    }
+  }
+
+  /// Cancel one task and join it (cleanup runs now, exactly once).
+  /// Cancelling a finished or unknown task does nothing.
+  pub fn cancel(inout self, id: USize) {
+    if id >= self.tasks.len() || self.outcomes[id].is_some() { return }
+    (inout self).finish(id, Outcome.cancelled)
+  }
+
+  /// Cancel every unfinished task, joining each exactly once.
+  pub fn cancel_all(inout self) {
+    var i = 0usize
+    while i < self.tasks.len() {
+      (inout self).cancel(i)
+      i += 1usize
+    }
+  }
+
+  fn cancel_others(inout self, winner: USize) {
+    var i = 0usize
+    while i < self.tasks.len() {
+      if i != winner { (inout self).cancel(i) }
+      i += 1usize
+    }
+  }
+
+  fn all_terminal(ref self) -> Bool {
+    var i = 0usize
+    while i < self.outcomes.len() {
+      if self.outcomes[i].is_none() { return false }
+      i += 1usize
+    }
+    true
+  }
+
+  /// Snapshot the run so far. Outcomes of unfinished tasks read as
+  /// `cancelled` placeholders; call after a run for the real values.
+  pub fn report(ref self) -> Report {
+    var outcomes: List[Outcome] = List.empty()
+    var i = 0usize
+    while i < self.outcomes.len() {
+      match self.outcomes[i] {
+        .some(o) { (inout outcomes).push(o) }
+        .none { (inout outcomes).push(Outcome.cancelled) }
+      }
+      i += 1usize
+    }
+    Report(now_ms: self.clock, winner: self.winner, has_winner: self.has_winner,
+      steps: self.steps, outcomes: outcomes, choices: self.choices, trace: self.trace)
+  }
+
+  fn drive(inout self, seed: U64, replay: List[Pick], use_replay: Bool, race: Bool, max_steps: USize) fails String -> Report {
+    if self.tasks.is_empty() { fail "virtual-time scope has no tasks" }
+    if self.ran { fail "virtual-time scope already ran; build a fresh scope to replay" }
+    self.ran = true
+    var rng = seed
+    var cursor = 0usize
+    var problem = ""
+    while problem == "" && !self.all_terminal() {
+      var ready: List[USize] = List.empty()
+      var i = 0usize
+      while i < self.tasks.len() {
+        if self.outcomes[i].is_none() && (!self.armed[i] || self.deadlines[i] <= self.clock) {
+          (inout ready).push(i)
+        }
+        i += 1usize
+      }
+      if ready.is_empty() {
+        // Nothing runnable: jump the virtual clock to the nearest timer.
+        var next: U64 = 18446744073709551615u64
+        var any = false
+        var j = 0usize
+        while j < self.tasks.len() {
+          if self.outcomes[j].is_none() && self.armed[j] && self.deadlines[j] < next {
+            next = self.deadlines[j]
+            any = true
+          }
+          j += 1usize
+        }
+        if !any {
+          problem = "deadlock: no runnable task and no pending timer"
+          break
+        }
+        self.clock = next
+        (inout self).log("advance clock")
+        continue
+      }
+      let width = ready.len()
+      var pos = 0usize
+      if use_replay {
+        if cursor >= replay.len() {
+          problem = "replay tape exhausted at step {self.steps}"
+          break
+        }
+        let pick = replay[cursor]
+        cursor += 1usize
+        if pick.width != width {
+          problem = "replay width mismatch at step {self.steps}: tape recorded {pick.width}, run offers {width}"
+          break
+        }
+        if pick.index >= width {
+          problem = "replay index out of range at step {self.steps}"
+          break
+        }
+        pos = pick.index
+      } else {
+        pos = draw(inout rng, width)
+      }
+      (inout self.choices).push(Pick(index: pos, width: width))
+      self.steps += 1usize
+      if self.steps > max_steps {
+        problem = "virtual-time step limit {max_steps} exceeded"
+        break
+      }
+      let id = ready[pos]
+      (inout self).log("poll " + self.names[id])
+      let step = (inout self.tasks[id]).poll(self.clock)
+      match step {
+        .done(value: v) {
+          (inout self).finish(id, Outcome.completed(value: v))
+          if race {
+            self.winner = id
+            self.has_winner = true
+            (inout self).cancel_others(id)
+          }
+        }
+        .sleep(ms: ms) {
+          self.deadlines[id] = sat_add(self.clock, ms)
+          self.armed[id] = true
+          (inout self).log(self.names[id] + " sleep {ms}ms")
+        }
+        .yield_now {
+          self.armed[id] = false
+          (inout self).log(self.names[id] + " yield")
+        }
+        .blocked(reason: r) {
+          (inout self).finish(id, Outcome.blocked(reason: r))
+          problem = "unsupported blocking io in task " + self.names[id] + ": " + r
+          (inout self).cancel_others(id)
+        }
+        .failed(reason: r) {
+          (inout self).finish(id, Outcome.failed(reason: r))
+          problem = "task " + self.names[id] + " failed: " + r
+          (inout self).cancel_others(id)
+        }
+      }
+    }
+    if problem != "" {
+      // Scoped guarantee on every error path: join everything, once.
+      (inout self).cancel_all()
+      fail problem
+    }
+    if use_replay && cursor != replay.len() {
+      fail "replay tape has {to_usize(replay.len() - cursor)} trailing choices the run did not consume"
+    }
+    self.report()
+  }
+
+  /// Join all tasks, generating scheduling choices from `seed`.
+  pub fn run_seeded(inout self, seed: U64, max_steps: USize) fails String -> Report {
+    (inout self).drive(seed, List.empty(), false, false, max_steps)?
+  }
+
+  /// Join all tasks, replaying recorded choices exactly.
+  pub fn run_replay(inout self, ref picks: List[Pick], max_steps: USize) fails String -> Report {
+    (inout self).drive(0u64, picks, true, false, max_steps)?
+  }
+
+  /// Join all tasks by replaying a `tpbt1_` token from `encode_choices`.
+  pub fn run_token(inout self, token: String, max_steps: USize) fails String -> Report {
+    let picks = decode_choices(token)?
+    (inout self).drive(0u64, picks, true, false, max_steps)?
+  }
+
+  /// Race all tasks: the first completion wins, the losers are cancelled
+  /// and joined (cleanup runs once each) at the winner's virtual time.
+  pub fn race_seeded(inout self, seed: U64, max_steps: USize) fails String -> Report {
+    (inout self).drive(seed, List.empty(), false, true, max_steps)?
+  }
+
+  /// Race all tasks, replaying recorded choices exactly.
+  pub fn race_replay(inout self, ref picks: List[Pick], max_steps: USize) fails String -> Report {
+    (inout self).drive(0u64, picks, true, true, max_steps)?
+  }
+
+  /// Race all tasks by replaying a `tpbt1_` token from `encode_choices`.
+  pub fn race_token(inout self, token: String, max_steps: USize) fails String -> Report {
+    let picks = decode_choices(token)?
+    (inout self).drive(0u64, picks, true, true, max_steps)?
+  }
+}
+
+/// A task that completes with its label after `delay_ms` of virtual time,
+/// optionally yielding cooperatively `yields` times first. The scheduler
+/// owns the deadline (counted from the first `sleep` poll), so the outcome
+/// is independent of when within a round the task starts.
+pub struct TimerTask {
+  pub label: String
+  pub delay_ms: U64
+  yields_left: USize
+  started: Bool
+  cleanups: USize
+}
+
+impl TimerTask {
+  pub fn new(label: String, delay_ms: U64) -> TimerTask {
+    TimerTask(label: label, delay_ms: delay_ms, yields_left: 0usize, started: false, cleanups: 0usize)
+  }
+
+  pub fn with_yields(label: String, delay_ms: U64, yields: USize) -> TimerTask {
+    TimerTask(label: label, delay_ms: delay_ms, yields_left: yields, started: false, cleanups: 0usize)
+  }
+}
+
+impl CoopTask for TimerTask {
+  fn poll(inout self, now_ms: U64) -> Step {
+    if self.yields_left > 0usize {
+      self.yields_left -= 1usize
+      return Step.yield_now
+    }
+    if !self.started {
+      self.started = true
+      return Step.sleep(ms: self.delay_ms)
+    }
+    Step.done(value: self.label)
+  }
+
+  fn cleanup(inout self) { self.cleanups += 1usize }
+
+  fn cleanup_count(ref self) -> USize { self.cleanups }
+}
+
+/// A task that reports unsupported blocking I/O instead of performing it.
+/// Polling it flags the whole run: the scope fails with an
+/// "unsupported blocking io" error after joining every task.
+pub struct BlockingTask {
+  pub label: String
+  pub reason: String
+  cleanups: USize
+}
+
+impl BlockingTask {
+  pub fn new(label: String, reason: String) -> BlockingTask {
+    BlockingTask(label: label, reason: reason, cleanups: 0usize)
+  }
+}
+
+impl CoopTask for BlockingTask {
+  fn poll(inout self, now_ms: U64) -> Step {
+    Step.blocked(reason: self.reason)
+  }
+
+  fn cleanup(inout self) { self.cleanups += 1usize }
+
+  fn cleanup_count(ref self) -> USize { self.cleanups }
+}
+
+fn same_choices(ref a: List[Pick], ref b: List[Pick]) -> Bool {
+  if a.len() != b.len() { return false }
+  var i = 0usize
+  while i < a.len() {
+    if a[i].index != b[i].index || a[i].width != b[i].width { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn same_trace(ref a: List[String], ref b: List[String]) -> Bool {
+  if a.len() != b.len() { return false }
+  var i = 0usize
+  while i < a.len() {
+    if a[i] != b[i] { return false }
+    i += 1usize
+  }
+  true
+}
+
+struct CountdownTask {
+  left: USize
+  cleanups: USize
+}
+
+impl CoopTask for CountdownTask {
+  fn poll(inout self, now_ms: U64) -> Step {
+    if self.left > 0usize {
+      self.left -= 1usize
+      return Step.yield_now
+    }
+    Step.done(value: "countdown")
+  }
+
+  fn cleanup(inout self) { self.cleanups += 1usize }
+
+  fn cleanup_count(ref self) -> USize { self.cleanups }
+}
+
+test "virtual race: 10ms timer always beats 40ms and loser cleanup runs once across hundreds of schedules" {
+  var seed = 0u64
+  while seed < 300u64 {
+    var scope: Scope[TimerTask] = Scope.new()
+    let fast = (inout scope).add("fast", TimerTask.new("fast", 10u64))
+    let slow = (inout scope).add("slow", TimerTask.new("slow", 40u64))
+    let rep = (inout scope).race_seeded(seed, 1000usize) else panic("seeded race failed")
+    assert rep.has_winner && rep.winner == fast
+    assert rep.now_ms == 10u64 && scope.now_ms() == 10u64
+    assert (inout scope).cleanups_of(fast) == 1usize
+    assert (inout scope).cleanups_of(slow) == 1usize
+    match rep.outcomes[fast] {
+      .completed(value: v) { assert v == "fast" }
+      .cancelled { panic("winner must complete, not cancel") }
+      .failed(reason: r) { panic("winner must not fail: " + r) }
+      .blocked(reason: r) { panic("winner must not block: " + r) }
+    }
+    match rep.outcomes[slow] {
+      .cancelled {}
+      .completed(value: v) { panic("loser must be cancelled, completed " + v) }
+      .failed(reason: r) { panic("loser must not fail: " + r) }
+      .blocked(reason: r) { panic("loser must not block: " + r) }
+    }
+    // The recorded choices replay the identical run: same winner, same
+    // final virtual time, same step count and identical trace.
+    var again: Scope[TimerTask] = Scope.new()
+    let _ = (inout again).add("fast", TimerTask.new("fast", 10u64))
+    let _ = (inout again).add("slow", TimerTask.new("slow", 40u64))
+    let picks = rep.choices
+    let rep2 = (inout again).race_replay(picks, 1000usize) else panic("replay race failed")
+    assert rep2.has_winner && rep2.winner == fast && rep2.now_ms == 10u64
+    assert rep2.steps == rep.steps
+    assert same_choices(rep2.choices, rep.choices)
+    assert same_trace(rep2.trace, rep.trace)
+    // Cross-check through the shared tpbt1_ token format.
+    var third: Scope[TimerTask] = Scope.new()
+    let _ = (inout third).add("fast", TimerTask.new("fast", 10u64))
+    let _ = (inout third).add("slow", TimerTask.new("slow", 40u64))
+    let rep3 = (inout third).race_token(encode_choices(seed, rep), 1000usize) else panic("token replay failed")
+    assert rep3.winner == fast && rep3.now_ms == 10u64 && rep3.steps == rep.steps
+    seed += 1u64
+  }
+}
+
+test "virtual cancellation joins the task and cleanup runs exactly once" {
+  var scope: Scope[TimerTask] = Scope.new()
+  let keep = (inout scope).add("keep", TimerTask.new("keep", 5u64))
+  let drop = (inout scope).add("drop", TimerTask.with_yields("drop", 50u64, 3usize))
+  (inout scope).cancel(drop)
+  (inout scope).cancel(drop)
+  assert (inout scope).cleanups_of(drop) == 1usize
+  assert (inout scope).is_terminal(drop)
+  match (inout scope).outcome_of(drop) {
+    .some(.cancelled) {}
+    .some(.completed(value: v)) { panic("cancelled task completed " + v) }
+    .some(.failed(reason: r)) { panic("cancelled task failed " + r) }
+    .some(.blocked(reason: r)) { panic("cancelled task blocked " + r) }
+    .none { panic("cancel must settle the outcome") }
+  }
+  let rep = (inout scope).run_seeded(9u64, 1000usize) else panic("join run failed")
+  assert rep.now_ms == 5u64
+  match rep.outcomes[keep] {
+    .completed(value: v) { assert v == "keep" }
+    .cancelled { panic("kept task must complete") }
+    .failed(reason: r) { panic("kept task failed " + r) }
+    .blocked(reason: r) { panic("kept task blocked " + r) }
+  }
+  match rep.outcomes[drop] {
+    .cancelled {}
+    .completed(value: v) { panic("cancelled task completed " + v) }
+    .failed(reason: r) { panic("cancelled task failed " + r) }
+    .blocked(reason: r) { panic("cancelled task blocked " + r) }
+  }
+  assert (inout scope).cleanups_of(keep) == 1usize
+  assert (inout scope).cleanups_of(drop) == 1usize
+  // Cancelling a finished scope stays a no-op: still exactly once.
+  (inout scope).cancel_all()
+  (inout scope).cancel(keep)
+  assert (inout scope).cleanups_of(keep) == 1usize
+  assert (inout scope).cleanups_of(drop) == 1usize
+}
+
+test "virtual replay rejects exhausted, trailing and width-mismatched tapes" {
+  var scope: Scope[TimerTask] = Scope.new()
+  let _ = (inout scope).add("fast", TimerTask.new("fast", 10u64))
+  let _ = (inout scope).add("slow", TimerTask.new("slow", 40u64))
+  let rep = (inout scope).race_seeded(7u64, 1000usize) else panic("seeded race failed")
+
+  var empty: Scope[TimerTask] = Scope.new()
+  let _ = (inout empty).add("fast", TimerTask.new("fast", 10u64))
+  let _ = (inout empty).add("slow", TimerTask.new("slow", 40u64))
+  let none: List[Pick] = List.empty()
+  assert (inout empty).race_replay(none, 1000usize).is_err()
+  assert (inout empty).cleanups_of(0usize) == 1usize
+  assert (inout empty).cleanups_of(1usize) == 1usize
+
+  var trailing: Scope[TimerTask] = Scope.new()
+  let _ = (inout trailing).add("fast", TimerTask.new("fast", 10u64))
+  let _ = (inout trailing).add("slow", TimerTask.new("slow", 40u64))
+  var padded = rep.choices
+  (inout padded).push(Pick(index: 0usize, width: 1usize))
+  assert (inout trailing).race_replay(padded, 1000usize).is_err()
+
+  var skewed: Scope[TimerTask] = Scope.new()
+  let _ = (inout skewed).add("fast", TimerTask.new("fast", 10u64))
+  let _ = (inout skewed).add("slow", TimerTask.new("slow", 40u64))
+  var wrong = rep.choices
+  wrong[0usize] = Pick(index: wrong[0usize].index, width: wrong[0usize].width + 1usize)
+  assert (inout skewed).race_replay(wrong, 1000usize).is_err()
+
+  var fresh: Scope[TimerTask] = Scope.new()
+  let _ = (inout fresh).add("fast", TimerTask.new("fast", 10u64))
+  let _ = (inout fresh).add("slow", TimerTask.new("slow", 40u64))
+  assert (inout fresh).race_token("tpbt1_not-a-real-token", 1000usize).is_err()
+}
+
+test "virtual blocking io is flagged and every task is still joined once" {
+  var scope: Scope[BlockingTask] = Scope.new()
+  let a = (inout scope).add("reader", BlockingTask.new("reader", "read from stdin"))
+  let b = (inout scope).add("writer", BlockingTask.new("writer", "write to socket"))
+  let result = (inout scope).run_seeded(3u64, 1000usize)
+  match result {
+    .ok(_) { panic("blocking io must flag the run") }
+    .err(e) { assert e.contains("unsupported blocking io") }
+  }
+  assert (inout scope).cleanups_of(a) == 1usize
+  assert (inout scope).cleanups_of(b) == 1usize
+  assert (inout scope).is_terminal(a) && (inout scope).is_terminal(b)
+  var blocked = 0usize
+  for id in 0usize..2usize {
+    match (inout scope).outcome_of(id) {
+      .some(.blocked(reason: _r)) { blocked += 1usize }
+      .some(.cancelled) {}
+      .some(.completed(value: v)) { panic("blocking task completed " + v) }
+      .some(.failed(reason: r)) { panic("blocking task failed " + r) }
+      .none { panic("scope exit must settle every outcome") }
+    }
+  }
+  assert blocked == 1usize
+}
+
+test "virtual custom task yields, joins at t=0 and honours the step limit" {
+  var scope: Scope[CountdownTask] = Scope.new()
+  let id = (inout scope).add("counter", CountdownTask(left: 4usize, cleanups: 0usize))
+  let rep = (inout scope).run_seeded(5u64, 1000usize) else panic("countdown run failed")
+  assert rep.now_ms == 0u64 && rep.steps == 5usize
+  match rep.outcomes[id] {
+    .completed(value: v) { assert v == "countdown" }
+    .cancelled { panic("countdown must complete") }
+    .failed(reason: r) { panic("countdown failed " + r) }
+    .blocked(reason: r) { panic("countdown blocked " + r) }
+  }
+  assert (inout scope).cleanups_of(id) == 1usize
+
+  var spinning: Scope[CountdownTask] = Scope.new()
+  let _ = (inout spinning).add("counter", CountdownTask(left: 100usize, cleanups: 0usize))
+  assert (inout spinning).run_seeded(5u64, 10usize).is_err()
+  assert (inout spinning).cleanups_of(0usize) == 1usize
+}

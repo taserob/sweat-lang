@@ -128,7 +128,10 @@
   "drops"
 ] @keyword.modifier
 
-; Keywords
+; Keywords.  The "for" capture also matches the single-token contextual
+; prefixes (`simd for`, `par for`, `par simd for` -- see FOR_PREFIX in
+; grammar.js), so a whole prefix highlights as one keyword; elsewhere
+; `par`/`simd` stay ordinary identifiers.
 [
   "module"
   "use"

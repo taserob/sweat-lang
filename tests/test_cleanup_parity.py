@@ -124,6 +124,34 @@ fn test_returns() io {
   }
 }
 
+@inline(never)
+fn lookup(ok: Bool) -> Option[Int] {
+  if ok { return Option.some(17) }
+  Option.none
+}
+@inline(never)
+fn read_pair(ref first: Lease, ref second: Lease) io -> Int {
+  print(" read-{first.name}-{second.name}")
+  23
+}
+@inline(never)
+fn label(ref lease: Lease) -> String { lease.name }
+fn test_lazy() io {
+  // Reuse the same slots across alternating hits and misses: a stale
+  // flag could otherwise drop a previous iteration's fallback twice.
+  for k in 0..4 {
+    print("lazy{k}")
+    let ok = k % 2 == 1
+    let x = lookup(ok).unwrap_or(read_pair(acquire("a{k}"), acquire("b{k}")))
+    print(" x{x}")
+    let name: Option[String] = if ok { Option.some("hit{k}") } else { Option.none }
+    let y = name.unwrap_or(label(acquire("fallback{k}")))
+    print(" y{y}")
+    let z = lookup(ok).unwrap_or(lookup(k == 2) else read_pair(acquire("c"), acquire("d")))
+    println(" z{z}")
+  }
+}
+
 fn main() io {
   print("fields")
   fields()
@@ -138,6 +166,8 @@ fn main() io {
     }
   }
   test_returns()
+  assert heap_live_count() == 0
+  test_lazy()
   assert heap_live_count() == 0
 }
 
@@ -220,6 +250,15 @@ def main():
             events += " mark"
         events += " -inner" + ("" if k == 3 else " done")
         expected.append(events + " -outer -convert " + ("bad3:4" if k == 3 else "ok"))
+    for k in range(4):
+        if k % 2:
+            expected.append(f"lazy{k} x17 yhit{k} z17")
+        else:
+            expected.append(
+                f"lazy{k} +a{k} +b{k} read-a{k}-b{k} -b{k} -a{k} x23"
+                f" +fallback{k} -fallback{k} yfallback{k}"
+                + (" +c +d read-c-d -d -c z23" if k == 0 else " z17")
+            )
     partial = Path(__file__).parent / "fixtures" / "partial_cleanup.swt"
     option = partial.with_name("option_return.swt")
     with tempfile.TemporaryDirectory() as tmp:

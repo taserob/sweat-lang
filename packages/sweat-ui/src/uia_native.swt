@@ -1,0 +1,2726 @@
+module sweat_ui.uia_native
+
+use std.rt (
+  heap_alloc, heap_free, load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
+  str_ptr, str_len, str_from_parts, ptr_from_int, int_from_ptr, addr_of,
+  f64_bits, f64_from_bits, to_i32, to_int, to_u8, to_u32, to_u64, to_usize, to_f64,
+  fn_addr, c_call_i32, c_call_u32, c_call_i64, c_call_ptr, c_call_void
+)
+use sweat_ui.platform_common (RoutedMessage, ROUTE_FOCUS, ROUTE_INVOKE, ROUTE_TOGGLE, ROUTE_SET_VALUE)
+@cfg(all(target_os = "windows", feature = "uia-native"))
+use std.win32 (win32_cstr_alloc)
+
+/* SWT-085 Windows UI Automation native bridge (opt-in).
+ *
+ * This module is the ONLY place in sweat_ui that talks to the Windows
+ * UI Automation COM APIs. It is compiled into a real implementation
+ * only when BOTH conditions hold:
+ *   - target_os == "windows", and
+ *   - the consumer built with `--features uia-native`.
+ * In every other configuration the same pub API returns
+ * ERR_NATIVE_UNAVAILABLE (8) / empty results and no COM code exists in
+ * the binary at all. Nothing is registered implicitly: the app must
+ * call register with a real HWND (see sweat_ui.platform_uia
+ * register_native_hwnd) after publishing a validated AccessSnapshot.
+ *
+ * Implementation notes (see UIA_WINDOWS.md):
+ * - No module-level mutable state (the Windows code generator does not
+ *   support it). Per-window state lives in a heap "owner block" whose
+ *   address is stored in every COM object and in UiaNativeHost.
+ * - Each element is a hand-built COM object (256-byte heap block) with
+ *   a separate vtable pointer per interface at fixed offsets:
+ *   Simple@0 Fragment@8 FragmentRoot@16 Invoke@24 Toggle@32 Value@40
+ *   RangeValue@48 SelectionItem@56 ExpandCollapse@64 Scroll@72
+ *   ScrollItem@80 Selection@88. Pattern methods recover the object
+ *   base by subtracting the interface offset.
+ * - Objects own BSTR copies of name/description/value/automation-id
+ *   made at build time; they are freed when the last COM reference is
+ *   released. Scalar property values are frozen in the object header
+ *   at build time, so a superseded-generation object keeps answering
+ *   property reads safely while its actions are rejected.
+ * - Navigation, focus, point hit-testing and the selection container
+ *   are resolved through the owner's current entry table (never by
+ *   dereferencing neighbour pointers stored in other objects).
+ * - Vtables, GUID buffers, DLL handles and the owner block are
+ *   intentionally retained for the process lifetime (never freed) so
+ *   a provider still referenced by the UIA core after unregister can
+ *   never dangle through them. This is a bounded, documented leak of
+ *   a few KiB per registered window.
+ * - Threading: the registering thread must be COM STA and must pump
+ *   messages (standard Win32 window thread). All pub entry points
+ *   besides the COM callbacks must be called from that thread; the
+ *   bridge records the registering thread id and refuses
+ *   update/register-reuse (ERR_UNSUPPORTED), dispose (no-op, still
+ *   registered), drain (empty) and WM_GETOBJECT handling
+ *   (not handled) from any other thread.
+ * - Stale objects: property/pattern getters answer from values
+ *   frozen in the object, but registry-resolving methods
+ *   (Navigate, ElementProviderFromPoint, GetFocus, FragmentRoot,
+ *   SelectionContainer, GetSelection) return no target for a
+ *   superseded generation instead of mixing generations. Actions
+ *   on stale objects fail without queueing.
+ */
+
+// Error codes shared with sweat_ui.platform_common (kept numeric-equal
+// here so this module does not need the adapter's larger surface).
+pub const UIA_ERR_OK: U32 = 0u32
+pub const UIA_ERR_INVALID_SNAPSHOT: U32 = 1u32
+pub const UIA_ERR_UNSUPPORTED: U32 = 7u32
+pub const UIA_ERR_NATIVE_UNAVAILABLE: U32 = 8u32
+pub const UIA_ERR_TOO_MANY_NODES: U32 = 11u32
+pub const UIA_ERR_NATIVE_FAILED: U32 = 12u32
+
+// Extended pattern bits (PAT_* 1..32 live in platform_uia).
+pub const UIA_PAT_SELECTIONITEM: U32 = 64u32
+pub const UIA_PAT_EXPAND: U32 = 128u32
+pub const UIA_PAT_SCROLLITEM: U32 = 256u32
+pub const UIA_PAT_SELECTION: U32 = 512u32
+
+// Native-only routed action kinds (ROUTE_* 1..5 live in platform_common).
+pub const ROUTE_UIA_SELECT: U32 = 6u32
+pub const ROUTE_UIA_EXPAND: U32 = 7u32
+pub const ROUTE_UIA_COLLAPSE: U32 = 8u32
+pub const ROUTE_UIA_SCROLL: U32 = 9u32
+pub const ROUTE_UIA_SCROLL_INTO_VIEW: U32 = 10u32
+
+pub const UIA_NATIVE_MAX_NODES: USize = 256usize
+
+/* One element handed to the native bridge. Built by
+   sweat_ui.platform_uia from a validated AccessSnapshot; tests may
+   build these directly. `hidden` nodes (and their subtrees) are
+   filtered by uia_visible_nodes before any COM object is created. */
+pub struct UiaNativeNode {
+  pub key: U32
+  pub parent: U32
+  pub control_type_id: U32
+  pub patterns: U32
+  pub name: String
+  pub description: String
+  pub value_text: String
+  pub value_num: F64
+  pub has_value_num: Bool
+  pub has_value_text: Bool
+  pub checked_state: U32
+  pub selected: Bool
+  pub expanded: Bool
+  pub has_range: Bool
+  pub min_value: F64
+  pub max_value: F64
+  pub step: F64
+  pub enabled: Bool
+  pub focused: Bool
+  pub focusable: Bool
+  pub required: Bool
+  pub secret: Bool
+  pub hidden: Bool
+  pub live: U32
+  pub action: U32
+  pub left: I32
+  pub top: I32
+  pub width: I32
+  pub height: I32
+  pub is_root: Bool
+  pub localized: String
+}
+
+/* Opaque host for one registered window. `block` is the address of the
+   heap owner block (0 = not allocated). Apps normally hold this via
+   sweat_ui.platform_uia.UiaAdapter, not directly. Pointer contract:
+   a block value is valid only when obtained from uia_native_new_host
+   (or an adapter that allocated one); never fabricate one, never
+   dereference a copied block after its owning adapter has been
+   disposed *and* the block reused/re-registered by someone else,
+   and never free it manually. Reconstructing a host from a stored
+   block (the GWLP_USERDATA WndProc pattern in the smoke test) is
+   supported only while that registration is the live one, and is
+   available only through the unsafe uia_native_host_from_block
+   attestation constructor (the field is private). */
+pub struct UiaNativeHost {
+  block: U64
+}
+
+impl UiaNativeHost {
+  pub fn new() -> UiaNativeHost { UiaNativeHost(block: 0u64) }
+  pub fn allocated(ref self) -> Bool { self.block != 0u64 }
+}
+
+/* The opaque block token (0 = unallocated). Reading it is safe;
+   turning it back into a host requires the unsafe
+   uia_native_host_from_block attestation. */
+pub fn uia_native_host_block(ref host: UiaNativeHost) -> U64 {
+  host.block
+}
+
+/* UNSAFE: wrap a stored block token (from uia_native_host_block,
+   e.g. read back from GWLP_USERDATA) as a host. The caller attests
+   the block came from uia_native_new_host/an adapter prepared host
+   and that its registration is still the live one. Every bridge
+   entry point dereferences the block, so a forged value is memory
+   unsafety by definition — hence unsafe, and hence the field
+   itself is private so this is the only door. */
+pub fn uia_native_host_from_block(block: U64) unsafe -> UiaNativeHost {
+  UiaNativeHost(block: block)
+}
+
+pub struct UiaGetObjectResult {
+  pub handled: Bool
+  pub result: I64
+}
+
+// ---------------------------------------------------------------------
+// Pure node-list preparation (runs on every host, unit-testable).
+// ---------------------------------------------------------------------
+
+fn uia_index_of(nodes: List[UiaNativeNode], key: U32) -> I32 {
+  var i = 0usize
+  while i < nodes.len() {
+    if nodes[i].key == key { return to_i32(i) }
+    i += 1usize
+  }
+  -1i32
+}
+
+fn uia_node_hidden(nodes: List[UiaNativeNode], start: USize) -> Bool {
+  var cur = start
+  var steps = 0usize
+  while steps <= nodes.len() {
+    let n = nodes[cur]
+    if n.hidden { return true }
+    if n.parent == 0u32 { return false }
+    let p = uia_index_of(nodes, n.parent)
+    if p < 0i32 { return false }
+    cur = to_usize(p)
+    steps += 1usize
+  }
+  false
+}
+
+fn uia_visible_parent(nodes: List[UiaNativeNode], idx: USize) -> U32 {
+  var cur = nodes[idx].parent
+  var steps = 0usize
+  while cur != 0u32 && steps <= nodes.len() {
+    let p = uia_index_of(nodes, cur)
+    if p < 0i32 { return 0u32 }
+    let pn = nodes[to_usize(p)]
+    if !pn.hidden { return cur }
+    cur = pn.parent
+    steps += 1usize
+  }
+  0u32
+}
+
+/* Drop effectively-hidden nodes (hidden itself or under a hidden
+   ancestor), reparent survivors to their nearest visible ancestor,
+   and leave exactly one root: the first top-level visible node.
+   Other top-level nodes become its children. A parent cycle with no
+   top-level node promotes the first visible node to root. */
+pub fn uia_visible_nodes(nodes: List[UiaNativeNode]) -> List[UiaNativeNode] {
+  var vis: List[UiaNativeNode] = List.empty()
+  var i = 0usize
+  while i < nodes.len() {
+    if !uia_node_hidden(nodes, i) {
+      var n = nodes[i]
+      n.parent = uia_visible_parent(nodes, i)
+      n.is_root = false
+      vis.push(n)
+    }
+    i += 1usize
+  }
+  if vis.len() == 0usize { return vis }
+  var root_key = 0u32
+  var found = false
+  var j = 0usize
+  while j < vis.len() {
+    var m = vis[j]
+    if m.parent == 0u32 && !found {
+      found = true
+      root_key = m.key
+      m.is_root = true
+    } else {
+      if m.parent == 0u32 { m.parent = root_key }
+      m.is_root = false
+    }
+    vis[j] = m
+    j += 1usize
+  }
+  if !found {
+    var first = vis[0usize]
+    first.parent = 0u32
+    first.is_root = true
+    vis[0usize] = first
+  }
+  vis
+}
+
+fn uia_depth_of(nodes: List[UiaNativeNode], idx: USize) -> U32 {
+  var depth = 0u32
+  var cur = nodes[idx].parent
+  var steps = 0usize
+  while cur != 0u32 && steps <= nodes.len() {
+    let p = uia_index_of(nodes, cur)
+    if p < 0i32 { break }
+    depth += 1u32
+    cur = nodes[to_usize(p)].parent
+    steps += 1usize
+  }
+  depth
+}
+
+fn uia_str_nonblank(s: String) -> Bool {
+  var i = 0usize
+  while i < s.len() {
+    let b = s.byte_at(i)
+    if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 { return true }
+    i += 1usize
+  }
+  false
+}
+
+// ---------------------------------------------------------------------
+// Public API. Real bodies exist only for windows + feature = "uia-native";
+// the not(...) variants below are the honest unavailable answers.
+// ---------------------------------------------------------------------
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+pub fn uia_native_new_host() unsafe -> UiaNativeHost {
+  let blk = uia_owner_alloc()
+  UiaNativeHost(block: to_u64(int_from_ptr(blk)))
+}
+
+@cfg(not(all(target_os = "windows", feature = "uia-native")))
+pub fn uia_native_new_host() unsafe -> UiaNativeHost {
+  UiaNativeHost(block: 0u64)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+pub fn uia_native_register(inout host: UiaNativeHost, hwnd: U64, nodes: List[UiaNativeNode], generation: U32) unsafe -> U32 {
+  uia_register_impl(inout host, hwnd, nodes, generation)
+}
+
+@cfg(not(all(target_os = "windows", feature = "uia-native")))
+pub fn uia_native_register(inout host: UiaNativeHost, hwnd: U64, nodes: List[UiaNativeNode], generation: U32) unsafe -> U32 {
+  UIA_ERR_NATIVE_UNAVAILABLE
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+pub fn uia_native_update(inout host: UiaNativeHost, nodes: List[UiaNativeNode], generation: U32) unsafe -> U32 {
+  uia_update_impl(inout host, nodes, generation)
+}
+
+@cfg(not(all(target_os = "windows", feature = "uia-native")))
+pub fn uia_native_update(inout host: UiaNativeHost, nodes: List[UiaNativeNode], generation: U32) unsafe -> U32 {
+  UIA_ERR_NATIVE_UNAVAILABLE
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+pub fn uia_native_dispose(inout host: UiaNativeHost) unsafe -> U32 {
+  uia_dispose_impl(inout host)
+}
+
+@cfg(not(all(target_os = "windows", feature = "uia-native")))
+pub fn uia_native_dispose(inout host: UiaNativeHost) unsafe -> U32 {
+  0u32
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+pub fn uia_native_drain(inout host: UiaNativeHost) unsafe -> List[RoutedMessage] {
+  uia_drain_impl(inout host)
+}
+
+@cfg(not(all(target_os = "windows", feature = "uia-native")))
+pub fn uia_native_drain(inout host: UiaNativeHost) unsafe -> List[RoutedMessage] {
+  List.empty()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+pub fn uia_native_is_registered(ref host: UiaNativeHost) unsafe -> Bool {
+  if host.block == 0u64 { return false }
+  let owner = ptr_from_int(to_usize(host.block))
+  uia_owner_magic_ok(owner) && ob_u32(owner, O_REGISTERED) == 1u32
+}
+
+@cfg(not(all(target_os = "windows", feature = "uia-native")))
+pub fn uia_native_is_registered(ref host: UiaNativeHost) unsafe -> Bool {
+  false
+}
+
+/* Root provider (IRawElementProviderSimple*) of the current
+   generation as an integer address, 0 when not registered.
+   Ownership contract: a non-zero result carries ONE owned COM
+   reference (this function AddRefs). The caller must balance it
+   with uia_native_release_ptr exactly once, and must not retain
+   or dereference the address after releasing. This keeps the
+   object alive across updates/disposal until the caller releases,
+   instead of exposing a borrowed pointer that a republish could
+   free underneath the caller. Exposed for host/WndProc
+   integration and tests; apps normally need only
+   uia_handle_getobject. Unsafe because it dereferences the host
+   block and hands out a raw COM address whose lifetime the
+   caller now owns. */
+@cfg(all(target_os = "windows", feature = "uia-native"))
+pub fn uia_native_root_ptr(ref host: UiaNativeHost) unsafe -> U64 {
+  if host.block == 0u64 { return 0u64 }
+  let owner = ptr_from_int(to_usize(host.block))
+  if !uia_owner_magic_ok(owner) { return 0u64 }
+  let root = ob_ptr(owner, O_ROOT_OBJ)
+  if uia_is_null(root) { return 0u64 }
+  let _ = uia_addref(root)
+  to_u64(int_from_ptr(root))
+}
+
+@cfg(not(all(target_os = "windows", feature = "uia-native")))
+pub fn uia_native_root_ptr(ref host: UiaNativeHost) unsafe -> U64 {
+  0u64
+}
+
+/* UNSAFE: release one owned provider reference obtained from
+   uia_native_root_ptr (or any other owned raw COM pointer this
+   bridge handed out). The pointer is arbitrary caller-supplied
+   input dereferenced through its vtable, so the caller attests it
+   is a live, owned bridge/COM pointer. Passing 0 is a no-op;
+   passing an already-released or foreign pointer is a contract
+   violation (use-after-free / arbitrary vtable call). Returns
+   the remaining refcount. */
+@cfg(all(target_os = "windows", feature = "uia-native"))
+pub fn uia_native_release_ptr(ptr: U64) unsafe -> U32 {
+  if ptr == 0u64 { return 0u32 }
+  com_release_ptr(ptr_from_int(to_usize(ptr)))
+}
+
+@cfg(not(all(target_os = "windows", feature = "uia-native")))
+pub fn uia_native_release_ptr(ptr: U64) unsafe -> U32 {
+  0u32
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+pub fn uia_handle_getobject(inout host: UiaNativeHost, hwnd: U64, msg: U32, wparam: U64, lparam: I64) unsafe -> UiaGetObjectResult {
+  uia_getobject_impl(inout host, hwnd, msg, wparam, lparam)
+}
+
+@cfg(not(all(target_os = "windows", feature = "uia-native")))
+pub fn uia_handle_getobject(inout host: UiaNativeHost, hwnd: U64, msg: U32, wparam: U64, lparam: I64) unsafe -> UiaGetObjectResult {
+  UiaGetObjectResult(handled: false, result: 0i64)
+}
+
+// ---------------------------------------------------------------------
+// COM layout constants (Windows x64, MS ABI; see UIA_WINDOWS.md).
+// ---------------------------------------------------------------------
+
+const O_MAGIC: USize = 0usize
+const O_API_LOADED: USize = 4usize
+const O_OWNER_ID: USize = 8usize
+const O_GENERATION: USize = 12usize
+const O_HWND: USize = 16usize
+const O_HOST_PROVIDER: USize = 24usize
+const O_ROOT_OBJ: USize = 32usize
+const O_ROOT_KEY: USize = 40usize
+const O_ENTRY_COUNT: USize = 44usize
+const O_REGISTERED: USize = 48usize
+const O_COM_INITIALIZED: USize = 52usize
+const O_PENDING_HEAD: USize = 56usize
+const O_PENDING_TAIL: USize = 60usize
+const O_PENDING_COUNT: USize = 64usize
+const O_PENDING_OVERFLOW: USize = 68usize
+const O_PENDING_BLOCK: USize = 432usize
+const O_DISPOSED: USize = 440usize
+const OWNER_ENTRIES_OFF: USize = 448usize
+const OWNER_SIZE: USize = 16384usize
+const OWNER_MAGIC: U32 = 0x55494131u32
+
+const F_CO_INIT: USize = 72usize
+const F_CO_UNINIT: USize = 80usize
+const F_UIA_HOST: USize = 88usize
+const F_UIA_RETURN: USize = 96usize
+const F_RAISE_EVENT: USize = 104usize
+const F_RAISE_PROP: USize = 112usize
+const F_RAISE_STRUCTURE: USize = 120usize
+const UIA_FOCUS_CHANGED_EVENT: I32 = 20005i32
+const F_CLIENTS_LISTENING: USize = 136usize
+const F_SYS_ALLOC: USize = 144usize
+const F_SYS_FREE: USize = 152usize
+const F_SA_CREATE: USize = 160usize
+const F_SA_PUT: USize = 168usize
+const F_SA_DESTROY: USize = 176usize
+const F_SA_ACCESS: USize = 184usize
+const F_SA_UNACCESS: USize = 192usize
+const F_GET_PID: USize = 200usize
+// Extra fields live past the entry table (448 + 256*32 = 8640).
+const X_TID_FN: USize = 8704usize
+const X_THREAD_ID: USize = 8712usize
+// Keep all three regions in the zeroed 16 KiB owner. A partial allocation
+// cannot leave an apparently initialized vtable on a registration retry.
+const X_VTABLES: USize = 8720usize // 12 tables, 11 pointer slots each
+const X_GUIDS: USize = 9776usize   // 13 GUIDs, 16 bytes each
+const X_PENDING: USize = 9984usize // 64 records, 32 bytes each
+
+const VT_SIMPLE: USize = 208usize
+const VT_FRAGMENT: USize = 216usize
+const VT_ROOT: USize = 224usize
+const VT_INVOKE: USize = 232usize
+const VT_TOGGLE: USize = 240usize
+const VT_VALUE: USize = 248usize
+const VT_RANGE: USize = 256usize
+const VT_SELITEM: USize = 264usize
+const VT_EXPAND: USize = 272usize
+const VT_SCROLL: USize = 280usize
+const VT_SCROLLITEM: USize = 288usize
+const VT_SELECTION: USize = 296usize
+
+const G_UNKNOWN: USize = 304usize
+const G_SIMPLE: USize = 312usize
+const G_FRAGMENT: USize = 320usize
+const G_ROOT: USize = 328usize
+const G_INVOKE: USize = 336usize
+const G_TOGGLE: USize = 344usize
+const G_VALUE: USize = 352usize
+const G_RANGE: USize = 360usize
+const G_SELITEM: USize = 368usize
+const G_EXPAND: USize = 376usize
+const G_SCROLL: USize = 384usize
+const G_SCROLLITEM: USize = 392usize
+const G_SELECTION: USize = 400usize
+
+const D_OLE32: USize = 408usize
+const D_OLEAUT32: USize = 416usize
+const D_UIA_CORE: USize = 424usize
+
+const ENTRY_SIZE: USize = 32usize
+const E_KEY: USize = 0usize
+const E_PARENT: USize = 4usize
+const E_OBJ: USize = 8usize
+const E_ALIVE: USize = 16usize
+const E_DEPTH: USize = 20usize
+const E_ORDER: USize = 24usize
+const E_IS_ROOT: USize = 28usize
+
+const OBJ_SIZE: USize = 256usize
+const P_REFCOUNT: USize = 96usize
+const P_FLAGS: USize = 100usize
+const P_KEY: USize = 104usize
+const P_PARENT: USize = 108usize
+const P_OWNER: USize = 112usize
+const P_GENERATION: USize = 120usize
+const P_CONTROL_TYPE: USize = 124usize
+const P_ACTION: USize = 128usize
+const P_CHECKED: USize = 132usize
+const P_PATTERNS: USize = 136usize
+const P_LIVE: USize = 140usize
+const P_VALUE_NUM: USize = 144usize
+const P_MIN: USize = 152usize
+const P_MAX: USize = 160usize
+const P_STEP: USize = 168usize
+const P_NAME_BSTR: USize = 176usize
+const P_DESC_BSTR: USize = 184usize
+const P_VALUE_BSTR: USize = 192usize
+const P_AUTO_ID_BSTR: USize = 200usize
+const P_LOCALIZED_BSTR: USize = 208usize
+const P_LEFT: USize = 216usize
+const P_TOP: USize = 220usize
+const P_WIDTH: USize = 224usize
+const P_HEIGHT: USize = 228usize
+const P_HWND: USize = 232usize
+
+const FL_ALIVE: U32 = 1u32
+const FL_ENABLED: U32 = 2u32
+const FL_FOCUSED: U32 = 4u32
+const FL_FOCUSABLE: U32 = 8u32
+const FL_SELECTED: U32 = 16u32
+const FL_EXPANDED: U32 = 32u32
+const FL_IS_ROOT: U32 = 64u32
+const FL_SECRET: U32 = 128u32
+const FL_HAS_RANGE: U32 = 256u32
+const FL_RANGE_READONLY: U32 = 512u32
+const FL_HAS_CHILDREN: U32 = 1024u32
+const FL_CONTROL_ELEMENT: U32 = 2048u32
+const FL_CONTENT_ELEMENT: U32 = 4096u32
+const FL_REQUIRED: U32 = 8192u32
+const FL_SCROLL_H: U32 = 16384u32
+const FL_SCROLL_V: U32 = 32768u32
+
+const PAT_INVOKE: U32 = 1u32
+const PAT_TOGGLE: U32 = 2u32
+const PAT_VALUE: U32 = 4u32
+const PAT_RANGE: U32 = 8u32
+const PAT_SCROLL: U32 = 32u32
+
+const PENDING_CAP: U32 = 64u32
+const PENDING_SLOT_SIZE: USize = 32usize
+
+const WM_GETOBJECT_MSG: U32 = 0x003du32
+const UIA_ROOT_OBJECT_ID: I32 = -25i32
+const COINIT_APARTMENTTHREADED: I32 = 2i32
+
+fn hr_s_ok() -> I32 { 0i32 }
+fn hr_e_fail() -> I32 { to_i32(0x80004005u32) }
+fn hr_e_pointer() -> I32 { to_i32(0x80004003u32) }
+fn hr_e_invalidarg() -> I32 { to_i32(0x80070057u32) }
+fn hr_e_nointerface() -> I32 { to_i32(0x80004002u32) }
+fn hr_rpc_changed_mode() -> I32 { to_i32(0x80010106u32) }
+
+// ---------------------------------------------------------------------
+// Windows-only implementation. Every item below exists only in the
+// windows + feature configuration (see the pub API stubs above).
+// ---------------------------------------------------------------------
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+extern "C" {
+  fn LoadLibraryA(name: RawPtr) -> RawPtr
+  fn GetProcAddress(hmod: RawPtr, proc: RawPtr) -> RawPtr
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_null() unsafe -> RawPtr { ptr_from_int(0usize) }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_is_null(p: RawPtr) unsafe -> Bool { int_from_ptr(p) == 0usize }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn ob_u32(b: RawPtr, off: USize) unsafe -> U32 { load_u32(b, off) }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn ob_u64(b: RawPtr, off: USize) unsafe -> U64 { load_u64(b, off) }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn ob_ptr(b: RawPtr, off: USize) unsafe -> RawPtr { ptr_from_int(to_usize(load_u64(b, off))) }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn ob_set_u32(b: RawPtr, off: USize, v: U32) unsafe -> Unit { store_u32(b, off, v) }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn ob_set_u64(b: RawPtr, off: USize, v: U64) unsafe -> Unit { store_u64(b, off, v) }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn ob_set_ptr(b: RawPtr, off: USize, p: RawPtr) unsafe -> Unit { store_u64(b, off, to_u64(int_from_ptr(p))) }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_owner_magic_ok(owner: RawPtr) unsafe -> Bool {
+  !uia_is_null(owner) && load_u32(owner, O_MAGIC) == OWNER_MAGIC
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_alloc_zeroed(size: USize) unsafe -> RawPtr {
+  let p = heap_alloc(size)
+  if uia_is_null(p) { return p }
+  var i = 0usize
+  while i < size {
+    store_u8(p, i, 0u8)
+    i += 1usize
+  }
+  p
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_owner_alloc() unsafe -> RawPtr {
+  let owner = uia_alloc_zeroed(OWNER_SIZE)
+  if uia_is_null(owner) { return owner }
+  store_u32(owner, O_MAGIC, OWNER_MAGIC)
+  store_u32(owner, O_OWNER_ID, to_u32(int_from_ptr(owner)))
+  let pend = ptr_from_int(int_from_ptr(owner) + X_PENDING)
+  store_u64(owner, O_PENDING_BLOCK, to_u64(int_from_ptr(pend)))
+  owner
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_load_library(name: String) unsafe -> RawPtr {
+  let cs = win32_cstr_alloc(name)
+  if uia_is_null(cs) { return uia_null() }
+  let dll = LoadLibraryA(cs)
+  heap_free(cs)
+  dll
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_sym(hmod: RawPtr, name: String) unsafe -> RawPtr {
+  if uia_is_null(hmod) { return uia_null() }
+  let cs = win32_cstr_alloc(name)
+  if uia_is_null(cs) { return uia_null() }
+  let fp = GetProcAddress(hmod, cs)
+  heap_free(cs)
+  fp
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_set_fn_slot(owner: RawPtr, off: USize, hmod: RawPtr, name: String) unsafe -> Bool {
+  let fp = uia_sym(hmod, name)
+  store_u64(owner, off, to_u64(int_from_ptr(fp)))
+  !uia_is_null(fp)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_load_api(owner: RawPtr) unsafe -> Bool {
+  if load_u32(owner, O_API_LOADED) == 1u32 { return true }
+  let ole32 = uia_load_library("ole32.dll")
+  let oleaut = uia_load_library("OleAut32.dll")
+  let uia = uia_load_library("UIAutomationCore.dll")
+  if uia_is_null(ole32) || uia_is_null(oleaut) || uia_is_null(uia) { return false }
+  store_u64(owner, D_OLE32, to_u64(int_from_ptr(ole32)))
+  store_u64(owner, D_OLEAUT32, to_u64(int_from_ptr(oleaut)))
+  store_u64(owner, D_UIA_CORE, to_u64(int_from_ptr(uia)))
+  var ok = true
+  if !uia_set_fn_slot(owner, F_CO_INIT, ole32, "CoInitializeEx") { ok = false }
+  if !uia_set_fn_slot(owner, F_CO_UNINIT, ole32, "CoUninitialize") { ok = false }
+  if !uia_set_fn_slot(owner, F_UIA_HOST, uia, "UiaHostProviderFromHwnd") { ok = false }
+  if !uia_set_fn_slot(owner, F_UIA_RETURN, uia, "UiaReturnRawElementProvider") { ok = false }
+  if !uia_set_fn_slot(owner, F_RAISE_EVENT, uia, "UiaRaiseAutomationEvent") { ok = false }
+  if !uia_set_fn_slot(owner, F_RAISE_PROP, uia, "UiaRaiseAutomationPropertyChangedEvent") { ok = false }
+  if !uia_set_fn_slot(owner, F_RAISE_STRUCTURE, uia, "UiaRaiseStructureChangedEvent") { ok = false }
+  if !uia_set_fn_slot(owner, F_CLIENTS_LISTENING, uia, "UiaClientsAreListening") { ok = false }
+  if !uia_set_fn_slot(owner, F_SYS_ALLOC, oleaut, "SysAllocString") { ok = false }
+  if !uia_set_fn_slot(owner, F_SYS_FREE, oleaut, "SysFreeString") { ok = false }
+  if !uia_set_fn_slot(owner, F_SA_CREATE, oleaut, "SafeArrayCreateVector") { ok = false }
+  if !uia_set_fn_slot(owner, F_SA_PUT, oleaut, "SafeArrayPutElement") { ok = false }
+  if !uia_set_fn_slot(owner, F_SA_DESTROY, oleaut, "SafeArrayDestroy") { ok = false }
+  if !uia_set_fn_slot(owner, F_SA_ACCESS, oleaut, "SafeArrayAccessData") { ok = false }
+  if !uia_set_fn_slot(owner, F_SA_UNACCESS, oleaut, "SafeArrayUnaccessData") { ok = false }
+  // GetCurrentProcessId/GetCurrentThreadId live in kernel32, not ole32.
+  let k32 = uia_load_library("kernel32.dll")
+  if uia_is_null(k32) || !uia_set_fn_slot(owner, F_GET_PID, k32, "GetCurrentProcessId") { ok = false }
+  if uia_is_null(k32) || !uia_set_fn_slot(owner, X_TID_FN, k32, "GetCurrentThreadId") { ok = false }
+  if ok { store_u32(owner, O_API_LOADED, 1u32) }
+  ok
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_utf16_alloc(s: String) unsafe -> RawPtr {
+  let n = str_len(s)
+  let sp = str_ptr(s)
+  let buf = heap_alloc((n + 2usize) * 2usize)
+  if uia_is_null(buf) { return buf }
+  var i: USize = 0usize
+  var out: USize = 0usize
+  while i < n {
+    let b0 = to_u32(load_u8(sp, i))
+    var cp: U32 = b0
+    if b0 == 0u32 {
+      heap_free(buf)
+      return uia_null()
+    } else if b0 < 0x80u32 {
+      i += 1usize
+    } else if (b0 & 0xe0u32) == 0xc0u32 && i + 1usize < n {
+      cp = ((b0 & 0x1fu32) << 6u32) | (to_u32(load_u8(sp, i + 1usize)) & 0x3fu32)
+      i += 2usize
+    } else if (b0 & 0xf0u32) == 0xe0u32 && i + 2usize < n {
+      cp = ((b0 & 0x0fu32) << 12u32) | ((to_u32(load_u8(sp, i + 1usize)) & 0x3fu32) << 6u32) | (to_u32(load_u8(sp, i + 2usize)) & 0x3fu32)
+      i += 3usize
+    } else if (b0 & 0xf8u32) == 0xf0u32 && i + 3usize < n {
+      cp = ((b0 & 0x07u32) << 18u32) | ((to_u32(load_u8(sp, i + 1usize)) & 0x3fu32) << 12u32) | ((to_u32(load_u8(sp, i + 2usize)) & 0x3fu32) << 6u32) | (to_u32(load_u8(sp, i + 3usize)) & 0x3fu32)
+      i += 4usize
+    } else {
+      cp = 0xfffdu32
+      i += 1usize
+    }
+    if cp >= 0x10000u32 {
+      let adj = cp - 0x10000u32
+      let hi = 0xd800u32 + (adj >> 10u32)
+      let lo = 0xdc00u32 + (adj & 0x3ffu32)
+      store_u8(buf, out, to_u8(hi & 0xffu32))
+      store_u8(buf, out + 1usize, to_u8((hi >> 8u32) & 0xffu32))
+      store_u8(buf, out + 2usize, to_u8(lo & 0xffu32))
+      store_u8(buf, out + 3usize, to_u8((lo >> 8u32) & 0xffu32))
+      out += 4usize
+    } else {
+      store_u8(buf, out, to_u8(cp & 0xffu32))
+      store_u8(buf, out + 1usize, to_u8((cp >> 8u32) & 0xffu32))
+      out += 2usize
+    }
+  }
+  store_u8(buf, out, 0u8)
+  store_u8(buf, out + 1usize, 0u8)
+  buf
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_bstr_from_string(owner: RawPtr, s: String) unsafe -> RawPtr {
+  let sys_alloc = ob_ptr(owner, F_SYS_ALLOC)
+  if uia_is_null(sys_alloc) { return uia_null() }
+  let w = uia_utf16_alloc(s)
+  if uia_is_null(w) { return uia_null() }
+  let b = c_call_ptr(sys_alloc, w)
+  heap_free(w)
+  b
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_bstr_copy(owner: RawPtr, src: RawPtr) unsafe -> RawPtr {
+  let sys_alloc = ob_ptr(owner, F_SYS_ALLOC)
+  if uia_is_null(sys_alloc) { return uia_null() }
+  if uia_is_null(src) { return uia_bstr_from_string(owner, "") }
+  c_call_ptr(sys_alloc, src)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_bstr_free(owner: RawPtr, b: RawPtr) unsafe -> Unit {
+  if uia_is_null(b) { return }
+  let sys_free = ob_ptr(owner, F_SYS_FREE)
+  if !uia_is_null(sys_free) { c_call_void(sys_free, b) }
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_bstr_to_string(b: RawPtr) unsafe -> String {
+  if uia_is_null(b) { return "" }
+  let addr = int_from_ptr(b)
+  let byte_len = to_usize(load_u32(ptr_from_int(addr - 4usize), 0usize))
+  let units = byte_len / 2usize
+  let buf = heap_alloc(units * 4usize + 1usize)
+  if uia_is_null(buf) { return "" }
+  var n: USize = 0usize
+  var i: USize = 0usize
+  while i < units {
+    var cp = to_u32(load_u8(b, i * 2usize)) | (to_u32(load_u8(b, i * 2usize + 1usize)) << 8u32)
+    i += 1usize
+    if cp >= 0xd800u32 && cp <= 0xdbffu32 && i < units {
+      let lo = to_u32(load_u8(b, i * 2usize)) | (to_u32(load_u8(b, i * 2usize + 1usize)) << 8u32)
+      if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+        cp = 0x10000u32 + ((cp - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
+        i += 1usize
+      } else {
+        cp = 0xfffdu32
+      }
+    } else if cp >= 0xdc00u32 && cp <= 0xdfffu32 {
+      cp = 0xfffdu32
+    }
+    if cp < 0x80u32 {
+      store_u8(buf, n, to_u8(cp))
+      n += 1usize
+    } else if cp < 0x800u32 {
+      store_u8(buf, n, to_u8(0xc0u32 | (cp >> 6u32)))
+      store_u8(buf, n + 1usize, to_u8(0x80u32 | (cp & 0x3fu32)))
+      n += 2usize
+    } else if cp < 0x10000u32 {
+      store_u8(buf, n, to_u8(0xe0u32 | (cp >> 12u32)))
+      store_u8(buf, n + 1usize, to_u8(0x80u32 | ((cp >> 6u32) & 0x3fu32)))
+      store_u8(buf, n + 2usize, to_u8(0x80u32 | (cp & 0x3fu32)))
+      n += 3usize
+    } else {
+      store_u8(buf, n, to_u8(0xf0u32 | (cp >> 18u32)))
+      store_u8(buf, n + 1usize, to_u8(0x80u32 | ((cp >> 12u32) & 0x3fu32)))
+      store_u8(buf, n + 2usize, to_u8(0x80u32 | ((cp >> 6u32) & 0x3fu32)))
+      store_u8(buf, n + 3usize, to_u8(0x80u32 | (cp & 0x3fu32)))
+      n += 4usize
+    }
+  }
+  store_u8(buf, n, 0u8)
+  // str_from_parts adopts the heap buffer (std.win32 precedent).
+  str_from_parts(buf, n)
+}
+
+// ---------------------------------------------------------------------
+// Entry table + COM object helpers (windows + feature only).
+// ---------------------------------------------------------------------
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn entry_off(idx: USize) -> USize { OWNER_ENTRIES_OFF + idx * ENTRY_SIZE }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn entry_u32(owner: RawPtr, idx: USize, off: USize) unsafe -> U32 {
+  load_u32(owner, entry_off(idx) + off)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn entry_obj(owner: RawPtr, idx: USize) unsafe -> RawPtr {
+  ptr_from_int(to_usize(load_u64(owner, entry_off(idx) + E_OBJ)))
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn find_entry_by_key(owner: RawPtr, key: U32) unsafe -> I32 {
+  let n = to_usize(load_u32(owner, O_ENTRY_COUNT))
+  var i = 0usize
+  while i < n {
+    if load_u32(owner, entry_off(i) + E_KEY) == key { return to_i32(i) }
+    i += 1usize
+  }
+  -1i32
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn find_entry_by_obj(owner: RawPtr, obj_addr: USize) unsafe -> I32 {
+  let n = to_usize(load_u32(owner, O_ENTRY_COUNT))
+  var i = 0usize
+  while i < n {
+    if load_u64(owner, entry_off(i) + E_OBJ) == to_u64(obj_addr) { return to_i32(i) }
+    i += 1usize
+  }
+  -1i32
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_base_of(this: RawPtr, off: USize) unsafe -> RawPtr {
+  ptr_from_int(int_from_ptr(this) - off)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn obj_owner(base: RawPtr) unsafe -> RawPtr {
+  ptr_from_int(to_usize(load_u64(base, P_OWNER)))
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_addref(base: RawPtr) unsafe -> U32 {
+  if uia_is_null(base) { return 0u32 }
+  let v = load_u32(base, P_REFCOUNT) + 1u32
+  store_u32(base, P_REFCOUNT, v)
+  v
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_release(base: RawPtr) unsafe -> U32 {
+  if uia_is_null(base) { return 0u32 }
+  let cur = load_u32(base, P_REFCOUNT)
+  if cur == 0u32 { return 0u32 }
+  let nv = cur - 1u32
+  store_u32(base, P_REFCOUNT, nv)
+  if nv != 0u32 { return nv }
+  let owner = obj_owner(base)
+  if uia_owner_magic_ok(owner) {
+    let idx = find_entry_by_obj(owner, int_from_ptr(base))
+    if idx >= 0i32 { store_u32(owner, entry_off(to_usize(idx)) + E_ALIVE, 0u32) }
+    uia_bstr_free(owner, ob_ptr(base, P_NAME_BSTR))
+    uia_bstr_free(owner, ob_ptr(base, P_DESC_BSTR))
+    uia_bstr_free(owner, ob_ptr(base, P_VALUE_BSTR))
+    uia_bstr_free(owner, ob_ptr(base, P_AUTO_ID_BSTR))
+    uia_bstr_free(owner, ob_ptr(base, P_LOCALIZED_BSTR))
+  }
+  heap_free(base)
+  0u32
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn com_addref_ptr(p: RawPtr) unsafe -> U32 {
+  if uia_is_null(p) { return 0u32 }
+  let vt = ptr_from_int(to_usize(load_u64(p, 0usize)))
+  let slot = ptr_from_int(to_usize(load_u64(vt, 8usize)))
+  if uia_is_null(slot) { return 0u32 }
+  c_call_u32(slot, p)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn com_release_ptr(p: RawPtr) unsafe -> U32 {
+  if uia_is_null(p) { return 0u32 }
+  let vt = ptr_from_int(to_usize(load_u64(p, 0usize)))
+  let slot = ptr_from_int(to_usize(load_u64(vt, 16usize)))
+  if uia_is_null(slot) { return 0u32 }
+  c_call_u32(slot, p)
+}
+
+// STA affinity guard: the thread that registered owns the owner
+// block. Update/dispose/drain/getobject from any other thread are
+// refused (no locking exists by design); COM callbacks themselves
+// arrive marshaled onto the STA. A stored id of 0 (fn unavailable)
+// disables the guard rather than blocking every call.
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_current_tid(owner: RawPtr) unsafe -> U32 {
+  let f = ob_ptr(owner, X_TID_FN)
+  if uia_is_null(f) { return 0u32 }
+  c_call_u32(f)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_on_owner_thread(owner: RawPtr) unsafe -> Bool {
+  let stored = load_u32(owner, X_THREAD_ID)
+  if stored == 0u32 { return true }
+  let cur = uia_current_tid(owner)
+  cur == 0u32 || cur == stored
+}
+
+// True when `base` belongs to the owner's current generation.
+// Registry-resolving methods (Navigate, FromPoint, GetFocus,
+// FragmentRoot, SelectionItem container, GetSelection) refuse to
+// mix a stale object with current-generation entries: they answer
+// as if no target exists instead of handing out new-generation
+// providers for an old-generation element.
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_obj_current(base: RawPtr, owner: RawPtr) unsafe -> Bool {
+  load_u32(base, P_GENERATION) == load_u32(owner, O_GENERATION)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_queue(base: RawPtr, kind: U32, value_bstr: RawPtr) unsafe -> Bool {
+  let owner = obj_owner(base)
+  var bad = false
+  var owner_ok = uia_owner_magic_ok(owner)
+  if !owner_ok { bad = true }
+  if !bad && load_u32(owner, O_REGISTERED) != 1u32 { bad = true }
+  if !bad && load_u32(owner, O_DISPOSED) == 1u32 { bad = true }
+  if !bad && load_u32(base, P_GENERATION) != load_u32(owner, O_GENERATION) { bad = true }
+  if !bad && (load_u32(base, P_FLAGS) & FL_ENABLED) == 0u32 { bad = true }
+  var idx = -1i32
+  if !bad {
+    idx = find_entry_by_obj(owner, int_from_ptr(base))
+    if idx < 0i32 { bad = true }
+  }
+  if !bad && load_u32(owner, entry_off(to_usize(idx)) + E_ALIVE) != 1u32 { bad = true }
+  if bad {
+    // Only free through a validated owner: dereferencing a corrupt
+    // owner block to find SysFreeString would crash where leaking
+    // this one bounded BSTR copy cannot.
+    if owner_ok { uia_bstr_free(owner, value_bstr) }
+    return false
+  }
+  let pend = ob_ptr(owner, O_PENDING_BLOCK)
+  if uia_is_null(pend) {
+    uia_bstr_free(owner, value_bstr)
+    return false
+  }
+  let count = load_u32(owner, O_PENDING_COUNT)
+  if count >= PENDING_CAP {
+    store_u32(owner, O_PENDING_OVERFLOW, load_u32(owner, O_PENDING_OVERFLOW) + 1u32)
+    uia_bstr_free(owner, value_bstr)
+    return false
+  }
+  let tail = load_u32(owner, O_PENDING_TAIL)
+  let soff = to_usize(tail) * PENDING_SLOT_SIZE
+  store_u32(pend, soff, kind)
+  store_u32(pend, soff + 4usize, load_u32(base, P_KEY))
+  store_u32(pend, soff + 8usize, load_u32(base, P_ACTION))
+  store_u32(pend, soff + 12usize, load_u32(owner, O_GENERATION))
+  store_u64(pend, soff + 16usize, to_u64(int_from_ptr(value_bstr)))
+  store_u64(pend, soff + 24usize, load_u64(base, P_VALUE_NUM))
+  var ntail = tail + 1u32
+  if ntail >= PENDING_CAP { ntail = 0u32 }
+  store_u32(owner, O_PENDING_TAIL, ntail)
+  store_u32(owner, O_PENDING_COUNT, count + 1u32)
+  true
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_queue_or_hr(base: RawPtr, kind: U32, value_bstr: RawPtr) unsafe -> I32 {
+  if uia_queue(base, kind, value_bstr) { hr_s_ok() } else { hr_e_fail() }
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_owner_of(base: RawPtr) unsafe -> RawPtr {
+  if uia_is_null(base) { return uia_null() }
+  let owner = obj_owner(base)
+  if uia_owner_magic_ok(owner) { owner } else { uia_null() }
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn guid_eq(a: RawPtr, b: RawPtr) unsafe -> Bool {
+  if uia_is_null(a) || uia_is_null(b) { return false }
+  var i = 0usize
+  while i < 16usize {
+    if load_u8(a, i) != load_u8(b, i) { return false }
+    i += 1usize
+  }
+  true
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_qi_impl(this: RawPtr, riid: RawPtr, ppv: RawPtr, off: USize) unsafe -> I32 {
+  if uia_is_null(ppv) { return hr_e_pointer() }
+  store_u64(ppv, 0usize, 0u64)
+  if uia_is_null(riid) { return hr_e_pointer() }
+  let base = uia_base_of(this, off)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let flags = load_u32(base, P_FLAGS)
+  let patterns = load_u32(base, P_PATTERNS)
+  var ret_off: USize = 0usize
+  var have = true
+  if guid_eq(riid, ob_ptr(owner, G_UNKNOWN)) {
+    ret_off = 0usize
+  } else if guid_eq(riid, ob_ptr(owner, G_SIMPLE)) {
+    ret_off = 0usize
+  } else if guid_eq(riid, ob_ptr(owner, G_FRAGMENT)) {
+    ret_off = 8usize
+  } else if guid_eq(riid, ob_ptr(owner, G_ROOT)) {
+    if (flags & FL_IS_ROOT) == 0u32 { return hr_e_nointerface() }
+    ret_off = 16usize
+  } else if guid_eq(riid, ob_ptr(owner, G_INVOKE)) {
+    if (patterns & PAT_INVOKE) == 0u32 { return hr_e_nointerface() }
+    ret_off = 24usize
+  } else if guid_eq(riid, ob_ptr(owner, G_TOGGLE)) {
+    if (patterns & PAT_TOGGLE) == 0u32 { return hr_e_nointerface() }
+    ret_off = 32usize
+  } else if guid_eq(riid, ob_ptr(owner, G_VALUE)) {
+    if (patterns & PAT_VALUE) == 0u32 { return hr_e_nointerface() }
+    ret_off = 40usize
+  } else if guid_eq(riid, ob_ptr(owner, G_RANGE)) {
+    if (patterns & PAT_RANGE) == 0u32 { return hr_e_nointerface() }
+    ret_off = 48usize
+  } else if guid_eq(riid, ob_ptr(owner, G_SELITEM)) {
+    if (patterns & UIA_PAT_SELECTIONITEM) == 0u32 { return hr_e_nointerface() }
+    ret_off = 56usize
+  } else if guid_eq(riid, ob_ptr(owner, G_EXPAND)) {
+    if (patterns & UIA_PAT_EXPAND) == 0u32 { return hr_e_nointerface() }
+    ret_off = 64usize
+  } else if guid_eq(riid, ob_ptr(owner, G_SCROLL)) {
+    if (patterns & PAT_SCROLL) == 0u32 { return hr_e_nointerface() }
+    ret_off = 72usize
+  } else if guid_eq(riid, ob_ptr(owner, G_SCROLLITEM)) {
+    if (patterns & UIA_PAT_SCROLLITEM) == 0u32 { return hr_e_nointerface() }
+    ret_off = 80usize
+  } else if guid_eq(riid, ob_ptr(owner, G_SELECTION)) {
+    if (patterns & UIA_PAT_SELECTION) == 0u32 { return hr_e_nointerface() }
+    ret_off = 88usize
+  } else {
+    have = false
+  }
+  if !have { return hr_e_nointerface() }
+  store_u64(ppv, 0usize, to_u64(int_from_ptr(base) + ret_off))
+  let _ = uia_addref(base)
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_set_guid(owner: RawPtr, slot: USize, bytes: [U8; 16]) unsafe -> Unit {
+  assert slot >= G_UNKNOWN && slot <= G_SELECTION
+  let buf = ptr_from_int(int_from_ptr(owner) + X_GUIDS + (slot - G_UNKNOWN) * 2usize)
+  var i = 0usize
+  while i < 16usize {
+    store_u8(buf, i, bytes[i])
+    i += 1usize
+  }
+  store_u64(owner, slot, to_u64(int_from_ptr(buf)))
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn vt_alloc(owner: RawPtr, slot_off: USize, count: USize) unsafe -> RawPtr {
+  assert slot_off >= VT_SIMPLE && slot_off <= VT_SELECTION && count <= 11usize
+  let vt = ptr_from_int(int_from_ptr(owner) + X_VTABLES + (slot_off - VT_SIMPLE) * 11usize)
+  store_u64(owner, slot_off, to_u64(int_from_ptr(vt)))
+  vt
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn vt_set(vt: RawPtr, idx: USize, fp: RawPtr) unsafe -> Unit {
+  store_u64(vt, idx * 8usize, to_u64(int_from_ptr(fp)))
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_build_vtables(owner: RawPtr) unsafe -> Bool {
+  if !uia_is_null(ob_ptr(owner, VT_SIMPLE)) { return true }
+  let s = vt_alloc(owner, VT_SIMPLE, 7usize)
+  if uia_is_null(s) { return false }
+  vt_set(s, 0usize, fn_addr(cb_qi_simple))
+  vt_set(s, 1usize, fn_addr(cb_addref_simple))
+  vt_set(s, 2usize, fn_addr(cb_rel_simple))
+  vt_set(s, 3usize, fn_addr(cb_provider_options))
+  vt_set(s, 4usize, fn_addr(cb_get_pattern))
+  vt_set(s, 5usize, fn_addr(cb_get_prop))
+  vt_set(s, 6usize, fn_addr(cb_host_provider))
+  let f = vt_alloc(owner, VT_FRAGMENT, 9usize)
+  if uia_is_null(f) { return false }
+  vt_set(f, 0usize, fn_addr(cb_qi_fragment))
+  vt_set(f, 1usize, fn_addr(cb_addref_fragment))
+  vt_set(f, 2usize, fn_addr(cb_rel_fragment))
+  vt_set(f, 3usize, fn_addr(cb_navigate))
+  vt_set(f, 4usize, fn_addr(cb_get_runtime_id))
+  vt_set(f, 5usize, fn_addr(cb_bounding_rect))
+  vt_set(f, 6usize, fn_addr(cb_embedded_roots))
+  vt_set(f, 7usize, fn_addr(cb_set_focus))
+  vt_set(f, 8usize, fn_addr(cb_fragment_root))
+  let r = vt_alloc(owner, VT_ROOT, 5usize)
+  if uia_is_null(r) { return false }
+  vt_set(r, 0usize, fn_addr(cb_qi_root))
+  vt_set(r, 1usize, fn_addr(cb_addref_root))
+  vt_set(r, 2usize, fn_addr(cb_rel_root))
+  vt_set(r, 3usize, fn_addr(cb_from_point))
+  vt_set(r, 4usize, fn_addr(cb_root_get_focus))
+  let iv = vt_alloc(owner, VT_INVOKE, 4usize)
+  vt_set(iv, 0usize, fn_addr(cb_qi_invoke))
+  vt_set(iv, 1usize, fn_addr(cb_addref_invoke))
+  vt_set(iv, 2usize, fn_addr(cb_rel_invoke))
+  vt_set(iv, 3usize, fn_addr(cb_invoke))
+  let tg = vt_alloc(owner, VT_TOGGLE, 5usize)
+  vt_set(tg, 0usize, fn_addr(cb_qi_toggle))
+  vt_set(tg, 1usize, fn_addr(cb_addref_toggle))
+  vt_set(tg, 2usize, fn_addr(cb_rel_toggle))
+  vt_set(tg, 3usize, fn_addr(cb_toggle))
+  vt_set(tg, 4usize, fn_addr(cb_toggle_state))
+  let va = vt_alloc(owner, VT_VALUE, 6usize)
+  vt_set(va, 0usize, fn_addr(cb_qi_value))
+  vt_set(va, 1usize, fn_addr(cb_addref_value))
+  vt_set(va, 2usize, fn_addr(cb_rel_value))
+  vt_set(va, 3usize, fn_addr(cb_value_set))
+  vt_set(va, 4usize, fn_addr(cb_value_get))
+  vt_set(va, 5usize, fn_addr(cb_value_readonly))
+  let rg = vt_alloc(owner, VT_RANGE, 10usize)
+  vt_set(rg, 0usize, fn_addr(cb_qi_range))
+  vt_set(rg, 1usize, fn_addr(cb_addref_range))
+  vt_set(rg, 2usize, fn_addr(cb_rel_range))
+  vt_set(rg, 3usize, fn_addr(cb_range_set))
+  vt_set(rg, 4usize, fn_addr(cb_range_value))
+  vt_set(rg, 5usize, fn_addr(cb_range_readonly))
+  vt_set(rg, 6usize, fn_addr(cb_range_max))
+  vt_set(rg, 7usize, fn_addr(cb_range_min))
+  vt_set(rg, 8usize, fn_addr(cb_range_large))
+  vt_set(rg, 9usize, fn_addr(cb_range_small))
+  let si = vt_alloc(owner, VT_SELITEM, 8usize)
+  vt_set(si, 0usize, fn_addr(cb_qi_selitem))
+  vt_set(si, 1usize, fn_addr(cb_addref_selitem))
+  vt_set(si, 2usize, fn_addr(cb_rel_selitem))
+  vt_set(si, 3usize, fn_addr(cb_sel_select))
+  vt_set(si, 4usize, fn_addr(cb_sel_add))
+  vt_set(si, 5usize, fn_addr(cb_sel_remove))
+  vt_set(si, 6usize, fn_addr(cb_sel_isselected))
+  vt_set(si, 7usize, fn_addr(cb_sel_container))
+  let ex = vt_alloc(owner, VT_EXPAND, 6usize)
+  vt_set(ex, 0usize, fn_addr(cb_qi_expand))
+  vt_set(ex, 1usize, fn_addr(cb_addref_expand))
+  vt_set(ex, 2usize, fn_addr(cb_rel_expand))
+  vt_set(ex, 3usize, fn_addr(cb_expand))
+  vt_set(ex, 4usize, fn_addr(cb_collapse))
+  vt_set(ex, 5usize, fn_addr(cb_expand_state))
+  let sc = vt_alloc(owner, VT_SCROLL, 11usize)
+  vt_set(sc, 0usize, fn_addr(cb_qi_scroll))
+  vt_set(sc, 1usize, fn_addr(cb_addref_scroll))
+  vt_set(sc, 2usize, fn_addr(cb_rel_scroll))
+  vt_set(sc, 3usize, fn_addr(cb_scroll))
+  vt_set(sc, 4usize, fn_addr(cb_scroll_pct_set))
+  vt_set(sc, 5usize, fn_addr(cb_scroll_hpct))
+  vt_set(sc, 6usize, fn_addr(cb_scroll_vpct))
+  vt_set(sc, 7usize, fn_addr(cb_scroll_hview))
+  vt_set(sc, 8usize, fn_addr(cb_scroll_vview))
+  vt_set(sc, 9usize, fn_addr(cb_scroll_hscrollable))
+  vt_set(sc, 10usize, fn_addr(cb_scroll_vscrollable))
+  let sci = vt_alloc(owner, VT_SCROLLITEM, 4usize)
+  vt_set(sci, 0usize, fn_addr(cb_qi_scrollitem))
+  vt_set(sci, 1usize, fn_addr(cb_addref_scrollitem))
+  vt_set(sci, 2usize, fn_addr(cb_rel_scrollitem))
+  vt_set(sci, 3usize, fn_addr(cb_scrollitem))
+  let se = vt_alloc(owner, VT_SELECTION, 6usize)
+  vt_set(se, 0usize, fn_addr(cb_qi_selection))
+  vt_set(se, 1usize, fn_addr(cb_addref_selection))
+  vt_set(se, 2usize, fn_addr(cb_rel_selection))
+  vt_set(se, 3usize, fn_addr(cb_selection_get))
+  vt_set(se, 4usize, fn_addr(cb_selection_canmulti))
+  vt_set(se, 5usize, fn_addr(cb_selection_required))
+  // GUID bytes are the in-memory little-endian layout of each IID.
+  uia_set_guid(owner, G_UNKNOWN, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 70u8])
+  uia_set_guid(owner, G_SIMPLE, [209u8, 104u8, 221u8, 214u8, 253u8, 134u8, 50u8, 67u8, 134u8, 102u8, 154u8, 190u8, 222u8, 162u8, 210u8, 76u8])
+  uia_set_guid(owner, G_FRAGMENT, [168u8, 61u8, 6u8, 247u8, 89u8, 131u8, 156u8, 67u8, 146u8, 151u8, 187u8, 197u8, 41u8, 154u8, 125u8, 135u8])
+  uia_set_guid(owner, G_ROOT, [165u8, 226u8, 12u8, 98u8, 143u8, 171u8, 169u8, 64u8, 134u8, 203u8, 222u8, 60u8, 117u8, 89u8, 155u8, 88u8])
+  uia_set_guid(owner, G_INVOKE, [75u8, 178u8, 252u8, 84u8, 142u8, 225u8, 162u8, 71u8, 180u8, 211u8, 236u8, 203u8, 231u8, 117u8, 153u8, 162u8])
+  uia_set_guid(owner, G_TOGGLE, [208u8, 11u8, 208u8, 86u8, 244u8, 196u8, 60u8, 67u8, 168u8, 54u8, 26u8, 82u8, 165u8, 126u8, 8u8, 146u8])
+  uia_set_guid(owner, G_VALUE, [128u8, 81u8, 147u8, 199u8, 179u8, 111u8, 1u8, 66u8, 177u8, 116u8, 125u8, 247u8, 58u8, 219u8, 246u8, 74u8])
+  uia_set_guid(owner, G_RANGE, [239u8, 122u8, 220u8, 54u8, 230u8, 51u8, 145u8, 70u8, 175u8, 225u8, 43u8, 231u8, 39u8, 75u8, 61u8, 51u8])
+  uia_set_guid(owner, G_SELITEM, [8u8, 216u8, 202u8, 42u8, 212u8, 178u8, 45u8, 69u8, 164u8, 7u8, 145u8, 255u8, 26u8, 209u8, 103u8, 178u8])
+  uia_set_guid(owner, G_EXPAND, [165u8, 211u8, 71u8, 216u8, 176u8, 202u8, 152u8, 74u8, 140u8, 50u8, 236u8, 180u8, 92u8, 89u8, 173u8, 36u8])
+  uia_set_guid(owner, G_SCROLL, [119u8, 128u8, 139u8, 179u8, 195u8, 31u8, 165u8, 66u8, 140u8, 174u8, 212u8, 12u8, 34u8, 21u8, 5u8, 90u8])
+  uia_set_guid(owner, G_SCROLLITEM, [20u8, 199u8, 96u8, 35u8, 241u8, 75u8, 38u8, 75u8, 186u8, 101u8, 155u8, 33u8, 49u8, 97u8, 39u8, 235u8])
+  uia_set_guid(owner, G_SELECTION, [175u8, 3u8, 139u8, 251u8, 223u8, 59u8, 212u8, 72u8, 189u8, 54u8, 26u8, 101u8, 121u8, 59u8, 225u8, 104u8])
+  true
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_node_value_string(node: UiaNativeNode) -> String {
+  if node.secret { return "" }
+  if node.has_value_text { return node.value_text }
+  if node.has_value_num { return "{node.value_num}" }
+  ""
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_build_objects(owner: RawPtr, nodes: List[UiaNativeNode], generation: U32) unsafe -> Bool {
+  let n = nodes.len()
+  store_u32(owner, O_ENTRY_COUNT, to_u32(n))
+  store_u32(owner, O_GENERATION, generation)
+  store_u64(owner, O_ROOT_OBJ, 0u64)
+  store_u32(owner, O_ROOT_KEY, 0u32)
+  var i = 0usize
+  while i < n {
+    let node = nodes[i]
+    let obj = uia_alloc_zeroed(OBJ_SIZE)
+    if uia_is_null(obj) { return false }
+    store_u64(obj, 0usize, load_u64(owner, VT_SIMPLE))
+    store_u64(obj, 8usize, load_u64(owner, VT_FRAGMENT))
+    if node.is_root { store_u64(obj, 16usize, load_u64(owner, VT_ROOT)) }
+    store_u64(obj, 24usize, load_u64(owner, VT_INVOKE))
+    store_u64(obj, 32usize, load_u64(owner, VT_TOGGLE))
+    store_u64(obj, 40usize, load_u64(owner, VT_VALUE))
+    store_u64(obj, 48usize, load_u64(owner, VT_RANGE))
+    store_u64(obj, 56usize, load_u64(owner, VT_SELITEM))
+    store_u64(obj, 64usize, load_u64(owner, VT_EXPAND))
+    store_u64(obj, 72usize, load_u64(owner, VT_SCROLL))
+    store_u64(obj, 80usize, load_u64(owner, VT_SCROLLITEM))
+    store_u64(obj, 88usize, load_u64(owner, VT_SELECTION))
+    store_u32(obj, P_REFCOUNT, 1u32)
+    var has_children = false
+    var j = 0usize
+    while j < n {
+      if j != i && nodes[j].parent == node.key { has_children = true }
+      j += 1usize
+    }
+    var flags: U32 = FL_ALIVE
+    if node.enabled { flags += FL_ENABLED }
+    if node.focused { flags += FL_FOCUSED }
+    if node.focusable { flags += FL_FOCUSABLE }
+    if node.selected { flags += FL_SELECTED }
+    if node.expanded { flags += FL_EXPANDED }
+    if node.is_root { flags += FL_IS_ROOT }
+    if node.secret { flags += FL_SECRET }
+    if node.has_range { flags += FL_HAS_RANGE }
+    if node.control_type_id == 50012u32 { flags += FL_RANGE_READONLY }
+    if has_children { flags += FL_HAS_CHILDREN }
+    if node.is_root || node.focusable || node.action != 0u32 || node.patterns != 0u32 { flags += FL_CONTROL_ELEMENT }
+    if node.is_root || uia_str_nonblank(node.name) { flags += FL_CONTENT_ELEMENT }
+    if node.required { flags += FL_REQUIRED }
+    if (node.patterns & PAT_SCROLL) != 0u32 { flags += FL_SCROLL_H + FL_SCROLL_V }
+    store_u32(obj, P_FLAGS, flags)
+    store_u32(obj, P_KEY, node.key)
+    store_u32(obj, P_PARENT, node.parent)
+    store_u64(obj, P_OWNER, to_u64(int_from_ptr(owner)))
+    store_u32(obj, P_GENERATION, generation)
+    store_u32(obj, P_CONTROL_TYPE, node.control_type_id)
+    store_u32(obj, P_ACTION, node.action)
+    store_u32(obj, P_CHECKED, node.checked_state)
+    store_u32(obj, P_PATTERNS, node.patterns)
+    store_u32(obj, P_LIVE, node.live)
+    store_u64(obj, P_VALUE_NUM, f64_bits(node.value_num))
+    store_u64(obj, P_MIN, f64_bits(node.min_value))
+    store_u64(obj, P_MAX, f64_bits(node.max_value))
+    store_u64(obj, P_STEP, f64_bits(node.step))
+    store_u64(obj, P_NAME_BSTR, to_u64(int_from_ptr(uia_bstr_from_string(owner, node.name))))
+    store_u64(obj, P_DESC_BSTR, to_u64(int_from_ptr(uia_bstr_from_string(owner, node.description))))
+    store_u64(obj, P_VALUE_BSTR, to_u64(int_from_ptr(uia_bstr_from_string(owner, uia_node_value_string(node)))))
+    let auto_id = "sweat-ui-{node.key}"
+    store_u64(obj, P_AUTO_ID_BSTR, to_u64(int_from_ptr(uia_bstr_from_string(owner, auto_id))))
+    store_u64(obj, P_LOCALIZED_BSTR, to_u64(int_from_ptr(uia_bstr_from_string(owner, node.localized))))
+    store_u32(obj, P_LEFT, to_u32(node.left))
+    store_u32(obj, P_TOP, to_u32(node.top))
+    store_u32(obj, P_WIDTH, to_u32(node.width))
+    store_u32(obj, P_HEIGHT, to_u32(node.height))
+    store_u64(obj, P_HWND, load_u64(owner, O_HWND))
+    let eoff = entry_off(i)
+    store_u32(owner, eoff + E_KEY, node.key)
+    store_u32(owner, eoff + E_PARENT, node.parent)
+    store_u64(owner, eoff + E_OBJ, to_u64(int_from_ptr(obj)))
+    store_u32(owner, eoff + E_ALIVE, 1u32)
+    store_u32(owner, eoff + E_DEPTH, uia_depth_of(nodes, i))
+    store_u32(owner, eoff + E_ORDER, to_u32(i))
+    store_u32(owner, eoff + E_IS_ROOT, node.is_root ? 1u32 : 0u32)
+    if node.is_root {
+      store_u64(owner, O_ROOT_OBJ, to_u64(int_from_ptr(obj)))
+      store_u32(owner, O_ROOT_KEY, node.key)
+    }
+    i += 1usize
+  }
+  true
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_retire_all(owner: RawPtr) unsafe -> U32 {
+  let count = to_usize(load_u32(owner, O_ENTRY_COUNT))
+  var released = 0u32
+  var i = 0usize
+  while i < count {
+    let eoff = entry_off(i)
+    let obj = ptr_from_int(to_usize(load_u64(owner, eoff + E_OBJ)))
+    let alive = load_u32(owner, eoff + E_ALIVE)
+    if alive == 1u32 && !uia_is_null(obj) {
+      let fl = load_u32(obj, P_FLAGS)
+      store_u32(obj, P_FLAGS, fl & 4294967294u32)
+      store_u32(owner, eoff + E_ALIVE, 0u32)
+      let _ = uia_release(obj)
+      released += 1u32
+    }
+    i += 1usize
+  }
+  store_u32(owner, O_ENTRY_COUNT, 0u32)
+  store_u64(owner, O_ROOT_OBJ, 0u64)
+  store_u32(owner, O_ROOT_KEY, 0u32)
+  released
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_pending_clear(owner: RawPtr) unsafe -> Unit {
+  let pend = ob_ptr(owner, O_PENDING_BLOCK)
+  if uia_is_null(pend) { return }
+  var count = load_u32(owner, O_PENDING_COUNT)
+  var head = load_u32(owner, O_PENDING_HEAD)
+  while count > 0u32 {
+    let soff = to_usize(head) * PENDING_SLOT_SIZE
+    uia_bstr_free(owner, ptr_from_int(to_usize(load_u64(pend, soff + 16usize))))
+    store_u64(pend, soff + 16usize, 0u64)
+    head += 1u32
+    if head >= PENDING_CAP { head = 0u32 }
+    count -= 1u32
+  }
+  store_u32(owner, O_PENDING_HEAD, 0u32)
+  store_u32(owner, O_PENDING_TAIL, 0u32)
+  store_u32(owner, O_PENDING_COUNT, 0u32)
+}
+
+// ---------------------------------------------------------------------
+// VARIANT / SAFEARRAY helpers and property reads.
+// ---------------------------------------------------------------------
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn var_zero(out: RawPtr) unsafe -> Unit {
+  store_u64(out, 0usize, 0u64)
+  store_u64(out, 8usize, 0u64)
+  store_u64(out, 16usize, 0u64)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn var_i4(out: RawPtr, v: U32) unsafe -> Unit {
+  store_u32(out, 0usize, 3u32)
+  store_u32(out, 8usize, v)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn var_bool(out: RawPtr, b: Bool) unsafe -> Unit {
+  store_u32(out, 0usize, 11u32)
+  store_u32(out, 8usize, b ? 4294967295u32 : 0u32)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn var_r8(out: RawPtr, v: F64) unsafe -> Unit {
+  store_u32(out, 0usize, 5u32)
+  store_u64(out, 8usize, f64_bits(v))
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn var_bstr(out: RawPtr, owner: RawPtr, src: RawPtr) unsafe -> Unit {
+  store_u32(out, 0usize, 8u32)
+  let cp = uia_bstr_copy(owner, src)
+  store_u64(out, 8usize, to_u64(int_from_ptr(cp)))
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn var_unknown(out: RawPtr, p: RawPtr) unsafe -> Unit {
+  store_u32(out, 0usize, 13u32)
+  store_u64(out, 8usize, to_u64(int_from_ptr(p)))
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn sa_create(owner: RawPtr, vt: U32, count: U32) unsafe -> RawPtr {
+  let f = ob_ptr(owner, F_SA_CREATE)
+  if uia_is_null(f) { return uia_null() }
+  c_call_ptr(f, vt, 0i32, count)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn sa_put(owner: RawPtr, psa: RawPtr, idx: U32, elem: RawPtr) unsafe -> Bool {
+  let f = ob_ptr(owner, F_SA_PUT)
+  if uia_is_null(f) || uia_is_null(psa) { return false }
+  let idxbuf = heap_alloc(8usize)
+  if uia_is_null(idxbuf) { return false }
+  store_u32(idxbuf, 0usize, idx)
+  let hr = c_call_i32(f, psa, idxbuf, elem)
+  heap_free(idxbuf)
+  hr == 0i32
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn var_array_r8(out: RawPtr, owner: RawPtr, vals: List[F64]) unsafe -> Unit {
+  let psa = sa_create(owner, 5u32, to_u32(vals.len()))
+  if uia_is_null(psa) { return }
+  var i = 0usize
+  while i < vals.len() {
+    let elem = heap_alloc(8usize)
+    if !uia_is_null(elem) {
+      store_u64(elem, 0usize, f64_bits(vals[i]))
+      let _ = sa_put(owner, psa, to_u32(i), elem)
+      heap_free(elem)
+    }
+    i += 1usize
+  }
+  store_u32(out, 0usize, 8197u32)
+  store_u64(out, 8usize, to_u64(int_from_ptr(psa)))
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn var_array_i4(out: RawPtr, owner: RawPtr, vals: List[U32]) unsafe -> Unit {
+  let psa = sa_create(owner, 3u32, to_u32(vals.len()))
+  if uia_is_null(psa) { return }
+  var i = 0usize
+  while i < vals.len() {
+    let elem = heap_alloc(8usize)
+    if !uia_is_null(elem) {
+      store_u32(elem, 0usize, vals[i])
+      let _ = sa_put(owner, psa, to_u32(i), elem)
+      heap_free(elem)
+    }
+    i += 1usize
+  }
+  store_u32(out, 0usize, 8195u32)
+  store_u64(out, 8usize, to_u64(int_from_ptr(psa)))
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_runtime_array(owner: RawPtr, base: RawPtr) unsafe -> RawPtr {
+  var vals: List[U32] = List.empty()
+  vals.push(load_u32(owner, O_OWNER_ID))
+  vals.push(load_u32(base, P_KEY))
+  vals.push(load_u32(base, P_GENERATION))
+  let psa = sa_create(owner, 3u32, 3u32)
+  if uia_is_null(psa) { return psa }
+  var i = 0usize
+  while i < vals.len() {
+    let elem = heap_alloc(8usize)
+    if !uia_is_null(elem) {
+      store_u32(elem, 0usize, vals[i])
+      let _ = sa_put(owner, psa, to_u32(i), elem)
+      heap_free(elem)
+    }
+    i += 1usize
+  }
+  psa
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn toggle_state_of(checked: U32) -> U32 {
+  if checked == 1u32 { return 0u32 }
+  if checked == 2u32 { return 1u32 }
+  2u32
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_large_change(base: RawPtr) unsafe -> F64 {
+  if (load_u32(base, P_FLAGS) & FL_HAS_RANGE) == 0u32 { return 0.0 }
+  let mn = f64_from_bits(load_u64(base, P_MIN))
+  let mx = f64_from_bits(load_u64(base, P_MAX))
+  let st = f64_from_bits(load_u64(base, P_STEP))
+  var large = (mx - mn) / 10.0
+  if large < 0.0 { large = 0.0 }
+  if st > large { large = st }
+  large
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_get_prop(base: RawPtr, prop: I32, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  if uia_is_null(base) { return hr_e_fail() }
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  var_zero(out)
+  let flags = load_u32(base, P_FLAGS)
+  let left = to_i32(load_u32(base, P_LEFT))
+  let top = to_i32(load_u32(base, P_TOP))
+  let width = to_i32(load_u32(base, P_WIDTH))
+  let height = to_i32(load_u32(base, P_HEIGHT))
+  if prop == 30000i32 {
+    let psa = uia_runtime_array(owner, base)
+    if !uia_is_null(psa) {
+      store_u32(out, 0usize, 8195u32)
+      store_u64(out, 8usize, to_u64(int_from_ptr(psa)))
+    }
+    return hr_s_ok()
+  }
+  if prop == 30001i32 {
+    var vals: List[F64] = List.empty()
+    vals.push(to_f64(left))
+    vals.push(to_f64(top))
+    vals.push(to_f64(width))
+    vals.push(to_f64(height))
+    var_array_r8(out, owner, vals)
+    return hr_s_ok()
+  }
+  if prop == 30002i32 {
+    var pid = 0u32
+    let f = ob_ptr(owner, F_GET_PID)
+    if !uia_is_null(f) { pid = c_call_u32(f) }
+    var_i4(out, pid)
+    return hr_s_ok()
+  }
+  if prop == 30003i32 {
+    var_i4(out, load_u32(base, P_CONTROL_TYPE))
+    return hr_s_ok()
+  }
+  if prop == 30004i32 {
+    var_bstr(out, owner, ob_ptr(base, P_LOCALIZED_BSTR))
+    return hr_s_ok()
+  }
+  if prop == 30005i32 {
+    var_bstr(out, owner, ob_ptr(base, P_NAME_BSTR))
+    return hr_s_ok()
+  }
+  if prop == 30006i32 || prop == 30007i32 {
+    var_bstr(out, owner, uia_null())
+    return hr_s_ok()
+  }
+  if prop == 30008i32 {
+    var_bool(out, (flags & FL_FOCUSED) != 0u32)
+    return hr_s_ok()
+  }
+  if prop == 30009i32 {
+    var_bool(out, (flags & FL_FOCUSABLE) != 0u32)
+    return hr_s_ok()
+  }
+  if prop == 30010i32 {
+    var_bool(out, (flags & FL_ENABLED) != 0u32)
+    return hr_s_ok()
+  }
+  if prop == 30011i32 {
+    var_bstr(out, owner, ob_ptr(base, P_AUTO_ID_BSTR))
+    return hr_s_ok()
+  }
+  if prop == 30012i32 {
+    let tmp = uia_bstr_from_string(owner, "SweatElement")
+    var_bstr(out, owner, tmp)
+    uia_bstr_free(owner, tmp)
+    return hr_s_ok()
+  }
+  if prop == 30013i32 {
+    var_bstr(out, owner, ob_ptr(base, P_DESC_BSTR))
+    return hr_s_ok()
+  }
+  if prop == 30014i32 {
+    let cx = to_f64(left) + to_f64(width) / 2.0
+    let cy = to_f64(top) + to_f64(height) / 2.0
+    var vals: List[F64] = List.empty()
+    vals.push(cx)
+    vals.push(cy)
+    var_array_r8(out, owner, vals)
+    return hr_s_ok()
+  }
+  if prop == 30015i32 {
+    var_i4(out, 0u32)
+    return hr_s_ok()
+  }
+  if prop == 30016i32 {
+    var_bool(out, (flags & FL_CONTROL_ELEMENT) != 0u32)
+    return hr_s_ok()
+  }
+  if prop == 30017i32 {
+    var_bool(out, (flags & FL_CONTENT_ELEMENT) != 0u32)
+    return hr_s_ok()
+  }
+  if prop == 30019i32 {
+    var_bool(out, (flags & FL_SECRET) != 0u32)
+    return hr_s_ok()
+  }
+  if prop == 30020i32 {
+    if (flags & FL_IS_ROOT) != 0u32 {
+      var_i4(out, to_u32(load_u64(base, P_HWND)))
+    } else {
+      var_i4(out, 0u32)
+    }
+    return hr_s_ok()
+  }
+  if prop == 30022i32 {
+    var_bool(out, false)
+    return hr_s_ok()
+  }
+  if prop == 30024i32 {
+    let tmp2 = uia_bstr_from_string(owner, "SweatUI")
+    var_bstr(out, owner, tmp2)
+    uia_bstr_free(owner, tmp2)
+    return hr_s_ok()
+  }
+  if prop == 30025i32 {
+    var_bool(out, (flags & FL_REQUIRED) != 0u32)
+    return hr_s_ok()
+  }
+  if prop == 30026i32 {
+    var_bstr(out, owner, uia_null())
+    return hr_s_ok()
+  }
+  if prop == 30135i32 {
+    var_i4(out, load_u32(base, P_LIVE))
+    return hr_s_ok()
+  }
+  if prop == 30045i32 {
+    var_bstr(out, owner, ob_ptr(base, P_VALUE_BSTR))
+    return hr_s_ok()
+  }
+  if prop == 30046i32 {
+    var_bool(out, false)
+    return hr_s_ok()
+  }
+  if prop == 30047i32 {
+    var_r8(out, f64_from_bits(load_u64(base, P_VALUE_NUM)))
+    return hr_s_ok()
+  }
+  if prop == 30048i32 {
+    var_bool(out, (flags & FL_RANGE_READONLY) != 0u32)
+    return hr_s_ok()
+  }
+  if prop == 30049i32 {
+    var_r8(out, f64_from_bits(load_u64(base, P_MIN)))
+    return hr_s_ok()
+  }
+  if prop == 30050i32 {
+    var_r8(out, f64_from_bits(load_u64(base, P_MAX)))
+    return hr_s_ok()
+  }
+  if prop == 30051i32 {
+    var_r8(out, uia_large_change(base))
+    return hr_s_ok()
+  }
+  if prop == 30052i32 {
+    var_r8(out, f64_from_bits(load_u64(base, P_STEP)))
+    return hr_s_ok()
+  }
+  if prop == 30079i32 {
+    var_bool(out, (flags & FL_SELECTED) != 0u32)
+    return hr_s_ok()
+  }
+  if prop == 30080i32 {
+    if !uia_obj_current(base, owner) {
+      var_unknown(out, uia_null())
+      return hr_s_ok()
+    }
+    let pidx = find_entry_by_key(owner, load_u32(base, P_PARENT))
+    if pidx >= 0i32 {
+      let pobj = entry_obj(owner, to_usize(pidx))
+      let _ = uia_addref(pobj)
+      var_unknown(out, pobj)
+    } else {
+      var_unknown(out, uia_null())
+    }
+    return hr_s_ok()
+  }
+  if prop == 30086i32 {
+    var_i4(out, toggle_state_of(load_u32(base, P_CHECKED)))
+    return hr_s_ok()
+  }
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_out_i32(out: RawPtr, v: U32) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u32(out, 0usize, v)
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_out_bool(out: RawPtr, b: Bool) unsafe -> I32 {
+  uia_out_i32(out, b ? 1u32 : 0u32)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_out_f64(out: RawPtr, v: F64) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, f64_bits(v))
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_provider_options(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  // ProviderOptions_ServerSideProvider: provider lives in the app
+  // process that owns the window (value 2, UIAutomationCore.h).
+  uia_out_i32(out, 2u32)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_get_pattern(base: RawPtr, pattern_id: I32, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let patterns = load_u32(base, P_PATTERNS)
+  var ret_off: USize = 0usize
+  var have = true
+  if pattern_id == 10000i32 {
+    if (patterns & PAT_INVOKE) == 0u32 { have = false } else { ret_off = 24usize }
+  } else if pattern_id == 10015i32 {
+    if (patterns & PAT_TOGGLE) == 0u32 { have = false } else { ret_off = 32usize }
+  } else if pattern_id == 10002i32 {
+    if (patterns & PAT_VALUE) == 0u32 { have = false } else { ret_off = 40usize }
+  } else if pattern_id == 10003i32 {
+    if (patterns & PAT_RANGE) == 0u32 { have = false } else { ret_off = 48usize }
+  } else if pattern_id == 10010i32 {
+    if (patterns & UIA_PAT_SELECTIONITEM) == 0u32 { have = false } else { ret_off = 56usize }
+  } else if pattern_id == 10005i32 {
+    if (patterns & UIA_PAT_EXPAND) == 0u32 { have = false } else { ret_off = 64usize }
+  } else if pattern_id == 10004i32 {
+    if (patterns & PAT_SCROLL) == 0u32 { have = false } else { ret_off = 72usize }
+  } else if pattern_id == 10017i32 {
+    if (patterns & UIA_PAT_SCROLLITEM) == 0u32 { have = false } else { ret_off = 80usize }
+  } else if pattern_id == 10001i32 {
+    if (patterns & UIA_PAT_SELECTION) == 0u32 { have = false } else { ret_off = 88usize }
+  } else {
+    have = false
+  }
+  if !have { return hr_s_ok() }
+  store_u64(out, 0usize, to_u64(int_from_ptr(base) + ret_off))
+  let _ = uia_addref(base)
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_host_provider(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let host = ob_ptr(owner, O_HOST_PROVIDER)
+  if uia_is_null(host) { return hr_s_ok() }
+  let _ = com_addref_ptr(host)
+  store_u64(out, 0usize, to_u64(int_from_ptr(host)))
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_navigate(base: RawPtr, dir: I32, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  if !uia_obj_current(base, owner) { return hr_s_ok() }
+  let my_key = load_u32(base, P_KEY)
+  let my_parent = load_u32(base, P_PARENT)
+  let count = to_usize(load_u32(owner, O_ENTRY_COUNT))
+  var target_key = 0u32
+  var have = false
+  if dir == 0i32 {
+    if my_parent != 0u32 {
+      target_key = my_parent
+      have = true
+    }
+  } else if dir == 1i32 {
+    let self_idx = find_entry_by_key(owner, my_key)
+    if self_idx >= 0i32 {
+      var i = to_usize(self_idx) + 1usize
+      while i < count {
+        if entry_u32(owner, i, E_PARENT) == my_parent {
+          target_key = entry_u32(owner, i, E_KEY)
+          have = true
+          break
+        }
+        i += 1usize
+      }
+    }
+  } else if dir == 2i32 {
+    let self_idx = find_entry_by_key(owner, my_key)
+    if self_idx > 0i32 {
+      var i = to_usize(self_idx)
+      while i > 0usize {
+        i -= 1usize
+        if entry_u32(owner, i, E_PARENT) == my_parent {
+          target_key = entry_u32(owner, i, E_KEY)
+          have = true
+          break
+        }
+      }
+    }
+  } else if dir == 3i32 {
+    var i = 0usize
+    while i < count {
+      if entry_u32(owner, i, E_PARENT) == my_key {
+        target_key = entry_u32(owner, i, E_KEY)
+        have = true
+        break
+      }
+      i += 1usize
+    }
+  } else if dir == 4i32 {
+    var i = 0usize
+    while i < count {
+      if entry_u32(owner, i, E_PARENT) == my_key {
+        target_key = entry_u32(owner, i, E_KEY)
+        have = true
+      }
+      i += 1usize
+    }
+  }
+  if !have { return hr_s_ok() }
+  let tidx = find_entry_by_key(owner, target_key)
+  if tidx < 0i32 { return hr_s_ok() }
+  let t = to_usize(tidx)
+  if entry_u32(owner, t, E_ALIVE) != 1u32 { return hr_s_ok() }
+  let tobj = entry_obj(owner, t)
+  if uia_is_null(tobj) { return hr_s_ok() }
+  let _ = uia_addref(tobj)
+  store_u64(out, 0usize, to_u64(int_from_ptr(tobj) + 8usize))
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_get_runtime_id(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let psa = uia_runtime_array(owner, base)
+  store_u64(out, 0usize, to_u64(int_from_ptr(psa)))
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_bounding_rect(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  let left = to_f64(to_i32(load_u32(base, P_LEFT)))
+  let top = to_f64(to_i32(load_u32(base, P_TOP)))
+  let width = to_f64(to_i32(load_u32(base, P_WIDTH)))
+  let height = to_f64(to_i32(load_u32(base, P_HEIGHT)))
+  store_u64(out, 0usize, f64_bits(left))
+  store_u64(out, 8usize, f64_bits(top))
+  store_u64(out, 16usize, f64_bits(width))
+  store_u64(out, 24usize, f64_bits(height))
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_embedded_roots(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let psa = sa_create(owner, 13u32, 0u32)
+  store_u64(out, 0usize, to_u64(int_from_ptr(psa)))
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_set_focus(base: RawPtr) unsafe -> I32 {
+  let flags = load_u32(base, P_FLAGS)
+  if (flags & FL_FOCUSABLE) == 0u32 { return hr_e_fail() }
+  uia_queue_or_hr(base, ROUTE_FOCUS, uia_null())
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_fragment_root(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  if !uia_obj_current(base, owner) { return hr_s_ok() }
+  let root = ob_ptr(owner, O_ROOT_OBJ)
+  if uia_is_null(root) { return hr_s_ok() }
+  let _ = uia_addref(root)
+  store_u64(out, 0usize, to_u64(int_from_ptr(root) + 16usize))
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_from_point(base: RawPtr, x: F64, y: F64, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  if !uia_obj_current(base, owner) { return hr_s_ok() }
+  let count = to_usize(load_u32(owner, O_ENTRY_COUNT))
+  var best = -1i32
+  var best_depth = 0u32
+  var i = 0usize
+  while i < count {
+    if entry_u32(owner, i, E_ALIVE) == 1u32 {
+      let obj = entry_obj(owner, i)
+      if !uia_is_null(obj) {
+        let l = to_f64(to_i32(load_u32(obj, P_LEFT)))
+        let t = to_f64(to_i32(load_u32(obj, P_TOP)))
+        let r = l + to_f64(to_i32(load_u32(obj, P_WIDTH)))
+        let b = t + to_f64(to_i32(load_u32(obj, P_HEIGHT)))
+        if x >= l && x < r && y >= t && y < b {
+          let d = entry_u32(owner, i, E_DEPTH)
+          if best < 0i32 || d >= best_depth {
+            best = to_i32(i)
+            best_depth = d
+          }
+        }
+      }
+    }
+    i += 1usize
+  }
+  var tobj = ob_ptr(owner, O_ROOT_OBJ)
+  if best >= 0i32 { tobj = entry_obj(owner, to_usize(best)) }
+  if !uia_is_null(tobj) {
+    let _ = uia_addref(tobj)
+    store_u64(out, 0usize, to_u64(int_from_ptr(tobj) + 8usize))
+  }
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_root_get_focus(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  if !uia_obj_current(base, owner) { return hr_s_ok() }
+  let count = to_usize(load_u32(owner, O_ENTRY_COUNT))
+  var i = 0usize
+  while i < count {
+    if entry_u32(owner, i, E_ALIVE) == 1u32 {
+      let obj = entry_obj(owner, i)
+      if !uia_is_null(obj) && (load_u32(obj, P_FLAGS) & FL_FOCUSED) != 0u32 {
+        let _ = uia_addref(obj)
+        store_u64(out, 0usize, to_u64(int_from_ptr(obj) + 8usize))
+        return hr_s_ok()
+      }
+    }
+    i += 1usize
+  }
+  hr_s_ok()
+}
+
+// ---------------------------------------------------------------------
+// Pattern method implementations.
+// ---------------------------------------------------------------------
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_toggle_state(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  uia_out_i32(out, toggle_state_of(load_u32(base, P_CHECKED)))
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_value_set(base: RawPtr, val: RawPtr) unsafe -> I32 {
+  if uia_is_null(val) { return hr_e_invalidarg() }
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let cp = uia_bstr_copy(owner, val)
+  uia_queue_or_hr(base, ROUTE_SET_VALUE, cp)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_value_get(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let cp = uia_bstr_copy(owner, ob_ptr(base, P_VALUE_BSTR))
+  store_u64(out, 0usize, to_u64(int_from_ptr(cp)))
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_range_set(base: RawPtr, v: F64) unsafe -> I32 {
+  if v != v { return hr_e_invalidarg() }
+  let d = v - v
+  if d != 0.0 { return hr_e_invalidarg() }
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let text = "{v}"
+  let b = uia_bstr_from_string(owner, text)
+  uia_queue_or_hr(base, ROUTE_SET_VALUE, b)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_sel_queue(base: RawPtr, what: String) unsafe -> I32 {
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let b = uia_bstr_from_string(owner, what)
+  uia_queue_or_hr(base, ROUTE_UIA_SELECT, b)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_sel_container(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  if !uia_obj_current(base, owner) { return hr_s_ok() }
+  let pidx = find_entry_by_key(owner, load_u32(base, P_PARENT))
+  if pidx < 0i32 { return hr_s_ok() }
+  let pobj = entry_obj(owner, to_usize(pidx))
+  if uia_is_null(pobj) { return hr_s_ok() }
+  let _ = uia_addref(pobj)
+  store_u64(out, 0usize, to_u64(int_from_ptr(pobj)))
+  hr_s_ok()
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_expand_impl(base: RawPtr, want_expanded: Bool) unsafe -> I32 {
+  let expanded = (load_u32(base, P_FLAGS) & FL_EXPANDED) != 0u32
+  if want_expanded == expanded { return hr_s_ok() }
+  uia_queue_or_hr(base, want_expanded ? ROUTE_UIA_EXPAND : ROUTE_UIA_COLLAPSE, uia_null())
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_expand_state(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  let flags = load_u32(base, P_FLAGS)
+  var state = 0u32
+  // An explicitly expanded container can temporarily have no visible
+  // children. It still accepts Collapse, so it is not a leaf.
+  if (flags & FL_EXPANDED) != 0u32 { state = 1u32 }
+  else if (flags & FL_HAS_CHILDREN) == 0u32 { state = 3u32 }
+  uia_out_i32(out, state)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_scroll_percent(base: RawPtr, vertical: Bool) unsafe -> F64 {
+  let flags = load_u32(base, P_FLAGS)
+  var scrollable = (flags & FL_SCROLL_V) != 0u32
+  if !vertical { scrollable = (flags & FL_SCROLL_H) != 0u32 }
+  if !scrollable { return -1.0 }
+  if (flags & FL_HAS_RANGE) == 0u32 { return 0.0 }
+  let mn = f64_from_bits(load_u64(base, P_MIN))
+  let mx = f64_from_bits(load_u64(base, P_MAX))
+  let v = f64_from_bits(load_u64(base, P_VALUE_NUM))
+  if mx <= mn { return 0.0 }
+  var pct = (v - mn) / (mx - mn) * 100.0
+  if pct != pct { return 0.0 }
+  if pct < 0.0 { pct = 0.0 }
+  if pct > 100.0 { pct = 100.0 }
+  pct
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_scroll_view_size(base: RawPtr, vertical: Bool) unsafe -> F64 {
+  let flags = load_u32(base, P_FLAGS)
+  var scrollable = (flags & FL_SCROLL_V) != 0u32
+  if !vertical { scrollable = (flags & FL_SCROLL_H) != 0u32 }
+  if scrollable { 100.0 } else { 0.0 }
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_scroll_impl(base: RawPtr, h: I32, v: I32) unsafe -> I32 {
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let text = "{h},{v}"
+  let b = uia_bstr_from_string(owner, text)
+  uia_queue_or_hr(base, ROUTE_UIA_SCROLL, b)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_scroll_pct_impl(base: RawPtr, h: F64, v: F64) unsafe -> I32 {
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  let text = "percent:{h},{v}"
+  let b = uia_bstr_from_string(owner, text)
+  uia_queue_or_hr(base, ROUTE_UIA_SCROLL, b)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_selection_get(base: RawPtr, out: RawPtr) unsafe -> I32 {
+  if uia_is_null(out) { return hr_e_pointer() }
+  store_u64(out, 0usize, 0u64)
+  let owner = uia_owner_of(base)
+  if uia_is_null(owner) { return hr_e_fail() }
+  if !uia_obj_current(base, owner) { return hr_s_ok() }
+  let my_key = load_u32(base, P_KEY)
+  let count = to_usize(load_u32(owner, O_ENTRY_COUNT))
+  var sel_count = 0u32
+  var i = 0usize
+  while i < count {
+    if entry_u32(owner, i, E_PARENT) == my_key && entry_u32(owner, i, E_ALIVE) == 1u32 {
+      let obj = entry_obj(owner, i)
+      if !uia_is_null(obj) && (load_u32(obj, P_FLAGS) & FL_SELECTED) != 0u32 { sel_count += 1u32 }
+    }
+    i += 1usize
+  }
+  let psa = sa_create(owner, 13u32, sel_count)
+  if uia_is_null(psa) { return hr_s_ok() }
+  if sel_count > 0u32 {
+    let access_fn = ob_ptr(owner, F_SA_ACCESS)
+    let unaccess_fn = ob_ptr(owner, F_SA_UNACCESS)
+    if !uia_is_null(access_fn) {
+      let holder = heap_alloc(8usize)
+      if !uia_is_null(holder) {
+        let hr = c_call_i32(access_fn, psa, holder)
+        if hr == 0i32 {
+          let pdata = ptr_from_int(to_usize(load_u64(holder, 0usize)))
+          var n = 0usize
+          var j = 0usize
+          while j < count {
+            if entry_u32(owner, j, E_PARENT) == my_key && entry_u32(owner, j, E_ALIVE) == 1u32 {
+              let obj2 = entry_obj(owner, j)
+              if !uia_is_null(obj2) && (load_u32(obj2, P_FLAGS) & FL_SELECTED) != 0u32 {
+                let _ = uia_addref(obj2)
+                store_u64(pdata, n * 8usize, to_u64(int_from_ptr(obj2)))
+                n += 1usize
+              }
+            }
+            j += 1usize
+          }
+          if !uia_is_null(unaccess_fn) { c_call_void(unaccess_fn, psa) }
+        }
+        heap_free(holder)
+      }
+    }
+  }
+  store_u64(out, 0usize, to_u64(int_from_ptr(psa)))
+  hr_s_ok()
+}
+
+// ---------------------------------------------------------------------
+// Event raising (only when a UIA client is listening).
+// ---------------------------------------------------------------------
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_clients_listening(owner: RawPtr) unsafe -> Bool {
+  let f = ob_ptr(owner, F_CLIENTS_LISTENING)
+  if uia_is_null(f) { return false }
+  c_call_i32(f) != 0i32
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_make_var_i4(owner: RawPtr, v: U32) unsafe -> RawPtr {
+  let buf = uia_alloc_zeroed(24usize)
+  if !uia_is_null(buf) { var_i4(buf, v) }
+  buf
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_make_var_bool(owner: RawPtr, b: Bool) unsafe -> RawPtr {
+  let buf = uia_alloc_zeroed(24usize)
+  if !uia_is_null(buf) { var_bool(buf, b) }
+  buf
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_make_var_r8(owner: RawPtr, v: F64) unsafe -> RawPtr {
+  let buf = uia_alloc_zeroed(24usize)
+  if !uia_is_null(buf) { var_r8(buf, v) }
+  buf
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_make_var_bstr(owner: RawPtr, src: RawPtr) unsafe -> RawPtr {
+  let buf = uia_alloc_zeroed(24usize)
+  if !uia_is_null(buf) { var_bstr(buf, owner, src) }
+  buf
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_free_var(owner: RawPtr, buf: RawPtr) unsafe -> Unit {
+  if uia_is_null(buf) { return }
+  if load_u32(buf, 0usize) == 8u32 {
+    uia_bstr_free(owner, ptr_from_int(to_usize(load_u64(buf, 8usize))))
+  }
+  heap_free(buf)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_raise_prop(owner: RawPtr, base: RawPtr, prop: I32, oldv: RawPtr, newv: RawPtr) unsafe -> Unit {
+  if !uia_clients_listening(owner) { return }
+  let f = ob_ptr(owner, F_RAISE_PROP)
+  if uia_is_null(f) || uia_is_null(base) || uia_is_null(oldv) || uia_is_null(newv) { return }
+  let _ = c_call_i32(f, base, prop, oldv, newv)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_raise_structure(owner: RawPtr, base: RawPtr, change: I32, runtime_ids: List[U32]) unsafe -> Unit {
+  if uia_is_null(base) || !uia_clients_listening(owner) { return }
+  let f = ob_ptr(owner, F_RAISE_STRUCTURE)
+  if uia_is_null(f) { return }
+  if runtime_ids.len() == 0usize {
+    let _ = c_call_i32(f, base, change, uia_null(), 0i32)
+    return
+  }
+  let buf = heap_alloc(runtime_ids.len() * 4usize)
+  if uia_is_null(buf) { return }
+  var i = 0usize
+  while i < runtime_ids.len() {
+    store_u32(buf, i * 4usize, runtime_ids[i])
+    i += 1usize
+  }
+  let _ = c_call_i32(f, base, change, buf, to_i32(runtime_ids.len()))
+  heap_free(buf)
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_raise_focus(owner: RawPtr, base: RawPtr) unsafe -> Unit {
+  if uia_is_null(base) || !uia_clients_listening(owner) { return }
+  let f = ob_ptr(owner, F_RAISE_EVENT)
+  if uia_is_null(f) { return }
+  let _ = c_call_i32(f, base, UIA_FOCUS_CHANGED_EVENT)
+}
+
+// ---------------------------------------------------------------------
+// Register / update / dispose / drain / WM_GETOBJECT.
+// ---------------------------------------------------------------------
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_register_impl(inout host: UiaNativeHost, hwnd: U64, nodes: List[UiaNativeNode], generation: U32) unsafe -> U32 {
+  if hwnd == 0u64 { return UIA_ERR_NATIVE_FAILED }
+  if host.block == 0u64 {
+    let nb = uia_owner_alloc()
+    if uia_is_null(nb) { return UIA_ERR_NATIVE_FAILED }
+    host.block = to_u64(int_from_ptr(nb))
+  }
+  let owner = ptr_from_int(to_usize(host.block))
+  if !uia_owner_magic_ok(owner) { return UIA_ERR_NATIVE_FAILED }
+  if load_u32(owner, O_REGISTERED) == 1u32 {
+    if load_u64(owner, O_HWND) == hwnd {
+      return uia_update_impl(inout host, nodes, generation)
+    }
+    let _ = uia_dispose_impl(inout host)
+    if load_u32(owner, O_REGISTERED) == 1u32 { return UIA_ERR_UNSUPPORTED }
+  }
+  if !uia_load_api(owner) { return UIA_ERR_NATIVE_UNAVAILABLE }
+  if !uia_build_vtables(owner) { return UIA_ERR_NATIVE_FAILED }
+  let vis = uia_visible_nodes(nodes)
+  if vis.len() > UIA_NATIVE_MAX_NODES { return UIA_ERR_TOO_MANY_NODES }
+  var com_inited_here = false
+  if load_u32(owner, O_COM_INITIALIZED) == 0u32 {
+    let co_init = ob_ptr(owner, F_CO_INIT)
+    let hr = c_call_i32(co_init, uia_null(), COINIT_APARTMENTTHREADED)
+    if hr == hr_rpc_changed_mode() { return UIA_ERR_UNSUPPORTED }
+    if hr != 0i32 && hr != 1i32 { return UIA_ERR_NATIVE_FAILED }
+    store_u32(owner, O_COM_INITIALIZED, 1u32)
+    com_inited_here = true
+  }
+  let host_fn = ob_ptr(owner, F_UIA_HOST)
+  // UiaHostProviderFromHwnd returns an HRESULT and writes the COM pointer.
+  var hostprov = uia_null()
+  let host_hr = c_call_i32(host_fn, ptr_from_int(to_usize(hwnd)), addr_of(hostprov))
+  if host_hr < 0i32 || uia_is_null(hostprov) {
+    if com_inited_here {
+      let uninit = ob_ptr(owner, F_CO_UNINIT)
+      c_call_void(uninit)
+      store_u32(owner, O_COM_INITIALIZED, 0u32)
+    }
+    return UIA_ERR_NATIVE_UNAVAILABLE
+  }
+  store_u64(owner, O_HOST_PROVIDER, to_u64(int_from_ptr(hostprov)))
+  store_u64(owner, O_HWND, hwnd)
+  if !uia_build_objects(owner, vis, generation) {
+    let _ = uia_retire_all(owner)
+    let _ = com_release_ptr(hostprov)
+    store_u64(owner, O_HOST_PROVIDER, 0u64)
+    store_u64(owner, O_HWND, 0u64)
+    if com_inited_here {
+      let uninit2 = ob_ptr(owner, F_CO_UNINIT)
+      c_call_void(uninit2)
+      store_u32(owner, O_COM_INITIALIZED, 0u32)
+    }
+    return UIA_ERR_NATIVE_FAILED
+  }
+  store_u32(owner, X_THREAD_ID, uia_current_tid(owner))
+  store_u32(owner, O_REGISTERED, 1u32)
+  store_u32(owner, O_DISPOSED, 0u32)
+  UIA_ERR_OK
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_update_impl(inout host: UiaNativeHost, nodes: List[UiaNativeNode], generation: U32) unsafe -> U32 {
+  if host.block == 0u64 { return UIA_ERR_NATIVE_UNAVAILABLE }
+  let owner = ptr_from_int(to_usize(host.block))
+  if !uia_owner_magic_ok(owner) { return UIA_ERR_NATIVE_FAILED }
+  if load_u32(owner, O_REGISTERED) != 1u32 { return UIA_ERR_NATIVE_UNAVAILABLE }
+  if !uia_on_owner_thread(owner) { return UIA_ERR_UNSUPPORTED }
+  let vis = uia_visible_nodes(nodes)
+  if vis.len() > UIA_NATIVE_MAX_NODES { return UIA_ERR_TOO_MANY_NODES }
+  let listening = uia_clients_listening(owner)
+  let old_count = to_usize(load_u32(owner, O_ENTRY_COUNT))
+  let old_gen = load_u32(owner, O_GENERATION)
+  let owner_id = load_u32(owner, O_OWNER_ID)
+  var old_keys: List[U32] = List.empty()
+  var old_parents: List[U32] = List.empty()
+  var old_objs: List[U64] = List.empty()
+  var old_focus_key = 0u32
+  var oi = 0usize
+  while oi < old_count {
+    let okey = entry_u32(owner, oi, E_KEY)
+    old_keys.push(okey)
+    old_parents.push(entry_u32(owner, oi, E_PARENT))
+    let oobj = entry_obj(owner, oi)
+    old_objs.push(to_u64(int_from_ptr(oobj)))
+    if !uia_is_null(oobj) && entry_u32(owner, oi, E_ALIVE) == 1u32 && (load_u32(oobj, P_FLAGS) & FL_FOCUSED) != 0u32 {
+      old_focus_key = okey
+    }
+    oi += 1usize
+  }
+  var added = 0u32
+  var removed = 0u32
+  var new_focus_key = 0u32
+  var ni = 0usize
+  while ni < vis.len() {
+    let node = vis[ni]
+    if node.focused { new_focus_key = node.key }
+    var old_idx = -1i32
+    var k = 0usize
+    while k < old_keys.len() {
+      if old_keys[k] == node.key { old_idx = to_i32(k) }
+      k += 1usize
+    }
+    if old_idx < 0i32 {
+      added += 1u32
+    } else {
+      let oobj2 = ptr_from_int(to_usize(old_objs[to_usize(old_idx)]))
+      if listening && !uia_is_null(oobj2) {
+        uia_raise_node_changes(owner, oobj2, node)
+      }
+    }
+    ni += 1usize
+  }
+  var ri = 0usize
+  while ri < old_keys.len() {
+    var present = false
+    var m = 0usize
+    while m < vis.len() {
+      if vis[m].key == old_keys[ri] { present = true }
+      m += 1usize
+    }
+    if !present {
+      removed += 1u32
+      if listening {
+        var parent_obj = ob_ptr(owner, O_ROOT_OBJ)
+        var q = 0usize
+        while q < old_keys.len() {
+          if old_keys[q] == old_parents[ri] {
+            parent_obj = ptr_from_int(to_usize(old_objs[q]))
+          }
+          q += 1usize
+        }
+        var rids: List[U32] = List.empty()
+        rids.push(owner_id)
+        rids.push(old_keys[ri])
+        rids.push(old_gen)
+        uia_raise_structure(owner, parent_obj, 1i32, rids)
+      }
+    }
+    ri += 1usize
+  }
+  let _ = uia_retire_all(owner)
+  if !uia_build_objects(owner, vis, generation) {
+    // Retire the partially built new tree so a later update/dispose
+    // cannot observe half-built entries; the registration stays
+    // alive with an empty tree (root null) until the next update.
+    let _ = uia_retire_all(owner)
+    return UIA_ERR_NATIVE_FAILED
+  }
+  if listening {
+    if added > 0u32 || removed > 0u32 {
+      let root = ob_ptr(owner, O_ROOT_OBJ)
+      let empty_ids: List[U32] = List.empty()
+      uia_raise_structure(owner, root, 2i32, empty_ids)
+      var ai = 0usize
+      while ai < vis.len() {
+        let anode = vis[ai]
+        var was_old = false
+        var w = 0usize
+        while w < old_keys.len() {
+          if old_keys[w] == anode.key { was_old = true }
+          w += 1usize
+        }
+        if !was_old && anode.parent != 0u32 {
+          let pidx = find_entry_by_key(owner, anode.parent)
+          if pidx >= 0i32 {
+            uia_raise_structure(owner, entry_obj(owner, to_usize(pidx)), 0i32, empty_ids)
+          }
+        }
+        ai += 1usize
+      }
+    }
+    if new_focus_key != 0u32 && new_focus_key != old_focus_key {
+      let fidx = find_entry_by_key(owner, new_focus_key)
+      if fidx >= 0i32 { uia_raise_focus(owner, entry_obj(owner, to_usize(fidx))) }
+    }
+  }
+  UIA_ERR_OK
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_raise_node_changes(owner: RawPtr, old_obj: RawPtr, node: UiaNativeNode) unsafe -> Unit {
+  let old_name = uia_bstr_to_string(ob_ptr(old_obj, P_NAME_BSTR))
+  if old_name != node.name {
+    let ov = uia_make_var_bstr(owner, ob_ptr(old_obj, P_NAME_BSTR))
+    let nv_src = uia_bstr_from_string(owner, node.name)
+    let nv = uia_make_var_bstr(owner, nv_src)
+    uia_raise_prop(owner, old_obj, 30005i32, ov, nv)
+    uia_free_var(owner, ov)
+    uia_free_var(owner, nv)
+    uia_bstr_free(owner, nv_src)
+  }
+  let old_desc = uia_bstr_to_string(ob_ptr(old_obj, P_DESC_BSTR))
+  if old_desc != node.description {
+    let ov2 = uia_make_var_bstr(owner, ob_ptr(old_obj, P_DESC_BSTR))
+    let nv_src2 = uia_bstr_from_string(owner, node.description)
+    let nv2 = uia_make_var_bstr(owner, nv_src2)
+    uia_raise_prop(owner, old_obj, 30013i32, ov2, nv2)
+    uia_free_var(owner, ov2)
+    uia_free_var(owner, nv2)
+    uia_bstr_free(owner, nv_src2)
+  }
+  let new_value_text = uia_node_value_string(node)
+  let old_value_text = uia_bstr_to_string(ob_ptr(old_obj, P_VALUE_BSTR))
+  let patterns = load_u32(old_obj, P_PATTERNS)
+  if (patterns & PAT_VALUE) != 0u32 && old_value_text != new_value_text {
+    let ov3 = uia_make_var_bstr(owner, ob_ptr(old_obj, P_VALUE_BSTR))
+    let nv_src3 = uia_bstr_from_string(owner, new_value_text)
+    let nv3 = uia_make_var_bstr(owner, nv_src3)
+    uia_raise_prop(owner, old_obj, 30045i32, ov3, nv3)
+    uia_free_var(owner, ov3)
+    uia_free_var(owner, nv3)
+    uia_bstr_free(owner, nv_src3)
+  }
+  if toggle_state_of(load_u32(old_obj, P_CHECKED)) != toggle_state_of(node.checked_state) {
+    let ov4 = uia_make_var_i4(owner, toggle_state_of(load_u32(old_obj, P_CHECKED)))
+    let nv4 = uia_make_var_i4(owner, toggle_state_of(node.checked_state))
+    uia_raise_prop(owner, old_obj, 30086i32, ov4, nv4)
+    uia_free_var(owner, ov4)
+    uia_free_var(owner, nv4)
+  }
+  let old_enabled = (load_u32(old_obj, P_FLAGS) & FL_ENABLED) != 0u32
+  if old_enabled != node.enabled {
+    let ov5 = uia_make_var_bool(owner, old_enabled)
+    let nv5 = uia_make_var_bool(owner, node.enabled)
+    uia_raise_prop(owner, old_obj, 30010i32, ov5, nv5)
+    uia_free_var(owner, ov5)
+    uia_free_var(owner, nv5)
+  }
+  let old_focused = (load_u32(old_obj, P_FLAGS) & FL_FOCUSED) != 0u32
+  if old_focused != node.focused {
+    let ov6 = uia_make_var_bool(owner, old_focused)
+    let nv6 = uia_make_var_bool(owner, node.focused)
+    uia_raise_prop(owner, old_obj, 30008i32, ov6, nv6)
+    uia_free_var(owner, ov6)
+    uia_free_var(owner, nv6)
+  }
+  if (patterns & PAT_RANGE) != 0u32 {
+    let old_num = f64_from_bits(load_u64(old_obj, P_VALUE_NUM))
+    if old_num != node.value_num {
+      let ov7 = uia_make_var_r8(owner, old_num)
+      let nv7 = uia_make_var_r8(owner, node.value_num)
+      uia_raise_prop(owner, old_obj, 30047i32, ov7, nv7)
+      uia_free_var(owner, ov7)
+      uia_free_var(owner, nv7)
+    }
+  }
+  if (patterns & UIA_PAT_SELECTIONITEM) != 0u32 {
+    let old_sel = (load_u32(old_obj, P_FLAGS) & FL_SELECTED) != 0u32
+    if old_sel != node.selected {
+      let ov8 = uia_make_var_bool(owner, old_sel)
+      let nv8 = uia_make_var_bool(owner, node.selected)
+      uia_raise_prop(owner, old_obj, 30079i32, ov8, nv8)
+      uia_free_var(owner, ov8)
+      uia_free_var(owner, nv8)
+    }
+  }
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_dispose_impl(inout host: UiaNativeHost) unsafe -> U32 {
+  if host.block == 0u64 { return 0u32 }
+  let owner = ptr_from_int(to_usize(host.block))
+  if !uia_owner_magic_ok(owner) { return 0u32 }
+  if load_u32(owner, O_REGISTERED) != 1u32 { return 0u32 }
+  if !uia_on_owner_thread(owner) { return 0u32 }
+  let hwnd = load_u64(owner, O_HWND)
+  let ret_fn = ob_ptr(owner, F_UIA_RETURN)
+  if !uia_is_null(ret_fn) {
+    let _ = c_call_i64(ret_fn, ptr_from_int(to_usize(hwnd)), 0i64, 0i64, uia_null())
+  }
+  let removed = uia_retire_all(owner)
+  uia_pending_clear(owner)
+  let hostprov = ob_ptr(owner, O_HOST_PROVIDER)
+  if !uia_is_null(hostprov) { let _ = com_release_ptr(hostprov) }
+  store_u64(owner, O_HOST_PROVIDER, 0u64)
+  store_u64(owner, O_HWND, 0u64)
+  store_u32(owner, O_REGISTERED, 0u32)
+  store_u32(owner, O_DISPOSED, 1u32)
+  store_u32(owner, X_THREAD_ID, 0u32)
+  if load_u32(owner, O_COM_INITIALIZED) == 1u32 {
+    let uninit = ob_ptr(owner, F_CO_UNINIT)
+    if !uia_is_null(uninit) { c_call_void(uninit) }
+    store_u32(owner, O_COM_INITIALIZED, 0u32)
+  }
+  removed
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_drain_impl(inout host: UiaNativeHost) unsafe -> List[RoutedMessage] {
+  var out: List[RoutedMessage] = List.empty()
+  if host.block == 0u64 { return out }
+  let owner = ptr_from_int(to_usize(host.block))
+  if !uia_owner_magic_ok(owner) { return out }
+  if !uia_on_owner_thread(owner) { return out }
+  let pend = ob_ptr(owner, O_PENDING_BLOCK)
+  if uia_is_null(pend) { return out }
+  var count = load_u32(owner, O_PENDING_COUNT)
+  var head = load_u32(owner, O_PENDING_HEAD)
+  while count > 0u32 {
+    let soff = to_usize(head) * PENDING_SLOT_SIZE
+    let vb = ptr_from_int(to_usize(load_u64(pend, soff + 16usize)))
+    var value = ""
+    if !uia_is_null(vb) { value = uia_bstr_to_string(vb) }
+    out.push(RoutedMessage(
+      err: 0u32,
+      kind: load_u32(pend, soff),
+      key: load_u32(pend, soff + 4usize),
+      action: load_u32(pend, soff + 8usize),
+      value: value,
+      generation: load_u32(pend, soff + 12usize)
+    ))
+    uia_bstr_free(owner, vb)
+    store_u64(pend, soff + 16usize, 0u64)
+    head += 1u32
+    if head >= PENDING_CAP { head = 0u32 }
+    count -= 1u32
+  }
+  store_u32(owner, O_PENDING_HEAD, head)
+  store_u32(owner, O_PENDING_COUNT, 0u32)
+  out
+}
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn uia_getobject_impl(inout host: UiaNativeHost, hwnd: U64, msg: U32, wparam: U64, lparam: I64) unsafe -> UiaGetObjectResult {
+  var not_handled = UiaGetObjectResult(handled: false, result: 0i64)
+  if msg != WM_GETOBJECT_MSG { return not_handled }
+  if to_i32(lparam) != UIA_ROOT_OBJECT_ID { return not_handled }
+  if host.block == 0u64 { return not_handled }
+  let owner = ptr_from_int(to_usize(host.block))
+  if !uia_owner_magic_ok(owner) { return not_handled }
+  if load_u32(owner, O_REGISTERED) != 1u32 { return not_handled }
+  if !uia_on_owner_thread(owner) { return not_handled }
+  if load_u64(owner, O_HWND) != hwnd { return not_handled }
+  let root = ob_ptr(owner, O_ROOT_OBJ)
+  if uia_is_null(root) { return not_handled }
+  let f = ob_ptr(owner, F_UIA_RETURN)
+  if uia_is_null(f) { return not_handled }
+  let res = c_call_i64(f, ptr_from_int(to_usize(hwnd)), wparam, lparam, root)
+  UiaGetObjectResult(handled: true, result: res)
+}
+
+// ---------------------------------------------------------------------
+// COM callback entry points. These plain functions are installed in
+// vtables via fn_addr; each adjusts `this` to the object base and
+// delegates to an unsafe implementation above. Signatures follow the
+// MS x64 COM ABI (this in RCX, scalar/ptr args in RDX/R8/R9/stack,
+// doubles in XMM by position, HRESULT in EAX).
+// ---------------------------------------------------------------------
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_simple(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 0usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_fragment(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 8usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_root(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 16usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_invoke(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 24usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_toggle(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 32usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_value(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 40usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_range(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 48usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_selitem(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 56usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_expand(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 64usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_scroll(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 72usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_scrollitem(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 80usize) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_qi_selection(this: RawPtr, riid: RawPtr, ppv: RawPtr) -> I32 { unsafe { uia_qi_impl(this, riid, ppv, 88usize) } }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_simple(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 0usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_fragment(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 8usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_root(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 16usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_invoke(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 24usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_toggle(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 32usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_value(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 40usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_range(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 48usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_selitem(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 56usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_expand(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 64usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_scroll(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 72usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_scrollitem(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 80usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_addref_selection(this: RawPtr) -> U32 { unsafe { uia_addref(uia_base_of(this, 88usize)) } }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_simple(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 0usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_fragment(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 8usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_root(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 16usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_invoke(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 24usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_toggle(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 32usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_value(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 40usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_range(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 48usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_selitem(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 56usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_expand(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 64usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_scroll(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 72usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_scrollitem(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 80usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_rel_selection(this: RawPtr) -> U32 { unsafe { uia_release(uia_base_of(this, 88usize)) } }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_provider_options(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_provider_options(uia_base_of(this, 0usize), out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_get_pattern(this: RawPtr, pattern_id: I32, out: RawPtr) -> I32 { unsafe { uia_get_pattern(uia_base_of(this, 0usize), pattern_id, out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_get_prop(this: RawPtr, prop: I32, out: RawPtr) -> I32 { unsafe { uia_get_prop(uia_base_of(this, 0usize), prop, out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_host_provider(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_host_provider(uia_base_of(this, 0usize), out) } }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_navigate(this: RawPtr, dir: I32, out: RawPtr) -> I32 { unsafe { uia_navigate(uia_base_of(this, 8usize), dir, out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_get_runtime_id(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_get_runtime_id(uia_base_of(this, 8usize), out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_bounding_rect(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_bounding_rect(uia_base_of(this, 8usize), out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_embedded_roots(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_embedded_roots(uia_base_of(this, 8usize), out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_set_focus(this: RawPtr) -> I32 { unsafe { uia_set_focus(uia_base_of(this, 8usize)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_fragment_root(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_fragment_root(uia_base_of(this, 8usize), out) } }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_from_point(this: RawPtr, x: F64, y: F64, out: RawPtr) -> I32 { unsafe { uia_from_point(uia_base_of(this, 16usize), x, y, out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_root_get_focus(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_root_get_focus(uia_base_of(this, 16usize), out) } }
+
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_invoke(this: RawPtr) -> I32 { unsafe { uia_queue_or_hr(uia_base_of(this, 24usize), ROUTE_INVOKE, uia_null()) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_toggle(this: RawPtr) -> I32 { unsafe { uia_queue_or_hr(uia_base_of(this, 32usize), ROUTE_TOGGLE, uia_null()) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_toggle_state(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_toggle_state(uia_base_of(this, 32usize), out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_value_set(this: RawPtr, val: RawPtr) -> I32 { unsafe { uia_value_set(uia_base_of(this, 40usize), val) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_value_get(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_value_get(uia_base_of(this, 40usize), out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_value_readonly(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_bool(out, false) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_range_set(this: RawPtr, v: F64) -> I32 { unsafe { uia_range_set(uia_base_of(this, 48usize), v) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_range_value(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_f64(out, f64_from_bits(load_u64(uia_base_of(this, 48usize), P_VALUE_NUM))) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_range_readonly(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_bool(out, (load_u32(uia_base_of(this, 48usize), P_FLAGS) & FL_RANGE_READONLY) != 0u32) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_range_max(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_f64(out, f64_from_bits(load_u64(uia_base_of(this, 48usize), P_MAX))) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_range_min(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_f64(out, f64_from_bits(load_u64(uia_base_of(this, 48usize), P_MIN))) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_range_large(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_f64(out, uia_large_change(uia_base_of(this, 48usize))) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_range_small(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_f64(out, f64_from_bits(load_u64(uia_base_of(this, 48usize), P_STEP))) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_sel_select(this: RawPtr) -> I32 { unsafe { uia_sel_queue(uia_base_of(this, 56usize), "select") } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_sel_add(this: RawPtr) -> I32 { unsafe { uia_sel_queue(uia_base_of(this, 56usize), "add") } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_sel_remove(this: RawPtr) -> I32 { unsafe { uia_sel_queue(uia_base_of(this, 56usize), "remove") } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_sel_isselected(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_bool(out, (load_u32(uia_base_of(this, 56usize), P_FLAGS) & FL_SELECTED) != 0u32) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_sel_container(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_sel_container(uia_base_of(this, 56usize), out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_expand(this: RawPtr) -> I32 { unsafe { uia_expand_impl(uia_base_of(this, 64usize), true) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_collapse(this: RawPtr) -> I32 { unsafe { uia_expand_impl(uia_base_of(this, 64usize), false) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_expand_state(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_expand_state(uia_base_of(this, 64usize), out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_scroll(this: RawPtr, h: I32, v: I32) -> I32 { unsafe { uia_scroll_impl(uia_base_of(this, 72usize), h, v) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_scroll_pct_set(this: RawPtr, h: F64, v: F64) -> I32 { unsafe { uia_scroll_pct_impl(uia_base_of(this, 72usize), h, v) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_scroll_hpct(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_f64(out, uia_scroll_percent(uia_base_of(this, 72usize), false)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_scroll_vpct(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_f64(out, uia_scroll_percent(uia_base_of(this, 72usize), true)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_scroll_hview(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_f64(out, uia_scroll_view_size(uia_base_of(this, 72usize), false)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_scroll_vview(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_f64(out, uia_scroll_view_size(uia_base_of(this, 72usize), true)) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_scroll_hscrollable(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_bool(out, (load_u32(uia_base_of(this, 72usize), P_FLAGS) & FL_SCROLL_H) != 0u32) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_scroll_vscrollable(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_bool(out, (load_u32(uia_base_of(this, 72usize), P_FLAGS) & FL_SCROLL_V) != 0u32) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_scrollitem(this: RawPtr) -> I32 { unsafe { uia_queue_or_hr(uia_base_of(this, 80usize), ROUTE_UIA_SCROLL_INTO_VIEW, uia_null()) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_selection_get(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_selection_get(uia_base_of(this, 88usize), out) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_selection_canmulti(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_bool(out, false) } }
+@cfg(all(target_os = "windows", feature = "uia-native"))
+fn cb_selection_required(this: RawPtr, out: RawPtr) -> I32 { unsafe { uia_out_bool(out, false) } }

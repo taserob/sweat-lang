@@ -71,6 +71,17 @@ def limited(compiler, project, name, limit):
     return json.loads(subprocess.check_output(cmd, timeout=30))
 
 
+def impact_doc(compiler, project, name):
+    cmd = [compiler, "query", "impact", project, name]
+    return json.loads(subprocess.check_output(cmd, timeout=30))
+
+
+def certify(result, matched, truncated):
+    assert result["matched"] is matched, result
+    assert result["truncated"] is truncated, result
+    assert result["complete"] is (matched and not truncated), result
+
+
 def check_modules(compiler, project):
     src = project / "src"
     for path, source in (("left", LEFT), ("right", RIGHT), ("main", MAIN)):
@@ -86,16 +97,36 @@ def check_modules(compiler, project):
     roots = limited(compiler, project, "tick", 2)
     assert roots["truncated"] and [(r["module"], r["distance"]) for r in roots["affected"]] == [
         ("probe.left", 0), ("probe.right", 0)]
+    certify(roots, True, True)
     cycle = limited(compiler, project, "probe.left.next", 2)
     assert cycle["truncated"] and [(r["function"], r["distance"]) for r in cycle["affected"]] == [
         ("next", 0), ("recurse", 1)]
+    certify(cycle, True, True)
     full = limited(compiler, project, "probe.left.tick", len(left))
     assert not full["truncated"]
+    certify(full, True, False)
+    first = limited(compiler, project, "probe.left.tick", 1)
+    certify(first, True, True)
+    assert [(r["function"], r["distance"]) for r in first["affected"]] == [("tick", 0)]
+    exact = impact_doc(compiler, project, "probe.left.tick")
+    certify(exact, True, False)
+    assert exact["affected"] == left and all("distance" not in r for r in exact["affected"])
+    ambiguous = impact_doc(compiler, project, "tick")
+    certify(ambiguous, True, False)
+    assert ambiguous["affected"] == combined
     assert next(r for r in full["affected"] if r.get("test") == "drop tick")["distance"] == 3
     depths = [r.pop("distance") for r in full["affected"]]
     assert depths == sorted(depths)
     assert len(full["affected"]) == len(left) and all(row in full["affected"] for row in left)
-    assert limited(compiler, project, "unknown", 1) == {"affected": [], "truncated": False}
+    assert limited(compiler, project, "unknown", 1) == {
+        "affected": [], "matched": False, "truncated": False, "complete": False}
+    assert impact_doc(compiler, project, "probe.left.tickx") == {
+        "affected": [], "matched": False, "truncated": False, "complete": False}
+    # A builtin-only name is never a reportable target, even though user code
+    # may call it: the walk seeds nothing and must not claim completeness.
+    builtin = impact_doc(compiler, project, "panic")
+    assert builtin["affected"] == [], builtin
+    certify(builtin, False, False)
 
     assert left == [r for r in combined if r in left]
     assert right == [r for r in combined if r in right]
@@ -173,6 +204,14 @@ fn main() { assert render() == "score=9" }
     assert [r.get("function", r.get("test")) for r in impact] == [
         "tick", "display", "render", "example: checked #1", "main",
     ], impact
+    whole = impact_doc(compiler, project, "probe.main.tick")
+    certify(whole, True, False)
+    assert whole["affected"] == impact
+    # `checked` calls the builtin panic, but a builtin-only match is not a
+    # reportable target and can never certify a complete list.
+    builtin = impact_doc(compiler, project, "panic")
+    assert builtin["affected"] == [], builtin
+    certify(builtin, False, False)
 
 
 def check_deep_chain(compiler, project):
@@ -185,12 +224,16 @@ def check_deep_chain(compiler, project):
     first = limited(compiler, project, "f0", 4)
     assert first["truncated"] and [(r["function"], r["distance"]) for r in first["affected"]] == [
         ("f0", 0), ("f1", 1), ("f2", 2), ("f3", 3)]
+    certify(first, True, True)
     cmd = [compiler, "query", "impact", project, "f0", "--limit"]
     for value in ([], ["0"], ["-1"], ["2x"], ["4294967296"]):
         proc = subprocess.run(cmd + value, capture_output=True, text=True, timeout=10)
         assert proc.returncode == 2 and "--limit" in proc.stderr, value
     rows = query(compiler, project, "impact", "f0")
     assert [r["function"] for r in rows] == [f"f{i}" for i in range(count)] + ["main"]
+    whole = impact_doc(compiler, project, "f0")
+    certify(whole, True, False)
+    assert whole["affected"] == rows
 
 
 def main():

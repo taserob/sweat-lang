@@ -387,16 +387,66 @@ fn test_2d_loops_and_xmm() -> Int {
   0
 }
 
+struct ReserveZero {}
+resource struct ReserveTicket {
+  n: Int
+  log: Box[Int]
+}
+impl Drop for ReserveTicket {
+  fn drop(inout self) { self.log.set(self.log.get() + 1) }
+}
+fn reserve_bump(inout rows: List[List[Int]]) -> USize {
+  var i = 0
+  while i < 20 {
+    rows.push(List.from([9, 9, 9]))
+    i += 1
+  }
+  5usize
+}
+fn reserve_generic[T](inout xs: List[T], extra: USize) { xs.reserve(extra) }
+
+fn test_reserve_additional() -> Int {
+  var xs = List.from([1, 2, 3])
+  xs.reserve(2usize)
+  if xs.capacity() < 5usize || xs.len() != 3usize { return 60 }
+  var zs: List[ReserveZero] = List.empty()
+  zs.reserve(4usize)
+  zs.push(ReserveZero())
+  if zs.len() != 1usize { return 61 }
+  let drops = Box.new(0)
+  var tickets: List[ReserveTicket] = List.empty()
+  tickets.push(ReserveTicket(n: 1, log: drops))
+  tickets.push(ReserveTicket(n: 2, log: drops))
+  tickets.reserve(10usize)
+  tickets.push(ReserveTicket(n: 3, log: drops))
+  if tickets.len() != 3usize || tickets[2usize].n != 3 { return 62 }
+  if drops.get() != 0 { return 66 }
+  tickets.truncate(0usize)
+  if drops.get() != 3 { return 67 }
+  var generic = List.from([1])
+  reserve_generic(inout generic, 10usize)
+  if generic.capacity() < 11usize { return 63 }
+  var rows = List.from([List.from([1])])
+  rows[0usize].reserve(reserve_bump(inout rows))
+  if rows.len() != 21usize || rows[0usize].len() != 1usize || rows[0usize].capacity() < 6usize { return 64 }
+  var literal = b"abc"
+  literal.reserve(10usize)
+  literal.push(100u8)
+  if literal.len() != 4usize || literal[3usize] != 100u8 { return 65 }
+  0
+}
+
 fn main() io -> Unit {
   let r1 = test_with_capacity()
   let r2 = test_filled()
   let r3 = test_from()
   let r4 = test_reserve_and_extend_cow()
+  let r6 = test_reserve_additional()
   test_truncate()
   test_capacity_and_aliases()
   let r5 = test_2d_loops_and_xmm()
-  if r1 != 0 || r2 != 0 || r3 != 0 || r4 != 0 || r5 != 0 {
-    print("FAIL r1={r1} r2={r2} r3={r3} r4={r4} r5={r5}")
+  if r1 != 0 || r2 != 0 || r3 != 0 || r4 != 0 || r5 != 0 || r6 != 0 {
+    print("FAIL r1={r1} r2={r2} r3={r3} r4={r4} r5={r5} r6={r6}")
     return
   }
   print("OK")
@@ -870,6 +920,23 @@ def main():
                     continue
                 r = run(runner + [binary])
                 check(f"{label} {case}", r.returncode == 0 and "leak" not in r.stderr.lower(), r.stderr.strip())
+
+        # reserve must compile for Mach-O/PE targets. Empty-based programs
+        # only: List.from/with_capacity are unsupported there, reserve is not.
+        # Desktop binaries cannot run here, so this is compile-only evidence
+        # under --verify-codegen for both the normal and checked-overflow paths.
+        for case, body in [
+            ("reserve", "var xs: List[Int] = List.empty(); xs.reserve(4usize); xs.reserve(0usize); xs.push(1); var b: Bytes = Bytes.empty(); b.reserve(8usize); b.push(65u8)"),
+            ("reserve overflow", "var xs: List[Int] = List.empty(); xs.push(42); xs.reserve(18446744073709551615usize)"),
+        ]:
+            cross_src = os.path.join(tmp, "reserve_cross.swt")
+            with open(cross_src, "w") as f:
+                f.write("module main\nfn main() { " + body + " }\n")
+            for tgt in ("windows-x64", "macos-aarch64", "uefi-x64"):
+                cb = run([comp, "build", cross_src, "--no-cache", "--verify-codegen", "--target", tgt, "-o", os.path.join(tmp, "reserve_" + tgt)])
+                check(f"{case} cross-compiles {tgt}", cb.returncode == 0, cb.stderr.strip())
+            cb = run([comp, "build", cross_src, "--no-cache", "--verify-codegen", "--target", "ios-arm64", "--emit-obj", "-o", os.path.join(tmp, "reserve-ios.o")])
+            check(f"{case} cross-compiles ios-arm64", cb.returncode == 0, cb.stderr.strip())
 
         # A stripped x86-64 build can fuse a checked affine sweep after
         # proving every prefix safe. Other builds still run the same source.

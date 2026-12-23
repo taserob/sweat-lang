@@ -1,0 +1,1105 @@
+module sweat_ui.inspect
+
+use std.rt (to_i32, to_u32, to_usize, to_f64, to_u64, wrapping_mul)
+use std.env (var_opt)
+use std.fs (atomic_write)
+use sweat_ui.app (UiApp)
+use sweat_ui.color (Theme)
+use sweat_ui.element (ElementTree)
+use sweat_ui.gpu (GpuRenderer, valid_size)
+use sweat_ui.layout (Rect)
+use sweat_ui.runner (Cmds, Outcome, Runner, RunnerConfig, ScriptStep, Update, advance, dispatch, present_frame)
+use sweat_ui.work (Work)
+use sweat_ui.semantics (AuditReport, SemDiff, SemanticSnapshot, SemNode, SEV_ERROR, SEV_WARN,
+  snapshot_tree, audit_snapshot, diff_snapshots, change_field_names)
+
+/* Headless scenario recorder / inspector (SWT-092).
+Records sanitized events plus a redacted semantic snapshot, audit and
+layout report per presented frame, optionally a pixel hash, then diffs
+two recordings and reports the first divergence. It sits beside the
+existing runner (sweat_ui.runner) and semantics (sweat_ui.semantics)
+modules and reuses both; it adds no renderer, window or element model.
+
+Execution policy mirrors the MCP server gate (see INSPECT.md): the pure
+in-memory recording functions never execute application code, so they
+ignore the gate; the io helpers that execute callbacks
+(run_and_record_headless) or write files (save_json) recheck
+SWEAT_MCP_EXEC / SWEAT_MCP_READ_ONLY exactly as the MCP tools do, and
+refuse before opening a window or touching disk when not allowed. */
+
+pub const SCENARIO_FORMAT_VERSION: U32 = 1u32
+pub const REDACTED: String = "<redacted>"
+
+/* Bounds, redaction switches and the MCP exec gate for one recording.
+A zero max_* bound means unbounded for that dimension; max_pixel_bytes
+zero means no pixel budget. include_pixels/store_pixels default off:
+pixel capture is opt-in because it costs a full-frame copy per frame. */
+pub struct InspectPolicy {
+  pub max_frames: USize
+  pub max_events: USize
+  pub max_nodes_per_frame: USize
+  pub max_label_len: USize
+  pub max_text_len: USize
+  pub max_pixel_bytes: USize
+  pub include_pixels: Bool
+  pub store_pixels: Bool
+  pub redact_text_input: Bool
+  pub redact_sensitive_labels: Bool
+  pub redact_key_codes: Bool
+  pub require_exec_gate: Bool
+  pub sensitive_keys: List[U32]
+  pub sensitive_terms: List[String]
+}
+
+impl InspectPolicy {
+  /* Production defaults: gate on, pixels off, text input redacted,
+  labels matching a sensitive term (case-insensitive substring) redacted. */
+  pub fn standard() -> InspectPolicy {
+    var terms: List[String] = List.empty()
+    terms.push("password")
+    terms.push("passwd")
+    terms.push("secret")
+    terms.push("token")
+    terms.push("api_key")
+    terms.push("apikey")
+    terms.push("pin")
+    let keys: List[U32] = List.empty()
+    InspectPolicy(
+      max_frames: 512usize, max_events: 100000usize, max_nodes_per_frame: 8192usize,
+      max_label_len: 64usize, max_text_len: 64usize, max_pixel_bytes: 16777216usize,
+      include_pixels: false, store_pixels: false,
+      redact_text_input: true, redact_sensitive_labels: true, redact_key_codes: true,
+      require_exec_gate: true, sensitive_keys: keys, sensitive_terms: terms)
+  }
+
+  /* Test defaults: same redaction, tighter frame cap, gate OFF. Only use
+  where the host process is already trusted (a unit-test binary); the
+  MCP server still requires SWEAT_MCP_EXEC=1 before it runs that binary. */
+  pub fn for_tests() -> InspectPolicy {
+    var p = InspectPolicy.standard()
+    p.max_frames = 256usize
+    p.require_exec_gate = false
+    p
+  }
+
+  /* "" when execution/writes through this policy are allowed, otherwise the
+  refusal reason. Mirrors the MCP policy: SWEAT_MCP_READ_ONLY=1 disables
+  execution outright; otherwise require_exec_gate demands
+  SWEAT_MCP_EXEC=1 on a trusted workspace. */
+  pub fn gate_reason(ref self) io -> String {
+    if (var_opt("SWEAT_MCP_READ_ONLY") else "") == "1" {
+      return "Execution is disabled: SWEAT_MCP_READ_ONLY=1 is set."
+    }
+    if self.require_exec_gate && (var_opt("SWEAT_MCP_EXEC") else "") != "1" {
+      return "Executing project code requires SWEAT_MCP_EXEC=1 on a trusted workspace."
+    }
+    ""
+  }
+
+  pub fn exec_allowed(ref self) io -> Bool { self.gate_reason() == "" }
+
+  pub fn to_json(ref self) -> String {
+    "{\"max_frames\":{self.max_frames},\"max_events\":{self.max_events},\"max_nodes_per_frame\":{self.max_nodes_per_frame},\"max_label_len\":{self.max_label_len},\"max_text_len\":{self.max_text_len},\"max_pixel_bytes\":{self.max_pixel_bytes},\"include_pixels\":{self.include_pixels},\"store_pixels\":{self.store_pixels},\"redact_text_input\":{self.redact_text_input},\"redact_sensitive_labels\":{self.redact_sensitive_labels},\"redact_key_codes\":{self.redact_key_codes},\"require_exec_gate\":{self.require_exec_gate},\"sensitive_keys\":{self.sensitive_keys.len()},\"sensitive_terms\":{self.sensitive_terms.len()}}"
+  }
+}
+
+/* NaN differs from itself; infinities produce NaN under x - x. */
+fn bad_number(v: F64) -> Bool {
+  if v != v { return true }
+  let d = v - v
+  d != 0.0
+}
+
+fn finite_or_zero(v: F64) -> F64 {
+  if bad_number(v) { return 0.0 }
+  v
+}
+
+/* Strip control bytes (tab/newline/CR become a space, other C0 controls and
+DEL are dropped), cap at max_bytes, and drop a partial trailing UTF-8
+sequence so the result stays valid UTF-8. */
+fn clean_text(s: String, max_bytes: USize) -> String {
+  if max_bytes == 0usize { return "" }
+  if !s.is_valid_utf8() { return "<invalid-utf8>" }
+  var out: Bytes = Bytes.empty()
+  var i = 0usize
+  while i < s.len() && out.len() < max_bytes {
+    let b = s.byte_at(i)
+    if b == 9u8 || b == 10u8 || b == 13u8 {
+      out.push(32u8)
+    } else if b >= 32u8 && b != 127u8 {
+      out.push(b)
+    }
+    i += 1usize
+  }
+  /* Drop only a partial trailing UTF-8 sequence: count trailing
+  continuation bytes and keep the final character when complete. */
+  while out.len() > 0usize {
+    var cont = 0usize
+    var idx = out.len()
+    while idx > 0usize {
+      let b = out[idx - 1usize]
+      if b >= 128u8 && b < 192u8 {
+        cont += 1usize
+        idx -= 1usize
+      } else {
+        break
+      }
+    }
+    if idx == 0usize { break }
+    let lead = out[idx - 1usize]
+    if lead < 128u8 { break }
+    var need = 1usize
+    if lead >= 240u8 { need = 3usize } else if lead >= 224u8 { need = 2usize }
+    if cont >= need { break }
+    out.truncate(idx - 1usize)
+  }
+  String.from_bytes(ref out)
+}
+
+fn contains_sensitive(haystack: String, ref policy: InspectPolicy) -> Bool {
+  let lower = haystack.to_lower()
+  var i = 0usize
+  while i < policy.sensitive_terms.len() {
+    let term = policy.sensitive_terms[i].to_lower()
+    if !term.is_empty() && lower.contains(term) { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn key_is_sensitive(key: U32, ref policy: InspectPolicy) -> Bool {
+  var i = 0usize
+  while i < policy.sensitive_keys.len() {
+    if policy.sensitive_keys[i] == key { return true }
+    i += 1usize
+  }
+  false
+}
+
+/* Single sensitivity rule shared by label redaction, pixel blocking and
+key redaction: a node is sensitive when its key is listed, its role matches
+a term, or its (non-empty) label matches a term. This is independent of
+the redact_* switches so privacy blocking cannot be talked out of it. */
+fn node_is_sensitive(ref node: SemNode, ref policy: InspectPolicy) -> Bool {
+  if key_is_sensitive(node.key, ref policy) { return true }
+  if contains_sensitive(node.role_name(), ref policy) { return true }
+  if !node.label.is_empty() && contains_sensitive(node.label, ref policy) { return true }
+  false
+}
+
+pub fn snapshot_has_sensitive(ref snap: SemanticSnapshot, ref policy: InspectPolicy) -> Bool {
+  var i = 0usize
+  while i < snap.nodes.len() {
+    let node = snap.nodes[i]
+    if node_is_sensitive(ref node, ref policy) { return true }
+    i += 1usize
+  }
+  false
+}
+
+/* Length-preserving privacy: sensitive content is replaced wholesale, never
+partially masked. An empty label stays empty so missing-label audits on
+the original tree remain meaningful in the exported snapshot. Redaction
+is a denylist heuristic, not a security boundary; see INSPECT.md. */
+pub fn sanitize_label(label: String, role: String, key: U32, ref policy: InspectPolicy) -> String {
+  if policy.redact_sensitive_labels && !label.is_empty() {
+    if key_is_sensitive(key, ref policy) { return REDACTED }
+    if contains_sensitive(role, ref policy) { return REDACTED }
+    if contains_sensitive(label, ref policy) { return REDACTED }
+  }
+  clean_text(label, policy.max_label_len)
+}
+
+/* Text typed into a field is user content: redacted wholesale by default.
+redact_text_input=false is an explicit host opt-out and only truncates. */
+pub fn sanitize_text_input(text: String, ref policy: InspectPolicy) -> String {
+  if policy.redact_text_input { return REDACTED }
+  clean_text(text, policy.max_text_len)
+}
+
+/* Copy of a snapshot with every label sanitized and every non-finite bound
+component replaced by 0.0, so the exported copy always serializes as valid
+JSON. Keys, roles, focus and order are preserved verbatim; negative sizes
+stay negative (valid JSON, flagged by the layout report, which is computed
+on the original snapshot before this copy is made). */
+pub fn sanitize_snapshot(ref snap: SemanticSnapshot, ref policy: InspectPolicy) -> SemanticSnapshot {
+  var nodes: List[SemNode] = List.empty()
+  var i = 0usize
+  while i < snap.nodes.len() {
+    let node = snap.nodes[i]
+    var clean = node
+    clean.label = sanitize_label(node.label, node.role_name(), node.key, ref policy)
+    let r = node.bounds
+    clean.bounds = Rect.new(finite_or_zero(r.x), finite_or_zero(r.y), finite_or_zero(r.w), finite_or_zero(r.h))
+    nodes.push(clean)
+    i += 1usize
+  }
+  SemanticSnapshot(nodes: nodes, focused: snap.focused)
+}
+
+pub fn fnv1a64_bytes(ref data: Bytes) -> U64 {
+  var hash = 14695981039346656037u64
+  var i = 0usize
+  while i < data.len() {
+    match data.get(i) {
+      .some(b) { hash = wrapping_mul(hash ^ to_u64(b), 1099511628211u64) }
+      .none {}
+    }
+    i += 1usize
+  }
+  hash
+}
+
+pub fn fnv1a64_text(s: String) -> U64 {
+  var hash = 14695981039346656037u64
+  var i = 0usize
+  while i < s.len() {
+    hash = wrapping_mul(hash ^ to_u64(s.byte_at(i)), 1099511628211u64)
+    i += 1usize
+  }
+  hash
+}
+
+/* One sanitized scenario event. Redacted text and redacted keys carry no
+content and no length: a redacted key is stored as code 0 with
+redacted=true, a redacted text input as the constant "<redacted>".
+note.name is a short internal marker such as "initial" or "timer". */
+pub enum InspectEvent {
+  click(x: F64, y: F64)
+  pointer_move(x: F64, y: F64)
+  key(code: U32, mods: U32, redacted: Bool)
+  text_input(text: String)
+  wheel(delta: F64)
+  resize(width: I32, height: I32)
+  advance(ms: U64)
+  focus(key: U32)
+  action(token: U32)
+  frame()
+  note(name: String)
+}
+
+/* Codes 32..=126 are the printable character keys: stored raw, a code is
+the character itself (typing a secret key-by-key would leak it verbatim),
+so sanitize_event redacts them whenever policy.redact_key_codes is on.
+Control/navigation codes (tab 9, backspace 8, enter 13, escape 27, delete
+127, arrows) carry no character content and stay visible; the recorder
+additionally redacts every key code while a sensitive node is focused. */
+pub fn key_code_is_printable(code: U32) -> Bool {
+  code >= 32u32 && code <= 126u32
+}
+
+pub fn sanitize_event(ev: InspectEvent, ref policy: InspectPolicy) -> InspectEvent {
+  match ev {
+    .click(x: px, y: py) { InspectEvent.click(x: finite_or_zero(px), y: finite_or_zero(py)) }
+    .pointer_move(x: px, y: py) { InspectEvent.pointer_move(x: finite_or_zero(px), y: finite_or_zero(py)) }
+    .key(code: c, mods: m, redacted: r) {
+      let hide = r || (policy.redact_key_codes && key_code_is_printable(c))
+      if hide {
+        InspectEvent.key(code: 0u32, mods: m, redacted: true)
+      } else {
+        InspectEvent.key(code: c, mods: m, redacted: false)
+      }
+    }
+    .text_input(text: t) { InspectEvent.text_input(text: sanitize_text_input(t, ref policy)) }
+    .wheel(delta: d) { InspectEvent.wheel(delta: finite_or_zero(d)) }
+    .resize(width: w, height: h) { InspectEvent.resize(width: w, height: h) }
+    .advance(ms: ms) { InspectEvent.advance(ms: ms) }
+    .focus(key: k) { InspectEvent.focus(key: k) }
+    .action(token: tok) { InspectEvent.action(token: tok) }
+    .frame { InspectEvent.frame }
+    .note(name: n) { InspectEvent.note(name: clean_text(n, 48usize)) }
+  }
+}
+
+/* Map a runner ScriptStep onto its sanitized InspectEvent form. */
+pub fn event_from_step(step: ScriptStep, ref policy: InspectPolicy) -> InspectEvent {
+  let raw = match step {
+    .advance(ms: ms) { InspectEvent.advance(ms: ms) }
+    .click(x: px, y: py) { InspectEvent.click(x: px, y: py) }
+    .pointer_move(x: px, y: py) { InspectEvent.pointer_move(x: px, y: py) }
+    .key(code: c, mods: m) { InspectEvent.key(code: c, mods: m, redacted: false) }
+    .wheel(delta: d) { InspectEvent.wheel(delta: d) }
+    .resize(width: w, height: h) { InspectEvent.resize(width: w, height: h) }
+    .frame { InspectEvent.frame }
+  }
+  sanitize_event(raw, ref policy)
+}
+
+/* Canonical JSON for one event; also the equality key used by divergence.
+Field formatting follows the semantics module's to_json conventions. */
+pub fn inspect_event_json(ev: InspectEvent) -> String {
+  match ev {
+    .click(x: px, y: py) { "{\"kind\":\"click\",\"x\":{px},\"y\":{py}}" }
+    .pointer_move(x: px, y: py) { "{\"kind\":\"pointer_move\",\"x\":{px},\"y\":{py}}" }
+    .key(code: c, mods: m, redacted: r) { "{\"kind\":\"key\",\"code\":{c},\"mods\":{m},\"redacted\":{r}}" }
+    .text_input(text: t) { "{\"kind\":\"text_input\",\"text\":{t.json_quote()}}" }
+    .wheel(delta: d) { "{\"kind\":\"wheel\",\"delta\":{d}}" }
+    .resize(width: w, height: h) { "{\"kind\":\"resize\",\"width\":{w},\"height\":{h}}" }
+    .advance(ms: ms) { "{\"kind\":\"advance\",\"ms\":{ms}}" }
+    .focus(key: k) { "{\"kind\":\"focus\",\"key\":{k}}" }
+    .action(token: tok) { "{\"kind\":\"action\",\"token\":{tok}}" }
+    .frame { "{\"kind\":\"frame\"}" }
+    .note(name: n) { "{\"kind\":\"note\",\"name\":{n.json_quote()}}" }
+  }
+}
+
+pub fn events_equal(a: InspectEvent, b: InspectEvent) -> Bool {
+  inspect_event_json(a) == inspect_event_json(b)
+}
+
+/* Optional pixel evidence for one frame. hash is FNV-1a over the RGBA bytes
+mixed with the dimensions; pixels holds the raw RGBA only when the policy
+stored it (include_pixels && store_pixels && within max_pixel_bytes).
+A surface larger than max_pixel_bytes is recorded as dimensions only
+(captured=false) so capture cost stays bounded by policy. When any node in
+the frame is sensitive the recorder hard-blocks this summary (see
+pixels_blocked_for_snapshot) regardless of those flags. */
+pub struct PixelSummary {
+  pub captured: Bool
+  pub stored: Bool
+  pub width: I32
+  pub height: I32
+  pub byte_len: USize
+  pub hash: U64
+  pub pixels: Bytes
+}
+
+impl PixelSummary {
+  pub fn none() -> PixelSummary {
+    PixelSummary(captured: false, stored: false, width: 0i32, height: 0i32,
+      byte_len: 0usize, hash: 0u64, pixels: Bytes.empty())
+  }
+  pub fn to_json(ref self) -> String {
+    "{\"captured\":{self.captured},\"stored\":{self.stored},\"width\":{self.width},\"height\":{self.height},\"bytes\":{self.byte_len},\"hash\":{self.hash}}"
+  }
+}
+
+pub fn summarize_pixels(pixels: Bytes, width: I32, height: I32, ref policy: InspectPolicy) -> PixelSummary {
+  let n = pixels.len()
+  let empty: Bytes = Bytes.empty()
+  if !policy.include_pixels || width <= 0i32 || height <= 0i32 || n == 0usize {
+    return PixelSummary(captured: false, stored: false, width: width, height: height,
+      byte_len: n, hash: 0u64, pixels: empty)
+  }
+  if policy.max_pixel_bytes > 0usize && n > policy.max_pixel_bytes {
+    return PixelSummary(captured: false, stored: false, width: width, height: height,
+      byte_len: n, hash: 0u64, pixels: empty)
+  }
+  var hash = fnv1a64_bytes(ref pixels)
+  hash = wrapping_mul(hash ^ to_u64(to_u32(width)), 1099511628211u64)
+  hash = wrapping_mul(hash ^ to_u64(to_u32(height)), 1099511628211u64)
+  let keep = pixels
+  PixelSummary(captured: true, stored: policy.store_pixels, width: width, height: height,
+    byte_len: n, hash: hash, pixels: if policy.store_pixels { keep } else { empty })
+}
+
+/* Copy the current GPU buffer into a summary. Costs one full-frame copy;
+use only when policy.include_pixels is set. Summaries captured this way are
+not snapshot-aware: run them through pixels_blocked_for_snapshot (the
+recorder does) before storing or exporting a frame with sensitive nodes. */
+pub fn capture_pixels(ref gpu: GpuRenderer, ref policy: InspectPolicy) -> PixelSummary {
+  if !policy.include_pixels { return PixelSummary.none() }
+  let img = gpu.to_image()
+  summarize_pixels(img.pixels, to_i32(img.width), to_i32(img.height), ref policy)
+}
+
+fn blocked_pixels(width: I32, height: I32, byte_len: USize) -> PixelSummary {
+  PixelSummary(captured: false, stored: false, width: width, height: height,
+    byte_len: byte_len, hash: 0u64, pixels: Bytes.empty())
+}
+
+/* Privacy hard rule: when any node in the snapshot is sensitive, pixel
+evidence for that frame is blocked outright — no raw bytes, no hash —
+regardless of include_pixels/store_pixels. A hash of secret pixels is
+itself an oracle/correlator, so it goes too. Dimensions and byte length
+(w*h*4) are kept; they describe the surface, not its content. A snapshot
+with no sensitive node passes the summary through unchanged. */
+pub fn pixels_blocked_for_snapshot(ref snap: SemanticSnapshot, pixels: PixelSummary, ref policy: InspectPolicy) -> PixelSummary {
+  if !snapshot_has_sensitive(ref snap, ref policy) { return pixels }
+  blocked_pixels(pixels.width, pixels.height, pixels.byte_len)
+}
+
+fn comparable(a: PixelSummary, b: PixelSummary) -> Bool {
+  a.captured && b.captured && a.width == b.width && a.height == b.height && a.byte_len == b.byte_len
+}
+
+/* Differing byte count over the common RGBA area, or -1 when the summaries
+are not comparable (either not captured, or dimensions differ). */
+pub fn pixel_diff_count(ref a: PixelSummary, ref b: PixelSummary) -> I32 {
+  if !comparable(a, b) { return -1i32 }
+  var count = 0usize
+  var i = 0usize
+  while i < a.byte_len {
+    if a.pixels.get(i) != b.pixels.get(i) { count += 1usize }
+    i += 1usize
+  }
+  if count > 2147483647usize { return 2147483647i32 }
+  to_i32(count)
+}
+
+/* Pixel index (byte offset / 4) of the first differing byte, or -1 when the
+summaries are identical or not comparable. */
+pub fn first_pixel_diff(ref a: PixelSummary, ref b: PixelSummary) -> I32 {
+  if !comparable(a, b) { return -1i32 }
+  var i = 0usize
+  while i < a.byte_len {
+    if a.pixels.get(i) != b.pixels.get(i) { return to_i32(i / 4usize) }
+    i += 1usize
+  }
+  -1i32
+}
+
+pub const LAYOUT_NON_FINITE: U32 = 1u32
+pub const LAYOUT_NEGATIVE_SIZE: U32 = 2u32
+pub const LAYOUT_ZERO_SIZE: U32 = 3u32
+pub const LAYOUT_OUT_OF_VIEWPORT: U32 = 4u32
+pub const LAYOUT_FOCUS_OVERLAP: U32 = 5u32
+
+pub struct LayoutIssue {
+  pub code: U32
+  pub severity: U32
+  pub key: U32
+  pub related: U32
+}
+
+pub struct LayoutReport {
+  pub issues: List[LayoutIssue]
+  pub errors: U32
+  pub warnings: U32
+  pub viewport_w: F64
+  pub viewport_h: F64
+}
+
+impl LayoutReport {
+  pub fn new(viewport_w: F64, viewport_h: F64) -> LayoutReport {
+    let issues: List[LayoutIssue] = List.empty()
+    /* Stored finite so to_json always emits valid JSON numbers. */
+    LayoutReport(issues: issues, errors: 0u32, warnings: 0u32,
+      viewport_w: finite_or_zero(viewport_w), viewport_h: finite_or_zero(viewport_h))
+  }
+  pub fn valid(ref self) -> Bool { self.errors == 0u32 }
+  pub fn count_code(ref self, code: U32) -> U32 {
+    var n = 0u32
+    var i = 0usize
+    while i < self.issues.len() {
+      if self.issues[i].code == code { n += 1u32 }
+      i += 1usize
+    }
+    n
+  }
+  pub fn to_json(ref self) -> String {
+    var issues = ""
+    var i = 0usize
+    while i < self.issues.len() {
+      let issue = self.issues[i]
+      if i > 0usize { issues = issues + "," }
+      issues = issues + "{\"code\":{issue.code},\"severity\":{issue.severity},\"key\":{issue.key},\"related\":{issue.related}}"
+      i += 1usize
+    }
+    "{\"valid\":{self.valid()},\"errors\":{self.errors},\"warnings\":{self.warnings},\"viewport_w\":{self.viewport_w},\"viewport_h\":{self.viewport_h},\"issues\":[{issues}]}"
+  }
+}
+
+fn recount_layout(inout report: LayoutReport) -> Unit {
+  var errors = 0u32
+  var warnings = 0u32
+  var i = 0usize
+  while i < report.issues.len() {
+    if report.issues[i].severity == SEV_ERROR { errors += 1u32 }
+    if report.issues[i].severity == SEV_WARN { warnings += 1u32 }
+    i += 1usize
+  }
+  report.errors = errors
+  report.warnings = warnings
+}
+
+fn add_layout_issue(inout report: LayoutReport, code: U32, severity: U32, key: U32, related: U32) -> Unit {
+  report.issues.push(LayoutIssue(code: code, severity: severity, key: key, related: related))
+}
+
+/* Layout inspection over a snapshot's bounds (the computed Rects). Viewport
+checks run only when both viewport dimensions are positive; a zero
+viewport means "unknown" and skips them. Focus overlap is O(n^2) over
+focusable, enabled, positive-size nodes, reported in source order. */
+pub fn inspect_snapshot_layout(ref snap: SemanticSnapshot, viewport_w: F64, viewport_h: F64) -> LayoutReport {
+  var report = LayoutReport.new(viewport_w, viewport_h)
+  let check_viewport = viewport_w > 0.0 && viewport_h > 0.0 && !bad_number(viewport_w) && !bad_number(viewport_h)
+  var i = 0usize
+  while i < snap.nodes.len() {
+    let node = snap.nodes[i]
+    let r = node.bounds
+    if bad_number(r.x) || bad_number(r.y) || bad_number(r.w) || bad_number(r.h) {
+      add_layout_issue(inout report, LAYOUT_NON_FINITE, SEV_ERROR, node.key, 0u32)
+    } else if r.w < 0.0 || r.h < 0.0 {
+      add_layout_issue(inout report, LAYOUT_NEGATIVE_SIZE, SEV_ERROR, node.key, 0u32)
+    } else {
+      if r.w == 0.0 || r.h == 0.0 {
+        add_layout_issue(inout report, LAYOUT_ZERO_SIZE, SEV_WARN, node.key, 0u32)
+      }
+      if check_viewport && (r.x < 0.0 || r.y < 0.0 || r.x + r.w > viewport_w || r.y + r.h > viewport_h) {
+        add_layout_issue(inout report, LAYOUT_OUT_OF_VIEWPORT, SEV_WARN, node.key, 0u32)
+      }
+    }
+    i += 1usize
+  }
+  var a = 0usize
+  while a < snap.nodes.len() {
+    let na = snap.nodes[a]
+    var b = a + 1usize
+    while b < snap.nodes.len() {
+      let nb = snap.nodes[b]
+      if na.focusable && !na.disabled && nb.focusable && !nb.disabled {
+        let ra = na.bounds
+        let rb = nb.bounds
+        if !bad_number(ra.w) && !bad_number(rb.w) && ra.w > 0.0 && rb.w > 0.0 && ra.h > 0.0 && rb.h > 0.0 {
+          let inter = ra.intersect(rb)
+          if inter.w > 0.0 && inter.h > 0.0 {
+            add_layout_issue(inout report, LAYOUT_FOCUS_OVERLAP, SEV_WARN, na.key, nb.key)
+          }
+        }
+      }
+      b += 1usize
+    }
+    a += 1usize
+  }
+  recount_layout(inout report)
+  report
+}
+
+pub fn inspect_tree_layout(ref tree: ElementTree, focused: U32, viewport_w: F64, viewport_h: F64) -> LayoutReport {
+  let snap = snapshot_tree(ref tree, focused)
+  inspect_snapshot_layout(ref snap, viewport_w, viewport_h)
+}
+
+/* One presented frame: the events applied since the previous frame, the
+sanitized snapshot (finite bounds, redacted labels), the audit and layout
+report computed on the ORIGINAL (pre-redaction, pre-finite-cleaning)
+snapshot, viewport size and optional pixel summary. Keeping the layout
+report from record time means the exported snapshot can be made
+JSON-safe without hiding non-finite bounds from inspection. */
+pub struct FrameRecord {
+  pub index: USize
+  pub events: List[InspectEvent]
+  pub snapshot: SemanticSnapshot
+  pub audit: AuditReport
+  pub layout: LayoutReport
+  pub focused: U32
+  pub viewport_w: F64
+  pub viewport_h: F64
+  pub pixels: PixelSummary
+}
+
+impl FrameRecord {
+  pub fn layout_report(ref self) -> LayoutReport { self.layout }
+  pub fn to_json(ref self) -> String {
+    var events = ""
+    var i = 0usize
+    while i < self.events.len() {
+      if i > 0usize { events = events + "," }
+      events = events + inspect_event_json(self.events[i])
+      i += 1usize
+    }
+    let snap = self.snapshot.to_json()
+    let audit = self.audit.to_json()
+    let layout = self.layout.to_json()
+    let pixels = self.pixels.to_json()
+    "{\"index\":{self.index},\"focused\":{self.focused},\"viewport_w\":{self.viewport_w},\"viewport_h\":{self.viewport_h},\"events\":[{events}],\"snapshot\":{snap},\"audit\":{audit},\"layout\":{layout},\"pixels\":{pixels}}"
+  }
+}
+
+/* A finished scenario: ordered frame records plus policy counters. */
+pub struct ScenarioRecording {
+  pub name: String
+  pub policy: InspectPolicy
+  pub frames: List[FrameRecord]
+  pub gated: Bool
+  pub gate_reason: String
+  pub failed: Bool
+  pub reason: String
+  pub dropped_events: USize
+  pub dropped_frames: USize
+  pub truncated: Bool
+  pub pending_events: USize
+}
+
+impl ScenarioRecording {
+  pub fn new(name: String, policy: InspectPolicy) -> ScenarioRecording {
+    let frames: List[FrameRecord] = List.empty()
+    ScenarioRecording(name: clean_text(name, 64usize), policy: policy, frames: frames,
+      gated: false, gate_reason: "", failed: false, reason: "",
+      dropped_events: 0usize, dropped_frames: 0usize, truncated: false, pending_events: 0usize)
+  }
+  pub fn frame_count(ref self) -> USize { self.frames.len() }
+  pub fn is_empty(ref self) -> Bool { self.frames.len() == 0usize }
+  pub fn total_events(ref self) -> USize {
+    var n = 0usize
+    var i = 0usize
+    while i < self.frames.len() {
+      n += self.frames[i].events.len()
+      i += 1usize
+    }
+    n
+  }
+  pub fn to_json(ref self) -> String {
+    var frames = ""
+    var i = 0usize
+    while i < self.frames.len() {
+      if i > 0usize { frames = frames + "," }
+      frames = frames + self.frames[i].to_json()
+      i += 1usize
+    }
+    let name = self.name.json_quote()
+    let gate = self.gate_reason.json_quote()
+    let reason = self.reason.json_quote()
+    let policy = self.policy.to_json()
+    "{\"format\":\"sweat-ui-scenario\",\"version\":{SCENARIO_FORMAT_VERSION},\"name\":{name},\"gated\":{self.gated},\"gate_reason\":{gate},\"failed\":{self.failed},\"reason\":{reason},\"truncated\":{self.truncated},\"dropped_events\":{self.dropped_events},\"dropped_frames\":{self.dropped_frames},\"pending_events\":{self.pending_events},\"policy\":{policy},\"frame_count\":{self.frames.len()},\"frames\":[{frames}]}"
+  }
+
+  /* Write the recording JSON atomically. This is an executing/write helper,
+  so it rechecks the MCP gate stored in the policy first and fails with
+  IoError code 13 before touching disk when refused. to_json() above is
+  pure and stays available in read-only inspection contexts. */
+  pub fn save_json(ref self, path: String) io fails IoError -> USize {
+    let reason = self.policy.gate_reason()
+    if !reason.is_empty() { fail IoError(code: 13, message: reason) }
+    let body = self.to_json()
+    let n = body.len()
+    atomic_write(path, body)?
+    n
+  }
+}
+
+/* In-memory recorder. Events accumulate in `pending` and attach to the next
+recorded frame, matching runner causality: a step is applied, then the
+frame it produces is presented and recorded with that step on it. */
+pub struct ScenarioRecorder {
+  pub policy: InspectPolicy
+  pub frames: List[FrameRecord]
+  pub pending: List[InspectEvent]
+  pub events_seen: USize
+  pub dropped_events: USize
+  pub dropped_frames: USize
+  pub truncated: Bool
+  /* Focus sensitivity of the last recorded frame: while true, every key
+  event is redacted wholesale (see record_event). */
+  pub focus_sensitive: Bool
+}
+
+impl ScenarioRecorder {
+  pub fn new(policy: InspectPolicy) -> ScenarioRecorder {
+    let frames: List[FrameRecord] = List.empty()
+    let pending: List[InspectEvent] = List.empty()
+    ScenarioRecorder(policy: policy, frames: frames, pending: pending,
+      events_seen: 0usize, dropped_events: 0usize, dropped_frames: 0usize, truncated: false,
+      focus_sensitive: false)
+  }
+
+  pub fn record_event(inout self, ev: InspectEvent) -> Bool {
+    if self.policy.max_events > 0usize && self.events_seen >= self.policy.max_events {
+      self.dropped_events += 1usize
+      self.truncated = true
+      return false
+    }
+    var stored = sanitize_event(ev, ref self.policy)
+    /* Contextual layer: while the last recorded frame's focused node is
+    sensitive, redact ALL key codes (any code may be text-producing in
+    some IME/layout). Printable codes are already redacted context-free
+    by sanitize_event; this covers the rest. Modifiers are kept. */
+    if self.focus_sensitive && self.policy.redact_key_codes {
+      match stored {
+        .key(code: _c, mods: m, redacted: _r) { stored = InspectEvent.key(code: 0u32, mods: m, redacted: true) }
+        _ {}
+      }
+    }
+    self.pending.push(stored)
+    self.events_seen += 1usize
+    true
+  }
+
+  pub fn record_step(inout self, step: ScriptStep) -> Bool {
+    self.record_event(event_from_step(step, ref self.policy))
+  }
+
+  pub fn record_note(inout self, name: String) -> Bool {
+    self.record_event(InspectEvent.note(name: name))
+  }
+
+  fn record_core(inout self, ref snap: SemanticSnapshot, viewport_w: F64, viewport_h: F64, pixels: PixelSummary) -> Bool {
+    if self.policy.max_frames > 0usize && self.frames.len() >= self.policy.max_frames {
+      self.dropped_frames += 1usize
+      self.truncated = true
+      self.pending = List.empty()
+      return false
+    }
+    let vw = finite_or_zero(viewport_w)
+    let vh = finite_or_zero(viewport_h)
+    /* Audit and layout judge the original snapshot; the stored snapshot is
+    the sanitized copy. Pixel evidence is hard-blocked when any node in
+    the original snapshot is sensitive, regardless of policy flags. */
+    let audit = audit_snapshot(ref snap)
+    let layout = inspect_snapshot_layout(ref snap, vw, vh)
+    let kept_pixels = pixels_blocked_for_snapshot(ref snap, pixels, ref self.policy)
+    var clean = sanitize_snapshot(ref snap, ref self.policy)
+    if self.policy.max_nodes_per_frame > 0usize && clean.nodes.len() > self.policy.max_nodes_per_frame {
+      clean.nodes.truncate(self.policy.max_nodes_per_frame)
+      self.truncated = true
+    }
+    var sensitive_focus = false
+    var fi = 0usize
+    while fi < snap.nodes.len() {
+      let node = snap.nodes[fi]
+      if snap.focused != 0u32 && node.key == snap.focused && node_is_sensitive(ref node, ref self.policy) {
+        sensitive_focus = true
+      }
+      fi += 1usize
+    }
+    self.focus_sensitive = sensitive_focus
+    let frame = FrameRecord(index: self.frames.len(), events: self.pending,
+      snapshot: clean, audit: audit, layout: layout, focused: snap.focused,
+      viewport_w: vw, viewport_h: vh, pixels: kept_pixels)
+    self.frames.push(frame)
+    self.pending = List.empty()
+    true
+  }
+
+  pub fn record_frame_snapshot(inout self, ref snap: SemanticSnapshot, viewport_w: F64, viewport_h: F64) -> Bool {
+    self.record_core(ref snap, viewport_w, viewport_h, PixelSummary.none())
+  }
+
+  pub fn record_frame_snapshot_with_pixels(inout self, ref snap: SemanticSnapshot, viewport_w: F64, viewport_h: F64, pixels: PixelSummary) -> Bool {
+    self.record_core(ref snap, viewport_w, viewport_h, pixels)
+  }
+
+  pub fn record_frame_tree(inout self, ref tree: ElementTree, focused: U32, viewport_w: F64, viewport_h: F64) -> Bool {
+    let snap = snapshot_tree(ref tree, focused)
+    self.record_core(ref snap, viewport_w, viewport_h, PixelSummary.none())
+  }
+
+  /* Record the tree of a just-presented UiApp frame, capturing the pixel
+  summary from the app GPU buffer when the policy asks for pixels and no
+  node is sensitive. Sensitive frames skip the GPU copy entirely and carry
+  a blocked summary (dimensions only); record_core re-checks as well. */
+  pub fn record_frame_app(inout self, ref tree: ElementTree, ref app: UiApp) -> Bool {
+    let snap = snapshot_tree(ref tree, app.ctx.input.focused_id)
+    var pixels = PixelSummary.none()
+    if snapshot_has_sensitive(ref snap, ref self.policy) {
+      var byte_len = 0usize
+      if valid_size(app.width, app.height) {
+        byte_len = to_usize(app.width) * to_usize(app.height) * 4usize
+      }
+      pixels = blocked_pixels(app.width, app.height, byte_len)
+    } else {
+      pixels = capture_pixels(ref app.gpu, ref self.policy)
+    }
+    self.record_core(ref snap, to_f64(app.width), to_f64(app.height), pixels)
+  }
+
+  /* Finish into a recording. Events still pending (no following frame was
+  recorded) are counted in pending_events and not attached anywhere. */
+  pub fn finish(self, name: String) -> ScenarioRecording {
+    var rec = ScenarioRecording.new(name, self.policy)
+    rec.frames = self.frames
+    rec.dropped_events = self.dropped_events
+    rec.dropped_frames = self.dropped_frames
+    rec.truncated = self.truncated
+    rec.pending_events = self.pending.len()
+    rec
+  }
+
+  pub fn recording(ref self, name: String) -> ScenarioRecording {
+    var rec = ScenarioRecording.new(name, self.policy)
+    rec.frames = self.frames
+    rec.dropped_events = self.dropped_events
+    rec.dropped_frames = self.dropped_frames
+    rec.truncated = self.truncated
+    rec.pending_events = self.pending.len()
+    rec
+  }
+}
+
+pub const DIVERGE_NONE: U32 = 0u32
+pub const DIVERGE_FRAME_COUNT: U32 = 1u32
+pub const DIVERGE_EVENT: U32 = 2u32
+pub const DIVERGE_FOCUS: U32 = 3u32
+pub const DIVERGE_SEMANTIC: U32 = 4u32
+pub const DIVERGE_AUDIT: U32 = 5u32
+pub const DIVERGE_LAYOUT: U32 = 6u32
+pub const DIVERGE_PIXEL: U32 = 7u32
+
+/* Earliest difference between two recordings. frame_index is -1 when none.
+key is the first differing node key (0 when not node-specific), diff is
+the semantic diff at that frame (empty for other kinds), and
+pixel_diff_bytes is -1 when pixels are not comparable at that frame. */
+pub struct DivergenceReport {
+  pub found: Bool
+  pub frame_index: I32
+  pub kind: U32
+  pub key: U32
+  pub detail: String
+  pub diff: SemDiff
+  pub pixel_diff_bytes: I32
+  pub frames_compared: USize
+}
+
+impl DivergenceReport {
+  pub fn none(compared: USize) -> DivergenceReport {
+    DivergenceReport(found: false, frame_index: -1i32, kind: DIVERGE_NONE, key: 0u32,
+      detail: "", diff: SemDiff.new(), pixel_diff_bytes: -1i32, frames_compared: compared)
+  }
+  pub fn identical(ref self) -> Bool { !self.found }
+  pub fn to_json(ref self) -> String {
+    let detail = self.detail.json_quote()
+    let diff = self.diff.to_json()
+    "{\"found\":{self.found},\"frame_index\":{self.frame_index},\"kind\":{self.kind},\"key\":{self.key},\"detail\":{detail},\"pixel_diff_bytes\":{self.pixel_diff_bytes},\"frames_compared\":{self.frames_compared},\"diff\":{diff}}"
+  }
+}
+
+fn first_diff_key(diff: SemDiff) -> U32 {
+  if diff.changed.len() > 0usize { return diff.changed[0usize].key }
+  if diff.added.len() > 0usize { return diff.added[0usize] }
+  if diff.removed.len() > 0usize { return diff.removed[0usize] }
+  if diff.moved.len() > 0usize { return diff.moved[0usize] }
+  0u32
+}
+
+fn first_event_diff(a: FrameRecord, b: FrameRecord) -> I32 {
+  var j = 0usize
+  while j < a.events.len() {
+    if !events_equal(a.events[j], b.events[j]) { return to_i32(j) }
+    j += 1usize
+  }
+  -1i32
+}
+
+/* Walk both recordings frame by frame and report the first divergence.
+Within a frame the check order is events, focus, semantic snapshot, audit,
+layout, then pixels: earlier causes win over their effects. Layout and
+audit are compared through their canonical JSON, so any issue change is
+a divergence. Redacted label/text content compares equal by design (see
+INSPECT.md); frames_compared counts the common prefix examined. */
+pub fn first_divergence(ref older: ScenarioRecording, ref newer: ScenarioRecording) -> DivergenceReport {
+  var compared = older.frames.len()
+  if newer.frames.len() < compared { compared = newer.frames.len() }
+  var i = 0usize
+  while i < compared {
+    let fa = older.frames[i]
+    let fb = newer.frames[i]
+    if fa.events.len() != fb.events.len() {
+      return DivergenceReport(found: true, frame_index: to_i32(i), kind: DIVERGE_EVENT, key: 0u32,
+        detail: "event_count {fa.events.len()} != {fb.events.len()}",
+        diff: SemDiff.new(), pixel_diff_bytes: -1i32, frames_compared: compared)
+    }
+    let ev = first_event_diff(fa, fb)
+    if ev >= 0i32 {
+      return DivergenceReport(found: true, frame_index: to_i32(i), kind: DIVERGE_EVENT, key: 0u32,
+        detail: "event {ev} differs",
+        diff: SemDiff.new(), pixel_diff_bytes: -1i32, frames_compared: compared)
+    }
+    if fa.focused != fb.focused {
+      return DivergenceReport(found: true, frame_index: to_i32(i), kind: DIVERGE_FOCUS, key: fb.focused,
+        detail: "focus {fa.focused} -> {fb.focused}",
+        diff: SemDiff.new(), pixel_diff_bytes: -1i32, frames_compared: compared)
+    }
+    let sa = fa.snapshot
+    let sb = fb.snapshot
+    let diff = diff_snapshots(ref sa, ref sb)
+    if !diff.is_empty() {
+      var detail = "semantic"
+      if diff.added.len() > 0usize {
+        detail = "added"
+      } else if diff.removed.len() > 0usize {
+        detail = "removed"
+      } else if diff.changed.len() > 0usize {
+        detail = change_field_names(diff.changed[0usize].fields)
+      } else if diff.moved.len() > 0usize {
+        detail = "moved"
+      }
+      return DivergenceReport(found: true, frame_index: to_i32(i), kind: DIVERGE_SEMANTIC,
+        key: first_diff_key(diff), detail: detail, diff: diff,
+        pixel_diff_bytes: -1i32, frames_compared: compared)
+    }
+    let aa = fa.audit
+    let ab = fb.audit
+    if aa.to_json() != ab.to_json() {
+      return DivergenceReport(found: true, frame_index: to_i32(i), kind: DIVERGE_AUDIT, key: 0u32,
+        detail: "audit errors {aa.errors}->{ab.errors} warnings {aa.warnings}->{ab.warnings}",
+        diff: SemDiff.new(), pixel_diff_bytes: -1i32, frames_compared: compared)
+    }
+    let la = fa.layout_report()
+    let lb = fb.layout_report()
+    if la.to_json() != lb.to_json() {
+      var key = 0u32
+      if lb.issues.len() > 0usize { key = lb.issues[0usize].key }
+      if key == 0u32 && la.issues.len() > 0usize { key = la.issues[0usize].key }
+      return DivergenceReport(found: true, frame_index: to_i32(i), kind: DIVERGE_LAYOUT, key: key,
+        detail: "layout issues {la.issues.len()} != {lb.issues.len()}",
+        diff: SemDiff.new(), pixel_diff_bytes: -1i32, frames_compared: compared)
+    }
+    let pa = fa.pixels
+    let pb = fb.pixels
+    if pa.captured && pb.captured {
+      if pa.width != pb.width || pa.height != pb.height {
+        return DivergenceReport(found: true, frame_index: to_i32(i), kind: DIVERGE_PIXEL, key: 0u32,
+          detail: "pixel size {pa.width}x{pa.height} != {pb.width}x{pb.height}",
+          diff: SemDiff.new(), pixel_diff_bytes: -1i32, frames_compared: compared)
+      }
+      if pa.hash != pb.hash {
+        return DivergenceReport(found: true, frame_index: to_i32(i), kind: DIVERGE_PIXEL, key: 0u32,
+          detail: "pixel hash differs",
+          diff: SemDiff.new(), pixel_diff_bytes: pixel_diff_count(ref pa, ref pb), frames_compared: compared)
+      }
+    }
+    i += 1usize
+  }
+  if older.frames.len() != newer.frames.len() {
+    return DivergenceReport(found: true, frame_index: to_i32(compared), kind: DIVERGE_FRAME_COUNT, key: 0u32,
+      detail: "frame_count {older.frames.len()} != {newer.frames.len()}",
+      diff: SemDiff.new(), pixel_diff_bytes: -1i32, frames_compared: compared)
+  }
+  DivergenceReport.none(compared)
+}
+
+pub fn recordings_equal(ref older: ScenarioRecording, ref newer: ScenarioRecording) -> Bool {
+  let report = first_divergence(ref older, ref newer)
+  report.identical()
+}
+
+/* Result of run_and_record_headless: the runner outcome plus the recording
+of every presented frame (empty when the run was gated or never opened). */
+pub struct RecordedRun[M] {
+  pub outcome: Outcome[M]
+  pub recording: ScenarioRecording
+}
+
+fn queue_frame_actions(recorder: ScenarioRecorder, ref tree: ElementTree) -> ScenarioRecorder {
+  var rec = recorder
+  var i = 0usize
+  while i < tree.actions.len() {
+    let _ = rec.record_event(InspectEvent.action(token: tree.actions[i]))
+    i += 1usize
+  }
+  rec
+}
+
+fn present_and_record[M, Msg, effect E](inout r: Runner[M, Msg], inout rec: ScenarioRecorder,
+  view: fn(M) -> ElementTree,
+  update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+  on_action: fn(U32) -> Option[Msg]) io, E -> Unit {
+  let before = r.frames
+  let _ = present_frame(inout r, view, update, on_action)
+  if r.frames > before {
+    let _ = rec.record_frame_app(ref r.tree, ref r.app)
+    rec = queue_frame_actions(rec, ref r.tree)
+  }
+}
+
+/* One script-clock tick through the runner's own Work path. This mirrors
+runner.run_script's private tick (advance, then reject unhandled service
+commands) but delegates every timer/deadline/command decision to
+runner.advance + sweat_ui.work.Work, so future timer changes inside those
+two stay in exactly one implementation; only the tick *points* below are
+mirrored. Delivery is observed via the dispatch counter and recorded as a
+single note("timer") on the next frame — message values stay opaque. */
+fn tick_and_record[M, Msg, effect E](inout r: Runner[M, Msg], inout work: Work[Msg], inout rec: ScenarioRecorder,
+  update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg]) E -> Bool {
+  let before = r.dispatches
+  if !advance(inout r, inout work, r.clock_ms, update) { return false }
+  if work.services() != 0usize {
+    r.mark_failed("service command requires a manual host")
+    return false
+  }
+  if r.dispatches > before {
+    let _ = rec.record_note("timer")
+  }
+  true
+}
+
+/* Headless deterministic run with recording, mirroring runner.run_script
+including its Work/timer path: dispatch initial messages, tick the script
+clock, present one frame, then per step tick, apply, tick, present, and a
+final tick on exhaustion. advance steps move the script clock without
+sleeping; due timer messages are dispatched through runner.advance and
+recorded as note("timer") on the next frame. Service commands
+(Cmds.start) fail the run ("service command requires a manual host"),
+matching the convenience runners. The window is closed on every path.
+When the policy gate refuses,
+no window is opened and no view/update callback runs: the returned
+outcome is synthetic (failed, frames 0, model untouched, closed true
+meaning "nothing held") and the recording carries gated=true. */
+pub fn run_and_record_headless[M, Msg, effect E](name: String, title: String, width: I32, height: I32, theme: Theme,
+  model: M, initial: List[Msg], steps: List[ScriptStep], cfg: RunnerConfig, policy: InspectPolicy,
+  view: fn(M) -> ElementTree,
+  update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+  on_action: fn(U32) -> Option[Msg]) io, E -> RecordedRun[M] {
+  var recorder = ScenarioRecorder.new(policy)
+  let gate = recorder.policy.gate_reason()
+  if !gate.is_empty() {
+    var rec = ScenarioRecording.new(name, policy)
+    rec.gated = true
+    rec.gate_reason = gate
+    rec.failed = true
+    rec.reason = gate
+    let out = Outcome(model: model, frames: 0usize, dispatches: 0usize, quit: false,
+      exhausted: false, failed: true, closed: true, reason: gate, tree_json: "")
+    return RecordedRun(outcome: out, recording: rec)
+  }
+  var r: Runner[M, Msg] = Runner.[M, Msg].headless(title, width, height, theme, model, cfg)
+  if !r.app.window.is_open() {
+    r.mark_failed("open failed")
+    let out = r.finish()
+    var rec = recorder.finish(name)
+    rec.failed = out.failed
+    rec.reason = out.reason
+    return RecordedRun(outcome: out, recording: rec)
+  }
+  var i = 0usize
+  while i < initial.len() {
+    if r.quit || r.failed { break }
+    let _ = recorder.record_note("initial")
+    let _ = dispatch(inout r, initial[i], update)
+    i += 1usize
+  }
+  /* Tick points mirror runner.run_script exactly (Work capacity 64): one
+  tick before the first frame, one before and one after each applied
+  step, and a final tick whose success marks the run exhausted. Any
+  early stop (quit, failure, rejected step, failed tick) skips the
+  final tick, exactly as in run_script. */
+  if !r.quit && !r.failed {
+    var work: Work[Msg] = Work.new(64usize)
+    if tick_and_record(inout r, inout work, inout recorder, update) {
+      present_and_record(inout r, inout recorder, view, update, on_action)
+      if !r.quit && !r.failed {
+        var s = 0usize
+        var stopped = false
+        while s < steps.len() && !stopped {
+          if !tick_and_record(inout r, inout work, inout recorder, update) {
+            stopped = true
+          } else if !r.apply_step(steps[s]) {
+            stopped = true
+          } else {
+            let _ = recorder.record_step(steps[s])
+            if !tick_and_record(inout r, inout work, inout recorder, update) {
+              stopped = true
+            } else {
+              present_and_record(inout r, inout recorder, view, update, on_action)
+              if r.quit || r.failed {
+                stopped = true
+              } else {
+                s += 1usize
+              }
+            }
+          }
+        }
+        if !stopped && !r.quit && !r.failed {
+          if tick_and_record(inout r, inout work, inout recorder, update) { r.exhausted = true }
+        }
+      }
+    }
+  }
+  let out = r.finish()
+  var rec = recorder.finish(name)
+  rec.failed = out.failed
+  rec.reason = out.reason
+  RecordedRun(outcome: out, recording: rec)
+}

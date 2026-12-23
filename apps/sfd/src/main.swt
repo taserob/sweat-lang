@@ -11,7 +11,7 @@ use std.path (dirname, normalize, basename)
 use std.thread (Thread, SyncChannel, cpu_count)
 use std.rt (to_int, to_usize)
 use std.regex (Regex, RegexMatcher)
-use walk (Glob, Walker, Entry, entries, child, parse_size, target_info, info, fast_paths)
+use walk (Glob, Walker, Entry, entries, child, parse_size, target_info, info, fast_paths, fast_paths_parallel)
 use std.datetime (DateTime, parse_rfc3339_utc)
 
 struct Size {
@@ -91,6 +91,27 @@ struct Rule {
 const PIN_PARENT: Bool = true
 @cfg(not(target_os = "macos"))
 const PIN_PARENT: Bool = false
+
+// Streaming fast_paths exists on macOS (getdirentries64) and Linux
+// (getdents64); other targets fall back to the ordinary scan.
+@cfg(target_os = "macos")
+const FAST_STREAM: Bool = true
+@cfg(target_os = "linux")
+const FAST_STREAM: Bool = true
+@cfg(all(not(target_os = "macos"), not(target_os = "linux")))
+const FAST_STREAM: Bool = false
+
+// macOS takes the streaming path for the default thread count (its
+// scan path is thread-limited there); Linux keeps the default parallel.
+@cfg(target_os = "macos")
+const FAST_DEFAULT: Bool = true
+@cfg(not(target_os = "macos"))
+const FAST_DEFAULT: Bool = false
+
+@cfg(target_os = "linux")
+const FAST_PARALLEL_DEFAULT: Bool = true
+@cfg(not(target_os = "linux"))
+const FAST_PARALLEL_DEFAULT: Bool = false
 
 struct Job {
   path: String
@@ -596,7 +617,7 @@ fn scan(inout walker: Walker, ref o: Options, job: Job, inout re: RegexMatcher, 
 
 fn scan_group(inout walker: Walker, ref o: Options, ref group: List[Job], inout re: RegexMatcher, ref regex: Regex) io -> List[Batch] {
   var batches: List[Batch] = List.empty()
-  if PIN_PARENT && group.len() > 1usize { (inout walker).pin_parent(group[0].path) }
+  if FAST_STREAM && group.len() > 1usize { (inout walker).pin_parent(group[0].path) }
   for job in group {
     (inout batches).push(scan(inout walker, o, job, inout re, regex))
   }
@@ -633,6 +654,33 @@ fn git_root_dir(path: String) io -> String {
     base = parent
   }
   ""
+}
+
+// True when any ancestor ignore source the scan path would load
+// actually exists: global gitignore, .git/info/exclude, or a
+// .gitignore from the git root down to the search root's parent.
+// A bare ".git" directory with no ignore files applies no rules.
+fn ancestor_rules_exist(resolved: String, git_root: String) io -> Bool {
+  var global_ignore = ""
+  if let xdg = var_opt("XDG_CONFIG_HOME") {
+    if !xdg.is_empty() { global_ignore = child(xdg, "git/ignore") }
+  }
+  if global_ignore.is_empty() {
+    if let home = var_opt("HOME") {
+      if !home.is_empty() { global_ignore = child(home, ".config/git/ignore") }
+    }
+  }
+  if !global_ignore.is_empty() && exists(global_ignore) { return true }
+  if exists(child(child(git_root, ".git"), "info/exclude")) { return true }
+  var cur = dirname(resolved)
+  loop {
+    if exists(child(cur, ".gitignore")) { return true }
+    if cur == git_root { break }
+    let parent = dirname(cur)
+    if parent == cur { break }
+    cur = parent
+  }
+  false
 }
 
 fn load_ancestor_rules(resolved: String, git_root: String, inout rules: List[Rule]) io -> Unit {
@@ -673,19 +721,47 @@ fn load_ancestor_rules(resolved: String, git_root: String, inout rules: List[Rul
 fn main() io -> Unit {
   var roots: List[String] = List.empty()
   var o = parse_options(inout roots)
-  if PIN_PARENT && o.threads == 0 && roots.len() == 1usize && !o.tracked && !o.color && !o.stat && !o.full && !o.absolute && o.glob.is_none() && !o.ignore && o.command.is_empty() && o.exclude.is_empty() && o.extensions.len() <= 1usize && (o.pattern.is_empty() || o.fixed) && (o.kinds == "f" || o.kinds == "l") && o.min >= 1 && o.max >= 1 {
+  // Streaming fast paths handle ignore files *inside* the walked tree
+  // by bailing to the scan fallback, but ancestor repository rules
+  // (.gitignore above the root, .git/info/exclude, global gitignore)
+  // are loaded only by the scan path. In ignore mode the fast gate
+  // therefore also requires that no ancestor ignore file exists
+  // (a bare ".git" directory with no ignore files applies no rules).
+  var fast_ignore_ok = !o.ignore
+  if o.ignore && !roots.is_empty() {
+    var probe = roots[0]
+    while probe.len() > 1usize && probe.ends_with("/") { probe = probe.slice(0usize, probe.len() - 1usize) }
+    let probe_base = if probe.is_empty() { "." } else { probe }
+    let resolved_probe = absolute(o.cwd, probe_base)
+    let groot = git_root_dir(resolved_probe)
+    fast_ignore_ok = groot.is_empty() || !ancestor_rules_exist(resolved_probe, groot)
+  }
+  if FAST_STREAM && fast_ignore_ok && (o.threads == 1 || o.threads > 1 || (o.threads == 0 && (FAST_DEFAULT || FAST_PARALLEL_DEFAULT))) && roots.len() == 1usize && !o.tracked && !o.color && !o.stat && !o.full && !o.absolute && o.glob.is_none() && o.command.is_empty() && o.exclude.is_empty() && o.extensions.len() <= 1usize && (o.pattern.is_empty() || o.fixed) && (o.kinds.is_empty() || o.kinds == "f" || o.kinds == "l") && o.min >= 1 && o.max >= 1 {
     var path = roots[0]
     while path.len() > 1usize && path.ends_with("/") { path = path.slice(0usize, path.len() - 1usize) }
     let base = if path.is_empty() { "." } else { path }
-    let kind = if o.kinds == "f" { 8u8 } else { 10u8 }
+    let kind = if o.kinds == "f" { 8u8 } else if o.kinds == "l" { 10u8 } else { 0u8 }
     let ext = if o.extensions.is_empty() { "" } else { o.extensions[0] }
-    match fast_paths(base, child(path, ""), ext, o.end.byte_at(0usize), kind, o.hidden, o.pattern, o.fold, o.min, o.max) {
-      .some(status) {
-        if status == 2 { die("write failed") }
-        if status != 0 { exit(1) }
-        return
+    if o.threads > 1 || (o.threads == 0 && FAST_PARALLEL_DEFAULT) {
+      let want = if o.threads == 0 { 8 } else { o.threads }
+      match fast_paths_parallel(base, child(path, ""), ext, o.end.byte_at(0usize), kind, o.hidden, o.ignore, o.pattern, o.fold, o.min, o.max, want) {
+        .some(status) {
+          if status == 2 { die("write failed") }
+          if status != 0 { exit(1) }
+          return
+        }
+        .none {}
       }
-      .none {}
+    }
+    if o.threads == 1 || (o.threads == 0 && FAST_DEFAULT) {
+      match fast_paths(base, child(path, ""), ext, o.end.byte_at(0usize), kind, o.hidden, o.ignore, o.pattern, o.fold, o.min, o.max) {
+        .some(status) {
+          if status == 2 { die("write failed") }
+          if status != 0 { exit(1) }
+          return
+        }
+        .none {}
+      }
     }
   }
   if o.threads == 0 {

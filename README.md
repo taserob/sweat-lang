@@ -2,14 +2,46 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.1 (`1.1.5`).** Choose Linux, macOS on Apple silicon or Windows x64. The language,
-standard library and package formats can change between preview builds.
+**Alpha 1.2 · 1.2.0.** [Build your first program](#quick-start) ·
+[Connect a coding agent](tools/sweat-mcp/README.md#set-up-the-standalone-server) ·
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 [Website (`sweat.sh`)](https://sweat.sh) · [Searchable Docs](https://sweat.sh/docs/) · [Language Spec](SPEC.md) · [AI Agent Reference](AGENTS.md) · [Examples](examples/) · [License (MIT)](LICENSE) · [Unicode data license](LICENSE-UNICODE.txt) · [Trademarks](TRADEMARK.md)
 
 ---
+
+## Quick Start
+
+[Download and verify the signed SDK](https://sweat.sh/downloads/) for Linux,
+macOS on Apple silicon or Windows x64, or [build from source](#build-from-source).
+Use the documentation bundled with the version shown by `sweat --version`.
+
+From the extracted SDK on Linux or macOS, create a command-line program:
+
+```sh
+./bin/sweat --version
+./bin/sweat init reports --template cli
+./bin/sweat check reports
+./bin/sweat test reports
+./bin/sweat build reports --release --strip -o reports-cli
+./reports-cli 3
+```
+
+The program prints `14`: 1² + 2² + 3². Open `reports/src/main.swt` to
+explore the function and its two tests. The template forbids `unsafe`
+and rejects discarded results marked `must_use`.
+
+[Windows PowerShell commands](docs/DESKTOP.md#windows-x64) ·
+[Linux installation](docs/PREVIEW.md) · [Project templates](docs/TEMPLATES.md) ·
+[SDK commands](tools/README.md#sdk-command-index)
+
+For a coding agent, point your MCP client at the absolute path to
+`bin/sweat-mcp` (`bin/sweat-mcp.exe` on Windows) and start it in a trusted
+project. Call `sweat_onboarding` with `{}` first. The [agent quick start](tools/sweat-mcp/README.md#set-up-the-standalone-server)
+includes a configuration example and a check you can run without a client.
+
+## How Sweat works
 
 Sweat is a self-hosted native compiler ([verified Sweat seed](bootstrap/README.md) → `stage1` → `stage2 == stage3` SHA-256 fixpoint) with **no LLVM**, **no libc by default**, and **no external linker by default**. Its native backends implement register allocation and SIMD. The stripped x86-64 hello example is 840 bytes. Run `make bench-rust` to compare the six benchmark kernels with Rust on your machine.
 
@@ -66,19 +98,11 @@ fn main() async io {
 
 ---
 
-## Quick Start
+## Build from source
 
-[Download a signed SDK or Linux compiler and verify the archive](https://sweat.sh/downloads/)
-or get the [signed source archive](https://github.com/taserob/sweat-lang/releases/tag/v1.1.5).
-The public repository contains one snapshot per release. Development happens
-separately. Use a release tag when reporting bugs or proposing changes.
-
-Follow the [macOS and Windows walkthrough](docs/DESKTOP.md) or the
-[Linux guide](docs/PREVIEW.md). The [command index](tools/README.md#sdk-command-index)
-lists the prebuilt tools for each host. Each full SDK includes the public
-source tree, offline reference, examples, tests and 27 packages.
-
-### Build from source
+Each full SDK includes the source tree, offline reference, examples, tests
+and offline packages (29 in 1.2.0). The [public repository](https://github.com/taserob/sweat-lang/releases)
+has one source snapshot per signed release.
 
 From a trusted source checkout on x86-64 Linux, install GNU Make,
 coreutils, xz and cmp. Read the [seed trust model](bootstrap/README.md)
@@ -91,8 +115,9 @@ make bootstrap
 ./build/hello
 ```
 
-The last command prints `Hello, world!`. Use the stage 2 compiler for your
-projects. The root `./sweat` executable is the pinned bootstrap seed.
+The last command prints `Hello, world!`. To create the `reports` project in
+this checkout, use `./build/sweat-stage2` in place of `./bin/sweat` in the
+quick start. The root `./sweat` executable is the pinned bootstrap seed.
 
 ### Install for your user
 
@@ -104,16 +129,13 @@ follow the [archive guide](docs/PREVIEW.md). See the [local release checklist
 and roadmap](docs/RELEASE.md) for prerequisites and verification.
 
 Linux preview archives contain a reversible `bin/sweat-install` command
-and [27 packages for offline use](packages/README.md). Linux ARM64 is
+and [29 packages for offline use](packages/README.md). Linux ARM64 is
 experimental and tested under QEMU. See [release readiness](docs/READINESS.md)
 for the limits of the current validation.
 
-Run `./build/sweat-stage2 init --list-templates` to see the
-[project templates](docs/TEMPLATES.md). For example,
-`./build/sweat-stage2 init reports --template cli` creates a concurrent
-command-line example with both safety lints enabled.
+Run `./build/sweat-stage2 init --list-templates` to see the project templates.
 
-Build all 41 [native Linux command-line tools](apps/README.md) with
+Build all 55 [native Linux command-line tools](apps/README.md) with
 `make cli-tools`. The executables go into `build/`. The
 [command index](apps/ROADMAP.md) includes examples for 32 pipeline,
 filesystem, data and process utilities, alongside `sgrep`, `sfd`, `sdu`,
@@ -126,7 +148,7 @@ Linux binaries and Dockerfile build contexts into OCI images. For Apple apps,
 [the iOS guide](docs/IOS.md) shows how to link an ARM64 Sweat object into
 an Xcode target for a device or Apple Silicon simulator.
 
-### Development branch additions
+### Project tools and compile-time programming
 
 [Development workflows](docs/DEVELOPMENT_WORKFLOWS.md) covers compiler
 pins, bundled skills, typed HTML and SQL generation, and live function
@@ -165,6 +187,11 @@ analysis and [BigInt and Decimal](packages/numeric/README.md) for exact arithmet
 and [PostgreSQL pools and migrations](packages/postgres/README.md).
 
 ### Concurrency and performance
+
+Use [Linux fibers](packages/fibers/README.md) to suspend tasks on sockets,
+timers and mailboxes. For independent fixed-array work, [`simd for`,
+`par for` and `par simd for`](docs/PAR_FOR.md) let the compiler check
+iteration independence and accelerate eligible `F32` loops on Linux x86-64.
 
 Join [nested tasks](docs/NESTED_POOL.md) within a bounded pool,
 explore thread schedules with [concurrency checks](packages/concurrency-check/README.md),
@@ -227,7 +254,14 @@ pool tests and exact-action replay with Tear 0.3.1.
 ```sh
 ./build/sweat-stage2 check examples/capabilities --incremental
 ./build/sweat-stage2 test examples/capabilities --affected --json
-./build/sweat-stage2 test examples/taseos-sweat --workspace --affected
+```
+
+To try affected tests across packages, create a workspace with a CLI member:
+
+```sh
+./build/sweat-stage2 init lab --workspace
+./build/sweat-stage2 init lab/crates/reports --template cli
+./build/sweat-stage2 test lab --workspace --affected
 ```
 
 Package builds use the local artifact cache by default. For a single file,
@@ -263,13 +297,18 @@ or other inputs outside the compiler's source graph. Both modes use
 The [capabilities example](examples/capabilities/src/main.swt) uses named
 effects and typed failures to run the same code with real files and a
 clock or with deterministic test handlers. See the
-[comparison with Blood](docs/BLOOD_COMPARISON.md) for current limits.
+[comparison with Blood](docs/BLOOD_COMPARISON.md) for current limits and
+the [Blood, Odin, Goose and WasmShake review](docs/LANGUAGE_COMPARISON.md)
+for the changes tested in 1.1.7 and their limits.
 
 ---
 
 ## Benchmarks: Sweat vs. `rustc -O`
 
-Measured via `make bench-rust` ([tests/bench_vs_rust.py](tests/bench_vs_rust.py), median of 5 runs on AMD Ryzen 9 8945HX, `rustc 1.98.0`, identical verified checksums across all 4 builds, `heap_live_count() == 0`):
+These measurements predate 1.1.7. Run `make bench-rust` to compare your
+build on the same workloads. The [benchmark](tests/bench_vs_rust.py)
+recorded the median of five runs on an AMD Ryzen 9 8945HX with `rustc 1.98.0`.
+All four builds produced the same checksums. Sweat reported `heap_live_count() == 0`.
 
 | Metric / Kernel | Sweat `--no-opt` | **Sweat** | `rustc -O` | `rustc -O native` | Sweat vs. `rustc -O` |
 |---|---:|---:|---:|---:|---:|
@@ -305,7 +344,9 @@ See the [compile-time programming guide](docs/METAPROGRAMMING.md) for field quer
 
 ### Standard Library
 
-The [generated library reference](docs/agent/llms-full.txt) lists every public signature.
+The [1.2.0 library reference](docs/agent/llms-full.txt) covers 63 modules and
+5,111 symbols, including compiler intrinsics in `std.rt`. Use `std.mem.replace`
+to take ownership of a field or list element while keeping the slot initialized.
 Use [collections and text processing](docs/COLLECTIONS.md) for double-ended
 queues, priority queues, sorted lookups, set operations, reusable text buffers
 and lazy line parsing. The guide includes the search benchmark and optional
@@ -316,14 +357,26 @@ Go and Rust comparisons.
 | **Core & Runtime** | `std.core`, `std.collections`, `std.strings`, `std.io`, `std.fs` (`fsync` `atomic_write`/`atomic_write_bytes`), `std.path`, `std.env`, `std.time` (absolute-deadline sleep, `FramePacer`, `FixedTimestep`), `std.math`, `std.simd`, `std.cli`, `std.log` |
 | **Concurrency & Systems** | `std.thread` (M:N work-stealing `TaskPool`, futex `SyncMutex`/`SyncChannel`, SCHED_FIFO/RR/DEADLINE, CPU affinity, `mlockall`), `std.arena`, `std.ring`, `std.caps`, `std.ffi`, `std.hotreload`, `std.sandbox` (Linux Landlock/seccomp, macOS Seatbelt SBPL, Windows Job Objects + Restricted Token) |
 | **Cross-OS Desktop, PTY & IPC** | `std.gui` (unified `GuiWindow` + `NativeSurfaceHandle`), `std.pty` (unified `CrossPty`), `std.input` (evdev gamepads: normalised state, hot-plug, rumble), `std.wayland` (Linux SHM/clipboard/HiDPI/evdev + `sweat wl-scan`), `std.cocoa` (macOS AppKit/CoreGraphics/Darwin PTY/Seatbelt), `std.win32` (Windows HWND/StretchDIBits/HiDPI/ConPTY/Job Objects), `std.dbus`, `std.unix`, `std.proc`, `std.os` |
-| **Post-Quantum & Modern Crypto** | `std.pqc` (`ML-KEM-1024`, `ML-DSA-87`, `X25519`, `Ed25519`, `AES-128/256-GCM` with AES-NI + PCLMULQDQ, `BLAKE3`, `BLAKE2b`, `ChaCha20-Poly1305`, `Argon2id`, `SHA-2`/`SHA-3`, `ct_eq`, 64-bit `secure_zero`), `std.zeroize` |
-| **Networking & Protocols** | `std.net` (IPv4/IPv6), `std.dns`, `std.url`, `std.tls` (TLS 1.3 client & server), `std.http`, `std.ws`, `std.quic` (QUIC v1 packet codecs and certificate-verified IPv4 sockets via `QuicClient.connect_verified_ipv4` and `QuicStreamListener`, with multiplexed bidirectional streams and automatic 1-RTT key rotation), `std.mail` (MIME/SMTP+STARTTLS/IMAP) |
+| **Post-Quantum & Modern Crypto** | `std.pqc` (`ML-KEM-1024`, `ML-DSA-65`/`87`, `X25519`, `Ed25519`, `AES-128/256-GCM` with AES-NI + PCLMULQDQ, `BLAKE3`, `BLAKE2b`, `ChaCha20-Poly1305`, `Argon2id`, `SHA-2`/`SHA-3`, `ct_eq`, 64-bit `secure_zero`), `std.zeroize` |
+| **Networking & Protocols** | `std.net` (IPv4/IPv6), `std.dns`, `std.url`, `std.tls` (TLS 1.3 client & server), `std.http`, `std.ws`, `std.quic` (QUIC v1 packet codecs, certificate-verified sockets, multiplexed streams, automatic 1-RTT key rotation and experimental [HTTP/3 with static or dynamic QPACK](docs/HTTP3.md)), `std.mail` (MIME/SMTP+STARTTLS/IMAP) |
 | **Data, Storage & Text** | `std.sqlite` (embedded SQLite Format v3), `std.compress` (DEFLATE/zlib/gzip/Zstd/CRC32), `std.xz` (XZ decoding), `std.archive` (TAR/ZIP), `std.bin` (Postcard 1.x), `std.json`, `std.toml`, `std.xml`, `std.regex`, `std.unicode` (16.0.0), `std.datetime` (TZif), `std.base64`, `std.uuid` |
 | **Media, Graphics & GPU UI** | `std.image` (PNG/JPEG, GIF encoding, 2D primitives), `std.kms` (Linux DRM/KMS), `std.font` (TrueType/OpenType + `GlyphCache`), `std.pdf` (PDF 1.7), `std.vecmath` (F32 Vec/Quat/Mat4, projections, frustum culling, sRGB), `std.dsp` (biquads, FFT, windows, resampler, dither), `std.audio` (ALSA PCM playback/capture, real-time `AudioStream` with opt-in `SCHED_FIFO`/`mlockall`, WAV codec), `std.flac` (RFC 9639 FLAC decoder/encoder), `std.vulkan` (Vulkan 1.3 compute/graphics + Wayland swapchain through the system loader; FFI, needs `--link-c`), plus [`packages/sweat-ui`](packages/sweat-ui/) (GPUI/Rune-style GPU UI library) |
 
 Use `std.env.arg_at(i)` on native targets to copy a single command-line argument. Index zero is the program name. A missing argument returns `none` and an empty argument returns `some("")`. Use `std.env.args()` when you need the whole list.
 
-`std.json` keeps fractions, exponents and integers outside the signed 64-bit range as decimal text. Use `JsonDoc.as_int` for representable integers and `JsonDoc.as_number_text` when precision matters. The parser accepts one complete document and decodes UTF-16 escape pairs into UTF-8. The `std.pqc` HKDF expand functions return empty bytes if the requested output exceeds 255 hash blocks.
+`std.json` retains the input and exposes byte spans. Use `JsonDoc.as_int` for representable integers, `as_f64` for binary64 conversion and `as_number_text` when exact decimal spelling matters. The parser accepts one complete document and decodes UTF-16 escape pairs into UTF-8.
+
+`std.sqlite` writes with a rollback journal. Confirm `PRAGMA journal_mode` returns `delete` before writing a file. Enabling WAL returns `DbError`. Existing WAL databases support sequential reads with shared-index locking. Keep copies without a shared-memory index offline. Never delete a live `-wal` or `-shm` file.
+
+TLS and QUIC support Ed25519 client certificates on verified connections.
+For P-256 client certificates on Linux x86-64, install OpenSSL 3 development
+files and build with `--features openssl-p256 --link-c -lcrypto`. This links
+libc and libcrypto. Import an unencrypted PKCS#8 key with
+`ClientIdentity.from_openssl_p256_pkcs8_der` or `from_openssl_p256_pem`.
+Use a trusted OpenSSL configuration. Prefer DER in a buffer you can wipe
+after import. The default zero-libc build rejects these constructors.
+
+The `std.pqc` HKDF expand functions return empty bytes if the requested output exceeds 255 hash blocks.
 
 `std.image.Image.copy_rect(src, sx, sy, w, h, dx, dy)` copies RGBA bytes without alpha blending, clipping source and destination together. For scrolling within one image, use `(inout image).copy_rect_within(sx, sy, w, h, dx, dy)`; overlaps behave as if read from a snapshot, but uniquely owned images need no temporary allocation. For example, `(inout viewport).copy_rect_within(0i32, 24i32, 2560i32, 1576i32, 0i32, 0i32)` scrolls existing pixels upward by 24 rows; repaint the exposed bottom rows afterward. Both methods ignore nonpositive or fully clipped extents, preserve shared-image value semantics, and panic on undersized pixel storage when a copy intersects the image.
 
@@ -338,15 +391,15 @@ Use `std.env.arg_at(i)` on native targets to copy a single command-line argument
 | Directory / File | Contents |
 |---|---|
 | [`compiler/`](compiler/) | Self-hosted Sweat compiler, optimizer, native backends, embedded standard library, LSP, MCP, REPL and package manager |
-| [`apps/`](apps/) | 41 native [command-line tools](apps/README.md), [command index](apps/ROADMAP.md), and [local benchmark results](apps/BENCHMARKS.md) |
+| [`apps/`](apps/) | 55 native [command-line tools](apps/README.md), [command index](apps/ROADMAP.md), and [local benchmark results](apps/BENCHMARKS.md) |
 | [`packages/`](packages/) | First-party libraries including [Sweat UI](packages/sweat-ui/), [Charts](packages/charts/), [DataFrames](packages/dataframe/), [Redis](packages/redis/), [PostgreSQL](packages/postgres/) and the [render graph](packages/render-graph/) |
 | [`bootstrap/`](bootstrap/) | Pinned Linux x86-64 Sweat compiler, checksums and reproduction instructions |
-| [`examples/`](examples/) | 6 flagship apps: [`hello`](examples/hello/), [`tase-pqc`](examples/tase-pqc/), [`tase-httpd`](examples/tase-httpd/), [`tase-os`](examples/tase-os/) (UEFI + Ring-0 kernel), [`taseos-sweat`](examples/taseos-sweat/) (5-crate `forbid(unsafe)` workspace), [`tase-browser`](examples/tase-browser/) |
+| [`examples/`](examples/) | Start with [`hello`](examples/hello/), an [HTTP server](examples/tase-httpd/), a [browser](examples/tase-browser/) or a [concurrency simulation](examples/sim-counter/) |
 | [`docs/`](docs/) | Documentation hub: [grammar.lark](docs/grammar.lark), [diagnostics.md](docs/diagnostics.md), [AUDIT.md](docs/AUDIT.md), [BROWSER_BENCHMARK.md](docs/BROWSER_BENCHMARK.md), [LINGUIST.md](docs/LINGUIST.md), and [`docs/agent/`](docs/agent/) |
 | [`editors/`](editors/) | VS Code extension (`editors/vscode/`), TextMate grammar (also at [`taserob/grammar`](https://github.com/taserob/grammar)), GDB pretty-printers (`editors/gdb/`), LLDB providers (`editors/lldb/`), and Tree-sitter grammar (`editors/tree-sitter-sweat/`) |
 | [`tests/`](tests/) | Functional, concurrency, security, cross-target and fuzz tests, plus workload and browser benchmarks |
 | [`tools/`](tools/) | [Native developer tools](tools/README.md), including the [dictionary generator](tools/agent-dict/), [MCP server](tools/sweat-mcp/) and [source audit](tools/sweat_audit/) |
-| [`SPEC.md`](SPEC.md) · [`AGENTS.md`](AGENTS.md) | Normative language specification (32 grammar-verified blocks) and AI agent quick-start guide |
+| [`SPEC.md`](SPEC.md) · [`AGENTS.md`](AGENTS.md) | Normative language specification with tested examples and AI agent quick-start guide |
 
 ---
 
@@ -356,7 +409,7 @@ The [agent dictionary](docs/agent/dictionary.json) includes compiler-extracted s
 
 - **Files:** [AGENTS.md](AGENTS.md) · [docs/agent/llms.txt](docs/agent/llms.txt) · [docs/agent/llms-full.txt](docs/agent/llms-full.txt) · [docs/agent/dictionary.json](docs/agent/dictionary.json) · [docs/agent/mcp.json](docs/agent/mcp.json)
 - **Hosted online:** `https://sweat.sh/docs/` · `https://sweat.sh/llms.txt` · `https://sweat.sh/llms-full.txt` · `https://sweat.sh/agent/dictionary.json` · `https://sweat.sh/.well-known/mcp.json`
-- [Standalone MCP server](tools/sweat-mcp/README.md) with four resources and a 51-tool catalog on all four SDK hosts. Run `sweat_tools` to discover installed commands. Use `sweat_gate` for a one-shot check/lint/audit/leak-test/build scorecard and `sweat_verify` to check several build targets in one call.
+- [Standalone MCP server](tools/sweat-mcp/README.md) with five resources and 55 tools in 1.2.0. Start with `sweat_onboarding {}` or `build/sweat-mcp --call sweat_onboarding` to check installation and policy. Use `sweat_gate` for a combined report and `sweat_verify` to check several build targets in one call. Check `stages.test.executed` in the report: by default the server only lists tests.
 - Pass `verify_contracts=true` to `sweat_check` or `sweat_gate` to see which clauses the compiler proved, refuted or kept as runtime checks.
 - Run `sweat query impact compiler str_eq` to list affected callers and tests. A qualified name such as `sweatc.mem.str_eq` selects a single module. The same filter works with `callers`, `callees`, `effect_set` and `failure_points`.
 - The built-in `sweat mcp` server is deprecated. Use `sweat-mcp` for MCP clients or `sweat query` for command-line queries.

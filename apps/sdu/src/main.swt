@@ -7,10 +7,10 @@ use sdu.snapshot (Snapshot, snapshot, encode_item, save)
 use std.io (println, eprintln, BufWriter)
 use std.fs (is_file, read_bounded)
 use std.path (basename, extension, normalize)
-use std.rt (to_usize)
+use std.rt (to_usize, to_int)
 use std.proc (exit)
 use std.thread (Thread, SyncChannel, cpu_count)
-use walk (Walker, Entry, child, entries, info, Glob, parse_size, logical_summary)
+use walk (Walker, Entry, child, entries, info, Glob, parse_size, logical_summary, linux_subtree, linux_parallel_totals, linux_du_lines)
 
 // Keep the default bulk-metadata queue bounded to 3 on Darwin to avoid
 // XNU APFS lock contention on 4+ concurrent metadata readers. Explicit
@@ -22,7 +22,7 @@ const BULK: Bool = true
 @cfg(not(target_os = "macos"))
 const BULK: Bool = false
 @cfg(not(target_os = "macos"))
-const DEFAULT_MAX: USize = 32usize
+const DEFAULT_MAX: USize = 24usize
 
 struct Options {
   source: String
@@ -116,11 +116,36 @@ fn sum_bytes(a: U64, b: U64) io -> U64 {
   a + b
 }
 
-fn print_size(path: String, total: U64, ref o: Options) io -> Unit {
+fn size_text(total: U64, ref o: Options) -> String {
   // Round up without overflowing even at the largest valid byte count.
   let units = if total == 0u64 { 0u64 } else { (total - 1u64) / o.unit + 1u64 }
-  let value = if o.human { human(total) } else { "{units}" }
-  println("{value}\t{path}")
+  if o.human { human(total) } else { "{units}" }
+}
+
+fn print_size(path: String, total: U64, ref o: Options) io -> Unit {
+  println("{size_text(total, o)}\t{path}")
+}
+
+fn merge_items(inout result: Batch, ref job: Directory, ref items: List[Entry], device: U64, ref o: Options) io -> Unit {
+  for e in items {
+    if e.kind == 0u8 || (job.depth >= 256 && e.kind == 4u8) {
+      result.error = "cannot inspect " + child(job.path, e.name)
+      continue
+    }
+    if o.one_fs && e.dev != device { continue }
+    if e.kind == 4u8 {
+      (inout result.children).push(Directory(path: child(job.path, e.name), depth: job.depth + 1))
+    } else {
+      if e.kind == 10u8 { result.links += 1u64 }
+      else { result.files += 1u64 }
+      if !o.links && e.links > 1u32 {
+        (inout result.shared).push(e)
+        continue
+      }
+    }
+    result.disk += size(e, false)
+    result.apparent += size(e, true)
+  }
 }
 
 // Summary workers reduce each directory locally. Only directories and
@@ -131,6 +156,23 @@ fn summarize(inout walker: Walker, ref group: List[Directory], device: U64, ref 
   if BULK && group.len() > 1usize { (inout walker).pin_parent(group[0].path) }
   for job in group {
     result.dirs += 1u64
+    // Linux fast subtree reducer: the root job fans out to its direct
+    // subdirectories (descend=false) so the coordinator can parallelize;
+    // worker jobs reduce their whole subtree in walk with no per-subdir
+    // String allocations. Option.none falls back to the totals listing.
+    match linux_subtree(job.path, o.one_fs, device, 256 - job.depth, job.depth != 0) {
+      .some(sub) {
+        result.dirs += sub.dirs
+        result.disk += sub.disk
+        result.apparent += sub.apparent
+        result.files += sub.files
+        result.links += sub.links
+        if result.error.is_empty() { result.error = sub.error }
+        merge_items(inout result, job, sub.shared, device, o)
+        continue
+      }
+      .none {}
+    }
     let listing_result = if BULK && o.apparent && !o.json && !o.one_fs {
       (inout walker).logical_tree(job.path, job.depth == 0 && o.threads == 0usize)
     } else { (inout walker).totals(job.path, o.one_fs, device) }
@@ -141,25 +183,7 @@ fn summarize(inout walker: Walker, ref group: List[Directory], device: U64, ref 
         result.apparent += listing.apparent
         result.files += listing.files
         result.links += listing.links
-        for e in listing.items {
-          if e.kind == 0u8 || (job.depth >= 256 && e.kind == 4u8) {
-            result.error = "cannot inspect " + child(job.path, e.name)
-            continue
-          }
-          if o.one_fs && e.dev != device { continue }
-          if e.kind == 4u8 {
-            (inout result.children).push(Directory(path: child(job.path, e.name), depth: job.depth + 1))
-          } else {
-            if e.kind == 10u8 { result.links += 1u64 }
-            else { result.files += 1u64 }
-            if !o.links && e.links > 1u32 {
-              (inout result.shared).push(e)
-              continue
-            }
-          }
-          result.disk += size(e, false)
-          result.apparent += size(e, true)
-        }
+        merge_items(inout result, job, listing.items, device, o)
       }
       .err(msg) { result.error = msg }
     }
@@ -209,6 +233,52 @@ fn summary(path: String, root: Entry, ref o: Options, inout s: Scan) io -> U64 {
   var active = 0
   s.disk = size(root, false)
   s.apparent = size(root, true)
+  // Linux parallel subtree reducer: partition the root's subdirectories
+  // across workers in walk (no coordinator, no per-subdir path Strings).
+  // Option.none falls through to the coordinator below.
+  var want = o.threads
+  if want == 0usize {
+    want = cpu_count()
+    if want > DEFAULT_MAX { want = DEFAULT_MAX }
+  }
+  if want > 32usize { want = 32usize }
+  if want < 1usize { want = 1usize }
+  match linux_parallel_totals(path, o.one_fs, device, to_int(want)) {
+    .some(sub) {
+      s.dirs += sub.dirs + 1u64
+      s.files += sub.files
+      s.links += sub.links
+      s.disk += sub.disk
+      s.apparent += sub.apparent
+      if !sub.error.is_empty() {
+        eprintln("sdu: " + sub.error)
+        s.failed = true
+      }
+      for e in sub.shared {
+        if e.kind == 0u8 {
+          eprintln("sdu: cannot inspect " + e.name)
+          s.failed = true
+          continue
+        }
+        if e.kind == 10u8 { s.links += 1u64 } else { s.files += 1u64 }
+        if !o.links && e.links > 1u32 {
+          if mark_seen(inout s.seen, e.dev, e.ino) {
+            s.disk += size(e, false)
+            s.apparent += size(e, true)
+          } else {
+            s.deduped_links += 1u64
+            s.deduped_disk += size(e, false)
+            s.deduped_apparent += size(e, true)
+          }
+        } else {
+          s.disk += size(e, false)
+          s.apparent += size(e, true)
+        }
+      }
+      return if o.apparent { s.apparent } else { s.disk }
+    }
+    .none {}
+  }
   var local = Walker.new()
   // Avoid creating channels or querying the CPU count when the local
   // walker finishes the tree. This includes flat and bulk directory scans.
@@ -392,6 +462,40 @@ fn visit(path: String, e: Entry, depth: Int, inout doc: Snapshot, ref o: Options
   let apparent = s.apparent
   let count = s.files + s.links
   let directory = e.kind == 4u8
+  // Plain single-root listing: one fast walk yields every directory
+  // total in postorder (Linux; Option.none/incomplete falls through to
+  // the ordinary traversal below with identical semantics).
+  if directory && depth == 0 && o.depth > 0 && o.source.is_empty() && o.destination.is_empty() && !o.ranked && !o.json && !o.files && o.exclude.is_empty() && !o.caches && !o.kernfs && !o.multiple {
+    match linux_du_lines(path, o.one_fs, e.dev, o.links) {
+      .some(res) {
+        if !res.incomplete {
+          for msg in res.errors {
+            eprintln("sdu: " + msg)
+            s.failed = true
+          }
+          s.disk = sum_bytes(sum_bytes(s.disk, size(e, false)), res.disk)
+          s.apparent = sum_bytes(sum_bytes(s.apparent, size(e, true)), res.apparent)
+          s.dirs += res.dirs + 1u64
+          s.files += res.files
+          s.links += res.links
+          let total = if o.apparent { sum_bytes(size(e, true), res.apparent) } else { sum_bytes(size(e, false), res.disk) }
+          var out = BufWriter.new(1)
+          for line in res.lines {
+            let lt = if o.apparent { line.apparent } else { line.disk }
+            if lt >= o.threshold && line.depth <= o.depth {
+              (inout out).write_line(size_text(lt, o) + "\t" + line.path) else die("write failed")
+            }
+          }
+          if total >= o.threshold {
+            (inout out).write_line(size_text(total, o) + "\t" + path) else die("write failed")
+          }
+          (inout out).flush() else die("write failed")
+          return total
+        }
+      }
+      .none {}
+    }
+  }
   if !o.destination.is_empty() {
     let name = if depth == 0 { path } else { e.name }
     if depth > 0 { (inout s.parts).push(",") }

@@ -403,6 +403,46 @@ fn main() {
 
     src = root / "probe.swt"
     cmd = [sw, "check", str(src), "--verify-contracts", "--json"]
+    # A structural equality with a custom element Eq calls user code, so an
+    # ensures clause containing it stays residual (and runs at runtime) even
+    # when the other disjunct is proved.
+    write(src, """use std.io (print)
+struct EqCounter {
+  v: Int
+  hits: Box[Int]
+}
+impl Eq for EqCounter {
+  fn eq(ref self, ref o: EqCounter) -> Bool {
+    self.hits.set(self.hits.get() + 1)
+    self.v == o.v
+  }
+}
+@inline(never)
+fn structural(a: [EqCounter; 1], b: [EqCounter; 1], n: Int) -> Int {
+  requires n >= 0
+  ensures (a == b) || n >= 0
+  n
+}
+fn main() io {
+  let hits = Box.new(0)
+  let a = [EqCounter(v: 1, hits: hits)]
+  let b = [EqCounter(v: 2, hits: hits)]
+  let r = structural(a, b, 3)
+  print("r={r} hits={hits.get()}\\n")
+}
+""")
+    r = run([*cmd, "--json"])
+    report = json.loads(r.stdout)
+    statuses = [c["status"] for c in report["clauses"]]
+    check(
+        r.returncode == 0 and statuses == ["residual", "residual"],
+        "structural-eq ensures clause is not proved/elided", r.stdout + r.stderr)
+    binary = root / "structural-bin"
+    build = run([sw, "build", str(src), "--no-cache", "-o", str(binary)])
+    rr = run([str(binary)]) if build.returncode == 0 else build
+    check(
+        build.returncode == 0 and rr.returncode == 0 and rr.stdout.strip() == "r=3 hits=1",
+        "runtime ensures check still runs the element Eq method", build.stdout + build.stderr + rr.stdout + rr.stderr)
     write(src, """fn amount(n: Int, d: Int) -> Int {
   requires n * d <= 3
   requires 3 >= n * d

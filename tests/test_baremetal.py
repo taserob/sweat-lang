@@ -20,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 
+from elf_checks import PF_R, PF_W, PF_X, PT_LOAD, parse_elf64
+from test_native_layout import PAGE, elf_loads, elf_sections
 from test_uefi import OVMF_FD
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -464,6 +466,59 @@ export fn _start() unsafe -> Unit {
         ok("--kernel --link-base 0x100000 emitted valid ET_EXEC (0 PT_INTERP, Entry=0x100xxx, @section preserved)")
     else:
         fail("ET_EXEC / @section verification failed", rh)
+
+
+def check_global_permissions(td):
+    from pathlib import Path
+    from test_native_layout import build, check_panic, execute, line_of, write_source
+
+    work = Path(td)
+    text = """module globals
+use std.env (arg_count)
+use std.io (println)
+var counter: Int = 0
+var delta: Int = 7
+fn main() io {
+  counter += delta
+  if arg_count() > 1usize { assert counter == 0 }
+  println("value {counter}")
+}
+"""
+    free = """module free
+pub var counter: Int = 7
+export fn _start() unsafe -> Unit {
+  let _ = addr_of(counter)
+  let _ = "kernel"
+}
+"""
+    src = write_source(work, "globals.swt", text)
+    custom = write_source(work, "placed.swt", text.replace("var delta", '@section(".data.user")\nvar delta'))
+    kernel = write_source(work, "free.swt", free)
+    for target, arm in (("x86_64-linux", False), ("aarch64-linux", True)):
+        out = work / f"globals-{target}"
+        flags = ["--target", target, "--no-cache"]
+        for mode in (["--release", "--strip"], ["--no-opt", "-g"]):
+            build(SWEAT, src, out, flags + mode)
+            _, _, loads, _ = elf_loads(out)
+            assert [h[1] for h in loads] == [PF_R | PF_X, PF_R, PF_R | PF_W], loads
+            # elf_loads checks virtual pages. Check file pages separately:
+            # an alias of a read-only byte in the RX mapping is forbidden.
+            for first, second in zip(loads, loads[1:]):
+                assert ((first[2] + first[4] + PAGE - 1) & -PAGE) <= second[2], loads
+            _, _, addr, off, size, attrs, _ = elf_sections(out)[".rodata"]
+            ro = loads[1]
+            assert size and attrs == "A" and 0 <= off - ro[2] == addr - ro[3] <= ro[4] - size, loads
+            if not arm or shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64"):
+                p = execute(out, qemu=arm)
+                assert p.returncode == 0 and p.stdout == "value 7\n", p
+                check_panic(out, ["trap"], src, line_of(text, "assert counter"), "in main", qemu=arm)
+        for program, extra in ((src, ["--link-base", "0"]), (custom, []),
+                               (kernel, ["--kernel", "--link-base", "0x100000"]),
+                               (kernel, ["--freestanding"])):
+            build(SWEAT, program, out, flags + extra)
+            headers = parse_elf64(out)[2]
+            assert [h[1] for h in headers if h[0] == PT_LOAD] == [PF_R | PF_X, PF_R | PF_W], headers
+        ok(f"{target}: separate read-only data for hosted globals; explicit layouts preserved")
 
 
 def section_4_live_qemu_ring0_kernel(td):
@@ -1208,6 +1263,7 @@ def main():
         section_1_negative_tests(td)
         section_2_layout_volatile_asm_parity(td)
         section_3_link_base_and_sections(td)
+        check_global_permissions(td)
         section_4_live_qemu_ring0_kernel(td)
         section_5_aarch64_el1_kernel(td)
         section_6_tase_os_flagship(td)

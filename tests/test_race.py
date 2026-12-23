@@ -65,6 +65,20 @@ test "racy box" {
   assert t.join() == 1
 }
 
+test "racy box before handoff" {
+  let b = Box.new(0)
+  let done = AtomicInt.new(0)
+  let t = Thread.start(fn() -> Int {
+    b.set(2)
+    while done.load() != 1 { done.futex_wait(0) }
+    1
+  })
+  b.set(1)
+  done.store(1)
+  done.futex_wake(1)
+  assert t.join() == 1
+}
+
 test "safe nested spawn and join" {
   let b = Box.new(0)
   b.set(1)

@@ -269,6 +269,16 @@ deadline in nanoseconds. Recheck the predicate and deadline after every wake.
 * Run the [source audit](SAFETY_AUDIT.md) when adding dependencies. Keep
   compiler safety checks enabled in optimized builds.
 
+On x86-64 Linux, a single-threaded executable using the built-in allocator
+can put its first small blocks in the zero-filled page that already holds
+the allocator's counters. With the mapping cache enabled, 3,424 bytes
+remain for blocks, including their 16-byte headers. Requests over 2,048
+bytes still use the large allocation path. When the page fills, the next
+small block uses the usual 2 MiB mapping. This can save a system call and
+a page fault on short runs, including under a low data limit. It does not
+change allocation counts. Instrumentation, custom layouts, hardening,
+threads, async and effects use their existing layouts.
+
 ## Reproduce the tuning checks
 
 Build or save an earlier compiler as `$OLD`. The benchmark flags below
@@ -461,3 +471,135 @@ For the exact local benchmark commands, machine and competing compiler
 options, see the individual workload reports above. The measurements
 compare particular implementations on a single CPU. They do not establish
 a general ranking of compilers or languages.
+
+## Optimizer evidence
+
+`--opt-notes --json` writes one NDJSON object per reported optimization
+decision or emitted check to stderr. The following passes carry a structured
+`evidence` object. Human notes show pass, status, reason and detail.
+Re-emit the notes for the exact function, target and build flags before
+restructuring code around a missing proof.
+
+| Pass | Targets | Trigger | `reason` | `evidence` |
+|---|---|---|---|---|
+| `int-set-or` | x86-64, AArch64 | `x == a \|\| x == b \|\| ...` or `x in [...]` with at least 3 literal terms, span `high - low` at most 62 | `verified_mask` | `line`, `terms`, `low`, `high`, `mask` (decimal string) |
+| `byte-domain` | x86-64 SIMD | A byte predicate in a guarded count, search or while-skip loop that normalizes to at most 8 intervals | `verified_intervals` | `line`, `consumer` (`count`/`search`/`skip`), `helpers`, `complement`, `intervals` (`[[low, high], ...]`) |
+| `byte-distance` | x86-64 SIMD | A sum of absolute differences between bytes, including adjacent bytes of the same sequence | `verified_offsets` | `line`, `sources`, `offsets` (signed byte displacements), `trailing` (bytes excluded from the loop end) |
+| `checked-magnitude` | x86-64, AArch64 | `if x < 0 { -x } else { x }`, the `0 - x` form, and `Int.abs()` | `same_integer` | `negation_line` |
+| `bounds-check` | `x86_64-linux`, `aarch64-linux` (native emitters) | Emitted trap branch for a built-in `List[T]`/`[T; N]` element read or write | `subscript` | `file`, `line`, `column` |
+| `guard-proof` | `x86_64-linux`, `aarch64-linux` (native emitters) | Guarded-subscript candidate read with direct buffer/index bindings; applied when a guard proof elides the check, declined with the reason it was retained | `own_length_guard`, `fixed_length_guard`, `helper_all_calls_guarded`, `guard_other_buffer`, `guard_other_index`, `guard_fixed_length_mismatch`, `element_write`, `buffer_unstable`, `index_unstable`, `guard_body_unsafe`, `guard_body_mutates_buffer`, `guard_body_mutates_index`, `no_active_guard` | `file`, `line`, `column`, `buffer`, `index`, `guard`, `fixed_length` |
+
+`bounds-check` is an emitted-branch observation, not an applied or
+declined optimization decision: it has `status: "emitted"` even when a
+fast path succeeded and only its scalar fallback needs the branch.
+Only the native x86-64 and AArch64 emitters record it (verified on the
+Linux targets above); the Wasm emitter records none. It can appear
+under both `--release` and `--no-opt`, and places a note wherever that
+emitter actually emitted the trap branch. The location is the start of
+the subscript expression: `line` is one-based and `column` is a
+one-based Unicode-scalar column (an astral character counts as one),
+not a byte or UTF-16 column. Notes are written in code-emission order,
+not source order, and one location can repeat across emissions
+(fallbacks, inlining expansions, unrolling and nested subscripts on one
+receiver). These are static sites; the notes cannot tell you how often
+a branch runs.
+
+The report covers built-in list and fixed-array element reads and
+writes, including plain and compound assignment targets. It does not
+record slice expressions themselves (`xs[a..b]`; indexing the slice
+result is an ordinary list subscript and is recorded), hoisted
+loop-entry guards (a loop-body or fallback access that still emits its
+own trap branch is recorded), byte and string methods such as
+`byte_at`, user-defined `index` dispatch, or code that is not emitted.
+When a dominating guard or a range proof elides the branch nothing is
+recorded, and whether a site is reported depends on the target, mode
+and lowering shape — for example, x86-64 optimized lowering folds an
+in-range literal fixed-array index that the AArch64 emitter still
+lowers with a branch. An empty report therefore does not establish
+that a program is free of checks. In `sweat_bit_audit` these emitted
+observations are reported separately from the applied/declined
+decision counts; see the [architecture guide](agent/architecture.md)
+for the `complete`/`truncated` flags and the skipped library form.
+
+SWT-047, SWT-070 and SWT-071 remove some of those branches instead of
+emitting them, and `--opt-notes` now explains each decision. When a
+read of `buf[idx]` is dominated by an explicit guard against the same
+buffer's own length — `idx < buf.len()`, `idx < buf.len`, `idx < #buf`,
+the reversed `buf.len() > idx`, the left conjunct of `&&` (in branch
+and value position alike), or a `while idx < #buf` test whose body
+never rebinds `idx` — and the proof is narrow, neither emitter repeats
+the check: `buf` must be one named `let`/borrowed binding that nothing
+in the program mutates, captures or addresses, `idx` must be one
+stable `USize` binding under the same restrictions, and the guarded
+region must contain no mutation of either binding and no `unsafe`,
+inline asm, closure or handler. Fixed arrays use the same facts with
+their compile-time length: `#arr` and `arr.len()` desugar to the
+literal length, so `idx < #arr` — and any `idx < N` with `N` no larger
+than the array's fixed length — proves the read, because a fixed
+length cannot change.
+
+`guard-proof` is the decision counterpart of the emitted-branch
+`bounds-check` observation above, reported separately with
+`applied`/`declined` status. Applied reasons are
+`own_length_guard`, `fixed_length_guard` and
+`helper_all_calls_guarded`. Declined notes name the buffer and index
+bindings, the guard (or its absence) and the invalidation reason:
+`guard_other_buffer` (a guard on `a` never authorizes `b[i]`),
+`guard_other_index`, `guard_fixed_length_mismatch`,
+`element_write`, `buffer_unstable`, `index_unstable`,
+`guard_body_unsafe`, `guard_body_mutates_buffer`,
+`guard_body_mutates_index`, or `no_active_guard`.
+
+A bound can also cross a direct call (SWT-071). When a private,
+non-exported helper takes a `ref`/owned list or fixed-array parameter
+and a stable `USize` index parameter, declares no `inout` parameter
+at all, and its body neither mutates those parameters nor contains
+`unsafe`, asm, closures or handlers, the compiler scans every direct
+call in the program: if each call passes exactly the actuals of an
+active guard (an `if` body, an `&&` right operand, a stable-index
+`while` body, or the fall-through after an early-exit guard) and the
+helper is never taken as a value, called indirectly or recursively,
+or called from a deferred context, the helper body inherits the
+proof (`helper_all_calls_guarded`; fixed-array helpers report
+`fixed_length_guard`). One unguarded, mismatched, mutating or
+otherwise unknown call — including a callback use, a `pub` helper, or
+an unproven call in the guarded region — retains the check in the
+helper. The helper proof is region-local (nothing between guard and
+call may change either binding, except the verified helper call
+itself), so it still applies when passing the buffer by `ref`
+disqualifies the stricter program-wide direct proof.
+
+Reads only: element writes, `idx <= buf.len()`, guards on a different
+buffer or index, the `else` arm, mutable `var` buffers/indexes
+(including a list shortened after the guard) and `inout` buffers all
+keep the ordinary checked path, so the first out-of-bounds trap still
+fires at the subscript's own line, in the same order, on both
+targets. In `tests/test_guarded_index.py` the proven reads drop from
+two `bounds-check` notes each to zero on both Linux targets while
+every negative form keeps at least one, helper assembly contains no
+compare or panic branch for the proven helper, `--no-opt` output is
+unchanged with the check retained, and the binary is byte-identical
+with and without `--opt-notes`. Remaining limits: proofs apply to
+optimized code only (`--no-opt` always retains), an inlined copy of a
+helper does not inherit the call-site proof (only the standalone body
+does), counted `while` loops that increment the index keep their
+checks, and a direct read on the fall-through after an early-exit
+guard keeps its check (helper calls in that position are covered).
+
+For `int-set-or` the compiler checks every equality leaf against the
+mask. For `byte-domain` it checks the intervals against a truth table
+covering all 256 inputs. `helpers` counts calls the compiler could
+interpret as part of the predicate. It accepts a single expression over
+an owned integer argument, rejects contracts and nested calls, and keeps
+the scalar code when analysis runs out of budget. A set wider than the
+mask or a predicate needing more than 8 intervals also stays scalar.
+
+For `byte-distance` the compiler checks both load addresses against the
+typed loop and its bounds. For example, `sum i in a.size: (a[i] - b[i]).abs()`
+on two `ArgView` values can process 16 bytes at a time. The vector prefix
+stops before either input runs out. A shorter `b` still triggers the original
+bounds error. If adding the prefix to the accumulator could overflow,
+the scalar loop replays it from the original index and accumulator so the
+first failing operation keeps its source location. With `--verify-codegen`,
+an inconsistent mask, interval or address plan fails the build with
+`E1401`. Otherwise, the compiler falls back to the scalar loop or expression.

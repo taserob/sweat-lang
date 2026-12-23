@@ -1,0 +1,577 @@
+module simulation.progress
+
+use simulation (StateModel)
+use simulation.trace (StateObj)
+use std.rt (to_u64, to_usize, wrapping_add, wrapping_mul)
+use std.strings (Builder)
+
+// Bounded fair-cycle (starvation) checking for `StateModel` programs
+// (SWT-055). A *starvation witness* is a reachable directed cycle on which
+// some actor is enabled at every state but never takes a step: looping that
+// cycle forever respects every local transition while the actor makes no
+// progress, so the scheduler is unfair to it. An actor is the prefix of an
+// action name before `:` (the whole name when there is no `:`), so grouping
+// actions by task (`waiter:try`, `hog:step`) is what makes the fairness
+// question well posed; a bare action name is its own actor.
+//
+// Statuses are deliberately separate from coverage:
+// - `status`: `pass`, `fail`, `incomplete` or `unreachable`.
+// - `coverage`: `exhaustive` (closed finite graph fully explored),
+//   `bound_reached` (a config bound cut the search short), `sampling`
+//   (only sampled walks were examined) or `unreachable` (the watched
+//   condition — a named actor, or any enabled actor — never occurred, so
+//   the check makes no claim at all).
+// - `search_mode`: `exhaustive`, `bounded` or `sampling`, i.e. which entry
+//   point ran. A witness found under a bound or by sampling is still a
+//   sound `fail`; only completeness differs.
+// Invariants are not checked here; pair with `simulation.bfs.explore`.
+
+/// Bounds and watch selection for progress checks. `watch_actor = ""` means
+/// any actor may be reported starved. Zero `samples` is allowed and yields
+/// an `incomplete`/`sampling` result rather than a claim.
+pub struct ProgressConfig {
+  pub planted: Bool
+  pub max_states: USize
+  pub max_depth: USize
+  pub samples: USize
+  pub sample_steps: USize
+  pub seed: U64
+  pub watch_actor: String
+}
+
+impl ProgressConfig {
+  pub fn defaults() -> ProgressConfig {
+    ProgressConfig(planted: false, max_states: 100000usize, max_depth: 64usize,
+      samples: 32usize, sample_steps: 128usize, seed: 1u64, watch_actor: "")
+  }
+}
+
+/// Outcome of a progress check. On `fail`, `cycle_actions[i]` is the edge
+/// leaving `cycle_states[i]`, and the last action returns to the first state.
+pub struct ProgressResult {
+  pub status: String
+  pub coverage: String
+  pub search_mode: String
+  pub starved_actor: String
+  pub cycle_states: List[String]
+  pub cycle_actions: List[String]
+  pub states_visited: USize
+  pub transitions_explored: USize
+  pub truncated_by: String
+  pub message: String
+}
+
+struct GEdge {
+  from: USize
+  to: USize
+  action: String
+  actor: String
+}
+
+struct GraphData {
+  keys: List[String]
+  depth: List[USize]
+  enabled: List[List[String]]
+  edges: List[GEdge]
+  truncated_by: String
+  transitions: USize
+}
+
+struct CycleInfo {
+  starved: String
+  states: List[USize]
+  actions: List[String]
+}
+
+/// Actor of an action: prefix before the first `:`, else the whole name.
+pub fn actor_of(action: String) -> String {
+  match action.index_of(":") {
+    .some(i) { action.slice(0usize, i) }
+    .none { action }
+  }
+}
+
+fn contains_str(ref xs: List[String], ref x: String) -> Bool {
+  for v in xs { if v == x { return true } }
+  false
+}
+
+fn push_unique(inout xs: List[String], x: String) {
+  if !contains_str(xs, x) { (inout xs).push(x) }
+}
+
+fn enabled_actors[S, M: StateModel[S]](ref model: M, ref state: S) -> List[String] {
+  var out: List[String] = List.empty()
+  for act in model.actions(state) {
+    if act != "" { push_unique(inout out, actor_of(act)) }
+  }
+  out
+}
+
+fn all_actors(ref g: GraphData) -> List[String] {
+  var out: List[String] = List.empty()
+  for en in g.enabled { for a in en { push_unique(inout out, a) } }
+  for e in g.edges { push_unique(inout out, e.actor) }
+  out
+}
+
+fn enumerate_graph[S, M: StateModel[S]](ref model: M, ref cfg: ProgressConfig) -> GraphData {
+  var index: Map[String, USize] = Map.empty()
+  var values: List[S] = List.empty()
+  var keys: List[String] = List.empty()
+  var depth: List[USize] = List.empty()
+  var enabled: List[List[String]] = List.empty()
+  var edges: List[GEdge] = List.empty()
+  let s0 = model.init(cfg.planted)
+  let k0 = model.encode(s0)
+  (inout index).set(k0, 0usize)
+  (inout values).push(s0)
+  (inout keys).push(k0)
+  (inout depth).push(0usize)
+  let en0 = enabled_actors.[S, M](model, s0)
+  (inout enabled).push(en0)
+
+  var truncated_by = ""
+  var transitions = 0usize
+  var head = 0usize
+  while head < keys.len() && truncated_by == "" {
+    let cur = head
+    head += 1usize
+    if depth[cur] >= cfg.max_depth { continue }
+    let acts = model.actions(values[cur])
+    var j = 0usize
+    while j < acts.len() && truncated_by == "" {
+      let act = acts[j]
+      j += 1usize
+      if act == "" { continue }
+      let nxt = model.step(values[cur], act)
+      transitions += 1usize
+      let key = model.encode(nxt)
+      let actor = actor_of(act)
+      match index.get(key) {
+        .some(to) { (inout edges).push(GEdge(from: cur, to: to, action: act, actor: actor)) }
+        .none {
+          if keys.len() >= cfg.max_states {
+            truncated_by = "max_states"
+          } else {
+            let id = keys.len()
+            (inout index).set(key, id)
+            (inout values).push(nxt)
+            (inout keys).push(key)
+            (inout depth).push(depth[cur] + 1usize)
+            let en = enabled_actors.[S, M](model, nxt)
+            (inout enabled).push(en)
+            (inout edges).push(GEdge(from: cur, to: id, action: act, actor: actor))
+          }
+        }
+      }
+    }
+  }
+
+  // Depth truncation only counts when a state at the bound still has a
+  // successor outside the explored graph; a closed graph is exhaustive.
+  if truncated_by == "" {
+    var i = 0usize
+    while i < keys.len() && truncated_by == "" {
+      if depth[i] >= cfg.max_depth {
+        for act in model.actions(values[i]) {
+          if act == "" { continue }
+          let key = model.encode(model.step(values[i], act))
+          if !index.contains(key) { truncated_by = "max_depth" }
+        }
+      }
+      i += 1usize
+    }
+  }
+
+  GraphData(keys: keys, depth: depth, enabled: enabled, edges: edges,
+    truncated_by: truncated_by, transitions: transitions)
+}
+
+fn stack_push(inout nodes: List[USize], inout nextpos: List[USize], inout edge_in: List[USize], inout sp: USize, node: USize, edge: USize) {
+  if sp < nodes.len() {
+    nodes[sp] = node
+    nextpos[sp] = 0usize
+    edge_in[sp] = edge
+  } else {
+    (inout nodes).push(node)
+    (inout nextpos).push(0usize)
+    (inout edge_in).push(edge)
+  }
+  sp += 1usize
+}
+
+// Find a reachable cycle avoiding `starved` steps on states where
+// `starved` is enabled. The explored graph is reachable by construction.
+fn cycle_for_actor(ref g: GraphData, ref adj: List[List[USize]], starved: String) -> Option[CycleInfo] {
+  let n = g.keys.len()
+  var avail: List[Bool] = List.filled(n, false)
+  var i = 0usize
+  while i < n {
+    avail[i] = contains_str(g.enabled[i], starved)
+    i += 1usize
+  }
+  var color: List[Int] = List.filled(n, 0)
+  var nodes: List[USize] = List.empty()
+  var nextpos: List[USize] = List.empty()
+  var edge_in: List[USize] = List.empty()
+  var start = 0usize
+  while start < n {
+    if !avail[start] || color[start] != 0 { start += 1usize; continue }
+    var sp = 0usize
+    stack_push(inout nodes, inout nextpos, inout edge_in, inout sp, start, 0usize)
+    color[start] = 1
+    while sp > 0usize {
+      let top = nodes[sp - 1usize]
+      if nextpos[sp - 1usize] >= adj[top].len() {
+        color[top] = 2
+        sp -= 1usize
+        continue
+      }
+      let ei = adj[top][nextpos[sp - 1usize]]
+      nextpos[sp - 1usize] += 1usize
+      let e = g.edges[ei]
+      if e.actor == starved || !avail[e.to] { continue }
+      if color[e.to] == 1 {
+        var pos = 0usize
+        while nodes[pos] != e.to { pos += 1usize }
+        var states: List[USize] = List.empty()
+        var actions: List[String] = List.empty()
+        var k = pos
+        while k < sp {
+          (inout states).push(nodes[k])
+          if k + 1usize < sp { (inout actions).push(g.edges[edge_in[k + 1usize]].action) }
+          k += 1usize
+        }
+        (inout actions).push(e.action)
+        return Option.some(CycleInfo(starved: starved, states: states, actions: actions))
+      }
+      if color[e.to] == 0 {
+        color[e.to] = 1
+        stack_push(inout nodes, inout nextpos, inout edge_in, inout sp, e.to, ei)
+      }
+    }
+    start += 1usize
+  }
+  Option.none
+}
+
+fn find_starvation(ref g: GraphData, ref cfg: ProgressConfig) -> Option[CycleInfo] {
+  var adj: List[List[USize]] = List.empty()
+  for _ in 0usize..g.keys.len() {
+    let empty: List[USize] = List.empty()
+    (inout adj).push(empty)
+  }
+  var ei = 0usize
+  while ei < g.edges.len() {
+    let from = g.edges[ei].from
+    (inout adj[from]).push(ei)
+    ei += 1usize
+  }
+  for actor in all_actors(g) {
+    if cfg.watch_actor != "" && actor != cfg.watch_actor { continue }
+    match cycle_for_actor(g, adj, actor) {
+      .some(c) { return Option.some(c) }
+      .none {}
+    }
+  }
+  Option.none
+}
+
+fn cycle_result(ref g: GraphData, c: CycleInfo, coverage: String, mode: String) -> ProgressResult {
+  var states: List[String] = List.empty()
+  for id in c.states { (inout states).push(g.keys[id]) }
+  ProgressResult(status: "fail", coverage: coverage, search_mode: mode,
+    starved_actor: c.starved, cycle_states: states, cycle_actions: c.actions,
+    states_visited: g.keys.len(), transitions_explored: g.transitions,
+    truncated_by: g.truncated_by,
+    message: "actor `" + c.starved + "` is enabled on every state of a reachable cycle that never steps it")
+}
+
+fn empty_cycle_result(status: String, coverage: String, mode: String, ref g: GraphData, message: String) -> ProgressResult {
+  ProgressResult(status: status, coverage: coverage, search_mode: mode, starved_actor: "",
+    cycle_states: List.empty(), cycle_actions: List.empty(),
+    states_visited: g.keys.len(), transitions_explored: g.transitions,
+    truncated_by: g.truncated_by, message: message)
+}
+
+/// Exhaustive-or-bounded search: enumerate the reachable graph within
+/// `max_states`/`max_depth`, then look for a starvation cycle in it.
+pub fn check_progress[S, M: StateModel[S]](ref model: M, ref cfg: ProgressConfig) fails String -> ProgressResult {
+  if cfg.max_states == 0usize { fail "max_states must be at least 1" }
+  let g = enumerate_graph.[S, M](model, cfg)
+  let mode = if g.truncated_by != "" { "bounded" } else { "exhaustive" }
+  let actors = all_actors(g)
+  if cfg.watch_actor != "" && !contains_str(actors, cfg.watch_actor) {
+    return empty_cycle_result("unreachable", "unreachable", mode, g,
+      "watched actor `" + cfg.watch_actor + "` is never enabled in the explored graph")
+  }
+  if actors.is_empty() {
+    return empty_cycle_result("unreachable", "unreachable", mode, g,
+      "no actor is ever enabled in the explored graph; the progress condition is unreachable")
+  }
+  match find_starvation(g, cfg) {
+    .some(c) {
+      let coverage = if g.truncated_by != "" { "bound_reached" } else { "exhaustive" }
+      return cycle_result(g, c, coverage, mode)
+    }
+    .none {}
+  }
+  if g.truncated_by != "" {
+    return empty_cycle_result("incomplete", "bound_reached", mode, g,
+      "no starvation cycle in the explored prefix; search truncated by " + g.truncated_by)
+  }
+  empty_cycle_result("pass", "exhaustive", mode, g,
+    "no reachable cycle starves an always-enabled actor in the exhaustive graph")
+}
+
+fn pick_index(inout rng: U64, width: USize) -> USize {
+  rng = wrapping_add(wrapping_mul(rng, 6364136223846793005u64), 1442695040888963407u64)
+  if width == 0usize { return 0usize }
+  to_usize((rng >> 33u64) % to_u64(width))
+}
+
+/// Sampled search: seeded random walks, looking for a repeated-state
+/// segment that starves an actor enabled throughout the segment. A found
+/// segment is a sound witness; absence proves nothing (`incomplete`).
+pub fn check_progress_sampled[S, M: StateModel[S]](ref model: M, ref cfg: ProgressConfig) -> ProgressResult {
+  var ever: List[String] = List.empty()
+  var rng = cfg.seed
+  if rng == 0u64 { rng = 1u64 }
+  var walk = 0usize
+  while walk < cfg.samples {
+    walk += 1usize
+    var state = model.init(cfg.planted)
+    var seen: Map[String, USize] = Map.empty()
+    var path_keys: List[String] = List.empty()
+    var path_enabled: List[List[String]] = List.empty()
+    var path_actions: List[String] = List.empty()
+    var steps = 0usize
+    var done_walk = false
+    while steps < cfg.sample_steps && !done_walk {
+      steps += 1usize
+      let acts = model.actions(state)
+      if acts.is_empty() { done_walk = true; continue }
+      let en = enabled_actors.[S, M](model, state)
+      for a in en { push_unique(inout ever, a) }
+      let key = model.encode(state)
+      match seen.get(key) {
+        .some(_) { done_walk = true }
+        .none {
+          (inout seen).set(key, path_keys.len())
+          (inout path_keys).push(key)
+          (inout path_enabled).push(en)
+          let act = acts[pick_index(inout rng, acts.len())]
+          (inout path_actions).push(act)
+          let nxt = model.step(state, act)
+          let nkey = model.encode(nxt)
+          match seen.get(nkey) {
+            .some(seg_start) {
+              if cfg.watch_actor == "" || contains_str(en, cfg.watch_actor) {
+                var cand_i = seg_start
+                while cand_i < path_keys.len() {
+                  let cand = path_enabled[cand_i]
+                  var ci = 0usize
+                  while ci < cand.len() {
+                    let actor = cand[ci]
+                    ci += 1usize
+                    if cfg.watch_actor != "" && actor != cfg.watch_actor { continue }
+                    var enabled_all = true
+                    var k = seg_start
+                    while k < path_keys.len() {
+                      if !contains_str(path_enabled[k], actor) { enabled_all = false }
+                      k += 1usize
+                    }
+                    var taken = false
+                    var ai = seg_start
+                    while ai < path_actions.len() {
+                      if actor_of(path_actions[ai]) == actor { taken = true }
+                      ai += 1usize
+                    }
+                    if enabled_all && !taken {
+                      var states: List[String] = List.empty()
+                      var actions: List[String] = List.empty()
+                      var j = seg_start
+                      while j < path_keys.len() {
+                        (inout states).push(path_keys[j])
+                        if j < path_actions.len() { (inout actions).push(path_actions[j]) }
+                        j += 1usize
+                      }
+                      return ProgressResult(status: "fail", coverage: "sampling", search_mode: "sampling",
+                        starved_actor: actor, cycle_states: states, cycle_actions: actions,
+                        states_visited: walk, transitions_explored: steps, truncated_by: "",
+                        message: "sampled walk repeats a segment starving actor `" + actor + "`")
+                    }
+                  }
+                  cand_i += 1usize
+                }
+              }
+              done_walk = true
+            }
+            .none { state = nxt }
+          }
+        }
+      }
+    }
+  }
+  let base = GraphData(keys: List.empty(), depth: List.empty(), enabled: List.empty(),
+    edges: List.empty(), truncated_by: "", transitions: 0usize)
+  if cfg.watch_actor != "" && !contains_str(ever, cfg.watch_actor) {
+    var r = empty_cycle_result("unreachable", "unreachable", "sampling", base,
+      "watched actor `" + cfg.watch_actor + "` was never enabled in sampled walks")
+    r.states_visited = walk
+    return r
+  }
+  if ever.is_empty() {
+    var r = empty_cycle_result("unreachable", "unreachable", "sampling", base,
+      "no actor was ever enabled in sampled walks; the progress condition is unreachable")
+    r.states_visited = walk
+    return r
+  }
+  var r = empty_cycle_result("incomplete", "sampling", "sampling", base,
+    "no starvation cycle in {cfg.samples} sampled walks of up to {cfg.sample_steps} steps; sampling proves nothing")
+  r.states_visited = walk
+  r
+}
+
+/// Format a progress outcome as one JSON object.
+pub fn format_progress_json(ref res: ProgressResult, name: String) -> String {
+  var states_b = Builder.new()
+  var i = 0usize
+  while i < res.cycle_states.len() {
+    if i > 0usize { states_b.push_str(",") }
+    states_b.push_str(res.cycle_states[i].json_quote())
+    i += 1usize
+  }
+  var actions_b = Builder.new()
+  i = 0usize
+  while i < res.cycle_actions.len() {
+    if i > 0usize { actions_b.push_str(",") }
+    actions_b.push_str(res.cycle_actions[i].json_quote())
+    i += 1usize
+  }
+  ("{\"operation\":\"progress\",\"testId\":" + name.json_quote() +
+    ",\"status\":" + res.status.json_quote() +
+    ",\"coverage\":" + res.coverage.json_quote() +
+    ",\"searchMode\":" + res.search_mode.json_quote() +
+    ",\"starvedActor\":" + res.starved_actor.json_quote() +
+    ",\"cycleStates\":[" + states_b.as_string() + "]" +
+    ",\"cycleActions\":[" + actions_b.as_string() + "]" +
+    ",\"statesVisited\":" + "{res.states_visited}" +
+    ",\"transitionsExplored\":" + "{res.transitions_explored}" +
+    ",\"truncatedBy\":" + res.truncated_by.json_quote() +
+    ",\"message\":" + res.message.json_quote() + "}")
+}
+
+// --- Inline unit tests ---
+
+struct HogState {
+  phase: Int
+  waiter_done: Bool
+  planted: Bool
+}
+
+struct HogModel {}
+
+impl StateModel[HogState] for HogModel {
+  fn init(ref self, planted: Bool) -> HogState {
+    HogState(phase: 0, waiter_done: false, planted: planted)
+  }
+
+  fn actions(ref self, ref state: HogState) -> List[String] {
+    var ops: List[String] = List.empty()
+    if state.planted {
+      (inout ops).push("waiter:try")
+      (inout ops).push("hog:step")
+      ops
+    } else if state.phase == 0 {
+      (inout ops).push("hog:step")
+      ops
+    } else if state.phase == 1 {
+      (inout ops).push("waiter:try")
+      ops
+    } else if state.phase == 2 {
+      (inout ops).push("hog:finish")
+      ops
+    } else {
+      ops
+    }
+  }
+
+  fn step(ref self, ref state: HogState, action: String) -> HogState {
+    if action == "hog:step" {
+      if state.planted { return HogState(phase: 1 - state.phase, waiter_done: state.waiter_done, planted: true) }
+      return HogState(phase: 1, waiter_done: state.waiter_done, planted: false)
+    }
+    if action == "waiter:try" {
+      // Planted: the waiter retries but the hog never releases, so the
+      // state does not change. Fixed: the retry succeeds and advances.
+      if state.planted { return state }
+      return HogState(phase: 2, waiter_done: true, planted: false)
+    }
+    if action == "hog:finish" { return HogState(phase: 3, waiter_done: state.waiter_done, planted: false) }
+    state
+  }
+
+  fn check(ref self, ref state: HogState) -> String { "" }
+
+  fn encode(ref self, ref state: HogState) -> String {
+    var obj = StateObj.new()
+    (inout obj).int("phase", state.phase)
+    (inout obj).bool("waiter_done", state.waiter_done)
+    (inout obj).bool("planted", state.planted)
+    obj.to_json()
+  }
+
+  fn is_terminal(ref self, ref state: HogState) -> Bool { state.phase == 3 }
+}
+
+test "progress finds the planted starvation cycle and passes the fixed model exhaustively" {
+  let m = HogModel()
+  var cfg = ProgressConfig.defaults()
+  cfg.planted = true
+  let bad = check_progress.[HogState, HogModel](m, cfg) else panic("progress check failed")
+  assert bad.status == "fail" && bad.coverage == "exhaustive" && bad.search_mode == "exhaustive"
+  assert bad.starved_actor == "waiter" && bad.cycle_actions.len() == 2usize
+  assert bad.cycle_actions[0] == "hog:step" && bad.cycle_actions[1] == "hog:step"
+  let js = format_progress_json(bad, "hog")
+  assert js.contains("\"starvedActor\":\"waiter\"") && js.contains("\"status\":\"fail\"")
+
+  var ok_cfg = ProgressConfig.defaults()
+  let good = check_progress.[HogState, HogModel](m, ok_cfg) else panic("progress check failed")
+  assert good.status == "pass" && good.coverage == "exhaustive" && good.truncated_by == ""
+}
+
+test "progress distinguishes bounds, sampling and unreachable conditions" {
+  let m = HogModel()
+  // The fixed (acyclic) model under a one-state budget: no witness can
+  // exist in a single unexplored node, so the bound itself is reported.
+  var small = ProgressConfig.defaults()
+  small.max_states = 1usize
+  let bound = check_progress.[HogState, HogModel](m, small) else panic("bounded check failed")
+  assert bound.status == "incomplete" && bound.coverage == "bound_reached" && bound.truncated_by == "max_states"
+
+  var shallow = ProgressConfig.defaults()
+  shallow.max_depth = 0usize
+  let depth = check_progress.[HogState, HogModel](m, shallow) else panic("depth check failed")
+  assert depth.status == "incomplete" && depth.truncated_by == "max_depth"
+
+  var ghost = ProgressConfig.defaults()
+  ghost.watch_actor = "ghost"
+  let gone = check_progress.[HogState, HogModel](m, ghost) else panic("ghost check failed")
+  assert gone.status == "unreachable" && gone.coverage == "unreachable"
+
+  var sample_cfg = ProgressConfig.defaults()
+  sample_cfg.planted = true
+  sample_cfg.samples = 8usize
+  sample_cfg.sample_steps = 64usize
+  let sampled = check_progress_sampled.[HogState, HogModel](m, sample_cfg)
+  // A sampled segment may close on a waiter retry (starving `hog`) or on
+  // hog steps (starving `waiter`); either is a sound sampled witness.
+  assert sampled.status == "fail" && sampled.coverage == "sampling" && sampled.starved_actor != ""
+
+  var fixed_sample = ProgressConfig.defaults()
+  fixed_sample.samples = 4usize
+  let no_proof = check_progress_sampled.[HogState, HogModel](m, fixed_sample)
+  assert no_proof.status == "incomplete" && no_proof.coverage == "sampling"
+}

@@ -1,5 +1,280 @@
 # Changelog
 
+## Alpha 1.2 · 1.2.0
+
+[Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).
+
+### Language and compiler
+
+- New runtime scan intrinsics (`mem_count_words`, `mem_delim_project2`,
+  `mem_index_lines`, `mem_msd_reload`, `mem_gather_lines`) back the fast
+  paths in `swc`, `scsv` and the `records` sort. The AVX2 paths are
+  CPU-guarded with scalar fallbacks on every target.
+- HTTP/3 connections pipeline up to 128 queued streams per connection
+  with replenished stream slots and dynamic QPACK header compression.
+  See [HTTP/3](docs/HTTP3.md).
+- `std.compress` decoders are reusable across members and frames, and
+  mapped-file SHA-256 primes descriptor readahead before hashing.
+
+### CLI tools
+
+- Fourteen new tools (55 Linux tools, 67 SDK commands): `sbase`,
+  `sbat`, `senv`, `sfzf`, `shex`, `sjwt`, `sloc`, `smd`, `sproto`,
+  `ssd`, `ssqlite`, `sterm`, `stoml` and `sweat-tools`.
+- Streaming, SIMD, radix and parallel fast paths across `sgrep`,
+  `sjq`, `sawk`, `ssort`, `swc`, `ssed`, `scsv`, `sdiff`, `star`,
+  `sfd`, `sdu` and the hash tools. Against Blood 0.0.19 on the
+  published CLI suite (24 workloads, 26 comparisons, plus three
+  supplemental regex workloads), Sweat medians win all 27 local
+  races with byte-identical outputs. See
+  [Blood comparison](docs/BLOOD_COMPARISON.md).
+- `sdiff` accepts GNU-style `--label`; `star -v` lists to stderr so
+  stdout archives stay valid; `sterm` resolves child commands
+  through `PATH`; `sjq -e` reports the last projected value.
+
+### Fixes
+
+- Pre-AVX2 x86-64 hosts no longer execute AVX2 instructions in the
+  line-index and gather helpers.
+- `--sanitize`/`--race` builds no longer mis-check the MSD reload
+  and gather intrinsics.
+- `sgrep` retries later literal occurrences in suffix-first split
+  searches, and reports walked entries raced with non-regular
+  replacements instead of treating them as empty.
+- Walk and records error messages print real errno values.
+
+## Alpha 1.1 · 1.1.7
+
+[Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).
+
+### Language and compiler
+
+- Use [`simd for`, `par for` and `par simd for`](docs/PAR_FOR.md)
+  for independent fixed-array loops. The compiler checks each loop
+  and reports `E0661` when it cannot prove independence. Eligible Linux
+  x86-64 `F32` loops use masked SIMD and up to four CPU threads.
+
+- `build --target wasm32 --wasm-exports NAME,...` selects the functions
+  exposed to the host. The compiler preserves their dependencies, memory
+  and any WASI entry point. See [WebAssembly exports](docs/WASM_EXPORTS.md).
+- Borrowed arguments remember their checked indices and form addresses after
+  operand evaluation. Calls can borrow distinct stored fields through a list
+  element. Dynamic trait views require `ref self` and obey lexical lifetimes.
+- `std.mem.replace` exchanges an owned field or element. Structural equality
+  compares arrays, tuples, boxes and options in order. Moves, early exits
+  and inlined calls preserve cleanup for zero-sized resources.
+- Context resolves more `Option`, `Result`, list and tuple expressions.
+  Added tuple projections, named pattern shorthand, refutable `let … else`,
+  fixed-array `.len()`, `String +=`, `Result.ok()` and eager `unwrap_or`.
+  Added hex escapes, separated integer suffixes and qualified module paths.
+- Segmented syntax storage and per-run dependency reuse reduce memory and
+  repeated work on large builds. `--progress` reports phases on stderr,
+  with bounded counted `codegen` progress inside large native builds.
+  Long linear conditionals support 512 arms. Inferred aggregate layouts
+  exceeding the size limit now produce a diagnostic.
+- Improved checked reductions, byte searches and distance calculations,
+  register returns, allocation tracking and branch-local stack reuse.
+  Added proof checks and differential tests for optimized paths and traps.
+- `--opt-notes` locates emitted native subscript checks. `sweat_bit_audit`
+  reports them separately from applied and declined optimizations.
+  `guard-proof` notes now explain each retained or elided subscript
+  check with its buffer, index, guard and invalidation reason.
+- The native backends reuse an immutable buffer's length guard for matching
+  reads — including fixed-array lengths, `&&` value position and
+  stable-index `while` guards — and carry a proven bound across a
+  direct call to a private read-only helper when every call site is
+  guarded. They can also construct [fixed-size
+  results](docs/FRESH_RESULTS.md) in the caller's buffer. Uncertain
+  cases keep the original checks and copies.
+- A byte read bound to a `let`/`var` name (including the element binding
+  synthesized for direct byte iteration) now proves its `0..255` range for
+  later fixed-array subscripts in the same block on x86-64, removing
+  redundant per-iteration bounds branches in byte-indexed table loops.
+  `--no-opt` keeps every check.
+- Generic code can use `@element_type(A)` and `@len_of(A)` to derive a new
+  fixed array from `A`. Array lengths must be integer constants. A direct
+  `[Option.none; N]` can initialize slots for move-only values.
+- `std.core.with_disjoint_mut` runs a callback on two checked, disjoint
+  mutable subranges of one `List`: adjacent and empty ranges succeed,
+  overlapping, reversed, out-of-bounds and overflowing ranges return
+  `false` without calling back, and a callback that changes a subrange
+  length rejects the write-back. `std.core.ranges_disjoint` exposes the
+  same overflow-safe predicate.
+- `std.core.with_disjoint_pair` provides relative, checked reads and
+  writes on the same two ranges. The pure callback receives a move-only
+  `DisjointPair[T]`. A uniquely held list needs no copy. Shared lists
+  copy their storage on the first write, preserving other readers' values.
+- `sweat test --report-alloc-sites` attributes requested bytes, list
+  copies and live capacity to source locations on Linux, with a bounded
+  site table, an explicit unknown bucket and exposed truncation.
+  `std.rt.alloc_scope_begin/end` budget one warmed operation inside a
+  test, including joined worker work, and report overruns at their
+  source. Ordinary builds are unchanged. See
+  [TEST_ALLOCATIONS.md](docs/TEST_ALLOCATIONS.md).
+
+### Standard library
+
+- [Parallel map](docs/PARALLEL_MAP.md) returns results in index order.
+  Optimized builds can spread independent, trap-free computations across
+  workers. The serial fallback preserves the first failing index.
+- [Linux fibers](packages/fibers/README.md) share an epoll instance for
+  socket, timer, mailbox and blocking-worker waits. Groups support
+  deadlines and cooperative cancellation. Nested tasks retain their
+  active scope when switching stacks.
+- [Duplex audio](docs/AUDIO_PERFORMANCE.md) uses preallocated queues
+  between capture, real-time processing and playback. The bridge records
+  overruns and pads missing input with silence.
+- [HTTP/3](docs/HTTP3.md) clients and servers can opt into bounded dynamic
+  QPACK. Static compression remains the default. Both encoders mark
+  authorization and cookie fields as never indexed.
+- Extended Linux Landlock, seccomp, namespace and resource controls. Added
+  typed VT/DRM calls, uevents, descriptor-relative files, durable replacement,
+  move-only buffered file output and guarded thread stacks.
+- `std.thread.SizedThread[T]` returns an owned generic result from a
+  guarded, sized thread. Its consuming `join` moves the result exactly
+  once (resource results included; `join_io` for results whose Drop
+  performs I/O), with the same typed `EINVAL`/`ENOMEM` spawn failures as
+  the `Int` sized spawns. Dropping an unjoined handle joins the worker
+  and drops the pending result once, reclaiming the stack mapping.
+- Added descriptor-based process replacement, credential and signal setup,
+  process groups, nonblocking child output, UDP peer replies and clock APIs.
+- Added streaming SHA-256 and BLAKE3 ranges, ML-DSA-65 and Ed25519 client
+  authentication for verified TLS and QUIC connections. Socket aliases now
+  share close state across active operations and protocol upgrades.
+- On Linux x86-64, `--features openssl-p256 --link-c -lcrypto` enables
+  OpenSSL 3 P-256 client identities for verified TLS and QUIC. The default
+  Ed25519 path remains zero-libc.
+- `std.pqc.dual_sign_ed25519_mldsa65` returns two separate signatures over
+  the same message. Verification requires both. Applications must bind the
+  public keys to one identity and supply the protocol context in the message.
+- `std.pqc.mldsa65_signing_keygen()` returns a move-only key with a private
+  signing buffer. `clear()` and drop wipe that buffer.
+- SQLite rejects WAL enablement with `DbError`. Check for DELETE mode before
+  writing a file. Existing WAL databases have limited read support.
+- Added ordered maps, JSON source spans and decimal conversion, bounded
+  regex captures and capture-template replacement, special math
+  functions, binary codecs, PDF transparency and rotated text.
+- `std.collections.FixedStack[[T; N]]` and `FixedDeque[[T; N]]` store up to
+  `N` values inline. A failed push can return ownership to the caller.
+- `std.collections.FixedList[[T; N]]` stores values inline in index order
+  for focus paths, command batches and layout children. `insert_at` and
+  `remove_at` shift by move, a refused insertion returns the original
+  value, and the container allocates nothing.
+- `std.collections.EnumSet[E, [U64; W]]` tracks enum variants by dense
+  ordinal through an `EnumOrdinal` impl, for modifiers, capabilities and
+  invalidation flags. `from_words` rejects unknown bits at a wire
+  boundary, and iteration is ascending across word boundaries.
+- `packages/pool` moves move-only payloads without copying:
+  `insert_or_return` preserves a resource on refusal, and
+  `take`/`is_out`/`restore_or_return` give scoped access while removal,
+  clearing and pool shutdown drop each live value exactly once.
+- [ReplayFs](docs/STORAGE_REPLAY.md) simulates short writes, failed file
+  and directory syncs, publication errors and restarts in `std.caps`.
+- [Environment and Console](docs/PROCESS_CAPS.md) support real and test
+  handlers. [Scoped scratch storage](docs/SCOPED_SCRATCH.md) bounds parser
+  buffers and invalidates outstanding views on rollback and reset.
+- [Sweat UI](packages/sweat-ui/README.md) adds a typed message loop,
+  headless scripts, semantic snapshots and focus and layout checks.
+  `sweat_ui.router` routes native and scripted events through one bounded
+  ordered queue with modifiers, repeat, committed-text handling, capture
+  cancellation, modal focus scopes and scoped shortcuts; `std.gui` events
+  carry `mods`, `repeat_key` and `text`.
+- Sweat UI gains a Linux Wayland CPU window
+  ([`desktop`](packages/sweat-ui/DESKTOP.md)) beside the headless
+  `UiApp`: nonblocking event polling, dedicated reusable `wl_shm`
+  buffers released only by the compositor, keyboard text and pointer
+  translation, bounded compositor-configured key repeat, and configure,
+  fullscreen and output-scale handling,
+  verified under an isolated nested sway.
+- Desktop controls distinguish primary, right and middle clicks.
+  [Linux file dialogs](packages/sweat-ui/FILE_DIALOG.md) use the desktop
+  portal. Plugins can borrow [native window handles](packages/sweat-ui/NATIVE_WINDOW.md).
+  The settings example accepts assistive actions over AT-SPI2.
+  Reopening a dialog retires its old control paths. Settings rechecks
+  queued actions against the current snapshot before each change.
+  Accessibility publishers invalidate stale requests when metadata
+  becomes ambiguous and clear slider values when marked secret.
+- The Windows desktop runtime adapts `fn_addr` callbacks to the Win64
+  calling convention, including mixed floating-point and integer arguments.
+  On macOS, publishing accessibility values no longer queues edits.
+  Retired AppKit elements lose access to the action queue.
+- The [Orca integration test](tests/test_ui_orca.py) checks focus,
+  modal editing and the spoken save confirmation. [Live IME tests](tests/test_ui_live_ime.py)
+  exercise Korean, Chinese and Japanese input through Fcitx5 on Wayland.
+- [Sweat Studio](examples/ui-studio/README.md) shows a keyboard-driven
+  command palette, shortcut recording, animated keycaps and switches,
+  status and permission rows, and two-step confirmation. Run it in a
+  Wayland window or render individual screens to PNG and semantic JSON.
+- `UiApp.set_frame_cache(true)` enables [CPU frame reuse](packages/sweat-ui/CACHE.md).
+  The settings example uses incremental rendering by default and accepts
+  `--no-frame-cache` for full redraws. Input and hit testing run every frame.
+  For rebuilt layout trees, `UiApp.compute_layout(root, scale)` validates
+  child links before computing geometry and reuses unchanged subtrees
+  when caching is enabled.
+- The Wayland settings example supports Ctrl+C, Ctrl+X and Ctrl+V.
+  It discards late clipboard replies after focus or document changes.
+- The Linux terminal retains bracketed paste across poll timeouts.
+  It delivers one sanitized prefix for oversized input and discards
+  the rest through the closing delimiter, including any control keys.
+
+### Developer and agent tools
+
+- `sjq` can project compact records containing booleans and nulls without
+  parsing each record into a tree. `sawk` can batch comparisons joined
+  by `&&`, including record numbers and numeric fields. `sgrep`, `ssed`,
+  `ssort`, `sdiff`, `scsv`, `swc`, `star`, `sfd`, `sdu`, `sb3sum` and
+  `ssha256sum` add streaming, SIMD, radix and parallel fast paths. The
+  [CLI comparison](tests/cli_comparison/README.md) checks 20 commands
+  against independent reference programs on six reproducible inputs.
+- Added 14 standalone zero-libc CLI tools to the SDK (67 commands total across
+  all four hosts): `sbat`, `sfzf`, `sloc`, `ssd`, `smd`, `sproto`, `stoml`,
+  `ssqlite`, `sterm`, `sweat-tools`, `senv`, `shex`, `sbase` and `sjwt`.
+- `std.quic` adds bounded stream-slot recycling with RFC 9000 `MAX_STREAMS` /
+  `MAX_DATA` replenishment and pipelined multi-stream QUIC frame coalescing
+  (`send_request_async`, `queue_response`, `flush`, `poll_requests`,
+  `poll_responses`). `std.compress` adds reusable `ZstdDecoder` and
+  `gzip_decompress_into`, and `std.pqc` adds mapped file hashing
+  (`sha256_file_mapped`, `blake3_file_mapped`).
+
+- The [property package](packages/property/README.md) generates bounded
+  inputs and shrinks failing cases into replayable records. `sweat test`
+  failure reports now lift an announced record into a bounded replay token
+  binding test identity, generator, seed, choices and the selected-test
+  schedule; `sweat test --replay TOKEN` and MCP `sweat_test` `replay`
+  re-run only that test in a clean process, rejecting stale schedules,
+  identities and generators before or during replay.
+- [Simulation](packages/simulation/README.md) adds virtual timers, starvation
+  checks and bounded FIFO history searches.
+- [Service testing](packages/simulation/SERVICE_TESTING.md) adds an isolated
+  clock/file/environment/console/network fixture with dependency-checked
+  setup and reverse-order teardown, a bounded scripted transport fake with
+  virtual-clock timeout, retry and cancellation plus a real loopback
+  comparison, and CAS-register and bounded key/value history checkers whose
+  JSON distinguishes exhaustive, bound-reached and sampled coverage.
+- On Linux, the CLI and MCP can [measure and limit](docs/TEST_ALLOCATIONS.md)
+  requested bytes, peak live payload capacity and runtime list copies.
+- [Dependency review](docs/DEPENDENCY_AUDIT.md) checks transitive native
+  capabilities against grants, explains each required effect with its call
+  site in the CLI and the new `sweat_audit` MCP tool, and verifies the final
+  linker inputs recorded by `sweat build --link-receipt`. An undeclared
+  linked object, hash mismatch, missing required receipt or unresolved
+  dynamic load prevents a complete approval; grants and receipts remain
+  evidence, not authentication. The [evidence checker](docs/EVIDENCE.md)
+  detects stale reports after a compiler, input or executable changes.
+- The compiler checks [cache links](docs/COMPACT_LINKS.md) before reuse.
+- `SWEAT_CACHE_TRACE=1 sweat test --affected` explains why a test was
+  selected, including the changed definition when available.
+- The standalone MCP server has 55 tools and five resources. Start with
+  `sweat_onboarding` and use `sweat_read` for revision-checked edits. Added
+  `--call`, structured compiler results and explicit compiler pin diagnostics.
+- `sweat query impact` and `sweat_impact` report whether the symbol matched
+  and whether the indexed caller list is complete or truncated.
+- `fmt` accepts multiple paths and spaces plain short declarations around `=`.
+  `test --workspace -p` selects one member. On Linux, workspace links require
+  explicit trusted roots. Links inside source trees are rejected.
+- Test reports include allocation budgets and assertion values. The generated
+  agent reference includes `std.rt`, `std.mem` and 19 verified recipes.
+
 ## Alpha 1.1 · 1.1.5
 
 ### Language & Expressiveness

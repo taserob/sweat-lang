@@ -523,7 +523,7 @@ def test_validator_selftest(compiler):
     res = run([compiler, "test", "compiler", "--filter", "opt_verify", "--verify-codegen"])
     require_ok(res, "opt_verify self-test")
     assert "[PASS]" in res.stdout, f"expected [PASS] in self-test stdout:\n{res.stdout}"
-    print("   OK: validator caught all injected conflicts (overlap, call_pt, clob_pt, banned, saved_mask, SROA)")
+    print("   OK: validator caught injected conflicts (overlap, call_pt, clob_pt, banned, saved_mask, SROA, integer sets, byte intervals)")
 
 
 def test_verify_codegen_multi_feature(compiler, qemu, tmpdir):
@@ -691,6 +691,58 @@ def test_opt_notes(compiler, tmpdir):
     print("   OK: --opt-notes human, NDJSON, --no-opt, AArch64, asm, and silent-by-default verified")
 
 
+def test_subscript_notes(compiler, tmpdir):
+    # Quoted paths must still give exactly one JSON object per line.
+    src = Path(tmpdir) / 'bounds"sites.swt'
+    src.write_text("""module bounds_sites
+struct Row { v: Int }
+impl Row { fn index(ref self, i: Int) -> Int { self.v + i } }
+@inline(never) fn read_at(ref xs: List[Int], i: USize) -> Int {
+  xs[i]
+}
+@inline(never) fn write_at(inout xs: [Int; 8], i: USize) {
+  xs[i] = 1
+}
+@inline(never) fn first(ref xs: [Int; 8]) -> Int { xs[0] }
+@inline(never) fn custom(ref row: Row, i: Int) -> Int { row[i] }
+fn main() {
+  let xs: List[Int] = [1, 2]
+  var data = [0; 8]
+  write_at(inout data, 0usize)
+  assert read_at(xs, 1usize) == 2 && first(data) == 1 && custom(Row(v: 1), 1) == 2
+}
+""")
+    out = Path(tmpdir) / "subscript"
+    for target in ("x86_64-linux", "aarch64-linux"):
+        for mode in ("--release", "--no-opt"):
+            cmd = [compiler, "build", str(src), "--target", target, mode, "--strip",
+                   "--no-cache", "-o", str(out)]
+            quiet = run(cmd)
+            require_ok(quiet, "subscript without notes")
+            assert "bounds-check" not in quiet.stderr
+            expected_code = out.read_bytes()
+            human = run([*cmd, "--opt-notes"])
+            require_ok(human, "subscript human notes")
+            assert 'opt-note[bounds-check] read_at: emitted (subscript)' in human.stderr
+            assert json.dumps(str(src)) + ":5:3" in human.stderr
+            assert out.read_bytes() == expected_code
+            result = run([*cmd, "--opt-notes", "--json"])
+            require_ok(result, "subscript JSON notes")
+            assert out.read_bytes() == expected_code
+            notes = [json.loads(line) for line in result.stderr.splitlines()]
+            checks = [n for n in notes if n["pass"] == "bounds-check"]
+            assert all(n["status"] == "emitted" and n["reason"] == "subscript" for n in checks)
+            for name, line in (("read_at", 5), ("write_at", 8)):
+                assert any(n["fn"] == name and n["evidence"] == {
+                    "file": str(src), "line": line, "column": 3
+                } for n in checks), checks
+            assert not any(n["fn"] == "custom" for n in checks), checks
+            if target == "x86_64-linux":
+                # The release backend proves this literal index in range.
+                assert any(n["fn"] == "first" for n in checks) == (mode == "--no-opt"), checks
+    print("   OK: native subscript locations, proven access, custom indexing and binary parity")
+
+
 def test_a64_output_modes(compiler, tmpdir):
     src = Path(tmpdir) / "modes.swt"
     src.write_text("""module modes
@@ -844,6 +896,7 @@ def main():
         test_function_storage(compiler, qemu, tmpdir)
         test_real_packages_and_sizes(compiler, tmpdir)
         test_opt_notes(compiler, tmpdir)
+        test_subscript_notes(compiler, tmpdir)
         test_a64_output_modes(compiler, tmpdir)
         test_columns_correctness_and_asm(compiler, qemu, tmpdir)
 

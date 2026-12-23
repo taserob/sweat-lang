@@ -538,8 +538,9 @@ use std.io (println)
 use std.rt (heap_live_count, to_u32, to_u64, to_u8)
 use std.thread (Thread)
 use std.tls (TlsConfig, TlsServerConfig, QuicTicketKey, QuicSessionTicket)
+use std.net (UdpSocket)
 use std.quic (
-  QuicClient, QuicStreamListener, QuicStreamConnection,
+  QuicClient, QuicServer, QuicStreamListener, QuicStreamConnection,
   Http3Client, Http3Server, Http3Header,
   qpack_encode_headers, qpack_decode_headers, h3_encode_frame, h3_decode_frames, H3_FRAME_HEADERS, H3_FRAME_DATA
 )
@@ -604,9 +605,11 @@ fn run_all(ca_p: String, cert_p: String, key_p: String) io -> Unit {
   test_qpack()
 
   /* 1. IPv6 (::1) + unidirectional streams + RESET_STREAM */
-  var srv6 = match QuicStreamListener.bind_ipv6("::1", 0u32, true, load_srv(cert_p, key_p, "sweat-v6")) {
+  let socket = match UdpSocket.bind_ipv6("::1", 0u32, true) {
     .ok(s) { s } .err(e) { panic(e.message) }
   }
+  var srv6 = QuicServer(sock: socket, closed: false)
+  let config = load_srv(cert_p, key_p, "sweat-v6")
   let p6 = srv6.local_port()
   let ca1 = ca_p
   let t1 = Thread.start(fn() io -> Int {
@@ -626,7 +629,11 @@ fn run_all(ca_p: String, cert_p: String, key_p: String) io -> Unit {
     (inout c).close()
     0
   })
-  var s6 = match (inout srv6).accept(5000u32) { .ok(v) { v } .err(e) { panic(e.message) } }
+  var s6 = match (inout srv6).accept_verified(config, 5000u32) { .ok(v) { v } .err(e) { panic(e.message) } }
+  // The authenticated stream owns the socket now. Closing aliases from
+  // the listener must leave the connection able to send and receive.
+  socket.close()
+  srv6.sock.close()
   let cu = read_all_stream(inout s6, 2u64)
   assert String.from_bytes(cu) == "uni-over-ipv6"
   let su_id = match (inout s6).open_uni_stream() { .ok(v) { v } .err(e) { panic(e.message) } }

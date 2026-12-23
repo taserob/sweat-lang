@@ -8,8 +8,8 @@ use std.os (TempDir, rename_noreplace)
 use std.path (join, dirname)
 use std.proc (monotonic_ms)
 use std.rt (to_usize, to_u64, to_int)
-use sweat_mcp.live (opt, flag, flag_or, canonical, create_target, write_root, inside)
-use sweat_mcp.process (Output, run, run_until, output_limit, OUTPUT_LIMIT, LARGE_OUTPUT_LIMIT)
+use sweat_mcp.live (opt, flag, flag_or, canonical, checked_path, create_target, write_root, inside)
+use sweat_mcp.process (Output, run_until, run_with_limits, output_limit, OUTPUT_LIMIT, LARGE_OUTPUT_LIMIT)
 use sweat_mcp.schema (HOST_WINDOWS, read_only)
 
 /// Canonical compiler targets shared by validation and discovery.
@@ -40,6 +40,24 @@ fn option(inout cmd: List[String], ref args: JsonDoc, key: String, switch_name: 
   if value.is_empty() { return }
   if value.starts_with("-") || value.contains("\0") || value.len() > 4096usize { fail "invalid {key}" }
   cmd.push(switch_name)
+  cmd.push(value)
+}
+
+const REPLAY_TOKEN_MAX: USize = 132096usize
+
+// Replay tokens are minted records, not selectors: a legitimately minted
+// token can exceed the generic 4096-byte option cap above, so forwarding
+// revalidates the dedicated token bound instead of reusing `option`. The
+// swtr1 prefix also keeps the value from being parsed as a compiler option,
+// and an interior NUL must never reach the child argv. The compiler
+// revalidates the token canonically before executing anything.
+fn replay_option(inout cmd: List[String], ref args: JsonDoc) fails String -> Unit {
+  let value = opt(args, "replay")?.trim()
+  if value.is_empty() { return }
+  if !value.starts_with("swtr1:") || value.contains("\0") || value.len() > REPLAY_TOKEN_MAX {
+    fail "replay must be a bounded swtr1 token from a test failure report (at most 132096 bytes)"
+  }
+  cmd.push("--replay")
   cmd.push(value)
 }
 
@@ -90,8 +108,66 @@ fn incremental_args(inout cmd: List[String], path: String) io fails String -> Un
   cmd.push(cache)
 }
 
+fn execute_output(exe: String, ref cmd: List[String], deadline: U64) io fails String -> Output {
+  run_until(exe, cmd, output_limit(LARGE_OUTPUT_LIMIT), "", deadline)?
+}
+
+/* Resolve one audit input filearg inside the write root. The audit CLI
+   reads them without compiling or executing project code. */
+fn audit_input(ref args: JsonDoc, key: String) io fails String -> String {
+  let raw = opt(args, key)?.trim()
+  if raw.is_empty() { fail "missing " + key }
+  if raw.contains("\0") || raw.len() > 4095usize { fail "invalid " + key }
+  let path = canonical(raw)?
+  if !inside(path, write_root()?) { fail key + " is outside the permitted root" }
+  if !is_file(path) { fail key + " must be a regular file" }
+  path
+}
+
+/* sweat_audit: advisory matching plus the fail-closed native permission
+   report. Exit 1 (findings or an incomplete approval) still produced the
+   JSON report on stdout, so it is returned as the failure body rather than
+   discarded; exit 2 means the audit could not finish and its stderr text is
+   surfaced instead. */
+fn audit_report(exe: String, path: String, ref args: JsonDoc) io fails String -> String {
+  var cmd: List[String] = List.empty()
+  cmd.push("audit")
+  cmd.push(path)
+  if flag(args, "workspace")? { cmd.push("--workspace") }
+  cmd.push("--advisories")
+  cmd.push(audit_input(args, "advisories")?)
+  let pin = opt(args, "sha512")?.trim()
+  if !pin.is_empty() {
+    if pin.len() != 128usize { fail "invalid sha512 pin" }
+    for b in pin.as_bytes() {
+      if !(b >= 48u8 && b <= 57u8 || b >= 97u8 && b <= 102u8 || b >= 65u8 && b <= 70u8) { fail "invalid sha512 pin" }
+    }
+    cmd.push("--sha512=" + pin)
+  }
+  cmd.push("--native-review")
+  if (args.obj_get(args.root, "native_grants") else -1) >= 0 {
+    cmd.push("--native-grants")
+    cmd.push(audit_input(args, "native_grants")?)
+  }
+  if (args.obj_get(args.root, "link_receipt") else -1) >= 0 {
+    cmd.push("--link-receipt")
+    cmd.push(audit_input(args, "link_receipt")?)
+  }
+  if flag(args, "require_link_receipt")? { cmd.push("--require-link-receipt") }
+  if flag(args, "allow_unversioned")? { cmd.push("--allow-unversioned") }
+  cmd.push("--json")
+  let result = execute_output(exe, cmd, 0u64)?
+  let text = result.combined()
+  if result.success {
+    if text.trim().is_empty() { return "{\"ok\":true}" }
+    return text
+  }
+  if !text.trim().is_empty() { fail text }
+  fail "sweat audit failed"
+}
+
 fn execute(exe: String, ref cmd: List[String], deadline: U64) io fails String -> String {
-  let result = run_until(exe, cmd, output_limit(LARGE_OUTPUT_LIMIT), "", deadline)?
+  let result = execute_output(exe, cmd, deadline)?
   let text = result.combined()
   if !result.success {
     if text.is_empty() { fail "sweat " + cmd[0usize] + " failed" }
@@ -101,12 +177,69 @@ fn execute(exe: String, ref cmd: List[String], deadline: U64) io fails String ->
   text
 }
 
+fn artifact_size(artifact: String) io fails String -> U64 {
+  if !is_file(artifact) || is_symlink(artifact) { fail "compiler did not produce a regular build artifact" }
+  let info = symlink_metadata(artifact) else { fail "cannot read artifact size" }
+  if info.size == 0u64 { fail "compiler produced an empty artifact" }
+  info.size
+}
+
+// The caller can select a compiler independently of the server. For a
+// default build, identify the native target from the artifact itself.
+fn build_target(artifact: String, requested: String) io -> String {
+  if !requested.is_empty() { return requested }
+  var reader = BufReader.open_regular(artifact) else { return "" }
+  let result = (inout reader).read_bytes(20usize)
+  (inout reader).close()
+  let head = result else { return "" }
+  if head.len() < 20usize { return "" }
+  let magic = bit_u32(head, 0usize)
+  if magic == 0x464c457fu64 && head[4usize] == 2u8 && head[5usize] == 1u8 {
+    let machine = bit_u16(head, 18usize)
+    if machine == 62u64 { return "x86_64-linux" }
+    if machine == 183u64 { return "aarch64-linux" }
+  }
+  if magic == 0xfeedfacfu64 && bit_u32(head, 4usize) == 0x0100000cu64 { return "macos-aarch64" }
+  if bit_u16(head, 0usize) == 0x5a4du64 { return "windows-x64" }
+  ""
+}
+
+// Keep the CLI's single timeout, diagnostics and execution of the freshly
+// opened artifact. Only append program arguments after the final compiler
+// option. The `run` parser stops at the first `--`, including for -o.
+fn append_run_args(exe: String, inout cmd: List[String], ref args: JsonDoc) fails String -> Unit {
+  let id = args.obj_get(args.root, "args") else { return }
+  let node = args.nodes[to_usize(id)]
+  if node.kind != J_ARR { fail "args must be an array of strings" }
+  if node.items.len() > 128usize { fail "args must contain at most 128 arguments" }
+  if node.items.is_empty() { return }
+  cmd.push("--")
+  var total = 0usize
+  for item in node.items {
+    let value = args.as_str(item) else { fail "each argument must be a string" }
+    if value.contains("\0") { fail "arguments must not contain NUL characters" }
+    if value.len() > 4096usize { fail "each argument must be at most 4096 bytes" }
+    total += value.len()
+    if total > 32768usize { fail "arguments must total at most 32768 bytes" }
+    cmd.push(value)
+  }
+  if HOST_WINDOWS {
+    // The native spawner uses a 32 KiB command line. Bound both invocations:
+    // argv[0] of the program is already present as the compiler's -o value.
+    // Allow for doubled quotes/backslashes, two delimiters and a space.
+    var bytes = exe.len() * 2usize + 4usize
+    for arg in cmd { bytes += arg.len() * 2usize + 3usize }
+    if bytes >= 32768usize { fail "args exceed the Windows command line budget after quoting" }
+  }
+}
+
 // Compile in a private directory, then atomically publish an explicitly
 // requested build output. A run must never overwrite the default binary.
 fn compile(exe: String, inout cmd: List[String], path: String, ref args: JsonDoc, deadline: U64) io fails String -> String {
   var output = ""
   var base = write_root()?
   let build = cmd[0usize] == "build"
+  let structured = !build && flag(args, "structured")?
   if build {
     let dest = opt(args, "output")?.trim()
     if !dest.is_empty() {
@@ -119,18 +252,29 @@ fn compile(exe: String, inout cmd: List[String], path: String, ref args: JsonDoc
     if incremental { incremental_args(inout cmd, path)? } else { cmd.push("--no-cache") }
   }
   let temp = TempDir.new_in(base, ".sweat_mcp_") else { fail "cannot create build directory" }
-  let artifact = join(temp.path, "artifact")
+  let bin_name = if !build && HOST_WINDOWS { "artifact.exe" } else { "artifact" }
+  let artifact = join(temp.path, bin_name)
   cmd.push("-o")
   cmd.push(artifact)
+  if !build { append_run_args(exe, inout cmd, args)? }
+  if structured {
+    // The caller needs the status of this single invocation, including
+    // compile failures. A timeout or spawn failure still fails the tool.
+    let result = execute_output(exe, cmd, deadline)?
+    return result.run_json()
+  }
   let text = execute(exe, cmd, deadline)?
   if !build { return text }
+  let bytes = artifact_size(artifact)?
+  let target = build_target(artifact, opt(args, "target")?.trim())
+  let target_json = if target.is_empty() { "null" } else { target.json_quote() }
   var saved = "null"
   if !output.is_empty() {
     rename_noreplace(artifact, output) else { fail "could not publish build output without replacement" }
     saved = output.json_quote()
   }
   let details = if text == "{\"ok\":true}" { "" } else { ",\"diagnostics\":" + text.json_quote() }
-  "{\"ok\":true,\"output\":" + saved + details + "}"
+  "{\"ok\":true,\"bytes\":{bytes},\"target\":" + target_json + ",\"output\":" + saved + details + "}"
 }
 
 // Validate the whole request before spawning the first compiler.
@@ -161,10 +305,7 @@ fn verify_one(exe: String, ref common: List[String], target: String, artifact: S
   cmd.push("-o")
   cmd.push(artifact)
   let _ = execute(exe, cmd, deadline)?
-  if !is_file(artifact) || is_symlink(artifact) { fail "compiler did not produce a regular build artifact" }
-  let info = symlink_metadata(artifact) else { fail "cannot read artifact size" }
-  if info.size == 0u64 { fail "compiler produced an empty artifact" }
-  info.size
+  artifact_size(artifact)?
 }
 
 fn brief(message: String) -> String {
@@ -181,17 +322,19 @@ pub struct Report {
   pub body: String
 }
 
-fn release_cmd(path: String) -> List[String] {
+fn release_cmd(path: String, structured: Bool) -> List[String] {
   var cmd = compiler_cmd("build", path)
   cmd.push("--release")
   cmd.push("--strip")
   cmd.push("--no-cache")
-  cmd.push("--human")
+  let format = if structured { "--json" } else { "--human" }
+  cmd.push(format)
   cmd
 }
 
 fn verify(exe: String, path: String, ref args: JsonDoc, ref targets: List[String], deadline: U64) io fails String -> Report {
-  var common = release_cmd(path)
+  let structured = flag(args,"structured")?
+  var common = release_cmd(path,structured)
   feature_args(inout common, args)?
   lint_args(inout common, args)?
   let temp = TempDir.new_in(write_root()?, ".sweat_mcp_") else { fail "cannot create verification directory" }
@@ -205,7 +348,7 @@ fn verify(exe: String, path: String, ref args: JsonDoc, ref targets: List[String
         results.push(prefix + ",\"ok\":true,\"bytes\":" + "{size}" + "}")
       }
       .err(message) {
-        results.push(prefix + ",\"ok\":false,\"bytes\":null,\"diagnostics\":" + brief(message).json_quote() + "}")
+        results.push(prefix + ",\"ok\":false,\"bytes\":null,\"diagnostics\":" + stage_diagnostics(message,structured) + "}")
       }
     }
   }
@@ -226,6 +369,7 @@ fn bounded_int(ref args: JsonDoc, key: String, min: Int, max: Int) fails String 
   Option.some(n)
 }
 
+/// Forward a bounded integer option, rejecting coercions or out-of-range values.
 pub fn int_option(inout cmd: List[String], ref args: JsonDoc, key: String, switch_name: String, min: Int, max: Int) fails String -> Unit {
   let n = bounded_int(args, key, min, max)? else { return }
   cmd.push(switch_name)
@@ -235,6 +379,17 @@ pub fn int_option(inout cmd: List[String], ref args: JsonDoc, key: String, switc
 fn unit_test_args(inout cmd: List[String], ref args: JsonDoc, check_leaks: Bool) fails String -> Unit {
   if check_leaks { cmd.push("--check-leaks") }
   int_option(inout cmd, args, "max_allocs", "--max-allocs", 0, 9223372036854775807)?
+  int_option(inout cmd, args, "max_alloc_bytes", "--max-alloc-bytes", 0, 9223372036854775807)?
+  int_option(inout cmd, args, "max_peak_bytes", "--max-peak-bytes", 0, 9223372036854775807)?
+  int_option(inout cmd, args, "max_copy_bytes", "--max-copy-bytes", 0, 9223372036854775807)?
+}
+
+fn has_any_budget(ref args: JsonDoc) -> Bool {
+  let counts = has_arg(args, "max_allocs")
+  let bytes = has_arg(args, "max_alloc_bytes")
+  let peak = has_arg(args, "max_peak_bytes")
+  let copies = has_arg(args, "max_copy_bytes")
+  counts || bytes || peak || copies
 }
 
 fn u64_option(inout cmd: List[String], ref args: JsonDoc, key: String, switch_name: String) fails String -> Unit {
@@ -381,14 +536,6 @@ fn simulate(exe: String, path: String, ref args: JsonDoc) io fails String -> Str
   report.body
 }
 
-fn count_diag_severity(ref text: String, needle: String) -> USize {
-  var count: USize = 0usize
-  for line in text.split("\n") {
-    if line.contains(needle) { count += 1usize }
-  }
-  count
-}
-
 fn json_int_field(ref doc: JsonDoc, key: String, fallback: Int) -> Int {
   match doc.obj_get(doc.root, key) {
     .some(id) { doc.as_int(id) else fallback }
@@ -412,16 +559,55 @@ fn contract_report(ref raw: String, summary: Bool) fails String -> Report {
   Report(ok: refuted == 0, body: body)
 }
 
-fn check_diagnostics(ref text: String) -> String {
+// Count only declared, top-level severities. Arbitrary messages and nested
+// reports may contain the same words. Validate each object before embedding.
+fn diagnostic_objects(ref text: String, limit: USize) -> (String, USize, USize) {
   var diagnostics: List[String] = List.empty()
-  for line in text.split("\n") {
+  var warnings = 0usize
+  var errors = 0usize
+  var bytes = 2usize
+  var truncated = false
+  var start = 0usize
+  while start < text.len() {
+    let end = text.find_byte(10u8, start) else text.len()
+    let line = text.slice(start, end)
+    start = end + 1usize
     if line.is_empty() { continue }
-    match parse_unique_bounded(line, 65536usize) {
-      .ok(_) { diagnostics.push(line) }
-      .err(_) { diagnostics.push("{\"message\":" + line.json_quote() + "}") }
+    var valid = false
+    if line.starts_with("{") {
+      match parse_unique_bounded(line, 262144usize) {
+        .ok(doc) {
+          let severity = opt(doc, "severity") else ""
+          if severity == "warning" { warnings += 1usize }
+          if severity == "error" { errors += 1usize }
+          valid = true
+        }
+        .err(_) {}
+      }
     }
+    // A gate can contain many targets and stages. Keep a prefix of whole
+    // records, continue counting, and leave space for a truncation marker.
+    if truncated { continue }
+    let item = if valid { line } else { "{\"message\":" + line.json_quote() + "}" }
+    bytes += item.len() + 1usize
+    if bytes + 32usize > limit { truncated = true }
+    else { diagnostics.push(item) }
   }
-  "[" + diagnostics.join(",") + "]"
+  if truncated { diagnostics.push("{\"message\":\"... [truncated]\"}") }
+  ("[" + diagnostics.join(",") + "]", warnings, errors)
+}
+
+/// Keep JSONL diagnostic objects intact. Wrap non-JSON lines such as usage
+/// messages and truncation markers so every array entry is an object.
+pub fn check_diagnostics(ref text: String) -> String {
+  let (objects, _, _) = diagnostic_objects(text, LARGE_OUTPUT_LIMIT)
+  objects
+}
+
+fn stage_diagnostics(ref text: String, structured: Bool) -> String {
+  if !structured { return brief(text).json_quote() }
+  let (objects, _, _) = diagnostic_objects(text, OUTPUT_LIMIT)
+  objects
 }
 
 /// Run the compiler once, bypassing the ordinary check cache for verification.
@@ -429,6 +615,7 @@ pub fn run_check(
   exe: String, inout cmd: List[String], path: String, ref args: JsonDoc, is_inline: Bool, gate: Bool, deadline: U64
 ) io fails String -> Report {
   let verify = flag(args, "verify_contracts")?
+  let structured = flag(args, "structured")?
   if verify { cmd.push("--verify-contracts") }
   if verify || is_inline || read_only() { cmd.push("--no-cache") }
   else { incremental_args(inout cmd, path)? }
@@ -453,8 +640,8 @@ pub fn run_check(
   }
   if !ok && diagnostics.is_empty() { diagnostics = "sweat check failed" }
   if gate {
-    if !ok { extra = extra + ",\"diagnostics\":" + brief(diagnostics).json_quote() }
-  } else if verify {
+    if !ok || structured { extra = extra + ",\"diagnostics\":" + stage_diagnostics(diagnostics, structured) }
+  } else if verify || structured {
     extra = extra + ",\"diagnostics\":" + check_diagnostics(diagnostics)
   } else {
     if !diagnostics.is_empty() { return Report(ok: ok, body: diagnostics) }
@@ -470,6 +657,75 @@ fn compiler_cmd(sub: String, path: String) -> List[String] {
   cmd
 }
 
+// A truncated or malformed report cannot establish that the tests passed.
+// Count the cases independently so an incomplete list cannot pass as zero.
+fn test_counts(ref raw: String) -> (Bool, Int, Int) {
+  let missing = (false, 0, 0)
+  let doc = parse_unique_bounded(raw, 262144usize) else { return missing }
+  if (opt(doc, "kind") else "") != "test_summary" { return missing }
+  let id = doc.obj_get(doc.root, "tests") else { return missing }
+  let cases = doc.nodes[to_usize(id)]
+  if cases.kind != J_ARR { return missing }
+  var passed = 0
+  var failed = 0
+  var ignored = 0
+  for item in cases.items {
+    let status = doc.obj_get(item, "status") else { return missing }
+    match doc.as_str(status) else "" {
+      "pass" { passed += 1 }
+      "fail" { failed += 1 }
+      "ignored" { ignored += 1 }
+      _ { return missing }
+    }
+  }
+  let ok = ((flag(doc, "ok") else false) && failed == 0 &&
+    passed == json_int_field(doc, "passed", -1) && failed == json_int_field(doc, "failed", -1) &&
+    ignored == json_int_field(doc, "ignored", 0))
+  (ok, passed, failed)
+}
+
+// Retain the per-test counters the compiler measured (allocations and the
+// byte metrics alloc_bytes/peak_bytes/copy_bytes) without copying test
+// output into the gate scorecard. Returns "" when the summary carries no
+// measured counters, so unmeasured runs keep their compact stage shape.
+fn test_metrics(ref raw: String) -> String {
+  let doc = parse_unique_bounded(raw, 262144usize) else { return "" }
+  if (opt(doc, "kind") else "") != "test_summary" { return "" }
+  let id = doc.obj_get(doc.root, "tests") else { return "" }
+  let cases = doc.nodes[to_usize(id)]
+  if cases.kind != J_ARR { return "" }
+  var entries: List[String] = List.empty()
+  for item in cases.items {
+    var fields = ""
+    var measured = false
+    match doc.obj_get(item, "name") {
+      .some(nid) {
+        let value = doc.as_str(nid) else ""
+        if !value.is_empty() { fields = "\"name\":" + value.json_quote() }
+      }
+      .none {}
+    }
+    for key in "allocations,alloc_bytes,peak_bytes,copy_bytes".split(",") {
+      match doc.obj_get(item, key) {
+        .some(vid) {
+          if !fields.is_empty() { fields = fields + "," }
+          fields = fields + key.json_quote() + ":" + doc.serialize_node(vid)
+          measured = true
+        }
+        .none {}
+      }
+    }
+    if measured { entries.push("{" + fields + "}") }
+  }
+  entries.join(",")
+}
+
+fn test_diagnostics(ref res: Output, structured: Bool) -> String {
+  var text = res.combined()
+  if res.success { text = "Missing, inconsistent or truncated test summary.\n" + text }
+  stage_diagnostics(text, structured)
+}
+
 fn gate_test_stage(
   exe: String,
   path: String,
@@ -478,7 +734,7 @@ fn gate_test_stage(
   fail_msg: String,
   flag1: String,
   flag2: String,
-  use_max_allocs: Bool,
+  use_alloc_budgets: Bool,
   deadline: U64,
   inout stages: List[String],
   inout failures: List[String]
@@ -486,16 +742,23 @@ fn gate_test_stage(
   var cmd = compiler_cmd("test", path)
   cmd.push(flag1)
   if !flag2.is_empty() { cmd.push(flag2) }
-  if use_max_allocs { int_option(inout cmd, args, "max_allocs", "--max-allocs", 0, 9223372036854775807)? }
+  // Only the sanitizer stage forwards budgets, and only the two the CLI
+  // allows with --sanitize; peak/copy budgets are rejected in gate().
+  if use_alloc_budgets {
+    int_option(inout cmd, args, "max_allocs", "--max-allocs", 0, 9223372036854775807)?
+    int_option(inout cmd, args, "max_alloc_bytes", "--max-alloc-bytes", 0, 9223372036854775807)?
+  }
   cmd.push("--json")
   feature_args(inout cmd, args)?
   let res = run_until(exe, cmd, output_limit(LARGE_OUTPUT_LIMIT), "", deadline)?
-  if !res.success {
+  let (ok, _, _) = test_counts(res.stdout)
+  let metrics = test_metrics(res.stdout)
+  let metrics_json = if metrics.is_empty() { "" } else { ",\"metrics\":[" + metrics + "]" }
+  if !res.success || !ok {
     failures.push(fail_msg)
-    let txt = res.combined()
-    stages.push(stage.json_quote() + ":{\"ok\":false,\"diagnostics\":" + brief(txt).json_quote() + "}")
+    stages.push(stage.json_quote() + ":{\"ok\":false" + metrics_json + ",\"diagnostics\":" + test_diagnostics(res, flag(args,"structured")?) + "}")
   } else {
-    stages.push(stage.json_quote() + ":{\"ok\":true}")
+    stages.push(stage.json_quote() + ":{\"ok\":true" + metrics_json + "}")
   }
 }
 
@@ -524,6 +787,7 @@ fn gate_envelope(
 fn gate(exe: String, path: String, ref args: JsonDoc) io fails String -> String {
   let deadline = request_deadline()
   let exec_on = (var_opt("SWEAT_MCP_EXEC") else "") == "1"
+  let structured = flag(args,"structured")?
   let forbid_unsafe = flag_or(args, "forbid_unsafe", true)?
   let deny_must_use = flag_or(args, "deny_unused_must_use", true)?
   let strict_sec = flag(args, "strict_security")?
@@ -536,11 +800,21 @@ fn gate(exe: String, path: String, ref args: JsonDoc) io fails String -> String 
   if !sim_mode.is_empty() && sim_mode != "simulate" && sim_mode != "bfs" && sim_mode != "trace" {
     fail "simulate_mode must be simulate, bfs, or trace"
   }
-  if (do_race || do_san || !sim_mode.is_empty() || has_arg(args, "max_allocs")) && !exec_on {
+  let report_sites = flag(args, "report_alloc_sites")?
+  if (do_race || do_san || report_sites || !sim_mode.is_empty() || has_any_budget(args)) && !exec_on {
     fail "Executing project code requires SWEAT_MCP_EXEC=1 on a trusted workspace."
   }
-  if do_race && has_arg(args, "max_allocs") {
-    fail "max_allocs cannot be combined with race"
+  if do_race {
+    for key in "max_allocs,max_alloc_bytes,max_peak_bytes,max_copy_bytes".split(",") {
+      if has_arg(args, key) { fail "{key} cannot be combined with race" }
+    }
+    if report_sites { fail "report_alloc_sites cannot be combined with race" }
+  }
+  if do_san {
+    for key in "max_peak_bytes,max_copy_bytes".split(",") {
+      if has_arg(args, key) { fail "{key} cannot be combined with sanitize" }
+    }
+    if report_sites { fail "report_alloc_sites cannot be combined with sanitize" }
   }
   let max_bytes = std.rt.to_u64(bounded_int(args, "max_bytes", 1, 1073741824)? else 0)
   let max_stack = bounded_int(args, "max_stack_bytes", 1, 67108864)? else 0
@@ -551,7 +825,10 @@ fn gate(exe: String, path: String, ref args: JsonDoc) io fails String -> String 
   // run separate compiler commands and never inherit the unit-test flags.
   var t_cmd = compiler_cmd("test", path)
   t_cmd.push("--json")
-  if exec_on { unit_test_args(inout t_cmd, args, check_leaks)? }
+  if exec_on {
+    unit_test_args(inout t_cmd, args, check_leaks)?
+    if report_sites { t_cmd.push("--report-alloc-sites") }
+  }
   else { t_cmd.push("--list") }
   feature_args(inout t_cmd, args)?
 
@@ -581,15 +858,13 @@ fn gate(exe: String, path: String, ref args: JsonDoc) io fails String -> String 
   feature_args(inout lint_cmd, args)?
   let lint_res = run_until(exe, lint_cmd, output_limit(LARGE_OUTPUT_LIMIT), "", deadline)?
   let lint_txt = lint_res.combined()
-  let lint_warns = count_diag_severity(lint_txt, "\"severity\":\"warning\"")
-  let lint_errs = count_diag_severity(lint_txt, "\"severity\":\"error\"")
-  if !lint_res.success {
-    failures.push("lint failed")
-    stages.push("\"lint\":{\"ok\":false,\"warnings\":{lint_warns},\"errors\":{lint_errs},\"diagnostics\":" + brief(lint_txt).json_quote() + "}")
-  } else {
-    let diag_extra = if lint_warns > 0usize { ",\"diagnostics\":" + brief(lint_txt).json_quote() } else { "" }
-    stages.push("\"lint\":{\"ok\":true,\"warnings\":{lint_warns},\"errors\":0" + diag_extra + "}")
-  }
+  let (lint_objects, lint_warns, lint_errs) = diagnostic_objects(lint_txt, OUTPUT_LIMIT)
+  let lint_ok = lint_res.success && lint_errs == 0usize
+  if !lint_ok { failures.push("lint failed") }
+  var lint_details = ""
+  if structured { lint_details = ",\"diagnostics\":" + lint_objects }
+  else if !lint_ok || lint_warns > 0usize { lint_details = ",\"diagnostics\":" + brief(lint_txt).json_quote() }
+  stages.push("\"lint\":{\"ok\":{lint_ok},\"warnings\":{lint_warns},\"errors\":{lint_errs}" + lint_details + "}")
 
   // 3. Safety audit
   var sa_cmd = compiler_cmd("safety-audit", path)
@@ -612,44 +887,45 @@ fn gate(exe: String, path: String, ref args: JsonDoc) io fails String -> String 
   // Fail closed: exit 0 with an unparseable report is not a pass.
   if !sa_res.success || !sa_parsed {
     failures.push("safety-audit failed")
-    stages.push("\"safetyAudit\":{\"ok\":false,\"findings\":{sa_findings},\"report\":" + brief(sa_out).json_quote() + "}")
+    let details = if structured { ",\"diagnostics\":" + stage_diagnostics(sa_res.combined(), true) }
+      else { ",\"report\":" + brief(sa_out).json_quote() }
+    stages.push("\"safetyAudit\":{\"ok\":false,\"findings\":{sa_findings}" + details + "}")
   } else {
     stages.push("\"safetyAudit\":{\"ok\":true,\"findings\":{sa_findings}}")
   }
 
   // 4. Tests (--check-leaks when SWEAT_MCP_EXEC=1, else --list discovery)
   let t_res = run_until(exe, t_cmd, output_limit(LARGE_OUTPUT_LIMIT), "", deadline)?
-  let t_out = t_res.stdout.trim()
   if exec_on {
-    var t_passed = 0
-    var t_failed = 0
-    if !t_out.is_empty() {
-      match parse_unique_bounded(t_out, 262144usize) {
-        .ok(doc) {
-          t_passed = json_int_field(doc, "passed", 0)
-          t_failed = json_int_field(doc, "failed", 0)
-        }
-        .err(_) {}
-      }
-    }
+    let (complete, t_passed, t_failed) = test_counts(t_res.stdout)
+    let test_ok = t_res.success && complete
     let limit = json_int_field(args, "max_allocs", -1)
     var details = if limit >= 0 { ",\"maxAllocs\":{limit}" } else { "" }
-    if !t_res.success {
+    let alloc_bytes_limit = json_int_field(args, "max_alloc_bytes", -1)
+    if alloc_bytes_limit >= 0 { details = details + ",\"maxAllocBytes\":{alloc_bytes_limit}" }
+    let peak_bytes_limit = json_int_field(args, "max_peak_bytes", -1)
+    if peak_bytes_limit >= 0 { details = details + ",\"maxPeakBytes\":{peak_bytes_limit}" }
+    let copy_bytes_limit = json_int_field(args, "max_copy_bytes", -1)
+    if copy_bytes_limit >= 0 { details = details + ",\"maxCopyBytes\":{copy_bytes_limit}" }
+    let metrics = test_metrics(t_res.stdout)
+    if !metrics.is_empty() { details = details + ",\"metrics\":[" + metrics + "]" }
+    if !test_ok {
       failures.push("tests failed")
-      let t_diag = t_res.combined()
-      details = details + ",\"diagnostics\":" + brief(t_diag).json_quote()
+      details = details + ",\"diagnostics\":" + test_diagnostics(t_res, structured)
     }
-    stages.push("\"test\":{\"ok\":" + String.from_bool(t_res.success) +
+    stages.push("\"test\":{\"ok\":" + String.from_bool(test_ok) +
       ",\"executed\":true,\"checkLeaks\":" + String.from_bool(check_leaks) +
       ",\"passed\":{t_passed},\"failed\":{t_failed}" + details + "}")
   } else {
+    let t_out = t_res.stdout.trim()
     var discovered: USize = 0usize
     if !t_out.is_empty() {
       for ln in t_out.split("\n") {
         if !ln.trim().is_empty() { discovered += 1usize }
       }
     }
-    stages.push("\"test\":{\"ok\":" + String.from_bool(t_res.success) + ",\"executed\":false,\"discovered\":{discovered}}")
+    let details = if !t_res.success && structured { ",\"diagnostics\":" + stage_diagnostics(t_res.combined(), true) } else { "" }
+    stages.push("\"test\":{\"ok\":" + String.from_bool(t_res.success) + ",\"executed\":false,\"discovered\":{discovered}" + details + "}")
     if !t_res.success { failures.push("test discovery failed") }
   }
 
@@ -658,7 +934,8 @@ fn gate(exe: String, path: String, ref args: JsonDoc) io fails String -> String 
     gate_test_stage(exe, path, args, "race", "race check failed", "--race", "", false, deadline, inout stages, inout failures)?
   }
 
-  // 6. Optional sanitizer (the CLI allows --max-allocs with --sanitize)
+  // 6. Optional sanitizer (the CLI allows --max-allocs/--max-alloc-bytes
+  // with --sanitize; max_peak_bytes/max_copy_bytes are rejected above)
   if do_san {
     gate_test_stage(exe, path, args, "sanitize", "sanitizer failed", "--sanitize", "--leak-check", true, deadline, inout stages, inout failures)?
   }
@@ -672,7 +949,7 @@ fn gate(exe: String, path: String, ref args: JsonDoc) io fails String -> String 
       }
       .err(msg) {
         failures.push("simulation failed")
-        stages.push("\"simulate\":{\"ok\":false,\"mode\":" + sim_mode.json_quote() + ",\"diagnostics\":" + brief(msg).json_quote() + "}")
+        stages.push("\"simulate\":{\"ok\":false,\"mode\":" + sim_mode.json_quote() + ",\"diagnostics\":" + stage_diagnostics(msg,structured) + "}")
       }
     }
   }
@@ -685,27 +962,26 @@ fn gate(exe: String, path: String, ref args: JsonDoc) io fails String -> String 
     let temp = TempDir.new_in(write_root()?, ".sweat_mcp_") else { fail "cannot create build directory" }
     let gate_name = if HOST_WINDOWS { "gate.exe" } else { "gate" }
     let artifact = join(temp.path, gate_name)
-    var b_cmd = release_cmd(path)
+    var b_cmd = release_cmd(path,structured)
     if do_verify_cg { b_cmd.push("--verify-codegen") }
     safety_flags(inout b_cmd, forbid_unsafe, deny_must_use)
     feature_args(inout b_cmd, args)?
     b_cmd.push("-o")
     b_cmd.push(artifact)
     let b_res = run_until(exe, b_cmd, output_limit(LARGE_OUTPUT_LIMIT), "", deadline)?
-    if !b_res.success || !is_file(artifact) || is_symlink(artifact) {
+    let size = artifact_size(artifact) else 0u64
+    if !b_res.success || size == 0u64 {
       failures.push("release build failed")
-      let b_txt = b_res.combined()
-      stages.push("\"build\":{\"ok\":false,\"bytes\":null,\"diagnostics\":" + brief(b_txt).json_quote() + "}")
+      let b_txt = if b_res.success { "Release build produced no regular, nonempty artifact." } else { b_res.combined() }
+      stages.push("\"build\":{\"ok\":false,\"bytes\":null,\"diagnostics\":" + stage_diagnostics(b_txt,structured) + "}")
       if has_budget { budget_ok = false }
     } else {
-      let info = symlink_metadata(artifact) else { fail "cannot read build artifact size" }
-      let sz = info.size
-      bytes_json = "{sz}"
-      if has_budget && sz > max_bytes {
+      bytes_json = "{size}"
+      if has_budget && size > max_bytes {
         budget_ok = false
-        failures.push("binary size {sz} exceeds max_bytes {max_bytes}")
+        failures.push("binary size {size} exceeds max_bytes {max_bytes}")
       }
-      stages.push("\"build\":{\"ok\":" + String.from_bool(budget_ok) + ",\"bytes\":{sz}}")
+      stages.push("\"build\":{\"ok\":" + String.from_bool(budget_ok) + ",\"bytes\":{size}}")
     }
   }
 
@@ -722,14 +998,14 @@ fn gate(exe: String, path: String, ref args: JsonDoc) io fails String -> String 
     match parse_unique_bounded(sd_res.stdout.trim(), 262144usize) {
       .ok(doc) {
         sd_max = json_int_field(doc, "max_stack_bytes", -1)
-        sd_ok = sd_res.success && (flag(doc, "ok") else false)
+        sd_ok = sd_res.success && sd_max >= 0 && sd_max <= max_stack && (flag(doc, "ok") else false)
       }
       .err(_) {}
     }
     if !sd_ok {
       failures.push("stack depth check failed")
       let sd_diag = sd_res.combined()
-      stages.push("\"stackDepth\":{\"ok\":false,\"maxStackBytes\":{sd_max},\"limit\":{max_stack},\"diagnostics\":" + brief(sd_diag).json_quote() + "}")
+      stages.push("\"stackDepth\":{\"ok\":false,\"maxStackBytes\":{sd_max},\"limit\":{max_stack},\"diagnostics\":" + stage_diagnostics(sd_diag,structured) + "}")
     } else {
       stages.push("\"stackDepth\":{\"ok\":true,\"maxStackBytes\":{sd_max},\"limit\":{max_stack}}")
     }
@@ -785,9 +1061,8 @@ struct ElfReport {
 struct ProofReport {
   body: String
   total: Int
-  applied: Int
   declined: Int
-  skipped: Bool
+  complete: Bool
 }
 
 struct StackReport {
@@ -801,13 +1076,6 @@ fn bit_align_up(v: Int, a: Int) -> Int {
 }
 
 fn bit_max(a: Int, b: Int) -> Int { if a > b { a } else { b } }
-
-fn bit_list_has(ref xs: List[String], ref v: String) -> Bool {
-  for x in xs {
-    if x == v { return true }
-  }
-  false
-}
 
 fn bit_int_at(ref doc: JsonDoc, obj: Int, key: String, fallback: Int) -> Int {
   match doc.obj_get(obj, key) {
@@ -1280,7 +1548,8 @@ fn bit_elf_audit(path: String, bytes: U64) io fails String -> ElfReport {
     segments: "[" + segments_out.join(",") + "]", sections: "[" + sections_out.join(",") + "]")
 }
 
-fn bit_proofs(ref err_text: String, ref out_text: String) -> ProofReport {
+fn bit_proofs(ref result: Output, inout failures: List[String]) -> ProofReport {
+  var complete = result.success && !result.truncated && result.valid_utf8
   var total = 0
   var applied = 0
   var declined = 0
@@ -1288,20 +1557,41 @@ fn bit_proofs(ref err_text: String, ref out_text: String) -> ProofReport {
   var by_applied: Map[String, Int] = Map.empty()
   var by_declined: Map[String, Int] = Map.empty()
   var declined_out: List[String] = List.empty()
+  var bounds_count = 0
+  var bounds_sites: List[String] = List.empty()
   var texts: List[String] = List.empty()
-  texts.push(err_text)
-  texts.push(out_text)
+  texts.push(result.stderr)
+  texts.push(result.stdout)
   for text in texts {
     for line in text.split("\n") {
-      if !line.contains("\"opt_note\"") { continue }
-      let doc = parse_unique_bounded(line, 4096usize) else { continue }
+      if line.trim().is_empty() { continue }
+      let doc = parse_unique_bounded(line, 4096usize) else { complete = false; continue }
+      if bit_str_at(doc, doc.root, "kind", "") != "opt_note" { continue }
       let pname = bit_str_at(doc, doc.root, "pass", "")
       let status = bit_str_at(doc, doc.root, "status", "")
-      if pname.is_empty() { continue }
+      if pname.is_empty() { complete = false; continue }
       let fn_name = bit_str_at(doc, doc.root, "fn", "")
       let reason = bit_str_at(doc, doc.root, "reason", "")
+      // A check in an emitted fallback is compatible with a successful
+      // optimization. Keep these observations out of the decision counts.
+      if pname == "bounds-check" {
+        if status != "emitted" || reason != "subscript" { complete = false; continue }
+        // Validate every record, including those outside the ten-site sample.
+        let ev = doc.obj_get(doc.root, "evidence") else { complete = false; continue }
+        let file = bit_str_at(doc, ev, "file", "")
+        let row = bit_int_at(doc, ev, "line", 0)
+        let col = bit_int_at(doc, ev, "column", 0)
+        if file.is_empty() || row < 1 || col < 1 { complete = false; continue }
+        bounds_count += 1
+        if bounds_sites.len() < 10usize {
+          bounds_sites.push("{\"fn\":" + fn_name.json_quote() + ",\"file\":" + file.json_quote() +
+            ",\"line\":{row},\"column\":{col}}")
+        }
+        continue
+      }
+      if status != "applied" && status != "declined" { complete = false; continue }
       total += 1
-      if !bit_list_has(passes, pname) { passes.push(pname) }
+      if !by_applied.contains(pname) && !by_declined.contains(pname) { passes.push(pname) }
       if status == "applied" {
         applied += 1
         let n = by_applied.get(pname) else 0
@@ -1323,10 +1613,17 @@ fn bit_proofs(ref err_text: String, ref out_text: String) -> ProofReport {
     let d = by_declined.get(pname) else 0
     parts.push(pname.json_quote() + ":{\"applied\":{a},\"declined\":{d}}")
   }
+  if result.truncated {
+    failures.push("optimizer report truncated; counts are partial. Increase SWEAT_MCP_OUTPUT_LIMIT or inspect --opt-notes directly.")
+  } else if result.success && !complete {
+    failures.push("optimizer report contains invalid data; counts are partial")
+  }
   ProofReport(
-    body: "{\"total\":{total},\"applied\":{applied},\"declined\":{declined},\"missed\":{declined}," +
-      "\"by_pass\":{" + parts.join(",") + "},\"declined_notes\":[" + declined_out.join(",") + "]}",
-    total: total, applied: applied, declined: declined, skipped: false)
+    body: "{\"complete\":" + String.from_bool(complete) + ",\"truncated\":" + String.from_bool(result.truncated) +
+      ",\"total\":{total},\"applied\":{applied},\"declined\":{declined},\"missed\":{declined}," +
+      "\"by_pass\":{" + parts.join(",") + "},\"declined_notes\":[" + declined_out.join(",") + "]," +
+      "\"bounds_checks\":{\"count\":{bounds_count},\"sites\":[" + bounds_sites.join(",") + "]}}",
+    total: total, declined: declined, complete: complete)
 }
 
 fn bit_stack(
@@ -1410,6 +1707,7 @@ fn bit_bloat(
     failures.push("bloat failed")
   }
   let file_bytes = bit_int_at(doc, doc.root, "file_bytes", -1)
+  let stripped_bytes = bit_int_at(doc, doc.root, "stripped_bytes", -1)
   let text_bytes = bit_int_at(doc, doc.root, "text_bytes", -1)
   var syms_out: List[String] = List.empty()
   for sid in bit_arr_at(doc, doc.root, "symbols") {
@@ -1426,8 +1724,12 @@ fn bit_bloat(
     secs_out.push("{\"name\":" + sname.json_quote() + ",\"bytes\":{sbytes}}")
   }
   let fb = if file_bytes >= 0 { "{file_bytes}" } else { "null" }
+  let sb = if stripped_bytes > 0 { "{stripped_bytes}" } else { "null" }
   let tb = if text_bytes >= 0 { "{text_bytes}" } else { "null" }
-  ("{\"file_bytes\":" + fb + ",\"text_bytes\":" + tb + ",\"top_symbols\":[" + syms_out.join(",") +
+  // `bloat --strip` still extracts symbols and sections from its first,
+  // unstripped build. The second build only supplies a comparison size.
+  ("{\"profile\":\"unstripped\",\"file_bytes\":" + fb + ",\"stripped_bytes\":" + sb +
+    ",\"text_bytes\":" + tb + ",\"top_symbols\":[" + syms_out.join(",") +
     "],\"sections\":[" + secs_out.join(",") + "]}")
 }
 
@@ -1464,7 +1766,7 @@ fn bit_safety(
   var findings_out: List[String] = List.empty()
   for fid in bit_arr_at(doc, doc.root, "findings") {
     if findings_out.len() >= 20usize { break }
-    findings_out.push(brief(doc.serialize_node(fid)))
+    findings_out.push(doc.serialize_node(fid))
   }
   var ledger_json = "null"
   match doc.obj_get(doc.root, "ledger") {
@@ -1480,7 +1782,7 @@ fn bit_safety(
     .some(lid2) {
       for tid in bit_arr_at(doc, lid2, "trusted") {
         if trusted_out.len() >= 20usize { break }
-        trusted_out.push(brief(doc.serialize_node(tid)))
+        trusted_out.push(doc.serialize_node(tid))
       }
     }
     .none {}
@@ -1509,8 +1811,8 @@ fn bit_audit(exe: String, path: String, ref args: JsonDoc) io fails String -> St
   var binary_json = ""
   var elf_json = "null"
   var pages_json = bit_null_pages()
-  var proofs = ProofReport(body: "{\"total\":0,\"applied\":0,\"declined\":0,\"missed\":0,\"by_pass\":{},\"declined_notes\":[]}",
-    total: 0, applied: 0, declined: 0, skipped: true)
+  var proofs = ProofReport(body: "{\"skipped\":true,\"complete\":false,\"truncated\":false,\"total\":0,\"applied\":0,\"declined\":0,\"missed\":0,\"by_pass\":{},\"declined_notes\":[],\"bounds_checks\":null}",
+    total: 0, declined: 0, complete: false)
   var bloat_json = "{\"skipped\":true,\"reason\":\"library package\"}"
 
   if is_lib_only {
@@ -1532,16 +1834,14 @@ fn bit_audit(exe: String, path: String, ref args: JsonDoc) io fails String -> St
     feature_args(inout cmd, args)?
     cmd.push("-o")
     cmd.push(artifact)
-    let res = match run_until(exe, cmd, output_limit(LARGE_OUTPUT_LIMIT), "", deadline) {
+    let report_limit = output_limit(LARGE_OUTPUT_LIMIT)
+    let res = match run_with_limits(exe, cmd, report_limit, report_limit, "", deadline) {
       .ok(value) { value }
       .err(message) {
-        failures.push("release build failed")
-        proofs = ProofReport(body: "{\"total\":0,\"applied\":0,\"declined\":0,\"missed\":0,\"by_pass\":{},\"declined_notes\":[]}",
-          total: 0, applied: 0, declined: 0, skipped: false)
-        Output(success: false, stdout: "", stderr: message)
+        Output(success: false, exit_code: -1, stdout: "", stderr: message, truncated: false, valid_utf8: true)
       }
     }
-    proofs = bit_proofs(res.stderr, res.stdout)
+    proofs = bit_proofs(res, inout failures)
     if !res.success || !is_file(artifact) || is_symlink(artifact) {
       failures.push("release build failed")
       var diag_text = ""
@@ -1596,7 +1896,7 @@ fn bit_audit(exe: String, path: String, ref args: JsonDoc) io fails String -> St
     failures.push("stack depth {stack.max_stack_bytes} exceeds max_stack_bytes {max_stack}")
     recommendations.push("Static stack {stack.max_stack_bytes} B exceeds max_stack_bytes {max_stack}: shorten the deepest chain (stack_depth.deepest_chain) or convert tail recursion to a loop")
   }
-  if proofs.declined > 0 && !proofs.skipped {
+  if proofs.declined > 0 && proofs.complete {
     recommendations.push("Optimizer declined {proofs.declined} of {proofs.total} notes (see optimizer_proofs.declined_notes): restructure those functions to the counted-scan/select shapes in sweat://architecture/bits")
   }
 
@@ -1628,7 +1928,29 @@ fn bit_audit(exe: String, path: String, ref args: JsonDoc) io fails String -> St
 }
 
 /// Translate a catalog command into a bounded, direct compiler invocation.
-pub fn workflow(exe: String, tool: String, path: String, ref args: JsonDoc) io fails String -> String {
+pub fn workflow(exe: String, tool: String, raw: String, ref args: JsonDoc) io fails String -> String {
+  // Report the trust requirement before resolving or reading the project.
+  let list = tool == "test" && flag(args, "list")?
+  let executes = tool == "run" || tool == "bench" || tool == "simulate" || (tool == "test" && !list)
+  // Replay is execution, never discovery: reject it with list=true before
+  // resolving the project, and bound the token before forwarding it. The
+  // compiler revalidates the token canonically and binds it to the current
+  // test schedule before running anything.
+  if tool == "test" && has_arg(args, "replay") {
+    if list { fail "replay cannot be combined with list=true; discovery stays execution-free" }
+    let replay_token = opt(args, "replay")?.trim()
+    if replay_token.is_empty() || replay_token.len() > REPLAY_TOKEN_MAX || !replay_token.starts_with("swtr1:") {
+      fail "replay must be a bounded swtr1 token from a test failure report (at most 132096 bytes)"
+    }
+  }
+  if executes && (var_opt("SWEAT_MCP_EXEC") else "") != "1" {
+    fail "Executing project code requires SWEAT_MCP_EXEC=1 on a trusted workspace."
+  }
+  let path = if tool == "doctor" { "" }
+    else if tool == "init" { create_target(raw)? }
+    else if executes || list || tool == "build" || tool == "verify" || tool == "gate" || tool == "bit-audit" || tool == "audit" {
+      checked_path(raw, true)?
+    } else { canonical(raw)? }
   if tool == "bit-audit" { return bit_audit(exe, path, args)? }
   if tool == "verify" {
     let report = verify(exe, path, args, verify_targets(args)?, request_deadline())?
@@ -1636,6 +1958,7 @@ pub fn workflow(exe: String, tool: String, path: String, ref args: JsonDoc) io f
   }
   if tool == "simulate" { return simulate(exe, path, args)? }
   if tool == "gate" { return gate(exe, path, args)? }
+  if tool == "audit" { return audit_report(exe, path, args)? }
   var cmd: List[String] = List.empty()
   cmd.push(tool)
   if tool != "doctor" { cmd.push(path) }
@@ -1657,15 +1980,19 @@ pub fn workflow(exe: String, tool: String, path: String, ref args: JsonDoc) io f
     feature_args(inout cmd, args)?
   } else {
     cmd.push("--json")
-    let list = tool == "test" && flag(args, "list")?
-    if (tool == "run" || tool == "bench" || (tool == "test" && !list)) && (var_opt("SWEAT_MCP_EXEC") else "") != "1" {
-      fail "Executing project code requires SWEAT_MCP_EXEC=1 on a trusted workspace."
-    }
     if list {
       if has_arg(args, "max_allocs") { fail "max_allocs cannot be used with list=true" }
+      if has_arg(args, "max_alloc_bytes") { fail "max_alloc_bytes cannot be used with list=true" }
+      if has_arg(args, "max_peak_bytes") { fail "max_peak_bytes cannot be used with list=true" }
+      if has_arg(args, "max_copy_bytes") { fail "max_copy_bytes cannot be used with list=true" }
+      if flag(args, "report_allocs")? { fail "report_allocs cannot be used with list=true" }
+      if flag(args, "report_alloc_sites")? { fail "report_alloc_sites cannot be used with list=true" }
       cmd.push("--list")
     } else if tool == "test" {
       unit_test_args(inout cmd, args, flag(args, "check_leaks")?)?
+      if flag(args, "report_allocs")? { cmd.push("--report-allocs") }
+      if has_arg(args, "replay") { replay_option(inout cmd, args)? }
+      if flag(args, "report_alloc_sites")? { cmd.push("--report-alloc-sites") }
     }
     if tool == "bench" || tool == "test" { option(inout cmd, args, "filter", "--filter")? }
     if tool == "api-check" { option(inout cmd, args, "features", "--features")? }

@@ -7,6 +7,33 @@ allocator lock in the package. Both manifests forbid unsafe code.
 
 Add a local dependency using `sweat add pool --path /path/to/sweat/packages/pool`.
 
+## Cancellable deadlines
+
+`pool.deadlines.Deadlines[T]` orders copyable messages by absolute time,
+then by insertion order. Supply a monotonic clock or a simulation time in
+the same units to both `schedule` and `pop_due`. A rescheduled ticket
+moves to the back of its new time group. `next_at()` returns the next wake
+time without consuming a message.
+
+`schedule` returns `none` at capacity or on counter exhaustion. A ticket
+belongs to one queue and expires on cancellation, delivery or `clear`.
+Cancelling returns the payload immediately. The heap keeps only keys and
+tickets, with at most twice the queue capacity in entries. Rebuilding it
+takes linear time; this queue has no hard real-time guarantee.
+
+```sweat
+use pool.deadlines (Deadlines)
+
+fn main() io {
+  var timers: Deadlines[String] = Deadlines.new(2usize)
+  let h = timers.schedule(10u64, "refresh") else panic("full")
+  assert timers.reschedule(h, 20u64)
+  assert timers.pop_due(10u64).is_none()
+  assert (timers.pop_due(20u64) else "") == "refresh"
+  assert timers.cancel(h).is_none()
+}
+```
+
 ## Session slots
 
 The separate `pool.sessions` module supports shared, bounded session pools.
@@ -55,6 +82,50 @@ fn main() io -> Unit {
 - `clear()` drops stored records and invalidates their handles in O(capacity)
   time while retaining storage. The 64-bit generation counter never wraps.
   After its last value, insertion and recycling return `none`.
+
+## Move-only payloads
+
+`Pool[T]` also stores `resource` payloads that cannot be copied. `get`
+reads a payload by value, so instantiating it for a move-only `T` is a
+compile error (`E1044`); `insert`, `set`, `recycle` and `remove` move
+payloads with `std.mem.replace` and never copy them.
+
+* `insert_or_return(item)` returns `(some(handle), none)` on success and
+  `(none, some(item))` when the pool is full or retired, so a refusal
+  preserves ownership of the resource instead of dropping it. The plain
+  `insert` keeps its older contract and drops the item on refusal.
+* Scoped access goes through checkout, since closures cannot take an
+  `inout` payload: `take(handle)` moves the payload out and leaves the
+  slot occupied but empty, the handle still valid. While checked out,
+  `get` returns `none`, `set` and `recycle` refuse (dropping only the
+  incoming item), and `is_out(handle)` reports the state.
+  `restore_or_return(handle, item)` puts a payload back into the same
+  slot and generation, returning `none` on success or the original item
+  when the handle is stale, foreign, or the slot is not checked out.
+* Removing a checked-out handle frees its slot and returns `none`; the
+  taken payload remains the caller's. `clear()` and dropping the pool
+  drop each live payload exactly once, and a payload sampled out with
+  `take` is dropped only by its new owner.
+
+```swt
+use pool (Pool)
+resource struct Lease { id: Int }
+
+fn main() io {
+  var leases: Pool[Lease] = Pool.new(1usize)
+  let (h, returned) = leases.insert_or_return(Lease(id: 1))
+  assert returned.is_none()
+  var handle = h else panic("insert")
+  let (refused_h, refused) = leases.insert_or_return(Lease(id: 2))
+  assert refused_h.is_none() && refused.is_some()
+  var lease = leases.take(handle) else panic("take")
+  lease.id = 2
+  // Either restore it here or drop it; the pool never drops it twice.
+  assert leases.restore_or_return(handle, lease).is_none()
+  let previous = leases.recycle(inout handle, Lease(id: 3)) else panic("recycle")
+  assert previous.id == 2
+}
+```
 
 ## I/O frames
 

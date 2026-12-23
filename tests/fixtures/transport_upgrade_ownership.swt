@@ -1,0 +1,498 @@
+module transport_upgrade_ownership
+use std.fs (read_dir)
+use std.http (HttpServer, HttpServerConfig, HttpRequest, HttpResponse, HttpUpgradeInfo, http_response_text, parse_http_request)
+use std.io (println)
+use std.net (TcpListener, TcpStream, set_nonblocking)
+use std.rt (heap_live_count, to_u64, to_u8, to_usize, zeroed_bytes)
+use std.thread (TaskPool, Thread, AtomicInt)
+use std.time (sleep_ms)
+use std.tls (TlsConfig, TlsServerConfig, TlsStream)
+use std.ws (WsConn, WsMessage)
+
+fn fd_count() io -> USize {
+  let fds = read_dir("/proc/self/fd") else { panic("fd count") }
+  fds.len()
+}
+fn ws_head() -> String {
+  "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+}
+fn connect(ref listener: TcpListener) io fails IoError -> TcpStream {
+  TcpStream.connect_ipv4(127u8, 0u8, 0u8, 1u8, listener.local_port())?
+}
+fn accept_code(info: HttpUpgradeInfo) io -> Int {
+  match WsConn.accept_from_upgrade(info) {
+    .ok(w0) { var w = w0; (inout w).close(); 777 }
+    .err(e) { e.code }
+  }
+}
+fn masked_text(s: String) -> Bytes {
+  let bs = s.as_bytes()
+  var out: Bytes = Bytes.empty()
+  out.push(0x81u8)
+  out.push(0x80u8 | to_u8(bs.len()))
+  out.push(1u8)
+  out.push(2u8)
+  out.push(3u8)
+  out.push(4u8)
+  var i = 0usize
+  let masks: [U8; 4] = [1u8, 2u8, 3u8, 4u8]
+  while i < bs.len() {
+    out.push(bs[i] ^ masks[i & 3usize])
+    i += 1usize
+  }
+  out
+}
+fn find_head_end(ref b: Bytes) -> USize {
+  if b.len() < 4usize { return USize.max }
+  var i = 0usize
+  while i < b.len() - 3usize {
+    if b[i] == 13u8 && b[i + 1usize] == 10u8 && b[i + 2usize] == 13u8 && b[i + 3usize] == 10u8 { return i }
+    i += 1usize
+  }
+  USize.max
+}
+fn frame_payload(ref b: Bytes, start: USize) -> String {
+  if start + 2usize > b.len() { return "NONE" }
+  let flen = to_usize(b[start + 1usize] & 0x7fu8)
+  if start + 2usize + flen > b.len() { return "NONE" }
+  String.from_bytes(b.copy_range(start + 2usize, flen))
+}
+fn reply_pair(socket: TcpStream, config: TlsServerConfig) io fails IoError {
+  var s = TlsStream.accept(socket, config)?
+  var copy = s
+  assert (inout s).read_chunk()? == "one"
+  assert (inout copy).read_chunk()? == "two"
+  (inout copy).write_all("first")?
+  (inout s).write_all("second")?
+  (inout copy).close()
+  (inout s).close()
+}
+fn reply_ws101(socket: TcpStream, config: TlsServerConfig) io fails IoError {
+  var s = TlsStream.accept(socket, config)?
+  let head = (inout s).read_chunk()?
+  assert head.starts_with("HTTP/1.1 101 ")
+  let frame = (inout s).read_bytes()?
+  assert frame.len() == 8usize && frame[0] == 0x81u8 && frame[1] == 6u8
+  assert String.from_bytes(frame.copy_range(2usize, 6usize)) == "via-ws"
+  let close_frame = (inout s).read_bytes()?
+  assert close_frame.len() >= 2usize && close_frame[0] == 0x88u8
+  (inout s).close()
+}
+fn check_forged() io fails IoError {
+  let req = parse_http_request(ws_head())
+  let listener = TcpListener.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32)?
+  let client = connect(listener)?
+  let victim = listener.accept()?
+  // Plain caller-constructed: tcp is pkg-private and defaults to none.
+  assert accept_code(HttpUpgradeInfo(fd: victim.fd, is_tls: false, tls: TlsStream.dummy_closed(), req: req, leftover: Bytes.empty())) == 9
+  assert accept_code(HttpUpgradeInfo(fd: listener.fd, is_tls: false, tls: TlsStream.dummy_closed(), req: req, leftover: Bytes.empty())) == 9
+  // TLS caller-constructed with only a dummy_closed stream.
+  assert accept_code(HttpUpgradeInfo(fd: -1i32, is_tls: true, tls: TlsStream.dummy_closed(), req: req, leftover: Bytes.empty())) == 9
+  assert accept_code(HttpUpgradeInfo(fd: listener.fd, is_tls: true, tls: TlsStream.dummy_closed(), req: req, leftover: Bytes.empty())) == 9
+  // Victims untouched and still usable in both directions.
+  client.write_all("still")?
+  assert victim.read_chunk(64usize)? == "still"
+  victim.write_all("back")?
+  assert client.read_chunk(64usize)? == "back"
+  var dummy = TlsStream.dummy_closed()
+  dummy.fd = listener.fd
+  (inout dummy).close()
+  // Listener still accepts after every forged attempt.
+  let client2 = connect(listener)?
+  let peer2 = listener.accept()?
+  client2.write_all("ok")?
+  assert peer2.read_chunk(64usize)? == "ok"
+  client.close()
+  victim.close()
+  client2.close()
+  peer2.close()
+
+  // Genuine TLS pair: forged metadata must fail code 9, consume no record,
+  // and leave the genuine stream's sequences intact for later use.
+  let config = TlsServerConfig.self_signed_ed25519("localhost")?
+  let trust = TlsConfig.with_ca_der("localhost", config.leaf_cert_der())
+  var raw_client = connect(listener)?
+  let raw_server = listener.accept()?
+  let worker = Thread.start_io_with_stack_size(1048576usize, fn() -> Int {
+    match reply_pair(raw_server, config) {
+      .ok(_) { 0 }
+      .err(e) { panic(e.message) }
+    }
+  })?
+  var s = TlsStream.upgrade(inout raw_client, trust)?
+  var copy = s
+  var bad_cipher = copy
+  bad_cipher.cipher_suite = 0u32
+  assert accept_code(HttpUpgradeInfo(fd: s.fd, is_tls: true, tls: bad_cipher, req: req, leftover: Bytes.empty())) == 9
+  assert accept_code(HttpUpgradeInfo(fd: listener.fd, is_tls: true, tls: s, req: req, leftover: Bytes.empty())) == 9
+  assert accept_code(HttpUpgradeInfo(fd: s.fd, is_tls: false, tls: s, req: req, leftover: Bytes.empty())) == 9
+  var bad_fd = copy
+  bad_fd.fd = listener.fd
+  assert accept_code(HttpUpgradeInfo(fd: listener.fd, is_tls: true, tls: bad_fd, req: req, leftover: Bytes.empty())) == 9
+  (inout bad_fd).close()
+  (inout s).write_all("one")?
+  (inout copy).write_all("two")?
+  assert (inout copy).read_chunk()? == "first"
+  assert (inout s).read_chunk()? == "second"
+  assert worker.join() == 0
+  (inout s).close()
+  (inout copy).close()
+  listener.close()
+
+  // Caller-constructed TLS info over a TlsStream the caller already owns is
+  // possession-proven (equivalent to accept_tls): for_upgrade takes the
+  // transport and preserves its record sequences.
+  let listener2 = TcpListener.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32)?
+  var raw2 = connect(listener2)?
+  let raw2_server = listener2.accept()?
+  let worker2 = Thread.start_io_with_stack_size(1048576usize, fn() -> Int {
+    match reply_ws101(raw2_server, config) {
+      .ok(_) { 0 }
+      .err(e) { panic(e.message) }
+    }
+  })?
+  var owned = TlsStream.upgrade(inout raw2, trust)?
+  var ws = WsConn.accept_from_upgrade(HttpUpgradeInfo(fd: owned.fd, is_tls: true, tls: owned, req: req, leftover: Bytes.empty()))?
+  (inout ws).send_text("via-ws")?
+  (inout ws).close()
+  assert worker2.join() == 0
+  listener2.close()
+}
+fn echo2(w0: WsConn, tag: String) io -> Int {
+  var w = w0
+  match (inout w).recv_message() {
+    .ok(om) { match om { .some(m) { let _ = (inout w).send_text(tag + m.text()) } .none { } } }
+    .err(_) { }
+  }
+  match (inout w).recv_message() {
+    .ok(om) { match om { .some(m) { let _ = (inout w).send_text(tag + "2:" + m.text()) } .none { } } }
+    .err(_) { }
+  }
+  (inout w).close()
+  1
+}
+fn check_plain_retry() io fails IoError {
+  let srv = HttpServer.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32)?
+  let port = srv.local_port()
+  let stop_flag = AtomicInt.new(0)
+  let c1 = AtomicInt.new(0)
+  let c2 = AtomicInt.new(0)
+  let c3 = AtomicInt.new(0)
+  var hcfg = HttpServerConfig.new()
+  hcfg.workers = 1usize
+  hcfg.max_connections = 1
+  let sp = TaskPool.new(1usize)
+  let sh = sp.spawn_task(fn() -> Int {
+    let r = srv.serve_with_upgrade(false, TlsServerConfig.empty(), hcfg, stop_flag,
+      fn(_req: HttpRequest) -> HttpResponse { http_response_text(200, "ok") }, true,
+      fn(info: HttpUpgradeInfo) -> Int {
+        var bad = info
+        bad.fd = 3i32
+        c1.store(accept_code(bad))
+        var bad2 = info
+        bad2.is_tls = true
+        c2.store(accept_code(bad2))
+        match WsConn.accept_from_upgrade(info) {
+          .ok(w0) {
+            var w = w0
+            match (inout w).recv_message() {
+              .ok(om) { match om { .some(m) { let _ = (inout w).send_text("ECHO:" + m.text()) } .none { } } }
+              .err(_) { }
+            }
+            c3.store(accept_code(info))
+            match (inout w).recv_message() {
+              .ok(om) { match om { .some(m) { let _ = (inout w).send_text("ECHO2:" + m.text()) } .none { } } }
+              .err(_) { }
+            }
+            (inout w).close()
+            1
+          }
+          .err(_) { 0 }
+        }
+      })
+    match r { .ok(_) { 5 } .err(_) { 0 } }
+  })
+  var cli = WsConn.connect("ws://127.0.0.1:" + String.from_u64(to_u64(port)) + "/ws")?
+  (inout cli).send_text("hello")?
+  let m1 = (inout cli).recv_message()?
+  var t1 = "none"
+  match m1 { .some(mm) { t1 = mm.text() } .none { } }
+  assert t1 == "ECHO:hello"
+  (inout cli).send_text("again")?
+  let m2 = (inout cli).recv_message()?
+  var t2 = "none"
+  match m2 { .some(mm) { t2 = mm.text() } .none { } }
+  assert t2 == "ECHO2:again"
+  (inout cli).close()
+  assert sh.join() == 5
+  sp.shutdown()
+  srv.close()
+  assert c1.load() == 9 && c2.load() == 9 && c3.load() == 9
+}
+fn check_plain_pipe() io fails IoError {
+  let srv = HttpServer.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32)?
+  let port = srv.local_port()
+  let stop_flag = AtomicInt.new(0)
+  var hcfg = HttpServerConfig.new()
+  hcfg.workers = 1usize
+  hcfg.max_connections = 1
+  let sp = TaskPool.new(1usize)
+  let sh = sp.spawn_task(fn() -> Int {
+    let r = srv.serve_with_upgrade(false, TlsServerConfig.empty(), hcfg, stop_flag,
+      fn(_req: HttpRequest) -> HttpResponse { http_response_text(200, "ok") }, true,
+      fn(info: HttpUpgradeInfo) -> Int {
+        match WsConn.accept_from_upgrade(info) {
+          .ok(w0) { echo2(w0, "ECHO:") }
+          .err(_) { 0 }
+        }
+      })
+    match r { .ok(_) { 7 } .err(_) { 0 } }
+  })
+  var cli = TcpStream.connect_ipv4(127u8, 0u8, 0u8, 1u8, port)?
+  var combined = ws_head().as_bytes()
+  combined.extend(masked_text("pipe"))
+  let _ = cli.write_bytes(ref combined, 0usize, combined.len())?
+  var acc: Bytes = Bytes.empty()
+  var chunk = zeroed_bytes(8192usize)
+  var head_end = USize.max
+  var guard = 0
+  while guard < 20 {
+    let n = cli.read_bytes(inout chunk, 0usize, 8192usize)?
+    if n == 0usize { break }
+    acc.extend(chunk.copy_range(0usize, n))
+    head_end = find_head_end(ref acc)
+    if head_end != USize.max && acc.len() >= head_end + 6usize {
+      let flen = to_usize(acc[head_end + 5usize] & 0x7fu8)
+      if acc.len() >= head_end + 4usize + 2usize + flen { break }
+    }
+    guard += 1
+  }
+  assert head_end != USize.max
+  let fstart = head_end + 4usize
+  assert frame_payload(ref acc, fstart) == "ECHO:pipe"
+  let off2 = fstart + 2usize + to_usize(acc[fstart + 1usize] & 0x7fu8)
+  let fr2 = masked_text("two")
+  let _ = cli.write_bytes(ref fr2, 0usize, fr2.len())?
+  guard = 0
+  while guard < 20 {
+    if acc.len() >= off2 + 2usize {
+      let flen2 = to_usize(acc[off2 + 1usize] & 0x7fu8)
+      if acc.len() >= off2 + 2usize + flen2 { break }
+    }
+    let n2 = cli.read_bytes(inout chunk, 0usize, 8192usize)?
+    if n2 == 0usize { break }
+    acc.extend(chunk.copy_range(0usize, n2))
+    guard += 1
+  }
+  assert frame_payload(ref acc, off2) == "ECHO:2:two"
+  cli.close()
+  assert sh.join() == 7
+  sp.shutdown()
+  srv.close()
+}
+fn check_tls_retry() io fails IoError {
+  let scfg = TlsServerConfig.self_signed_ed25519("localhost")?
+  let trust = TlsConfig.with_ca_der("localhost", scfg.leaf_cert_der())
+  let srv = HttpServer.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32)?
+  let port = srv.local_port()
+  let stop_flag = AtomicInt.new(0)
+  let c1 = AtomicInt.new(0)
+  let c2 = AtomicInt.new(0)
+  let c3 = AtomicInt.new(0)
+  var hcfg = HttpServerConfig.new()
+  hcfg.workers = 1usize
+  hcfg.max_connections = 1
+  let sp = TaskPool.new(1usize)
+  let sh = sp.spawn_task(fn() -> Int {
+    let r = srv.serve_with_upgrade(true, scfg, hcfg, stop_flag,
+      fn(_req: HttpRequest) -> HttpResponse { http_response_text(200, "ok") }, true,
+      fn(info: HttpUpgradeInfo) -> Int {
+        var bad = info
+        bad.tls.cipher_suite = 0u32
+        c1.store(accept_code(bad))
+        var bad2 = info
+        bad2.fd = 3i32
+        c2.store(accept_code(bad2))
+        var saved = info
+        match WsConn.accept_from_upgrade(info) {
+          .ok(w0) {
+            var w = w0
+            // Server-copy cleanup after takeover must not kill the WsConn.
+            (inout saved.tls).close()
+            match (inout w).recv_message() {
+              .ok(om) { match om { .some(m) { let _ = (inout w).send_text("ECHO:" + m.text()) } .none { } } }
+              .err(_) { }
+            }
+            c3.store(accept_code(saved))
+            match (inout w).recv_message() {
+              .ok(om) { match om { .some(m) { let _ = (inout w).send_text("ECHO2:" + m.text()) } .none { } } }
+              .err(_) { }
+            }
+            (inout w).close()
+            1
+          }
+          .err(_) { 0 }
+        }
+      })
+    match r { .ok(_) { 5 } .err(_) { 0 } }
+  })
+  var cli = WsConn.connect_with_tls("wss://localhost:" + String.from_u64(to_u64(port)) + "/ws", trust)?
+  (inout cli).send_text("hello")?
+  let m1 = (inout cli).recv_message()?
+  var t1 = "none"
+  match m1 { .some(mm) { t1 = mm.text() } .none { } }
+  assert t1 == "ECHO:hello"
+  (inout cli).send_text("again")?
+  let m2 = (inout cli).recv_message()?
+  var t2 = "none"
+  match m2 { .some(mm) { t2 = mm.text() } .none { } }
+  assert t2 == "ECHO2:again"
+  (inout cli).close()
+  assert sh.join() == 5
+  sp.shutdown()
+  srv.close()
+  assert c1.load() == 9 && c2.load() == 9 && c3.load() == 9
+}
+fn check_tls_pipe() io fails IoError {
+  let scfg = TlsServerConfig.self_signed_ed25519("localhost")?
+  let trust = TlsConfig.with_ca_der("localhost", scfg.leaf_cert_der())
+  let srv = HttpServer.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32)?
+  let port = srv.local_port()
+  let stop_flag = AtomicInt.new(0)
+  var hcfg = HttpServerConfig.new()
+  hcfg.workers = 1usize
+  hcfg.max_connections = 1
+  let sp = TaskPool.new(1usize)
+  let sh = sp.spawn_task(fn() -> Int {
+    let r = srv.serve_with_upgrade(true, scfg, hcfg, stop_flag,
+      fn(_req: HttpRequest) -> HttpResponse { http_response_text(200, "ok") }, true,
+      fn(info: HttpUpgradeInfo) -> Int {
+        match WsConn.accept_from_upgrade(info) {
+          .ok(w0) { echo2(w0, "ECHO:") }
+          .err(_) { 0 }
+        }
+      })
+    match r { .ok(_) { 7 } .err(_) { 0 } }
+  })
+  var cli = TlsStream.connect_ipv4(127u8, 0u8, 0u8, 1u8, port, trust)?
+  var combined = ws_head().as_bytes()
+  combined.extend(masked_text("pipe"))
+  cli.write_bytes(combined)?
+  var acc: Bytes = Bytes.empty()
+  var head_end = USize.max
+  var guard = 0
+  while guard < 20 {
+    let chunk = cli.read_bytes()?
+    if chunk.len() == 0usize { break }
+    acc.extend(chunk)
+    head_end = find_head_end(ref acc)
+    if head_end != USize.max && acc.len() >= head_end + 6usize {
+      let flen = to_usize(acc[head_end + 5usize] & 0x7fu8)
+      if acc.len() >= head_end + 4usize + 2usize + flen { break }
+    }
+    guard += 1
+  }
+  assert head_end != USize.max
+  let fstart = head_end + 4usize
+  assert frame_payload(ref acc, fstart) == "ECHO:pipe"
+  let off2 = fstart + 2usize + to_usize(acc[fstart + 1usize] & 0x7fu8)
+  let fr2 = masked_text("two")
+  cli.write_bytes(fr2)?
+  guard = 0
+  while guard < 20 {
+    if acc.len() >= off2 + 2usize {
+      let flen2 = to_usize(acc[off2 + 1usize] & 0x7fu8)
+      if acc.len() >= off2 + 2usize + flen2 { break }
+    }
+    let chunk2 = cli.read_bytes()?
+    if chunk2.len() == 0usize { break }
+    acc.extend(chunk2)
+    guard += 1
+  }
+  assert frame_payload(ref acc, off2) == "ECHO:2:two"
+  cli.close()
+  assert sh.join() == 7
+  sp.shutdown()
+  srv.close()
+}
+fn wait_done(ref done: AtomicInt) io -> Unit {
+  var guard = 0
+  while done.load() == 0 && guard < 5000 {
+    sleep_ms(1u64)
+    guard += 1
+  }
+  assert done.load() != 0
+}
+fn check_plain_ignore() io fails IoError {
+  let base = fd_count()
+  let srv = HttpServer.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32)?
+  let port = srv.local_port()
+  let stop_flag = AtomicInt.new(0)
+  let done = AtomicInt.new(0)
+  var hcfg = HttpServerConfig.new()
+  hcfg.workers = 1usize
+  hcfg.max_connections = 1
+  let sp = TaskPool.new(1usize)
+  let sh = sp.spawn_task(fn() -> Int {
+    let r = srv.serve_with_upgrade(false, TlsServerConfig.empty(), hcfg, stop_flag,
+      fn(_req: HttpRequest) -> HttpResponse { http_response_text(200, "ok") }, true,
+      fn(_info: HttpUpgradeInfo) -> Int { done.store(1); 0 })
+    match r { .ok(_) { 1 } .err(_) { 0 } }
+  })
+  var cli = TcpStream.connect_ipv4(127u8, 0u8, 0u8, 1u8, port)?
+  cli.write_all(ws_head())?
+  wait_done(ref done)
+  cli.close()
+  assert sh.join() == 1
+  sp.shutdown()
+  srv.close()
+  sleep_ms(50u64)
+  assert fd_count() == base
+}
+fn check_tls_ignore() io fails IoError {
+  let base = fd_count()
+  let scfg = TlsServerConfig.self_signed_ed25519("localhost")?
+  let trust = TlsConfig.with_ca_der("localhost", scfg.leaf_cert_der())
+  let srv = HttpServer.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32)?
+  let port = srv.local_port()
+  let stop_flag = AtomicInt.new(0)
+  let done = AtomicInt.new(0)
+  var hcfg = HttpServerConfig.new()
+  hcfg.workers = 1usize
+  hcfg.max_connections = 1
+  let sp = TaskPool.new(1usize)
+  let sh = sp.spawn_task(fn() -> Int {
+    let r = srv.serve_with_upgrade(true, scfg, hcfg, stop_flag,
+      fn(_req: HttpRequest) -> HttpResponse { http_response_text(200, "ok") }, true,
+      fn(_info: HttpUpgradeInfo) -> Int { done.store(1); 0 })
+    match r { .ok(_) { 1 } .err(_) { 0 } }
+  })
+  var cli = TlsStream.connect_ipv4(127u8, 0u8, 0u8, 1u8, port, trust)?
+  cli.write_all(ws_head())?
+  wait_done(ref done)
+  cli.close()
+  assert sh.join() == 1
+  sp.shutdown()
+  srv.close()
+  sleep_ms(50u64)
+  assert fd_count() == base
+}
+fn run() io fails IoError {
+  check_forged()?
+  check_plain_retry()?
+  check_plain_pipe()?
+  check_tls_retry()?
+  check_tls_pipe()?
+  check_plain_ignore()?
+  check_tls_ignore()?
+}
+fn main() io {
+  let live = heap_live_count()
+  let fds = fd_count()
+  match run() {
+    .ok(_) {}
+    .err(e) { panic(e.message) }
+  }
+  assert heap_live_count() == live && fd_count() == fds
+  println("TRANSPORT_UPGRADE_OWNERSHIP_OK")
+}

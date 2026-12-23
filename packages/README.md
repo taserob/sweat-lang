@@ -13,6 +13,7 @@ as `chart_input` can resolve their sibling dependencies.
 | `dataframe` | [dataframe](dataframe/) | Transform tables, join datasets and read columnar formats |
 | `dispatch` | [dispatch](dispatch/) | Choose CPU implementations for checksums and Hamming distance |
 | `download` | [download](download/) | Stream IPv4 HTTP downloads with bounded redirects and resume |
+| `fibers` | [fibers](fibers/) | Suspend Linux tasks on socket readiness, timers, messages and worker results |
 | `frame_metrics` | [frame-metrics](frame-metrics/) | Record frame times without allocating during recording |
 | `hashcli` | [hashcli](hashcli/) | Stream SHA-256 and BLAKE3 checksums and verify manifests |
 | `jobs` | [jobs](jobs/) | Prepare direct child commands and handle exit status and intervals |
@@ -22,6 +23,7 @@ as `chart_input` can resolve their sibling dependencies.
 | `pool` | [pool](pool/) | Reuse fixed-capacity storage with checked handles |
 | `postgres` | [postgres](postgres/) | Connect to PostgreSQL and manage pooled connections |
 | `procview` | [procview](procview/) | Sample Linux process CPU and memory through procfs |
+| `property` | [property](property/) | Generate typed test inputs, shrink a failure and replay its choices |
 | `records` | [records](records/) | Read buffered records from files and streams |
 | `redis` | [redis](redis/) | Use RESP2, pipelines and connection pools |
 | `render_graph` | [render-graph](render-graph/) | Plan render pass dependencies and barriers |

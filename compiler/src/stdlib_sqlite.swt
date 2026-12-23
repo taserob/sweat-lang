@@ -3441,6 +3441,12 @@ pub struct DbError {
   pub code: Int
   pub message: String
 }
+pub enum WalCheckpointMode {
+  passive
+  full
+  restart
+  truncate
+}
 pub enum Value {
   null
   int(Int)
@@ -4355,7 +4361,7 @@ const SQ_PG_FLAG_REFERENCED: U8 = 8u8
 struct SqCleaner {
   pub hdr: RawPtr
 }
-/* Pager-owned allocations and scratch space (208 bytes):
+/* Pager-owned allocations and scratch space (240 bytes):
    0:  fd (I64, -1 if none)
    8:  jfd (I64, -1 if none)
    16: pages_ptr (U64 -> RawPtr array of U64 page pointers)
@@ -4367,17 +4373,32 @@ struct SqCleaner {
    64..191: file header read buffer
    192: cached statement undo page, or zero while checked out
    200: size of cached undo page
+   208: read-only WAL fd (I64, -1 if none)
+   216: read-only WAL index fd (I64, -1 if none)
+   224: next attached pager header (U64)
 */
-fn sq_cleaner_release(hdr: RawPtr) io -> Unit {
+/* Sidecar handles belong to the current read transaction. Closing the
+   index descriptor also releases its open-file-description locks. */
+fn sq_wal_release(hdr: RawPtr) io -> Unit {
   unsafe {
-    if sq_is_null(hdr) {
-      return
-    }
     let wal_fd = to_int(load_u64(hdr, 208usize))
     if wal_fd >= 0 {
       sq_sys_close(to_i32(wal_fd))
       store_u64(hdr, 208usize, to_u64(-1))
     }
+    let shm_fd = to_int(load_u64(hdr, 216usize))
+    if shm_fd >= 0 {
+      sq_sys_close(to_i32(shm_fd))
+      store_u64(hdr, 216usize, to_u64(-1))
+    }
+  }
+}
+fn sq_cleaner_release(hdr: RawPtr) io -> Unit {
+  unsafe {
+    if sq_is_null(hdr) {
+      return
+    }
+    sq_wal_release(hdr)
     let jfd = to_int(load_u64(hdr, 8usize))
     if jfd >= 0 {
       sq_sys_close(to_i32(jfd))
@@ -4517,20 +4538,18 @@ fn append_sqlite_c23(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
   pub closed: Bool
   pub rows_visited: Int
   pub wal_mode: Bool
-  pub wal_wrote: Bool
+  pub rollback_mode: Int /* SQ_JOURNAL_*; meaningful only when wal_mode is false */
   pub wal_path: String
   pub wal_fd: I32
-  pub wal_big_endian: Bool
-  pub wal_ckpt_seq: U32
-  pub wal_salt1: U32
-  pub wal_salt2: U32
-  pub wal_cksum0: U32
-  pub wal_cksum1: U32
-  pub wal_mx_frame: Int
   pub wal_index: Map[U32, Int]
   pub wal_autocheckpoint: Int
   pub cache_size_setting: Int
 }
+const SQ_JOURNAL_DELETE: Int = 0
+const SQ_JOURNAL_TRUNCATE: Int = 1
+const SQ_JOURNAL_PERSIST: Int = 2
+const SQ_JOURNAL_OFF: Int = 3
+const SQ_JOURNAL_MEMORY: Int = 4
 fn sq_hdr_ensure_cap(hdr: RawPtr, min_pgno: U32) unsafe -> Unit {
   let need = to_usize(min_pgno) + 1usize
   let cap = to_usize(load_u64(hdr, 32usize))
@@ -4815,6 +4834,49 @@ fn sq_init_page_one(inout pg: SqPager, page_size: USize) -> Unit {
 fn sq_remove_journal(path: String) io fails DbError -> Unit {
   if sq_sys_unlink(path) < 0 { fail sq_err(SQLITE_IOERR, "unable to remove rollback journal") }
 }
+/* The connection's effective journal mode: what PRAGMA journal_mode reports
+   and Db.journal_mode() returns. A pre-existing WAL-format database reports
+   "wal" for as long as its header carries WAL file-format versions. */
+fn sq_journal_mode_name(ref pg: SqPager) -> String {
+  if pg.closed { return "" }
+  if pg.is_memory { return "memory" }
+  if pg.wal_mode { return "wal" }
+  if pg.rollback_mode == SQ_JOURNAL_TRUNCATE { return "truncate" }
+  if pg.rollback_mode == SQ_JOURNAL_PERSIST { return "persist" }
+  if pg.rollback_mode == SQ_JOURNAL_OFF { return "off" }
+  if pg.rollback_mode == SQ_JOURNAL_MEMORY { return "memory" }
+  "delete"
+}
+fn sq_wal_unsupported() -> DbError {
+  sq_err(SQLITE_ERROR, "WAL writes and checkpoints are unsupported; checkpoint and convert to DELETE with stock SQLite")
+}
+/* Close the active rollback journal and dispose of its file according to
+   the rollback mode: DELETE (and OFF/MEMORY journal files left by a
+   mid-transaction mode switch) unlink it, TRUNCATE leaves a zero-length
+   file, PERSIST leaves the file with its header zeroed so the next open
+   treats it as cold. Callers sync the journal before commit disposal. */
+fn sq_journal_finish(inout pg: SqPager) io fails DbError -> Unit {
+  if pg.rollback_mode == SQ_JOURNAL_TRUNCATE {
+    if sq_sys_ftruncate(pg.jfd, 0) < 0 { fail sq_err(SQLITE_IOERR, "unable to truncate rollback journal") }
+    if sq_sys_fsync(pg.jfd) < 0 { fail sq_err(SQLITE_IOERR, "rollback journal sync failed") }
+  } else if pg.rollback_mode == SQ_JOURNAL_PERSIST {
+    var zeros: [U8; 28] = [0u8; 28]
+    let zp = unsafe { addr_of(zeros[0usize]) }
+    if sq_sys_pwrite(pg.jfd, zp, 28usize, 0) != 28 { fail sq_err(SQLITE_IOERR, "unable to persist rollback journal") }
+    if sq_sys_fsync(pg.jfd) < 0 { fail sq_err(SQLITE_IOERR, "rollback journal sync failed") }
+  }
+  sq_sys_close(pg.jfd)
+  pg.jfd = -1i32
+  unsafe { store_u64(pg.hdr, 8usize, to_u64(-1)) }
+  if pg.rollback_mode == SQ_JOURNAL_TRUNCATE || pg.rollback_mode == SQ_JOURNAL_PERSIST {
+    pg.j_active = false
+    pg.j_pages = 0u32
+    return
+  }
+  sq_remove_journal(pg.jpath)?
+  pg.j_active = false
+  pg.j_pages = 0u32
+}
 fn sq_journal_magic(p: RawPtr) -> Bool {
   sq_r_u32(p, 0usize) == 3654616569u32 && sq_r_u32(p, 4usize) == 547447767u32
 }
@@ -4943,6 +5005,16 @@ fn sq_restore_journal(ref pg: SqPager, jfd: I32) io fails DbError -> Bool {
   true
 }
 fn sq_pager_recover_hot_journal(inout pg: SqPager) io fails DbError -> Unit {
+  /* Recovery runs before the normal header refresh. Never replay a rollback
+     journal over a WAL database; leave both files for SQLite recovery. */
+  var header: [U8; 20] = [0u8; 20]
+  let hp = unsafe { addr_of(header[0usize]) }
+  let nr = sq_sys_pread(pg.fd, hp, 20usize, 0)
+  if nr < 0 { fail sq_err(SQLITE_IOERR, "cannot read header before journal recovery") }
+  if nr == 20 && (header[18] == 2u8 || header[19] == 2u8) {
+    let sqlite = unsafe { sq_check_magic(hp) }
+    if sqlite { fail sq_wal_unsupported() }
+  }
   let jfd = sq_sys_open(pg.jpath, SQ_O_RDONLY | SQ_O_NOFOLLOW, 0)
   if jfd == -2 { return }
   if jfd < 0 { fail sq_err(SQLITE_IOERR, "unable to open rollback journal") }
@@ -4995,8 +5067,13 @@ fn append_sqlite_c25(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
   let old_pages = pg.db_pages
   let old_ps = pg.page_size
   let old_wal = pg.wal_mode
-  let old_wal_mx = pg.wal_mx_frame
   let was_empty = pg.is_empty_file
+  if sq_r_u8(hbuf, 18usize) == 2u8 && sq_r_u8(hbuf, 19usize) == 2u8 {
+    sq_wal_begin_read(inout pg)?
+    if sq_sys_pread(pg.fd, hbuf, 100usize, 0) != 100 {
+      fail sq_err(SQLITE_IOERR, "failed to reread WAL database header")
+    }
+  }
   sq_parse_db_header(inout pg, hbuf, fsize)?
   pg.is_empty_file = false
   if pg.wal_mode {
@@ -5004,18 +5081,24 @@ fn append_sqlite_c25(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
     match pg.wal_index.get(1u32) {
       .some(fnum) {
         let woff = 32 + (fnum - 1) * (24 + to_int(pg.page_size)) + 24
-        if sq_sys_pread(pg.wal_fd, hbuf, 100usize, woff) == 100 {
-          let wal_pages = pg.db_pages
-          let virt_size = to_int(wal_pages) * to_int(pg.page_size)
-          let eff_size = if virt_size > fsize { virt_size } else { fsize }
-          sq_parse_db_header(inout pg, hbuf, eff_size)?
-          if wal_pages > pg.db_pages { pg.db_pages = wal_pages; pg.orig_db_pages = wal_pages }
+        if sq_sys_pread(pg.wal_fd, hbuf, 100usize, woff) != 100 {
+          fail sq_err(SQLITE_IOERR, "failed to read committed WAL header")
         }
+        let wal_pages = pg.db_pages
+        let wal_ps = pg.page_size
+        if sq_r_u8(hbuf, 18usize) != 2u8 || sq_r_u8(hbuf, 19usize) != 2u8 {
+          fail sq_err(SQLITE_CORRUPT, "WAL frame changes journal format")
+        }
+        sq_parse_db_header(inout pg, hbuf, to_int(wal_pages) * to_int(wal_ps))?
+        if pg.page_size != wal_ps { fail sq_err(SQLITE_CORRUPT, "WAL frame changes page size") }
+        pg.db_pages = wal_pages
+        pg.orig_db_pages = wal_pages
       }
       .none {}
     }
   }
-  if was_empty || pg.change_counter != old_cc || pg.db_pages != old_pages || pg.page_size != old_ps || pg.wal_mode != old_wal || pg.wal_mx_frame != old_wal_mx {
+  /* A reset WAL may reuse both frame numbers and the change counter. */
+  if was_empty || pg.change_counter != old_cc || pg.db_pages != old_pages || pg.page_size != old_ps || pg.wal_mode || old_wal {
     sq_pager_invalidate_all(inout pg)
     pg.schema_dirty = true
   } else if pg.schema_cookie != old_sc {
@@ -5024,6 +5107,8 @@ fn append_sqlite_c25(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
 }
 fn sq_pager_unlock(inout pg: SqPager) io fails DbError -> Unit {
   if pg.is_memory || pg.lock_level == 0 { return }
+  sq_wal_release(pg.hdr)
+  pg.wal_fd = -1i32
   match sq_set_lock(pg.fd, SQ_UNLCK, SQ_PENDING_BYTE, SQ_SHARED_SIZE + 2, 0) {
     .ok(_) { pg.lock_level = 0 }
     .err(e) { sq_pager_close(inout pg); fail e }
@@ -5096,6 +5181,12 @@ fn sq_pager_lock_reserved(inout pg: SqPager) io fails DbError -> Unit {
   var waited = 0
   loop {
     sq_pager_lock_shared(inout pg)?
+    /* A previously idle rollback connection may now see a WAL header.
+       Check after refresh, before acquiring a write lock or dirtying pages. */
+    if pg.wal_mode {
+      if !held_read { sq_pager_unlock(inout pg)? }
+      fail sq_wal_unsupported()
+    }
     if pg.auto_vacuum != 0 || pg.reserved != 0usize {
       if !held_read { sq_pager_unlock(inout pg)? }
       fail sq_err(SQLITE_ERROR, "writes require support for auto-vacuum or reserved page data")
@@ -5168,6 +5259,7 @@ fn sq_pager_from_fd_raw(path: String, is_memory: Bool, fd: I32, read_only: Bool)
     store_u64(hdr, 0usize, to_u64(to_int(fd)))
     store_u64(hdr, 8usize, to_u64(-1))
     store_u64(hdr, 208usize, to_u64(-1))
+    store_u64(hdr, 216usize, to_u64(-1))
     if !is_memory {
       let jcp = sq_alloc_cstr(jpath)
       store_u64(hdr, 48usize, to_u64(int_from_ptr(jcp)))
@@ -5212,16 +5304,9 @@ fn sq_pager_from_fd_raw(path: String, is_memory: Bool, fd: I32, read_only: Bool)
     closed: false,
     rows_visited: 0,
     wal_mode: false,
-    wal_wrote: false,
+    rollback_mode: 0,
     wal_path: path + "-wal",
     wal_fd: -1i32,
-    wal_big_endian: false,
-    wal_ckpt_seq: 0u32,
-    wal_salt1: 0u32,
-    wal_salt2: 0u32,
-    wal_cksum0: 0u32,
-    wal_cksum1: 0u32,
-    wal_mx_frame: 0,
     wal_index: Map.empty(),
     wal_autocheckpoint: 1000,
     cache_size_setting: -2000
@@ -5367,6 +5452,7 @@ fn sq_copy_append_bytes(dst: RawPtr, src: RawPtr, original: RawPtr, pgno: U32, s
   sq_memcpy(sq_ptr_add(dst, start), sq_ptr_add(src, start), end - start)
 }
 fn sq_pager_mark_dirty(inout pg: SqPager, pgno: U32) io fails DbError -> RawPtr {
+  if pg.wal_mode { fail sq_wal_unsupported() }
   let buf = sq_pager_get_page(inout pg, pgno)?
   var fl = unsafe { sq_hdr_get_flag(pg.hdr, pgno) }
   if pgno <= pg.statement_limit && (fl & SQ_PG_FLAG_STATEMENT) == 0u8 {
@@ -5386,7 +5472,7 @@ fn sq_pager_mark_dirty(inout pg: SqPager, pgno: U32) io fails DbError -> RawPtr 
       let copy = unsafe { sq_bytes_from_raw(buf, pg.page_size) }
       (inout pg.undo_list).push(SqUndoPage(pgno: pgno, data: copy))
     }
-  } else if !pg.private_scratch && !pg.wal_mode {
+  } else if !pg.private_scratch && pg.rollback_mode != SQ_JOURNAL_OFF && pg.rollback_mode != SQ_JOURNAL_MEMORY {
     if !pg.j_active {
       sq_pager_open_journal(inout pg)?
     }
@@ -5494,16 +5580,6 @@ fn sq_pager_free_page(inout pg: SqPager, pgno: U32) io fails DbError -> Unit {
   pg.freelist_count += 1u32
 }
 fn sq_pager_close(inout pg: SqPager) io -> Unit {
-  if !pg.is_memory && pg.wal_mode && pg.wal_wrote && !pg.read_only && pg.fd >= 0i32 && !pg.closed {
-    let _ = sq_wal_checkpoint(inout pg, 3)
-    if pg.wal_fd >= 0i32 {
-      sq_sys_close(pg.wal_fd)
-      pg.wal_fd = -1i32
-      unsafe { store_u64(pg.hdr, 208usize, to_u64(-1)) }
-    }
-    let _ = sq_sys_unlink(pg.wal_path)
-    let _ = sq_sys_unlink(pg.path + "-shm")
-  }
   sq_cleaner_release(pg.hdr)
   pg.fd = -1i32
   pg.jfd = -1i32
@@ -5513,7 +5589,10 @@ fn sq_pager_close(inout pg: SqPager) io -> Unit {
   pg.closed = true
 }
 fn sq_pager_commit(inout pg: SqPager) io fails DbError -> Unit {
-  if pg.dirty_list.len() != 0usize { sq_pager_lock_exclusive(inout pg)? }
+  if pg.dirty_list.len() != 0usize {
+    if pg.wal_mode { fail sq_wal_unsupported() }
+    sq_pager_lock_exclusive(inout pg)?
+  }
   match sq_pager_write_commit(inout pg) {
     .ok(_) {}
     .err(e) {
@@ -5537,11 +5616,7 @@ fn sq_sync_journal(ref pg: SqPager) io fails DbError -> Unit {
 fn sq_pager_write_commit(inout pg: SqPager) io fails DbError -> Unit {
   if pg.dirty_list.len() == 0usize {
     if pg.j_active {
-      sq_sys_close(pg.jfd)
-      pg.jfd = -1i32
-      unsafe { store_u64(pg.hdr, 8usize, to_u64(-1)) }
-      sq_remove_journal(pg.jpath)?
-      pg.j_active = false
+      sq_journal_finish(inout pg)?
     }
     pg.undo_list = List.empty()
     sq_pager_unlock(inout pg)?
@@ -5561,10 +5636,6 @@ fn sq_pager_write_commit(inout pg: SqPager) io fails DbError -> Unit {
     pg.undo_list = List.empty()
     pg.orig_db_pages = pg.db_pages
     pg.is_empty_file = false
-    return
-  }
-  if pg.wal_mode {
-    sq_wal_commit_dirty(inout pg)?
     return
   }
   if pg.j_active {
@@ -5597,13 +5668,8 @@ fn append_sqlite_c27(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
   }
   if sq_sys_fsync(pg.fd) < 0 { fail sq_err(SQLITE_IOERR, "database sync failed") }
   if pg.j_active {
-    sq_sys_close(pg.jfd)
-    pg.jfd = -1i32
-    unsafe { store_u64(pg.hdr, 8usize, to_u64(-1)) }
-    sq_remove_journal(pg.jpath)?
+    sq_journal_finish(inout pg)?
     sq_sys_sync_parent_dir(pg.jpath)?
-    pg.j_active = false
-    pg.j_pages = 0u32
   }
   var j: USize = 0usize
   var added_clean: U64 = 0u64
@@ -5690,15 +5756,10 @@ fn sq_pager_rollback(inout pg: SqPager) io fails DbError -> Unit {
     return
   }
   if pg.j_active {
-    sq_sys_close(pg.jfd)
-    pg.jfd = -1i32
-    unsafe { store_u64(pg.hdr, 8usize, to_u64(-1)) }
-    match sq_remove_journal(pg.jpath) {
+    match sq_journal_finish(inout pg) {
       .ok(_) {}
       .err(e) { sq_pager_close(inout pg); fail e }
     }
-    pg.j_active = false
-    pg.j_pages = 0u32
   }
   if pg.lock_level <= SQ_SHARED {
     sq_pager_unlock(inout pg)?
@@ -5893,6 +5954,8 @@ fn sq_check_backup_sidecar(path: String) io fails DbError -> Unit {
   fail sq_err(SQLITE_BUSY, "new backup destination has an existing journal or WAL file")
 }
 fn sq_pager_backup_to(ref pg: SqPager, dest_path: String) io fails DbError -> Unit {
+  /* A copy of the main file could omit committed WAL pages. */
+  if pg.wal_mode { fail sq_wal_unsupported() }
   let dest = sq_sys_open(dest_path, SQ_O_RDWR | SQ_O_NOFOLLOW | SQ_O_NONBLOCK, 0)
   if dest < 0 && dest != -2 { fail sq_err(SQLITE_CANTOPEN, "cannot open backup destination") }
   if dest == -2 {
@@ -22474,21 +22537,31 @@ fn append_sqlite_c74_1(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
   if pn == "journal_mode" {
     (inout cnames).push("journal_mode")
     var r: List[Value] = List.empty()
+    if st.pragma_has_arg && st.pragma_arg.to_lower() == "wal" {
+      fail sq_wal_unsupported()
+    }
     if db.pager.is_memory {
       (inout r).push(Value.text("memory"))
     } else {
       if st.pragma_has_arg {
         let arg = st.pragma_arg.to_lower()
-        if arg == "wal" {
-          if db.in_tx { fail sq_err(SQLITE_ERROR, "cannot change into wal mode from within a transaction") }
-          if !db.pager.wal_mode { sq_pager_set_wal_mode(inout db.pager, true)? }
-        } else if arg == "delete" || arg == "truncate" || arg == "persist" || arg == "memory" || arg == "off" {
-          if db.in_tx && db.pager.wal_mode { fail sq_err(SQLITE_ERROR, "cannot change journal_mode inside a transaction") }
-          if db.pager.wal_mode { sq_pager_set_wal_mode(inout db.pager, false)? }
+        if arg == "delete" || arg == "truncate" || arg == "persist" || arg == "memory" || arg == "off" {
+          if db.pager.wal_mode {
+            if db.in_tx { fail sq_wal_unsupported() }
+            sq_convert_clean_wal(inout db.pager)?
+          }
+          if !db.in_tx {
+            if !db.pager.read_only {
+              if arg == "truncate" { db.pager.rollback_mode = SQ_JOURNAL_TRUNCATE }
+              else if arg == "persist" { db.pager.rollback_mode = SQ_JOURNAL_PERSIST }
+              else if arg == "off" { db.pager.rollback_mode = SQ_JOURNAL_OFF }
+              else if arg == "memory" { db.pager.rollback_mode = SQ_JOURNAL_MEMORY }
+              else { db.pager.rollback_mode = SQ_JOURNAL_DELETE }
+            }
+          }
         }
       }
-      let mode_str = if db.pager.wal_mode { "wal" } else { "delete" }
-      (inout r).push(Value.text(mode_str))
+      (inout r).push(Value.text(sq_journal_mode_name(db.pager)))
     }
     (inout rows).push(r)
     return SqQueryResult(col_names: cnames, rows: rows)
@@ -22496,19 +22569,10 @@ fn append_sqlite_c74_1(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
   if pn == "wal_checkpoint" {
     (inout cnames).push("busy"); (inout cnames).push("log"); (inout cnames).push("checkpointed")
     var r: List[Value] = List.empty()
-    if !db.pager.wal_mode || db.pager.is_memory {
-      (inout r).push(Value.int(0)); (inout r).push(Value.int(-1)); (inout r).push(Value.int(-1))
-    } else {
-      var mode = 0
-      if st.pragma_has_arg {
-        let m = st.pragma_arg.to_lower()
-        if m == "full" { mode = 1 }
-        else if m == "restart" { mode = 2 }
-        else if m == "truncate" { mode = 3 }
-      }
-      let (busy, log_n, ckpt_n) = sq_wal_checkpoint(inout db.pager, mode)?
-      (inout r).push(Value.int(busy)); (inout r).push(Value.int(log_n)); (inout r).push(Value.int(ckpt_n))
-    }
+    let (frames, copied) = sq_wal_checkpoint(inout db)?
+    (inout r).push(Value.int(0))
+    (inout r).push(Value.int(to_int(frames)))
+    (inout r).push(Value.int(to_int(copied)))
     (inout rows).push(r)
     return SqQueryResult(col_names: cnames, rows: rows)
   }
@@ -23143,11 +23207,7 @@ fn append_sqlite_c74_3(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
       let length = 512 + to_int(mark.journal_pages) * to_int(pg.page_size + 8usize)
       if sq_sys_ftruncate(pg.jfd, length) < 0 { fail sq_err(SQLITE_IOERR, "cannot restore savepoint journal") }
     } else {
-      sq_sys_close(pg.jfd)
-      pg.jfd = -1i32
-      unsafe { store_u64(pg.hdr, 8usize, to_u64(-1)) }
-      sq_remove_journal(pg.jpath)?
-      pg.j_active = false
+      sq_journal_finish(inout pg)?
     }
     pg.j_pages = mark.journal_pages
   }
@@ -23184,11 +23244,7 @@ fn sq_statement_restore(inout pg: SqPager, ref start: SqStatementStart) io fails
       let length = 512 + to_int(start.journal_pages) * to_int(pg.page_size + 8usize)
       if sq_sys_ftruncate(pg.jfd, length) < 0 { fail sq_err(SQLITE_IOERR, "cannot restore statement journal") }
     } else {
-      sq_sys_close(pg.jfd)
-      pg.jfd = -1i32
-      unsafe { store_u64(pg.hdr, 8usize, to_u64(-1)) }
-      sq_remove_journal(pg.jpath)?
-      pg.j_active = false
+      sq_journal_finish(inout pg)?
     }
     pg.j_pages = start.journal_pages
   }
@@ -23432,7 +23488,7 @@ fn append_sqlite_c74_4(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
     if str_len(st.schema_name) > 0usize && !sq_str_eq_ci(st.schema_name, db.active_schema) {
       return sq_exec_pragma_in_schema(inout db, st)?
     }
-    if st.pragma_name == "busy_timeout" || st.pragma_name == "foreign_keys" || st.pragma_name == "defer_foreign_keys" || st.pragma_name == "recursive_triggers" || st.pragma_name == "database_list" || st.pragma_name == "cache_size" || st.pragma_name == "wal_autocheckpoint" || st.pragma_name == "wal_checkpoint" || (st.pragma_name == "journal_mode" && st.pragma_has_arg) {
+    if st.pragma_name == "busy_timeout" || st.pragma_name == "foreign_keys" || st.pragma_name == "defer_foreign_keys" || st.pragma_name == "recursive_triggers" || st.pragma_name == "database_list" || st.pragma_name == "cache_size" || st.pragma_name == "wal_autocheckpoint" || st.pragma_name == "wal_checkpoint" {
 "###)
 }
 
@@ -24081,6 +24137,27 @@ fn append_sqlite_c78(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
       }
       .err(_) { false }
     }
+  }
+  /// Last observed mode of this connection, or "" if closed or unavailable.
+  /// Use PRAGMA journal_mode to refresh from disk outside a transaction.
+  pub fn journal_mode(ref self) -> String {
+    match sq_db_take(self.core) {
+      .ok(db) {
+        let v = sq_journal_mode_name(db.pager)
+        sq_db_put(self.core, db)
+        v
+      }
+      .err(_) { "" }
+    }
+  }
+  /// Returns (log frames, checkpointed frames), both -1 without a WAL.
+  /// Every mode returns a DbError on WAL databases, including read-only ones.
+  pub fn wal_checkpoint(ref self, mode: WalCheckpointMode) io fails DbError -> (I32, I32) {
+    let _ = mode
+    var db = sq_db_take(self.core)?
+    let result = sq_wal_checkpoint(inout db)
+    sq_db_put(self.core, db)
+    result?
   }
   pub fn begin(ref self) io fails DbError -> Unit {
     var db = sq_db_take(self.core)?
@@ -26207,7 +26284,7 @@ fn sq_close_all_attached(inout db: SqDbCore) io -> Unit {
 fn append_sqlite_wal(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
   bbuf_lit(inout a, inout b, r###"
 /* =========================================================================
-   std.sqlite — Part 10: Real SQLite 3 WAL Mode & Checkpoint Engine
+   std.sqlite — Part 10: read committed frames from an existing SQLite WAL
    ========================================================================= */
 
 fn sq_u32_le(p: RawPtr, off: USize) unsafe -> U32 {
@@ -26232,132 +26309,101 @@ fn sq_wal_cksum(p: RawPtr, nbytes: USize, big_endian: Bool, s0_in: U32, s1_in: U
   (s0, s1)
 }
 
-fn sq_wal_open_fd(inout pg: SqPager, create: Bool) io fails DbError -> Bool {
-  if pg.is_memory { return false }
-  if pg.wal_fd >= 0i32 { return true }
-  var fdi = -1
-  if !pg.read_only {
-    let flags = if create { SQ_O_RDWR | SQ_O_CREAT } else { SQ_O_RDWR }
-    fdi = sq_sys_open(pg.wal_path, flags, 420)
-  } else {
-    fdi = sq_sys_open(pg.wal_path, SQ_O_RDONLY, 0)
+/* Only ENOENT means there is no sidecar. Treating other errors as absence
+   could silently return pages from an older main file. */
+fn sq_wal_open_reader(path: String) io fails DbError -> I32 {
+  let fd = sq_sys_open(path, SQ_O_RDONLY | SQ_O_NOFOLLOW | SQ_O_NONBLOCK, 0)
+  if fd == -2 { return -1i32 }
+  if fd < 0 { fail sq_err(SQLITE_IOERR, "cannot open WAL sidecar: " + path) }
+  var st: [U64; 18] = [0u64; 18]
+  let meta = unsafe { addr_of(st[0usize]) }
+  let rc = unsafe { syscall(SQ_SYS_FSTAT, fd, meta) }
+  let mode = unsafe { load_u32(meta, SQ_STAT_MODE) }
+  if rc < 0 || (mode & 61440u32) != 32768u32 {
+    sq_sys_close(to_i32(fd))
+    fail sq_err(SQLITE_IOERR, "WAL sidecar must be a regular file")
   }
-  if fdi == -2 && !create { return false }
-  if fdi < 0 {
-    if !create { return false }
-    fail sq_err(SQLITE_IOERR, "unable to open WAL file: " + pg.wal_path)
-  }
-  pg.wal_fd = to_i32(fdi)
-  unsafe { store_u64(pg.hdr, 208usize, to_u64(fdi)) }
-  true
+  to_i32(fd)
 }
 
-fn sq_wal_fresh_salts(inout pg: SqPager) io -> Unit {
-  let now = sq_sys_now_ms()
-  let pid = sq_sys_pid()
-  let mix = wrapping_add(wrapping_mul(to_u64(now), 2654435761u64), wrapping_mul(to_u64(pid), 2246822519u64))
-  if pg.wal_salt1 == 0u32 {
-    pg.wal_salt1 = to_u32(mix) | 1u32
-  } else {
-    pg.wal_salt1 = to_u32(wrapping_add(to_u64(pg.wal_salt1), 1u64))
+/* Sequential interoperability only. For an existing Unix WAL index, hold
+   read locks across SQLite's WRITE, CHECKPOINT and RECOVER bytes until
+   unlock. This blocks a concurrent writer instead of taking a reader mark.
+   A standalone database + WAL copy without an index must stay offline. */
+fn sq_wal_begin_read(inout pg: SqPager) io fails DbError -> Unit {
+  sq_check_file_path(pg.fd, pg.path)?
+  let index_path = pg.path + "-shm"
+  let index = sq_wal_open_reader(index_path)?
+  if index >= 0i32 {
+    unsafe { store_u64(pg.hdr, 216usize, to_u64(to_int(index))) }
+    sq_set_lock(index, SQ_RDLCK, 120, 3, pg.busy_timeout_ms)?
+    sq_check_file_path(index, index_path)?
   }
-  pg.wal_salt2 = to_u32(wrapping_add(wrapping_mul(mix, 3266489917u64), to_u64(pg.wal_ckpt_seq) + 17u64)) | 1u32
-}
-
-fn sq_wal_write_header(inout pg: SqPager) io fails DbError -> Unit {
-  var hbytes: [U8; 32] = [0u8; 32]
-  let hp = unsafe { addr_of(hbytes[0usize]) }
-  pg.wal_big_endian = false
-  unsafe {
-    sq_put_u32_be(hp, 0usize, 931071618u32) /* 0x377f0682: little-endian checksums */
-    sq_put_u32_be(hp, 4usize, 3007000u32)
-    sq_put_u32_be(hp, 8usize, to_u32(pg.page_size))
-    sq_put_u32_be(hp, 12usize, pg.wal_ckpt_seq)
-    sq_put_u32_be(hp, 16usize, pg.wal_salt1)
-    sq_put_u32_be(hp, 20usize, pg.wal_salt2)
-    let (c0, c1) = sq_wal_cksum(hp, 24usize, false, 0u32, 0u32)
-    sq_put_u32_be(hp, 24usize, c0)
-    sq_put_u32_be(hp, 28usize, c1)
-    pg.wal_cksum0 = c0
-    pg.wal_cksum1 = c1
-  }
-  if sq_sys_pwrite(pg.wal_fd, hp, 32usize, 0) != 32 {
-    fail sq_err(SQLITE_IOERR, "failed writing WAL header")
-  }
-  pg.wal_mx_frame = 0
-  pg.wal_index = Map.empty()
+  pg.wal_fd = sq_wal_open_reader(pg.wal_path)?
+  unsafe { store_u64(pg.hdr, 208usize, to_u64(to_int(pg.wal_fd))) }
 }
 
 fn sq_wal_load_index(inout pg: SqPager) io fails DbError -> Unit {
   pg.wal_index = Map.empty()
-  pg.wal_mx_frame = 0
-  if pg.is_memory { return }
-  let has_wal = sq_wal_open_fd(inout pg, false)?
-  if !has_wal { return }
+  if pg.wal_fd < 0i32 { return }
   let wsize = sq_sys_fsize(pg.wal_fd)
-  if wsize < 32 { return }
+  if wsize < 0 { fail sq_err(SQLITE_IOERR, "cannot read WAL size") }
+  if wsize == 0 { return }
+  if wsize < 32 { fail sq_err(SQLITE_CORRUPT, "truncated WAL header") }
   var hbytes: [U8; 32] = [0u8; 32]
   let hp = unsafe { addr_of(hbytes[0usize]) }
-  if sq_sys_pread(pg.wal_fd, hp, 32usize, 0) != 32 { return }
+  if sq_sys_pread(pg.wal_fd, hp, 32usize, 0) != 32 { fail sq_err(SQLITE_IOERR, "cannot read WAL header") }
   let magic = sq_r_u32(hp, 0usize)
-  var be = false
-  if magic == 931071618u32 { be = false }
-  else if magic == 931071619u32 { be = true }
-  else { return }
+  if magic != 931071618u32 && magic != 931071619u32 { fail sq_err(SQLITE_CORRUPT, "invalid WAL magic") }
+  let be = magic == 931071619u32
   let fmt = sq_r_u32(hp, 4usize)
   let wps = to_usize(sq_r_u32(hp, 8usize))
-  if fmt != 3007000u32 || wps != pg.page_size { return }
+  if fmt != 3007000u32 || wps != pg.page_size { fail sq_err(SQLITE_CORRUPT, "unsupported WAL format or page size") }
   let hc0 = sq_r_u32(hp, 24usize)
   let hc1 = sq_r_u32(hp, 28usize)
   let (ec0, ec1) = unsafe { sq_wal_cksum(hp, 24usize, be, 0u32, 0u32) }
-  if ec0 != hc0 || ec1 != hc1 { return }
+  if ec0 != hc0 || ec1 != hc1 { fail sq_err(SQLITE_CORRUPT, "invalid WAL header checksum") }
 
-  pg.wal_big_endian = be
-  pg.wal_ckpt_seq = sq_r_u32(hp, 12usize)
-  pg.wal_salt1 = sq_r_u32(hp, 16usize)
-  pg.wal_salt2 = sq_r_u32(hp, 20usize)
+  let salt1 = sq_r_u32(hp, 16usize)
+  let salt2 = sq_r_u32(hp, 20usize)
   var s0 = hc0
   var s1 = hc1
-  pg.wal_cksum0 = s0
-  pg.wal_cksum1 = s1
 
   let fsize = 24usize + pg.page_size
   let fbuf = unsafe { heap_alloc(fsize) }
   var pending_pgs: List[U32] = List.empty()
-  var pending_fnums: List[Int] = List.empty()
   var committed_pages: U32 = 0u32
   var fidx: Int = 0
-  while 32 + (fidx + 1) * to_int(fsize) <= wsize {
+  let frames = (wsize - 32) / to_int(fsize)
+  while fidx < frames {
     let off = 32 + fidx * to_int(fsize)
-    if sq_sys_pread(pg.wal_fd, fbuf, fsize, off) != to_int(fsize) { break }
+    if sq_sys_pread(pg.wal_fd, fbuf, fsize, off) != to_int(fsize) {
+      unsafe { heap_free(fbuf) }
+      fail sq_err(SQLITE_IOERR, "cannot read WAL frame")
+    }
     let pgno = sq_r_u32(fbuf, 0usize)
     let db_sz = sq_r_u32(fbuf, 4usize)
     let fs1 = sq_r_u32(fbuf, 8usize)
     let fs2 = sq_r_u32(fbuf, 12usize)
     let fck0 = sq_r_u32(fbuf, 16usize)
     let fck1 = sq_r_u32(fbuf, 20usize)
-    if pgno == 0u32 || fs1 != pg.wal_salt1 || fs2 != pg.wal_salt2 { break }
+    if pgno == 0u32 || fs1 != salt1 || fs2 != salt2 { break }
     let (ts0, ts1) = unsafe { sq_wal_cksum(fbuf, 8usize, be, s0, s1) }
     let pdata = unsafe { sq_ptr_add(fbuf, 24usize) }
     let (ns0, ns1) = unsafe { sq_wal_cksum(pdata, pg.page_size, be, ts0, ts1) }
     if ns0 != fck0 || ns1 != fck1 { break }
     s0 = ns0
     s1 = ns1
-    let fnum = fidx + 1
     (inout pending_pgs).push(pgno)
-    (inout pending_fnums).push(fnum)
-    if db_sz != 0u32 {
-      for k in 0usize..pending_pgs.len() {
-        (inout pg.wal_index).set(pending_pgs[k], pending_fnums[k])
-      }
-      pg.wal_mx_frame = fnum
-      pg.wal_cksum0 = s0
-      pg.wal_cksum1 = s1
-      committed_pages = db_sz
-      pending_pgs = List.empty()
-      pending_fnums = List.empty()
-    }
     fidx += 1
+    if db_sz != 0u32 {
+      let first = fidx - to_int(pending_pgs.len()) + 1
+      for k in 0usize..pending_pgs.len() {
+        (inout pg.wal_index).set(pending_pgs[k], first + to_int(k))
+      }
+      committed_pages = db_sz
+      pending_pgs.truncate(0usize)
+    }
   }
   unsafe { heap_free(fbuf) }
   if committed_pages > 0u32 {
@@ -26366,222 +26412,49 @@ fn sq_wal_load_index(inout pg: SqPager) io fails DbError -> Unit {
   }
 }
 
-fn sq_wal_commit_dirty(inout pg: SqPager) io fails DbError -> Unit {
-  let _ = sq_wal_open_fd(inout pg, true)?
-  let wsize = sq_sys_fsize(pg.wal_fd)
-  if pg.wal_mx_frame == 0 || wsize < 32 {
-    sq_wal_fresh_salts(inout pg)
-    sq_wal_write_header(inout pg)?
-  }
-  var seen: Map[U32, Int] = Map.empty()
-  var to_write: List[U32] = List.empty()
-  for pgno in pg.dirty_list {
-    if pgno >= 1u32 && pgno <= pg.db_pages && !seen.contains(pgno) {
-      let buf = unsafe { sq_hdr_get_page_raw(pg.hdr, pgno) }
-      let ok = unsafe { !sq_is_null(buf) }
-      if ok {
-        (inout seen).set(pgno, 1)
-        (inout to_write).push(pgno)
-      }
-    }
-  }
-  if to_write.len() > 0usize {
-    let fsize = 24usize + pg.page_size
-    let fbuf = unsafe { heap_alloc(fsize) }
-    var s0 = pg.wal_cksum0
-    var s1 = pg.wal_cksum1
-    var w_err: Option[DbError] = Option.none
-    for k in 0usize..to_write.len() {
-      let pgno = to_write[k]
-      let pbuf = unsafe { sq_hdr_get_page_raw(pg.hdr, pgno) }
-      let db_sz = if k + 1usize == to_write.len() { pg.db_pages } else { 0u32 }
-      unsafe {
-        sq_put_u32_be(fbuf, 0usize, pgno)
-        sq_put_u32_be(fbuf, 4usize, db_sz)
-        sq_put_u32_be(fbuf, 8usize, pg.wal_salt1)
-        sq_put_u32_be(fbuf, 12usize, pg.wal_salt2)
-        sq_memcpy(sq_ptr_add(fbuf, 24usize), pbuf, pg.page_size)
-        let (ts0, ts1) = sq_wal_cksum(fbuf, 8usize, pg.wal_big_endian, s0, s1)
-        let (ns0, ns1) = sq_wal_cksum(sq_ptr_add(fbuf, 24usize), pg.page_size, pg.wal_big_endian, ts0, ts1)
-        s0 = ns0
-        s1 = ns1
-        sq_put_u32_be(fbuf, 16usize, s0)
-        sq_put_u32_be(fbuf, 20usize, s1)
-      }
-      let off = 32 + pg.wal_mx_frame * to_int(fsize)
-      if sq_sys_pwrite(pg.wal_fd, fbuf, fsize, off) != to_int(fsize) {
-        w_err = Option.some(sq_err(SQLITE_IOERR, "failed writing WAL frame"))
-        break
-      }
-      pg.wal_mx_frame += 1
-      (inout pg.wal_index).set(pgno, pg.wal_mx_frame)
-    }
-    unsafe { heap_free(fbuf) }
-    match w_err {
-      .some(e) { fail e }
-      .none {}
-    }
-    pg.wal_cksum0 = s0
-    pg.wal_cksum1 = s1
-    pg.wal_wrote = true
-    if sq_sys_fsync(pg.wal_fd) < 0 { fail sq_err(SQLITE_IOERR, "WAL fsync failed") }
-  }
-  var added_clean: U64 = 0u64
-  for pgno in pg.dirty_list {
-    unsafe {
-      sq_hdr_set_flag(pg.hdr, pgno, 0u8)
-      added_clean += 1u64
-    }
-  }
-  unsafe {
-    let cl = load_u64(pg.hdr, 40usize)
-    store_u64(pg.hdr, 40usize, cl + added_clean)
-  }
-  pg.dirty_list = List.empty()
-  pg.orig_db_pages = pg.db_pages
-  pg.orig_freelist_trunk = pg.freelist_trunk
-  pg.orig_freelist_count = pg.freelist_count
-  pg.orig_schema_cookie = pg.schema_cookie
-  pg.orig_user_version = pg.user_version
-  pg.orig_application_id = pg.application_id
-  pg.is_empty_file = false
-  sq_pager_unlock(inout pg)?
-  if pg.wal_autocheckpoint > 0 && pg.wal_mx_frame >= pg.wal_autocheckpoint {
-    let _ = sq_wal_checkpoint(inout pg, 0)
-  }
+/* All checkpoint modes have the same outcome until this engine implements
+   a coordinated WAL writer. SQLite returns -1 for both counts without a WAL. */
+fn sq_wal_checkpoint(inout db: SqDbCore) io fails DbError -> (I32, I32) {
+  if db.pager.closed { fail sq_err(SQLITE_MISUSE, "database connection is closed") }
+  let release = sq_db_lock_read(inout db)?
+  let wal = db.pager.wal_mode
+  if release { sq_pager_unlock(inout db.pager)? }
+  if wal { fail sq_wal_unsupported() }
+  (-1i32, -1i32)
 }
 
-/* mode: 0=PASSIVE, 1=FULL, 2=RESTART, 3=TRUNCATE -> returns (busy, log, checkpointed) */
-fn sq_wal_checkpoint(inout pg: SqPager, mode: Int) io fails DbError -> (Int, Int, Int) {
-  if pg.is_memory || !pg.wal_mode { return (0, -1, -1) }
-  if pg.read_only { return (0, pg.wal_mx_frame, 0) }
-  let need_unlock = pg.lock_level < SQ_EXCLUSIVE
-  if need_unlock { sq_pager_lock_exclusive(inout pg)? }
-  if pg.wal_fd < 0i32 {
-    let _ = sq_wal_load_index(inout pg)
-  }
-  let log_frames = pg.wal_mx_frame
-  var ckpt_err: Option[DbError] = Option.none
-  if log_frames > 0 && pg.wal_fd >= 0i32 {
-    let fsize = 24 + to_int(pg.page_size)
-    let pbuf = unsafe { heap_alloc(pg.page_size) }
-    var pgno: U32 = 1u32
-    while pgno <= pg.db_pages {
-      match pg.wal_index.get(pgno) {
-        .some(fnum) {
-          let woff = 32 + (fnum - 1) * fsize + 24
-          let nr = sq_sys_pread(pg.wal_fd, pbuf, pg.page_size, woff)
-          if nr != to_int(pg.page_size) {
-            ckpt_err = Option.some(sq_err(SQLITE_IOERR, "WAL checkpoint read failed"))
-            break
-          }
-          let doff = to_int(pgno - 1u32) * to_int(pg.page_size)
-          let wr = sq_sys_pwrite(pg.fd, pbuf, pg.page_size, doff)
-          if wr != to_int(pg.page_size) {
-            ckpt_err = Option.some(sq_err(SQLITE_IOERR, "WAL checkpoint write failed"))
-            break
-          }
-        }
-        .none {}
-      }
-      pgno += 1u32
-    }
-    unsafe { heap_free(pbuf) }
-    match ckpt_err {
-      .some(e) {
-        if need_unlock { let _ = sq_pager_unlock(inout pg) }
-        fail e
-      }
-      .none {}
-    }
-    let fsz = sq_sys_fsize(pg.fd)
-    let target_sz = to_int(pg.db_pages) * to_int(pg.page_size)
-    if fsz > target_sz {
-      if sq_sys_ftruncate(pg.fd, target_sz) < 0 {
-        if need_unlock { let _ = sq_pager_unlock(inout pg) }
-        fail sq_err(SQLITE_IOERR, "WAL checkpoint truncate failed")
-      }
-    }
-    if sq_sys_fsync(pg.fd) < 0 {
-      if need_unlock { let _ = sq_pager_unlock(inout pg) }
-      fail sq_err(SQLITE_IOERR, "WAL checkpoint fsync failed")
-    }
-  }
-  var out_log = log_frames
-  var out_ckpt = log_frames
-  if mode == 3 {
-    pg.wal_ckpt_seq = to_u32(wrapping_add(to_u64(pg.wal_ckpt_seq), 1u64))
-    sq_wal_fresh_salts(inout pg)
-    pg.wal_index = Map.empty()
-    pg.wal_mx_frame = 0
-    if pg.wal_fd >= 0i32 {
-      let _ = sq_sys_ftruncate(pg.wal_fd, 0)
-      let _ = sq_sys_fsync(pg.wal_fd)
-    }
-    out_log = 0
-    out_ckpt = 0
-  } else if mode == 2 || log_frames > 0 {
-    pg.wal_ckpt_seq = to_u32(wrapping_add(to_u64(pg.wal_ckpt_seq), 1u64))
-    sq_wal_fresh_salts(inout pg)
-    pg.wal_index = Map.empty()
-    pg.wal_mx_frame = 0
-    if pg.wal_fd >= 0i32 {
-      let _ = sq_wal_write_header(inout pg)
-      let _ = sq_sys_fsync(pg.wal_fd)
-    }
-  }
-  if need_unlock { sq_pager_unlock(inout pg)? }
-  (0, out_log, out_ckpt)
+fn sq_require_absent_sidecar(path: String) io fails DbError -> Unit {
+  let fd = sq_sys_open(path, SQ_O_PATH | SQ_O_NOFOLLOW, 0)
+  if fd == -2 { return }
+  if fd >= 0 { sq_sys_close(to_i32(fd)) }
+  fail sq_wal_unsupported()
 }
 
-fn sq_pager_set_wal_mode(inout pg: SqPager, enable: Bool) io fails DbError -> Unit {
-  if pg.is_memory { return }
-  if pg.read_only { fail sq_err(SQLITE_IOERR, "attempt to write a readonly database") }
-  let need_unlock = pg.lock_level < SQ_EXCLUSIVE
-  if need_unlock { sq_pager_lock_exclusive(inout pg)? }
-  if !enable && pg.wal_mode {
-    let _ = sq_wal_checkpoint(inout pg, 3)?
-    if pg.wal_fd >= 0i32 {
-      sq_sys_close(pg.wal_fd)
-      pg.wal_fd = -1i32
-      unsafe { store_u64(pg.hdr, 208usize, to_u64(-1)) }
-    }
-    let _ = sq_sys_unlink(pg.wal_path)
-    let _ = sq_sys_unlink(pg.path + "-shm")
+/* Only convert a cleanly closed, already checkpointed database. The caller
+   owns SHARED and releases it on failure. Check for sidecars again under
+   EXCLUSIVE, then journal the header change as a normal DELETE transaction.
+   Never checkpoint, rewrite or unlink a WAL or its shared-memory index. */
+fn sq_convert_clean_wal(inout pg: SqPager) io fails DbError -> Unit {
+  let has_index = unsafe { to_int(load_u64(pg.hdr, 216usize)) >= 0 }
+  if pg.wal_fd >= 0i32 || has_index || pg.read_only || pg.lock_level != SQ_SHARED {
+    fail sq_wal_unsupported()
   }
-  pg.wal_mode = enable
-  if enable { pg.wal_wrote = true } else { pg.wal_wrote = false }
-  if pg.is_empty_file {
-    let p1 = unsafe { sq_hdr_get_page_raw(pg.hdr, 1u32) }
-    let ok1 = unsafe { !sq_is_null(p1) }
-    if ok1 {
-      pg.change_counter = to_u32(wrapping_add(to_u64(pg.change_counter), 1u64))
-      unsafe { sq_write_db_header(p1, pg) }
-      if sq_sys_pwrite(pg.fd, p1, pg.page_size, 0) != to_int(pg.page_size) {
-        if need_unlock { let _ = sq_pager_unlock(inout pg) }
-        fail sq_err(SQLITE_IOERR, "failed writing database header for journal_mode")
-      }
-      if sq_sys_fsync(pg.fd) < 0 {
-        if need_unlock { let _ = sq_pager_unlock(inout pg) }
-        fail sq_err(SQLITE_IOERR, "database fsync failed")
-      }
-      pg.is_empty_file = false
-      pg.orig_db_pages = pg.db_pages
-    }
-  } else {
-    let p1 = sq_pager_get_page(inout pg, 1u32)?
-    pg.change_counter = to_u32(wrapping_add(to_u64(pg.change_counter), 1u64))
-    unsafe { sq_write_db_header(p1, pg) }
-    if sq_sys_pwrite(pg.fd, p1, pg.page_size, 0) != to_int(pg.page_size) {
-      if need_unlock { let _ = sq_pager_unlock(inout pg) }
-      fail sq_err(SQLITE_IOERR, "failed updating database header for journal_mode")
-    }
-    if sq_sys_fsync(pg.fd) < 0 {
-      if need_unlock { let _ = sq_pager_unlock(inout pg) }
-      fail sq_err(SQLITE_IOERR, "database fsync failed")
+  if pg.reserved != 0usize || pg.auto_vacuum != 0 { fail sq_wal_unsupported() }
+  sq_pager_lock_exclusive(inout pg)?
+  sq_check_file_path(pg.fd, pg.path)?
+  sq_require_absent_sidecar(pg.wal_path)?
+  sq_require_absent_sidecar(pg.path + "-shm")?
+  pg.wal_mode = false
+  pg.rollback_mode = SQ_JOURNAL_DELETE
+  match sq_pager_mark_dirty(inout pg, 1u32) {
+    .ok(_) {}
+    .err(e) {
+      pg.wal_mode = true
+      sq_pager_rollback(inout pg)?
+      fail e
     }
   }
-  if need_unlock { sq_pager_unlock(inout pg)? }
+  sq_pager_commit(inout pg)?
 }
 "###)
 }

@@ -13,6 +13,7 @@ Verifies:
 """
 
 import argparse
+import ctypes
 import os
 import shutil
 import struct
@@ -41,15 +42,16 @@ def check(cond, name, detail=""):
             print(f"         {detail[:600]}")
 
 
-def run_cmd(args, timeout=60):
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+def run_cmd(args, timeout=60, cwd=None):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, cwd=cwd)
 
 
 LINUX_LIVE_APP = r'''module main
 
 use std.gui (GuiWindow, GUI_BACKEND_HEADLESS)
 use std.pty (CrossPty)
-use std.sandbox (SandboxPolicy, sandbox_policy_strict, sandbox_backend_name, sandbox_compile_sbpl, sandbox_apply)
+use std.sandbox (SandboxPolicy, sandbox_policy_strict, sandbox_backend_name, sandbox_compile_sbpl, sandbox_apply, sandbox_apply_checked)
+use std.env (args)
 use std.fs (write_string)
 use std.rt (heap_alloc, heap_free, load_u8, load_u32, store_u32, str_ptr, str_len, str_from_parts, to_usize)
 
@@ -111,12 +113,12 @@ fn main() io {
 
   /* 3. Unified std.sandbox (cross-OS policy + Seatbelt SBPL + injection rejection + PR_SET_NO_NEW_PRIVS) */
   assert sandbox_backend_name() == "linux-landlock"
-  let pol = sandbox_policy_strict("/usr/lib", "/tmp/sweat_sb")
+  let pol = sandbox_policy_strict("/usr/lib", "allowed")
   let sbpl = sandbox_compile_sbpl(pol)
   assert sbpl.contains("(version 1)")
   assert sbpl.contains("(deny default)")
   assert sbpl.contains("(allow file-read* (subpath \"/usr/lib\"))")
-  assert sbpl.contains("(allow file-write* (subpath \"/tmp/sweat_sb\"))")
+  assert sbpl.contains("(allow file-write* (subpath \"allowed\"))")
   assert !sbpl.contains("(allow network*)")
 
   /* Security: injection attempt with quote/parens MUST be rejected from SBPL */
@@ -134,13 +136,29 @@ fn main() io {
   assert !evil_sbpl.contains("file-read*")
   assert evil_sbpl.contains("(allow file-write* (subpath \"/tmp/ok\"))")
 
-  assert sandbox_apply(pol)
-  var escaped = false
-  match write_string("/tmp/sweat_sandbox_escape_probe.txt", "escape") {
-    .ok(_) { escaped = true }
-    .err(_) {}
+  let mode = args()[1]
+  if mode == "listed" {
+    match sandbox_apply_checked(pol) {
+      .ok(_) { assert false }
+      .err(e) { assert e.code == 95 }
+    }
+    var listed = sandbox_policy_strict("/usr/lib", "allowed")
+    listed.allow_network = true
+    listed.tcp_bind_ports.push(0u16)
+    listed.tcp_connect_ports.push(0u16)
+    assert sandbox_apply(listed)
+  } else if mode == "strict" {
+    assert sandbox_apply(pol)
   }
-  assert !escaped
+  var escaped = false
+  assert write_string("allowed/ok", "ok").is_ok()
+  if mode != "nosandbox" {
+    match write_string("denied", "escape") {
+      .ok(_) { escaped = true }
+      .err(_) {}
+    }
+    assert !escaped
+  }
   print("CROSS_OS_LINUX_LIVE_OK")
 }
 '''
@@ -238,7 +256,13 @@ def main():
         if rl.returncode == 0:
             re_out = run_cmd([READELF, "-l", lbin])
             check("INTERP" not in re_out.stdout and "RWE" not in re_out.stdout, "Linux binary is zero-libc static PIE (0 PT_INTERP, 0 RWX)")
-            ex = run_cmd([lbin], timeout=20)
+            os.mkdir(os.path.join(td, "allowed"))
+            try:
+                abi = ctypes.CDLL(None).syscall(444, 0, 0, 1)
+            except Exception:
+                abi = -1
+            sandbox_mode = "strict" if abi >= 10 else "listed" if abi >= 4 else "nosandbox"
+            ex = run_cmd([lbin, sandbox_mode], timeout=20, cwd=td)
             check(
                 ex.returncode == 0 and "CROSS_OS_LINUX_LIVE_OK" in ex.stdout,
                 "live Linux execution: std.gui surface/present/clipboard + live std.pty /bin/sh + std.sandbox SBPL/PR_SET_NO_NEW_PRIVS",

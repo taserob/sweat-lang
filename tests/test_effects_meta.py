@@ -1265,6 +1265,42 @@ fn main() io {
         )
 
         # 2.2 Compile-fail tests for illegal comptime operations (E1302)
+        # Evaluate lexical names before falling back to the prelude or a
+        # module declaration. A callee has its own locals and type names.
+        bounds = """module comptime_shadow
+struct Bounds { min: Int, max: Int }
+const LIMIT: Int = 77
+fn answer() -> Int { 42 }
+"""
+        for case, signature, expression in (
+            ("integer_type", "Int: Bounds", "Int.max"),
+            ("module_const", "LIMIT: Int", "LIMIT"),
+            ("function", "answer: Int", "answer()"),
+        ):
+            check_diag(
+                td, "comptime_shadows_" + case,
+                bounds + f"fn f({signature}) -> Int {{ comptime {{ {expression} }} }}\nfn main() {{}}\n",
+                "E1302",
+            )
+        _, _, error = build_and_run(td, "comptime_own_scope", bounds + """
+comptime fn builtin() -> Int { Int.min + Int.max }
+comptime fn parameter(Int: Bounds) -> Int { Int.max + Int.min }
+fn caller(Int: Bounds, LIMIT: Int) -> Int {
+  let a = comptime { let Int = Bounds(min: -11, max: 13); Int.max + Int.min }
+  let b = comptime { let LIMIT = 3; LIMIT }
+  let c = comptime builtin()
+  a + b + c + Int.max + LIMIT
+}
+const C: Int = comptime parameter(Bounds(min: -11, max: 13))
+fn main() {
+  let b = Bounds(min: -11, max: 13)
+  assert C == 2
+  assert caller(b, 2) == 19
+  if C == 2 { let U64 = b; assert U64.max == 13 }
+  assert comptime { U64.max } == 18446744073709551615u64
+}
+""")
+        check("comptime locals shadow builtins only in their own lexical frame", error is None, error)
         check_diag(
             td,
             "comptime_runtime_var",
@@ -1345,6 +1381,58 @@ fn main() {
 """,
             "E1302",
         )
+        check_diag(
+            td,
+            "comptime_structural_custom_eq",
+            """module comptime_structural_custom_eq
+struct E {
+  v: Int
+  tag: Int
+}
+impl Eq for E {
+  fn eq(ref self, ref o: E) -> Bool {
+    self.v == o.v
+  }
+}
+fn main() {
+  let _ = comptime { [E(v: 1, tag: 10)] == [E(v: 1, tag: 99)] }
+}
+""",
+            "E1302",
+        )
+        check_diag(
+            td,
+            "comptime_overload_custom_eq",
+            """module comptime_overload_custom_eq
+struct E {
+  v: Int
+  tag: Int
+}
+impl Eq for E {
+  fn eq(ref self, ref o: E) -> Bool {
+    self.v == o.v
+  }
+}
+fn main() {
+  let _ = comptime { E(v: 1, tag: 10) == E(v: 1, tag: 99) }
+}
+""",
+            "E1302",
+        )
+        check_diag(td, "comptime_inherent_eq", """module comptime_inherent_eq
+struct E { n: Int }
+impl E { fn eq(ref self, ref other: E) -> Bool { true } }
+fn main() { let _ = comptime { (0, [E(n: 1)]) != (0, [E(n: 2)]) } }
+""", "E1302")
+        _, _, err = build_and_run(td, "comptime_scalar_eq_ok", """module comptime_scalar_eq_ok
+fn main() {
+  let a = comptime { [1, 2] == [1, 2] }
+  let b = comptime { (1, "x") == (1, "x") }
+  let c = comptime { [1, 2] != [1, 3] }
+  assert a && b && c
+}
+""")
+        check(err is None, "scalar aggregate equality still folds in comptime", err)
         check_diag(
             td,
             "comptime_effect_perform",

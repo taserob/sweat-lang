@@ -1,0 +1,425 @@
+module simulation.history
+
+use std.rt (to_u64, to_usize, wrapping_add, wrapping_mul)
+use std.strings (Builder)
+
+// Bounded linearizability checking for a FIFO queue history (SWT-055).
+// A history is a list of operations with invocation/response times on one
+// logical clock. Operation A must precede B in any linearization when
+// `A.respond < B.invoke` (real-time order); equal times are concurrent.
+// Completed operations must all appear; pending operations (`respond = -1`)
+// may either take effect at some point or be excluded, per the usual
+// linearizability treatment of incomplete calls. The sequential spec is a
+// plain FIFO queue: enqueue appends, dequeue must return the front value,
+// or "empty" (`has_value = false`) exactly when the queue is empty.
+//
+// Statuses mirror `simulation.progress`: `status` is `pass`, `fail`,
+// `incomplete` or `unreachable`; `coverage` is `exhaustive`,
+// `bound_reached`, `sampling` or `unreachable` (no completed operations, so
+// the history cannot witness anything). Malformed histories (duplicate ids,
+// unknown kinds, inverted intervals) are errors (`fails String`), not
+// verdicts. The exhaustive search is a backtracking search over eligible
+// operations with a failed-state memo, bounded by `max_ops` and
+// `max_search_nodes`; the sampled entry point makes seeded greedy attempts
+// and therefore can prove `pass` (a linearization is a witness) but never
+// `fail`.
+
+/// One queue operation in a concurrent history.
+pub struct HistOp {
+  pub id: Int
+  pub kind: String
+  pub value: Int
+  pub has_value: Bool
+  pub invoke: Int
+  pub respond: Int
+}
+
+/// Build an enqueue operation.
+pub fn enqueue_op(id: Int, value: Int, invoke: Int, respond: Int) -> HistOp {
+  HistOp(id: id, kind: "enqueue", value: value, has_value: true, invoke: invoke, respond: respond)
+}
+
+/// Build a dequeue operation; `has_value = false` means it returned empty.
+pub fn dequeue_op(id: Int, has_value: Bool, value: Int, invoke: Int, respond: Int) -> HistOp {
+  HistOp(id: id, kind: "dequeue", value: value, has_value: has_value, invoke: invoke, respond: respond)
+}
+
+/// Bounds for history checks.
+pub struct HistoryConfig {
+  pub max_ops: USize
+  pub max_search_nodes: USize
+  pub samples: USize
+  pub seed: U64
+}
+
+impl HistoryConfig {
+  pub fn defaults() -> HistoryConfig {
+    HistoryConfig(max_ops: 24usize, max_search_nodes: 200000usize, samples: 64usize, seed: 1u64)
+  }
+}
+
+/// Outcome of a history check. `linearization` holds operation ids in
+/// linearization order when `status` is `pass`.
+pub struct HistoryResult {
+  pub status: String
+  pub coverage: String
+  pub search_mode: String
+  pub linearizable: Bool
+  pub linearization: List[Int]
+  pub search_nodes: USize
+  pub ops_considered: USize
+  pub completed_ops: USize
+  pub pending_ops: USize
+  pub message: String
+}
+
+struct HistSearch {
+  ops: List[HistOp]
+  used: List[Bool]
+  excluded: List[Bool]
+  queue: List[Int]
+  order: List[Int]
+  nodes: USize
+  budget: USize
+  dead: Map[String, U8]
+  aborted: Bool
+}
+
+fn is_completed(ref op: HistOp) -> Bool { op.respond >= 0 }
+
+fn precedes(ref ops: List[HistOp], i: USize, j: USize) -> Bool {
+  ops[i].respond >= 0 && ops[i].respond < ops[j].invoke
+}
+
+fn validate_history(ref ops: List[HistOp], ref cfg: HistoryConfig) fails String -> Unit {
+  if cfg.max_ops == 0usize { fail "max_ops must be at least 1" }
+  if cfg.max_search_nodes == 0usize { fail "max_search_nodes must be at least 1" }
+  var i = 0usize
+  while i < ops.len() {
+    let op = ops[i]
+    if op.kind != "enqueue" && op.kind != "dequeue" { fail "unknown operation kind " + op.kind }
+    if op.respond < -1 { fail "invalid response time for operation {op.id}" }
+    if op.respond >= 0 && op.respond < op.invoke { fail "response before invocation for operation {op.id}" }
+    var j = i + 1usize
+    while j < ops.len() {
+      if ops[j].id == op.id { fail "duplicate operation id {op.id}" }
+      j += 1usize
+    }
+    i += 1usize
+  }
+  ()
+}
+
+fn count_completed(ref ops: List[HistOp]) -> USize {
+  var n = 0usize
+  for op in ops { if is_completed(op) { n += 1usize } }
+  n
+}
+
+fn eligible(ref st: HistSearch, idx: USize) -> Bool {
+  if st.used[idx] || st.excluded[idx] { return false }
+  var k = 0usize
+  while k < st.ops.len() {
+    if is_completed(st.ops[k]) && precedes(st.ops, k, idx) && !st.used[k] { return false }
+    k += 1usize
+  }
+  true
+}
+
+fn all_completed_used(ref st: HistSearch) -> Bool {
+  var k = 0usize
+  while k < st.ops.len() {
+    if is_completed(st.ops[k]) && !st.used[k] { return false }
+    k += 1usize
+  }
+  true
+}
+
+// Apply one operation to the sequential queue; `Option.none` when a dequeue
+// result does not match the front of the queue (or emptiness).
+fn try_apply(ref op: HistOp, ref queue: List[Int]) -> Option[List[Int]] {
+  if op.kind == "enqueue" {
+    var next = queue
+    (inout next).push(op.value)
+    Option.some(next)
+  } else if queue.is_empty() {
+    if op.has_value { Option.none } else { Option.some(queue) }
+  } else if !op.has_value || op.value != queue[0] {
+    Option.none
+  } else {
+    var next: List[Int] = List.empty()
+    var i = 1usize
+    while i < queue.len() { (inout next).push(queue[i]); i += 1usize }
+    Option.some(next)
+  }
+}
+
+fn memo_key(ref st: HistSearch) -> String {
+  var key = ""
+  var i = 0usize
+  while i < st.ops.len() {
+    key = key + (st.used[i] ? "1" : "0")
+    i += 1usize
+  }
+  key = key + "|"
+  i = 0usize
+  while i < st.ops.len() {
+    key = key + (st.excluded[i] ? "1" : "0")
+    i += 1usize
+  }
+  key = key + "|"
+  i = 0usize
+  while i < st.queue.len() {
+    if i > 0usize { key = key + "," }
+    key = key + "{st.queue[i]}"
+    i += 1usize
+  }
+  key
+}
+
+fn search(inout st: HistSearch) -> Bool {
+  if st.aborted { return false }
+  st.nodes += 1usize
+  if st.nodes > st.budget { st.aborted = true; return false }
+  if all_completed_used(st) { return true }
+  let key = memo_key(st)
+  if st.dead.contains(key) { return false }
+  var idx = 0usize
+  while idx < st.ops.len() {
+    if eligible(st, idx) {
+      let op = st.ops[idx]
+      match try_apply(op, st.queue) {
+        .some(next_queue) {
+          let saved_queue = st.queue
+          let saved_order = st.order
+          st.used[idx] = true
+          st.queue = next_queue
+          (inout st.order).push(op.id)
+          if search(inout st) { return true }
+          st.used[idx] = false
+          st.queue = saved_queue
+          st.order = saved_order
+          if st.aborted { return false }
+        }
+        .none {}
+      }
+      if !is_completed(op) {
+        let saved_order = st.order
+        st.excluded[idx] = true
+        if search(inout st) { return true }
+        st.excluded[idx] = false
+        st.order = saved_order
+        if st.aborted { return false }
+      }
+    }
+    idx += 1usize
+  }
+  (inout st.dead).set(key, 1u8)
+  false
+}
+
+fn make_result(status: String, coverage: String, mode: String, ref ops: List[HistOp], nodes: USize, linearization: List[Int], message: String) -> HistoryResult {
+  let completed = count_completed(ops)
+  HistoryResult(status: status, coverage: coverage, search_mode: mode,
+    linearizable: status == "pass", linearization: linearization, search_nodes: nodes,
+    ops_considered: ops.len(), completed_ops: completed,
+    pending_ops: ops.len() - completed, message: message)
+}
+
+/// Exhaustive (bounded) backtracking check of a queue history.
+pub fn check_queue_history(ref ops: List[HistOp], ref cfg: HistoryConfig) fails String -> HistoryResult {
+  validate_history(ops, cfg)?
+  if ops.len() > cfg.max_ops {
+    return make_result("incomplete", "bound_reached", "bounded", ops, 0usize, List.empty(),
+      "{ops.len()} operations exceed max_ops {cfg.max_ops}")
+  }
+  if count_completed(ops) == 0usize {
+    return make_result("unreachable", "unreachable", "exhaustive", ops, 0usize, List.empty(),
+      "no completed operations; the history cannot witness linearizability")
+  }
+  var st = HistSearch(ops: ops, used: List.filled(ops.len(), false),
+    excluded: List.filled(ops.len(), false), queue: List.empty(), order: List.empty(),
+    nodes: 0usize, budget: cfg.max_search_nodes, dead: Map.empty(), aborted: false)
+  if search(inout st) {
+    return make_result("pass", "exhaustive", "exhaustive", ops, st.nodes, st.order,
+      "a linearization respects real-time order and FIFO queue semantics")
+  }
+  if st.aborted {
+    return make_result("incomplete", "bound_reached", "bounded", ops, st.nodes, List.empty(),
+      "search exceeded max_search_nodes {cfg.max_search_nodes}")
+  }
+  make_result("fail", "exhaustive", "exhaustive", ops, st.nodes, List.empty(),
+    "no linearization respects real-time order and FIFO queue semantics")
+}
+
+fn pick_index(inout rng: U64, width: USize) -> USize {
+  rng = wrapping_add(wrapping_mul(rng, 6364136223846793005u64), 1442695040888963407u64)
+  if width == 0usize { return 0usize }
+  to_usize((rng >> 33u64) % to_u64(width))
+}
+
+/// Seeded greedy sampling: random eligible-operation choices per attempt.
+/// A completed attempt is a sound `pass`; exhausting attempts is only
+/// `incomplete`/`sampling`, never `fail`.
+pub fn check_queue_history_sampled(ref ops: List[HistOp], ref cfg: HistoryConfig) fails String -> HistoryResult {
+  validate_history(ops, cfg)?
+  if ops.len() > cfg.max_ops {
+    return make_result("incomplete", "bound_reached", "sampling", ops, 0usize, List.empty(),
+      "{ops.len()} operations exceed max_ops {cfg.max_ops}")
+  }
+  if count_completed(ops) == 0usize {
+    return make_result("unreachable", "unreachable", "sampling", ops, 0usize, List.empty(),
+      "no completed operations; the history cannot witness linearizability")
+  }
+  if cfg.samples == 0usize {
+    return make_result("incomplete", "sampling", "sampling", ops, 0usize, List.empty(),
+      "no samples requested")
+  }
+  var rng = cfg.seed
+  if rng == 0u64 { rng = 1u64 }
+  var picks = 0usize
+  var attempt = 0usize
+  while attempt < cfg.samples {
+    attempt += 1usize
+    var st = HistSearch(ops: ops, used: List.filled(ops.len(), false),
+      excluded: List.filled(ops.len(), false), queue: List.empty(), order: List.empty(),
+      nodes: 0usize, budget: cfg.max_search_nodes, dead: Map.empty(), aborted: false)
+    var failed = false
+    var guard = 4usize * ops.len() + 4usize
+    while !failed && guard > 0usize {
+      guard -= 1usize
+      if all_completed_used(st) { break }
+      var candidates: List[USize] = List.empty()
+      var idx = 0usize
+      while idx < ops.len() {
+        if eligible(st, idx) { (inout candidates).push(idx) }
+        idx += 1usize
+      }
+      if candidates.is_empty() { failed = true; continue }
+      picks += 1usize
+      let chosen = candidates[pick_index(inout rng, candidates.len())]
+      let op = ops[chosen]
+      if !is_completed(op) && pick_index(inout rng, 2usize) == 0usize {
+        st.excluded[chosen] = true
+        continue
+      }
+      match try_apply(op, st.queue) {
+        .some(next_queue) {
+          st.used[chosen] = true
+          st.queue = next_queue
+          (inout st.order).push(op.id)
+        }
+        .none {
+          if !is_completed(op) { st.excluded[chosen] = true } else { failed = true }
+        }
+      }
+    }
+    if !failed && all_completed_used(st) {
+      return make_result("pass", "sampling", "sampling", ops, picks, st.order,
+        "a sampled attempt found a linearization")
+    }
+  }
+  make_result("incomplete", "sampling", "sampling", ops, picks, List.empty(),
+    "no sampled attempt found a linearization in {cfg.samples} attempts; sampling proves nothing")
+}
+
+/// Format a history outcome as one JSON object.
+pub fn format_history_json(ref res: HistoryResult, name: String) -> String {
+  var lin = Builder.new()
+  var i = 0usize
+  while i < res.linearization.len() {
+    if i > 0usize { lin.push_str(",") }
+    lin.push_str("{res.linearization[i]}")
+    i += 1usize
+  }
+  ("{\"operation\":\"linearizability\",\"testId\":" + name.json_quote() +
+    ",\"status\":" + res.status.json_quote() +
+    ",\"coverage\":" + res.coverage.json_quote() +
+    ",\"searchMode\":" + res.search_mode.json_quote() +
+    ",\"linearizable\":" + String.from_bool(res.linearizable) +
+    ",\"linearization\":[" + lin.as_string() + "]" +
+    ",\"searchNodes\":" + "{res.search_nodes}" +
+    ",\"opsConsidered\":" + "{res.ops_considered}" +
+    ",\"completedOps\":" + "{res.completed_ops}" +
+    ",\"pendingOps\":" + "{res.pending_ops}" +
+    ",\"message\":" + res.message.json_quote() + "}")
+}
+
+// --- Inline unit tests ---
+
+test "queue history accepts sequential and overlapping FIFO executions" {
+  var cfg = HistoryConfig.defaults()
+  var ops: List[HistOp] = List.empty()
+  (inout ops).push(enqueue_op(1, 7, 0, 1))
+  (inout ops).push(enqueue_op(2, 8, 2, 3))
+  (inout ops).push(dequeue_op(3, true, 7, 4, 5))
+  let ok = check_queue_history(ops, cfg) else panic("history check failed")
+  assert ok.status == "pass" && ok.coverage == "exhaustive" && ok.linearizable
+  assert ok.linearization.len() == 3usize && ok.linearization[0] == 1 && ok.linearization[2] == 3
+
+  var over: List[HistOp] = List.empty()
+  (inout over).push(enqueue_op(1, 7, 0, 1))
+  (inout over).push(enqueue_op(2, 8, 2, 10))
+  (inout over).push(dequeue_op(3, true, 7, 3, 4))
+  let ok_over = check_queue_history(over, cfg) else panic("overlap check failed")
+  assert ok_over.status == "pass" && ok_over.linearization[0] == 1
+
+  var pend: List[HistOp] = List.empty()
+  (inout pend).push(enqueue_op(1, 7, 0, 1))
+  (inout pend).push(enqueue_op(2, 8, 2, -1))
+  (inout pend).push(dequeue_op(3, true, 7, 3, 4))
+  let ok_pend = check_queue_history(pend, cfg) else panic("pending check failed")
+  assert ok_pend.status == "pass" && ok_pend.pending_ops == 1usize
+
+  var empty_deq: List[HistOp] = List.empty()
+  (inout empty_deq).push(dequeue_op(1, false, 0, 0, 1))
+  let ok_empty = check_queue_history(empty_deq, cfg) else panic("empty check failed")
+  assert ok_empty.status == "pass"
+}
+
+test "queue history rejects the planted impossible dequeue and distinguishes bounds and sampling" {
+  var cfg = HistoryConfig.defaults()
+  var ops: List[HistOp] = List.empty()
+  (inout ops).push(enqueue_op(1, 7, 0, 1))
+  (inout ops).push(enqueue_op(2, 8, 2, 3))
+  (inout ops).push(dequeue_op(3, true, 8, 4, 5))
+  let bad = check_queue_history(ops, cfg) else panic("history check failed")
+  assert bad.status == "fail" && bad.coverage == "exhaustive" && !bad.linearizable
+  let js = format_history_json(bad, "queue")
+  assert js.contains("\"status\":\"fail\"")
+
+  // Overlapping enqueues cannot make 8 the front when 7 must precede the dequeue.
+  var over: List[HistOp] = List.empty()
+  (inout over).push(enqueue_op(1, 7, 0, 1))
+  (inout over).push(enqueue_op(2, 8, 2, 10))
+  (inout over).push(dequeue_op(3, true, 8, 3, 4))
+  let bad_over = check_queue_history(over, cfg) else panic("overlap check failed")
+  assert bad_over.status == "fail"
+
+  var tiny = HistoryConfig.defaults()
+  tiny.max_search_nodes = 1usize
+  let bound = check_queue_history(over, tiny) else panic("bounded check failed")
+  assert bound.status == "incomplete" && bound.coverage == "bound_reached"
+
+  let sampled = check_queue_history_sampled(over, cfg) else panic("sample check failed")
+  assert sampled.status == "incomplete" && sampled.coverage == "sampling"
+
+  var pend_only: List[HistOp] = List.empty()
+  (inout pend_only).push(enqueue_op(1, 7, 0, -1))
+  let gone = check_queue_history(pend_only, cfg) else panic("pending check failed")
+  assert gone.status == "unreachable" && gone.coverage == "unreachable"
+}
+
+test "queue history malformed inputs are errors, not verdicts" {
+  var cfg = HistoryConfig.defaults()
+  var dup: List[HistOp] = List.empty()
+  (inout dup).push(enqueue_op(1, 7, 0, 1))
+  (inout dup).push(enqueue_op(1, 8, 2, 3))
+  assert check_queue_history(dup, cfg).is_err()
+  var inverted: List[HistOp] = List.empty()
+  (inout inverted).push(enqueue_op(1, 7, 5, 2))
+  assert check_queue_history(inverted, cfg).is_err()
+  var unknown: List[HistOp] = List.empty()
+  (inout unknown).push(HistOp(id: 1, kind: "pop", value: 0, has_value: false, invoke: 0, respond: 1))
+  assert check_queue_history(unknown, cfg).is_err()
+}

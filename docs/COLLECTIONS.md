@@ -321,6 +321,202 @@ fn main() io {
 without constructing a temporary string. The `_line` variants append LF.
 Flush once at the end of a batch to report any pending write errors.
 
+## Store a bounded stack inline
+
+In 1.1.7, use `FixedStack[[T; N]]` for last-in, first-out work with a known
+capacity. The stack holds `N` option slots and a length. Its storage never
+grows or allocates a heap buffer. A value you put in it may allocate on its
+own. Account for the full array, including tags and padding, when sizing a
+thread stack.
+
+```sweat
+module pending
+@forbid(unsafe)
+use std.collections (FixedStack)
+
+fn main() {
+  var tasks: FixedStack[[Int; 2]] = FixedStack.new()
+  assert tasks.try_push(10) && tasks.try_push(20)
+  let retry = tasks.push_or_return(30) else { panic("expected a full stack") }
+  assert retry == 30 && tasks.is_full()
+  assert tasks.pop() == Option.some(20)
+  assert tasks.try_push(retry)
+  assert tasks.peek() == Option.some(30)
+  tasks.clear()
+  assert tasks.is_empty() && tasks.remaining() == 2usize
+}
+```
+
+`try_push` drops the incoming value on failure. `push_or_return` instead
+returns it in `some` and returns `none` on success. `pop` transfers ownership;
+`peek` reads by value, so move-only items require `pop`. `clear` drops live
+items in reverse push order. At capacity zero the stack is both empty and
+full. Types with effectful destructors require corresponding cleanup effects;
+the current methods support pure cleanup.
+
+## Store a bounded deque inline
+
+In 1.1.7, use `FixedDeque[[T; N]]` for double-ended work with a known
+capacity. It follows the [fixed-capacity rules](#store-a-bounded-stack-inline)
+above and mirrors the growable `Deque` API below: `N` option slots plus a
+head index and a length, wrapping in either direction. Storage never grows
+and allocates nothing; a value stored in it may allocate on its own. Account
+for the full array, including tags and padding, when sizing a thread stack.
+
+```sweat
+module staging
+@forbid(unsafe)
+use std.collections (FixedDeque)
+
+fn main() {
+  var q: FixedDeque[[Int; 3]] = FixedDeque.new()
+  assert q.try_push_back(10) && q.try_push_front(5)
+  assert q.push_back_or_return(20).is_none() && q.is_full()
+  assert q.front() == Option.some(5) && q.back() == Option.some(20)
+  assert q.push_back_or_return(30) == Option.some(30)
+  assert q.pop_front() == Option.some(5) && q.try_push_back(30)
+  assert q.back() == Option.some(30) && q.get(1usize) == Option.some(20)
+  q.clear()
+  assert q.is_empty() && q.remaining() == 3usize
+}
+```
+
+Single pushes come in the same two forms as the stack: `try_push_back` and
+`try_push_front` drop the incoming value on failure, while
+`push_back_or_return` and `push_front_or_return` return the original value
+in `some` and return `none` on success. `pop_front` and `pop_back` transfer
+ownership; `front`, `back` and `get` read by value, so move-only items
+require a pop. `clear` drops live items back-to-front, exactly once each,
+and keeps the capacity, head reset to the first slot. At capacity zero the
+deque is both empty and full, every push is refused, and every pop and read
+returns `none`. Like `FixedStack`, types with effectful destructors require
+corresponding cleanup effects; the current methods support pure cleanup.
+
+Batch appends keep whole-batch refusal separate from partial append:
+
+| Call | Rule | Result |
+|---|---|---|
+| `push_back_all(values)` / `push_front_all(values)` | Whole batch, by move. All of `values` must fit. | The emptied source list on success; the original list, unchanged and undropped, on refusal. |
+| `push_back_upto(ref values)` / `push_front_upto(ref values)` | Partial, by copy. Copies as many leading items as fit. | How many items were copied; the source list is left unchanged. |
+| `can_accept(count)` | Ask first. | Whether a batch of `count` items would fit whole. |
+
+For a front batch, `values[0]` becomes the new front in both forms. The
+partial forms read elements by value, so move-only items cannot use them:
+move a whole batch with `push_back_all` or `push_front_all`, or loop over
+single `push_*_or_return` calls for a partial move. A refused whole batch
+moves nothing and drops nothing, so the returned list still owns every
+rejected resource. Use a channel for communication between threads.
+
+## Store a bounded indexed list inline
+
+In 1.1.7, use `FixedList[[T; N]]` when code addresses elements by index or
+inserts and removes in the middle: focus paths, small command batches and
+layout children. Live elements occupy contiguous slots `[0, len)` in order,
+so an index keeps naming the same element until an insertion or removal
+shifts the tail. Storage never grows and allocates nothing; a value stored
+in it may allocate on its own.
+
+```sweat
+module focus
+@forbid(unsafe)
+use std.collections (FixedList)
+
+fn main() {
+  var path: FixedList[[Int; 4]] = FixedList.new()
+  assert path.try_push(10) && path.try_insert_at(0usize, 5)
+  assert path.insert_at_or_return(1usize, 7).is_none()
+  assert path.get(1usize) == Option.some(7) && path.back() == Option.some(10)
+  assert path.remove_at(0usize) == Option.some(5)
+  assert path.front() == Option.some(7)
+  assert path.replace_at(1usize, 9) == Option.some(10)
+  assert path.pop_back() == Option.some(9)
+  path.clear()
+  assert path.is_empty() && path.remaining() == 4usize
+}
+```
+
+`push_or_return` and `try_push` append at the back, as on `FixedStack`.
+`insert_at_or_return(index, value)` shifts the tail one slot toward the back
+and returns `none`, or returns the original value unchanged when the list
+is full or `index` is past the back; `index == len` appends.
+`try_insert_at` is the dropping form. `remove_at(index)` transfers the
+element to the caller and shifts the tail toward the front, returning
+`none` at or past the back. `replace_at` swaps an element and returns the
+previous one. All shifts move elements with `std.mem.replace`, never copy
+them, so move-only items work with every mutating method; `get`, `front`,
+`back` and `to_list` read by value and reject move-only items at compile
+time. `clear` drops live items back-to-front, exactly once each, and keeps
+the capacity. At capacity zero the list is both empty and full and every
+insertion is refused with its value returned.
+
+Choosing between the bounded containers and the growable deque:
+
+| Container | Addressing | Ends | Indexed insert/remove | Growth |
+|---|---|---|---|---|
+| `FixedList[[T; N]]` | Contiguous `[0, len)` | Back is O(1); front removal shifts | O(n) move shift, order preserved | Refuses whole, returns the value |
+| `FixedDeque[[T; N]]` | Ring buffer, logical index | Both ends O(1) | Not offered; rebuild via `to_list`/`push_back_all` | Refuses whole, returns the value |
+| `Deque[T]` | Ring buffer, logical index | Both ends amortized O(1) | Not offered | Grows, may allocate and copy |
+
+Use `FixedDeque` for queues and double-ended staging, `FixedList` when
+indices are the API, and `Deque` when the bound is not known up front.
+
+## Track enum variants in a set
+
+`EnumSet[E, [U64; W]]` stores which variants of an enum are present, one
+bit per variant, for modifier keys, capability checks and invalidation
+flags. Reflection supplies the variant count, but not variant values, so
+each enum supplies its dense ordinal with one small match through the
+`EnumOrdinal` trait; sparse wire tags stay outside the set and convert to
+ordinals in caller code, so two distinct tags can never collapse onto one
+bit.
+
+```sweat
+module keys
+@forbid(unsafe)
+use std.collections (EnumOrdinal, EnumSet)
+
+pub enum Mod {
+  shift
+  ctrl
+  alt
+}
+impl EnumOrdinal for Mod {
+  fn ordinal(ref self) -> USize {
+    match self {
+      .shift { 0usize }
+      .ctrl { 1usize }
+      .alt { 2usize }
+    }
+  }
+}
+
+fn main() {
+  var held: EnumSet[Mod, [U64; 1]] = EnumSet.new()
+  assert held.variant_count() == 3usize
+  assert held.insert(Mod.ctrl) && held.insert(Mod.shift)
+  assert held.contains(Mod.ctrl) && !held.contains(Mod.alt)
+  assert held.toggle(Mod.alt) && held.len() == 3usize
+  let words = held.to_words()
+  assert words[0usize] == 7u64
+  match EnumSet[Mod, [U64; 1]].from_words(List.from([8u64])) {
+    .none {}
+    .some(_) { panic("unknown bit accepted") }
+  }
+}
+```
+
+Every value method takes this `E`, so inserting a value from another enum
+is a type error. `new()` panics when the word array cannot hold every
+variant. Ordinals at or past `variant_count()` are refused by
+`insert_ord`/`remove_ord` and read as absent by `contains_ord`;
+`insert`/`contains`/`remove` refuse likewise when an `ordinal` impl
+returns an out-of-range value. `union`, `intersect` and `difference`
+return fresh sets; `clear` empties in place. `for_each_ord` visits set
+ordinals in ascending order across word boundaries. `to_words` snapshots
+the words for a wire boundary and `from_words` reloads them, returning
+`none` unchanged when the length differs from the word count or any bit
+at or past the variant count is set. The container allocates nothing.
+
 ## Choose a queue
 
 ```sweat

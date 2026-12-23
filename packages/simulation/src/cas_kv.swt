@@ -1,0 +1,921 @@
+module simulation.cas_kv
+
+use simulation.history (HistoryConfig, HistoryResult)
+use std.rt (to_int, to_u64, to_usize, wrapping_add, wrapping_mul)
+use std.strings (Builder)
+
+// Compare-and-set register and bounded key/value linearizability
+// (SWT-062), extending the FIFO checker in `simulation.history` with
+// the same status taxonomy and result type: `status` is `pass`, `fail`,
+// `incomplete` or `unreachable`; `coverage` is `exhaustive`,
+// `bound_reached`, `sampling` or `unreachable`. The JSON formatters add
+// a `"model"` field (`cas-register` / `bounded-kv`) so a reader can
+// tell exhausted bounds (`incomplete`/`bound_reached`), sampled
+// evidence (`sampling`, which can witness `pass` but never `fail` for
+// histories) and exhaustive verification apart at a glance. Malformed
+// histories are errors (`fails String`), not verdicts, exactly as in
+// the queue checker.
+//
+// Real-time order is the same: A precedes B when `A.respond < B.invoke`
+// (equal times are concurrent); pending operations (`respond = -1`) may
+// take effect or be excluded. The CAS register starts at
+// `CasConfig.initial_value`; a successful CAS requires the current
+// value to equal `expected`, so two successful claims on one version
+// have no linearization. The KV model is bounded by `KvConfig.max_keys`
+// distinct keys: a history naming more keys is `incomplete`/
+// `bound_reached`, never a silent `fail`.
+
+/// One register operation: `cas` (compare-and-set) or `read`.
+pub struct CasOp {
+  pub id: Int
+  pub kind: String
+  pub expected: Int
+  pub new_value: Int
+  pub observed: Int
+  pub success: Bool
+  pub invoke: Int
+  pub respond: Int
+}
+
+/// Build a CAS operation expecting `expected`, installing `new_value`
+/// and reporting whether it succeeded.
+pub fn cas_op(id: Int, expected: Int, new_value: Int, success: Bool, invoke: Int, respond: Int) -> CasOp {
+  CasOp(id: id, kind: "cas", expected: expected, new_value: new_value, observed: 0, success: success, invoke: invoke, respond: respond)
+}
+
+/// Build a register read that observed `value`.
+pub fn read_register_op(id: Int, value: Int, invoke: Int, respond: Int) -> CasOp {
+  CasOp(id: id, kind: "read", expected: 0, new_value: 0, observed: value, success: true, invoke: invoke, respond: respond)
+}
+
+/// Configuration for CAS register checks.
+pub struct CasConfig {
+  pub history: HistoryConfig
+  pub initial_value: Int
+}
+
+impl CasConfig {
+  pub fn defaults() -> CasConfig {
+    CasConfig(history: HistoryConfig.defaults(), initial_value: 0)
+  }
+}
+
+/// One key/value operation: `put`, `get`, `delete` or `cas`.
+pub struct KvOp {
+  pub id: Int
+  pub kind: String
+  pub key: String
+  pub value: Int
+  pub has_value: Bool
+  pub expected_value: Int
+  pub expected_has: Bool
+  pub new_value: Int
+  pub new_has: Bool
+  pub success: Bool
+  pub invoke: Int
+  pub respond: Int
+}
+
+/// Build a `put` of `value` at `key`.
+pub fn put_op(id: Int, key: String, value: Int, invoke: Int, respond: Int) -> KvOp {
+  KvOp(id: id, kind: "put", key: key, value: value, has_value: true,
+    expected_value: 0, expected_has: false, new_value: 0, new_has: false,
+    success: true, invoke: invoke, respond: respond)
+}
+
+/// Build a `get` of `key`; `has_value = false` means it returned absent.
+pub fn get_op(id: Int, key: String, has_value: Bool, value: Int, invoke: Int, respond: Int) -> KvOp {
+  KvOp(id: id, kind: "get", key: key, value: value, has_value: has_value,
+    expected_value: 0, expected_has: false, new_value: 0, new_has: false,
+    success: true, invoke: invoke, respond: respond)
+}
+
+/// Build a `delete` of `key`; `existed` records whether it was present.
+pub fn delete_op(id: Int, key: String, existed: Bool, invoke: Int, respond: Int) -> KvOp {
+  KvOp(id: id, kind: "delete", key: key, value: 0, has_value: existed,
+    expected_value: 0, expected_has: false, new_value: 0, new_has: false,
+    success: true, invoke: invoke, respond: respond)
+}
+
+/// Build a per-key CAS: succeeds (reporting `success = true`) only when
+/// presence/value match (`expected_has`, `expected_value`), then sets
+/// `new_value` (`new_has = true`) or removes the key (`new_has = false`).
+pub fn kv_cas_op(id: Int, key: String, expected_has: Bool, expected_value: Int, new_has: Bool, new_value: Int, success: Bool, invoke: Int, respond: Int) -> KvOp {
+  KvOp(id: id, kind: "cas", key: key, value: 0, has_value: false,
+    expected_value: expected_value, expected_has: expected_has,
+    new_value: new_value, new_has: new_has, success: success, invoke: invoke, respond: respond)
+}
+
+/// Configuration for bounded KV checks.
+pub struct KvConfig {
+  pub history: HistoryConfig
+  pub max_keys: USize
+}
+
+impl KvConfig {
+  pub fn defaults() -> KvConfig {
+    KvConfig(history: HistoryConfig.defaults(), max_keys: 8usize)
+  }
+}
+
+fn reg_completed(ref op: CasOp) -> Bool { op.respond >= 0 }
+
+fn reg_precedes(ref ops: List[CasOp], i: USize, j: USize) -> Bool {
+  ops[i].respond >= 0 && ops[i].respond < ops[j].invoke
+}
+
+fn kv_completed(ref op: KvOp) -> Bool { op.respond >= 0 }
+
+fn kv_precedes(ref ops: List[KvOp], i: USize, j: USize) -> Bool {
+  ops[i].respond >= 0 && ops[i].respond < ops[j].invoke
+}
+
+fn validate_cfg(ref cfg: HistoryConfig) fails String -> Unit {
+  if cfg.max_ops == 0usize { fail "max_ops must be at least 1" }
+  if cfg.max_search_nodes == 0usize { fail "max_search_nodes must be at least 1" }
+  ()
+}
+
+fn validate_reg(ref ops: List[CasOp], ref cfg: CasConfig) fails String -> Unit {
+  validate_cfg(cfg.history)?
+  var i = 0usize
+  while i < ops.len() {
+    let op = ops[i]
+    if op.kind != "cas" && op.kind != "read" { fail "unknown operation kind " + op.kind }
+    if op.respond < -1 { fail "invalid response time for operation {op.id}" }
+    if op.respond >= 0 && op.respond < op.invoke { fail "response before invocation for operation {op.id}" }
+    var j = i + 1usize
+    while j < ops.len() {
+      if ops[j].id == op.id { fail "duplicate operation id {op.id}" }
+      j += 1usize
+    }
+    i += 1usize
+  }
+  ()
+}
+
+fn validate_kv(ref ops: List[KvOp], ref cfg: KvConfig) fails String -> Unit {
+  validate_cfg(cfg.history)?
+  if cfg.max_keys == 0usize { fail "max_keys must be at least 1" }
+  var i = 0usize
+  while i < ops.len() {
+    let op = ops[i]
+    if op.kind != "put" && op.kind != "get" && op.kind != "delete" && op.kind != "cas" {
+      fail "unknown operation kind " + op.kind
+    }
+    if op.key.is_empty() { fail "empty key for operation {op.id}" }
+    if op.respond < -1 { fail "invalid response time for operation {op.id}" }
+    if op.respond >= 0 && op.respond < op.invoke { fail "response before invocation for operation {op.id}" }
+    var j = i + 1usize
+    while j < ops.len() {
+      if ops[j].id == op.id { fail "duplicate operation id {op.id}" }
+      j += 1usize
+    }
+    i += 1usize
+  }
+  ()
+}
+
+fn count_reg_completed(ref ops: List[CasOp]) -> USize {
+  var n = 0usize
+  for op in ops { if reg_completed(op) { n += 1usize } }
+  n
+}
+
+fn count_kv_completed(ref ops: List[KvOp]) -> USize {
+  var n = 0usize
+  for op in ops { if kv_completed(op) { n += 1usize } }
+  n
+}
+
+fn distinct_keys(ref ops: List[KvOp]) -> USize {
+  var seen: Map[String, U8] = Map.empty()
+  var n = 0usize
+  for op in ops {
+    if !seen.contains(op.key) {
+      seen.set(op.key, 1u8)
+      n += 1usize
+    }
+  }
+  n
+}
+
+fn reg_result(status: String, coverage: String, mode: String, ref ops: List[CasOp], nodes: USize, linearization: List[Int], message: String) -> HistoryResult {
+  let completed = count_reg_completed(ops)
+  HistoryResult(status: status, coverage: coverage, search_mode: mode,
+    linearizable: status == "pass", linearization: linearization, search_nodes: nodes,
+    ops_considered: ops.len(), completed_ops: completed,
+    pending_ops: ops.len() - completed, message: message)
+}
+
+fn kv_result(status: String, coverage: String, mode: String, ref ops: List[KvOp], nodes: USize, linearization: List[Int], message: String) -> HistoryResult {
+  let completed = count_kv_completed(ops)
+  HistoryResult(status: status, coverage: coverage, search_mode: mode,
+    linearizable: status == "pass", linearization: linearization, search_nodes: nodes,
+    ops_considered: ops.len(), completed_ops: completed,
+    pending_ops: ops.len() - completed, message: message)
+}
+
+// --- CAS register search ---
+
+struct RegSearch {
+  ops: List[CasOp]
+  used: List[Bool]
+  excluded: List[Bool]
+  current: Int
+  order: List[Int]
+  nodes: USize
+  budget: USize
+  dead: Map[String, U8]
+  aborted: Bool
+}
+
+fn reg_eligible(ref st: RegSearch, idx: USize) -> Bool {
+  if st.used[idx] || st.excluded[idx] { return false }
+  var k = 0usize
+  while k < st.ops.len() {
+    if reg_completed(st.ops[k]) && reg_precedes(st.ops, k, idx) && !st.used[k] { return false }
+    k += 1usize
+  }
+  true
+}
+
+fn reg_all_used(ref st: RegSearch) -> Bool {
+  var k = 0usize
+  while k < st.ops.len() {
+    if reg_completed(st.ops[k]) && !st.used[k] { return false }
+    k += 1usize
+  }
+  true
+}
+
+fn try_apply_reg(ref op: CasOp, current: Int) -> Option[Int] {
+  if op.kind == "read" {
+    if op.observed == current { Option.some(current) } else { Option.none }
+  } else if current == op.expected {
+    if op.success { Option.some(op.new_value) } else { Option.none }
+  } else if op.success {
+    Option.none
+  } else {
+    Option.some(current)
+  }
+}
+
+fn reg_memo_key(ref st: RegSearch) -> String {
+  var key = ""
+  var i = 0usize
+  while i < st.ops.len() {
+    key = key + (st.used[i] ? "1": "0")
+    i += 1usize
+  }
+  key = key + "|"
+  i = 0usize
+  while i < st.ops.len() {
+    key = key + (st.excluded[i] ? "1": "0")
+    i += 1usize
+  }
+  key + "|{st.current}"
+}
+
+fn reg_search(inout st: RegSearch) -> Bool {
+  if st.aborted { return false }
+  st.nodes += 1usize
+  if st.nodes > st.budget { st.aborted = true; return false }
+  if reg_all_used(st) { return true }
+  let key = reg_memo_key(st)
+  if st.dead.contains(key) { return false }
+  var idx = 0usize
+  while idx < st.ops.len() {
+    if reg_eligible(st, idx) {
+      let op = st.ops[idx]
+      match try_apply_reg(op, st.current) {
+        .some(next) {
+          let saved = st.current
+          let saved_order = st.order
+          st.used[idx] = true
+          st.current = next
+          (inout st.order).push(op.id)
+          if reg_search(inout st) { return true }
+          st.used[idx] = false
+          st.current = saved
+          st.order = saved_order
+          if st.aborted { return false }
+        }
+        .none {}
+      }
+      if !reg_completed(op) {
+        let saved_order = st.order
+        st.excluded[idx] = true
+        if reg_search(inout st) { return true }
+        st.excluded[idx] = false
+        st.order = saved_order
+        if st.aborted { return false }
+      }
+    }
+    idx += 1usize
+  }
+  (inout st.dead).set(key, 1u8)
+  false
+}
+
+fn reg_new_search(ref ops: List[CasOp], ref cfg: CasConfig) -> RegSearch {
+  RegSearch(ops: ops, used: List.filled(ops.len(), false),
+    excluded: List.filled(ops.len(), false), current: cfg.initial_value,
+    order: List.empty(), nodes: 0usize, budget: cfg.history.max_search_nodes,
+    dead: Map.empty(), aborted: false)
+}
+
+/// Exhaustive (bounded) backtracking check of a CAS register history.
+pub fn check_cas_history(ref ops: List[CasOp], ref cfg: CasConfig) fails String -> HistoryResult {
+  validate_reg(ops, cfg)?
+  if ops.len() > cfg.history.max_ops {
+    return reg_result("incomplete", "bound_reached", "bounded", ops, 0usize, List.empty(),
+      "{ops.len()} operations exceed max_ops {cfg.history.max_ops}")
+  }
+  if count_reg_completed(ops) == 0usize {
+    return reg_result("unreachable", "unreachable", "exhaustive", ops, 0usize, List.empty(),
+      "no completed operations; the history cannot witness linearizability")
+  }
+  var st = reg_new_search(ops, cfg)
+  if reg_search(inout st) {
+    return reg_result("pass", "exhaustive", "exhaustive", ops, st.nodes, st.order,
+      "a linearization respects real-time order and CAS register semantics")
+  }
+  if st.aborted {
+    return reg_result("incomplete", "bound_reached", "bounded", ops, st.nodes, List.empty(),
+      "search exceeded max_search_nodes {cfg.history.max_search_nodes}")
+  }
+  reg_result("fail", "exhaustive", "exhaustive", ops, st.nodes, List.empty(),
+    "no linearization respects real-time order and CAS register semantics")
+}
+
+fn pick_index(inout rng: U64, width: USize) -> USize {
+  rng = wrapping_add(wrapping_mul(rng, 6364136223846793005u64), 1442695040888963407u64)
+  if width == 0usize { return 0usize }
+  to_usize((rng >> 33u64) % to_u64(width))
+}
+
+/// Seeded greedy sampling for CAS register histories: a completed
+/// attempt is a sound `pass`; exhausting attempts is `incomplete`/
+/// `sampling`, never `fail`.
+pub fn check_cas_history_sampled(ref ops: List[CasOp], ref cfg: CasConfig) fails String -> HistoryResult {
+  validate_reg(ops, cfg)?
+  if ops.len() > cfg.history.max_ops {
+    return reg_result("incomplete", "bound_reached", "sampling", ops, 0usize, List.empty(),
+      "{ops.len()} operations exceed max_ops {cfg.history.max_ops}")
+  }
+  if count_reg_completed(ops) == 0usize {
+    return reg_result("unreachable", "unreachable", "sampling", ops, 0usize, List.empty(),
+      "no completed operations; the history cannot witness linearizability")
+  }
+  if cfg.history.samples == 0usize {
+    return reg_result("incomplete", "sampling", "sampling", ops, 0usize, List.empty(),
+      "no samples requested")
+  }
+  var rng = cfg.history.seed
+  if rng == 0u64 { rng = 1u64 }
+  var picks = 0usize
+  var attempt = 0usize
+  while attempt < cfg.history.samples {
+    attempt += 1usize
+    var st = reg_new_search(ops, cfg)
+    var failed = false
+    var guard = 4usize * ops.len() + 4usize
+    while !failed && guard > 0usize {
+      guard -= 1usize
+      if reg_all_used(st) { break }
+      var candidates: List[USize] = List.empty()
+      var idx = 0usize
+      while idx < ops.len() {
+        if reg_eligible(st, idx) { (inout candidates).push(idx) }
+        idx += 1usize
+      }
+      if candidates.is_empty() { failed = true; continue }
+      picks += 1usize
+      let chosen = candidates[pick_index(inout rng, candidates.len())]
+      let op = ops[chosen]
+      if !reg_completed(op) && pick_index(inout rng, 2usize) == 0usize {
+        st.excluded[chosen] = true
+        continue
+      }
+      match try_apply_reg(op, st.current) {
+        .some(next) {
+          st.used[chosen] = true
+          st.current = next
+          (inout st.order).push(op.id)
+        }
+        .none {
+          if !reg_completed(op) { st.excluded[chosen] = true } else { failed = true }
+        }
+      }
+    }
+    if !failed && reg_all_used(st) {
+      return reg_result("pass", "sampling", "sampling", ops, picks, st.order,
+        "a sampled attempt found a linearization")
+    }
+  }
+  reg_result("incomplete", "sampling", "sampling", ops, picks, List.empty(),
+    "no sampled attempt found a linearization in {cfg.history.samples} attempts; sampling proves nothing")
+}
+
+// --- Bounded KV search ---
+
+struct KvEntry {
+  key: String
+  value: Int
+}
+
+struct KvSearch {
+  ops: List[KvOp]
+  used: List[Bool]
+  excluded: List[Bool]
+  entries: List[KvEntry]
+  order: List[Int]
+  nodes: USize
+  budget: USize
+  dead: Map[String, U8]
+  aborted: Bool
+}
+
+fn kv_eligible(ref st: KvSearch, idx: USize) -> Bool {
+  if st.used[idx] || st.excluded[idx] { return false }
+  var k = 0usize
+  while k < st.ops.len() {
+    if kv_completed(st.ops[k]) && kv_precedes(st.ops, k, idx) && !st.used[k] { return false }
+    k += 1usize
+  }
+  true
+}
+
+fn kv_all_used(ref st: KvSearch) -> Bool {
+  var k = 0usize
+  while k < st.ops.len() {
+    if kv_completed(st.ops[k]) && !st.used[k] { return false }
+    k += 1usize
+  }
+  true
+}
+
+fn kv_find(ref entries: List[KvEntry], key: String) -> Int {
+  var i = 0usize
+  while i < entries.len() {
+    if entries[i].key == key { return to_int(i) }
+    i += 1usize
+  }
+  -1
+}
+
+fn kv_put(ref entries: List[KvEntry], key: String, value: Int) -> List[KvEntry] {
+  var next: List[KvEntry] = List.empty()
+  var placed = false
+  var i = 0usize
+  while i < entries.len() {
+    let e = entries[i]
+    if e.key == key {
+      (inout next).push(KvEntry(key: key, value: value))
+      placed = true
+    } else if e.key > key && !placed {
+      (inout next).push(KvEntry(key: key, value: value))
+      (inout next).push(e)
+      placed = true
+    } else {
+      (inout next).push(e)
+    }
+    i += 1usize
+  }
+  if !placed { (inout next).push(KvEntry(key: key, value: value)) }
+  next
+}
+
+fn kv_remove(ref entries: List[KvEntry], key: String) -> List[KvEntry] {
+  var next: List[KvEntry] = List.empty()
+  var i = 0usize
+  while i < entries.len() {
+    if entries[i].key != key { (inout next).push(entries[i]) }
+    i += 1usize
+  }
+  next
+}
+
+fn try_apply_kv(ref op: KvOp, ref entries: List[KvEntry]) -> Option[List[KvEntry]] {
+  let at = kv_find(entries, op.key)
+  let present = at >= 0
+  if op.kind == "put" {
+    Option.some(kv_put(entries, op.key, op.value))
+  } else if op.kind == "get" {
+    if present {
+      if op.has_value && entries[to_usize(at)].value == op.value {
+        Option.some(entries)
+      } else {
+        Option.none
+      }
+    } else if op.has_value {
+      Option.none
+    } else {
+      Option.some(entries)
+    }
+  } else if op.kind == "delete" {
+    if op.has_value == present {
+      if present { Option.some(kv_remove(entries, op.key)) } else { Option.some(entries) }
+    } else {
+      Option.none
+    }
+  } else if op.kind == "cas" {
+    let value_matches = !op.expected_has || entries[to_usize(at)].value == op.expected_value
+    let matches = present == op.expected_has && value_matches
+    if matches {
+      if !op.success {
+        Option.none
+      } else if op.new_has {
+        Option.some(kv_put(entries, op.key, op.new_value))
+      } else {
+        Option.some(kv_remove(entries, op.key))
+      }
+    } else if op.success {
+      Option.none
+    } else {
+      Option.some(entries)
+    }
+  } else {
+    Option.none
+  }
+}
+
+fn kv_memo_key(ref st: KvSearch) -> String {
+  var key = ""
+  var i = 0usize
+  while i < st.ops.len() {
+    key = key + (st.used[i] ? "1": "0")
+    i += 1usize
+  }
+  key = key + "|"
+  i = 0usize
+  while i < st.ops.len() {
+    key = key + (st.excluded[i] ? "1": "0")
+    i += 1usize
+  }
+  key = key + "|"
+  i = 0usize
+  while i < st.entries.len() {
+    if i > 0usize { key = key + "," }
+    key = key + st.entries[i].key + "=" + "{st.entries[i].value}"
+    i += 1usize
+  }
+  key
+}
+
+fn kv_search(inout st: KvSearch) -> Bool {
+  if st.aborted { return false }
+  st.nodes += 1usize
+  if st.nodes > st.budget { st.aborted = true; return false }
+  if kv_all_used(st) { return true }
+  let key = kv_memo_key(st)
+  if st.dead.contains(key) { return false }
+  var idx = 0usize
+  while idx < st.ops.len() {
+    if kv_eligible(st, idx) {
+      let op = st.ops[idx]
+      match try_apply_kv(op, st.entries) {
+        .some(next_entries) {
+          let saved_entries = st.entries
+          let saved_order = st.order
+          st.used[idx] = true
+          st.entries = next_entries
+          (inout st.order).push(op.id)
+          if kv_search(inout st) { return true }
+          st.used[idx] = false
+          st.entries = saved_entries
+          st.order = saved_order
+          if st.aborted { return false }
+        }
+        .none {}
+      }
+      if !kv_completed(op) {
+        let saved_order = st.order
+        st.excluded[idx] = true
+        if kv_search(inout st) { return true }
+        st.excluded[idx] = false
+        st.order = saved_order
+        if st.aborted { return false }
+      }
+    }
+    idx += 1usize
+  }
+  (inout st.dead).set(key, 1u8)
+  false
+}
+
+fn kv_new_search(ref ops: List[KvOp], ref cfg: KvConfig) -> KvSearch {
+  KvSearch(ops: ops, used: List.filled(ops.len(), false),
+    excluded: List.filled(ops.len(), false), entries: List.empty(),
+    order: List.empty(), nodes: 0usize, budget: cfg.history.max_search_nodes,
+    dead: Map.empty(), aborted: false)
+}
+
+/// Exhaustive (bounded) backtracking check of a bounded KV history.
+pub fn check_kv_history(ref ops: List[KvOp], ref cfg: KvConfig) fails String -> HistoryResult {
+  validate_kv(ops, cfg)?
+  if ops.len() > cfg.history.max_ops {
+    return kv_result("incomplete", "bound_reached", "bounded", ops, 0usize, List.empty(),
+      "{ops.len()} operations exceed max_ops {cfg.history.max_ops}")
+  }
+  let keys = distinct_keys(ops)
+  if keys > cfg.max_keys {
+    return kv_result("incomplete", "bound_reached", "bounded", ops, 0usize, List.empty(),
+      "{keys} distinct keys exceed max_keys {cfg.max_keys}")
+  }
+  if count_kv_completed(ops) == 0usize {
+    return kv_result("unreachable", "unreachable", "exhaustive", ops, 0usize, List.empty(),
+      "no completed operations; the history cannot witness linearizability")
+  }
+  var st = kv_new_search(ops, cfg)
+  if kv_search(inout st) {
+    return kv_result("pass", "exhaustive", "exhaustive", ops, st.nodes, st.order,
+      "a linearization respects real-time order and bounded KV semantics")
+  }
+  if st.aborted {
+    return kv_result("incomplete", "bound_reached", "bounded", ops, st.nodes, List.empty(),
+      "search exceeded max_search_nodes {cfg.history.max_search_nodes}")
+  }
+  kv_result("fail", "exhaustive", "exhaustive", ops, st.nodes, List.empty(),
+    "no linearization respects real-time order and bounded KV semantics")
+}
+
+/// Seeded greedy sampling for KV histories: a completed attempt is a
+/// sound `pass`; exhausting attempts is `incomplete`/`sampling`, never
+/// `fail`.
+pub fn check_kv_history_sampled(ref ops: List[KvOp], ref cfg: KvConfig) fails String -> HistoryResult {
+  validate_kv(ops, cfg)?
+  if ops.len() > cfg.history.max_ops {
+    return kv_result("incomplete", "bound_reached", "sampling", ops, 0usize, List.empty(),
+      "{ops.len()} operations exceed max_ops {cfg.history.max_ops}")
+  }
+  let keys = distinct_keys(ops)
+  if keys > cfg.max_keys {
+    return kv_result("incomplete", "bound_reached", "sampling", ops, 0usize, List.empty(),
+      "{keys} distinct keys exceed max_keys {cfg.max_keys}")
+  }
+  if count_kv_completed(ops) == 0usize {
+    return kv_result("unreachable", "unreachable", "sampling", ops, 0usize, List.empty(),
+      "no completed operations; the history cannot witness linearizability")
+  }
+  if cfg.history.samples == 0usize {
+    return kv_result("incomplete", "sampling", "sampling", ops, 0usize, List.empty(),
+      "no samples requested")
+  }
+  var rng = cfg.history.seed
+  if rng == 0u64 { rng = 1u64 }
+  var picks = 0usize
+  var attempt = 0usize
+  while attempt < cfg.history.samples {
+    attempt += 1usize
+    var st = kv_new_search(ops, cfg)
+    var failed = false
+    var guard = 4usize * ops.len() + 4usize
+    while !failed && guard > 0usize {
+      guard -= 1usize
+      if kv_all_used(st) { break }
+      var candidates: List[USize] = List.empty()
+      var idx = 0usize
+      while idx < ops.len() {
+        if kv_eligible(st, idx) { (inout candidates).push(idx) }
+        idx += 1usize
+      }
+      if candidates.is_empty() { failed = true; continue }
+      picks += 1usize
+      let chosen = candidates[pick_index(inout rng, candidates.len())]
+      let op = ops[chosen]
+      if !kv_completed(op) && pick_index(inout rng, 2usize) == 0usize {
+        st.excluded[chosen] = true
+        continue
+      }
+      match try_apply_kv(op, st.entries) {
+        .some(next_entries) {
+          st.used[chosen] = true
+          st.entries = next_entries
+          (inout st.order).push(op.id)
+        }
+        .none {
+          if !kv_completed(op) { st.excluded[chosen] = true } else { failed = true }
+        }
+      }
+    }
+    if !failed && kv_all_used(st) {
+      return kv_result("pass", "sampling", "sampling", ops, picks, st.order,
+        "a sampled attempt found a linearization")
+    }
+  }
+  kv_result("incomplete", "sampling", "sampling", ops, picks, List.empty(),
+    "no sampled attempt found a linearization in {cfg.history.samples} attempts; sampling proves nothing")
+}
+
+// --- JSON ---
+
+fn format_model_json(ref res: HistoryResult, name: String, model: String) -> String {
+  var lin = Builder.new()
+  var i = 0usize
+  while i < res.linearization.len() {
+    if i > 0usize { lin.push_str(",") }
+    lin.push_str("{res.linearization[i]}")
+    i += 1usize
+  }
+  ("{\"operation\":\"linearizability\",\"model\":" + model.json_quote() +
+    ",\"testId\":" + name.json_quote() +
+    ",\"status\":" + res.status.json_quote() +
+    ",\"coverage\":" + res.coverage.json_quote() +
+    ",\"searchMode\":" + res.search_mode.json_quote() +
+    ",\"linearizable\":" + String.from_bool(res.linearizable) +
+    ",\"linearization\":[" + lin.as_string() + "]" +
+    ",\"searchNodes\":" + "{res.search_nodes}" +
+    ",\"opsConsidered\":" + "{res.ops_considered}" +
+    ",\"completedOps\":" + "{res.completed_ops}" +
+    ",\"pendingOps\":" + "{res.pending_ops}" +
+    ",\"message\":" + res.message.json_quote() + "}")
+}
+
+/// Format a CAS register outcome as one JSON object, tagged
+/// `"model":"cas-register"` and carrying the same
+/// status/coverage/searchMode fields as the queue checker.
+pub fn format_cas_json(ref res: HistoryResult, name: String) -> String {
+  format_model_json(res, name, "cas-register")
+}
+
+/// Format a bounded KV outcome as one JSON object, tagged
+/// `"model":"bounded-kv"` with the same status/coverage/searchMode
+/// fields as the queue checker.
+pub fn format_kv_json(ref res: HistoryResult, name: String) -> String {
+  format_model_json(res, name, "bounded-kv")
+}
+
+// --- Inline unit tests ---
+
+test "cas history accepts a claim and an overlapping stale read" {
+  let cfg = CasConfig.defaults()
+  var ops: List[CasOp] = List.empty()
+  (inout ops).push(cas_op(1, 0, 1, true, 0, 10))
+  (inout ops).push(read_register_op(2, 0, 1, 2))
+  (inout ops).push(read_register_op(3, 1, 11, 12))
+  let ok = check_cas_history(ops, cfg) else panic("cas check failed")
+  assert ok.status == "pass" && ok.coverage == "exhaustive" && ok.linearizable
+  assert ok.linearization.len() == 3usize && ok.linearization[0] == 2 && ok.linearization[1] == 1
+
+  var refused: List[CasOp] = List.empty()
+  (inout refused).push(cas_op(1, 5, 9, false, 0, 1))
+  let ok_refused = check_cas_history(refused, cfg) else panic("refused cas check failed")
+  assert ok_refused.status == "pass"
+}
+
+test "cas history rejects two successful claims on one version" {
+  let cfg = CasConfig.defaults()
+  var seq: List[CasOp] = List.empty()
+  (inout seq).push(cas_op(1, 0, 1, true, 0, 1))
+  (inout seq).push(cas_op(2, 0, 2, true, 2, 3))
+  let bad_seq = check_cas_history(seq, cfg) else panic("sequential cas check failed")
+  assert bad_seq.status == "fail" && bad_seq.coverage == "exhaustive" && !bad_seq.linearizable
+
+  var over: List[CasOp] = List.empty()
+  (inout over).push(cas_op(1, 0, 1, true, 0, 10))
+  (inout over).push(cas_op(2, 0, 2, true, 1, 11))
+  let bad_over = check_cas_history(over, cfg) else panic("overlap cas check failed")
+  assert bad_over.status == "fail"
+
+  var lying: List[CasOp] = List.empty()
+  (inout lying).push(cas_op(1, 0, 1, false, 0, 1))
+  let bad_lying = check_cas_history(lying, cfg) else panic("lying cas check failed")
+  assert bad_lying.status == "fail"
+}
+
+test "cas history distinguishes bounds sampling and unreachable in JSON" {
+  let cfg = CasConfig.defaults()
+  var over: List[CasOp] = List.empty()
+  (inout over).push(cas_op(1, 0, 1, true, 0, 10))
+  (inout over).push(cas_op(2, 0, 2, true, 1, 11))
+
+  var tiny = CasConfig.defaults()
+  tiny.history.max_search_nodes = 1usize
+  let bound = check_cas_history(over, tiny) else panic("bounded cas check failed")
+  assert bound.status == "incomplete" && bound.coverage == "bound_reached"
+  let bound_js = format_cas_json(bound, "cas-double-claim")
+  assert bound_js.contains("\"model\":\"cas-register\"")
+  assert bound_js.contains("\"status\":\"incomplete\"") && bound_js.contains("\"coverage\":\"bound_reached\"")
+
+  let sampled = check_cas_history_sampled(over, cfg) else panic("sampled cas check failed")
+  assert sampled.status == "incomplete" && sampled.coverage == "sampling"
+  let sampled_js = format_cas_json(sampled, "cas-double-claim")
+  assert sampled_js.contains("\"coverage\":\"sampling\"")
+
+  var seq: List[CasOp] = List.empty()
+  (inout seq).push(cas_op(1, 0, 1, true, 0, 1))
+  (inout seq).push(read_register_op(2, 1, 2, 3))
+  let ok_sampled = check_cas_history_sampled(seq, cfg) else panic("sampled valid cas check failed")
+  assert ok_sampled.status == "pass" && ok_sampled.coverage == "sampling"
+
+  var pend: List[CasOp] = List.empty()
+  (inout pend).push(cas_op(1, 0, 1, true, 0, -1))
+  let gone = check_cas_history(pend, cfg) else panic("pending cas check failed")
+  assert gone.status == "unreachable" && gone.coverage == "unreachable"
+}
+
+test "cas history malformed inputs are errors, not verdicts" {
+  let cfg = CasConfig.defaults()
+  var dup: List[CasOp] = List.empty()
+  (inout dup).push(cas_op(1, 0, 1, true, 0, 1))
+  (inout dup).push(cas_op(1, 1, 2, true, 2, 3))
+  assert check_cas_history(dup, cfg).is_err()
+  var inverted: List[CasOp] = List.empty()
+  (inout inverted).push(cas_op(1, 0, 1, true, 5, 2))
+  assert check_cas_history(inverted, cfg).is_err()
+  var unknown: List[CasOp] = List.empty()
+  (inout unknown).push(CasOp(id: 1, kind: "swap", expected: 0, new_value: 1, observed: 0, success: true, invoke: 0, respond: 1))
+  assert check_cas_history(unknown, cfg).is_err()
+}
+
+test "kv history accepts put get delete and a valid overlapping claim" {
+  let cfg = KvConfig.defaults()
+  var ops: List[KvOp] = List.empty()
+  (inout ops).push(put_op(1, "a", 7, 0, 1))
+  (inout ops).push(get_op(2, "a", true, 7, 2, 3))
+  (inout ops).push(delete_op(3, "a", true, 4, 5))
+  (inout ops).push(get_op(4, "a", false, 0, 6, 7))
+  let ok = check_kv_history(ops, cfg) else panic("kv check failed")
+  assert ok.status == "pass" && ok.coverage == "exhaustive" && ok.linearizable
+
+  var over: List[KvOp] = List.empty()
+  (inout over).push(kv_cas_op(1, "k", false, 0, true, 1, true, 0, 10))
+  (inout over).push(get_op(2, "k", false, 0, 1, 2))
+  let ok_over = check_kv_history(over, cfg) else panic("kv overlap check failed")
+  assert ok_over.status == "pass" && ok_over.linearization[0] == 2
+}
+
+test "kv history rejects impossible reads and double claims" {
+  let cfg = KvConfig.defaults()
+  var ghost: List[KvOp] = List.empty()
+  (inout ghost).push(get_op(1, "a", true, 7, 0, 1))
+  let bad_ghost = check_kv_history(ghost, cfg) else panic("ghost kv check failed")
+  assert bad_ghost.status == "fail" && bad_ghost.coverage == "exhaustive"
+
+  var claims: List[KvOp] = List.empty()
+  (inout claims).push(kv_cas_op(1, "k", false, 0, true, 1, true, 0, 1))
+  (inout claims).push(kv_cas_op(2, "k", false, 0, true, 2, true, 2, 3))
+  let bad_claims = check_kv_history(claims, cfg) else panic("kv claims check failed")
+  assert bad_claims.status == "fail"
+
+  var twice: List[KvOp] = List.empty()
+  (inout twice).push(put_op(1, "a", 7, 0, 1))
+  (inout twice).push(delete_op(2, "a", true, 2, 3))
+  (inout twice).push(delete_op(3, "a", true, 4, 5))
+  let bad_twice = check_kv_history(twice, cfg) else panic("kv delete check failed")
+  assert bad_twice.status == "fail"
+}
+
+test "kv history distinguishes key bounds search bounds and sampling in JSON" {
+  var cfg = KvConfig.defaults()
+  cfg.max_keys = 1usize
+  var wide: List[KvOp] = List.empty()
+  (inout wide).push(put_op(1, "a", 1, 0, 1))
+  (inout wide).push(put_op(2, "b", 2, 2, 3))
+  let key_bound = check_kv_history(wide, cfg) else panic("key-bound kv check failed")
+  assert key_bound.status == "incomplete" && key_bound.coverage == "bound_reached"
+  let key_js = format_kv_json(key_bound, "kv-wide")
+  assert key_js.contains("\"model\":\"bounded-kv\"") && key_js.contains("\"coverage\":\"bound_reached\"")
+
+  let cfg2 = KvConfig.defaults()
+  var claims: List[KvOp] = List.empty()
+  (inout claims).push(kv_cas_op(1, "k", false, 0, true, 1, true, 0, 10))
+  (inout claims).push(kv_cas_op(2, "k", false, 0, true, 2, true, 1, 11))
+  var tiny = KvConfig.defaults()
+  tiny.history.max_search_nodes = 1usize
+  let bound = check_kv_history(claims, tiny) else panic("bounded kv check failed")
+  assert bound.status == "incomplete" && bound.coverage == "bound_reached"
+
+  let sampled = check_kv_history_sampled(claims, cfg2) else panic("sampled kv check failed")
+  assert sampled.status == "incomplete" && sampled.coverage == "sampling"
+  assert format_kv_json(sampled, "kv-claims").contains("\"coverage\":\"sampling\"")
+
+  var seq: List[KvOp] = List.empty()
+  (inout seq).push(put_op(1, "a", 7, 0, 1))
+  (inout seq).push(get_op(2, "a", true, 7, 2, 3))
+  let ok_sampled = check_kv_history_sampled(seq, cfg2) else panic("sampled valid kv check failed")
+  assert ok_sampled.status == "pass" && ok_sampled.coverage == "sampling"
+
+  var pend: List[KvOp] = List.empty()
+  (inout pend).push(put_op(1, "a", 7, 0, -1))
+  let gone = check_kv_history(pend, cfg2) else panic("pending kv check failed")
+  assert gone.status == "unreachable" && gone.coverage == "unreachable"
+}
+
+test "kv history malformed inputs are errors, not verdicts" {
+  let cfg = KvConfig.defaults()
+  var empty_key: List[KvOp] = List.empty()
+  (inout empty_key).push(put_op(1, "", 7, 0, 1))
+  assert check_kv_history(empty_key, cfg).is_err()
+  var dup: List[KvOp] = List.empty()
+  (inout dup).push(put_op(1, "a", 7, 0, 1))
+  (inout dup).push(get_op(1, "a", true, 7, 2, 3))
+  assert check_kv_history(dup, cfg).is_err()
+  var unknown: List[KvOp] = List.empty()
+  (inout unknown).push(KvOp(id: 1, kind: "rmw", key: "a", value: 0, has_value: true,
+      expected_value: 0, expected_has: false, new_value: 0, new_has: false,
+      success: true, invoke: 0, respond: 1))
+  assert check_kv_history(unknown, cfg).is_err()
+}

@@ -1,0 +1,625 @@
+module settings.main
+
+use std.env (args)
+use std.io (println)
+use std.proc (exit)
+use std.fs (read_to_string)
+use std.font (Font)
+use std.time (monotonic_ms)
+use std.rt (to_usize)
+use sweat_ui.text (TextEngine, CaretPos, AFFINITY_LEADING)
+use sweat_ui.edit (TextField, ImeRect)
+use sweat_ui.desktop (DesktopWindow)
+use sweat_ui.atspi (AtspiProvider)
+use sweat_ui.desktop_input (desktop_events, keycode_to_action, DESKTOP_EV_BLUR, DESKTOP_EV_FOCUS, DESKTOP_EV_IME, DESKTOP_EV_KEY)
+use sweat_ui.color (Theme)
+use sweat_ui.work (Work)
+use sweat_ui.runner (Runner, RunnerConfig, advance, dispatch, present_frame)
+use sweat_ui.accessibility (AccessPublisher, AccessRequest, audit_access, LIVE_ASSERTIVE)
+use sweat_ui.edit_ime (ImeEvent, ime_spliced_text, ime_cursor_pos, ime_cancel)
+use sweat_ui.inspect (ScenarioRecorder, InspectPolicy, InspectEvent)
+use sweat_ui.input (ACT_CANCEL, ACT_SUBMIT, ACT_COPY, ACT_CUT, ACT_PASTE, KEY_TAB, KEY_ENTER, MOD_SHIFT, PTR_BUTTON_LEFT)
+use sweat_ui.wayland_clipboard (ClipCopy)
+use sweat_ui.router (UiEvent, ev_key_down, ev_text, route_event)
+use settings.model (Settings, Msg, update, action, FIRST, FILTER, SAVE, SORT, EDIT, CANCEL, DIALOG)
+use settings.view (view, metadata, assist)
+use settings.console (interactive)
+
+// Headless and interactive hosts drive the same reducer. Keep service
+// replies outside the model: a stale reply cannot save a newer edit.
+resource struct Session {
+  runner: Runner[Settings, Msg]
+  work: Work[Msg]
+  access: AccessPublisher
+  errors: USize
+  now: U64
+  recording: Bool
+  trace: ScenarioRecorder
+  // In-flight Wayland paste (desktop host only): the gesture's
+  // field, dialog instance and document revision, rechecked when
+  // the asynchronous result arrives so a late paste can never land
+  // in a different field, a reopened dialog or an edited document.
+  paste_active: Bool
+  paste_target: U32
+  paste_editing: U32
+  paste_version: U64
+}
+
+impl Session {
+  fn new() io -> Session {
+    let runner: Runner[Settings, Msg] = Runner.headless("Workspace settings", 688i32, 532i32,
+      Theme.dark(), Settings.new(), RunnerConfig.standard())
+    var policy = InspectPolicy.standard()
+    policy.sensitive_keys = [FILTER, EDIT, FIRST + 1003u32, FIRST + 1004u32]
+    Session(runner: runner, work: Work.new(3usize), access: AccessPublisher.new(1u32),
+      errors: 0usize, now: 0u64, recording: false, trace: ScenarioRecorder.new(policy),
+      paste_active: false, paste_target: 0u32, paste_editing: 0u32, paste_version: 0u64)
+  }
+
+  // The one text field clipboard gestures may act on right now:
+  // the modal editor while the dialog is open, else the filter.
+  // Buttons (Save/Cancel/Sort/rows) are never clipboard targets.
+  fn clip_target(ref self) -> U32 {
+    let focus = self.runner.app.ctx.input.focused_id
+    if self.runner.model.editing != 0u32 {
+      if focus == EDIT { return EDIT }
+    } else if focus == FILTER {
+      return FILTER
+    }
+    0u32
+  }
+
+  fn clip_version(ref self, target: U32) -> U64 {
+    if target == EDIT { return self.runner.model.editor.doc.version() }
+    if target == FILTER { return self.runner.model.filter.doc.version() }
+    0u64
+  }
+
+  fn clip_secret(ref self, target: U32) -> Bool {
+    if target == EDIT { return self.runner.model.editor.secret }
+    if target == FILTER { return self.runner.model.filter.secret }
+    true
+  }
+
+  fn clip_composing(ref self, target: U32) -> Bool {
+    if target == EDIT { return self.runner.model.editor.ime.active }
+    if target == FILTER { return self.runner.model.filter.ime.active }
+    true
+  }
+
+  fn clip_clear_paste(inout self) -> Unit {
+    self.paste_active = false
+    self.paste_target = 0u32
+    self.paste_editing = 0u32
+    self.paste_version = 0u64
+  }
+
+  // A late paste is delivered only while every fact captured at
+  // the gesture still holds: keyboard focus on the window, same
+  // focused field, same dialog instance, same document revision,
+  // no IME composition, not saving, and the field not secret.
+  fn clip_paste_valid(inout self, inout window: DesktopWindow, active: Bool) -> Bool {
+    if !self.paste_active || !active || !window.clipboard_focused() { return false }
+    if self.clip_target() != self.paste_target { return false }
+    if self.runner.model.editing != self.paste_editing { return false }
+    if self.paste_editing != 0u32 && self.runner.model.saving { return false }
+    if self.clip_secret(self.paste_target) { return false }
+    if self.clip_composing(self.paste_target) { return false }
+    self.clip_version(self.paste_target) == self.paste_version
+  }
+
+  // Ctrl+C / Ctrl+X for the focused field, through the secret-safe
+  // DesktopWindow field helpers only (never clipboard_copy_text on
+  // a field value). Returns true when a text field consumed the
+  // gesture; mutated reports a cut that changed the document.
+  fn clip_copy_cut(inout self, inout window: DesktopWindow, cut: Bool) io fails IoError -> (Bool, Bool) {
+    let target = self.clip_target()
+    if target == 0u32 { return (false, false) }
+    var status = ClipCopy.no_selection
+    if cut {
+      if target == EDIT {
+        status = window.clipboard_cut_field(inout self.runner.model.editor, window.gesture_serial())?
+      } else {
+        status = window.clipboard_cut_field(inout self.runner.model.filter, window.gesture_serial())?
+      }
+    } else if target == EDIT {
+      status = window.clipboard_copy_field(ref self.runner.model.editor, window.gesture_serial())?
+    } else {
+      status = window.clipboard_copy_field(ref self.runner.model.filter, window.gesture_serial())?
+    }
+    match status {
+      .copied { (true, cut) }
+      .secret { (true, cut) }
+      _ { (true, false) }
+    }
+  }
+
+  // Ctrl+V for the focused field. Secret or composing fields have
+  // no clipboard permission and start nothing; only a started
+  // request captures the delivery checks above.
+  fn clip_begin_paste(inout self, inout window: DesktopWindow) io fails IoError -> Bool {
+    let target = self.clip_target()
+    if target == 0u32 { return false }
+    if self.clip_secret(target) || self.clip_composing(target) { return true }
+    let status = window.clipboard_request_paste(window.gesture_serial())?
+    match status {
+      .started {
+        self.paste_active = true
+        self.paste_target = target
+        self.paste_editing = self.runner.model.editing
+        self.paste_version = self.clip_version(target)
+      }
+      _ {}
+    }
+    true
+  }
+
+  // Consume the paste outcome once per desktop turn (it services
+  // the read nonblocking). Delivered text is inserted through the
+  // reducer only when clip_paste_valid still holds; otherwise it
+  // is dropped without logging. A waiting read whose target moved
+  // is cancelled so its fd is released promptly.
+  fn clip_drain_paste(inout self, inout window: DesktopWindow, active: Bool) io -> Unit {
+    match window.clipboard_take_paste_result() {
+      .text(value: text) {
+        let target = self.paste_target
+        if self.clip_paste_valid(inout window, active) {
+          if self.recording { assert self.trace.record_note("paste") }
+          self.send(Msg.insert(key: target, text: text))
+        }
+        self.clip_clear_paste()
+      }
+      .waiting {
+        if self.paste_active && !self.clip_paste_valid(inout window, active) {
+          window.clipboard_cancel_paste()
+        }
+      }
+      .too_large { self.clip_clear_paste() }
+      .invalid_text { self.clip_clear_paste() }
+      .cancelled { self.clip_clear_paste() }
+      .failed { self.clip_clear_paste() }
+    }
+  }
+
+  fn paint(inout self) io {
+    assert advance(inout self.runner, inout self.work, self.now, update)
+    let modal = if self.runner.model.editing == 0u32 { 0u32 } else { DIALOG }
+    if modal == DIALOG && !self.runner.app.events.is_modal() {
+      assert self.runner.app.open_focus_scope(DIALOG, [EDIT, CANCEL, SAVE], self.runner.model.editing, FILTER, true)
+    } else if modal == 0u32 && self.runner.app.events.is_modal() {
+      assert self.runner.app.close_focus_scope()
+    }
+    assert present_frame(inout self.runner, view, update, action)
+    if self.recording { assert self.trace.record_frame_app(ref self.runner.tree, ref self.runner.app) }
+    let meta = metadata(ref self.runner.model)
+    let result = self.access.publish(ref self.runner.tree, meta, self.runner.app.ctx.input.focused_id, 1u32, modal)
+    assert result.ok
+    let audit = audit_access(ref self.access.current)
+    assert audit.valid()
+    for announcement in result.announcements {
+      if announcement.live == LIVE_ASSERTIVE { self.errors += 1usize }
+    }
+  }
+
+  fn send(inout self, msg: Msg) io {
+    if self.recording {
+      match msg {
+        .activate(key: k) { assert self.trace.record_event(InspectEvent.action(token: k)) }
+        .focus(key: k) { assert self.trace.record_event(InspectEvent.focus(key: k)) }
+        .compose(event: e) {
+          match e {
+            .commit(text: _) { assert self.trace.record_note("commit") }
+            .cancel { assert self.trace.record_note("cancel") }
+            _ { assert self.trace.record_note("preedit") }
+          }
+        }
+        .saved { assert self.trace.record_note("saved") }
+        .edit(key: _, action: a, extend: _) { assert self.trace.record_event(InspectEvent.action(token: a)) }
+        _ { assert self.trace.record_note("input") }
+      }
+    }
+    assert dispatch(inout self.runner, msg, update)
+    self.paint()
+  }
+
+  // Each accepted action can publish a new generation. Resolve the next
+  // request against that generation even when both arrived in one batch.
+  fn try_request(inout self, ref request: AccessRequest) io -> Bool {
+    let msg = assist(ref self.access.current, ref request) else { return false }
+    self.send(msg)
+    true
+  }
+
+  fn request(inout self, request: AccessRequest) io {
+    assert self.try_request(ref request)
+  }
+
+  fn invoke(inout self, key: U32) io {
+    let request = AccessRequest.invoke(1u32, self.access.generation, key)
+    self.request(request)
+  }
+
+  fn input(inout self, event: UiEvent) io {
+    let result = route_event(inout self.runner.app.events, inout self.runner.app.ctx.input, event)
+    // Consume once, before painting. The tree must never apply an event a
+    // second time against a different view that reuses the same key.
+    let _ = self.runner.app.ctx.input.take_pending_clicks()
+    let _ = self.runner.app.ctx.input.take_pending_texts()
+    let _ = self.runner.app.ctx.input.take_pending_cancels()
+    self.runner.app.ctx.input.clicked_id = 0u32
+    if result.blocked_by_modal { return }
+    match event {
+      .text_commit(text: text, key: _, mods: _) {
+        if result.handled { self.send(Msg.insert(key: result.target, text: text)) }
+      }
+      .key_down(key: _, mods: mods, repeat_key: repeat) {
+        if result.action == ACT_CANCEL {
+          if repeat { return }
+          if self.runner.model.editing != 0u32 { self.send(Msg.activate(key: CANCEL)) }
+        } else if result.action == ACT_SUBMIT {
+          if repeat { return }
+          let key = if result.target == EDIT { SAVE } else { result.target }
+          self.send(Msg.activate(key: key))
+        } else {
+          self.send(Msg.edit(key: result.target, action: result.action, extend: (mods & MOD_SHIFT) != 0u32))
+        }
+      }
+      .pointer_up(x: _, y: _, button: button, mods: _) {
+        if button == PTR_BUTTON_LEFT && result.handled { self.send(Msg.activate(key: result.target)) }
+      }
+      _ {}
+    }
+  }
+}
+
+impl Drop for Session {
+  fn drop(inout self) io {
+    self.work.close()
+    self.runner.close()
+  }
+}
+
+// The renderer in ElementTree.draw insets labels by eight logical pixels.
+// Wayland wants surface coordinates even when the buffer has scale > 1.
+fn cursor_rect(ref s: Session, ref field: TextField) -> ImeRect {
+  let index = s.runner.tree.find_index(field.id)
+  if index < 0i32 { return ImeRect(x: 0.0, y: 0.0, w: 1.0, h: 1.0) }
+  let node = s.runner.tree.nodes[to_usize(index)]
+  let pos = if field.ime.active { ime_cursor_pos(ref field.ime) } else { field.view.caret }
+  let display = ime_spliced_text(ref field.doc, ref field.ime)
+  let layout = s.runner.text.layout(display, node.style.font_size, 0.0)
+  let caret = layout.caret(CaretPos(offset: pos.col, affinity: AFFINITY_LEADING, line: 0usize))
+  var x = node.bounds.x + 8.0 + caret.x
+  let right = node.bounds.x + node.bounds.w - 8.0
+  if x > right { x = right }
+  ImeRect(x: x, y: node.bounds.y + 8.0, w: 1.0, h: node.style.font_size + 4.0)
+}
+
+// Poll a bounded number of calls per turn. Publish each change before
+// handling another call, so a client querying the new state sees it.
+@cfg(target_os = "linux")
+fn serve_access(inout s: Session, inout provider: AtspiProvider) io fails IoError -> Bool {
+  var served = false
+  for _ in 0usize..16usize {
+    if provider.access_snap.generation != s.access.generation {
+      provider.update_access(ref s.access.current)?
+    }
+    if !provider.poll_once(0i32)? { break }
+    served = true
+    for req in provider.drain_requests() {
+      let _ = s.try_request(ref req)
+    }
+  }
+  served
+}
+
+@cfg(target_os = "linux")
+fn desktop_loop(inout s: Session, inout window: DesktopWindow, inout providers: List[AtspiProvider]) io fails IoError {
+  var active = false
+  var dirty = true
+  var saves = 0usize
+  var presents = 0usize
+  var last_call = 0u64
+  // The interactive session can receive an arbitrary number of messages.
+  s.runner.cfg.max_dispatches = 0usize
+  while window.is_open() {
+    // Screen readers make sequential D-Bus queries while announcing a
+    // window. Avoid adding a whole frame of latency to every round trip.
+    let recent = last_call != 0u64 && s.now >= last_call && s.now - last_call < 250u64
+    let events = window.poll_events(if recent { 2i32 } else { 32i32 })?
+    if !window.is_open() { break }
+    let frames = s.runner.frames
+    s.now = monotonic_ms()
+    match s.work.next_at() {
+      .some(deadline) { if deadline <= s.now { s.paint() } }
+      .none {}
+    }
+    if window.width != s.runner.app.width || window.height != s.runner.app.height {
+      if !s.runner.app.resize(window.width, window.height) {
+        fail IoError(code: 22, message: "Unsupported window size")
+      }
+      s.paint()
+    }
+    for ev in events {
+      if ev.kind == DESKTOP_EV_FOCUS { active = true }
+      if ev.kind == DESKTOP_EV_BLUR {
+        active = false
+        // A paste read in flight dies with focus; the drain below
+        // consumes the cancelled outcome and clears the target.
+        window.clipboard_cancel_paste()
+      }
+      let target = s.runner.app.ctx.input.focused_id
+      if ev.kind == DESKTOP_EV_IME {
+        // A done batch already carries the commit, deletion and next
+        // preedit. Translating it again would insert committed text twice.
+        if active && (target == FILTER || target == EDIT) {
+          match ev.ime {
+            .some(batch) { s.send(Msg.batch(key: target, input: batch)) }
+            .none {}
+          }
+        }
+      } else if ev.kind == DESKTOP_EV_KEY && ev.pressed && !ev.repeat_key && active && window.clipboard_focused() && s.clip_target() != 0u32 {
+        // Real Ctrl+C/Ctrl+X/Ctrl+V gestures on a text field go to
+        // the Wayland clipboard with this gesture's serial. Other
+        // keys (and gestures on buttons) keep the normal routing.
+        // Synthetic repeats never count as clipboard gestures: they
+        // carry no serial, and the repeat engine never arms chords.
+        let act = keycode_to_action(ev.code, ev.mods)
+        if act == ACT_COPY {
+          let _ = s.clip_copy_cut(inout window, false)?
+        } else if act == ACT_CUT {
+          let (consumed, mutated) = s.clip_copy_cut(inout window, true)?
+          if mutated {
+            ime_cancel(inout s.runner.model.filter.ime)
+            ime_cancel(inout s.runner.model.editor.ime)
+            s.paint()
+          }
+          let _ = consumed
+        } else if act == ACT_PASTE {
+          let _ = s.clip_begin_paste(inout window)?
+        } else {
+          for event in desktop_events(ref ev) { s.input(event) }
+        }
+      } else {
+        for event in desktop_events(ref ev) { s.input(event) }
+      }
+      if !active || s.runner.app.ctx.input.focused_id != target {
+        if s.runner.model.filter.ime.active || s.runner.model.editor.ime.active {
+          ime_cancel(inout s.runner.model.filter.ime)
+          ime_cancel(inout s.runner.model.editor.ime)
+          s.paint()
+        }
+      }
+      if ev.kind == "scale" || ev.kind == "configure" { dirty = true }
+    }
+    if !providers.is_empty() && !providers[0usize].closed {
+      match serve_access(inout s, inout providers[0usize]) {
+        .ok(served) { if served { last_call = s.now } }
+        .err(_) {
+          providers[0usize].shutdown()
+          println("AT-SPI disconnected; keyboard and pointer controls remain available.")
+        }
+      }
+    }
+    // In-memory service, just as in the interactive terminal host.
+    match s.work.claim(0usize) {
+      .some(call) {
+        match s.work.complete(call, Msg.saved) {
+          .some(reply) { s.send(reply); saves += 1usize }
+          .none {}
+        }
+      }
+      .none {}
+    }
+    // Late-paste delivery, after every other mutation this turn
+    // (keys, AT-SPI requests, service replies) so its focus /
+    // target / revision recheck sees the final state.
+    s.clip_drain_paste(inout window, active)
+    let focus = s.runner.app.ctx.input.focused_id
+    if s.runner.model.editing != 0u32 {
+      let rect = cursor_rect(ref s, ref s.runner.model.editor)
+      window.sync_editor(ref s.runner.model.editor, active && focus == EDIT, rect)?
+    } else {
+      let rect = cursor_rect(ref s, ref s.runner.model.filter)
+      window.sync_editor(ref s.runner.model.filter, active && focus == FILTER, rect)?
+    }
+    if dirty || s.runner.frames != frames {
+      dirty = !window.present(inout s.runner.app)?
+      if !dirty { presents += 1usize }
+    }
+  }
+  s.work.close()
+  println("SETTINGS_DESKTOP presents={presents} saves={saves} focus={s.runner.app.ctx.input.focused_id} pending={s.work.pending()}")
+}
+
+@cfg(target_os = "linux")
+fn desktop(inout s: Session, atspi: Bool) io fails IoError {
+  var window = DesktopWindow.open_env("Workspace settings", s.runner.app.width, s.runner.app.height)?
+  var providers: List[AtspiProvider] = List.empty()
+  if atspi {
+    match AtspiProvider.connect_access("Workspace settings", ref s.access.current) {
+      .ok(host) {
+        println("ATSPI_READY unique={host.unique_name} registered={host.registered}")
+        providers.push(host)
+      }
+      .err(_) { println("AT-SPI unavailable; keyboard and pointer controls remain available.") }
+    }
+  }
+  let result = desktop_loop(inout s, inout window, inout providers)
+  if !providers.is_empty() { providers[0usize].shutdown() }
+  window.close()
+  match result {
+    .err(e) { fail e }
+    .ok(_) {}
+  }
+}
+
+@cfg(not(target_os = "linux"))
+fn desktop(inout s: Session, atspi: Bool) io fails IoError {
+  fail IoError(code: 95, message: "This host requires Linux and Wayland.")
+}
+
+fn scenario(inout s: Session, keyboard: Bool) io {
+  let region = FIRST + 4u32
+  let search = AccessRequest.set_text(1u32, s.access.generation, FILTER, "profile")
+  if keyboard { s.input(ev_text("profile")) }
+  else { s.request(search) }
+  assert s.runner.model.visible().len() == 2usize
+  if keyboard {
+    s.input(ev_key_down(KEY_TAB, 0u32))
+    s.input(ev_key_down(KEY_ENTER, 0u32))
+  } else { s.invoke(SORT) }
+  assert s.runner.model.visible()[0usize].key == region
+  if keyboard {
+    s.input(ev_key_down(KEY_TAB, 0u32))
+    s.input(ev_key_down(KEY_ENTER, 0u32))
+  } else { s.invoke(region) }
+  assert s.runner.app.ctx.input.focused_id == EDIT
+  assert assist(ref s.access.current, ref search).is_none()
+  s.send(Msg.compose(event: ImeEvent.preedit(text: "東", cursor: 3usize)))
+  s.send(Msg.compose(event: ImeEvent.cancel))
+  assert s.runner.model.editor.value() == "Osaka"
+  s.send(Msg.compose(event: ImeEvent.preedit(text: "とう", cursor: 6usize)))
+  s.send(Msg.compose(event: ImeEvent.commit(text: "東京")))
+  assert s.runner.model.editor.value() == "東京"
+  if keyboard {
+    s.input(ev_key_down(KEY_TAB, MOD_SHIFT))
+    assert s.runner.app.ctx.input.focused_id == SAVE
+    s.input(ev_key_down(KEY_ENTER, 0u32))
+  } else { s.invoke(SAVE) }
+  let late = s.work.claim(0usize) else panic("save not queued")
+  s.now = 5000u64
+  if s.recording { assert s.trace.record_event(InspectEvent.advance(ms: s.now)) }
+  s.paint()
+  s.paint()
+  assert s.errors == 1usize && s.runner.model.error
+  assert s.runner.model.editor.value() == "東京"
+  assert s.runner.app.ctx.input.focused_id == SAVE
+  if keyboard { s.input(ev_key_down(KEY_ENTER, 0u32)) }
+  else { s.invoke(SAVE) }
+  let retry = s.work.claim(0usize) else panic("retry not queued")
+  assert s.work.complete(late, Msg.saved).is_none()
+  match retry.message {
+    .persist(key: key, value: value) { assert key == region && value == "東京" }
+    _ { panic("wrong operation") }
+  }
+  let reply = s.work.complete(retry, Msg.saved) else panic("retry rejected")
+  s.send(reply)
+  assert s.runner.model.visible()[0usize].value == "東京"
+  assert s.runner.app.ctx.input.focused_id == region
+  assert s.work.pending() == 1usize
+  s.work.close()
+  s.runner.close()
+  assert s.work.pending() == 0usize && s.runner.closed
+  println("SETTINGS_OK frames={s.runner.frames} alerts={s.errors} focus={region} pending={s.work.pending()}")
+}
+
+test "queued actions cannot edit or save a reopened dialog with reused keys" {
+  var s = Session.new()
+  s.runner.app.set_frame_cache(true)
+  s.send(Msg.focus(key: FILTER))
+  s.invoke(FIRST)
+  let gen = s.access.generation
+  let edit = AccessRequest.set_text(1u32, gen, EDIT, "late value")
+  let save = AccessRequest.invoke(1u32, gen, SAVE)
+  let focus = AccessRequest.focus(1u32, gen, CANCEL)
+  assert assist(ref s.access.current, ref edit).is_some()
+  assert assist(ref s.access.current, ref save).is_some()
+  assert assist(ref s.access.current, ref focus).is_some()
+  s.invoke(CANCEL)
+  s.invoke(FIRST)
+  assert s.access.generation > gen
+  let frames = s.runner.frames
+  assert !s.try_request(ref edit)
+  assert !s.try_request(ref save)
+  assert !s.try_request(ref focus)
+  assert s.runner.frames == frames
+  assert s.runner.model.editor.value() == s.runner.model.selected().value
+  assert s.runner.app.ctx.input.focused_id == EDIT
+  assert !s.runner.model.saving && s.work.pending() == 0usize
+
+  let current = s.access.generation
+  let change = AccessRequest.set_text(1u32, current, EDIT, "fresh value")
+  let queued = AccessRequest.invoke(1u32, current, SAVE)
+  assert s.try_request(ref change)
+  assert s.runner.model.editor.value() == "fresh value"
+  assert !s.try_request(ref queued)
+  assert !s.runner.model.saving && s.work.pending() == 0usize
+  s.invoke(SAVE)
+  assert s.runner.model.saving && s.work.pending() > 0usize
+  s.work.close()
+  s.runner.close()
+}
+
+fn main() io {
+  let argv = args()
+  if argv.len() == 2usize && argv[1usize] == "--terminal" {
+    let _ = interactive() else {
+      println("Settings needs an interactive terminal on stdin and stdout.")
+      exit(1i32)
+    }
+    return
+  }
+  var keyboard = false
+  var live = false
+  var atspi = false
+  var cache = true
+  var png = ""
+  var font_path = ""
+  var record_path = ""
+  var i = 1usize
+  while i < argv.len() {
+    let flag = argv[i]
+    i += 1usize
+    if flag == "--keyboard" { keyboard = true }
+    else if flag == "--desktop" { live = true }
+    else if flag == "--no-frame-cache" { cache = false }
+    else if flag == "--atspi" { atspi = true }
+    else if flag == "--font" && i < argv.len() { font_path = argv[i]; i += 1usize }
+    else if flag == "--png" && i < argv.len() { png = argv[i]; i += 1usize }
+    else if flag == "--record" && i < argv.len() { record_path = argv[i]; i += 1usize }
+    else {
+      println("Usage: settings --terminal | --desktop [--atspi] [--font FILE] [--no-frame-cache] | [--keyboard] [--font FILE] [--png FILE] [--record FILE] [--no-frame-cache]")
+      exit(2i32)
+    }
+  }
+  if (atspi && !live) || (live && (keyboard || !png.is_empty() || !record_path.is_empty())) {
+    println("Use --desktop with optional --atspi and --font FILE.")
+    exit(2i32)
+  }
+  var session = Session.new()
+  session.runner.app.set_frame_cache(cache)
+  if !record_path.is_empty() {
+    let reason = session.trace.policy.gate_reason()
+    if !reason.is_empty() { println(reason); exit(2i32) }
+    session.recording = true
+  }
+  if !font_path.is_empty() {
+    let raw = read_to_string(font_path) else panic("cannot read font")
+    let font = Font.from_bytes(Bytes.from_string(raw)) else panic("invalid font")
+    session.runner.text = TextEngine.with_font(font)
+    session.runner.app.gpu.set_font(font)
+  }
+  session.send(Msg.focus(key: FILTER))
+  if live {
+    match desktop(inout session, atspi) {
+      .ok(_) {}
+      .err(e) {
+        session.work.close()
+        session.runner.close()
+        println("Cannot run settings: " + e.message)
+        exit(1i32)
+      }
+    }
+    return
+  }
+  if !png.is_empty() {
+    let _ = session.runner.app.save_png_snapshot(png) else panic("cannot write snapshot")
+  }
+  scenario(inout session, keyboard)
+  if session.recording {
+    let trace = session.trace.recording("Workspace settings")
+    assert trace.frames.len() == session.runner.frames && !trace.truncated
+    let _ = trace.save_json(record_path) else panic("cannot write recording")
+  }
+}

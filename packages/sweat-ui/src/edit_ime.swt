@@ -1,0 +1,534 @@
+module sweat_ui.edit_ime
+
+use std.unicode (decode_str_at, is_valid_utf8_str)
+use std.rt (to_u8)
+use sweat_ui.edit (
+  Document, EditView, DocPos, ImeComposition, ImeRect,
+  pos_of, pos_eq, new_composition, new_view, ime_rect_zero, snap_down, prev_boundary, next_boundary,
+  document_empty, limits_multi, limits_single
+)
+
+/* IME composition state machine and platform adapters (SWT-078).
+ *
+ * The committed document never changes while a composition is active: preedit
+ * text lives only in the ImeComposition until exactly one commit replaces the
+ * captured range as a single undo step. Cancelling (or losing focus, which
+ * hosts surface as cancel) leaves the original text, selection and version
+ * untouched. A commit whose captured document version no longer matches --
+ * another view edited in the meantime -- is rejected and also leaves the
+ * document intact.
+ *
+ * Platform notes. There is no text-input binding in std.wayland / std.cocoa /
+ * std.win32 today, so the adapters here are the real, tested translation layer
+ * a host binding feeds:
+ *   - Wayland zwp_text_input_v3: preedit_string(text, cursor_byte) -> preedit
+ *     event, commit_string -> commit event, delete_surrounding(before, after)
+ *     counts graphemes in this module's event (convert at the binding if the
+ *     compositor reports differently), set_preedit_cursor_rectangle gives the
+ *     candidate anchor rect (already surface coordinates; scale handled by
+ *     ime_scaled_rect when the surface is scaled).
+ *   - Cocoa NSTextInputClient: marked text is the preedit, the selected range
+ *     inside it is in UTF-16 units -- convert with utf16_offset_to_utf8_byte /
+ *     utf8_byte_to_utf16_offset below, then feed preedit/commit events.
+ *   - Windows TSF: composition string is the preedit, selection endpoints are
+ *     UTF-16 offsets into it -- same conversions. TSF candidate rects arrive in
+ *     window coordinates; apply ime_scaled_rect with the DPI scale.
+ * UTF-16 <-> UTF-8 conversion is implemented and tested here, including
+ * surrogate-pair handling and rejection of unpaired surrogates. */
+
+pub const IME_PLATFORM_WAYLAND_V3: U32 = 1u32
+pub const IME_PLATFORM_COCOA: U32 = 2u32
+pub const IME_PLATFORM_TSF: U32 = 3u32
+
+pub const IME_MAX_PREEDIT_BYTES: USize = 4096usize
+
+pub enum ImeEvent {
+  preedit(text: String, cursor: USize)
+  commit(text: String)
+  cancel
+  delete_surrounding(before: USize, after: USize)
+  select_candidate(index: USize)
+}
+
+/* Begin a composition over the view's selection (or caret). Restarting while
+ * active discards the old preedit without touching the document. */
+pub fn ime_start(ref doc: Document, ref view: EditView, inout comp: ImeComposition, rect: ImeRect) -> Bool {
+  let range = doc.selection_range(ref view)
+  comp.active = true
+  comp.preedit = ""
+  comp.cursor = 0usize
+  comp.start = range.0
+  comp.end = range.1
+  comp.rect = rect
+  comp.version = doc.version()
+  comp.candidate_index = 0usize
+  comp.has_candidate = false
+  true
+}
+
+pub fn ime_is_active(ref comp: ImeComposition) -> Bool { comp.active }
+
+/* Update the preedit. The byte cursor is grapheme-snapped down; invalid
+ * UTF-8, controls/newlines and oversized preedit are rejected with the
+ * previous preedit kept. */
+pub fn ime_update(inout comp: ImeComposition, preedit: String, cursor_byte: USize) -> Bool {
+  if !comp.active { return false }
+  if preedit.len() > IME_MAX_PREEDIT_BYTES { return false }
+  if !is_valid_utf8_str(preedit) { return false }
+  var i = 0usize
+  while i < preedit.len() {
+    let d = decode_str_at(preedit, i)
+    if d.cp < 32u32 || d.cp == 127u32 { return false }
+    i += d.len
+  }
+  var cursor = cursor_byte
+  if cursor > preedit.len() { cursor = preedit.len() }
+  comp.preedit = preedit
+  comp.cursor = snap_down(preedit, cursor)
+  true
+}
+
+/* Cancel: clears the composition only. Document, selection and version are
+ * exactly as they were when the composition started. */
+pub fn ime_cancel(inout comp: ImeComposition) -> Unit {
+  comp = new_composition()
+}
+
+/* Commit the preedit (or `text` when non-empty semantics are wanted by the
+ * caller via ime_update first) as one undo step over the captured range.
+ * An empty preedit commits as a cancel: nothing is deleted. A stale version
+ * rejects the commit and deactivates the composition. */
+pub fn ime_commit(inout doc: Document, inout view: EditView, inout comp: ImeComposition) -> Bool {
+  if !comp.active { return false }
+  let preedit = comp.preedit
+  let start = comp.start
+  let finish = comp.end
+  let seen_version = comp.version
+  comp = new_composition()
+  if preedit.is_empty() { return false }
+  if doc.version() != seen_version { return false }
+  doc.replace_range_versioned(inout view, start, finish, preedit, seen_version)
+}
+
+/* The document text with the active preedit spliced over its range, for
+ * simple renderers. Inactive compositions return the plain document text. */
+pub fn ime_spliced_text(ref doc: Document, ref comp: ImeComposition) -> String {
+  if !comp.active { return doc.text() }
+  doc.range_text(pos_of(0usize, 0usize), comp.start) + comp.preedit + doc.range_text(comp.end, doc_end_pos(ref doc))
+}
+
+pub fn doc_end_pos(ref doc: Document) -> DocPos {
+  let last = doc.line_count() - 1usize
+  pos_of(last, doc.line(last).len())
+}
+
+/* Caret position inside the spliced text (preedit contains no newlines). */
+pub fn ime_cursor_pos(ref comp: ImeComposition) -> DocPos {
+  if !comp.active { return comp.start }
+  pos_of(comp.start.line, comp.start.col + comp.cursor)
+}
+
+/* Delete `before` graphemes before and `after` graphemes after the target
+ * (the preedit cursor while composing, otherwise the document caret) as one
+ * undo step. Returns false when there is nothing to delete. */
+pub fn ime_delete_surrounding(inout doc: Document, inout view: EditView, inout comp: ImeComposition, before: USize, after: USize) -> Bool {
+  if before == 0usize && after == 0usize { return false }
+  if comp.active {
+    let cursor = comp.cursor
+    var keep_before = cursor
+    var removed = 0usize
+    while removed < before && keep_before > 0usize {
+      keep_before = prev_boundary(comp.preedit, keep_before)
+      removed += 1usize
+    }
+    var keep_after = cursor
+    removed = 0usize
+    while removed < after && keep_after < comp.preedit.len() {
+      keep_after = next_boundary(comp.preedit, keep_after)
+      removed += 1usize
+    }
+    if keep_before == cursor && keep_after == cursor { return false }
+    comp.preedit = comp.preedit.slice(0usize, keep_before) + comp.preedit.slice(keep_after, comp.preedit.len())
+    comp.cursor = keep_before
+    return true
+  }
+  doc.clamp_view(inout view)
+  let caret = view.caret
+  var from = caret
+  var count = 0usize
+  while count < before {
+    let line_text = doc.line(from.line)
+    if from.col > 0usize {
+      from = pos_of(from.line, prev_boundary(line_text, from.col))
+    } else if from.line > 0usize {
+      from = pos_of(from.line - 1usize, doc.line(from.line - 1usize).len())
+    } else { break }
+    count += 1usize
+  }
+  var to = caret
+  count = 0usize
+  while count < after {
+    let line_text = doc.line(to.line)
+    if to.col < line_text.len() {
+      to = pos_of(to.line, next_boundary(line_text, to.col))
+    } else if to.line + 1usize < doc.line_count() {
+      to = pos_of(to.line + 1usize, 0usize)
+    } else { break }
+    count += 1usize
+  }
+  if pos_eq(from, to) { return false }
+  /* Collapse any selection first so the deletion is relative to the caret. */
+  doc.set_caret(inout view, caret)
+  doc.replace_range(inout view, from, to, "")
+}
+
+pub fn ime_select_candidate(inout comp: ImeComposition, index: USize) -> Bool {
+  if !comp.active { return false }
+  comp.candidate_index = index
+  comp.has_candidate = true
+  true
+}
+
+/* Apply one platform-neutral event. Returns true when the event was consumed
+ * (a cancel is consumed but changes no document state). Unknown platforms are
+ * rejected. Hosts map their native callbacks onto ImeEvent values. */
+pub fn ime_apply_event(platform: U32, inout doc: Document, inout view: EditView, inout comp: ImeComposition, ev: ImeEvent) -> Bool {
+  if platform != IME_PLATFORM_WAYLAND_V3 && platform != IME_PLATFORM_COCOA && platform != IME_PLATFORM_TSF {
+    return false
+  }
+  match ev {
+    .preedit(text: t, cursor: c) { ime_update(inout comp, t, c) }
+    .commit(text: t) {
+      if t.is_empty() {
+        ime_commit(inout doc, inout view, inout comp)
+      } else if ime_update(inout comp, t, t.len()) {
+        ime_commit(inout doc, inout view, inout comp)
+      } else {
+        false
+      }
+    }
+    .cancel {
+      ime_cancel(inout comp)
+      true
+    }
+    .delete_surrounding(before: b, after: a) { ime_delete_surrounding(inout doc, inout view, inout comp, b, a) }
+    .select_candidate(index: i) { ime_select_candidate(inout comp, i) }
+  }
+}
+
+/* Candidate-window rect helpers. Hosts supply the caret's pixel position
+ * (surface coordinates on Wayland, window coordinates on Cocoa/TSF); scaling
+ * converts between logical points and device pixels. */
+pub fn ime_scaled_rect(rect: ImeRect, scale: F64) -> ImeRect {
+  var s = scale
+  if !(s > 0.0) { s = 1.0 }
+  ImeRect(x: rect.x * s, y: rect.y * s, w: rect.w * s, h: rect.h * s)
+}
+
+pub fn ime_unscaled_rect(rect: ImeRect, scale: F64) -> ImeRect {
+  var s = scale
+  if !(s > 0.0) { s = 1.0 }
+  ImeRect(x: rect.x / s, y: rect.y / s, w: rect.w / s, h: rect.h / s)
+}
+
+pub fn ime_clamp_rect(rect: ImeRect, surface_w: F64, surface_h: F64) -> ImeRect {
+  var x = rect.x
+  var y = rect.y
+  var w = rect.w
+  var h = rect.h
+  if x < 0.0 { x = 0.0 }
+  if y < 0.0 { y = 0.0 }
+  if w < 0.0 { w = 0.0 }
+  if h < 0.0 { h = 0.0 }
+  if surface_w > 0.0 && x + w > surface_w { w = surface_w - x }
+  if surface_w > 0.0 && w < 0.0 { w = 0.0 }
+  if surface_h > 0.0 && y + h > surface_h { h = surface_h - y }
+  if surface_h > 0.0 && h < 0.0 { h = 0.0 }
+  ImeRect(x: x, y: y, w: w, h: h)
+}
+
+/* Anchor for the candidate window: typically just below the caret. */
+pub fn ime_rect_below_caret(caret_x: F64, caret_y: F64, caret_h: F64, width: F64, height: F64) -> ImeRect {
+  ImeRect(x: caret_x, y: caret_y + caret_h, w: width, h: height)
+}
+
+/* ---------- UTF-8 <-> UTF-16 (Cocoa / TSF boundaries) ---------- */
+
+pub fn utf8_to_utf16_units(s: String) -> Option[List[U32]] {
+  if !is_valid_utf8_str(s) { return Option.none }
+  var out: List[U32] = List.empty()
+  var i = 0usize
+  while i < s.len() {
+    let d = decode_str_at(s, i)
+    if !d.valid { return Option.none }
+    let cp = d.cp
+    if cp > 65535u32 {
+      let v = cp - 65536u32
+      out.push(55296u32 + (v >> 10u32))
+      out.push(56320u32 + (v & 1023u32))
+    } else {
+      out.push(cp)
+    }
+    i += d.len
+  }
+  Option.some(out)
+}
+
+pub fn utf16_units_to_utf8(units: List[U32]) -> Option[String] {
+  var bytes = Bytes.empty()
+  var i = 0usize
+  while i < units.len() {
+    var cp = units[i]
+    if cp >= 55296u32 && cp <= 56319u32 {
+      if i + 1usize >= units.len() { return Option.none }
+      let lo = units[i + 1usize]
+      if lo < 56320u32 || lo > 57343u32 { return Option.none }
+      cp = 65536u32 + ((cp - 55296u32) << 10u32) + (lo - 56320u32)
+      i += 2usize
+    } else if cp >= 56320u32 && cp <= 57343u32 {
+      return Option.none
+    } else {
+      if cp > 1114111u32 { return Option.none }
+      i += 1usize
+    }
+    encode_cp(cp, inout bytes)
+  }
+  Option.some(String.from_bytes(bytes))
+}
+
+fn encode_cp(cp: U32, inout out: Bytes) -> Unit {
+  if cp < 128u32 {
+    out.push(to_u8(cp))
+  } else if cp < 2048u32 {
+    out.push(to_u8(192u32 | (cp >> 6u32)))
+    out.push(to_u8(128u32 | (cp & 63u32)))
+  } else if cp < 65536u32 {
+    out.push(to_u8(224u32 | (cp >> 12u32)))
+    out.push(to_u8(128u32 | ((cp >> 6u32) & 63u32)))
+    out.push(to_u8(128u32 | (cp & 63u32)))
+  } else {
+    out.push(to_u8(240u32 | (cp >> 18u32)))
+    out.push(to_u8(128u32 | ((cp >> 12u32) & 63u32)))
+    out.push(to_u8(128u32 | ((cp >> 6u32) & 63u32)))
+    out.push(to_u8(128u32 | (cp & 63u32)))
+  }
+}
+
+/* UTF-16 unit offset -> UTF-8 byte offset in `s`. Option.none when the offset
+ * lands inside a surrogate pair or past the end. */
+pub fn utf16_offset_to_utf8_byte(s: String, u16_off: USize) -> Option[USize] {
+  if !is_valid_utf8_str(s) { return Option.none }
+  var units = 0usize
+  var i = 0usize
+  while i < s.len() {
+    if units == u16_off { return Option.some(i) }
+    let d = decode_str_at(s, i)
+    if !d.valid { return Option.none }
+    units += if d.cp > 65535u32 { 2usize } else { 1usize }
+    if units > u16_off { return Option.none }
+    i += d.len
+  }
+  if units == u16_off { return Option.some(s.len()) }
+  Option.none
+}
+
+/* UTF-8 byte offset -> UTF-16 unit offset. Option.none when the byte offset
+ * is not on a scalar boundary. */
+pub fn utf8_byte_to_utf16_offset(s: String, byte_off: USize) -> Option[USize] {
+  if !is_valid_utf8_str(s) { return Option.none }
+  var units = 0usize
+  var i = 0usize
+  while i < s.len() {
+    if i == byte_off { return Option.some(units) }
+    let d = decode_str_at(s, i)
+    if !d.valid { return Option.none }
+    units += if d.cp > 65535u32 { 2usize } else { 1usize }
+    i += d.len
+  }
+  if byte_off == s.len() { return Option.some(units) }
+  Option.none
+}
+
+/* Cocoa marked-text selection (UTF-16 location) -> byte cursor in the
+ * marked (UTF-8) string, ready for ime_update / a preedit event. */
+pub fn cocoa_marked_cursor_byte(marked: String, selected_u16_loc: USize) -> Option[USize] {
+  utf16_offset_to_utf8_byte(marked, selected_u16_loc)
+}
+
+/* TSF composition selection endpoints are UTF-16 offsets into the composition
+ * string; this returns (start_byte, end_byte) for ime_update cursors and
+ * range checks. */
+pub fn tsf_selection_bytes(composition: String, start_u16: USize, end_u16: USize) -> Option[(USize, USize)] {
+  match utf16_offset_to_utf8_byte(composition, start_u16) {
+    .none { return Option.none }
+    .some(a) {
+      match utf16_offset_to_utf8_byte(composition, end_u16) {
+        .none { Option.none }
+        .some(b) { Option.some((a, b)) }
+      }
+    }
+  }
+}
+
+/* ---------- tests ---------- */
+
+test "composition updates preedit without touching the document and commits once" {
+  var doc = document_empty(limits_multi())
+  var view = new_view()
+  assert doc.insert_text(inout view, "ab")
+  var comp = new_composition()
+  assert ime_start(ref doc, ref view, inout comp, ime_rect_below_caret(10.0, 20.0, 14.0, 200.0, 30.0))
+  let version = doc.version()
+  assert ime_update(inout comp, "\u{306B}", 3usize)
+  assert ime_update(inout comp, "\u{306B}\u{307B}", 6usize)
+  assert ime_update(inout comp, "\u{306B}\u{307B}\u{3093}\u{3054}", 12usize)
+  assert doc.text() == "ab"
+  assert doc.version() == version
+  assert ime_spliced_text(ref doc, ref comp) == "ab\u{306B}\u{307B}\u{3093}\u{3054}"
+  assert ime_commit(inout doc, inout view, inout comp)
+  assert doc.text() == "ab\u{306B}\u{307B}\u{3093}\u{3054}"
+  assert !comp.active
+  assert doc.undo(inout view)
+  assert doc.text() == "ab"
+}
+
+test "cancelling a composition leaves text, selection and version intact" {
+  var doc = document_empty(limits_multi())
+  var view = new_view()
+  assert doc.insert_text(inout view, "hello")
+  doc.move_word_left(inout view, false)
+  doc.move_word_right(inout view, true)
+  var comp = new_composition()
+  assert ime_start(ref doc, ref view, inout comp, ime_rect_zero())
+  assert ime_update(inout comp, "xyz", 3usize)
+  let version = doc.version()
+  ime_cancel(inout comp)
+  assert !comp.active
+  assert doc.text() == "hello"
+  assert doc.version() == version
+  assert doc.has_selection(ref view)
+  assert doc.selection_text(ref view) == "hello"
+}
+
+test "commit replaces the captured selection range" {
+  var doc = document_empty(limits_multi())
+  var view = new_view()
+  assert doc.insert_text(inout view, "abcXYZdef")
+  doc.set_caret(inout view, pos_of(0usize, 3usize))
+  doc.move_right(inout view, true)
+  doc.move_right(inout view, true)
+  doc.move_right(inout view, true)
+  var comp = new_composition()
+  assert ime_start(ref doc, ref view, inout comp, ime_rect_zero())
+  assert ime_update(inout comp, "\u{4E2D}\u{6587}", 6usize)
+  assert ime_commit(inout doc, inout view, inout comp)
+  assert doc.text() == "abc\u{4E2D}\u{6587}def"
+  assert view.caret.col == 9usize
+}
+
+test "a stale composition cannot commit over another view's edit" {
+  var doc = document_empty(limits_multi())
+  var view_a = new_view()
+  var view_b = new_view()
+  assert doc.insert_text(inout view_a, "base")
+  doc.move_doc_end(inout view_b, false)
+  var comp = new_composition()
+  assert ime_start(ref doc, ref view_a, inout comp, ime_rect_zero())
+  assert ime_update(inout comp, "ime", 3usize)
+  assert doc.insert_text(inout view_b, "!")
+  assert !ime_commit(inout doc, inout view_a, inout comp)
+  assert doc.text() == "base!"
+  assert !comp.active
+}
+
+test "invalid preedit updates are rejected and keep the old preedit" {
+  var comp = new_composition()
+  comp.active = true
+  assert ime_update(inout comp, "ok", 2usize)
+  let bad = String.from_bytes(Bytes.from([255u8]))
+  assert !ime_update(inout comp, bad, 0usize)
+  assert !ime_update(inout comp, "a\nb", 1usize)
+  assert comp.preedit == "ok"
+  assert ime_update(inout comp, "e\u{301}x", 2usize)
+  /* byte 2 is inside the e+combining cluster (bytes 0..3): snapped down. */
+  assert comp.cursor == 0usize
+}
+
+test "platform events drive preedit, candidate selection and commit" {
+  var doc = document_empty(limits_single())
+  var view = new_view()
+  var comp = new_composition()
+  assert ime_start(ref doc, ref view, inout comp, ime_rect_zero())
+  assert ime_apply_event(IME_PLATFORM_WAYLAND_V3, inout doc, inout view, inout comp, ImeEvent.preedit(text: "\u{3042}", cursor: 3usize))
+  assert ime_apply_event(IME_PLATFORM_WAYLAND_V3, inout doc, inout view, inout comp, ImeEvent.select_candidate(index: 2usize))
+  assert comp.candidate_index == 2usize && comp.has_candidate
+  assert ime_apply_event(IME_PLATFORM_COCOA, inout doc, inout view, inout comp, ImeEvent.commit(text: "\u{3042}"))
+  assert doc.text() == "\u{3042}"
+  assert !ime_apply_event(999u32, inout doc, inout view, inout comp, ImeEvent.cancel)
+}
+
+test "delete surrounding deletes graphemes as one undo step" {
+  var doc = document_empty(limits_single())
+  var view = new_view()
+  assert doc.insert_text(inout view, "a\u{1F600}b")
+  doc.move_left(inout view, false)
+  var comp = new_composition()
+  assert ime_delete_surrounding(inout doc, inout view, inout comp, 1usize, 1usize)
+  assert doc.text() == "a"
+  assert doc.undo(inout view)
+  assert doc.text() == "a\u{1F600}b"
+}
+
+test "utf16 conversion roundtrips and rejects unpaired surrogates" {
+  let s = "a\u{1F600}\u{4E2D}e\u{301}"
+  match utf8_to_utf16_units(s) {
+    .some(units) {
+      assert units.len() == 6usize
+      assert units[1usize] == 55357u32 && units[2usize] == 56832u32
+      match utf16_units_to_utf8(units) {
+        .some(back) { assert back == s }
+        .none { assert false }
+      }
+    }
+    .none { assert false }
+  }
+  match utf16_units_to_utf8(List.from([55296u32])) {
+    .some(_) { assert false }
+    .none {}
+  }
+  match utf16_units_to_utf8(List.from([97u32, 56320u32])) {
+    .some(_) { assert false }
+    .none {}
+  }
+  match utf16_offset_to_utf8_byte(s, 2usize) {
+    .some(_) { assert false }
+    .none {}
+  }
+  match utf16_offset_to_utf8_byte(s, 3usize) {
+    .some(b) { assert b == 5usize }
+    .none { assert false }
+  }
+  match utf8_byte_to_utf16_offset(s, 8usize) {
+    .some(u) { assert u == 4usize }
+    .none { assert false }
+  }
+  match utf8_byte_to_utf16_offset(s, 6usize) {
+    .some(_) { assert false }
+    .none {}
+  }
+  match tsf_selection_bytes(s, 0usize, 3usize) {
+    .some(pair) { assert pair.0 == 0usize && pair.1 == 5usize }
+    .none { assert false }
+  }
+}
+
+test "candidate rect scaling and clamping" {
+  let rect = ime_rect_below_caret(100.0, 50.0, 20.0, 200.0, 40.0)
+  assert rect.y == 70.0
+  let scaled = ime_scaled_rect(rect, 2.0)
+  assert scaled.x == 200.0 && scaled.w == 400.0
+  let back = ime_unscaled_rect(scaled, 2.0)
+  assert back.x == 100.0 && back.h == 40.0
+  let clamped = ime_clamp_rect(ImeRect(x: 700.0, y: -5.0, w: 200.0, h: 40.0), 800.0, 600.0)
+  assert clamped.y == 0.0 && clamped.w == 100.0 && clamped.h == 40.0
+}

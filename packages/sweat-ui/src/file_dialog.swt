@@ -1,0 +1,1094 @@
+module sweat_ui.file_dialog
+
+use std.dbus (
+  DBUS_FLAG_NO_AUTO_START, DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_ERROR,
+  DBUS_TYPE_METHOD_RETURN, DBUS_TYPE_SIGNAL, DbusConnection, DbusMessage,
+  DbusReader, DbusWriter
+)
+use std.env (var_opt)
+use std.os (poll_fd, POLLIN)
+use std.proc (pid)
+use std.rt (to_i32, to_u32, to_u8, to_usize)
+use std.time (monotonic_ms)
+use std.unicode (is_valid_utf8_str)
+use sweat_ui.atspi_types (parse_dbus_address)
+
+/* SWT-098: Linux file dialogs through the standard XDG desktop portal
+(org.freedesktop.portal.FileChooser over std.dbus, zero-libc).
+OpenFile/SaveFile return a Request handle; the outcome arrives later
+as an org.freedesktop.portal.Request::Response signal. This client
+is pollable: start_open/start_save return a FileDialogPending, and
+try_poll/wait/cancel drive it without a callback thread. The
+returned request path is validated against the path predicted from
+our unique bus name and handle token, Response signals are accepted
+only from the validated portal owner on that exact path, and every
+returned file:// URI is decoded to a local path under strict
+length, host, escape and UTF-8 bounds. When no portal owns
+org.freedesktop.portal.Desktop on the session bus the start calls
+fail explicitly ("no portal service") instead of activating one:
+calls carry NO_AUTO_START. See FILE_DIALOG.md. */
+
+pub const PORTAL_BUS_NAME: String = "org.freedesktop.portal.Desktop"
+pub const PORTAL_OBJECT_PATH: String = "/org/freedesktop/portal/desktop"
+pub const PORTAL_FILECHOOSER_IFACE: String = "org.freedesktop.portal.FileChooser"
+pub const PORTAL_REQUEST_IFACE: String = "org.freedesktop.portal.Request"
+pub const PORTAL_REQUEST_PREFIX: String = "/org/freedesktop/portal/desktop/request/"
+
+pub const FILE_DIALOG_CALL_TIMEOUT_MS: U64 = 5000u64
+pub const MAX_FILE_URI_LEN: USize = 8192usize
+pub const MAX_FILE_PATH_LEN: USize = 4096usize
+pub const MAX_FILE_URIS: USize = 1024usize
+pub const MAX_DIALOG_FILTERS: USize = 64usize
+pub const MAX_DIALOG_CHOICES: USize = 256usize
+
+pub enum FileDialogStatus {
+  pending
+  success
+  cancelled
+  ended
+  timeout
+  no_service
+  invalid_options
+  invalid_request
+  invalid_response
+  io_error
+}
+
+pub fn file_dialog_status_name(status: FileDialogStatus) -> String {
+  match status {
+    .pending { "pending" }
+    .success { "success" }
+    .cancelled { "cancelled" }
+    .ended { "ended" }
+    .timeout { "timeout" }
+    .no_service { "no_service" }
+    .invalid_options { "invalid_options" }
+    .invalid_request { "invalid_request" }
+    .invalid_response { "invalid_response" }
+    .io_error { "io_error" }
+  }
+}
+
+pub struct FileFilter {
+  pub label: String
+  pub globs: List[String]
+  pub mime_types: List[String]
+}
+
+impl FileFilter {
+  pub fn new(label: String) -> FileFilter {
+    FileFilter(label: label, globs: List.empty(), mime_types: List.empty())
+  }
+
+  pub fn glob(label: String, pattern: String) -> FileFilter {
+    var globs: List[String] = List.empty()
+    globs.push(pattern)
+    FileFilter(label: label, globs: globs, mime_types: List.empty())
+  }
+
+  pub fn mime(label: String, mime_type: String) -> FileFilter {
+    var mime_types: List[String] = List.empty()
+    mime_types.push(mime_type)
+    FileFilter(label: label, globs: List.empty(), mime_types: mime_types)
+  }
+}
+
+pub struct FileDialogOptions {
+  pub title: String
+  pub parent_window: String
+  pub accept_label: String
+  pub handle_token: String
+  pub modal: Bool
+  pub multiple: Bool
+  pub directory: Bool
+  pub filters: List[FileFilter]
+  pub current_filter_index: I32
+  pub current_name: String
+  pub current_folder: String
+  pub current_file: String
+}
+
+impl FileDialogOptions {
+  pub fn new(title: String) -> FileDialogOptions {
+    FileDialogOptions(
+      title: title, parent_window: "", accept_label: "", handle_token: "",
+      modal: true, multiple: false, directory: false, filters: List.empty(),
+      current_filter_index: -1i32, current_name: "", current_folder: "",
+      current_file: ""
+    )
+  }
+}
+
+pub struct FileChoice {
+  pub id: String
+  pub selected: String
+}
+
+pub struct FileDialogResult {
+  pub status: FileDialogStatus
+  pub response: U32
+  pub uris: List[String]
+  pub paths: List[String]
+  pub choices: List[FileChoice]
+  pub current_filter_label: String
+  pub message: String
+}
+
+impl FileDialogResult {
+  pub fn is_success(ref self) -> Bool {
+    match self.status {
+      .success { true }
+      _other { false }
+    }
+  }
+}
+
+pub struct FileDialogPending {
+  pub request_path: String
+  pub handle_token: String
+  pub expected_sender: String
+  pub is_save: Bool
+  pub multiple: Bool
+  pub done: Bool
+  pub ignored_count: U32
+  pub result: FileDialogResult
+}
+
+fn make_result(status: FileDialogStatus, response: U32, message: String) -> FileDialogResult {
+  FileDialogResult(
+    status: status, response: response, uris: List.empty(), paths: List.empty(),
+    choices: List.empty(), current_filter_label: "", message: message
+  )
+}
+
+fn pending_result() -> FileDialogResult {
+  make_result(FileDialogStatus.pending, 0u32, "")
+}
+
+pub struct FileDialogClient {
+  pub conn: DbusConnection
+  pub unique_name: String
+  pub next_token_seq: U64
+}
+
+fn hex_val(b: U8) -> I32 {
+  if b >= 48u8 && b <= 57u8 { return to_i32(to_u32(b) - 48u32) }
+  if b >= 65u8 && b <= 70u8 { return to_i32(to_u32(b) - 55u32) }
+  if b >= 97u8 && b <= 102u8 { return to_i32(to_u32(b) - 87u32) }
+  -1i32
+}
+
+fn is_valid_text(s: String, max_len: USize) -> Bool {
+  if s.len() > max_len { return false }
+  let copy = s
+  if !is_valid_utf8_str(ref copy) { return false }
+  var i = 0usize
+  while i < s.len() {
+    let b = s.byte_at(i)
+    if b < 32u8 || b == 127u8 { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn is_object_path_element(s: String) -> Bool {
+  let n = s.len()
+  if n == 0usize || n > 128usize { return false }
+  var i = 0usize
+  while i < n {
+    let b = s.byte_at(i)
+    let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+    if !ok { return false }
+    i += 1usize
+  }
+  true
+}
+
+/* Window identifiers are strings such as "x11:4242" or "wayland:token";
+"" means no parent window. A non-empty value must be scheme:rest with
+a token scheme and a printable, space/comma-free rest. */
+fn is_valid_window_id(s: String) -> Bool {
+  if s.len() == 0usize { return true }
+  if s.len() > 256usize { return false }
+  let copy = s
+  if !is_valid_utf8_str(ref copy) { return false }
+  var colon = 0usize
+  var found = false
+  var i = 0usize
+  while i < s.len() {
+    if s.byte_at(i) == 58u8 {
+      colon = i
+      found = true
+      break
+    }
+    i += 1usize
+  }
+  if !found || colon == 0usize || colon + 1usize >= s.len() { return false }
+  var j = 0usize
+  while j < colon {
+    let b = s.byte_at(j)
+    let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+    if !ok { return false }
+    j += 1usize
+  }
+  var k = colon + 1usize
+  while k < s.len() {
+    let b = s.byte_at(k)
+    if b <= 32u8 || b == 127u8 || b == 44u8 { return false }
+    k += 1usize
+  }
+  true
+}
+
+fn is_mime_token_char(b: U8) -> Bool {
+  if b >= 65u8 && b <= 90u8 { return true }
+  if b >= 97u8 && b <= 122u8 { return true }
+  if b >= 48u8 && b <= 57u8 { return true }
+  b == 33u8 || b == 35u8 || b == 36u8 || b == 38u8 || b == 94u8 || b == 95u8 || b == 46u8 || b == 43u8 || b == 45u8 || b == 42u8
+}
+
+fn is_valid_mime_type(s: String) -> Bool {
+  let n = s.len()
+  if n < 3usize || n > 128usize { return false }
+  var slash = 0usize
+  var found = false
+  var i = 0usize
+  while i < n {
+    let b = s.byte_at(i)
+    if b == 47u8 {
+      if found { return false }
+      slash = i
+      found = true
+    } else if !is_mime_token_char(b) {
+      return false
+    }
+    i += 1usize
+  }
+  if !found || slash == 0usize || slash + 1usize >= n { return false }
+  if slash + 1usize < n && s.byte_at(slash + 1usize) == 42u8 && slash + 2usize != n { return false }
+  true
+}
+
+fn is_valid_suggested_path(s: String) -> Bool {
+  if s.len() == 0usize { return true }
+  if s.len() > MAX_FILE_PATH_LEN { return false }
+  if s.byte_at(0usize) != 47u8 { return false }
+  is_valid_text(s, MAX_FILE_PATH_LEN)
+}
+
+fn is_valid_current_name(s: String) -> Bool {
+  if s.len() == 0usize { return true }
+  if s.len() > 255usize { return false }
+  if s == "." || s == ".." { return false }
+  var i = 0usize
+  while i < s.len() {
+    let b = s.byte_at(i)
+    if b == 47u8 || b < 32u8 || b == 127u8 { return false }
+    i += 1usize
+  }
+  let copy = s
+  is_valid_utf8_str(ref copy)
+}
+
+/* Returns "" when the options may be sent, else a short reason. */
+fn validate_options(ref options: FileDialogOptions, is_save: Bool) -> String {
+  if options.title.len() == 0usize || !is_valid_text(options.title, 1024usize) {
+    return "title must be 1..1024 bytes of text without controls"
+  }
+  if !is_valid_window_id(options.parent_window) {
+    return "parent_window must be empty or a bounded scheme:rest window identifier"
+  }
+  if !is_valid_text(options.accept_label, 256usize) {
+    return "accept_label exceeds 256 bytes or contains controls"
+  }
+  if options.handle_token.len() > 0usize && !is_object_path_element(options.handle_token) {
+    return "handle_token must be a valid object path element of at most 128 bytes"
+  }
+  if options.filters.len() > MAX_DIALOG_FILTERS {
+    return "too many filters"
+  }
+  var fi = 0usize
+  while fi < options.filters.len() {
+    let filt = options.filters[fi]
+    if filt.label.len() == 0usize || !is_valid_text(filt.label, 256usize) {
+      return "filter label must be 1..256 bytes of text without controls"
+    }
+    if filt.globs.len() + filt.mime_types.len() == 0usize {
+      return "filter needs at least one glob or MIME pattern"
+    }
+    if filt.globs.len() > 64usize || filt.mime_types.len() > 64usize {
+      return "filter has too many patterns"
+    }
+    var gi = 0usize
+    while gi < filt.globs.len() {
+      if !is_valid_text(filt.globs[gi], 512usize) || filt.globs[gi].len() == 0usize {
+        return "glob pattern must be 1..512 bytes without controls"
+      }
+      gi += 1usize
+    }
+    var mi = 0usize
+    while mi < filt.mime_types.len() {
+      if !is_valid_mime_type(filt.mime_types[mi]) {
+        return "invalid MIME type in filter"
+      }
+      mi += 1usize
+    }
+    fi += 1usize
+  }
+  if options.current_filter_index < -1i32 {
+    return "current_filter_index must be -1 or a filter index"
+  }
+  if options.current_filter_index >= to_i32(options.filters.len()) && options.current_filter_index != -1i32 {
+    return "current_filter_index is out of range"
+  }
+  if !is_valid_current_name(options.current_name) {
+    return "current_name must be a plain file name of at most 255 bytes"
+  }
+  if !is_valid_suggested_path(options.current_folder) {
+    return "current_folder must be empty or an absolute path"
+  }
+  if !is_valid_suggested_path(options.current_file) {
+    return "current_file must be empty or an absolute path"
+  }
+  if is_save && options.multiple {
+    return "multiple is not supported for SaveFile"
+  }
+  if is_save && options.directory {
+    return "directory is not supported for SaveFile"
+  }
+  ""
+}
+
+fn host_is_localhost(host: String) -> Bool {
+  if host.len() != 9usize { return false }
+  let want = "localhost"
+  var i = 0usize
+  while i < 9usize {
+    var b = host.byte_at(i)
+    if b >= 65u8 && b <= 90u8 { b = to_u8(to_u32(b) + 32u32) }
+    if b != want.byte_at(i) { return false }
+    i += 1usize
+  }
+  true
+}
+
+/* Bounded decoding of a local file URI to a filesystem path.
+Accepts only file:// URIs with an empty or localhost host, an
+absolute path, %XX escapes for non-ASCII/control bytes (never %00
+or an encoded separator), and a decoded result that is valid
+UTF-8, at most MAX_FILE_PATH_LEN bytes, and free of "." / ".."
+components. A single trailing slash (directory results) is
+stripped, except for the root "/". Anything else is Option.none. */
+pub fn decode_file_uri(uri: String) -> Option[String] {
+  let n = uri.len()
+  if n < 8usize || n > MAX_FILE_URI_LEN { return Option.none }
+  let copy = uri
+  if !is_valid_utf8_str(ref copy) { return Option.none }
+  if uri.slice(0usize, 7usize) != "file://" { return Option.none }
+  var i = 7usize
+  if uri.byte_at(i) != 47u8 {
+    var hend = i
+    while hend < n && uri.byte_at(hend) != 47u8 {
+      hend += 1usize
+    }
+    if hend >= n { return Option.none }
+    if !host_is_localhost(uri.slice(i, hend)) { return Option.none }
+    i = hend
+  }
+  if uri.byte_at(i) != 47u8 { return Option.none }
+  var out: Bytes = Bytes.empty()
+  while i < n {
+    let b = uri.byte_at(i)
+    if b == 37u8 {
+      if i + 2usize >= n { return Option.none }
+      let h1 = hex_val(uri.byte_at(i + 1usize))
+      let h2 = hex_val(uri.byte_at(i + 2usize))
+      if h1 < 0i32 || h2 < 0i32 { return Option.none }
+      let v = h1 * 16i32 + h2
+      if v == 0i32 || v == 47i32 { return Option.none }
+      if v < 32i32 || v == 127i32 { return Option.none }
+      out.push(to_u8(to_u32(v)))
+      i += 3usize
+    } else {
+      if b <= 32u8 || b == 127u8 || b >= 128u8 { return Option.none }
+      if b == 63u8 || b == 35u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 92u8 || b == 94u8 || b == 96u8 || b == 123u8 || b == 124u8 || b == 125u8 {
+        return Option.none
+      }
+      out.push(b)
+      i += 1usize
+    }
+    if out.len() > MAX_FILE_PATH_LEN { return Option.none }
+  }
+  if out.len() == 0usize || out.len() > MAX_FILE_PATH_LEN { return Option.none }
+  if !out.is_valid_utf8_range(0usize, out.len()) { return Option.none }
+  let path = String.from_bytes(out)
+  /* Reject "." / ".." components and empty components other than the
+  leading slash and one trailing slash. */
+  var comp_start = 1usize
+  var j = 1usize
+  while j <= path.len() {
+    if j == path.len() || path.byte_at(j) == 47u8 {
+      let comp = path.slice(comp_start, j)
+      if comp == "." || comp == ".." { return Option.none }
+      if comp.len() == 0usize && j != path.len() { return Option.none }
+      comp_start = j + 1usize
+    }
+    j += 1usize
+  }
+  if path.len() > 1usize && path.byte_at(path.len() - 1usize) == 47u8 {
+    return Option.some(path.slice(0usize, path.len() - 1usize))
+  }
+  Option.some(path)
+}
+
+pub fn sender_token_for(unique_name: String) -> String {
+  var name = unique_name
+  if name.len() > 0usize && name.byte_at(0usize) == 58u8 {
+    name = name.slice(1usize, name.len())
+  }
+  var out: Bytes = Bytes.empty()
+  var i = 0usize
+  while i < name.len() {
+    var b = name.byte_at(i)
+    if b == 46u8 { b = 95u8 }
+    out.push(b)
+    i += 1usize
+  }
+  String.from_bytes(out)
+}
+
+fn error_detail(ref msg: DbusMessage) -> String {
+  var message = ""
+  let r = DbusReader.new(msg.body, msg.endian)
+  match r {
+    .ok(br) {
+      var br2 = br
+      match (inout br2).read_string() {
+        .ok(s) { message = s }
+        .err(_) {}
+      }
+    }
+    .err(_) {}
+  }
+  message
+}
+
+fn invalid_response(message: String) -> IoError {
+  IoError(code: 22, message: "file_dialog: invalid response: " + message)
+}
+
+/* Parse and validate a Request::Response signal body ("ua{sv}").
+Any malformation fails IoError; callers map that to the
+invalid_response status so a hostile or broken portal cannot
+smuggle paths, counts or types past the checks. */
+fn parse_response(ref msg: DbusMessage, is_save: Bool, multiple: Bool) fails IoError -> FileDialogResult {
+  if msg.signature != r"ua{sv}" {
+    fail invalid_response("expected signature " + r"ua{sv}" + ", got \"" + msg.signature + "\"")
+  }
+  var r = DbusReader.new(msg.body, msg.endian)?
+  let response = (inout r).read_u32()?
+  if response > 2u32 {
+    fail invalid_response("unknown response code {response}")
+  }
+  let bounds = (inout r).read_array_bounds(8usize)?
+  var result = make_result(FileDialogStatus.pending, response, "")
+  var seen_uris = false
+  var seen_choices = false
+  var seen_filter = false
+  while r.pos < bounds.1 {
+    (inout r).align(8usize)?
+    let key = (inout r).read_string()?
+    let vsig = (inout r).read_variant_sig()?
+    if key == "uris" {
+      if seen_uris {
+        fail invalid_response("duplicate uris result")
+      }
+      seen_uris = true
+      if vsig != "as" {
+        fail invalid_response("uris variant must be as, got " + vsig)
+      }
+      let ab = (inout r).read_array_bounds(4usize)?
+      while r.pos < ab.1 {
+        if result.uris.len() >= MAX_FILE_URIS {
+          fail invalid_response("too many uris")
+        }
+        let uri = (inout r).read_string()?
+        var path = ""
+        match decode_file_uri(uri) {
+          .some(p) { path = p }
+          .none { fail invalid_response("non-local or malformed file URI") }
+        }
+        result.uris.push(uri)
+        result.paths.push(path)
+      }
+      if r.pos != ab.1 {
+        fail invalid_response("uris array overran its bounds")
+      }
+    } else if key == "choices" {
+      if seen_choices {
+        fail invalid_response("duplicate choices result")
+      }
+      seen_choices = true
+      if vsig != "a(ss)" {
+        fail invalid_response("choices variant must be a(ss), got " + vsig)
+      }
+      let cb = (inout r).read_array_bounds(8usize)?
+      while r.pos < cb.1 {
+        if result.choices.len() >= MAX_DIALOG_CHOICES {
+          fail invalid_response("too many choices")
+        }
+        (inout r).align(8usize)?
+        let id = (inout r).read_string()?
+        let selected = (inout r).read_string()?
+        result.choices.push(FileChoice(id: id, selected: selected))
+      }
+      if r.pos != cb.1 {
+        fail invalid_response("choices array overran its bounds")
+      }
+    } else if key == "current_filter" {
+      if seen_filter {
+        fail invalid_response("duplicate current_filter result")
+      }
+      seen_filter = true
+      if vsig != "(sa(us))" {
+        fail invalid_response("current_filter variant must be (sa(us)), got " + vsig)
+      }
+      (inout r).align(8usize)?
+      let label = (inout r).read_string()?
+      let fb = (inout r).read_array_bounds(8usize)?
+      var entries = 0usize
+      while r.pos < fb.1 {
+        if entries >= MAX_DIALOG_FILTERS * 128usize {
+          fail invalid_response("current_filter has too many entries")
+        }
+        (inout r).align(8usize)?
+        let kind = (inout r).read_u32()?
+        if kind > 1u32 {
+          fail invalid_response("current_filter entry kind must be 0 or 1")
+        }
+        let _pattern = (inout r).read_string()?
+        entries += 1usize
+      }
+      if r.pos != fb.1 {
+        fail invalid_response("current_filter array overran its bounds")
+      }
+      result.current_filter_label = label
+    } else {
+      /* Unknown result keys are validated and skipped so newer portals
+      remain readable; their values must still be well-formed. */
+      let _end = (inout r).validate_single(vsig, 0usize, msg.unix_fds_count)?
+    }
+  }
+  if r.pos != bounds.1 {
+    fail invalid_response("results dict overran its bounds")
+  }
+  if r.remaining() != 0usize {
+    fail invalid_response("trailing bytes after results")
+  }
+  if response == 1u32 {
+    result.status = FileDialogStatus.cancelled
+    result.message = "cancelled by user"
+    return result
+  }
+  if response == 2u32 {
+    result.status = FileDialogStatus.ended
+    result.message = "ended without a selection"
+    return result
+  }
+  if !seen_uris {
+    fail invalid_response("success without uris")
+  }
+  if result.uris.len() == 0usize {
+    fail invalid_response("success with empty uris")
+  }
+  if is_save && result.uris.len() != 1usize {
+    fail invalid_response("SaveFile must return exactly one uri")
+  }
+  if !multiple && result.uris.len() != 1usize {
+    fail invalid_response("single-selection dialog returned multiple uris")
+  }
+  result.status = FileDialogStatus.success
+  result
+}
+
+fn write_filter_entries(inout w: DbusWriter, ref filt: FileFilter) fails IoError -> Unit {
+  var gi = 0usize
+  while gi < filt.globs.len() {
+    (inout w).begin_struct()
+    (inout w).write_u32(0u32)
+    (inout w).write_string(filt.globs[gi])?
+    gi += 1usize
+  }
+  var mi = 0usize
+  while mi < filt.mime_types.len() {
+    (inout w).begin_struct()
+    (inout w).write_u32(1u32)
+    (inout w).write_string(filt.mime_types[mi])?
+    mi += 1usize
+  }
+}
+
+fn write_byte_array(inout w: DbusWriter, value: String) fails IoError -> Unit {
+  let (len_off, start_off) = (inout w).begin_array(1usize)
+  var i = 0usize
+  while i < value.len() {
+    (inout w).write_byte(value.byte_at(i))
+    i += 1usize
+  }
+  (inout w).write_byte(0u8)
+  (inout w).end_array(len_off, start_off)?
+}
+
+fn build_dialog_body(ref options: FileDialogOptions, token: String, is_save: Bool) fails IoError -> Bytes {
+  var w = DbusWriter.new()
+  (inout w).write_string(options.parent_window)?
+  (inout w).write_string(options.title)?
+  let (len_off, start_off) = (inout w).begin_array(8usize)
+  (inout w).begin_struct()
+  (inout w).write_string("handle_token")?
+  (inout w).write_variant_sig("s")?
+  (inout w).write_string(token)?
+  if options.accept_label.len() > 0usize {
+    (inout w).begin_struct()
+    (inout w).write_string("accept_label")?
+    (inout w).write_variant_sig("s")?
+    (inout w).write_string(options.accept_label)?
+  }
+  (inout w).begin_struct()
+  (inout w).write_string("modal")?
+  (inout w).write_variant_sig("b")?
+  (inout w).write_bool(options.modal)
+  if !is_save {
+    (inout w).begin_struct()
+    (inout w).write_string("multiple")?
+    (inout w).write_variant_sig("b")?
+    (inout w).write_bool(options.multiple)
+    (inout w).begin_struct()
+    (inout w).write_string("directory")?
+    (inout w).write_variant_sig("b")?
+    (inout w).write_bool(options.directory)
+  }
+  if options.filters.len() > 0usize {
+    (inout w).begin_struct()
+    (inout w).write_string("filters")?
+    (inout w).write_variant_sig("a(sa(us))")?
+    let (flen_off, fstart) = (inout w).begin_array(8usize)
+    var fi = 0usize
+    while fi < options.filters.len() {
+      let filt = options.filters[fi]
+      (inout w).begin_struct()
+      (inout w).write_string(filt.label)?
+      let (il_off, istart) = (inout w).begin_array(8usize)
+      write_filter_entries(inout w, ref filt)?
+      (inout w).end_array(il_off, istart)?
+      fi += 1usize
+    }
+    (inout w).end_array(flen_off, fstart)?
+  }
+  if options.current_filter_index >= 0i32 {
+    let filt = options.filters[to_usize(to_u32(options.current_filter_index))]
+    (inout w).begin_struct()
+    (inout w).write_string("current_filter")?
+    (inout w).write_variant_sig("(sa(us))")?
+    (inout w).begin_struct()
+    (inout w).write_string(filt.label)?
+    let (il_off, istart) = (inout w).begin_array(8usize)
+    write_filter_entries(inout w, ref filt)?
+    (inout w).end_array(il_off, istart)?
+  }
+  if is_save && options.current_name.len() > 0usize {
+    (inout w).begin_struct()
+    (inout w).write_string("current_name")?
+    (inout w).write_variant_sig("s")?
+    (inout w).write_string(options.current_name)?
+  }
+  if options.current_folder.len() > 0usize {
+    (inout w).begin_struct()
+    (inout w).write_string("current_folder")?
+    (inout w).write_variant_sig("ay")?
+    write_byte_array(inout w, options.current_folder)?
+  }
+  if is_save && options.current_file.len() > 0usize {
+    (inout w).begin_struct()
+    (inout w).write_string("current_file")?
+    (inout w).write_variant_sig("ay")?
+    write_byte_array(inout w, options.current_file)?
+  }
+  (inout w).end_array(len_off, start_off)?
+  w.data
+}
+
+/* True when the connection buffer already holds one complete frame,
+so recv_message cannot block pulling more bytes. */
+fn buffered_frame_complete(ref conn: DbusConnection) -> Bool {
+  let avail = conn.recv_buf.len() - conn.recv_pos
+  if avail < 16usize { return false }
+  let p = conn.recv_pos
+  let endian = conn.recv_buf[p]
+  var body_len = 0usize
+  var fields_len = 0usize
+  if endian == 66u8 {
+    body_len = to_usize((to_u32(conn.recv_buf[p + 4usize]) << 24u32) | (to_u32(conn.recv_buf[p + 5usize]) << 16u32) | (to_u32(conn.recv_buf[p + 6usize]) << 8u32) | to_u32(conn.recv_buf[p + 7usize]))
+    fields_len = to_usize((to_u32(conn.recv_buf[p + 12usize]) << 24u32) | (to_u32(conn.recv_buf[p + 13usize]) << 16u32) | (to_u32(conn.recv_buf[p + 14usize]) << 8u32) | to_u32(conn.recv_buf[p + 15usize]))
+  } else {
+    body_len = to_usize(to_u32(conn.recv_buf[p + 4usize]) | (to_u32(conn.recv_buf[p + 5usize]) << 8u32) | (to_u32(conn.recv_buf[p + 6usize]) << 16u32) | (to_u32(conn.recv_buf[p + 7usize]) << 24u32))
+    fields_len = to_usize(to_u32(conn.recv_buf[p + 12usize]) | (to_u32(conn.recv_buf[p + 13usize]) << 8u32) | (to_u32(conn.recv_buf[p + 14usize]) << 16u32) | (to_u32(conn.recv_buf[p + 15usize]) << 24u32))
+  }
+  if body_len > 16777216usize || fields_len > 16777216usize { return true }
+  let total = (((16usize + fields_len) + 7usize) / 8usize) * 8usize + body_len
+  avail >= total
+}
+
+fn result_from_start_error(e: IoError) -> FileDialogResult {
+  var status = FileDialogStatus.io_error
+  match e.message.index_of("no portal service") {
+    .some(_off) { status = FileDialogStatus.no_service }
+    .none {}
+  }
+  match e.message.index_of("invalid options") {
+    .some(_off) { status = FileDialogStatus.invalid_options }
+    .none {}
+  }
+  match e.message.index_of("invalid request path") {
+    .some(_off) { status = FileDialogStatus.invalid_request }
+    .none {}
+  }
+  match e.message.index_of("invalid response") {
+    .some(_off) { status = FileDialogStatus.invalid_response }
+    .none {}
+  }
+  make_result(status, 0u32, e.message)
+}
+
+impl FileDialogClient {
+  pub fn connect(session_override: String) io fails IoError -> FileDialogClient {
+    var addr = session_override
+    if addr.len() == 0usize {
+      match var_opt("DBUS_SESSION_BUS_ADDRESS") {
+        .some(s) { addr = s }
+        .none {
+          fail IoError(code: 2, message: "file_dialog: DBUS_SESSION_BUS_ADDRESS is not set (no session bus, so no portal service is reachable)")
+        }
+      }
+    }
+    let parsed = parse_dbus_address(addr)
+    if !parsed.ok {
+      fail IoError(code: 22, message: "file_dialog: cannot parse session bus address")
+    }
+    var conn = match parsed.abstract {
+      true { DbusConnection.connect_abstract(parsed.value)? }
+      false { DbusConnection.connect(parsed.value)? }
+    }
+    let unique = (inout conn).hello()?
+    // Subscribe once for this connection, before issuing any requests.
+    // Duplicate AddMatch calls consume the bus's per-client rule budget.
+    (inout conn).add_match("type='signal',interface='org.freedesktop.portal.Request',member='Response'")?
+    FileDialogClient(conn: conn, unique_name: unique, next_token_seq: 1u64)
+  }
+
+  pub fn close(inout self) io -> Unit {
+    (inout self.conn).close()
+  }
+
+  fn wait_plain_reply(inout self, serial: U32, timeout_ms: U64) io fails IoError -> DbusMessage {
+    let deadline = monotonic_ms() + timeout_ms
+    loop {
+      var ready = self.conn.recv_pos < self.conn.recv_buf.len()
+      if !ready {
+        let rev = poll_fd(self.conn.stream.fd, POLLIN, 50i32)?
+        if rev != 0u16 { ready = true }
+      }
+      if ready {
+        let msg = (inout self.conn).recv_message()?
+        if (msg.sender == "org.freedesktop.DBus" && msg.reply_serial == serial &&
+            (msg.msg_type == DBUS_TYPE_METHOD_RETURN || msg.msg_type == DBUS_TYPE_ERROR)) {
+          return msg
+        }
+      }
+      if monotonic_ms() >= deadline {
+        fail IoError(code: 110, message: "file_dialog: timed out waiting for reply serial {serial}")
+      }
+    }
+  }
+
+  fn call_plain(inout self, dest: String, path: String, iface: String, member: String, sig: String, body: Bytes) io fails IoError -> DbusMessage {
+    let ser = (inout self.conn).alloc_serial()
+    var req = DbusMessage.method_call(dest, path, iface, member, ser)
+    req.flags = DBUS_FLAG_NO_AUTO_START
+    req.signature = sig
+    req.body = body
+    (inout self.conn).send_message(req)?
+    let rep = (inout self).wait_plain_reply(ser, FILE_DIALOG_CALL_TIMEOUT_MS)?
+    rep
+  }
+
+  pub fn portal_available(inout self) io -> Bool {
+    var w = DbusWriter.new()
+    match (inout w).write_string(PORTAL_BUS_NAME) {
+      .ok(_) {}
+      .err(_) { return false }
+    }
+    match (inout self).call_plain("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", "s", w.data) {
+      .ok(rep) {
+        if rep.msg_type != DBUS_TYPE_METHOD_RETURN || rep.signature != "b" { return false }
+        let r = DbusReader.new(rep.body, rep.endian)
+        match r {
+          .ok(br) {
+            var br2 = br
+            match (inout br2).read_bool() {
+              .ok(v) { return v }
+              .err(_) { return false }
+            }
+          }
+          .err(_) { return false }
+        }
+        false
+      }
+      .err(_) { false }
+    }
+  }
+
+  fn portal_owner(inout self) io -> Option[String] {
+    var w = DbusWriter.new()
+    match (inout w).write_string(PORTAL_BUS_NAME) {
+      .ok(_) {}
+      .err(_) { return Option.none }
+    }
+    match (inout self).call_plain("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", "s", w.data) {
+      .ok(rep) {
+        if rep.msg_type != DBUS_TYPE_METHOD_RETURN || rep.signature != "s" { return Option.none }
+        let r = DbusReader.new(rep.body, rep.endian)
+        match r {
+          .ok(br) {
+            var br2 = br
+            match (inout br2).read_string() {
+              .ok(s) {
+                if s.len() > 0usize && s.byte_at(0usize) == 58u8 {
+                  return Option.some(s)
+                }
+                Option.none
+              }
+              .err(_) { Option.none }
+            }
+          }
+          .err(_) { Option.none }
+        }
+      }
+      .err(_) { Option.none }
+    }
+  }
+
+  fn process_message(inout pending: FileDialogPending, ref msg: DbusMessage) -> FileDialogResult {
+    if pending.done { return pending.result }
+    if msg.msg_type != DBUS_TYPE_SIGNAL { return pending.result }
+    if msg.iface != PORTAL_REQUEST_IFACE || msg.member != "Response" { return pending.result }
+    if msg.sender != pending.expected_sender || msg.path != pending.request_path {
+      pending.ignored_count += 1u32
+      return pending.result
+    }
+    match parse_response(ref msg, pending.is_save, pending.multiple) {
+      .ok(res) {
+        pending.result = res
+        pending.done = true
+        pending.result
+      }
+      .err(e) {
+        pending.result = make_result(FileDialogStatus.invalid_response, 0u32, e.message)
+        pending.done = true
+        pending.result
+      }
+    }
+  }
+
+  fn send_close(inout self, ref pending: FileDialogPending) io -> Bool {
+    let ser = (inout self.conn).alloc_serial()
+    var dest = pending.expected_sender
+    if dest.len() == 0usize { dest = PORTAL_BUS_NAME }
+    var req = DbusMessage.method_call(dest, pending.request_path, PORTAL_REQUEST_IFACE, "Close", ser)
+    req.flags = DBUS_FLAG_NO_REPLY_EXPECTED
+    req.signature = ""
+    match (inout self.conn).send_message(req) {
+      .ok(_) { true }
+      .err(_) { false }
+    }
+  }
+
+  fn start_dialog(inout self, ref options: FileDialogOptions, is_save: Bool) io fails IoError -> FileDialogPending {
+    let problem = validate_options(ref options, is_save)
+    if problem.len() > 0usize {
+      fail IoError(code: 22, message: "file_dialog: invalid options: " + problem)
+    }
+    var token = options.handle_token
+    if token.len() == 0usize {
+      token = "sweat_fd_{pid()}_{self.next_token_seq}_{monotonic_ms()}"
+      self.next_token_seq += 1u64
+    }
+    let sender_tok = sender_token_for(self.unique_name)
+    if sender_tok.len() == 0usize {
+      fail IoError(code: 22, message: "file_dialog: client has no unique bus name")
+    }
+    let expected_path = PORTAL_REQUEST_PREFIX + sender_tok + "/" + token
+    var expected_sender = ""
+    match (inout self).portal_owner() {
+      .some(s) { expected_sender = s }
+      .none {
+        fail IoError(code: 2, message: "file_dialog: no portal service: org.freedesktop.portal.Desktop is not owned on the session bus")
+      }
+    }
+    var pending = FileDialogPending(
+      request_path: expected_path, handle_token: token, expected_sender: expected_sender,
+      is_save: is_save, multiple: options.multiple, done: false, ignored_count: 0u32,
+      result: pending_result()
+    )
+    let member = if is_save { "SaveFile" } else { "OpenFile" }
+    let ser = (inout self.conn).alloc_serial()
+    var req = DbusMessage.method_call(expected_sender, PORTAL_OBJECT_PATH, PORTAL_FILECHOOSER_IFACE, member, ser)
+    req.flags = DBUS_FLAG_NO_AUTO_START
+    req.signature = r"ssa{sv}"
+    req.body = build_dialog_body(ref options, token, is_save)?
+    (inout self.conn).send_message(req)?
+    let deadline = monotonic_ms() + FILE_DIALOG_CALL_TIMEOUT_MS
+    loop {
+      if monotonic_ms() >= deadline {
+        let _ = (inout self).send_close(ref pending)
+        fail IoError(code: 110, message: "file_dialog: timed out waiting for " + member + " reply")
+      }
+      var ready = self.conn.recv_pos < self.conn.recv_buf.len()
+      if !ready {
+        let rev = poll_fd(self.conn.stream.fd, POLLIN, 50i32)?
+        if rev != 0u16 { ready = true }
+      }
+      if ready {
+        let msg = (inout self.conn).recv_message()?
+        if msg.msg_type == DBUS_TYPE_SIGNAL {
+          let _stashed = FileDialogClient.process_message(inout pending, ref msg)
+          continue
+        }
+        if msg.reply_serial == ser && msg.msg_type == DBUS_TYPE_ERROR {
+          if msg.sender != expected_sender && msg.sender != "org.freedesktop.DBus" { continue }
+          let detail = error_detail(ref msg)
+          if msg.error_name == "org.freedesktop.DBus.Error.ServiceUnknown" {
+            fail IoError(code: 2, message: "file_dialog: no portal service: org.freedesktop.portal.Desktop could not be reached")
+          }
+          fail IoError(code: 5, message: "file_dialog: " + member + " failed: " + msg.error_name + ": " + detail)
+        }
+        if msg.reply_serial == ser && msg.msg_type == DBUS_TYPE_METHOD_RETURN {
+          if msg.sender != expected_sender {
+            fail IoError(code: 22, message: "file_dialog: invalid response: reply sender \"{msg.sender}\" is not the portal owner")
+          }
+          if msg.signature != "o" {
+            fail IoError(code: 22, message: "file_dialog: invalid response: expected reply signature o, got \"" + msg.signature + "\"")
+          }
+          var r = DbusReader.new(msg.body, msg.endian)?
+          let handle = (inout r).read_object_path()?
+          if r.remaining() != 0usize {
+            fail IoError(code: 22, message: "file_dialog: invalid response: trailing bytes in reply")
+          }
+          if handle != expected_path {
+            fail IoError(code: 22, message: "file_dialog: invalid request path: expected \"" + expected_path + "\", got \"" + handle + "\"")
+          }
+          return pending
+        }
+      }
+    }
+  }
+
+  pub fn start_open(inout self, ref options: FileDialogOptions) io fails IoError -> FileDialogPending {
+    let pending = (inout self).start_dialog(ref options, false)?
+    pending
+  }
+
+  pub fn start_save(inout self, ref options: FileDialogOptions) io fails IoError -> FileDialogPending {
+    let pending = (inout self).start_dialog(ref options, true)?
+    pending
+  }
+
+  /* One nonblocking step: consumes at most one complete buffered
+  frame, or one frame that poll(0) reports ready. Returns the
+  pending result while the dialog is still open. Interfaces with
+  a split frame fall back to recv_message's pull loop for the
+  remainder of that frame, exactly as the AT-SPI client does. */
+  pub fn try_poll(inout self, inout pending: FileDialogPending) io fails IoError -> FileDialogResult {
+    if pending.done { return pending.result }
+    if buffered_frame_complete(ref self.conn) {
+      let msg = (inout self.conn).recv_message()?
+      let res = FileDialogClient.process_message(inout pending, ref msg)
+      return res
+    }
+    let rev = poll_fd(self.conn.stream.fd, POLLIN, 0i32)?
+    if rev == 0u16 { return pending.result }
+    let msg = (inout self.conn).recv_message()?
+    let res = FileDialogClient.process_message(inout pending, ref msg)
+    res
+  }
+
+  pub fn cancel(inout self, inout pending: FileDialogPending) io -> Bool {
+    if pending.done { return false }
+    let sent = (inout self).send_close(ref pending)
+    pending.result = make_result(FileDialogStatus.cancelled, 1u32, "cancelled by client (Request.Close)")
+    pending.done = true
+    sent
+  }
+
+  /* Wait up to timeout_ms for the Response signal, polling in short
+  slices. On expiry the request is closed (Request.Close, which
+  suppresses the portal's own Response) and the result status is
+  timeout. timeout_ms == 0 performs a single nonblocking poll and
+  then times out. Hard transport errors become io_error results
+  instead of failing, so callers have one result channel. */
+  pub fn wait(inout self, inout pending: FileDialogPending, timeout_ms: U64) io -> FileDialogResult {
+    let started = monotonic_ms()
+    loop {
+      if pending.done { return pending.result }
+      match (inout self).try_poll(inout pending) {
+        .ok(res) {
+          if pending.done { return res }
+        }
+        .err(e) {
+          pending.result = make_result(FileDialogStatus.io_error, 0u32, e.message)
+          pending.done = true
+          return pending.result
+        }
+      }
+      let elapsed = monotonic_ms() - started
+      if elapsed >= timeout_ms {
+        let _sent = (inout self).send_close(ref pending)
+        pending.result = make_result(FileDialogStatus.timeout, 0u32, "timed out after {timeout_ms} ms; request closed")
+        pending.done = true
+        return pending.result
+      }
+      let remaining = timeout_ms - elapsed
+      let slice = if remaining < 25u64 { to_i32(remaining) } else { 25i32 }
+      match poll_fd(self.conn.stream.fd, POLLIN, slice) {
+        .ok(_rev) {}
+        .err(e) {
+          pending.result = make_result(FileDialogStatus.io_error, 0u32, e.message)
+          pending.done = true
+          return pending.result
+        }
+      }
+    }
+  }
+
+  pub fn open_file(inout self, ref options: FileDialogOptions, timeout_ms: U64) io -> FileDialogResult {
+    match (inout self).start_open(ref options) {
+      .ok(opened) {
+        var pending = opened
+        let res = (inout self).wait(inout pending, timeout_ms)
+        res
+      }
+      .err(e) { result_from_start_error(e) }
+    }
+  }
+
+  pub fn save_file(inout self, ref options: FileDialogOptions, timeout_ms: U64) io -> FileDialogResult {
+    match (inout self).start_save(ref options) {
+      .ok(opened) {
+        var pending = opened
+        let res = (inout self).wait(inout pending, timeout_ms)
+        res
+      }
+      .err(e) { result_from_start_error(e) }
+    }
+  }
+}

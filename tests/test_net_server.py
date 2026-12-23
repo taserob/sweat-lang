@@ -1426,6 +1426,7 @@ fn run_test() io fails IoError -> Unit {{
       fn(info: HttpUpgradeInfo) -> Int {{
         match WsConn.accept_from_upgrade(info) {{
           .ok(w0) {{
+            assert WsConn.accept_from_upgrade(info).is_err()
             var w = w0
             loop {{
               match (inout w).recv_message() {{
@@ -1556,8 +1557,9 @@ fn run_srv() io fails IoError -> Unit {
     fn(_req: HttpRequest) -> HttpResponse { http_response_text(200, "ok") },
     true,
     fn(info: HttpUpgradeInfo) -> Int {
-      match WsConn.accept_from_upgrade(info) {
-        .ok(w0) {
+        match WsConn.accept_from_upgrade(info) {
+          .ok(w0) {
+            assert WsConn.accept_from_upgrade(info).is_err()
           var w = w0
           loop {
             match (inout w).recv_message() {

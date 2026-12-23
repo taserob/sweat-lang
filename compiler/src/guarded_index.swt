@@ -1,0 +1,1267 @@
+module sweatc.guarded_index
+
+// SWT-047 (conservative, intra-procedural): recognize an explicit
+// `i < buf.len` guard for a specific immutable buffer binding and a
+// stable index binding. Backends may then skip the redundant subscript
+// bounds check for reads of exactly that pair while the guard fact is
+// active. Anything not proven here keeps the ordinary checked path.
+
+use sweatc.ast (
+  Ast, Node, ast_get, ast_list_len, ast_list_item,
+  NK_FN, NK_FN_BODY, NK_TEST, VIS_PUB,
+  NK_EX_IDENT, NK_EX_SELF, NK_EX_INOUT_P, NK_EX_UNARY, NK_EX_FIELD, NK_EX_CALL,
+  NK_EX_BINARY, NK_EX_INDEX, NK_EX_INT, NK_EX_FLOAT, NK_EX_BOOL, NK_EX_STR,
+  NK_EX_CHAR, NK_EX_BYTES, NK_EX_UNIT, NK_EX_BLOCK, NK_EX_TUPLE, NK_EX_ARRAY,
+  NK_EX_CT_LIST, NK_EX_ARRAY_REP, NK_EX_RANGE, NK_EX_IF, NK_EX_WHILE, NK_EX_FOR,
+  NK_EX_MATCH, NK_EX_ELSE, NK_EX_TRY, NK_EX_TURBO, NK_EX_LOOP, NK_EX_SCOPE,
+  NK_EX_WITH, NK_EX_FMT, NK_EX_UNSAFE, NK_EX_ASM, NK_EX_HANDLE, NK_EX_CLOS,
+  NK_EX_SELECT, NK_EX_PERFORM, NK_EX_ARG,
+  NK_ST_ASSIGN, NK_ST_LET, NK_ST_VAR, NK_ST_EXPR, NK_ST_RET, NK_ST_FAIL,
+  NK_ST_BREAK, NK_ST_CONT, NK_ST_ASSERT,
+  UN_LEN, UN_REF, UN_NOT, UN_SPAWN, BIN_LT, BIN_GT, BIN_LE, BIN_GE, BIN_AND,
+  PMODE_OWNED, PMODE_REF, PMODE_INOUT
+)
+use sweatc.types (
+  Program, TY_USIZE, TY_BOOL,
+  TK_TY_LIST, TK_TY_ARRAY, TK_TY_REF, TK_TY_INOUT,
+  SK_LOCAL, SK_PARAM, SK_FN,
+  SF_MUTATED, SF_CAPTURED_ENV, SF_CAPTURED_REF, SF_ADDR_TAKEN, SF_OVERALIGNED,
+  SF_EXPORT, SF_IS_CLOSURE, SF_COMPTIME,
+  INTR_M_LIST_LEN, MF_PROP_METHOD, MF_BUILTIN_METHOD, MF_OP_OVERLOAD, MF_BOX_DEREF, MF_CONST_EVAL, MF_SLICE,
+  MF_METHOD_CALL, MF_CLOSURE_CALL, MF_DYN_CALL,
+  ty_get, sym_get, sym_pmode, meta_get, fparam_get, NodeMeta
+)
+use sweatc.mem (Arena, U32Vec, Str, str_lit, u32vec_new, u32vec_push, u32vec_get)
+use std.rt (to_u32, to_usize)
+use sweatc.opt (direct_binding, loop_sym_mutated)
+
+fn gi_strip(ref ast: Ast, id: U32) unsafe -> U32 {
+  var cur = id
+  var steps = 0u32
+  while cur != 0u32 && steps < 4u32 {
+    let n = ast_get(ast, cur)
+    if n.kind == NK_EX_INOUT_P || (n.kind == NK_EX_UNARY && n.flags == UN_REF) {
+      cur = n.a
+      steps += 1u32
+    } else { return cur }
+  }
+  cur
+}
+
+// The buffer must be one named local/parameter binding whose header no
+// code in this program mutates, captures or addresses. `ref` parameters
+// qualify (shared read); `inout` parameters never do.
+pub fn gi_buffer_ok(ref p: Program, sid: U32) unsafe -> Bool {
+  if sid == 0u32 { return false }
+  let s = sym_get(p, sid)
+  if s.kind != SK_LOCAL && s.kind != SK_PARAM { return false }
+  if (s.flags & (SF_MUTATED | SF_CAPTURED_ENV | SF_CAPTURED_REF | SF_ADDR_TAKEN | SF_OVERALIGNED)) != 0u32 { return false }
+  if s.kind == SK_PARAM {
+    let mode = sym_pmode(s)
+    if mode != PMODE_REF && mode != PMODE_OWNED { return false }
+  }
+  var t = ty_get(p, s.ty_id)
+  if t.kind == TK_TY_REF {
+    t = ty_get(p, t.a)
+  } else if t.kind == TK_TY_INOUT {
+    return false
+  }
+  t.kind == TK_TY_LIST || t.kind == TK_TY_ARRAY
+}
+
+// The index must be one named USize binding that is never mutated,
+// captured or addressed anywhere, so its value at the guard still holds
+// at the subscript. Mutable `var` counters are excluded by SF_MUTATED.
+pub fn gi_index_ok(ref p: Program, sid: U32) unsafe -> Bool {
+  if sid == 0u32 { return false }
+  let s = sym_get(p, sid)
+  if s.kind != SK_LOCAL && s.kind != SK_PARAM { return false }
+  if s.ty_id != TY_USIZE { return false }
+  if (s.flags & (SF_MUTATED | SF_CAPTURED_ENV | SF_CAPTURED_REF | SF_ADDR_TAKEN | SF_OVERALIGNED)) != 0u32 { return false }
+  if s.kind == SK_PARAM && sym_pmode(s) != PMODE_OWNED { return false }
+  true
+}
+
+fn gi_receiver_buffer_ex(ref ast: Ast, ref p: Program, expr: U32, checked: Bool) unsafe -> U32 {
+  let sid = direct_binding(ast, p, gi_strip(ast, expr))
+  if sid == 0u32 { return 0u32 }
+  if checked && !gi_buffer_ok(p, sid) { return 0u32 }
+  sid
+}
+
+fn gi_receiver_buffer(ref ast: Ast, ref p: Program, expr: U32) unsafe -> U32 {
+  gi_receiver_buffer_ex(ast, p, expr, true)
+}
+
+// Buffer symbol for `#buf`, `buf.len` and `buf.len()` length reads only.
+// Other length expressions (fields, calls, slices) keep checked accesses.
+pub fn gi_length_buffer_ex(ref ast: Ast, ref p: Program, expr: U32, checked: Bool) unsafe -> U32 {
+  let e = gi_strip(ast, expr)
+  if e == 0u32 { return 0u32 }
+  let n = ast_get(ast, e)
+  let m = meta_get(p, e)
+  if (m.flags & (MF_OP_OVERLOAD | MF_BOX_DEREF | MF_CONST_EVAL)) != 0u32 { return 0u32 }
+  if n.kind == NK_EX_UNARY && n.flags == UN_LEN {
+    if m.ty_id != TY_USIZE { return 0u32 }
+    return gi_receiver_buffer_ex(ast, p, n.a, checked)
+  }
+  if n.kind == NK_EX_FIELD && (m.flags & MF_PROP_METHOD) != 0u32 {
+    if m.aux1 != INTR_M_LIST_LEN || m.ty_id != TY_USIZE { return 0u32 }
+    return gi_receiver_buffer_ex(ast, p, n.a, checked)
+  }
+  if n.kind == NK_EX_CALL {
+    // Built-in method calls carry the intrinsic in aux1 directly;
+    // call_intrinsic masks MF_METHOD_CALL out.
+    if m.aux1 != INTR_M_LIST_LEN || m.ty_id != TY_USIZE { return 0u32 }
+    if (m.flags & MF_BUILTIN_METHOD) == 0u32 { return 0u32 }
+    if n.a == 0u32 || ast_list_len(ast, n.b) != 0usize { return 0u32 }
+    // The callee node wraps the receiver: `xs.len()` is a call whose
+    // callee field node holds the receiver in its `a` (see codegen).
+    let recv = ast_get(ast, n.a).a
+    if recv == 0u32 { return 0u32 }
+    return gi_receiver_buffer_ex(ast, p, recv, checked)
+  }
+  0u32
+}
+
+pub fn gi_length_buffer(ref ast: Ast, ref p: Program, expr: U32) unsafe -> U32 {
+  gi_length_buffer_ex(ast, p, expr, true)
+}
+
+// `(buffer, index)` proven by a condition: a strict `index < #buffer`
+// (either operand order), or the leftmost conjunct of an `&&` chain
+// (valid for the right operand and for a body the whole chain guards).
+// `||` proves nothing on either side and yields no pair. With
+// `checked == false` the pair is returned without the stability
+// requirements, for invalidation diagnostics only; never for elision.
+pub fn gi_guard_pair_ex(ref ast: Ast, ref p: Program, cond: U32, checked: Bool) unsafe -> (U32, U32) {
+  let none = (0u32, 0u32)
+  if cond == 0u32 { return none }
+  let n = ast_get(ast, cond)
+  let m = meta_get(p, cond)
+  if n.kind != NK_EX_BINARY { return none }
+  if n.flags == BIN_AND {
+    if m.sym_id != 0u32 || (m.flags & MF_OP_OVERLOAD) != 0u32 { return none }
+    return gi_guard_pair_ex(ast, p, n.a, checked)
+  }
+  if n.flags != BIN_LT && n.flags != BIN_GT { return none }
+  if m.sym_id != 0u32 || m.ty_id != TY_BOOL || (m.flags & MF_OP_OVERLOAD) != 0u32 { return none }
+  let idx_expr = if n.flags == BIN_LT { n.a } else { n.b }
+  let len_expr = if n.flags == BIN_LT { n.b } else { n.a }
+  let idx_meta = meta_get(p, idx_expr)
+  let len_meta = meta_get(p, len_expr)
+  if idx_meta.ty_id != len_meta.ty_id { return none }
+  if idx_meta.ty_id != TY_USIZE { return none }
+  if (idx_meta.flags & (MF_OP_OVERLOAD | MF_BOX_DEREF | MF_CONST_EVAL)) != 0u32 { return none }
+  let idx = direct_binding(ast, p, gi_strip(ast, idx_expr))
+  if idx == 0u32 { return none }
+  if checked && !gi_index_ok(p, idx) { return none }
+  let buf = gi_length_buffer_ex(ast, p, len_expr, checked)
+  if buf == 0u32 { return none }
+  (buf, idx)
+}
+
+pub fn gi_guard_pair(ref ast: Ast, ref p: Program, cond: U32) unsafe -> (U32, U32) {
+  gi_guard_pair_ex(ast, p, cond, true)
+}
+
+// SWT-070: the negated guard form (`idx >= #buf`, `#buf <= idx`, or
+// `!(idx < #buf)`) that an early-exit `if` uses before the guarded
+// fall-through. Same stability requirements as `gi_guard_pair`.
+pub fn gi_neg_guard_pair_ex(ref ast: Ast, ref p: Program, cond: U32, checked: Bool) unsafe -> (U32, U32) {
+  let none = (0u32, 0u32)
+  if cond == 0u32 { return none }
+  let n = ast_get(ast, cond)
+  if n.kind == NK_EX_UNARY && n.flags == UN_NOT {
+    return gi_guard_pair_ex(ast, p, n.a, checked)
+  }
+  let m = meta_get(p, cond)
+  if n.kind != NK_EX_BINARY { return none }
+  if n.flags != BIN_GE && n.flags != BIN_LE { return none }
+  if m.sym_id != 0u32 || m.ty_id != TY_BOOL || (m.flags & MF_OP_OVERLOAD) != 0u32 { return none }
+  let idx_expr = if n.flags == BIN_GE { n.a } else { n.b }
+  let len_expr = if n.flags == BIN_GE { n.b } else { n.a }
+  let idx_meta = meta_get(p, idx_expr)
+  let len_meta = meta_get(p, len_expr)
+  if idx_meta.ty_id != len_meta.ty_id { return none }
+  if idx_meta.ty_id != TY_USIZE { return none }
+  if (idx_meta.flags & (MF_OP_OVERLOAD | MF_BOX_DEREF | MF_CONST_EVAL)) != 0u32 { return none }
+  let idx = direct_binding(ast, p, gi_strip(ast, idx_expr))
+  if idx == 0u32 { return none }
+  if checked && !gi_index_ok(p, idx) { return none }
+  let buf = gi_length_buffer_ex(ast, p, len_expr, checked)
+  if buf == 0u32 { return none }
+  (buf, idx)
+}
+
+// Fixed length of a named fixed-array binding, or 0 for anything else
+// (including a zero-length array, which callers treat as unproven).
+pub fn gi_fixed_len(ref p: Program, sid: U32) unsafe -> U64 {
+  if sid == 0u32 { return 0u64 }
+  let s = sym_get(p, sid)
+  if s.kind != SK_LOCAL && s.kind != SK_PARAM { return 0u64 }
+  var t = ty_get(p, s.ty_id)
+  if t.kind == TK_TY_REF || t.kind == TK_TY_INOUT {
+    t = ty_get(p, t.a)
+  }
+  if t.kind != TK_TY_ARRAY { return 0u64 }
+  t.val
+}
+
+fn gi_fixed_len_ex(ref ast: Ast, ref p: Program, cond: U32, checked: Bool, negated: Bool) unsafe -> (U32, U64) {
+  let none = (0u32, 0u64)
+  if cond == 0u32 { return none }
+  let n = ast_get(ast, cond)
+  let m = meta_get(p, cond)
+  if n.kind == NK_EX_UNARY && n.flags == UN_NOT {
+    if negated { return none }
+    return gi_fixed_len_ex(ast, p, n.a, checked, true)
+  }
+  if n.kind != NK_EX_BINARY { return none }
+  if !negated && n.flags == BIN_AND {
+    if m.sym_id != 0u32 || (m.flags & MF_OP_OVERLOAD) != 0u32 { return none }
+    return gi_fixed_len_ex(ast, p, n.a, checked, negated)
+  }
+  let want_lt = !negated
+  if want_lt && n.flags != BIN_LT && n.flags != BIN_GT { return none }
+  if !want_lt && n.flags != BIN_GE && n.flags != BIN_LE { return none }
+  if m.sym_id != 0u32 || m.ty_id != TY_BOOL || (m.flags & MF_OP_OVERLOAD) != 0u32 { return none }
+  let idx_first = n.flags == BIN_LT || n.flags == BIN_GE
+  let idx_expr = if idx_first { n.a } else { n.b }
+  let len_expr = if idx_first { n.b } else { n.a }
+  let idx_meta = meta_get(p, idx_expr)
+  let len_meta = meta_get(p, len_expr)
+  if idx_meta.ty_id != TY_USIZE || len_meta.ty_id != TY_USIZE { return none }
+  if (idx_meta.flags & (MF_OP_OVERLOAD | MF_BOX_DEREF | MF_CONST_EVAL)) != 0u32 { return none }
+  if (len_meta.flags & (MF_OP_OVERLOAD | MF_BOX_DEREF | MF_CONST_EVAL)) != 0u32 { return none }
+  let ln = ast_get(ast, gi_strip(ast, len_expr))
+  if ln.kind != NK_EX_INT || ln.val > 0x7fffffffu64 { return none }
+  let idx = direct_binding(ast, p, gi_strip(ast, idx_expr))
+  if idx == 0u32 { return none }
+  if checked && !gi_index_ok(p, idx) { return none }
+  (idx, ln.val)
+}
+
+// SWT-070: a fixed-array length guard. `#arr` and `arr.len()` on a
+// fixed array desugar to the literal length in sema, so the guard is
+// `idx < N` (either order), or the left conjunct of an `&&` chain. The
+// fact (index, N) authorizes any read `arr[idx]` whose fixed length
+// is exactly N; the buffer identity is irrelevant because a fixed
+// length cannot change.
+pub fn gi_guard_fixed_len(ref ast: Ast, ref p: Program, cond: U32) unsafe -> (U32, U64) {
+  gi_fixed_len_ex(ast, p, cond, true, false)
+}
+
+pub fn gi_neg_guard_fixed_len(ref ast: Ast, ref p: Program, cond: U32) unsafe -> (U32, U64) {
+  gi_fixed_len_ex(ast, p, cond, true, true)
+}
+
+// Diagnosis codes for a guard that was recognized but not accepted.
+// Backends map them to stable `guard-proof` note reasons.
+pub const GI_DIAG_OK: U32 = 0u32
+pub const GI_DIAG_NO_GUARD: U32 = 1u32
+pub const GI_DIAG_BUFFER_UNSTABLE: U32 = 2u32
+pub const GI_DIAG_INDEX_UNSTABLE: U32 = 3u32
+pub const GI_DIAG_BODY_UNSAFE: U32 = 4u32
+pub const GI_DIAG_BODY_MUTATES_BUFFER: U32 = 5u32
+pub const GI_DIAG_BODY_MUTATES_INDEX: U32 = 6u32
+pub const GI_DIAG_WRITE: U32 = 7u32
+pub const GI_DIAG_OTHER_BUFFER: U32 = 8u32
+pub const GI_DIAG_OTHER_INDEX: U32 = 9u32
+pub const GI_DIAG_FIXED_MISMATCH: U32 = 10u32
+pub const GI_DIAG_NO_ACTIVE: U32 = 11u32
+pub const GI_DIAG_HELPER: U32 = 12u32
+
+pub fn gi_diag_reason(code: U32) unsafe -> Str {
+  if code == GI_DIAG_OK { return str_lit("guard_ok") }
+  if code == GI_DIAG_NO_GUARD { return str_lit("no_guard") }
+  if code == GI_DIAG_BUFFER_UNSTABLE { return str_lit("buffer_unstable") }
+  if code == GI_DIAG_INDEX_UNSTABLE { return str_lit("index_unstable") }
+  if code == GI_DIAG_BODY_UNSAFE { return str_lit("guard_body_unsafe") }
+  if code == GI_DIAG_BODY_MUTATES_BUFFER { return str_lit("guard_body_mutates_buffer") }
+  if code == GI_DIAG_BODY_MUTATES_INDEX { return str_lit("guard_body_mutates_index") }
+  if code == GI_DIAG_WRITE { return str_lit("element_write") }
+  if code == GI_DIAG_OTHER_BUFFER { return str_lit("guard_other_buffer") }
+  if code == GI_DIAG_OTHER_INDEX { return str_lit("guard_other_index") }
+  if code == GI_DIAG_FIXED_MISMATCH { return str_lit("guard_fixed_length_mismatch") }
+  if code == GI_DIAG_NO_ACTIVE { return str_lit("no_active_guard") }
+  if code == GI_DIAG_HELPER { return str_lit("helper_all_calls_guarded") }
+  str_lit("no_active_guard")
+}
+
+fn gi_has_unsafe(ref ast: Ast, ref p: Program, id: U32, inout budget: U32) unsafe -> Bool {
+  if id == 0u32 { return false }
+  if budget == 0u32 { return true }
+  budget -= 1u32
+  let n = ast_get(ast, id)
+  let k = n.kind
+  if k == NK_EX_UNSAFE || k == NK_EX_ASM { return true }
+  if k == NK_EX_HANDLE || k == NK_EX_CLOS || k == NK_EX_SELECT || k == NK_EX_PERFORM { return true }
+  if k == NK_EX_INT || k == NK_EX_FLOAT || k == NK_EX_BOOL || k == NK_EX_STR || k == NK_EX_CHAR || k == NK_EX_BYTES || k == NK_EX_UNIT || k == NK_EX_IDENT || k == NK_EX_SELF { return false }
+  if k == NK_EX_BLOCK || k == NK_EX_TUPLE || k == NK_EX_ARRAY || k == NK_EX_CT_LIST {
+    let c = ast_list_len(ast, n.a)
+    var i = 0usize
+    while i < c {
+      if gi_has_unsafe(ast, p, ast_list_item(ast, n.a, i), inout budget) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  if k == NK_EX_ARG {
+    return gi_has_unsafe(ast, p, n.a, inout budget)
+  }
+  if k == NK_EX_CALL {
+    if gi_has_unsafe(ast, p, n.a, inout budget) { return true }
+    let c = ast_list_len(ast, n.b)
+    var i = 0usize
+    while i < c {
+      if gi_has_unsafe(ast, p, ast_get(ast, ast_list_item(ast, n.b, i)).a, inout budget) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  if k == NK_EX_BINARY || k == NK_EX_INDEX || k == NK_EX_ARRAY_REP || k == NK_EX_ELSE {
+    return gi_has_unsafe(ast, p, n.a, inout budget) || gi_has_unsafe(ast, p, n.b, inout budget)
+  }
+  if k == NK_EX_RANGE {
+    if gi_has_unsafe(ast, p, n.a, inout budget) || gi_has_unsafe(ast, p, n.b, inout budget) { return true }
+    return n.c != 0u32 && gi_has_unsafe(ast, p, n.c, inout budget)
+  }
+  if k == NK_EX_IF {
+    if gi_has_unsafe(ast, p, n.a, inout budget) || gi_has_unsafe(ast, p, n.b, inout budget) { return true }
+    return gi_has_unsafe(ast, p, n.c, inout budget)
+  }
+  if k == NK_EX_WHILE {
+    return gi_has_unsafe(ast, p, n.a, inout budget) || gi_has_unsafe(ast, p, n.b, inout budget)
+  }
+  if k == NK_EX_FOR {
+    if gi_has_unsafe(ast, p, n.b, inout budget) || gi_has_unsafe(ast, p, n.c, inout budget) { return true }
+    return gi_has_unsafe(ast, p, n.d, inout budget)
+  }
+  if k == NK_EX_WITH {
+    return gi_has_unsafe(ast, p, n.a, inout budget) || gi_has_unsafe(ast, p, n.c, inout budget)
+  }
+  if k == NK_EX_MATCH {
+    if gi_has_unsafe(ast, p, n.a, inout budget) { return true }
+    let c = ast_list_len(ast, n.b)
+    var i = 0usize
+    while i < c {
+      let arm = ast_get(ast, ast_list_item(ast, n.b, i))
+      if gi_has_unsafe(ast, p, arm.b, inout budget) || gi_has_unsafe(ast, p, arm.c, inout budget) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  if k == NK_ST_ASSIGN {
+    return gi_has_unsafe(ast, p, n.a, inout budget) || gi_has_unsafe(ast, p, n.b, inout budget)
+  }
+  if k == NK_ST_LET {
+    return gi_has_unsafe(ast, p, n.c, inout budget) || gi_has_unsafe(ast, p, n.d, inout budget)
+  }
+  if k == NK_ST_VAR {
+    return gi_has_unsafe(ast, p, n.c, inout budget)
+  }
+  if k == NK_ST_EXPR || k == NK_ST_RET || k == NK_ST_FAIL || k == NK_ST_BREAK || k == NK_ST_CONT || k == NK_ST_ASSERT {
+    return gi_has_unsafe(ast, p, n.a, inout budget)
+  }
+  if k == NK_EX_UNARY || k == NK_EX_FIELD || k == NK_EX_TRY || k == NK_EX_TURBO || k == NK_EX_LOOP || k == NK_EX_SCOPE || k == NK_EX_FMT || k == NK_EX_INOUT_P {
+    return gi_has_unsafe(ast, p, n.a, inout budget)
+  }
+  true
+}
+
+// The guarded region (a body, or the right operand of `&&`) must neither
+// mutate the buffer/index bindings nor contain unsafe/asm constructs.
+// Element stores also reject: this pass covers reads only. The whole
+// condition is scanned too: conjuncts evaluated after the guard
+// comparison (`i < #xs && shorten(inout xs)`) run before the guarded
+// region, so a mutation there invalidates the proof just as a mutation
+// in the body does.
+pub fn gi_body_ok(ref ast: Ast, ref p: Program, cond: U32, body: U32, buf: U32, idx: U32) unsafe -> Bool {
+  if buf == 0u32 || idx == 0u32 || body == 0u32 { return false }
+  var budget = 512u32
+  if gi_has_unsafe(ast, p, cond, inout budget) { return false }
+  budget = 512u32
+  if gi_has_unsafe(ast, p, body, inout budget) { return false }
+  if loop_sym_mutated(ast, p, cond, idx, false) { return false }
+  if loop_sym_mutated(ast, p, cond, buf, false) { return false }
+  if loop_sym_mutated(ast, p, body, idx, false) { return false }
+  if loop_sym_mutated(ast, p, body, buf, false) { return false }
+  true
+}
+
+// SWT-070 invalidation diagnosis: why a recognized guard for `cond`
+// over `body` was not accepted. Returns (buffer, index, code); the
+// buffer is 0 for a fixed-length literal guard. GI_DIAG_OK means the
+// guard should have been accepted (the caller raced a different
+// region), so backends emit no note for it.
+pub fn gi_guard_diagnosis(ref ast: Ast, ref p: Program, cond: U32, body: U32) unsafe -> (U32, U32, U32) {
+  let (buf, idx) = gi_guard_pair_ex(ast, p, cond, false)
+  if buf == 0u32 {
+    let (fidx, _) = gi_fixed_len_ex(ast, p, cond, false, false)
+    if fidx == 0u32 { return (0u32, 0u32, GI_DIAG_NO_GUARD) }
+    if !gi_index_ok(p, fidx) { return (0u32, fidx, GI_DIAG_INDEX_UNSTABLE) }
+    var budget = 512u32
+    if gi_has_unsafe(ast, p, cond, inout budget) { return (0u32, fidx, GI_DIAG_BODY_UNSAFE) }
+    if loop_sym_mutated(ast, p, cond, fidx, false) { return (0u32, fidx, GI_DIAG_BODY_MUTATES_INDEX) }
+    budget = 512u32
+    if body != 0u32 && gi_has_unsafe(ast, p, body, inout budget) { return (0u32, fidx, GI_DIAG_BODY_UNSAFE) }
+    if body != 0u32 && loop_sym_mutated(ast, p, body, fidx, false) { return (0u32, fidx, GI_DIAG_BODY_MUTATES_INDEX) }
+    return (0u32, fidx, GI_DIAG_OK)
+  }
+  if !gi_buffer_ok(p, buf) { return (buf, idx, GI_DIAG_BUFFER_UNSTABLE) }
+  if !gi_index_ok(p, idx) { return (buf, idx, GI_DIAG_INDEX_UNSTABLE) }
+  var budget = 512u32
+  if gi_has_unsafe(ast, p, cond, inout budget) { return (buf, idx, GI_DIAG_BODY_UNSAFE) }
+  if loop_sym_mutated(ast, p, cond, buf, false) { return (buf, idx, GI_DIAG_BODY_MUTATES_BUFFER) }
+  if loop_sym_mutated(ast, p, cond, idx, false) { return (buf, idx, GI_DIAG_BODY_MUTATES_INDEX) }
+  budget = 512u32
+  if body != 0u32 && gi_has_unsafe(ast, p, body, inout budget) { return (buf, idx, GI_DIAG_BODY_UNSAFE) }
+  if body != 0u32 && loop_sym_mutated(ast, p, body, buf, false) { return (buf, idx, GI_DIAG_BODY_MUTATES_BUFFER) }
+  if body != 0u32 && loop_sym_mutated(ast, p, body, idx, false) { return (buf, idx, GI_DIAG_BODY_MUTATES_INDEX) }
+  (buf, idx, GI_DIAG_OK)
+}
+
+// SWT-071 region-local variants. Passing a buffer by `ref` to a call
+// sets program-wide flags that disqualify the direct (backend) proof
+// everywhere, which is exactly the canonical helper-call shape. For
+// call-site coverage the weaker, local question suffices: the type
+// and mode of both bindings, plus a region scan proving neither
+// binding changes between the guard and the call.
+fn gi_is_buffer_type(ref p: Program, sid: U32) unsafe -> Bool {
+  if sid == 0u32 { return false }
+  let s = sym_get(p, sid)
+  if s.kind != SK_LOCAL && s.kind != SK_PARAM { return false }
+  var t = ty_get(p, s.ty_id)
+  if t.kind == TK_TY_REF || t.kind == TK_TY_INOUT {
+    t = ty_get(p, t.a)
+  }
+  t.kind == TK_TY_LIST || t.kind == TK_TY_ARRAY
+}
+
+fn gi_index_region_ok(ref p: Program, sid: U32) unsafe -> Bool {
+  if sid == 0u32 { return false }
+  let s = sym_get(p, sid)
+  if s.kind != SK_LOCAL && s.kind != SK_PARAM { return false }
+  if s.ty_id != TY_USIZE { return false }
+  if s.kind == SK_PARAM && sym_pmode(s) != PMODE_OWNED { return false }
+  true
+}
+
+pub fn gi_guard_pair_region(ref ast: Ast, ref p: Program, cond: U32) unsafe -> (U32, U32) {
+  let (buf, idx) = gi_guard_pair_ex(ast, p, cond, false)
+  if buf == 0u32 || !gi_is_buffer_type(p, buf) || !gi_index_region_ok(p, idx) { return (0u32, 0u32) }
+  (buf, idx)
+}
+
+pub fn gi_neg_guard_pair_region(ref ast: Ast, ref p: Program, cond: U32) unsafe -> (U32, U32) {
+  let (buf, idx) = gi_neg_guard_pair_ex(ast, p, cond, false)
+  if buf == 0u32 || !gi_is_buffer_type(p, buf) || !gi_index_region_ok(p, idx) { return (0u32, 0u32) }
+  (buf, idx)
+}
+
+pub fn gi_guard_fixed_region(ref ast: Ast, ref p: Program, cond: U32, negated: Bool) unsafe -> (U32, U64) {
+  let (idx, len) = gi_fixed_len_ex(ast, p, cond, false, negated)
+  if idx == 0u32 || !gi_index_region_ok(p, idx) { return (0u32, 0u64) }
+  (idx, len)
+}
+
+// Place root of an expression: strip ref/inout wrappers, fields and
+// indices down to the named binding, if any.
+fn gi_place_base(ref ast: Ast, ref p: Program, id: U32) unsafe -> U32 {
+  var cur = gi_strip(ast, id)
+  var steps = 0u32
+  while cur != 0u32 && steps < 16u32 {
+    let n = ast_get(ast, cur)
+    if n.kind == NK_EX_FIELD || n.kind == NK_EX_INDEX {
+      cur = gi_strip(ast, n.a)
+      steps += 1u32
+    } else {
+      return direct_binding(ast, p, cur)
+    }
+  }
+  0u32
+}
+
+// True when `id` may change the named buffer binding. The one
+// permitted borrow is the verified read-only helper call passing
+// exactly this binding at its buffer position (plus built-in length
+// reads); every other call mentioning the binding, any assignment
+// rooted at it, and any other ref/inout borrow rejects. Unknown
+// node shapes reject. Callers combine this with gi_has_unsafe and
+// loop_sym_mutated for the index, so closures/handlers never reach
+// an allowance here.
+fn gi_region_buf_unstable(ref ast: Ast, ref p: Program, id: U32, buf: U32, helper: U32, buf_pos: USize, inout budget: U32) unsafe -> Bool {
+  if id == 0u32 { return false }
+  if budget == 0u32 { return true }
+  budget -= 1u32
+  let n = ast_get(ast, id)
+  let m = meta_get(p, id)
+  let k = n.kind
+  if k == NK_EX_UNSAFE || k == NK_EX_ASM || k == NK_EX_HANDLE || k == NK_EX_CLOS || k == NK_EX_SELECT || k == NK_EX_PERFORM { return true }
+  if k == NK_EX_INT || k == NK_EX_FLOAT || k == NK_EX_BOOL || k == NK_EX_STR || k == NK_EX_CHAR || k == NK_EX_BYTES || k == NK_EX_UNIT || k == NK_EX_IDENT || k == NK_EX_SELF { return false }
+  if k == NK_ST_ASSIGN {
+    if gi_place_base(ast, p, n.a) == buf { return true }
+    return gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, n.b, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_INOUT_P || (k == NK_EX_UNARY && n.flags == UN_REF) {
+    if gi_place_base(ast, p, id) == buf { return true }
+    return gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_CALL {
+    if m.aux1 == INTR_M_LIST_LEN && (m.flags & MF_BUILTIN_METHOD) != 0u32 {
+      return false
+    }
+    let argc = ast_list_len(ast, n.b)
+    if m.sym_id == helper && (m.flags & (MF_METHOD_CALL | MF_CLOSURE_CALL | MF_DYN_CALL | MF_OP_OVERLOAD)) == 0u32 && buf_pos < argc {
+      let barg = ast_get(ast, ast_list_item(ast, n.b, buf_pos)).a
+      if gi_place_base(ast, p, barg) == buf {
+        var i = 0usize
+        while i < argc {
+          if i != buf_pos {
+            let aarg = ast_get(ast, ast_list_item(ast, n.b, i)).a
+            if gi_place_base(ast, p, aarg) == buf { return true }
+            if gi_region_buf_unstable(ast, p, aarg, buf, helper, buf_pos, inout budget) { return true }
+          }
+          i += 1usize
+        }
+        return false
+      }
+    }
+    if gi_place_base(ast, p, n.a) == buf && ast_get(ast, n.a).kind == NK_EX_FIELD { return true }
+    var i = 0usize
+    while i < argc {
+      let aarg = ast_get(ast, ast_list_item(ast, n.b, i)).a
+      if gi_place_base(ast, p, aarg) == buf { return true }
+      if gi_region_buf_unstable(ast, p, aarg, buf, helper, buf_pos, inout budget) { return true }
+      i += 1usize
+    }
+    return gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_BLOCK || k == NK_EX_TUPLE || k == NK_EX_ARRAY || k == NK_EX_CT_LIST {
+    let c = ast_list_len(ast, n.a)
+    var i = 0usize
+    while i < c {
+      if gi_region_buf_unstable(ast, p, ast_list_item(ast, n.a, i), buf, helper, buf_pos, inout budget) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  if k == NK_EX_ARG {
+    return gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_BINARY || k == NK_EX_INDEX || k == NK_EX_ARRAY_REP || k == NK_EX_ELSE {
+    return gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, n.b, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_RANGE {
+    if gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, n.b, buf, helper, buf_pos, inout budget) { return true }
+    return n.c != 0u32 && gi_region_buf_unstable(ast, p, n.c, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_IF {
+    return gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, n.b, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, n.c, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_WHILE {
+    return gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, n.b, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_FOR {
+    return gi_region_buf_unstable(ast, p, n.b, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, n.c, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, n.d, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_WITH {
+    return gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, n.c, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_MATCH {
+    if gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget) { return true }
+    let c = ast_list_len(ast, n.b)
+    var i = 0usize
+    while i < c {
+      let arm = ast_get(ast, ast_list_item(ast, n.b, i))
+      if gi_region_buf_unstable(ast, p, arm.b, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, arm.c, buf, helper, buf_pos, inout budget) { return true }
+      i += 1usize
+    }
+    return false
+  }
+  if k == NK_ST_LET {
+    return gi_region_buf_unstable(ast, p, n.c, buf, helper, buf_pos, inout budget) || gi_region_buf_unstable(ast, p, n.d, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_ST_VAR {
+    return gi_region_buf_unstable(ast, p, n.c, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_ST_EXPR || k == NK_ST_RET || k == NK_ST_FAIL || k == NK_ST_BREAK || k == NK_ST_CONT || k == NK_ST_ASSERT {
+    return gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget)
+  }
+  if k == NK_EX_UNARY || k == NK_EX_FIELD || k == NK_EX_TRY || k == NK_EX_TURBO || k == NK_EX_LOOP || k == NK_EX_SCOPE || k == NK_EX_FMT {
+    return gi_region_buf_unstable(ast, p, n.a, buf, helper, buf_pos, inout budget)
+  }
+  true
+}
+
+// Region stability for a helper-call guard: neither binding changes
+// between `cond` and any point of `body`, except that the verified
+// helper itself may borrow the buffer read-only.
+pub fn gi_helper_region_ok(ref ast: Ast, ref p: Program, cond: U32, body: U32, buf: U32, idx: U32, helper: U32, buf_pos: USize) unsafe -> Bool {
+  if buf == 0u32 || idx == 0u32 || body == 0u32 { return false }
+  var budget = 2048u32
+  if gi_has_unsafe(ast, p, cond, inout budget) { return false }
+  // Conjuncts after the guard comparison run before the body (and
+  // before any helper call in the right operand of `&&`), so they
+  // must leave both bindings intact; the verified helper itself is
+  // the only permitted borrow, exactly as in the body scan below.
+  if loop_sym_mutated(ast, p, cond, idx, false) { return false }
+  var cbudget = 4096u32
+  if gi_region_buf_unstable(ast, p, cond, buf, helper, buf_pos, inout cbudget) { return false }
+  budget = 2048u32
+  if gi_has_unsafe(ast, p, body, inout budget) { return false }
+  if loop_sym_mutated(ast, p, body, idx, false) { return false }
+  if !loop_sym_mutated(ast, p, body, buf, false) { return true }
+  budget = 4096u32
+  !gi_region_buf_unstable(ast, p, body, buf, helper, buf_pos, inout budget)
+}
+
+// A subscript node reads exactly the guarded pair: `buf[idx]` with both
+// sides direct idents of the proven symbols. Slices never qualify.
+pub fn gi_access_pair(ref ast: Ast, ref p: Program, id: U32) unsafe -> (U32, U32) {
+  let none = (0u32, 0u32)
+  if id == 0u32 { return none }
+  let n = ast_get(ast, id)
+  let m = meta_get(p, id)
+  if n.kind != NK_EX_INDEX { return none }
+  if (m.flags & (MF_OP_OVERLOAD | MF_SLICE)) != 0u32 { return none }
+  let buf = direct_binding(ast, p, gi_strip(ast, n.a))
+  let idx = direct_binding(ast, p, gi_strip(ast, n.b))
+  if buf == 0u32 || idx == 0u32 { return none }
+  (buf, idx)
+}
+
+// ---------------------------------------------------------------------------
+// SWT-071: carry a proven bound across a direct, read-only helper call.
+//
+// `gi_helper_pair` proves a private helper's (buffer, index) parameter
+// pair from its call sites: EVERY direct call in the program must pass
+// exactly the actuals of an active own-length or fixed-length guard,
+// with both actuals stable direct bindings. The helper itself must be
+// read-only for the pair (no `inout` parameters at all, no mutation of
+// either parameter, no unsafe/asm/closure/handler/select/perform).
+// Any other use of the helper symbol (taken as a value, called
+// indirectly, recursively, from a deferred context, or not covered by
+// a guard) rejects the pair and the ordinary checked path remains.
+// A final flat scan over every AST node rejects any helper call or
+// value reference the contextual walk did not record, so an
+// unrecognized node shape can only lose the optimization, never
+// invent a proof.
+// ---------------------------------------------------------------------------
+
+struct GiScan {
+  helper: U32
+  buf_pos: USize
+  idx_pos: USize
+  calls: USize
+  bad: Bool
+  budget: U32
+  cur_fn: U32
+  deferred: Bool
+  facts_buf: [U32; 8]
+  facts_idx: [U32; 8]
+  facts_len: [U64; 8]
+  facts_count: USize
+  covered_calls: U32Vec
+  covered_callees: U32Vec
+}
+
+fn gi_scan_push(inout s: GiScan, buf: U32, idx: U32, len: U64) unsafe -> Unit {
+  if s.facts_count >= 8usize {
+    s.bad = true
+    return
+  }
+  s.facts_buf[s.facts_count] = buf
+  s.facts_idx[s.facts_count] = idx
+  s.facts_len[s.facts_count] = len
+  s.facts_count += 1usize
+}
+
+fn gi_scan_list(inout a: Arena, ref ast: Ast, ref p: Program, list_id: U32, inout s: GiScan) unsafe -> Unit {
+  if list_id == 0u32 { return }
+  let c = ast_list_len(ast, list_id)
+  var i = 0usize
+  while i < c {
+    gi_scan_node(inout a, ast, p, ast_list_item(ast, list_id, i), inout s)
+    i += 1usize
+  }
+}
+
+fn gi_definitely_exits(ref ast: Ast, id: U32, depth: U32) unsafe -> Bool {
+  if id == 0u32 || depth > 8u32 { return false }
+  let n = ast_get(ast, id)
+  if n.kind == NK_ST_RET || n.kind == NK_ST_FAIL || n.kind == NK_ST_BREAK || n.kind == NK_ST_CONT { return true }
+  if n.kind == NK_EX_BLOCK {
+    let c = ast_list_len(ast, n.a)
+    if c == 0usize { return false }
+    return gi_definitely_exits(ast, ast_list_item(ast, n.a, c - 1usize), depth + 1u32)
+  }
+  if n.kind == NK_ST_EXPR {
+    return gi_definitely_exits(ast, n.a, depth + 1u32)
+  }
+  if n.kind == NK_EX_IF && n.c != 0u32 {
+    return gi_definitely_exits(ast, n.b, depth + 1u32) && gi_definitely_exits(ast, n.c, depth + 1u32)
+  }
+  false
+}
+
+// The fact an early-exit statement leaves for the rest of its block:
+// (buffer, index, fixed_len, cond). Index 0 means no usable fact.
+fn gi_early_exit_fact(ref ast: Ast, ref p: Program, stmt: U32) unsafe -> (U32, U32, U64, U32) {
+  let none = (0u32, 0u32, 0u64, 0u32)
+  var cur = stmt
+  if cur == 0u32 { return none }
+  if ast_get(ast, cur).kind == NK_ST_EXPR {
+    cur = ast_get(ast, cur).a
+  }
+  let n = ast_get(ast, cur)
+  if n.kind != NK_EX_IF || n.c != 0u32 { return none }
+  if !gi_definitely_exits(ast, n.b, 0u32) { return none }
+  let (buf, idx) = gi_neg_guard_pair_region(ast, p, n.a)
+  if buf != 0u32 { return (buf, idx, 0u64, n.a) }
+  let (fidx, flen) = gi_guard_fixed_region(ast, p, n.a, true)
+  if fidx != 0u32 && flen != 0u64 { return (0u32, fidx, flen, n.a) }
+  none
+}
+
+// Every remaining statement must leave the fact intact, checked with
+// the same conservative scans as a guarded body.
+fn gi_remaining_ok(ref ast: Ast, ref p: Program, list_id: U32, from: USize, cond: U32, buf: U32, idx: U32, helper: U32, buf_pos: USize) unsafe -> Bool {
+  var budget = 512u32
+  if gi_has_unsafe(ast, p, cond, inout budget) { return false }
+  // The negated-guard condition may itself wrap a conjunction
+  // (`!(i < #xs && shorten(inout xs))`): anything it evaluates after
+  // the comparison invalidates the fall-through fact.
+  if loop_sym_mutated(ast, p, cond, idx, false) { return false }
+  if buf != 0u32 {
+    var cbudget = 4096u32
+    if gi_region_buf_unstable(ast, p, cond, buf, helper, buf_pos, inout cbudget) { return false }
+  }
+  let c = ast_list_len(ast, list_id)
+  var i = from
+  while i < c {
+    let st = ast_list_item(ast, list_id, i)
+    budget = 512u32
+    if gi_has_unsafe(ast, p, st, inout budget) { return false }
+    if buf != 0u32 && loop_sym_mutated(ast, p, st, buf, false) {
+      var budget2 = 4096u32
+      if gi_region_buf_unstable(ast, p, st, buf, helper, buf_pos, inout budget2) { return false }
+    }
+    if loop_sym_mutated(ast, p, st, idx, false) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn gi_scan_stmt_list(inout a: Arena, ref ast: Ast, ref p: Program, list_id: U32, inout s: GiScan) unsafe -> Unit {
+  if list_id == 0u32 { return }
+  let base = s.facts_count
+  let c = ast_list_len(ast, list_id)
+  var i = 0usize
+  while i < c {
+    let stmt = ast_list_item(ast, list_id, i)
+    gi_scan_node(inout a, ast, p, stmt, inout s)
+    if s.facts_count == base && !s.bad {
+      let (buf, idx, flen, cond) = gi_early_exit_fact(ast, p, stmt)
+      if idx != 0u32 && gi_remaining_ok(ast, p, list_id, i + 1usize, cond, buf, idx, s.helper, s.buf_pos) {
+        gi_scan_push(inout s, buf, idx, flen)
+      }
+    }
+    i += 1usize
+  }
+  s.facts_count = base
+}
+
+fn gi_scan_deferred(inout a: Arena, ref ast: Ast, ref p: Program, id: U32, inout s: GiScan) unsafe -> Unit {
+  let saved = s.deferred
+  s.deferred = true
+  gi_scan_node(inout a, ast, p, id, inout s)
+  s.deferred = saved
+}
+
+fn gi_scan_call(inout a: Arena, ref ast: Ast, ref p: Program, nid: U32, n: Node, m: NodeMeta, inout s: GiScan) unsafe -> Unit {
+  if m.sym_id == s.helper {
+    if s.cur_fn == s.helper || s.deferred {
+      s.bad = true
+    }
+    if (m.flags & (MF_METHOD_CALL | MF_CLOSURE_CALL | MF_DYN_CALL | MF_OP_OVERLOAD)) != 0u32 {
+      s.bad = true
+    }
+    let _ = u32vec_push(inout a, inout s.covered_calls, nid)
+    let callee = ast_get(ast, n.a)
+    if callee.kind == NK_EX_IDENT {
+      let _ = u32vec_push(inout a, inout s.covered_callees, n.a)
+    }
+    s.calls += 1usize
+    let argc = ast_list_len(ast, n.b)
+    if s.buf_pos >= argc || s.idx_pos >= argc {
+      s.bad = true
+    } else {
+      let barg = ast_get(ast, ast_list_item(ast, n.b, s.buf_pos)).a
+      let iarg = ast_get(ast, ast_list_item(ast, n.b, s.idx_pos)).a
+      let abuf = direct_binding(ast, p, gi_strip(ast, barg))
+      let aidx = direct_binding(ast, p, gi_strip(ast, iarg))
+      var ok = false
+      var fi = 0usize
+      while fi < s.facts_count {
+        if s.facts_len[fi] == 0u64 {
+          if abuf != 0u32 && s.facts_buf[fi] == abuf && s.facts_idx[fi] == aidx {
+            ok = true
+          }
+        } else if aidx != 0u32 && s.facts_buf[fi] == 0u32 && s.facts_idx[fi] == aidx && gi_fixed_len(p, abuf) >= s.facts_len[fi] && gi_fixed_len(p, abuf) != 0u64 {
+          ok = true
+        }
+        fi += 1usize
+      }
+      if !ok { s.bad = true }
+    }
+    // Arguments may themselves contain nested direct calls.
+    let ac = ast_list_len(ast, n.b)
+    var i = 0usize
+    while i < ac {
+      gi_scan_node(inout a, ast, p, ast_get(ast, ast_list_item(ast, n.b, i)).a, inout s)
+      i += 1usize
+    }
+    return
+  }
+  gi_scan_node(inout a, ast, p, n.a, inout s)
+  let ac = ast_list_len(ast, n.b)
+  var i = 0usize
+  while i < ac {
+    gi_scan_node(inout a, ast, p, ast_get(ast, ast_list_item(ast, n.b, i)).a, inout s)
+    i += 1usize
+  }
+}
+
+fn gi_scan_node(inout a: Arena, ref ast: Ast, ref p: Program, id: U32, inout s: GiScan) unsafe -> Unit {
+  if id == 0u32 || s.bad {
+    return
+  }
+  if s.budget == 0u32 {
+    s.bad = true
+    return
+  }
+  s.budget -= 1u32
+  let n = ast_get(ast, id)
+  let m = meta_get(p, id)
+  let k = n.kind
+  if k == NK_EX_IDENT || k == NK_EX_SELF {
+    if m.sym_id == s.helper {
+      s.bad = true
+    }
+    return
+  }
+  if k == NK_EX_INT || k == NK_EX_FLOAT || k == NK_EX_BOOL || k == NK_EX_STR || k == NK_EX_CHAR || k == NK_EX_BYTES || k == NK_EX_UNIT {
+    return
+  }
+  if k == NK_EX_IF {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    let base = s.facts_count
+    let (buf, idx) = gi_guard_pair_region(ast, p, n.a)
+    if buf != 0u32 && gi_helper_region_ok(ast, p, n.a, n.b, buf, idx, s.helper, s.buf_pos) {
+      gi_scan_push(inout s, buf, idx, 0u64)
+    } else if buf == 0u32 {
+      let (fidx, flen) = gi_guard_fixed_region(ast, p, n.a, false)
+      if fidx != 0u32 && flen != 0u64 && gi_body_ok(ast, p, n.a, n.b, fidx, fidx) {
+        gi_scan_push(inout s, 0u32, fidx, flen)
+      }
+    }
+    gi_scan_node(inout a, ast, p, n.b, inout s)
+    s.facts_count = base
+    gi_scan_node(inout a, ast, p, n.c, inout s)
+    return
+  }
+  if k == NK_EX_BINARY && n.flags == BIN_AND {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    let base = s.facts_count
+    let (buf, idx) = gi_guard_pair_region(ast, p, id)
+    if buf != 0u32 && gi_helper_region_ok(ast, p, id, n.b, buf, idx, s.helper, s.buf_pos) {
+      gi_scan_push(inout s, buf, idx, 0u64)
+    } else if buf == 0u32 {
+      let (fidx, flen) = gi_guard_fixed_region(ast, p, id, false)
+      if fidx != 0u32 && flen != 0u64 && gi_body_ok(ast, p, id, n.b, fidx, fidx) {
+        gi_scan_push(inout s, 0u32, fidx, flen)
+      }
+    }
+    gi_scan_node(inout a, ast, p, n.b, inout s)
+    s.facts_count = base
+    return
+  }
+  if k == NK_EX_WHILE && n.flags == 0u32 {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    let base = s.facts_count
+    let (buf, idx) = gi_guard_pair_region(ast, p, n.a)
+    if buf != 0u32 && gi_helper_region_ok(ast, p, n.a, n.b, buf, idx, s.helper, s.buf_pos) {
+      gi_scan_push(inout s, buf, idx, 0u64)
+    }
+    gi_scan_node(inout a, ast, p, n.b, inout s)
+    s.facts_count = base
+    return
+  }
+  if k == NK_EX_BLOCK {
+    gi_scan_stmt_list(inout a, ast, p, n.a, inout s)
+    return
+  }
+  if k == NK_EX_CALL {
+    gi_scan_call(inout a, ast, p, id, n, m, inout s)
+    return
+  }
+  if k == NK_EX_UNSAFE || k == NK_EX_ASM || k == NK_EX_HANDLE || k == NK_EX_CLOS || k == NK_EX_SELECT || k == NK_EX_PERFORM {
+    gi_scan_deferred(inout a, ast, p, n.a, inout s)
+    gi_scan_deferred(inout a, ast, p, n.b, inout s)
+    gi_scan_deferred(inout a, ast, p, n.c, inout s)
+    gi_scan_deferred(inout a, ast, p, n.d, inout s)
+    return
+  }
+  if k == NK_EX_UNARY && n.flags == UN_SPAWN {
+    gi_scan_deferred(inout a, ast, p, n.a, inout s)
+    return
+  }
+  if k == NK_EX_TUPLE || k == NK_EX_ARRAY || k == NK_EX_CT_LIST {
+    gi_scan_list(inout a, ast, p, n.a, inout s)
+    return
+  }
+  if k == NK_EX_ARG {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    return
+  }
+  if k == NK_EX_BINARY || k == NK_EX_INDEX || k == NK_EX_ARRAY_REP || k == NK_EX_ELSE {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    gi_scan_node(inout a, ast, p, n.b, inout s)
+    return
+  }
+  if k == NK_EX_RANGE {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    gi_scan_node(inout a, ast, p, n.b, inout s)
+    if n.c != 0u32 {
+      gi_scan_node(inout a, ast, p, n.c, inout s)
+    }
+    return
+  }
+  if k == NK_EX_WHILE {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    gi_scan_node(inout a, ast, p, n.b, inout s)
+    return
+  }
+  if k == NK_EX_FOR {
+    gi_scan_node(inout a, ast, p, n.b, inout s)
+    gi_scan_node(inout a, ast, p, n.c, inout s)
+    gi_scan_node(inout a, ast, p, n.d, inout s)
+    return
+  }
+  if k == NK_EX_WITH {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    gi_scan_node(inout a, ast, p, n.c, inout s)
+    return
+  }
+  if k == NK_EX_MATCH {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    let c = ast_list_len(ast, n.b)
+    var i = 0usize
+    while i < c {
+      let arm = ast_get(ast, ast_list_item(ast, n.b, i))
+      gi_scan_node(inout a, ast, p, arm.b, inout s)
+      gi_scan_node(inout a, ast, p, arm.c, inout s)
+      i += 1usize
+    }
+    return
+  }
+  if k == NK_ST_ASSIGN {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    gi_scan_node(inout a, ast, p, n.b, inout s)
+    return
+  }
+  if k == NK_ST_LET {
+    gi_scan_node(inout a, ast, p, n.c, inout s)
+    gi_scan_node(inout a, ast, p, n.d, inout s)
+    return
+  }
+  if k == NK_ST_VAR {
+    gi_scan_node(inout a, ast, p, n.c, inout s)
+    return
+  }
+  if k == NK_ST_EXPR || k == NK_ST_RET || k == NK_ST_FAIL || k == NK_ST_BREAK || k == NK_ST_CONT || k == NK_ST_ASSERT {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    return
+  }
+  if k == NK_EX_UNARY || k == NK_EX_FIELD || k == NK_EX_TRY || k == NK_EX_TURBO || k == NK_EX_LOOP || k == NK_EX_SCOPE || k == NK_EX_FMT || k == NK_EX_INOUT_P {
+    gi_scan_node(inout a, ast, p, n.a, inout s)
+    return
+  }
+  // Unrecognized shape: do not descend. The flat safety scan in
+  // gi_helper_pair rejects any uncovered helper call it may hide.
+}
+
+fn gi_vec_contains(ref v: U32Vec, val: U32) unsafe -> Bool {
+  var i = 0usize
+  while i < v.len {
+    if u32vec_get(v, i) == val { return true }
+    i += 1usize
+  }
+  false
+}
+
+// Body-local candidate search: find a subscript over two of the
+// helper's own parameters without scanning the whole program (the
+// whole-program walk below runs only for a confirmed candidate).
+fn gi_find_pair_in(ref ast: Ast, ref p: Program, id: U32, ref psyms: [U32; 8], nargs: USize, inout buf_pos: USize, inout idx_pos: USize, inout found: Bool, inout budget: U32) unsafe -> Unit {
+  if id == 0u32 || found { return }
+  if budget == 0u32 { return }
+  budget -= 1u32
+  let n = ast_get(ast, id)
+  let k = n.kind
+  if k == NK_EX_INDEX {
+    let (bs, is) = gi_access_pair(ast, p, id)
+    if bs != 0u32 && is != 0u32 && bs != is {
+      var bi = 0usize
+      var ii = 0usize
+      var bf = false
+      var iff = false
+      var bp = 0usize
+      var ip = 0usize
+      while bi < nargs {
+        if psyms[bi] == bs {
+          bf = true
+          bp = bi
+        }
+        bi += 1usize
+      }
+      while ii < nargs {
+        if psyms[ii] == is {
+          iff = true
+          ip = ii
+        }
+        ii += 1usize
+      }
+      if bf && iff {
+        buf_pos = bp
+        idx_pos = ip
+        found = true
+        return
+      }
+    }
+  }
+  if k == NK_EX_INT || k == NK_EX_FLOAT || k == NK_EX_BOOL || k == NK_EX_STR || k == NK_EX_CHAR || k == NK_EX_BYTES || k == NK_EX_UNIT || k == NK_EX_IDENT || k == NK_EX_SELF { return }
+  if k == NK_EX_BLOCK || k == NK_EX_TUPLE || k == NK_EX_ARRAY || k == NK_EX_CT_LIST {
+    let c = ast_list_len(ast, n.a)
+    var i = 0usize
+    while i < c && !found {
+      gi_find_pair_in(ast, p, ast_list_item(ast, n.a, i), ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+      i += 1usize
+    }
+    return
+  }
+  if k == NK_EX_ARG {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+  if k == NK_EX_CALL {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    let c = ast_list_len(ast, n.b)
+    var i = 0usize
+    while i < c && !found {
+      gi_find_pair_in(ast, p, ast_get(ast, ast_list_item(ast, n.b, i)).a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+      i += 1usize
+    }
+    return
+  }
+  if k == NK_EX_BINARY || k == NK_EX_INDEX || k == NK_EX_ARRAY_REP || k == NK_EX_ELSE {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    gi_find_pair_in(ast, p, n.b, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+  if k == NK_EX_RANGE {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    gi_find_pair_in(ast, p, n.b, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    if n.c != 0u32 {
+      gi_find_pair_in(ast, p, n.c, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    }
+    return
+  }
+  if k == NK_EX_IF {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    gi_find_pair_in(ast, p, n.b, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    gi_find_pair_in(ast, p, n.c, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+  if k == NK_EX_WHILE {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    gi_find_pair_in(ast, p, n.b, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+  if k == NK_EX_FOR {
+    gi_find_pair_in(ast, p, n.b, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    gi_find_pair_in(ast, p, n.c, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    gi_find_pair_in(ast, p, n.d, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+  if k == NK_EX_WITH {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    gi_find_pair_in(ast, p, n.c, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+  if k == NK_EX_MATCH {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    let c = ast_list_len(ast, n.b)
+    var i = 0usize
+    while i < c && !found {
+      let arm = ast_get(ast, ast_list_item(ast, n.b, i))
+      gi_find_pair_in(ast, p, arm.b, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+      gi_find_pair_in(ast, p, arm.c, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+      i += 1usize
+    }
+    return
+  }
+  if k == NK_ST_ASSIGN {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    gi_find_pair_in(ast, p, n.b, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+  if k == NK_ST_LET {
+    gi_find_pair_in(ast, p, n.c, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    gi_find_pair_in(ast, p, n.d, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+  if k == NK_ST_VAR {
+    gi_find_pair_in(ast, p, n.c, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+  if k == NK_ST_EXPR || k == NK_ST_RET || k == NK_ST_FAIL || k == NK_ST_BREAK || k == NK_ST_CONT || k == NK_ST_ASSERT {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+  if k == NK_EX_UNARY || k == NK_EX_FIELD || k == NK_EX_TRY || k == NK_EX_TURBO || k == NK_EX_LOOP || k == NK_EX_SCOPE || k == NK_EX_FMT || k == NK_EX_INOUT_P {
+    gi_find_pair_in(ast, p, n.a, ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+    return
+  }
+}
+
+fn gi_helper_body_ok(ref ast: Ast, ref p: Program, body_node: U32, buf: U32, idx: U32) unsafe -> Bool {
+  let bd = ast_get(ast, body_node)
+  if bd.kind != NK_FN_BODY { return false }
+  let c = ast_list_len(ast, bd.b)
+  var i = 0usize
+  while i < c {
+    let st = ast_list_item(ast, bd.b, i)
+    var budget = 1024u32
+    if gi_has_unsafe(ast, p, st, inout budget) { return false }
+    if loop_sym_mutated(ast, p, st, buf, false) { return false }
+    if loop_sym_mutated(ast, p, st, idx, false) { return false }
+    i += 1usize
+  }
+  true
+}
+
+// Returns (buffer_param, index_param, fixed_len) for a private,
+// read-only helper whose every direct call passes a proven pair, or
+// (0, 0, 0) when retention is required. fixed_len is nonzero only
+// for a fixed-array buffer parameter.
+pub fn gi_helper_pair(inout a: Arena, ref ast: Ast, ref p: Program, fn_sid: U32) unsafe -> (U32, U32, U64) {
+  let none = (0u32, 0u32, 0u64)
+  let hs = sym_get(p, fn_sid)
+  if hs.kind != SK_FN { return none }
+  if hs.vis == VIS_PUB { return none }
+  if (hs.flags & (SF_EXPORT | SF_IS_CLOSURE | SF_COMPTIME)) != 0u32 { return none }
+  if hs.node_id == 0u32 { return none }
+  let item = ast_get(ast, hs.node_id)
+  if item.kind != NK_FN { return none }
+  let nargs = to_usize(hs.d)
+  if nargs < 2usize || nargs > 8usize { return none }
+  var psyms: [U32; 8] = [0u32; 8]
+  var i = 0usize
+  while i < nargs {
+    let fp = fparam_get(p, hs.c + to_u32(i))
+    if fp.mode == PMODE_INOUT { return none }
+    psyms[i] = fp.param_sym_id
+    i += 1usize
+  }
+  // The first subscript in the helper's own body over two of its
+  // parameters names the candidate pair.
+  var buf_pos = 0usize
+  var idx_pos = 0usize
+  var found = false
+  let bd_node = ast_get(ast, item.b)
+  if bd_node.kind == NK_FN_BODY {
+    var budget = 4096u32
+    let sc = ast_list_len(ast, bd_node.b)
+    var si = 0usize
+    while si < sc && !found {
+      gi_find_pair_in(ast, p, ast_list_item(ast, bd_node.b, si), ref psyms, nargs, inout buf_pos, inout idx_pos, inout found, inout budget)
+      si += 1usize
+    }
+  }
+  if !found { return none }
+  var nid = 1u32
+  let buf_param = psyms[buf_pos]
+  let idx_param = psyms[idx_pos]
+  if !gi_buffer_ok(p, buf_param) || !gi_index_ok(p, idx_param) { return none }
+  if !gi_helper_body_ok(ast, p, item.b, buf_param, idx_param) { return none }
+  let flen = gi_fixed_len(p, buf_param)
+  var s = GiScan(
+    helper: fn_sid,
+    buf_pos: buf_pos,
+    idx_pos: idx_pos,
+    calls: 0usize,
+    bad: false,
+    budget: 8000000u32,
+    cur_fn: 0u32,
+    deferred: false,
+    facts_buf: [0u32; 8],
+    facts_idx: [0u32; 8],
+    facts_len: [0u64; 8],
+    facts_count: 0usize,
+    covered_calls: u32vec_new(inout a, 8usize),
+    covered_callees: u32vec_new(inout a, 8usize)
+  )
+  // Contextual walk of every function-like body in the program.
+  var sid = 1u32
+  while sid < p.sym_count {
+    let ss = sym_get(p, sid)
+    if ss.node_id != 0u32 && ss.node_id < ast.node_count {
+      let inode = ast_get(ast, ss.node_id)
+      s.cur_fn = sid
+      if inode.kind == NK_FN {
+        let bd = ast_get(ast, inode.b)
+        if bd.kind == NK_FN_BODY {
+          gi_scan_stmt_list(inout a, ast, p, bd.b, inout s)
+        } else {
+          gi_scan_node(inout a, ast, p, inode.b, inout s)
+        }
+      } else if inode.kind == NK_TEST {
+        gi_scan_node(inout a, ast, p, inode.a, inout s)
+      } else if inode.kind == NK_EX_CLOS {
+        gi_scan_deferred(inout a, ast, p, inode.d, inout s)
+      } else if ss.kind == SK_FN {
+        gi_scan_node(inout a, ast, p, inode.b, inout s)
+      }
+    }
+    if s.bad {
+      return none
+    }
+    sid += 1u32
+  }
+  // Flat safety scan: any helper call or value reference the walk did
+  // not cover (contracts, initializers, unrecognized shapes) rejects.
+  nid = 1u32
+  while nid < ast.node_count {
+    let nn = ast_get(ast, nid)
+    if nn.kind == NK_EX_CALL || nn.kind == NK_EX_IDENT || nn.kind == NK_EX_SELF {
+      let mm = meta_get(p, nid)
+      if mm.sym_id == fn_sid {
+        if nn.kind == NK_EX_CALL && !gi_vec_contains(s.covered_calls, nid) {
+          return none
+        }
+        if nn.kind != NK_EX_CALL && !gi_vec_contains(s.covered_callees, nid) {
+          return none
+        }
+      }
+    }
+    nid += 1u32
+  }
+  if s.bad || s.calls == 0usize { return none }
+  if flen != 0u64 {
+    return (buf_param, idx_param, flen)
+  }
+  (buf_param, idx_param, 0u64)
+}

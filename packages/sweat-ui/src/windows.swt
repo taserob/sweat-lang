@@ -1,0 +1,863 @@
+module sweat_ui.windows
+
+use pool (Pool, Handle)
+use std.mem (replace)
+use std.rt (to_i32)
+use sweat_ui.color (Theme)
+use sweat_ui.element (ElementTree)
+use sweat_ui.runner (Cmds, Runner, RunnerConfig, Update, advance, dispatch, present_frame)
+use sweat_ui.work (ServiceCall, Work)
+
+/* Multiple independent windows over the typed runner (SWT-089).
+
+Each live window owns a real `Runner[M, Msg]` and a real `Work[Msg]`:
+its own UiApp surface, model, clock, timers/service slots, bounded
+message queue, key focus and scale. A `WindowHandle` is a revocable
+pool ticket (owner + generation), so a handle copied before a window
+closes — or before its slot is reopened — can never address the new
+window, another window, or a delivery to a foreign manager.
+
+This module owns window bookkeeping only. It performs no OS window
+operations itself: opening uses the existing headless/native UiApp
+surfaces, and fullscreen is a request/response slot (see
+`request_fullscreen` / `apply_fullscreen_response`) that a platform
+desktop module drains and answers. See WINDOWS.md. */
+
+/// What happens when the host/user asks to close a window.
+pub enum ClosePolicy {
+  /// Honour the close request immediately (default desktop behaviour).
+  immediate
+  /// Record the request and keep the window alive until `confirm_close`
+  /// (or `force_close`). The window keeps processing messages meanwhile,
+  /// so an unsaved-changes flow can save and then confirm.
+  confirm
+  /// Record and ignore the request (`ignored_close_count` grows). Only
+  /// `force_close` / `close_all` ends the window.
+  ignore
+}
+
+/// Result of a policy-bound `request_close`.
+pub enum CloseOutcome {
+  closed
+  vetoed
+  ignored
+  stale
+}
+
+/// The host's actual answer to a fullscreen request. `deferred` means the
+/// host has not decided yet (e.g. a compositor configure is outstanding):
+/// the request stays pending and `actual` is unchanged.
+pub enum FullscreenResponse {
+  granted
+  denied
+  deferred
+}
+
+/// Requested vs actual fullscreen state for one window. `actual` changes
+/// only when a host response is applied, never when a request is made.
+pub struct FullscreenState {
+  pub requested: Bool
+  pub actual: Bool
+  pub pending: Bool
+}
+
+impl FullscreenState {
+  pub fn is_fullscreen(ref self) -> Bool { self.actual }
+}
+
+/// A logical (pre-scale) window size in I32 units.
+pub struct WindowSize {
+  pub width: I32
+  pub height: I32
+}
+
+/// Per-window open parameters. `width`/`height` are logical units; the
+/// surface is created at `logical * scale_pct / 100` physical units,
+/// independently for every window.
+pub struct WindowSpec {
+  pub title: String
+  pub width: I32
+  pub height: I32
+  pub theme: Theme
+  pub scale_pct: U32
+  pub close_policy: ClosePolicy
+}
+
+impl WindowSpec {
+  /// Headless-friendly defaults: 100% scale, immediate close policy.
+  pub fn new(title: String, width: I32, height: I32, theme: Theme) -> WindowSpec {
+    WindowSpec(title: title, width: width, height: height, theme: theme,
+      scale_pct: 100u32, close_policy: ClosePolicy.immediate)
+  }
+
+  pub fn scaled(title: String, width: I32, height: I32, theme: Theme, scale_pct: U32, close_policy: ClosePolicy) -> WindowSpec {
+    WindowSpec(title: title, width: width, height: height, theme: theme,
+      scale_pct: scale_pct, close_policy: close_policy)
+  }
+}
+
+/// Opaque revocable handle to one window occupation. Copying it is safe:
+/// after the window closes (or its slot is reopened under a new
+/// generation) every operation through the copy is rejected.
+pub struct WindowHandle {
+  ticket: Handle
+}
+
+/// One outstanding fullscreen request for a host/desktop module to answer
+/// with `apply_fullscreen_response`. There is at most one per window
+/// (latest request wins), so host-bound state stays bounded.
+pub struct HostRequest {
+  pub handle: WindowHandle
+  pub want_fullscreen: Bool
+}
+
+fn valid_scale(pct: U32) -> Bool { pct >= 50u32 && pct <= 400u32 }
+
+fn valid_dim(v: I32) -> Bool { v > 0i32 && v <= 8192i32 }
+
+fn physical_dim(logical: I32, pct: U32) -> I32 {
+  // Callers validate logical <= 8192 and pct <= 400, so the product fits.
+  (logical * to_i32(pct) + 99i32) / 100i32
+}
+
+resource struct WindowEntry[M, Msg] {
+  runner: Runner[M, Msg]
+  work: Work[Msg]
+  ticket: Handle
+  queue: List[Msg]
+  queue_capacity: USize
+  dropped: USize
+  scale_pct: U32
+  logical_w: I32
+  logical_h: I32
+  focus_key: U32
+  close_policy: ClosePolicy
+  close_pending: Bool
+  ignored_closes: USize
+  fs_requested: Bool
+  fs_actual: Bool
+  fs_pending: Bool
+}
+
+fn destroy_entry[M, Msg](inout e: WindowEntry[M, Msg]) io {
+  e.queue = List.empty()
+  e.work.close()
+  e.runner.close()
+}
+
+fn apply_fs[M, Msg](inout e: WindowEntry[M, Msg], response: FullscreenResponse) -> Bool {
+  if !e.fs_pending { return false }
+  match response {
+    .granted {
+      e.fs_actual = e.fs_requested
+      e.fs_pending = false
+    }
+    .denied { e.fs_pending = false }
+    .deferred {}
+  }
+  true
+}
+
+/// Advance one extracted entry. Returns false when the window is done
+/// (quit, failed or closed) and must be destroyed by the owner.
+fn pump_entry[M, Msg, effect E](inout e: WindowEntry[M, Msg], now_ms: U64, budget: USize,
+  view: fn(M) -> ElementTree,
+  update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+  on_action: fn(U32) -> Option[Msg]) io, E -> Bool {
+  if e.runner.closed || e.runner.quit || e.runner.failed { return false }
+  if !advance(inout e.runner, inout e.work, now_ms, update) { return false }
+  var pending = e.queue
+  e.queue = List.empty()
+  var idx = 0usize
+  var steps = 0usize
+  while idx < pending.len() {
+    if e.runner.quit || e.runner.failed { break }
+    if budget > 0usize && steps >= budget { break }
+    let msg = pending[idx]
+    idx += 1usize
+    steps += 1usize
+    if !dispatch(inout e.runner, msg, update) { break }
+  }
+  if idx < pending.len() && !e.runner.quit && !e.runner.failed {
+    var rest: List[Msg] = List.empty()
+    var j = idx
+    while j < pending.len() { rest.push(pending[j]); j += 1usize }
+    var k = 0usize
+    while k < e.queue.len() { rest.push(e.queue[k]); k += 1usize }
+    e.queue = rest
+  }
+  if e.runner.quit || e.runner.failed { return false }
+  if !advance(inout e.runner, inout e.work, now_ms, update) { return false }
+  if !present_frame(inout e.runner, view, update, on_action) { return false }
+  e.focus_key = e.runner.app.ctx.input.focused_id
+  true
+}
+
+/// Owner of up to `max_windows` independent windows. `queue_capacity` is
+/// the bounded per-window message queue (0 = accept none); `work_slots`
+/// is the per-window timer/service slot count given to each `Work`.
+/// Dropping or `close_all`-ing the manager destroys every live window
+/// exactly once and revokes every ticket.
+pub resource struct Windows[M, Msg] {
+  tickets: Pool[USize]
+  entries: List[Option[WindowEntry[M, Msg]]]
+  occupied: List[Bool]
+  queue_capacity: USize
+  work_slots: USize
+  active: Option[WindowHandle]
+  active_slot: USize
+  shutdown: Bool
+}
+
+impl[M, Msg] Windows[M, Msg] {
+  pub fn new(max_windows: USize, queue_capacity: USize, work_slots: USize) io -> Windows[M, Msg] {
+    var entries: List[Option[WindowEntry[M, Msg]]] = List.with_capacity(max_windows)
+    var occupied: List[Bool] = List.with_capacity(max_windows)
+    for _ in 0usize..max_windows { entries.push(Option.none); occupied.push(false) }
+    Windows(tickets: Pool.new(max_windows), entries: entries, occupied: occupied, queue_capacity: queue_capacity,
+      work_slots: work_slots, active: Option.none, active_slot: 0usize, shutdown: false)
+  }
+
+  pub fn capacity(ref self) -> USize { self.entries.len() }
+  pub fn live_count(ref self) -> USize { self.tickets.len() }
+  pub fn is_shutdown(ref self) -> Bool { self.shutdown }
+
+  fn slot_of(ref self, ref h: WindowHandle) -> Option[USize] { self.tickets.get(h.ticket) }
+
+  /// True only for a currently live occupation of a slot in this manager.
+  pub fn is_live(ref self, ref h: WindowHandle) -> Bool { self.tickets.contains(h.ticket) }
+
+  fn revoke(inout self, slot: USize, ticket: Handle) {
+    let _ = self.tickets.remove(ticket)
+    if slot < self.occupied.len() { self.occupied[slot] = false }
+    if self.active.is_some() && self.active_slot == slot {
+      self.active = Option.none
+    }
+  }
+
+  fn open_with(inout self, spec: WindowSpec, model: M, cfg: RunnerConfig, native: Bool) io -> Option[WindowHandle] {
+    if self.shutdown { return Option.none }
+    if !valid_scale(spec.scale_pct) || !valid_dim(spec.width) || !valid_dim(spec.height) { return Option.none }
+    let pw = physical_dim(spec.width, spec.scale_pct)
+    let ph = physical_dim(spec.height, spec.scale_pct)
+    if !valid_dim(pw) || !valid_dim(ph) { return Option.none }
+    var slot = self.entries.len()
+    var i = 0usize
+    while i < self.entries.len() {
+      if !self.occupied[i] { slot = i; i = self.entries.len() } else { i += 1usize }
+    }
+    if slot == self.entries.len() { return Option.none }
+    var runner: Runner[M, Msg] = if native {
+      Runner.open(spec.title, pw, ph, spec.theme, model, cfg)
+    } else {
+      Runner.headless(spec.title, pw, ph, spec.theme, model, cfg)
+    }
+    if !runner.app.window.is_open() {
+      runner.close()
+      return Option.none
+    }
+    var work: Work[Msg] = Work.new(self.work_slots)
+    let ticket = self.tickets.insert(slot) else {
+      work.close()
+      runner.close()
+      return Option.none
+    }
+    var queue0: List[Msg] = List.empty()
+    let entry = WindowEntry(runner: runner, work: work, ticket: ticket,
+      queue: queue0, queue_capacity: self.queue_capacity, dropped: 0usize,
+      scale_pct: spec.scale_pct, logical_w: spec.width, logical_h: spec.height,
+      focus_key: 0u32, close_policy: spec.close_policy, close_pending: false,
+      ignored_closes: 0usize, fs_requested: false, fs_actual: false, fs_pending: false)
+    self.entries[slot] = Option.some(entry)
+    self.occupied[slot] = true
+    let handle = WindowHandle(ticket: ticket)
+    self.active = Option.some(handle)
+    self.active_slot = slot
+    Option.some(handle)
+  }
+
+  /// Open a headless-surface window (deterministic; no OS window needed).
+  pub fn open_window(inout self, spec: WindowSpec, model: M, cfg: RunnerConfig) io -> Option[WindowHandle] {
+    self.open_with(spec, model, cfg, false)
+  }
+
+  /// Open a native UiApp window. The platform desktop module owns the
+  /// actual OS surface; this is the same bookkeeping over `Runner.open`.
+  pub fn open_native_window(inout self, spec: WindowSpec, model: M, cfg: RunnerConfig) io -> Option[WindowHandle] {
+    self.open_with(spec, model, cfg, true)
+  }
+
+  /// This window's current model (models are Copy-friendly value state,
+  /// as in the runner). `none` for a stale handle.
+  pub fn model_of(inout self, ref h: WindowHandle) -> Option[M] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let model = e.runner.model
+    self.entries[slot] = Option.some(e)
+    Option.some(model)
+  }
+
+  /// Frames this window's runner has presented; `none` if stale.
+  pub fn frames_of(inout self, ref h: WindowHandle) -> Option[USize] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let frames = e.runner.frames
+    self.entries[slot] = Option.some(e)
+    Option.some(frames)
+  }
+
+  /// Queue a message for one window only. Bounded: returns false (and
+  /// grows that window's `dropped_sends` count) when its queue is full,
+  /// and false without side effects for a stale handle.
+  pub fn send(inout self, ref h: WindowHandle, msg: Msg) -> Bool {
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    if e.queue.len() >= e.queue_capacity {
+      e.dropped += 1usize
+      self.entries[slot] = Option.some(e)
+      return false
+    }
+    e.queue.push(msg)
+    self.entries[slot] = Option.some(e)
+    true
+  }
+
+  pub fn queued(inout self, ref h: WindowHandle) -> Option[USize] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let n = e.queue.len()
+    self.entries[slot] = Option.some(e)
+    Option.some(n)
+  }
+
+  pub fn dropped_sends(inout self, ref h: WindowHandle) -> Option[USize] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let n = e.dropped
+    self.entries[slot] = Option.some(e)
+    Option.some(n)
+  }
+
+  /// Number of pending timers + claimed/unclaimed services in this
+  /// window's own Work queue; `none` for a stale handle.
+  pub fn work_pending(inout self, ref h: WindowHandle) -> Option[USize] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let n = e.work.pending()
+    self.entries[slot] = Option.some(e)
+    Option.some(n)
+  }
+
+  /// Cancel one timer/service slot in this window's Work. Revokes any
+  /// outstanding ticket for that slot.
+  pub fn cancel_work(inout self, ref h: WindowHandle, slot: USize) -> Bool {
+    let idx = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[idx], Option.none) else {
+      self.revoke(idx, h.ticket)
+      return false
+    }
+    let ok = e.work.cancel(slot)
+    self.entries[idx] = Option.some(e)
+    ok
+  }
+
+  /// Claim a started service in this window at most once.
+  pub fn claim_service(inout self, ref h: WindowHandle, slot: USize) -> Option[ServiceCall[Msg]] {
+    let idx = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[idx], Option.none) else {
+      self.revoke(idx, h.ticket)
+      return Option.none
+    }
+    let call = e.work.claim(slot)
+    self.entries[idx] = Option.some(e)
+    call
+  }
+
+  pub fn service_active(inout self, ref h: WindowHandle, ref call: ServiceCall[Msg]) -> Bool {
+    let idx = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[idx], Option.none) else {
+      self.revoke(idx, h.ticket)
+      return false
+    }
+    let ok = e.work.active(call)
+    self.entries[idx] = Option.some(e)
+    ok
+  }
+
+  /// Complete a claimed service on this window only. Returns `some(reply)`
+  /// iff the call is still live in this window; stale, cancelled, foreign
+  /// and cross-window calls return `none` and dispatch nothing.
+  pub fn complete_service(inout self, ref h: WindowHandle, ref call: ServiceCall[Msg], reply: Msg) -> Option[Msg] {
+    let idx = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[idx], Option.none) else {
+      self.revoke(idx, h.ticket)
+      return Option.none
+    }
+    let done = e.work.complete(call, reply)
+    self.entries[idx] = Option.some(e)
+    done
+  }
+
+  /// Make a window the active (OS-focused) window. Per-window key focus
+  /// inside other windows is retained.
+  pub fn focus_window(inout self, ref h: WindowHandle) -> Bool {
+    let slot = self.slot_of(h) else { return false }
+    self.active = Option.some(WindowHandle(ticket: h.ticket))
+    self.active_slot = slot
+    true
+  }
+
+  pub fn active_handle(ref self) -> Option[WindowHandle] { self.active }
+
+  pub fn is_active(ref self, ref h: WindowHandle) -> Bool {
+    if self.active.is_none() { return false }
+    match self.slot_of(h) {
+      .some(slot) { slot == self.active_slot }
+      .none { false }
+    }
+  }
+
+  /// Request keyboard focus for a local element key, resolved against
+  /// this window's next presented tree (same rule as the runner: a
+  /// missing, disabled or 0 key clears). Keys are local to the window:
+  /// key 7 in two windows denotes two independent elements.
+  pub fn set_focus_key(inout self, ref h: WindowHandle, key: U32) -> Bool {
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    e.runner.focus_key = Option.some(key)
+    self.entries[slot] = Option.some(e)
+    true
+  }
+
+  /// This window's resolved key focus after its last presented frame.
+  pub fn focused_key(inout self, ref h: WindowHandle) -> Option[U32] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let key = e.focus_key
+    self.entries[slot] = Option.some(e)
+    Option.some(key)
+  }
+
+  pub fn scale_pct(inout self, ref h: WindowHandle) -> Option[U32] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let pct = e.scale_pct
+    self.entries[slot] = Option.some(e)
+    Option.some(pct)
+  }
+
+  pub fn logical_size(inout self, ref h: WindowHandle) -> Option[WindowSize] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let size = WindowSize(width: e.logical_w, height: e.logical_h)
+    self.entries[slot] = Option.some(e)
+    Option.some(size)
+  }
+
+  /// The surface size this window's app currently backs (actual pixels).
+  pub fn physical_size(inout self, ref h: WindowHandle) -> Option[WindowSize] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let size = WindowSize(width: e.runner.app.width, height: e.runner.app.height)
+    self.entries[slot] = Option.some(e)
+    Option.some(size)
+  }
+
+  /// Change only this window's scale (50..=400) and re-back its surface at
+  /// the same logical size. On any failure the old scale/size are kept.
+  pub fn set_scale(inout self, ref h: WindowHandle, pct: U32) -> Bool {
+    if !valid_scale(pct) { return false }
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    let pw = physical_dim(e.logical_w, pct)
+    let ph = physical_dim(e.logical_h, pct)
+    var ok = valid_dim(pw) && valid_dim(ph)
+    if ok { ok = e.runner.app.resize(pw, ph) }
+    if ok { e.scale_pct = pct }
+    self.entries[slot] = Option.some(e)
+    ok
+  }
+
+  /// Resize this window in logical units at its current scale.
+  pub fn resize(inout self, ref h: WindowHandle, width: I32, height: I32) -> Bool {
+    if !valid_dim(width) || !valid_dim(height) { return false }
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    let pw = physical_dim(width, e.scale_pct)
+    let ph = physical_dim(height, e.scale_pct)
+    var ok = valid_dim(pw) && valid_dim(ph)
+    if ok { ok = e.runner.app.resize(pw, ph) }
+    if ok {
+      e.logical_w = width
+      e.logical_h = height
+    }
+    self.entries[slot] = Option.some(e)
+    ok
+  }
+
+  pub fn set_close_policy(inout self, ref h: WindowHandle, policy: ClosePolicy) -> Bool {
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    e.close_policy = policy
+    match policy {
+      .confirm {}
+      _ { e.close_pending = false }
+    }
+    self.entries[slot] = Option.some(e)
+    true
+  }
+
+  pub fn close_pending(inout self, ref h: WindowHandle) -> Option[Bool] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let pending = e.close_pending
+    self.entries[slot] = Option.some(e)
+    Option.some(pending)
+  }
+
+  pub fn ignored_close_count(inout self, ref h: WindowHandle) -> Option[USize] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let n = e.ignored_closes
+    self.entries[slot] = Option.some(e)
+    Option.some(n)
+  }
+
+  /// Host/user close request, subject to this window's close policy.
+  /// A reducer `quit` inside `pump_window` is the app's own decision and
+  /// is not subject to this policy; it closes only that window.
+  pub fn request_close(inout self, ref h: WindowHandle) io -> CloseOutcome {
+    let slot = self.slot_of(h) else { return CloseOutcome.stale }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return CloseOutcome.stale
+    }
+    match e.close_policy {
+      .immediate {
+        let ticket = e.ticket
+        destroy_entry(inout e)
+        self.revoke(slot, ticket)
+        CloseOutcome.closed
+      }
+      .confirm {
+        e.close_pending = true
+        self.entries[slot] = Option.some(e)
+        CloseOutcome.vetoed
+      }
+      .ignore {
+        e.ignored_closes += 1usize
+        self.entries[slot] = Option.some(e)
+        CloseOutcome.ignored
+      }
+    }
+  }
+
+  /// Honour a vetoed close request. False if none is pending.
+  pub fn confirm_close(inout self, ref h: WindowHandle) io -> Bool {
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    if !e.close_pending {
+      self.entries[slot] = Option.some(e)
+      return false
+    }
+    let ticket = e.ticket
+    destroy_entry(inout e)
+    self.revoke(slot, ticket)
+    true
+  }
+
+  pub fn cancel_close(inout self, ref h: WindowHandle) -> Bool {
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    let was = e.close_pending
+    e.close_pending = false
+    self.entries[slot] = Option.some(e)
+    was
+  }
+
+  /// Unconditional owner cleanup for one window, regardless of policy.
+  /// Idempotent in effect: a second call sees a stale handle and is false.
+  pub fn force_close(inout self, ref h: WindowHandle) io -> Bool {
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    let ticket = e.ticket
+    destroy_entry(inout e)
+    self.revoke(slot, ticket)
+    true
+  }
+
+  /// Destroy every live window regardless of close policy, revoke all
+  /// tickets and shut the manager down. Returns how many windows were
+  /// closed; a second call returns 0. `open_window` after shutdown fails.
+  pub fn close_all(inout self) io -> USize {
+    var closed = 0usize
+    var i = 0usize
+    while i < self.entries.len() {
+      var e = replace(inout self.entries[i], Option.none) else {
+        i += 1usize
+        continue
+      }
+      let ticket = e.ticket
+      destroy_entry(inout e)
+      let _ = self.tickets.remove(ticket)
+      self.occupied[i] = false
+      closed += 1usize
+      i += 1usize
+    }
+    self.tickets.clear()
+    self.active = Option.none
+    self.shutdown = true
+    closed
+  }
+
+  /// Record a fullscreen request. This never changes `actual`: only a
+  /// host response applied via `apply_fullscreen_response` (or an
+  /// immediate injectable host in `request_fullscreen_via`) may.
+  pub fn request_fullscreen(inout self, ref h: WindowHandle, want: Bool) -> Bool {
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    e.fs_requested = want
+    e.fs_pending = true
+    self.entries[slot] = Option.some(e)
+    true
+  }
+
+  /// The outstanding host request for this window, if any.
+  pub fn host_request(inout self, ref h: WindowHandle) -> Option[HostRequest] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    var req: Option[HostRequest] = Option.none
+    if e.fs_pending {
+      req = Option.some(HostRequest(handle: WindowHandle(ticket: e.ticket), want_fullscreen: e.fs_requested))
+    }
+    self.entries[slot] = Option.some(e)
+    req
+  }
+
+  /// First outstanding host request in slot order, for a desktop host loop.
+  pub fn next_host_request(inout self) -> Option[HostRequest] {
+    var result: Option[HostRequest] = Option.none
+    var i = 0usize
+    while i < self.entries.len() && result.is_none() {
+      var e = replace(inout self.entries[i], Option.none) else {
+        i += 1usize
+        continue
+      }
+      if e.fs_pending {
+        result = Option.some(HostRequest(handle: WindowHandle(ticket: e.ticket), want_fullscreen: e.fs_requested))
+      }
+      self.entries[i] = Option.some(e)
+      i += 1usize
+    }
+    result
+  }
+
+  /// Apply the real host response. Granted makes `actual == requested`,
+  /// denied clears the request leaving `actual` unchanged, deferred
+  /// leaves the request pending. Responses with no pending request, and
+  /// responses for stale handles (including a reopened slot's old
+  /// handle), are rejected with no effect.
+  pub fn apply_fullscreen_response(inout self, ref h: WindowHandle, response: FullscreenResponse) -> Bool {
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    let ok = apply_fs(inout e, response)
+    self.entries[slot] = Option.some(e)
+    ok
+  }
+
+  /// Synchronous injectable-host convenience: record the request, ask
+  /// `host` for its actual response, and apply that response at once.
+  /// The given function models a platform module's answer; tests pass
+  /// grant/deny/defer fakes. Async hosts should poll `host_request` and
+  /// call `apply_fullscreen_response` instead.
+  pub fn request_fullscreen_via(inout self, ref h: WindowHandle, want: Bool,
+    host: fn(Bool) -> FullscreenResponse) -> Bool {
+    let slot = self.slot_of(h) else { return false }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return false
+    }
+    e.fs_requested = want
+    e.fs_pending = true
+    let ok = apply_fs(inout e, host(want))
+    self.entries[slot] = Option.some(e)
+    ok
+  }
+
+  pub fn fullscreen_state(inout self, ref h: WindowHandle) -> Option[FullscreenState] {
+    let slot = self.slot_of(h) else { return Option.none }
+    var e = replace(inout self.entries[slot], Option.none) else {
+      self.revoke(slot, h.ticket)
+      return Option.none
+    }
+    let state = FullscreenState(requested: e.fs_requested, actual: e.fs_actual, pending: e.fs_pending)
+    self.entries[slot] = Option.some(e)
+    Option.some(state)
+  }
+}
+
+/// Advance one window's clock, submit its queued commands and deliver due
+/// timers to its reducer. Services stay pending for manual claim/complete.
+/// Returns false if the handle is stale or the window quit/failed (in
+/// which case only that window is destroyed).
+pub fn advance_window[M, Msg, effect E](inout wins: Windows[M, Msg], ref h: WindowHandle, now_ms: U64,
+  update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg]) io, E -> Bool {
+  let slot = wins.slot_of(h) else { return false }
+  var e = replace(inout wins.entries[slot], Option.none) else {
+    wins.revoke(slot, h.ticket)
+    return false
+  }
+  if !advance(inout e.runner, inout e.work, now_ms, update) {
+    let ticket = e.ticket
+    destroy_entry(inout e)
+    wins.revoke(slot, ticket)
+    return false
+  }
+  wins.entries[slot] = Option.some(e)
+  true
+}
+
+/// Complete a claimed service and dispatch the reply to that same window
+/// only. False (and no dispatch) for stale/foreign/cancelled calls.
+pub fn deliver_service[M, Msg, effect E](inout wins: Windows[M, Msg], ref h: WindowHandle,
+  ref call: ServiceCall[Msg], reply: Msg,
+  update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg]) io, E -> Bool {
+  let slot = wins.slot_of(h) else { return false }
+  var e = replace(inout wins.entries[slot], Option.none) else {
+    wins.revoke(slot, h.ticket)
+    return false
+  }
+  let done = e.work.complete(call, reply)
+  match done {
+    .none {
+      wins.entries[slot] = Option.some(e)
+      false
+    }
+    .some(msg) {
+      if !dispatch(inout e.runner, msg, update) {
+        let ticket = e.ticket
+        destroy_entry(inout e)
+        wins.revoke(slot, ticket)
+        return false
+      }
+      wins.entries[slot] = Option.some(e)
+      true
+    }
+  }
+}
+
+/// Pump one window: submit commands and fire due timers at `now_ms`,
+/// drain up to `budget` queued messages FIFO (0 = all queued), submit
+/// again at the same clock reading, then present one frame (resolving
+/// key focus). Returns true iff the window presented and is still live.
+pub fn pump_window[M, Msg, effect E](inout wins: Windows[M, Msg], ref h: WindowHandle, now_ms: U64, budget: USize,
+  view: fn(M) -> ElementTree,
+  update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+  on_action: fn(U32) -> Option[Msg]) io, E -> Bool {
+  let slot = wins.slot_of(h) else { return false }
+  var e = replace(inout wins.entries[slot], Option.none) else {
+    wins.revoke(slot, h.ticket)
+    return false
+  }
+  if !pump_entry(inout e, now_ms, budget, view, update, on_action) {
+    let ticket = e.ticket
+    destroy_entry(inout e)
+    wins.revoke(slot, ticket)
+    return false
+  }
+  wins.entries[slot] = Option.some(e)
+  true
+}
+
+/// Pump every live window once at `now_ms`, in slot order. A window that
+/// quits, fails or is closed affects only itself. Returns how many
+/// windows presented a frame and remain live.
+pub fn pump_all[M, Msg, effect E](inout wins: Windows[M, Msg], now_ms: U64, budget: USize,
+  view: fn(M) -> ElementTree,
+  update: fn(M, Msg, Cmds[Msg]) E -> Update[M, Msg],
+  on_action: fn(U32) -> Option[Msg]) io, E -> USize {
+  var presented = 0usize
+  var i = 0usize
+  while i < wins.entries.len() {
+    var e = replace(inout wins.entries[i], Option.none) else {
+      i += 1usize
+      continue
+    }
+    if !pump_entry(inout e, now_ms, budget, view, update, on_action) {
+      let ticket = e.ticket
+      destroy_entry(inout e)
+      wins.revoke(i, ticket)
+    } else {
+      wins.entries[i] = Option.some(e)
+      presented += 1usize
+    }
+    i += 1usize
+  }
+  presented
+}

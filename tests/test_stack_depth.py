@@ -94,6 +94,27 @@ fn main() {
     assert "ambiguous" in run_sd(compiler, 2, source, "--budget=get=512").stderr
 
 
+def check_element_equality(compiler, tmp):
+    source = tmp / "equality.swt"
+    source.write_text("""module equality
+struct Item { n: Int }
+impl Item {
+  @inline(never)
+  fn eq(ref self, ref other: Item) -> Bool { self.n == other.n }
+}
+fn main() {
+  let a = Option.some(Box.new([(Item(n: 4), 3)]))
+  assert a == a
+}
+""")
+    for target in ("x86_64", "aarch64"):
+        for mode in ("--release", "--no-opt"):
+            report = json.loads(run_sd(compiler, 0, source, "--target", target, mode, "--json").stdout)
+            assert [e["name"] for e in report["deepest_chain"]] == [
+                "equality.main", "equality.Item.eq"
+            ], report
+
+
 def check_budgets(compiler, source, report):
     """A passing global limit can hide a tighter limit on one branch."""
     assert "budgets" not in report
@@ -951,6 +972,7 @@ fn main() { let _ = twice(2) }
         raw = run_sd(compiler, 0, dyn_swt, "--budget=Big.work=4096", "--budget=dyntest.Small.work=4096", "--json")
         assert [b["name"] for b in json.loads(raw.stdout)["budgets"]] == ["dyntest.Big.work", "dyntest.Small.work"]
         check_method_names(compiler, tmp)
+        check_element_equality(compiler, tmp)
         print("[PASS] 13. Budget validation, ambiguity and qualified names")
         passed += 1
 
@@ -1010,6 +1032,41 @@ fn main() {
 
         check_startup_result(compiler, tmp)
         print("[PASS] 16. Startup result space, independent roots and overflow")
+        passed += 1
+
+        # Below-RSP scratch adds to the final frame, even if a later
+        # expression needs more spill space than the loop itself.
+        kernels = tmp / "kernels.swt"
+        kernel = """
+@inline(never)
+fn NAME(n: USize, limit: F32) EFFECT -> F32 {
+  var src = [1.0f32; 16384]
+  var dst = [0.0f32; 16384]
+  PREFIX for i in 0usize..n {
+    var x = src[i]
+    while x < limit { x = x * 1.5f32 + 1.0f32 }
+    dst[i] = x
+  }
+  dst[0usize]
+}
+"""
+        kinds = {"plain": "", "packed": "simd", "workers": "par simd"}
+        kernels.write_text("module kernels\nuse std.io (println)\n" + "".join(
+            kernel.replace("NAME", name).replace("PREFIX", prefix)
+            .replace("EFFECT", "io" if "par" in prefix else "")
+            for name, prefix in kinds.items()) + "fn main() io {\n" + "".join(
+                f'  println("{{{name}(9000usize, 40.0f32)}}")\n' for name in kinds) + "}\n")
+        lint = subprocess.run([compiler, "lint", kernels], capture_output=True, text=True, timeout=30)
+        assert lint.returncode == 0 and "L2218" not in lint.stdout + lint.stderr, lint
+        args = [kernels, "--release", "--target", "x86_64-linux", "--json"]
+        frames = {f["short_name"]: f["frame_bytes"] for f in
+                  json.loads(run_sd(compiler, 0, *args).stdout)["top_frames"]}
+        for name, extra in (("packed", 64), ("workers", 272)):
+            size = frames[name]
+            assert size >= frames["plain"] + extra, frames
+            run_sd(compiler, 0, *args, f"--budget={name}={size}")
+            run_sd(compiler, 1, *args, f"--budget={name}={size - 1}")
+        print("[PASS] 17. SIMD and parallel loop scratch, budgets and io usage")
         passed += 1
 
     print(f"\nALL {passed} stack-depth tests passed!")

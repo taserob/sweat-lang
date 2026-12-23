@@ -1,0 +1,776 @@
+module simulation.fixture
+
+use std.caps (Clock, FileSystem, Environment, Console, EnvError, ConsoleError)
+use std.thread (Thread)
+
+// Explicit isolated service fixture (SWT-059).
+//
+// A `Fixture` owns one deterministic fake per service — clock, file,
+// environment, console and network — and installs all five handlers in a
+// single `handle` (nesting the single-effect `std.caps` combinators
+// cannot propagate the remaining effects to the body). `std.caps` has no
+// network effect, so this module defines `Network` and keeps its fake
+// beside the others; the scripted, bounds-checked transport used for
+// partial I/O lives in `simulation.transport`.
+//
+// Lifecycle: `setup` validates the dependency graph (rejecting missing
+// and cyclic dependencies) and initializes enabled services in canonical
+// order (clock, file, env, console, network). If setup fails halfway,
+// the services that did start are released once, in reverse order, and
+// the fixture is torn down. `teardown` after a successful setup does the
+// same; calling it again is a no-op, so every initialized service is
+// released exactly once. `startup_trace`/`shutdown_trace` record the
+// order for assertions.
+//
+// Isolation: each `Fixture.new` builds fresh Box-backed fakes; there is
+// no shared or global state, so two fixtures used interleaved — or by
+// two real OS threads, as the threaded test below runs them — cannot
+// observe each other's files, variables, clocks, console output or
+// routes.
+// Override-one: seed/mutate a single service with `seed_file`,
+// `set_env`, `set_clock_at`, `seed_console` or `register_route`, or
+// replace just the clock handler with `clone_with_clock`, which shares
+// the other four fakes and starts a fresh lifecycle.
+
+/// Canonical service name for the fixture clock fake.
+pub const SERVICE_CLOCK: String = "clock"
+/// Canonical service name for the fixture file fake.
+pub const SERVICE_FILE: String = "file"
+/// Canonical service name for the fixture environment fake.
+pub const SERVICE_ENV: String = "env"
+/// Canonical service name for the fixture console fake.
+pub const SERVICE_CONSOLE: String = "console"
+/// Canonical service name for the fixture network fake.
+pub const SERVICE_NETWORK: String = "network"
+
+/// Network capability installed by the fixture: `connect` succeeds only
+/// for a registered route; `request` returns the response registered for
+/// the route (or an error naming the route).
+pub effect Network {
+  fn connect(route: String) -> Result[Unit, String]
+  fn request(route: String, payload: String) -> Result[String, String]
+}
+
+/// One declared dependency: when `service` is enabled, `needs` must be
+/// enabled too.
+pub struct DepEdge {
+  pub service: String
+  pub needs: String
+}
+
+fn known_service(name: String) -> Bool {
+  let first = name == SERVICE_CLOCK || name == SERVICE_FILE || name == SERVICE_ENV
+  let second = name == SERVICE_CONSOLE || name == SERVICE_NETWORK
+  first || second
+}
+
+fn canonical_services() -> List[String] {
+  var xs: List[String] = List.empty()
+  xs.push(SERVICE_CLOCK)
+  xs.push(SERVICE_FILE)
+  xs.push(SERVICE_ENV)
+  xs.push(SERVICE_CONSOLE)
+  xs.push(SERVICE_NETWORK)
+  xs
+}
+
+// --- Per-service fakes (Box-backed, like std.caps) ---
+
+struct ClockState {
+  wall_ns: U64
+  mono_ns: U64
+  slept_ns: U64
+  sleep_calls: USize
+}
+
+/// Deterministic clock fake: starts at the given wall/monotonic times;
+/// `sleep_ns` advances both without sleeping.
+pub struct FixtureClock {
+  state: Box[ClockState]
+}
+
+impl FixtureClock {
+  pub fn new(wall_ns: U64, mono_ns: U64) -> FixtureClock {
+    FixtureClock(state: Box.new(ClockState(wall_ns: wall_ns, mono_ns: mono_ns, slept_ns: 0u64, sleep_calls: 0usize)))
+  }
+  pub fn wall_ns(ref self) -> U64 { self.state.get().wall_ns }
+  pub fn mono_ns(ref self) -> U64 { self.state.get().mono_ns }
+  pub fn slept_ns(ref self) -> U64 { self.state.get().slept_ns }
+  pub fn sleep_calls(ref self) -> USize { self.state.get().sleep_calls }
+  /// Advances wall and monotonic time without recording a sleep.
+  pub fn advance(ref self, ns: U64) -> Unit {
+    var s = self.state.get()
+    s.wall_ns += ns
+    s.mono_ns += ns
+    self.state.set(s)
+  }
+  fn record_sleep(ref self, ns: U64) -> Unit {
+    var s = self.state.get()
+    s.wall_ns += ns
+    s.mono_ns += ns
+    s.slept_ns += ns
+    s.sleep_calls += 1usize
+    self.state.set(s)
+  }
+}
+
+struct FsState {
+  files: Map[String, Bytes]
+}
+
+/// In-memory file fake satisfying the `FileSystem` effect.
+pub struct FixtureFs {
+  state: Box[FsState]
+}
+
+impl FixtureFs {
+  pub fn new() -> FixtureFs {
+    let m: Map[String, Bytes] = Map.empty()
+    FixtureFs(state: Box.new(FsState(files: m)))
+  }
+  pub fn seed(ref self, path: String, data: Bytes) -> Unit {
+    var s = self.state.get()
+    s.files.set(path, data)
+    self.state.set(s)
+  }
+  pub fn contains(ref self, path: String) -> Bool { self.state.get().files.get(path).is_some() }
+  pub fn text(ref self, path: String) -> String {
+    match self.state.get().files.get(path) {
+      .some(bs) { String.from_bytes(bs) }
+      .none { "" }
+    }
+  }
+  fn op_read(ref self, path: String) -> Result[Bytes, String] {
+    match self.state.get().files.get(path) {
+      .some(bs) { Result.ok(bs) }
+      .none { Result.err("not found: " + path) }
+    }
+  }
+  fn op_write(ref self, path: String, data: Bytes) -> Result[Unit, String] {
+    var s = self.state.get()
+    s.files.set(path, data)
+    self.state.set(s)
+    Result.ok(())
+  }
+}
+
+struct EnvState {
+  vars: Map[String, String]
+  max_value_bytes: USize
+  lookups: List[String]
+  fail_armed: Bool
+}
+
+/// Deterministic environment fake satisfying the `Environment` effect.
+/// Every lookup is recorded; `fail_next_lookup` arms a one-shot failure.
+pub struct FixtureEnv {
+  state: Box[EnvState]
+}
+
+impl FixtureEnv {
+  pub fn new() -> FixtureEnv { FixtureEnv.bounded(65536usize) }
+  pub fn bounded(max_value_bytes: USize) -> FixtureEnv {
+    let m: Map[String, String] = Map.empty()
+    FixtureEnv(state: Box.new(EnvState(vars: m, max_value_bytes: max_value_bytes, lookups: List.empty(), fail_armed: false)))
+  }
+  pub fn set(ref self, name: String, value: String) -> Result[Unit, EnvError] {
+    if name.is_empty() { return Result.err(EnvError.invalid_name) }
+    var i = 0usize
+    while i < name.len() {
+      let b = name.byte_at(i)
+      if b == 0u8 || b == 61u8 { return Result.err(EnvError.invalid_name) }
+      i += 1usize
+    }
+    var s = self.state.get()
+    s.vars.set(name, value)
+    self.state.set(s)
+    Result.ok(())
+  }
+  pub fn peek(ref self, name: String) -> Option[String] { self.state.get().vars.get(name) }
+  pub fn fail_next_lookup(ref self) -> Unit {
+    var s = self.state.get()
+    s.fail_armed = true
+    self.state.set(s)
+  }
+  pub fn lookups(ref self) -> List[String] { self.state.get().lookups }
+  fn op_lookup(ref self, name: String) -> Result[Option[String], EnvError] {
+    var s = self.state.get()
+    s.lookups.push(name)
+    let armed = s.fail_armed
+    if armed {
+      s.fail_armed = false
+      self.state.set(s)
+      return Result.err(EnvError.failed(message: "injected failure"))
+    }
+    self.state.set(s)
+    match s.vars.get(name) {
+      .some(v) {
+        if v.len() > s.max_value_bytes {
+          Result.err(EnvError.too_large(name: name, limit: s.max_value_bytes))
+        } else {
+          Result.ok(Option.some(v))
+        }
+      }
+      .none { Result.ok(Option.none) }
+    }
+  }
+}
+
+struct ConsoleState {
+  stdin_data: Bytes
+  stdin_pos: USize
+  stdout_data: Bytes
+  stderr_data: Bytes
+  max_write_bytes: USize
+  trace: List[String]
+}
+
+/// Deterministic console fake satisfying the `Console` effect: stdin is
+/// the seeded byte string consumed chunk by chunk; stdout/stderr are
+/// captured separately; writes over the byte limit fail atomically.
+pub struct FixtureConsole {
+  state: Box[ConsoleState]
+}
+
+impl FixtureConsole {
+  pub fn new(stdin_data: Bytes) -> FixtureConsole { FixtureConsole.bounded(stdin_data, 1048576usize) }
+  pub fn bounded(stdin_data: Bytes, max_write_bytes: USize) -> FixtureConsole {
+    FixtureConsole(state: Box.new(ConsoleState(
+          stdin_data: stdin_data, stdin_pos: 0usize,
+          stdout_data: Bytes.empty(), stderr_data: Bytes.empty(),
+          max_write_bytes: max_write_bytes, trace: List.empty())))
+  }
+  pub fn stdout_text(ref self) -> String { String.from_bytes(self.state.get().stdout_data) }
+  pub fn stderr_text(ref self) -> String { String.from_bytes(self.state.get().stderr_data) }
+  pub fn trace(ref self) -> List[String] { self.state.get().trace }
+  fn record(ref self, line: String) -> Unit {
+    var s = self.state.get()
+    s.trace.push(line)
+    self.state.set(s)
+  }
+  fn op_read(ref self, max_bytes: USize) -> Result[Bytes, ConsoleError] {
+    self.record("read_stdin:{max_bytes}")
+    if max_bytes == 0usize { return Result.err(ConsoleError.invalid_limit) }
+    var s = self.state.get()
+    let remaining = s.stdin_data.len() - s.stdin_pos
+    let n = if remaining < max_bytes { remaining } else { max_bytes }
+    var out: Bytes = Bytes.empty()
+    var i = s.stdin_pos
+    while i < s.stdin_pos + n {
+      out.push(s.stdin_data[i])
+      i += 1usize
+    }
+    s.stdin_pos += n
+    self.state.set(s)
+    Result.ok(out)
+  }
+  fn op_write(ref self, op: String, data: Bytes) -> Result[USize, ConsoleError] {
+    self.record("{op}:{data.len()}")
+    var s = self.state.get()
+    if data.len() > s.max_write_bytes {
+      return Result.err(ConsoleError.too_large(limit: s.max_write_bytes))
+    }
+    if op == "write_stdout" {
+      s.stdout_data.extend(data)
+    } else {
+      s.stderr_data.extend(data)
+    }
+    self.state.set(s)
+    Result.ok(data.len())
+  }
+  fn op_write_stdout(ref self, data: Bytes) -> Result[USize, ConsoleError] {
+    self.op_write("write_stdout", data)
+  }
+  fn op_write_stderr(ref self, data: Bytes) -> Result[USize, ConsoleError] {
+    self.op_write("write_stderr", data)
+  }
+}
+
+struct NetState {
+  routes: Map[String, String]
+  connects: USize
+  requests: USize
+  fail_connect_armed: Bool
+}
+
+/// Route-table network fake satisfying the `Network` effect.
+pub struct FixtureNetwork {
+  state: Box[NetState]
+}
+
+impl FixtureNetwork {
+  pub fn new() -> FixtureNetwork {
+    let m: Map[String, String] = Map.empty()
+    FixtureNetwork(state: Box.new(NetState(routes: m, connects: 0usize, requests: 0usize, fail_connect_armed: false)))
+  }
+  pub fn register(ref self, route: String, response: String) -> Unit {
+    var s = self.state.get()
+    s.routes.set(route, response)
+    self.state.set(s)
+  }
+  pub fn connects(ref self) -> USize { self.state.get().connects }
+  pub fn requests(ref self) -> USize { self.state.get().requests }
+  /// Arms a one-shot connect failure for the next `connect` call.
+  pub fn fail_next_connect(ref self) -> Unit {
+    var s = self.state.get()
+    s.fail_connect_armed = true
+    self.state.set(s)
+  }
+  fn op_connect(ref self, route: String) -> Result[Unit, String] {
+    var s = self.state.get()
+    s.connects += 1usize
+    if s.fail_connect_armed {
+      s.fail_connect_armed = false
+      self.state.set(s)
+      return Result.err("connect failed: " + route)
+    }
+    let known = s.routes.get(route).is_some()
+    self.state.set(s)
+    if known { Result.ok(()) } else { Result.err("unknown route: " + route) }
+  }
+  fn op_request(ref self, route: String, payload: String) -> Result[String, String] {
+    var s = self.state.get()
+    s.requests += 1usize
+    let found = s.routes.get(route)
+    self.state.set(s)
+    let _ = payload
+    match found {
+      .some(response) { Result.ok(response) }
+      .none { Result.err("unknown route: " + route) }
+    }
+  }
+}
+
+// --- The fixture itself ---
+
+/// Explicit fixture bundling the five per-service fakes plus the
+/// lifecycle configuration (enabled services, dependency edges and an
+/// optional injected setup failure) and its traces.
+pub struct Fixture {
+  pub name: String
+  pub clock: FixtureClock
+  pub fs: FixtureFs
+  pub env: FixtureEnv
+  pub con: FixtureConsole
+  pub net: FixtureNetwork
+  enabled: List[String]
+  edges: List[DepEdge]
+  fail_setup_at: String
+  startup: List[String]
+  shutdown: List[String]
+  ready: Bool
+  torn_down: Bool
+}
+
+impl Fixture {
+  /// A fixture with all five services enabled, no dependency edges and
+  /// no injected failures. Clock starts at 0; seed the other services
+  /// with the `seed_*`/`set_*`/`register_*` mutators.
+  pub fn new(name: String) -> Fixture {
+    Fixture(name: name, clock: FixtureClock.new(0u64, 0u64), fs: FixtureFs.new(),
+      env: FixtureEnv.new(), con: FixtureConsole.new(Bytes.empty()), net: FixtureNetwork.new(),
+      enabled: canonical_services(), edges: List.empty(), fail_setup_at: "",
+      startup: List.empty(), shutdown: List.empty(), ready: false, torn_down: false)
+  }
+
+  /// Enable or disable one service (canonical names only). Disabling a
+  /// service a dependency edge needs makes `setup` fail.
+  pub fn set_enabled(inout self, service: String, on: Bool) -> Bool {
+    if !known_service(service) { return false }
+    var present = false
+    for s in self.enabled { if s == service { present = true } }
+    if on && !present { (inout self.enabled).push(service) }
+    if !on && present {
+      var kept: List[String] = List.empty()
+      for s in self.enabled { if s != service { (inout kept).push(s) } }
+      self.enabled = kept
+    }
+    true
+  }
+
+  pub fn is_enabled(ref self, service: String) -> Bool {
+    for s in self.enabled { if s == service { return true } }
+    false
+  }
+
+  /// Declare that enabling `service` requires `needs`. Unknown service
+  /// names are rejected (returns false); cycles are reported by `setup`.
+  pub fn add_dependency(inout self, service: String, needs: String) -> Bool {
+    if !known_service(service) || !known_service(needs) { return false }
+    (inout self.edges).push(DepEdge(service: service, needs: needs))
+    true
+  }
+
+  /// Inject a setup failure at one service: initialization stops there
+  /// and already-started services are released in reverse order.
+  pub fn fail_setup_at_service(inout self, service: String) -> Bool {
+    if !known_service(service) { return false }
+    self.fail_setup_at = service
+    true
+  }
+
+  pub fn seed_file(ref self, path: String, data: Bytes) -> Unit { self.fs.seed(path, data) }
+  pub fn set_env(ref self, name: String, value: String) -> Result[Unit, EnvError] { self.env.set(name, value) }
+  pub fn set_clock_at(inout self, wall_ns: U64, mono_ns: U64) -> Unit {
+    self.clock = FixtureClock.new(wall_ns, mono_ns)
+  }
+  pub fn seed_console(inout self, stdin_data: Bytes) -> Unit {
+    self.con = FixtureConsole.new(stdin_data)
+  }
+  pub fn register_route(ref self, route: String, response: String) -> Unit {
+    self.net.register(route, response)
+  }
+
+  /// Override just the clock handler: the clone shares the file, env,
+  /// console and network fakes (including seeded state) but gets a fresh
+  /// clock at the given times and a fresh lifecycle.
+  pub fn clone_with_clock(ref self, wall_ns: U64, mono_ns: U64) -> Fixture {
+    Fixture(name: self.name, clock: FixtureClock.new(wall_ns, mono_ns), fs: self.fs,
+      env: self.env, con: self.con, net: self.net, enabled: self.enabled, edges: self.edges,
+      fail_setup_at: "", startup: List.empty(), shutdown: List.empty(), ready: false, torn_down: false)
+  }
+
+  pub fn is_ready(ref self) -> Bool { self.ready }
+  pub fn startup_trace(ref self) -> List[String] { self.startup }
+  pub fn shutdown_trace(ref self) -> List[String] { self.shutdown }
+
+  fn release_started(inout self) {
+    var i = self.startup.len()
+    while i > 0usize {
+      i -= 1usize
+      (inout self.shutdown).push(self.startup[i])
+    }
+    self.startup = List.empty()
+    self.ready = false
+    self.torn_down = true
+  }
+
+  /// Validate the dependency graph, then initialize enabled services in
+  /// canonical order. Missing/cyclic dependencies fail before anything
+  /// starts; an injected failure at service S releases the services
+  /// that started before S, once, in reverse order.
+  pub fn setup(inout self) fails String -> Unit {
+    if self.ready { fail "fixture {self.name} is already set up" }
+    if self.torn_down { fail "fixture {self.name} was already torn down; build a fresh fixture" }
+    var idx = 0usize
+    while idx < self.edges.len() {
+      let edge = self.edges[idx]
+      if self.is_enabled(edge.service) && !self.is_enabled(edge.needs) {
+        fail "missing dependency: {edge.service} needs {edge.needs}"
+      }
+      idx += 1usize
+    }
+    // Cycle check over the enabled subgraph (iterative DFS coloring).
+    let all = canonical_services()
+    var color: Map[String, Int] = Map.empty()
+    var ci = 0usize
+    while ci < all.len() {
+      color.set(all[ci], 0)
+      ci += 1usize
+    }
+    var cyc = ""
+    var stack: List[String] = List.empty()
+    var si = 0usize
+    while si < all.len() && cyc == "" {
+      let root = all[si]
+      if self.is_enabled(root) && color.get(root).unwrap_or(0) == 0 {
+        (inout stack).push(root)
+        while !stack.is_empty() && cyc == "" {
+          let cur = stack[stack.len() - 1usize]
+          if color.get(cur).unwrap_or(0) == 0 {
+            color.set(cur, 1)
+          } else {
+            let _ = (inout stack).pop()
+            color.set(cur, 2)
+            continue
+          }
+          var ei = 0usize
+          while ei < self.edges.len() {
+            let edge = self.edges[ei]
+            if edge.service == cur && self.is_enabled(edge.needs) {
+              let mark = color.get(edge.needs).unwrap_or(0)
+              if mark == 1 { cyc = edge.needs }
+              else if mark == 0 { (inout stack).push(edge.needs) }
+            }
+            ei += 1usize
+          }
+        }
+        stack = List.empty()
+      }
+      si += 1usize
+    }
+    if cyc != "" { fail "cyclic dependency involving {cyc}" }
+    for service in canonical_services() {
+      if !self.is_enabled(service) { continue }
+      if service == self.fail_setup_at {
+        let started = self.startup.len()
+        (inout self).release_started()
+        fail "setup failed at {service}; released {started} service(s) in reverse order"
+      }
+      (inout self.startup).push(service)
+    }
+    self.ready = true
+    ()
+  }
+
+  /// Release every started service once, in reverse startup order.
+  /// Calling `teardown` again (or after a failed setup already released
+  /// them) is a no-op.
+  pub fn teardown(inout self) {
+    if self.torn_down { return }
+    (inout self).release_started()
+  }
+}
+
+/// Run `body` with all five fixture handlers installed in one
+/// `handle`. Returns an error (without running the body) unless the
+/// fixture is set up and not torn down.
+pub fn run_checked[T](ref fx: Fixture, body: fn() Clock, FileSystem, Environment, Console, Network -> T) -> Result[T, String] {
+  if !fx.ready { return Result.err("fixture {fx.name} is not set up") }
+  let clock = fx.clock
+  let fs = fx.fs
+  let env = fx.env
+  let con = fx.con
+  let net = fx.net
+  let value = handle {
+    body()
+  } with Clock {
+    fn now_ns(resume) { resume(clock.wall_ns()) }
+    fn monotonic_ns(resume) { resume(clock.mono_ns()) }
+    fn sleep_ns(ns, resume) {
+      clock.record_sleep(ns)
+      resume(())
+    }
+  } with FileSystem {
+    fn read_bytes(path, resume) { resume(fs.op_read(path)) }
+    fn write_bytes(path, data, resume) { resume(fs.op_write(path, data)) }
+  } with Environment {
+    fn lookup(name, resume) { resume(env.op_lookup(name)) }
+  } with Console {
+    fn read_stdin(max_bytes, resume) { resume(con.op_read(max_bytes)) }
+    fn write_stdout(data, resume) { resume(con.op_write_stdout(data)) }
+    fn write_stderr(data, resume) { resume(con.op_write_stderr(data)) }
+  } with Network {
+    fn connect(route, resume) { resume(net.op_connect(route)) }
+    fn request(route, payload, resume) { resume(net.op_request(route, payload)) }
+  }
+  Result.ok(value)
+}
+
+/// Like `run_checked`, but panics when the fixture is not set up.
+pub fn run[T](ref fx: Fixture, body: fn() Clock, FileSystem, Environment, Console, Network -> T) -> T {
+  match run_checked(fx, body) {
+    .ok(value) { value }
+    .err(e) { panic(e) }
+  }
+}
+
+// --- Inline unit tests ---
+
+fn all_services_report() Clock, FileSystem, Environment, Console, Network -> String {
+  let wall = perform Clock.now_ns()
+  let mono = perform Clock.monotonic_ns()
+  perform Clock.sleep_ns(5u64)
+  let after_sleep = perform Clock.monotonic_ns()
+  let file = perform FileSystem.read_bytes("notes")
+  let file_text = match file {
+    .ok(bs) { String.from_bytes(bs) }
+    .err(e) { "err:" + e }
+  }
+  let mode = match perform Environment.lookup("MODE") {
+    .ok(found) {
+      match found {
+        .some(v) { v }
+        .none { "unset" }
+      }
+    }
+    .err(_) { "env-error" }
+  }
+  let stdin = perform Console.read_stdin(4usize)
+  let stdin_text = match stdin {
+    .ok(bs) { String.from_bytes(bs) }
+    .err(_) { "stdin-error" }
+  }
+  let wrote = perform Console.write_stdout(b"out!")
+  let wrote_n = match wrote {
+    .ok(n) { n }
+    .err(_) { 0usize }
+  }
+  let conn = perform Network.connect("svc")
+  let conn_text = match conn {
+    .ok(_) { "connected" }
+    .err(e) { "err:" + e }
+  }
+  let reply = perform Network.request("svc", "ping")
+  let reply_text = match reply {
+    .ok(r) { r }
+    .err(e) { "err:" + e }
+  }
+  "wall={wall} mono={mono}->{after_sleep} file={file_text} mode={mode} stdin={stdin_text} wrote={wrote_n} {conn_text} reply={reply_text}"
+}
+
+test "fixture installs clock file env console and network handlers" {
+  var fx = Fixture.new("all")
+  (inout fx).set_clock_at(100u64, 200u64)
+  fx.seed_file("notes", "hello file".as_bytes())
+  let _ = fx.set_env("MODE", "test")
+  (inout fx).seed_console("input".as_bytes())
+  fx.register_route("svc", "pong")
+  (inout fx).setup() else panic("setup failed")
+  let out = run_checked(fx, fn() { all_services_report() }) else panic("run failed")
+  assert out == "wall=100 mono=200->205 file=hello file mode=test stdin=inpu wrote=4 connected reply=pong"
+  assert fx.con.stdout_text() == "out!"
+  assert fx.env.lookups()[0usize] == "MODE"
+  assert fx.clock.sleep_calls() == 1usize && fx.clock.slept_ns() == 5u64
+  assert fx.net.connects() == 1usize && fx.net.requests() == 1usize
+  (inout fx).teardown()
+}
+
+test "two fixtures keep separate state when interleaved" {
+  var a = Fixture.new("a")
+  var b = Fixture.new("b")
+  (inout a).set_clock_at(111u64, 111u64)
+  (inout b).set_clock_at(222u64, 222u64)
+  a.seed_file("notes", "from-a".as_bytes())
+  let _ = a.set_env("MODE", "a")
+  let _ = b.set_env("MODE", "b")
+  a.register_route("svc", "reply-a")
+  b.register_route("svc", "reply-b")
+  (inout a).setup() else panic("setup a failed")
+  (inout b).setup() else panic("setup b failed")
+  let ra = run_checked(a, fn() { all_services_report() }) else panic("run a failed")
+  let rb = run_checked(b, fn() { all_services_report() }) else panic("run b failed")
+  assert ra.contains("wall=111") && ra.contains("file=from-a")
+  assert ra.contains("mode=a") && ra.contains("reply-a") && !ra.contains("reply-b")
+  assert rb.contains("wall=222") && rb.contains("file=err:not found: notes") && rb.contains("mode=b")
+  assert rb.contains("reply-b") && !rb.contains("reply-a")
+  assert !b.fs.contains("notes") && a.fs.contains("notes")
+  (inout a).teardown()
+  (inout b).teardown()
+}
+
+test "fixture rejects missing and cyclic dependencies and unknown services" {
+  var missing = Fixture.new("missing")
+  let _ = (inout missing).set_enabled(SERVICE_CLOCK, false)
+  assert (inout missing).add_dependency(SERVICE_NETWORK, SERVICE_CLOCK)
+  assert (inout missing).setup().is_err()
+  assert missing.startup_trace().is_empty() && !missing.is_ready()
+
+  var cyclic = Fixture.new("cyclic")
+  assert (inout cyclic).add_dependency(SERVICE_CLOCK, SERVICE_FILE)
+  assert (inout cyclic).add_dependency(SERVICE_FILE, SERVICE_CLOCK)
+  let cyc = (inout cyclic).setup()
+  match cyc {
+    .ok(_) { panic("cyclic fixture must not set up") }
+    .err(e) { assert e.contains("cyclic") }
+  }
+
+  var selfdep = Fixture.new("selfdep")
+  assert (inout selfdep).add_dependency(SERVICE_ENV, SERVICE_ENV)
+  assert (inout selfdep).setup().is_err()
+
+  var unknown = Fixture.new("unknown")
+  assert !(inout unknown).add_dependency("bogus", SERVICE_CLOCK)
+  assert !(inout unknown).add_dependency(SERVICE_CLOCK, "bogus")
+  assert !(inout unknown).set_enabled("bogus", true)
+  assert !(inout unknown).fail_setup_at_service("bogus")
+}
+
+test "fixture failed setup releases started services once in reverse order" {
+  var fx = Fixture.new("halfway")
+  assert (inout fx).fail_setup_at_service(SERVICE_ENV)
+  let result = (inout fx).setup()
+  match result {
+    .ok(_) { panic("halfway setup must fail") }
+    .err(e) { assert e.contains("setup failed at env") && e.contains("released 2") }
+  }
+  let down = fx.shutdown_trace()
+  assert down.len() == 2usize && down[0usize] == SERVICE_FILE && down[1usize] == SERVICE_CLOCK
+  assert !fx.is_ready()
+  assert run_checked(fx, fn() { 1 }).is_err()
+  (inout fx).teardown()
+  (inout fx).teardown()
+  assert fx.shutdown_trace().len() == 2usize
+}
+
+test "fixture teardown releases in reverse order exactly once" {
+  var fx = Fixture.new("order")
+  (inout fx).setup() else panic("setup failed")
+  let up = fx.startup_trace()
+  assert up.len() == 5usize
+  assert up[0usize] == SERVICE_CLOCK && up[4usize] == SERVICE_NETWORK
+  (inout fx).teardown()
+  let down = fx.shutdown_trace()
+  assert down.len() == 5usize && down[0usize] == SERVICE_NETWORK && down[4usize] == SERVICE_CLOCK
+  (inout fx).teardown()
+  (inout fx).teardown()
+  assert fx.shutdown_trace().len() == 5usize
+  assert (inout fx).setup().is_err()
+}
+
+test "fixture override replaces just the clock handler" {
+  var fx = Fixture.new("base")
+  (inout fx).set_clock_at(10u64, 20u64)
+  fx.seed_file("notes", "shared".as_bytes())
+  let _ = fx.set_env("MODE", "test")
+  fx.register_route("svc", "pong")
+  var over = fx.clone_with_clock(999u64, 888u64)
+  (inout over).setup() else panic("override setup failed")
+  let out = run_checked(over, fn() { all_services_report() }) else panic("override run failed")
+  assert out.contains("wall=999 mono=888->893")
+  assert out.contains("file=shared") && out.contains("mode=test") && out.contains("reply=pong")
+  assert fx.clock.wall_ns() == 10u64 && fx.clock.mono_ns() == 20u64
+  (inout over).teardown()
+}
+
+fn scratch_round(label: String) FileSystem -> Bool {
+  match perform FileSystem.write_bytes("scratch", label.as_bytes()) {
+    .ok(_) {
+      match perform FileSystem.read_bytes("scratch") {
+        .ok(bs) { String.from_bytes(bs) == label }
+        .err(_) { false }
+      }
+    }
+    .err(_) { false }
+  }
+}
+
+fn fixture_thread_main(fx_in: Fixture, marker: String, rounds: Int) -> Int {
+  var fx = fx_in
+  (inout fx).setup() else panic("thread fixture setup failed")
+  var i = 0
+  while i < rounds {
+    let out = run_checked(fx, fn() { all_services_report() }) else panic("thread fixture run failed")
+    assert out.contains("file=" + marker)
+    let label = marker + "-" + String.from_int(i)
+    let ok = run_checked(fx, fn() { scratch_round(label) }) else panic("thread scratch run failed")
+    assert ok
+    i += 1
+  }
+  (inout fx).teardown()
+  rounds
+}
+
+test "fixture isolation holds across two real threads" {
+  var a = Fixture.new("thread-a")
+  (inout a).set_clock_at(1000u64, 2000u64)
+  a.seed_file("notes", "alpha".as_bytes())
+  let _ = a.set_env("MODE", "a-mode")
+  a.register_route("svc", "alpha-reply")
+  var b = Fixture.new("thread-b")
+  (inout b).set_clock_at(9000u64, 8000u64)
+  b.seed_file("notes", "beta".as_bytes())
+  let _ = b.set_env("MODE", "b-mode")
+  b.register_route("svc", "beta-reply")
+  let ta = Thread.start_io(fn() -> Int { fixture_thread_main(a, "alpha", 40) })
+  let tb = Thread.start_io(fn() -> Int { fixture_thread_main(b, "beta", 40) })
+  assert ta.join() == 40 && tb.join() == 40
+  // Effects landed only in each thread's own fixture: 40 rounds of the
+  // 4-byte console write and the clock sleep, and each scratch file
+  // holds only its own thread's final round label.
+  assert a.con.stdout_text().len() == 160usize && b.con.stdout_text().len() == 160usize
+  assert a.clock.sleep_calls() == 40usize && b.clock.sleep_calls() == 40usize
+  assert a.fs.text("scratch") == "alpha-39" && b.fs.text("scratch") == "beta-39"
+  assert a.fs.text("notes") == "alpha" && b.fs.text("notes") == "beta"
+  assert a.env.lookups().len() == 40usize && b.env.lookups().len() == 40usize
+}

@@ -1,17 +1,13 @@
-# Sweat Bit-Complete Systems Architecture (1.1.5)
+# Sweat Bit-Complete Systems Architecture (1.1.7)
 
-> Audience: an AI agent (or human) that must build the fastest, most secure,
-> and most resource-efficient Sweat native app **down to the bit**, in safe
-> code (`@forbid(unsafe)`), with machine-verified evidence at every step.
-> This document is the `sweat://architecture/bits` MCP resource and the
-> `sweat_guide(topic="architecture")` guide topic. Every number below is
-> either (a) emitted by the compiler itself (`sweat inspect --json`,
-> `sweat bloat --json`, ELF/Mach-O/PE headers you can re-parse), or
-> (b) a stated invariant with a checker (`tests/elf_checks.py`,
-> `sweat_bit_audit`). Where behavior is shape-dependent, the exact source
-> shape that triggers it is given — copy the shape, then verify.
+> Use this guide to inspect memory layouts, generated code and resource
+> costs. It is available as `sweat://architecture/bits` and through
+> `sweat_guide(topic="architecture")`. Verify each result for your own
+> source, compiler, target and flags. A successful audit covers only the
+> checks reported for that build.
 
-Companion tools, in the order an agent should use them:
+Start with `sweat_onboarding {}` to check the local installation and
+policies. For a trusted project, use these tools in order:
 
 1. `sweat_bit_audit` — one-call bit scorecard (layouts + padding waste,
    ELF security/pages, optimizer proof hit/miss counts, stack depth,
@@ -33,50 +29,27 @@ Read this file first, then let `sweat_bit_audit` prove it on your code.
 | `PT_INTERP` segments | **0** (no dynamic loader) | 0 | program headers |
 | `PT_DYNAMIC` segments | **0** (no libc, no PLT) | 0 | program headers |
 | Writable+executable (`RWX`) segments | **0** | 0 | `PF_W\|PF_X` flags |
-| `.rodata` protection | `PF_R` only, never `PF_W`, never `PF_X` | same | segment flags |
+| `.rodata` protection | read-only; separate `PF_R` load with writable storage, packed RX in tiny hello | same | section-to-segment mapping |
 | Stack | one `PT_GNU_STACK`, `PF_R\|PF_W` (NX), align 16 | same | segment flags |
 | External tools | no LLVM, no libc, no external linker by default | same | build alone |
 
 If any of these regress, the build is wrong — fix the compiler flags
 (`--release --strip`), never paper over it in application code.
 
-**Hot-Page Zero-Fault ELF Layout (Page-0 BFS packing + cold tail).**
-A small binary is a single `PT_LOAD` (`PF_R|PF_X`, vaddr 0) whose first
-page contains, in order: ELF header (64 B) ∥ program headers ∥ hot
-`.text` laid out breadth-first from the entry ∥ `.rodata`. Startup
-therefore faults in exactly one 4 KiB page and touches no cold code.
-The BFS order is observable with `sweat bloat`/`nm`: in the profiled
-1.1.5 V6 integration binary (the 28,760 B, 96-kernel language suite;
-exec `PT_LOAD` `FileSiz = 0x4ffc` — 5 `R E` pages, vaddr
-`0x0`–`0x4fff` — plus a separate `R`-only `.rodata` load at `0x5000`
-of `0x718` B; `.text` at `0xf0` size `0x4f0c`) Page 0 (`< 0x1000`)
-holds `_start` (`0xf0+0x60`), `_SW_write_fd` (`0x150+0x28`), `main`
-(`0x178+0x3f4`, ends `0x56c`), `StackBufWriter.new` (`0x56c+0x54`),
-`StackBufWriter.write_int_line` (`0x5c0+0x171`, ends `0x731`),
-`StackBufWriter.flush` (`0x731+0xec`), `cstr_len` (`0x81d+0x47`),
-`decimal_int` (`0x864+0x146`), `io_write_all_fd` (`0x9aa+0xb9`),
-`decimal_digits` (`0xa63+0x19c`, ends `0xbff`), the `run_num`
-dispatch (`0xbff+0x18a`, ends `0xd89`), and kernels `q0`–`q5`
-(`0xd89`, `0xdd9`, `0xe36`, `0xeaa`, `0xf1a`, `0xf66`, ending at
-`q6` `0xfd7`) — the complete entry-to-first-output path plus the
-first numeric kernels, in one fault. The stripped exec carries
-**0 relocations** (`readelf -r`: none): every call is already
-RIP-relative at emit time. Trap/panic
-stubs and `@cold` functions (`write_decimal_fallback`, `try_decimal`,
-`_SW_panic_bt`) are emitted **after** all hot user code (the cold
-tail), so the hot path is straight-line and the instruction cache only
-ever holds page 0 until a trap actually fires. The stripped hello
-floor is exactly **840 B on x86-64 / 792 B on AArch64**, wholly inside
-page 0. Larger images stay within the kernel's fault-around window
-(a handful of pages populated per fault; the suite above is 5 pages,
-`0x0`–`0x4fff`, with its hot set still in page 0), so keeping the
-entry-to-output path BFS-packed front-to-back is what makes the first
-fault sufficient in practice — never put entry-path work behind a
-cold call. When writable BSS exists (`bss_size != 0`) or read-only
-data must not share a page with RX code, `.rodata` is split into its
-own `PF_R` `PT_LOAD` on a fresh page (see §1.1) — still never
-writable, never shared with writable pages. Thread/fiber stacks get a
-`mprotect(PROT_NONE)` 4 KiB guard page below them.
+**Entry layout.** The default Linux executable starts with the ELF
+header, program headers and entry code in the first executable load.
+The hot-first layout walks calls breadth-first from the entry point
+and places cold functions and trap stubs later. Use `nm -n` on the
+artifact to see what fits in the first 4 KiB. Actual page faults
+depend on the kernel, the page cache and the path the program takes.
+
+The stripped hello image fits in one executable page, including its
+14-byte string. A program with writable storage gets a separate
+read-only load for ordinary constants. Inspect the *segment* flags
+with `readelf -lW`: a section with `SHF_ALLOC` alone can still live
+in an executable mapping. These rules apply to default hosted builds.
+Explicit placement (`--link-base`, including zero, a custom entry
+point or `@section`) can change them; see [Linux ELF executables](../DESKTOP.md#linux-elf-executables).
 
 ---
 
@@ -116,13 +89,15 @@ p_align:u64`). Emitted set, in order:
 
 1. `PT_LOAD` (1), `PF_R|PF_X` (**5**), offset 0, vaddr 0,
    filesz = memsz = headers+`.text`+(packed `.rodata`), align `0x1000`.
-   This is page 0. `p_align` 4096 is the mapping granularity the kernel
-   uses; the file itself stays sub-page (840 B total).
-2. Optional `PT_LOAD` `PF_R` (**4**) for a separate `.rodata` when
-   `bss_size != 0 || keep_ro`: vaddr is page-aligned so RO never shares
-   a virtual page with RX, even though the file may stay packed.
-3. Optional `PT_LOAD` `PF_R|PF_W` (**6**), filesz 0, memsz = BSS size,
-   for mutable globals/heap arena state.
+   This starts at page 0 and can span multiple pages.
+2. Optional `PT_LOAD` `PF_R` (**4**) for separate `.rodata`. The PIE
+   writer separates nonempty constants when `bss_size != 0 || keep_ro`.
+   It can pack the bytes after `.text` and add 4096 to their virtual
+   address, keeping the same within-page offset. If this would cost an
+   extra page it aligns both addresses. The hosted section writer for
+   module-level data aligns both. RX and R occupy disjoint virtual pages.
+3. Optional `PT_LOAD` `PF_R|PF_W` (**6**) for writable data. A BSS-only
+   load has filesz 0 and memsz equal to its zero-initialized size.
 4. `PT_GNU_STACK` (`0x6474E551`), `PF_R|PF_W` (**6**): an explicitly
    **non-executable** stack. `p_align` 16, all other fields 0.
 
@@ -148,19 +123,18 @@ sh_info:u32, sh_addralign:u64, sh_entsize:u64`). Hello's six sections
 
 Larger programs add `.data`/`.bss` (ALLOC\|WRITE), an optional
 `.sweat_line` panic-backtrace table (absent entirely in panic-free
-programs), and DWARF sections only with `-g`. `--strip` omits debug
-information; the section/symbol tables above remain because the emitter
-is a hand-written ELF writer, not a linker stripping pass. Text starts
+programs), and DWARF sections by default, including with `--release`.
+`--strip` omits DWARF and keeps the section and symbol tables. Text starts
 at file offset 176 (`(64 + 56*phnum + 15) & ~15`, forced to `16 mod 32`
 on x86-64 when loop alignment requires it): `64` header + `2*56`
 phdrs = 176 exactly for hello. Entry `_start` is the first `.text`
 byte; user functions follow in hot-first order, cold trap stubs last.
 
-**Concrete page accounting (hello, x86-64):** file 840 B = 1 mapped
-4 KiB page (266 B loaded: 176 hdr/phdr + 76 text + 14 rodata) + section
-tables at file offset 266…840 that are never loaded. `.text` = 76 B →
-1 page (ceil(76/4096)); `.rodata` = 14 B → shares page 0 when packed,
-else 1 own page. `sweat_bit_audit` reports exactly these three numbers
+**Concrete page accounting (stripped hello):** x86-64 has an 840 B file
+and a 266 B load (176 header bytes + 76 text + 14 rodata). AArch64 has
+a 792 B file and a 254 B load (176 + 64 + 14). The remaining file bytes
+lie outside `p_filesz`. Both images map one 4 KiB page. `.text` and
+`.rodata` each touch that same page. `sweat_bit_audit` reports the counts
 (`pages.text_4k`, `pages.rodata_4k`, `pages.total_mapped_4k` — distinct
 virtual pages touched by all `PT_LOAD`s, intervals merged).
 
@@ -220,9 +194,9 @@ every byte; nothing is delegated to a host linker by default. Opt-in
 
 ```
 vaddr 0x0            ┌ PT_LOAD RX: ELF hdr + phdrs + _start + .text (+ .rodata if packed)
-                     │   ← page 0: the ONLY page touched by hello startup
-  RX/RO boundary ────┤ PT_LOAD R (only if BSS/keep_ro): .rodata on its own page(s)
-                     │ PT_LOAD RW (only if BSS): globals + heap arena state (filesz 0)
+                     │   ← page 0: the entire stripped hello image
+  RX/RO boundary ────┤ optional PT_LOAD R: separate .rodata
+                     │ optional PT_LOAD RW: initialized data and/or BSS
                      │ heap: brk/mmap arena growth, guard-mapped stacks (PROT_NONE 4 KiB)
                      │ thread stacks … main stack (NX via PT_GNU_STACK)
                      └ ASLR: kernel slides the whole ET_DYN image; all refs are RIP-relative
@@ -354,7 +328,66 @@ aliasing) and legally deletes the trap/branch; the emitted assembly
 and `--opt-notes` JSONL lines (`{"kind":"opt_note","pass":…,"fn":…,
 "status":"applied|declined","reason":…}` on stderr with
 `build --opt-notes --json`) are the evidence. `sweat_bit_audit` counts
-hits/misses per pass for you.
+applied/declined decisions per pass for you, and emitted bounds-check
+branches separately (below).
+
+`pass:"bounds-check"` is an emitted-branch observation, not an
+applied/declined decision: its separate `status:"emitted"` records an
+actual trap branch, including one that belongs only to the scalar
+fallback of an otherwise successful fast path. Only the native x86-64
+and AArch64 emitters record it — verified on `x86_64-linux` and
+`aarch64-linux`, under both `--release` and `--no-opt` — and the Wasm
+emitter records none. It covers built-in `List[T]` and `[T; N]` element
+reads and writes (plain and compound assignment targets) where the
+emitter emitted the branch. Slice expressions themselves
+(`xs[a..b]`, `s[a..b]`) are not recorded; indexing a slice result is an
+ordinary list subscript and is recorded. Hoisted loop-entry guards are
+not recorded, but a loop-body or fallback access that still emits its
+own branch is. Byte/string methods (such as `byte_at`) and
+user-defined `index` dispatch are not recorded, nor is code that is
+not emitted. The `evidence.file`/`evidence.line`/`evidence.column`
+location is the start of the subscript expression, with one-based line
+and one-based Unicode-scalar column (an astral character counts as
+one, not as bytes or UTF-16 units). Locations are static per emission
+and can repeat (fallbacks, inlining, unrolling, nested subscripts on
+one receiver), and notes are written in code-emission order, not
+source order. Whether a site appears depends on target, mode and
+lowering shape: a dominating guard or range proof that elides the
+branch leaves no note, and for example x86-64 optimized lowering folds
+an in-range literal fixed-array index that AArch64 emission of the
+same shape still branches on. Never infer that checks have been
+removed — or that a program is check-free — from absent notes.
+
+Guard proofs are the decision side of the same sites: native emitters
+also record `pass:"guard-proof"` notes with applied/declined status
+and reasons such as `own_length_guard`, `fixed_length_guard`,
+`helper_all_calls_guarded`, `guard_other_buffer`,
+`guard_fixed_length_mismatch`, `element_write`, `buffer_unstable`,
+`guard_body_mutates_index` or `no_active_guard`, plus `buffer`,
+`index`, `guard` and `fixed_length` evidence. Those notes count as
+ordinary applied/declined decisions below; the emitted
+`bounds-check` branches they explain (or fail to explain) are still
+counted only in `bounds_checks`.
+
+In `sweat_bit_audit`, `optimizer_proofs.total` (which equals
+`applied + declined`), `missed` (a copy of `declined`), `by_pass` and
+`declined_notes` count only applied/declined decision notes;
+`bounds-check` observations never enter them. Separately,
+`optimizer_proofs.bounds_checks.count` counts the emitted observations
+parsed from that build and `sites` holds the first ten in emission
+order, each with `fn`, `file`, `line` and `column`. `complete` is true
+only when the build succeeded, the captured output is valid UTF-8 and
+untruncated, and all report lines parse. The server checks the pass
+and status of every note. Each bounds observation also needs the
+`subscript` reason, a nonempty file and a positive line and column,
+including observations beyond the ten displayed sites. `truncated:true`
+means capture hit the output limit. Treat all counts as partial on
+truncation, malformed input or a failed build. For a library-only
+package (a directory with `src/lib.swt` and no `src/main.swt`) the
+executable build is skipped: `optimizer_proofs` then carries
+`"skipped":true`, `bounds_checks:null`, `complete:false`,
+`truncated:false`, and its zero counts are unmeasured placeholders —
+not measured zeros. A measured result omits the `skipped` key.
 
 | # | Optimization / proof | Trigger shape in safe code | Evidence |
 |---|---|---|---|
@@ -391,6 +424,7 @@ hits/misses per pass for you.
 | 31 | **Containment** | `x in lo..=hi` / `x in lo..hi` / `x in [e0, …]` evaluate `x` exactly once into a hygienic slot, then a short-circuit `&&` pair of compares or an `||` chain of `==` tests (`sete` materialization); `x in []` still evaluates `x` once and yields `false`. No iterator, no allocation, no call | `asm`: compare/`sete` chains in the containing block |
 | 32 | **Checked `Int.abs()`** | `@inline(always)` stdlib method `{ if self < 0 { 0 - self } else { self } }`: one checked negation + select, with the `Int.min` overflow edge diverted to the cold trap stub; `comptime` folds the method and rejects `Int.min` at compile time (`E1301`) | `asm`: `neg` + `cmov*`, trap stub only in the cold tail |
 | 33 | **Loop-carried `prev` (STLF elimination) + leaf register hoist** | DP inner loops that read `arr[j-1]` as the previous iteration's value (the `q47` edit-distance diagonal): the previous value is carried in a callee-saved register (`%r14` diag: `v` starts from `%r14`, ends with `mov %r15,%r14` = old `table[j]`) so no store-forward reload of `table[j-1]` ever executes; the loop-invariant byte `s[i-1]` is loaded once per outer iteration into `%rsi` (`push %rsi`/`pop %rsi` around the inner loop) and the `0x101` table bound is compared once outside both loops | `asm` in `q47`: register-carried diag, `%rsi` byte hoist, 0 inner-loop bounds calls |
+| 34 | **Byte-read range fact for table indices (x86-64)** | `let`/`var x = view[i]` (including the element binding synthesized for `for x = view` / `for i, x = view`): once the checked read succeeds, `x` is remembered as `0..255` for the rest of the block when the binding is never reassigned, captured or address-taken. Fixed-array subscripts then reuse the existing bounded-offset/guard proofs with no per-iteration `cmp $N` branch — `table[x]`, `table[x]++`, guarded `table[x-48]`, and counted `table[s[i]]` stores all go check-free; `--no-opt` keeps every check | `asm`: no `cmp $0x101`/`jae` in the byte-to-table loop; bounds-check notes drop accordingly |
 
 Rules of thumb that keep proofs firing: (a) one responsibility per
 loop — counted, monotone, receiver unmodified; (b) never re-derive a
@@ -408,10 +442,10 @@ div-by-zero traps are preserved unless *proven* unreachable (rows
 `std.rt`, themselves safe functions). A proof miss costs a cold trap
 edge at the tail — never correctness.
 
-### 3.1 Expressive 1.1.5 idioms (bit-optimal spellings for agents)
+### 3.1 Checked loops, updates and named results
 
-These spellings are not sugar over slower forms — each one selects the
-proof/lowering in the right-hand column directly:
+These examples show how the compiler handles common expressions. The
+available optimizations depend on the target and the surrounding code.
 
 - `for x = s { ... }` — direct `ArgView` byte iteration: snapshot
   length, dominating guard, **0 bounds checks** in the body (row 27).
@@ -486,22 +520,24 @@ Step 2 in detail — `sweat_bit_audit` accepts `path` plus optional
 `ok`, `binary` (file bytes, format, machine, entry, PT_LOAD count),
 `elf` (`pie`, `zero_interp`, `zero_rwx`, `nx_stack`), `pages`
 (text/rodata/total mapped 4 KiB pages), `layouts` (every user struct
-and enum with exact size/align/padding bytes and waste %), 
+and enum with size, alignment and estimated padding waste),
 `padding_opportunities` (structs sortable to a smaller size, with
-`saved_bytes`), `optimizer_proofs` (total/applied/declined + per-pass
-counts from `--opt-notes --json`), `stack_depth` (worst-case bytes +
+`saved_bytes`), `optimizer_proofs` (applied/declined decision counts
+from `--opt-notes --json`, plus separate `bounds_checks` emitted-branch
+observations with `complete`/`truncated` flags — and
+`skipped:true`/`bounds_checks:null` for library-only packages; see §3),
+`stack_depth` (worst-case bytes +
 deepest chain), `bloat` (top-10 symbols + section bytes), `safety`
 (files scanned, findings, trust boundaries), `recommendations`.
 
-**Why it is safe to run even under `SWEAT_MCP_READ_ONLY=1`:** it never
-takes an `output` path, builds into a private `TempDir` that is deleted
-on scope exit, uses `--no-cache` (no `.sweat/cache` writes into your
-tree), never executes the artifact it builds, and routes `path`
-through the same `checked_path` containment as `sweat_gate`
-(absolute canonicalisation, symlink/`..` resolution, `SWEAT_MCP_ROOT`
-confinement, `sweat.json` src-escape rejection). The temp binary is
-read back as bytes (`BufReader.read_all_bytes_bounded`, 64 MiB cap)
-and parsed in pure safe Sweat — no external `readelf`/`objdump`.
+**Read-only sessions:** `sweat_bit_audit` still invokes the compiler and
+creates temporary files. It accepts no `output` path, builds with
+`--no-cache` in a private `TempDir` under the write root, and discards
+the directory on scope exit. It parses the artifact without executing
+it (`BufReader.read_all_bytes_bounded`, 64 MiB cap). The server checks
+the target path and package `src` before building. Use a trusted compiler
+and project: `SWEAT_MCP_ROOT` confines writes, and compiler reads can
+reach outside it.
 
 Pentest checklist (all must hold; the private test suite asserts them):
 
@@ -519,15 +555,13 @@ Pentest checklist (all must hold; the private test suite asserts them):
 8. Loop fixture: `optimizer_proofs.total > 0`; ELF checks all true;
    `.text`/`.rodata` page counts match an independent `readelf` parse.
 
-Fix order that converges fastest: **padding first** (pure declaration
-reorder, zero risk), **proof shapes second** (restructure the one loop
-the notes decline), **bloat third** (split cold code behind `@cold` /
-separate fns so DCE + tail partitioning can shed it), **stack last**
-(break deep chains / convert tail recursion). Re-run `sweat_bit_audit`
-after each fix; finish with `sweat_gate` (+ `sweat_verify` before
-release). Budgets are the contract: pin `max_bytes` at your current
-stripped size and `max_stack_bytes` at your current worst frame chain
-in CI so any future padding/proof regression turns `ok:false`.
+Choose the largest measured cost first. Before reordering fields, check
+for ABI, serialization, reflection and destruction-order dependencies.
+For stack use, inspect the deepest call chain and any unbounded paths.
+Rerun `sweat_bit_audit` after each change, then run `sweat_gate` and
+`sweat_verify`. Set `max_bytes` and `max_stack_bytes` to the limits you
+intend to enforce. Check the test stage for actual execution: without
+`SWEAT_MCP_EXEC=1`, the default gate only lists tests.
 
 ---
 
@@ -545,14 +579,10 @@ in CI so any future padding/proof regression turns `ok:false`.
   algorithm `inspect` uses for structs and are cross-validated against
   wrapping structs (`struct S { a: Big, b: U8 }`); `inspect` itself
   reports enum variants, not enum sizes.
-- Optimizer rows in §3 describe the pinned 1.1.5 V6 integration
-  compiler (`sweatc-v115-v6`; hello 840 B x86-64 / 792 B AArch64,
-  96-kernel language-suite exec `PT_LOAD` `FileSiz 0x4ffc` — 5 R E
-  pages plus one R `.rodata` page — with the Page-0 hot set running
-  through `q5`). Pass names in `--opt-notes` JSONL
-  (`regalloc`, `inline`, `licm`, `simd`, `loop-reduce`, `affine-sweep`,
-  `columns`, …) are the ground truth per build; if a note you expect
-  is absent, the shape ( §3) — not the flag — is the first thing to fix.
-- Library-only packages have no executable to parse: the binary/ELF
-  stages report `skipped: "library package"` (same rule as
-  `sweat_gate`) while layout/proof/stack/safety stages still run.
+- The optimizer rows in §3 are examples. `--opt-notes` covers selected
+  passes. Check `optimizer_proofs.complete` before using counts and
+  inspect the generated code for any property the notes omit.
+- For a library-only package (`src/lib.swt` without `src/main.swt`),
+  `binary` and `bloat` report `skipped:true`, `elf` is `null`, and
+  `optimizer_proofs` reports `skipped:true`, `complete:false` and
+  `bounds_checks:null`. The layout, stack and safety stages still run.

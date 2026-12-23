@@ -75,7 +75,7 @@ def build_and_run(td, name, src, args=None, env=None, expect_rc=0):
     return rr, None
 
 
-def check_diag(td, name, src, expect_code, extra_flags=None):
+def check_diag(td, name, src, expect_code, extra_flags=None, *, expected_count=None):
     fpath = os.path.join(td, f"{name}.swt")
     with open(fpath, "w") as f:
         f.write(src)
@@ -89,7 +89,8 @@ def check_diag(td, name, src, expect_code, extra_flags=None):
             except json.JSONDecodeError:
                 pass
     check(
-        r.returncode != 0 and expect_code in codes,
+        r.returncode != 0 and expect_code in codes and
+        (expected_count is None or codes.count(expect_code) == expected_count),
         f"diag {name} -> {expect_code}",
         f"rc={r.returncode}, codes={codes}, stderr={r.stderr.strip()[:250]}",
     )
@@ -165,6 +166,7 @@ fn main() {
   let tag = match '\u{1f680}' { '😀' { 1 } '🚀' { 2 } _ { 0 } }
   assert tag == 2
   assert 0xFFFF_FFFF_FFFF_FFFFu64 == U64.max && 0B1010_0010u8 == 162u8
+  assert 0xdfff_u32 == 57343u32 && 1_000_u32 == 1000u32 && 0b1010_u8 == 10u8 && 0x20_usize == 32usize && 42_i64 == 42i64
   assert 1.2_5E+2f64 == 125.0 && 0.5e-1f32 == 0.05f32
   assert 7f32 == 7.0f32 && 9f64 == 9.0
   let offset = comptime { -3isize }
@@ -193,6 +195,16 @@ fn main() {
         ("unterminated_hash", 'r##"é"#', "E0007"),
         ("missing_hex", "0x", "E0009"),
         ("missing_binary", "0b__u8", "E0009"),
+        ("missing_binary_digits", "0b_u8", "E0009"),
+        ("leading_underscore_hex", "0x_dfff_u32", "E0009"),
+        ("trailing_underscore", "1_", "E0009"),
+        ("trailing_underscore_hex", "0xdfff_", "E0009"),
+        ("double_underscore_suffix", "0xdfff__u32", "E0009"),
+        ("incomplete_suffix_underscore", "0xdfff_u", "E0009"),
+        ("extended_suffix_underscore", "0xdfff_u32x", "E0009"),
+        ("underscore_float_suffix", "1_f32", "E0009"),
+        ("underscore_before_exponent", "1_e5", "E0009"),
+        ("underscore_before_dot", "1_.0", "E0009"),
         ("bad_binary", "0b102", "E0009"),
         ("missing_exponent", "1.0e+", "E0009"),
         ("integer_suffix_on_float", "1.3u8", "E0008"),
@@ -510,9 +522,11 @@ fn main() -> Unit {
     rr, err = build_and_run(td, "ens_field_bad", ens.replace("RES", "v + 1"), expect_rc=None)
     check(err is None and rr.returncode != 0, "`ensures result.result` failure still panics", err or repr(rr.returncode))
 
-    # 3.1: tuple index and struct destructuring are rejected with a hint.
-    check_diag(td, "tuple_index", "module ti\nfn f() -> Int {\n  let t = (1, 2)\n  t.0\n}\n", "E0206")
-    check_diag(td, "tuple_index_nested", "module ti\nfn f(t: ((Int, Int), Int)) -> Int {\n  t.0.1\n}\n", "E0206")
+    # 3.1: tuple indices are checked at compile time. Struct patterns still need a hint.
+    rr, err = build_and_run(td, "tuple_index_nested", "fn main() { var t = ((1, 2), 3); t.0.1 += t.1; assert t.0.1 == 5 }\n")
+    check(err is None, "nested tuple indices in expressions and assignments", err)
+    check_diag(td, "tuple_index", "module ti\nfn f() -> Int { (1, 2).0u32 }\n", "E0206")
+    check_diag(td, "tuple_index_range", "module ti\nfn f(t: ((Int, Int), Int)) -> Int { t.0.2 }\n", "E0601")
     check_diag(td, "struct_destructure", "module sd\nstruct P {\n  x: Int\n}\nfn f(p: P) -> Int {\n  let P(x: a) = p\n  a\n}\n", "E0206")
     rr, err = build_and_run(td, "tuple_destructure_ok", "module td\nfn main() -> Unit {\n  let t = (1, 2)\n  let (a, b) = t\n  assert a + b == 3\n}\n")
     check(err is None, "tuple destructuring `let (a, b) = t` still works", err)
@@ -535,6 +549,95 @@ fn main() -> Unit {
     check(err is None, "safe fn may encapsulate unsafe ops in an `unsafe` block", err)
     check_diag(td, "unsafe_without_block", "module ub\nuse std.rt\nfn peek(p: RawPtr) -> U8 {\n  rt.load_u8(p, 0usize)\n}\n", "E0801")
     check_diag(td, "extern_without_block", "module eb\nextern \"C\" {\n  fn ext(a: Int) -> Int\n}\nfn f() -> Int {\n  ext(1)\n}\n", "E0801")
+
+    # Structural equality invokes element `eq` methods: their effects are
+    # required of the enclosing function even when nested in aggregates.
+    eq_io_src = """module eqio
+use std.io (println)
+struct E { v: Int }
+impl Eq for E {
+  fn eq(ref self, ref o: E) io -> Bool { println("x"); self.v == o.v }
+}
+fn check(a: [E; 1], b: [E; 1]) -> Bool { a == b }
+fn main() io { println("unreachable") }
+"""
+    eq_fails_src = """module eqfails
+struct E { v: Int }
+impl Eq for E {
+  fn eq(ref self, ref o: E) fails Int -> Bool { self.v == o.v }
+}
+fn check(a: (Int, [E; 1]), b: (Int, [E; 1])) -> Bool { a == b }
+fn main() { assert check((1, [E(v: 1)]), (1, [E(v: 1)])) }
+"""
+    eq_async_src = """module eqasync
+struct E { v: Int }
+impl Eq for E {
+  fn eq(ref self, ref o: E) async -> Bool { self.v == o.v }
+}
+fn check(a: [Option[E]; 1], b: [Option[E]; 1]) -> Bool { a == b }
+fn main() { assert check([Option.some(E(v: 1))], [Option.some(E(v: 1))]) }
+"""
+    check_diag(td, "eq_element_io", eq_io_src, "E0801")
+    check_diag(td, "eq_repeated_io", eq_io_src.replace("[E; 1]", "(E, E)"), "E0801", expected_count=1)
+    check_diag(td, "eq_element_fails", eq_fails_src, "E0801")
+    check_diag(td, "eq_element_async", eq_async_src, "E0801")
+
+    # Trap order: operand traps run no element comparisons, and a trap
+    # inside an element `eq` stops all later elements.
+    eq_trap_src = """module trap_eq_mid
+use std.io (println)
+struct E { id: Int, v: Int, zero: Box[Int] }
+impl Eq for E {
+  fn eq(ref self, ref o: E) io -> Bool {
+    println("eq")
+    if self.id == 1 { println("eq1") } else if self.id == 2 { println("eq2") } else { println("eq3") }
+    var ok = self.v == o.v
+    if self.id == 2 {
+      let q = 100 / self.zero.get()
+      ok = ok && q >= 0
+    }
+    ok
+  }
+}
+fn main() io {
+  let z = Box.new(0)
+  let a = [E(id: 1, v: 1, zero: z), E(id: 2, v: 2, zero: z), E(id: 3, v: 3, zero: z)]
+  let b = [E(id: 1, v: 1, zero: z), E(id: 2, v: 2, zero: z), E(id: 3, v: 3, zero: z)]
+  let r = a == b
+  if r { println("true") } else { println("false") }
+  println("unreachable")
+}
+"""
+    eq_rhs_trap_src = """module trap_rhs_index
+use std.io (println)
+struct E { id: Int, v: Int }
+impl Eq for E {
+  fn eq(ref self, ref o: E) io -> Bool {
+    println("eq")
+    if self.id == 1 { println("eq1") } else if self.id == 2 { println("eq2") } else { println("eq3") }
+    self.v == o.v
+  }
+}
+fn mk(id: Int) io -> E {
+  println("mk")
+  if id == 1 { println("mk1") } else if id == 2 { println("mk2") } else if id == 3 { println("mk3") } else { println("mk4") }
+  E(id: id, v: id)
+}
+fn main() io {
+  let arr = [E(id: 9, v: 9)]
+  let a = (mk(1), mk(2))
+  let b = (mk(3), arr[9usize])
+  let r = a == b
+  if r { println("true") } else { println("false") }
+  println("unreachable")
+}
+"""
+    rr, err = build_and_run(td, "eq_trap_order", eq_trap_src, expect_rc=101)
+    check(err is None and rr is not None and rr.stdout.splitlines() == ["eq", "eq1", "eq", "eq2"] and "division by zero" in rr.stderr,
+          "structural eq trap stops later element comparisons", err or (rr.stderr if rr else ""))
+    rr, err = build_and_run(td, "eq_rhs_trap_order", eq_rhs_trap_src, expect_rc=101)
+    check(err is None and rr is not None and rr.stdout.splitlines() == ["mk", "mk1", "mk", "mk2", "mk", "mk3"] and "index out of bounds" in rr.stderr,
+          "structural eq runs no element comparisons after an rhs trap", err or (rr.stderr if rr else ""))
 
 
 def main():

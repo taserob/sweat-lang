@@ -86,8 +86,11 @@ Ordering tags are per address. Failed compare-exchanges acquire without
 publishing. Diagnostic builds express aligned channel snapshot and futex
 sequence stores as atomic exchanges. These changes affect scheduling.
 Channel locking can impose more ordering than the language promises
-between unrelated messages. Also run the native detector, which models
-individual channel slots. Neither detector covers every possible schedule.
+between unrelated messages. Helgrind can miss an unordered box write when
+a short-lived worker exits before the other write. Its calibration keeps
+the worker alive with a handoff after the conflicting writes. The native
+detector tests both versions and models individual channel slots. Neither
+detector covers every possible schedule.
 
 ## Calibration and longer runs
 

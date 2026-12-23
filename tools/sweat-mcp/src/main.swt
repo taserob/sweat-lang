@@ -2,17 +2,34 @@ module sweat_mcp.main
 
 use std.env (current_exe, var_opt)
 use std.fs (is_dir, is_file, read_bounded)
-use std.io (BufWriter, eprintln)
+use std.io (BufReader, BufWriter, eprintln)
 use std.json (JsonDoc, parse_unique_bounded, J_NULL, J_OBJ, J_ARR, J_BOOL)
 use std.path (dirname, join)
 use std.proc (exit, ignore_sigpipe)
 use std.rt (to_usize)
+use std.unicode (is_valid_utf8)
 use sweat_mcp.dictionary (handle)
 use sweat_mcp.live (live)
+use sweat_mcp.onboarding (Preflight, onboarding)
 use sweat_mcp.process (compiler, run)
-use sweat_mcp.schema (Catalog, HOST_WINDOWS, resources)
+use sweat_mcp.schema (Catalog, HOST_WINDOWS, PROTOCOL_VERSION, resources)
 use sweat_mcp.sdk (sdk)
-use sweat_mcp.transport (Input, send)
+use sweat_mcp.transport (FRAME_LIMIT, Input, send)
+
+const REQUEST_NODES: USize = 65536usize
+const USAGE: String = r#"Usage: sweat-mcp [--help | --call TOOL [JSON|-]]
+With no arguments, serve MCP over stdio.
+--call runs one tool with the same catalog and permissions as stdio.
+Supply one JSON object (default {}), or - to read JSON from stdin to EOF.
+Limits: 65536 bytes on the command line, 8 MiB on stdin, 65536 JSON nodes.
+Tool text goes to stdout. Exit 0 for success, exit 1 for tool or I/O failure,
+exit 2 for invalid usage or request. Check the report's ok field for gate results.
+Execution requires SWEAT_MCP_EXEC=1. Use SWEAT_MCP_READ_ONLY=1 for inspection.
+
+  sweat-mcp --call sweat_onboarding
+  sweat-mcp --call sweat_tool_help '{"name":"sweat_edit"}'
+  sweat-mcp --call sweat_check '{"path":".","structured":true}'
+  sweat-mcp --call sweat_edit - < edit.json"#
 
 struct Server {
   catalog: Catalog
@@ -58,7 +75,9 @@ fn startup() io fails String -> Server {
   let env_docs = (var_opt("SWEAT_DOCS_DIR") else "").trim()
   var docs = if !env_docs.is_empty() && is_dir(env_docs) { env_docs } else { join(dirname(bin),"docs") }
   var source = join(docs,"agent/dictionary.json")
-  if !is_file(source) && env_docs.is_empty() && !is_file(join(bin,"gen-agent-dict")) {
+  let generator_name = if HOST_WINDOWS { "gen-agent-dict.exe" } else { "gen-agent-dict" }
+  let generator = join(bin, generator_name)
+  if !is_file(source) && env_docs.is_empty() && !is_file(generator) {
     if is_file("/usr/local/share/sweat/docs/agent/dictionary.json") {
       docs = "/usr/local/share/sweat/docs"
       source = join(docs,"agent/dictionary.json")
@@ -72,11 +91,12 @@ fn startup() io fails String -> Server {
     let data = read_bounded(source,8388608usize) else { fail "cannot read dictionary" }
     raw = data
   } else {
+    let remedy = "Keep the SDK docs/ directory beside bin/ or set SWEAT_DOCS_DIR to the docs directory."
+    if !is_file(generator) { fail "Missing agent/dictionary.json. " + remedy }
     var args: List[String] = List.empty()
     args.push("--stdout")
-    let generator = if HOST_WINDOWS { "gen-agent-dict.exe" } else { "gen-agent-dict" }
-    let output = run(join(bin,generator),args,8388608usize,dirname(bin))?
-    if !output.success { fail "cannot generate missing dictionary: " + output.stderr }
+    let output = run(generator,args,8388608usize,dirname(bin))?
+    if !output.success { fail "Cannot generate missing dictionary. " + remedy + "\n" + output.stderr }
     raw = output.stdout
   }
   let dictionary = parse_unique_bounded(raw,262144usize)?
@@ -119,6 +139,19 @@ fn read_resource(ref server: Server, id: String, uri: String) io -> String {
 }
 
 fn tool(ref server: Server, name: String, command: String, ref args: JsonDoc) io fails String -> String {
+  if name == "sweat_onboarding" {
+    let ctx = Preflight(version: server.version, bin: server.bin, exe: server.exe,
+      primer: !server.primer.is_empty(), architecture: !server.architecture.is_empty(),
+      full_reference: is_file(join(server.docs,"agent/llms-full.txt")),
+      grammar: is_file(join(server.docs,"grammar.lark")),
+      routes: server.catalog.command)
+    return onboarding(ctx)
+  }
+  if command == "sdk:help" {
+    let target = string(args, "name")
+    if target.starts_with("sweat_") { return server.catalog.definition(target)? }
+    if target == "sweat-mcp" { return USAGE }
+  }
   if command.starts_with("sdk:") { return sdk(server.bin,server.exe,command,args)? }
   if !command.is_empty() { return live(server.exe,command,args)? }
   match handle(name,args,server.dictionary,server.primer,server.architecture) {
@@ -140,6 +173,28 @@ fn object(ref doc: JsonDoc, key: String, allow_null: Bool) -> Option[JsonDoc] {
   Option.some(JsonDoc(nodes: doc.nodes, root: node))
 }
 
+// Protocol errors carry a JSON-RPC code. A completed tool call instead
+// reports its result through isError, including structured failure text.
+struct Outcome {
+  code: Int
+  failed: Bool
+  text: String
+}
+
+fn call_tool(ref server: Server, name: String, ref args: JsonDoc) io -> Outcome {
+  let command = server.catalog.command.get(name) else {
+    return Outcome(code: -32601, failed: true, text: "Unknown tool: " + name)
+  }
+  match server.catalog.validate_keys(name,args) {
+    .err(message) { return Outcome(code: -32602, failed: true, text: message) }
+    .ok(_) {}
+  }
+  match tool(server,name,command,args) {
+    .ok(text) { Outcome(code: 0, failed: false, text: text) }
+    .err(message) { Outcome(code: 0, failed: true, text: message) }
+  }
+}
+
 fn dispatch(ref server: Server, ref doc: JsonDoc) io -> String {
   if doc.nodes[to_usize(doc.root)].kind != J_OBJ {
     return error_reply("null",-32700,"JSON-RPC message must be an object")
@@ -154,7 +209,7 @@ fn dispatch(ref server: Server, ref doc: JsonDoc) io -> String {
   let method = string(doc,"method")
   let params = object(doc,"params",true) else { return error_reply(id,-32602,"params must be a JSON object") }
   if method == "initialize" {
-    return ok(id,"{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"sweat-mcp\",\"version\":" + server.version.json_quote() + "}}")
+    return ok(id,"{\"protocolVersion\":" + PROTOCOL_VERSION.json_quote() + ",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"sweat-mcp\",\"version\":" + server.version.json_quote() + "}}")
   }
   if method == "ping" { return ok(id,"{}") }
   if method == "resources/list" { return ok(id,"{\"resources\":" + resources() + "}") }
@@ -163,36 +218,90 @@ fn dispatch(ref server: Server, ref doc: JsonDoc) io -> String {
   if method != "tools/call" { return error_reply(id,-32601,"Method not found: " + method) }
   let name = string(params,"name")
   let args = object(params,"arguments",false) else { return error_reply(id,-32602,"Tool arguments must be a JSON object") }
-  let command = server.catalog.command.get(name) else { return error_reply(id,-32601,"Unknown tool: " + name) }
-  var failed = false
-  let text = match tool(server,name,command,args) {
-    .ok(value) { value }
-    .err(message) {
-      failed = true
-      message
-    }
-  }
-  ok(id,"{\"content\":[{\"type\":\"text\",\"text\":" + text.json_quote() + "}],\"isError\":" + String.from_bool(failed) + "}")
+  let result = call_tool(server,name,args)
+  if result.code != 0 { return error_reply(id,result.code,result.text) }
+  ok(id,"{\"content\":[{\"type\":\"text\",\"text\":" + result.text.json_quote() + "}],\"isError\":" + String.from_bool(result.failed) + "}")
 }
 
 fn request(ref server: Server, raw: String) io -> String {
-  match parse_unique_bounded(raw,65536usize) {
+  match parse_unique_bounded(raw,REQUEST_NODES) {
     .ok(doc) { dispatch(server,doc) }
     .err(message) { error_reply("null",-32700,"Parse error: " + message) }
   }
 }
 
+fn stop(code: I32, message: String) io -> Never {
+  eprintln("sweat-mcp: " + message)
+  exit(code)
+}
+
+fn print_result(inout out: BufWriter, text: String) io {
+  if text.is_empty() { return }
+  (inout out).write(text) else { stop(1i32,"cannot write stdout") }
+  if !text.ends_with("\n") {
+    (inout out).write("\n") else { stop(1i32,"cannot write stdout") }
+  }
+  (inout out).flush() else { stop(1i32,"cannot write stdout") }
+}
+
+fn call_args(value: String) io -> JsonDoc {
+  var raw = value
+  if value == "-" {
+    var input = BufReader.new(0)
+    let bytes = (inout input).read_bytes(FRAME_LIMIT + 1usize) else { stop(1i32,"cannot read stdin") }
+    if bytes.len() > FRAME_LIMIT { stop(2i32,"tool arguments exceed 8 MiB") }
+    raw = String.from_bytes(bytes)
+  } else if value.len() > 65536usize {
+    stop(2i32,"tool arguments exceed 65536 bytes; pass - and read from stdin")
+  }
+  if !is_valid_utf8(raw.as_bytes()) { stop(2i32,"invalid UTF-8") }
+  let args = match parse_unique_bounded(raw,REQUEST_NODES) {
+    .ok(doc) { doc }
+    .err(message) { stop(2i32,"Parse error: " + message) }
+  }
+  if args.nodes[to_usize(args.root)].kind != J_OBJ { stop(2i32,"Tool arguments must be a JSON object") }
+  args
+}
+
 fn main() io -> Unit {
   let _ = ignore_sigpipe()
+  var out = BufWriter.new(1)
+  let argv = std.env.args()
+  var name = ""
+  var value = "{}"
+  if argv.len() > 1usize {
+    let flag = argv[1usize]
+    if (flag == "--help" || flag == "-h") && argv.len() == 2usize {
+      print_result(inout out,USAGE)
+      return
+    }
+    var start = 3usize
+    if flag == "--call" {
+      if argv.len() >= 3usize { name = argv[2usize] }
+    } else if flag.starts_with("--call=") {
+      name = flag.slice(7usize,flag.len())
+      start = 2usize
+    } else {
+      let label = if flag.len() <= 128usize { flag } else { "(over 128 bytes)" }
+      stop(2i32,"unknown argument: " + label + "\n" + USAGE)
+    }
+    if name.is_empty() { stop(2i32,"missing tool name\n" + USAGE) }
+    if argv.len() > start + 1usize { stop(2i32,"too many arguments\n" + USAGE) }
+    if argv.len() > start { value = argv[start] }
+  }
   let server = match startup() {
     .ok(value) { value }
-    .err(message) {
-      eprintln("sweat-mcp: " + message)
-      exit(1i32)
-    }
+    .err(message) { stop(1i32,message) }
+  }
+  if !name.is_empty() {
+    let args = call_args(value)
+    let result = call_tool(server,name,args)
+    if result.code != 0 { stop(2i32,result.text) }
+    print_result(inout out,result.text)
+    if result.failed { exit(1i32) }
+    return
   }
   var input = Input.stdin()
-  var out = BufWriter.new(1)
   loop {
     var terminate = false
     let response = match (inout input).next() {

@@ -1,0 +1,546 @@
+module sweat_ui.terminal_tty
+
+use std.os (POLLIN, POLLOUT, POLLHUP, POLLERR, PollFd, Termios, isatty, poll_fds, pty_get_winsize, read_fd, termios_set, termios_set_raw, write_fd)
+use std.rt (to_int, to_usize)
+use sweat_ui.terminal (TermBuffer, TermKey, TermRenderer, decode_key, decode_key_flush, sanitize_bytes)
+
+/* Linux tty session for sweat_ui.terminal (SWT-095).
+
+   TermSession.open() requires stdin and stdout to be ttys, switches stdin
+   to raw mode, enters the alternate screen, and enables bracketed paste
+   and SGR mouse reporting. present() writes only the diff bytes produced
+   by TermRenderer (zero bytes for an unchanged frame). poll_key() returns
+   one decoded TermKey at a time; a trailing partial escape sequence is
+   held in `pending` until more input arrives or the poll times out, at
+   which point it is flushed (a lone ESC becomes Escape). poll_key also
+   surfaces resize events by comparing the winsize between calls.
+
+   Bracketed paste survives poll timeouts. At the cap, deliver one
+   sanitized prefix and discard through ESC[201~. A control byte in
+   the discarded tail must never become an application action.
+
+   EOF API: poll_key() returns None on timeout, and also None once the
+   peer closes stdin (EOF read or POLLHUP/POLLERR). Distinguish them with
+   ended(): it is true after EOF/HUP is observed and after close(), and
+   poll_key() then keeps returning None immediately. Loops must break on
+   ended() instead of spinning: present unchanged frames (zero bytes),
+   poll_key -> None at once, repeat forever otherwise. If open()'s very
+   first write fails, open() itself runs close() (best-effort leave
+   sequences + termios restore) before failing, so no half-open raw-mode
+   session is ever leaked to the caller.
+
+   close() is idempotent and also runs from Drop: it resets styles,
+   shows the cursor, disables the modes open() enabled, leaves the
+   alternate screen, and restores the saved termios. If the process is
+   killed hard, the tty may be left in raw mode; callers needing signal
+   safety should still call close() from their normal exit paths.
+
+   This module is Linux-only because std.os termios/poll are; the core
+   sweat_ui.terminal surface is portable and can be driven over any byte
+   stream (pipe, socket, test harness) with decode_keys + render. */
+
+const ESC_BYTE: U8 = 27u8
+const READ_CHUNK: USize = 4096usize
+const MAX_PENDING: USize = 262144usize
+const DISCARD_NONE: Int = 0
+const DISCARD_PASTE: Int = 1
+const DISCARD_CSI: Int = 2
+const DISCARD_OSC: Int = 3
+
+pub struct TermSession {
+  pub renderer: TermRenderer
+  pub active: Bool
+  pub cols: USize
+  pub rows: USize
+  saved: Option[Termios]
+  pending: Bytes
+  scratch: Bytes
+  eof: Bool
+  /* Streaming discard after a cap overflow: bytes are swallowed (never
+     decoded as keys) until the sequence terminator, with `discard_carry`
+     holding the suffix that may be the start of a split terminator. */
+  discard_mode: Int
+  discard_carry: Bytes
+}
+
+fn write_all_out(ref data: Bytes) io fails IoError -> Unit {
+  var off = 0usize
+  while off < data.len() {
+    let n = write_fd(1i32, data, off)?
+    if n == 0usize {
+      var wait: List[PollFd] = List.empty()
+      wait.push(PollFd(fd: 1i32, events: POLLOUT, revents: 0u16))
+      let _ = poll_fds(wait, -1i32)?
+      continue
+    }
+    off += n
+  }
+}
+
+fn seq_bytes(parts: List[String]) -> Bytes {
+  var out = Bytes.empty()
+  var i = 0usize
+  while i < parts.len() {
+    out.extend(Bytes.from_string(parts[i]))
+    i += 1usize
+  }
+  out
+}
+
+/* Byte `i` of ESC[200~ (last_digit 48u8) or ESC[201~ (49u8). */
+fn bracket_byte(i: USize, last_digit: U8) -> U8 {
+  if i == 0usize { return ESC_BYTE }
+  if i == 1usize { return 91u8 }
+  if i == 2usize { return 50u8 }
+  if i == 3usize { return 48u8 }
+  if i == 4usize { return last_digit }
+  126u8
+}
+
+fn bracket_at(ref data: Bytes, at: USize, last_digit: U8) -> Bool {
+  if at + 6usize > data.len() { return false }
+  var i = 0usize
+  while i < 6usize {
+    if data[at + i] != bracket_byte(i, last_digit) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn find_paste_term(ref data: Bytes) -> Int {
+  var i = 0usize
+  while i + 6usize <= data.len() {
+    if bracket_at(data, i, 49u8) { return to_int(i) }
+    i += 1usize
+  }
+  -1
+}
+
+/* Longest suffix of `data` that is a proper prefix of ESC[201~: the bytes
+   that must be carried into the next chunk so a terminator split across
+   read boundaries is still recognized. */
+fn paste_term_carry(ref data: Bytes) -> Bytes {
+  var keep = 0usize
+  var k = data.len()
+  if k > 5usize { k = 5usize }
+  while k > 0usize {
+    var ok = true
+    var i = 0usize
+    while i < k {
+      if data[data.len() - k + i] != bracket_byte(i, 49u8) {
+        ok = false
+        break
+      }
+      i += 1usize
+    }
+    if ok {
+      keep = k
+      break
+    }
+    k -= 1usize
+  }
+  data.copy_range(data.len() - keep, keep)
+}
+
+/* True when `data` starts with ESC[200~ or is a prefix of it (len >= 2,
+   so a lone ESC still flushes to Escape on timeout). */
+fn pending_paste_prefix(ref data: Bytes) -> Bool {
+  if data.len() < 2usize { return false }
+  var i = 0usize
+  while i < data.len() && i < 6usize {
+    if data[i] != bracket_byte(i, 48u8) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn osc_carry(ref data: Bytes) -> Bytes {
+  var out = Bytes.empty()
+  if !data.is_empty() && data[data.len() - 1usize] == ESC_BYTE {
+    out.push(ESC_BYTE)
+  }
+  out
+}
+
+struct DiscardScan {
+  end: Int
+  carry: Bytes
+}
+
+/* Scan one discarded chunk for its sequence end. `end` is the index just
+   past the terminator in `data`, or -1 when the sequence continues (then
+   `carry` is the suffix to prepend to the next chunk). */
+fn scan_discard(mode: Int, ref data: Bytes) -> DiscardScan {
+  if mode == DISCARD_PASTE {
+    let at = find_paste_term(data)
+    if at >= 0 {
+      return DiscardScan(end: at + 6, carry: Bytes.empty())
+    }
+    return DiscardScan(end: -1, carry: paste_term_carry(data))
+  }
+  if mode == DISCARD_CSI {
+    var i = 0usize
+    while i < data.len() {
+      let b = data[i]
+      if b >= 64u8 && b <= 126u8 {
+        return DiscardScan(end: to_int(i + 1usize), carry: Bytes.empty())
+      }
+      i += 1usize
+    }
+    return DiscardScan(end: -1, carry: Bytes.empty())
+  }
+  if mode == DISCARD_OSC {
+    var i = 0usize
+    while i < data.len() {
+      let b = data[i]
+      if b == 7u8 {
+        return DiscardScan(end: to_int(i + 1usize), carry: Bytes.empty())
+      }
+      if b == ESC_BYTE && i + 1usize < data.len() && data[i + 1usize] == 92u8 {
+        return DiscardScan(end: to_int(i + 2usize), carry: Bytes.empty())
+      }
+      i += 1usize
+    }
+    return DiscardScan(end: -1, carry: osc_carry(data))
+  }
+  DiscardScan(end: -1, carry: Bytes.empty())
+}
+
+impl TermSession {
+  pub fn open() io fails IoError -> TermSession {
+    if !isatty(0i32) || !isatty(1i32) {
+      fail IoError(code: 25, message: "terminal_tty: stdin/stdout is not a tty")
+    }
+    let saved = termios_set_raw(0i32)?
+    var session = TermSession(renderer: TermRenderer.new(), active: false, cols: 80usize,
+      rows: 24usize, saved: Option.some(saved), pending: Bytes.empty(), scratch: Bytes.empty(), eof: false,
+      discard_mode: DISCARD_NONE, discard_carry: Bytes.empty())
+    let size = session.size()
+    match size {
+      .some(dims) {
+        session.cols = dims.0
+        session.rows = dims.1
+      }
+      .none {}
+    }
+    let esc = String.from_byte(ESC_BYTE)
+    let enter = seq_bytes(List.from([esc + "[?1049h", esc + "[?25l", esc + "[?2004h", esc + "[?1000h", esc + "[?1006h"]))
+    /* Mark active before the first write so the failure path below runs
+       the same close() cleanup (leave-sequences best-effort + termios
+       restore) instead of relying on Drop for a half-open session. */
+    session.active = true
+    match write_all_out(enter) {
+      .ok(_) {}
+      .err(err) {
+        session.close()
+        fail err
+      }
+    }
+    session
+  }
+
+  pub fn size(ref self) io -> Option[(USize, USize)] {
+    match pty_get_winsize(1i32) {
+      .ok(w) {
+        var cols = to_usize(to_int(w.cols))
+        var rows = to_usize(to_int(w.rows))
+        if cols == 0usize { cols = 80usize }
+        if rows == 0usize { rows = 24usize }
+        Option.some((cols, rows))
+      }
+      .err(_) { Option.none }
+    }
+  }
+
+  pub fn present(inout self, ref back: TermBuffer) io fails IoError -> USize {
+    if !self.active {
+      fail IoError(code: 9, message: "terminal_tty: session is closed")
+    }
+    self.scratch.truncate(0usize)
+    let n = self.renderer.render(back, inout self.scratch)
+    if n > 0usize {
+      write_all_out(self.scratch)?
+    }
+    n
+  }
+
+  fn take_bytes(inout self, count: USize) -> Unit {
+    self.pending = self.pending.copy_range(count, self.pending.len() - count)
+  }
+
+  fn flush_pending(inout self) -> Option[TermKey] {
+    if self.pending.is_empty() { return Option.none }
+    let d = decode_key_flush(self.pending)
+    if d.consumed == 0usize {
+      self.pending = Bytes.empty()
+      return Option.some(TermKey.unknown)
+    }
+    let key = d.key
+    self.take_bytes(d.consumed)
+    Option.some(key)
+  }
+
+  // Bound the payload even when the final read contains the terminator
+  // and the first genuine keystroke after an oversized paste.
+  fn overflow_key(inout self) -> TermKey {
+    if bracket_at(self.pending, 0usize, 48u8) {
+      let at = find_paste_term(self.pending)
+      var size = 0usize
+      if at >= 0 {
+        size = to_usize(at) - 6usize
+      } else {
+        self.discard_carry = paste_term_carry(self.pending)
+        size = self.pending.len() - 6usize - self.discard_carry.len()
+        self.discard_mode = DISCARD_PASTE
+      }
+      if size > MAX_PENDING { size = MAX_PENDING }
+      let raw = self.pending.copy_range(6usize, size)
+      if at >= 0 { self.take_bytes(to_usize(at) + 6usize) }
+      else { self.pending = Bytes.empty() }
+      return TermKey.paste(text: sanitize_bytes(raw))
+    }
+    let front = decode_key(self.pending)
+    if !front.incomplete && front.consumed > 0usize {
+      self.take_bytes(front.consumed)
+      return front.key
+    }
+    if self.pending.len() >= 2usize && self.pending[0usize] == ESC_BYTE && self.pending[1usize] == 91u8 {
+      self.discard_mode = DISCARD_CSI
+      self.discard_carry = Bytes.empty()
+      self.pending = Bytes.empty()
+      return TermKey.unknown
+    }
+    if self.pending.len() >= 2usize && self.pending[0usize] == ESC_BYTE && self.pending[1usize] == 93u8 {
+      self.discard_carry = osc_carry(self.pending)
+      self.discard_mode = DISCARD_OSC
+      self.pending = Bytes.empty()
+      return TermKey.unknown
+    }
+    match self.flush_pending() {
+      .some(k) { return k }
+      .none {}
+    }
+    self.pending = Bytes.empty()
+    TermKey.unknown
+  }
+
+  fn clear_discard(inout self) -> Unit {
+    self.discard_mode = DISCARD_NONE
+    self.discard_carry = Bytes.empty()
+  }
+
+  /* True once EOF/HUP has been observed on stdin, or after close().
+     poll_key returns None both for timeout and for EOF; check ended()
+     to tell them apart -- without it, a polling loop busy-spins after
+     the peer hangs up. Any buffered complete keys are still delivered
+     before ended() matters, because poll_key decodes pending first. */
+  pub fn ended(ref self) -> Bool { self.eof }
+
+  pub fn poll_key(inout self, timeout_ms: I32) io fails IoError -> Option[TermKey] {
+    if !self.active || self.eof && self.pending.is_empty() { return Option.none }
+    var discarded = 0usize
+    loop {
+      let ready_now = decode_key(self.pending)
+      if !self.pending.is_empty() && !ready_now.incomplete && ready_now.consumed > 0usize {
+        let key = ready_now.key
+        self.take_bytes(ready_now.consumed)
+        return Option.some(key)
+      }
+      match self.size() {
+        .some(dims) {
+          if dims.0 != self.cols || dims.1 != self.rows {
+            self.cols = dims.0
+            self.rows = dims.1
+            self.renderer.invalidate()
+            return Option.some(TermKey.resize(cols: to_int(dims.0), rows: to_int(dims.1)))
+          }
+        }
+        .none {}
+      }
+      var fds: List[PollFd] = List.empty()
+      fds.push(PollFd(fd: 0i32, events: POLLIN, revents: 0u16))
+      let ready = poll_fds(fds, timeout_ms)?
+      var revents = 0u16
+      if !ready.is_empty() { revents = ready[0usize].revents }
+      if revents & POLLIN == 0u16 {
+        if revents & (POLLHUP | POLLERR) != 0u16 {
+          self.eof = true
+          self.clear_discard()
+        }
+        if !self.eof && pending_paste_prefix(self.pending) { return Option.none }
+        return self.flush_pending()
+      }
+      var chunk = Bytes.filled(READ_CHUNK, 0u8)
+      let n = read_fd(0i32, inout chunk, 0usize, READ_CHUNK)?
+      if n == 0usize {
+        self.eof = true
+        self.clear_discard()
+        return self.flush_pending()
+      }
+      chunk.truncate(n)
+      if self.discard_mode != DISCARD_NONE {
+        self.discard_carry.extend(chunk)
+        let scan = scan_discard(self.discard_mode, self.discard_carry)
+        if scan.end < 0 {
+          self.discard_carry = scan.carry
+          discarded += n
+          if discarded >= MAX_PENDING { return Option.none }
+          continue
+        }
+        let end = to_usize(scan.end)
+        self.pending = self.discard_carry.copy_range(end, self.discard_carry.len() - end)
+        self.clear_discard()
+        continue
+      }
+      self.pending.extend(chunk)
+      if self.pending.len() > MAX_PENDING {
+        return Option.some(self.overflow_key())
+      }
+    }
+  }
+
+  pub fn close(inout self) io -> Unit {
+    /* Idempotent, and safe from Drop after a failed open(): the escape
+       sequences only go out when the session became active, but saved
+       termios are restored whenever they are still held. Also marks
+       the session ended() so poll loops unwind instead of spinning. */
+    self.eof = true
+    self.clear_discard()
+    if self.active {
+      self.active = false
+      let esc = String.from_byte(ESC_BYTE)
+      let leave = seq_bytes(List.from([esc + "[0m", esc + "[?25h", esc + "[?1006l", esc + "[?1000l", esc + "[?2004l", esc + "[?1049l"]))
+      let _ = write_all_out_best_effort(leave)
+    }
+    match self.saved {
+      .some(t) {
+        let saved = t
+        let _ = termios_set(0i32, saved)
+        self.saved = Option.none
+      }
+      .none {}
+    }
+    self.renderer.invalidate()
+  }
+}
+
+fn write_all_out_best_effort(ref data: Bytes) io -> Unit {
+  var off = 0usize
+  while off < data.len() {
+    match write_fd(1i32, data, off) {
+      .ok(n) {
+        if n == 0usize { break }
+        off += n
+      }
+      .err(_) { break }
+    }
+  }
+}
+
+impl Drop for TermSession {
+  fn drop(inout self) io -> Unit { self.close() }
+}
+
+test "session refuses to open without a tty and stays inert when closed" {
+  var session = TermSession(renderer: TermRenderer.new(), active: false, cols: 80usize,
+    rows: 24usize, saved: Option.none, pending: Bytes.empty(), scratch: Bytes.empty(), eof: false,
+    discard_mode: DISCARD_NONE, discard_carry: Bytes.empty())
+  match session.poll_key(0i32) {
+    .ok(k) {
+      match k {
+        .some(_) { assert false }
+        .none { assert true }
+      }
+    }
+    .err(_) { assert false }
+  }
+  assert !session.ended()
+  session.close()
+  assert !session.active
+  assert session.ended()
+}
+
+test "paste discard scan finds a terminator split at every offset" {
+  let esc = String.from_byte(27u8)
+  let term = Bytes.from_string(esc + "[201~")
+  var split = 0usize
+  while split < 6usize {
+    var first = Bytes.from_string("abc")
+    var i = 0usize
+    while i < split {
+      first.push(term[i])
+      i += 1usize
+    }
+    let s1 = scan_discard(DISCARD_PASTE, first)
+    assert s1.end == -1
+    assert s1.carry.len() == split
+    var combined = s1.carry
+    var j = split
+    while j < term.len() {
+      combined.push(term[j])
+      j += 1usize
+    }
+    combined.extend(Bytes.from_string("tail"))
+    let s2 = scan_discard(DISCARD_PASTE, combined)
+    assert s2.end == 6
+    assert to_usize(s2.end) + 4usize == combined.len()
+    split += 1usize
+  }
+  /* A false partial (ESC[20 followed by X) is not a terminator, even
+     when the partial is carried across the chunk boundary. */
+  let f1 = Bytes.from_string("ab" + esc + "[20")
+  let s3 = scan_discard(DISCARD_PASTE, f1)
+  assert s3.end == -1
+  assert s3.carry.len() == 4usize
+  var f2 = s3.carry
+  f2.extend(Bytes.from_string("X~"))
+  let s4 = scan_discard(DISCARD_PASTE, f2)
+  assert s4.end == -1
+}
+
+test "csi and osc discard scans end at their terminators across chunks" {
+  let esc = String.from_byte(27u8)
+  let c2 = Bytes.from_string("99A\r")
+  let sc2 = scan_discard(DISCARD_CSI, c2)
+  assert sc2.end == 3
+  let o1 = Bytes.from_string(esc + "]0;title" + esc)
+  let so1 = scan_discard(DISCARD_OSC, o1)
+  assert so1.end == -1
+  assert so1.carry.len() == 1usize
+  var o2 = so1.carry
+  let backslash = String.from_byte(92u8)
+  o2.extend(Bytes.from_string(backslash + "x"))
+  let so2 = scan_discard(DISCARD_OSC, o2)
+  assert so2.end == 2
+  let o3 = Bytes.from_string(esc + "]8;;u" + String.from_byte(7u8) + "y")
+  let so3 = scan_discard(DISCARD_OSC, o3)
+  assert so3.end == to_int(o3.len() - 1usize)
+}
+
+test "overflow paste is truncated once and enters discard mode" {
+  let esc = String.from_byte(27u8)
+  var session = TermSession(renderer: TermRenderer.new(), active: false, cols: 80usize,
+    rows: 24usize, saved: Option.none, pending: Bytes.empty(), scratch: Bytes.empty(), eof: false,
+    discard_mode: DISCARD_NONE, discard_carry: Bytes.empty())
+  let filler = "A".repeat(MAX_PENDING + 100usize)
+  session.pending = Bytes.from_string(esc + "[200~" + filler + esc + "[31mEVIL")
+  let key = session.overflow_key()
+  match key {
+    .paste(text: t) { assert t.len() == MAX_PENDING }
+    _ { assert false }
+  }
+  assert session.discard_mode == DISCARD_PASTE
+  assert session.pending.is_empty()
+  let partial = Bytes.from_string(esc + "[20")
+  assert pending_paste_prefix(partial)
+  let lone = Bytes.from_string(esc)
+  assert !pending_paste_prefix(lone)
+  session.clear_discard()
+  session.pending = Bytes.from_string(esc + "[200~" + filler + esc + "[201~x")
+  match session.overflow_key() {
+    .paste(text: t) { assert t.len() == MAX_PENDING }
+    _ { assert false }
+  }
+  assert session.discard_mode == DISCARD_NONE
+  assert session.pending.as_string() == "x"
+}

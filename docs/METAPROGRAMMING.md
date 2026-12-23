@@ -44,7 +44,40 @@ reflection query. Both require a visible field on a struct.
 its value. It works in local type annotations and reflection operands. In a
 function signature, use a preceding parameter name, as in
 `fn second(x: U32, y: @type_of(x)) -> @type_of(x) { y }`.
-It does not produce a value that can be stored or passed at runtime.
+For a `ref` or `inout` parameter the result is its declared value type.
+You can also use `@len_of(@type_of(xs))` in a return type, local array
+annotation or repeat count. The query produces no runtime value.
+
+## Derive storage from a fixed array (1.1.7)
+
+Use `@element_type(A)` in a type and `@len_of(A)` in a constant expression.
+For `A = [String; 3]` this example makes three empty string slots. It never
+constructs or copies a string to fill them.
+
+```sweat
+module slots
+@forbid(unsafe)
+
+type Slots[A] = [Option[@element_type(A)]; @len_of(A)]
+
+fn vacant[A]() -> Slots[A] {
+  [Option.none; @len_of(A)]
+}
+
+fn main() {
+  let items = vacant.[[String; 3]]()
+  assert items.len() == 3usize && items[0].is_none()
+}
+```
+
+Both queries require a fixed array. `List` and `Bytes` have runtime lengths.
+The compiler resolves each specialization independently. An empty option
+holds no payload, so the direct repeat spelling also works for resources.
+Repeating a variable or a call still requires a bitwise `Copy` element.
+Keep `@element_type` out of generic `impl` patterns. Array lengths in
+these patterns must be independent of the type parameters, including
+through aliases.
+For a ready-to-use container, see [FixedStack](COLLECTIONS.md#store-a-bounded-stack-inline).
 
 ## Pass and return types
 

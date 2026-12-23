@@ -2,7 +2,7 @@
 
 ## SDK command index
 
-The [1.1 SDKs](https://sweat.sh/downloads/) include the same 53 native
+The [1.1 SDKs](https://sweat.sh/downloads/) include the same 67 native
 commands on Linux x86-64, Linux ARM64, macOS ARM64 and Windows x64.
 Windows executables have an additional `.exe` suffix. See
 [desktop compatibility](../docs/DESKTOP.md#sdk-parity-in-11) for permissions,
@@ -11,8 +11,9 @@ for timings. Each release must pass the [SDK inventory and archive checks](../do
 
 The [standalone MCP server](sweat-mcp/README.md) offers the same
 [tool catalog](../docs/agent/mcp.json) on all four hosts.
-Companion workflows require installed commands. Use `sweat_tools` with
-`available_only=true` to see which SDK commands the server can find.
+In 1.2.0, start with `sweat_onboarding` to check installation and permissions
+without running the compiler. Use `sweat_tools` with `available_only=true`
+to see which SDK commands the server can find.
 Use `sweat_verify` for [multi-target builds](sweat-mcp/README.md#verify-several-targets-in-one-call).
 
 ### Compiler and portable applications
@@ -22,21 +23,31 @@ Use `sweat_verify` for [multi-target builds](sweat-mcp/README.md#verify-several-
 | [sweat](../README.md) | Build, check, test, format and inspect Sweat programs. |
 | [sawk](../apps/README.md#sawk) | Select fields and aggregate records with pattern rules. |
 | [sb3sum](../apps/sb3sum/) | Calculate and verify BLAKE3 checksums. |
+| [sbase](../apps/sbase/) | Encode and decode RFC 4648 base64, base32 and hex streams. |
+| [sbat](../apps/sbat/) | Display files with syntax highlighting and line numbers. |
 | [scmp](../apps/scmp/) | Find the first different byte in two files. |
 | [scomm](../apps/scomm/) | Separate shared and unique lines in sorted files. |
 | [scsv](../apps/scsv/) | Query CSV records, including quoted fields. |
 | [scut](../apps/scut/) | Select delimited fields from each line. |
 | [sdiff](../apps/sdiff/) | Show line differences between files. |
+| [sfzf](../apps/sfzf/) | Filter lines by fuzzy subsequence matching. |
 | [sgrep](../apps/sgrep/) | Search lines with literal or regular expression patterns. |
 | [sgzip](../apps/sgzip/) | Compress and decompress gzip streams. |
 | [shead](../apps/shead/) | Read the start of a file or stream. |
+| [shex](../apps/shex/) | Inspect and reconstruct binary files in hex and ASCII. |
 | [sjq](../apps/README.md#sjq) | Filter and transform JSON values. |
+| [sjwt](../apps/sjwt/) | Decode, sign and verify JWT tokens offline. |
+| [smd](../apps/smd/) | Render Markdown to ANSI terminal output or HTML5. |
 | [spaste](../apps/spaste/) | Join corresponding lines of input files. |
+| [sproto](../apps/sproto/) | Parse Protobuf v3 schemas and generate Sweat codecs. |
 | [spv](../apps/spv/) | Monitor data transfer through a pipe. |
 | [ssed](../apps/ssed/) | Substitute text in a stream. |
 | [ssha256sum](../apps/ssha256sum/) | Calculate and verify SHA-256 checksums. |
 | [ssort](../apps/ssort/) | Sort lines, spilling large inputs to disk. |
+| [ssd](../apps/ssd/) | Find and replace text with atomic file updates. |
+| [ssqlite](../apps/ssqlite/) | Run SQL scripts and queries against SQLite databases. |
 | [stee](../apps/stee/) | Copy a stream to files and standard output. |
+| [stoml](../apps/stoml/) | Query, edit and format TOML while preserving comments. |
 | [stranslate](../apps/stranslate/) | Translate or delete bytes. |
 | [suniq](../apps/suniq/) | Select or count adjacent duplicate lines. |
 | [swc](../apps/README.md#swc-and-scat) | Count lines, words and bytes. |
@@ -53,7 +64,9 @@ Use `sweat_verify` for [multi-target builds](sweat-mcp/README.md#verify-several-
 | [sdu](../apps/README.md#sdu) | Measure directory and file disk usage. |
 | [sfd](../apps/README.md#sfd) | Find paths by name, type, size or age. |
 | [sfree](../apps/sfree/) | Summarize memory usage. |
+| [senv](../apps/senv/) | Validate, diff, mask and load .env files for commands. |
 | [sget](../apps/sget/) | Download files and resume transfers. |
+| [sloc](../apps/sloc/) | Count code, comment and blank lines by language. |
 | [sls](../apps/sls/) | List directory contents. |
 | [smotion](../apps/smotion/) | Preview and render motion scenes and analyze media. GPU rendering requires Vulkan. |
 | [spack](../apps/spack/) | Build Linux OCI images from executables or Dockerfiles. |
@@ -62,11 +75,13 @@ Use `sweat_verify` for [multi-target builds](sweat-mcp/README.md#verify-several-
 | [sstat](../apps/sstat/) | Inspect file metadata. |
 | [stail](../apps/stail/) | Read the end of a stream or follow a log. |
 | [star](../apps/star/) | Create, list and extract tar archives. |
+| [sterm](../apps/sterm/) | Render ANSI terminal screens and interactive terminal sessions. |
 | [stime](../apps/stime/) | Measure command execution time. |
 | [stimeout](../apps/stimeout/) | Enforce a time limit on a command. |
 | [stopmon](../apps/stopmon/) | Sample process CPU and memory use. |
 | [stree](../apps/stree/) | Display a directory hierarchy. |
 | [swatch](../apps/swatch/) | Rerun a command at intervals. |
+| [sweat-tools](../apps/sweat-tools/) | Link and manage Sweat CLI tools in PATH. |
 | [sxargs](../apps/sxargs/) | Pass input records to commands with bounded parallelism. |
 
 ### Developer tools
@@ -114,7 +129,9 @@ Leave `SWEAT_MCP_EXEC` unset unless you trust the project. Set it to `1`
 to run tests, programs, simulations, benchmarks, Dockerfile builds and motion previews.
 The server finds the dictionary relative to its executable. It can invoke
 the adjacent `gen-agent-dict --stdout` if the dictionary is absent.
-Set `SWEAT_BIN` to select a trusted compiler. Run it in a trusted checkout.
+Set `SWEAT_BIN` to pin a trusted compiler. A nonempty invalid pin blocks
+compiler calls. In 1.2.0, `build/sweat-mcp --call sweat_onboarding` prints
+the same preflight as a client call. Run the server in a trusted checkout.
 File edits from `sweat_fix` and `sweat_format` use the working directory
 as the default root. Set `SWEAT_MCP_ROOT` to restrict edits to a different
 directory. This setting does not sandbox the compiler or limit reads.

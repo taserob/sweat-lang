@@ -11,7 +11,10 @@ wrapped in `--release --strip` (exit 0) while `--no-opt`/`-g` trapped,
 because an untraversed branch/initializer, an ignored effectful table
 expression, or a stale branch or loop fact let the proof remove the check.
 The "adjacent" cases pin reject paths that must stay rejected, and the
-"legit" cases pin optimizations/results that must be preserved.
+"legit" cases pin optimizations/results that must be preserved. The
+bounded-cache cases (dup_*/passcut_*/budget_*) additionally pin exact
+overflow-check counts in `compute` and run cross-built for AArch64 under
+QEMU when available (see JO_COUNTS/BVS_COUNTS/A64_CASES below).
 
 Usage: python3 tests/test_range_safety.py --compiler <path-to-sweat>
 """
@@ -20,6 +23,7 @@ import argparse
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +31,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIG = "9223372036854775807"
 HALF = "4611686018427387903"
+QEMU = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
 
 MODULE = "module {name}\n\nuse std.io\n\n"
 MAIN = '\nfn main() io -> Unit {{\n  let v = {call}\n  io.println("v={{v}}")\n}}\n'
@@ -57,6 +62,30 @@ fn compute(n: Int) -> Int {
 }
 """
     return name, prog(name, body, "compute({BIG})"), "trap", operation, None
+
+
+def budget_case(name, size, *, overflow=False, late=False):
+    # Each assignment consumes several nodes. A partial walk may not
+    # publish even the facts it found before hitting its node limit.
+    padding = "  x = x + 0\n" * size
+    site = "  let r = x + 1\n"
+    upper = BIG if overflow else "100"
+    src = prog(name, f"""
+@inline(never)
+fn compute(ok: Bool) -> Int {{
+  var total = 0
+  var other = 0
+  for i in 0..10 {{
+    total += i
+    other = i
+  }}
+  var x = if ok {{ 0 }} else {{ {upper} }}
+{padding + site if late else site + padding}  r + x + total + other
+}}
+""", "compute(false)" if overflow else "compute(true)")
+    if overflow:
+        return name, src, "trap", site.strip(), None
+    return name, src, "ok", None, "v=55"
 
 
 def split_loop(name, n, *, before="", between="", receiver="s", after="",
@@ -123,10 +152,118 @@ fn compute() -> Int {{
     return name, prog(name, body, "compute()"), "trap", "let _square", None
 
 
+def changing_start(name, change, *, after=False, overflow=False):
+    # The induction variable keeps its original lower bound, while this
+    # subtraction reads the live binding. a[j] also selects the versioned
+    # copy so both the guarded and generic copies exercise the proof.
+    read = "total += a[j - lo]"
+    first, second = (read, change) if after else (change, read)
+    body = f"""
+fn replace(inout x: Int) {{ x = -100 }}
+@inline(never)
+fn compute() -> Int {{
+  let a = [10, 20, 30, 40, 50, 60, 70, 80]
+  var lo = 0
+  var total = 0
+  for j in lo..4 {{
+    total += a[j]
+    {first}
+    {second}
+  }}
+  total
+}}
+"""
+    return name, prog(name, body, "compute()"), "trap" if overflow else "bounds", "a[j - lo]", None
+
+
+def byte_subscript(name, offset, expected=None):
+    # Peeling an addition must stop before subtracting more than the
+    # remaining array length. Report the user's subscript at run time.
+    body = f"""
+use std.env (ArgView, arg_view)
+@inline(never)
+fn compute(view: ArgView) -> Int {{
+  var table = [0; 257]
+  table[98] = 123
+  table[view[0] + {offset}]
+}}
+"""
+    return (name, prog(name, body, "compute_arg()"),
+            "ok" if expected else "bounds", "table[view", expected)
+
+
+def guarded_index(name, statements, *, start=5, expected=None, overflow=False):
+    body = f"""
+fn change(inout k: Int) -> Int {{ k = -100; 0 }}
+@inline(never)
+fn compute(initial: Int) -> Int {{
+  let a = [10, 20, 30, 40, 50, 60, 70, 80]
+  var i = initial
+  var total = 0
+  {statements}
+  total + i
+}}
+"""
+    kind = "ok" if expected else "trap" if overflow else "bounds"
+    return name, prog(name, body, f"compute({start})"), kind, "a[i - 2]", expected
+
+
+def carried_cell(name, body, value, *, n=5, initial=23, result="total", marker=None):
+    # A register carrying a[i-1] must be read before the store, and
+    # exactly one store to a[i] must reach every continuing iteration.
+    src = prog(name, f"""
+@inline(never)
+fn compute(n: Int) -> Int {{
+  var a = [0; 16]
+  var total = 0
+  a[0] = {initial}
+  for i in 1..n {{
+    {body}
+  }}
+  {result}
+}}
+""", f"compute({n})")
+    if marker:
+        return name, src, "bounds" if n > 16 else "trap", marker, None
+    return name, src, "ok", None, f"v={value}"
+
+
+def byte_hoist(name, condition, expected, depth=0):
+    # The first true entry test need not have read s[k]. A deep body
+    # also invalidates the entire walk, including a shallower candidate.
+    src = prog(name, f"""
+use std.env (ArgView, arg_view)
+@inline(never)
+fn compute(s: ArgView, k: Int) -> Int {{
+  var i = 0
+  while {condition} {{ i += 1{" + 0" * depth} }}
+  i
+}}
+fn run_view() io -> Int {{
+  let view = arg_view(1usize) else {{ return 0 }}
+  compute(view, {0 if depth else -1})
+}}
+""", "run_view()")
+    return name, src, "ok", None, f"v={expected}"
+
+
 # Each case: (name, source, kind, site_marker, expected_stdout)
 # "trap" and "bounds" require the specified panic at the line with site_marker.
 # kind "ok":   all modes must exit 0 with expected_stdout.
 CASES = [
+    carried_cell("carry_order", "a[i] = i; total += a[i-1]", 29),
+    carried_cell("carry_skipped", "total += a[i-1]; if i != 2 { a[i] = i }", 27),
+    carried_cell("carry_skipped_guard", "if i != 2 { a[i] = a[i-1] + 1 }", 2, result="a[4]"),
+    carried_cell("carry_rhs", "a[i] = a[i-1] + i", 33, result="a[4]"),
+    carried_cell("carry_early", "if i != 2 { total += a[i-1] }; a[i] = i", 28),
+    carried_cell("carry_deep", "total += a[i-1]; a[i] = i; total += i" + " + 0" * 55, 39),
+    carried_cell("carry_order_trap", "a[i] = i; total += a[i-1] + 1", None,
+                 initial=BIG, marker="total += a[i-1]"),
+    carried_cell("carry_bounds", "a[i] = a[i-1] + i", None, n=17, marker="a[i] ="),
+    byte_hoist("byte_lazy_neg", "!(i >= 1 || (i < 0 && s[k] == 0))", 1),
+    byte_hoist("byte_lazy_eq", "(i >= 1 || (i < 0 && s[k] > 0)) == false", 1),
+    byte_hoist("byte_shallow", "i < s[k]", ord("a"), 4),
+    byte_hoist("byte_deep", "i < s[k]", ord("a"), 55),
     # --- old failures: proof ignored a mutation -------------------------
     ("range_else_skip", prog("range_else_skip", """
 @inline(never)
@@ -363,8 +500,70 @@ fn compute(n: Int) -> Int {
     split_loop("split_conditional_fill", 16,
                fill="if s.size < 16 { for i in 0..=width { table[i] = i } }"),
     split_loop("split_exclusive", 16, fill="for i in 0..width { table[i] = i }"),
+    split_loop("split_step_misses_end", 16, fill="for i in 0..=width by 3 { table[i] = i }"),
+    split_loop("split_step_odd", 16, fill="for i in 1..=width by 2 { table[i] = i }"),
+    split_loop("split_step_lands", 16, fill="for i in 0..=width by 2 { table[i] = i }",
+               marker="table[i] = i"),
     split_loop("split_shorter_destination", 14, dest=4),
     split_loop("split_failing_fill", 15, marker="table[i] = i"),
+    changing_start("offset_changed", "lo = 100"),
+    changing_start("offset_previous_iteration", "lo = 100", after=True),
+    changing_start("offset_inout", "replace(inout lo)"),
+    changing_start("offset_sub_overflow", "lo = Int.min", overflow=True),
+    byte_subscript("byte_offset_oversized", "300"),
+    byte_subscript("byte_offset_nested", "300 + 1"),
+    byte_subscript("byte_offset_exact", "257"),
+    byte_subscript("byte_offset_fits", "1", expected="v=123"),
+    guarded_index("guard_shift", "if i >= 2 total += a[i - 2]", expected="v=45"),
+    guarded_index("guard_reverse", "if 1 < i total += a[i - 2]", expected="v=45"),
+    guarded_index("guard_large", "if i >= 2 total += a[i - 2]", start=10),
+    guarded_index("guard_changed", "if i >= 2 { i = 0; total += a[i - 2] }"),
+    guarded_index("guard_compound", "if i >= 2 { i -= 5; total += a[i - 2] }"),
+    guarded_index("guard_match", """if i >= 2 {
+    match total {
+      0 { i = 1 }
+      _ { i = 2 }
+    }
+    total += a[i - 2]
+  }"""),
+    guarded_index("guard_call", "if i >= 2 { i = change(inout i); total += a[i - 2] }"),
+    guarded_index("guard_and_mut", "if i >= 2 && change(inout i)==0 { total += a[i - 2] }"),
+    guarded_index("guard_while_mut", "while i >= 2 && change(inout i)==0 { total += a[i - 2] }"),
+    guarded_index("guard_final", "if i >= 2 i = a[i - 2]", expected="v=40"),
+    guarded_index("guard_next_trip", "while i >= 2 { total += a[i - 2]; i -= 2 }", expected="v=61"),
+    guarded_index("guard_overflow", "if i >= 2 { i = Int.min; total += a[i - 2] }", overflow=True),
+    guarded_index("guard_rhs_inout", "if i >= 2 i = change(inout i) + a[i - 2]"),
+    guarded_index("guard_else", "if i >= 2 total += 1 else total += a[i - 2]", start=1),
+    guarded_index("guard_scope", "if i >= 2 total++\n  total += a[i - 2]",
+                  start="Int.min", overflow=True),
+    guarded_index("guard_short_circuit", "if i >= 2 && a[i - 2] > 0 total++",
+                  start=1, expected="v=1"),
+    ("guard_loop", prog("guard_loop", """
+@inline(never)
+fn compute() -> Int {
+  let a = [10, 20, 30, 40, 50, 60, 70, 80]
+  var total = 0
+  for i in 0..8 {
+    if i >= 2 total += a[i - 2]
+  }
+  total
+}
+""", "compute()"), "ok", None, "v=210"),
+    ("stable_offset", prog("stable_offset", """
+@inline(never)
+fn compute() -> Int {
+  let a = [10, 20, 30, 40, 50, 60, 70, 80]
+  var b = [0; 8]
+  var total = 0
+  for i in 0..4 {
+    for j in i..8 {
+      b[j - i] = j
+      total += a[j - i]
+    }
+  }
+  total + b[0] + b[4] + b[7]
+}
+""", "compute()"), "ok", None, "v=1017"),
 
     # Split-length facts require both size() reads to use one immutable
     # receiver. Reassignment and inout iteration may shrink it in between.
@@ -474,6 +673,142 @@ fn compute(k: Int) -> Int {
 }
 """, "compute(1)"), "trap", "table[y] + 1", None),
 
+    budget_case("budget_small", 25),
+    budget_case("budget_large", 70),
+    budget_case("budget_early_trap", 70, overflow=True),
+    budget_case("budget_late_trap", 70, late=True, overflow=True),
+
+    # Duplicate-context accumulator terms: the bounded per-function cache
+    # (RangeProofs in compiler/src/opt.swt) walks a candidate's term once
+    # with every candidate poisoned, then again in the final body pass, so
+    # `(a + 1)` / `(b + 1)` below is recorded unknown (poisoned read) and
+    # then known (accumulator bef/wide range). The cache must AND all
+    # visits, keeping the inner check; JO_COUNTS/BVS_COUNTS pin that.
+    # The `% 256` wrapper keeps the term itself known in both visits, so
+    # the walk completes (unlike "dup_acc_term_ok", whose subset failure
+    # discards the whole walk) -- that discard is pinned by its count too.
+    ("dup_rem_ok", prog("dup_rem_ok", """
+@inline(never)
+fn compute(ok: Bool) -> Int {
+  var a = 0
+  var b = 0
+  var other = 0
+  for i in 0..10 {
+    a += i
+    b += (a + 1) % 256
+    other = i
+  }
+  a + b + other
+}
+""", "compute(true)"), "ok", None, "v=229"),
+
+    ("dup_rem_self_ok", prog("dup_rem_self_ok", """
+@inline(never)
+fn compute(ok: Bool) -> Int {
+  var b = 0
+  var other = 0
+  for i in 0..10 {
+    b += (b + 1) % 256
+    other = i
+  }
+  b + other
+}
+""", "compute(true)"), "ok", None, "v=264"),
+
+    ("dup_acc_term_ok", prog("dup_acc_term_ok", """
+@inline(never)
+fn compute(ok: Bool) -> Int {
+  var a = 0
+  var b = 0
+  var other = 0
+  for i in 0..10 {
+    a += i
+    b += a + 1
+    other = i
+  }
+  a + b + other
+}
+""", "compute(true)"), "ok", None, "v=229"),
+
+    # The inner add is unknown in both visits (a's hull contains BIG), so
+    # the known remainder/assign results must not elide its check.
+    ("dup_rem_trap_a", prog("dup_rem_trap_a", """
+@inline(never)
+fn compute(ok: Bool) -> Int {
+  var a = {BIG}
+  var b = 0
+  var other = 0
+  for i in 0..3 {
+    b += (a + 1) % 256
+    a = i
+    other = i
+  }
+  a + b + other
+}
+""", "compute(true)"), "trap", "b += (a + 1) % 256", None),
+
+    # Six-deep plain-local copy chain cannot reach a collect fixed point
+    # in 4 passes, so the walk is discarded at the pass cut. The early
+    # `r = y + 1` must not keep a proof from the partial walk; its count
+    # pin (JO_COUNTS/BVS_COUNTS) fails if partial results are published.
+    ("passcut_early_ok", prog("passcut_early_ok", """
+@inline(never)
+fn compute(ok: Bool) -> Int {
+  var y = if ok { 0 } else { 100 }
+  let r = y + 1
+  var x1 = 0
+  var x2 = 0
+  var x3 = 0
+  var x4 = 0
+  var x5 = 0
+  var x6 = 0
+  var total = 0
+  for i in 0..10 {
+    x6 = x5
+    x5 = x4
+    x4 = x3
+    x3 = x2
+    x2 = x1
+    x1 = i
+    total += x6 + x1
+  }
+  r + total + x6
+}
+""", "compute(true)"), "ok", None, "v=60"),
+
+    ("dependent_accumulators", prog("dependent_accumulators", """
+@inline(never)
+fn compute() -> Int {
+  var a = 9223372036854775787
+  var b = 0
+  var other = 0
+  for i in 0..3 {
+    b += a + 20
+    a += 1
+    other = i
+  }
+  a + b + other
+}
+""", "compute()"), "trap", "b += a + 20", None),
+
+    ("stepped_accumulator", prog("stepped_accumulator", """
+@inline(never)
+fn compute() -> Int {
+  var total = 0
+  for i in 0..10 by 3 { total += i }
+  total
+}
+""", "compute()"), "ok", None, "v=18"),
+
+    ("stepped_overflow", prog("stepped_overflow", """
+@inline(never)
+fn compute() -> Int {
+  var total = 0
+  for i in 0..10 by 3 { total += {HALF} }
+  total
+}
+""", "compute()"), "trap", "total +=", None),
+
     # --- legitimate behavior / optimizations preserved -------------------
     ("legit_range", prog("legit_range", """
 @inline(never)
@@ -529,6 +864,39 @@ fn compute() -> Int {
 
 MODES = [("noopt", ["--no-opt"]), ("release", ["--release", "--strip"]), ("dbg", ["-g"])]
 
+# Exact overflow-check counts in `compute` (`jo` on x86-64, `b.vs` on
+# AArch64, via `asm --fn compute --release --strip`). These pin the
+# bounded RangeProofs cache semantics that values alone cannot see:
+# merging duplicate visits with any/last-wins instead of AND drops the
+# inner check in the dup_* cases, and publishing a partial walk after a
+# budget (budget_large) or collect-pass (passcut_early_ok) cut drops the
+# checks recorded before the cut. Counts were calibrated on the pinned
+# compiler; update them only with a deliberate proof-semantics change.
+JO_COUNTS = {
+    "budget_small": 0,
+    "budget_large": 75,
+    "dup_rem_ok": 1,
+    "dup_rem_self_ok": 1,
+    "dup_acc_term_ok": 5,
+    "passcut_early_ok": 5,
+}
+BVS_COUNTS = {
+    "budget_small": 1,
+    "budget_large": 5,
+    "dup_rem_ok": 3,
+    "dup_rem_self_ok": 2,
+    "dup_acc_term_ok": 5,
+    "passcut_early_ok": 5,
+}
+# Duplicate-context / bounded-cache cases also run cross-built for
+# AArch64 under QEMU when available (release and -g, like the report
+# corpus); skipped gracefully when no qemu-aarch64 is installed.
+A64_CASES = {
+    "budget_small", "budget_large", "budget_early_trap", "budget_late_trap",
+    "dup_rem_ok", "dup_rem_self_ok", "dup_acc_term_ok", "dup_rem_trap_a",
+    "passcut_early_ok",
+}
+
 
 def site_line(src, marker):
     for i, line in enumerate(src.splitlines(), 1):
@@ -537,7 +905,19 @@ def site_line(src, marker):
     raise AssertionError(f"site marker not found: {marker!r}")
 
 
-def run_case(compiler, td, name, src, kind, marker, expected):
+def asm_check_count(compiler, sf, target):
+    cmd = [compiler, "asm", sf, "--fn", "compute", "--release", "--strip"]
+    pat = r"\bjo\s"
+    if target:
+        cmd += ["--target", "aarch64-linux"]
+        pat = r"b\.vs"
+    a = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    if a.returncode != 0:
+        return None, (a.stderr or a.stdout).strip()[:400]
+    return len(re.findall(pat, a.stdout)), ""
+
+
+def run_case(compiler, td, name, src, kind, marker, expected, use_a64=True):
     sf = os.path.join(td, f"{name}.swt")
     with open(sf, "w") as f:
         f.write(src)
@@ -549,16 +929,68 @@ def run_case(compiler, td, name, src, kind, marker, expected):
                            capture_output=True, text=True, timeout=180)
         if b.returncode != 0:
             return False, f"[{label}] build failed rc={b.returncode}: {(b.stderr or b.stdout).strip()[:400]}"
-        if label == "release" and name == "split_even" and platform.machine() == "x86_64":
-            # The first fill must retain a checked path. Its successful exit
-            # proves 0 <= half <= width < 8 for the second fill.
+        checks = {"guard_loop": 0, "stable_offset": 0, "guard_large": 1}
+        if label == "release":
+            # Only the first fill needs a checked path. Its successful
+            # exit proves 0 <= half <= width < 8 for the second fill.
+            checks["split_even"] = 1
+        if label != "noopt" and name in checks and platform.machine() == "x86_64":
             from test_stack_depth import x64_instructions
             ops = x64_instructions(out, "7compute")
-            if ops is not None and sum(op[0] == "jae" for op in ops) != 1:
-                return False, f"expected only the first fill's bounds check: {ops}"
+            if ops is not None and sum(op[0] == "jae" for op in ops) != checks[name]:
+                return False, f"[{label}] expected {checks[name]} bounds checks: {ops}"
+        if label == "release" and platform.machine() == "x86_64" and name in (
+                "byte_shallow", "byte_deep", "carry_rhs", "carry_deep"):
+            from test_stack_depth import x64_instructions
+            ops = x64_instructions(out, "7compute")
+            if ops is not None:
+                if name.startswith("byte_"):
+                    # Entry test plus invariant byte load vs one scalar load.
+                    loads = sum(op[0] in ("movzbl", "movzbq") for op in ops)
+                    if loads != (2 if name == "byte_shallow" else 1):
+                        return False, f"[{label}] unexpected byte hoist: {ops}"
+                elif (["mov", "%rax,%rdi"] in ops) != (name == "carry_rhs"):
+                    return False, f"[{label}] unexpected previous-element carry: {ops}"
+        if label == "release" and (name in JO_COUNTS or name in BVS_COUNTS):
+            if name in JO_COUNTS:
+                got, err = asm_check_count(compiler, sf, target=None)
+                if got is None:
+                    return False, f"[release] asm (x86-64) failed: {err}"
+                if got != JO_COUNTS[name]:
+                    return False, (f"[release] expected {JO_COUNTS[name]} jo checks "
+                                   f"in compute, got {got}")
+            if name in BVS_COUNTS:
+                got, err = asm_check_count(compiler, sf, target="aarch64-linux")
+                if got is None:
+                    return False, f"[release] asm (aarch64) failed: {err}"
+                if got != BVS_COUNTS[name]:
+                    return False, (f"[release] expected {BVS_COUNTS[name]} b.vs checks "
+                                   f"in compute, got {got}")
+        if label == "release" and name in ("budget_small", "budget_large") and platform.machine() == "x86_64":
+            from test_stack_depth import x64_instructions
+            ops = x64_instructions(out, "7compute")
+            if ops is not None and any(op[0] == "jo" for op in ops) != (name == "budget_large"):
+                return False, f"[{label}] unexpected overflow checks for {name}: {ops}"
         r = subprocess.run([out, "abcd" * 20], capture_output=True, text=True, timeout=30)
         text = (r.stdout + r.stderr).strip()
         results[label] = (r.returncode, text.splitlines()[0] if text else "")
+    a64_note = ""
+    if use_a64 and name in A64_CASES:
+        if QEMU:
+            for label, flags in [("a64rel", ["--release", "--strip"]), ("a64dbg", ["-g"])]:
+                out = os.path.join(td, f"{name}-{label}")
+                b = subprocess.run([compiler, "build", sf, "--no-cache", *flags,
+                                    "--target", "aarch64-linux", "-o", out],
+                                   capture_output=True, text=True, timeout=180)
+                if b.returncode != 0:
+                    return False, (f"[{label}] aarch64 build failed rc={b.returncode}: "
+                                   f"{(b.stderr or b.stdout).strip()[:400]}")
+                r = subprocess.run([QEMU, out, "abcd" * 20], capture_output=True,
+                                   text=True, timeout=30)
+                text = (r.stdout + r.stderr).strip()
+                results[label] = (r.returncode, text.splitlines()[0] if text else "")
+        else:
+            a64_note = " (aarch64 skipped: no qemu-aarch64[-static])"
     codes = {label: rc for label, (rc, _) in results.items()}
     if len(set(codes.values())) != 1:
         detail = "; ".join(f"{k}: exit={v[0]} {v[1]!r}" for k, v in results.items())
@@ -576,19 +1008,21 @@ def run_case(compiler, td, name, src, kind, marker, expected):
             if int(m.group(1)) != want_line:
                 return False, (f"[{label}] panic at line {m.group(1)}, "
                                f"expected site line {want_line}: {first!r}")
-        return True, f"all modes panic at line {want_line}"
+        return True, f"all modes panic at line {want_line}{a64_note}"
     if rc != 0:
         detail = "; ".join(f"{k}: exit={v[0]} {v[1]!r}" for k, v in results.items())
         return False, f"expected exit 0 in all modes: {detail}"
     for label, (_, first) in results.items():
         if first.strip() != expected:
             return False, f"[{label}] stdout {first!r} != expected {expected!r}"
-    return True, f"all modes print {expected!r}"
+    return True, f"all modes print {expected!r}{a64_note}"
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--compiler", default=os.path.join(ROOT, "build", "sweat-stage2"))
+    ap.add_argument("--skip-a64", action="store_true",
+                    help="skip AArch64 QEMU runs for the bounded-cache cases")
     args = ap.parse_args()
     compiler = os.path.abspath(args.compiler)
     if not os.path.exists(compiler):
@@ -598,7 +1032,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="range_safety_") as td:
         for name, src, kind, marker, expected in CASES:
             try:
-                ok, detail = run_case(compiler, td, name, src, kind, marker, expected)
+                ok, detail = run_case(compiler, td, name, src, kind, marker, expected,
+                                      use_a64=not args.skip_a64)
             except Exception as e:  # build/run errors are case failures
                 ok, detail = False, f"{type(e).__name__}: {e}"
             if ok:

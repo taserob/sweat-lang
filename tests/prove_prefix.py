@@ -1,0 +1,400 @@
+"""Z3 laws for the x86-64 SSE2 two-receiver byte-prefix preheader
+(codegen.swt `emit_byte_prefix_match`, plan from opt.swt
+`opt_byte_prefix_match`).
+
+Shape: `while base1+k < lim1 && base2+k < lim2 && r1[base1+k] == r2[base2+k]`
+(Int or USize). The emitter checks both position adds, then the two limit
+tests in source order (a failed limit exits directly, before any later
+materialisation), then unsigned length guards, then byte 0; a remaining
+span >= 16 enters a pcmpeqb chunk loop, every other outcome diverts to
+the scalar loop head. Opt rebinds plan.receiver/receiver2 to follow the
+limit order, so crossed equality reads pair each position with the
+receiver its base actually reads.
+
+Ties to the real compiler, so the laws cannot drift into a vacuous
+reimplementation:
+- source guards assert the emitter/opt guard *order* (normalised
+  snippets in increasing position) plus the overflow-diverts materialiser
+  and the DWARF/inline gate (`x64_plain_body`);
+- emitted probes (`asm --fn`) assert the pass fires for straight,
+  crossed and USize forms, declines the unpairable crossed form and in
+  DWARF builds, and that in f_straight both limit `jle`s target the done
+  epilogue (not the scalar head the `jo`s target) before byte 0 / chunk;
+- runtime cases pin first-trap order (lim1 false exits cleanly although
+  lim2 `m+d` would overflow; lim1 true traps overflow) and crossed
+  pairing with unequal lengths.
+
+Assumptions (each law states its hypotheses; the emitter establishes
+them before the chunk loop or diverts to scalar):
+- signed: idx >= 0 (or the fresh-zero subcase idx == 0, which skips the
+  sign test and adds -- both exact for +0, base sign still checked);
+  bases >= 0 after sign guards; pos = base+idx exact (checked add);
+  receiver lengths in [0, I64MAX] (real allocations; length guards are
+  unsigned compares on header words).
+- unsigned: all values U64; position/limit adds exact (carry diverts).
+- lim_is_len bypass only when the limit is that receiver's own length
+  word (`direct_binding(...) == plan.receiver`); pos < lim then *is*
+  pos < len.
+- remaining span R = min(lim_i-pos_i, len_i-pos_i) over the non-bypassed
+  bounds; subs exact because pos < lim and pos < len already passed.
+- scalar `&&` is left-to-right: pos1 add, lim1 materialisation, test,
+  pos2 add, lim2 materialisation, test, then reads (trap iff pos >= len).
+  Body `k++` overflow is replayed at the scalar head; the mismatch-lane
+  law keeps the advanced index in range so that replay is exact.
+
+Out of scope: the nested prefix-scan-skip emitter, non-x86 backends
+(scalar), and opt's full shape matching beyond the crossed-receiver
+rebinding guarded below (the laws assume the plan pairing is correct).
+"""
+
+import argparse
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+import z3
+
+ROOT = Path(__file__).resolve().parents[1]
+CODEGEN = ROOT / "compiler/src/codegen.swt"
+OPT = ROOT / "compiler/src/opt.swt"
+I64MAX = 2**63 - 1
+U64MAX = 2**64 - 1
+
+PROVED = 0
+
+
+def prove(name, claim):
+    global PROVED
+    s = z3.Solver()
+    s.set(timeout=15000)
+    s.add(z3.Not(claim))
+    r = s.check()
+    if r != z3.unsat:
+        detail = s.model() if r == z3.sat else s.reason_unknown()
+        raise AssertionError(f"{name}: {r} {detail}")
+    PROVED += 1
+    print(f"proved  {name}")
+
+
+def prove_sat(name, hyps, goal):
+    # Non-vacuity: the negation of the (mispaired) goal must be satisfiable.
+    s = z3.Solver()
+    s.set(timeout=15000)
+    for h in hyps:
+        s.add(h)
+    s.add(goal)
+    r = s.check()
+    if r != z3.sat:
+        raise AssertionError(f"{name}: expected sat, got {r}")
+    print(f"witness {name}")
+
+
+def _norm(text):
+    return " ".join(text.split())
+
+
+def _slice(text, start, end):
+    i, j = text.index(start), text.index(end, text.index(start))
+    return _norm(text[i:j])
+
+
+def _ordered(text, snippets, where):
+    pos = -1
+    for snip in snippets:
+        k = text.find(_norm(snip), pos + 1)
+        if k < 0:
+            raise AssertionError(f"{where}: guard snippet missing/out of order: {snip[:80]}...")
+        pos = k
+
+
+def guard_source():
+    codegen = CODEGEN.read_text()
+    emit = _slice(codegen, "fn emit_byte_prefix_match", "fn emit_prefix_scan_skip_preheader")
+    _ordered(emit, [
+        # gate: DWARF/inline arrive via x64_plain_body (checked below)
+        "if (cg.no_simd || cg.freestanding || cg.target_win64 || !x64_plain_body(cg) || cg.licm_len != 0usize || cg.av_sym != 0u32 || cg.drops.above(cg.scope_depth) || (cg.used_xmm_mask & 0x1fu32) != 0u32) { return }",
+        "x64_test_rr(inout a, inout x, idx, idx) x64_jcc(inout a, inout x, CC_S, scalar)",
+        "prefix_mat_expr(inout a, inout x, it, ast, p, inout cg, plan.base1, ty, plan.receiver, off, signed, RSI, RDX, scalar)",
+        "x64_cmp_ri(inout a, inout x, RSI, 0i32) x64_jcc(inout a, inout x, CC_L, scalar)",
+        "x64_add_rr(inout a, inout x, RSI, idx) x64_jcc(inout a, inout x, ovf_cc, scalar)",
+        "prefix_mat_expr(inout a, inout x, it, ast, p, inout cg, plan.base2, ty, plan.receiver2, off2, signed, RDI, RDX, scalar)",
+        "x64_add_rr(inout a, inout x, RDI, idx) x64_jcc(inout a, inout x, ovf_cc, scalar)",
+        # only limit tests may exit directly, in source order
+        "prefix_mat_expr(inout a, inout x, it, ast, p, inout cg, plan.lim1, ty, plan.receiver, off, signed, RCX, RDX, scalar) x64_cmp_rr(inout a, inout x, RCX, RSI) x64_jcc(inout a, inout x, lim_cc, done)",
+        "prefix_mat_expr(inout a, inout x, it, ast, p, inout cg, plan.lim2, ty, plan.receiver2, off2, signed, R10, RDX, scalar) x64_cmp_rr(inout a, inout x, R10, RDI) x64_jcc(inout a, inout x, lim_cc, done)",
+        "let lim1_is_len = pl1 != 0u32 && direct_binding(ast, p, pl1) == plan.receiver",
+        "let lim2_is_len = pl2 != 0u32 && direct_binding(ast, p, pl2) == plan.receiver2",
+        "if !lim1_is_len { x64_cmp_rm64(inout a, inout x, RSI, RBP, off + 8i32) x64_jcc(inout a, inout x, CC_AE, scalar) }",
+        "if !lim2_is_len { x64_cmp_rm64(inout a, inout x, RDI, RBP, off2 + 8i32) x64_jcc(inout a, inout x, CC_AE, scalar) }",
+        "x64_movzx_rm8_sib(inout a, inout x, RAX, RDX, RSI)",
+        "x64_cmp_rr(inout a, inout x, RAX, RDX) x64_jcc(inout a, inout x, CC_NE, done)",
+        "x64_cmp_ri(inout a, inout x, RCX, 16i32) x64_jcc(inout a, inout x, CC_B, scalar)",
+        "x64_movdqu_xm(inout a, inout x, XMM0, RAX, 0i32)",
+        "x64_pcmpeqb_rr(inout a, inout x, XMM0, XMM1)",
+        "x64_bsf32_rr(inout a, inout x, RDX, RDX) x64_add_rr(inout a, inout x, idx, RDX) x64_jmp(inout a, inout x, scalar)",
+    ], "codegen.swt emit_byte_prefix_match")
+    # Materialisation overflow diverts to scalar, never traps in the preheader.
+    mat = _slice(codegen, "fn prefix_mat_expr", "// RCX holds the common remaining length")
+    if "x64_jcc(inout a, inout x, ovf_cc, scalar)" not in mat:
+        raise AssertionError("prefix_mat_expr: overflow must divert to scalar")
+    plain = _slice(codegen, "fn x64_plain_body", "fn checked_byte_position")
+    if "!cg.emit_dwarf && x64_local_facts(cg)" not in plain:
+        raise AssertionError("x64_plain_body: DWARF/inline gate changed")
+
+    opt_src = OPT.read_text()
+    opt = _slice(opt_src, "pub fn opt_byte_prefix_match", "pub struct PrefixScanSkip")
+    _ordered(opt, [
+        "if (!prefix_side(it, ast, p, ty, idx_sym, base1, lim1, lb, left) || !prefix_side(it, ast, p, ty, idx_sym, base2, lim2, rb, right)) {",
+        "if (!prefix_side(it, ast, p, ty, idx_sym, base1, lim1, rb, right) || !prefix_side(it, ast, p, ty, idx_sym, base2, lim2, lb, left)) { return Option.none }",
+        "recv1 = right recv2 = left",
+        "Option.some(BytePrefixMatch(receiver: recv1, receiver2: recv2",
+    ], "opt.swt opt_byte_prefix_match crossed pairing")
+
+    # RA slots (opt_direct_gpr leaves, idx) must stay clear of emitter scratch.
+    i = opt_src.index("pub fn opt_reg_x64")
+    body = opt_src[i:opt_src.index("\n}\n", i)]
+    ra = set(re.findall(r"\b(RBX|R\d+)\b", body))
+    scratch = {"RAX", "RCX", "RDX", "RSI", "RDI", "R10"}
+    if ra != {"RBX", "R12", "R13", "R14", "R15", "R8", "R9"} or not ra.isdisjoint(scratch):
+        raise AssertionError(f"opt_reg_x64 slots {sorted(ra)} clash with emitter scratch {sorted(scratch)}")
+    print("guarded  source guard ordering (codegen + opt crossed pairing + RA disjointness)")
+
+
+def _min4(a, b, c, d):
+    m = z3.If(a <= b, a, b)
+    m = z3.If(c <= m, c, m)
+    return z3.If(d <= m, d, m)
+
+
+def _block_laws(tag, lo, hi):
+    idx, b1, b2, l1, l2, n1, n2 = z3.Ints("idx b1 b2 l1 l2 len1 len2")
+    p1, p2 = b1 + idx, b2 + idx
+    hyps = [
+        idx >= 0, b1 >= lo, b2 >= lo, n1 >= lo, n2 >= lo, n1 <= hi, n2 <= hi,
+        p1 >= lo, p1 <= hi, p2 >= lo, p2 <= hi,  # checked adds exact (no divert)
+        l1 > p1, l2 > p2, p1 < n1, p2 < n2,
+        _min4(l1 - p1, l2 - p2, n1 - p1, n2 - p2) >= 16,
+    ]
+    t = z3.Int("t")
+    prove(f"{tag}: 16B loads and every lane in-bounds (pos+16<=len,lim)",
+          z3.Implies(z3.And(hyps), z3.And(
+              p1 + 16 <= n1, p2 + 16 <= n2, p1 + 16 <= l1, p2 + 16 <= l2,
+              z3.Implies(z3.And(t >= 0, t < 16),
+                         z3.And(p1 + t < n1, p2 + t < n2, p1 + t < l1, p2 + t < l2)))))
+    p1n, p2n = p1 + 16, p2 + 16
+    rn = _min4(l1 - p1n, l2 - p2n, n1 - p1n, n2 - p2n)
+    r = _min4(l1 - p1, l2 - p2, n1 - p1, n2 - p2)
+    prove(f"{tag}: skipped block restores invariant R' = R-16 >= 0",
+          z3.Implies(z3.And(hyps), z3.And(rn == r - 16, rn >= 0,
+                                          p1n <= n1, p2n <= n2, p1n <= l1, p2n <= l2)))
+
+
+def prove_laws():
+    _block_laws("signed", 0, I64MAX)
+    _block_laws("unsigned", 0, U64MAX)
+
+    # Signed counter: idx+16 and mismatch stop idx+t (t<=15) stay in range.
+    idx, b1, l1, n1 = z3.Ints("cidx cb1 cl1 clen1")
+    p1, t = b1 + idx, z3.Int("ct")
+    hyps = [idx >= 0, b1 >= 0, p1 <= I64MAX, p1 + 16 <= n1, n1 <= I64MAX,
+            t >= 0, t <= 15]
+    prove("signed: idx+16 / idx+t cannot overflow (idx<=pos, pos+16<=len<=I64MAX)",
+          z3.Implies(z3.And(hyps), z3.And(idx + 16 <= I64MAX, idx + t <= I64MAX, idx <= p1)))
+
+    # Machine-word form: add idx,16 carries out never (idx<=pos checked-add exact).
+    bidx, bpos, blen = z3.BitVecs("bidx bpos blen", 64)
+    prove("BV64: add idx,16 no wrap (idx<=pos, pos+16<=len in 65-bit)",
+          z3.Implies(z3.And(z3.ULE(bidx, bpos),
+                            z3.ULE(z3.ZeroExt(1, bpos) + 16, z3.ZeroExt(1, blen))),
+                     z3.ULE(bidx + 16, blen)))
+
+    # lim_is_len bypass: limit word is the receiver's own length word.
+    for tag, hi in (("signed", I64MAX), ("unsigned", U64MAX)):
+        pos, lim, ln = z3.Ints(f"{tag}pos {tag}lim {tag}len")
+        prove(f"{tag} lim_is_len bypass: lim==len, pos<lim => pos<len",
+              z3.Implies(z3.And(0 <= pos, pos < lim, lim <= hi, lim == ln), pos < ln))
+
+    # Source-order soundness vs scalar && (first-trap order).
+    # ovf_*: materialisation overflowed, in scalar evaluation order
+    # pos1, lim1, pos2, lim2. Emitter checks both pos adds before either
+    # limit (overflow diverts), then lim1 (fail -> done, before lim2 mat),
+    # then lim2 (fail -> done). done* include the preceding checks exact.
+    op1, op2, ol1, ol2 = z3.Bools("ovf_pos1 ovf_pos2 ovf_lim1 ovf_lim2")
+    p1, p2, l1, l2, n1, n2 = z3.Ints("sp1 sp2 sl1 sl2 slen1 slen2")
+    diff = z3.Bool("byte0_differs")
+    lim1pass = z3.And(z3.Not(op1), z3.Not(ol1), p1 < l1)
+    lim2pass = z3.And(z3.Not(op2), z3.Not(ol2), p2 < l2)
+    scalar_trap = z3.Or(op1, ol1,
+                        z3.And(lim1pass, z3.Or(op2, ol2)),
+                        z3.And(lim1pass, lim2pass, z3.Or(p1 >= n1, p2 >= n2)))
+    scalar_exit = z3.Or(z3.And(z3.Not(op1), z3.Not(ol1), p1 >= l1),
+                        z3.And(lim1pass, z3.Not(op2), z3.Not(ol2), p2 >= l2),
+                        z3.And(lim1pass, lim2pass, p1 < n1, p2 < n2, diff))
+    done1 = z3.And(z3.Not(op1), z3.Not(op2), z3.Not(ol1), p1 >= l1)
+    done2 = z3.And(z3.Not(op1), z3.Not(op2), z3.Not(ol1), p1 < l1, z3.Not(ol2), p2 >= l2)
+    done0 = z3.And(z3.Not(op1), z3.Not(op2), z3.Not(ol1), p1 < l1,
+                   z3.Not(ol2), p2 < l2, p1 < n1, p2 < n2, diff)
+    prove("source-order: direct done (lim1/lim2/byte0) => scalar exits, never traps",
+          z3.And(*[z3.Implies(d, z3.And(scalar_exit, z3.Not(scalar_trap)))
+                   for d in (done1, done2, done0)]))
+    prove("source-order: lim1 pass + pos2/lim2 overflow => no direct done (scalar replays trap)",
+          z3.Implies(z3.And(lim1pass, z3.Or(op2, ol2)), z3.Not(z3.Or(done1, done2, done0))))
+
+    # Crossed pairing is load-bearing: checking pos against the *other*
+    # receiver's length admits a 16B load past this receiver's end.
+    pos, len_self, len_other = z3.Ints("xpos xlen_self xlen_other")
+    prove_sat("crossed mispairing is unsafe (other-len guard passes, own-len overruns)",
+              [pos >= 0, len_self >= 0, pos + 16 <= len_other, pos + 16 > len_self],
+              z3.BoolVal(True))
+
+
+PROBE = """\
+module probe
+use std.env (ArgView, arg_view, arg_count)
+use std.io (println)
+use std.rt (to_int, to_usize)
+
+@inline(never)
+fn f_straight(a: ArgView, b: ArgView, i: Int, j: Int) -> Int {
+  var k = 0
+  while i+k < a.size && j+k < b.size && a[i+k] == b[j+k] { k++ }
+  k
+}
+
+@inline(never)
+fn f_crossed(a: ArgView, b: ArgView, i: Int, j: Int) -> Int {
+  var k = 0
+  while b.size > j+k && a.size > i+k && a[i+k] == b[j+k] { k++ }
+  k
+}
+
+@inline(never)
+fn f_usize(a: String, b: String, i: USize, j: USize) -> USize {
+  var k = 0usize
+  while i+k < #a && j+k < #b && a.byte_at(i+k) == b.byte_at(j+k) { k++ }
+  k
+}
+
+@inline(never)
+fn f_declined(a: String, b: String, i: USize, j: USize) -> USize {
+  var k = 0usize
+  while i+k < #a && j+k < #b && b.byte_at(i+k) == a.byte_at(j+k) { k++ }
+  k
+}
+
+@inline(never)
+fn f_trap(a: ArgView, b: ArgView, i: Int, j: Int, m: Int, d: Int) -> Int {
+  var k = 0
+  while i+k < a.size && j+k < m + d && a[i+k] == b[j+k] { k++ }
+  k
+}
+
+fn main() io {
+  let a = arg_view(1usize) else { return }
+  let b = arg_view(2usize) else { return }
+  let mode_arg = arg_view(3usize) else { return }
+  let mode = mode_arg.parse_int().unwrap_or(0)
+  var p = [0, 0, 0]
+  for idx in 0usize..3usize {
+    let pos = 4usize + idx
+    if pos < arg_count() {
+      let av = arg_view(pos) else { return }
+      p[idx] = av.parse_int().unwrap_or(0)
+    }
+  }
+  var r = 0
+  if mode == 0 { r = f_straight(a, b, p[0], p[1]) }
+  else if mode == 1 { r = f_crossed(a, b, p[0], p[1]) }
+  else if mode == 2 { r = to_int(f_usize(a.to_string(), b.to_string(), to_usize(p[0]), to_usize(p[1]))) }
+  else if mode == 3 { r = to_int(f_declined(a.to_string(), b.to_string(), to_usize(p[0]), to_usize(p[1]))) }
+  else if mode == 4 { r = f_trap(a, b, p[0], 0, 9223372036854775807, 1) }
+  println("r={r}")
+}
+"""
+
+
+def _run(cmd, timeout=120):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def check_emitted(compiler):
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "probe.swt"
+        src.write_text(PROBE)
+        prog = Path(tmp) / "probe"
+        build = _run([str(compiler), "build", str(src), "--target", "x86_64-linux",
+                      "--no-cache", "--release", "--strip", "-o", str(prog)])
+        if build.returncode != 0:
+            raise AssertionError(f"probe build failed:\n{build.stdout}{build.stderr}")
+
+        def asm(fn, *flags):
+            r = _run([str(compiler), "asm", str(src), "--fn", fn, *flags,
+                      "--target", "x86_64-linux"])
+            if r.returncode != 0:
+                raise AssertionError(f"asm {fn} failed:\n{r.stdout}{r.stderr}")
+            return r.stdout + r.stderr
+
+        def pcmpeqb_count(fn, *flags):
+            return len(re.findall(r"\bpcmpeqb\b", asm(fn, *flags)))
+
+        expect = {"f_straight": 1, "f_crossed": 1, "f_usize": 1, "f_trap": 1, "f_declined": 0}
+        for fn, want in expect.items():
+            got = pcmpeqb_count(fn, "--release", "--strip")
+            if got != want:
+                raise AssertionError(f"emitted {fn}: pcmpeqb x{got}, want {want} (pass applied={want})")
+        if pcmpeqb_count("f_straight") != 0:
+            raise AssertionError("emitted f_straight: DWARF build must decline the pass")
+        print("checked  emitted asm: straight/crossed/usize/trap apply, declined mispair + DWARF decline")
+
+        # Guard order in emitted f_straight: lim1 cmp/jle, lim2 cmp/jle (both
+        # to done), byte0, span cmp, then chunk. Overflow jo's target scalar.
+        text = asm("f_straight", "--release", "--strip")
+        marks = {name: (m.start() if (m := re.search(pat, text)) else -1) for name, pat in {
+            "lim1": r"cmp\s+rcx,rsi", "lim2": r"cmp\s+r10,rdi",
+            "byte0": r"\bmovzx\b", "span": r"cmp\s+rcx,0x10", "chunk": r"\bpcmpeqb\b"}.items()}
+        if not (0 <= marks["lim1"] < marks["lim2"] < marks["byte0"] < marks["span"] < marks["chunk"]):
+            raise AssertionError(f"emitted f_straight guard order unexpected: {marks}")
+        pre = text[:marks["chunk"]]
+        done = re.findall(r"\bjle\s+([0-9a-f]+)", pre)
+        scalar = re.findall(r"\bjo\s+([0-9a-f]+)", pre)
+        if len(done) < 2 or done[0] != done[1] or not scalar or set(scalar) != {scalar[0]} \
+                or done[0] == scalar[0]:
+            raise AssertionError(f"emitted f_straight exits: jle{done[:2]} jo{scalar[:1]} (want distinct done/scalar)")
+        print("checked  emitted f_straight: lim1<lim2<byte0<span<chunk, done!=scalar targets")
+
+        def run(args):
+            return _run([str(prog), *args], timeout=10)
+
+        a32, a64 = "A" * 32, "A" * 64
+        cases = [
+            # (label, args, want_rc, want_stdout, want_stderr_substr)
+            ("straight 64B equal", [a64, a64, "0", "0", "0"], 0, "r=64", ""),
+            ("crossed offset equal-16", ["A" * 16 + "B" * 16, a32, "1", "0", "16"], 0, "r=16", ""),
+            ("crossed mismatch at 0", ["B" + "A" * 31, a32, "1", "0", "0"], 0, "r=0", ""),
+            ("usize 32B equal", [a32, a32, "2", "0", "0"], 0, "r=32", ""),
+            ("declined keeps scalar count", [a32, "A" * 16 + "B" * 16, "3", "0", "0"], 0, "r=16", ""),
+            ("trap order: lim1 false, lim2 ovf latent", [a32, a32, "4", "32"], 0, "r=0", ""),
+            ("trap order: lim1 true, lim2 ovf traps", [a32, a32, "4", "0"], 101, "", "integer overflow"),
+        ]
+        for label, args, rc, out, err in cases:
+            r = run(args)
+            if (r.returncode != rc or r.stdout.strip() != out
+                    or (err not in r.stderr if err else bool(r.stderr))):
+                raise AssertionError(
+                    f"runtime {label}: rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}")
+        print("checked  runtime: trap order, crossed pairing, declined scalar path")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build/sweat-stage2")
+    args = parser.parse_args()
+    guard_source()
+    prove_laws()
+    check_emitted(args.compiler.resolve())
+    print(f"total Z3 proofs: {PROVED}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,630 @@
+@forbid(unsafe)
+module evidence.main
+
+use std.env (args)
+use std.fs (atomic_write, read_bounded)
+use std.io (BufReader, eprintln, println)
+use std.json (JsonDoc, parse_unique_bounded, J_NULL, J_OBJ, J_ARR)
+use std.pqc (bytes_to_hex, sha256_bytes, sha256_hex)
+use std.proc (exit)
+use std.rt (to_i32, to_usize)
+
+const SCHEMA: String = "sweat-evidence-v1"
+const MAX_FILE: USize = 268435456usize
+const MAX_REPORT: USize = 4194304usize
+
+fn usage() -> String {
+  "usage: sweat-evidence record --out REPORT --compiler PATH --binary PATH --target TRIPLE --source PATH [--source PATH ...] [--input PATH ...] [--static-proved ID ...] [--measured ID ...] [--refuted ID ...] [--refuted-basis static|measured] [--unknown ID ...] [--run RUN_ID --observed-allocations N] [--json]\n       sweat-evidence check --report REPORT [--target TRIPLE] [--binary PATH] [--compiler PATH] [--json]\n\nTie a report to the exact compiler, sources, linked inputs and binary by SHA-256 (std.pqc). Exit 0 verified, 1 stale/refuted, 2 invalid report or usage."
+}
+
+// Typed basis/status vocabulary. A measured observation is never a proof:
+// `measured` requires basis=measured and names the run it came from, while
+// `static_proved` requires basis=static and no run.
+enum Basis {
+  Static
+  Measured
+}
+
+enum Status {
+  StaticProved
+  Measured
+  Refuted
+  Unknown
+}
+
+struct Binding {
+  path: String
+  sha256: String
+  size: USize
+}
+
+struct Property {
+  id: String
+  basis: Basis
+  status: Status
+  run: String
+}
+
+struct Evidence {
+  target: String
+  compiler: Binding
+  binary: Binding
+  sources: List[Binding]
+  inputs: List[Binding]
+  run_id: String
+  observed: Int
+  has_run: Bool
+  properties: List[Property]
+  report_sha256: String
+}
+
+struct RecordOpts {
+  out: String
+  compiler: String
+  binary: String
+  target: String
+  source_paths: List[String]
+  input_paths: List[String]
+  properties: List[Property]
+  refuted_basis: String
+  run_id: String
+  observed_text: String
+  seen_observed: Bool
+  json: Bool
+}
+
+struct CheckOpts {
+  report: String
+  target: String
+  binary: String
+  compiler: String
+  json: Bool
+}
+
+fn basis_name(b: Basis) -> String {
+  match b {
+    .Static { "static" }
+    .Measured { "measured" }
+  }
+}
+
+fn status_name(s: Status) -> String {
+  match s {
+    .StaticProved { "static_proved" }
+    .Measured { "measured" }
+    .Refuted { "refuted" }
+    .Unknown { "unknown" }
+  }
+}
+
+fn parse_basis(text: String) -> Option[Basis] {
+  if text == "static" { return Option.some(Basis.Static) }
+  if text == "measured" { return Option.some(Basis.Measured) }
+  Option.none
+}
+
+fn parse_status(text: String) -> Option[Status] {
+  if text == "static_proved" { return Option.some(Status.StaticProved) }
+  if text == "measured" { return Option.some(Status.Measured) }
+  if text == "refuted" { return Option.some(Status.Refuted) }
+  if text == "unknown" { return Option.some(Status.Unknown) }
+  Option.none
+}
+
+// The anti-overclaim rule, enforced identically when recording and when
+// independently checking a report someone else produced.
+fn valid_property(ref p: Property, run_id: String, has_run: Bool) -> Bool {
+  let basis = basis_name(p.basis)
+  let status = status_name(p.status)
+  if status == "static_proved" { return basis == "static" && p.run.is_empty() }
+  if status == "unknown" { return basis == "static" && p.run.is_empty() }
+  if status == "measured" {
+    return basis == "measured" && has_run && !run_id.is_empty() && p.run == run_id
+  }
+  if basis == "static" { return p.run.is_empty() }
+  has_run && !run_id.is_empty() && p.run == run_id
+}
+
+fn token_ok(text: String) -> Bool {
+  if text.is_empty() || text.len() > 128usize { return false }
+  for i in 0usize..text.len() {
+    let c = text.byte_at(i)
+    let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 46u8 || c == 58u8 || c == 45u8 || c == 43u8
+    if !ok { return false }
+  }
+  true
+}
+
+// Paths enter a pipe-delimited canonical payload and JSON, so separators
+// and control bytes are refused instead of escaped ambiguously.
+fn path_ok(text: String) -> Bool {
+  if text.is_empty() || text.len() > 1024usize { return false }
+  if text.starts_with(" ") || text.ends_with(" ") { return false }
+  for i in 0usize..text.len() {
+    let c = text.byte_at(i)
+    if c < 32u8 || c == 127u8 || c == 124u8 || c == 34u8 || c == 92u8 { return false }
+  }
+  true
+}
+
+fn is_hex64(text: String) -> Bool {
+  if text.len() != 64usize { return false }
+  for i in 0usize..text.len() {
+    let c = text.byte_at(i)
+    let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+    if !ok { return false }
+  }
+  true
+}
+
+fn has_duplicate_paths(ref paths: List[String]) -> Bool {
+  var seen: Map[String, Bool] = Map.empty()
+  for path in paths {
+    if seen.contains(path) { return true }
+    (inout seen).set(path, true)
+  }
+  false
+}
+
+fn check_path_label(path: String) fails String -> Unit {
+  if !path_ok(path) { fail "invalid path label " + path }
+  ()
+}
+
+// SHA-256 over the exact file bytes (std.pqc in Sweat 1.1.7), bounded so a
+// hostile huge file cannot exhaust memory. Symlinked final components are
+// refused by open_regular; record the resolved regular file instead.
+fn hash_file(path: String) io fails String -> Binding {
+  check_path_label(path)?
+  var reader = BufReader.open_regular(path) else { fail "cannot open " + path }
+  let result = (inout reader).read_bytes(MAX_FILE + 1usize)
+  (inout reader).close()
+  let data = result else { fail "cannot read " + path }
+  if data.len() > MAX_FILE { fail "file exceeds 256 MiB hashing limit: " + path }
+  let digest = bytes_to_hex(sha256_bytes(data))
+  Binding(path: path, sha256: digest, size: data.len())
+}
+
+// Canonical payload the report digest covers. Checker rebuilds it from the
+// parsed fields, so truncating, reordering, dropping a property or editing
+// any bound field changes the digest even if the JSON still parses.
+fn payload(ref ev: Evidence) -> String {
+  var text = SCHEMA + "\ncomplete=true\ntarget=" + ev.target + "\n"
+  text = text + "compiler=" + ev.compiler.path + "|" + ev.compiler.sha256 + "|" + "{ev.compiler.size}" + "\n"
+  text = text + "binary=" + ev.binary.path + "|" + ev.binary.sha256 + "|" + "{ev.binary.size}" + "\n"
+  for b in ev.sources {
+    text = text + "source=" + b.path + "|" + b.sha256 + "|" + "{b.size}" + "\n"
+  }
+  for b in ev.inputs {
+    text = text + "input=" + b.path + "|" + b.sha256 + "|" + "{b.size}" + "\n"
+  }
+  if ev.has_run {
+    text = text + "run=" + ev.run_id + "|" + "{ev.observed}" + "\n"
+  } else {
+    text = text + "run=none\n"
+  }
+  for p in ev.properties {
+    text = text + "property=" + p.id + "|" + basis_name(p.basis) + "|" + status_name(p.status) + "|" + p.run + "\n"
+  }
+  text
+}
+
+fn quote(value: String) -> String { value.json_quote() }
+
+fn render_bindings(ref items: List[Binding]) -> String {
+  var text = ""
+  var first = true
+  for b in items {
+    if !first { text = text + ", " }
+    first = false
+    text = text + "{\"path\": " + quote(b.path) + ", \"sha256\": " + quote(b.sha256) + ", \"size\": " + "{b.size}" + "}"
+  }
+  text
+}
+
+fn render_binding(ref b: Binding) -> String {
+  "{\"path\": " + quote(b.path) + ", \"sha256\": " + quote(b.sha256) + ", \"size\": " + "{b.size}" + "}"
+}
+
+fn render(ref ev: Evidence) -> String {
+  var run_json = "null"
+  if ev.has_run {
+    run_json = "{\"id\": " + quote(ev.run_id) + ", \"observed_allocations\": " + "{ev.observed}" + "}"
+  }
+  var props = ""
+  var first = true
+  for p in ev.properties {
+    if !first { props = props + ", " }
+    first = false
+    props = props + "{\"id\": " + quote(p.id) + ", \"basis\": " + quote(basis_name(p.basis)) + ", \"status\": " + quote(status_name(p.status)) + ", \"run\": " + quote(p.run) + "}"
+  }
+  "{\n  \"schema\": " + quote(SCHEMA) + ",\n  \"complete\": true,\n  \"target\": " + quote(ev.target) + ",\n  \"compiler\": " + render_binding(ev.compiler) + ",\n  \"binary\": " + render_binding(ev.binary) + ",\n  \"sources\": [" + render_bindings(ev.sources) + "],\n  \"inputs\": [" + render_bindings(ev.inputs) + "],\n  \"run\": " + run_json + ",\n  \"properties\": [" + props + "],\n  \"report_sha256\": " + quote(ev.report_sha256) + "\n}\n"
+}
+
+fn flag_parts(arg: String) -> (String, String, Bool) {
+  let end = arg.index_of("=") else arg.len()
+  let key = arg.slice(0usize, end)
+  var value = ""
+  if end < arg.len() { value = arg.slice(end + 1usize, arg.len()) }
+  (key, value, end < arg.len())
+}
+
+fn next_value(ref argv: List[String], inout index: USize, inline_value: String, has_inline: Bool) fails String -> String {
+  var value = inline_value
+  if !has_inline {
+    if index >= argv.len() { fail usage() }
+    value = argv[index]
+    index += 1usize
+  }
+  if value.is_empty() { fail usage() }
+  value
+}
+
+fn record_options(inout argv: List[String]) io fails String -> RecordOpts {
+  var o = RecordOpts(out: "", compiler: "", binary: "", target: "", source_paths: List.empty(), input_paths: List.empty(), properties: List.empty(), refuted_basis: "static", run_id: "", observed_text: "", seen_observed: false, json: false)
+  var i = 2usize
+  while i < argv.len() {
+    let arg = argv[i]
+    i += 1usize
+    let (key, inline_value, has_inline) = flag_parts(arg)
+    if arg == "-h" || arg == "--help" { println(usage()); exit(0) }
+    else if arg == "--json" { o.json = true }
+    else if key == "--out" { o.out = next_value(argv, inout i, inline_value, has_inline)? }
+    else if key == "--compiler" { o.compiler = next_value(argv, inout i, inline_value, has_inline)? }
+    else if key == "--binary" { o.binary = next_value(argv, inout i, inline_value, has_inline)? }
+    else if key == "--target" { o.target = next_value(argv, inout i, inline_value, has_inline)? }
+    else if key == "--source" { (inout o.source_paths).push(next_value(argv, inout i, inline_value, has_inline)?) }
+    else if key == "--input" { (inout o.input_paths).push(next_value(argv, inout i, inline_value, has_inline)?) }
+    else if key == "--run" { o.run_id = next_value(argv, inout i, inline_value, has_inline)? }
+    else if key == "--observed-allocations" {
+      o.observed_text = next_value(argv, inout i, inline_value, has_inline)?
+      o.seen_observed = true
+    }
+    else if key == "--refuted-basis" { o.refuted_basis = next_value(argv, inout i, inline_value, has_inline)? }
+    else if key == "--static-proved" {
+      let id = next_value(argv, inout i, inline_value, has_inline)?
+      (inout o.properties).push(Property(id: id, basis: Basis.Static, status: Status.StaticProved, run: ""))
+    }
+    else if key == "--measured" {
+      let id = next_value(argv, inout i, inline_value, has_inline)?
+      (inout o.properties).push(Property(id: id, basis: Basis.Measured, status: Status.Measured, run: ""))
+    }
+    else if key == "--refuted" {
+      let id = next_value(argv, inout i, inline_value, has_inline)?
+      (inout o.properties).push(Property(id: id, basis: Basis.Static, status: Status.Refuted, run: ""))
+    }
+    else if key == "--unknown" {
+      let id = next_value(argv, inout i, inline_value, has_inline)?
+      (inout o.properties).push(Property(id: id, basis: Basis.Static, status: Status.Unknown, run: ""))
+    }
+    else { fail usage() }
+  }
+  o
+}
+
+fn record(ref o: RecordOpts) io fails String -> Int {
+  if o.out.is_empty() || o.compiler.is_empty() || o.binary.is_empty() || o.target.is_empty() { fail usage() }
+  if !token_ok(o.target) { fail "invalid target " + o.target }
+  check_path_label(o.out)?
+  check_path_label(o.compiler)?
+  check_path_label(o.binary)?
+  if o.source_paths.len() == 0usize { fail "at least one --source is required" }
+  if o.properties.len() == 0usize { fail "at least one property is required" }
+  if o.refuted_basis != "static" && o.refuted_basis != "measured" { fail "invalid --refuted-basis " + o.refuted_basis }
+  if has_duplicate_paths(o.source_paths) { fail "duplicate --source path" }
+  if has_duplicate_paths(o.input_paths) { fail "duplicate --input path" }
+  let has_run = !o.run_id.is_empty()
+  if has_run && !token_ok(o.run_id) { fail "invalid run id " + o.run_id }
+  if o.seen_observed && !has_run { fail "--observed-allocations requires --run" }
+  var observed = -1
+  if has_run {
+    if !o.seen_observed { fail "--run requires --observed-allocations" }
+    let parsed = o.observed_text.parse_int() else { fail "invalid --observed-allocations " + o.observed_text }
+    if parsed < 0 { fail "invalid --observed-allocations " + o.observed_text }
+    observed = parsed
+  }
+  let refuted_basis = parse_basis(o.refuted_basis) else { fail "invalid --refuted-basis " + o.refuted_basis }
+  var properties: List[Property] = List.empty()
+  var seen_ids: Map[String, Bool] = Map.empty()
+  for item in o.properties {
+    var p = item
+    if !token_ok(p.id) { fail "invalid property id " + p.id }
+    if seen_ids.contains(p.id) { fail "duplicate property id " + p.id }
+    (inout seen_ids).set(p.id, true)
+    if status_name(p.status) == "refuted" { p.basis = refuted_basis }
+    if basis_name(p.basis) == "measured" {
+      if !has_run { fail "property " + p.id + " is measured but no --run was given" }
+      p.run = o.run_id
+    }
+    if !valid_property(p, o.run_id, has_run) { fail "property " + p.id + " overclaims its basis/status" }
+    (inout properties).push(p)
+  }
+  let compiler = hash_file(o.compiler)?
+  let binary = hash_file(o.binary)?
+  var sources: List[Binding] = List.empty()
+  for path in o.source_paths { (inout sources).push(hash_file(path)?) }
+  var inputs: List[Binding] = List.empty()
+  for path in o.input_paths { (inout inputs).push(hash_file(path)?) }
+  var ev = Evidence(target: o.target, compiler: compiler, binary: binary, sources: sources, inputs: inputs, run_id: o.run_id, observed: observed, has_run: has_run, properties: properties, report_sha256: "")
+  ev.report_sha256 = sha256_hex(payload(ev))
+  atomic_write(o.out, render(ev)) else { fail "cannot write report " + o.out }
+  if o.json {
+    println("{\"schema\": " + quote(SCHEMA) + ", \"report\": " + quote(o.out) + ", \"report_sha256\": " + quote(ev.report_sha256) + "}")
+  } else {
+    println("evidence written " + o.out + " sha256:" + ev.report_sha256)
+  }
+  0
+}
+
+fn check_options(inout argv: List[String]) io fails String -> CheckOpts {
+  var o = CheckOpts(report: "", target: "", binary: "", compiler: "", json: false)
+  var i = 2usize
+  while i < argv.len() {
+    let arg = argv[i]
+    i += 1usize
+    let (key, inline_value, has_inline) = flag_parts(arg)
+    if arg == "-h" || arg == "--help" { println(usage()); exit(0) }
+    else if arg == "--json" { o.json = true }
+    else if key == "--report" { o.report = next_value(argv, inout i, inline_value, has_inline)? }
+    else if key == "--target" { o.target = next_value(argv, inout i, inline_value, has_inline)? }
+    else if key == "--binary" { o.binary = next_value(argv, inout i, inline_value, has_inline)? }
+    else if key == "--compiler" { o.compiler = next_value(argv, inout i, inline_value, has_inline)? }
+    else { fail usage() }
+  }
+  o
+}
+
+fn req_id(ref doc: JsonDoc, obj: Int, key: String) fails String -> Int {
+  let id = doc.obj_get(obj, key) else { fail "report missing " + key }
+  id
+}
+
+fn req_str(ref doc: JsonDoc, obj: Int, key: String) fails String -> String {
+  let id = req_id(doc, obj, key)?
+  let value = doc.as_str(id) else { fail "report expected string for " + key }
+  value
+}
+
+fn req_int(ref doc: JsonDoc, obj: Int, key: String) fails String -> Int {
+  let id = req_id(doc, obj, key)?
+  let value = doc.as_int(id) else { fail "report expected integer for " + key }
+  value
+}
+
+fn req_obj(ref doc: JsonDoc, obj: Int, key: String) fails String -> Int {
+  let id = req_id(doc, obj, key)?
+  if doc.nodes[to_usize(id)].kind != J_OBJ { fail "report expected object for " + key }
+  id
+}
+
+fn req_arr(ref doc: JsonDoc, obj: Int, key: String) fails String -> Int {
+  let id = req_id(doc, obj, key)?
+  if doc.nodes[to_usize(id)].kind != J_ARR { fail "report expected array for " + key }
+  id
+}
+
+fn binding_from(ref doc: JsonDoc, obj: Int) fails String -> Binding {
+  if doc.nodes[to_usize(obj)].kind != J_OBJ { fail "report expected binding object" }
+  let path = req_str(doc, obj, "path")?
+  check_path_label(path)?
+  let digest = req_str(doc, obj, "sha256")?
+  if !is_hex64(digest) { fail "report has malformed sha256 for " + path }
+  let size = req_int(doc, obj, "size")?
+  if size < 0 { fail "report has negative size for " + path }
+  Binding(path: path, sha256: digest, size: to_usize(size))
+}
+
+fn bindings_from(ref doc: JsonDoc, arr: Int) fails String -> List[Binding] {
+  var result: List[Binding] = List.empty()
+  let node = doc.nodes[to_usize(arr)]
+  for item in node.items { (inout result).push(binding_from(doc, item)?) }
+  result
+}
+
+fn parse_report(path: String) io fails String -> Evidence {
+  check_path_label(path)?
+  let text = read_bounded(path, MAX_REPORT) else { fail "cannot read report " + path }
+  let doc = parse_unique_bounded(text, 65536usize)?
+  if doc.nodes[to_usize(doc.root)].kind != J_OBJ { fail "report expected an object" }
+  let schema = req_str(doc, doc.root, "schema")?
+  if schema != SCHEMA { fail "report schema mismatch" }
+  let complete_id = req_id(doc, doc.root, "complete")?
+  let complete = doc.as_bool(complete_id) else { fail "report expected boolean complete" }
+  if !complete { fail "report is not complete" }
+  let target = req_str(doc, doc.root, "target")?
+  if !token_ok(target) { fail "report has invalid target" }
+  let compiler = binding_from(doc, req_obj(doc, doc.root, "compiler")?)?
+  let binary = binding_from(doc, req_obj(doc, doc.root, "binary")?)?
+  let sources = bindings_from(doc, req_arr(doc, doc.root, "sources")?)?
+  if sources.len() == 0usize { fail "report has no sources" }
+  let inputs = bindings_from(doc, req_arr(doc, doc.root, "inputs")?)?
+  var source_paths: List[String] = List.empty()
+  for b in sources { (inout source_paths).push(b.path) }
+  if has_duplicate_paths(source_paths) { fail "report has duplicate source paths" }
+  var input_paths: List[String] = List.empty()
+  for b in inputs { (inout input_paths).push(b.path) }
+  if has_duplicate_paths(input_paths) { fail "report has duplicate input paths" }
+  var run_id = ""
+  var observed = -1
+  var has_run = false
+  let run_node_id = req_id(doc, doc.root, "run")?
+  let run_kind = doc.nodes[to_usize(run_node_id)].kind
+  if run_kind == J_OBJ {
+    run_id = req_str(doc, run_node_id, "id")?
+    if !token_ok(run_id) { fail "report has invalid run id" }
+    observed = req_int(doc, run_node_id, "observed_allocations")?
+    if observed < 0 { fail "report has negative observed_allocations" }
+    has_run = true
+  } else if run_kind != J_NULL { fail "report run must be an object or null" }
+  var properties: List[Property] = List.empty()
+  var seen_ids: Map[String, Bool] = Map.empty()
+  let props_id = req_arr(doc, doc.root, "properties")?
+  let props_node = doc.nodes[to_usize(props_id)]
+  for item in props_node.items {
+    if doc.nodes[to_usize(item)].kind != J_OBJ { fail "report property must be an object" }
+    let id = req_str(doc, item, "id")?
+    if !token_ok(id) { fail "report has invalid property id" }
+    if seen_ids.contains(id) { fail "report has duplicate property id " + id }
+    (inout seen_ids).set(id, true)
+    let basis_text = req_str(doc, item, "basis")?
+    let basis = parse_basis(basis_text) else { fail "report property " + id + " has unknown basis " + basis_text }
+    let status_text = req_str(doc, item, "status")?
+    let status = parse_status(status_text) else { fail "report property " + id + " has unknown status " + status_text }
+    let run = req_str(doc, item, "run")?
+    if !run.is_empty() && !token_ok(run) { fail "report property " + id + " has invalid run" }
+    let property = Property(id: id, basis: basis, status: status, run: run)
+    if !valid_property(property, run_id, has_run) { fail "report property " + id + " overclaims its basis/status" }
+    (inout properties).push(property)
+  }
+  if properties.len() == 0usize { fail "report has no properties" }
+  let digest = req_str(doc, doc.root, "report_sha256")?
+  if !is_hex64(digest) { fail "report has malformed report_sha256" }
+  Evidence(target: target, compiler: compiler, binary: binary, sources: sources, inputs: inputs, run_id: run_id, observed: observed, has_run: has_run, properties: properties, report_sha256: digest)
+}
+
+fn print_stale(ref o: CheckOpts, reason: String) io -> Unit {
+  if o.json {
+    println("{\"schema\": " + quote(SCHEMA) + ", \"verdict\": \"stale\", \"reason\": " + quote(reason) + "}")
+  } else {
+    eprintln("evidence stale: " + reason)
+  }
+}
+
+fn binding_stale(kind: String, ref expected: Binding) io -> String {
+  match hash_file(expected.path) {
+    .ok(actual) {
+      if actual.sha256 == expected.sha256 && actual.size == expected.size { "" } else { kind + " changed: " + expected.path }
+    }
+    .err(e) { kind + " unavailable: " + expected.path + " (" + e + ")" }
+  }
+}
+
+fn check(ref o: CheckOpts) io fails String -> Int {
+  if o.report.is_empty() { fail usage() }
+  if !o.target.is_empty() && !token_ok(o.target) { fail "invalid target " + o.target }
+  if !o.binary.is_empty() { check_path_label(o.binary)? }
+  if !o.compiler.is_empty() { check_path_label(o.compiler)? }
+  let ev = parse_report(o.report)?
+  if ev.report_sha256 != sha256_hex(payload(ev)) {
+    print_stale(o, "report digest mismatch (truncated or edited report)")
+    return 1
+  }
+  if !o.target.is_empty() && o.target != ev.target {
+    print_stale(o, "target mismatch: report is for " + ev.target + ", checked for " + o.target)
+    return 1
+  }
+  if !o.binary.is_empty() && o.binary != ev.binary.path {
+    print_stale(o, "binary mismatch: report binds " + ev.binary.path + ", checked " + o.binary)
+    return 1
+  }
+  if !o.compiler.is_empty() && o.compiler != ev.compiler.path {
+    print_stale(o, "compiler mismatch: report binds " + ev.compiler.path + ", checked " + o.compiler)
+    return 1
+  }
+  let compiler_stale = binding_stale("compiler", ev.compiler)
+  if !compiler_stale.is_empty() { print_stale(o, compiler_stale); return 1 }
+  let binary_stale = binding_stale("binary", ev.binary)
+  if !binary_stale.is_empty() { print_stale(o, binary_stale); return 1 }
+  for item in ev.sources {
+    let stale = binding_stale("source", item)
+    if !stale.is_empty() { print_stale(o, stale); return 1 }
+  }
+  for item in ev.inputs {
+    let stale = binding_stale("linked input", item)
+    if !stale.is_empty() { print_stale(o, stale); return 1 }
+  }
+  var proved = 0usize
+  var measured = 0usize
+  var refuted = 0usize
+  var unknown = 0usize
+  var first_refuted = ""
+  for p in ev.properties {
+    let status = status_name(p.status)
+    if status == "static_proved" { proved += 1usize }
+    else if status == "measured" { measured += 1usize }
+    else if status == "refuted" {
+      refuted += 1usize
+      if first_refuted.is_empty() { first_refuted = p.id }
+    }
+    else { unknown += 1usize }
+  }
+  if refuted > 0usize {
+    print_stale(o, "property refuted: " + first_refuted)
+    return 1
+  }
+  let total = ev.properties.len()
+  if o.json {
+    println("{\"schema\": " + quote(SCHEMA) + ", \"verdict\": \"ok\", \"target\": " + quote(ev.target) + ", \"binary\": " + quote(ev.binary.path) + ", \"binary_sha256\": " + quote(ev.binary.sha256) + ", \"properties\": " + "{total}" + ", \"static_proved\": " + "{proved}" + ", \"measured\": " + "{measured}" + ", \"refuted\": " + "{refuted}" + ", \"unknown\": " + "{unknown}" + "}")
+  } else {
+    println("evidence ok")
+    println("target " + ev.target)
+    println("binary " + ev.binary.path + " sha256:" + ev.binary.sha256)
+    println("properties {total} static_proved={proved} measured={measured} refuted={refuted} unknown={unknown}")
+    if ev.has_run {
+      println("run " + ev.run_id + " observed_allocations={ev.observed} (measured on that run only)")
+    }
+  }
+  0
+}
+
+fn wants_json(ref argv: List[String]) -> Bool {
+  for arg in argv {
+    if arg == "--json" { return true }
+  }
+  false
+}
+
+fn dispatch(inout argv: List[String]) io fails String -> Int {
+  if argv.len() < 2usize { fail usage() }
+  let mode = argv[1]
+  if mode == "-h" || mode == "--help" { println(usage()); return 0 }
+  if mode == "record" {
+    let o = record_options(inout argv)?
+    return record(o)?
+  }
+  if mode == "check" {
+    let o = check_options(inout argv)?
+    return check(o)?
+  }
+  fail usage()
+}
+
+fn main() io {
+  var argv = args()
+  let json = wants_json(argv)
+  match dispatch(inout argv) {
+    .ok(code) { exit(to_i32(code)) }
+    .err(e) {
+      if json {
+        println("{\"schema\": " + quote(SCHEMA) + ", \"verdict\": \"invalid\", \"reason\": " + quote(e) + "}")
+      } else {
+        eprintln("evidence invalid: " + e)
+      }
+      exit(2)
+    }
+  }
+}
+
+test "evidence separates a measured zero-allocation run from static proof" {
+  let measured = Property(id: "alloc-zero", basis: Basis.Measured, status: Status.Measured, run: "run-1")
+  assert valid_property(measured, "run-1", true)
+  assert !valid_property(measured, "run-1", false)
+  let overclaim = Property(id: "alloc-proof", basis: Basis.Measured, status: Status.StaticProved, run: "")
+  assert !valid_property(overclaim, "run-1", true)
+  let proved = Property(id: "no-unsafe", basis: Basis.Static, status: Status.StaticProved, run: "")
+  assert valid_property(proved, "", false)
+  let stray_run = Property(id: "no-unsafe-run", basis: Basis.Static, status: Status.StaticProved, run: "run-1")
+  assert !valid_property(stray_run, "run-1", true)
+}
+
+test "evidence labels resist payload separators and sha256 matches a known vector" {
+  assert token_ok("x86_64-linux")
+  assert token_ok("test-zero-alloc")
+  assert !token_ok("a b")
+  assert path_ok("src/main.swt")
+  assert !path_ok("a|b")
+  assert !path_ok("a\nb")
+  assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  assert is_hex64(sha256_hex("abc"))
+  assert !is_hex64("xyz")
+}

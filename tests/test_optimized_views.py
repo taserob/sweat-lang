@@ -749,6 +749,53 @@ fn distinct_length(s: ArgView, t: ArgView) -> Int {
   for i in s.size { v += (i + 2) % t.size }
   v
 }
+@inline(never)
+fn initial_value(x: Int) -> Int { x }
+@inline(never)
+fn local_scan(s: ArgView, mode: Int) -> Int {
+  var total = initial_value(3)
+  match mode {
+    0 {
+      let n = s.size
+      var j
+      while j < n { total += s[j]; j++ }
+    }
+    _ {
+      for _ in 2 {
+        var j = 1
+        while j < s.size { total += s[j - 1]; j++ }
+      }
+    }
+  }
+  total
+}
+@inline(never)
+fn owned_scan(s: String, seed: Int) -> Int {
+  var total = seed
+  var j = 0usize
+  while j < s.len() {
+    total += to_int(s.byte_at(j))
+    j++
+  }
+  total
+}
+@inline(never)
+fn saved_then_shrunk(s: String) -> Int {
+  let n = s.len()
+  s = "ab"
+  var total
+  for j in n { total += to_int(s.byte_at(j)) }
+  total
+}
+@inline(never)
+fn reset_counter(s: ArgView) -> Int {
+  var total = initial_value(0)
+  var j
+  while j < s.size { total += s[j]; j++ }
+  j = -1
+  while j < s.size { total += s[j] * 2; j++ }
+  total
+}
 struct MyView { text: String; start: USize; count: USize }
 impl MyView { pub fn index(ref self, i: Int) -> Int { if i < 0 || i >= to_int(self.count) { panic("MyView index out of bounds") }; to_int(self.text.byte_at(self.start + to_usize(i))) } }
 @inline(never) fn custom_view(ref v: MyView, i: Int) -> Int { v.index(i) }
@@ -860,6 +907,9 @@ fn main() io {
     85 { println("{guarded_foreign(av, av.subslice(0usize, 2usize), to_usize(i), u)}") }
     86 { println("{guarded_windows(av, i, to_int(u), 7)}") }
     87 { println("{guarded_prefix(av, i, to_int(u))}") }
+    88 { println("{local_scan(av, 0)} {local_scan(av, 1)} {owned_scan(av.to_string(), i)}") }
+    89 { println("{saved_then_shrunk(av.to_string())}") }
+    90 { println("{reset_counter(av)}") }
     _ { println("ok") }
   }
 }
@@ -974,7 +1024,7 @@ def check_instructions(exe, simd):
                  "scalar_scan", "guarded_reads", "guarded_offsets", "guarded_unsigned", "square_sum",
                  "guarded_previous", "guarded_unsigned_previous", "byte_neighbors", "repeated_read", "byte_quotient",
                  "wrapped_offset", "wrapped_pair", "changed_counter", "distinct_length",
-                 "weak_floor", "countdown_view", "other_length", "early_length"):
+                 "weak_floor", "countdown_view", "other_length", "early_length", "local_scan", "owned_scan"):
         body = re.search(rf"^[\da-f]+ <\S*{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)",
                          disasm.stdout, flags=re.M | re.S)
         assert body, name
@@ -992,7 +1042,10 @@ def check_instructions(exe, simd):
             assert slots == [], (name, slots, body[1])
         elif name in ("countdown_view", "distinct_length"):
             assert slots and all(body[1].count(f"{slot}(%rbp)") >= 2 for slot in slots), (name, slots, body[1])
-        if name.endswith("_count"):
+        if name in ("local_scan", "owned_scan"):
+            assert ("psadbw" in body[1]) == simd, (name, body[1])
+            assert "5index_" not in body[1] and "byte_at" not in body[1], body[1]
+        elif name.endswith("_count"):
             assert ("psadbw" in body[1]) == simd, (name, simd, body[1])
             if simd:
                 assert ("pandn" in body[1]) == (name != "unsigned_count"), (name, body[1])
@@ -1020,11 +1073,15 @@ def check_instructions(exe, simd):
             # One left byte, two independent right checks, no speculative read.
             assert body[1].count("movzb") == 1 and len(re.findall(r"\bjae\b", body[1])) == 3, body[1]
         elif name == "guarded_prefix" and simd:
-            # Vectorized prefix-match fast path (SSE2 pcmpeqb/pmovmskb/bsf)
-            # with scalar fallback preserving checked additions and both bounds.
-            assert "pcmpeqb" in body[1] and "pmovmskb" in body[1] and "bsf" in body[1], body[1]
-            bounds = re.findall(r"\bcmp\s+-0x8\(%rbp\),%r\w+\n[^\n]*\bjae\b", body[1])
-            assert len(bounds) == 2, body[1]
+            # The vector path checks start+n against the actual length;
+            # split+n is already guarded by that receiver's size. Scalar
+            # replay must still check both additions and both subscripts.
+            entry, sep, tail = body[1].partition("bsf")
+            assert sep and "pcmpeqb" in entry and "pmovmskb" in entry, body[1]
+            bounds = r"\bcmp\s+-0x8\(%rbp\),%r\w+\n[^\n]*\bjae\b"
+            assert len(re.findall(bounds, entry)) == 1, entry
+            assert len(re.findall(bounds, tail)) == 2, tail
+            assert len(re.findall(r"\badd\s+[^\n]+\n[^\n]*\bjo\b", tail)) == 2, tail
         elif name in ("guarded_offsets", "guarded_unsigned", "guarded_header", "guarded_foreign",
                       "guarded_windows", "guarded_prefix"):
             # Two additions, two short-circuit guards and both byte bounds.
@@ -1150,6 +1207,18 @@ def main():
             if mi in (0, 3):
                 check_instructions(exe, "--no-simd" not in flags)
             check_loops(exe)
+            for text in ("", "x", "ab" * 8, "xé" * 45):
+                data = text.encode()
+                got = execute(exe, 88, -17, 0, text)
+                want = f"{3 + sum(data)} {3 + 2 * sum(data[:-1])} {sum(data) - 17}\n"
+                assert (got.returncode, got.stdout, got.stderr) == (0, want, ""), got
+            trap(exe, 88, imax - 97 * 16, 0, "integer overflow",
+                 [("owned_scan", sp, line_of("    total += to_int(s.byte_at(j))")), ("main", sp, mainline(88))], "a" * 64)
+            trap(exe, 89, 0, 0, "String.byte_at out of bounds",
+                 [("byte_at", core, None), ("saved_then_shrunk", sp, line_of("for j in n { total +=")), ("main", sp, mainline(89))])
+            trap(exe, 90, 0, 0, "ArgView.byte_at out of bounds",
+                 [("byte_at", env, None), ("index", env, None),
+                  ("reset_counter", sp, line_of("total += s[j] * 2")), ("main", sp, mainline(90))])
             for m, i, u, w in [(0, 0, 0, "100 102 297 101 99 99 101"), (1, 0, 0, "2990087"),
                     (2, 0, 0, "836 798 7"), (2, 1, 0, "836 798 6"), (3, 0, 0, "101003"),
                     (4, 0, 0, "0"), (5, 0, 0, "101 0"), (6, 0, 0, "10028"), (11, 0, 99, "0"),

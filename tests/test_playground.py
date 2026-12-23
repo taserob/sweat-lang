@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -180,6 +181,27 @@ assert.equal(source.slice(edit.start.byte, edit.end.byte), "cout");
 assert.equal(edit.new_text, "count");
 assert.equal(runMode("check", source.replace("cout", edit.new_text)).rc, 0);
 
+// The browser checks the same independence rules, then emits scalar Wasm.
+const loop = `use std.io (println)
+fn main() io {
+  let src: [I64; 3] = [1i64, 2i64, 3i64]
+  var dst: [I64; 3] = [0i64; 3]
+  par simd for i in 0usize..3usize {
+    dst[i] = src[i]
+  }
+  println("{dst[0]} {dst[1]} {dst[2]}")
+}
+`;
+const dependent = runMode("compile", loop.replace("= src[i]", "= dst[i]"));
+assert.ok(dependent.rc > 0);
+assert.equal(dependent.wasm.length, 0);
+assert.ok(dependent.diag.trim().split("\n").some(line => JSON.parse(line).code === "E0661"), dependent.diag);
+const independent = runMode("compile", loop);
+assert.equal(independent.rc, 0, independent.diag);
+const loopExec = execWasiCapture(independent.wasm);
+assert.equal(loopExec.status, 0, loopExec.stderr);
+assert.equal(loopExec.stdout, "1 2 3\n");
+
 console.log(JSON.stringify({
   compiler_bytes: bytes.length,
   hello_wasm_bytes: helloRes.wasm.length,
@@ -208,8 +230,14 @@ def main() -> int:
         if build.returncode != 0:
             return build.returncode
 
-        staged = BUILD_SCRIPT.parent / ".stage" / "src" / "mem.swt"
-        assert staged.samefile(REPO_ROOT / "compiler/src/mem.swt")
+        staging = runpy.run_path(str(BUILD_SCRIPT))
+        staging["stage_sources"](Path(td))
+        for key, base in (("COMPILER_MODULES", REPO_ROOT / "compiler/src"),
+                          ("SHIM_MODULES", BUILD_SCRIPT.parent / "src")):
+            for module in staging[key]:
+                staged = Path(td) / "src" / f"{module}.swt"
+                assert not staged.is_symlink()
+                assert staged.read_bytes() == (base / staged.name).read_bytes()
         run = subprocess.run(
             [node, "--no-warnings", "-e", NODE_DRIVER, str(wasm_out), str(user_out)],
             capture_output=True,

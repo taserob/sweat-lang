@@ -5,6 +5,11 @@ Tree-sitter grammar and editor queries (`highlights.scm`, `locals.scm`, `folds.s
 ## Generating the Parser
 
 Tested with Tree-sitter CLI **0.26.9** (generated parser ABI 15).
+Generate the parser before pointing an editor at a fresh checkout. The
+grammar depends on the checked-in `src/scanner.c` for statement boundaries,
+contextual keywords and multiline literals. Tree-sitter generates
+`src/parser.c` and the headers locally. Editors compile both C files.
+The Sweat compiler uses its own parser.
 
 ```bash
 cd editors/tree-sitter-sweat

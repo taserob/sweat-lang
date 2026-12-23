@@ -10,7 +10,8 @@ import zipfile
 from unittest.mock import patch
 
 import sdk_parity
-from sdk_parity import ROOT, HOSTS, catalog, check_archive, check_binaries, commands, compare, native
+from repack_macos_sdk import repack
+from sdk_parity import ROOT, HOSTS, catalog, check_archive, check_binaries, commands, compare, native, source_files
 
 
 def header(host):
@@ -39,6 +40,61 @@ def header(host):
 
 
 class Parity(unittest.TestCase):
+    def test_preview_executables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for host in ("linux-x86_64", "linux-aarch64"):
+                name = "test-" + host
+                tools = [(cmd, header(host) + cmd.encode()) for cmd in ("sweat", "sweat-install")]
+                hashes = {cmd: sha256(data).digest() for cmd, data in tools}
+                def write(entries):
+                    with tarfile.open(Path(tmp, name + ".tar.gz"), "w:gz") as archive:
+                        for cmd, data in entries:
+                            entry = tarfile.TarInfo(name + "/bin/" + cmd)
+                            entry.mode = 0o755
+                            entry.size = len(data)
+                            archive.addfile(entry, io.BytesIO(data))
+                write(tools)
+                sdk_parity.check_preview(Path(tmp), name, hashes)
+                for entries in (tools[:1], tools + tools[:1],
+                                [("sweat", b"stale"), tools[1]],
+                                [tools[0], ("sweat-install", b"stale")]):
+                    write(entries)
+                    with self.assertRaises(ValueError):
+                        sdk_parity.check_preview(Path(tmp), name, hashes)
+
+    def test_macos_repack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "test-macos-aarch64"
+            bins = root / "bin"
+            bins.mkdir(parents=True)
+            tool = bins / "sweat"
+            tool.write_bytes(header("macos-aarch64"))
+            tool.chmod(0o755)
+            (root / "LICENSE").write_bytes(b"MIT")
+            src = Path(tmp) / (root.name + ".tar.gz")
+            out = Path(tmp) / "signed" / src.name
+            out.parent.mkdir()
+            with tarfile.open(src, "w:gz") as archive:
+                archive.add(root, arcname=root.name)
+            tool.write_bytes(tool.read_bytes() + b"fixture signature")
+            extra = bins / "extra"
+            extra.touch()
+            with self.assertRaises(ValueError):
+                repack(src, bins, out)
+            self.assertFalse(out.exists())
+            extra.unlink()
+            repack(src, bins, out)
+            with tarfile.open(out) as archive:
+                self.assertEqual(archive.extractfile(root.name + "/LICENSE").read(), b"MIT")
+                self.assertEqual(archive.extractfile(root.name + "/bin/sweat").read(), tool.read_bytes())
+            with self.assertRaises(FileExistsError):
+                repack(src, bins, out)
+            out.unlink()
+            tool.rename(extra)
+            with self.assertRaises(ValueError):
+                repack(src, bins, out)
+            self.assertFalse(out.exists())
+
     def test_development_inventory(self):
         expected = set(catalog())
         for host in HOSTS:
@@ -116,6 +172,62 @@ class Parity(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             check_archive(Path(tmp), "test", host, ["sweat"], source)
+
+    def test_archive_rejects_symlinks_and_traversal(self):
+        manifest = (ROOT / "docs/agent/mcp.json").read_bytes()
+        source = {"docs/agent/mcp.json": sha256(manifest).digest(), "LICENSE": sha256(b"MIT").digest(),
+                  "../evil": sha256(b"evil").digest()}
+        with tempfile.TemporaryDirectory() as tmp:
+            host = "linux-x86_64"
+            prefix = "test-" + host + "-sdk"
+            # A tar symlink is not a regular file, on either side of the archive.
+            with tarfile.open(Path(tmp, prefix + ".tar.gz"), "w:gz") as package:
+                for path, data in [(prefix + "/bin/sweat", header(host)),
+                                   (prefix + "/docs/agent/mcp.json", manifest),
+                                   (prefix + "/LICENSE", b"MIT")]:
+                    entry = tarfile.TarInfo(path)
+                    entry.size = len(data)
+                    entry.mode = 0o755
+                    package.addfile(entry, io.BytesIO(data))
+                link = tarfile.TarInfo(prefix + "/../evil")
+                link.type = tarfile.SYMTYPE
+                link.linkname = "/etc/passwd"
+                package.addfile(link)
+            with self.assertRaises(ValueError):
+                check_archive(Path(tmp), "test", host, ["sweat"], source)
+            # A regular-file entry whose name traverses out of the SDK root is
+            # rejected even when the (crafted) source inventory contains it.
+            with tarfile.open(Path(tmp, prefix + ".tar.gz"), "w:gz") as package:
+                for path, data in [(prefix + "/bin/sweat", header(host)),
+                                   (prefix + "/docs/agent/mcp.json", manifest),
+                                   (prefix + "/LICENSE", b"MIT"),
+                                   (prefix + "/../evil", b"evil")]:
+                    entry = tarfile.TarInfo(path)
+                    entry.size = len(data)
+                    entry.mode = 0o755
+                    package.addfile(entry, io.BytesIO(data))
+            with self.assertRaises(ValueError):
+                check_archive(Path(tmp), "test", host, ["sweat"], source)
+            # The source archive itself must not carry traversal names.
+            with tarfile.open(Path(tmp, "test-source.tar.gz"), "w:gz") as package:
+                entry = tarfile.TarInfo("test/../evil")
+                entry.size = 4
+                package.addfile(entry, io.BytesIO(b"evil"))
+            with self.assertRaises(ValueError):
+                source_files(Path(tmp), "test")
+            # A Windows ZIP symlink entry is rejected by its mode bits.
+            windows_prefix = "test-windows-x64"
+            with zipfile.ZipFile(Path(tmp, windows_prefix + ".zip"), "w") as package:
+                for path, data in [(windows_prefix + "/bin/sweat.exe", header("windows-x64")),
+                                   (windows_prefix + "/docs/agent/mcp.json", manifest),
+                                   (windows_prefix + "/LICENSE", b"MIT")]:
+                    package.writestr(path, data)
+                info = zipfile.ZipInfo(windows_prefix + "/link")
+                info.create_system = 3
+                info.external_attr = 0o120777 << 16
+                package.writestr(info, "/etc/passwd")
+            with self.assertRaises(ValueError):
+                check_archive(Path(tmp), "test", "windows-x64", ["sweat"], source)
 
 
 if __name__ == "__main__":

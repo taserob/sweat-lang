@@ -1,0 +1,872 @@
+module sweat_ui.windows_ime
+
+use std.math (is_finite, round)
+use std.rt (f64_to_int, to_i32, to_u32, to_u8)
+use std.unicode (decode_str_at, is_valid_utf8_str)
+use sweat_ui.edit (Document, EditView, ImeComposition, ImeRect, ime_rect_zero, document_empty, limits_multi, new_view, new_composition)
+use sweat_ui.edit_ime (
+  ime_start, ime_update, ime_commit, ime_cancel, ime_select_candidate,
+  ime_rect_below_caret, utf16_units_to_utf8, utf8_to_utf16_units, tsf_selection_bytes
+)
+
+/* SWT-078 Windows IME binding layer over sweat_ui.edit_ime.
+ *
+ * This module is the pure, portable half of the Windows binding: the
+ * lifecycle state machine (begin -> attach document -> focus -> shutdown),
+ * focus ownership by window token, candidate-window rectangle geometry in
+ * physical screen pixels (IMM CANDIDATEFORM / COMPOSITIONFORM shaping and
+ * the TSF client-rectangle model), a bounded UTF-16LE byte codec, and the
+ * composition/candidate mapping a Windows host feeds. It performs no FFI
+ * and no unsafe operations, and is unit-tested on every host.
+ *
+ * The native half lives in sweat_ui.windows_ime_native: a real IMM32
+ * binding (imm32.dll loaded dynamically through std.win32) that turns
+ * WM_IME_STARTCOMPOSITION / WM_IME_COMPOSITION / WM_IME_ENDCOMPOSITION /
+ * WM_IME_NOTIFY messages into the calls below. IMM32 is compiled only
+ * under `@cfg(all(feature = "wime_native", target_os = "windows"))` and
+ * only binds at runtime when the host passes opt_in = true; every other
+ * build reports ERR_NATIVE_UNAVAILABLE honestly (see WINDOWS_IME.md).
+ *
+ * TSF note (no claim): TSF text services deliver the same model this
+ * module consumes -- a composition string with a UTF-16 selection
+ * (ITfContextComposition / TS_SEL) and a candidate list anchored at a
+ * text rectangle (ITfCandidateListUIElementBehavior) -- but a TSF sink
+ * requires live COM objects with vtables (ITfTextEditSink and friends),
+ * which this runtime cannot yet host and verify. The update/commit
+ * shapes here (counted UTF-16 units plus selection endpoints) match
+ * both APIs, so a future TSF sink feeds the same functions; nothing in
+ * this file calls TSF. */
+
+// ---------- stages and errors ----------
+
+pub const WIME_STAGE_UNINITIALIZED: U32 = 0u32
+pub const WIME_STAGE_THREAD_READY: U32 = 1u32
+pub const WIME_STAGE_DOCUMENT_READY: U32 = 2u32
+pub const WIME_STAGE_FOCUSED: U32 = 3u32
+pub const WIME_STAGE_RELEASED: U32 = 4u32
+
+pub const WIME_OK: U32 = 0u32
+pub const WIME_ERR_NOT_INITIALIZED: U32 = 1u32
+pub const WIME_ERR_BAD_STAGE: U32 = 2u32
+pub const WIME_ERR_RELEASED: U32 = 3u32
+pub const WIME_ERR_WRONG_WINDOW: U32 = 4u32
+pub const WIME_ERR_NOT_FOCUSED: U32 = 5u32
+pub const WIME_ERR_INVALID_UTF16: U32 = 6u32
+pub const WIME_ERR_INVALID_SELECTION: U32 = 7u32
+pub const WIME_ERR_NO_COMPOSITION: U32 = 8u32
+pub const WIME_ERR_CANDIDATE_RANGE: U32 = 9u32
+pub const WIME_ERR_NATIVE_DISABLED: U32 = 10u32
+pub const WIME_ERR_INVALID_ARG: U32 = 11u32
+pub const WIME_ERR_TOO_LARGE: U32 = 12u32
+pub const WIME_ERR_PAYLOAD_REJECTED: U32 = 13u32
+pub const WIME_ERR_COMMIT_REJECTED: U32 = 14u32
+pub const WIME_ERR_NO_CANDIDATE_RECT: U32 = 15u32
+pub const WIME_ERR_NATIVE_UNAVAILABLE: U32 = 16u32
+pub const WIME_ERR_NATIVE_CALL: U32 = 17u32
+
+/* Bounds. A composition is at most WIME_MAX_UNITS UTF-16 code units
+ * (the edit_ime preedit cap is 4096 UTF-8 bytes; IME strings are short)
+ * and a candidate list at most WIME_MAX_CANDIDATES bounded strings. */
+pub const WIME_MAX_UNITS: USize = 4096usize
+pub const WIME_MAX_CANDIDATES: USize = 64usize
+pub const WIME_MAX_CANDIDATE_BYTES: USize = 1024usize
+pub const WIME_DEFAULT_CAND_W: F64 = 200.0
+pub const WIME_DEFAULT_CAND_H: F64 = 28.0
+
+// ---------- Win32 IME message / flag constants (imm.h, winuser.h) ----------
+
+pub const WIME_MSG_STARTCOMPOSITION: U32 = 0x010du32
+pub const WIME_MSG_ENDCOMPOSITION: U32 = 0x010eu32
+pub const WIME_MSG_COMPOSITION: U32 = 0x010fu32
+pub const WIME_MSG_SETCONTEXT: U32 = 0x0281u32
+pub const WIME_MSG_NOTIFY: U32 = 0x0282u32
+pub const WIME_MSG_CONTROL: U32 = 0x0283u32
+pub const WIME_MSG_COMPOSITIONFULL: U32 = 0x0284u32
+
+pub const WIME_GCS_COMPSTR: U32 = 0x0008u32
+pub const WIME_GCS_CURSORPOS: U32 = 0x0080u32
+pub const WIME_GCS_RESULTSTR: U32 = 0x0800u32
+
+pub const WIME_CFS_RECT: U32 = 0x0001u32
+pub const WIME_CFS_POINT: U32 = 0x0002u32
+pub const WIME_CFS_FORCE_POSITION: U32 = 0x0020u32
+pub const WIME_CFS_CANDIDATEPOS: U32 = 0x0040u32
+pub const WIME_CFS_EXCLUDE: U32 = 0x0080u32
+
+pub const WIME_IMN_CHANGECANDIDATE: U32 = 0x0003u32
+pub const WIME_IMN_CLOSECANDIDATE: U32 = 0x0004u32
+pub const WIME_IMN_OPENCANDIDATE: U32 = 0x0005u32
+pub const WIME_IMN_SETCANDIDATEPOS: U32 = 0x0009u32
+pub const WIME_IMN_SETCOMPOSITIONWINDOW: U32 = 0x000bu32
+
+pub fn wime_stage_name(stage: U32) -> String {
+  if stage == WIME_STAGE_THREAD_READY { return "thread_ready" }
+  if stage == WIME_STAGE_DOCUMENT_READY { return "document_ready" }
+  if stage == WIME_STAGE_FOCUSED { return "focused" }
+  if stage == WIME_STAGE_RELEASED { return "released" }
+  "uninitialized"
+}
+
+// ---------- physical rectangles (screen pixels, imm.h RECT) ----------
+
+pub struct WimePhysRect {
+  pub left: I32
+  pub top: I32
+  pub width: I32
+  pub height: I32
+}
+
+pub fn wime_phys_rect_zero() -> WimePhysRect {
+  WimePhysRect(left: 0i32, top: 0i32, width: 0i32, height: 0i32)
+}
+
+fn wime_finite_or(v: F64, fallback: F64) -> F64 {
+  if is_finite(v) { v } else { fallback }
+}
+
+fn wime_sane_scale(scale: F64) -> F64 {
+  if is_finite(scale) && scale > 0.0 { scale } else { 1.0 }
+}
+
+fn wime_clamp_coord(v: F64) -> F64 {
+  if v > 1073741824.0 { 1073741824.0 } else if v < -1073741824.0 { -1073741824.0 } else { v }
+}
+
+/* Logical -> physical pixels with independent edge rounding, matching
+ * sweat_ui.platform_common.uia_bounds so adjacent host rects share edges. */
+fn wime_phys(v: F64) -> I32 {
+  to_i32(f64_to_int(wime_clamp_coord(round(wime_finite_or(v, 0.0)))))
+}
+
+/* Candidate-window rectangle for a caret, in physical screen pixels.
+ * `caret` and the candidate size are logical (window) coordinates;
+ * origin_x/origin_y are the window client origin in the same logical
+ * space. The candidate sits below the caret; when it would cross the
+ * bottom of a valid work area and there is room above the caret, it
+ * flips above. Finally it is clamped inside the work area on each axis
+ * that has a non-degenerate extent. Width/height are capped so a bad
+ * host size can never overflow the I32 RECT fields. */
+pub fn wime_candidate_phys_rect(caret: ImeRect, origin_x: F64, origin_y: F64, scale: F64,
+  cand_w: F64, cand_h: F64, work_left: I32, work_top: I32, work_right: I32, work_bottom: I32) -> WimePhysRect {
+  let s = wime_sane_scale(scale)
+  let ox = wime_finite_or(origin_x, 0.0)
+  let oy = wime_finite_or(origin_y, 0.0)
+  let cw = wime_finite_or(cand_w, WIME_DEFAULT_CAND_W)
+  let ch = wime_finite_or(cand_h, WIME_DEFAULT_CAND_H)
+  var left = wime_phys((ox + caret.x) * s)
+  let right = wime_phys((ox + caret.x + cw) * s)
+  var width = right - left
+  if width < 0i32 { width = 0i32 }
+  if width > 1048576i32 { width = 1048576i32 }
+  let caret_top = wime_phys((oy + caret.y) * s)
+  var top = wime_phys((oy + caret.y + caret.h) * s)
+  let bottom_edge = wime_phys((oy + caret.y + caret.h + ch) * s)
+  var height = bottom_edge - top
+  if height < 0i32 { height = 0i32 }
+  if height > 1048576i32 { height = 1048576i32 }
+  let x_ok = work_right > work_left
+  let y_ok = work_bottom > work_top
+  if y_ok && top + height > work_bottom && caret_top - height >= work_top {
+    top = caret_top - height
+  }
+  if x_ok {
+    if left < work_left { left = work_left }
+    if left > work_right { left = work_right }
+    if width > work_right - left { width = work_right - left }
+    if width < 0i32 { width = 0i32 }
+  }
+  if y_ok {
+    if top < work_top { top = work_top }
+    if top > work_bottom { top = work_bottom }
+    if height > work_bottom - top { height = work_bottom - top }
+    if height < 0i32 { height = 0i32 }
+  }
+  WimePhysRect(left: left, top: top, width: width, height: height)
+}
+
+/* IMM CANDIDATEFORM contents: dwIndex, dwStyle (CFS_POINT |
+ * CFS_CANDIDATEPOS), ptCurrentPos = candidate top-left, rcArea =
+ * candidate rectangle edges. Screen coordinates. */
+pub struct WimeCandidateForm {
+  pub index: U32
+  pub style: U32
+  pub pos_x: I32
+  pub pos_y: I32
+  pub area_left: I32
+  pub area_top: I32
+  pub area_right: I32
+  pub area_bottom: I32
+}
+
+pub fn wime_candidate_form(rect: WimePhysRect, index: U32) -> WimeCandidateForm {
+  var right = rect.left + rect.width
+  if right < rect.left { right = rect.left }
+  var bottom = rect.top + rect.height
+  if bottom < rect.top { bottom = rect.top }
+  WimeCandidateForm(
+    index: index,
+    style: WIME_CFS_POINT | WIME_CFS_CANDIDATEPOS,
+    pos_x: rect.left,
+    pos_y: rect.top,
+    area_left: rect.left,
+    area_top: rect.top,
+    area_right: right,
+    area_bottom: bottom
+  )
+}
+
+/* IMM COMPOSITIONFORM contents: dwStyle CFS_POINT, ptCurrentPos = the
+ * caret anchor point, rcArea = the candidate rectangle edges. */
+pub struct WimeCompositionForm {
+  pub style: U32
+  pub pos_x: I32
+  pub pos_y: I32
+  pub area_left: I32
+  pub area_top: I32
+  pub area_right: I32
+  pub area_bottom: I32
+}
+
+pub fn wime_composition_form(anchor_x: I32, anchor_y: I32, area: WimePhysRect) -> WimeCompositionForm {
+  var right = area.left + area.width
+  if right < area.left { right = area.left }
+  var bottom = area.top + area.height
+  if bottom < area.top { bottom = area.top }
+  WimeCompositionForm(
+    style: WIME_CFS_POINT,
+    pos_x: anchor_x,
+    pos_y: anchor_y,
+    area_left: area.left,
+    area_top: area.top,
+    area_right: right,
+    area_bottom: bottom
+  )
+}
+
+// ---------- UTF-16LE byte codec (counted and NUL-terminated) ----------
+
+pub fn wime_utf16le_to_units(bytes: Bytes) -> Option[List[U32]] {
+  if bytes.len() % 2usize != 0usize { return Option.none }
+  if bytes.len() / 2usize > WIME_MAX_UNITS { return Option.none }
+  var units: List[U32] = List.empty()
+  var i = 0usize
+  while i < bytes.len() {
+    let lo = to_u32(bytes.get(i).unwrap_or(0u8))
+    let hi = to_u32(bytes.get(i + 1usize).unwrap_or(0u8))
+    units.push(lo | (hi << 8u32))
+    i += 2usize
+  }
+  Option.some(units)
+}
+
+/* Counted form: every unit is data (IMM composition strings and TSF
+ * composition strings are counted, not NUL-terminated). An embedded
+ * U+0000 unit is decoded here and rejected later by the composition
+ * validator, which forbids control code points. */
+pub fn wime_utf16le_counted_to_utf8(bytes: Bytes) -> Option[String] {
+  match wime_utf16le_to_units(bytes) {
+    .none { Option.none }
+    .some(units) { utf16_units_to_utf8(units) }
+  }
+}
+
+/* NUL-terminated form (IMM candidate-list strings): decode units up
+ * to the first U+0000. Option.none when no terminator appears within
+ * the bounded buffer or the units are not valid UTF-16. */
+pub fn wime_utf16le_nul_to_utf8(bytes: Bytes) -> Option[String] {
+  if bytes.len() % 2usize != 0usize { return Option.none }
+  if bytes.len() / 2usize > WIME_MAX_UNITS + 1usize { return Option.none }
+  var units: List[U32] = List.empty()
+  var i = 0usize
+  while i < bytes.len() {
+    let lo = to_u32(bytes.get(i).unwrap_or(0u8))
+    let hi = to_u32(bytes.get(i + 1usize).unwrap_or(0u8))
+    let unit = lo | (hi << 8u32)
+    if unit == 0u32 { return utf16_units_to_utf8(units) }
+    units.push(unit)
+    i += 2usize
+  }
+  Option.none
+}
+
+pub fn wime_utf8_to_utf16le(s: String, nul_terminated: Bool) -> Option[Bytes] {
+  match utf8_to_utf16_units(s) {
+    .none { Option.none }
+    .some(units) {
+      if units.len() > WIME_MAX_UNITS { return Option.none }
+      var out = Bytes.empty()
+      var i = 0usize
+      while i < units.len() {
+        let u = units[i]
+        out.push(to_u8(u & 255u32))
+        out.push(to_u8((u >> 8u32) & 255u32))
+        i += 1usize
+      }
+      if nul_terminated {
+        out.push(0u8)
+        out.push(0u8)
+      }
+      Option.some(out)
+    }
+  }
+}
+
+// ---------- lifecycle + focus + composition ----------
+
+pub struct WindowsIme {
+  pub stage: U32
+  pub generation: U32
+  pub hwnd_token: U64
+  pub focused: Bool
+  pub native_bound: Bool
+  pub caret_rect: ImeRect
+  pub origin_x: F64
+  pub origin_y: F64
+  pub scale: F64
+  pub cand_w: F64
+  pub cand_h: F64
+  pub last_rect: WimePhysRect
+  pub has_rect: Bool
+  pub candidates: List[String]
+}
+
+impl WindowsIme {
+  pub fn new() -> WindowsIme {
+    WindowsIme(
+      stage: WIME_STAGE_UNINITIALIZED,
+      generation: 0u32,
+      hwnd_token: 0u64,
+      focused: false,
+      native_bound: false,
+      caret_rect: ime_rect_zero(),
+      origin_x: 0.0,
+      origin_y: 0.0,
+      scale: 1.0,
+      cand_w: WIME_DEFAULT_CAND_W,
+      cand_h: WIME_DEFAULT_CAND_H,
+      last_rect: wime_phys_rect_zero(),
+      has_rect: false,
+      candidates: List.empty()
+    )
+  }
+
+  pub fn stage_name(ref self) -> String { wime_stage_name(self.stage) }
+  pub fn is_focused(ref self) -> Bool { self.focused && self.stage == WIME_STAGE_FOCUSED }
+  pub fn candidate_count(ref self) -> USize { self.candidates.len() }
+
+  fn gate_open(ref self) -> U32 {
+    if self.stage == WIME_STAGE_RELEASED { return WIME_ERR_RELEASED }
+    if self.stage == WIME_STAGE_UNINITIALIZED { return WIME_ERR_NOT_INITIALIZED }
+    WIME_OK
+  }
+
+  fn gate_focused(ref self) -> U32 {
+    let g = self.gate_open()
+    if g != WIME_OK { return g }
+    if self.stage != WIME_STAGE_FOCUSED || !self.focused { return WIME_ERR_NOT_FOCUSED }
+    WIME_OK
+  }
+
+  fn gate_token(ref self, token: U64) -> U32 {
+    let g = self.gate_open()
+    if g != WIME_OK { return g }
+    if token == 0u64 || token != self.hwnd_token { return WIME_ERR_WRONG_WINDOW }
+    WIME_OK
+  }
+
+  /* UNINITIALIZED or RELEASED -> THREAD_READY. Starts a new lifecycle
+   * epoch: generation (the stale-handle discriminator hosts pair with
+   * the window token) increments, skipping 0. */
+  pub fn begin(inout self) -> U32 {
+    if self.stage != WIME_STAGE_UNINITIALIZED && self.stage != WIME_STAGE_RELEASED {
+      return WIME_ERR_BAD_STAGE
+    }
+    self.generation += 1u32
+    if self.generation == 0u32 { self.generation = 1u32 }
+    self.stage = WIME_STAGE_THREAD_READY
+    self.hwnd_token = 0u64
+    self.focused = false
+    self.native_bound = false
+    self.candidates = List.empty()
+    self.has_rect = false
+    self.last_rect = wime_phys_rect_zero()
+    WIME_OK
+  }
+
+  /* THREAD_READY -> DOCUMENT_READY. The token is the host's opaque
+   * window identity (the HWND value on Windows); 0 is never valid. */
+  pub fn attach_document(inout self, hwnd_token: U64) -> U32 {
+    if self.stage == WIME_STAGE_RELEASED { return WIME_ERR_RELEASED }
+    if self.stage == WIME_STAGE_UNINITIALIZED { return WIME_ERR_NOT_INITIALIZED }
+    if self.stage != WIME_STAGE_THREAD_READY { return WIME_ERR_BAD_STAGE }
+    if hwnd_token == 0u64 { return WIME_ERR_INVALID_ARG }
+    self.hwnd_token = hwnd_token
+    self.stage = WIME_STAGE_DOCUMENT_READY
+    WIME_OK
+  }
+
+  /* Recorded by the native loader after imm32.dll bound successfully;
+   * the pure layer itself never claims a native binding. */
+  pub fn set_native_bound(inout self, bound: Bool) -> U32 {
+    let g = self.gate_open()
+    if g != WIME_OK { return g }
+    self.native_bound = bound
+    WIME_OK
+  }
+
+  /* DOCUMENT_READY or FOCUSED (same window) -> FOCUSED. A different
+   * token while focused is rejected as WRONG_WINDOW: the host must
+   * report focus loss for the old window first, so a live composition
+   * is cancelled through focus_lost rather than silently dropped. */
+  pub fn focus_gained(inout self, hwnd_token: U64, caret: ImeRect, origin_x: F64, origin_y: F64, scale: F64) -> U32 {
+    let g = self.gate_token(hwnd_token)
+    if g != WIME_OK { return g }
+    if self.stage != WIME_STAGE_DOCUMENT_READY && self.stage != WIME_STAGE_FOCUSED {
+      return WIME_ERR_BAD_STAGE
+    }
+    self.caret_rect = caret
+    self.origin_x = wime_finite_or(origin_x, 0.0)
+    self.origin_y = wime_finite_or(origin_y, 0.0)
+    self.scale = wime_sane_scale(scale)
+    self.focused = true
+    self.stage = WIME_STAGE_FOCUSED
+    WIME_OK
+  }
+
+  /* Host caret/scroll/DPI updates while attached. Legal in
+   * DOCUMENT_READY too, so the rect is current when focus arrives. */
+  pub fn set_caret_rect(inout self, hwnd_token: U64, caret: ImeRect, origin_x: F64, origin_y: F64, scale: F64) -> U32 {
+    let g = self.gate_token(hwnd_token)
+    if g != WIME_OK { return g }
+    if self.stage != WIME_STAGE_DOCUMENT_READY && self.stage != WIME_STAGE_FOCUSED {
+      return WIME_ERR_BAD_STAGE
+    }
+    self.caret_rect = caret
+    self.origin_x = wime_finite_or(origin_x, 0.0)
+    self.origin_y = wime_finite_or(origin_y, 0.0)
+    self.scale = wime_sane_scale(scale)
+    WIME_OK
+  }
+
+  pub fn set_candidate_size(inout self, hwnd_token: U64, cand_w: F64, cand_h: F64) -> U32 {
+    let g = self.gate_token(hwnd_token)
+    if g != WIME_OK { return g }
+    if is_finite(cand_w) && cand_w > 0.0 { self.cand_w = cand_w }
+    if is_finite(cand_h) && cand_h > 0.0 { self.cand_h = cand_h }
+    WIME_OK
+  }
+
+  /* Recompute and store the physical candidate rectangle from the
+   * stored caret/origin/scale. This is the rect the native layer hands
+   * to ImmSetCandidateWindow / ImmSetCompositionWindow. */
+  pub fn update_candidate_rect(inout self, hwnd_token: U64, work_left: I32, work_top: I32, work_right: I32, work_bottom: I32) -> U32 {
+    let g = self.gate_token(hwnd_token)
+    if g != WIME_OK { return g }
+    if self.stage != WIME_STAGE_DOCUMENT_READY && self.stage != WIME_STAGE_FOCUSED {
+      return WIME_ERR_BAD_STAGE
+    }
+    self.last_rect = wime_candidate_phys_rect(
+      self.caret_rect, self.origin_x, self.origin_y, self.scale,
+      self.cand_w, self.cand_h, work_left, work_top, work_right, work_bottom
+    )
+    self.has_rect = true
+    WIME_OK
+  }
+
+  pub fn candidate_form(ref self, index: U32) -> Option[WimeCandidateForm] {
+    if !self.has_rect { return Option.none }
+    Option.some(wime_candidate_form(self.last_rect, index))
+  }
+
+  pub fn composition_form(ref self) -> Option[WimeCompositionForm] {
+    if !self.has_rect { return Option.none }
+    Option.some(wime_composition_form(self.last_rect.left, self.last_rect.top, self.last_rect))
+  }
+
+  /* Focus loss cancels any active composition (edit_ime semantics:
+   * document, selection and version untouched), clears candidates,
+   * and returns to DOCUMENT_READY. Idempotent for the same token. */
+  pub fn focus_lost(inout self, inout comp: ImeComposition, hwnd_token: U64) -> U32 {
+    let g = self.gate_token(hwnd_token)
+    if g != WIME_OK { return g }
+    if self.stage != WIME_STAGE_DOCUMENT_READY && self.stage != WIME_STAGE_FOCUSED {
+      return WIME_ERR_BAD_STAGE
+    }
+    ime_cancel(inout comp)
+    self.candidates = List.empty()
+    self.focused = false
+    self.stage = WIME_STAGE_DOCUMENT_READY
+    WIME_OK
+  }
+
+  /* Terminal until begin() starts a new epoch. Idempotent; cancels
+   * any active composition and drops the native-binding claim. */
+  pub fn shutdown(inout self, inout comp: ImeComposition) -> U32 {
+    ime_cancel(inout comp)
+    self.candidates = List.empty()
+    self.focused = false
+    self.native_bound = false
+    self.stage = WIME_STAGE_RELEASED
+    WIME_OK
+  }
+
+  fn logical_candidate_rect(ref self) -> ImeRect {
+    ime_rect_below_caret(self.caret_rect.x, self.caret_rect.y, self.caret_rect.h, self.cand_w, self.cand_h)
+  }
+
+  /* Begin (or restart) a composition over the current selection.
+   * Restarting discards the previous preedit, matching
+   * edit_ime.ime_start. */
+  pub fn composition_begin(inout self, ref doc: Document, ref view: EditView, inout comp: ImeComposition) -> U32 {
+    let g = self.gate_focused()
+    if g != WIME_OK { return g }
+    let _ = ime_start(ref doc, ref view, inout comp, self.logical_candidate_rect())
+    WIME_OK
+  }
+
+  /* Counted UTF-16 units + UTF-16 selection endpoints -> preedit.
+   * The active caret is the selection end (TSF TS_SEL natural order;
+   * IMM reports a cursor position, which hosts pass as start == end).
+   * Any rejection leaves the previous preedit untouched. */
+  pub fn composition_update_units(inout self, inout comp: ImeComposition, units: List[U32], sel_start_u16: USize, sel_end_u16: USize) -> U32 {
+    let g = self.gate_focused()
+    if g != WIME_OK { return g }
+    if !comp.active { return WIME_ERR_NO_COMPOSITION }
+    if units.len() > WIME_MAX_UNITS { return WIME_ERR_TOO_LARGE }
+    let text = utf16_units_to_utf8(units) else { return WIME_ERR_INVALID_UTF16 }
+    if sel_end_u16 < sel_start_u16 { return WIME_ERR_INVALID_SELECTION }
+    let pair = tsf_selection_bytes(text, sel_start_u16, sel_end_u16) else { return WIME_ERR_INVALID_SELECTION }
+    if cells_reject(text) { return WIME_ERR_PAYLOAD_REJECTED }
+    if !ime_update(inout comp, text, pair.1) { return WIME_ERR_PAYLOAD_REJECTED }
+    WIME_OK
+  }
+
+  pub fn composition_update_bytes(inout self, inout comp: ImeComposition, bytes: Bytes, sel_start_u16: USize, sel_end_u16: USize) -> U32 {
+    let g = self.gate_focused()
+    if g != WIME_OK { return g }
+    if !comp.active { return WIME_ERR_NO_COMPOSITION }
+    if bytes.len() / 2usize > WIME_MAX_UNITS && bytes.len() % 2usize == 0usize { return WIME_ERR_TOO_LARGE }
+    match wime_utf16le_to_units(bytes) {
+      .none { WIME_ERR_INVALID_UTF16 }
+      .some(units) { self.composition_update_units(inout comp, units, sel_start_u16, sel_end_u16) }
+    }
+  }
+
+  /* Commit the active preedit as one undo step. Candidates clear on
+   * any commit attempt against a live composition; an empty preedit
+   * or a stale document version is COMMIT_REJECTED with the document
+   * untouched (edit_ime.ime_commit semantics). */
+  pub fn composition_commit(inout self, inout doc: Document, inout view: EditView, inout comp: ImeComposition) -> U32 {
+    let g = self.gate_focused()
+    if g != WIME_OK { return g }
+    if !comp.active { return WIME_ERR_NO_COMPOSITION }
+    let ok = ime_commit(inout doc, inout view, inout comp)
+    self.candidates = List.empty()
+    if ok { WIME_OK } else { WIME_ERR_COMMIT_REJECTED }
+  }
+
+  /* IMM GCS_RESULTSTR / TSF finalized composition: counted units are
+   * the final text. Starts a composition first when none is active
+   * (a result string can arrive without a prior COMPSTR update),
+   * then commits it as one undo step. */
+  pub fn commit_text_units(inout self, inout doc: Document, inout view: EditView, inout comp: ImeComposition, units: List[U32]) -> U32 {
+    let g = self.gate_focused()
+    if g != WIME_OK { return g }
+    if units.len() > WIME_MAX_UNITS { return WIME_ERR_TOO_LARGE }
+    let text = utf16_units_to_utf8(units) else { return WIME_ERR_INVALID_UTF16 }
+    if cells_reject(text) { return WIME_ERR_PAYLOAD_REJECTED }
+    if !comp.active {
+      let _ = ime_start(ref doc, ref view, inout comp, self.logical_candidate_rect())
+    }
+    if !ime_update(inout comp, text, text.len()) { return WIME_ERR_PAYLOAD_REJECTED }
+    self.composition_commit(inout doc, inout view, inout comp)
+  }
+
+  pub fn commit_text_bytes(inout self, inout doc: Document, inout view: EditView, inout comp: ImeComposition, bytes: Bytes) -> U32 {
+    match wime_utf16le_to_units(bytes) {
+      .none { WIME_ERR_INVALID_UTF16 }
+      .some(units) { self.commit_text_units(inout doc, inout view, inout comp, units) }
+    }
+  }
+
+  /* Cancel without stage/focus demands (shutdown and focus-loss
+   * paths share this); also clears the candidate list. */
+  pub fn composition_cancel(inout self, inout comp: ImeComposition) -> U32 {
+    let g = self.gate_open()
+    if g != WIME_OK { return g }
+    ime_cancel(inout comp)
+    self.candidates = List.empty()
+    WIME_OK
+  }
+
+  pub fn set_candidates(inout self, inout comp: ImeComposition, cands: List[String]) -> U32 {
+    let g = self.gate_focused()
+    if g != WIME_OK { return g }
+    if cands.len() > WIME_MAX_CANDIDATES { return WIME_ERR_TOO_LARGE }
+    var i = 0usize
+    while i < cands.len() {
+      let c = cands[i]
+      if c.len() > WIME_MAX_CANDIDATE_BYTES || !is_valid_utf8_str(c) || cells_reject(c) {
+        return WIME_ERR_PAYLOAD_REJECTED
+      }
+      i += 1usize
+    }
+    self.candidates = cands
+    comp.candidate_index = 0usize
+    comp.has_candidate = false
+    WIME_OK
+  }
+
+  pub fn clear_candidates(inout self, inout comp: ImeComposition) -> Unit {
+    self.candidates = List.empty()
+    comp.candidate_index = 0usize
+    comp.has_candidate = false
+  }
+
+  pub fn select_candidate(inout self, inout comp: ImeComposition, index: USize) -> U32 {
+    let g = self.gate_focused()
+    if g != WIME_OK { return g }
+    if !comp.active { return WIME_ERR_NO_COMPOSITION }
+    if index >= self.candidates.len() { return WIME_ERR_CANDIDATE_RANGE }
+    if !ime_select_candidate(inout comp, index) { return WIME_ERR_NO_COMPOSITION }
+    WIME_OK
+  }
+
+  pub fn to_json(ref self) -> String {
+    var rect = "null"
+    if self.has_rect {
+      rect = "{\"left\":{self.last_rect.left},\"top\":{self.last_rect.top},\"width\":{self.last_rect.width},\"height\":{self.last_rect.height}}"
+    }
+    let stage = wime_stage_name(self.stage).json_quote()
+    "{\"binding\":\"windows-ime\",\"stage\":{stage},\"generation\":{self.generation},\"focused\":{self.focused},\"window_bound\":{self.hwnd_token != 0u64},\"native_bound\":{self.native_bound},\"candidates\":{self.candidates.len()},\"rect\":{rect}}"
+  }
+}
+
+/* Payloads carrying control code points or newlines can never be a
+ * preedit or candidate (edit_ime.ime_update rejects the same class);
+ * checked here so commit_text paths reject before touching state. */
+fn cells_reject(s: String) -> Bool {
+  var i = 0usize
+  while i < s.len() {
+    let d = decode_str_at(s, i)
+    if !d.valid { return true }
+    if d.cp < 32u32 || d.cp == 127u32 { return true }
+    i += d.len
+  }
+  false
+}
+
+/* ---------- tests ---------- */
+
+fn wime_ready(token: U64) -> WindowsIme {
+  var w = WindowsIme.new()
+  assert w.begin() == WIME_OK
+  assert w.attach_document(token) == WIME_OK
+  w
+}
+
+fn wime_test_bytes(s: String) -> Bytes {
+  match wime_utf8_to_utf16le(s, false) {
+    .some(b) { b }
+    .none { panic("windows_ime test string must encode") }
+  }
+}
+
+fn wime_test_nul_bytes(s: String) -> Bytes {
+  match wime_utf8_to_utf16le(s, true) {
+    .some(b) { b }
+    .none { panic("windows_ime test string must encode") }
+  }
+}
+
+test "windows ime lifecycle rejects illegal transitions and shutdown is idempotent" {
+  var w = WindowsIme.new()
+  var comp = new_composition()
+  assert w.attach_document(7u64) == WIME_ERR_NOT_INITIALIZED
+  assert w.focus_gained(7u64, ime_rect_zero(), 0.0, 0.0, 1.0) == WIME_ERR_NOT_INITIALIZED
+  assert w.begin() == WIME_OK && w.generation == 1u32 && w.stage == WIME_STAGE_THREAD_READY
+  assert w.begin() == WIME_ERR_BAD_STAGE
+  assert w.attach_document(0u64) == WIME_ERR_INVALID_ARG
+  assert w.attach_document(42u64) == WIME_OK && w.stage == WIME_STAGE_DOCUMENT_READY
+  assert w.attach_document(42u64) == WIME_ERR_BAD_STAGE
+  assert w.focus_gained(99u64, ime_rect_zero(), 0.0, 0.0, 1.0) == WIME_ERR_WRONG_WINDOW
+  assert w.focus_gained(42u64, ImeRect(x: 10.0, y: 20.0, w: 0.0, h: 14.0), 0.0, 0.0, 1.0) == WIME_OK
+  assert w.is_focused() && w.stage_name() == "focused"
+  assert w.focus_gained(43u64, ime_rect_zero(), 0.0, 0.0, 1.0) == WIME_ERR_WRONG_WINDOW
+  assert w.shutdown(inout comp) == WIME_OK && w.stage == WIME_STAGE_RELEASED
+  assert w.shutdown(inout comp) == WIME_OK
+  assert w.begin() == WIME_OK && w.generation == 2u32 && !w.is_focused()
+}
+
+test "focus loss cancels the composition and leaves the document intact" {
+  var doc = document_empty(limits_multi())
+  var view = new_view()
+  assert doc.insert_text(inout view, "ab")
+  var comp = new_composition()
+  var w = wime_ready(1001u64)
+  let caret = ImeRect(x: 20.0, y: 4.0, w: 0.0, h: 16.0)
+  assert w.focus_gained(1001u64, caret, 0.0, 0.0, 1.0) == WIME_OK
+  assert w.composition_begin(ref doc, ref view, inout comp) == WIME_OK
+  let bytes = wime_test_bytes("\u{306B}")
+  assert w.composition_update_bytes(inout comp, bytes, 1usize, 1usize) == WIME_OK
+  let version = doc.version()
+  assert w.focus_lost(inout comp, 999u64) == WIME_ERR_WRONG_WINDOW
+  assert comp.active
+  assert w.focus_lost(inout comp, 1001u64) == WIME_OK
+  assert !comp.active && doc.text() == "ab" && doc.version() == version
+  assert w.stage == WIME_STAGE_DOCUMENT_READY && !w.is_focused()
+  assert w.composition_commit(inout doc, inout view, inout comp) == WIME_ERR_NOT_FOCUSED
+}
+
+test "utf16 composition updates preedit and commits as one undo step" {
+  var doc = document_empty(limits_multi())
+  var view = new_view()
+  assert doc.insert_text(inout view, "x")
+  var comp = new_composition()
+  var w = wime_ready(1002u64)
+  assert w.focus_gained(1002u64, ImeRect(x: 8.0, y: 0.0, w: 0.0, h: 12.0), 0.0, 0.0, 1.0) == WIME_OK
+  assert w.composition_update_units(inout comp, List.from([97u32]), 1usize, 1usize) == WIME_ERR_NO_COMPOSITION
+  assert w.composition_begin(ref doc, ref view, inout comp) == WIME_OK
+  /* "a" + U+1F600 (surrogate pair) + U+4E2D: 4 UTF-16 units. */
+  let units = List.from([97u32, 55357u32, 56832u32, 20013u32])
+  assert w.composition_update_units(inout comp, units, 4usize, 4usize) == WIME_OK
+  assert comp.preedit == "a\u{1F600}\u{4E2D}" && comp.cursor == 8usize
+  assert doc.text() == "x"
+  assert w.composition_commit(inout doc, inout view, inout comp) == WIME_OK
+  assert doc.text() == "xa\u{1F600}\u{4E2D}" && !comp.active
+  assert doc.undo(inout view) && doc.text() == "x"
+}
+
+test "invalid utf16 and selections are rejected with the preedit kept" {
+  var doc = document_empty(limits_multi())
+  var view = new_view()
+  var comp = new_composition()
+  var w = wime_ready(1003u64)
+  assert w.focus_gained(1003u64, ime_rect_zero(), 0.0, 0.0, 1.0) == WIME_OK
+  assert w.composition_begin(ref doc, ref view, inout comp) == WIME_OK
+  assert w.composition_update_units(inout comp, List.from([111u32, 107u32]), 2usize, 2usize) == WIME_OK
+  /* Unpaired high surrogate. */
+  assert w.composition_update_units(inout comp, List.from([55296u32]), 1usize, 1usize) == WIME_ERR_INVALID_UTF16
+  /* Selection inside a surrogate pair (offset 2 lands mid-pair). */
+  assert w.composition_update_units(inout comp, List.from([97u32, 55357u32, 56832u32]), 2usize, 2usize) == WIME_ERR_INVALID_SELECTION
+  assert w.composition_update_units(inout comp, List.from([97u32]), 0usize, 9usize) == WIME_ERR_INVALID_SELECTION
+  assert w.composition_update_units(inout comp, List.from([97u32]), 1usize, 0usize) == WIME_ERR_INVALID_SELECTION
+  /* Odd byte count and control payload. */
+  assert w.composition_update_bytes(inout comp, Bytes.from([97u8]), 0usize, 0usize) == WIME_ERR_INVALID_UTF16
+  assert w.composition_update_units(inout comp, List.from([10u32]), 1usize, 1usize) == WIME_ERR_PAYLOAD_REJECTED
+  assert comp.preedit == "ok" && comp.cursor == 2usize
+  assert doc.text() == ""
+}
+
+test "result text commits without a prior composition update" {
+  var doc = document_empty(limits_multi())
+  var view = new_view()
+  assert doc.insert_text(inout view, ">")
+  var comp = new_composition()
+  var w = wime_ready(1004u64)
+  assert w.focus_gained(1004u64, ime_rect_zero(), 0.0, 0.0, 1.0) == WIME_OK
+  let bytes = wime_test_bytes("\u{6587}\u{5B57}")
+  assert w.commit_text_bytes(inout doc, inout view, inout comp, bytes) == WIME_OK
+  assert doc.text() == ">\u{6587}\u{5B57}" && !comp.active
+  assert w.commit_text_bytes(inout doc, inout view, inout comp, Bytes.from([0u8, 216u8])) == WIME_ERR_INVALID_UTF16
+  assert doc.text() == ">\u{6587}\u{5B57}"
+}
+
+test "candidates are bounded, selectable, and clear on commit" {
+  var doc = document_empty(limits_multi())
+  var view = new_view()
+  var comp = new_composition()
+  var w = wime_ready(1005u64)
+  assert w.focus_gained(1005u64, ime_rect_zero(), 0.0, 0.0, 1.0) == WIME_OK
+  assert w.composition_begin(ref doc, ref view, inout comp) == WIME_OK
+  assert w.set_candidates(inout comp, List.from(["one", "bad\ntwo"])) == WIME_ERR_PAYLOAD_REJECTED
+  assert w.candidate_count() == 0usize
+  assert w.set_candidates(inout comp, List.from(["one", "\u{4E8C}", "three"])) == WIME_OK
+  assert w.select_candidate(inout comp, 3usize) == WIME_ERR_CANDIDATE_RANGE
+  assert w.select_candidate(inout comp, 1usize) == WIME_OK
+  assert comp.candidate_index == 1usize && comp.has_candidate
+  let units = List.from([20108u32])
+  assert w.composition_update_units(inout comp, units, 1usize, 1usize) == WIME_OK
+  assert w.composition_commit(inout doc, inout view, inout comp) == WIME_OK
+  assert w.candidate_count() == 0usize && !comp.has_candidate
+  assert doc.text() == "\u{4E8C}"
+}
+
+test "candidate rect sits below the caret, flips above, and clamps to the work area" {
+  let caret = ImeRect(x: 100.0, y: 50.0, w: 0.0, h: 20.0)
+  let below = wime_candidate_phys_rect(caret, 10.0, 10.0, 1.0, 200.0, 40.0, 0, 0, 1920, 1040)
+  assert below.left == 110i32 && below.top == 80i32 && below.width == 200i32 && below.height == 40i32
+  let scaled = wime_candidate_phys_rect(caret, 10.0, 10.0, 2.0, 200.0, 40.0, 0, 0, 1920, 1040)
+  assert scaled.left == 220i32 && scaled.top == 160i32 && scaled.width == 400i32 && scaled.height == 80i32
+  /* No room below (work bottom 100), room above: flip above the caret. */
+  let flipped = wime_candidate_phys_rect(caret, 0.0, 0.0, 1.0, 200.0, 40.0, 0, 0, 1920, 100)
+  assert flipped.top == 10i32 && flipped.height == 40i32
+  /* Right edge clamped; no room below flips it above the caret. */
+  let clamped = wime_candidate_phys_rect(ImeRect(x: 1850.0, y: 50.0, w: 0.0, h: 20.0), 0.0, 0.0, 1.0, 200.0, 40.0, 0, 0, 1920, 100)
+  assert clamped.left == 1850i32 && clamped.width == 70i32 && clamped.top == 10i32 && clamped.height == 40i32
+  /* Bad scale and degenerate work area: scale falls back to 1, no clamping, no NaN. */
+  let plain = wime_candidate_phys_rect(caret, 0.0, 0.0, 0.0, 200.0, 40.0, 0, 0, 0, 0)
+  assert plain.left == 100i32 && plain.top == 70i32 && plain.width == 200i32
+  let form = wime_candidate_form(below, 2u32)
+  assert form.index == 2u32 && form.style == (WIME_CFS_POINT | WIME_CFS_CANDIDATEPOS)
+  assert form.pos_x == 110i32 && form.pos_y == 80i32
+  assert form.area_right == 310i32 && form.area_bottom == 120i32
+  let cform = wime_composition_form(110i32, 60i32, below)
+  assert cform.style == WIME_CFS_POINT && cform.pos_x == 110i32 && cform.pos_y == 60i32
+}
+
+test "utf16le codec roundtrips counted and nul-terminated forms" {
+  let s = "a\u{1F600}\u{4E2D}"
+  let counted = wime_test_bytes(s)
+  assert counted.len() == 8usize
+  match wime_utf16le_counted_to_utf8(counted) {
+    .some(back) { assert back == s }
+    .none { assert false }
+  }
+  let nul = wime_test_nul_bytes(s)
+  assert nul.len() == 10usize
+  match wime_utf16le_nul_to_utf8(nul) {
+    .some(back) { assert back == s }
+    .none { assert false }
+  }
+  /* Counted stops at buffer end; nul form requires the terminator. */
+  match wime_utf16le_nul_to_utf8(counted) {
+    .some(_) { assert false }
+    .none {}
+  }
+  match wime_utf16le_counted_to_utf8(Bytes.from([97u8])) {
+    .some(_) { assert false }
+    .none {}
+  }
+  /* Oversized unit counts are rejected before decoding. */
+  var big: List[U32] = List.empty()
+  var i = 0usize
+  while i < WIME_MAX_UNITS + 1usize {
+    big.push(97u32)
+    i += 1usize
+  }
+  var doc = document_empty(limits_multi())
+  var view = new_view()
+  var comp = new_composition()
+  var w = wime_ready(1006u64)
+  assert w.focus_gained(1006u64, ime_rect_zero(), 0.0, 0.0, 1.0) == WIME_OK
+  assert w.composition_begin(ref doc, ref view, inout comp) == WIME_OK
+  assert w.composition_update_units(inout comp, big, 0usize, 0usize) == WIME_ERR_TOO_LARGE
+}
+
+test "stored candidate rect drives the form builders" {
+  var w = wime_ready(1007u64)
+  assert w.focus_gained(1007u64, ImeRect(x: 100.0, y: 50.0, w: 0.0, h: 20.0), 10.0, 10.0, 2.0) == WIME_OK
+  match w.candidate_form(0u32) {
+    .some(_) { assert false }
+    .none {}
+  }
+  assert w.update_candidate_rect(999u64, 0, 0, 1920, 1040) == WIME_ERR_WRONG_WINDOW
+  assert w.update_candidate_rect(1007u64, 0, 0, 1920, 1040) == WIME_OK
+  assert w.has_rect && w.last_rect.left == 220i32 && w.last_rect.top == 160i32
+  match w.candidate_form(1u32) {
+    .some(f) { assert f.pos_x == 220i32 && f.style == (WIME_CFS_POINT | WIME_CFS_CANDIDATEPOS) }
+    .none { assert false }
+  }
+  assert w.to_json().len() > 0usize
+}

@@ -1,19 +1,23 @@
 # Sweat and Blood
 
-The [Blood repository](https://github.com/anomalyco/blood#readme) describes
-the compiler and lists five tools. The checkout described by that README
-does not include the compiler or standard library sources. This comparison
-uses the documented features and the released Linux CLI binaries. It makes
-no assumption about unpublished compiler internals.
+Blood's [0.0.19 release notes](https://github.com/anomalyco/blood/blob/2d107f137191b2c89b36998034017627a48fbf34/releases/pending/v0.0.19.md)
+describe its first public pre-alpha. The 22 December 2026 source tree
+includes the self-hosting compiler, standard library and tests. See the
+[Blood, Odin and Goose review](LANGUAGE_COMPARISON.md) for implementation
+ideas and acceptance tests for Sweat, including an assessment of
+SWT-059 through SWT-095 against this tree. The CLI measurements
+below use the earlier standalone Linux tools.
 
 ## Language and tooling
 
 | Area | What works in Sweat | Remaining differences |
 |---|---|---|
-| Typed effects and failures | [An executable example](../examples/capabilities/src/main.swt) uses `Files`, `Clock` and `fails IoError`. Tests supply handlers without performing I/O. | The standard library generally declares a broad `io` effect. Per-service handlers are explicit in application code. |
-| Ownership and safety | [The specification](../SPEC.md) describes value semantics, scoped borrows, resource moves and deterministic drops. All four new app manifests forbid unsafe code. | The compiler, standard library, low-level packages and parts of `sgrep` still use unsafe operations. A package lint alone gives no guarantee about dependencies. |
-| Refinements | `requires`, `ensures` and `example` express contracts and examples. | Sweat checks contracts at runtime and does not prove general refinement types. |
-| Incremental checks | `sweat check --incremental` uses the compact binary `sweat-baseline-v5` cache to track per-item body digests, module interface hashes (`shared` tokens), `L2213` per-item import usage, and workspace dependency interface digests. Body-only edits skip checking unchanged user bodies, skip stdlib bodies during `check`/`lint`, and skip unchanged dependent workspace crates completely (zero lex/parse/sema). | Structural edits (signatures, types, imports, macros) re-check the affected module and dependents whose interface digest changed. Sweat does not persist separate serialized type tables across processes. |
+| Typed effects and failures | [An example](../examples/capabilities/src/main.swt) uses named effects and `fails IoError`. `std.caps` provides clocks, randomness, logging, file operations, [environment lookup and console streams](PROCESS_CAPS.md). The [service fixture](../packages/simulation/SERVICE_TESTING.md) (SWT-059) installs clock, file, environment, console and network fakes in one `handle`, rejects missing or cyclic dependencies before start, and releases in reverse order exactly once. | Many system calls still declare broad `io`. [ReplayFs](STORAGE_REPLAY.md) models selected storage operations. |
+| Deterministic tests | [Property tests](../packages/property/README.md) shrink inputs and report a token for CLI and MCP replay (SWT-060). The runner checks test identity and schedule before launch. The selected property checks generator identity and bounds inside the replay process. [Simulation](../packages/simulation/README.md) replays scheduling choices, checks virtual timers, bounded replay transport (SWT-061), CAS/KV histories (SWT-062) and searches for starvation and impossible FIFO histories. Scoped per-operation allocation budgets (SWT-064) and opt-in per-site allocation attribution (SWT-065) are available on Linux under test metering ([memory budgets](TEST_ALLOCATIONS.md)). | Virtual time controls cooperative models. A separate loopback helper checks the transport fake. Replay needs a property written against `run_or_replay_with` and is single-package only. Site attribution folds sites past its bounded table into an explicit unknown bucket. |
+| UI | The [runner](../packages/sweat-ui/RUNNER.md) combines a pure view with typed updates, focus, timers and revocable service replies (SWT-088). Native and scripted input share one bounded [event router](../packages/sweat-ui/ROUTER.md) with focus scopes and capture cancellation (SWT-075/076). Sweat includes [editors](../packages/sweat-ui/EDIT.md), [text layout](../packages/sweat-ui/TEXT.md), [assistive routing](../packages/sweat-ui/ACCESSIBILITY.md), [controls and scoped themes](../packages/sweat-ui/CONTROLS.md), [keyed layout and virtual rows](../packages/sweat-ui/LAYOUT.md), [scenario recording](../packages/sweat-ui/INSPECT.md) and a [terminal surface](../packages/sweat-ui/TERMINAL.md). The Wayland settings app uses [incremental CPU rendering](../packages/sweat-ui/CACHE.md), compositor-configured key repeat and generation-checked AT-SPI2 requests. | Software rendering is the default. Vulkan is optional. Linux testing includes isolated AT-SPI clients and compositor tests. Windows UIA and IMM32 and macOS AX and Cocoa have native smoke fixtures. Injected events cannot establish Narrator, VoiceOver or live input-method behavior. Pure text measurement still approximates Arabic joining, Indic reordering and ligatures. Physical key translation assumes a US layout. See the [per-item evidence](LANGUAGE_COMPARISON.md#swt-059-to-swt-095-in-this-tree). |
+| Ownership and safety | [The specification](../SPEC.md) describes value semantics, scoped borrows, resource moves and deterministic drops. Disjoint mutable subranges are available as scoped `std.core` APIs, copy-in/copy-back and a zero-copy masked pair form (SWT-072), and the [pool](../packages/pool/README.md#move-only-payloads) stores move-only resources without copying them (SWT-068). | Simultaneous `inout` element borrows are still rejected (E1040), so neither SWT-072 form is simultaneous borrowing. Sweat's compiler, standard library and some packages use unsafe operations. A package lint alone gives no guarantee about dependencies. Blood documents [ownership gaps and native code permissions](https://github.com/anomalyco/blood/blob/2d107f137191b2c89b36998034017627a48fbf34/.github/SECURITY.md). |
+| Contracts | `requires`, `ensures` and `example` express contracts and examples. [Static verification](DEVELOPMENT_WORKFLOWS.md#check-public-contracts) reports proved, refuted and residual clauses. | Both languages retain runtime checks. Blood's [direct call tests](https://github.com/anomalyco/blood/blob/2d107f137191b2c89b36998034017627a48fbf34/compiler/check/call_pre_bounds_tests.blood#L39-L52) demonstrate a limited proof for unsigned widening. Neither result establishes arbitrary contracts. |
+| Incremental checks | `sweat check --incremental` tracks per-item body digests, import usage and dependency interface hashes. A body-only edit can skip unchanged user bodies and dependent workspace members. | Structural edits recheck the affected module and dependents whose interface digest changed. Blood tracks dependencies on [individual definitions and name lookups](https://github.com/anomalyco/blood/blob/2d107f137191b2c89b36998034017627a48fbf34/compiler/query/session/cutoff_tests.blood). |
 | Affected tests | `sweat test --affected` fingerprints test bodies, per-item digests, and reachable functions. On body-only edits it checks only modified user items and demand-checked callees/stdlib, and skips native emission and execution when nothing is selected. | Structural shared declarations invalidate the suite conservatively. Changes to external data and environment variables require an ordinary test run. |
 
 See the [compiler commands](../README.md#rechecking-a-project) and
@@ -21,6 +25,40 @@ See the [compiler commands](../README.md#rechecking-a-project) and
 For example, changing a helper selects callers through function values and
 closures. A failing test keeps its previous baseline and runs again on the
 next invocation. Each workspace member has an independent baseline.
+
+### Service and UI boundaries
+
+Blood's [test layers](https://github.com/anomalyco/blood/blob/2d107f137191b2c89b36998034017627a48fbf34/std/test/layers.blood)
+and [UI package](https://github.com/anomalyco/blood/blob/2d107f137191b2c89b36998034017627a48fbf34/pkg/ui/README.md)
+informed the service and message APIs. In Sweat a host can handle the
+same effect with a live service or a deterministic fake, and the
+[service fixture](../packages/simulation/SERVICE_TESTING.md) bundles the
+five test fakes with checked setup/teardown ordering (SWT-059). A reducer
+that performs an undeclared service operation fails type checking with
+`E0801`. The [runner tests](../tests/test_ui_runner.py) cover this
+rejection, bounded message dispatch, redraw and cleanup on headless
+surfaces, plus the focus/timer/service commands of SWT-088. The
+[semantics tests](../tests/test_ui_semantics.py) check names, roles,
+parent cycles, focus order and layout across frames, and the
+[accessibility tests](../tests/test_ui_accessibility.py) extend that to
+value/checked/range state and generation-checked assistive routing
+(SWT-082/083) — still as snapshot metadata until a platform adapter such
+as the Linux [AT-SPI provider](../packages/sweat-ui/ATSPI.md) publishes
+it. Native and scripted input now meet in the [router](../packages/sweat-ui/ROUTER.md)
+(SWT-075/076); Win32/Cocoa extraction there is compile-verified only, and
+the Linux desktop window that feeds it is documented separately
+([desktop limits](../packages/sweat-ui/DESKTOP.md)).
+
+[Parallel map](PARALLEL_MAP.md) can split independent calculations across
+workers when the compiler can rule out reordered traps. On Linux, the
+[Orca test](../tests/test_ui_orca.py) verifies speech through a silent
+driver and the [Fcitx5 test](../tests/test_ui_live_ime.py) verifies
+preedit, commits and cancellation. Open checks include Narrator and
+VoiceOver sessions and live Windows/macOS IME sessions, as listed in
+the [follow-up section of the language review](LANGUAGE_COMPARISON.md#swt-059-to-swt-095-in-this-tree).
+Cross-compiled Mac and Windows binaries and cross-build checks on Linux
+are not presented there as native host runs, and nothing above claims
+those sessions have happened.
 
 ### Measuring rechecks
 
@@ -41,7 +79,7 @@ workspace with a library and a 500-function consumer crate, a body-only library
 edit took 8.95 ms (4.15× faster than the 37.15 ms full recheck) because the
 consumer crate was skipped via interface-hash caching.
 
-The five-member `examples/taseos-sweat` workspace took 9.61 ms for an
+The five-member workspace fixture took 9.61 ms for an
 unchanged `test --workspace --affected --json` invocation, measured with
 the same warmup and run count after all four tests passed.
 
@@ -60,3 +98,61 @@ passed AArch64 Linux smoke tests under QEMU.
 | [bdu](https://blood-lang.org/bdu) | [sdu](../apps/README.md#sdu) supports ranked reports, ncdu v1 import and export, `(dev, ino)` hardlink deduplication with duplicate counts/bytes, and a terminal browser. | Browsing begins when scanning finishes. In detailed reports the first path encountered gets the space for a hard-linked file. |
 | [bjq](https://blood-lang.org/bjq) | [sjq](../apps/README.md#sjq) supports bindings, reductions, user definitions with filter parameters (`def f(g): ...`), `try`/`catch`/`?`/`error`, `while`/`until`/`limit`, `paths`/`getpath`/`setpath`/`delpaths`, `$ENV`/`env`, `@sh`, updates, F64 arithmetic/`%`/unary `-`/`std.math`, `and`/`or`/`not`/`elif`, `"\(...)"` interpolation and `sub`/`gsub` capture filters. | Module imports and streaming parser mode remain narrower than full jq. |
 | [bawk](https://blood-lang.org/bawk) | [sawk](../apps/README.md#sawk) supports user functions, arrays, regex separators, `getline`, `>`/`>>` and shell pipe (`|` / `cmd | getline` / `--safe`) redirection with `close()`, scientific notation, and POSIX `printf`/`sprintf` flags and specifiers. | Full POSIX locale collation and `|&` coprocesses remain unsupported. |
+
+## Sweat 1.2.0 CLI measurements (22 December 2026)
+
+The table below records the final 1.2.0 lab run (`final27h`). It covers
+27 races: Blood's canonical 24 workloads (26 comparisons) plus 3
+supplemental regex workloads (`corpus_log_regex_*`, marked below). Each
+race ran 30 ABBA pairs after 3 warmups, with both tools pinned to CPU 12.
+`median_ms` is `[sweat, blood]`; `blood_over_sweat` above 1 means Sweat
+had the lower median. `Sweat wins` counts the ABBA pairs Sweat finished
+first. Outputs were byte-identical for every race in the parity runs
+(`check27*.json`, `parity_ok` true throughout), so the timings compare
+the same work.
+
+| Workload | Sweat (ms) | Blood (ms) | Blood / Sweat | Sweat wins |
+|---|---:|---:|---:|---:|
+| `corpus_log_regex_1t_pipe` (sgrep vs bgrep) (supplemental) | 15.39 | 16.24 | 1.05× | 24/30 |
+| `corpus_log_regex_1t_count` (sgrep vs bgrep) (supplemental) | 11.86 | 12.00 | 1.01× | 21/30 |
+| `corpus_log_regex_error_ms_1t` (sgrep vs bgrep) (supplemental) | 7.60 | 8.87 | 1.17× | 30/30 |
+| `log_count` (sgrep vs bgrep) | 6.17 | 6.61 | 1.07× | 17/30 |
+| `ndjson_select` (sjq vs bjq) | 11.76 | 20.52 | 1.74× | 30/30 |
+| `ndjson_levels` (sjq vs bjq) | 10.18 | 17.99 | 1.77× | 30/30 |
+| `json_array_select` (sjq vs bjq) | 16.91 | 17.24 | 1.02× | 15/30 |
+| `tsv_sum` (sawk vs bawk2) | 12.14 | 16.62 | 1.37× | 30/30 |
+| `csv_errors` (sawk vs bawk2) | 18.03 | 29.25 | 1.62× | 30/30 |
+| `numeric_1t` (ssort vs bsort) | 12.75 | 15.24 | 1.19× | 30/30 |
+| `reverse_1t` (ssort vs bsort) | 12.98 | 14.35 | 1.11× | 30/30 |
+| `unique_1t` (ssort vs bsort) | 11.87 | 13.59 | 1.15× | 30/30 |
+| `lex_1t` (ssort vs bsort) | 115.80 | 118.16 | 1.02× | 19/30 |
+| `log_lines` (swc vs bwc) | 5.21 | 7.47 | 1.43× | 30/30 |
+| `log_chars` (swc vs bwc) | 0.46 | 0.74 | 1.61× | 30/30 |
+| `tsv_words` (swc vs bwc) | 1.47 | 1.73 | 1.18× | 26/30 |
+| `log_filter` (ssed vs bsed) | 9.92 | 10.07 | 1.02× | 25/30 |
+| `log_sub` (ssed vs bsed) | 55.64 | 57.51 | 1.03× | 23/30 |
+| `log_delete` (ssed vs bsed) | 55.20 | 56.45 | 1.02× | 20/30 |
+| `log_ere_multi` (ssed vs bsed) | 85.27 | 94.59 | 1.11× | 26/30 |
+| `tree_count` (sgrep vs bgrep) | 27.27 | 27.63 | 1.01× | 25/30 |
+| `unified50k` (sdiff vs bdiff) | 1.93 | 2.27 | 1.18× | 30/30 |
+| `tree_b_1t` (sdu vs bdu) | 9.24 | 10.07 | 1.09× | 30/30 |
+| `tree_sb_1t` (sdu vs bdu) | 9.04 | 9.72 | 1.08× | 30/30 |
+| `tree_sk_1t` (sdu vs bdu) | 9.65 | 10.42 | 1.08× | 30/30 |
+| `sha256_log50m` (ssha256sum vs bhash) | 24.71 | 24.91 | 1.01× | 20/30 |
+| `sha256_batch` (ssha256sum vs bhash) | 57.80 | 57.92 | 1.00× | 21/30 |
+
+Sweat had the lower median on all 27 races in this run, and on the
+canonical 24 in every post-fix run (`final27d`, `final27e`, `final27g`
+and `final27h` in the lab). The largest margins are the JSON, awk and
+word-count workloads above 1.3×.
+
+Read the thin margins with care. This is a local lab harness extending
+[tests/cli_comparison](../tests/cli_comparison/README.md), with Blood
+0.0.19 built from source at revision `2d107f1`, on a shared host under
+load (5–8), not an isolated bench host. Margins such as `sha256_batch`
+at ~1.00×, `corpus_log_regex_1t_count` at ~1.01× and `json_array_select`
+at ~1.02× are within noise, and a few wins counts (for example
+`json_array_select` at 15/30) show the ordering flipping between pairs
+even where the median favours Sweat. Recheck small differences under
+quieter conditions before drawing conclusions, as with the earlier
+measurements linked above.

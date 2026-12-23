@@ -115,6 +115,143 @@ def test_phase1_cli_fix_explain_sarif(sweat, td):
           "sweat fix E0804 preserves user effects without adding unsafe", rf.stdout + rf.stderr)
 
 
+def test_source_repairs(sweat, td):
+    print("\n=== Source-preserving diagnostics and automatic repairs ===")
+
+    def diagnostics(path, command="lint"):
+        r = run_cmd([sweat, command, path, "--json"])
+        return [json.loads(line) for line in (r.stdout + r.stderr).splitlines() if line.startswith("{")]
+
+    def fix(path, *flags, status=0):
+        r = run_cmd([sweat, "fix", path, "--json", *flags])
+        check(r.returncode == status, f"fix {path.name} {' '.join(flags)} exits {status}", r.stdout + r.stderr)
+        return json.loads(r.stdout)
+
+    src = td / "boolean.swt"
+    expressions = []
+    for literal in ("true", "false"):
+        for op in ("==", "!="):
+            result = "flag" if (op == "==") == (literal == "true") else "!flag"
+            for expr in (f"flag {op} {literal}", f"{literal} {op} flag"):
+                expressions.append((expr, result))
+    # Run each case for both input values. Only the left side is a lint.
+    cases = "".join(f"  assert ({expr}) == ({expect})\n" for expr, expect in expressions)
+    original = """module boolean
+macro eq(x) { $x == true }
+fn tick(inout n: Int) -> Bool { n += 1; n > 0 }
+fn probe(flag: Bool) {
+""" + cases + """  var count
+  var copy = flag
+  let _ = "π🍌"
+  assert (tick(inout count) != false) && count == 1
+  assert (false == (flag && !copy))
+  assert !((flag == true) == false) == flag
+  assert "🍌".is_empty() == false
+  assert (flag /*keep*/ != false) == copy
+  assert (false == /*keep*/ flag) != copy
+  assert (flag == (true /*keep*/)) == copy
+  assert eq!(flag) == copy
+  assert flag in [true, false]
+}
+fn main() { probe(true); probe(false) }
+"""
+    src.write_text(original)
+    before = run_cmd([sweat, "run", src, "--no-cache"])
+    plain = fix(src)
+    check(before.returncode == 0 and plain["applied"] == [] and src.read_text() == original,
+          "style repairs are opt-in", before.stderr)
+    records = diagnostics(src)
+    edits = [e for d in records if d["code"] == "L2216" for f in d["fixes"] for e in f["edits"]]
+    binary = original.encode()
+    changes = [(binary[e["start"]["byte"]:e["end"]["byte"]].decode(), e["new_text"]) for e in edits]
+    check(all(item in changes for item in expressions) and ('"🍌".is_empty() == false', '!"🍌".is_empty()') in changes,
+          "L2216 truth table, reversed operands, and UTF-8 byte spans", repr(changes))
+    check(all("keep" not in expr and "eq!" not in expr for expr, _ in changes)
+          and not any(d["primary"]["start"]["line"] == original.splitlines().index("  assert flag in [true, false]") + 1
+                      for d in records), "L2216 skips comments, macro origins and synthetic containment", repr(changes))
+    plan = fix(src, "--lint", "--plan")
+    preview = fix(src, "--lint", "--dry-run")
+    check(src.read_text() == original and plan["dry_run"] and preview["applied"] == plan["applied"]
+          and {e["code"] for e in plan["plan"]} == {"L2214", "L2216"},
+          "lint plan and dry run agree without edits", repr(plan))
+    applied = fix(src, "--lint", "--apply")
+    text = src.read_text()
+    check(applied["applied"] == preview["applied"] and applied["remaining_errors"] == 0
+          and "let copy = flag" in text and "(tick(inout count)) && count == 1" in text
+          and text.count("/*keep*/") == 3 and "eq!(flag)" in text and "flag in [true, false]" in text,
+          "lint repairs preserve grouping, comments and spelling", text)
+    after = run_cmd([sweat, "run", src, "--no-cache"])
+    check(after.returncode == 0 and not fix(src, "--lint")["applied"] and text == src.read_text(),
+          "nested comparisons converge and evaluate effects once", after.stderr)
+
+    src.write_text("""module boolean
+fn main() {
+  var x
+  var table[4]
+  var bytes[3]: U8
+  var a, b[3], c
+  var direct = [0; 4]
+  assert x == a && table[0] == b[0] && c == direct[0] && bytes[0] == 0u8
+}
+""")
+    decls = [d for d in diagnostics(src) if d["code"] == "L2214"]
+    check(len(decls) == 7 and [d["primary"]["start"]["line"] for d in decls if d["fixes"]] == [7],
+          "L2214 offers a keyword edit only for an explicit initializer", repr(decls))
+    check(fix(src, "--lint")["fixes_applied"] == 1 and "let direct = [0; 4]" in src.read_text()
+          and run_cmd([sweat, "run", src]).returncode == 0, "zero and grouped declarations retain valid syntax")
+
+    src.write_text("""enum Choice { a, b(Int, Int), /*keep*/ c,
+  d(x: Int, y: Int), // keep
+}
+fn main() {}
+""")
+    fixed = fix(src)
+    check(fixed["fixes_applied"] == 4 and "a\n b(Int, Int)\n /*keep*/ c\n" in src.read_text()
+          and "d(x: Int, y: Int) // keep" in src.read_text() and not diagnostics(src, "check"),
+          "enum separators repair in one pass without changing payloads or comments", src.read_text())
+    src.write_text("""fn number(n: I32) {}
+fn strings(s: List[String]) {}
+fn main() {
+  let n = 12
+  number(n)
+  let xs: List[Int] = List.empty()
+  strings(xs)
+}
+""")
+    messages = [d["message"] for d in diagnostics(src, "check") if d["code"] == "E0601"]
+    check(any("expected `I32`, got `Int`" in m for m in messages) and
+          any("expected `List[String]`, got `List[Int]`" in m for m in messages),
+          "type mismatches include both concrete types", repr(messages))
+    for template, file, decl in (("lib", "lib", "a_b"), ("cli", "main", "a_b.main")):
+        path = td / f"fresh_{template}"
+        r = run_cmd([sweat, "init", path, "--name", "a-b", "--template", template])
+        entry = path / f"src/{file}.swt"
+        check(r.returncode == 0 and f"src/{file}.swt: module {decl}" in r.stdout
+              and entry.read_text().splitlines()[0] == f"module {decl}",
+              f"init describes the {template} source and normalized module", r.stdout + r.stderr)
+        entry.write_text("module wrong /*keep*/ . name\nfn main() {}\n")
+        mismatch = [d for d in diagnostics(path, "check") if d["code"] == "E0410"]
+        check(len(mismatch) == 1 and f"expected `module {decl}`" in mismatch[0]["message"]
+              and not mismatch[0]["fixes"], "module mismatch preserves embedded comments", repr(mismatch))
+    ws = td / "repair_ws"
+    init = run_cmd([sweat, "init", ws, "--workspace", "--name", "demo"])
+    member = ws / "crates/demo/src/main.swt"
+    check("crates/demo/src/main.swt: module demo.main" in init.stdout, "workspace init reports entry point", init.stdout)
+    member.write_text("module wrong\nfn main() { var x = false; assert x == false }\n")
+    result = fix(ws, "--workspace", "--lint")
+    check([e["code"] for e in result["applied"]] == ["E0410", "L2214", "L2216"] and
+          member.read_text() == "module demo.main\nfn main() { let x = false; assert !x }\n",
+          "workspace path repair enables subsequent style fixes", repr(result))
+    member.write_text("module demo.main\nfn main() {}\n")
+    for invalid in ("if", "two-words", "2bad"):
+        bad = member.with_name(invalid + ".swt")
+        bad.write_text("module nope\n")
+        errors = [d for d in diagnostics(ws, "check") if d["code"] == "E0410"]
+        check(errors and not any(d["fixes"] for d in errors),
+              f"decline non-source module path {invalid!r}", repr(errors))
+        bad.unlink()
+
+
 def test_phase2_subcommands_lints_pkg(sweat, td):
     print("\n=== Phase 2: lint, expand, asm, bloat, completions, doctor, clean, pkg lifecycle ===")
     lint_f = td / "lint_demo.swt"
@@ -175,6 +312,9 @@ fn main() {
         asm_case = "from asm'" if sh == "fish" else "asm)"
         check(any(asm_case in line and "strip" in line and "opt-notes" in line
                   for line in rc.stdout.splitlines()), f"sweat completions {sh} lists asm --strip")
+        fix_case = "from fix'" if sh == "fish" else "fix)"
+        check(any(fix_case in line and "lint" in line and "plan" in line and "include-medium" in line
+                  for line in rc.stdout.splitlines()), f"sweat completions {sh} lists fix --lint")
 
         if sh == "bash" and shutil.which("bash"):
             probe = run_cmd(["bash", "--noprofile", "--norc"], stdin_data=rc.stdout + """
@@ -440,6 +580,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sweat_overhaul_") as raw:
         td = Path(raw)
         test_phase1_cli_fix_explain_sarif(sweat, td)
+        test_source_repairs(sweat, td)
         test_phase2_subcommands_lints_pkg(sweat, td)
         test_phase5_fmt_doc_doctest_bench(sweat, td)
         test_phase6_7_test_runner_cov_profile(sweat, td)

@@ -978,9 +978,12 @@ pub fn resolve_ipv4(host: String) io fails IoError -> Ipv4Addr {
 fn append_tls_a(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
   bbuf_lit(inout a, inout b, r###"module std.tls
 use std.fs (read_to_string)
-use std.rt (syscall, heap_alloc, heap_free, str_ptr, str_len, load_u8, load_u64, store_u8, store_u64, to_i32, to_int, to_u8, to_u32, to_u64, to_usize, wrapping_mul, wrapping_sub)
+use std.rt (syscall, heap_alloc, heap_free, str_ptr, str_len, load_u8, load_u64, store_u8, store_u64, to_i32, to_int, to_u8, to_u32, to_u64, to_usize, wrapping_mul, wrapping_sub, ptr_from_int, int_from_ptr)
+@cfg(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64"))
+use std.rt (addr_of, zeroed_bytes)
 use std.core (ptr_off)
-use std.net (TcpStream, TcpListener)
+use std.net (TcpStream, TcpListener, NetOp)
+use std.thread (AtomicInt)
 use std.dns (Ipv4Addr, Ipv6Addr, parse_ipv4, resolve_ipv4, parse_ipv6, resolve_ipv6)
 use std.datetime (days_in_month, days_from_civil, civil_from_days)
 use std.pqc (
@@ -1002,6 +1005,7 @@ pub const TLS_GROUP_MLKEM1024: U32 = 0x0202u32
 pub const TLS_GROUP_X25519MLKEM1024: U32 = 0x11efu32
 pub const TLS_SIG_ED25519: U32 = 0x0807u32
 pub const TLS_SIG_MLDSA87: U32 = 0x0906u32
+pub const TLS_SIG_ECDSA_SECP256R1_SHA256: U32 = 0x0403u32
 
 pub struct TlsConfig {
   pub server_name: String
@@ -1098,6 +1102,343 @@ impl TlsConfig {
     (inout cas).push(ca_der)
     let alpns: List[String] = List.empty()
     TlsConfig(server_name: server_name, verify: true, insecure_skip_verify: false, ca_certs_der: cas, enable_mlkem1024: false, enable_hybrid_mlkem1024: false, alpn_protocols: alpns)
+  }
+}
+
+/* Client-certificate identity for mTLS, separate from the copyable
+   TlsConfig. Move-only: the first by-value transfer consumes it and the
+   private key buffer is wiped on drop. Ed25519 is supported in every
+   build using the existing std.pqc signer; the identity holds a single
+   owned copy of the seed, and callers should wipe any source copy they
+   retain. An optional OpenSSL-backed P-256 identity is available only
+   in an explicit opt-in build (Linux x86_64, --features openssl-p256
+   --link-c -lcrypto): libcrypto is linked explicitly at build time,
+   so the enabled build is not zero-libc, and the identity is selected
+   only by calling from_openssl_p256_*. Nothing is loaded or selected
+   at runtime. The caller supplies unencrypted DER/PEM key bytes, so
+   key material exists in caller-owned Sweat buffers before import
+   (the PEM constructor wipes its temporary DER copy after import);
+   callers must clear the originals they retain. After import the
+   identity holds only an opaque provider handle, and Drop releases
+   it inside the provider. The default zero-libc build has no OpenSSL
+   code and rejects the P-256 constructors cleanly. */
+pub struct ClientIdentity {
+  cert_chain_der: List[Bytes]
+  private_key: Bytes
+  kind: U8
+  p256_key: RawPtr
+}
+
+const TLS_CLIENT_IDENTITY_KIND_ED25519: U8 = 1u8
+const TLS_CLIENT_IDENTITY_KIND_OPENSSL_P256: U8 = 2u8
+
+impl ClientIdentity {
+  /* Package-internal empty identity for legacy call paths only; the
+     public *_with_identity entry points reject an unconfigured identity. */
+  pub(pkg) fn _none() -> ClientIdentity {
+    ClientIdentity(cert_chain_der: List.empty(), private_key: Bytes.empty(), kind: 0u8, p256_key: tls_null_raw())
+  }
+  pub fn is_configured(ref self) -> Bool {
+    self.cert_chain_der.len() > 0usize
+  }
+  pub fn zeroize(inout self) -> Unit {
+    secure_zero(inout self.private_key)
+    self.private_key = Bytes.empty()
+    tls_p256_key_free(self.p256_key)
+    self.p256_key = tls_null_raw()
+    self.kind = 0u8
+    self.cert_chain_der = List.empty()
+  }
+  /* Takes a fresh owned copy of seed32, validates it against the leaf,
+     and wipes the copy on failure. */
+  pub fn from_ed25519_der(cert_chain_der: List[Bytes], seed32: Bytes) io fails IoError -> ClientIdentity {
+    if seed32.len() != 32usize {
+      fail IoError(code: 22, message: "tls invalid Ed25519 client certificate identity")
+    }
+    var candidate = ClientIdentity(cert_chain_der: cert_chain_der, private_key: seed32.copy_range(0usize, 32usize), kind: TLS_CLIENT_IDENTITY_KIND_ED25519, p256_key: tls_null_raw())
+    if !tls_validate_configured_identity(candidate) {
+      candidate.zeroize()
+      fail IoError(code: 22, message: "tls invalid Ed25519 client certificate identity")
+    }
+    candidate
+  }
+  /* Preferred form: takes PKCS#8 DER by ref and extracts a sole-owned
+     seed copy, wiped on failure. */
+  pub fn from_ed25519_pkcs8_der(cert_chain_der: List[Bytes], ref pkcs8_der: Bytes) io fails IoError -> ClientIdentity {
+    var owned: Bytes = Bytes.empty()
+    if !tls_extract_ed25519_seed(pkcs8_der, inout owned) {
+      fail IoError(code: 22, message: "tls client unsupported PKCS#8 private key (expected Ed25519)")
+    }
+    match ClientIdentity.from_ed25519_der(cert_chain_der, owned) {
+      .err(e) { secure_zero(inout owned); fail e }
+      .ok(id) { secure_zero(inout owned); id }
+    }
+  }
+  pub fn from_ed25519_pem(cert_pem: String, key_pem: String) io fails IoError -> ClientIdentity {
+    let certs = pem_decode_certs(cert_pem)
+    if certs.len() == 0usize {
+      fail IoError(code: 22, message: "tls client PEM contains no certificates")
+    }
+    var kder: Bytes = Bytes.empty()
+    match pem_decode_private_key(key_pem) {
+      .none { fail IoError(code: 22, message: "tls client PEM contains no private key") }
+      .some(b) { kder = b }
+    }
+    match ClientIdentity.from_ed25519_pkcs8_der(certs, kder) {
+      .err(e) { secure_zero(inout kder); fail e }
+      .ok(id) { secure_zero(inout kder); id }
+    }
+  }
+  /* Optional OpenSSL-backed P-256 identity. The caller passes
+     unencrypted PKCS#8 DER (by ref) -- key bytes therefore exist in a
+     caller-owned Sweat buffer during import, and the caller must
+     clear that original (the PEM form below wipes its own temporary
+     DER copy). Import uses only the established OpenSSL 3 PKCS#8
+     decoder with exact-length consumption and bounded size, then
+     provider private/pairwise checks; traditional SEC1 and trailing
+     bytes are rejected. After import the key is opaque inside the
+     provider. Sweat validates the chain with the same client-role/
+     time checks as Ed25519 and requires a secp256r1 leaf whose public
+     point matches the provider key. Without the explicit opt-in
+     build (Linux x86_64, --features openssl-p256, --link-c -lcrypto;
+     not zero-libc when enabled) this fails cleanly. */
+  pub fn from_openssl_p256_pkcs8_der(cert_chain_der: List[Bytes], ref pkcs8_der: Bytes) io fails IoError -> ClientIdentity {
+    let key = tls_p256_parse_pkcs8(pkcs8_der)
+    if int_from_ptr(key) == 0usize {
+      fail IoError(code: 22, message: "tls OpenSSL P-256 client identity unavailable or invalid unencrypted PKCS#8 key (requires Linux x86_64, --features openssl-p256, --link-c -lcrypto)")
+    }
+    var candidate = ClientIdentity(cert_chain_der: cert_chain_der, private_key: Bytes.empty(), kind: TLS_CLIENT_IDENTITY_KIND_OPENSSL_P256, p256_key: key)
+    if !tls_validate_configured_identity(candidate) {
+      candidate.zeroize()
+      fail IoError(code: 22, message: "tls invalid OpenSSL P-256 client certificate identity (expected matching prime256v1 leaf)")
+    }
+    candidate
+  }
+  pub fn from_openssl_p256_pem(cert_pem: String, key_pem: String) io fails IoError -> ClientIdentity {
+    if key_pem.len() > 32768usize {
+      fail IoError(code: 22, message: "tls P-256 private key PEM exceeds 32 KiB")
+    }
+    let certs = pem_decode_certs(cert_pem)
+    if certs.len() == 0usize {
+      fail IoError(code: 22, message: "tls client PEM contains no certificates")
+    }
+    var kder: Bytes = Bytes.empty()
+    match pem_decode_private_key(key_pem) {
+      .none { fail IoError(code: 22, message: "tls client PEM contains no private key") }
+      .some(b) { kder = b }
+    }
+    match ClientIdentity.from_openssl_p256_pkcs8_der(certs, kder) {
+      .err(e) { secure_zero(inout kder); fail e }
+      .ok(id) { secure_zero(inout kder); id }
+    }
+  }
+}
+
+impl Drop for ClientIdentity {
+  fn drop(inout self) -> Unit {
+    secure_zero(inout self.private_key)
+    tls_p256_key_free(self.p256_key)
+    self.p256_key = tls_null_raw()
+  }
+}
+
+/* OpenSSL provider glue for the optional P-256 identity. Linkage and
+   selection are separate, both explicit: the provider library is
+   linked at build time only when the caller opts in with
+   --features openssl-p256 --link-c -lcrypto (Linux x86_64; the
+   enabled build links libc/libcrypto and is not zero-libc), and the
+   identity kind is selected only by calling from_openssl_p256_*.
+   Sweat uses the linked library's configured providers. Other builds
+   compiles the inert stubs below, so the default zero-libc binary
+   contains no OpenSSL references. Key decoding, provider
+   private/pairwise checks and signing happen inside the established
+   OpenSSL EVP provider; Sweat marshals public buffers, the borrowed
+   caller DER during decode, and the TLS transcript content. */
+fn tls_null_raw() -> RawPtr {
+  let p = unsafe { ptr_from_int(0usize) }
+  p
+}
+
+@cfg(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64"))
+extern "C" {
+  fn EVP_PKEY_free(pkey: RawPtr) -> Unit
+  fn EVP_PKEY_is_a(pkey: RawPtr, name: RawPtr) -> I32
+  fn EVP_PKEY_get_group_name(pkey: RawPtr, name: RawPtr, name_sz: USize, gname_len: RawPtr) -> I32
+  fn EVP_PKEY_get_octet_string_param(pkey: RawPtr, key_name: RawPtr, buf: RawPtr, max_buf_sz: USize, out_len: RawPtr) -> I32
+  fn d2i_PKCS8_PRIV_KEY_INFO(a: RawPtr, pp: RawPtr, length: USize) -> RawPtr
+  fn PKCS8_PRIV_KEY_INFO_free(p8: RawPtr) -> Unit
+  fn EVP_PKCS82PKEY(p8: RawPtr) -> RawPtr
+  fn EVP_PKEY_CTX_new_from_pkey(libctx: RawPtr, pkey: RawPtr, propq: RawPtr) -> RawPtr
+  fn EVP_PKEY_CTX_free(ctx: RawPtr) -> Unit
+  fn EVP_PKEY_private_check(ctx: RawPtr) -> I32
+  fn EVP_PKEY_pairwise_check(ctx: RawPtr) -> I32
+  fn EVP_MD_CTX_new() -> RawPtr
+  fn EVP_MD_CTX_free(ctx: RawPtr) -> Unit
+  fn EVP_sha256() -> RawPtr
+  fn EVP_DigestSignInit(ctx: RawPtr, pctx: RawPtr, md_type: RawPtr, md_engine: RawPtr, pkey: RawPtr) -> I32
+  fn EVP_DigestSign(ctx: RawPtr, sigret: RawPtr, siglen: RawPtr, tbs: RawPtr, tbslen: USize) -> I32
+}
+
+@cfg(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64"))
+fn tls_p256_key_free(key: RawPtr) -> Unit {
+  if int_from_ptr(key) != 0usize { unsafe { EVP_PKEY_free(key) } }
+}
+@cfg(not(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64")))
+fn tls_p256_key_free(_key: RawPtr) -> Unit {}
+
+const TLS_P256_MAX_PKCS8_DER: USize = 16384usize
+
+@cfg(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64"))
+fn tls_p256_parse_pkcs8(ref der: Bytes) -> RawPtr {
+  if der.len() == 0usize || der.len() > TLS_P256_MAX_PKCS8_DER { return tls_null_raw() }
+  let start = unsafe { addr_of(der[0usize]) }
+  var cur = start
+  /* Explicit PKCS#8 PrivateKeyInfo decode only: traditional SEC1 and
+     other formats are rejected by the decoder itself. */
+  let p8 = unsafe { d2i_PKCS8_PRIV_KEY_INFO(tls_null_raw(), addr_of(cur), der.len()) }
+  if int_from_ptr(p8) == 0usize { return tls_null_raw() }
+  /* Exact consumption: the decoder cursor must land exactly at the end
+     of the supplied DER; any trailing bytes reject the import. */
+  if int_from_ptr(cur) != int_from_ptr(start) + der.len() {
+    unsafe { PKCS8_PRIV_KEY_INFO_free(p8) }
+    return tls_null_raw()
+  }
+  let pkey = unsafe { EVP_PKCS82PKEY(p8) }
+  unsafe { PKCS8_PRIV_KEY_INFO_free(p8) }
+  if int_from_ptr(pkey) == 0usize { return tls_null_raw() }
+  if !tls_p256_key_shape_ok(pkey) {
+    tls_p256_key_free(pkey)
+    return tls_null_raw()
+  }
+  /* Provider import checks on the actual keypair (a type-capability
+     query such as EVP_PKEY_can_sign would not suffice): a valid
+     private component, consistent with the public component. */
+  let ctx = unsafe { EVP_PKEY_CTX_new_from_pkey(tls_null_raw(), pkey, tls_null_raw()) }
+  if int_from_ptr(ctx) == 0usize {
+    unsafe { EVP_PKEY_free(pkey) }
+    return tls_null_raw()
+  }
+  let priv_ok = unsafe { EVP_PKEY_private_check(ctx) }
+  let pair_ok = unsafe { EVP_PKEY_pairwise_check(ctx) }
+  unsafe { EVP_PKEY_CTX_free(ctx) }
+  if priv_ok != 1i32 || pair_ok != 1i32 {
+    unsafe { EVP_PKEY_free(pkey) }
+    return tls_null_raw()
+  }
+  pkey
+}
+@cfg(not(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64")))
+fn tls_p256_parse_pkcs8(ref _der: Bytes) -> RawPtr { tls_null_raw() }
+
+@cfg(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64"))
+fn tls_p256_key_shape_ok(key: RawPtr) -> Bool {
+  let ec = unsafe { EVP_PKEY_is_a(key, str_ptr("EC\0")) }
+  if ec != 1i32 { return false }
+  let group = zeroed_bytes(64usize)
+  var n = 0usize
+  let r = unsafe { EVP_PKEY_get_group_name(key, addr_of(group[0usize]), group.len(), addr_of(n)) }
+  r == 1i32 && n == 10usize && ct_eq(group.copy_range(0usize, n), "prime256v1".as_bytes())
+}
+
+@cfg(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64"))
+fn tls_p256_matches(key: RawPtr, ref expected: Bytes) -> Bool {
+  if int_from_ptr(key) == 0usize { return false }
+  let point = zeroed_bytes(65usize)
+  var n = 0usize
+  let r = unsafe { EVP_PKEY_get_octet_string_param(key, str_ptr("pub\0"), addr_of(point[0usize]), point.len(), addr_of(n)) }
+  r == 1i32 && n == point.len() && ct_eq(point, expected)
+}
+@cfg(not(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64")))
+fn tls_p256_matches(_key: RawPtr, ref _expected: Bytes) -> Bool { false }
+
+@cfg(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64"))
+fn tls_p256_sign(key: RawPtr, ref msg: Bytes) -> Option[Bytes] {
+  if int_from_ptr(key) == 0usize || msg.len() == 0usize { return Option.none }
+  let ctx = unsafe { EVP_MD_CTX_new() }
+  if int_from_ptr(ctx) == 0usize { return Option.none }
+  let md = unsafe { EVP_sha256() }
+  if int_from_ptr(md) == 0usize {
+    unsafe { EVP_MD_CTX_free(ctx) }
+    return Option.none
+  }
+  let init = unsafe { EVP_DigestSignInit(ctx, tls_null_raw(), md, tls_null_raw(), key) }
+  if init != 1i32 {
+    unsafe { EVP_MD_CTX_free(ctx) }
+    return Option.none
+  }
+  /* EVP_DigestSign takes the available space in n and returns the bytes written. */
+  let sig = zeroed_bytes(128usize)
+  var n = sig.len()
+  let r = unsafe { EVP_DigestSign(ctx, addr_of(sig[0usize]), addr_of(n), addr_of(msg[0usize]), msg.len()) }
+  unsafe { EVP_MD_CTX_free(ctx) }
+  if r != 1i32 || n == 0usize || n > sig.len() { return Option.none }
+  Option.some(sig.copy_range(0usize, n))
+}
+@cfg(not(all(feature = "openssl-p256", target_os = "linux", target_arch = "x86_64")))
+fn tls_p256_sign(_key: RawPtr, ref _msg: Bytes) -> Option[Bytes] { Option.none }
+
+fn tls_extract_ed25519_seed(ref der: Bytes, inout out: Bytes) -> Bool {
+  var root = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
+  match der_read_tlv(der, 0usize, der.len()) {
+    .none { return false }
+    .some(v) { root = v }
+  }
+  if root.tag != 0x30u8 || root.end != der.len() { return false }
+  var ver = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
+  match der_read_tlv(der, root.content_start, root.end) {
+    .none { return false }
+    .some(v) { ver = v }
+  }
+  var alg_v = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
+  match der_read_tlv(der, ver.end, root.end) {
+    .none { return false }
+    .some(v) { alg_v = v }
+  }
+  if alg_v.tag != 48u8 { return false }
+  match der_read_tlv(der, alg_v.content_start, alg_v.end) {
+    .none { return false }
+    .some(oid) {
+      if signing_key_oid(der, oid, alg_v.end) != "ed25519" { return false }
+    }
+  }
+  var pk_oct = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
+  match der_read_tlv(der, alg_v.end, root.end) {
+    .none { return false }
+    .some(v) { pk_oct = v }
+  }
+  if pk_oct.tag != 0x04u8 || pk_oct.end != root.end { return false }
+  let inner_len = pk_oct.end - pk_oct.content_start
+  if inner_len == 32usize {
+    out = der.copy_range(pk_oct.content_start, 32usize)
+    return true
+  }
+  match der_read_tlv(der, pk_oct.content_start, pk_oct.end) {
+    .none { false }
+    .some(inner) {
+      if inner.tag == 0x04u8 && inner.end - inner.content_start == 32usize && inner.end == pk_oct.end {
+        out = der.copy_range(inner.content_start, 32usize)
+        true
+      } else {
+        false
+      }
+    }
+  }
+}
+
+/* Check the same client role, lifetime and key binding at import and
+   again before a TLS or QUIC handshake. */
+fn tls_validate_configured_identity(ref identity: ClientIdentity) io -> Bool {
+  if identity.cert_chain_der.len() == 0usize || identity.cert_chain_der.len() > 8usize { return false }
+  match x509_parse_for_role(identity.cert_chain_der[0], X509_TLS_CLIENT, Bytes.empty()) {
+    .none { false }
+    .some(leaf) {
+      if !x509_time_valid(leaf, tls_now_unix_sec()) { return false }
+      if identity.kind == TLS_CLIENT_IDENTITY_KIND_OPENSSL_P256 {
+        return leaf.spki_alg == "secp256r1" && tls_p256_matches(identity.p256_key, leaf.spki_pubkey)
+      }
+      if identity.kind != TLS_CLIENT_IDENTITY_KIND_ED25519 || identity.private_key.len() != 32usize { return false }
+      leaf.spki_alg == "ed25519" && ct_eq(ed25519_public_key(identity.private_key), leaf.spki_pubkey)
+    }
   }
 }
 
@@ -1413,6 +1754,7 @@ fn parse_san_ext(ref data: Bytes, ext_val: DerView, inout san_dns: List[String],
 const X509_INSPECT: U32 = 0u32
 const X509_TLS_LEAF: U32 = 1u32
 const X509_ISSUER: U32 = 2u32
+const X509_TLS_CLIENT: U32 = 3u32
 
 fn x509_key_usage(ref data: Bytes, oct: DerView, role: U32) -> Bool {
   let bits = match der_read_tlv(data, oct.content_start, oct.end) {
@@ -1426,7 +1768,7 @@ fn x509_key_usage(ref data: Bytes, oct: DerView, role: U32) -> Bool {
   if unused > 7u8 || (len == 3usize && unused != 7u8) { return false }
   if (last & ((1u32 << (to_u32(unused) + 1u32)) - 1u32)) != (1u32 << to_u32(unused)) { return false }
   let flags = data[bits.content_start + 1usize]
-  if role == X509_TLS_LEAF { return (flags & 128u8) != 0u8 }
+  if role == X509_TLS_LEAF || role == X509_TLS_CLIENT { return (flags & 128u8) != 0u8 }
   if role == X509_ISSUER { return (flags & 4u8) != 0u8 }
   true
 }
@@ -1446,7 +1788,9 @@ fn x509_extended_usage(ref data: Bytes, oct: DerView, role: U32) -> Bool {
     }
     if oid.tag != 6u8 || oid.content_start == oid.end { return false }
     let value = String.from_bytes_hex(data.copy_range(oid.content_start, oid.end - oid.content_start))
-    if value == "2b06010505070301" || value == "551d2500" { allowed = true }
+    if role == X509_TLS_CLIENT {
+      if value == "2b06010505070302" || value == "551d2500" { allowed = true }
+    } else if value == "2b06010505070301" || value == "551d2500" { allowed = true }
     pos = oid.end
   }
   role == X509_INSPECT || allowed
@@ -2932,6 +3276,35 @@ fn make_zeros(n: USize) -> Bytes {
   out
 }
 
+// All copies use the same socket and record numbers. One reader and one
+// writer can proceed independently. A second operation in the same direction
+// fails with EBUSY. The reserved all-ones value is outside tls_check_seq_limit.
+struct TlsTransport {
+  socket: TcpStream
+  cipher: U32
+  tx: AtomicInt
+  rx: AtomicInt
+}
+
+fn tls_transport(fd: I32, cipher: U32) -> Option[TlsTransport] {
+  Option.some(TlsTransport(socket: TcpStream.from_raw_fd(fd), cipher: cipher, tx: AtomicInt.new(0), rx: AtomicInt.new(0)))
+}
+
+fn tls_claim_seq(ref counter: AtomicInt) fails IoError -> U64 {
+  let n = counter.load()
+  if n == -1 || !counter.compare_exchange(n, -1) {
+    fail IoError(code: 16, message: "TLS record operation in progress")
+  }
+  to_u64(n)
+}
+
+// A partial record cannot be retried safely. Retire the handle and wake
+// any other direction still blocked in the kernel, while op pins its fd.
+fn tls_stop(ref transport: TlsTransport, ref op: NetOp) io {
+  transport.socket.close()
+  let _ = unsafe { syscall(48, op.fd, 2) }
+}
+
 pub struct TlsStream {
   pub fd: I32
   pub cipher_suite: U32
@@ -2942,14 +3315,30 @@ pub struct TlsStream {
   pub alpn: String
   client_key: Bytes
   client_iv: Bytes
-  write_seq: U64
   server_key: Bytes
   server_iv: Bytes
-  read_seq: U64
+  transport: Option[TlsTransport]
   closed: Bool
 }
 
 impl TlsStream {
+  fn live(ref self) fails IoError -> TlsTransport {
+    let t = self.transport else { fail IoError(code: 9, message: "no TLS transport") }
+    if t.socket.fd != self.fd || t.cipher != self.cipher_suite {
+      fail IoError(code: 9, message: "TLS transport metadata changed")
+    }
+    t
+  }
+  // Hand the connection to another protocol without leaving the HTTP or
+  // TLS handle able to consume any of its records. Keep both counters.
+  pub(pkg) fn for_upgrade(ref self) io fails IoError -> TlsStream {
+    var t = self.live()?
+    let fd = t.socket.take_fd()?
+    t.socket = TcpStream.from_raw_fd(fd)
+    var stream = self
+    stream.transport = Option.some(t)
+    stream
+  }
   pub fn connect_ipv4(a: U8, b: U8, c: U8, d: U8, port: U32, cfg: TlsConfig) io fails IoError -> TlsStream {
     var tcp = TcpStream.connect_ipv4(a, b, c, d, port)?
     TlsStream.upgrade(inout tcp, cfg)?
@@ -2957,10 +3346,45 @@ impl TlsStream {
 
   /* Takes ownership of the connected descriptor, including on handshake failure. */
   pub fn upgrade(inout tcp: TcpStream, cfg: TlsConfig) io fails IoError -> TlsStream {
-    let fd = tcp.fd
-    if fd < 0i32 { fail IoError(code: 9, message: "TLS upgrade requires an open TCP stream") }
+    let no_identity = ClientIdentity._none()
+    TlsStream.tls_upgrade_common(inout tcp, cfg, no_identity)?
+  }
+
+  pub fn connect(host: String, port: U32, cfg: TlsConfig) io fails IoError -> TlsStream {
+    let no_identity = ClientIdentity._none()
+    TlsStream.tls_connect_common(host, port, cfg, no_identity)?
+  }
+
+  /* mTLS variants. The identity is borrowed by ref for this one handshake,
+     is sent only after the server is authenticated, and the handshake
+     fails if the server does not request a certificate. An absent or
+     cleared identity is rejected. */
+  pub fn upgrade_with_identity(inout tcp: TcpStream, cfg: TlsConfig, ref identity: ClientIdentity) io fails IoError -> TlsStream {
+    if !identity.is_configured() {
+      fail IoError(code: 22, message: "tls client identity is absent or cleared")
+    }
+    TlsStream.tls_upgrade_common(inout tcp, cfg, identity)?
+  }
+
+  pub fn connect_ipv4_with_identity(a: U8, b: U8, c: U8, d: U8, port: U32, cfg: TlsConfig, ref identity: ClientIdentity) io fails IoError -> TlsStream {
+    if !identity.is_configured() {
+      fail IoError(code: 22, message: "tls client identity is absent or cleared")
+    }
+    var tcp = TcpStream.connect_ipv4(a, b, c, d, port)?
+    TlsStream.upgrade_with_identity(inout tcp, cfg, identity)?
+  }
+
+  pub fn connect_with_identity(host: String, port: U32, cfg: TlsConfig, ref identity: ClientIdentity) io fails IoError -> TlsStream {
+    if !identity.is_configured() {
+      fail IoError(code: 22, message: "tls client identity is absent or cleared")
+    }
+    TlsStream.tls_connect_common(host, port, cfg, identity)?
+  }
+
+  fn tls_upgrade_common(inout tcp: TcpStream, cfg: TlsConfig, ref identity: ClientIdentity) io fails IoError -> TlsStream {
+    let fd = tcp.take_fd()?
     tcp.fd = -1i32
-    match tls_handshake_on_fd(fd, cfg) {
+    match tls_handshake_on_fd_id(fd, cfg, identity) {
       .err(e) {
         let _ = unsafe { syscall(3, fd) }
         fail e
@@ -2969,15 +3393,21 @@ impl TlsStream {
     }
   }
 
-  pub fn connect(host: String, port: U32, cfg: TlsConfig) io fails IoError -> TlsStream {
+  fn tls_connect_common(host: String, port: U32, cfg: TlsConfig, ref identity: ClientIdentity) io fails IoError -> TlsStream {
     var c2 = cfg
     if c2.server_name.len() == 0usize {
       c2.server_name = host
     }
     if parse_ipv6(host).is_some() {
+      if identity.is_configured() {
+        return TlsStream.connect_ipv6_with_identity(host, port, c2, identity)?
+      }
       return TlsStream.connect_ipv6(host, port, c2)?
     }
     let ip = resolve_ipv4(host)?
+    if identity.is_configured() {
+      return TlsStream.connect_ipv4_with_identity(ip.a, ip.b, ip.c, ip.d, port, c2, identity)?
+    }
     TlsStream.connect_ipv4(ip.a, ip.b, ip.c, ip.d, port, c2)?
   }
 
@@ -2985,6 +3415,9 @@ impl TlsStream {
     if self.closed {
       fail IoError(code: 32, message: "tls stream is closed")
     }
+    let t = self.live()?
+    let op = t.socket.acquire()?
+    var seq = tls_claim_seq(t.tx)?
     var off: USize = 0usize
     while off < data.len() {
       var chunk_len = data.len() - off
@@ -2992,12 +3425,13 @@ impl TlsStream {
         chunk_len = 16384usize
       }
       let chunk = data.copy_range(off, chunk_len)
-      var wseq = self.write_seq
-      let sr = tls_send_encrypted_record(self.fd, self.cipher_suite, self.client_key, self.client_iv, inout wseq, 23u8, chunk)
-      self.write_seq = wseq
-      sr?
+      match tls_send_encrypted_record(op.fd, t.cipher, self.client_key, self.client_iv, inout seq, 23u8, chunk) {
+        .err(e) { tls_stop(t, op); self.closed = true; fail e }
+        .ok(_) {}
+      }
       off += chunk_len
     }
+    t.tx.store(to_int(seq))
   }
 
   pub fn write_all(inout self, data: String) io fails IoError -> Unit {
@@ -3009,14 +3443,18 @@ impl TlsStream {
     if self.closed {
       return Bytes.empty()
     }
+    let t = self.live()?
+    let op = t.socket.acquire()?
+    var seq = tls_claim_seq(t.rx)?
     var empty_records = 0usize
     loop {
-      var rseq = self.read_seq
-      let rec_res = tls_read_encrypted_record(self.fd, self.cipher_suite, self.server_key, self.server_iv, inout rseq)
-      self.read_seq = rseq
-      let rec_opt = rec_res?
+      let rec_opt = match tls_read_encrypted_record(op.fd, t.cipher, self.server_key, self.server_iv, inout seq) {
+        .err(e) { tls_stop(t, op); self.closed = true; fail e }
+        .ok(v) { v }
+      }
       match rec_opt {
         .none {
+          tls_stop(t, op)
           self.closed = true
           fail IoError(code: 104, message: "tls peer closed connection without close_notify")
         }
@@ -3026,6 +3464,7 @@ impl TlsStream {
             continue
           }
           if rec.rec_type == 21u8 {
+            tls_stop(t, op)
             self.closed = true
             if rec.data.len() >= 2usize && rec.data[1] == 0u8 {
               return Bytes.empty()
@@ -3036,13 +3475,16 @@ impl TlsStream {
             if rec.data.len() == 0usize {
               empty_records += 1usize
               if empty_records > 100usize {
+                tls_stop(t, op)
                 self.closed = true
                 fail IoError(code: 71, message: "tls too many empty application data records")
               }
               continue
             }
+            t.rx.store(to_int(seq))
             return rec.data
           }
+          tls_stop(t, op)
           self.closed = true
           fail IoError(code: 71, message: "tls unknown encrypted record content type")
         }
@@ -3056,20 +3498,26 @@ impl TlsStream {
   }
 
   pub fn close(inout self) io -> Unit {
-    if !self.closed {
-      var cn: Bytes = Bytes.empty()
-      (inout cn).push(1u8)
-      (inout cn).push(0u8)
-      var cseq = self.write_seq
-      let _ = tls_send_encrypted_record(self.fd, self.cipher_suite, self.client_key, self.client_iv, inout cseq, 21u8, cn)
-      self.write_seq = cseq
-      self.closed = true
+    if let t = self.transport {
+      if self.fd != t.socket.fd { return }
+      if let op = t.socket.acquire() {
+        t.socket.close()
+        if !self.closed {
+          if let current = tls_claim_seq(t.tx) {
+            var seq = current
+            let _ = tls_send_encrypted_record(op.fd, t.cipher, self.client_key, self.client_iv, inout seq, 21u8, b"\x01\x00")
+          }
+        }
+        let _ = unsafe { syscall(48, op.fd, 2) }
+      }
+      self.transport = Option.none
     }
+    self.closed = true
     secure_zero(inout self.client_key)
     secure_zero(inout self.client_iv)
     secure_zero(inout self.server_key)
     secure_zero(inout self.server_iv)
-    let _ = unsafe { syscall(3, self.fd) }
+    self.fd = -1i32
   }
 }
 
@@ -3200,7 +3648,7 @@ fn tls_server_share(ref cfg: TlsConfig, ref ch: Bytes, ref sh: Bytes, inout x_sk
 }
 
 struct TlsPeerFlight {
-  sig_alg: U32, cn: String, alpn: String, cert_request: Bool, parameters: Bytes, early_data_accepted: Bool
+  sig_alg: U32, cn: String, alpn: String, cert_request: Bool, parameters: Bytes, early_data_accepted: Bool, cert_request_msg: Bytes
 }
 
 fn quic_next_message(inout hr: HsReader) fails IoError -> Bytes {
@@ -3226,6 +3674,7 @@ fn tls_server_flight(fd: I32, ref cfg: TlsConfig, inout hr: HsReader, cipher: U3
   var neg_alpn = ""
   var stage: Int = 0
   var got_cert_req = false
+  var cert_req_msg: Bytes = Bytes.empty()
   var hs_err = ""
   var hs_err_code: Int = 71
   var s_hs_seq = 0u64
@@ -3262,6 +3711,7 @@ fn tls_server_flight(fd: I32, ref cfg: TlsConfig, inout hr: HsReader, cipher: U3
         break
       }
       got_cert_req = true
+      cert_req_msg = msg
       stage = 2
       (inout transcript).extend(msg)
     } else if mtype == 11u8 {
@@ -3424,7 +3874,147 @@ fn tls_server_flight(fd: I32, ref cfg: TlsConfig, inout hr: HsReader, cipher: U3
   }
   if hs_err.len() > 0usize { fail IoError(code: hs_err_code, message: hs_err) }
   if quic && hr.pos != hr.buf.len() { fail IoError(code: 71, message: "unexpected TLS data after QUIC Finished") }
-  TlsPeerFlight(sig_alg: peer_sig_alg, cn: peer_cn, alpn: neg_alpn, cert_request: got_cert_req, parameters: tp, early_data_accepted: early_data_accepted)
+  TlsPeerFlight(sig_alg: peer_sig_alg, cn: peer_cn, alpn: neg_alpn, cert_request: got_cert_req, parameters: tp, early_data_accepted: early_data_accepted, cert_request_msg: cert_req_msg)
+}
+
+/* RFC 8446 §4.3 CertificateRequest (TLS 1.3 extension form). The context
+   must be empty, signature_algorithms (13) must be present with a valid
+   non-empty list containing the identity's scheme (Ed25519, or
+   ecdsa_secp256r1_sha256 for an OpenSSL P-256 identity), duplicate
+   extensions are rejected,
+   and certificate_authorities (47), when present, must be non-empty with
+   well-formed entries, one of which names a subject or issuer in the
+   identity chain. Chain names are parsed once and matched by byte range
+   against the message, without copying authority entries. */
+fn tls_certificate_request_accepts(ref msg: Bytes, ref identity: ClientIdentity) -> Bool {
+  if msg.len() < 11usize || msg[0] != 13u8 { return false }
+  let mlen = (to_usize(msg[1]) << 16usize) | (to_usize(msg[2]) << 8usize) | to_usize(msg[3])
+  if mlen + 4usize != msg.len() { return false }
+  if msg[4] != 0u8 { return false }
+  var pos = 5usize
+  if pos + 2usize > msg.len() { return false }
+  let ext_len = tls_u16(msg, pos)
+  pos += 2usize
+  let ext_end = pos + ext_len
+  if ext_end != msg.len() { return false }
+  var names: List[Bytes] = List.empty()
+  for cert_der in identity.cert_chain_der {
+    match x509_parse(cert_der) {
+      .none {}
+      .some(cert) {
+        (inout names).push(cert.subject_raw)
+        (inout names).push(cert.issuer_raw)
+      }
+    }
+  }
+  let want_scheme = if identity.kind == TLS_CLIENT_IDENTITY_KIND_OPENSSL_P256 { to_usize(TLS_SIG_ECDSA_SECP256R1_SHA256) } else { to_usize(TLS_SIG_ED25519) }
+  var saw_schemes = false
+  var scheme_ok = false
+  var saw_auth = false
+  var auth_ok = false
+  var seen_types: List[USize] = List.empty()
+  while pos < ext_end {
+    if pos + 4usize > ext_end { return false }
+    let etype = tls_u16(msg, pos)
+    let elen = tls_u16(msg, pos + 2usize)
+    pos += 4usize
+    if pos + elen > ext_end { return false }
+    if seen_types.len() >= 32usize { return false }
+    for seen in seen_types {
+      if seen == etype { return false }
+    }
+    (inout seen_types).push(etype)
+    if etype == 13usize {
+      saw_schemes = true
+      if elen < 4usize { return false }
+      let sl = tls_u16(msg, pos)
+      if sl == 0usize || sl != elen - 2usize || (sl & 1usize) != 0usize { return false }
+      var si = pos + 2usize
+      while si + 2usize <= pos + elen {
+        if tls_u16(msg, si) == want_scheme { scheme_ok = true }
+        si += 2usize
+      }
+    } else if etype == 47usize {
+      saw_auth = true
+      if elen < 4usize { return false }
+      let al = tls_u16(msg, pos)
+      if al == 0usize || al != elen - 2usize { return false }
+      /* Each authority is a u16-length-prefixed DER DistinguishedName. */
+      var ap = pos + 2usize
+      while ap < pos + elen {
+        if ap + 2usize > pos + elen { return false }
+        let nlen = tls_u16(msg, ap)
+        ap += 2usize
+        if nlen == 0usize || ap + nlen > pos + elen { return false }
+        for nm in names {
+          if nm.len() == nlen {
+            var eq = true
+            var bi = 0usize
+            while bi < nlen {
+              if msg[ap + bi] != nm[bi] { eq = false; break }
+              bi += 1usize
+            }
+            if eq { auth_ok = true }
+          }
+        }
+        ap += nlen
+      }
+      if ap != pos + elen { return false }
+    }
+    pos += elen
+  }
+  pos == ext_end && saw_schemes && scheme_ok && (!saw_auth || auth_ok)
+}
+
+/* Builds the client Certificate + CertificateVerify flight for the
+   configured identity (Ed25519, or OpenSSL P-256) after chain and size
+   validation. Extends the transcript with
+   both messages and returns their wire bytes; nothing is sent by this
+   function. The signature binds this handshake's transcript. */
+fn tls_build_client_cert_flight(ref identity: ClientIdentity, cipher: U32, inout transcript: Bytes) fails IoError -> Bytes {
+  var entries = Bytes.empty()
+  for der in identity.cert_chain_der {
+    if der.len() == 0usize || der.len() > 1048576usize || entries.len() + der.len() + 5usize > 1048572usize {
+      fail IoError(code: 22, message: "tls client certificate chain exceeds handshake size limit")
+    }
+    push_u24_be(inout entries, der.len())
+    (inout entries).extend(der)
+    push_u16_be(inout entries, 0u32)
+  }
+  var out = Bytes.empty()
+  (inout out).push(11u8)
+  push_u24_be(inout out, entries.len() + 4usize)
+  (inout out).push(0u8)
+  push_u24_be(inout out, entries.len())
+  (inout out).extend(entries)
+  (inout transcript).extend(out)
+  var signed = Bytes.empty()
+  var i = 0usize
+  while i < 64usize { (inout signed).push(32u8); i += 1usize }
+  (inout signed).extend("TLS 1.3, client CertificateVerify".as_bytes())
+  (inout signed).push(0u8)
+  (inout signed).extend(tls_hash(cipher, transcript))
+  var sig: Bytes = Bytes.empty()
+  var scheme = TLS_SIG_ED25519
+  if identity.kind == TLS_CLIENT_IDENTITY_KIND_OPENSSL_P256 {
+    scheme = TLS_SIG_ECDSA_SECP256R1_SHA256
+    match tls_p256_sign(identity.p256_key, signed) {
+      .none { secure_zero(inout signed); fail IoError(code: 22, message: "tls OpenSSL P-256 CertificateVerify signing failed") }
+      .some(s2) { sig = s2 }
+    }
+  } else {
+    sig = ed25519_sign(identity.private_key, signed)
+  }
+  secure_zero(inout signed)
+  var cv = Bytes.empty()
+  (inout cv).push(15u8)
+  push_u24_be(inout cv, 4usize + sig.len())
+  push_u16_be(inout cv, scheme)
+  push_u16_be(inout cv, to_u32(sig.len()))
+  (inout cv).extend(sig)
+  (inout transcript).extend(cv)
+  (inout out).extend(cv)
+  out
 }
 
 /* TLS 1.3 resumption ticket for QUIC 0-RTT (RFC 8446 §4.6.1 / RFC 9001 §4.6). */
@@ -3638,6 +4228,7 @@ pub fn quic_parse_new_session_ticket(ref msg: Bytes, ref resumption_secret: Byte
  * separately for Initial and Handshake, and validates peer transport parameters. */
 pub struct QuicTlsClient {
   cfg: TlsConfig
+  identity: ClientIdentity
   transcript: Bytes
   private_key: Bytes
   early_secret: Bytes
@@ -3724,6 +4315,27 @@ impl Drop for QuicTlsClient {
 
 impl QuicTlsClient {
   pub fn start(cfg: TlsConfig, ref parameters: Bytes) io fails IoError -> QuicTlsClient {
+    QuicTlsClient.start_ex(cfg, parameters, ClientIdentity._none())?
+  }
+
+  /* Moves the identity into this handshake state, where it is retained
+     across flights and wiped on drop. An absent or cleared identity, or
+     a verification-disabled config, is refused. There is no 0-RTT
+     variant: identity is sent only on a full handshake. */
+  pub fn start_with_identity(cfg: TlsConfig, ref parameters: Bytes, identity: ClientIdentity) io fails IoError -> QuicTlsClient {
+    if !identity.is_configured() {
+      fail IoError(code: 22, message: "tls client identity is absent or cleared")
+    }
+    QuicTlsClient.start_ex(cfg, parameters, identity)?
+  }
+
+  fn start_ex(cfg: TlsConfig, ref parameters: Bytes, identity: ClientIdentity) io fails IoError -> QuicTlsClient {
+    if identity.is_configured() && (cfg.insecure_skip_verify || !cfg.verify || cfg.ca_certs_der.len() == 0usize || cfg.server_name.len() == 0usize || cfg.alpn_protocols.len() == 0usize) {
+      fail IoError(code: 22, message: "QUIC client identity requires a verified server name, trust roots and ALPN")
+    }
+    if identity.is_configured() && !tls_validate_configured_identity(identity) {
+      fail IoError(code: 22, message: "tls invalid configured client certificate identity")
+    }
     if !cfg.verify || cfg.insecure_skip_verify || cfg.ca_certs_der.len() == 0usize || cfg.server_name.len() == 0usize || cfg.alpn_protocols.len() == 0usize {
       fail IoError(code: 22, message: "QUIC client requires a verified server name, trust roots and ALPN")
     }
@@ -3735,7 +4347,7 @@ impl QuicTlsClient {
       .ok(hello) { hello }
       .err(e) { secure_zero(inout sk); fail e }
     }
-    QuicTlsClient(cfg: cfg, transcript: ch, private_key: sk, early_secret: Bytes.empty(), client_early_traffic: Bytes.empty(), handshake_secret: Bytes.empty(), client_traffic: Bytes.empty(), server_traffic: Bytes.empty(), offered_psk: false, psk_selected: false, phase: 0u8)
+    QuicTlsClient(cfg: cfg, identity: identity, transcript: ch, private_key: sk, early_secret: Bytes.empty(), client_early_traffic: Bytes.empty(), handshake_secret: Bytes.empty(), client_traffic: Bytes.empty(), server_traffic: Bytes.empty(), offered_psk: false, psk_selected: false, phase: 0u8)
   }
 
   pub fn start_0rtt(cfg: TlsConfig, ref parameters: Bytes, ref ticket: QuicSessionTicket) io fails IoError -> QuicTlsClient {
@@ -3757,7 +4369,7 @@ impl QuicTlsClient {
       .err(e) { secure_zero(inout sk); secure_zero(inout early); fail e }
     }
     let early_tr = tls_derive_secret(cipher, early, "c e traffic", ch)
-    QuicTlsClient(cfg: cfg, transcript: ch, private_key: sk, early_secret: early, client_early_traffic: early_tr, handshake_secret: Bytes.empty(), client_traffic: Bytes.empty(), server_traffic: Bytes.empty(), offered_psk: true, psk_selected: false, phase: 0u8)
+    QuicTlsClient(cfg: cfg, identity: ClientIdentity._none(), transcript: ch, private_key: sk, early_secret: early, client_early_traffic: early_tr, handshake_secret: Bytes.empty(), client_traffic: Bytes.empty(), server_traffic: Bytes.empty(), offered_psk: true, psk_selected: false, phase: 0u8)
   }
 
   pub fn early_traffic_secret(ref self) -> Bytes { self.client_early_traffic }
@@ -3811,7 +4423,18 @@ impl QuicTlsClient {
     let cfg = self.cfg
     let server_traffic = self.server_traffic
     let peer = tls_server_flight(-1i32, cfg, inout hr, cipher, server_traffic, empty, empty, inout self.transcript, true, self.psk_selected)?
-    if peer.cert_request { fail IoError(code: 94, message: "QUIC client certificate request unsupported") }
+    /* The server flight has been authenticated at this point; only now
+       may the identity be used. A configured identity is mandatory:
+       no silent downgrade when the server does not request it. */
+    if self.identity.is_configured() && !peer.cert_request {
+      fail IoError(code: 94, message: "QUIC server did not request a client certificate")
+    }
+    if peer.cert_request && !self.identity.is_configured() {
+      fail IoError(code: 94, message: "QUIC server requested a client certificate but none is configured")
+    }
+    if peer.cert_request && !tls_certificate_request_accepts(peer.cert_request_msg, self.identity) {
+      fail IoError(code: 71, message: "QUIC server CertificateRequest does not accept the configured client certificate")
+    }
     var derived = tls_hkdf_expand_label(cipher, self.handshake_secret, "derived", tls_hash(cipher, empty), 32usize)
     var master = tls_hkdf_extract(cipher, derived, make_zeros(32usize))
     secure_zero(inout self.handshake_secret)
@@ -3819,23 +4442,43 @@ impl QuicTlsClient {
     let exporter = QuicTlsExporter(secret: tls_derive_secret(cipher, master, "exp master", self.transcript))
     let client = tls_derive_secret(cipher, master, "c ap traffic", self.transcript)
     let server = tls_derive_secret(cipher, master, "s ap traffic", self.transcript)
+    var cf = Bytes.empty()
+    if peer.cert_request {
+      cf = tls_build_client_cert_flight(self.identity, cipher, inout self.transcript)?
+    }
     var cf_key = tls_hkdf_expand_label(cipher, self.client_traffic, "finished", empty, 32usize)
     let vd = tls_hmac(cipher, cf_key, tls_hash(cipher, self.transcript))
     secure_zero(inout cf_key)
     secure_zero(inout self.client_traffic)
     secure_zero(inout self.server_traffic)
-    var cf = Bytes.empty()
-    (inout cf).push(20u8)
-    push_u24_be(inout cf, 32usize)
-    (inout cf).extend(vd)
-    (inout self.transcript).extend(cf)
+    var fin_msg = Bytes.empty()
+    (inout fin_msg).push(20u8)
+    push_u24_be(inout fin_msg, 32usize)
+    (inout fin_msg).extend(vd)
+    (inout cf).extend(fin_msg)
+    (inout self.transcript).extend(fin_msg)
     let res_master = tls_derive_secret(cipher, master, "res master", self.transcript)
     secure_zero(inout master)
     QuicTlsFinished(exporter: exporter, client_finished: cf, client_secret: client, server_secret: server, resumption_secret: res_master, transport_parameters: peer.parameters, alpn: peer.alpn, psk_accepted: self.psk_selected, early_data_accepted: peer.early_data_accepted)
   }
 }
 
-fn tls_handshake_on_fd(fd: I32, cfg: TlsConfig) io fails IoError -> TlsStream {
+fn tls_handshake_on_fd(fd: I32, ref cfg: TlsConfig) io fails IoError -> TlsStream {
+  let no_identity = ClientIdentity._none()
+  tls_handshake_on_fd_id(fd, cfg, no_identity)?
+}
+
+fn tls_handshake_on_fd_id(fd: I32, ref cfg: TlsConfig, ref identity: ClientIdentity) io fails IoError -> TlsStream {
+  /* A configured identity requires full server authentication and a
+     valid identity; both are checked before any network output. */
+  if identity.is_configured() {
+    if cfg.insecure_skip_verify || !cfg.verify || cfg.ca_certs_der.len() == 0usize || cfg.server_name.len() == 0usize {
+      fail IoError(code: 22, message: "tls client identity requires verified server authentication")
+    }
+    if !tls_validate_configured_identity(identity) {
+      fail IoError(code: 22, message: "tls invalid configured client certificate identity")
+    }
+  }
   /* 1. Ephemeral key share generation */
   var x_sk = random_bytes(32usize)?
   let x_pk = x25519_public_key(x_sk)
@@ -3916,6 +4559,7 @@ fn tls_handshake_on_fd(fd: I32, cfg: TlsConfig) io fails IoError -> TlsStream {
     }
   }
   let got_cert_req = flight.cert_request
+  let cert_req_msg = flight.cert_request_msg
   let peer_sig_alg = flight.sig_alg
   let peer_cn = flight.cn
   let neg_alpn = flight.alpn
@@ -3935,7 +4579,10 @@ fn tls_handshake_on_fd(fd: I32, cfg: TlsConfig) io fails IoError -> TlsStream {
   secure_zero(inout c_ap_tr)
   secure_zero(inout s_ap_tr)
 
-  /* 7. Send optional middlebox CCS, empty Certificate if requested, and Client Finished */
+  /* 7. Send optional middlebox CCS, the client Certificate and
+     CertificateVerify when requested, an empty Certificate when requested
+     without an identity, and Client Finished. A configured identity is
+     mandatory: failing to request it is an error, not a downgrade. */
   var send_err = ""
   var send_err_code: Int = 71
   var ccs: Bytes = Bytes.empty()
@@ -3947,7 +4594,31 @@ fn tls_handshake_on_fd(fd: I32, cfg: TlsConfig) io fails IoError -> TlsStream {
     }
     .ok(_) {}
   }
-  if send_err.len() == 0usize && got_cert_req {
+  if send_err.len() == 0usize && identity.is_configured() && !got_cert_req {
+    send_err = "tls server did not request a client certificate"
+    send_err_code = 71
+  } else if send_err.len() == 0usize && got_cert_req && identity.is_configured() {
+    if tls_certificate_request_accepts(cert_req_msg, identity) {
+      match tls_build_client_cert_flight(identity, cipher, inout transcript) {
+        .err(e) {
+          send_err = e.message
+          send_err_code = e.code
+        }
+        .ok(cert_flight) {
+          match tls_send_encrypted_hs(fd, cipher, c_hs_key, c_hs_iv, inout c_hs_seq, cert_flight) {
+            .err(e) {
+              send_err = e.message
+              send_err_code = e.code
+            }
+            .ok(_) {}
+          }
+        }
+      }
+    } else {
+      send_err = "tls server CertificateRequest does not accept the configured client certificate"
+      send_err_code = 71
+    }
+  } else if send_err.len() == 0usize && got_cert_req {
     var ec: Bytes = Bytes.empty()
     (inout ec).push(11u8)
     (inout ec).push(0u8)
@@ -4007,10 +4678,9 @@ fn tls_handshake_on_fd(fd: I32, cfg: TlsConfig) io fails IoError -> TlsStream {
     alpn: neg_alpn,
     client_key: c_ap_key,
     client_iv: c_ap_iv,
-    write_seq: 0u64,
     server_key: s_ap_key,
     server_iv: s_ap_iv,
-    read_seq: 0u64,
+    transport: tls_transport(fd, cipher),
     closed: false
   )
 }

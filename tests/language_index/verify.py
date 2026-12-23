@@ -45,8 +45,8 @@ import time
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ADAPTER_PATH = HERE / "sweat.py"
-EXPECTED_BYTES = 8549
-EXPECTED_SHA256 = "eba5ff9626f2031432168a31da05be9015729b766f5d584715e847ef124c9b72"
+EXPECTED_BYTES = 8565
+EXPECTED_SHA256 = "e5ec912d9fc466becec44a352af43e1ae10869031eee55cc34e17f9e5ec1f7e2"
 BASELINE_SHA256 = "45a0291edcc515165ff515759d5dd40a26db21023f0149afae26fe6166ba6778"
 # Cross-checked with the published Sweat 1.1.2 executable as well as a
 # recompilation. A compiler regression could otherwise affect both builds.
@@ -367,7 +367,7 @@ def verify_interface_and_source(adapter, archive, compiler):
     for index, task in enumerate(TASKS):
         kernel = kernels[task]
         param = "n" if task in NUMERIC else "s"
-        if not (kernel.startswith(f"q{index} {param}=")
+        if not (kernel.startswith(f"q{index} {param} =")
                 or kernel.startswith(f"q{index} {param}->")):
             fail(f"kernel q{index} {task} has wrong prefix")
         if source.count(kernel) != 1:
@@ -412,7 +412,7 @@ def verify_interface_and_source(adapter, archive, compiler):
     }
     expected_counts = {
         "for": 52, "while": 28,
-        "zero locals": 44, "var table[257]": 12, "else if": 1,
+        "zero locals": 43, "var table[257]": 12, "else if": 1,
         "postfix updates": 46, "table updates": 4, "remainder assignments": 1,
     }
     if counts != expected_counts:
@@ -438,7 +438,7 @@ def verify_interface_and_source(adapter, archive, compiler):
         "simple": 83, "offset": 5, "inclusive_body_dominates_exit": 4,
         "inclusive_bound_lt_intmax": 3, "inclusive_literal": 1,
     })
-    if rule_counts != expected_rules or compounds != 5 or inlined_lengths != 33:
+    if rule_counts != expected_rules or compounds != 5 or inlined_lengths != 34:
         fail(f"rule counts {dict(rule_counts)}, compounds={compounds}, lengths={inlined_lengths}")
     print(f"rules: {dict(rule_counts)} compounds={compounds} lengths={inlined_lengths} hoists=0",
           flush=True)
@@ -552,6 +552,144 @@ def verify_generic_probes(adapter, compiler, work, env):
          {"": 0, "Aé": 429}),
         ("v = 0\ni = 0\nwhile i < len(s):\n    v += s[i] + i\n    i += 1\nreturn v",
          {"": 0, "Aé": 432}),
+        # Guard shields pre-statements (SPEC 12.4): the quote toggle sits
+        # outside the comma `if`, so the predicate must become the count
+        # tail; under a guard the toggle would never run on a quote byte.
+        ("q = 0\nv = 0\ni = 0\nwhile i < len(s):\n    if s[i] == 34:\n"
+         "        q = 1 - q\n    if s[i] == 44 and q == 0:\n        v += 1\n"
+         "    i += 1\nreturn v",
+         {"": 0, "a,b": 1, '"a,b",c': 1, 'a,"b,c",d': 2, ",,": 2}),
+        # Outside-prefix sum folds to a conditional tail; the same body
+        # inside the `if` keeps the guard. Both compute 4/6/8 for i>1.
+        ("v = 0\ni = 0\nwhile i < n:\n    x = i * 2\n    if i > 1:\n"
+         "        v += x\n    i += 1\nreturn v", {0: 0, 2: 0, 3: 4, 5: 18}),
+        ("v = 0\ni = 0\nwhile i < n:\n    if i > 1:\n        x = i * 2\n"
+         "        v += x\n    i += 1\nreturn v", {3: 4, 5: 18}),
+        # Outside-prefix max stays an ordinary loop: `v += i` runs for
+        # i < 2 before the guarded update is tested.
+        ("v = 0\nbest = 0\ni = 0\nwhile i < n:\n    v += i\n"
+         "    if i >= 2 and v > best:\n        best = v\n    i += 1\nreturn best",
+         {0: 0, 1: 0, 3: 3, 5: 10}),
+        # Descending border search: "ababab" matches at k=4 before the
+        # k=2 division by zero is reached; "abcab" reaches k=2 and traps.
+        # An ascending max scan would trap on "ababab" instead.
+        ("size = len(s)\nk = size - 1\nwhile k > 0:\n    i = 0\n"
+         "    while i < k and s[i] == s[size - k + i] and 10 // (k - 2) > 0:\n"
+         "        i += 1\n    if i == k:\n        return k\n    k -= 1\nreturn 0",
+         {"": 0, "ababab": 4, "abcab": "division by zero"}),
+        # The trapping update precedes the trailing store; hoisting it
+        # into a reduction tail would trap on the store (bounds) first.
+        ("table = [0] * 257\nv = 0\ni = 0\nwhile i < 3:\n"
+         "    v += 10 // i\n    table[300] = 1\n    i += 1\nreturn v",
+         {0: "division by zero"}),
+        # Sequential `v -= INT_MIN` traps on the first iteration; a
+        # negated-sum fold would return a value instead.
+        ("v = 0\ni = 0\nwhile i < 2:\n    if i == 0:\n"
+         "        v -= -9223372036854775808\n    else:\n        v -= 1\n"
+         "    i += 1\nreturn v", {0: overflow}),
+        # `.abs()` must not add a trap at INT_MIN (the subtraction is
+        # in range there), and `#s` has no `.abs()` method at all.
+        ("v = n\nif n < 0:\n    v -= n\nelse:\n    v += n\nreturn v",
+         {INT_MIN: 0, -5: 0, 5: 10}),
+        ("v = 5\nif len(s) < 0:\n    v -= len(s)\nelse:\n    v += len(s)\n"
+         "return v", {"AB": 7, "": 5}),
+        # In a return, -n and n.abs() have the same overflow case.
+        ("if n < 0:\n    return -n\nreturn n",
+         {INT_MIN: overflow, INT_MIN + 1: INT_MAX, -3: 3, 0: 0, INT_MAX: INT_MAX}),
+        ("size = len(s)\nif size < 0:\n    return -size\nreturn size", {"": 0, "é": 2}),
+        # An adjacent temporary stays ahead of another trapping operand.
+        ("v = 0\ni = 2\nd = s[i]\nv += 10 // (i - 2) + d\nreturn v",
+         {"ab": byte_bounds, "abc": "division by zero"}),
+        ("v = 0\nx = n * 2\nv += n * x\nreturn v", {0: 0, -3: 18, INT_MAX: overflow}),
+        ("v = 1\nx = n + 1\nif x > v:\n    v = x\nreturn v",
+         {INT_MIN: 1, 5: 6, INT_MAX: overflow}),
+        ("if n == 10 or n == 2 or n == 3:\n    return 1\nreturn 0",
+         {INT_MIN: 0, 2: 1, 3: 1, 10: 1, INT_MAX: 0}),
+        # A byte element read after its loop keeps its last value; a
+        # stored-to element stays a plain counted-loop variable.
+        ("i = 0\nwhile i < len(s):\n    x = s[i]\n    i += 1\nreturn x",
+         {"AB": 66, "": 0}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i]\n    x = x + 1\n"
+         "    v = x\n    i += 1\nreturn v", {"AB": 67}),
+        # A guard reads the old value before its prefix can assign a new one.
+        ("v = 0\ni = 0\nwhile i < len(s):\n    if x > 0:\n"
+         "        x = s[i]\n        v += 1\n    i += 1\nreturn v", {"": 0, "ab": 0}),
+        # After nested rewrites, the outer `i` is still an index. A max
+        # assignment in a nested body still requires a mutable `b`.
+        ("v = 0\ni = 0\nwhile i < len(s):\n    j = 0\n    while j < len(s):\n"
+         "        k = 0\n        while k < len(s):\n            v += i + s[k]\n"
+         "            k += 1\n        j += 1\n    i += 1\nreturn v",
+         {"": 0, "ab": 784, "A": 65}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    b = s[i]\n    j = 0\n"
+         "    while j < len(s):\n        if s[j] > b:\n            b = s[j]\n"
+         "        j += 1\n    v += b\n    i += 1\nreturn v",
+         {"": 0, "ab": 196, "ba": 196}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    b = s[i]\n    j = 0\n"
+         "    while j < len(s):\n        k = 0\n        while k < len(s):\n"
+         "            b = s[k]\n            k += 1\n        j += 1\n    v += b\n"
+         "    i += 1\nreturn v", {"ab": 196, "ba": 194}),
+        # Clause variables and prefix variables read in the return
+        # expression keep their last-iteration values.
+        ("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i]\n    v += x + i\n"
+         "    i += 1\nreturn v + x", {"AB": 198, "": 0}),
+        ("v = 0\ni = 0\nwhile i < n:\n    y = i + 1\n    x = y * 2\n"
+         "    v += x\n    i += 1\nreturn v + x", {3: 18, 0: 0}),
+        # A materialized accumulator read in its own loop's guard
+        # keeps the sequential values (2 per outer iteration).
+        ("v = 0\ni = 0\nwhile i < n:\n    a = 0\n    j = 0\n"
+         "    while j < 4:\n        if a < 2:\n            a += 1\n"
+         "        j += 1\n    v += a\n    i += 1\nreturn v",
+         {1: 2, 3: 6}),
+        # A prefix store to the accumulator is not the matched update.
+        ("v = 0\ni = 0\nwhile i < n:\n    v += 2\n    v += i\n"
+         "    i += 1\nreturn v", {3: 9, 0: 0}),
+        # A large count seed must trap overflow at the crossing
+        # iteration, not division by zero in a later body.
+        ("v = 9223372036854775806\ni = 0\nwhile i < 4:\n"
+         "    x = 10 // (2 - i)\n    v += 1\n    i += 1\nreturn v",
+         {0: overflow}),
+        # Substituting a reduction behind a trapping left operand or
+        # an untaken ternary branch would move/drop its trap; the
+        # loop's division by zero comes first in both shapes.
+        ("table = [0] * 257\nv = 0\ni = 0\nwhile i < 3:\n"
+         "    x = 10 // (i - 1)\n    v += x\n    i += 1\n"
+         "return table[300] + v", {0: "division by zero"}),
+        ("v = 0\ni = 0\nwhile i < 3:\n    x = 10 // (i - 1)\n    v += x\n"
+         "    i += 1\nif n > 0:\n    return v\nreturn 7",
+         {0: "division by zero"}),
+        ("v = 0\ni = 0\nwhile i < n:\n    v += i\n    i += 1\n"
+         "if n > 2:\n    return v\nreturn 0", {5: 10, 0: 0}),
+        # Only an adjacent, in-range, literal zero store is redundant.
+        (table + "table[2] = 0\ntable[2] += 5\nreturn table[2]", {0: 5}),
+        (table + "table[0] = 5\ntable[0] = 0\nreturn table[0]", {0: 0}),
+        (table + "table[257] = 0\nreturn table[0]", {0: bounds}),
+        # A byte temporary must retain its last value if read after
+        # the loop, including an increment performed inside the body.
+        ("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i] - 48\n"
+         "    v += x\n    i += 1\nreturn v", {"": 0, "AB": 35, "0": 0}),
+        ("i = 0\nwhile i < len(s):\n    x = s[i] - 48\n    i += 1\n"
+         "return x", {"": 0, "AB": 18}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i] - 48\n"
+         "    x = x + 1\n    v = x\n    i += 1\nreturn v", {"AB": 19}),
+        # Reads of x must see the result of the loop's last store,
+        # on either side of the accumulator and with multiple uses.
+        ("x = 0\ny = 0\ni = 0\nwhile i < len(s):\n    x += s[i]\n"
+         "    y += i * i\n    i += 1\nreturn len(s) * y - x * x",
+         {"": 0, "AB": -17159}),
+        ("x = 0\ny = 0\ni = 0\nwhile i < len(s):\n    x += s[i]\n"
+         "    y += i * i\n    i += 1\nreturn x * x + len(s) * y",
+         {"": 0, "AB": 17163}),
+        ("x = 0\ny = 0\ni = 0\nwhile i < len(s):\n    x += s[i]\n"
+         "    y += i * i\n    i += 1\nreturn y * y - x * x",
+         {"": 0, "AB": -17160}),
+        ("x = 0\ny = 0\ni = 0\nwhile i < len(s):\n    x += s[i]\n"
+         "    y += i * i\n    i += 1\nreturn x + y", {"AB": 132}),
+        # A trailing reset must not move ahead of a nested assignment.
+        ("i = 0\nwhile i < len(s):\n    x = s[i] - 48\n    i += 1\n"
+         "x = 5\nreturn x", {"": 5, "AB": 5}),
+        ("if n > 1:\n    x = n\nx = 0\nreturn x", {0: 0, 2: 0}),
+        ("size = len(s)\ny = 5\nreturn y", {"AB": 5}),
+        ("Y = 2\nY += n\nreturn Y", {3: 5}),
     ]
     kernels, arms, probes = [], [], []
     for src, expected in cases:

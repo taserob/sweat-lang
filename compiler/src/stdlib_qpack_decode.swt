@@ -1,0 +1,563 @@
+module sweatc.stdlib_qpack_decode
+
+use sweatc.mem (Arena, ByteBuf, bbuf_lit)
+
+/* =========================================================================
+   RFC 9204 inbound (decoder-side) dynamic-table QPACK for std.quic.
+   This fragment is appended to the embedded std.quic source (after the
+   static-table helpers in stdlib_proto.swt) and provides QpackReceiver:
+   encoder-stream instruction processing with partial buffering plus
+   encoded field section decoding with Required Insert Count
+   reconstruction. Blocked streams are always zero: a section whose
+   reconstructed Required Insert Count exceeds the entries received so
+   far is rejected instead of being buffered as blocked.
+   ========================================================================= */
+
+pub fn append_qpack_decode(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+/* =========================================================================
+   RFC 9204 QPACK inbound dynamic-table decoder (decoder side only).
+   Appended to std.quic after the static QPACK helpers above; it reuses
+   qpack_static_entry, qpack_decode_prefixed_int, qpack_decode_string,
+   qpack_push_prefixed_int and (for purely static sections)
+   qpack_decode_headers, and adds no replacement for those helpers.
+
+   QpackReceiver models the decoder half of RFC 9204 Section 2.2:
+   - new(max_capacity) advertises a local maximum dynamic table
+     capacity of 0 (static-only) or 4096 (dynamic), though any capacity
+     the caller advertises is honoured as that maximum.
+   - feed(chunk) consumes encoder-stream payload after the stream
+     type byte, buffering a trailing partial instruction between
+     calls. It returns Insert Count Increment decoder feedback for
+     each call that completed insertions (empty when none completed).
+   - decode(block, stream_id) decodes one encoded field section and
+     returns its field lines plus a Section Acknowledgment when the
+     section declared a non-zero Required Insert Count.
+   Blocked streams are always zero, so a section that would block
+   (Required Insert Count beyond the inserts received) is an error,
+   as is a Required Insert Count that does not equal one plus the
+   largest referenced absolute index (zero when nothing dynamic is
+   referenced). Insertions of sensitive field names are refused
+   before retention.
+   ========================================================================= */
+
+pub struct QpackReceiver {
+  max_capacity: U64
+  capacity: U64
+  total_inserts: U64
+  used_bytes: U64
+  pending: Bytes
+  names: List[String]
+  values: List[String]
+  sizes: List[U64]
+}
+
+struct QrTryInt {
+  pub incomplete: Bool
+  pub invalid: Bool
+  pub value: U64
+  pub next_pos: USize
+}
+
+struct QrTryStr {
+  pub incomplete: Bool
+  pub invalid: Bool
+  pub text: String
+  pub next_pos: USize
+}
+
+/* Sensitive field names must never be retained in the dynamic table.
+   Compared case-insensitively, and checked for every insertion path
+   (literal name, static/dynamic name reference and duplicate) before
+   any eviction or retention takes place. */
+fn qr_is_sensitive(name: String) -> Bool { qpack_never_index_name(name.to_lower()) }
+
+/* Try to decode a prefixed integer without failing on truncation.
+   incomplete=true means more encoder-stream bytes could complete it;
+   invalid=true means the encoding overflows/will never be valid. */
+fn qr_try_int(ref data: Bytes, pos: USize, prefix_bits: U8) -> QrTryInt {
+  if pos >= data.len() {
+    return QrTryInt(incomplete: true, invalid: false, value: 0u64, next_pos: pos)
+  }
+  let max_prefix = (1u64 << to_u64(prefix_bits)) - 1u64
+  let first = to_u64(data[pos]) & max_prefix
+  if first < max_prefix {
+    return QrTryInt(incomplete: false, invalid: false, value: first, next_pos: pos + 1usize)
+  }
+  var val = first
+  var shift = 0u64
+  var cur = pos + 1usize
+  loop {
+    if shift > 56u64 {
+      return QrTryInt(incomplete: false, invalid: true, value: 0u64, next_pos: pos)
+    }
+    if cur >= data.len() {
+      return QrTryInt(incomplete: true, invalid: false, value: 0u64, next_pos: pos)
+    }
+    let byte = data[cur]
+    cur += 1usize
+    val += to_u64(byte & 127u8) << shift
+    if (byte & 128u8) == 0u8 { break }
+    shift += 7u64
+  }
+  QrTryInt(incomplete: false, invalid: false, value: val, next_pos: cur)
+}
+
+/* Try to decode a string literal start at pos. When the declared
+   length runs past the buffered bytes the literal is incomplete;
+   once fully buffered the shared qpack_decode_string performs the
+   Huffman decoding and length validation (and may fail). */
+fn qr_try_string(ref data: Bytes, pos: USize, prefix_bits: U8) fails QuicError -> QrTryStr {
+  let li = qr_try_int(data, pos, prefix_bits)
+  if li.incomplete {
+    return QrTryStr(incomplete: true, invalid: false, text: "", next_pos: pos)
+  }
+  if li.invalid || li.value > 65536u64 {
+    return QrTryStr(incomplete: false, invalid: true, text: "", next_pos: pos)
+  }
+  if li.next_pos > data.len() || li.value > to_u64(data.len() - li.next_pos) {
+    return QrTryStr(incomplete: true, invalid: false, text: "", next_pos: pos)
+  }
+  let (text, next_pos) = qpack_decode_string(data, pos, prefix_bits)?
+  QrTryStr(incomplete: false, invalid: false, text: text, next_pos: next_pos)
+}
+
+fn qr_static_entry(idx: U64) fails QuicError -> (String, String) {
+  if idx > 98u64 { fail QuicError(code: 223, message: "QPACK invalid static table index") }
+  var nm = ""
+  var vl = ""
+  match qpack_static_entry(to_usize(idx)) {
+    .some(pair) { let (sn, sv) = pair; nm = sn; vl = sv }
+    .none { fail QuicError(code: 223, message: "QPACK invalid static table index") }
+  }
+  (nm, vl)
+}
+
+impl QpackReceiver {
+  pub fn new(max_capacity: U64) -> QpackReceiver {
+    QpackReceiver(
+      max_capacity: max_capacity,
+      capacity: 0u64,
+      total_inserts: 0u64,
+      used_bytes: 0u64,
+      pending: Bytes.empty(),
+      names: List.empty(),
+      values: List.empty(),
+      sizes: List.empty()
+    )
+  }
+
+  /* Dynamic table size in bytes (RFC 9204 Section 3.2.1):
+     sum over retained entries of len(name) + len(value) + 32. */
+  pub fn used(ref self) -> U64 {
+    self.used_bytes
+  }
+
+  /* Total number of entries ever inserted (duplicates included),
+     i.e. the current Insert Count. Evictions do not decrease it. */
+  pub fn inserts(ref self) -> U64 {
+    self.total_inserts
+  }
+
+  fn dropped_count(ref self) -> U64 {
+    self.total_inserts - to_u64(self.names.len())
+  }
+
+  fn retained_pos(ref self, abs_idx: U64) -> Option[USize] {
+    let dropped = self.dropped_count()
+    if abs_idx < dropped { return Option.none }
+    let idx = abs_idx - dropped
+    if idx >= to_u64(self.names.len()) { return Option.none }
+    Option.some(to_usize(idx))
+  }
+
+  /* Resolve an absolute dynamic index for a field section. Rejects
+     references at or above the Required Insert Count, references to
+     entries not yet received, and references to evicted entries. */
+  fn dyn_entry(ref self, abs_idx: U64, ric: U64) fails QuicError -> (String, String) {
+    if abs_idx >= ric { fail QuicError(code: 226, message: "QPACK dynamic reference at or above Required Insert Count") }
+    if abs_idx >= self.total_inserts { fail QuicError(code: 226, message: "QPACK dynamic reference to unreceived entry") }
+    var nm = ""
+    var vl = ""
+    match self.retained_pos(abs_idx) {
+      .some(i) { nm = self.names[i]; vl = self.values[i] }
+      .none { fail QuicError(code: 226, message: "QPACK dynamic reference to evicted entry") }
+    }
+    (nm, vl)
+  }
+
+  /* Resolve an encoder-stream relative index (0 = most recently
+     inserted) to a retained position. */
+  fn encoder_dyn_pos(ref self, rel: U64) fails QuicError -> USize {
+    if rel >= self.total_inserts { fail QuicError(code: 223, message: "QPACK encoder reference to unreceived entry") }
+    let abs_idx = self.total_inserts - rel - 1u64
+    var out = 0usize
+    match self.retained_pos(abs_idx) {
+      .some(i) { out = i }
+      .none { fail QuicError(code: 223, message: "QPACK encoder reference to evicted entry") }
+    }
+    out
+  }
+
+  fn evict_front(inout self) -> Unit {
+    if self.names.len() == 0usize { return }
+    let sz = self.sizes[0usize]
+    var i = 0usize
+    while i + 1usize < self.names.len() {
+      self.names[i] = self.names[i + 1usize]
+      self.values[i] = self.values[i + 1usize]
+      self.sizes[i] = self.sizes[i + 1usize]
+      i += 1usize
+    }
+    let n = self.names.len() - 1usize
+    (inout self.names).truncate(n)
+    (inout self.values).truncate(n)
+    (inout self.sizes).truncate(n)
+    self.used_bytes -= sz
+  }
+
+  fn evict_to_capacity(inout self, cap: U64) -> Unit {
+    while self.used_bytes > cap && self.names.len() > 0usize {
+      (inout self).evict_front()
+    }
+  }
+
+  /* Insert one entry, evicting oldest-first until it fits. Sensitive
+     names and entries larger than the current capacity are rejected
+     before any eviction or retention. Duplicates are retained as
+     their own entries, as RFC 9204 requires. */
+  fn insert_entry(inout self, ename: String, eval: String) fails QuicError -> Unit {
+    if qr_is_sensitive(ename) {
+      fail QuicError(code: 220, message: "QPACK sensitive field insertion refused")
+    }
+    let nl = to_u64(ename.as_bytes().len())
+    let vl = to_u64(eval.as_bytes().len())
+    if nl > 65536u64 || vl > 65536u64 {
+      fail QuicError(code: 221, message: "QPACK dynamic entry name or value too large")
+    }
+    let esize = nl + vl + 32u64
+    if esize > self.capacity {
+      fail QuicError(code: 221, message: "QPACK dynamic entry larger than table capacity")
+    }
+    if self.total_inserts >= QUIC_VARINT_MAX {
+      fail QuicError(code: 228, message: "QPACK insert count overflow")
+    }
+    while self.used_bytes > self.capacity - esize {
+      (inout self).evict_front()
+    }
+    (inout self.names).push(ename)
+    (inout self.values).push(eval)
+    (inout self.sizes).push(esize)
+    self.used_bytes += esize
+    self.total_inserts += 1u64
+  }
+
+  /* Drop buffered instructions before from_pos. Used after a
+     validation failure so the offending (fully received) instruction
+     is consumed and does not poison later feeds. */
+  fn drop_prefix(inout self, from_pos: USize) -> Unit {
+    let buf = self.pending
+    self.pending = q_bytes_slice(buf, from_pos, buf.len())
+  }
+
+  /* Consume encoder-stream bytes (payload after the 0x02 stream type).
+     Complete instructions are applied in order; a trailing partial
+     instruction is buffered for the next call (finite cap below).
+     A fully received instruction that fails validation (for example
+     a sensitive insertion or an oversize entry) is consumed before
+     the error is returned, leaving earlier entries untouched.
+     Returns Insert Count Increment feedback covering the insertions
+     completed by this call, or empty bytes when none completed. */
+  pub fn feed(inout self, ref chunk: Bytes) fails QuicError -> Bytes {
+    if chunk.len() > 0usize {
+      (inout self.pending).extend(chunk)
+    }
+    let buf = self.pending
+    var pos = 0usize
+    var inserted: U64 = 0u64
+    while pos < buf.len() {
+      let b = buf[pos]
+      if (b & 0x80u8) != 0u8 {
+        /* Insert With Name Reference: 1 T Index(6+), then value. */
+        let itry = qr_try_int(buf, pos, 6u8)
+        if itry.incomplete { break }
+        if itry.invalid { fail QuicError(code: 228, message: "QPACK encoder integer overflow") }
+        let vtry = qr_try_string(buf, itry.next_pos, 7u8)?
+        if vtry.incomplete { break }
+        if vtry.invalid { fail QuicError(code: 228, message: "QPACK encoder integer overflow") }
+        var ename = ""
+        var bad_ref = false
+        if (b & 0x40u8) != 0u8 {
+          if itry.value > 98u64 {
+            (inout self).drop_prefix(vtry.next_pos)
+            fail QuicError(code: 223, message: "QPACK invalid static table index")
+          }
+          let (sn, _sv) = qr_static_entry(itry.value)?
+          ename = sn
+        } else {
+          match self.encoder_dyn_pos(itry.value) {
+            .ok(ep) { ename = self.names[ep] }
+            .err(_) { bad_ref = true }
+          }
+          if bad_ref {
+            (inout self).drop_prefix(vtry.next_pos)
+            fail QuicError(code: 223, message: "QPACK encoder reference to unreceived or evicted entry")
+          }
+        }
+        var err_code = 0
+        var err_msg = ""
+        match (inout self).insert_entry(ename, vtry.text) {
+          .ok(_) { }
+          .err(e) { err_code = e.code; err_msg = e.message }
+        }
+        if err_code != 0 {
+          (inout self).drop_prefix(vtry.next_pos)
+          fail QuicError(code: err_code, message: err_msg)
+        }
+        pos = vtry.next_pos
+        inserted += 1u64
+      } else if (b & 0xe0u8) == 0x20u8 {
+        /* Set Dynamic Table Capacity: 001 Capacity(5+). */
+        let ctry = qr_try_int(buf, pos, 5u8)
+        if ctry.incomplete { break }
+        if ctry.invalid { fail QuicError(code: 228, message: "QPACK encoder integer overflow") }
+        if ctry.value > self.max_capacity {
+          (inout self).drop_prefix(ctry.next_pos)
+          fail QuicError(code: 222, message: "QPACK table capacity exceeds advertised maximum")
+        }
+        self.capacity = ctry.value
+        (inout self).evict_to_capacity(ctry.value)
+        pos = ctry.next_pos
+      } else if (b & 0xe0u8) == 0x00u8 {
+        /* Duplicate: 000 Index(5+), encoder-stream relative index. */
+        let itry = qr_try_int(buf, pos, 5u8)
+        if itry.incomplete { break }
+        if itry.invalid { fail QuicError(code: 228, message: "QPACK encoder integer overflow") }
+        var ename = ""
+        var eval = ""
+        var bad_dup = false
+        match self.encoder_dyn_pos(itry.value) {
+          .ok(ep) { ename = self.names[ep]; eval = self.values[ep] }
+          .err(_) { bad_dup = true }
+        }
+        if bad_dup {
+          (inout self).drop_prefix(itry.next_pos)
+          fail QuicError(code: 223, message: "QPACK encoder reference to unreceived or evicted entry")
+        }
+        var err_code2 = 0
+        var err_msg2 = ""
+        match (inout self).insert_entry(ename, eval) {
+          .ok(_) { }
+          .err(e) { err_code2 = e.code; err_msg2 = e.message }
+        }
+        if err_code2 != 0 {
+          (inout self).drop_prefix(itry.next_pos)
+          fail QuicError(code: err_code2, message: err_msg2)
+        }
+        pos = itry.next_pos
+        inserted += 1u64
+      } else if (b & 0xc0u8) == 0x40u8 {
+        /* Insert With Literal Name: 01 H Name(5+ string), value. */
+        let ntry = qr_try_string(buf, pos, 5u8)?
+        if ntry.incomplete { break }
+        if ntry.invalid { fail QuicError(code: 228, message: "QPACK encoder integer overflow") }
+        let vtry = qr_try_string(buf, ntry.next_pos, 7u8)?
+        if vtry.incomplete { break }
+        if vtry.invalid { fail QuicError(code: 228, message: "QPACK encoder integer overflow") }
+        var err_code3 = 0
+        var err_msg3 = ""
+        match (inout self).insert_entry(ntry.text, vtry.text) {
+          .ok(_) { }
+          .err(e) { err_code3 = e.code; err_msg3 = e.message }
+        }
+        if err_code3 != 0 {
+          (inout self).drop_prefix(vtry.next_pos)
+          fail QuicError(code: err_code3, message: err_msg3)
+        }
+        pos = vtry.next_pos
+        inserted += 1u64
+      } else {
+        fail QuicError(code: 228, message: "QPACK invalid encoder instruction")
+      }
+    }
+    if pos > 0usize {
+      self.pending = q_bytes_slice(buf, pos, buf.len())
+    }
+    if self.pending.len() > 131072usize {
+      fail QuicError(code: 227, message: "QPACK encoder stream partial instruction exceeds limit")
+    }
+    var out = Bytes.empty()
+    if inserted > 0u64 {
+      qpack_push_prefixed_int(inout out, 6u8, 0u8, inserted)
+    }
+    out
+  }
+
+  /* Decode one encoded field section. The Required Insert Count is
+     reconstructed from its wrapped encoding using the advertised
+     maximum capacity (RFC 9204 Section 4.5.1.1); because blocked
+     streams are always zero, a reconstructed count beyond the
+     inserts received is rejected. Returns the field lines and, when
+     the declared Required Insert Count is non-zero, Section
+     Acknowledgment feedback for stream_id (otherwise empty). */
+  pub fn decode(ref self, ref block: Bytes, stream_id: U64) fails QuicError -> (List[Http3Header], Bytes) {
+    if block.len() < 2usize {
+      fail QuicError(code: 224, message: "QPACK header block too short")
+    }
+    let ric_dec = qpack_decode_prefixed_int(block, 0usize, 8u8)?
+    let enc_ric = ric_dec.value
+    if ric_dec.next_pos >= block.len() {
+      fail QuicError(code: 224, message: "QPACK header block truncated in prefix")
+    }
+    let sign = (block[ric_dec.next_pos] & 0x80u8) != 0u8
+    let dbase_dec = qpack_decode_prefixed_int(block, ric_dec.next_pos, 7u8)?
+    var ric: U64 = 0u64
+    if enc_ric != 0u64 {
+      let max_entries = self.max_capacity / 32u64
+      if max_entries == 0u64 {
+        fail QuicError(code: 224, message: "QPACK Required Insert Count with zero maximum capacity")
+      }
+      if max_entries > 4611686018427387903u64 {
+        fail QuicError(code: 224, message: "QPACK maximum table capacity too large")
+      }
+      let full_range = 2u64 * max_entries
+      if enc_ric > full_range {
+        fail QuicError(code: 224, message: "QPACK encoded Required Insert Count out of range")
+      }
+      if self.total_inserts > 4611686018427387903u64 - max_entries {
+        fail QuicError(code: 224, message: "QPACK insert count overflow")
+      }
+      let max_value = self.total_inserts + max_entries
+      let max_wrapped = (max_value / full_range) * full_range
+      var req = max_wrapped + enc_ric - 1u64
+      if req > max_value {
+        if req <= full_range {
+          fail QuicError(code: 224, message: "QPACK Required Insert Count reconstruction failed")
+        }
+        req -= full_range
+      }
+      if req == 0u64 {
+        fail QuicError(code: 224, message: "QPACK Required Insert Count reconstruction failed")
+      }
+      ric = req
+    }
+    var base: U64 = 0u64
+    if sign {
+      if ric <= dbase_dec.value {
+        fail QuicError(code: 225, message: "QPACK invalid Base (negative)")
+      }
+      base = ric - dbase_dec.value - 1u64
+    } else {
+      if ric > 9223372036854775807u64 || dbase_dec.value > 9223372036854775807u64 - ric {
+        fail QuicError(code: 225, message: "QPACK Base overflow")
+      }
+      base = ric + dbase_dec.value
+    }
+    var headers: List[Http3Header] = List.empty()
+    var ack = Bytes.empty()
+    if enc_ric == 0u64 {
+      /* Purely static/literal section: reuse the shared decoder,
+         which validates static indices and string literals. The
+         Base sign was still validated above (sign=1 is invalid
+         when the Required Insert Count is zero). */
+      headers = qpack_decode_headers(block)?
+    } else {
+      if ric > self.total_inserts {
+        fail QuicError(code: 224, message: "QPACK field section requires unreceived inserts (blocked streams unsupported)")
+      }
+      var pos = dbase_dec.next_pos
+      var has_dyn = false
+      var max_abs: U64 = 0u64
+      while pos < block.len() {
+        if headers.len() >= 128usize {
+          fail QuicError(code: 207, message: "HTTP/3 header count cap exceeded")
+        }
+        let b = block[pos]
+        if (b & 0x80u8) != 0u8 {
+          /* Indexed Field Line: 1 T Index(6+). */
+          let is_static = (b & 0x40u8) != 0u8
+          let idx = qpack_decode_prefixed_int(block, pos, 6u8)?
+          pos = idx.next_pos
+          if is_static {
+            let (nm, vl) = qr_static_entry(idx.value)?
+            (inout headers).push(Http3Header(name: nm, value: vl))
+          } else {
+            if idx.value >= base {
+              fail QuicError(code: 226, message: "QPACK relative index beyond Base")
+            }
+            let abs_idx = base - idx.value - 1u64
+            let (nm, vl) = self.dyn_entry(abs_idx, ric)?
+            has_dyn = true
+            if abs_idx > max_abs { max_abs = abs_idx }
+            (inout headers).push(Http3Header(name: nm, value: vl))
+          }
+        } else if (b & 0xc0u8) == 0x40u8 {
+          /* Literal Field Line with Name Reference: 01 N T Index(4+). */
+          let is_static = (b & 0x10u8) != 0u8
+          let idx = qpack_decode_prefixed_int(block, pos, 4u8)?
+          var nm = ""
+          if is_static {
+            let (sn, _sv) = qr_static_entry(idx.value)?
+            nm = sn
+          } else {
+            if idx.value >= base {
+              fail QuicError(code: 226, message: "QPACK relative name index beyond Base")
+            }
+            let abs_idx = base - idx.value - 1u64
+            let (dn, _dv) = self.dyn_entry(abs_idx, ric)?
+            has_dyn = true
+            if abs_idx > max_abs { max_abs = abs_idx }
+            nm = dn
+          }
+          let (vl, p2) = qpack_decode_string(block, idx.next_pos, 7u8)?
+          pos = p2
+          (inout headers).push(Http3Header(name: nm, value: vl))
+        } else if (b & 0xf0u8) == 0x10u8 {
+          /* Indexed Field Line with Post-Base Index: 0001 Index(4+). */
+          let idx = qpack_decode_prefixed_int(block, pos, 4u8)?
+          pos = idx.next_pos
+          if idx.value > 9223372036854775807u64 - base {
+            fail QuicError(code: 226, message: "QPACK post-Base index overflow")
+          }
+          let abs_idx = base + idx.value
+          let (nm, vl) = self.dyn_entry(abs_idx, ric)?
+          has_dyn = true
+          if abs_idx > max_abs { max_abs = abs_idx }
+          (inout headers).push(Http3Header(name: nm, value: vl))
+        } else if (b & 0xf0u8) == 0x00u8 {
+          /* Literal with Post-Base Name Reference: 0000 N Index(3+). */
+          let idx = qpack_decode_prefixed_int(block, pos, 3u8)?
+          if idx.value > 9223372036854775807u64 - base {
+            fail QuicError(code: 226, message: "QPACK post-Base name index overflow")
+          }
+          let abs_idx = base + idx.value
+          let (dn, _dv) = self.dyn_entry(abs_idx, ric)?
+          has_dyn = true
+          if abs_idx > max_abs { max_abs = abs_idx }
+          let (vl, p2) = qpack_decode_string(block, idx.next_pos, 7u8)?
+          pos = p2
+          (inout headers).push(Http3Header(name: dn, value: vl))
+        } else if (b & 0xe0u8) == 0x20u8 {
+          /* Literal Field Line with Literal Name: 001 N H Name, value. */
+          let (nm, p1) = qpack_decode_string(block, pos, 3u8)?
+          let (vl, p2) = qpack_decode_string(block, p1, 7u8)?
+          pos = p2
+          (inout headers).push(Http3Header(name: nm, value: vl))
+        } else {
+          fail QuicError(code: 229, message: "QPACK unsupported field line representation")
+        }
+      }
+      var needed: U64 = 0u64
+      if has_dyn { needed = max_abs + 1u64 }
+      if needed != ric {
+        fail QuicError(code: 224, message: "QPACK Required Insert Count does not match dynamic references")
+      }
+      if ric != 0u64 {
+        qpack_push_prefixed_int(inout ack, 7u8, 0x80u8, stream_id)
+      }
+    }
+    (headers, ack)
+  }
+}
+"###)
+}

@@ -1,0 +1,533 @@
+module sweat_ui.native_window
+
+use std.ffi (null_ptr)
+use std.rt (int_from_ptr)
+use std.win32 (Win32Window)
+use std.cocoa (CocoaWindow)
+use sweat_ui.desktop (DesktopWindow)
+
+/* Borrowed native window handles for plugins (SWT-099).
+
+A NativeWindowHandle is a platform-tagged, NON-OWNING borrow of a
+window that some other value owns:
+
+kind                     owner value               native identity
+-----------------------  ------------------------  ------------------
+NW_KIND_WINDOWS_HWND     std.win32 Win32Window     HWND via native_hwnd()
+NW_KIND_MACOS_NSWINDOW   std.cocoa CocoaWindow     NSWindow* via native_nswindow()
+NW_KIND_MACOS_NSVIEW     std.cocoa CocoaWindow     NSView* via native_nsview()
+NW_KIND_WAYLAND_PROTOCOL sweat_ui.desktop         wl_surface/xdg/toplevel
+DesktopWindow            wire ids (U32), never pointers
+
+Lifetime contract — read this before handing a handle to a plugin:
+
+- The handle never owns, retains, releases, destroys or closes
+anything. Win32Window.close(), CocoaWindow.close() and
+DesktopWindow.close() remain the sole destructions of the native
+objects; this module performs no OS calls at all beyond reading
+the owner struct's public fields/accessors at borrow time.
+- A borrow is valid only while its owner window stays alive and
+open. Closing/destroying the owner invalidates every outstanding
+borrow immediately, but a borrowed RawPtr cannot detect that by
+itself: after the owner dies the stored pointer dangles. Plugins
+must therefore either (a) drop/revoke the handle when the owner
+reports close, or (b) revalidate with the matching refresh_*
+call against the owner struct before each use. Fabricating a
+handle around a pointer whose owner is gone is UB at the plugin's
+raw-pointer call site, which is exactly why every RawPtr accessor
+is an `unsafe fn`.
+- Revoked/failed handles are tombstones (kind NONE, pointer null):
+refresh_* never resurrects them; borrow afresh from the owner.
+
+Rejection rules, in precedence order (ptr = the native pointer or,
+for Wayland, the surface wire id):
+
+- pointer null and owner reports closed  -> NW_ERR_CLOSED
+- pointer null and owner reports open    -> NW_ERR_HEADLESS
+(this is the shape Win32Window.headless()/CocoaWindow.headless()
+produce: a presentable buffer with no native window at all)
+- pointer present but owner reports closed -> NW_ERR_CLOSED
+(inconsistent/forged owner state is refused, never borrowed)
+- adapter compiled for another target_os  -> NW_ERR_WRONG_PLATFORM
+- Wayland surface id 0                    -> NW_ERR_NULL
+- DesktopWindow open but not configured   -> NW_ERR_NOT_READY
+
+Wayland honesty: wl_surface/xdg_surface/xdg_toplevel on Linux are
+U32 object ids scoped to one WlConnection, NOT wl_surface* (or any
+other) pointers. This module never converts a wire id into a
+RawPtr, and raw-pointer accessors on a Wayland handle return null
+(NW_ERR_NO_RAW_POINTER). DesktopWindow shares its wire ids with
+this adapter once a window is configured. Never compare wire ids
+across connections. Hosts that own a connection directly (std.wayland)
+can mint a fully identified borrow with borrow_wayland().
+
+Thread affinity follows the owner: Cocoa handles are main-thread
+AppKit objects and must only be dereferenced there; an HWND is
+affine to its creating Win32 thread (marshal work to that thread
+instead of calling through the handle cross-thread); Wayland ids
+belong to the single DesktopWindow connection and its dispatch
+loop.
+
+The from_win32/from_cocoa_* adapters read the existing accessors
+Win32Window.native_hwnd(), CocoaWindow.native_nswindow() and
+CocoaWindow.native_nsview() plus each owner's public `open` flag;
+from_desktop_window reads DesktopWindow.is_open()/closed/
+configured. On a target_os other than the owner's, the adapter is
+a cfg stub that always returns NW_ERR_WRONG_PLATFORM, so this
+module type-checks everywhere while never inventing a handle for
+a platform it is not running on.
+
+Only safe code can hold and inspect a handle (tag, error, Wayland
+ids). The RawPtr fields are private so safe code cannot forge a
+borrow around an arbitrary integer; minting one from a raw pointer
+requires the unsafe borrow_raw() or an owner adapter, and using
+the pointer requires an unsafe accessor call. */
+
+/// No borrow (empty handle, or a tombstone after revoke/refresh failure).
+pub const NW_KIND_NONE: U32 = 0u32
+/// Borrowed HWND from a Win32Window (native_hwnd()).
+pub const NW_KIND_WINDOWS_HWND: U32 = 1u32
+/// Borrowed NSWindow* from a CocoaWindow (native_nswindow()).
+pub const NW_KIND_MACOS_NSWINDOW: U32 = 2u32
+/// Borrowed NSView* from a CocoaWindow (native_nsview()).
+pub const NW_KIND_MACOS_NSVIEW: U32 = 3u32
+/// Wayland wl_surface/xdg wire ids (U32 identity, never a pointer).
+pub const NW_KIND_WAYLAND_PROTOCOL: U32 = 4u32
+
+/// Borrow accepted.
+pub const NW_OK: U32 = 0u32
+/// Null native pointer, or Wayland surface id 0.
+pub const NW_ERR_NULL: U32 = 1u32
+/// Owner window is closed (or reports closed with a pointer present).
+pub const NW_ERR_CLOSED: U32 = 2u32
+/// Owner reports open but has no native window (headless shape).
+pub const NW_ERR_HEADLESS: U32 = 3u32
+/// Adapter compiled for a different target_os than the owner's.
+pub const NW_ERR_WRONG_PLATFORM: U32 = 4u32
+/// This handle kind carries no raw pointer (Wayland identity).
+pub const NW_ERR_NO_RAW_POINTER: U32 = 5u32
+/// borrow_raw() kind is not a pointer kind, or a refresh_* kind mismatch.
+pub const NW_ERR_INVALID_KIND: U32 = 6u32
+/// Handle was explicitly revoked (or is a tombstone).
+pub const NW_ERR_REVOKED: U32 = 7u32
+/// DesktopWindow is open but its initial configure has not completed.
+pub const NW_ERR_NOT_READY: U32 = 8u32
+
+fn nw_is_null(p: RawPtr) -> Bool { int_from_ptr(p) == 0usize }
+
+fn nw_is_ptr_kind(kind: U32) -> Bool {
+  kind == NW_KIND_WINDOWS_HWND || kind == NW_KIND_MACOS_NSWINDOW || kind == NW_KIND_MACOS_NSVIEW
+}
+
+/// A borrowed, platform-tagged native window identity. `kind` and
+/// `err` are public diagnostics (err is NW_OK exactly when the borrow
+/// was accepted); the borrowed pointer and Wayland ids stay private
+/// so only this module's checked constructors can mint a handle.
+pub struct NativeWindowHandle {
+  pub kind: U32
+  pub err: U32
+  raw: RawPtr
+  surface_id: U32
+  xdg_surface_id: U32
+  toplevel_id: U32
+  protocol_known: Bool
+}
+
+fn nw_tombstone(err: U32) -> NativeWindowHandle {
+  NativeWindowHandle(kind: NW_KIND_NONE, err: err, raw: null_ptr(),
+    surface_id: 0u32, xdg_surface_id: 0u32, toplevel_id: 0u32, protocol_known: false)
+}
+
+fn nw_ptr_handle(kind: U32, raw: RawPtr) -> NativeWindowHandle {
+  NativeWindowHandle(kind: kind, err: NW_OK, raw: raw,
+    surface_id: 0u32, xdg_surface_id: 0u32, toplevel_id: 0u32, protocol_known: false)
+}
+
+/// Rejection for a pointer borrowed from an owner struct. `open` is
+/// the owner's public open flag; see the precedence rules above.
+fn nw_ptr_reject(open: Bool, raw: RawPtr) -> U32 {
+  if nw_is_null(raw) {
+    if open { NW_ERR_HEADLESS } else { NW_ERR_CLOSED }
+  } else if !open {
+    NW_ERR_CLOSED
+  } else {
+    NW_OK
+  }
+}
+
+impl NativeWindowHandle {
+  /// An always-invalid empty handle (kind NONE, err REVOKED is NOT
+  /// stored here; err is NW_ERR_NULL so a default handle reads as
+  /// "nothing borrowed", distinct from an explicitly revoked one).
+  pub fn none() -> NativeWindowHandle { nw_tombstone(NW_ERR_NULL) }
+
+  /// Mint a borrow from a raw native pointer. `unsafe`: the caller
+  /// must guarantee `raw` is a live, correctly typed object of the
+  /// tagged kind (an HWND, NSWindow* or NSView*) whose owner outlives
+  /// every use of this handle. Null pointers, NW_KIND_NONE and the
+  /// Wayland kind (which has no pointer) are rejected. Prefer the
+  /// owner adapters, which read live owner state.
+  pub fn borrow_raw(kind: U32, raw: RawPtr) unsafe -> NativeWindowHandle {
+    if !nw_is_ptr_kind(kind) { return nw_tombstone(NW_ERR_INVALID_KIND) }
+    if nw_is_null(raw) { return nw_tombstone(NW_ERR_NULL) }
+    nw_ptr_handle(kind, raw)
+  }
+
+  /// Mint a Wayland protocol-identity borrow from wire object ids on
+  /// the caller's own WlConnection. Safe: ids are plain integers and
+  /// are stored as identity only — they are never converted to, or
+  /// dereferenced as, pointers. A zero surface id is rejected;
+  /// xdg_surface/toplevel id 0 means "unknown". The ids are only
+  /// meaningful on the connection that allocated them: presenting
+  /// them to a plugin means the plugin must act through that same
+  /// connection owner, not through any RawPtr accessor here.
+  pub fn borrow_wayland(surface_id: U32, xdg_surface_id: U32, toplevel_id: U32) -> NativeWindowHandle {
+    if surface_id == 0u32 { return nw_tombstone(NW_ERR_NULL) }
+    NativeWindowHandle(kind: NW_KIND_WAYLAND_PROTOCOL, err: NW_OK, raw: null_ptr(),
+      surface_id: surface_id, xdg_surface_id: xdg_surface_id,
+      toplevel_id: toplevel_id, protocol_known: true)
+  }
+
+  /// Borrow the HWND of a live Win32Window (native_hwnd()). `unsafe`
+  /// for the same lifetime reason as borrow_raw(): the result dangles
+  /// once the window is destroyed. Headless windows (open with a null
+  /// HWND) and closed windows are rejected; see the header.
+  @cfg(target_os = "windows")
+  pub fn from_win32(ref win: Win32Window) unsafe -> NativeWindowHandle {
+    let raw = win.native_hwnd()
+    let err = nw_ptr_reject(win.open, raw)
+    if err != NW_OK { return nw_tombstone(err) }
+    nw_ptr_handle(NW_KIND_WINDOWS_HWND, raw)
+  }
+
+  @cfg(not(target_os = "windows"))
+  pub fn from_win32(ref win: Win32Window) unsafe -> NativeWindowHandle {
+    let _ = win
+    nw_tombstone(NW_ERR_WRONG_PLATFORM)
+  }
+
+  /// Borrow the NSWindow of a live CocoaWindow
+  /// (native_nswindow()). Main-thread AppKit rules apply to any use.
+  @cfg(target_os = "macos")
+  pub fn from_cocoa_window(ref win: CocoaWindow) unsafe -> NativeWindowHandle {
+    let raw = win.native_nswindow()
+    let err = nw_ptr_reject(win.open, raw)
+    if err != NW_OK { return nw_tombstone(err) }
+    nw_ptr_handle(NW_KIND_MACOS_NSWINDOW, raw)
+  }
+
+  @cfg(not(target_os = "macos"))
+  pub fn from_cocoa_window(ref win: CocoaWindow) unsafe -> NativeWindowHandle {
+    let _ = win
+    nw_tombstone(NW_ERR_WRONG_PLATFORM)
+  }
+
+  /// Borrow the content NSView of a live CocoaWindow
+  /// (native_nsview()). Independent of the window borrow: a window
+  /// can be borrowable while its view pointer is null, which the
+  /// view borrow rejects as headless.
+  @cfg(target_os = "macos")
+  pub fn from_cocoa_view(ref win: CocoaWindow) unsafe -> NativeWindowHandle {
+    let raw = win.native_nsview()
+    let err = nw_ptr_reject(win.open, raw)
+    if err != NW_OK { return nw_tombstone(err) }
+    nw_ptr_handle(NW_KIND_MACOS_NSVIEW, raw)
+  }
+
+  @cfg(not(target_os = "macos"))
+  pub fn from_cocoa_view(ref win: CocoaWindow) unsafe -> NativeWindowHandle {
+    let _ = win
+    nw_tombstone(NW_ERR_WRONG_PLATFORM)
+  }
+
+  /// Borrow the protocol window of a live DesktopWindow. Safe: no
+  /// pointer is obtained. Requires is_open() and a completed
+  /// configure; a closed window yields NW_ERR_CLOSED.
+  @cfg(target_os = "linux")
+  pub fn from_desktop_window(ref win: DesktopWindow) -> NativeWindowHandle {
+    if win.closed || !win.is_open() { return nw_tombstone(NW_ERR_CLOSED) }
+    if !win.configured { return nw_tombstone(NW_ERR_NOT_READY) }
+    let (surface, xdg, top) = win.protocol_ids()
+    NativeWindowHandle.borrow_wayland(surface, xdg, top)
+  }
+
+  @cfg(not(target_os = "linux"))
+  pub fn from_desktop_window(ref win: DesktopWindow) -> NativeWindowHandle {
+    let _ = win
+    nw_tombstone(NW_ERR_WRONG_PLATFORM)
+  }
+
+  /// True exactly when this handle currently claims a live borrow:
+  /// accepted at borrow time (err NW_OK) and not since revoked or
+  /// tombstoned by a failed refresh. This is a statement about the
+  /// handle's stored state, not proof the OS object still exists —
+  /// revalidate with refresh_* against the owner before raw use
+  /// whenever the owner may have closed in the meantime.
+  pub fn is_valid(ref self) -> Bool {
+    if self.err != NW_OK || self.kind == NW_KIND_NONE { return false }
+    if self.kind == NW_KIND_WAYLAND_PROTOCOL { return true }
+    nw_is_ptr_kind(self.kind) && !nw_is_null(self.raw)
+  }
+
+  /// True when raw_ptr() would return a non-null pointer.
+  pub fn has_raw_pointer(ref self) -> Bool {
+    self.is_valid() && nw_is_ptr_kind(self.kind)
+  }
+
+  /// The borrowed native pointer, or null when this handle has no
+  /// raw pointer (Wayland identity, rejected borrow, revoked).
+  /// `unsafe`: the caller must guarantee the owner window is still
+  /// alive and the pointer is used as the tagged kind on the correct
+  /// thread. The returned pointer stays non-owning: never destroy,
+  /// release or free the native object through it.
+  pub fn raw_ptr(ref self) unsafe -> RawPtr {
+    if !self.has_raw_pointer() { return null_ptr() }
+    self.raw
+  }
+
+  /// Borrowed HWND; null unless kind is NW_KIND_WINDOWS_HWND.
+  pub fn hwnd(ref self) unsafe -> RawPtr {
+    if !self.is_valid() || self.kind != NW_KIND_WINDOWS_HWND { return null_ptr() }
+    self.raw
+  }
+
+  /// Borrowed NSWindow*; null unless kind is NW_KIND_MACOS_NSWINDOW.
+  pub fn ns_window(ref self) unsafe -> RawPtr {
+    if !self.is_valid() || self.kind != NW_KIND_MACOS_NSWINDOW { return null_ptr() }
+    self.raw
+  }
+
+  /// Borrowed NSView*; null unless kind is NW_KIND_MACOS_NSVIEW.
+  pub fn ns_view(ref self) unsafe -> RawPtr {
+    if !self.is_valid() || self.kind != NW_KIND_MACOS_NSVIEW { return null_ptr() }
+    self.raw
+  }
+
+  /// wl_surface wire id when this borrow carries known protocol
+  /// identity; none for pointer kinds. Never a pointer.
+  pub fn wayland_surface_id(ref self) -> Option[U32] {
+    if self.kind == NW_KIND_WAYLAND_PROTOCOL && self.protocol_known && self.surface_id != 0u32 {
+      Option.some(self.surface_id)
+    } else {
+      Option.none
+    }
+  }
+
+  /// xdg_surface wire id, when known. See wayland_surface_id.
+  pub fn wayland_xdg_surface_id(ref self) -> Option[U32] {
+    if self.kind == NW_KIND_WAYLAND_PROTOCOL && self.protocol_known && self.xdg_surface_id != 0u32 {
+      Option.some(self.xdg_surface_id)
+    } else {
+      Option.none
+    }
+  }
+
+  /// xdg_toplevel wire id, when known. See wayland_surface_id.
+  pub fn wayland_toplevel_id(ref self) -> Option[U32] {
+    if self.kind == NW_KIND_WAYLAND_PROTOCOL && self.protocol_known && self.toplevel_id != 0u32 {
+      Option.some(self.toplevel_id)
+    } else {
+      Option.none
+    }
+  }
+
+  /// True when borrow_wayland() supplied the wire ids.
+  pub fn has_protocol_identity(ref self) -> Bool {
+    self.kind == NW_KIND_WAYLAND_PROTOCOL && self.protocol_known && self.surface_id != 0u32
+  }
+
+  /// Stable diagnostic name for the tag ("none" when invalid).
+  pub fn kind_name(ref self) -> String {
+    if self.kind == NW_KIND_WINDOWS_HWND { return "windows-hwnd" }
+    if self.kind == NW_KIND_MACOS_NSWINDOW { return "macos-nswindow" }
+    if self.kind == NW_KIND_MACOS_NSVIEW { return "macos-nsview" }
+    if self.kind == NW_KIND_WAYLAND_PROTOCOL { return "wayland-protocol" }
+    "none"
+  }
+
+  /// True when both handles are valid borrows of the same native
+  /// window identity (same tag and pointer, or same Wayland ids).
+  /// Only compare Wayland handles on the same connection.
+  pub fn matches(ref self, ref other: NativeWindowHandle) -> Bool {
+    if !self.is_valid() || !other.is_valid() { return false }
+    if self.kind != other.kind { return false }
+    if self.kind == NW_KIND_WAYLAND_PROTOCOL {
+      return self.surface_id == other.surface_id
+        && self.xdg_surface_id == other.xdg_surface_id
+        && self.toplevel_id == other.toplevel_id
+        && self.protocol_known == other.protocol_known
+    }
+    int_from_ptr(self.raw) == int_from_ptr(other.raw)
+  }
+
+  /// Tombstone this handle (kind NONE, err NW_ERR_REVOKED, pointer
+  /// and ids cleared). Call when the owner reports close, or before
+  /// dropping the last plugin reference. Idempotent; a revoked
+  /// handle cannot be refreshed back to life.
+  pub fn revoke(inout self) -> Unit {
+    self.kind = NW_KIND_NONE
+    self.err = NW_ERR_REVOKED
+    self.raw = null_ptr()
+    self.surface_id = 0u32
+    self.xdg_surface_id = 0u32
+    self.toplevel_id = 0u32
+    self.protocol_known = false
+  }
+
+  fn tombstone(inout self, err: U32) -> Unit {
+    self.kind = NW_KIND_NONE
+    self.err = err
+    self.raw = null_ptr()
+    self.surface_id = 0u32
+    self.xdg_surface_id = 0u32
+    self.toplevel_id = 0u32
+    self.protocol_known = false
+  }
+
+  /// Revalidate an HWND borrow against its Win32Window. Returns
+  /// NW_OK and updates the borrowed pointer when the window is still
+  /// open with a live HWND; tombstones this handle and returns the
+  /// rejection code when it has closed (or gone headless). A handle
+  /// of any other kind yields NW_ERR_INVALID_KIND, unchanged; a
+  /// tombstoned handle yields its stored error, unchanged.
+  @cfg(target_os = "windows")
+  pub fn refresh_win32(inout self, ref win: Win32Window) unsafe -> U32 {
+    if self.kind == NW_KIND_NONE { return self.err }
+    if self.kind != NW_KIND_WINDOWS_HWND { return NW_ERR_INVALID_KIND }
+    let raw = win.native_hwnd()
+    let err = nw_ptr_reject(win.open, raw)
+    if err != NW_OK {
+      self.tombstone(err)
+      return err
+    }
+    self.raw = raw
+    NW_OK
+  }
+
+  @cfg(not(target_os = "windows"))
+  pub fn refresh_win32(inout self, ref win: Win32Window) unsafe -> U32 {
+    let _ = win
+    NW_ERR_WRONG_PLATFORM
+  }
+
+  /// Revalidate an NSWindow borrow against its CocoaWindow.
+  @cfg(target_os = "macos")
+  pub fn refresh_cocoa_window(inout self, ref win: CocoaWindow) unsafe -> U32 {
+    if self.kind == NW_KIND_NONE { return self.err }
+    if self.kind != NW_KIND_MACOS_NSWINDOW { return NW_ERR_INVALID_KIND }
+    let raw = win.native_nswindow()
+    let err = nw_ptr_reject(win.open, raw)
+    if err != NW_OK {
+      self.tombstone(err)
+      return err
+    }
+    self.raw = raw
+    NW_OK
+  }
+
+  @cfg(not(target_os = "macos"))
+  pub fn refresh_cocoa_window(inout self, ref win: CocoaWindow) unsafe -> U32 {
+    let _ = win
+    NW_ERR_WRONG_PLATFORM
+  }
+
+  /// Revalidate an NSView borrow against its CocoaWindow.
+  @cfg(target_os = "macos")
+  pub fn refresh_cocoa_view(inout self, ref win: CocoaWindow) unsafe -> U32 {
+    if self.kind == NW_KIND_NONE { return self.err }
+    if self.kind != NW_KIND_MACOS_NSVIEW { return NW_ERR_INVALID_KIND }
+    let raw = win.native_nsview()
+    let err = nw_ptr_reject(win.open, raw)
+    if err != NW_OK {
+      self.tombstone(err)
+      return err
+    }
+    self.raw = raw
+    NW_OK
+  }
+
+  @cfg(not(target_os = "macos"))
+  pub fn refresh_cocoa_view(inout self, ref win: CocoaWindow) unsafe -> U32 {
+    let _ = win
+    NW_ERR_WRONG_PLATFORM
+  }
+
+  /// Revalidate a Wayland borrow against its DesktopWindow (still
+  /// open and configured). Wire ids minted by borrow_wayland() are
+  /// preserved on success; ids are never invented here.
+  @cfg(target_os = "linux")
+  pub fn refresh_desktop_window(inout self, ref win: DesktopWindow) -> U32 {
+    if self.kind == NW_KIND_NONE { return self.err }
+    if self.kind != NW_KIND_WAYLAND_PROTOCOL { return NW_ERR_INVALID_KIND }
+    if win.closed || !win.is_open() {
+      self.tombstone(NW_ERR_CLOSED)
+      return NW_ERR_CLOSED
+    }
+    if !win.configured {
+      self.tombstone(NW_ERR_NOT_READY)
+      return NW_ERR_NOT_READY
+    }
+    let current = NativeWindowHandle.from_desktop_window(ref win)
+    if !self.matches(ref current) {
+      self.tombstone(NW_ERR_REVOKED)
+      return NW_ERR_REVOKED
+    }
+    NW_OK
+  }
+
+  @cfg(not(target_os = "linux"))
+  pub fn refresh_desktop_window(inout self, ref win: DesktopWindow) -> U32 {
+    let _ = win
+    NW_ERR_WRONG_PLATFORM
+  }
+}
+
+/* ---------- tests ---------- */
+
+test "borrowed handle tags, rejections and revocation (pure logic)" {
+  let empty = NativeWindowHandle.none()
+  assert empty.kind == NW_KIND_NONE && empty.err == NW_ERR_NULL
+  assert !empty.is_valid() && !empty.has_raw_pointer()
+  assert empty.kind_name() == "none"
+  let empty_raw = unsafe { empty.raw_ptr() }
+  assert int_from_ptr(empty_raw) == 0usize
+
+  /* Null and wrong-kind raw borrows are rejected before any pointer
+   * can be stored. The sentinel address is never dereferenced. */
+  let nullp = null_ptr()
+  let null_borrow = unsafe { NativeWindowHandle.borrow_raw(NW_KIND_WINDOWS_HWND, nullp) }
+  assert null_borrow.err == NW_ERR_NULL && !null_borrow.is_valid()
+  let kind_borrow = unsafe { NativeWindowHandle.borrow_raw(NW_KIND_WAYLAND_PROTOCOL, nullp) }
+  assert kind_borrow.err == NW_ERR_INVALID_KIND && !kind_borrow.is_valid()
+  let none_borrow = unsafe { NativeWindowHandle.borrow_raw(NW_KIND_NONE, nullp) }
+  assert none_borrow.err == NW_ERR_INVALID_KIND && !none_borrow.is_valid()
+
+  /* Wayland: wire ids are identity, never a pointer. */
+  let wl = NativeWindowHandle.borrow_wayland(7u32, 8u32, 9u32)
+  assert wl.is_valid() && wl.kind == NW_KIND_WAYLAND_PROTOCOL && wl.err == NW_OK
+  assert wl.kind_name() == "wayland-protocol"
+  assert !wl.has_raw_pointer()
+  let wl_raw = unsafe { wl.raw_ptr() }
+  assert int_from_ptr(wl_raw) == 0usize
+  let wl_hwnd = unsafe { wl.hwnd() }
+  assert int_from_ptr(wl_hwnd) == 0usize
+  match wl.wayland_surface_id() { .some(id) { assert id == 7u32 } .none { assert false } }
+  match wl.wayland_xdg_surface_id() { .some(id) { assert id == 8u32 } .none { assert false } }
+  match wl.wayland_toplevel_id() { .some(id) { assert id == 9u32 } .none { assert false } }
+  assert wl.has_protocol_identity()
+
+  let wl_zero = NativeWindowHandle.borrow_wayland(0u32, 8u32, 9u32)
+  assert wl_zero.err == NW_ERR_NULL && !wl_zero.is_valid()
+  match wl_zero.wayland_surface_id() { .some(_) { assert false } .none {} }
+
+  /* Unknown-id Wayland borrow (the DesktopWindow adapter shape):
+   * valid existence borrow, id accessors empty. */
+  let wl_dup = NativeWindowHandle.borrow_wayland(7u32, 8u32, 9u32)
+  assert wl.matches(ref wl_dup)
+  var wl_gone = NativeWindowHandle.borrow_wayland(7u32, 8u32, 9u32)
+  wl_gone.revoke()
+  assert !wl_gone.is_valid() && wl_gone.err == NW_ERR_REVOKED
+  assert wl_gone.kind == NW_KIND_NONE && wl_gone.kind_name() == "none"
+  assert !wl_gone.matches(ref wl)
+  match wl_gone.wayland_surface_id() { .some(_) { assert false } .none {} }
+}

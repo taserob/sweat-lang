@@ -14,7 +14,9 @@ PIPELINE_APPS = scut spaste ssort suniq shead stail ssed stranslate sxargs \
                 sdiff scmp scomm sls stree sstat stee spv sgzip star szstd \
                 scurl sget ssha256sum sb3sum sps stopmon sfree syq scsv \
                 swatch stime stimeout
-CLI_APPS = sfd sdu sjq sawk swc scat $(PIPELINE_APPS)
+EXTRA_CLI_APPS = sbat sfzf sloc ssd smd sproto stoml ssqlite sterm sweat-tools \
+                 senv shex sbase sjwt
+CLI_APPS = sfd sdu sjq sawk swc scat $(PIPELINE_APPS) $(EXTRA_CLI_APPS)
 SWEAT_UI = build/sweat-ui-demo
 GTK_CAP_SO = examples/tase-browser/native/libtase_browser_gtk_caption.so
 
@@ -107,6 +109,16 @@ test-cli-tools: test-sgrep test-sawk test-sjq test-pipeline-tools $(CLI_APPS)
 	python3 tests/test_cli_benchmark.py
 	python3 tests/test_cli_tools.py
 	python3 tests/test_scomm.py
+	@set -e; for suite in sbat sfzf sloc ssd smd sproto stoml ssqlite sterm sweat_tools senv shex sbase sjwt \
+	  sdiff_fast92 scsv_fast92 star_fast92 hash_zstd_fast92 swc_cli92 ssed_cli92 ssort_cli92; do \
+	  python3 tests/test_$$suite.py; \
+	done
+	python3 tests/test_sjq_cli92.py --binary build/sjq
+	python3 tests/test_sgrep_cli92.py --compiler ./$(STAGE2)
+	python3 tests/test_count_ascii_words.py --compiler ./$(STAGE2)
+	python3 tests/test_delim_project2.py --quick --compiler ./$(STAGE2)
+	python3 tests/test_http3_pipeline.py --compiler ./$(STAGE2)
+	python3 tests/test_sort_intrinsics.py
 
 .PHONY: test-sjq
 test-sjq: sjq
@@ -114,6 +126,7 @@ test-sjq: sjq
 	python3 tests/test_sjq_projection.py
 
 test-sawk: bootstrap
+	python3 tests/test_sawk_predicates.py --compiler ./$(STAGE2)
 	python3 tests/test_sawk_numbers.py --compiler ./$(STAGE2)
 	python3 tests/test_sawk_reduce.py --compiler ./$(STAGE2)
 	python3 tests/test_sawk_substitution.py --compiler ./$(STAGE2)
@@ -275,28 +288,46 @@ bench-workloads: bootstrap
 	python3 tests/bench_workloads.py --compiler ./$(STAGE2)
 
 # Compiler and SDK regressions also run independently of the larger application suites.
-REGRESSION_TESTS = a64_hfa_abi a64_syscall agent_diag_tools allocator_opt api_contracts \
-                   bindgen_long_double bloat_crc_dce bounded_text_read bounded_var_remainder \
-                   byte_classification caps cleanup_parity \
-                   compress_rattle gif_encode list_bulk_opts nested_temp_view opt_verify \
-                   osc_and_gate pgo_twopass query_impact range_safety stack_depth verify_and_blame wasm_list_fusion \
-                   x64_hfa_abi
+REGRESSION_TESTS = a64_hfa_abi a64_syscall agent_diag_tools alloc_sites allocation_reports allocator_opt api_contracts assert_values \
+                   audio_duplex binary_fields binary_network_time bindgen_long_double bloat_crc_dce \
+                   bounded_text_read bounded_var_remainder branch_slot_reuse btree_map bufwriter_exclusive \
+                   byte_bounds_elision byte_classification byte_distance byte_domain caps carry_lanes cleanup_parity compile_progress \
+                   compact_links compress_rattle contextual_inference core_helpers dependency_reuse descriptor_files \
+                   disjoint_mut dual_sig65 durable_files dyn_borrows enum_set evidence fiber_intrinsics fibers fixed_decimal fixed_deque fixed_list fixed_stack fmt_multipath fmt_short_eq fresh_results \
+                   gap13_e0200_continuation gap13_expr_atoms gap22_contextual_names \
+                   gap22_let_else_fields gap26_as_cast_diag gif_encode guarded_index hex_escapes http3_qpack http3_streams if_chain_depth \
+                   for_prefix_syntax link_receipts list_bulk_opts local_accounts loop_indep masked_simd math_special mldsa65 mldsa65_owner mtls_client mtls_p256_openssl mtls_quic_live par_for par_simd_cross \
+                   native_permissions nested_temp_view opt_verify osc_and_gate parallel_map pdf_alpha pgo_twopass process_caps process_launch \
+                   pool_move_only property qpack qpack_receiver qpack_sender qualified_names query_impact range_safety regex_captures \
+                   register_option replay_report scoped_scratch simulation_services stack_depth staged_calls std_kms_typed storage_replay \
+                   sweat_ui_clipboard sweat_ui_desktop sweat_ui_render thread_stacks tuple_fields ui_accessibility ui_atspi ui_ax_native ui_cache ui_controls ui_inspect ui_layout ui_layout_cache \
+                   ui_buttons ui_damage ui_file_dialog ui_frame_cost ui_native_ci ui_native_window ui_platform_a11y ui_router ui_runner ui_semantics ui_settings ui_settings_atspi ui_settings_clipboard ui_terminal ui_text ui_uia_native ui_uia_windows_smoke \
+                   ui_shortcuts ui_studio ui_wayland_wire ui_windows ui_windows_ime \
+                   value_syntax verify_and_blame wasm_exports wasm_list_fusion worker_isolation x64_hfa_abi
 
 .PHONY: test-regressions
 test-regressions: bootstrap sweat-mcp test-sjq
+	./$(STAGE2) test packages/pool --check-leaks --human
+	./$(STAGE2) test packages/sweat-ui --check-leaks --human </dev/null
 	@set -e; for suite in $(REGRESSION_TESTS); do \
 		echo "Running tests/test_$$suite.py"; \
 		python3 tests/test_$$suite.py --compiler "$(abspath $(STAGE2))"; \
 	done
 	SWEAT_BIN="$(abspath $(STAGE2))" python3 tests/test_derive_lengths.py
+	SWEAT_BIN="$(abspath $(STAGE2))" python3 tests/test_workspace_symlinks.py
 	SWEAT="$(abspath $(STAGE2))" python3 tests/test_silk_core.py
 	python3 tests/test_playground.py "$(abspath $(STAGE2))"
+	SWEAT_BIN="$(abspath $(STAGE2))" SWEAT_MCP_BIN="$(abspath build/sweat-mcp)" python3 tests/test_mcp_oneshot.py
+	SWEAT_BIN="$(abspath $(STAGE2))" SWEAT_MCP_BIN="$(abspath build/sweat-mcp)" python3 tests/test_mcp_byte_budgets.py
 
 test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-regressions test-sawk check-simulation
 	python3 tests/run_stage0_tests.py
 	python3 tests/run_selfhost_tests.py --compiler ./$(STAGE2)
 	python3 tests/test_lang_core.py --compiler ./$(STAGE2)
 	python3 tests/test_short_functions.py --compiler ./$(STAGE2)
+	python3 tests/test_reductions.py --compiler ./$(STAGE2)
+	python3 tests/test_strided_ranges.py --compiler ./$(STAGE2)
+	python3 tests/test_integer_membership.py --compiler ./$(STAGE2)
 	python3 tests/test_typo_distance.py --compiler ./$(STAGE2)
 	python3 tests/test_compiler_text.py --compiler ./$(STAGE2)
 	python3 tests/test_diag_bt.py --compiler ./$(STAGE2)
@@ -312,6 +343,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 	python3 tests/test_tooling_lsp.py --compiler ./$(STAGE2)
 	python3 tests/test_lsp_positions.py --compiler ./$(STAGE2)
 	python3 tests/test_affected.py --compiler ./$(STAGE2)
+	python3 tests/test_affected_reasons.py --compiler ./$(STAGE2)
 	python3 tests/test_build_cache.py --compiler ./$(STAGE2)
 	python3 tests/test_cas_vcs.py --compiler ./$(STAGE2)
 	SWEAT_BIN=./$(STAGE2) python3 tests/test_static_reflection.py
@@ -331,6 +363,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 	python3 tests/test_packed_i32.py --compiler ./$(STAGE2)
 	python3 tests/test_copy_bytes.py --compiler ./$(STAGE2)
 	python3 tests/test_mem_scan.py --compiler ./$(STAGE2)
+	python3 tests/test_mem_replace.py --compiler ./$(STAGE2)
 	python3 tests/test_fill_alpha.py --compiler ./$(STAGE2)
 	python3 tests/test_type_eff_2.py --compiler ./$(STAGE2)
 	python3 tests/test_net_server.py --compiler ./$(STAGE2)
@@ -361,6 +394,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 	python3 tests/test_t3_proto_taseos.py --compiler ./$(STAGE2)
 	python3 tests/test_input_rt.py --compiler ./$(STAGE2)
 	python3 tests/test_cross_os_gui_pty_sandbox.py
+	python3 tests/test_sandbox_linux.py
 	python3 tests/test_sweat_ui.py --compiler ./$(STAGE2)
 	python3 tests/test_std_kms.py --compiler ./$(STAGE2)
 	python3 tests/test_vulkan.py --compiler ./$(STAGE2)
@@ -378,7 +412,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.1.5
+RELEASE_BASE = sweat-1.2.0
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256
@@ -396,8 +430,8 @@ RELEASE_FILES += $(RELEASE_BASE)-linux-x86_64-sdk.tar.gz $(RELEASE_BASE)-linux-a
 RELEASE_SUMS = $(RELEASE_BASE).sha256
 endif
 PREVIEW = $(RELEASE)-$(PREVIEW_ARCH)
-PREVIEW_PACKAGES = chart-input charts codeccli concurrency-check dataframe dispatch download \
-	frame-metrics hashcli jobs lineio numeric pipeline pool postgres procview records redis \
+PREVIEW_PACKAGES = chart-input charts codeccli concurrency-check dataframe dispatch download fibers \
+	frame-metrics hashcli jobs lineio numeric pipeline pool postgres procview property records redis \
 	render-graph service shader-reload simulation sweat-motion sweat-ui uring vector-search walk
 ifeq ($(PREVIEW_ARCH),x86_64)
 PREVIEW_COMPILER = build/sweat
@@ -436,7 +470,17 @@ preview: $(PREVIEW_COMPILER) $(PREVIEW_INSTALLER) check-dev-tools
 	LC_ALL=C; export LC_ALL; \
 	sha256sum Makefile compiler/sweat.json compiler/src/*.swt tools/sweat-install.swt > "$$root/SOURCE.sha256"; \
 	install -Dm 0644 packages/README.md "$$root/packages/README.md"; \
-	for file in packages/simulation/README.md examples/sim-pool/sweat.json examples/sim-pool/src/main.swt examples/sim-counter/sweat.json examples/sim-counter/src/main.swt \
+	for file in packages/fibers/README.md packages/property/README.md packages/simulation/README.md packages/simulation/PROGRESS.md packages/simulation/VIRTUAL_TIME.md \
+		packages/simulation/SERVICE_TESTING.md packages/sweat-ui/*.md \
+		packages/sweat-ui/bench/sweat.json packages/sweat-ui/bench/src/*.swt \
+		packages/sweat-ui/examples/keyed-rows/sweat.json packages/sweat-ui/examples/keyed-rows/src/*.swt \
+		packages/sweat-ui/tests/cocoa_ime_smoke/sweat.json packages/sweat-ui/tests/cocoa_ime_smoke/src/*.swt \
+		packages/sweat-ui/tests/cocoa_ime_smoke/README.md \
+		packages/sweat-ui/tests/native_window_smoke/sweat.json packages/sweat-ui/tests/native_window_smoke/src/*.swt \
+		packages/sweat-ui/tests/native_window_smoke/README.md \
+		examples/ui-settings/sweat.json examples/ui-settings/src/*.swt examples/ui-settings/README.md \
+		examples/ui-studio/sweat.json examples/ui-studio/src/*.swt examples/ui-studio/README.md \
+		examples/sim-pool/sweat.json examples/sim-pool/src/main.swt examples/sim-counter/sweat.json examples/sim-counter/src/main.swt \
 	    examples/sim-sqlite-tx/sweat.json examples/sim-sqlite-tx/src/main.swt examples/sim-quic-conn/sweat.json examples/sim-quic-conn/src/main.swt \
 	    packages/sweat-motion/shaders/*.comp packages/sweat-motion/shaders/*.glsl packages/sweat-motion/assets/tase_wordmark_sdf.png \
 	    packages/sweat-motion/README.md packages/sweat-motion/COMPOSING.md packages/sweat-motion/ROADMAP.md \
@@ -497,7 +541,7 @@ check-sdk-inventory:
 	python3 tests/sdk_parity.py --inventory
 
 check-sdk-parity:
-	python3 tests/sdk_parity.py --archives "$(RELEASE_DIR)" --base "$(RELEASE_BASE)"
+	python3 tests/sdk_parity.py --archives "$(RELEASE_DIR)" --base "$(RELEASE_BASE)" $(if $(filter 1,$(WITH_SDK)),--previews)
 
 ifeq ($(WITH_SDK),1)
 release-manifest sign-release: check-sdk-parity
@@ -547,7 +591,7 @@ check-release: check-sdk-inventory
 	$(MAKE) check-preview PREVIEW_ARCH=x86_64
 	$(MAKE) check-preview PREVIEW_ARCH=aarch64
 	python3 tests/test_release.py
-	$(MAKE) release-manifest
+	$(MAKE) release-manifest RELEASE_DIR=build WITH_SOURCE= WITH_SDK=
 
 # Run from the reviewed snapshot commit. Archiving a tree omits Git metadata.
 # Refuse a dirty tree so the archive cannot silently diverge from the
@@ -624,6 +668,9 @@ release-manifest:
 RELEASE_DIR ?= build
 export SIGNING_KEY ALLOWED_SIGNERS RELEASE_DIR
 sign-release:
+ifneq ($(WITH_SOURCE):$(WITH_SDK),1:1)
+	@test "$(REHEARSAL)" = 1 || { echo "sign-release requires WITH_SOURCE=1 WITH_SDK=1 (use REHEARSAL=1 only with disposable test keys)" >&2; exit 2; }
+endif
 	@set -eu; : "$${SIGNING_KEY:?Set SIGNING_KEY to the absolute path of your release key}"; \
 	cd "$$RELEASE_DIR"; sums=$(RELEASE_SUMS); \
 	sha256sum $(RELEASE_FILES) | cmp - "$$sums"; \
@@ -632,10 +679,16 @@ sign-release:
 	chmod 0644 "$$tmp"; mv -fT "$$tmp" "$$sums.sig"
 
 verify-release:
+ifneq ($(WITH_SOURCE):$(WITH_SDK),1:1)
+	@test "$(REHEARSAL)" = 1 || { echo "verify-release requires WITH_SOURCE=1 WITH_SDK=1 (use REHEARSAL=1 only with disposable test keys)" >&2; exit 2; }
+endif
 	@set -eu; : "$${ALLOWED_SIGNERS:?Set ALLOWED_SIGNERS to the absolute path of the trusted signers file}"; \
 	cd "$$RELEASE_DIR"; sums=$(RELEASE_SUMS); \
 	ssh-keygen -Y verify -f "$$ALLOWED_SIGNERS" -I taserob -n sweat-release -s "$$sums.sig" < "$$sums"; \
 	sha256sum $(RELEASE_FILES) | cmp - "$$sums"
+ifeq ($(WITH_SDK),1)
+	$(MAKE) check-sdk-parity
+endif
 
 bench: bootstrap browser
 	python3 tests/bench_browser.py
@@ -653,6 +706,8 @@ TEAR ?= tear
 check-simulation: build/sweat
 	build/sweat test packages/simulation --human
 	python3 tests/test_simulation.py
+	python3 tests/test_virtual_time.py --compiler ./$(STAGE2)
+	python3 tests/test_progress_history.py --compiler ./$(STAGE2)
 
 check-simulation-tear: check-simulation
 	python3 tests/test_simulation.py --tear "$(TEAR)"

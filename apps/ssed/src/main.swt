@@ -1,8 +1,10 @@
 module ssed.main
 use std.env (args)
 use std.io (println)
+use std.regex (Regex, RegexMatcher, Match)
+use std.rt (to_usize, to_u8, to_int, to_u64, wrapping_sub)
 use lineio (invalid, finish)
-use records (Reader, Writer, locate, find, PERIOD_MIN_INPUT, PERIOD_PREFIX)
+use records (Reader, Writer, LineBuf, locate, find, matches, byte, word, PERIOD_MIN_INPUT, PERIOD_PREFIX)
 
 fn substitute(ref src: Reader, inout out: Writer, ref key: String, ref value: String,
   global: Bool, from: USize, end: USize) io fails String {
@@ -49,38 +51,2886 @@ fn process(inout src: Reader, inout out: Writer, ref key: String, ref value: Str
   }
 }
 
-fn run() io fails String {
-  let argv = args()
-  var i = 1usize
-  if i < argv.len() && argv[i] == "--help" {
-    println("Usage: ssed [-e] 's/OLD/NEW/[g]' [FILE ...]\nLiteral replacement. Choose any single-byte delimiter absent from both strings.")
+/* General sed scripts: addresses (line number, $, /regex/, ranges incl.
+   +N), p/d commands, and s commands with g/p/nth flags. Patterns are
+   BRE by default and ERE with -E; both are converted to the std.regex
+   dialect (POSIX classes expanded, BRE \( \| \+ \? \{n\} translated).
+   The single plain literal s/old/new/[g] shape with no address, no -n
+   and no -E keeps the legacy block fast path in process() above
+   (literal semantics preserved exactly). */
+
+struct Cmd {
+  a1_kind: Int /* 0 none, 1 line number, 2 last line, 3 regex */
+  a1_num: USize
+  a1_re: RegexMatcher
+  a1_lit: String /* plain-literal fast path for a1 regex (a1_has_lit) */
+  a1_has_lit: Bool
+  a2_kind: Int /* 0 none, 1 line number, 2 last line, 3 regex, 4 +N */
+  a2_num: USize
+  a2_re: RegexMatcher
+  a2_lit: String
+  a2_has_lit: Bool
+  cmd: U8 /* 'p', 'd' or 's' */
+  sub_re: Regex
+  sub_lit: String /* plain-literal fast path for s (with plain repl) */
+  sub_has_lit: Bool
+  sub_prefix: String /* literal prefix of the converted pattern */
+  sub_has_prefix: Bool
+  /* Flat pattern: single-byte atoms (literal char / dot / class) with
+     quantifiers and optional single-atom capture groups, matched by a
+     tight loop instead of the NFA engine. flat_max==0 with flat_inf
+     false means exactly zero; flat_inf means unbounded. */
+  flat_ok: Bool
+  flat_kinds: List[Int]
+  flat_chars: List[U8]
+  flat_cls: List[String]
+  flat_neg: List[Bool]
+  flat_min: List[USize]
+  flat_max: List[USize]
+  flat_inf: List[Bool]
+  flat_grp: List[Int]
+  flat_mask: List[U64] /* 4 words (256 bits) per atom, class atoms only */
+  flat_qi: Int /* sole quantified atom index, kinds.len() if none, -1 if >1 */
+  flat_ngroups: USize
+  flat_caps: List[USize]
+  scratch: Bytes /* reusable result buffer for substitution builds */
+  bmask: List[U64] /* 4 words: bytes this s can match or emit (conservative) */
+  lit_mask: List[U64] /* 4 words: bytes of sub_lit (bmask subset) */
+  repl: String
+  delim: U8
+  is_global: Bool
+  nth: USize
+  print_after: Bool
+  in_range: Bool
+  end_line: USize
+}
+
+fn is_digit(c: U8) -> Bool { c >= 48u8 && c <= 57u8 }
+
+/* If a raw pattern contains no metacharacters for the mode, regex and
+   literal semantics coincide and the literal is returned with true. */
+fn lit_of(ref raw: String, ere: Bool) -> (String, Bool) {
+  if raw.is_empty() { return ("", false) }
+  var i = 0usize
+  while i < raw.len() {
+    let c = raw.byte_at(i)
+    if c == 92u8 || c == 46u8 || c == 91u8 || c == 93u8 || c == 94u8 || c == 36u8 || c == 42u8 {
+      return ("", false)
+    }
+    if ere && (c == 43u8 || c == 63u8 || c == 40u8 || c == 41u8 || c == 123u8 || c == 125u8 || c == 124u8) {
+      return ("", false)
+    }
+    i += 1usize
+  }
+  (raw, true)
+}
+
+/* Longest literal prefix of a converted pattern: leading literal
+   characters (with backslash-escaped punctuation unescaped) up to the
+   first metacharacter. Any match must start with this prefix, so the
+   regex search can anchor at its first fast byte-scan hit. */
+fn lit_prefix(ref pat: String) -> (String, Bool) {
+  var out = ""
+  var i = 0usize
+  while i < pat.len() {
+    let c = pat.byte_at(i)
+    if c == 92u8 && i + 1usize < pat.len() {
+      let d = pat.byte_at(i + 1usize)
+      let punct = (d >= 33u8 && d <= 47u8) || (d >= 58u8 && d <= 64u8) || (d >= 91u8 && d <= 96u8) || (d >= 123u8 && d <= 126u8)
+      if !punct { break }
+      out = out + pat.slice(i + 1usize, i + 2usize)
+      i += 2usize
+      continue
+    }
+    if c == 46u8 || c == 91u8 || c == 93u8 || c == 94u8 || c == 36u8 || c == 42u8 || c == 43u8 || c == 63u8 || c == 40u8 || c == 41u8 || c == 123u8 || c == 125u8 || c == 124u8 || c == 92u8 {
+      break
+    }
+    out = out + pat.slice(i, i + 1usize)
+    i += 1usize
+  }
+  if out.is_empty() { return ("", false) }
+  /* A top-level alternation has branches that need no prefix. */
+  var depth = 0usize
+  var in_class = false
+  var j = 0usize
+  while j < pat.len() {
+    let c = pat.byte_at(j)
+    if c == 92u8 { j += 2usize; continue }
+    if c == 91u8 { in_class = true }
+    if c == 93u8 { in_class = false }
+    if !in_class {
+      if c == 40u8 { depth += 1usize }
+      if c == 41u8 && depth > 0usize { depth -= 1usize }
+      if c == 124u8 && depth == 0usize { return ("", false) }
+    }
+    j += 1usize
+  }
+  /* If the last prefix character is quantified it may match zero
+     times; drop it so the remaining prefix is mandatory. */
+  if i < pat.len() {
+    let q = pat.byte_at(i)
+    if q == 42u8 || q == 63u8 || q == 123u8 {
+      out = out.slice(0usize, out.len() - 1usize)
+    }
+  }
+  if out.is_empty() { return ("", false) }
+  (out, true)
+}
+
+/* First occurrence of lit in text at or after `from`, or text.len(). */
+@inline(always)
+fn find_sub(ref text: String, ref lit: String, from: USize) -> USize {
+  let total = text.len()
+  let lit_len = lit.len()
+  if lit_len == 0usize || lit_len > total { return total }
+  let first = lit.byte_at(0usize)
+  var scan = from
+  while scan + lit_len <= total {
+    var hit = total
+    match text.find_byte(first, scan) {
+      .some(h) { hit = h }
+      .none {}
+    }
+    if hit + lit_len > total { return total }
+    var k = 0usize
+    var eq = true
+    while k < lit_len {
+      if text.byte_at(hit + k) != lit.byte_at(k) { eq = false; break }
+      k += 1usize
+    }
+    if eq { return hit }
+    scan = hit + 1usize
+  }
+  total
+}
+
+fn hex_val(c: U8) -> USize {
+  if c >= 48u8 && c <= 57u8 { return to_usize(c - 48u8) }
+  if c >= 97u8 && c <= 102u8 { return to_usize(c - 87u8) }
+  if c >= 65u8 && c <= 70u8 { return to_usize(c - 55u8) }
+  0usize
+}
+
+fn is_hex(c: U8) -> Bool {
+  (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+}
+
+/* Read one class-spec unit (escape-aware). Returns (byte, consumed). */
+fn cls_unit(ref spec: String, at: USize) -> (U8, USize) {
+  let c = spec.byte_at(at)
+  if c == 92u8 && at + 1usize < spec.len() {
+    let d = spec.byte_at(at + 1usize)
+    if d == 120u8 && at + 3usize < spec.len() && is_hex(spec.byte_at(at + 2usize)) && is_hex(spec.byte_at(at + 3usize)) {
+      let v = hex_val(spec.byte_at(at + 2usize)) * 16usize + hex_val(spec.byte_at(at + 3usize))
+      return (to_u8(v), 4usize)
+    }
+    if d == 116u8 { return (9u8, 2usize) }
+    if d == 110u8 { return (10u8, 2usize) }
+    if d == 114u8 { return (13u8, 2usize) }
+    return (d, 2usize)
+  }
+  (c, 1usize)
+}
+
+fn class_has(ref spec: String, neg: Bool, b: U8) -> Bool {
+  var hit = false
+  var i = 0usize
+  while i < spec.len() {
+    let lo_t = cls_unit(ref spec, i)
+    let lo = lo_t.0
+    var adv = lo_t.1
+    if i + adv < spec.len() && spec.byte_at(i + adv) == 45u8 && i + adv + 1usize < spec.len() {
+      let hi_t = cls_unit(ref spec, i + adv + 1usize)
+      if b >= lo && b <= hi_t.0 { hit = true }
+      adv = adv + 1usize + hi_t.1
+    } else if b == lo {
+      hit = true
+    }
+    i += adv
+  }
+  if neg { return !hit }
+  hit
+}
+
+/* Parse a converted pattern into flat atoms. Returns (ok, ngroups);
+   ok=false means the caller must fall back to std.regex. */
+fn parse_flat(ref conv: String, inout kinds: List[Int], inout chars: List[U8], inout cls: List[String],
+  inout negs: List[Bool], inout mins: List[USize], inout maxs: List[USize], inout infs: List[Bool],
+  inout grps: List[Int], inout masks: List[U64]) -> (Bool, USize) {
+  let n = conv.len()
+  var i = 0usize
+  var ngroups = 0usize
+  var open_group = 0
+  var group_elems = 0usize
+  while i < n {
+    let c = conv.byte_at(i)
+    if c == 40u8 {
+      if open_group != 0 { return (false, 0usize) }
+      if i + 1usize < n && conv.byte_at(i + 1usize) == 63u8 { return (false, 0usize) }
+      ngroups += 1usize
+      open_group = to_int(ngroups)
+      group_elems = 0usize
+      i += 1usize
+      continue
+    }
+    if c == 41u8 {
+      if open_group == 0 || group_elems != 1usize { return (false, 0usize) }
+      open_group = 0
+      i += 1usize
+      continue
+    }
+    if c == 124u8 || c == 94u8 || c == 36u8 { return (false, 0usize) }
+    var kind = 0
+    var ch = 0u8
+    var spec = ""
+    var neg = false
+    if c == 91u8 {
+      var j = i + 1usize
+      if j < n && conv.byte_at(j) == 94u8 { neg = true; j += 1usize }
+      let spec_start = j
+      var first = true
+      var closed = false
+      while j < n {
+        let cj = conv.byte_at(j)
+        if cj == 91u8 && j + 1usize < n && conv.byte_at(j + 1usize) == 58u8 { return (false, 0usize) }
+        if cj == 92u8 && j + 1usize < n {
+          let d = conv.byte_at(j + 1usize)
+          let alnum = (d >= 48u8 && d <= 57u8) || (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+          if alnum && d != 120u8 { return (false, 0usize) }
+          j += 2usize
+          first = false
+          continue
+        }
+        if cj == 93u8 && !first { closed = true; break }
+        first = false
+        j += 1usize
+      }
+      if !closed { return (false, 0usize) }
+      kind = 2
+      spec = conv.slice(spec_start, j)
+      i = j + 1usize
+    } else if c == 46u8 {
+      kind = 1
+      i += 1usize
+    } else if c == 92u8 {
+      if i + 1usize >= n { return (false, 0usize) }
+      let d = conv.byte_at(i + 1usize)
+      if d == 119u8 { kind = 2; spec = "0-9A-Za-z_" }
+      else if d == 87u8 { kind = 2; spec = "0-9A-Za-z_"; neg = true }
+      else if d == 115u8 { kind = 2; spec = " \\t\\n\\x0b\\x0c\\r" }
+      else if d == 83u8 { kind = 2; spec = " \\t\\n\\x0b\\x0c\\r"; neg = true }
+      else {
+        let alnum = (d >= 48u8 && d <= 57u8) || (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)
+        if alnum { return (false, 0usize) }
+        kind = 0
+        ch = d
+      }
+      i += 2usize
+    } else if c == 42u8 || c == 43u8 || c == 63u8 || c == 123u8 {
+      return (false, 0usize)
+    } else {
+      kind = 0
+      ch = c
+      i += 1usize
+    }
+    var mn = 1usize
+    var mx = 1usize
+    var inf = false
+    if i < n {
+      let q = conv.byte_at(i)
+      if q == 42u8 { mn = 0usize; inf = true; i += 1usize }
+      else if q == 43u8 { mn = 1usize; inf = true; i += 1usize }
+      else if q == 63u8 { mn = 0usize; mx = 1usize; i += 1usize }
+      else if q == 123u8 {
+        var j = i + 1usize
+        var lo = 0usize
+        var seen_digit = false
+        while j < n && is_digit(conv.byte_at(j)) {
+          lo = lo * 10usize + to_usize(conv.byte_at(j) - 48u8)
+          seen_digit = true
+          j += 1usize
+        }
+        if !seen_digit { return (false, 0usize) }
+        mn = lo
+        mx = lo
+        if j < n && conv.byte_at(j) == 44u8 {
+          j += 1usize
+          var hi = 0usize
+          var seen_hi = false
+          while j < n && is_digit(conv.byte_at(j)) {
+            hi = hi * 10usize + to_usize(conv.byte_at(j) - 48u8)
+            seen_hi = true
+            j += 1usize
+          }
+          if seen_hi { mx = hi } else { inf = true }
+        }
+        if j >= n || conv.byte_at(j) != 125u8 { return (false, 0usize) }
+        i = j + 1usize
+      }
+      if !(q == 42u8 || q == 43u8 || q == 63u8 || q == 123u8) {
+        mn = 1usize
+        mx = 1usize
+        inf = false
+      } else if i < n && conv.byte_at(i) == 63u8 {
+        return (false, 0usize)
+      }
+    }
+    kinds.push(kind)
+    chars.push(ch)
+    cls.push(spec)
+    negs.push(neg)
+    mins.push(mn)
+    maxs.push(mx)
+    infs.push(inf)
+    grps.push(open_group)
+    /* Precompute the 256-bit class mask once at parse time. */
+    var m0 = 0u64
+    var m1 = 0u64
+    var m2 = 0u64
+    var m3 = 0u64
+    if kind == 2 {
+      var bv = 0usize
+      while bv < 256usize {
+        if class_has(ref spec, neg, to_u8(bv)) {
+          if bv < 64usize { m0 = m0 | (1u64 << to_u64(bv)) }
+          else if bv < 128usize { m1 = m1 | (1u64 << to_u64(bv - 64usize)) }
+          else if bv < 192usize { m2 = m2 | (1u64 << to_u64(bv - 128usize)) }
+          else { m3 = m3 | (1u64 << to_u64(bv - 192usize)) }
+        }
+        bv += 1usize
+      }
+    }
+    masks.push(m0)
+    masks.push(m1)
+    masks.push(m2)
+    masks.push(m3)
+    if open_group != 0 { group_elems += 1usize }
+  }
+  if open_group != 0 { return (false, 0usize) }
+  (true, ngroups)
+}
+
+fn flat_here(ref text: String, ref c: Cmd, ei: USize, pos: USize, inout caps: List[USize]) -> Bool {
+  if ei >= c.flat_kinds.len() {
+    caps[1usize] = pos
+    return true
+  }
+  /* Atom dispatch inlined into the run loop: per-byte function calls
+     dominated the flat matcher at corpus scale. */
+  let kind = c.flat_kinds[ei]
+  let ch = c.flat_chars[ei]
+  var mw0 = 0u64
+  var mw1 = 0u64
+  var mw2 = 0u64
+  var mw3 = 0u64
+  if kind == 2 {
+    mw0 = c.flat_mask[ei * 4usize]
+    mw1 = c.flat_mask[ei * 4usize + 1usize]
+    mw2 = c.flat_mask[ei * 4usize + 2usize]
+    mw3 = c.flat_mask[ei * 4usize + 3usize]
+  }
+  var run = 0usize
+  var p = pos
+  while p < text.len() {
+    let b = text.byte_at(p)
+    var m = false
+    if kind == 0 {
+      m = b == ch
+    } else if kind == 1 {
+      m = b != 10u8
+    } else {
+      let bu = to_usize(b)
+      var w = mw0
+      if bu >= 192usize { w = mw3 } else if bu >= 128usize { w = mw2 } else if bu >= 64usize { w = mw1 }
+      m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+    }
+    if !m { break }
+    run += 1usize
+    p += 1usize
+  }
+  var cap = run
+  if !c.flat_inf[ei] && cap > c.flat_max[ei] { cap = c.flat_max[ei] }
+  let mn = c.flat_min[ei]
+  if cap < mn { return false }
+  var take = cap
+  loop {
+    let g = c.flat_grp[ei]
+    if g > 0 {
+      caps[to_usize(g) * 2usize] = pos
+      caps[to_usize(g) * 2usize + 1usize] = pos + take
+    }
+    if flat_here(ref text, ref c, ei + 1usize, pos + take, inout caps) { return true }
+    if take == mn { break }
+    take -= 1usize
+  }
+  false
+}
+
+/* Iterative matcher for patterns with at most one quantified atom:
+   deterministic head, one greedy run with decrement-retry against a
+   deterministic tail. No recursion or per-byte function calls. */
+fn flat_find_fast(ref text: String, ref c: Cmd, qi: USize, from: USize, inout caps: List[USize]) -> Bool {
+  let total = text.len()
+  let n_atoms = c.flat_kinds.len()
+  var start = from
+  while start <= total {
+    var pos = start
+    var ok = true
+    var ei = 0usize
+    while ei < qi {
+      if pos >= total { ok = false; break }
+      let b = text.byte_at(pos)
+      let kind = c.flat_kinds[ei]
+      var m = false
+      if kind == 0 {
+        m = b == c.flat_chars[ei]
+      } else if kind == 1 {
+        m = b != 10u8
+      } else {
+        let bu = to_usize(b)
+        let w = c.flat_mask[ei * 4usize + bu / 64usize]
+        m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+      }
+      if !m { ok = false; break }
+      let g = c.flat_grp[ei]
+      if g > 0 {
+        caps[to_usize(g) * 2usize] = pos
+        caps[to_usize(g) * 2usize + 1usize] = pos + 1usize
+      }
+      pos += 1usize
+      ei += 1usize
+    }
+    if ok && qi >= n_atoms {
+      caps[0usize] = start
+      caps[1usize] = pos
+      return true
+    }
+    if ok {
+      /* Count the quantified atom's run. */
+      let qkind = c.flat_kinds[qi]
+      let qch = c.flat_chars[qi]
+      var mw0 = 0u64
+      var mw1 = 0u64
+      var mw2 = 0u64
+      var mw3 = 0u64
+      if qkind == 2 {
+        mw0 = c.flat_mask[qi * 4usize]
+        mw1 = c.flat_mask[qi * 4usize + 1usize]
+        mw2 = c.flat_mask[qi * 4usize + 2usize]
+        mw3 = c.flat_mask[qi * 4usize + 3usize]
+      }
+      var run = 0usize
+      var p = pos
+      while p < total {
+        let b = text.byte_at(p)
+        var m = false
+        if qkind == 0 {
+          m = b == qch
+        } else if qkind == 1 {
+          m = b != 10u8
+        } else {
+          let bu = to_usize(b)
+          var w = mw0
+          if bu >= 192usize { w = mw3 } else if bu >= 128usize { w = mw2 } else if bu >= 64usize { w = mw1 }
+          m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+        }
+        if !m { break }
+        run += 1usize
+        p += 1usize
+      }
+      var cap = run
+      if !c.flat_inf[qi] && cap > c.flat_max[qi] { cap = c.flat_max[qi] }
+      let mn = c.flat_min[qi]
+      if cap >= mn {
+        var take = cap
+        loop {
+          let g = c.flat_grp[qi]
+          if g > 0 {
+            caps[to_usize(g) * 2usize] = pos
+            caps[to_usize(g) * 2usize + 1usize] = pos + take
+          }
+          var tp = pos + take
+          var tok = true
+          var tei = qi + 1usize
+          while tei < n_atoms {
+            if tp >= total { tok = false; break }
+            let b = text.byte_at(tp)
+            let kind = c.flat_kinds[tei]
+            var m = false
+            if kind == 0 {
+              m = b == c.flat_chars[tei]
+            } else if kind == 1 {
+              m = b != 10u8
+            } else {
+              let bu = to_usize(b)
+              let w = c.flat_mask[tei * 4usize + bu / 64usize]
+              m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+            }
+            if !m { tok = false; break }
+            let gg = c.flat_grp[tei]
+            if gg > 0 {
+              caps[to_usize(gg) * 2usize] = tp
+              caps[to_usize(gg) * 2usize + 1usize] = tp + 1usize
+            }
+            tp += 1usize
+            tei += 1usize
+          }
+          if tok {
+            caps[0usize] = start
+            caps[1usize] = tp
+            return true
+          }
+          if take == mn { break }
+          take -= 1usize
+        }
+      }
+    }
+    start += 1usize
+  }
+  false
+}
+
+fn flat_match_one_span(ref src: Reader, ref c: Cmd, qi: USize, from: USize, to_abs: USize, inout ms: USize, inout me: USize, inout gs: USize, inout ge: USize) -> Bool {
+  let total = to_abs
+  let n_atoms = c.flat_kinds.len()
+  var start = from
+  while start <= total {
+    var pos = start
+    var ok = true
+    var ei = 0usize
+    while ei < qi {
+      if pos >= total { ok = false; break }
+      let b = byte(src, pos)
+      let kind = c.flat_kinds[ei]
+      var m = false
+      if kind == 0 {
+        m = b == c.flat_chars[ei]
+      } else if kind == 1 {
+        m = b != 10u8
+      } else {
+        let bu = to_usize(b)
+        let w = c.flat_mask[ei * 4usize + bu / 64usize]
+        m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+      }
+      if !m { ok = false; break }
+      let g = c.flat_grp[ei]
+      if g > 0 {
+        if g == 1 { gs = pos }
+        if g == 1 { ge = pos + 1usize }
+      }
+      pos += 1usize
+      ei += 1usize
+    }
+    if ok && qi >= n_atoms {
+      ms = start
+      me = pos
+      return true
+    }
+    if ok {
+      /* Count the quantified atom's run. */
+      let qkind = c.flat_kinds[qi]
+      let qch = c.flat_chars[qi]
+      var mw0 = 0u64
+      var mw1 = 0u64
+      var mw2 = 0u64
+      var mw3 = 0u64
+      if qkind == 2 {
+        mw0 = c.flat_mask[qi * 4usize]
+        mw1 = c.flat_mask[qi * 4usize + 1usize]
+        mw2 = c.flat_mask[qi * 4usize + 2usize]
+        mw3 = c.flat_mask[qi * 4usize + 3usize]
+      }
+      var run = 0usize
+      var p = pos
+      while p < total {
+        let b = byte(src, p)
+        var m = false
+        if qkind == 0 {
+          m = b == qch
+        } else if qkind == 1 {
+          m = b != 10u8
+        } else {
+          let bu = to_usize(b)
+          var w = mw0
+          if bu >= 192usize { w = mw3 } else if bu >= 128usize { w = mw2 } else if bu >= 64usize { w = mw1 }
+          m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+        }
+        if !m { break }
+        run += 1usize
+        p += 1usize
+      }
+      var cap = run
+      if !c.flat_inf[qi] && cap > c.flat_max[qi] { cap = c.flat_max[qi] }
+      let mn = c.flat_min[qi]
+      if cap >= mn {
+        var take = cap
+        loop {
+          let g = c.flat_grp[qi]
+          if g > 0 {
+            if g == 1 { gs = pos }
+            if g == 1 { ge = pos + take }
+          }
+          var tp = pos + take
+          var tok = true
+          var tei = qi + 1usize
+          while tei < n_atoms {
+            if tp >= total { tok = false; break }
+            let b = byte(src, tp)
+            let kind = c.flat_kinds[tei]
+            var m = false
+            if kind == 0 {
+              m = b == c.flat_chars[tei]
+            } else if kind == 1 {
+              m = b != 10u8
+            } else {
+              let bu = to_usize(b)
+              let w = c.flat_mask[tei * 4usize + bu / 64usize]
+              m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+            }
+            if !m { tok = false; break }
+            let gg = c.flat_grp[tei]
+            if gg > 0 {
+              if gg == 1 { gs = tp }
+              if gg == 1 { ge = tp + 1usize }
+            }
+            tp += 1usize
+            tei += 1usize
+          }
+          if tok {
+            ms = start
+            me = tp
+            return true
+          }
+          if take == mn { break }
+          take -= 1usize
+        }
+      }
+    }
+    start += 1usize
+  }
+  false
+}
+fn flat_find_fast_span(ref src: Reader, ref c: Cmd, qi: USize, from: USize, to_abs: USize, inout caps: List[USize]) -> Bool {
+  let total = to_abs
+  let n_atoms = c.flat_kinds.len()
+  var start = from
+  while start <= total {
+    var pos = start
+    var ok = true
+    var ei = 0usize
+    while ei < qi {
+      if pos >= total { ok = false; break }
+      let b = byte(src, pos)
+      let kind = c.flat_kinds[ei]
+      var m = false
+      if kind == 0 {
+        m = b == c.flat_chars[ei]
+      } else if kind == 1 {
+        m = b != 10u8
+      } else {
+        let bu = to_usize(b)
+        let w = c.flat_mask[ei * 4usize + bu / 64usize]
+        m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+      }
+      if !m { ok = false; break }
+      let g = c.flat_grp[ei]
+      if g > 0 {
+        caps[to_usize(g) * 2usize] = pos
+        caps[to_usize(g) * 2usize + 1usize] = pos + 1usize
+      }
+      pos += 1usize
+      ei += 1usize
+    }
+    if ok && qi >= n_atoms {
+      caps[0usize] = start
+      caps[1usize] = pos
+      return true
+    }
+    if ok {
+      /* Count the quantified atom's run. */
+      let qkind = c.flat_kinds[qi]
+      let qch = c.flat_chars[qi]
+      var mw0 = 0u64
+      var mw1 = 0u64
+      var mw2 = 0u64
+      var mw3 = 0u64
+      if qkind == 2 {
+        mw0 = c.flat_mask[qi * 4usize]
+        mw1 = c.flat_mask[qi * 4usize + 1usize]
+        mw2 = c.flat_mask[qi * 4usize + 2usize]
+        mw3 = c.flat_mask[qi * 4usize + 3usize]
+      }
+      var run = 0usize
+      var p = pos
+      while p < total {
+        let b = byte(src, p)
+        var m = false
+        if qkind == 0 {
+          m = b == qch
+        } else if qkind == 1 {
+          m = b != 10u8
+        } else {
+          let bu = to_usize(b)
+          var w = mw0
+          if bu >= 192usize { w = mw3 } else if bu >= 128usize { w = mw2 } else if bu >= 64usize { w = mw1 }
+          m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+        }
+        if !m { break }
+        run += 1usize
+        p += 1usize
+      }
+      var cap = run
+      if !c.flat_inf[qi] && cap > c.flat_max[qi] { cap = c.flat_max[qi] }
+      let mn = c.flat_min[qi]
+      if cap >= mn {
+        var take = cap
+        loop {
+          let g = c.flat_grp[qi]
+          if g > 0 {
+            caps[to_usize(g) * 2usize] = pos
+            caps[to_usize(g) * 2usize + 1usize] = pos + take
+          }
+          var tp = pos + take
+          var tok = true
+          var tei = qi + 1usize
+          while tei < n_atoms {
+            if tp >= total { tok = false; break }
+            let b = byte(src, tp)
+            let kind = c.flat_kinds[tei]
+            var m = false
+            if kind == 0 {
+              m = b == c.flat_chars[tei]
+            } else if kind == 1 {
+              m = b != 10u8
+            } else {
+              let bu = to_usize(b)
+              let w = c.flat_mask[tei * 4usize + bu / 64usize]
+              m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+            }
+            if !m { tok = false; break }
+            let gg = c.flat_grp[tei]
+            if gg > 0 {
+              caps[to_usize(gg) * 2usize] = tp
+              caps[to_usize(gg) * 2usize + 1usize] = tp + 1usize
+            }
+            tp += 1usize
+            tei += 1usize
+          }
+          if tok {
+            caps[0usize] = start
+            caps[1usize] = tp
+            return true
+          }
+          if take == mn { break }
+          take -= 1usize
+        }
+      }
+    }
+    start += 1usize
+  }
+  false
+}
+
+fn flat_find(ref text: String, ref c: Cmd, from: USize, inout caps: List[USize]) -> Bool {
+  if c.flat_qi >= 0 {
+    return flat_find_fast(ref text, ref c, to_usize(c.flat_qi), from, inout caps)
+  }
+  var start = from
+  while start <= text.len() {
+    caps[0usize] = start
+    if flat_here(ref text, ref c, 0usize, start, inout caps) { return true }
+    start += 1usize
+  }
+  false
+}
+
+
+fn mask_set(inout m: List[U64], b: U8) -> Unit {
+  let bu = to_usize(b)
+  let w = bu / 64usize
+  m[w] = m[w] | (1u64 << to_u64(bu % 64usize))
+}
+
+fn mask_disjoint(ref a: List[U64], ref b: List[U64]) -> Bool {
+  var i = 0usize
+  while i < 4usize {
+    if a[i] & b[i] != 0u64 { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn lit_mask(ref lit: String) -> List[U64] {
+  var m: List[U64] = List.filled(4usize, 0u64)
+  var i = 0usize
+  while i < lit.len() {
+    mask_set(inout m, lit.byte_at(i))
+    i += 1usize
+  }
+  m
+}
+
+/* Conservative byte set for an s command: every byte that can appear
+   in matched text or in literal replacement output. Used only for
+   disjointness proofs (early delete / direct emission); all-ones when
+   the pattern shape is not analyzable. */
+fn compute_bmask(inout c: Cmd) -> Unit {
+  var m: List[U64] = List.filled(4usize, 0u64)
+  if c.flat_ok {
+    var ei = 0usize
+    while ei < c.flat_kinds.len() {
+      let kind = c.flat_kinds[ei]
+      if kind == 0 {
+        mask_set(inout m, c.flat_chars[ei])
+      } else if kind == 1 {
+        m[0usize] = 0xffffffffffffffffu64
+        m[1usize] = 0xffffffffffffffffu64
+        m[2usize] = 0xffffffffffffffffu64
+        m[3usize] = 0xffffffffffffffffu64
+      } else {
+        var w = 0usize
+        while w < 4usize {
+          m[w] = m[w] | c.flat_mask[ei * 4usize + w]
+          w += 1usize
+        }
+      }
+      ei += 1usize
+    }
+  } else if c.sub_has_lit {
+    var i = 0usize
+    while i < c.sub_lit.len() {
+      mask_set(inout m, c.sub_lit.byte_at(i))
+      i += 1usize
+    }
+  } else {
     return
   }
-  if i < argv.len() && argv[i] == "--version" {
+  var ri = 0usize
+  while ri < c.repl.len() {
+    let rc = c.repl.byte_at(ri)
+    if rc == 38u8 {
+      ri += 1usize
+    } else if rc == 92u8 && ri + 1usize < c.repl.len() {
+      let d = c.repl.byte_at(ri + 1usize)
+      if d >= 49u8 && d <= 57u8 {
+        ri += 2usize
+      } else if d == 110u8 {
+        mask_set(inout m, 10u8)
+        ri += 2usize
+      } else if d == 116u8 {
+        mask_set(inout m, 9u8)
+        ri += 2usize
+      } else {
+        mask_set(inout m, d)
+        ri += 2usize
+      }
+    } else {
+      mask_set(inout m, rc)
+      ri += 1usize
+    }
+  }
+  c.bmask = m
+}
+
+fn posix_class(name: String) -> String {
+  if name == "alpha" { return "A-Za-z" }
+  if name == "digit" { return "0-9" }
+  if name == "alnum" { return "0-9A-Za-z" }
+  if name == "upper" { return "A-Z" }
+  if name == "lower" { return "a-z" }
+  if name == "xdigit" { return "0-9A-Fa-f" }
+  if name == "blank" { return " \\t" }
+  if name == "space" { return " \\t\\n\\x0b\\x0c\\r" }
+  if name == "cntrl" { return "\\x00-\\x1f\\x7f" }
+  if name == "print" { return "\\x20-\\x7e" }
+  if name == "graph" { return "\\x21-\\x7e" }
+  if name == "punct" { return "!-/:-@\\[-`{-~" }
+  ""
+}
+
+/* Convert a BRE/ERE pattern to the std.regex dialect. Returns the
+   converted pattern and the capture-group count. */
+fn convert_pattern(ref raw: String, ere: Bool) -> (String, USize) {
+  var out = ""
+  var ngroups = 0usize
+  var i = 0usize
+  let n = raw.len()
+  var in_class = false
+  var class_pos = 0usize
+  while i < n {
+    let c = raw.byte_at(i)
+    if in_class {
+      /* POSIX [:name:] class expansion. */
+      if c == 91u8 && i + 1usize < n && raw.byte_at(i + 1usize) == 58u8 {
+        var j = i + 2usize
+        var found = false
+        while j + 1usize < n {
+          if raw.byte_at(j) == 58u8 && raw.byte_at(j + 1usize) == 93u8 { found = true; break }
+          j += 1usize
+        }
+        if found {
+          let mapped = posix_class(raw.slice(i + 2usize, j))
+          if !mapped.is_empty() {
+            out = out + mapped
+            i = j + 2usize
+            class_pos = 2usize
+            continue
+          }
+        }
+      }
+      out = out + raw.slice(i, i + 1usize)
+      if c == 93u8 && class_pos > 1usize { in_class = false }
+      if !(c == 94u8 && class_pos == 0usize) { class_pos += 1usize }
+      i += 1usize
+      continue
+    }
+    if c == 91u8 {
+      in_class = true
+      class_pos = 0usize
+      out = out + "["
+      i += 1usize
+      continue
+    }
+    if c == 92u8 && i + 1usize < n {
+      let d = raw.byte_at(i + 1usize)
+      /* GNU sed has no \d class: \d and \D are literal d and D. */
+      if d == 100u8 { out = out + "d"; i += 2usize; continue }
+      if d == 68u8 { out = out + "D"; i += 2usize; continue }
+      if !ere {
+        if d == 40u8 { out = out + "("; ngroups += 1usize; i += 2usize; continue }
+        if d == 41u8 { out = out + ")"; i += 2usize; continue }
+        if d == 124u8 { out = out + "|"; i += 2usize; continue }
+        if d == 43u8 { out = out + "+"; i += 2usize; continue }
+        if d == 63u8 { out = out + "?"; i += 2usize; continue }
+        if d == 123u8 { out = out + "{"; i += 2usize; continue }
+        if d == 125u8 { out = out + "}"; i += 2usize; continue }
+        if d == 60u8 || d == 62u8 { out = out + "\\b"; i += 2usize; continue }
+        if d == 110u8 { out = out + "\n"; i += 2usize; continue }
+      }
+      out = out + raw.slice(i, i + 2usize)
+      i += 2usize
+      continue
+    }
+    if ere && c == 40u8 {
+      var capturing = true
+      if i + 2usize < n && raw.byte_at(i + 1usize) == 63u8 && raw.byte_at(i + 2usize) == 58u8 { capturing = false }
+      if capturing { ngroups += 1usize }
+    }
+    out = out + raw.slice(i, i + 1usize)
+    i += 1usize
+  }
+  (out, ngroups)
+}
+
+fn compile_regex(ref raw: String, ere: Bool) io -> Regex {
+  let t = convert_pattern(ref raw, ere)
+  match Regex.try_compile(t.0) {
+    .err(e) { invalid("ssed", e) }
+    .ok(re) { return re }
+  }
+  invalid("ssed", "invalid regex")
+}
+
+fn compile_matcher(ref raw: String, ere: Bool) io -> RegexMatcher {
+  let re = compile_regex(ref raw, ere)
+  match re.matcher() {
+    .err(e) { invalid("ssed", e) }
+    .ok(m) { return m }
+  }
+  invalid("ssed", "invalid regex")
+}
+
+/* Scan for an unescaped delimiter. In patterns, a delimiter inside a
+   bracket class does not terminate. Returns s.len() when unterminated. */
+fn scan_delim(ref s: String, start: USize, delim: U8, track_class: Bool) -> USize {
+  var i = start
+  let n = s.len()
+  var in_class = false
+  var class_pos = 0usize
+  while i < n {
+    let c = s.byte_at(i)
+    if c == 92u8 { i += 2usize; continue }
+    if track_class && c == 91u8 && !in_class {
+      in_class = true
+      class_pos = 0usize
+      i += 1usize
+      continue
+    }
+    if in_class {
+      if c == 93u8 && class_pos > 1usize { in_class = false }
+      if !(c == 94u8 && class_pos == 0usize) { class_pos += 1usize }
+      i += 1usize
+      continue
+    }
+    if c == delim { return i }
+    i += 1usize
+  }
+  n
+}
+
+fn parse_number(ref s: String, start: USize) -> (USize, USize) {
+  var num = 0usize
+  var i = start
+  while i < s.len() && is_digit(s.byte_at(i)) {
+    num = num * 10usize + to_usize(s.byte_at(i) - 48u8)
+    i += 1usize
+  }
+  (num, i)
+}
+
+/* Parse one address at `at`. Returns (kind, num, raw_regex, next, found):
+   kind 1 = line number, 2 = $, 3 = /regex/ (any delimiter), 4 = +N. */
+fn parse_addr(ref s: String, at: USize) io -> (Int, USize, String, USize, Bool) {
+  let n = s.len()
+  if at >= n { return (0, 0usize, "", at, false) }
+  let c = s.byte_at(at)
+  if is_digit(c) {
+    let t = parse_number(ref s, at)
+    return (1, t.0, "", t.1, true)
+  }
+  if c == 36u8 { return (2, 0usize, "", at + 1usize, true) }
+  if c == 43u8 && at + 1usize < n && is_digit(s.byte_at(at + 1usize)) {
+    let t = parse_number(ref s, at + 1usize)
+    return (4, t.0, "", t.1, true)
+  }
+  var delim = 0u8
+  var start = at
+  if c == 92u8 && at + 1usize < n {
+    delim = s.byte_at(at + 1usize)
+    start = at + 2usize
+  } else if c == 47u8 {
+    delim = 47u8
+    start = at + 1usize
+  } else {
+    return (0, 0usize, "", at, false)
+  }
+  if delim == 92u8 || delim == 10u8 { invalid("ssed", "invalid address delimiter") }
+  let end = scan_delim(ref s, start, delim, true)
+  if end >= n { invalid("ssed", "unterminated regex address") }
+  (3, 0usize, s.slice(start, end), end + 1usize, true)
+}
+
+fn parse_script(inout cmds: List[Cmd], ref script: String, ere: Bool) io -> Unit {
+  let n = script.len()
+  var i = 0usize
+  var dot_pat = "."
+  let dummy_re = compile_regex(ref dot_pat, ere)
+  let dummy_m = compile_matcher(ref dot_pat, ere)
+  while i < n {
+    while i < n && (script.byte_at(i) == 59u8 || script.byte_at(i) == 32u8 || script.byte_at(i) == 9u8) { i += 1usize }
+    if i >= n { break }
+    let a1 = parse_addr(ref script, i)
+    let a1_kind = a1.0
+    let a1_num = a1.1
+    let a1_raw = a1.2
+    i = a1.3
+    if a1_kind == 4 { invalid("ssed", "+N is only valid as a range end") }
+    var a2_kind = 0
+    var a2_num = 0usize
+    var a2_raw = ""
+    if i < n && script.byte_at(i) == 44u8 {
+      if a1_kind == 0 { invalid("ssed", "range missing first address") }
+      let a2 = parse_addr(ref script, i + 1usize)
+      if !a2.4 { invalid("ssed", "range missing second address") }
+      a2_kind = a2.0
+      a2_num = a2.1
+      a2_raw = a2.2
+      i = a2.3
+    }
+    while i < n && script.byte_at(i) == 32u8 { i += 1usize }
+    if i >= n { invalid("ssed", "missing command") }
+    var cmd = Cmd(
+      a1_kind: a1_kind, a1_num: a1_num,
+      a1_re: if a1_kind == 3 { compile_matcher(ref a1_raw, ere) } else { dummy_m },
+      a1_lit: "", a1_has_lit: false,
+      a2_kind: a2_kind, a2_num: a2_num,
+      a2_re: if a2_kind == 3 { compile_matcher(ref a2_raw, ere) } else { dummy_m },
+      a2_lit: "", a2_has_lit: false,
+      cmd: 0u8, sub_re: dummy_re, sub_lit: "", sub_has_lit: false,
+      sub_prefix: "", sub_has_prefix: false,
+      flat_ok: false, flat_kinds: List.empty(), flat_chars: List.empty(),
+      flat_cls: List.empty(), flat_neg: List.empty(), flat_min: List.empty(),
+      flat_max: List.empty(), flat_inf: List.empty(), flat_grp: List.empty(),
+      flat_mask: List.empty(), flat_qi: -1,
+      flat_ngroups: 0usize, flat_caps: List.empty(), scratch: Bytes.empty(), bmask: List.filled(4usize, 0xffffffffffffffffu64), lit_mask: List.filled(4usize, 0u64),
+      repl: "", delim: 47u8,
+      is_global: false, nth: 0usize, print_after: false,
+      in_range: false, end_line: 0usize
+    )
+    if a1_kind == 3 {
+      let t = lit_of(ref a1_raw, ere)
+      cmd.a1_lit = t.0
+      cmd.a1_has_lit = t.1
+    }
+    if a2_kind == 3 {
+      let t = lit_of(ref a2_raw, ere)
+      cmd.a2_lit = t.0
+      cmd.a2_has_lit = t.1
+    }
+    let cc = script.byte_at(i)
+    if cc == 112u8 || cc == 100u8 {
+      cmd.cmd = cc
+      i += 1usize
+      cmds.push(cmd)
+    } else if cc == 115u8 {
+      if i + 1usize >= n { invalid("ssed", "missing substitution delimiter") }
+      let delim = script.byte_at(i + 1usize)
+      if delim == 92u8 || delim == 10u8 { invalid("ssed", "invalid substitution delimiter") }
+      let p_end = scan_delim(ref script, i + 2usize, delim, true)
+      if p_end >= n { invalid("ssed", "unterminated substitution pattern") }
+      let pat_raw = script.slice(i + 2usize, p_end)
+      let r_end = scan_delim(ref script, p_end + 1usize, delim, false)
+      if r_end >= n { invalid("ssed", "unterminated substitution replacement") }
+      cmd.cmd = 115u8
+      cmd.delim = delim
+      cmd.repl = script.slice(p_end + 1usize, r_end)
+      cmd.sub_re = compile_regex(ref pat_raw, ere)
+      let lt = lit_of(ref pat_raw, ere)
+      if lt.1 && !cmd.repl.contains("\\") && !cmd.repl.contains("&") {
+        cmd.sub_lit = lt.0
+        cmd.sub_has_lit = true
+        cmd.lit_mask = lit_mask(ref lt.0)
+      }
+      let conv = convert_pattern(ref pat_raw, ere)
+      let pf = lit_prefix(ref conv.0)
+      if pf.1 {
+        cmd.sub_prefix = pf.0
+        cmd.sub_has_prefix = true
+      }
+      var fk: List[Int] = List.empty()
+      var fch: List[U8] = List.empty()
+      var fcls: List[String] = List.empty()
+      var fneg: List[Bool] = List.empty()
+      var fmn: List[USize] = List.empty()
+      var fmx: List[USize] = List.empty()
+      var finf: List[Bool] = List.empty()
+      var fgrp: List[Int] = List.empty()
+      var fmask: List[U64] = List.empty()
+      let fr = parse_flat(ref conv.0, inout fk, inout fch, inout fcls, inout fneg, inout fmn, inout fmx, inout finf, inout fgrp, inout fmask)
+      if fr.0 {
+        cmd.flat_ok = true
+        cmd.flat_kinds = fk
+        cmd.flat_chars = fch
+        cmd.flat_cls = fcls
+        cmd.flat_neg = fneg
+        cmd.flat_min = fmn
+        cmd.flat_max = fmx
+        cmd.flat_inf = finf
+        cmd.flat_grp = fgrp
+        cmd.flat_mask = fmask
+        cmd.flat_ngroups = fr.1
+        cmd.flat_caps = List.filled(2usize * (fr.1 + 1usize), 0usize)
+        var qcount = 0
+        var qi_found = to_int(fk.len())
+        var ai = 0usize
+        while ai < fk.len() {
+          if !(fmn[ai] == 1usize && fmx[ai] == 1usize && !finf[ai]) {
+            qcount += 1
+            qi_found = to_int(ai)
+          }
+          ai += 1usize
+        }
+        if qcount <= 1 { cmd.flat_qi = qi_found }
+      }
+      i = r_end + 1usize
+      while i < n {
+        let f = script.byte_at(i)
+        if f == 103u8 { cmd.is_global = true; i += 1usize }
+        else if f == 112u8 { cmd.print_after = true; i += 1usize }
+        else if is_digit(f) {
+          let t = parse_number(ref script, i)
+          cmd.nth = t.0
+          i = t.1
+        } else { break }
+      }
+      compute_bmask(inout cmd)
+      cmds.push(cmd)
+    } else {
+      invalid("ssed", "unsupported command (expected p, d or s)")
+    }
+  }
+}
+
+/* Pattern-space modes: 0 = Reader span, 1 = String text, 2 = LineBuf. */
+fn addr_hit(kind: Int, num: USize, inout matcher: RegexMatcher, ref lit: String, has_lit: Bool, mode: Int, ref text: String,
+  ref src: Reader, ref buf: LineBuf, from: USize, to: USize, lineno: USize, is_last: Bool) -> Bool {
+  if kind == 1 { return lineno == num }
+  if kind == 2 { return is_last }
+  if kind == 3 {
+    if has_lit {
+      if mode == 2 { return buf.find(0usize, lit) < buf.len() }
+      if mode == 1 { return text.contains(lit) }
+      return locate(src, from, to, lit) < to
+    }
+    if mode == 2 { return buf.matches(inout matcher) }
+    if mode == 1 { return matcher.is_match(text) }
+    return matches(src, from, to, inout matcher)
+  }
+  true
+}
+
+fn range_applies(inout c: Cmd, mode: Int, ref text: String, ref src: Reader, ref buf: LineBuf,
+  from: USize, to: USize, lineno: USize, is_last: Bool) -> Bool {
+  if c.a2_kind == 0 {
+    if c.a1_kind == 0 { return true }
+    return addr_hit(c.a1_kind, c.a1_num, inout c.a1_re, ref c.a1_lit, c.a1_has_lit, mode, ref text, ref src, ref buf, from, to, lineno, is_last)
+  }
+  if !c.in_range {
+    if !addr_hit(c.a1_kind, c.a1_num, inout c.a1_re, ref c.a1_lit, c.a1_has_lit, mode, ref text, ref src, ref buf, from, to, lineno, is_last) {
+      return false
+    }
+    if c.a2_kind == 1 {
+      if c.a2_num > lineno { c.in_range = true; c.end_line = c.a2_num }
+      return true
+    }
+    if c.a2_kind == 4 {
+      c.end_line = lineno + c.a2_num
+      if c.a2_num > 0usize { c.in_range = true }
+      return true
+    }
+    c.in_range = true
+    if c.a2_kind == 2 && is_last { c.in_range = false }
+    return true
+  }
+  if c.a2_kind == 1 || c.a2_kind == 4 {
+    if lineno >= c.end_line { c.in_range = false }
+    return true
+  }
+  if c.a2_kind == 2 {
+    if is_last { c.in_range = false }
+    return true
+  }
+  if addr_hit(3, 0usize, inout c.a2_re, ref c.a2_lit, c.a2_has_lit, mode, ref text, ref src, ref buf, from, to, lineno, is_last) {
+    c.in_range = false
+  }
+  true
+}
+
+fn flat_here_buf(ref buf: LineBuf, ref c: Cmd, ei: USize, pos: USize, inout caps: List[USize]) -> Bool {
+  if ei >= c.flat_kinds.len() {
+    caps[1usize] = pos
+    return true
+  }
+  /* Atom dispatch inlined into the run loop: per-byte function calls
+     dominated the flat matcher at corpus scale. */
+  let kind = c.flat_kinds[ei]
+  let ch = c.flat_chars[ei]
+  var mw0 = 0u64
+  var mw1 = 0u64
+  var mw2 = 0u64
+  var mw3 = 0u64
+  if kind == 2 {
+    mw0 = c.flat_mask[ei * 4usize]
+    mw1 = c.flat_mask[ei * 4usize + 1usize]
+    mw2 = c.flat_mask[ei * 4usize + 2usize]
+    mw3 = c.flat_mask[ei * 4usize + 3usize]
+  }
+  var run = 0usize
+  var p = pos
+  while p < buf.len() {
+    let b = buf.byte_at(p)
+    var m = false
+    if kind == 0 {
+      m = b == ch
+    } else if kind == 1 {
+      m = b != 10u8
+    } else {
+      let bu = to_usize(b)
+      var w = mw0
+      if bu >= 192usize { w = mw3 } else if bu >= 128usize { w = mw2 } else if bu >= 64usize { w = mw1 }
+      m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+    }
+    if !m { break }
+    run += 1usize
+    p += 1usize
+  }
+  var cap = run
+  if !c.flat_inf[ei] && cap > c.flat_max[ei] { cap = c.flat_max[ei] }
+  let mn = c.flat_min[ei]
+  if cap < mn { return false }
+  var take = cap
+  loop {
+    let g = c.flat_grp[ei]
+    if g > 0 {
+      caps[to_usize(g) * 2usize] = pos
+      caps[to_usize(g) * 2usize + 1usize] = pos + take
+    }
+    if flat_here_buf(ref buf, ref c, ei + 1usize, pos + take, inout caps) { return true }
+    if take == mn { break }
+    take -= 1usize
+  }
+  false
+}
+
+/* Iterative matcher for patterns with at most one quantified atom:
+   deterministic head, one greedy run with decrement-retry against a
+   deterministic tail. No recursion or per-byte function calls. */
+fn flat_find_fast_buf(ref buf: LineBuf, ref c: Cmd, qi: USize, from: USize, inout caps: List[USize]) -> Bool {
+  let total = buf.len()
+  let n_atoms = c.flat_kinds.len()
+  var start = from
+  while start <= total {
+    var pos = start
+    var ok = true
+    var ei = 0usize
+    while ei < qi {
+      if pos >= total { ok = false; break }
+      let b = buf.byte_at(pos)
+      let kind = c.flat_kinds[ei]
+      var m = false
+      if kind == 0 {
+        m = b == c.flat_chars[ei]
+      } else if kind == 1 {
+        m = b != 10u8
+      } else {
+        let bu = to_usize(b)
+        let w = c.flat_mask[ei * 4usize + bu / 64usize]
+        m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+      }
+      if !m { ok = false; break }
+      let g = c.flat_grp[ei]
+      if g > 0 {
+        caps[to_usize(g) * 2usize] = pos
+        caps[to_usize(g) * 2usize + 1usize] = pos + 1usize
+      }
+      pos += 1usize
+      ei += 1usize
+    }
+    if ok && qi >= n_atoms {
+      caps[0usize] = start
+      caps[1usize] = pos
+      return true
+    }
+    if ok {
+      /* Count the quantified atom's run. */
+      let qkind = c.flat_kinds[qi]
+      let qch = c.flat_chars[qi]
+      var mw0 = 0u64
+      var mw1 = 0u64
+      var mw2 = 0u64
+      var mw3 = 0u64
+      if qkind == 2 {
+        mw0 = c.flat_mask[qi * 4usize]
+        mw1 = c.flat_mask[qi * 4usize + 1usize]
+        mw2 = c.flat_mask[qi * 4usize + 2usize]
+        mw3 = c.flat_mask[qi * 4usize + 3usize]
+      }
+      var run = 0usize
+      var p = pos
+      while p < total {
+        let b = buf.byte_at(p)
+        var m = false
+        if qkind == 0 {
+          m = b == qch
+        } else if qkind == 1 {
+          m = b != 10u8
+        } else {
+          let bu = to_usize(b)
+          var w = mw0
+          if bu >= 192usize { w = mw3 } else if bu >= 128usize { w = mw2 } else if bu >= 64usize { w = mw1 }
+          m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+        }
+        if !m { break }
+        run += 1usize
+        p += 1usize
+      }
+      var cap = run
+      if !c.flat_inf[qi] && cap > c.flat_max[qi] { cap = c.flat_max[qi] }
+      let mn = c.flat_min[qi]
+      if cap >= mn {
+        var take = cap
+        loop {
+          let g = c.flat_grp[qi]
+          if g > 0 {
+            caps[to_usize(g) * 2usize] = pos
+            caps[to_usize(g) * 2usize + 1usize] = pos + take
+          }
+          var tp = pos + take
+          var tok = true
+          var tei = qi + 1usize
+          while tei < n_atoms {
+            if tp >= total { tok = false; break }
+            let b = buf.byte_at(tp)
+            let kind = c.flat_kinds[tei]
+            var m = false
+            if kind == 0 {
+              m = b == c.flat_chars[tei]
+            } else if kind == 1 {
+              m = b != 10u8
+            } else {
+              let bu = to_usize(b)
+              let w = c.flat_mask[tei * 4usize + bu / 64usize]
+              m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+            }
+            if !m { tok = false; break }
+            let gg = c.flat_grp[tei]
+            if gg > 0 {
+              caps[to_usize(gg) * 2usize] = tp
+              caps[to_usize(gg) * 2usize + 1usize] = tp + 1usize
+            }
+            tp += 1usize
+            tei += 1usize
+          }
+          if tok {
+            caps[0usize] = start
+            caps[1usize] = tp
+            return true
+          }
+          if take == mn { break }
+          take -= 1usize
+        }
+      }
+    }
+    start += 1usize
+  }
+  false
+}
+
+fn flat_find_buf(ref buf: LineBuf, ref c: Cmd, from: USize, inout caps: List[USize]) -> Bool {
+  if c.flat_qi >= 0 {
+    return flat_find_fast_buf(ref buf, ref c, to_usize(c.flat_qi), from, inout caps)
+  }
+  var start = from
+  while start <= buf.len() {
+    caps[0usize] = start
+    if flat_here_buf(ref buf, ref c, 0usize, start, inout caps) { return true }
+    start += 1usize
+  }
+  false
+}
+
+
+fn expand_repl(ref raw: String, m: Match, delim: U8) -> String {
+  var out = ""
+  var i = 0usize
+  let n = raw.len()
+  while i < n {
+    let c = raw.byte_at(i)
+    if c == 38u8 {
+      out = out + m.text
+      i += 1usize
+    } else if c == 92u8 && i + 1usize < n {
+      let d = raw.byte_at(i + 1usize)
+      if d >= 49u8 && d <= 57u8 {
+        var gi = to_usize(d - 48u8)
+        match m.group(gi) {
+          .some(g) { out = out + g }
+          .none {}
+        }
+        i += 2usize
+      } else if d == 38u8 {
+        out = out + "&"
+        i += 2usize
+      } else if d == 92u8 {
+        out = out + "\\"
+        i += 2usize
+      } else if d == 110u8 {
+        out = out + "\n"
+        i += 2usize
+      } else if d == 116u8 {
+        out = out + "\t"
+        i += 2usize
+      } else {
+        out = out + raw.slice(i + 1usize, i + 2usize)
+        i += 2usize
+      }
+    } else {
+      out = out + raw.slice(i, i + 1usize)
+      i += 1usize
+    }
+  }
+  out
+}
+
+fn apply_sub_flat(ref text: String, inout c: Cmd) -> (String, Bool) {
+  /* Result is built in the reusable scratch Bytes (extend + push);
+     exactly one String allocation (as_string) per substituted line. */
+  c.scratch.truncate(0usize)
+  var pos = 0usize
+  let total = text.len()
+  var seen = 0usize
+  var did = false
+  var nth_eff = c.nth
+  if nth_eff == 0usize { nth_eff = 1usize }
+  var last_end = 0usize
+  var has_last = false
+  loop {
+    if pos > total { break }
+    var anchor = pos
+    if c.sub_has_prefix {
+      anchor = find_sub(ref text, ref c.sub_prefix, pos)
+      if anchor >= total { break }
+    }
+    var caps = c.flat_caps
+    let found = flat_find(ref text, ref c, anchor, inout caps)
+    c.flat_caps = caps
+    if !found { break }
+    let mstart = caps[0usize]
+    let mend = caps[1usize]
+    if mend == mstart && has_last && mstart == last_end && pos == mstart {
+      if pos < total {
+        c.scratch.extend(text.slice(pos, pos + 1usize))
+        pos += 1usize
+        continue
+      }
+      break
+    }
+    has_last = true
+    last_end = mend
+    seen += 1usize
+    var do_sub = false
+    if c.is_global {
+      do_sub = c.nth == 0usize || seen >= c.nth
+    } else {
+      do_sub = seen == nth_eff
+    }
+    if do_sub { did = true }
+    if mstart > pos { c.scratch.extend(text.slice(pos, mstart)) }
+    if do_sub {
+      /* Expansion inlined: push literal bytes and capture spans. */
+      var repl_local = c.repl
+      var ri = 0usize
+      while ri < repl_local.len() {
+        let rc = repl_local.byte_at(ri)
+        if rc == 38u8 {
+          var k = caps[0usize]
+          while k < caps[1usize] {
+            c.scratch.push(text.byte_at(k))
+            k += 1usize
+          }
+          ri += 1usize
+        } else if rc == 92u8 && ri + 1usize < repl_local.len() {
+          let d = repl_local.byte_at(ri + 1usize)
+          if d >= 49u8 && d <= 57u8 {
+            let gi = to_usize(d - 48u8)
+            if gi <= c.flat_ngroups {
+              var k = caps[gi * 2usize]
+              let kend = caps[gi * 2usize + 1usize]
+              while k < kend {
+                c.scratch.push(text.byte_at(k))
+                k += 1usize
+              }
+            }
+            ri += 2usize
+          } else if d == 38u8 {
+            c.scratch.push(38u8)
+            ri += 2usize
+          } else if d == 92u8 {
+            c.scratch.push(92u8)
+            ri += 2usize
+          } else if d == 110u8 {
+            c.scratch.push(10u8)
+            ri += 2usize
+          } else if d == 116u8 {
+            c.scratch.push(9u8)
+            ri += 2usize
+          } else {
+            c.scratch.push(d)
+            ri += 2usize
+          }
+        } else {
+          c.scratch.push(rc)
+          ri += 1usize
+        }
+      }
+    } else if mend > mstart {
+      c.scratch.extend(text.slice(mstart, mend))
+    }
+    pos = mend
+    if mend == mstart {
+      if pos < total {
+        c.scratch.extend(text.slice(pos, pos + 1usize))
+        pos += 1usize
+      } else {
+        break
+      }
+    }
+    if !c.is_global && do_sub { break }
+  }
+  if pos < total { c.scratch.extend(text.slice(pos, total)) }
+  (c.scratch.as_string(), did)
+}
+
+/* Flat substitution on a Reader span into a reusable LineBuf:
+   no String is materialized. Returns whether a substitution ran. */
+fn apply_sub_flat_span_buf(ref src: Reader, from: USize, to_abs: USize, inout dst: LineBuf, inout c: Cmd) -> Bool {
+  dst.clear()
+  var pos = from
+  var seen = 0usize
+  var did = false
+  var nth_eff = c.nth
+  if nth_eff == 0usize { nth_eff = 1usize }
+  var last_end = 0usize
+  var has_last = false
+  loop {
+    if pos > to_abs { break }
+    var anchor = pos
+    if c.sub_has_prefix {
+      anchor = locate(src, pos, to_abs, c.sub_prefix)
+      if anchor >= to_abs { break }
+    }
+    var caps = c.flat_caps
+    let found = flat_find_fast_span(ref src, ref c, to_usize(c.flat_qi), anchor, to_abs, inout caps)
+    c.flat_caps = caps
+    if !found { break }
+    let mstart = caps[0usize]
+    let mend = caps[1usize]
+    if mend == mstart && has_last && mstart == last_end && pos == mstart {
+      if pos < to_abs {
+        dst.push(byte(src, pos))
+        pos += 1usize
+        continue
+      }
+      break
+    }
+    has_last = true
+    last_end = mend
+    seen += 1usize
+    var do_sub = false
+    if c.is_global {
+      do_sub = c.nth == 0usize || seen >= c.nth
+    } else {
+      do_sub = seen == nth_eff
+    }
+    if do_sub { did = true }
+    if mstart > pos { dst.append_reader(src, pos, mstart) }
+    if do_sub {
+      var repl_local = c.repl
+      var ri = 0usize
+      while ri < repl_local.len() {
+        let rc = repl_local.byte_at(ri)
+        if rc == 38u8 {
+          var k = caps[0usize]
+          while k < caps[1usize] {
+            dst.push(byte(src, k))
+            k += 1usize
+          }
+          ri += 1usize
+        } else if rc == 92u8 && ri + 1usize < repl_local.len() {
+          let d = repl_local.byte_at(ri + 1usize)
+          if d >= 49u8 && d <= 57u8 {
+            let gi = to_usize(d - 48u8)
+            if gi <= c.flat_ngroups {
+              var k = caps[gi * 2usize]
+              let kend = caps[gi * 2usize + 1usize]
+              while k < kend {
+                dst.push(byte(src, k))
+                k += 1usize
+              }
+            }
+            ri += 2usize
+          } else if d == 38u8 {
+            dst.push(38u8)
+            ri += 2usize
+          } else if d == 92u8 {
+            dst.push(92u8)
+            ri += 2usize
+          } else if d == 110u8 {
+            dst.push(10u8)
+            ri += 2usize
+          } else if d == 116u8 {
+            dst.push(9u8)
+            ri += 2usize
+          } else {
+            dst.push(d)
+            ri += 2usize
+          }
+        } else {
+          dst.push(rc)
+          ri += 1usize
+        }
+      }
+    } else if mend > mstart {
+      dst.append_reader(src, mstart, mend)
+    }
+    pos = mend
+    if mend == mstart {
+      if pos < to_abs {
+        dst.push(byte(src, pos))
+        pos += 1usize
+      } else {
+        break
+      }
+    }
+    if !c.is_global && do_sub { break }
+  }
+  if pos < to_abs { dst.append_reader(src, pos, to_abs) }
+  if !did { dst.clear() }
+  did
+}
+
+fn apply_sub_lit_span_buf(ref src: Reader, from: USize, to_abs: USize, inout dst: LineBuf, inout c: Cmd) -> Bool {
+  dst.clear()
+  var pos = from
+  var seen = 0usize
+  var did = false
+  var nth_eff = c.nth
+  if nth_eff == 0usize { nth_eff = 1usize }
+  let lit = c.sub_lit
+  let lit_len = lit.len()
+  while pos + lit_len <= to_abs {
+    let hit = locate(src, pos, to_abs, lit)
+    if hit + lit_len > to_abs { break }
+    seen += 1usize
+    var do_sub = false
+    if c.is_global {
+      do_sub = c.nth == 0usize || seen >= c.nth
+    } else {
+      do_sub = seen == nth_eff
+    }
+    if hit > pos { dst.append_reader(src, pos, hit) }
+    if do_sub {
+      did = true
+      dst.append_str(c.repl)
+    } else {
+      dst.append_str(lit)
+    }
+    pos = hit + lit_len
+    if !c.is_global && do_sub { break }
+  }
+  if pos < to_abs { dst.append_reader(src, pos, to_abs) }
+  if !did { dst.clear() }
+  did
+}
+
+fn apply_sub_flat_buf(ref srcb: LineBuf, inout dst: LineBuf, inout c: Cmd) -> Bool {
+  dst.clear()
+  var pos = 0usize
+  let total = srcb.len()
+  var seen = 0usize
+  var did = false
+  var nth_eff = c.nth
+  if nth_eff == 0usize { nth_eff = 1usize }
+  var last_end = 0usize
+  var has_last = false
+  loop {
+    if pos > total { break }
+    var anchor = pos
+    if c.sub_has_prefix {
+      anchor = srcb.find(pos, c.sub_prefix)
+      if anchor >= total { break }
+    }
+    var caps = c.flat_caps
+    let found = flat_find_buf(ref srcb, ref c, anchor, inout caps)
+    c.flat_caps = caps
+    if !found { break }
+    let mstart = caps[0usize]
+    let mend = caps[1usize]
+    if mend == mstart && has_last && mstart == last_end && pos == mstart {
+      if pos < total {
+        dst.push(srcb.byte_at(pos))
+        pos += 1usize
+        continue
+      }
+      break
+    }
+    has_last = true
+    last_end = mend
+    seen += 1usize
+    var do_sub = false
+    if c.is_global {
+      do_sub = c.nth == 0usize || seen >= c.nth
+    } else {
+      do_sub = seen == nth_eff
+    }
+    if do_sub { did = true }
+    if mstart > pos { dst.append_buf(srcb, pos, mstart) }
+    if do_sub {
+      var repl_local = c.repl
+      var ri = 0usize
+      while ri < repl_local.len() {
+        let rc = repl_local.byte_at(ri)
+        if rc == 38u8 {
+          var k = caps[0usize]
+          while k < caps[1usize] {
+            dst.push(srcb.byte_at(k))
+            k += 1usize
+          }
+          ri += 1usize
+        } else if rc == 92u8 && ri + 1usize < repl_local.len() {
+          let d = repl_local.byte_at(ri + 1usize)
+          if d >= 49u8 && d <= 57u8 {
+            let gi = to_usize(d - 48u8)
+            if gi <= c.flat_ngroups {
+              var k = caps[gi * 2usize]
+              let kend = caps[gi * 2usize + 1usize]
+              while k < kend {
+                dst.push(srcb.byte_at(k))
+                k += 1usize
+              }
+            }
+            ri += 2usize
+          } else if d == 38u8 {
+            dst.push(38u8)
+            ri += 2usize
+          } else if d == 92u8 {
+            dst.push(92u8)
+            ri += 2usize
+          } else if d == 110u8 {
+            dst.push(10u8)
+            ri += 2usize
+          } else if d == 116u8 {
+            dst.push(9u8)
+            ri += 2usize
+          } else {
+            dst.push(d)
+            ri += 2usize
+          }
+        } else {
+          dst.push(rc)
+          ri += 1usize
+        }
+      }
+    } else if mend > mstart {
+      dst.append_buf(srcb, mstart, mend)
+    }
+    pos = mend
+    if mend == mstart {
+      if pos < total {
+        dst.push(srcb.byte_at(pos))
+        pos += 1usize
+      } else {
+        break
+      }
+    }
+    if !c.is_global && do_sub { break }
+  }
+  if pos < total { dst.append_buf(srcb, pos, total) }
+  if !did { dst.clear() }
+  did
+}
+
+fn apply_sub_lit_buf(ref srcb: LineBuf, inout dst: LineBuf, inout c: Cmd) -> Bool {
+  dst.clear()
+  var pos = 0usize
+  let total = srcb.len()
+  var seen = 0usize
+  var did = false
+  var nth_eff = c.nth
+  if nth_eff == 0usize { nth_eff = 1usize }
+  let lit = c.sub_lit
+  let lit_len = lit.len()
+  while pos + lit_len <= total {
+    let hit = srcb.find(pos, lit)
+    if hit + lit_len > total { break }
+    seen += 1usize
+    var do_sub = false
+    if c.is_global {
+      do_sub = c.nth == 0usize || seen >= c.nth
+    } else {
+      do_sub = seen == nth_eff
+    }
+    if hit > pos { dst.append_buf(srcb, pos, hit) }
+    if do_sub {
+      did = true
+      dst.append_str(c.repl)
+    } else {
+      dst.append_str(lit)
+    }
+    pos = hit + lit_len
+    if !c.is_global && do_sub { break }
+  }
+  if pos < total { dst.append_buf(srcb, pos, total) }
+  if !did { dst.clear() }
+  did
+}
+
+/* Substitution on a LineBuf pattern space into the other buffer.
+   Flat and literal patterns stay allocation-free; anything else
+   round-trips through one String via apply_sub. */
+fn apply_sub_buf(inout srcb: LineBuf, inout dst: LineBuf, inout c: Cmd) -> Bool {
+  if c.flat_ok { return apply_sub_flat_buf(ref srcb, inout dst, inout c) }
+  if c.sub_has_lit { return apply_sub_lit_buf(ref srcb, inout dst, inout c) }
+  var t = srcb.to_string()
+  let r = apply_sub(ref t, inout c)
+  dst.clear()
+  dst.append_str(r.0)
+  r.1
+}
+
+/* Returns (new text, whether any substitution was performed). The
+   p flag prints only when a substitution actually occurred. */
+fn apply_sub(ref text: String, inout c: Cmd) -> (String, Bool) {
+  if c.flat_ok { return apply_sub_flat(ref text, inout c) }
+  var result = ""
+  var pos = 0usize
+  let total = text.len()
+  var seen = 0usize
+  var did = false
+  var nth_eff = c.nth
+  if nth_eff == 0usize { nth_eff = 1usize }
+  if c.sub_has_lit {
+    /* Plain-literal substitution: zero-alloc byte search, result in
+       the reusable scratch Bytes. */
+    c.scratch.truncate(0usize)
+    let lit = c.sub_lit
+    let lit_len = lit.len()
+    var scan = pos
+    while scan + lit_len <= total {
+      let hit = find_sub(ref text, ref lit, scan)
+      if hit + lit_len > total { break }
+      seen += 1usize
+      var do_sub = false
+      if c.is_global {
+        do_sub = c.nth == 0usize || seen >= c.nth
+      } else {
+        do_sub = seen == nth_eff
+      }
+      if hit > pos { c.scratch.extend(text.slice(pos, hit)) }
+      if do_sub {
+        did = true
+        c.scratch.extend(c.repl)
+      } else {
+        c.scratch.extend(lit)
+      }
+      pos = hit + lit_len
+      scan = pos
+      if !c.is_global && do_sub { break }
+    }
+    if pos < total { c.scratch.extend(text.slice(pos, total)) }
+    return (c.scratch.as_string(), did)
+  }
+  var done = false
+  var last_end = 0usize
+  var has_last = false
+  while !done && pos <= total {
+    var anchor = pos
+    if c.sub_has_prefix {
+      anchor = find_sub(ref text, ref c.sub_prefix, pos)
+      if anchor >= total { break }
+    }
+    match c.sub_re.find_at(text, anchor) {
+      .none { break }
+      .some(m) {
+        /* An empty match immediately at the previous match's end is
+           skipped (one char copied verbatim), per GNU sed. */
+        if m.end == m.start && has_last && m.start == last_end && pos == m.start {
+          if pos < total {
+            result = result + text.slice(pos, pos + 1usize)
+            pos += 1usize
+            continue
+          }
+          break
+        }
+        has_last = true
+        last_end = m.end
+        seen += 1usize
+        var do_sub = false
+        if c.is_global {
+          do_sub = c.nth == 0usize || seen >= c.nth
+        } else {
+          do_sub = seen == nth_eff
+        }
+        if do_sub { did = true }
+        result = result + text.slice(pos, m.start)
+        if do_sub {
+          result = result + expand_repl(ref c.repl, m, c.delim)
+        } else {
+          result = result + text.slice(m.start, m.end)
+        }
+        pos = m.end
+        if m.end == m.start {
+          if pos < total {
+            result = result + text.slice(pos, pos + 1usize)
+            pos += 1usize
+          } else {
+            done = true
+          }
+        }
+        if !c.is_global && do_sub {
+          result = result + text.slice(pos, total)
+          pos = total
+          done = true
+        }
+      }
+    }
+  }
+  if pos < total { result = result + text.slice(pos, total) }
+  (result, did)
+}
+
+fn print_pat(inout out: Writer, ref src: Reader, have: Bool, ref text: String,
+  from: USize, to: USize, had_lf: Bool) io fails String -> Unit {
+  if have {
+    out.write(text)?
+  } else {
+    out.range(src, from, to)?
+  }
+  if had_lf { out.push(10u8)? }
+}
+
+fn emit_line(inout cmds: List[Cmd], inout out: Writer, ref src: Reader, inout cur: LineBuf, inout nxt: LineBuf, in_buf: Bool,
+  from: USize, to: USize, had_lf: Bool, lineno: USize, is_last: Bool, suppress: Bool, ref early_del: String) io fails String -> Unit {
+  /* Pattern space: a Reader span until the first substitution edits
+     it, then one of the two reusable LineBufs (ping-pong via in_nxt).
+     in_buf=true means the caller preloaded cur (delayed $ mode). */
+  var have_buf = in_buf
+  var in_nxt = false
+  var dummy_text = ""
+  if !early_del.is_empty() {
+    var present = false
+    if have_buf {
+      present = cur.find(0usize, early_del) < cur.len()
+    } else {
+      present = locate(src, from, to, early_del) < to
+    }
+    if present {
+      /* Still advance earlier commands' range state (numeric/$ ranges
+         only reach here; see eligibility in run()), exactly as the
+         sequential loop would on this line. */
+      var k = 0usize
+      while k + 1usize < cmds.len() {
+        if have_buf {
+          let _x = range_applies(inout cmds[k], 2, ref dummy_text, ref src, ref cur, from, to, lineno, is_last)
+        } else {
+          let _x = range_applies(inout cmds[k], 0, ref dummy_text, ref src, ref cur, from, to, lineno, is_last)
+        }
+        k += 1usize
+      }
+      return
+    }
+  }
+  var deleted = false
+  var printed = false
+  var direct_done = false
+  var direct_until = -1
+  var ci = 0usize
+  while ci < cmds.len() && !deleted {
+    if to_int(ci) <= direct_until { ci += 1usize; continue }
+    var applies = false
+    if cmds[ci].a2_kind == 0 && cmds[ci].a1_kind == 0 {
+      applies = true
+    } else if cmds[ci].a2_kind == 0 && cmds[ci].a1_kind == 1 {
+      applies = lineno == cmds[ci].a1_num
+    } else if cmds[ci].a2_kind == 0 && cmds[ci].a1_kind == 3 && cmds[ci].a1_has_lit {
+      if have_buf {
+        if in_nxt {
+          applies = nxt.find(0usize, cmds[ci].a1_lit) < nxt.len()
+        } else {
+          applies = cur.find(0usize, cmds[ci].a1_lit) < cur.len()
+        }
+      } else {
+        applies = locate(src, from, to, cmds[ci].a1_lit) < to
+      }
+    } else if have_buf && in_nxt {
+      applies = range_applies(inout cmds[ci], 2, ref dummy_text, ref src, ref nxt, from, to, lineno, is_last)
+    } else if have_buf {
+      applies = range_applies(inout cmds[ci], 2, ref dummy_text, ref src, ref cur, from, to, lineno, is_last)
+    } else {
+      applies = range_applies(inout cmds[ci], 0, ref dummy_text, ref src, ref cur, from, to, lineno, is_last)
+    }
+    if applies {
+      if cmds[ci].cmd == 100u8 {
+        deleted = true
+      } else if cmds[ci].cmd == 112u8 {
+        if printed && !had_lf { out.push(10u8)? }
+        if have_buf {
+          if in_nxt { nxt.emit(inout out, 10u8, had_lf)? } else { cur.emit(inout out, 10u8, had_lf)? }
+        } else {
+          print_pat(inout out, ref src, false, ref dummy_text, from, to, had_lf)?
+        }
+        printed = true
+      } else if cmds[ci].cmd == 115u8 {
+        var skip_sub = false
+        if !have_buf {
+          if cmds[ci].sub_has_lit {
+            if locate(src, from, to, cmds[ci].sub_lit) >= to { skip_sub = true }
+          } else if cmds[ci].sub_has_prefix {
+            if locate(src, from, to, cmds[ci].sub_prefix) >= to { skip_sub = true }
+          }
+        }
+        if !direct_done && !skip_sub {
+          var did = false
+          if have_buf {
+            if in_nxt {
+              did = apply_sub_buf(inout nxt, inout cur, inout cmds[ci])
+              in_nxt = false
+            } else {
+              did = apply_sub_buf(inout cur, inout nxt, inout cmds[ci])
+              in_nxt = true
+            }
+            if !did { in_nxt = !in_nxt }
+          } else if cmds[ci].flat_ok && cmds[ci].flat_qi >= 0 {
+            did = apply_sub_flat_span_buf(ref src, from, to, inout cur, inout cmds[ci])
+            if did { have_buf = true; in_nxt = false }
+          } else if cmds[ci].sub_has_lit {
+            did = apply_sub_lit_span_buf(ref src, from, to, inout cur, inout cmds[ci])
+            if did { have_buf = true; in_nxt = false }
+          } else {
+            cur.clear()
+            cur.append_reader(src, from, to)
+            have_buf = true
+            in_nxt = false
+            did = apply_sub_buf(inout cur, inout nxt, inout cmds[ci])
+            if did { in_nxt = true }
+          }
+          if cmds[ci].print_after && did {
+            if printed && !had_lf { out.push(10u8)? }
+            if in_nxt { nxt.emit(inout out, 10u8, had_lf)? } else { cur.emit(inout out, 10u8, had_lf)? }
+            printed = true
+          }
+        }
+      }
+    }
+    ci += 1usize
+  }
+  if !deleted && !suppress && !direct_done {
+    if printed && !had_lf { out.push(10u8)? }
+    if have_buf {
+      if in_nxt { nxt.emit(inout out, 10u8, had_lf)? } else { cur.emit(inout out, 10u8, had_lf)? }
+    } else {
+      print_pat(inout out, ref src, false, ref dummy_text, from, to, had_lf)?
+    }
+  }
+}
+
+/* Compiled direct-emission plan for scripts shaped as: one
+   unaddressed non-global first-match s (flat single-quantifier or
+   literal), optionally one disjoint literal s with none/numeric
+   addresses, optionally one trailing disjoint literal /lit/d. All
+   classification and replacement pre-parsing happens once here. */
+struct DirectPlan {
+  ok: Bool
+  cmd0: Cmd
+  is_flat: Bool
+  lit1: String
+  repl_kinds: List[Int]
+  repl_texts: List[String]
+  repl_grps: List[Int]
+  has2: Bool
+  a1k2: Int
+  a1n2: USize
+  a2k2: Int
+  a2n2: USize
+  lit2: String
+  repl2: String
+  has_d: Bool
+  del_lit: String
+  /* Tight specialization when the flat pattern is exactly a literal
+     prefix followed by the single quantified atom (last atom, no
+     tail): match = prefix cursor + tight run scan. Falls back to
+     flat_match_one_span whenever the tight attempt fails. */
+  tight: Bool
+  tight_pre: USize
+  tight_qkind: Int
+  tight_qch: U8
+  tight_mw0: U64
+  tight_mw1: U64
+  tight_mw2: U64
+  tight_mw3: U64
+  tight_min: USize
+  tight_max: USize
+  tight_inf: Bool
+  tight_grp: Bool
+  /* The last replacement piece is a group ending exactly at the match
+     end (whole match, or the tight grouped final atom), so the range
+     after the match can merge into that piece's emission call. */
+  merge_tail: Bool
+}
+
+fn parse_repl_pieces(ref raw: String, inout kinds: List[Int], inout texts: List[String], inout grps: List[Int]) -> Unit {
+  var lit = ""
+  var i = 0usize
+  while i < raw.len() {
+    let c = raw.byte_at(i)
+    if c == 38u8 {
+      if !lit.is_empty() { kinds.push(0); texts.push(lit); grps.push(0); lit = "" }
+      kinds.push(1); texts.push(""); grps.push(0)
+      i += 1usize
+    } else if c == 92u8 && i + 1usize < raw.len() {
+      let d = raw.byte_at(i + 1usize)
+      if d >= 49u8 && d <= 57u8 {
+        if !lit.is_empty() { kinds.push(0); texts.push(lit); grps.push(0); lit = "" }
+        kinds.push(1); texts.push(""); grps.push(to_int(to_usize(d - 48u8)))
+      } else if d == 110u8 {
+        lit = lit + "\n"
+      } else if d == 116u8 {
+        lit = lit + "\t"
+      } else {
+        lit = lit + raw.slice(i + 1usize, i + 2usize)
+      }
+      i += 2usize
+    } else {
+      lit = lit + raw.slice(i, i + 1usize)
+      i += 1usize
+    }
+  }
+  if !lit.is_empty() { kinds.push(0); texts.push(lit); grps.push(0) }
+}
+
+fn build_direct_plan(ref cmds: List[Cmd], suppress: Bool, uses_last: Bool) -> DirectPlan {
+  var plan = DirectPlan(
+    ok: false, cmd0: cmds[0usize], is_flat: false, lit1: "",
+    repl_kinds: List.empty(), repl_texts: List.empty(), repl_grps: List.empty(),
+    has2: false, a1k2: 0, a1n2: 0usize, a2k2: 0, a2n2: 0usize,
+    lit2: "", repl2: "", has_d: false, del_lit: "",
+    tight: false, tight_pre: 0usize, tight_qkind: 0, tight_qch: 0u8,
+    tight_mw0: 0u64, tight_mw1: 0u64, tight_mw2: 0u64, tight_mw3: 0u64,
+    tight_min: 0usize, tight_max: 0usize, tight_inf: false, tight_grp: false, merge_tail: false
+  )
+  if suppress || uses_last || cmds.is_empty() || cmds.len() > 3usize { return plan }
+  var c0 = cmds[0usize]
+  if c0.cmd != 115u8 || c0.a1_kind != 0 || c0.a2_kind != 0 || c0.is_global || c0.nth != 0usize || c0.print_after { return plan }
+  plan.cmd0 = c0
+  if c0.flat_ok && c0.flat_qi >= 0 && c0.flat_ngroups <= 1usize {
+    plan.is_flat = true
+  } else if c0.sub_has_lit {
+    plan.is_flat = false
+    plan.lit1 = c0.sub_lit
+  } else {
+    return plan
+  }
+  parse_repl_pieces(ref c0.repl, inout plan.repl_kinds, inout plan.repl_texts, inout plan.repl_grps)
+  var pi = 0usize
+  while pi < plan.repl_grps.len() {
+    if plan.repl_kinds[pi] == 1 && to_usize(plan.repl_grps[pi]) > c0.flat_ngroups { return plan }
+    pi += 1usize
+  }
+  var idx = 1usize
+  if idx < cmds.len() && cmds[idx].cmd == 115u8 {
+    var c1 = cmds[idx]
+    if !c1.sub_has_lit || c1.is_global || c1.nth != 0usize || c1.print_after { return plan }
+    if !(c1.a1_kind == 0 || c1.a1_kind == 1) || !(c1.a2_kind == 0 || c1.a2_kind == 1) { return plan }
+    if !mask_disjoint(ref c0.bmask, ref c1.lit_mask) { return plan }
+    plan.has2 = true
+    plan.a1k2 = c1.a1_kind
+    plan.a1n2 = c1.a1_num
+    plan.a2k2 = c1.a2_kind
+    plan.a2n2 = c1.a2_num
+    plan.lit2 = c1.sub_lit
+    plan.repl2 = c1.repl
+    idx += 1usize
+  }
+  if idx < cmds.len() {
+    var cd = cmds[idx]
+    if cd.cmd != 100u8 || cd.a1_kind != 3 || cd.a2_kind != 0 || !cd.a1_has_lit { return plan }
+    var dm = lit_mask(ref cd.a1_lit)
+    if !mask_disjoint(ref c0.bmask, ref dm) { return plan }
+    if plan.has2 {
+      var c1 = cmds[1usize]
+      if !mask_disjoint(ref c1.bmask, ref dm) { return plan }
+    }
+    plan.has_d = true
+    plan.del_lit = cd.a1_lit
+    idx += 1usize
+  }
+  if idx != cmds.len() { return plan }
+  plan.ok = true
+  if plan.is_flat {
+    var qi = to_usize(c0.flat_qi)
+    var pre_ok = false
+    if c0.sub_has_prefix {
+      if qi + 1usize == c0.flat_kinds.len() && c0.sub_prefix.len() == qi {
+        pre_ok = true
+        var ei = 0usize
+        while ei < qi {
+          if c0.flat_kinds[ei] != 0 { pre_ok = false }
+          if c0.flat_grp[ei] != 0 { pre_ok = false }
+          if c0.flat_chars[ei] != c0.sub_prefix.byte_at(ei) { pre_ok = false }
+          ei += 1usize
+        }
+      }
+    }
+    if pre_ok {
+      var qg = c0.flat_grp[qi]
+      var grp_ok = qg == 0 || qg == 1
+      if qg == 1 {
+        if c0.flat_ngroups != 1usize { grp_ok = false }
+      }
+      if grp_ok {
+        var qk = c0.flat_kinds[qi]
+        plan.tight = true
+        plan.tight_pre = qi
+        plan.tight_qkind = qk
+        plan.tight_qch = c0.flat_chars[qi]
+        if qk == 2 {
+          plan.tight_mw0 = c0.flat_mask[qi * 4usize]
+          plan.tight_mw1 = c0.flat_mask[qi * 4usize + 1usize]
+          plan.tight_mw2 = c0.flat_mask[qi * 4usize + 2usize]
+          plan.tight_mw3 = c0.flat_mask[qi * 4usize + 3usize]
+        }
+        plan.tight_min = c0.flat_min[qi]
+        plan.tight_max = c0.flat_max[qi]
+        plan.tight_inf = c0.flat_inf[qi]
+        plan.tight_grp = qg == 1
+      }
+    }
+  }
+  if !plan.repl_kinds.is_empty() {
+    let last = plan.repl_kinds.len() - 1usize
+    if plan.repl_kinds[last] == 1 && (plan.repl_grps[last] == 0 || (plan.repl_grps[last] == 1 && plan.tight && plan.tight_grp)) {
+      plan.merge_tail = true
+    }
+  }
+  plan
+}
+
+/* Emit pre-parsed replacement pieces directly to the Writer, coalescing
+   a literal piece immediately followed by a capture piece into one
+   labeled() call (write label + range in a single Writer operation). */
+/* `merge_to` (0 = none): when the final piece is a group ending at the
+   match end, emit it through `merge_to` instead, absorbing the range
+   that followed the match into the same Writer call. */
+fn emit_repl_pieces(inout out: Writer, inout src: Reader, ref plan: DirectPlan, m1s: USize, m1e: USize, gs: USize, ge: USize, merge_to: USize) io fails String -> Unit {
+  var pi = 0usize
+  while pi < plan.repl_kinds.len() {
+    if plan.repl_kinds[pi] == 0 {
+      var coalesce = false
+      if pi + 1usize < plan.repl_kinds.len() {
+        if plan.repl_kinds[pi + 1usize] == 1 { coalesce = true }
+      }
+      if coalesce {
+        let is_last = pi + 1usize == plan.repl_kinds.len() - 1usize
+        if plan.repl_grps[pi + 1usize] == 0 {
+          out.labeled(plan.repl_texts[pi], src, m1s, if is_last && merge_to != 0usize { merge_to } else { m1e })?
+        } else {
+          out.labeled(plan.repl_texts[pi], src, gs, if is_last && merge_to != 0usize { merge_to } else { ge })?
+        }
+        pi += 2usize
+      } else {
+        out.write(plan.repl_texts[pi])?
+        pi += 1usize
+      }
+    } else if plan.repl_grps[pi] == 0 {
+      let is_last = pi == plan.repl_kinds.len() - 1usize
+      out.range(src, m1s, if is_last && merge_to != 0usize { merge_to } else { m1e })?
+      pi += 1usize
+    } else {
+      let is_last = pi == plan.repl_kinds.len() - 1usize
+      out.range(src, gs, if is_last && merge_to != 0usize { merge_to } else { ge })?
+      pi += 1usize
+    }
+  }
+}
+
+fn run_direct_plan(inout cmds: List[Cmd], inout src: Reader, inout out: Writer, inout cur: LineBuf, inout nxt: LineBuf,
+  ref plan: DirectPlan, ref early_del: String, inout lineno: USize, is_last_file: Bool, suppress: Bool) io fails String -> Unit {
+  loop {
+    let block = src.fill(10u8)
+    if block.is_err() { out.flush()? }
+    let n = block?
+    if n == 0usize { break }
+    /* Block-level next-hit cursors: each literal is located once per
+       block and only re-located at pos after its previous hit has been
+       consumed (deleted/skipped line), so lines without a hit cost
+       zero locate() calls. locate() runs over the whole block (n)
+       instead of short line slices, keeping AVX2 in its vector loop. */
+    var next_del = n
+    if plan.has_d { next_del = locate(src, 0usize, n, plan.del_lit) }
+    var next_sub2 = n
+    if plan.has2 { next_sub2 = locate(src, 0usize, n, plan.lit2) }
+    var next_sub1 = n
+    if plan.is_flat {
+      if plan.cmd0.sub_has_prefix { next_sub1 = locate(src, 0usize, n, plan.cmd0.sub_prefix) }
+    } else {
+      next_sub1 = locate(src, 0usize, n, plan.lit1)
+    }
+    var pos = 0usize
+    while pos < n {
+      let lf = find(src, pos, 10u8)
+      let had_lf = lf < n
+      let end = if had_lf { lf + 1usize } else { n }
+      lineno += 1usize
+      if plan.has_d {
+        while next_del < pos {
+          next_del = locate(src, pos, n, plan.del_lit)
+        }
+        if next_del + plan.del_lit.len() <= lf {
+          pos = end
+          continue
+        }
+      }
+      var m1s = 0usize
+      var m1e = 0usize
+      var gs = 0usize
+      var ge = 0usize
+      var found1 = false
+      if plan.is_flat {
+        if plan.cmd0.sub_has_prefix {
+          while next_sub1 < pos {
+            next_sub1 = locate(src, pos, n, plan.cmd0.sub_prefix)
+          }
+          if next_sub1 + plan.cmd0.sub_prefix.len() <= lf {
+            if plan.tight {
+              /* Tight path: prefix cursor hit + quantified-atom run.
+                 Any failure falls back to the general flat matcher
+                 (which rescans for a later anchor) for exact parity. */
+              var p0 = next_sub1 + plan.tight_pre
+              var run = 0usize
+              var mw0 = plan.tight_mw0
+              var mw1 = plan.tight_mw1
+              var mw2 = plan.tight_mw2
+              var mw3 = plan.tight_mw3
+              while p0 + run < lf {
+                let b = byte(src, p0 + run)
+                var m = false
+                if plan.tight_qkind == 0 {
+                  m = b == plan.tight_qch
+                } else if plan.tight_qkind == 1 {
+                  m = b != 10u8
+                } else {
+                  let bu = to_usize(b)
+                  var w = mw0
+                  if bu >= 192usize { w = mw3 } else if bu >= 128usize { w = mw2 } else if bu >= 64usize { w = mw1 }
+                  m = (w >> to_u64(bu % 64usize)) & 1u64 == 1u64
+                }
+                if !m { break }
+                run += 1usize
+              }
+              var cap = run
+              if !plan.tight_inf {
+                if cap > plan.tight_max { cap = plan.tight_max }
+              }
+              if cap >= plan.tight_min {
+                found1 = true
+                m1s = next_sub1
+                m1e = p0 + cap
+                if plan.tight_grp {
+                  gs = p0
+                  ge = p0 + cap
+                }
+              } else {
+                found1 = flat_match_one_span(ref src, ref plan.cmd0, to_usize(plan.cmd0.flat_qi), next_sub1, lf, inout m1s, inout m1e, inout gs, inout ge)
+              }
+            } else {
+              found1 = flat_match_one_span(ref src, ref plan.cmd0, to_usize(plan.cmd0.flat_qi), next_sub1, lf, inout m1s, inout m1e, inout gs, inout ge)
+            }
+          }
+        } else {
+          found1 = flat_match_one_span(ref src, ref plan.cmd0, to_usize(plan.cmd0.flat_qi), pos, lf, inout m1s, inout m1e, inout gs, inout ge)
+        }
+      } else {
+        while next_sub1 < pos {
+          next_sub1 = locate(src, pos, n, plan.lit1)
+        }
+        if next_sub1 + plan.lit1.len() <= lf {
+          found1 = true
+          m1s = next_sub1
+          m1e = next_sub1 + plan.lit1.len()
+        }
+      }
+      var app2 = false
+      var o2s = 0usize
+      var o2e = 0usize
+      var found2 = false
+      if plan.has2 {
+        if plan.a2k2 == 0 && plan.a1k2 == 0 {
+          app2 = true
+        } else if plan.a2k2 == 0 {
+          app2 = lineno == plan.a1n2
+        } else if plan.a1k2 == 1 && plan.a2n2 < plan.a1n2 {
+          app2 = lineno == plan.a1n2
+        } else {
+          app2 = (plan.a1k2 == 0 || lineno >= plan.a1n2) && lineno <= plan.a2n2
+        }
+        if app2 {
+          while next_sub2 < pos {
+            next_sub2 = locate(src, pos, n, plan.lit2)
+          }
+          let occ = next_sub2
+          if occ + plan.lit2.len() <= lf {
+            if found1 && occ < m1e && m1s < occ + plan.lit2.len() {
+              /* Overlapping substitutions: generic pipeline for this line. */
+              let eff_lf = had_lf || !is_last_file
+              emit_line(inout cmds, inout out, ref src, inout cur, inout nxt, false, pos, lf, eff_lf, lineno, false, suppress, ref early_del)?
+              pos = end
+              continue
+            }
+            found2 = true
+            o2s = occ
+            o2e = occ + plan.lit2.len()
+          }
+        }
+      }
+      if !found1 && !found2 {
+        out.range(src, pos, end)?
+        pos = end
+        continue
+      }
+      /* Final range runs to `end` (including LF) when the line had one,
+         so no separate push(10) is needed on the common path. */
+      var tail = lf
+      if had_lf { tail = end }
+      if found1 && found2 && o2s < m1s {
+        out.range(src, pos, o2s)?
+        out.labeled(plan.repl2, src, o2e, m1s)?
+        emit_repl_pieces(inout out, inout src, ref plan, m1s, m1e, gs, ge, if plan.merge_tail { tail } else { 0usize })?
+        if !plan.merge_tail { out.range(src, m1e, tail)? }
+      } else if found1 && found2 {
+        out.range(src, pos, m1s)?
+        emit_repl_pieces(inout out, inout src, ref plan, m1s, m1e, gs, ge, if plan.merge_tail { o2s } else { 0usize })?
+        if !plan.merge_tail { out.range(src, m1e, o2s)? }
+        out.labeled(plan.repl2, src, o2e, tail)?
+      } else if found1 {
+        out.range(src, pos, m1s)?
+        emit_repl_pieces(inout out, inout src, ref plan, m1s, m1e, gs, ge, if plan.merge_tail { tail } else { 0usize })?
+        if !plan.merge_tail { out.range(src, m1e, tail)? }
+      } else {
+        out.range(src, pos, o2s)?
+        out.labeled(plan.repl2, src, o2e, tail)?
+      }
+      if !had_lf {
+        if !is_last_file { out.push(10u8)? }
+      }
+      pos = end
+    }
+  }
+}
+
+/* The legacy fast path is only taken when literal and regex semantics
+   coincide: the pattern carries no BRE metacharacters or backslash,
+   and the replacement carries no backslash or &. Anything else goes
+   through the general regex engine. */
+fn has_meta(ref s: String, repl: Bool) -> Bool {
+  var i = 0usize
+  while i < s.len() {
+    let c = s.byte_at(i)
+    if repl {
+      if c == 92u8 || c == 38u8 { return true }
+    } else if c == 91u8 || c == 93u8 || c == 94u8 || c == 36u8 || c == 46u8 || c == 42u8 || c == 92u8 {
+      return true
+    }
+    i += 1usize
+  }
+  false
+}
+
+/* Bulk literal paths for a single -n /lit/p or /lit/d script: locate()
+   jumps between hits over the whole block; untouched spans are copied
+   with out.range in bulk. The current line start is tracked forward
+   with memchr (find) as the scan advances, never by backward byte
+   probing. Reader blocks end on LF (except the final EOF block), so
+   enclosing-line bounds always lie inside the block. */
+/* Start of the line containing `hit`: scan backwards to the previous
+   LF (typically a few dozen bytes for sparse hits) instead of walking
+   every LF of every skipped line forwards. */
+fn line_start_of(ref src: Reader, hit: USize) -> USize {
+  var i = hit
+  let splat = to_u64(10u8) * 0x0101010101010101u64
+  while i >= 8usize {
+    let w = word(src, i - 8usize) ^ splat
+    let flags = wrapping_sub(w, 0x0101010101010101u64) & (w ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+    if flags != 0u64 {
+      var j = i - 1usize
+      while j >= i - 8usize {
+        if byte(src, j) == 10u8 { return j + 1usize }
+        j -= 1usize
+      }
+    }
+    i -= 8usize
+  }
+  while i > 0usize {
+    i -= 1usize
+    if byte(src, i) == 10u8 { return i + 1usize }
+  }
+  0usize
+}
+
+fn bulk_filter(inout src: Reader, inout out: Writer, ref lit: String) io fails String -> Unit {
+  loop {
+    let block = src.fill(10u8)
+    if block.is_err() { out.flush()? }
+    let n = block?
+    if n == 0usize { break }
+    var pos = 0usize
+    while pos < n {
+      let hit = locate(src, pos, n, lit)
+      if hit >= n { break }
+      let ls = line_start_of(ref src, hit)
+      let le = find(src, hit, 10u8)
+      let end = if le < n { le + 1usize } else { n }
+      out.range(src, ls, end)?
+      if le >= n { break }
+      pos = end
+    }
+  }
+}
+
+fn bulk_delete(inout src: Reader, inout out: Writer, ref lit: String, suppress: Bool) io fails String -> Unit {
+  loop {
+    let block = src.fill(10u8)
+    if block.is_err() { out.flush()? }
+    let n = block?
+    if n == 0usize { break }
+    var keep = 0usize
+    var pos = 0usize
+    while pos < n {
+      let hit = locate(src, pos, n, lit)
+      if hit >= n { break }
+      let ls = line_start_of(ref src, hit)
+      let le = find(src, hit, 10u8)
+      let end = if le < n { le + 1usize } else { n }
+      if !suppress && ls > keep { out.range(src, keep, ls)? }
+      pos = end
+      keep = end
+      if le >= n { break }
+    }
+    if !suppress && keep < n { out.range(src, keep, n)? }
+  }
+}
+
+fn run() io fails String {
+  let argv = args()
+  if argv.len() > 1usize && argv[1usize] == "--help" {
+    println("Usage: ssed [-n] [-E] [-e SCRIPT]... [SCRIPT] [FILE ...]\nCommands: [addr[,addr]]p, [addr[,addr]]d, [addr[,addr]]s/pat/repl/[gpN]. Addresses: number, $, /regex/. BRE by default, ERE with -E. A single plain s/old/new/[g] without addresses keeps the literal fast path.")
+    return
+  }
+  if argv.len() > 1usize && argv[1usize] == "--version" {
     println("ssed 0.1.0")
     return
   }
-  if i < argv.len() && argv[i] == "-e" { i += 1usize }
-  if i == argv.len() { invalid("ssed", "missing substitution") }
-  let expr = argv[i]
-  i += 1usize
-  if !expr.starts_with("s") || expr.len() < 5usize { invalid("ssed", "expected s/old/new/g") }
-  let sep = expr.byte_at(1usize)
-  let a = expr.find_byte(sep, 2usize) else invalid("ssed", "missing replacement")
-  let b = expr.find_byte(sep, a + 1usize) else invalid("ssed", "missing final delimiter")
-  let key = expr.slice(2usize, a)
-  let value = expr.slice(a + 1usize, b)
-  let flag = expr.slice(b + 1usize, expr.len())
-  let global = flag == "g"
-  if key.is_empty() || key.contains("\n") || (!flag.is_empty() && !global) { invalid("ssed", "invalid key or flags") }
+  var suppress = false
+  var ere = false
+  var scripts: List[String] = List.empty()
+  var seen_e = false
+  var i = 1usize
+  while i < argv.len() {
+    let a = argv[i]
+    if a == "-n" {
+      suppress = true
+      i += 1usize
+    } else if a == "-E" {
+      ere = true
+      i += 1usize
+    } else if a == "-e" {
+      i += 1usize
+      if i >= argv.len() { invalid("ssed", "missing script after -e") }
+      scripts.push(argv[i])
+      seen_e = true
+      i += 1usize
+    } else if a.len() > 2usize && a.byte_at(0usize) == 45u8 && a.byte_at(1usize) == 101u8 {
+      scripts.push(a.slice(2usize, a.len()))
+      seen_e = true
+      i += 1usize
+    } else if a.len() > 1usize && a.byte_at(0usize) == 45u8 && a.byte_at(1usize) != 45u8 {
+      var j = 1usize
+      var ok_cluster = true
+      var consumed_next = false
+      var pushed_script = false
+      while j < a.len() {
+        let fc = a.byte_at(j)
+        if fc == 110u8 {
+          suppress = true
+          j += 1usize
+        } else if fc == 69u8 {
+          ere = true
+          j += 1usize
+        } else if fc == 101u8 {
+          seen_e = true
+          if j + 1usize < a.len() {
+            scripts.push(a.slice(j + 1usize, a.len()))
+            pushed_script = true
+          } else {
+            if i + 1usize >= argv.len() { invalid("ssed", "missing script after -e") }
+            scripts.push(argv[i + 1usize])
+            consumed_next = true
+          }
+          j = a.len()
+        } else {
+          ok_cluster = false
+          break
+        }
+      }
+      if !ok_cluster { break }
+      i += 1usize
+      if consumed_next { i += 1usize }
+      if pushed_script || consumed_next { break }
+    } else {
+      break
+    }
+  }
+  if !seen_e {
+    if i >= argv.len() { invalid("ssed", "missing substitution") }
+    scripts.push(argv[i])
+    i += 1usize
+  }
+  var cmds: List[Cmd] = List.empty()
+  var si = 0usize
+  while si < scripts.len() {
+    var one = scripts[si]
+    parse_script(inout cmds, ref one, ere)
+    si += 1usize
+  }
+  var uses_last = false
+  var ci = 0usize
+  while ci < cmds.len() {
+    if cmds[ci].a1_kind == 2 || cmds[ci].a2_kind == 2 { uses_last = true }
+    ci += 1usize
+  }
+  /* Early delete: a trailing unaddressed /lit/d whose literal bytes are
+     disjoint from every earlier s command's matched/emitted byte mask
+     can be decided on the untouched line — such an occurrence provably
+     survives all earlier substitutions. */
+  var early_del = ""
+  if !cmds.is_empty() {
+    var last_cmd = cmds[cmds.len() - 1usize]
+    if last_cmd.cmd == 100u8 && last_cmd.a1_kind == 3 && last_cmd.a2_kind == 0 && last_cmd.a1_has_lit {
+      var dm = lit_mask(ref last_cmd.a1_lit)
+      var ok_all = true
+      var ei = 0usize
+      while ei + 1usize < cmds.len() {
+        /* Regex-addressed ranges carry text-dependent state that the
+           early path cannot replay soundly; numeric/$ ranges and
+           stateless addresses are fine. */
+        var addr_ok = cmds[ei].a2_kind != 3 && !(cmds[ei].a1_kind == 3 && cmds[ei].a2_kind != 0)
+        if cmds[ei].cmd != 115u8 || !addr_ok || !mask_disjoint(ref cmds[ei].bmask, ref dm) { ok_all = false; break }
+        ei += 1usize
+      }
+      if ok_all { early_del = last_cmd.a1_lit }
+    }
+  }
   var out = Writer.new()
+  /* Legacy fast path: one plain literal substitution, no address, no
+     -n, no -E. Re-derived with the original naive delimiter search so
+     existing behavior is preserved byte for byte. */
+  var legacy = false
+  var key = ""
+  var value = ""
+  var legacy_global = false
+  var legacy_shape = !ere && !suppress && cmds.len() == 1usize && cmds[0usize].cmd == 115u8
+  legacy_shape = legacy_shape && cmds[0usize].a1_kind == 0 && cmds[0usize].a2_kind == 0
+  legacy_shape = legacy_shape && !cmds[0usize].print_after && cmds[0usize].nth == 0usize
+  if legacy_shape {
+    let expr = scripts[0usize]
+    if expr.len() >= 5usize && expr.byte_at(0usize) == 115u8 {
+      let sep = expr.byte_at(1usize)
+      match expr.find_byte(sep, 2usize) {
+        .some(a) {
+          match expr.find_byte(sep, a + 1usize) {
+            .some(b) {
+              let flag = expr.slice(b + 1usize, expr.len())
+              if flag == "" || flag == "g" {
+                let k = expr.slice(2usize, a)
+                let v = expr.slice(a + 1usize, b)
+                if !k.is_empty() && !k.contains("\n") && !has_meta(ref k, false) && !has_meta(ref v, true) {
+                  legacy = true
+                  legacy_global = flag == "g"
+                  key = k
+                  value = v
+                }
+              }
+            }
+            .none {}
+          }
+        }
+        .none {}
+      }
+    }
+  }
+  if legacy {
+    loop {
+      let path = if i == argv.len() { "-" } else { argv[i] }
+      let opened = Reader.open(path)
+      if opened.is_err() { out.flush()? }
+      var src = opened?
+      process(inout src, inout out, key, value, legacy_global)?
+      i += 1usize
+      if i >= argv.len() { break }
+    }
+    out.flush()?
+    return
+  }
+  /* Bulk literal path: one -n /lit/p or one /lit/d with a metachar-free
+     literal. Block scans jump hit to hit; no line-by-line stepping. */
+  if cmds.len() == 1usize && cmds[0usize].a1_kind == 3 && cmds[0usize].a2_kind == 0 && cmds[0usize].a1_has_lit {
+    var blit = cmds[0usize].a1_lit
+    let bcmd = cmds[0usize].cmd
+    if !blit.contains("\n") && ((bcmd == 112u8 && suppress) || bcmd == 100u8) {
+      loop {
+        let path = if i == argv.len() { "-" } else { argv[i] }
+        let opened = Reader.open(path)
+        if opened.is_err() { out.flush()? }
+        var src = opened?
+        if bcmd == 112u8 {
+          bulk_filter(inout src, inout out, ref blit)?
+        } else {
+          bulk_delete(inout src, inout out, ref blit, suppress)?
+        }
+        i += 1usize
+        if i >= argv.len() { break }
+      }
+      out.flush()?
+      return
+    }
+  }
+  /* Direct-plan path: scripts classified once into a tight block loop
+     with direct Writer emission and pre-parsed replacements. */
+  var lineno = 0usize
+  var cur_buf = LineBuf.new(512usize)
+  var nxt_buf = LineBuf.new(512usize)
+  var plan = build_direct_plan(ref cmds, suppress, uses_last)
+  if plan.ok {
+    loop {
+      let is_last_file = i + 1usize >= argv.len()
+      let path = if i == argv.len() { "-" } else { argv[i] }
+      let opened = Reader.open(path)
+      if opened.is_err() { out.flush()? }
+      var src = opened?
+      run_direct_plan(inout cmds, inout src, inout out, inout cur_buf, inout nxt_buf, ref plan, ref early_del, inout lineno, is_last_file, suppress)?
+      i += 1usize
+      if i >= argv.len() { break }
+    }
+    out.flush()?
+    return
+  }
+  /* General path. Line numbers are cumulative across files; $ (when
+     used) is the last line of the whole stream, handled by holding one
+     line back. Without $ the pattern space stays a buffer span until a
+     substitution materializes it, so filtering/deletion never copies. */
+  var pend_text = ""
+  var pend_lf = false
+  var pend_line = 0usize
+  var have_pend = false
   loop {
+    let is_last_file = i + 1usize >= argv.len()
     let path = if i == argv.len() { "-" } else { argv[i] }
     let opened = Reader.open(path)
-    // A later file can fail to open while the previous file is buffered.
     if opened.is_err() { out.flush()? }
     var src = opened?
-    process(inout src, inout out, key, value, global)?
+    loop {
+      let block = src.fill(10u8)
+      if block.is_err() {
+        out.flush()?
+        if uses_last && have_pend {
+          cur_buf.clear()
+          cur_buf.append_str(pend_text)
+          emit_line(inout cmds, inout out, ref src, inout cur_buf, inout nxt_buf, true, 0usize, 0usize, pend_lf, pend_line, is_last_file, suppress, ref early_del)?
+          have_pend = false
+        }
+      }
+      let n = block?
+      if n == 0usize { break }
+      var pos = 0usize
+      while pos < n {
+        let lf = find(src, pos, 10u8)
+        let had_lf = lf < n
+        let span_end = if had_lf { lf + 1usize } else { n }
+        lineno += 1usize
+        if uses_last {
+          if have_pend {
+            cur_buf.clear()
+            cur_buf.append_str(pend_text)
+            emit_line(inout cmds, inout out, ref src, inout cur_buf, inout nxt_buf, true, 0usize, 0usize, pend_lf, pend_line, false, suppress, ref early_del)?
+          }
+          pend_text = src.slice(pos, lf)
+          pend_lf = had_lf
+          pend_line = lineno
+          have_pend = true
+        } else {
+          /* A file-final unterminated line is terminated when more
+             files follow, matching GNU sed's file-boundary handling. */
+          let eff_lf = had_lf || !is_last_file
+          emit_line(inout cmds, inout out, ref src, inout cur_buf, inout nxt_buf, false, pos, lf, eff_lf, lineno, false, suppress, ref early_del)?
+        }
+        pos = span_end
+      }
+    }
+    if uses_last && have_pend {
+      cur_buf.clear()
+      cur_buf.append_str(pend_text)
+      emit_line(inout cmds, inout out, ref src, inout cur_buf, inout nxt_buf, true, 0usize, 0usize, pend_lf || !is_last_file, pend_line, is_last_file, suppress, ref early_del)?
+      have_pend = false
+    }
     i += 1usize
     if i >= argv.len() { break }
   }

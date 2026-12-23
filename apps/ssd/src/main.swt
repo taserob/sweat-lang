@@ -1,0 +1,473 @@
+module ssd.main
+
+use std.env (args)
+use std.fs (atomic_write_bytes, symlink_metadata)
+use std.io (BufReader, BufWriter, eprintln, println)
+use std.proc (exit)
+use std.regex (Regex)
+use std.rt (zeroed_bytes, to_usize)
+use std.strings (Builder)
+
+/* ssd: fast, safe find-and-replace.
+
+Regex mode uses std.regex with $-templates ($0, $1..$9, ${1}, $$ for a
+literal $). Fixed-string mode (-F) treats both FIND and REPLACE
+literally and searches with the core two-way byte search
+(String.index_of_from), so it is binary-safe; stdin in fixed mode is
+streamed chunk by chunk with an overlap carry. Regex mode is
+text-oriented: input is handled as a byte string and invalid UTF-8 is
+decoded by the regex engine (use -F for arbitrary binary data).
+
+Files are replaced atomically (std.fs.atomic_write_bytes: same-directory
+O_EXCL temp file, fsync, rename over the destination, temp removed on
+error) and only when the content actually changes, so a zero-match run
+leaves mtime and inode untouched. Symlinks and non-regular files are
+refused before any reading. Note: atomic_write_bytes creates the
+replacement with owner-only permissions (0600); safe Sweat has no
+portable chmod-by-path, so original permission bits are not preserved
+(replacements are never made more permissive than that). Preview mode
+(-p) never writes files. */
+
+struct Opts {
+  fixed: Bool
+  preview: Bool
+  ci: Bool
+  multi: Bool
+  max_rep: USize
+  has_cap: Bool
+  find: String
+  replace: String
+  paths: List[String]
+}
+
+fn usage_error(msg: String) io -> Never {
+  eprintln("ssd: " + msg)
+  eprintln("Usage: ssd [OPTIONS] FIND REPLACE [FILE ...]")
+  exit(2)
+}
+
+fn parse_n(text: String) io -> USize {
+  if text.is_empty() { usage_error("option -n requires a non-negative integer") }
+  var value = 0usize
+  var i = 0usize
+  while i < text.len() {
+    let c = text.byte_at(i)
+    if c < 48u8 || c > 57u8 { usage_error("invalid --max-replacements value: " + text) }
+    if value > 1844674407370955161usize { usage_error("invalid --max-replacements value: " + text) }
+    value = value * 10usize + to_usize(c - 48u8)
+    i += 1usize
+  }
+  value
+}
+
+fn read_all(input: BufReader) io fails IoError -> String {
+  var out = Builder.new()
+  var buf = zeroed_bytes(262144usize)
+  var reader = input
+  loop {
+    let n = reader.read_fill_range(inout buf, 0usize, buf.len())?
+    if n == 0usize { break }
+    out.push_str(String.from_bytes_range(buf, 0usize, n))
+  }
+  out.as_string()
+}
+
+fn fold(c: U8) -> U8 {
+  if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+// Next literal match end position search: returns start index or none via
+// Option. ASCII case-insensitive when ci is set (bytes >= 0x80 must match
+// exactly); otherwise the core two-way search.
+fn find_literal(ref text: String, ref find: String, from: USize, ci: Bool) -> Option[USize] {
+  if !ci { return text.index_of_from(find, from) }
+  let n = text.len()
+  let m = find.len()
+  if m == 0usize || from > n || m > n - from { return Option.none }
+  var i = from
+  while i <= n - m {
+    var j = 0usize
+    while j < m && fold(text.byte_at(i + j)) == fold(find.byte_at(j)) { j += 1usize }
+    if j == m { return Option.some(i) }
+    i += 1usize
+  }
+  Option.none
+}
+
+fn transform_fixed(ref text: String, ref o: Opts) -> (String, USize) {
+  var out = Builder.new()
+  var count = 0usize
+  var pos = 0usize
+  let flen = o.find.len()
+  loop {
+    if o.has_cap && count >= o.max_rep { break }
+    match find_literal(text, o.find, pos, o.ci) {
+      .some(at) {
+        out.push_str(text.slice(pos, at))
+        out.push_str(o.replace)
+        count += 1usize
+        pos = at + flen
+      }
+      .none { break }
+    }
+  }
+  out.push_str(text.slice(pos, text.len()))
+  (out.as_string(), count)
+}
+
+fn next_boundary(ref text: String, from: USize) -> USize {
+  let n = text.len()
+  if from >= n { return n }
+  var i = from + 1usize
+  while i < n && (text.byte_at(i) & 192u8) == 128u8 { i += 1usize }
+  i
+}
+
+fn transform_regex(re: Regex, ref text: String, ref o: Opts) io -> String {
+  if !o.has_cap {
+    match re.replace_all(text, o.replace) {
+      .ok(out) { return out }
+      .err(e) { usage_error(e) }
+    }
+  }
+  // Capped: validate the template up front (compiling it against the
+  // empty text fails identically), then walk matches ourselves.
+  match re.replace_all_bounded("", o.replace, 0usize, 0usize, 0usize) {
+    .ok(_) {}
+    .err(e) { usage_error(e) }
+  }
+  var out = Builder.new()
+  var count = 0usize
+  var pos = 0usize
+  var copy_from = 0usize
+  let n = text.len()
+  loop {
+    if count >= o.max_rep { break }
+    match re.find_at(text, pos) {
+      .some(m) {
+        count += 1usize
+        out.push_str(text.slice(copy_from, m.start))
+        match m.expand(o.replace) {
+          .ok(expanded) { out.push_str(expanded) }
+          .err(e) { usage_error(e) }
+        }
+        copy_from = m.end
+        if m.end > m.start {
+          pos = m.end
+        } else if m.end >= n {
+          break
+        } else {
+          pos = next_boundary(text, m.end)
+        }
+      }
+      .none { break }
+    }
+  }
+  out.push_str(text.slice(copy_from, n))
+  out.as_string()
+}
+
+fn transform(re: Regex, ref text: String, ref o: Opts) io -> String {
+  if o.fixed {
+    let (out, _) = transform_fixed(text, o)
+    out
+  } else {
+    transform_regex(re, text, o)
+  }
+}
+
+// Streaming fixed-string replacement for stdin: emits through `output`
+// chunk by chunk, carrying a tail shorter than the needle so matches
+// spanning reads are found. Only used when no cap or the cap is not yet
+// reached semantics allow it; capped runs stop replacing and copy the
+// rest of the stream verbatim.
+fn stream_fixed_stdout(ref o: Opts, inout output: BufWriter) io fails IoError -> Unit {
+  var input = BufReader.new(0)
+  var buf = zeroed_bytes(262144usize)
+  var pending = ""
+  var done = false
+  var count = 0usize
+  let flen = o.find.len()
+  loop {
+    let n = input.read_fill_range(inout buf, 0usize, buf.len())?
+    if done {
+      if n == 0usize { break }
+      output.write_prefix(buf, n)?
+      continue
+    }
+    if n == 0usize { break }
+    var window = pending
+    window += String.from_bytes_range(buf, 0usize, n)
+    var pos = 0usize
+    loop {
+      if o.has_cap && count >= o.max_rep {
+        output.write(window.slice(pos, window.len()))?
+        pos = window.len()
+        done = true
+        break
+      }
+      if window.len() - pos < flen { break }
+      match find_literal(window, o.find, pos, o.ci) {
+        .some(at) {
+          output.write(window.slice(pos, at))?
+          output.write(o.replace)?
+          count += 1usize
+          pos = at + flen
+        }
+        .none { break }
+      }
+    }
+    if done {
+      pending = ""
+      continue
+    }
+    // Emit everything except a tail that could be the prefix of a match
+    // completed by the next chunk.
+    let tail = if flen > 1usize { flen - 1usize } else { 0usize }
+    var emit_end = window.len()
+    if emit_end > pos + tail { emit_end -= tail } else { emit_end = pos }
+    if emit_end > pos { output.write(window.slice(pos, emit_end))? }
+    pending = window.slice(emit_end, window.len())
+  }
+  if !pending.is_empty() { output.write(pending)? }
+}
+
+fn process_stdin(re: Regex, ref o: Opts, inout output: BufWriter) io fails IoError -> Unit {
+  if o.fixed && !o.ci {
+    stream_fixed_stdout(o, inout output)?
+    return
+  }
+  let input = BufReader.new(0)
+  let text = read_all(input)?
+  let out = transform(re, text, o)
+  output.write(out)?
+}
+
+fn process_file(path: String, re: Regex, ref o: Opts, inout output: BufWriter) io -> Bool {
+  match symlink_metadata(path) {
+    .ok(meta) {
+      if (meta.mode & 0xf000u32) == 0xa000u32 {
+        eprintln("ssd: " + path + ": refusing to follow symlink")
+        return false
+      }
+      if (meta.mode & 0xf000u32) != 0x8000u32 {
+        eprintln("ssd: " + path + ": refusing non-regular file")
+        return false
+      }
+    }
+    .err(e) {
+      eprintln("ssd: " + path + ": " + e.message)
+      return false
+    }
+  }
+  match BufReader.open(path) {
+    .ok(reader) {
+      let data = read_all(reader)
+      match data {
+        .ok(text) {
+          let out = transform(re, text, o)
+          if out == text { return true }
+          if o.preview {
+            println("--- " + path)
+            match output.write(out) {
+              .ok(_) { return true }
+              .err(e) {
+                eprintln("ssd: " + path + ": " + e.message)
+                return false
+              }
+            }
+          }
+          match atomic_write_bytes(path, out.as_bytes()) {
+            .ok(_) { true }
+            .err(e) {
+              eprintln("ssd: " + path + ": " + e.message)
+              false
+            }
+          }
+        }
+        .err(e) {
+          eprintln("ssd: " + path + ": " + e.message)
+          false
+        }
+      }
+    }
+    .err(e) {
+      eprintln("ssd: " + path + ": " + e.message)
+      false
+    }
+  }
+}
+
+fn compile_or_die(pattern: String) io -> Regex {
+  match Regex.try_compile(pattern) {
+    .ok(re) { re }
+    .err(e) { usage_error(e) }
+  }
+}
+
+fn run() io -> I32 {
+  let argv = args()
+  var o = Opts(fixed: false, preview: false, ci: false, multi: false,
+    max_rep: 0usize, has_cap: false, find: "", replace: "", paths: List.empty())
+  var i = 1usize
+  var flags = true
+  while i < argv.len() {
+    let arg = argv[i]
+    if flags && arg == "--" {
+      flags = false
+      i += 1usize
+    } else if flags && (arg == "--help" || arg == "-h") {
+      println("Usage: ssd [OPTIONS] FIND REPLACE [FILE ...]")
+      println("Find and replace text. With no files, read stdin and write stdout.")
+      println("  -F, --fixed-strings      literal FIND and REPLACE (no regex)")
+      println("  -p, --preview            print result previews without modifying files")
+      println("  -n N, --max-replacements N  cap replacements per file")
+      println("  -f FLAGS                 i = case-insensitive, m = multiline")
+      return 0i32
+    } else if flags && arg == "--version" {
+      println("ssd 0.1.0")
+      return 0i32
+    } else if flags && (arg == "-F" || arg == "--fixed-strings") {
+      o.fixed = true
+      i += 1usize
+    } else if flags && (arg == "-p" || arg == "--preview") {
+      o.preview = true
+      i += 1usize
+    } else if flags && arg == "-n" {
+      if i + 1usize >= argv.len() { usage_error("option -n requires a value") }
+      o.max_rep = parse_n(argv[i + 1usize])
+      o.has_cap = true
+      i += 2usize
+    } else if flags && arg.starts_with("--max-replacements=") {
+      o.max_rep = parse_n(arg.slice(19usize, arg.len()))
+      o.has_cap = true
+      i += 1usize
+    } else if flags && arg == "--max-replacements" {
+      if i + 1usize >= argv.len() { usage_error("option --max-replacements requires a value") }
+      o.max_rep = parse_n(argv[i + 1usize])
+      o.has_cap = true
+      i += 2usize
+    } else if flags && arg == "-f" {
+      if i + 1usize >= argv.len() { usage_error("option -f requires a value") }
+      let fl = argv[i + 1usize]
+      var j = 0usize
+      while j < fl.len() {
+        let c = fl.byte_at(j)
+        if c == 105u8 { o.ci = true }
+        else if c == 109u8 { o.multi = true }
+        else { usage_error("unknown -f flag: " + fl) }
+        j += 1usize
+      }
+      i += 2usize
+    } else if flags && arg.starts_with("-") && arg != "-" && arg.len() > 1usize {
+      // Combined short options, e.g. -Fp, -n3, -fmi, -pn3.
+      var j = 1usize
+      var consumed_next = false
+      while j < arg.len() {
+        let c = arg.byte_at(j)
+        if c == 70u8 { o.fixed = true } else if c == 80u8 { o.preview = true } else if c == 110u8 || c == 102u8 {
+          let rest = arg.slice(j + 1usize, arg.len())
+          var value = rest
+          if rest.is_empty() {
+            if i + 1usize >= argv.len() { usage_error("option requires a value: " + arg) }
+            value = argv[i + 1usize]
+            consumed_next = true
+          }
+          if c == 110u8 {
+            o.max_rep = parse_n(value)
+            o.has_cap = true
+          } else {
+            var k = 0usize
+            while k < value.len() {
+              let fc = value.byte_at(k)
+              if fc == 105u8 { o.ci = true }
+              else if fc == 109u8 { o.multi = true }
+              else { usage_error("unknown -f flag: " + value) }
+              k += 1usize
+            }
+          }
+          j = arg.len()
+        } else if c == 104u8 {
+          println("Usage: ssd [OPTIONS] FIND REPLACE [FILE ...]")
+          return 0i32
+        } else {
+          usage_error("unknown option " + arg)
+        }
+        j += 1usize
+      }
+      i += 1usize
+      if consumed_next { i += 1usize }
+    } else {
+      break
+    }
+  }
+  if i >= argv.len() { usage_error("missing FIND and REPLACE") }
+  o.find = argv[i]
+  i += 1usize
+  if i >= argv.len() { usage_error("missing REPLACE") }
+  o.replace = argv[i]
+  i += 1usize
+  while i < argv.len() {
+    o.paths.push(argv[i])
+    i += 1usize
+  }
+  if o.fixed && o.find.is_empty() { usage_error("FIND must not be empty in fixed-string mode") }
+  if o.has_cap && o.max_rep == 0usize && !o.fixed {
+    // No replacements allowed: still validate regex and template below,
+    // then every input passes through unchanged.
+  }
+  var pattern = o.find
+  if o.ci || o.multi {
+    var prefix = "(?"
+    if o.ci { prefix += "i" }
+    if o.multi { prefix += "m" }
+    prefix += ")"
+    pattern = prefix + pattern
+  }
+  let re = if o.fixed { Regex.compile("") } else { compile_or_die(pattern) }
+  if !o.fixed {
+    if o.has_cap && o.max_rep == 0usize {
+      match re.replace_all_bounded("", o.replace, 0usize, 0usize, 0usize) {
+        .ok(_) {}
+        .err(e) { usage_error(e) }
+      }
+    }
+  }
+  var output = BufWriter.new(1)
+  var ok = true
+  if o.paths.is_empty() {
+    match process_stdin(re, o, inout output) {
+      .ok(_) {}
+      .err(e) {
+        eprintln("ssd: stdin: " + e.message)
+        ok = false
+      }
+    }
+  } else {
+    for path in o.paths {
+      if path == "-" {
+        match process_stdin(re, o, inout output) {
+          .ok(_) {}
+          .err(e) {
+            eprintln("ssd: stdin: " + e.message)
+            ok = false
+          }
+        }
+      } else if !process_file(path, re, o, inout output) {
+        ok = false
+      }
+    }
+  }
+  match output.flush() {
+    .ok(_) {}
+    .err(e) {
+      eprintln("ssd: stdout: " + e.message)
+      ok = false
+    }
+  }
+  if ok { 0i32 } else { 1i32 }
+}
+
+fn main() io {
+  exit(run())
+}

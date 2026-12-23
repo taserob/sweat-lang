@@ -1,0 +1,352 @@
+module fibers
+
+use std.net (TcpStream, set_nonblocking)
+use std.os (Epoll, EventFd, TimerFd, EPOLLIN, EPOLLOUT, EPOLLONESHOT)
+use std.proc (pid)
+use std.rt (addr_of, async_park, async_ready, async_task, async_unpark, async_yield,
+  heap_alloc, str_from_parts, str_ptr, store_u32, store_u64, syscall,
+  to_i32, to_int, to_u32, to_u64, to_usize)
+use std.thread (AtomicInt, SyncChannel, TaskPool, current_thread_id)
+use std.time (monotonic_ms)
+
+// The native FIFO scheduler runs on one thread. Only this module can
+// reach the parked task pointers. epoll receives indices, never addresses.
+const MAX_TASKS: USize = 16384usize
+@cfg(target_arch = "aarch64")
+const DATA_OFFSET: USize = 8usize
+@cfg(not(target_arch = "aarch64"))
+const DATA_OFFSET: USize = 4usize
+// Package calls to syscall use the native Linux numbers.
+@cfg(target_arch = "aarch64")
+const SYS_EPOLL_CTL: Int = 21
+@cfg(not(target_arch = "aarch64"))
+const SYS_EPOLL_CTL: Int = 233
+@cfg(target_arch = "aarch64")
+const SYS_READ: Int = 63
+@cfg(not(target_arch = "aarch64"))
+const SYS_READ: Int = 0
+@cfg(target_arch = "aarch64")
+const SYS_WRITE: Int = 64
+@cfg(not(target_arch = "aarch64"))
+const SYS_WRITE: Int = 1
+
+fn on_owner() io -> Bool {
+  let tid = to_int(current_thread_id())
+  tid > 0 && tid == pid()
+}
+
+struct Slot {
+  parked: String
+  stopped: AtomicInt
+  result: AtomicInt
+  events: AtomicInt
+}
+
+impl Slot {
+  fn new() -> Slot {
+    // Same managed, aligned storage convention as std.thread.AtomicInt.
+    let ptr = unsafe { heap_alloc(8usize) }
+    unsafe { store_u64(ptr, 0usize, 0u64) }
+    let cell = unsafe { str_from_parts(ptr, 8usize) }
+    Slot(parked: cell, stopped: AtomicInt.new(0), result: AtomicInt.new(0), events: AtomicInt.new(0))
+  }
+
+  fn cancel(ref self) async -> Bool {
+    if !self.stopped.compare_exchange(0, 1) { return false }
+    let _ = unsafe { async_unpark(str_ptr(self.parked)) }
+    true
+  }
+}
+
+struct Group {
+  epfd: I32
+  slots: List[Slot]
+  remaining: AtomicInt
+}
+
+/// Handle passed to a group callback. Only the receiving task may wait on it.
+pub struct Fiber {
+  group: Group
+  index: USize
+  owner: USize
+}
+
+impl Fiber {
+  pub fn id(ref self) -> USize { self.index }
+  pub fn cancelled(ref self) -> Bool { self.group.slots[self.index].stopped.load() != 0 }
+
+  // A callback may copy its handle to a sibling. Never let that
+  // sibling park itself in the owner's slot and lose its wakeup.
+  fn current(ref self) async io -> Bool {
+    // A later task can reuse a completed task's address.
+    if !on_owner() || self.owner == 0usize || self.group.slots[self.index].stopped.load() == 2 {
+      return false
+    }
+    let task = unsafe { async_task() }
+    task == self.owner
+  }
+
+  /// Request cooperative cancellation. Wakes a parked task once.
+  pub fn cancel(ref self, index: USize) async io -> Bool {
+    if !on_owner() || index >= self.group.slots.len() { return false }
+    self.group.slots[index].cancel()
+  }
+
+  /// Give every runnable peer a turn. Returns false after cancellation.
+  pub fn yield_now(ref self) async io -> Bool {
+    if !self.current() || self.cancelled() { return false }
+    async_yield()
+    !self.cancelled()
+  }
+
+  /// Borrow one descriptor until this wait returns. ADD, never MOD:
+  /// a competing wait on this descriptor fails instead of replacing it.
+  fn wait(ref self, fd: I32, interest: U32) async io fails IoError -> U32 {
+    if !self.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    let slot = self.group.slots[self.index]
+    if slot.stopped.load() != 0 { fail IoError(code: 125, message: "fiber cancelled") }
+    if !slot.events.compare_exchange(0, -1) { fail IoError(code: 16, message: "fiber already waiting") }
+    let event: [U64; 2] = [0u64; 2]
+    let ptr = unsafe { addr_of(event[0usize]) }
+    unsafe {
+      store_u32(ptr, 0usize, interest | EPOLLONESHOT)
+      store_u64(ptr, DATA_OFFSET, to_u64(self.index))
+    }
+    let ep = self.group.epfd
+    let add = unsafe { syscall(SYS_EPOLL_CTL, ep, 1, fd, ptr) }
+    if add < 0 {
+      slot.events.store(0)
+      fail IoError(code: 0 - add, message: "fiber registration failed")
+    }
+    // No yielding operation occurs between ADD and parking. The driver
+    // consumes the whole event batch before resuming any waiter.
+    let resumed = unsafe { async_park(str_ptr(slot.parked)) }
+    let removed = unsafe { syscall(SYS_EPOLL_CTL, ep, 2, fd, ptr) }
+    let flags = slot.events.load()
+    slot.events.store(0)
+    if slot.stopped.load() != 0 { fail IoError(code: 125, message: "fiber cancelled") }
+    if removed < 0 { fail IoError(code: 0 - removed, message: "fiber deregistration failed") }
+    if !resumed || flags <= 0 { fail IoError(code: 5, message: "fiber wait lost its driver") }
+    to_u32(flags)
+  }
+
+  pub fn readable(ref self, fd: I32) async io fails IoError -> U32 {
+    self.wait(fd, EPOLLIN)?
+  }
+
+  pub fn writable(ref self, fd: I32) async io fails IoError -> U32 {
+    self.wait(fd, EPOLLOUT)?
+  }
+
+  pub fn sleep_ms(ref self, duration: U64) async io fails IoError -> Unit {
+    if !self.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    if self.cancelled() { fail IoError(code: 125, message: "fiber cancelled") }
+    if duration == 0u64 {
+      if !self.yield_now() { fail IoError(code: 125, message: "fiber cancelled") }
+      return
+    }
+    let timer = TimerFd.new()?
+    timer.set_ms(duration, 0u64)?
+    let _ = self.readable(timer.as_raw_fd())?
+  }
+}
+
+fn run_one(group: Group, index: USize, body: fn(Fiber) drops(io) async io -> Int) async io {
+  let slot = group.slots[index]
+  let remaining = group.remaining
+  let owner = unsafe { async_task() }
+  let value = body(Fiber(group: group, index: index, owner: owner))
+  slot.result.store(value)
+  slot.stopped.store(2)
+  let _ = remaining.fetch_add(-1)
+}
+
+fn drive(ref ep: Epoll, ref group: Group, deadline: U64) async io fails IoError {
+  while group.remaining.load() != 0 {
+    var timeout = -1i32
+    if deadline != 0u64 {
+      let now = monotonic_ms()
+      if now >= deadline { fail IoError(code: 110, message: "fiber group timed out") }
+      if deadline - now <= 2147483647u64 { timeout = to_i32(deadline - now) }
+      else { timeout = 2147483647i32 }
+    }
+    // When nothing is runnable, one epoll_wait sleeps for the group.
+    // Otherwise sample readiness on every turn, even under CPU load.
+    let runnable = unsafe { async_ready() }
+    if runnable { timeout = 0i32 }
+    let events = ep.wait(256usize, timeout)?
+    for event in events {
+      let i = to_usize(event.data)
+      if i >= group.slots.len() { fail IoError(code: 5, message: "invalid fiber event") }
+      let slot = group.slots[i]
+      if slot.events.compare_exchange(-1, to_int(event.events)) {
+        let _ = unsafe { async_unpark(str_ptr(slot.parked)) }
+      }
+    }
+    async_yield()
+  }
+}
+
+/// Run a fixed group and collect results in spawn order. A nonzero
+/// deadline is an absolute monotonic time in milliseconds. On driver
+/// failure, wake all waiters and join the group before reporting it.
+pub fn run_until(count: USize, deadline: U64, body: fn(Fiber) drops(io) async io -> Int) async io fails IoError -> List[Int] {
+  if !on_owner() { fail IoError(code: 1, message: "run fibers on the Linux main thread") }
+  if count > MAX_TASKS { fail IoError(code: 22, message: "too many fibers") }
+  if count == 0usize { return List.empty() }
+  let ep = Epoll.new()?
+  var slots: List[Slot] = List.with_capacity(count)
+  for _ in 0usize..count { slots.push(Slot.new()) }
+  let group = Group(epfd: ep.as_raw_fd(), slots: slots, remaining: AtomicInt.new(to_int(count)))
+  var failure: Option[IoError] = Option.none
+  scope {
+    for i in 0usize..count {
+      spawn run_one(group, i, body)
+    }
+    match drive(ref ep, ref group, deadline) {
+      .ok(_) {}
+      .err(e) {
+        for slot in group.slots { let _ = slot.cancel() }
+        failure = Option.some(e)
+      }
+    }
+  }
+  match failure {
+    .some(e) { fail e }
+    .none {}
+  }
+  var results: List[Int] = List.with_capacity(count)
+  for slot in group.slots { results.push(slot.result.load()) }
+  results
+}
+
+/// Run a group without a deadline. Returns results in spawn order.
+pub fn run(count: USize, body: fn(Fiber) drops(io) async io -> Int) async io fails IoError -> List[Int] {
+  run_until(count, 0u64, body)?
+}
+
+/// Take exclusive ownership before suspending. No other copy of the
+/// original stream can close or transfer the fd between retries.
+pub resource struct FiberStream {
+  stream: TcpStream
+}
+
+impl Drop for FiberStream {
+  fn drop(inout self) io { self.stream.close() }
+}
+
+impl FiberStream {
+  pub fn adopt(stream: TcpStream) io fails IoError -> FiberStream {
+    let fd = stream.take_fd()?
+    let owned = FiberStream(stream: TcpStream.from_raw_fd(fd))
+    set_nonblocking(fd)?
+    owned
+  }
+
+  /// Read one chunk. A positive request returns zero only at EOF.
+  pub fn read(ref self, ref fiber: Fiber, inout data: Bytes, off: USize, len: USize) async io fails IoError -> USize {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    loop {
+      if fiber.cancelled() { fail IoError(code: 125, message: "fiber cancelled") }
+      match self.stream.read_bytes(inout data, off, len) {
+        .ok(n) { return n }
+        .err(e) {
+          if e.code != 11 { fail e }
+          let _ = fiber.readable(self.stream.fd)?
+        }
+      }
+    }
+  }
+
+  /// Write one chunk. A short count lets the caller track progress
+  /// precisely when cancellation interrupts a larger transfer.
+  pub fn write(ref self, ref fiber: Fiber, ref data: Bytes, off: USize, len: USize) async io fails IoError -> USize {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    loop {
+      if fiber.cancelled() { fail IoError(code: 125, message: "fiber cancelled") }
+      match self.stream.write_bytes(ref data, off, len) {
+        .ok(n) { return n }
+        .err(e) {
+          if e.code != 11 { fail e }
+          let _ = fiber.writable(self.stream.fd)?
+        }
+      }
+    }
+  }
+}
+
+/// A bounded queue with one asynchronous receiver. Producers can also
+/// run on native worker threads. The last handle closes the eventfd.
+pub struct Mailbox[T] {
+  queue: SyncChannel[T]
+  signal: Box[EventFd]
+  fd: I32
+  receiving: AtomicInt
+}
+
+impl[T] Mailbox[T] {
+  pub fn new(capacity: USize) io fails IoError -> Mailbox[T] {
+    if capacity == 0usize || capacity > 65536usize {
+      fail IoError(code: 22, message: "mailbox capacity must be 1..65536")
+    }
+    let event = EventFd.new(0u32)?
+    let fd = event.as_raw_fd()
+    let queue: SyncChannel[T] = SyncChannel.new(capacity)
+    Mailbox(queue: queue, signal: Box.new(event), fd: fd, receiving: AtomicInt.new(0))
+  }
+
+  pub fn try_send(ref self, value: T) io -> Bool {
+    if !self.queue.try_send(value) { return false }
+    let unit = 1u64
+    loop {
+      let n = unsafe { syscall(SYS_WRITE, self.fd, addr_of(unit), 8usize) }
+      if n == 8 || n == -11 { return true }
+      if n != -4 { panic("mailbox notification failed") }
+    }
+  }
+
+  fn receive_one(ref self, ref fiber: Fiber) async io fails IoError -> T {
+    loop {
+      if fiber.cancelled() { fail IoError(code: 125, message: "fiber cancelled") }
+      // Drain the event counter *before* probing the queue. A concurrent
+      // publication either appears in the queue or leaves the fd ready.
+      let count = 0u64
+      let n = unsafe { syscall(SYS_READ, self.fd, addr_of(count), 8usize) }
+      if n == -4 { continue }
+      if n != 8 && n != -11 { fail IoError(code: 5, message: "mailbox read failed") }
+      match self.queue.try_recv() {
+        .some(item) { return item }
+        .none {}
+      }
+      let _ = fiber.readable(self.fd)?
+    }
+  }
+
+  pub fn recv(ref self, ref fiber: Fiber) async io fails IoError -> T {
+    if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+    if !self.receiving.compare_exchange(0, 1) {
+      fail IoError(code: 16, message: "mailbox already has a receiver")
+    }
+    let result = self.receive_one(ref fiber)
+    self.receiving.store(0)
+    match result {
+      .ok(value) { value }
+      .err(e) { fail e }
+    }
+  }
+}
+
+/// Queue a blocking operation without making the driver wait for queue
+/// capacity. Cancelling the caller leaves accepted work with the pool.
+pub fn blocking(ref fiber: Fiber, ref pool: TaskPool, job: fn() drops(io) io -> Int) async io fails IoError -> Int {
+  if !fiber.current() { fail IoError(code: 1, message: "fiber belongs to another task") }
+  if fiber.cancelled() { fail IoError(code: 125, message: "fiber cancelled") }
+  let result = Mailbox.new.[Int](1usize)?
+  let accepted = pool.try_submit(fn() -> Int {
+    let value = job()
+    let _ = result.try_send(value)
+    0
+  })
+  if !accepted { fail IoError(code: 11, message: "blocking pool unavailable") }
+  result.recv(ref fiber)?
+}

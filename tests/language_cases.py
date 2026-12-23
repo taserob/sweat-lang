@@ -9,8 +9,10 @@ LANGUAGE_CASES = (
     (_FIXTURES / "lang_drop.swt", "drop-with-ok", "Drop order and with blocks"),
     (_FIXTURES / "lang_box.swt", "box-weak-ok", "Box and Weak lifetimes, cycles and auto-dereference"),
     (_FIXTURES / "lang_operators.swt", "ops-ok", "Overloaded operators and compound assignments"),
+    (_FIXTURES / "lang_structural_eq.swt", "structural-eq-ok", "Structural equality of arrays, tuples, Option and Box"),
     (_FIXTURES / "lang_derive.swt", "enum-derive-ok", "Enum derives with nested and optional payloads"),
     (_FIXTURES / "lang_derive_lengths.swt", "derive-lengths-ok", "Derives with const and arithmetic array lengths"),
     (_FIXTURES / "lang_iterator.swt", "iter-ok", "Owned, borrowed and generic iterators"),
     (_FIXTURES / "lang_contracts.swt", "contracts-ok", "Contracts, old values and fallible returns"),
+    (_FIXTURES / "lang_owned_eq_aggregate.swt", "owned-eq-ok", "Owned element eq in aggregates keeps originals live"),
 )

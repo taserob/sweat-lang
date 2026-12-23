@@ -1,4 +1,11 @@
-# Local Linux CLI measurements
+# Historical Linux CLI measurements
+
+These runs predate the 1.1.7 SDK. See the
+[reproducible CLI comparison](../tests/cli_comparison/README.md) for
+commands that use Blood's published data and Blood 0.0.19 release builds.
+For Sweat 1.2.0 measurements against Blood 0.0.19 built from source, see
+the [1.2.0 section of the Blood comparison](../docs/BLOOD_COMPARISON.md#sweat-12-cli-measurements-22-december-2026).
+The tables below are historical and unchanged.
 
 Sweat took **over 5% less time on 34 of 39 workloads** in this comparison
 with the Linux binaries from [Blood](https://blood-lang.org/). The other
@@ -33,8 +40,8 @@ reporting convention. Five samples give limited evidence about variability.
 Sweat also had the lower median against the reference tools in 38 cases.
 Ripgrep led on compressed files.
 
-The published benchmarks omit some inputs and exact filters. These local
-fixtures measure the [supported CLI subsets](README.md). Results can
+These locally generated fixtures measure the [supported CLI subsets](README.md).
+Results can
 change with hardware, filesystems, cache state, paths and output volume.
 The tests cover neither peak memory use nor unimplemented features such as
 PCRE searches.

@@ -2,14 +2,24 @@ module sweat_mcp.live
 
 use std.env (var_opt, current_dir)
 use sweat_mcp.schema (HOST_WINDOWS)
-use std.fs (atomic_write, exists, is_dir, is_file, is_symlink, read_link, read_bounded, write_string)
+use std.fs (Directory, atomic_write, exists, is_dir, is_file, is_symlink, read_link, read_bounded)
+@cfg(target_os = "linux")
+use std.fs (File, OpenFlags)
+use std.io (BufReader, FileStamp)
 use std.json (JsonDoc, parse_unique_bounded, J_OBJ)
 use std.os (TempDir)
+@cfg(target_os = "linux")
+use std.os (flock_fd, LOCK_EX, LOCK_SH, LOCK_NB)
+@cfg(target_os = "linux")
+use std.proc (sleep_ms)
 use std.path (basename, join, dirname)
-use std.rt (to_usize)
+use std.pqc (sha256_hex, bytes_to_hex, random_bytes)
+use std.rt (to_u64, to_usize)
 use std.unicode (to_uppercase)
 use sweat_mcp.process (run, OUTPUT_LIMIT, LARGE_OUTPUT_LIMIT, output_limit)
-use sweat_mcp.workflow (workflow, int_option, feature_args, lint_args, target_arg, run_check)
+use sweat_mcp.workflow (workflow, int_option, feature_args, lint_args, target_arg, run_check, check_diagnostics)
+
+const SOURCE_LIMIT: USize = 4194304usize
 
 /// Read a string, returning an empty string for an omitted argument.
 pub fn opt(ref args: JsonDoc, name: String) fails String -> String {
@@ -24,6 +34,7 @@ pub fn flag_or(ref args: JsonDoc, name: String, fallback: Bool) fails String -> 
   args.as_bool(id) else { fail "{name} must be a boolean." }
 }
 
+/// Return false for an omitted flag and reject non-boolean values.
 pub fn flag(ref args: JsonDoc, name: String) fails String -> Bool {
   flag_or(args, name, false)?
 }
@@ -91,12 +102,15 @@ pub fn canonical(path: String) io fails String -> String {
 
 /// Test containment for previously resolved absolute paths.
 pub fn inside(path: String, root: String) -> Bool {
-  root == "/" || path == root || path.starts_with(root + "/")
+  if root.ends_with("/") { return path.starts_with(root) }
+  path == root || path.starts_with(root + "/")
 }
 
 /// Return the canonical directory permitted for writes.
 pub fn write_root() io fails String -> String {
-  let root = canonical(var_opt("SWEAT_MCP_ROOT") else ".")?
+  let configured = var_opt("SWEAT_MCP_ROOT") else ""
+  if !configured.is_empty() && configured.trim().is_empty() { fail "invalid SWEAT_MCP_ROOT" }
+  let root = canonical(if configured.is_empty() { "." } else { configured })?
   if !is_dir(root) { fail "invalid SWEAT_MCP_ROOT" }
   root
 }
@@ -123,7 +137,8 @@ pub fn write_target(raw: String) io fails String -> String {
   checked_path(raw,false)?
 }
 
-fn checked_path(raw: String, package_only: Bool) io fails String -> String {
+/// Check root containment and the manifest's source directory before dispatch.
+pub fn checked_path(raw: String, package_only: Bool) io fails String -> String {
   let root = write_root()?
   let path = canonical(raw)?
   if !inside(path,root) { fail "path {raw} is outside the permitted root {root}" }
@@ -162,29 +177,237 @@ fn position_opt(ref args: JsonDoc, key: String) fails String -> String {
   String.from_int(n)
 }
 
+// The open directory is both the publication anchor and the Linux lock
+// owner. Directory.drop releases it on success and on every early exit.
+struct SourceSnapshot {
+  parent: Directory
+  relative: String
+  absolute: String
+  text: String
+  stamp: FileStamp
+}
+
+@cfg(target_os = "linux")
+fn lock_parent(ref parent: Directory, apply: Bool) io fails String -> Unit {
+  let op = if apply { LOCK_EX } else { LOCK_SH }
+  // Bound contention with unrelated programs using the same directory.
+  for _ in 0..500 {
+    match flock_fd(parent.as_raw_fd(), op | LOCK_NB) {
+      .ok(_) { return }
+      .err(e) { if e.code != 11 { fail "cannot lock source directory" } }
+    }
+    sleep_ms(10u64)
+  }
+  fail "source directory is busy; retry the operation"
+}
+
+@cfg(not(target_os = "linux"))
+fn lock_parent(ref parent: Directory, apply: Bool) io fails String -> Unit {}
+
+fn source_contents(inout reader: BufReader, whole_file: Bool) io fails String -> (String, FileStamp) {
+  let before = reader.file_stamp() else { fail "cannot inspect source" }
+  // Whole-file edits already require the complete text. Replacing the
+  // entry leaves any other links pointing at the unchanged old inode.
+  if !whole_file && before.nlink != 1u64 { fail "expected a source file with a single link" }
+  if before.size > to_u64(SOURCE_LIMIT) { fail "source exceeds 4194304 bytes" }
+  let text = (inout reader).read_all_bounded(SOURCE_LIMIT) else { fail "cannot read source" }
+  let after = reader.file_stamp() else { fail "cannot inspect source" }
+  if !before.same_as(after) || text.len() != to_usize(before.size) { fail "source changed during read" }
+  if !text.is_valid_utf8() { fail "source is not valid UTF-8" }
+  (text, before)
+}
+
+// Whole-file edits also accept absolute names below the write root.
+// Always walk the components with directory handles, even in that case.
+fn source_snapshot(raw: String, whole_file: Bool, apply: Bool) io fails String -> SourceSnapshot {
+  let root = write_root()?
+  let path = if HOST_WINDOWS && whole_file { raw.replace("\\","/") } else { raw }
+  let absolute = path.starts_with("/") || (HOST_WINDOWS && path.starts_with_at(":/", 1usize))
+  if raw.len() > 4095usize || raw != raw.trim() || path.starts_with("~") || (absolute && !whole_file) {
+    fail "expected a relative .swt path using / separators"
+  }
+  let base = if absolute { root } else { canonical(".")? }
+  if !inside(base,root) { fail "working directory is outside SWEAT_MCP_ROOT" }
+  var relative = path
+  if absolute {
+    if !inside(path,root) || path == root { fail "source is outside the permitted root" }
+    let start = if root.ends_with("/") { root.len() } else { root.len() + 1usize }
+    relative = path.slice(start, path.len())
+  }
+  if relative.contains("\\") || relative.contains(":") || !relative.ends_with(".swt") || basename(relative).len() <= 4usize {
+    fail "expected a relative .swt path using / separators"
+  }
+  var parts: List[String] = List.empty()
+  for part in relative.split("/") {
+    if part == "." { continue }
+    if part.is_empty() || part == ".." || part.ends_with(".") || part.ends_with(" ") {
+      fail "invalid source path component"
+    }
+    for b in part.as_bytes() {
+      if b < 32u8 || b == 127u8 || b == 34u8 || b == 42u8 || b == 60u8 || b == 62u8 || b == 63u8 || b == 124u8 {
+        fail "invalid source path component"
+      }
+    }
+    parts.push(part)
+  }
+  if parts.is_empty() { fail "invalid source path component" }
+  var parent = Directory.open(base) else { fail "cannot open source directory" }
+  let last = parts.len() - 1usize
+  for i in 0usize..last {
+    let child = parent.open_child(parts[i]) else { fail "cannot open source directory" }
+    parent = child
+  }
+  lock_parent(parent, apply)?
+  var reader = BufReader.open_regular_at(parent.as_raw_fd(),parts[last]) else { fail "cannot open regular source file" }
+  let result = source_contents(inout reader, whole_file)
+  (inout reader).close()
+  let (text, stamp) = result?
+  let clean = parts.join("/")
+  SourceSnapshot(parent: parent, relative: clean, absolute: join(base, clean), text: text, stamp: stamp)
+}
+
+fn read_source(raw: String) io fails String -> String {
+  let snap = source_snapshot(raw, false, false)?
+  let bytes = snap.text.len()
+  ("{\"path\":" + snap.relative.json_quote() + ",\"bytes\":{bytes},\"revision\":" +
+    sha256_hex(snap.text).json_quote() + ",\"text\":" + snap.text.json_quote() + "}")
+}
+
+@cfg(target_os = "linux")
+fn write_replacement(inout file: File, mode: U32, ref data: Bytes) io fails IoError -> FileStamp {
+  file.write_all(data)?
+  file.set_permissions(mode)?
+  file.sync_all()?
+  file.file_stamp()?
+}
+
+// Only clean up a transient name if it still refers to our file. An
+// uncooperative writer can swap the name even after this check.
+fn discard_child(ref dir: Directory, name: String, ref stamp: FileStamp) io {
+  let current = dir.stat_at_nofollow(name) else { return }
+  if stamp.inode != 0u64 && current.device == stamp.device && current.inode == stamp.inode {
+    let _ = dir.unlink(name)
+  }
+}
+
+@cfg(target_os = "linux")
+fn prepare_child(ref dir: Directory, name: String, mode: U32, ref data: Bytes) io fails IoError -> FileStamp {
+  var file = dir.open_at(name, OpenFlags.create_new(384u32))?
+  let result = write_replacement(inout file, mode, data)
+  if result.is_err() {
+    if let .ok(stamp) = file.file_stamp() { discard_child(dir, name, stamp) }
+  }
+  result?
+}
+
+@cfg(not(target_os = "linux"))
+fn prepare_child(ref dir: Directory, name: String, mode: U32, ref data: Bytes) io fails IoError -> FileStamp {
+  dir.write_file_exclusive(name, mode, data)?
+  dir.stat_at_nofollow(name)?
+}
+
+@cfg(target_os = "linux")
+fn sync_parent(ref dir: Directory) io fails String -> Unit {
+  dir.sync_all() else { fail "edit already applied; failed to sync source directory" }
+}
+
+@cfg(not(target_os = "linux"))
+fn sync_parent(ref dir: Directory) io fails String -> Unit {}
+
+fn unchanged(ref dir: Directory, name: String, ref stamp: FileStamp) io -> Bool {
+  let current = dir.stat_at_nofollow(name) else { return false }
+  current.same_as(stamp)
+}
+
+// Finish the expensive I/O before checking both directory entries. Rename
+// replaces the destination unconditionally, so writers must cooperate.
+fn publish(ref snap: SourceSnapshot, ref updated: String) io fails String -> Unit {
+  let dest = basename(snap.relative)
+  let data = updated.as_bytes()
+  for _ in 0..8 {
+    let nonce = random_bytes(16usize) else { fail "cannot allocate a temporary source name" }
+    let tmp = ".sweat-mcp-tmp-" + bytes_to_hex(nonce)
+    match prepare_child(snap.parent, tmp, snap.stamp.mode & 511u32, data) {
+      .err(e) {
+        if e.code != 17 { fail "cannot prepare temporary source file" }
+      }
+      .ok(stamp) {
+        if stamp.nlink != 1u64 || !unchanged(snap.parent, tmp, stamp) {
+          discard_child(snap.parent, tmp, stamp)
+          fail "temporary source file changed before publication"
+        }
+        if !unchanged(snap.parent, dest, snap.stamp) {
+          discard_child(snap.parent, tmp, stamp)
+          fail "source revision changed. Call sweat_read again before editing"
+        }
+        snap.parent.replace_child(tmp, dest) else {
+          discard_child(snap.parent, tmp, stamp)
+          fail "cannot replace " + dest
+        }
+        return sync_parent(snap.parent)?
+      }
+    }
+  }
+  fail "cannot create temporary source file"
+}
+
+fn replace_fragment(ref text: String, ref expected: String, ref replacement: String) fails String -> String {
+  if text == expected { return replacement }
+  if expected.is_empty() { fail "expected must identify a nonempty fragment" }
+  let pos = text.index_of_from(expected, 0usize) else { fail "expected fragment not found" }
+  // Count overlapping matches too: "aa" in "aaa" is ambiguous.
+  if let .some(_) = text.index_of_from(expected, pos + 1usize) {
+    fail "expected fragment occurs more than once. Include more context."
+  }
+  if text.len() - expected.len() + replacement.len() > SOURCE_LIMIT { fail "edited source exceeds 4194304 bytes" }
+  text.slice(0usize, pos) + replacement + text.slice(pos + expected.len(), text.len())
+}
+
 fn edit(raw: String, ref args: JsonDoc) io fails String -> String {
-  if is_symlink(raw) { fail "refusing symlinked file" }
-  let path = write_target(raw)?
-  if !path.ends_with(".swt") || !is_file(path) { fail "expected regular .swt file" }
   if (args.obj_get(args.root,"expected") else -1) < 0 || (args.obj_get(args.root,"replacement") else -1) < 0 {
     fail "expected and replacement are required"
   }
   let expected = opt(args,"expected")?
   let replacement = opt(args,"replacement")?
   let apply = flag(args,"apply")?
-  if replacement.contains("\0") || replacement.len() > 4194304usize { fail "invalid replacement" }
-  let previous = read_bounded(path,4194304usize) else { fail "cannot read " + path }
-  if previous != expected { fail "source changed. Read it again before editing" }
-  if apply && previous != replacement {
-    atomic_write(path,replacement) else { fail "cannot replace " + path }
+  let compact = flag(args,"compact")?
+  if replacement.contains("\0") || replacement.len() > SOURCE_LIMIT { fail "invalid replacement" }
+  let guarded = (args.obj_get(args.root, "revision") else -1) >= 0
+  let snap = source_snapshot(raw, !guarded, apply)?
+  let previous = snap.text
+  var updated = replacement
+  var revision_field = ""
+  if guarded {
+    let revision = opt(args, "revision")?
+    if revision != sha256_hex(previous) { fail "source revision changed. Call sweat_read again before editing" }
+    updated = replace_fragment(previous, expected, replacement)?
+    if updated.contains("\0") { fail "invalid replacement" }
+    revision_field = ",\"revision\":" + sha256_hex(updated).json_quote()
+  } else {
+    if previous != expected {
+      fail "source changed or expected is not the entire file. Call sweat_read; pass its revision to replace a unique fragment."
+    }
+  }
+  if apply && previous != updated {
+    publish(snap, updated)?
   }
   let status = if apply { "true" } else { "false" }
-  "{\"applied\":" + status + ",\"path\":" + path.json_quote() + ",\"replacement\":" + replacement.json_quote() + "}"
+  // Keep the legacy whole-file reply. A fragment reply can be passed
+  // directly to the next revision-checked edit.
+  let path = if guarded { snap.relative } else { snap.absolute }
+  let head = "{\"applied\":" + status + ",\"path\":" + path.json_quote() + revision_field
+  if compact {
+    let bytes = updated.len()
+    let changed = previous != updated
+    return head + ",\"bytes\":{bytes},\"changed\":{changed}}"
+  }
+  head + ",\"replacement\":" + updated.json_quote() + "}"
 }
 
 fn invoke(exe: String, tool: String, target: String, ref args: JsonDoc, is_inline: Bool) io fails String -> String {
   var cmd: List[String] = List.empty()
   var lim = output_limit(OUTPUT_LIMIT)
+  let structured = tool == "lint" && flag(args, "structured")?
   if tool.starts_with("query:") {
     let qname = tool.slice(6usize,tool.len())
     cmd.push("query")
@@ -215,8 +438,9 @@ fn invoke(exe: String, tool: String, target: String, ref args: JsonDoc, is_inlin
       if !is_inline && flag(args,"workspace")? { cmd.push("--workspace") }
     } else {
       cmd.push("--json")
-      if tool == "inspect" { lim = output_limit(LARGE_OUTPUT_LIMIT) }
+      if tool == "inspect" || tool == "fix" { lim = output_limit(LARGE_OUTPUT_LIMIT) }
       if tool == "fix" && !flag(args,"apply")? { cmd.push("--dry-run") }
+      if tool == "fix" && flag(args,"lint")? { cmd.push("--lint") }
       if flag(args,"workspace")? { cmd.push("--workspace") }
       if tool == "check" || tool == "lint" { target_arg(inout cmd,args)? }
       if tool == "lint" && flag(args,"deny_warnings")? { cmd.push("--deny-warnings") }
@@ -232,6 +456,11 @@ fn invoke(exe: String, tool: String, target: String, ref args: JsonDoc, is_inlin
   }
   let result = run(exe,cmd,lim,"")?
   let text = result.combined()
+  if structured {
+    let report = "{\"ok\":" + String.from_bool(result.success) + ",\"diagnostics\":" + check_diagnostics(text) + "}"
+    if !result.success { fail report }
+    return report
+  }
   if !result.success {
     if text.is_empty() { fail "sweat {tool} failed" }
     fail text
@@ -244,7 +473,7 @@ fn invoke(exe: String, tool: String, target: String, ref args: JsonDoc, is_inlin
 fn inline_source(exe: String, tool: String, ref args: JsonDoc, source: String) io fails String -> String {
   let temp = TempDir.new("sweat_mcp_") else { fail "cannot create temporary directory" }
   let target = join(temp.path,"snippet.swt")
-  write_string(target,source) else { fail "cannot create temporary source file" }
+  atomic_write(target,source) else { fail "cannot create temporary source file" }
   let result = invoke(exe,tool,target,args,true)?
   if tool == "fmt" && !flag(args,"check")? {
     let formatted = read_bounded(target,8388608usize) else { fail "cannot read formatted source" }
@@ -285,19 +514,17 @@ pub fn live(exe: String, tool: String, ref args: JsonDoc) io fails String -> Str
     return output.stdout
   }
   if tool == "doctor" { return workflow(exe,tool,"",args)? }
-  let raw = opt(args,"path")?.trim()
+  if tool == "read" { return read_source(opt(args,"path")?)? }
+  let input = opt(args,"path")?
+  let raw = if tool == "edit" && args.obj_get(args.root,"revision").is_some() { input } else { input.trim() }
   if raw.is_empty() { fail "Missing required argument: path" }
   if raw.contains("\0") || raw.len() > 4095usize { fail "invalid path" }
   // Use an absolute operand so a filename cannot become a compiler flag.
   if tool == "edit" { return edit(raw,args)? }
-  if tool == "init" { return workflow(exe,tool,create_target(raw)?,args)? }
-  if tool == "build" || tool == "verify" || tool == "run" || tool == "bench" || tool == "test" || tool == "simulate" || tool == "gate" || tool == "bit-audit" {
-    return workflow(exe,tool,checked_path(raw,true)?,args)?
-  }
   if tool == "fmt" || tool == "fix" || tool == "check" || tool == "lint" || tool == "inspect" || tool.starts_with("query:") {
     let needs_write = (tool == "fmt" && !flag(args,"check")?) || tool == "fix"
     let path = if needs_write { write_target(raw)? } else { canonical(raw)? }
     return invoke(exe,tool,path,args,false)?
   }
-  workflow(exe,tool,canonical(raw)?,args)?
+  workflow(exe,tool,raw,args)?
 }

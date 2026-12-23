@@ -1091,6 +1091,68 @@ fn main() io -> Unit {{
     fuzz_ok = ok and "FUZZ_ALL_OK" in out and "FUZZ_LIVE=0" in out
     record("hostile_trunc_fuzz", fuzz_ok, f"{len(fuzz_cases)} cases, 0 crashes, 0 leaks" if fuzz_ok else (err or out))
 
+    # ---- 7. Reusable decoder APIs: multi-file reuse + error-then-valid ----
+    reuse_src = _USE_HEADER + """
+fn bytes_eq(ref x: Bytes, ref y: Bytes) -> Bool {
+  if x.len() != y.len() { return false }
+  var i = 0usize
+  while i < x.len() {
+    if x[i] != y[i] { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn run_reuse() io -> Bool {
+  let a: Bytes = b"hello reusable zstd world hello hello hello ---- long payload for capacity0123456789"
+  let b: Bytes = b"second file"
+  let ca = zstd_compress(a, 3)
+  let cb = zstd_compress(b, 3)
+  var dec = ZstdDecoder.new()
+  var out: Bytes = Bytes.empty()
+  match dec.decompress_into(ca, 1048576usize, inout out) {
+    .ok(_) {}
+    .err(_) { return false }
+  }
+  if !bytes_eq(out, a) { return false }
+  let cap1 = out.capacity()
+  let bad: Bytes = b"not a zstd frame at all........"
+  match dec.decompress_into(bad, 1048576usize, inout out) {
+    .ok(_) { return false }
+    .err(_) {}
+  }
+  if !bytes_eq(out, a) { return false }
+  match dec.decompress_into(cb, 1048576usize, inout out) {
+    .ok(_) {}
+    .err(_) { return false }
+  }
+  if !bytes_eq(out, b) { return false }
+  if out.capacity() != cap1 { return false }
+  match dec.decompress_into(ca, 1048576usize, inout out) {
+    .ok(_) {}
+    .err(_) { return false }
+  }
+  if !bytes_eq(out, a) { return false }
+  let gz = gzip_compress(a, 6)
+  match gzip_decompress_into(gz, 1048576usize, inout out) {
+    .ok(_) {}
+    .err(_) { return false }
+  }
+  if !bytes_eq(out, a) { return false }
+  if out.capacity() != cap1 { return false }
+  true
+}
+
+fn main() io -> Unit {
+  let ok = run_reuse()
+  let live = unsafe { heap_live_count() }
+  println("REUSE_LIVE=" + String.from_u64(to_u64(live)))
+  if ok && to_int(live) == 0 { println("REUSE_OK") }
+}
+"""
+    ok, out, err = build_and_run("zstd_decoder_reuse", reuse_src)
+    record("zstd_decoder_reuse", ok and "REUSE_OK" in out and "REUSE_LIVE=0" in out, err or out.strip())
+
     return passed, failed
 
 
@@ -2551,7 +2613,7 @@ def main():
         def zstd_build_and_run(name, src):
             wrapped = (
                 "module main\n"
-                "use std.compress (DEFAULT_MAX_OUTPUT, xxh64, xxh64_raw, zstd_decompress, zstd_compress)\n"
+                "use std.compress (DEFAULT_MAX_OUTPUT, xxh64, xxh64_raw, zstd_decompress, zstd_compress, ZstdDecoder, gzip_decompress_into, gzip_compress)\n"
                 + src
             )
             return compile_and_run(sweat_bin, zstd_td, name, wrapped, extra_args=["--release"])
@@ -2571,6 +2633,67 @@ def main():
             )
             return compile_and_run(sweat_bin, ar_td, name, wrapped, extra_args=["--release"])
         ap_cnt, af_cnt = test_archive(archive_build_and_run, ar_td)
+
+        print("\n=== 5. std.compress --- GzipDecoder buffer reuse ===")
+        gd_td = os.path.join(td, "gzipdecoder")
+        os.makedirs(gd_td, exist_ok=True)
+        def gd_build_and_run(name, src):
+            wrapped = (
+                "module main\n"
+                "use std.compress (gzip_compress, GzipDecoder)\n"
+                + src
+            )
+            return compile_and_run(sweat_bin, gd_td, name, wrapped, extra_args=["--release"])
+        gd_src = """
+use std.io (println)
+
+fn main() io {
+  var dec = GzipDecoder.new()
+  var out = Bytes.empty()
+  let a = gzip_compress(Bytes.from_string("hello hello hello"), 6)
+  match dec.decompress_into(a, 0usize, inout out) {
+    .ok(_) { println(out.as_string()) }
+    .err(e) { println("ERR1 " + e) }
+  }
+  let b = gzip_compress(Bytes.from_string("x"), 6)
+  match dec.decompress_into(b, 0usize, inout out) {
+    .ok(_) { println(out.as_string()) }
+    .err(e) { println("ERR2 " + e) }
+  }
+  var bad = a
+  bad[12usize] = bad[12usize] ^ 255u8
+  match dec.decompress_into(bad, 0usize, inout out) {
+    .ok(_) { println("BAD-OK") }
+    .err(_) { println("BAD-ERR") }
+  }
+  println(out.as_string())
+  match dec.decompress_into(a, 0usize, inout out) {
+    .ok(_) { println(out.as_string()) }
+    .err(e) { println("ERR3 " + e) }
+  }
+  var mm = a
+  (inout mm).extend(a)
+  match dec.decompress_into(mm, 0usize, inout out) {
+    .ok(_) { println(out.as_string()) }
+    .err(e) { println("ERR4 " + e) }
+  }
+  match dec.decompress_into(a, 4usize, inout out) {
+    .ok(_) { println("CAP-OK") }
+    .err(_) { println("CAP-ERR") }
+  }
+  match dec.decompress_into(a, 0usize, inout out) {
+    .ok(_) { println(out.as_string()) }
+    .err(e) { println("ERR5 " + e) }
+  }
+}
+"""
+        gd_ok, gd_out, gd_err = gd_build_and_run("gzip_decoder_reuse", gd_src)
+        gd_want = ["hello hello hello", "x", "BAD-ERR", "x",
+                   "hello hello hello", "hello hello hellohello hello hello",
+                   "CAP-ERR", "hello hello hello"]
+        check(gd_ok and gd_out.splitlines() == gd_want, "GzipDecoder reuse/error/reset semantics",
+              f"out={gd_out.splitlines()!r} err={gd_err[-500:]!r}")
+
         PASS += ap_cnt
         FAIL += af_cnt
 

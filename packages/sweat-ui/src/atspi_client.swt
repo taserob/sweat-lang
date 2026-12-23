@@ -1,0 +1,795 @@
+module sweat_ui.atspi_client
+
+use std.dbus (
+  DBUS_TYPE_ERROR, DBUS_TYPE_METHOD_CALL, DBUS_TYPE_METHOD_RETURN,
+  DBUS_TYPE_SIGNAL, DbusConnection, DbusMessage, DbusReader, DbusWriter
+)
+use std.env (var_opt)
+use std.os (poll_fd, POLLIN)
+use std.rt (to_i32, to_u32, to_usize)
+use std.time (monotonic_ms)
+use sweat_ui.atspi_types (
+  ATSPI_BUS_NAME, ATSPI_BUS_PATH, ATSPI_REGISTRY_NAME, ATSPI_ROOT_PATH,
+  Extents, ParsedAddress, parse_dbus_address, states_from_words
+)
+
+/* SWT-084: independent AT-SPI2 client over std.dbus (zero-libc).
+Connects to an accessibility bus either directly by the address
+string returned by org.a11y.Bus.GetAddress, or by doing that
+session-bus lookup itself. Application discovery probes buses'
+unique names for /org/a11y/atspi/accessible/root objects whose
+GetRole is APPLICATION (75), the same direct probing libatspi
+falls back to when no registry cache is available. Typed helpers
+cover Accessible, Action, Component, Text, EditableText, Value
+reads and the Cache.GetItems bulk query. Event signals received
+while waiting for replies are stashed for wait_event/has_event. */
+
+pub fn sig_event_client() -> String { r"siiva{sv}" }
+
+pub const CLIENT_TIMEOUT_MS: U64 = 5000u64
+
+pub struct AtspiRef {
+  pub bus: String
+  pub path: String
+}
+
+pub struct AtspiActionInfo {
+  pub name: String
+  pub description: String
+  pub keybinding: String
+}
+
+pub struct AtspiCacheItemInfo {
+  pub self_ref: AtspiRef
+  pub app: AtspiRef
+  pub parent: AtspiRef
+  pub index_in_parent: I32
+  pub child_count: I32
+  pub children: List[AtspiRef]
+  pub interfaces: List[String]
+  pub name: String
+  pub role: U32
+  pub description: String
+  pub states: List[U32]
+}
+
+pub struct AtspiEvent {
+  pub sender: String
+  pub path: String
+  pub iface: String
+  pub member: String
+  pub detail: String
+  pub detail1: I32
+  pub detail2: I32
+}
+
+pub struct AtspiClient {
+  pub conn: DbusConnection
+  pub session: DbusConnection
+  pub has_session: Bool
+  pub bus_address: String
+  pub unique_name: String
+  pub events: List[AtspiEvent]
+}
+
+fn connect_parsed_client(ref p: ParsedAddress) io fails IoError -> DbusConnection {
+  if p.abstract {
+    DbusConnection.connect_abstract(p.value)?
+  } else {
+    DbusConnection.connect(p.value)?
+  }
+}
+
+fn parse_event(ref msg: DbusMessage) -> AtspiEvent {
+  var detail = ""
+  var d1 = 0i32
+  var d2 = 0i32
+  var r = DbusReader.new(msg.body, msg.endian)
+  match r {
+    .ok(br) {
+      var br2 = br
+      match (inout br2).read_string() {
+        .ok(s) { detail = s }
+        .err(_) {}
+      }
+      match (inout br2).read_i32() {
+        .ok(v) { d1 = v }
+        .err(_) {}
+      }
+      match (inout br2).read_i32() {
+        .ok(v2) { d2 = v2 }
+        .err(_) {}
+      }
+    }
+    .err(_) {}
+  }
+  AtspiEvent(sender: msg.sender, path: msg.path, iface: msg.iface, member: msg.member, detail: detail, detail1: d1, detail2: d2)
+}
+
+fn check_reply(ref msg: DbusMessage) fails IoError -> Unit {
+  if msg.msg_type == DBUS_TYPE_ERROR {
+    var message = ""
+    var r = DbusReader.new(msg.body, msg.endian)
+    match r {
+      .ok(br) {
+        var br2 = br
+        match (inout br2).read_string() {
+          .ok(s) { message = s }
+          .err(_) {}
+        }
+      }
+      .err(_) {}
+    }
+    fail IoError(code: 5, message: "atspi client: " + msg.error_name + ": " + message)
+  }
+}
+
+impl AtspiClient {
+  pub fn connect_address(address: String) io fails IoError -> AtspiClient {
+    let parsed = parse_dbus_address(address)
+    if !parsed.ok {
+      fail IoError(code: 22, message: "atspi client: cannot parse accessibility bus address")
+    }
+    var conn = connect_parsed_client(ref parsed)?
+    let unique = (inout conn).hello()?
+    var dummy = connect_parsed_client(ref parsed)?
+    (inout dummy).close()
+    AtspiClient(
+      conn: conn, session: dummy, has_session: false,
+      bus_address: address, unique_name: unique, events: List.empty()
+    )
+  }
+
+  pub fn connect_via_session(session_override: String) io fails IoError -> AtspiClient {
+    var session_addr = session_override
+    if session_addr.len() == 0usize {
+      match var_opt("DBUS_SESSION_BUS_ADDRESS") {
+        .some(s) { session_addr = s }
+        .none {
+          fail IoError(code: 2, message: "atspi client: DBUS_SESSION_BUS_ADDRESS is not set")
+        }
+      }
+    }
+    let sparsed = parse_dbus_address(session_addr)
+    if !sparsed.ok {
+      fail IoError(code: 22, message: "atspi client: cannot parse session bus address")
+    }
+    var session_conn = connect_parsed_client(ref sparsed)?
+    let _sn = (inout session_conn).hello()?
+    let ser = (inout session_conn).alloc_serial()
+    var req = DbusMessage.method_call(ATSPI_BUS_NAME, ATSPI_BUS_PATH, ATSPI_BUS_NAME, "GetAddress", ser)
+    req.signature = ""
+    (inout session_conn).send_message(req)?
+    var bus_addr = ""
+    var got = false
+    for _i in 0usize..64usize {
+      let msg = (inout session_conn).recv_message()?
+      if msg.msg_type == DBUS_TYPE_METHOD_RETURN && msg.reply_serial == ser {
+        var br = DbusReader.new(msg.body, msg.endian)?
+        bus_addr = (inout br).read_string()?
+        got = true
+        break
+      }
+      if msg.msg_type == DBUS_TYPE_ERROR && msg.reply_serial == ser {
+        fail IoError(code: 5, message: "atspi client: org.a11y.Bus.GetAddress failed")
+      }
+    }
+    if !got {
+      fail IoError(code: 22, message: "atspi client: no GetAddress reply")
+    }
+    let parsed = parse_dbus_address(bus_addr)
+    if !parsed.ok {
+      fail IoError(code: 22, message: "atspi client: cannot parse accessibility bus address")
+    }
+    var conn = connect_parsed_client(ref parsed)?
+    let unique = (inout conn).hello()?
+    AtspiClient(
+      conn: conn, session: session_conn, has_session: true,
+      bus_address: bus_addr, unique_name: unique, events: List.empty()
+    )
+  }
+
+  pub fn close(inout self) io -> Unit {
+    (inout self.conn).close()
+    (inout self.session).close()
+  }
+
+  pub fn add_event_matches(inout self) io fails IoError -> Unit {
+    (inout self.conn).add_match("type='signal',interface='org.a11y.atspi.Event.Object'")?
+    (inout self.conn).add_match("type='signal',interface='org.a11y.atspi.Event.Focus'")?
+    (inout self.conn).add_match("type='signal',interface='org.a11y.atspi.Cache'")?
+  }
+
+  pub fn clear_events(inout self) -> Unit {
+    self.events = List.empty()
+  }
+
+  pub fn has_event(ref self, member: String) -> Bool {
+    var i = 0usize
+    while i < self.events.len() {
+      if self.events[i].member == member { return true }
+      i += 1usize
+    }
+    false
+  }
+
+  pub fn count_events(ref self, member: String) -> I32 {
+    var n = 0i32
+    var i = 0usize
+    while i < self.events.len() {
+      if self.events[i].member == member { n += 1i32 }
+      i += 1usize
+    }
+    n
+  }
+
+  pub fn wait_event(inout self, member: String, timeout_ms: U64) io fails IoError -> Bool {
+    if self.has_event(member) { return true }
+    let deadline = monotonic_ms() + timeout_ms
+    loop {
+      if self.has_event(member) { return true }
+      if monotonic_ms() >= deadline { return false }
+      var ready = self.conn.recv_pos < self.conn.recv_buf.len()
+      if !ready {
+        let rev = poll_fd(self.conn.stream.fd, POLLIN, 100i32)?
+        if rev != 0u16 { ready = true }
+      }
+      if ready {
+        let msg = (inout self.conn).recv_message()?
+        if msg.msg_type == DBUS_TYPE_SIGNAL {
+          self.events.push(parse_event(ref msg))
+        }
+      }
+    }
+  }
+
+  fn stash(ref msg: DbusMessage, inout events: List[AtspiEvent]) -> Unit {
+    events.push(parse_event(ref msg))
+  }
+
+  fn wait_reply(inout self, serial: U32) io fails IoError -> DbusMessage {
+    let deadline = monotonic_ms() + CLIENT_TIMEOUT_MS
+    loop {
+      var ready = self.conn.recv_pos < self.conn.recv_buf.len()
+      if !ready {
+        let rev = poll_fd(self.conn.stream.fd, POLLIN, 100i32)?
+        if rev != 0u16 { ready = true }
+      }
+      if ready {
+        let msg = (inout self.conn).recv_message()?
+        if msg.msg_type == DBUS_TYPE_SIGNAL {
+          AtspiClient.stash(ref msg, inout self.events)
+          continue
+        }
+        if (msg.msg_type == DBUS_TYPE_METHOD_RETURN || msg.msg_type == DBUS_TYPE_ERROR) && msg.reply_serial == serial {
+          return msg
+        }
+        if msg.msg_type == DBUS_TYPE_METHOD_CALL {
+          var err = DbusMessage.error(msg.serial, "org.freedesktop.DBus.Error.UnknownMethod", msg.sender, (inout self.conn).alloc_serial())
+          match self.conn.send_message(err) {
+            .ok(_) {}
+            .err(_) {}
+          }
+          continue
+        }
+      }
+      if monotonic_ms() >= deadline {
+        fail IoError(code: 110, message: "atspi client: timed out waiting for reply serial {serial}")
+      }
+    }
+  }
+
+  pub fn call(inout self, dest: String, path: String, iface: String, member: String, sig: String, body: Bytes) io fails IoError -> DbusMessage {
+    let ser = (inout self.conn).alloc_serial()
+    var req = DbusMessage.method_call(dest, path, iface, member, ser)
+    req.signature = sig
+    req.body = body
+    self.conn.send_message(req)?
+    let rep = (inout self).wait_reply(ser)?
+    rep
+  }
+
+  fn call_checked(inout self, dest: String, path: String, iface: String, member: String, sig: String, body: Bytes) io fails IoError -> DbusMessage {
+    let rep = (inout self).call(dest, path, iface, member, sig, body)?
+    check_reply(ref rep)?
+    rep
+  }
+
+  pub fn list_names(inout self) io fails IoError -> List[String] {
+    let rep = (inout self).call_checked("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let bounds = (inout r).read_array_bounds(4usize)?
+    var out: List[String] = List.empty()
+    while r.pos < bounds.1 {
+      out.push((inout r).read_string()?)
+    }
+    out
+  }
+
+  pub fn get_role(inout self, dest: String, path: String) io fails IoError -> U32 {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Accessible", "GetRole", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_u32()?
+  }
+
+  pub fn get_role_name(inout self, dest: String, path: String) io fails IoError -> String {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Accessible", "GetRoleName", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_string()?
+  }
+
+  pub fn get_property_string(inout self, dest: String, path: String, iface: String, prop: String) io fails IoError -> String {
+    var w = DbusWriter.new()
+    (inout w).write_string(iface)?
+    (inout w).write_string(prop)?
+    let rep = (inout self).call_checked(dest, path, "org.freedesktop.DBus.Properties", "Get", "ss", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let vsig = (inout r).read_variant_sig()?
+    if vsig != "s" {
+      fail IoError(code: 22, message: "atspi client: property " + prop + " is not a string (got " + vsig + ")")
+    }
+    (inout r).read_string()?
+  }
+
+  pub fn get_name(inout self, dest: String, path: String) io fails IoError -> String {
+    (inout self).get_property_string(dest, path, "org.a11y.atspi.Accessible", "Name")?
+  }
+
+  pub fn get_description(inout self, dest: String, path: String) io fails IoError -> String {
+    (inout self).get_property_string(dest, path, "org.a11y.atspi.Accessible", "Description")?
+  }
+
+  pub fn get_parent(inout self, dest: String, path: String) io fails IoError -> AtspiRef {
+    var w = DbusWriter.new()
+    (inout w).write_string("org.a11y.atspi.Accessible")?
+    (inout w).write_string("Parent")?
+    let rep = (inout self).call_checked(dest, path, "org.freedesktop.DBus.Properties", "Get", "ss", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let vsig = (inout r).read_variant_sig()?
+    if vsig != "(so)" {
+      fail IoError(code: 22, message: "atspi client: Parent property is not (so)")
+    }
+    (inout r).align(8usize)?
+    let bus = (inout r).read_string()?
+    let p = (inout r).read_object_path()?
+    AtspiRef(bus: bus, path: p)
+  }
+
+  pub fn get_child_count_prop(inout self, dest: String, path: String) io fails IoError -> I32 {
+    var w = DbusWriter.new()
+    (inout w).write_string("org.a11y.atspi.Accessible")?
+    (inout w).write_string("ChildCount")?
+    let rep = (inout self).call_checked(dest, path, "org.freedesktop.DBus.Properties", "Get", "ss", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let vsig = (inout r).read_variant_sig()?
+    if vsig != "i" {
+      fail IoError(code: 22, message: "atspi client: ChildCount property is not i")
+    }
+    (inout r).read_i32()?
+  }
+
+  pub fn get_children(inout self, dest: String, path: String) io fails IoError -> List[AtspiRef] {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Accessible", "GetChildren", "", Bytes.empty())?
+    parse_ref_array(rep.body, rep.endian)?
+  }
+
+  pub fn get_child_at_index(inout self, dest: String, path: String, index: I32) io fails IoError -> AtspiRef {
+    var w = DbusWriter.new()
+    (inout w).write_i32(index)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Accessible", "GetChildAtIndex", "i", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).align(8usize)?
+    let bus = (inout r).read_string()?
+    let p = (inout r).read_object_path()?
+    AtspiRef(bus: bus, path: p)
+  }
+
+  pub fn get_index_in_parent(inout self, dest: String, path: String) io fails IoError -> I32 {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Accessible", "GetIndexInParent", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_i32()?
+  }
+
+  pub fn get_state(inout self, dest: String, path: String) io fails IoError -> List[U32] {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Accessible", "GetState", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let bounds = (inout r).read_array_bounds(4usize)?
+    var out: List[U32] = List.empty()
+    while r.pos < bounds.1 {
+      out.push((inout r).read_u32()?)
+    }
+    if out.len() != 2usize { fail IoError(code: 22, message: "atspi: invalid state bitmask") }
+    states_from_words(out)
+  }
+
+  pub fn state_has(states: List[U32], code: U32) -> Bool {
+    var i = 0usize
+    while i < states.len() {
+      if states[i] == code { return true }
+      i += 1usize
+    }
+    false
+  }
+
+  pub fn get_interfaces(inout self, dest: String, path: String) io fails IoError -> List[String] {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Accessible", "GetInterfaces", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let bounds = (inout r).read_array_bounds(4usize)?
+    var out: List[String] = List.empty()
+    while r.pos < bounds.1 {
+      out.push((inout r).read_string()?)
+    }
+    out
+  }
+
+  pub fn get_application(inout self, dest: String, path: String) io fails IoError -> AtspiRef {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Accessible", "GetApplication", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).align(8usize)?
+    let bus = (inout r).read_string()?
+    let p = (inout r).read_object_path()?
+    AtspiRef(bus: bus, path: p)
+  }
+
+  pub fn get_extents(inout self, dest: String, path: String, coord_type: U32) io fails IoError -> Extents {
+    var w = DbusWriter.new()
+    (inout w).write_u32(coord_type)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Component", "GetExtents", "u", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).align(8usize)?
+    let x = (inout r).read_i32()?
+    let y = (inout r).read_i32()?
+    let ww = (inout r).read_i32()?
+    let hh = (inout r).read_i32()?
+    Extents(x: x, y: y, w: ww, h: hh)
+  }
+
+  pub fn get_position(inout self, dest: String, path: String, coord_type: U32) io fails IoError -> (I32, I32) {
+    var w = DbusWriter.new()
+    (inout w).write_u32(coord_type)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Component", "GetPosition", "u", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let x = (inout r).read_i32()?
+    let y = (inout r).read_i32()?
+    (x, y)
+  }
+
+  pub fn get_size(inout self, dest: String, path: String) io fails IoError -> (I32, I32) {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Component", "GetSize", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let ww = (inout r).read_i32()?
+    let hh = (inout r).read_i32()?
+    (ww, hh)
+  }
+
+  pub fn contains(inout self, dest: String, path: String, x: I32, y: I32, coord_type: U32) io fails IoError -> Bool {
+    var w = DbusWriter.new()
+    (inout w).write_i32(x)
+    (inout w).write_i32(y)
+    (inout w).write_u32(coord_type)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Component", "Contains", "iiu", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_bool()?
+  }
+
+  pub fn grab_focus(inout self, dest: String, path: String) io fails IoError -> Bool {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Component", "GrabFocus", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_bool()?
+  }
+
+  pub fn get_accessible_at_point(inout self, dest: String, path: String, x: I32, y: I32, coord_type: U32) io fails IoError -> AtspiRef {
+    var w = DbusWriter.new()
+    (inout w).write_i32(x)
+    (inout w).write_i32(y)
+    (inout w).write_u32(coord_type)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Component", "GetAccessibleAtPoint", "iiu", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).align(8usize)?
+    let bus = (inout r).read_string()?
+    let p = (inout r).read_object_path()?
+    AtspiRef(bus: bus, path: p)
+  }
+
+  pub fn get_n_actions(inout self, dest: String, path: String) io fails IoError -> I32 {
+    var w = DbusWriter.new()
+    (inout w).write_string("org.a11y.atspi.Action")?
+    (inout w).write_string("NActions")?
+    let rep = (inout self).call_checked(dest, path, "org.freedesktop.DBus.Properties", "Get", "ss", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let vsig = (inout r).read_variant_sig()?
+    if vsig != "i" {
+      fail IoError(code: 22, message: "atspi client: NActions property is not i")
+    }
+    (inout r).read_i32()?
+  }
+
+  pub fn get_action_name(inout self, dest: String, path: String, index: I32) io fails IoError -> String {
+    var w = DbusWriter.new()
+    (inout w).write_i32(index)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Action", "GetName", "i", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_string()?
+  }
+
+  pub fn get_action_description(inout self, dest: String, path: String, index: I32) io fails IoError -> String {
+    var w = DbusWriter.new()
+    (inout w).write_i32(index)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Action", "GetDescription", "i", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_string()?
+  }
+
+  pub fn get_actions(inout self, dest: String, path: String) io fails IoError -> List[AtspiActionInfo] {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Action", "GetActions", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let bounds = (inout r).read_array_bounds(8usize)?
+    var out: List[AtspiActionInfo] = List.empty()
+    while r.pos < bounds.1 {
+      (inout r).align(8usize)?
+      let name = (inout r).read_string()?
+      let desc = (inout r).read_string()?
+      let kb = (inout r).read_string()?
+      out.push(AtspiActionInfo(name: name, description: desc, keybinding: kb))
+    }
+    out
+  }
+
+  pub fn do_action(inout self, dest: String, path: String, index: I32) io fails IoError -> Bool {
+    var w = DbusWriter.new()
+    (inout w).write_i32(index)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Action", "DoAction", "i", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_bool()?
+  }
+
+  pub fn get_text(inout self, dest: String, path: String, start: I32, end: I32) io fails IoError -> String {
+    var w = DbusWriter.new()
+    (inout w).write_i32(start)
+    (inout w).write_i32(end)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Text", "GetText", "ii", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_string()?
+  }
+
+  pub fn get_character_count(inout self, dest: String, path: String) io fails IoError -> I32 {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Text", "GetCharacterCount", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_i32()?
+  }
+
+  pub fn get_caret_offset(inout self, dest: String, path: String) io fails IoError -> I32 {
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Text", "GetCaretOffset", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_i32()?
+  }
+
+  pub fn set_caret_offset(inout self, dest: String, path: String, offset: I32) io fails IoError -> Bool {
+    var w = DbusWriter.new()
+    (inout w).write_i32(offset)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Text", "SetCaretOffset", "i", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_bool()?
+  }
+
+  pub fn get_character_at_offset(inout self, dest: String, path: String, offset: I32) io fails IoError -> I32 {
+    var w = DbusWriter.new()
+    (inout w).write_i32(offset)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Text", "GetCharacterAtOffset", "i", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_i32()?
+  }
+
+  pub fn get_string_at_offset(inout self, dest: String, path: String, offset: I32, granularity: U32) io fails IoError -> (String, I32, I32) {
+    var w = DbusWriter.new()
+    (inout w).write_i32(offset)
+    (inout w).write_u32(granularity)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.Text", "GetStringAtOffset", "iu", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let s = (inout r).read_string()?
+    let start = (inout r).read_i32()?
+    let end = (inout r).read_i32()?
+    (s, start, end)
+  }
+
+  pub fn set_text_contents(inout self, dest: String, path: String, contents: String) io fails IoError -> Bool {
+    var w = DbusWriter.new()
+    (inout w).write_string(contents)?
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.EditableText", "SetTextContents", "s", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_bool()?
+  }
+
+  pub fn insert_text(inout self, dest: String, path: String, pos: I32, text: String) io fails IoError -> Bool {
+    var w = DbusWriter.new()
+    (inout w).write_i32(pos)
+    (inout w).write_string(text)?
+    (inout w).write_i32(to_i32(text.len()))
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.EditableText", "InsertText", "isi", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_bool()?
+  }
+
+  pub fn delete_text(inout self, dest: String, path: String, start: I32, end: I32) io fails IoError -> Bool {
+    var w = DbusWriter.new()
+    (inout w).write_i32(start)
+    (inout w).write_i32(end)
+    let rep = (inout self).call_checked(dest, path, "org.a11y.atspi.EditableText", "DeleteText", "ii", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_bool()?
+  }
+
+  pub fn get_current_value(inout self, dest: String, path: String) io fails IoError -> F64 {
+    var w = DbusWriter.new()
+    (inout w).write_string("org.a11y.atspi.Value")?
+    (inout w).write_string("CurrentValue")?
+    let rep = (inout self).call_checked(dest, path, "org.freedesktop.DBus.Properties", "Get", "ss", w.data)?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let vsig = (inout r).read_variant_sig()?
+    if vsig != "d" {
+      fail IoError(code: 22, message: "atspi client: CurrentValue property is not d")
+    }
+    (inout r).read_f64()?
+  }
+
+  pub fn set_current_value(inout self, dest: String, path: String, value: F64) io fails IoError -> Unit {
+    var w = DbusWriter.new()
+    (inout w).write_string("org.a11y.atspi.Value")?
+    (inout w).write_string("CurrentValue")?
+    (inout w).write_variant_sig("d")?
+    (inout w).write_f64(value)
+    let _rep = (inout self).call_checked(dest, path, "org.freedesktop.DBus.Properties", "Set", "ssv", w.data)?
+  }
+
+  pub fn cache_items(inout self, dest: String) io fails IoError -> List[AtspiCacheItemInfo] {
+    let rep = (inout self).call_checked(dest, "/org/a11y/atspi/cache", "org.a11y.atspi.Cache", "GetItems", "", Bytes.empty())?
+    /* Both cache wire formats exist in the wild: version 2 replies carry
+    (index i, child_count i), version 1 (Qt and older registryd) carry
+    a children a(so) array. Select on the reply signature. */
+    var old_format = false
+    match rep.signature.index_of("a(so)") {
+      .some(_off) { old_format = true }
+      .none {}
+    }
+    var r = DbusReader.new(rep.body, rep.endian)?
+    let bounds = (inout r).read_array_bounds(8usize)?
+    var out: List[AtspiCacheItemInfo] = List.empty()
+    while r.pos < bounds.1 {
+      (inout r).align(8usize)?
+      let self_ref = read_one_ref(inout r)?
+      let app = read_one_ref(inout r)?
+      let parent = read_one_ref(inout r)?
+      var index_in_parent = -1i32
+      var child_count = 0i32
+      var children: List[AtspiRef] = List.empty()
+      if old_format {
+        children = read_ref_array_at(inout r)?
+        child_count = to_i32(children.len())
+      } else {
+        index_in_parent = (inout r).read_i32()?
+        child_count = (inout r).read_i32()?
+      }
+      let ifaces = read_string_array(inout r)?
+      let name = (inout r).read_string()?
+      let role = (inout r).read_u32()?
+      let description = (inout r).read_string()?
+      let words = read_u32_array(inout r)?
+      if words.len() != 2usize { fail IoError(code: 22, message: "atspi: invalid cached state bitmask") }
+      let states = states_from_words(words)
+      out.push(AtspiCacheItemInfo(
+          self_ref: self_ref, app: app, parent: parent,
+          index_in_parent: index_in_parent, child_count: child_count,
+          children: children,
+          interfaces: ifaces, name: name, role: role,
+          description: description, states: states
+      ))
+    }
+    out
+  }
+
+  pub fn introspect(inout self, dest: String, path: String) io fails IoError -> String {
+    let rep = (inout self).call_checked(dest, path, "org.freedesktop.DBus.Introspectable", "Introspect", "", Bytes.empty())?
+    var r = DbusReader.new(rep.body, rep.endian)?
+    (inout r).read_string()?
+  }
+
+  /* Probe every unique bus name for an application root. When
+  name_hint is non-empty only an application whose Accessible.Name
+  matches is returned. */
+  pub fn find_application(inout self, name_hint: String) io fails IoError -> Option[AtspiRef] {
+    let names = (inout self).list_names()?
+    var i = 0usize
+    while i < names.len() {
+      let candidate = names[i]
+      if candidate.len() > 0usize && candidate.byte_at(0usize) == 58u8 {
+        match (inout self).get_role(candidate, ATSPI_ROOT_PATH) {
+          .ok(code) {
+            if code == 75u32 {
+              if name_hint.len() == 0usize {
+                return Option.some(AtspiRef(bus: candidate, path: ATSPI_ROOT_PATH))
+              }
+              match (inout self).get_name(candidate, ATSPI_ROOT_PATH) {
+                .ok(nm) {
+                  if nm == name_hint {
+                    return Option.some(AtspiRef(bus: candidate, path: ATSPI_ROOT_PATH))
+                  }
+                }
+                .err(_) {}
+              }
+            }
+          }
+          .err(_) {}
+        }
+      }
+      i += 1usize
+    }
+    Option.none
+  }
+
+  pub fn list_applications(inout self) io fails IoError -> List[AtspiRef] {
+    var out: List[AtspiRef] = List.empty()
+    let names = (inout self).list_names()?
+    var i = 0usize
+    while i < names.len() {
+      let candidate = names[i]
+      if candidate.len() > 0usize && candidate.byte_at(0usize) == 58u8 {
+        match (inout self).get_role(candidate, ATSPI_ROOT_PATH) {
+          .ok(code) {
+            if code == 75u32 {
+              out.push(AtspiRef(bus: candidate, path: ATSPI_ROOT_PATH))
+            }
+          }
+          .err(_) {}
+        }
+      }
+      i += 1usize
+    }
+    out
+  }
+
+  pub fn registry_name() -> String { ATSPI_REGISTRY_NAME }
+}
+
+fn read_one_ref(inout r: DbusReader) fails IoError -> AtspiRef {
+  (inout r).align(8usize)?
+  let bus = (inout r).read_string()?
+  let p = (inout r).read_object_path()?
+  AtspiRef(bus: bus, path: p)
+}
+
+fn read_string_array(inout r: DbusReader) fails IoError -> List[String] {
+  let bounds = (inout r).read_array_bounds(4usize)?
+  var out: List[String] = List.empty()
+  while r.pos < bounds.1 {
+    out.push((inout r).read_string()?)
+  }
+  out
+}
+
+fn read_u32_array(inout r: DbusReader) fails IoError -> List[U32] {
+  let bounds = (inout r).read_array_bounds(4usize)?
+  var out: List[U32] = List.empty()
+  while r.pos < bounds.1 {
+    out.push((inout r).read_u32()?)
+  }
+  out
+}
+
+fn read_ref_array_at(inout r: DbusReader) fails IoError -> List[AtspiRef] {
+  let bounds = (inout r).read_array_bounds(8usize)?
+  var out: List[AtspiRef] = List.empty()
+  while r.pos < bounds.1 {
+    out.push(read_one_ref(inout r)?)
+  }
+  out
+}
+
+fn parse_ref_array(body: Bytes, endian: U8) fails IoError -> List[AtspiRef] {
+  var r = DbusReader.new(body, endian)?
+  let bounds = (inout r).read_array_bounds(8usize)?
+  var out: List[AtspiRef] = List.empty()
+  while r.pos < bounds.1 {
+    out.push(read_one_ref(inout r)?)
+  }
+  out
+}

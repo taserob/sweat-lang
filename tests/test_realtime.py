@@ -353,6 +353,59 @@ def main():
 
     expect_clean_run("rt_positive", POSITIVE, "3 1 62 true true true true 1 2")
     expect_clean_run("rt_std_dsp_audio", STD_DSP_AUDIO, "true 64 9 9 true 1")
+
+    # Structural equality calls element Eq methods through the recorded
+    # plan, even though the binary node has no callee symbol of its own.
+    expect_e1901("rt_structural_eq_alloc", """struct A {
+  s: String
+}
+impl Eq for A {
+  fn eq(ref self, ref o: A) -> Bool {
+    let x = "a" + "b"
+    self.s == o.s && x.len() == 2usize
+  }
+}
+@realtime
+fn check(ref a: [A; 1], ref b: [A; 1]) -> Bool {
+  a == b
+}
+fn main() -> Unit {
+}
+""", "reaches `A.eq`, which concatenates strings", "(via `check` -> `A.eq`)")
+    expect_e1901("rt_structural_eq_tuple_alloc", """struct A {
+  s: String
+}
+impl Eq for A {
+  fn eq(ref self, ref o: A) -> Bool {
+    let x = "a" + "b"
+    self.s == o.s && x.len() == 2usize
+  }
+}
+@realtime
+fn check(ref a: (A, Int), ref b: (A, Int)) -> Bool {
+  a == b
+}
+fn main() -> Unit {
+}
+""", "reaches `A.eq`, which concatenates strings", "(via `check` -> `A.eq`)")
+    expect_clean_run("rt_structural_eq_pure", """struct V {
+  x: Int
+  y: Int
+}
+impl Eq for V {
+  fn eq(ref self, ref o: V) -> Bool {
+    self.x == o.x && self.y == o.y
+  }
+}
+@realtime
+fn check(ref a: [V; 1], ref b: [V; 1]) -> Bool {
+  a == b
+}
+fn main() {
+  assert check([V(x: 1, y: 2)], [V(x: 1, y: 2)])
+  assert !check([V(x: 1, y: 2)], [V(x: 1, y: 3)])
+}
+""", "")
     expect_e1901("rt_std_dsp_list_block", """use std.dsp (Biquad, apply_gain)
 
 @realtime

@@ -1497,6 +1497,7 @@ impl AudioBlock {
 pub struct AudioStream {
   pub pcm: Pcm
   ring: ByteRing
+  queue: FrameRing
   ctl: String
   handle: RawPtr
   running: Bool
@@ -1524,6 +1525,30 @@ fn au_no_callback(b: AudioBlock) -> Bool {
   false
 }
 
+/* Adopts a caller-supplied FrameRing as a ring-mode stream's queue.
+   The ring storage is shared with the caller's FrameRing copy (the same
+   ByteRing copy pattern start() already uses to hand the ring to the
+   audio thread), so an @realtime DSP thread can be the other side.
+   On mismatch both handles are consumed (the PCM is closed by its Drop)
+   and None is returned; nothing is allocated before validation passes. */
+fn au_stream_adopt(pcm: Pcm, queue: FrameRing, mode: Int) io -> Option[AudioStream] {
+  let cfg = pcm.config
+  if cfg.channels < 1 || cfg.channels > 256 { return Option.none }
+  let fb = cfg.frame_bytes()
+  if fb <= 0 || queue.cfg.format != cfg.format || queue.cfg.channels != cfg.channels || queue.cfg.rate != cfg.rate {
+    return Option.none
+  }
+  var want = cfg.buffer_frames
+  if want < cfg.period_frames {
+    want = cfg.period_frames
+  }
+  if want < 1 || to_usize(want) > queue.ring.capacity() / to_usize(fb) {
+    return Option.none
+  }
+  let nul = unsafe { ptr_from_int(0usize) }
+  Option.some(AudioStream(pcm: pcm, ring: queue.ring, queue: queue, ctl: au_new_ctl(), handle: nul, running: false, mode: mode, cb: au_no_callback, rt_priority: 0, rt_lock: false))
+}
+
 fn au_new_ctl() -> String {
   unsafe {
     let p = heap_alloc(AU_CTL_SIZE)
@@ -1544,13 +1569,17 @@ impl AudioStream {
     let want = if ring_frames < pcm.config.buffer_frames { pcm.config.buffer_frames } else { ring_frames }
     let cap = au_pow2_at_least(to_usize(want) * fb)
     let nul = unsafe { ptr_from_int(0usize) }
-    AudioStream(pcm: pcm, ring: ByteRing.new(cap), ctl: au_new_ctl(), handle: nul, running: false, mode: AU_MODE_PLAY_RING, cb: au_no_callback, rt_priority: 0, rt_lock: false)
+    let ring = ByteRing.new(cap)
+    let queue = FrameRing(cfg: pcm.config, ring: ring)
+    AudioStream(pcm: pcm, ring: queue.ring, queue: queue, ctl: au_new_ctl(), handle: nul, running: false, mode: AU_MODE_PLAY_RING, cb: au_no_callback, rt_priority: 0, rt_lock: false)
   }
 
   /// Playback where `cb` renders each period on the audio thread.
   pub fn with_callback(pcm: Pcm, cb: fn(AudioBlock) -> Bool) -> AudioStream {
     let nul = unsafe { ptr_from_int(0usize) }
-    AudioStream(pcm: pcm, ring: ByteRing.new(2usize), ctl: au_new_ctl(), handle: nul, running: false, mode: AU_MODE_PLAY_CB, cb: cb, rt_priority: 0, rt_lock: false)
+    let ring = ByteRing.new(2usize)
+    let queue = FrameRing(cfg: pcm.config, ring: ring)
+    AudioStream(pcm: pcm, ring: queue.ring, queue: queue, ctl: au_new_ctl(), handle: nul, running: false, mode: AU_MODE_PLAY_CB, cb: cb, rt_priority: 0, rt_lock: false)
   }
 
   /// Capture into an SPSC ring of at least `ring_frames` frames; drain it with pop_*.
@@ -1559,7 +1588,40 @@ impl AudioStream {
     let want = if ring_frames < pcm.config.buffer_frames { pcm.config.buffer_frames } else { ring_frames }
     let cap = au_pow2_at_least(to_usize(want) * fb)
     let nul = unsafe { ptr_from_int(0usize) }
-    AudioStream(pcm: pcm, ring: ByteRing.new(cap), ctl: au_new_ctl(), handle: nul, running: false, mode: AU_MODE_CAPTURE, cb: au_no_callback, rt_priority: 0, rt_lock: false)
+    let ring = ByteRing.new(cap)
+    let queue = FrameRing(cfg: pcm.config, ring: ring)
+    AudioStream(pcm: pcm, ring: queue.ring, queue: queue, ctl: au_new_ctl(), handle: nul, running: false, mode: AU_MODE_CAPTURE, cb: au_no_callback, rt_priority: 0, rt_lock: false)
+  }
+
+  /* Ring-mode playback whose queue is the caller's FrameRing (for example
+     DuplexBridge.playback): the audio thread consumes exactly what the
+     holder produces with FrameRing.push_from/push_bytes_from, including
+     from an @realtime DSP thread. Returns None (consuming both handles; the
+     io effect covers closing the PCM on that path) when the queue config differs from the PCM config or the queue holds
+     fewer than the device buffer's frames. */
+  pub fn playback_with_queue(pcm: Pcm, queue: FrameRing) io -> Option[AudioStream] {
+    au_stream_adopt(pcm, queue, AU_MODE_PLAY_RING)
+  }
+
+  /* Ring-mode capture whose queue is the caller's FrameRing (for example
+     DuplexBridge.capture): the audio thread produces exactly what the
+     holder consumes with FrameRing.pop_into/pop_bytes_into, including
+     from an @realtime DSP thread. Returns None (consuming both handles; the
+     io effect covers closing the PCM on that path) when the queue config differs from the PCM config or the queue holds
+     fewer than the device buffer's frames. */
+  pub fn capture_with_queue(pcm: Pcm, queue: FrameRing) io -> Option[AudioStream] {
+    au_stream_adopt(pcm, queue, AU_MODE_CAPTURE)
+  }
+
+  /* The FrameRing backing this stream. Copies share the ring storage with
+     the stream, so the holder is the DSP side of the SPSC pair while the
+     audio thread is the other side. In callback mode the queue is an
+     unused dummy; use playback_with_queue/capture_with_queue (or the
+     queue() of a ring-mode stream) for duplex processing. Keep the
+     returned queue alive while the stream runs, and stop the stream
+     before dropping it. */
+  pub fn queue(ref self) -> FrameRing {
+    self.queue
   }
 
   pub fn config(ref self) -> AudioConfig {
@@ -1646,19 +1708,18 @@ impl AudioStream {
     let free_frames = self.ring.writable() / fbytes
     let n = if avail_frames < free_frames { avail_frames } else { free_frames }
     let chunk = 4096usize / fbytes
-    let tmp = unsafe { heap_alloc(4096usize) }
+    var tmp: [U8; 4096] = [0u8; 4096]
     var f: USize = 0usize
     while f < n {
       let k = if n - f < chunk { n - f } else { chunk }
       var i: USize = 0usize
       while i < k * ch {
-        unsafe { au_store_sample(tmp, i * sb, fmt, samples[start + f * ch + i]) }
+        unsafe { au_store_sample(addr_of(tmp[0usize]), i * sb, fmt, samples[start + f * ch + i]) }
         i += 1usize
       }
-      let _ = unsafe { self.ring.write_raw(tmp, k * fbytes) }
+      let _ = unsafe { self.ring.write_raw(addr_of(tmp[0usize]), k * fbytes) }
       f += k
     }
-    unsafe { heap_free(tmp) }
     n * ch
   }
 
@@ -1675,19 +1736,20 @@ impl AudioStream {
     let fb = to_usize(self.pcm.config.frame_bytes())
     let avail = self.ring.readable() / fb
     let n = if to_usize(max_frames) < avail { to_usize(max_frames) } else { avail }
-    let tmp = unsafe { heap_alloc(256usize) }
+    var tmp: [U8; 256] = [0u8; 256]
     var left = n * fb
     while left > 0usize {
       let k = if left < 256usize { left } else { 256usize }
-      let got = unsafe { self.ring.read_raw(tmp, k) }
+      let got = unsafe { self.ring.read_raw(addr_of(tmp[0usize]), k) }
       if got == 0usize {
         break
       }
       left -= got
     }
-    unsafe {
-      au_zero(tmp, 256usize)
-      heap_free(tmp)
+    var zi: USize = 0usize
+    while zi < 256usize {
+      tmp[zi] = 0u8
+      zi += 1usize
     }
     to_int(n)
   }
@@ -2419,6 +2481,393 @@ pub fn wav_write_file(path: String, ref w: Wav) io fails IoError -> Unit {
 "###)
 }
 
+fn append_audio_duplex(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
+  bbuf_lit(inout a, inout b, r###"
+/* =========================================================================
+   FrameRing / DuplexBridge — preallocated SPSC frame queues for live
+   capture + playback ("duplex") processing on an @realtime DSP thread.
+
+   Why a separate handle type: AudioStream has an io Drop (it stops its
+   audio thread), so an AudioStream value cannot appear in an @realtime
+   signature — the checker rightly follows that Drop. FrameRing and
+   DuplexBridge deliberately have no Drop: they are values naming ring
+   storage allocated up front by FrameRing.new/DuplexBridge.new (setup
+   code, which may allocate) and shared by copy with the streams that
+   adopt them (AudioStream.capture_with_queue/playback_with_queue, or
+   AudioStream.queue()). The realtime methods below never allocate,
+   never lock and never syscall: they copy bounded chunks through a
+   fixed stack scratch and the lock-free ByteRing raw paths, convert
+   samples with the same au_load_sample/au_store_sample rules as the
+   device paths, and return partial counts instead of ever blocking.
+
+   SPSC discipline (one producer, one consumer per queue):
+   * capture queue: the capture audio thread produces (via an adopted
+     capture stream), the DSP thread consumes with pop_into/take_capture.
+   * playback queue: the DSP thread produces with push_from/put_playback,
+     the playback audio thread consumes (via an adopted playback stream).
+   Bridge counters (underruns/padded/overruns/processed) are plain fields
+   touched only by the single DSP thread through inout DuplexBridge.
+
+   Safety: no RawPtr and no AudioBlock ever cross this API. Buffers are
+   caller-owned fixed arrays, so there is no period-buffer pointer that
+   could go stale after a callback returns and no way for safe code to
+   fabricate a queue: FrameRing fields are private, construction goes
+   through the validating FrameRing.new, and stream adoption revalidates
+   format/channels/rate and capacity against the negotiated PCM config.
+   Keep a bridge/queue alive while its streams run; stop the streams
+   before dropping it.
+   ========================================================================= */
+
+/// Samples in one fixed-size @realtime block buffer ([F32; DUPLEX_BLOCK_SAMPLES]).
+pub const DUPLEX_BLOCK_SAMPLES: USize = 2048usize
+/// Bytes in one fixed-size @realtime byte buffer ([U8; DUPLEX_SCRATCH_BYTES]).
+pub const DUPLEX_SCRATCH_BYTES: USize = 8192usize
+
+/// One preallocated SPSC queue of interleaved frames in an AudioConfig
+/// device format. Allocation happens only in new(); every method below
+/// is @realtime (bounded, non-blocking, allocation-free).
+pub struct FrameRing {
+  cfg: AudioConfig
+  ring: ByteRing
+}
+
+impl FrameRing {
+  /// Allocates a queue holding at least `ring_frames` whole frames.
+  /// Returns None for an unsupported format, channels outside 1..=256,
+  /// a non-positive rate or ring size, or a ring over the 16 MiB cap.
+  pub fn new(cfg: AudioConfig, ring_frames: Int) -> Option[FrameRing] {
+    if cfg.channels < 1 || cfg.channels > 256 { return Option.none }
+    let fb = cfg.frame_bytes()
+    if fb <= 0 || cfg.rate < 1 || ring_frames < 1 {
+      return Option.none
+    }
+    if ring_frames > 16777216 / fb {
+      return Option.none
+    }
+    let cap = au_pow2_at_least(to_usize(ring_frames) * to_usize(fb))
+    Option.some(FrameRing(cfg: cfg, ring: ByteRing.new(cap)))
+  }
+
+  /// The validated configuration this queue converts frames with.
+  @realtime
+  pub fn config(ref self) -> AudioConfig {
+    self.cfg
+  }
+
+  /// Frames that still fit (producer side).
+  @realtime
+  pub fn writable_frames(ref self) -> Int {
+    let fb = self.cfg.frame_bytes()
+    if fb <= 0 {
+      return 0
+    }
+    to_int(self.ring.writable()) / fb
+  }
+
+  /// Frames queued now (consumer side).
+  @realtime
+  pub fn readable_frames(ref self) -> Int {
+    let fb = self.cfg.frame_bytes()
+    if fb <= 0 {
+      return 0
+    }
+    to_int(self.ring.readable()) / fb
+  }
+
+  /// Whole-frame capacity of the queue.
+  @realtime
+  pub fn capacity_frames(ref self) -> Int {
+    let fb = self.cfg.frame_bytes()
+    if fb <= 0 {
+      return 0
+    }
+    to_int(self.ring.capacity()) / fb
+  }
+
+  /// Non-blocking consumer: converts up to `frames` queued frames to F32
+  /// samples in dst[0..n*channels] and returns n (0 when empty). Samples
+  /// past n are left untouched, so the caller decides how to pad (see
+  /// DuplexBridge.take_capture). `frames` is clamped to the dst capacity.
+  @realtime
+  pub fn pop_into(ref self, inout dst: [F32; DUPLEX_BLOCK_SAMPLES], frames: Int) -> Int {
+    let ch = self.cfg.channels
+    let fb = self.cfg.frame_bytes()
+    if ch < 1 || fb < 1 || frames < 1 {
+      return 0
+    }
+    let sb = audio_format_bytes(self.cfg.format)
+    if sb < 1 {
+      return 0
+    }
+    let cap_frames = to_int(DUPLEX_BLOCK_SAMPLES) / ch
+    var want = frames
+    if want > cap_frames {
+      want = cap_frames
+    }
+    let avail = self.readable_frames()
+    if want > avail {
+      want = avail
+    }
+    if want < 1 {
+      return 0
+    }
+    var scratch: [U8; DUPLEX_SCRATCH_BYTES] = [0u8; DUPLEX_SCRATCH_BYTES]
+    let chunk_frames = to_int(DUPLEX_SCRATCH_BYTES) / fb
+    var done = 0
+    while done < want {
+      var k = want - done
+      if k > chunk_frames {
+        k = chunk_frames
+      }
+      let got = unsafe { self.ring.read_raw(addr_of(scratch[0usize]), to_usize(k * fb)) }
+      if got == 0usize {
+        break
+      }
+      let gframes = to_int(got) / fb
+      var i = 0
+      while i < gframes * ch {
+        let v = unsafe { au_load_sample(addr_of(scratch[0usize]), to_usize(i * sb), self.cfg.format) }
+        dst[to_usize(done * ch + i)] = v
+        i += 1
+      }
+      done += gframes
+      if gframes < k {
+        break
+      }
+    }
+    done
+  }
+
+  /// Non-blocking producer: converts `frames` frames starting at sample
+  /// `start * channels` in src to the device format and queues as many
+  /// whole frames as fit, returning the count queued (0 when full).
+  /// Partial queues apply to the leading frames; retry the remainder
+  /// with an advanced `start`. Out-of-range requests are clamped/zero.
+  @realtime
+  pub fn push_from(ref self, ref src: [F32; DUPLEX_BLOCK_SAMPLES], start: Int, frames: Int) -> Int {
+    let ch = self.cfg.channels
+    let fb = self.cfg.frame_bytes()
+    if ch < 1 || fb < 1 || frames < 1 || start < 0 {
+      return 0
+    }
+    let sb = audio_format_bytes(self.cfg.format)
+    if sb < 1 {
+      return 0
+    }
+    let cap_frames = to_int(DUPLEX_BLOCK_SAMPLES) / ch
+    if start >= cap_frames {
+      return 0
+    }
+    var want = frames
+    if want > cap_frames - start {
+      want = cap_frames - start
+    }
+    let free = self.writable_frames()
+    if want > free {
+      want = free
+    }
+    if want < 1 {
+      return 0
+    }
+    var scratch: [U8; DUPLEX_SCRATCH_BYTES] = [0u8; DUPLEX_SCRATCH_BYTES]
+    let chunk_frames = to_int(DUPLEX_SCRATCH_BYTES) / fb
+    var done = 0
+    while done < want {
+      var k = want - done
+      if k > chunk_frames {
+        k = chunk_frames
+      }
+      var i = 0
+      while i < k * ch {
+        unsafe { au_store_sample(addr_of(scratch[0usize]), to_usize(i * sb), self.cfg.format, src[to_usize((start + done) * ch + i)]) }
+        i += 1
+      }
+      let put = unsafe { self.ring.write_raw(addr_of(scratch[0usize]), to_usize(k * fb)) }
+      if put == 0usize {
+        break
+      }
+      let pframes = to_int(put) / fb
+      done += pframes
+      if pframes < k {
+        break
+      }
+    }
+    done
+  }
+
+  /// Non-blocking consumer for device-format bytes: copies whole frames
+  /// (at most `max_bytes`, floored to a frame multiple) into dst and
+  /// returns the byte count (0 when empty). Producers must queue whole
+  /// frames; a racing partial frame is floored, not retained.
+  @realtime
+  pub fn pop_bytes_into(ref self, inout dst: [U8; DUPLEX_SCRATCH_BYTES], max_bytes: Int) -> Int {
+    let fb = self.cfg.frame_bytes()
+    if fb < 1 || max_bytes < 1 {
+      return 0
+    }
+    var want = max_bytes
+    let capb = to_int(DUPLEX_SCRATCH_BYTES)
+    if want > capb {
+      want = capb
+    }
+    want = want - want % fb
+    let avail = to_int(self.ring.readable())
+    if want > avail {
+      want = avail - avail % fb
+    }
+    if want < 1 {
+      return 0
+    }
+    let raw = unsafe { self.ring.read_raw(addr_of(dst[0usize]), to_usize(want)) }
+    let got = to_int(raw)
+    got - got % fb
+  }
+
+  /// Non-blocking producer for device-format bytes: queues whole frames
+  /// from src[start..start+nbytes] (floored to a frame multiple) as far
+  /// as they fit and returns the byte count queued (0 when full).
+  @realtime
+  pub fn push_bytes_from(ref self, ref src: [U8; DUPLEX_SCRATCH_BYTES], start: Int, nbytes: Int) -> Int {
+    let fb = self.cfg.frame_bytes()
+    if fb < 1 || start < 0 || nbytes < 1 {
+      return 0
+    }
+    let capb = to_int(DUPLEX_SCRATCH_BYTES)
+    if start >= capb {
+      return 0
+    }
+    var want = nbytes
+    if want > capb - start {
+      want = capb - start
+    }
+    want = want - want % fb
+    let free = to_int(self.ring.writable())
+    if want > free {
+      want = free - free % fb
+    }
+    if want < 1 {
+      return 0
+    }
+    let raw = unsafe { self.ring.write_raw(ptr_off(addr_of(src[0usize]), to_usize(start)), to_usize(want)) }
+    let put = to_int(raw)
+    put - put % fb
+  }
+}
+
+/// A matched capture+playback queue pair with DSP-thread counters.
+/// Build the device streams with AudioStream.capture_with_queue /
+/// playback_with_queue (or a stream's queue()), then run the DSP loop
+/// over the bridge in @realtime code; see docs/AUDIO_PERFORMANCE.md.
+pub struct DuplexBridge {
+  /// Capture side: capture thread produces, the DSP thread consumes.
+  pub capture: FrameRing
+  /// Playback side: the DSP thread produces, playback thread consumes.
+  pub playback: FrameRing
+  /// DSP steps that found fewer capture frames than requested.
+  pub underruns: Int
+  /// Frames zero-filled because capture was short (silence padding).
+  pub padded: Int
+  /// Frames dropped because playback had no room.
+  pub overruns: Int
+  /// Frames successfully queued for playback.
+  pub processed: Int
+}
+
+impl DuplexBridge {
+  /// Allocates both queues at `ring_frames` frames each (setup; allocates).
+  /// Returns None under the same conditions as FrameRing.new.
+  pub fn new(cfg: AudioConfig, ring_frames: Int) -> Option[DuplexBridge] {
+    match FrameRing.new(cfg, ring_frames) {
+      .some(cap) {
+        match FrameRing.new(cfg, ring_frames) {
+          .some(play) { Option.some(DuplexBridge(capture: cap, playback: play, underruns: 0, padded: 0, overruns: 0, processed: 0)) }
+          .none { Option.none }
+        }
+      }
+      .none { Option.none }
+    }
+  }
+
+  /// Frames waiting in the capture queue.
+  @realtime
+  pub fn readable_frames(ref self) -> Int {
+    self.capture.readable_frames()
+  }
+
+  /// Free frames in the playback queue.
+  @realtime
+  pub fn writable_frames(ref self) -> Int {
+    self.playback.writable_frames()
+  }
+
+  /// Non-blocking DSP consumer: pops up to `frames` capture frames into
+  /// dst, zero-fills the shortfall, and accounts it in underruns/padded.
+  /// Returns the frames actually captured (dst[0..frames] is always
+  /// valid afterwards, for the clamped frame count). Process dst in
+  /// place, then hand it to put_playback.
+  @realtime
+  pub fn take_capture(inout self, inout dst: [F32; DUPLEX_BLOCK_SAMPLES], frames: Int) -> Int {
+    let ch = self.capture.cfg.channels
+    if ch < 1 || frames < 1 {
+      return 0
+    }
+    let cap_frames = to_int(DUPLEX_BLOCK_SAMPLES) / ch
+    var want = frames
+    if want > cap_frames {
+      want = cap_frames
+    }
+    let got = self.capture.pop_into(inout dst, want)
+    if got < want {
+      self.underruns += 1
+      self.padded += want - got
+      var i = got * ch
+      let end = want * ch
+      while i < end {
+        dst[to_usize(i)] = 0.0f32
+        i += 1
+      }
+    }
+    got
+  }
+
+  /// Non-blocking DSP producer: queues `frames` frames from sample
+  /// `start * channels` of src, accounting any shortfall in overruns
+  /// and queued frames in processed. Returns the frames queued.
+  @realtime
+  pub fn put_playback(inout self, ref src: [F32; DUPLEX_BLOCK_SAMPLES], start: Int, frames: Int) -> Int {
+    let ch = self.playback.cfg.channels
+    if ch < 1 || frames < 1 || start < 0 {
+      return 0
+    }
+    let cap_frames = to_int(DUPLEX_BLOCK_SAMPLES) / ch
+    var want = frames
+    if start >= cap_frames {
+      want = 0
+    } else if want > cap_frames - start {
+      want = cap_frames - start
+    }
+    let queued = self.playback.push_from(src, start, want)
+    if queued < want {
+      self.overruns += want - queued
+    }
+    self.processed += queued
+    queued
+  }
+
+  /// Identity duplex step (monitoring/passthrough): capture one block
+  /// into buf (zero-padding any shortfall) and queue the same block for
+  /// playback, keeping the two clocks matched. Returns frames queued.
+  /// For real DSP, call take_capture, process buf in place, then
+  /// put_playback instead.
+  @realtime
+  pub fn pump(inout self, inout buf: [F32; DUPLEX_BLOCK_SAMPLES], frames: Int) -> Int {
+    let _got = self.take_capture(inout buf, frames)
+    self.put_playback(buf, 0, frames)
+  }
+}
+"###)
+}
+
 fn append_audio_rt(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
   bbuf_lit(inout a, inout b, r###"
 /* =========================================================================
@@ -2553,6 +3002,7 @@ pub fn stdlib_audio_src(inout a: Arena) unsafe -> Str {
   append_audio_1(inout a, inout b)
   append_audio_2(inout a, inout b)
   append_audio_3(inout a, inout b)
+  append_audio_duplex(inout a, inout b)
   append_audio_rt(inout a, inout b)
   append_audio_4(inout a, inout b)
   append_audio_5(inout a, inout b)

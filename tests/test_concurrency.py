@@ -130,6 +130,19 @@ def check_reduction(compiler, exe, source, widths, qemu):
         assert output == reference, (source, flags, target, output, reference)
 
 
+PARMAP_CHECKSUM = 10931240023520374078
+
+
+def parallel_maps(compiler, path):
+    """One and four workers must reproduce scalar chunk outputs exactly."""
+    exe = path / "parmap"
+    build(compiler, "parmap.swt", exe, "--release", "--strip")
+    expected = {key: PARMAP_CHECKSUM for key in ("scalar", "par1", "par4")}
+    for extra in ([], ["--swap"]):
+        out = subprocess.check_output([exe, *extra], timeout=60, text=True)
+        checked_times(out, expected)
+
+
 def invalid_ranges(compiler, path):
     source = path / "invalid_range.swt"
     exe = path / "invalid_range"
@@ -228,6 +241,7 @@ def main():
         invalid_sends(args.compiler, path)
         invalid_ranges(args.compiler, path)
         reductions(args.compiler, path)
+        parallel_maps(args.compiler, path)
         if args.instrumented:
             instrumented(args.compiler, path)
         if args.billions:

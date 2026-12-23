@@ -13,15 +13,21 @@ pub fn stdlib_caps_src(inout a: Arena) unsafe -> Str {
 @deny(unused_must_use)
 module std.caps
 
-use std.rt (wrapping_sub, wrapping_mul)
+use std.rt (wrapping_sub, wrapping_mul, to_int, to_usize)
 use std.time (now_unix_ms, monotonic_ns, sleep_ns)
 use std.log (LOG_DEBUG, LOG_INFO, LOG_WARN, LOG_ERROR, format_record)
-use std.io (eprintln)
+use std.io (eprintln, BufReader, BufWriter)
 use std.fs (read_bounded, atomic_write_bytes)
 use std.core (caps_random_u64)
 
 /// Default byte cap used by `with_real_fs` when delegating to `std.fs.read_bounded` (64 MiB).
 pub const DEFAULT_MAX_READ_BYTES: USize = 67108864usize
+
+/// Default byte cap for one environment value returned by `with_real_environment` (64 KiB).
+pub const DEFAULT_MAX_ENV_VALUE_BYTES: USize = 65536usize
+
+/// Default byte cap for one `Console` write performed by `with_real_console` (1 MiB).
+pub const DEFAULT_MAX_CONSOLE_WRITE_BYTES: USize = 1048576usize
 
 /* ---- Capability Effects ---- */
 
@@ -49,6 +55,99 @@ pub effect Logger {
 pub effect FileSystem {
   fn read_bytes(path: String) -> Result[Bytes, String]
   fn write_bytes(path: String, data: Bytes) -> Result[Unit, String]
+}
+
+/// Environment lookup failure. `invalid_name` covers an empty name and a
+/// name containing NUL or `=`; `too_large` reports that the value exceeded
+/// the handler's byte limit (the value itself is never returned); `failed`
+/// is for test-injected failures in the fake handler.
+@derive(Debug, Eq)
+pub enum EnvError {
+  invalid_name
+  too_large(name: String, limit: USize)
+  failed(message: String)
+}
+
+/// Read-only environment-variable capability: a single named lookup.
+///
+/// There is deliberately no enumeration and no way to set, unset or scrub
+/// variables: code holding only `Environment` cannot discover which other
+/// variables exist, and the production handler delegates to `std.env.var_opt`.
+pub effect Environment {
+  fn lookup(name: String) -> Result[Option[String], EnvError]
+}
+
+/// Console failure. `invalid_limit` is a `read_stdin` limit of zero;
+/// `too_large` reports a write payload over the handler's byte limit (in
+/// which case nothing was written); `os` carries the operating-system
+/// error code and message from the real handler; `failed` is for
+/// test-injected failures in the fake handler.
+@derive(Debug, Eq)
+pub enum ConsoleError {
+  invalid_limit
+  too_large(limit: USize)
+  os(code: Int, message: String)
+  failed(message: String)
+}
+
+/// Standard-stream capability, kept separate from `Environment` and from
+/// any broad `io`/`FileSystem` capability.
+///
+/// `read_stdin(max_bytes)` returns the next chunk of at most `max_bytes`
+/// bytes: an empty result is EOF, a short chunk is ordinary stream
+/// behaviour, and input is never silently truncated by the limit (call
+/// again to continue). `max_bytes == 0` is `ConsoleError.invalid_limit`.
+/// `write_stdout` / `write_stderr` write the whole payload or fail; on
+/// success they return the number of bytes written. The production
+/// handler is installed with `with_real_console` (or
+/// `with_real_console_bounded` for a write limit), the deterministic
+/// `with_fake_console` for tests. Documentation and a verified example:
+/// `docs/PROCESS_CAPS.md`.
+pub effect Console {
+  fn read_stdin(max_bytes: USize) -> Result[Bytes, ConsoleError]
+  fn write_stdout(data: Bytes) -> Result[USize, ConsoleError]
+  fn write_stderr(data: Bytes) -> Result[USize, ConsoleError]
+}
+
+/* ---- Phased durable storage (SWT-044) ---- */
+
+/// The separate steps of a durable replacement. Keeping them distinct is
+/// the point: a failure while `writing` or `syncing_file` leaves the old
+/// destination untouched, a failure at `publishing` means the rename never
+/// happened, and a failure at `syncing_dir` means publication already
+/// happened in the live view but its directory entry may not survive a
+/// restart. See `with_replay_storage` and `docs/STORAGE_REPLAY.md`.
+@derive(Debug, Eq)
+pub enum StoragePhase {
+  writing
+  syncing_file
+  publishing
+  syncing_dir
+  reading
+  removing
+}
+
+/// Typed storage failure. `short_write` is not a generic failure: the
+/// handler accepted `written` of `expected` bytes (a prefix is live) and
+/// the caller must not sync or publish that prefix as if it were whole.
+@derive(Debug, Eq)
+pub enum StorageError {
+  not_found(path: String)
+  short_write(written: USize, expected: USize)
+  failed(phase: StoragePhase, message: String)
+}
+
+/// Phased file storage capability. Unlike `FileSystem.write_bytes` (one
+/// coarse crash-atomic replace in production), each step is performed and
+/// reported separately, so tests can stop or fail between data write,
+/// file sync, publication (rename) and directory sync.
+pub effect Storage {
+  fn read_file(path: String) -> Result[Bytes, StorageError]
+  fn write_file(path: String, data: Bytes) -> Result[USize, StorageError]
+  fn sync_file(path: String) -> Result[Unit, StorageError]
+  fn publish_file(tmp_path: String, path: String) -> Result[Unit, StorageError]
+  fn sync_dir(dir_path: String) -> Result[Unit, StorageError]
+  fn remove_file(path: String) -> Result[Unit, StorageError]
 }
 
 /* ---- Capability Convenience Helpers ---- */
@@ -90,6 +189,47 @@ pub fn log_warn(msg: String) Logger -> Unit {
 /// Emits an `"ERROR"` message through the `Logger` effect.
 pub fn log_error(msg: String) Logger -> Unit {
   perform Logger.log("ERROR", msg)
+}
+
+/// Whether `name` can identify an environment variable: nonempty and
+/// free of NUL and `=`, matching `std.env` name rules.
+fn env_name_valid(name: String) -> Bool {
+  if name.is_empty() {
+    return false
+  }
+  var i: USize = 0usize
+  while i < name.len() {
+    let b = name.byte_at(i)
+    if b == 0u8 || b == 61u8 {
+      return false
+    }
+    i += 1usize
+  }
+  true
+}
+
+/// Looks up `name`, returning `fallback` when it is unset (an empty but
+/// set value is returned as-is). Errors are propagated unchanged.
+pub fn env_or(name: String, fallback: String) Environment -> Result[String, EnvError] {
+  match perform Environment.lookup(name) {
+    .ok(found) {
+      match found {
+        .some(v) { Result.ok(v) }
+        .none { Result.ok(fallback) }
+      }
+    }
+    .err(e) { Result.err(e) }
+  }
+}
+
+/// Writes `text` plus a trailing newline to stdout through `Console`.
+pub fn console_write_stdout_line(text: String) Console -> Result[USize, ConsoleError] {
+  perform Console.write_stdout((text + "\n").as_bytes())
+}
+
+/// Writes `text` plus a trailing newline to stderr through `Console`.
+pub fn console_write_stderr_line(text: String) Console -> Result[USize, ConsoleError] {
+  perform Console.write_stderr((text + "\n").as_bytes())
 }
 
 /* ---- Mock State Types ---- */
@@ -225,6 +365,554 @@ impl MemoryFs {
   }
 }
 
+/* ---- Deterministic fake environment & console ---- */
+
+struct FakeEnvState {
+  vars: Map[String, String]
+  max_value_bytes: USize
+  lookups: List[String]
+  fail_armed: Bool
+}
+
+/// Deterministic in-memory `Environment` for tests, installed with
+/// `with_fake_environment`. `set` only seeds fixtures (it validates the
+/// name but not the length); the value byte limit is enforced on lookup,
+/// exactly where the production handler enforces it. Every lookup is
+/// recorded in `lookups()` so identical scenarios replay identically.
+pub struct FakeEnv {
+  state: Box[FakeEnvState]
+}
+
+impl FakeEnv {
+  /// Creates an empty fake environment with the default value limit.
+  pub fn new() -> FakeEnv {
+    FakeEnv.bounded(DEFAULT_MAX_ENV_VALUE_BYTES)
+  }
+  /// Creates an empty fake environment rejecting values over
+  /// `max_value_bytes` at lookup time.
+  pub fn bounded(max_value_bytes: USize) -> FakeEnv {
+    let m: Map[String, String] = Map.empty()
+    let xs: List[String] = List.empty()
+    FakeEnv(state: Box.new(FakeEnvState(vars: m, max_value_bytes: max_value_bytes, lookups: xs, fail_armed: false)))
+  }
+  /// Seeds `name` = `value` (replacing any previous value).
+  pub fn set(ref self, name: String, value: String) -> Result[Unit, EnvError] {
+    if !env_name_valid(name) {
+      return Result.err(EnvError.invalid_name)
+    }
+    var st = self.state.get()
+    st.vars.set(name, value)
+    self.state.set(st)
+    Result.ok(())
+  }
+  /// Removes `name`, returning whether it was present.
+  pub fn remove(ref self, name: String) -> Bool {
+    var st = self.state.get()
+    let prev = st.vars.remove(name)
+    self.state.set(st)
+    prev.is_some()
+  }
+  /// Reads `name` directly, without recording a lookup or applying limits.
+  pub fn peek(ref self, name: String) -> Option[String] {
+    self.state.get().vars.get(name)
+  }
+  /// Arms a one-shot failure: the next valid lookup returns
+  /// `EnvError.failed("injected failure")` and consumes the fault.
+  pub fn fail_next_lookup(ref self) -> Unit {
+    var st = self.state.get()
+    st.fail_armed = true
+    self.state.set(st)
+  }
+  /// Deterministic record of every lookup attempted, in order.
+  pub fn lookups(ref self) -> List[String] { self.state.get().lookups }
+  fn op_lookup(ref self, name: String) -> Result[Option[String], EnvError] {
+    var st = self.state.get()
+    st.lookups.push("lookup:{name}")
+    self.state.set(st)
+    if !env_name_valid(name) {
+      return Result.err(EnvError.invalid_name)
+    }
+    if st.fail_armed {
+      st.fail_armed = false
+      self.state.set(st)
+      return Result.err(EnvError.failed(message: "injected failure"))
+    }
+    match st.vars.get(name) {
+      .some(v) {
+        if v.len() > st.max_value_bytes {
+          Result.err(EnvError.too_large(name: name, limit: st.max_value_bytes))
+        } else {
+          Result.ok(Option.some(v))
+        }
+      }
+      .none { Result.ok(Option.none) }
+    }
+  }
+}
+
+struct FakeConsoleState {
+  stdin_data: Bytes
+  stdin_pos: USize
+  stdout_data: Bytes
+  stderr_data: Bytes
+  max_write_bytes: USize
+  trace: List[String]
+  fail_op: String
+}
+
+/// Deterministic in-memory `Console` for tests, installed with
+/// `with_fake_console`. Stdin is the byte string given at construction,
+/// consumed chunk by chunk; stdout and stderr are captured separately
+/// (never interleaved). Writes over `max_write_bytes` fail with
+/// `ConsoleError.too_large` and append nothing. `fail_next(op)` arms a
+/// one-shot `ConsoleError.failed` for the next matching operation
+/// (`"read_stdin"`, `"write_stdout"` or `"write_stderr"`). Every operation
+/// is recorded in `trace()`, so identical scenarios replay identically.
+pub struct FakeConsole {
+  state: Box[FakeConsoleState]
+}
+
+impl FakeConsole {
+  /// Creates a fake console over `stdin_data` with the default write limit.
+  pub fn new(stdin_data: Bytes) -> FakeConsole {
+    FakeConsole.bounded(stdin_data, DEFAULT_MAX_CONSOLE_WRITE_BYTES)
+  }
+  /// Creates a fake console over `stdin_data` rejecting write payloads
+  /// over `max_write_bytes`.
+  pub fn bounded(stdin_data: Bytes, max_write_bytes: USize) -> FakeConsole {
+    let out = Bytes.empty()
+    let err = Bytes.empty()
+    let xs: List[String] = List.empty()
+    FakeConsole(state: Box.new(FakeConsoleState(
+      stdin_data: stdin_data,
+      stdin_pos: 0usize,
+      stdout_data: out,
+      stderr_data: err,
+      max_write_bytes: max_write_bytes,
+      trace: xs,
+      fail_op: ""
+    )))
+  }
+  /// Bytes written to stdout so far.
+  pub fn stdout_bytes(ref self) -> Bytes { self.state.get().stdout_data }
+  /// Bytes written to stderr so far.
+  pub fn stderr_bytes(ref self) -> Bytes { self.state.get().stderr_data }
+  /// Bytes of stdin not yet consumed.
+  pub fn stdin_remaining(ref self) -> USize {
+    let st = self.state.get()
+    st.stdin_data.len() - st.stdin_pos
+  }
+  /// Deterministic record of every operation attempted, in order.
+  pub fn trace(ref self) -> List[String] { self.state.get().trace }
+  /// Arms a one-shot failure for the next operation named `op`.
+  pub fn fail_next(ref self, op: String) -> Unit {
+    var st = self.state.get()
+    st.fail_op = op
+    self.state.set(st)
+  }
+  fn record(ref self, line: String) -> Unit {
+    var st = self.state.get()
+    st.trace.push(line)
+    self.state.set(st)
+  }
+  fn take_failure(ref self, op: String) -> Bool {
+    var st = self.state.get()
+    if st.fail_op == op {
+      st.fail_op = ""
+      self.state.set(st)
+      return true
+    }
+    false
+  }
+  fn op_read(ref self, max_bytes: USize) -> Result[Bytes, ConsoleError] {
+    self.record("read_stdin:{max_bytes}")
+    if max_bytes == 0usize {
+      return Result.err(ConsoleError.invalid_limit)
+    }
+    if self.take_failure("read_stdin") {
+      return Result.err(ConsoleError.failed(message: "injected failure"))
+    }
+    let st = self.state.get()
+    let remaining = st.stdin_data.len() - st.stdin_pos
+    let n = if remaining < max_bytes { remaining } else { max_bytes }
+    var out: Bytes = Bytes.empty()
+    var i: USize = st.stdin_pos
+    while i < st.stdin_pos + n {
+      out.push(st.stdin_data[i])
+      i += 1usize
+    }
+    var st2 = self.state.get()
+    st2.stdin_pos += n
+    self.state.set(st2)
+    Result.ok(out)
+  }
+  fn op_write(ref self, op: String, ref data: Bytes) -> Result[USize, ConsoleError] {
+    self.record("{op}:{data.len()}")
+    let limit = self.state.get().max_write_bytes
+    if data.len() > limit {
+      return Result.err(ConsoleError.too_large(limit: limit))
+    }
+    if self.take_failure(op) {
+      return Result.err(ConsoleError.failed(message: "injected failure"))
+    }
+    var st = self.state.get()
+    var sink: Bytes = Bytes.empty()
+    if op == "write_stdout" {
+      sink = st.stdout_data
+    } else {
+      sink = st.stderr_data
+    }
+    var i: USize = 0usize
+    while i < data.len() {
+      sink.push(data[i])
+      i += 1usize
+    }
+    if op == "write_stdout" {
+      st.stdout_data = sink
+    } else {
+      st.stderr_data = sink
+    }
+    self.state.set(st)
+    Result.ok(data.len())
+  }
+  fn op_write_stdout(ref self, data: Bytes) -> Result[USize, ConsoleError] {
+    self.op_write("write_stdout", data)
+  }
+  fn op_write_stderr(ref self, data: Bytes) -> Result[USize, ConsoleError] {
+    self.op_write("write_stderr", data)
+  }
+}
+
+/* ---- Deterministic replay filesystem ---- */
+
+struct ReplayEntry {
+  path: String
+  live: Bytes
+  durable: Bytes
+  has_durable: Bool
+  name_synced: Bool
+}
+
+struct ReplaySnap {
+  dir: String
+  path: String
+  data: Bytes
+  has_data: Bool
+}
+
+/// Parent directory spelling: everything before the last `/`, `"/"` for a
+/// root-level name, or `"."` when there is no slash.
+fn storage_parent(path: String) -> String {
+  var slash: Int = -1
+  var i: USize = 0usize
+  while i < path.len() {
+    if path.byte_at(i) == 47u8 {
+      slash = to_int(i)
+    }
+    i += 1usize
+  }
+  if slash < 0 {
+    return "."
+  }
+  if slash == 0 {
+    return "/"
+  }
+  path.slice(0usize, to_usize(slash))
+}
+
+struct ReplayState {
+  entries: List[ReplayEntry]
+  snapshot: List[ReplaySnap]
+  trace: List[String]
+  fail_armed: Bool
+  fail_phase: StoragePhase
+  short_armed: Bool
+  short_limit: USize
+}
+
+fn replay_find(ref xs: List[ReplayEntry], ref path: String) -> Int {
+  var i: USize = 0usize
+  while i < xs.len() {
+    if xs[i].path == path { return to_int(i) }
+    i += 1usize
+  }
+  -1
+}
+
+/// Deterministic, restart-aware model of phased storage.
+///
+/// Two durability layers are tracked per file, mirroring a real
+/// filesystem: file data becomes durable only at `sync_file`, and a
+/// directory name (creation, rename or removal) becomes durable only at
+/// `sync_dir` of its parent. `restart()` discards live state down to the
+/// last directory snapshot: unsynced data of a synced name falls back to
+/// its last synced bytes, a published-but-not-directory-synced rename
+/// reverts (to the previous destination, or to absence for a new file),
+/// and unsynced removals reappear. Faults are armed for exactly one
+/// matching operation: `fail_next(phase)` fails the next operation at
+/// that phase, and `short_write_next(n)` makes the next `write_file`
+/// accept only an `n`-byte prefix and report `StorageError.short_write`.
+/// Every operation appends to a deterministic `trace()`, so the same
+/// scenario built twice replays byte-identical traces and outcomes.
+pub struct ReplayFs {
+  state: Box[ReplayState]
+}
+
+impl ReplayFs {
+  /// Creates an empty replay filesystem with no armed faults.
+  pub fn new() -> ReplayFs {
+    let st = ReplayState(
+      entries: List.empty(),
+      snapshot: List.empty(),
+      trace: List.empty(),
+      fail_armed: false,
+      fail_phase: StoragePhase.writing,
+      short_armed: false,
+      short_limit: 0usize
+    )
+    ReplayFs(state: Box.new(st))
+  }
+  fn record(ref self, line: String) -> Unit {
+    var st = self.state.get()
+    st.trace.push(line)
+    self.state.set(st)
+  }
+  fn take_failure(ref self, phase: StoragePhase) -> Bool {
+    var st = self.state.get()
+    if st.fail_armed && st.fail_phase == phase {
+      st.fail_armed = false
+      self.state.set(st)
+      return true
+    }
+    false
+  }
+  fn upsert(ref self, entry: ReplayEntry) -> Unit {
+    var st = self.state.get()
+    let at = replay_find(st.entries, entry.path)
+    if at >= 0 {
+      st.entries[to_usize(at)] = entry
+    } else {
+      st.entries.push(entry)
+    }
+    self.state.set(st)
+  }
+  fn drop_entry(ref self, path: String) -> Unit {
+    var st = self.state.get()
+    var xs: List[ReplayEntry] = List.empty()
+    var i: USize = 0usize
+    while i < st.entries.len() {
+      if st.entries[i].path != path {
+        xs.push(st.entries[i])
+      }
+      i += 1usize
+    }
+    st.entries = xs
+    self.state.set(st)
+  }
+  /// Records the durable snapshot for `path`, replacing any previous one.
+  fn snap_set(ref self, path: String, data: Bytes, has_data: Bool) -> Unit {
+    var st = self.state.get()
+    var replaced = false
+    var i: USize = 0usize
+    while i < st.snapshot.len() {
+      if st.snapshot[i].path == path {
+        st.snapshot[i] = ReplaySnap(dir: storage_parent(path), path: path, data: data, has_data: has_data)
+        replaced = true
+      }
+      i += 1usize
+    }
+    if !replaced {
+      st.snapshot.push(ReplaySnap(dir: storage_parent(path), path: path, data: data, has_data: has_data))
+    }
+    self.state.set(st)
+  }
+  /// Stores `data` as the live bytes of `path`, keeping any synced state.
+  fn store_live(ref self, path: String, data: Bytes) -> Unit {
+    let at = replay_find(self.state.get().entries, path)
+    if at >= 0 {
+      var cur = self.state.get().entries[to_usize(at)]
+      cur.live = data
+      self.upsert(cur)
+    } else {
+      self.upsert(ReplayEntry(path: path, live: data, durable: Bytes.empty(), has_durable: false, name_synced: false))
+    }
+  }
+  /// Seeds a pre-existing durable file: synced data under a synced name,
+  /// as if a previous run had completed `durable_replace` for it.
+  /// Re-seeding a path replaces its previous snapshot entry.
+  pub fn seed_file(ref self, path: String, data: Bytes) -> Unit {
+    self.upsert(ReplayEntry(path: path, live: data, durable: data, has_durable: true, name_synced: true))
+    self.snap_set(path, data, true)
+  }
+  /// Arms a one-shot failure: the next operation at `phase` returns
+  /// `StorageError.failed(phase, "injected failure")` and changes nothing.
+  pub fn fail_next(ref self, phase: StoragePhase) -> Unit {
+    var st = self.state.get()
+    st.fail_armed = true
+    st.fail_phase = phase
+    self.state.set(st)
+  }
+  /// Arms a one-shot short write: the next `write_file` with
+  /// `limit < len(data)` stores only the first `limit` bytes and returns
+  /// `StorageError.short_write`. A limit covering the whole input is not
+  /// a short write and simply succeeds.
+  pub fn short_write_next(ref self, limit: USize) -> Unit {
+    var st = self.state.get()
+    st.short_armed = true
+    st.short_limit = limit
+    self.state.set(st)
+  }
+  /// Simulates a restart/power loss: live state collapses to the last
+  /// directory-synced snapshot, armed faults are cleared, and the trace
+  /// gains a `"restart"` marker (the trace itself survives, like a log).
+  pub fn restart(ref self) -> Unit {
+    var st = self.state.get()
+    var out: List[ReplayEntry] = List.empty()
+    var i: USize = 0usize
+    while i < st.snapshot.len() {
+      let snap = st.snapshot[i]
+      out.push(ReplayEntry(path: snap.path, live: snap.data, durable: snap.data, has_durable: snap.has_data, name_synced: true))
+      i += 1usize
+    }
+    st.entries = out
+    st.fail_armed = false
+    st.short_armed = false
+    st.trace.push("restart")
+    self.state.set(st)
+  }
+  /// Deterministic record of every operation attempted, in order.
+  pub fn trace(ref self) -> List[String] { self.state.get().trace }
+  /// Live (pre-restart) bytes at `path`, without recording a trace entry.
+  pub fn live_bytes(ref self, path: String) -> Option[Bytes] {
+    let xs = self.state.get().entries
+    let at = replay_find(xs, path)
+    if at >= 0 {
+      return Option.some(xs[to_usize(at)].live)
+    }
+    Option.none
+  }
+  fn op_read(ref self, path: String) -> Result[Bytes, StorageError] {
+    self.record("read:{path}")
+    if self.take_failure(StoragePhase.reading) {
+      return Result.err(StorageError.failed(phase: StoragePhase.reading, message: "injected failure"))
+    }
+    match self.live_bytes(path) {
+      .some(bs) { Result.ok(bs) }
+      .none { Result.err(StorageError.not_found(path: path)) }
+    }
+  }
+  fn op_write(ref self, path: String, data: Bytes) -> Result[USize, StorageError] {
+    self.record("write:{path}")
+    if self.take_failure(StoragePhase.writing) {
+      return Result.err(StorageError.failed(phase: StoragePhase.writing, message: "injected failure"))
+    }
+    var st = self.state.get()
+    let short = st.short_armed && st.short_limit < data.len()
+    if st.short_armed {
+      st.short_armed = false
+      self.state.set(st)
+    }
+    if short {
+      let n = st.short_limit
+      var prefix: Bytes = Bytes.empty()
+      var i: USize = 0usize
+      while i < n {
+        prefix.push(data[i])
+        i += 1usize
+      }
+      self.store_live(path, prefix)
+      self.record("short_write:{path}:{n}")
+      return Result.err(StorageError.short_write(written: n, expected: data.len()))
+    }
+    self.store_live(path, data)
+    Result.ok(data.len())
+  }
+  fn op_sync_file(ref self, path: String) -> Result[Unit, StorageError] {
+    self.record("sync_file:{path}")
+    if self.take_failure(StoragePhase.syncing_file) {
+      return Result.err(StorageError.failed(phase: StoragePhase.syncing_file, message: "injected failure"))
+    }
+    let xs = self.state.get().entries
+    let at = replay_find(xs, path)
+    if at < 0 {
+      return Result.err(StorageError.not_found(path: path))
+    }
+    var cur = xs[to_usize(at)]
+    cur.durable = cur.live
+    cur.has_durable = true
+    self.upsert(cur)
+    if cur.name_synced {
+      /* The name is already durable, so the snapshot must track the
+         latest synced bytes: a later unsynced remove or rename-over
+         then restarts to these bytes, not to an older snapshot. */
+      self.snap_set(path, cur.durable, true)
+    }
+    Result.ok(())
+  }
+  fn op_publish(ref self, tmp_path: String, path: String) -> Result[Unit, StorageError] {
+    self.record("publish:{tmp_path}->{path}")
+    if self.take_failure(StoragePhase.publishing) {
+      return Result.err(StorageError.failed(phase: StoragePhase.publishing, message: "injected failure"))
+    }
+    let xs = self.state.get().entries
+    let at = replay_find(xs, tmp_path)
+    if at < 0 {
+      return Result.err(StorageError.not_found(path: tmp_path))
+    }
+    var cur = xs[to_usize(at)]
+    self.drop_entry(tmp_path)
+    self.drop_entry(path)
+    cur.path = path
+    cur.name_synced = false
+    self.upsert(cur)
+    Result.ok(())
+  }
+  fn op_sync_dir(ref self, dir_path: String) -> Result[Unit, StorageError] {
+    self.record("sync_dir:{dir_path}")
+    if self.take_failure(StoragePhase.syncing_dir) {
+      return Result.err(StorageError.failed(phase: StoragePhase.syncing_dir, message: "injected failure"))
+    }
+    var st = self.state.get()
+    /* Only this directory's snapshot is replaced; other directories'
+       snapshots and name flags are untouched. */
+    var snap: List[ReplaySnap] = List.empty()
+    var i: USize = 0usize
+    while i < st.snapshot.len() {
+      if st.snapshot[i].dir != dir_path {
+        snap.push(st.snapshot[i])
+      }
+      i += 1usize
+    }
+    var j: USize = 0usize
+    while j < st.entries.len() {
+      let e = st.entries[j]
+      if storage_parent(e.path) == dir_path {
+        if e.has_durable {
+          snap.push(ReplaySnap(dir: dir_path, path: e.path, data: e.durable, has_data: true))
+        } else {
+          snap.push(ReplaySnap(dir: dir_path, path: e.path, data: Bytes.empty(), has_data: false))
+        }
+        st.entries[j] = ReplayEntry(path: e.path, live: e.live, durable: e.durable, has_durable: e.has_durable, name_synced: true)
+      }
+      j += 1usize
+    }
+    st.snapshot = snap
+    self.state.set(st)
+    Result.ok(())
+  }
+  fn op_remove(ref self, path: String) -> Result[Unit, StorageError] {
+    self.record("remove:{path}")
+    if self.take_failure(StoragePhase.removing) {
+      return Result.err(StorageError.failed(phase: StoragePhase.removing, message: "injected failure"))
+    }
+    if replay_find(self.state.get().entries, path) < 0 {
+      return Result.err(StorageError.not_found(path: path))
+    }
+    self.drop_entry(path)
+    Result.ok(())
+  }
+}
+
 /* ---- Internal Production & PRNG Helpers ---- */
 
 fn xorshift64_star(inout state: U64) -> U64 {
@@ -270,6 +958,72 @@ fn real_write_bytes(path: String, ref data: Bytes) io -> Result[Unit, String] {
   match atomic_write_bytes(path, data) {
     .ok(_) { Result.ok(()) }
     .err(e) { Result.err(e.message) }
+  }
+}
+
+fn real_env_lookup(name: String, max_value_bytes: USize) io -> Result[Option[String], EnvError] {
+  if !env_name_valid(name) {
+    return Result.err(EnvError.invalid_name)
+  }
+  let found = std.env.var_opt(name)
+  match found {
+    .some(v) {
+      if v.len() > max_value_bytes {
+        Result.err(EnvError.too_large(name: name, limit: max_value_bytes))
+      } else {
+        Result.ok(Option.some(v))
+      }
+    }
+    .none { Result.ok(Option.none) }
+  }
+}
+
+/// Staging-block size for one real stdin chunk. Each block is read with a
+/// fresh reader whose staging cap equals the block request, so no byte is
+/// ever buffered past the chunk being returned: a later `read_stdin` call
+/// (with its own fresh reader) still sees the remaining input.
+const STDIN_BLOCK_BYTES: USize = 65536usize
+
+fn real_read_stdin(max_bytes: USize) io -> Result[Bytes, ConsoleError] {
+  if max_bytes == 0usize {
+    return Result.err(ConsoleError.invalid_limit)
+  }
+  var out: Bytes = Bytes.empty()
+  var saw_eof = false
+  while out.len() < max_bytes && !saw_eof {
+    let remaining = max_bytes - out.len()
+    let ask = if remaining < STDIN_BLOCK_BYTES { remaining } else { STDIN_BLOCK_BYTES }
+    var reader = BufReader.with_capacity(0, ask)
+    match reader.read_bytes(ask) {
+      .ok(chunk) {
+        if chunk.is_empty() {
+          saw_eof = true
+        } else {
+          var i: USize = 0usize
+          while i < chunk.len() {
+            out.push(chunk[i])
+            i += 1usize
+          }
+        }
+      }
+      .err(e) { return Result.err(ConsoleError.os(code: e.code, message: e.message)) }
+    }
+  }
+  Result.ok(out)
+}
+
+fn real_write_console(fd: Int, ref data: Bytes, max_write_bytes: USize) io -> Result[USize, ConsoleError] {
+  if data.len() > max_write_bytes {
+    return Result.err(ConsoleError.too_large(limit: max_write_bytes))
+  }
+  var w = BufWriter.new(fd)
+  match w.write_bytes(data) {
+    .ok(_) {}
+    .err(e) { return Result.err(ConsoleError.os(code: e.code, message: e.message)) }
+  }
+  match w.flush() {
+    .ok(_) { Result.ok(data.len()) }
+    .err(e) { Result.err(ConsoleError.os(code: e.code, message: e.message)) }
   }
 }
 
@@ -326,6 +1080,69 @@ pub fn with_real_fs_bounded[T](max_read_bytes: USize, body: fn() FileSystem -> T
 /// Runs `body` with `FileSystem` delegated to `std.fs` using `DEFAULT_MAX_READ_BYTES`.
 pub fn with_real_fs[T](body: fn() FileSystem -> T) io -> T {
   with_real_fs_bounded(DEFAULT_MAX_READ_BYTES, body)
+}
+
+/// Runs `body` with `Environment` delegated to `std.env.var_opt`, rejecting
+/// values over `max_value_bytes` with `EnvError.too_large`. This handler
+/// installs only `Environment`: a body that also needs `Console` should
+/// use `with_real_environment_console` (or its bounded form) instead.
+pub fn with_real_environment_bounded[T](max_value_bytes: USize, body: fn() Environment -> T) io -> T {
+  handle {
+    body()
+  } with Environment {
+    fn lookup(name, resume) { resume(real_env_lookup(name, max_value_bytes)) }
+  }
+}
+
+/// Runs `body` with `Environment` delegated to `std.env.var_opt` using
+/// `DEFAULT_MAX_ENV_VALUE_BYTES`.
+pub fn with_real_environment[T](body: fn() Environment -> T) io -> T {
+  with_real_environment_bounded(DEFAULT_MAX_ENV_VALUE_BYTES, body)
+}
+
+/// Runs `body` with `Console` delegated to the real standard streams:
+/// stdin is read chunkwise from descriptor 0, stdout/stderr are written
+/// (and flushed) to descriptors 1/2. Payloads over `max_write_bytes`
+/// fail with `ConsoleError.too_large` before anything is written. This
+/// handler installs only `Console` and never grants a broad `io`
+/// capability to the body beyond the handler's own operations.
+pub fn with_real_console_bounded[T](max_write_bytes: USize, body: fn() Console -> T) io -> T {
+  handle {
+    body()
+  } with Console {
+    fn read_stdin(max_bytes, resume) { resume(real_read_stdin(max_bytes)) }
+    fn write_stdout(data, resume) { resume(real_write_console(1, data, max_write_bytes)) }
+    fn write_stderr(data, resume) { resume(real_write_console(2, data, max_write_bytes)) }
+  }
+}
+
+/// Runs `body` with `Console` delegated to the real standard streams
+/// using `DEFAULT_MAX_CONSOLE_WRITE_BYTES`.
+pub fn with_real_console[T](body: fn() Console -> T) io -> T {
+  with_real_console_bounded(DEFAULT_MAX_CONSOLE_WRITE_BYTES, body)
+}
+
+/// Runs `body` with both real handlers installed in one `handle`:
+/// `Environment` bounded by `max_env_value_bytes` and `Console` bounded
+/// by `max_write_bytes`. Prefer this over nesting the single-effect
+/// handlers, which cannot propagate each other's effects.
+pub fn with_real_environment_console_bounded[T](max_env_value_bytes: USize, max_write_bytes: USize, body: fn() Environment, Console -> T) io -> T {
+  handle {
+    body()
+  } with Environment {
+    fn lookup(name, resume) { resume(real_env_lookup(name, max_env_value_bytes)) }
+  } with Console {
+    fn read_stdin(max_bytes, resume) { resume(real_read_stdin(max_bytes)) }
+    fn write_stdout(data, resume) { resume(real_write_console(1, data, max_write_bytes)) }
+    fn write_stderr(data, resume) { resume(real_write_console(2, data, max_write_bytes)) }
+  }
+}
+
+/// Runs `body` with both real `Environment` and `Console` handlers using
+/// the default limits (`DEFAULT_MAX_ENV_VALUE_BYTES`,
+/// `DEFAULT_MAX_CONSOLE_WRITE_BYTES`).
+pub fn with_real_environment_console[T](body: fn() Environment, Console -> T) io -> T {
+  with_real_environment_console_bounded(DEFAULT_MAX_ENV_VALUE_BYTES, DEFAULT_MAX_CONSOLE_WRITE_BYTES, body)
 }
 
 /// Runs `body` with all four production capability handlers installed.
@@ -403,6 +1220,99 @@ pub fn with_memory_fs[T](ref fs: MemoryFs, body: fn() FileSystem -> T) -> T {
       fs.write(path, data)
       resume(Result.ok(()))
     }
+  }
+}
+
+/// Runs `body` against a deterministic `FakeEnv`. Lookups are recorded
+/// in `FakeEnv.lookups()`; seed values with `FakeEnv.set` and inject one
+/// failure with `FakeEnv.fail_next_lookup` before running the body.
+pub fn with_fake_environment[T](ref env: FakeEnv, body: fn() Environment -> T) -> T {
+  handle {
+    body()
+  } with Environment {
+    fn lookup(name, resume) { resume(env.op_lookup(name)) }
+  }
+}
+
+/// Runs `body` with both deterministic fakes installed in one `handle`.
+/// Prefer this over nesting the single-effect handlers, which cannot
+/// propagate each other's effects.
+pub fn with_fake_environment_console[T](ref env: FakeEnv, ref con: FakeConsole, body: fn() Environment, Console -> T) -> T {
+  handle {
+    body()
+  } with Environment {
+    fn lookup(name, resume) { resume(env.op_lookup(name)) }
+  } with Console {
+    fn read_stdin(max_bytes, resume) { resume(con.op_read(max_bytes)) }
+    fn write_stdout(data, resume) { resume(con.op_write_stdout(data)) }
+    fn write_stderr(data, resume) { resume(con.op_write_stderr(data)) }
+  }
+}
+
+/// Runs `body` against a deterministic `FakeConsole`. Stdin comes from
+/// the fixture bytes and stdout/stderr are captured separately; see
+/// `FakeConsole` for limits, injected failures and the operation trace.
+pub fn with_fake_console[T](ref con: FakeConsole, body: fn() Console -> T) -> T {
+  handle {
+    body()
+  } with Console {
+    fn read_stdin(max_bytes, resume) { resume(con.op_read(max_bytes)) }
+    fn write_stdout(data, resume) { resume(con.op_write_stdout(data)) }
+    fn write_stderr(data, resume) { resume(con.op_write_stderr(data)) }
+  }
+}
+
+/// Durable replacement built from the four phased `Storage` steps: write
+/// `data` to `tmp_path`, sync that file, publish it over `path` with a
+/// rename, then sync the parent directory. The returned error names the
+/// phase that failed. A `syncing_dir` failure is reported only after the
+/// rename is already live, so the destination may show the new bytes yet
+/// still revert on restart; every earlier failure leaves any previous
+/// destination contents untouched. A short write is returned as
+/// `StorageError.short_write` and is never synced or published.
+/// `tmp_path` and `path` must be distinct names in the same parent;
+/// that is checked before any storage operation runs.
+pub fn durable_replace(tmp_path: String, path: String, data: Bytes) Storage -> Result[Unit, StorageError] {
+  if tmp_path == path || storage_parent(tmp_path) != storage_parent(path) {
+    return Result.err(StorageError.failed(phase: StoragePhase.writing, message: "durable_replace requires distinct names in the same parent"))
+  }
+  match perform Storage.write_file(tmp_path, data) {
+    .ok(written) {
+      if written != data.len() {
+        return Result.err(StorageError.short_write(written: written, expected: data.len()))
+      }
+    }
+    .err(e) { return Result.err(e) }
+  }
+  match perform Storage.sync_file(tmp_path) {
+    .ok(_) {}
+    .err(e2) { return Result.err(e2) }
+  }
+  match perform Storage.publish_file(tmp_path, path) {
+    .ok(_) {}
+    .err(e3) { return Result.err(e3) }
+  }
+  match perform Storage.sync_dir(storage_parent(path)) {
+    .ok(_) { Result.ok(()) }
+    .err(e4) { Result.err(e4) }
+  }
+}
+
+/// Runs `body` against a deterministic `ReplayFs`. Inject one fault with
+/// `ReplayFs.fail_next` / `ReplayFs.short_write_next`, run the body, then
+/// call `ReplayFs.restart()` to observe the recovered state. The replay
+/// filesystem is not a production filesystem: it models exactly the
+/// data-sync / name-sync durability contract above, in memory.
+pub fn with_replay_storage[T](ref fs: ReplayFs, body: fn() Storage -> T) -> T {
+  handle {
+    body()
+  } with Storage {
+    fn read_file(path, resume) { resume(fs.op_read(path)) }
+    fn write_file(path, data, resume) { resume(fs.op_write(path, data)) }
+    fn sync_file(path, resume) { resume(fs.op_sync_file(path)) }
+    fn publish_file(tmp_path, path, resume) { resume(fs.op_publish(tmp_path, path)) }
+    fn sync_dir(dir_path, resume) { resume(fs.op_sync_dir(dir_path)) }
+    fn remove_file(path, resume) { resume(fs.op_remove(path)) }
   }
 }
 

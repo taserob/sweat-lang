@@ -1,0 +1,1344 @@
+module sweat_ui.edit
+
+use std.unicode (grapheme_iter, decode_str_at, is_valid_utf8_str, is_letter, is_decimal_digit)
+use std.zeroize (zeroize_string)
+use sweat_ui.input (ACT_LEFT, ACT_RIGHT, ACT_BACKSPACE, ACT_DELETE, ACT_SELECT_ALL)
+
+/* Bounded single-line and multi-line text editing (SWT-077 / SWT-078 core / SWT-081).
+ *
+ * One versioned Document (list of lines, no trailing newlines) is shared by any
+ * number of EditViews. A view owns only its caret, selection anchor, goal column
+ * and scroll line, so two views over one document keep independent positions.
+ *
+ * Every mutation is validated before it touches the document: invalid UTF-8,
+ * control characters, oversized input and newline injection into a single-line
+ * document are rejected with text, selection, caret, version and history all
+ * unchanged. A successful mutation is exactly one undo step (a paste or an IME
+ * commit included) and bumps the document version by one, which lets callers
+ * reject stale edits made against an older version.
+ *
+ * All caret movement is grapheme-cluster aware (UAX #29 extended clusters via
+ * std.unicode): combining marks, ZWJ emoji sequences, flags and keycaps are
+ * never split by movement, deletion, selection or word jumps.
+ *
+ * Secret (password) fields never expose their text through copy/cut payloads,
+ * masked display or snapshots; see TextField. */
+
+pub const EDIT_ACT_WORD_LEFT: U32 = 100u32
+pub const EDIT_ACT_WORD_RIGHT: U32 = 101u32
+pub const EDIT_ACT_HOME: U32 = 102u32
+pub const EDIT_ACT_END: U32 = 103u32
+pub const EDIT_ACT_DOC_START: U32 = 104u32
+pub const EDIT_ACT_DOC_END: U32 = 105u32
+
+pub enum EditError {
+  invalid_utf8
+  oversized
+  too_many_lines
+  bad_character
+  newline_not_allowed
+  stale_version
+  bad_range
+  clipboard_too_large
+}
+
+pub struct EditLimits {
+  pub max_bytes: USize
+  pub max_lines: USize
+  pub max_history: USize
+  pub max_clipboard: USize
+  pub single_line: Bool
+}
+
+pub fn limits_single() -> EditLimits {
+  EditLimits(max_bytes: 4096usize, max_lines: 1usize, max_history: 100usize, max_clipboard: 4096usize, single_line: true)
+}
+
+pub fn limits_secret() -> EditLimits {
+  EditLimits(max_bytes: 1024usize, max_lines: 1usize, max_history: 50usize, max_clipboard: 0usize, single_line: true)
+}
+
+pub fn limits_multi() -> EditLimits {
+  EditLimits(max_bytes: 16777216usize, max_lines: 1000000usize, max_history: 200usize, max_clipboard: 1048576usize, single_line: false)
+}
+
+/* A document position: line index plus byte column within that line. Columns
+ * are always kept on grapheme boundaries by every operation in this module. */
+pub struct DocPos {
+  pub line: USize
+  pub col: USize
+}
+
+pub fn pos_of(line: USize, col: USize) -> DocPos { DocPos(line: line, col: col) }
+
+pub fn pos_eq(a: DocPos, b: DocPos) -> Bool { a.line == b.line && a.col == b.col }
+
+/* True when a sorts strictly before b (line-major, then column). */
+pub fn pos_before(a: DocPos, b: DocPos) -> Bool {
+  if a.line != b.line { return a.line < b.line }
+  a.col < b.col
+}
+
+/* Per-view editing state. Views are plain values: create one per editor pane,
+ * pass `inout view` to Document operations, and keep several views over one
+ * shared Document for split views. */
+pub struct EditView {
+  pub caret: DocPos
+  pub anchor: DocPos
+  pub has_anchor: Bool
+  pub goal_col: USize
+  pub scroll_line: USize
+}
+
+pub fn new_view() -> EditView {
+  EditView(caret: pos_of(0usize, 0usize), anchor: pos_of(0usize, 0usize), has_anchor: false, goal_col: 0usize, scroll_line: 0usize)
+}
+
+pub fn view_at(caret: DocPos) -> EditView {
+  EditView(caret: caret, anchor: caret, has_anchor: false, goal_col: caret.col, scroll_line: caret.line)
+}
+
+/* IME composition state lives here (data only); the state machine and the
+ * per-platform adapters are in sweat_ui.edit_ime. `start`/`end` are the
+ * document range the preedit will replace when committed. */
+pub struct ImeRect {
+  pub x: F64
+  pub y: F64
+  pub w: F64
+  pub h: F64
+}
+
+pub fn ime_rect_zero() -> ImeRect { ImeRect(x: 0.0, y: 0.0, w: 0.0, h: 0.0) }
+
+pub struct ImeComposition {
+  pub active: Bool
+  pub preedit: String
+  pub cursor: USize
+  pub start: DocPos
+  pub end: DocPos
+  pub rect: ImeRect
+  pub version: U64
+  pub candidate_index: USize
+  pub has_candidate: Bool
+}
+
+pub fn new_composition() -> ImeComposition {
+  ImeComposition(
+    active: false,
+    preedit: "",
+    cursor: 0usize,
+    start: pos_of(0usize, 0usize),
+    end: pos_of(0usize, 0usize),
+    rect: ime_rect_zero(),
+    version: 0u64,
+    candidate_index: 0usize,
+    has_candidate: false
+  )
+}
+
+/* Redacted-by-design summary safe for logs, traces and test snapshots. For a
+ * secret field `text` is always empty; for other fields it carries the value
+ * only when the caller explicitly builds a plaintext snapshot. */
+pub struct EditSnapshot {
+  pub version: U64
+  pub byte_len: USize
+  pub line_count: USize
+  pub caret_line: USize
+  pub caret_col: USize
+  pub secret: Bool
+  pub text: String
+}
+
+/* ---------- grapheme helpers (exported for IME hosts and renderers) ---------- */
+
+/* Largest grapheme boundary at or before col (col clamped to the line). */
+pub fn snap_down(line: String, col: USize) -> USize {
+  let n = line.len()
+  if col >= n { return n }
+  var best = 0usize
+  var it = grapheme_iter(line)
+  var done = false
+  while !done {
+    match it.next() {
+      .some(span) {
+        if span.start <= col { best = span.start }
+        if span.start > col { done = true }
+      }
+      .none { done = true }
+    }
+  }
+  best
+}
+
+/* Smallest grapheme boundary at or after col (col clamped to the line). */
+pub fn snap_up(line: String, col: USize) -> USize {
+  let n = line.len()
+  if col >= n { return n }
+  var it = grapheme_iter(line)
+  var done = false
+  while !done {
+    match it.next() {
+      .some(span) { if span.end >= col { return span.end } }
+      .none { done = true }
+    }
+  }
+  n
+}
+
+pub fn prev_boundary(line: String, col: USize) -> USize {
+  if col == 0usize { return 0usize }
+  var best = 0usize
+  var it = grapheme_iter(line)
+  var done = false
+  while !done {
+    match it.next() {
+      .some(span) {
+        if span.start < col { best = span.start } else { done = true }
+      }
+      .none { done = true }
+    }
+  }
+  best
+}
+
+pub fn next_boundary(line: String, col: USize) -> USize {
+  let n = line.len()
+  if col >= n { return n }
+  var it = grapheme_iter(line)
+  var done = false
+  while !done {
+    match it.next() {
+      .some(span) { if col < span.end { return span.end } }
+      .none { done = true }
+    }
+  }
+  n
+}
+
+pub fn line_grapheme_count(line: String) -> USize {
+  var it = grapheme_iter(line)
+  var count = 0usize
+  var done = false
+  while !done {
+    match it.next() {
+      .some(_span) { count += 1usize }
+      .none { done = true }
+    }
+  }
+  count
+}
+
+fn first_cp(line: String, start: USize) -> U32 { decode_str_at(line, start).cp }
+
+fn grapheme_is_word(line: String, start: USize) -> Bool {
+  let cp = first_cp(line, start)
+  cp == 95u32 || is_letter(cp) || is_decimal_digit(cp)
+}
+
+fn grapheme_is_space(line: String, start: USize) -> Bool {
+  let cp = first_cp(line, start)
+  cp == 32u32 || cp == 9u32
+}
+
+/* Word-left target inside one line: start of the word (or punctuation run)
+ * ending at or before col, skipping any spaces immediately to its left. */
+pub fn word_left_in_line(line: String, col: USize) -> USize {
+  var cur = col
+  if cur > line.len() { cur = line.len() }
+  cur = snap_down(line, cur)
+  while cur > 0usize {
+    let s = prev_boundary(line, cur)
+    if !grapheme_is_space(line, s) { break }
+    cur = s
+  }
+  if cur == 0usize { return 0usize }
+  let was_word = grapheme_is_word(line, prev_boundary(line, cur))
+  while cur > 0usize {
+    let s = prev_boundary(line, cur)
+    if grapheme_is_space(line, s) { break }
+    if grapheme_is_word(line, s) != was_word { break }
+    cur = s
+  }
+  cur
+}
+
+/* Word-right target inside one line: start of the next word (or punctuation
+ * run) after col, or end of line. The pair is symmetric: word-right from a
+ * word start lands on the following word start, word-left lands back. */
+pub fn word_right_in_line(line: String, col: USize) -> USize {
+  let n = line.len()
+  var cur = col
+  if cur > n { cur = n }
+  cur = snap_down(line, cur)
+  if cur >= n { return n }
+  let was_word = grapheme_is_word(line, cur)
+  let was_space = grapheme_is_space(line, cur)
+  if !was_space {
+    while cur < n {
+      if grapheme_is_space(line, cur) { break }
+      if grapheme_is_word(line, cur) != was_word { break }
+      cur = next_boundary(line, cur)
+    }
+  }
+  while cur < n && grapheme_is_space(line, cur) {
+    cur = next_boundary(line, cur)
+  }
+  cur
+}
+
+/* ---------- validation ---------- */
+
+/* Split raw input into lines on LF / CRLF / CR. ASCII separators can never
+ * appear inside a multi-byte UTF-8 sequence, so a byte scan is safe. */
+pub fn split_lines(s: String) -> List[String] {
+  var out: List[String] = List.empty()
+  let n = s.len()
+  var start = 0usize
+  var i = 0usize
+  while i < n {
+    let b = s.byte_at(i)
+    if b == 10u8 || b == 13u8 {
+      out.push(s.slice(start, i))
+      if b == 13u8 && i + 1usize < n && s.byte_at(i + 1usize) == 10u8 { i += 1usize }
+      start = i + 1usize
+    }
+    i += 1usize
+  }
+  out.push(s.slice(start, n))
+  out
+}
+
+fn has_forbidden_control(s: String) -> Bool {
+  var i = 0usize
+  let n = s.len()
+  while i < n {
+    let d = decode_str_at(s, i)
+    if !d.valid { return true }
+    let cp = d.cp
+    if (cp < 32u32 && cp != 9u32) || cp == 127u32 { return true }
+    i += d.len
+  }
+  false
+}
+
+/* Validate candidate segments against limits. `Option.none` means acceptable.
+ * Newlines inside `segments` are impossible by construction (split_lines), so
+ * a multi-segment result is only an error for single-line limits. */
+pub fn check_segments(segments: List[String], limits: EditLimits) -> Option[EditError] {
+  if limits.single_line && segments.len() > 1usize { return Option.some(EditError.newline_not_allowed) }
+  var bytes = 0usize
+  var i = 0usize
+  while i < segments.len() {
+    let seg = segments[i]
+    if !is_valid_utf8_str(seg) { return Option.some(EditError.invalid_utf8) }
+    if has_forbidden_control(seg) { return Option.some(EditError.bad_character) }
+    bytes += seg.len()
+    if bytes > limits.max_bytes { return Option.some(EditError.oversized) }
+    i += 1usize
+  }
+  Option.none
+}
+
+pub fn check_text(s: String, limits: EditLimits) -> Option[EditError] {
+  check_segments(split_lines(s), limits)
+}
+
+/* ---------- the shared, versioned document ---------- */
+
+struct UndoEntry {
+  first_line: USize
+  old_lines: List[String]
+  new_lines: List[String]
+  caret_before: DocPos
+  anchor_before: DocPos
+  has_anchor_before: Bool
+  caret_after: DocPos
+  anchor_after: DocPos
+  has_anchor_after: Bool
+}
+
+pub struct Document {
+  pub limits: EditLimits
+  lines: List[String]
+  total_bytes: USize
+  version: U64
+  undo_stack: List[UndoEntry]
+  redo_stack: List[UndoEntry]
+}
+
+fn doc_bytes(lines: List[String]) -> USize {
+  var total = 0usize
+  var i = 0usize
+  while i < lines.len() {
+    total += lines[i].len()
+    i += 1usize
+  }
+  if lines.len() > 1usize { total += lines.len() - 1usize }
+  total
+}
+
+fn make_document(lines: List[String], limits: EditLimits) -> Document {
+  Document(
+    limits: limits,
+    lines: lines,
+    total_bytes: doc_bytes(lines),
+    version: 1u64,
+    undo_stack: List.empty(),
+    redo_stack: List.empty()
+  )
+}
+
+/* Build from lines directly (no separators kept). Each line must already be a
+ * single line of text; embedded newlines are rejected like any bad input. */
+pub fn document_from_lines(lines: List[String], limits: EditLimits) -> Result[Document, EditError] {
+  if lines.is_empty() { return Result.ok(make_document(split_lines(""), limits)) }
+  if limits.single_line && lines.len() > 1usize { return Result.err(EditError.too_many_lines) }
+  if lines.len() > limits.max_lines { return Result.err(EditError.too_many_lines) }
+  var total = 0usize
+  var i = 0usize
+  while i < lines.len() {
+    let seg = lines[i]
+    if !is_valid_utf8_str(seg) { return Result.err(EditError.invalid_utf8) }
+    if seg.find_byte(10u8, 0usize).is_some() || seg.find_byte(13u8, 0usize).is_some() {
+      return Result.err(if limits.single_line { EditError.newline_not_allowed } else { EditError.bad_character })
+    }
+    if has_forbidden_control(seg) { return Result.err(EditError.bad_character) }
+    total += seg.len()
+    i += 1usize
+  }
+  if lines.len() > 1usize { total += lines.len() - 1usize }
+  if total > limits.max_bytes { return Result.err(EditError.oversized) }
+  Result.ok(make_document(lines, limits))
+}
+
+pub fn document_from_text(text: String, limits: EditLimits) -> Result[Document, EditError] {
+  let segments = split_lines(text)
+  match check_segments(segments, limits) {
+    .some(e) { return Result.err(e) }
+    .none {}
+  }
+  if segments.len() > limits.max_lines { return Result.err(EditError.too_many_lines) }
+  Result.ok(make_document(segments, limits))
+}
+
+pub fn document_empty(limits: EditLimits) -> Document {
+  match document_from_text("", limits) {
+    .ok(d) { d }
+    .err(_) { make_document(split_lines(""), limits) }
+  }
+}
+
+impl Document {
+  pub fn version(ref self) -> U64 { self.version }
+
+  pub fn line_count(ref self) -> USize { self.lines.len() }
+
+  pub fn byte_len(ref self) -> USize { self.total_bytes }
+
+  pub fn line(ref self, index: USize) -> String {
+    if index >= self.lines.len() { return "" }
+    self.lines[index]
+  }
+
+  /* Snapshot copy of the line list (shares the immutable strings). */
+  pub fn lines(ref self) -> List[String] { self.lines }
+
+  pub fn text(ref self) -> String {
+    var out = ""
+    var i = 0usize
+    while i < self.lines.len() {
+      if i > 0usize { out += "\n" }
+      out += self.lines[i]
+      i += 1usize
+    }
+    out
+  }
+
+  pub fn undo_depth(ref self) -> USize { self.undo_stack.len() }
+
+  pub fn redo_depth(ref self) -> USize { self.redo_stack.len() }
+
+  /* Clamp and grapheme-snap a position into this document. */
+  pub fn clamp_pos(ref self, p: DocPos) -> DocPos {
+    var line = p.line
+    if line >= self.lines.len() { line = self.lines.len() - 1usize }
+    let text = self.lines[line]
+    var col = p.col
+    if col > text.len() { col = text.len() }
+    pos_of(line, snap_down(text, col))
+  }
+
+  pub fn clamp_view(ref self, inout view: EditView) -> Unit {
+    view.caret = self.clamp_pos(view.caret)
+    view.anchor = self.clamp_pos(view.anchor)
+    /* goal_col intentionally may exceed the current line (vertical movement
+     * remembers the column across short lines), so it is not clamped here. */
+    let max_scroll = if self.lines.len() == 0usize { 0usize } else { self.lines.len() - 1usize }
+    if view.scroll_line > max_scroll { view.scroll_line = max_scroll }
+  }
+
+  /* Ordered selection range for a view; caret-only views return (caret, caret). */
+  pub fn selection_range(ref self, ref view: EditView) -> (DocPos, DocPos) {
+    if !view.has_anchor { return (view.caret, view.caret) }
+    let a = self.clamp_pos(view.anchor)
+    let c = self.clamp_pos(view.caret)
+    if pos_before(a, c) { (a, c) } else { (c, a) }
+  }
+
+  pub fn has_selection(ref self, ref view: EditView) -> Bool {
+    if !view.has_anchor { return false }
+    let range = self.selection_range(ref view)
+    !pos_eq(range.0, range.1)
+  }
+
+  /* Raw selected text joined with "\n" (no clipboard bound applied). */
+  pub fn selection_text(ref self, ref view: EditView) -> String {
+    let range = self.selection_range(ref view)
+    self.range_text(range.0, range.1)
+  }
+
+  pub fn range_text(ref self, a_in: DocPos, b_in: DocPos) -> String {
+    let a = self.clamp_pos(a_in)
+    let b = self.clamp_pos(b_in)
+    let lo = if pos_before(a, b) { a } else { b }
+    let hi = if pos_before(a, b) { b } else { a }
+    var out = ""
+    var line = lo.line
+    while line <= hi.line {
+      if line > lo.line { out += "\n" }
+      let text = self.lines[line]
+      var from = 0usize
+      var to = text.len()
+      if line == lo.line { from = lo.col }
+      if line == hi.line { to = hi.col }
+      out += text.slice(from, to)
+      if line == hi.line { break }
+      line += 1usize
+    }
+    out
+  }
+
+  fn push_undo(inout self, entry: UndoEntry) -> Unit {
+    self.undo_stack.push(entry)
+    let max_hist = self.limits.max_history
+    while self.undo_stack.len() > max_hist {
+      var kept: List[UndoEntry] = List.empty()
+      var i = 1usize
+      while i < self.undo_stack.len() {
+        kept.push(self.undo_stack[i])
+        i += 1usize
+      }
+      self.undo_stack = kept
+    }
+    self.redo_stack = List.empty()
+  }
+
+  /* Splice replacement lines over [first, first+remove_count). O(1) extra
+   * validation is done by callers; this only rewires lines and byte counts. */
+  fn splice(inout self, first: USize, remove_count: USize, new_lines: List[String]) -> Unit {
+    var rebuilt: List[String] = List.empty()
+    var i = 0usize
+    while i < first {
+      rebuilt.push(self.lines[i])
+      i += 1usize
+    }
+    var j = 0usize
+    while j < new_lines.len() {
+      rebuilt.push(new_lines[j])
+      j += 1usize
+    }
+    var k = first + remove_count
+    while k < self.lines.len() {
+      rebuilt.push(self.lines[k])
+      k += 1usize
+    }
+    self.lines = rebuilt
+    self.total_bytes = doc_bytes(self.lines)
+  }
+
+  /* Core mutation: replace [a, b) with `segments` as one undo step. Returns
+   * false (changing nothing) when the result would violate the limits. */
+  fn apply_replace(inout self, inout view: EditView, a: DocPos, b: DocPos, segments: List[String]) -> Bool {
+    let lo = self.clamp_pos(a)
+    let hi = self.clamp_pos(b)
+    let ordered = if pos_before(lo, hi) { (lo, hi) } else { (hi, lo) }
+    let start = ordered.0
+    let finish = ordered.1
+    if segments.is_empty() { return false }
+
+    var old_lines: List[String] = List.empty()
+    var li = start.line
+    while li <= finish.line {
+      old_lines.push(self.lines[li])
+      li += 1usize
+    }
+
+    let prefix = self.lines[start.line].slice(0usize, start.col)
+    let suffix = self.lines[finish.line].slice(finish.col, self.lines[finish.line].len())
+    var new_lines: List[String] = List.empty()
+    var caret_after = start
+    if segments.len() == 1usize {
+      let merged = prefix + segments[0usize] + suffix
+      new_lines.push(merged)
+      caret_after = pos_of(start.line, snap_down(merged, start.col + segments[0usize].len()))
+    } else {
+      new_lines.push(prefix + segments[0usize])
+      var si = 1usize
+      while si < segments.len() - 1usize {
+        new_lines.push(segments[si])
+        si += 1usize
+      }
+      let last = segments[segments.len() - 1usize] + suffix
+      new_lines.push(last)
+      caret_after = pos_of(start.line + segments.len() - 1usize, snap_down(last, segments[segments.len() - 1usize].len()))
+    }
+
+    let new_count = self.lines.len() - (finish.line - start.line + 1usize) + new_lines.len()
+    if new_count > self.limits.max_lines { return false }
+    var new_total = self.total_bytes
+    var oi = 0usize
+    while oi < old_lines.len() {
+      new_total -= old_lines[oi].len()
+      oi += 1usize
+    }
+    var ni = 0usize
+    while ni < new_lines.len() {
+      new_total += new_lines[ni].len()
+      ni += 1usize
+    }
+    /* Separator delta: (new_count - 1) - (old_count - 1) newlines. */
+    if new_count >= self.lines.len() {
+      new_total += new_count - self.lines.len()
+    } else {
+      new_total -= self.lines.len() - new_count
+    }
+    if new_total > self.limits.max_bytes { return false }
+
+    let entry = UndoEntry(
+      first_line: start.line,
+      old_lines: old_lines,
+      new_lines: new_lines,
+      caret_before: view.caret,
+      anchor_before: view.anchor,
+      has_anchor_before: view.has_anchor,
+      caret_after: caret_after,
+      anchor_after: caret_after,
+      has_anchor_after: false
+    )
+    self.splice(start.line, finish.line - start.line + 1usize, new_lines)
+    self.version += 1u64
+    self.push_undo(entry)
+    view.caret = caret_after
+    view.anchor = caret_after
+    view.has_anchor = false
+    view.goal_col = caret_after.col
+    true
+  }
+
+  /* Replace an explicit range. Positions are clamped and grapheme-snapped. */
+  pub fn replace_range(inout self, inout view: EditView, a: DocPos, b: DocPos, text: String) -> Bool {
+    self.clamp_view(inout view)
+    let segments = split_lines(text)
+    match check_segments(segments, self.limits) {
+      .some(_) { return false }
+      .none {}
+    }
+    self.apply_replace(inout view, a, b, segments)
+  }
+
+  /* As replace_range, but rejects when the document has moved past
+   * `expected_version` (stale views and stale IME commits). */
+  pub fn replace_range_versioned(inout self, inout view: EditView, a: DocPos, b: DocPos, text: String, expected_version: U64) -> Bool {
+    if self.version != expected_version { return false }
+    self.replace_range(inout view, a, b, text)
+  }
+
+  /* Insert at the caret, replacing any selection. One undo step; a rejected
+   * insert (malformed, oversized, single-line newline) changes nothing,
+   * including the selection. */
+  pub fn insert_text(inout self, inout view: EditView, text: String) -> Bool {
+    self.clamp_view(inout view)
+    if text.is_empty() {
+      if !self.has_selection(ref view) { return false }
+    }
+    let range = self.selection_range(ref view)
+    let a = range.0
+    let b = range.1
+    let segments = if text.is_empty() { split_lines("") } else { split_lines(text) }
+    match check_segments(segments, self.limits) {
+      .some(_) { return false }
+      .none {}
+    }
+    self.apply_replace(inout view, a, b, segments)
+  }
+
+  /* Paste is insert_text: bounded by the document limits and a single undo
+   * step no matter how many lines or graphemes it carries. */
+  pub fn paste(inout self, inout view: EditView, text: String) -> Bool {
+    self.insert_text(inout view, text)
+  }
+
+  pub fn delete_selection(inout self, inout view: EditView) -> Bool {
+    self.clamp_view(inout view)
+    if !self.has_selection(ref view) { return false }
+    let range = self.selection_range(ref view)
+    self.apply_replace(inout view, range.0, range.1, split_lines(""))
+  }
+
+  pub fn backspace(inout self, inout view: EditView) -> Bool {
+    self.clamp_view(inout view)
+    if self.has_selection(ref view) { return self.delete_selection(inout view) }
+    let caret = view.caret
+    if caret.col > 0usize {
+      let from = pos_of(caret.line, prev_boundary(self.lines[caret.line], caret.col))
+      return self.apply_replace(inout view, from, caret, split_lines(""))
+    }
+    if caret.line > 0usize {
+      let prev_end = pos_of(caret.line - 1usize, self.lines[caret.line - 1usize].len())
+      return self.apply_replace(inout view, prev_end, caret, split_lines(""))
+    }
+    false
+  }
+
+  pub fn delete_forward(inout self, inout view: EditView) -> Bool {
+    self.clamp_view(inout view)
+    if self.has_selection(ref view) { return self.delete_selection(inout view) }
+    let caret = view.caret
+    let line_text = self.lines[caret.line]
+    if caret.col < line_text.len() {
+      let to = pos_of(caret.line, next_boundary(line_text, caret.col))
+      return self.apply_replace(inout view, caret, to, split_lines(""))
+    }
+    if caret.line + 1usize < self.lines.len() {
+      let to = pos_of(caret.line + 1usize, 0usize)
+      return self.apply_replace(inout view, caret, to, split_lines(""))
+    }
+    false
+  }
+
+  /* Replace the whole document as one undo step (settings value load). */
+  pub fn set_text(inout self, inout view: EditView, text: String) -> Bool {
+    self.clamp_view(inout view)
+    let segments = split_lines(text)
+    match check_segments(segments, self.limits) {
+      .some(_) { return false }
+      .none {}
+    }
+    if segments.len() > self.limits.max_lines { return false }
+    let last = pos_of(self.lines.len() - 1usize, self.lines[self.lines.len() - 1usize].len())
+    self.apply_replace(inout view, pos_of(0usize, 0usize), last, segments)
+  }
+
+  pub fn clear(inout self, inout view: EditView) -> Bool { self.set_text(inout view, "") }
+
+  /* Wipe all text and history (best-effort zeroize of owned buffers, then a
+   * fresh empty document). Used when a secret field is discarded. */
+  pub fn wipe(inout self, inout view: EditView) -> Unit {
+    var i = 0usize
+    while i < self.lines.len() {
+      var held = self.lines[i]
+      zeroize_string(inout held)
+      i += 1usize
+    }
+    self.lines = split_lines("")
+    self.total_bytes = 0usize
+    self.undo_stack = List.empty()
+    self.redo_stack = List.empty()
+    self.version += 1u64
+    view.caret = pos_of(0usize, 0usize)
+    view.anchor = pos_of(0usize, 0usize)
+    view.has_anchor = false
+    view.goal_col = 0usize
+    view.scroll_line = 0usize
+  }
+
+  pub fn undo(inout self, inout view: EditView) -> Bool {
+    self.clamp_view(inout view)
+    let popped = self.undo_stack.pop()
+    match popped {
+      .none { return false }
+      .some(entry) {
+        if entry.first_line + entry.new_lines.len() > self.lines.len() {
+          self.undo_stack.push(entry)
+          return false
+        }
+        self.splice(entry.first_line, entry.new_lines.len(), entry.old_lines)
+        self.version += 1u64
+        view.caret = entry.caret_before
+        view.anchor = entry.anchor_before
+        view.has_anchor = entry.has_anchor_before
+        view.goal_col = view.caret.col
+        self.redo_stack.push(entry)
+        self.clamp_view(inout view)
+        true
+      }
+    }
+  }
+
+  pub fn redo(inout self, inout view: EditView) -> Bool {
+    self.clamp_view(inout view)
+    let popped = self.redo_stack.pop()
+    match popped {
+      .none { return false }
+      .some(entry) {
+        if entry.first_line + entry.old_lines.len() > self.lines.len() {
+          self.redo_stack.push(entry)
+          return false
+        }
+        self.splice(entry.first_line, entry.old_lines.len(), entry.new_lines)
+        self.version += 1u64
+        view.caret = entry.caret_after
+        view.anchor = entry.anchor_after
+        view.has_anchor = entry.has_anchor_after
+        view.goal_col = view.caret.col
+        self.undo_stack.push(entry)
+        self.clamp_view(inout view)
+        true
+      }
+    }
+  }
+
+  /* ---------- movement (all grapheme-aware) ---------- */
+
+  fn move_caret(inout self, inout view: EditView, to: DocPos, extend: Bool) -> Unit {
+    let target = self.clamp_pos(to)
+    if extend {
+      if !view.has_anchor { view.anchor = view.caret }
+      view.has_anchor = true
+    } else {
+      view.has_anchor = false
+      view.anchor = target
+    }
+    view.caret = target
+    view.goal_col = target.col
+  }
+
+  pub fn move_left(inout self, inout view: EditView, extend: Bool) -> Unit {
+    self.clamp_view(inout view)
+    if !extend && self.has_selection(ref view) {
+      let range = self.selection_range(ref view)
+      self.move_caret(inout view, range.0, false)
+      return
+    }
+    let caret = view.caret
+    if caret.col > 0usize {
+      self.move_caret(inout view, pos_of(caret.line, prev_boundary(self.lines[caret.line], caret.col)), extend)
+      return
+    }
+    if caret.line > 0usize {
+      let pl = caret.line - 1usize
+      self.move_caret(inout view, pos_of(pl, self.lines[pl].len()), extend)
+      return
+    }
+    self.move_caret(inout view, caret, extend)
+  }
+
+  pub fn move_right(inout self, inout view: EditView, extend: Bool) -> Unit {
+    self.clamp_view(inout view)
+    if !extend && self.has_selection(ref view) {
+      let range = self.selection_range(ref view)
+      self.move_caret(inout view, range.1, false)
+      return
+    }
+    let caret = view.caret
+    let line_text = self.lines[caret.line]
+    if caret.col < line_text.len() {
+      self.move_caret(inout view, pos_of(caret.line, next_boundary(line_text, caret.col)), extend)
+      return
+    }
+    if caret.line + 1usize < self.lines.len() {
+      self.move_caret(inout view, pos_of(caret.line + 1usize, 0usize), extend)
+      return
+    }
+    self.move_caret(inout view, caret, extend)
+  }
+
+  pub fn move_up(inout self, inout view: EditView, extend: Bool) -> Unit {
+    self.clamp_view(inout view)
+    let caret = view.caret
+    let goal = view.goal_col
+    if caret.line == 0usize {
+      self.move_caret(inout view, pos_of(0usize, 0usize), extend)
+      view.goal_col = goal
+      return
+    }
+    let pl = caret.line - 1usize
+    let target_col = snap_down(self.lines[pl], goal)
+    self.move_caret(inout view, pos_of(pl, target_col), extend)
+    view.goal_col = goal
+  }
+
+  pub fn move_down(inout self, inout view: EditView, extend: Bool) -> Unit {
+    self.clamp_view(inout view)
+    let caret = view.caret
+    let goal = view.goal_col
+    if caret.line + 1usize >= self.lines.len() {
+      let last = self.lines.len() - 1usize
+      self.move_caret(inout view, pos_of(last, self.lines[last].len()), extend)
+      view.goal_col = goal
+      return
+    }
+    let nl = caret.line + 1usize
+    let target_col = snap_down(self.lines[nl], goal)
+    self.move_caret(inout view, pos_of(nl, target_col), extend)
+    view.goal_col = goal
+  }
+
+  pub fn move_home(inout self, inout view: EditView, extend: Bool) -> Unit {
+    self.clamp_view(inout view)
+    self.move_caret(inout view, pos_of(view.caret.line, 0usize), extend)
+  }
+
+  pub fn move_end(inout self, inout view: EditView, extend: Bool) -> Unit {
+    self.clamp_view(inout view)
+    let line = view.caret.line
+    self.move_caret(inout view, pos_of(line, self.lines[line].len()), extend)
+  }
+
+  pub fn move_doc_start(inout self, inout view: EditView, extend: Bool) -> Unit {
+    self.clamp_view(inout view)
+    self.move_caret(inout view, pos_of(0usize, 0usize), extend)
+  }
+
+  pub fn move_doc_end(inout self, inout view: EditView, extend: Bool) -> Unit {
+    self.clamp_view(inout view)
+    let last = self.lines.len() - 1usize
+    self.move_caret(inout view, pos_of(last, self.lines[last].len()), extend)
+  }
+
+  pub fn move_word_left(inout self, inout view: EditView, extend: Bool) -> Unit {
+    self.clamp_view(inout view)
+    if !extend && self.has_selection(ref view) {
+      let range = self.selection_range(ref view)
+      self.move_caret(inout view, range.0, false)
+      return
+    }
+    let caret = view.caret
+    let target_col = word_left_in_line(self.lines[caret.line], caret.col)
+    if target_col == caret.col && caret.line > 0usize {
+      let pl = caret.line - 1usize
+      let prev_end_col = word_left_in_line(self.lines[pl], self.lines[pl].len())
+      self.move_caret(inout view, pos_of(pl, prev_end_col), extend)
+      return
+    }
+    self.move_caret(inout view, pos_of(caret.line, target_col), extend)
+  }
+
+  pub fn move_word_right(inout self, inout view: EditView, extend: Bool) -> Unit {
+    self.clamp_view(inout view)
+    if !extend && self.has_selection(ref view) {
+      let range = self.selection_range(ref view)
+      self.move_caret(inout view, range.1, false)
+      return
+    }
+    let caret = view.caret
+    let target_col = word_right_in_line(self.lines[caret.line], caret.col)
+    if target_col == caret.col && caret.line + 1usize < self.lines.len() {
+      let nl = caret.line + 1usize
+      self.move_caret(inout view, pos_of(nl, word_right_in_line(self.lines[nl], 0usize)), extend)
+      return
+    }
+    self.move_caret(inout view, pos_of(caret.line, target_col), extend)
+  }
+
+  pub fn select_all(inout self, inout view: EditView) -> Unit {
+    self.clamp_view(inout view)
+    let last = self.lines.len() - 1usize
+    view.anchor = pos_of(0usize, 0usize)
+    view.has_anchor = true
+    view.caret = pos_of(last, self.lines[last].len())
+    view.goal_col = view.caret.col
+  }
+
+  pub fn set_caret(inout self, inout view: EditView, p: DocPos) -> Unit {
+    self.clamp_view(inout view)
+    self.move_caret(inout view, p, false)
+  }
+
+  /* Bounded clipboard payload for the current selection. `Option.none` when
+   * there is no selection or the payload would exceed max_clipboard bytes;
+   * callers must not fall back to the raw text in that case. */
+  pub fn copy_selection(ref self, ref view: EditView) -> Option[String] {
+    if !self.has_selection(ref view) { return Option.none }
+    let text = self.selection_text(ref view)
+    if text.len() > self.limits.max_clipboard { return Option.none }
+    Option.some(text)
+  }
+}
+
+/* ---------- TextField: the simple surface for settings consumers ---------- */
+
+pub struct TextField {
+  pub id: U32
+  pub secret: Bool
+  pub placeholder: String
+  pub doc: Document
+  pub view: EditView
+  pub ime: ImeComposition
+}
+
+pub fn text_field(id: U32, initial: String, placeholder: String) -> TextField {
+  let limits = limits_single()
+  var doc = document_empty(limits)
+  var view = new_view()
+  if !initial.is_empty() {
+    let ok = doc.set_text(inout view, initial)
+    if ok { doc.redo_stack = List.empty() }
+    doc.undo_stack = List.empty()
+    doc.redo_stack = List.empty()
+    doc.version = 1u64
+  }
+  doc.clamp_view(inout view)
+  doc.move_doc_end(inout view, false)
+  TextField(id: id, secret: false, placeholder: placeholder, doc: doc, view: view, ime: new_composition())
+}
+
+pub fn secret_field(id: U32, initial: String, placeholder: String) -> TextField {
+  let limits = limits_secret()
+  var doc = document_empty(limits)
+  var view = new_view()
+  if !initial.is_empty() {
+    let _ = doc.set_text(inout view, initial)
+    doc.undo_stack = List.empty()
+    doc.redo_stack = List.empty()
+    doc.version = 1u64
+  }
+  doc.clamp_view(inout view)
+  doc.move_doc_end(inout view, false)
+  TextField(id: id, secret: true, placeholder: placeholder, doc: doc, view: view, ime: new_composition())
+}
+
+impl TextField {
+  /* The actual value. Callers own it from here: persist it, never log it
+   * when `secret` is set. */
+  pub fn value(ref self) -> String { self.doc.text() }
+
+  pub fn is_empty(ref self) -> Bool { self.doc.byte_len() == 0usize }
+
+  pub fn has_selection(ref self) -> Bool { self.doc.has_selection(ref self.view) }
+
+  /* What to paint: masked bullets for secrets, the text otherwise. */
+  pub fn display_text(ref self) -> String {
+    if self.secret {
+      return "\u{25CF}".repeat(line_grapheme_count(self.doc.line(0usize)))
+    }
+    self.doc.line(0usize)
+  }
+
+  pub fn masked_text(ref self) -> String { self.display_text() }
+
+  pub fn placeholder_text(ref self) -> String {
+    if self.is_empty() { self.placeholder } else { self.display_text() }
+  }
+
+  /* Load a new value as one undo step; rejected values leave the field as-is. */
+  pub fn set_value(inout self, text: String) -> Bool {
+    self.ime = new_composition()
+    self.doc.set_text(inout self.view, text)
+  }
+
+  pub fn insert_text(inout self, text: String) -> Bool {
+    self.ime = new_composition()
+    self.doc.insert_text(inout self.view, text)
+  }
+
+  pub fn paste(inout self, text: String) -> Bool {
+    self.ime = new_composition()
+    self.doc.paste(inout self.view, text)
+  }
+
+  pub fn backspace(inout self) -> Bool {
+    self.ime = new_composition()
+    self.doc.backspace(inout self.view)
+  }
+
+  pub fn delete_forward(inout self) -> Bool {
+    self.ime = new_composition()
+    self.doc.delete_forward(inout self.view)
+  }
+
+  pub fn move_left(inout self, extend: Bool) -> Unit { self.doc.move_left(inout self.view, extend) }
+  pub fn move_right(inout self, extend: Bool) -> Unit { self.doc.move_right(inout self.view, extend) }
+  pub fn move_word_left(inout self, extend: Bool) -> Unit { self.doc.move_word_left(inout self.view, extend) }
+  pub fn move_word_right(inout self, extend: Bool) -> Unit { self.doc.move_word_right(inout self.view, extend) }
+  pub fn move_home(inout self, extend: Bool) -> Unit { self.doc.move_home(inout self.view, extend) }
+  pub fn move_end(inout self, extend: Bool) -> Unit { self.doc.move_end(inout self.view, extend) }
+  pub fn select_all(inout self) -> Unit { self.doc.select_all(inout self.view) }
+
+  pub fn undo(inout self) -> Bool { self.doc.undo(inout self.view) }
+  pub fn redo(inout self) -> Bool { self.doc.redo(inout self.view) }
+
+  /* Clipboard payloads. Secrets return Option.none for both copy and cut
+   * (cut still deletes locally, it just never emits the plaintext). */
+  pub fn copy_selection(ref self) -> Option[String] {
+    if self.secret { return Option.none }
+    self.doc.copy_selection(ref self.view)
+  }
+
+  pub fn cut_selection(inout self) -> Option[String] {
+    if self.secret {
+      let _ = self.doc.delete_selection(inout self.view)
+      return Option.none
+    }
+    let payload = self.doc.copy_selection(ref self.view)
+    match payload {
+      .some(_) { let _ = self.doc.delete_selection(inout self.view) }
+      .none {}
+    }
+    payload
+  }
+
+  /* Map sweat_ui.input actions (plus EDIT_ACT_* word/home/end actions) onto
+   * the field. Copy/paste/cut are deliberately not handled here because they
+   * need the host clipboard; call copy_selection/paste/cut_selection. Returns
+   * true when the action was consumed. */
+  pub fn handle_action(inout self, act: U32, extend: Bool) -> Bool {
+    if act == ACT_LEFT {
+      self.move_left(extend)
+      return true
+    }
+    if act == ACT_RIGHT {
+      self.move_right(extend)
+      return true
+    }
+    if act == ACT_BACKSPACE { return self.backspace() }
+    if act == ACT_DELETE { return self.delete_forward() }
+    if act == ACT_SELECT_ALL {
+      self.select_all()
+      return true
+    }
+    if act == EDIT_ACT_WORD_LEFT {
+      self.move_word_left(extend)
+      return true
+    }
+    if act == EDIT_ACT_WORD_RIGHT {
+      self.move_word_right(extend)
+      return true
+    }
+    if act == EDIT_ACT_HOME || act == EDIT_ACT_DOC_START {
+      self.move_home(extend)
+      return true
+    }
+    if act == EDIT_ACT_END || act == EDIT_ACT_DOC_END {
+      self.move_end(extend)
+      return true
+    }
+    false
+  }
+
+  /* Safe-for-logs snapshot: never carries secret plaintext. */
+  pub fn snapshot(ref self) -> EditSnapshot {
+    EditSnapshot(
+      version: self.doc.version(),
+      byte_len: self.doc.byte_len(),
+      line_count: self.doc.line_count(),
+      caret_line: self.view.caret.line,
+      caret_col: self.view.caret.col,
+      secret: self.secret,
+      text: if self.secret { "" } else { self.value() }
+    )
+  }
+
+  /* Discard the value and its history (best-effort zeroize, then empty). */
+  pub fn wipe(inout self) -> Unit {
+    self.doc.wipe(inout self.view)
+    self.ime = new_composition()
+  }
+}
+
+/* ---------- tests ---------- */
+
+test "grapheme movement and deletion never split clusters" {
+  let limits = limits_multi()
+  var doc = document_empty(limits)
+  var view = new_view()
+  assert doc.insert_text(inout view, "ae\u{301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}!")
+  /* caret at end: "!" */
+  assert doc.backspace(inout view)
+  /* family emoji is one cluster */
+  assert doc.backspace(inout view)
+  assert doc.text() == "ae\u{301} "
+  doc.move_left(inout view, false)
+  /* now before the space, after e+combining acute */
+  assert doc.backspace(inout view)
+  assert doc.text() == "a "
+  assert doc.undo(inout view)
+  assert doc.text() == "ae\u{301} "
+}
+
+test "selection replace, paste as one undo step, undo and redo" {
+  let limits = limits_multi()
+  var doc = document_empty(limits)
+  var view = new_view()
+  assert doc.insert_text(inout view, "hello world")
+  doc.move_word_left(inout view, false)
+  doc.move_word_left(inout view, true)
+  doc.move_end(inout view, true)
+  assert doc.has_selection(ref view)
+  assert doc.selection_text(ref view) == "world"
+  assert doc.paste(inout view, "sweat \u{4E16}\u{754C}")
+  assert doc.text() == "hello sweat \u{4E16}\u{754C}"
+  assert doc.undo(inout view)
+  assert doc.text() == "hello world"
+  assert doc.has_selection(ref view)
+  assert doc.redo(inout view)
+  assert doc.text() == "hello sweat \u{4E16}\u{754C}"
+}
+
+test "word movement stops at word boundaries" {
+  let limits = limits_multi()
+  var doc = document_empty(limits)
+  var view = new_view()
+  assert doc.insert_text(inout view, "foo  bar_baz qux")
+  doc.move_word_left(inout view, false)
+  assert doc.selection_text(ref view) == ""
+  assert view.caret.col == 13usize
+  doc.move_word_left(inout view, false)
+  assert view.caret.col == 5usize
+  doc.move_word_right(inout view, false)
+  assert view.caret.col == 13usize
+  doc.move_word_right(inout view, false)
+  assert view.caret.col == 16usize
+  doc.move_word_right(inout view, false)
+  assert view.caret.col == 16usize
+}
+
+test "malformed and oversized input is rejected without side effects" {
+  var limits = limits_single()
+  limits.max_bytes = 8usize
+  var doc = document_empty(limits)
+  var view = new_view()
+  assert doc.insert_text(inout view, "abc")
+  doc.select_all(inout view)
+  let version = doc.version()
+  let bad = String.from_bytes(Bytes.from([255u8, 254u8]))
+  assert !doc.insert_text(inout view, bad)
+  assert doc.text() == "abc"
+  assert doc.version() == version
+  assert doc.has_selection(ref view)
+  assert !doc.insert_text(inout view, "way too long for this field")
+  assert doc.text() == "abc"
+  assert !doc.insert_text(inout view, "a\nb")
+  assert !doc.insert_text(inout view, "a\rb")
+  assert !doc.insert_text(inout view, "a\u{0}b")
+  assert doc.text() == "abc"
+  assert doc.version() == version
+  assert doc.selection_text(ref view) == "abc"
+}
+
+test "bounded undo history drops the oldest steps" {
+  var limits = limits_multi()
+  limits.max_history = 3usize
+  var doc = document_empty(limits)
+  var view = new_view()
+  assert doc.insert_text(inout view, "1")
+  assert doc.insert_text(inout view, "2")
+  assert doc.insert_text(inout view, "3")
+  assert doc.insert_text(inout view, "4")
+  assert doc.insert_text(inout view, "5")
+  assert doc.undo_depth() == 3usize
+  assert doc.undo(inout view)
+  assert doc.undo(inout view)
+  assert doc.undo(inout view)
+  assert doc.text() == "12"
+  assert !doc.undo(inout view)
+  assert doc.redo(inout view)
+  assert doc.text() == "123"
+}
+
+test "multiline movement keeps a goal column and joins lines" {
+  let limits = limits_multi()
+  var doc = document_empty(limits)
+  var view = new_view()
+  assert doc.insert_text(inout view, "abcd\nef\nghij")
+  assert doc.line_count() == 3usize
+  doc.move_up(inout view, false)
+  assert view.caret.line == 1usize && view.caret.col == 2usize
+  doc.move_up(inout view, false)
+  assert view.caret.line == 0usize && view.caret.col == 4usize
+  assert doc.backspace(inout view)
+  assert doc.text() == "abc\nef\nghij"
+  doc.move_home(inout view, false)
+  doc.move_down(inout view, true)
+  assert doc.selection_text(ref view) == "abc\n"
+  assert doc.delete_selection(inout view)
+  assert doc.text() == "ef\nghij"
+  assert doc.undo(inout view)
+  assert doc.text() == "abc\nef\nghij"
+}
+
+test "stale version edits are rejected" {
+  let limits = limits_multi()
+  var doc = document_empty(limits)
+  var view_a = new_view()
+  var view_b = new_view()
+  assert doc.insert_text(inout view_a, "base")
+  let seen = doc.version()
+  doc.move_doc_end(inout view_b, false)
+  assert doc.insert_text(inout view_b, "!")
+  assert !doc.replace_range_versioned(inout view_a, pos_of(0usize, 0usize), pos_of(0usize, 4usize), "stale", seen)
+  assert doc.text() == "base!"
+  assert doc.replace_range_versioned(inout view_a, pos_of(0usize, 0usize), pos_of(0usize, 4usize), "fresh", doc.version())
+  assert doc.text() == "fresh!"
+}
+
+test "secret field keeps plaintext out of copies, display and snapshots" {
+  var field = secret_field(7u32, "hunter2", "Password")
+  assert field.value() == "hunter2"
+  assert field.display_text() == "\u{25CF}\u{25CF}\u{25CF}\u{25CF}\u{25CF}\u{25CF}\u{25CF}"
+  field.select_all()
+  match field.copy_selection() {
+    .some(_) { assert false }
+    .none {}
+  }
+  let snap = field.snapshot()
+  assert snap.secret
+  assert snap.text == ""
+  assert snap.byte_len == 7usize
+  match field.cut_selection() {
+    .some(_) { assert false }
+    .none {}
+  }
+  assert field.is_empty()
+  assert field.undo()
+  assert field.value() == "hunter2"
+  field.wipe()
+  assert field.is_empty()
+  assert !field.undo()
+}
+
+test "text field settings surface: actions, paste and bounded clipboard" {
+  var field = text_field(3u32, "Ada", "Name")
+  assert field.value() == "Ada"
+  assert field.handle_action(ACT_BACKSPACE, false)
+  assert field.value() == "Ad"
+  assert field.paste("a Lovelace")
+  assert field.value() == "Ada Lovelace"
+  assert field.handle_action(EDIT_ACT_WORD_LEFT, false)
+  assert field.handle_action(EDIT_ACT_WORD_LEFT, true)
+  assert field.handle_action(EDIT_ACT_END, true)
+  match field.copy_selection() {
+    .some(s) { assert s == "Lovelace" }
+    .none { assert false }
+  }
+  assert field.handle_action(ACT_LEFT, false)
+  assert field.snapshot().text == "Ada Lovelace"
+  assert !field.handle_action(999u32, false)
+}
+
+test "empty insert is a no-op and delete at edges is a no-op" {
+  let limits = limits_single()
+  var doc = document_empty(limits)
+  var view = new_view()
+  let version = doc.version()
+  assert !doc.insert_text(inout view, "")
+  assert !doc.backspace(inout view)
+  assert !doc.delete_forward(inout view)
+  assert !doc.undo(inout view)
+  assert doc.version() == version
+  assert doc.insert_text(inout view, "x")
+  doc.move_left(inout view, false)
+  assert !doc.backspace(inout view)
+  assert doc.delete_forward(inout view)
+  assert doc.byte_len() == 0usize
+}

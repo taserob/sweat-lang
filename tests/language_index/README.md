@@ -5,6 +5,10 @@ This directory holds the proposed standalone Sweat adapter for the
 study, plus its generic proof/validation tests and independent verification
 harness.
 
+This adapter targets Sweat 1.1.7. The [upstream submission](https://github.com/ParkerrDev/language-index/pull/4)
+has independent pins. Verify the signed compiler and run upstream `make try`
+before updating those pins. Measurements from local replays are unofficial.
+
 ## Attribution and licence
 
 - The 96 shared tree programs and the catalogue harness are from Language
@@ -24,29 +28,59 @@ harness.
 ## Files
 
 - `sweat.py` — standalone catalogue adapter proposal (`kernels()`, `files()`,
-  `build(folder, tools)`), based on the reviewed community port. It uses only
-  upstream relative imports (`..cases`, `..emit`, `.step`).
-- `test_sweat.py` — compact generic proof/validation tests: inclusive-loop
-  bounds, `x - x/k` correlation, offsets, liveness, checked traps, `Int.min`
-  literals, signed table indices, scalar and table compounds, separators, single-statement bodies,
-  hoisting across removed loop declarations, full byte scans and nested loops,
-  invalid and reserved names, unbound reads, `Bool`/`Int` mismatches,
-  rule/structure checks, a synthetic replay of the schedule and scoring,
-  and optional compiled probes.
-- `verify.py` — independent verification harness. It checks exact canonical
-  source bytes (length/SHA-256, and byte-for-byte against an optional
-   reference), 96-kernel/driver structure, `fmt --check --no-cache`,
-  `check --forbid-unsafe --no-cache --human`, `adapter.build()`, 102 checks
-  of original and rewritten synthetic trees against independent expected
-  values and trap reasons, all 33,940 official answers, a zero-allocation replay,
-  5,675 single-input differential cases (304 traps), and 15 driver cases
-  against the unmodified upstream baseline. The verifier pins the upstream
-  translator, the 48 C source trees, emitted source, oracle files and both complete
-  sequences of inputs and expected answers.
+  `build(folder, tools)`); the published upstream baseline it would replace
+  is the Sweat 1.1.2 community port. It uses only
+  upstream relative imports (`..cases`, `..emit`, `.step`). Its opening
+  docstring explains its rewrites. The 1.1.7 formatter spaces
+  a plain short declaration (`f x = ...`) and keeps `->name=` attached.
+  `VERSION`/`REVISION`/`DIGEST` remain blank pending a published compiler.
+- `test_sweat.py` — 74 unittest methods in 9 classes. The generic
+  proof/validation tests cover inclusive-loop bounds and overflow proofs,
+  the `x - x/k` correlation, offsets, liveness, checked traps, the
+  `Int.min` literal (valid as a value, trapping as a table index), signed
+  table indices, scalar and table compounds, separators and
+  single-statement bodies, hoisting across removed loop declarations and
+  hoisting through rewritten ranges, full byte scans, byte/indexed and
+  strided loops, `min=`/`max=`, `#s`, named results, `for pat = iter`,
+  reductions (`sum`/`count`/`max(seed)`/`any`/`all`) including SPEC 12.4
+  guard shielding, outside-guard `max` tail folds, prefix-search `all`
+  tests and their rejections, `.abs()` trap proofs, byte-element fallbacks when an
+  element outlives its loop or is stored to, reduction
+  substitution-versus-materialization trap order, nonzero count seeds, and
+  nested loop bindings/mutations. Validation tests reject invalid and
+  reserved names, unbound reads, task mismatches and `Bool`/`Int`
+  mismatches. Shared-tree tests pin metadata, release-pin handling, the
+  exact source and structure, and the rule counts; replay tests cover the
+  harness snapshot, the read-only tokenizer cache, the synthetic schedule
+  and raw observations, and scoring with diagnostic controls. Compiled
+  probes run only when a compiler is supplied (`--compiler` or
+  `SWEAT_COMPILER`): the generic probe then replays the 288 checks below,
+  and the `min=`/`max=`/`var`-list, strided-loop and outside-guard
+  `max`/prefix-search tests additionally compile their small probes.
+- `verify.py` — independent verification harness. It checks the interface
+  and blank release metadata, attribution, exact canonical source bytes
+  (8,565 bytes, by length/SHA-256 and byte-for-byte against an optional
+  reference), the 96-kernel/driver structure (22 numeric, 74 text),
+  `fmt --check --no-cache`, `check --forbid-unsafe --no-cache --human`,
+  `adapter.build()`, and 288 generic probe launches: its synthetic cases
+  are rendered in both original and rewritten form into one compiled
+  probe program and checked against independent expected values and trap
+  reasons. It then locally replays the pinned Edition 10 base and
+  base+extra batches (288 launches, 33,940 answers), a zero-allocation
+  replay of the same 288 launches with a positive control, and a
+  differential edge suite against a locally built unmodified upstream
+  (published Sweat 1.1.2) baseline: 5,675 kernel inputs and 15 driver
+  cases (11,380 launches across both binaries; 304 candidate traps), plus
+  3 multi-input buffered-panic checks recorded in the edge fingerprint.
+  The verifier pins the upstream translator, oracle and extra-case files,
+  the 48 C source trees, the emitted source and baseline source, and both
+  complete sequences of inputs and expected answers. Passing it locally
+  is evidence for this proposal only; it is not an official Edition 10
+  entry, timing run or score.
 - `compare.py` — local replay of the two timed sessions against the four
   languages ahead of Sweat in Edition 10, published Sweat, the C anchor and
-  optional additional entries. `--preflight-only` stops after the official
-  checks below and writes `preflight.json` instead of timing.
+  optional additional entries. `--preflight-only` stops after the pinned
+  batch checks below and writes `preflight.json` instead of timing.
   `test_compare_extra.py` checks extra entries,
   trial ordering and scoring against the pinned checkout.
   Run the independent validity checks above before comparing performance.
@@ -73,41 +107,133 @@ python3 -B tests/language_index/test_compare_extra.py \
 For `verify.py`, `--archive` is optional; it accepts a canonical `.swt` file,
 a directory containing `tree-ranges.swt` or `adapters/tree-ranges.swt`, or a tar/tar.gz archive containing
 `adapters/tree-ranges.swt`. Without it,
-the harness still checks the canonical 12,610-byte source by SHA-256 and
-verifies all structural counts. `--work-dir PATH` can pin an empty private work
-directory used for HOME, `TMPDIR`, `XDG_CACHE_HOME`, `SWEAT_CACHE_DIR`, builds and temporary files; otherwise a fresh
+the harness still checks the canonical 8,565-byte source by length and
+SHA-256 and verifies all structural counts. `--work-dir PATH` can pin a
+private work directory used for HOME, `TMPDIR`, `XDG_CACHE_HOME`,
+`SWEAT_CACHE_DIR`, builds and temporary files; it must be outside the
+Language Index checkout and empty if it already exists. Otherwise a fresh
 temporary directory is created. For `test_sweat.py`, `LANGUAGE_INDEX` and
-`SWEAT_COMPILER` can be set instead of its flags.
+`SWEAT_COMPILER` can be set instead of its flags; without a compiler the
+compiled-probe tests skip.
 
-The compiler must support the emitted syntax and APIs (short functions,
-zero-initialized `var name` locals,
-single-statement bodies including nested loop controls, checked postfix updates,
-`ArgView as Arg`, `s.size`/indexing, `StackBufWriter`, and `for`/`..=`/`..`
-ranges). The adapter keeps the shared loop indices and each `s[i]` read,
-including in full scans. A top-level `size = len(s)` cache read at most
-three times is inlined as direct `s.size` reads (immutable parameter, bound
-snapshotted once by counted loops). The verifier requires 33 inlined length
-aliases and zero hoisted declarations across all 96 tasks. The two more
-frequently read caches in `period` and `rotation` stay. The 111 declarations spelled `var name` initialize
-an `Int` to zero on each execution. The emitter uses 60 checked postfix
-updates and five compound assignments (four table updates and one
-remainder). A leading integer literal in a table index gets an `i64`
-suffix when needed to keep intermediate arithmetic signed. Builds use
-`--release --strip --forbid-unsafe --no-cache`.
-Sweat's `--strip` omits DWARF and retains the ELF symbol table. Both local
-builds must be static x86-64 PIEs with no interpreter, dynamic segment or
-writable executable segments, and a non-executable stack.
+The compiler must support the emitted syntax and APIs: short functions
+with inferred unannotated parameters (there is no `ArgView as Arg` alias),
+zero-initialized `var name` and `var table[257]` declarations including
+merged `var` lists, named results (`->name=` and `->name=init:`),
+single-statement bodies including nested loop controls and tail-of-scope
+`:` bodies, checked postfix updates, `v min=`/`v max=`, ternary
+conditionals, checked `E.abs()`, containment (`E in LO..=HI`, `LO..HI`
+or a list of distinct literals), the `#s` prefix
+length (exactly `s.size` on an `ArgView`), `for pat = iter` counted
+ranges (`..`/`..=`, `by 2` strides), byte and indexed iteration
+(`for x=s` / `for i,x=s`), reductions (`sum`/`count`/`max(seed)`/
+`any`/`all` with chained clauses), `s[i]` indexing, `StackBufWriter`,
+and the `run_num`/`run_txt` dispatch functions. Builds use
+`--release --strip --forbid-unsafe --no-cache`; Sweat's `--strip` omits
+DWARF and retains the ELF symbol table. The verifier's ELF check
+requires both local builds (candidate and upstream baseline) to be
+static x86-64 PIEs with no interpreter or dynamic segment, no writable
+executable segments, and a non-executable stack.
+
+Loop and index semantics are proof-gated, not a blanket keep-or-drop of
+`i`. A counted-loop index still denotes its position in a counted range
+and in indexed byte iteration (`for i,x=s`). It is dropped as an index
+when a counted `len(s)` loop begins with `x = s[i]`, the element `x` is
+not read after the loop, is never stored to in the remaining body and
+`i` is not read again there (`for x=s`; a still-used index becomes
+`for i,x=s`), or when `i` is read solely inside `s[i]`, in which case
+every such read is replaced by the byte value itself and the loop is
+`for i=s` with `i` denoting the byte, not the position. An element read
+after its loop or stored to stays a counted loop (`for i=#s`, `x:=s[i]`).
+The same proof permits adding or subtracting a literal from 0 to 255
+at each use of the byte. Those operations fit in signed `Int`. A zero
+store immediately after table initialization is redundant only when its
+index is a literal within the freshly zeroed table.
+Strided `by 2` loops fire only when the `+2` step provably cannot
+overflow. Reductions preserve evaluation and trap order: a guard is
+emitted only when the original `if` wrapped the pre-statements and the
+update together (SPEC 12.4 shields the whole body); an outside-prefix
+predicate folds into the tail for `count`/`sum`, and for `max` folds to
+`G ? E : seed` only when the seed is entry-safe (a literal, `n`, `#s`, or
+`-literal`), so the fallback re-evaluates to the same trapless value and
+is a no-op against an accumulator that starts at the seed and only
+rises. Decrement accumulators and nonzero `sum` seeds are never
+folded into a reduction. A descending search keeps its original order
+and early exit (its inner prefix condition may become an `all` test),
+and an accumulator update is never hoisted ahead of
+trailing body statements. A reduction is substituted into the return
+expression only when the single accumulator load is unconditional and
+precedes any possible trap or read of a variable the loop writes. Otherwise
+it is materialized at the loop's original position. Clause variables
+bound by a byte/indexed/reduction clause do not outlive it. A prefix
+search `j = INIT; while j < B && P { j++ }; if j == B { return A }`
+becomes `if (all j=INIT..B: P) return A` only when `INIT <= B` is
+structurally proved (identical bounds, signed-literal bounds, a zero
+start against `len(s)`, the enclosing counted-loop variable against
+its own bound, or a literal start against a `name > lit`/`name >= lit`
+conjunct of the enclosing `while` test) with no store to the compared
+names since that loop was entered -- entering a loop body replaces the
+proof context, so a fact from before the loop can never be used inside
+it after a backedge assignment -- and `j` has no other store or load,
+the returned value does not read `j`, and no reduction occurs in
+INIT/bound/`P`. The parenthesized `all` test evaluates INIT then the
+bound snapshot and `P` for the same indices in the same order as the
+`while` did, and runs after the fused reduction forms, which win
+where they apply.
+
+The emitter can substitute a single-use arithmetic temporary into the
+next compound update of a simple name. The load must be unconditional
+and precede any other expression that could trap. In a return of
+`x<0?-x:x`, `x.abs()` preserves the checked negation's overflow at
+`Int.min`. Folding `v-=x` into `v+=x.abs()` still requires proof that
+`x` cannot be `Int.min`: subtracting that value can succeed.
+
+Hoisting is the generic tree-scoping mechanism the verifier constrains
+for the shared trees: tree variables are function-scoped while Sweat
+blocks are lexically scoped, so the emitter predeclares assigned names
+read outside a visible declaration (including `++`/`--` and `min=`/`max=`
+targets) as zero-initialized top-level `var` names. Loop and clause
+pattern bindings do not hoist out of their loop, which is why the
+byte-element and clause-variable fallbacks above exist. For all 96
+shared trees the verifier and `SharedTreeTests` require
+`emitter.hoisted` to be empty, so the canonical source contains no
+hoisted row; the generic tests exercise hoisted forms such as
+`var i` and `var i,x` on synthetic trees.
+
+A top-level `name = len(s)` cache read at most three times, stored to
+exactly once, never hoisted and never read before its definition, is
+inlined as direct `#s` reads (the `ArgView` parameter is immutable and a
+counted loop snapshots its bound once). The verifier and
+`SharedTreeTests` count 34 such tasks; `rotation` is not among them, so
+its `size` name remains (`size:=#s`), while `period` keeps only the
+named-result header (`->size=#s:`) and reads `#s` directly. Canonical
+counts in the emitted kernels are:
+52 `for`, 28 `while`, 43 textual `var ` occurrences (merged lists mean
+49 declared names in all, 12 of them `table[257]` and 37 others; each
+`var name`/`var table[257]` binding initializes an `Int`/zero-filled
+table to zero per execution), 1 `else if`, 46 postfix `++`/`--`
+occurrences (4 of them `table[...]++`) and 1 textual `%=`. Compound
+rewrites counted on the rewritten AST are a separate number: 5.
+Loop-candidate rules over the 96 trees are `simple` 83, `offset` 5,
+`inclusive_body_dominates_exit` 4, `inclusive_bound_lt_intmax` 3 and
+`inclusive_literal` 1. The full source contains 62 `#s`, 7 ` by 2`,
+5 ` min=`, 7 ` max=` and 2 semicolons. A leading integer literal in a
+table index gets an `i64` suffix when needed to keep intermediate
+arithmetic signed.
 
 **Buffered output on panic.** The candidate flushes its writer when full and
 at successful completion. If a later input panics, earlier lines still in
 the buffer are lost. The published driver prints each line immediately.
 The verifier checks this difference separately for `root`, `coins` and
-`edit`, including the failing kernel and reason. All official inputs finish
-normally and require byte-identical output and empty stderr.
+`edit`, including the failing kernel and reason. In the pinned official
+batches all inputs finish normally and require byte-identical output and
+empty stderr; the buffered-panic difference is outside those batches and
+is checked only by the edge suite.
 
 **Allocation check.** `verify.py` builds a separate executable that reads
-`std.rt.heap_alloc_count()` after the driver returns. All 288 official launches
-must give the same answers with zero calls to the Sweat heap allocator. A
+`std.rt.heap_alloc_count()` after the driver returns. All 288 launches in
+the pinned official batches must give the same answers with zero calls
+to the Sweat heap allocator. A
 control launch copies the program name into an owned string and must trip the
 same check. The count includes freed temporaries. It excludes the stack, direct
 memory mappings and foreign allocators. The timed executable has no counter
@@ -294,13 +420,16 @@ followed by re-hashing the staged files and observers. It then writes
 `preflight.json` and exits successfully without entering timed collection:
 no `meter`/`peak` launches, `rows.jsonl`, timed `report.json`, scoring,
 host sampler or CPU pinning. On any source, token, tool, staging or
-official-answer mismatch it fails non-zero before writing the report, and
-the fresh `--out` directory requirement is unchanged.
+official-answer mismatch it fails non-zero before writing
+`preflight.json`, and the fresh `--out` directory requirement is unchanged.
 
 Flag semantics in preflight mode are explicit:
 
-- `--observe` and `--observe-ms` are rejected (exit 2, before any I/O):
-  the sampler brackets timed launches only. Omit both for preflight.
+- `--observe` combined with `--preflight-only` is rejected (exit 2,
+  `preflight_conflict`, before any file I/O), and `--observe-ms` without
+  `--observe`, or outside 250..60,000, is also rejected (exit 2): the
+  sampler brackets timed launches only, and preflight never enters timed
+  collection. Omit both for preflight.
 - `--recompile` is allowed and well-defined: the baseline is built and
   edge-checked, staged as `Sweat-recompiled`, put through
   `verify_official`, and recorded as `differential`.
@@ -316,8 +445,10 @@ python3 -B tests/language_index/compare.py \
   --extra Ada --extra Pascal --extra JavaScript --extra TypeScript --extra Tcl
 ```
 
-`preflight.json` is distinct from the timed report and contains no costs,
-ranks or row hashes. It records `preflight_only: true`, `timed: false`,
+`preflight.json` is distinct from the timed report and contains no
+timed measurements, ranks, rows or row hashes (its token records are
+source measurements, not timed costs). It records
+`preflight_only: true`, `timed: false`,
 the staged `field` (including diagnostic entries) and `ranked_field`, the
 `recompile` flag and `differential`, an `extras` list when `--extra` was
 used, per-suite `artifacts` (staged `argv0`/`cwd`, executable and source

@@ -27,6 +27,14 @@ remain the default for these targets from Linux. Ad hoc sign Mac executables
 produced on Linux with `codesign --force --sign - ./program` on the Mac before
 running them. See [desktop support](../docs/DESKTOP.md).
 
+On Windows x64 the desktop runtime gives `fn_addr` a stable Win64 entry
+point for each callback. It supports up to 256 scalar or pointer arguments
+and a scalar or `Unit` result. Passing or returning aggregates by value
+through these callbacks produces `E1401`. Match the parameter types and
+lifetimes to the native API. [Callback tests](../tests/fixtures/win_callbacks.swt)
+exercise mixed integer and floating-point arguments in registers and on
+the stack.
+
 For iOS, use `--target ios-arm64 --emit-obj` for a device or `--target ios-simulator-arm64 --emit-obj` for an Apple silicon simulator. Link the resulting Mach-O object with the corresponding iOS SDK. See [Linking Sweat into an iOS app](../docs/IOS.md) for a C and Swift example, runtime dependencies and limitations.
 
 Linux x86-64, AArch64, and Wasm32 all implement algebraic effect operations and handlers. Wasm32 supports tail-resuming operations, abortive clauses, general non-tail or multi-shot continuation capture (including `fails`/`?`/`else`, `match`, `if let`, `loop`/`while`/`for`, recursive calls, multi-perform stages, generic specializations, closures, concrete methods, `dyn Trait` dispatch, nested handlers, and dynamic shadow-stack borrow rebasing), and Wasm SIMD128 (`v128` memory intrinsics and loop vectorization). Both x86-64 and AArch64 support call-site & non-escaping closure inlining, checked-math flag folding, loop hoisting, and CPUID/HWCAP-guarded hardware SIMD & crypto acceleration. Callback types, built-in `io` and `async` effects, and generic effect arguments are checked on all three targets. [Effect & backend regression suite](../tests/test_backends.py)

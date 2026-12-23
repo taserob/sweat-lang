@@ -5,8 +5,9 @@ module walk
 use std.core (cstr_alloc, ptr_off)
 use std.rt (
   syscall, heap_alloc, heap_free, mem_find_byte, mem_find_byte2, load_u8, load_u32, load_u64, copy_bytes, store_u32, store_u64,
-  str_from_parts, str_ptr, store_u8, to_i32, to_usize, to_u8, to_int, to_u64
+  str_from_parts, str_ptr, store_u8, to_i32, to_u32, to_usize, to_u8, to_int, to_u64
 )
+use std.thread (Thread)
 
 @cfg(all(target_arch = "aarch64", target_os = "linux"))
 const OPENAT: Int = 56
@@ -46,8 +47,25 @@ fn basic(name: String, kind: U8) -> Entry {
 }
 
 @cfg(target_os = "linux")
+fn read_stat_m(fd: Int, cp: RawPtr, flags: Int, sb: RawPtr, mask: Int) unsafe io -> Int {
+  syscall(STATX, fd, cp, flags, mask, sb)
+}
+
+@cfg(target_os = "linux")
 fn read_stat(fd: Int, cp: RawPtr, flags: Int, sb: RawPtr) unsafe io -> Int {
-  syscall(STATX, fd, cp, flags, 2047, sb)
+  read_stat_m(fd, cp, flags, sb, 2047)
+}
+
+// Narrow statx masks for hot paths that never read timestamps:
+// 1799 = TYPE|MODE|NLINK|INO|SIZE|BLOCKS (0x0707), 3 = TYPE|MODE.
+@cfg(target_os = "linux")
+fn read_stat_reduce(fd: Int, cp: RawPtr, flags: Int, sb: RawPtr) unsafe io -> Int {
+  read_stat_m(fd, cp, flags, sb, 1799)
+}
+
+@cfg(not(target_os = "linux"))
+fn read_stat_reduce(fd: Int, cp: RawPtr, flags: Int, sb: RawPtr) unsafe io -> Int {
+  read_stat(fd, cp, flags, sb)
 }
 
 // Both desktop runtimes normalize fstatat to the x86-64 stat layout.
@@ -633,13 +651,16 @@ fn walk_dents_deep(parent: Int, sub_ptr: RawPtr, sub_len: USize, pfx_ptr: RawPtr
   let _ = darwin_close_fd(close_fn, cfd)
 }
 
-@cfg(not(target_os = "macos"))
+@cfg(all(not(target_os = "macos"), not(target_os = "linux")))
 pub fn fast_paths(path: String, prefix: String, extension: String, ending: U8, kind: U8,
-  hidden: Bool, literal: String, fold: Bool, min_depth: Int, max_depth: Int) io -> Option[Int] { Option.none }
+  hidden: Bool, ignore: Bool, literal: String, fold: Bool, min_depth: Int, max_depth: Int) io -> Option[Int] { Option.none }
 
 @cfg(target_os = "macos")
 pub fn fast_paths(path: String, prefix: String, extension: String, ending: U8, kind: U8,
-  hidden: Bool, literal: String, fold: Bool, min_depth: Int, max_depth: Int) io -> Option[Int] {
+  hidden: Bool, ignore: Bool, literal: String, fold: Bool, min_depth: Int, max_depth: Int) io -> Option[Int] {
+  // The Darwin streamer cannot bail out once output has flushed, so
+  // ignore mode keeps using the ordinary scan there (unchanged).
+  if ignore { return Option.none }
   let plen = path.len()
   let prefix_len = prefix.len()
   if plen == 0usize || plen >= 1024usize || path.contains("\0") { return Option.none }
@@ -876,6 +897,1529 @@ pub fn fast_paths(path: String, prefix: String, extension: String, ending: U8, k
   }
 }
 
+// ---------- Linux streaming fast_paths (openat + getdents64) ----------
+// Single-threaded recursive walk emitting matches directly into a 64 KiB
+// stdout buffer: no heap Strings, no cstr_alloc per directory, no Job/Batch
+// machinery. `kind` 8/10 emits only that file type; kind 0 emits every
+// entry (directories with a trailing slash, matching the ordinary scan
+// path). Returns Option: none = bail out before anything reached stdout
+// (caller falls back to the ordinary scan, which reproduces exact errors);
+// some(0) ok, some(1) per-entry errors reported, some(2) write failure.
+// In ignore mode all output is buffered (bounded) and the walk bails out
+// to the fallback scan if any ignore/control file appears, so exact
+// ignore-rule semantics are preserved; hidden filtering is applied here.
+
+@cfg(target_os = "linux")
+const LINUX_FAST_BUF: USize = 65536usize
+
+// Streaming (-u / no-ignore) stdout buffer: flush every 256 KiB
+// instead of 64 KiB to cut write syscalls fourfold.
+@cfg(target_os = "linux")
+const LINUX_STREAM_BUF: USize = 262144usize
+
+// Ignore mode buffers the whole output (bounded) so encountering an
+// ignore/control file can still bail out to the exact fallback scan
+// before anything reaches stdout. Past the cap we bail the same way.
+@cfg(target_os = "linux")
+const LINUX_FAST_MAX_BUFFERED: USize = 268435456usize
+
+@cfg(all(target_arch = "aarch64", target_os = "linux"))
+const LINUX_WRITE: Int = 64
+@cfg(not(all(target_arch = "aarch64", target_os = "linux")))
+const LINUX_WRITE: Int = 1
+
+@cfg(target_os = "linux")
+fn linux_write_fd(fd: Int, ptr: RawPtr, len: USize) unsafe io -> Bool {
+  var sent = 0usize
+  while sent < len {
+    let n = syscall(LINUX_WRITE, fd, ptr_off(ptr, sent), len - sent)
+    if n == -4 { continue }
+    if n <= 0 { return false }
+    sent += to_usize(n)
+  }
+  true
+}
+
+@cfg(target_os = "linux")
+fn linux_write_all(ptr: RawPtr, len: USize) unsafe io -> Bool { linux_write_fd(1, ptr, len) }
+
+// Per-depth reusable buffers for the recursive walks. A sequential
+// (single-thread) recursion is active at each depth at most once, so
+// one getdents buffer and one display-prefix buffer per depth level
+// serve every directory at that depth: allocated lazily on first use
+// and freed once at the end, instead of alloc/free per directory.
+// Record layout per depth (24 bytes): getdents buf, prefix buf, prefix cap.
+@cfg(target_os = "linux")
+const LINUX_POOL_DEPTHS: USize = 257usize
+
+@cfg(target_os = "linux")
+fn linux_pool_new() unsafe -> RawPtr {
+  let pool = heap_alloc(LINUX_POOL_DEPTHS * 24usize)
+  if std.rt.int_from_ptr(pool) == 0usize { return pool }
+  for i in 0usize..LINUX_POOL_DEPTHS * 3usize { store_u64(pool, i * 8usize, 0u64) }
+  pool
+}
+
+@cfg(target_os = "linux")
+fn linux_pool_buf(pool: RawPtr, depth: Int) unsafe -> RawPtr {
+  if depth < 0 || to_usize(depth) >= LINUX_POOL_DEPTHS { return std.rt.ptr_from_int(0usize) }
+  let slot = ptr_off(pool, to_usize(depth) * 24usize)
+  var p = std.rt.ptr_from_int(to_usize(load_u64(slot, 0usize)))
+  if std.rt.int_from_ptr(p) == 0usize {
+    p = heap_alloc(LINUX_FAST_BUF)
+    if std.rt.int_from_ptr(p) != 0usize { store_u64(slot, 0usize, to_u64(std.rt.int_from_ptr(p))) }
+  }
+  p
+}
+
+@cfg(target_os = "linux")
+fn linux_pool_pfx(pool: RawPtr, depth: Int, need: USize) unsafe -> RawPtr {
+  if depth < 0 || to_usize(depth) >= LINUX_POOL_DEPTHS { return std.rt.ptr_from_int(0usize) }
+  let slot = ptr_off(pool, to_usize(depth) * 24usize)
+  let cap = to_usize(load_u64(slot, 16usize))
+  if cap >= need { return std.rt.ptr_from_int(to_usize(load_u64(slot, 8usize))) }
+  let nb = heap_alloc(need)
+  if std.rt.int_from_ptr(nb) == 0usize { return nb }
+  let old = load_u64(slot, 8usize)
+  if old != 0u64 { heap_free(std.rt.ptr_from_int(to_usize(old))) }
+  store_u64(slot, 8usize, to_u64(std.rt.int_from_ptr(nb)))
+  store_u64(slot, 16usize, to_u64(need))
+  nb
+}
+
+@cfg(target_os = "linux")
+fn linux_pool_free(pool: RawPtr) unsafe -> Unit {
+  if std.rt.int_from_ptr(pool) == 0usize { return }
+  for d in 0usize..LINUX_POOL_DEPTHS {
+    let slot = ptr_off(pool, d * 24usize)
+    let buf = load_u64(slot, 0usize)
+    if buf != 0u64 { heap_free(std.rt.ptr_from_int(to_usize(buf))) }
+    let pfx = load_u64(slot, 8usize)
+    if pfx != 0u64 { heap_free(std.rt.ptr_from_int(to_usize(pfx))) }
+  }
+  heap_free(pool)
+}
+
+// Growable byte arena append, used for output buffers, error text,
+// name tables and shared-record streams in the parallel variants.
+@cfg(target_os = "linux")
+fn linux_arena_append(inout buf: RawPtr, inout len: USize, inout cap: USize, src: RawPtr, n: USize) unsafe -> Bool {
+  if len + n > cap {
+    var next = if cap == 0usize { LINUX_FAST_BUF } else { cap * 2usize }
+    while next < len + n { next *= 2usize }
+    let nb = heap_alloc(next)
+    if std.rt.int_from_ptr(nb) == 0usize { return false }
+    if cap > 0usize {
+      copy_bytes(nb, buf, len)
+      heap_free(buf)
+    }
+    buf = nb
+    cap = next
+  }
+  copy_bytes(ptr_off(buf, len), src, n)
+  len += n
+  true
+}
+
+@cfg(target_os = "linux")
+fn linux_open_dir(parent: Int, name: RawPtr) unsafe io -> Int {
+  loop {
+    let fd = syscall(OPENAT, parent, name, DIR_FLAGS, 0)
+    if fd >= 0 || fd != -4 { return fd }
+  }
+}
+
+@cfg(target_os = "linux")
+fn linux_close_dir(fd: Int) unsafe io -> Int { syscall(CLOSE, fd) }
+
+@cfg(target_os = "linux")
+fn linux_kind(fd: Int, name: RawPtr, sb: RawPtr) unsafe io -> U8 {
+  let rc = unsafe { read_stat_m(fd, name, 256, sb, 3) }
+  if rc < 0 { return 0u8 }
+  let mode = unsafe { load_u32(sb, 28usize) }
+  to_u8((mode >> 12u32) & 15u32)
+}
+
+@cfg(target_os = "linux")
+fn linux_match_name(np: RawPtr, n: USize, ext: RawPtr, ext_len: USize,
+  needle: RawPtr, length: USize, fold: Bool, initial: U8, upper: U8) unsafe -> Bool {
+  if ext_len > 0usize {
+    if n <= ext_len { return false }
+    var i = 0usize
+    while i < ext_len {
+      let c = load_u8(np, n - ext_len + i)
+      let b = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+      if b != load_u8(ext, i) { return false }
+      i += 1usize
+    }
+  }
+  if length > 0usize {
+    if n < length { return false }
+    var start = 0usize
+    let stop = n - length + 1usize
+    while start < stop {
+      let skip = mem_find_byte2(ptr_off(np, start), stop - start, initial, upper)
+      start += skip
+      if start == stop { return false }
+      var j = 1usize
+      while j < length {
+        var c = load_u8(np, start + j)
+        if fold && c >= 65u8 && c <= 90u8 { c += 32u8 }
+        if c != load_u8(needle, j) { break }
+        j += 1usize
+      }
+      if j == length { return true }
+      start += 1usize
+    }
+    return false
+  }
+  true
+}
+
+@cfg(target_os = "linux")
+fn linux_emit(out_buf: RawPtr, inout out_len: USize, pfx_ptr: RawPtr, pfx_len: USize,
+  name_ptr: RawPtr, name_len: USize, ending: U8, slash: Bool, inout flushed: Bool,
+  buffering: Bool, inout big: RawPtr, inout big_len: USize, inout big_cap: USize,
+  inout bail: Bool) unsafe io -> Bool {
+  let extra = if slash { 1usize } else { 0usize }
+  let rec = pfx_len + name_len + extra + 1usize
+  if buffering {
+    if big_len + rec > LINUX_FAST_MAX_BUFFERED { bail = true; return false }
+    if big_len + rec > big_cap {
+      // Pre-size buffered output at 2 MiB: bench-scale outputs then
+      // need at most a couple of growth copies instead of repeated
+      // doubling from 64 KiB (realloc + copy + munmap per growth).
+      var next = if big_cap == 0usize { 2097152usize } else { big_cap * 2usize }
+      while next < big_len + rec { next *= 2usize }
+      let nb = heap_alloc(next)
+      if std.rt.int_from_ptr(nb) == 0usize { bail = true; return false }
+      if big_cap > 0usize {
+        copy_bytes(nb, big, big_len)
+        heap_free(big)
+      }
+      big = nb
+      big_cap = next
+    }
+    copy_bytes(ptr_off(big, big_len), pfx_ptr, pfx_len)
+    copy_bytes(ptr_off(big, big_len + pfx_len), name_ptr, name_len)
+    if slash { store_u8(big, big_len + pfx_len + name_len, 47u8) }
+    store_u8(big, big_len + pfx_len + name_len + extra, ending)
+    big_len += rec
+    return true
+  }
+  if out_len + rec > LINUX_STREAM_BUF {
+    if out_len > 0usize {
+      if !linux_write_all(out_buf, out_len) { return false }
+      flushed = true
+      out_len = 0usize
+    }
+    if rec > LINUX_STREAM_BUF {
+      var ok = true
+      if pfx_len > 0usize { ok = linux_write_all(pfx_ptr, pfx_len) }
+      if ok { flushed = true }
+      if ok && name_len > 0usize { ok = linux_write_all(name_ptr, name_len) }
+      if ok && slash {
+        var sb_byte: [U8; 1] = [47u8]
+        ok = linux_write_all(std.rt.addr_of(sb_byte[0usize]), 1usize)
+      }
+      var end_byte: [U8; 1] = [ending]
+      if ok { ok = linux_write_all(std.rt.addr_of(end_byte[0usize]), 1usize) }
+      return ok
+    }
+  }
+  if pfx_len > 0usize { copy_bytes(ptr_off(out_buf, out_len), pfx_ptr, pfx_len) }
+  copy_bytes(ptr_off(out_buf, out_len + pfx_len), name_ptr, name_len)
+  if slash { store_u8(out_buf, out_len + pfx_len + name_len, 47u8) }
+  store_u8(out_buf, out_len + pfx_len + name_len + extra, ending)
+  out_len += rec
+  true
+}
+
+@cfg(target_os = "linux")
+fn linux_display(pfx_ptr: RawPtr, pfx_len: USize, name_ptr: RawPtr, name_len: USize) unsafe -> String {
+  let total = pfx_len + name_len
+  let data = heap_alloc(total + 1usize)
+  if pfx_len > 0usize { copy_bytes(data, pfx_ptr, pfx_len) }
+  if name_len > 0usize { copy_bytes(ptr_off(data, pfx_len), name_ptr, name_len) }
+  store_u8(data, total, 0u8)
+  str_from_parts(data, total)
+}
+
+// Names whose presence activates ignore handling in the ordinary scan
+// (.gitignore/.ignore/.fdignore rules, .git repository discovery).
+// In ignore mode the streaming walk bails out on any of these so the
+// fallback scan applies the exact rule semantics.
+@cfg(target_os = "linux")
+fn linux_is_control(np: RawPtr, n: USize) unsafe -> Bool {
+  if n == 4usize {
+    return load_u8(np, 1usize) == 103u8 && load_u8(np, 2usize) == 105u8 && load_u8(np, 3usize) == 116u8
+  }
+  if n == 7usize {
+    return load_u8(np, 1usize) == 105u8 && load_u8(np, 2usize) == 103u8 && load_u8(np, 3usize) == 110u8 && load_u8(np, 4usize) == 111u8 && load_u8(np, 5usize) == 114u8 && load_u8(np, 6usize) == 101u8
+  }
+  if n == 9usize {
+    return load_u8(np, 1usize) == 102u8 && load_u8(np, 2usize) == 100u8 && load_u8(np, 3usize) == 105u8 && load_u8(np, 4usize) == 103u8 && load_u8(np, 5usize) == 110u8 && load_u8(np, 6usize) == 111u8 && load_u8(np, 7usize) == 114u8 && load_u8(np, 8usize) == 101u8
+  }
+  if n == 10usize {
+    return load_u8(np, 1usize) == 103u8 && load_u8(np, 2usize) == 105u8 && load_u8(np, 3usize) == 116u8 && load_u8(np, 4usize) == 105u8 && load_u8(np, 5usize) == 103u8 && load_u8(np, 6usize) == 110u8 && load_u8(np, 7usize) == 111u8 && load_u8(np, 8usize) == 114u8 && load_u8(np, 9usize) == 101u8
+  }
+  false
+}
+
+// In buffering (ignore) mode errors are collected and printed only if
+// the walk completes without bailing, so a fallback never duplicates
+// stderr lines the ordinary scan already reported.
+@cfg(target_os = "linux")
+fn linux_note_error(buffering: Bool, inout err_buf: RawPtr, inout err_len: USize, inout err_cap: USize,
+  pfx_ptr: RawPtr, pfx_len: USize, name_ptr: RawPtr, name_len: USize, err: Int, open: Bool) unsafe io -> Unit {
+  let display = linux_display(pfx_ptr, pfx_len, name_ptr, name_len)
+  let line = if open { "cannot open {display} (errno {err})" } else { "cannot inspect {display}" }
+  if buffering {
+    let _ = linux_arena_append(inout err_buf, inout err_len, inout err_cap, str_ptr(line), line.len())
+    var nl: [U8; 1] = [10u8]
+    let _ = linux_arena_append(inout err_buf, inout err_len, inout err_cap, std.rt.addr_of(nl[0usize]), 1usize)
+  } else {
+    std.io.eprintln("sfd: " + line)
+  }
+}
+
+@cfg(target_os = "linux")
+fn linux_walk(fd: Int, pfx_ptr: RawPtr, pfx_len: USize, depth: Int, min_depth: Int, max_depth: Int,
+  kind: U8, hidden: Bool, ext_ptr: RawPtr, ext_len: USize, lit_ptr: RawPtr, lit_len: USize,
+  fold: Bool, initial: U8, upper: U8, ending: U8, out_buf: RawPtr, inout out_len: USize,
+  inout written: Bool, inout failed: Bool, inout flushed: Bool, inout bail: Bool,
+  buffering: Bool, control: Bool, inout big: RawPtr, inout big_len: USize, inout big_cap: USize,
+  inout err_buf: RawPtr, inout err_len: USize, inout err_cap: USize, pool: RawPtr, sb: RawPtr) unsafe io -> Unit {
+  let buf = linux_pool_buf(pool, depth)
+  if std.rt.int_from_ptr(buf) == 0usize { failed = true; return }
+  var batches = 0
+  var done = false
+  while !done {
+    let rc = syscall(GETDENTS, fd, buf, LINUX_FAST_BUF)
+    if rc == -4 { continue }
+    if rc < 0 {
+      if batches == 0 && !flushed {
+        bail = true
+      } else {
+        failed = true
+        if pfx_len > 0usize {
+          linux_note_error(buffering, inout err_buf, inout err_len, inout err_cap, pfx_ptr, 0usize, pfx_ptr, pfx_len - 1usize, 0 - rc, true)
+        } else {
+          linux_note_error(buffering, inout err_buf, inout err_len, inout err_cap, pfx_ptr, 0usize, pfx_ptr, 0usize, 0 - rc, true)
+        }
+      }
+      break
+    }
+    if rc == 0 { break }
+    batches += 1
+    let limit = to_usize(rc)
+    var pos = 0usize
+    while pos < limit {
+      if limit - pos < 20usize {
+        if !flushed { bail = true } else { failed = true }
+        done = true
+        break
+      }
+      let reclen = to_usize(load_u32(buf, pos + 16usize) & 65535u32)
+      if reclen < 20usize || reclen > limit - pos {
+        if !flushed { bail = true } else { failed = true }
+        done = true
+        break
+      }
+      let np = ptr_off(buf, pos + 19usize)
+      let n = mem_find_byte(np, reclen - 19usize, 0u8)
+      pos += reclen
+      if n == reclen - 19usize {
+        if !flushed { bail = true } else { failed = true }
+        done = true
+        break
+      }
+      if n == 0usize { continue }
+      let dot = load_u8(np, 0usize) == 46u8
+      if dot && control && linux_is_control(np, n) { bail = true; done = true; break }
+      if dot && (n == 1usize || (n == 2usize && load_u8(np, 1usize) == 46u8)) { continue }
+      if dot && !hidden { continue }
+      var dtype = load_u8(buf, pos - reclen + 18usize)
+      if dtype == 0u8 { dtype = linux_kind(fd, np, sb) }
+      let entry_depth = depth + 1
+      if dtype == 4u8 {
+        if kind == 0u8 && entry_depth >= min_depth && entry_depth <= max_depth && linux_match_name(np, n, ext_ptr, ext_len, lit_ptr, lit_len, fold, initial, upper) {
+          written = linux_emit(out_buf, inout out_len, pfx_ptr, pfx_len, np, n, ending, true, inout flushed,
+            buffering, inout big, inout big_len, inout big_cap, inout bail)
+          if !written { done = true; break }
+        }
+        if entry_depth < max_depth && entry_depth < 256 {
+          let clen = pfx_len + n + 1usize
+          let child_pfx = linux_pool_pfx(pool, entry_depth, clen)
+          if std.rt.int_from_ptr(child_pfx) == 0usize {
+            if !flushed { bail = true; done = true; break }
+            failed = true
+            continue
+          }
+          if pfx_len > 0usize { copy_bytes(child_pfx, pfx_ptr, pfx_len) }
+          copy_bytes(ptr_off(child_pfx, pfx_len), np, n)
+          store_u8(child_pfx, pfx_len + n, 47u8)
+          let cfd = linux_open_dir(fd, np)
+          if cfd < 0 {
+            linux_note_error(buffering, inout err_buf, inout err_len, inout err_cap, pfx_ptr, pfx_len, np, n, 0 - cfd, true)
+            failed = true
+          } else {
+            linux_walk(cfd, child_pfx, clen, entry_depth, min_depth, max_depth, kind, hidden,
+              ext_ptr, ext_len, lit_ptr, lit_len, fold, initial, upper, ending, out_buf,
+              inout out_len, inout written, inout failed, inout flushed, inout bail,
+              buffering, control, inout big, inout big_len, inout big_cap,
+              inout err_buf, inout err_len, inout err_cap, pool, sb)
+            let _ = linux_close_dir(cfd)
+          }
+          if !written || bail { done = true; break }
+        }
+        continue
+      }
+      if dtype == 0u8 {
+        linux_note_error(buffering, inout err_buf, inout err_len, inout err_cap, pfx_ptr, pfx_len, np, n, 0, false)
+        failed = true
+        continue
+      }
+      if entry_depth < min_depth || entry_depth > max_depth { continue }
+      if kind != 0u8 && dtype != kind { continue }
+      if !linux_match_name(np, n, ext_ptr, ext_len, lit_ptr, lit_len, fold, initial, upper) { continue }
+      written = linux_emit(out_buf, inout out_len, pfx_ptr, pfx_len, np, n, ending, false, inout flushed,
+        buffering, inout big, inout big_len, inout big_cap, inout bail)
+      if !written { done = true; break }
+    }
+  }
+}
+
+@cfg(target_os = "linux")
+pub fn fast_paths(path: String, prefix: String, extension: String, ending: U8, kind: U8,
+  hidden: Bool, ignore: Bool, literal: String, fold: Bool, min_depth: Int, max_depth: Int) io -> Option[Int] {
+  let plen = path.len()
+  if plen == 0usize || plen >= 1048576usize || path.contains("\0") { return Option.none }
+  if min_depth < 1 || max_depth < 1 { return Option.none }
+  if kind != 0u8 && kind != 8u8 && kind != 10u8 { return Option.none }
+  unsafe {
+    let cpath = heap_alloc(plen + 1usize)
+    if std.rt.int_from_ptr(cpath) == 0usize { return Option.none }
+    copy_bytes(cpath, str_ptr(path), plen)
+    store_u8(cpath, plen, 0u8)
+    let fd = linux_open_dir(-100, cpath)
+    heap_free(cpath)
+    if fd < 0 { return Option.none }
+    let out_buf = if ignore { std.rt.ptr_from_int(0usize) } else { heap_alloc(LINUX_STREAM_BUF) }
+    let sb = heap_alloc(256usize)
+    if (!ignore && std.rt.int_from_ptr(out_buf) == 0usize) || std.rt.int_from_ptr(sb) == 0usize {
+      if std.rt.int_from_ptr(out_buf) != 0usize { heap_free(out_buf) }
+      if std.rt.int_from_ptr(sb) != 0usize { heap_free(sb) }
+      let _ = linux_close_dir(fd)
+      return Option.none
+    }
+    let ext_ptr = str_ptr(extension)
+    let ext_len = extension.len()
+    let lit_ptr = str_ptr(literal)
+    let lit_len = literal.len()
+    let initial = if lit_len == 0usize { 0u8 } else { literal.byte_at(0usize) }
+    let upper = if fold && initial >= 97u8 && initial <= 122u8 { initial - 32u8 } else { initial }
+    let prefix_ptr = str_ptr(prefix)
+    var out_len = 0usize
+    var written = true
+    var failed = false
+    var flushed = false
+    var bail = false
+    var big = std.rt.ptr_from_int(0usize)
+    var big_len = 0usize
+    var big_cap = 0usize
+    var err_buf = std.rt.ptr_from_int(0usize)
+    var err_len = 0usize
+    var err_cap = 0usize
+    let pool = linux_pool_new()
+    if std.rt.int_from_ptr(pool) == 0usize {
+      heap_free(sb)
+      if std.rt.int_from_ptr(out_buf) != 0usize { heap_free(out_buf) }
+      let _ = linux_close_dir(fd)
+      return Option.none
+    }
+    linux_walk(fd, prefix_ptr, prefix.len(), 0, min_depth, max_depth, kind, hidden,
+      ext_ptr, ext_len, lit_ptr, lit_len, fold, initial, upper, ending, out_buf,
+      inout out_len, inout written, inout failed, inout flushed, inout bail,
+      ignore, ignore, inout big, inout big_len, inout big_cap,
+      inout err_buf, inout err_len, inout err_cap, pool, sb)
+    linux_pool_free(pool)
+    let closed = linux_close_dir(fd)
+    heap_free(sb)
+    if bail {
+      if big_cap > 0usize { heap_free(big) }
+      if err_cap > 0usize { heap_free(err_buf) }
+      if std.rt.int_from_ptr(out_buf) != 0usize { heap_free(out_buf) }
+      return Option.none
+    }
+    if ignore {
+      if written && big_len > 0usize { written = linux_write_all(big, big_len) }
+      if big_cap > 0usize { heap_free(big) }
+    } else {
+      if written && out_len > 0usize { written = linux_write_all(out_buf, out_len) }
+      heap_free(out_buf)
+    }
+    if err_len > 0usize { let _ = linux_write_fd(2, err_buf, err_len) }
+    if err_cap > 0usize { heap_free(err_buf) }
+    if !written { return Option.some(2) }
+    if failed { return Option.some(1) }
+    if !ignore && closed != 0 && !flushed && out_len == 0usize { return Option.none }
+    Option.some(0)
+  }
+}
+
+// ---------- Linux subtree reducer (sdu) ----------
+// Aggregates a whole subtree with openat/getdents64/statx, reusing one
+// statx buffer and one growable display-prefix buffer: zero per-subdir
+// String allocations (names are materialized only for multiply-linked
+// entries returned to the caller and for errors). With descend=false at
+// the root level, direct subdirectories are returned as items (like the
+// ordinary totals listing) instead of being recursed into, so a threaded
+// coordinator can fan out from the root and then reduce each subtree.
+// Option.none means "fall back to Walker.totals" (e.g. root open failure,
+// where totals reproduces the exact error).
+
+pub struct SubtreeTotals {
+  pub disk: U64
+  pub apparent: U64
+  pub files: U64
+  pub dirs: U64
+  pub links: U64
+  pub shared: List[Entry]
+  pub error: String
+}
+
+@cfg(target_os = "linux")
+fn linux_name_string(np: RawPtr, n: USize) unsafe -> String {
+  let data = heap_alloc(n + 1usize)
+  copy_bytes(data, np, n + 1usize)
+  str_from_parts(data, n)
+}
+
+@cfg(target_os = "linux")
+fn linux_pfx_ensure(inout buf: RawPtr, inout cap: USize, need: USize) unsafe -> Bool {
+  if need <= cap { return true }
+  var next = if cap == 0usize { 256usize } else { cap * 2usize }
+  while next < need { next *= 2usize }
+  let nb = heap_alloc(next)
+  if std.rt.int_from_ptr(nb) == 0usize { return false }
+  if cap > 0usize {
+    copy_bytes(nb, buf, cap)
+    heap_free(buf)
+  }
+  buf = nb
+  cap = next
+  true
+}
+
+@cfg(target_os = "linux")
+fn linux_reduce(fd: Int, inout pfx: RawPtr, inout pfx_cap: USize, inout pfx_len: USize,
+  remaining: Int, descend: Bool, one_fs: Bool, device: U64, sb: RawPtr,
+  inout t: SubtreeTotals, pool: RawPtr, depth: Int, display_errors: Bool) unsafe io -> Unit {
+  let buf = linux_pool_buf(pool, depth)
+  if std.rt.int_from_ptr(buf) == 0usize {
+    if t.error.is_empty() { t.error = "cannot open " + linux_display(pfx, pfx_len, pfx, 0usize) }
+    return
+  }
+  var done = false
+  while !done {
+    let rc = syscall(GETDENTS, fd, buf, LINUX_FAST_BUF)
+    if rc == -4 { continue }
+    if rc < 0 {
+      if t.error.is_empty() {
+        let trimmed = if pfx_len > 0usize { pfx_len - 1usize } else { 0usize }
+        let eno = 0 - rc
+        t.error = "cannot open " + linux_display(pfx, 0usize, pfx, trimmed) + " (errno " + "{eno}" + ")"
+      }
+      break
+    }
+    if rc == 0 { break }
+    let limit = to_usize(rc)
+    var pos = 0usize
+    while pos < limit {
+      if limit - pos < 20usize { done = true; break }
+      let reclen = to_usize(load_u32(buf, pos + 16usize) & 65535u32)
+      if reclen < 20usize || reclen > limit - pos { done = true; break }
+      let np = ptr_off(buf, pos + 19usize)
+      let n = mem_find_byte(np, reclen - 19usize, 0u8)
+      pos += reclen
+      if n == reclen - 19usize { done = true; break }
+      if n == 0usize { continue }
+      let dot = load_u8(np, 0usize) == 46u8
+      if dot && (n == 1usize || (n == 2usize && load_u8(np, 1usize) == 46u8)) { continue }
+      let src = read_stat_reduce(fd, np, 256, sb)
+      if src < 0 {
+        let ename = if display_errors { linux_display(pfx, pfx_len, np, n) } else { linux_name_string(np, n) }
+        (inout t.shared).push(basic(ename, 0u8))
+        continue
+      }
+      let dev = load_u64(sb, 136usize)
+      if one_fs && dev != device { continue }
+      let mode = load_u32(sb, 28usize)
+      let ty = (mode >> 12u32) & 15u32
+      if ty == 4u32 {
+        if !descend {
+          (inout t.shared).push(decode(sb, linux_name_string(np, n)))
+          continue
+        }
+        if remaining <= 0 {
+          let ename = if display_errors { linux_display(pfx, pfx_len, np, n) } else { linux_name_string(np, n) }
+          (inout t.shared).push(basic(ename, 0u8))
+          continue
+        }
+        t.dirs += 1u64
+        t.disk += load_u64(sb, 48usize) * 512u64
+        let saved_len = pfx_len
+        var ok = linux_pfx_ensure(inout pfx, inout pfx_cap, pfx_len + n + 2usize)
+        if ok {
+          copy_bytes(ptr_off(pfx, pfx_len), np, n)
+          store_u8(pfx, pfx_len + n, 47u8)
+          pfx_len += n + 1usize
+          let cfd = linux_open_dir(fd, np)
+          if cfd < 0 {
+            if t.error.is_empty() {
+              let eno = 0 - cfd
+              t.error = "cannot open " + linux_display(pfx, saved_len, np, n) + " (errno " + "{eno}" + ")"
+            }
+          } else {
+            linux_reduce(cfd, inout pfx, inout pfx_cap, inout pfx_len, remaining - 1, true,
+              one_fs, device, sb, inout t, pool, depth + 1, display_errors)
+            let _ = linux_close_dir(cfd)
+          }
+          pfx_len = saved_len
+        } else if t.error.is_empty() {
+          t.error = "cannot open " + linux_display(pfx, saved_len, np, n)
+        }
+        continue
+      }
+      let links = load_u32(sb, 16usize)
+      if links <= 1u32 {
+        if ty == 10u32 { t.links += 1u64 } else { t.files += 1u64 }
+        t.disk += load_u64(sb, 48usize) * 512u64
+        t.apparent += load_u64(sb, 40usize)
+      } else {
+        (inout t.shared).push(decode(sb, linux_name_string(np, n)))
+      }
+    }
+  }
+}
+
+@cfg(not(target_os = "linux"))
+pub fn linux_subtree(path: String, one_fs: Bool, device: U64, remaining: Int, descend: Bool) io -> Option[SubtreeTotals] { Option.none }
+
+@cfg(target_os = "linux")
+pub fn linux_subtree(path: String, one_fs: Bool, device: U64, remaining: Int, descend: Bool) io -> Option[SubtreeTotals] {
+  if path.contains("\0") { return Option.none }
+  let plen = path.len()
+  unsafe {
+    let cpath = heap_alloc(plen + 1usize)
+    if std.rt.int_from_ptr(cpath) == 0usize { return Option.none }
+    copy_bytes(cpath, str_ptr(path), plen)
+    store_u8(cpath, plen, 0u8)
+    let fd = linux_open_dir(-100, cpath)
+    heap_free(cpath)
+    if fd < 0 { return Option.none }
+    let sb = heap_alloc(256usize)
+    var pfx = heap_alloc(plen + 2usize)
+    var pfx_cap = plen + 2usize
+    if std.rt.int_from_ptr(sb) == 0usize || std.rt.int_from_ptr(pfx) == 0usize {
+      if std.rt.int_from_ptr(sb) != 0usize { heap_free(sb) }
+      if std.rt.int_from_ptr(pfx) != 0usize { heap_free(pfx) }
+      let _ = linux_close_dir(fd)
+      return Option.none
+    }
+    copy_bytes(pfx, str_ptr(path), plen)
+    var pfx_len = plen
+    if plen == 0usize || load_u8(pfx, plen - 1usize) != 47u8 {
+      store_u8(pfx, pfx_len, 47u8)
+      pfx_len += 1usize
+    }
+    var t = SubtreeTotals(disk: 0u64, apparent: 0u64, files: 0u64, dirs: 0u64, links: 0u64,
+      shared: List.empty(), error: "")
+    let pool = linux_pool_new()
+    if std.rt.int_from_ptr(pool) == 0usize {
+      let _ = linux_close_dir(fd)
+      heap_free(sb)
+      heap_free(pfx)
+      return Option.none
+    }
+    linux_reduce(fd, inout pfx, inout pfx_cap, inout pfx_len, remaining, descend, one_fs, device, sb, inout t, pool, 0, false)
+    linux_pool_free(pool)
+    let _ = linux_close_dir(fd)
+    heap_free(sb)
+    heap_free(pfx)
+    Option.some(t)
+  }
+}
+
+// ---------- Linux per-directory totals (sdu plain listing) ----------
+// Postorder per-directory disk/apparent totals for a whole subtree in a
+// single openat/getdents64/statx pass with reusable per-depth buffers:
+// names are materialized only for directory lines (one per directory),
+// multiply-linked non-directories are deduplicated here against a
+// (dev, ino) set so ancestor totals match the ordinary visit order, and
+// errors are collected for the caller to report. Totals exclude the
+// root directory's own entry (the caller adds it). Option.none (or
+// incomplete=true) means the caller must fall back to the ordinary
+// traversal, whose semantics this reproduces for the plain listing.
+
+@derive(Eq, Hash)
+pub struct InoKey {
+  pub dev: U64
+  pub ino: U64
+}
+
+pub struct DuLine {
+  pub path: String
+  pub depth: Int
+  pub disk: U64
+  pub apparent: U64
+}
+
+pub struct DuTotals {
+  pub lines: List[DuLine]
+  pub disk: U64
+  pub apparent: U64
+  pub files: U64
+  pub dirs: U64
+  pub links: U64
+  pub errors: List[String]
+  pub incomplete: Bool
+}
+
+@cfg(target_os = "linux")
+fn linux_du_reduce(fd: Int, inout pfx: RawPtr, inout pfx_cap: USize, inout pfx_len: USize,
+  depth: Int, one_fs: Bool, device: U64, count_links: Bool, sb: RawPtr,
+  inout t: DuTotals, inout seen: Set[InoKey], pool: RawPtr, inout incomplete: Bool,
+  inout disk: U64, inout apparent: U64) unsafe io -> Unit {
+  let buf = linux_pool_buf(pool, depth)
+  if std.rt.int_from_ptr(buf) == 0usize {
+    incomplete = true
+    return
+  }
+  var done = false
+  while !done {
+    let rc = syscall(GETDENTS, fd, buf, LINUX_FAST_BUF)
+    if rc == -4 { continue }
+    if rc < 0 {
+      let trimmed = if pfx_len > 0usize { pfx_len - 1usize } else { 0usize }
+      let eno = 0 - rc
+      (inout t.errors).push("cannot open " + linux_display(pfx, 0usize, pfx, trimmed) + " (errno {eno})")
+      break
+    }
+    if rc == 0 { break }
+    let limit = to_usize(rc)
+    var pos = 0usize
+    while pos < limit {
+      if limit - pos < 20usize { done = true; break }
+      let reclen = to_usize(load_u32(buf, pos + 16usize) & 65535u32)
+      if reclen < 20usize || reclen > limit - pos { done = true; break }
+      let np = ptr_off(buf, pos + 19usize)
+      let n = mem_find_byte(np, reclen - 19usize, 0u8)
+      pos += reclen
+      if n == reclen - 19usize { done = true; break }
+      if n == 0usize { continue }
+      let dot = load_u8(np, 0usize) == 46u8
+      if dot && (n == 1usize || (n == 2usize && load_u8(np, 1usize) == 46u8)) { continue }
+      let src = read_stat_reduce(fd, np, 256, sb)
+      if src < 0 {
+        (inout t.errors).push("cannot inspect " + linux_display(pfx, pfx_len, np, n))
+        continue
+      }
+      let dev = load_u64(sb, 136usize)
+      if one_fs && dev != device { continue }
+      let mode = load_u32(sb, 28usize)
+      let ty = (mode >> 12u32) & 15u32
+      let entry_depth = depth + 1
+      if entry_depth > 256 {
+        (inout t.errors).push("cannot inspect " + linux_display(pfx, pfx_len, np, n))
+        continue
+      }
+      if ty == 4u32 {
+        let dir_disk = load_u64(sb, 48usize) * 512u64
+        t.dirs += 1u64
+        let saved_len = pfx_len
+        if !linux_pfx_ensure(inout pfx, inout pfx_cap, pfx_len + n + 2usize) {
+          incomplete = true
+          continue
+        }
+        copy_bytes(ptr_off(pfx, pfx_len), np, n)
+        store_u8(pfx, pfx_len + n, 47u8)
+        pfx_len += n + 1usize
+        let disp = linux_display(pfx, saved_len, np, n)
+        let cfd = linux_open_dir(fd, np)
+        if cfd < 0 {
+          let eno = 0 - cfd
+          (inout t.errors).push("cannot open {disp} (errno {eno})")
+          (inout t.lines).push(DuLine(path: disp, depth: entry_depth, disk: dir_disk, apparent: 0u64))
+          disk += dir_disk
+        } else {
+          var sub_disk = 0u64
+          var sub_apparent = 0u64
+          linux_du_reduce(cfd, inout pfx, inout pfx_cap, inout pfx_len, entry_depth, one_fs, device,
+            count_links, sb, inout t, inout seen, pool, inout incomplete, inout sub_disk, inout sub_apparent)
+          let _ = linux_close_dir(cfd)
+          let line_disk = dir_disk + sub_disk
+          (inout t.lines).push(DuLine(path: disp, depth: entry_depth, disk: line_disk, apparent: sub_apparent))
+          disk += line_disk
+          apparent += sub_apparent
+        }
+        pfx_len = saved_len
+        continue
+      }
+      let links = load_u32(sb, 16usize)
+      if ty == 10u32 { t.links += 1u64 } else { t.files += 1u64 }
+      if !count_links && links > 1u32 {
+        let ino = load_u64(sb, 32usize)
+        if ino != 0u64 && !(inout seen).insert(InoKey(dev: dev, ino: ino)) { continue }
+      }
+      disk += load_u64(sb, 48usize) * 512u64
+      apparent += load_u64(sb, 40usize)
+    }
+  }
+}
+
+@cfg(not(target_os = "linux"))
+pub fn linux_du_lines(path: String, one_fs: Bool, device: U64, count_links: Bool) io -> Option[DuTotals] { Option.none }
+
+@cfg(target_os = "linux")
+pub fn linux_du_lines(path: String, one_fs: Bool, device: U64, count_links: Bool) io -> Option[DuTotals] {
+  let plen = path.len()
+  if plen == 0usize || path.contains("\0") { return Option.none }
+  unsafe {
+    let cpath = heap_alloc(plen + 1usize)
+    if std.rt.int_from_ptr(cpath) == 0usize { return Option.none }
+    copy_bytes(cpath, str_ptr(path), plen)
+    store_u8(cpath, plen, 0u8)
+    let fd = linux_open_dir(-100, cpath)
+    heap_free(cpath)
+    if fd < 0 { return Option.none }
+    let sb = heap_alloc(256usize)
+    var pfx = heap_alloc(plen + 2usize)
+    var pfx_cap = plen + 2usize
+    if std.rt.int_from_ptr(sb) == 0usize || std.rt.int_from_ptr(pfx) == 0usize {
+      if std.rt.int_from_ptr(sb) != 0usize { heap_free(sb) }
+      if std.rt.int_from_ptr(pfx) != 0usize { heap_free(pfx) }
+      let _ = linux_close_dir(fd)
+      return Option.none
+    }
+    copy_bytes(pfx, str_ptr(path), plen)
+    var pfx_len = plen
+    if load_u8(pfx, plen - 1usize) != 47u8 {
+      store_u8(pfx, pfx_len, 47u8)
+      pfx_len += 1usize
+    }
+    var t = DuTotals(lines: List.empty(), disk: 0u64, apparent: 0u64, files: 0u64, dirs: 0u64, links: 0u64,
+      errors: List.empty(), incomplete: false)
+    var seen: Set[InoKey] = Set.empty()
+    let pool = linux_pool_new()
+    if std.rt.int_from_ptr(pool) == 0usize {
+      let _ = linux_close_dir(fd)
+      heap_free(sb)
+      heap_free(pfx)
+      return Option.none
+    }
+    var root_disk = 0u64
+    var root_apparent = 0u64
+    var incomplete = false
+    linux_du_reduce(fd, inout pfx, inout pfx_cap, inout pfx_len, 0, one_fs, device, count_links, sb,
+      inout t, inout seen, pool, inout incomplete, inout root_disk, inout root_apparent)
+    t.disk = root_disk
+    t.apparent = root_apparent
+    t.incomplete = incomplete
+    linux_pool_free(pool)
+    let _ = linux_close_dir(fd)
+    heap_free(sb)
+    heap_free(pfx)
+    Option.some(t)
+  }
+}
+
+// ---------- Linux parallel fast_paths ----------
+// Reads the root directory once, partitions its subdirectories across
+// worker threads (each with private pooled buffers and a private
+// output buffer), then flushes worker outputs in slot order. Workers
+// open subtrees via openat(root_fd, name) — no SyncChannel, no String
+// or Listing allocations per directory. Any worker bail (ignore-mode
+// control file, cap overflow, first-batch read error) discards all
+// buffered output and returns Option.none so the caller falls back to
+// the ordinary scan with exact semantics. Output order is root-level
+// entries followed by per-worker contiguous subtree ranges.
+
+@cfg(target_os = "linux")
+const LINUX_FP_CTX_BYTES: USize = 192usize
+
+@cfg(not(target_os = "linux"))
+pub fn fast_paths_parallel(path: String, prefix: String, extension: String, ending: U8, kind: U8,
+  hidden: Bool, ignore: Bool, literal: String, fold: Bool, min_depth: Int, max_depth: Int,
+  threads: Int) io -> Option[Int] { Option.none }
+
+@cfg(target_os = "linux")
+fn linux_fp_worker(ctx: RawPtr) io -> Int {
+  unsafe {
+    let root_fd = to_int(load_u64(ctx, 0usize))
+    let arena = std.rt.ptr_from_int(to_usize(load_u64(ctx, 8usize)))
+    let table = std.rt.ptr_from_int(to_usize(load_u64(ctx, 16usize)))
+    let start = to_usize(load_u64(ctx, 24usize))
+    let end = to_usize(load_u64(ctx, 32usize))
+    let prefix_ptr = std.rt.ptr_from_int(to_usize(load_u64(ctx, 40usize)))
+    let prefix_len = to_usize(load_u64(ctx, 48usize))
+    let ext_ptr = std.rt.ptr_from_int(to_usize(load_u64(ctx, 56usize)))
+    let ext_len = to_usize(load_u64(ctx, 64usize))
+    let lit_ptr = std.rt.ptr_from_int(to_usize(load_u64(ctx, 72usize)))
+    let lit_len = to_usize(load_u64(ctx, 80usize))
+    let min_depth = to_int(load_u64(ctx, 88usize))
+    let max_depth = to_int(load_u64(ctx, 96usize))
+    let flags = load_u64(ctx, 104usize)
+    let kind = to_u8(flags & 255u64)
+    let ending = to_u8((flags >> 8u64) & 255u64)
+    let hidden = (flags >> 16u64) & 1u64 == 1u64
+    let ignore_flag = (flags >> 24u64) & 1u64 == 1u64
+    let fold = (flags >> 32u64) & 1u64 == 1u64
+    let initial = if lit_len == 0usize { 0u8 } else { load_u8(lit_ptr, 0usize) }
+    let upper = if fold && initial >= 97u8 && initial <= 122u8 { initial - 32u8 } else { initial }
+    var big = std.rt.ptr_from_int(0usize)
+    var big_len = 0usize
+    var big_cap = 0usize
+    var err_buf = std.rt.ptr_from_int(0usize)
+    var err_len = 0usize
+    var err_cap = 0usize
+    var failed = false
+    var bail = false
+    let sb = heap_alloc(256usize)
+    let pool = linux_pool_new()
+    if std.rt.int_from_ptr(sb) == 0usize || std.rt.int_from_ptr(pool) == 0usize {
+      if std.rt.int_from_ptr(sb) != 0usize { heap_free(sb) }
+      linux_pool_free(pool)
+      store_u64(ctx, 176usize, 1u64)
+      store_u64(ctx, 184usize, 1u64)
+      1
+    } else {
+      var written = true
+      var flushed = false
+      var dummy_out = 0usize
+      var j = start
+      while j < end && !bail {
+        let off = to_usize(load_u64(table, j * 16usize))
+        let nlen = to_usize(load_u64(table, j * 16usize + 8usize))
+        let np = ptr_off(arena, off)
+        let clen = prefix_len + nlen + 1usize
+        let pfx1 = linux_pool_pfx(pool, 1, clen)
+        if std.rt.int_from_ptr(pfx1) == 0usize { bail = true; break }
+        if prefix_len > 0usize { copy_bytes(pfx1, prefix_ptr, prefix_len) }
+        copy_bytes(ptr_off(pfx1, prefix_len), np, nlen)
+        store_u8(pfx1, prefix_len + nlen, 47u8)
+        let cfd = linux_open_dir(root_fd, np)
+        if cfd < 0 {
+          linux_note_error(true, inout err_buf, inout err_len, inout err_cap, prefix_ptr, prefix_len, np, nlen, 0 - cfd, true)
+          failed = true
+        } else {
+          linux_walk(cfd, pfx1, clen, 1, min_depth, max_depth, kind, hidden,
+            ext_ptr, ext_len, lit_ptr, lit_len, fold, initial, upper, ending,
+            std.rt.ptr_from_int(0usize), inout dummy_out, inout written, inout failed,
+            inout flushed, inout bail, true, ignore_flag, inout big, inout big_len,
+            inout big_cap, inout err_buf, inout err_len, inout err_cap, pool, sb)
+          let _ = linux_close_dir(cfd)
+        }
+        j += 1usize
+      }
+      store_u64(ctx, 120usize, to_u64(std.rt.int_from_ptr(big)))
+      store_u64(ctx, 128usize, to_u64(big_len))
+      store_u64(ctx, 136usize, to_u64(big_cap))
+      store_u64(ctx, 144usize, to_u64(std.rt.int_from_ptr(err_buf)))
+      store_u64(ctx, 152usize, to_u64(err_len))
+      store_u64(ctx, 160usize, to_u64(err_cap))
+      if failed { store_u64(ctx, 168usize, 1u64) }
+      if bail { store_u64(ctx, 176usize, 1u64) }
+      store_u64(ctx, 184usize, 1u64)
+      linux_pool_free(pool)
+      heap_free(sb)
+      if bail { 1 } else { 0 }
+    }
+  }
+}
+
+@cfg(target_os = "linux")
+fn linux_fp_ctx_free(ctx: RawPtr) unsafe -> Unit {
+  if load_u64(ctx, 136usize) != 0u64 {
+    heap_free(std.rt.ptr_from_int(to_usize(load_u64(ctx, 120usize))))
+  }
+  if load_u64(ctx, 160usize) != 0u64 {
+    heap_free(std.rt.ptr_from_int(to_usize(load_u64(ctx, 144usize))))
+  }
+  heap_free(ctx)
+}
+
+@cfg(target_os = "linux")
+pub fn fast_paths_parallel(path: String, prefix: String, extension: String, ending: U8, kind: U8,
+  hidden: Bool, ignore: Bool, literal: String, fold: Bool, min_depth: Int, max_depth: Int,
+  threads: Int) io -> Option[Int] {
+  let plen = path.len()
+  if plen == 0usize || plen >= 1048576usize || path.contains("\0") { return Option.none }
+  if min_depth < 1 || max_depth < 1 { return Option.none }
+  if kind != 0u8 && kind != 8u8 && kind != 10u8 { return Option.none }
+  if threads < 1 { return Option.none }
+  unsafe {
+    let cpath = heap_alloc(plen + 1usize)
+    if std.rt.int_from_ptr(cpath) == 0usize { return Option.none }
+    copy_bytes(cpath, str_ptr(path), plen)
+    store_u8(cpath, plen, 0u8)
+    let root_fd = linux_open_dir(-100, cpath)
+    heap_free(cpath)
+    if root_fd < 0 { return Option.none }
+    let rbuf = heap_alloc(LINUX_FAST_BUF)
+    let sb = heap_alloc(256usize)
+    if std.rt.int_from_ptr(rbuf) == 0usize || std.rt.int_from_ptr(sb) == 0usize {
+      if std.rt.int_from_ptr(rbuf) != 0usize { heap_free(rbuf) }
+      if std.rt.int_from_ptr(sb) != 0usize { heap_free(sb) }
+      let _ = linux_close_dir(root_fd)
+      return Option.none
+    }
+    var arena = std.rt.ptr_from_int(0usize)
+    var arena_len = 0usize
+    var arena_cap = 0usize
+    var tab = std.rt.ptr_from_int(0usize)
+    var tab_len = 0usize
+    var tab_cap = 0usize
+    var big = std.rt.ptr_from_int(0usize)
+    var big_len = 0usize
+    var big_cap = 0usize
+    var err_buf = std.rt.ptr_from_int(0usize)
+    var err_len = 0usize
+    var err_cap = 0usize
+    var failed = false
+    var bail = false
+    var nsubs = 0usize
+    let ext_ptr = str_ptr(extension)
+    let ext_len = extension.len()
+    let lit_ptr = str_ptr(literal)
+    let lit_len = literal.len()
+    let initial = if lit_len == 0usize { 0u8 } else { literal.byte_at(0usize) }
+    let upper = if fold && initial >= 97u8 && initial <= 122u8 { initial - 32u8 } else { initial }
+    let prefix_ptr = str_ptr(prefix)
+    let prefix_len = prefix.len()
+    var flushed_dummy = false
+    var dummy_len = 0usize
+    var done_root = false
+    while !done_root && !bail {
+      let rc = syscall(GETDENTS, root_fd, rbuf, LINUX_FAST_BUF)
+      if rc == -4 { continue }
+      if rc < 0 { bail = true; break }
+      if rc == 0 { break }
+      let limit = to_usize(rc)
+      var pos = 0usize
+      while pos < limit {
+        if limit - pos < 20usize { bail = true; break }
+        let reclen = to_usize(load_u32(rbuf, pos + 16usize) & 65535u32)
+        if reclen < 20usize || reclen > limit - pos { bail = true; break }
+        let np = ptr_off(rbuf, pos + 19usize)
+        let n = mem_find_byte(np, reclen - 19usize, 0u8)
+        var dtype = load_u8(rbuf, pos + 18usize)
+        pos += reclen
+        if n == reclen - 19usize { bail = true; break }
+        if n == 0usize { continue }
+        let dot = load_u8(np, 0usize) == 46u8
+        if dot && ignore && linux_is_control(np, n) { bail = true; break }
+        if dot && (n == 1usize || (n == 2usize && load_u8(np, 1usize) == 46u8)) { continue }
+        if dot && !hidden { continue }
+        if dtype == 0u8 { dtype = linux_kind(root_fd, np, sb) }
+        if dtype == 4u8 {
+          if kind == 0u8 && 1 >= min_depth && 1 <= max_depth && linux_match_name(np, n, ext_ptr, ext_len, lit_ptr, lit_len, fold, initial, upper) {
+            var wb = true
+            wb = linux_emit(std.rt.ptr_from_int(0usize), inout dummy_len, prefix_ptr, prefix_len, np, n, ending, true, inout flushed_dummy, true, inout big, inout big_len, inout big_cap, inout bail)
+            if !wb { bail = true; break }
+          }
+          if 1 < max_depth && 1 < 256 {
+            let off = arena_len
+            // +1: the dirent's NUL terminator, so workers can openat the name directly.
+            if !linux_arena_append(inout arena, inout arena_len, inout arena_cap, np, n + 1usize) { bail = true; break }
+            var rec: [U64; 2] = [to_u64(off), to_u64(n)]
+            if !linux_arena_append(inout tab, inout tab_len, inout tab_cap, std.rt.addr_of(rec[0usize]), 16usize) { bail = true; break }
+            nsubs += 1usize
+          }
+          continue
+        }
+        if dtype == 0u8 {
+          linux_note_error(true, inout err_buf, inout err_len, inout err_cap, prefix_ptr, prefix_len, np, n, 0, false)
+          failed = true
+          continue
+        }
+        if 1 < min_depth || 1 > max_depth { continue }
+        if kind != 0u8 && dtype != kind { continue }
+        if !linux_match_name(np, n, ext_ptr, ext_len, lit_ptr, lit_len, fold, initial, upper) { continue }
+        var wb2 = true
+        wb2 = linux_emit(std.rt.ptr_from_int(0usize), inout dummy_len, prefix_ptr, prefix_len, np, n, ending, false, inout flushed_dummy, true, inout big, inout big_len, inout big_cap, inout bail)
+        if !wb2 { bail = true; break }
+      }
+    }
+    // Root emitted entries reuse out_len/flushed dummies above; the
+    // emit calls pass big_len as authoritative length via big buffer.
+    if bail {
+      if arena_cap > 0usize { heap_free(arena) }
+      if tab_cap > 0usize { heap_free(tab) }
+      if big_cap > 0usize { heap_free(big) }
+      if err_cap > 0usize { heap_free(err_buf) }
+      heap_free(rbuf)
+      heap_free(sb)
+      let _ = linux_close_dir(root_fd)
+      return Option.none
+    }
+    var workers = to_usize(threads)
+    if workers > nsubs { workers = nsubs }
+    var discard = false
+    var ctx_arr = std.rt.ptr_from_int(0usize)
+    if workers > 0usize {
+      ctx_arr = heap_alloc(workers * 8usize)
+      if std.rt.int_from_ptr(ctx_arr) == 0usize {
+        discard = true
+      } else {
+        for i in 0usize..workers { store_u64(ctx_arr, i * 8usize, 0u64) }
+        let chunk = (nsubs + workers - 1usize) / workers
+        var flags = to_u64(kind)
+        flags = flags | (to_u64(ending) << 8u64)
+        if hidden { flags = flags | (1u64 << 16u64) }
+        if ignore { flags = flags | (1u64 << 24u64) }
+        if fold { flags = flags | (1u64 << 32u64) }
+        var i = 0usize
+        while i < workers && !discard {
+          let ctx = heap_alloc(LINUX_FP_CTX_BYTES)
+          if std.rt.int_from_ptr(ctx) == 0usize { discard = true; break }
+          for s in 0usize..LINUX_FP_CTX_BYTES / 8usize { store_u64(ctx, s * 8usize, 0u64) }
+          store_u64(ctx_arr, i * 8usize, to_u64(std.rt.int_from_ptr(ctx)))
+          let start = i * chunk
+          var end = start + chunk
+          if end > nsubs { end = nsubs }
+          store_u64(ctx, 0usize, to_u64(root_fd))
+          store_u64(ctx, 8usize, to_u64(std.rt.int_from_ptr(arena)))
+          store_u64(ctx, 16usize, to_u64(std.rt.int_from_ptr(tab)))
+          store_u64(ctx, 24usize, to_u64(start))
+          store_u64(ctx, 32usize, to_u64(end))
+          store_u64(ctx, 40usize, to_u64(std.rt.int_from_ptr(prefix_ptr)))
+          store_u64(ctx, 48usize, to_u64(prefix_len))
+          store_u64(ctx, 56usize, to_u64(std.rt.int_from_ptr(ext_ptr)))
+          store_u64(ctx, 64usize, to_u64(ext_len))
+          store_u64(ctx, 72usize, to_u64(std.rt.int_from_ptr(lit_ptr)))
+          store_u64(ctx, 80usize, to_u64(lit_len))
+          store_u64(ctx, 88usize, to_u64(min_depth))
+          store_u64(ctx, 96usize, to_u64(max_depth))
+          store_u64(ctx, 104usize, flags)
+          i += 1usize
+        }
+      }
+    }
+    if !discard && workers > 0usize {
+      var handles: List[Thread] = List.empty()
+      var i = 0usize
+      while i < workers {
+        let cptr = std.rt.ptr_from_int(to_usize(load_u64(ctx_arr, i * 8usize)))
+        if workers == 1usize {
+          let _ = linux_fp_worker(cptr)
+        } else {
+          let t = Thread.start_io(fn() -> Int { linux_fp_worker(cptr) })
+          (inout handles).push(t)
+        }
+        i += 1usize
+      }
+      for t in handles { let _ = t.join() }
+      var i2 = 0usize
+      while i2 < workers {
+        let cptr = std.rt.ptr_from_int(to_usize(load_u64(ctx_arr, i2 * 8usize)))
+        if load_u64(cptr, 176usize) != 0u64 || load_u64(cptr, 184usize) == 0u64 { discard = true }
+        i2 += 1usize
+      }
+    }
+    var written = true
+    if !discard {
+      if big_len > 0usize { written = linux_write_all(big, big_len) }
+      var i3 = 0usize
+      while written && i3 < workers {
+        let cptr = std.rt.ptr_from_int(to_usize(load_u64(ctx_arr, i3 * 8usize)))
+        let blen = to_usize(load_u64(cptr, 128usize))
+        if blen > 0usize {
+          written = linux_write_all(std.rt.ptr_from_int(to_usize(load_u64(cptr, 120usize))), blen)
+        }
+        i3 += 1usize
+      }
+      if err_len > 0usize { let _ = linux_write_fd(2, err_buf, err_len) }
+      var i4 = 0usize
+      while i4 < workers {
+        let cptr = std.rt.ptr_from_int(to_usize(load_u64(ctx_arr, i4 * 8usize)))
+        if load_u64(cptr, 168usize) != 0u64 { failed = true }
+        let elen = to_usize(load_u64(cptr, 152usize))
+        if elen > 0usize {
+          let _ = linux_write_fd(2, std.rt.ptr_from_int(to_usize(load_u64(cptr, 144usize))), elen)
+        }
+        i4 += 1usize
+      }
+    }
+    if std.rt.int_from_ptr(ctx_arr) != 0usize {
+      var i5 = 0usize
+      while i5 < workers {
+        let raw = load_u64(ctx_arr, i5 * 8usize)
+        if raw != 0u64 { linux_fp_ctx_free(std.rt.ptr_from_int(to_usize(raw))) }
+        i5 += 1usize
+      }
+      heap_free(ctx_arr)
+    }
+    if arena_cap > 0usize { heap_free(arena) }
+    if tab_cap > 0usize { heap_free(tab) }
+    if big_cap > 0usize { heap_free(big) }
+    if err_cap > 0usize { heap_free(err_buf) }
+    heap_free(rbuf)
+    heap_free(sb)
+    let _ = linux_close_dir(root_fd)
+    if discard { return Option.none }
+    if !written { return Option.some(2) }
+    if failed { return Option.some(1) }
+    Option.some(0)
+  }
+}
+
+// ---------- Linux parallel subtree totals (sdu) ----------
+// Reads the root directory once on the calling thread (aggregating
+// root-level entries), partitions subdirectories across workers, and
+// reduces each subtree with linux_reduce using private pooled buffers
+// and openat(root_fd, name). No SyncChannel batches and no per-subdir
+// path Strings. Multiply-linked and error entries travel back as
+// fixed-size records in per-worker arenas. Option.none = fall back to
+// the coordinator/totals path (any worker failure).
+
+@cfg(target_os = "linux")
+const LINUX_TOTS_CTX_BYTES: USize = 176usize
+
+@cfg(not(target_os = "linux"))
+pub fn linux_parallel_totals(path: String, one_fs: Bool, device: U64, threads: Int) io -> Option[SubtreeTotals] { Option.none }
+
+@cfg(target_os = "linux")
+fn linux_tots_worker(ctx: RawPtr) io -> Int {
+  unsafe {
+    let root_fd = to_int(load_u64(ctx, 0usize))
+    let arena = std.rt.ptr_from_int(to_usize(load_u64(ctx, 8usize)))
+    let table = std.rt.ptr_from_int(to_usize(load_u64(ctx, 16usize)))
+    let start = to_usize(load_u64(ctx, 24usize))
+    let end = to_usize(load_u64(ctx, 32usize))
+    let root_pfx = std.rt.ptr_from_int(to_usize(load_u64(ctx, 40usize)))
+    let root_pfx_len = to_usize(load_u64(ctx, 48usize))
+    let one_fs = load_u64(ctx, 56usize) != 0u64
+    let device = load_u64(ctx, 64usize)
+    var t = SubtreeTotals(disk: 0u64, apparent: 0u64, files: 0u64, dirs: 0u64, links: 0u64,
+      shared: List.empty(), error: "")
+    let sb = heap_alloc(256usize)
+    let pool = linux_pool_new()
+    var pfx = heap_alloc(root_pfx_len + 2usize)
+    var pfx_cap = root_pfx_len + 2usize
+    if std.rt.int_from_ptr(sb) == 0usize || std.rt.int_from_ptr(pool) == 0usize || std.rt.int_from_ptr(pfx) == 0usize {
+      if std.rt.int_from_ptr(sb) != 0usize { heap_free(sb) }
+      linux_pool_free(pool)
+      if std.rt.int_from_ptr(pfx) != 0usize { heap_free(pfx) }
+      return 1
+    }
+    copy_bytes(pfx, root_pfx, root_pfx_len)
+    var pfx_len = root_pfx_len
+    var j = start
+    while j < end {
+      let off = to_usize(load_u64(table, j * 16usize))
+      let nlen = to_usize(load_u64(table, j * 16usize + 8usize))
+      let np = ptr_off(arena, off)
+      let saved = root_pfx_len
+      if linux_pfx_ensure(inout pfx, inout pfx_cap, saved + nlen + 2usize) {
+        copy_bytes(ptr_off(pfx, saved), np, nlen)
+        store_u8(pfx, saved + nlen, 47u8)
+        pfx_len = saved + nlen + 1usize
+        t.dirs += 1u64
+        let cfd = linux_open_dir(root_fd, np)
+        if cfd < 0 {
+          if t.error.is_empty() {
+            let disp = linux_display(root_pfx, root_pfx_len, np, nlen)
+            let eno = 0 - cfd
+            t.error = "cannot open {disp} (errno {eno})"
+          }
+        } else {
+          linux_reduce(cfd, inout pfx, inout pfx_cap, inout pfx_len, 255, true, one_fs, device, sb, inout t, pool, 1, true)
+          let _ = linux_close_dir(cfd)
+        }
+        pfx_len = saved
+      } else if t.error.is_empty() {
+        let disp = linux_display(root_pfx, root_pfx_len, np, nlen)
+        t.error = "cannot open {disp}"
+      }
+      j += 1usize
+    }
+    // Serialize shared/error entries: 64-byte header + name bytes
+    // (names only for kind-0 error entries, which carry the full path).
+    var rec = std.rt.ptr_from_int(0usize)
+    var rec_len = 0usize
+    var rec_cap = 0usize
+    var ok = true
+    for e in t.shared {
+      let hdr_off = rec_len
+      var placeholder: [U64; 8] = [0u64; 8]
+      if !linux_arena_append(inout rec, inout rec_len, inout rec_cap, std.rt.addr_of(placeholder[0usize]), 64usize) { ok = false; break }
+      let name_len = if e.kind == 0u8 { e.name.len() } else { 0usize }
+      let name_off = hdr_off + 64usize
+      if name_len > 0usize && !linux_arena_append(inout rec, inout rec_len, inout rec_cap, str_ptr(e.name), name_len) { ok = false; break }
+      store_u64(rec, hdr_off, to_u64(e.kind))
+      store_u64(rec, hdr_off + 8usize, to_u64(e.links))
+      store_u64(rec, hdr_off + 16usize, e.size)
+      store_u64(rec, hdr_off + 24usize, e.disk)
+      store_u64(rec, hdr_off + 32usize, e.dev)
+      store_u64(rec, hdr_off + 40usize, e.ino)
+      store_u64(rec, hdr_off + 48usize, to_u64(name_off))
+      store_u64(rec, hdr_off + 56usize, to_u64(name_len))
+    }
+    var err_buf = std.rt.ptr_from_int(0usize)
+    var err_len = 0usize
+    var err_cap = 0usize
+    if ok && !t.error.is_empty() {
+      ok = linux_arena_append(inout err_buf, inout err_len, inout err_cap, str_ptr(t.error), t.error.len())
+    }
+    store_u64(ctx, 72usize, t.disk)
+    store_u64(ctx, 80usize, t.apparent)
+    store_u64(ctx, 88usize, t.files)
+    store_u64(ctx, 96usize, t.dirs)
+    store_u64(ctx, 104usize, t.links)
+    store_u64(ctx, 112usize, to_u64(std.rt.int_from_ptr(rec)))
+    store_u64(ctx, 120usize, to_u64(rec_len))
+    store_u64(ctx, 128usize, to_u64(rec_cap))
+    store_u64(ctx, 136usize, to_u64(std.rt.int_from_ptr(err_buf)))
+    store_u64(ctx, 144usize, to_u64(err_len))
+    store_u64(ctx, 152usize, to_u64(err_cap))
+    if ok { store_u64(ctx, 160usize, 1u64) }
+    linux_pool_free(pool)
+    heap_free(sb)
+    heap_free(pfx)
+    if ok { 0 } else { 1 }
+  }
+}
+
+@cfg(target_os = "linux")
+fn linux_tots_ctx_free(ctx: RawPtr) unsafe -> Unit {
+  if load_u64(ctx, 128usize) != 0u64 {
+    heap_free(std.rt.ptr_from_int(to_usize(load_u64(ctx, 112usize))))
+  }
+  if load_u64(ctx, 152usize) != 0u64 {
+    heap_free(std.rt.ptr_from_int(to_usize(load_u64(ctx, 136usize))))
+  }
+  heap_free(ctx)
+}
+
+@cfg(target_os = "linux")
+fn linux_tots_read_records(rec: RawPtr, len: USize, inout out: List[Entry]) unsafe -> Unit {
+  var pos = 0usize
+  while pos + 64usize <= len {
+    let kind = to_u8(load_u64(rec, pos) & 255u64)
+    let links = to_u32(load_u64(rec, pos + 8usize))
+    let size = load_u64(rec, pos + 16usize)
+    let disk = load_u64(rec, pos + 24usize)
+    let dev = load_u64(rec, pos + 32usize)
+    let ino = load_u64(rec, pos + 40usize)
+    let name_off = to_usize(load_u64(rec, pos + 48usize))
+    let name_len = to_usize(load_u64(rec, pos + 56usize))
+    var name = ""
+    if kind == 0u8 && name_len > 0usize && name_off + name_len <= len {
+      let data = heap_alloc(name_len + 1usize)
+      copy_bytes(data, ptr_off(rec, name_off), name_len)
+      store_u8(data, name_len, 0u8)
+      name = str_from_parts(data, name_len)
+    }
+    (inout out).push(Entry(name: name, kind: kind, executable: false, mtime: 0, size: size, disk: disk, dev: dev, ino: ino, links: links))
+    pos = pos + 64usize + name_len
+  }
+}
+
+@cfg(target_os = "linux")
+pub fn linux_parallel_totals(path: String, one_fs: Bool, device: U64, threads: Int) io -> Option[SubtreeTotals] {
+  if path.contains("\0") || threads < 1 { return Option.none }
+  let plen = path.len()
+  unsafe {
+    let cpath = heap_alloc(plen + 1usize)
+    if std.rt.int_from_ptr(cpath) == 0usize { return Option.none }
+    copy_bytes(cpath, str_ptr(path), plen)
+    store_u8(cpath, plen, 0u8)
+    let root_fd = linux_open_dir(-100, cpath)
+    heap_free(cpath)
+    if root_fd < 0 { return Option.none }
+    let rbuf = heap_alloc(LINUX_FAST_BUF)
+    let sb = heap_alloc(256usize)
+    var root_pfx = heap_alloc(plen + 2usize)
+    if std.rt.int_from_ptr(rbuf) == 0usize || std.rt.int_from_ptr(sb) == 0usize || std.rt.int_from_ptr(root_pfx) == 0usize {
+      if std.rt.int_from_ptr(rbuf) != 0usize { heap_free(rbuf) }
+      if std.rt.int_from_ptr(sb) != 0usize { heap_free(sb) }
+      if std.rt.int_from_ptr(root_pfx) != 0usize { heap_free(root_pfx) }
+      let _ = linux_close_dir(root_fd)
+      return Option.none
+    }
+    copy_bytes(root_pfx, str_ptr(path), plen)
+    var root_pfx_len = plen
+    if plen == 0usize || load_u8(root_pfx, plen - 1usize) != 47u8 {
+      store_u8(root_pfx, root_pfx_len, 47u8)
+      root_pfx_len += 1usize
+    }
+    var result = SubtreeTotals(disk: 0u64, apparent: 0u64, files: 0u64, dirs: 0u64, links: 0u64,
+      shared: List.empty(), error: "")
+    var arena = std.rt.ptr_from_int(0usize)
+    var arena_len = 0usize
+    var arena_cap = 0usize
+    var tab = std.rt.ptr_from_int(0usize)
+    var tab_len = 0usize
+    var tab_cap = 0usize
+    var bail = false
+    var nsubs = 0usize
+    var done_root = false
+    while !done_root && !bail {
+      let rc = syscall(GETDENTS, root_fd, rbuf, LINUX_FAST_BUF)
+      if rc == -4 { continue }
+      if rc < 0 { bail = true; break }
+      if rc == 0 { break }
+      let limit = to_usize(rc)
+      var pos = 0usize
+      while pos < limit {
+        if limit - pos < 20usize { bail = true; break }
+        let reclen = to_usize(load_u32(rbuf, pos + 16usize) & 65535u32)
+        if reclen < 20usize || reclen > limit - pos { bail = true; break }
+        let np = ptr_off(rbuf, pos + 19usize)
+        let n = mem_find_byte(np, reclen - 19usize, 0u8)
+        pos += reclen
+        if n == reclen - 19usize { bail = true; break }
+        if n == 0usize { continue }
+        let dot = load_u8(np, 0usize) == 46u8
+        if dot && (n == 1usize || (n == 2usize && load_u8(np, 1usize) == 46u8)) { continue }
+        let src = read_stat_reduce(root_fd, np, 256, sb)
+        if src < 0 {
+          (inout result.shared).push(basic(linux_display(root_pfx, root_pfx_len, np, n), 0u8))
+          continue
+        }
+        let dev = load_u64(sb, 136usize)
+        if one_fs && dev != device { continue }
+        let mode = load_u32(sb, 28usize)
+        let ty = (mode >> 12u32) & 15u32
+        if ty == 4u32 {
+          result.disk += load_u64(sb, 48usize) * 512u64
+          let off = arena_len
+          if !linux_arena_append(inout arena, inout arena_len, inout arena_cap, np, n + 1usize) { bail = true; break }
+          var rec2: [U64; 2] = [to_u64(off), to_u64(n)]
+          if !linux_arena_append(inout tab, inout tab_len, inout tab_cap, std.rt.addr_of(rec2[0usize]), 16usize) { bail = true; break }
+          nsubs += 1usize
+          continue
+        }
+        let links = load_u32(sb, 16usize)
+        if links <= 1u32 {
+          if ty == 10u32 { result.links += 1u64 } else { result.files += 1u64 }
+          result.disk += load_u64(sb, 48usize) * 512u64
+          result.apparent += load_u64(sb, 40usize)
+        } else {
+          (inout result.shared).push(decode(sb, linux_name_string(np, n)))
+        }
+      }
+    }
+    if bail {
+      if arena_cap > 0usize { heap_free(arena) }
+      if tab_cap > 0usize { heap_free(tab) }
+      heap_free(rbuf)
+      heap_free(sb)
+      heap_free(root_pfx)
+      let _ = linux_close_dir(root_fd)
+      return Option.none
+    }
+    var workers = to_usize(threads)
+    if workers > nsubs { workers = nsubs }
+    var discard = false
+    var ctx_arr = std.rt.ptr_from_int(0usize)
+    if workers > 0usize {
+      ctx_arr = heap_alloc(workers * 8usize)
+      if std.rt.int_from_ptr(ctx_arr) == 0usize {
+        discard = true
+      } else {
+        for i in 0usize..workers { store_u64(ctx_arr, i * 8usize, 0u64) }
+        let chunk = (nsubs + workers - 1usize) / workers
+        var i = 0usize
+        while i < workers && !discard {
+          let ctx = heap_alloc(LINUX_TOTS_CTX_BYTES)
+          if std.rt.int_from_ptr(ctx) == 0usize { discard = true; break }
+          for s in 0usize..LINUX_TOTS_CTX_BYTES / 8usize { store_u64(ctx, s * 8usize, 0u64) }
+          store_u64(ctx_arr, i * 8usize, to_u64(std.rt.int_from_ptr(ctx)))
+          let start = i * chunk
+          var end = start + chunk
+          if end > nsubs { end = nsubs }
+          store_u64(ctx, 0usize, to_u64(root_fd))
+          store_u64(ctx, 8usize, to_u64(std.rt.int_from_ptr(arena)))
+          store_u64(ctx, 16usize, to_u64(std.rt.int_from_ptr(tab)))
+          store_u64(ctx, 24usize, to_u64(start))
+          store_u64(ctx, 32usize, to_u64(end))
+          store_u64(ctx, 40usize, to_u64(std.rt.int_from_ptr(root_pfx)))
+          store_u64(ctx, 48usize, to_u64(root_pfx_len))
+          if one_fs { store_u64(ctx, 56usize, 1u64) }
+          store_u64(ctx, 64usize, device)
+          i += 1usize
+        }
+      }
+    }
+    if !discard && workers > 0usize {
+      var handles: List[Thread] = List.empty()
+      var i = 0usize
+      while i < workers {
+        let cptr = std.rt.ptr_from_int(to_usize(load_u64(ctx_arr, i * 8usize)))
+        if workers == 1usize {
+          let _ = linux_tots_worker(cptr)
+        } else {
+          let t = Thread.start_io(fn() -> Int { linux_tots_worker(cptr) })
+          (inout handles).push(t)
+        }
+        i += 1usize
+      }
+      for t in handles { let _ = t.join() }
+      var i2 = 0usize
+      while i2 < workers {
+        let cptr = std.rt.ptr_from_int(to_usize(load_u64(ctx_arr, i2 * 8usize)))
+        if load_u64(cptr, 160usize) == 0u64 { discard = true }
+        i2 += 1usize
+      }
+    }
+    if !discard {
+      var i3 = 0usize
+      while i3 < workers {
+        let cptr = std.rt.ptr_from_int(to_usize(load_u64(ctx_arr, i3 * 8usize)))
+        result.disk += load_u64(cptr, 72usize)
+        result.apparent += load_u64(cptr, 80usize)
+        result.files += load_u64(cptr, 88usize)
+        result.dirs += load_u64(cptr, 96usize)
+        result.links += load_u64(cptr, 104usize)
+        let rec_len = to_usize(load_u64(cptr, 120usize))
+        if rec_len > 0usize {
+          linux_tots_read_records(std.rt.ptr_from_int(to_usize(load_u64(cptr, 112usize))), rec_len, inout result.shared)
+        }
+        if result.error.is_empty() {
+          let err_len = to_usize(load_u64(cptr, 144usize))
+          if err_len > 0usize {
+            let data = heap_alloc(err_len + 1usize)
+            copy_bytes(data, std.rt.ptr_from_int(to_usize(load_u64(cptr, 136usize))), err_len)
+            store_u8(data, err_len, 0u8)
+            result.error = str_from_parts(data, err_len)
+          }
+        }
+        i3 += 1usize
+      }
+    }
+    if std.rt.int_from_ptr(ctx_arr) != 0usize {
+      var i4 = 0usize
+      while i4 < workers {
+        let raw = load_u64(ctx_arr, i4 * 8usize)
+        if raw != 0u64 { linux_tots_ctx_free(std.rt.ptr_from_int(to_usize(raw))) }
+        i4 += 1usize
+      }
+      heap_free(ctx_arr)
+    }
+    if arena_cap > 0usize { heap_free(arena) }
+    if tab_cap > 0usize { heap_free(tab) }
+    heap_free(rbuf)
+    heap_free(sb)
+    heap_free(root_pfx)
+    let _ = linux_close_dir(root_fd)
+    if discard { return Option.none }
+    Option.some(result)
+  }
+}
+
 @cfg(not(target_os = "macos"))
 fn logical_batch(path: String, inout walker: Walker, parallel: Bool) io -> Option[Listing] { Option.none }
 
@@ -1060,7 +2604,10 @@ impl Walker {
   fn read(inout self, path: String, ref mode: Mode) io fails String -> Listing {
     if path.contains("\0") { fail "invalid path" }
     let fd = self.open_directory(path)
-    if fd < 0 { fail "cannot open {path} (errno {0 - fd})" }
+    if fd < 0 {
+      let eno = 0 - fd
+      fail "cannot open {path} (errno {eno})"
+    }
     let buf = self.buf
     let sb = self.sb
     var result = Listing(items: List.empty(), output: "", disk: 0u64, apparent: 0u64,
@@ -1149,7 +2696,7 @@ impl Walker {
         if dot && (n == 1usize || parent) { continue }
         var loaded = false
         if mode.reduce {
-          let rc = unsafe { read_stat(fd, np, 256, sb) }
+          let rc = unsafe { read_stat_reduce(fd, np, 256, sb) }
           if rc == 0 {
             loaded = true
             let dev = unsafe { load_u64(sb, 136usize) }
@@ -1268,7 +2815,10 @@ impl Walker {
       result.output = packed
     }
     let _ = unsafe { syscall(CLOSE, fd) }
-    if error_code != 0 { fail "cannot read {path} (errno {0 - error_code})" }
+    if error_code != 0 {
+      let eno = 0 - error_code
+      fail "cannot read {path} (errno {eno})"
+    }
     result
   }
 

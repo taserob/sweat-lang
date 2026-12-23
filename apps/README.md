@@ -1,6 +1,6 @@
 # Sweat command-line tools
 
-Build all 41 native Linux executables with `make cli-tools`, or use a
+Build all 55 native Linux executables with `make cli-tools`, or use a
 single target such as `make sjq`. The binaries in `build/` run directly,
 without libc. API inspection uses a Sweat compiler supplied by the caller. Each accepts `--help` and
 `--version`. See [sgrep](sgrep/README.md) for the line search interface.
@@ -8,7 +8,13 @@ without libc. API inspection uses a Sweat compiler supplied by the caller. Each 
 The [32-command index](ROADMAP.md) covers field projection, sorting,
 streaming, filesystem inspection, comparison, process management, archives,
 HTTP downloads, hashes and structured data. It includes per-command
-examples and local benchmark results. This page covers the other nine.
+examples and local benchmark results. This page covers the remaining core tools,
+and the 14 additional standalone tools live in their own directories:
+[sbat](sbat/README.md), [sfzf](sfzf/README.md), [sloc](sloc/README.md),
+[ssd](ssd/README.md), [smd](smd/README.md), [sproto](sproto/README.md),
+[stoml](stoml/README.md), [ssqlite](ssqlite/README.md), [sterm](sterm/README.md),
+[sweat-tools](sweat-tools/README.md), [senv](senv/README.md), [shex](shex/README.md),
+[sbase](sbase/README.md) and [sjwt](sjwt/README.md).
 
 ```sh
 make test-pipeline-tools
@@ -328,12 +334,12 @@ the syscall buffers and checks ranges before exposing data to either tool.
 
 ## Checks and benchmarks
 
-The [local CLI measurements](BENCHMARKS.md) compare five tools with Blood
-and the reference programs. In the 39-case suite, Sweat took over 5%
-less time than Blood in 34 cases and finished within 5% in five. The
-separate scaling suite used the newer `sawk` group table. Sweat took
-over 5% less time in four cases and finished within 5% in one. These
-counts use wall-clock medians on one Linux machine.
+The [local CLI measurements](BENCHMARKS.md) record an earlier comparison
+of five tools with the versions listed there. To test the current SDK on
+Blood's published inputs, use the [20-command comparison](../tests/cli_comparison/README.md).
+It checks the input files against published digests, checks each output
+against a reference program and records paired timings. The two suites use
+different inputs and tool versions, so their totals are separate.
 
 ```sh
 make test-cli-tools

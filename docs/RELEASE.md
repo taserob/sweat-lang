@@ -10,8 +10,9 @@ Use a separate Git repository for the snapshots. Start with a root commit
 and base later snapshots on the preceding public release. Never merge a
 development branch into the public repository or mirror its tags.
 
-Alpha 1.0 (`v1.0.0`) is the versioning baseline. The 1.1 compiler reports
-`1.1.5` and the planned tag is `v1.1.5`. The numeric version identifies the exact release.
+Alpha 1.0 (`v1.0.0`) is the versioning baseline. This checklist covers
+`1.2.0`, tag `v1.2.0`. Verify the tag, manifest and signature against
+the [public releases](https://github.com/taserob/sweat-lang/releases).
 The Alpha label indicates that language and library compatibility may change.
 For each subsequent release, increment the version and publish a new tag,
 manifest and signature. Keep previously signed archives intact.
@@ -20,8 +21,9 @@ manifest and signature. Keep previously signed archives intact.
 
 Minor releases ship on Thursdays. Keep changes on development branches and
 collect them under **Unreleased** in [the changelog](../CHANGELOG.md) until the
-Thursday release window. Keep the published version, signed archives and live
-documentation in place during development. Record the commit when comparing
+Thursday release window. Keep published downloads and versioned documentation
+available during development. Update websites and generated references only
+after the matching signed release is live. Record the commit when comparing
 local builds that report the same version.
 
 For language changes, check the spec and grammar, regenerate the agent
@@ -50,14 +52,14 @@ together before choosing a version and freezing a release candidate.
    Run `make check-release` with
    GNU tar, gzip, Python 3.10+, GNU readelf, QEMU user mode and OpenSSH.
    The release check builds the Linux x86-64 and ARM64 *preview* archives
-   (`sweat-1.1.5-linux-<arch>.tar.gz`: compiler, installer and bundled
+   (`sweat-1.2.0-linux-<arch>.tar.gz`: compiler, installer and bundled
    packages only — it does not build the SDK archives). It checks
    CLI, LSP, MCP and debug versions, type-checks each bundled package,
    exercises the installer, and rebuilds each compiler with itself.
    The signature rehearsal uses temporary copies and disposable keys.
    For one host, use `make check-preview` or
    `make check-preview PREVIEW_ARCH=aarch64`.
-5. In `build/`, run `sha256sum -c sweat-1.1.5-linux.sha256`.
+5. In `build/`, run `sha256sum -c sweat-1.2.0-linux.sha256`.
    That unsigned rehearsal manifest, written by `check-release`, covers
    only the two preview tarballs; the signed seven-archive manifest is
    created later (see *Signing a reviewed build*). Compare each preview
@@ -69,6 +71,7 @@ together before choosing a version and freezing a release candidate.
 
 ```sh
 python3 tests/test_concurrency.py --compiler build/sweat-stage2 --repeat 10 --instrumented --aarch64
+python3 tests/test_fibers.py --compiler build/sweat-stage2 --stress
 python3 tests/test_nested_pool.py --compiler build/sweat-stage2 --instrumented --aarch64
 python3 tests/test_service.py --compiler build/sweat-stage2 --aarch64
 python3 tests/test_http_load.py --compiler build/sweat --clients 32 --batches 800 --aarch64 --memcheck
@@ -106,7 +109,9 @@ with `WITH_SDK=1`. It verifies binary names, formats, architectures
 (including the Linux ELF checks above, streamed from the archives
 without extracting them), and the bundled MCP manifest. It compares
 every SDK source file against the source archive by path and SHA-256.
-Keep the native test logs for the same builds.
+On each native Linux runner, CI extracts both archives and compares
+`bin/sweat` and `bin/sweat-install` byte for byte before running the SDK
+tests. Retain those exact previews and SDKs with the native test logs.
 A successful inventory check alone cannot establish runtime compatibility.
 
 The ARM64 Linux Motion build requires an AArch64 GNU C cross-linker
@@ -145,18 +150,18 @@ native host, including both Linux architectures. Use Python 3.11 or newer.
 
 The macOS binaries from `sdk-binaries` (or from a draft
 `make sdk-package SDK_TARGET=macos-aarch64`) are unsigned: extract the
-source archive into a fresh directory named `sweat-1.1.5-macos-aarch64`,
+source archive into a fresh directory named `sweat-1.2.0-macos-aarch64`,
 add `build/sdk-macos-aarch64/bin`, sign each executable on Apple silicon
 with `codesign --force --sign -`, verify each signature with
 `codesign --verify`, and only then create the final tarball, with the
 same normalizing flags `sdk-package` uses:
 
 ```sh
-cd <staging-parent>   # containing the signed sweat-1.1.5-macos-aarch64/ tree
+cd <staging-parent>   # containing the signed sweat-1.2.0-macos-aarch64/ tree
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-  --mode='u+rwX,go+rX,go-w' -cf sweat-1.1.5-macos-aarch64.tar sweat-1.1.5-macos-aarch64
-gzip -n -9 sweat-1.1.5-macos-aarch64.tar
-# move sweat-1.1.5-macos-aarch64.tar.gz into build/ under exactly this name
+  --mode='u+rwX,go+rX,go-w' -cf sweat-1.2.0-macos-aarch64.tar sweat-1.2.0-macos-aarch64
+gzip -n -9 sweat-1.2.0-macos-aarch64.tar
+# move sweat-1.2.0-macos-aarch64.tar.gz into build/ under exactly this name
 ```
 
 Extract each final archive on its target host and run
@@ -176,28 +181,35 @@ Review all seven archives and compare reproducible outputs with an independent b
 Only the maintainer authorizes signing.
 
 The signed manifest covers exactly seven archives, all in `build/`:
-`sweat-1.1.5-linux-x86_64.tar.gz` and `sweat-1.1.5-linux-aarch64.tar.gz`
+`sweat-1.2.0-linux-x86_64.tar.gz` and `sweat-1.2.0-linux-aarch64.tar.gz`
 (the previews left by `make check-release` in the same build directory —
 re-run it in this directory if they are absent),
-`sweat-1.1.5-source.tar.gz`, `sweat-1.1.5-linux-x86_64-sdk.tar.gz`,
-`sweat-1.1.5-linux-aarch64-sdk.tar.gz`, the repacked signed
-`sweat-1.1.5-macos-aarch64.tar.gz`, and `sweat-1.1.5-windows-x64.zip`.
+`sweat-1.2.0-source.tar.gz`, `sweat-1.2.0-linux-x86_64-sdk.tar.gz`,
+`sweat-1.2.0-linux-aarch64-sdk.tar.gz`, the repacked signed
+`sweat-1.2.0-macos-aarch64.tar.gz`, and `sweat-1.2.0-windows-x64.zip`.
 `make release-manifest WITH_SOURCE=1 WITH_SDK=1` first runs
-`make check-sdk-parity`, so the source archive and all four SDK archives
-must already be present (and pass the native checks) before it can
-write the manifest. There is no Linux-only signed manifest: omitting
-`WITH_SOURCE=1 WITH_SDK=1` selects the local two-preview rehearsal
-(`sweat-1.1.5-linux.sha256`) instead.
+`make check-sdk-parity WITH_SDK=1`. All seven archives must be present.
+Each Linux preview must contain exactly the compiler and installer from
+the matching SDK in its `bin/` directory. The parity checks run again
+before signing and after signature and checksum verification.
+There is no Linux-only signed manifest: omitting
+both flags when generating a manifest selects the local two-preview
+rehearsal (`sweat-1.2.0-linux.sha256`). Signing and verification require both flags.
+Only `tests/test_release.py` should set `REHEARSAL=1` to exercise
+smaller manifests with disposable keys.
+After building both previews and all SDKs, run
+`python3 tests/test_release.py --with-sdk` to rehearse signing all seven
+archives with disposable keys in an isolated directory.
 
 ```sh
 make release-source
 make release-manifest WITH_SOURCE=1 WITH_SDK=1
-(cd build && sha256sum -c sweat-1.1.5.sha256)
+(cd build && sha256sum -c sweat-1.2.0.sha256)
 make sign-release WITH_SOURCE=1 WITH_SDK=1 SIGNING_KEY=/absolute/path/to/release-key
 make verify-release WITH_SOURCE=1 WITH_SDK=1 ALLOWED_SIGNERS=/absolute/path/to/trusted-signers
 ```
 
-The detached signature covers `sweat-1.1.5.sha256`. Verify before
+The detached signature covers `sweat-1.2.0.sha256`. Verify before
 extracting any files. For a downloaded set, supply `RELEASE_DIR=/absolute/path/to/downloads`
 to `make verify-release WITH_SOURCE=1 WITH_SDK=1` along with `ALLOWED_SIGNERS`.
 The directory must hold all seven archives, the manifest and its signature.
@@ -241,3 +253,11 @@ The Ed25519 fingerprint is
 `SHA256:0/s/byNAfhG1kqdyTudyaEuLtjoE9Y3zENEB+6y126s`.
 Compare it with a previously trusted copy or a separate distribution channel.
 Keep a copy of the public signer file with the verified archives for offline use.
+
+## Release signer for 1.2.0
+
+Releases up to 1.1.5 were signed with the 1.0.0 key above. From 1.2.0 the
+release signer is a new Ed25519 key with fingerprint
+`SHA256:PpMDRPTLBk6+nAyxM82Jb1jMdWUsKseZWVqk8Dmb0LM`.
+Each release directory bundles the `sweat-allowed-signers.txt` that matches
+its own archives; verify 1.2.0 and later against this fingerprint.

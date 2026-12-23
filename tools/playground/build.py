@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Build sweatc-playground.wasm directly from Sweat's real compiler modules.
 
-Stages a gitignored directory (tools/playground/.stage/) containing:
-  - symlinks to the unmodified real compiler modules under compiler/src/
-  - symlinks to tools/playground/src/{main,sys,ws_ai}.swt
+Stages a private temporary package containing byte-for-byte copies of the
+compiler modules and the three playground shims. No source symlinks are needed.
 """
 
 from __future__ import annotations
@@ -13,14 +12,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent
 COMPILER_SRC = REPO_ROOT / "compiler" / "src"
-STAGE_DIR = HERE / ".stage"
 
-# Unmodified real compiler modules (zero copies committed, symlinked at build time).
+# Unmodified compiler modules included in the playground.
 COMPILER_MODULES = (
     "a64",
     "ast",
@@ -35,6 +34,7 @@ COMPILER_MODULES = (
     "host",
     "lang_ext",
     "lexer",
+    "loop_indep",
     "mem",
     "opt",
     "parser",
@@ -82,19 +82,17 @@ def find_compiler(explicit: str | None) -> str:
     raise SystemExit("could not find executable sweat-stage2 compiler; pass --compiler or set SWEAT")
 
 
-def stage_sources() -> None:
-    if STAGE_DIR.exists():
-        shutil.rmtree(STAGE_DIR)
-    stage_src = STAGE_DIR / "src"
-    stage_src.mkdir(parents=True)
-    shutil.copy2(HERE / "sweat.json", STAGE_DIR / "sweat.json")
+def stage_sources(stage: Path) -> None:
+    stage_src = stage / "src"
+    stage_src.mkdir()
+    shutil.copyfile(HERE / "sweat.json", stage / "sweat.json")
 
     for base, modules in ((COMPILER_SRC, COMPILER_MODULES), (HERE / "src", SHIM_MODULES)):
         for mod in modules:
             src = base / f"{mod}.swt"
-            if not src.is_file():
-                raise SystemExit(f"missing module: {src}")
-            os.symlink(src, stage_src / src.name)
+            if src.is_symlink() or not src.is_file():
+                raise SystemExit(f"expected a regular module: {src}")
+            shutil.copyfile(src, stage_src / src.name)
 
 
 def _read_uleb(buf: bytes, pos: int) -> tuple[int, int]:
@@ -273,15 +271,16 @@ def main() -> int:
     args = ap.parse_args()
 
     compiler = find_compiler(args.compiler)
-    stage_sources()
-
     out_path = Path(args.output).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [compiler, "build", str(STAGE_DIR), "--target", "wasm32"]
-    cmd.append("--no-opt" if args.no_opt else "--release")
-    cmd.extend(["-o", str(out_path)])
-    print("+", " ".join(cmd), file=sys.stderr)
-    res = subprocess.run(cmd, text=True)
+    with tempfile.TemporaryDirectory(prefix="sweat-playground-") as tmp:
+        stage = Path(tmp).resolve()
+        stage_sources(stage)
+        cmd = [compiler, "build", str(stage), "--target", "wasm32"]
+        cmd.append("--no-opt" if args.no_opt else "--release")
+        cmd.extend(["-o", str(out_path)])
+        print("+", " ".join(cmd), file=sys.stderr)
+        res = subprocess.run(cmd, text=True)
     if res.returncode != 0:
         return res.returncode
     old_stack, new_stack = expand_wasm_shadow_stack(out_path, args.stack_bytes)

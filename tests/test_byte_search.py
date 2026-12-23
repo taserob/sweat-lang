@@ -154,6 +154,101 @@ fn checked_hit(s: ArgView, x: Int) -> Int {
   -1
 }
 @inline(never)
+fn high_span(s: ArgView, start: Int) -> Int {
+  var i = start
+  while i < s.size && s[i] >= 128 && s[i] != 200 { i++ }
+  i
+}
+@inline(never)
+fn control_pos(s: ArgView, n: Int, bias: Int) -> Int {
+  for i in n {
+    let c = s[i]
+    if c <= 31 || c == 127 { return bias + i }
+  }
+  -1
+}
+@inline(never)
+fn high_count(s: ArgView, initial: Int) -> Int {
+  var total = initial
+  for i in s.size {
+    let c = s[i]
+    if !(c < 128 || c == 200) { total += 3 }
+  }
+  total
+}
+@inline(never)
+fn has_control(s: ArgView) -> Bool {
+  any i = s.size: s[i] < 32 || s[i] == 127
+}
+@inline(never)
+fn all_high(s: ArgView) -> Bool {
+  all i = s.size: s[i] >= 128 && s[i] != 200
+}
+@inline(never)
+fn other_binding(s: ArgView, short: ArgView) -> Int {
+  for i in s.size {
+    let ignored = short[i]
+    if s[i] == 58 { return i + ignored }
+  }
+  -1
+}
+@inline(never)
+fn all_first(s: ArgView, lo: Int, hi: Int, needle: Int) -> Bool {
+  all i = lo..hi: s[i] == needle
+}
+@inline(never)
+fn any_first(s: ArgView, lo: Int, hi: Int, needle: Int) -> Bool {
+  any i = lo..hi: s[i] == needle
+}
+@inline(never)
+fn all_diff(s: ArgView, needle: Int) -> Bool {
+  all i = 0..s.size: s[i] != needle
+}
+@inline(never)
+fn any_diff(s: ArgView, needle: Int) -> Bool {
+  any i = 0..s.size: s[i] != needle
+}
+@inline(never)
+fn all_lit(s: String) -> Bool {
+  all i = 0usize..s.len(): s.byte_at(i) == 58u8
+}
+@inline(never)
+fn any_u8(s: ArgView, needle: U8) -> Bool {
+  any i = 0usize..s.len(): needle != s.byte_at(i)
+}
+@inline(never)
+fn quant_pair(s: ArgView, lo: Int) -> Bool {
+  any i = lo..s.size: s[i - 1] == 58 && s[i] == 97
+}
+@inline(never)
+fn quant_pair_all(s: ArgView) -> Bool {
+  all i = 1..s.size: s[i - 1] != 58 || s[i] != 97
+}
+@inline(never)
+fn quant_pair_ne(s: ArgView) -> Bool {
+  any i = 1..s.size: s[i - 1] != 58 && s[i] != 97
+}
+@inline(never)
+fn quant_pair_mixed(s: ArgView) -> Bool {
+  any i = 1..s.size: s[i - 1] == 58 && s[i] != 97
+}
+@inline(never)
+fn idx_all(s: ArgView, lo: Int, hi: Int) -> Bool {
+  all i = lo..hi: s[i] != s[hi]
+}
+@inline(never)
+fn idx_any_prev(s: ArgView, lo: Int, hi: Int) -> Bool {
+  any i = lo..hi: s[i] == s[hi - 1]
+}
+@inline(never)
+fn idx_pair(s: ArgView, lo: Int, hi: Int) -> Bool {
+  all i = lo..hi: s[i] != s[hi] || s[i - 1] != s[hi - 1]
+}
+@inline(never)
+fn sc_or(s: ArgView, hi: Int) -> Bool {
+  all i = 1..hi: s[i - 1] == s[hi - 1] || s[i] == s[hi]
+}
+@inline(never)
 fn prefix(s: ArgView, lo: Int, hi: Int) -> Int {
   var i = lo
   while i < hi && s[i] != s[hi] { i++ }
@@ -253,6 +348,55 @@ fn weighted(s: ArgView, initial: Int) -> Int {
   for i in s.size { if i == 0 || s[i] == s[i - 1] { hits += 2147483647 } }
   hits
 }
+@inline(never)
+fn equal_span(a: ArgView, b: ArgView, i: Int, j: Int) -> Int {
+  var k
+  while i+k < a.size && j+k < b.size && b[j+k] == a[i+k] { k++ }
+  k
+}
+@inline(never)
+fn equal_bytes(a: ArgView, b: ArgView) -> USize {
+  var k = 0usize
+  while k < a.len() && k < b.len() && a.byte_at(k) == b.byte_at(k) { k++ }
+  k
+}
+@inline(never)
+fn equal_strings(a: String, b: String) -> USize {
+  var k = 0usize
+  while k < #a && k < #b && a.byte_at(k) == b.byte_at(k) { k++ }
+  k
+}
+// The read order differs from the order of the two guards. Short-circuit
+// evaluation must still observe overflow in the first guard, and skip
+// overflow in the second guard if the first was false.
+@inline(never)
+fn crossed_one(s: ArgView, i: Int, j: Int, m: Int, d: Int, lim: Int) -> Int {
+  var k
+  while i+k < m+d && j+k < lim && s[j+k] == s[i+k] { k++ }
+  k
+}
+@inline(never)
+fn crossed_two(a: ArgView, b: ArgView, i: Int, j: Int, m: Int, d: Int, lim: Int) -> Int {
+  var k
+  while i+k < m+d && j+k < lim && b[j+k] == a[i+k] { k++ }
+  k
+}
+@inline(never)
+fn crossed_skip(a: ArgView, b: ArgView, i: Int, j: Int, lim: Int, m: Int, d: Int) -> Int {
+  var k
+  while i+k < lim && j+k < m+d && b[j+k] == a[i+k] { k++ }
+  k
+}
+@inline(never)
+fn nested_prefix(a: ArgView, b: ArgView, i: Int) -> Int {
+  var best
+  for j in b.size {
+    var k
+    while i+k < a.size && j+k < b.size && a[i+k] == b[j+k] { k++ }
+    best max= k
+  }
+  best
+}
 // An anonymous read-only mapping supplies zero bytes without allocating
 // a 4 GiB buffer. The vector prefix alone overflows signed multiplication.
 // Scalar replay must still trap on the very first increment.
@@ -268,12 +412,20 @@ fn wide_view(original: ArgView) unsafe io -> Int {
 // Put the last byte immediately before an inaccessible page. A whole-block
 // load in any incomplete tail (even if masked afterwards) would fault here.
 fn page_end(original: ArgView) unsafe io {
-  let page = syscall(9, 0, 12288, 3, 34, -1, 0)
+  let page = syscall(9, 0, 20480, 3, 34, -1, 0)
   assert page > 0
   assert syscall(10, page, 4096, 0, 0, 0, 0) == 0
   assert syscall(10, page + 8192, 4096, 0, 0, 0, 0) == 0
+  assert syscall(10, page + 16384, 4096, 0, 0, 0, 0) == 0
   let base = page + 4096
   for i in 0usize..4096usize { store_u8(ptr_from_int(to_usize(base)), i, 255u8) }
+  // Each sequence ends at its own guard, even when lengths differ.
+  let second = page + 16384 - 96
+  let ptr = ptr_from_int(to_usize(second))
+  for i in 0usize..96usize { store_u8(ptr, i, 255u8) }
+  var peer = original
+  store_u64(addr_of(peer), 0usize, to_u64(second))
+  store_u64(addr_of(peer), 8usize, 96u64)
   for n in 0..=96 {
     // ArgView is a non-owning pointer/length pair. Only this test fixture
     // constructs a view of the mapping; no copy escapes the iteration.
@@ -281,6 +433,22 @@ fn page_end(original: ArgView) unsafe io {
     store_u64(addr_of(view), 0usize, to_u64(base + 4096 - n))
     store_u64(addr_of(view), 8usize, to_u64(n))
     assert view.size == n
+    assert equal_span(peer, view, 0, 0) == n
+    assert equal_span(view, peer, 0, 0) == n
+    assert equal_bytes(view, peer) == to_usize(n)
+    assert equal_bytes(peer, view) == to_usize(n)
+    if n > 0 {
+      assert equal_span(peer, view, 96 - n, 1) == n - 1
+      assert equal_span(view, peer, 1, 96 - n) == n - 1
+    }
+    if n == 96 {
+      for lane in 0..96 {
+        store_u8(ptr, to_usize(lane), 0u8)
+        assert equal_span(view, peer, 0, 0) == lane
+        assert equal_bytes(peer, view) == to_usize(lane)
+        store_u8(ptr, to_usize(lane), 255u8)
+      }
+    }
     assert locate(view, 0, 0) == n
     assert skip(view, 0, 255) == n
     assert unsigned_skip(view, 0usize) == to_usize(n)
@@ -293,6 +461,17 @@ fn page_end(original: ArgView) unsafe io {
     if n > 0 { assert locate(view, 1, 127) == n }
     assert suffix(view, 0usize, to_usize(n)) == to_usize(n)
     assert prefix(view, n, n) == n
+    assert all_first(view, 0, n, 255)
+    assert any_first(view, 0, n, 255) == (n > 0)
+    assert all_diff(view, 255) == (n == 0)
+    assert !any_diff(view, 255)
+    assert !any_u8(view, 255u8)
+    assert any_u8(view, 0u8) == (n > 0)
+    assert high_span(view, 0) == n
+    assert control_pos(view, n, 0) == -1
+    assert high_count(view, -5) == n * 3 - 5
+    assert all_high(view)
+    assert !has_control(view)
     let run_count = if n == 0 { 0 } else { 2 }
     let comparisons = if n == 0 { 0 } else { n - 1 }
     assert runs(view, 0, n, 0) == run_count
@@ -301,11 +480,25 @@ fn page_end(original: ArgView) unsafe io {
       assert skip_pair(view, 1, n) == n
       assert find_pair(view, 1, n - 1) == 1
       assert same(view, 1usize, to_usize(n), 0usize) == to_usize(n - 1)
+      // Quantifier short-circuit: s[i-1] == s[n-1] always holds here, so
+      // the out-of-bounds s[n] read must never be evaluated.
+      assert sc_or(view, n)
+      assert !quant_pair(view, 1)
+      assert quant_pair_all(view)
+      assert quant_pair_ne(view) == (n > 1)
+      assert !quant_pair_mixed(view)
     }
+    if n > 2 {
+      assert !idx_all(view, 1, n - 1)
+      assert !idx_pair(view, 1, n - 1)
+    }
+    if n > 1 { assert idx_any_prev(view, 1, n) }
     // A shifted load before the first byte would hit the leading guard.
     store_u64(addr_of(view), 0usize, to_u64(base))
     assert runs(view, 0, n, 0) == run_count
     assert at_least(view, 1) == 3 * comparisons
+    assert !quant_pair(view, 1)
+    assert quant_pair_ne(view) == (comparisons > 0)
   }
   // argv cannot contain NUL. Put two adjacent NULs in every possible
   // lane, including the pair that straddles two consecutive blocks.
@@ -322,6 +515,12 @@ fn page_end(original: ArgView) unsafe io {
     assert prefix(binary, 0, 80) == lane
     assert find_pair(binary, 1, 80) == lane + 1
     assert pair(binary, 1, 0, 0) == lane
+    assert high_span(binary, 0) == lane
+    assert control_pos(binary, 81, -1) == lane - 1
+    assert high_count(binary, 0) == 77 * 3
+    assert !all_high(binary)
+    assert has_control(binary)
+    assert !idx_pair(binary, 1, 80)
     assert runs(binary, 0, 81, 0) == 8
     assert weighted(binary, -5) == 78 * 2147483647 - 5
     assert rises(binary, 1, 81) == 2147483647
@@ -329,7 +528,12 @@ fn page_end(original: ArgView) unsafe io {
     store_u8(bytes, to_usize(lane), 255u8)
     store_u8(bytes, to_usize(lane + 1), 255u8)
   }
-  assert syscall(11, page, 12288, 0, 0, 0, 0) == 0
+  store_u8(bytes, 40usize, 58u8)
+  store_u8(bytes, 41usize, 97u8)
+  assert quant_pair(binary, 1)
+  assert !quant_pair_all(binary)
+  assert !quant_pair_mixed(binary)
+  assert syscall(11, page, 20480, 0, 0, 0, 0) == 0
 }
 fn main() io {
   let s = arg_view(1usize) else { return }
@@ -361,6 +565,21 @@ fn main() io {
   if start == -23 { println("{suffix(s, 0usize, s.len() + 1usize)}"); return }
   if start == -24 { println("{runs(s, 0, s.size + 1, Int.max)}"); return }
   if start == -25 { let value = unsafe { wide_view(s) }; println("{value}"); return }
+  if start == -26 { println("{all_first(s, -1, s.size, 58)}"); return }
+  if start == -27 { println("{all_first(s, 0, s.size + 1, 120)}"); return }
+  if start == -28 { println("{idx_all(s, 0, s.size)}"); return }
+  if start == -29 { println("{quant_pair(s, 0)}"); return }
+  if start == -30 { println("{crossed_one(s, 5, 0, Int.max, 1, 0)}"); return }
+  if start == -31 { println("{crossed_two(s, b, 5, 0, Int.max, 1, 0)}"); return }
+  if start == -32 { println("{crossed_skip(s, b, 5, 0, 0, Int.max, 1)}"); return }
+  if start == -33 { println("{crossed_two(s, b, 0, 0, s.size, 0, s.size)}"); return }
+  if start == -34 { println("{crossed_two(s, b, 0, 0, b.size, 0, b.size)}"); return }
+  if start == -35 { println("{equal_strings(s.to_string(), b.to_string())} {nested_prefix(s, b, 0)}"); return }
+  if start == -36 { println("{high_span(s, -1)}"); return }
+  if start == -37 { println("{control_pos(s, s.size + 1, 0)}"); return }
+  if start == -38 { println("{control_pos(s, s.size, Int.max)}"); return }
+  if start == -39 { println("{high_count(s, Int.max - 48)}"); return }
+  if start == -40 { println("{other_binding(s, b)}"); return }
   let view = s.subslice(1usize, s.len())
   let pos = locate(s, start, delimiter)
   let text = s.to_string()
@@ -376,6 +595,7 @@ fn main() io {
   let hi = s.size - 1
   println("{prefix(s, start, hi)} {suffix(s, to_usize(start), s.len())} {find_pair(s, lo, hi)} {skip_pair(s, lo, hi)} {mixed_pair(s, lo, hi)}")
   println("{runs(s, start, s.size, -7)} {same(s, to_usize(lo), s.len(), 4usize)} {rises(s, lo, s.size)} {falls(s, lo)} {at_least(s, lo)} {at_most(s, lo)} {large_step(s)}")
+  println("{all_first(s, lo, hi, delimiter)} {any_first(s, lo, hi, delimiter)} {all_diff(s, delimiter)} {any_diff(s, delimiter)} {all_lit(text)} {any_u8(s, 58u8)} {quant_pair(s, lo)} {quant_pair_all(s)} {quant_pair_ne(s)} {quant_pair_mixed(s)} {idx_all(s, lo, hi)} {idx_any_prev(s, lo, hi)} {idx_pair(s, lo, hi)} {sc_or(s, hi)}")
 }
 """
 
@@ -385,22 +605,28 @@ def check_asm(exe, simd):
     assert asm.returncode == 0, asm
     searches = ("locate", "skip", "literal", "unsigned_skip", "typed", "pivot_first",
                 "first", "different", "pair", "string_pair", "action", "checked_hit",
-                "prefix", "suffix", "find_pair", "skip_pair")
-    counts = ("runs", "same", "rises", "falls", "at_least", "at_most", "weighted")
+                "prefix", "suffix", "find_pair", "skip_pair",
+                "all_first", "any_first", "all_diff", "any_diff", "all_lit", "any_u8",
+                "quant_pair", "quant_pair_all", "quant_pair_ne",
+                "idx_all", "idx_any_prev", "idx_pair", "equal_span", "equal_bytes", "equal_strings",
+                "crossed_one", "crossed_two", "crossed_skip", "high_span", "control_pos", "has_control", "all_high")
+    counts = ("runs", "same", "rises", "falls", "at_least", "at_most", "weighted", "high_count")
     for name in (*searches, *counts, "changing", "stride", "count_tests", "other", "shortened", "foreign",
                  "split_pair", "evolving", "inclusive", "mixed_pair", "separate", "other_count",
-                 "unguarded", "large_step"):
+                 "unguarded", "large_step", "other_binding"):
         match = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)",
                           asm.stdout, re.M | re.S)
         assert match, name
         for insn, eligible in (("pcmpeqb", searches + counts), ("pmovmskb", searches),
                                ("bsf", searches), ("psadbw", counts)):
             assert (insn in match[1]) == (simd and name in eligible), (name, simd, match[1])
-        if simd and name in ("pair", "string_pair", "find_pair"):
+        if simd and name in ("pair", "string_pair", "find_pair", "quant_pair", "quant_pair_all", "idx_pair"):
             assert match[1].count("pcmpeqb") == 2 and "pand" in match[1], match[1]
-        if simd and name == "skip_pair":
+        if simd and name in ("skip_pair", "quant_pair_ne"):
             assert match[1].count("pcmpeqb") == 2 and "por" in match[1] and "$0xffff," in match[1], match[1]
-        if simd and name in counts:
+        if simd and name == "high_count":
+            assert "movdqu" in match[1] and "paddq" in match[1] and "imul" in match[1], match[1]
+        elif simd and name in counts:
             assert match[1].count("movdqu") >= 2 and "paddq" in match[1], match[1]
             if name in ("rises", "falls", "at_least", "at_most"):
                 assert ("pminub" if name in ("falls", "at_least") else "pmaxub") in match[1], match[1]
@@ -439,6 +665,25 @@ def oracle(data, start, needle):
     rises = sum(x < y for x, y in neighbors)
     falls = sum(x > y for x, y in neighbors)
     all_same = sum(x == y for x, y in zip(data, data[1:]))
+    def bstr(v):
+        return "true" if v else "false"
+    qrange = range(lo, hi)
+    quant = " ".join(map(bstr, (
+        all(data[i] == needle for i in qrange),
+        any(data[i] == needle for i in qrange),
+        all(c != needle for c in data),
+        any(c != needle for c in data),
+        all(c == 58 for c in data),
+        any(58 != c for c in data),
+        any(data[i - 1] == 58 and data[i] == 97 for i in range(lo, n)),
+        all(data[i - 1] != 58 or data[i] != 97 for i in range(1, n)),
+        any(data[i - 1] != 58 and data[i] != 97 for i in range(1, n)),
+        any(data[i - 1] == 58 and data[i] != 97 for i in range(1, n)),
+        all(data[i] != data[hi] for i in qrange),
+        any(data[i] == data[hi - 1] for i in qrange),
+        all(data[i] != data[hi] or data[i - 1] != data[hi - 1] for i in qrange),
+        all(data[i - 1] == data[hi - 1] or data[i] == data[hi] for i in range(1, hi)),
+    )))
     return ((scan(data, start, needle), scan(data, start, needle, True),
              scan(data, start, 58), scan(data, start, 255, True),
              scan(data[1:], start, needle), same, scan(data, 0, 58, step=2),
@@ -449,7 +694,8 @@ def oracle(data, start, needle):
              data.find(b":") + 1, int(b":" in data), same if same < len(data) else -1),
             (prefix, suffix, paired(False, False), paired(True, True), paired(True, False)),
             (-7 + 2 * (rises + falls + (start == 0 and n > 0)), 4 + matches,
-             rises * 2147483647, falls, 3 * (rises + matches), falls + matches, all_same * 2147483648))
+             rises * 2147483647, falls, 3 * (rises + matches), falls + matches, all_same * 2147483648),
+             (quant,))
 
 
 def cases():
@@ -499,6 +745,43 @@ def check(exe, source):
     assert f"foreign ({source}:{line_of(SOURCE, 'short.byte_at(i)')})" in p.stderr, p
     p = run([exe, "x", -5, 0])
     assert (p.returncode, p.stdout, p.stderr) == (0, "ok\n", ""), p
+    for mode, fn, site, data in ((-36, "high_span", "i < s.size && s[i] >= 128", "x" * 64),
+                                 (-37, "control_pos", "let c = s[i]", "x" * 64),
+                                 (-38, "control_pos", "return bias + i", "x" * 31 + "\t" + "x" * 32),
+                                 (-39, "high_count", "total += 3", "ÿ" * 32),
+                                 (-40, "other_binding", "let ignored = short[i]", "x" * 64)):
+        p = run([exe, data, mode, "x" * 15])
+        start = line_of(SOURCE, f"fn {fn}(")
+        line = next(i for i, s in enumerate(SOURCE.splitlines(), 1) if i > start and site in s)
+        assert p.returncode == 101 and p.stdout == "", p
+        if mode in (-38, -39):
+            assert p.stderr.startswith(f"panic: integer overflow at {source}:{line} in {fn}\n"), p
+        else:
+            assert p.stderr.startswith("panic: ArgView.byte_at out of bounds at "), p
+        assert p.stderr.endswith(f"{fn} ({source}:{line})\n"
+                                 f"  #{1 if mode in (-38, -39) else 3} main ({source}:{line_of(SOURCE, f'if start == {mode} ')})\n"), p
+    # A successful short circuit must win over a bad later bound.
+    p = run([exe, "x" * 31 + "\t" + "x" * 32, -37, 0])
+    assert (p.returncode, p.stdout, p.stderr) == (0, "31\n", ""), p
+    for mode, fn, site in ((-30, "crossed_one", "m+d && j+k < lim && s"),
+                           (-31, "crossed_two", "m+d && j+k < lim && b")):
+        p = run([exe, "x" * 65, mode, "y"])
+        line = line_of(SOURCE, site)
+        assert p.returncode == 101 and p.stdout == "", p
+        assert p.stderr == (f"panic: integer overflow at {source}:{line} in {fn}\n"
+                            f"  #0 {fn} ({source}:{line})\n"
+                            f"  #1 main ({source}:{line_of(SOURCE, f'if start == {mode} ')})\n"), p
+    p = run([exe, "x" * 65, -32, "y"])
+    assert (p.returncode, p.stdout, p.stderr) == (0, "0\n", ""), p
+    for n in (0, 1, 15, 16, 17, 31, 32, 63, 64, 65):
+        short, long = "a" * n, "a" * 96
+        for mode, left, right in ((-33, long, short), (-34, short, long)):
+            p = run([exe, left, mode, right])
+            assert p.returncode == 101 and p.stdout == "", p
+            assert p.stderr.startswith("panic: ArgView.byte_at out of bounds at "), p
+            assert f"crossed_two ({source}:{line_of(SOURCE, 'm+d && j+k < lim && b')})" in p.stderr, p
+        p = run([exe, long, -35, short + "b" + long])
+        assert (p.returncode, p.stdout, p.stderr) == (0, f"{n} 96\n", ""), p
     for start, name, site, data in (
             (-6, "first", "needle == s[i]", "x" * 64),
             (-7, "first", "needle == s[i]", "x" * 64),
@@ -513,7 +796,11 @@ def check(exe, source):
             (-17, "other_count", "short[i - 1]", "x" * 65),
             (-18, "unguarded", "s[i - 1] || i == 0", "x" * 65),
             (-22, "rises", "hits += 2147483647", "x" * 65),
-            (-23, "suffix", "s.byte_at(hi - 1usize)", "x" * 65)):
+            (-23, "suffix", "s.byte_at(hi - 1usize)", "x" * 65),
+            (-26, "all_first", "s[i] == needle", "x" * 65),
+            (-27, "all_first", "s[i] == needle", "x" * 65),
+            (-28, "idx_all", "s[i] != s[hi]", "x" * 65),
+            (-29, "quant_pair", "s[i] == 97", "x" * 65)):
         p = run([exe, data, start, 0])
         assert p.returncode == 101 and p.stdout == "", p
         assert p.stderr.startswith("panic: ArgView.byte_at out of bounds at "), p

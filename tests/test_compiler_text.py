@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import tempfile
 
@@ -12,16 +13,18 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = r'''module sweatc.main
 
 use std.env (args)
-use std.rt (buf_free, load_u8, store_u8, to_u8, to_u32, to_u64, to_usize)
+use std.rt (buf_free, load_u8, store_u8, store_u64, to_u8, to_u32, to_u64, to_usize)
 use sweatc.sys (is_null, null_ptr, ptr_add, write_all)
 use sweatc.mem (Arena, compiler_buffer, compiler_arena, arena_from_memory, arena_alloc, arena_calloc,
-  name_record,
+  name_record, u32vec_new, u32vec_push,
   CodeLabels, name_index, name_find, store_record_name,
   Str, interner_new, interner_get, bbuf_new, bbuf_append, bbuf_lit, bbuf_push, bbuf_u64_dec, bbuf_i64_dec, u64_dec_len, json_push_str,
   str_lit, str_contains, str_cmp, str_eq, str_eq_lit, str_find_range, str_starts_with, str_ends_with)
 use sweatc.json_scan (json_match_key, json_read_str, json_skip_str, json_skip_val, json_skip_ws)
-use sweatc.diag (diag_new, diag_register_source, diag_byte_to_line_col)
-use sweatc.ast (PMODE_OWNED, PMODE_REF, PMODE_INOUT)
+use sweatc.diag (diag_new, diag_register_source, diag_byte_to_line_col, span_empty)
+use sweatc.ast (PMODE_OWNED, PMODE_REF, PMODE_INOUT, NK_EX_INT, NK_EX_FIELD,
+  ast_for_sources, ast_add_file, ast_add, ast_get, ast_set, ast_kind, node_empty, ast_clone_node,
+  ast_make_list, ast_list_len, ast_list_item, ast_node_span, ast_set_field_span, ast_field_span)
 use sweatc.types (sym_empty, sym_pmode_flags, sym_pmode, sym_const_state, SF_MUTATED, SF_ADDR_TAKEN)
 use sweatc.x64 (CC_NE, x64_new, x64_new_label, x64_bind_label, x64_nop, x64_jcc, x64_jmp, x64_relax_function,
   x64_jtbl_dispatch, x64_begin_jtbl, x64_emit_jtbl_entry)
@@ -104,6 +107,57 @@ fn table_limits(inout a: Arena) unsafe {
       a.pos = mark
     }
   }
+}
+
+fn node_storage(inout a: Arena) unsafe {
+  // A comment-heavy input only needs a bounded list/path hint. Poison the
+  // memory we will reuse, including the sentinel and every node's origin bit.
+  let sparse = ast_for_sources(inout a, 268435456usize)
+  assert sparse.node_count == 1u32 && a.pos < 9usize * 1048576usize
+  a.pos = 0usize
+  let dirty = arena_alloc(inout a, 5usize * 1048576usize)
+  for i in 0usize..655360usize { store_u64(dirty, 8usize * i, U64.max) }
+  a.pos = 0usize
+  var tree = ast_for_sources(inout a, 0usize)
+  assert ast_kind(tree, 0u32) == 0u32 && ast_get(tree, 0u32).val == 0u64
+  let name = str_lit("nodes.swt")
+  let fid = ast_add_file(inout a, inout tree, name, name.ptr, name.len)
+  var sp = span_empty(name)
+  sp.src_file = fid + 1u32
+  // Force the directory to double at 16384 and 32768. Clone a list
+  // across 65536, with a child on each side of the first block boundary.
+  for id in 1u32..65534u32 {
+    sp.s_line = id
+    sp.fixable = id != 2048u32
+    var n = node_empty(NK_EX_INT, fid, sp)
+    n.val = U64.max - to_u64(id)
+    assert ast_add(inout a, inout tree, n) == id
+  }
+  var field = node_empty(NK_EX_FIELD, fid, sp)
+  field.a = 2048u32
+  let f = ast_add(inout a, inout tree, field)
+  ast_set_field_span(inout a, inout tree, f, sp)
+  var items = u32vec_new(inout a, 2usize)
+  u32vec_push(inout a, inout items, 2047u32)
+  u32vec_push(inout a, inout items, f)
+  let list = ast_make_list(inout a, inout tree, fid, sp, items)
+  let copy = ast_clone_node(inout a, inout tree, list)
+  assert list == 65535u32 && ast_list_len(tree, copy) == 2usize
+  assert ast_list_item(tree, copy, 0usize) == 65536u32
+  let cloned = ast_list_item(tree, copy, 1usize)
+  assert ast_field_span(tree, cloned).s_line == sp.s_line
+  assert !ast_node_span(tree, ast_get(tree, cloned).a).fixable
+  // 64 bytes/node plus one incomplete block and small metadata tables.
+  assert a.pos < 5usize * 1048576usize
+  for id in 1u32..65534u32 {
+    let n = ast_get(tree, id)
+    assert n.kind == NK_EX_INT && n.s_line == id && n.val == U64.max - to_u64(id)
+    assert ast_node_span(tree, id).fixable == (id != 2048u32)
+  }
+  ast_set(tree, 2048u32, ast_get(tree, 1u32))
+  assert !ast_node_span(tree, 2048u32).fixable
+  assert ast_get(tree, ast_get(tree, cloned).a).val == U64.max - 2048u64
+  a.pos = 0usize
 }
 
 fn native_tables(inout arena: Arena) unsafe {
@@ -283,8 +337,9 @@ fn packed_tokens(inout arena: Arena) unsafe {
 
 fn main() io {
   unsafe {
-    let buf = compiler_buffer(1048576usize)
+    let buf = compiler_buffer(10usize * 1048576usize)
     var a = compiler_arena(buf)
+    node_storage(inout a)
     branch_limits(inout a)
     table_limits(inout a)
     // Overlap two dirty ranges, an alignment gap and untouched pages.
@@ -430,7 +485,7 @@ def main():
         (package / "sweat.json").write_text('{"name":"sweatc","src":"src"}')
         for name in ("host", "sys", "mem", "json_scan", "lexer", "type_ext", "ast", "diag",
                      "types", "version", "elf", "dwarf", "x64", "a64"):
-            (src / f"{name}.swt").symlink_to(ROOT / "compiler" / "src" / f"{name}.swt")
+            shutil.copyfile(ROOT / "compiler" / "src" / f"{name}.swt", src / f"{name}.swt")
         source = SOURCE.replace("NUMBERS", ", ".join(f"{v}u64" for v in numbers))
         (src / "main.swt").write_text(source.replace("HAYSTACK", hay).replace("SEARCHES", "\n    ".join(checks)))
         exe = package / "runner"

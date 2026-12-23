@@ -27,9 +27,11 @@ const STRING_ESCAPE = /\\([\\"nrt0]|u\{[0-9A-Fa-f]{1,6}\})/;
 // Keywords reserved by the compiler lexer.  They are valid only where the
 // grammar has a literal token; anywhere an identifier is expected they must
 // not be accepted as names (contextual words such as `comptime`, `handle`,
-// `macro`, `param`, `error`, `mut`, `val`, and `old`/`result` are not here).
+// `macro`, `param`, `error`, `mut`, `val`, and `old`/`result` are not here;
+// the GAP-22 names `scope`/`dyn`/`pkg` stay reserved for their literal
+// rules and are aliased to identifiers in _name -- see _ctx_name below).
 const RESERVED_WORDS = [
-  'as', 'async', 'assert', 'break', 'const', 'continue', 'default', 'dyn',
+  'as', 'async', 'assert', 'break', 'const', 'continue', 'default',
   'effect', 'else', 'enum', 'ensures', 'example', 'export', 'extern', 'fail',
   'fails', 'false', 'fn', 'for', 'if', 'impl', 'in', 'inout', 'io', 'let',
   'loop', 'match', 'module', 'pkg', 'pub', 'ref', 'requires',
@@ -38,6 +40,21 @@ const RESERVED_WORDS = [
 ];
 
 const PARAM_MODE = $ => choice('ref', 'inout', alias($._mut_kw, 'mut'));
+// Contextual loop prefixes are a single token including `for`, so the
+// whole sequence must stay on one physical line (only `[ \t]+` between
+// words and no extras can intervene inside a token).  Aliased to `for`
+// so prefixed and plain loops share one shape.  Elsewhere `par`/`simd`
+// lex as ordinary identifiers: this token is valid only where a `for`
+// expression may start, and it loses to the identifier token when the
+// following words are not `for` on the same line.  The trailing
+// whitespace class is the word boundary after `for` (tree-sitter token
+// regexes have no assertions); a valid loop always has whitespace
+// there, and consuming one character is harmless (`_header_line`
+// follows the token).
+const FOR_PREFIX = $ => alias(token(choice(
+  /par[ \t]+simd[ \t]+for[ \t\r\n]/,
+  /(?:par|simd)[ \t]+for[ \t\r\n]/,
+)), 'for');
 const NAME = $ => choice($._name, alias($._bare_macro_placeholder, $.identifier));
 // A template may contain adjacent short statements before the call site is known.
 const TEMPLATE_VAR = $ => alias($._template_zero_var, $.var_statement);
@@ -115,6 +132,8 @@ module.exports = grammar({
     [$._macro_if_expression, $.if_expression],
     [$._loop_body, $._macro_loop_body],
     [$._nested_if_expression],
+    [$.scope_expression, $._ctx_name],
+    [$.dyn_type, $._ctx_name],
     [$._nested_while_expression],
     [$._nested_for_expression],
   ],
@@ -853,7 +872,7 @@ module.exports = grammar({
     ),
 
     _macro_for_expression: $ => seq(
-      'for',
+      choice('for', FOR_PREFIX($)),
       $._header_line,
       field('pattern', $.pattern),
       'in',
@@ -1068,7 +1087,7 @@ module.exports = grammar({
     ),
 
     _nested_for_expression: $ => seq(
-      'for',
+      choice('for', FOR_PREFIX($)),
       $._header_line,
       field('pattern', $.pattern),
       'in',
@@ -1183,7 +1202,7 @@ module.exports = grammar({
     ),
 
     for_expression: $ => seq(
-      'for',
+      choice('for', FOR_PREFIX($)),
       $._header_line,
       field('pattern', $.pattern),
       'in',
@@ -1218,6 +1237,7 @@ module.exports = grammar({
     type_query: $ => choice(
       seq('@', 'type_of', '(', $._nested_expression, ')'),
       seq('@', 'field_type', '(', $._type, ',', $._field_key, ')'),
+      seq('@', 'element_type', '(', $._type, ')'),
     ),
 
     _field_key: $ => choice($.string_literal, $._name),
@@ -1460,7 +1480,14 @@ module.exports = grammar({
       '}',
     ),
 
-    _name: $ => $.identifier,
+    _name: $ => choice($.identifier, alias($._ctx_name, $.identifier)),
+
+    // GAP-22 contextual names: `scope`/`dyn`/`pkg` stay in
+    // RESERVED_WORDS (so the `scope { }`, `dyn Trait`, and `pub(pkg)`
+    // literal rules keep their keyword tokens), but every _name
+    // position also accepts them as identifiers, like `io`/`Self` in
+    // _path_segment.
+    _ctx_name: $ => choice('scope', 'dyn', 'pkg'),
 
     identifier: _ => /\$?[A-Za-z_][A-Za-z0-9_]*/,
 

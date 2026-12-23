@@ -49,6 +49,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer, SimpleHTTPRequestHandler
+from pathlib import Path
 
 from elf_checks import assert_zero_libc_pie
 
@@ -103,12 +104,13 @@ def compile_and_run(sweat_bin, td, name, source, extra_flags=None, timeout=30):
 
 
 def test_tls_decoding(sweat_bin, td):
-    # Compile the embedded module under a test module name to exercise its
-    # private decoders directly, including failures that precede key use.
-    module = subprocess.check_output(
-        [os.path.join(ROOT, "build", "gen-agent-dict"), "--source", "std.tls"],
-        cwd=ROOT, text=True, timeout=30,
-    )
+    # Keep the std.net lease API package-private. Compile the two embedded
+    # modules as siblings so the harness can exercise private TLS decoders.
+    def source(module):
+        return subprocess.check_output(
+            [os.path.join(ROOT, "build", "gen-agent-dict"), "--source", "std." + module],
+            cwd=ROOT, text=True, timeout=30,
+        )
     harness = r"""
 fn main() io fails IoError {
   var cfg = TlsConfig.with_ca_pem("example.test", "")
@@ -132,8 +134,20 @@ fn main() io fails IoError {
   }
 }
 """
-    source = module.replace("module std.tls", "module tls_decoding", 1) + harness
-    ok, binary, err = compile_bin(sweat_bin, td, "tls_decoding", source)
+    pkg = Path(td) / "tls_decoding"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "sweat.json").write_text('{"name":"tls_decoding","src":"src","version":"0.0.0"}')
+    net = source("net").replace("module std.net", "module tls_decoding.net", 1)
+    # The decoder uses only record reads. Omit the independent TCP buffer
+    # method: its writable_at helper is private to the original std package.
+    start = net.index("  pub fn read_bytes(ref self, inout buf: Bytes")
+    net = net[:start] + net[net.index("\n  }", start) + 4:]
+    tls = source("tls").replace("module std.tls", "module tls_decoding.main", 1)
+    (pkg / "src/net.swt").write_text(net)
+    (pkg / "src/main.swt").write_text(tls.replace("use std.net ", "use tls_decoding.net ") + harness)
+    binary = pkg / "decoder"
+    build = run_cmd([sweat_bin, "build", pkg, "-o", binary, "--no-cache", "--human"], timeout=60)
+    ok, err = (False, build.stderr) if build.returncode else assert_zero_libc_pie(binary)
     if ok:
         record = struct.pack("!BHH", 23, 0x0303, 16640) + bytes(16640)
         size_only = struct.pack("!BHH", 23, 0x0303, 16641)

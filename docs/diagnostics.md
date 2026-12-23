@@ -102,22 +102,23 @@ Lint range `L2000–L2999`. Reserved in this draft:
 | E0002 | Retired in 0.2. Indentation is not significant. Do not reuse |
 | E0003 | Trailing whitespace |
 | E0004 | Unknown escape |
-| E0005 | `#` is reserved |
+| E0005 | Invalid raw string delimiter. Use `#s` for length and `# "abc"` for the length of a string literal |
 | E0006 | Ill-formed UTF-8 |
 | E0007 | Unclosed string, character literal, or block comment |
+| E0200 | Syntax error. An attempted cast `expr as Type` keeps the original expectation (for example `expected newline after expression statement`) and appends the supported conversion. See "Numeric conversions" below |
 | E0201 | Retired in 0.2. There is no block colon. Do not reuse |
 | E0202 | Retired in 0.2. Empty blocks are `{}`. Do not reuse |
 | E0203 | Doc comment not attached to a module, item, field, variant, `extern` member, or import |
 | E0204 | Unbalanced bracket |
 | E0205 | `io` or `Self` used as a declaration, field, variant, parameter, binding, or import-alias name |
-| E0206 | Unsupported tuple index (`t.0`) or struct destructuring pattern; destructure with `let (a, b) = t` or read `p.x` |
+| E0206 | Malformed tuple index or struct destructuring pattern. Use plain decimal indices (`t.0`, `t.1`), destructure a tuple with `let (a, b) = t`, or read a struct field with `p.x`. |
 | E0210 | Comparison chain such as `a < b < c` |
-| E0220 | Compound expression used as an argument |
+| E0220 | Compound expression other than `if`/`match` used as an argument or nested operand |
 | E0401 | Unresolved name |
 | E0404 | Import cycle in initialization (none is allowed; constants must be acyclic) |
 | E0408 | Import collides with an item in the same module |
-| E0410 | Module path does not match the file |
-| E0601 | Type mismatch |
+| E0410 | Module path does not match the file, conflicts with a directory or uses the reserved `std` root. For package `app`, use `module app.main` in `src/main.swt` and `module app` in `src/lib.swt`. |
+| E0601 | Type mismatch. Argument and initializer errors show the expected and actual types when available. |
 | E0608 | Missing return type or parameter type on a function item |
 | E0630 | Local type is ambiguous; add an ascription |
 | E0640 | Ambiguous method |
@@ -148,11 +149,13 @@ Lint range `L2000–L2999`. Reserved in this draft:
 | E1204 | Value is not `Send`, or a node in the transferred graph is still aliased by the parent and is not frozen |
 | E1206 | Retired in 0.2. Cancellation is not a `fails` value. Do not reuse |
 | E1301 | Const evaluation panicked or exceeded the step limit |
+| E1302 | Invalid compile-time operation or input. Check runtime dependencies, overrides, assets, arithmetic and evaluation limits. In `comptime`, only sequences support an index/element pair and only ranges or counts take a positive `by` step |
 | E1310 | `old` of a local |
 | E1312 | `example` uses `io` or `async` |
-| E1401 | `extern` ABI string is not `"C"` |
+| E1401 | Unsupported ABI, target or code generation failure. `extern` uses `"C"`; check the target in the message for unsupported intrinsics such as `std.env.arg_view` on Wasm |
 | E1502 | Content hash not in the package index |
 | E1601 | Construct is outside the Stage 0 subset |
+| E1703 | Borrow of a potentially unaligned packed field, including implicit borrows by `#expr` or indexed iteration. Copy the field to an aligned local first |
 | E1901 | `@realtime` function may allocate, free, block, perform `io`/`async`/user effects, or call an `extern` fn not marked `@realtime_assume`. The message names the root, the operation, and the call chain (for example, via cb -> f -> g); a note points at the offending site. Fix (not machine-applicable): mark an audited callee or `extern` fn `@realtime_assume`, or take an owned heap parameter by `ref` |
 | L2201 | `fails` function whose success type is `Result` |
 | L2204 | Public function with no doc comment |
@@ -161,3 +164,39 @@ Lint range `L2000–L2999`. Reserved in this draft:
 | L2212 | Bare pattern binding uses a variant's name. Machine-applicable: insert `.` |
 
 Codes not listed here are unallocated. Unallocated codes inside a range may be assigned by later drafts. A code, once shipped in a compiler, is not recycled.
+
+### Numeric conversions are `std.rt` functions, not casts
+
+There is no `as` cast operator (`as` is only for import aliases and `with` bindings). Writing `expr as U8` fails with `E0200` at the `as Type` tail; the message keeps the original expectation and names the conversion to write instead. Conversions are imported (`use std.rt (to_u8)`) or called qualified (`std.rt.to_u8(expr)`):
+
+| Target type | Conversion | Also |
+| --- | --- | --- |
+| `Int` / `I64` | `to_int` | `I64` is the same type as `Int`; there is no `to_i64` |
+| `I32` | `to_i32` | |
+| `U8` / `U16` / `U32` / `U64` | `to_u8` / `to_u16` / `to_u32` / `to_u64` | |
+| `USize` / `ISize` | `to_usize` / `to_isize` | |
+| `F32` / `F64` | `to_f32` / `to_f64` | `f64_to_int` converts `F64` to `Int` |
+| `Char` | `to_char` | invalid code points become U+FFFD (below) |
+
+There is no `to_i8` or `to_i16`: only suffixed literals (such as `1i8`) and arithmetic on `I8`/`I16` values produce those types today.
+
+The integer conversions accept integer, `Bool`, and `Char` sources (anything else is `E0601`); a `F64` source needs `f64_to_int`. They are **unchecked bit conversions**, not range checks, and never panic:
+
+- Narrowing truncates modulo 2^n: `to_u8(300)` is `44`, `to_u16(65537)` is `1`, `to_i32(4294967297i64)` is `1`.
+- A negative value converted to an unsigned type wraps modulo 2^n: `to_u8(-1)` is `255`, `to_u64(-1)` is `18446744073709551615`.
+- Bits reinterpreted at the same width change meaning: `to_int(18446744073709551615u64)` is `-1`, `to_i32(4294967295i64)` is `-1`.
+- Widening follows the source sign: signed sources sign-extend (`to_int(-300i32)` is `-300`, `to_int(-1i8)` is `-1`), unsigned sources zero-extend (`to_int(255u8)` is `255`). `Bool` converts to `0`/`1` and `Char` to its code point.
+- `f64_to_int` truncates toward zero (`1.9` to `1`, `-1.9` to `-1`) and saturates at the `Int` bounds (`1.0e30` to `Int` max).
+- `to_char` is the exception: it does not truncate. Negative values, surrogates, and values above U+10FFFF become U+FFFD.
+
+For a checked narrowing, test the range first and convert only inside it:
+
+```sweat
+module conv
+
+use std.rt (to_u8)
+
+fn byte_checked(v: Int) -> Option[U8] {
+  if v >= 0 && v <= 255 { Option.some(to_u8(v)) } else { Option.none }
+}
+```

@@ -1,0 +1,968 @@
+module sweat_ui.cocoa_ime
+
+use std.math (is_finite)
+use std.rt (to_u32, to_u64, to_usize, to_u8)
+use std.unicode (decode_str_at, is_valid_utf8_str)
+use sweat_ui.edit (
+  Document, EditView, DocPos, ImeComposition, ImeRect, EditLimits,
+  pos_of, new_view, new_composition, document_empty, limits_multi, limits_single
+)
+use sweat_ui.edit_ime (
+  ime_start, ime_update, ime_cancel, ime_commit, ime_spliced_text,
+  ime_delete_surrounding, ime_rect_below_caret, ime_clamp_rect,
+  utf16_offset_to_utf8_byte, utf8_byte_to_utf16_offset, IME_MAX_PREEDIT_BYTES
+)
+use sweat_ui.platform_common (ERR_OK, ERR_DISPOSED, sane_scale)
+
+/* SWT-078 Cocoa (NSTextInputClient) adapter over sweat_ui.edit_ime.
+ *
+ * edit_ime owns the platform-neutral composition state machine; this module
+ * is the tested translation layer a macOS host feeds from AppKit's
+ * NSTextInputClient callbacks:
+ *
+ *   setMarkedText:selectedRange:replacementRange: -> set_marked_text
+ *   insertText: / insertText:replacementRange:     -> insert_text[_replacing]
+ *   unmarkText                                     -> unmark_text
+ *   doCommandBySelector:                           -> do_command
+ *   selectedRange                                  -> selected_range_u16
+ *   attributedSubstringForProposedRange:actualRange: -> attributed_substring
+ *   firstRectForCharacterRange:actualRange:        -> first_rect_and_actual
+ *   hasMarkedText                                  -> has_marked_text
+ *   validAttributesForMarkedText                   -> cocoa_ime_valid_attributes
+ *
+ * All offsets crossing this boundary are UTF-16 code units, exactly as
+ * AppKit reports them; conversion reuses the surrogate-checked helpers in
+ * edit_ime, so a range landing inside a surrogate pair is rejected before
+ * any document state changes. Replacement ranges are validated against the
+ * range the composition captured (or the current selection when inactive)
+ * before anything mutates: NSNotFound ("use the current selection") is the
+ * only wildcard, every other mismatch is rejected untouched.
+ *
+ * The optional native IMP bridge lives in sweat_ui.cocoa_ime_native and is
+ * compiled only with `--features cocoa-ime` on macOS; importing or using
+ * this module never touches ObjC by itself. */
+
+pub const CIME_ERR_BAD_TOKEN: U32 = 20u32
+pub const CIME_ERR_NOT_ATTACHED: U32 = 21u32
+pub const CIME_ERR_NOT_FOCUSED: U32 = 22u32
+pub const CIME_ERR_BAD_RANGE: U32 = 23u32
+pub const CIME_ERR_BAD_TEXT: U32 = 24u32
+pub const CIME_ERR_REPLACEMENT: U32 = 25u32
+pub const CIME_ERR_STALE_EVENT: U32 = 26u32
+
+/* NSNotFound on LP64 (NSIntegerMax): AppKit's "no explicit range" marker. */
+pub const COCOA_IME_NOT_FOUND: USize = 9223372036854775807usize
+
+pub const CIME_EV_NONE: U32 = 0u32
+pub const CIME_EV_INSERT_TEXT: U32 = 1u32
+pub const CIME_EV_INSERT_REPLACING: U32 = 2u32
+pub const CIME_EV_SET_MARKED: U32 = 3u32
+pub const CIME_EV_UNMARK: U32 = 4u32
+pub const CIME_EV_COMMAND: U32 = 5u32
+pub const CIME_EV_OVERFLOW: U32 = 6u32
+
+pub const CIME_CMD_NONE: U32 = 0u32
+pub const CIME_CMD_CANCEL_COMPOSITION: U32 = 1u32
+pub const CIME_CMD_DELETE_BACKWARD: U32 = 2u32
+pub const CIME_CMD_DELETE_FORWARD: U32 = 3u32
+pub const CIME_CMD_MOVE_LEFT: U32 = 4u32
+pub const CIME_CMD_MOVE_RIGHT: U32 = 5u32
+pub const CIME_CMD_INSERT_NEWLINE: U32 = 6u32
+pub const CIME_CMD_OTHER: U32 = 7u32
+
+/* AppKit responder selectors this adapter maps; anything else is reported
+ * to the host unconsumed (false) instead of being guessed at. */
+pub fn cocoa_ime_command_code(selector: String) -> U32 {
+  if selector == "cancelComposition:" { return CIME_CMD_CANCEL_COMPOSITION }
+  if selector == "deleteBackward:" { return CIME_CMD_DELETE_BACKWARD }
+  if selector == "deleteForward:" { return CIME_CMD_DELETE_FORWARD }
+  if selector == "moveLeft:" { return CIME_CMD_MOVE_LEFT }
+  if selector == "moveRight:" { return CIME_CMD_MOVE_RIGHT }
+  if selector == "insertNewline:" { return CIME_CMD_INSERT_NEWLINE }
+  CIME_CMD_OTHER
+}
+
+pub fn cocoa_ime_command_selector(code: U32) -> String {
+  if code == CIME_CMD_CANCEL_COMPOSITION { return "cancelComposition:" }
+  if code == CIME_CMD_DELETE_BACKWARD { return "deleteBackward:" }
+  if code == CIME_CMD_DELETE_FORWARD { return "deleteForward:" }
+  if code == CIME_CMD_MOVE_LEFT { return "moveLeft:" }
+  if code == CIME_CMD_MOVE_RIGHT { return "moveRight:" }
+  if code == CIME_CMD_INSERT_NEWLINE { return "insertNewline:" }
+  ""
+}
+
+/* §NSTextInputClient validAttributesForMarkedText: the one attribute this
+ * adapter honors when rendering marked text. */
+pub fn cocoa_ime_valid_attributes() -> List[String] {
+  List.from(["NSUnderlineStyleAttributeName"])
+}
+
+/* A queued native callback in platform-neutral form. `seq` is assigned by
+ * the native mailbox (starting at 1); seq 0 marks hand-built events in
+ * tests/hosts that bypass the mailbox and skip the staleness check. */
+pub struct CocoaImeNativeEvent {
+  pub kind: U32
+  pub command: U32
+  pub seq: U64
+  pub text: String
+  pub sel_loc: USize
+  pub sel_len: USize
+  pub repl_loc: USize
+  pub repl_len: USize
+}
+
+pub fn cocoa_ime_event_none() -> CocoaImeNativeEvent {
+  CocoaImeNativeEvent(
+    kind: CIME_EV_NONE, command: CIME_CMD_NONE, seq: 0u64, text: "",
+    sel_loc: 0usize, sel_len: 0usize, repl_loc: COCOA_IME_NOT_FOUND, repl_len: 0usize
+  )
+}
+
+/* ---------- pure helpers ---------- */
+
+fn finite_or(v: F64, fallback: F64) -> F64 {
+  if is_finite(v) { v } else { fallback }
+}
+
+fn finite_nonneg(v: F64) -> F64 {
+  let f = finite_or(v, 0.0)
+  if f < 0.0 { 0.0 } else { f }
+}
+
+fn rect_sanitized(rect: ImeRect) -> ImeRect {
+  ImeRect(
+    x: finite_or(rect.x, 0.0), y: finite_or(rect.y, 0.0),
+    w: finite_nonneg(rect.w), h: finite_nonneg(rect.h)
+  )
+}
+
+/* Same validity rules ime_update applies to a preedit, checked up front so
+ * a rejected marked-text update never starts or disturbs a composition. */
+fn cime_text_ok(s: String) -> Bool {
+  if !is_valid_utf8_str(s) { return false }
+  var i = 0usize
+  while i < s.len() {
+    let d = decode_str_at(s, i)
+    if d.cp < 32u32 || d.cp == 127u32 { return false }
+    i += d.len
+  }
+  true
+}
+
+/* UTF-16 (loc, len) in `s` -> UTF-8 byte range. Option.none when the range
+ * is out of bounds or either endpoint splits a surrogate pair. Bounds are
+ * checked against the string's total unit count first, so loc+len can
+ * never overflow. */
+pub fn cocoa_ime_u16_range_bytes(s: String, loc: USize, len: USize) -> Option[(USize, USize)] {
+  match utf8_byte_to_utf16_offset(s, s.len()) {
+    .none { Option.none }
+    .some(total) {
+      if loc > total || len > total - loc { return Option.none }
+      match utf16_offset_to_utf8_byte(s, loc) {
+        .none { Option.none }
+        .some(a) {
+          match utf16_offset_to_utf8_byte(s, loc + len) {
+            .none { Option.none }
+            .some(b) { Option.some((a, b)) }
+          }
+        }
+      }
+    }
+  }
+}
+
+/* Byte offset of a (clamped) document position in Document.text(), whose
+ * lines are joined with "\n". This is the basis AppKit UTF-16 offsets are
+ * measured against while no composition is spliced in. */
+pub fn cocoa_ime_doc_byte_offset(ref doc: Document, p: DocPos) -> USize {
+  let pos = doc.clamp_pos(p)
+  var off = 0usize
+  var i = 0usize
+  while i < pos.line {
+    off += doc.line(i).len() + 1usize
+    i += 1usize
+  }
+  off + pos.col
+}
+
+/* Flip a rect from SweatCocoaView coordinates (flipped NSView: top-left,
+ * points) into AppKit screen coordinates (bottom-left, points) for
+ * firstRectForCharacterRange:. window_x/window_y are the NSWindow frame
+ * origin in screen points, window_height the window height in points.
+ * The result is clamped into the screen bounds when a size is given. */
+pub fn cocoa_ime_screen_rect(view_rect: ImeRect, window_x: F64, window_y: F64, window_height: F64, screen_w: F64, screen_h: F64) -> ImeRect {
+  let r = rect_sanitized(view_rect)
+  let wh = finite_nonneg(window_height)
+  let flipped = ImeRect(
+    x: finite_or(window_x, 0.0) + r.x,
+    y: finite_or(window_y, 0.0) + (wh - (r.y + r.h)),
+    w: r.w, h: r.h
+  )
+  ime_clamp_rect(flipped, finite_nonneg(screen_w), finite_nonneg(screen_h))
+}
+
+/* ---------- event codec (native mailbox format) ----------
+ * Fixed 48-byte little-endian header (kind u32, command u32, seq u64,
+ * sel_loc u64, sel_len u64, repl_loc u64, repl_len u64) followed by the
+ * raw UTF-8 text bytes. Decoding rejects truncated buffers, unknown
+ * kinds and invalid UTF-8 text. */
+
+pub const CIME_EVENT_HEADER_BYTES: USize = 48usize
+
+fn push_u32(inout out: Bytes, v: U32) -> Unit {
+  var s = 0u32
+  while s < 4u32 {
+    out.push(to_u8((v >> (s * 8u32)) & 255u32))
+    s += 1u32
+  }
+}
+
+fn push_u64(inout out: Bytes, v: U64) {
+  var s = 0u32
+  while s < 8u32 {
+    out.push(to_u8(to_u32((v >> (to_u64(s) * 8u64)) & 255u64)))
+    s += 1u32
+  }
+}
+
+fn get_u32(ref buf: Bytes, off: USize) -> U32 {
+  var v = 0u32
+  var s = 0u32
+  while s < 4u32 {
+    v = v | (to_u32(buf[off + to_usize(s)]) << (s * 8u32))
+    s += 1u32
+  }
+  v
+}
+
+fn get_u64(ref buf: Bytes, off: USize) -> U64 {
+  var v = 0u64
+  var s = 0u32
+  while s < 8u32 {
+    v = v | (to_u64(buf[off + to_usize(s)]) << (to_u64(s) * 8u64))
+    s += 1u32
+  }
+  v
+}
+
+pub fn cocoa_ime_encode_event(ev: CocoaImeNativeEvent, inout out: Bytes) -> Bool {
+  var buf = Bytes.empty()
+  push_u32(inout buf, ev.kind)
+  push_u32(inout buf, ev.command)
+  push_u64(inout buf, ev.seq)
+  push_u64(inout buf, to_u64(ev.sel_loc))
+  push_u64(inout buf, to_u64(ev.sel_len))
+  push_u64(inout buf, to_u64(ev.repl_loc))
+  push_u64(inout buf, to_u64(ev.repl_len))
+  var i = 0usize
+  while i < ev.text.len() {
+    buf.push(ev.text.byte_at(i))
+    i += 1usize
+  }
+  out = buf
+  true
+}
+
+pub fn cocoa_ime_decode_event(ref buf: Bytes) -> Option[CocoaImeNativeEvent] {
+  if buf.len() < CIME_EVENT_HEADER_BYTES { return Option.none }
+  let kind = get_u32(ref buf, 0usize)
+  if kind == CIME_EV_NONE || kind > CIME_EV_OVERFLOW { return Option.none }
+  var text = Bytes.empty()
+  var i = CIME_EVENT_HEADER_BYTES
+  while i < buf.len() {
+    text.push(buf[i])
+    i += 1usize
+  }
+  let text_s = String.from_bytes(text)
+  if !is_valid_utf8_str(text_s) { return Option.none }
+  Option.some(CocoaImeNativeEvent(
+      kind: kind,
+      command: get_u32(ref buf, 4usize),
+      seq: get_u64(ref buf, 8usize),
+      text: text_s,
+      sel_loc: to_usize(get_u64(ref buf, 16usize)),
+      sel_len: to_usize(get_u64(ref buf, 24usize)),
+      repl_loc: to_usize(get_u64(ref buf, 32usize)),
+      repl_len: to_usize(get_u64(ref buf, 40usize))
+  ))
+}
+
+/* ---------- the host ---------- */
+
+pub struct CocoaImeHost {
+  pub doc: Document
+  pub view: EditView
+  pub comp: ImeComposition
+  /* Opaque view identity supplied by the host (e.g. the NSView pointer as
+   * an integer on macOS, any nonzero token elsewhere). 0 = detached. */
+  pub attached_view_token: U64
+  pub focused: Bool
+  pub generation: U32
+  pub disposed: Bool
+  /* Caret rect in flipped view points, maintained by the host renderer. */
+  pub caret_rect: ImeRect
+  /* View height in points, for the flipped->screen conversion. */
+  pub window_height: F64
+  /* Backing scale (points -> backing pixels); sanitized via sane_scale. */
+  pub scale: F64
+  /* Highest native mailbox sequence applied; stale replays are rejected. */
+  pub last_applied_seq: U64
+}
+
+fn cime_new_host(doc: Document, view: EditView) -> CocoaImeHost {
+  CocoaImeHost(
+    doc: doc, view: view, comp: new_composition(),
+    attached_view_token: 0u64, focused: false, generation: 0u32, disposed: false,
+    caret_rect: ImeRect(x: 0.0, y: 0.0, w: 0.0, h: 0.0),
+    window_height: 0.0, scale: 1.0, last_applied_seq: 0u64
+  )
+}
+
+impl CocoaImeHost {
+  pub fn new(doc: Document, view: EditView) -> CocoaImeHost {
+    cime_new_host(doc, view)
+  }
+
+  pub fn with_limits(limits: EditLimits) -> CocoaImeHost {
+    cime_new_host(document_empty(limits), new_view())
+  }
+
+  pub fn with_single_line() -> CocoaImeHost {
+    cime_new_host(document_empty(limits_single()), new_view())
+  }
+
+  fn bump_generation(inout self) -> Unit {
+    self.generation += 1u32
+    if self.generation == 0u32 { self.generation = 1u32 }
+  }
+
+  fn cancel_comp(inout self) -> Unit {
+    var comp = self.comp
+    ime_cancel(inout comp)
+    self.comp = comp
+  }
+
+  /* Attach to a view identity. A composition running toward a different
+   * view is cancelled (the document is untouched). Attach does not imply
+   * keyboard focus: call focus_gained() (or the native makeFirstResponder
+   * helper) when the view becomes first responder. Re-attaching after
+   * dispose() revives the host with the next generation, mirroring
+   * HostTable.publish_keys in platform_common. */
+  pub fn attach(inout self, view_token: U64) -> U32 {
+    if view_token == 0u64 { return CIME_ERR_BAD_TOKEN }
+    if self.attached_view_token != 0u64 && self.attached_view_token != view_token {
+      self.cancel_comp()
+    }
+    self.attached_view_token = view_token
+    self.disposed = false
+    self.focused = false
+    self.bump_generation()
+    ERR_OK
+  }
+
+  /* Detach: cancels any composition and drops focus. Returns false when
+   * already detached. */
+  pub fn detach(inout self) -> Bool {
+    if self.attached_view_token == 0u64 { return false }
+    self.cancel_comp()
+    self.attached_view_token = 0u64
+    self.focused = false
+    self.bump_generation()
+    true
+  }
+
+  /* Tombstone the host. Idempotent; callbacks refuse to mutate afterwards
+   * until a later attach() revives it. Returns 1 when this call did the
+   * disposing, 0 when already disposed. */
+  pub fn dispose(inout self) -> U32 {
+    if self.disposed { return 0u32 }
+    self.cancel_comp()
+    self.attached_view_token = 0u64
+    self.focused = false
+    self.disposed = true
+    self.bump_generation()
+    1u32
+  }
+
+  pub fn is_attached(ref self) -> Bool { self.attached_view_token != 0u64 }
+
+  pub fn has_marked_text(ref self) -> Bool { self.comp.active }
+
+  pub fn focus_gained(inout self) -> U32 {
+    if self.disposed { return ERR_DISPOSED }
+    if self.attached_view_token == 0u64 { return CIME_ERR_NOT_ATTACHED }
+    self.focused = true
+    ERR_OK
+  }
+
+  /* Resigning first responder cancels the composition: text, selection
+   * and version stay exactly as they were when it started (edit_ime_. */
+  pub fn focus_lost(inout self) -> U32 {
+    if self.disposed { return ERR_DISPOSED }
+    if self.attached_view_token == 0u64 { return CIME_ERR_NOT_ATTACHED }
+    self.cancel_comp()
+    self.focused = false
+    ERR_OK
+  }
+
+  fn ready(ref self) -> Bool {
+    !self.disposed && self.attached_view_token != 0u64 && self.focused
+  }
+
+  /* Renderer-supplied caret geometry, sanitized so NaN/negative values
+   * can never reach candidate-window math. While composing, the stored
+   * composition rect tracks the anchor below the caret. */
+  pub fn set_caret_rect(inout self, rect: ImeRect, window_height: F64, scale: F64) -> Unit {
+    self.caret_rect = rect_sanitized(rect)
+    self.window_height = finite_nonneg(window_height)
+    self.scale = sane_scale(scale)
+    if self.comp.active {
+      var comp = self.comp
+      comp.rect = ime_rect_below_caret(
+        self.caret_rect.x, self.caret_rect.y, self.caret_rect.h,
+        self.caret_rect.w, self.caret_rect.h
+      )
+      self.comp = comp
+    }
+  }
+
+  /* Candidate-window anchor in flipped view points (below the caret). */
+  pub fn candidate_rect_view(ref self) -> ImeRect {
+    ime_rect_below_caret(
+      self.caret_rect.x, self.caret_rect.y, self.caret_rect.h,
+      self.caret_rect.w, self.caret_rect.h
+    )
+  }
+
+  /* Candidate-window anchor in AppKit screen points for
+   * firstRectForCharacterRange:. window_x/window_y are the NSWindow
+   * frame origin in screen points. */
+  pub fn candidate_rect_screen(ref self, window_x: F64, window_y: F64, screen_w: F64, screen_h: F64) -> ImeRect {
+    cocoa_ime_screen_rect(self.candidate_rect_view(), window_x, window_y, self.window_height, screen_w, screen_h)
+  }
+
+  /* The UTF-16 range an explicit replacement range must equal: the
+   * captured composition range (in spliced-text coordinates) while
+   * composing, otherwise the current selection. NSNotFound matches
+   * anything; every other value must match exactly. */
+  fn replacement_ok(ref self, ref doc: Document, ref comp: ImeComposition, repl_loc: USize, repl_len: USize) -> Bool {
+    if repl_loc == COCOA_IME_NOT_FOUND { return true }
+    let spliced = ime_spliced_text(ref doc, ref comp)
+    var start_byte = 0usize
+    var end_byte = 0usize
+    if comp.active {
+      start_byte = cocoa_ime_doc_byte_offset(ref doc, comp.start)
+      end_byte = start_byte + comp.preedit.len()
+    } else {
+      let view = self.view
+      let range = doc.selection_range(ref view)
+      start_byte = cocoa_ime_doc_byte_offset(ref doc, range.0)
+      end_byte = cocoa_ime_doc_byte_offset(ref doc, range.1)
+    }
+    match utf8_byte_to_utf16_offset(spliced, start_byte) {
+      .none { false }
+      .some(loc16) {
+        match utf8_byte_to_utf16_offset(spliced, end_byte) {
+          .none { false }
+          .some(end16) { repl_loc == loc16 && repl_len == end16 - loc16 }
+        }
+      }
+    }
+  }
+
+  /* NSTextInputClient setMarkedText:selectedRange:replacementRange:.
+   * An empty marked string clears the composition without committing
+   * (hosts commit via insert_text first when they want the text kept).
+   * The selected range is in UTF-16 units inside the marked string; the
+   * preedit cursor lands at its end, grapheme-snapped by ime_update. */
+  pub fn set_marked_text(inout self, marked: String, sel_loc: USize, sel_len: USize, repl_loc: USize, repl_len: USize) -> Bool {
+    if !self.ready() { return false }
+    let doc = self.doc
+    var comp = self.comp
+    if !self.replacement_ok(ref doc, ref comp, repl_loc, repl_len) { return false }
+    if marked.is_empty() {
+      ime_cancel(inout comp)
+      self.comp = comp
+      return true
+    }
+    if marked.len() > IME_MAX_PREEDIT_BYTES { return false }
+    if !cime_text_ok(marked) { return false }
+    match cocoa_ime_u16_range_bytes(marked, sel_loc, sel_len) {
+      .none { false }
+      .some(range) {
+        let view = self.view
+        if !comp.active {
+          let _ = ime_start(ref doc, ref view, inout comp, self.candidate_rect_view())
+          self.view = view
+        }
+        let ok = ime_update(inout comp, marked, range.1)
+        self.doc = doc
+        self.comp = comp
+        ok
+      }
+    }
+  }
+
+  /* NSTextInputClient insertText:. Commits `text` over the active
+   * composition (or the caret/selection) as exactly one undo step.
+   * Empty text is rejected without mutation: AppKit insertText: with an
+   * empty string is a deletion idiom this adapter deliberately does not
+   * guess at; hosts use unmark_text / do_command for that. */
+  pub fn insert_text(inout self, text: String) -> Bool {
+    self.insert_text_replacing(text, COCOA_IME_NOT_FOUND, 0usize)
+  }
+
+  pub fn insert_text_replacing(inout self, text: String, repl_loc: USize, repl_len: USize) -> Bool {
+    if !self.ready() { return false }
+    if text.is_empty() { return false }
+    if !cime_text_ok(text) { return false }
+    var doc = self.doc
+    var view = self.view
+    var comp = self.comp
+    if !self.replacement_ok(ref doc, ref comp, repl_loc, repl_len) { return false }
+    if !comp.active {
+      let _ = ime_start(ref doc, ref view, inout comp, self.candidate_rect_view())
+    }
+    if !ime_update(inout comp, text, text.len()) {
+      ime_cancel(inout comp)
+      self.doc = doc
+      self.view = view
+      self.comp = comp
+      return false
+    }
+    let ok = ime_commit(inout doc, inout view, inout comp)
+    self.doc = doc
+    self.view = view
+    self.comp = comp
+    ok
+  }
+
+  /* NSTextInputClient unmarkText. Ends the composition by committing the
+   * current preedit (marked text is real text being composed; discarding
+   * it on unmark would lose input). Returns true when a composition was
+   * active and has now ended, even if the commit itself was rejected as
+   * stale (the document is intact either way). */
+  pub fn unmark_text(inout self) -> Bool {
+    if !self.ready() { return false }
+    if !self.comp.active { return false }
+    var doc = self.doc
+    var view = self.view
+    var comp = self.comp
+    let _ = ime_commit(inout doc, inout view, inout comp)
+    self.doc = doc
+    self.view = view
+    self.comp = comp
+    true
+  }
+
+  /* NSTextInputClient doCommandBySelector:. Returns true when the
+   * selector was consumed. insertNewline: and unknown selectors are
+   * never consumed here: the host decides what they mean. */
+  pub fn do_command(inout self, selector: String) -> Bool {
+    if !self.ready() { return false }
+    let code = cocoa_ime_command_code(selector)
+    if code == CIME_CMD_CANCEL_COMPOSITION {
+      self.cancel_comp()
+      return true
+    }
+    if code == CIME_CMD_DELETE_BACKWARD || code == CIME_CMD_DELETE_FORWARD {
+      var doc = self.doc
+      var view = self.view
+      var comp = self.comp
+      let ok = if code == CIME_CMD_DELETE_BACKWARD {
+        ime_delete_surrounding(inout doc, inout view, inout comp, 1usize, 0usize)
+      } else {
+        ime_delete_surrounding(inout doc, inout view, inout comp, 0usize, 1usize)
+      }
+      self.doc = doc
+      self.view = view
+      self.comp = comp
+      return ok
+    }
+    if code == CIME_CMD_MOVE_LEFT || code == CIME_CMD_MOVE_RIGHT {
+      var doc = self.doc
+      var view = self.view
+      if code == CIME_CMD_MOVE_LEFT {
+        doc.move_left(inout view, false)
+      } else {
+        doc.move_right(inout view, false)
+      }
+      self.doc = doc
+      self.view = view
+      return true
+    }
+    false
+  }
+
+  /* NSTextInputClient selectedRange, in UTF-16 units of the spliced text
+   * (document with any preedit in place). While composing the selection
+   * is the preedit cursor point (length 0); otherwise it is the view
+   * selection. Detached/disposed hosts report (0, 0). */
+  pub fn selected_range_u16(ref self) -> (USize, USize) {
+    if self.disposed || self.attached_view_token == 0u64 { return (0usize, 0usize) }
+    let doc = self.doc
+    let comp = self.comp
+    let spliced = ime_spliced_text(ref doc, ref comp)
+    if comp.active {
+      let byte = cocoa_ime_doc_byte_offset(ref doc, comp.start) + comp.cursor
+      match utf8_byte_to_utf16_offset(spliced, byte) {
+        .none { (0usize, 0usize) }
+        .some(loc) { (loc, 0usize) }
+      }
+    } else {
+      let view = self.view
+      let range = doc.selection_range(ref view)
+      let a = cocoa_ime_doc_byte_offset(ref doc, range.0)
+      let b = cocoa_ime_doc_byte_offset(ref doc, range.1)
+      match utf8_byte_to_utf16_offset(spliced, a) {
+        .none { (0usize, 0usize) }
+        .some(la) {
+          match utf8_byte_to_utf16_offset(spliced, b) {
+            .none { (0usize, 0usize) }
+            .some(lb) { (la, lb - la) }
+          }
+        }
+      }
+    }
+  }
+
+  /* NSTextInputClient attributedSubstringForProposedRange:actualRange:
+   * (the plain-string payload; the native layer wraps it in an
+   * NSAttributedString). Option.none for out-of-bounds ranges and for
+   * endpoints inside a surrogate pair. */
+  pub fn attributed_substring(ref self, loc: USize, len: USize) -> Option[String] {
+    if self.disposed || self.attached_view_token == 0u64 { return Option.none }
+    let doc = self.doc
+    let comp = self.comp
+    let spliced = ime_spliced_text(ref doc, ref comp)
+    match cocoa_ime_u16_range_bytes(spliced, loc, len) {
+      .none { Option.none }
+      .some(range) { Option.some(spliced.slice(range.0, range.1)) }
+    }
+  }
+
+  /* NSTextInputClient firstRectForCharacterRange:actualRange:.
+   * Validates the UTF-16 range against the spliced text, anchors the
+   * candidate rect below the stored caret rect, and converts it to
+   * AppKit screen points. Returns (screen_rect, actual_loc, actual_len);
+   * the actual range is the validated input range. */
+  pub fn first_rect_and_actual(ref self, loc: USize, len: USize, window_x: F64, window_y: F64, screen_w: F64, screen_h: F64) -> Option[(ImeRect, USize, USize)] {
+    if self.disposed || self.attached_view_token == 0u64 { return Option.none }
+    let doc = self.doc
+    let comp = self.comp
+    let spliced = ime_spliced_text(ref doc, ref comp)
+    match cocoa_ime_u16_range_bytes(spliced, loc, len) {
+      .none { Option.none }
+      .some(_) {
+        Option.some((
+            self.candidate_rect_screen(window_x, window_y, screen_w, screen_h),
+            loc, len
+        ))
+      }
+    }
+  }
+
+  /* Apply one decoded native mailbox event. Sequenced events (seq > 0)
+   * must arrive in strictly increasing order; replays and late events
+   * are rejected with no mutation. Accepted events advance
+   * last_applied_seq. Overflow notifications never mutate. */
+  pub fn apply_native_event(inout self, ev: CocoaImeNativeEvent) -> Bool {
+    if ev.seq != 0u64 && ev.seq <= self.last_applied_seq { return false }
+    var ok = false
+    if ev.kind == CIME_EV_INSERT_TEXT {
+      ok = self.insert_text(ev.text)
+    } else if ev.kind == CIME_EV_INSERT_REPLACING {
+      ok = self.insert_text_replacing(ev.text, ev.repl_loc, ev.repl_len)
+    } else if ev.kind == CIME_EV_SET_MARKED {
+      ok = self.set_marked_text(ev.text, ev.sel_loc, ev.sel_len, ev.repl_loc, ev.repl_len)
+    } else if ev.kind == CIME_EV_UNMARK {
+      ok = self.unmark_text()
+    } else if ev.kind == CIME_EV_COMMAND {
+      ok = self.do_command(cocoa_ime_command_selector(ev.command))
+    } else {
+      ok = false
+    }
+    if ok && ev.seq != 0u64 { self.last_applied_seq = ev.seq }
+    ok
+  }
+
+  /* Backing-store rect for a screen-points rect (points * scale). */
+  pub fn backing_rect(ref self, rect: ImeRect) -> ImeRect {
+    ImeRect(
+      x: rect.x * self.scale, y: rect.y * self.scale,
+      w: rect.w * self.scale, h: rect.h * self.scale
+    )
+  }
+}
+
+/* ---------- tests ---------- */
+
+fn cime_ready_host() -> CocoaImeHost {
+  var h = CocoaImeHost.with_single_line()
+  let _ = h.attach(4099u64)
+  let _ = h.focus_gained()
+  h
+}
+
+test "host refuses marked text until attached and focused" {
+  var h = CocoaImeHost.with_single_line()
+  assert h.attach(0u64) == CIME_ERR_BAD_TOKEN
+  assert !h.set_marked_text("a", 1usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  let _ = h.attach(7u64)
+  assert !h.set_marked_text("a", 1usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert h.focus_gained() == ERR_OK
+  assert h.set_marked_text("a", 1usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert h.has_marked_text()
+  assert h.doc.text() == ""
+}
+
+test "marked text lifecycle converts UTF-16 selection across surrogate pairs" {
+  var h = cime_ready_host()
+  assert h.insert_text("ab")
+  /* marked = a + emoji(U+1F600, 2 UTF-16 units) + CJK; selection at
+   * UTF-16 offset 3 (just after the emoji) -> byte 5. */
+  assert h.set_marked_text("a\u{1F600}\u{4E2D}", 3usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert h.comp.cursor == 5usize
+  assert h.comp.preedit == "a\u{1F600}\u{4E2D}"
+  assert h.doc.text() == "ab"
+  let sel = h.selected_range_u16()
+  assert sel.0 == 5usize && sel.1 == 0usize
+  /* Offset 2 splits the surrogate pair: rejected, preedit kept. */
+  assert !h.set_marked_text("a\u{1F600}\u{4E2D}", 2usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert h.comp.preedit == "a\u{1F600}\u{4E2D}"
+  assert h.unmark_text()
+  assert h.doc.text() == "aba\u{1F600}\u{4E2D}"
+  assert !h.has_marked_text()
+}
+
+test "empty marked text clears the composition without committing" {
+  var h = cime_ready_host()
+  assert h.insert_text("keep")
+  assert h.set_marked_text("draft", 5usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert h.set_marked_text("", 0usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert !h.has_marked_text()
+  assert h.doc.text() == "keep"
+}
+
+test "insert text commits once over the composition as one undo step" {
+  var h = cime_ready_host()
+  assert h.set_marked_text("\u{306B}", 1usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert h.set_marked_text("\u{306B}\u{307B}", 2usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert h.insert_text("\u{306B}\u{307B}\u{3093}")
+  assert h.doc.text() == "\u{306B}\u{307B}\u{3093}"
+  assert h.doc.undo(inout h.view)
+  assert h.doc.text() == ""
+}
+
+test "replacement ranges must match the captured range exactly" {
+  var h = cime_ready_host()
+  assert h.insert_text("abcd")
+  h.doc.set_caret(inout h.view, pos_of(0usize, 1usize))
+  h.doc.move_right(inout h.view, true)
+  h.doc.move_right(inout h.view, true)
+  /* Selection covers bytes 1..3 ("bc"), UTF-16 (1, 2). */
+  assert !h.insert_text_replacing("X", 1usize, 3usize)
+  assert h.doc.text() == "abcd"
+  assert h.insert_text_replacing("X", 1usize, 2usize)
+  assert h.doc.text() == "aXd"
+  /* While composing, the marked range in spliced coordinates must match. */
+  assert h.set_marked_text("zz", 2usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  /* Spliced text is "aXzzd"; composition covers UTF-16 (2, 2). */
+  assert !h.set_marked_text("yy", 2usize, 0usize, 2usize, 1usize)
+  assert h.comp.preedit == "zz"
+  assert h.set_marked_text("yy", 2usize, 0usize, 2usize, 2usize)
+  assert h.comp.preedit == "yy"
+}
+
+test "focus loss and cancelComposition discard the composition untouched" {
+  var h = cime_ready_host()
+  assert h.insert_text("base")
+  let version = h.doc.version()
+  assert h.set_marked_text("draft", 5usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert h.focus_lost() == ERR_OK
+  assert !h.has_marked_text()
+  assert h.doc.text() == "base"
+  assert h.doc.version() == version
+  assert h.focus_gained() == ERR_OK
+  assert h.set_marked_text("draft", 5usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert h.do_command("cancelComposition:")
+  assert !h.has_marked_text()
+  assert h.doc.text() == "base"
+  assert !h.do_command("insertNewline:")
+  assert !h.do_command("someUnknownSelector:")
+  assert h.doc.text() == "base"
+}
+
+test "deleteBackward and cursor commands route through the document" {
+  var h = cime_ready_host()
+  assert h.insert_text("a\u{1F600}b")
+  assert h.do_command("moveLeft:")
+  assert h.do_command("deleteBackward:")
+  assert h.doc.text() == "ab"
+  assert h.do_command("deleteForward:")
+  assert h.doc.text() == "a"
+  assert !h.do_command("insertNewline:")
+}
+
+test "selected range and attributed substring use spliced UTF-16 coordinates" {
+  var h = cime_ready_host()
+  assert h.insert_text("a\u{1F600}b")
+  h.doc.set_caret(inout h.view, pos_of(0usize, 0usize))
+  var i = 0usize
+  while i < 2usize {
+    h.doc.move_right(inout h.view, true)
+    i += 1usize
+  }
+  /* Selection covers "a" + emoji: UTF-16 (0, 3). */
+  let sel = h.selected_range_u16()
+  assert sel.0 == 0usize && sel.1 == 3usize
+  match h.attributed_substring(0usize, 3usize) {
+    .some(s) { assert s == "a\u{1F600}" }
+    .none { assert false }
+  }
+  match h.attributed_substring(1usize, 1usize) {
+    .some(_) { assert false }
+    .none {}
+  }
+  match h.attributed_substring(0usize, 99usize) {
+    .some(_) { assert false }
+    .none {}
+  }
+  match h.attributed_substring(4usize, 0usize) {
+    .some(s) { assert s == "" }
+    .none { assert false }
+  }
+}
+
+test "candidate rects flip from view points to screen points and clamp" {
+  var h = cime_ready_host()
+  h.set_caret_rect(ImeRect(x: 10.0, y: 20.0, w: 4.0, h: 16.0), 200.0, 2.0)
+  let view_rect = h.candidate_rect_view()
+  assert view_rect.x == 10.0 && view_rect.y == 36.0 && view_rect.h == 16.0
+  /* Screen: window origin (100, 50), height 200 -> y = 50 + (200 - 52). */
+  let screen = h.candidate_rect_screen(100.0, 50.0, 1920.0, 1080.0)
+  assert screen.x == 110.0 && screen.y == 198.0 && screen.w == 4.0 && screen.h == 16.0
+  let backing = h.backing_rect(screen)
+  assert backing.x == 220.0 && backing.y == 396.0
+  match h.first_rect_and_actual(0usize, 0usize, 100.0, 50.0, 1920.0, 1080.0) {
+    .some(r) { assert r.0.y == 198.0 && r.1 == 0usize && r.2 == 0usize }
+    .none { assert false }
+  }
+  match h.first_rect_and_actual(5usize, 1usize, 100.0, 50.0, 1920.0, 1080.0) {
+    .some(_) { assert false }
+    .none {}
+  }
+  /* Off-screen caret clamps instead of producing negative sizes. */
+  let clamped = cocoa_ime_screen_rect(
+    ImeRect(x: 1900.0, y: 190.0, w: 40.0, h: 16.0), 0.0, 0.0, 200.0, 1920.0, 1080.0
+  )
+  assert clamped.w == 20.0 && clamped.h == 16.0
+}
+
+test "event codec roundtrips and rejects truncated or corrupt buffers" {
+  var ev = cocoa_ime_event_none()
+  ev.kind = CIME_EV_SET_MARKED
+  ev.seq = 41u64
+  ev.text = "a\u{1F600}\u{4E2D}"
+  ev.sel_loc = 3usize
+  ev.sel_len = 1usize
+  ev.repl_loc = COCOA_IME_NOT_FOUND
+  ev.repl_len = 0usize
+  var buf = Bytes.empty()
+  assert cocoa_ime_encode_event(ev, inout buf)
+  assert buf.len() == CIME_EVENT_HEADER_BYTES + ev.text.len()
+  match cocoa_ime_decode_event(ref buf) {
+    .some(back) {
+      assert back.kind == ev.kind && back.seq == 41u64
+      assert back.text == ev.text
+      assert back.sel_loc == 3usize && back.sel_len == 1usize
+      assert back.repl_loc == COCOA_IME_NOT_FOUND
+    }
+    .none { assert false }
+  }
+  var short = Bytes.empty()
+  short.push(1u8)
+  match cocoa_ime_decode_event(ref short) {
+    .some(_) { assert false }
+    .none {}
+  }
+  /* Replace the first text byte (offset 48) with an invalid UTF-8 lead. */
+  var corrupt = Bytes.empty()
+  var i = 0usize
+  while i < buf.len() {
+    if i == CIME_EVENT_HEADER_BYTES {
+      corrupt.push(255u8)
+    } else {
+      corrupt.push(buf[i])
+    }
+    i += 1usize
+  }
+  match cocoa_ime_decode_event(ref corrupt) {
+    .some(_) { assert false }
+    .none {}
+  }
+}
+
+test "native events apply in sequence and stale replays are rejected" {
+  var h = cime_ready_host()
+  var marked = cocoa_ime_event_none()
+  marked.kind = CIME_EV_SET_MARKED
+  marked.seq = 1u64
+  marked.text = "e\u{301}"
+  marked.sel_loc = 2usize
+  assert h.apply_native_event(marked)
+  assert h.comp.preedit == "e\u{301}"
+  assert !h.apply_native_event(marked)
+  assert h.comp.preedit == "e\u{301}"
+  var insert = cocoa_ime_event_none()
+  insert.kind = CIME_EV_INSERT_TEXT
+  insert.seq = 2u64
+  insert.text = "e\u{301}"
+  assert h.apply_native_event(insert)
+  assert h.doc.text() == "e\u{301}"
+  var late = cocoa_ime_event_none()
+  late.kind = CIME_EV_COMMAND
+  late.command = CIME_CMD_CANCEL_COMPOSITION
+  late.seq = 1u64
+  assert !h.apply_native_event(late)
+  assert cocoa_ime_valid_attributes().len() == 1usize
+  assert cocoa_ime_valid_attributes()[0usize] == "NSUnderlineStyleAttributeName"
+}
+
+test "dispose tombstones the host and reattach revives the next generation" {
+  var h = cime_ready_host()
+  assert h.insert_text("x")
+  assert h.set_marked_text("draft", 5usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  let gen = h.generation
+  assert h.dispose() == 1u32
+  assert h.dispose() == 0u32
+  assert !h.has_marked_text()
+  assert !h.set_marked_text("y", 1usize, 0usize, COCOA_IME_NOT_FOUND, 0usize)
+  assert !h.insert_text("y")
+  assert h.doc.text() == "x"
+  assert h.attach(99u64) == ERR_OK
+  assert h.generation > gen
+  assert !h.focused
+  assert h.focus_gained() == ERR_OK
+  assert h.insert_text("y")
+  assert h.doc.text() == "xy"
+  assert h.detach()
+  assert !h.detach()
+  assert !h.insert_text("z")
+}
+
+test "doc byte offsets join lines with single newlines" {
+  var h = CocoaImeHost.new(
+    document_empty(limits_multi()),
+    new_view()
+  )
+  assert h.doc.insert_text(inout h.view, "ab\nc\u{1F600}d")
+  assert cocoa_ime_doc_byte_offset(ref h.doc, pos_of(0usize, 0usize)) == 0usize
+  assert cocoa_ime_doc_byte_offset(ref h.doc, pos_of(1usize, 0usize)) == 3usize
+  assert cocoa_ime_doc_byte_offset(ref h.doc, pos_of(1usize, 1usize)) == 4usize
+  match cocoa_ime_u16_range_bytes("", 0usize, 0usize) {
+    .some(r) { assert r.0 == 0usize && r.1 == 0usize }
+    .none { assert false }
+  }
+}

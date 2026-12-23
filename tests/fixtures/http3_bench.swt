@@ -1,0 +1,340 @@
+module main
+
+/* Live HTTP/3 static-vs-dynamic QPACK benchmark fixture.
+ *
+ * One binary, two roles (fresh processes per connection, driven by
+ * tests/bench_http3.py):
+ *
+ *   http3_bench server <cert> <key> <mode> <workload> <nreq> <timeout_ms>
+ *   http3_bench client <proxy_port> <ca> <mode> <workload> <nreq> <timeout_ms>
+ *
+ * <mode> is "fixed" (static QPACK table only) or "dynamic" (dynamic
+ * table); both roles pass it to the production std.quic entry points
+ * Http3Client.connect_ipv4_with_qpack / Http3Server.accept_with_qpack.
+ * Original connect/accept and 0-RTT entry points stay on static QPACK.
+ *
+ * The client sends a batch of at most eight sequential requests on one
+ * connection (never more than one bidirectional stream in flight, so it
+ * stays within Q_BIDI_LIMIT=8 per connection) and the server answers
+ * each one.  Both sides independently rebuild the exact expected header
+ * lists with the helpers below, so any wire corruption, loss-recovery
+ * bug or QPACK divergence shows up as a header mismatch rather than a
+ * silent pass.  Each side then prints one RESULT line carrying its own
+ * outbound qpack_stats() counters:
+ *
+ *   header_bytes       bytes of QPACK header blocks emitted by this side
+ *                      (client: requests, server: responses)
+ *   instruction_bytes  encoder instructions / decoder feedback emitted
+ *                      by this side, excluding unsent feedback
+ *   encoder_bytes      this side's dynamic encoder table size
+ *   decoder_bytes      this side's inbound dynamic table size
+ *   references         dynamic-table references emitted by this side
+ *
+ * Latency: the client stamps monotonic_ns() around every successful
+ * request and prints the raw samples; tests/bench_http3.py pools them
+ * across connections and reports p50/p95/p99.  heap_live_count() values
+ * are the live-allocation count before connect/accept, after the
+ * connection is established, after the batch and after reporting (retained
+ * memory in bytes is measured separately by the caller).
+ *
+ * After the timed batch a client GOAWAY signals that the final request
+ * write was acknowledged and the response delivered. A server closing
+ * on the response ACK alone can strand a client retrying a lost request
+ * ACK. Both sides keep servicing retransmissions during shutdown.
+ */
+
+use std.env (args)
+use std.fs (read_to_string)
+use std.io (println, read_line)
+use std.rt (heap_live_count, to_u32, to_u64, to_usize)
+use std.time (monotonic_ns)
+use std.tls (TlsConfig, TlsServerConfig)
+use std.quic (Http3Header, Http3Client, Http3Server, QpackMode)
+
+fn qpack_mode(name: String) -> QpackMode {
+  if name == "dynamic" { QpackMode.dynamic } else { QpackMode.fixed }
+}
+
+// Separate no-loss memory runs stop here with one live connection
+// per process, after the timed requests and before either side closes.
+fn memory_barrier() io {
+  let argv = args()
+  if argv.len() > 8usize && argv[8usize] == "measure" {
+    println("MEASURE")
+    let _ = read_line() else panic("memory barrier")
+  }
+}
+
+fn load_cfg(ca_path: String) io -> TlsConfig {
+  var cfg = TlsConfig.with_ca_pem("localhost", read_to_string(ca_path) else { panic("ca") })
+  var protos: List[String] = List.empty()
+  (inout protos).push("h3")
+  cfg.alpn_protocols = protos
+  cfg
+}
+
+fn load_srv(cert_path: String, key_path: String) io -> TlsServerConfig {
+  var scfg = TlsServerConfig.from_pem(
+    read_to_string(cert_path) else { panic("cert") },
+    read_to_string(key_path) else { panic("key") }
+  ) else { panic("scfg") }
+  var protos: List[String] = List.empty()
+  (inout protos).push("h3")
+  scfg.alpn_protocols = protos
+  scfg
+}
+
+fn expected_path(idx: USize, workload: String) -> String {
+  if workload == "highcard" {
+    "/bench/highcard/" + String.from_u64(to_u64(idx))
+  } else {
+    "/bench/repeated-safe"
+  }
+}
+
+fn make_body(idx: USize, workload: String) -> Bytes {
+  if workload == "highcard" {
+    ("bench-highcard-body-" + String.from_u64(to_u64(idx)) + "-unique-per-request-payload").as_bytes()
+  } else {
+    ("bench-safe-body-" + String.from_u64(to_u64(idx)) + "-repeated-headers").as_bytes()
+  }
+}
+
+/* Request headers.  The safe workload repeats long, non-static values on
+ * every request of a connection (the case dynamic QPACK compresses);
+ * the high-cardinality workload mints fresh values per request.
+ * Authorization/cookie values are synthetic bench tokens, never real
+ * credentials. */
+fn make_request_headers(idx: USize, workload: String) -> List[Http3Header] {
+  var hs: List[Http3Header] = List.empty()
+  let suffix = String.from_u64(to_u64(idx))
+  if workload == "highcard" {
+    (inout hs).push(Http3Header(name: "user-agent", value: "SweatBench-HighCardinality/1.1.7 (loopback-h3; unique-agent-" + suffix + ")"))
+    (inout hs).push(Http3Header(name: "accept-language", value: "en-US,en;q=0.9,fr-FR-" + suffix + ";q=0.8,de;q=0.7"))
+    (inout hs).push(Http3Header(name: "accept", value: "application/vnd.sweat.bench.v" + suffix + "+json, application/json;q=0.9, */*;q=0.1"))
+    (inout hs).push(Http3Header(name: "content-type", value: "application/json; charset=utf-8; profile=https://sweat.sh/schemas/bench-highcard-v" + suffix))
+    (inout hs).push(Http3Header(name: "cache-control", value: "max-age=" + String.from_u64(to_u64(idx) * 37u64 + 11u64) + ", private, no-cache=" + suffix))
+    (inout hs).push(Http3Header(name: "authorization", value: "Bearer SYNTHETIC-BENCH-TOKEN-HIGHCARD-" + suffix + "-00000000000000000001"))
+    (inout hs).push(Http3Header(name: "cookie", value: "bench_hc_session=SYNTHETIC-UNIQUE-" + suffix + "; bench_hc_theme=variant-" + suffix))
+    (inout hs).push(Http3Header(name: "x-bench-request-id", value: "h3bench-highcard-request-" + suffix))
+  } else {
+    (inout hs).push(Http3Header(name: "user-agent", value: "SweatBench-RepeatedSafe/1.1.7 (+https://sweat.sh/bench; loopback HTTP/3 QPACK; Mozilla-compatible long-value)"))
+    (inout hs).push(Http3Header(name: "accept-language", value: "en-US,en;q=0.9,fr;q=0.8,de;q=0.7,es;q=0.6,ja;q=0.5,pt-BR;q=0.4"))
+    (inout hs).push(Http3Header(name: "accept", value: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"))
+    (inout hs).push(Http3Header(name: "content-type", value: "application/json; charset=utf-8; profile=https://sweat.sh/schemas/bench-request-v1"))
+    (inout hs).push(Http3Header(name: "cache-control", value: "max-age=3600, public, immutable, must-revalidate, stale-while-revalidate=60"))
+    (inout hs).push(Http3Header(name: "authorization", value: "Bearer SYNTHETIC-BENCH-TOKEN-REPEATED-SAFE-0000000000000000000001"))
+    (inout hs).push(Http3Header(name: "cookie", value: "bench_session=SYNTHETIC-REPEATED-SAFE-COOKIE-VALUE; bench_theme=long-repeated-value; bench_region=loopback"))
+    (inout hs).push(Http3Header(name: "x-bench-request-id", value: "h3bench-repeated-safe-request"))
+  }
+  hs
+}
+
+/* Response headers: `server` and `set-cookie` live on this side. */
+fn make_response_headers(idx: USize, workload: String) -> List[Http3Header] {
+  var hs: List[Http3Header] = List.empty()
+  let suffix = String.from_u64(to_u64(idx))
+  (inout hs).push(Http3Header(name: "server", value: "sweat-h3-bench/1.1.7 (loopback; zero-libc; long-non-static-value)"))
+  if workload == "highcard" {
+    (inout hs).push(Http3Header(name: "content-type", value: "application/json; charset=utf-8; request-id=" + suffix))
+    (inout hs).push(Http3Header(name: "cache-control", value: "max-age=" + String.from_u64(to_u64(idx) * 91u64 + 7u64) + ", private"))
+    (inout hs).push(Http3Header(name: "set-cookie", value: "bench_hc_resp=SYNTHETIC-UNIQUE-RESPONSE-" + suffix + "; Path=/bench; HttpOnly; SameSite=Lax"))
+    (inout hs).push(Http3Header(name: "x-bench-response-id", value: "h3bench-highcard-response-" + suffix))
+  } else {
+    (inout hs).push(Http3Header(name: "content-type", value: "text/plain; charset=utf-8; profile=https://sweat.sh/schemas/bench-response-v1"))
+    (inout hs).push(Http3Header(name: "cache-control", value: "max-age=3600, public, immutable, must-revalidate, stale-while-revalidate=60"))
+    (inout hs).push(Http3Header(name: "set-cookie", value: "bench_resp=SYNTHETIC-REPEATED-SAFE-RESPONSE-COOKIE; Path=/bench; HttpOnly; SameSite=Lax; Max-Age=3600"))
+    (inout hs).push(Http3Header(name: "x-bench-response-id", value: "h3bench-repeated-safe-response"))
+  }
+  hs
+}
+
+fn headers_equal(ref a: List[Http3Header], ref b: List[Http3Header]) -> Bool {
+  if a.len() != b.len() { return false }
+  for i in 0usize..a.len() {
+    if a[i].name != b[i].name || a[i].value != b[i].value { return false }
+  }
+  true
+}
+
+fn format_samples(ref samples: List[U64]) -> String {
+  var out = ""
+  for i in 0usize..samples.len() {
+    if i > 0usize { out = out + "," }
+    out = out + String.from_u64(samples[i])
+  }
+  out
+}
+
+fn parse_port(s: String) -> U32 {
+  match s.parse_int() { .some(n) { to_u32(n) } .none { panic("bad port") } }
+}
+
+fn parse_count(s: String) -> USize {
+  match s.parse_int() { .some(n) { to_usize(n) } .none { panic("bad count") } }
+}
+
+fn parse_timeout(s: String) -> U32 {
+  match s.parse_int() { .some(n) { to_u32(n) } .none { panic("bad timeout") } }
+}
+
+fn kv_u64(key: String, value: U64) -> String {
+  " " + key + "=" + String.from_u64(value)
+}
+
+fn run_client(proxy_port: U32, ca_path: String, mode_name: String, workload: String, nreq: USize, timeout_ms: U32) io -> Unit {
+  let heap_before = heap_live_count()
+  let qmode = qpack_mode(mode_name)
+  var h3 = match Http3Client.connect_ipv4_with_qpack(127u8, 0u8, 0u8, 1u8, proxy_port, load_cfg(ca_path), qmode, timeout_ms) {
+    .ok(v) { v } .err(e) { panic(e.message) }
+  }
+  let heap_after_connect = heap_live_count()
+  var ok = 0
+  var failed = 0
+  var mismatches = 0
+  var samples: List[U64] = List.empty()
+  for idx in 0usize..nreq {
+    var req_headers = make_request_headers(idx, workload)
+    var body = make_body(idx, workload)
+    let path = expected_path(idx, workload)
+    let t0 = monotonic_ns()
+    let result = (inout h3).request("POST", "localhost", path, req_headers, body, timeout_ms)
+    match result {
+      .ok(resp) {
+        let t1 = monotonic_ns()
+        (inout samples).push(t1 - t0)
+        var resp_headers = make_response_headers(idx, workload)
+        let expected_body = "echo:" + String.from_bytes(body)
+        if resp.status != 200 || String.from_bytes(resp.body) != expected_body || !headers_equal(resp_headers, resp.headers) {
+          mismatches = mismatches + 1
+          println("ERROR stage=header_mismatch role=client req=" + String.from_u64(to_u64(idx)) + " status=" + String.from_u64(to_u64(resp.status)))
+        }
+        ok = ok + 1
+      }
+      .err(e) {
+        failed = failed + 1
+        println("ERROR stage=request_failed role=client req=" + String.from_u64(to_u64(idx)) + " msg=" + e.message)
+        /* The connection is unusable after a transport failure; the
+         * checks below stop this batch and report what was measured. */
+      }
+    }
+    if failed > 0 { break }
+    if mismatches > 0 { break }
+  }
+  let heap_after_requests = heap_live_count()
+  let s = h3.qpack_stats()
+  var line = "RESULT role=client mode=" + mode_name + " workload=" + workload
+  line = line + kv_u64("requests_ok", to_u64(ok)) + kv_u64("requests_failed", to_u64(failed))
+  line = line + kv_u64("header_mismatches", to_u64(mismatches))
+  line = line + kv_u64("header_bytes", s.header_bytes) + kv_u64("instruction_bytes", s.instruction_bytes)
+  line = line + kv_u64("encoder_bytes", s.encoder_bytes) + kv_u64("decoder_bytes", s.decoder_bytes)
+  line = line + kv_u64("references", s.references)
+  line = line + kv_u64("heap_live_before", heap_before) + kv_u64("heap_live_after_connect", heap_after_connect)
+  line = line + kv_u64("heap_live_after_requests", heap_after_requests)
+  line = line + " lat_samples_ns=" + format_samples(samples)
+  println(line)
+  let heap_after_stats = heap_live_count()
+  println("HEAP role=client after_stats=" + String.from_u64(heap_after_stats))
+  memory_barrier()
+  if to_usize(ok) == nreq && failed == 0 && mismatches == 0 {
+    let _ = h3.send_goaway(0u64, 500u32)
+    match (inout h3).recv_request(500u32) {
+      .ok(_) {} .err(_) {}
+    }
+  }
+  (inout h3).close()
+  if failed > 0 { panic("client requests failed") }
+  if mismatches > 0 { panic("client header mismatch") }
+}
+
+fn run_server(cert_path: String, key_path: String, mode_name: String, workload: String, nreq: USize, timeout_ms: U32) io -> Unit {
+  let heap_before = heap_live_count()
+  let qmode = qpack_mode(mode_name)
+  var srv = match Http3Server.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32, load_srv(cert_path, key_path)) {
+    .ok(v) { v } .err(e) { panic(e.message) }
+  }
+  println("PORT=" + String.from_u64(to_u64(srv.local_port())))
+  var h3 = match (inout srv).accept_with_qpack(qmode, timeout_ms) {
+    .ok(v) { v } .err(e) { panic(e.message) }
+  }
+  let heap_after_connect = heap_live_count()
+  var ok = 0
+  var failed = 0
+  var mismatches = 0
+  for idx in 0usize..nreq {
+    let got = (inout h3).recv_request(timeout_ms)
+    match got {
+      .ok(q) {
+        var expected_headers = make_request_headers(idx, workload)
+        var expected_body = make_body(idx, workload)
+        if q.method != "POST" || q.path != expected_path(idx, workload) || q.authority != "localhost" || q.body.len() != expected_body.len() || !headers_equal(expected_headers, q.headers) {
+          mismatches = mismatches + 1
+          println("ERROR stage=header_mismatch role=server req=" + String.from_u64(to_u64(idx)) + " method=" + q.method + " path=" + q.path)
+          break
+        }
+        var body_ok = true
+        for i in 0usize..expected_body.len() {
+          if q.body[i] != expected_body[i] { body_ok = false }
+        }
+        if !body_ok {
+          mismatches = mismatches + 1
+          println("ERROR stage=header_mismatch role=server req=" + String.from_u64(to_u64(idx)) + " body")
+          break
+        }
+        var resp_headers = make_response_headers(idx, workload)
+        let echo_body = ("echo:" + String.from_bytes(q.body)).as_bytes()
+        match (inout h3).send_response(q.stream_id, 200, resp_headers, echo_body, timeout_ms) {
+          .ok(_) { ok = ok + 1 }
+          .err(e) {
+            failed = failed + 1
+            println("ERROR stage=response_failed role=server req=" + String.from_u64(to_u64(idx)) + " msg=" + e.message)
+          }
+        }
+        if failed > 0 { break }
+      }
+      .err(e) {
+        failed = failed + 1
+        println("ERROR stage=recv_failed role=server req=" + String.from_u64(to_u64(idx)) + " msg=" + e.message)
+        break
+      }
+    }
+  }
+  let heap_after_requests = heap_live_count()
+  let s = h3.qpack_stats()
+  var line = "RESULT role=server mode=" + mode_name + " workload=" + workload
+  line = line + kv_u64("requests_ok", to_u64(ok)) + kv_u64("requests_failed", to_u64(failed))
+  line = line + kv_u64("header_mismatches", to_u64(mismatches))
+  line = line + kv_u64("header_bytes", s.header_bytes) + kv_u64("instruction_bytes", s.instruction_bytes)
+  line = line + kv_u64("encoder_bytes", s.encoder_bytes) + kv_u64("decoder_bytes", s.decoder_bytes)
+  line = line + kv_u64("references", s.references)
+  line = line + kv_u64("heap_live_before", heap_before) + kv_u64("heap_live_after_connect", heap_after_connect)
+  line = line + kv_u64("heap_live_after_requests", heap_after_requests)
+  println(line)
+  let heap_after_stats = heap_live_count()
+  println("HEAP role=server after_stats=" + String.from_u64(heap_after_stats))
+  memory_barrier()
+  if to_usize(ok) == nreq && failed == 0 && mismatches == 0 {
+    // The fixture always opens the client's control stream first (id 2).
+    // Wait for its next frame without consuming a ninth request stream.
+    loop {
+      match h3.conn.read_any(1500u32) {
+        .ok(msg) { if msg.stream_id == 2u64 { break } }
+        .err(_) { break }
+      }
+    }
+  }
+  (inout h3).close()
+  if failed > 0 { panic("server requests failed") }
+  if mismatches > 0 { panic("server header mismatch") }
+}
+
+fn main() io -> Unit {
+  let argv = args()
+  if argv[1usize] == "server" {
+    run_server(argv[2usize], argv[3usize], argv[4usize], argv[5usize], parse_count(argv[6usize]), parse_timeout(argv[7usize]))
+  } else if argv[1usize] == "client" {
+    run_client(parse_port(argv[2usize]), argv[3usize], argv[4usize], argv[5usize], parse_count(argv[6usize]), parse_timeout(argv[7usize]))
+  } else {
+    panic("usage: http3_bench server|client ...")
+  }
+}

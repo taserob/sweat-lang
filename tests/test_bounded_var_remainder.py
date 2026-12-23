@@ -240,6 +240,70 @@ fn vaffineguard(m: Int) -> Int {
   let a = (2 * m - 1) % 10
   if a < m { (a + 1) % m } else { 0 }
 }
+@inline(never)
+fn vplain(m: Int, x: Int) -> Int {
+  if m > 0 && x >= 0 && x < m { return x % m }
+  -1
+}
+@inline(never)
+fn vplainloop(m: Int) -> Int {
+  if m <= 0 { return -1 }
+  var v = 0
+  for i in 0..m {
+    let next = v + i
+    v = next % m
+  }
+  v
+}
+@inline(never)
+fn vplainfour(m: Int, x: Int) -> Int {
+  if m > 0 && x >= 0 && x < m {
+    let twice = x * 2
+    let four = twice * 2
+    return twice % m + four % m
+  }
+  -1
+}
+@inline(never)
+fn vplaintwo(m: Int, x: Int) -> Int {
+  if m > 0 && x >= 0 && x < m {
+    let saved = x * 2 + x
+    return saved % m
+  }
+  -1
+}
+@inline(never)
+fn vplainjoin(m: Int, flag: Bool) -> Int {
+  if m <= 0 { return -1 }
+  var next = m
+  if flag { next = 999 }
+  next % m
+}
+fn overwrite(inout x: Int) -> Int { x = 999; 1 }
+@inline(never)
+fn vplainpoke(m: Int, x: Int) -> Int {
+  if m > 0 && x >= 0 && x < m && overwrite(inout x) == 1 { return x % m }
+  -1
+}
+@inline(never)
+fn vplainstride(m: Int) -> Int {
+  if m <= 0 { return -1 }
+  var x = 0
+  var a = 0
+  for i in 0..2 by overwrite(inout x) { a += x % m }
+  a + x % m
+}
+@inline(never)
+fn vplainshadow(m: Int) -> Int {
+  if m <= 0 { return -1 }
+  let x = m
+  var a = 0
+  if m > 1 {
+    let x = 999
+    a += x % m
+  }
+  a + x % m
+}
 fn main() io {
   let s = arg_view(1usize) else { println("nos"); return }
   println("rot={vrot(s)}")
@@ -264,6 +328,10 @@ fn main() io {
   for n in [1, 2, 5] { println("post n={n} {vpostloop(n, -9)}") }
   for m in -24..25 {
     if m != 0 { println("affine m={m} {vaffine(m)} {vaffineguard(m)}") }
+    println("local m={m} {vplainloop(m)} {vplainjoin(m, true)} {vplainjoin(m, false)} {vplainstride(m)} {vplainshadow(m)}")
+    for x in [-1, 0, 1, 6, 23, 24] {
+      println("x={x} {vplain(m, x)} {vplainfour(m, x)} {vplaintwo(m, x)} {vplainpoke(m, x)}")
+    }
   }
 }
 '''
@@ -329,6 +397,27 @@ fn f(m: Int) -> Int {
 }
 fn main() io { println("{f(0)}") }
 ''', "division by zero"),
+    "plainsum": (r'''
+@inline(never)
+fn f(m: Int, x: Int) -> Int {
+  if m > 0 && x >= 0 && x < m {
+    let y = x + x
+    return y % m
+  }
+  0
+}
+fn main() io { println("{f(Int.max, Int.max - 1)}") }
+''', "integer overflow"),
+    "plainzero": (r'''
+@inline(never)
+fn f(m: Int, x: Int) -> Int { x % m }
+fn main() io { println("{f(0, 1)}") }
+''', "division by zero"),
+    "plainmin": (r'''
+@inline(never)
+fn f(m: Int, x: Int) -> Int { x % m }
+fn main() io { println("{f(-1, Int.min)}") }
+''', "integer overflow"),
     "affinemodzero": (r'''
 @inline(never)
 fn f(m: Int) -> Int {
@@ -342,9 +431,10 @@ fn main() io { println("{f(0)}") }
 MODES = [("debug", ["--no-opt"]), ("release", ["--release", "--strip"]), ("g", ["--release", "-g"])]
 # Sites the proof must strength-reduce (no IDIV left) / must leave guarded.
 REDUCED = ["vrot", "vsums", "vwhile", "vwhileguard", "vwrap3", "vcond2", "vnestn",
-           "vrecwrap", "vrecearly", "vmul3", "vtransfer", "vaffineguard"]
+           "vrecwrap", "vrecearly", "vmul3", "vtransfer", "vaffineguard",
+           "vplainloop", "vplainfour", "vplaintwo"]
 GUARDED = ["vnegdiv", "vmutmod", "vinoutmod", "vshadow", "vcalldiv", "vcondassign",
-           "vsubone", "vchangediv", "vaffine"]
+           "vsubone", "vchangediv", "vaffine", "vplainjoin", "vplainpoke", "vplainstride"]
 
 
 def rem(a, b):
@@ -447,6 +537,11 @@ def expected(s):
         if m:
             a = rem(2 * m - 1, 10)
             out.append(f"affine m={m} {rem(a, m) if a < m else 0} {rem(a + 1, m) if m > 0 and a < m else 0}")
+        local = (sum(range(m)) % m, 999 % m, 0, 3 * (999 % m), 999 % m) if m > 0 else (-1,) * 5
+        out.append(f"local m={m} " + " ".join(map(str, local)))
+        for x in (-1, 0, 1, 6, 23, 24):
+            row = (x, (2*x) % m + (4*x) % m, (3*x) % m, 999 % m) if 0 <= x < m else (-1,) * 4
+            out.append(f"x={x} " + " ".join(map(str, row)))
     return out
 
 
@@ -487,15 +582,24 @@ def main():
                 for name in GUARDED:
                     ops = x64_instructions(exe, name)
                     assert ops is not None and any(op[0] == "idiv" for op in ops), (name, ops)
+                # Count straight-line sites only. The loop may be unrolled.
+                for name, divs, subs in (("vplain", 0, 0), ("vplaintwo", 0, 2),
+                                         ("vplainfour", 0, 4), ("vplainshadow", 1, 1)):
+                    ops = [op[0] for op in x64_instructions(exe, name)]
+                    assert (ops.count("idiv"), ops.count("cmovb")) == (divs, subs), (name, ops)
                 print("release passed IDIV elision / guarded-fallback shape checks")
         for name, (body, reason) in TRAPS.items():
             tsrc = work / f"trap-{name}.swt"
             tsrc.write_text("use std.io (println)\n" + body)
+            trace = None
             for mode, flags in MODES:
                 exe = work / f"trap-{name}-{mode}"
                 build(compiler, tsrc, exe, *flags)
                 p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)
                 assert p.returncode == 101 and reason in p.stderr, (name, mode, p.returncode, p.stdout, p.stderr)
+                if trace is None:
+                    trace = p.stderr
+                assert trace == p.stderr, (name, mode, trace, p.stderr)
             print(f"trap {name} passed ({reason}) in all modes")
 
 

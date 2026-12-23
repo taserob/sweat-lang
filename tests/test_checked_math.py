@@ -1,6 +1,8 @@
 """Checked Int operations and constant division against Python and optional optimized Rust."""
 import argparse
+import json
 from pathlib import Path
+import re
 import shutil
 import statistics
 import subprocess
@@ -109,6 +111,127 @@ def regression(compiler, work):
         for result, want in zip(got, rows):
             assert result == want, (name, result, want)
         print(f"{name} passed {len(rows)} pairs × 7 checked operations, no heap allocations")
+
+
+def magnitude_forms():
+    """All ordered comparisons with zero, including swapped operands."""
+    for op in ("<", "<=", ">", ">="):
+        for swapped in (False, True):
+            test = f"0 {op} x" if swapped else f"x {op} 0"
+            for neg in ("-x", "0 - x"):
+                yes, no = (neg, "x") if op.startswith("<") != swapped else ("x", neg)
+                yield f"if {test} {{ {yes} }} else {{ {no} }}"
+
+
+def magnitudes(compiler, work):
+    """Same binding in all three places, exact overflow site, staged arguments."""
+    src = work / "magnitude.swt"
+    exe = work / "magnitude"
+    forms = {f"mag{i}": body for i, body in enumerate(magnitude_forms())}
+    code = ["module magnitude", "use std.env (ArgView, arg_view)", "use std.math (checked_abs)"]
+    code += [f"@inline(never) fn {name}(x: Int) -> Int {{ {body} }}" for name, body in forms.items()]
+    code.append("""@inline(always)
+fn inner(x: Int) -> Int {
+  if x < 0 {
+    0 - x
+  } else { x }
+}
+@inline(always) fn outer(x: Int) -> Int { inner(x) }
+@inline(never) fn wrong(x: Int, y: Int) -> Int { if x < 0 { -y } else { x } }
+@inline(never) fn inverted(x: Int) -> Int { if x > 0 { -x } else { x } }
+@inline(never) fn shifted(x: Int) -> Int { if x < 1 { -x } else { x } }
+@inline(never) fn borrowed(ref x: Int) -> Int { if x < 0 { -x } else { x } }
+@inline(never) fn shared(inout x: Int) -> Int { if x < 0 { -x } else { x } }
+@inline(never) fn update(x: Int) -> Int { x -= 2; x < 0 ? -x : x }
+@inline(never) fn once(inout x: Int) -> Int { x++; -7 }
+@inline(never) fn bias(s: ArgView) -> Int {
+  var v
+  for i in s.size { v += mag0(s[i] - 97) }
+  v
+}
+@inline(never) fn shorten(inout s: ArgView) -> Int {
+  s = s.subslice(0usize, 1usize)
+  97
+}
+@inline(never) fn changed(s: ArgView) -> Int {
+  var v
+  for i in s.size { v += (s[i] - shorten(inout s)).abs() }
+  v
+}
+fn main() io {
+  let arg = arg_view(1usize) else { return }
+  let s = arg_view(2usize) else { return }
+  let mode = arg.parse_int().unwrap_or(-1)
+  if mode == 1 { let _ = outer(Int.min) }
+  if mode == 2 { let _ = mag0(Int.min) }
+  if mode == 3 { let _ = outer(s[-1]) }
+  if mode == 4 { let _ = changed(s) }
+  if mode == 5 { let _ = Int.min.abs() }
+  var n = 0
+  assert outer(once(inout n)) == 7 && n == 1
+  var x = -8
+  assert wrong(x, 5) == -5 && inverted(x) == -8 && shifted(2) == 2
+  assert borrowed(ref x) == 8 && shared(inout x) == 8 && x == -8
+  assert update(-1) == 3 && bias(s) == 6
+  for v in [Int.min + 1, -12, -1, 0, 1, 12, Int.max] {
+    let want = checked_abs(v).unwrap_or(-1)""")
+    code += [f"    assert {name}(v) == want" for name in forms]
+    code.append("  }\n}")
+    text = "\n".join(code) + "\n"
+    src.write_text(text)
+    for target, flags, runner in release_targets():
+        if target == "wasm32":  # ArgView is a native argument view.
+            continue
+        traces = {}
+        modes = [(["--no-opt", "--strip"], False), ([], False), (["--strip"], True)]
+        for mode, enabled in modes:
+            b = subprocess.run([compiler, "build", src, "--no-cache", *flags, *mode, "--verify-codegen",
+                                "--opt-notes", "--json", "-o", exe], text=True, capture_output=True, timeout=60)
+            assert b.returncode == 0, (target, mode, b.stderr)
+            notes = [json.loads(s) for s in b.stderr.splitlines() if '"checked-magnitude"' in s]
+            names = {r["fn"] for r in notes}
+            if enabled:
+                assert set(forms) | {"inner", "update", "abs"} == names, (target, mode, notes)
+                for r in notes:
+                    if r["fn"] == "abs":
+                        continue
+                    line = text.splitlines()[r["evidence"]["negation_line"] - 1]
+                    assert (line.strip() == "0 - x" if r["fn"] == "inner"
+                            else f'fn {r["fn"]}(' in line), (r, line)
+            else:
+                assert not notes, (target, mode, notes)
+            if runner and not runner[0]:
+                continue
+            for i, frames in enumerate([(), ("inner", "outer", "main"), ("mag0", "main"),
+                                        ("byte_at", "index", "main"), ("byte_at", "index", "changed", "main"),
+                                        ("abs", "main")]):
+                p = subprocess.run([*runner, exe, str(i), "abcd"], capture_output=True, text=True, timeout=10)
+                assert not p.stdout and p.returncode == (101 if frames else 0), (target, mode, i, p)
+                if not frames:
+                    assert not p.stderr, p
+                else:
+                    reason = "ArgView.byte_at out of bounds" if i in (3, 4) else "integer overflow"
+                    assert p.stderr.startswith(f"panic: {reason} at "), p
+                    assert tuple(s.split()[1] for s in p.stderr.splitlines()[1:]) == frames, p
+                assert traces.setdefault(i, p.stderr) == p.stderr, (target, mode, traces[i], p.stderr)
+        print(f"{target} checked {len(forms)} magnitude forms in {len(modes)} modes, {len(traces)} runtime cases each")
+
+    src.write_text("""module magnitude
+@inline(never)
+fn mag(x: Int) -> Int { if x < 0 { -x } else { x } }
+test "both arms" {
+  assert mag(-7) == 7 && mag(0) == 0 && mag(7) == 7
+}
+""")
+    for instrument in ("--race", "--sanitize", "--coverage"):
+        p = subprocess.run([compiler, "test", src, "--no-cache", "--release", "--strip",
+                            instrument, "--opt-notes", "--json"], cwd=work, capture_output=True,
+                           text=True, timeout=60)
+        assert p.returncode == 0 and '"checked-magnitude"' not in p.stderr, p
+        result = json.loads(p.stdout)
+        assert result["ok"] and result["passed"] == 1, result
+        if instrument == "--coverage":
+            assert result["coverage"]["branches_hit"] >= 2, result
 
 
 def constant_divisors():
@@ -446,6 +569,119 @@ fn main() io {
                 if name in ("recurrence", "accumulate", "indexed"):
                     assert not any(op[0] == "jo" for op in ops), (name, ops)
         print(f"{target} passed bounded remainder recurrences and fallback writes")
+
+
+def residue_invariants(compiler, work):
+    """Every write must preserve the bound, including writes after the last use."""
+    src = work / "invariants.swt"
+    functions, calls = [], []
+
+    def case(name, body):
+        functions.append(f"@inline(never)\nfn {name}(n: Int) -> Int {{\n{body}\n}}")
+        calls.append(f"{{{name}(n)}}")
+
+    # Distinguish a nonnegative induction variable from a signed or stepped one.
+    for name, span in (("units", "0..n"), ("inclusive", "0..=n"),
+                       ("negative", "-5..n"), ("strided", "0..n by 2")):
+        case(name, f"""  var v = 1
+  for i in {span} {{
+    let b = i % 251
+    v = (v * 31 + b) % 1000003
+  }}
+  v""")
+
+    # x starts with the *bound* 2d-2, even though its initial value is 3.
+    # A proof that forgets about x on a bad write can reuse stale evidence for
+    # saved on the next iteration. A new x in an inner scope is independent.
+    updates = {
+        "joined": "if i > 2 { x = a + b } else { x = b + a }",
+        "at_bound": "x = 2000004",
+        "past_bound": "x = 2000005",
+        "broken": "x = 999999999",
+        "conditional": "if i == 2 { x = 999999999 }",
+        "compound": "x += 0; x %= 3",
+        "grows": "x += 1000003",
+        "shadow": "if i == 2 { let x = 999999999; b = x % 17 }",
+    }
+    for name, update in updates.items():
+        index = "i" if "i " in update else "_"
+        case(name, f"""  var a = 1
+  var b = 2
+  var x = a + b
+  var saved = 0
+  for {index} in n {{
+    saved = x
+    {update}
+    a = saved % 1000003
+    b = (b + a) % 1000003
+  }}
+  a * 1000003 + b""")
+
+    # With 11 preceding locals the last slot is available, with 12 it isn't.
+    # Work exhaustion after the site must also discard any earlier results.
+    for name, slots, padding in (("fits", 11, ""), ("full", 12, ""),
+                                 ("budget", 0, "  x += 0\n" * 150),
+                                 ("deep", 0, ("  x += 0" + " + 0" * 100 + "\n") * 2)):
+        pre = "".join(f"  let _pad{k} = {k}\n" for k in range(slots))
+        case(name, pre + "  var x = 996\n  for _ in n { x = (x + 7) % 997 }\n" + padding + "  x")
+    src.write_text("module invariants\nuse std.io (println)\n" + "\n".join(functions)
+                   + '\nfn main() io {\n  for n in [-1, 0, 1, 2, 3, 4, 16, 251, 513] {\n'
+                   + '    println("' + " ".join(calls) + '")\n  }\n}\n')
+
+    def carry(name, n):
+        a, b, x = 1, 2, 3
+        for i in range(n):
+            saved = x
+            if name == "joined":
+                x = a + b
+            elif name in ("at_bound", "past_bound"):
+                x = 2000004 + (name == "past_bound")
+            elif name == "broken" or (name == "conditional" and i == 2):
+                x = 999999999
+            elif name == "compound":
+                x %= 3
+            elif name == "grows":
+                x += 1000003
+            elif name == "shadow" and i == 2:
+                b = 999999999 % 17
+            a = saved % 1000003
+            b = (b + a) % 1000003
+        return a * 1000003 + b
+
+    want = []
+    for n in (-1, 0, 1, 2, 3, 4, 16, 251, 513):
+        row = []
+        for indices in (range(n), range(n + 1), range(-5, n), range(0, n, 2)):
+            v = 1
+            for i in indices:
+                v = remainder(v * 31 + remainder(i, 251), 1000003)
+            row.append(v)
+        row.extend(carry(name, n) for name in updates)
+        row.extend([(996 + max(n, 0) * 7) % 997] * 4)
+        want.append(" ".join(map(str, row)))
+    targets = [("debug", ["--no-opt"], []), ("dwarf", ["--release", "-g"], []), *release_targets()]
+    for target, flags, runner in targets:
+        exe = work / f"invariants-{target}"
+        build(compiler, src, exe, *flags, *([] if target == "dwarf" else ["--strip"]))
+        if target in ("release", "arm64") and shutil.which("llvm-objdump"):
+            # Inspect the executable we run. `asm` can use a debug build,
+            # which deliberately keeps different checks. A 64-bit cmovb
+            # also occurs in generic remainder lowering.
+            asm = run("llvm-objdump", "-d", "--no-show-raw-insn", exe)
+            code = dict(re.findall(r"^[a-f0-9]+ <_SW10invariants\d+(\D\w+)_\w+>:\n(.*?)(?=\n\n|\Z)",
+                                   asm, re.M | re.S))
+            select = "cmovbl" if target == "release" else "csel"
+            product = r"\bmulq\s+\S+\n.*\bimulq\b" if target == "release" else r"\bumulh\b"
+            for name in (*updates, "fits", "full", "budget", "deep"):
+                assert (select in code[name]) == (name in ("joined", "at_bound", "compound", "shadow", "fits")), \
+                    (target, name, code[name])
+            for name in ("units", "inclusive", "negative", "strided"):
+                assert bool(re.search(product, code[name])) == (name in ("units", "inclusive")), \
+                    (target, name, code[name])
+        if not runner or runner[0]:
+            got = run(*runner, exe).splitlines()
+            assert got == want, (target, got, want)
+            print(f"{target} passed {len(calls)} residue invariants, backedges and proof limits")
 
 
 def product_remainders(compiler, work):
@@ -853,7 +1089,11 @@ fn main() io {
             ("var x = 2\n  var i = 4611686018427387903\n  while i <= a {\n"
              "    i++\n    x = x * i % 97\n  }\n  x + b", "Int.max, 0", 8, "integer overflow"),
             ("var x = 2\n  x = ((x * 4611686018427387904) * 0) % 17\n  x + a + b",
-             "0, 0", 5, "integer overflow"),
+              "0, 0", 5, "integer overflow"),
+            ("var v = 0\n  for i in 3037000499..a { v = (i * i + v) % 1000003 }\n  v + b",
+             "3037000501, 0", 5, "integer overflow"),
+            ("var v = 2\n  for i in a { v = (v * 31 + i % 0) % 1000003 }\n  v + b",
+             "1, 0", 5, "division by zero"),
     )):
         source.write_text("module pairs\n@inline(never)\nfn check(a: Int, b: Int) -> Int {\n  "
                           + body + f"\n}}\nfn main() {{ let _ = check({args}) }}\n")
@@ -983,10 +1223,12 @@ if __name__ == "__main__":
         parser.error("Python assertions required")
     with tempfile.TemporaryDirectory() as tmp:
         regression(args.compiler.resolve(), Path(tmp))
+        magnitudes(args.compiler.resolve(), Path(tmp))
         constant_division(args.compiler.resolve(), Path(tmp))
         remainder_comparisons(args.compiler.resolve(), Path(tmp))
         additive_remainders(args.compiler.resolve(), Path(tmp))
         bounded_remainders(args.compiler.resolve(), Path(tmp))
+        residue_invariants(args.compiler.resolve(), Path(tmp))
         product_remainders(args.compiler.resolve(), Path(tmp))
         positive_divisors(args.compiler.resolve(), Path(tmp))
         division_pairs(args.compiler.resolve(), Path(tmp))

@@ -2233,9 +2233,10 @@ fn main() {
         ):
             check_diag(td, name, prefix + "fn both(inout p: Pair, inout n: Int) {}\nfn read(ref a: Int, inout b: Int) {}\n"
                        + "fn main() { var p = Pair(a: 1, b: 2); " + call + " }\n", "E1040")
-        check_diag(td, "indexed_siblings", prefix +
+        # Subscripts can be part of a path, but the index alone never proves separation.
+        check_diag(td, "indexed_overlap", prefix +
                    "fn main() { var xs: List[Pair] = List.empty(); xs.push(Pair(a: 1, b: 2)); "
-                   "two(inout xs[0usize].a, inout xs[0usize].b) }\n", "E1040")
+                   "let i = 0usize; two(inout xs[i].a, inout xs[0usize].a) }\n", "E1040")
         check_diag(td, "boxed_siblings", prefix +
                    "fn main() { let p = Box.new(Pair(a: 1, b: 2)); two(inout p.a, inout p.b) }\n", "E1040")
         nested = prefix + "struct Outer { p: Pair, n: Int }\nfn both(inout p: Pair, inout n: Int) {}\n"
@@ -2246,8 +2247,22 @@ fn main() {
         ):
             check_diag(td, name, nested + "fn read(ref p: Pair, inout n: Int) {}\n"
                        + "fn main() { var o = Outer(p: Pair(a: 1, b: 2), n: 3); " + call + " }\n", "E1040")
-        check_diag(td, "indexed_suffix", prefix + "struct T { xs: List[Pair], n: Int }\n"
-                   "fn main() { var t = T(xs: List.empty(), n: 1); two(inout t.xs[0usize].a, inout t.n) }\n", "E1040")
+        _, _, err = build_and_run(td, "indexed_siblings", """
+struct Pair { a: Int, b: Int }
+struct T { xs: List[Pair], n: Int }
+fn two(inout a: Int, inout b: Int) { a += 1; b += 2 }
+fn main() {
+  var t = T(xs: List.empty(), n: 1)
+  t.xs.push(Pair(a: 1, b: 2))
+  let old = t
+  let i = 0usize
+  two(inout t.xs[i].a, inout t.xs[i].b)
+  two(inout t.xs[0usize].a, inout t.n)
+  assert t.xs[0].a == 3 && t.xs[0].b == 4 && t.n == 3
+  assert old.xs[0].a == 1 && old.xs[0].b == 2
+}
+""")
+        check(err is None, "disjoint indexed fields and suffixes", err or "")
         check_diag(
             td,
             "list_ref_aliases_inout",

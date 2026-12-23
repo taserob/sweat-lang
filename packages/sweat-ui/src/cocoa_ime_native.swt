@@ -1,0 +1,673 @@
+module sweat_ui.cocoa_ime_native
+
+use sweat_ui.cocoa_ime (
+  CocoaImeNativeEvent, cocoa_ime_event_none, cocoa_ime_encode_event, cocoa_ime_decode_event,
+  CIME_EV_INSERT_TEXT, CIME_EV_INSERT_REPLACING, CIME_EV_SET_MARKED, CIME_EV_UNMARK,
+  CIME_EV_COMMAND, CIME_EV_OVERFLOW, CIME_EVENT_HEADER_BYTES,
+  CIME_CMD_CANCEL_COMPOSITION, CIME_CMD_DELETE_BACKWARD, CIME_CMD_DELETE_FORWARD,
+  CIME_CMD_MOVE_LEFT, CIME_CMD_MOVE_RIGHT, CIME_CMD_INSERT_NEWLINE, CIME_CMD_OTHER
+)
+use sweat_ui.platform_common (ERR_OK, ERR_NATIVE_UNAVAILABLE)
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+use std.cocoa (CocoaApi, objc_cls, objc_sel, cocoa_cstr_alloc, cocoa_sym)
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+use std.ffi (cstr_len_bounded)
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+use std.rt (
+  fn_addr, c_call_ptr, c_call_i32, c_call_void, heap_alloc, heap_free,
+  load_u8, load_u64, store_u8, store_u64, ptr_from_int, int_from_ptr,
+  to_i32, to_u64, to_usize
+)
+use std.ffi (null_ptr)
+
+/* SWT-078 optional native Cocoa bridge. This is the ONLY part of the
+ * Cocoa IME support that touches ObjC, and it is compiled in only when
+ * the host explicitly builds with `--features cocoa-ime` on macOS.
+ * Without that feature (the default everywhere) every function below
+ * reports ERR_NATIVE_UNAVAILABLE / false / Option.none and no unsafe FFI
+ * code exists in the binary.
+ *
+ * When enabled, cocoa_ime_register_native(view) adds NSTextInputClient
+ * IMPs (insertText:, insertText:replacementRange:,
+ * setMarkedText:selectedRange:replacementRange:, unmarkText,
+ * hasMarkedText, doCommandBySelector:) to the SweatCocoaView class that
+ * std.cocoa already registers, following the same class_addMethod
+ * pattern as std.cocoa's acceptsFirstResponder/isFlipped, and attaches
+ * a per-view mailbox to the NSView instance via
+ * objc_setAssociatedObject (an NSValue wrapping a heap buffer whose
+ * prefix holds seq/state/enabled/hasMarked/text_len plus cached
+ * objc_msgSend and SEL pointers; the encoded event bytes follow, in
+ * exactly the pure codec format from sweat_ui.cocoa_ime). IMPs route by
+ * their `this` argument to that view's mailbox, convert their NSString
+ * argument with a bounded UTF8String read, and never touch a live
+ * Document: Sweat globals are POD-only and do not codegen on macOS
+ * ARM64 at all, so the associated-object buffer is the stateless
+ * bridge. The host drains its view's mailbox each frame with
+ * cocoa_ime_native_poll(view), applies events through
+ * CocoaImeHost.apply_native_event(), and publishes hasMarkedText back
+ * with cocoa_ime_native_sync_marked(view, ...).
+ *
+ * Honest limits of this bridge:
+ *   - One mailbox slot per view: an IMP firing before the previous
+ *     event is polled drops the new event and reports one
+ *     CIME_EV_OVERFLOW notification. AppKit calls these IMPs on the
+ *     main thread during event dispatch, so hosts must poll every
+ *     frame. IMPs load CocoaApi (dlopen/dlsym, cached by dyld) per
+ *     call to resolve the associated object; that is human-input-rate
+ *     work, not a hot path.
+ *   - Thread affinity is enforced, not assumed: every entry point
+ *     (IMPs included) first checks [NSThread isMainThread]. Host calls
+ *     off the main thread fail closed (register returns
+ *     COCOA_IME_ERR_NOT_MAIN_THREAD; poll/sync/unregister no-op;
+ *     focus helpers return false). AppKit objects and the non-atomic
+ *     mailbox prefix are main-thread-only state.
+ *   - All RawPtr entry points are `unsafe` functions: the caller must
+ *     guarantee the pointers are live, correctly typed AppKit objects
+ *     (e.g. from CocoaWindow.native_nsview/native_nswindow) on the main
+ *     thread. A safe caller must never be able to pass an arbitrary
+ *     integer as a view and get UB through this API, so there is no
+ *     safe RawPtr surface here at all.
+ *   - Lifetimes: std.cocoa never dlcloses its handles (CocoaApi has no
+ *     Drop and cocoa_dlopen has no matching close on this path), so
+ *     function and SEL pointers cached in the mailbox prefix stay
+ *     valid for the process lifetime. Autoreleased objects ([obj
+ *     string], [str UTF8String]) are copied out immediately, inside
+ *     the caller's autorelease-pool scope. The heap mailbox is freed
+ *     only by unregister on the main thread, after its association is
+ *     cleared and with no IMP able to run concurrently (same thread);
+ *     IMPs resolve the mailbox fresh on every call and never cache it
+ *     across calls, so there is no use-after-free path. If a view is
+ *     released without unregister, the runtime clears the association
+ *     and the buffer leaks (fail-safe leak, never UAF): unregister
+ *     before releasing the view.
+ *   - Method type encodings use `v@:` for self/cmd (the earlier
+ *     `v@d@...` drafts were invalid: `d` is double, not an object
+ *     self). NSRange arguments encode as {_NSRange=QQ} on LP64.
+ *   - NSTextInputClient text arguments arrive as NSString OR
+ *     NSAttributedString (insertText: takes id; setMarkedText: takes
+ *     an attributed string). Sending UTF8String to an
+ *     NSAttributedString would raise doesNotRecognizeSelector, so the
+ *     IMPs first test isKindOfClass:[NSAttributedString class] and
+ *     reduce via [obj string] when needed (attributes are dropped;
+ *     the pure layer is plain text), then verify respondsToSelector:
+ *     for UTF8String before sending it. Unknown shapes drop the event
+ *     as an overflow notification instead of crashing.
+ *   - Repeated registration is safe and idempotent: class_addMethod
+ *     failures are distinguished by IMP identity
+ *     (class_getInstanceMethod + method_getImplementation) -- an
+ *     existing IMP that is ours is success (shared across views), an
+ *     existing foreign IMP fails registration before any mailbox is
+ *     installed. Registering a view that already has an enabled
+ *     mailbox returns ERR_OK and keeps it (sequence numbers and any
+ *     pending event survive; the previous replace-and-free behavior
+ *     could reset seq under a live CocoaImeHost). After an explicit
+ *     unregister, a fresh mailbox restarts seq at 1, so pair it with a
+ *     fresh CocoaImeHost.
+ *   - selectedRange / attributedSubstringForProposedRange: /
+ *     firstRectForCharacterRange: are NOT registered as IMPs: they
+ *     return NSRange/NSRect by value, and Sweat has no verified
+ *     struct-return ABI for callbacks. The pure equivalents in
+ *     sweat_ui.cocoa_ime (selected_range_u16, attributed_substring,
+ *     first_rect_and_actual) are implemented and tested; input methods
+ *     that only drive setMarkedText/insertText work through the IMPs
+ *     above, and methods that query those three selectors will not get
+ *     answers from this bridge.
+ *   - class_addMethod is irreversible: unregister only clears the
+ *     view's association (IMPs then find no mailbox and no-op;
+ *     hasMarkedText reports false). IMPs live on SweatCocoaView, so
+ *     they exist for every std.cocoa window, but each view needs its
+ *     own register call (and its own CocoaImeHost) to receive events.
+ *   - While a view is registered, doCommandBySelector: reaches the
+ *     mailbox; selectors outside the mapped set arrive as
+ *     CIME_CMD_OTHER and are not consumed by the pure layer, so hosts
+ *     needing default AppKit key-equivalent handling must extend
+ *     cocoa_ime_command_code themselves.
+ *   - This bridge has never run on a real Mac. Full default and
+ *     --features cocoa-ime Mach-O builds for macos-aarch64 were
+ *     cross-compiled and inspected (validated against the portable
+ *     sweat_ui.edit from 3b71ed5, whose iterator loop avoids the base
+ *     commit's grapheme for-in E1401; that file is intentionally not
+ *     part of this change); the FFI shapes follow std.cocoa's proven
+ *     patterns. Runtime behavior with a live input method is
+ *     unverified — that is exactly why it is opt-in and off by
+ *     default. */
+
+pub const COCOA_IME_ERR_NO_VIEW: U32 = 30u32
+pub const COCOA_IME_ERR_NOT_MAIN_THREAD: U32 = 31u32
+pub const COCOA_IME_MAILBOX_TEXT_MAX: USize = 16000usize
+
+/* Mailbox prefix slots (u64 each) ahead of the encoded event bytes. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEQ: USize = 0usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_STATE: USize = 8usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_ENABLED: USize = 16usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_HAS_MARKED: USize = 24usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_TEXT_LEN: USize = 32usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_MSG_SEND: USize = 40usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEL_UTF8: USize = 48usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEL_CANCEL: USize = 56usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEL_DELBACK: USize = 64usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEL_DELFORW: USize = 72usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEL_MOVELEFT: USize = 80usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEL_MOVERIGHT: USize = 88usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEL_INSERTNL: USize = 96usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEL_IS_KIND: USize = 104usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEL_STRING: USize = 112usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_SEL_RESPONDS: USize = 120usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_CLS_ATTRSTR: USize = 128usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_PREFIX_BYTES: USize = 136usize
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+const MB_EVENT_BYTES: USize = 16384usize
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_is_null(p: RawPtr) -> Bool { int_from_ptr(p) == 0usize }
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_ptr(v: U64) -> RawPtr { unsafe { ptr_from_int(to_usize(v)) } }
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_sel_int(sel: RawPtr) -> U64 { to_u64(int_from_ptr(sel)) }
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_load(p: RawPtr, off: USize) -> U64 { unsafe { load_u64(p, off) } }
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_store(p: RawPtr, off: USize, v: U64) -> Unit { unsafe { store_u64(p, off, v) } }
+
+/* [NSThread isMainThread] through the same objc_msgSend path as
+ * std.cocoa. Returns false when AppKit/symbols are unavailable, which
+ * callers treat as "not main thread": fail closed, never proceed. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_is_main_thread(api: CocoaApi) io -> Bool {
+  if ci_is_null(api.objc_msg_send) || ci_is_null(api.objc_get_class) { return false }
+  let cls = objc_cls(api, "NSThread")
+  if ci_is_null(cls) { return false }
+  let sel = objc_sel(api, "isMainThread")
+  if ci_is_null(sel) { return false }
+  let r = unsafe { c_call_i32(api.objc_msg_send, cls, sel) }
+  r != 0i32
+}
+
+/* The associated-object key is the insertText IMP's own address: a
+ * stable, unique, process-lifetime pointer needing no storage. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_key() -> RawPtr { unsafe { fn_addr(cocoa_ime_imp_insert_text) } }
+
+/* Resolve view -> NSValue -> heap mailbox pointer, or null. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_mailbox_ptr(api: CocoaApi, view: RawPtr) io -> RawPtr {
+  if ci_is_null(view) || ci_is_null(api.objc_msg_send) || ci_is_null(api.libobjc) {
+    return null_ptr()
+  }
+  let get_assoc = cocoa_sym(api.libobjc, "objc_getAssociatedObject")
+  if ci_is_null(get_assoc) { return null_ptr() }
+  let key = ci_key()
+  let value = unsafe { c_call_ptr(get_assoc, view, key) }
+  if ci_is_null(value) { return null_ptr() }
+  let sel = objc_sel(api, "pointerValue")
+  if ci_is_null(sel) { return null_ptr() }
+  unsafe { c_call_ptr(api.objc_msg_send, value, sel) }
+}
+
+/* Bounded text extraction for NSTextInputClient arguments, which may
+ * be NSString or NSAttributedString. NSAttributedString is reduced via
+ * [obj string] (attributes dropped; the pure layer is plain text),
+ * then the target must respondsToSelector:@selector(UTF8String)
+ * before UTF8String is sent -- sending it blind to a non-NSString
+ * would raise. Option.none on null pointers, missing cached
+ * symbols/class, non-string shapes, or encoded length at/over the cap
+ * (cstr_len_bounded reports the cap itself when no NUL fits inside
+ * it). Returned NSStrings are autoreleased; bytes are copied out
+ * immediately, well inside the caller's autorelease scope. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_objc_text(box: RawPtr, obj: RawPtr) -> Option[String] {
+  if ci_is_null(obj) { return Option.none }
+  let msg_send = ci_ptr(ci_load(box, MB_MSG_SEND))
+  let utf8_sel = ci_ptr(ci_load(box, MB_SEL_UTF8))
+  let is_kind_sel = ci_ptr(ci_load(box, MB_SEL_IS_KIND))
+  let string_sel = ci_ptr(ci_load(box, MB_SEL_STRING))
+  let responds_sel = ci_ptr(ci_load(box, MB_SEL_RESPONDS))
+  let attr_cls = ci_ptr(ci_load(box, MB_CLS_ATTRSTR))
+  if ci_is_null(msg_send) || ci_is_null(utf8_sel) || ci_is_null(is_kind_sel) || ci_is_null(string_sel) || ci_is_null(responds_sel) || ci_is_null(attr_cls) {
+    return Option.none
+  }
+  var target = obj
+  let is_attr = unsafe { c_call_i32(msg_send, obj, is_kind_sel, attr_cls) }
+  if is_attr != 0i32 {
+    let plain = unsafe { c_call_ptr(msg_send, obj, string_sel) }
+    if ci_is_null(plain) { return Option.none }
+    target = plain
+  }
+  let responds = unsafe { c_call_i32(msg_send, target, responds_sel, utf8_sel) }
+  if responds == 0i32 { return Option.none }
+  let utf8p = unsafe { c_call_ptr(msg_send, target, utf8_sel) }
+  if ci_is_null(utf8p) { return Option.none }
+  let n = unsafe { cstr_len_bounded(utf8p, COCOA_IME_MAILBOX_TEXT_MAX + 1usize) }
+  if n >= COCOA_IME_MAILBOX_TEXT_MAX + 1usize { return Option.none }
+  var bytes = Bytes.empty()
+  var i = 0usize
+  while i < n {
+    let byte = unsafe { load_u8(utf8p, i) }
+    bytes.push(byte)
+    i += 1usize
+  }
+  Option.some(String.from_bytes(bytes))
+}
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_store_event(api: CocoaApi, this: RawPtr, kind: U32, command: U32, str: RawPtr, sel_loc: U64, sel_len: U64, repl_loc: U64, repl_len: U64) io -> Unit {
+  if !ci_is_main_thread(api) { return }
+  let box = ci_mailbox_ptr(api, this)
+  if ci_is_null(box) { return }
+  if ci_load(box, MB_ENABLED) == 0u64 { return }
+  let state = ci_load(box, MB_STATE)
+  if state == 1u64 || state == 3u64 {
+    ci_store(box, MB_STATE, 3u64)
+    return
+  }
+  var text = ""
+  if kind == CIME_EV_INSERT_TEXT || kind == CIME_EV_INSERT_REPLACING || kind == CIME_EV_SET_MARKED {
+    match ci_objc_text(box, str) {
+      .none {
+        ci_store(box, MB_STATE, 2u64)
+        return
+      }
+      .some(s) { text = s }
+    }
+  }
+  let seq = ci_load(box, MB_SEQ) + 1u64
+  ci_store(box, MB_SEQ, seq)
+  var ev = cocoa_ime_event_none()
+  ev.kind = kind
+  ev.command = command
+  ev.seq = seq
+  ev.text = text
+  ev.sel_loc = to_usize(sel_loc)
+  ev.sel_len = to_usize(sel_len)
+  ev.repl_loc = to_usize(repl_loc)
+  ev.repl_len = to_usize(repl_len)
+  var buf = Bytes.empty()
+  if !cocoa_ime_encode_event(ev, inout buf) || buf.len() > MB_EVENT_BYTES {
+    ci_store(box, MB_STATE, 2u64)
+    return
+  }
+  var i = 0usize
+  while i < buf.len() {
+    unsafe { store_u8(box, MB_PREFIX_BYTES + i, buf[i]) }
+    i += 1usize
+  }
+  ci_store(box, MB_TEXT_LEN, to_u64(text.len()))
+  ci_store(box, MB_STATE, 1u64)
+}
+
+/* IMPs registered on SweatCocoaView. Signatures mirror the AppKit
+ * methods exactly (NSRange arrives as two U64s on LP64). The io effect
+ * matches std.win32's WndProc precedent for fn_addr callbacks. These
+ * are module-private: the only entry is the IMP pointer AppKit calls
+ * on the main thread, never a safe-language call with a forged this. */
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn cocoa_ime_imp_insert_text(this: RawPtr, cmd: RawPtr, text: RawPtr) io -> Unit {
+  let _ = cmd
+  let api = CocoaApi.load()
+  ci_store_event(api, this, CIME_EV_INSERT_TEXT, 0u32, text, 0u64, 0u64, 9223372036854775807u64, 0u64)
+}
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn cocoa_ime_imp_insert_text_replacing(this: RawPtr, cmd: RawPtr, text: RawPtr, repl_loc: U64, repl_len: U64) io -> Unit {
+  let _ = cmd
+  let api = CocoaApi.load()
+  ci_store_event(api, this, CIME_EV_INSERT_REPLACING, 0u32, text, 0u64, 0u64, repl_loc, repl_len)
+}
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn cocoa_ime_imp_set_marked_text(this: RawPtr, cmd: RawPtr, text: RawPtr, sel_loc: U64, sel_len: U64, repl_loc: U64, repl_len: U64) io -> Unit {
+  let _ = cmd
+  let api = CocoaApi.load()
+  ci_store_event(api, this, CIME_EV_SET_MARKED, 0u32, text, sel_loc, sel_len, repl_loc, repl_len)
+}
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn cocoa_ime_imp_unmark_text(this: RawPtr, cmd: RawPtr) io -> Unit {
+  let _ = cmd
+  let api = CocoaApi.load()
+  ci_store_event(api, this, CIME_EV_UNMARK, 0u32, null_ptr(), 0u64, 0u64, 9223372036854775807u64, 0u64)
+}
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn cocoa_ime_imp_has_marked_text(this: RawPtr, cmd: RawPtr) io -> I32 {
+  let _ = cmd
+  let api = CocoaApi.load()
+  if !ci_is_main_thread(api) { return 0i32 }
+  let box = ci_mailbox_ptr(api, this)
+  if ci_is_null(box) { return 0i32 }
+  if ci_load(box, MB_ENABLED) == 0u64 { return 0i32 }
+  to_i32(ci_load(box, MB_HAS_MARKED))
+}
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn cocoa_ime_imp_do_command(this: RawPtr, cmd: RawPtr, sel: RawPtr) io -> Unit {
+  let _ = cmd
+  let api = CocoaApi.load()
+  if !ci_is_main_thread(api) { return }
+  let box = ci_mailbox_ptr(api, this)
+  if ci_is_null(box) { return }
+  var code = CIME_CMD_OTHER
+  let s = ci_sel_int(sel)
+  if s == ci_load(box, MB_SEL_CANCEL) { code = CIME_CMD_CANCEL_COMPOSITION }
+  if s == ci_load(box, MB_SEL_DELBACK) { code = CIME_CMD_DELETE_BACKWARD }
+  if s == ci_load(box, MB_SEL_DELFORW) { code = CIME_CMD_DELETE_FORWARD }
+  if s == ci_load(box, MB_SEL_MOVELEFT) { code = CIME_CMD_MOVE_LEFT }
+  if s == ci_load(box, MB_SEL_MOVERIGHT) { code = CIME_CMD_MOVE_RIGHT }
+  if s == ci_load(box, MB_SEL_INSERTNL) { code = CIME_CMD_INSERT_NEWLINE }
+  ci_store_event(api, this, CIME_EV_COMMAND, code, null_ptr(), 0u64, 0u64, 9223372036854775807u64, 0u64)
+}
+
+/* Existing IMP for sel_name on cls, or null when the method does not
+ * exist / runtime symbols are unavailable. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_existing_imp(api: CocoaApi, cls: RawPtr, sel_name: String) io -> RawPtr {
+  let get_method = cocoa_sym(api.libobjc, "class_getInstanceMethod")
+  let get_imp = cocoa_sym(api.libobjc, "method_getImplementation")
+  if ci_is_null(get_method) || ci_is_null(get_imp) { return null_ptr() }
+  let sel = objc_sel(api, sel_name)
+  if ci_is_null(sel) { return null_ptr() }
+  let method = unsafe { c_call_ptr(get_method, cls, sel) }
+  if ci_is_null(method) { return null_ptr() }
+  unsafe { c_call_ptr(get_imp, method) }
+}
+
+/* Add one IMP, idempotently and without ever clobbering a foreign
+ * implementation: an existing IMP equal to ours is success (shared
+ * class-wide across views); an existing different IMP is failure and
+ * registration must abort before installing any mailbox. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+fn ci_add_method(api: CocoaApi, cls: RawPtr, sel_name: String, imp: RawPtr, sig: String) io -> Bool {
+  let existing = ci_existing_imp(api, cls, sel_name)
+  if !ci_is_null(existing) {
+    return int_from_ptr(existing) == int_from_ptr(imp)
+  }
+  let sigp = cocoa_cstr_alloc(sig)
+  if ci_is_null(sigp) { return false }
+  let added = unsafe { c_call_i32(api.class_add_method, cls, objc_sel(api, sel_name), imp, sigp) }
+  unsafe { heap_free(sigp) }
+  added != 0i32
+}
+
+/* True only in a macOS build made with --features cocoa-ime. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+pub fn cocoa_ime_native_available() -> Bool { true }
+
+@cfg(not(all(feature = "cocoa-ime", target_os = "macos")))
+pub fn cocoa_ime_native_available() -> Bool { false }
+
+/* Register the NSTextInputClient IMPs on SweatCocoaView (shared) and
+ * attach a mailbox to `view` (per-instance). `view` is a raw NSView
+ * pointer (CocoaWindow.native_nsview) and must be live and correctly
+ * typed on the main thread; hence `unsafe`. Requires a std.cocoa
+ * window to have been opened first (that registers SweatCocoaView);
+ * returns COCOA_IME_ERR_NO_VIEW for a null view or a missing class,
+ * COCOA_IME_ERR_NOT_MAIN_THREAD off the main thread, and
+ * ERR_NATIVE_UNAVAILABLE when a foreign IMP already occupies a
+ * selector or runtime symbols are missing. Idempotent per view:
+ * re-registering a view with an enabled mailbox keeps it untouched
+ * (seq and any pending event survive). On every non-macOS or
+ * feature-less build this is ERR_NATIVE_UNAVAILABLE. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+pub fn cocoa_ime_register_native(view: RawPtr) unsafe io -> U32 {
+  if ci_is_null(view) { return COCOA_IME_ERR_NO_VIEW }
+  let api = CocoaApi.load()
+  if ci_is_null(api.objc_msg_send) || ci_is_null(api.class_add_method) || ci_is_null(api.objc_get_class) || ci_is_null(api.sel_register_name) || ci_is_null(api.libobjc) {
+    return ERR_NATIVE_UNAVAILABLE
+  }
+  if !ci_is_main_thread(api) { return COCOA_IME_ERR_NOT_MAIN_THREAD }
+  let view_cls = objc_cls(api, "SweatCocoaView")
+  if ci_is_null(view_cls) { return COCOA_IME_ERR_NO_VIEW }
+  var ok = true
+  let imp_insert = unsafe { fn_addr(cocoa_ime_imp_insert_text) }
+  ok = ci_add_method(api, view_cls, "insertText:", imp_insert, "v@:@") && ok
+  let imp_insert_repl = unsafe { fn_addr(cocoa_ime_imp_insert_text_replacing) }
+  ok = ci_add_method(api, view_cls, "insertText:replacementRange:", imp_insert_repl, "v@:@{_NSRange=QQ}") && ok
+  let imp_marked = unsafe { fn_addr(cocoa_ime_imp_set_marked_text) }
+  ok = ci_add_method(api, view_cls, "setMarkedText:selectedRange:replacementRange:", imp_marked, "v@:@{_NSRange=QQ}{_NSRange=QQ}") && ok
+  let imp_unmark = unsafe { fn_addr(cocoa_ime_imp_unmark_text) }
+  ok = ci_add_method(api, view_cls, "unmarkText", imp_unmark, "v@:") && ok
+  let imp_has = unsafe { fn_addr(cocoa_ime_imp_has_marked_text) }
+  ok = ci_add_method(api, view_cls, "hasMarkedText", imp_has, "c@:") && ok
+  let imp_cmd = unsafe { fn_addr(cocoa_ime_imp_do_command) }
+  ok = ci_add_method(api, view_cls, "doCommandBySelector:", imp_cmd, "v@:@") && ok
+  if !ok { return ERR_NATIVE_UNAVAILABLE }
+  let set_assoc = cocoa_sym(api.libobjc, "objc_setAssociatedObject")
+  if ci_is_null(set_assoc) { return ERR_NATIVE_UNAVAILABLE }
+  /* Idempotent per view: an enabled mailbox is kept as-is (seq and
+   * any pending event survive a repeated registration). Only a stale
+   * disabled box is replaced; its association is cleared before the
+   * free, on this thread, with no IMP able to run concurrently. */
+  let old = ci_mailbox_ptr(api, view)
+  let key = ci_key()
+  if !ci_is_null(old) {
+    if ci_load(old, MB_ENABLED) != 0u64 { return ERR_OK }
+    unsafe { c_call_void(set_assoc, view, key, null_ptr(), 0u64) }
+    unsafe { heap_free(old) }
+  }
+  let box = unsafe { heap_alloc(MB_PREFIX_BYTES + MB_EVENT_BYTES) }
+  if ci_is_null(box) { return ERR_NATIVE_UNAVAILABLE }
+  var z = 0usize
+  while z < MB_PREFIX_BYTES {
+    unsafe { store_u8(box, z, 0u8) }
+    z += 1usize
+  }
+  ci_store(box, MB_MSG_SEND, to_u64(int_from_ptr(api.objc_msg_send)))
+  ci_store(box, MB_SEL_UTF8, ci_sel_int(objc_sel(api, "UTF8String")))
+  ci_store(box, MB_SEL_CANCEL, ci_sel_int(objc_sel(api, "cancelComposition:")))
+  ci_store(box, MB_SEL_DELBACK, ci_sel_int(objc_sel(api, "deleteBackward:")))
+  ci_store(box, MB_SEL_DELFORW, ci_sel_int(objc_sel(api, "deleteForward:")))
+  ci_store(box, MB_SEL_MOVELEFT, ci_sel_int(objc_sel(api, "moveLeft:")))
+  ci_store(box, MB_SEL_MOVERIGHT, ci_sel_int(objc_sel(api, "moveRight:")))
+  ci_store(box, MB_SEL_INSERTNL, ci_sel_int(objc_sel(api, "insertNewline:")))
+  ci_store(box, MB_SEL_IS_KIND, ci_sel_int(objc_sel(api, "isKindOfClass:")))
+  ci_store(box, MB_SEL_STRING, ci_sel_int(objc_sel(api, "string")))
+  ci_store(box, MB_SEL_RESPONDS, ci_sel_int(objc_sel(api, "respondsToSelector:")))
+  let attr_cls = objc_cls(api, "NSAttributedString")
+  ci_store(box, MB_CLS_ATTRSTR, ci_sel_int(attr_cls))
+  if ci_is_null(attr_cls) || ci_load(box, MB_MSG_SEND) == 0u64 || ci_load(box, MB_SEL_UTF8) == 0u64 || ci_load(box, MB_SEL_IS_KIND) == 0u64 || ci_load(box, MB_SEL_STRING) == 0u64 || ci_load(box, MB_SEL_RESPONDS) == 0u64 {
+    unsafe { heap_free(box) }
+    return ERR_NATIVE_UNAVAILABLE
+  }
+  ci_store(box, MB_ENABLED, 1u64)
+  let nsvalue_cls = objc_cls(api, "NSValue")
+  if ci_is_null(nsvalue_cls) {
+    unsafe { heap_free(box) }
+    return ERR_NATIVE_UNAVAILABLE
+  }
+  let wrap_sel = objc_sel(api, "valueWithPointer:")
+  if ci_is_null(wrap_sel) {
+    unsafe { heap_free(box) }
+    return ERR_NATIVE_UNAVAILABLE
+  }
+  let value = unsafe { c_call_ptr(api.objc_msg_send, nsvalue_cls, wrap_sel, box) }
+  if ci_is_null(value) {
+    unsafe { heap_free(box) }
+    return ERR_NATIVE_UNAVAILABLE
+  }
+  /* OBJC_ASSOCIATION_RETAIN (1): the NSValue stays alive with the view;
+   * the heap buffer is freed explicitly in cocoa_ime_unregister_native. */
+  unsafe { c_call_void(set_assoc, view, key, value, 1u64) }
+  ERR_OK
+}
+
+@cfg(not(all(feature = "cocoa-ime", target_os = "macos")))
+pub fn cocoa_ime_register_native(view: RawPtr) unsafe io -> U32 {
+  let _ = view
+  ERR_NATIVE_UNAVAILABLE
+}
+
+/* Detach and free `view`'s mailbox. IMPs already added to the class
+ * stay registered (class_addMethod cannot be undone) but find no
+ * mailbox for this view and become no-ops. Safe on null/unregistered
+ * views. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+pub fn cocoa_ime_unregister_native(view: RawPtr) unsafe io -> Unit {
+  if ci_is_null(view) { return }
+  let api = CocoaApi.load()
+  if ci_is_null(api.libobjc) { return }
+  if !ci_is_main_thread(api) { return }
+  let box = ci_mailbox_ptr(api, view)
+  if ci_is_null(box) { return }
+  let set_assoc = cocoa_sym(api.libobjc, "objc_setAssociatedObject")
+  if ci_is_null(set_assoc) { return }
+  let key = ci_key()
+  unsafe { c_call_void(set_assoc, view, key, null_ptr(), 0u64) }
+  unsafe { heap_free(box) }
+}
+
+@cfg(not(all(feature = "cocoa-ime", target_os = "macos")))
+pub fn cocoa_ime_unregister_native(view: RawPtr) unsafe io -> Unit {
+  let _ = view
+}
+
+/* Drain one pending native event for `view`. A dropped-event overflow
+ * is reported once as CIME_EV_OVERFLOW. Option.none when nothing is
+ * pending, the view is null/unregistered, or (always) in feature-less
+ * builds. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+pub fn cocoa_ime_native_poll(view: RawPtr) unsafe io -> Option[CocoaImeNativeEvent] {
+  if ci_is_null(view) { return Option.none }
+  let api = CocoaApi.load()
+  if !ci_is_main_thread(api) { return Option.none }
+  let box = ci_mailbox_ptr(api, view)
+  if ci_is_null(box) { return Option.none }
+  let state = ci_load(box, MB_STATE)
+  if state == 1u64 || state == 3u64 {
+    let total = CIME_EVENT_HEADER_BYTES + to_usize(ci_load(box, MB_TEXT_LEN))
+    var buf = Bytes.empty()
+    var i = 0usize
+    while i < total {
+      let byte = unsafe { load_u8(box, MB_PREFIX_BYTES + i) }
+      buf.push(byte)
+      i += 1usize
+    }
+    let next_state = if state == 3u64 { 2u64 } else { 0u64 }
+    ci_store(box, MB_STATE, next_state)
+    return cocoa_ime_decode_event(ref buf)
+  }
+  if state == 2u64 {
+    ci_store(box, MB_STATE, 0u64)
+    let seq = ci_load(box, MB_SEQ) + 1u64
+    ci_store(box, MB_SEQ, seq)
+    var ev = cocoa_ime_event_none()
+    ev.kind = CIME_EV_OVERFLOW
+    ev.seq = seq
+    return Option.some(ev)
+  }
+  Option.none
+}
+
+@cfg(not(all(feature = "cocoa-ime", target_os = "macos")))
+pub fn cocoa_ime_native_poll(view: RawPtr) unsafe io -> Option[CocoaImeNativeEvent] {
+  let _ = view
+  Option.none
+}
+
+/* Publish hasMarkedText for `view`'s IMP: call after applying each
+ * drained event with host.has_marked_text(). No-op for null views and
+ * in feature-less builds. */
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+pub fn cocoa_ime_native_sync_marked(view: RawPtr, active: Bool) unsafe io -> Unit {
+  if ci_is_null(view) { return }
+  let api = CocoaApi.load()
+  if !ci_is_main_thread(api) { return }
+  let box = ci_mailbox_ptr(api, view)
+  if ci_is_null(box) { return }
+  let flag = if active { 1u64 } else { 0u64 }
+  ci_store(box, MB_HAS_MARKED, flag)
+}
+
+@cfg(not(all(feature = "cocoa-ime", target_os = "macos")))
+pub fn cocoa_ime_native_sync_marked(view: RawPtr, active: Bool) unsafe io -> Unit {
+  let _ = view
+  let _ = active
+}
+
+/* Focus helpers over NSWindow, via the same objc_msgSend path std.cocoa
+ * uses. window/view are raw AppKit pointers (CocoaWindow.native_nswindow
+ * / native_nsview); nulls are refused, never dereferenced. */
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+pub fn cocoa_ime_native_make_first_responder(window: RawPtr, view: RawPtr) unsafe io -> Bool {
+  if ci_is_null(window) || ci_is_null(view) { return false }
+  let api = CocoaApi.load()
+  if ci_is_null(api.objc_msg_send) { return false }
+  if !ci_is_main_thread(api) { return false }
+  let r = unsafe { c_call_i32(api.objc_msg_send, window, objc_sel(api, "makeFirstResponder:"), view) }
+  r != 0i32
+}
+
+@cfg(not(all(feature = "cocoa-ime", target_os = "macos")))
+pub fn cocoa_ime_native_make_first_responder(window: RawPtr, view: RawPtr) unsafe io -> Bool {
+  let _ = window
+  let _ = view
+  false
+}
+
+@cfg(all(feature = "cocoa-ime", target_os = "macos"))
+pub fn cocoa_ime_native_is_first_responder(window: RawPtr, view: RawPtr) unsafe io -> Bool {
+  if ci_is_null(window) || ci_is_null(view) { return false }
+  let api = CocoaApi.load()
+  if ci_is_null(api.objc_msg_send) { return false }
+  if !ci_is_main_thread(api) { return false }
+  let fr = unsafe { c_call_ptr(api.objc_msg_send, window, objc_sel(api, "firstResponder")) }
+  int_from_ptr(fr) == int_from_ptr(view)
+}
+
+@cfg(not(all(feature = "cocoa-ime", target_os = "macos")))
+pub fn cocoa_ime_native_is_first_responder(window: RawPtr, view: RawPtr) unsafe io -> Bool {
+  let _ = window
+  let _ = view
+  false
+}
+
+/* ---------- tests ---------- */
+
+test "native bridge stays inert unless the cocoa-ime feature is compiled in" {
+  let nv = null_ptr()
+  if cocoa_ime_native_available() {
+    let reg = unsafe { cocoa_ime_register_native(nv) }
+    assert reg == COCOA_IME_ERR_NO_VIEW
+    let made = unsafe { cocoa_ime_native_make_first_responder(nv, nv) }
+    assert !made
+    let is_first = unsafe { cocoa_ime_native_is_first_responder(nv, nv) }
+    assert !is_first
+  } else {
+    let reg = unsafe { cocoa_ime_register_native(nv) }
+    assert reg == ERR_NATIVE_UNAVAILABLE
+    let made = unsafe { cocoa_ime_native_make_first_responder(nv, nv) }
+    assert !made
+    let is_first = unsafe { cocoa_ime_native_is_first_responder(nv, nv) }
+    assert !is_first
+  }
+  unsafe { cocoa_ime_unregister_native(nv) }
+  unsafe { cocoa_ime_native_sync_marked(nv, true) }
+  let polled = unsafe { cocoa_ime_native_poll(nv) }
+  match polled {
+    .none {}
+    .some(_) { assert false }
+  }
+}

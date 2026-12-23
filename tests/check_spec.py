@@ -4,7 +4,7 @@
 import re
 import sys
 from pathlib import Path
-from lark import Lark, Token
+from lark import Lark, Token, Tree
 from lark.lexer import Lexer
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,8 +53,9 @@ REFLECTION_TOKENS = {
     "embed_str": "EMBED_STR", "embed_bytes": "EMBED_BYTES",
     **{key: "REFL_" + key.upper() for key in ("variants", "methods", "params", "attributes", "dump")},
     "field": "FIELD_READ", "field_type": "FIELD_TYPE", "field_offset": "FIELD_OFFSET",
-    "type_of": "TYPE_OF", "compile_error": "COMPILE_ERROR", "field_names": "FIELD_NAMES",
-    **dict.fromkeys(("size_of", "align_of", "type_name", "field_count", "layout_hash"), "REFLECT"),
+    "type_of": "TYPE_OF", "element_type": "ELEMENT_TYPE",
+    "compile_error": "COMPILE_ERROR", "field_names": "FIELD_NAMES",
+    **dict.fromkeys(("size_of", "align_of", "type_name", "field_count", "layout_hash", "len_of"), "REFLECT"),
 }
 
 GRAMMAR_CASES = [
@@ -64,6 +65,8 @@ GRAMMAR_CASES = [
     ("asset paths", 'fn f() {\n  let b = @embed_bytes("hello", "gzip")\n  let s = @embed_str("hello")\n}\n', True),
     ("dynamic path", 'fn f() {\n  let b = @embed_bytes(path)\n}\n', False),
     ("missing method", 'fn f() {\n  let p = @params(Service)\n}\n', False),
+    ("array reflection", "type Slots[A] = [Option[@element_type(A)]; @len_of(A)]\n", True),
+    ("array element requires a type", "type Bad = @element_type(1)\n", False),
     ("static field iteration", 'fn f(x: Point) {\n  comptime for key in @field_names(Point) {\n'
      '    let value: @field_type(Point, key) = @field(x, key)\n  }\n}\n', True),
     ("type function", "pub comptime fn Wide(A: type, B: type) -> type { if A == B { A } else { List[B] } }\n", True),
@@ -86,7 +89,14 @@ GRAMMAR_CASES = [
     ("io as param", "fn f(io: Int) -> Unit {}\n", False),
     ("io as field", "struct S {\n  io: Int\n}\n", False),
     ("io as path and effect", "use std.io\n\nfn f() io -> Unit {\n  io.println(Self.x)\n}\n", True),
-    ("tuple index", "fn f() -> Unit {\n  let x = t.0\n}\n", False),
+    ("tuple index", "fn f() -> Unit {\n  let x = t.0\n}\n", True),
+    ("nested tuple fields", "fn f() { t.0.1 = 0.1; g(inout t.1.10, ref t.0.x) }\n", True),
+    ("tuple range", "fn f() { for i in t.0..t.1 { t.2++ } }\n", True),
+    ("shorthand variant fields", "fn f(s: Shape) { match s { .rect(h, w: x) { x + h } .empty() { 0 } } }\n", True),
+    ("tuple leading zero", "fn f() { let x = t.01 }\n", False),
+    ("tuple suffix", "fn f() { let x = t.1u32 }\n", False),
+    ("tuple separator", "fn f() { t.1_0 = 2 }\n", False),
+    ("module path segment", "use m.0\n", False),
     ("typed param with where", "pub param MAX_BUF: U32 = 4096u32 where MAX_BUF > 0u32 && MAX_BUF <= 65536u32\n", True),
     ("param as identifier", "fn f(param: Int) -> Int {\n  let x = param\n  x\n}\n", True),
     # Short functions, unary/param/ref/inout signatures, default Int types.
@@ -299,6 +309,17 @@ GRAMMAR_CASES = [
     ("for stepped inclusive", "module m\nfn f() -> Int {\n  var t: Int = 0\n  for i = 1..=10 by 3 { t += i }\n  t\n}\n", True),
     ("for stepped count", "module m\nfn f(n: Int) -> Int {\n  var t: Int = 0\n  for i in n by 2 { t += i }\n  t\n}\n", True),
     ("for by as names", "module m\nfn f() -> Int {\n  var by: Int = 3\n  var acc: Int = 0\n  for i in by { acc += i }\n  for i in 0..by by by { acc += i }\n  for i in 0..6 by by { acc += i }\n  acc\n}\n", True),
+    ("for simd prefix", "module m\nfn f(n: Int) -> Int {\n  var t: Int = 0\n  simd for i in 0..n by 2 { t += i }\n  t\n}\n", True),
+    ("for par prefix eq", "module m\nfn f(n: Int) -> Int {\n  var t: Int = 0\n  par for i = n { t += i }\n  t\n}\n", True),
+    ("for par simd prefix indexed", "module m\nfn f(s: ArgView) -> Int {\n  var t: Int = 0\n  par simd for i, x in s { t += i + x }\n  t\n}\n", True),
+    ("for simd short", "module m\nqsum n = s:=0 simd for i=n s+=i s\n", True),
+    ("for par simd nested bare", "module m\nfn f(n: Int) -> Int {\n  var t: Int = 0\n  for i in n par simd for j in n t += j\n  t\n}\n", True),
+    ("for prefix names preserved", "module m\nfn f() -> Int {\n  var simd: Int = 1\n  var par: Int = 2\n  simd + par\n}\n", True),
+    ("comptime par simd for field", 'module m\nfn f() {\n  comptime par simd for v in @variants(Color) {\n    print(v)\n  }\n}\n', False),
+    ("for simd par order rejected", "module m\nfn f(n: Int) {\n  simd par for i in n { }\n}\n", False),
+    ("for simd repeated rejected", "module m\nfn f(n: Int) {\n  simd simd for i in n { }\n}\n", False),
+    ("for par par rejected", "module m\nfn f(n: Int) {\n  par par for i in n { }\n}\n", False),
+    ("for wrong prefix word rejected", "module m\nfn f(n: Int) {\n  foo for i in n { }\n}\n", False),
     ("for no separator rejected", "module m\nfn f(n: Int) {\n  for i n { }\n}\n", False),
     ("for step wrong keyword rejected", "module m\nfn f(n: Int) {\n  for i in n foo 2 { }\n}\n", False),
     ("named long zero", "module m\nfn f(n: Int) -> out: Int {\n  out = n * 2\n}\n", True),
@@ -383,6 +404,8 @@ GRAMMAR_CASES = [
     ("reduction chained clauses", "module m\nfn f() -> Int { return sum i=1..4 for j=1..3: i * j }\n", True),
     ("reduction chained guard", "module m\nfn f() -> Int { return count i=1..20 for j=1..i if j % 2 == 0: j % 2 == 0 }\n", True),
     ("reduction braced normal", "module m\nfn f() -> Int { return sum i=1..5 { let t = i * 2; t + 1 } }\n", True),
+    ("reduction braced function tail", "module m\nfn f() -> Int {\n  sum i=5 {\n    i * 2\n  }\n}\n", True),
+    ("max tuple clause", "module m\nfn f() -> Int { max (a,b)=[(1,2)] { a+b } }\n", True),
     ("reduction braced short", "module m\nf n = s := sum i=1..n { t := i * 2 t } s\n", True),
     ("reduction nested", "module m\nfn f() -> Int { return sum i=1..3: sum j=1..3: i * j }\n", True),
     ("reduction in parens binary", "module m\nfn f() -> Int { return (sum i=1..3: i) * 10 }\n", True),
@@ -653,7 +676,7 @@ def lex_sweat(src: str):
             else:
                 while i < n and (src[i].isdigit() or src[i] == "_"):
                     i += 1
-                if i + 1 < n and src[i] == "." and src[i + 1].isdigit():
+                if last_tok_type != "DOT" and i + 1 < n and src[i] == "." and src[i + 1].isdigit():
                     is_float = True
                     i += 1
                     while i < n and (src[i].isdigit() or src[i] == "_"):
@@ -674,7 +697,12 @@ def lex_sweat(src: str):
                 elif suf not in INT_SUFFIXES:
                     raise SyntaxError(f"Bad numeric suffix {suf}")
             col += i - start_i
-            emit("FLOAT" if is_float else "INT", src[start_i:i], start_line, start_col)
+            if last_tok_type == "DOT":
+                if not re.fullmatch(r"0|[1-9][0-9]*", src[start_i:i]):
+                    raise SyntaxError("E0206 expected a plain decimal tuple index")
+                emit("TUPLE_INDEX", src[start_i:i], start_line, start_col)
+            else:
+                emit("FLOAT" if is_float else "INT", src[start_i:i], start_line, start_col)
             continue
         if ch.isalpha() or ch == "_":
             start_line, start_col, start_i = line, col, i
@@ -686,8 +714,12 @@ def lex_sweat(src: str):
             ens_kw = in_ensures and last_tok_type != "DOT"
             if last_tok_type == "AT" and word in REFLECTION_TOKENS:
                 emit(REFLECTION_TOKENS[word], word, start_line, start_col)
-            elif word == "comptime" and re.match(r"\s*(?:if\b|for\b|fn\b|\{|\d|[A-Za-z_][A-Za-z0-9_]*\s*(?:\(|\.))", src[i:]):
+            elif word == "comptime" and re.match(r"\s*(?:if\b|for\b|fn\b|\{|\d|[A-Za-z_][A-Za-z0-9_]*\s*(?:\(|\.)|(?:simd|par)[ \t]+(?:simd[ \t]+)?for\b)", src[i:]):
                 emit("COMPTIME", word, start_line, start_col)
+            elif word == "simd" and re.match(r"[ \t]+for\b", src[i:]):
+                emit("SIMD", word, start_line, start_col)
+            elif word == "par" and re.match(r"[ \t]+(?:simd[ \t]+)?for\b", src[i:]):
+                emit("PAR", word, start_line, start_col)
             elif word == "param" and len(brace_stack) == 1 and re.match(r"\s*[A-Za-z_][A-Za-z0-9_]*\s*:", src[i:]):
                 emit("PARAM", word, start_line, start_col)
             elif ens_kw and word == "result":
@@ -898,7 +930,7 @@ def _is_place_tokens(toks):
     i = 1
     while i < len(toks):
         if toks[i].type == "DOT":
-            if i + 1 >= len(toks) or toks[i + 1].type not in ("IDENT", "IO", "CAPSELF"):
+            if i + 1 >= len(toks) or toks[i + 1].type not in ("IDENT", "IO", "CAPSELF", "TUPLE_INDEX"):
                 return False
             i += 2
         elif toks[i].type == "LSQB":
@@ -1055,11 +1087,119 @@ def _tail_binding_reductions(node, nested=False):
         yield from _tail_binding_reductions(ch, nested)
 
 
+
+def _compound_atom_kind(node):
+    """Classify a derivation that is exactly an `if`/`match` atom.
+
+    Returns "bare" for a plain (optionally `comptime`-prefixed)
+    `if_expr`/`match_expr` (short variants included), "paren" for
+    exactly `(if/match)`, and None for anything else -- in particular
+    any derivation with a postfix/binary/ternary/else-fallback
+    continuation outside the atom.  GAP-13 slots that have both a
+    line-expression alternative and a dedicated compound alternative
+    (let/var/return/fail bindings, expression statements, short
+    bodies) derive the same tokens twice once `if`/`match` are atoms;
+    `valid_parses` prunes the line alternative for the bare form so
+    the compound alternative -- which owns the terminator rules --
+    is the single surviving parse, exactly as the compiler's
+    statement/RHS compound paths own those positions.  Parenthesized
+    and continued forms have no compound dual and are kept.
+    """
+    if isinstance(node, Token):
+        return None
+    if node.data == "_ambig":
+        kinds = [_compound_atom_kind(c) for c in node.children]
+        if kinds and kinds[0] is not None and all(k == kinds[0] for k in kinds):
+            return kinds[0]
+        return None
+    if node.data in ("if_expr", "match_expr", "short_if_expr", "short_match_expr"):
+        return "bare"
+    kids = [c for c in node.children if not isinstance(c, Token)]
+    toks = [c for c in node.children if isinstance(c, Token)]
+    if node.data == "atom":
+        if toks and toks[0].type == "LPAR":
+            if len(kids) == 1 and _compound_atom_kind(kids[0]) in ("bare", "paren"):
+                return "paren"
+            return None
+        if len(kids) == 1 and not toks:
+            return _compound_atom_kind(kids[0])
+        return None
+    if node.data == "prefix":
+        if toks and toks[0].type == "COMPTIME" and len(kids) == 1:
+            return _compound_atom_kind(kids[0])
+        if not toks and len(kids) == 1:
+            return _compound_atom_kind(kids[0])
+        return None
+    if node.data == "postfix":
+        if len(kids) == 1:
+            return _compound_atom_kind(kids[0])
+        return None
+    if len(kids) == 1 and not toks:
+        return _compound_atom_kind(kids[0])
+    return None
+
+
 def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_braced=False,
                  in_short=False, red_tail=None, in_red_body=False):
     """Count line-valid parses, saturating at two to detect ambiguity."""
     if isinstance(node, Token):
         return 1
+    # GAP-13: where a slot has both a line alternative and a compound
+    # alternative, the bare `if`/`match` form belongs to the compound
+    # alternative (see _compound_atom_kind).  Bare-body right-hand
+    # sides follow the compiler: a nested control there is rejected
+    # in both bare and parenthesized shapes.
+    def _rhs_of(_node, *_datas):
+        return next((c for c in _node.children
+                     if not isinstance(c, Token) and c.data in _datas), None)
+    if node.data in ("else_block_expr", "short_else_expr", "safe_else_expr"):
+        _lhs = _rhs_of(node, "cond_expr", "safe_cond_expr", "or_expr", "safe_or_expr")
+        if _lhs is not None and _compound_atom_kind(_lhs) == "bare":
+            return 0
+    if node.data in ("line_expr", "line_expr_no_else_block", "short_line_expr",
+                     "safe_short_line_expr", "safe_line_expr"):
+        _toks = [c for c in node.children if isinstance(c, Token)]
+        if any(t.type == "ELSE" for t in _toks):
+            _lhs = _rhs_of(node, "cond_expr", "safe_cond_expr", "or_expr")
+            if _lhs is not None and _compound_atom_kind(_lhs) == "bare":
+                return 0
+    if node.data in ("let_line", "var_line", "short_binding_line"):
+        _rhs = _rhs_of(node, "line_expr_no_else_block")
+        if _rhs is not None and _compound_atom_kind(_rhs) == "bare":
+            return 0
+    if node.data == "short_binding_expr":
+        _rhs = _rhs_of(node, "short_line_expr")
+        if _rhs is not None and _compound_atom_kind(_rhs) == "bare":
+            return 0
+    if node.data in ("short_return_req", "short_safe_return_req"):
+        _rhs = _rhs_of(node, "short_line_expr")
+        if _rhs is not None and _compound_atom_kind(_rhs) == "bare":
+            return 0
+    if node.data in ("short_req", "short_safe_req"):
+        _toks = [c for c in node.children if isinstance(c, Token)]
+        _rhs = _rhs_of(node, "short_line_expr", "safe_short_line_expr")
+        if _rhs is not None and _compound_atom_kind(_rhs) == "bare":
+            if not _toks or _toks[0].type == "FAIL":
+                return 0
+    if node.data == "stmt":
+        _toks = [c for c in node.children if isinstance(c, Token)]
+        _kids = [c for c in node.children if not isinstance(c, Token)]
+        if _kids and _kids[0].data == "line_expr_no_else_block" \
+                and _compound_atom_kind(_kids[0]) == "bare":
+            if _toks and _toks[0].type in ("RETURN", "FAIL"):
+                return 0
+            if not _toks and not any(k.data == "assign_tail" for k in _kids):
+                return 0
+    if node.data == "bare_assign":
+        _rhs = _rhs_of(node, "bare_expr")
+        if _rhs is not None and _compound_atom_kind(_rhs) in ("bare", "paren"):
+            return 0
+    if node.data == "bare_stmt":
+        _toks = [c for c in node.children if isinstance(c, Token)]
+        if _toks and _toks[0].type == "RETURN":
+            _rhs = _rhs_of(node, "bare_expr")
+            if _rhs is not None and _compound_atom_kind(_rhs) in ("bare", "paren"):
+                return 0
     if node.data == "short_fn_item":
         # Alternatives inside an item cover the same tokens. Include the
         # signature, comments between tokens, and the end of multiline strings.
@@ -1079,6 +1219,25 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         toks = node_tokens(node)
         if not toks or toks[0].value != "by":
             return 0
+    # Contextual `simd for` / `par for` / `par simd for` prefixes: the
+    # exact spelling/order, and one physical line for the prefix tokens
+    # and the following `for` (the lexer emits SIMD/PAR only there).
+    if node.data == "for_prefix":
+        toks = node_tokens(node)
+        if [t.value for t in toks] not in (["simd"], ["par"], ["par", "simd"]):
+            return 0
+        if len({t.line for t in toks}) != 1:
+            return 0
+    if node.data in ("for_expr", "short_for_expr", "short_for_bare_expr"):
+        _pref = next((ch for ch in node.children
+                      if not isinstance(ch, Token) and ch.data == "for_prefix"), None)
+        if _pref is not None:
+            _pt = node_tokens(_pref)
+            _toks = node_tokens(node)
+            if len(_toks) <= len(_pt) or _toks[len(_pt)].type != "FOR":
+                return 0
+            if _toks[len(_pt)].line != _pt[0].line:
+                return 0
     if node.data == "var_elem" and len(node.children) > 1:
         toks = node_tokens(node)
         if len(toks) < 2 or toks[1].type != "LSQB" or toks[0].line != toks[1].line \
@@ -1196,12 +1355,15 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         return 0
     if in_red_body and node.data == "short_block" and not in_short:
         return 0
+    _name_tok = node.children[1] if node.data == "short_init_result" and len(node.children) >= 3 else None
+    if isinstance(_name_tok, Tree) and _name_tok.data == "decl_name" and _name_tok.children:
+        _name_tok = _name_tok.children[0]
     if node.data == "short_init_result" and len(node.children) >= 3 \
-            and isinstance(node.children[1], Token) and node.children[1].type == "IDENT" \
+            and isinstance(_name_tok, Token) and _name_tok.type in ("IDENT", "SCOPE", "DYN", "PKG") \
             and isinstance(node.children[2], Token) and node.children[2].type == "EQ":
         # Untyped named initializer only as `->name=init:` with a
         # lowercase/`_` name; uppercase stays a plain return type.
-        v = node.children[1].value
+        v = _name_tok.value
         if not (v[0].islower() or v[0] == "_"):
             return 0
     if node.data == "colon_body":

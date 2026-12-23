@@ -32,6 +32,11 @@ function budget fails, the human report gives the excess and, if applicable,
 the contribution of the deepest path leaving that function or recursion cycle.
 This can identify a costly call outside the global deepest chain.
 
+On Linux x86-64 the estimate includes temporary space below the compiled
+frame for packed loops (64 bytes) and parallel dispatch (272 bytes).
+Leave extra room for runtime helpers outside the static call graph.
+Parallel workers each have a separate 256 KiB usable stack and a guard page.
+
 When `main` declares `fails`, the native entry point reserves space for the
 result before calling `main`. The `main` root total includes this slot once,
 even for recursive programs. Its size appears as `startup_result_bytes` on

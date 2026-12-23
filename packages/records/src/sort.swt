@@ -6,23 +6,62 @@ use std.fs (file_size, remove_file)
 use std.os (TempDir)
 use std.rt (
   syscall, heap_alloc, heap_free, copy_bytes, load_u8, load_u32, load_u64,
-  store_u8, store_u32, store_u64, mem_find_byte, mem_first_diff, bswap,
-  thread_spawn_raw, thread_join_raw,
-  to_int, to_u32, to_u64, to_usize
+  store_u8, store_u32, store_u64, mem_find_byte, mem_count_byte, mem_first_diff, mem_index_lines, mem_msd_reload, mem_gather_lines, bswap, ctz, wrapping_sub, wrapping_add,
+  thread_spawn_raw, thread_join_raw, ptr_from_int, int_from_ptr,
+  to_int, to_u8, to_u32, to_u64, to_usize
 )
 
 const MERGE_FANIN: USize = 16usize
 const RUN_READ_CAP: USize = 32768usize
-const OUT_BUF_CAP: USize = 131072usize
+const OUT_BUF_CAP: USize = 262144usize
 const MAX_CHUNK_BYTES: USize = 1879048192usize
 
+@cfg(all(target_os = "linux", target_arch = "aarch64"))
+const SYS_MMAP_REC: Int = 222
+@cfg(all(target_os = "linux", not(target_arch = "aarch64")))
+const SYS_MMAP_REC: Int = 9
+@cfg(all(target_os = "linux", target_arch = "aarch64"))
+const SYS_MUNMAP_REC: Int = 215
+@cfg(all(target_os = "linux", not(target_arch = "aarch64")))
+const SYS_MUNMAP_REC: Int = 11
+
+// Read-only file mapping for the single-file prefill fast path. Null
+// on any failure or non-Linux target; callers fall back to read().
+@cfg(target_os = "linux")
+fn mmap_file(fd: Int, len: USize) unsafe io -> RawPtr {
+  let r = syscall(SYS_MMAP_REC, ptr_from_int(0usize), len, 1, 2, fd, 0)
+  if r < 0 && r >= -4095 { return ptr_from_int(0usize) }
+  ptr_from_int(to_usize(r))
+}
+
+@cfg(not(target_os = "linux"))
+fn mmap_file(fd: Int, len: USize) unsafe io -> RawPtr { ptr_from_int(0usize) }
+
+@cfg(target_os = "linux")
+fn unmap_file(ptr: RawPtr, len: USize) unsafe io {
+  let _ = syscall(SYS_MUNMAP_REC, ptr, len)
+}
+
+@cfg(not(target_os = "linux"))
+fn unmap_file(ptr: RawPtr, len: USize) unsafe io {}
+
 @inline(always)
-fn load_prefix(buf: RawPtr, off: USize, len: USize) unsafe -> U64 {
+fn load_prefix(buf: RawPtr, off: USize, len: USize, end: USize) unsafe -> U64 {
   if len == 0usize { return 0u64 }
-  let raw = bswap(load_u64(buf, off))
-  if len >= 8usize { return raw }
-  let shift = to_u64((8usize - len) * 8usize)
-  raw & (0xffffffffffffffffu64 << shift)
+  if off + 8usize <= end {
+    let raw = bswap(load_u64(buf, off))
+    if len >= 8usize { return raw }
+    let shift = to_u64((8usize - len) * 8usize)
+    return raw & (0xffffffffffffffffu64 << shift)
+  }
+  // Near the end of an unpadded buffer (zero-copy mmap): build the
+  // same big-endian word byte by byte, zero padding past `end`.
+  var v = 0u64
+  for i in 0usize..8usize {
+    let b = if i < len && off + i < end { to_u64(load_u8(buf, off + i)) } else { 0u64 }
+    v = (v << 8u64) | b
+  }
+  v
 }
 
 fn cmp_tail(ba: RawPtr, oa: USize, la: USize, bb: RawPtr, ob: USize, lb: USize) unsafe -> Int {
@@ -265,14 +304,14 @@ fn worker_count(count: USize, threads: USize, ref cfg: SortConfig) -> USize {
 }
 
 fn split_workers(buf: RawPtr, recs: RawPtr, lo: USize, mid: USize, hi: USize,
-                 depth: USize, ref cfg: SortConfig, workers: USize) unsafe io -> Bool {
+  depth: USize, ref cfg: SortConfig, workers: USize) unsafe io -> Bool {
   let span = hi + 1usize - lo
   let left = mid + 1usize - lo
   let jobs = (workers * left + span / 2usize) / span
   if jobs == 0usize || jobs == workers { return false }
   let job = thread_spawn_raw(fn() io -> Int {
-    unsafe { sort_partition(buf, recs, lo, mid, depth, cfg, jobs) }
-    0
+      unsafe { sort_partition(buf, recs, lo, mid, depth, cfg, jobs) }
+      0
   })
   sort_partition(buf, recs, mid + 1usize, hi, depth, cfg, workers - jobs)
   let _ = thread_join_raw(job)
@@ -348,7 +387,7 @@ fn bucket(p: U64, shift: U64, mask: USize) -> USize {
   (to_usize(p >> shift) & (BINS - 1usize)) ^ mask
 }
 
-fn sort_bins(buf: RawPtr, recs: RawPtr, ref ends: [USize; BINS], first: USize, last: USize, ref cfg: SortConfig, budget: USize, refine: Bool) unsafe io {
+fn sort_bins(buf: RawPtr, recs: RawPtr, ref ends: [USize; BINS], first: USize, last: USize, ref cfg: SortConfig, budget: USize, refine: Bool, buf_end: USize) unsafe io {
   var lo = if first == 0usize { 0usize } else { ends[first - 1usize] }
   for b in first..last {
     let hi = ends[b]
@@ -358,18 +397,18 @@ fn sort_bins(buf: RawPtr, recs: RawPtr, ref ends: [USize; BINS], first: USize, l
       if budget > 1usize && n >= 2usize * ROWS_PER_WORKER {
         // Only the outer pass may subdivide a large bucket. Put back
         // any local prefix so the parent's keys are valid for -u.
-        let (first_row, last_row, width) = sort_block(buf, rows, n, cfg, budget, false)
+        let (first_row, last_row, width, _used) = sort_block(buf, rows, n, cfg, budget, false, false, buf_end, false, 0usize, 0usize)
         if width > 0usize {
           for i in first_row..last_row {
             let off = rec_off(rows, i) - width
             let len = rec_len(rows, i) + width
-            rec_set(rows, i, load_prefix(buf, off, len), to_u32(off), to_u32(len))
+            rec_set(rows, i, load_prefix(buf, off, len, buf_end), to_u32(off), to_u32(len))
           }
         }
       } else if refine && n >= RADIX_MIN {
         // A large bucket can use one more radix pass on this worker.
         // Disable further refinement just as in the parallel branch.
-        sort_range(buf, rows, n, cfg, 1usize, false)
+        sort_range(buf, rows, n, cfg, 1usize, false, buf_end)
       } else if n < 32usize || !ordered_chunk(buf, rows, n, cfg) {
         sort_recs(buf, rows, n, cfg, 1usize)
       }
@@ -378,7 +417,7 @@ fn sort_bins(buf: RawPtr, recs: RawPtr, ref ends: [USize; BINS], first: USize, l
   }
 }
 
-fn sort_buckets(buf: RawPtr, recs: RawPtr, count: USize, shift: U64, ref cfg: SortConfig, parts: USize, refine: Bool) unsafe io {
+fn sort_buckets(buf: RawPtr, recs: RawPtr, count: USize, shift: U64, ref cfg: SortConfig, parts: USize, refine: Bool, buf_end: USize) unsafe io {
   let mask = if cfg.desc { BINS - 1usize } else { 0usize }
   var next = [0usize; BINS]
   var end = [0usize; BINS]
@@ -434,19 +473,19 @@ fn sort_buckets(buf: RawPtr, recs: RawPtr, count: USize, shift: U64, ref cfg: So
     let last = start
     let budget = if refine { k - assigned } else { 1usize }
     jobs[pending] = thread_spawn_raw(fn() io -> Int {
-      unsafe { sort_bins(buf, recs, end, first, last, cfg, budget, refine) }
-      0
+        unsafe { sort_bins(buf, recs, end, first, last, cfg, budget, refine, buf_end) }
+        0
     })
     lower = end[last - 1usize]
     assigned = k
     pending += 1usize
   }
   let rest = if refine { parts - assigned } else { 1usize }
-  sort_bins(buf, recs, end, start, BINS, cfg, rest, refine)
+  sort_bins(buf, recs, end, start, BINS, cfg, rest, refine, buf_end)
   for k in 0usize..pending { let _ = thread_join_raw(jobs[k]) }
 }
 
-fn sort_range(buf: RawPtr, recs: RawPtr, count: USize, ref cfg: SortConfig, threads: USize, refine: Bool) unsafe io {
+fn sort_range(buf: RawPtr, recs: RawPtr, count: USize, ref cfg: SortConfig, threads: USize, refine: Bool, buf_end: USize) unsafe io {
   if count >= RADIX_MIN {
     let first = rec_p(recs, 0usize)
     var bits = 0u64
@@ -458,7 +497,7 @@ fn sort_range(buf: RawPtr, recs: RawPtr, count: USize, ref cfg: SortConfig, thre
         shift += 1u64
       }
       let parts = worker_count(count, threads, cfg)
-      sort_buckets(buf, recs, count, shift, cfg, parts, refine)
+      sort_buckets(buf, recs, count, shift, cfg, parts, refine, buf_end)
       return
     }
     // Removing a prefix can leave a whole range of identical suffixes.
@@ -470,7 +509,7 @@ fn sort_range(buf: RawPtr, recs: RawPtr, count: USize, ref cfg: SortConfig, thre
 // A small sample only proposes a prefix. Each row is compared against the
 // actual bytes before changing its descriptor. Shorter prefixes and outliers
 // remain in the two outside ranges, in the requested ordering.
-fn prefix_block(buf: RawPtr, recs: RawPtr, count: USize, desc: Bool) unsafe -> (USize, USize, USize) {
+fn prefix_block(buf: RawPtr, recs: RawPtr, count: USize, desc: Bool, buf_end: USize) unsafe -> (USize, USize, USize) {
   var sample = 0usize
   var votes = 0usize
   for k in 0usize..16usize {
@@ -516,7 +555,7 @@ fn prefix_block(buf: RawPtr, recs: RawPtr, count: USize, desc: Bool) unsafe -> (
     let key = rec_p(recs, i)
     let edges = key == prefix && len >= width && load_u64(buf, off + width - 8usize) == tail
     if edges && (middle == 0usize || mem_first_diff(ptr_off(buf, off + offset), anchor, middle) == middle) {
-      rec_set(recs, i, load_prefix(buf, off + width, len - width), to_u32(off + width), to_u32(len - width))
+      rec_set(recs, i, load_prefix(buf, off + width, len - width, buf_end), to_u32(off + width), to_u32(len - width))
     } else if (key < prefix || (key == prefix && cmp_tail(buf, off, len, buf, start, width) < 0)) != desc {
       rec_swap!(recs, i, left)
       left += 1usize
@@ -530,22 +569,2142 @@ fn prefix_block(buf: RawPtr, recs: RawPtr, count: USize, desc: Bool) unsafe -> (
   (left, right, width)
 }
 
-fn sort_block(buf: RawPtr, recs: RawPtr, count: USize, ref cfg: SortConfig, threads: USize, refine: Bool) unsafe io -> (USize, USize, USize) {
-  if ordered_chunk(buf, recs, count, cfg) { return (0usize, count, 0usize) }
+// Compare record suffixes starting at `from` (bytes before it are
+// known equal); remaining-length order breaks prefix ties.
+fn cmp_span_from(buf: RawPtr, a: U64, b: U64, start_at: USize) unsafe -> Int {
+  let oa = span_off(a)
+  let ob = span_off(b)
+  let la = span_len(a)
+  let lb = span_len(b)
+  if la >= start_at + 8usize && lb >= start_at + 8usize {
+    let sa = oa + start_at
+    let sb = ob + start_at
+    let wa = load_u64(buf, sa)
+    let wb = load_u64(buf, sb)
+    if wa != wb { return if bswap(wa) < bswap(wb) { -1 } else { 1 } }
+    if la >= start_at + 16usize && lb >= start_at + 16usize {
+      let wa2 = load_u64(buf, sa + 8usize)
+      let wb2 = load_u64(buf, sb + 8usize)
+      if wa2 != wb2 { return if bswap(wa2) < bswap(wb2) { -1 } else { 1 } }
+      let rem_a = la - start_at - 16usize
+      let rem_b = lb - start_at - 16usize
+      let m = if rem_a < rem_b { rem_a } else { rem_b }
+      let d = mem_first_diff(ptr_off(buf, sa + 16usize), ptr_off(buf, sb + 16usize), m)
+      if d < m {
+        if load_u8(buf, sa + 16usize + d) < load_u8(buf, sb + 16usize + d) { return -1 }
+        return 1
+      }
+      if la < lb { return -1 }
+      if la > lb { return 1 }
+      return 0
+    }
+    let rem_a = la - start_at - 8usize
+    let rem_b = lb - start_at - 8usize
+    let m = if rem_a < rem_b { rem_a } else { rem_b }
+    let d = mem_first_diff(ptr_off(buf, sa + 8usize), ptr_off(buf, sb + 8usize), m)
+    if d < m {
+      if load_u8(buf, sa + 8usize + d) < load_u8(buf, sb + 8usize + d) { return -1 }
+      return 1
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+  }
+  let ca = to_int(la) - to_int(start_at)
+  let cb = to_int(lb) - to_int(start_at)
+  let sa = oa + (if la > start_at { start_at } else { la })
+  let sb = ob + (if lb > start_at { start_at } else { lb })
+  let ra = if ca > 0 { ca } else { 0 }
+  let rb = if cb > 0 { cb } else { 0 }
+  let m = if ra < rb { to_usize(ra) } else { to_usize(rb) }
+  let d = mem_first_diff(ptr_off(buf, sa), ptr_off(buf, sb), m)
+  if d < m {
+    if load_u8(buf, sa + d) < load_u8(buf, sb + d) { return -1 }
+    return 1
+  }
+  ca - cb
+}
+
+fn rec_cmp_two(buf: RawPtr, recs: RawPtr, a: USize, b: USize, win_base: USize) unsafe -> Int {
+  let pa = rec_p(recs, a)
+  let pb = rec_p(recs, b)
+  if pa != pb { return if pa < pb { -1 } else { 1 } }
+  cmp_span_from(buf, rec_span(recs, a), rec_span(recs, b), win_base + 8usize)
+}
+
+fn rec_cmp_pivot(buf: RawPtr, recs: RawPtr, idx: USize, pp: U64, ps: U64, win_base: USize) unsafe -> Int {
+  let p = rec_p(recs, idx)
+  if p != pp { return if p < pp { -1 } else { 1 } }
+  cmp_span_from(buf, rec_span(recs, idx), ps, win_base + 8usize)
+}
+
+fn qsort_rec(buf: RawPtr, recs: RawPtr, lo: USize, hi: USize, win_base: USize, desc: Bool, lim: USize) unsafe {
+  var lo2 = lo
+  var hi2 = hi
+  var lim2 = lim
+  while hi2 - lo2 > 24usize {
+    if lim2 == 0usize { insertion_msd_shell(buf, recs, lo2, hi2, win_base, desc); return }
+    lim2 -= 1usize
+    let mid = lo2 + (hi2 - lo2) / 2usize
+    var mi = mid
+    if rec_cmp_two(buf, recs, lo2, mid, win_base) <= 0 && rec_cmp_two(buf, recs, mid, hi2 - 1usize, win_base) <= 0 {
+      mi = mid
+    } else if rec_cmp_two(buf, recs, mid, lo2, win_base) <= 0 && rec_cmp_two(buf, recs, lo2, hi2 - 1usize, win_base) <= 0 {
+      mi = lo2
+    } else {
+      mi = hi2 - 1usize
+    }
+    let pp = rec_p(recs, mi)
+    let ps = rec_span(recs, mi)
+    var lt: Int = to_int(lo2)
+    var ii: Int = to_int(lo2)
+    var gt: Int = to_int(hi2) - 1
+    while ii <= gt {
+      var c = rec_cmp_pivot(buf, recs, to_usize(ii), pp, ps, win_base)
+      if desc { c = 0 - c }
+      if c < 0 {
+        rec_swap!(recs, to_usize(ii), to_usize(lt))
+        lt += 1
+        ii += 1
+      } else if c > 0 {
+        rec_swap!(recs, to_usize(ii), to_usize(gt))
+        gt -= 1
+      } else {
+        ii += 1
+      }
+    }
+    let left_hi = to_usize(lt)
+    let right_lo = to_usize(gt + 1)
+    if left_hi - lo2 < hi2 - right_lo {
+      qsort_rec(buf, recs, lo2, left_hi, win_base, desc, lim2)
+      lo2 = right_lo
+    } else {
+      qsort_rec(buf, recs, right_lo, hi2, win_base, desc, lim2)
+      hi2 = left_hi
+    }
+  }
+  insertion_msd_shell(buf, recs, lo2, hi2, win_base, desc)
+}
+
+fn insertion_msd(buf: RawPtr, recs: RawPtr, lo: USize, hi: USize, win_base: USize, desc: Bool) unsafe {
+  if hi - lo > 24usize {
+    qsort_rec(buf, recs, lo, hi, win_base, desc, 32usize)
+  } else {
+    insertion_msd_shell(buf, recs, lo, hi, win_base, desc)
+  }
+}
+
+// Tight 3-parameter insertion sort by cached u64 rec_p only (byte
+// offsets, zero shifts/multiplies/suffix-compares in the hot loop).
+// Returns true iff any equal rec_p keys exist (requiring tie fixup).
+fn sort_key_only_asc(recs: RawPtr, lo_b: USize, hi_b: USize) unsafe -> Bool {
+  var has_tie = false
+  var i = wrapping_add(lo_b, 16usize)
+  while i < hi_b {
+    let kp = load_u64(recs, i)
+    let ks = load_u64(recs, i + 8usize)
+    var j = i
+    while j > lo_b {
+      let pp = load_u64(recs, j - 16usize)
+      if pp <= kp {
+        if pp == kp { has_tie = true }
+        break
+      }
+      store_u64(recs, j, pp)
+      store_u64(recs, j + 8usize, load_u64(recs, j - 8usize))
+      j = wrapping_sub(j, 16usize)
+    }
+    store_u64(recs, j, kp)
+    store_u64(recs, j + 8usize, ks)
+    i = wrapping_add(i, 16usize)
+  }
+  has_tie
+}
+
+fn sort_key_only_desc(recs: RawPtr, lo_b: USize, hi_b: USize) unsafe -> Bool {
+  var has_tie = false
+  var i = wrapping_add(lo_b, 16usize)
+  while i < hi_b {
+    let kp = load_u64(recs, i)
+    let ks = load_u64(recs, i + 8usize)
+    var j = i
+    while j > lo_b {
+      let pp = load_u64(recs, j - 16usize)
+      if pp >= kp {
+        if pp == kp { has_tie = true }
+        break
+      }
+      store_u64(recs, j, pp)
+      store_u64(recs, j + 8usize, load_u64(recs, j - 8usize))
+      j = wrapping_sub(j, 16usize)
+    }
+    store_u64(recs, j, kp)
+    store_u64(recs, j + 8usize, ks)
+    i = wrapping_add(i, 16usize)
+  }
+  has_tie
+}
+
+// Insertion sort reading from `src[lo_b..hi_b)` and writing directly
+// into `dst[lo_b..hi_b)` by cached u64 rec_p (eliminates follow-up memcpy).
+fn sort_key_copy_asc(src: RawPtr, dst: RawPtr, lo_b: USize, hi_b: USize) unsafe -> Bool {
+  var has_tie = false
+  store_u64(dst, lo_b, load_u64(src, lo_b))
+  store_u64(dst, lo_b + 8usize, load_u64(src, lo_b + 8usize))
+  var i = wrapping_add(lo_b, 16usize)
+  while i < hi_b {
+    let kp = load_u64(src, i)
+    let ks = load_u64(src, i + 8usize)
+    var j = i
+    while j > lo_b {
+      let pp = load_u64(dst, j - 16usize)
+      if pp <= kp {
+        if pp == kp { has_tie = true }
+        break
+      }
+      store_u64(dst, j, pp)
+      store_u64(dst, j + 8usize, load_u64(dst, j - 8usize))
+      j = wrapping_sub(j, 16usize)
+    }
+    store_u64(dst, j, kp)
+    store_u64(dst, j + 8usize, ks)
+    i = wrapping_add(i, 16usize)
+  }
+  has_tie
+}
+
+fn sort_key_copy_desc(src: RawPtr, dst: RawPtr, lo_b: USize, hi_b: USize) unsafe -> Bool {
+  var has_tie = false
+  store_u64(dst, lo_b, load_u64(src, lo_b))
+  store_u64(dst, lo_b + 8usize, load_u64(src, lo_b + 8usize))
+  var i = wrapping_add(lo_b, 16usize)
+  while i < hi_b {
+    let kp = load_u64(src, i)
+    let ks = load_u64(src, i + 8usize)
+    var j = i
+    while j > lo_b {
+      let pp = load_u64(dst, j - 16usize)
+      if pp >= kp {
+        if pp == kp { has_tie = true }
+        break
+      }
+      store_u64(dst, j, pp)
+      store_u64(dst, j + 8usize, load_u64(dst, j - 8usize))
+      j = wrapping_sub(j, 16usize)
+    }
+    store_u64(dst, j, kp)
+    store_u64(dst, j + 8usize, ks)
+    i = wrapping_add(i, 16usize)
+  }
+  has_tie
+}
+
+fn fix_key_ties(buf: RawPtr, recs: RawPtr, lo: USize, hi: USize, suffix_at: USize, desc: Bool) unsafe {
+  var i = lo
+  while i + 1usize < hi {
+    let kp = rec_p(recs, i)
+    var j = i + 1usize
+    while j < hi && rec_p(recs, j) == kp { j += 1usize }
+    if j - i > 1usize {
+      for a in i + 1usize..j {
+        let aspan = rec_span(recs, a)
+        var b = a
+        while b > i {
+          let pspan = rec_span(recs, b - 1usize)
+          let c = cmp_span_from(buf, pspan, aspan, suffix_at)
+          if (if desc { c >= 0 } else { c <= 0 }) { break }
+          store_u64(recs, b * 16usize + 8usize, pspan)
+          b -= 1usize
+        }
+        store_u64(recs, b * 16usize + 8usize, aspan)
+      }
+    }
+    i = j
+  }
+}
+
+// Insertion sort for MSD leaves. rec_p holds the 8 bytes starting at
+// the depth window base, so unequal cached words decide the order
+// in registers; equal words fall through to a suffix compare.
+fn insertion_msd_shell(buf: RawPtr, recs: RawPtr, lo: USize, hi: USize, win_base: USize, desc: Bool) unsafe {
+  let n = hi - lo
+  if n <= 1usize { return }
+  if n <= 24usize {
+    let has_tie = if desc {
+      sort_key_only_desc(recs, lo * 16usize, hi * 16usize)
+    } else {
+      sort_key_only_asc(recs, lo * 16usize, hi * 16usize)
+    }
+    if has_tie { fix_key_ties(buf, recs, lo, hi, win_base + 8usize, desc) }
+    return
+  }
+  let base = win_base
+  if desc {
+    var gap = n / 3usize + 1usize
+    while gap >= 1usize {
+      for i in lo + gap..hi {
+        let key_p = rec_p(recs, i)
+        let key_s = rec_span(recs, i)
+        var j = i
+        while j >= lo + gap {
+          let prev_p = rec_p(recs, j - gap)
+          let prev_s = rec_span(recs, j - gap)
+          var c = 0
+          if prev_p != key_p {
+            c = if prev_p < key_p { -1 } else { 1 }
+          } else {
+            c = cmp_span_from(buf, prev_s, key_s, base + 8usize)
+          }
+          if c >= 0 { break }
+          rec_write!(recs, j * 16usize, prev_p, prev_s)
+          j -= gap
+        }
+        rec_write!(recs, j * 16usize, key_p, key_s)
+      }
+      if gap <= 1usize { break }
+      gap /= 3usize
+      if gap < 1usize { gap = 1usize }
+    }
+    return
+  }
+  if n <= 16usize {
+    for i in lo + 1usize..hi {
+      let key_p = rec_p(recs, i)
+      let key_s = rec_span(recs, i)
+      var j = i
+      while j > lo {
+        let prev_p = rec_p(recs, j - 1usize)
+        let prev_s = rec_span(recs, j - 1usize)
+        var c = 0
+        if prev_p != key_p {
+          c = if prev_p < key_p { -1 } else { 1 }
+        } else {
+          c = cmp_span_from(buf, prev_s, key_s, base + 8usize)
+        }
+        if c <= 0 { break }
+        rec_write!(recs, j * 16usize, prev_p, prev_s)
+        j -= 1usize
+      }
+      rec_write!(recs, j * 16usize, key_p, key_s)
+    }
+    return
+  }
+  var gap = n / 3usize + 1usize
+  while gap >= 1usize {
+    for i in lo + gap..hi {
+      let key_p = rec_p(recs, i)
+      let key_s = rec_span(recs, i)
+      var j = i
+      while j >= lo + gap {
+        let prev_p = rec_p(recs, j - gap)
+        let prev_s = rec_span(recs, j - gap)
+        var c = 0
+        if prev_p != key_p {
+          c = if prev_p < key_p { -1 } else { 1 }
+        } else {
+          c = cmp_span_from(buf, prev_s, key_s, base + 8usize)
+        }
+        if c <= 0 { break }
+        rec_write!(recs, j * 16usize, prev_p, prev_s)
+        j -= gap
+      }
+      rec_write!(recs, j * 16usize, key_p, key_s)
+    }
+    if gap <= 1usize { break }
+    gap /= 3usize
+    if gap < 1usize { gap = 1usize }
+  }
+}
+
+// MSD hot loops over a descriptor range [base, base+end_off):
+// byte-stepping offsets, raw u32 counter access, no desc logic
+// (callers reverse bucket order). src/dst are pre-offset by the
+// caller so positions stay relative.
+fn msd_hist(src: RawPtr, end_off: USize, cnt: RawPtr, shift: U64, depth: USize) unsafe {
+  let sh = shift & 63u64
+  var off = 0usize
+  while off < end_off {
+    let span = load_u64(src, off + 8usize)
+    let len = to_usize(span >> 32u64)
+    if len <= depth {
+      let c0 = load_u32(cnt, 0usize)
+      store_u32(cnt, 0usize, wrapping_add(c0, 1u32))
+    } else {
+      let d_off = (to_usize((load_u64(src, off) >> sh) & 0xffu64) + 1usize) << 2usize
+      let c = load_u32(cnt, d_off)
+      store_u32(cnt, d_off, wrapping_add(c, 1u32))
+    }
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn msd_hist_full(src: RawPtr, end_off: USize, cnt: RawPtr, shift: U64) unsafe {
+  let sh = shift & 63u64
+  var off = 0usize
+  while off < end_off {
+    let d_off = (to_usize((load_u64(src, off) >> sh) & 0xffu64) + 1usize) << 2usize
+    let c = load_u32(cnt, d_off)
+    store_u32(cnt, d_off, wrapping_add(c, 1u32))
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn msd_scatter(src: RawPtr, dst: RawPtr, end_off: USize, pos: RawPtr, shift: U64, depth: USize) unsafe {
+  let sh = shift & 63u64
+  var off = 0usize
+  while off < end_off {
+    let p = load_u64(src, off)
+    let span = load_u64(src, off + 8usize)
+    let len = to_usize(span >> 32u64)
+    let b_off = (if len <= depth { 0usize } else { to_usize((p >> sh) & 0xffu64) + 1usize }) << 2usize
+    let at32 = load_u32(pos, b_off)
+    store_u32(pos, b_off, wrapping_add(at32, 1u32))
+    let dst_off = to_usize(at32) << 4usize
+    store_u64(dst, dst_off, p)
+    store_u64(dst, dst_off + 8usize, span)
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn msd_scatter_full(src: RawPtr, dst: RawPtr, end_off: USize, pos: RawPtr, shift: U64) unsafe {
+  let sh = shift & 63u64
+  var off = 0usize
+  while off < end_off {
+    let p = load_u64(src, off)
+    let span = load_u64(src, off + 8usize)
+    let b_off = (to_usize((p >> sh) & 0xffu64) + 1usize) << 2usize
+    let at32 = load_u32(pos, b_off)
+    store_u32(pos, b_off, wrapping_add(at32, 1u32))
+    let dst_off = to_usize(at32) << 4usize
+    store_u64(dst, dst_off, p)
+    store_u64(dst, dst_off + 8usize, span)
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn zero_cnt16(cnt16: RawPtr) unsafe {
+  var zi = 0usize
+  while zi < 262144usize {
+    store_u64(cnt16, zi, 0u64)
+    zi = wrapping_add(zi, 8usize)
+  }
+}
+
+fn sort_u32_used(arr: RawPtr, n: USize, desc: Bool) unsafe {
+  if n < 2usize { return }
+  let end_b = n << 2usize
+  if n <= 40usize {
+    var i = 4usize
+    if !desc {
+      while i < end_b {
+        let key = load_u32(arr, i)
+        var j = i
+        while j > 0usize {
+          let prev = load_u32(arr, j - 4usize)
+          if prev <= key { break }
+          store_u32(arr, j, prev)
+          j = wrapping_sub(j, 4usize)
+        }
+        store_u32(arr, j, key)
+        i = wrapping_add(i, 4usize)
+      }
+    } else {
+      while i < end_b {
+        let key = load_u32(arr, i)
+        var j = i
+        while j > 0usize {
+          let prev = load_u32(arr, j - 4usize)
+          if prev >= key { break }
+          store_u32(arr, j, prev)
+          j = wrapping_sub(j, 4usize)
+        }
+        store_u32(arr, j, key)
+        i = wrapping_add(i, 4usize)
+      }
+    }
+    return
+  }
+  var gap = n / 3usize + 1usize
+  while gap >= 1usize {
+    let gap_b = gap << 2usize
+    var i = gap_b
+    while i < end_b {
+      let key = load_u32(arr, i)
+      var j = i
+      if desc {
+        while j >= gap_b {
+          let prev = load_u32(arr, j - gap_b)
+          if prev >= key { break }
+          store_u32(arr, j, prev)
+          j -= gap_b
+        }
+      } else {
+        while j >= gap_b {
+          let prev = load_u32(arr, j - gap_b)
+          if prev <= key { break }
+          store_u32(arr, j, prev)
+          j -= gap_b
+        }
+      }
+      store_u32(arr, j, key)
+      i = wrapping_add(i, 4usize)
+    }
+    if gap <= 1usize { break }
+    gap /= 3usize
+    if gap < 1usize { gap = 1usize }
+  }
+}
+
+fn msd_hist16_sparse(src: RawPtr, end_off: USize, cnt16: RawPtr, used: RawPtr, cap: USize, shift: U64) unsafe -> USize {
+  let sh = shift & 63u64
+  var nu = 0usize
+  var off = 0usize
+  while off < end_off {
+    let d = to_usize((load_u64(src, off) >> sh) & 0xffffu64)
+    let d_off = d << 2usize
+    let c = load_u32(cnt16, d_off)
+    if c == 0u32 {
+      if nu >= cap { return cap + 1usize }
+      store_u32(used, nu << 2usize, to_u32(d))
+      nu = wrapping_add(nu, 1usize)
+    }
+    store_u32(cnt16, d_off, wrapping_add(c, 1u32))
+    off = wrapping_add(off, 16usize)
+  }
+  nu
+}
+
+fn msd_scatter16_full(src: RawPtr, dst: RawPtr, end_off: USize, pos16: RawPtr, shift: U64) unsafe {
+  let sh = shift & 63u64
+  var off = 0usize
+  while off < end_off {
+    let p = load_u64(src, off)
+    let span = load_u64(src, off + 8usize)
+    let d_off = to_usize((p >> sh) & 0xffffu64) << 2usize
+    let at32 = load_u32(pos16, d_off)
+    store_u32(pos16, d_off, wrapping_add(at32, 1u32))
+    let dst_off = to_usize(at32) << 4usize
+    store_u64(dst, dst_off, p)
+    store_u64(dst, dst_off + 8usize, span)
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn clear_cnt16_used(cnt16: RawPtr, used: RawPtr, nu: USize) unsafe {
+  var i = 0usize
+  let end_b = nu << 2usize
+  while i < end_b {
+    let d_off = to_usize(load_u32(used, i)) << 2usize
+    store_u32(cnt16, d_off, 0u32)
+    i = wrapping_add(i, 4usize)
+  }
+}
+
+@inline(always)
+fn diff16_inline(buf: RawPtr, p0: USize, p1: USize, lim: USize) unsafe -> USize {
+  let x0 = load_u64(buf, p0) ^ load_u64(buf, p1)
+  if x0 != 0u64 {
+    let d0 = to_usize(ctz(x0) >> 3u64)
+    return if d0 < lim { d0 } else { lim }
+  }
+  if lim <= 8usize { return lim }
+  let x1 = load_u64(buf, p0 + 8usize) ^ load_u64(buf, p1 + 8usize)
+  if x1 != 0u64 {
+    let d1 = 8usize + to_usize(ctz(x1) >> 3u64)
+    return if d1 < lim { d1 } else { lim }
+  }
+  lim
+}
+
+// 5-parameter verify+reload loops (all args in registers, zero stack args).
+// meta = [depth, j_off1_or_mask, target, buf_end]
+fn msd_jump_loop_lt8(buf: RawPtr, src_lo: RawPtr, end_off: USize, ref0: U64, meta: RawPtr) unsafe -> USize {
+  let depth = load_u64(meta, 0usize)
+  let mask = load_u64(meta, 8usize)
+  let target = to_usize(load_u64(meta, 16usize))
+  let buf_end = to_usize(load_u64(meta, 24usize))
+  let d_u = to_usize(depth)
+  let need = target + 8usize
+  let safe_lim = buf_end - 8usize
+  var off = 0usize
+  while off < end_off {
+    let span = load_u64(src_lo, off + 8usize)
+    let o = to_usize(span & 0xffffffffu64)
+    let len = to_usize(span >> 32u64)
+    let at = o + d_u
+    if len < target || at > safe_lim || (load_u64(buf, at) & mask) != ref0 {
+      return off + 1usize
+    }
+    let at_t = o + target
+    let k = if len >= need && at_t <= safe_lim {
+      bswap(load_u64(buf, at_t))
+    } else {
+      load_prefix(buf, at_t, len - target, buf_end)
+    }
+    store_u64(src_lo, off, k)
+    off = wrapping_add(off, 16usize)
+  }
+  0usize
+}
+
+fn msd_jump_loop_ge8(buf: RawPtr, src_lo: RawPtr, end_off: USize, ref0: U64, meta: RawPtr) unsafe -> USize {
+  let d_u = to_usize(load_u64(meta, 0usize))
+  let j_off1 = to_usize(load_u64(meta, 8usize))
+  let target = to_usize(load_u64(meta, 16usize))
+  let buf_end = to_usize(load_u64(meta, 24usize))
+  let ref1 = load_u64(meta, 32usize)
+  let need = target + 8usize
+  let safe_lim = buf_end - 8usize
+  var off = 0usize
+  while off < end_off {
+    let span = load_u64(src_lo, off + 8usize)
+    let o = to_usize(span & 0xffffffffu64)
+    let len = to_usize(span >> 32u64)
+    let at_t = o + target
+    if len >= need && at_t <= safe_lim {
+      let at = o + d_u
+      if load_u64(buf, at) != ref0 || load_u64(buf, at + j_off1) != ref1 {
+        return off + 1usize
+      }
+      store_u64(src_lo, off, bswap(load_u64(buf, at_t)))
+    } else {
+      let at = o + d_u
+      if len < target || at + j_off1 > safe_lim || load_u64(buf, at) != ref0 || load_u64(buf, at + j_off1) != ref1 {
+        return off + 1usize
+      }
+      store_u64(src_lo, off, load_prefix(buf, at_t, len - target, buf_end))
+    }
+    off = wrapping_add(off, 16usize)
+  }
+  0usize
+}
+
+// Sample 4 spread records inline (zero mem_first_diff calls) to find
+// a shared 4..16 byte prefix; verify all records and reload rec_p at
+// depth + jump in one 5-param register loop. Shrinks jump once on mismatch.
+fn msd_try_prefix_jump(buf: RawPtr, src: RawPtr, lo: USize, hi: USize, depth: USize, buf_end: USize) unsafe -> USize {
+  let n = hi - lo
+  if n < 4usize || buf_end < 16usize { return 0usize }
+  let safe_lim = buf_end - 8usize
+  let safe16 = buf_end - 16usize
+  let src_lo = ptr_off(src, lo * 16usize)
+  let len_b = n * 16usize
+  let sp0 = load_u64(src_lo, 8usize)
+  let o0 = to_usize(sp0 & 0xffffffffu64)
+  let l0 = to_usize(sp0 >> 32u64)
+  if l0 < depth + 4usize || o0 + depth > safe16 { return 0usize }
+  var jump = l0 - depth
+  if jump > 16usize { jump = 16usize }
+  let p0 = o0 + depth
+  // 4 spread samples: 1/3, 2/3, last, plus 1/2
+  let idxs: [USize; 4] = [n / 3usize, (n * 2usize) / 3usize, n >> 1usize, n - 1usize]
+  var si = 0usize
+  while si < 4usize && jump >= 4usize {
+    let sps = load_u64(src_lo, idxs[si] * 16usize + 8usize)
+    let os = to_usize(sps & 0xffffffffu64)
+    let ls = to_usize(sps >> 32u64)
+    if ls < depth + 4usize || os + depth > safe16 { return 0usize }
+    var lim_s = ls - depth
+    if jump < lim_s { lim_s = jump }
+    jump = diff16_inline(buf, p0, os + depth, lim_s)
+    si += 1usize
+  }
+  var meta: [U64; 5] = [to_u64(depth), 0u64, 0u64, to_u64(buf_end), 0u64]
+  let meta_p = addr_of(meta[0usize])
+  var tries = 0usize
+  while jump >= 4usize && tries < 2usize {
+    tries += 1usize
+    let target = depth + jump
+    meta[2usize] = to_u64(target)
+    if jump >= 8usize {
+      let j_off1 = jump - 8usize
+      if p0 + j_off1 > safe_lim { return 0usize }
+      let ref0 = load_u64(buf, p0)
+      meta[1usize] = to_u64(j_off1)
+      meta[4usize] = load_u64(buf, p0 + j_off1)
+      let fail_p1 = msd_jump_loop_ge8(buf, src_lo, len_b, ref0, meta_p)
+      if fail_p1 == 0usize { return target }
+      let spb = load_u64(src_lo, (fail_p1 - 1usize) + 8usize)
+      let bad_o = to_usize(spb & 0xffffffffu64)
+      let bad_l = to_usize(spb >> 32u64)
+      if bad_l < depth + 4usize || bad_o + depth > safe16 { return 0usize }
+      var mlim = bad_l - depth
+      if jump < mlim { mlim = jump }
+      jump = diff16_inline(buf, p0, bad_o + depth, mlim)
+      continue
+    }
+    if p0 > safe_lim { return 0usize }
+    let mask = (1u64 << to_u64(jump << 3usize)) - 1u64
+    let ref0 = load_u64(buf, p0) & mask
+    meta[1usize] = mask
+    let fail_p1 = msd_jump_loop_lt8(buf, src_lo, len_b, ref0, meta_p)
+    if fail_p1 == 0usize { return target }
+    let spb = load_u64(src_lo, (fail_p1 - 1usize) + 8usize)
+    let bad_o = to_usize(spb & 0xffffffffu64)
+    let bad_l = to_usize(spb >> 32u64)
+    if bad_l < depth + 4usize || bad_o + depth > safe16 { return 0usize }
+    var mlim = bad_l - depth
+    if jump < mlim { mlim = jump }
+    jump = diff16_inline(buf, p0, bad_o + depth, mlim)
+  }
+  0usize
+}
+
+// Reload rec_p starting at `depth`, jumping past any verified shared
+// prefix (4..16 bytes) or all-identical 8-byte words so the reloaded
+// 8-byte window starts right at the first differing byte.
+// Returns (new_win_base, diff, min_len, sorted_p).
+fn msd_reload_scan(buf: RawPtr, src: RawPtr, lo: USize, hi: USize, depth0: USize, buf_end: USize, desc: Bool, allow_jump: Bool) unsafe -> (USize, U64, USize, Bool) {
+  var depth = depth0
+  let base_off = lo * 16usize
+  let end_off = hi * 16usize
+  let last_off = end_off - 16usize
+  let safe_lim = if buf_end >= 8usize { buf_end - 8usize } else { 0usize }
+  loop {
+    var jumped = false
+    if allow_jump {
+      let jt = msd_try_prefix_jump(buf, src, lo, hi, depth, buf_end)
+      if jt > 0usize {
+        depth = jt
+        jumped = true
+      }
+    }
+    let need = depth + 8usize
+    if !jumped {
+      let mr = mem_msd_reload(buf, ptr_off(src, base_off), end_off - base_off, depth, buf_end)
+      if mr == 2u64 {
+        depth = need
+        continue
+      }
+      if mr == 0u64 {
+        // Portable fallback (non-x86-64 / --no-simd).
+        let sp0 = load_u64(src, base_off + 8usize)
+        let len0 = to_usize(sp0 >> 32u64)
+        let at0 = to_usize(sp0 & 0xffffffffu64) + depth
+        let spl = load_u64(src, last_off + 8usize)
+        let lenl = to_usize(spl >> 32u64)
+        let atl = to_usize(spl & 0xffffffffu64) + depth
+        if len0 >= need && at0 <= safe_lim && lenl >= need && atl <= safe_lim {
+          let raw0 = load_u64(buf, at0)
+          if load_u64(buf, atl) == raw0 {
+            var all_eq = true
+            var off_c = wrapping_add(base_off, 16usize)
+            while off_c < last_off {
+              let spc = load_u64(src, off_c + 8usize)
+              let lenc = to_usize(spc >> 32u64)
+              let atc = to_usize(spc & 0xffffffffu64) + depth
+              if lenc < need || atc > safe_lim || load_u64(buf, atc) != raw0 {
+                all_eq = false
+                break
+              }
+              off_c = wrapping_add(off_c, 16usize)
+            }
+            if all_eq {
+              depth = need
+              continue
+            }
+          }
+        }
+        var off = base_off
+        while off < end_off {
+          let span = load_u64(src, off + 8usize)
+          let o = to_usize(span & 0xffffffffu64)
+          let len = to_usize(span >> 32u64)
+          let at = o + depth
+          let k = if len >= need && at <= safe_lim {
+            bswap(load_u64(buf, at))
+          } else {
+            let rem = if len > depth { len - depth } else { 0usize }
+            load_prefix(buf, at, rem, buf_end)
+          }
+          store_u64(src, off, k)
+          off = wrapping_add(off, 16usize)
+        }
+      }
+    }
+    // Loop 2: L1-hot scan over the freshly written rec_p words (desc split outside).
+    var diff = 0u64
+    let first_p = load_u64(src, base_off)
+    var min_len = to_usize(load_u64(src, base_off + 8usize) >> 32u64)
+    var sorted_p = true
+    var prev_p = first_p
+    var off2 = wrapping_add(base_off, 16usize)
+    if !desc {
+      while off2 < end_off {
+        let k = load_u64(src, off2)
+        let len = to_usize(load_u64(src, off2 + 8usize) >> 32u64)
+        if len < min_len { min_len = len }
+        diff = diff | (k ^ first_p)
+        if k < prev_p { sorted_p = false }
+        prev_p = k
+        off2 = wrapping_add(off2, 16usize)
+      }
+    } else {
+      while off2 < end_off {
+        let k = load_u64(src, off2)
+        let len = to_usize(load_u64(src, off2 + 8usize) >> 32u64)
+        if len < min_len { min_len = len }
+        diff = diff | (k ^ first_p)
+        if k > prev_p { sorted_p = false }
+        prev_p = k
+        off2 = wrapping_add(off2, 16usize)
+      }
+    }
+    if diff == 0u64 && min_len >= need {
+      depth = need
+      continue
+    }
+    return (depth, diff, min_len, sorted_p)
+  }
+}
+
+fn msd_reload(buf: RawPtr, src: RawPtr, end_off: USize, depth: USize, buf_end: USize) unsafe {
+  if mem_msd_reload(buf, src, end_off, depth, buf_end) == 1u64 { return }
+  let need = depth + 8usize
+  let safe_lim = if buf_end >= 8usize { buf_end - 8usize } else { 0usize }
+  var off = 0usize
+  while off < end_off {
+    let span = load_u64(src, off + 8usize)
+    let o = to_usize(span & 0xffffffffu64)
+    let len = to_usize(span >> 32u64)
+    let at = o + depth
+    if len >= need && at <= safe_lim {
+      store_u64(src, off, bswap(load_u64(buf, at)))
+    } else {
+      let rem = if len > depth { len - depth } else { 0usize }
+      store_u64(src, off, load_prefix(buf, at, rem, buf_end))
+    }
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+// Out-of-place MSD radix over record bytes, ping-ponging between
+// src and dst with finished buckets copied once to `home` (the
+// caller's recs array). Bytes come from the cached rec_p prefix;
+// every 8 depths the cached word is reloaded from the record suffix
+// (spans unchanged), so arbitrarily long common prefixes keep
+// radixing in 256 bins instead of falling back to comparison
+// sorting. Invariant bytes inside the current 8-byte window are
+// skipped via an XOR diff over rec_p. The largest bucket is handled
+// by the tail loop.
+fn msd_try_step16_small(buf: RawPtr, src: RawPtr, dst: RawPtr, home: RawPtr, lo: USize, hi: USize, depth: USize, win_base: USize, desc: Bool, buf_end: USize, need_restore: Bool, cnt16: RawPtr) unsafe -> Bool {
+  let n = hi - lo
+  let shift16 = to_u64(48usize - (depth - win_base) * 8usize) & 63u64
+  let used_p = ptr_off(cnt16, 262144usize)
+  let nu = msd_hist16_sparse(ptr_off(src, lo * 16usize), n * 16usize, cnt16, used_p, 128usize, shift16)
+  if nu > 128usize {
+    clear_cnt16_used(cnt16, used_p, 128usize)
+    return false
+  }
+  if nu <= 1usize {
+    clear_cnt16_used(cnt16, used_p, nu)
+    return false
+  }
+  sort_u32_used(used_p, nu, desc)
+  // Stage cnts/begs in the non-reentrant scratch tail of cnt16 (zero
+  // stack zero-init across 3,600+ small buckets); only copy to stack
+  // if a child exceeds the leaf cutoff and needs recursion.
+  let cnts_p = ptr_off(cnt16, 264192usize)
+  let begs_p = ptr_off(cnt16, 264704usize)
+  var run = 0u32
+  var max_c = 0u32
+  for i in 0usize..nu {
+    let d_off = to_usize(load_u32(used_p, i << 2usize)) << 2usize
+    let c = load_u32(cnt16, d_off)
+    store_u32(cnts_p, i << 2usize, c)
+    store_u32(begs_p, i << 2usize, run)
+    if c > max_c { max_c = c }
+    store_u32(cnt16, d_off, run)
+    run += c
+  }
+  msd_scatter16_full(ptr_off(src, lo * 16usize), ptr_off(dst, lo * 16usize), n * 16usize, cnt16, shift16)
+  clear_cnt16_used(cnt16, used_p, nu)
+  let next_d = depth + 2usize
+  if !need_restore && max_c > 1u32 && max_c <= 48u32 && n >= 8usize {
+    let jt = msd_try_prefix_jump(buf, dst, lo, hi, next_d, buf_end)
+    let wb = if jt > 0usize {
+      jt
+    } else {
+      msd_reload(buf, ptr_off(dst, lo * 16usize), n * 16usize, next_d, buf_end)
+      next_d
+    }
+    let need_copy = int_from_ptr(dst) != int_from_ptr(home)
+    if !desc {
+      for i in 0usize..nu {
+        let c = load_u32(cnts_p, i << 2usize)
+        let bb = lo + to_usize(load_u32(begs_p, i << 2usize))
+        let bbo = bb * 16usize
+        if c == 2u32 {
+          let p0 = load_u64(dst, bbo)
+          let s0 = load_u64(dst, bbo + 8usize)
+          let p1 = load_u64(dst, bbo + 16usize)
+          let s1 = load_u64(dst, bbo + 24usize)
+          let swap = if p0 != p1 { p0 > p1 } else { cmp_span_from(buf, s0, s1, wb + 8usize) > 0 }
+          if swap {
+            rec_write!(home, bbo, p1, s1)
+            rec_write!(home, bbo + 16usize, p0, s0)
+          } else if need_copy {
+            rec_write!(home, bbo, p0, s0)
+            rec_write!(home, bbo + 16usize, p1, s1)
+          }
+        } else if c == 3u32 {
+          var p0 = load_u64(dst, bbo)
+          var s0 = load_u64(dst, bbo + 8usize)
+          var p1 = load_u64(dst, bbo + 16usize)
+          var s1 = load_u64(dst, bbo + 24usize)
+          var p2 = load_u64(dst, bbo + 32usize)
+          var s2 = load_u64(dst, bbo + 40usize)
+          if (if p0 != p1 { p0 > p1 } else { cmp_span_from(buf, s0, s1, wb + 8usize) > 0 }) {
+            let tp = p0; let ts = s0; p0 = p1; s0 = s1; p1 = tp; s1 = ts
+          }
+          if (if p1 != p2 { p1 > p2 } else { cmp_span_from(buf, s1, s2, wb + 8usize) > 0 }) {
+            let tp = p1; let ts = s1; p1 = p2; s1 = s2; p2 = tp; s2 = ts
+            if (if p0 != p1 { p0 > p1 } else { cmp_span_from(buf, s0, s1, wb + 8usize) > 0 }) {
+              let tp2 = p0; let ts2 = s0; p0 = p1; s0 = s1; p1 = tp2; s1 = ts2
+            }
+          }
+          rec_write!(home, bbo, p0, s0)
+          rec_write!(home, bbo + 16usize, p1, s1)
+          rec_write!(home, bbo + 32usize, p2, s2)
+        } else if c > 3u32 {
+          let cn = to_usize(c)
+          if cn <= 24usize && need_copy {
+            if sort_key_copy_asc(dst, home, bbo, bbo + cn * 16usize) {
+              fix_key_ties(buf, home, bb, bb + cn, wb + 8usize, false)
+            }
+          } else {
+            insertion_msd(buf, dst, bb, bb + cn, wb, false)
+            if need_copy {
+              copy_bytes(ptr_off(home, bbo), ptr_off(dst, bbo), cn * 16usize)
+            }
+          }
+        } else if c == 1u32 && need_copy {
+          rec_write!(home, bbo, load_u64(dst, bbo), load_u64(dst, bbo + 8usize))
+        }
+      }
+      return true
+    }
+    for i in 0usize..nu {
+      let c = load_u32(cnts_p, i << 2usize)
+      let bb = lo + to_usize(load_u32(begs_p, i << 2usize))
+      let bbo = bb * 16usize
+      if c == 2u32 {
+        let p0 = load_u64(dst, bbo)
+        let s0 = load_u64(dst, bbo + 8usize)
+        let p1 = load_u64(dst, bbo + 16usize)
+        let s1 = load_u64(dst, bbo + 24usize)
+        let swap = if p0 != p1 { p0 < p1 } else { cmp_span_from(buf, s0, s1, wb + 8usize) < 0 }
+        if swap {
+          rec_write!(home, bbo, p1, s1)
+          rec_write!(home, bbo + 16usize, p0, s0)
+        } else if need_copy {
+          rec_write!(home, bbo, p0, s0)
+          rec_write!(home, bbo + 16usize, p1, s1)
+        }
+      } else if c == 3u32 {
+        var p0 = load_u64(dst, bbo)
+        var s0 = load_u64(dst, bbo + 8usize)
+        var p1 = load_u64(dst, bbo + 16usize)
+        var s1 = load_u64(dst, bbo + 24usize)
+        var p2 = load_u64(dst, bbo + 32usize)
+        var s2 = load_u64(dst, bbo + 40usize)
+        if (if p0 != p1 { p0 < p1 } else { cmp_span_from(buf, s0, s1, wb + 8usize) < 0 }) {
+          let tp = p0; let ts = s0; p0 = p1; s0 = s1; p1 = tp; s1 = ts
+        }
+        if (if p1 != p2 { p1 < p2 } else { cmp_span_from(buf, s1, s2, wb + 8usize) < 0 }) {
+          let tp = p1; let ts = s1; p1 = p2; s1 = s2; p2 = tp; s2 = ts
+          if (if p0 != p1 { p0 < p1 } else { cmp_span_from(buf, s0, s1, wb + 8usize) < 0 }) {
+            let tp2 = p0; let ts2 = s0; p0 = p1; s0 = s1; p1 = tp2; s1 = ts2
+          }
+        }
+        rec_write!(home, bbo, p0, s0)
+        rec_write!(home, bbo + 16usize, p1, s1)
+        rec_write!(home, bbo + 32usize, p2, s2)
+      } else if c > 3u32 {
+        let cn = to_usize(c)
+        if cn <= 24usize && need_copy {
+          if sort_key_copy_desc(dst, home, bbo, bbo + cn * 16usize) {
+            fix_key_ties(buf, home, bb, bb + cn, wb + 8usize, true)
+          }
+        } else {
+          insertion_msd(buf, dst, bb, bb + cn, wb, true)
+          if need_copy {
+            copy_bytes(ptr_off(home, bbo), ptr_off(dst, bbo), cn * 16usize)
+          }
+        }
+      } else if c == 1u32 && need_copy {
+        rec_write!(home, bbo, load_u64(dst, bbo), load_u64(dst, bbo + 8usize))
+      }
+    }
+    return true
+  }
+  var cnts = [0u32; 128]
+  var begs = [0u32; 128]
+  for i in 0usize..nu {
+    cnts[i] = load_u32(cnts_p, i << 2usize)
+    begs[i] = load_u32(begs_p, i << 2usize)
+  }
+  for i in 0usize..nu {
+    let c = cnts[i]
+    let bb = lo + to_usize(begs[i])
+    if c > 1u32 {
+      msd_rec(buf, dst, src, home, bb, bb + to_usize(c), next_d, win_base, desc, buf_end, need_restore, cnt16)
+    } else if c == 1u32 {
+      if int_from_ptr(dst) != int_from_ptr(home) {
+        rec_write!(home, bb * 16usize, rec_p(dst, bb), rec_span(dst, bb))
+      }
+    }
+  }
+  true
+}
+
+fn msd_try_step16(buf: RawPtr, src: RawPtr, dst: RawPtr, home: RawPtr, lo: USize, hi: USize, depth: USize, next_d: USize, win_base: USize, desc: Bool, buf_end: USize, need_restore: Bool, cnt16: RawPtr) unsafe -> Bool {
+  let n = hi - lo
+  let shift16 = to_u64(48usize - (depth - win_base) * 8usize) & 63u64
+  let used_p = ptr_off(cnt16, 262144usize)
+  let nu = msd_hist16_sparse(ptr_off(src, lo * 16usize), n * 16usize, cnt16, used_p, 512usize, shift16)
+  if nu > 512usize {
+    clear_cnt16_used(cnt16, used_p, 512usize)
+    return false
+  }
+  if nu <= 1usize {
+    clear_cnt16_used(cnt16, used_p, nu)
+    return false
+  }
+  sort_u32_used(used_p, nu, desc)
+  if nu <= 64usize {
+    var cnts64 = [0u32; 64]
+    var begs64 = [0u32; 64]
+    var run = 0u32
+    for i in 0usize..nu {
+      let d_off = to_usize(load_u32(used_p, i << 2usize)) << 2usize
+      let c = load_u32(cnt16, d_off)
+      cnts64[i] = c
+      begs64[i] = run
+      store_u32(cnt16, d_off, run)
+      run += c
+    }
+    msd_scatter16_full(ptr_off(src, lo * 16usize), ptr_off(dst, lo * 16usize), n * 16usize, cnt16, shift16)
+    clear_cnt16_used(cnt16, used_p, nu)
+    var child_wb = win_base
+    if !need_restore && next_d == win_base + 8usize {
+      if mem_msd_reload(buf, ptr_off(dst, lo * 16usize), n * 16usize, next_d, buf_end) == 1u64 {
+        child_wb = next_d
+      }
+    }
+    for i in 0usize..nu {
+      let c = cnts64[i]
+      let bb = lo + to_usize(begs64[i])
+      if c > 1u32 {
+        msd_rec(buf, dst, src, home, bb, bb + to_usize(c), next_d, child_wb, desc, buf_end, need_restore, cnt16)
+      } else if c == 1u32 {
+        if int_from_ptr(dst) != int_from_ptr(home) {
+          rec_write!(home, bb * 16usize, rec_p(dst, bb), rec_span(dst, bb))
+        }
+      }
+    }
+    return true
+  }
+  var cnts = [0u32; 512]
+  var begs = [0u32; 512]
+  var run = 0u32
+  for i in 0usize..nu {
+    let d_off = to_usize(load_u32(used_p, i << 2usize)) << 2usize
+    let c = load_u32(cnt16, d_off)
+    cnts[i] = c
+    begs[i] = run
+    store_u32(cnt16, d_off, run)
+    run += c
+  }
+  msd_scatter16_full(ptr_off(src, lo * 16usize), ptr_off(dst, lo * 16usize), n * 16usize, cnt16, shift16)
+  clear_cnt16_used(cnt16, used_p, nu)
+  for i in 0usize..nu {
+    let c = cnts[i]
+    let bb = lo + to_usize(begs[i])
+    if c > 1u32 {
+      msd_rec(buf, dst, src, home, bb, bb + to_usize(c), next_d, win_base, desc, buf_end, need_restore, cnt16)
+    } else if c == 1u32 {
+      if int_from_ptr(dst) != int_from_ptr(home) {
+        rec_write!(home, bb * 16usize, rec_p(dst, bb), rec_span(dst, bb))
+      }
+    }
+  }
+  true
+}
+
+fn msd_hist8_sparse(src: RawPtr, end_off: USize, cnt16: RawPtr, used: RawPtr, shift: U64) unsafe -> USize {
+  let sh = shift & 63u64
+  var nu = 0usize
+  var off = 0usize
+  while off < end_off {
+    let d = to_usize((load_u64(src, off) >> sh) & 0xffu64)
+    let d_off = d << 2usize
+    let c = load_u32(cnt16, d_off)
+    if c == 0u32 {
+      store_u32(used, nu << 2usize, to_u32(d))
+      nu = wrapping_add(nu, 1usize)
+    }
+    store_u32(cnt16, d_off, wrapping_add(c, 1u32))
+    off = wrapping_add(off, 16usize)
+  }
+  nu
+}
+
+fn msd_scatter8_cnt16(src: RawPtr, dst: RawPtr, end_off: USize, pos16: RawPtr, shift: U64) unsafe {
+  let sh = shift & 63u64
+  var off = 0usize
+  while off < end_off {
+    let p = load_u64(src, off)
+    let span = load_u64(src, off + 8usize)
+    let d_off = to_usize((p >> sh) & 0xffu64) << 2usize
+    let at32 = load_u32(pos16, d_off)
+    store_u32(pos16, d_off, wrapping_add(at32, 1u32))
+    let dst_off = to_usize(at32) << 4usize
+    store_u64(dst, dst_off, p)
+    store_u64(dst, dst_off + 8usize, span)
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn msd_step8_sparse(buf: RawPtr, src: RawPtr, dst: RawPtr, home: RawPtr, lo: USize, hi: USize, depth: USize, next_d: USize, win_base: USize, shift: U64, desc: Bool, buf_end: USize, need_restore: Bool, cnt16: RawPtr) unsafe {
+  let n = hi - lo
+  let used_p = ptr_off(cnt16, 262144usize)
+  let nu = msd_hist8_sparse(ptr_off(src, lo * 16usize), n * 16usize, cnt16, used_p, shift)
+  if nu <= 1usize {
+    clear_cnt16_used(cnt16, used_p, nu)
+    msd_rec(buf, src, dst, home, lo, hi, next_d, win_base, desc, buf_end, need_restore, cnt16)
+    return
+  }
+  sort_u32_used(used_p, nu, desc)
+  if nu <= 16usize {
+    var cnts = [0u32; 16]
+    var begs = [0u32; 16]
+    var run = 0u32
+    for i in 0usize..nu {
+      let d_off = to_usize(load_u32(used_p, i << 2usize)) << 2usize
+      let c = load_u32(cnt16, d_off)
+      cnts[i] = c
+      begs[i] = run
+      store_u32(cnt16, d_off, run)
+      run += c
+    }
+    msd_scatter8_cnt16(ptr_off(src, lo * 16usize), ptr_off(dst, lo * 16usize), n * 16usize, cnt16, shift)
+    clear_cnt16_used(cnt16, used_p, nu)
+    for i in 0usize..nu {
+      let c = cnts[i]
+      let bb = lo + to_usize(begs[i])
+      if c > 1u32 {
+        msd_rec(buf, dst, src, home, bb, bb + to_usize(c), next_d, win_base, desc, buf_end, need_restore, cnt16)
+      } else if c == 1u32 {
+        if int_from_ptr(dst) != int_from_ptr(home) {
+          rec_write!(home, bb * 16usize, rec_p(dst, bb), rec_span(dst, bb))
+        }
+      }
+    }
+    return
+  }
+  var cnts = [0u32; 256]
+  var begs = [0u32; 256]
+  var run = 0u32
+  for i in 0usize..nu {
+    let d_off = to_usize(load_u32(used_p, i << 2usize)) << 2usize
+    let c = load_u32(cnt16, d_off)
+    cnts[i] = c
+    begs[i] = run
+    store_u32(cnt16, d_off, run)
+    run += c
+  }
+  msd_scatter8_cnt16(ptr_off(src, lo * 16usize), ptr_off(dst, lo * 16usize), n * 16usize, cnt16, shift)
+  clear_cnt16_used(cnt16, used_p, nu)
+  for i in 0usize..nu {
+    let c = cnts[i]
+    let bb = lo + to_usize(begs[i])
+    if c > 1u32 {
+      msd_rec(buf, dst, src, home, bb, bb + to_usize(c), next_d, win_base, desc, buf_end, need_restore, cnt16)
+    } else if c == 1u32 {
+      if int_from_ptr(dst) != int_from_ptr(home) {
+        rec_write!(home, bb * 16usize, rec_p(dst, bb), rec_span(dst, bb))
+      }
+    }
+  }
+}
+
+// In-place level-0 sparse 16-bit partition: eliminates allocating and
+// zero-faulting a full-size (e.g. 8 MiB) aux array by cycle-chasing
+// into <= 128 L1-hot buckets, then reusing one small max_bucket aux
+// buffer across every bucket. Returns true if the whole range is sorted.
+fn msd_try_inplace_level0(buf: RawPtr, recs: RawPtr, count: USize, desc: Bool, buf_end: USize, need_restore: Bool, cnt16: RawPtr) unsafe -> Bool {
+  if count < 8192usize || int_from_ptr(cnt16) == 0usize { return false }
+  // Fuse the level-0 scan with the top-16-bit (e==0) sparse histogram so
+  // the common case avoids a second 8 MiB pass over recs.
+  let used_p = ptr_off(cnt16, 262144usize)
+  let end_b = count * 16usize
+  let first_p = load_u64(recs, 0usize)
+  var min_len = to_usize(load_u64(recs, 8usize) >> 32u64)
+  var diff = 0u64
+  var sorted_p = true
+  var prev_p = first_p
+  var nu0 = 0usize
+  let d0 = to_usize(first_p >> 48u64)
+  store_u32(used_p, 0usize, to_u32(d0))
+  store_u32(cnt16, d0 << 2usize, 1u32)
+  nu0 = 1usize
+  var off = 16usize
+  if !desc {
+    while off < end_b {
+      let cur_p = load_u64(recs, off)
+      let l = to_usize(load_u64(recs, off + 8usize) >> 32u64)
+      if l < min_len { min_len = l }
+      diff = diff | (cur_p ^ first_p)
+      if cur_p < prev_p { sorted_p = false }
+      prev_p = cur_p
+      if nu0 <= 128usize {
+        let d = to_usize(cur_p >> 48u64)
+        let d_off = d << 2usize
+        let c = load_u32(cnt16, d_off)
+        if c == 0u32 {
+          if nu0 >= 128usize {
+            nu0 = 129usize
+          } else {
+            store_u32(used_p, nu0 << 2usize, to_u32(d))
+            nu0 = wrapping_add(nu0, 1usize)
+            store_u32(cnt16, d_off, 1u32)
+          }
+        } else {
+          store_u32(cnt16, d_off, wrapping_add(c, 1u32))
+        }
+      }
+      off = wrapping_add(off, 16usize)
+    }
+  } else {
+    while off < end_b {
+      let cur_p = load_u64(recs, off)
+      let l = to_usize(load_u64(recs, off + 8usize) >> 32u64)
+      if l < min_len { min_len = l }
+      diff = diff | (cur_p ^ first_p)
+      if cur_p > prev_p { sorted_p = false }
+      prev_p = cur_p
+      if nu0 <= 128usize {
+        let d = to_usize(cur_p >> 48u64)
+        let d_off = d << 2usize
+        let c = load_u32(cnt16, d_off)
+        if c == 0u32 {
+          if nu0 >= 128usize {
+            nu0 = 129usize
+          } else {
+            store_u32(used_p, nu0 << 2usize, to_u32(d))
+            nu0 = wrapping_add(nu0, 1usize)
+            store_u32(cnt16, d_off, 1u32)
+          }
+        } else {
+          store_u32(cnt16, d_off, wrapping_add(c, 1u32))
+        }
+      }
+      off = wrapping_add(off, 16usize)
+    }
+  }
+  let clear_n0 = if nu0 > 128usize { 128usize } else { nu0 }
+  if min_len >= 8usize && sorted_p {
+    clear_cnt16_used(cnt16, used_p, clear_n0)
+    if diff == 0u64 { return false }
+    var max_run = 0usize
+    var ri0 = 0usize
+    while ri0 < count {
+      let kp = rec_p(recs, ri0)
+      var rj0 = ri0 + 1usize
+      while rj0 < count && rec_p(recs, rj0) == kp { rj0 += 1usize }
+      if rj0 - ri0 > max_run { max_run = rj0 - ri0 }
+      ri0 = rj0
+    }
+    if max_run <= 1usize { return true }
+    let sm = heap_alloc(max_run * 16usize)
+    var ri = 0usize
+    while ri < count {
+      let kp = rec_p(recs, ri)
+      var rj = ri + 1usize
+      while rj < count && rec_p(recs, rj) == kp { rj += 1usize }
+      if rj - ri > 1usize {
+        msd_rec(buf, ptr_off(recs, ri * 16usize), sm, ptr_off(recs, ri * 16usize), 0usize, rj - ri, 8usize, 0usize, desc, buf_end, need_restore, cnt16)
+      }
+      ri = rj
+    }
+    heap_free(sm)
+    return true
+  }
+  var e = 0usize
+  while e < 8usize && e < min_len && ((diff >> to_u64(56usize - e * 8usize)) & 0xffu64) == 0u64 {
+    e += 1usize
+  }
+  if e > 6usize || min_len < e + 2usize {
+    clear_cnt16_used(cnt16, used_p, clear_n0)
+    return false
+  }
+  let sh_next = to_u64(56usize - (e + 1usize) * 8usize) & 63u64
+  if ((diff >> sh_next) & 0xffu64) == 0u64 {
+    clear_cnt16_used(cnt16, used_p, clear_n0)
+    return false
+  }
+  let shift16 = to_u64(48usize - e * 8usize) & 63u64
+  var nu = nu0
+  if e != 0usize {
+    clear_cnt16_used(cnt16, used_p, clear_n0)
+    nu = msd_hist16_sparse(recs, end_b, cnt16, used_p, 128usize, shift16)
+  }
+  if nu > 128usize || nu <= 1usize {
+    clear_cnt16_used(cnt16, used_p, if nu > 128usize { 128usize } else { nu })
+    return false
+  }
+  sort_u32_used(used_p, nu, desc)
+  var cnts = [0u32; 128]
+  var begs = [0u32; 128]
+  var ends = [0u32; 128]
+  var nxt = [0u32; 128]
+  var run = 0u32
+  var max_c = 0usize
+  for i in 0usize..nu {
+    let d_off = to_usize(load_u32(used_p, i << 2usize)) << 2usize
+    let c = load_u32(cnt16, d_off)
+    cnts[i] = c
+    begs[i] = run
+    nxt[i] = run
+    run += c
+    ends[i] = run
+    if to_usize(c) > max_c { max_c = to_usize(c) }
+    // Store dense bucket index i in cnt16[d] for O(1) cycle-chase lookup.
+    store_u32(cnt16, d_off, to_u32(i))
+  }
+  // In-place cycle-chase across <= 128 L1-resident buckets.
+  for b in 0usize..nu {
+    let b_end = to_usize(ends[b])
+    while to_usize(nxt[b]) < b_end {
+      let idx = to_usize(nxt[b])
+      var kp = rec_p(recs, idx)
+      var ks = rec_span(recs, idx)
+      var tb = to_usize(load_u32(cnt16, to_usize((kp >> shift16) & 0xffffu64) << 2usize))
+      if tb == b {
+        nxt[b] = nxt[b] + 1u32
+      } else {
+        while tb != b {
+          let j = to_usize(nxt[tb])
+          nxt[tb] = nxt[tb] + 1u32
+          let mp = rec_p(recs, j)
+          let ms = rec_span(recs, j)
+          rec_write!(recs, j * 16usize, kp, ks)
+          kp = mp
+          ks = ms
+          tb = to_usize(load_u32(cnt16, to_usize((kp >> shift16) & 0xffffu64) << 2usize))
+        }
+        rec_write!(recs, idx * 16usize, kp, ks)
+        nxt[b] = nxt[b] + 1u32
+      }
+    }
+  }
+  clear_cnt16_used(cnt16, used_p, nu)
+  var next_d = e + 2usize
+  if min_len >= 8usize && e + 2usize < 8usize {
+    var ea = e + 2usize
+    while ea < 8usize && ((diff >> to_u64(56usize - ea * 8usize)) & 0xffu64) == 0u64 {
+      ea += 1usize
+      next_d += 1usize
+    }
+  }
+  let small_aux = if max_c > 1usize { heap_alloc(max_c * 16usize) } else { ptr_from_int(0usize) }
+  for i in 0usize..nu {
+    let c = to_usize(cnts[i])
+    if c > 1usize {
+      let bb = to_usize(begs[i])
+      let rptr = ptr_off(recs, bb * 16usize)
+      msd_rec(buf, rptr, small_aux, rptr, 0usize, c, next_d, 0usize, desc, buf_end, need_restore, cnt16)
+    }
+  }
+  if int_from_ptr(small_aux) != 0usize { heap_free(small_aux) }
+  true
+}
+
+fn msd_rec(buf: RawPtr, src0: RawPtr, dst0: RawPtr, home: RawPtr, lo0: USize, hi0: USize, depth0: USize, win_base0: USize, desc: Bool, buf_end: USize, need_restore: Bool, cnt16: RawPtr) unsafe {
+  var src = src0
+  var dst = dst0
+  var lo = lo0
+  var hi = hi0
+  var depth = depth0
+  var win_base = win_base0
+  loop {
+    let n = hi - lo
+    if n <= 2usize {
+      if n == 1usize {
+        if int_from_ptr(src) != int_from_ptr(home) {
+          rec_write!(home, lo * 16usize, rec_p(src, lo), rec_span(src, lo))
+        }
+        return
+      }
+      if n == 2usize {
+        let p0 = rec_p(src, lo)
+        let s0 = rec_span(src, lo)
+        let p1 = rec_p(src, lo + 1usize)
+        let s1 = rec_span(src, lo + 1usize)
+        let need_new = depth >= win_base + 8usize
+        let cmp_base = if need_new { depth } else { win_base + 8usize }
+        var c = 0
+        if !need_new && p0 != p1 {
+          c = if p0 < p1 { -1 } else { 1 }
+        } else {
+          c = cmp_span_from(buf, s0, s1, cmp_base)
+        }
+        let swap = if desc { c < 0 } else { c > 0 }
+        let lo_o = lo * 16usize
+        if swap {
+          rec_write!(home, lo_o, p1, s1)
+          rec_write!(home, lo_o + 16usize, p0, s0)
+        } else if int_from_ptr(src) != int_from_ptr(home) {
+          rec_write!(home, lo_o, p0, s0)
+          rec_write!(home, lo_o + 16usize, p1, s1)
+        }
+        return
+      }
+      return
+    }
+    var have_scan = false
+    var diff = 0u64
+    var min_len = buf_end
+    var sorted_p = true
+    if depth >= win_base + 8usize {
+      let (nd, df, ml, sp) = msd_reload_scan(buf, src, lo, hi, depth, buf_end, desc, false)
+      depth = nd
+      win_base = nd
+      diff = df
+      min_len = ml
+      sorted_p = sp
+      have_scan = true
+    }
+    if n <= 48usize {
+      var eff_depth = depth
+      var lwb = win_base
+      var need_reload = false
+      var reloaded = have_scan
+      if n > 4usize && depth > 0usize {
+        var rounds = 0usize
+        while rounds < 4usize {
+          rounds += 1usize
+          if need_reload {
+            if !need_restore {
+              let jt = msd_try_prefix_jump(buf, src, lo, hi, eff_depth, buf_end)
+              if jt > 0usize {
+                eff_depth = jt
+                lwb = jt
+                need_reload = false
+                reloaded = true
+                have_scan = false
+                break
+              }
+            }
+            if need_reload {
+              msd_reload(buf, ptr_off(src, lo * 16usize), n * 16usize, eff_depth, buf_end)
+              lwb = eff_depth
+              need_reload = false
+              reloaded = true
+              have_scan = false
+            }
+          }
+          var ldiff = diff
+          var lmin = min_len
+          if !have_scan {
+            ldiff = 0u64
+            lmin = buf_end
+            let fp0 = rec_p(src, lo)
+            for i in lo..hi {
+              ldiff = ldiff | (rec_p(src, i) ^ fp0)
+              let l = span_len(rec_span(src, i))
+              if l < lmin { lmin = l }
+            }
+          }
+          if lmin <= eff_depth { break }
+          let e0 = eff_depth - lwb
+          var adv = 0usize
+          while e0 + adv < 8usize && eff_depth + adv < lmin && ((ldiff >> to_u64(56usize - (e0 + adv) * 8usize)) & 0xffu64) == 0u64 {
+            adv += 1usize
+          }
+          if adv == 0usize { break }
+          eff_depth += adv
+          if e0 + adv == 8usize {
+            need_reload = true
+          } else {
+            break
+          }
+        }
+      }
+      if need_reload {
+        msd_reload(buf, ptr_off(src, lo * 16usize), n * 16usize, eff_depth, buf_end)
+        lwb = eff_depth
+        reloaded = true
+      }
+      if !need_restore && n <= 24usize && int_from_ptr(src) != int_from_ptr(home) {
+        let has_tie = if desc {
+          sort_key_copy_desc(src, home, lo * 16usize, hi * 16usize)
+        } else {
+          sort_key_copy_asc(src, home, lo * 16usize, hi * 16usize)
+        }
+        if has_tie { fix_key_ties(buf, home, lo, hi, lwb + 8usize, desc) }
+        return
+      }
+      insertion_msd(buf, src, lo, hi, lwb, desc)
+      if reloaded && need_restore {
+        msd_reload(buf, ptr_off(src, lo * 16usize), n * 16usize, win_base0, buf_end)
+      }
+      if int_from_ptr(src) != int_from_ptr(home) {
+        copy_bytes(ptr_off(home, lo * 16usize), ptr_off(src, lo * 16usize), n * 16usize)
+      }
+      return
+    }
+    // Skip invariant bytes in this 8-byte window (and check if
+    // already ordered on the window) in one pass over rec_p.
+    if !have_scan {
+      diff = 0u64
+      let base_b = lo * 16usize
+      let end_b = hi * 16usize
+      let first_p = load_u64(src, base_b)
+      min_len = to_usize(load_u64(src, base_b + 8usize) >> 32u64)
+      sorted_p = true
+      var prev_p = first_p
+      var off_s = wrapping_add(base_b, 16usize)
+      if !desc {
+        while off_s < end_b {
+          let cur_p = load_u64(src, off_s)
+          diff = diff | (cur_p ^ first_p)
+          if cur_p < prev_p { sorted_p = false }
+          prev_p = cur_p
+          let l = to_usize(load_u64(src, off_s + 8usize) >> 32u64)
+          if l < min_len { min_len = l }
+          off_s = wrapping_add(off_s, 16usize)
+        }
+      } else {
+        while off_s < end_b {
+          let cur_p = load_u64(src, off_s)
+          diff = diff | (cur_p ^ first_p)
+          if cur_p > prev_p { sorted_p = false }
+          prev_p = cur_p
+          let l = to_usize(load_u64(src, off_s + 8usize) >> 32u64)
+          if l < min_len { min_len = l }
+          off_s = wrapping_add(off_s, 16usize)
+        }
+      }
+    }
+    let next_win = win_base + 8usize
+    if min_len >= next_win && sorted_p {
+      if diff == 0u64 {
+        depth = next_win
+        continue
+      }
+      let scratch = if int_from_ptr(src) == int_from_ptr(home) { dst } else { src }
+      if int_from_ptr(src) != int_from_ptr(home) {
+        copy_bytes(ptr_off(home, lo * 16usize), ptr_off(src, lo * 16usize), n * 16usize)
+      }
+      var ri = lo
+      while ri < hi {
+        let kp = rec_p(home, ri)
+        var rj = ri + 1usize
+        while rj < hi && rec_p(home, rj) == kp { rj += 1usize }
+        if rj - ri > 1usize {
+          msd_rec(buf, home, scratch, home, ri, rj, next_win, win_base, desc, buf_end, need_restore, cnt16)
+        }
+        ri = rj
+      }
+      return
+    }
+    if min_len > depth {
+      let e = depth - win_base
+      var adv = 0usize
+      while e + adv < 8usize && depth + adv < min_len && ((diff >> to_u64(56usize - (e + adv) * 8usize)) & 0xffu64) == 0u64 {
+        adv += 1usize
+      }
+      if adv > 0usize {
+        depth += adv
+        if depth >= next_win { continue }
+      }
+    }
+    let e_now = depth - win_base
+    if int_from_ptr(cnt16) != 0usize && n >= 64usize && min_len >= depth + 2usize && e_now <= 6usize && depth < 64usize {
+      let sh_next = to_u64(56usize - (e_now + 1usize) * 8usize) & 63u64
+      if ((diff >> sh_next) & 0xffu64) != 0u64 {
+        var next_d16 = depth + 2usize
+        if min_len >= next_win && e_now + 2usize < 8usize {
+          var ea = e_now + 2usize
+          while ea < 8usize && ((diff >> to_u64(56usize - ea * 8usize)) & 0xffu64) == 0u64 {
+            ea += 1usize
+            next_d16 += 1usize
+          }
+        }
+        if n <= 256usize {
+          if msd_try_step16_small(buf, src, dst, home, lo, hi, depth, win_base, desc, buf_end, need_restore, cnt16) {
+            return
+          }
+        } else {
+          if msd_try_step16(buf, src, dst, home, lo, hi, depth, next_d16, win_base, desc, buf_end, need_restore, cnt16) {
+            return
+          }
+        }
+      }
+    }
+    let shift = to_u64(56usize - e_now * 8usize)
+    let all_long = min_len > depth
+    if all_long && int_from_ptr(cnt16) != 0usize && n <= 512usize {
+      var next_d8 = depth + 1usize
+      if min_len >= next_win && e_now + 1usize < 8usize {
+        var ea8 = e_now + 1usize
+        while ea8 < 8usize && ((diff >> to_u64(56usize - ea8 * 8usize)) & 0xffu64) == 0u64 {
+          ea8 += 1usize
+          next_d8 += 1usize
+        }
+      }
+      msd_step8_sparse(buf, src, dst, home, lo, hi, depth, next_d8, win_base, shift, desc, buf_end, need_restore, cnt16)
+      return
+    }
+    var cnt = [0u32; 257]
+    if all_long {
+      msd_hist_full(ptr_off(src, lo * 16usize), n * 16usize, addr_of(cnt[0usize]), shift)
+    } else {
+      msd_hist(ptr_off(src, lo * 16usize), n * 16usize, addr_of(cnt[0usize]), shift, depth)
+    }
+    var buckets = 0usize
+    for k in 1usize..257usize {
+      if cnt[k] > 0u32 { buckets += 1usize }
+    }
+    if cnt[0usize] == 0u32 && buckets == 1usize {
+      depth += 1usize
+      continue
+    }
+    var beg = [0u32; 257]
+    var pos = [0u32; 257]
+    var largest = 0usize
+    var largest_n = 0usize
+    var run = 0u32
+    for k in 0usize..257usize {
+      let b = if desc { 256usize - k } else { k }
+      beg[b] = run
+      pos[b] = run
+      run += cnt[b]
+      if b >= 1usize && to_usize(cnt[b]) > largest_n {
+        largest_n = to_usize(cnt[b])
+        largest = b
+      }
+    }
+    if all_long {
+      msd_scatter_full(ptr_off(src, lo * 16usize), ptr_off(dst, lo * 16usize), n * 16usize, addr_of(pos[0usize]), shift)
+    } else {
+      msd_scatter(ptr_off(src, lo * 16usize), ptr_off(dst, lo * 16usize), n * 16usize, addr_of(pos[0usize]), shift, depth)
+    }
+    // Ended records (bucket 0) are byte-identical; copy them home.
+    if cnt[0usize] > 0u32 {
+      let b0 = lo + to_usize(beg[0usize])
+      copy_bytes(ptr_off(home, b0 * 16usize), ptr_off(dst, b0 * 16usize), to_usize(cnt[0usize]) * 16usize)
+    }
+    for k in 0usize..257usize {
+      let b = if desc { 256usize - k } else { k }
+      if b >= 1usize && b != largest && cnt[b] > 1u32 {
+        let bb = lo + to_usize(beg[b])
+        msd_rec(buf, dst, src, home, bb, bb + to_usize(cnt[b]), depth + 1usize, win_base, desc, buf_end, need_restore, cnt16)
+      } else if b >= 1usize && b != largest && cnt[b] == 1u32 {
+        let bb = lo + to_usize(beg[b])
+        rec_write!(home, bb * 16usize, rec_p(dst, bb), rec_span(dst, bb))
+      }
+    }
+    if largest_n <= 1usize {
+      if largest_n == 1usize {
+        let bb = lo + to_usize(beg[largest])
+        rec_write!(home, bb * 16usize, rec_p(dst, bb), rec_span(dst, bb))
+      }
+      return
+    }
+    // Tail: continue on the largest bucket, now living in dst.
+    let t = src
+    src = dst
+    dst = t
+    lo = lo + to_usize(beg[largest])
+    hi = lo + largest_n
+    depth += 1usize
+  }
+}
+
+// Hot radix loops over descriptors: byte-stepping offsets (no
+// index multiplication), raw u32 counter access (digits are masked
+// to the bin count by construction), and no desc branching --
+// callers reverse the prefix sum for descending order. Keys in
+// rec_p are pre-subtracted by min_k for the raw variants.
+fn radix_hist_raw(src: RawPtr, end_off: USize, cnt: RawPtr, shift: U64) unsafe {
+  var off = 0usize
+  while off < end_off {
+    let d = to_usize((load_u64(src, off) >> shift) & 0xffu64)
+    store_u32(cnt, d << 2usize, wrapping_add(load_u32(cnt, d << 2usize), 1u32))
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn radix_scatter_raw(src: RawPtr, dst: RawPtr, end_off: USize, cnt: RawPtr, shift: U64) unsafe {
+  var off = 0usize
+  while off < end_off {
+    let p = load_u64(src, off)
+    let span = load_u64(src, off + 8usize)
+    let d = to_usize((p >> shift) & 0xffu64)
+    let at = to_usize(load_u32(cnt, d << 2usize))
+    store_u32(cnt, d << 2usize, wrapping_add(load_u32(cnt, d << 2usize), 1u32))
+    store_u64(dst, at << 4usize, p)
+    store_u64(dst, (at << 4usize) + 8usize, span)
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn radix_hist_raw512(src: RawPtr, end_off: USize, cnt: RawPtr) unsafe {
+  var off = 0usize
+  while off < end_off {
+    let d = to_usize(load_u64(src, off) >> 8u64)
+    store_u32(cnt, d << 2usize, wrapping_add(load_u32(cnt, d << 2usize), 1u32))
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn radix_scatter_raw512(src: RawPtr, dst: RawPtr, end_off: USize, cnt: RawPtr) unsafe {
+  var off = 0usize
+  while off < end_off {
+    let p = load_u64(src, off)
+    let span = load_u64(src, off + 8usize)
+    let d = to_usize(p >> 8u64)
+    let at = to_usize(load_u32(cnt, d << 2usize))
+    store_u32(cnt, d << 2usize, wrapping_add(load_u32(cnt, d << 2usize), 1u32))
+    store_u64(dst, at << 4usize, p)
+    store_u64(dst, (at << 4usize) + 8usize, span)
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn radix_hist_rank(src: RawPtr, end_off: USize, cnt: RawPtr, shift: U64, sub: U64) unsafe {
+  var off = 0usize
+  while off < end_off {
+    let k = ((load_u64(src, off) >> 16u64) & 0xffffffffffffu64) - sub
+    let d = to_usize((k >> shift) & 0xffu64)
+    store_u32(cnt, d << 2usize, wrapping_add(load_u32(cnt, d << 2usize), 1u32))
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn radix_scatter_rank(src: RawPtr, dst: RawPtr, end_off: USize, cnt: RawPtr, shift: U64, sub: U64) unsafe {
+  var off = 0usize
+  while off < end_off {
+    let p = load_u64(src, off)
+    let span = load_u64(src, off + 8usize)
+    let k = ((p >> 16u64) & 0xffffffffffffu64) - sub
+    let d = to_usize((k >> shift) & 0xffu64)
+    let at = to_usize(load_u32(cnt, d << 2usize))
+    store_u32(cnt, d << 2usize, wrapping_add(load_u32(cnt, d << 2usize), 1u32))
+    store_u64(dst, at << 4usize, p)
+    store_u64(dst, (at << 4usize) + 8usize, span)
+    off = wrapping_add(off, 16usize)
+  }
+}
+
+fn prefix_sum_asc(cnt: RawPtr, bins: USize) unsafe {
+  var run = 0u32
+  var b = 0usize
+  while b < bins {
+    let c = load_u32(cnt, b * 4usize)
+    store_u32(cnt, b * 4usize, run)
+    run = wrapping_add(run, c)
+    b += 1usize
+  }
+}
+
+fn prefix_sum_desc(cnt: RawPtr, bins: USize) unsafe {
+  var run = 0u32
+  var k = 0usize
+  while k < bins {
+    let b = bins - 1usize - k
+    let c = load_u32(cnt, b * 4usize)
+    store_u32(cnt, b * 4usize, run)
+    run = wrapping_add(run, c)
+    k += 1usize
+  }
+}
+
+// Two-pass 256/512-bin LSD counting sort on relative raw keys for
+// bounded ranges (<= 131071): byte 0 into aux, byte 1 back into
+// recs — stack counters only, even parity, no copyback, no heap.
+// Stable; descending complements each digit within its radix.
+fn counting_key_sort(recs: RawPtr, aux: RawPtr, count: USize, desc: Bool, range: U64) unsafe {
+  let end_off = count * 16usize
+  var cnt = [0u32; 256]
+  let cnt_ptr = addr_of(cnt[0usize])
+  radix_hist_raw(recs, end_off, cnt_ptr, 0u64)
+  if desc { prefix_sum_desc(cnt_ptr, 256usize) } else { prefix_sum_asc(cnt_ptr, 256usize) }
+  radix_scatter_raw(recs, aux, end_off, cnt_ptr, 0u64)
+  if range <= 255u64 {
+    copy_bytes(ptr_off(recs, 0usize), ptr_off(aux, 0usize), count * 16usize)
+    return
+  }
+  let bins = to_usize(range >> 8u64) + 1usize
+  var cnt2 = [0u32; 512]
+  let cnt2_ptr = addr_of(cnt2[0usize])
+  radix_hist_raw512(aux, end_off, cnt2_ptr)
+  if desc { prefix_sum_desc(cnt2_ptr, bins) } else { prefix_sum_asc(cnt2_ptr, bins) }
+  radix_scatter_raw512(aux, recs, end_off, cnt2_ptr)
+}
+
+// Stable LSD radix over relative keys (key - min_k), 256-bin
+// passes over only the bytes the range actually spans. Used for
+// rank keys (stability required for -s/-u groups) and optionally
+// for raw keys. Ping-pong copyback on odd parity. Raw-mode keys
+// arrive pre-subtracted by min_k.
+fn lsd_key_sort(recs: RawPtr, aux: RawPtr, count: USize, desc: Bool, min_k: U64, range: U64, use_rank: Bool) unsafe {
+  let end_off = count * 16usize
+  var src = recs
+  var dst = aux
+  for byte_idx in 0usize..8usize {
+    let shift = to_u64(byte_idx * 8usize)
+    if (range >> shift) == 0u64 { continue }
+    var cnt = [0u32; 256]
+    let cnt_ptr = addr_of(cnt[0usize])
+    if use_rank {
+      radix_hist_rank(src, end_off, cnt_ptr, shift, min_k)
+      if desc { prefix_sum_desc(cnt_ptr, 256usize) } else { prefix_sum_asc(cnt_ptr, 256usize) }
+      radix_scatter_rank(src, dst, end_off, cnt_ptr, shift, min_k)
+    } else {
+      radix_hist_raw(src, end_off, cnt_ptr, shift)
+      if desc { prefix_sum_desc(cnt_ptr, 256usize) } else { prefix_sum_asc(cnt_ptr, 256usize) }
+      radix_scatter_raw(src, dst, end_off, cnt_ptr, shift)
+    }
+    let t = src
+    src = dst
+    dst = t
+  }
+  if int_from_ptr(src) != int_from_ptr(recs) {
+    copy_bytes(ptr_off(recs, 0usize), ptr_off(src, 0usize), count * 16usize)
+  }
+}
+
+// MSD radix over relative raw keys (key - min_k), most significant
+// byte first, u32 relative bucket offsets. Recursion depth is
+// bounded by the byte position (<= 8); single-bucket levels just
+// decrement the byte. Leaves insertion-sort on the cached u64 key
+// alone. Results land in `home`; src/dst ping-pong between levels.
+// Register-resident u64-key insertion sort for MSD leaves.
+fn insert_key_u64(src: RawPtr, lo: USize, hi: USize, desc: Bool) unsafe {
+  let n = hi - lo
+  if n <= 16usize {
+    for i in lo + 1usize..hi {
+      let key_p = rec_p(src, i)
+      let key_s = rec_span(src, i)
+      var j = i
+      while j > lo {
+        let prev_p = rec_p(src, j - 1usize)
+        let prev_s = rec_span(src, j - 1usize)
+        var c = 0
+        if prev_p != key_p {
+          c = if prev_p < key_p { -1 } else { 1 }
+        }
+        if desc { c = 0 - c }
+        if c <= 0 { break }
+        rec_write!(src, j * 16usize, prev_p, prev_s)
+        j -= 1usize
+      }
+      rec_write!(src, j * 16usize, key_p, key_s)
+    }
+    return
+  }
+  var gap = n / 3usize + 1usize
+  while gap >= 1usize {
+    for i in lo + gap..hi {
+      let key_p = rec_p(src, i)
+      let key_s = rec_span(src, i)
+      var j = i
+      while j >= lo + gap {
+        let prev_p = rec_p(src, j - gap)
+        let prev_s = rec_span(src, j - gap)
+        var c = 0
+        if prev_p != key_p {
+          c = if prev_p < key_p { -1 } else { 1 }
+        }
+        if desc { c = 0 - c }
+        if c <= 0 { break }
+        rec_write!(src, j * 16usize, prev_p, prev_s)
+        j -= gap
+      }
+      rec_write!(src, j * 16usize, key_p, key_s)
+    }
+    if gap <= 1usize { break }
+    gap /= 3usize
+    if gap < 1usize { gap = 1usize }
+  }
+}
+
+fn msd_key_rec(src: RawPtr, dst: RawPtr, home: RawPtr, lo: USize, hi: USize, top_byte: Int, desc: Bool) unsafe {
+  let n = hi - lo
+  if n <= 1usize {
+    if n == 1usize { rec_write!(home, lo * 16usize, rec_p(src, lo), rec_span(src, lo)) }
+    return
+  }
+  if n <= 64usize {
+    insert_key_u64(src, lo, hi, desc)
+    copy_bytes(ptr_off(home, lo * 16usize), ptr_off(src, lo * 16usize), n * 16usize)
+    return
+  }
+  let shift = to_u64(to_usize(top_byte) * 8usize)
+  var cnt = [0u32; 256]
+  var min_d = 0usize
+  var max_d = 0usize
+  for i in lo..hi {
+    let rel = rec_p(src, i)
+    let d = to_usize((rel >> shift) & 0xffu64)
+    if i == lo {
+      min_d = d
+      max_d = d
+    } else {
+      if d < min_d { min_d = d }
+      if d > max_d { max_d = d }
+    }
+    cnt[d] += 1u32
+  }
+  if min_d == max_d {
+    if top_byte == 0 {
+      copy_bytes(ptr_off(home, lo * 16usize), ptr_off(src, lo * 16usize), n * 16usize)
+      return
+    }
+    msd_key_rec(src, dst, home, lo, hi, top_byte - 1, desc)
+    return
+  }
+  var beg = [0u32; 256]
+  var pos = [0u32; 256]
+  var run = 0u32
+  for k in 0usize..256usize {
+    let b = if desc { 255usize - k } else { k }
+    beg[b] = run
+    pos[b] = run
+    run += cnt[b]
+  }
+  for i in lo..hi {
+    let p = rec_p(src, i)
+    var d = to_usize(((p) >> shift) & 0xffu64)
+    let at = lo + to_usize(pos[d])
+    pos[d] += 1u32
+    rec_write!(dst, at * 16usize, p, rec_span(src, i))
+  }
+  if top_byte == 0 {
+    copy_bytes(ptr_off(home, lo * 16usize), ptr_off(dst, lo * 16usize), n * 16usize)
+    return
+  }
+  for k in 0usize..256usize {
+    let b = if desc { 255usize - k } else { k }
+    if cnt[b] > 1u32 {
+      msd_key_rec(dst, src, home, lo + to_usize(beg[b]), lo + to_usize(beg[b]) + to_usize(cnt[b]), top_byte - 1, desc)
+    } else if cnt[b] == 1u32 {
+      let at = lo + to_usize(beg[b])
+      rec_write!(home, at * 16usize, rec_p(dst, at), rec_span(dst, at))
+    }
+  }
+}
+
+// Key radix driver. mode: 0 = packed rank keys (stable relative
+// LSD), 1 = raw keys via MSD, 2 = raw keys via LSD. Raw keys with
+// bounded range (<= 131071 and <= count) use the 2-pass counting
+// sort in modes 1 and 2.
+fn radix_key_passes(recs: RawPtr, aux: RawPtr, count: USize, desc: Bool, mode: Int) unsafe {
+  if count < 2usize { return }
+  let use_rank = mode == 0
+  var min_k = 0xffffffffffffffffu64
+  var max_k = 0u64
+  var diff = 0u64
+  var first_k = 0u64
+  for i in 0usize..count {
+    var k = rec_p(recs, i)
+    if use_rank { k = (k >> 16u64) & 0xffffffffffffu64 }
+    if i == 0usize { first_k = k }
+    diff = diff | (k ^ first_k)
+    if k < min_k { min_k = k }
+    if k > max_k { max_k = k }
+  }
+  let range = max_k - min_k
+  if range == 0u64 { return }
+  let take_counting = !use_rank && range <= 131071u64 && range <= to_u64(count)
+  if take_counting {
+    // Relative keys for the counting passes: one subtracting pass
+    // replaces a subtraction in every radix iteration.
+    var off = 0usize
+    let end_off = count * 16usize
+    while off < end_off {
+      store_u64(recs, off, wrapping_sub(load_u64(recs, off), min_k))
+      off = wrapping_add(off, 16usize)
+    }
+    counting_key_sort(recs, aux, count, desc, range)
+    return
+  }
+  if use_rank {
+    lsd_key_sort(recs, aux, count, desc, min_k, range, true)
+    return
+  }
+  // Raw MSD on unmodified rec_p keys: start at the highest byte
+  // where keys actually differ.
+  var top: Int = 7
+  while top > 0 && ((diff >> to_u64(to_usize(top) * 8usize)) & 0xffu64) == 0u64 { top -= 1 }
+  msd_key_rec(recs, aux, recs, 0usize, count, top, desc)
+}
+
+// Whole-line numeric radix over the ordered decimal rank already
+// packed in rec_p by field_key. Declines (false, before mutating)
+// when any key is untagged (record too long to cache a rank).
+// Equal-rank groups are then resolved exactly: truncated ranks
+// (KEY_MORE) and default-mode tie-breaks go through the existing
+// comparators, so ordering matches compare_keyed.
+fn numeric_radix(buf: RawPtr, recs: RawPtr, aux: RawPtr, count: USize, ref cfg: SortConfig) unsafe io -> Bool {
+  if count < 2usize { return true }
+  for i in 0usize..count {
+    if (rec_p(recs, i) & KEY_TAG) != KEY_TAG { return false }
+  }
+  radix_key_passes(recs, aux, count, cfg.desc, 0)
+  var g = 0usize
+  while g < count {
+    let gkey = (rec_p(recs, g) >> 16u64) & 0xffffffffffffu64
+    var e = g + 1usize
+    var has_more = (rec_p(recs, g) & KEY_MORE) != 0u64
+    while e < count {
+      let pe = rec_p(recs, e)
+      if ((pe >> 16u64) & 0xffffffffffffu64) != gkey { break }
+      if (pe & KEY_MORE) != 0u64 { has_more = true }
+      e += 1usize
+    }
+    if e - g > 1usize && (has_more || (!cfg.unique && !cfg.stable)) {
+      if e - g <= 64usize {
+        insertion_sort(buf, recs, g, e - 1usize, cfg)
+      } else {
+        sort_recs(buf, ptr_off(recs, g * 16usize), e - g, cfg, 1usize)
+      }
+    }
+    g = e
+  }
+  true
+}
+
+// MSD reloads rec_p with suffix prefixes; restore the full-record
+// prefix so later stages (unique checks via equal_tail) see the
+// invariant that equal rec_p means equal first bytes.
+fn restore_prefixes(buf: RawPtr, recs: RawPtr, lo: USize, hi: USize, buf_end: USize) unsafe {
+  for i in lo..hi {
+    let span = rec_span(recs, i)
+    let off = span_off(span)
+    let len = span_len(span)
+    rec_set(recs, i, load_prefix(buf, off, len, buf_end), to_u32(off), to_u32(len))
+  }
+}
+
+fn sort_block(buf: RawPtr, recs: RawPtr, count: USize, ref cfg: SortConfig, threads: USize, refine: Bool, allow_aux: Bool, buf_end: USize, canonical: Bool, max_len: USize, probe_width: USize) unsafe io -> (USize, USize, USize, Bool) {
+  let whole_numeric = cfg.numeric && !cfg.has_key && !cfg.fold_case
+  if canonical && whole_numeric && !allow_aux {
+    // Canonical biased keys in rec_p are not rank keys; restore
+    // decimal ranks so the comparison paths below stay correct.
+    for i in 0usize..count {
+      let span = rec_span(recs, i)
+      let o = span_off(span)
+      let l = span_len(span)
+      let rp = field_key(buf, o, l, buf_end, cfg)
+      rec_set(recs, i, rp, to_u32(o), to_u32(l))
+    }
+  }
+  if allow_aux {
+    if whole_numeric && canonical {
+      let aux = heap_alloc(count * 16usize)
+      radix_key_passes(recs, aux, count, cfg.desc, 1)
+      heap_free(aux)
+      return (0usize, count, 0usize, true)
+    }
+    if whole_numeric {
+      let aux = heap_alloc(count * 16usize)
+      let ok = numeric_radix(buf, recs, aux, count, cfg)
+      heap_free(aux)
+      if ok { return (0usize, count, 0usize, false) }
+    } else if !general(cfg) {
+      if max_len <= 8usize && mem_find_byte(buf, buf_end, 0u8) == buf_end {
+        let aux = heap_alloc(count * 16usize)
+        radix_key_passes(recs, aux, count, cfg.desc, 2)
+        heap_free(aux)
+        return (0usize, count, probe_width, false)
+      }
+      let cnt16 = if count >= 2048usize {
+        let p16 = heap_alloc(265216usize)
+        zero_cnt16(p16)
+        p16
+      } else {
+        ptr_from_int(0usize)
+      }
+      if probe_width > 0usize {
+        // Indexing already stripped the common probe prefix into
+        // shortened spans (prefix_block middle-range semantics).
+        // Try in-place level-0 partition first to avoid a full-size aux array.
+        if !cfg.stable && msd_try_inplace_level0(buf, recs, count, cfg.desc, buf_end, cfg.unique, cnt16) {
+          if int_from_ptr(cnt16) != 0usize { heap_free(cnt16) }
+          return (0usize, count, probe_width, false)
+        }
+        let aux = heap_alloc(count * 16usize)
+        msd_rec(buf, recs, aux, recs, 0usize, count, 0usize, 0usize, cfg.desc, buf_end, cfg.unique, cnt16)
+        heap_free(aux)
+        if int_from_ptr(cnt16) != 0usize { heap_free(cnt16) }
+        return (0usize, count, probe_width, false)
+      }
+      var left = 0usize
+      var right = count
+      var width = 0usize
+      if count > 32usize {
+        let pb = prefix_block(buf, recs, count, cfg.desc, buf_end)
+        left = pb.0
+        right = pb.1
+        width = pb.2
+      }
+      if width > 0usize {
+        let aux = heap_alloc(count * 16usize)
+        if left > 1usize {
+          msd_rec(buf, recs, aux, recs, 0usize, left, 0usize, 0usize, cfg.desc, buf_end, cfg.unique, cnt16)
+          if cfg.unique { restore_prefixes(buf, recs, 0usize, left, buf_end) }
+        }
+        msd_rec(buf, ptr_off(recs, left * 16usize), aux, ptr_off(recs, left * 16usize), 0usize, right - left, 0usize, 0usize, cfg.desc, buf_end, cfg.unique, cnt16)
+        if count - right > 1usize {
+          msd_rec(buf, ptr_off(recs, right * 16usize), aux, ptr_off(recs, right * 16usize), 0usize, count - right, 0usize, 0usize, cfg.desc, buf_end, cfg.unique, cnt16)
+          if cfg.unique { restore_prefixes(buf, ptr_off(recs, right * 16usize), 0usize, count - right, buf_end) }
+        }
+        heap_free(aux)
+        if int_from_ptr(cnt16) != 0usize { heap_free(cnt16) }
+        return (left, right, width, false)
+      }
+      if !cfg.stable && msd_try_inplace_level0(buf, recs, count, cfg.desc, buf_end, cfg.unique, cnt16) {
+        if int_from_ptr(cnt16) != 0usize { heap_free(cnt16) }
+        if cfg.unique { restore_prefixes(buf, recs, 0usize, count, buf_end) }
+        return (0usize, count, 0usize, false)
+      }
+      let aux = heap_alloc(count * 16usize)
+      msd_rec(buf, recs, aux, recs, 0usize, count, 0usize, 0usize, cfg.desc, buf_end, cfg.unique, cnt16)
+      heap_free(aux)
+      if int_from_ptr(cnt16) != 0usize { heap_free(cnt16) }
+      if cfg.unique { restore_prefixes(buf, recs, 0usize, count, buf_end) }
+      return (0usize, count, 0usize, false)
+    }
+  }
+  if probe_width > 0usize && !general(cfg) {
+    // Indexing already stripped the probe prefix into shortened
+    // spans; sort that range and report the width so the caller
+    // restores full spans on write (the aux==0 path previously
+    // re-probed the shortened descriptors and lost the skip,
+    // truncating output for small probe-prefixed chunks).
+    sort_range(buf, recs, count, cfg, threads, refine, buf_end)
+    return (0usize, count, probe_width, false)
+  }
+  if ordered_chunk(buf, recs, count, cfg) { return (0usize, count, 0usize, false) }
   if general(cfg) || count < 32usize {
     sort_recs(buf, recs, count, cfg, worker_count(count, threads, cfg))
-    return (0usize, count, 0usize)
+    return (0usize, count, 0usize, false)
   }
-  let (left, right, width) = prefix_block(buf, recs, count, cfg.desc)
-  if left > 1usize { sort_range(buf, recs, left, cfg, threads, refine) }
-  sort_range(buf, ptr_off(recs, left * 16usize), right - left, cfg, threads, refine)
-  if count - right > 1usize { sort_range(buf, ptr_off(recs, right * 16usize), count - right, cfg, threads, refine) }
-  (left, right, width)
+  let (left, right, width) = prefix_block(buf, recs, count, cfg.desc, buf_end)
+  if left > 1usize { sort_range(buf, recs, left, cfg, threads, refine, buf_end) }
+  sort_range(buf, ptr_off(recs, left * 16usize), right - left, cfg, threads, refine, buf_end)
+  if count - right > 1usize { sort_range(buf, ptr_off(recs, right * 16usize), count - right, cfg, threads, refine, buf_end) }
+  (left, right, width, false)
 }
 
 /* =========================================================================
-   General keyed / numeric / fold-case sort options (-n, -f, -t, -k, -o)
-   ========================================================================= */
+General keyed / numeric / fold-case sort options (-n, -f, -t, -k, -o)
+========================================================================= */
 /// Ordering, field selection, memory target in bytes and output for sort_files_ex.
 pub struct SortConfig {
   pub desc: Bool = false
@@ -555,10 +2714,10 @@ pub struct SortConfig {
   pub has_sep: Bool = false
   pub sep: U8 = 0u8
   pub has_key: Bool = false
-  pub k_start_field: USize = 0usize  /* 1-based, 0 = whole line */
-  pub k_start_char: USize = 0usize  /* 1-based, 0 = start of field */
-  pub k_end_field: USize = 0usize  /* 1-based, 0 = end of line */
-  pub k_end_char: USize = 0usize  /* 1-based, 0 = end of field */
+  pub k_start_field: USize = 0usize /* 1-based, 0 = whole line */
+  pub k_start_char: USize = 0usize /* 1-based, 0 = start of field */
+  pub k_end_field: USize = 0usize /* 1-based, 0 = end of line */
+  pub k_end_char: USize = 0usize /* 1-based, 0 = end of field */
   pub k_numeric: Bool = false
   pub k_desc: Bool = false
   pub k_fold: Bool = false
@@ -686,7 +2845,7 @@ fn decimal_span(buf: RawPtr, off: USize, len: USize) unsafe -> Decimal {
     while stop > frac && load_u8(buf, stop - 1usize) == 48u8 { stop -= 1usize }
   }
   Decimal(negative: neg && (last > pos || stop > frac), start: pos, digits: last - pos,
-          fraction: frac, places: stop - frac)
+    fraction: frac, places: stop - frac)
 }
 
 fn cmp_numeric_span(ba: RawPtr, oa: USize, la: USize, bb: RawPtr, ob: USize, lb: USize) unsafe -> Int {
@@ -754,10 +2913,10 @@ fn decimal_rank(buf: RawPtr, start: USize, size: USize) unsafe -> U64 {
   if n.negative { NUMBER_BIAS - magnitude } else { NUMBER_BIAS + magnitude }
 }
 
-fn text_rank(buf: RawPtr, start: USize, size: USize, fold: Bool) unsafe -> U64 {
+fn text_rank(buf: RawPtr, start: USize, size: USize, fold: Bool, end: USize) unsafe -> U64 {
   // At most five bytes, padded on the right. The length distinguishes
   // embedded trailing NULs from padding.
-  var text = load_prefix(buf, start, size) >> 24u64
+  var text = load_prefix(buf, start, size, end) >> 24u64
   if fold {
     // Set bit 7 for ASCII bytes in [97, 123). Mask off high bits before
     // adding so no byte can carry into its neighbor. Skip non-ASCII bytes.
@@ -769,23 +2928,23 @@ fn text_rank(buf: RawPtr, start: USize, size: USize, fold: Bool) unsafe -> U64 {
   (text << 4u64) | (to_u64(size) << 1u64)
 }
 
-fn field_key(buf: RawPtr, off: USize, len: USize, ref cfg: SortConfig) unsafe -> U64 {
+fn field_key(buf: RawPtr, off: USize, len: USize, end: USize, ref cfg: SortConfig) unsafe -> U64 {
   let (start, size) = extract_key_span(buf, off, len, cfg)
   let rel = start - off
   let span = (to_u64(size) << 32u64) | to_u64(rel)
   if rel > 255usize || size > 255usize { return span }
   let value = if numeric_key(cfg) { decimal_rank(buf, start, size) }
-              else if size <= 5usize { text_rank(buf, start, size, folded_key(cfg)) }
-              else { return span }
+  else if size <= 5usize { text_rank(buf, start, size, folded_key(cfg), end) }
+  else { return span }
   // Split the ordered value around the tag bits. The low 16 bits hold
   // size and relative offset so the key survives buffer moves and spills.
   (KEY_TAG | ((value >> 15u64) << 32u64) | ((value & 0x7fffu64) << 16u64) |
     (to_u64(size) << 8u64) | to_u64(rel))
 }
 
-macro rec_sort_key(buf, off, len, cfg) {
-  if general($cfg) { field_key($buf, $off, $len, $cfg) }
-  else { load_prefix($buf, $off, $len) }
+macro rec_sort_key(buf, off, len, end, cfg) {
+  if general($cfg) { field_key($buf, $off, $len, $end, $cfg) }
+  else { load_prefix($buf, $off, $len, $end) }
 }
 
 @inline(always)
@@ -802,8 +2961,8 @@ fn compare_fields(ba: RawPtr, oa: USize, a: U64, bb: RawPtr, ob: USize, b: U64, 
   let ka_l = span_len(sa)
   let kb_l = span_len(sb)
   let c = if numeric_key(cfg) { cmp_numeric_span(ba, ka_o, ka_l, bb, kb_o, kb_l) }
-          else if folded_key(cfg) { cmp_fold_span(ba, ka_o, ka_l, bb, kb_o, kb_l) }
-          else { cmp_raw_span(ba, ka_o, ka_l, bb, kb_o, kb_l) }
+  else if folded_key(cfg) { cmp_fold_span(ba, ka_o, ka_l, bb, kb_o, kb_l) }
+  else { cmp_raw_span(ba, ka_o, ka_l, bb, kb_o, kb_l) }
   let desc = if cfg.has_key { cfg.k_desc } else { cfg.desc }
   if desc { 0 - c } else { c }
 }
@@ -915,8 +3074,10 @@ impl RawOut {
     } else if len >= 4usize && len < 8usize {
       store_u32(self.buf, dst, load_u32(src, off))
       store_u32(self.buf, dst + len - 4usize, load_u32(src, off + len - 4usize))
-    } else if len > 0usize {
+    } else if len > 16usize {
       copy_bytes(ptr_off(self.buf, dst), ptr_off(src, off), len)
+    } else {
+      for k in 0usize..len { store_u8(self.buf, dst + k, load_u8(src, off + k)) }
     }
     store_u8(self.buf, dst + len, 10u8)
     self.len = dst + len + 1usize
@@ -945,26 +3106,148 @@ fn shift_left(buf: RawPtr, src_off: USize, len: USize) unsafe {
   }
 }
 
-fn write_sorted_chunk(buf: RawPtr, recs: RawPtr, count: USize, skip: USize,
-                      ref cfg: SortConfig, inout out: RawOut) unsafe io fails String {
+fn write_sorted_chunk(buf: RawPtr, recs: RawPtr, count: USize, skip: USize, buf_end: USize,
+  ref cfg: SortConfig, canonical: Bool, inout out: RawOut) unsafe io fails String {
+  let obuf = out.buf
+  let ocap = out.cap
+  var olen = out.len
+  let end_off = count * 16usize
+  if !cfg.unique {
+    /* Runtime gather (intrinsic 283): AVX2 copies with 4-record
+       lookahead prefetch; flush-and-resume through the state block
+       mirrors the loop below, including the oversized-line path. */
+    var gst: [USize; 5] = [count, buf_end, ocap, 0usize, olen]
+    let gst_p = addr_of(gst[0usize])
+    if mem_gather_lines(buf, recs, obuf, gst_p, skip) != 0usize {
+      while gst[3usize] < count {
+        out.len = gst[4usize]
+        out.flush()?
+        gst[4usize] = out.len
+        let before = gst[3usize]
+        let _ = mem_gather_lines(buf, recs, obuf, gst_p, skip)
+        if gst[3usize] == before {
+          let span = load_u64(recs, before * 16usize + 8usize)
+          let full_off = to_usize(span & 0xffffffffu64) - skip
+          let full_len = to_usize(span >> 32u64) + skip
+          out.len = gst[4usize]
+          (inout out).write_line_raw(buf, full_off, full_len)?
+          gst[4usize] = out.len
+          gst[3usize] = before + 1usize
+        }
+      }
+      out.len = gst[4usize]
+      return
+    }
+    var off16 = 8usize
+    while off16 < end_off {
+      let span = load_u64(recs, off16)
+      let full_off = to_usize(span & 0xffffffffu64) - skip
+      let full_len = to_usize(span >> 32u64) + skip
+      let total = full_len + 1usize
+      if total > ocap - olen {
+        out.len = olen
+        out.flush()?
+        olen = out.len
+        if full_len >= ocap {
+          (inout out).write_line_raw(buf, full_off, full_len)?
+          olen = out.len
+          off16 = wrapping_add(off16, 16usize)
+          continue
+        }
+      }
+      if full_len > 16usize {
+        if full_off + full_len < buf_end {
+          copy_bytes(ptr_off(obuf, olen), ptr_off(buf, full_off), total)
+        } else {
+          copy_bytes(ptr_off(obuf, olen), ptr_off(buf, full_off), full_len)
+          store_u8(obuf, olen + full_len, 10u8)
+        }
+      } else {
+        if full_len >= 8usize {
+          store_u64(obuf, olen, load_u64(buf, full_off))
+          store_u64(obuf, olen + full_len - 8usize, load_u64(buf, full_off + full_len - 8usize))
+        } else if full_len >= 4usize {
+          store_u32(obuf, olen, load_u32(buf, full_off))
+          store_u32(obuf, olen + full_len - 4usize, load_u32(buf, full_off + full_len - 4usize))
+        } else {
+          var kk = 0usize
+          while kk < full_len {
+            store_u8(obuf, olen + kk, load_u8(buf, full_off + kk))
+            kk += 1usize
+          }
+        }
+        store_u8(obuf, olen + full_len, 10u8)
+      }
+      olen = wrapping_add(olen, total)
+      off16 = wrapping_add(off16, 16usize)
+    }
+    out.len = olen
+    return
+  }
   let keyed = general(cfg)
   let unique = cfg.unique
-  var previous = 0usize
-  for i in 0usize..count {
-    let off = rec_off(recs, i)
-    let len = rec_len(recs, i)
-    if unique && i != 0usize {
-      let a = rec_p(recs, i)
-      let b = rec_p(recs, previous)
-      if keyed {
-        if compare_keys(buf, off, a, buf, rec_off(recs, previous), b, cfg) == 0 { continue }
-      } else if a == b && equal_tail(buf, off, len, buf, rec_off(recs, previous), rec_len(recs, previous)) {
+  var prev_p = 0u64
+  var prev_span = 0u64
+  var has_prev = false
+  var off16 = 0usize
+  while off16 < end_off {
+    let a = load_u64(recs, off16)
+    let span = load_u64(recs, off16 + 8usize)
+    let off = span_off(span)
+    let len = span_len(span)
+    if unique && has_prev {
+      var dup = false
+      if canonical {
+        dup = a == prev_p
+      } else if keyed {
+        dup = compare_keys(buf, off, a, buf, span_off(prev_span), prev_p, cfg) == 0
+      } else {
+        dup = a == prev_p && equal_tail(buf, off, len, buf, span_off(prev_span), span_len(prev_span))
+      }
+      if dup {
+        off16 = wrapping_add(off16, 16usize)
         continue
       }
     }
-    (inout out).write_line_raw(buf, off - skip, len + skip)?
-    previous = i
+    let full_off = off - skip
+    let full_len = len + skip
+    if full_len + 1usize > ocap - olen {
+      out.len = olen
+      out.flush()?
+      olen = out.len
+      if full_len >= ocap {
+        (inout out).write_line_raw(buf, full_off, full_len)?
+        olen = out.len
+        prev_p = a
+        prev_span = span
+        has_prev = true
+        off16 = wrapping_add(off16, 16usize)
+        continue
+      }
+    }
+    if full_len >= 8usize && full_len <= 16usize {
+      store_u64(obuf, olen, load_u64(buf, full_off))
+      store_u64(obuf, olen + full_len - 8usize, load_u64(buf, full_off + full_len - 8usize))
+    } else if full_len >= 4usize && full_len < 8usize {
+      store_u32(obuf, olen, load_u32(buf, full_off))
+      store_u32(obuf, olen + full_len - 4usize, load_u32(buf, full_off + full_len - 4usize))
+    } else if full_len > 16usize {
+      copy_bytes(ptr_off(obuf, olen), ptr_off(buf, full_off), full_len)
+    } else {
+      var kk = 0usize
+      while kk < full_len {
+        store_u8(obuf, olen + kk, load_u8(buf, full_off + kk))
+        kk += 1usize
+      }
+    }
+    store_u8(obuf, olen + full_len, 10u8)
+    olen += full_len + 1usize
+    prev_p = a
+    prev_span = span
+    has_prev = true
+    off16 = wrapping_add(off16, 16usize)
   }
+  out.len = olen
 }
 
 struct RunStream {
@@ -1023,7 +3306,7 @@ fn run_advance(inout rs: RunStream, ref cfg: SortConfig) io fails String {
         rs.rec_len = rel
         rs.pos += rel
         if rel < avail { rs.pos += 1usize }
-        let key = unsafe { rec_sort_key!(rs.buf, rs.rec_off, rel, cfg) }
+        let key = unsafe { rec_sort_key!(rs.buf, rs.rec_off, rel, rs.filled, cfg) }
         rs.rec_p = key
         rs.has_rec = true
         return
@@ -1203,6 +3486,964 @@ fn merge_runs(ref runs: List[SortRun], start_idx: USize, ref cfg: SortConfig, in
   }
 }
 
+// Register-resident shellsort for plain u64 key leaves. Asc and
+// desc are separate tight loops over byte offsets: no per-compare
+// direction branch, no index multiplication.
+fn sort_u64_leaf(arr: RawPtr, lo: USize, hi: USize, desc: Bool) unsafe {
+  let lo_b = lo << 3usize
+  let hi_b = hi << 3usize
+  let n = hi - lo
+  if desc {
+    if n <= 16usize {
+      var oi = lo_b + 8usize
+      while oi < hi_b {
+        let key = load_u64(arr, oi)
+        var oj = oi
+        while oj > lo_b {
+          let prev = load_u64(arr, oj - 8usize)
+          if prev >= key { break }
+          store_u64(arr, oj, prev)
+          oj -= 8usize
+        }
+        store_u64(arr, oj, key)
+        oi += 8usize
+      }
+      return
+    }
+    var gap = n / 3usize + 1usize
+    while gap >= 1usize {
+      let gap_b = gap << 3usize
+      var oi = lo_b + gap_b
+      while oi < hi_b {
+        let key = load_u64(arr, oi)
+        var oj = oi
+        while oj >= lo_b + gap_b {
+          let prev = load_u64(arr, oj - gap_b)
+          if prev >= key { break }
+          store_u64(arr, oj, prev)
+          oj -= gap_b
+        }
+        store_u64(arr, oj, key)
+        oi += 8usize
+      }
+      if gap <= 1usize { break }
+      gap /= 3usize
+      if gap < 1usize { gap = 1usize }
+    }
+    return
+  }
+  if n <= 16usize {
+    var oi = lo_b + 8usize
+    while oi < hi_b {
+      let key = load_u64(arr, oi)
+      var oj = oi
+      while oj > lo_b {
+        let prev = load_u64(arr, oj - 8usize)
+        if prev <= key { break }
+        store_u64(arr, oj, prev)
+        oj -= 8usize
+      }
+      store_u64(arr, oj, key)
+      oi += 8usize
+    }
+    return
+  }
+  var gap = n / 3usize + 1usize
+  while gap >= 1usize {
+    let gap_b = gap << 3usize
+    var oi = lo_b + gap_b
+    while oi < hi_b {
+      let key = load_u64(arr, oi)
+      var oj = oi
+      while oj >= lo_b + gap_b {
+        let prev = load_u64(arr, oj - gap_b)
+        if prev <= key { break }
+        store_u64(arr, oj, prev)
+        oj -= gap_b
+      }
+      store_u64(arr, oj, key)
+      oi += 8usize
+    }
+    if gap <= 1usize { break }
+    gap /= 3usize
+    if gap < 1usize { gap = 1usize }
+  }
+}
+
+// 4-parameter histogram/scatter over a plain [u64] key range
+// given as (base ptr, byte length). No lo arithmetic, no
+// min/max tracking inside the loops.
+fn u64_hist_byte(src_lo: RawPtr, len_bytes: USize, cnt_ptr: RawPtr, shift: U64) unsafe {
+  let sh = shift & 63u64
+  var off = 0usize
+  while off < len_bytes {
+    let d_off = to_usize((load_u64(src_lo, off) >> sh) & 0xffu64) << 2usize
+    let c = load_u32(cnt_ptr, d_off)
+    store_u32(cnt_ptr, d_off, wrapping_add(c, 1u32))
+    off = wrapping_add(off, 8usize)
+  }
+}
+
+fn u64_scatter_byte(src_lo: RawPtr, dst_lo: RawPtr, len_bytes: USize, pos_ptr: RawPtr, shift: U64) unsafe {
+  let sh = shift & 63u64
+  var off = 0usize
+  while off < len_bytes {
+    let p = load_u64(src_lo, off)
+    let d_off = to_usize((p >> sh) & 0xffu64) << 2usize
+    let at32 = load_u32(pos_ptr, d_off)
+    store_u32(pos_ptr, d_off, wrapping_add(at32, 1u32))
+    store_u64(dst_lo, to_usize(at32) << 3usize, p)
+    off = wrapping_add(off, 8usize)
+  }
+}
+
+// Median-of-three 3-way quicksort for u64 key leaves using byte
+// offsets directly (zero shifts or signed casts in the inner loop).
+fn qsort_u64_asc(arr: RawPtr, lo: USize, hi: USize, lim: USize) unsafe {
+  var lo_b = lo << 3usize
+  var hi_b = hi << 3usize
+  var lim2 = lim
+  while hi_b - lo_b > 192usize {
+    if lim2 == 0usize { sort_u64_leaf(arr, lo_b >> 3usize, hi_b >> 3usize, false); return }
+    lim2 -= 1usize
+    let mid_b = (lo_b + ((hi_b - lo_b) >> 1usize)) & 0xfffffffffffffff8usize
+    let last_b = hi_b - 8usize
+    let va = load_u64(arr, lo_b)
+    let vb = load_u64(arr, mid_b)
+    let vc = load_u64(arr, last_b)
+    var pivot = vb
+    if (vc <= va && va <= vb) || (vb <= va && va <= vc) { pivot = va }
+    else if (va <= vc && vc <= vb) || (vb <= vc && vc <= va) { pivot = vc }
+    var lt = lo_b
+    var ii = lo_b
+    var gt = last_b
+    loop {
+      let v = load_u64(arr, ii)
+      if v < pivot {
+        let lv = load_u64(arr, lt)
+        store_u64(arr, ii, lv)
+        store_u64(arr, lt, v)
+        lt = wrapping_add(lt, 8usize)
+        if ii == gt { ii = wrapping_add(ii, 8usize); break }
+        ii = wrapping_add(ii, 8usize)
+      } else if v > pivot {
+        let gv = load_u64(arr, gt)
+        store_u64(arr, ii, gv)
+        store_u64(arr, gt, v)
+        if gt == ii { break }
+        gt = wrapping_sub(gt, 8usize)
+      } else {
+        if ii == gt { ii = wrapping_add(ii, 8usize); break }
+        ii = wrapping_add(ii, 8usize)
+      }
+    }
+    let left_n = lt - lo_b
+    let right_lo = ii
+    let right_n = hi_b - right_lo
+    if left_n < right_n {
+      if left_n > 8usize { qsort_u64_asc(arr, lo_b >> 3usize, lt >> 3usize, lim2) }
+      lo_b = right_lo
+    } else {
+      if right_n > 8usize { qsort_u64_asc(arr, right_lo >> 3usize, hi_b >> 3usize, lim2) }
+      hi_b = lt
+    }
+  }
+  sort_u64_leaf(arr, lo_b >> 3usize, hi_b >> 3usize, false)
+}
+
+fn qsort_u64_desc(arr: RawPtr, lo: USize, hi: USize, lim: USize) unsafe {
+  var lo_b = lo << 3usize
+  var hi_b = hi << 3usize
+  var lim2 = lim
+  while hi_b - lo_b > 192usize {
+    if lim2 == 0usize { sort_u64_leaf(arr, lo_b >> 3usize, hi_b >> 3usize, true); return }
+    lim2 -= 1usize
+    let mid_b = (lo_b + ((hi_b - lo_b) >> 1usize)) & 0xfffffffffffffff8usize
+    let last_b = hi_b - 8usize
+    let va = load_u64(arr, lo_b)
+    let vb = load_u64(arr, mid_b)
+    let vc = load_u64(arr, last_b)
+    var pivot = vb
+    if (vc <= va && va <= vb) || (vb <= va && va <= vc) { pivot = va }
+    else if (va <= vc && vc <= vb) || (vb <= vc && vc <= va) { pivot = vc }
+    var lt = lo_b
+    var ii = lo_b
+    var gt = last_b
+    loop {
+      let v = load_u64(arr, ii)
+      if v > pivot {
+        let lv = load_u64(arr, lt)
+        store_u64(arr, ii, lv)
+        store_u64(arr, lt, v)
+        lt = wrapping_add(lt, 8usize)
+        if ii == gt { ii = wrapping_add(ii, 8usize); break }
+        ii = wrapping_add(ii, 8usize)
+      } else if v < pivot {
+        let gv = load_u64(arr, gt)
+        store_u64(arr, ii, gv)
+        store_u64(arr, gt, v)
+        if gt == ii { break }
+        gt = wrapping_sub(gt, 8usize)
+      } else {
+        if ii == gt { ii = wrapping_add(ii, 8usize); break }
+        ii = wrapping_add(ii, 8usize)
+      }
+    }
+    let left_n = lt - lo_b
+    let right_lo = ii
+    let right_n = hi_b - right_lo
+    if left_n < right_n {
+      if left_n > 8usize { qsort_u64_desc(arr, lo_b >> 3usize, lt >> 3usize, lim2) }
+      lo_b = right_lo
+    } else {
+      if right_n > 8usize { qsort_u64_desc(arr, right_lo >> 3usize, hi_b >> 3usize, lim2) }
+      hi_b = lt
+    }
+  }
+  sort_u64_leaf(arr, lo_b >> 3usize, hi_b >> 3usize, true)
+}
+
+fn qsort_u64(arr: RawPtr, lo: USize, hi: USize, desc: Bool) unsafe {
+  if desc {
+    qsort_u64_desc(arr, lo, hi, 32usize)
+  } else {
+    qsort_u64_asc(arr, lo, hi, 32usize)
+  }
+}
+
+fn u64_hist16_sparse(src_lo: RawPtr, len_bytes: USize, cnt16: RawPtr, used: RawPtr, cap: USize, shift: U64) unsafe -> USize {
+  let sh = shift & 63u64
+  var nu = 0usize
+  var off = 0usize
+  while off < len_bytes {
+    let d = to_usize((load_u64(src_lo, off) >> sh) & 0xffffu64)
+    let d_off = d << 2usize
+    let c = load_u32(cnt16, d_off)
+    if c == 0u32 {
+      if nu >= cap { return cap + 1usize }
+      store_u32(used, nu << 2usize, to_u32(d))
+      nu = wrapping_add(nu, 1usize)
+    }
+    store_u32(cnt16, d_off, wrapping_add(c, 1u32))
+    off = wrapping_add(off, 8usize)
+  }
+  nu
+}
+
+fn u64_scatter16(src_lo: RawPtr, dst_lo: RawPtr, len_bytes: USize, pos16: RawPtr, shift: U64) unsafe {
+  let sh = shift & 63u64
+  var off = 0usize
+  while off < len_bytes {
+    let p = load_u64(src_lo, off)
+    let d_off = to_usize((p >> sh) & 0xffffu64) << 2usize
+    let at32 = load_u32(pos16, d_off)
+    store_u32(pos16, d_off, wrapping_add(at32, 1u32))
+    store_u64(dst_lo, to_usize(at32) << 3usize, p)
+    off = wrapping_add(off, 8usize)
+  }
+}
+
+fn msd_u64_final16(src: RawPtr, dst: RawPtr, home: RawPtr, lo: USize, hi: USize, top_byte: Int, desc: Bool, cnt16: RawPtr) unsafe -> Bool {
+  let n = hi - lo
+  let len_bytes = n << 3usize
+  let src_lo = ptr_off(src, lo << 3usize)
+  let dst_lo = ptr_off(dst, lo << 3usize)
+  let shift16 = to_u64(to_usize(top_byte - 1) * 8usize) & 63u64
+  let used_p = ptr_off(cnt16, 262144usize)
+  let nu = u64_hist16_sparse(src_lo, len_bytes, cnt16, used_p, 512usize, shift16)
+  if nu > 512usize {
+    clear_cnt16_used(cnt16, used_p, 512usize)
+    return false
+  }
+  if nu <= 1usize {
+    clear_cnt16_used(cnt16, used_p, nu)
+    if int_from_ptr(src) != int_from_ptr(home) {
+      copy_bytes(ptr_off(home, lo << 3usize), src_lo, len_bytes)
+    }
+    return true
+  }
+  sort_u32_used(used_p, nu, desc)
+  var run = 0u32
+  var ui = 0usize
+  let end_u = nu << 2usize
+  while ui < end_u {
+    let d_off = to_usize(load_u32(used_p, ui)) << 2usize
+    let c = load_u32(cnt16, d_off)
+    store_u32(cnt16, d_off, run)
+    run += c
+    ui = wrapping_add(ui, 4usize)
+  }
+  // Scatter directly into `home` when `src != home` so no final memcpy is needed!
+  let target_lo = if int_from_ptr(src) != int_from_ptr(home) { ptr_off(home, lo << 3usize) } else { dst_lo }
+  u64_scatter16(src_lo, target_lo, len_bytes, cnt16, shift16)
+  clear_cnt16_used(cnt16, used_p, nu)
+  if int_from_ptr(src) == int_from_ptr(home) {
+    copy_bytes(src_lo, dst_lo, len_bytes)
+  }
+  true
+}
+
+fn msd_u64_try_step16(src: RawPtr, dst: RawPtr, home: RawPtr, lo: USize, hi: USize, top_byte: Int, low_byte: Int, desc: Bool, cnt16: RawPtr) unsafe -> Bool {
+  if top_byte - 1 <= low_byte {
+    return msd_u64_final16(src, dst, home, lo, hi, top_byte, desc, cnt16)
+  }
+  let n = hi - lo
+  let len_bytes = n << 3usize
+  let src_lo = ptr_off(src, lo << 3usize)
+  let dst_lo = ptr_off(dst, lo << 3usize)
+  let shift16 = to_u64(to_usize(top_byte - 1) * 8usize) & 63u64
+  let used_p = ptr_off(cnt16, 262144usize)
+  let nu = u64_hist16_sparse(src_lo, len_bytes, cnt16, used_p, 512usize, shift16)
+  if nu > 512usize {
+    clear_cnt16_used(cnt16, used_p, 512usize)
+    return false
+  }
+  if nu <= 1usize {
+    clear_cnt16_used(cnt16, used_p, nu)
+    msd_u64_rec(src, dst, home, lo, hi, top_byte - 2, low_byte, desc, cnt16)
+    return true
+  }
+  sort_u32_used(used_p, nu, desc)
+  var cnts = [0u32; 512]
+  var begs = [0u32; 512]
+  var run = 0u32
+  for i in 0usize..nu {
+    let d_off = to_usize(load_u32(used_p, i << 2usize)) << 2usize
+    let c = load_u32(cnt16, d_off)
+    cnts[i] = c
+    begs[i] = run
+    store_u32(cnt16, d_off, run)
+    run += c
+  }
+  u64_scatter16(src_lo, dst_lo, len_bytes, cnt16, shift16)
+  clear_cnt16_used(cnt16, used_p, nu)
+  for i in 0usize..nu {
+    let c = cnts[i]
+    let blo = lo + to_usize(begs[i])
+    if c > 1u32 {
+      msd_u64_rec(dst, src, home, blo, blo + to_usize(c), top_byte - 2, low_byte, desc, cnt16)
+    } else if c == 1u32 {
+      if int_from_ptr(dst) != int_from_ptr(home) {
+        store_u64(home, blo << 3usize, load_u64(dst, blo << 3usize))
+      }
+    }
+  }
+  true
+}
+
+// MSD radix over a plain [u64] key array (whole-line keys for
+// <=8-byte NUL-free records). Results land in `home`.
+fn msd_u64_rec(src: RawPtr, dst: RawPtr, home: RawPtr, lo: USize, hi: USize, top_byte: Int, low_byte: Int, desc: Bool, cnt16: RawPtr) unsafe {
+  let n = hi - lo
+  if n <= 1usize {
+    if n == 1usize && int_from_ptr(src) != int_from_ptr(home) {
+      store_u64(home, lo << 3usize, load_u64(src, lo << 3usize))
+    }
+    return
+  }
+  if top_byte < low_byte {
+    if int_from_ptr(src) != int_from_ptr(home) {
+      copy_bytes(ptr_off(home, lo << 3usize), ptr_off(src, lo << 3usize), n << 3usize)
+    }
+    return
+  }
+  if n <= 48usize {
+    qsort_u64(src, lo, hi, desc)
+    if int_from_ptr(src) != int_from_ptr(home) {
+      copy_bytes(ptr_off(home, lo << 3usize), ptr_off(src, lo << 3usize), n << 3usize)
+    }
+    return
+  }
+  if int_from_ptr(cnt16) != 0usize && n >= 48usize && top_byte >= 1 && top_byte > low_byte {
+    if msd_u64_try_step16(src, dst, home, lo, hi, top_byte, low_byte, desc, cnt16) {
+      return
+    }
+  }
+  let shift = to_u64(to_usize(top_byte) * 8usize)
+  let len_bytes = n << 3usize
+  let src_lo = ptr_off(src, lo << 3usize)
+  let dst_lo = ptr_off(dst, lo << 3usize)
+  var cnt = [0u32; 256]
+  let cnt_ptr = addr_of(cnt[0usize])
+  u64_hist_byte(src_lo, len_bytes, cnt_ptr, shift)
+  var beg = [0u32; 256]
+  var pos = [0u32; 256]
+  var nonempty = 0usize
+  var run = 0u32
+  for k in 0usize..256usize {
+    let b = if desc { 255usize - k } else { k }
+    let c = cnt[b]
+    if c > 0u32 {
+      nonempty += 1usize
+      beg[b] = run
+      pos[b] = run
+      run += c
+    }
+  }
+  if nonempty <= 1usize {
+    if top_byte <= low_byte {
+      if int_from_ptr(src) != int_from_ptr(home) {
+        copy_bytes(ptr_off(home, lo << 3usize), src_lo, len_bytes)
+      }
+      return
+    }
+    msd_u64_rec(src, dst, home, lo, hi, top_byte - 1, low_byte, desc, cnt16)
+    return
+  }
+  u64_scatter_byte(src_lo, dst_lo, len_bytes, addr_of(pos[0usize]), shift)
+  if top_byte <= low_byte {
+    if int_from_ptr(dst) != int_from_ptr(home) {
+      copy_bytes(ptr_off(home, lo << 3usize), dst_lo, len_bytes)
+    }
+    return
+  }
+  for k in 0usize..256usize {
+    let b = if desc { 255usize - k } else { k }
+    let c = cnt[b]
+    if c > 1u32 {
+      let blo = lo + to_usize(beg[b])
+      msd_u64_rec(dst, src, home, blo, blo + to_usize(c), top_byte - 1, low_byte, desc, cnt16)
+    } else if c == 1u32 {
+      if int_from_ptr(dst) != int_from_ptr(home) {
+        let at = lo + to_usize(beg[b])
+        store_u64(home, at << 3usize, load_u64(dst, at << 3usize))
+      }
+    }
+  }
+}
+
+// Index a mapped plain-lex file straight into a [u64] key array.
+// Returns (false, _) if any line exceeds 8 bytes.
+fn index_short_lex_keys(buf: RawPtr, flen: USize, keys: RawPtr, nlines: USize) unsafe -> (Bool, USize, U64) {
+  var pos = 0usize
+  var line_start = 0usize
+  var rec_off = 0usize
+  var idx = 0usize
+  var max_len = 0usize
+  var diff = 0u64
+  var first_k = 0u64
+  let first_nl = mem_find_byte(buf, flen, 10u8)
+  let use_swar = first_nl <= 24usize
+  while pos < flen {
+    var width = 0usize
+    var have_k = false
+    var k_swar = 0u64
+    if use_swar && flen - pos >= 8usize {
+      let raw_word = load_u64(buf, pos)
+      let w = raw_word ^ 0x0a0a0a0a0a0a0a0au64
+      let m = wrapping_sub(w, 0x0101010101010101u64) & (w ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+      if m != 0u64 {
+        width = to_usize(ctz(m) >> 3u64)
+        have_k = true
+        k_swar = if width == 0usize { 0u64 } else { bswap(raw_word) & (0xffffffffffffffffu64 << to_u64((8usize - width) << 3usize)) }
+      } else {
+        width = 8usize + mem_find_byte(ptr_off(buf, pos + 8usize), flen - pos - 8usize, 10u8)
+      }
+    } else {
+      width = mem_find_byte(ptr_off(buf, pos), flen - pos, 10u8)
+    }
+    pos += width
+    if pos >= flen { break }
+    let len = pos - line_start
+    if len > 8usize { return (false, max_len, diff) }
+    let k = if have_k { k_swar } else { load_prefix(buf, line_start, len, flen) }
+    if idx == 0usize { first_k = k }
+    diff = diff | (k ^ first_k)
+    store_u64(keys, rec_off, k)
+    idx += 1usize
+    rec_off = wrapping_add(rec_off, 8usize)
+    if len > max_len { max_len = len }
+    pos += 1usize
+    line_start = pos
+  }
+  if line_start < flen && idx < nlines {
+    let len = flen - line_start
+    if len > 8usize { return (false, max_len, diff) }
+    let k = load_prefix(buf, line_start, len, flen)
+    if idx == 0usize { first_k = k }
+    diff = diff | (k ^ first_k)
+    store_u64(keys, rec_off, k)
+    if len > max_len { max_len = len }
+  }
+  (true, max_len, diff)
+}
+
+// Emit sorted short keys directly from their u64 values: the
+// big-endian word holds the whole line (zero padding), and the
+// length falls out of the lowest set bit (no NULs in file).
+fn emit_short_lex(keys: RawPtr, count: USize, unique: Bool, out_path: String) unsafe io fails String {
+  var out = if out_path.is_empty() { RawOut.stdout() } else { RawOut.create(out_path, OUT_BUF_CAP)? }
+  let obuf = out.buf
+  let ocap = out.cap
+  var olen = out.len
+  var prev = 0u64
+  var has_prev = false
+  var off = 0usize
+  let end_off = count << 3usize
+  while off < end_off {
+    let k = load_u64(keys, off)
+    if !unique || !has_prev || k != prev {
+      let len = if k == 0u64 { 0usize } else { 8usize - to_usize(ctz(k) >> 3u64) }
+      if olen + 9usize > ocap {
+        out.len = olen
+        out.flush()?
+        olen = out.len
+      }
+      store_u64(obuf, olen, bswap(k))
+      store_u8(obuf, olen + len, 10u8)
+      olen += len + 1usize
+    }
+    prev = k
+    has_prev = true
+    off = wrapping_add(off, 8usize)
+  }
+  out.len = olen
+  out.finish()?
+}
+
+// Whole-line <=8-byte NUL-free lex over a mapping: 8-byte keys
+// only (half the descriptor traffic). Returns false before any
+// output when the file has NULs or a longer line.
+fn try_short_lex_mapped(buf: RawPtr, flen: USize, nlines: USize, desc: Bool, unique: Bool, out_path: String) unsafe io fails String -> Bool {
+  // Fast O(1) reject when the first line is already longer than 8 bytes
+  // so long-line files never pay for a full-file NUL scan + key alloc.
+  let probe_n = if flen < 9usize { flen } else { 9usize }
+  if mem_find_byte(buf, probe_n, 10u8) > 8usize { return false }
+  if mem_find_byte(buf, flen, 0u8) != flen { return false }
+  let keys = heap_alloc(nlines * 8usize)
+  let (ok, _ml, diff) = index_short_lex_keys(buf, flen, keys, nlines)
+  if !ok {
+    heap_free(keys)
+    return false
+  }
+  var top: Int = 7
+  while top > 0 && ((diff >> to_u64(to_usize(top) * 8usize)) & 0xffu64) == 0u64 { top -= 1 }
+  var low: Int = 0
+  while low < top && ((diff >> to_u64(to_usize(low) * 8usize)) & 0xffu64) == 0u64 { low += 1 }
+  let aux = heap_alloc(nlines * 8usize)
+  let cnt16 = if nlines >= 1024usize {
+    let p16 = heap_alloc(264192usize)
+    zero_cnt16(p16)
+    p16
+  } else {
+    ptr_from_int(0usize)
+  }
+  msd_u64_rec(keys, aux, keys, 0usize, nlines, top, low, desc, cnt16)
+  if int_from_ptr(cnt16) != 0usize { heap_free(cnt16) }
+  let werr = emit_short_lex(keys, nlines, unique, out_path)
+  heap_free(keys)
+  heap_free(aux)
+  match werr {
+    .ok(_) { return true }
+    .err(e) { fail e }
+  }
+}
+
+// Tight indexing loops for the zero-copy mmap path: descriptors
+// are written directly with byte-stepping offsets and SWAR scans.
+// index_mapped_plain stores prefix keys; only valid for plain
+// byte order. Returns max record length. Caller guarantees the
+// line count matches nlines (counted first).
+// Returns (status, actual_nlines, max_len): status 1 = ok, 0 = probe
+// mismatch, -1 = rec_cap overflow (caller falls back to exact count).
+fn index_mapped_plain(buf: RawPtr, flen: USize, recs: RawPtr, rec_cap: USize, probe_len: USize) unsafe -> (Int, USize, USize) {
+  // Fast AVX2 32-byte line indexer (x86-64); sentinel falls through to
+  // the portable Sweat loop below (handles mismatch, overflow, --no-simd).
+  if probe_len == 0usize || (probe_len >= 8usize && probe_len <= 16usize) {
+    let rcnt = mem_index_lines(buf, flen, recs, rec_cap, probe_len)
+    if rcnt != 0xffffffffffffffffusize {
+      if rcnt == 0usize { return (1, 0usize, 0usize) }
+      if flen >= rcnt * (probe_len + 10usize) { return (1, rcnt, 9usize) }
+      var ml = 0usize
+      var ro = 8usize
+      let re = rcnt * 16usize
+      while ro < re {
+        let l = to_usize(load_u64(recs, ro) >> 32u64)
+        if l > ml { ml = l }
+        ro = wrapping_add(ro, 16usize)
+      }
+      return (1, rcnt, ml)
+    }
+  }
+  var pos = 0usize
+  var line_start = 0usize
+  var rec_off = 0usize
+  var idx = 0usize
+  var max_len = 0usize
+  let first_nl = mem_find_byte(buf, flen, 10u8)
+  let use_swar = first_nl <= 24usize
+  let fast_probe = probe_len >= 8usize && probe_len <= 16usize && flen >= probe_len
+  let p0 = if fast_probe { load_u64(buf, 0usize) } else { 0u64 }
+  let p1_off = if fast_probe { probe_len - 8usize } else { 0usize }
+  let p1 = if fast_probe { load_u64(buf, p1_off) } else { 0u64 }
+  let safe8 = if flen >= 8usize { flen - 8usize } else { 0usize }
+  while pos < flen {
+    var width = 0usize
+    if use_swar && flen - pos >= 8usize {
+      let raw_word = load_u64(buf, pos)
+      let w = raw_word ^ 0x0a0a0a0a0a0a0a0au64
+      let m = wrapping_sub(w, 0x0101010101010101u64) & (w ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+      if m != 0u64 {
+        width = to_usize(ctz(m) >> 3u64)
+      } else {
+        width = 8usize + mem_find_byte(ptr_off(buf, pos + 8usize), flen - pos - 8usize, 10u8)
+      }
+    } else {
+      width = mem_find_byte(ptr_off(buf, pos), flen - pos, 10u8)
+    }
+    pos += width
+    if pos >= flen { break }
+    let len = pos - line_start
+    if idx >= rec_cap { return (-1, idx, max_len) }
+    if probe_len > 0usize {
+      if len < probe_len { return (0, idx, max_len) }
+      if fast_probe {
+        if load_u64(buf, line_start) != p0 || load_u64(buf, line_start + p1_off) != p1 { return (0, idx, max_len) }
+      } else {
+        let d = mem_first_diff(ptr_off(buf, line_start), buf, probe_len)
+        if d < probe_len { return (0, idx, max_len) }
+      }
+      let slen = len - probe_len
+      let soff = line_start + probe_len
+      let k = if slen >= 8usize && soff <= safe8 { bswap(load_u64(buf, soff)) } else { load_prefix(buf, soff, slen, flen) }
+      store_u64(recs, rec_off, k)
+      store_u64(recs, rec_off + 8usize, (to_u64(slen) << 32u64) | to_u64(soff))
+      idx += 1usize
+      rec_off = wrapping_add(rec_off, 16usize)
+      if slen > max_len { max_len = slen }
+    } else {
+      let k = if len >= 8usize && line_start <= safe8 { bswap(load_u64(buf, line_start)) } else { load_prefix(buf, line_start, len, flen) }
+      store_u64(recs, rec_off, k)
+      store_u64(recs, rec_off + 8usize, (to_u64(len) << 32u64) | to_u64(line_start))
+      idx += 1usize
+      rec_off = wrapping_add(rec_off, 16usize)
+      if len > max_len { max_len = len }
+    }
+    pos += 1usize
+    line_start = pos
+  }
+  if line_start < flen {
+    if idx >= rec_cap { return (-1, idx, max_len) }
+    let len = flen - line_start
+    if probe_len > 0usize {
+      if len < probe_len { return (0, idx, max_len) }
+      let d = mem_first_diff(ptr_off(buf, line_start), buf, probe_len)
+      if d < probe_len { return (0, idx, max_len) }
+      let slen = len - probe_len
+      store_u64(recs, rec_off, load_prefix(buf, line_start + probe_len, slen, flen))
+      store_u64(recs, rec_off + 8usize, (to_u64(slen) << 32u64) | to_u64(line_start + probe_len))
+      idx += 1usize
+      if slen > max_len { max_len = slen }
+    } else {
+      store_u64(recs, rec_off, load_prefix(buf, line_start, len, flen))
+      store_u64(recs, rec_off + 8usize, (to_u64(len) << 32u64) | to_u64(line_start))
+      idx += 1usize
+      if len > max_len { max_len = len }
+    }
+  }
+  (1, idx, max_len)
+}
+
+fn probe_common_prefix(buf: RawPtr, flen: USize) unsafe -> USize {
+  var sample_pos = 0usize
+  var sample_width = flen
+  var sample_i = 0usize
+  while sample_i < 4usize && sample_pos < flen {
+    let rel = mem_find_byte(ptr_off(buf, sample_pos), flen - sample_pos, 10u8)
+    let slen = rel
+    let d0 = mem_first_diff(buf, ptr_off(buf, sample_pos), if sample_width < slen { sample_width } else { slen })
+    if d0 < sample_width { sample_width = d0 }
+    if sample_pos + rel >= flen { break }
+    sample_pos += rel + 1usize
+    sample_i += 1usize
+    if sample_width < 8usize { break }
+  }
+  if sample_width >= 8usize && flen > 4096usize {
+    for sk in 1usize..13usize {
+      let jump = flen * sk / 13usize
+      let to_nl = mem_find_byte(ptr_off(buf, jump), flen - jump, 10u8)
+      if jump + to_nl + 1usize >= flen { continue }
+      let ls = jump + to_nl + 1usize
+      let slen = mem_find_byte(ptr_off(buf, ls), flen - ls, 10u8)
+      let d0 = mem_first_diff(buf, ptr_off(buf, ls), if sample_width < slen { sample_width } else { slen })
+      if d0 < sample_width { sample_width = d0 }
+      if sample_width < 8usize { break }
+    }
+  }
+  if sample_width >= 8usize { sample_width } else { 0usize }
+}
+
+// Canonical-integer variant: parses each line inline and stores
+// the biased integer key. Returns (false, _) at the first
+// non-canonical line; the caller re-indexes via index_lines.
+fn index_mapped_canonical(buf: RawPtr, flen: USize, recs: RawPtr, nlines: USize) unsafe -> (Bool, USize, U64, U64) {
+  var pos = 0usize
+  var line_start = 0usize
+  var rec_off = 0usize
+  var idx = 0usize
+  var max_len = 0usize
+  var min_b = 0xffffffffffffffffu64
+  var max_b = 0u64
+  while pos < flen {
+    let raw_word = if flen - pos >= 8usize { load_u64(buf, pos) } else { 0u64 }
+    var width = 0usize
+    if flen - pos >= 8usize {
+      let w = raw_word ^ 0x0a0a0a0a0a0a0a0au64
+      let m = wrapping_sub(w, 0x0101010101010101u64) & (w ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+      if m != 0u64 {
+        width = to_usize(ctz(m) >> 3u64)
+      } else {
+        width = 8usize + mem_find_byte(ptr_off(buf, pos + 8usize), flen - pos - 8usize, 10u8)
+      }
+    } else {
+      width = mem_find_byte(ptr_off(buf, pos), flen - pos, 10u8)
+    }
+    pos += width
+    if pos >= flen { break }
+    let len = pos - line_start
+    let (canon, biased) = canonical_int_key(buf, line_start, len)
+    if !canon { return (false, max_len, min_b, max_b) }
+    if idx < nlines {
+      store_u64(recs, rec_off, biased)
+      store_u64(recs, rec_off + 8usize, (to_u64(len) << 32u64) | to_u64(line_start))
+      idx += 1usize
+      rec_off = wrapping_add(rec_off, 16usize)
+    }
+    if biased < min_b { min_b = biased }
+    if biased > max_b { max_b = biased }
+    if len > max_len { max_len = len }
+    pos += 1usize
+    line_start = pos
+  }
+  if line_start < flen {
+    let len = flen - line_start
+    let (canon, biased) = canonical_int_key(buf, line_start, len)
+    if !canon { return (false, max_len, min_b, max_b) }
+    if idx < nlines {
+      store_u64(recs, rec_off, biased)
+      store_u64(recs, rec_off + 8usize, (to_u64(len) << 32u64) | to_u64(line_start))
+    }
+    if biased < min_b { min_b = biased }
+    if biased > max_b { max_b = biased }
+    if len > max_len { max_len = len }
+  }
+  (true, max_len, min_b, max_b)
+}
+
+fn fmt_i64_dec(buf: RawPtr, v: Int) unsafe -> USize {
+  if v == 0 {
+    store_u8(buf, 0usize, 48u8)
+    return 1usize
+  }
+  var neg = false
+  var mag = to_u64(v)
+  if v < 0 {
+    neg = true
+    mag = wrapping_sub(0u64, mag)
+  }
+  var tmp = [0u8; 20]
+  var n = 0usize
+  while mag >= 100u64 {
+    let q = mag / 100u64
+    let r = mag - q * 100u64
+    tmp[n] = 48u8 + to_u8(r % 10u64)
+    tmp[n + 1usize] = 48u8 + to_u8(r / 10u64)
+    n += 2usize
+    mag = q
+  }
+  if mag >= 10u64 {
+    tmp[n] = 48u8 + to_u8(mag % 10u64)
+    tmp[n + 1usize] = 48u8 + to_u8(mag / 10u64)
+    n += 2usize
+  } else {
+    tmp[n] = 48u8 + to_u8(mag)
+    n += 1usize
+  }
+  var pos = 0usize
+  if neg {
+    store_u8(buf, 0usize, 45u8)
+    pos = 1usize
+  }
+  var k = n
+  while k > 0usize {
+    k -= 1usize
+    store_u8(buf, pos, tmp[k])
+    pos += 1usize
+  }
+  pos
+}
+
+// Bounded-range canonical numeric output: count biased keys in
+// recs, then stream each distinct value's cached spelling. Equal
+// values are byte-identical lines, so no record sort is needed.
+fn stream_from_counters(counters: RawPtr, min_b: U64, range: U64, desc: Bool, unique: Bool, out_path: String) unsafe io fails String {
+  var out = if out_path.is_empty() { RawOut.stdout() } else { RawOut.create(out_path, OUT_BUF_CAP)? }
+  var stackbuf = [0u8; 24]
+  let sp = addr_of(stackbuf[0usize])
+  let nbuckets = to_usize(range) + 1usize
+  var kk = 0usize
+  while kk < nbuckets {
+    let rel = if desc { range - to_u64(kk) } else { to_u64(kk) }
+    let c = load_u32(counters, to_usize(rel) << 2usize)
+    if c > 0u32 {
+      let biased = min_b + rel
+      let v = to_int(biased ^ 0x8000000000000000u64)
+      let len = fmt_i64_dec(sp, v)
+      let reps = if unique { 1usize } else { to_usize(c) }
+      var r = 0usize
+      while r < reps {
+        out.write_line_raw(sp, 0usize, len)?
+        r += 1usize
+      }
+    }
+    kk += 1usize
+  }
+  out.finish()?
+}
+
+fn stream_counted_canonical(recs: RawPtr, count: USize, min_b: U64, range: U64, desc: Bool, unique: Bool, out_path: String) unsafe io fails String {
+  let nbuckets = to_usize(range) + 1usize
+  let counters = heap_alloc(nbuckets * 4usize)
+  var bi = 0usize
+  while bi < nbuckets {
+    store_u32(counters, bi << 2usize, 0u32)
+    bi += 1usize
+  }
+  var off = 0usize
+  let end_off = count * 16usize
+  while off < end_off {
+    let d = to_usize(load_u64(recs, off) - min_b)
+    store_u32(counters, d << 2usize, wrapping_add(load_u32(counters, d << 2usize), 1u32))
+    off = wrapping_add(off, 16usize)
+  }
+  stream_from_counters(counters, min_b, range, desc, unique, out_path)?
+  heap_free(counters)
+}
+
+// Direct-from-mapping canonical numeric streaming. A 64-line
+// evenly spaced sample estimates the value midpoint, then ONE
+// pass over the mapping validates canonical integers and counts
+// into a fixed 262144-bucket histogram while tracking whether
+// every value stays inside the sampled window. Any
+// non-canonical line or out-of-window value bails (false,
+// before any output) to the descriptor/radix path.
+fn try_stream_mapped_canonical(buf: RawPtr, flen: USize, desc: Bool, unique: Bool, out_path: String) unsafe io fails String -> Bool {
+  var sminb = 0xffffffffffffffffu64
+  var smaxb = 0u64
+  var nsamp = 0usize
+  var si = 0usize
+  while si < 64usize {
+    var start = si * flen / 64usize
+    if si > 0usize {
+      let rel = mem_find_byte(ptr_off(buf, start), flen - start, 10u8)
+      start = start + rel + 1usize
+      if start >= flen { break }
+    }
+    let rel2 = mem_find_byte(ptr_off(buf, start), flen - start, 10u8)
+    let (canon, biased) = canonical_int_key(buf, start, rel2)
+    if !canon { return false }
+    if biased < sminb { sminb = biased }
+    if biased > smaxb { smaxb = biased }
+    nsamp += 1usize
+    si += 1usize
+  }
+  if nsamp == 0usize { return false }
+  let mid = sminb + (smaxb - sminb) / 2u64
+  var base = 0u64
+  if mid >= 131072u64 { base = mid - 131072u64 }
+  let counters = heap_alloc(262144usize * 4usize)
+  var bi = 0usize
+  while bi < 262144usize {
+    store_u32(counters, bi << 2usize, 0u32)
+    bi += 1usize
+  }
+  var pos = 0usize
+  var line_start = 0usize
+  var failed = false
+  while pos < flen {
+    var width = 0usize
+    if flen - pos >= 8usize {
+      let raw_word = load_u64(buf, pos)
+      let w = raw_word ^ 0x0a0a0a0a0a0a0a0au64
+      let m = wrapping_sub(w, 0x0101010101010101u64) & (w ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+      if m != 0u64 {
+        width = to_usize(ctz(m) >> 3u64)
+      } else {
+        width = 8usize + mem_find_byte(ptr_off(buf, pos + 8usize), flen - pos - 8usize, 10u8)
+      }
+    } else {
+      width = mem_find_byte(ptr_off(buf, pos), flen - pos, 10u8)
+    }
+    pos += width
+    if pos >= flen { break }
+    let len = pos - line_start
+    let (canon, biased) = canonical_int_key(buf, line_start, len)
+    if !canon || biased < base || biased - base >= 262144u64 {
+      failed = true
+      break
+    }
+    let d = to_usize(biased - base)
+    store_u32(counters, d << 2usize, wrapping_add(load_u32(counters, d << 2usize), 1u32))
+    pos += 1usize
+    line_start = pos
+  }
+  if !failed && line_start < flen {
+    let len = flen - line_start
+    let (canon, biased) = canonical_int_key(buf, line_start, len)
+    if !canon || biased < base || biased - base >= 262144u64 {
+      failed = true
+    } else {
+      let d = to_usize(biased - base)
+      store_u32(counters, d << 2usize, wrapping_add(load_u32(counters, d << 2usize), 1u32))
+    }
+  }
+  if failed {
+    heap_free(counters)
+    return false
+  }
+  let werr = stream_from_counters(counters, base, 262143u64, desc, unique, out_path)
+  heap_free(counters)
+  match werr {
+    .ok(_) { return true }
+    .err(e) { fail e }
+  }
+}
+
+// Canonical signed decimal integer: `0`, or optional `-` followed by
+// '1'..'9' and up to 17 more digits, nothing else on the line. The
+// biased u64 key orders exactly like the integer value, and equal
+// keys imply byte-identical lines (unique canonical form).
+@inline(always)
+fn canonical_int_key(buf: RawPtr, off: USize, len: USize) unsafe -> (Bool, U64) {
+  if len == 0usize { return (false, 0u64) }
+  let end = off + len
+  var pos = off
+  var neg = false
+  if load_u8(buf, pos) == 45u8 {
+    neg = true
+    pos += 1usize
+  }
+  if pos >= end { return (false, 0u64) }
+  let first = load_u8(buf, pos)
+  if first == 48u8 {
+    if neg || pos + 1usize != end { return (false, 0u64) }
+    return (true, 0x8000000000000000u64)
+  }
+  if first < 49u8 || first > 57u8 { return (false, 0u64) }
+  var mag = 0u64
+  var digits = 0usize
+  while pos < end {
+    let b = load_u8(buf, pos)
+    if b < 48u8 || b > 57u8 { return (false, 0u64) }
+    mag = mag * 10u64 + to_u64(b - 48u8)
+    digits += 1usize
+    if digits > 18usize { return (false, 0u64) }
+    pos += 1usize
+  }
+  let v: Int = if neg { 0 - to_int(mag) } else { to_int(mag) }
+  (true, to_u64(v) ^ 0x8000000000000000u64)
+}
+
 resource struct ArenaBuf {
   buf: RawPtr
   cap: USize
@@ -1210,6 +4451,10 @@ resource struct ArenaBuf {
   recs: RawPtr
   rec_cap: USize
   rec_len: USize
+  mapped: Bool
+  canonical: Bool
+  max_len: USize
+  probe_width: USize
 }
 
 impl Drop for ArenaBuf {
@@ -1223,7 +4468,7 @@ impl ArenaBuf {
     let b = unsafe { heap_alloc(init_bytes + 8usize) }
     let r = unsafe { heap_alloc(init_recs * 16usize) }
     unsafe { store_u64(b, 0usize, 0u64) }
-    ArenaBuf(buf: b, cap: init_bytes, len: 0usize, recs: r, rec_cap: init_recs, rec_len: 0usize)
+    ArenaBuf(buf: b, cap: init_bytes, len: 0usize, recs: r, rec_cap: init_recs, rec_len: 0usize, mapped: false, canonical: true, max_len: 0usize, probe_width: 0usize)
   }
 
   fn ensure_bytes(inout self, need: USize) {
@@ -1254,8 +4499,31 @@ impl ArenaBuf {
   @inline(always)
   fn push_rec(inout self, off: USize, len: USize, ref cfg: SortConfig) {
     if self.rec_len == self.rec_cap { (inout self).grow_recs() }
-    let p = unsafe { rec_sort_key!(self.buf, off, len, cfg) }
+    var p = 0u64
+    if cfg.numeric && !cfg.has_key && !cfg.fold_case && self.canonical {
+      let (canon, biased) = unsafe { canonical_int_key(self.buf, off, len) }
+      if canon {
+        p = biased
+      } else {
+        // First non-canonical line: restore decimal-rank keys for
+        // the records already indexed with biased integer keys.
+        for i in 0usize..self.rec_len {
+          let sp = unsafe { rec_span(self.recs, i) }
+          let o = span_off(sp)
+          let l = span_len(sp)
+          let rp = unsafe { field_key(self.buf, o, l, self.len, cfg) }
+          unsafe { rec_set(self.recs, i, rp, to_u32(o), to_u32(l)) }
+        }
+        self.canonical = false
+        let rp2 = unsafe { rec_sort_key!(self.buf, off, len, self.len, cfg) }
+        p = rp2
+      }
+    } else {
+      let rp3 = unsafe { rec_sort_key!(self.buf, off, len, self.len, cfg) }
+      p = rp3
+    }
     unsafe { rec_set(self.recs, self.rec_len, p, to_u32(off), to_u32(len)) }
+    if len > self.max_len { self.max_len = len }
     self.rec_len += 1usize
   }
 
@@ -1267,7 +4535,24 @@ impl ArenaBuf {
     var line = line_start
     var pos = scan_pos
     while pos < end {
-      let width = unsafe { mem_find_byte(ptr_off(buf, pos), end - pos, 10u8) }
+      // SWAR scan for the next LF in the first 8 bytes; only fall
+      // back to the runtime byte search for longer runs. Short
+      // lines never pay for a library call.
+      var width = 0usize
+      if end - pos >= 8usize {
+        let raw_word = unsafe { load_u64(buf, pos) }
+        let w = raw_word ^ 0x0a0a0a0a0a0a0a0au64
+        let m = wrapping_sub(w, 0x0101010101010101u64) & (w ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+        if m != 0u64 {
+          width = to_usize(ctz(m) >> 3u64)
+        } else {
+          let rest = unsafe { mem_find_byte(ptr_off(buf, pos + 8usize), end - pos - 8usize, 10u8) }
+          width = 8usize + rest
+        }
+      } else {
+        let rest = unsafe { mem_find_byte(ptr_off(buf, pos), end - pos, 10u8) }
+        width = rest
+      }
       pos += width
       if pos == end { break }
       (inout self).push_rec(line, pos - line, cfg)
@@ -1278,8 +4563,12 @@ impl ArenaBuf {
     (line, false)
   }
 
-  fn release(inout self) {
-    if self.cap > 0usize {
+  fn release(inout self) io {
+    if self.mapped {
+      unsafe { unmap_file(self.buf, self.cap) }
+      self.mapped = false
+      self.cap = 0usize
+    } else if self.cap > 0usize {
       unsafe { heap_free(self.buf) }
       self.cap = 0usize
     }
@@ -1289,6 +4578,9 @@ impl ArenaBuf {
     }
     self.len = 0usize
     self.rec_len = 0usize
+    self.canonical = true
+    self.max_len = 0usize
+    self.probe_width = 0usize
   }
 }
 
@@ -1297,12 +4589,17 @@ fn sort_and_write(ref arena: ArenaBuf, ref cfg: SortConfig, threads: USize, inou
     let buf = arena.buf
     let recs = arena.recs
     let count = arena.rec_len
-    let (left, right, skip) = sort_block(buf, recs, count, cfg, threads, true)
+    var allow_aux = false
+    if count >= 2048usize {
+      let eff = if cfg.limit > MAX_CHUNK_BYTES { MAX_CHUNK_BYTES } else { cfg.limit }
+      if arena.len + count * 32usize <= eff { allow_aux = true }
+    }
+    let (left, right, skip, canon_used) = sort_block(buf, recs, count, cfg, threads, true, allow_aux, arena.len, arena.canonical, arena.max_len, arena.probe_width)
     // Equal records always lie in the same range. Only the middle range
     // has shortened descriptors, so each range can stream independently.
-    if left > 0usize { write_sorted_chunk(buf, recs, left, 0usize, cfg, inout out)? }
-    write_sorted_chunk(buf, ptr_off(recs, left * 16usize), right - left, skip, cfg, inout out)?
-    if right < count { write_sorted_chunk(buf, ptr_off(recs, right * 16usize), count - right, 0usize, cfg, inout out)? }
+    if left > 0usize { write_sorted_chunk(buf, recs, left, 0usize, arena.len, cfg, false, inout out)? }
+    write_sorted_chunk(buf, ptr_off(recs, left * 16usize), right - left, skip, arena.len, cfg, canon_used, inout out)?
+    if right < count { write_sorted_chunk(buf, ptr_off(recs, right * 16usize), count - right, 0usize, arena.len, cfg, false, inout out)? }
   }
 }
 
@@ -1380,91 +4677,304 @@ pub fn sort_files_ex(ref paths: List[String], ref cfg: SortConfig) io fails Stri
     let fsz = file_size(paths[0usize]) else 0u64
     if fsz > 0u64 && fsz <= to_u64(eff_limit) {
       init_bytes = to_usize(fsz) + 64usize
-      let est = to_usize(fsz) / 10usize + 256usize
-      if est * 16usize <= eff_limit { init_recs = est }
+      var est = to_usize(fsz) / 5usize + 4096usize
+      let max_recs = (eff_limit / 2usize) / 16usize
+      if est > max_recs { est = max_recs }
+      if est > init_recs { init_recs = est }
     }
   }
   if eff_limit < init_bytes {
     if eff_limit < 4096usize { init_bytes = 4096usize } else { init_bytes = eff_limit }
   }
   if eff_limit < 65536usize { init_recs = 256usize }
-  var arena = ArenaBuf.new(init_bytes, init_recs)
+  // Tiny placeholder: the sized heap arena is only allocated when
+  // the mmap path below is not taken (avoids allocating + freeing
+  // tens of MB of heap buffers on the single-file fast path).
+  var arena = ArenaBuf.new(4096usize, 64usize)
+  var arena_sized = false
   var scratch: Option[TempDir] = Option.none
   var dir_path = ""
   var runs: List[SortRun] = List.empty()
   var seq: USize = 0usize
 
-  for path in paths {
-    let (fd, owned) = open_input(path)?
-    var line_start = arena.len
-    var scan_pos = arena.len
-    var read_err = ""
-    loop {
-      let room = arena.cap - arena.len
-      // A file-size hint leaves a small tail in the buffer. Use it for
-      // the EOF probe before growing and copying the entire arena.
-      if room == 0usize {
-        var grow_to = arena.len + 65536usize
-        if eff_limit < 65536usize && arena.len < eff_limit {
-          grow_to = arena.len + 4096usize
+  // Single regular file fitting the chunk budget (Linux): keep a
+  // read-only mapping directly as the arena buffer (never written;
+  // release unmaps it), count records exactly first, and size recs
+  // to fit. Any failure abandons the mapping and the read loop
+  // below re-reads the file into a heap buffer normally.
+  var prefilled = false
+  if paths.len() == 1usize && paths[0usize] != "-" && !paths[0usize].contains("\0") {
+    let fsz = file_size(paths[0usize]) else 0u64
+    if fsz > 0u64 && fsz <= to_u64(eff_limit) {
+      match open_input(paths[0usize]) {
+        .ok(pair) {
+          let (fd, owned) = pair
+          let flen = to_usize(fsz)
+          let mp = unsafe { mmap_file(fd, flen) }
+          if int_from_ptr(mp) != 0usize && cfg.numeric && !cfg.has_key && !cfg.fold_case {
+            let streamed = unsafe { try_stream_mapped_canonical(mp, flen, cfg.desc, cfg.unique, cfg.out_path)? }
+            if streamed {
+              unsafe { unmap_file(mp, flen) }
+              if owned { let _ = unsafe { syscall(SYS_CLOSE, fd) } }
+              return
+            }
+          }
+          // Single-pass plain-lex indexing with 64 KiB line-count estimate:
+          // skips the full-file mem_count_byte pass when the estimate fits
+          // the budget and does not overflow; any overflow falls through to
+          // exact counting below.
+          if int_from_ptr(mp) != 0usize && !general(cfg) && !cfg.numeric && flen >= 65536usize {
+            let p9 = unsafe { mem_find_byte(mp, 9usize, 10u8) }
+            if p9 > 8usize {
+              let nl64 = unsafe { mem_count_byte(mp, 65536usize, 10u8) }
+              let blocks = (flen + 65535usize) / 65536usize
+              let est_cap = (nl64 + 1usize) * blocks * 5usize / 4usize + 4096usize
+              if flen + est_cap * 16usize <= eff_limit {
+                let probe_len = unsafe { probe_common_prefix(mp, flen) }
+                let nr_est = unsafe { heap_alloc(est_cap * 16usize) }
+                var st = 0
+                var actual_n = 0usize
+                var pml = 0usize
+                var used_probe = probe_len
+                let r1 = unsafe { index_mapped_plain(mp, flen, nr_est, est_cap, probe_len) }
+                st = r1.0
+                actual_n = r1.1
+                pml = r1.2
+                if st == 0 && probe_len > 0usize {
+                  used_probe = 0usize
+                  let r2 = unsafe { index_mapped_plain(mp, flen, nr_est, est_cap, 0usize) }
+                  st = r2.0
+                  actual_n = r2.1
+                  pml = r2.2
+                }
+                if st == 1 && flen + actual_n * 16usize <= eff_limit {
+                  unsafe {
+                    heap_free(arena.buf)
+                    heap_free(arena.recs)
+                  }
+                  arena.buf = mp
+                  arena.cap = flen
+                  arena.len = flen
+                  arena.recs = nr_est
+                  arena.rec_cap = est_cap
+                  arena.rec_len = actual_n
+                  arena.mapped = true
+                  arena.canonical = true
+                  arena.max_len = pml
+                  arena.probe_width = used_probe
+                  prefilled = true
+                } else {
+                  unsafe { heap_free(nr_est) }
+                }
+              }
+            }
+          }
+          var nlines = 0usize
+          if !prefilled && int_from_ptr(mp) != 0usize {
+            let nl0 = unsafe { mem_count_byte(mp, flen, 10u8) }
+            nlines = nl0
+            let lastb = unsafe { load_u8(mp, flen - 1usize) }
+            if lastb != 10u8 { nlines += 1usize }
+          }
+          if !prefilled && int_from_ptr(mp) != 0usize && !general(cfg) && flen + nlines * 16usize <= eff_limit {
+            let streamed2 = unsafe { try_short_lex_mapped(mp, flen, nlines, cfg.desc, cfg.unique, cfg.out_path)? }
+            if streamed2 {
+              unsafe { unmap_file(mp, flen) }
+              if owned { let _ = unsafe { syscall(SYS_CLOSE, fd) } }
+              return
+            }
+          }
+          if !prefilled && int_from_ptr(mp) != 0usize {
+            if flen + nlines * 16usize <= eff_limit {
+              unsafe {
+                heap_free(arena.buf)
+                heap_free(arena.recs)
+              }
+              arena.buf = mp
+              arena.cap = flen
+              arena.len = flen
+              let nr = unsafe { heap_alloc(nlines * 16usize) }
+              arena.recs = nr
+              arena.rec_cap = nlines
+              arena.rec_len = 0usize
+              arena.mapped = true
+              arena.canonical = true
+              arena.max_len = 0usize
+              var start0 = flen
+              var full0 = false
+              var tight_done = false
+              if cfg.numeric && !cfg.has_key && !cfg.fold_case {
+                let (cok, cml, cminb, cmaxb) = unsafe { index_mapped_canonical(arena.buf, flen, arena.recs, nlines) }
+                if cok {
+                  let crange = cmaxb - cminb
+                  if crange <= 262144u64 {
+                    // Bounded canonical range: count + stream the
+                    // formatted values, no record sort at all.
+                    unsafe { stream_counted_canonical(arena.recs, nlines, cminb, crange, cfg.desc, cfg.unique, cfg.out_path)? }
+                    if owned { let _ = unsafe { syscall(SYS_CLOSE, fd) } }
+                    return
+                  }
+                  arena.canonical = true
+                  arena.max_len = cml
+                  arena.rec_len = nlines
+                  tight_done = true
+                } else {
+                  arena.rec_len = 0usize
+                  arena.canonical = true
+                  arena.max_len = 0usize
+                }
+              }
+              if !tight_done && !general(cfg) {
+                let probe_len = unsafe { probe_common_prefix(arena.buf, flen) }
+                let (pst, pn, pml) = unsafe { index_mapped_plain(arena.buf, flen, arena.recs, nlines, probe_len) }
+                if pst == 1 {
+                  arena.probe_width = probe_len
+                  arena.max_len = pml
+                  arena.rec_len = pn
+                  tight_done = true
+                } else {
+                  let (_pst2, pn2, pml2) = unsafe { index_mapped_plain(arena.buf, flen, arena.recs, nlines, 0usize) }
+                  arena.probe_width = 0usize
+                  arena.max_len = pml2
+                  arena.rec_len = pn2
+                  tight_done = true
+                }
+              }
+              if tight_done {
+                prefilled = true
+              } else {
+                let il = (inout arena).index_lines(0usize, 0usize, eff_limit, cfg)
+                start0 = il.0
+                full0 = il.1
+              }
+              if !tight_done && full0 && start0 < flen {
+                // Would spill mid-index: abandon zero-copy.
+                unsafe {
+                  unmap_file(mp, flen)
+                  heap_free(arena.recs)
+                }
+                let nb = unsafe { heap_alloc(init_bytes + 8usize) }
+                arena.buf = nb
+                arena.cap = init_bytes
+                arena.len = 0usize
+                let nr2 = unsafe { heap_alloc(init_recs * 16usize) }
+                arena.recs = nr2
+                arena.rec_cap = init_recs
+                arena.rec_len = 0usize
+                arena.mapped = false
+                arena_sized = true
+              } else if !tight_done {
+                if start0 < arena.len { (inout arena).push_rec(start0, arena.len - start0, cfg) }
+                prefilled = true
+              }
+            } else {
+              unsafe { unmap_file(mp, flen) }
+            }
+          }
+          if owned { let _ = unsafe { syscall(SYS_CLOSE, fd) } }
         }
-        (inout arena).ensure_bytes(grow_to)
+        .err(_) {}
       }
-      var ask = arena.cap - arena.len
-      if ask > 131072usize { ask = 131072usize }
-      let got = unsafe { syscall(SYS_READ, fd, ptr_off(arena.buf, arena.len), ask) }
-      if got == -4 { continue }
-      if got < 0 {
-        read_err = "read failed: " + path
-        break
-      }
-      if got == 0 {
-        if line_start < arena.len {
-          let rlen = arena.len - line_start
-          (inout arena).push_rec(line_start, rlen, cfg)
-          line_start = arena.len
+    }
+  }
+
+  if !prefilled && !arena_sized {
+    unsafe {
+      heap_free(arena.buf)
+      heap_free(arena.recs)
+    }
+    let nb = unsafe { heap_alloc(init_bytes + 8usize) }
+    arena.buf = nb
+    arena.cap = init_bytes
+    arena.len = 0usize
+    let nr = unsafe { heap_alloc(init_recs * 16usize) }
+    arena.recs = nr
+    arena.rec_cap = init_recs
+    arena.rec_len = 0usize
+    arena.mapped = false
+    arena.canonical = true
+    arena.max_len = 0usize
+  }
+
+  if !prefilled {
+    for path in paths {
+      let (fd, owned) = open_input(path)?
+      var line_start = arena.len
+      var scan_pos = arena.len
+      var read_err = ""
+      loop {
+        let room = arena.cap - arena.len
+        // A file-size hint leaves a small tail in the buffer. Use it for
+        // the EOF probe before growing and copying the entire arena.
+        if room == 0usize {
+          var grow_to = arena.len + 65536usize
+          if eff_limit < 65536usize && arena.len < eff_limit {
+            grow_to = arena.len + 4096usize
+          }
+          (inout arena).ensure_bytes(grow_to)
         }
-        break
-      }
-      // The descriptor packs both the offset and length into 32 bits.
-      if to_usize(got) > 0xffffffffusize - arena.len {
-        read_err = "record exceeds sort buffer capacity"
-        break
-      }
-      arena.len += to_usize(got)
-      unsafe { store_u64(arena.buf, arena.len, 0u64) }
-      while scan_pos < arena.len {
-        let (start, full) = (inout arena).index_lines(line_start, scan_pos, eff_limit, cfg)
-        if !full {
-          line_start = start
-          scan_pos = arena.len
+        var ask = arena.cap - arena.len
+        if ask > 1048576usize { ask = 1048576usize }
+        let got = unsafe { syscall(SYS_READ, fd, ptr_off(arena.buf, arena.len), ask) }
+        if got == -4 { continue }
+        if got < 0 {
+          read_err = "read failed: " + path
           break
         }
-        let pending = arena.len - start
-        match spill_chunk(arena, cfg, threads, inout scratch, inout dir_path, inout runs, inout seq) {
-          .ok(_) {}
-          .err(e) { read_err = e; break }
-        }
-        if pending > 0usize {
-          unsafe {
-            shift_left(arena.buf, start, pending)
-            store_u64(arena.buf, pending, 0u64)
+        if got == 0 {
+          if line_start < arena.len {
+            let rlen = arena.len - line_start
+            (inout arena).push_rec(line_start, rlen, cfg)
+            line_start = arena.len
           }
+          break
         }
-        arena.len = pending
-        arena.rec_len = 0usize
-        line_start = 0usize
-        scan_pos = 0usize
+        // The descriptor packs both the offset and length into 32 bits.
+        if to_usize(got) > 0xffffffffusize - arena.len {
+          read_err = "record exceeds sort buffer capacity"
+          break
+        }
+        arena.len += to_usize(got)
+        unsafe { store_u64(arena.buf, arena.len, 0u64) }
+        while scan_pos < arena.len {
+          let (start, full) = (inout arena).index_lines(line_start, scan_pos, eff_limit, cfg)
+          if !full {
+            line_start = start
+            scan_pos = arena.len
+            break
+          }
+          let pending = arena.len - start
+          match spill_chunk(arena, cfg, threads, inout scratch, inout dir_path, inout runs, inout seq) {
+            .ok(_) {}
+            .err(e) { read_err = e; break }
+          }
+          if pending > 0usize {
+            unsafe {
+              shift_left(arena.buf, start, pending)
+              store_u64(arena.buf, pending, 0u64)
+            }
+          }
+          arena.len = pending
+          arena.rec_len = 0usize
+          arena.canonical = true
+          arena.max_len = 0usize
+          arena.probe_width = 0usize
+          line_start = 0usize
+          scan_pos = 0usize
+        }
+        if !read_err.is_empty() { break }
       }
-      if !read_err.is_empty() { break }
-    }
-    if owned { let _ = unsafe { syscall(SYS_CLOSE, fd) } }
-    if !read_err.is_empty() { fail read_err }
-    let used_end = arena.len + arena.rec_len * 16usize
-    if arena.rec_len > 0usize && used_end >= eff_limit {
-      spill_chunk(arena, cfg, threads, inout scratch, inout dir_path, inout runs, inout seq)?
-      arena.len = 0usize
-      arena.rec_len = 0usize
+      if owned { let _ = unsafe { syscall(SYS_CLOSE, fd) } }
+      if !read_err.is_empty() { fail read_err }
+      let used_end = arena.len + arena.rec_len * 16usize
+      if arena.rec_len > 0usize && used_end >= eff_limit {
+        spill_chunk(arena, cfg, threads, inout scratch, inout dir_path, inout runs, inout seq)?
+        arena.len = 0usize
+        arena.rec_len = 0usize
+        arena.canonical = true
+        arena.max_len = 0usize
+        arena.probe_width = 0usize
+      }
     }
   }
 

@@ -2073,8 +2073,8 @@ def run_macho_pe_ffi_suite(compiler, td):
                 ran = run_cmd([artifact])
                 check(ran.returncode == 0 and ran.stdout.strip() == "NONLINUX_PARITY_OK",
                       "Full feature-parity fixture runs on x86_64-linux", ran.stdout + ran.stderr)
-            elif target == "aarch64-linux" and shutil.which("qemu-aarch64-static"):
-                ran = run_cmd(["qemu-aarch64-static", artifact])
+            elif target == "aarch64-linux" and os.path.exists(QEMU_A64):
+                ran = run_cmd([QEMU_A64, artifact])
                 check(ran.returncode == 0 and ran.stdout.strip() == "NONLINUX_PARITY_OK",
                       "Full feature-parity fixture runs on aarch64-linux (QEMU)", ran.stdout + ran.stderr)
             elif target == "macos-aarch64":
@@ -2116,6 +2116,24 @@ def run_macho_pe_ffi_suite(compiler, td):
         result = build(compiler, unknown_ext, artifact, ["--target", target])
         check(result.returncode != 0 and "E1401" in result.stderr and not os.path.exists(artifact),
               f"Unknown extern \"C\" function diagnoses E1401 (no silent 0) on {target}", result.stderr)
+
+    # The minimal emitters support explicit Option tag checks. Reject
+    # comparisons that need the full recursive equality lowering.
+    for name, expr in (("tuple_eq", "(1, 2) != (1, 3)"),
+                       ("array_eq", "[3, 4] != [3, 5]"),
+                       ("option_tag", "Option.some(4) != Option.none")):
+        src = make_a64_file(td, name, "fn main() { assert " + expr + " }\n")
+        for target in ("macos-aarch64", "windows-x64", "uefi-x64"):
+            artifact = os.path.join(td, name + "-" + target)
+            result = build(compiler, src, artifact, ["--target", target, "--no-opt"])
+            if name == "option_tag":
+                check(result.returncode == 0, f"{target} lowers {name}", result.stderr)
+            else:
+                check(result.returncode != 0 and "E1401" in result.stderr and not os.path.exists(artifact),
+                      f"{target} diagnoses {name} without emitting a partial comparison", result.stderr)
+            if target != "uefi-x64":
+                result = build(compiler, src, artifact, ["--target", target, "--desktop-runtime"])
+                check(result.returncode == 0, f"{target} desktop runtime lowers {name}", result.stderr)
 
     resource_variant = (
         "struct Guard { id: U32 }\n"

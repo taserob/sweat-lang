@@ -1,0 +1,589 @@
+module sweatc.loop_indep
+
+/* Conservative typed independence proof for annotated range loops.
+ *
+ * The parser marks `NK_EX_FOR` nodes with FOR_SIMD and/or FOR_PAR.
+ * Sema runs the ordinary typed check first, then calls
+ * `loop_indep_check` on the typed tree. A loop that is not proved
+ * independent is a compile error (`E0661`) and is never silently
+ * downgraded. This module only proves the subset below; the shared
+ * masked/parallel lowering (`sweatc.masked_simd` / `sweatc.par_loop`)
+ * consumes the proof and re-checks its own narrower pattern before
+ * emitting any packed or threaded code, falling back to the exact
+ * scalar loop for proved shapes it does not accelerate.
+ *
+ * Proved subset (everything else is rejected):
+ * - plain `USize` half-open range `0usize..N` (no `..=`, no `by` step,
+ *   no indexed tuple pattern): `N` is an integer literal or a plain
+ *   identifier typed `USize`;
+ * - the loop variable is a simple binding typed `USize`;
+ * - an output write of the primitive form `out[i] = <pure scalar
+ *   expr>`, at most one per execution path (`if`/`else` arms may each
+ *   store to the same `out[i]`), where `out` is a non-escaping local
+ *   fixed array, `i` is exactly the loop variable, and the write is not
+ *   inside an inner `while`;
+ * - input reads are `inp[i]` at exactly the same index, `inp` a
+ *   distinct fixed array (local, `ref`/owned parameter, or constant),
+ *   never the output, never `inout`;
+ * - `let`/`var` scalar locals declared in the body, `if`/`else`, and
+ *   inner `while` loops that only update those locals;
+ * - pure scalar total operations (comparisons, bitwise and logical
+ *   ops, `!`, literal-bounded shifts) and total conversions /
+ *   wrapping / saturating arithmetic intrinsics;
+ * - `F32` is a scalar value class: `F32` inputs, outputs, locals, and
+ *   constants, `+`/`-`/`*` (and compound `+=`/`-=`/`*=`) on two `F32`
+ *   operands, `F32` comparisons, and unary `-` on `F32`. Those are
+ *   total IEEE operations (overflow yields infinity, never a trap)
+ *   with lane-independent results, so per-lane `while` trajectories
+ *   and `if` arms over `F32` values are proved like integer ones.
+ *   `F64` stays excluded, and no conversion to or from a float is
+ *   allowed (see below);
+ * - no other writes, calls, effects, escapes, aliases, control exits
+ *   (`break`/`continue`/`return`/`fail`/`assert`), or trapping
+ *   operations (`/`, `%`, checked integer `+ - *`, integer unary `-`,
+ *   variable shifts, float conversions). Checked integer arithmetic
+ *   is excluded on purpose: reordering iterations could change which
+ *   iteration traps first, so integer arithmetic that can trap must
+ *   use the wrapping/saturating intrinsics instead, and conversions
+ *   involving floats (which can trap or round) are refused outright.
+ *
+ * Identity is always the resolved symbol in node metadata, never the
+ * source spelling, so shadowing a name cannot spoof the output, an
+ * input, or the index. `par` additionally requires the enclosing
+ * function to declare `io`, because later thread dispatch is `io`.
+ *
+ * Limitations: a variable (non-literal) upper bound is accepted as a
+ * plain `USize` identifier but its size is not proved against the
+ * array lengths (a literal bound is proved); `F64`, strings, lists,
+ * structs, closures, `match`, nested loops other than inner `while`,
+ * and multiple-output bodies are all rejected even
+ * where a cleverer proof could accept them. */
+
+use std.rt (to_u32, to_u64, to_usize)
+use sweatc.mem (Arena, U32Vec, u32vec_new, u32vec_push, u32vec_get)
+use sweatc.diag (DiagEngine, Span, diag_err)
+use sweatc.ast (
+  Ast, ast_get, ast_kind, ast_list_len, ast_list_item, ast_node_span,
+  NK_ST_LET, NK_ST_VAR, NK_ST_EXPR, NK_ST_ASSIGN,
+  NK_PAT_BIND,
+  NK_EX_INT, NK_EX_FLOAT, NK_EX_BOOL, NK_EX_IDENT, NK_EX_BINARY, NK_EX_UNARY, NK_EX_CALL,
+  NK_EX_ARG, NK_EX_INDEX, NK_EX_IF, NK_EX_WHILE, CALL_INDEX,
+  NK_EX_BLOCK, NK_EX_RANGE, FOR_PAR,
+  BIN_OR, BIN_AND, BIN_EQ, BIN_NE, BIN_LT, BIN_LE, BIN_GT, BIN_GE,
+  BIN_BITOR, BIN_BITXOR, BIN_BITAND, BIN_SHL, BIN_SHR, BIN_ADD, BIN_SUB, BIN_MUL,
+  UN_NEG, UN_NOT,
+  ASN_EQ, ASN_ADD, ASN_SUB, ASN_MUL,
+  PMODE_INOUT
+)
+use sweatc.types (
+  Program, meta_get, sym_get, ty_get, fparam_get,
+  TY_BOOL, TY_CHAR, TY_F32, TY_F64, TY_USIZE, TY_ERROR,
+  TK_TY_ARRAY, TK_TY_RANGE, TK_TY_REF, TK_TY_INOUT,
+  SK_LOCAL, SK_PARAM, SK_CONST, SK_INTRINSIC,
+  SF_CAPTURED_ENV, SF_CAPTURED_REF,
+  MF_OP_OVERLOAD, MF_METHOD_CALL, MF_BUILTIN_METHOD, MF_PROP_METHOD, MF_DYN_CALL,
+  MF_CLOSURE_CALL, MF_LIST_INDEX,
+  ty_is_int,
+  INTR_TO_I32, INTR_TO_INT, INTR_TO_U8, INTR_TO_U16, INTR_TO_U32, INTR_TO_U64,
+  INTR_TO_USIZE, INTR_TO_ISIZE
+)
+use sweatc.opt (total_int_arithmetic)
+
+struct IndepCtx {
+  index_sym: U32
+  out_sym: U32
+  out_len: U64
+  total_writes: U32
+  path_writes: U32
+  while_depth: U32
+  budget: U32
+  hi_lit: Bool
+  hi_val: U64
+  fn_sym: U32
+  locals: U32Vec
+  vars: U32Vec
+  inputs: U32Vec
+}
+
+fn bad(inout a: Arena, inout de: DiagEngine, sp: Span, msg: String) unsafe -> Bool {
+  diag_err(inout a, inout de, "E0661", sp, msg)
+  false
+}
+
+fn eff_ty(ref p: Program, tid: U32) unsafe -> U32 {
+  if tid == 0u32 { return TY_ERROR }
+  let t = ty_get(p, tid)
+  if t.kind == TK_TY_REF || t.kind == TK_TY_INOUT { return t.a }
+  tid
+}
+
+fn scalar_ty(ref p: Program, tid: U32) unsafe -> Bool {
+  let t = eff_ty(p, tid)
+  t == TY_BOOL || t == TY_CHAR || t == TY_F32 || ty_is_int(p, t)
+}
+
+fn vec_has(ref v: U32Vec, x: U32) unsafe -> Bool {
+  var i = 0usize
+  while i < v.len {
+    if u32vec_get(v, i) == x { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn vec_push_unique(inout a: Arena, inout v: U32Vec, x: U32) unsafe {
+  if !vec_has(v, x) { u32vec_push(inout a, inout v, x) }
+}
+
+fn param_mode(ref p: Program, fn_sym: U32, sid: U32) unsafe -> U32 {
+  if fn_sym == 0u32 { return 0xffffffffu32 }
+  let f = sym_get(p, fn_sym)
+  var i = 0u32
+  while i < f.d {
+    let pm = fparam_get(p, f.c + i)
+    if pm.param_sym_id == sid { return pm.mode }
+    i += 1u32
+  }
+  0xffffffffu32
+}
+
+fn take_budget(inout ctx: IndepCtx) -> Bool {
+  if ctx.budget == 0u32 { return false }
+  ctx.budget -= 1u32
+  true
+}
+
+fn v_block(inout a: Arena, inout de: DiagEngine, ref ast: Ast, ref p: Program, inout ctx: IndepCtx, id: U32) unsafe -> Bool {
+  if !take_budget(inout ctx) { return bad(inout a, inout de, ast_node_span(ast, id), "annotated `for` body is too large to prove independent") }
+  if id == 0u32 { return bad(inout a, inout de, ast_node_span(ast, id), "annotated `for` body must be a block") }
+  let blk = ast_get(ast, id)
+  if blk.kind != NK_EX_BLOCK { return bad(inout a, inout de, ast_node_span(ast, id), "annotated `for` body must be a block of statements") }
+  let count = ast_list_len(ast, blk.a)
+  var i = 0usize
+  while i < count {
+    if !v_stmt(inout a, inout de, ast, p, inout ctx, ast_list_item(ast, blk.a, i)) { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn v_branch(inout a: Arena, inout de: DiagEngine, ref ast: Ast, ref p: Program, inout ctx: IndepCtx, id: U32) unsafe -> Bool {
+  if ast_kind(ast, id) == NK_EX_IF {
+    return v_expr(inout a, inout de, ast, p, inout ctx, id)
+  }
+  v_block(inout a, inout de, ast, p, inout ctx, id)
+}
+
+fn v_stmt(inout a: Arena, inout de: DiagEngine, ref ast: Ast, ref p: Program, inout ctx: IndepCtx, sid: U32) unsafe -> Bool {
+  if !take_budget(inout ctx) { return bad(inout a, inout de, ast_node_span(ast, sid), "annotated `for` body is too large to prove independent") }
+  let st = ast_get(ast, sid)
+  let sp = ast_node_span(ast, sid)
+  if st.kind == NK_ST_LET {
+    let pat = ast_get(ast, st.a)
+    if pat.kind != NK_PAT_BIND { return bad(inout a, inout de, sp, "`simd for`/`par for` allows only simple scalar `let` bindings in the body") }
+    let lsym = meta_get(p, st.a).sym_id
+    if lsym == 0u32 || sym_get(p, lsym).kind != SK_LOCAL { return bad(inout a, inout de, sp, "`simd for`/`par for` allows only simple scalar `let` bindings in the body") }
+    if !scalar_ty(p, meta_get(p, sid).ty_id) { return bad(inout a, inout de, sp, "`simd for`/`par for` allows only scalar `let` bindings in the body") }
+    if st.c == 0u32 || !v_expr(inout a, inout de, ast, p, inout ctx, st.c) { return false }
+    u32vec_push(inout a, inout ctx.locals, lsym)
+    return true
+  }
+  if st.kind == NK_ST_VAR {
+    let lsym = meta_get(p, sid).sym_id
+    if lsym == 0u32 || sym_get(p, lsym).kind != SK_LOCAL { return bad(inout a, inout de, sp, "`simd for`/`par for` allows only simple scalar `var` bindings in the body") }
+    if !scalar_ty(p, meta_get(p, sid).ty_id) { return bad(inout a, inout de, sp, "`simd for`/`par for` allows only scalar `var` bindings in the body") }
+    if st.c == 0u32 || !v_expr(inout a, inout de, ast, p, inout ctx, st.c) { return false }
+    u32vec_push(inout a, inout ctx.locals, lsym)
+    u32vec_push(inout a, inout ctx.vars, lsym)
+    return true
+  }
+  if st.kind == NK_ST_EXPR {
+    return v_expr(inout a, inout de, ast, p, inout ctx, st.a)
+  }
+  if st.kind == NK_ST_ASSIGN {
+    let lhs = ast_get(ast, st.a)
+    if lhs.kind == NK_EX_INDEX && st.flags == ASN_EQ {
+      return v_output(inout a, inout de, ast, p, inout ctx, sid)
+    }
+    if lhs.kind == NK_EX_IDENT {
+      let asym = meta_get(p, st.a).sym_id
+      if !vec_has(ctx.vars, asym) {
+        return bad(inout a, inout de, sp, "`simd for`/`par for` body may only assign to `var` locals declared in the body (no nonlocal writes)")
+      }
+      if st.flags != ASN_EQ {
+        let lhs_ty = eff_ty(p, meta_get(p, st.a).ty_id)
+        let rhs_ty = eff_ty(p, meta_get(p, st.b).ty_id)
+        let compound_ok = ((st.flags == ASN_ADD || st.flags == ASN_SUB || st.flags == ASN_MUL) &&
+          lhs_ty == TY_F32 && rhs_ty == TY_F32)
+        if !compound_ok {
+          return bad(inout a, inout de, sp, "`simd for`/`par for` body allows plain `=` updates on body locals, plus `+=`/`-=`/`*=` on `F32` locals only (integer compound updates can trap)")
+        }
+      }
+      return v_expr(inout a, inout de, ast, p, inout ctx, st.b)
+    }
+    return bad(inout a, inout de, sp, "`simd for`/`par for` body allows only `out[i] = ...` and body-local assignments")
+  }
+  bad(inout a, inout de, sp, "`simd for`/`par for` body may not contain `return`, `fail`, `break`, `continue`, or `assert` (no control exits)")
+}
+
+fn v_output(inout a: Arena, inout de: DiagEngine, ref ast: Ast, ref p: Program, inout ctx: IndepCtx, sid: U32) unsafe -> Bool {
+  let st = ast_get(ast, sid)
+  let sp = ast_node_span(ast, sid)
+  if ctx.while_depth != 0u32 {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` output write may not be inside an inner `while`")
+  }
+  let lhs = ast_get(ast, st.a)
+  let idx = ast_get(ast, lhs.b)
+  if idx.kind != NK_EX_IDENT || meta_get(p, lhs.b).sym_id != ctx.index_sym {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` output write must be `out[i]` at exactly the loop index")
+  }
+  let base = ast_get(ast, lhs.a)
+  if base.kind != NK_EX_IDENT {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` output must be a plain local fixed array")
+  }
+  let bsym = meta_get(p, lhs.a).sym_id
+  if bsym == 0u32 || sym_get(p, bsym).kind != SK_LOCAL {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` output must be a plain local fixed array")
+  }
+  if vec_has(ctx.locals, bsym) || bsym == ctx.index_sym {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` output must be declared outside the loop")
+  }
+  let osym_info = sym_get(p, bsym)
+  if (osym_info.flags & (SF_CAPTURED_ENV | SF_CAPTURED_REF)) != 0u32 {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` output array escapes (captured); it must stay a plain local")
+  }
+  let oty = eff_ty(p, meta_get(p, lhs.a).ty_id)
+  let oti = ty_get(p, oty)
+  if oti.kind != TK_TY_ARRAY || !scalar_ty(p, oti.a) {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` output must be a local fixed array of scalars")
+  }
+  if (meta_get(p, st.a).flags & MF_LIST_INDEX) != 0u32 {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` output must be a fixed array, not a `List`")
+  }
+  if ctx.out_sym == 0u32 {
+    ctx.out_sym = bsym
+    ctx.out_len = oti.val
+    if ctx.hi_lit && ctx.hi_val > ctx.out_len {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` range exceeds the output array length")
+    }
+  } else if ctx.out_sym != bsym {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` body must have a unique output array")
+  }
+  ctx.path_writes += 1u32
+  ctx.total_writes += 1u32
+  if ctx.path_writes > 1u32 {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` body must write `out[i]` at most once per iteration path")
+  }
+  if !v_expr(inout a, inout de, ast, p, inout ctx, st.b) { return false }
+  let rhs_kind = ast_get(ast, st.b).kind
+  if rhs_kind != NK_EX_INT && rhs_kind != NK_EX_FLOAT && eff_ty(p, meta_get(p, st.b).ty_id) != oti.a {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` output write value type must match the element type (no mixed integer/`F32` stores)")
+  }
+  true
+}
+
+fn v_index_read(inout a: Arena, inout de: DiagEngine, ref ast: Ast, ref p: Program, inout ctx: IndepCtx, id: U32) unsafe -> Bool {
+  let n = ast_get(ast, id)
+  let sp = ast_node_span(ast, id)
+  let base = ast_get(ast, n.a)
+  let idx = ast_get(ast, n.b)
+  if base.kind != NK_EX_IDENT || idx.kind != NK_EX_IDENT || meta_get(p, n.b).sym_id != ctx.index_sym {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` array reads must be `inp[i]` at exactly the loop index")
+  }
+  let bsym = meta_get(p, n.a).sym_id
+  if bsym == 0u32 || vec_has(ctx.locals, bsym) {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` array reads must come from arrays declared outside the loop")
+  }
+  let binfo = sym_get(p, bsym)
+  if binfo.kind != SK_LOCAL && binfo.kind != SK_PARAM && binfo.kind != SK_CONST {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` array reads must come from a local, parameter, or constant fixed array")
+  }
+  if (binfo.flags & (SF_CAPTURED_ENV | SF_CAPTURED_REF)) != 0u32 {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` input array escapes (captured); it must stay read-only")
+  }
+  if binfo.kind == SK_PARAM && param_mode(p, ctx.fn_sym, bsym) == PMODE_INOUT {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` input may not be an `inout` parameter (aliasing)")
+  }
+  let bty = eff_ty(p, meta_get(p, n.a).ty_id)
+  let bti = ty_get(p, bty)
+  if bti.kind != TK_TY_ARRAY || !scalar_ty(p, bti.a) {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` array reads require fixed arrays of scalars")
+  }
+  if (meta_get(p, id).flags & MF_LIST_INDEX) != 0u32 {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` array reads require fixed arrays, not `List` indexing")
+  }
+  if ctx.hi_lit && ctx.hi_val > bti.val {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` range exceeds an input array length")
+  }
+  vec_push_unique(inout a, inout ctx.inputs, bsym)
+  true
+}
+
+fn v_call(inout a: Arena, inout de: DiagEngine, ref ast: Ast, ref p: Program, inout ctx: IndepCtx, id: U32) unsafe -> Bool {
+  let n = ast_get(ast, id)
+  let sp = ast_node_span(ast, id)
+  let m = meta_get(p, id)
+  if (n.flags & CALL_INDEX) != 0u32 || (m.flags & (MF_METHOD_CALL | MF_BUILTIN_METHOD | MF_PROP_METHOD | MF_DYN_CALL | MF_CLOSURE_CALL | MF_OP_OVERLOAD)) != 0u32 {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` body may not call methods, closures, or overloaded operators")
+  }
+  if ast_kind(ast, n.a) != NK_EX_IDENT {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` body may only call total intrinsics directly")
+  }
+  let csym = if m.sym_id != 0u32 { m.sym_id } else { meta_get(p, n.a).sym_id }
+  if csym == 0u32 || sym_get(p, csym).kind != SK_INTRINSIC {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` body may not call user functions (effects and escapes are not proved)")
+  }
+  let intr = m.aux1
+  let is_conv = (intr == INTR_TO_I32 || intr == INTR_TO_INT || intr == INTR_TO_U8 || intr == INTR_TO_U16 ||
+    intr == INTR_TO_U32 || intr == INTR_TO_U64 || intr == INTR_TO_USIZE || intr == INTR_TO_ISIZE)
+  let is_total = total_int_arithmetic(intr)
+  if !is_conv && !is_total {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` body allows only total conversions and wrapping/saturating arithmetic intrinsics")
+  }
+  let need = if is_conv { 1usize } else { 2usize }
+  if ast_list_len(ast, n.b) != need {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` intrinsic call has the wrong number of arguments")
+  }
+  if !scalar_ty(p, m.ty_id) {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` body allows only scalar intrinsic results")
+  }
+  var i = 0usize
+  while i < need {
+    let arg_id = ast_list_item(ast, n.b, i)
+    let arg = ast_get(ast, arg_id)
+    if arg.kind != NK_EX_ARG || arg.flags != 0u32 {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` intrinsic arguments must be plain positional values (no `inout`, no escapes)")
+    }
+    if !v_expr(inout a, inout de, ast, p, inout ctx, arg.a) { return false }
+    let aty = eff_ty(p, meta_get(p, arg.a).ty_id)
+    if aty == TY_F32 || aty == TY_F64 {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` body may not convert floating-point values or apply integer intrinsics to floats (conversions can trap)")
+    }
+    i += 1usize
+  }
+  true
+}
+
+fn v_expr(inout a: Arena, inout de: DiagEngine, ref ast: Ast, ref p: Program, inout ctx: IndepCtx, id: U32) unsafe -> Bool {
+  if !take_budget(inout ctx) { return bad(inout a, inout de, ast_node_span(ast, id), "annotated `for` body is too large to prove independent") }
+  if id == 0u32 { return bad(inout a, inout de, ast_node_span(ast, id), "annotated `for` body contains a missing expression") }
+  let n = ast_get(ast, id)
+  let sp = ast_node_span(ast, id)
+  let m = meta_get(p, id)
+  if m.ty_id == TY_ERROR {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` body contains an unresolved expression")
+  }
+  if n.kind == NK_EX_INT || n.kind == NK_EX_BOOL {
+    return true
+  }
+  if n.kind == NK_EX_FLOAT {
+    if eff_ty(p, m.ty_id) != TY_F32 {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` body allows only `F32` floating literals (no `F64`)")
+    }
+    return true
+  }
+  if n.kind == NK_EX_IDENT {
+    let sid = m.sym_id
+    if sid == 0u32 { return bad(inout a, inout de, sp, "`simd for`/`par for` body reads an unresolved name") }
+    let info = sym_get(p, sid)
+    if info.kind != SK_LOCAL && info.kind != SK_PARAM && info.kind != SK_CONST {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` body may only read scalar locals, parameters, and constants")
+    }
+    if !scalar_ty(p, m.ty_id) {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` body may only read scalar values by name")
+    }
+    return true
+  }
+  if n.kind == NK_EX_BINARY {
+    if (m.flags & MF_OP_OVERLOAD) != 0u32 {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` body may not use overloaded operators")
+    }
+    let op = n.flags
+    if !scalar_ty(p, meta_get(p, n.a).ty_id) || !scalar_ty(p, meta_get(p, n.b).ty_id) {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` body allows only scalar operands")
+    }
+    let lty = eff_ty(p, meta_get(p, n.a).ty_id)
+    let rty = eff_ty(p, meta_get(p, n.b).ty_id)
+    if op == BIN_ADD || op == BIN_SUB || op == BIN_MUL {
+      if lty != TY_F32 || rty != TY_F32 {
+        return bad(inout a, inout de, sp, "`simd for`/`par for` `+`/`-`/`*` require two `F32` operands (checked integer arithmetic can trap; use wrapping/saturating intrinsics for integers)")
+      }
+      return v_expr(inout a, inout de, ast, p, inout ctx, n.a) && v_expr(inout a, inout de, ast, p, inout ctx, n.b)
+    }
+    let ok = (op == BIN_OR || op == BIN_AND || op == BIN_EQ || op == BIN_NE || op == BIN_LT || op == BIN_LE ||
+      op == BIN_GT || op == BIN_GE || op == BIN_BITOR || op == BIN_BITXOR || op == BIN_BITAND ||
+      op == BIN_SHL || op == BIN_SHR)
+    if !ok {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` body may not use `/`, `%`, or unproved operators; use wrapping/saturating intrinsics for integers")
+    }
+    if op == BIN_OR || op == BIN_AND {
+      if lty != TY_BOOL || rty != TY_BOOL {
+        return bad(inout a, inout de, sp, "`simd for`/`par for` logical operators require `Bool` operands")
+      }
+    }
+    if op == BIN_BITOR || op == BIN_BITXOR || op == BIN_BITAND {
+      if !ty_is_int(p, lty) || !ty_is_int(p, rty) {
+        return bad(inout a, inout de, sp, "`simd for`/`par for` bitwise operators require integer operands")
+      }
+    }
+    if op == BIN_SHL || op == BIN_SHR {
+      let rhs = ast_get(ast, n.b)
+      if rhs.kind != NK_EX_INT { return bad(inout a, inout de, sp, "`simd for`/`par for` shifts require a literal amount") }
+      let lhs_ty = eff_ty(p, meta_get(p, n.a).ty_id)
+      if !ty_is_int(p, lhs_ty) { return bad(inout a, inout de, sp, "`simd for`/`par for` shifts require an integer operand") }
+      var bits = to_u64(ty_get(p, lhs_ty).size) * 8u64
+      if bits == 0u64 { bits = 64u64 }
+      if rhs.val >= bits { return bad(inout a, inout de, sp, "`simd for`/`par for` shift amount is out of range for the operand") }
+    }
+    return v_expr(inout a, inout de, ast, p, inout ctx, n.a) && v_expr(inout a, inout de, ast, p, inout ctx, n.b)
+  }
+  if n.kind == NK_EX_UNARY {
+    if n.flags == UN_NOT {
+      let ot_not = eff_ty(p, meta_get(p, n.a).ty_id)
+      if ot_not != TY_BOOL && !ty_is_int(p, ot_not) {
+        return bad(inout a, inout de, sp, "`simd for`/`par for` body allows `!` only on `Bool` or integer operands")
+      }
+      return v_expr(inout a, inout de, ast, p, inout ctx, n.a)
+    }
+    if n.flags == UN_NEG {
+      let ot_neg = eff_ty(p, meta_get(p, n.a).ty_id)
+      if ot_neg != TY_F32 {
+        return bad(inout a, inout de, sp, "`simd for`/`par for` body allows unary `-` only on `F32` (integer negation can trap)")
+      }
+      return v_expr(inout a, inout de, ast, p, inout ctx, n.a)
+    }
+    return bad(inout a, inout de, sp, "`simd for`/`par for` body may not take addresses, spawn, or measure lengths")
+  }
+  if n.kind == NK_EX_CALL {
+    return v_call(inout a, inout de, ast, p, inout ctx, id)
+  }
+  if n.kind == NK_EX_INDEX {
+    return v_index_read(inout a, inout de, ast, p, inout ctx, id)
+  }
+  if n.kind == NK_EX_IF {
+    if n.flags != 0u32 || n.d != 0u32 {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` body may not use `if let`")
+    }
+    if !v_expr(inout a, inout de, ast, p, inout ctx, n.a) { return false }
+    let path_before = ctx.path_writes
+    if !v_block(inout a, inout de, ast, p, inout ctx, n.b) { return false }
+    let then_writes = ctx.path_writes - path_before
+    ctx.path_writes = path_before
+    var else_writes = 0u32
+    if n.c != 0u32 {
+      if !v_branch(inout a, inout de, ast, p, inout ctx, n.c) { return false }
+      else_writes = ctx.path_writes - path_before
+      ctx.path_writes = path_before
+    }
+    var merged_writes = then_writes
+    if else_writes > then_writes { merged_writes = else_writes }
+    ctx.path_writes = path_before + merged_writes
+    return true
+  }
+  if n.kind == NK_EX_WHILE {
+    if n.flags != 0u32 || n.d != 0u32 {
+      return bad(inout a, inout de, sp, "`simd for`/`par for` body may not use `while let`")
+    }
+    if !v_expr(inout a, inout de, ast, p, inout ctx, n.a) { return false }
+    ctx.while_depth += 1u32
+    let ok = v_block(inout a, inout de, ast, p, inout ctx, n.b)
+    ctx.while_depth -= 1u32
+    return ok
+  }
+  bad(inout a, inout de, sp, "`simd for`/`par for` body is outside the proven-independent subset (no nested `for`/`loop`, `match`, closures, fields, tuples, or calls)")
+}
+
+/* Entry point called from sema after the loop has been type-checked.
+`annot` is the annotation mask captured before sema normalizes
+the node (stepped ranges clear `flags`). Returns true when the loop
+is proved independent; on failure exactly one `E0661` is emitted. */
+pub fn loop_indep_check(inout a: Arena, inout de: DiagEngine, ref ast: Ast, ref p: Program, nid: U32, annot: U32, fn_sym: U32, eff_io: Bool) unsafe -> Bool {
+  let n = ast_get(ast, nid)
+  let sp = ast_node_span(ast, nid)
+  if p.stage0_strict {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` annotations are not available in the Stage 0 subset")
+  }
+  if (annot & FOR_PAR) != 0u32 && !eff_io {
+    return bad(inout a, inout de, sp, "`par for` requires the enclosing function to declare `io` (thread dispatch)")
+  }
+  if ast_get(ast, n.b).kind != NK_EX_RANGE {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` requires a plain `USize` half-open range `0usize..N`")
+  }
+  let rg = ast_get(ast, n.b)
+  let rg_sp = ast_node_span(ast, n.b)
+  if rg.flags != 0u32 || rg.c != 0u32 || rg.a == 0u32 || rg.b == 0u32 {
+    return bad(inout a, inout de, rg_sp, "`simd for`/`par for` requires a plain half-open range (no `..=`, no `by` step)")
+  }
+  let rti = ty_get(p, meta_get(p, n.b).ty_id)
+  if rti.kind != TK_TY_RANGE || rti.a != TY_USIZE {
+    return bad(inout a, inout de, rg_sp, "`simd for`/`par for` requires a `USize` range")
+  }
+  let lo = ast_get(ast, rg.a)
+  if lo.kind != NK_EX_INT || lo.val != 0u64 || eff_ty(p, meta_get(p, rg.a).ty_id) != TY_USIZE {
+    return bad(inout a, inout de, rg_sp, "`simd for`/`par for` requires the range to start at `0usize`")
+  }
+  var hi_lit = false
+  var hi_val = 0u64
+  let hi = ast_get(ast, rg.b)
+  if hi.kind == NK_EX_INT {
+    if eff_ty(p, meta_get(p, rg.b).ty_id) != TY_USIZE {
+      return bad(inout a, inout de, rg_sp, "`simd for`/`par for` requires a `USize` upper bound")
+    }
+    hi_lit = true
+    hi_val = hi.val
+  } else if hi.kind == NK_EX_IDENT {
+    let hsym = meta_get(p, rg.b).sym_id
+    if hsym == 0u32 || eff_ty(p, meta_get(p, rg.b).ty_id) != TY_USIZE {
+      return bad(inout a, inout de, rg_sp, "`simd for`/`par for` requires a plain `USize` upper bound")
+    }
+    let hkind = sym_get(p, hsym).kind
+    if hkind != SK_LOCAL && hkind != SK_PARAM && hkind != SK_CONST {
+      return bad(inout a, inout de, rg_sp, "`simd for`/`par for` requires a plain local, parameter, or constant upper bound")
+    }
+  } else {
+    return bad(inout a, inout de, rg_sp, "`simd for`/`par for` requires a plain `USize` upper bound (literal or identifier)")
+  }
+  let pat = ast_get(ast, n.a)
+  if pat.kind != NK_PAT_BIND {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` requires a simple loop variable")
+  }
+  let index_sym = meta_get(p, n.a).sym_id
+  if index_sym == 0u32 || sym_get(p, index_sym).kind != SK_LOCAL || eff_ty(p, meta_get(p, n.a).ty_id) != TY_USIZE {
+    return bad(inout a, inout de, sp, "`simd for`/`par for` requires a simple `USize` loop variable")
+  }
+  var ctx = IndepCtx(
+    index_sym: index_sym,
+    out_sym: 0u32,
+    out_len: 0u64,
+    total_writes: 0u32,
+    path_writes: 0u32,
+    while_depth: 0u32,
+    budget: 8192u32,
+    hi_lit: hi_lit,
+    hi_val: hi_val,
+    fn_sym: fn_sym,
+    locals: u32vec_new(inout a, 16usize),
+    vars: u32vec_new(inout a, 16usize),
+    inputs: u32vec_new(inout a, 8usize)
+  )
+  if !v_block(inout a, inout de, ast, p, inout ctx, n.c) { return false }
+  if ctx.total_writes == 0u32 {
+    return bad(inout a, inout de, ast_node_span(ast, n.c), "`simd for`/`par for` body must contain an `out[i] = ...` write")
+  }
+  var i = 0usize
+  while i < ctx.inputs.len {
+    let isym = u32vec_get(ctx.inputs, i)
+    if isym == ctx.out_sym {
+      return bad(inout a, inout de, ast_node_span(ast, n.c), "`simd for`/`par for` may not read the output array (inputs must be distinct from the output)")
+    }
+    var j = i + 1usize
+    while j < ctx.inputs.len {
+      if u32vec_get(ctx.inputs, j) == isym {
+        return bad(inout a, inout de, ast_node_span(ast, n.c), "`simd for`/`par for` inputs must be distinct fixed arrays")
+      }
+      j += 1usize
+    }
+    i += 1usize
+  }
+  true
+}

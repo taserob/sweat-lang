@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential tests for the x64 equality-set byte-count reduction.
+"""Differential tests for the x64 byte predicate reduction.
 
 Covers let-bound and direct OR chains over ArgView, String (byte_at) and
 StringView receivers, dynamic/inclusive/reversed ranges, count overflow
@@ -115,6 +115,15 @@ fn nine_vals(s: ArgView) -> Int {
   for i in s.size {
     let c = s[i]
     if c == 0 || c == 1 || c == 97 || c == 98 || c == 99 || c == 200 || c == 255 || c == 66 || c == 67 { v++ }
+  }
+  v
+}
+@inline(never)
+fn nine_runs(s: ArgView) -> Int {
+  var v
+  for i in s.size {
+    let c = s[i]
+    if c == 97 || c == 99 || c == 101 || c == 103 || c == 105 || c == 107 || c == 109 || c == 111 || c == 113 { v++ }
   }
   v
 }
@@ -256,7 +265,7 @@ fn main() io {
   let v = if av.len() >= 2usize { t.view(1usize, av.len() - 1usize) } else { t.view(0usize, 0usize) }
   match mode {
     0 { println("{arg_let_or(av)} {arg_short(av)} {arg_direct_or(av)} {arg_byte_at(av)} {str_let_or(t)} {view_let_or(v)} {var_temp(av)} {arg_conv_result(av)} {arg_conv_index(av)}") }
-    1 { println("{eight_vals(av)} {nine_vals(av)} {dup_vals(av)} {dyn_pivot(av, a)} {with_else(av)}") }
+    1 { println("{eight_vals(av)} {nine_vals(av)} {nine_runs(av)} {dup_vals(av)} {dyn_pivot(av, a)} {with_else(av)}") }
     2 { println("{usize_count(av, u)}") }
     3 { println("{ovf_count(av, a)}") }
     4 { println("{rev_range(av, a, to_int(u))} {incl_range(av, a, to_int(u))}") }
@@ -331,7 +340,8 @@ def check_all(exe, sp):
         p = execute(exe, 0, 0, 0, text, timeout=5)
         assert (p.returncode, p.stdout, p.stderr) == (0, want0, ""), (raw, p)
         want1 = " ".join(str(x) for x in (
-            count8(raw), count8(raw) + raw.count(67), raw.count(97) + raw.count(101),
+            count8(raw), count8(raw) + raw.count(67), sum(c in range(97, 114, 2) for c in raw),
+            raw.count(97) + raw.count(101),
             raw.count(97) + raw.count(101),
             sum(1 if b in (97, 101) else 2 for b in raw),
         )) + "\n"
@@ -396,12 +406,16 @@ def check_instructions(exe):
 
     for name in ("arg_let_or", "arg_short", "arg_direct_or", "arg_byte_at",
                  "arg_conv_result", "arg_conv_index", "str_let_or",
-                 "view_let_or", "var_temp", "eight_vals", "dup_vals",
+                 "view_let_or", "var_temp", "eight_vals", "nine_vals", "dup_vals",
                  "usize_count", "ovf_count", "high_vals", "single_128", "eight_str"):
         b = body(name)
         assert "psadbw" in b, (name, b)
-        assert re.search(r"\bpor\b", b), (name, b)
-    for name in ("nine_vals", "dyn_pivot", "with_else"):
+        # A contiguous pair is one interval; a singleton needs only equality.
+        if name not in ("arg_direct_or", "single_128"):
+            assert re.search(r"\bpor\b", b), (name, b)
+    assert "psubb" in body("arg_direct_or")
+    assert "pcmpeqb" in body("single_128")
+    for name in ("nine_runs", "dyn_pivot", "with_else"):
         assert "psadbw" not in body(name), name
 
 

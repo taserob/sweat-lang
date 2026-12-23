@@ -105,7 +105,10 @@ def checks(cc, vg, tmp):
     assert result["memcheck"] == 127 and result["helgrind"] == 127
     run(cc, "security", "--repeat", "0", status=2)
     run(cc, "security", "--valgrind", "relative", status=2)
-    src.write_text(preamble + race_body("racy box"))
+    # Keep the worker alive until both writes have executed. If the worker
+    # exits first, Helgrind can miss the conflict. Both writes precede the
+    # handoff on their respective threads, so they remain unordered.
+    src.write_text(preamble + race_body("racy box before handoff"))
     result, log = security(cc, *opts, status=1)
     assert result["helgrind"] == 97 and "Possible data race" in log, (result, log)
     src.write_text("module main\nfn main() { loop {} }\n")

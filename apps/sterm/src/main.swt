@@ -1,0 +1,970 @@
+module sterm.main
+
+use std.env (args)
+use std.io (BufReader, BufWriter, eprintln, println)
+use std.os (isatty)
+use std.proc (Command, exit)
+use std.rt (to_i32, to_int, to_u8, to_usize, zeroed_bytes)
+use jobs (find)
+use sweat_ui.color (Color)
+use sweat_ui.terminal (TermBuffer, TermCell, TermKey, TermRenderer, TermStyle, TermTheme, display_width, render_frame, term_size_valid)
+use sweat_ui.terminal_tty (TermSession)
+
+/* sterm — ANSI/VT screen emulator and scriptable terminal capture.
+   A byte-stream VT parser (CSI cursor/erase/SGR, scrolling regions,
+   scrollback, UTF-8 decoding with sanitization) drives a
+   sweat_ui TermBuffer grid. Headless modes dump the final screen as
+   text, JSON, or clean re-encoded ANSI. Interactive mode (--tui, or
+   a TTY with no other mode) opens a TermSession raw-mode frame and
+   echoes typed keys through the same parser; the session restores
+   termios on exit. */
+
+struct Vt {
+  buf: TermBuffer
+  cx: USize
+  cy: USize
+  style: TermStyle
+  def_style: TermStyle
+  state: U8
+  csi: Bytes
+  saved_x: USize
+  saved_y: USize
+  saved_style: TermStyle
+  scroll_top: USize
+  scroll_bottom: USize
+  scrollback: List[String]
+  u8_buf: Bytes
+  u8_need: USize
+  u8_valid: Bool
+}
+
+fn blank_cell(style: TermStyle) -> TermCell {
+  TermCell.blank(style)
+}
+
+fn put_cell(inout vt: Vt, x: USize, y: USize, cell: TermCell) -> Unit {
+  if x < vt.buf.cols && y < vt.buf.rows {
+    vt.buf.cells[y * vt.buf.cols + x] = cell
+  }
+}
+
+fn erase_range(inout vt: Vt, x1: USize, y1: USize, x2: USize, y2: USize) -> Unit {
+  var y = y1
+  while y <= y2 && y < vt.buf.rows {
+    var x = if y == y1 { x1 } else { 0usize }
+    let xend = if y == y2 { x2 } else { vt.buf.cols - 1usize }
+    while x <= xend && x < vt.buf.cols {
+      put_cell(inout vt, x, y, blank_cell(vt.style))
+      x += 1usize
+    }
+    y += 1usize
+  }
+}
+
+fn scroll_up_region(inout vt: Vt, n: USize) -> Unit {
+  var k = 0usize
+  while k < n {
+    if vt.scroll_top == 0usize && vt.scroll_bottom <= vt.buf.rows {
+      vt.scrollback.push(vt.buf.row_text(vt.scroll_top))
+      if vt.scrollback.len() >= 10000usize {
+        vt.scrollback = vt.scrollback[5000usize..vt.scrollback.len()]
+      }
+    }
+    var y = vt.scroll_top
+    while y + 1usize < vt.scroll_bottom {
+      var x = 0usize
+      while x < vt.buf.cols {
+        let c = vt.buf.cells[(y + 1usize) * vt.buf.cols + x]
+        put_cell(inout vt, x, y, c)
+        x += 1usize
+      }
+      y += 1usize
+    }
+    var x = 0usize
+    while x < vt.buf.cols {
+      put_cell(inout vt, x, vt.scroll_bottom - 1usize, blank_cell(vt.style))
+      x += 1usize
+    }
+    k += 1usize
+  }
+}
+
+fn scroll_down_region(inout vt: Vt, n: USize) -> Unit {
+  var k = 0usize
+  while k < n {
+    var y = vt.scroll_bottom - 1usize
+    while y > vt.scroll_top {
+      var x = 0usize
+      while x < vt.buf.cols {
+        let c = vt.buf.cells[(y - 1usize) * vt.buf.cols + x]
+        put_cell(inout vt, x, y, c)
+        x += 1usize
+      }
+      y -= 1usize
+    }
+    var x = 0usize
+    while x < vt.buf.cols {
+      put_cell(inout vt, x, vt.scroll_top, blank_cell(vt.style))
+      x += 1usize
+    }
+    k += 1usize
+  }
+}
+
+fn linefeed(inout vt: Vt) -> Unit {
+  if vt.cy + 1usize < vt.scroll_bottom {
+    vt.cy += 1usize
+  } else if vt.cy == vt.scroll_bottom - 1usize {
+    scroll_up_region(inout vt, 1usize)
+  } else if vt.cy + 1usize < vt.buf.rows {
+    vt.cy += 1usize
+  }
+}
+
+fn reverse_index(inout vt: Vt) -> Unit {
+  if vt.cy == vt.scroll_top {
+    scroll_down_region(inout vt, 1usize)
+  } else if vt.cy > 0usize {
+    vt.cy -= 1usize
+  }
+}
+
+fn print_text(inout vt: Vt, text: String) -> Unit {
+  let w = display_width(text)
+  if w == 0usize { return }
+  if vt.cx + w > vt.buf.cols {
+    vt.cx = 0usize
+    linefeed(inout vt)
+  }
+  if vt.cx + w > vt.buf.cols { return }
+  if vt.buf.set_cell(vt.cx, vt.cy, text, vt.style) {
+    vt.cx += w
+    if vt.cx > vt.buf.cols { vt.cx = vt.buf.cols }
+  }
+}
+
+fn std_color(code: Int, bright: Bool) -> Color {
+  var r = 0u8
+  var g = 0u8
+  var b = 0u8
+  if code == 0 {
+    if bright { r = 127u8; g = 127u8; b = 127u8 }
+  } else if code == 1 {
+    r = 205u8; g = 0u8; b = 0u8
+    if bright { r = 255u8 }
+  } else if code == 2 {
+    r = 0u8; g = 205u8; b = 0u8
+    if bright { g = 255u8 }
+  } else if code == 3 {
+    r = 205u8; g = 205u8; b = 0u8
+    if bright { r = 255u8; g = 255u8 }
+  } else if code == 4 {
+    r = 0u8; g = 0u8; b = 255u8
+    if bright { b = 255u8 }
+  } else if code == 5 {
+    r = 205u8; g = 0u8; b = 205u8
+    if bright { r = 255u8; b = 255u8 }
+  } else if code == 6 {
+    r = 0u8; g = 205u8; b = 205u8
+    if bright { g = 255u8; b = 255u8 }
+  } else if code == 7 {
+    r = 229u8; g = 229u8; b = 229u8
+    if bright { r = 255u8; g = 255u8; b = 255u8 }
+  }
+  Color.rgb(r, g, b)
+}
+
+fn color_256(n: Int) -> Color {
+  if n < 8 { return std_color(n, false) }
+  if n < 16 { return std_color(n - 8, true) }
+  if n >= 232 {
+    let v = to_u8(8 + (n - 232) * 10)
+    return Color.rgb(v, v, v)
+  }
+  let v = n - 16
+  let r = to_u8((v / 36) * 51)
+  let g = to_u8(((v / 6) % 6) * 51)
+  let b = to_u8((v % 6) * 51)
+  Color.rgb(r, g, b)
+}
+
+fn apply_sgr(inout vt: Vt, ref params: List[Int]) -> Unit {
+  if params.is_empty() {
+    vt.style = vt.def_style
+    return
+  }
+  var i = 0usize
+  while i < params.len() {
+    var p = params[i]
+    if p < 0 { p = 0 }
+    if p == 0 {
+      vt.style = vt.def_style
+    } else if p == 1 {
+      vt.style = vt.style.with_bold(true)
+    } else if p == 2 {
+      vt.style = vt.style.with_dim(true)
+    } else if p == 4 {
+      vt.style = vt.style.with_underline(true)
+    } else if p == 7 {
+      vt.style = vt.style.with_reverse(true)
+    } else if p == 22 {
+      vt.style = vt.style.with_bold(false).with_dim(false)
+    } else if p == 24 {
+      vt.style = vt.style.with_underline(false)
+    } else if p == 27 {
+      vt.style = vt.style.with_reverse(false)
+    } else if p >= 30 && p <= 37 {
+      vt.style.fg = std_color(p - 30, false)
+    } else if p == 39 {
+      vt.style.fg = vt.def_style.fg
+    } else if p >= 40 && p <= 47 {
+      vt.style.bg = std_color(p - 40, false)
+    } else if p == 49 {
+      vt.style.bg = vt.def_style.bg
+    } else if p >= 90 && p <= 97 {
+      vt.style.fg = std_color(p - 90, true)
+    } else if p >= 100 && p <= 107 {
+      vt.style.bg = std_color(p - 100, true)
+    } else if p == 38 || p == 48 {
+      let is_fg = p == 38
+      if i + 1usize < params.len() {
+        let mode = params[i + 1usize]
+        if mode == 5 && i + 2usize < params.len() {
+          if is_fg {
+            vt.style.fg = color_256(params[i + 2usize])
+          } else {
+            vt.style.bg = color_256(params[i + 2usize])
+          }
+          i += 2usize
+        } else if mode == 2 && i + 4usize < params.len() {
+          let col = Color.rgb(to_u8(params[i + 2usize]), to_u8(params[i + 3usize]), to_u8(params[i + 4usize]))
+          if is_fg {
+            vt.style.fg = col
+          } else {
+            vt.style.bg = col
+          }
+          i += 4usize
+        }
+      }
+    }
+    i += 1usize
+  }
+}
+
+fn parse_csi_params(ref raw: Bytes) -> List[Int] {
+  var out: List[Int] = List.empty()
+  var cur = -1
+  var i = 0usize
+  while i < raw.len() {
+    let c = raw[i]
+    if c == 59u8 {
+      out.push(cur)
+      cur = -1
+    } else if c >= 48u8 && c <= 57u8 {
+      if cur < 0 { cur = 0 }
+      cur = cur * 10 + to_int(c - 48u8)
+      if cur > 65535 { cur = 65535 }
+    }
+    i += 1usize
+  }
+  out.push(cur)
+  out
+}
+
+fn param_or(params: List[Int], idx: USize, def: Int) -> Int {
+  if idx < params.len() && params[idx] >= 0 {
+    return params[idx]
+  }
+  def
+}
+
+fn clamp_usize_to(v: Int, hi: USize) -> USize {
+  if v < 0 { return 0usize }
+  let u = to_usize(v)
+  if u > hi { return hi }
+  u
+}
+
+fn do_csi(inout vt: Vt, final: U8, ref params: List[Int]) -> Unit {
+  let cols = vt.buf.cols
+  let rows = vt.buf.rows
+  if final == 65u8 {
+    let n = clamp_usize_to(param_or(params, 0usize, 1), rows)
+    let nn = if n == 0usize { 1usize } else { n }
+    vt.cy = if vt.cy > nn { vt.cy - nn } else { 0usize }
+  } else if final == 66u8 {
+    let n = clamp_usize_to(param_or(params, 0usize, 1), rows)
+    let nn = if n == 0usize { 1usize } else { n }
+    vt.cy = if vt.cy + nn >= rows { rows - 1usize } else { vt.cy + nn }
+  } else if final == 67u8 {
+    let n = clamp_usize_to(param_or(params, 0usize, 1), cols)
+    let nn = if n == 0usize { 1usize } else { n }
+    vt.cx = if vt.cx + nn >= cols { cols - 1usize } else { vt.cx + nn }
+  } else if final == 68u8 {
+    let n = clamp_usize_to(param_or(params, 0usize, 1), cols)
+    let nn = if n == 0usize { 1usize } else { n }
+    vt.cx = if vt.cx > nn { vt.cx - nn } else { 0usize }
+  } else if final == 72u8 || final == 102u8 {
+    let r = param_or(params, 0usize, 1)
+    let c = param_or(params, 1usize, 1)
+    vt.cy = clamp_usize_to(r - 1, rows - 1usize)
+    vt.cx = clamp_usize_to(c - 1, cols - 1usize)
+  } else if final == 71u8 {
+    vt.cx = clamp_usize_to(param_or(params, 0usize, 1) - 1, cols - 1usize)
+  } else if final == 100u8 {
+    vt.cy = clamp_usize_to(param_or(params, 0usize, 1) - 1, rows - 1usize)
+  } else if final == 74u8 {
+    let mode = param_or(params, 0usize, 0)
+    if mode == 0 {
+      erase_range(inout vt, vt.cx, vt.cy, cols - 1usize, rows - 1usize)
+    } else if mode == 1 {
+      erase_range(inout vt, 0usize, 0usize, vt.cx, vt.cy)
+    } else {
+      erase_range(inout vt, 0usize, 0usize, cols - 1usize, rows - 1usize)
+    }
+  } else if final == 75u8 {
+    let mode = param_or(params, 0usize, 0)
+    if mode == 0 {
+      erase_range(inout vt, vt.cx, vt.cy, cols - 1usize, vt.cy)
+    } else if mode == 1 {
+      erase_range(inout vt, 0usize, vt.cy, vt.cx, vt.cy)
+    } else {
+      erase_range(inout vt, 0usize, vt.cy, cols - 1usize, vt.cy)
+    }
+  } else if final == 109u8 {
+    apply_sgr(inout vt, ref params)
+  } else if final == 76u8 {
+    let n = clamp_usize_to(param_or(params, 0usize, 1), rows)
+    if vt.cy >= vt.scroll_top && vt.cy < vt.scroll_bottom {
+      let saved_bottom = vt.scroll_bottom
+      vt.scroll_bottom = vt.cy + n
+      if vt.scroll_bottom > rows { vt.scroll_bottom = rows }
+      scroll_down_region(inout vt, n)
+      vt.scroll_bottom = saved_bottom
+    }
+  } else if final == 77u8 {
+    let n = clamp_usize_to(param_or(params, 0usize, 1), rows)
+    if vt.cy >= vt.scroll_top && vt.cy < vt.scroll_bottom {
+      let saved_bottom = vt.scroll_bottom
+      vt.scroll_bottom = vt.cy + n
+      if vt.scroll_bottom > rows { vt.scroll_bottom = rows }
+      scroll_up_region(inout vt, n)
+      vt.scroll_bottom = saved_bottom
+    }
+  } else if final == 80u8 {
+    let n = clamp_usize_to(param_or(params, 0usize, 1), cols)
+    if vt.cx < cols {
+      var x = vt.cx
+      while x + n < cols {
+        let c = vt.buf.cells[vt.cy * cols + x + n]
+        put_cell(inout vt, x, vt.cy, c)
+        x += 1usize
+      }
+      while x < cols {
+        put_cell(inout vt, x, vt.cy, blank_cell(vt.style))
+        x += 1usize
+      }
+    }
+  } else if final == 88u8 {
+    let n = clamp_usize_to(param_or(params, 0usize, 1), cols)
+    erase_range(inout vt, vt.cx, vt.cy, if vt.cx + n > cols { cols - 1usize } else { vt.cx + n - 1usize }, vt.cy)
+  } else if final == 64u8 {
+    let n = clamp_usize_to(param_or(params, 0usize, 1), cols)
+    if vt.cx < cols {
+      var x = cols - 1usize
+      while x >= vt.cx + n {
+        let c = vt.buf.cells[vt.cy * cols + x - n]
+        put_cell(inout vt, x, vt.cy, c)
+        if x == 0usize { break }
+        x -= 1usize
+      }
+      var y = vt.cx
+      while y < vt.cx + n && y < cols {
+        put_cell(inout vt, y, vt.cy, blank_cell(vt.style))
+        y += 1usize
+      }
+    }
+  } else if final == 114u8 {
+    let top = clamp_usize_to(param_or(params, 0usize, 1) - 1, rows - 1usize)
+    var bottom = clamp_usize_to(param_or(params, 1usize, to_int(rows)) - 1, rows - 1usize)
+    if bottom < top { bottom = top }
+    vt.scroll_top = top
+    vt.scroll_bottom = bottom + 1usize
+    vt.cx = 0usize
+    vt.cy = top
+  } else if final == 115u8 {
+    vt.saved_x = vt.cx
+    vt.saved_y = vt.cy
+    vt.saved_style = vt.style
+  } else if final == 117u8 {
+    vt.cx = vt.saved_x
+    vt.cy = vt.saved_y
+    vt.style = vt.saved_style
+  }
+}
+
+fn vt_new(cols: USize, rows: USize, def_style: TermStyle) -> Vt {
+  Vt(buf: TermBuffer.with_style(cols, rows, def_style), cx: 0usize, cy: 0usize,
+    style: def_style, def_style: def_style, state: 0u8, csi: Bytes.empty(),
+    saved_x: 0usize, saved_y: 0usize, saved_style: def_style,
+    scroll_top: 0usize, scroll_bottom: rows, scrollback: List.empty(),
+    u8_buf: Bytes.empty(), u8_need: 0usize, u8_valid: true)
+}
+
+fn vt_feed(inout vt: Vt, ref data: Bytes) -> Unit {
+  var i = 0usize
+  while i < data.len() {
+    let c = data[i]
+    if vt.state == 2u8 {
+      if c >= 64u8 && c <= 126u8 {
+        let params = parse_csi_params(ref vt.csi)
+        vt.csi = Bytes.empty()
+        vt.state = 0u8
+        do_csi(inout vt, c, ref params)
+      } else if c >= 32u8 && c <= 63u8 {
+        if vt.csi.len() < 64usize {
+          vt.csi.push(c)
+        }
+      }
+      i += 1usize
+      continue
+    }
+    if vt.state == 3u8 {
+      if c == 7u8 {
+        vt.state = 0u8
+      } else if c == 27u8 {
+        vt.state = 4u8
+      }
+      i += 1usize
+      continue
+    }
+    if vt.state == 4u8 {
+      vt.state = 0u8
+      i += 1usize
+      continue
+    }
+    if vt.state == 1u8 {
+      if c == 91u8 {
+        vt.state = 2u8
+        vt.csi = Bytes.empty()
+      } else if c == 93u8 || c == 80u8 || c == 88u8 || c == 94u8 || c == 95u8 {
+        vt.state = 3u8
+      } else if c == 40u8 || c == 41u8 || c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8 || c == 47u8 || c == 35u8 {
+        vt.state = 5u8
+      } else if c == 55u8 {
+        vt.saved_x = vt.cx
+        vt.saved_y = vt.cy
+        vt.saved_style = vt.style
+        vt.state = 0u8
+      } else if c == 56u8 {
+        vt.cx = vt.saved_x
+        vt.cy = vt.saved_y
+        vt.style = vt.saved_style
+        vt.state = 0u8
+      } else if c == 67u8 {
+        vt.cx = 0usize
+        vt.style = vt.def_style
+        vt.scroll_top = 0usize
+        vt.scroll_bottom = vt.buf.rows
+        vt.state = 0u8
+        erase_range(inout vt, 0usize, 0usize, vt.buf.cols - 1usize, vt.buf.rows - 1usize)
+      } else if c == 68u8 {
+        linefeed(inout vt)
+        vt.state = 0u8
+      } else if c == 69u8 {
+        vt.cx = 0usize
+        linefeed(inout vt)
+        vt.state = 0u8
+      } else if c == 77u8 {
+        reverse_index(inout vt)
+        vt.state = 0u8
+      } else {
+        vt.state = 0u8
+      }
+      i += 1usize
+      continue
+    }
+    if vt.state == 5u8 {
+      vt.state = 0u8
+      i += 1usize
+      continue
+    }
+    /* Ground state. */
+    if vt.u8_need > 0usize {
+      if c >= 128u8 && c <= 191u8 {
+        vt.u8_buf.push(c)
+        if vt.u8_buf.len() >= vt.u8_need {
+          if vt.u8_valid {
+            print_text(inout vt, String.from_bytes(vt.u8_buf))
+          }
+          vt.u8_buf = Bytes.empty()
+          vt.u8_need = 0usize
+          vt.u8_valid = true
+        }
+      } else {
+        vt.u8_buf = Bytes.empty()
+        vt.u8_need = 0usize
+        vt.u8_valid = true
+        continue
+      }
+      i += 1usize
+      continue
+    }
+    if c == 27u8 {
+      vt.state = 1u8
+      i += 1usize
+      continue
+    }
+    if c == 13u8 {
+      vt.cx = 0usize
+      i += 1usize
+      continue
+    }
+    if c == 10u8 || c == 11u8 || c == 12u8 {
+      linefeed(inout vt)
+      i += 1usize
+      continue
+    }
+    if c == 9u8 {
+      let next = vt.cx + (8usize - (vt.cx % 8usize))
+      vt.cx = if next >= vt.buf.cols { vt.buf.cols - 1usize } else { next }
+      i += 1usize
+      continue
+    }
+    if c == 8u8 {
+      if vt.cx > 0usize { vt.cx -= 1usize }
+      i += 1usize
+      continue
+    }
+    if c < 32u8 || c == 127u8 {
+      i += 1usize
+      continue
+    }
+    if c < 128u8 {
+      print_text(inout vt, String.from_byte(c))
+      i += 1usize
+      continue
+    }
+    if c >= 194u8 && c <= 223u8 {
+      vt.u8_need = 2usize
+    } else if c >= 224u8 && c <= 239u8 {
+      vt.u8_need = 3usize
+    } else if c >= 240u8 && c <= 247u8 {
+      vt.u8_need = 4usize
+    } else {
+      i += 1usize
+      continue
+    }
+    vt.u8_buf = Bytes.empty()
+    vt.u8_buf.push(c)
+    vt.u8_valid = true
+    i += 1usize
+  }
+}
+
+fn vt_flush(inout vt: Vt) -> Unit {
+  vt.u8_buf = Bytes.empty()
+  vt.u8_need = 0usize
+  vt.buf.set_cursor(vt.cx, vt.cy, true)
+}
+
+fn feed_reader(inout vt: Vt, inout reader: BufReader) io fails IoError -> Unit {
+  var chunk = zeroed_bytes(8192usize)
+  loop {
+    let n = reader.read_into(inout chunk)?
+    if n == 0usize { break }
+    if n == chunk.len() {
+      vt_feed(inout vt, ref chunk)
+    } else {
+      let part = chunk[0usize..n]
+      vt_feed(inout vt, ref part)
+    }
+  }
+}
+
+fn feed_bytes(inout vt: Vt, ref data: Bytes) -> Unit {
+  vt_feed(inout vt, ref data)
+}
+
+/* Headless input sources (portable std.io buffered reads). */
+fn feed_stdin(inout vt: Vt) io -> Int {
+  var reader = BufReader.new(0)
+  match feed_reader(inout vt, inout reader) {
+    .ok(_) { 0 }
+    .err(e) {
+      eprintln("sterm: cannot read stdin: " + e.message)
+      1
+    }
+  }
+}
+
+
+fn feed_file(inout vt: Vt, path: String) io -> Int {
+  match BufReader.open(path) {
+    .ok(reader0) {
+      var reader = reader0
+      match feed_reader(inout vt, inout reader) {
+        .ok(_) {
+          reader.close()
+          0
+        }
+        .err(e) {
+          eprintln("sterm: cannot read " + path + ": " + e.message)
+          1
+        }
+      }
+    }
+    .err(e) {
+      eprintln("sterm: cannot open " + path + ": " + e.message)
+      1
+    }
+  }
+}
+
+
+
+
+fn smoke_sample() -> Bytes {
+  let esc = "\u{1b}"
+  let s = esc + "[31mRED" + esc + "[0m plain\r\n" + esc + "[2;5Hpos" + esc + "[K\n" + esc + "[2J" + esc + "[Hdone"
+  Bytes.from_string(s)
+}
+
+fn run_child(argv: List[String], inout vt: Vt) io -> Int {
+  let prog = match find(argv[0usize]) {
+    .some(p) { p }
+    .none { argv[0usize] }
+  }
+  var cmd = Command.new(prog)
+  var i = 1usize
+  while i < argv.len() {
+    cmd.arg(argv[i])
+    i += 1usize
+  }
+  cmd.stdout_pipe()
+  match cmd.spawn_child() {
+    .ok(child0) {
+      var child = child0
+      match child.read_stdout_all() {
+        .ok(out) {
+          feed_bytes(inout vt, ref out)
+          match child.wait() {
+            .ok(status) {
+              if status.code != 0i32 || status.signal != 0i32 {
+                eprintln("sterm: child exited with status " + "{status.code}")
+                return 1
+              }
+              return 0
+            }
+            .err(_) { return 0 }
+          }
+        }
+        .err(e) {
+          eprintln("sterm: cannot read child output: " + e.message)
+          return -1
+        }
+      }
+    }
+    .err(e) {
+      eprintln("sterm: cannot run " + argv[0usize] + ": " + e.message)
+      return -1
+    }
+  }
+}
+
+fn draw_tui_header(inout buf: TermBuffer, theme: TermTheme, title: String) -> Unit {
+  buf.clear(theme.normal())
+  let _ = buf.write_text(0usize, 0usize, title, theme.title())
+  let w = buf.cols
+  var x = 0usize
+  while x < w {
+    let _ = buf.set_cell(x, 1usize, "-", theme.border())
+    x += 1usize
+  }
+  if buf.rows > 0usize {
+    let _ = buf.write_text(0usize, buf.rows - 1usize, "sterm shell — type to echo, Ctrl+C exits", theme.muted())
+  } else {
+  }
+}
+
+fn run_tui(cols_opt: USize, rows_opt: USize, theme: TermTheme) io -> Int {
+  match TermSession.open() {
+    .ok(s0) {
+      var session = s0
+      var cols = if cols_opt > 0usize { cols_opt } else { session.cols }
+      var rows = if rows_opt > 0usize { rows_opt } else { session.rows }
+      if cols == 0usize { cols = 80usize }
+      if rows == 0usize { rows = 24usize }
+      var vt = vt_new(cols, rows, theme.normal())
+      var first = true
+      loop {
+        if first {
+          draw_tui_header(inout vt.buf, theme, "sterm")
+          first = false
+        }
+        match session.present(ref vt.buf) {
+          .ok(_) {}
+          .err(e) {
+            eprintln("sterm: " + e.message)
+            session.close()
+            return 1
+          }
+        }
+        match session.poll_key(100i32) {
+          .ok(next) {
+            match next {
+              .some(k) {
+                var quit = false
+                match k {
+                  .resize(cols: nc, rows: nr) {
+                    let ncols = if nc > 0 { to_usize(nc) } else { cols }
+                    let nrows = if nr > 0 { to_usize(nr) } else { rows }
+                    if ncols != cols || nrows != rows {
+                      cols = ncols
+                      rows = nrows
+                      vt = vt_new(cols, rows, theme.normal())
+                    }
+                  }
+                  .ctrl(letter: l) {
+                    if l == "c" || l == "d" { quit = true }
+                  }
+                  .escape { quit = true }
+                  .enter {
+                    let b = Bytes.from_string("\r\n")
+                    vt_feed(inout vt, ref b)
+                  }
+                  .backspace {
+                    let b = Bytes.from_string("\u{8} \u{8}")
+                    vt_feed(inout vt, ref b)
+                  }
+                  .tab {
+                    let b = Bytes.from_string("\t")
+                    vt_feed(inout vt, ref b)
+                  }
+                  .ch(text: t) {
+                    let b = Bytes.from_string(t)
+                    vt_feed(inout vt, ref b)
+                  }
+                  .paste(text: t) {
+                    let b = Bytes.from_string(t)
+                    vt_feed(inout vt, ref b)
+                  }
+                  .alt_ch(text: t) {
+                    let b = Bytes.from_string(t)
+                    vt_feed(inout vt, ref b)
+                  }
+                  _ {}
+                }
+                if quit { break }
+              }
+              .none { if session.ended() { break } }
+            }
+          }
+          .err(e) {
+            eprintln("sterm: " + e.message)
+            session.close()
+            return 1
+          }
+        }
+      }
+      session.close()
+      0
+    }
+    .err(e) {
+      eprintln("sterm: cannot open terminal: " + e.message)
+      1
+    }
+  }
+}
+
+fn invalid(msg: String) io -> Never {
+  eprintln("sterm: " + msg)
+  eprintln("Usage: sterm [OPTIONS] [-- CMD [ARGS ...]]")
+  exit(2)
+}
+
+fn parse_dim(s: String, flag: String) io -> USize {
+  match s.parse_int() {
+    .some(v) {
+      if v < 0 { invalid("invalid " + flag + " " + s) }
+      to_usize(v)
+    }
+    .none { invalid("invalid " + flag + " " + s) }
+  }
+}
+
+fn run() io -> Int {
+  let argv = args()
+  var cols_opt = 0usize
+  var rows_opt = 0usize
+  var has_cols = false
+  var has_rows = false
+  var theme_name = "dark"
+  var tui_flag = false
+  var headless = false
+  var smoke = false
+  var dump_text = false
+  var dump_json = false
+  var ansi = false
+  var input_path = ""
+  var cmd_argv: List[String] = List.empty()
+  var flags = true
+  var i = 1usize
+  while i < argv.len() {
+    let a = argv[i]
+    i += 1usize
+    if !flags {
+      cmd_argv.push(a)
+      continue
+    }
+    if a == "--" {
+      flags = false
+    } else if a == "--help" {
+      println("Usage: sterm [OPTIONS] [-- CMD [ARGS ...]]\nANSI/VT screen buffer and capture tool.\n  --tui              interactive terminal (default on a TTY)\n  --headless         render stdin/--input/CMD output and dump the screen\n  --smoke            render a built-in ANSI sample\n  --dump-text        dump final screen as plain text (default headless output)\n  --dump-json        dump {cols,rows,cursor_x,cursor_y,lines} JSON\n  --ansi             re-encode the final screen as clean ANSI\n  --input FILE       read VT input from FILE instead of stdin\n  --cols N           screen columns (1..1024)\n  --rows N           screen rows (1..512)\n  --theme dark|light terminal theme\n  --help             show this help\n  --version          show version")
+      return 0
+    } else if a == "--version" {
+      println("sterm 0.1.0")
+      return 0
+    } else if a == "--tui" {
+      tui_flag = true
+    } else if a == "--headless" {
+      headless = true
+    } else if a == "--smoke" {
+      smoke = true
+    } else if a == "--dump-text" {
+      dump_text = true
+    } else if a == "--dump-json" {
+      dump_json = true
+    } else if a == "--ansi" {
+      ansi = true
+    } else if a == "--png" {
+      invalid("--png is not supported")
+    } else if a.starts_with("--png=") {
+      invalid("--png is not supported")
+    } else if a == "--input" {
+      if i >= argv.len() { invalid("missing value for --input") }
+      input_path = argv[i]
+      i += 1usize
+    } else if a.starts_with("--input=") {
+      input_path = a.slice(8usize, a.len())
+    } else if a == "--cols" {
+      if i >= argv.len() { invalid("missing value for --cols") }
+      cols_opt = parse_dim(argv[i], "--cols")
+      has_cols = true
+      i += 1usize
+    } else if a.starts_with("--cols=") {
+      cols_opt = parse_dim(a.slice(7usize, a.len()), "--cols")
+      has_cols = true
+    } else if a == "--rows" {
+      if i >= argv.len() { invalid("missing value for --rows") }
+      rows_opt = parse_dim(argv[i], "--rows")
+      has_rows = true
+      i += 1usize
+    } else if a.starts_with("--rows=") {
+      rows_opt = parse_dim(a.slice(7usize, a.len()), "--rows")
+      has_rows = true
+    } else if a == "--theme" {
+      if i >= argv.len() { invalid("missing value for --theme") }
+      theme_name = argv[i]
+      i += 1usize
+    } else if a.starts_with("--theme=") {
+      theme_name = a.slice(8usize, a.len())
+    } else {
+      invalid("unknown option " + a)
+    }
+  }
+  if theme_name != "dark" && theme_name != "light" {
+    invalid("invalid theme " + theme_name)
+  }
+  let cols = if cols_opt == 0usize { 80usize } else { cols_opt }
+  let rows = if rows_opt == 0usize { 24usize } else { rows_opt }
+  if (cols_opt == 0usize && has_cols) || (rows_opt == 0usize && has_rows) {
+    invalid("invalid screen size " + "{cols_opt}x{rows_opt}")
+  }
+  if !tui_flag && !term_size_valid(cols, rows) {
+    invalid("invalid screen size " + "{cols}x{rows}")
+  }
+  if tui_flag && (cols_opt > 1024usize || rows_opt > 512usize) {
+    invalid("invalid screen size")
+  }
+  let theme = if theme_name == "light" { TermTheme.light() } else { TermTheme.dark() }
+  let explicit_headless = headless || smoke || dump_text || dump_json || ansi || !input_path.is_empty() || !cmd_argv.is_empty()
+  if tui_flag || (!explicit_headless && isatty(0i32) && isatty(1i32)) {
+    return run_tui(cols_opt, rows_opt, theme)
+  }
+  var vt = vt_new(cols, rows, theme.normal())
+  var status = 0
+  if smoke {
+    let sample = smoke_sample()
+    feed_bytes(inout vt, ref sample)
+  } else if !cmd_argv.is_empty() {
+    status = run_child(cmd_argv, inout vt)
+    if status < 0 { return 1 }
+  } else if !input_path.is_empty() {
+    let rc = feed_file(inout vt, input_path)
+    if rc != 0 { return rc }
+  } else {
+    let rc = feed_stdin(inout vt)
+    if rc != 0 { return rc }
+  }
+  vt_flush(inout vt)
+  if dump_json {
+    var lines = ""
+    var y = 0usize
+    while y < vt.buf.rows {
+      if y > 0usize { lines = lines + "," }
+      lines = lines + vt.buf.row_text(y).json_quote()
+      y += 1usize
+    }
+    println("{\"cols\":" + "{vt.buf.cols}" + ",\"rows\":" + "{vt.buf.rows}" + ",\"cursor_x\":" + "{vt.buf.cursor_x}" + ",\"cursor_y\":" + "{vt.buf.cursor_y}" + ",\"lines\":[" + lines + "]}")
+  } else if ansi {
+    var renderer = TermRenderer.new()
+    let bytes = render_frame(inout renderer, ref vt.buf)
+    var out = BufWriter.with_capacity(1, 65536usize)
+    match out.write_bytes(bytes) {
+      .ok(_) {}
+      .err(e) {
+        eprintln("sterm: " + e.message)
+        return 1
+      }
+    }
+    match out.flush() {
+      .ok(_) {}
+      .err(e) {
+        eprintln("sterm: " + e.message)
+        return 1
+      }
+    }
+  } else {
+    let text = vt.buf.plain_text()
+    var out = BufWriter.with_capacity(1, 65536usize)
+    if !text.is_empty() {
+      match out.write(text) {
+        .ok(_) {}
+        .err(e) {
+          eprintln("sterm: " + e.message)
+          return 1
+        }
+      }
+      match out.write("\n") {
+        .ok(_) {}
+        .err(e) {
+          eprintln("sterm: " + e.message)
+          return 1
+        }
+      }
+    }
+    match out.flush() {
+      .ok(_) {}
+      .err(e) {
+        eprintln("sterm: " + e.message)
+        return 1
+      }
+    }
+  }
+  status
+}
+
+fn main() io {
+  exit(to_i32(run()))
+}

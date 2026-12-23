@@ -1,0 +1,1028 @@
+module sweatc.masked_simd
+
+// Masked control-flow SIMD for F32 fixed arrays (x86-64, packed SSE2/AVX2).
+// Recognizes annotated loops (NK_EX_FOR flags FOR_SIMD = 4u32 and/or
+// FOR_PAR = 8u32; the serial hook gates on FOR_SIMD, the parallel hook
+// in sweatc.par_loop consumes the same plan) whose body is
+// a masked copy of `var x = src[i]`, an active-mask `while` update and/or a
+// branch select storing to `dst[i]`, and emits packed F32 lanes. A lane
+// whose comparison is false keeps its prior state (blend), so converged
+// lanes cannot overshoot and every lane performs exactly the scalar F32
+// operations in the scalar order (no FMA contraction, no reassociation).
+// Anything unproven leaves the loop untouched for the scalar lowering.
+//
+// The standalone emitter emit_masked_kernel is the reusable piece for the
+// parallel-loop work: it takes pointers to the first input/output element
+// and a count in registers, with invariant broadcasts already in
+// XMM12..XMM12+ninv-1, and emits full packed batches only.
+
+use std.rt (load_u8, to_u8, to_u32, to_i32, to_usize, to_int, to_f32, to_f64, f32_bits)
+use sweatc.mem (Arena, Str, str_lit, str_empty)
+use sweatc.ast (
+  Ast, ast_get, ast_list_len, ast_list_item, NK_PAT_BIND, NK_EX_BLOCK, NK_EX_WHILE, NK_EX_IF,
+  NK_ST_LET, NK_ST_VAR, NK_ST_ASSIGN, NK_ST_EXPR, NK_ST_RET,
+  NK_EX_IDENT, NK_EX_BINARY, NK_EX_FLOAT, NK_EX_INT, NK_EX_INDEX, NK_EX_UNARY, NK_EX_RANGE, NK_EX_INOUT_P,
+  NK_EX_FOR, FOR_SIMD, FOR_PAR,
+  ASN_EQ, ASN_ADD, ASN_SUB, ASN_MUL, ASN_DIV,
+  BIN_ADD, BIN_SUB, BIN_MUL, BIN_DIV, BIN_LT, BIN_LE, BIN_GT, BIN_GE, BIN_EQ, BIN_NE,
+  UN_NEG
+)
+use sweatc.types (
+  Program, meta_get, sym_get, sym_get_stack_off, ty_get,
+  TY_F32, TY_BOOL,
+  TK_TY_ARRAY, TK_TY_REF, TK_TY_INOUT, SK_LOCAL, SK_PARAM,
+  SF_CAPTURED_ENV, SF_CAPTURED_REF, SF_OVERALIGNED, MF_OP_OVERLOAD
+)
+use sweatc.opt (opt_reg_x64, opt_reg_fpr, opt_is_gpr_slot, opt_is_fpr_slot)
+use sweatc.x64 (
+  X64Asm, X64Bound, XMM_LOOP_SAVE_BYTES, RAX, RCX, RDX, RSI, RDI, RBP, RSP, R10, R11,
+  CC_A, CC_B, CC_E, CC_NE,
+  x64_new_label, x64_bind_label, x64_raw_byte, x64_call, x64_jmp, x64_jcc,
+  x64_mov_rr, x64_mov_ri32, x64_mov_rm64, x64_mov_mr64, x64_lea_rm,
+  x64_add_ri, x64_sub_ri, x64_add_rr, x64_sub_rr, x64_cmp_ri, x64_test_rr, x64_and_ri,
+  x64_movd_xr, x64_movss_rr, x64_movss_xm, x64_movss_mx, x64_movsd_mx, x64_movsd_xm,
+  x64_addss_rr, x64_subss_rr, x64_mulss_rr, x64_divss_rr,
+  emit_sse_rr, x64_movdqa_rr, x64_shufps_rri,
+  x64_movups_xm, x64_movups_mx, x64_vmovups_ym, x64_vmovups_my,
+  x64_vbroadcastss_yx, x64_vcmpps_y, x64_vmovmskps_ry, x64_vzeroupper
+)
+
+pub const MK_LOAD: U32 = 1u32
+pub const MK_CONST: U32 = 2u32
+pub const MK_INV: U32 = 3u32
+pub const MK_MOVE: U32 = 4u32
+pub const MK_BINOP: U32 = 5u32
+pub const MK_CMP: U32 = 6u32
+pub const MK_SELECT: U32 = 7u32
+pub const MK_WHILE_HEAD: U32 = 8u32
+pub const MK_WHILE_END: U32 = 9u32
+pub const MK_STORE: U32 = 10u32
+pub const MK_STORE_MASKED: U32 = 11u32
+pub const MK_NEG: U32 = 12u32
+
+const BAD: U32 = 255u32
+// Plan value registers live in XMM0..XMM9. XMM10/XMM11 are select
+// scratches in the emitter, XMM12..XMM15 hold invariant broadcasts.
+
+pub struct MaskedPlan {
+  pub kind: U32
+  pub src_sym: U32
+  pub dst_sym: U32
+  pub idx_sym: U32
+  pub ninv: U32
+  pub inv_syms: [U32; 4]
+  pub o_op: [U32; 64]
+  pub o_dst: [U32; 64]
+  pub o_lhs: [U32; 64]
+  pub o_rhs: [U32; 64]
+  pub o_aux: [U32; 64]
+  pub pc: USize
+  pub min_len: U64
+  pub fail_code: U32
+  // Analysis builder state (not needed by the emitter).
+  pub used: U32
+  pub banned: U32
+  pub names: [U32; 16]
+  pub regs: [U32; 16]
+  pub nbind: USize
+  pub pend_reg: [U32; 4]
+  pub pend_tmp: [U32; 4]
+  pub npend: USize
+  pub load_seen: Bool
+  pub store_seen: Bool
+}
+
+pub fn masked_fail_reason(code: U32) -> Str {
+  if code == 1u32 { return str_lit("not_annotated_for") }
+  if code == 2u32 { return str_lit("range_shape") }
+  if code == 3u32 { return str_lit("body_len") }
+  if code == 4u32 { return str_lit("src_shape") }
+  if code == 5u32 { return str_lit("dst_shape") }
+  if code == 6u32 { return str_lit("unsupported_expr") }
+  if code == 7u32 { return str_lit("reg_pressure") }
+  if code == 8u32 { return str_lit("unsupported_stmt") }
+  if code == 9u32 { return str_lit("aliasing_unproven") }
+  if code == 10u32 { return str_lit("index_shape") }
+  if code == 11u32 { return str_lit("invariant_shape") }
+  if code == 12u32 { return str_lit("while_shape") }
+  if code == 13u32 { return str_lit("no_load_or_store") }
+  if code == 14u32 { return str_lit("array_shape") }
+  if code == 15u32 { return str_lit("slot_shape") }
+  if code == 51u32 { return str_lit("assign_flags") }
+  if code == 52u32 { return str_lit("lhs_not_index") }
+  if code == 53u32 { return str_lit("dst_base") }
+  if code == 54u32 { return str_lit("dst_index") }
+  if code == 55u32 { return str_lit("dst_mismatch") }
+  if code == 56u32 { return str_lit("dst_rhs_ty") }
+  str_lit("unsupported_loop")
+}
+
+pub fn empty_plan() -> MaskedPlan {
+  MaskedPlan(kind: 0u32, src_sym: 0u32, dst_sym: 0u32, idx_sym: 0u32, ninv: 0u32,
+    inv_syms: [0u32; 4], o_op: [0u32; 64], o_dst: [0u32; 64], o_lhs: [0u32; 64],
+    o_rhs: [0u32; 64], o_aux: [0u32; 64], pc: 0usize, min_len: 0u64, fail_code: 0u32,
+    used: 0u32, banned: 0u32, names: [0u32; 16], regs: [0u32; 16], nbind: 0usize,
+    pend_reg: [0u32; 4], pend_tmp: [0u32; 4], npend: 0usize, load_seen: false, store_seen: false)
+}
+
+fn set_fail(inout pl: MaskedPlan, code: U32) -> Bool {
+  if pl.fail_code == 0u32 { pl.fail_code = code }
+  false
+}
+
+fn emit_op(inout pl: MaskedPlan, op: U32, dst: U32, lhs: U32, rhs: U32, aux: U32) -> Bool {
+  if pl.pc >= 64usize { return set_fail(inout pl, 6u32) }
+  pl.o_op[pl.pc] = op
+  pl.o_dst[pl.pc] = dst
+  pl.o_lhs[pl.pc] = lhs
+  pl.o_rhs[pl.pc] = rhs
+  pl.o_aux[pl.pc] = aux
+  pl.pc += 1usize
+  true
+}
+
+fn bound_reg(ref pl: MaskedPlan, sid: U32) -> U32 {
+  var j = 0usize
+  while j < pl.nbind {
+    if pl.names[j] == sid { return pl.regs[j] }
+    j += 1usize
+  }
+  BAD
+}
+
+fn alloc_reg(inout pl: MaskedPlan) -> U32 {
+  for r in 0u32..10u32 {
+    if (pl.used & (1u32 << r)) == 0u32 {
+      pl.used = pl.used | (1u32 << r)
+      return r
+    }
+  }
+  let _ = set_fail(inout pl, 7u32)
+  BAD
+}
+
+fn free_reg(inout pl: MaskedPlan, r: U32) -> Unit {
+  if r < 10u32 { pl.used = pl.used & (0xffffffffu32 ^ (1u32 << r)) }
+}
+
+fn bind_new(inout pl: MaskedPlan, sid: U32) -> U32 {
+  let old = bound_reg(pl, sid)
+  if old != BAD { return old }
+  if sid == 0u32 || pl.nbind >= 16usize { return BAD }
+  let r = alloc_reg(inout pl)
+  if r == BAD { return BAD }
+  pl.names[pl.nbind] = sid
+  pl.regs[pl.nbind] = r
+  pl.nbind += 1usize
+  r
+}
+
+fn inv_index(inout pl: MaskedPlan, sid: U32) -> U32 {
+  for j in 0u32..pl.ninv {
+    if pl.inv_syms[to_usize(j)] == sid { return j }
+  }
+  if pl.ninv >= 4u32 {
+    let _ = set_fail(inout pl, 11u32)
+    return BAD
+  }
+  let idx = pl.ninv
+  pl.inv_syms[to_usize(idx)] = sid
+  pl.ninv += 1u32
+  idx
+}
+
+fn plain_id(ref ast: Ast, ref p: Program, nid: U32) unsafe -> U32 {
+  if nid != 0u32 && ast_get(ast, nid).kind == NK_EX_IDENT { meta_get(p, nid).sym_id } else { 0u32 }
+}
+
+// Index places may wrap the base in an inout place node.
+fn base_sym(ref ast: Ast, ref p: Program, nid: U32) unsafe -> U32 {
+  var base = nid
+  var hops = 0u32
+  while base != 0u32 && ast_get(ast, base).kind == NK_EX_INOUT_P && hops < 4u32 {
+    base = ast_get(ast, base).a
+    hops += 1u32
+  }
+  plain_id(ast, p, base)
+}
+
+fn local_f32_ok(ref p: Program, sid: U32) unsafe -> Bool {
+  if sid == 0u32 { return false }
+  let s = sym_get(p, sid)
+  (s.kind == SK_LOCAL || s.kind == SK_PARAM) && s.ty_id == TY_F32 && (s.flags & (SF_CAPTURED_ENV | SF_CAPTURED_REF | SF_OVERALIGNED)) == 0u32
+}
+
+// Register src[i] as the packed load source; reject any other index/base.
+fn index_load_base(ref ast: Ast, ref p: Program, ref pl: MaskedPlan, nid: U32) unsafe -> U32 {
+  let n = ast_get(ast, nid)
+  if n.kind != NK_EX_INDEX { return 0u32 }
+  let base = base_sym(ast, p, n.a)
+  if base == 0u32 || plain_id(ast, p, n.b) != pl.idx_sym { return 0u32 }
+  if meta_get(p, nid).ty_id != TY_F32 { return 0u32 }
+  base
+}
+
+fn binop_opcode(flags: U32) -> U32 {
+  if flags == ASN_ADD { return BIN_ADD }
+  if flags == ASN_SUB { return BIN_SUB }
+  if flags == ASN_MUL { return BIN_MUL }
+  if flags == ASN_DIV { return BIN_DIV }
+  0xffffffffu32
+}
+
+fn eval_into(ref ast: Ast, ref p: Program, inout pl: MaskedPlan, nid: U32, dst: U32) unsafe -> Bool {
+  if nid == 0u32 || dst == BAD { return set_fail(inout pl, 6u32) }
+  let n = ast_get(ast, nid)
+  let m = meta_get(p, nid)
+  if m.ty_id != TY_F32 || (m.flags & MF_OP_OVERLOAD) != 0u32 { return set_fail(inout pl, 6u32) }
+  if n.kind == NK_EX_FLOAT {
+    return emit_op(inout pl, MK_CONST, dst, 0u32, 0u32, to_u32(m.const_val))
+  }
+  if n.kind == NK_EX_INT {
+    if n.val > 16777216u64 { return set_fail(inout pl, 6u32) }
+    return emit_op(inout pl, MK_CONST, dst, 0u32, 0u32, f32_bits(to_f32(to_f64(to_int(n.val)))))
+  }
+  if n.kind == NK_EX_IDENT {
+    let sid = m.sym_id
+    if sid == 0u32 { return set_fail(inout pl, 6u32) }
+    let reg = bound_reg(pl, sid)
+    if reg != BAD {
+      if (pl.banned & (1u32 << reg)) != 0u32 { return set_fail(inout pl, 12u32) }
+      if reg != dst { return emit_op(inout pl, MK_MOVE, dst, reg, reg, 0u32) }
+      return true
+    }
+    if !local_f32_ok(p, sid) { return set_fail(inout pl, 11u32) }
+    let idx = inv_index(inout pl, sid)
+    if idx == BAD { return false }
+    return emit_op(inout pl, MK_INV, dst, 0u32, 0u32, idx)
+  }
+  if n.kind == NK_EX_INDEX {
+    let base = index_load_base(ast, p, pl, nid)
+    if base == 0u32 { return set_fail(inout pl, 4u32) }
+    if pl.src_sym != 0u32 && pl.src_sym != base { return set_fail(inout pl, 4u32) }
+    pl.src_sym = base
+    pl.load_seen = true
+    return emit_op(inout pl, MK_LOAD, dst, 0u32, 0u32, 0u32)
+  }
+  if n.kind == NK_EX_UNARY && n.flags == UN_NEG {
+    let t = alloc_reg(inout pl)
+    if t == BAD { return false }
+    if !eval_into(ast, p, inout pl, n.a, t) { free_reg(inout pl, t); return false }
+    let ok = emit_op(inout pl, MK_NEG, dst, t, t, 0u32)
+    free_reg(inout pl, t)
+    return ok
+  }
+  if n.kind == NK_EX_BINARY && (n.flags == BIN_ADD || n.flags == BIN_SUB || n.flags == BIN_MUL || n.flags == BIN_DIV) {
+    let t = alloc_reg(inout pl)
+    if t == BAD { return false }
+    if !eval_into(ast, p, inout pl, n.a, dst) { free_reg(inout pl, t); return false }
+    if !eval_into(ast, p, inout pl, n.b, t) { free_reg(inout pl, t); return false }
+    let ok = emit_op(inout pl, MK_BINOP, dst, dst, t, n.flags)
+    free_reg(inout pl, t)
+    return ok
+  }
+  if n.kind == NK_EX_IF {
+    return eval_if_expr(ast, p, inout pl, nid, dst)
+  }
+  set_fail(inout pl, 6u32)
+}
+
+fn block_result_expr(ref ast: Ast, blk: U32) unsafe -> U32 {
+  if blk == 0u32 { return 0u32 }
+  let n = ast_get(ast, blk)
+  if n.kind == NK_EX_BLOCK {
+    if ast_list_len(ast, n.a) != 1usize { return 0u32 }
+    let st = ast_get(ast, ast_list_item(ast, n.a, 0usize))
+    if st.kind == NK_ST_RET || st.kind == NK_ST_EXPR { return st.a }
+    return 0u32
+  }
+  if n.kind == NK_ST_RET || n.kind == NK_ST_EXPR { return n.a }
+  if n.kind == NK_EX_IF { return blk }
+  0u32
+}
+
+fn compile_cmp(ref ast: Ast, ref p: Program, inout pl: MaskedPlan, cond: U32, mask: U32) unsafe -> Bool {
+  let n = ast_get(ast, cond)
+  let m = meta_get(p, cond)
+  if n.kind != NK_EX_BINARY || m.sym_id != 0u32 || (m.flags & MF_OP_OVERLOAD) != 0u32 || (n.flags != BIN_LT && n.flags != BIN_LE && n.flags != BIN_GT && n.flags != BIN_GE && n.flags != BIN_EQ && n.flags != BIN_NE) || m.ty_id != TY_BOOL {
+    return set_fail(inout pl, 6u32)
+  }
+  let ta = alloc_reg(inout pl)
+  if ta == BAD { return false }
+  let tb = alloc_reg(inout pl)
+  if tb == BAD { free_reg(inout pl, ta); return false }
+  var ok = eval_into(ast, p, inout pl, n.a, ta)
+  if ok { ok = eval_into(ast, p, inout pl, n.b, tb) }
+  if ok { ok = emit_op(inout pl, MK_CMP, mask, ta, tb, n.flags) }
+  free_reg(inout pl, ta)
+  free_reg(inout pl, tb)
+  ok
+}
+
+fn eval_if_expr(ref ast: Ast, ref p: Program, inout pl: MaskedPlan, nid: U32, dst: U32) unsafe -> Bool {
+  let n = ast_get(ast, nid)
+  if n.flags != 0u32 || n.c == 0u32 { return set_fail(inout pl, 6u32) }
+  let then_e = block_result_expr(ast, n.b)
+  let else_e = block_result_expr(ast, n.c)
+  if then_e == 0u32 || else_e == 0u32 { return set_fail(inout pl, 6u32) }
+  let mask = alloc_reg(inout pl)
+  if mask == BAD { return false }
+  let tt = alloc_reg(inout pl)
+  if tt == BAD { free_reg(inout pl, mask); return false }
+  let te = alloc_reg(inout pl)
+  if te == BAD { free_reg(inout pl, tt); free_reg(inout pl, mask); return false }
+  var ok = compile_cmp(ast, p, inout pl, n.a, mask)
+  if ok { ok = eval_into(ast, p, inout pl, then_e, tt) }
+  if ok { ok = eval_into(ast, p, inout pl, else_e, te) }
+  if ok { ok = emit_op(inout pl, MK_SELECT, dst, tt, te, mask) }
+  free_reg(inout pl, tt)
+  free_reg(inout pl, te)
+  free_reg(inout pl, mask)
+  ok
+}
+
+fn stmt_decl_sym(ref ast: Ast, ref p: Program, stmt: U32, kind: U32) unsafe -> U32 {
+  let n = ast_get(ast, stmt)
+  if kind == NK_ST_VAR { return meta_get(p, stmt).sym_id }
+  let pat = ast_get(ast, n.a)
+  if pat.kind != NK_PAT_BIND { return 0u32 }
+  meta_get(p, n.a).sym_id
+}
+
+fn compile_decl(ref ast: Ast, ref p: Program, inout pl: MaskedPlan, stmt: U32) unsafe -> Bool {
+  let n = ast_get(ast, stmt)
+  let sid = stmt_decl_sym(ast, p, stmt, n.kind)
+  if sid == 0u32 { return set_fail(inout pl, 8u32) }
+  let base = index_load_base(ast, p, pl, n.c)
+  if base != 0u32 {
+    if pl.src_sym != 0u32 && pl.src_sym != base { return set_fail(inout pl, 4u32) }
+    let s = sym_get(p, sid)
+    if s.ty_id != TY_F32 || (s.kind != SK_LOCAL && s.kind != SK_PARAM) || (s.flags & (SF_CAPTURED_ENV | SF_CAPTURED_REF | SF_OVERALIGNED)) != 0u32 {
+      return set_fail(inout pl, 8u32)
+    }
+    pl.src_sym = base
+    pl.load_seen = true
+    let reg = bind_new(inout pl, sid)
+    if reg == BAD { return false }
+    return emit_op(inout pl, MK_LOAD, reg, 0u32, 0u32, 0u32)
+  }
+  if !local_f32_ok(p, sid) { return set_fail(inout pl, 8u32) }
+  let reg = bind_new(inout pl, sid)
+  if reg == BAD { return false }
+  eval_into(ast, p, inout pl, n.c, reg)
+}
+
+// Parse a `dst[i] = rhs` assignment; returns rhs node or 0.
+fn store_assign_rhs(ref ast: Ast, ref p: Program, inout pl: MaskedPlan, stmt: U32) unsafe -> U32 {
+  let n = ast_get(ast, stmt)
+  if n.kind != NK_ST_ASSIGN || n.flags != ASN_EQ { pl.fail_code = 51u32; return 0u32 }
+  let lhs = ast_get(ast, n.a)
+  if lhs.kind != NK_EX_INDEX { pl.fail_code = 52u32; return 0u32 }
+  let base = base_sym(ast, p, lhs.a)
+  if base == 0u32 { pl.fail_code = 53u32; return 0u32 }
+  if plain_id(ast, p, lhs.b) != pl.idx_sym { pl.fail_code = 54u32; return 0u32 }
+  if pl.dst_sym != 0u32 && pl.dst_sym != base { pl.fail_code = 55u32; return 0u32 }
+  if meta_get(p, n.b).ty_id != TY_F32 { pl.fail_code = 56u32; return 0u32 }
+  pl.dst_sym = base
+  n.b
+}
+
+fn compile_store(ref ast: Ast, ref p: Program, inout pl: MaskedPlan, stmt: U32) unsafe -> Bool {
+  let rhs = store_assign_rhs(ast, p, inout pl, stmt)
+  if rhs == 0u32 { return set_fail(inout pl, 5u32) }
+  let t = alloc_reg(inout pl)
+  if t == BAD { return false }
+  var ok = eval_into(ast, p, inout pl, rhs, t)
+  if ok { ok = emit_op(inout pl, MK_STORE, 0u32, t, t, 0u32) }
+  free_reg(inout pl, t)
+  if ok { pl.store_seen = true }
+  ok
+}
+
+fn block_single_stmt(ref ast: Ast, blk: U32, inout out_stmt: U32) unsafe -> Bool {
+  if blk == 0u32 { return false }
+  let n = ast_get(ast, blk)
+  if n.kind == NK_EX_BLOCK {
+    if ast_list_len(ast, n.a) != 1usize { return false }
+    out_stmt = ast_list_item(ast, n.a, 0usize)
+    return true
+  }
+  out_stmt = blk
+  true
+}
+
+fn compile_if_stmt(ref ast: Ast, ref p: Program, inout pl: MaskedPlan, nid: U32) unsafe -> Bool {
+  let n = ast_get(ast, nid)
+  if n.flags != 0u32 { return set_fail(inout pl, 8u32) }
+  if n.c != 0u32 && ast_get(ast, n.c).kind == NK_EX_IF { return set_fail(inout pl, 8u32) }
+  var then_stmt = 0u32
+  if !block_single_stmt(ast, n.b, inout then_stmt) { return set_fail(inout pl, 8u32) }
+  let rhs_t = store_assign_rhs(ast, p, inout pl, then_stmt)
+  if rhs_t == 0u32 { return set_fail(inout pl, 5u32) }
+  var else_stmt = 0u32
+  var rhs_e = 0u32
+  if n.c != 0u32 {
+    if !block_single_stmt(ast, n.c, inout else_stmt) { return set_fail(inout pl, 8u32) }
+    rhs_e = store_assign_rhs(ast, p, inout pl, else_stmt)
+    if rhs_e == 0u32 { return set_fail(inout pl, 5u32) }
+  }
+  let mask = alloc_reg(inout pl)
+  if mask == BAD { return false }
+  let tt = alloc_reg(inout pl)
+  if tt == BAD { free_reg(inout pl, mask); return false }
+  var ok = compile_cmp(ast, p, inout pl, n.a, mask)
+  if ok { ok = eval_into(ast, p, inout pl, rhs_t, tt) }
+  if ok && rhs_e == 0u32 {
+    ok = emit_op(inout pl, MK_STORE_MASKED, 0u32, tt, tt, mask)
+  } else if ok {
+    let te = alloc_reg(inout pl)
+    if te == BAD {
+      free_reg(inout pl, tt)
+      free_reg(inout pl, mask)
+      return false
+    }
+    let tr = alloc_reg(inout pl)
+    if tr == BAD {
+      free_reg(inout pl, te)
+      free_reg(inout pl, tt)
+      free_reg(inout pl, mask)
+      return false
+    }
+    if ok { ok = eval_into(ast, p, inout pl, rhs_e, te) }
+    if ok { ok = emit_op(inout pl, MK_SELECT, tr, tt, te, mask) }
+    if ok { ok = emit_op(inout pl, MK_STORE, 0u32, tr, tr, 0u32) }
+    free_reg(inout pl, tr)
+    free_reg(inout pl, te)
+  }
+  free_reg(inout pl, tt)
+  free_reg(inout pl, mask)
+  if ok { pl.store_seen = true }
+  ok
+}
+
+fn compile_assign_ident(ref ast: Ast, ref p: Program, inout pl: MaskedPlan, stmt: U32, in_while: Bool) unsafe -> Bool {
+  let n = ast_get(ast, stmt)
+  let sid = plain_id(ast, p, n.a)
+  if sid == 0u32 { return set_fail(inout pl, 8u32) }
+  let reg = bound_reg(pl, sid)
+  if reg == BAD { return set_fail(inout pl, 8u32) }
+  if !in_while {
+    if n.flags == ASN_EQ {
+      // Keep the old value live until all RHS reads have completed
+      // (for example, x = x * scale + x).
+      let tmp = alloc_reg(inout pl)
+      if tmp == BAD { return false }
+      var ok = eval_into(ast, p, inout pl, n.b, tmp)
+      if ok { ok = emit_op(inout pl, MK_MOVE, reg, tmp, tmp, 0u32) }
+      free_reg(inout pl, tmp)
+      return ok
+    }
+    let op = binop_opcode(n.flags)
+    if op == 0xffffffffu32 { return set_fail(inout pl, 8u32) }
+    let t = alloc_reg(inout pl)
+    if t == BAD { return false }
+    var ok = eval_into(ast, p, inout pl, n.b, t)
+    if ok { ok = emit_op(inout pl, MK_BINOP, reg, reg, t, op) }
+    free_reg(inout pl, t)
+    return ok
+  }
+  if pl.npend >= 4usize { return set_fail(inout pl, 12u32) }
+  var j = 0usize
+  while j < pl.npend {
+    if pl.pend_reg[j] == reg { return set_fail(inout pl, 12u32) }
+    j += 1usize
+  }
+  var tmp = BAD
+  var ok = true
+  if n.flags == ASN_EQ {
+    tmp = alloc_reg(inout pl)
+    if tmp == BAD { return false }
+    ok = eval_into(ast, p, inout pl, n.b, tmp)
+  } else {
+    let op = binop_opcode(n.flags)
+    if op == 0xffffffffu32 { return set_fail(inout pl, 12u32) }
+    let t1 = alloc_reg(inout pl)
+    if t1 == BAD { return false }
+    tmp = alloc_reg(inout pl)
+    if tmp == BAD { free_reg(inout pl, t1); return false }
+    ok = eval_into(ast, p, inout pl, n.b, t1)
+    if ok && tmp != reg { ok = emit_op(inout pl, MK_MOVE, tmp, reg, reg, 0u32) }
+    if ok { ok = emit_op(inout pl, MK_BINOP, tmp, tmp, t1, op) }
+    free_reg(inout pl, t1)
+  }
+  if !ok { free_reg(inout pl, tmp); return false }
+  pl.pend_reg[pl.npend] = reg
+  pl.pend_tmp[pl.npend] = tmp
+  pl.npend += 1usize
+  pl.banned = pl.banned | (1u32 << reg)
+  true
+}
+
+fn compile_while(ref ast: Ast, ref p: Program, inout pl: MaskedPlan, nid: U32) unsafe -> Bool {
+  let n = ast_get(ast, nid)
+  if n.flags != 0u32 { return set_fail(inout pl, 12u32) }
+  let mask = alloc_reg(inout pl)
+  if mask == BAD { return false }
+  if !emit_op(inout pl, MK_WHILE_HEAD, mask, mask, mask, mask) { free_reg(inout pl, mask); return false }
+  if !compile_cmp(ast, p, inout pl, n.a, mask) { free_reg(inout pl, mask); return false }
+  let saved_banned = pl.banned
+  let saved_npend = pl.npend
+  pl.npend = 0usize
+  var ok = true
+  let body = ast_get(ast, n.b)
+  if body.kind == NK_EX_BLOCK {
+    let list = body.a
+    let len = ast_list_len(ast, list)
+    if len == 0usize || len > 6usize { ok = set_fail(inout pl, 12u32) }
+    var j = 0usize
+    while ok && j < len {
+      let stmt = ast_list_item(ast, list, j)
+      let sn = ast_get(ast, stmt)
+      if sn.kind == NK_ST_LET || sn.kind == NK_ST_VAR {
+        ok = compile_decl(ast, p, inout pl, stmt)
+      } else if sn.kind == NK_ST_ASSIGN && plain_id(ast, p, sn.a) != 0u32 {
+        ok = compile_assign_ident(ast, p, inout pl, stmt, true)
+      } else {
+        ok = set_fail(inout pl, 12u32)
+      }
+      j += 1usize
+    }
+  } else {
+    ok = set_fail(inout pl, 12u32)
+  }
+  var j = 0usize
+  while j < pl.npend {
+    if ok {
+      ok = emit_op(inout pl, MK_SELECT, pl.pend_reg[j], pl.pend_tmp[j], pl.pend_reg[j], mask)
+    }
+    free_reg(inout pl, pl.pend_tmp[j])
+    j += 1usize
+  }
+  if ok { ok = emit_op(inout pl, MK_WHILE_END, mask, mask, mask, mask) }
+  pl.npend = saved_npend
+  pl.banned = saved_banned
+  free_reg(inout pl, mask)
+  ok
+}
+
+fn compile_top_stmt(ref ast: Ast, ref p: Program, inout pl: MaskedPlan, stmt: U32, is_last: Bool) unsafe -> Bool {
+  let n = ast_get(ast, stmt)
+  if n.kind == NK_ST_LET || n.kind == NK_ST_VAR {
+    return compile_decl(ast, p, inout pl, stmt)
+  }
+  if n.kind == NK_ST_ASSIGN {
+    if plain_id(ast, p, n.a) != 0u32 { return compile_assign_ident(ast, p, inout pl, stmt, false) }
+    if !is_last { return set_fail(inout pl, 5u32) }
+    return compile_store(ast, p, inout pl, stmt)
+  }
+  if n.kind == NK_ST_EXPR {
+    let ex = ast_get(ast, n.a)
+    if ex.kind == NK_EX_WHILE { return compile_while(ast, p, inout pl, n.a) }
+    if ex.kind == NK_EX_IF {
+      if !is_last { return set_fail(inout pl, 8u32) }
+      return compile_if_stmt(ast, p, inout pl, n.a)
+    }
+    return set_fail(inout pl, 8u32)
+  }
+  set_fail(inout pl, 8u32)
+}
+
+fn arr_check(ref p: Program, sid: U32, inout len_out: U64, inout borrowed: Bool) unsafe -> Bool {
+  borrowed = false
+  len_out = 0u64
+  if sid == 0u32 { return false }
+  let s = sym_get(p, sid)
+  if (s.kind != SK_LOCAL && s.kind != SK_PARAM) { return false }
+  if (s.flags & (SF_CAPTURED_ENV | SF_CAPTURED_REF | SF_OVERALIGNED)) != 0u32 { return false }
+  var aty = ty_get(p, s.ty_id)
+  if aty.kind == TK_TY_REF || aty.kind == TK_TY_INOUT {
+    borrowed = true
+    aty = ty_get(p, aty.a)
+  }
+  if aty.kind != TK_TY_ARRAY || aty.a != TY_F32 { return false }
+  if aty.val == 0u64 || aty.val > 2147483647u64 { return false }
+  len_out = aty.val
+  true
+}
+
+pub fn masked_analyze(ref ast: Ast, ref p: Program, nid: U32, inout pl: MaskedPlan) unsafe -> Bool {
+  pl = empty_plan()
+  let n = ast_get(ast, nid)
+  if n.kind != NK_EX_FOR || (n.flags & (FOR_SIMD | FOR_PAR)) == 0u32 { pl.fail_code = 1u32; return false }
+  let pat = ast_get(ast, n.a)
+  if pat.kind != NK_PAT_BIND { pl.fail_code = 10u32; return false }
+  pl.idx_sym = meta_get(p, n.a).sym_id
+  if pl.idx_sym == 0u32 { pl.fail_code = 10u32; return false }
+  let rg = ast_get(ast, n.b)
+  if rg.kind != NK_EX_RANGE || rg.flags != 0u32 || rg.c != 0u32 { pl.fail_code = 2u32; return false }
+  let lo = ast_get(ast, rg.a)
+  if lo.kind != NK_EX_INT || lo.val != 0u64 { pl.fail_code = 2u32; return false }
+  let body = ast_get(ast, n.c)
+  if body.kind != NK_EX_BLOCK { pl.fail_code = 3u32; return false }
+  let list = body.a
+  let len = ast_list_len(ast, list)
+  if len == 0usize || len > 8usize { pl.fail_code = 3u32; return false }
+  var j = 0usize
+  while j < len {
+    if !compile_top_stmt(ast, p, inout pl, ast_list_item(ast, list, j), j == len - 1usize) {
+      return false
+    }
+    j += 1usize
+  }
+  if !pl.load_seen || !pl.store_seen { pl.fail_code = 13u32; return false }
+  var slen = 0u64
+  var sb = false
+  var dlen = 0u64
+  var db = false
+  if !arr_check(p, pl.src_sym, inout slen, inout sb) { pl.fail_code = 14u32; return false }
+  if !arr_check(p, pl.dst_sym, inout dlen, inout db) { pl.fail_code = 14u32; return false }
+  let min_len = if slen < dlen { slen } else { dlen }
+  pl.min_len = min_len
+  if pl.src_sym != pl.dst_sym {
+    if sb || db { pl.fail_code = 9u32; return false }
+    let so = sym_get_stack_off(p, pl.src_sym)
+    let doff = sym_get_stack_off(p, pl.dst_sym)
+    if so == 0i32 || doff == 0i32 { pl.fail_code = 9u32; return false }
+    let s_lo = to_int(so)
+    let s_hi = s_lo + to_int(slen) * 4
+    let d_lo = to_int(doff)
+    let d_hi = d_lo + to_int(dlen) * 4
+    if s_lo < d_hi && d_lo < s_hi { pl.fail_code = 9u32; return false }
+  }
+  pl.kind = 1u32
+  true
+}
+
+// Raw VEX3 packed-single 3-operand op (ymm): dst = lhs <op> rhs.
+fn vex3_ps(inout a: Arena, inout x: X64Asm, op: U8, dst: U32, lhs: U32, rhs: U32) unsafe {
+  let high = ((1u32 ^ (dst >> 3u32)) << 7u32) | ((1u32 ^ (rhs >> 3u32)) << 5u32)
+  let inv = (lhs ^ 15u32) << 3u32
+  x64_raw_byte(inout a, inout x, 0xc4u8)
+  x64_raw_byte(inout a, inout x, to_u8(high | 0x41u32))
+  x64_raw_byte(inout a, inout x, to_u8(inv | 4u32))
+  x64_raw_byte(inout a, inout x, op)
+  x64_raw_byte(inout a, inout x, to_u8(0xc0u32 | ((dst & 7u32) << 3u32) | (rhs & 7u32)))
+}
+
+/* Shared emission modes: 0 = scalar per-element, 1 = SSE2 4-lane,
+   2 = AVX2 8-lane. One op-emission path serves the serial `simd for`
+   hook, parallel chunk workers, and scalar tails (mode 0). */
+fn move_reg(inout a: Arena, inout x: X64Asm, dst: U32, src: U32, mode: U32) unsafe {
+  if dst == src { return }
+  if mode == 2u32 {
+    vex3_ps(inout a, inout x, 0x28u8, dst, 0u32, src)
+  } else if mode == 0u32 {
+    x64_movss_rr(inout a, inout x, dst, src)
+  } else {
+    x64_movdqa_rr(inout a, inout x, dst, src)
+  }
+}
+
+fn binop_emit(inout a: Arena, inout x: X64Asm, bin: U32, dst: U32, lhs: U32, rhs: U32, mode: U32) unsafe {
+  if mode == 0u32 {
+    x64_movss_rr(inout a, inout x, dst, lhs)
+    if bin == BIN_SUB { x64_subss_rr(inout a, inout x, dst, rhs) }
+    else if bin == BIN_MUL { x64_mulss_rr(inout a, inout x, dst, rhs) }
+    else if bin == BIN_DIV { x64_divss_rr(inout a, inout x, dst, rhs) }
+    else { x64_addss_rr(inout a, inout x, dst, rhs) }
+    return
+  }
+  var opc = 0x58u8
+  if bin == BIN_SUB { opc = 0x5cu8 }
+  else if bin == BIN_MUL { opc = 0x59u8 }
+  else if bin == BIN_DIV { opc = 0x5eu8 }
+  if mode == 2u32 {
+    vex3_ps(inout a, inout x, opc, dst, lhs, rhs)
+  } else {
+    if dst != lhs { x64_movdqa_rr(inout a, inout x, dst, lhs) }
+    emit_sse_rr(inout a, inout x, 0u8, opc, false, dst, rhs)
+  }
+}
+
+fn cmp_emit(inout a: Arena, inout x: X64Asm, bin: U32, dst: U32, lhs_in: U32, rhs_in: U32, mode: U32) unsafe {
+  var imm = 0u8
+  var lhs = lhs_in
+  var rhs = rhs_in
+  if bin == BIN_LT { imm = 1u8 }
+  else if bin == BIN_LE { imm = 2u8 }
+  else if bin == BIN_GT { imm = 1u8; lhs = rhs_in; rhs = lhs_in }
+  else if bin == BIN_GE { imm = 2u8; lhs = rhs_in; rhs = lhs_in }
+  else if bin == BIN_EQ { imm = 0u8 }
+  else if bin == BIN_NE { imm = 4u8 }
+  if mode == 2u32 {
+    x64_vcmpps_y(inout a, inout x, dst, lhs, rhs, imm)
+  } else {
+    // SSE cmpps (also scalar mode, lane 0) is two-operand.
+    if dst != lhs { x64_movdqa_rr(inout a, inout x, dst, lhs) }
+    let prefix = if mode == 0u32 { 0xf3u8 } else { 0u8 }
+    emit_sse_rr(inout a, inout x, prefix, 0xc2u8, false, dst, rhs)
+    x64_raw_byte(inout a, inout x, imm)
+  }
+}
+
+fn select_emit(inout a: Arena, inout x: X64Asm, dst: U32, then_r: U32, else_r: U32, mask_r: U32, mode: U32) unsafe {
+  if mode == 2u32 {
+    // No register-mask blendvps in AVX2: and/andn/or with XMM10/XMM11.
+    move_reg(inout a, inout x, 10u32, then_r, 2u32)
+    vex3_ps(inout a, inout x, 0x54u8, 10u32, 10u32, mask_r)
+    move_reg(inout a, inout x, 11u32, mask_r, 2u32)
+    vex3_ps(inout a, inout x, 0x55u8, 11u32, 11u32, else_r)
+    move_reg(inout a, inout x, dst, 10u32, 2u32)
+    vex3_ps(inout a, inout x, 0x56u8, dst, dst, 11u32)
+  } else {
+    // XMM10 = then&mask (saved first so dst may alias then_r/else_r),
+    // XMM11 = ~mask & else, dst = XMM10 | XMM11. In scalar mode the
+    // packed mask lane 0 carries the per-element predicate.
+    x64_movdqa_rr(inout a, inout x, 10u32, then_r)
+    emit_sse_rr(inout a, inout x, 0u8, 0x54u8, false, 10u32, mask_r)
+    x64_movdqa_rr(inout a, inout x, 11u32, mask_r)
+    emit_sse_rr(inout a, inout x, 0u8, 0x55u8, false, 11u32, else_r)
+    x64_movdqa_rr(inout a, inout x, dst, 10u32)
+    emit_sse_rr(inout a, inout x, 0u8, 0x56u8, false, dst, 11u32)
+  }
+}
+
+fn const_emit(inout a: Arena, inout x: X64Asm, dst: U32, bits: U32, mode: U32) unsafe {
+  x64_mov_ri32(inout a, inout x, RAX, bits)
+  x64_movd_xr(inout a, inout x, dst, RAX)
+  if mode == 2u32 {
+    x64_vbroadcastss_yx(inout a, inout x, dst, dst)
+  } else {
+    x64_shufps_rri(inout a, inout x, dst, dst, 0u8)
+  }
+}
+
+fn emit_ops(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, src_reg: U32, dst_reg: U32, mode: U32) unsafe {
+  var heads = [0usize; 4]
+  var ends = [0usize; 4]
+  var depth = 0usize
+  var pend_mask = 0u32
+  var pend_end = 0usize
+  var has_pend = false
+  for pc_ in 0usize..pl.pc {
+    let op = pl.o_op[pc_]
+    let dst = pl.o_dst[pc_]
+    let lhs = pl.o_lhs[pc_]
+    let rhs = pl.o_rhs[pc_]
+    let aux = pl.o_aux[pc_]
+    if op == MK_LOAD {
+      if mode == 2u32 { x64_vmovups_ym(inout a, inout x, dst, src_reg, 0i32) }
+      else if mode == 0u32 { x64_movss_xm(inout a, inout x, dst, src_reg, 0i32) }
+      else { x64_movups_xm(inout a, inout x, dst, src_reg, 0i32) }
+    } else if op == MK_CONST {
+      const_emit(inout a, inout x, dst, aux, mode)
+    } else if op == MK_INV {
+      move_reg(inout a, inout x, dst, 12u32 + aux, mode)
+    } else if op == MK_NEG {
+      // Exact scalar negation is a sign-bit flip (also for NaN payloads).
+      if dst != lhs { move_reg(inout a, inout x, dst, lhs, mode) }
+      const_emit(inout a, inout x, 11u32, 0x80000000u32, mode)
+      if mode == 2u32 {
+        vex3_ps(inout a, inout x, 0x57u8, dst, dst, 11u32)
+      } else {
+        emit_sse_rr(inout a, inout x, 0u8, 0x57u8, false, dst, 11u32)
+      }
+    } else if op == MK_MOVE {
+      move_reg(inout a, inout x, dst, lhs, mode)
+    } else if op == MK_BINOP {
+      binop_emit(inout a, inout x, aux, dst, lhs, rhs, mode)
+    } else if op == MK_CMP {
+      cmp_emit(inout a, inout x, aux, dst, lhs, rhs, mode)
+      if has_pend && dst == pend_mask {
+        if mode == 2u32 {
+          x64_vmovmskps_ry(inout a, inout x, RAX, pend_mask)
+        } else {
+          emit_sse_rr(inout a, inout x, 0u8, 0x50u8, false, RAX, pend_mask)
+          // Only lane zero is live in a scalar chunk or tail. High
+          // lanes may still contain sign bits from an earlier batch.
+          if mode == 0u32 { x64_and_ri(inout a, inout x, RAX, 1i32) }
+        }
+        x64_test_rr(inout a, inout x, RAX, RAX)
+        x64_jcc(inout a, inout x, CC_E, pend_end)
+        has_pend = false
+      }
+    } else if op == MK_SELECT {
+      select_emit(inout a, inout x, dst, lhs, rhs, aux, mode)
+    } else if op == MK_WHILE_HEAD {
+      let h = x64_new_label(inout a, inout x)
+      let e = x64_new_label(inout a, inout x)
+      if depth < 4usize {
+        heads[depth] = h
+        ends[depth] = e
+        depth += 1usize
+      }
+      x64_bind_label(inout x, h)
+      pend_mask = aux
+      pend_end = e
+      has_pend = true
+    } else if op == MK_WHILE_END {
+      if depth > 0usize {
+        depth -= 1usize
+        x64_jmp(inout a, inout x, heads[depth])
+        x64_bind_label(inout x, ends[depth])
+      }
+    } else if op == MK_STORE {
+      if mode == 2u32 { x64_vmovups_my(inout a, inout x, dst_reg, 0i32, lhs) }
+      else if mode == 0u32 { x64_movss_mx(inout a, inout x, dst_reg, 0i32, lhs) }
+      else { x64_movups_mx(inout a, inout x, dst_reg, 0i32, lhs) }
+    } else if op == MK_STORE_MASKED {
+      var dvec = 8u32
+      if dvec == lhs || dvec == aux { dvec = 9u32 }
+      if dvec == lhs || dvec == aux { dvec = 0u32 }
+      if mode == 2u32 {
+        x64_vmovups_ym(inout a, inout x, dvec, dst_reg, 0i32)
+        select_emit(inout a, inout x, dvec, lhs, dvec, aux, 2u32)
+        x64_vmovups_my(inout a, inout x, dst_reg, 0i32, dvec)
+      } else if mode == 0u32 {
+        x64_movss_xm(inout a, inout x, dvec, dst_reg, 0i32)
+        select_emit(inout a, inout x, dvec, lhs, dvec, aux, 0u32)
+        x64_movss_mx(inout a, inout x, dst_reg, 0i32, dvec)
+      } else {
+        x64_movups_xm(inout a, inout x, dvec, dst_reg, 0i32)
+        select_emit(inout a, inout x, dvec, lhs, dvec, aux, 1u32)
+        x64_movups_mx(inout a, inout x, dst_reg, 0i32, dvec)
+      }
+    }
+  }
+}
+
+/// Emit batches for a masked plan in the given mode (0 scalar, 1 SSE2,
+/// 2 AVX2). Standalone contract: src_reg/dst_reg point at the first F32
+/// element, count_reg holds the remaining count; all three are
+/// clobbered (src/dst advance past processed elements, count_reg ends
+/// as the remainder) and must not be RAX. Invariant broadcasts must
+/// already be in XMM12+; XMM0-XMM11 and RAX are scratch. Short counts
+/// emit no memory access (scalar mode processes every element).
+pub fn emit_masked_kernel_mode(
+  inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan,
+  src_reg: U32, dst_reg: U32, count_reg: U32, mode: U32
+) unsafe -> Unit {
+  let lanes = if mode == 0u32 { 1u32 } else if mode == 1u32 { 4u32 } else { 8u32 }
+  let bytes = to_i32(lanes * 4u32)
+  let done = x64_new_label(inout a, inout x)
+  let top = x64_new_label(inout a, inout x)
+  x64_bind_label(inout x, top)
+  x64_cmp_ri(inout a, inout x, count_reg, to_i32(lanes))
+  x64_jcc(inout a, inout x, CC_B, done)
+  emit_ops(inout a, inout x, pl, src_reg, dst_reg, mode)
+  if dst_reg != src_reg { x64_add_ri(inout a, inout x, dst_reg, bytes) }
+  x64_add_ri(inout a, inout x, src_reg, bytes)
+  x64_sub_ri(inout a, inout x, count_reg, to_i32(lanes))
+  x64_jmp(inout a, inout x, top)
+  x64_bind_label(inout x, done)
+}
+
+/// Emit full packed batches for a masked plan. The source and destination
+/// registers point at the first F32 element,
+/// count_reg holds the remaining count; all three are clobbered (src/dst
+/// advance past full batches, count_reg ends as count % lanes) and must
+/// not be RAX. Invariant broadcasts must already be in XMM12+; XMM0-XMM11
+/// and RAX are scratch. Short counts emit no memory access.
+pub fn emit_masked_kernel(
+  inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan,
+  src_reg: U32, dst_reg: U32, count_reg: U32, wide: Bool
+) unsafe -> Unit {
+  let mode = if wide { 2u32 } else { 1u32 }
+  emit_masked_kernel_mode(inout a, inout x, pl, src_reg, dst_reg, count_reg, mode)
+}
+
+fn addr_valid(ref p: Program, regs: RawPtr, sid: U32) unsafe -> Bool {
+  let s = sym_get(p, sid)
+  let ty = ty_get(p, s.ty_id)
+  let borrowed = ty.kind == TK_TY_REF || ty.kind == TK_TY_INOUT
+  let slot = load_u8(regs, to_usize(sid))
+  if borrowed {
+    return opt_is_gpr_slot(slot) || sym_get_stack_off(p, sid) != 0i32
+  }
+  if opt_is_gpr_slot(slot) { return false }
+  sym_get_stack_off(p, sid) != 0i32
+}
+
+fn addr_emit(inout a: Arena, inout x: X64Asm, ref p: Program, regs: RawPtr, sid: U32, dst: U32) unsafe {
+  let s = sym_get(p, sid)
+  let ty = ty_get(p, s.ty_id)
+  let borrowed = ty.kind == TK_TY_REF || ty.kind == TK_TY_INOUT
+  let slot = load_u8(regs, to_usize(sid))
+  if borrowed && opt_is_gpr_slot(slot) {
+    x64_mov_rr(inout a, inout x, dst, opt_reg_x64(slot))
+    return
+  }
+  let off = sym_get_stack_off(p, sid)
+  if borrowed {
+    x64_mov_rm64(inout a, inout x, dst, RBP, off)
+  } else {
+    x64_lea_rm(inout a, inout x, dst, RBP, off)
+  }
+}
+
+pub fn inv_broadcasts(inout a: Arena, inout x: X64Asm, ref p: Program, regs: RawPtr, ref pl: MaskedPlan, wide: Bool) unsafe {
+  for j in 0u32..pl.ninv {
+    let sid = pl.inv_syms[to_usize(j)]
+    let xmm = 12u32 + j
+    let slot = load_u8(regs, to_usize(sid))
+    if opt_is_fpr_slot(slot) {
+      // Both callers save XMM8..15 at RSP before entering the kernel.
+      // A previous broadcast may already have overwritten this register.
+      x64_movss_xm(inout a, inout x, xmm, RSP, to_i32((opt_reg_fpr(slot) - 8u32) * 8u32))
+    } else if opt_is_gpr_slot(slot) {
+      x64_movd_xr(inout a, inout x, xmm, opt_reg_x64(slot))
+    } else {
+      x64_movss_xm(inout a, inout x, xmm, RBP, sym_get_stack_off(p, sid))
+    }
+    if wide {
+      x64_vbroadcastss_yx(inout a, inout x, xmm, xmm)
+    } else {
+      x64_shufps_rri(inout a, inout x, xmm, xmm, 0u8)
+    }
+  }
+}
+
+/// Serial-loop hook: emit full masked batches for an eligible `simd for`
+/// and leave the loop index at the scalar tail. Returns false (emitting
+/// nothing) when the loop shape is unsupported.
+pub fn emit_masked_loop_ex(
+  inout a: Arena,
+  inout x: X64Asm,
+  ref ast: Ast,
+  ref p: Program,
+  regs: RawPtr,
+  nid: U32,
+  idx: U32,
+  cur_slot: I32,
+  ref bound: X64Bound,
+  features: USize,
+  inout out_reason: Str
+) unsafe -> Bool {
+  out_reason = str_empty()
+  var pl = empty_plan()
+  if !masked_analyze(ast, p, nid, inout pl) {
+    out_reason = masked_fail_reason(pl.fail_code)
+    return false
+  }
+  if !addr_valid(p, regs, pl.src_sym) || !addr_valid(p, regs, pl.dst_sym) {
+    out_reason = masked_fail_reason(15u32)
+    return false
+  }
+  for j in 0u32..pl.ninv {
+    let sid = pl.inv_syms[to_usize(j)]
+    let slot = load_u8(regs, to_usize(sid))
+    let ok = opt_is_fpr_slot(slot) || opt_is_gpr_slot(slot) || sym_get_stack_off(p, sid) != 0i32
+    if !ok {
+      out_reason = masked_fail_reason(15u32)
+      return false
+    }
+  }
+  let idx_slot = load_u8(regs, to_usize(idx))
+  let idx_gpr = if opt_is_gpr_slot(idx_slot) { opt_reg_x64(idx_slot) } else { RSP }
+  let copy_reg = if idx_gpr == RSI { RCX } else { RSI }
+  let scalar = x64_new_label(inout a, inout x)
+  let narrow = x64_new_label(inout a, inout x)
+  let restore = x64_new_label(inout a, inout x)
+  bound.load(inout a, inout x, R11)
+  x64_cmp_ri(inout a, inout x, R11, 4i32)
+  x64_jcc(inout a, inout x, CC_B, scalar)
+  x64_cmp_ri(inout a, inout x, R11, to_i32(to_u32(pl.min_len)))
+  x64_jcc(inout a, inout x, CC_A, scalar)
+  x64_call(inout a, inout x, features)
+  x64_sub_ri(inout a, inout x, RSP, to_i32(XMM_LOOP_SAVE_BYTES))
+  for j in 0u32..8u32 {
+    x64_movsd_mx(inout a, inout x, RSP, to_i32(j * 8u32), 8u32 + j)
+  }
+  addr_emit(inout a, inout x, p, regs, pl.src_sym, RDI)
+  addr_emit(inout a, inout x, p, regs, pl.dst_sym, RDX)
+  x64_mov_rr(inout a, inout x, copy_reg, R11)
+  x64_cmp_ri(inout a, inout x, RAX, 0i32)
+  x64_jcc(inout a, inout x, CC_E, narrow)
+  inv_broadcasts(inout a, inout x, p, regs, pl, true)
+  emit_masked_kernel(inout a, inout x, pl, RDI, RDX, R11, true)
+  x64_vzeroupper(inout a, inout x)
+  x64_jmp(inout a, inout x, restore)
+  x64_bind_label(inout x, narrow)
+  inv_broadcasts(inout a, inout x, p, regs, pl, false)
+  emit_masked_kernel(inout a, inout x, pl, RDI, RDX, R11, false)
+  x64_bind_label(inout x, restore)
+  for j in 0u32..8u32 {
+    x64_movsd_xm(inout a, inout x, 8u32 + j, RSP, to_i32(j * 8u32))
+  }
+  x64_add_ri(inout a, inout x, RSP, to_i32(XMM_LOOP_SAVE_BYTES))
+  // Advance the loop index by the processed count (copy_reg - R11 left).
+  x64_mov_rr(inout a, inout x, R10, copy_reg)
+  x64_sub_rr(inout a, inout x, R10, R11)
+  if opt_is_gpr_slot(idx_slot) {
+    let ireg = opt_reg_x64(idx_slot)
+    if ireg == R10 {
+      x64_mov_rr(inout a, inout x, RCX, copy_reg)
+      x64_sub_rr(inout a, inout x, RCX, R11)
+      x64_add_rr(inout a, inout x, ireg, RCX)
+    } else {
+      x64_add_rr(inout a, inout x, ireg, R10)
+    }
+  } else {
+    x64_mov_rm64(inout a, inout x, RAX, RBP, cur_slot)
+    x64_add_rr(inout a, inout x, RAX, R10)
+    x64_mov_mr64(inout a, inout x, RBP, cur_slot, RAX)
+  }
+  x64_bind_label(inout x, scalar)
+  out_reason = str_lit("vectorized")
+  true
+}

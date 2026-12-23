@@ -141,6 +141,38 @@ class DeveloperTools(unittest.TestCase):
             self.assertEqual(stale.read_text(), "stale")
             run("build/gen-agent-dict", "--source", "std.missing", status=1)
 
+    def test_documented_workspace_matches_init(self):
+        data = json.loads((ROOT / "docs/agent/dictionary.json").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "lab"
+            run("build/sweat-stage2", "init", workspace, "--workspace")
+            manifest = json.loads((workspace / "sweat.json").read_text())
+            self.assertEqual(data["syntax"]["workspace_manifest_example"], manifest)
+
+    def test_intrinsic_registration_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            types = Path(tmp) / "compiler/src/types.swt"
+            types.parent.mkdir(parents=True)
+            src = (ROOT / "compiler/src/types.swt").read_text()
+            generate = ("build/gen-agent-dict", "--root", tmp, "--source", "std.rt")
+            types.write_text(src)
+            interface = run(*generate)
+            self.assertIn(b"pub fn to_int[T](x: T) -> Int", interface)
+            self.assertNotIn(b"envp_base", interface)
+            for old, new in (
+                ("INTR_LOAD_U8, false, true)", "INTR_LOAD_U8, false, false)"),
+                ("INTR_LOAD_U8, false, true)", "INTR_LOAD_U8, false, dynamic)"),
+                ("INTR_LOAD_U8, false, true)", "INTR_LOAD_U64, false, true)"),
+                ("INTR_LOAD_U8, false, true)", "INTR_FUTURE, false, true)"),
+                ("if intr_id == INTR_ENVP_BASE", "if intr_id == INTR_ENVP"),
+                ("s_buf.vis = VIS_PUB", "s_buf.vis = VIS_PKG"),
+                ("field_set(p, bfs + 1u32,", "field_set(p, bfs + 0u32,"),
+            ):
+                with self.subTest(new=new):
+                    self.assertIn(old, src)
+                    types.write_text(src.replace(old, new))
+                    self.assertEqual(run(*generate, status=1), b"")
+
     def test_shader_fixtures(self):
         for flag, project in (("--triangle", "examples/vk-triangle"),
                               ("--ui", "packages/sweat-ui")):

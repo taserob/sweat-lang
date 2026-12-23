@@ -38,6 +38,47 @@ Both examples sum the squares of 1, 2 and 3 and print `14`. For a smaller
 example, run `sweat run examples/hello` with the SDK on PATH. Use a new
 project directory for each `init`.
 
+## Linux ELF executables
+
+Cross-build with `--target x86_64-linux` or `--target aarch64-linux`. The
+layout rules below are the same on every build host; running the result
+needs the target machine or an emulator such as QEMU. By default a Linux
+executable is a zero-libc static PIE: `ET_DYN` at base vaddr 0, no
+`PT_INTERP` or `PT_DYNAMIC`, one executable `PT_LOAD`, and one
+non-executable `PT_GNU_STACK` (`PF_R|PF_W`). Stripped `examples/hello`
+is 840 B on x86-64 and 792 B on AArch64, packed into that single
+executable load.
+
+Ordinary read-only data never shares a virtual page with executable code
+when the program has writable storage. `.rodata` then gets its own
+`PF_R`-only `PT_LOAD` after the `PF_R|PF_X` load, and writable data/BSS a
+`PF_R|PF_W` load. In the default PIE writer the file can stay packed
+directly after `.text` while the virtual address leaves a one-page gap;
+when packing would map an extra page instead, file and virtual addresses
+are page-aligned together. Programs routed through the section image
+writer (module-level `var` data, with no `--link-base` flag) get the
+same separation with file and virtual addresses both page-aligned.
+Inspect any result with `readelf -h -lW` where GNU binutils is available:
+segment flags are only `R E`, `R`, or `R W`, plus the `RW` stack.
+
+Explicit placement overrides that default:
+
+- `--link-base 0` is an explicit placement, not the default. With
+  module-level data the image is still `ET_DYN`, but `.rodata` is packed
+  into the executable load and there is no separate `PF_R` load. A plain
+  program with no placed data still takes the default PIE writer, so
+  hello above is unchanged.
+- A nonzero `--link-base` must be 4096-byte aligned; hex is accepted
+  (for example `--link-base 0x400000`). The result is an `ET_EXEC` at
+  that base, again with `.rodata` in the executable load.
+- `@section` data or code, and a custom entry symbol such as `_start`,
+  also keep the packed layout.
+- `--freestanding` and `--kernel` never get the separate read-only load:
+  one `PF_R|PF_X` load, one `PF_R|PF_W` load, and the non-executable
+  stack. Without a nonzero base they are `ET_DYN` at 0; `--kernel`
+  implies `--no-simd` and `--no-red-zone`, and `--kernel --link-base
+  0x100000` is an `ET_EXEC` at `0x100000`.
+
 ## Tools and compatibility
 
 The [SDK command index](../tools/README.md#sdk-command-index) lists all 53
@@ -51,7 +92,10 @@ specific libraries your program needs on your target host.
 
 ### SDK parity in 1.1
 
-The standalone MCP server exposes 51 tools and the compiler exposes ten.
+The [standalone MCP server](../tools/sweat-mcp/README.md#set-up-the-standalone-server)
+exposes 55 tools. Call `sweat_onboarding` with `{}` for local setup checks.
+The compiler exposes ten
+legacy tools.
 Use `sweat_tools` with `available_only=true` to check your installation.
 The 1.1 compiler runs `sweat test --doc` and `sweat bench` locally on both
 desktop hosts. Use `sweat bench . --json --save-baseline timing.json`
