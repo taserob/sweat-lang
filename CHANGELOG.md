@@ -1,5 +1,25 @@
 # Changelog
 
+## Alpha 1.2 · 1.2.1
+
+[Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).
+
+### Language and compiler
+
+- Range proofs no longer let internal candidate-term walks veto
+  program-point proofs, restoring overflow-check elision on
+  cross-accumulator terms in counted loops.
+
+### Testing
+
+- Plain `sweat test` runs now auto-discover simulation models in
+  packages declaring a `simulation` dependency and check them under
+  bounded budgets (BFS 10,000 states / depth 32, runner 16 runs),
+  reporting a distinct `bounded` status when the budget is exhausted
+  and failing with the shortest counterexample on invariant or
+  deadlock failures. `--no-simulate` opts out; `--sim-max-*` overrides
+  budgets; exhaustive checks stay explicit via `--simulate`.
+
 ## Alpha 1.2 · 1.2.0
 
 [Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).

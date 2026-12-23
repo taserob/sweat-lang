@@ -680,13 +680,15 @@ fn compute(k: Int) -> Int {
 
     # Duplicate-context accumulator terms: the bounded per-function cache
     # (RangeProofs in compiler/src/opt.swt) walks a candidate's term once
-    # with every candidate poisoned, then again in the final body pass, so
-    # `(a + 1)` / `(b + 1)` below is recorded unknown (poisoned read) and
-    # then known (accumulator bef/wide range). The cache must AND all
-    # visits, keeping the inner check; JO_COUNTS/BVS_COUNTS pin that.
-    # The `% 256` wrapper keeps the term itself known in both visits, so
-    # the walk completes (unlike "dup_acc_term_ok", whose subset failure
-    # discards the whole walk) -- that discard is pinned by its count too.
+    # internally with every candidate poisoned (reads unknown by design),
+    # then again in the final body pass at the program point (known via
+    # the accumulator bef/wide range). Internal walks run with
+    # `scan.collect = true` so they publish nothing and cannot veto the
+    # program-point visit; the cache still ANDs all published visits.
+    # The `% 256` wrapper keeps the term itself known in the internal
+    # walk, so bef/wide ranges are proven and the walk completes (unlike
+    # "dup_acc_term_ok", whose subset failure in the final pass discards
+    # the whole walk) -- that discard is pinned by its count too.
     ("dup_rem_ok", prog("dup_rem_ok", """
 @inline(never)
 fn compute(ok: Bool) -> Int {
@@ -729,6 +731,24 @@ fn compute(ok: Bool) -> Int {
   a + b + other
 }
 """, "compute(true)"), "ok", None, "v=229"),
+
+    # Cross-accumulator term with a multiply: `(a * 2)` is unknown in the
+    # internal poisoned walk but known at the program point. It must not
+    # keep its overflow check (JO_COUNTS pins 0; pre-fix returned 1).
+    ("dup_acc_mul_ok", prog("dup_acc_mul_ok", """
+@inline(never)
+fn compute(ok: Bool) -> Int {
+  var a = 0
+  var b = 0
+  var other = 0
+  for i in 0..10 {
+    a += i
+    b += (a * 2) % 256
+    other = i
+  }
+  a + b + other
+}
+""", "compute(true)"), "ok", None, "v=384"),
 
     # The inner add is unknown in both visits (a's hull contains BIG), so
     # the known remainder/assign results must not elide its check.
@@ -867,25 +887,29 @@ MODES = [("noopt", ["--no-opt"]), ("release", ["--release", "--strip"]), ("dbg",
 # Exact overflow-check counts in `compute` (`jo` on x86-64, `b.vs` on
 # AArch64, via `asm --fn compute --release --strip`). These pin the
 # bounded RangeProofs cache semantics that values alone cannot see:
-# merging duplicate visits with any/last-wins instead of AND drops the
-# inner check in the dup_* cases, and publishing a partial walk after a
-# budget (budget_large) or collect-pass (passcut_early_ok) cut drops the
-# checks recorded before the cut. Counts were calibrated on the pinned
-# compiler; update them only with a deliberate proof-semantics change.
+# publishing an internal poisoned candidate-term walk vetoes program-
+# point proofs in the dup_*_ok cases (dup_acc_term_ok instead pins the
+# whole-walk discard on subset failure), and publishing a partial walk
+# after a budget (budget_large) or collect-pass (passcut_early_ok) cut
+# drops the checks recorded before the cut. Counts were calibrated on
+# the pinned compiler; update them only with a deliberate
+# proof-semantics change.
 JO_COUNTS = {
     "budget_small": 0,
     "budget_large": 75,
-    "dup_rem_ok": 1,
-    "dup_rem_self_ok": 1,
+    "dup_rem_ok": 0,
+    "dup_rem_self_ok": 0,
     "dup_acc_term_ok": 5,
+    "dup_acc_mul_ok": 0,
     "passcut_early_ok": 5,
 }
 BVS_COUNTS = {
     "budget_small": 1,
     "budget_large": 5,
-    "dup_rem_ok": 3,
-    "dup_rem_self_ok": 2,
+    "dup_rem_ok": 2,
+    "dup_rem_self_ok": 1,
     "dup_acc_term_ok": 5,
+    "dup_acc_mul_ok": 2,
     "passcut_early_ok": 5,
 }
 # Duplicate-context / bounded-cache cases also run cross-built for
@@ -893,7 +917,8 @@ BVS_COUNTS = {
 # corpus); skipped gracefully when no qemu-aarch64 is installed.
 A64_CASES = {
     "budget_small", "budget_large", "budget_early_trap", "budget_late_trap",
-    "dup_rem_ok", "dup_rem_self_ok", "dup_acc_term_ok", "dup_rem_trap_a",
+    "dup_rem_ok", "dup_rem_self_ok", "dup_acc_term_ok", "dup_acc_mul_ok",
+    "dup_rem_trap_a",
     "passcut_early_ok",
 }
 

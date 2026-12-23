@@ -1,17 +1,17 @@
 module sweatc.test_runner
 
 use std.rt (
-  syscall, exit, int_from_ptr, ptr_from_int,
+  argc, argv, syscall, exit, int_from_ptr, ptr_from_int,
   load_u8, load_u32, load_u64, store_u8, store_u32, store_u64,
   to_int, to_u8, to_u32, to_u64, to_usize, wrapping_add, wrapping_mul
 )
 use sweatc.host (
   HOST_AARCH64, HOST_WINDOWS, HOST_MACOS, SYS_READ, SYS_PIPE2, SYS_DUP3, SYS_EXECVE, SYS_EXECVEAT, SYS_GETPPID, SYS_WAIT4,
-  SYS_KILL, SYS_SETPGID, SYS_PRCTL, SYS_CLOCK_GETTIME, SYS_FCNTL
+  SYS_KILL, SYS_SETPGID, SYS_PRCTL, SYS_CLOCK_GETTIME, SYS_FCNTL, SYS_OPENAT, SYS_READLINKAT, SYS_NANOSLEEP
 )
-use sweatc.sys (is_null, ptr_add, write_all, write_file_bytes, unlink_at, close_fd, fork_process, monotonic_ns, env_entry, EINTR, O_CLOEXEC)
+use sweatc.sys (is_null, ptr_add, write_all, write_file_bytes, unlink_at, close_fd, fork_process, monotonic_ns, env_entry, EINTR, O_CLOEXEC, AT_FDCWD, O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC)
 use sweatc.mem (
-  Arena, Str, ByteBuf, Interner, arena_alloc, arena_calloc,
+  Arena, Str, ByteBuf, Interner, arena_alloc, arena_calloc, arena_strdup, arena_join_path, mem_getenv, str_from_cstr,
   bbuf_new, bbuf_lit, bbuf_push, bbuf_str, bbuf_u64_dec, bbuf_append, bbuf_as_cstr,
   str_lit, str_empty, str_eq, str_eq_lit, str_starts_with, str_contains, str_find_range, str_parse_u64, memcpy_raw, memzero_raw,
   ensure_parent_dir, tmp_create_file, tmp_dir_prefix, write_lit, write_str, json_push_str,
@@ -20,7 +20,7 @@ use sweatc.mem (
 use sweatc.process (spawn_desktop, sign_macos, exec_test_wait, open_program, build_envp_arr)
 use sweatc.stress (StressOptions, stress_run)
 use sweatc.race_emit (race_open, race_check, race_details, RACE_RESULT_BYTES)
-use sweatc.query (read_file_arena)
+use sweatc.query (read_file_arena, SourceList)
 use sweatc.ast (Ast, ast_get, ast_file_name, ast_list_len, ast_list_item, NK_FN, NK_EX_IF, NK_EX_MATCH, NK_EX_ARM, NK_EX_BLOCK)
 use sweatc.types (Program, sym_get)
 use sweatc.diag (DiagEngine, diag_flush)
@@ -69,6 +69,12 @@ pub struct TestRunOpts {
   pub replay_record: Str
   pub schedule_fp: U64
   pub schedule_bound: Bool
+  /* Auto-discovered simulation models in plain test runs (0 = default budget). */
+  pub no_simulate: Bool
+  pub sim_max_states: U64
+  pub sim_max_depth: U64
+  pub sim_max_runs: U64
+  pub sim_max_steps: U64
 }
 
 pub fn test_run_opts_default() unsafe -> TestRunOpts {
@@ -98,8 +104,549 @@ pub fn test_run_opts_default() unsafe -> TestRunOpts {
     replay_token: str_empty(),
     replay_record: str_empty(),
     schedule_fp: 0u64,
-    schedule_bound: false
+    schedule_bound: false,
+    no_simulate: false,
+    sim_max_states: 0u64,
+    sim_max_depth: 0u64,
+    sim_max_runs: 0u64,
+    sim_max_steps: 0u64
   )
+}
+
+/* ---- Auto-discovered simulation models in plain `sweat test` runs --------
+   A package is a simulation model when its manifest declares a
+   `simulation` dependency (checked by callers) and its own sources use a
+   simulation entry point: `run_state` (the StateModel BFS CLI in
+   `simulation.bfs` / `simulation.runner`) or a `simulation.runner` import
+   (the randomized/exhaustive `run` CLI). Discovery is a textual scan of
+   the package's own source bytes (indices >= own_start, so dependency
+   sources such as simulation.bfs itself never self-match); no separate
+   model registry or manifest marker exists. `--simulate` remains the
+   explicit, exhaustive path: discovery below simply re-invokes this same
+   compiler as `test --simulate <dir>` with conservative budgets and the
+   model's own `--json` report, mapping pass -> pass, incomplete ->
+   distinct non-failing `bounded`, and invariant/deadlock failure -> fail
+   with the shortest trace. Default budgets stay well under
+   BfsConfig.defaults() (100000 states / depth 64) so a plain test run
+   stays fast; exhaustiveness is never claimed past the budget. */
+pub const SIM_KIND_BFS: Int = 1
+pub const SIM_KIND_RUNNER: Int = 2
+pub const SIM_DEFAULT_MAX_STATES: U64 = 10000u64
+pub const SIM_DEFAULT_MAX_DEPTH: U64 = 32u64
+pub const SIM_DEFAULT_MAX_RUNS: U64 = 16u64
+pub const SIM_DEFAULT_MAX_STEPS: U64 = 32u64
+pub const SIM_TIMEOUT_MS: U64 = 120000u64
+
+pub fn sim_scan_kind(ref sources: SourceList, src_datas: RawPtr, own_start: USize) unsafe -> Int {
+  var runner = false
+  var i = own_start
+  while i < sources.len {
+    let slice = Str(ptr: ptr_from_int(to_usize(load_u64(src_datas, i * 16usize + 0usize))), len: to_usize(load_u64(src_datas, i * 16usize + 8usize)))
+    if str_contains(slice, str_lit("run_state")) { return SIM_KIND_BFS }
+    if str_contains(slice, str_lit("simulation.runner")) { runner = true }
+    i += 1usize
+  }
+  if runner { return SIM_KIND_RUNNER }
+  0
+}
+
+/* --filter/--skip matching for the pseudo-test name (the package name). */
+pub fn sim_name_selected(name: Str, has_filter: Bool, filter_pat: Str, exact: Bool, skip_pat: Str) unsafe -> Bool {
+  if has_filter {
+    if exact {
+      if !str_eq(name, filter_pat) { return false }
+    } else if !str_contains(name, filter_pat) { return false }
+  }
+  if skip_pat.len > 0usize {
+    if exact {
+      if str_eq(name, skip_pat) { return false }
+    } else if str_contains(name, skip_pat) { return false }
+  }
+  true
+}
+
+fn sim_self_exe(inout a: Arena) unsafe io -> Str {
+  let buf = arena_alloc(inout a, 4096usize)
+  let n = syscall(SYS_READLINKAT, AT_FDCWD, str_lit("/proc/self/exe").ptr, buf, 4095usize)
+  if n > 0 && n < 4095 {
+    store_u8(buf, to_usize(n), 0u8)
+    return Str(ptr: buf, len: to_usize(n))
+  }
+  if argc() == 0usize { return str_empty() }
+  let raw = str_from_cstr(argv(0usize))
+  if raw.len == 0usize { return str_empty() }
+  var has_slash = false
+  var i: USize = 0usize
+  while i < raw.len {
+    if load_u8(raw.ptr, i) == 47u8 { has_slash = true; break }
+    i += 1usize
+  }
+  if has_slash { return arena_strdup(inout a, raw) }
+  let path_env = mem_getenv("PATH")
+  var start: USize = 0usize
+  while start <= path_env.len {
+    var end = start
+    while end < path_env.len && load_u8(path_env.ptr, end) != 58u8 { end += 1usize }
+    if end > start {
+      let dir = Str(ptr: ptr_add(path_env.ptr, start), len: end - start)
+      let cand = arena_join_path(inout a, dir, raw)
+      let fd = syscall(SYS_OPENAT, AT_FDCWD, cand.ptr, O_RDONLY | O_CLOEXEC, 0)
+      if fd >= 0 {
+        close_fd(fd)
+        return cand
+      }
+    }
+    if end >= path_env.len { break }
+    start = end + 1usize
+  }
+  str_empty()
+}
+
+fn sim_json_u64(hay: Str, needle: Str) unsafe -> U64 {
+  let at = str_find_range(hay, 0usize, hay.len, needle)
+  if at == hay.len { return 0u64 }
+  var i = at + needle.len
+  var v: U64 = 0u64
+  var any = false
+  while i < hay.len {
+    let c = load_u8(hay.ptr, i)
+    if c < 48u8 || c > 57u8 { break }
+    v = v * 10u64 + to_u64(c - 48u8)
+    any = true
+    i += 1usize
+  }
+  if any { v } else { 0u64 }
+}
+
+/* Value token after `"key":"` (raw inner slice), or empty. */
+fn sim_json_token(hay: Str, needle: Str) unsafe -> Str {
+  let at = str_find_range(hay, 0usize, hay.len, needle)
+  if at == hay.len { return str_empty() }
+  var i = at + needle.len
+  let start = i
+  while i < hay.len {
+    let c = load_u8(hay.ptr, i)
+    if c == 34u8 && (i == start || load_u8(hay.ptr, i - 1usize) != 92u8) { break }
+    i += 1usize
+  }
+  Str(ptr: ptr_add(hay.ptr, start), len: i - start)
+}
+
+/* The balanced `{...}` object after `"failure":`, or empty when null/absent. */
+fn sim_failure_segment(hay: Str) unsafe -> Str {
+  let at = str_find_range(hay, 0usize, hay.len, str_lit("\"failure\":"))
+  if at == hay.len { return str_empty() }
+  var i = at + 10usize
+  while i < hay.len && (load_u8(hay.ptr, i) == 32u8 || load_u8(hay.ptr, i) == 9u8) { i += 1usize }
+  if i >= hay.len || load_u8(hay.ptr, i) != 123u8 { return str_empty() }
+  var depth = 0usize
+  var in_str = false
+  var esc = false
+  let start = i
+  while i < hay.len {
+    let c = load_u8(hay.ptr, i)
+    if in_str {
+      if esc { esc = false }
+      else if c == 92u8 { esc = true }
+      else if c == 34u8 { in_str = false }
+    } else if c == 34u8 { in_str = true }
+    else if c == 123u8 { depth += 1usize }
+    else if c == 125u8 {
+      depth -= 1usize
+      if depth == 0usize { return Str(ptr: ptr_add(hay.ptr, start), len: i + 1usize - start) }
+    }
+    i += 1usize
+  }
+  str_empty()
+}
+
+fn sim_count_ops(seg: Str) unsafe -> U64 {
+  var n: U64 = 0u64
+  var pos: USize = 0usize
+  while pos < seg.len {
+    let at = str_find_range(seg, pos, seg.len, str_lit("\"op\":\""))
+    if at == seg.len { break }
+    n += 1u64
+    pos = at + 6usize
+  }
+  n
+}
+
+/* Append `a -> b -> ...` (at most 16 actions, 480 bytes) from failure steps. */
+fn sim_append_actions(inout a: Arena, seg: Str, inout b: ByteBuf) unsafe -> Unit {
+  var pos: USize = 0usize
+  var count = 0usize
+  while pos < seg.len && count < 16usize && b.len < 480usize {
+    let at = str_find_range(seg, pos, seg.len, str_lit("\"op\":\""))
+    if at == seg.len { break }
+    var i = at + 6usize
+    let start = i
+    while i < seg.len && load_u8(seg.ptr, i) != 34u8 { i += 1usize }
+    if count > 0usize { bbuf_lit(inout a, inout b, " -> ") }
+    bbuf_append(inout a, inout b, ptr_add(seg.ptr, start), i - start)
+    count += 1usize
+    pos = i
+  }
+}
+
+fn sim_xml_escape(inout a: Arena, inout b: ByteBuf, s: Str) unsafe -> Unit {
+  var i: USize = 0usize
+  while i < s.len {
+    let c = load_u8(s.ptr, i)
+    if c == 38u8 { bbuf_lit(inout a, inout b, "&amp;") }
+    else if c == 60u8 { bbuf_lit(inout a, inout b, "&lt;") }
+    else if c == 62u8 { bbuf_lit(inout a, inout b, "&gt;") }
+    else if c == 34u8 { bbuf_lit(inout a, inout b, "&quot;") }
+    else { bbuf_push(inout a, inout b, c) }
+    i += 1usize
+  }
+}
+
+fn sim_first_line(s: Str) unsafe -> Str {
+  var i: USize = 0usize
+  while i < s.len && load_u8(s.ptr, i) != 10u8 { i += 1usize }
+  var end = i
+  if end > 0usize && load_u8(s.ptr, end - 1usize) == 13u8 { end -= 1usize }
+  if end > 200usize { end = 200usize }
+  Str(ptr: s.ptr, len: end)
+}
+
+/* Run one auto-discovered model via the existing `--simulate` path in a
+   child process and fold the outcome into the test report.
+   Returns 0 for pass/bounded, 1 for failure or an unrunnable model. */
+pub fn sim_run_model(
+  inout a: Arena,
+  pkg_name: Str,
+  pkg_dir: Str,
+  kind: Int,
+  tro: TestRunOpts,
+  format: U32,
+  affected: Bool,
+  inout sim_json: ByteBuf,
+  inout extra_out: ByteBuf,
+  inout tap_idx: USize
+) unsafe io -> Int {
+  let is_bfs = kind == SIM_KIND_BFS
+  let max_states = if tro.sim_max_states > 0u64 { tro.sim_max_states } else { SIM_DEFAULT_MAX_STATES }
+  let max_depth = if tro.sim_max_depth > 0u64 { tro.sim_max_depth } else { SIM_DEFAULT_MAX_DEPTH }
+  let max_runs = if tro.sim_max_runs > 0u64 { tro.sim_max_runs } else { SIM_DEFAULT_MAX_RUNS }
+  let max_steps = if tro.sim_max_steps > 0u64 { tro.sim_max_steps } else { SIM_DEFAULT_MAX_STEPS }
+
+  var status = str_lit("fail")
+  var truncated_by = str_empty()
+  var error_line = str_empty()
+  var states_visited: U64 = 0u64
+  var transitions: U64 = 0u64
+  var depth_reached: U64 = 0u64
+  var run_count: U64 = 0u64
+  var run_passed: U64 = 0u64
+  var run_steps: U64 = 0u64
+  var fail_seg = str_empty()
+  var fail_name = str_empty()
+  var fail_kind = str_empty()
+  var fail_steps: U64 = 0u64
+
+  let exe = sim_self_exe(inout a)
+  var exit_code: Int = -1
+  var timed_out = false
+  var out_text = str_empty()
+  var err_text = str_empty()
+  if exe.len == 0usize {
+    error_line = str_lit("cannot locate the sweat executable for the bounded model check")
+  } else {
+    let st_buf = arena_calloc(inout a, 256usize)
+    let out_f = tmp_create_file(inout a, "sweat-sim-out-", ".log")
+    let err_f = tmp_create_file(inout a, "sweat-sim-err-", ".log")
+    var dir_bb = bbuf_new(inout a, pkg_dir.len + 1usize)
+    bbuf_str(inout a, inout dir_bb, pkg_dir)
+    let dir_c = bbuf_as_cstr(inout a, inout dir_bb)
+    var exe_bb = bbuf_new(inout a, exe.len + 1usize)
+    bbuf_str(inout a, inout exe_bb, exe)
+    let exe_c = bbuf_as_cstr(inout a, inout exe_bb)
+    var n1_bb = bbuf_new(inout a, 24usize)
+    let budget1 = if is_bfs { max_states } else { max_runs }
+    bbuf_u64_dec(inout a, inout n1_bb, budget1)
+    let n1_c = bbuf_as_cstr(inout a, inout n1_bb)
+    var n2_bb = bbuf_new(inout a, 24usize)
+    let budget2 = if is_bfs { max_depth } else { max_steps }
+    bbuf_u64_dec(inout a, inout n2_bb, budget2)
+    let n2_c = bbuf_as_cstr(inout a, inout n2_bb)
+    let cargv = arena_calloc(inout a, 13usize * 8usize)
+    store_u64(cargv, 0usize * 8usize, to_u64(int_from_ptr(exe_c.ptr)))
+    store_u64(cargv, 1usize * 8usize, to_u64(int_from_ptr(str_lit("test").ptr)))
+    store_u64(cargv, 2usize * 8usize, to_u64(int_from_ptr(str_lit("--simulate").ptr)))
+    store_u64(cargv, 3usize * 8usize, to_u64(int_from_ptr(dir_c.ptr)))
+    var ci: USize = 4usize
+    if is_bfs {
+      store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(str_lit("--bfs").ptr)))
+      ci += 1usize
+      store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(str_lit("--max-states").ptr)))
+      ci += 1usize
+      store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(n1_c.ptr)))
+      ci += 1usize
+      store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(str_lit("--max-depth").ptr)))
+      ci += 1usize
+      store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(n2_c.ptr)))
+      ci += 1usize
+    } else {
+      store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(str_lit("--exhaustive").ptr)))
+      ci += 1usize
+      store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(str_lit("--runs").ptr)))
+      ci += 1usize
+      store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(n1_c.ptr)))
+      ci += 1usize
+      store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(str_lit("--max-steps").ptr)))
+      ci += 1usize
+      store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(n2_c.ptr)))
+      ci += 1usize
+    }
+    store_u64(cargv, ci * 8usize, to_u64(int_from_ptr(str_lit("--json").ptr)))
+    let pid = fork_process()
+    if pid == 0 {
+      let _ = syscall(SYS_SETPGID, 0, 0)
+      let ofd = syscall(SYS_OPENAT, AT_FDCWD, out_f.ptr, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384)
+      if ofd >= 0 { let _ = syscall(SYS_DUP3, ofd, 1, 0); close_fd(ofd) }
+      let efd = syscall(SYS_OPENAT, AT_FDCWD, err_f.ptr, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 384)
+      if efd >= 0 { let _ = syscall(SYS_DUP3, efd, 2, 0); close_fd(efd) }
+      let cenvp = build_envp_arr(inout a)
+      let _ = syscall(SYS_EXECVE, exe_c.ptr, cargv, cenvp)
+      exit(127)
+    }
+    if pid < 0 {
+      error_line = str_lit("cannot fork the bounded model check")
+    } else {
+      let wbuf = arena_calloc(inout a, 16usize)
+      let start_ns = monotonic_ns(wbuf)
+      loop {
+        var w = syscall(SYS_WAIT4, pid, wbuf, 1, 0)
+        while w == -EINTR { w = syscall(SYS_WAIT4, pid, wbuf, 1, 0) }
+        if w == pid {
+          let wst = to_int(load_u32(wbuf, 0usize))
+          if (wst & 127) == 0 { exit_code = (wst >> 8) & 255 }
+          break
+        }
+        let now_ns = monotonic_ns(wbuf)
+        if now_ns >= start_ns + SIM_TIMEOUT_MS * 1000000u64 {
+          timed_out = true
+          tr_kill_pgrp(pid, wbuf)
+          break
+        }
+        store_u64(wbuf, 0usize, 0u64)
+        store_u64(wbuf, 8usize, 5000000u64)
+        let _ = syscall(SYS_NANOSLEEP, wbuf, 0)
+      }
+      let od = read_file_arena(inout a, out_f.ptr, st_buf)
+      if !is_null(od.ptr) { out_text = od }
+      let ed = read_file_arena(inout a, err_f.ptr, st_buf)
+      if !is_null(ed.ptr) { err_text = ed }
+    }
+    if out_f.len > 0usize { let _ = unlink_at(out_f.ptr, 0) }
+    if err_f.len > 0usize { let _ = unlink_at(err_f.ptr, 0) }
+  }
+
+  if timed_out {
+    status = str_lit("bounded")
+    truncated_by = str_lit("timeout")
+  } else if error_line.len > 0usize {
+    status = str_lit("fail")
+  } else {
+    let st_tok = sim_json_token(out_text, str_lit("\"status\":\""))
+    if str_eq(st_tok, str_lit("pass")) { status = str_lit("pass") }
+    else if str_eq(st_tok, str_lit("incomplete")) { status = str_lit("bounded") }
+    else if str_eq(st_tok, str_lit("fail")) { status = str_lit("fail") }
+    else if exit_code == 0 { status = str_lit("pass") }
+    else if exit_code == 2 { status = str_lit("bounded") }
+    else if exit_code == 1 { status = str_lit("fail") }
+    else {
+      status = str_lit("fail")
+      error_line = sim_first_line(err_text)
+      if error_line.len == 0usize { error_line = str_lit("bounded model check did not produce a report") }
+    }
+    if is_bfs {
+      states_visited = sim_json_u64(out_text, str_lit("\"statesVisited\":"))
+      transitions = sim_json_u64(out_text, str_lit("\"transitionsExplored\":"))
+      depth_reached = sim_json_u64(out_text, str_lit("\"maxDepthReached\":"))
+      if str_contains(out_text, str_lit("\"truncatedBy\":null")) { truncated_by = str_empty() }
+      else { truncated_by = sim_json_token(out_text, str_lit("\"truncatedBy\":\"")) }
+      if str_eq(status, str_lit("bounded")) && truncated_by.len == 0usize { truncated_by = str_lit("budget") }
+    } else {
+      run_count = sim_json_u64(out_text, str_lit("\"runs\":"))
+      run_passed = sim_json_u64(out_text, str_lit("\"passed\":"))
+      run_steps = sim_json_u64(out_text, str_lit("\"totalSteps\":"))
+      if str_eq(status, str_lit("bounded")) { truncated_by = str_lit("runs") }
+    }
+    if str_eq(status, str_lit("fail")) && error_line.len == 0usize {
+      fail_seg = sim_failure_segment(out_text)
+      if fail_seg.len > 0usize {
+        fail_name = sim_json_token(fail_seg, str_lit("\"name\":\""))
+        fail_kind = sim_json_token(fail_seg, str_lit("\"kind\":\""))
+        fail_steps = sim_json_u64(fail_seg, str_lit("\"shortestSteps\":"))
+        if fail_steps == 0u64 { fail_steps = sim_count_ops(fail_seg) }
+      }
+    }
+  }
+
+  /* JSON summary entry (always recorded; emitted only when non-empty). */
+  if sim_json.len > 0usize { bbuf_push(inout a, inout sim_json, 44u8) }
+  bbuf_lit(inout a, inout sim_json, "{\"name\":")
+  var nm_bb = bbuf_new(inout a, pkg_name.len + 16usize)
+  bbuf_str(inout a, inout nm_bb, pkg_name)
+  bbuf_lit(inout a, inout nm_bb, "::simulation")
+  json_push_str(inout a, inout sim_json, Str(ptr: nm_bb.ptr, len: nm_bb.len))
+  bbuf_lit(inout a, inout sim_json, ",\"package\":")
+  json_push_str(inout a, inout sim_json, pkg_name)
+  bbuf_lit(inout a, inout sim_json, ",\"entry\":")
+  let entry_name = if is_bfs { str_lit("bfs") } else { str_lit("runner") }
+  json_push_str(inout a, inout sim_json, entry_name)
+  bbuf_lit(inout a, inout sim_json, ",\"status\":")
+  json_push_str(inout a, inout sim_json, status)
+  if is_bfs {
+    bbuf_lit(inout a, inout sim_json, ",\"statesVisited\":")
+    bbuf_u64_dec(inout a, inout sim_json, states_visited)
+    bbuf_lit(inout a, inout sim_json, ",\"transitionsExplored\":")
+    bbuf_u64_dec(inout a, inout sim_json, transitions)
+    bbuf_lit(inout a, inout sim_json, ",\"maxDepthReached\":")
+    bbuf_u64_dec(inout a, inout sim_json, depth_reached)
+    bbuf_lit(inout a, inout sim_json, ",\"maxStates\":")
+    bbuf_u64_dec(inout a, inout sim_json, max_states)
+    bbuf_lit(inout a, inout sim_json, ",\"maxDepth\":")
+    bbuf_u64_dec(inout a, inout sim_json, max_depth)
+  } else {
+    bbuf_lit(inout a, inout sim_json, ",\"runs\":")
+    bbuf_u64_dec(inout a, inout sim_json, run_count)
+    bbuf_lit(inout a, inout sim_json, ",\"passed\":")
+    bbuf_u64_dec(inout a, inout sim_json, run_passed)
+    bbuf_lit(inout a, inout sim_json, ",\"totalSteps\":")
+    bbuf_u64_dec(inout a, inout sim_json, run_steps)
+    bbuf_lit(inout a, inout sim_json, ",\"maxRuns\":")
+    bbuf_u64_dec(inout a, inout sim_json, max_runs)
+  }
+  bbuf_lit(inout a, inout sim_json, ",\"truncatedBy\":")
+  if truncated_by.len > 0usize { json_push_str(inout a, inout sim_json, truncated_by) }
+  else { bbuf_lit(inout a, inout sim_json, "null") }
+  bbuf_lit(inout a, inout sim_json, ",\"failure\":")
+  if fail_seg.len > 0usize { bbuf_append(inout a, inout sim_json, fail_seg.ptr, fail_seg.len) }
+  else { bbuf_lit(inout a, inout sim_json, "null") }
+  if error_line.len > 0usize {
+    bbuf_lit(inout a, inout sim_json, ",\"error\":")
+    json_push_str(inout a, inout sim_json, error_line)
+  }
+  if affected { bbuf_lit(inout a, inout sim_json, ",\"affected\":true") }
+  bbuf_push(inout a, inout sim_json, 125u8)
+
+  if format == TEST_FMT_JUNIT {
+    bbuf_lit(inout a, inout extra_out, "  <testcase classname=\"sweat.simulation\" name=\"")
+    sim_xml_escape(inout a, inout extra_out, pkg_name)
+    bbuf_lit(inout a, inout extra_out, "::simulation\"")
+    if str_eq(status, str_lit("fail")) {
+      bbuf_lit(inout a, inout extra_out, "><failure message=\"")
+      if fail_name.len > 0usize { sim_xml_escape(inout a, inout extra_out, fail_name) }
+      else if error_line.len > 0usize { sim_xml_escape(inout a, inout extra_out, error_line) }
+      else { bbuf_lit(inout a, inout extra_out, "simulation failed") }
+      bbuf_lit(inout a, inout extra_out, "\"/></testcase>\n")
+    } else {
+      bbuf_lit(inout a, inout extra_out, "/>\n")
+    }
+  } else if format == TEST_FMT_TAP {
+    tap_idx += 1usize
+    if str_eq(status, str_lit("fail")) { bbuf_lit(inout a, inout extra_out, "not ok ") }
+    else { bbuf_lit(inout a, inout extra_out, "ok ") }
+    bbuf_u64_dec(inout a, inout extra_out, to_u64(tap_idx))
+    bbuf_lit(inout a, inout extra_out, " - ")
+    bbuf_str(inout a, inout extra_out, pkg_name)
+    bbuf_lit(inout a, inout extra_out, "::simulation")
+    if str_eq(status, str_lit("bounded")) {
+      bbuf_lit(inout a, inout extra_out, " (bounded: ")
+      if is_bfs {
+        bbuf_u64_dec(inout a, inout extra_out, states_visited)
+        bbuf_lit(inout a, inout extra_out, "/")
+        bbuf_u64_dec(inout a, inout extra_out, max_states)
+        bbuf_lit(inout a, inout extra_out, " states")
+      } else {
+        bbuf_u64_dec(inout a, inout extra_out, run_count)
+        bbuf_lit(inout a, inout extra_out, "/")
+        bbuf_u64_dec(inout a, inout extra_out, max_runs)
+        bbuf_lit(inout a, inout extra_out, " runs")
+      }
+      bbuf_lit(inout a, inout extra_out, ")")
+    }
+    bbuf_push(inout a, inout extra_out, 10u8)
+  } else if format == TEST_FMT_HUMAN {
+    var line = bbuf_new(inout a, 512usize)
+    bbuf_lit(inout a, inout line, "simulation ")
+    bbuf_str(inout a, inout line, pkg_name)
+    if str_eq(status, str_lit("pass")) {
+      bbuf_lit(inout a, inout line, " pass (")
+      if is_bfs {
+        bbuf_lit(inout a, inout line, "bfs exhaustive within budget: ")
+        bbuf_u64_dec(inout a, inout line, states_visited)
+        bbuf_lit(inout a, inout line, " states, depth ")
+        bbuf_u64_dec(inout a, inout line, depth_reached)
+      } else {
+        bbuf_lit(inout a, inout line, "runner exhaustive: ")
+        bbuf_u64_dec(inout a, inout line, run_count)
+        bbuf_lit(inout a, inout line, " runs, ")
+        bbuf_u64_dec(inout a, inout line, run_steps)
+        bbuf_lit(inout a, inout line, " steps")
+      }
+      bbuf_lit(inout a, inout line, ")\n")
+    } else if str_eq(status, str_lit("bounded")) {
+      bbuf_lit(inout a, inout line, " bounded (")
+      if is_bfs {
+        bbuf_lit(inout a, inout line, "bfs: ")
+        bbuf_u64_dec(inout a, inout line, states_visited)
+        bbuf_lit(inout a, inout line, " of ")
+        bbuf_u64_dec(inout a, inout line, max_states)
+        bbuf_lit(inout a, inout line, " states, truncated by ")
+        bbuf_str(inout a, inout line, truncated_by)
+      } else {
+        bbuf_lit(inout a, inout line, "runner: ")
+        bbuf_u64_dec(inout a, inout line, run_count)
+        bbuf_lit(inout a, inout line, " of ")
+        bbuf_u64_dec(inout a, inout line, max_runs)
+        bbuf_lit(inout a, inout line, " runs, not exhaustive")
+      }
+      bbuf_lit(inout a, inout line, "; run sweat test --simulate ")
+      bbuf_str(inout a, inout line, pkg_dir)
+      bbuf_lit(inout a, inout line, " for the full check)\n")
+    } else {
+      bbuf_lit(inout a, inout line, " FAIL (")
+      if is_bfs {
+        bbuf_lit(inout a, inout line, "bfs: ")
+        bbuf_u64_dec(inout a, inout line, states_visited)
+        bbuf_lit(inout a, inout line, " states")
+      } else {
+        bbuf_lit(inout a, inout line, "runner: ")
+        bbuf_u64_dec(inout a, inout line, run_count)
+        bbuf_lit(inout a, inout line, " runs")
+      }
+      bbuf_lit(inout a, inout line, ")\n")
+      if fail_seg.len > 0usize {
+        bbuf_lit(inout a, inout line, "  ")
+        if fail_kind.len > 0usize { bbuf_str(inout a, inout line, fail_kind) }
+        else { bbuf_lit(inout a, inout line, "failure") }
+        bbuf_lit(inout a, inout line, ": ")
+        bbuf_str(inout a, inout line, fail_name)
+        bbuf_lit(inout a, inout line, " (shortest counterexample: ")
+        bbuf_u64_dec(inout a, inout line, fail_steps)
+        bbuf_lit(inout a, inout line, " steps")
+        var acts = bbuf_new(inout a, 512usize)
+        sim_append_actions(inout a, fail_seg, inout acts)
+        if acts.len > 0usize {
+          bbuf_lit(inout a, inout line, ": ")
+          bbuf_append(inout a, inout line, acts.ptr, acts.len)
+        }
+        bbuf_lit(inout a, inout line, ")\n")
+      } else if error_line.len > 0usize {
+        bbuf_lit(inout a, inout line, "  ")
+        bbuf_str(inout a, inout line, error_line)
+        bbuf_lit(inout a, inout line, "\n")
+      }
+    }
+    let _ = write_all(1, line.ptr, line.len)
+  }
+  if str_eq(status, str_lit("fail")) { return 1 }
+  0
 }
 
 pub struct TestCovStats {
@@ -1669,7 +2216,8 @@ pub fn emit_test_summary_formatted(
   affected: Bool,
   unchanged: USize,
   ref cov_stats: TestCovStats,
-  format: U32
+  format: U32,
+  ref sim_json: ByteBuf
 ) unsafe io -> Unit {
   if format == TEST_FMT_JUNIT {
     var out = bbuf_new(inout a, extra_out.len + 256usize)
@@ -1748,7 +2296,13 @@ pub fn emit_test_summary_formatted(
   if json_results.len > 0usize {
     bbuf_append(inout a, inout out, json_results.ptr, json_results.len)
   }
-  bbuf_lit(inout a, inout out, "]}\n")
+  bbuf_push(inout a, inout out, 93u8)
+  if sim_json.len > 0usize {
+    bbuf_lit(inout a, inout out, ",\"simulations\":[")
+    bbuf_append(inout a, inout out, sim_json.ptr, sim_json.len)
+    bbuf_push(inout a, inout out, 93u8)
+  }
+  bbuf_lit(inout a, inout out, "}\n")
   let _ = write_all(1, out.ptr, out.len)
 }
 
@@ -1763,7 +2317,8 @@ pub fn emit_test_json_summary(
 ) unsafe io -> Unit {
   let empty_extra = bbuf_new(inout a, 0usize)
   let empty_cov = test_cov_stats_new(inout a)
-  emit_test_summary_formatted(inout a, passed, failed, 0usize, rc, json_results, empty_extra, affected, unchanged, empty_cov, TEST_FMT_JSON)
+  let empty_sim = bbuf_new(inout a, 0usize)
+  emit_test_summary_formatted(inout a, passed, failed, 0usize, rc, json_results, empty_extra, affected, unchanged, empty_cov, TEST_FMT_JSON, empty_sim)
 }
 
 pub fn run_test_binary_full(

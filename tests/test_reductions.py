@@ -49,6 +49,13 @@ fn empty(inout visits: Int) -> [Int; 0] { visits++; [] }
 fn values(inout visits: Int) -> List[Int] { visits++; List.filled(3usize, visits) }
 fn choose(inout visits: Int) -> Int { visits++; 0 }
 
+// SPEC 12.4: a reduction `if` guard shields the entire colon body,
+// pre-statements included, on every guard-false iteration.
+guard_sum n = var v sum i=n if i>=2: v+=10 v
+guard_shield n = var t sum i=n if i>=2: t=10/i t
+csv_fields s = var quoted 1+(count i=s: if i==34 quoted=1-quoted i==44&&quoted==0)
+window s = var v max i=#s: v+=s[i]-48 if i>=5 v-=s[i-5]-48 i>=4?v:0
+
 var lengths: Int = 0
 var reads: Int = 0
 struct Source { n: USize }
@@ -157,6 +164,10 @@ fn controls() {
   let __forv = 23
   let nested = sum i=3 for j=i: (sum k=j+1: __fori+__forv)
   assert nested == 124
+  assert guard_sum(4) == 30
+  assert guard_shield(4) == 8
+  assert csv_fields([34, 97, 44, 98, 34, 44, 99]) == 2
+  assert window([49, 50, 51, 52, 53]) == 15
 }
 
 fn sequences() {

@@ -95,7 +95,9 @@ Implement the [Model trait](src/lib.swt), then call
 `simulation.runner.run(inout model, "name")` from the program entry point
 and propagate its result to the process exit code. Both examples show
 cleanup before exit. The compiler runs the executable and forwards the
-model options. Ordinary unit tests use `sweat test` without `--simulate`.
+model options. Ordinary `sweat test` runs also discover the model and run
+it under bounded budgets — see
+[Simulation models in ordinary test runs](#simulation-models-in-ordinary-test-runs).
 
 - Reset all mutable state and any external fixtures for every trial.
 - Offer up to 65,536 distinct nonempty action names in deterministic order.
@@ -148,6 +150,56 @@ sweat test --simulate examples/sim-quic-conn --bfs --plant-bug --json
 Report paths (`--record`, `--html`, `--save-trace`) must name distinct files.
 Existing symlink/hard-link aliases and lexical aliases (`./`, `..`,
 relative/absolute paths) are rejected before writing.
+
+## Simulation models in ordinary test runs
+
+A plain `sweat test [dir]` / `sweat test --workspace` run auto-discovers
+simulation models and runs them under strict budgets, so model checking
+evidence appears in every test run without a separate `--simulate`
+invocation. A package is discovered when its manifest declares a
+`simulation` dependency **and** its own sources use a simulation entry
+point: `run_state` (the `StateModel` BFS CLI) or a `simulation.runner`
+import (the exhaustive/randomized runner). There is no registry or extra
+manifest marker; single-file runs (`sweat test file.swt`) never discover
+models and behave exactly as before.
+
+Discovery reuses the explicit path: the compiler re-invokes itself as
+`sweat test --simulate <dir>` with bounded flags and `--json`, then folds
+the model's own report into the test report. Explicit
+`sweat test --simulate ...` runs are unchanged (flags, reports, exit
+codes) and remain the way to run exhaustive checks, `--trace` validation,
+replay/shrink, and `--record`/`--html` reports.
+
+Default budgets are deliberately far below the BFS defaults
+(100,000 states, depth 64) so an ordinary test run stays fast:
+
+| Entry | Default budget | Invocation |
+|---|---|---|
+| `run_state` (BFS) | 10,000 states, depth 32 | `--bfs --max-states N --max-depth N --json` |
+| `simulation.runner` | 16 exhaustive runs, 32 steps | `--exhaustive --runs N --max-steps N --json` |
+
+Outcomes appear as a distinct `simulation <package> ...` line in human
+output and as a `simulations` array in JSON (`--format junit`/`tap` carry
+the same result as a testcase/`ok` line):
+
+- `pass` — exploration finished exhaustively within the budget.
+- `bounded` — the budget was exhausted without a counterexample
+  (states/runs explored and the truncating bound are reported). This is
+  **non-failing but never exhaustive**: it is not silently green, and the
+  line names the `--simulate` command for the full check.
+- `FAIL` — an invariant/deadlock violation was found within the budget;
+  the run fails and prints the shortest counterexample actions, with the
+  full failure trace in the JSON entry.
+
+Knobs on plain `sweat test`: `--sim-max-states N`, `--sim-max-depth N`
+(BFS models), `--sim-max-runs N`, `--sim-max-steps N` (runner models), and
+`--no-simulate` to opt out entirely. `--filter`/`--skip` also gate
+discovery by package name. Auto-discovery runs only in plain native test
+runs; it is skipped with `--list`, `--doc`, `--replay`, coverage, `--race`,
+`--sanitize`, `--stress`/`--fuzz`, cross-compilation targets, and on
+Windows. With `--affected`, an unchanged package fingerprint skips the
+model along with its unit tests; when only unit-test selection narrowed,
+the bounded model still runs and its JSON entry carries `"affected": true`.
 
 ## Real-execution trace validation (`--trace`)
 

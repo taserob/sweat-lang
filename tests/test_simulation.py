@@ -418,6 +418,106 @@ def offline_state_models(sqlite_tx, quic_conn, tmp):
     print("StateModel BFS, parallel worker parity, deadlock detection, and live SQLite/QUIC trace validation passed")
 
 
+def auto_discovery(sqlite_bin, tmp):
+    """Plain `sweat test` runs bounded auto-discovered simulation models."""
+    import shutil
+
+    def copy_model(example, dest, mutate=None):
+        shutil.copytree(ROOT / "examples" / example, dest,
+                        ignore=shutil.ignore_patterns(".sweat"))
+        manifest = dest / "sweat.json"
+        data = json.loads(manifest.read_text())
+        if "simulation" in data.get("dependencies", {}):
+            data["dependencies"]["simulation"]["path"] = str(ROOT / "packages/simulation")
+            manifest.write_text(json.dumps(data))
+        if mutate is not None:
+            program = dest / "src/main.swt"
+            source = program.read_text()
+            mutated = mutate(source)
+            assert mutated != source
+            program.write_text(mutated)
+        return dest
+
+    def simulations(summary):
+        return summary.get("simulations", [])
+
+    # (a) Directory runs auto-discover both entry styles and pass.
+    counter = report(SWEAT, "test", "examples/sim-counter")
+    assert len(simulations(counter)) == 1, counter
+    entry = simulations(counter)[0]
+    assert (entry["name"], entry["package"], entry["entry"], entry["status"]) == \
+        ("sim_counter::simulation", "sim_counter", "runner", "pass"), entry
+    assert (entry["runs"], entry["passed"], entry["totalSteps"]) == (6, 6, 24), entry
+    human = invoke(SWEAT, "test", "examples/sim-counter")
+    assert "simulation sim_counter pass" in human, human
+
+    sqlite = report(SWEAT, "test", "examples/sim-sqlite-tx")
+    assert len(simulations(sqlite)) == 1, sqlite
+    entry = simulations(sqlite)[0]
+    assert (entry["entry"], entry["status"], entry["statesVisited"]) == ("bfs", "pass", 45), entry
+    assert entry["maxStates"] == 10000 and entry["truncatedBy"] is None, entry
+
+    # (a) Workspace runs discover model members; --affected skips unchanged ones.
+    ws = tmp / "ws"
+    copy_model("sim-counter", ws / "counter")
+    shutil.copytree(ROOT / "examples/hello", ws / "hello",
+                    ignore=shutil.ignore_patterns(".sweat"))
+    (ws / "sweat.json").write_text(json.dumps({"workspace": {"members": ["counter", "hello"]}}))
+    workspace = report(SWEAT, "test", ws, "--workspace")
+    assert [e["package"] for e in simulations(workspace)] == ["sim_counter"], workspace
+    assert simulations(workspace)[0]["status"] == "pass", workspace
+    affected = report(SWEAT, "test", ws, "--workspace", "--affected")
+    assert simulations(affected) and simulations(affected)[0].get("affected") is True, affected
+    affected = report(SWEAT, "test", ws, "--workspace", "--affected")
+    assert simulations(affected) == [] and affected["ok"] is True, affected
+
+    # (b) A model whose invariant fails unplanted fails the plain run with a trace.
+    def break_rollback(source):
+        assert source.count("if !s.planted {") == 1
+        return source.replace("if !s.planted {", "if false {")
+
+    buggy = copy_model("sim-sqlite-tx", tmp / "buggy-sqlite", break_rollback)
+    failed = report(SWEAT, "test", buggy, code=1)
+    assert failed["ok"] is False and len(simulations(failed)) == 1, failed
+    entry = simulations(failed)[0]
+    assert entry["status"] == "fail" and entry["entry"] == "bfs", entry
+    assert entry["failure"]["name"] == "uncommitted write escaped outside transaction", entry
+    assert [s["step"]["op"] for s in entry["failure"]["steps"]] == \
+        ["begin", "put_a_10", "rollback"], entry
+    human = invoke(SWEAT, "test", buggy, codes=(1,))
+    assert "simulation sim_sqlite_tx FAIL" in human, human
+    assert "uncommitted write escaped outside transaction" in human, human
+    assert "begin -> put_a_10 -> rollback" in human, human
+    # --no-simulate is the opt-out: the same broken package then passes plain tests.
+    opted_out = report(SWEAT, "test", buggy, "--no-simulate")
+    assert opted_out["ok"] is True and simulations(opted_out) == [], opted_out
+
+    # (c) A tiny budget reports distinct non-failing `bounded` status.
+    tiny = report(SWEAT, "test", "examples/sim-sqlite-tx", "--sim-max-states", "5")
+    assert tiny["ok"] is True and len(simulations(tiny)) == 1, tiny
+    entry = simulations(tiny)[0]
+    assert (entry["status"], entry["statesVisited"], entry["maxStates"]) == ("bounded", 5, 5), entry
+    assert entry["truncatedBy"] == "max_states", entry
+    human = invoke(SWEAT, "test", "examples/sim-sqlite-tx", "--sim-max-states", "5")
+    assert "simulation sim_sqlite_tx bounded" in human and "5" in human, human
+
+    # (d) Packages without a simulation dependency are unaffected.
+    plain = report(SWEAT, "test", "examples/hello")
+    assert "simulations" not in plain, plain
+
+    # Single-file runs without package context behave exactly as before.
+    single = tmp / "single.swt"
+    single.write_text('test "single" { assert 1 + 1 == 2 }\n')
+    summary = report(SWEAT, "test", single)
+    assert summary["passed"] == 1 and "simulations" not in summary, summary
+
+    # (e) Explicit --simulate keeps its previous report shape exactly.
+    explicit = report(SWEAT, "test", "--simulate", "examples/sim-sqlite-tx", "--bfs")
+    assert explicit == report(sqlite_bin, "--bfs")
+    assert explicit["maxStates"] == 100000 and explicit["statesVisited"] == 45, explicit
+    print("Auto-discovered bounded simulation in plain test runs passed")
+
+
 def external_tools_state_model(model, tmp):
     import shutil
     qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
@@ -533,6 +633,7 @@ if __name__ == "__main__":
         else:
             offline(*models, tmp)
             offline_state_models(*state_models, tmp)
+        auto_discovery(state_models[0], tmp)
         if args.native_tools:
             for model in models:
                 external_tools(model)
