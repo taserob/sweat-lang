@@ -308,9 +308,9 @@ def func_import_count_and_exports(d):
     return n_func_imports, exports
 
 
-def body_locals(d):
+def body_stats(d):
     i = 8
-    locals_ = []
+    stats = []
     while i < len(d):
         sid = d[i]
         i += 1
@@ -320,12 +320,12 @@ def body_locals(d):
             n, i = uleb(d, i)
             for _ in range(n):
                 blen, i = uleb(d, i)
-                nlocals, _ = walk_body(d, i, i + blen)
-                locals_.append(nlocals)
+                nlocals, counts = walk_body(d, i, i + blen)
+                stats.append((nlocals, counts))
                 i += blen
             assert i == end
         i += size
-    return locals_
+    return stats
 
 
 def main(cc):
@@ -347,7 +347,8 @@ def main(cc):
                       f"load/store={mem_ops} (load={total['load']} store={total['store']})")
 
         # Structural promotion evidence on the exported kernel itself:
-        # pre-promotion it declares only the 9 fixed scratch locals.
+        # scalar promotion eliminates all shadow-stack loads/stores and globals,
+        # while unused-local compaction strips unreferenced scratch locals.
         kpkg = make_pkg(tmp, "promo", KERNEL_LIB, kind="lib")
         kout = Path(tmp) / "kernel.wasm"
         r = run_cmd([cc, "build", kpkg, "--target", "wasm32", "--release", "-o", kout])
@@ -356,12 +357,16 @@ def main(cc):
         nimports, exports = func_import_count_and_exports(data)
         assert "kernel" in exports, exports
         kidx = exports["kernel"] - nimports
-        locals_ = body_locals(data)
-        kernel_locals = locals_[kidx]
-        print(f"kernel: locals={kernel_locals} (9 scratch + promoted)")
-        assert kernel_locals >= 13, (
-            f"expected promoted Wasm locals in kernel beyond the 9 scratch "
-            f"locals, kernel_locals={kernel_locals}")
+        stats = body_stats(data)
+        kernel_locals, kcounts = stats[kidx]
+        kmem = kcounts["load"] + kcounts["store"]
+        kglob = kcounts["global.get"] + kcounts["global.set"]
+        print(f"kernel: locals={kernel_locals} mem_ops={kmem} glob_ops={kglob}")
+        assert kernel_locals >= 4, (
+            f"expected promoted Wasm locals in kernel, kernel_locals={kernel_locals}")
+        assert kmem == 0 and kglob == 0, (
+            f"expected zero shadow-stack spills/globals in promoted kernel, "
+            f"mem_ops={kmem} glob_ops={kglob}")
 
 
 if __name__ == "__main__":

@@ -568,7 +568,7 @@ def check_asm(exe: Path, simd: bool):
             # Verify nested inversions does NOT push/pop a second callee-saved reg inside the outer loop
             # and hoists the XMM4 ones splat load once before the outer loop.
             assert "push   %r13" not in body and "pop    %r13" not in body, body
-            assert len(re.findall(r"movdqu\s+[^,\n]+\(%rip\),%xmm4", body)) == 1, body
+            assert body.count("$0x1010101,%esi") == 1, body
 
 
 def check_notes(output: str):

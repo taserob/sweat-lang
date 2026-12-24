@@ -1,5 +1,60 @@
 # Changelog
 
+## Alpha 1.2 · 1.2.4
+
+[Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).
+
+### Bare-metal, runtime and `std.kms`
+
+- Extended the native zero-external-assembler x86-64 `asm!` encoder with
+  `fs:` / `gs:` segment-override memory operands, `rdfsbase` / `rdgsbase` /
+  `wrfsbase` / `wrgsbase`, `rdrand` / `rdseed`, all 16 `setcc` conditional
+  byte instructions, and `lock`-prefixed atomic memory operations (`xadd`,
+  `cmpxchg`, `xchg`, and memory ALU), plus `std.rt.load_u16` / `store_u16`
+  across all native and WASM targets (GAP-46).
+- Added safe `--forbid-unsafe` VT switching ioctl wrappers in `std.kms`
+  (`vt_activate`, `vt_waitactive`, `vt_reldisp`, and `VT_DISALLOW` /
+  `VT_RELEASE` / `VT_ACKACQ` constants), closing the final TaseOS language
+  gap (GAP-47).
+
+### WebAssembly (`--target wasm32`) codegen & optimizer
+
+- **Zero-spill intrinsics & narrow-scalar evaluation:** eliminated shadow-stack
+  spills on scalar intrinsics (`load_u8/16/32/64`, `store_u8/16/32/64`,
+  `wrapping_*`/`unchecked_*`/`saturating_*`, `rotl`/`rotr`, `copy_bytes`,
+  `mem_count_byte`) and lowered narrow integer ops (`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`Bool`)
+  directly on the Wasm operand stack with full checked-arithmetic traps.
+- **Direct `i32` exports, aliasing & bytecode compaction:** added direct `i32`
+  parameter tracking and bit-preserving immutable `let` alias forwarding,
+  upgraded `rt_mem_count_byte` to a compact `(i32, i32, i32) -> i32` 64 B-unrolled
+  batched SIMD128 kernel, and extended `wasm_compact_module` with unused-local
+  compaction, dead write-only `i64.extend_i32` / `i32.wrap_i64` prologue
+  stripping, first-write zero-initializer elision outside loops, and
+  `local.set L; local.get L -> local.tee L` folding.
+- **Branchless selection, prefix-store fusion, bitmasks & loops:** added
+  equality-chain bitmask lowering (branchless in value/`select` contexts and
+  range-guarded in branching `if`/`br_if` contexts), branchless `select` for
+  literal-leaf and single-assign void `if`, sound conditional-prefix `store_u8`
+  fusion, bottom-tested `for` and trap-free `while` loop inversion with fused
+  `br_if` latches, top-level scalar tail fallthrough (omitting trailing
+  `return; unreachable`), and sound VRF invalidation/restoration across all
+  WASM control-flow constructs (`loop`, `while let`, `for`, `match`, `if`,
+  `else`).
+
+### Native x86-64 performance, RSS & regalloc
+
+- Replaced `.rodata` SIMD byte-splat constants with register-synthesized
+  `broadcast_byte` (`movd`/`punpcklbw`/`pshufd`), eliminating `.rodata` SIMD
+  page faults (`-4 KiB` `RssShmem` on SIMD kernels).
+- Added x86-64 `ref` / `inout` struct parameter register promotion (including
+  promoted `planes` handling in `emit_sphere_blocks`), relaxed scratch bans on
+  drop-free `SF_HAS_FAILS` functions, reserved a `disp8` frame zone ahead of
+  large (`>= 256 B`) pinned buffers, emitted 3-op `imul $imm` for checked and
+  wrapping multiplies, lowered 64-bit `min=`/`max=` to direct `cmp`/`cmovcc`,
+  and removed redundant `len < len` guards in `emit_prefix_scan_skip_preheader`
+  while keeping `examples/hello --release --strip` at exact **840 B (x86-64)**
+  and **792 B (AArch64)**.
+
 ## Alpha 1.2 · 1.2.3
 
 [Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).
