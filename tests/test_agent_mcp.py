@@ -1541,11 +1541,11 @@ def check_optimizer_reports(env: dict[str, str], root: Path) -> None:
     # The compiler emits JSON lines on stderr. This sample exceeds the
     # short-command capture limit, including when TMPDIR is very short.
     src = root / 'résumé "bounds".swt'
-    access = "  /* é */ result += xs[i]\n"
+    access = "  /* é */ result += xs[j]; j += step\n"
     src.write_text(
-        "@inline(never) fn at(ref xs: [Int; 2], i: USize) -> Int {\n  var result = 0\n"
+        "@inline(never) fn at(ref xs: [Int; 2], i: USize, step: USize) -> Int {\n  var result = 0; var j = i\n"
         + access * 430 + "  result\n}\n"
-        "fn main() { let xs = [7, 9]; assert at(xs, 1usize) == 3870 }\n", encoding="utf-8")
+        "fn main() { let xs = [7, 9]; assert at(xs, 1usize, 0usize) == 3870 }\n", encoding="utf-8")
 
     def audit(**extra):
         settings = {**env, **extra}

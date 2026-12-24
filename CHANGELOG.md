@@ -1,5 +1,85 @@
 # Changelog
 
+## Alpha 1.2 · 1.2.3
+
+[Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).
+
+### Language, stdlib and safety
+
+- Added `std.rt.mem_last_diff` (`@realtime`-safe reverse diff intrinsic
+  across x86-64 AVX2/SSE2, AArch64 NEON, and WASM32 SIMD128) and safe
+  `Bytes.last_diff_suffix` (GAP-45).
+- Removed the 2,048-arm `PARSER_MAX_IF_CHAIN` cap and converted remaining
+  recursive `NK_EX_IF` spine walkers across the compiler to iterative
+  loops, verified to 4,096 arms under a 1 MiB stack across x86-64,
+  AArch64, and WASM32 (GAP-08).
+- Added immediately-invoked closures (`(fn(...) -> T { ... })()`,
+  `(fn(...) expr)()`, and `fn(...) -> T { ... }()`) with untyped
+  parameter inference (GAP-32), lexically scoped block-local `use`
+  imports (`pub use` rejected with `E0200`, GAP-39), and `const`-index /
+  tuple-field disjoint simultaneous call borrows (GAP-26).
+- Made `L2219` (`never_return`) allow-by-default (opt-in via `sweat lint`,
+  `@warn(never_return)`, or `sweat.json` `"lints": {"never_return": "warn"}`,
+  GAP-42).
+- Replaced table-based software AES S-box/rcon lookups in `std.pqc` and
+  `std.quic` with a straight-line, branchless, table-free 115-gate
+  Boyar-Peralta 16-way bitsliced implementation while preserving AES-NI
+  and ARMv8 AES dispatch (GAP-41).
+- Added safe `--forbid-unsafe` POSIX signal APIs in `std.proc`
+  (`sigaction_default`, `sigaction_ignore`, `sigaction_flag`,
+  `signal_pending`, `signal_take`, `sigaction_set`, and `SA_*` constants)
+  backed by on-demand `rt_sigreturn` and C-to-Sweat ABI trampolines on
+  Linux x86-64 and AArch64 (GAP-03).
+- Accelerated `std.kms` compositor hot paths with AVX2/SSE2/NEON row
+  blend and separable blur intrinsics, persistent lazy Linux futex worker
+  pool (`set_worker_threads`), zero-alloc reusable scratch buffers, and
+  clip-aware rounded blits (19×–63× speedups on 1042×1238 surfaces,
+  GAP-44).
+
+### Native x86-64 optimizer and layout
+
+- **Sound value-range & loop optimizations:** fixed `RangeScan` dead code
+  for overloaded byte indexing (`[0, 255]`), widened `residue_max` and
+  `RangeScan` to default zero-init locals, ternary `if`, `#s - k`
+  underflow, `i + 1` and counted-loop `+= 1` no-overflow proofs, `while`
+  positive-divisor/counter proofs activating the zero-`idiv` `(v + k) % i`
+  subtract shortcut, `opt_string_scan` `break`/`continue`/`0..(#s - k)`
+  bounds elision, and constant-stepped `by 2` pair-bounds fast loops with
+  exact checked odd tails.
+- **Byte-domain & byte-set SIMD:** added 2-byte adjacent `ByteDomain`
+  SSE2 reductions (`D_prev(s[i-1]) && D_cur(s[i])` and left-guarded
+  `D_cur(s[i]) && (i == 0 || D_prev(s[i-1]))`), `c in [...]` / `match`
+  byte-set membership vectorization, `i == 0` split early-exit SIMD byte
+  search, deduplicated RIP-relative `.rodata` `movdqu` byte-splat loads,
+  `start_is_zero` specialization, and proven-safe SIMD epilogue overflow
+  elision (8×–18× pure-compute speedups on word, capital, vowel, and
+  identifier scans).
+- **Hot-loop codegen & hot/cold BFS layout:** added direct SIB fixed-array
+  compound assignment (`arr[idx] += rhs`), dominated fixed-array
+  bounds-check CSE + direct 64-bit `imm32` stores, `R10` spill removal,
+  zero-copy `Copy` struct aliasing eliminating dead `xmm15` loop copies,
+  frameless tail-jump `match` dispatch, single-bit `test` peepholes,
+  block-tail `gen_cond_jcc`, and O(N) BFS call-graph user ordering +
+  wave-by-wave Page-0 startup emission (cutting large-binary `VmHWM` peak
+  RSS, e.g. `sawk` 600 KiB → 540 KiB, and `suite.swt` from 6 to 5 ELF
+  pages / -4 KiB RSS while keeping `examples/hello --strip` at 840 B
+  x86-64 and 792 B AArch64).
+
+### `packages/sweat-ui` VROOOM tiled CPU renderer
+
+- Added `sweat_ui.vrooom` (`cpu-vrooom-tiled`, documented in
+  `packages/sweat-ui/VROOOM_ARCHITECTURE.md`): a pure, zero-libc Sweat
+  tiled out-of-order CPU renderer inspired by Google VROOOM with bounded
+  command token slabs and intrusive `BinBlockPool` mid-frame draining,
+  configurable 32×32/64×64 8K super-tile scheduling with exclusive
+  per-tile ownership, top-down early-opaque occlusion, `FastClearPlane`,
+  L1-resident `SuperTileCache`, 128-bit content-addressed cross-frame
+  `ScreenTileCache`, and an adaptive futex-backed "join the party"
+  multicore worker pool — delivering 0-delta exact SHA-256 parity with
+  `cpu-reference`, 0 warm-frame allocations, 0 leaks, and 7× (1T cold) /
+  23× (4T cold) / 700×+ (4T cached incremental) speedups on 1280×720
+  layered UI dashboards.
+
 ## Alpha 1.2 · 1.2.2
 
 [Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).

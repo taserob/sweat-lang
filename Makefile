@@ -412,7 +412,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.2.2
+RELEASE_BASE = sweat-1.2.3
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256

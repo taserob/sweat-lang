@@ -7,6 +7,7 @@ reference explicitly instead of dropping or misreporting a frame.
 | Backend | Build | Draws | Presentation |
 |---|---|---|---|
 | CPU reference (`cpu-reference`) | default | quads (SDF, gradient, border, shadow), text, sprites, all clipped | none in-renderer; the host presents pixels (`UiApp.end_frame`) |
+| CPU VROOOM tiled (`cpu-vrooom-tiled`) | default (zero-libc) | quads (SDF, gradient, border, shadow), text (5x7 + TrueType), sprites, all clipped, 0-delta parity with `cpu-reference` | none in-renderer; renders into the live RGBA buffer with 32x32/64x64 super-tiles, early occlusion, `FastClearPlane`, `ScreenTileCache`, and zero-libc multicore workers (see `VROOOM_ARCHITECTURE.md`) |
 | Vulkan offscreen compute (`vulkan-offscreen-compute`) | `--features vulkan --link-c` | quads, glyph cells and sprites from one shelf-packed atlas, clipped per draw in painter order | **none — offscreen only.** Readback is a hand-off, never presentation (see below) |
 | EGL/GBM DMA-BUF (`egl-gbm-dmabuf`) | `--features dmabuf --link-c` | opaque pixel-aligned unstyled quads only, scissored | DMA-BUF frame export; the consumer imports it (see `wayland_present.swt`) |
 
@@ -198,9 +199,31 @@ discarded, and only its presentation acceptance is staled. Raw
 - `--link-c` builds (Vulkan/DMA-BUF) use the system loader and are not
   zero-libc. The default build stays zero-libc (no PT_INTERP).
 
+## CPU VROOOM tiled out-of-order backend (`cpu-vrooom-tiled`)
+
+`GpuRenderer.render_scene_vrooom` and `GpuRenderer.render_scene_vrooom_report`
+provide an opt-in, 100% pure zero-libc tiled CPU renderer modeled on VROOOM
+(see [VROOOM_ARCHITECTURE.md](VROOOM_ARCHITECTURE.md)):
+
+- **0-delta pixel parity**: Produces byte-identical output to `cpu-reference`
+  across mixed quad/gradient/border/shadow/text/sprite scenes, partial-tile
+  dimensions, `32×32` and `64×64` super-tiles, and `1..16` worker threads.
+- **Bounded allocation**: Reuses command slabs, pre-rasterized glyph slabs,
+  and a fixed-capacity 256-byte `BinBlockPool` (`VrooomConfig.max_bin_blocks`),
+  draining in-flight super-tiles mid-frame instead of growing unboundedly.
+- **Occlusion, fast-clear, & tile caching**: Culls occluded draws beneath
+  full-tile opaque quads, fills trivial tiles via `FastClearPlane`, rasterizes
+  non-trivial tiles in L1-resident scratch buffers, and skips unchanged tiles
+  across frames via 128-bit `ScreenTileCache` (invalidated automatically on
+  `resize`, `clear`, `forget_frame`, `set_font`, or non-VROOOM renders).
+- **Receipt & reporting parity**: Preserves the SWT-094 receipt guards while a
+  hand-off is pending and reports `backend: "cpu-vrooom-tiled"`,
+  `presented: false`, `handed_off: false`.
+
 ## Tests
 
 ```bash
+python3 tests/test_sweat_ui_vrooom.py --compiler ./build/sweat-stage2
 python3 tests/test_sweat_ui_render.py --compiler ./build/sweat-stage2
 python3 tests/test_sweat_ui.py --compiler ./build/sweat-stage2 --vulkan
 ```

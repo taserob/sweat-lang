@@ -756,6 +756,7 @@ stmt: let_line
     | CONTINUE term
     | ASSERT line_expr term
     | DEFER stmt
+    | local_import
     | line_expr_no_else_block assign_tail? term
     | red_braced_expr TYPESEMI?
     | bare_place assign_op red_braced_expr TYPESEMI?
@@ -794,6 +795,8 @@ bare_body: bare_stmt term
 
 term: SEMI
     | TYPESEMI SEMI?
+
+local_import: USE import_spec term
 
 let_line: LET pattern type_ann? EQ line_expr_no_else_block term
 let_closure: LET pattern type_ann? EQ closure_line term
@@ -887,6 +890,7 @@ closure_line: FN LPAR cparams? RPAR line_expr
 closure_block: FN LPAR cparams? RPAR closure_head block
 closure_head: effects ARROW type
             | ARROW type
+            | effects
             |
 cparams: cparam (COMMA cparam)* COMMA?
 cparam: (REF | INOUT)? IDENT (COLON type)?
@@ -1168,7 +1172,7 @@ post_op: LPAR args? RPAR
        | AS type
 
 atom: reduction_expr | path_seg
-    | if_expr | match_expr
+    | if_expr | match_expr | closure_block
     | AT REFLECT LPAR type RPAR
     | AT name_query
     | AT REFL_DUMP LPAR line_expr RPAR
@@ -1181,6 +1185,7 @@ atom: reduction_expr | path_seg
     | literal
     | LPAR RPAR
     | LPAR INOUT place RPAR
+    | LPAR closure_line RPAR
     | LPAR line_expr RPAR
     | LPAR line_expr COMMA line_expr (COMMA line_expr)* COMMA? RPAR
     | array_lit
@@ -1262,7 +1267,7 @@ args: arg (COMMA arg)* COMMA?
 arg: named_arg | positional_arg
 named_arg: field_name COLON arg_expr
 positional_arg: INOUT? arg_expr
-arg_expr: closure_block | closure_line | line_expr
+arg_expr: closure_line | line_expr
 
 pattern: or_pat
 or_pat: cons_pat (PIPE cons_pat)*
@@ -2189,7 +2194,7 @@ A view of a local or parameter cannot escape by return, storage in an older scop
 - `p.manhattan()` takes `ref self` with no keyword at the call. `(inout p).manhattan()` reborrows the mutable receiver as shared for this call.
 - `let r = ref xs` creates a local bound name. `r` dies at the end of the block, and `xs` cannot be moved or passed `inout` while `r` is live (`E1048`).
 
-A call may borrow distinct stored fields of a struct or tuple separately, including nested fields. For example, `panel.controls.refresh(inout panel.stats.count)` can take an exclusive receiver and a second exclusive argument. Fixed-array and `List` indexing can occur along the paths: `swap(inout xs[i].a, inout xs[i].b)` has a field difference even when both indices select the same element, and two distinct non-overflowing integer literal indices (such as `swap(inout xs[0], inout xs[1])`) prove disjointness. Non-literal indices never prove disjointness on their own. A whole value overlaps every child, and two uses of the same field overlap. The checker rejects uncertain paths through boxes, slices, custom indexing or computed properties. Overlapping shared and exclusive arguments, or overlapping exclusive arguments, produce `E1040`.
+A call may borrow distinct stored fields of a struct or tuple separately, including nested fields. For example, `panel.controls.refresh(inout panel.stats.count)` can take an exclusive receiver and a second exclusive argument. Fixed-array and `List` indexing can occur along the paths: `swap(inout xs[i].a, inout xs[i].b)` has a field difference even when both indices select the same element, and two distinct non-overflowing integer literal or non-negative `const` integer indices (such as `swap(inout xs[0], inout xs[1])` or `swap(inout xs[A], inout xs[B])`) prove disjointness. Runtime-variable indices never prove disjointness on their own. A whole value overlaps every child, and two uses of the same field overlap. The checker rejects uncertain paths through boxes, slices, custom indexing or computed properties. Overlapping shared and exclusive arguments, or overlapping exclusive arguments, produce `E1040`.
 
 The receiver and arguments are evaluated in source order. For a borrowed place, evaluate and record each index once and perform its initial bounds check at that point. A later argument may reallocate or replace an owner but cannot move it away. After evaluating all operands, form borrows in order against the current owners, rechecking bounds before accessing a recorded element. A structural `inout` place is made unique at this step. No interior address into a previous allocation can survive the intervening evaluation. Direct `dyn Trait` arguments follow the same rule. A by-value argument, including the input to a list operation whose callback expression is evaluated later, keeps the value observed at its own evaluation point.
 

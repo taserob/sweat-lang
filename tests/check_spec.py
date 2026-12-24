@@ -436,6 +436,19 @@ GRAMMAR_CASES = [
     ("global var typed init", "module m\nvar calls: Int = 0\nfn f() -> Int { calls }\n", True),
     ("global var pub", "module m\npub var calls: Int = 0\n", True),
     ("global var untyped rejected", "module m\nvar x = 1\n", False),
+    # GAP-32: immediately-invoked closures (parenthesized and direct braced).
+    ("iife paren braced", "module m\nfn f() -> Int {\n  let x = (fn(a: Int) -> Int { a + 1 })(5)\n  x\n}\n", True),
+    ("iife paren line", "module m\nfn f() -> Int {\n  let x = (fn(a: Int) a + 1)(5)\n  x\n}\n", True),
+    ("iife direct braced", "module m\nfn f() -> Int {\n  let x = fn(a: Int) -> Int { a + 1 }(5)\n  x\n}\n", True),
+    ("iife direct stmt", "module m\nfn f() io {\n  fn() io { println(\"hi\") }()\n}\n", True),
+    ("iife chained and postfix", "module m\nfn f() fails String -> Int {\n  let a = (fn() -> fn(Int) -> Int { fn(x: Int) -> Int { x + 1 } })()(5)\n  let b = (fn() fails String -> Int { a })()?\n  b\n}\n", True),
+    ("iife field projection", "module m\nfn f() -> Int {\n  fn() -> Pt { Pt(x: 3) }().x\n}\n", True),
+    # GAP-39: block-local `use` imports.
+    ("block local use path", "module m\nfn f() -> Int {\n  use std.math\n  math.min_i64(1, 2)\n}\n", True),
+    ("block local use alias semi", "module m\nfn f() -> Int {\n  if true { use std.math as m; m.min_i64(1, 2) } else { 0 }\n}\n", True),
+    ("block local use select", "module m\nfn f() -> Int {\n  if true {\n    use std.math (min_i64, max_i64 as mx)\n    min_i64(1, mx(2, 3))\n  } else { 0 }\n}\n", True),
+    ("block local pub use rejected", "module m\nfn f() {\n  pub use std.math\n}\n", False),
+    ("block local pub pkg use rejected", "module m\nfn f() {\n  pub(pkg) use std.math\n}\n", False),
 ]
 
 
@@ -1112,7 +1125,7 @@ def _compound_atom_kind(node):
         if kinds and kinds[0] is not None and all(k == kinds[0] for k in kinds):
             return kinds[0]
         return None
-    if node.data in ("if_expr", "match_expr", "short_if_expr", "short_match_expr"):
+    if node.data in ("if_expr", "match_expr", "closure_block", "short_if_expr", "short_match_expr", "short_closure_block"):
         return "bare"
     kids = [c for c in node.children if not isinstance(c, Token)]
     toks = [c for c in node.children if isinstance(c, Token)]
@@ -1332,6 +1345,30 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
     if node.data in ("postfix", "safe_postfix") and len(node.children) > 1:
         if _ends_with_red_colon(node.children[0], REDUCTION_NAMES):
             return 0
+        # Same-line braced continuation rule (`p_braced_next_line` in parser.swt):
+        # after an operand ending at `}`, `(` / `[` / `?` binds only on that
+        # closing brace's own line; `.` and `as` also bind across a newline.
+        _prev_toks = node_tokens(node.children[0])
+        for _op in node.children[1:]:
+            _op_toks = node_tokens(_op)
+            if _prev_toks and _op_toks and _prev_toks[-1].type == "RBRACE":
+                if _op_toks[0].line != _prev_toks[-1].end_line \
+                        and _op_toks[0].type not in ("DOT", "AS"):
+                    return 0
+            if _op_toks:
+                _prev_toks = _op_toks
+    if node.data in ("block", "fn_body"):
+        # A statement ending at `}` (without `;`) followed on the SAME line by
+        # a postfix continuation `(`, `[`, `.`, `?`, `as` is one continued
+        # expression statement, never two statements without a separator.
+        _stmts = [c for c in node.children if not isinstance(c, Token) and c.data == "stmt"]
+        for _ps, _ns in zip(_stmts, _stmts[1:]):
+            _pt = [t for t in node_tokens(_ps) if t.type != "SEMI"]
+            _nt = [t for t in node_tokens(_ns) if t.type != "SEMI"]
+            if _pt and _nt and _pt[-1].type == "RBRACE" \
+                    and _nt[0].line == _pt[-1].end_line \
+                    and _nt[0].type in ("LPAR", "LSQB", "DOT", "QMARK", "AS"):
+                return 0
     if node.data in ("or_expr", "and_expr", "cmp_expr", "range_expr", "bit_or",
                      "bit_xor", "bit_and", "shift", "add", "mul",
                      "safe_or_expr", "safe_and_expr", "safe_cmp_expr", "safe_range_expr",

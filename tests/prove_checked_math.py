@@ -310,12 +310,12 @@ def guard_backends():
             "x64_mov_ri64(inout a, inout x, RCX, set.mask) x64_bt_rr(inout a, inout x, RCX, RAX) x64_setcc(inout a, inout x, CC_B, RCX)",
             "x64_cmp_ri(inout a, inout x, RAX, to_i32(set.high - set.low + 1)) x64_setcc(inout a, inout x, CC_B, RAX)",
             "x64_movzx_r64_r8(inout a, inout x, RAX, RAX) x64_and_rr(inout a, inout x, RAX, RCX)",
-            # Stepped ranges, constant-step tight form.
+            # Stepped ranges, constant-step tight form (rotated: entry guard + latch compare).
             "step_node.val >= 1u64 && step_node.val <= 1073741824u64",
             "let t_exit_cc = if t_inc { if is_signed { CC_G } else { CC_A } } else if is_signed { CC_GE } else { CC_AE }",
             "let t_ovf_cc = if is_signed { CC_O } else { CC_B }",
-            "x64_add_ri(inout a, inout x, opt_reg_x64(for_rslot), to_i32(step_lit))",
-            "x64_add_ri(inout a, inout x, RAX, to_i32(step_lit))",
+            "x64_add_ri(inout a, inout x, opt_reg_x64(for_rslot), to_i32(step_lit)) x64_jcc(inout a, inout x, t_ovf_cc, t_done) t_end_hot.compare(inout a, inout x, opt_reg_x64(for_rslot)) x64_jcc(inout a, inout x, t_exit_cc ^ 1u32, t_cond)",
+            "x64_add_ri(inout a, inout x, RAX, to_i32(step_lit)) x64_jcc(inout a, inout x, t_ovf_cc, t_done) x64_mov_mr64(inout a, inout x, RBP, cur_slot, RAX) t_end_hot.compare(inout a, inout x, RAX) x64_jcc(inout a, inout x, t_exit_cc ^ 1u32, t_cond)",
             # Stepped ranges, generic remaining-span form.
             "x64_mov_mr64(inout a, inout x, RBP, step_slot, RAX) x64_cmp_ri(inout a, inout x, RAX, 0i32)",
             "emit_jcc_panic_kind(inout a, inout cg, CC_LE, PANIC_GENERIC)",
@@ -551,12 +551,16 @@ def decode_generic_step(payload, signed, inclusive):
 
 
 def decode_tight_step(payload, signed, inclusive, expected_step):
-    """Find add-imm/overflow-exit sequence; return cur register."""
+    """Find rotated add-imm/overflow-exit/latch-compare sequence; return cur register."""
     pat = (rb"(?:(?P<rex8>[\x48-\x4f])\x83(?P<mod8>[\x00-\xff])(?P<imm8>[\x00-\xff])"
            rb"|(?P<rex32>[\x48-\x4f])\x81(?P<mod32>[\x00-\xff])(?P<imm32>[\x00-\xff]{4})"
            rb"|(?P<rexacc>\x48)\x05(?P<immacc>[\x00-\xff]{4}))"
-           rb"(?P<ovf>[\x70\x72])(?P<ovfd>[\x00-\xff])\xeb[\x00-\xff]")
+           rb"(?P<ovf>[\x70\x72])(?P<ovfd>[\x00-\xff])"
+           rb"(?P<cmp_rex>[\x48-\x4f])\x39(?P<cmp_mod>[\x00-\xff])"
+           rb"(?P<back_cc>[\x70-\x7f])(?P<back_disp>[\x00-\xff])")
     expected_ovf = CC_O if signed else CC_B
+    exit_cc = _exit_cc(signed, inclusive)
+    back_cc = exit_cc ^ 1
     found = []
     for m in re.compile(pat, re.DOTALL).finditer(payload):
         if m.group("imm8") is not None:
@@ -576,17 +580,34 @@ def decode_tight_step(payload, signed, inclusive, expected_step):
         else:
             cur = 0  # RAX accumulator form: 48 05 id
             value = int.from_bytes(m.group("immacc"), "little", signed=True)
-        if value != expected_step or m.group("ovf")[0] != expected_ovf or m.group("ovfd")[0] != 2:
+        cmp_fields = _rr(m.group("cmp_rex")[0], m.group("cmp_mod")[0])
+        if cmp_fields is None or cmp_fields[1] != cur:
             continue
-        found.append(cur)
+        end = cmp_fields[0]
+        if (value != expected_step or m.group("ovf")[0] != expected_ovf
+                or m.group("ovfd")[0] != 5 or m.group("back_cc")[0] != back_cc):
+            continue
+        back_disp = int.from_bytes(m.group("back_disp"), "little", signed=True)
+        if back_disp >= 0:
+            continue
+        found.append((cur, end, m.end() + back_disp, m.end()))
     label = f"tight stepped advance signed={signed} inclusive={inclusive} step={expected_step}"
     if len(found) != 1:
         raise AssertionError(f"unexpected emitted {label}: {len(found)} coherent sequences")
-    cur = found[0]
+    cur, end, body_start, done_pos = found[0]
     heads = _head_matches(payload, cur)
     ends = {reg for reg, _ in heads}
-    if len(ends) != 1 or [cc for _, cc in heads] != [_exit_cc(signed, inclusive)]:
-        raise AssertionError(f"unexpected head conditions for {label}: {heads}")
+    if ends != {end} or [cc for _, cc in heads] != [exit_cc, back_cc]:
+        raise AssertionError(f"unexpected head/latch conditions for {label}: {heads}")
+    entry_rx = re.compile(rb"([\x48-\x4f])\x39([\x00-\xff])([\x70-\x7f])([\x00-\xff])")
+    entry_hits = []
+    for em in entry_rx.finditer(payload):
+        fields = _rr(em.group(1)[0], em.group(2)[0])
+        if fields == (end, cur) and em.group(3)[0] == exit_cc:
+            disp = int.from_bytes(em.group(4), "little", signed=True)
+            entry_hits.append((em.end(), em.end() + disp))
+    if entry_hits != [(body_start, done_pos)]:
+        raise AssertionError(f"unexpected entry/latch CFG targets for {label}: got={entry_hits} want=[({body_start}, {done_pos})]")
     return cur
 
 

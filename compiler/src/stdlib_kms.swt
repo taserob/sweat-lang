@@ -29,7 +29,9 @@ fn append_kms_display(inout a: Arena, inout b: ByteBuf) unsafe -> Unit {
    ========================================================================= */
 
 use std.rt (
-  addr_of, zeroed_bytes, syscall, heap_alloc, heap_free, str_ptr, str_len, copy_bytes, thread_spawn_raw, thread_join_raw,
+  addr_of, zeroed_bytes, syscall, heap_alloc, heap_free, str_ptr, str_len, copy_bytes, thread_spawn_raw, thread_spawn_sized_raw, thread_join_raw,
+  atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64, atomic_cas_i64, cpu_pause,
+  futex_wait_u32, futex_wake_u32, kms_blend_xrgb_row, kms_blend_argb_row, kms_blur_v_row, kms_blur_h_row,
   load_u8, store_u8, load_u32, store_u32, load_u64, store_u64,
   ptr_from_int, int_from_ptr, to_i32, to_int, to_u8, to_u16, to_u32, to_u64, to_usize
 )
@@ -268,6 +270,56 @@ pub struct KmsScreen {
   saved: KmsSavedCrtc
   /// This screen has changed the CRTC and close must restore it.
   restore_crtc: Bool
+  /// Persistent worker pool and reusable scratch buffers (owned; freed on close/Drop).
+  rt_state: RawPtr
+}
+
+/* ---- GAP-44 persistent worker pool & reusable scratch state (512 B) ---- */
+const KMS_RT_BYTES: USize = 512usize
+const KMS_RT_LOCK: USize = 0usize
+const KMS_RT_TARGET_THREADS: USize = 8usize
+const KMS_RT_SPAWNED_WORKERS: USize = 12usize
+const KMS_RT_ACTIVE_BANDS: USize = 16usize
+const KMS_RT_SHUTDOWN: USize = 24usize
+const KMS_RT_TOTAL_SPAWNS: USize = 32usize
+const KMS_RT_EPOCH: USize = 64usize
+const KMS_RT_DONE: USize = 128usize
+const KMS_RT_BLUR_A: USize = 192usize
+const KMS_RT_BLUR_A_CAP: USize = 200usize
+const KMS_RT_BLUR_B: USize = 208usize
+const KMS_RT_BLUR_B_CAP: USize = 216usize
+const KMS_RT_BLUR_ACC: USize = 224usize
+const KMS_RT_BLUR_ACC_CAP: USize = 232usize
+const KMS_RT_CORNER_SNAP: USize = 240usize
+const KMS_RT_CORNER_SNAP_CAP: USize = 248usize
+const KMS_RT_JOB_KIND: USize = 256usize
+const KMS_RT_JOB_P0: USize = 264usize
+const KMS_RT_JOB_P1: USize = 272usize
+const KMS_RT_JOB_P2: USize = 280usize
+const KMS_RT_JOB_U0: USize = 288usize
+const KMS_RT_JOB_U1: USize = 296usize
+const KMS_RT_JOB_U2: USize = 304usize
+const KMS_RT_JOB_U3: USize = 312usize
+const KMS_RT_JOB_U4: USize = 320usize
+const KMS_RT_JOB_U5: USize = 328usize
+const KMS_RT_JOB_U6: USize = 336usize
+const KMS_RT_JOB_U7: USize = 344usize
+const KMS_RT_HANDLES: USize = 384usize
+const KMS_MAX_THREADS: U32 = 16u32
+const KMS_DEFAULT_THREADS: U32 = 4u32
+const KMS_WORKER_STACK: USize = 262144usize
+const KMS_BLUR_TILE_W: I32 = 512i32
+const KMS_BLUR_TILE_BYTES: USize = 8192usize
+const KMS_JOB_BLIT: U64 = 1u64
+const KMS_JOB_BLUR_H: U64 = 2u64
+const KMS_JOB_BLUR_V: U64 = 3u64
+
+fn kms_max_int(a: Int, b: Int) -> Int {
+  if a > b { a } else { b }
+}
+
+fn kms_min_int(a: Int, b: Int) -> Int {
+  if a < b { a } else { b }
 }
 
 /* CRTC state captured before the first modeset (GETCRTC + bound connectors). */
@@ -1085,6 +1137,10 @@ fn kms_open_card(path: String) unsafe io fails IoError -> KmsScreen {
   let saved = kms_save_crtc(to_i32(fd), disp.crtc)
 
   let null_ptr = unsafe { ptr_from_int(0usize) }
+  let rt_st = heap_alloc(KMS_RT_BYTES)
+  if int_from_ptr(rt_st) != 0usize {
+    kms_zero(rt_st, KMS_RT_BYTES)
+  }
   var screen = KmsScreen(
     fd: to_i32(fd),
     card: path,
@@ -1116,7 +1172,8 @@ fn kms_open_card(path: String) unsafe io fails IoError -> KmsScreen {
     clip_x1: to_i32(disp.width),
     clip_y1: to_i32(disp.height),
     saved: saved,
-    restore_crtc: false
+    restore_crtc: false,
+    rt_state: rt_st
   )
   if kms_set_crtc_fb(screen, bufs[0usize].fb) < 0 {
     (inout screen).close()
@@ -1166,6 +1223,35 @@ fn kms_over_pixel(p: U32, d: U32, alpha: U32) -> U32 {
 }
 
 fn kms_blit_rows(dst: RawPtr, dst_stride: U32, src: RawPtr, src_off: USize, stride: U32, sw: U32, sh: U32, dx: I32, dy: I32, dw: I32, dh: I32, alpha: U32, premult: Bool, x0: I32, x1: I32, y0: I32, y1: I32) -> Unit {
+  /* 1:1 unscaled SIMD fast paths (no DDA math, bit-exact to scalar below). */
+  if sw == to_u32(dw) && sh == to_u32(dh) {
+    let count = to_usize(x1 - x0)
+    let sx_bytes = to_usize(x0 - dx) * 4usize
+    let dx_bytes = to_usize(x0) * 4usize
+    let src_base = unsafe { int_from_ptr(src) + src_off }
+    let dst_base = unsafe { int_from_ptr(dst) }
+    let sstride = to_usize(stride)
+    let dstride = to_usize(dst_stride)
+    var y = y0
+    if premult {
+      while y < y1 {
+        let sp = unsafe { ptr_from_int(src_base + to_usize(y - dy) * sstride + sx_bytes) }
+        let dp = unsafe { ptr_from_int(dst_base + to_usize(y) * dstride + dx_bytes) }
+        unsafe { kms_blend_argb_row(dp, sp, count, alpha) }
+        y += 1i32
+      }
+      return
+    }
+    if alpha < 255u32 {
+      while y < y1 {
+        let sp = unsafe { ptr_from_int(src_base + to_usize(y - dy) * sstride + sx_bytes) }
+        let dp = unsafe { ptr_from_int(dst_base + to_usize(y) * dstride + dx_bytes) }
+        unsafe { kms_blend_xrgb_row(dp, sp, count, alpha) }
+        y += 1i32
+      }
+      return
+    }
+  }
   let ia = 255u32 - alpha
   let width = to_usize(dw)
   let start = to_usize(x0 - dx) * to_usize(sw)
@@ -1249,112 +1335,497 @@ fn kms_rounded_cov(px: I32, py: I32, cx: I32, cy: I32, r: I32) -> U32 {
   to_u32(cov)
 }
 
-/* One horizontal box pass (width 2r+1) over a tight region buffer.
-   pref is scratch for three prefix-sum rows of (in_width + 1) U64.
-   Windows truncate at the input domain edges and divide by the
-   actual sample count, so constant regions stay exactly constant. */
-fn kms_blur_h(src: RawPtr, dst: RawPtr, buf_w: I32, ex0: I32, ey0: I32, inx0: I32, inx1: I32, y0: I32, y1: I32, outx0: I32, outx1: I32, r: I32, pref: RawPtr) -> Unit {
-  let w = inx1 - inx0
-  let stride1 = to_usize(w + 1i32)
+/* Exact fixed-point reciprocal for floor((sum + cnt/2) / cnt) over all
+   cnt in 1..=4,194,304 and sum in 0..=255*cnt (shift 54, verified 0 diffs). */
+fn kms_blur_recip54(cnt: U64) -> U64 {
+  ((1u64 << 54u64) + cnt - 1u64) / cnt
+}
+
+/* Pack 32-bit reciprocal inv (shift 32, exact for cnt in 2..=4095) and half. */
+fn kms_blur_inv_half32(cnt: U64) -> U64 {
+  let inv = ((1u64 << 32u64) + cnt - 1u64) / cnt
+  let half = cnt / 2u64
+  (inv & 0xffffffffu64) | (half << 32u64)
+}
+
+/* One horizontal box pass (width 2r+1) over rows [y0, y1) using a zero-alloc
+   sliding window + exact S=54 reciprocal multiply-shift on interior runs.
+   Windows truncate at [inx0, inx1) and divide by exact sample count. */
+fn kms_blur_h_rows(src: RawPtr, dst: RawPtr, buf_w: I32, ex0: I32, ey0: I32, inx0: I32, inx1: I32, y0: I32, y1: I32, outx0: I32, outx1: I32, r: I32) -> Unit {
+  if outx0 >= outx1 || y0 >= y1 { return }
+  let ri = to_int(r)
+  let inx0_i = to_int(inx0)
+  let inx1_i = to_int(inx1)
+  let mid0_i = kms_max_int(to_int(outx0) + 1, inx0_i + ri + 1)
+  let mid1_i = kms_min_int(to_int(outx1), inx1_i - ri)
+  let has_mid = mid0_i < mid1_i
+  let left_end = if has_mid { to_i32(mid0_i) } else { outx1 }
+  let mid1 = to_i32(mid1_i)
+  let full_cnt = to_u64(2 * ri + 1)
+  let full_inv = kms_blur_recip54(full_cnt)
+  let full_bias = (full_cnt / 2u64) * full_inv
+  let use_h_simd = full_cnt >= 2u64 && full_cnt <= 4095u64
+  let full_ih32 = if use_h_simd { kms_blur_inv_half32(full_cnt) } else { 0u64 }
+  let src_base = unsafe { int_from_ptr(src) }
+  let dst_base = unsafe { int_from_ptr(dst) }
+  let init_lo = to_i32(kms_max_int(to_int(outx0) - ri, inx0_i))
+  let init_hi = to_i32(kms_min_int(to_int(outx0) + ri, inx1_i - 1))
+  let init_cnt = to_u64(init_hi - init_lo + 1i32)
+  let init_inv = kms_blur_recip54(init_cnt)
+  let init_bias = (init_cnt / 2u64) * init_inv
+  let bw = to_usize(buf_w)
   var y = y0
   while y < y1 {
-    let row_off = to_usize(y - ey0) * to_usize(buf_w)
-    var sr: U64 = 0u64
-    var sg: U64 = 0u64
-    var sb: U64 = 0u64
-    unsafe {
-      store_u64(pref, 0usize, 0u64)
-      store_u64(pref, stride1 * 8usize, 0u64)
-      store_u64(pref, stride1 * 16usize, 0u64)
+    let row_base = to_usize(y - ey0) * bw
+    var sr: U32 = 0u32
+    var sg: U32 = 0u32
+    var sb: U32 = 0u32
+    var u = init_lo
+    while u <= init_hi {
+      let pix = unsafe { load_u32(src, (row_base + to_usize(u - ex0)) * 4usize) }
+      sr = sr + ((pix >> 16u32) & 255u32)
+      sg = sg + ((pix >> 8u32) & 255u32)
+      sb = sb + (pix & 255u32)
+      u += 1i32
     }
-    var i: I32 = 0i32
-    while i < w {
-      let pix = unsafe { load_u32(src, (row_off + to_usize(inx0 - ex0) + to_usize(i)) * 4usize) }
-      sr = sr + to_u64((pix >> 16u32) & 255u32)
-      sg = sg + to_u64((pix >> 8u32) & 255u32)
-      sb = sb + to_u64(pix & 255u32)
-      unsafe {
-        store_u64(pref, to_usize(i + 1i32) * 8usize, sr)
-        store_u64(pref, (stride1 + to_usize(i + 1i32)) * 8usize, sg)
-        store_u64(pref, (stride1 * 2usize + to_usize(i + 1i32)) * 8usize, sb)
+    var lo = init_lo
+    var hi = init_hi
+    let r0 = to_u32((to_u64(sr) * init_inv + init_bias) >> 54u64)
+    let g0 = to_u32((to_u64(sg) * init_inv + init_bias) >> 54u64)
+    let b0 = to_u32((to_u64(sb) * init_inv + init_bias) >> 54u64)
+    unsafe { store_u32(dst, (row_base + to_usize(outx0 - ex0)) * 4usize, 0xff000000u32 | (r0 << 16u32) | (g0 << 8u32) | b0) }
+
+    /* Left border (or entire row if no constant-width interior exists) */
+    var x = outx0 + 1i32
+    while x < left_end {
+      let add_i = to_int(x) + ri
+      if add_i < inx1_i {
+        hi += 1i32
+        let pix = unsafe { load_u32(src, (row_base + to_usize(hi - ex0)) * 4usize) }
+        sr = sr + ((pix >> 16u32) & 255u32)
+        sg = sg + ((pix >> 8u32) & 255u32)
+        sb = sb + (pix & 255u32)
       }
-      i += 1i32
-    }
-    var x = outx0
-    while x < outx1 {
-      var lo = x - r
-      if lo < inx0 { lo = inx0 }
-      var hi = x + r
-      if hi > inx1 - 1i32 { hi = inx1 - 1i32 }
-      let loi = lo - inx0
-      let hii = hi - inx0 + 1i32
-      let cnt = to_u64(hii - loi)
+      let sub_i = to_int(x) - ri - 1
+      if sub_i >= inx0_i {
+        let pix = unsafe { load_u32(src, (row_base + to_usize(lo - ex0)) * 4usize) }
+        sr = sr - ((pix >> 16u32) & 255u32)
+        sg = sg - ((pix >> 8u32) & 255u32)
+        sb = sb - (pix & 255u32)
+        lo += 1i32
+      }
+      let cnt = to_u64(hi - lo + 1i32)
       let half = cnt / 2u64
-      let pr = unsafe { load_u64(pref, to_usize(hii) * 8usize) - load_u64(pref, to_usize(loi) * 8usize) }
-      let pg = unsafe { load_u64(pref, (stride1 + to_usize(hii)) * 8usize) - load_u64(pref, (stride1 + to_usize(loi)) * 8usize) }
-      let pb = unsafe { load_u64(pref, (stride1 * 2usize + to_usize(hii)) * 8usize) - load_u64(pref, (stride1 * 2usize + to_usize(loi)) * 8usize) }
-      let rr = to_u32((pr + half) / cnt)
-      let gg = to_u32((pg + half) / cnt)
-      let bb = to_u32((pb + half) / cnt)
-      let off = (row_off + to_usize(x - ex0)) * 4usize
-      unsafe { store_u32(dst, off, 0xff000000u32 | (rr << 16u32) | (gg << 8u32) | bb) }
+      let rr = to_u32((to_u64(sr) + half) / cnt)
+      let gg = to_u32((to_u64(sg) + half) / cnt)
+      let bb = to_u32((to_u64(sb) + half) / cnt)
+      unsafe { store_u32(dst, (row_base + to_usize(x - ex0)) * 4usize, 0xff000000u32 | (rr << 16u32) | (gg << 8u32) | bb) }
       x += 1i32
+    }
+
+    /* Interior: constant cnt = 2r+1, zero divisions, zero branches (SIMD fast path for cnt <= 4095) */
+    if has_mid {
+      if use_h_simd {
+        var sums: [U32; 4] = [sb, sg, sr, 0u32]
+        let sums_p = unsafe { addr_of(sums[0usize]) }
+        let add_p = unsafe { ptr_from_int(src_base + (row_base + to_usize(x + r - ex0)) * 4usize) }
+        let sub_p = unsafe { ptr_from_int(src_base + (row_base + to_usize(x - r - 1i32 - ex0)) * 4usize) }
+        let dst_p = unsafe { ptr_from_int(dst_base + (row_base + to_usize(x - ex0)) * 4usize) }
+        let mid_n = to_usize(mid1 - x)
+        unsafe { kms_blur_h_row(sums_p, add_p, sub_p, dst_p, mid_n, full_ih32) }
+        sb = sums[0usize]
+        sg = sums[1usize]
+        sr = sums[2usize]
+        x = mid1
+      } else {
+        var add_off = (row_base + to_usize(x + r - ex0)) * 4usize
+        var sub_off = (row_base + to_usize(x - r - 1i32 - ex0)) * 4usize
+        var dst_off = (row_base + to_usize(x - ex0)) * 4usize
+        while x < mid1 {
+          let ap = unsafe { load_u32(src, add_off) }
+          let sp = unsafe { load_u32(src, sub_off) }
+          sr = sr + ((ap >> 16u32) & 255u32) - ((sp >> 16u32) & 255u32)
+          sg = sg + ((ap >> 8u32) & 255u32) - ((sp >> 8u32) & 255u32)
+          sb = sb + (ap & 255u32) - (sp & 255u32)
+          let rr = to_u32((to_u64(sr) * full_inv + full_bias) >> 54u64)
+          let gg = to_u32((to_u64(sg) * full_inv + full_bias) >> 54u64)
+          let bb = to_u32((to_u64(sb) * full_inv + full_bias) >> 54u64)
+          unsafe { store_u32(dst, dst_off, 0xff000000u32 | (rr << 16u32) | (gg << 8u32) | bb) }
+          add_off += 4usize
+          sub_off += 4usize
+          dst_off += 4usize
+          x += 1i32
+        }
+      }
+      lo = mid1 - 1i32 - r
+      hi = mid1 - 1i32 + r
+      /* Right border */
+      while x < outx1 {
+        let add_i = to_int(x) + ri
+        if add_i < inx1_i {
+          hi += 1i32
+          let pix = unsafe { load_u32(src, (row_base + to_usize(hi - ex0)) * 4usize) }
+          sr = sr + ((pix >> 16u32) & 255u32)
+          sg = sg + ((pix >> 8u32) & 255u32)
+          sb = sb + (pix & 255u32)
+        }
+        let sub_i = to_int(x) - ri - 1
+        if sub_i >= inx0_i {
+          let pix = unsafe { load_u32(src, (row_base + to_usize(lo - ex0)) * 4usize) }
+          sr = sr - ((pix >> 16u32) & 255u32)
+          sg = sg - ((pix >> 8u32) & 255u32)
+          sb = sb - (pix & 255u32)
+          lo += 1i32
+        }
+        let cnt = to_u64(hi - lo + 1i32)
+        let half = cnt / 2u64
+        let rr = to_u32((to_u64(sr) + half) / cnt)
+        let gg = to_u32((to_u64(sg) + half) / cnt)
+        let bb = to_u32((to_u64(sb) + half) / cnt)
+        unsafe { store_u32(dst, (row_base + to_usize(x - ex0)) * 4usize, 0xff000000u32 | (rr << 16u32) | (gg << 8u32) | bb) }
+        x += 1i32
+      }
     }
     y += 1i32
   }
 }
 
-/* One vertical box pass (width 2r+1); same window and rounding rules
-   as kms_blur_h, transposed. */
-fn kms_blur_v(src: RawPtr, dst: RawPtr, buf_w: I32, ex0: I32, ey0: I32, iny0: I32, iny1: I32, x0: I32, x1: I32, outy0: I32, outy1: I32, r: I32, pref: RawPtr) -> Unit {
-  let h = iny1 - iny0
-  let stride1 = to_usize(h + 1i32)
-  var x = x0
-  while x < x1 {
-    let col = to_usize(x - ex0)
-    var sr: U64 = 0u64
-    var sg: U64 = 0u64
-    var sb: U64 = 0u64
+/* Fallback vertical row step when cnt == 1 or cnt > 4095 (exact S=54 recip). */
+fn kms_blur_v_row_wide(acc: RawPtr, add_row: RawPtr, sub_row: RawPtr, dst_row: RawPtr, count: USize, cnt: U64) -> Unit {
+  let inv = kms_blur_recip54(cnt)
+  let bias = (cnt / 2u64) * inv
+  let has_add = unsafe { int_from_ptr(add_row) != 0usize }
+  let has_sub = unsafe { int_from_ptr(sub_row) != 0usize }
+  let has_dst = unsafe { int_from_ptr(dst_row) != 0usize }
+  var i: USize = 0usize
+  while i < count {
+    let aoff = i * 16usize
+    let poff = i * 4usize
+    var sb = unsafe { load_u32(acc, aoff) }
+    var sg = unsafe { load_u32(acc, aoff + 4usize) }
+    var sr = unsafe { load_u32(acc, aoff + 8usize) }
+    if has_add {
+      let ap = unsafe { load_u32(add_row, poff) }
+      sb = sb + (ap & 255u32)
+      sg = sg + ((ap >> 8u32) & 255u32)
+      sr = sr + ((ap >> 16u32) & 255u32)
+    }
+    if has_sub {
+      let sp = unsafe { load_u32(sub_row, poff) }
+      sb = sb - (sp & 255u32)
+      sg = sg - ((sp >> 8u32) & 255u32)
+      sr = sr - ((sp >> 16u32) & 255u32)
+    }
     unsafe {
-      store_u64(pref, 0usize, 0u64)
-      store_u64(pref, stride1 * 8usize, 0u64)
-      store_u64(pref, stride1 * 16usize, 0u64)
+      store_u32(acc, aoff, sb)
+      store_u32(acc, aoff + 4usize, sg)
+      store_u32(acc, aoff + 8usize, sr)
     }
-    var i: I32 = 0i32
-    while i < h {
-      let pix = unsafe { load_u32(src, (to_usize(iny0 - ey0 + i) * to_usize(buf_w) + col) * 4usize) }
-      sr = sr + to_u64((pix >> 16u32) & 255u32)
-      sg = sg + to_u64((pix >> 8u32) & 255u32)
-      sb = sb + to_u64(pix & 255u32)
-      unsafe {
-        store_u64(pref, to_usize(i + 1i32) * 8usize, sr)
-        store_u64(pref, (stride1 + to_usize(i + 1i32)) * 8usize, sg)
-        store_u64(pref, (stride1 * 2usize + to_usize(i + 1i32)) * 8usize, sb)
-      }
-      i += 1i32
+    if has_dst {
+      let bb = to_u32((to_u64(sb) * inv + bias) >> 54u64)
+      let gg = to_u32((to_u64(sg) * inv + bias) >> 54u64)
+      let rr = to_u32((to_u64(sr) * inv + bias) >> 54u64)
+      unsafe { store_u32(dst_row, poff, 0xff000000u32 | (rr << 16u32) | (gg << 8u32) | bb) }
     }
-    var y = outy0
+    i += 1usize
+  }
+}
+
+/* One vertical box pass (width 2r+1) over columns [x0, x1): row-major L1-tiled
+   sweep using a contiguous 512-pixel (8 KiB) interleaved 4xU32 accumulator and
+   SIMD kms_blur_v_row for all cnt in 2..=4095 (exact S=54 fallback otherwise). */
+fn kms_blur_v_cols(src: RawPtr, dst: RawPtr, buf_w: I32, ex0: I32, ey0: I32, iny0: I32, iny1: I32, x0: I32, x1: I32, outy0: I32, outy1: I32, r: I32, acc: RawPtr) -> Unit {
+  if x0 >= x1 || outy0 >= outy1 { return }
+  let ri = to_int(r)
+  let iny0_i = to_int(iny0)
+  let iny1_i = to_int(iny1)
+  let init_lo = to_i32(kms_max_int(to_int(outy0) - ri, iny0_i))
+  let init_hi = to_i32(kms_min_int(to_int(outy0) + ri, iny1_i - 1))
+  let row_bytes = to_usize(buf_w) * 4usize
+  let src_base = unsafe { int_from_ptr(src) }
+  let dst_base = unsafe { int_from_ptr(dst) }
+  let null_p = unsafe { ptr_from_int(0usize) }
+
+  var tx0 = x0
+  while tx0 < x1 {
+    var tx1 = tx0 + KMS_BLUR_TILE_W
+    if tx1 > x1 { tx1 = x1 }
+    let tw = to_usize(tx1 - tx0)
+    let x_bytes = to_usize(tx0 - ex0) * 4usize
+    unsafe { kms_zero(acc, tw * 16usize) }
+
+    /* Accumulate initial window [init_lo ..= init_hi] */
+    var u = init_lo
+    while u <= init_hi {
+      let sp = unsafe { ptr_from_int(src_base + to_usize(u - ey0) * row_bytes + x_bytes) }
+      unsafe { kms_blur_v_row(acc, sp, null_p, null_p, tw, 0u64) }
+      u += 1i32
+    }
+    var lo = init_lo
+    var hi = init_hi
+    let cnt0 = to_u64(hi - lo + 1i32)
+    let dp0 = unsafe { ptr_from_int(dst_base + to_usize(outy0 - ey0) * row_bytes + x_bytes) }
+    if cnt0 >= 2u64 && cnt0 <= 4095u64 {
+      unsafe { kms_blur_v_row(acc, null_p, null_p, dp0, tw, kms_blur_inv_half32(cnt0)) }
+    } else {
+      kms_blur_v_row_wide(acc, null_p, null_p, dp0, tw, cnt0)
+    }
+
+    /* Sweep remaining output rows top-to-bottom */
+    var y = outy0 + 1i32
     while y < outy1 {
-      var lo = y - r
-      if lo < iny0 { lo = iny0 }
-      var hi = y + r
-      if hi > iny1 - 1i32 { hi = iny1 - 1i32 }
-      let loi = lo - iny0
-      let hii = hi - iny0 + 1i32
-      let cnt = to_u64(hii - loi)
-      let half = cnt / 2u64
-      let pr = unsafe { load_u64(pref, to_usize(hii) * 8usize) - load_u64(pref, to_usize(loi) * 8usize) }
-      let pg = unsafe { load_u64(pref, (stride1 + to_usize(hii)) * 8usize) - load_u64(pref, (stride1 + to_usize(loi)) * 8usize) }
-      let pb = unsafe { load_u64(pref, (stride1 * 2usize + to_usize(hii)) * 8usize) - load_u64(pref, (stride1 * 2usize + to_usize(loi)) * 8usize) }
-      let rr = to_u32((pr + half) / cnt)
-      let gg = to_u32((pg + half) / cnt)
-      let bb = to_u32((pb + half) / cnt)
-      let off = (to_usize(y - ey0) * to_usize(buf_w) + col) * 4usize
-      unsafe { store_u32(dst, off, 0xff000000u32 | (rr << 16u32) | (gg << 8u32) | bb) }
+      var add_p = null_p
+      if to_int(y) + ri < iny1_i {
+        hi += 1i32
+        let ap = unsafe { ptr_from_int(src_base + to_usize(hi - ey0) * row_bytes + x_bytes) }
+        add_p = ap
+      }
+      var sub_p = null_p
+      if to_int(y) - ri - 1 >= iny0_i {
+        let sp = unsafe { ptr_from_int(src_base + to_usize(lo - ey0) * row_bytes + x_bytes) }
+        sub_p = sp
+        lo += 1i32
+      }
+      let cnt = to_u64(hi - lo + 1i32)
+      let dp = unsafe { ptr_from_int(dst_base + to_usize(y - ey0) * row_bytes + x_bytes) }
+      if cnt >= 2u64 && cnt <= 4095u64 {
+        unsafe { kms_blur_v_row(acc, add_p, sub_p, dp, tw, kms_blur_inv_half32(cnt)) }
+      } else {
+        kms_blur_v_row_wide(acc, add_p, sub_p, dp, tw, cnt)
+      }
       y += 1i32
     }
-    x += 1i32
+    tx0 = tx1
   }
+}
+
+/* ---- GAP-44 persistent futex worker pool helpers ---- */
+
+fn kms_worker_exec(st: RawPtr, wid: U32, active_bands: U32) -> Unit {
+  if wid >= active_bands { return }
+  let kind = unsafe { load_u64(st, KMS_RT_JOB_KIND) }
+  let nb = to_i32(active_bands)
+  let wi = to_i32(wid)
+  if kind == KMS_JOB_BLIT {
+    let dst = unsafe { ptr_from_int(to_usize(load_u64(st, KMS_RT_JOB_P0))) }
+    let src = unsafe { ptr_from_int(to_usize(load_u64(st, KMS_RT_JOB_P1))) }
+    let src_off = unsafe { to_usize(load_u64(st, KMS_RT_JOB_P2)) }
+    let dst_stride = unsafe { load_u32(st, KMS_RT_JOB_U0) }
+    let stride = unsafe { load_u32(st, KMS_RT_JOB_U0 + 4usize) }
+    let sw = unsafe { load_u32(st, KMS_RT_JOB_U1) }
+    let sh = unsafe { load_u32(st, KMS_RT_JOB_U1 + 4usize) }
+    let dx = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U2)) }
+    let dy = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U2 + 4usize)) }
+    let dw = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U3)) }
+    let dh = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U3 + 4usize)) }
+    let alpha = unsafe { load_u32(st, KMS_RT_JOB_U4) }
+    let premult = unsafe { load_u32(st, KMS_RT_JOB_U4 + 4usize) != 0u32 }
+    let x0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U5)) }
+    let x1 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U5 + 4usize)) }
+    let y0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U6)) }
+    let y1 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U6 + 4usize)) }
+    let step = (y1 - y0) / nb
+    let by0 = y0 + wi * step
+    let by1 = if wi + 1i32 == nb { y1 } else { by0 + step }
+    kms_blit_rows(dst, dst_stride, src, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult, x0, x1, by0, by1)
+  } else if kind == KMS_JOB_BLUR_H {
+    let src = unsafe { ptr_from_int(to_usize(load_u64(st, KMS_RT_JOB_P0))) }
+    let dst = unsafe { ptr_from_int(to_usize(load_u64(st, KMS_RT_JOB_P1))) }
+    let buf_w = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U0)) }
+    let ex0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U0 + 4usize)) }
+    let ey0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U1)) }
+    let inx0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U1 + 4usize)) }
+    let inx1 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U2)) }
+    let outx0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U2 + 4usize)) }
+    let outx1 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U3)) }
+    let r = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U3 + 4usize)) }
+    let y0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U4)) }
+    let y1 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U4 + 4usize)) }
+    let step = (y1 - y0) / nb
+    let by0 = y0 + wi * step
+    let by1 = if wi + 1i32 == nb { y1 } else { by0 + step }
+    kms_blur_h_rows(src, dst, buf_w, ex0, ey0, inx0, inx1, by0, by1, outx0, outx1, r)
+  } else if kind == KMS_JOB_BLUR_V {
+    let src = unsafe { ptr_from_int(to_usize(load_u64(st, KMS_RT_JOB_P0))) }
+    let dst = unsafe { ptr_from_int(to_usize(load_u64(st, KMS_RT_JOB_P1))) }
+    let acc_base = unsafe { to_usize(load_u64(st, KMS_RT_JOB_P2)) }
+    let buf_w = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U0)) }
+    let ex0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U0 + 4usize)) }
+    let ey0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U1)) }
+    let iny0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U1 + 4usize)) }
+    let iny1 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U2)) }
+    let outy0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U2 + 4usize)) }
+    let outy1 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U3)) }
+    let r = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U3 + 4usize)) }
+    let x0 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U4)) }
+    let x1 = unsafe { to_i32(load_u32(st, KMS_RT_JOB_U4 + 4usize)) }
+    let step = (x1 - x0) / nb
+    let bx0 = x0 + wi * step
+    let bx1 = if wi + 1i32 == nb { x1 } else { bx0 + step }
+    let acc = unsafe { ptr_from_int(acc_base + to_usize(wid) * KMS_BLUR_TILE_BYTES) }
+    kms_blur_v_cols(src, dst, buf_w, ex0, ey0, iny0, iny1, bx0, bx1, outy0, outy1, r, acc)
+  }
+}
+
+fn kms_worker_loop(st: RawPtr, wid: U32, start_epoch: Int) -> Int {
+  let epoch_ptr = unsafe { ptr_off(st, KMS_RT_EPOCH) }
+  let done_ptr = unsafe { ptr_off(st, KMS_RT_DONE) }
+  let shut_ptr = unsafe { ptr_off(st, KMS_RT_SHUTDOWN) }
+  var seen = start_epoch
+  loop {
+    var cur = unsafe { atomic_load_i64(epoch_ptr) }
+    while cur == seen {
+      let shut0 = unsafe { atomic_load_i64(shut_ptr) }
+      if shut0 != 0 {
+        return 0
+      }
+      unsafe { futex_wait_u32(epoch_ptr, to_u32(seen)) }
+      let next_cur = unsafe { atomic_load_i64(epoch_ptr) }
+      cur = next_cur
+    }
+    seen = cur
+    let shut1 = unsafe { atomic_load_i64(shut_ptr) }
+    if shut1 != 0 {
+      return 0
+    }
+    let active = unsafe { load_u32(st, KMS_RT_ACTIVE_BANDS) }
+    let spawned = unsafe { load_u32(st, KMS_RT_SPAWNED_WORKERS) }
+    if wid + 1u32 < active {
+      kms_worker_exec(st, wid, active)
+    }
+    let prev = unsafe { atomic_fetch_add_i64(done_ptr, 1) }
+    if to_u32(prev + 1) == spawned {
+      unsafe { futex_wake_u32(done_ptr, 1u32) }
+    }
+  }
+  0
+}
+
+/* Desired total thread count (1..=16; 0 -> auto 4). */
+fn kms_pool_desired_total(st: RawPtr) unsafe -> U32 {
+  let cfg = load_u32(st, KMS_RT_TARGET_THREADS)
+  if cfg == 0u32 { return KMS_DEFAULT_THREADS }
+  if cfg > KMS_MAX_THREADS { return KMS_MAX_THREADS }
+  cfg
+}
+
+/* Caller MUST hold KMS_RT_LOCK. Lazily spawns background workers up to desired - 1.
+   Returns actual live background worker count (may be < desired - 1 on spawn error). */
+fn kms_pool_ensure_workers_locked(st: RawPtr) unsafe -> U32 {
+  let want_total = kms_pool_desired_total(st)
+  if want_total <= 1u32 { return 0u32 }
+  let want_bg = want_total - 1u32
+  var cur_bg = load_u32(st, KMS_RT_SPAWNED_WORKERS)
+  if cur_bg >= want_bg { return cur_bg }
+  let epoch_ptr = ptr_off(st, KMS_RT_EPOCH)
+  let cur_ep = atomic_load_i64(epoch_ptr)
+  atomic_store_i64(ptr_off(st, KMS_RT_SHUTDOWN), 0)
+  while cur_bg < want_bg {
+    let st_c = st
+    let wid_c = cur_bg
+    let ep_c = cur_ep
+    let body = fn() -> Int { kms_worker_loop(st_c, wid_c, ep_c) }
+    let h = thread_spawn_sized_raw(body, KMS_WORKER_STACK)
+    if int_from_ptr(h) == 0usize {
+      break
+    }
+    store_u64(st, KMS_RT_HANDLES + to_usize(cur_bg) * 8usize, to_u64(int_from_ptr(h)))
+    cur_bg += 1u32
+    store_u32(st, KMS_RT_SPAWNED_WORKERS, cur_bg)
+    let ts = load_u64(st, KMS_RT_TOTAL_SPAWNS)
+    store_u64(st, KMS_RT_TOTAL_SPAWNS, ts + 1u64)
+  }
+  cur_bg
+}
+
+/* Caller MUST hold KMS_RT_LOCK. Cleanly shuts down and joins all live workers. */
+fn kms_pool_stop_locked(st: RawPtr) unsafe -> Unit {
+  let spawned = load_u32(st, KMS_RT_SPAWNED_WORKERS)
+  if spawned == 0u32 { return }
+  let epoch_ptr = ptr_off(st, KMS_RT_EPOCH)
+  let shut_ptr = ptr_off(st, KMS_RT_SHUTDOWN)
+  atomic_store_i64(shut_ptr, 1)
+  let next_ep = atomic_load_i64(epoch_ptr) + 1
+  atomic_store_i64(epoch_ptr, next_ep)
+  futex_wake_u32(epoch_ptr, 2147483647u32)
+  var i: U32 = 0u32
+  while i < spawned {
+    let h_raw = load_u64(st, KMS_RT_HANDLES + to_usize(i) * 8usize)
+    if h_raw != 0u64 {
+      let _ = thread_join_raw(ptr_from_int(to_usize(h_raw)))
+      store_u64(st, KMS_RT_HANDLES + to_usize(i) * 8usize, 0u64)
+    }
+    i += 1u32
+  }
+  store_u32(st, KMS_RT_SPAWNED_WORKERS, 0u32)
+  atomic_store_i64(shut_ptr, 0)
+}
+
+/* Caller MUST hold KMS_RT_LOCK and have written all KMS_RT_JOB_* fields.
+   Dispatches across spawned workers + calling thread, then waits until ALL
+   spawned workers finish. */
+fn kms_pool_dispatch_locked(st: RawPtr, span: I32) unsafe -> Unit {
+  let spawned = kms_pool_ensure_workers_locked(st)
+  var bands = to_i32(spawned + 1u32)
+  if span < bands { bands = span }
+  if bands <= 1i32 || spawned == 0u32 {
+    kms_worker_exec(st, 0u32, 1u32)
+    return
+  }
+  let nb = to_u32(bands)
+  store_u32(st, KMS_RT_ACTIVE_BANDS, nb)
+  let epoch_ptr = ptr_off(st, KMS_RT_EPOCH)
+  let done_ptr = ptr_off(st, KMS_RT_DONE)
+  atomic_store_i64(done_ptr, 0)
+  let next_ep = atomic_load_i64(epoch_ptr) + 1
+  atomic_store_i64(epoch_ptr, next_ep)
+  futex_wake_u32(epoch_ptr, 2147483647u32)
+  /* Calling thread runs the final band (wid = nb - 1) */
+  kms_worker_exec(st, nb - 1u32, nb)
+  /* Wait until every spawned worker has checked in for this epoch */
+  var done = atomic_load_i64(done_ptr)
+  while to_u32(done) < spawned {
+    futex_wait_u32(done_ptr, to_u32(done))
+    done = atomic_load_i64(done_ptr)
+  }
+}
+
+/* Grow-on-demand reusable scratch buffer on rt_state. Caller holds KMS_RT_LOCK. */
+fn kms_rt_ensure_buf(st: RawPtr, ptr_off_b: USize, cap_off_b: USize, need: USize) unsafe -> RawPtr {
+  let cur_cap = to_usize(load_u64(st, cap_off_b))
+  let cur_ptr = ptr_from_int(to_usize(load_u64(st, ptr_off_b)))
+  if cur_cap >= need && int_from_ptr(cur_ptr) != 0usize {
+    return cur_ptr
+  }
+  let fresh = heap_alloc(need)
+  if int_from_ptr(fresh) == 0usize {
+    return ptr_from_int(0usize)
+  }
+  if int_from_ptr(cur_ptr) != 0usize {
+    heap_free(cur_ptr)
+  }
+  store_u64(st, ptr_off_b, to_u64(int_from_ptr(fresh)))
+  store_u64(st, cap_off_b, to_u64(need))
+  fresh
+}
+
+/* Stop workers, free all reusable scratch buffers and rt_state itself. */
+fn kms_rt_state_destroy(st: RawPtr) unsafe -> Unit {
+  if int_from_ptr(st) == 0usize { return }
+  let lock_ptr = ptr_off(st, KMS_RT_LOCK)
+  while !atomic_cas_i64(lock_ptr, 0, 1) {
+    cpu_pause()
+  }
+  kms_pool_stop_locked(st)
+  let ba = ptr_from_int(to_usize(load_u64(st, KMS_RT_BLUR_A)))
+  if int_from_ptr(ba) != 0usize { heap_free(ba) }
+  let bb = ptr_from_int(to_usize(load_u64(st, KMS_RT_BLUR_B)))
+  if int_from_ptr(bb) != 0usize { heap_free(bb) }
+  let bacc = ptr_from_int(to_usize(load_u64(st, KMS_RT_BLUR_ACC)))
+  if int_from_ptr(bacc) != 0usize { heap_free(bacc) }
+  let cs = ptr_from_int(to_usize(load_u64(st, KMS_RT_CORNER_SNAP)))
+  if int_from_ptr(cs) != 0usize { heap_free(cs) }
+  heap_free(st)
 }
 
 impl KmsScreen {
@@ -1555,20 +2026,54 @@ impl KmsScreen {
     }
   }
 
+  /// Configure the persistent compositor worker pool thread count for
+  /// parallel blits and blurs: 0 = auto (4 total threads: 3 background
+  /// workers + calling thread), 1 = single-threaded, clamped to <= 16.
+  /// Background workers are spawned lazily on the first parallel draw
+  /// and cleanly joined on close/Drop.
+  pub fn set_worker_threads(inout self, count: U32) -> Unit {
+    let st = self.rt_state
+    let st_addr = unsafe { int_from_ptr(st) }
+    if st_addr == 0usize { return }
+    let clamped = if count > KMS_MAX_THREADS { KMS_MAX_THREADS } else { count }
+    let lock_ptr = unsafe { ptr_off(st, KMS_RT_LOCK) }
+    var got_lock = false
+    while !got_lock {
+      let ok = unsafe { atomic_cas_i64(lock_ptr, 0, 1) }
+      if ok {
+        got_lock = true
+      } else {
+        unsafe { cpu_pause() }
+      }
+    }
+    unsafe { store_u32(st, KMS_RT_TARGET_THREADS, clamped) }
+    let want_total = unsafe { kms_pool_desired_total(st) }
+    let want_bg = if want_total > 1u32 { want_total - 1u32 } else { 0u32 }
+    let spawned = unsafe { load_u32(st, KMS_RT_SPAWNED_WORKERS) }
+    if spawned > want_bg {
+      unsafe { kms_pool_stop_locked(st) }
+    }
+    unsafe { atomic_store_i64(lock_ptr, 0) }
+  }
+
   /// Scale an opaque XRGB8888 image with uniform opacity (0..255).
   /// src_len includes src_off. Clip in destination space without moving the sampling origin.
   pub fn blit_xrgb_scaled(ref self, src: RawPtr, src_len: USize, src_off: USize, stride: U32, sw: U32, sh: U32, dx: I32, dy: I32, dw: I32, dh: I32, alpha: U32) -> Unit {
-    self.blit_scaled(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, false)
+    self.blit_scaled_inner(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, false, false)
   }
 
   /// Blend premultiplied ARGB8888 over the current back buffer. The source
   /// must remain readable and disjoint from the destination for the call.
   /// src_len includes src_off. Global opacity is in 0..255.
   pub fn blit_argb_scaled(ref self, src: RawPtr, src_len: USize, src_off: USize, stride: U32, sw: U32, sh: U32, dx: I32, dy: I32, dw: I32, dh: I32, alpha: U32) -> Unit {
-    self.blit_scaled(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, true)
+    self.blit_scaled_inner(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, true, false)
   }
 
   fn blit_scaled(ref self, src: RawPtr, src_len: USize, src_off: USize, stride: U32, sw: U32, sh: U32, dx: I32, dy: I32, dw: I32, dh: I32, alpha: U32, premult: Bool) -> Unit {
+    self.blit_scaled_inner(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult, false)
+  }
+
+  fn blit_scaled_inner(ref self, src: RawPtr, src_len: USize, src_off: USize, stride: U32, sw: U32, sh: U32, dx: I32, dy: I32, dw: I32, dh: I32, alpha: U32, premult: Bool, already_locked: Bool) -> Unit {
     let address = unsafe { int_from_ptr(src) }
     if address == 0usize { return }
     if dw <= 0i32 || dh <= 0i32 || sw == 0u32 || sh == 0u32 || alpha == 0u32 || alpha > 255u32 {
@@ -1589,26 +2094,50 @@ impl KmsScreen {
     if x0 >= x1 || y0 >= y1 { return }
     let dst = self.back_ptr()
     let dst_stride = self.stride
-    /* The source is immutable and the row bands never overlap. Join
-       every worker before either mapping can be released or presented. */
-    if to_usize(x1 - x0) * to_usize(y1 - y0) >= 524288usize && y1 - y0 >= 4i32 {
-      let band = (y1 - y0) / 4i32
-      let a = y0 + band
-      let b = a + band
-      let c = b + band
-      let first = fn() -> Int { kms_blit_rows(dst, dst_stride, src, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult, x0, x1, y0, a); 0 }
-      let second = fn() -> Int { kms_blit_rows(dst, dst_stride, src, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult, x0, x1, a, b); 0 }
-      let third = fn() -> Int { kms_blit_rows(dst, dst_stride, src, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult, x0, x1, b, c); 0 }
-      let h1 = unsafe { thread_spawn_raw(first) }
-      let h2 = unsafe { thread_spawn_raw(second) }
-      let h3 = unsafe { thread_spawn_raw(third) }
-      kms_blit_rows(dst, dst_stride, src, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult, x0, x1, c, y1)
-      let _ = unsafe { thread_join_raw(h1) }
-      let _ = unsafe { thread_join_raw(h2) }
-      let _ = unsafe { thread_join_raw(h3) }
-    } else {
-      kms_blit_rows(dst, dst_stride, src, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult, x0, x1, y0, y1)
+    let st = self.rt_state
+    let has_st = unsafe { int_from_ptr(st) != 0usize }
+    let want_par = to_usize(x1 - x0) * to_usize(y1 - y0) >= 262144usize && y1 - y0 >= 4i32 && has_st
+    if want_par {
+      var locked = already_locked
+      if !locked {
+        let ok = unsafe { atomic_cas_i64(ptr_off(st, KMS_RT_LOCK), 0, 1) }
+        locked = ok
+      }
+      if locked {
+        let want_total = unsafe { kms_pool_desired_total(st) }
+        if want_total > 1u32 {
+          unsafe {
+            store_u64(st, KMS_RT_JOB_KIND, KMS_JOB_BLIT)
+            store_u64(st, KMS_RT_JOB_P0, to_u64(int_from_ptr(dst)))
+            store_u64(st, KMS_RT_JOB_P1, to_u64(int_from_ptr(src)))
+            store_u64(st, KMS_RT_JOB_P2, to_u64(src_off))
+            store_u32(st, KMS_RT_JOB_U0, dst_stride)
+            store_u32(st, KMS_RT_JOB_U0 + 4usize, stride)
+            store_u32(st, KMS_RT_JOB_U1, sw)
+            store_u32(st, KMS_RT_JOB_U1 + 4usize, sh)
+            store_u32(st, KMS_RT_JOB_U2, to_u32(dx))
+            store_u32(st, KMS_RT_JOB_U2 + 4usize, to_u32(dy))
+            store_u32(st, KMS_RT_JOB_U3, to_u32(dw))
+            store_u32(st, KMS_RT_JOB_U3 + 4usize, to_u32(dh))
+            store_u32(st, KMS_RT_JOB_U4, alpha)
+            store_u32(st, KMS_RT_JOB_U4 + 4usize, if premult { 1u32 } else { 0u32 })
+            store_u32(st, KMS_RT_JOB_U5, to_u32(x0))
+            store_u32(st, KMS_RT_JOB_U5 + 4usize, to_u32(x1))
+            store_u32(st, KMS_RT_JOB_U6, to_u32(y0))
+            store_u32(st, KMS_RT_JOB_U6 + 4usize, to_u32(y1))
+            kms_pool_dispatch_locked(st, y1 - y0)
+          }
+          if !already_locked {
+            unsafe { atomic_store_i64(ptr_off(st, KMS_RT_LOCK), 0) }
+          }
+          return
+        }
+        if !already_locked {
+          unsafe { atomic_store_i64(ptr_off(st, KMS_RT_LOCK), 0) }
+        }
+      }
     }
+    kms_blit_rows(dst, dst_stride, src, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult, x0, x1, y0, y1)
   }
 
   /// Separable 3-pass box blur (three horizontal+vertical box passes
@@ -1630,9 +2159,10 @@ impl KmsScreen {
   /// blur can move energy across the write-rect edge out to the
   /// 3*radius read halo). A radius wider than the screen is clamped
   /// to the larger screen dimension, which cannot change any window
-  /// because windows already truncate at the screen. No SIMD loop is
-  /// used: std.kms has no vectorising prefix-sum machinery to reuse,
-  /// so the passes are scalar prefix-sum sweeps.
+  /// because windows already truncate at the screen. Scratch buffers
+  /// are reused across calls on KmsScreen and freed on close/Drop;
+  /// vertical passes use L1-tiled row-major SIMD accumulation and
+  /// large regions parallelize across the persistent worker pool.
   pub fn blur_rect(ref self, x: I32, y: I32, w: I32, h: I32, radius_px: I32) -> Unit {
     if radius_px <= 0i32 || w <= 0i32 || h <= 0i32 { return }
     if self.width > 2147483647u32 || self.height > 2147483647u32 { return }
@@ -1669,29 +2199,70 @@ impl KmsScreen {
     let pixels = to_usize(ew) * to_usize(eh)
     if pixels > 4194304usize { return }
     let bytes = pixels * 4usize
-    var bufa = unsafe { heap_alloc(bytes) }
-    if int_from_ptr(bufa) == 0usize { return }
-    var bufb = unsafe { heap_alloc(bytes) }
-    if int_from_ptr(bufb) == 0usize {
-      unsafe { heap_free(bufa) }
-      return
+
+    let st = self.rt_state
+    let has_st = unsafe { int_from_ptr(st) != 0usize }
+    var locked = false
+    if has_st {
+      let ok = unsafe { atomic_cas_i64(ptr_off(st, KMS_RT_LOCK), 0, 1) }
+      locked = ok
     }
-    let pdim = if ew > eh { ew } else { eh }
-    let pref = unsafe { heap_alloc(to_usize(pdim + 1i32) * 24usize) }
-    if int_from_ptr(pref) == 0usize {
-      unsafe { heap_free(bufa); heap_free(bufb) }
-      return
+    var bufa = unsafe { ptr_from_int(0usize) }
+    var bufb = unsafe { ptr_from_int(0usize) }
+    var acc = unsafe { ptr_from_int(0usize) }
+    var use_par = false
+    if locked {
+      let want_total = unsafe { kms_pool_desired_total(st) }
+      use_par = pixels >= 65536usize && want_total > 1u32
+      let acc_slots = if use_par { to_usize(want_total) } else { 1usize }
+      let ba = unsafe { kms_rt_ensure_buf(st, KMS_RT_BLUR_A, KMS_RT_BLUR_A_CAP, bytes) }
+      bufa = ba
+      if int_from_ptr(bufa) == 0usize {
+        unsafe { atomic_store_i64(ptr_off(st, KMS_RT_LOCK), 0) }
+        return
+      }
+      let bb = unsafe { kms_rt_ensure_buf(st, KMS_RT_BLUR_B, KMS_RT_BLUR_B_CAP, bytes) }
+      bufb = bb
+      if int_from_ptr(bufb) == 0usize {
+        unsafe { atomic_store_i64(ptr_off(st, KMS_RT_LOCK), 0) }
+        return
+      }
+      let bacc = unsafe { kms_rt_ensure_buf(st, KMS_RT_BLUR_ACC, KMS_RT_BLUR_ACC_CAP, acc_slots * KMS_BLUR_TILE_BYTES) }
+      acc = bacc
+      if int_from_ptr(acc) == 0usize {
+        unsafe { atomic_store_i64(ptr_off(st, KMS_RT_LOCK), 0) }
+        return
+      }
+    } else {
+      let ba = unsafe { heap_alloc(bytes) }
+      bufa = ba
+      if int_from_ptr(bufa) == 0usize { return }
+      let bb = unsafe { heap_alloc(bytes) }
+      bufb = bb
+      if int_from_ptr(bufb) == 0usize {
+        unsafe { heap_free(bufa) }
+        return
+      }
+      let bacc = unsafe { heap_alloc(KMS_BLUR_TILE_BYTES) }
+      acc = bacc
+      if int_from_ptr(acc) == 0usize {
+        unsafe { heap_free(bufa); heap_free(bufb) }
+        return
+      }
     }
+
     let dst_row = to_usize(self.stride)
+    let ew_bytes = to_usize(ew) * 4usize
     var fy = ey0
     while fy < ey1 {
       let sbase = to_usize(fy) * dst_row + to_usize(ex0) * 4usize
-      let dbase = to_usize(fy - ey0) * to_usize(ew) * 4usize
+      let dbase = to_usize(fy - ey0) * ew_bytes
       let sp = unsafe { ptr_from_int(int_from_ptr(dst) + sbase) }
       let dp = unsafe { ptr_from_int(int_from_ptr(bufa) + dbase) }
-      unsafe { copy_bytes(dp, sp, to_usize(ew) * 4usize) }
+      unsafe { copy_bytes(dp, sp, ew_bytes) }
       fy += 1i32
     }
+
     var cx0 = ex0
     var cx1 = ex1
     var cy0 = ey0
@@ -1711,33 +2282,82 @@ impl KmsScreen {
       var ny1 = y1
       let ny1_cand = to_int(y1) + to_int(rem) * to_int(r)
       if ny1_cand > to_int(sh) { ny1 = sh } else { ny1 = to_i32(ny1_cand) }
-      kms_blur_h(bufa, bufb, ew, ex0, ey0, cx0, cx1, cy0, cy1, nx0, nx1, r, pref)
+
+      if use_par && cy1 - cy0 >= 4i32 {
+        unsafe {
+          store_u64(st, KMS_RT_JOB_KIND, KMS_JOB_BLUR_H)
+          store_u64(st, KMS_RT_JOB_P0, to_u64(int_from_ptr(bufa)))
+          store_u64(st, KMS_RT_JOB_P1, to_u64(int_from_ptr(bufb)))
+          store_u32(st, KMS_RT_JOB_U0, to_u32(ew))
+          store_u32(st, KMS_RT_JOB_U0 + 4usize, to_u32(ex0))
+          store_u32(st, KMS_RT_JOB_U1, to_u32(ey0))
+          store_u32(st, KMS_RT_JOB_U1 + 4usize, to_u32(cx0))
+          store_u32(st, KMS_RT_JOB_U2, to_u32(cx1))
+          store_u32(st, KMS_RT_JOB_U2 + 4usize, to_u32(nx0))
+          store_u32(st, KMS_RT_JOB_U3, to_u32(nx1))
+          store_u32(st, KMS_RT_JOB_U3 + 4usize, to_u32(r))
+          store_u32(st, KMS_RT_JOB_U4, to_u32(cy0))
+          store_u32(st, KMS_RT_JOB_U4 + 4usize, to_u32(cy1))
+          kms_pool_dispatch_locked(st, cy1 - cy0)
+        }
+      } else {
+        kms_blur_h_rows(bufa, bufb, ew, ex0, ey0, cx0, cx1, cy0, cy1, nx0, nx1, r)
+      }
       let held_h = bufa
       bufa = bufb
       bufb = held_h
-      kms_blur_v(bufa, bufb, ew, ex0, ey0, cy0, cy1, nx0, nx1, ny0, ny1, r, pref)
+
+      if use_par && nx1 - nx0 >= 16i32 {
+        unsafe {
+          store_u64(st, KMS_RT_JOB_KIND, KMS_JOB_BLUR_V)
+          store_u64(st, KMS_RT_JOB_P0, to_u64(int_from_ptr(bufa)))
+          store_u64(st, KMS_RT_JOB_P1, to_u64(int_from_ptr(bufb)))
+          store_u64(st, KMS_RT_JOB_P2, to_u64(int_from_ptr(acc)))
+          store_u32(st, KMS_RT_JOB_U0, to_u32(ew))
+          store_u32(st, KMS_RT_JOB_U0 + 4usize, to_u32(ex0))
+          store_u32(st, KMS_RT_JOB_U1, to_u32(ey0))
+          store_u32(st, KMS_RT_JOB_U1 + 4usize, to_u32(cy0))
+          store_u32(st, KMS_RT_JOB_U2, to_u32(cy1))
+          store_u32(st, KMS_RT_JOB_U2 + 4usize, to_u32(ny0))
+          store_u32(st, KMS_RT_JOB_U3, to_u32(ny1))
+          store_u32(st, KMS_RT_JOB_U3 + 4usize, to_u32(r))
+          store_u32(st, KMS_RT_JOB_U4, to_u32(nx0))
+          store_u32(st, KMS_RT_JOB_U4 + 4usize, to_u32(nx1))
+          kms_pool_dispatch_locked(st, nx1 - nx0)
+        }
+      } else {
+        kms_blur_v_cols(bufa, bufb, ew, ex0, ey0, cy0, cy1, nx0, nx1, ny0, ny1, r, acc)
+      }
       let held_v = bufa
       bufa = bufb
       bufb = held_v
+
       cx0 = nx0
       cx1 = nx1
       cy0 = ny0
       cy1 = ny1
       k += 1i32
     }
+
+    /* Every output pixel from kms_blur_v already has alpha forced to 0xFF. */
+    let out_bytes = to_usize(x1 - x0) * 4usize
+    let x_off_b = to_usize(x0 - ex0) * 4usize
+    let dx_off_b = to_usize(x0) * 4usize
     var wy = y0
     while wy < y1 {
-      let sbase = to_usize(wy - ey0) * to_usize(ew) * 4usize + to_usize(x0 - ex0) * 4usize
-      let dbase = to_usize(wy) * dst_row + to_usize(x0) * 4usize
-      var wx = x0
-      while wx < x1 {
-        let pix = unsafe { load_u32(bufa, sbase + to_usize(wx - x0) * 4usize) }
-        unsafe { store_u32(dst, dbase + to_usize(wx - x0) * 4usize, pix | 0xff000000u32) }
-        wx += 1i32
-      }
+      let sbase = to_usize(wy - ey0) * ew_bytes + x_off_b
+      let dbase = to_usize(wy) * dst_row + dx_off_b
+      let sp = unsafe { ptr_from_int(int_from_ptr(bufa) + sbase) }
+      let dp = unsafe { ptr_from_int(int_from_ptr(dst) + dbase) }
+      unsafe { copy_bytes(dp, sp, out_bytes) }
       wy += 1i32
     }
-    unsafe { heap_free(pref); heap_free(bufa); heap_free(bufb) }
+
+    if locked {
+      unsafe { atomic_store_i64(ptr_off(st, KMS_RT_LOCK), 0) }
+    } else {
+      unsafe { heap_free(acc); heap_free(bufa); heap_free(bufb) }
+    }
   }
 
   /// Scale an opaque XRGB8888 image like blit_xrgb_scaled, then round
@@ -1783,8 +2403,8 @@ impl KmsScreen {
       return
     }
     let r = radius_px
-    let snap_bytes = to_u64(r) * to_u64(r) * 16u64
-    if snap_bytes > 16777216u64 {
+    let snap_bytes_max = to_u64(r) * to_u64(r) * 16u64
+    if snap_bytes_max > 16777216u64 {
       self.blit_scaled(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult)
       return
     }
@@ -1795,75 +2415,140 @@ impl KmsScreen {
     let vx1 = kms_min_i32(kms_min_i32(dx + dw, to_i32(self.width)), self.clip_x1)
     let vy1 = kms_min_i32(kms_min_i32(dy + dh, to_i32(self.height)), self.clip_y1)
     if vx1 <= vx0 || vy1 <= vy0 { return }
-    let snap = unsafe { heap_alloc(to_usize(snap_bytes)) }
-    if int_from_ptr(snap) == 0usize {
-      self.blit_scaled(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult)
-      return
-    }
+
     let sqx0s: [I32; 4] = [dx, dx + dw - r, dx, dx + dw - r]
     let sqy0s: [I32; 4] = [dy, dy, dy + dh - r, dy + dh - r]
     let ccxs: [I32; 4] = [dx + r, dx + dw - r, dx + r, dx + dw - r]
     let ccys: [I32; 4] = [dy + r, dy + r, dy + dh - r, dy + dh - r]
+    var ix0s: [I32; 4] = [0i32, 0i32, 0i32, 0i32]
+    var ix1s: [I32; 4] = [0i32, 0i32, 0i32, 0i32]
+    var iy0s: [I32; 4] = [0i32, 0i32, 0i32, 0i32]
+    var iy1s: [I32; 4] = [0i32, 0i32, 0i32, 0i32]
+    var offs: [USize; 4] = [0usize, 0usize, 0usize, 0usize]
+    var corner_mask: U32 = 0u32
+    var need_bytes: USize = 0usize
+    var ci: USize = 0usize
+    while ci < 4usize {
+      let ix0 = kms_max_i32(sqx0s[ci], vx0)
+      let ix1 = kms_min_i32(sqx0s[ci] + r, vx1)
+      let iy0 = kms_max_i32(sqy0s[ci], vy0)
+      let iy1 = kms_min_i32(sqy0s[ci] + r, vy1)
+      ix0s[ci] = ix0
+      ix1s[ci] = ix1
+      iy0s[ci] = iy0
+      iy1s[ci] = iy1
+      if ix0 < ix1 && iy0 < iy1 {
+        corner_mask = corner_mask | (1u32 << to_u32(ci))
+        offs[ci] = need_bytes
+        need_bytes = need_bytes + to_usize(ix1 - ix0) * to_usize(iy1 - iy0) * 4usize
+      }
+      ci += 1usize
+    }
+
+    /* Clip-aware fast path: when clip avoids all 4 corner squares, skip
+       corner scratch completely and blit directly. */
+    if corner_mask == 0u32 {
+      self.blit_scaled(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult)
+      return
+    }
+
+    let st = self.rt_state
+    let has_st = unsafe { int_from_ptr(st) != 0usize }
+    var locked = false
+    if has_st {
+      let ok = unsafe { atomic_cas_i64(ptr_off(st, KMS_RT_LOCK), 0, 1) }
+      locked = ok
+    }
+    var snap = unsafe { ptr_from_int(0usize) }
+    if locked {
+      let sp_buf = unsafe { kms_rt_ensure_buf(st, KMS_RT_CORNER_SNAP, KMS_RT_CORNER_SNAP_CAP, need_bytes) }
+      snap = sp_buf
+      if int_from_ptr(snap) == 0usize {
+        unsafe { atomic_store_i64(ptr_off(st, KMS_RT_LOCK), 0) }
+        self.blit_scaled(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult)
+        return
+      }
+    } else {
+      let sp_buf = unsafe { heap_alloc(need_bytes) }
+      snap = sp_buf
+      if int_from_ptr(snap) == 0usize {
+        self.blit_scaled(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult)
+        return
+      }
+    }
+
     let dst_row = to_usize(self.stride)
-    var c: I32 = 0i32
-    while c < 4i32 {
-      let sqx0 = sqx0s[to_usize(c)]
-      let sqy0 = sqy0s[to_usize(c)]
-      let ix0 = kms_max_i32(sqx0, vx0)
-      let ix1 = kms_min_i32(sqx0 + r, vx1)
-      let iy0 = kms_max_i32(sqy0, vy0)
-      let iy1 = kms_min_i32(sqy0 + r, vy1)
-      var yy = iy0
-      while yy < iy1 {
-        var xx = ix0
-        while xx < ix1 {
-          let pix = unsafe { load_u32(dst, to_usize(yy) * dst_row + to_usize(xx) * 4usize) }
-          let idx = (to_usize(c) * to_usize(r) + to_usize(yy - sqy0)) * to_usize(r) + to_usize(xx - sqx0)
-          unsafe { store_u32(snap, idx * 4usize, pix) }
-          xx += 1i32
+    let dst_base = unsafe { int_from_ptr(dst) }
+    let snap_base = unsafe { int_from_ptr(snap) }
+    var c: USize = 0usize
+    while c < 4usize {
+      if (corner_mask & (1u32 << to_u32(c))) != 0u32 {
+        let ix0 = ix0s[c]
+        let ix1 = ix1s[c]
+        let iy0 = iy0s[c]
+        let iy1 = iy1s[c]
+        let row_b = to_usize(ix1 - ix0) * 4usize
+        var sp_off = offs[c]
+        var yy = iy0
+        while yy < iy1 {
+          let src_p = unsafe { ptr_from_int(dst_base + to_usize(yy) * dst_row + to_usize(ix0) * 4usize) }
+          let dst_p = unsafe { ptr_from_int(snap_base + sp_off) }
+          unsafe { copy_bytes(dst_p, src_p, row_b) }
+          sp_off += row_b
+          yy += 1i32
         }
-        yy += 1i32
       }
-      c += 1i32
+      c += 1usize
     }
-    self.blit_scaled(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult)
-    var c2: I32 = 0i32
-    while c2 < 4i32 {
-      let sqx0 = sqx0s[to_usize(c2)]
-      let sqy0 = sqy0s[to_usize(c2)]
-      let ccx = ccxs[to_usize(c2)]
-      let ccy = ccys[to_usize(c2)]
-      let ix0 = kms_max_i32(sqx0, vx0)
-      let ix1 = kms_min_i32(sqx0 + r, vx1)
-      let iy0 = kms_max_i32(sqy0, vy0)
-      let iy1 = kms_min_i32(sqy0 + r, vy1)
-      var yy = iy0
-      while yy < iy1 {
-        var xx = ix0
-        while xx < ix1 {
-          let cov = kms_rounded_cov(xx, yy, ccx, ccy, r)
-          if cov != 256u32 {
-            let idx = (to_usize(c2) * to_usize(r) + to_usize(yy - sqy0)) * to_usize(r) + to_usize(xx - sqx0)
-            let off = to_usize(yy) * dst_row + to_usize(xx) * 4usize
-            let orig = unsafe { load_u32(snap, idx * 4usize) }
-            if cov == 0u32 {
-              unsafe { store_u32(dst, off, orig | 0xff000000u32) }
-            } else {
-              let cur = unsafe { load_u32(dst, off) }
-              let ia = 256u32 - cov
-              let rr = (((orig >> 16u32) & 255u32) * ia + ((cur >> 16u32) & 255u32) * cov) / 256u32
-              let gg = (((orig >> 8u32) & 255u32) * ia + ((cur >> 8u32) & 255u32) * cov) / 256u32
-              let bb = ((orig & 255u32) * ia + (cur & 255u32) * cov) / 256u32
-              unsafe { store_u32(dst, off, 0xff000000u32 | (rr << 16u32) | (gg << 8u32) | bb) }
+
+    self.blit_scaled_inner(src, src_len, src_off, stride, sw, sh, dx, dy, dw, dh, alpha, premult, locked)
+
+    var c2: USize = 0usize
+    while c2 < 4usize {
+      if (corner_mask & (1u32 << to_u32(c2))) != 0u32 {
+        let ix0 = ix0s[c2]
+        let ix1 = ix1s[c2]
+        let iy0 = iy0s[c2]
+        let iy1 = iy1s[c2]
+        let ccx = ccxs[c2]
+        let ccy = ccys[c2]
+        let row_b = to_usize(ix1 - ix0) * 4usize
+        var sp_row = offs[c2]
+        var yy = iy0
+        while yy < iy1 {
+          var xx = ix0
+          var sp_off = sp_row
+          while xx < ix1 {
+            let cov = kms_rounded_cov(xx, yy, ccx, ccy, r)
+            if cov != 256u32 {
+              let off = to_usize(yy) * dst_row + to_usize(xx) * 4usize
+              let orig = unsafe { load_u32(snap, sp_off) }
+              if cov == 0u32 {
+                unsafe { store_u32(dst, off, orig | 0xff000000u32) }
+              } else {
+                let cur = unsafe { load_u32(dst, off) }
+                let ia = 256u32 - cov
+                let rr = (((orig >> 16u32) & 255u32) * ia + ((cur >> 16u32) & 255u32) * cov) / 256u32
+                let gg = (((orig >> 8u32) & 255u32) * ia + ((cur >> 8u32) & 255u32) * cov) / 256u32
+                let bb = ((orig & 255u32) * ia + (cur & 255u32) * cov) / 256u32
+                unsafe { store_u32(dst, off, 0xff000000u32 | (rr << 16u32) | (gg << 8u32) | bb) }
+              }
             }
+            sp_off += 4usize
+            xx += 1i32
           }
-          xx += 1i32
+          sp_row += row_b
+          yy += 1i32
         }
-        yy += 1i32
       }
-      c2 += 1i32
+      c2 += 1usize
     }
-    unsafe { heap_free(snap) }
+
+    if locked {
+      unsafe { atomic_store_i64(ptr_off(st, KMS_RT_LOCK), 0) }
+    } else {
+      unsafe { heap_free(snap) }
+    }
   }
 
   /// Turns the CRTC off. panel_on restores this screen's selected mode.
@@ -2304,6 +2989,12 @@ impl KmsScreen {
       }
       let _ = unsafe { syscall(SYS_CLOSE, self.fd) }
       self.fd = -1i32
+    }
+    let has_rt = unsafe { int_from_ptr(self.rt_state) != 0usize }
+    if has_rt {
+      unsafe { kms_rt_state_destroy(self.rt_state) }
+      let z = unsafe { ptr_from_int(0usize) }
+      self.rt_state = z
     }
   }
 }

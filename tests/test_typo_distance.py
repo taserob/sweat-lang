@@ -252,33 +252,69 @@ fn main() {}
                          capture_output=True, timeout=30)
     assert run.returncode == 0, run
 
-    # GAP-42: an unannotated always-diverging function gets the
-    # `-> Never` lint fix (L2219); a conditional-exit helper whose
-    # body type is not `Never` does not fire.
-    source = """fn die() { loop {} }
+    # GAP-42: `L2219` (`never_return`) is allow-by-default under `sweat check`
+    # and `sweat build`, and fires with its machine-applicable `-> Never` fix
+    # under `sweat lint`, `sweat fix --lint`, `@warn(never_return)`, and
+    # `sweat.json` `"lints": {"never_return": "warn"}`. A conditional-exit
+    # helper whose body type is not `Never` does not fire.
+    source = """use std.proc (exit)
+fn usage_error() io { exit(1) }
+fn die() { loop {} }
 fn maybe(c: Bool) { if c { loop {} } }
-fn main() {
+fn main() io {
   let _ = maybe(true)
+  if false { usage_error() }
 }
 """
+    path.write_text(source)
+    run = subprocess.run([compiler, "check", path, "--no-cache", "--json"],
+                         capture_output=True, timeout=30)
+    assert run.returncode == 0 and b"L2219" not in run.stderr, run
+
+    # Explicit `@warn(never_return)` enables L2219 during plain `sweat check`.
+    warn_src = "@warn(never_return)\nfn die() { loop {} }\nfn main() {}\n"
+    path.write_text(warn_src)
+    run = subprocess.run([compiler, "check", path, "--no-cache", "--json"],
+                         capture_output=True, timeout=30)
+    assert run.returncode == 0, run
+    wrows = [json.loads(line) for line in run.stderr.splitlines() if line.startswith(b"{")]
+    wfired, = [r for r in wrows if r["code"] == "L2219"]
+    assert wfired["fixes"][0]["is_machine_applicable"] and wfired["fixes"][0]["edits"][0]["new_text"] == " -> Never", wfired
+
+    # `sweat.json` `"lints": {"never_return": "warn"}` enables L2219 during `sweat check`.
+    nr_pkg = path.parent / "nr_pkg"
+    (nr_pkg / "src").mkdir(parents=True, exist_ok=True)
+    (nr_pkg / "sweat.json").write_text('{"name":"nr_pkg","lints":{"never_return":"warn"}}')
+    (nr_pkg / "src/main.swt").write_text(source)
+    run = subprocess.run([compiler, "check", nr_pkg, "--no-cache", "--json"],
+                         capture_output=True, timeout=30)
+    assert run.returncode == 0, run
+    prows = [json.loads(line) for line in run.stderr.splitlines() if line.startswith(b"{")]
+    pfired = [r for r in prows if r["code"] == "L2219"]
+    assert len(pfired) == 2 and all(r["fixes"][0]["edits"][0]["new_text"] == " -> Never" for r in pfired), prows
+
+    # `sweat lint` and `sweat fix --lint` fire and apply `-> Never`.
     path.write_text(source)
     run = subprocess.run([compiler, "lint", path, "--no-cache", "--json"],
                          capture_output=True, timeout=30)
     assert run.returncode == 0, run
     rows = [json.loads(line) for line in run.stderr.splitlines() if line.startswith(b"{")]
-    fired, = [r for r in rows if r["code"] == "L2219"]
-    fix, = fired["fixes"]
-    assert fix["is_machine_applicable"] and fix["edits"][0]["new_text"] == " -> Never", fired
+    fired = [r for r in rows if r["code"] == "L2219"]
+    assert len(fired) == 2, rows
+    for frow in fired:
+        fix, = frow["fixes"]
+        assert fix["is_machine_applicable"] and fix["edits"][0]["new_text"] == " -> Never", frow
     run = subprocess.run([compiler, "fix", path, "--lint", "--json"], capture_output=True, timeout=30)
     assert run.returncode == 0, run
     stats = json.loads(run.stdout)
-    assert stats["fixes_applied"] == 1 and stats["remaining_warnings"] == 0, stats
-    assert path.read_text() == source.replace("fn die() {", "fn die() -> Never {")
+    assert stats["fixes_applied"] == 2 and stats["remaining_warnings"] == 0, stats
+    assert path.read_text() == (source.replace("fn usage_error() io {", "fn usage_error() io -> Never {")
+                                      .replace("fn die() {", "fn die() -> Never {"))
     run = subprocess.run([compiler, "lint", path, "--no-cache", "--json"],
                          capture_output=True, timeout=30)
     assert run.returncode == 0, run
     assert b"L2219" not in run.stderr, run
-    print("Checked tail-`?` and `-> Never` fixes apply end-to-end")
+    print("Checked tail-`?` and allow-by-default `-> Never` fixes apply end-to-end")
 
 
 def benchmark(check):

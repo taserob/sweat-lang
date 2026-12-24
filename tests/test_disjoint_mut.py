@@ -377,6 +377,10 @@ str ok=true done=true ss=A,b,c,D
 LITERAL_POS = """module dlit
 use std.io (println)
 
+const IDX_A: USize = 0usize
+const IDX_B: USize = 1usize
+const IDX_C: USize = 2usize
+
 struct Pair { a: Int, b: Int }
 
 fn swap2(inout a: Int, inout b: Int) -> Unit { let t = a; a = b; b = t }
@@ -388,11 +392,28 @@ fn main() io {
   add_from(inout xs[0], ref xs[1])
   var ps = List.from([Pair(a: 1, b: 2)])
   swap2(inout ps[0].a, inout ps[0].b)
-  println("xs={xs[0]},{xs[1]},{xs[2]} ps={ps[0].a},{ps[0].b}")
+
+  /* GAP-26: distinct `const` integer indices on List and fixed array, plus
+     mixed `const` and distinct literal index, plus distinct tuple fields. */
+  var cs = List.from([5, 7, 11])
+  add_from(inout cs[IDX_A], ref cs[IDX_B])
+  swap2(inout cs[IDX_A], inout cs[IDX_C])
+  add_from(inout cs[IDX_B], ref cs[2usize])
+  var arr: [Int; 3] = [100, 200, 300]
+  add_from(inout arr[IDX_A], ref arr[IDX_B])
+  swap2(inout arr[IDX_B], inout arr[IDX_C])
+
+  var t = (10, 25)
+  add_from(inout t.0, ref t.1)
+  swap2(inout t.0, inout t.1)
+  var nt = ((3, 4), 9)
+  add_from(inout nt.0.0, ref nt.0.1)
+
+  println("xs={xs[0]},{xs[1]},{xs[2]} ps={ps[0].a},{ps[0].b} cs={cs[0]},{cs[1]},{cs[2]} arr={arr[0]},{arr[1]},{arr[2]} t={t.0},{t.1} nt={nt.0.0},{nt.0.1},{nt.1}")
 }
 """
 
-LITERAL_EXPECTED = "xs=30,10,30 ps=2,1\n"
+LITERAL_EXPECTED = "xs=30,10,30 ps=2,1 cs=11,19,12 arr=300,300,200 t=25,35 nt=7,4,9\n"
 
 NEGATIVES = [
     ("two_inout_index_borrows", """module n1
@@ -411,6 +432,38 @@ fn main() {
   var xs = List.from([1, 2, 3, 4])
   swap2(inout xs[0], inout xs[0])
   let _ = xs[0usize]
+}
+""", "E1040"),
+    ("two_same_const_index_borrows", """module n1b2
+const A: USize = 0usize
+fn add_from(inout dst: Int, ref src: Int) -> Unit { dst += src }
+fn main() {
+  var xs = List.from([1, 2, 3])
+  add_from(inout xs[A], ref xs[A])
+}
+""", "E1040"),
+    ("two_equal_const_index_borrows", """module n1b3
+const A: USize = 1usize
+const B: USize = 1usize
+fn swap2(inout a: Int, inout b: Int) -> Unit { let t = a; a = b; b = t }
+fn main() {
+  var xs = List.from([1, 2, 3])
+  swap2(inout xs[A], inout xs[B])
+}
+""", "E1040"),
+    ("const_equal_literal_index_borrows", """module n1b4
+const A: USize = 0usize
+fn add_from(inout dst: Int, ref src: Int) -> Unit { dst += src }
+fn main() {
+  var xs = List.from([1, 2, 3])
+  add_from(inout xs[A], ref xs[0usize])
+}
+""", "E1040"),
+    ("same_tuple_field_borrows", """module n1b5
+fn add_from(inout dst: Int, ref src: Int) -> Unit { dst += src }
+fn main() {
+  var t = (1, 2)
+  add_from(inout t.0, ref t.0)
 }
 """, "E1040"),
     ("whole_struct_and_indexed_field_ref", """module n1c

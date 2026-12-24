@@ -78,6 +78,7 @@ fn distance(a: String, b: String) -> Int {
 fn arithmetic(x: Int, narrow: I32) {
   assert (x & 127) == 127
   assert (x & 128) == 128
+  assert (x & 129) == 129
   assert (x & 2147483647) == 2147483647
   assert (x & -128) == -128
   assert (x & -129) == -129
@@ -393,9 +394,10 @@ def check_asm(binary, arm):
                 assert re.search(rf"\b{op}q?\b", tally[1]), tally[1]
         alu = re.search(r"(?ms)^\w+ <_SW\w+10arithmetic_\w+>:\n(.*?)(?=^\w+ <|\Z)", asm)
         assert alu, "missing arithmetic"
-        # AND 127 fits a signed byte. AND 128 uses the EAX opcode, with
-        # no REX.W prefix. ADD 128 must preserve the whole 64-bit value.
-        for opcode in ("83 e0 7f", "25 80 00 00 00", "48 05 80 00 00 00"):
+        # AND 127 fits a signed byte. Single-bit AND 128 == 128 lowers to
+        # testb, while multi-bit AND 129 uses the EAX opcode with no REX.W
+        # prefix. ADD 128 must preserve the whole 64-bit value.
+        for opcode in ("83 e0 7f", "f6 c0 80", "25 81 00 00 00", "48 05 80 00 00 00"):
             assert opcode in alu[1], alu[1]
         loop = re.search(r"(?ms)^\w+ <_SW\w+8loop_sum_\w+>:\n(.*?)(?=^\w+ <|\Z)", asm)
         assert loop, "missing loop_sum"

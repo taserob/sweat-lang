@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Long linear `if`/`else if` chains are flat dispatch, not nesting.
 
-Chains up to 2048 arms must check, build and run correctly (multi-backend,
-with literal coercion and String cleanup exercised across iterations, and
-under a tight RLIMIT_STACK budget); chains over the cap must fail with a
-single E0204; genuinely nested constructs (paren depth, `else { if ... }`
-blocks) must keep declining.
+Chains of 3,000+ / 4,096 arms (statement, expression, and tail-return forms)
+must check, format, build and run correctly across x86-64, AArch64 and WASM32
+under a tight 1 MiB RLIMIT_STACK budget; genuinely nested constructs (paren
+depth, `else { if ... }` blocks) must keep declining with E0204.
 """
 import argparse
 import os
@@ -39,6 +38,24 @@ def verdict(name, ok, detail=""):
     if not ok:
         FAILURES.append(name)
     return ok
+
+
+def chain_ret_expr(n):
+    lines = ["module m", "use std.io (println)", "fn pick(v: Int) -> Int {"]
+    for i in range(n):
+        kw = "if" if i == 0 else "} else if"
+        lines.append(f"  {kw} v == {i} {{")
+        lines.append(f"    {1000 + i}")
+    lines += [
+        "  } else {",
+        "    -1",
+        "  }",
+        "}",
+        "fn main() io {",
+        '  println("{pick(0)} {pick(1)} {pick(%d)} {pick(%d)} {pick(-5)}")' % (n - 1, n),
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def chain_stmt(n):
@@ -171,19 +188,25 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ifchain-") as td:
         h = Harness(args.compiler, td)
 
-        # Long chains run correctly on all available backends.
-        for n, want in (
-            (200, "1000 1001 1199 -1 -1\n"),
-            (512, "1000 1001 1511 -1 -1\n"),
-            (2048, "1000 1001 3047 -1 -1\n"),
+        # Long chains (including 3,000 and 4,096 arms) run cleanly under a 1 MiB stack.
+        for n, want, targets in (
+            (200, "1000 1001 1199 -1 -1\n", ("aarch64", "wasm32")),
+            (512, "1000 1001 1511 -1 -1\n", ()),
+            (3000, "1000 1001 3999 -1 -1\n", ("aarch64", "wasm32")),
+            (4096, "1000 1001 5095 -1 -1\n", ()),
         ):
             src = h.write(f"stmt{n}", chain_stmt(n))
-            stack = 1024 * 1024 if n == 2048 else None
+            stack = 1024 * 1024 if n >= 3000 else None
             rc, o, e = h.check(src, stack_bytes=stack)
             verdict(f"stmt{n}-check", rc == 0, f"rc={rc} out={(o + e)[:600]!r}")
-            h.build_run(f"stmt{n}", src, want,
-                        targets=("aarch64", "wasm32") if n == 200 else (),
-                        stack_bytes=stack)
+            h.build_run(f"stmt{n}", src, want, targets=targets, stack_bytes=stack)
+
+        # Tail-return 3,000-arm chain across x86-64, AArch64, WASM32 + `sweat fmt --check`.
+        ret3000 = h.write("ret3000", chain_ret_expr(3000))
+        rc, o, e = run([args.compiler, "fmt", str(ret3000), "--check"], stack_bytes=1024 * 1024)
+        verdict("ret3000-fmt-check", rc == 0, f"rc={rc} out={(o + e)[:600]!r}")
+        h.build_run("ret3000", ret3000, "1000 1001 3999 -1 -1\n",
+                    targets=("aarch64", "wasm32"), stack_bytes=1024 * 1024)
 
         src = h.write("expr200", chain_expr(200))
         h.build_run("expr200", src, "1000 1199 -1 -1\n")
@@ -210,15 +233,6 @@ def main():
             "fn main() io { println(\"{f(1)} {g(0, 9.5) == 1.5} {g(1, 2.5) == 2.5} {g(2, 9.5) == 3.25}\") }\n"
         )
         h.build_run("coerce", h.write("coerce", coerce), "2 true true true\n")
-
-        # Over the 2048-arm cap: exactly one E0204 diagnostic, exit 1, no crash.
-        for n in (2049, 5000):
-            src = h.write(f"stmt{n}", chain_stmt(n))
-            rc, o, e = h.check(src)
-            txt = o + e
-            verdict(f"stmt{n}-overcap-single-diagnostic",
-                    rc == 1 and txt.count("E0204") == 1 and "2048" in txt,
-                    f"rc={rc} out={txt[:600]!r}")
 
         # Genuinely nested constructs still decline with E0204.
         paren = ("module m\nuse std.io (println)\nfn f() -> Int { let x = "
