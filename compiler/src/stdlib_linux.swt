@@ -148,6 +148,27 @@ fn unix_make_sockaddr_abstract(name: String) io fails IoError -> (RawPtr, Int) {
   (sa, to_int(n) + 3)
 }
 
+fn unix_make_sockaddr_abstract_bytes(ref name: Bytes) io fails IoError -> (RawPtr, Int) {
+  let n = name.len()
+  if n == 0usize || n > 107usize {
+    fail IoError(code: 22, message: "unix abstract socket name must be 1..107 bytes")
+  }
+  let sa = unsafe {
+    let p = heap_alloc(110usize)
+    unix_zero_buf(p, 110usize)
+    store_u8(p, 0usize, 1u8)
+    store_u8(p, 1usize, 0u8)
+    store_u8(p, 2usize, 0u8)
+    var i: USize = 0usize
+    while i < n {
+      store_u8(p, 3usize + i, name[i])
+      i += 1usize
+    }
+    p
+  }
+  (sa, to_int(n) + 3)
+}
+
 fn unix_fd_set_nonblocking(fd: I32, nonblocking: Bool) io fails IoError -> Unit {
   if fd < 0i32 {
     fail IoError(code: 9, message: "bad unix socket fd")
@@ -181,6 +202,88 @@ fn unix_fd_set_sock_timeout(fd: I32, opt: I32, timeout_ms: U64) io fails IoError
   if r < 0 {
     fail IoError(code: 0 - r, message: "setsockopt timeout failed")
   }
+}
+
+/* poll(2) for writability with a millisecond timeout (syscall 7), the
+   same primitive TcpStream.connect_ipv4_timeout uses. Returns 1 when
+   the descriptor reports writable, or a negative errno: -110
+   (ETIMEDOUT) when the budget expires, -4 (EINTR) when interrupted.
+   EINTR is surfaced, not retried, mirroring the TCP helper so signals
+   cannot silently extend a caller's deadline. */
+fn unix_poll_writable(fd: I32, timeout_ms: I32) unsafe io -> Int {
+  let buf = heap_alloc(16usize)
+  store_u32(buf, 0usize, to_u32(fd))
+  store_u32(buf, 4usize, 4u32)
+  let rc = syscall(7, buf, 1, timeout_ms)
+  heap_free(buf)
+  if rc == 0 { return -110 }
+  if rc < 0 { return rc }
+  1
+}
+
+fn unix_socket_error(fd: I32) unsafe io -> Int {
+  let buf = heap_alloc(8usize)
+  store_u32(buf, 0usize, 0u32)
+  store_u32(buf, 4usize, 4u32)
+  let rc = syscall(55, fd, 1, 4, buf, ptr_off(buf, 4usize))
+  var out: Int = 0
+  if rc == 0 {
+    if load_u32(buf, 4usize) != 4u32 { out = -5 } else { out = 0 - to_int(load_u32(buf, 0usize)) }
+  } else {
+    out = rc
+  }
+  heap_free(buf)
+  out
+}
+
+/* Shared connect engine for the timeout/nonblocking UnixStream
+   constructors. Returns (fd, 0) on success or (-1, negative errno);
+   the caller owns and frees sa. With timeout_ms > 0 the socket is
+   created nonblocking: EINPROGRESS (-115) waits once via
+   unix_poll_writable and then reads SO_ERROR, and a full AF_UNIX
+   backlog, which yields EAGAIN (-11) rather than EINPROGRESS, waits
+   once and retries the connect, so the total wait stays bounded by
+   roughly timeout_ms. On success with a timeout the descriptor is
+   restored to blocking mode. With timeout_ms == 0 and
+   nonblocking=true the connect is a single immediate attempt. */
+fn unix_connect_core(sa: RawPtr, salen: Int, nonblocking: Bool, timeout_ms: I32) io -> (Int, Int) {
+  var flags: Int = 1 | 524288
+  if nonblocking || timeout_ms > 0i32 { flags = flags | 2048 }
+  let fd = unsafe { syscall(41, 1, flags, 0) }
+  if fd < 0 { return (-1, fd) }
+  var rc: Int = 0
+  var waited = false
+  loop {
+    let connect_rc = unsafe { syscall(42, fd, sa, salen) }
+    rc = connect_rc
+    if rc == -4 { continue }
+    if timeout_ms > 0i32 && !waited && (rc == -115 || rc == -11) {
+      waited = true
+      let pr = unsafe { unix_poll_writable(to_i32(fd), timeout_ms) }
+      if pr < 0 {
+        rc = pr
+        break
+      }
+      if rc == -115 {
+        let so_rc = unsafe { unix_socket_error(to_i32(fd)) }
+        rc = so_rc
+        break
+      }
+      continue
+    }
+    break
+  }
+  if rc == 0 && timeout_ms > 0i32 && !nonblocking {
+    match unix_fd_set_nonblocking(to_i32(fd), false) {
+      .ok(_) {}
+      .err(e) { rc = 0 - e.code }
+    }
+  }
+  if rc < 0 {
+    let _ = unsafe { syscall(3, fd) }
+    return (-1, rc)
+  }
+  (fd, 0)
 }
 
 /* Strictly bounds-checked, overflow-proof SCM_RIGHTS cmsghdr parser. */
@@ -351,6 +454,69 @@ impl UnixStream {
     if r < 0 {
       let _ = unsafe { syscall(3, fd) }
       fail IoError(code: 0 - r, message: "unix abstract connect failed")
+    }
+    UnixStream(fd: to_i32(fd))
+  }
+
+  /// Bound the connect handshake by timeout_ms (1..2147483647, else
+  /// EINVAL; the U64 shape matches set_read_timeout_ms). Returns a
+  /// blocking stream. Ported from TcpStream.connect_ipv4_timeout onto
+  /// the shared unix poll helper: an interrupted wait fails EINTR
+  /// rather than restarting the deadline, and a full AF_UNIX backlog
+  /// (EAGAIN from connect, not EINPROGRESS) waits once and retries, so
+  /// a stalled peer fails promptly instead of hanging. See
+  /// unix_connect_core for the exact wait discipline.
+  pub fn connect_timeout(path: String, timeout_ms: U64) io fails IoError -> UnixStream {
+    if timeout_ms == 0u64 || timeout_ms > 2147483647u64 {
+      fail IoError(code: 22, message: "unix connect timeout must be in 1..2147483647 ms")
+    }
+    let (sa, salen) = unix_make_sockaddr_path(path)?
+    let (fd, rc) = unix_connect_core(sa, salen, false, to_i32(to_int(timeout_ms)))
+    unsafe { heap_free(sa) }
+    if rc < 0 {
+      fail IoError(code: 0 - rc, message: "unix stream connect failed")
+    }
+    UnixStream(fd: to_i32(fd))
+  }
+
+  /// Returns a nonblocking abstract stream or fails immediately,
+  /// including EAGAIN on a full backlog, like connect_nonblocking.
+  pub fn connect_abstract_nonblocking(name: String) io fails IoError -> UnixStream {
+    let (sa, salen) = unix_make_sockaddr_abstract(name)?
+    let (fd, rc) = unix_connect_core(sa, salen, true, 0i32)
+    unsafe { heap_free(sa) }
+    if rc < 0 {
+      fail IoError(code: 0 - rc, message: "unix abstract connect failed")
+    }
+    UnixStream(fd: to_i32(fd))
+  }
+
+  /// Connect to an abstract socket whose name is raw bytes (1..107
+  /// bytes), copied verbatim after the leading NUL separator.
+  /// Embedded NUL bytes and non-UTF-8 sequences are preserved, unlike
+  /// the String form. Returns a blocking stream.
+  pub fn connect_abstract_bytes(ref name: Bytes) io fails IoError -> UnixStream {
+    let (sa, salen) = unix_make_sockaddr_abstract_bytes(name)?
+    let (fd, rc) = unix_connect_core(sa, salen, false, 0i32)
+    unsafe { heap_free(sa) }
+    if rc < 0 {
+      fail IoError(code: 0 - rc, message: "unix abstract connect failed")
+    }
+    UnixStream(fd: to_i32(fd))
+  }
+
+  /// Bounded abstract connect by timeout_ms (1..2147483647, else
+  /// EINVAL). Returns a blocking stream; same wait discipline as
+  /// connect_timeout.
+  pub fn connect_abstract_timeout(name: String, timeout_ms: U64) io fails IoError -> UnixStream {
+    if timeout_ms == 0u64 || timeout_ms > 2147483647u64 {
+      fail IoError(code: 22, message: "unix connect timeout must be in 1..2147483647 ms")
+    }
+    let (sa, salen) = unix_make_sockaddr_abstract(name)?
+    let (fd, rc) = unix_connect_core(sa, salen, false, to_i32(to_int(timeout_ms)))
+    unsafe { heap_free(sa) }
+    if rc < 0 {
+      fail IoError(code: 0 - rc, message: "unix abstract connect failed")
     }
     UnixStream(fd: to_i32(fd))
   }
@@ -2751,6 +2917,27 @@ fn os_sat_mul_u64(a: U64, b: U64) -> U64 {
    1. PTY & Terminal (openpty, winsize, termios, isatty, unsafe ioctl_raw)
    ========================================================================= */
 
+/* POSIX errno numbers carried in IoError.code. */
+pub const EPERM: Int = 1
+pub const ENOENT: Int = 2
+pub const EINTR: Int = 4
+pub const EIO: Int = 5
+pub const EBADF: Int = 9
+pub const EAGAIN: Int = 11
+pub const ENOMEM: Int = 12
+pub const EACCES: Int = 13
+pub const EEXIST: Int = 17
+pub const ENOTDIR: Int = 20
+pub const EISDIR: Int = 21
+pub const EINVAL: Int = 22
+pub const ENOSPC: Int = 28
+pub const EROFS: Int = 30
+pub const EPIPE: Int = 32
+pub const ENAMETOOLONG: Int = 36
+pub const ELOOP: Int = 40
+pub const ETIMEDOUT: Int = 110
+pub const ECONNREFUSED: Int = 111
+
 pub const TIOCSPTLCK: U64 = 0x40045431u64
 pub const TIOCGPTN: U64 = 0x80045430u64
 pub const TIOCGWINSZ: U64 = 0x5413u64
@@ -4562,6 +4749,16 @@ pub fn getpwuid(uid: U32) io fails IoError -> Option[PasswdEntry] {
   found
 }
 
+/// Username for the effective uid in the local /etc/passwd file (no NSS),
+/// or none when the effective uid has no entry there.
+pub fn current_username() io fails IoError -> Option[String] {
+  let entry = getpwuid(geteuid())?
+  match entry {
+    .some(e) { Option.some(e.name) }
+    .none { Option.none }
+  }
+}
+
 /// Look up a group by name in a caller-specified local group file.
 /// The by-path variant exists for synthetic roots and tests; it does
 /// not consult NSS. Names are 1..64 bytes.
@@ -4991,6 +5188,46 @@ impl Drop for TempFile {
   }
 }
 
+/* Pin dest's parent directory by walking components dirfd-by-dirfd
+   with O_DIRECTORY | O_NOFOLLOW, returning (parent fd, leaf). The fd
+   is owned unless it is -100 (AT_FDCWD) for a single-component
+   relative path. Missing parents fail (persist never creates them);
+   ".." components are rejected rather than resolved. */
+fn temp_persist_parent(ref path: String) io fails IoError -> (Int, String) {
+  if str_len(path) == 0usize || os_has_nul(path) {
+    fail IoError(code: 22, message: "persist path is empty or contains NUL")
+  }
+  var leaf = ""
+  var comps: List[String] = List.empty()
+  for part in path.split("/") {
+    if part.is_empty() || part == "." { continue }
+    if part == ".." { fail IoError(code: 22, message: "persist path rejects .. components") }
+    (inout comps).push(part)
+  }
+  if comps.len() == 0usize { fail IoError(code: 22, message: "persist path has no file name") }
+  leaf = comps[comps.len() - 1usize]
+  let flags = LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW | 524288
+  var cur: Int = -100
+  if path.starts_with("/") {
+    let root = unsafe { cstr_alloc("/") }
+    let root_fd = unsafe { syscall(257, -100, root, flags, 0) }
+    cur = root_fd
+    unsafe { heap_free(root) }
+    if cur < 0 { fail IoError(code: 0 - cur, message: "persist cannot open root") }
+  }
+  var i: USize = 0usize
+  while i + 1usize < comps.len() {
+    let cp = unsafe { cstr_alloc(comps[i]) }
+    let next = unsafe { syscall(257, cur, cp, flags, 0) }
+    unsafe { heap_free(cp) }
+    if cur >= 0 { let _ = unsafe { syscall(3, cur) } }
+    if next < 0 { fail IoError(code: 0 - next, message: "persist cannot open destination parent component") }
+    cur = next
+    i += 1usize
+  }
+  (cur, leaf)
+}
+
 impl TempFile {
   pub fn new_in(base_dir: String, prefix: String) io fails IoError -> TempFile {
     if str_len(base_dir) == 0usize || os_has_nul(base_dir) {
@@ -5093,6 +5330,91 @@ impl TempFile {
     if r < 0 {
       fail IoError(code: 0 - r, message: "TempFile lseek failed")
     }
+  }
+
+  /// Publish this temp file at dest with exact mode (0000..0777):
+  /// fchmod on the open descriptor, fsync, then renameat replace.
+  /// An existing regular file at dest is atomically replaced; an
+  /// existing directory fails the rename; a destination on another
+  /// filesystem fails EXDEV. The destination's parent chain and this
+  /// file's own parent chain are both pinned dirfd-by-dirfd with
+  /// O_NOFOLLOW (see temp_persist_parent), so no symlink component in
+  /// either path is traversed. An existing symlink at dest itself is
+  /// refused with ELOOP (checked with newfstatat under the pinned
+  /// parent just before the rename; a leaf swapped in during that
+  /// final window would be replaced itself, never followed, and
+  /// cannot redirect the rename outside the pinned parent). Dest's
+  /// parents must already exist; persist never creates them. On
+  /// success this handle is consumed (descriptor closed, temp path
+  /// gone). On failure the temp file stays at its path, still owned
+  /// by this handle, for retry or Drop cleanup. The destination
+  /// parent directory is not synced; sync it for crash durability of
+  /// the rename itself.
+  pub fn persist(inout self, dest: String, mode: U32) io fails IoError -> Unit {
+    if self.fd < 0i32 {
+      fail IoError(code: 9, message: "TempFile already closed")
+    }
+    if mode > 511u32 {
+      fail IoError(code: 22, message: "persist mode must be in 0000..0777")
+    }
+    let (dst_parent, leaf) = temp_persist_parent(dest)?
+    var result: Int = 0
+    unsafe {
+      let cp = cstr_alloc(leaf)
+      let sb = heap_alloc(144usize)
+      let rc = syscall(262, dst_parent, cp, sb, 256)
+      if rc == 0 {
+        let m = load_u32(sb, STAT_MODE_OFFSET)
+        if (m & 61440u32) == 40960u32 { result = -40 }
+      } else if rc != -2 {
+        result = rc
+      }
+      heap_free(cp)
+      heap_free(sb)
+    }
+    if result == 0 {
+      loop {
+        let chmod_rc = unsafe { syscall(91, self.fd, to_u64(mode)) }
+        result = chmod_rc
+        if result == -4 { continue }
+        break
+      }
+    }
+    if result == 0 {
+      loop {
+        let sync_rc = unsafe { syscall(74, self.fd) }
+        result = sync_rc
+        if result == -4 { continue }
+        break
+      }
+    }
+    var src_parent: Int = -100
+    var src_leaf = ""
+    if result == 0 {
+      match temp_persist_parent(self.path) {
+        .ok(p) {
+          let (sp, sl) = p
+          src_parent = sp
+          src_leaf = sl
+        }
+        .err(e) { result = 0 - e.code }
+      }
+    }
+    if result == 0 {
+      let scp = unsafe { cstr_alloc(src_leaf) }
+      let dcp = unsafe { cstr_alloc(leaf) }
+      let rename_rc = unsafe { syscall(264, src_parent, scp, dst_parent, dcp) }
+      result = rename_rc
+      unsafe { heap_free(scp); heap_free(dcp) }
+    }
+    if dst_parent >= 0 { let _ = unsafe { syscall(3, dst_parent) } }
+    if src_parent >= 0 { let _ = unsafe { syscall(3, src_parent) } }
+    if result < 0 {
+      let msg = if result == -40 { "persist destination is a symlink" } else { "persist chmod, sync or rename failed" }
+      fail IoError(code: 0 - result, message: msg)
+    }
+    self.fd = -1i32
+    self.active = false
   }
 
   pub fn read_all(ref self) io fails IoError -> Bytes {

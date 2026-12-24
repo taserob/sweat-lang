@@ -17,7 +17,8 @@ module collection_tests
 
 use std.collections (Windows, windows, chunks, Deque, BinaryHeap,
   lower_bound, upper_bound, binary_search,
-  equal_range, is_sorted, partition_point, reverse, scan, sort_unstable, sort_ints, zip)
+  equal_range, is_sorted, partition_point, reverse, scan, sort_unstable, sort_ints, zip,
+  heapsort_i64, percentile_sorted_i64)
 use std.core (Map, Set, Slice)
 use std.io (println)
 use std.strings (Builder, lines, split)
@@ -948,8 +949,24 @@ fn sorting() io {
   }
 }
 
+fn heap_percentile_checks() {
+  var xs: List[I64] = List.from([5i64, -1i64, 3i64, 3i64, 0i64, 9i64, -9223372036854775807i64 - 1i64])
+  heapsort_i64(inout xs)
+  assert xs[0usize] == -9223372036854775807i64 - 1i64 && xs[1usize] == -1i64 && xs[6usize] == 9i64
+  assert is_sorted(xs)
+  assert percentile_sorted_i64(xs, 0u32).unwrap_or(0i64) == xs[0usize]
+  assert percentile_sorted_i64(xs, 10000u32).unwrap_or(0i64) == 9i64
+  assert percentile_sorted_i64(xs, 5000u32).unwrap_or(0i64) == 3i64
+  assert percentile_sorted_i64(xs, 10001u32).is_none()
+  var empty: List[I64] = List.empty()
+  assert percentile_sorted_i64(empty, 5000u32).is_none()
+  heapsort_i64(inout empty)
+  assert empty.len() == 0usize
+}
+
 fn main() io {
   sorting()
+  heap_percentile_checks()
   operations()
   scans()
   window_cases()

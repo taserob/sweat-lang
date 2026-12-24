@@ -15,4 +15,6 @@ LANGUAGE_CASES = (
     (_FIXTURES / "lang_iterator.swt", "iter-ok", "Owned, borrowed and generic iterators"),
     (_FIXTURES / "lang_contracts.swt", "contracts-ok", "Contracts, old values and fallible returns"),
     (_FIXTURES / "lang_owned_eq_aggregate.swt", "owned-eq-ok", "Owned element eq in aggregates keeps originals live"),
+    (_FIXTURES / "lang_unwrap.swt", "unwrap-ok", "Option/Result unwrap/expect/unwrap_or_else, contextual default method, trailing operator continuation"),
+    (_FIXTURES / "lang_defer.swt", "defer-ok", "Block-scoped defer LIFO ordering, drops interleave, early exits and loops"),
 )

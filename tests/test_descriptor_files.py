@@ -22,9 +22,9 @@ SWEAT_SRC = r'''
 module descriptor_files.main
 
 use std.env (args)
-use std.fs (Directory, File, DeviceFile, OpenFlags, metadata, open_rw, open_create_excl_nofollow, open_append_nofollow, mkdir_all, write_string, read_to_string, exists, read_dir)
+use std.fs (Directory, File, DeviceFile, OpenFlags, metadata, open_rw, open_create_excl_nofollow, open_append_nofollow, mkdir_all, mkdir_all_nofollow, write_string, read_to_string, exists, exists_nofollow, is_dir, read_dir, symlink_metadata, LOCK_SH, LOCK_EX, LOCK_UN, LOCK_NB)
 use std.io (println)
-use std.os (read_fd, symlink)
+use std.os (read_fd, symlink, TempFile)
 use std.rt (heap_alloc_count)
 
 fn check(cond: Bool, msg: String) -> Unit {
@@ -167,6 +167,15 @@ fn run(work: String) io fails IoError -> Unit {
   check((lst.mode & 61440u32) == 40960u32 && lst.size == 9u64, "stat symlink nofollow")
   symlink("missing-target", root + "/dangling")?
   check(dir.stat_at_nofollow("dangling")?.size == 14u64, "stat dangling symlink")
+  check(!exists(root + "/dangling"), "exists follows dangling link to missing target")
+  check(exists_nofollow(root + "/dangling"), "exists_nofollow sees dangling link")
+  check(exists_nofollow(root + "/link.txt"), "exists_nofollow sees symlink")
+  var strictdir = dir.create_dir("strictdir", 448u32)?
+  match dir.create_dir("strictdir", 448u32) {
+    .ok(_) { panic("second create_dir succeeded") }
+    .err(e) { check(e.code == 17, "create_dir EEXIST") }
+  }
+  strictdir.close()
 
   // read_exact EOF keeps prefix; std.os.read_fd detaches shared buffers.
   var hf = dir.open_at("hello.txt", OpenFlags.read_only())?
@@ -218,6 +227,114 @@ fn run(work: String) io fails IoError -> Unit {
     .ok(_) { panic("pinned create twice succeeded") }
     .err(e) { check(e.code == 17, "pinned create EEXIST") }
   }
+
+  // GAP B1: File.pread_at short-read positional semantics.
+  var pf2 = dir.open_at("hello.txt", OpenFlags.read_only())?
+  var pbuf = zero_buf(16usize)
+  check(pf2.pread_at(2u64, inout pbuf, 0usize, 4usize)? == 4usize, "pread_at count")
+  check(pbuf[0usize] == 99u8 && pbuf[3usize] == 102u8, "pread_at bytes")
+  var sbuf = zero_buf(16usize)
+  check(pf2.pread_at(8u64, inout sbuf, 0usize, 16usize)? == 2usize, "pread_at short count at EOF")
+  check(sbuf[0usize] == 105u8 && sbuf[1usize] == 106u8 && sbuf[2usize] == 0u8, "pread_at short prefix, suffix untouched")
+  check(pf2.pread_at(10u64, inout pbuf, 0usize, 4usize)? == 0usize, "pread_at EOF zero")
+  match pf2.pread_at(0u64, inout pbuf, 15usize, 2usize) {
+    .ok(_) { panic("pread_at overrun accepted") }
+    .err(e) { check(e.code == 22, "pread_at overrun EINVAL") }
+  }
+  match pf2.pread_at(18446744073709551615u64, inout pbuf, 0usize, 4usize) {
+    .ok(_) { panic("pread_at overflow accepted") }
+    .err(e) { check(e.code == 75, "pread_at overflow EOVERFLOW") }
+  }
+  var seqb = zero_buf(2usize)
+  check(pf2.read(inout seqb)? == 2usize && seqb[0usize] == 97u8, "pread_at keeps sequential position")
+  pf2.close()
+
+  // GAP B1: File.flock advisory locking across open file descriptions.
+  var lf = open_append_nofollow(root + "/pinned/log.txt", 384u32)?
+  lf.flock(LOCK_EX, false)?
+  var lf2 = open_append_nofollow(root + "/pinned/log.txt", 384u32)?
+  match lf2.flock(LOCK_EX, true) {
+    .ok(_) { panic("flock conflict accepted") }
+    .err(e) { check(e.code == 11, "flock conflict EWOULDBLOCK") }
+  }
+  match lf2.flock(LOCK_SH, true) {
+    .ok(_) { panic("flock shared-vs-exclusive accepted") }
+    .err(e) { check(e.code == 11, "flock shared conflict") }
+  }
+  match lf2.flock(99i32, false) {
+    .ok(_) { panic("flock bad op accepted") }
+    .err(e) { check(e.code == 22, "flock bad op EINVAL") }
+  }
+  lf.flock(LOCK_UN, false)?
+  lf2.flock(LOCK_SH | LOCK_NB, false)?
+  lf2.flock(LOCK_UN, false)?
+  lf2.close()
+  lf.close()
+  match lf.flock(LOCK_EX, false) {
+    .ok(_) { panic("flock after close accepted") }
+    .err(e) { check(e.code == 9, "flock closed EBADF") }
+  }
+
+  // GAP B1: mkdir_all_nofollow dirfd-pinned walk.
+  mkdir_all_nofollow(root + "/mn/a/b", 493u32)?
+  check(is_dir(root + "/mn/a/b"), "mkdir_all_nofollow created chain")
+  mkdir_all_nofollow(root + "/mn/a/b", 493u32)?
+  check(is_dir(root + "/mn/a/b"), "mkdir_all_nofollow idempotent")
+  symlink(root + "/mn", root + "/mn-link")?
+  match mkdir_all_nofollow(root + "/mn-link/x", 493u32) {
+    .ok(_) { panic("mkdir_all_nofollow traversed symlink") }
+    .err(e) { check(e.code == 20 || e.code == 40, "mkdir_all_nofollow symlink refused") }
+  }
+  check(!exists(root + "/mn/x"), "mkdir_all_nofollow created nothing through symlink")
+  match mkdir_all_nofollow(root + "/hello.txt/sub", 493u32) {
+    .ok(_) { panic("mkdir_all_nofollow through file accepted") }
+    .err(e) { check(e.code == 20, "mkdir_all_nofollow file component ENOTDIR") }
+  }
+  match mkdir_all_nofollow(root + "/a/../b", 493u32) {
+    .ok(_) { panic("mkdir_all_nofollow dotdot accepted") }
+    .err(e) { check(e.code == 22, "mkdir_all_nofollow dotdot EINVAL") }
+  }
+  mkdir_all_nofollow("relmn/deep", 493u32)?
+  check(is_dir("relmn/deep"), "mkdir_all_nofollow relative")
+
+  // GAP B1: TempFile.persist pinned replace publish.
+  mkdir_all(work + "/tmpbase")?
+  mkdir_all(work + "/vault")?
+  var tf = TempFile.new_in(work + "/tmpbase", "persist")?
+  tf.write_string("persisted")?
+  let pdest = work + "/vault/report.txt"
+  tf.persist(pdest, 420u32)?
+  check(read_to_string(pdest)? == "persisted", "persist content")
+  check((symlink_metadata(pdest)?.mode & 511u32) == 420u32, "persist exact mode")
+  check(!exists(tf.path), "persist consumed temp path")
+  write_string(pdest, "old")?
+  var tf2 = TempFile.new_in(work + "/tmpbase", "persist")?
+  tf2.write_string("new")?
+  tf2.persist(pdest, 384u32)?
+  check(read_to_string(pdest)? == "new", "persist replaces existing")
+  symlink(pdest, work + "/vault/plink")?
+  var tf3 = TempFile.new_in(work + "/tmpbase", "persist")?
+  tf3.write_string("evil")?
+  match tf3.persist(work + "/vault/plink", 384u32) {
+    .ok(_) { panic("persist symlink dest accepted") }
+    .err(e) { check(e.code == 40, "persist symlink dest ELOOP") }
+  }
+  check(read_to_string(pdest)? == "new", "persist symlink refusal left target intact")
+  tf3.close()
+  var tf4 = TempFile.new_in(work + "/tmpbase", "persist")?
+  match tf4.persist(work + "/vault/plink", 512u32) {
+    .ok(_) { panic("persist bad mode accepted") }
+    .err(e) { check(e.code == 22, "persist bad mode EINVAL") }
+  }
+  tf4.close()
+  symlink(work + "/vault", work + "/vault-link")?
+  var tf5 = TempFile.new_in(work + "/tmpbase", "persist")?
+  match tf5.persist(work + "/vault-link/x.txt", 384u32) {
+    .ok(_) { panic("persist through symlink parent accepted") }
+    .err(e) { check(e.code == 20 || e.code == 40, "persist symlink parent refused") }
+  }
+  check(!exists(work + "/vault/x.txt"), "persist created nothing through symlink parent")
+  tf5.close()
 
   // No leaked descriptors after open/close churn.
   let fds_before = count_open_fds()

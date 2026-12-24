@@ -513,7 +513,7 @@ def main():
             + '  println("v={std.pqc}")\n}\n',
         )
         peak = arena_peak(compiler, f)
-        assert peak < 8_000_000, f"shadowed std.pqc loaded std.pqc via caps (arena {peak} bytes)"
+        assert peak < 10_000_000, f"shadowed std.pqc loaded std.pqc via caps (arena {peak} bytes)"
         for name, decl in [
             ("expr", "fn sample() io fails IoError -> Bytes { std.pqc.random_bytes(1usize)? }"),
             ("type", "fn identity(x: std.pqc.Sha512) -> std.pqc.Sha512 { x }"),
@@ -524,6 +524,11 @@ def main():
                 STD_HEAD + "use std.caps (Random)\n" + decl + "\nfn main() io { println(\"hi\") }\n",
             )
             assert_clean(compiler, f)
+            if name == "expr":
+                legit_peak = arena_peak(compiler, f)
+                assert peak + 2_000_000 < legit_peak, (
+                    f"shadowed std.pqc arena ({peak}) too close to legit std.pqc ({legit_peak})"
+                )
 
         # Many `std` params in sibling callables must not suppress a
         # legit qualified chain in main (owner precompute equivalence),

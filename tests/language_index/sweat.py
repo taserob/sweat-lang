@@ -1,7 +1,7 @@
-"""Sweat 1.2.0 adapter for Language Index: shared trees as one-line kernels.
+"""Sweat 1.2.1 adapter for Language Index: shared trees as one-line kernels.
 
 The generated source requires the 1.2.0 formatter. Release pins name the
-signed 1.2.0 toolchain. The 1.1.5 submission and its pinned source are
+signed 1.2.1 toolchain. The 1.1.5 submission and its pinned source are
 maintained separately in the upstream catalogue.
 
 Attribution: the 96 shared tree programs and catalogue harness come from
@@ -213,7 +213,7 @@ V4 canonical rewrites (each generic and rule-checked):
 
 * Every loop emits the ``for pat = iter`` spelling (``for i=#s``,
   ``for x=s``, ``for i,x=s``, ``for i=1..=n``), the same AST node as
-  ``for pat in iter``. Sweat 1.2.0 ``fmt`` spaces plain short declarations
+  ``for pat in iter``. Sweat 1.2.0+ ``fmt`` spaces plain short declarations
   (``q4 n = ...``) and keeps named results attached (``q0 n->v=...``).
 * Named result initializer: when the returned accumulator's first
   top-level binding is a simple entry-safe initializer instead of
@@ -260,7 +260,7 @@ ensures a fresh build. Neither selects a code generation optimization.
 
 The supported trees have integer variables and Boolean conditions. Invalid
 bindings and reads of undeclared names are rejected. ``VERSION``,
-``REVISION`` and ``DIGEST`` name the signed Sweat 1.2.0 release supporting
+``REVISION`` and ``DIGEST`` name the signed Sweat 1.2.1 release supporting
 the emitted syntax and APIs.
 """
 from __future__ import annotations
@@ -276,7 +276,7 @@ from . import step
 
 NOTE = "Self-hosted zero-libc native compiler (`--release --strip`, static PIE). Checked 64-bit Int, zero unsafe."
 SOURCE, LICENSE, TOOL = "https://github.com/taserob/sweat-lang", "MIT", "bin/sweat"
-NAME, KEY, VERSION, REVISION, DIGEST = "Sweat", "sweat", "1.2.0", "1e72ae26bb69679d72d3044d3c74aab7659229b9", "a81b5325be597c79e19c2bc326c8dadbcf538067a41dc02018c3ccb4eba1d3b6"
+NAME, KEY, VERSION, REVISION, DIGEST = "Sweat", "sweat", "1.2.1", "b485babd01c5d4e8845468e2ea64622a4b1c0de3", "e426e5b19977209a94568b3ad646bd01224b283c4e18311e6f53f3f79f455930"
 ARTIFACT, LAUNCH, RUN_ENV = "suite", ["./suite"], {}
 INT_MIN, INT_MAX = -(2**63), 2**63 - 1
 INT_MIN_LITERAL = 2**63

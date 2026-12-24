@@ -374,6 +374,26 @@ empty ok=true calls=1 len=0
 str ok=true done=true ss=A,b,c,D
 """
 
+LITERAL_POS = """module dlit
+use std.io (println)
+
+struct Pair { a: Int, b: Int }
+
+fn swap2(inout a: Int, inout b: Int) -> Unit { let t = a; a = b; b = t }
+fn add_from(inout dst: Int, ref src: Int) -> Unit { dst += src }
+
+fn main() io {
+  var xs = List.from([10, 20, 30])
+  swap2(inout xs[0], inout xs[1])
+  add_from(inout xs[0], ref xs[1])
+  var ps = List.from([Pair(a: 1, b: 2)])
+  swap2(inout ps[0].a, inout ps[0].b)
+  println("xs={xs[0]},{xs[1]},{xs[2]} ps={ps[0].a},{ps[0].b}")
+}
+"""
+
+LITERAL_EXPECTED = "xs=30,10,30 ps=2,1\n"
+
 NEGATIVES = [
     ("two_inout_index_borrows", """module n1
 fn swap2(inout a: Int, inout b: Int) -> Unit { let t = a; a = b; b = t }
@@ -383,6 +403,23 @@ fn main() {
   var j = 2usize
   swap2(inout xs[i], inout xs[j])
   let _ = xs[0usize]
+}
+""", "E1040"),
+    ("two_same_literal_index_borrows", """module n1b
+fn swap2(inout a: Int, inout b: Int) -> Unit { let t = a; a = b; b = t }
+fn main() {
+  var xs = List.from([1, 2, 3, 4])
+  swap2(inout xs[0], inout xs[0])
+  let _ = xs[0usize]
+}
+""", "E1040"),
+    ("whole_struct_and_indexed_field_ref", """module n1c
+struct State { apps: List[Int] }
+fn update(inout st: State, ref x: Int) -> Unit { st.apps.push(x) }
+fn main() {
+  var st = State(apps: List.from([1, 2]))
+  var i = 0usize
+  update(inout st, ref st.apps[i])
 }
 """, "E1040"),
     ("closure_inout_params", """module n2
@@ -841,6 +878,21 @@ def main():
             check(b.returncode != 0 and code in out,
                   f"negative case {name} rejected with {code}",
                   f"rc={b.returncode} out={out[:400]!r}")
+            if name == "whole_struct_and_indexed_field_ref":
+                check("copy out" in out and "with(i" in out and "with_disjoint_mut" in out and "with_disjoint_pair" in out,
+                      "E1040 note suggests safe alternatives",
+                      f"out={out[:600]!r}")
+
+        for mode, extra in (("plain", ()), ("release", ("--release", "--strip"))):
+            _, bpath, b = build(td, f"lit_{mode}", LITERAL_POS, extra)
+            if b.returncode != 0:
+                check(False, f"literal-index program builds ({mode})", b.stderr + b.stdout)
+                continue
+            check(True, f"literal-index program builds ({mode})")
+            r = run_cmd([bpath])
+            check(r.returncode == 0 and r.stdout == LITERAL_EXPECTED,
+                  f"literal-index program output ({mode})",
+                  f"rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}")
 
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0

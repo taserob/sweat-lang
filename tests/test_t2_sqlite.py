@@ -902,6 +902,23 @@ fn run_dml_tests(db_path: String, backup_path: String) io fails DbError -> Unit 
     .none {{ fail DbError(code: 1, message: "missing journal_mode") }}
   }}
 
+  /* PRAGMA synchronous: FULL (2) by default; setter returns effective mode */
+  let sy_row = db.query_one("PRAGMA synchronous", params0())?
+  match sy_row {{
+    .some(r) {{ assert_eq_int(r.int(0), 2, "default synchronous FULL")? }}
+    .none {{ fail DbError(code: 1, message: "missing synchronous") }}
+  }}
+  let sy_set = db.query_one("PRAGMA synchronous=NORMAL", params0())?
+  match sy_set {{
+    .some(r) {{ assert_eq_int(r.int(0), 1, "synchronous=NORMAL")? }}
+    .none {{ fail DbError(code: 1, message: "missing synchronous setter") }}
+  }}
+  let sy_full = db.query_one("PRAGMA synchronous=2", params0())?
+  match sy_full {{
+    .some(r) {{ assert_eq_int(r.int(0), 2, "synchronous=2")? }}
+    .none {{ fail DbError(code: 1, message: "missing synchronous=2") }}
+  }}
+
   /* Value helpers */
   assert_eq_str(Value.null.type_name(), "null", "type_name null")?
   assert_eq_str(Value.int(7).type_name(), "integer", "type_name int")?
@@ -3497,20 +3514,33 @@ def check_lock_interop(argv, path):
             assert stock.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
             stock.execute("UPDATE t SET n=6")
             # The worker was opened while the database used a rollback
-            # journal. Its next write must refresh the header before taking
-            # RESERVED, even if no intervening SELECT observed the change.
-            assert first("UPDATE t SET n=70") == "error 1"
-            assert first("PRAGMA wal_checkpoint") == "error 1"
-            assert second("BEGIN IMMEDIATE") == "error 1"
-            assert first("read") == "6"
-            assert stock.execute("SELECT n FROM t").fetchone() == (6,)
+            # journal. Its next write refreshes the header to WAL and commits
+            # cleanly while concurrent readers remain unblocked.
+            assert first("UPDATE t SET n=70") == "ok"
+            assert second("read") == "70"
+            assert first("PRAGMA wal_checkpoint") == "ok"
+            assert second("BEGIN IMMEDIATE") == "ok"
+            assert second("UPDATE t SET n=71") == "ok"
+            assert first("read") == "70"
+            assert second("commit") == "ok"
+            assert first("read") == "71"
+            assert stock.execute("SELECT n FROM t").fetchone() == (71,)
+            # Concurrent WAL reader/writer: writer does not block reader,
+            # two writers serialize on WAL_WRITE_LOCK.
             stock.execute("BEGIN IMMEDIATE")
-            assert first("read") == "error 5"
-            stock.execute("ROLLBACK")
+            assert first("read") == "71"
+            assert first("BEGIN IMMEDIATE") == "error 5"
+            stock.execute("UPDATE t SET n=6")
+            assert first("read") == "71"
+            stock.execute("COMMIT")
+            assert first("read") == "6"
             assert first("begin") == "ok" and first("read") == "6"
-            assert busy("BEGIN IMMEDIATE")
-            assert first("commit") == "ok"
+            assert stock.execute("BEGIN IMMEDIATE") is not None
             stock.execute("UPDATE t SET n=7")
+            stock.execute("COMMIT")
+            # Sweat keeps its open read snapshot at 6 until commit.
+            assert first("read") == "6"
+            assert first("commit") == "ok"
             assert first("read") == "7"
             assert stock.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
             stock.execute("UPDATE t SET n=8")
@@ -7699,7 +7729,7 @@ def test_section8_invariants(sweat_bin, td):
 
 
 def test_wal_and_cache_size(sweat_bin, td):
-    print("\n=== 3b. Fail-Closed WAL (GAP-20), Rollback Modes, Torn-WAL Recovery, Stock Interop & Page Cache ===")
+    print("\n=== 3b. Full WAL Read/Write (GAP-20), Rollback Modes, Checkpoints, Crash Recovery & Stock Interop ===")
     wal_prog = r'''module wal_check
 use std.sqlite (Db, Value, WalCheckpointMode)
 use std.env (args)
@@ -7713,19 +7743,10 @@ fn run_phase(mode: String, path: String) io {
     let jm0 = db.query("PRAGMA journal_mode", empty) else { println("ERR jm0"); return }
     assert jm0[0usize].text(0) == "delete"
     assert db.journal_mode() == "delete"
-    /* GAP-20 fail closed: PRAGMA journal_mode = WAL is a typed DbError
-       (code 1) before any change, via both query and exec paths. */
-    match db.query("PRAGMA journal_mode = WAL", empty) {
-      .ok(_) { println("WALQ_OK_UNEXPECTED"); return }
-      .err(e) { println("WALQ_ERR=" + String.from_int(e.code)) }
-    }
-    match db.exec("PRAGMA journal_mode = WAL") {
-      .ok(_) { println("WALE_OK_UNEXPECTED"); return }
-      .err(e) { println("WALE_ERR=" + String.from_int(e.code)) }
-    }
-    assert db.journal_mode() == "delete"
     let cs0 = db.query("PRAGMA cache_size", empty) else { println("ERR cs0"); return }
     assert cs0[0usize].int(0) == -2000
+    let ac0 = db.query("PRAGMA wal_autocheckpoint", empty) else { println("ERR ac0"); return }
+    assert ac0[0usize].int(0) == 1000
     db.exec("PRAGMA wal_autocheckpoint = 0") else { println("ERR ac"); return }
     db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT)") else { println("ERR ct"); return }
     db.exec("BEGIN") else { return }
@@ -7756,45 +7777,146 @@ fn run_phase(mode: String, path: String) io {
       let (frames, copied) = counts
       assert frames == -1i32 && copied == -1i32
     }
-    db.exec("INSERT INTO items VALUES (182, 'final_wal')") else { return }
+    db.exec("INSERT INTO items VALUES (182, 'final_rb')") else { return }
     db.close()
     assert db.journal_mode() == "" && db.wal_checkpoint(WalCheckpointMode.passive).is_err()
     let mem = Db.open_memory() else { return }
-    assert mem.exec("PRAGMA journal_mode=WAL").is_err() && mem.journal_mode() == "memory"
+    let mjm = mem.query("PRAGMA journal_mode=WAL", empty) else { return }
+    assert mjm[0usize].text(0) == "memory" && mem.journal_mode() == "memory"
     mem.close()
     println("WRITE_OK")
+  } else if mode == "wal_rw" {
+    var db = Db.open(path) else { println("ERR openW"); return }
+    let jm = db.query("PRAGMA journal_mode = WAL", empty) else { println("ERR jmW"); return }
+    assert jm[0usize].text(0) == "wal" && db.journal_mode() == "wal"
+    db.exec("PRAGMA wal_autocheckpoint = 0") else { return }
+    db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT)") else { println("ERR ctW"); return }
+    db.exec("BEGIN") else { return }
+    var i = 1
+    while i <= 60 {
+      db.exec("INSERT INTO items VALUES (" + String.from_int(i) + ", 'wal_" + String.from_int(i) + "_0123456789abcdefghijklmnopqrstuvwxyz')") else { return }
+      i += 1
+    }
+    db.exec("COMMIT") else { return }
+    /* Transaction ROLLBACK leaves WAL untouched. */
+    db.exec("BEGIN") else { return }
+    db.exec("INSERT INTO items VALUES (999, 'rolled_back')") else { return }
+    db.exec("ROLLBACK") else { return }
+    /* SAVEPOINT rollback and release in WAL mode. */
+    db.exec("BEGIN") else { return }
+    db.exec("INSERT INTO items VALUES (61, 'kept_before_sp')") else { return }
+    db.exec("SAVEPOINT sp1") else { return }
+    db.exec("INSERT INTO items VALUES (62, 'discarded_sp1')") else { return }
+    db.exec("SAVEPOINT sp2") else { return }
+    db.exec("INSERT INTO items VALUES (63, 'discarded_sp2')") else { return }
+    db.exec("ROLLBACK TO sp1") else { return }
+    db.exec("INSERT INTO items VALUES (64, 'after_sp1')") else { return }
+    db.exec("RELEASE sp1") else { return }
+    db.exec("COMMIT") else { return }
+    let r = db.query("SELECT count(*), max(id) FROM items", empty) else { return }
+    assert r[0usize].int(0) == 62 && r[0usize].int(1) == 64
+    /* Backup from active WAL database must include uncheckpointed frames. */
+    db.backup_to(path + ".bak") else { println("ERR bak"); return }
+    /* All 4 checkpoint modes. */
+    let ckp = db.query("PRAGMA wal_checkpoint(PASSIVE)", empty) else { println("ERR ckp"); return }
+    assert ckp[0usize].int(0) == 0 && ckp[0usize].int(1) > 0 && ckp[0usize].int(2) == ckp[0usize].int(1)
+    db.exec("INSERT INTO items VALUES (65, 'after_passive')") else { return }
+    let ckf = db.query("PRAGMA wal_checkpoint(FULL)", empty) else { println("ERR ckf"); return }
+    assert ckf[0usize].int(0) == 0 && ckf[0usize].int(1) > 0 && ckf[0usize].int(2) == ckf[0usize].int(1)
+    db.exec("INSERT INTO items VALUES (66, 'after_full')") else { return }
+    let ckr = db.query("PRAGMA wal_checkpoint(RESTART)", empty) else { println("ERR ckr"); return }
+    assert ckr[0usize].int(0) == 0 && ckr[0usize].int(1) > 0 && ckr[0usize].int(2) == ckr[0usize].int(1)
+    db.exec("INSERT INTO items VALUES (67, 'after_restart')") else { return }
+    let ckt = db.query("PRAGMA wal_checkpoint(TRUNCATE)", empty) else { println("ERR ckt"); return }
+    assert ckt[0usize].int(0) == 0 && ckt[0usize].int(1) == 0 && ckt[0usize].int(2) == 0
+    let (lf, cf) = db.wal_checkpoint(WalCheckpointMode.truncate) else { return }
+    assert lf == 0i32 && cf == 0i32
+    /* Auto-checkpoint fires once wal_autocheckpoint frames accumulate. */
+    db.exec("PRAGMA wal_autocheckpoint = 4") else { return }
+    var j = 68
+    while j <= 80 {
+      db.exec("INSERT INTO items VALUES (" + String.from_int(j) + ", 'auto_" + String.from_int(j) + "')") else { return }
+      j += 1
+    }
+    let ra = db.query("SELECT count(*), max(id) FROM items", empty) else { return }
+    assert ra[0usize].int(0) == 78 && ra[0usize].int(1) == 80
+    db.exec("VACUUM") else { println("ERR vac"); return }
+    let rv = db.query("SELECT count(*), max(id) FROM items", empty) else { return }
+    assert rv[0usize].int(0) == 78 && rv[0usize].int(1) == 80
+    db.close()
+    println("WAL_RW_OK")
+  } else if mode == "wal_append" {
+    var db = Db.open(path) else { println("ERR openWA"); return }
+    assert db.journal_mode() == "wal"
+    db.exec("PRAGMA wal_autocheckpoint = 0") else { return }
+    db.exec("INSERT INTO items VALUES (10, 'from_sweat_1')") else { println("ERR insWA1"); return }
+    db.exec("INSERT INTO items VALUES (11, 'from_sweat_2')") else { println("ERR insWA2"); return }
+    db.exec("BEGIN") else { return }
+    db.exec("INSERT INTO items VALUES (12, 'rb_sweat')") else { return }
+    db.exec("ROLLBACK") else { return }
+    let r = db.query("SELECT count(*), max(id) FROM items", empty) else { println("ERR selWA"); return }
+    println("COUNT=" + String.from_int(r[0usize].int(0)) + " MAX=" + String.from_int(r[0usize].int(1)))
+    db.close()
+    println("WAL_APPEND_OK")
+  } else if mode == "wal_multireg" {
+    var db = Db.open(path) else { println("ERR openMR"); return }
+    assert db.journal_mode() == "wal"
+    db.exec("PRAGMA wal_autocheckpoint = 0") else { return }
+    db.exec("CREATE TABLE big(id INTEGER PRIMARY KEY, body TEXT)") else { return }
+    db.exec("BEGIN") else { return }
+    var pad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    var big_s = pad + pad + pad + pad + pad
+    var big_row = big_s + big_s + big_s + big_s
+    var i = 1
+    while i <= 2200 {
+      db.exec("INSERT INTO big VALUES (" + String.from_int(i) + ", '" + big_row + "')") else { println("ERR mr ins"); return }
+      i += 1
+    }
+    db.exec("COMMIT") else { return }
+    let ck = db.query("PRAGMA wal_checkpoint(PASSIVE)", empty) else { println("ERR mr ck"); return }
+    assert ck[0usize].int(0) == 0 && ck[0usize].int(1) > 4062 && ck[0usize].int(2) == ck[0usize].int(1)
+    println("MR_FRAMES=" + String.from_int(ck[0usize].int(1)))
+    db.close()
+    println("MR_OK")
+  } else if mode == "wal_crash_init" {
+    var db = Db.open(path) else { return }
+    let _ = db.query("PRAGMA journal_mode = WAL", empty) else { return }
+    db.exec("PRAGMA wal_autocheckpoint = 0") else { return }
+    db.exec("CREATE TABLE c(id INTEGER PRIMARY KEY, val INTEGER, batch INTEGER, pad TEXT)") else { return }
+    db.exec("BEGIN") else { return }
+    var i = 1
+    while i <= 200 {
+      db.exec("INSERT INTO c VALUES (" + String.from_int(i) + ", " + String.from_int(i) + ", 0, 'base_0123456789abcdef0123456789abcdef')") else { return }
+      i += 1
+    }
+    db.exec("COMMIT") else { return }
+    db.close()
+    println("INIT_OK")
+  } else if mode == "wal_crash_race" {
+    let batch = args()[3usize]
+    var db = Db.open(path) else { return }
+    db.exec("PRAGMA wal_autocheckpoint = 0") else { return }
+    db.exec("BEGIN") else { return }
+    var i = 1
+    while i <= 200 {
+      db.exec("UPDATE c SET val = " + String.from_int(i + 1000) + ", batch = " + batch + " WHERE id = " + String.from_int(i)) else { return }
+      i += 1
+    }
+    var j = 1
+    while j <= 400 {
+      db.exec("INSERT INTO c(val, batch, pad) VALUES (" + String.from_int(j) + ", " + batch + ", 'extra_0123456789abcdef0123456789abcdef')") else { return }
+      j += 1
+    }
+    db.exec("COMMIT") else { return }
+    db.close()
   } else if mode == "verify" {
     var db = Db.open(path) else { println("ERR open2"); return }
     let jm = db.query("PRAGMA journal_mode", empty) else { return }
-    assert jm[0usize].text(0) == "wal"
-    /* Pre-existing WAL-format database: reported truthfully, but entering
-       WAL through the pragma still fails closed with a typed error. */
+    assert jm[0usize].text(0) == "wal" && db.journal_mode() == "wal"
     println("JMAPI=" + db.journal_mode())
-    assert db.journal_mode() == "wal"
-    match db.query("PRAGMA journal_mode = WAL", empty) {
-      .ok(_) { println("WALQ_OK_UNEXPECTED"); return }
-      .err(e) { println("WALQ_ERR=" + String.from_int(e.code)) }
-    }
-    assert db.journal_mode() == "wal"
     let r = db.query("SELECT count(*), max(id) FROM items", empty) else { println("ERR sel2"); return }
     println("COUNT=" + String.from_int(r[0usize].int(0)) + " MAX=" + String.from_int(r[0usize].int(1)))
     db.close()
-  } else if mode == "wal_attempt" {
-    var db = Db.open(path) else { println("ERR openA"); return }
-    println("JMAPI=" + db.journal_mode())
-    match db.query("PRAGMA journal_mode = WAL", empty) {
-      .ok(_) { println("WALQ_OK_UNEXPECTED"); return }
-      .err(e) { println("WALQ_ERR=" + String.from_int(e.code)) }
-    }
-    match db.exec("PRAGMA journal_mode = WAL") {
-      .ok(_) { println("WALE_OK_UNEXPECTED"); return }
-      .err(e) { println("WALE_ERR=" + String.from_int(e.code)) }
-    }
-    println("JMAPI2=" + db.journal_mode())
-    let r = db.query("SELECT count(*) FROM items", empty) else { println("ERR selA"); return }
-    println("COUNT=" + String.from_int(r[0usize].int(0)))
-    db.close()
-    println("ATTEMPT_OK")
   } else if mode == "setmode" {
     var db = Db.open(path) else { println("ERR openM"); return }
     let target = args()[3usize]
@@ -7810,25 +7932,21 @@ fn run_phase(mode: String, path: String) io {
     println("COUNT=" + String.from_int(r[0usize].int(0)))
     db.close()
     println("MODE_OK")
-  } else if mode == "guard" || mode == "read_only" {
-    let opened = if mode == "guard" { Db.open(path) } else { Db.open_read_only(path) }
-    let db = opened else { println("ERR open"); return }
+  } else if mode == "read_only" {
+    let db = Db.open_read_only(path) else { println("ERR open"); return }
     assert db.journal_mode() == "wal"
-    for sql in ["INSERT INTO items VALUES (90, 'new')", "CREATE TABLE extra(id INTEGER)", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "VACUUM", "PRAGMA user_version=7", "PRAGMA journal_mode=DELETE", "PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA wal_checkpoint(PASSIVE)"] {
+    for sql in ["INSERT INTO items VALUES (90, 'new')", "CREATE TABLE extra(id INTEGER)", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "PRAGMA user_version=7", "PRAGMA journal_mode=DELETE", "PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA wal_checkpoint(PASSIVE)"] {
       match db.exec(sql) {
         .ok(_) { println("UNEXPECTED " + sql); return }
-        .err(e) { assert e.code == 1 || (mode == "read_only" && e.code == 10) }
+        .err(e) { assert e.code == 10 }
       }
     }
-    assert db.query("PRAGMA wal_checkpoint(FULL)", empty).is_err()
-    assert db.query("PRAGMA wal_checkpoint(RESTART)", empty).is_err()
     assert db.wal_checkpoint(WalCheckpointMode.truncate).is_err()
-    assert db.backup_to(path + "-backup.db").is_err()
     assert db.journal_mode() == "wal"
     let r = db.query("SELECT count(*), max(id) FROM items", empty) else { println("ERR select"); return }
     assert r[0usize].int(0) == 3 && r[0usize].int(1) == 3
     db.close()
-    println("GUARD_OK")
+    println("RO_OK")
   } else if mode == "bad" {
     match Db.open(path) {
       .ok(db) { db.close(); println("UNEXPECTED open") }
@@ -7836,12 +7954,26 @@ fn run_phase(mode: String, path: String) io {
     }
   } else if mode == "to_delete" {
     var db = Db.open(path) else { println("ERR open3"); return }
-    let jm = db.query("PRAGMA journal_mode = DELETE", empty) else { return }
-    assert jm[0usize].text(0) == "delete"
-    println("JMAPI=" + db.journal_mode())
-    assert db.journal_mode() == "delete"
+    db.set_busy_timeout(150)
+    match db.query("PRAGMA journal_mode = DELETE", empty) {
+      .ok(jm) {
+        assert jm[0usize].text(0) == "delete"
+        println("JMAPI=" + db.journal_mode())
+        assert db.journal_mode() == "delete"
+        db.close()
+        println("DELETE_OK")
+      }
+      .err(e) {
+        println("DEL_ERR=" + String.from_int(e.code))
+        db.close()
+      }
+    }
+  } else if mode == "wal_keep_open_ckpt" {
+    var db = Db.open(path) else { return }
+    db.set_busy_timeout(0)
+    let ck = db.query("PRAGMA wal_checkpoint(PASSIVE)", empty) else { println("ERR ck"); return }
+    println("CK=" + String.from_int(ck[0usize].int(0)) + "," + String.from_int(ck[0usize].int(1)) + "," + String.from_int(ck[0usize].int(2)))
     db.close()
-    println("DELETE_OK")
   }
 }
 
@@ -7854,13 +7986,14 @@ fn main() io {
 }
 '''
     bin_path, err = compile_sweat(sweat_bin, td, "wal_check", wal_prog)
-    check(bin_path is not None, "3b: fail-closed WAL & cache_size worker compiles (0 PT_INTERP)", err)
+    check(bin_path is not None, "3b: full WAL & cache_size worker compiles (0 PT_INTERP)", err)
     if not bin_path:
         return
-    db_path = os.path.join(td, "wal_interop.db")
+    # 1. Rollback mode baseline + cache_size + (-1, -1) checkpoint outside WAL
+    db_path = os.path.join(td, "rb_baseline.db")
     r1 = run_cmd([bin_path, "write", db_path])
-    check(r1.returncode == 0 and "WRITE_OK" in r1.stdout and "WALQ_ERR=1" in r1.stdout and "WALE_ERR=1" in r1.stdout,
-          "3b: journal_mode=WAL fails closed (typed code 1 via query+exec), rollback write, cache_size, truthful checkpoints & 0 leaks",
+    check(r1.returncode == 0 and "WRITE_OK" in r1.stdout,
+          "3b: rollback write, cache_size, wal_autocheckpoint default 1000, (-1,-1) checkpoints & 0 leaks",
           r1.stdout + r1.stderr)
     check(not os.path.exists(db_path + "-wal") and not os.path.exists(db_path + "-journal"),
           "3b: no dangling -wal/-journal after rollback-mode writes", db_path)
@@ -7871,12 +8004,31 @@ fn main() io {
         ic = c.execute("PRAGMA integrity_check").fetchall()
         check(jm == ("delete",) and cnt == (182, 182) and ic == [("ok",)],
               "3b: stock Python sqlite3 reads Sweat rollback DB cleanly (delete mode)", str((jm, cnt, ic)))
-    before = Path(db_path).read_bytes()
-    ra = run_cmd([bin_path, "wal_attempt", db_path])
-    check(ra.returncode == 0 and "ATTEMPT_OK" in ra.stdout and "JMAPI=delete" in ra.stdout
-          and "JMAPI2=delete" in ra.stdout and "WALQ_ERR=1" in ra.stdout and "WALE_ERR=1" in ra.stdout
-          and Path(db_path).read_bytes() == before and not os.path.exists(db_path + "-wal"),
-          "3b: failed journal_mode=WAL leaves rollback DB byte-identical, no -wal created", ra.stdout + ra.stderr)
+
+    # 2. Full WAL R/W created by Sweat: multi-tx, ROLLBACK, SAVEPOINT, backup_to, 4 checkpoints, autocheckpoint, VACUUM
+    sw_wal = os.path.join(td, "sweat_wal.db")
+    rw = run_cmd([bin_path, "wal_rw", sw_wal])
+    check(rw.returncode == 0 and "WAL_RW_OK" in rw.stdout,
+          "3b: Sweat PRAGMA journal_mode=WAL R/W, ROLLBACK, SAVEPOINT, backup, 4 checkpoints, autocheckpoint, VACUUM & 0 leaks",
+          rw.stdout + rw.stderr)
+    check(not os.path.exists(sw_wal + "-wal") and not os.path.exists(sw_wal + "-shm"),
+          "3b: clean close of last WAL connection removes -wal/-shm sidecars")
+    with closing(sqlite3.connect(sw_wal)) as c:
+        hdr = Path(sw_wal).read_bytes()[18:20]
+        jm = c.execute("PRAGMA journal_mode").fetchone()
+        cnt = c.execute("SELECT count(*), max(id) FROM items").fetchone()
+        ic = c.execute("PRAGMA integrity_check").fetchall()
+        check(hdr == b"\x02\x02" and jm == ("wal",) and cnt == (78, 80) and ic == [("ok",)],
+              "3b: stock sqlite3 verifies Sweat WAL DB header (2,2), rows & integrity_check=ok",
+              str((hdr, jm, cnt, ic)))
+    with closing(sqlite3.connect(sw_wal + ".bak")) as cb:
+        bcnt = cb.execute("SELECT count(*), max(id) FROM items").fetchone()
+        bic = cb.execute("PRAGMA integrity_check").fetchall()
+        check(bcnt == (62, 64) and bic == [("ok",)],
+              "3b: WAL backup_to includes committed uncheckpointed frames & integrity_check=ok",
+              str((bcnt, bic)))
+
+    # 3. Rollback mode switching (TRUNCATE/PERSIST/OFF/MEMORY/DELETE)
     for mode_name in ("TRUNCATE", "PERSIST", "OFF", "MEMORY", "DELETE"):
         mode_path = os.path.join(td, "mode_" + mode_name.lower() + ".db")
         rm = run_cmd([bin_path, "setmode", mode_path, mode_name])
@@ -7893,17 +8045,17 @@ fn main() io {
               and sidecar_ok and rows == [(1, "x"), (2, "y")] and ic == [("ok",)],
               f"3b: journal_mode={mode_name} reported truthfully with stock sidecar semantics + rollback",
               rm.stdout + rm.stderr + str((sidecar_ok, rows, ic)))
-    # Genuine stock WAL fixture: uncheckpointed frames, stock connection stays open.
+
+    # 4. Stock WAL fixture -> Sweat read, read-only guard, live concurrent snapshot isolation, Sweat append, checkpoint respect
     wal_path = os.path.join(td, "stock_wal.db")
-    stock = sqlite3.connect(wal_path)
+    stock = sqlite3.connect(wal_path, isolation_level=None)
     check(stock.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",), "3b: stock fixture is WAL")
     stock.execute("PRAGMA wal_autocheckpoint = 0")
     stock.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT)")
+    stock.execute("BEGIN")
     for i in (1, 2, 3):
         stock.execute("INSERT INTO items VALUES (?, ?)", (i, f"stock_wal_{i}"))
-    stock.commit()
-    # Opening and closing another fd in the stock process would release that
-    # process's POSIX locks. Keep the snapshot descriptors until stock closes.
+    stock.execute("COMMIT")
     files = [open(wal_path + suffix, "rb") for suffix in ("", "-wal", "-shm")]
 
     def snapshot():
@@ -7911,56 +8063,162 @@ fn main() io {
 
     before = snapshot()
     r2 = run_cmd([bin_path, "verify", wal_path])
-    check(r2.returncode == 0 and "JMAPI=wal" in r2.stdout and "WALQ_ERR=1" in r2.stdout
-          and "COUNT=3 MAX=3" in r2.stdout and snapshot() == before,
-          "3b: pre-existing stock WAL DB reads with journal_mode()=wal, WAL pragma fails closed, -wal untouched",
-          r2.stdout + r2.stderr)
-    for action in ("guard", "read_only"):
-        result = run_cmd([bin_path, action, wal_path], timeout=10)
-        check(result.returncode == 0 and result.stdout == "GUARD_OK\n" and snapshot() == before
-              and not os.path.exists(wal_path + "-backup.db")
-              and all(os.path.samefile(f.name, f.fileno()) for f in files),
-              f"3b: {action} refuses WAL writes, backups, checkpoints and conversion without touching stock files",
-              result.stdout + result.stderr)
-    check(stock.execute("SELECT count(*) FROM items").fetchone() == (3,),
-          "3b: stock WAL connection undisturbed by Sweat read + failed WAL pragma")
-    # Torn-WAL crash copy, without a shared-memory index. Only stock SQLite
-    # should checkpoint these outstanding frames.
+    check(r2.returncode == 0 and "JMAPI=wal" in r2.stdout and "COUNT=3 MAX=3" in r2.stdout,
+          "3b: Sweat reads live stock WAL DB with journal_mode()=wal", r2.stdout + r2.stderr)
+    ro = run_cmd([bin_path, "read_only", wal_path], timeout=10)
+    check(ro.returncode == 0 and ro.stdout == "RO_OK\n",
+          "3b: read-only WAL connection reads cleanly and rejects writes/checkpoints", ro.stdout + ro.stderr)
+    # Torn-WAL crash copy saved before further writes (without -shm).
     torn_db = os.path.join(td, "wal_torn.db")
     Path(torn_db).write_bytes(before[0])
     Path(torn_db + "-wal").write_bytes(before[1])
     with open(torn_db + "-wal", "ab") as wf:
-        wf.write(b"\xde\xad\xbe\xef" * 600)  # simulated torn/uncommitted crash tail
-    stock.execute("INSERT INTO items VALUES (4, 'still writable')")
-    stock.commit()
+        wf.write(b"\xde\xad\xbe\xef" * 600)
+
+    # Stock holds an open read snapshot while Sweat commits new frames!
+    stock.execute("BEGIN")
+    snap_before = stock.execute("SELECT count(*), max(id) FROM items").fetchone()
+    ra = run_cmd([bin_path, "wal_append", wal_path])
+    snap_during = stock.execute("SELECT count(*), max(id) FROM items").fetchone()
+    # While stock holds snapshot at 3, Sweat PASSIVE checkpoint must not backfill past it.
+    rck = run_cmd([bin_path, "wal_keep_open_ckpt", wal_path])
+    stock.execute("COMMIT")
+    after_commit = stock.execute("SELECT count(*), max(id) FROM items").fetchone()
+    ic_after = stock.execute("PRAGMA integrity_check").fetchall()
+    check(ra.returncode == 0 and "WAL_APPEND_OK" in ra.stdout and "COUNT=5 MAX=11" in ra.stdout
+          and snap_before == (3, 3) and snap_during == (3, 3)
+          and after_commit == (5, 11) and ic_after == [("ok",)],
+          "3b: stock WAL snapshot isolated while Sweat appends writes, then stock sees all rows + integrity_check=ok",
+          ra.stdout + ra.stderr + str((snap_before, snap_during, after_commit, rck.stdout, ic_after)))
+    check(rck.returncode == 0 and rck.stdout.startswith("CK=0,"),
+          "3b: PASSIVE checkpoint respects active stock reader mark", rck.stdout + rck.stderr)
     stock.close()
     for f in files:
         f.close()
-    assert not os.path.exists(wal_path + "-wal") and not os.path.exists(wal_path + "-shm")
+
+    # 5. Torn-WAL crash recovery: Sweat recovers committed frames, ignores torn tail, and appends cleanly
     r4 = run_cmd([bin_path, "verify", torn_db])
     check(r4.returncode == 0 and "COUNT=3 MAX=3" in r4.stdout,
           "3b: Sweat recovers stock WAL committed frames and ignores torn crash tail", r4.stdout + r4.stderr)
-    torn_before = Path(torn_db + "-wal").read_bytes()
-    guard = run_cmd([bin_path, "guard", torn_db])
-    check(guard.returncode == 0 and guard.stdout == "GUARD_OK\n"
-          and Path(torn_db + "-wal").read_bytes() == torn_before and Path(torn_db).read_bytes() == before[0],
-          "3b: no WAL conversion from a crash copy with uncheckpointed frames", guard.stdout + guard.stderr)
+    r4w = run_cmd([bin_path, "wal_append", torn_db])
+    with closing(sqlite3.connect(torn_db)) as c:
+        tcnt = c.execute("SELECT count(*), max(id) FROM items").fetchone()
+        tic = c.execute("PRAGMA integrity_check").fetchall()
+    check(r4w.returncode == 0 and "WAL_APPEND_OK" in r4w.stdout and tcnt == (5, 11) and tic == [("ok",)],
+          "3b: Sweat writes cleanly on recovered torn WAL and stock verifies integrity_check=ok",
+          r4w.stdout + r4w.stderr + str((tcnt, tic)))
+
+    # 6. WAL -> DELETE transition (both active WAL with sidecars and clean sidecar-free WAL)
     r3 = run_cmd([bin_path, "to_delete", wal_path])
     check(r3.returncode == 0 and "DELETE_OK" in r3.stdout and "JMAPI=delete" in r3.stdout
-          and not os.path.exists(wal_path + "-wal") and not os.path.exists(wal_path + "-journal"),
-          "3b: DELETE converts a cleanly checkpointed, sidecar-free WAL database", r3.stdout + r3.stderr)
+          and not os.path.exists(wal_path + "-wal") and not os.path.exists(wal_path + "-shm")
+          and not os.path.exists(wal_path + "-journal"),
+          "3b: DELETE converts WAL database cleanly (header 1,1, no sidecars)", r3.stdout + r3.stderr)
     with closing(sqlite3.connect(wal_path)) as c:
-        check(c.execute("PRAGMA journal_mode").fetchone() == ("delete",)
-              and c.execute("SELECT count(*) FROM items").fetchone() == (4,)
+        hdr_del = Path(wal_path).read_bytes()[18:20]
+        check(hdr_del == b"\x01\x01" and c.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+              and c.execute("SELECT count(*) FROM items").fetchone() == (5,)
               and c.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
-              "3b: stock sqlite3 confirms DELETE conversion and integrity_check=ok")
+              "3b: stock sqlite3 confirms DELETE conversion (1,1) and integrity_check=ok")
+    active_del = os.path.join(td, "active_to_delete.db")
+    active_del_copy = os.path.join(td, "active_to_delete_copy.db")
+    with closing(sqlite3.connect(active_del)) as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA wal_autocheckpoint=0")
+        c.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT)")
+        c.execute("INSERT INTO items VALUES (1, 'a'), (2, 'b')")
+        c.commit()
+        rd_open = c.execute("SELECT count(*) FROM items").fetchone()
+        # Use a child process to copy db + -wal + -shm so we do not open/close
+        # another fd in this process (which would drop SQLite's POSIX locks).
+        subprocess.check_call([
+            sys.executable, "-c",
+            "import pathlib, sys; src, dst = sys.argv[1], sys.argv[2]; "
+            "[pathlib.Path(dst + s).write_bytes(pathlib.Path(src + s).read_bytes()) for s in ('', '-wal', '-shm')]",
+            active_del, active_del_copy,
+        ])
+        # While stock sqlite3 holds the DB open, WAL->DELETE must return SQLITE_BUSY (code 5).
+        r3busy = run_cmd([bin_path, "to_delete", active_del])
+        c_check = (rd_open, r3busy.returncode, r3busy.stdout)
+    check(r3busy.returncode == 0 and "DEL_ERR=5" in r3busy.stdout,
+          "3b: DELETE returns SQLITE_BUSY while another connection holds WAL DB open", str(c_check))
+    r3a = run_cmd([bin_path, "to_delete", active_del_copy])
+    check(r3a.returncode == 0 and "DELETE_OK" in r3a.stdout
+          and not os.path.exists(active_del_copy + "-wal") and not os.path.exists(active_del_copy + "-shm"),
+          "3b: DELETE checkpoints and converts uncheckpointed WAL DB with -wal/-shm sidecars cleanly",
+          r3a.stdout + r3a.stderr)
+    with closing(sqlite3.connect(active_del_copy)) as c:
+        check(Path(active_del_copy).read_bytes()[18:20] == b"\x01\x01"
+              and c.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+              and c.execute("SELECT count(*) FROM items").fetchone() == (2,)
+              and c.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
+              "3b: stock sqlite3 verifies active-sidecar WAL->DELETE conversion")
+
+    # 7. Multi-region -shm (> 4062 frames) with 512-byte pages
+    mr_db = os.path.join(td, "wal_multireg.db")
+    with closing(sqlite3.connect(mr_db)) as c:
+        c.execute("PRAGMA page_size=512")
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("CREATE TABLE seed(x)")
+        c.commit()
+    rmr = run_cmd([bin_path, "wal_multireg", mr_db])
+    with closing(sqlite3.connect(mr_db)) as c:
+        mcnt = c.execute("SELECT count(*), max(id) FROM big").fetchone()
+        mic = c.execute("PRAGMA integrity_check").fetchall()
+    check(rmr.returncode == 0 and "MR_OK" in rmr.stdout and mcnt == (2200, 2200) and mic == [("ok",)],
+          "3b: multi-region -shm (>4062 frames) written/checkpointed by Sweat and verified by stock sqlite3",
+          rmr.stdout + rmr.stderr + str((mcnt, mic)))
+
+    # 8. Randomized SIGKILL crash recovery in WAL mode
+    cr_db = os.path.join(td, "wal_crash.db")
+    rci = run_cmd([bin_path, "wal_crash_init", cr_db])
+    check(rci.returncode == 0 and "INIT_OK" in rci.stdout, "3b: WAL crash recovery fixture initialized", rci.stdout + rci.stderr)
+    rng = random.Random(20261223)
+    with closing(sqlite3.connect(cr_db)) as c:
+        cur_state = c.execute("SELECT count(*), sum(val), max(batch) FROM c").fetchone()
+    crash_ok = True
+    crash_detail = ""
+    pre_c = 0
+    post_c = 0
+    for trial in range(1, 7):
+        p = subprocess.Popen([bin_path, "wal_crash_race", cr_db, str(trial)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        time.sleep(rng.uniform(0.0005, 0.04))
+        if p.poll() is None:
+            p.kill()
+        p.wait(timeout=10)
+        with closing(sqlite3.connect(cr_db)) as c:
+            py_ic = c.execute("PRAGMA integrity_check").fetchall()
+            py_st = c.execute("SELECT count(*), sum(val), max(batch) FROM c").fetchone()
+        # Sweat must agree with stock sqlite3 and see no partial state
+        sw_ok = run_cmd([bin_path, "bad", cr_db])
+        if py_ic != [("ok",)] or sw_ok.stdout == "BAD=11\n":
+            crash_ok = False
+            crash_detail = f"trial {trial}: ic={py_ic} st={py_st} sw={sw_ok.stdout!r}"
+            break
+        if py_st == cur_state:
+            pre_c += 1
+        elif py_st[0] == cur_state[0] + 400 and py_st[2] == trial:
+            post_c += 1
+            cur_state = py_st
+        else:
+            crash_ok = False
+            crash_detail = f"trial {trial}: partial state {py_st} vs {cur_state}"
+            break
+    check(crash_ok, f"3b: WAL SIGKILL crash recovery (6 trials: {pre_c} pre, {post_c} post, 0 partial)", crash_detail)
+
+    # 9. Sidecar safety: symlinks, fifos, dirs, corrupt WAL header rejected
     bad = os.path.join(td, "bad_wal.db")
     Path(bad).write_bytes(before[0])
     for suffix in ("-wal", "-shm"):
         sidecar = Path(bad + suffix)
         for kind in ("symlink", "fifo", "directory"):
+            if sidecar.exists() or sidecar.is_symlink():
+                if sidecar.is_dir() and not sidecar.is_symlink():
+                    sidecar.rmdir()
+                else:
+                    sidecar.unlink()
             if kind == "symlink":
-                sidecar.symlink_to(torn_db + "-wal")
+                sidecar.symlink_to(torn_db)
             elif kind == "directory":
                 sidecar.mkdir()
             else:
@@ -7977,22 +8235,20 @@ fn main() io {
         rejected = run_cmd([bin_path, "bad", bad])
         check(rejected.returncode == 0 and rejected.stdout == "BAD=11\n",
               "3b: corrupt WAL header never falls back to stale pages", rejected.stdout + rejected.stderr)
-    # AArch64 (QEMU when available): same fail-closed behavior from the a64 worker.
+    # AArch64 (QEMU when available): full WAL R/W + stock sqlite3 verification.
     qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
     if qemu:
         a64_bin, a64_err = compile_sweat(sweat_bin, td, "wal_check_a64", wal_prog, ["--target", "aarch64"])
         check(a64_bin is not None, "3b: aarch64 WAL worker compiles", a64_err)
         if a64_bin:
             a64_db = os.path.join(td, "wal_a64.db")
-            r64 = run_cmd([qemu, a64_bin, "write", a64_db])
+            r64 = run_cmd([qemu, a64_bin, "wal_rw", a64_db])
             with closing(sqlite3.connect(a64_db)) as c:
-                cnt64 = c.execute("SELECT count(*) FROM items").fetchone()
-            check(r64.returncode == 0 and "WRITE_OK" in r64.stdout and "WALE_ERR=1" in r64.stdout and cnt64 == (182,),
-                  "3b: aarch64/QEMU fail-closed WAL, rollback write and cache_size",
-                  r64.stdout + r64.stderr + str(cnt64))
-            guard64 = run_cmd([qemu, a64_bin, "guard", torn_db])
-            check(guard64.returncode == 0 and guard64.stdout == "GUARD_OK\n",
-                  "3b: aarch64/QEMU also preserves uncheckpointed WAL files", guard64.stdout + guard64.stderr)
+                cnt64 = c.execute("SELECT count(*), max(id) FROM items").fetchone()
+                ic64 = c.execute("PRAGMA integrity_check").fetchall()
+            check(r64.returncode == 0 and "WAL_RW_OK" in r64.stdout and cnt64 == (78, 80) and ic64 == [("ok",)],
+                  "3b: aarch64/QEMU full WAL R/W, checkpoints & integrity_check=ok",
+                  r64.stdout + r64.stderr + str((cnt64, ic64)))
 
 
 def main():

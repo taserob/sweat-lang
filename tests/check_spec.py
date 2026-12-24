@@ -23,14 +23,14 @@ KEYWORDS = {
     "fail": "FAIL", "let": "LET", "var": "VAR", "inout": "INOUT",
     "ref": "REF", "spawn": "SPAWN", "scope": "SCOPE", "with": "WITH",
     "select": "SELECT", "default": "DEFAULT", "requires": "REQUIRES",
-    "ensures": "ENSURES", "example": "EXAMPLE", "assert": "ASSERT",
+    "ensures": "ENSURES", "example": "EXAMPLE", "assert": "ASSERT", "defer": "DEFER",
     "async": "ASYNC", "io": "IO", "fails": "FAILS", "effect": "EFFECT",
     "dyn": "DYN", "where": "WHERE", "true": "TRUE", "false": "FALSE",
     "pass": "PASS", "self": "SELF", "Self": "CAPSELF",
 }
 
 MULTI_OPS = [
-    ("..=", "DOTDOTEQ"), ("..", "DOTDOT"), ("->", "ARROW"), ("==", "EQEQ"),
+    ("...", "ELLIPSIS"), ("..=", "DOTDOTEQ"), ("..", "DOTDOT"), ("->", "ARROW"), ("==", "EQEQ"),
     ("!=", "BANGEQ"), ("<=", "LE"), (">=", "GE"), ("&&", "ANDAND"),
     ("||", "OROR"), ("<<", "LSHIFT"), (">>", "RSHIFT"), ("+=", "PLUSEQ"),
     (":=", "COLONEQ"),

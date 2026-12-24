@@ -175,7 +175,7 @@ const diagnostic = JSON.parse(typo.diag);
 assert.equal(diagnostic.code, "E0401");
 assert.equal(diagnostic.fixes.length, 1);
 const fix = diagnostic.fixes[0];
-assert.equal(fix.is_machine_applicable, false);
+assert.equal(fix.is_machine_applicable, true);
 const [edit] = fix.edits;
 assert.equal(source.slice(edit.start.byte, edit.end.byte), "cout");
 assert.equal(edit.new_text, "count");

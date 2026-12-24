@@ -167,6 +167,101 @@ def main():
         return
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        # GAP-35: std.sandbox.landlock_abi() matches the raw ABI query.
+        abi_src = root / "landlock_abi.swt"
+        abi_src.write_text(r'''module main
+use std.sandbox (landlock_abi)
+use std.io (println)
+use std.rt (to_int)
+fn main() io {
+  match landlock_abi() {
+    .ok(v) { println("ABI=" + String.from_int(to_int(v))) }
+    .err(e) { println("ERR=" + String.from_int(e.code)) }
+  }
+}
+''')
+        abi_exe = root / "landlock_abi_bin"
+        subprocess.run([compiler, "build", abi_src, "-o", abi_exe], check=True, timeout=90)
+        abi_out = subprocess.run(
+            [abi_exe], capture_output=True, text=True, check=True, timeout=15).stdout.strip()
+        host_abi = ctypes.CDLL(None).syscall(444, 0, 0, 1)
+        if host_abi >= 1:
+            assert abi_out == f"ABI={host_abi}", abi_out
+        else:
+            assert abi_out.startswith("ERR="), abi_out
+        print(f"landlock_abi() agrees with raw query ({abi_out})")
+        # GAP-38: std.os.current_username() is getpwuid(geteuid()).name.
+        user_src = root / "current_username.swt"
+        user_src.write_text(r'''module main
+use std.os (current_username, getpwuid, geteuid)
+use std.io (println)
+fn main() io {
+  var name: Option[String] = Option.none
+  match current_username() {
+    .ok(v) { name = v }
+    .err(_) { assert false }
+  }
+  var expect: Option[String] = Option.none
+  match getpwuid(geteuid()) {
+    .ok(ent) {
+      match ent {
+        .some(e) { expect = Option.some(e.name) }
+        .none {}
+      }
+    }
+    .err(_) { assert false }
+  }
+  match name {
+    .some(n) {
+      assert n.len() > 0usize
+      match expect {
+        .some(x) { assert n == x }
+        .none { assert false }
+      }
+    }
+    .none { assert expect.is_none() }
+  }
+  println("ok")
+}
+''')
+        user_exe = root / "current_username_bin"
+        subprocess.run([compiler, "build", user_src, "-o", user_exe], check=True, timeout=90)
+        user_out = subprocess.run(
+            [user_exe], capture_output=True, text=True, check=True, timeout=15)
+        assert user_out.stdout.strip() == "ok", user_out.stdout
+        print("current_username() matches getpwuid(geteuid())")
+        # GAP B1: can_execute_nofollow refuses a final symlink that
+        # can_execute follows; plain/exec regular files keep faccessat2
+        # advisory semantics.
+        exec_path = root / "tool"
+        exec_path.write_text("#!/bin/sh\n")
+        exec_path.chmod(0o755)
+        plain_path = root / "plain"
+        plain_path.write_text("x")
+        plain_path.chmod(0o644)
+        link_path = root / "tool-link"
+        link_path.symlink_to(exec_path)
+        nf_src = root / "can_execute_nofollow.swt"
+        nf_src.write_text(r'''module main
+use std.fs (can_execute, can_execute_nofollow)
+use std.io (println)
+fn main() io {
+  assert can_execute("__EXEC__")
+  assert can_execute_nofollow("__EXEC__")
+  assert !can_execute("__PLAIN__")
+  assert !can_execute_nofollow("__PLAIN__")
+  assert can_execute("__LINK__")
+  assert !can_execute_nofollow("__LINK__")
+  assert !can_execute_nofollow("__MISSING__")
+  println("ok")
+}
+'''.replace("__EXEC__", str(exec_path)).replace("__PLAIN__", str(plain_path)).replace("__LINK__", str(link_path)).replace("__MISSING__", str(root / "absent")))
+        nf_exe = root / "can_execute_nofollow_bin"
+        subprocess.run([compiler, "build", nf_src, "-o", nf_exe], check=True, timeout=90)
+        nf_out = subprocess.run(
+            [nf_exe], capture_output=True, text=True, check=True, timeout=15)
+        assert nf_out.stdout.strip() == "ok", nf_out.stdout
+        print("can_execute_nofollow refuses final symlink, matches faccessat2 otherwise")
         src = root / "sandbox.swt"
         src.write_text(PROGRAM)
         for name in ("read", "read2", "write", "write2"):

@@ -1,0 +1,925 @@
+module ecs.world
+
+// Single audited unsafe kernel module for `packages/ecs`.
+// All type-erased column storage is isolated here and guarded by compile-time
+// monomorph fingerprints (`@type_name(T)`, `@layout_hash(T)`, `@size_of(T)`, `@align_of(T)`)
+// plus Option-tombstone checkout slots so double-checkout and ComponentId mismatches
+// safely return `none`/`false` with zero undefined behavior.
+
+use ecs (Column, Component, ComponentId, Entity, EntityAllocator)
+use ecs.commands (CmdBuf, Commands, ComponentCmd)
+use ecs.query (Query, Query1Cb, Query2Cb, Query2MutReadCb, Query3Cb, QueryCb, query1, query2, query2_mut_read, query2_with, query2_without, query3, run_query, unpack_col)
+use std.rt (
+  addr_of, alloc_scope_allocs, alloc_scope_begin, alloc_scope_end,
+  heap_alloc, heap_alloc_count, heap_free, load_u64, store_u32, store_u64, str_ptr, to_u32, to_usize,
+)
+use std.strings (Builder)
+
+/// Read-only scoped column visitor passed to `column_ref[T]`.
+pub trait ColumnRefCb[T: Component] {
+  fn visit(inout self, ref col: Column[T])
+}
+
+/// Mutable scoped column visitor passed to `column_mut[T]`.
+pub trait ColumnMutCb[T: Component] {
+  fn visit(inout self, inout col: Column[T])
+}
+
+// --- Audited low-level Option[Column[T]] heap slot kernel ---
+
+// Fast word-copy for 8-byte aligned Option[Column[T]] slots (104 bytes on x86-64/AArch64/Wasm32).
+@inline(always)
+fn copy_aligned_words(dst: RawPtr, src: RawPtr, sz: USize) unsafe {
+  var off = 0usize
+  while off < sz {
+    store_u64(dst, off, load_u64(src, off))
+    off += 8usize
+  }
+}
+
+fn alloc_erased_col[T: Component]() unsafe -> RawPtr {
+  let sz = to_usize(@size_of(Option[Column[T]]))
+  let ptr = heap_alloc(sz)
+  let slot: Option[Column[T]] = Option.some(Column.new.[T]())
+  copy_aligned_words(ptr, addr_of(slot), sz)
+  store_u32(addr_of(slot), 0usize, 0u32)
+  ptr
+}
+
+@inline(always)
+fn take_erased_col[T: Component](ptr: RawPtr) unsafe -> Option[Column[T]] {
+  let sz = to_usize(@size_of(Option[Column[T]]))
+  let out: Option[Column[T]] = Option.none
+  copy_aligned_words(addr_of(out), ptr, sz)
+  store_u32(ptr, 0usize, 0u32)
+  out
+}
+
+@inline(always)
+fn put_erased_col[T: Component](ptr: RawPtr, col: Column[T]) unsafe {
+  let sz = to_usize(@size_of(Option[Column[T]]))
+  let slot: Option[Column[T]] = Option.some(col)
+  copy_aligned_words(ptr, addr_of(slot), sz)
+  store_u32(addr_of(slot), 0usize, 0u32)
+}
+
+fn drop_erased_col[T: Component](ptr: RawPtr) unsafe {
+  let old = take_erased_col.[T](ptr)
+  let _ = old
+  heap_free(ptr)
+}
+
+fn remove_slot_erased[T: Component](ptr: RawPtr, slot: U32) -> Bool {
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  var col = opt else { return false }
+  let removed = (inout col).remove_slot_drop(slot)
+  unsafe { put_erased_col.[T](ptr, col) }
+  removed
+}
+
+fn has_slot_erased[T: Component](ptr: RawPtr, slot: U32) -> Bool {
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  let col = opt else { return false }
+  let present = col.has_slot(slot)
+  unsafe { put_erased_col.[T](ptr, col) }
+  present
+}
+
+fn len_erased[T: Component](ptr: RawPtr) -> USize {
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  let col = opt else { return 0usize }
+  let n = col.len()
+  unsafe { put_erased_col.[T](ptr, col) }
+  n
+}
+
+fn sort_erased[T: Component](ptr: RawPtr) {
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  var col = opt else { return }
+  (inout col).sort_by_slot()
+  unsafe { put_erased_col.[T](ptr, col) }
+}
+
+fn clear_erased[T: Component](ptr: RawPtr) {
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  var col = opt else { return }
+  (inout col).clear()
+  unsafe { put_erased_col.[T](ptr, col) }
+}
+
+fn reserve_sparse_erased[T: Component](ptr: RawPtr, count: USize) {
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  var col = opt else { return }
+  (inout col).reserve_sparse(count)
+  unsafe { put_erased_col.[T](ptr, col) }
+}
+
+fn encode_slots_erased[T: Component](ptr: RawPtr) -> String {
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  let col = opt else { return "[]" }
+  var b = Builder.new()
+  (inout b).push_str("[")
+  for i in 0usize..col.dense_ent.len() {
+    if i > 0usize { (inout b).push_str(",") }
+    let s = col.dense_ent[i]
+    (inout b).push_str("{s}")
+  }
+  (inout b).push_str("]")
+  unsafe { put_erased_col.[T](ptr, col) }
+  b.as_string()
+}
+
+struct ErasedColumn {
+  name: String
+  type_name: String
+  layout_hash: Int
+  size_bytes: Int
+  align_bytes: Int
+  ptr: RawPtr
+  remove_slot_fn: fn(RawPtr, U32) -> Bool
+  has_slot_fn: fn(RawPtr, U32) -> Bool
+  len_fn: fn(RawPtr) -> USize
+  sort_fn: fn(RawPtr) -> Unit
+  clear_fn: fn(RawPtr) -> Unit
+  reserve_sparse_fn: fn(RawPtr, USize) -> Unit
+  encode_slots_fn: fn(RawPtr) -> String
+  drop_fn: fn(RawPtr) -> Unit
+}
+
+@inline(always)
+fn col_matches_type[T: Component](ref entry: ErasedColumn) -> Bool {
+  if entry.layout_hash != @layout_hash(T) { return false }
+  if entry.size_bytes != @size_of(T) { return false }
+  if entry.align_bytes != @align_of(T) { return false }
+  let tn = @type_name(T)
+  if str_ptr(entry.type_name) == str_ptr(tn) { return true }
+  entry.type_name == tn
+}
+
+/// Sparse-set ECS World with single-owner deterministic storage.
+/// Structural mutations (`despawn`, `sort_columns`, `clear`) require zero checked-out columns
+/// (enforcing the structural-change safe-point rule).
+pub resource struct World {
+  alloc: EntityAllocator
+  columns: List[ErasedColumn]
+  current_tick: U32
+  checked_out: USize
+}
+
+impl Drop for World {
+  fn drop(inout self) {
+    let n = self.columns.len()
+    for i in 0usize..n {
+      let df = self.columns[i].drop_fn
+      df(self.columns[i].ptr)
+    }
+  }
+}
+
+impl World {
+  pub fn new() -> World {
+    World.with_tag(1u8)
+  }
+
+  pub fn with_tag(world_tag: U8) -> World {
+    World(
+      alloc: EntityAllocator.new(world_tag),
+      columns: List.empty(),
+      current_tick: 1u32,
+      checked_out: 0usize,
+    )
+  }
+
+  pub fn with_cap(world_tag: U8, max_entities: U32) -> World {
+    World(
+      alloc: EntityAllocator.with_cap(world_tag, max_entities),
+      columns: List.empty(),
+      current_tick: 1u32,
+      checked_out: 0usize,
+    )
+  }
+
+  pub fn world_tag(ref self) -> U8 { self.alloc.world_tag }
+  pub fn tick(ref self) -> U32 { self.current_tick }
+  pub fn advance_tick(inout self) -> U32 {
+    if self.current_tick < 4294967295u32 {
+      self.current_tick += 1u32
+    }
+    self.current_tick
+  }
+  pub fn entity_count(ref self) -> USize { self.alloc.len() }
+  pub fn retired_slots(ref self) -> USize { self.alloc.retired() }
+  pub fn component_count(ref self) -> USize { self.columns.len() }
+  pub fn checked_out_count(ref self) -> USize { self.checked_out }
+
+  pub fn reserve_entities(inout self, capacity: USize) {
+    (inout self.alloc).reserve(capacity)
+    for i in 0usize..self.columns.len() {
+      let rf = self.columns[i].reserve_sparse_fn
+      rf(self.columns[i].ptr, capacity)
+    }
+  }
+
+  pub fn component_id_by_name(ref self, name: String) -> Option[ComponentId] {
+    for i in 0usize..self.columns.len() {
+      if self.columns[i].name == name { return Option.some(ComponentId(index: to_u32(i))) }
+    }
+    Option.none
+  }
+
+  pub fn component_name(ref self, id: ComponentId) -> Option[String] {
+    let idx = to_usize(id.index)
+    if idx >= self.columns.len() { return Option.none }
+    Option.some(self.columns[idx].name)
+  }
+
+  pub fn component_len(ref self, id: ComponentId) -> Option[USize] {
+    let idx = to_usize(id.index)
+    if idx >= self.columns.len() { return Option.none }
+    let lf = self.columns[idx].len_fn
+    Option.some(lf(self.columns[idx].ptr))
+  }
+
+  pub fn has_component(ref self, e: Entity, id: ComponentId) -> Bool {
+    if !self.alive(e) { return false }
+    let idx = to_usize(id.index)
+    if idx >= self.columns.len() { return false }
+    let hf = self.columns[idx].has_slot_fn
+    hf(self.columns[idx].ptr, e.slot())
+  }
+
+  pub fn spawn_entity(inout self) -> Option[Entity] {
+    if self.checked_out != 0usize { return Option.none }
+    (inout self.alloc).spawn_entity()
+  }
+
+  @inline(always)
+  pub fn alive(ref self, e: Entity) -> Bool {
+    self.alloc.alive(e)
+  }
+
+  pub fn entity_at_slot(ref self, slot: U32) -> Option[Entity] {
+    self.alloc.entity_at_slot(slot)
+  }
+
+  /// Despawn an entity and drop all its components across every registered column.
+  /// Enforces the structural-change safe-point rule: refuses while any column is checked out.
+  pub fn despawn(inout self, e: Entity) -> Bool {
+    if self.checked_out != 0usize || !self.alloc.alive(e) { return false }
+    let slot = e.slot()
+    let n = self.columns.len()
+    for i in 0usize..n {
+      let rf = self.columns[i].remove_slot_fn
+      let _ = rf(self.columns[i].ptr, slot)
+    }
+    (inout self.alloc).despawn(e)
+  }
+
+  /// Advance a live entity's slot generation monotonically (for testing retirement at U32.max).
+  pub fn force_slot_generation(inout self, e: Entity, gen: U32) -> Option[Entity] {
+    (inout self.alloc).force_slot_generation(e, gen)
+  }
+
+  /// Flush deferred structural `Commands` in exact FIFO order at a safe point.
+  /// Returns `(tag, entity)` pairs for each spawned entity in execution order.
+  pub fn flush_commands(inout self, inout cmds: Commands) -> List[(U64, Entity)] {
+    var spawned: List[(U64, Entity)] = List.empty()
+    if self.checked_out != 0usize { return spawned }
+    while let cmd = (inout cmds.queue).pop_front() {
+      match cmd {
+        .spawn_entity(tag) {
+          match (inout self).spawn_entity() {
+            .some(e) { (inout spawned).push((tag, e)) }
+            .none {}
+          }
+        }
+        .despawn(entity) {
+          let _ = (inout self).despawn(entity)
+        }
+      }
+    }
+    spawned
+  }
+
+  /// Canonicalize all registered columns into ascending entity-slot order for deterministic replay.
+  /// Returns `false` if any column is currently checked out.
+  pub fn sort_columns(inout self) -> Bool {
+    if self.checked_out != 0usize { return false }
+    for i in 0usize..self.columns.len() {
+      let sf = self.columns[i].sort_fn
+      sf(self.columns[i].ptr)
+    }
+    true
+  }
+
+  /// Remove all live entities and clear all registered columns while retaining backing capacity.
+  pub fn clear(inout self) -> Bool {
+    if self.checked_out != 0usize { return false }
+    for i in 0usize..self.columns.len() {
+      let cf = self.columns[i].clear_fn
+      cf(self.columns[i].ptr)
+    }
+    (inout self.alloc).clear()
+    true
+  }
+
+  /// Canonical JSON state encoding suitable for deterministic replay comparison
+  /// and `packages/simulation` `StateModel.encode` / `Model.snapshot`.
+  pub fn encode_state(ref self) -> String {
+    var b = Builder.new()
+    let tag = self.alloc.world_tag
+    let tick = self.current_tick
+    let live = self.alloc.len()
+    let retired = self.alloc.retired()
+    (inout b).push_str("{\"tag\":{tag},\"tick\":{tick},\"live\":{live},\"retired\":{retired},\"entities\":[")
+    var first_ent = true
+    let total_slots = self.alloc.slots_allocated()
+    for s in 0usize..total_slots {
+      match self.alloc.entity_at_slot(to_u32(s)) {
+        .some(e) {
+          if !first_ent { (inout b).push_str(",") }
+          first_ent = false
+          let sl = e.slot()
+          let gn = e.generation()
+          (inout b).push_str("\"{sl}:{gn}\"")
+        }
+        .none {}
+      }
+    }
+    (inout b).push_str("],\"columns\":[")
+    for ci in 0usize..self.columns.len() {
+      if ci > 0usize { (inout b).push_str(",") }
+      let cname = self.columns[ci].name.json_quote()
+      let ef = self.columns[ci].encode_slots_fn
+      let slots_json = ef(self.columns[ci].ptr)
+      (inout b).push_str("{\"name\":")
+      (inout b).push_str(cname)
+      (inout b).push_str(",\"slots\":")
+      (inout b).push_str(slots_json)
+      (inout b).push_str("}")
+    }
+    (inout b).push_str("]}")
+    b.as_string()
+  }
+}
+
+// --- Monomorph-checked generic World operations ---
+
+/// Register a component column `T` under `name`.
+/// Idempotent if the same `(name, T)` was already registered.
+pub fn register[T: Component](inout w: World, name: String) -> ComponentId {
+  for i in 0usize..w.columns.len() {
+    if w.columns[i].name == name && col_matches_type.[T](ref w.columns[i]) {
+      return ComponentId(index: to_u32(i))
+    }
+  }
+  let ptr = unsafe { alloc_erased_col.[T]() }
+  let entry = ErasedColumn(
+    name: name,
+    type_name: @type_name(T),
+    layout_hash: @layout_hash(T),
+    size_bytes: @size_of(T),
+    align_bytes: @align_of(T),
+    ptr: ptr,
+    remove_slot_fn: fn(p: RawPtr, s: U32) -> Bool { remove_slot_erased.[T](p, s) },
+    has_slot_fn: fn(p: RawPtr, s: U32) -> Bool { has_slot_erased.[T](p, s) },
+    len_fn: fn(p: RawPtr) -> USize { len_erased.[T](p) },
+    sort_fn: fn(p: RawPtr) -> Unit { sort_erased.[T](p) },
+    clear_fn: fn(p: RawPtr) -> Unit { clear_erased.[T](p) },
+    reserve_sparse_fn: fn(p: RawPtr, c: USize) -> Unit { reserve_sparse_erased.[T](p, c) },
+    encode_slots_fn: fn(p: RawPtr) -> String { encode_slots_erased.[T](p) },
+    drop_fn: fn(p: RawPtr) -> Unit { unsafe { drop_erased_col.[T](p) } },
+  )
+  let id = ComponentId(index: to_u32(w.columns.len()))
+  (inout w.columns).push(entry)
+  id
+}
+
+/// Pre-reserve dense and sparse capacity for a registered component column.
+pub fn reserve_component[T: Component](inout w: World, id: ComponentId, dense_cap: USize, sparse_cap: USize) -> Bool {
+  let idx = to_usize(id.index)
+  if idx >= w.columns.len() || !col_matches_type.[T](ref w.columns[idx]) { return false }
+  let ptr = w.columns[idx].ptr
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  var col = opt else { return false }
+  (inout col).reserve(dense_cap, sparse_cap)
+  unsafe { put_erased_col.[T](ptr, col) }
+  true
+}
+
+/// Insert or overwrite a component on live entity `e`.
+/// Safely returns `false` (dropping `value`) if `e` is dead/foreign, `id` mismatches `T`, or column is checked out.
+pub fn insert[T: Component](inout w: World, e: Entity, id: ComponentId, value: T) -> Bool {
+  if !w.alloc.alive(e) { return false }
+  let idx = to_usize(id.index)
+  if idx >= w.columns.len() || !col_matches_type.[T](ref w.columns[idx]) { return false }
+  let ptr = w.columns[idx].ptr
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  var col = opt else { return false }
+  (inout col).set_slot(e.slot(), value, w.current_tick)
+  unsafe { put_erased_col.[T](ptr, col) }
+  true
+}
+
+/// Insert a component, returning `(true, old)` on success or `(false, some(value))` on refusal
+/// so move-only `resource` payloads survive refusal without being dropped.
+pub fn insert_or_return[T: Component](inout w: World, e: Entity, id: ComponentId, value: T) -> (Bool, Option[T]) {
+  if !w.alloc.alive(e) { return (false, Option.some(value)) }
+  let idx = to_usize(id.index)
+  if idx >= w.columns.len() || !col_matches_type.[T](ref w.columns[idx]) {
+    return (false, Option.some(value))
+  }
+  let ptr = w.columns[idx].ptr
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  var col = opt else { return (false, Option.some(value)) }
+  let old = (inout col).insert_slot(e.slot(), value, w.current_tick)
+  unsafe { put_erased_col.[T](ptr, col) }
+  (true, old)
+}
+
+/// Remove and return a component from live entity `e` via O(1) swap-remove.
+/// Returns `none` safely if `e` is dead/foreign, `id` mismatches `T`, or component is absent.
+pub fn remove[T: Component](inout w: World, e: Entity, id: ComponentId) -> Option[T] {
+  if !w.alloc.alive(e) { return Option.none }
+  let idx = to_usize(id.index)
+  if idx >= w.columns.len() || !col_matches_type.[T](ref w.columns[idx]) { return Option.none }
+  let ptr = w.columns[idx].ptr
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  var col = opt else { return Option.none }
+  let removed = (inout col).remove_slot(e.slot())
+  unsafe { put_erased_col.[T](ptr, col) }
+  removed
+}
+
+/// Read a copyable component by value. Monomorph-checked against `id`.
+/// Instantiating for a move-only `resource` type is a compile error (`E1044`).
+pub fn get_copy[T: Component](ref w: World, e: Entity, id: ComponentId) -> Option[T] {
+  if !w.alloc.alive(e) { return Option.none }
+  let idx = to_usize(id.index)
+  if idx >= w.columns.len() || !col_matches_type.[T](ref w.columns[idx]) { return Option.none }
+  let ptr = w.columns[idx].ptr
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  let col = opt else { return Option.none }
+  let val = col.get_copy(e.slot())
+  unsafe { put_erased_col.[T](ptr, col) }
+  val
+}
+
+/// Alias for `get_copy[T]` for copyable components.
+pub fn get[T: Component](ref w: World, e: Entity, id: ComponentId) -> Option[T] {
+  get_copy.[T](ref w, e, id)
+}
+
+/// Scoped read-only access to a typed `Column[T]`.
+/// Returns `false` safely on `ComponentId` type mismatch or double checkout.
+pub fn column_ref[T: Component, Cb: ColumnRefCb[T]](ref w: World, id: ComponentId, inout cb: Cb) -> Bool {
+  let idx = to_usize(id.index)
+  if idx >= w.columns.len() || !col_matches_type.[T](ref w.columns[idx]) { return false }
+  let ptr = w.columns[idx].ptr
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  let col = opt else { return false }
+  (inout cb).visit(ref col)
+  unsafe { put_erased_col.[T](ptr, col) }
+  true
+}
+
+/// Scoped mutable access to a typed `Column[T]`.
+/// Returns `false` safely on `ComponentId` type mismatch or double checkout.
+pub fn column_mut[T: Component, Cb: ColumnMutCb[T]](inout w: World, id: ComponentId, inout cb: Cb) -> Bool {
+  let idx = to_usize(id.index)
+  if idx >= w.columns.len() || !col_matches_type.[T](ref w.columns[idx]) { return false }
+  let ptr = w.columns[idx].ptr
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  var col = opt else { return false }
+  w.checked_out += 1usize
+  (inout cb).visit(inout col)
+  unsafe { put_erased_col.[T](ptr, col) }
+  w.checked_out -= 1usize
+  true
+}
+
+/// Check out a typed `Column[T]` for building arbitrary-arity pack `Query[...Ts: Component]` values.
+/// Leaves the column slot empty until `restore_column` is called, preventing aliasing and
+/// rejecting duplicate `ComponentId` checkouts safely with `none`.
+pub fn take_column[T: Component](inout w: World, id: ComponentId) -> Option[Column[T]] {
+  let idx = to_usize(id.index)
+  if idx >= w.columns.len() || !col_matches_type.[T](ref w.columns[idx]) { return Option.none }
+  let ptr = w.columns[idx].ptr
+  let opt = unsafe { take_erased_col.[T](ptr) }
+  match opt {
+    .some(col) {
+      w.checked_out += 1usize
+      Option.some(col)
+    }
+    .none { Option.none }
+  }
+}
+
+/// Return a checked-out `Column[T]` to `World`.
+/// Returns `none` on success, or `some(col)` on invalid `id`/type mismatch/not checked out.
+pub fn restore_column[T: Component](inout w: World, id: ComponentId, col: Column[T]) -> Option[Column[T]] {
+  let idx = to_usize(id.index)
+  if idx >= w.columns.len() || !col_matches_type.[T](ref w.columns[idx]) {
+    return Option.some(col)
+  }
+  let ptr = w.columns[idx].ptr
+  let existing = unsafe { take_erased_col.[T](ptr) }
+  match existing {
+    .some(prev) {
+      unsafe { put_erased_col.[T](ptr, prev) }
+      Option.some(col)
+    }
+    .none {
+      unsafe { put_erased_col.[T](ptr, col) }
+      if w.checked_out > 0usize { w.checked_out -= 1usize }
+      Option.none
+    }
+  }
+}
+
+/// Run a 1-component query directly on a registered column.
+pub fn run_query1[A: Component, Cb: Query1Cb[A]](inout w: World, id_a: ComponentId, inout cb: Cb) -> Bool {
+  let opt_a = take_column.[A](inout w, id_a)
+  var ca = opt_a else { return false }
+  query1(inout ca, inout cb)
+  let _ = restore_column.[A](inout w, id_a, ca)
+  true
+}
+
+/// Run a 2-component query with automatic smallest-dense-column selection and disjointness enforcement.
+pub fn run_query2[A: Component, B: Component, Cb: Query2Cb[A, B]](inout w: World, id_a: ComponentId, id_b: ComponentId, inout cb: Cb) -> Bool {
+  let opt_a = take_column.[A](inout w, id_a)
+  var ca = opt_a else { return false }
+  let opt_b = take_column.[B](inout w, id_b)
+  var cb_col = opt_b else {
+    let _ = restore_column.[A](inout w, id_a, ca)
+    return false
+  }
+  query2(inout ca, inout cb_col, inout cb)
+  let _ = restore_column.[B](inout w, id_b, cb_col)
+  let _ = restore_column.[A](inout w, id_a, ca)
+  true
+}
+
+/// Run a 2-component query with mutable `A`, read-only `ref B`, and smallest-dense-column selection.
+pub fn run_query2_mut_read[A: Component, B: Component, Cb: Query2MutReadCb[A, B]](inout w: World, id_a: ComponentId, id_b: ComponentId, inout cb: Cb) -> Bool {
+  let opt_a = take_column.[A](inout w, id_a)
+  var ca = opt_a else { return false }
+  let opt_b = take_column.[B](inout w, id_b)
+  let cb_col = opt_b else {
+    let _ = restore_column.[A](inout w, id_a, ca)
+    return false
+  }
+  query2_mut_read(inout ca, ref cb_col, inout cb)
+  let _ = restore_column.[B](inout w, id_b, cb_col)
+  let _ = restore_column.[A](inout w, id_a, ca)
+  true
+}
+
+/// Run a 2-component query filtered by `With[W]`.
+pub fn run_query2_with[A: Component, B: Component, W: Component, Cb: Query2Cb[A, B]](
+  inout w: World,
+  id_a: ComponentId,
+  id_b: ComponentId,
+  id_w: ComponentId,
+  inout cb: Cb,
+) -> Bool {
+  let opt_a = take_column.[A](inout w, id_a)
+  var ca = opt_a else { return false }
+  let opt_b = take_column.[B](inout w, id_b)
+  var cb_col = opt_b else {
+    let _ = restore_column.[A](inout w, id_a, ca)
+    return false
+  }
+  let opt_w = take_column.[W](inout w, id_w)
+  let cw = opt_w else {
+    let _ = restore_column.[B](inout w, id_b, cb_col)
+    let _ = restore_column.[A](inout w, id_a, ca)
+    return false
+  }
+  query2_with(inout ca, inout cb_col, ref cw, inout cb)
+  let _ = restore_column.[W](inout w, id_w, cw)
+  let _ = restore_column.[B](inout w, id_b, cb_col)
+  let _ = restore_column.[A](inout w, id_a, ca)
+  true
+}
+
+/// Run a 2-component query filtered by `Without[W]`.
+pub fn run_query2_without[A: Component, B: Component, W: Component, Cb: Query2Cb[A, B]](
+  inout w: World,
+  id_a: ComponentId,
+  id_b: ComponentId,
+  id_w: ComponentId,
+  inout cb: Cb,
+) -> Bool {
+  let opt_a = take_column.[A](inout w, id_a)
+  var ca = opt_a else { return false }
+  let opt_b = take_column.[B](inout w, id_b)
+  var cb_col = opt_b else {
+    let _ = restore_column.[A](inout w, id_a, ca)
+    return false
+  }
+  let opt_w = take_column.[W](inout w, id_w)
+  let cw = opt_w else {
+    let _ = restore_column.[B](inout w, id_b, cb_col)
+    let _ = restore_column.[A](inout w, id_a, ca)
+    return false
+  }
+  query2_without(inout ca, inout cb_col, ref cw, inout cb)
+  let _ = restore_column.[W](inout w, id_w, cw)
+  let _ = restore_column.[B](inout w, id_b, cb_col)
+  let _ = restore_column.[A](inout w, id_a, ca)
+  true
+}
+
+/// Run a 3-component query with automatic smallest-dense-column selection.
+pub fn run_query3[A: Component, B: Component, C: Component, Cb: Query3Cb[A, B, C]](
+  inout w: World,
+  id_a: ComponentId,
+  id_b: ComponentId,
+  id_c: ComponentId,
+  inout cb: Cb,
+) -> Bool {
+  let opt_a = take_column.[A](inout w, id_a)
+  var ca = opt_a else { return false }
+  let opt_b = take_column.[B](inout w, id_b)
+  var cb_col = opt_b else {
+    let _ = restore_column.[A](inout w, id_a, ca)
+    return false
+  }
+  let opt_c = take_column.[C](inout w, id_c)
+  var cc = opt_c else {
+    let _ = restore_column.[B](inout w, id_b, cb_col)
+    let _ = restore_column.[A](inout w, id_a, ca)
+    return false
+  }
+  query3(inout ca, inout cb_col, inout cc, inout cb)
+  let _ = restore_column.[C](inout w, id_c, cc)
+  let _ = restore_column.[B](inout w, id_b, cb_col)
+  let _ = restore_column.[A](inout w, id_a, ca)
+  true
+}
+
+/// Flush deferred typed `CmdBuf[ComponentCmd[T]]` into component `id` in exact FIFO order.
+/// Returns the number of commands applied.
+pub fn flush_component_cmds[T: Component](inout w: World, id: ComponentId, inout buf: CmdBuf[ComponentCmd[T]]) -> USize {
+  var applied = 0usize
+  while let cmd = (inout buf).pop_front() {
+    match cmd {
+      .insert(entity, value) {
+        if insert.[T](inout w, entity, id, value) { applied += 1usize }
+      }
+      .remove(entity) {
+        if remove.[T](inout w, entity, id).is_some() { applied += 1usize }
+      }
+    }
+  }
+  applied
+}
+
+struct WPos { pub x: Int, pub y: Int }
+struct WVel { pub dx: Int, pub dy: Int }
+struct WHp { pub hp: Int }
+struct WArmor { pub def: Int }
+struct WTeam { pub id: Int }
+
+impl Component for WPos {}
+impl Component for WVel {}
+impl Component for WHp {}
+impl Component for WArmor {}
+impl Component for WTeam {}
+
+resource struct WResource {
+  pub id: Int
+  pub drops: Box[Int]
+}
+impl Component for WResource {}
+impl Drop for WResource {
+  fn drop(inout self) {
+    self.drops.set(self.drops.get() + 1)
+  }
+}
+
+struct WIntegrate { pub steps: USize }
+impl Query2Cb[WPos, WVel] for WIntegrate {
+  fn visit(inout self, _slot: U32, inout p: WPos, inout v: WVel) {
+    p.x += v.dx
+    p.y += v.dy
+    self.steps += 1usize
+  }
+}
+
+struct WSumX { pub sum: Int }
+impl ColumnRefCb[WPos] for WSumX {
+  fn visit(inout self, ref col: Column[WPos]) {
+    for i in 0usize..col.len() { self.sum += col.dense[i].x }
+  }
+}
+
+struct WScaleX { pub k: Int }
+impl ColumnMutCb[WPos] for WScaleX {
+  fn visit(inout self, inout col: Column[WPos]) {
+    for i in 0usize..col.len() { col.dense[i].x *= self.k }
+  }
+}
+
+struct WPack5Sys { pub checksum: Int, pub count: USize }
+impl QueryCb[Query[WPos, WVel, WHp, WArmor, WTeam]] for WPack5Sys {
+  fn run(inout self, inout q: Query[WPos, WVel, WHp, WArmor, WTeam]) {
+    let n = q.cols.0.len()
+    for i in 0usize..n {
+      let slot = q.cols.0.dense_ent[i]
+      let i1 = q.cols.1.dense_index_of(slot) else { continue }
+      let i2 = q.cols.2.dense_index_of(slot) else { continue }
+      let i3 = q.cols.3.dense_index_of(slot) else { continue }
+      let i4 = q.cols.4.dense_index_of(slot) else { continue }
+      q.cols.0.dense[i].x += q.cols.1.dense[i1].dx + q.cols.2.dense[i2].hp + q.cols.3.dense[i3].def + q.cols.4.dense[i4].id
+      self.checksum += q.cols.0.dense[i].x
+      self.count += 1usize
+    }
+  }
+}
+
+test "world_monomorph_checked_component_id_mismatch_and_resource_drops" {
+  let drops = Box.new(0)
+  if true {
+    var w = World.with_tag(3u8)
+    let id_pos = register.[WPos](inout w, "pos")
+    let id_vel = register.[WVel](inout w, "vel")
+    let id_res = register.[WResource](inout w, "res")
+    assert register.[WPos](inout w, "pos") == id_pos
+
+    let e0 = (inout w).spawn_entity() else panic("e0")
+    let e1 = (inout w).spawn_entity() else panic("e1")
+    assert insert.[WPos](inout w, e0, id_pos, WPos(x: 10, y: 20))
+    assert insert.[WVel](inout w, e0, id_vel, WVel(dx: 1, dy: 2))
+    assert insert.[WResource](inout w, e0, id_res, WResource(id: 100, drops: drops))
+    assert insert.[WResource](inout w, e1, id_res, WResource(id: 200, drops: drops))
+
+    // ComponentId type mismatch safely returns none/false (never UB!)
+    assert get.[WVel](ref w, e0, id_pos).is_none()
+    assert get_copy.[WPos](ref w, e0, id_vel).is_none()
+    assert !insert.[WVel](inout w, e0, id_pos, WVel(dx: 9, dy: 9))
+    assert remove.[WVel](inout w, e0, id_pos).is_none()
+    assert take_column.[WVel](inout w, id_pos).is_none()
+
+    // Safe-point rule: despawn refused while a column is checked out
+    let checked = take_column.[WPos](inout w, id_pos) else panic("take pos")
+    assert !(inout w).despawn(e0)
+    assert take_column.[WPos](inout w, id_pos).is_none()
+    assert restore_column.[WPos](inout w, id_pos, checked).is_none()
+
+    // Despawn drops move-only resource on e0
+    assert drops.get() == 0
+    assert (inout w).despawn(e0)
+    assert drops.get() == 1
+    assert !w.alive(e0) && w.alive(e1)
+    assert get.[WPos](ref w, e0, id_pos).is_none()
+    assert !w.has_component(e0, id_res)
+
+    // column_ref / column_mut visitors
+    assert insert.[WPos](inout w, e1, id_pos, WPos(x: 7, y: 0))
+    var scale = WScaleX(k: 3)
+    assert column_mut.[WPos, WScaleX](inout w, id_pos, inout scale)
+    var sumx = WSumX(sum: 0)
+    assert column_ref.[WPos, WSumX](ref w, id_pos, inout sumx)
+    assert sumx.sum == 21
+  }
+  // Dropping World drops remaining WResource on e1
+  assert drops.get() == 2
+}
+
+test "world_pack_query_5_components_and_canonical_sort_determinism" {
+  var w = World.new()
+  let id_p = register.[WPos](inout w, "pos")
+  let id_v = register.[WVel](inout w, "vel")
+  let id_h = register.[WHp](inout w, "hp")
+  let id_a = register.[WArmor](inout w, "armor")
+  let id_t = register.[WTeam](inout w, "team")
+
+  let e0 = (inout w).spawn_entity() else panic("e0")
+  let e1 = (inout w).spawn_entity() else panic("e1")
+  let e2 = (inout w).spawn_entity() else panic("e2")
+  assert insert.[WPos](inout w, e2, id_p, WPos(x: 2, y: 0))
+  assert insert.[WPos](inout w, e0, id_p, WPos(x: 0, y: 0))
+  assert insert.[WPos](inout w, e1, id_p, WPos(x: 1, y: 0))
+  for e in [e0, e1, e2] {
+    assert insert.[WVel](inout w, e, id_v, WVel(dx: 10, dy: 0))
+    assert insert.[WHp](inout w, e, id_h, WHp(hp: 100))
+    assert insert.[WArmor](inout w, e, id_a, WArmor(def: 5))
+    assert insert.[WTeam](inout w, e, id_t, WTeam(id: 1))
+  }
+
+  // Build 5-component pack Query[WPos, WVel, WHp, WArmor, WTeam] directly from World!
+  let c0 = take_column.[WPos](inout w, id_p) else panic("c0")
+  let c1 = take_column.[WVel](inout w, id_v) else panic("c1")
+  let c2 = take_column.[WHp](inout w, id_h) else panic("c2")
+  let c3 = take_column.[WArmor](inout w, id_a) else panic("c3")
+  let c4 = take_column.[WTeam](inout w, id_t) else panic("c4")
+  var q5 = Query.[WPos, WVel, WHp, WArmor, WTeam](cols: (c0, c1, c2, c3, c4))
+  var sys = WPack5Sys(checksum: 0, count: 0usize)
+  run_query(inout q5, inout sys)
+  assert sys.count == 3usize
+  assert sys.checksum == (0 + 116) + (1 + 116) + (2 + 116)
+  assert restore_column.[WPos](inout w, id_p, unpack_col(inout q5.cols.0)).is_none()
+  assert restore_column.[WVel](inout w, id_v, unpack_col(inout q5.cols.1)).is_none()
+  assert restore_column.[WHp](inout w, id_h, unpack_col(inout q5.cols.2)).is_none()
+  assert restore_column.[WArmor](inout w, id_a, unpack_col(inout q5.cols.3)).is_none()
+  assert restore_column.[WTeam](inout w, id_t, unpack_col(inout q5.cols.4)).is_none()
+
+  // Canonical sort_columns() makes encode_state identical across distinct insertion orders
+  var w2 = World.new()
+  let id_p2 = register.[WPos](inout w2, "pos")
+  let id_v2 = register.[WVel](inout w2, "vel")
+  let id_h2 = register.[WHp](inout w2, "hp")
+  let id_a2 = register.[WArmor](inout w2, "armor")
+  let id_t2 = register.[WTeam](inout w2, "team")
+  let f0 = (inout w2).spawn_entity() else panic("f0")
+  let f1 = (inout w2).spawn_entity() else panic("f1")
+  let f2 = (inout w2).spawn_entity() else panic("f2")
+  for e in [f0, f1, f2] {
+    assert insert.[WPos](inout w2, e, id_p2, WPos(x: 0, y: 0))
+    assert insert.[WVel](inout w2, e, id_v2, WVel(dx: 0, dy: 0))
+    assert insert.[WHp](inout w2, e, id_h2, WHp(hp: 0))
+    assert insert.[WArmor](inout w2, e, id_a2, WArmor(def: 0))
+    assert insert.[WTeam](inout w2, e, id_t2, WTeam(id: 0))
+  }
+  assert w.encode_state() != w2.encode_state()
+  assert (inout w).sort_columns()
+  assert (inout w2).sort_columns()
+  assert w.encode_state() == w2.encode_state()
+}
+
+test "steady_state_world_iterate_and_churn" {
+  var w = World.new()
+  let id_p = register.[WPos](inout w, "pos")
+  let id_v = register.[WVel](inout w, "vel")
+  (inout w).reserve_entities(256usize)
+  assert reserve_component.[WPos](inout w, id_p, 256usize, 256usize)
+  assert reserve_component.[WVel](inout w, id_v, 256usize, 256usize)
+
+  var ents: List[Entity] = List.with_capacity(256usize)
+  for i in 0..128 {
+    let e = (inout w).spawn_entity() else panic("spawn")
+    assert insert.[WPos](inout w, e, id_p, WPos(x: i, y: i * 2))
+    assert insert.[WVel](inout w, e, id_v, WVel(dx: 1, dy: -1))
+    (inout ents).push(e)
+  }
+
+  var integ = WIntegrate(steps: 0usize)
+  let scoped = alloc_scope_begin(0u64, 0u64)
+  let before = heap_alloc_count()
+  for round in 0usize..40usize {
+    assert run_query2.[WPos, WVel, WIntegrate](inout w, id_p, id_v, inout integ)
+    // 10% churn (despawn + respawn + reinsert)
+    for k in 0usize..12usize {
+      let idx = (round * 13usize + k) % 128usize
+      assert (inout w).despawn(ents[idx])
+      let ne = (inout w).spawn_entity() else panic("respawn")
+      assert insert.[WPos](inout w, ne, id_p, WPos(x: 1, y: 2))
+      assert insert.[WVel](inout w, ne, id_v, WVel(dx: 1, dy: -1))
+      ents[idx] = ne
+    }
+  }
+  let delta = heap_alloc_count() - before
+  if scoped == 1u64 {
+    let bytes = alloc_scope_end()
+    assert bytes == 0u64 && alloc_scope_allocs() == 0u64
+  }
+  assert delta == 0u64
+  assert integ.steps == 40usize * 128usize
+  assert w.entity_count() == 128usize
+}
+
+test "world_fifo_commands_and_component_cmds" {
+  var w = World.new()
+  let id_p = register.[WPos](inout w, "pos")
+  let e0 = (inout w).spawn_entity() else panic("e0")
+  assert insert.[WPos](inout w, e0, id_p, WPos(x: 5, y: 5))
+
+  // Queue despawn(e0) BEFORE spawn_entity(tag=1) -> FIFO order means spawn reuses slot 0 with gen 2!
+  var cmds = Commands.with_capacity(4usize)
+  (inout cmds).despawn(e0)
+  (inout cmds).spawn_entity(1u64)
+  (inout cmds).spawn_entity(2u64)
+  let spawned = (inout w).flush_commands(inout cmds)
+  assert cmds.is_empty()
+  assert spawned.len() == 2usize
+  assert spawned[0usize].0 == 1u64 && spawned[0usize].1.slot() == 0u32 && spawned[0usize].1.generation() == 2u32
+  assert spawned[1usize].0 == 2u64 && spawned[1usize].1.slot() == 1u32 && spawned[1usize].1.generation() == 1u32
+  assert !w.alive(e0) && w.entity_count() == 2usize
+
+  // Typed FIFO ComponentCmd flush: insert then overwrite then remove -> order matters!
+  var pcmds: CmdBuf[ComponentCmd[WPos]] = CmdBuf.with_capacity(8usize)
+  let s0 = spawned[0usize].1
+  let s1 = spawned[1usize].1
+  (inout pcmds).push(ComponentCmd.insert(entity: s0, value: WPos(x: 10, y: 0)))
+  (inout pcmds).push(ComponentCmd.insert(entity: s0, value: WPos(x: 99, y: 1)))
+  (inout pcmds).push(ComponentCmd.insert(entity: s1, value: WPos(x: 7, y: 7)))
+  (inout pcmds).push(ComponentCmd.remove(entity: s1))
+  let applied = flush_component_cmds.[WPos](inout w, id_p, inout pcmds)
+  assert applied == 4usize && pcmds.is_empty()
+  let got0 = get.[WPos](ref w, s0, id_p) else panic("s0 pos")
+  assert got0.x == 99 && got0.y == 1
+  assert get.[WPos](ref w, s1, id_p).is_none()
+}

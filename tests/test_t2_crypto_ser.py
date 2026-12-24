@@ -31,9 +31,11 @@ Modern Crypto, Secret Hygiene & Binary Serialization:
 
 import argparse
 import hashlib
+import math
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1780,6 +1782,228 @@ fn main() io -> Unit {
         check(False, "@derive(Binary) edge cases Wasm32 build", f"rc={r_bw.returncode} {r_bw.stderr}")
 
 
+# ========================================================================
+# 7. GAP-38 Crockford Base32 (std.base32), GAP-36 JSON limits/errors,
+#    GAP-37 deterministic PRNG (std.math xoshiro256** + Box-Muller)
+# ========================================================================
+
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def _crockford_encode(data: bytes) -> str:
+    bits = "".join(f"{b:08b}" for b in data)
+    while len(bits) % 5:
+        bits += "0"
+    return "".join(_CROCKFORD[int(bits[i:i + 5], 2)] for i in range(0, len(bits), 5))
+
+
+def test_base32(sweat_bin, td):
+    cases = [b"", b"\x00", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar",
+             b"hello", b"\xff\xfe\x80", bytes(range(32))]
+    lines = []
+    for data in cases:
+        enc = _crockford_encode(data)
+        lines.append(f'  assert encode(bytes_from_hex("{data.hex()}")) == "{enc}"')
+        lines.append(f'  match decode("{enc}") {{ .ok(bs) {{ assert bytes_eq(bs, bytes_from_hex("{data.hex()}")) }} .err(_) {{ assert false }} }}')
+    bad = ["I", "L0", "O", "U", "i", "hello", "MZXW6===", "AB", "A", "ABC", "0"]
+    bad_lines = "\n".join(
+        f'  match decode("{b}") {{ .ok(_) {{}} .err(_) {{ rejected += 1 }} }}' for b in bad)
+    src = f'''use std.base32 (encode, decode)
+use std.pqc (bytes_from_hex)
+fn bytes_eq(ref a: Bytes, ref b: Bytes) -> Bool {{
+  if a.len() != b.len() {{ return false }}
+  var i: USize = 0usize
+  while i < a.len() {{
+    if a[i] != b[i] {{ return false }}
+    i += 1usize
+  }}
+  true
+}}
+fn main() {{
+  var rejected = 0
+{chr(10).join(lines)}
+{bad_lines}
+  assert rejected == {len(bad)}
+}}
+'''
+    out, err = compile_and_run(sweat_bin, td, "t2_base32", src)
+    check(err == "" , "GAP-38 Crockford base32 encode/decode vs Python reference + I/L/O/U, lowercase, padding and trailing-bit rejections", err or out)
+
+
+def test_json_limits(sweat_bin, td):
+    src = r'''use std.io (println)
+use std.json (JsonLimits, JsonError, parse_unique_limited, parse_rfc8259_strict, require_object_keys_exact, parse_unique_bounded)
+fn report(tag: String, ref e: JsonError) io {
+  println(tag + " code={e.code} off={e.offset} " + e.message)
+}
+fn main() io {
+  let lim = JsonLimits(max_bytes: 64usize, max_nodes: 100usize)
+  match parse_unique_limited("{\"a\":1}", lim) {
+    .ok(doc) {
+      let keys: List[String] = List.from(["a"])
+      match require_object_keys_exact(doc, doc.root, keys) {
+        .ok(_) { println("keys-ok") }
+        .err(m) { println("keys-err " + m) }
+      }
+      let wrong: List[String] = List.from(["a", "b"])
+      match require_object_keys_exact(doc, doc.root, wrong) {
+        .ok(_) { println("wrong-accepted") }
+        .err(m) { println("wrong-reject " + m) }
+      }
+      let dup: List[String] = List.from(["a", "a"])
+      match require_object_keys_exact(doc, 999, dup) {
+        .ok(_) { println("badid-accepted") }
+        .err(m) { println("badid-reject " + m) }
+      }
+      match require_object_keys_exact(doc, doc.root, dup) {
+        .ok(_) { println("dup-accepted") }
+        .err(m) { println("dup-reject " + m) }
+      }
+    }
+    .err(m) { println("lim-err " + m) }
+  }
+  match parse_unique_limited("{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1}", lim) {
+    .ok(_) { println("big-accepted") }
+    .err(m) { println("big-reject " + m) }
+  }
+  let node_lim = JsonLimits(max_bytes: 4096usize, max_nodes: 2usize)
+  match parse_rfc8259_strict("{\"a\":1,\"b\":2}", node_lim) {
+    .ok(_) { println("node-accepted") }
+    .err(e) { report("node", e) }
+  }
+  match parse_rfc8259_strict("{\"a\":1,\"a\":2}", lim) {
+    .ok(_) { println("dupkey-accepted") }
+    .err(e) { report("dupkey", e) }
+  }
+  match parse_rfc8259_strict("{\"a\":1} trailing", lim) {
+    .ok(_) { println("trail-accepted") }
+    .err(e) { report("trail", e) }
+  }
+  match parse_rfc8259_strict("{bad", lim) {
+    .ok(_) { println("syntax-accepted") }
+    .err(e) { report("syntax", e) }
+  }
+  match parse_rfc8259_strict("{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1}", lim) {
+    .ok(_) { println("bytes-accepted") }
+    .err(e) { report("bytes", e) }
+  }
+  match parse_unique_bounded("{\"a\":1,\"a\":2}", 100usize) {
+    .ok(_) { println("old-dup-accepted") }
+    .err(m) { println("old-dup-reject " + m) }
+  }
+  match parse_unique_bounded("{\"a\":1}", 100usize) {
+    .ok(_) { println("old-ok") }
+    .err(m) { println("old-err " + m) }
+  }
+}
+'''
+    out, err = compile_and_run(sweat_bin, td, "t2_json_limits", src)
+    out = out or ""
+    want = [
+        "keys-ok",
+        "wrong-reject JSON object key set mismatch",
+        "badid-reject invalid JSON node id",
+        "dup-reject duplicate expected key",
+        "big-reject JSON byte limit exceeded",
+        "node code=2",
+        "dupkey code=3",
+        "trail code=4",
+        "syntax code=1",
+        "bytes code=2 off=64",
+        "old-dup-reject duplicate JSON object key",
+        "old-ok",
+    ]
+    missing = [w for w in want if w not in out]
+    check(err == "" and not missing, "GAP-36 JsonLimits byte/node caps, require_object_keys_exact, structured JsonError codes", err or f"missing {missing} in {out!r}")
+
+
+_MASK64 = (1 << 64) - 1
+
+
+def _splitmix_stream(seed):
+    st = seed & _MASK64
+    while True:
+        st = (st + 0x9E3779B97F4A7C15) & _MASK64
+        z = ((st ^ (st >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+        yield (z ^ (z >> 31)) & _MASK64
+
+
+def _rotl64(x, k):
+    return ((x << k) | (x >> (64 - k))) & _MASK64
+
+
+class _XoshiroRef:
+    """Independent Python xoshiro256** + Box-Muller reference."""
+
+    def __init__(self, seed):
+        gen = _splitmix_stream(seed)
+        self.s = [next(gen) for _ in range(4)]
+
+    def next(self):
+        s = self.s
+        result = (_rotl64((s[1] * 5) & _MASK64, 7) * 9) & _MASK64
+        t = (s[1] << 7) & _MASK64
+        s[2] ^= s[0]
+        s[3] ^= s[1]
+        s[1] ^= s[2]
+        s[0] ^= s[3]
+        s[2] ^= t
+        s[3] = _rotl64(s[3], 11)
+        return result
+
+    def next_f64(self):
+        return (self.next() >> 11) * (1.0 / 9007199254740992.0)
+
+    def next_normal(self):
+        u1 = self.next_f64()
+        while u1 <= 0.0:
+            u1 = self.next_f64()
+        u2 = self.next_f64()
+        return math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
+
+
+def test_xoshiro(sweat_bin, td):
+    ref0 = _XoshiroRef(0)
+    words0 = [ref0.next() for _ in range(4)]
+    ref42 = _XoshiroRef(42)
+    word42 = ref42.next()
+    refn = _XoshiroRef(0)
+    normal0 = refn.next_normal()
+    reff = _XoshiroRef(7)
+    f64bits7 = struct.unpack("<Q", struct.pack("<d", reff.next_f64()))[0]
+    src = r'''use std.io (println)
+use std.math (Xoshiro256StarStar)
+use std.rt (f64_bits)
+fn main() io {
+  var g = Xoshiro256StarStar.seed(0u64)
+  println("w={g.next()} {g.next()} {g.next()} {g.next()}")
+  var g4 = Xoshiro256StarStar.seed(42u64)
+  println("w42={g4.next()}")
+  var gf = Xoshiro256StarStar.seed(7u64)
+  println("fbits={f64_bits(gf.next_f64())}")
+  var gn = Xoshiro256StarStar.seed(0u64)
+  println("nbits={f64_bits(gn.next_normal())}")
+  var ga = Xoshiro256StarStar.seed(0u64)
+  var gb = Xoshiro256StarStar.seed(0u64)
+  assert f64_bits(ga.next_normal()) == f64_bits(gb.next_normal())
+}
+'''
+    out, err = compile_and_run(sweat_bin, td, "t2_xoshiro", src)
+    ok = err == ""
+    detail = err
+    if ok:
+        lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        want_words = " ".join(str(w) for w in words0)
+        nbits = int(lines.get("nbits", "0"))
+        normal_got = struct.unpack("<d", struct.pack("<Q", nbits))[0]
+        ok = (lines.get("w") == want_words and lines.get("w42") == str(word42)
+              and lines.get("fbits") == str(f64bits7)
+              and abs(normal_got - normal0) < 1e-9)
+        detail = f"out={out!r} want_words={want_words} word42={word42} f64bits7={f64bits7} normal0={normal0} normal_got={normal_got}"
+    check(ok, "GAP-37 xoshiro256** words/f64 exact vs Python reference; Box-Muller normal within 1e-9; same-seed determinism", detail)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default="./build/sweat-stage2")
@@ -1794,6 +2018,9 @@ def main():
         test_binary_derive(sweat_bin, td)
         test_three_target_parity_and_invariants(sweat_bin, td, repo_root)
         test_hardening_regressions(sweat_bin, td)
+        test_base32(sweat_bin, td)
+        test_json_limits(sweat_bin, td)
+        test_xoshiro(sweat_bin, td)
 
     print(f"\n=== Tier 2 Crypto & Serialization Summary: {PASS} passed, {FAIL} failed ===")
     sys.exit(0 if FAIL == 0 else 1)

@@ -726,9 +726,10 @@ fn main() io -> Unit {
         and typo_d.get("retry") is True
         and "did you mean `count`" in typo_d["message"]
         and len(typo_d["fixes"]) == 1
-        and typo_d["fixes"][0].get("confidence") == "medium"
+        and typo_d["fixes"][0].get("confidence") == "high"
+        and typo_d["fixes"][0].get("is_machine_applicable") is True
         and typo_d["fixes"][0]["edits"][0]["new_text"] == "count",
-        "E0401 Levenshtein typo diagnostic suggests `count` at medium confidence with retry=true",
+        "E0401 Levenshtein typo diagnostic suggests `count` at high confidence (unique candidate, machine-applicable) with retry=true",
         repr(typo_d),
     )
 
@@ -739,9 +740,8 @@ fn main() io -> Unit {
         rdry.returncode == 0
         and dry_j["dry_run"] is True
         and dry_j["fixes_applied"] >= 4
-        and dry_j.get("fixes_skipped", 0) >= 1
         and open(broken, encoding="utf-8").read() == orig_broken,
-        "sweat fix --dry-run reports high fixes and skips medium typo without modifying file",
+        "sweat fix --dry-run reports high fixes (including the unique typo rename) without modifying file",
         rdry.stdout + rdry.stderr,
     )
     rplan = run_cmd([SWEAT, "fix", broken, "--plan", "--json"])
@@ -749,39 +749,39 @@ fn main() io -> Unit {
     check(
         rplan.returncode == 0
         and plan_j["dry_run"] is True
-        and any(p["code"] == "E0401" and p["confidence"] == "medium" and p["auto_apply"] is False and "skipped_reason" in p for p in plan_j.get("plan", []))
+        and any(p["code"] == "E0401" and p["confidence"] == "high" and p["auto_apply"] is True for p in plan_j.get("plan", []))
         and any(p["auto_apply"] is True and p["confidence"] == "high" for p in plan_j.get("plan", []))
         and open(broken, encoding="utf-8").read() == orig_broken,
         "sweat fix --plan emits graded repair plan with confidence, auto_apply, retry, and skipped_reason",
         rplan.stdout + rplan.stderr,
     )
 
-    # 4c. Default `sweat fix` enforces the safety axiom (auto-applies high only, skips medium E0401 typo)
+    # 4c. Default `sweat fix` auto-applies high fixes, now including the
+    # unique-candidate E0401 typo rename (machine-applicable, high).
     rfix_safe = run_cmd([SWEAT, "fix", broken, "--json"])
     fix_safe_j = json.loads(rfix_safe.stdout)
     safe_src = open(broken, encoding="utf-8").read()
     check(
-        rfix_safe.returncode == 1
+        rfix_safe.returncode == 0
         and fix_safe_j["fixes_applied"] >= 4
-        and fix_safe_j.get("fixes_skipped", 0) >= 1
-        and fix_safe_j["remaining_errors"] >= 1
+        and fix_safe_j["remaining_errors"] == 0
         and "var count = 5" in safe_src
-        and "cont" in safe_src,
-        "default sweat fix auto-applies deterministic high fixes and skips medium E0401 typo",
+        and "compute_val(count)" in safe_src,
+        "default sweat fix auto-applies deterministic high fixes including the unique E0401 typo rename",
         rfix_safe.stdout + rfix_safe.stderr + "\n--- AFTER SAFE FIX ---\n" + safe_src,
     )
 
-    # 4d. `sweat fix --include-medium` repairs the remaining medium typo too!
+    # 4d. `sweat fix --include-medium` on the fully repaired file is a no-op.
     rfix = run_cmd([SWEAT, "fix", broken, "--include-medium", "--json"])
     fix_j = json.loads(rfix.stdout)
     fixed_src = open(broken, encoding="utf-8").read()
     check(
         rfix.returncode == 0
         and fix_j["dry_run"] is False
-        and fix_j["files_modified"] == 1
-        and fix_j["fixes_applied"] >= 1
+        and fix_j["files_modified"] == 0
+        and fix_j["fixes_applied"] == 0
         and fix_j["remaining_errors"] == 0,
-        f"sweat fix --include-medium finishes repairing medium E0401 typo (applied={fix_j.get('fixes_applied')}, rem={fix_j.get('remaining_errors')})",
+        f"sweat fix --include-medium is a no-op on the fully repaired file (applied={fix_j.get('fixes_applied')}, rem={fix_j.get('remaining_errors')})",
         rfix.stdout + rfix.stderr + "\n--- FIXED ---\n" + fixed_src,
     )
     check(

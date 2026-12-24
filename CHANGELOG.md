@@ -1,5 +1,105 @@
 # Changelog
 
+## Alpha 1.2 · 1.2.2
+
+[Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).
+
+### Language and compiler
+
+- `std.sqlite` now implements full SQLite v3007000 WAL read/write with
+  memory-mapped 32 KiB `-shm` wal-index regions, dual checksummed
+  headers, OFD byte-range locks (bytes 120–128), concurrent snapshot
+  readers, `-wal` recovery on torn tails, `ROLLBACK`/`SAVEPOINT`
+  support, `PASSIVE`/`FULL`/`RESTART`/`TRUNCATE` checkpoints,
+  `wal_autocheckpoint` (default 1000), WAL backup support, and clean
+  `WAL` ↔ `DELETE` transitions (GAP-20).
+- Pack type parameters (`...Ts`, Phase 1, SPEC 10.3) and template-element
+  splices (`(List[Ts]...)`, `(Column[Ts]...)`): one trailing data pack per
+  generic struct, enum, or function, represented as a single tuple type
+  parameter capped at 32 elements (no value varargs). Supports splicing in
+  tuples, generic argument lists, and function parameter lists, pack
+  inference with `E0630` `.[T1, T2]` hints, and element-indexed `E0610`
+  bound diagnostics with pack-length notes.
+- Lossless implicit numeric widening (SPEC 2, 10.1, 12.7): value coercion
+  sites (`let`/`var` initializers, assignment RHS, by-value call/method/
+  closure arguments including `String.from_int`, `return` and tail
+  expressions, tuple/struct/enum/array elements, `if`/`else` and `match`
+  arm unification, `static`, and `const` initializers) now widen
+  implicitly under the exact same lossless lattice as `as`, lowering in
+  place to `std.rt.to_*` (including new `INTR_TO_I16` / `std.rt.to_i16`
+  for `I8`/`U8` to `I16` on x86-64, AArch64, and WASM). `ref`/`inout`
+  parameters, generic type arguments, trait/impl matching, and lossy
+  conversions remain strict (`E0601`/`E0602`). Added `to_string(self) ->
+  String` on `Int`, `I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`,
+  `USize`, and `ISize`.
+- Raised the linear `if`/`else if` chain cap (`PARSER_MAX_IF_CHAIN`) from
+  512 to 2048 arms and converted recursive `NK_EX_IF` spine walkers across
+  the compiler to iterative loops.
+- Simultaneous call borrows now treat distinct non-overflowing integer
+  literal indices (such as `inout xs[0]` and `inout xs[1]`, or
+  `inout xs[0]` and `ref xs[1]`) as disjoint while keeping whole-vs-part
+  and non-literal index overlaps rejected with `E1040`; `E1040` notes now
+  suggest copy-out locals, `xs.with(i, ...)`, or
+  `with_disjoint_mut`/`with_disjoint_pair`.
+- Block-scoped `defer <stmt>` (SPEC 12.8, E0652): runs synchronously in
+  LIFO order before each scope's drops on fallthrough, `return`, `fail`,
+  `?`, `break`, `continue`, and effect aborts across ELF x86-64, ELF
+  AArch64, and WASM32 (zero runtime cost when unused; Mach-O/PE reject
+  with E1401). Does not run on panic. **Breaking:** `defer` is now a
+  hard keyword (renaming any `let defer` / `var defer` binding is
+  required).
+- Lossless-only `as` casts (`expr as Type`, SPEC 12.7): widening
+  integer casts, exact int-to-float conversions, and `F32` to `F64`
+  compile; lossy pairs are `E0602` with the range-test plus
+  `std.rt.to_*` remedy. Casts in patterns and field names stay
+  `E0200`, and a cast in a `with` head must be parenthesized.
+- Per-function machine-code cache replay now has full parity across
+  x86-64 ELF, AArch64 ELF, Mach-O ARM64, and PE x64 (`--incremental`
+  produces byte-identical binaries to `--no-cache`, cutting 1-line UI
+  rebuilds to 0.40–0.57 s).
+- Wasm32 L1–L4 speed & size optimizations (`--release` / opt-enabled,
+  100% trap-preserving):
+  - Module-level reachability compaction (`wasm_compact_module` in
+    `wasm.swt`) strips unreachable runtime helpers, fully inlined
+    functions, and unused tables/globals/data segments (shrinking a
+    minimal exported `add` module from 3,692 B to 102 B, `try/julia.wasm`
+    from 4,034 B to 247 B, and a full bitboard chess rules perft module
+    from 34,993 B to 14,889 B).
+  - Promoted eligible scalar locals and all non-captured `ref`/`inout`
+    pointer parameters to real Wasm locals with direct stack arguments,
+    constant struct-field and array-index offset folding directly into
+    Wasm `memop` immediates, fast same-place RMW and inline small-struct
+    copies, and 64-byte unrolled SIMD128 `rt_bzero`.
+  - Zero-frame shadow-stack prologue/epilogue elision for leaf/promoted
+    functions (plus single-check 16-byte aligned prologues for framed
+    functions) and direct `i32` condition lowering (`w_gen_cond_i32`).
+  - Expanded Wasm auto-inlining (`w_try_inline_call`) to normal small
+    and single-caller functions, `impl` methods, `ref`/`inout` params
+    (zero-copy pointer aliasing), immutable non-drop aggregate params,
+    and early `return` via typed Wasm `block` + `br`, with exact peak
+    dynamic-local recycling and caller-to-callee range-fact propagation.
+  - Scoped sound value-range, bitwise-mask, non-zero, diverging-`if`,
+    `if`/`else` join, and dominating post-check proof propagation on
+    Wasm32 (eliding provably safe overflow, underflow, shift, narrow
+    wrap, and fixed-array bounds checks while preserving all traps),
+    lifting `@forbid(unsafe)` chess rules perft throughput >3x to
+    ~220M–256M moves/s in V8.
+- Added `packages/ecs`: a sparse-set Entity Component System built on
+  Phase 1 pack queries (`Query[...Ts: Component]`) with `@forbid(unsafe)`
+  public modules, zero steady-state allocations, deterministic
+  `packages/simulation` model tests, and native x86-64 / wasm32
+  benchmarks.
+- Sweat-UI Wave 1 optimizations and Coffee benchmark harness: default
+  widget caching, dirty-rect culling and zero-copy SIMD `swap_rb` SHM
+  upload with `wl_surface_damage_buffer` / Cocoa / Win32 dirty-rect
+  present, 0 Hz blocking idle wakeups, O(N) paint damage, cached text
+  ellipsis, and gap-buffer text editing.
+- `sweat fmt` now writes a space after the colon in field and
+  parameter declarations (`num:Wide` becomes `num: Wide`). This is a
+  one-time reformat for existing sources (tase-calc's 3,623-line
+  reformat is typical): run `sweat fmt` once and commit the result.
+  There is no `--fmt-profile` compatibility mode.
+
 ## Alpha 1.2 · 1.2.1
 
 [Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).

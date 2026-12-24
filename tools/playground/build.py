@@ -31,6 +31,7 @@ COMPILER_MODULES = (
     "effects_meta",
     "elf",
     "elf_obj",
+    "guarded_index",
     "host",
     "lang_ext",
     "lexer",

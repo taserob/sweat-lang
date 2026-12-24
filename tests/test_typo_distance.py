@@ -47,7 +47,7 @@ def reference(bad, names):
     if not scored or scored[0][0] > 2 or scored[0][0] >= len(bad):
         return None
     tied = len(scored) > 1 and scored[0][0] == scored[1][0]
-    return scored[0][1], "low" if tied else "medium"
+    return scored[0][1], "low" if tied else "high"
 
 
 def check_fields(check):
@@ -72,6 +72,7 @@ def check_fields(check):
             fix, = row["fixes"]
             edit, = fix["edits"]
             assert fix["confidence"] == confidence and edit["new_text"] == name, row
+            assert fix["is_machine_applicable"] == (confidence == "high"), row
             assert source[edit["start"]["byte"]:edit["end"]["byte"]] == bad, row
     print(f"Checked {len(cases)} field diagnostics against full edit distance")
 
@@ -155,8 +156,8 @@ fn update(meter: Meter, cout: Int) -> Meter {
     for row, (bad, good) in zip(rows, [("cout", "count"), ("dela", "delta"), ("cout", "count")]):
         fix, = row["fixes"]
         edit, = fix["edits"]
-        assert row["code"] == "E0401" and fix["confidence"] == "medium", row
-        assert not fix["is_machine_applicable"] and edit["new_text"] == good, row
+        assert row["code"] == "E0401" and fix["confidence"] == "high", row
+        assert fix["is_machine_applicable"] and edit["new_text"] == good, row
         assert edit["start"] == row["primary"]["start"] and edit["end"] == row["primary"]["end"], row
         assert source[edit["start"]["byte"]:edit["end"]["byte"]] == bad, row
     run = subprocess.run([compiler, "fix", path, "--include-medium", "--json"],
@@ -186,6 +187,98 @@ fn valid() -> Widget { Widget(width: 3) }
     assert "private" in rows[3]["message"] and not any(r["fixes"] for r in rows), rows
     assert not any(name in json.dumps(rows) for name in ("secret", "restricted", "hidden")), rows
     print("Checked constructor diagnostics, visibility and label-only fixes")
+
+
+def check_typo_fix_e2e(compiler, path):
+    # A unique suggestion is machine-applicable at high confidence, so plain
+    # `sweat fix` (no --include-medium) applies the rename end-to-end.
+    source = 'use std.io (println)\nfn main() io { printlnn("hi") }\n'
+    path.write_text(source)
+    run = subprocess.run([compiler, "check", path, "--no-cache", "--json"],
+                         capture_output=True, timeout=30)
+    assert run.returncode == 1, run
+    row, = [json.loads(line) for line in run.stderr.splitlines()]
+    fix, = row["fixes"]
+    assert row["code"] == "E0401" and fix["is_machine_applicable"] and fix["confidence"] == "high", row
+    run = subprocess.run([compiler, "fix", path, "--json"], capture_output=True, timeout=30)
+    assert run.returncode == 0, run
+    stats = json.loads(run.stdout)
+    assert stats["fixes_applied"] >= 1 and stats.get("fixes_skipped", 0) == 0, stats
+    assert stats["remaining_errors"] == 0, stats
+    assert path.read_text() == source.replace("printlnn(", "println(")
+    run = subprocess.run([compiler, "check", path, "--no-cache", "--json"],
+                         capture_output=True, timeout=30)
+    assert run.returncode == 0, run
+
+    # An ambiguous typo (two equally close candidates) stays low-confidence
+    # and is skipped by plain `sweat fix`; the file is left unchanged.
+    source = "fn ambiguous(mango: Int, manga: Int) -> Int { mangx }\n"
+    path.write_text(source)
+    run = subprocess.run([compiler, "check", path, "--no-cache", "--json"],
+                         capture_output=True, timeout=30)
+    assert run.returncode == 1, run
+    row, = [json.loads(line) for line in run.stderr.splitlines()]
+    fix, = row["fixes"]
+    assert fix["confidence"] == "low" and not fix["is_machine_applicable"], row
+    run = subprocess.run([compiler, "fix", path, "--json"], capture_output=True, timeout=30)
+    assert run.returncode == 1, run
+    stats = json.loads(run.stdout)
+    assert stats["fixes_applied"] == 0 and stats.get("fixes_skipped", 0) >= 1, stats
+    assert path.read_text() == source
+    print("Checked plain sweat fix applies unique typo and skips ambiguous typo")
+
+
+def check_tail_question_and_never_fixes(compiler, path):
+    # GAP-32: a `fails E` function whose tail is a matching
+    # `Result[T, E]` gets a machine-applicable fix appending `?`.
+    source = """fn inner() -> Result[Int, String] { Result.ok(1) }
+fn outer() fails String -> Int { inner() }
+fn main() {}
+"""
+    path.write_text(source)
+    run = subprocess.run([compiler, "check", path, "--no-cache", "--json"],
+                         capture_output=True, timeout=30)
+    assert run.returncode == 1, run
+    rows = [json.loads(line) for line in run.stderr.splitlines()]
+    row, = [r for r in rows if r["code"] == "E0601"]
+    fix, = row["fixes"]
+    assert fix["is_machine_applicable"] and fix["edits"][0]["new_text"] == "?", row
+    run = subprocess.run([compiler, "fix", path, "--json"], capture_output=True, timeout=30)
+    assert run.returncode == 0, run
+    stats = json.loads(run.stdout)
+    assert stats["fixes_applied"] == 1 and stats["remaining_errors"] == 0, stats
+    assert path.read_text() == source.replace("{ inner() }", "{ inner()? }")
+    run = subprocess.run([compiler, "check", path, "--no-cache", "--json"],
+                         capture_output=True, timeout=30)
+    assert run.returncode == 0, run
+
+    # GAP-42: an unannotated always-diverging function gets the
+    # `-> Never` lint fix (L2219); a conditional-exit helper whose
+    # body type is not `Never` does not fire.
+    source = """fn die() { loop {} }
+fn maybe(c: Bool) { if c { loop {} } }
+fn main() {
+  let _ = maybe(true)
+}
+"""
+    path.write_text(source)
+    run = subprocess.run([compiler, "lint", path, "--no-cache", "--json"],
+                         capture_output=True, timeout=30)
+    assert run.returncode == 0, run
+    rows = [json.loads(line) for line in run.stderr.splitlines() if line.startswith(b"{")]
+    fired, = [r for r in rows if r["code"] == "L2219"]
+    fix, = fired["fixes"]
+    assert fix["is_machine_applicable"] and fix["edits"][0]["new_text"] == " -> Never", fired
+    run = subprocess.run([compiler, "fix", path, "--lint", "--json"], capture_output=True, timeout=30)
+    assert run.returncode == 0, run
+    stats = json.loads(run.stdout)
+    assert stats["fixes_applied"] == 1 and stats["remaining_warnings"] == 0, stats
+    assert path.read_text() == source.replace("fn die() {", "fn die() -> Never {")
+    run = subprocess.run([compiler, "lint", path, "--no-cache", "--json"],
+                         capture_output=True, timeout=30)
+    assert run.returncode == 0, run
+    assert b"L2219" not in run.stderr, run
+    print("Checked tail-`?` and `-> Never` fixes apply end-to-end")
 
 
 def benchmark(check):
@@ -241,7 +334,9 @@ def main():
         fix, = local["fixes"]
         assert fix["edits"][0]["new_text"] == "manga" and fix["confidence"] == "low", local
         check_method_fixes(opts.compiler.resolve(), path)
+        check_typo_fix_e2e(opts.compiler.resolve(), path)
         check_constructor_fields(opts.compiler.resolve(), path)
+        check_tail_question_and_never_fixes(opts.compiler.resolve(), path)
         if opts.bench:
             benchmark(check)
 

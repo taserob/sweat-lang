@@ -308,7 +308,8 @@ use std.io (println)
 use std.rt (heap_live_count, to_u8, to_u64, to_usize)
 use std.pqc (
   ct_eq, ct_bytes_eq, ct_eq_mask, ct_select, ct_is_all_zero, secure_zero,
-  aes256_gcm_encrypt, aes256_gcm_decrypt, aes128_gcm_encrypt, aes128_gcm_decrypt
+  aes256_gcm_encrypt, aes256_gcm_decrypt, aes128_gcm_encrypt, aes128_gcm_decrypt,
+  aes128_gcm_encrypt_checked, CryptoError, aes128_encrypt_block, bytes_from_hex
 )
 
 fn make_seq(n: USize, seed: U8) -> Bytes {
@@ -400,6 +401,39 @@ fn run_tests() -> Int {
   var bad_ct128 = ct128
   bad_ct128[0] = bad_ct128[0] ^ 1u8
   if aes128_gcm_decrypt(k16, n12, aad, bad_ct128).is_some() { return 21 }
+
+  /* Checked AES-128-GCM matches legacy on valid input and fails typed on bad lengths */
+  match aes128_gcm_encrypt_checked(k16, n12, aad, pt) {
+    .ok(cc) { if !ct_eq(cc, ct128) { return 30 } }
+    .err(_) { return 31 }
+  }
+  match aes128_gcm_encrypt_checked(bad_k15, n12, aad, pt) {
+    .ok(_) { return 32 }
+    .err(e) { if e.code != 22 { return 33 } }
+  }
+  match aes128_gcm_encrypt_checked(k16, bad_n11, aad, pt) {
+    .ok(_) { return 34 }
+    .err(e) { if e.code != 22 { return 35 } }
+  }
+
+  /* GAP-41: public AES-128 single-block primitive vs FIPS-197 vectors,
+     checked lengths fail typed (code 22) instead of returning empty. */
+  match aes128_encrypt_block(bytes_from_hex("000102030405060708090a0b0c0d0e0f"), bytes_from_hex("00112233445566778899aabbccddeeff")) {
+    .ok(blk) { if !ct_eq(blk, bytes_from_hex("69c4e0d86a7b0430d8cdb78070b4c55a")) { return 40 } }
+    .err(_) { return 41 }
+  }
+  match aes128_encrypt_block(bytes_from_hex("2b7e151628aed2a6abf7158809cf4f3c"), bytes_from_hex("3243f6a8885a308d313198a2e0370734")) {
+    .ok(blk) { if !ct_eq(blk, bytes_from_hex("3925841d02dc09fbdc118597196a0b32")) { return 42 } }
+    .err(_) { return 43 }
+  }
+  match aes128_encrypt_block(bad_k15, k16) {
+    .ok(_) { return 44 }
+    .err(e) { if e.code != 22 { return 45 } }
+  }
+  match aes128_encrypt_block(k16, bad_k15) {
+    .ok(_) { return 46 }
+    .err(e) { if e.code != 22 { return 47 } }
+  }
   0
 }
 
@@ -2341,6 +2375,41 @@ def run_section_9_pkg_supply_chain(sweat_bin, td):
         httpd.server_close()
 
 
+def run_section_12_base64url_nopad(sweat_bin, td):
+    print("\n=== Section 12: Strict Unpadded Base64url Decode (GAP-36) ===")
+    src = r'''
+module main
+use std.base64 (decode_url, decode_url_nopad)
+use std.io (println)
+
+fn run_tests() -> Int {
+  match decode_url_nopad("Zg") {
+    .ok(b) { if String.from_bytes(b) != "f" { return 1 } }
+    .err(_) { return 2 }
+  }
+  match decode_url_nopad("Zg==") {
+    .ok(_) { return 3 }
+    .err(_) {}
+  }
+  match decode_url_nopad("Zm9v") {
+    .ok(b2) { if String.from_bytes(b2) != "foo" { return 4 } }
+    .err(_) { return 5 }
+  }
+  match decode_url("Zg==") {
+    .ok(b3) { if String.from_bytes(b3) != "f" { return 6 } }
+    .err(_) { return 7 }
+  }
+  0
+}
+
+pub fn main() io -> Unit {
+  println("RC=" + String.from_int(run_tests()))
+}
+'''
+    ok, out, err, _bin = compile_and_run(sweat_bin, td, "sec_b64url_nopad", src)
+    check(ok and "RC=0" in out, "decode_url_nopad rejects '=' padding; decode_url unchanged", f"out={out!r} err={err}")
+
+
 def run_section_10_binary_invariants(sweat_bin, td):
     print("\n=== Section 10: Binary Size & Zero-PT_INTERP Invariant Gate ===")
     hello_x64 = os.path.join(td, "hello_x64")
@@ -2734,6 +2803,7 @@ def main():
         run_section_9_pkg_supply_chain(sweat_bin, td)
         run_section_10_binary_invariants(sweat_bin, td)
         run_section_11_batch4_protocols(sweat_bin, td)
+        run_section_12_base64url_nopad(sweat_bin, td)
 
     print(f"\nSECURITY CRYPTO+NET SUMMARY: {PASS} passed, {FAIL} failed")
     sys.exit(0 if FAIL == 0 else 1)

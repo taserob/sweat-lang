@@ -665,6 +665,119 @@ fn consume(ref value: Owner) -> Int {{ value.take{suffix} }}
 fn main() {{}}
 """, "E1044")
 
+        # GAP-33/37: Option/Result unwrap/expect/unwrap_or_else projections.
+        rr, err = build_and_run(td, "opt_unwrap_panic", """module oup
+fn main() {
+  let o: Option[Int] = Option.none
+  let _ = o.unwrap()
+}
+""", expect_rc=None)
+        check(err is None and rr.returncode != 0 and "called `Option.unwrap()` on a `none` value" in (rr.stdout + rr.stderr),
+              "`Option.unwrap()` on none panics with the standard message", err or (rr.stdout + rr.stderr))
+        rr, err = build_and_run(td, "res_expect_panic", """module rep
+fn main() {
+  let r: Result[Int, String] = Result.err("boom")
+  let _ = r.expect("custom message")
+}
+""", expect_rc=None)
+        check(err is None and rr.returncode != 0 and "custom message: boom" in (rr.stdout + rr.stderr),
+              "`Result.expect(msg)` panics with message and err text", err or (rr.stdout + rr.stderr))
+        for name, body in [
+            ("opt_unwrap_res", "fn f(o: Option[Owner]) -> Owner { o.unwrap() }"),
+            ("opt_expect_res", "fn f(o: Option[Owner]) -> Owner { o.expect(\"m\") }"),
+            ("res_unwrap_res", "fn f(r: Result[Owner, String]) -> Owner { r.unwrap() }"),
+            ("res_expect_res", "fn f(r: Result[Owner, String]) -> Owner { r.expect(\"m\") }"),
+            ("res_uoe_res", "fn f(r: Result[Owner, String]) -> Owner { r.unwrap_or_else(fn(e: String) -> Owner { Owner(id: 0) }) }"),
+        ]:
+            check_diag(td, name, "struct Owner { id: Int }\nimpl Drop for Owner { fn drop(inout self) {} }\n" + body + "\nfn main() {}\n", "E1044")
+        # GAP-41: `default` as an impl method name keeps the select arm meaning.
+        rr, err = build_and_run(td, "default_method_select", """module dms
+struct Foo { n: Int }
+impl Foo {
+  pub fn default(ref self) -> Int { self.n }
+}
+fn run() async {
+  let f = Foo(n: 5)
+  let x = f.default()
+  select {
+    default { assert x == 5 }
+  }
+}
+fn main() async { run() }
+""")
+        check(err is None, "impl `default()` method and select `default` arm coexist", err)
+        # GAP-42: `effect` as a contextual name (field, parameter,
+        # local, method, access, type parameter) while effect
+        # declarations, generic markers, and rows keep keyword meaning.
+        rr, err = build_and_run(td, "effect_ctx_names", """module ecn
+struct S { effect: Int }
+fn id[effect](x: effect) -> effect { x }
+impl S {
+  pub fn effect(ref self) -> Int { self.effect }
+}
+fn main() {
+  let effect = 3
+  let s = S(effect: 4)
+  assert effect == 3
+  assert s.effect == 4
+  assert s.effect() == 4
+  assert id(5) == 5
+}
+""")
+        check(err is None, "contextual `effect` names (field/param/local/method/access/type param)", err)
+        rr, err = build_and_run(td, "effect_ctx_decl", """module ecd
+effect Notice { fn tick() -> Int }
+fn apply[effect E](f: fn() E -> Int) E -> Int { f() }
+fn seven() -> Int { 7 }
+fn main() { assert apply(seven) == 7 }
+""")
+        check(err is None, "effect declaration and `[effect E]` marker unchanged", err)
+        # GAP-42: `?` in a test without a `From` conversion to `String`
+        # keeps E0621 (the lint-style note names the test conversion rule).
+        check_diag(td, "test_try_no_conv", """module ttnc
+struct LowErr { pub code: Int }
+fn may() -> Result[Int, LowErr] { Result.err(LowErr(code: 7)) }
+test "no conversion" {
+  let v = may()?
+  assert v == 1
+}
+""", "E0621")
+        # GAP-39: `Result` equality compares tag plus live payload;
+        # resource payloads stay excluded with E0601.
+        rr, err = build_and_run(td, "result_eq", """module req
+fn main() {
+  let a: Result[String, String] = Result.ok("x")
+  let b: Result[String, String] = Result.ok("x")
+  let c: Result[String, String] = Result.err("x")
+  let d: Result[String, String] = Result.err("y")
+  assert a == b
+  assert a != c
+  assert c != a
+  assert c == Result.err("x")
+  assert c != d
+}
+""")
+        check(err is None, "`Result[String, String]` equality compares tag and payload", err)
+        check_diag(td, "result_eq_resource", """module reqr
+struct Owner { id: Int }
+impl Drop for Owner { fn drop(inout self) {} }
+fn f(a: Result[Owner, String], b: Result[Owner, String]) -> Bool { a == b }
+fn main() {}
+""", "E0601")
+        # GAP-13: trailing operator continuation binds the next-line
+        # operand; unary-minus statements and bare-return newlines are
+        # not swallowed (negative controls keep baseline diagnostics).
+        rr, err = build_and_run(td, "trailing_and", """module ta
+fn main() {
+  let x = true &&
+    false
+  assert x == false
+}
+""")
+        check(err is None, "trailing `&&` continuation parses", err)
+        check_diag(td, "return_newline_plus", "fn g() -> Int {\n  return\n    +7\n}\nfn main() {}\n", "E0200")
+        check_diag(td, "minus_stmt_separate", "fn main() {\n  var x = 5\n  let _ = x\n  -x\n  assert x == 5\n}\n", "E0650")
+
         rr, err = build_and_run(td, "alias_order", """module alias_order
 type First = Later
 type Word = Int
@@ -1258,6 +1371,15 @@ fn main() io -> Unit {
       assert false
     }
   }
+  match "alpha,beta,gamma".find(",") {
+    .some(idx) {
+      assert idx == 5usize
+    }
+    .none {
+      assert false
+    }
+  }
+  assert "alpha".find("z").is_none()
   let parts = "alpha,beta,gamma".split(",")
   assert parts.len() == 3usize
   assert parts[0usize] == "alpha"
@@ -1458,6 +1580,58 @@ fn bad() fails Int -> Int {
   x?
 }
 """, "E0623")
+
+        rr, err = build_and_run(td, "result_err_projection", """module result_err_projection
+use std.io (println)
+
+fn main() io -> Unit {
+  let good: Result[Int, String] = Result.ok(7)
+  let bad: Result[Int, String] = Result.err("boom")
+  assert good.err().is_none()
+  assert bad.err().unwrap_or("x") == "boom"
+  assert good.ok().unwrap_or(0) == 7
+  let amb: Option[String] = Result.err("zap").err()
+  assert amb.unwrap_or("x") == "zap"
+  println("err-projection")
+}
+""")
+        check(err is None and rr.stdout.strip() == "err-projection", "Result.err() projection, symmetric to Result.ok()", err or repr(rr.stdout))
+
+        rr, err = build_and_run(td, "f64_i64_checked", """module f64_i64_checked
+use std.core (f64_to_i64_checked)
+use std.rt (f64_from_bits)
+use std.io (println)
+
+fn main() io -> Unit {
+  assert f64_to_i64_checked(1.5).unwrap_or(9) == 1
+  assert f64_to_i64_checked(0.0 - 1.5).unwrap_or(9) == -1
+  assert f64_to_i64_checked(1.0e30).is_none()
+  assert f64_to_i64_checked(f64_from_bits(0x7FF0000000000000u64)).is_none()
+  assert f64_to_i64_checked(f64_from_bits(0x7FF8000000000000u64)).is_none()
+  assert f64_to_i64_checked(0.0 - 9223372036854775808.0).unwrap_or(9) == Int.min
+  assert f64_to_i64_checked(9223372036854775808.0).is_none()
+  println("f64-checked")
+}
+""")
+        check(err is None and rr.stdout.strip() == "f64-checked", "checked f64->i64 rejects NaN, infinity and out-of-range instead of saturating", err or repr(rr.stdout))
+
+        e0007_path = os.path.join(td, "e0007_nested.swt")
+        with open(e0007_path, "w") as f:
+            f.write("module e0007_nested\n/* outer comment\n/* inner comment\nfn main() io -> Unit {\n}\n")
+        e0007_run = run_cmd([SWEAT, "check", e0007_path, "--json"])
+        e0007_codes = []
+        e0007_notes = []
+        for line in e0007_run.stderr.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    diag = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                e0007_codes.append(diag.get("code", ""))
+                for note in diag.get("notes", []):
+                    e0007_notes.append(note.get("message", ""))
+        check(e0007_run.returncode != 0 and "E0007" in e0007_codes and any("nested block comment opened here" in m for m in e0007_notes), "E0007 names the unclosed nested /* position", f"codes={e0007_codes} notes={e0007_notes} stderr={e0007_run.stderr.strip()[:300]}")
 
         print("\n=== 4. impl Blocks, Traits, Generics & Monomorphization ===")
         rr, err = build_and_run(td, "impl_generics", """module impl_generics
@@ -1712,6 +1886,60 @@ test "still runs after failure" {
             tfr.returncode == 1 and "[FAIL] fails cleanly" in tfr.stderr and "[PASS] still runs after failure" in tfr.stdout,
             "sweat test fork-isolated failure continues running remaining tests",
             f"rc={tfr.returncode}, out={tfr.stdout!r}, err={tfr.stderr!r}",
+        )
+
+        # GAP-42: `?` inside test blocks. A passing `?` (Result and
+        # Option) passes; an erring `?` fails the test with the
+        # converted error printed panic-style, never a false pass.
+        test_try_ok_file = os.path.join(td, "unit_try_ok.swt")
+        with open(test_try_ok_file, "w") as f:
+            f.write("""module unit_try_ok
+fn ok() -> Result[Int, String] { Result.ok(3) }
+fn some() -> Option[Int] { Option.some(9) }
+test "passing result" {
+  let v = ok()?
+  assert v == 3
+}
+test "passing option" {
+  let v = some()?
+  assert v == 9
+}
+""")
+        ttr = run_cmd([SWEAT, "test", test_try_ok_file])
+        check(
+            ttr.returncode == 0 and "[PASS] passing result" in ttr.stdout and "[PASS] passing option" in ttr.stdout,
+            "sweat test `?` passes on ok/some in test blocks",
+            f"rc={ttr.returncode}, out={ttr.stdout!r}, err={ttr.stderr!r}",
+        )
+        test_try_fail_file = os.path.join(td, "unit_try_fail.swt")
+        with open(test_try_fail_file, "w") as f:
+            f.write("""module unit_try_fail
+fn bad() -> Result[Int, String] { Result.err("boom") }
+test "erring result" {
+  let v = bad()?
+  assert v == 3
+}
+""")
+        ttfr = run_cmd([SWEAT, "test", test_try_fail_file])
+        check(
+            ttfr.returncode == 1 and "[FAIL] erring result" in ttfr.stderr and "panic: boom" in ttfr.stderr,
+            "sweat test erring `?` fails with converted error (no false pass)",
+            f"rc={ttfr.returncode}, out={ttfr.stdout!r}, err={ttfr.stderr!r}",
+        )
+        test_try_none_file = os.path.join(td, "unit_try_none.swt")
+        with open(test_try_none_file, "w") as f:
+            f.write("""module unit_try_none
+fn none() -> Option[Int] { Option.none }
+test "none option" {
+  let v = none()?
+  assert v == 9
+}
+""")
+        ttnr = run_cmd([SWEAT, "test", test_try_none_file])
+        check(
+            ttnr.returncode == 1 and "[FAIL] none option" in ttnr.stderr and "panic:" in ttnr.stderr and "none" in ttnr.stderr,
+            "sweat test `?` on none fails the test",
+            f"rc={ttnr.returncode}, out={ttnr.stdout!r}, err={ttnr.stderr!r}",
         )
 
         # sweat fmt & sweat fmt --check

@@ -1948,6 +1948,140 @@ pub fn main() io {
         check(ok and out.strip() == "ok", "bounded IPv4 connect, validation, refusal and timeout", err or out)
 
 
+def test_unix_connect_variants(sweat_bin, td):
+    # GAP B1: UnixStream.connect_timeout / connect_abstract_nonblocking /
+    # connect_abstract_bytes / connect_abstract_timeout over real
+    # path + abstract listeners, plus a full-backlog bounded failure.
+    path_sock = os.path.join(td, "u.sock")
+    full_sock = os.path.join(td, "full.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path_sock)
+    srv.listen(5)
+    srv.settimeout(10)
+    abs_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    abs_srv.bind(b"\x00b1test\xff\xfe")
+    abs_srv.listen(5)
+    abs_srv.settimeout(10)
+    plain_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    plain_srv.bind(b"\x00b1plain")
+    plain_srv.listen(5)
+    plain_srv.settimeout(10)
+    full_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    full_srv.bind(full_sock)
+    full_srv.listen(0)
+    filler = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    filler.connect(full_sock)  # queued: backlog is now full
+    messages = []
+
+    def drain(server, count):
+        try:
+            for _ in range(count):
+                conn, _ = server.accept()
+                data = b""
+                while len(data) < 5:
+                    chunk = conn.recv(64)
+                    if not chunk:
+                        break
+                    data += chunk
+                messages.append(data)
+                conn.close()
+        except OSError:
+            pass
+
+    threads = [threading.Thread(target=drain, args=(srv, 1), daemon=True),
+               threading.Thread(target=drain, args=(abs_srv, 1), daemon=True),
+               threading.Thread(target=drain, args=(plain_srv, 2), daemon=True)]
+    for thread in threads:
+        thread.start()
+    source = r'''
+module main
+use std.unix (UnixStream)
+use std.io (println)
+
+fn main() io -> Unit {
+  match UnixStream.connect_timeout("__PATH__", 0u64) {
+    .ok(_) { panic("zero timeout accepted") }
+    .err(e) { if e.code != 22 { panic("zero timeout code") } }
+  }
+  var s1 = UnixStream.connect_timeout("__PATH__", 5000u64) else { panic("connect_timeout") }
+  s1.write_string("ping1") else { panic("write1") }
+  s1.close()
+  match UnixStream.connect_timeout("__PATH__" + ".missing", 1000u64) {
+    .ok(_) { panic("missing accepted") }
+    .err(e) { if e.code != 2 { panic("missing code") } }
+  }
+  var s2 = UnixStream.connect_abstract_nonblocking("b1plain") else { panic("abstract nb") }
+  s2.write_string("ping2") else { panic("write2") }
+  s2.close()
+  var name: Bytes = Bytes.empty()
+  name.push(98u8); name.push(49u8); name.push(116u8); name.push(101u8); name.push(115u8); name.push(116u8); name.push(255u8); name.push(254u8)
+  var s3 = UnixStream.connect_abstract_bytes(ref name) else { panic("abstract bytes") }
+  s3.write_string("ping3") else { panic("write3") }
+  s3.close()
+  var s4 = UnixStream.connect_abstract_timeout("b1plain", 5000u64) else { panic("abstract timeout") }
+  s4.write_string("ping4") else { panic("write4") }
+  s4.close()
+  match UnixStream.connect_timeout("__FULL__", 150u64) {
+    .ok(_) { panic("full backlog accepted") }
+    .err(e) { if e.code != 11 && e.code != 110 { panic("full backlog code") } }
+  }
+  println("ok")
+}
+'''.replace("__PATH__", path_sock).replace("__FULL__", full_sock)
+    try:
+        ok, out, err = compile_and_run(sweat_bin, td, "unix_connect_variants", source, timeout=10)
+    finally:
+        for thread in threads:
+            thread.join(timeout=12)
+    check(ok and out.strip() == "ok" and sorted(messages) == [b"ping1", b"ping2", b"ping3", b"ping4"],
+          "UnixStream connect_timeout/abstract nonblocking+Bytes+timeout + full-backlog bound",
+          f"{err or out} messages={messages!r}")
+    filler.close()
+    full_srv.close()
+    srv.close()
+    abs_srv.close()
+    plain_srv.close()
+
+
+def test_tcp_shutdown_and_errno(sweat_bin, td):
+    source = r'''
+module main
+use std.net (TcpListener, TcpStream, SHUT_RD, SHUT_WR, SHUT_RDWR)
+use std.os (EPERM, ENOENT, EACCES, ENOTDIR, EEXIST, EINVAL, EROFS, EBADF, EIO, ENOMEM, ENOSPC, EISDIR, ELOOP, ENAMETOOLONG, EPIPE, EINTR, EAGAIN, ETIMEDOUT, ECONNREFUSED)
+use std.io (println)
+
+fn run() io -> Int {
+  if EPERM != 1 || ENOENT != 2 || EACCES != 13 || ENOTDIR != 20 || EEXIST != 17 || EINVAL != 22 || EROFS != 30 || EBADF != 9 || EIO != 5 || ENOMEM != 12 || ENOSPC != 28 || EISDIR != 21 || ELOOP != 40 || ENAMETOOLONG != 36 || EPIPE != 32 || EINTR != 4 || EAGAIN != 11 || ETIMEDOUT != 110 || ECONNREFUSED != 111 { return 1 }
+  if SHUT_RD != 0i32 || SHUT_WR != 1i32 || SHUT_RDWR != 2i32 { return 2 }
+  let listener = TcpListener.bind_ipv4(127u8, 0u8, 0u8, 1u8, 0u32) else { return 3 }
+  let port = listener.local_port()
+  var client = TcpStream.connect_ipv4(127u8, 0u8, 0u8, 1u8, port) else { return 4 }
+  var server = listener.accept() else { return 5 }
+  client.write_all("ping") else { return 6 }
+  let got = server.read_chunk(64usize) else { return 7 }
+  if got != "ping" { return 8 }
+  client.shutdown(SHUT_WR) else { return 9 }
+  let eof = server.read_chunk(64usize) else { return 10 }
+  if eof != "" { return 11 }
+  match client.shutdown(99i32) {
+    .ok(_) { return 12 }
+    .err(e) { if e.code != EINVAL { return 13 } }
+  }
+  server.close()
+  client.close()
+  listener.close()
+  0
+}
+
+pub fn main() io {
+  if run() != 0 { return }
+  println("ok")
+}
+'''
+    ok, out, err = compile_and_run(sweat_bin, td, "tcp_shutdown_errno", source, timeout=10)
+    check(ok and out.strip() == "ok", "TcpStream.shutdown(SHUT_WR) EOF + invalid how EINVAL + std.os errno constants", err or out)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Sweat Multi-Core Async + Zero-Libc TLS 1.3 / HTTP / WS Server Test Suite")
     parser.add_argument("--compiler", default=None, help="Path to sweat compiler binary")
@@ -1962,6 +2096,8 @@ def main():
     print(f"Testing compiler: {sweat_bin}")
     with tempfile.TemporaryDirectory(prefix="sweat_net_server_") as td:
         test_connect_ipv4_timeout(sweat_bin, td)
+        test_unix_connect_variants(sweat_bin, td)
+        test_tcp_shutdown_and_errno(sweat_bin, td)
         test_multicore_executor(sweat_bin, td)
         test_ipv6_dns_url(sweat_bin, td)
         test_self_signed_certificates(sweat_bin, td)

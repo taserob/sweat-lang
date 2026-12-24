@@ -1,4 +1,4 @@
-# Sweat Alpha 1.1 (1.1.7 preview)
+# Sweat Alpha 1.2 (1.2.2 preview)
 
 This guide ships with the Linux preview. For macOS ARM64 or Windows x64,
 choose a full SDK. For public [downloads](https://sweat.sh/downloads/),
@@ -9,7 +9,7 @@ checksum alone verifies archive integrity only.
 
 Choose the Linux archive that matches `uname -m` (`x86_64` or `aarch64`).
 It includes the self-hosted compiler, standard library, CLI, offline API
-reference and [29 packages](packages/README.md). Linux x86-64 is the
+reference and [30 packages](packages/README.md). Linux x86-64 is the
 primary host. ARM64 testing used QEMU.
 
 ## Quick Start

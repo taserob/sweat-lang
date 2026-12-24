@@ -79,6 +79,8 @@ pub struct GpuRenderer {
   cached: Option[CpuFrame]
   // Private, never returned or shared. to_image() exports a separate copy.
   snapshot: Bytes
+  backbuffer_valid: Bool
+  pub last_damage: Rect
   pub frames_handed_off: U64
   pub frames_presented: U64
   pub frames_discarded: U64
@@ -687,6 +689,8 @@ impl GpuRenderer {
       frames_partial: 0u64,
       cached: Option.none,
       snapshot: Bytes.empty(),
+      backbuffer_valid: false,
+      last_damage: Rect.zero(),
       frames_handed_off: 0u64,
       frames_presented: 0u64,
       frames_discarded: 0u64,
@@ -730,6 +734,8 @@ impl GpuRenderer {
       // never presented. No use-after-free: host pixels are the
       // snapshot copy, not the live buffer freed/reallocated here.
       self.generation += 1u64
+      self.backbuffer_valid = false
+      self.last_damage = Rect.zero()
     }
     self.width = w
     self.height = h
@@ -824,8 +830,9 @@ impl GpuRenderer {
     to_usize(self.width) * to_usize(self.height) * 4usize <= self.rgba_cap
   }
 
-  pub fn clear(ref self, col: Color) -> Unit {
+  pub fn clear(inout self, col: Color) -> Unit {
     if !self.has_buffer() { return }
+    self.backbuffer_valid = false
     let packed = col.to_u32()
     let total = to_usize(self.width) * to_usize(self.height)
     unsafe { fill_u32(self.rgba_ptr, 0usize, total, packed) }
@@ -941,6 +948,7 @@ impl GpuRenderer {
   pub fn set_font(inout self, font: Font) -> Unit {
     self.font = Option.some(font)
     self.glyph_cache = GlyphCache.new(256usize)
+    self.backbuffer_valid = false
   }
 
   fn rasterize_text(inout self, ref tp: TextPrimitive) -> Unit {
@@ -1030,6 +1038,60 @@ impl GpuRenderer {
   pub fn forget_frame(inout self) {
     self.cached = Option.none
     self.snapshot = Bytes.empty()
+    self.backbuffer_valid = false
+    self.last_damage = Rect.zero()
+  }
+
+  fn quad_cull_box(ref q: QuadPrimitive) -> Rect {
+    let b = q.bounds
+    if q.shadow_color.a > 0u8 && q.shadow_blur > 0.0 {
+      let pad = q.shadow_blur + 1.0
+      let sb = Rect.new(b.x - pad, b.y + q.shadow_offset_y - pad, b.w + pad * 2.0, b.h + pad * 2.0)
+      return sb.union(Rect.new(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0))
+    }
+    Rect.new(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0)
+  }
+
+  fn text_disjoint(ref self, ref tp: TextPrimitive, ref dirty: Rect) -> Bool {
+    if tp.text.is_empty() { return true }
+    if tp.clip.intersect(dirty).is_empty() { return true }
+    match self.font {
+      .some(_) {
+        if tp.y + tp.size_px * 3.0 < dirty.y || tp.y - tp.size_px * 2.0 > dirty.y + dirty.h { return true }
+        if tp.x - tp.size_px > dirty.x + dirty.w { return true }
+        false
+      }
+      .none {
+        var scale = f64_to_int(tp.size_px / 7.0)
+        if scale < 1 { scale = 1 }
+        if scale > 6 { scale = 6 }
+        let sc = to_f64(scale)
+        let bx = to_f64(f64_to_int(tp.x))
+        let by = to_f64(f64_to_int(tp.y))
+        let bw = to_f64(tp.text.len()) * 6.0 * sc
+        let bh = 7.0 * sc
+        Rect.new(bx, by, bw, bh).intersect(dirty).is_empty()
+      }
+    }
+  }
+
+  fn sync_snapshot_rect(inout self, ref dirty: Rect) -> Unit {
+    let w = to_usize(self.width)
+    let x0 = to_usize(f64_to_int(dirty.x))
+    let y0 = to_usize(f64_to_int(dirty.y))
+    let x1 = to_usize(f64_to_int(dirty.x + dirty.w))
+    let y1 = to_usize(f64_to_int(dirty.y + dirty.h))
+    if x1 <= x0 || y1 <= y0 || x1 > w || y1 > to_usize(self.height) { return }
+    let row_bytes = (x1 - x0) * 4usize
+    let stride = w * 4usize
+    let base_src = int_from_ptr(self.rgba_ptr)
+    let base_dst = unsafe { int_from_ptr(addr_of(self.snapshot[0usize])) }
+    var y = y0
+    while y < y1 {
+      let off = y * stride + x0 * 4usize
+      unsafe { copy_bytes(ptr_from_int(base_dst + off), ptr_from_int(base_src + off), row_bytes) }
+      y += 1usize
+    }
   }
 
   pub fn render_scene(inout self, ref scene: Scene, clear_color: Color) -> Unit {
@@ -1049,10 +1111,12 @@ impl GpuRenderer {
   fn render_cpu(inout self, ref scene: Scene, clear_color: Color, keep: Bool) -> Unit {
     if !self.has_buffer() {
       self.backend_error = "invalid render buffer"
+      self.last_damage = Rect.zero()
       return
     }
     if self.pending_generation != 0u64 {
       self.backend_error = "buffer awaiting host receipt (generation {self.pending_generation}): accept the handed-off buffer before reuse"
+      self.last_damage = Rect.zero()
       return
     }
     self.caps.api = GPU_API_SOFTWARE
@@ -1075,10 +1139,15 @@ impl GpuRenderer {
               && same_font_source(prev.font_bytes, font_bytes) {
             dirty = scene_damage(prev.scene, scene, surface)
             if dirty.w < surface.w || dirty.h < surface.h {
-              // Both dimensions are positive, len is the checked active
-              // buffer size, and the private snapshot holds exactly len.
-              unsafe { copy_bytes(self.rgba_ptr, addr_of(self.snapshot[0usize]), len) }
+              // Skip the full-frame restore-copy when our persistent backbuffer
+              // is still valid; restore from the private snapshot if the caller
+              // cleared/invalidated the surface between frames.
+              if !self.backbuffer_valid {
+                unsafe { copy_bytes(self.rgba_ptr, addr_of(self.snapshot[0usize]), len) }
+              }
               if dirty.is_empty() {
+                self.backbuffer_valid = true
+                self.last_damage = Rect.zero()
                 self.frames_reused += 1u64
                 return
               }
@@ -1089,8 +1158,13 @@ impl GpuRenderer {
       }
     }
     let partial = (dirty.w < surface.w || dirty.h < surface.h) && self.fill_rect(dirty, clear_color)
-    if partial { self.frames_partial += 1u64 }
-    else { self.clear(clear_color) }
+    if partial {
+      self.frames_partial += 1u64
+      self.last_damage = dirty
+    } else {
+      self.clear(clear_color)
+      self.last_damage = surface
+    }
     let order = scene.ordered_draws()
     var i = 0usize
     while i < order.len() {
@@ -1098,17 +1172,28 @@ impl GpuRenderer {
       if draw.kind == PRIM_QUAD {
         if partial {
           var q = scene.quads[draw.index]
+          let qbox = GpuRenderer.quad_cull_box(q)
           q.clip = q.clip.intersect(dirty)
-          if !q.clip.is_empty() { self.rasterize_quad(q) }
+          if !q.clip.is_empty() && !qbox.intersect(q.clip).is_empty() {
+            self.rasterize_quad(q)
+          }
         } else { self.rasterize_quad(scene.quads[draw.index]) }
       } else if draw.kind == PRIM_TEXT {
         if partial {
           var t = scene.texts[draw.index]
           t.clip = t.clip.intersect(dirty)
-          if !t.clip.is_empty() { self.rasterize_text(t) }
+          if !self.text_disjoint(t, dirty) { self.rasterize_text(t) }
         } else { self.rasterize_text(scene.texts[draw.index]) }
       } else {
-        draw_sprite(self.rgba_ptr, self.width, self.height, scene.sprites[draw.index])
+        if partial {
+          var sp = scene.sprites[draw.index]
+          sp.clip = sp.clip.intersect(dirty)
+          if !sp.bounds.intersect(sp.clip).is_empty() {
+            draw_sprite(self.rgba_ptr, self.width, self.height, sp)
+          }
+        } else {
+          draw_sprite(self.rgba_ptr, self.width, self.height, scene.sprites[draw.index])
+        }
       }
       i += 1usize
     }
@@ -1117,11 +1202,18 @@ impl GpuRenderer {
     self.sprites_drawn += to_u64_s(scene.sprites.len())
     self.frames_rendered += 1u64
     if keep {
-      // Reuse the allocation on changed frames. Only this renderer owns
-      // the snapshot; the checked live buffer is a separate allocation.
+      // Reuse the allocation on changed frames; on partial frames copy only
+      // the dirty rows into the private isolation snapshot.
       let len = to_usize(self.width) * to_usize(self.height) * 4usize
-      if self.snapshot.len() != len { self.snapshot = zeroed_bytes(len) }
-      unsafe { copy_bytes(addr_of(self.snapshot[0usize]), self.rgba_ptr, len) }
+      if self.snapshot.len() != len {
+        self.snapshot = zeroed_bytes(len)
+        unsafe { copy_bytes(addr_of(self.snapshot[0usize]), self.rgba_ptr, len) }
+      } else if partial {
+        self.sync_snapshot_rect(dirty)
+      } else {
+        unsafe { copy_bytes(addr_of(self.snapshot[0usize]), self.rgba_ptr, len) }
+      }
+      self.backbuffer_valid = true
       self.cached = Option.some(CpuFrame(scene: scene, background: clear_color.to_u32(),
         font_bytes: font_bytes, width: self.width, height: self.height))
     }

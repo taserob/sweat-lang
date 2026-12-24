@@ -108,6 +108,8 @@ LAYOUT = {
     "VT_MODE_PROCESS": "VT_PROCESS",
     "KDGETMODE": "KDGETMODE",
     "KDSETMODE": "KDSETMODE",
+    "KDGKBMODE": "KDGKBMODE",
+    "KDSKBMODE": "KDSKBMODE",
     "LUT_SIZE": "offsetof(struct drm_mode_crtc_lut, gamma_size)",
     "DRM_IOCTL_MODE_SETGAMMA": "DRM_IOCTL_MODE_SETGAMMA",
     "DRM_IOCTL_MODE_GETCRTC": "DRM_IOCTL_MODE_GETCRTC",
@@ -433,6 +435,15 @@ __GAMMASIZE_NAME__
     kms_fake_log("KDSETMODE arg=" + String.from_u64(to_u64(int_from_ptr(arg))))
     return 0
   }
+  if req == {KDGKBMODE}u64 {
+    store_u32(arg, 0usize, 2u32)
+    kms_fake_log("KDGKBMODE")
+    return 0
+  }
+  if req == {KDSKBMODE}u64 {
+    kms_fake_log("KDSKBMODE arg=" + String.from_u64(to_u64(int_from_ptr(arg))))
+    return 0
+  }
   kms_fake_log("UNKNOWN req=" + String.from_u64(req))
   -25
 }
@@ -593,6 +604,22 @@ fn main() io {
         .ok(_) {}
         .err(_) { assert false }
       }
+      match kd_get_kb_mode(screen.fd) {
+        .ok(m) { assert m == 2u32 }
+        .err(_) { assert false }
+      }
+      match kd_set_kb_mode(screen.fd, 3u32) {
+        .ok(_) {}
+        .err(_) { assert false }
+      }
+      match kd_set_kb_mode(screen.fd, 4u32) {
+        .ok(_) { assert false }
+        .err(e) { assert e.code == 22 }
+      }
+      match kd_get_kb_mode(-1i32) {
+        .ok(_) { assert false }
+        .err(e) { assert e.code == 9 }
+      }
       match vt_get_state(-1i32) {
         .ok(_) { assert false }
         .err(e) { assert e.code == 9 }
@@ -601,6 +628,72 @@ fn main() io {
         .ok(_) { assert false }
         .err(e) { assert e.code == 9 }
       }
+      /* GAP B1 graphics: blur_rect + rounded blits on the back buffer. */
+      screen.fill(0xff000000u32)
+      screen.set_pixel(2i32, 2i32, 0xffffffffu32)
+      screen.blur_rect(0i32, 0i32, 64i32, 32i32, 0i32)
+      assert screen.get_pixel(2i32, 2i32) == 0xffffffffu32
+      screen.blur_rect(0i32, 0i32, 64i32, 32i32, -3i32)
+      assert screen.get_pixel(2i32, 2i32) == 0xffffffffu32
+      screen.fill(0xff804020u32)
+      screen.blur_rect(10i32, 5i32, 20i32, 10i32, 3i32)
+      assert screen.get_pixel(10i32, 5i32) == 0xff804020u32
+      assert screen.get_pixel(20i32, 10i32) == 0xff804020u32
+      assert screen.get_pixel(29i32, 14i32) == 0xff804020u32
+      screen.fill(0xff000000u32)
+      screen.set_pixel(20i32, 10i32, 0xffffffffu32)
+      screen.blur_rect(16i32, 6i32, 9i32, 9i32, 2i32)
+      assert screen.get_pixel(20i32, 10i32) != 0xffffffffu32
+      assert screen.get_pixel(20i32, 10i32) != 0xff000000u32
+      assert screen.get_pixel(21i32, 10i32) != 0xff000000u32
+      assert screen.get_pixel(28i32, 10i32) == 0xff000000u32
+      assert screen.get_pixel(15i32, 10i32) == 0xff000000u32
+      screen.fill(0xff000000u32)
+      screen.set_pixel(20i32, 10i32, 0xffffffffu32)
+      (inout screen).set_clip(19i32, 9i32, 3i32, 3i32)
+      screen.blur_rect(0i32, 0i32, 64i32, 32i32, 2i32)
+      assert screen.get_pixel(21i32, 10i32) != 0xff000000u32
+      assert screen.get_pixel(22i32, 10i32) == 0xff000000u32
+      assert screen.get_pixel(18i32, 10i32) == 0xff000000u32
+      (inout screen).clear_clip()
+      let src = unsafe { heap_alloc(16usize) }
+      unsafe {
+        store_u32(src, 0usize, 0x00ff0000u32)
+        store_u32(src, 4usize, 0x0000ff00u32)
+        store_u32(src, 8usize, 0x000000ffu32)
+        store_u32(src, 12usize, 0x00ffffffu32)
+      }
+      screen.fill(0xff000000u32)
+      screen.blit_xrgb_rounded(src, 16usize, 0usize, 8u32, 2u32, 2u32, 8i32, 4i32, 16i32, 16i32, 255u32, 4i32)
+      assert screen.get_pixel(8i32, 4i32) == 0xff3f0000u32
+      assert screen.get_pixel(8i32, 7i32) == 0xffbf0000u32
+      assert screen.get_pixel(11i32, 7i32) == 0xffff0000u32
+      assert screen.get_pixel(15i32, 4i32) == 0xffff0000u32
+      assert screen.get_pixel(19i32, 4i32) == 0xff00ff00u32
+      assert screen.get_pixel(23i32, 4i32) == 0xff003f00u32
+      assert screen.get_pixel(23i32, 7i32) == 0xff00bf00u32
+      assert screen.get_pixel(23i32, 19i32) == 0xff3f3f3fu32
+      assert screen.get_pixel(8i32, 19i32) == 0xff00003fu32
+      assert screen.get_pixel(23i32, 12i32) == 0xffffffffu32
+      screen.fill(0xff000000u32)
+      screen.blit_xrgb_rounded(src, 16usize, 0usize, 8u32, 2u32, 2u32, 8i32, 4i32, 16i32, 16i32, 255u32, 0i32)
+      assert screen.get_pixel(8i32, 4i32) == 0xffff0000u32
+      screen.fill(0xff000000u32)
+      screen.blit_xrgb_rounded(src, 16usize, 0usize, 8u32, 2u32, 2u32, 8i32, 4i32, 16i32, 16i32, 255u32, 8i32)
+      assert screen.get_pixel(8i32, 4i32) == 0xffff0000u32
+      let src2 = unsafe { heap_alloc(16usize) }
+      unsafe {
+        store_u32(src2, 0usize, 0x80800000u32)
+        store_u32(src2, 4usize, 0x80800000u32)
+        store_u32(src2, 8usize, 0x80800000u32)
+        store_u32(src2, 12usize, 0x80800000u32)
+      }
+      screen.fill(0xff000000u32)
+      screen.blit_argb_rounded(src2, 16usize, 0usize, 8u32, 2u32, 2u32, 32i32, 4i32, 16i32, 16i32, 255u32, 4i32)
+      assert screen.get_pixel(32i32, 4i32) == 0xff200000u32
+      assert screen.get_pixel(35i32, 7i32) == 0xff800000u32
+      assert screen.get_pixel(39i32, 4i32) == 0xff800000u32
+      unsafe { heap_free(src); heap_free(src2) }
       (inout screen).close()
       kms_fake_log("DONE")
     }
@@ -635,6 +728,11 @@ def judge(scenario, text):
         return False
     kd = [l for l in lines if l.startswith("KDSETMODE")]
     if kd != ["KDSETMODE arg=1", "KDSETMODE arg=0"]:
+        return False
+    kb = [l for l in lines if l.startswith("KDSKBMODE")]
+    if kb != ["KDSKBMODE arg=3"]:
+        return False
+    if lines.count("KDGKBMODE") != 1:
         return False
     atomics = [l for l in lines if l.startswith("ATOMIC")]
     blobs = [l for l in lines if l.startswith("CREATEBLOB")]
@@ -768,7 +866,7 @@ def run_fake_device(compiler, generated, layout, td, qemu_aarch64):
 
 SAFE_CLIENT = """module gap03_client
 use std.io (BufReader, println)
-use std.kms (vt_get_state, vt_get_mode, vt_set_mode, vt_set_mode_process, kd_get_mode, kd_set_text, VtMode, VtModeKind)
+use std.kms (vt_get_state, vt_get_mode, vt_set_mode, vt_set_mode_process, kd_get_mode, kd_set_text, kd_get_kb_mode, kd_set_kb_mode, VtMode, VtModeKind)
 
 fn run(f: BufReader) io -> Unit {
   let fd = f.as_raw_fd()
@@ -783,6 +881,14 @@ fn run(f: BufReader) io -> Unit {
   match kd_set_text(fd) {
     .ok(_) { assert false }
     .err(e) { assert e.code == 25 }
+  }
+  match kd_get_kb_mode(fd) {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 25 }
+  }
+  match kd_set_kb_mode(fd, 4u32) {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 22 }
   }
   match vt_get_mode(fd) {
     .ok(_) { assert false }

@@ -214,13 +214,14 @@ fn f() -> E {
   .A
 }
 """, "E0200", 7, "expected expression")
-    # Trailing continuations are out of scope and still rejected here.
-    expect_reject(compiler, temp, "trail_plus", """module m
+    # Trailing binary operator continuation is valid since 1.2.2 (Wave A);
+    # trailing dot member continuation remains rejected here.
+    expect_ok(compiler, temp, "trail_plus", """module m
 fn f() -> Int {
   1 +
     2
 }
-""", "E0200", None, "expected expression")
+""")
     expect_reject(compiler, temp, "trail_dot", """module m
 fn f(s: String) -> USize {
   s.

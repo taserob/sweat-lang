@@ -31,7 +31,7 @@ Sweat has three readers of one source file: a person, an agent writing the next 
 - Algebraic effect handlers and resumable effects.
 - Syntactic or procedural macros.
 - Inheritance and abstract classes.
-- Subtyping, except `Never` coercing to any type, and a static string literal coercing to `String`.
+- Subtyping, except `Never` coercing to any type, a static string literal coercing to `String`, and lossless implicit numeric widening (section 12.7).
 - User-defined operators or user-defined precedence.
 - Higher-kinded types and generic associated types.
 - Unstructured concurrency (`go`, detached tasks) in safe code.
@@ -375,14 +375,14 @@ A binding whose name is `_` is a wildcard and binds nothing. A binding whose nam
 ### 5.3 Keywords
 
 ```
-as assert async break const continue default dyn effect else ensures
+as assert async break const continue default defer dyn effect else ensures
 enum example export extern fail fails fn for if impl in inout io let
 loop match module pass pkg pub ref requires resource return scope select
 self Self spawn struct test trait type unsafe use var where while with
 true false
 ```
 
-`pass` is reserved and has no production. A leftover `pass` is a parse error, not a binding. Empty blocks are `{}`.
+`pass` is reserved and has no production. A leftover `pass` is a parse error, not a binding. Empty blocks are `{}`. `as` is a hard keyword with three uses: the import alias, the `with` separator, and the lossless cast postfix (section 12.7).
 
 `pkg` is a keyword. It appears in `pub(pkg)`.
 
@@ -462,7 +462,7 @@ Consequences:
 - A newline inside `()` or `[]` does not emit `SEMI` while the depth is above the enclosing block. Argument lists break across lines.
 - A `{` that opens inside parentheses, such as a closure argument, records that deeper parenthesis depth. Statements inside the braces still terminate. The surrounding call stays open.
 
-Blank lines and comment-only lines do not emit `SEMI`. There is no implicit line continuation past an operator: a trailing `+` at depth 0 ends the statement, and the next line does not parse as a continuation. A leading continuation is the mirror form: a synthetic newline `SEMI` immediately before `.seg`, `+` (not `++`), `|`, `&&`, or `||` belongs to the expression being parsed, in every expression position and likewise after a closing `}` (where no `SEMI` is inserted); an explicit `;` is never elided, and short-function and macro-template lines keep their one-line rules.
+Blank lines and comment-only lines do not emit `SEMI`. A trailing continuation is the mirror of the leading form below: a binary operator consumed on the current line binds its right operand across the following newline(s), so `a +` at the end of a line continues the expression on the next line at depth 0 as well. An explicit `;` after the operator is never elided, and short-function and macro-template lines keep their one-line rules. Because the operator precedes the newline, a trailing continuation never swallows a following statement: a statement starting with unary `-x` remains its own statement, and `return` followed by a newline still ends the return. The same trailing rule applies after a cast `as`: `x as` at the end of a line binds the cast target type on the following line(s) (section 12.7). A leading continuation works the other way: a synthetic newline `SEMI` immediately before `.seg`, `+` (not `++`), `|`, `&&`, `||`, or `as` (starting a cast, section 12.7) belongs to the expression being parsed, in every expression position and likewise after a closing `}` (where no `SEMI` is inserted); an explicit `;` is never elided, and short-function and macro-template lines keep their one-line rules.
 
 A compound statement (`if`, `match`, `while`, `for`, `loop`, `scope`, `with`, `select`, `unsafe`, and a block closure used as a statement) ends at its closing `}` and has no `SEMI` after it. The grammar is a concatenation of `simple term` and `compound`, not a separator between all statements.
 
@@ -673,11 +673,14 @@ eparam: decl_name COLON type
 
 type_params: LSQB type_param (COMMA type_param)* COMMA? RSQB
 type_param: EFFECT decl_name
+          | EFFECT
+          | ELLIPSIS decl_name (COLON bounds)?
           | decl_name (COLON bounds)?
 bounds: bound (PLUS bound)*
 bound: path (LSQB generic_args RSQB)?
 where_clause: WHERE where_pred (COMMA where_pred)* COMMA?
-where_pred: type COLON bounds
+where_pred: ELLIPSIS decl_name COLON bounds
+          | type COLON bounds
 
 params: param (COMMA param)* COMMA?
 param: (REF | INOUT)? (SELF | decl_name COLON type)
@@ -685,10 +688,11 @@ param: (REF | INOUT)? (SELF | decl_name COLON type)
 effects: effect+
 effect: UNSAFE | ASYNC | FAILS type | path_seg
 
-type: fn_type | atom_type
-    | AT TYPE_OF LPAR line_expr RPAR
-    | AT FIELD_TYPE LPAR type COMMA field_key RPAR
-    | AT ELEMENT_TYPE LPAR type RPAR
+type: ELLIPSIS? type_core ELLIPSIS?
+type_core: fn_type | atom_type
+         | AT TYPE_OF LPAR line_expr RPAR
+         | AT FIELD_TYPE LPAR type COMMA field_key RPAR
+         | AT ELEMENT_TYPE LPAR type RPAR
 field_key: STRING | field_name
 name_query: (FIELD_NAMES | REFL_VARIANTS | REFL_METHODS) LPAR type RPAR
           | REFL_PARAMS LPAR type COMMA field_key RPAR
@@ -708,7 +712,7 @@ generic_arg: type | ASYNC
 path: path_seg (DOT path_seg)*
 // `io` is a keyword and a legal path segment, so `std.io` can be written.
 // `io` and `Self` are never declaration or binding names: those use IDENT.
-path_seg: IDENT | IO | CAPSELF | SCOPE | DYN | PKG
+path_seg: IDENT | IO | CAPSELF | SCOPE | DYN | PKG | EFFECT
 
 contract: REQUIRES line_expr SEMI
         | ENSURES line_expr SEMI
@@ -751,6 +755,7 @@ stmt: let_line
     | BREAK line_expr term
     | CONTINUE term
     | ASSERT line_expr term
+    | DEFER stmt
     | line_expr_no_else_block assign_tail? term
     | red_braced_expr TYPESEMI?
     | bare_place assign_op red_braced_expr TYPESEMI?
@@ -958,6 +963,7 @@ short_req: FAIL short_line_expr
          | BREAK line_expr
          | CONTINUE
          | ASSERT line_expr
+         | DEFER short_req
          | short_line_expr
 short_safe_return_req: RETURN
                      | RETURN short_line_expr
@@ -968,6 +974,7 @@ short_safe_req: FAIL short_line_expr
               | BREAK line_expr
               | CONTINUE
               | ASSERT line_expr
+              | DEFER short_safe_req
               | safe_short_line_expr
 short_line_expr: cond_expr (ELSE line_expr)?
 short_else_expr: or_expr ELSE short_block
@@ -1146,11 +1153,19 @@ prefix: BANG prefix
       | COMPTIME prefix
       | postfix
 postfix: atom post_op*
+// `AS type` is the lossless-only cast (section 12.7): postfix, so it
+// binds tighter than a prefix operator (`-x as Int` is `-(x as Int)`)
+// and later postfix operators still follow it (`x as Int.abs()` casts
+// first, then calls `abs`). In a `with` head the separating `as` wins
+// over the cast reading: the head is parsed with casts suppressed, so
+// a cast there must be parenthesized (`with (x as Int) as p { ... }`).
+// Patterns and field names never contain casts (section 12.7).
 post_op: LPAR args? RPAR
        | LSQB line_expr RSQB
        | DOT field_seg
        | DOT LSQB generic_args RSQB
        | QMARK
+       | AS type
 
 atom: reduction_expr | path_seg
     | if_expr | match_expr
@@ -1179,8 +1194,8 @@ array_lit: LSQB (line_expr (COMMA line_expr)* COMMA?)? RSQB
 // `path_seg`, and `field_name`. They keep keyword meaning only as a
 // `scope { }` block, `dyn Trait` in type position, and `pub(pkg)`.
 field_seg: path_seg | TUPLE_INDEX | SCOPE | DYN | PKG
-field_name: IDENT | SCOPE | DYN | PKG
-decl_name: IDENT | SCOPE | DYN | PKG
+field_name: IDENT | SCOPE | DYN | PKG | EFFECT
+decl_name: IDENT | SCOPE | DYN | PKG | EFFECT
 place: place_atom (LSQB line_expr RSQB | DOT field_seg)*
 place_atom: path_seg | SELF | LPAR place RPAR
 
@@ -1301,11 +1316,13 @@ REQUIRES: "requires"
 ENSURES: "ensures"
 EXAMPLE: "example"
 ASSERT: "assert"
+DEFER: "defer"
 ASYNC: "async"
 IO: "io"
 // Contextual after function-type parameters and before a parenthesized cleanup effect.
 DROPS: "drops"
 FAILS: "fails"
+// Contextual name outside effect declarations, effect parameters, and effect rows.
 EFFECT: "effect"
 DYN: "dyn"
 WHERE: "where"
@@ -1358,6 +1375,7 @@ PERCENTEQ: "%="
 DOT: "."
 DOTDOT: ".."
 DOTDOTEQ: "..="
+ELLIPSIS: "..."
 QMARK: "?"
 COLON: ":"
 COLONEQ: ":="
@@ -1495,7 +1513,7 @@ Inside `hello`, the current package's modules are `hello....`. A dependency `ser
 | `String` | UTF-8 text, structural |
 | `Bytes` | Bytes, structural |
 
-`Int` is the spelling examples use. `I64` remains available so an `extern` struct can say the width. They are not two types. The formatter, which does not typecheck, leaves whichever spelling the file used. For larger values, [packages/numeric](packages/numeric/README.md) provides the bounded `BigInt` library type.
+`Int` is the spelling examples use. `I64` remains available so an `extern` struct can say the width. They are not two types. The formatter, which does not typecheck, leaves whichever spelling the file used. Primitive numeric types widen implicitly at value coercion sites when the conversion is lossless under the lattice in section 12.7 (the same lattice enforced by explicit `expr as Type` casts); narrowing and sign-changing conversions remain explicit (range-test first, then `std.rt.to_*`). For larger values, [packages/numeric](packages/numeric/README.md) provides the bounded `BigInt` library type.
 
 `Int.min` and `Int.max` exist, as do `min` and `max` on every sized integer spelling. They are constants, so `abs` can reject `Int.min` without writing a literal that does not fit.
 
@@ -1581,6 +1599,8 @@ Expected types flow inward from a function result, a typed binding or assignment
 Generics are monomorphized. The debug pipeline monomorphizes and then uses the fast path. It does not type-erase to get compile speed. Each monomorph is cached by its body hash, so `List[Int]` is compiled once per package graph. Trait methods are statically dispatched through the unique impl. Dynamic dispatch is explicit: `dyn Trait` or `dyn fn(...) -> ...`.
 
 `dyn Trait` pairs a shared borrow of a concrete object with its vtable. Dynamic methods require `ref self` and cannot be generic. A dynamic view never takes ownership of the object. The borrow restrictions in section 14.5 apply through containers of such views. `dyn fn(A) e -> B` is an escaping closure (section 14.6).
+
+**Pack type parameters (Phase 1).** A generic struct, enum, or function may declare at most one trailing pack type parameter `...Ts` (optionally bounded, `[...Ts: Component]` or `where ...Ts: Component`). Internally a pack parameter is represented as a single data parameter substituted with a tuple type of length 0 through 32; exceeding 32 elements is `E0601`. A pack may be spliced into a tuple type `(A, ...Ts)` (or `(...Ts)`), a generic argument list `Query[A, ...Ts]`, or a function parameter list `fn(A, ...Ts) -> R`. A template-element splice writes a type expression followed by trailing `...`, such as `(List[Ts]...)` or `(Column[Ts]...)`, and expands once per element of the single pack parameter it mentions (referencing zero or more than one pack parameter is `E0601`). Bounds on a pack parameter are checked element-by-element; a failing element reports `E0610` naming its 1-based tuple index, concrete type, pack name, and trait bound, with a note stating the pack length. Type inference matches fixed prefix/suffix patterns and gathers the remaining concrete types into the pack tuple; an unconstrained pack reports `E0630` with an explicit `.[T1, T2]` hint. Sweat does **not** add value varargs: functions still accept ordinary tuple parameters such as `(...Ts)`. Phase 1 forbids effect parameter packs (`effect ...E`), packs under `dyn`, packs on trait `impl` receivers (coherence), packs in type aliases, and bare packs outside a splice (`E0601`).
 
 ### 10.4 Traits
 
@@ -1948,6 +1968,57 @@ fn classify(x: Int) -> Int {
 }
 ```
 
+### 12.7 Numeric widening and lossless-only `as`
+
+Unlike Rust, Sweat `as` never truncates, wraps, or rounds. `expr as Type` is a postfix cast between primitive numeric types, accepted only when every value of the source type is exactly representable in the target type; anything else is `E0602`. The exact same lossless lattice applies implicitly at value coercion sites: `let`/`var` initializers with an explicit type annotation, assignment right-hand sides (never the left-hand side), by-value function/method/closure call arguments, `return` expressions and function tail expressions, tuple literal elements, struct field values, enum payload arguments, array literal elements, `if`/`else` and `match` arm unification (joining two numeric types to their lossless common supertype or widening both to the expected type), `static` initializers, and `const` initializers. Implicit widening lowers identically to an explicit `std.rt.to_*` intrinsic call.
+
+Exact matching remains required for `ref` and `inout` parameters (`E0601`), generic type arguments (for example, `List[I32]` does not widen to `List[Int]`), trait/impl signatures, and overload priority (an exact match strictly beats a widening match). Lossy conversions (`Int` to `I32`, `U64`/`USize` to `Int`, `I32` to `U32`, `F64` to `F32`, `F64` to `Int`, and any narrowing or sign change) remain rejected with `E0601` implicitly or `E0602` under `as`. The cast binds at postfix precedence: `-x as Int` is `-(x as Int)`, and a later postfix still applies to the cast result, so `x as Int.abs()` casts first and then calls `abs` (`Int` has `abs`, `I32` does not). A cast is a value, never a place: `x as I8 = 5` is `E0660`. A `Never` operand has no values to lose and may cast to any numeric type. In a generic body the pair is checked at each instantiation with the substituted types, exactly like every other body check.
+
+| From | To | Rule |
+| --- | --- | --- |
+| any numeric type | itself | identity, always allowed |
+| signed integer | signed integer | target width at least the source width |
+| unsigned integer | unsigned integer | target width at least the source width |
+| unsigned integer | signed integer | target width strictly greater |
+| signed integer | unsigned integer | never |
+| integer | `F32` | source width at most 24 bits |
+| integer | `F64` | source width at most 53 bits |
+| `F32` | `F64` | always |
+| `F64` | `F32` | never |
+| float | integer | never |
+| `Bool`, `Char`, enum, `RawPtr`, `String`, `Bytes`, other types | anything, and anything to them | never (`E0602`) |
+
+Widths are the types' storage widths (section 10.1): `Int`/`I64`/`ISize`/`U64`/`USize` are 64-bit, so `Int as F64` and `U64 as Int` are lossy, while `I32 as F64`, `U32 as Int`, and `U8 as I32` are exact. An unsuffixed literal takes its type from the cast target, so `1 as U8` is `U8` and `300 as U8` keeps the literal-range error `E0601` instead.
+
+```sweat
+module casts
+
+fn widen_i32(i: I32) -> Int {
+  i as Int
+}
+
+fn widen_f32(f: F32) -> F64 {
+  f as F64
+}
+```
+
+For a conversion that can lose information, test the range first and convert explicitly inside the test with a `std.rt.to_*` function: those conversions truncate or round and never panic (see "Numeric conversions" in `docs/diagnostics.md`). The range test is the check; there is no checked conversion operator to reach for instead. Under `--stage0`, implicit numeric widening and `as` casts are outside the subset.
+
+Integer types (`Int`, `I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`, `USize`, `ISize`) provide `to_string(self) -> String`, and `String.from_int(x)` accepts `I8`, `I16`, `I32`, `U8`, `U16`, and `U32` directly through lossless widening.
+
+The separator in `with <expr> as <pattern>` keeps its meaning: the head expression is read with casts suppressed, so `with lock as lk { ... }` still binds `lk`. A cast as the bare head would be ambiguous with that separator, so it must be parenthesized, as in `with (x as Int) as n { ... }`, while a cast inside call arguments needs no parentheses: `with make_lock(x as Int) as lk { ... }`. The bare form `with x as Int as n { ... }` is `E0200` and says to parenthesize the cast.
+
+Casts are expressions only. A pattern or field name cannot cast: `match x { 1 as Int => ... }` is `E0200` (bind the value first, then cast the binding). Under `--stage0`, `as` casts are outside the subset (`E1601`, section 21).
+
+### 12.8 Block-scoped `defer`
+
+`defer <stmt>` schedules a statement to run at the exit of its enclosing block (or at function exit when written at function top level). Unlike Go's `defer`, Sweat's `defer` is **block-scoped** (matching deterministic drops) and **does not run on panic or cancellation** (panics trap straight to exit 101 without unwinding).
+
+- **Ordering:** At every crossed scope edge (fallthrough, `return`, `fail`, `?`, `break`, `continue`, effect abort), scopes unwind innermost to outermost. Within each scope, pending `defer` bodies execute **LIFO before that scope's drops** (so a defer can safely read any pre-defer local in the same scope). Return values are evaluated and copied out before defers execute, and `ensures` contracts check the pre-defer result.
+- **Name resolution and moves:** Names in a `defer` body resolve at the `defer` statement, while liveness is revalidated at block/exit edges: moving a local after a `defer` that reads it is `E1044`, and moving a local declared outside the enclosing block inside a `defer` body is `E1044`. Moving a local declared inside the same block is allowed.
+- **Body restrictions (`E0652`):** A `defer` body runs synchronously at exit and may not contain `return`, `break`, `continue`, `fail`, `?`, nested `defer`, bare `let`/`var`, or `async` suspension. `defer` is disallowed in `comptime` contexts (`E0652`) and outside the `--stage0` subset (`E1601`). Ordinary effects (`io`, `unsafe`, user effects) are checked in the enclosing function.
+- **Targets and cost:** Supported on ELF x86-64, ELF AArch64, and WASM32; Mach-O and PE reject `defer` with `E1401` in v1. Zero runtime stack or allocation is used (bodies are emitted inline per exit edge, so a program without `defer` pays zero bytes). `defer` is a hard keyword (breaking any binding named `defer`).
+
 ## 13. Failure, absence, panic
 
 Three channels stay distinct on purpose.
@@ -2036,6 +2107,8 @@ fn demo() -> Unit {
 
 After `let b = a`, `a` and `b` share one list. `a.push(4)` must not change `b`. The compiler copies the list object. Element reference counts are incremented, not deep-cloned. The push lands on the copy. `b` still ends in 3.
 
+Within a scope exit, any pending `defer` statements run in LIFO order before that scope's drops (section 12.8). Neither drops nor `defer` bodies execute on panic (`assert` failure or runtime trap, exit 101).
+
 ```sweat
 module inplace
 
@@ -2116,7 +2189,7 @@ A view of a local or parameter cannot escape by return, storage in an older scop
 - `p.manhattan()` takes `ref self` with no keyword at the call. `(inout p).manhattan()` reborrows the mutable receiver as shared for this call.
 - `let r = ref xs` creates a local bound name. `r` dies at the end of the block, and `xs` cannot be moved or passed `inout` while `r` is live (`E1048`).
 
-A call may borrow distinct stored fields of a struct or tuple separately, including nested fields. For example, `panel.controls.refresh(inout panel.stats.count)` can take an exclusive receiver and a second exclusive argument. Fixed-array and `List` indexing can occur along the paths: `swap(inout xs[i].a, inout xs[i].b)` has a field difference even when both indices select the same element. Two indices alone never prove disjointness. A whole value overlaps every child, and two uses of the same field overlap. The checker rejects uncertain paths through boxes, slices, custom indexing or computed properties. Overlapping shared and exclusive arguments, or overlapping exclusive arguments, produce `E1040`.
+A call may borrow distinct stored fields of a struct or tuple separately, including nested fields. For example, `panel.controls.refresh(inout panel.stats.count)` can take an exclusive receiver and a second exclusive argument. Fixed-array and `List` indexing can occur along the paths: `swap(inout xs[i].a, inout xs[i].b)` has a field difference even when both indices select the same element, and two distinct non-overflowing integer literal indices (such as `swap(inout xs[0], inout xs[1])`) prove disjointness. Non-literal indices never prove disjointness on their own. A whole value overlaps every child, and two uses of the same field overlap. The checker rejects uncertain paths through boxes, slices, custom indexing or computed properties. Overlapping shared and exclusive arguments, or overlapping exclusive arguments, produce `E1040`.
 
 The receiver and arguments are evaluated in source order. For a borrowed place, evaluate and record each index once and perform its initial bounds check at that point. A later argument may reallocate or replace an owner but cannot move it away. After evaluating all operands, form borrows in order against the current owners, rechecking bounds before accessing a recorded element. A structural `inout` place is made unique at this step. No interior address into a previous allocation can survive the intervening evaluation. Direct `dyn Trait` arguments follow the same rule. A by-value argument, including the input to a list operation whose callback expression is evaluated later, keeps the value observed at its own evaluation point.
 
@@ -2601,7 +2674,7 @@ pub resource struct Buf {
 
 Stage 0 does not run resource finalizers. `Buf` is freed only by `buf_free`. Forgetting the call leaks. That leak is not undefined behavior. Automatic `Drop` arrives with structural memory, after Stage 0.
 
-**Parsed, then rejected with `E1601`.** Generics, traits, impls, closures, `async`, `spawn`, `scope`, `select`, `with`, `fails`, `fail`, `?`, contracts, `test`, `example`, `dyn`, content-hash imports, and structural heap types (`String` operations, `List`).
+**Parsed, then rejected with `E1601`.** Generics, traits, impls, closures, `async`, `spawn`, `scope`, `select`, `with`, `fails`, `fail`, `?`, contracts, `test`, `example`, `dyn`, `as` casts, content-hash imports, and structural heap types (`String` operations, `List`).
 
 **Codegen.** One static PIE `ET_DYN` ELF64, little-endian, `EM_X86_64`, no `PT_INTERP`, no dynamic segment. Entry `_start` as in section 18.2. For section 4.1 the generated program issues `write` (syscall 1) on fd 1 with the 14 bytes of `Hello, world!\n` and then `exit_group` (syscall 231) with 0. The image contains no libc and no `RPATH`. The compiler writes it with a deterministic layout: ELF header, one `PT_LOAD` for RX text, one `PT_LOAD` for RW data if needed, rodata inside the RX segment when it is read-only. Stage 0 writes section headers, with no `.comment` and no timestamp, so two compiles of the same source match byte for byte. An image under 1024 bytes is a design target for this program, not a separate semantic rule.
 
@@ -2926,7 +2999,7 @@ export fn isr80(frame: RawPtr) unsafe {
 
 `std.vulkan` is not zero-libc. It loads the system Vulkan loader (`libvulkan.so.1`) with `std.ffi.DynLib`, so programs build with `--link-c` (x86-64 Linux; other targets can `--emit-obj` and link with a C toolchain). Only `vkGetInstanceProcAddr` comes from `dlsym`; other entry points come from `vkGetInstanceProcAddr`/`vkGetDeviceProcAddr`. The `Vk*` structs mirror the LP64 C ABI of `vulkan_core.h`, and `tests/test_vulkan.py` checks every field offset against the Khronos headers with gcc. The module provides `Instance` (validation layer and debug-utils messenger), `PhysicalDevice`, and a `Device` with one queue and a first-fit suballocator (64 MiB blocks, or 16 MiB on heaps under 1 GiB; host-visible blocks stay mapped). It also covers `Buffer`, `GpuImage`, shader modules from SPIR-V words or bytes, descriptor sets, compute pipelines, and graphics pipelines using dynamic rendering. Command buffers, fences and semaphores are included. Each object holds a reference to its device or instance record, so handles are destroyed in a valid order regardless of drop order. Only `Swapchain` waits for the GPU on drop. Call `device.wait_idle()` before dropping other objects that may still be in use. `WaylandWindow` opens an `xdg_toplevel` through `libwayland-client.so.0`. That is required because `VK_KHR_wayland_surface` needs a libwayland `wl_display*`, which `std.wayland` does not provide. `Instance.create_wayland_surface` and `Swapchain` (FIFO/MAILBOX, recreate on resize or `OUT_OF_DATE`) present to that window. Errors are `VkError`; `is_unavailable()` reports a missing loader, driver or compositor. `tools/spirv_to_sweat.swt` embeds SPIR-V as Sweat modules. The triangle and Sweat UI ship these modules and build independently of the [reference shader fixtures](tests/fixtures/shaders/README.md). Limitations: there is one queue and the refcounts are not thread-safe. Windows use xdg-shell v1 with no input or decorations, and run only on Linux with a Wayland compositor that accepts linux-dmabuf Vulkan clients. There is no XCB, Win32 or Metal surface.
 
-On Linux filesystems that support open-file-description locks, `std.sqlite` coordinates with stock SQLite on rollback-journal databases. Deferred transactions keep a shared lock from their first database read. `BEGIN IMMEDIATE` reserves a writer and `BEGIN EXCLUSIVE` also excludes readers. A busy explicit commit keeps the transaction active for retry or rollback. Close clients built with older Sweat compilers before switching lock implementations. Open a WAL database with stock SQLite and switch it to rollback-journal mode before using Sweat. When a child rollback journal names a super-journal, Sweat uses its presence to determine whether to restore that database. Other participating databases recover independently on open. An unreferenced super-journal can remain on disk after all participants recover.
+On Linux filesystems that support open-file-description locks, `std.sqlite` coordinates with stock SQLite on both rollback-journal and WAL-mode databases. Deferred transactions keep a shared lock from their first database read. `BEGIN IMMEDIATE` reserves a writer and `BEGIN EXCLUSIVE` also excludes readers. A busy explicit commit keeps the transaction active for retry or rollback. Close clients built with older Sweat compilers before switching lock implementations. `PRAGMA journal_mode=WAL` switches a database to SQLite v3007000 write-ahead logging (header bytes 18–19 set to `2, 2`) backed by `-wal` frame chains and memory-mapped 32 KiB `-shm` wal-index regions (`iVersion=3007000`, dual checksummed 48-byte headers, `WalCkptInfo`, 8192-slot `aHash` tables, and `fcntl` OFD byte-range locks on bytes 120–128). Concurrent readers hold `WAL_READ_LOCK(0..4)` snapshots alongside an active writer while writers serialize on `WAL_WRITE_LOCK`, validate snapshot freshness, sync per `PRAGMA synchronous`, and publish committed frames atomically. Automatic recovery rebuilds `-shm` under exclusive recovery locks from the valid `-wal` checksum chain and discards torn uncommitted tails; `ROLLBACK` and `SAVEPOINT` rollbacks discard uncommitted dirty pages without writing frames. `PRAGMA wal_checkpoint(PASSIVE|FULL|RESTART|TRUNCATE)` and `Db.wal_checkpoint` return `(busy, log, checkpointed)` / `(log, checkpointed)` counts (`-1, -1` outside WAL mode), respecting active reader marks, with `RESTART`/`TRUNCATE` resetting salt and index when idle and `PRAGMA wal_autocheckpoint` (default 1000) triggering passive checkpoints after commit. `backup_to` reads committed WAL frames directly, `PRAGMA journal_mode=DELETE` checkpoints and unlinks `-wal`/`-shm` before switching header bytes 18–19 back to `1, 1`, and clean close of the last attached connection checkpoints and removes sidecars. When a child rollback journal names a super-journal, Sweat uses its presence to determine whether to restore that database. Other participating databases recover independently on open. An unreferenced super-journal can remain on disk after all participants recover.
 
 The default constraint action rolls back the failed statement and preserves earlier statements in an explicit transaction. `OR FAIL` retains completed rows of the statement. `OR ROLLBACK` cancels the transaction. An error during journal cleanup closes the handle. Reopen the database to recover the last durable commit.
 

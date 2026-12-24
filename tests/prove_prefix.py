@@ -113,7 +113,7 @@ def guard_source():
     emit = _slice(codegen, "fn emit_byte_prefix_match", "fn emit_prefix_scan_skip_preheader")
     _ordered(emit, [
         # gate: DWARF/inline arrive via x64_plain_body (checked below)
-        "if (cg.no_simd || cg.freestanding || cg.target_win64 || !x64_plain_body(cg) || cg.licm_len != 0usize || cg.av_sym != 0u32 || cg.drops.above(cg.scope_depth) || (cg.used_xmm_mask & 0x1fu32) != 0u32) { return }",
+        "if (cg.no_simd || cg.freestanding || cg.target_win64 || !x64_plain_body(cg) || cg.licm_len != 0usize || cg.av_sym != 0u32 || cg.drops.above(cg.scope_depth) || cg.defers.above(cg.scope_depth) || (cg.used_xmm_mask & 0x1fu32) != 0u32) { return }",
         "x64_test_rr(inout a, inout x, idx, idx) x64_jcc(inout a, inout x, CC_S, scalar)",
         "prefix_mat_expr(inout a, inout x, it, ast, p, inout cg, plan.base1, ty, plan.receiver, off, signed, RSI, RDX, scalar)",
         "x64_cmp_ri(inout a, inout x, RSI, 0i32) x64_jcc(inout a, inout x, CC_L, scalar)",

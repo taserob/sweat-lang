@@ -31,7 +31,7 @@ const STRING_ESCAPE = /\\([\\"nrt0]|u\{[0-9A-Fa-f]{1,6}\})/;
 // the GAP-22 names `scope`/`dyn`/`pkg` stay reserved for their literal
 // rules and are aliased to identifiers in _name -- see _ctx_name below).
 const RESERVED_WORDS = [
-  'as', 'async', 'assert', 'break', 'const', 'continue', 'default',
+  'as', 'async', 'assert', 'break', 'const', 'continue', 'default', 'defer',
   'effect', 'else', 'enum', 'ensures', 'example', 'export', 'extern', 'fail',
   'fails', 'false', 'fn', 'for', 'if', 'impl', 'in', 'inout', 'io', 'let',
   'loop', 'match', 'module', 'pkg', 'pub', 'ref', 'requires',
@@ -333,6 +333,7 @@ module.exports = grammar({
       $.break_statement,
       $.continue_statement,
       $.assert_statement,
+      $.defer_statement,
       $.perform_expression,
       $.closure_expression,
       $.else_expression,
@@ -729,6 +730,7 @@ module.exports = grammar({
       $.break_statement,
       $.continue_statement,
       $.assert_statement,
+      $.defer_statement,
       $.assignment_statement,
       $.postfix_statement,
       $._expression,
@@ -955,6 +957,7 @@ module.exports = grammar({
       $.break_statement,
       $.continue_statement,
       $.assert_statement,
+      $.defer_statement,
       $.perform_expression,
       $.closure_expression,
       $.else_expression,
@@ -977,6 +980,7 @@ module.exports = grammar({
     ),
 
     assert_statement: $ => seq('assert', $._expression),
+    defer_statement: $ => seq('defer', $._statement),
 
     assignment_statement: $ => prec.right(seq(
       field('left', $._expression),

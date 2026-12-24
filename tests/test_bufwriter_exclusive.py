@@ -28,7 +28,7 @@ module bufwriter_exclusive_main
 
 use std.env (current_dir)
 use std.fs (Directory, File, atomic_write_mode, buf_writer_create_exclusive, exists, is_symlink, mkdir_all, open_append_nofollow, open_create_excl_nofollow, open_rw, read_bounded, read_dir, remove_file, symlink_metadata, write_string)
-use std.io (BufWriter, FileWriter, StackBufWriter, println)
+use std.io (BufWriter, BufReader, FileWriter, SeekFrom, StackBufWriter, println)
 use std.os (symlink)
 use std.path (join)
 use std.rt (to_int)
@@ -239,6 +239,44 @@ fn main() io {
   dir.close()
   check(content_of(s13) == "streamed" && mode_of(s13) == 420u32, "S13 NewFile+parent sync", inout bad)
 
+  // S13b-e: NewFile.commit_replace(mode) fchmods before publish and
+  // atomically replaces an existing destination (contrast commit's
+  // no-replace EEXIST in S13c); a symlink destination is replaced
+  // itself, never followed.
+  let s13r = join(w, "s13r.txt")
+  write_string(s13r, "old-content") else { panic("seed S13b") }
+  var dir2 = Directory.open(w) else { panic("S13b dir open") }
+  var nfr = dir2.create_file("s13r.txt", 384u32) else { panic("S13b create") }
+  nfr.write_all("new-content".as_bytes()) else { panic("S13b write") }
+  nfr.commit_replace(420u32) else { panic("S13b commit_replace") }
+  dir2.sync_all() else { panic("S13b sync") }
+  check(content_of(s13r) == "new-content" && mode_of(s13r) == 420u32, "S13b replace content+exact mode", inout bad)
+  var nfr2 = dir2.create_file("s13r.txt", 384u32) else { panic("S13c create") }
+  nfr2.write_all("other".as_bytes()) else { panic("S13c write") }
+  match nfr2.commit() {
+    .ok(_) { check(false, "S13c commit must fail EEXIST", inout bad) }
+    .err(e) { check(e.code == 17, "S13c commit EEXIST got=" + String.from_int(e.code), inout bad) }
+  }
+  check(content_of(s13r) == "new-content", "S13c existing destination untouched", inout bad)
+  var nfr3 = dir2.create_file("s13r.txt", 384u32) else { panic("S13d create") }
+  nfr3.write_all("bad".as_bytes()) else { panic("S13d write") }
+  match nfr3.commit_replace(512u32) {
+    .ok(_) { check(false, "S13d bad mode must fail", inout bad) }
+    .err(e) { check(e.code == 22, "S13d bad mode EINVAL got=" + String.from_int(e.code), inout bad) }
+  }
+  check(content_of(s13r) == "new-content", "S13d destination untouched after bad mode", inout bad)
+  let s13victim = join(w, "s13victim.txt")
+  write_string(s13victim, "victim") else { panic("seed S13e victim") }
+  let s13link = join(w, "s13link.txt")
+  symlink(s13victim, s13link) else { panic("S13e symlink") }
+  var nfr4 = dir2.create_file("s13link.txt", 384u32) else { panic("S13e create") }
+  nfr4.write_all("link-replaced".as_bytes()) else { panic("S13e write") }
+  nfr4.commit_replace(384u32) else { panic("S13e commit_replace") }
+  dir2.sync_all() else { panic("S13e sync") }
+  dir2.close()
+  check(!is_symlink(s13link) && content_of(s13link) == "link-replaced", "S13e symlink destination replaced itself", inout bad)
+  check(content_of(s13victim) == "victim", "S13e symlink target untouched", inout bad)
+
   // S14: atomic_write_mode unchanged (whole-buffer durable replace).
   check(atomic_write_mode(s1, "replaced".as_bytes(), 384u32).is_ok(), "S14 atomic_write_mode ok", inout bad)
   check(content_of(s1) == "replaced" && mode_of(s1) == 384u32, "S14 atomic mode+content", inout bad)
@@ -407,12 +445,116 @@ fn main() io {
   borrowed_stdio()
   println("STDOUT_ALIVE_AFTER_BORROWED_CLOSE")
 
+  // S28: BufReader.seek/rewind discard the staging buffer on success
+  // (Start/Current/End return the new absolute position); a failed
+  // seek preserves buffered input. ESPIPE on a real pipe is covered
+  // by the separate seek-pipe client in main().
+  let s28 = join(w, "s28.txt")
+  write_string(s28, "01234\n56789\nABCDE\n") else { panic("seed S28") }
+  var sr = BufReader.open(s28) else { panic("S28 open") }
+  var got = ""
+  match sr.read_line() {
+    .ok(v) { match v { .some(s) { got = s } .none { got = "NONE" } } }
+    .err(_) { got = "ERR" }
+  }
+  check(got == "01234", "S28 first line", inout bad)
+  match sr.seek(SeekFrom.Start(0u64)) {
+    .ok(p) { check(p == 0u64, "S28 seek Start returns 0", inout bad) }
+    .err(e) { check(false, "S28 seek Start failed code=" + String.from_int(e.code), inout bad) }
+  }
+  got = ""
+  match sr.read_line() {
+    .ok(v) { match v { .some(s) { got = s } .none { got = "NONE" } } }
+    .err(_) { got = "ERR" }
+  }
+  check(got == "01234", "S28 seek Start discards stale buffer", inout bad)
+  match sr.seek(SeekFrom.End(-6i64)) {
+    .ok(p) { check(p == 12u64, "S28 seek End returns 12 got=" + String.from_int(to_int(p)), inout bad) }
+    .err(e) { check(false, "S28 seek End failed code=" + String.from_int(e.code), inout bad) }
+  }
+  got = ""
+  match sr.read_line() {
+    .ok(v) { match v { .some(s) { got = s } .none { got = "NONE" } } }
+    .err(_) { got = "ERR" }
+  }
+  check(got == "ABCDE", "S28 seek End line", inout bad)
+  match sr.seek(SeekFrom.Current(-12i64)) {
+    .ok(p) { check(p == 6u64, "S28 seek Current returns 6 got=" + String.from_int(to_int(p)), inout bad) }
+    .err(e) { check(false, "S28 seek Current failed code=" + String.from_int(e.code), inout bad) }
+  }
+  got = ""
+  match sr.read_line() {
+    .ok(v) { match v { .some(s) { got = s } .none { got = "NONE" } } }
+    .err(_) { got = "ERR" }
+  }
+  check(got == "56789", "S28 seek Current line", inout bad)
+  match sr.rewind() {
+    .ok(_) {}
+    .err(e) { check(false, "S28 rewind failed code=" + String.from_int(e.code), inout bad) }
+  }
+  got = ""
+  match sr.read_line() {
+    .ok(v) { match v { .some(s) { got = s } .none { got = "NONE" } } }
+    .err(_) { got = "ERR" }
+  }
+  check(got == "01234", "S28 rewind line", inout bad)
+  match sr.seek(SeekFrom.Start(18446744073709551615u64)) {
+    .ok(_) { check(false, "S28 overflow seek must fail", inout bad) }
+    .err(e) { check(e.code == 22, "S28 overflow seek EINVAL got=" + String.from_int(e.code), inout bad) }
+  }
+  got = ""
+  match sr.read_line() {
+    .ok(v) { match v { .some(s) { got = s } .none { got = "NONE" } } }
+    .err(_) { got = "ERR" }
+  }
+  check(got == "56789", "S28 failed seek preserves buffered line", inout bad)
+  match sr.seek(SeekFrom.Start(999u64)) {
+    .ok(p) { check(p == 999u64, "S28 seek beyond EOF returns 999", inout bad) }
+    .err(e) { check(false, "S28 seek beyond EOF failed code=" + String.from_int(e.code), inout bad) }
+  }
+  got = ""
+  match sr.read_line() {
+    .ok(v) { match v { .some(s) { got = s } .none { got = "NONE" } } }
+    .err(_) { got = "ERR" }
+  }
+  check(got == "NONE", "S28 read beyond EOF is EOF", inout bad)
+
   if bad > 0 { panic(String.from_int(bad) + " failures") }
   println("ALL_PASS")
 }
 """
 
 
+
+SEEK_PIPE_FIXTURE = r"""@forbid(unsafe)
+module seek_pipe_main
+use std.io (BufReader, SeekFrom, println)
+
+fn main() io {
+  var r = BufReader.new(0)
+  var got = ""
+  match r.read_line() {
+    .ok(v) { match v { .some(s) { got = s } .none { got = "NONE" } } }
+    .err(_) { got = "ERR" }
+  }
+  if got != "abc" { panic("pipe first line got=" + got) }
+  match r.seek(SeekFrom.Start(0u64)) {
+    .ok(_) { panic("pipe seek accepted") }
+    .err(e) { if e.code != 29 { panic("pipe seek code=" + String.from_int(e.code)) } }
+  }
+  match r.rewind() {
+    .ok(_) { panic("pipe rewind accepted") }
+    .err(e) { if e.code != 29 { panic("pipe rewind code=" + String.from_int(e.code)) } }
+  }
+  got = ""
+  match r.read_line() {
+    .ok(v) { match v { .some(s) { got = s } .none { got = "NONE" } } }
+    .err(_) { got = "ERR" }
+  }
+  if got != "def" { panic("pipe buffered line lost got=" + got) }
+  println("SEEK_PIPE_OK")
+}
+"""
 
 FAIL_HEADER = r"""@forbid(unsafe)
 module failcase_main
@@ -594,6 +736,16 @@ def main():
         zero.chmod(0o600)
         assert zero.read_text() == "zeromode"
         print(f"{run.stdout.count(chr(10))} fixture lines, ALL_PASS")
+
+        # BufReader.seek on a real pipe surfaces ESPIPE (29) and keeps
+        # buffered bytes readable.
+        pipe_built, pipe_exe = build_case(compiler, tmp, "seek_pipe", SEEK_PIPE_FIXTURE)
+        assert pipe_built.returncode == 0, pipe_built.stdout + pipe_built.stderr
+        pipe_run = subprocess.run([str(pipe_exe)], input=b"abc\ndef\n",
+                                  capture_output=True, timeout=60)
+        assert pipe_run.returncode == 0, pipe_run.stdout + pipe_run.stderr
+        assert b"SEEK_PIPE_OK" in pipe_run.stdout, pipe_run.stdout
+        print("seek-pipe ESPIPE case OK")
 
         # FileWriter cannot be duplicated, used after move, or wrapped
         # around a raw descriptor by user code: each case must fail.

@@ -2,7 +2,7 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.2 · 1.2.1.** [Build your first program](#quick-start) ·
+**Alpha 1.2 · 1.2.2.** [Build your first program](#quick-start) ·
 [Connect a coding agent](tools/sweat-mcp/README.md#set-up-the-standalone-server) ·
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -344,8 +344,8 @@ See the [compile-time programming guide](docs/METAPROGRAMMING.md) for field quer
 
 ### Standard Library
 
-The [1.2.1 library reference](docs/agent/llms-full.txt) covers 63 modules and
-5,111 symbols, including compiler intrinsics in `std.rt`. Use `std.mem.replace`
+The [1.2.2 library reference](docs/agent/llms-full.txt) covers 64 modules and
+5,203 symbols, including compiler intrinsics in `std.rt`. Use `std.mem.replace`
 to take ownership of a field or list element while keeping the slot initialized.
 Use [collections and text processing](docs/COLLECTIONS.md) for double-ended
 queues, priority queues, sorted lookups, set operations, reusable text buffers

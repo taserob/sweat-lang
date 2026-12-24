@@ -208,6 +208,14 @@ def workspace(compiler, root):
         'module consumer\nuse lib_a (get)\ntest "dependent" { assert get() > 0 }\n'
         'test "local" { assert true }\n')
     selected(compiler, root, ws, ["leaf", "dependent", "local"], 0, "--workspace")
+    # GAP-42: `test --no-deps` is a documented no-op. The consumer
+    # package's own tests run identically with and without the flag,
+    # and the dependency's `leaf` test never runs either way.
+    plain = json.loads(run(compiler, root, "test", ws / "consumer", "--json").stdout)
+    nodeps = json.loads(run(compiler, root, "test", ws / "consumer", "--json", "--no-deps").stdout)
+    assert sorted(x["name"] for x in plain["tests"]) == ["dependent", "local"], plain
+    assert sorted(x["name"] for x in nodeps["tests"]) == ["dependent", "local"], nodeps
+    assert nodeps["passed"] == plain["passed"] and nodeps["failed"] == plain["failed"] == 0, (plain, nodeps)
     selected(compiler, root, ws, [], 3, "--workspace")
     check(compiler, root, ws, "--workspace")
     check(compiler, root, ws, "--workspace", hits=2)

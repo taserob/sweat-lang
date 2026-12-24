@@ -412,7 +412,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.2.1
+RELEASE_BASE = sweat-1.2.2
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256
@@ -430,7 +430,7 @@ RELEASE_FILES += $(RELEASE_BASE)-linux-x86_64-sdk.tar.gz $(RELEASE_BASE)-linux-a
 RELEASE_SUMS = $(RELEASE_BASE).sha256
 endif
 PREVIEW = $(RELEASE)-$(PREVIEW_ARCH)
-PREVIEW_PACKAGES = chart-input charts codeccli concurrency-check dataframe dispatch download fibers \
+PREVIEW_PACKAGES = chart-input charts codeccli concurrency-check dataframe dispatch download ecs fibers \
 	frame-metrics hashcli jobs lineio numeric pipeline pool postgres procview property records redis \
 	render-graph service shader-reload simulation sweat-motion sweat-ui uring vector-search walk
 ifeq ($(PREVIEW_ARCH),x86_64)

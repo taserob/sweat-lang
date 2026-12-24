@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Long linear `if`/`else if` chains are flat dispatch, not nesting.
 
-Chains up to 512 arms must check, build and run correctly (multi-backend,
-with literal coercion and String cleanup exercised across iterations);
-chains over the cap must fail with a single E0204; genuinely nested
-constructs (paren depth, `else { if ... }` blocks) must keep declining.
+Chains up to 2048 arms must check, build and run correctly (multi-backend,
+with literal coercion and String cleanup exercised across iterations, and
+under a tight RLIMIT_STACK budget); chains over the cap must fail with a
+single E0204; genuinely nested constructs (paren depth, `else { if ... }`
+blocks) must keep declining.
 """
 import argparse
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -18,9 +20,15 @@ ROOT = Path(__file__).resolve().parent.parent
 FAILURES = []
 
 
-def run(argv, timeout=300):
+def run(argv, timeout=300, stack_bytes=None):
+    preexec = None
+    if stack_bytes is not None:
+        def _limit():
+            resource.setrlimit(resource.RLIMIT_STACK, (stack_bytes, stack_bytes))
+        preexec = _limit
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           preexec_fn=preexec)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
         return "TIMEOUT", "", ""
@@ -111,15 +119,16 @@ class Harness:
         p.write_text(src)
         return p
 
-    def check(self, src, human=True):
+    def check(self, src, human=True, stack_bytes=None):
         argv = [self.compiler, "check", str(src), "--forbid-unsafe"]
         if human:
             argv.append("--human")
-        return run(argv)
+        return run(argv, stack_bytes=stack_bytes)
 
-    def build_run(self, name, src, expected, targets=("x86_64",)):
+    def build_run(self, name, src, expected, targets=("x86_64",), stack_bytes=None):
         out = self.td / f"{name}-x86_64"
-        rc, o, e = run([self.compiler, "build", str(src), "--forbid-unsafe", "-o", str(out)])
+        rc, o, e = run([self.compiler, "build", str(src), "--forbid-unsafe", "-o", str(out)],
+                       stack_bytes=stack_bytes)
         if rc != 0:
             return verdict(f"{name}-x86_64", False, f"build rc={rc} {(o + e)[:800]!r}")
         r = run([str(out)])
@@ -163,10 +172,18 @@ def main():
         h = Harness(args.compiler, td)
 
         # Long chains run correctly on all available backends.
-        for n, want in ((200, "1000 1001 1199 -1 -1\n"), (512, "1000 1001 1511 -1 -1\n")):
+        for n, want in (
+            (200, "1000 1001 1199 -1 -1\n"),
+            (512, "1000 1001 1511 -1 -1\n"),
+            (2048, "1000 1001 3047 -1 -1\n"),
+        ):
             src = h.write(f"stmt{n}", chain_stmt(n))
-            verdict(f"stmt{n}-check", h.check(src)[0] == 0)
-            h.build_run(f"stmt{n}", src, want, targets=("aarch64", "wasm32") if n == 200 else ())
+            stack = 1024 * 1024 if n == 2048 else None
+            rc, o, e = h.check(src, stack_bytes=stack)
+            verdict(f"stmt{n}-check", rc == 0, f"rc={rc} out={(o + e)[:600]!r}")
+            h.build_run(f"stmt{n}", src, want,
+                        targets=("aarch64", "wasm32") if n == 200 else (),
+                        stack_bytes=stack)
 
         src = h.write("expr200", chain_expr(200))
         h.build_run("expr200", src, "1000 1199 -1 -1\n")
@@ -194,13 +211,13 @@ def main():
         )
         h.build_run("coerce", h.write("coerce", coerce), "2 true true true\n")
 
-        # Over the 512-arm cap: exactly one E0204 diagnostic, exit 1, no crash.
-        for n in (513, 5000):
+        # Over the 2048-arm cap: exactly one E0204 diagnostic, exit 1, no crash.
+        for n in (2049, 5000):
             src = h.write(f"stmt{n}", chain_stmt(n))
             rc, o, e = h.check(src)
             txt = o + e
             verdict(f"stmt{n}-overcap-single-diagnostic",
-                    rc == 1 and txt.count("E0204") == 1 and "512" in txt,
+                    rc == 1 and txt.count("E0204") == 1 and "2048" in txt,
                     f"rc={rc} out={txt[:600]!r}")
 
         # Genuinely nested constructs still decline with E0204.

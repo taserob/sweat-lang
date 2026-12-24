@@ -105,7 +105,7 @@ Lint range `L2000–L2999`. Reserved in this draft:
 | E0005 | Invalid raw string delimiter. Use `#s` for length and `# "abc"` for the length of a string literal |
 | E0006 | Ill-formed UTF-8 |
 | E0007 | Unclosed string, character literal, or block comment |
-| E0200 | Syntax error. An attempted cast `expr as Type` keeps the original expectation (for example `expected newline after expression statement`) and appends the supported conversion. See "Numeric conversions" below |
+| E0200 | Syntax error. An `as` cast where casts cannot appear (a pattern, a field name, a statement start) keeps the original expectation and says casts are expressions only. See "Numeric conversions" below |
 | E0201 | Retired in 0.2. There is no block colon. Do not reuse |
 | E0202 | Retired in 0.2. Empty blocks are `{}`. Do not reuse |
 | E0203 | Doc comment not attached to a module, item, field, variant, `extern` member, or import |
@@ -118,13 +118,16 @@ Lint range `L2000–L2999`. Reserved in this draft:
 | E0404 | Import cycle in initialization (none is allowed; constants must be acyclic) |
 | E0408 | Import collides with an item in the same module |
 | E0410 | Module path does not match the file, conflicts with a directory or uses the reserved `std` root. For package `app`, use `module app.main` in `src/main.swt` and `module app` in `src/lib.swt`. |
-| E0601 | Type mismatch. Argument and initializer errors show the expected and actual types when available. |
+| E0601 | Type mismatch. Argument and initializer errors show the expected and actual types when available. Also reported for invalid pack type forms (`effect ...E`, mid-list or duplicate packs, packs under `dyn`, packs on trait `impl` receivers, packs in type aliases, bare packs outside a splice, template splices referencing 0 or >1 packs, or packs exceeding the 32-element cap). |
+| E0602 | Lossy `as` cast. Sweat `as` never truncates, wraps, or rounds, so the pair is not exactly representable; range-test the value and convert with `std.rt.to_*` inside the test (those conversions truncate). See "Numeric conversions" below |
 | E0608 | Missing return type or parameter type on a function item |
-| E0630 | Local type is ambiguous; add an ascription |
+| E0610 | Trait bound not satisfied. For pack bounds (`[...Ts: Trait]` or `where ...Ts: Trait`), names the 1-based tuple element index, concrete type, pack name, and trait bound, with a note stating the pack length. |
+| E0630 | Local type is ambiguous; add an ascription (for unconstrained pack type parameters, supply explicit `.[T1, T2]`) |
 | E0640 | Ambiguous method |
 | E0642 | Impl violates coherence, or a handwritten `Copy` impl |
 | E0650 | Unused non-`Unit` value |
 | E0651 | Unused `Result`, `Option`, or `Task`. A bare `spawn` statement is not this error |
+| E0652 | Invalid `defer` statement (control-flow escape, `async`, nested `defer`, bare `let`/`var`, or `comptime`) |
 | E0660 | Assignment target is not a mutable place |
 | E0620 | `?` on `Option` but the success type is not `Option` |
 | E0621 | `?` on `Result` but the function has no `fails` effect |
@@ -165,9 +168,9 @@ Lint range `L2000–L2999`. Reserved in this draft:
 
 Codes not listed here are unallocated. Unallocated codes inside a range may be assigned by later drafts. A code, once shipped in a compiler, is not recycled.
 
-### Numeric conversions are `std.rt` functions, not casts
+### Numeric conversions: lossless `as` casts and truncating `std.rt` functions
 
-There is no `as` cast operator (`as` is only for import aliases and `with` bindings). Writing `expr as U8` fails with `E0200` at the `as Type` tail; the message keeps the original expectation and names the conversion to write instead. Conversions are imported (`use std.rt (to_u8)`) or called qualified (`std.rt.to_u8(expr)`):
+`expr as Type` casts only when every source value is exactly representable in the target (SPEC section 12.7); a lossy pair is `E0602` at the whole cast. For conversions that can lose information, range-test first and convert explicitly with a `std.rt.to_*` function inside the test. Conversions are imported (`use std.rt (to_u8)`) or called qualified (`std.rt.to_u8(expr)`):
 
 | Target type | Conversion | Also |
 | --- | --- | --- |
@@ -178,7 +181,7 @@ There is no `as` cast operator (`as` is only for import aliases and `with` bindi
 | `F32` / `F64` | `to_f32` / `to_f64` | `f64_to_int` converts `F64` to `Int` |
 | `Char` | `to_char` | invalid code points become U+FFFD (below) |
 
-There is no `to_i8` or `to_i16`: only suffixed literals (such as `1i8`) and arithmetic on `I8`/`I16` values produce those types today.
+There is no `to_i8` or `to_i16`: an `as` cast to `I8`/`I16` is identity-only, so only values already of that type (suffixed literals such as `1i8`, arithmetic on `I8`/`I16`) can be cast there.
 
 The integer conversions accept integer, `Bool`, and `Char` sources (anything else is `E0601`); a `F64` source needs `f64_to_int`. They are **unchecked bit conversions**, not range checks, and never panic:
 

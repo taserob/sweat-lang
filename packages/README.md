@@ -13,6 +13,7 @@ as `chart_input` can resolve their sibling dependencies.
 | `dataframe` | [dataframe](dataframe/) | Transform tables, join datasets and read columnar formats |
 | `dispatch` | [dispatch](dispatch/) | Choose CPU implementations for checksums and Hamming distance |
 | `download` | [download](download/) | Stream IPv4 HTTP downloads with bounded redirects and resume |
+| `ecs` | [ecs](ecs/) | Build sparse-set entity component systems with pack queries and zero steady-state allocations |
 | `fibers` | [fibers](fibers/) | Suspend Linux tasks on socket readiness, timers, messages and worker results |
 | `frame_metrics` | [frame-metrics](frame-metrics/) | Record frame times without allocating during recording |
 | `hashcli` | [hashcli](hashcli/) | Stream SHA-256 and BLAKE3 checksums and verify manifests |
