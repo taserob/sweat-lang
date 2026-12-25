@@ -264,7 +264,7 @@ def main() -> None:
                     in_work = True
                 elif in_work and line.endswith(":"):
                     break
-                elif in_work and "\tcall" in line:
+                elif in_work and ("\tcall" in line or ("\tjmp" in line and "<_SW" in line and "+0x" not in line)):
                     lines.append(line)
             return "\n".join(lines)
 

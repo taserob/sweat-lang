@@ -638,8 +638,11 @@ fn noop() {}
         write(src, support + f"@inline(never)\nfn f({params}) -> {ty} {{\n  {body}\n}}\n"
               f"fn main() {{ let _ = f({args}) }}\n")
         r = run([sw, "check", str(src), "--verify-contracts", "--json"])
-        check(r.returncode == 0 and json.loads(r.stdout)["clauses"][-1]["status"] == "residual",
-              f"{name} leaves the postcondition unresolved", r.stdout + r.stderr)
+        sound_refute = name in ("unit_then", "unit_else", "unit_return")
+        want_rc = 1 if sound_refute else 0
+        want_status = "refuted" if sound_refute else "residual"
+        check(r.returncode == want_rc and json.loads(r.stdout)["clauses"][-1]["status"] == want_status,
+              f"{name} leaves the postcondition {want_status}", r.stdout + r.stderr)
         for arch, runner in [("x86_64", []), ("aarch64", [qemu])]:
             if runner and not qemu:
                 continue
@@ -808,9 +811,15 @@ def verify_ranges(sw, root, qemu):
         r = run([sw, "check", str(src), "--verify-contracts", "--json"])
         j = json.loads(r.stdout)
         # A proof about a successful difference must leave the subtraction trap intact.
-        expected = "proved" if name == "overflow_sub" else "residual"
+        # Pure returning postcondition violations on trap-free paths are soundly refuted.
+        if name == "overflow_sub":
+            expected, want_rc = "proved", 0
+        elif name in ("direct", "guard", "nested", "shadow", "wrong_quotient"):
+            expected, want_rc = "refuted", 1
+        else:
+            expected, want_rc = "residual", 0
         check(
-            r.returncode == 0 and j["clauses"][-1]["status"] == expected,
+            r.returncode == want_rc and j["clauses"][-1]["status"] == expected,
             f"{name} is {expected}",
             r.stdout + r.stderr,
         )

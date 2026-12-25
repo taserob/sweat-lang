@@ -1,0 +1,946 @@
+module sweat_vcs.model
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+// Immutable Object Model (Tree, Commit with Ed25519+ML-DSA-65 Dual Signatures,
+// First-Class Conflict Objects, and jj-style Hash-Chained Operation Log).
+
+use std.collections (sort_stable)
+use std.fs (exists)
+use std.path (join)
+use std.pqc (
+  DualSigEd25519MlDsa65, blake3_256, bytes_to_hex, dual_sign_ed25519_mldsa65,
+  dual_verify_ed25519_mldsa65, ed25519_keygen, ed25519_public_key,
+  mldsa65_keygen, random_bytes
+)
+use std.rt (to_u32, to_u64, to_usize)
+use std.time (now_unix_ms)
+use sweat_vcs (
+  ChangeId, MAX_COMMIT_PARENTS, MAX_META_BYTES, MAX_OBJECT_BYTES,
+  MAX_PATH_BYTES, MAX_REF_BYTES, MAX_TREE_ENTRIES, MODE_CONFLICT, MODE_DIR,
+  MODE_EXEC, MODE_FILE, MODE_SYMLINK, OBJ_BLOB, OBJ_COMMIT, OBJ_CONFLICT,
+  OBJ_OP, OBJ_TREE, Oid, PathBloom256, acquire_lock_file, bloom_empty,
+  bloom_from_bytes, bloom_insert, bloom_or, bytes_append, bytes_slice,
+  derive_change_id, ensure_dir, is_zero_oid, oid_eq, oid_from_hex, oid_to_hex,
+  push_len_bytes, push_len_str, push_u32_le, push_u64_le,
+  read_file_bytes_bounded, read_len_bytes, read_len_str, read_oid,
+  read_u32_le, read_u64_le, release_lock_file, repo_sgit_dir,
+  validate_repo_path, write_atomic_checked, write_atomic_secret, zero_oid
+)
+use sweat_vcs.pack (
+  PackBatch, PackStore, pack_batch_add, pack_batch_flush, pack_batch_new,
+  put_object, read_object
+)
+use sweat_vcs.refs (
+  HeadState, cas_ref, get_ref, read_head, set_ref_force, write_head_detached,
+  write_head_symbolic
+)
+
+// =========================================================================
+// Post-Quantum Dual Identity (Ed25519 + ML-DSA-65)
+// =========================================================================
+
+pub struct RepoIdentity {
+  pub ed_seed: Bytes
+  pub ed_pk: Bytes
+  pub mldsa_pk: Bytes
+  pub mldsa_sk: Bytes
+  pub key_id: String  // Short BLAKE3 fingerprint of (ed_pk || mldsa_pk)
+}
+
+pub fn identity_fingerprint(ref ed_pk: Bytes, ref mldsa_pk: Bytes) -> String {
+  var buf = Bytes.with_capacity(ed_pk.len() + mldsa_pk.len() + 16usize)
+  (inout buf).extend("sgit-id\0")
+  bytes_append(inout buf, ed_pk)
+  bytes_append(inout buf, mldsa_pk)
+  let h = bytes_to_hex(blake3_256(buf))
+  h.slice(0usize, 16usize)
+}
+
+pub fn generate_identity() io fails String -> RepoIdentity {
+  let ed = match ed25519_keygen() {
+    .ok(k) { k }
+    .err(e) { fail "ed25519_keygen failed: {e.message}" }
+  }
+  let pq = match mldsa65_keygen() {
+    .ok(k) { k }
+    .err(e) { fail "mldsa65_keygen failed: {e.message}" }
+  }
+  let kid = identity_fingerprint(ed.pk, pq.pk)
+  RepoIdentity(ed_seed: ed.sk, ed_pk: ed.pk, mldsa_pk: pq.pk, mldsa_sk: pq.sk, key_id: kid)
+}
+
+pub fn save_identity(repo_root: String, ref id: RepoIdentity) io fails String -> Unit {
+  let sgit = repo_sgit_dir(repo_root)
+  ensure_dir(sgit)?
+  var buf = Bytes.with_capacity(64usize + id.ed_seed.len() + id.ed_pk.len() + id.mldsa_pk.len() + id.mldsa_sk.len())
+  (inout buf).extend("SGID")
+  push_u32_le(inout buf, 1u32)
+  push_len_bytes(inout buf, id.ed_seed)
+  push_len_bytes(inout buf, id.ed_pk)
+  push_len_bytes(inout buf, id.mldsa_pk)
+  push_len_bytes(inout buf, id.mldsa_sk)
+  write_atomic_secret(join(sgit, "identity.key"), buf)?
+}
+
+pub fn load_or_create_identity(repo_root: String) io fails String -> RepoIdentity {
+  let path = join(repo_sgit_dir(repo_root), "identity.key")
+  if !exists(path) {
+    let id = generate_identity()?
+    save_identity(repo_root, id)?
+    return id
+  }
+  let raw = read_file_bytes_bounded(path, 65536usize)?
+  if raw.len() < 8usize || raw[0usize] != 83u8 || raw[1usize] != 71u8 || raw[2usize] != 73u8 || raw[3usize] != 68u8 {
+    fail "corrupt identity.key"
+  }
+  let ver = read_u32_le(raw, 4usize)?
+  if ver != 1u32 { fail "unsupported identity.key version" }
+  var pos: USize = 8usize
+  let ed_seed = read_len_bytes(raw, inout pos, 64usize)?
+  let ed_pk = read_len_bytes(raw, inout pos, 64usize)?
+  let mldsa_pk = read_len_bytes(raw, inout pos, 4096usize)?
+  let mldsa_sk = read_len_bytes(raw, inout pos, 8192usize)?
+  let kid = identity_fingerprint(ed_pk, mldsa_pk)
+  RepoIdentity(ed_seed: ed_seed, ed_pk: ed_pk, mldsa_pk: mldsa_pk, mldsa_sk: mldsa_sk, key_id: kid)
+}
+
+// =========================================================================
+// Merkle Trees (OBJ_TREE) with Embedded 256-Bit Path Bloom Filter
+// =========================================================================
+
+pub struct TreeEntry {
+  pub name: String
+  pub mode: U32
+  pub oid: Oid
+}
+
+pub struct TreeObj {
+  pub entries: List[TreeEntry]
+  pub bloom: PathBloom256
+}
+
+pub struct FlatEntry {
+  pub path: String
+  pub mode: U32
+  pub oid: Oid
+}
+
+pub fn encode_tree(ref tree: TreeObj) fails String -> Bytes {
+  if tree.entries.len() > MAX_TREE_ENTRIES {
+    fail "tree exceeds MAX_TREE_ENTRIES"
+  }
+  var out = Bytes.with_capacity(40usize + tree.entries.len() * 64usize)
+  push_u32_le(inout out, 1u32)  // version
+  bytes_append(inout out, tree.bloom.bits)
+  push_u32_le(inout out, to_u32(tree.entries.len()))
+  var i: USize = 0usize
+  while i < tree.entries.len() {
+    let e = tree.entries[i]
+    push_len_str(inout out, e.name)
+    push_u32_le(inout out, e.mode)
+    bytes_append(inout out, e.oid.raw)
+    i += 1usize
+  }
+  out
+}
+
+pub fn decode_tree(ref raw: Bytes) fails String -> TreeObj {
+  if raw.len() < 40usize { fail "truncated tree object" }
+  let ver = read_u32_le(raw, 0usize)?
+  if ver != 1u32 { fail "unsupported tree version" }
+  let bloom = bloom_from_bytes(bytes_slice(raw, 4usize, 36usize))?
+  let count = to_usize(read_u32_le(raw, 36usize)?)
+  if count > MAX_TREE_ENTRIES { fail "tree entry count exceeds limit" }
+  var pos: USize = 40usize
+  var entries: List[TreeEntry] = List.with_capacity(count)
+  var i: USize = 0usize
+  while i < count {
+    let name = read_len_str(raw, inout pos, 512usize)?
+    if name.is_empty() || name.contains("/") || name == "." || name == ".." {
+      fail "invalid tree entry name"
+    }
+    let mode = read_u32_le(raw, pos)?
+    pos += 4usize
+    let oid = read_oid(raw, inout pos)?
+    (inout entries).push(TreeEntry(name: name, mode: mode, oid: oid))
+    i += 1usize
+  }
+  if pos != raw.len() { fail "trailing bytes in tree object" }
+  TreeObj(entries: entries, bloom: bloom)
+}
+
+pub fn read_tree_with_store(inout store: PackStore, ref oid: Oid) io fails String -> TreeObj {
+  let obj = (inout store).read_object(oid)?
+  if obj.kind != OBJ_TREE { fail "expected tree object" }
+  decode_tree(obj.payload)?
+}
+
+pub fn read_tree(repo_root: String, ref oid: Oid) io fails String -> TreeObj {
+  let obj = read_object(repo_root, oid)?
+  if obj.kind != OBJ_TREE { fail "expected tree object" }
+  decode_tree(obj.payload)?
+}
+
+fn is_sorted_tree_entries(ref entries: List[TreeEntry]) -> Bool {
+  var i: USize = 1usize
+  while i < entries.len() {
+    if entries[i - 1usize].name > entries[i].name { return false }
+    i += 1usize
+  }
+  true
+}
+
+fn sort_tree_entries(inout entries: List[TreeEntry]) -> Unit {
+  if entries.len() <= 1usize || is_sorted_tree_entries(entries) { return }
+  sort_stable(inout entries, fn(a: TreeEntry, b: TreeEntry) -> Int {
+    if a.name < b.name { -1 } else if a.name > b.name { 1 } else { 0 }
+  })
+}
+
+fn is_sorted_flat_entries(ref entries: List[FlatEntry]) -> Bool {
+  var i: USize = 1usize
+  while i < entries.len() {
+    if entries[i - 1usize].path > entries[i].path { return false }
+    i += 1usize
+  }
+  true
+}
+
+pub fn sort_flat_entries(inout entries: List[FlatEntry]) -> Unit {
+  if entries.len() <= 1usize || is_sorted_flat_entries(entries) { return }
+  sort_stable(inout entries, fn(a: FlatEntry, b: FlatEntry) -> Int {
+    if a.path < b.path { -1 } else if a.path > b.path { 1 } else { 0 }
+  })
+}
+
+// Linear O(N) Merkle tree builder over a sorted list of repository paths.
+// Because paths are lexicographically sorted, all entries sharing a directory
+// prefix "dir/" occupy one contiguous slice [lo..hi).
+fn build_subtree_range(
+  inout batch: PackBatch,
+  ref items: List[FlatEntry],
+  lo: USize,
+  hi: USize,
+  pfx_len: USize
+) fails String -> (Oid, PathBloom256) {
+  var direct: List[TreeEntry] = List.empty()
+  var bloom = bloom_empty()
+  var i = lo
+  while i < hi {
+    let fe = items[i]
+    let path = fe.path
+    match path.find_byte(47u8, pfx_len) {
+      .none {
+        let name = if pfx_len == 0usize { path } else { path.slice(pfx_len, path.len()) }
+        (inout direct).push(TreeEntry(name: name, mode: fe.mode, oid: fe.oid))
+        bloom_insert(inout bloom, path)
+        i += 1usize
+      }
+      .some(slash) {
+        let dname = path.slice(pfx_len, slash)
+        var j = i + 1usize
+        while j < hi {
+          let next_p = items[j].path
+          if next_p.len() <= slash || next_p.byte_at(slash) != 47u8 || !next_p.starts_with_at(dname, pfx_len) {
+            break
+          }
+          j += 1usize
+        }
+        let (child_oid, child_bloom) = build_subtree_range(inout batch, items, i, j, slash + 1usize)?
+        bloom = bloom_or(bloom, child_bloom)
+        (inout direct).push(TreeEntry(name: dname, mode: MODE_DIR, oid: child_oid))
+        i = j
+      }
+    }
+  }
+  sort_tree_entries(inout direct)
+  let tree = TreeObj(entries: direct, bloom: bloom)
+  let raw = encode_tree(tree)?
+  let oid = pack_batch_add(inout batch, OBJ_TREE, raw)?
+  (oid, bloom)
+}
+
+pub fn build_tree_from_flat(inout batch: PackBatch, ref flat: List[FlatEntry]) fails String -> (Oid, PathBloom256) {
+  var i: USize = 0usize
+  while i < flat.len() {
+    validate_repo_path(flat[i].path)?
+    i += 1usize
+  }
+  if is_sorted_flat_entries(flat) {
+    return build_subtree_range(inout batch, flat, 0usize, flat.len(), 0usize)?
+  }
+  var sorted = flat
+  sort_flat_entries(inout sorted)
+  build_subtree_range(inout batch, sorted, 0usize, sorted.len(), 0usize)?
+}
+
+fn flatten_tree_rec(inout store: PackStore, ref tree_oid: Oid, prefix: String, depth: USize, inout out: List[FlatEntry]) io fails String -> Unit {
+  if depth > 64usize { fail "tree nesting depth exceeds limit" }
+  let tree = read_tree_with_store(inout store, tree_oid)?
+  var i: USize = 0usize
+  while i < tree.entries.len() {
+    let e = tree.entries[i]
+    let full = if prefix.is_empty() { e.name } else { prefix + "/" + e.name }
+    if e.mode == MODE_DIR {
+      flatten_tree_rec(inout store, e.oid, full, depth + 1usize, inout out)?
+    } else {
+      validate_repo_path(full)?
+      (inout out).push(FlatEntry(path: full, mode: e.mode, oid: e.oid))
+    }
+    i += 1usize
+  }
+}
+
+pub fn flatten_tree_with_store(inout store: PackStore, ref tree_oid: Oid) io fails String -> List[FlatEntry] {
+  var out: List[FlatEntry] = List.empty()
+  if is_zero_oid(tree_oid) { return out }
+  flatten_tree_rec(inout store, tree_oid, "", 0usize, inout out)?
+  sort_flat_entries(inout out)
+  out
+}
+
+fn flatten_tree_map_rec(inout store: PackStore, ref tree_oid: Oid, prefix: String, depth: USize, inout out: Map[String, FlatEntry]) io fails String -> Unit {
+  if depth > 64usize { fail "tree nesting depth exceeds limit" }
+  let tree = read_tree_with_store(inout store, tree_oid)?
+  var i: USize = 0usize
+  while i < tree.entries.len() {
+    let e = tree.entries[i]
+    let full = if prefix.is_empty() { e.name } else { prefix + "/" + e.name }
+    if e.mode == MODE_DIR {
+      flatten_tree_map_rec(inout store, e.oid, full, depth + 1usize, inout out)?
+    } else {
+      validate_repo_path(full)?
+      (inout out).set(full, FlatEntry(path: full, mode: e.mode, oid: e.oid))
+    }
+    i += 1usize
+  }
+}
+
+pub fn flatten_tree_into_map_with_store(inout store: PackStore, ref tree_oid: Oid, inout out: Map[String, FlatEntry]) io fails String -> Unit {
+  if is_zero_oid(tree_oid) { return }
+  flatten_tree_map_rec(inout store, tree_oid, "", 0usize, inout out)?
+}
+
+pub fn flatten_tree(repo_root: String, ref tree_oid: Oid) io fails String -> List[FlatEntry] {
+  if is_zero_oid(tree_oid) { return List.empty() }
+  var store = PackStore.open(repo_root)?
+  flatten_tree_with_store(inout store, tree_oid)?
+}
+
+pub fn tree_lookup_path(repo_root: String, ref tree_oid: Oid, path: String) io fails String -> Option[TreeEntry] {
+  validate_repo_path(path)?
+  var store = PackStore.open(repo_root)?
+  let parts = path.split("/")
+  var cur_oid = tree_oid
+  var idx: USize = 0usize
+  while idx < parts.len() {
+    let seg = parts[idx]
+    let tree = read_tree_with_store(inout store, cur_oid)?
+    var found: Option[TreeEntry] = Option.none
+    var lo: USize = 0usize
+    var hi = tree.entries.len()
+    while lo < hi {
+      let mid = lo + (hi - lo) / 2usize
+      let nm = tree.entries[mid].name
+      if nm == seg {
+        found = Option.some(tree.entries[mid])
+        break
+      } else if nm < seg {
+        lo = mid + 1usize
+      } else {
+        hi = mid
+      }
+    }
+    match found {
+      .none { return Option.none }
+      .some(ent) {
+        if idx + 1usize == parts.len() {
+          return Option.some(ent)
+        }
+        if ent.mode != MODE_DIR { return Option.none }
+        cur_oid = ent.oid
+      }
+    }
+    idx += 1usize
+  }
+  Option.none
+}
+
+// =========================================================================
+// Signed Commits (OBJ_COMMIT) with Stable Change-ID & Dual PQC Signature
+// =========================================================================
+
+pub struct CommitObj {
+  pub tree: Oid
+  pub parents: List[Oid]
+  pub change_id: ChangeId
+  pub author: String
+  pub committer: String
+  pub timestamp_ms: U64
+  pub agent_id: String
+  pub touched_bloom: PathBloom256
+  pub touched_paths: List[String]
+  pub message: String
+  pub trailers: List[(String, String)]
+  pub signer_ed_pk: Bytes
+  pub signer_mldsa_pk: Bytes
+  pub sig_ed25519: Bytes
+  pub sig_mldsa65: Bytes
+}
+
+pub fn encode_commit_unsigned(ref c: CommitObj) fails String -> Bytes {
+  if c.parents.len() > MAX_COMMIT_PARENTS { fail "commit exceeds MAX_COMMIT_PARENTS" }
+  var out = Bytes.with_capacity(256usize + c.message.len())
+  (inout out).extend("SGCM")
+  push_u32_le(inout out, 1u32)
+  bytes_append(inout out, c.tree.raw)
+  push_u32_le(inout out, to_u32(c.parents.len()))
+  var p: USize = 0usize
+  while p < c.parents.len() {
+    bytes_append(inout out, c.parents[p].raw)
+    p += 1usize
+  }
+  bytes_append(inout out, c.change_id.raw)
+  push_len_str(inout out, c.author)
+  push_len_str(inout out, c.committer)
+  push_u64_le(inout out, c.timestamp_ms)
+  push_len_str(inout out, c.agent_id)
+  bytes_append(inout out, c.touched_bloom.bits)
+  push_u32_le(inout out, to_u32(c.touched_paths.len()))
+  var tp: USize = 0usize
+  while tp < c.touched_paths.len() {
+    push_len_str(inout out, c.touched_paths[tp])
+    tp += 1usize
+  }
+  push_len_str(inout out, c.message)
+  push_u32_le(inout out, to_u32(c.trailers.len()))
+  var tr: USize = 0usize
+  while tr < c.trailers.len() {
+    push_len_str(inout out, c.trailers[tr].0)
+    push_len_str(inout out, c.trailers[tr].1)
+    tr += 1usize
+  }
+  push_len_bytes(inout out, c.signer_ed_pk)
+  push_len_bytes(inout out, c.signer_mldsa_pk)
+  out
+}
+
+pub fn sign_commit(inout c: CommitObj, ref id: RepoIdentity) io fails String -> Unit {
+  c.signer_ed_pk = bytes_slice(id.ed_pk, 0usize, id.ed_pk.len())
+  c.signer_mldsa_pk = bytes_slice(id.mldsa_pk, 0usize, id.mldsa_pk.len())
+  let unsigned = encode_commit_unsigned(c)?
+  var msg = Bytes.with_capacity(16usize + unsigned.len())
+  (inout msg).extend("sgit-commit-sig\0")
+  bytes_append(inout msg, unsigned)
+  let pair_opt = match dual_sign_ed25519_mldsa65(id.ed_seed, id.mldsa_sk, msg) {
+    .ok(v) { v }
+    .err(e) { fail "dual_sign failed: {e.message}" }
+  }
+  match pair_opt {
+    .none { fail "dual_sign returned empty (malformed key)" }
+    .some(pair) {
+      c.sig_ed25519 = pair.ed25519
+      c.sig_mldsa65 = pair.mldsa65
+    }
+  }
+}
+
+pub fn verify_commit_signature(ref c: CommitObj) fails String -> Bool {
+  if c.sig_ed25519.len() == 0usize || c.sig_mldsa65.len() == 0usize {
+    return false
+  }
+  if c.signer_ed_pk.len() != 32usize || c.signer_mldsa_pk.len() == 0usize {
+    return false
+  }
+  let unsigned = encode_commit_unsigned(c)?
+  var msg = Bytes.with_capacity(16usize + unsigned.len())
+  (inout msg).extend("sgit-commit-sig\0")
+  bytes_append(inout msg, unsigned)
+  let pair = DualSigEd25519MlDsa65(ed25519: c.sig_ed25519, mldsa65: c.sig_mldsa65)
+  dual_verify_ed25519_mldsa65(c.signer_ed_pk, c.signer_mldsa_pk, msg, pair)
+}
+
+pub fn encode_commit(ref c: CommitObj) fails String -> Bytes {
+  var out = encode_commit_unsigned(c)?
+  push_len_bytes(inout out, c.sig_ed25519)
+  push_len_bytes(inout out, c.sig_mldsa65)
+  out
+}
+
+pub fn decode_commit(ref raw: Bytes) fails String -> CommitObj {
+  if raw.len() < 44usize { fail "truncated commit object" }
+  if raw[0usize] != 83u8 || raw[1usize] != 71u8 || raw[2usize] != 67u8 || raw[3usize] != 77u8 {
+    fail "bad commit magic"
+  }
+  let ver = read_u32_le(raw, 4usize)?
+  if ver != 1u32 { fail "unsupported commit version" }
+  var pos: USize = 8usize
+  let tree = read_oid(raw, inout pos)?
+  let nparents = to_usize(read_u32_le(raw, pos)?)
+  pos += 4usize
+  if nparents > MAX_COMMIT_PARENTS { fail "too many commit parents" }
+  var parents: List[Oid] = List.with_capacity(nparents)
+  var p: USize = 0usize
+  while p < nparents {
+    (inout parents).push(read_oid(raw, inout pos)?)
+    p += 1usize
+  }
+  if pos + 16usize > raw.len() { fail "truncated change_id" }
+  let change_id = ChangeId(raw: bytes_slice(raw, pos, pos + 16usize))
+  pos += 16usize
+  let author = read_len_str(raw, inout pos, 512usize)?
+  let committer = read_len_str(raw, inout pos, 512usize)?
+  let timestamp_ms = read_u64_le(raw, pos)?
+  pos += 8usize
+  let agent_id = read_len_str(raw, inout pos, 256usize)?
+  if pos + 32usize > raw.len() { fail "truncated commit bloom" }
+  let touched_bloom = bloom_from_bytes(bytes_slice(raw, pos, pos + 32usize))?
+  pos += 32usize
+  let ntouched = to_usize(read_u32_le(raw, pos)?)
+  pos += 4usize
+  if ntouched > MAX_TREE_ENTRIES { fail "too many touched paths" }
+  var touched_paths: List[String] = List.with_capacity(ntouched)
+  var tp: USize = 0usize
+  while tp < ntouched {
+    (inout touched_paths).push(read_len_str(raw, inout pos, MAX_PATH_BYTES)?)
+    tp += 1usize
+  }
+  let message = read_len_str(raw, inout pos, 1048576usize)?
+  let ntrailers = to_usize(read_u32_le(raw, pos)?)
+  pos += 4usize
+  if ntrailers > 256usize { fail "too many trailers" }
+  var trailers: List[(String, String)] = List.with_capacity(ntrailers)
+  var tr: USize = 0usize
+  while tr < ntrailers {
+    let k = read_len_str(raw, inout pos, 128usize)?
+    let v = read_len_str(raw, inout pos, 4096usize)?
+    (inout trailers).push((k, v))
+    tr += 1usize
+  }
+  let signer_ed_pk = read_len_bytes(raw, inout pos, 64usize)?
+  let signer_mldsa_pk = read_len_bytes(raw, inout pos, 4096usize)?
+  let sig_ed25519 = read_len_bytes(raw, inout pos, 128usize)?
+  let sig_mldsa65 = read_len_bytes(raw, inout pos, 4096usize)?
+  if pos != raw.len() { fail "trailing bytes in commit object" }
+  CommitObj(
+    tree: tree,
+    parents: parents,
+    change_id: change_id,
+    author: author,
+    committer: committer,
+    timestamp_ms: timestamp_ms,
+    agent_id: agent_id,
+    touched_bloom: touched_bloom,
+    touched_paths: touched_paths,
+    message: message,
+    trailers: trailers,
+    signer_ed_pk: signer_ed_pk,
+    signer_mldsa_pk: signer_mldsa_pk,
+    sig_ed25519: sig_ed25519,
+    sig_mldsa65: sig_mldsa65
+  )
+}
+
+pub fn read_commit_with_store(inout store: PackStore, ref oid: Oid) io fails String -> CommitObj {
+  let obj = (inout store).read_object(oid)?
+  if obj.kind != OBJ_COMMIT { fail "expected commit object" }
+  decode_commit(obj.payload)?
+}
+
+pub fn read_commit(repo_root: String, ref oid: Oid) io fails String -> CommitObj {
+  let obj = read_object(repo_root, oid)?
+  if obj.kind != OBJ_COMMIT { fail "expected commit object" }
+  decode_commit(obj.payload)?
+}
+
+pub fn new_change_id() io fails String -> ChangeId {
+  let rnd = match random_bytes(16usize) {
+    .ok(b) { b }
+    .err(e) { fail "random_bytes failed: {e.message}" }
+  }
+  derive_change_id(rnd)
+}
+
+pub fn make_signed_commit(
+  repo_root: String,
+  inout batch: PackBatch,
+  tree: Oid,
+  parents: List[Oid],
+  change_id: ChangeId,
+  author: String,
+  agent_id: String,
+  touched_paths: List[String],
+  message: String,
+  trailers: List[(String, String)]
+) io fails String -> Oid {
+  var bloom = bloom_empty()
+  var i: USize = 0usize
+  while i < touched_paths.len() {
+    bloom_insert(inout bloom, touched_paths[i])
+    i += 1usize
+  }
+  let now = now_unix_ms()
+  var c = CommitObj(
+    tree: tree,
+    parents: parents,
+    change_id: change_id,
+    author: author,
+    committer: author,
+    timestamp_ms: now,
+    agent_id: agent_id,
+    touched_bloom: bloom,
+    touched_paths: touched_paths,
+    message: message,
+    trailers: trailers,
+    signer_ed_pk: Bytes.empty(),
+    signer_mldsa_pk: Bytes.empty(),
+    sig_ed25519: Bytes.empty(),
+    sig_mldsa65: Bytes.empty()
+  )
+  let id = load_or_create_identity(repo_root)?
+  sign_commit(inout c, id)?
+  let raw = encode_commit(c)?
+  pack_batch_add(inout batch, OBJ_COMMIT, raw)?
+}
+
+// =========================================================================
+// First-Class Conflict Objects (OBJ_CONFLICT) — jj-style non-blocking merges
+// =========================================================================
+
+pub struct ConflictObj {
+  pub path: String
+  pub kind: String       // "content" | "delete-modify" | "mode"
+  pub base_oid: Oid
+  pub ours_oid: Oid
+  pub theirs_oid: Oid
+  pub rendered_markers: Bytes
+}
+
+pub fn encode_conflict(ref cf: ConflictObj) -> Bytes {
+  var out = Bytes.with_capacity(128usize + cf.rendered_markers.len())
+  (inout out).extend("SGCF")
+  push_u32_le(inout out, 1u32)
+  push_len_str(inout out, cf.path)
+  push_len_str(inout out, cf.kind)
+  bytes_append(inout out, cf.base_oid.raw)
+  bytes_append(inout out, cf.ours_oid.raw)
+  bytes_append(inout out, cf.theirs_oid.raw)
+  push_len_bytes(inout out, cf.rendered_markers)
+  out
+}
+
+pub fn decode_conflict(ref raw: Bytes) fails String -> ConflictObj {
+  if raw.len() < 12usize || raw[0usize] != 83u8 || raw[1usize] != 71u8 || raw[2usize] != 67u8 || raw[3usize] != 70u8 {
+    fail "bad conflict magic"
+  }
+  let ver = read_u32_le(raw, 4usize)?
+  if ver != 1u32 { fail "unsupported conflict version" }
+  var pos: USize = 8usize
+  let path = read_len_str(raw, inout pos, MAX_PATH_BYTES)?
+  let kind = read_len_str(raw, inout pos, 64usize)?
+  let base_oid = read_oid(raw, inout pos)?
+  let ours_oid = read_oid(raw, inout pos)?
+  let theirs_oid = read_oid(raw, inout pos)?
+  let rendered = read_len_bytes(raw, inout pos, MAX_OBJECT_BYTES)?
+  if pos != raw.len() { fail "trailing bytes in conflict object" }
+  ConflictObj(path: path, kind: kind, base_oid: base_oid, ours_oid: ours_oid, theirs_oid: theirs_oid, rendered_markers: rendered)
+}
+
+pub fn read_conflict_with_store(inout store: PackStore, ref oid: Oid) io fails String -> ConflictObj {
+  let obj = (inout store).read_object(oid)?
+  if obj.kind != OBJ_CONFLICT { fail "expected conflict object" }
+  decode_conflict(obj.payload)?
+}
+
+pub fn read_conflict(repo_root: String, ref oid: Oid) io fails String -> ConflictObj {
+  let obj = read_object(repo_root, oid)?
+  if obj.kind != OBJ_CONFLICT { fail "expected conflict object" }
+  decode_conflict(obj.payload)?
+}
+
+// =========================================================================
+// jj-Style Append-Only Hash-Chained Operation Log (OBJ_OP + instant undo)
+// =========================================================================
+
+pub struct RefChange {
+  pub ref_name: String
+  pub old_oid: Oid    // zero_oid if absent before
+  pub new_oid: Oid    // zero_oid if deleted after
+}
+
+pub struct OpEntry {
+  pub parent_op: Oid
+  pub timestamp_ms: U64
+  pub actor: String
+  pub action: String
+  pub description: String
+  pub head_before: String
+  pub head_after: String
+  pub ref_changes: List[RefChange]
+}
+
+fn ops_dir(repo_root: String) -> String {
+  join(repo_sgit_dir(repo_root), "ops")
+}
+
+fn ops_head_path(repo_root: String) -> String {
+  join(ops_dir(repo_root), "head")
+}
+
+fn ops_lock_path(repo_root: String) -> String {
+  join(ops_dir(repo_root), "head.lock")
+}
+
+pub fn encode_op(ref op: OpEntry) -> Bytes {
+  var out = Bytes.with_capacity(128usize + op.ref_changes.len() * 96usize)
+  (inout out).extend("SGOP")
+  push_u32_le(inout out, 1u32)
+  bytes_append(inout out, op.parent_op.raw)
+  push_u64_le(inout out, op.timestamp_ms)
+  push_len_str(inout out, op.actor)
+  push_len_str(inout out, op.action)
+  push_len_str(inout out, op.description)
+  push_len_str(inout out, op.head_before)
+  push_len_str(inout out, op.head_after)
+  push_u32_le(inout out, to_u32(op.ref_changes.len()))
+  var i: USize = 0usize
+  while i < op.ref_changes.len() {
+    let rc = op.ref_changes[i]
+    push_len_str(inout out, rc.ref_name)
+    bytes_append(inout out, rc.old_oid.raw)
+    bytes_append(inout out, rc.new_oid.raw)
+    i += 1usize
+  }
+  out
+}
+
+pub fn decode_op(ref raw: Bytes) fails String -> OpEntry {
+  if raw.len() < 48usize || raw[0usize] != 83u8 || raw[1usize] != 71u8 || raw[2usize] != 79u8 || raw[3usize] != 80u8 {
+    fail "bad op-log magic"
+  }
+  let ver = read_u32_le(raw, 4usize)?
+  if ver != 1u32 { fail "unsupported op-log version" }
+  var pos: USize = 8usize
+  let parent_op = read_oid(raw, inout pos)?
+  let ts = read_u64_le(raw, pos)?
+  pos += 8usize
+  let actor = read_len_str(raw, inout pos, 256usize)?
+  let action = read_len_str(raw, inout pos, 64usize)?
+  let desc = read_len_str(raw, inout pos, 4096usize)?
+  let hb = read_len_str(raw, inout pos, 512usize)?
+  let ha = read_len_str(raw, inout pos, 512usize)?
+  let n = to_usize(read_u32_le(raw, pos)?)
+  pos += 4usize
+  if n > 65536usize { fail "too many ref changes in op entry" }
+  var changes: List[RefChange] = List.with_capacity(n)
+  var i: USize = 0usize
+  while i < n {
+    let rn = read_len_str(raw, inout pos, MAX_REF_BYTES)?
+    let oo = read_oid(raw, inout pos)?
+    let no = read_oid(raw, inout pos)?
+    (inout changes).push(RefChange(ref_name: rn, old_oid: oo, new_oid: no))
+    i += 1usize
+  }
+  if pos != raw.len() { fail "trailing bytes in op entry" }
+  OpEntry(
+    parent_op: parent_op,
+    timestamp_ms: ts,
+    actor: actor,
+    action: action,
+    description: desc,
+    head_before: hb,
+    head_after: ha,
+    ref_changes: changes
+  )
+}
+
+pub fn read_op_head(repo_root: String) io fails String -> Oid {
+  let p = ops_head_path(repo_root)
+  if !exists(p) { return zero_oid() }
+  let raw = read_file_bytes_bounded(p, 256usize)?
+  let txt = raw.as_string().trim()
+  if txt.is_empty() { return zero_oid() }
+  oid_from_hex(txt)?
+}
+
+pub fn read_op(repo_root: String, ref oid: Oid) io fails String -> OpEntry {
+  let obj = read_object(repo_root, oid)?
+  if obj.kind != OBJ_OP { fail "expected op object" }
+  decode_op(obj.payload)?
+}
+
+pub fn format_head_string(ref h: HeadState) -> String {
+  match h {
+    .Symbolic(target) { "ref: " + target }
+    .Detached(oid) { oid_to_hex(oid) }
+  }
+}
+
+pub fn restore_head_string(repo_root: String, s: String) io fails String -> Unit {
+  let t = s.trim()
+  if t.is_empty() { return }
+  if t.starts_with("ref: ") {
+    write_head_symbolic(repo_root, t.slice(5usize, t.len()).trim())?
+  } else {
+    let oid = oid_from_hex(t)?
+    write_head_detached(repo_root, oid)?
+  }
+}
+
+pub fn record_op(
+  repo_root: String,
+  actor: String,
+  action: String,
+  description: String,
+  head_before: String,
+  head_after: String,
+  ref_changes: List[RefChange]
+) io fails String -> Oid {
+  ensure_dir(ops_dir(repo_root))?
+  var lock = acquire_lock_file(ops_lock_path(repo_root))?
+  let res = record_op_locked(repo_root, actor, action, description, head_before, head_after, ref_changes)
+  release_lock_file(inout lock)
+  res?
+}
+
+fn record_op_locked(
+  repo_root: String,
+  actor: String,
+  action: String,
+  description: String,
+  head_before: String,
+  head_after: String,
+  ref_changes: List[RefChange]
+) io fails String -> Oid {
+  let parent = read_op_head(repo_root)?
+  let entry = OpEntry(
+    parent_op: parent,
+    timestamp_ms: now_unix_ms(),
+    actor: actor,
+    action: action,
+    description: description,
+    head_before: head_before,
+    head_after: head_after,
+    ref_changes: ref_changes
+  )
+  let raw = encode_op(entry)
+  let op_oid = put_object(repo_root, OBJ_OP, raw)?
+  let txt = oid_to_hex(op_oid) + "\n"
+  write_atomic_checked(ops_head_path(repo_root), txt.as_bytes())?
+  op_oid
+}
+
+pub fn list_ops(repo_root: String, max_count: USize) io fails String -> List[(Oid, OpEntry)] {
+  var out: List[(Oid, OpEntry)] = List.empty()
+  var cur = read_op_head(repo_root)?
+  while !is_zero_oid(cur) && out.len() < max_count {
+    let op = read_op(repo_root, cur)?
+    let next = op.parent_op
+    (inout out).push((cur, op))
+    cur = next
+  }
+  out
+}
+
+// Instant jj-style undo: reverses the last recorded operation atomically and
+// records a new "undo" op entry so undo itself is non-destructive and auditable.
+pub fn undo_last_op(repo_root: String, actor: String) io fails String -> (Oid, OpEntry) {
+  let head_op_oid = read_op_head(repo_root)?
+  if is_zero_oid(head_op_oid) {
+    fail "operation log is empty; nothing to undo"
+  }
+  let target = read_op(repo_root, head_op_oid)?
+  if target.action == "init" {
+    fail "cannot undo repository initialization"
+  }
+  let cur_head = format_head_string(read_head(repo_root)?)
+  var reversed: List[RefChange] = List.empty()
+  var i: USize = 0usize
+  while i < target.ref_changes.len() {
+    let rc = target.ref_changes[i]
+    let actual_before = match get_ref(repo_root, rc.ref_name)? {
+      .some(v) { v }
+      .none { zero_oid() }
+    }
+    if is_zero_oid(rc.old_oid) {
+      let _ = cas_ref(repo_root, rc.ref_name, Option.none, Option.none, true)?
+    } else {
+      set_ref_force(repo_root, rc.ref_name, rc.old_oid)?
+    }
+    (inout reversed).push(RefChange(ref_name: rc.ref_name, old_oid: actual_before, new_oid: rc.old_oid))
+    i += 1usize
+  }
+  if !target.head_before.is_empty() {
+    restore_head_string(repo_root, target.head_before)?
+  }
+  let undo_oid = record_op(
+    repo_root,
+    actor,
+    "undo",
+    "undo " + target.action + ": " + target.description,
+    cur_head,
+    target.head_before,
+    reversed
+  )?
+  (undo_oid, target)
+}
+
+test "dual Ed25519+ML-DSA-65 signed commit, merkle tree bloom, conflict object, and instant op-log undo" {
+  use std.os (TempDir)
+  use sweat_vcs.pack (pack_batch_add_blob)
+  let tmp = match TempDir.new("sgit-model-test-") {
+    .ok(d) { d }
+    .err(_) { assert(false); return }
+  }
+  let root = tmp.path()
+  ensure_dir(repo_sgit_dir(root)) else { assert(false); return }
+  write_head_symbolic(root, "refs/heads/main") else { assert(false); return }
+
+  var batch = pack_batch_new()
+  let b1 = pack_batch_add_blob(inout batch, b"fn alpha() -> Int { 1 }\n") else { assert(false); return }
+  let b2 = pack_batch_add_blob(inout batch, b"fn beta() -> Int { 2 }\n") else { assert(false); return }
+  var flat: List[FlatEntry] = List.empty()
+  (inout flat).push(FlatEntry(path: "src/alpha.swt", mode: MODE_FILE, oid: b1))
+  (inout flat).push(FlatEntry(path: "src/sub/beta.swt", mode: MODE_FILE, oid: b2))
+  let (t1, _) = build_tree_from_flat(inout batch, flat) else { assert(false); return }
+
+  var touched: List[String] = List.empty()
+  (inout touched).push("src/alpha.swt")
+  (inout touched).push("src/sub/beta.swt")
+  let cid = new_change_id() else { assert(false); return }
+  let c1_oid = make_signed_commit(
+    root, inout batch, t1, List.empty(), cid, "rob <rob@tase.tech>", "agent-1",
+    touched, "initial commit", List.empty()
+  ) else { assert(false); return }
+  let _ = pack_batch_flush(root, inout batch) else { assert(false); return }
+
+  // Verify tree flatten & lookup & PQC dual signature
+  let c1 = read_commit(root, c1_oid) else { assert(false); return }
+  let sig_ok = verify_commit_signature(c1) else { assert(false); return }
+  assert(sig_ok)
+
+  // Tampering commit message invalidates dual signature!
+  var tampered = c1
+  tampered.message = "evil tamper"
+  let tampered_ok = verify_commit_signature(tampered) else { assert(false); return }
+  assert(!tampered_ok)
+
+  let got_flat = flatten_tree(root, t1) else { assert(false); return }
+  assert(got_flat.len() == 2usize)
+  assert(got_flat[0usize].path == "src/alpha.swt")
+  assert(got_flat[1usize].path == "src/sub/beta.swt")
+  let looked = tree_lookup_path(root, t1, "src/sub/beta.swt") else { assert(false); return }
+  assert(looked.is_some())
+
+  // Record op & test instant undo
+  set_ref_force(root, "refs/heads/main", c1_oid) else { assert(false); return }
+  var rcs: List[RefChange] = List.empty()
+  (inout rcs).push(RefChange(ref_name: "refs/heads/main", old_oid: zero_oid(), new_oid: c1_oid))
+  let _ = record_op(root, "rob", "commit", "initial commit", "ref: refs/heads/main", "ref: refs/heads/main", rcs) else { assert(false); return }
+  let (_, undone) = undo_last_op(root, "rob") else { assert(false); return }
+  assert(undone.action == "commit")
+  let after_undo = get_ref(root, "refs/heads/main") else { assert(false); return }
+  assert(after_undo.is_none())
+}

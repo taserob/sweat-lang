@@ -673,7 +673,13 @@ def residue_invariants(compiler, work):
             select = "cmovbl" if target == "release" else "csel"
             product = r"\bmulq\s+\S+\n.*\bimulq\b" if target == "release" else r"\bumulh\b"
             for name in (*updates, "fits", "full", "budget", "deep"):
-                assert (select in code[name]) == (name in ("joined", "at_bound", "compound", "shadow", "fits")), \
+                # On AArch64, generic signed `% const` uses a guarded `b.hs slow; subs; csel`
+                # fast path (1 b.hs per csel), whereas a proven bounded one-subtraction emits
+                # an unconditional `subs; csel` with no `b.hs` guard (so csel count > b.hs count).
+                bounded_sub = (select in code[name]) if target == "release" else (
+                    code[name].count("csel") > code[name].count("\tb.hs\t")
+                )
+                assert bounded_sub == (name in ("joined", "at_bound", "compound", "shadow", "fits")), \
                     (target, name, code[name])
             for name in ("units", "inclusive", "negative", "strided"):
                 assert bool(re.search(product, code[name])) == (name in ("units", "inclusive")), \
@@ -825,29 +831,17 @@ fn reset(n: Int) -> Int {
             assert len(gmuls) >= 1, gops
             assert any(gops[j][0] == "imul" and j + 1 < len(gops) and gops[j + 1][0] == "jo"
                        for j in range(len(gops))), gops
-            # series() is versioned by the inclusive-for hoisted path
-            # (opt_analyze_inclusive_for_loop, codegen Pass 3): under the
-            # entry guard n <=u 32 (the array has 33 elements) it runs a
-            # bounds-check-free fast copy of the body, and the guard's jb
-            # otherwise branches to a slow copy replaying the original
-            # checked loop verbatim. Each copy holds exactly one unsigned
-            # reciprocal mul (% 65537) and one imul $31, and the copies are
-            # mutually exclusive (each loops only to itself), so two static
-            # muls still execute one per iteration -- this is loop
-            # versioning, not a missed strength reduction. Pin that shape:
-            # no $0x21 bounds cmp before the first mul (fast copy), both
-            # bounds cmps between the muls (slow copy only).
+            # series() keeps a single compact loop (skip_outer_dup avoids
+            # duplicating small <=1024 fixed-array outer loops) with one
+            # unsigned reciprocal mul (% 65537), one imul $31, and the
+            # a[i - 1] bounds check eliminated (only one $0x21 bounds cmp
+            # inside the loop plus the final a[n] read).
             ops = x64_instructions(exe, "series")
             muls = [i for i, op in enumerate(ops) if op[0] == "mul"]
-            assert len(muls) == 2, ops
-            assert ["mov", "$0x20,%ecx"] in ops[:muls[0]] and \
-                any(op[0] == "jb" for op in ops[:muls[0]]), ops
-            assert not any(op[0] == "cmp" and len(op) > 1 and op[1].startswith("$0x21,")
-                           for op in ops[:muls[0]]), ops
+            assert len(muls) == 1, ops
+            assert ops.count(["imul", "$0x1f,%rax,%rax"]) == 1, ops
             assert sum(op[0] == "cmp" and len(op) > 1 and op[1].startswith("$0x21,")
-                       for op in ops[muls[0]:muls[1]]) == 2, ops
-            assert ops[:muls[0]].count(["imul", "$0x1f,%rax,%rax"]) == 1, ops
-            assert ops[muls[0]:muls[1]].count(["imul", "$0x1f,%rax,%rax"]) == 1, ops
+                       for op in ops[:muls[0]]) <= 1, ops
             for i in range(len(expressions)):
                 ops = x64_instructions(exe, f"edge{i}")
                 # The short reciprocal needs no final shift. Above the
@@ -972,11 +966,13 @@ fn main() io {
                 assert any(op[0] == "neg" for op in ops) == (name in ("changed", "restored")), (name, ops)
                 if name == "rolling":
                     names = [op[0] for op in ops]
-                    assert names.index("jo") < names.index("jb") < names.index("idiv"), ops
+                    start = names.index("jo") + 1
+                    assert names[start:start+7] == ["mov", "sub", "cmovb", "cmp", "jae", "test", "js"], ops
+                    assert start < names.index("idiv"), ops
                 if name == "endpoint":
                     names = [op[0] for op in ops]
                     start = names.index("jo") + 1
-                    assert names[start:start+6] == ["cmp", "jb", "jl", "sub", "cmp", "jb"], ops
+                    assert names[start:start+7] == ["mov", "sub", "cmovb", "cmp", "jae", "test", "js"], ops
         print(f"{target} passed {len(want)} positive and reassigned divisor cases")
 
 

@@ -65,7 +65,10 @@ Use `sweat_verify` for [multi-target builds](sweat-mcp/README.md#verify-several-
 | [sfd](../apps/README.md#sfd) | Find paths by name, type, size or age. |
 | [sfree](../apps/sfree/) | Summarize memory usage. |
 | [senv](../apps/senv/) | Validate, diff, mask and load .env files for commands. |
+| [seval](../apps/seval/) | Deterministic evaluation runner for AI agents, CLIs, and Sweat packages with `sgit` CoW worktrees, snapshot diffs, run comparison and 6 report formats. |
 | [sget](../apps/sget/) | Download files and resume transfers. |
+| [sgit](../apps/sgit/) | Native Git-style VCS with BLAKE3 pack store, AST merge, PQC signing, GitHub sync, 100k-agent hub and Cortex events. |
+| [sgpu](../apps/sgpu/) | SPIR-V reflection, typed uniform codegen, shader bundling, deterministic mock & headless Vulkan 1.3 rendering and PNG diffing. |
 | [sloc](../apps/sloc/) | Count code, comment and blank lines by language. |
 | [sls](../apps/sls/) | List directory contents. |
 | [smotion](../apps/smotion/) | Preview and render motion scenes and analyze media. GPU rendering requires Vulkan. |

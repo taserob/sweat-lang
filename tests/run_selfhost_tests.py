@@ -2481,7 +2481,7 @@ fn main() io -> Unit {
             and "<unknown>" not in od64.stdout
             and "fmul\td0" in od64.stdout
             and "fadd\td0" in od64.stdout
-            and "adds\tx0" in od64.stdout
+            and "adds\tx" in od64.stdout
             and "svc\t#0" in od64.stdout,
             "llvm-objdump decodes valid ARM64 instructions (fmul/fadd/adds/svc)",
             od64.stdout[:500],

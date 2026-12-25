@@ -21,11 +21,20 @@ def codec():
     return (
         "module main\nuse std.io (println, read_line)\nuse std.env (args)\n"
         "use std.pqc (bytes_to_hex, bytes_from_hex)\n"
-        "use std.rt (to_u8, to_u32, to_u64, to_usize, to_int, heap_live_count)\n"
-        + src[src.index("pub struct QuicError"):src.index("fn q_push_u16_be")]
-        + "pub const QUIC_VARINT_MAX: U64 = 4611686018427387903u64\n"
-        + src[src.index("pub struct VarIntDec"):src.index("fn q_aes_sbox")]
-        + src[src.index("pub const H3_FRAME_DATA"):src.index("pub struct Http3Connection")]
+        "use std.quic (QuicError, VarIntDec, varint_decode, H3_SETTING_QPACK_MAX_TABLE_CAPACITY, Http3Header, QUIC_VARINT_MAX)\n"
+        "use std.rt (to_u8, to_u32, to_u64, to_usize, to_int, heap_live_count, str_ptr, str_len, load_u8, store_u8, wrapping_add, wrapping_sub, addr_of, copy_bytes, str_from_parts, heap_alloc)\n"
+        "fn q_bytes_slice(ref bs: Bytes, start: USize, end: USize) -> Bytes {\n"
+        "  if start >= end || start >= bs.len() { return Bytes.empty() }\n"
+        "  bs.copy_range(start, wrapping_sub(end, start))\n"
+        "}\n"
+        "fn core_copy_string(p: RawPtr, n: USize) unsafe -> String {\n"
+        "  let buf = heap_alloc(wrapping_add(n, 1usize))\n"
+        "  if n > 0usize { copy_bytes(buf, p, n) }\n"
+        "  store_u8(buf, n, 0u8)\n"
+        "  str_from_parts(buf, n)\n"
+        "}\n"
+        + src[src.index("fn qpack_static_entry"):src.index("pub fn h3_encode_frame")]
+        + src[src.index("fn h3_peer_capacity"):src.index("pub struct Http3Connection")]
         + embedded("qpack_encode") + embedded("qpack_decode")
     )
 

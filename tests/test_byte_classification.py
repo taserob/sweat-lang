@@ -406,17 +406,19 @@ def check_instructions(exe):
 
     for name in ("arg_let_or", "arg_short", "arg_direct_or", "arg_byte_at",
                  "arg_conv_result", "arg_conv_index", "str_let_or",
-                 "view_let_or", "var_temp", "eight_vals", "nine_vals", "dup_vals",
+                 "view_let_or", "var_temp", "eight_vals", "nine_vals", "nine_runs", "dup_vals",
                  "usize_count", "ovf_count", "high_vals", "single_128", "eight_str"):
         b = body(name)
-        assert "psadbw" in b, (name, b)
+        assert ("psadbw" in b or ("pmovmskb" in b and "popcnt" in b)), (name, b)
         # A contiguous pair is one interval; a singleton needs only equality.
+        # Multi-byte sets lower to either interval-union `por` or nibble-LUT `v?pshufb`.
         if name not in ("arg_direct_or", "single_128"):
-            assert re.search(r"\bpor\b", b), (name, b)
+            assert re.search(r"\b(por|v?pshufb)\b", b), (name, b)
     assert "psubb" in body("arg_direct_or")
     assert "pcmpeqb" in body("single_128")
-    for name in ("nine_runs", "dyn_pivot", "with_else"):
-        assert "psadbw" not in body(name), name
+    for name in ("dyn_pivot", "with_else"):
+        b = body(name)
+        assert "psadbw" not in b and "pmovmskb" not in b, name
 
 
 def main():

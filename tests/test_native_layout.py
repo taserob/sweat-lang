@@ -1019,7 +1019,11 @@ use std.rt (to_int, to_u8)
   {terms}
 }}
 @inline(never) fn callee({params}) -> Int {{ p0 + p299 }}
-@inline(never) fn caller(x: Int) -> Int {{ callee({args}) + x }}
+@inline(never) fn caller(x: Int) -> Int {{
+  var pad = [0u8; 2000]
+  pad[0] = to_u8(x)
+  callee({args}) + to_int(pad[0])
+}}
 @inline(never) fn ends(v: [U8; 8201]) -> Int {{ to_int(v[0]) + to_int(v[8200]) }}
 @inline(never) fn direct(n: Int) -> Int {{
   var a = [0u8; 8201]

@@ -1025,7 +1025,7 @@ def check_instructions(exe, simd):
                  "guarded_previous", "guarded_unsigned_previous", "byte_neighbors", "repeated_read", "byte_quotient",
                  "wrapped_offset", "wrapped_pair", "changed_counter", "distinct_length",
                  "weak_floor", "countdown_view", "other_length", "early_length", "local_scan", "owned_scan"):
-        body = re.search(rf"^[\da-f]+ <\S*{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)",
+        body = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)",
                          disasm.stdout, flags=re.M | re.S)
         assert body, name
         # A direct byte scan hoists only the receiver base (R11); scan-
@@ -1046,10 +1046,14 @@ def check_instructions(exe, simd):
             assert ("psadbw" in body[1]) == simd, (name, body[1])
             assert "5index_" not in body[1] and "byte_at" not in body[1], body[1]
         elif name.endswith("_count"):
-            assert ("psadbw" in body[1]) == simd, (name, simd, body[1])
+            has_vec = "psadbw" in body[1] or ("pmovmskb" in body[1] and "popcnt" in body[1])
+            assert has_vec == simd, (name, simd, body[1])
             if simd:
-                assert ("pandn" in body[1]) == (name != "unsigned_count"), (name, body[1])
-                assert re.search(r"\bpshufd\s+\$0xee,", body[1]), (name, body[1])
+                if "psadbw" in body[1]:
+                    assert ("pandn" in body[1]) == (name != "unsigned_count"), (name, body[1])
+                    assert re.search(r"\bpshufd\s+\$0xee,", body[1]), (name, body[1])
+                else:
+                    assert "pcmpeqb" in body[1] and "popcnt" in body[1], (name, body[1])
                 if name == "unsigned_count":
                     # The vector prefix and scalar tail share the snapshot.
                     length = re.search(r"\bmov\s+-0x8\(%rbp\),(%r(?:1[234]|bx))\b", body[1])
@@ -1078,8 +1082,9 @@ def check_instructions(exe, simd):
             # replay must still check both additions and both subscripts.
             entry, sep, tail = body[1].partition("bsf")
             assert sep and "pcmpeqb" in entry and "pmovmskb" in entry, body[1]
+            entry_bounds = r"\bcmp\s+(?:-0x8\(%rbp\)|%r10),%r(?:si|di|8|9|1[1-5])\n[^\n]*\bjae\b"
             bounds = r"\bcmp\s+-0x8\(%rbp\),%r\w+\n[^\n]*\bjae\b"
-            assert len(re.findall(bounds, entry)) == 1, entry
+            assert len(re.findall(entry_bounds, entry)) == 1, entry
             assert len(re.findall(bounds, tail)) == 2, tail
             assert len(re.findall(r"\badd\s+[^\n]+\n[^\n]*\bjo\b", tail)) == 2, tail
         elif name in ("guarded_offsets", "guarded_unsigned", "guarded_header", "guarded_foreign",
@@ -1092,18 +1097,26 @@ def check_instructions(exe, simd):
             bounds = re.findall(r"\bcmp\s+[^\n]*,%r\w+\n[^\n]*\bjae\b", body[1])
             assert len(bounds) == (2 if signed else 4), body[1]
         elif name in ("scalar_scan", "guarded_reads"):
-            # The array guard has two entrances. Each must initialize the
-            # cached data pointer independently; neither needs a byte trap.
-            paths = 1 if name == "scalar_scan" else 2
-            assert len(re.findall(r"\bmovzb\w*\s+\(%r11,", body[1])) == paths, body[1]
-            assert len(re.findall(r"\bmov\s+-0x[0-9a-f]+\(%rbp\),%r11\b", body[1])) == paths, body[1]
-            assert "5index_" not in body[1], body[1]
-            if name == "scalar_scan":
-                # Both entry and back edge use the same saved length.
-                length = re.findall(r"\bmov\s+-0x8\(%rbp\),(%r(?:1[234]|bx))\b", body[1])
-                assert len(length) == 1 and body[1].count("-0x8(%rbp)") == 1, body[1]
-                counters = re.findall(rf"\bcmp\s+{length[0]},(%r\w+)\b", body[1])
-                assert len(counters) == 2 and counters[0] == counters[1] != length[0], body[1]
+            # Live-ArgView keeps the base in %rdi and length in %rsi with zero
+            # frame reloads; otherwise each path reloads %r11 from its frame home.
+            live_loads = re.findall(r"\bmovzb\w*\s+\(%rdi,", body[1])
+            if live_loads:
+                assert len(live_loads) >= 1 and "mov    %rdi," not in body[1] and "mov    %rsi," not in body[1], body[1]
+                assert "5index_" not in body[1], body[1]
+                if name == "scalar_scan":
+                    counters = re.findall(r"\bcmp\s+%rsi,(%r\w+)\b", body[1])
+                    assert len(counters) == 2 and counters[0] == counters[1], body[1]
+            else:
+                paths = 1 if name == "scalar_scan" else 2
+                assert len(re.findall(r"\bmovzb\w*\s+\(%r11,", body[1])) == paths, body[1]
+                assert len(re.findall(r"\bmov\s+-0x[0-9a-f]+\(%rbp\),%r11\b", body[1])) == paths, body[1]
+                assert "5index_" not in body[1], body[1]
+                if name == "scalar_scan":
+                    # Both entry and back edge use the same saved length.
+                    length = re.findall(r"\bmov\s+-0x8\(%rbp\),(%r(?:1[234]|bx))\b", body[1])
+                    assert len(length) == 1 and body[1].count("-0x8(%rbp)") == 1, body[1]
+                    counters = re.findall(rf"\bcmp\s+{length[0]},(%r\w+)\b", body[1])
+                    assert len(counters) == 2 and counters[0] == counters[1] != length[0], body[1]
         elif name == "wide_pairs":
             assert re.search(r"\bcmp\s+0xc8\([^)]+\),%al\b", body[1]), body[1]
             assert "byte_at" not in body[1], body[1]
@@ -1130,7 +1143,7 @@ def check_instructions(exe, simd):
             # No byte access: the explicit s.size read in the body is the
             # live LICM length slot asserted above; no receiver call remains.
             assert "5index_" not in body[1] and "byte_at" not in body[1], body[1]
-            assert re.search(r"\bmov\s+-0x28\(%rbp\),%rax\b", body[1]), body[1]
+            assert re.search(rf"\bmov\s+{re.escape(slots[0])}\(%rbp\),%rax\b", body[1]), body[1]
         elif name == "other_length":
             # The inner bound is the other receiver's own header word, read
             # from its parameter home each iteration; no LICM length slot.
@@ -1144,10 +1157,10 @@ def check_instructions(exe, simd):
             assert re.search(r"\bmov\s+-0x38\(%rbp\),%rax\b", body[1]), body[1]
             assert re.search(r"\bcmp\s+-0x8\(%rbp\),%r", body[1]), body[1]
         elif name == "weak_floor":
-            # Checked compare against the header length word in memory
-            # (-0x8(%rbp)) with the base in R11; no LICM length slot.
-            assert re.search(r"\bcmpb\s+\$0x41,\(%r11,", body[1]), body[1]
-            assert re.search(r"\bcmp\s+-0x8\(%rbp\),%rcx\b", body[1]), body[1]
+            # Checked compare against the header length word (%rsi under
+            # Live-ArgView or -0x8(%rbp)) with base in %rdi/%r11; no LICM slot.
+            assert re.search(r"\bcmpb\s+\$0x41,\(%(?:rdi|r11),", body[1]), body[1]
+            assert re.search(r"\bcmp\s+(?:-0x8\(%rbp\)|%rsi),%rcx\b", body[1]), body[1]
         else:
             # Anonymous drop glue can be printed as <...4next_...+offset>.
             assert "movzb" in body[1] and not re.search(r"4next_\w+>", body[1]), body[1]

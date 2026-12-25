@@ -5,25 +5,47 @@ module vector_search.hnsw
 use vector_search (Hit, initial_capacity, normalization)
 use std.collections (BinaryHeap)
 use std.math (dot_f32, sqrt_f32, exp, sqrt, splitmix64)
-use std.rt (f32_bits, f32_from_bits, to_f32, to_f64, to_u32, to_u64, to_usize)
+use std.rt (f32_bits, f32_from_bits, to_f32, to_f64, to_u32, to_u64, to_usize, wrapping_add, wrapping_sub)
 
 /// Reuse one scratch buffer per reader. Each block covers 64 row IDs.
-/// Reset only blocks visited by the previous search.
+/// Reset only blocks visited by the previous search, and reuse heaps
+/// and temporary vectors across queries with zero per-query scratch allocs.
 pub struct HnswScratch {
   seen: List[U64]
   touched: List[U32]
+  frontier: BinaryHeap[U64]
+  best: BinaryHeap[U64]
+  leaf_best: BinaryHeap[U64]
+  candidates: List[U64]
+  choices: BinaryHeap[U64]
+  connect_buf: List[U64]
+  query: List[F32]
 }
 
 impl HnswScratch {
   pub fn new() -> HnswScratch {
-    HnswScratch(seen: List.empty(), touched: List.empty())
+    HnswScratch(
+      seen: List.empty(),
+      touched: List.empty(),
+      frontier: BinaryHeap.empty(),
+      best: BinaryHeap.min_heap(),
+      leaf_best: BinaryHeap.min_heap(),
+      candidates: List.empty(),
+      choices: BinaryHeap.min_heap(),
+      connect_buf: List.empty(),
+      query: List.empty()
+    )
   }
 
-  fn begin(inout self, rows: USize) {
+  fn begin(inout self, rows: USize, slots: USize) {
     for i in 0usize..self.touched.len() { self.seen[to_usize(self.touched[i])] = 0u64 }
     self.touched.truncate(0usize)
-    let blocks = (rows + 63usize) / 64usize
+    let blocks = (rows + 63usize) >> 6usize
     for _i in self.seen.len()..blocks { self.seen.push(0u64) }
+    self.frontier.reset()
+    self.best.reset()
+    self.frontier.reserve(slots)
+    self.best.reserve(slots)
   }
 }
 
@@ -32,8 +54,8 @@ impl HnswScratch {
 macro visit(scratch, row) {
   {
     let id = $row
-    let word = id / 64usize
-    let bit = 1u64 << to_u64(id % 64usize)
+    let word = id >> 6usize
+    let bit = 1u64 << to_u64(id & 63usize)
     let prior = $scratch.seen[word]
     if prior & bit != 0u64 { false } else {
       if prior == 0u64 { $scratch.touched.push(to_u32(word)) }
@@ -45,22 +67,28 @@ macro visit(scratch, row) {
 
 // Pack a finite F32 score and a reversed row ID into an unsigned rank.
 // IEEE magnitudes increase with the value for positives and decrease for
-// negatives. Folding the sign here makes ties and both heaps integer-only.
+// negatives. Branchless sign folding maps both -0.0 and +0.0 to 0x80000000
+// and makes ties and both heaps integer-only.
 @inline(always)
 fn rank(row: USize, score: F32) -> U64 {
   let bits = f32_bits(score)
-  let mag = bits & 0x7fffffffu32
-  let key = if score < 0.0f32 { 0x80000000u32 - mag } else { 0x80000000u32 + mag }
-  (to_u64(key) << 32u64) | (0xffffffffu64 - to_u64(row))
+  let mag = to_u64(bits & 0x7fffffffu32)
+  let neg = wrapping_sub(0u64, to_u64(bits >> 31u32))
+  let key = wrapping_add(0x80000000u64, wrapping_sub(mag ^ neg, neg))
+  (key << 32u64) | (0xffffffffu64 - to_u64(row))
 }
 
 @inline(always)
 fn row_id(item: U64) -> USize { to_usize(0xffffffffu64 - (item & 0xffffffffu64)) }
 
+@inline(always)
 fn unpack_score(item: U64) -> F32 {
-  let key = to_u32(item >> 32u64)
-  let bits = if key < 0x80000000u32 { 0x80000000u32 | (0x80000000u32 - key) } else { key - 0x80000000u32 }
-  f32_from_bits(bits)
+  let key = item >> 32u64
+  let is_neg = to_u64(key < 0x80000000u64)
+  let neg = wrapping_sub(0u64, is_neg)
+  let delta = wrapping_sub(key, 0x80000000u64)
+  let mag = wrapping_sub(delta ^ neg, neg)
+  f32_from_bits(to_u32(mag | (is_neg << 31u64)))
 }
 
 // The frontier visits the highest rank first. A retained min heap
@@ -85,8 +113,31 @@ const CLUSTER_GAP: F32 = 0.25f32
 fn unit_vector(ref v: List[F64], width: USize) fails String -> List[F32] {
   let (scale, inverse) = normalization(v, width)?
   var unit: List[F32] = List.with_capacity(initial_capacity(width))
-  for i in 0usize..width { unit.push(to_f32((v[i] / scale) * inverse)) }
+  if scale == 1.0 {
+    for i in 0usize..width { unit.push(to_f32(v[i] * inverse)) }
+  } else {
+    for i in 0usize..width { unit.push(to_f32((v[i] / scale) * inverse)) }
+  }
   unit
+}
+
+fn unit_vector_into(ref v: List[F64], width: USize, inout out: List[F32]) fails String -> Unit {
+  let (scale, inverse) = normalization(v, width)?
+  if out.len() == width {
+    if scale == 1.0 {
+      for i in 0usize..width { out[i] = to_f32(v[i] * inverse) }
+    } else {
+      for i in 0usize..width { out[i] = to_f32((v[i] / scale) * inverse) }
+    }
+  } else {
+    out.truncate(0usize)
+    out.reserve(initial_capacity(width))
+    if scale == 1.0 {
+      for i in 0usize..width { out.push(to_f32(v[i] * inverse)) }
+    } else {
+      for i in 0usize..width { out.push(to_f32((v[i] / scale) * inverse)) }
+    }
+  }
 }
 
 @inline(always)
@@ -128,99 +179,113 @@ impl Graph {
   }
 
   fn greedy(ref self, ref q: List[F32], start: U64, level: USize) -> U64 {
+    let width = self.width
     var best = start
+    var lower = threshold(start)
     loop {
       let row = row_id(best)
       let base = self.start(row, level)
       let count = to_usize(self.edges[base])
+      let edge_start = base + 1usize
       for j in 0usize..count {
-        let next = self.score(to_usize(self.edges[base + 1usize + j]), q)
-        if next > best { best = next }
+        let nr = to_usize(self.edges[edge_start + j])
+        let d = dot_f32(self.values, nr * width, q, 0usize, width)
+        if d >= lower {
+          let next = rank(nr, bound(d))
+          if next > best {
+            best = next
+            lower = threshold(best)
+          }
+        }
       }
       if row_id(best) == row { return best }
     }
   }
 
-  // Return the retained heap. Construction needs the entire ranking,
-  // while a query over singletons can select only the requested prefix.
-  fn layer(ref self, ref q: List[F32], start: U64, level: USize, ef: USize,
-    required: USize, inout scratch: HnswScratch) -> BinaryHeap[U64] {
-    scratch.begin(self.offsets.len())
-    let _ = visit!(scratch, row_id(start))
-    var lower = -2.0f32
-    // Seed both heaps for one expansion. A query may request a very wide beam.
+  // Fill scratch.best with the retained heap, reusing scratch.frontier and
+  // scratch.best with zero per-call heap allocations or bulk-prune copies.
+  fn layer_into(ref self, ref q: List[F32], start: U64, level: USize, ef: USize,
+    required: USize, inout scratch: HnswScratch) {
+    let width = self.width
     let degree = 2usize * self.m
     let first = if ef < degree { ef } else { degree }
     let slots = initial_capacity(first)
-    var frontier: BinaryHeap[U64] = BinaryHeap.with_capacity(slots, false)
-    var best: BinaryHeap[U64] = BinaryHeap.with_capacity(slots, true)
-    best.push(start)
+    scratch.begin(self.offsets.len(), slots)
+    let _ = visit!(scratch, row_id(start))
+    var lower = -2.0f32
+    scratch.best.push(start)
     var current = start
     var peak = start
+    var peak_stop = unpack_score(start) - CLUSTER_GAP
     // Every packed rank is positive, so zero can denote an empty
     // pending slot or a disabled cutoff until the retained heap fills.
     var cutoff = if ef == 1usize { start } else { 0u64 }
+    var prune_at = ef << 1usize
     loop {
       if current < cutoff { break }
       if required != 0usize {
-        if current > peak { peak = current }
-        if best.len() >= required && unpack_score(current) < unpack_score(peak) - CLUSTER_GAP { break }
+        if current > peak {
+          peak = current
+          peak_stop = unpack_score(peak) - CLUSTER_GAP
+        }
+        if scratch.best.len() >= required && unpack_score(current) < peak_stop { break }
       }
       let base = self.start(row_id(current), level)
       let count = to_usize(self.edges[base])
+      let edge_start = base + 1usize
       // Defer the last insertion and fuse it with the next removal.
       // A single successor can then bypass the queue entirely.
       var pending = 0u64
       for j in 0usize..count {
-        let row = to_usize(self.edges[base + 1usize + j])
+        let row = to_usize(self.edges[edge_start + j])
         if !visit!(scratch, row) { continue }
-        let dot = self.dot(row, q)
+        let dot = dot_f32(self.values, row * width, q, 0usize, width)
         if dot < lower { continue }
         let candidate = rank(row, bound(dot))
-        if !retain(inout best, candidate, ef) { continue }
-        if best.len() == ef {
-          cutoff = worst(best)
+        if !retain(inout scratch.best, candidate, ef) { continue }
+        if scratch.best.len() == ef {
+          cutoff = worst(scratch.best)
           lower = threshold(cutoff)
         }
-        if pending != 0u64 { frontier.push(pending) }
-        // Discard stale entries in bulk. At most ef can still qualify.
-        if frontier.len() >= ef * 2usize {
-          var filtered: BinaryHeap[U64] = BinaryHeap.with_capacity(initial_capacity(ef), false)
-          for f in frontier.to_list() {
-            if f >= cutoff { filtered.push(f) }
-          }
-          frontier = filtered
+        if pending != 0u64 { scratch.frontier.push(pending) }
+        // Discard stale entries in place without allocating a new heap.
+        if scratch.frontier.len() >= prune_at {
+          scratch.frontier.retain_ge(cutoff)
+          let next_at = scratch.frontier.len() + ef
+          if next_at > prune_at { prune_at = next_at }
         }
         pending = candidate
       }
       if pending != 0u64 {
-        current = frontier.push_pop(pending)
+        current = scratch.frontier.push_pop(pending)
       } else {
-        let next = frontier.pop() else { break }
+        let next = scratch.frontier.pop() else { break }
         current = next
       }
     }
-    best
   }
 
   // Diversify outgoing links by rejecting candidates closer to an already
   // selected neighbor than to the center. This preserves longer routes.
   fn diversify(inout self, base: USize, ref candidates: List[U64], limit: USize) {
     var count = 0usize
+    let edge_start = base + 1usize
+    let width = self.width
     for i in 0usize..candidates.len() {
       let item = candidates[i]
       let score = unpack_score(item)
       let row = row_id(item)
+      let row_off = row * width
       var keep = true
       for j in 0usize..count {
-        let neighbor = to_usize(self.edges[base + 1usize + j])
-        if self.between(row, neighbor) > score {
+        let neighbor = to_usize(self.edges[edge_start + j])
+        if bound(dot_f32(self.values, row_off, self.values, neighbor * width, width)) > score {
           keep = false
           break
         }
       }
       if keep {
-        self.edges[base + 1usize + count] = to_u32(row)
+        self.edges[edge_start + count] = to_u32(row)
         count += 1usize
         if count == limit { break }
       }
@@ -228,26 +293,29 @@ impl Graph {
     self.edges[base] = to_u32(count)
   }
 
-  fn connect(inout self, row: USize, level: USize, ref candidates: List[U64]) {
+  fn connect(inout self, row: USize, level: USize, ref candidates: List[U64], inout scratch: HnswScratch) {
     let base = self.start(row, level)
     self.diversify(base, candidates, self.m)
     let cap = if level == 0usize { self.m * 2usize } else { self.m }
     let count = to_usize(self.edges[base])
+    let edge_start = base + 1usize
     for j in 0usize..count {
-      let neighbor = to_usize(self.edges[base + 1usize + j])
+      let neighbor = to_usize(self.edges[edge_start + j])
       let other = self.start(neighbor, level)
       let size = to_usize(self.edges[other])
       if size < cap {
         self.edges[other + size + 1usize] = to_u32(row)
         self.edges[other] = to_u32(size + 1usize)
       } else {
-        var choices: BinaryHeap[U64] = BinaryHeap.with_capacity(size + 1usize, true)
+        scratch.choices.reset()
+        scratch.choices.reserve(size + 1usize)
         for i in 0usize..size {
           let id = to_usize(self.edges[other + 1usize + i])
-          choices.push(rank(id, self.between(neighbor, id)))
+          scratch.choices.push(rank(id, self.between(neighbor, id)))
         }
-        choices.push(rank(row, self.between(neighbor, row)))
-        self.diversify(other, choices.take_sorted(), cap)
+        scratch.choices.push(rank(row, self.between(neighbor, row)))
+        scratch.choices.take_sorted_into(inout scratch.connect_buf)
+        self.diversify(other, scratch.connect_buf, cap)
       }
     }
   }
@@ -282,17 +350,18 @@ impl Leaf {
     for j in 0usize..width { self.vectors.push(centers[left + j]) }
   }
 
-  // Refresh on powers of two. The total number of vectors reread over
-  // the life of a leaf is less than twice its final size.
+  // Refresh on powers of two. Sequential row-major accumulation keeps
+  // every read contiguous while preserving exact per-dimension sum order.
   fn center(ref self, inout centers: List[F32], start: USize, width: USize) {
     let rows = self.ids.len()
-    var norm = 0.0f32
-    for i in 0usize..width {
-      var sum = 0.0f32
-      for j in 0usize..rows { sum += self.vectors[j * width + i] }
-      centers[start + i] = sum
-      norm += sum * sum
+    if rows == 0usize { return }
+    for i in 0usize..width { centers[start + i] = self.vectors[i] }
+    var row_off = width
+    for _j in 1usize..rows {
+      for i in 0usize..width { centers[start + i] += self.vectors[row_off + i] }
+      row_off += width
     }
+    let norm = dot_f32(centers, start, centers, start, width)
     let scale = 1.0f32 / sqrt_f32(norm)
     for i in 0usize..width { centers[start + i] *= scale }
   }
@@ -447,7 +516,8 @@ impl HnswIndex {
   pub fn insert(inout self, ref vector: List[F64]) fails String -> USize {
     let id = self.rows
     if id >= 0xffffffffusize { fail "graph row limit reached" }
-    let q = unit_vector(vector, self.graph.width)?
+    unit_vector_into(vector, self.graph.width, inout self.scratch.query)?
+    let q = self.scratch.query
     let m = self.graph.m
     let row = self.graph.offsets.len()
     self.rows += 1usize
@@ -460,7 +530,7 @@ impl HnswIndex {
     let height = random_level(inout self.seed, m)
     let base = self.graph.edges.len()
     self.graph.offsets.push(base)
-    if row == 0usize { self.graph.values = q } else { self.graph.values.extend(q) }
+    self.graph.values.extend(q)
     let slots = 2usize * m + 1usize + height * (m + 1usize)
     for _i in 0usize..slots { self.graph.edges.push(0u32) }
     if row > 0usize {
@@ -468,10 +538,11 @@ impl HnswIndex {
       var level = if height < self.top { height } else { self.top }
       let ef = if self.breadth < row { self.breadth } else { row }
       loop {
-        var retained = self.graph.layer(q, current, level, ef, 0usize, inout self.scratch)
-        let candidates = retained.take_sorted()
-        current = candidates[0usize]
-        self.graph.connect(row, level, candidates)
+        self.graph.layer_into(q, current, level, ef, 0usize, inout self.scratch)
+        self.scratch.best.take_sorted_into(inout self.scratch.candidates)
+        current = self.scratch.candidates[0usize]
+        let cands = self.scratch.candidates
+        self.graph.connect(row, level, cands, inout self.scratch)
         if level == 0usize { break }
         level -= 1usize
       }
@@ -485,8 +556,9 @@ impl HnswIndex {
 
   // A nonzero required count enables the dense leaf cutoff. For a
   // bounded top-k scan, reject dots below the worst retained score.
-  fn scan(ref self, ref q: List[F32], limit: USize, required: USize) -> BinaryHeap[U64] {
-    var best: BinaryHeap[U64] = BinaryHeap.with_capacity(limit, true)
+  fn scan_into(ref self, ref q: List[F32], limit: USize, required: USize, inout best: BinaryHeap[U64]) {
+    best.reset()
+    best.reserve(limit)
     var lower = -2.0f32
     for i in 0usize..self.leaves.len() {
       let dot = self.graph.dot(i, q)
@@ -506,6 +578,11 @@ impl HnswIndex {
         lower = threshold(worst(best))
       }
     }
+  }
+
+  fn scan(ref self, ref q: List[F32], limit: USize, required: USize) -> BinaryHeap[U64] {
+    var best: BinaryHeap[U64] = BinaryHeap.with_capacity(limit, true)
+    self.scan_into(q, limit, required, inout best)
     best
   }
 
@@ -522,44 +599,50 @@ impl HnswIndex {
       let _ = normalization(vector, self.graph.width)?
       return List.empty()
     }
-    let q = unit_vector(vector, self.graph.width)?
+    unit_vector_into(vector, self.graph.width, inout scratch.query)?
+    let q = scratch.query
     let count = if k < rows { k } else { rows }
     let nodes = self.leaves.len()
     let dense = rows / nodes >= self.graph.m
     let required = if dense && ef < rows { count } else { 0usize }
-    var retained: BinaryHeap[U64] = BinaryHeap.min_heap()
     if ef >= nodes {
       // All representatives fit in the beam. Score them directly.
       let keep = if nodes == rows { count } else { nodes }
-      retained = self.scan(q, keep, required)
+      self.scan_into(q, keep, required, inout scratch.best)
     } else {
       let current = self.entry_at(q, 0usize)
-      retained = self.graph.layer(q, current, 0usize, ef, required, inout scratch)
+      self.graph.layer_into(q, current, 0usize, ef, required, inout scratch)
       // Pruning can disconnect a component. Keep enough representatives
       // to return the requested number of results even on degenerate data.
-      if retained.len() < count { retained = self.scan(q, count, 0usize) }
+      if scratch.best.len() < count { self.scan_into(q, count, 0usize, inout scratch.best) }
     }
     // Only singleton vertices already correspond one-to-one with results.
-    if nodes == rows { retained.truncate(count) }
+    if nodes == rows { scratch.best.truncate(count) }
     // A dense cutoff needs the sorted prefix. When scanning all
     // retained centers, only the final ranking needs sorting. Traverse
     // the min heap backwards so children precede their parents.
     let ordered = nodes == rows || required != 0usize
-    var hits = if ordered { retained.take_sorted() } else { retained.to_list() }
+    if ordered {
+      scratch.best.take_sorted_into(inout scratch.candidates)
+    } else {
+      scratch.best.drain_into(inout scratch.candidates)
+    }
     if nodes < rows {
-      var best: BinaryHeap[U64] = BinaryHeap.with_capacity(count, true)
-      let cutoff = unpack_score(hits[0usize]) - CLUSTER_GAP
-      for j in 0usize..hits.len() {
-        let position = if ordered { j } else { hits.len() - 1usize - j }
-        let key = hits[position]
-        if required != 0usize && best.len() >= required && unpack_score(key) < cutoff { break }
-        self.leaves[row_id(key)].gather(q, key, count, inout best)
+      scratch.leaf_best.reset()
+      scratch.leaf_best.reserve(count)
+      let cutoff = unpack_score(scratch.candidates[0usize]) - CLUSTER_GAP
+      let n_cands = scratch.candidates.len()
+      for j in 0usize..n_cands {
+        let position = if ordered { j } else { n_cands - 1usize - j }
+        let key = scratch.candidates[position]
+        if required != 0usize && scratch.leaf_best.len() >= required && unpack_score(key) < cutoff { break }
+        self.leaves[row_id(key)].gather(q, key, count, inout scratch.leaf_best)
       }
-      hits = best.take_sorted()
+      scratch.leaf_best.take_sorted_into(inout scratch.candidates)
     }
     var result: List[Hit] = List.with_capacity(count)
     for i in 0usize..count {
-      let item = hits[i]
+      let item = scratch.candidates[i]
       result.push(Hit(row: row_id(item), score: to_f64(unpack_score(item))))
     }
     result

@@ -7,9 +7,9 @@ use sfd.index (tracked)
 use std.io (println, eprintln, BufWriter)
 use std.proc (exit)
 use std.fs (read_bounded, is_file, exists, read_link)
-use std.path (dirname, normalize, basename)
+use std.path (dirname, normalize)
 use std.thread (Thread, SyncChannel, cpu_count)
-use std.rt (to_int, to_usize)
+use std.rt (to_int, to_usize, to_u64)
 use std.regex (Regex, RegexMatcher)
 use walk (Glob, Walker, Entry, entries, child, parse_size, target_info, info, fast_paths, fast_paths_parallel)
 use std.datetime (DateTime, parse_rfc3339_utc)
@@ -85,6 +85,8 @@ struct Rule {
   pattern: Glob
   directory: Bool
   negated: Bool
+  fast_kind: Int
+  fast_lit: String
 }
 
 @cfg(target_os = "macos")
@@ -113,16 +115,108 @@ const FAST_PARALLEL_DEFAULT: Bool = true
 @cfg(not(target_os = "linux"))
 const FAST_PARALLEL_DEFAULT: Bool = false
 
+struct FastIgnore {
+  enabled: Bool
+  exact_any_mask: U64
+  exact_dir_mask: U64
+  ext_last_mask: U64
+  exact_any: List[String]
+  exact_dirs: List[String]
+  ext_any: List[String]
+  fallback: List[Rule]
+}
+
+fn empty_fast_ignore() -> FastIgnore {
+  FastIgnore(
+    enabled: false,
+    exact_any_mask: 0u64,
+    exact_dir_mask: 0u64,
+    ext_last_mask: 0u64,
+    exact_any: List.empty(),
+    exact_dirs: List.empty(),
+    ext_any: List.empty(),
+    fallback: List.empty()
+  )
+}
+
+@inline(always)
+fn byte_bit(b: U8) -> U64 {
+  1u64 << to_u64(b & 63u8)
+}
+
+fn build_fast_ignore(ref active_rules: List[Rule], has_negated: Bool) -> FastIgnore {
+  var fi = empty_fast_ignore()
+  if has_negated || active_rules.is_empty() { return fi }
+  fi.enabled = true
+  for rule in active_rules {
+    if rule.prefix.is_empty() && rule.fast_kind == 1 && !rule.fast_lit.is_empty() {
+      let bit = byte_bit(rule.fast_lit.byte_at(0usize))
+      if rule.directory {
+        (inout fi.exact_dirs).push(rule.fast_lit)
+        fi.exact_dir_mask = fi.exact_dir_mask | bit
+      } else {
+        (inout fi.exact_any).push(rule.fast_lit)
+        fi.exact_any_mask = fi.exact_any_mask | bit
+      }
+    } else if rule.prefix.is_empty() && !rule.directory && rule.fast_kind == 2 && !rule.fast_lit.is_empty() {
+      let last_b = rule.fast_lit.byte_at(rule.fast_lit.len() - 1usize)
+      (inout fi.ext_any).push(rule.fast_lit)
+      fi.ext_last_mask = fi.ext_last_mask | byte_bit(last_b)
+    } else {
+      (inout fi.fallback).push(rule)
+    }
+  }
+  fi
+}
+
+@inline(always)
+fn is_ignored_fast(ref fi: FastIgnore, ref name: String, dir: Bool) -> Bool {
+  let n = name.len()
+  if n > 0usize {
+    let first_bit = byte_bit(name.byte_at(0usize))
+    if (fi.exact_any_mask & first_bit) != 0u64 {
+      var i = 0usize
+      let m = fi.exact_any.len()
+      while i < m {
+        if name == fi.exact_any[i] { return true }
+        i += 1usize
+      }
+    }
+    if dir && (fi.exact_dir_mask & first_bit) != 0u64 {
+      var i = 0usize
+      let m = fi.exact_dirs.len()
+      while i < m {
+        if name == fi.exact_dirs[i] { return true }
+        i += 1usize
+      }
+    }
+    let last_bit = byte_bit(name.byte_at(n - 1usize))
+    if (fi.ext_last_mask & last_bit) != 0u64 {
+      var i = 0usize
+      let m = fi.ext_any.len()
+      while i < m {
+        if name.ends_with(fi.ext_any[i]) { return true }
+        i += 1usize
+      }
+    }
+  }
+  if fi.fallback.is_empty() { return false }
+  is_ignored(fi.fallback, name, dir, false)
+}
+
 struct Job {
   path: String
   rules: List[Rule]
   depth: Int
   git: Bool
+  fast_ign: FastIgnore
+  rules_all_by_name: Bool
 }
 
 struct Batch {
   jobs: List[Job]
   output: String
+  out_bytes: Bytes
   error: String
 }
 
@@ -313,6 +407,24 @@ fn parse_options(inout roots: List[String]) io -> Options {
   if smart { o.fold = o.pattern == o.pattern.to_lower() }
   if o.fold { o.pattern = o.pattern.to_lower() }
   if use_glob { o.glob = Option.some(Glob.new(o.pattern)) }
+  // Pure literal patterns with zero regex metacharacters match identically via
+  // substring search, unlocking fixed-string and streaming fast paths.
+  if !o.fixed && !use_glob && !o.pattern.is_empty() {
+    var is_lit = true
+    let plen = o.pattern.len()
+    var pi = 0usize
+    while pi < plen {
+      let b = o.pattern.byte_at(pi)
+      if b == 46u8 || b == 42u8 || b == 43u8 || b == 63u8 || b == 91u8 || b == 93u8
+        || b == 40u8 || b == 41u8 || b == 123u8 || b == 125u8 || b == 124u8
+        || b == 94u8 || b == 36u8 || b == 92u8 {
+        is_lit = false
+        break
+      }
+      pi += 1usize
+    }
+    if is_lit { o.fixed = true }
+  }
   if o.command.is_empty() {
     var want_color = color == "always"
     if color == "auto" && isatty(1i32) {
@@ -357,6 +469,83 @@ fn strip_trailing_unescaped_spaces(s: String) -> String {
   raw
 }
 
+fn has_ascii_upper(ref s: String) -> Bool {
+  for i in 0usize..s.len() {
+    let b = s.byte_at(i)
+    if b >= 65u8 && b <= 90u8 { return true }
+  }
+  false
+}
+
+fn ends_with_ascii_ci(ref name: String, ref lower_ext: String) -> Bool {
+  let n = name.len()
+  let m = lower_ext.len()
+  if n <= m { return false }
+  let off = n - m
+  var i = 0usize
+  while i < m {
+    var b = name.byte_at(off + i)
+    if b >= 65u8 && b <= 90u8 { b += 32u8 }
+    if b != lower_ext.byte_at(i) { return false }
+    i += 1usize
+  }
+  true
+}
+
+@inline(always)
+fn rule_hits(ref rule: Rule, ref name: String) -> Bool {
+  if rule.prefix.is_empty() {
+    if rule.fast_kind == 1 { return name == rule.fast_lit }
+    if rule.fast_kind == 2 { return name.ends_with(rule.fast_lit) }
+    if rule.fast_kind == 3 { return name.starts_with(rule.fast_lit) }
+    return rule.pattern.matches(name)
+  }
+  rule.pattern.matches(rule.prefix + name)
+}
+
+fn classify_fast_glob(ref pattern: String) -> (Int, String) {
+  let n = pattern.len()
+  if n == 0usize { return (1, "") }
+  var stars = 0usize
+  var star_pos = 0usize
+  var i = 0usize
+  while i < n {
+    let b = pattern.byte_at(i)
+    if b == 63u8 || b == 91u8 || b == 93u8 || b == 92u8 {
+      return (0, "")
+    }
+    if b == 42u8 {
+      stars += 1usize
+      star_pos = i
+      if stars > 1usize { return (0, "") }
+    }
+    i += 1usize
+  }
+  if stars == 0usize { return (1, pattern) }
+  if star_pos == 0usize { return (2, pattern.slice(1usize, n)) }
+  if star_pos + 1usize == n { return (3, pattern.slice(0usize, n - 1usize)) }
+  (0, "")
+}
+
+fn check_rule(ref rule: Rule, ref name: String, dir: Bool, skip: Bool) -> Bool {
+  if skip != rule.negated { return skip }
+  if rule.directory && !dir { return skip }
+  if rule_hits(rule, name) { return !rule.negated }
+  skip
+}
+
+fn is_ignored(ref active_rules: List[Rule], ref name: String, dir: Bool, has_negated: Bool) -> Bool {
+  var skip = false
+  var i = 0usize
+  let n = active_rules.len()
+  while i < n {
+    skip = check_rule(active_rules[i], name, dir, skip)
+    if skip && !has_negated { return true }
+    i += 1usize
+  }
+  skip
+}
+
 fn rules_for(path: String, base: String, inout rules: List[Rule]) io -> Unit {
   if !is_file(path) { return }
   let text = read_bounded(path, 1048576usize) else ""
@@ -381,13 +570,15 @@ fn rules_for(path: String, base: String, inout rules: List[Rule]) io -> Unit {
       let by_name = !p.contains("/")
       let pattern = p.strip_prefix("/") else p
       let direct = !by_name && !pattern.contains("/") && !pattern.contains("**")
-      (inout rules).push(Rule(prefix: prefix, by_name: by_name, direct: direct, absolute: rooted,
-        pattern: Glob.new(pattern), directory: dir, negated: neg))
+      let rule_prefix = if by_name { "" } else { prefix }
+      let (fkind, flit) = classify_fast_glob(pattern)
+      (inout rules).push(Rule(prefix: rule_prefix, by_name: by_name, direct: direct, absolute: rooted,
+        pattern: Glob.new(pattern), directory: dir, negated: neg, fast_kind: fkind, fast_lit: flit))
     }
   }
 }
 
-fn matches(ref o: Options, ref e: Entry, ref path: String, inout re: RegexMatcher) io -> Bool {
+fn matches(ref o: Options, ref e: Entry, ref path: String, ref abs_prefix: String, inout re: RegexMatcher) io -> Bool {
   if e.mtime < o.after || e.mtime > o.before { return false }
   if !o.sizes.is_empty() {
     let file = if e.kind == 10u8 { target_info(path) } else { e }
@@ -403,16 +594,17 @@ fn matches(ref o: Options, ref e: Entry, ref path: String, inout re: RegexMatche
   }
   if o.executable && (e.kind != 8u8 || !e.executable) { return false }
   if !o.extensions.is_empty() {
-    let name = e.name.to_lower()
     var ok = false
     for ext in o.extensions {
-      if name.ends_with(ext) && name.len() > ext.len() { ok = true }
+      if ends_with_ascii_ci(e.name, ext) { ok = true; break }
     }
     if !ok { return false }
   }
   if !o.pattern.is_empty() {
-    var value = if o.full { absolute(o.cwd, path) } else { e.name }
-    if o.fold { value = value.to_lower() }
+    var value = if o.full {
+      if abs_prefix.is_empty() { absolute(o.cwd, path) } else { abs_prefix + e.name }
+    } else { e.name }
+    if o.fold && has_ascii_upper(value) { value = value.to_lower() }
     if let glob = o.glob { if !glob.matches(value) { return false } }
     else if o.fixed { if !value.contains(o.pattern) { return false } }
     else if !(inout re).is_match(value) { return false }
@@ -429,42 +621,63 @@ fn matches(ref o: Options, ref e: Entry, ref path: String, inout re: RegexMatche
   true
 }
 
-// Highlight only the visible part of the match. A full-path query can
-// match the current directory prefix which is omitted in relative output.
-fn highlight(ref o: Options, ref regex: Regex, path: String, name: String) -> String {
+// Highlight only the visible part of the match directly into `out_buf`.
+// A full-path query can match the current directory prefix which is omitted in relative output.
+fn append_highlight(ref o: Options, ref regex: Regex, ref path: String, ref name: String, inout out_buf: Bytes) -> Unit {
   let original = if o.full { absolute(o.cwd, path) } else { name }
-  let value = if o.fold { original.to_lower() } else { original }
+  let value = if o.fold && has_ascii_upper(original) { original.to_lower() } else { original }
   var start = 0usize
   var end = value.len()
   if o.glob.is_none() {
     if o.fixed {
-      let found = value.index_of(o.pattern) else { return path }
+      let found = value.index_of(o.pattern) else {
+        (inout out_buf).extend(path)
+        return
+      }
       start = found
       end = start + o.pattern.len()
     } else {
-      let span = regex.find(value) else { return path }
+      let span = regex.find(value) else {
+        (inout out_buf).extend(path)
+        return
+      }
       start = span.start
       end = span.end
     }
   }
   if original.len() > path.len() {
-    if !original.ends_with(path) { return path }
+    if !original.ends_with(path) {
+      (inout out_buf).extend(path)
+      return
+    }
     let skip = original.len() - path.len()
-    if end <= skip { return path }
+    if end <= skip {
+      (inout out_buf).extend(path)
+      return
+    }
     if start > skip { start -= skip } else { start = 0usize }
     end -= skip
   } else {
-    if !path.ends_with(original) { return path }
+    if !path.ends_with(original) {
+      (inout out_buf).extend(path)
+      return
+    }
     let prefix = path.len() - original.len()
     start += prefix
     end += prefix
   }
-  if end <= start { return path }
-  let esc = String.from_byte(27u8)
-  path.slice(0usize, start) + esc + "[1;32m" + path.slice(start, end) + esc + "[0m" + path.slice(end, path.len())
+  if end <= start {
+    (inout out_buf).extend(path)
+    return
+  }
+  if start > 0usize { (inout out_buf).extend(path.slice(0usize, start)) }
+  (inout out_buf).extend("\x1b[1;32m")
+  (inout out_buf).extend(path.slice(start, end))
+  (inout out_buf).extend("\x1b[0m")
+  if end < path.len() { (inout out_buf).extend(path.slice(end, path.len())) }
 }
 
-fn ls_color_code(ref o: Options, e: Entry) -> String {
+fn ls_color_code(ref o: Options, ref e: Entry) -> String {
   if e.kind == 4u8 { return o.ls_types.get("di").unwrap_or("") }
   if e.kind == 10u8 { return o.ls_types.get("ln").unwrap_or("") }
   if e.kind == 1u8 { return o.ls_types.get("pi").unwrap_or("") }
@@ -474,74 +687,128 @@ fn ls_color_code(ref o: Options, e: Entry) -> String {
   if e.kind == 8u8 && e.executable {
     if let ex = o.ls_types.get("ex") { return ex }
   }
-  let lower = e.name.to_lower()
-  var k = lower.len()
-  while k > 0usize {
-    k -= 1usize
-    if lower.byte_at(k) == 46u8 {
-      let ext = lower.slice(k, lower.len())
-      if let ec = o.ls_exts.get(ext) { return ec }
-      break
+  if !o.ls_exts.is_empty() {
+    let n = e.name.len()
+    var k = n
+    while k > 0usize {
+      k -= 1usize
+      if e.name.byte_at(k) == 46u8 {
+        var ext = e.name.slice(k, n)
+        if has_ascii_upper(ext) { ext = ext.to_lower() }
+        if let ec = o.ls_exts.get(ext) { return ec }
+        break
+      }
     }
   }
   o.ls_types.get("fi").unwrap_or("")
 }
 
-fn colorize(ref o: Options, ref regex: Regex, e: Entry, path: String) -> String {
-  if !o.pattern.is_empty() { return highlight(o, regex, path, e.name) }
+fn append_colorized(ref o: Options, ref regex: Regex, ref e: Entry, ref path: String, inout out_buf: Bytes) -> Unit {
+  if !o.pattern.is_empty() {
+    append_highlight(o, regex, path, e.name, inout out_buf)
+    return
+  }
   let code = ls_color_code(o, e)
-  if code.is_empty() { return path }
-  let esc = String.from_byte(27u8)
-  esc + "[" + code + "m" + path + esc + "[0m"
+  if code.is_empty() {
+    (inout out_buf).extend(path)
+    return
+  }
+  (inout out_buf).extend("\x1b[")
+  (inout out_buf).extend(code)
+  (inout out_buf).push(109u8)
+  (inout out_buf).extend(path)
+  (inout out_buf).extend("\x1b[0m")
 }
 
 fn indexed(ref o: Options, base: String, inout re: RegexMatcher, ref regex: Regex) io -> Batch {
-  var batch = Batch(jobs: List.empty(), output: "", error: "")
-  var lines: List[String] = List.empty()
+  var batch = Batch(jobs: List.empty(), output: "", out_bytes: Bytes.empty(), error: "")
+  var out_buf = Bytes.empty()
+  let path_prefix = child(base, "")
+  let has_exclude = !o.exclude.is_empty()
+  let end_byte = o.end.byte_at(0usize)
+  let need_bname = !o.pattern.is_empty() || !o.extensions.is_empty() || o.color
+  let trivial_match = o.pattern.is_empty() && o.extensions.is_empty() && o.kinds.is_empty() && !o.stat && !o.empty && o.sizes.is_empty() && !o.executable
   match tracked(absolute(o.cwd, base)) {
     .err(msg) { batch.error = msg }
     .ok(items) {
+      out_buf.reserve(items.len() * (path_prefix.len() + 24usize))
       for item in items {
-        let parts = item.name.split("/")
-        let depth = to_int(parts.len())
-        if depth < o.min || depth > o.max { continue }
+        let name = item.name
+        let nlen = name.len()
+        // Scan path components once without allocating a split() list.
+        var depth = 1
         var skip = false
-        for part in parts {
-          if !o.hidden && part.starts_with(".") { skip = true }
-          for p in o.exclude { if p.glob.matches(part) { skip = true } }
+        var seg_start = 0usize
+        var last_slash = nlen
+        var i = 0usize
+        while i <= nlen {
+          if i == nlen || name.byte_at(i) == 47u8 {
+            if i < nlen {
+              depth += 1
+              last_slash = i
+            }
+            if !o.hidden && seg_start < i && name.byte_at(seg_start) == 46u8 {
+              skip = true
+              break
+            }
+            if has_exclude {
+              let part = name.slice(seg_start, i)
+              for p in o.exclude { if p.glob.matches(part) { skip = true; break } }
+              if skip { break }
+            }
+            seg_start = i + 1usize
+          }
+          i += 1usize
         }
-        if skip { continue }
-        let path = child(base, item.name)
-        var e = Entry(name: basename(path), kind: item.kind, executable: item.executable,
+        if skip || depth < o.min || depth > o.max { continue }
+        if trivial_match && !o.color {
+          if !path_prefix.is_empty() { (inout out_buf).extend(path_prefix) }
+          (inout out_buf).extend(name)
+          (inout out_buf).push(end_byte)
+          continue
+        }
+        let bname = if need_bname && last_slash < nlen { name.slice(last_slash + 1usize, nlen) } else { name }
+        var e = Entry(name: bname, kind: item.kind, executable: item.executable,
           size: 0u64, disk: 0u64, dev: 0u64, mtime: 0, ino: 0u64, links: 0u32)
+        var path = ""
+        if o.stat || o.full || o.empty || !o.sizes.is_empty() {
+          path = if path_prefix.is_empty() { name } else { path_prefix + name }
+        }
         if o.stat {
           let file = info(path)
           if file.kind == 0u8 { continue }
           e.mtime = file.mtime
           e.size = file.size
         }
-        if matches(o, e, path, inout re) {
-          let label = if o.color { colorize(o, regex, e, path) } else { path }
-          (inout lines).push(label + o.end)
+        if trivial_match || matches(o, e, path, "", inout re) {
+          if !o.color {
+            if !path_prefix.is_empty() { (inout out_buf).extend(path_prefix) }
+            (inout out_buf).extend(name)
+          } else {
+            if path.is_empty() { path = if path_prefix.is_empty() { name } else { path_prefix + name } }
+            append_colorized(o, regex, e, path, inout out_buf)
+          }
+          (inout out_buf).push(end_byte)
         }
       }
     }
   }
-  batch.output = lines.join("")
+  batch.out_bytes = out_buf
   batch
 }
 
 fn scan(inout walker: Walker, ref o: Options, job: Job, inout re: RegexMatcher, ref regex: Regex) io -> Batch {
-  var batch = Batch(jobs: List.empty(), output: "", error: "")
+  var batch = Batch(jobs: List.empty(), output: "", out_bytes: Bytes.empty(), error: "")
   if o.tracked { return indexed(o, job.path, inout re, regex) }
   let base = if job.path.is_empty() { "." } else { job.path }
+  let path_prefix = child(job.path, "")
   var items: List[Entry] = List.empty()
   let depth = job.depth + 1
   var packed = false
   if !o.color && job.rules.is_empty() && o.exclude.is_empty() && o.extensions.len() <= 1usize && (o.pattern.is_empty() || (o.fixed && o.glob.is_none() && !o.full)) && !o.stat && depth >= o.min && depth <= o.max && (o.kinds.is_empty() || o.kinds == "f" || o.kinds == "l" || o.kinds == "d") {
     let kind = if o.kinds == "f" { 8u8 } else if o.kinds == "l" { 10u8 } else if o.kinds == "d" { 4u8 } else { 0u8 }
     let ext = if o.extensions.is_empty() { "" } else { o.extensions[0] }
-    match (inout walker).matching_paths(base, child(job.path, ""), ext, o.end.byte_at(0usize), kind, o.hidden, o.ignore, o.pattern, o.fold) {
+    match (inout walker).matching_paths(base, path_prefix, ext, o.end.byte_at(0usize), kind, o.hidden, o.ignore, o.pattern, o.fold) {
       .ok(listing) {
         if !listing.retry {
           items = listing.items
@@ -566,52 +833,148 @@ fn scan(inout walker: Walker, ref o: Options, job: Job, inout re: RegexMatcher, 
   }
   var rules = job.rules
   var git = job.git
+  var rules_changed = false
   if o.ignore {
     var has_gitignore = false
     var has_ignore = false
     var has_fdignore = false
     for e in items {
-      if e.name == ".git" { git = true }
-      if e.name == ".gitignore" { has_gitignore = true }
-      if e.name == ".ignore" { has_ignore = true }
-      if e.name == ".fdignore" { has_fdignore = true }
+      if e.name.len() >= 4usize && e.name.byte_at(0usize) == 46u8 {
+        if e.name == ".git" { git = true }
+        else if e.name == ".gitignore" { has_gitignore = true }
+        else if e.name == ".ignore" { has_ignore = true }
+        else if e.name == ".fdignore" { has_fdignore = true }
+      }
     }
+    let before_len = rules.len()
     if git && has_gitignore { rules_for(child(base, ".gitignore"), job.path, inout rules) }
     if has_ignore { rules_for(child(base, ".ignore"), job.path, inout rules) }
     if has_fdignore { rules_for(child(base, ".fdignore"), job.path, inout rules) }
+    rules_changed = rules.len() != before_len
   }
-  let active_rules = bind_rules(o.cwd, job.path, rules)
-  var lines: List[String] = List.empty()
+  var all_by_name = job.rules_all_by_name
+  if rules_changed {
+    all_by_name = true
+    for r in rules {
+      if !r.by_name { all_by_name = false; break }
+    }
+  }
+  let reuse_fast = !rules_changed && all_by_name && job.fast_ign.enabled
+  var active_rules: List[Rule] = List.empty()
+  var has_rules = !rules.is_empty()
+  var has_negated = false
+  var fast_ign = job.fast_ign
+  if has_rules && !reuse_fast {
+    active_rules = bind_rules(o.cwd, job.path, rules)
+    has_rules = !active_rules.is_empty()
+    if has_rules {
+      var ri = 0usize
+      while ri < active_rules.len() {
+        if active_rules[ri].negated { has_negated = true; break }
+        ri += 1usize
+      }
+      fast_ign = build_fast_ignore(active_rules, has_negated)
+    } else {
+      fast_ign = empty_fast_ignore()
+    }
+  }
+  let child_fast_ign = if all_by_name { fast_ign } else { empty_fast_ignore() }
+  let abs_prefix = if o.full && !o.pattern.is_empty() { child(absolute(o.cwd, job.path), "") } else { "" }
+  let in_depth = depth >= o.min && depth <= o.max
+  let has_exclude = !o.exclude.is_empty()
+  let end_byte = o.end.byte_at(0usize)
+  let trivial_match = o.pattern.is_empty() && o.extensions.is_empty() && o.kinds.is_empty() && !o.stat && !o.empty && o.sizes.is_empty() && !o.executable
+  let need_match_path = o.stat || o.empty || !o.sizes.is_empty()
+  let has_exts = !o.extensions.is_empty()
+  let has_kinds = !o.kinds.is_empty()
+  let precheck_pat = !o.pattern.is_empty() && !o.full && o.glob.is_none()
+  let types_tbl = "?pc?d?b?f?l?s???"
+  var out_buf = Bytes.empty()
   for e in items {
-    if !o.hidden && e.name.starts_with(".") { continue }
+    if !o.hidden && e.name.len() > 0usize && e.name.byte_at(0usize) == 46u8 { continue }
     let dir = e.kind == 4u8
-    let path = child(job.path, e.name)
     if e.kind == 0u8 {
+      let path = if path_prefix.is_empty() { e.name } else { path_prefix + e.name }
       batch.error = "cannot inspect " + path
       continue
     }
-    var skip = false
-    for rule in active_rules {
-      if rule.directory && !dir { continue }
-      let hit = if rule.prefix.is_empty() { rule.pattern.matches(e.name) }
-        else { rule.pattern.matches(rule.prefix + e.name) }
-      if hit { skip = !rule.negated }
+    // Non-directory entries never spawn child jobs: cheaply reject by depth,
+    // type, extension, or filename pattern before ignore/exclude checks.
+    var pat_checked = false
+    if !dir {
+      if !in_depth { continue }
+      if has_kinds {
+        let k = to_usize(e.kind)
+        if k >= types_tbl.len() || o.kinds.find_byte(types_tbl.byte_at(k), 0usize).is_none() { continue }
+      }
+      if has_exts {
+        var ext_ok = false
+        for ext in o.extensions {
+          if ends_with_ascii_ci(e.name, ext) { ext_ok = true; break }
+        }
+        if !ext_ok { continue }
+      }
+      if precheck_pat {
+        let val = if o.fold && has_ascii_upper(e.name) { e.name.to_lower() } else { e.name }
+        if o.fixed {
+          if !val.contains(o.pattern) { continue }
+        } else {
+          if !(inout re).is_match(val) { continue }
+        }
+        pat_checked = true
+      }
     }
-    for p in o.exclude {
-      if p.glob.matches(e.name) || (p.path && p.glob.matches(path)) { skip = true }
+    if has_rules {
+      if fast_ign.enabled {
+        if is_ignored_fast(fast_ign, e.name, dir) { continue }
+      } else {
+        if is_ignored(active_rules, e.name, dir, has_negated) { continue }
+      }
     }
-    if skip { continue }
+    var path = ""
+    if has_exclude {
+      var skip = false
+      for p in o.exclude {
+        if p.glob.matches(e.name) { skip = true; break }
+        if p.path {
+          if path.is_empty() { path = if path_prefix.is_empty() { e.name } else { path_prefix + e.name } }
+          if p.glob.matches(path) { skip = true; break }
+        }
+      }
+      if skip { continue }
+    }
     if dir && depth < o.max {
+      if path.is_empty() { path = if path_prefix.is_empty() { e.name } else { path_prefix + e.name } }
       if depth >= 256 { batch.error = "depth limit at " + path }
-      else { (inout batch.jobs).push(Job(path: path, rules: rules, depth: depth, git: git)) }
+      else { (inout batch.jobs).push(Job(path: path, rules: rules, depth: depth, git: git, fast_ign: child_fast_ign, rules_all_by_name: all_by_name)) }
     }
-    if depth >= o.min && depth <= o.max && matches(o, e, path, inout re) {
-      let ending = if dir { "/" + o.end } else { o.end }
-      let label = if o.color { colorize(o, regex, e, path) } else { path }
-      (inout lines).push(label + ending)
+    if in_depth {
+      if !trivial_match {
+        // If we already verified kind, ext, and pattern for a non-dir entry and
+        // no stat/size/empty/executable filter is active, skip redundant matches().
+        let already_matched = pat_checked && !o.stat && !o.empty && o.sizes.is_empty() && !o.executable
+        if !already_matched {
+          if path.is_empty() && need_match_path {
+            path = if path_prefix.is_empty() { e.name } else { path_prefix + e.name }
+          }
+          if !matches(o, e, path, abs_prefix, inout re) { continue }
+        }
+      }
+      if out_buf.len() == 0usize {
+        (inout out_buf).reserve(items.len() * (path_prefix.len() + 20usize))
+      }
+      if !o.color {
+        if !path_prefix.is_empty() { (inout out_buf).extend(path_prefix) }
+        (inout out_buf).extend(e.name)
+      } else {
+        if path.is_empty() { path = if path_prefix.is_empty() { e.name } else { path_prefix + e.name } }
+        append_colorized(o, regex, e, path, inout out_buf)
+      }
+      if dir { (inout out_buf).push(47u8) }
+      (inout out_buf).push(end_byte)
     }
   }
-  if !lines.is_empty() { batch.output = batch.output + lines.join("") }
+  batch.out_bytes = out_buf
   batch
 }
 
@@ -732,9 +1095,16 @@ fn main() io -> Unit {
     var probe = roots[0]
     while probe.len() > 1usize && probe.ends_with("/") { probe = probe.slice(0usize, probe.len() - 1usize) }
     let probe_base = if probe.is_empty() { "." } else { probe }
-    let resolved_probe = absolute(o.cwd, probe_base)
-    let groot = git_root_dir(resolved_probe)
-    fast_ignore_ok = groot.is_empty() || !ancestor_rules_exist(resolved_probe, groot)
+    let has_root_ignore = exists(child(probe_base, ".gitignore"))
+      || exists(child(probe_base, ".ignore"))
+      || exists(child(probe_base, ".fdignore"))
+    if has_root_ignore {
+      fast_ignore_ok = false
+    } else {
+      let resolved_probe = absolute(o.cwd, probe_base)
+      let groot = git_root_dir(resolved_probe)
+      fast_ignore_ok = groot.is_empty() || !ancestor_rules_exist(resolved_probe, groot)
+    }
   }
   if FAST_STREAM && fast_ignore_ok && (o.threads == 1 || o.threads > 1 || (o.threads == 0 && (FAST_DEFAULT || FAST_PARALLEL_DEFAULT))) && roots.len() == 1usize && !o.tracked && !o.color && !o.stat && !o.full && !o.absolute && o.glob.is_none() && o.command.is_empty() && o.exclude.is_empty() && o.extensions.len() <= 1usize && (o.pattern.is_empty() || o.fixed) && (o.kinds.is_empty() || o.kinds == "f" || o.kinds == "l") && o.min >= 1 && o.max >= 1 {
     var path = roots[0]
@@ -786,9 +1156,13 @@ fn main() io -> Unit {
       git = !groot.is_empty()
       if git { load_ancestor_rules(resolved, groot, inout init_rules) }
     }
-    (inout pending).push(Job(path: path, depth: 0, rules: init_rules, git: git))
+    var init_all_by_name = true
+    for r in init_rules {
+      if !r.by_name { init_all_by_name = false; break }
+    }
+    (inout pending).push(Job(path: path, depth: 0, rules: init_rules, git: git, fast_ign: empty_fast_ignore(), rules_all_by_name: init_all_by_name))
   }
-  var out = BufWriter.new(1)
+  var out = BufWriter.with_capacity(1, 65536usize)
   var failed = false
   var walker = Walker.new()
   var re = regex.matcher() else die("matcher failed")
@@ -803,9 +1177,15 @@ fn main() io -> Unit {
         eprintln("sfd: " + batch.error)
         failed = true
       }
-      if o.command.is_empty() { (inout out).write(batch.output) else die("write failed") }
-      else {
-        for name in batch.output.split("\0") {
+      if o.command.is_empty() {
+        if !batch.output.is_empty() { (inout out).write(batch.output) else die("write failed") }
+        if batch.out_bytes.len() > 0usize { (inout out).write_bytes(batch.out_bytes) else die("write failed") }
+      } else {
+        let raw = if batch.out_bytes.len() > 0usize {
+          if batch.output.is_empty() { batch.out_bytes.as_string() }
+          else { batch.output + batch.out_bytes.as_string() }
+        } else { batch.output }
+        for name in raw.split("\0") {
           if name.is_empty() { continue }
           let path = if name.ends_with("/") { name.slice(0usize, name.len() - 1usize) } else { name }
           (inout selected).push(path)
@@ -827,7 +1207,8 @@ fn main() io -> Unit {
       eprintln("sfd: " + batch.error)
       failed = true
     }
-    (inout out).write(batch.output) else die("write failed")
+    if !batch.output.is_empty() { (inout out).write(batch.output) else die("write failed") }
+    if batch.out_bytes.len() > 0usize { (inout out).write_bytes(batch.out_bytes) else die("write failed") }
     pending = batch.jobs
   }
   if pending.is_empty() { return finish(inout out, failed) }
@@ -873,7 +1254,8 @@ fn main() io -> Unit {
             eprintln("sfd: " + batch.error)
             failed = true
           }
-          (inout out).write(batch.output) else die("write failed")
+          if !batch.output.is_empty() { (inout out).write(batch.output) else die("write failed") }
+          if batch.out_bytes.len() > 0usize { (inout out).write_bytes(batch.out_bytes) else die("write failed") }
         }
       }
       .none { die("worker stopped") }
@@ -893,6 +1275,11 @@ fn finish(inout out: BufWriter, failed: Bool) io {
 // entries in this directory, retaining the original rules for descendants.
 fn bind_rules(ref cwd: String, ref path: String, ref rules: List[Rule]) -> List[Rule] {
   if rules.is_empty() { return rules }
+  var all_by_name = true
+  for rule in rules {
+    if !rule.by_name { all_by_name = false; break }
+  }
+  if all_by_name { return rules }
   var bound: List[Rule] = List.with_capacity(rules.len())
   let relative = child(path, "")
   var rooted = ""

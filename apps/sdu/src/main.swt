@@ -3,14 +3,15 @@ module sdu.main
 use std.env (args)
 use std.os (isatty)
 use sdu.view (Row, human, ordered, keep_best, browse)
-use sdu.snapshot (Snapshot, snapshot, encode_item, save)
+use sdu.snapshot (Snapshot, snapshot, begin_export, append_item, save_builder)
 use std.io (println, eprintln, BufWriter)
 use std.fs (is_file, read_bounded)
-use std.path (basename, extension, normalize)
+use std.path (basename, normalize)
 use std.rt (to_usize, to_int)
 use std.proc (exit)
+use std.strings (Builder)
 use std.thread (Thread, SyncChannel, cpu_count)
-use walk (Walker, Entry, child, entries, info, Glob, parse_size, logical_summary, linux_subtree, linux_parallel_totals, linux_du_scan)
+use walk (Walker, Entry, child, info, Glob, parse_size, logical_summary, linux_subtree, linux_parallel_totals, linux_du_scan)
 
 // Keep the default bulk-metadata queue bounded to 3 on Darwin to avoid
 // XNU APFS lock contention on 4+ concurrent metadata readers. Explicit
@@ -58,8 +59,27 @@ struct FileId {
   ino: U64
 }
 
+struct DirPrefetch {
+  ok: Bool
+  items: List[Entry]
+  error: String
+}
+
+struct PrefetchJob {
+  path: String
+  dev: U64
+  depth: Int
+}
+
+struct PrefetchItem {
+  path: String
+  ok: Bool
+  items: List[Entry]
+  error: String
+}
+
 struct Scan {
-  parts: List[String]
+  export_buf: Builder
   rows: List[Row]
   row_count: USize
   extensions: Map[String, Row]
@@ -77,7 +97,7 @@ struct Scan {
 }
 
 fn new_scan() -> Scan {
-  Scan(parts: List.empty(), rows: List.empty(), row_count: 0usize, extensions: Map.empty(), seen: Set.empty(), seen_dirs: Set.empty(),
+  Scan(export_buf: Builder.new(), rows: List.empty(), row_count: 0usize, extensions: Map.empty(), seen: Set.empty(), seen_dirs: Set.empty(),
     disk: 0u64, apparent: 0u64, failed: false, files: 0u64, dirs: 0u64, links: 0u64,
     deduped_links: 0u64, deduped_disk: 0u64, deduped_apparent: 0u64)
 }
@@ -105,12 +125,14 @@ struct Batch {
   error: String
 }
 
+@inline(always)
 fn size(ref e: Entry, apparent: Bool) -> U64 {
   if !apparent { return e.disk }
   if e.kind == 4u8 { return 0u64 }
   e.size
 }
 
+@inline(always)
 fn sum_bytes(a: U64, b: U64) io -> U64 {
   if b > U64.max - a { die("byte total exceeds U64") }
   a + b
@@ -124,6 +146,17 @@ fn size_text(total: U64, ref o: Options) -> String {
 
 fn print_size(path: String, total: U64, ref o: Options) io -> Unit {
   println("{size_text(total, o)}\t{path}")
+}
+
+fn write_size_line(inout out: BufWriter, path: String, total: U64, ref o: Options) io -> Unit {
+  if o.human {
+    (inout out).write(human(total)) else die("write failed")
+  } else {
+    let units = if total == 0u64 { 0u64 } else { (total - 1u64) / o.unit + 1u64 }
+    (inout out).write_u64(units) else die("write failed")
+  }
+  (inout out).write("\t") else die("write failed")
+  (inout out).write_line(path) else die("write failed")
 }
 
 fn merge_items(inout result: Batch, ref job: Directory, ref items: List[Entry], device: U64, ref o: Options) io -> Unit {
@@ -225,6 +258,17 @@ fn merge_batch(ref batch: Batch, inout pending: List[Directory], inout s: Scan) 
   }
 }
 
+fn resolve_threads(ref o: Options) io -> USize {
+  var want = o.threads
+  if want == 0usize {
+    want = cpu_count()
+    if want > DEFAULT_MAX { want = DEFAULT_MAX }
+  }
+  if want > 32usize { want = 32usize }
+  if want < 1usize { want = 1usize }
+  want
+}
+
 fn summary(path: String, root: Entry, ref o: Options, inout s: Scan) io -> U64 {
   let device = root.dev
   let opts = o
@@ -236,13 +280,7 @@ fn summary(path: String, root: Entry, ref o: Options, inout s: Scan) io -> U64 {
   // Linux parallel subtree reducer: partition the root's subdirectories
   // across workers in walk (no coordinator, no per-subdir path Strings).
   // Option.none falls through to the coordinator below.
-  var want = o.threads
-  if want == 0usize {
-    want = cpu_count()
-    if want > DEFAULT_MAX { want = DEFAULT_MAX }
-  }
-  if want > 32usize { want = 32usize }
-  if want < 1usize { want = 1usize }
+  let want = resolve_threads(o)
   match linux_parallel_totals(path, o.one_fs, device, to_int(want)) {
     .some(sub) {
       s.dirs += sub.dirs + 1u64
@@ -290,13 +328,7 @@ fn summary(path: String, root: Entry, ref o: Options, inout s: Scan) io -> U64 {
   if pending.is_empty() { return if o.apparent { s.apparent } else { s.disk } }
   let jobs: SyncChannel[List[Directory]] = SyncChannel.new(64usize)
   let results: SyncChannel[Batch] = SyncChannel.new(64usize)
-  var limit = o.threads
-  if limit == 0usize {
-    limit = cpu_count()
-    if limit > DEFAULT_MAX { limit = DEFAULT_MAX }
-  }
-  if limit > 32usize { limit = 32usize }
-  if limit < 1usize { limit = 1usize }
+  let limit = want
   var threads: List[Thread] = List.empty()
   // Use the coordinator for single directories, including the root.
   // A broad frontier is split once so workers need fewer queue handoffs.
@@ -341,6 +373,121 @@ fn summary(path: String, root: Entry, ref o: Options, inout s: Scan) io -> U64 {
   if o.apparent { s.apparent } else { s.disk }
 }
 
+// Parallel directory-stat prefetcher for full-metadata traversals (--by-ext,
+// --flat, --tree, -o export, -d N). Workers issue getdents/fstatat in parallel
+// while respecting one_fs/exclude/caches/kernfs; the coordinator then walks the
+// prefetched entries in exact deterministic postorder.
+const PREFETCH_ENTRY_BUDGET: USize = 80000usize
+
+fn prefetch_worker(ref jobs: SyncChannel[PrefetchJob], ref o: Options, ref results: SyncChannel[List[PrefetchItem]]) io -> Int {
+  var walker = Walker.new()
+  var out: List[PrefetchItem] = List.empty()
+  var total_entries = 0usize
+  loop {
+    let seed = jobs.recv() else { break }
+    var queue: List[PrefetchJob] = List.empty()
+    (inout queue).push(seed)
+    while !queue.is_empty() && total_entries < PREFETCH_ENTRY_BUDGET {
+      let job = (inout queue).pop() else { break }
+      match (inout walker).list(job.path, true) {
+        .ok(items) {
+          total_entries += items.len()
+          if job.depth < 256 {
+            for item in items {
+              if item.kind == 4u8 {
+                if o.one_fs && item.dev != job.dev { continue }
+                let name = child(job.path, item.name)
+                if excluded(name, item, o) { continue }
+                (inout queue).push(PrefetchJob(path: name, dev: item.dev, depth: job.depth + 1))
+              }
+            }
+          }
+          (inout out).push(PrefetchItem(path: job.path, ok: true, items: items, error: ""))
+        }
+        .err(msg) {
+          (inout out).push(PrefetchItem(path: job.path, ok: false, items: List.empty(), error: msg))
+        }
+      }
+    }
+  }
+  let _ = results.send(out)
+  0
+}
+
+fn prefetch_tree(root_path: String, root_dev: U64, ref o: Options, inout walker: Walker) io -> Map[String, DirPrefetch] {
+  var cache: Map[String, DirPrefetch] = Map.empty()
+  let want = resolve_threads(o)
+  if want <= 1usize { return cache }
+  var root_items: List[Entry] = List.empty()
+  match (inout walker).list(root_path, true) {
+    .ok(items) {
+      root_items = items
+      (inout cache).set(root_path, DirPrefetch(ok: true, items: items, error: ""))
+    }
+    .err(msg) {
+      (inout cache).set(root_path, DirPrefetch(ok: false, items: List.empty(), error: msg))
+      return cache
+    }
+  }
+  var seeds: List[PrefetchJob] = List.empty()
+  for item in root_items {
+    if item.kind == 4u8 {
+      if o.one_fs && item.dev != root_dev { continue }
+      let name = child(root_path, item.name)
+      if excluded(name, item, o) { continue }
+      (inout seeds).push(PrefetchJob(path: name, dev: item.dev, depth: 1))
+    }
+  }
+  // If root has only a single subdirectory wrapper, expand one more level to expose parallelism.
+  if seeds.len() == 1usize {
+    let only = seeds[0usize]
+    match (inout walker).list(only.path, true) {
+      .ok(sub_items) {
+        (inout cache).set(only.path, DirPrefetch(ok: true, items: sub_items, error: ""))
+        seeds = List.empty()
+        for item in sub_items {
+          if item.kind == 4u8 {
+            if o.one_fs && item.dev != only.dev { continue }
+            let name = child(only.path, item.name)
+            if excluded(name, item, o) { continue }
+            (inout seeds).push(PrefetchJob(path: name, dev: item.dev, depth: 2))
+          }
+        }
+      }
+      .err(msg) {
+        (inout cache).set(only.path, DirPrefetch(ok: false, items: List.empty(), error: msg))
+        return cache
+      }
+    }
+  }
+  if seeds.len() < 2usize { return cache }
+  var nworkers = want
+  if nworkers > 12usize { nworkers = 12usize }
+  if nworkers > seeds.len() { nworkers = seeds.len() }
+  let jobs: SyncChannel[PrefetchJob] = SyncChannel.new(seeds.len() + 1usize)
+  let results: SyncChannel[List[PrefetchItem]] = SyncChannel.new(nworkers + 1usize)
+  let opts = o
+  for seed in seeds { let _ = jobs.send(seed) }
+  jobs.close()
+  var threads: List[Thread] = List.with_capacity(nworkers)
+  for _ in 0usize..nworkers {
+    let h = Thread.start_io(fn() -> Int { prefetch_worker(jobs, opts, results) })
+    (inout threads).push(h)
+  }
+  for _ in 0usize..nworkers {
+    match results.recv() {
+      .some(batch) {
+        for item in batch {
+          (inout cache).set(item.path, DirPrefetch(ok: item.ok, items: item.items, error: item.error))
+        }
+      }
+      .none { break }
+    }
+  }
+  for t in threads { let _ = t.join() }
+  cache
+}
+
 fn die(msg: String) io -> Never {
   eprintln("sdu: " + msg)
   exit(2)
@@ -364,11 +511,41 @@ fn excluded(path: String, ref item: Entry, ref o: Options) io -> Bool {
   false
 }
 
+// Extract normalized lowercase extension label (e.g. ".swt") directly from a
+// filename or path without intermediate allocations on already-lowercase names.
+fn ext_label(ref name: String) -> String {
+  let n = name.len()
+  var i = n
+  var dot = n
+  while i > 0usize {
+    i -= 1usize
+    let b = name.byte_at(i)
+    if b == 47u8 { break }
+    if b == 46u8 {
+      // A leading dot on the basename (e.g. ".gitignore") is not an extension.
+      if i > 0usize && name.byte_at(i - 1usize) != 47u8 { dot = i }
+      break
+    }
+  }
+  if dot >= n || dot + 1usize >= n { return "(no ext)" }
+  var has_upper = false
+  var k = dot + 1usize
+  while k < n {
+    let b = name.byte_at(k)
+    if b >= 65u8 && b <= 90u8 {
+      has_upper = true
+      break
+    }
+    k += 1usize
+  }
+  let raw = name.slice(dot, n)
+  if has_upper { raw.to_lower() } else { raw }
+}
+
 fn add_row(path: String, kind: String, depth: Int, count: U64, disk: U64, apparent: U64, ref o: Options, inout s: Scan) -> Unit {
   let total = if o.apparent { apparent } else { disk }
   if o.by_ext && !o.paths_only && o.top != 0 && kind != "dir" && kind != "hardlink" {
-    let ext = extension(path) else ""
-    let label = if ext.is_empty() { "(no ext)" } else { "." + ext.to_lower() }
+    let label = ext_label(path)
     var row = s.extensions.get(label) else Row(index: 0usize, path: label, kind: "extension", depth: 1,
       count: 0u64, bytes: 0u64, disk: 0u64, apparent: 0u64)
     row.count += 1u64
@@ -396,7 +573,7 @@ fn add_row(path: String, kind: String, depth: Int, count: U64, disk: U64, appare
 // Filtering and retention affect the display only. Every visited entry
 // contributes to the aggregates and the totals of its ancestors.
 fn report(ref o: Options, ref s: Scan) io -> String {
-  var out = BufWriter.new(1)
+  var out = BufWriter.with_capacity(1, 65536usize)
   var rows = s.rows
   if !o.tree { rows = ordered(rows, o.sort) }
   var extra = ""
@@ -417,7 +594,7 @@ fn report(ref o: Options, ref s: Scan) io -> String {
       var label = row.path
       if o.tree && row.depth > 0 {
         label = basename(row.path)
-        for _ in 0usize..to_usize(row.depth) { label = "  " + label }
+        if row.depth > 0 { label = "  ".repeat(to_usize(row.depth)) + label }
       }
       if row.kind == "dir" { label = label + "/" }
       let value = if o.human { human(row.bytes) } else { "{row.bytes}" }
@@ -452,7 +629,17 @@ fn report(ref o: Options, ref s: Scan) io -> String {
   extra
 }
 
-fn visit(path: String, e: Entry, depth: Int, inout doc: Snapshot, ref o: Options, inout s: Scan) io -> U64 {
+fn visit(
+  path: String,
+  e: Entry,
+  depth: Int,
+  inout doc: Snapshot,
+  ref o: Options,
+  inout s: Scan,
+  inout walker: Walker,
+  ref prefetch: Map[String, DirPrefetch],
+  inout out: BufWriter
+) io -> U64 {
   if e.kind == 0u8 || depth > 256 {
     eprintln("sdu: cannot inspect {path}")
     s.failed = true
@@ -462,11 +649,9 @@ fn visit(path: String, e: Entry, depth: Int, inout doc: Snapshot, ref o: Options
   let apparent = s.apparent
   let count = s.files + s.links
   let directory = e.kind == 4u8
-  // Plain single-root listing: one fast walk yields every directory
-  // total in postorder (Linux; Option.none/incomplete falls through to
-  // the ordinary traversal below with identical semantics).
-  // Single-thread summaries need neither a worker queue nor directory lines.
-  if directory && depth == 0 && (o.depth > 0 || o.threads == 1usize) && o.source.is_empty() && o.destination.is_empty() && !o.ranked && !o.json && !o.files && o.exclude.is_empty() && !o.caches && !o.kernfs && !o.multiple {
+  // Plain single-root listing: use fast single-thread kernel walk only when
+  // single-threaded or small; multi-threaded -d N uses parallel prefetch below.
+  if directory && depth == 0 && o.threads == 1usize && o.source.is_empty() && o.destination.is_empty() && !o.ranked && !o.json && !o.files && o.exclude.is_empty() && !o.caches && !o.kernfs && !o.multiple {
     match linux_du_scan(path, o.one_fs, e.dev, o.links, o.depth > 0) {
       .some(res) {
         if !res.incomplete {
@@ -480,17 +665,15 @@ fn visit(path: String, e: Entry, depth: Int, inout doc: Snapshot, ref o: Options
           s.files += res.files
           s.links += res.links
           let total = if o.apparent { sum_bytes(size(e, true), res.apparent) } else { sum_bytes(size(e, false), res.disk) }
-          var out = BufWriter.new(1)
           for line in res.lines {
             let lt = if o.apparent { line.apparent } else { line.disk }
             if lt >= o.threshold && line.depth <= o.depth {
-              (inout out).write_line(size_text(lt, o) + "\t" + line.path) else die("write failed")
+              write_size_line(inout out, line.path, lt, o)
             }
           }
           if total >= o.threshold {
-            (inout out).write_line(size_text(total, o) + "\t" + path) else die("write failed")
+            write_size_line(inout out, path, total, o)
           }
-          (inout out).flush() else die("write failed")
           return total
         }
       }
@@ -499,8 +682,8 @@ fn visit(path: String, e: Entry, depth: Int, inout doc: Snapshot, ref o: Options
   }
   if !o.destination.is_empty() {
     let name = if depth == 0 { path } else { e.name }
-    if depth > 0 { (inout s.parts).push(",") }
-    (inout s.parts).push(encode_item(name, e))
+    if depth > 0 { (inout s.export_buf).push_str(",") }
+    append_item(inout s.export_buf, name, e)
   }
   if e.kind == 10u8 { s.links += 1u64 }
   else if !directory { s.files += 1u64 }
@@ -537,29 +720,56 @@ fn visit(path: String, e: Entry, depth: Int, inout doc: Snapshot, ref o: Options
           (inout doc).skip_children(entry)
           continue
         }
-        total += visit(name, entry, depth + 1, inout doc, o, inout s)
+        total += visit(name, entry, depth + 1, inout doc, o, inout s, inout walker, prefetch, inout out)
       }
     } else {
-      match entries(path, true) {
-        .ok(items) {
-          for item in items {
-            if o.one_fs && item.kind != 0u8 && item.dev != e.dev {
-              continue
-            }
-            let name = child(path, item.name)
-            if excluded(name, item, o) { continue }
-            total += visit(name, item, depth + 1, inout doc, o, inout s)
+      let ext_only = o.by_ext && !o.json && !o.paths_only && !o.tree && !o.flat && o.exclude.is_empty() && o.destination.is_empty()
+      var has_items = false
+      var items: List[Entry] = List.empty()
+      var err_msg = ""
+      match prefetch.get(path) {
+        .some(cached) {
+          if cached.ok {
+            items = cached.items
+            has_items = true
+          } else {
+            err_msg = cached.error
           }
         }
-        .err(msg) {
-          eprintln("sdu: " + msg)
-          s.failed = true
+        .none {
+          match (inout walker).list(path, true) {
+            .ok(found) {
+              items = found
+              has_items = true
+            }
+            .err(msg) { err_msg = msg }
+          }
         }
+      }
+      if has_items {
+        let need_file_path = !ext_only && (o.ranked || !o.exclude.is_empty() || !o.destination.is_empty() || (o.files && depth < o.depth))
+        for item in items {
+          if o.one_fs && item.kind != 0u8 && item.dev != e.dev {
+            continue
+          }
+          let is_dir = item.kind == 4u8
+          if is_dir || need_file_path || item.kind == 0u8 {
+            let name = child(path, item.name)
+            if excluded(name, item, o) { continue }
+            total += visit(name, item, depth + 1, inout doc, o, inout s, inout walker, prefetch, inout out)
+          } else {
+            // Non-directory file in --by-ext or directory-only listing: skip child() allocation.
+            total += visit(item.name, item, depth + 1, inout doc, o, inout s, inout walker, prefetch, inout out)
+          }
+        }
+      } else {
+        eprintln("sdu: " + err_msg)
+        s.failed = true
       }
     }
   }
   if !o.destination.is_empty() {
-    if directory { (inout s.parts).push("]") }
+    if directory { (inout s.export_buf).push_str("]") }
     return total
   }
   if o.ranked {
@@ -567,7 +777,7 @@ fn visit(path: String, e: Entry, depth: Int, inout doc: Snapshot, ref o: Options
     add_row(path, kind, depth, s.files + s.links - count, s.disk - disk, s.apparent - apparent, o, inout s)
   } else if !o.json && total >= o.threshold && depth <= o.depth && (directory || depth == 0 || o.files) {
     // The import caller prints its root only after checking the final ']'.
-    if depth > 0 || o.source.is_empty() { print_size(path, total, o) }
+    if depth > 0 || o.source.is_empty() { write_size_line(inout out, path, total, o) }
   }
   total
 }
@@ -767,6 +977,12 @@ fn main() io -> Unit {
   if plain && !o.ranked { o.depth = 0 }
   var grand = 0u64
   var scan = new_scan()
+  if !o.destination.is_empty() {
+    scan.export_buf = Builder.with_capacity(65536usize)
+    begin_export(inout scan.export_buf)
+  }
+  var out = BufWriter.new(1)
+  let empty_prefetch: Map[String, DirPrefetch] = Map.empty()
   for path in paths {
     scan.rows = List.empty()
     scan.row_count = 0usize
@@ -781,26 +997,45 @@ fn main() io -> Unit {
     scan.deduped_apparent = 0u64
     let entry = saved else info(path)
     let plain_import = !o.source.is_empty() && !o.ranked && !o.json && o.destination.is_empty()
-    // Only listings with child rows write before the root is complete.
-    // Validate structure and totals with exactly the same filters first.
-    if plain_import && entry.kind == 4u8 && o.depth > 0 {
-      var check = doc
-      var quiet = o
-      quiet.json = true
-      var scratch = new_scan()
-      let _ = visit(path, entry, 0, inout check, quiet, inout scratch)
-      (inout check).finish()
+    let simple = o.source.is_empty() && o.destination.is_empty() && !o.ranked && o.exclude.is_empty() && !o.caches && !o.kernfs
+    let uses_summary = simple && entry.kind == 4u8 && !o.multiple && (o.json || o.depth == 0)
+    var total = 0u64
+    if uses_summary {
+      total = summary(path, entry, o, inout scan)
+      if !o.json && total >= o.threshold {
+        write_size_line(inout out, path, total, o)
+      }
+      (inout out).flush() else die("write failed")
+    } else {
+      let uses_du_scan = entry.kind == 4u8 && o.threads == 1usize && o.source.is_empty() && o.destination.is_empty() && !o.ranked && !o.json && !o.files && o.exclude.is_empty() && !o.caches && !o.kernfs && !o.multiple
+      var walker = Walker.new()
+      // Only listings with child rows write before the root is complete.
+      // Validate structure and totals with exactly the same filters first.
+      if plain_import && entry.kind == 4u8 && o.depth > 0 {
+        var check = doc
+        var quiet = o
+        quiet.json = true
+        var scratch = new_scan()
+        let _ = visit(path, entry, 0, inout check, quiet, inout scratch, inout walker, empty_prefetch, inout out)
+        (inout check).finish()
+      }
+      let prefetch = if o.source.is_empty() && entry.kind == 4u8 && !uses_du_scan {
+        prefetch_tree(path, entry.dev, o, inout walker)
+      } else {
+        empty_prefetch
+      }
+      total = visit(path, entry, 0, inout doc, o, inout scan, inout walker, prefetch, inout out)
+      if !o.source.is_empty() { (inout doc).finish() }
+      if plain_import && total >= o.threshold { write_size_line(inout out, path, total, o) }
+      (inout out).flush() else die("write failed")
     }
-    let total = visit(path, entry, 0, inout doc, o, inout scan)
-    if !o.source.is_empty() { (inout doc).finish() }
-    if plain_import && total >= o.threshold { print_size(path, total, o) }
     if interactive {
       if scan.failed { exit(1) }
       if scan.rows.is_empty() { die("no entries match the selected threshold") }
       browse(scan.rows, o.sort, o.apparent) else die("terminal I/O failed")
       return
     }
-    if !o.destination.is_empty() && !scan.failed { save(o.destination, scan.parts) }
+    if !o.destination.is_empty() && !scan.failed { save_builder(o.destination, inout scan.export_buf) }
     if o.grand { grand = sum_bytes(grand, total) }
     var extra = ""
     if o.ranked { extra = report(o, scan) }
@@ -811,7 +1046,10 @@ fn main() io -> Unit {
       println("{\"root\":" + path.json_quote() + sizes + counts + extra + "}")
     }
   }
-  if o.grand && !o.json { print_size("total", grand, o) }
+  if o.grand && !o.json {
+    write_size_line(inout out, "total", grand, o)
+    (inout out).flush() else die("write failed")
+  }
   if scan.failed {
     exit(1)
   }

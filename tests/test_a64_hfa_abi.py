@@ -99,8 +99,8 @@ def test_linux_obj(compiler, work):
 
     # Internal (non-export) callee keeps the GPR convention: X0/X1, no D spill
     inner = find_body(bodies, "inner_sum_d2")
-    assert has(r"\b(stur|str)\s+x0,", inner), inner
-    assert not has(r"\b(stur|str)\s+d0,", inner), inner
+    assert has(r"\b(stur|str|stp)\s+x0,", inner), inner
+    assert not has(r"\b(stur|str|stp)\s+d0,", inner), inner
 
     # Fn-pointer to an exported HFA function: the synthesized internal-ABI
     # closure thunk (_SW_fnref_) must repack to the C entry (D0/D1 loaded
@@ -122,7 +122,8 @@ def test_linux_obj(compiler, work):
     # internal GPR convention (it is not SF_EXPORT, so no adaptor thunk is
     # emitted and the vtable branches straight to it).
     impl_sum = find_body(bodies, "sum_hfa")
-    assert has(r"\b(stur|str)\s+x1,", impl_sum), impl_sum
+    assert has(r"\b(stur|str|stp)\s+x1,", impl_sum), impl_sum
+    assert not has(r"\b(stur|str|stp)\s+d0,", impl_sum), impl_sum
 
 
 def test_linux_exe_qemu(compiler, work):

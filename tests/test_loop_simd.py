@@ -529,7 +529,8 @@ fn main() io {
                     assert head, name
                     body = asm[head.end():].split("\n\n", 1)[0]
                     vectorized = name in ("rest", "suffixes", "offsets", "direct_count", "reversed")
-                    assert ("psadbw" in body) == vectorized, (name, body)
+                    has_vec = "psadbw" in body or ("pmovmskb" in body and "popcnt" in body)
+                    assert has_vec == vectorized, (name, body)
                     if name == "rest":
                         # Move the length straight into its loop register (from %rsi or saved slot).
                         assert re.search(r"\bmov\s+(?:-0x8\(%rbp\)|%rsi),%r(?:bx|[89]|1[2-5])\b", body), body

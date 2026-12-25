@@ -1,0 +1,501 @@
+module sweat_gpu.mock
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use render_graph (Graph, Plan, Resource, Usage)
+use std.image (Image, png_encode)
+use std.math (sin)
+use std.pqc (blake3_256, blake3_hex, bytes_to_hex)
+use std.rt (f32_from_bits, f64_to_int, to_f64, to_int, to_u8, to_u32, to_u64, to_usize, zeroed_bytes)
+use std.time (monotonic_ns)
+use sweat_gpu.reflect (SpvModuleInfo, reflect_spirv, validate_shader_module)
+use sweat_gpu.uniforms (UniformBlock)
+
+@derive(Eq)
+pub enum MockPattern {
+  clear
+  uv_gradient
+  checkerboard
+  compute_fill
+}
+
+pub struct BoundResource {
+  pub set: U32
+  pub binding: U32
+  pub kind: String
+  pub byte_size: U32
+  pub version: U64
+  pub dirty: Bool
+}
+
+pub struct MockFrameResult {
+  pub image: Image
+  pub frame_blake3: String
+  pub shader_blake3: String
+  pub plan_waves: USize
+  pub plan_barriers: USize
+  pub plan_cache_hit: Bool
+  pub push_fast_path: Bool
+  pub skipped_uniform_upload: Bool
+  pub elapsed_ns: U64
+}
+
+pub struct ImageDiff {
+  pub width: U32
+  pub height: U32
+  pub total_pixels: U64
+  pub differing_pixels: U64
+  pub max_delta: U8
+  pub within_tolerance: Bool
+  pub diff_image: Image
+}
+
+pub struct MockGpu {
+  shader_cache: Map[String, SpvModuleInfo]
+  plan_index: Map[String, USize]
+  plans: List[Plan]
+  last_versions: Map[String, U64]
+  pub shader_cache_hits: U64
+  pub shader_cache_misses: U64
+  pub plan_cache_hits: U64
+  pub plan_cache_misses: U64
+  pub push_fast_path_count: U64
+  pub uniform_uploads: U64
+  pub skipped_uniform_uploads: U64
+  pub frames_rendered: U64
+}
+
+fn read_f32_le(ref data: Bytes, off: USize) -> F32 {
+  if off + 4usize > data.len() { return 0.0f32 }
+  let bits = to_u32(data[off])
+    | (to_u32(data[off + 1usize]) << 8u32)
+    | (to_u32(data[off + 2usize]) << 16u32)
+    | (to_u32(data[off + 3usize]) << 24u32)
+  f32_from_bits(bits)
+}
+
+fn f64_to_u8_clamped(v: F64) -> U8 {
+  if v <= 0.0 { return 0u8 }
+  if v >= 1.0 { return 255u8 }
+  let scaled = f64_to_int(v * 255.0 + 0.5)
+  if scaled <= 0 { return 0u8 }
+  if scaled >= 255 { return 255u8 }
+  to_u8(scaled)
+}
+
+fn channel_diff(a: U8, b: U8) -> U8 {
+  if a >= b { a - b } else { b - a }
+}
+
+pub fn encode_png(ref img: Image) fails String -> Bytes {
+  png_encode(img)?
+}
+
+pub fn diff_images(ref a: Image, ref b: Image, max_channel_delta: U8) fails String -> ImageDiff {
+  if a.width != b.width || a.height != b.height {
+    fail "image dimensions differ: {a.width}x{a.height} vs {b.width}x{b.height}"
+  }
+  let w = a.width
+  let h = a.height
+  let pixel_count = to_usize(w) * to_usize(h)
+  let byte_len = pixel_count * 4usize
+  if a.pixels.len() < byte_len || b.pixels.len() < byte_len {
+    fail "image pixel buffer truncated"
+  }
+  var out_px = zeroed_bytes(byte_len)
+  var diff_count = 0u64
+  var worst: U8 = 0u8
+  var i = 0usize
+  while i < pixel_count {
+    let off = i * 4usize
+    let dr = channel_diff(a.pixels[off], b.pixels[off])
+    let dg = channel_diff(a.pixels[off + 1usize], b.pixels[off + 1usize])
+    let db = channel_diff(a.pixels[off + 2usize], b.pixels[off + 2usize])
+    let da = channel_diff(a.pixels[off + 3usize], b.pixels[off + 3usize])
+    var d = dr
+    if dg > d { d = dg }
+    if db > d { d = db }
+    if da > d { d = da }
+    if d > worst { worst = d }
+    if d > max_channel_delta {
+      diff_count += 1u64
+      // Highlight mismatch in bright magenta scaled by delta
+      let boost: U8 = if d < 128u8 { d + 127u8 } else { 255u8 }
+      out_px[off] = 255u8
+      out_px[off + 1usize] = 0u8
+      out_px[off + 2usize] = boost
+      out_px[off + 3usize] = 255u8
+    } else {
+      // Dimmed grayscale reference for matching pixels
+      let lum = to_u8((to_int(a.pixels[off]) + to_int(a.pixels[off + 1usize]) + to_int(a.pixels[off + 2usize])) / 12)
+      out_px[off] = lum
+      out_px[off + 1usize] = lum
+      out_px[off + 2usize] = lum
+      out_px[off + 3usize] = 255u8
+    }
+    i += 1usize
+  }
+  let diff_img = Image(width: w, height: h, pixels: out_px)
+  ImageDiff(
+    width: w,
+    height: h,
+    total_pixels: to_u64(pixel_count),
+    differing_pixels: diff_count,
+    max_delta: worst,
+    within_tolerance: diff_count == 0u64,
+    diff_image: diff_img
+  )
+}
+
+fn find_bound(ref bound: List[BoundResource], set: U32, binding: U32) -> Option[BoundResource] {
+  var i = 0usize
+  while i < bound.len() {
+    if bound[i].set == set && bound[i].binding == binding {
+      return Option.some(bound[i])
+    }
+    i += 1usize
+  }
+  Option.none
+}
+
+pub fn validate_bindings(ref info: SpvModuleInfo, ref bound: List[BoundResource], push_bytes_len: USize) fails String -> Unit {
+  var bi = 0usize
+  while bi < info.bindings.len() {
+    let expected = info.bindings[bi]
+    match find_bound(bound, expected.set, expected.binding) {
+      .none {
+        fail "missing required shader binding set={expected.set} binding={expected.binding} ({expected.name}: {expected.kind})"
+      }
+      .some(actual) {
+        if actual.kind != expected.kind {
+          fail "binding kind mismatch at set={expected.set} binding={expected.binding}: expected {expected.kind}, got {actual.kind}"
+        }
+        if expected.struct_size > 0u32 && actual.byte_size < expected.struct_size {
+          fail "binding buffer too small at set={expected.set} binding={expected.binding}: {actual.byte_size} B < reflected {expected.struct_size} B"
+        }
+      }
+    }
+    bi += 1usize
+  }
+  // Reject unexpected bindings not declared by the shader
+  var ai = 0usize
+  while ai < bound.len() {
+    let b = bound[ai]
+    var found = false
+    var j = 0usize
+    while j < info.bindings.len() {
+      if info.bindings[j].set == b.set && info.bindings[j].binding == b.binding {
+        found = true
+        break
+      }
+      j += 1usize
+    }
+    if !found {
+      fail "unexpected binding set={b.set} binding={b.binding} not declared by shader '{info.entry_point}'"
+    }
+    ai += 1usize
+  }
+  if info.push_constants.len() > 0usize {
+    let pc = info.push_constants[0usize]
+    if push_bytes_len < to_usize(pc.struct_size) {
+      fail "push constant buffer too small: {push_bytes_len} B < reflected {pc.struct_size} B"
+    }
+  }
+}
+
+fn evaluate_software_pattern(
+  width: U32,
+  height: U32,
+  pattern: MockPattern,
+  time_sec: F64,
+  ref uniform_block: UniformBlock,
+  ref push_bytes: Bytes
+) -> Image {
+  let w = to_usize(width)
+  let h = to_usize(height)
+  var px = zeroed_bytes(w * h * 4usize)
+  let fw = if width > 1u32 { to_f64(to_int(width - 1u32)) } else { 1.0 }
+  let fh = if height > 1u32 { to_f64(to_int(height - 1u32)) } else { 1.0 }
+
+  // Read optional clear/tint color from push_bytes or uniform_block
+  var cr = 0.08
+  var cg = 0.16
+  var cb = 0.32
+  var ca = 1.0
+  if push_bytes.len() >= 16usize {
+    let r0 = to_f64(read_f32_le(push_bytes, 0usize))
+    let g0 = to_f64(read_f32_le(push_bytes, 4usize))
+    let b0 = to_f64(read_f32_le(push_bytes, 8usize))
+    let a0 = to_f64(read_f32_le(push_bytes, 12usize))
+    if r0 != 0.0 || g0 != 0.0 || b0 != 0.0 || a0 != 0.0 {
+      cr = r0
+      cg = g0
+      cb = b0
+      ca = if a0 > 0.0 { a0 } else { 1.0 }
+    }
+  } else if uniform_block.size() >= 16usize {
+    let r0 = to_f64(uniform_block.get_f32(0usize))
+    let g0 = to_f64(uniform_block.get_f32(4usize))
+    let b0 = to_f64(uniform_block.get_f32(8usize))
+    let a0 = to_f64(uniform_block.get_f32(12usize))
+    if r0 != 0.0 || g0 != 0.0 || b0 != 0.0 || a0 != 0.0 {
+      cr = r0
+      cg = g0
+      cb = b0
+      ca = if a0 > 0.0 { a0 } else { 1.0 }
+    }
+  }
+
+  let blue_wave = 0.5 + 0.5 * sin(time_sec)
+  let shift = f64_to_int(time_sec * 4.0)
+
+  var y = 0usize
+  while y < h {
+    let v = to_f64(to_int(y)) / fh
+    var x = 0usize
+    while x < w {
+      let u = to_f64(to_int(x)) / fw
+      let off = (y * w + x) * 4usize
+      match pattern {
+        .clear {
+          px[off] = f64_to_u8_clamped(cr)
+          px[off + 1usize] = f64_to_u8_clamped(cg)
+          px[off + 2usize] = f64_to_u8_clamped(cb)
+          px[off + 3usize] = f64_to_u8_clamped(ca)
+        }
+        .uv_gradient {
+          px[off] = f64_to_u8_clamped(u)
+          px[off + 1usize] = f64_to_u8_clamped(v)
+          px[off + 2usize] = f64_to_u8_clamped(blue_wave)
+          px[off + 3usize] = 255u8
+        }
+        .checkerboard {
+          let tx = (to_int(x) + shift) / 8
+          let ty = to_int(y) / 8
+          let odd = ((tx + ty) & 1) != 0
+          if odd {
+            px[off] = 235u8
+            px[off + 1usize] = 240u8
+            px[off + 2usize] = 250u8
+            px[off + 3usize] = 255u8
+          } else {
+            px[off] = 24u8
+            px[off + 1usize] = 32u8
+            px[off + 2usize] = 48u8
+            px[off + 3usize] = 255u8
+          }
+        }
+        .compute_fill {
+          let gx = to_u8((x * 255usize) / (if w > 1usize { w - 1usize } else { 1usize }))
+          let gy = to_u8((y * 255usize) / (if h > 1usize { h - 1usize } else { 1usize }))
+          let mix = gx ^ gy
+          px[off] = gx
+          px[off + 1usize] = gy
+          px[off + 2usize] = mix
+          px[off + 3usize] = 255u8
+        }
+      }
+      x += 1usize
+    }
+    y += 1usize
+  }
+  Image(width: width, height: height, pixels: px)
+}
+
+impl MockGpu {
+  pub fn new() -> MockGpu {
+    MockGpu(
+      shader_cache: Map.empty(),
+      plan_index: Map.empty(),
+      plans: List.empty(),
+      last_versions: Map.empty(),
+      shader_cache_hits: 0u64,
+      shader_cache_misses: 0u64,
+      plan_cache_hits: 0u64,
+      plan_cache_misses: 0u64,
+      push_fast_path_count: 0u64,
+      uniform_uploads: 0u64,
+      skipped_uniform_uploads: 0u64,
+      frames_rendered: 0u64
+    )
+  }
+
+  pub fn register_shader(inout self, ref spv_bytes: Bytes) fails String -> String {
+    let key = bytes_to_hex(blake3_256(spv_bytes))
+    if self.shader_cache.get(key).is_some() {
+      self.shader_cache_hits += 1u64
+      return key
+    }
+    let info = reflect_spirv(spv_bytes)?
+    let diags = validate_shader_module(info)
+    if info.stage == "unknown" || info.entry_point.is_empty() {
+      let msg = if diags.len() > 0usize { diags[0usize] } else { "invalid shader module" }
+      fail msg
+    }
+    self.shader_cache.set(key, info)
+    self.shader_cache_misses += 1u64
+    key
+  }
+
+  pub fn shader_info(ref self, hash: String) -> Option[SpvModuleInfo] {
+    self.shader_cache.get(hash)
+  }
+
+  fn get_or_compile_plan(inout self, stage: String, width: U32, height: U32) fails String -> (USize, Bool) {
+    let bytes = to_u64(width) * to_u64(height) * 4u64
+    let topo_key = blake3_hex("v1:{stage}:{width}x{height}:{bytes}")
+    match self.plan_index.get(topo_key) {
+      .some(idx) {
+        self.plan_cache_hits += 1u64
+        return (idx, true)
+      }
+      .none {}
+    }
+    var g = Graph.new()
+    if stage == "compute" {
+      let out_buf = g.add_resource(Resource(name: "compute_out", image: false, bytes: bytes, pool: 0usize, initial: Usage.undefined))?
+      let p_comp = g.add_pass("compute_dispatch")
+      g.access(p_comp, out_buf, Usage.compute_write)?
+      let p_host = g.add_pass("host_readback")
+      g.access(p_host, out_buf, Usage.readback)?
+    } else {
+      let color = g.add_resource(Resource(name: "color_target", image: true, bytes: bytes, pool: 0usize, initial: Usage.undefined))?
+      let rb = g.add_resource(Resource(name: "readback_buf", image: false, bytes: bytes, pool: 0usize, initial: Usage.undefined))?
+      let p_draw = g.add_pass("fullscreen_draw")
+      g.access(p_draw, color, Usage.color_target)?
+      let p_copy = g.add_pass("copy_to_readback")
+      g.access(p_copy, color, Usage.transfer_src)?
+      g.access(p_copy, rb, Usage.transfer_dst)?
+      let p_host = g.add_pass("host_readback")
+      g.access(p_host, rb, Usage.readback)?
+    }
+    let plan = g.compile()?
+    let idx = self.plans.len()
+    self.plans.push(plan)
+    self.plan_index.set(topo_key, idx)
+    self.plan_cache_misses += 1u64
+    (idx, false)
+  }
+
+  pub fn render_frame(
+    inout self,
+    shader_hash: String,
+    width: U32,
+    height: U32,
+    pattern: MockPattern,
+    time_sec: F64,
+    inout uniform_block: UniformBlock,
+    ref bound: List[BoundResource],
+    ref push_bytes: Bytes
+  ) io fails String -> MockFrameResult {
+    if width == 0u32 || height == 0u32 {
+      fail "render dimensions must be positive"
+    }
+    let info = match self.shader_cache.get(shader_hash) {
+      .some(i) { i }
+      .none { fail "unregistered shader hash: {shader_hash}" }
+    }
+    validate_bindings(info, bound, push_bytes.len())?
+
+    let t0 = monotonic_ns()
+    let (plan_idx, plan_hit) = self.get_or_compile_plan(info.stage, width, height)?
+    let plan_waves = self.plans[plan_idx].waves().len()
+    let plan_barriers = self.plans[plan_idx].barriers().len()
+
+    // Track push-constant auto-promotion fast path (<= 128 bytes)
+    var used_push_fast = false
+    if info.push_constants.len() > 0usize && info.push_constants[0usize].can_auto_promote {
+      used_push_fast = true
+      self.push_fast_path_count += 1u64
+    } else if info.bindings.len() == 0usize && uniform_block.size() > 0usize && uniform_block.size() <= 128usize {
+      used_push_fast = true
+      self.push_fast_path_count += 1u64
+    }
+
+    // Track dirty-version uniform upload skipping
+    var skipped_upload = false
+    if uniform_block.size() > 0usize {
+      let ukey = "{shader_hash}:uniform"
+      let prev_ver = self.last_versions.get(ukey) else 0u64
+      if prev_ver == uniform_block.version() && !uniform_block.dirty() {
+        self.skipped_uniform_uploads += 1u64
+        skipped_upload = true
+      } else {
+        self.last_versions.set(ukey, uniform_block.version())
+        self.uniform_uploads += 1u64
+        uniform_block.clear_dirty()
+      }
+    }
+
+    let img = evaluate_software_pattern(width, height, pattern, time_sec, uniform_block, push_bytes)
+    let frame_hash = bytes_to_hex(blake3_256(img.pixels))
+    let dt = monotonic_ns() - t0
+    self.frames_rendered += 1u64
+
+    MockFrameResult(
+      image: img,
+      frame_blake3: frame_hash,
+      shader_blake3: shader_hash,
+      plan_waves: plan_waves,
+      plan_barriers: plan_barriers,
+      plan_cache_hit: plan_hit,
+      push_fast_path: used_push_fast,
+      skipped_uniform_upload: skipped_upload,
+      elapsed_ns: dt
+    )
+  }
+
+  /// Convenience render path that auto-constructs default matching bindings from reflection.
+  pub fn render_spirv_auto(
+    inout self,
+    ref spv_bytes: Bytes,
+    width: U32,
+    height: U32,
+    pattern: MockPattern,
+    time_sec: F64,
+    inout uniform_block: UniformBlock,
+    ref push_bytes: Bytes
+  ) io fails String -> MockFrameResult {
+    let hash = self.register_shader(spv_bytes)?
+    let info = match self.shader_cache.get(hash) {
+      .some(i) { i }
+      .none { fail "shader cache internal error" }
+    }
+    var auto_bound: List[BoundResource] = List.empty()
+    var bi = 0usize
+    while bi < info.bindings.len() {
+      let b = info.bindings[bi]
+      let sz = if b.kind == "uniform_buffer" && uniform_block.size() > 0usize {
+        to_u32(uniform_block.size())
+      } else if b.struct_size > 0u32 {
+        b.struct_size
+      } else {
+        to_u32(to_usize(width) * to_usize(height) * 4usize)
+      }
+      auto_bound.push(BoundResource(
+        set: b.set,
+        binding: b.binding,
+        kind: b.kind,
+        byte_size: sz,
+        version: uniform_block.version(),
+        dirty: uniform_block.dirty()
+      ))
+      bi += 1usize
+    }
+    var pc_eff = push_bytes
+    if info.push_constants.len() > 0usize {
+      let need = to_usize(info.push_constants[0usize].struct_size)
+      if pc_eff.len() < need {
+        var padded = zeroed_bytes(need)
+        var k = 0usize
+        while k < pc_eff.len() {
+          padded[k] = pc_eff[k]
+          k += 1usize
+        }
+        pc_eff = padded
+      }
+    }
+    self.render_frame(hash, width, height, pattern, time_sec, inout uniform_block, auto_bound, pc_eff)?
+  }
+}

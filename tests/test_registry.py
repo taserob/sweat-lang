@@ -195,10 +195,12 @@ def main():
                 if time.monotonic() >= deadline:
                     proc.kill()
                     raise AssertionError(("timeout waiting for staging", proc.communicate()))
-                time.sleep(0.001)
+                time.sleep(0.0002)
 
         # A cancellation after staging has begun must discard private work.
         cancel = package("cancel", "1.0.0")
+        for idx in range(120):
+            (cancel / "src" / f"p{idx:03d}.swt").write_text(f"module cancel.p{idx:03d}\n" + "// bulk source for publish staging\n" * 1000)
         run("sign", cancel, "--key", key)
         proc = subprocess.Popen([compiler, "publish", cancel, *reg], cwd=root,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)

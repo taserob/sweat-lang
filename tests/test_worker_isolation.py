@@ -175,6 +175,7 @@ fn main() io fails IoError {
 def modeled_source():
     text = (ROOT / "compiler/src/stdlib_linux.swt").read_text()
     body = text.split("pub fn stdlib_sandbox_linux_append(", 1)[1].split('r###"', 1)[1].split('"###)', 1)[0]
+    body = body.split("fn sb_overlay_path_safe(", 1)[0]
     # Fail if the implementation adds any unmodeled kernel operation.
     replaces = {
         "317, 1, 1, addr_of(prog[0])": "capture(addr_of(prog[0]))",

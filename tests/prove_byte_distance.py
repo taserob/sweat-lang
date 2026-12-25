@@ -32,40 +32,83 @@ def check_prefix(name, body, sources, offsets, after):
     assert acc != idx and {acc, idx} <= locals_, (name, acc, idx)
     two = sources == 2
     dx, dy = offsets
-    target = f"{scalar:x}"
-    start = ops.index("test rcx,rcx") - 1
-    want = []
-    if min(offsets) < 0:
-        start -= 2
-        want += [f"cmp {idx},{-min(offsets):#x}", f"jb {target}"]
-    # The fixture's two headers are saved as (base,len) at rbp-16/-32.
-    want += ["mov rcx,QWORD PTR [rbp-0x8]", "test rcx,rcx", f"js {target}"]
+    # Jump-threading may forward guards directly past an unconditional `jmp <head>`
+    # at the scalar handoff into the rotated scalar loop header itself.
+    targets = {f"{scalar:x}"}
+    if ops[commit + 4].startswith("jmp "):
+        targets.add(ops[commit + 4].split()[1])
+
+    def match_target(op, mnem):
+        parts = op.split()
+        return len(parts) == 2 and parts[0] == mnem and parts[1] in targets
+
+    # Find the `sub rcx,<idx>` guard right before `and rcx,-16`.
+    sub_idx = next(i for i in range(step - 1, -1, -1) if ops[i] == f"sub rcx,{idx}")
+    pos = sub_idx
     if after:
-        want += [f"sub rcx,{after:#x}", f"jb {target}"]
-    want += [f"sub rcx,{idx}", f"jbe {target}"]
+        assert match_target(ops[pos - 1], "jb") and ops[pos - 2] == f"sub rcx,{after:#x}", (name, ops[pos - 3:pos + 2])
+        pos -= 2
+    # Length load into rcx: ArgView/String lengths are nonnegative, so `test/js`
+    # is optional (elided for proven ArgView/String headers).
+    if pos >= 2 and ops[pos - 2] == "test rcx,rcx" and match_target(ops[pos - 1], "js"):
+        pos -= 2
+    len_load = ops[pos - 1]
+    live_av = (len_load == "mov rcx,rsi")
+    assert (len_load in ("mov rcx,QWORD PTR [rbp-0x8]", "mov rcx,rsi") or
+            (len_load.startswith("mov rcx,") and f"mov {len_load.split(',')[1]},QWORD PTR [rbp-0x8]" in ops[:pos - 1])), \
+        (name, len_load, ops[:pos])
+    pos -= 1
+    # Negative displacement lower-bound guard: either explicit `cmp idx,-low; jb`
+    # or elided because idx was freshly initialized to a constant >= -low.
+    if min(offsets) < 0:
+        need = -min(offsets)
+        if pos >= 2 and ops[pos - 2] == f"cmp {idx},{need:#x}" and match_target(ops[pos - 1], "jb"):
+            pos -= 2
+        else:
+            idx32 = f"{idx}d" if idx.startswith("r") and idx[1:].isdigit() else ("e" + idx[1:])
+            init_pat = re.compile(rf"^mov {re.escape(idx32)},0x([0-9a-f]+)$")
+            inits = [int(m.group(1), 16) for op in ops[:pos] if (m := init_pat.match(op))]
+            assert inits and inits[-1] >= need, (name, need, ops[:pos])
+
+    # Walk forward from `sub rcx,<idx>` through the full guarded sequence and commits.
+    cur = sub_idx
+    assert ops[cur] == f"sub rcx,{idx}" and match_target(ops[cur + 1], "jbe"), (name, ops[cur:cur + 2])
+    cur += 2
     if two:
-        want += ["mov rdx,QWORD PTR [rbp-0x18]", f"sub rdx,{idx}", f"jle {target}",
-                 "cmp rcx,rdx", "cmova rcx,rdx"]
-    want += ["and rcx,0xfffffffffffffff0", f"je {target}", "mov rdx,rcx", "shr rdx,0x37", f"jne {target}"]
+        assert ops[cur] == "mov rdx,QWORD PTR [rbp-0x18]" and ops[cur + 1] == f"sub rdx,{idx}" \
+            and match_target(ops[cur + 2], "jle") and ops[cur + 3:cur + 5] == ["cmp rcx,rdx", "cmova rcx,rdx"], \
+            (name, ops[cur:cur + 5])
+        cur += 5
+    assert ops[cur] == "and rcx,0xfffffffffffffff0" and match_target(ops[cur + 1], "je") \
+        and ops[cur + 2:cur + 4] == ["mov rdx,rcx", "shr rdx,0x37"] and match_target(ops[cur + 4], "jne"), \
+        (name, ops[cur:cur + 5])
+    cur += 5
     left, right = (32, 16) if name == "swapped" else (16, 32)
-    want += [f"mov rax,QWORD PTR [rbp-{left:#x}]"]
+    want_base = "mov rax,rdi" if live_av else f"mov rax,QWORD PTR [rbp-{left:#x}]"
+    assert ops[cur] == want_base, (name, ops[cur], want_base)
+    cur += 1
     if two:
-        want += [f"mov r10,QWORD PTR [rbp-{right:#x}]", f"add r10,{idx}"]
-    want += ["mov rdx,rcx", f"add rax,{idx}", "pxor xmm2,xmm2"]
-    loop = addresses[start + len(want)]
+        assert ops[cur:cur + 2] == [f"mov r10,QWORD PTR [rbp-{right:#x}]", f"add r10,{idx}"], (name, ops[cur:cur + 2])
+        cur += 2
+    assert ops[cur:cur + 3] == ["mov rdx,rcx", f"add rax,{idx}", "pxor xmm2,xmm2"], (name, ops[cur:cur + 3])
+    cur += 3
+    loop = addresses[cur]
 
     def load(lane, base, delta):
         offset = f"{delta:+#x}" if delta else ""
         return f"movdqu xmm{lane},XMMWORD PTR [{base}{offset}]"
 
-    want += [load(0, "rax", dx), load(1, "r10" if two else "rax", dy)]
+    tail = [load(0, "rax", dx), load(1, "r10" if two else "rax", dy)]
     if two:
-        want += ["add r10,0x10"]
-    want += ["psadbw xmm0,xmm1", "paddq xmm2,xmm0", "add rax,0x10", "sub rdx,0x10",
+        tail += ["add r10,0x10"]
+    tail += ["psadbw xmm0,xmm1", "paddq xmm2,xmm0", "add rax,0x10", "sub rdx,0x10",
              f"jne {loop:x}", "pshufd xmm0,xmm2,0xee", "paddq xmm0,xmm2", "movq rax,xmm0",
-             f"add rax,{acc}", f"jo {target}", f"mov {acc},rax", f"add {idx},rcx"]
+             f"add rax,{acc}"]
+    assert ops[cur:cur + len(tail)] == tail, (name, ops[cur:cur + len(tail)], tail)
+    cur += len(tail)
     # In particular, the overflow and guard edges skip *both* commits.
-    assert ops[start:commit + 4] == want, (name, ops[start:commit + 4], want)
+    assert match_target(ops[cur], "jo") and ops[cur + 1:cur + 3] == [f"mov {acc},rax", f"add {idx},rcx"] \
+        and cur + 3 == commit + 4, (name, ops[cur:commit + 4])
 
 
 def emitted(compiler):

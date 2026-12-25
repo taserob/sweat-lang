@@ -44,7 +44,8 @@ READ_ONLY_TOOLS = [
     "sweat_audit",
     "sweat_symbol_at", "sweat_references", "sweat_rename", "sweat_ast",
     "sweat_impact", "sweat_skills", "sweat_read", "sweat_tools",
-    "sweat_tool_help",
+    "sweat_tool_help", "sweat_sgit_worktree_list", "sweat_sgit_worktree_status",
+    "sweat_gpu_doctor", "sweat_gpu_reflect", "sweat_eval_list", "sweat_eval_compare",
 ]
 HIDDEN_READ_ONLY_TOOLS = [
     "sweat_fix", "sweat_format", "sweat_init", "sweat_build", "sweat_verify",
@@ -54,6 +55,8 @@ HIDDEN_READ_ONLY_TOOLS = [
     "sweat_spack_inspect", "sweat_spack_pack", "sweat_spack_build",
     "sweat_motion_probe", "sweat_motion_inspect", "sweat_motion_beats",
     "sweat_motion_preview",
+    "sweat_sgit_worktree_create", "sweat_sgit_worktree_commit",
+    "sweat_sgit_worktree_remove", "sweat_gpu_render", "sweat_eval_run",
 ]
 VERIFY_TARGETS = ["x86_64-linux", "aarch64-linux", "wasm32", "uefi-x64",
                   "macos-aarch64", "windows-x64", "ios-arm64", "ios-simulator-arm64"]
@@ -854,7 +857,7 @@ def check_oneshot(base_env: dict[str, str]) -> None:
         rc, onboard_out, _ = call(["--call", "sweat_onboarding"])
         onboard = json.loads(onboard_out)
         check("oneshot onboarding defaults to {} and exits 0 without stderr",
-              rc == 0 and onboard["ok"] is True and onboard["server"]["visibleTools"] == 55)
+              rc == 0 and onboard["ok"] is True and onboard["server"]["visibleTools"] == 66)
         check("oneshot --call=TOOL form and explicit {} match the default",
               call(["--call=sweat_onboarding"])[1] == onboard_out
               and call(["--call", "sweat_onboarding", "{}"])[1] == onboard_out)
@@ -1087,7 +1090,10 @@ def check_onboarding(base_env: dict[str, str]) -> None:
                   and data["sdk"]["availableCount"] == len(listed) == len(data["sdk"]["available"])
                   and set(data["sdk"]["available"]) == listed
                   and data["sdk"]["companions"] == {"spack": by_name["spack"]["available"],
-                                                     "smotion": by_name["smotion"]["available"]})
+                                                     "smotion": by_name["smotion"]["available"],
+                                                     "sgit": by_name["sgit"]["available"],
+                                                     "sgpu": by_name["sgpu"]["available"],
+                                                     "seval": by_name["seval"]["available"]})
             wf = data["workflows"]
             flat = [name for cat in wf.values() for name in cat["tools"]]
             check("mcp onboarding workflows partition the catalog",
@@ -1107,12 +1113,17 @@ def check_onboarding(base_env: dict[str, str]) -> None:
                   {"sweat_run", "sweat_bench", "sweat_test", "sweat_simulate", "sweat_gate"}
                   and set(wf["sdk"]["tools"]) == {"sweat_tools", "sweat_tool_help", "sweat_spack_inspect",
                                                   "sweat_spack_pack", "sweat_spack_build", "sweat_motion_probe",
-                                                  "sweat_motion_inspect", "sweat_motion_beats", "sweat_motion_preview"})
+                                                  "sweat_motion_inspect", "sweat_motion_beats", "sweat_motion_preview",
+                                                  "sweat_sgit_worktree_list", "sweat_sgit_worktree_status",
+                                                  "sweat_sgit_worktree_create", "sweat_sgit_worktree_commit",
+                                                  "sweat_sgit_worktree_remove", "sweat_gpu_doctor",
+                                                  "sweat_gpu_reflect", "sweat_gpu_render",
+                                                  "sweat_eval_list", "sweat_eval_compare", "sweat_eval_run"})
             check("mcp onboarding exec-gated state without SWEAT_MCP_EXEC",
                   wf["execution"]["state"] == "requires_exec"
                   and "list=true" in wf["execution"]["note"] and "sweat_gate without race" in wf["execution"]["note"]
                   and wf["writes"]["state"] == "available" and wf["compiler"]["state"] == "available"
-                  and wf["sdk"]["state"] == ("partial" if listed & {"spack", "smotion"} else "discovery_only"))
+                  and wf["sdk"]["state"] == ("partial" if listed & {"spack", "smotion", "sgit", "sgpu", "seval"} else "discovery_only"))
             check("mcp onboarding empty-workspace project and guidance",
                   data["project"] == {"detected": False, "kind": "none", "target": None,
                                        "workingDirectoryInRoot": True, "eligible": False}
@@ -1261,11 +1272,11 @@ def check_onboarding(base_env: dict[str, str]) -> None:
                   and "sweat_onboarding" in tools
                   and not ({"sweat_build", "sweat_run", "sweat_edit", "sweat_init", "sweat_test", "sweat_gate"} & tools.keys())
                   and data["server"]["visibleTools"] == len(tools) and set(flat) == set(tools))
-            check("mcp read-only catalog is exactly the 30 inspection tools in order",
-                  list(tools) == READ_ONLY_TOOLS and len(tools) == 30
-                  and data["server"]["visibleTools"] == 30
-                  and len(HIDDEN_READ_ONLY_TOOLS) == 25
-                  and len(READ_ONLY_TOOLS) + len(HIDDEN_READ_ONLY_TOOLS) == 55
+            check("mcp read-only catalog is exactly the 36 inspection tools in order",
+                  list(tools) == READ_ONLY_TOOLS and len(tools) == 36
+                  and data["server"]["visibleTools"] == 36
+                  and len(HIDDEN_READ_ONLY_TOOLS) == 30
+                  and len(READ_ONLY_TOOLS) + len(HIDDEN_READ_ONLY_TOOLS) == 66
                   and not (set(READ_ONLY_TOOLS) & set(HIDDEN_READ_ONLY_TOOLS))
                   and data["workflows"]["source"]["tools"] == ["sweat_read"])
             hidden_failures = []
@@ -1281,13 +1292,19 @@ def check_onboarding(base_env: dict[str, str]) -> None:
             check("mcp read-only mode still serves sweat_read and structured lint",
                   ro_read["path"] == "app/src/main.swt" and ro_read["text"]
                   and ro_lint == {"ok": True, "diagnostics": []})
+            expected_ro_sdk_state = ("partial" if (data["sdk"]["companions"]["sgit"]
+                                                   or data["sdk"]["companions"]["sgpu"]
+                                                   or data["sdk"]["companions"]["seval"]) else "discovery_only")
             check("mcp onboarding read-only+exec workflows",
                   execution["state"] == "hidden_read_only" and execution["tools"] == []
                   and "SWEAT_MCP_READ_ONLY=1" in execution["note"] and "SWEAT_MCP_EXEC=1" in execution["note"]
                   and data["workflows"]["build"]["tools"] == ["sweat_bit_audit"]
                   and data["workflows"]["build"]["state"] == "read_only_restricted"
-                  and data["workflows"]["sdk"]["tools"] == ["sweat_tools", "sweat_tool_help"]
-                  and data["workflows"]["sdk"]["state"] == "discovery_only"
+                  and data["workflows"]["sdk"]["tools"] == ["sweat_tools", "sweat_tool_help",
+                                                             "sweat_sgit_worktree_list", "sweat_sgit_worktree_status",
+                                                             "sweat_gpu_doctor", "sweat_gpu_reflect",
+                                                             "sweat_eval_list", "sweat_eval_compare"]
+                  and data["workflows"]["sdk"]["state"] == expected_ro_sdk_state
                   and data["workflows"]["writes"] == {"state": "hidden_read_only", "tools": [],
                                                       "note": "Write-capable tools are hidden while SWEAT_MCP_READ_ONLY=1."}
                   and data["guidance"] == []
@@ -1407,7 +1424,7 @@ def check_onboarding(base_env: dict[str, str]) -> None:
                   and not mcp_tool(proc, guide["tool"], **guide["arguments"])["isError"])
 
         # Optional companions gate only their own SDK operations.
-        for name in ("spack", "smotion"):
+        for name in ("spack", "smotion", "sgit", "sgpu", "seval"):
             dummy = isolated / name
             dummy.write_text("#!/bin/sh\nexit 0\n")
             dummy.chmod(0o755)
@@ -1416,17 +1433,20 @@ def check_onboarding(base_env: dict[str, str]) -> None:
                 _, data = onboard(proc)
                 if name == "spack":
                     check("mcp onboarding spack-only companions",
-                          data["sdk"]["companions"] == {"spack": True, "smotion": False}
+                          data["sdk"]["companions"] == {"spack": True, "smotion": False, "sgit": False,
+                                                         "sgpu": False, "seval": False}
                           and data["workflows"]["sdk"]["state"] == "partial"
-                          and "smotion is not" in data["workflows"]["sdk"]["note"])
-                else:
-                    check("mcp onboarding both companions with exec",
-                          data["sdk"]["companions"] == {"spack": True, "smotion": True}
+                          and "smotion" in data["workflows"]["sdk"]["note"]
+                          and "seval" in data["workflows"]["sdk"]["note"])
+                elif name == "seval":
+                    check("mcp onboarding all five companions with exec",
+                          data["sdk"]["companions"] == {"spack": True, "smotion": True, "sgit": True,
+                                                         "sgpu": True, "seval": True}
                           and data["workflows"]["sdk"]["state"] == "available")
         with launch(fresh_env(SWEAT_BIN=str(SWEAT), SWEAT_MCP_ROOT=str(ws)), ws,
                     binary=isolated / "sweat-mcp") as proc:
             _, data = onboard(proc)
-            check("mcp onboarding both companions without exec",
+            check("mcp onboarding all companions without exec",
                   data["workflows"]["sdk"]["state"] == "partial"
                   and "SWEAT_MCP_EXEC=1" in data["workflows"]["sdk"]["note"])
 
@@ -1974,8 +1994,10 @@ def main() -> int:
         r_tools = mcp_exchange(proc, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
         tnames = {t["name"] for t in r_tools["result"]["tools"]}
         tools = r_tools["result"]["tools"]
-        check("mcp advertises 55 distinct tools", len(tnames) == len(tools) == 55
-              and "sweat_read" in tnames and "sweat_edit" in tnames)
+        check("mcp advertises 66 distinct tools", len(tnames) == len(tools) == 66
+              and "sweat_read" in tnames and "sweat_edit" in tnames
+              and "sweat_sgit_worktree_create" in tnames and "sweat_gpu_reflect" in tnames
+              and "sweat_eval_run" in tnames)
         check("all manifest tools advertised exactly once", tnames == set(manifest["tools"]) and
               len(manifest["tools"]) == len(tnames))
         properties = {t["name"]: t["inputSchema"]["properties"] for t in tools}
@@ -2288,9 +2310,169 @@ fn main() -> Unit {}
     check_oneshot(env)
     check_workflows(env)
     check_simulate(env)
+    check_sgit_worktrees(env)
+    check_sgpu_and_seval_mcp(env)
 
     print(f"\nResult: {passed}/{passed + failed} passed, {failed} failed")
     return 0 if failed == 0 else 1
+
+
+def check_sgpu_and_seval_mcp(base_env: dict[str, str]) -> None:
+    sgpu_bin = MCP.with_name("sgpu")
+    seval_bin = MCP.with_name("seval")
+    if not sgpu_bin.is_file():
+        sgpu_bin = ROOT / "build" / "sgpu"
+    if not seval_bin.is_file():
+        seval_bin = ROOT / "build" / "seval"
+    if not sgpu_bin.is_file() or not seval_bin.is_file():
+        print("  SKIP  mcp sgpu/seval live tests (build/sgpu or build/seval not built)")
+        return
+    with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="sweat_mcp_gpu_eval_") as td:
+        tmp = Path(td)
+        spv_src = ROOT / "tests" / "fixtures" / "shaders" / "vk-triangle" / "triangle.frag.spv"
+        spv = tmp / "tri.frag.spv"
+        shutil.copy2(spv_src, spv)
+        suite = tmp / "suite.json"
+        suite.write_text(json.dumps({
+            "name": "mcp-eval-smoke",
+            "profile": "local-dev",
+            "cases": [{
+                "id": "echo-ok",
+                "title": "hello stdout",
+                "checks": [
+                    {"kind": "cmd_ok", "cmd": ["echo", "sweat-eval-mcp"]},
+                    {"kind": "stdout_contains", "expected": "sweat-eval-mcp"},
+                ],
+            }],
+        }))
+
+        # Without SWEAT_MCP_EXEC: read-only doctor/reflect/list work; render/run fail closed
+        no_exec_env = dict(base_env)
+        no_exec_env.pop("SWEAT_MCP_EXEC", None)
+        no_exec_env["SWEAT_MCP_ROOT"] = str(tmp)
+        with subprocess.Popen([MCP], cwd=tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=no_exec_env) as proc:
+            doc = tool_json(proc, "sweat_gpu_doctor")
+            ref = tool_json(proc, "sweat_gpu_reflect", path="tri.frag.spv")
+            lst = tool_json(proc, "sweat_eval_list", path="suite.json")
+            check("mcp sweat_gpu_doctor and sweat_gpu_reflect work without SWEAT_MCP_EXEC",
+                  doc["mock_ready"] is True and ref["word_count"] > 0
+                  and ref["stage"] == "fragment", str((doc, ref)))
+            check("mcp sweat_eval_list discovers suite cases without execution",
+                  lst["suite"] == "mcp-eval-smoke" and lst["case_count"] == 1, str(lst))
+            check("mcp sweat_gpu_render and sweat_eval_run require SWEAT_MCP_EXEC=1",
+                  mcp_tool(proc, "sweat_gpu_render", path="tri.frag.spv", output="out.png", backend="mock")["isError"]
+                  and mcp_tool(proc, "sweat_eval_run", path="suite.json")["isError"])
+
+        # With SWEAT_MCP_EXEC=1: render PNG, run eval suite, save runs, compare
+        exec_env = dict(base_env)
+        exec_env["SWEAT_MCP_EXEC"] = "1"
+        exec_env["SWEAT_MCP_ROOT"] = str(tmp)
+        with subprocess.Popen([MCP], cwd=tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=exec_env) as proc:
+            ren = tool_json(proc, "sweat_gpu_render", path="tri.frag.spv", output="mock.png",
+                            width=32, height=32, backend="mock")
+            check("mcp sweat_gpu_render renders PNG atomically",
+                  ren["backend"] == "mock" and (tmp / "mock.png").is_file()
+                  and (tmp / "mock.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", str(ren))
+            check("mcp sweat_gpu_render refuses overwriting existing PNG",
+                  mcp_tool(proc, "sweat_gpu_render", path="tri.frag.spv", output="mock.png", backend="mock")["isError"])
+
+            run1 = tool_json(proc, "sweat_eval_run", path="suite.json", save_run="run1.json")
+            run2 = tool_json(proc, "sweat_eval_run", path="suite.json", save_run="run2.json")
+            cmp_r = tool_json(proc, "sweat_eval_compare", baseline="run1.json", candidate="run2.json")
+            check("mcp sweat_eval_run and sweat_eval_compare complete end-to-end",
+                  run1["passed_cases"] == 1 and run1["failed_cases"] == 0 and run2["passed_cases"] == 1
+                  and (tmp / "run1.json").is_file() and (tmp / "run2.json").is_file()
+                  and cmp_r["verdict"] == "unchanged", str((run1, cmp_r)))
+
+        # Read-only session keeps doctor/reflect/list/compare accessible
+        ro_env = dict(exec_env)
+        ro_env["SWEAT_MCP_READ_ONLY"] = "1"
+        with subprocess.Popen([MCP], cwd=tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=ro_env) as ro_proc:
+            ro_doc = tool_json(ro_proc, "sweat_gpu_doctor")
+            ro_cmp = tool_json(ro_proc, "sweat_eval_compare", baseline="run1.json", candidate="run2.json")
+            check("mcp read-only mode serves sgpu doctor and seval compare",
+                  ro_doc["mock_ready"] is True and ro_cmp["verdict"] == "unchanged")
+
+
+def check_sgit_worktrees(base_env: dict[str, str]) -> None:
+    sgit_bin = MCP.with_name("sgit")
+    if not sgit_bin.is_file():
+        sgit_bin = ROOT / "build" / "sgit"
+    if not sgit_bin.is_file():
+        print("  SKIP  mcp sgit worktree live tests (build/sgit not built)")
+        return
+    with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="sweat_mcp_sgit_") as td:
+        tmp = Path(td)
+        repo = tmp / "pkg"
+        (repo / "src").mkdir(parents=True)
+        (repo / "sweat.json").write_text('{"name":"wtmcp","version":"0.1.0","src":"src"}\n')
+        (repo / "src" / "main.swt").write_text(
+            'module wtmcp.main\n@forbid(unsafe)\npub fn val() -> Int { 10 }\n'
+            'fn main() io { std.io.println("{val()}") }\n'
+            'test "val check" { assert(val() == 10) }\n'
+        )
+        subprocess.run([str(sgit_bin), "init", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run([str(sgit_bin), "add", "-A"], cwd=repo, check=True, capture_output=True)
+        subprocess.run([str(sgit_bin), "commit", "-m", "initial"], cwd=repo, check=True, capture_output=True)
+
+        env = dict(base_env)
+        env["SWEAT_MCP_EXEC"] = "1"
+        env["SWEAT_MCP_ROOT"] = str(tmp)
+        with subprocess.Popen([MCP], cwd=tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
+            created = tool_json(proc, "sweat_sgit_worktree_create", name="agent1", path="pkg")
+            wt_dir = Path(created["checkout_path"])
+            check("mcp sweat_sgit_worktree_create creates CoW checkout",
+                  created["name"] == "agent1" and created["mode"] in ("reflink", "hardlink", "overlayfs", "copy")
+                  and wt_dir.is_dir() and (wt_dir / "src" / "main.swt").is_file(), str(created))
+
+            listed = tool_json(proc, "sweat_sgit_worktree_list", path="pkg")
+            check("mcp sweat_sgit_worktree_list sees created worktree",
+                  listed["count"] == 1 and listed["worktrees"][0]["name"] == "agent1", str(listed))
+
+            # Edit worktree copy without touching main repo
+            (wt_dir / "src" / "main.swt").write_text(
+                'module wtmcp.main\n@forbid(unsafe)\npub fn val() -> Int { 42 }\n'
+                'fn main() io { std.io.println("{val()}") }\n'
+                'test "val check" { assert(val() == 42) }\n'
+            )
+            st = tool_json(proc, "sweat_sgit_worktree_status", name="agent1", path="pkg")
+            check("mcp sweat_sgit_worktree_status detects modified file",
+                  st["modified"] == ["src/main.swt"] and not st["clean"], str(st))
+
+            chk = tool_json(proc, "sweat_check", path="pkg", worktree="agent1", structured=True)
+            lnt = tool_json(proc, "sweat_lint", path="pkg", worktree="agent1", structured=True)
+            tst = tool_json(proc, "sweat_test", path="pkg", worktree="agent1")
+            gat = tool_json(proc, "sweat_gate", path="pkg", worktree="agent1")
+            check("mcp check/lint/test/gate execute directly against worktree",
+                  chk["ok"] and lnt["ok"] and tst["passed"] == 1 and tst["failed"] == 0
+                  and gat["ok"] and gat["stages"]["test"]["executed"], str((chk, lnt, tst, gat)))
+
+            # Main repo remains untouched (still 10)
+            check("mcp worktree edits leave main repo untouched",
+                  "val() == 10" in (repo / "src" / "main.swt").read_text())
+
+            # Traversal worktree names must be rejected
+            check("mcp rejects traversal worktree name",
+                  mcp_tool(proc, "sweat_check", path="pkg", worktree="../escape")["isError"]
+                  and mcp_tool(proc, "sweat_sgit_worktree_create", name="../bad", path="pkg")["isError"])
+
+            # Read-only session allows list/status while hiding create/commit/remove
+            ro_env = dict(env)
+            ro_env["SWEAT_MCP_READ_ONLY"] = "1"
+            with subprocess.Popen([MCP], cwd=tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=ro_env) as ro_proc:
+                ro_list = tool_json(ro_proc, "sweat_sgit_worktree_list", path="pkg")
+                ro_st = tool_json(ro_proc, "sweat_sgit_worktree_status", name="agent1", path="pkg")
+                check("mcp read-only mode serves sgit worktree list and status",
+                      ro_list["count"] == 1 and ro_st["modified"] == ["src/main.swt"])
+
+            committed = tool_json(proc, "sweat_sgit_worktree_commit", name="agent1", path="pkg", message="agent1 update")
+            check("mcp sweat_sgit_worktree_commit produces PQC commit and change_id",
+                  committed["name"] == "agent1" and len(committed["commit_oid"]) == 64
+                  and len(committed["change_id"]) == 32, str(committed))
+
+            removed = tool_json(proc, "sweat_sgit_worktree_remove", name="agent1", path="pkg")
+            check("mcp sweat_sgit_worktree_remove cleans up worktree",
+                  removed["ok"] and removed["removed"] == "agent1" and not wt_dir.exists(), str(removed))
 
 
 def check_simulate(base_env: dict[str, str]) -> None:

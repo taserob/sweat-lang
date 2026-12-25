@@ -1,0 +1,1042 @@
+module sweat_vcs.merge
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+// Line Diff, 3-Way Text Merge, Sweat AST/Declaration-Level 3-Way Semantic Merge,
+// and O(1) Merkle Tree Splice with First-Class Conflict Objects.
+
+use std.rt (to_u32, to_usize)
+use std.unicode (is_valid_utf8)
+use sweat_vcs (
+  MODE_CONFLICT, MODE_DIR, OBJ_CONFLICT, Oid, bytes_append, bytes_slice,
+  is_zero_oid, oid_eq, zero_oid
+)
+use sweat_vcs.model (
+  ConflictObj, FlatEntry, TreeEntry, TreeObj, build_tree_from_flat,
+  encode_conflict, flatten_tree_with_store, read_commit_with_store, read_tree,
+  sort_flat_entries
+)
+use sweat_vcs.pack (
+  PackBatch, PackStore, pack_batch_add, pack_batch_add_blob
+)
+
+// =========================================================================
+// Line Splitting & Unified Diff
+// =========================================================================
+
+pub fn split_lines_keep(s: String) -> List[String] {
+  var out: List[String] = List.empty()
+  if s.is_empty() { return out }
+  var start: USize = 0usize
+  let n = s.len()
+  while start < n {
+    match s.find_byte(10u8, start) {
+      .some(nl) {
+        (inout out).push(s.slice(start, nl + 1usize))
+        start = nl + 1usize
+      }
+      .none {
+        (inout out).push(s.slice(start, n))
+        break
+      }
+    }
+  }
+  out
+}
+
+pub fn join_lines(ref lines: List[String]) -> String {
+  var total: USize = 0usize
+  var i: USize = 0usize
+  while i < lines.len() {
+    total += lines[i].len()
+    i += 1usize
+  }
+  var buf = Bytes.with_capacity(total)
+  i = 0usize
+  while i < lines.len() {
+    (inout buf).extend(lines[i])
+    i += 1usize
+  }
+  buf.as_string()
+}
+
+// Intern lines in two slices to compact U32 IDs so O(na * nb) LCS DP compares
+// single 32-bit integers instead of performing repeated full-string comparisons.
+fn intern_line_ids(ref a: List[String], a_lo: USize, na: USize, ref b: List[String], b_lo: USize, nb: USize) -> (List[U32], List[U32]) {
+  var ids_map: Map[String, U32] = Map.with_capacity(na + nb)
+  var next_id: U32 = 1u32
+  var ia: List[U32] = List.with_capacity(na)
+  var i: USize = 0usize
+  while i < na {
+    let s = ref a[a_lo + i]
+    match ids_map.get(s) {
+      .some(v) { (inout ia).push(v) }
+      .none {
+        let v = next_id
+        next_id += 1u32
+        (inout ids_map).set(a[a_lo + i], v)
+        (inout ia).push(v)
+      }
+    }
+    i += 1usize
+  }
+  var ib: List[U32] = List.with_capacity(nb)
+  var j: USize = 0usize
+  while j < nb {
+    let s = ref b[b_lo + j]
+    match ids_map.get(s) {
+      .some(v) { (inout ib).push(v) }
+      .none {
+        let v = next_id
+        next_id += 1u32
+        (inout ids_map).set(b[b_lo + j], v)
+        (inout ib).push(v)
+      }
+    }
+    j += 1usize
+  }
+  (ia, ib)
+}
+
+@inline(always)
+fn push_prefixed_line(inout out: Bytes, prefix: U8, ref line: String) -> Unit {
+  (inout out).push(prefix)
+  (inout out).extend(line)
+  if !line.ends_with("\n") { (inout out).push(10u8) }
+}
+
+// Compute unified diff between two text strings (bounded LCS DP for small/medium
+// files with clean prefix/suffix trimming so large files stay fast).
+pub fn unified_diff(label_a: String, a_text: String, label_b: String, b_text: String) -> String {
+  if a_text == b_text { return "" }
+  let a = split_lines_keep(a_text)
+  let b = split_lines_keep(b_text)
+  var pfx: USize = 0usize
+  while pfx < a.len() && pfx < b.len() && a[pfx] == b[pfx] {
+    pfx += 1usize
+  }
+  var a_end = a.len()
+  var b_end = b.len()
+  while a_end > pfx && b_end > pfx && a[a_end - 1usize] == b[b_end - 1usize] {
+    a_end -= 1usize
+    b_end -= 1usize
+  }
+  let na = a_end - pfx
+  let nb = b_end - pfx
+
+  var out = Bytes.with_capacity(256usize + (na + nb) * 48usize)
+  (inout out).extend("--- a/{label_a}\n+++ b/{label_b}\n")
+  let ctx_start = if pfx > 3usize { pfx - 3usize } else { 0usize }
+  let ctx_a_end = if a_end + 3usize < a.len() { a_end + 3usize } else { a.len() }
+  let ctx_b_end = if b_end + 3usize < b.len() { b_end + 3usize } else { b.len() }
+  let h_a_len = ctx_a_end - ctx_start
+  let h_b_len = ctx_b_end - ctx_start
+  (inout out).extend("@@ -{ctx_start + 1usize},{h_a_len} +{ctx_start + 1usize},{h_b_len} @@\n")
+
+  // Leading context
+  var k = ctx_start
+  while k < pfx {
+    push_prefixed_line(inout out, 32u8, a[k])
+    k += 1usize
+  }
+
+  // LCS table for bounded middle region (<= 1024 lines each side); else block hunk
+  if na * nb <= 262144usize {
+    let (ia, ib) = intern_line_ids(a, pfx, na, b, pfx, nb)
+    let cols = nb + 1usize
+    var dp: List[U32] = List.filled((na + 1usize) * cols, 0u32)
+    var ii = na
+    while ii > 0usize {
+      ii -= 1usize
+      let a_id = ia[ii]
+      let row_cur = ii * cols
+      let row_nxt = row_cur + cols
+      var jj = nb
+      while jj > 0usize {
+        jj -= 1usize
+        if a_id == ib[jj] {
+          dp[row_cur + jj] = dp[row_nxt + jj + 1usize] + 1u32
+        } else {
+          let d1 = dp[row_nxt + jj]
+          let d2 = dp[row_cur + jj + 1usize]
+          dp[row_cur + jj] = if d1 >= d2 { d1 } else { d2 }
+        }
+      }
+    }
+    var x: USize = 0usize
+    var y: USize = 0usize
+    while x < na || y < nb {
+      if x < na && y < nb && ia[x] == ib[y] {
+        push_prefixed_line(inout out, 32u8, a[pfx + x])
+        x += 1usize
+        y += 1usize
+      } else if y < nb && (x == na || dp[x * cols + (y + 1usize)] >= dp[(x + 1usize) * cols + y]) {
+        push_prefixed_line(inout out, 43u8, b[pfx + y])
+        y += 1usize
+      } else {
+        push_prefixed_line(inout out, 45u8, a[pfx + x])
+        x += 1usize
+      }
+    }
+  } else {
+    var x = pfx
+    while x < a_end {
+      push_prefixed_line(inout out, 45u8, a[x])
+      x += 1usize
+    }
+    var y = pfx
+    while y < b_end {
+      push_prefixed_line(inout out, 43u8, b[y])
+      y += 1usize
+    }
+  }
+
+  // Trailing context
+  var t = a_end
+  while t < ctx_a_end {
+    push_prefixed_line(inout out, 32u8, a[t])
+    t += 1usize
+  }
+  out.as_string()
+}
+
+// =========================================================================
+// 3-Way Line Merge
+// =========================================================================
+
+pub struct TextMergeResult {
+  pub merged: String
+  pub has_conflict: Bool
+  pub conflict_count: USize
+}
+
+struct EditHunk {
+  base_start: USize
+  base_end: USize
+  replacement: List[String]
+}
+
+fn compute_edit_hunks(ref base: List[String], ref side: List[String]) -> List[EditHunk] {
+  var hunks: List[EditHunk] = List.empty()
+  var pfx: USize = 0usize
+  while pfx < base.len() && pfx < side.len() && base[pfx] == side[pfx] {
+    pfx += 1usize
+  }
+  var b_end = base.len()
+  var s_end = side.len()
+  while b_end > pfx && s_end > pfx && base[b_end - 1usize] == side[s_end - 1usize] {
+    b_end -= 1usize
+    s_end -= 1usize
+  }
+  let nb = b_end - pfx
+  let ns = s_end - pfx
+  if nb == 0usize && ns == 0usize { return hunks }
+
+  if nb * ns > 262144usize {
+    var rep: List[String] = List.empty()
+    var k = pfx
+    while k < s_end {
+      (inout rep).push(side[k])
+      k += 1usize
+    }
+    (inout hunks).push(EditHunk(base_start: pfx, base_end: b_end, replacement: rep))
+    return hunks
+  }
+
+  // Exact LCS alignment to extract minimal non-overlapping hunks
+  let (ib, iside) = intern_line_ids(base, pfx, nb, side, pfx, ns)
+  let cols = ns + 1usize
+  var dp: List[U32] = List.filled((nb + 1usize) * cols, 0u32)
+  var ii = nb
+  while ii > 0usize {
+    ii -= 1usize
+    let b_id = ib[ii]
+    let row_cur = ii * cols
+    let row_nxt = row_cur + cols
+    var jj = ns
+    while jj > 0usize {
+      jj -= 1usize
+      if b_id == iside[jj] {
+        dp[row_cur + jj] = dp[row_nxt + jj + 1usize] + 1u32
+      } else {
+        let d1 = dp[row_nxt + jj]
+        let d2 = dp[row_cur + jj + 1usize]
+        dp[row_cur + jj] = if d1 >= d2 { d1 } else { d2 }
+      }
+    }
+  }
+  var x: USize = 0usize
+  var y: USize = 0usize
+  while x < nb || y < ns {
+    if x < nb && y < ns && ib[x] == iside[y] {
+      x += 1usize
+      y += 1usize
+      continue
+    }
+    let h_start = pfx + x
+    var rep: List[String] = List.empty()
+    while (x < nb || y < ns) && !(x < nb && y < ns && ib[x] == iside[y]) {
+      if y < ns && (x == nb || dp[x * cols + (y + 1usize)] >= dp[(x + 1usize) * cols + y]) {
+        (inout rep).push(side[pfx + y])
+        y += 1usize
+      } else {
+        x += 1usize
+      }
+    }
+    (inout hunks).push(EditHunk(base_start: h_start, base_end: pfx + x, replacement: rep))
+  }
+  hunks
+}
+
+fn lines_equal(ref a: List[String], ref b: List[String]) -> Bool {
+  if a.len() != b.len() { return false }
+  var i: USize = 0usize
+  while i < a.len() {
+    if a[i] != b[i] { return false }
+    i += 1usize
+  }
+  true
+}
+
+pub fn merge_text_3way(
+  base_text: String,
+  ours_text: String,
+  theirs_text: String,
+  ours_label: String,
+  theirs_label: String
+) -> TextMergeResult {
+  if ours_text == theirs_text {
+    return TextMergeResult(merged: ours_text, has_conflict: false, conflict_count: 0usize)
+  }
+  if ours_text == base_text {
+    return TextMergeResult(merged: theirs_text, has_conflict: false, conflict_count: 0usize)
+  }
+  if theirs_text == base_text {
+    return TextMergeResult(merged: ours_text, has_conflict: false, conflict_count: 0usize)
+  }
+
+  let base = split_lines_keep(base_text)
+  let ours = split_lines_keep(ours_text)
+  let theirs = split_lines_keep(theirs_text)
+  let oh = compute_edit_hunks(base, ours)
+  let th = compute_edit_hunks(base, theirs)
+
+  var out: List[String] = List.empty()
+  var base_pos: USize = 0usize
+  var oi: USize = 0usize
+  var ti: USize = 0usize
+  var conflicts: USize = 0usize
+
+  while oi < oh.len() || ti < th.len() {
+    let has_o = oi < oh.len()
+    let has_t = ti < th.len()
+    if has_o && (!has_t || oh[oi].base_end < th[ti].base_start || (oh[oi].base_end == th[ti].base_start && oh[oi].base_start < th[ti].base_start)) {
+      let h = oh[oi]
+      while base_pos < h.base_start {
+        (inout out).push(base[base_pos])
+        base_pos += 1usize
+      }
+      var k: USize = 0usize
+      while k < h.replacement.len() {
+        (inout out).push(h.replacement[k])
+        k += 1usize
+      }
+      base_pos = h.base_end
+      oi += 1usize
+    } else if has_t && (!has_o || th[ti].base_end < oh[oi].base_start || (th[ti].base_end == oh[oi].base_start && th[ti].base_start < oh[oi].base_start)) {
+      let h = th[ti]
+      while base_pos < h.base_start {
+        (inout out).push(base[base_pos])
+        base_pos += 1usize
+      }
+      var k: USize = 0usize
+      while k < h.replacement.len() {
+        (inout out).push(h.replacement[k])
+        k += 1usize
+      }
+      base_pos = h.base_end
+      ti += 1usize
+    } else {
+      // Overlapping edit region — gather full transitive overlap span
+      let span_start = if oh[oi].base_start < th[ti].base_start { oh[oi].base_start } else { th[ti].base_start }
+      var span_end = if oh[oi].base_end > th[ti].base_end { oh[oi].base_end } else { th[ti].base_end }
+      let oi_start = oi
+      let ti_start = ti
+      oi += 1usize
+      ti += 1usize
+      var grew = true
+      while grew {
+        grew = false
+        while oi < oh.len() && oh[oi].base_start <= span_end {
+          if oh[oi].base_end > span_end { span_end = oh[oi].base_end }
+          oi += 1usize
+          grew = true
+        }
+        while ti < th.len() && th[ti].base_start <= span_end {
+          if th[ti].base_end > span_end { span_end = th[ti].base_end }
+          ti += 1usize
+          grew = true
+        }
+      }
+      while base_pos < span_start {
+        (inout out).push(base[base_pos])
+        base_pos += 1usize
+      }
+      // Reconstruct ours and theirs across [span_start, span_end)
+      var o_seg: List[String] = List.empty()
+      var op = span_start
+      var ok = oi_start
+      while ok < oi {
+        while op < oh[ok].base_start { (inout o_seg).push(base[op]); op += 1usize }
+        var r: USize = 0usize
+        while r < oh[ok].replacement.len() { (inout o_seg).push(oh[ok].replacement[r]); r += 1usize }
+        op = oh[ok].base_end
+        ok += 1usize
+      }
+      while op < span_end { (inout o_seg).push(base[op]); op += 1usize }
+
+      var t_seg: List[String] = List.empty()
+      var tp = span_start
+      var tk = ti_start
+      while tk < ti {
+        while tp < th[tk].base_start { (inout t_seg).push(base[tp]); tp += 1usize }
+        var r: USize = 0usize
+        while r < th[tk].replacement.len() { (inout t_seg).push(th[tk].replacement[r]); r += 1usize }
+        tp = th[tk].base_end
+        tk += 1usize
+      }
+      while tp < span_end { (inout t_seg).push(base[tp]); tp += 1usize }
+
+      if lines_equal(o_seg, t_seg) {
+        var r: USize = 0usize
+        while r < o_seg.len() { (inout out).push(o_seg[r]); r += 1usize }
+      } else {
+        conflicts += 1usize
+        (inout out).push("<<<<<<< {ours_label}\n")
+        var r1: USize = 0usize
+        while r1 < o_seg.len() { (inout out).push(o_seg[r1]); r1 += 1usize }
+        (inout out).push("=======\n")
+        var r2: USize = 0usize
+        while r2 < t_seg.len() { (inout out).push(t_seg[r2]); r2 += 1usize }
+        (inout out).push(">>>>>>> {theirs_label}\n")
+      }
+      base_pos = span_end
+    }
+  }
+  while base_pos < base.len() {
+    (inout out).push(base[base_pos])
+    base_pos += 1usize
+  }
+  TextMergeResult(merged: join_lines(out), has_conflict: conflicts > 0usize, conflict_count: conflicts)
+}
+
+// =========================================================================
+// Sweat AST / Declaration-Level 3-Way Semantic Merge (.swt files!)
+//
+// Two agents editing different functions, adding new functions at EOF, or
+// adding different `use` imports in the SAME .swt file merge with ZERO
+// conflicts. Same-declaration concurrent edits fall back to 3-way merge
+// scoped strictly to that single declaration.
+// =========================================================================
+
+struct SwtDecl {
+  key: String    // e.g. "use:std.fs", "fn:parse_header", "struct:PackBatch", "test:..."
+  text: String   // Exact source text (including leading doc/comment lines)
+}
+
+fn is_ident_byte(b: U8) -> Bool {
+  (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+fn extract_ident_after(s: String, start: USize) -> String {
+  var i = start
+  while i < s.len() && (s.byte_at(i) == 32u8 || s.byte_at(i) == 9u8) { i += 1usize }
+  let b = i
+  while i < s.len() && is_ident_byte(s.byte_at(i)) { i += 1usize }
+  s.slice(b, i)
+}
+
+fn classify_top_decl_header(trimmed: String) -> Option[String] {
+  var s = trimmed
+  if s.starts_with("pub ") { s = s.slice(4usize, s.len()).trim() }
+  if s.starts_with("pkg ") { s = s.slice(4usize, s.len()).trim() }
+  if s.starts_with("comptime ") { s = s.slice(9usize, s.len()).trim() }
+  if s.starts_with("extern ") { s = s.slice(7usize, s.len()).trim() }
+  if s.starts_with("fn ") {
+    let nm = extract_ident_after(s, 3usize)
+    if !nm.is_empty() { return Option.some("fn:" + nm) }
+  }
+  if s.starts_with("struct ") {
+    let nm = extract_ident_after(s, 7usize)
+    if !nm.is_empty() { return Option.some("struct:" + nm) }
+  }
+  if s.starts_with("enum ") {
+    let nm = extract_ident_after(s, 5usize)
+    if !nm.is_empty() { return Option.some("enum:" + nm) }
+  }
+  if s.starts_with("trait ") {
+    let nm = extract_ident_after(s, 6usize)
+    if !nm.is_empty() { return Option.some("trait:" + nm) }
+  }
+  if s.starts_with("type ") {
+    let nm = extract_ident_after(s, 5usize)
+    if !nm.is_empty() { return Option.some("type:" + nm) }
+  }
+  if s.starts_with("const ") {
+    let nm = extract_ident_after(s, 6usize)
+    if !nm.is_empty() { return Option.some("const:" + nm) }
+  }
+  if s.starts_with("impl ") {
+    let hdr = match s.index_of("{") {
+      .some(idx) { s.slice(5usize, idx).trim() }
+      .none { s.slice(5usize, s.len()).trim() }
+    }
+    if !hdr.is_empty() { return Option.some("impl:" + hdr) }
+  }
+  if s.starts_with("test \"") {
+    let rest = s.slice(6usize, s.len())
+    match rest.index_of("\"") {
+      .some(q) { return Option.some("test:" + rest.slice(0usize, q)) }
+      .none {}
+    }
+  }
+  if s.starts_with("use ") {
+    return Option.some("use:" + s)
+  }
+  if s.starts_with("module ") {
+    return Option.some("module:" + s)
+  }
+  Option.none
+}
+
+// Track brace/paren depth ignoring string literals and // line comments
+fn update_depth_for_line(line: String, inout brace: Int, inout paren: Int) -> Unit {
+  var in_str = false
+  var esc = false
+  var i: USize = 0usize
+  while i < line.len() {
+    let b = line.byte_at(i)
+    if in_str {
+      if esc { esc = false }
+      else if b == 92u8 { esc = true }
+      else if b == 34u8 { in_str = false }
+    } else {
+      if b == 47u8 && i + 1usize < line.len() && line.byte_at(i + 1usize) == 47u8 {
+        break
+      }
+      if b == 34u8 { in_str = true }
+      else if b == 123u8 { brace += 1 }
+      else if b == 125u8 { brace -= 1 }
+      else if b == 40u8 { paren += 1 }
+      else if b == 41u8 { paren -= 1 }
+    }
+    i += 1usize
+  }
+}
+
+fn parse_swt_top_decls(src: String) -> Option[List[SwtDecl]] {
+  let lines = split_lines_keep(src)
+  var decls: List[SwtDecl] = List.empty()
+  var seen_keys: Map[String, Bool] = Map.empty()
+  var pending_leading = Bytes.empty()
+  var brace = 0
+  var paren = 0
+  var i: USize = 0usize
+  while i < lines.len() {
+    let line = lines[i]
+    let trimmed = line.trim()
+    // Attach comments, attributes (@...), and blank lines to the following declaration
+    if brace == 0 && paren == 0 && (trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("@")) {
+      (inout pending_leading).extend(line)
+      i += 1usize
+      continue
+    }
+    if brace == 0 && paren == 0 {
+      match classify_top_decl_header(trimmed) {
+        .none {
+          // Unknown top-level construct -> fall back safely to line merge
+          return Option.none
+        }
+        .some(key) {
+          if seen_keys.get(key).is_some() {
+            // Duplicate declaration key -> fall back safely to line merge
+            return Option.none
+          }
+          (inout seen_keys).set(key, true)
+          var body = Bytes.empty()
+          bytes_append(inout body, pending_leading)
+          pending_leading = Bytes.empty()
+          (inout body).extend(line)
+          update_depth_for_line(line, inout brace, inout paren)
+          i += 1usize
+          while i < lines.len() && (brace > 0 || paren > 0) {
+            let l2 = lines[i]
+            (inout body).extend(l2)
+            update_depth_for_line(l2, inout brace, inout paren)
+            i += 1usize
+          }
+          if brace != 0 || paren != 0 { return Option.none }
+          (inout decls).push(SwtDecl(key: key, text: body.as_string()))
+          continue
+        }
+      }
+    }
+    return Option.none
+  }
+  if pending_leading.len() > 0usize {
+    (inout decls).push(SwtDecl(key: "__trailing__", text: pending_leading.as_string()))
+  }
+  Option.some(decls)
+}
+
+pub fn merge_sweat_source(
+  base_text: String,
+  ours_text: String,
+  theirs_text: String,
+  ours_label: String,
+  theirs_label: String
+) -> TextMergeResult {
+  if ours_text == theirs_text {
+    return TextMergeResult(merged: ours_text, has_conflict: false, conflict_count: 0usize)
+  }
+  if ours_text == base_text {
+    return TextMergeResult(merged: theirs_text, has_conflict: false, conflict_count: 0usize)
+  }
+  if theirs_text == base_text {
+    return TextMergeResult(merged: ours_text, has_conflict: false, conflict_count: 0usize)
+  }
+
+  let base_opt = parse_swt_top_decls(base_text)
+  let ours_opt = parse_swt_top_decls(ours_text)
+  let theirs_opt = parse_swt_top_decls(theirs_text)
+  if base_opt.is_none() || ours_opt.is_none() || theirs_opt.is_none() {
+    return merge_text_3way(base_text, ours_text, theirs_text, ours_label, theirs_label)
+  }
+  let base_decls = match base_opt { .some(v) { v } .none { List.empty() } }
+  let ours_decls = match ours_opt { .some(v) { v } .none { List.empty() } }
+  let theirs_decls = match theirs_opt { .some(v) { v } .none { List.empty() } }
+
+  var base_map: Map[String, String] = Map.empty()
+  var ours_map: Map[String, String] = Map.empty()
+  var theirs_map: Map[String, String] = Map.empty()
+  var order: List[String] = List.empty()
+  var order_seen: Map[String, Bool] = Map.empty()
+
+  var i: USize = 0usize
+  while i < base_decls.len() {
+    let d = base_decls[i]
+    (inout base_map).set(d.key, d.text)
+    if order_seen.get(d.key).is_none() {
+      (inout order_seen).set(d.key, true)
+      (inout order).push(d.key)
+    }
+    i += 1usize
+  }
+  i = 0usize
+  while i < ours_decls.len() {
+    let d = ours_decls[i]
+    (inout ours_map).set(d.key, d.text)
+    if order_seen.get(d.key).is_none() {
+      (inout order_seen).set(d.key, true)
+      (inout order).push(d.key)
+    }
+    i += 1usize
+  }
+  i = 0usize
+  while i < theirs_decls.len() {
+    let d = theirs_decls[i]
+    (inout theirs_map).set(d.key, d.text)
+    if order_seen.get(d.key).is_none() {
+      (inout order_seen).set(d.key, true)
+      (inout order).push(d.key)
+    }
+    i += 1usize
+  }
+
+  // Emit module + use imports first, then non-trailing decls, then __trailing__
+  var out_buf = Bytes.empty()
+  var conflicts: USize = 0usize
+  var phase: Int = 0
+  while phase < 4 {
+    var k: USize = 0usize
+    while k < order.len() {
+      let key = order[k]
+      let in_phase = if phase == 0 {
+        key.starts_with("module:")
+      } else if phase == 1 {
+        key.starts_with("use:")
+      } else if phase == 2 {
+        !key.starts_with("module:") && !key.starts_with("use:") && key != "__trailing__"
+      } else {
+        key == "__trailing__"
+      }
+      if !in_phase {
+        k += 1usize
+        continue
+      }
+      let b_val = base_map.get(key)
+      let o_val = ours_map.get(key)
+      let t_val = theirs_map.get(key)
+      let has_b = b_val.is_some()
+      let has_o = o_val.is_some()
+      let has_t = t_val.is_some()
+      let bs = match b_val { .some(v) { v } .none { "" } }
+      let os = match o_val { .some(v) { v } .none { "" } }
+      let ts = match t_val { .some(v) { v } .none { "" } }
+
+      if has_o && has_t {
+        if os == ts {
+          (inout out_buf).extend(os)
+        } else if has_b && os == bs {
+          (inout out_buf).extend(ts)
+        } else if has_b && ts == bs {
+          (inout out_buf).extend(os)
+        } else {
+          let sub = merge_text_3way(bs, os, ts, ours_label, theirs_label)
+          (inout out_buf).extend(sub.merged)
+          conflicts += sub.conflict_count
+        }
+      } else if has_o && !has_t {
+        if !has_b {
+          // Added only in ours
+          (inout out_buf).extend(os)
+        } else if os == bs {
+          // Unchanged in ours, deleted in theirs -> delete cleanly
+        } else {
+          // Modified in ours, deleted in theirs -> conflict
+          conflicts += 1usize
+          (inout out_buf).extend("<<<<<<< {ours_label} (modified {key})\n{os}=======\n>>>>>>> {theirs_label} (deleted {key})\n")
+        }
+      } else if !has_o && has_t {
+        if !has_b {
+          // Added only in theirs
+          (inout out_buf).extend(ts)
+        } else if ts == bs {
+          // Deleted in ours, unchanged in theirs -> delete cleanly
+        } else {
+          conflicts += 1usize
+          (inout out_buf).extend("<<<<<<< {ours_label} (deleted {key})\n=======\n{ts}>>>>>>> {theirs_label} (modified {key})\n")
+        }
+      }
+      k += 1usize
+    }
+    phase += 1
+  }
+  TextMergeResult(merged: out_buf.as_string(), has_conflict: conflicts > 0usize, conflict_count: conflicts)
+}
+
+// =========================================================================
+// O(1) Merkle Tree 3-Way Merge + Lowest Common Ancestor + Conflict Emission
+// =========================================================================
+
+pub struct TreeMergeOutcome {
+  pub tree_oid: Oid
+  pub conflicts: List[ConflictObj]
+  pub touched_paths: List[String]
+}
+
+// Find lowest common ancestor (BFS on commit DAG) reusing one PackStore session
+pub fn find_merge_base_with_store(inout store: PackStore, ref a: Oid, ref b: Oid) io fails String -> Option[Oid] {
+  if oid_eq(a, b) { return Option.some(a) }
+  var anc_a: Map[String, Bool] = Map.empty()
+  var q_a: List[Oid] = List.empty()
+  (inout q_a).push(a)
+  var qi: USize = 0usize
+  while qi < q_a.len() && qi < 8192usize {
+    let cur = q_a[qi]
+    qi += 1usize
+    let hex = sweat_vcs.oid_to_hex(cur)
+    if anc_a.get(hex).is_some() { continue }
+    (inout anc_a).set(hex, true)
+    let c = read_commit_with_store(inout store, cur)?
+    var p: USize = 0usize
+    while p < c.parents.len() {
+      (inout q_a).push(c.parents[p])
+      p += 1usize
+    }
+  }
+  var seen_b: Map[String, Bool] = Map.empty()
+  var q_b: List[Oid] = List.empty()
+  (inout q_b).push(b)
+  var bi: USize = 0usize
+  while bi < q_b.len() && bi < 8192usize {
+    let cur = q_b[bi]
+    bi += 1usize
+    let hex = sweat_vcs.oid_to_hex(cur)
+    if anc_a.get(hex).is_some() { return Option.some(cur) }
+    if seen_b.get(hex).is_some() { continue }
+    (inout seen_b).set(hex, true)
+    let c = read_commit_with_store(inout store, cur)?
+    var p: USize = 0usize
+    while p < c.parents.len() {
+      (inout q_b).push(c.parents[p])
+      p += 1usize
+    }
+  }
+  Option.none
+}
+
+// Find lowest common ancestor (BFS on commit DAG)
+pub fn find_merge_base(repo_root: String, ref a: Oid, ref b: Oid) io fails String -> Option[Oid] {
+  if oid_eq(a, b) { return Option.some(a) }
+  var store = PackStore.open(repo_root)?
+  find_merge_base_with_store(inout store, a, b)?
+}
+
+fn flat_to_map(ref entries: List[FlatEntry]) -> Map[String, FlatEntry] {
+  var m: Map[String, FlatEntry] = Map.empty()
+  var i: USize = 0usize
+  while i < entries.len() {
+    (inout m).set(entries[i].path, entries[i])
+    i += 1usize
+  }
+  m
+}
+
+pub fn merge_trees_3way(
+  repo_root: String,
+  inout batch: PackBatch,
+  ref base_tree: Oid,
+  ref ours_tree: Oid,
+  ref theirs_tree: Oid,
+  ours_label: String,
+  theirs_label: String
+) io fails String -> TreeMergeOutcome {
+  // O(1) Merkle short-circuits without touching blobs!
+  if oid_eq(ours_tree, theirs_tree) {
+    return TreeMergeOutcome(tree_oid: ours_tree, conflicts: List.empty(), touched_paths: List.empty())
+  }
+  var store = PackStore.open(repo_root)?
+  if oid_eq(ours_tree, base_tree) {
+    let tf = flatten_tree_with_store(inout store, theirs_tree)?
+    let bf = flatten_tree_with_store(inout store, base_tree)?
+    let bm = flat_to_map(bf)
+    var touched: List[String] = List.empty()
+    var i: USize = 0usize
+    while i < tf.len() {
+      match bm.get(tf[i].path) {
+        .none { (inout touched).push(tf[i].path) }
+        .some(be) { if !oid_eq(be.oid, tf[i].oid) || be.mode != tf[i].mode { (inout touched).push(tf[i].path) } }
+      }
+      i += 1usize
+    }
+    return TreeMergeOutcome(tree_oid: theirs_tree, conflicts: List.empty(), touched_paths: touched)
+  }
+  if oid_eq(theirs_tree, base_tree) {
+    return TreeMergeOutcome(tree_oid: ours_tree, conflicts: List.empty(), touched_paths: List.empty())
+  }
+
+  let base_flat = flatten_tree_with_store(inout store, base_tree)?
+  let ours_flat = flatten_tree_with_store(inout store, ours_tree)?
+  let theirs_flat = flatten_tree_with_store(inout store, theirs_tree)?
+  let bm = flat_to_map(base_flat)
+  let om = flat_to_map(ours_flat)
+  let tm = flat_to_map(theirs_flat)
+
+  var all_paths: List[String] = List.empty()
+  var seen: Map[String, Bool] = Map.empty()
+  var idx: USize = 0usize
+  while idx < base_flat.len() {
+    let p = base_flat[idx].path
+    if seen.get(p).is_none() { (inout seen).set(p, true); (inout all_paths).push(p) }
+    idx += 1usize
+  }
+  idx = 0usize
+  while idx < ours_flat.len() {
+    let p = ours_flat[idx].path
+    if seen.get(p).is_none() { (inout seen).set(p, true); (inout all_paths).push(p) }
+    idx += 1usize
+  }
+  idx = 0usize
+  while idx < theirs_flat.len() {
+    let p = theirs_flat[idx].path
+    if seen.get(p).is_none() { (inout seen).set(p, true); (inout all_paths).push(p) }
+    idx += 1usize
+  }
+
+  var merged_flat: List[FlatEntry] = List.empty()
+  var conflicts: List[ConflictObj] = List.empty()
+  var touched: List[String] = List.empty()
+
+  var pi: USize = 0usize
+  while pi < all_paths.len() {
+    let path = all_paths[pi]
+    let bo = bm.get(path)
+    let oo = om.get(path)
+    let to = tm.get(path)
+    let has_b = bo.is_some()
+    let has_o = oo.is_some()
+    let has_t = to.is_some()
+
+    // Case 1: Present in both ours and theirs
+    if has_o && has_t {
+      let oe = match oo { .some(v) { v } .none { FlatEntry(path: path, mode: 0u32, oid: zero_oid()) } }
+      let te = match to { .some(v) { v } .none { FlatEntry(path: path, mode: 0u32, oid: zero_oid()) } }
+      if oid_eq(oe.oid, te.oid) && oe.mode == te.mode {
+        (inout merged_flat).push(oe)
+      } else if has_b {
+        let be = match bo { .some(v) { v } .none { FlatEntry(path: path, mode: 0u32, oid: zero_oid()) } }
+        if oid_eq(oe.oid, be.oid) && oe.mode == be.mode {
+          // Only theirs changed -> O(1) splice without reading blob!
+          (inout merged_flat).push(te)
+          (inout touched).push(path)
+        } else if oid_eq(te.oid, be.oid) && te.mode == be.mode {
+          // Only ours changed -> O(1) splice without reading blob!
+          (inout merged_flat).push(oe)
+        } else {
+          // Both sides modified the same file!
+          (inout touched).push(path)
+          let b_bytes = (inout store).read_blob(be.oid)?
+          let o_bytes = (inout store).read_blob(oe.oid)?
+          let t_bytes = (inout store).read_blob(te.oid)?
+          if is_valid_utf8(b_bytes) && is_valid_utf8(o_bytes) && is_valid_utf8(t_bytes) && oe.mode == te.mode {
+            let res = if path.ends_with(".swt") {
+              merge_sweat_source(b_bytes.as_string(), o_bytes.as_string(), t_bytes.as_string(), ours_label, theirs_label)
+            } else {
+              merge_text_3way(b_bytes.as_string(), o_bytes.as_string(), t_bytes.as_string(), ours_label, theirs_label)
+            }
+            if !res.has_conflict {
+              let m_oid = pack_batch_add_blob(inout batch, res.merged.as_bytes())?
+              (inout merged_flat).push(FlatEntry(path: path, mode: oe.mode, oid: m_oid))
+            } else {
+              let cf = ConflictObj(
+                path: path,
+                kind: "content",
+                base_oid: be.oid,
+                ours_oid: oe.oid,
+                theirs_oid: te.oid,
+                rendered_markers: res.merged.as_bytes()
+              )
+              let cf_oid = pack_batch_add(inout batch, OBJ_CONFLICT, encode_conflict(cf))?
+              (inout merged_flat).push(FlatEntry(path: path, mode: MODE_CONFLICT, oid: cf_oid))
+              (inout conflicts).push(cf)
+            }
+          } else {
+            let markers = "<<<<<<< {ours_label} (binary/mode conflict)\n=======\n>>>>>>> {theirs_label}\n"
+            let cf = ConflictObj(
+              path: path,
+              kind: if oe.mode != te.mode { "mode" } else { "content" },
+              base_oid: be.oid,
+              ours_oid: oe.oid,
+              theirs_oid: te.oid,
+              rendered_markers: markers.as_bytes()
+            )
+            let cf_oid = pack_batch_add(inout batch, OBJ_CONFLICT, encode_conflict(cf))?
+            (inout merged_flat).push(FlatEntry(path: path, mode: MODE_CONFLICT, oid: cf_oid))
+            (inout conflicts).push(cf)
+          }
+        }
+      } else {
+        // Both added the same new file with different content
+        (inout touched).push(path)
+        let o_bytes = (inout store).read_blob(oe.oid)?
+        let t_bytes = (inout store).read_blob(te.oid)?
+        if is_valid_utf8(o_bytes) && is_valid_utf8(t_bytes) && oe.mode == te.mode {
+          let res = if path.ends_with(".swt") {
+            merge_sweat_source("", o_bytes.as_string(), t_bytes.as_string(), ours_label, theirs_label)
+          } else {
+            merge_text_3way("", o_bytes.as_string(), t_bytes.as_string(), ours_label, theirs_label)
+          }
+          if !res.has_conflict {
+            let m_oid = pack_batch_add_blob(inout batch, res.merged.as_bytes())?
+            (inout merged_flat).push(FlatEntry(path: path, mode: oe.mode, oid: m_oid))
+          } else {
+            let cf = ConflictObj(
+              path: path, kind: "content", base_oid: zero_oid(), ours_oid: oe.oid, theirs_oid: te.oid,
+              rendered_markers: res.merged.as_bytes()
+            )
+            let cf_oid = pack_batch_add(inout batch, OBJ_CONFLICT, encode_conflict(cf))?
+            (inout merged_flat).push(FlatEntry(path: path, mode: MODE_CONFLICT, oid: cf_oid))
+            (inout conflicts).push(cf)
+          }
+        } else {
+          let cf = ConflictObj(
+            path: path, kind: "content", base_oid: zero_oid(), ours_oid: oe.oid, theirs_oid: te.oid,
+            rendered_markers: "<<<<<<< {ours_label}\n=======\n>>>>>>> {theirs_label}\n".as_bytes()
+          )
+          let cf_oid = pack_batch_add(inout batch, OBJ_CONFLICT, encode_conflict(cf))?
+          (inout merged_flat).push(FlatEntry(path: path, mode: MODE_CONFLICT, oid: cf_oid))
+          (inout conflicts).push(cf)
+        }
+      }
+    } else if has_o && !has_t {
+      let oe = match oo { .some(v) { v } .none { FlatEntry(path: path, mode: 0u32, oid: zero_oid()) } }
+      if !has_b {
+        (inout merged_flat).push(oe)
+      } else {
+        let be = match bo { .some(v) { v } .none { FlatEntry(path: path, mode: 0u32, oid: zero_oid()) } }
+        if oid_eq(oe.oid, be.oid) && oe.mode == be.mode {
+          // Deleted in theirs, unchanged in ours -> delete cleanly
+          (inout touched).push(path)
+        } else {
+          (inout touched).push(path)
+          let cf = ConflictObj(
+            path: path, kind: "delete-modify", base_oid: be.oid, ours_oid: oe.oid, theirs_oid: zero_oid(),
+            rendered_markers: "<<<<<<< {ours_label} (modified)\n=======\n>>>>>>> {theirs_label} (deleted)\n".as_bytes()
+          )
+          let cf_oid = pack_batch_add(inout batch, OBJ_CONFLICT, encode_conflict(cf))?
+          (inout merged_flat).push(FlatEntry(path: path, mode: MODE_CONFLICT, oid: cf_oid))
+          (inout conflicts).push(cf)
+        }
+      }
+    } else if !has_o && has_t {
+      let te = match to { .some(v) { v } .none { FlatEntry(path: path, mode: 0u32, oid: zero_oid()) } }
+      if !has_b {
+        (inout merged_flat).push(te)
+        (inout touched).push(path)
+      } else {
+        let be = match bo { .some(v) { v } .none { FlatEntry(path: path, mode: 0u32, oid: zero_oid()) } }
+        if oid_eq(te.oid, be.oid) && te.mode == be.mode {
+          // Deleted in ours, unchanged in theirs -> delete cleanly
+        } else {
+          (inout touched).push(path)
+          let cf = ConflictObj(
+            path: path, kind: "delete-modify", base_oid: be.oid, ours_oid: zero_oid(), theirs_oid: te.oid,
+            rendered_markers: "<<<<<<< {ours_label} (deleted)\n=======\n>>>>>>> {theirs_label} (modified)\n".as_bytes()
+          )
+          let cf_oid = pack_batch_add(inout batch, OBJ_CONFLICT, encode_conflict(cf))?
+          (inout merged_flat).push(FlatEntry(path: path, mode: MODE_CONFLICT, oid: cf_oid))
+          (inout conflicts).push(cf)
+        }
+      }
+    }
+    pi += 1usize
+  }
+
+  sort_flat_entries(inout merged_flat)
+  let (merged_tree_oid, _) = build_tree_from_flat(inout batch, merged_flat)?
+  TreeMergeOutcome(tree_oid: merged_tree_oid, conflicts: conflicts, touched_paths: touched)
+}
+
+test "sweat declaration-level semantic 3-way merge resolves concurrent functions and imports with zero conflicts" {
+  let base = "module app.demo\n\nuse std.io (println)\n\nfn alpha() -> Int {\n  1\n}\n\nfn beta() -> Int {\n  2\n}\n"
+  // Agent A adds an import, modifies alpha(), and adds gamma() at EOF
+  let ours = "module app.demo\n\nuse std.io (println)\nuse std.fs (exists)\n\nfn alpha() -> Int {\n  10\n}\n\nfn beta() -> Int {\n  2\n}\n\nfn gamma() -> Int {\n  3\n}\n"
+  // Agent B adds a different import, modifies beta(), and adds delta() at EOF!
+  // Standard Git 3-way line merge conflicts on both the import block AND EOF additions!
+  let theirs = "module app.demo\n\nuse std.io (println)\nuse std.time (now_unix_ms)\n\nfn alpha() -> Int {\n  1\n}\n\nfn beta() -> Int {\n  20\n}\n\nfn delta() -> Int {\n  4\n}\n"
+
+  let res = merge_sweat_source(base, ours, theirs, "agent-a", "agent-b")
+  assert(!res.has_conflict)
+  assert(res.conflict_count == 0usize)
+  assert(res.merged.contains("use std.fs (exists)"))
+  assert(res.merged.contains("use std.time (now_unix_ms)"))
+  assert(res.merged.contains("10"))
+  assert(res.merged.contains("20"))
+  assert(res.merged.contains("fn gamma()"))
+  assert(res.merged.contains("fn delta()"))
+}
+
+test "3-way line merge detects true overlapping conflicts cleanly" {
+  let base = "a\nb\nc\n"
+  let ours = "a\nB_OURS\nc\n"
+  let theirs = "a\nB_THEIRS\nc\n"
+  let res = merge_text_3way(base, ours, theirs, "ours", "theirs")
+  assert(res.has_conflict)
+  assert(res.conflict_count == 1usize)
+  assert(res.merged.contains("<<<<<<< ours"))
+  assert(res.merged.contains("B_OURS"))
+  assert(res.merged.contains("B_THEIRS"))
+  assert(res.merged.contains(">>>>>>> theirs"))
+}

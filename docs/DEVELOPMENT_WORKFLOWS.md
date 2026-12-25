@@ -445,3 +445,27 @@ workloads after building, run
   and times the validated swap, symbol lookup and first call. The host
   retains a counter. Each sample must match the expected counter and
   generation. Compilation and atomic file replacement occur outside the timer.
+
+## Isolate parallel agent edits with `sgit` worktrees
+
+Use [`sgit`](../apps/sgit/README.md) to spin up isolated copy-on-write
+worktrees sharing a single immutable base-tree cache at
+`.sgit/worktrees/_bases/<tree_oid>/` (Btrfs/XFS `FICLONE` reflinks,
+unprivileged hardlinks, optional Linux `overlayfs` mounts, or zero-checkout
+overlays):
+
+```sh
+sgit worktree add agent-1 --checkout auto --json
+sweat check --sgit-worktree agent-1 --json
+sweat test --sgit-worktree agent-1 --check-leaks
+sweat safety-audit --sgit-worktree agent-1 --strict
+sgit worktree commit agent-1 -m "isolated change" --json
+sgit worktree remove agent-1 --json
+```
+
+Pass `--sgit-worktree NAME` directly to `sweat build`, `check`, `lint`,
+`test`, `run`, `bench`, `fmt`, `fix`, `inspect`, `safety-audit`, `query`, or
+`lock`. Over MCP, use `sweat_sgit_worktree_create`, `sweat_sgit_worktree_list`,
+`sweat_sgit_worktree_status`, `sweat_sgit_worktree_commit`, and
+`sweat_sgit_worktree_remove`, or pass `"worktree": "agent-1"` to
+`sweat_check`, `sweat_lint`, `sweat_test`, `sweat_build`, or `sweat_gate`.

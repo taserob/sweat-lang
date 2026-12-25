@@ -1602,7 +1602,7 @@ def aarch64_encoding_cases():
     yield "ldrsh", (30, 31, "-257i32"), "sub x16,sp,#257\nldursh x30,[x16]"
     yield "ldr32", (0, 31, "16388i32"), "add x16,sp,#4,lsl #12\nldr w0,[x16,#4]"
     yield "str_d", (17, 29, "-4104i32"), "sub x16,x29,#2,lsl #12\nstr d17,[x16,#4088]"
-    yield "ldr64", (12, 29, "4097i32"), "movz x17,#4097\nadd x16,x29,x17,uxtx\nldur x12,[x16]"
+    yield "ldr64", (12, 29, "4097i32"), "add x16,x29,#1,lsl #12\nadd x16,x16,#1\nldur x12,[x16]"
     yield "lea_disp", (16, 31, "-2147483648i32"), "movz x17,#32768,lsl #16\nsub x16,sp,x17,uxtx"
     # A store value in X16 must not be clobbered by the address scratch.
     yield "str64", (16, 29, "257i32"), "add x17,x29,#257\nstur x16,[x17]"

@@ -44,7 +44,7 @@ def elf(host="linux-x86_64", *, command="scat", elf_type=3, machine=None,
         pn_xnum=False):
     """Build a synthetic ELF64 image; defaults are a valid SDK binary."""
     if dynamic is None:
-        dynamic = command == "smotion"
+        dynamic = command in ("smotion", "sgpu")
     if interp_count is None:
         interp_count = 1 if dynamic else 0
     if relro is None:
@@ -124,9 +124,10 @@ class LinuxElfIssues(unittest.TestCase):
 
     def test_valid_smotion_dynamic_both_hosts(self):
         for host in INTERPS:
-            for bind_now in ("flags", "flags1", "tag"):
-                data = elf(host, command="smotion", bind_now=bind_now)
-                self.assertEqual(issues(data, host, "smotion"), [], (host, bind_now))
+            for cmd in ("smotion", "sgpu"):
+                for bind_now in ("flags", "flags1", "tag"):
+                    data = elf(host, command=cmd, bind_now=bind_now)
+                    self.assertEqual(issues(data, host, cmd), [], (host, cmd, bind_now))
 
     def test_machine_and_type(self):
         wrong = elf("linux-x86_64", machine=183)

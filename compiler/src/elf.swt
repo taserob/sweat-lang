@@ -1,8 +1,8 @@
 module sweatc.elf
 
 use std.rt (load_u32, load_u64, store_u32, store_u64, ptr_from_int, int_from_ptr, to_int, to_u8, to_u32, to_u64, to_usize)
-use sweatc.sys (write_file_bytes)
-use sweatc.mem (Str, Arena, ByteBuf, memcpy_raw, arena_alloc, bbuf_new, bbuf_push, bbuf_append, bbuf_str, bbuf_lit, bbuf_u16_le, bbuf_u32_le, bbuf_u64_le)
+use sweatc.sys (write_file_bytes, open_file_write, finish_open_file, write_all)
+use sweatc.mem (Str, Arena, ByteBuf, memcpy_raw, arena_alloc, arena_calloc, bbuf_new, bbuf_push, bbuf_append, bbuf_str, bbuf_lit, bbuf_u16_le, bbuf_u32_le, bbuf_u64_le)
 use sweatc.dwarf (DwarfSections, dwarf_empty_sections, dwarf_elf_capacity)
 use sweatc.a64 (
   A64Asm, A64_FIX_STRIDE,
@@ -102,6 +102,33 @@ pub struct PieLayout {
   pub bss_delta: USize
   pub phnum: U32
   pub separate_ro: Bool
+  pub cold_split: USize = 0usize
+  pub cold_off: USize = 0usize
+  pub cold_delta: USize = 0usize
+  pub seg_cnt: USize = 0usize
+  pub seg_src: [USize; 9] = [0usize; 9]
+  pub seg_foff: [USize; 8] = [0usize; 8]
+  pub seg_vaddr: [USize; 8] = [0usize; 8]
+  pub seg_cold_idx: USize = 0usize
+}
+
+pub fn elf_seg_index_of(ref layout: PieLayout, code_off: USize) -> USize {
+  var i: USize = 0usize
+  while i + 1usize < layout.seg_cnt && code_off >= layout.seg_src[i + 1usize] {
+    i += 1usize
+  }
+  i
+}
+
+pub fn elf_seg_vaddr_of(ref layout: PieLayout, code_off: USize) -> USize {
+  if layout.seg_cnt == 0usize {
+    if layout.cold_split != 0usize && layout.cold_delta != 0usize && code_off >= layout.cold_split {
+      return layout.text_off + code_off + layout.cold_delta
+    }
+    return layout.text_off + code_off
+  }
+  let i = elf_seg_index_of(layout, code_off)
+  layout.seg_vaddr[i] + (code_off - layout.seg_src[i])
 }
 
 pub fn elf_pie_layout(text_len: USize, rodata_len: USize, bss_size: USize, keep_ro: Bool, stable_text_mod32: Bool) -> PieLayout {
@@ -133,6 +160,278 @@ pub fn elf_pie_layout(text_len: USize, rodata_len: USize, bss_size: USize, keep_
   let bss = to_usize(elf_page_up(to_u64(addr + rodata_len)))
   PieLayout(text_off: start, rodata_off: off, ro_delta: addr - start, bss_delta: bss - start,
             phnum: phnum, separate_ro: separate_ro)
+}
+
+pub fn elf_pie_layout_split(text_len: USize, rodata_len: USize, bss_size: USize, keep_ro: Bool, stable_text_mod32: Bool, cold_start: USize) -> PieLayout {
+  let base = elf_pie_layout(text_len, rodata_len, bss_size, keep_ro, stable_text_mod32)
+  if bss_size != 0usize || !base.separate_ro || cold_start == 0usize || cold_start >= text_len {
+    return base
+  }
+  // 4 Phdrs: hot RX (.text), R (.rodata), cold RX (.text.cold), NX PT_GNU_STACK.
+  let phnum = 4u32
+  var start = (64usize + 56usize * to_usize(phnum) + 15usize) & 0xfffffffffffffff0usize
+  if stable_text_mod32 { start = start | 16usize }
+  let hot_end = start + cold_start
+  let base_pages = elf_page_up(to_u64(base.text_off + text_len))
+  let split_pages = elf_page_up(to_u64(hot_end))
+  // Only split when placing cold code after .rodata saves >= 1 hot 4 KiB page.
+  if split_pages >= base_pages {
+    return base
+  }
+  var ro_off = hot_end
+  var ro_addr = hot_end + 4096usize
+  let leading = hot_end & 4095usize
+  if rodata_len > 0usize && (leading == 0usize || leading + rodata_len > to_usize(elf_page_up(to_u64(rodata_len)))) {
+    ro_off = to_usize(elf_page_up(to_u64(hot_end)))
+    ro_addr = ro_off
+  }
+  let ro_end_off = ro_off + rodata_len
+  let ro_end_addr = ro_addr + rodata_len
+  let cold_pad = (16usize - (ro_end_off & 15usize)) & 15usize
+  let cold_off = ro_end_off + cold_pad
+  var cold_addr = ro_end_addr + cold_pad
+  if (cold_off & 4095usize) != 0usize {
+    cold_addr = cold_addr + 4096usize
+  }
+  PieLayout(
+    text_off: start,
+    rodata_off: ro_off,
+    ro_delta: ro_addr - start,
+    bss_delta: 0usize,
+    phnum: phnum,
+    separate_ro: true,
+    cold_split: cold_start,
+    cold_off: cold_off,
+    cold_delta: cold_addr - (start + cold_start)
+  )
+}
+
+/* Demand-paged multi-segment static PIE layout:
+   Places entry/main/std.io/dispatchers in PT_LOAD 0 (Page 0), partitions
+   dispatch-target leaf handlers [disp_start .. hot_end) at function boundaries
+   into isolated RX PT_LOAD islands separated by 1-page unmapped VA guard gaps
+   (preventing Linux vma_merge and do_fault_around from faulting unexecuted
+   handlers), followed by .rodata (PF_R) and .text.cold (PF_R|PF_X). */
+pub fn elf_pie_layout_demand(
+  text_len: USize,
+  rodata_len: USize,
+  bss_size: USize,
+  keep_ro: Bool,
+  stable_text_mod32: Bool,
+  disp_start: USize,
+  cold_start: USize,
+  disp_ends_ptr: RawPtr,
+  disp_ends_len: USize
+) unsafe -> PieLayout {
+  let base = elf_pie_layout_split(text_len, rodata_len, bss_size, keep_ro, stable_text_mod32, cold_start)
+  if !base.separate_ro || bss_size != 0usize || disp_start == 0usize || disp_start >= text_len || disp_ends_len < 4usize {
+    return base
+  }
+  let has_cold = cold_start > disp_start && cold_start < text_len
+  let hot_end = if has_cold { cold_start } else { text_len }
+  if hot_end - disp_start < 4096usize {
+    return base
+  }
+  let base_pages = elf_page_up(to_u64(base.text_off + text_len))
+  if base_pages < 16384u64 {
+    return base
+  }
+  // Keep PT_LOAD count minimal while beating fault-around RSS:
+  // Keep PT_LOAD count minimal while minimizing faulted pages & preventing
+  // page-boundary straddling:
+  //   - Separate .text.cold after .rodata (zero 4 KiB file padding, zero cold
+  //     pages faulted on normal runs, strict 1-page virtual guard gap).
+  //   - When startup + dispatchers + >=1 small handler fit cleanly within Page 0
+  //     (<= 4096 B), cap Seg 0 at 1 page (4 KiB) so every isolated handler run
+  //     faults at most 2 code pages (8 KiB total); otherwise cap Seg 0 at 2 pages
+  //     (8 KiB) with page-boundary-aligned 1-page (4 KiB) hot islands.
+  let compact_3seg = text_len <= 32768usize && bss_size == 0usize
+  var use_cold = has_cold
+  let hot_limit = if use_cold { hot_end } else { text_len }
+  let cold_ph: USize = if use_cold { 1usize } else { 0usize }
+  let bss_ph: U32 = if bss_size != 0usize { 1u32 } else { 0u32 }
+  var first_disp_end: USize = 0usize
+  if disp_ends_len > 0usize {
+    var fpi: USize = 0usize
+    while fpi < disp_ends_len {
+      let fe = to_usize(load_u32(disp_ends_ptr, fpi * 4usize))
+      if fe > disp_start && fe <= hot_limit {
+        first_disp_end = fe
+        break
+      }
+      fpi += 1usize
+    }
+  }
+  // Choose minimal island count & page-boundary-aligned Seg 0 budget:
+  // If startup + dispatchers fit cleanly in Page 0 (<= 4096 B) and
+  // remaining hot handlers fit in 3 compact islands (+ separate .text.cold),
+  // cap Seg 0 at 1 page (4 KiB) so isolated handlers fault only 1 startup page
+  // instead of 2 (saving 4 KiB RSS across all medium/large handlers and avoiding
+  // page-boundary straddling at 0x1000).
+  var max_k: USize = if compact_3seg { 2usize } else { 4usize }
+  var seg0_budget: USize = 8192usize
+  if compact_3seg {
+    let p0_ph = to_u32(1usize + 3usize + cold_ph) + 2u32 + bss_ph
+    var p0_toff = (64usize + 56usize * to_usize(p0_ph) + 15usize) & 0xfffffffffffffff0usize
+    if stable_text_mod32 { p0_toff = p0_toff | 16usize }
+    if p0_toff + disp_start <= 4096usize && (hot_limit - disp_start) <= 13824usize {
+      seg0_budget = 4096usize
+      max_k = 3usize
+    } else {
+      let p0_ph4 = to_u32(1usize + 4usize + cold_ph) + 2u32 + bss_ph
+      var p0_toff4 = (64usize + 56usize * to_usize(p0_ph4) + 15usize) & 0xfffffffffffffff0usize
+      if stable_text_mod32 { p0_toff4 = p0_toff4 | 16usize }
+      if first_disp_end != 0usize && p0_toff4 + first_disp_end <= 4096usize && (hot_limit - first_disp_end) <= 16384usize {
+        seg0_budget = 4096usize
+        max_k = 4usize
+      }
+    }
+  }
+  let est_phnum = to_u32(1usize + max_k + cold_ph) + 2u32 + bss_ph
+  var est_toff = (64usize + 56usize * to_usize(est_phnum) + 15usize) & 0xfffffffffffffff0usize
+  if stable_text_mod32 { est_toff = est_toff | 16usize }
+  var seg0_end = disp_start
+  if est_toff + disp_start <= seg0_budget {
+    var pi: USize = 0usize
+    while pi < disp_ends_len {
+      let fe = to_usize(load_u32(disp_ends_ptr, pi * 4usize))
+      if fe > seg0_end && fe <= hot_limit && est_toff + fe <= seg0_budget {
+        seg0_end = fe
+      }
+      pi += 1usize
+    }
+  } else {
+    var best_p0: USize = 0usize
+    var pi: USize = 0usize
+    while pi < disp_ends_len {
+      let fe = to_usize(load_u32(disp_ends_ptr, pi * 4usize))
+      if fe > best_p0 && fe <= disp_start && est_toff + fe <= seg0_budget {
+        best_p0 = fe
+      }
+      pi += 1usize
+    }
+    if best_p0 == 0usize { return base }
+    seg0_end = best_p0
+  }
+  let disp_len = hot_limit - seg0_end
+  if disp_len < 2048usize {
+    return base
+  }
+  let chunk_cap: USize = if compact_3seg {
+    4096usize
+  } else {
+    ((disp_len / max_k) + 4095usize) & 0xfffffffffffff000usize
+  }
+  var seg_src = [0usize; 9]
+  var seg_foff = [0usize; 8]
+  var seg_vaddr = [0usize; 8]
+  seg_src[0] = 0usize
+  seg_src[1] = seg0_end
+  var k: USize = 0usize
+  var cur_lo = seg0_end
+  var cur_hi = seg0_end
+  var ei: USize = 0usize
+  while ei < disp_ends_len {
+    let fn_end = to_usize(load_u32(disp_ends_ptr, ei * 4usize))
+    if fn_end > cur_lo && fn_end <= hot_limit {
+      let al_cur: USize = if stable_text_mod32 { (est_toff + cur_lo) & 31usize } else { 0usize }
+      if cur_hi > cur_lo && k + 1usize < max_k && (fn_end - cur_lo) + al_cur > chunk_cap {
+        k += 1usize
+        seg_src[1usize + k] = cur_hi
+        cur_lo = cur_hi
+      }
+      cur_hi = fn_end
+    }
+    ei += 1usize
+  }
+  k += 1usize
+  seg_src[1usize + k] = hot_limit
+  let n_hot_segs = 1usize + k
+  // If .text.cold fits in the unused tail of the final hot island's last 4 KiB
+  // page without adding a page, fold it in to eliminate an unnecessary PT_LOAD
+  // segment and reduce per-execve VMA/mmap overhead at zero RSS cost.
+  if use_cold {
+    let last_lo = seg_src[n_hot_segs - 1usize]
+    let al_last: USize = if stable_text_mod32 { (est_toff + last_lo) & 31usize } else { 0usize }
+    let hot_last_pages = elf_page_up(to_u64(al_last + (hot_limit - last_lo)))
+    let merged_last_pages = elf_page_up(to_u64(al_last + (text_len - last_lo)))
+    if merged_last_pages == hot_last_pages {
+      use_cold = false
+      seg_src[n_hot_segs] = text_len
+    }
+  }
+  let seg_cnt = if use_cold { n_hot_segs + 1usize } else { n_hot_segs }
+  let phnum = to_u32(seg_cnt) + 2u32 + bss_ph
+  var text_off = (64usize + 56usize * to_usize(phnum) + 15usize) & 0xfffffffffffffff0usize
+  if stable_text_mod32 { text_off = text_off | 16usize }
+  if text_off + seg0_end > seg0_budget { return base }
+  seg_foff[0] = text_off
+  seg_vaddr[0] = text_off
+  var cur_foff = text_off + seg0_end
+  var cur_va_end = to_usize(elf_page_up(to_u64(text_off + seg0_end)))
+  var max_chunk_pages: U64 = 0u64
+  var ci: USize = 1usize
+  while ci < n_hot_segs {
+    let src_lo = seg_src[ci]
+    let slen = seg_src[ci + 1usize] - src_lo
+    let al = if stable_text_mod32 { (text_off + src_lo) & 31usize } else { 0usize }
+    let foff = to_usize(elf_page_up(to_u64(cur_foff))) + al
+    let va = cur_va_end + 4096usize + al
+    seg_foff[ci] = foff
+    seg_vaddr[ci] = va
+    let cpages = elf_page_up(to_u64((va & 4095usize) + slen))
+    if cpages > max_chunk_pages { max_chunk_pages = cpages }
+    cur_foff = foff + slen
+    cur_va_end = to_usize(elf_page_up(to_u64(va + slen)))
+    ci += 1usize
+  }
+  let seg0_pages = elf_page_up(to_u64(text_off + seg0_end))
+  if !compact_3seg && seg0_pages + max_chunk_pages >= base_pages {
+    return base
+  }
+  var ro_off = cur_foff
+  var ro_addr = cur_va_end + (ro_off & 4095usize)
+  let leading = ro_off & 4095usize
+  if rodata_len > 0usize && (leading == 0usize || leading + rodata_len > to_usize(elf_page_up(to_u64(rodata_len)))) {
+    ro_off = to_usize(elf_page_up(to_u64(cur_foff)))
+    ro_addr = cur_va_end
+  }
+  cur_foff = ro_off + rodata_len
+  cur_va_end = to_usize(elf_page_up(to_u64(ro_addr + rodata_len)))
+  var csplit = 0usize
+  var cfoff = 0usize
+  var cdelta = 0usize
+  if use_cold {
+    if rodata_len == 0usize { cur_va_end += 4096usize }
+    cfoff = cur_foff
+    let cva = cur_va_end + (cfoff & 4095usize)
+    let clen = text_len - cold_start
+    seg_src[n_hot_segs] = cold_start
+    seg_src[n_hot_segs + 1usize] = text_len
+    seg_foff[n_hot_segs] = cfoff
+    seg_vaddr[n_hot_segs] = cva
+    cur_foff = cfoff + clen
+    cur_va_end = to_usize(elf_page_up(to_u64(cva + clen)))
+    csplit = cold_start
+    cdelta = cva - (text_off + cold_start)
+  }
+  let bss_delta = if bss_size != 0usize { cur_va_end - text_off } else { 0usize }
+  PieLayout(
+    text_off: text_off,
+    rodata_off: ro_off,
+    ro_delta: ro_addr - text_off,
+    bss_delta: bss_delta,
+    phnum: phnum,
+    separate_ro: true,
+    cold_split: csplit,
+    cold_off: cfoff,
+    cold_delta: cdelta,
+    seg_cnt: seg_cnt,
+    seg_src: seg_src,
+    seg_foff: seg_foff,
+    seg_vaddr: seg_vaddr,
+    seg_cold_idx: n_hot_segs
+  )
 }
 
 fn put_pad(inout a: Arena, inout b: ByteBuf, align: USize) unsafe -> Unit {
@@ -223,10 +522,32 @@ pub fn elf_write_pie_ex(
   let phdr_size: USize = 56usize
   let text_off = layout.text_off
   let text_vaddr = to_u64(text_off)
-  let text_end = text_off + text.len
+  let multi = layout.seg_cnt > 0usize
+  let has_cold = if multi {
+    layout.seg_cold_idx < layout.seg_cnt
+  } else {
+    layout.cold_split != 0usize && layout.cold_split < text.len
+  }
+  let hot_len = if multi {
+    layout.seg_src[1]
+  } else if has_cold {
+    layout.cold_split
+  } else {
+    text.len
+  }
+  let cold_len = if has_cold { text.len - layout.cold_split } else { 0usize }
+  let text_end = text_off + hot_len
   let rodata_off = layout.rodata_off
   let rodata_vaddr = text_vaddr + to_u64(layout.ro_delta)
-  let load_filesz = rodata_off + rodata.len
+  let cold_vaddr = if has_cold {
+    if multi { to_u64(layout.seg_vaddr[layout.seg_cold_idx]) }
+    else { text_vaddr + to_u64(layout.cold_split + layout.cold_delta) }
+  } else { 0u64 }
+  let load_filesz = if has_cold {
+    layout.cold_off + cold_len
+  } else {
+    rodata_off + rodata.len
+  }
   let bss_vaddr = if bss_size > 0usize {
     text_vaddr + to_u64(layout.bss_delta)
   } else {
@@ -239,9 +560,26 @@ pub fn elf_write_pie_ex(
   let sh_text = to_u32(shstrtab.len)
   bbuf_lit(inout a, inout shstrtab, ".text")
   bbuf_push(inout a, inout shstrtab, 0u8)
+  var sh_disp = [0u32; 8]
+  if multi {
+    var di: USize = 1usize
+    while di < layout.seg_cold_idx {
+      sh_disp[di] = to_u32(shstrtab.len)
+      bbuf_lit(inout a, inout shstrtab, ".text.p")
+      bbuf_push(inout a, inout shstrtab, to_u8(48usize + di))
+      bbuf_push(inout a, inout shstrtab, 0u8)
+      di += 1usize
+    }
+  }
   let sh_rodata = to_u32(shstrtab.len)
   bbuf_lit(inout a, inout shstrtab, ".rodata")
   bbuf_push(inout a, inout shstrtab, 0u8)
+  var sh_cold: U32 = 0u32
+  if has_cold {
+    sh_cold = to_u32(shstrtab.len)
+    bbuf_lit(inout a, inout shstrtab, ".text.cold")
+    bbuf_push(inout a, inout shstrtab, 0u8)
+  }
   var sh_bss: U32 = 0u32
   if bss_size > 0usize {
     sh_bss = to_u32(shstrtab.len)
@@ -302,7 +640,16 @@ pub fn elf_write_pie_ex(
       let noff = to_u32(strtab.len)
       bbuf_append(inout a, inout strtab, nptr, nlen)
       bbuf_push(inout a, inout strtab, 0u8)
-      put_sym(inout a, inout symtab, noff, to_u8((STB_LOCAL << 4u32) | STT_FUNC), 0u8, 1u32, text_vaddr + toff, sz)
+      let sym_shndx = if multi {
+        let si = elf_seg_index_of(layout, to_usize(toff))
+        if si < layout.seg_cold_idx { to_u32(1usize + si) } else { to_u32(2usize + layout.seg_cold_idx) }
+      } else if has_cold && to_usize(toff) >= layout.cold_split {
+        3u32
+      } else {
+        1u32
+      }
+      let sym_val = to_u64(elf_seg_vaddr_of(layout, to_usize(toff)))
+      put_sym(inout a, inout symtab, noff, to_u8((STB_LOCAL << 4u32) | STT_FUNC), 0u8, sym_shndx, sym_val, sz)
       first_global += 1u32
     }
     i += 1usize
@@ -318,100 +665,116 @@ pub fn elf_write_pie_ex(
       let noff = to_u32(strtab.len)
       bbuf_append(inout a, inout strtab, nptr, nlen)
       bbuf_push(inout a, inout strtab, 0u8)
-      put_sym(inout a, inout symtab, noff, to_u8((STB_GLOBAL << 4u32) | STT_FUNC), 0u8, 1u32, text_vaddr + toff, sz)
+      let sym_shndx = if multi {
+        let si = elf_seg_index_of(layout, to_usize(toff))
+        if si < layout.seg_cold_idx { to_u32(1usize + si) } else { to_u32(2usize + layout.seg_cold_idx) }
+      } else if has_cold && to_usize(toff) >= layout.cold_split {
+        3u32
+      } else {
+        1u32
+      }
+      let sym_val = to_u64(elf_seg_vaddr_of(layout, to_usize(toff)))
+      put_sym(inout a, inout symtab, noff, to_u8((STB_GLOBAL << 4u32) | STT_FUNC), 0u8, sym_shndx, sym_val, sz)
     }
     i += 1usize
   }
 
-  let dw_extra = dwarf_elf_capacity(dw)
-
-  /* Assemble ELF binary */
-  var out = bbuf_new(inout a, load_filesz + shstrtab.len + symtab.len + strtab.len + dw_extra + 1024usize)
-  var z: USize = 0usize
-  while z < text_off {
-    bbuf_push(inout a, inout out, 0u8)
-    z += 1usize
+  /* Compute exact file offsets directly and stream ELF segments to disk
+     without allocating or copying a full-image ByteBuf in the arena. */
+  let ro_pad_len = if text_end < rodata_off {
+    rodata_off - text_end
+  } else {
+    0usize
   }
-  bbuf_append(inout a, inout out, text.ptr, text.len)
-  if out.len < rodata_off { put_pad(inout a, inout out, 4096usize) }
-  bbuf_append(inout a, inout out, rodata.ptr, rodata.len)
-
-  let shstrtab_off = out.len
-  bbuf_append(inout a, inout out, shstrtab.ptr, shstrtab.len)
-
-  put_pad(inout a, inout out, 8usize)
-  let symtab_off = out.len
-  bbuf_append(inout a, inout out, symtab.ptr, symtab.len)
-
-  let strtab_off = out.len
-  bbuf_append(inout a, inout out, strtab.ptr, strtab.len)
+  let cold_pad_len = if has_cold && rodata_off + rodata.len < layout.cold_off {
+    layout.cold_off - (rodata_off + rodata.len)
+  } else {
+    0usize
+  }
+  let shstrtab_len = shstrtab.len
+  let shstrtab_off = load_filesz
+  let symtab_pad = (8usize - ((shstrtab_off + shstrtab_len) & 7usize)) & 7usize
+  let symtab_off = shstrtab_off + shstrtab_len + symtab_pad
+  let strtab_off = symtab_off + symtab.len
+  var pos = strtab_off + strtab.len
 
   var dabbrev_off: USize = 0usize
   var dinfo_off: USize = 0usize
   var dline_off: USize = 0usize
   var dstr_off: USize = 0usize
+  var dframe_pad: USize = 0usize
   var dframe_off: USize = 0usize
   var dgdb_off: USize = 0usize
   if dw.has_dwarf {
-    dabbrev_off = out.len
-    bbuf_append(inout a, inout out, dw.debug_abbrev.ptr, dw.debug_abbrev.len)
-    dinfo_off = out.len
-    bbuf_append(inout a, inout out, dw.debug_info.ptr, dw.debug_info.len)
-    dline_off = out.len
-    bbuf_append(inout a, inout out, dw.debug_line.ptr, dw.debug_line.len)
-    dstr_off = out.len
-    bbuf_append(inout a, inout out, dw.debug_str.ptr, dw.debug_str.len)
-    put_pad(inout a, inout out, 8usize)
-    dframe_off = out.len
-    bbuf_append(inout a, inout out, dw.debug_frame.ptr, dw.debug_frame.len)
-    dgdb_off = out.len
-    bbuf_append(inout a, inout out, dw.debug_gdb_scripts.ptr, dw.debug_gdb_scripts.len)
+    dabbrev_off = pos
+    pos += dw.debug_abbrev.len
+    dinfo_off = pos
+    pos += dw.debug_info.len
+    dline_off = pos
+    pos += dw.debug_line.len
+    dstr_off = pos
+    pos += dw.debug_str.len
+    dframe_pad = (8usize - (pos & 7usize)) & 7usize
+    pos += dframe_pad
+    dframe_off = pos
+    pos += dw.debug_frame.len
+    dgdb_off = pos
+    pos += dw.debug_gdb_scripts.len
   }
 
-  put_pad(inout a, inout out, 8usize)
-  let shoff = out.len
+  let sh_pad = (8usize - (pos & 7usize)) & 7usize
+  let shoff = pos + sh_pad
 
-  let shstrndx: U32 = if bss_size > 0usize {
-    4u32
-  } else {
-    3u32
-  }
-  let strtab_idx: U32 = if bss_size > 0usize {
-    6u32
-  } else {
-    5u32
-  }
-  let base_shnum: U32 = if bss_size > 0usize {
-    7u32
-  } else {
-    6u32
-  }
+  let disp_sh = if multi && layout.seg_cold_idx > 1usize { to_u32(layout.seg_cold_idx - 1usize) } else { 0u32 }
+  let cold_sh: U32 = if has_cold { 1u32 } else { 0u32 }
+  let bss_sh: U32 = if bss_size > 0usize { 1u32 } else { 0u32 }
+  let extra_sh = disp_sh + cold_sh + bss_sh
+  let shstrndx: U32 = 3u32 + extra_sh
+  let strtab_idx: U32 = 5u32 + extra_sh
+  let base_shnum: U32 = 6u32 + extra_sh
   let shnum: U32 = if dw.has_dwarf {
     base_shnum + 6u32
   } else {
     base_shnum
   }
 
-  /* Section headers */
-  put_shdr(inout a, inout out, 0u32, SHT_NULL, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)
-  put_shdr(inout a, inout out, sh_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_vaddr, to_u64(text_off), to_u64(text.len), 0u32, 0u32, 16u64, 0u64)
-  put_shdr(inout a, inout out, sh_rodata, SHT_PROGBITS, SHF_ALLOC, rodata_vaddr, to_u64(rodata_off), to_u64(rodata.len), 0u32, 0u32, 1u64, 0u64)
-  if bss_size > 0usize {
-    put_shdr(inout a, inout out, sh_bss, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, bss_vaddr, to_u64(load_filesz), to_u64(bss_size), 0u32, 0u32, 8u64, 0u64)
+  /* Section headers (preceded by sh_pad alignment zeros) */
+  var shdrs = bbuf_new(inout a, sh_pad + to_usize(shnum) * 64usize)
+  var sp0: USize = 0usize
+  while sp0 < sh_pad {
+    bbuf_push(inout a, inout shdrs, 0u8)
+    sp0 += 1usize
   }
-  put_shdr(inout a, inout out, sh_shstrtab, SHT_STRTAB, 0u64, 0u64, to_u64(shstrtab_off), to_u64(shstrtab.len), 0u32, 0u32, 1u64, 0u64)
-  put_shdr(inout a, inout out, sh_symtab, SHT_SYMTAB, 0u64, 0u64, to_u64(symtab_off), to_u64(symtab.len), strtab_idx, first_global, 8u64, 24u64)
-  put_shdr(inout a, inout out, sh_strtab, SHT_STRTAB, 0u64, 0u64, to_u64(strtab_off), to_u64(strtab.len), 0u32, 0u32, 1u64, 0u64)
+  put_shdr(inout a, inout shdrs, 0u32, SHT_NULL, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)
+  put_shdr(inout a, inout shdrs, sh_text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_vaddr, to_u64(text_off), to_u64(hot_len), 0u32, 0u32, 16u64, 0u64)
+  if multi {
+    var di: USize = 1usize
+    while di < layout.seg_cold_idx {
+      let dlen = layout.seg_src[di + 1usize] - layout.seg_src[di]
+      put_shdr(inout a, inout shdrs, sh_disp[di], SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, to_u64(layout.seg_vaddr[di]), to_u64(layout.seg_foff[di]), to_u64(dlen), 0u32, 0u32, 16u64, 0u64)
+      di += 1usize
+    }
+  }
+  put_shdr(inout a, inout shdrs, sh_rodata, SHT_PROGBITS, SHF_ALLOC, rodata_vaddr, to_u64(rodata_off), to_u64(rodata.len), 0u32, 0u32, 1u64, 0u64)
+  if has_cold {
+    put_shdr(inout a, inout shdrs, sh_cold, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, cold_vaddr, to_u64(layout.cold_off), to_u64(cold_len), 0u32, 0u32, 16u64, 0u64)
+  }
+  if bss_size > 0usize {
+    put_shdr(inout a, inout shdrs, sh_bss, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, bss_vaddr, to_u64(load_filesz), to_u64(bss_size), 0u32, 0u32, 8u64, 0u64)
+  }
+  put_shdr(inout a, inout shdrs, sh_shstrtab, SHT_STRTAB, 0u64, 0u64, to_u64(shstrtab_off), to_u64(shstrtab_len), 0u32, 0u32, 1u64, 0u64)
+  put_shdr(inout a, inout shdrs, sh_symtab, SHT_SYMTAB, 0u64, 0u64, to_u64(symtab_off), to_u64(symtab.len), strtab_idx, first_global, 8u64, 24u64)
+  put_shdr(inout a, inout shdrs, sh_strtab, SHT_STRTAB, 0u64, 0u64, to_u64(strtab_off), to_u64(strtab.len), 0u32, 0u32, 1u64, 0u64)
   if dw.has_dwarf {
-    put_shdr(inout a, inout out, sh_dabbrev, SHT_PROGBITS, 0u64, 0u64, to_u64(dabbrev_off), to_u64(dw.debug_abbrev.len), 0u32, 0u32, 1u64, 0u64)
-    put_shdr(inout a, inout out, sh_dinfo, SHT_PROGBITS, 0u64, 0u64, to_u64(dinfo_off), to_u64(dw.debug_info.len), 0u32, 0u32, 1u64, 0u64)
-    put_shdr(inout a, inout out, sh_dline, SHT_PROGBITS, 0u64, 0u64, to_u64(dline_off), to_u64(dw.debug_line.len), 0u32, 0u32, 1u64, 0u64)
-    put_shdr(inout a, inout out, sh_dstr, SHT_PROGBITS, 0u64, 0u64, to_u64(dstr_off), to_u64(dw.debug_str.len), 0u32, 0u32, 1u64, 0u64)
-    put_shdr(inout a, inout out, sh_dframe, SHT_PROGBITS, 0u64, 0u64, to_u64(dframe_off), to_u64(dw.debug_frame.len), 0u32, 0u32, 8u64, 0u64)
-    put_shdr(inout a, inout out, sh_dgdb, SHT_PROGBITS, 0u64, 0u64, to_u64(dgdb_off), to_u64(dw.debug_gdb_scripts.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout shdrs, sh_dabbrev, SHT_PROGBITS, 0u64, 0u64, to_u64(dabbrev_off), to_u64(dw.debug_abbrev.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout shdrs, sh_dinfo, SHT_PROGBITS, 0u64, 0u64, to_u64(dinfo_off), to_u64(dw.debug_info.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout shdrs, sh_dline, SHT_PROGBITS, 0u64, 0u64, to_u64(dline_off), to_u64(dw.debug_line.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout shdrs, sh_dstr, SHT_PROGBITS, 0u64, 0u64, to_u64(dstr_off), to_u64(dw.debug_str.len), 0u32, 0u32, 1u64, 0u64)
+    put_shdr(inout a, inout shdrs, sh_dframe, SHT_PROGBITS, 0u64, 0u64, to_u64(dframe_off), to_u64(dw.debug_frame.len), 0u32, 0u32, 8u64, 0u64)
+    put_shdr(inout a, inout shdrs, sh_dgdb, SHT_PROGBITS, 0u64, 0u64, to_u64(dgdb_off), to_u64(dw.debug_gdb_scripts.len), 0u32, 0u32, 1u64, 0u64)
   }
 
-  /* Build ELF64 Ehdr + Phdrs */
+  /* Build ELF64 Ehdr + Phdrs, padded to text_off */
   var eh = bbuf_new(inout a, text_off)
   /* e_ident[16] */
   bbuf_push(inout a, inout eh, 0x7fu8)
@@ -443,8 +806,19 @@ pub fn elf_write_pie_ex(
 
   let rx_len = if layout.separate_ro { to_u64(text_end) } else { to_u64(load_filesz) }
   put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, 0u64, 0u64, 0u64, rx_len, rx_len, 0x1000u64)
+  if multi {
+    var di: USize = 1usize
+    while di < layout.seg_cold_idx {
+      let dlen = to_u64(layout.seg_src[di + 1usize] - layout.seg_src[di])
+      put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, to_u64(layout.seg_foff[di]), to_u64(layout.seg_vaddr[di]), to_u64(layout.seg_vaddr[di]), dlen, dlen, 0x1000u64)
+      di += 1usize
+    }
+  }
   if layout.separate_ro {
     put_phdr(inout a, inout eh, PT_LOAD, PF_R, to_u64(rodata_off), rodata_vaddr, rodata_vaddr, to_u64(rodata.len), to_u64(rodata.len), 0x1000u64)
+  }
+  if has_cold {
+    put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, to_u64(layout.cold_off), cold_vaddr, cold_vaddr, to_u64(cold_len), to_u64(cold_len), 0x1000u64)
   }
   if bss_size > 0usize {
     put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_W, 0u64, bss_vaddr, bss_vaddr, 0u64, to_u64(bss_size), 0x1000u64)
@@ -452,9 +826,104 @@ pub fn elf_write_pie_ex(
 
   /* Final Phdr: PT_GNU_STACK (PF_R | PF_W -> explicit non-executable stack) */
   put_phdr(inout a, inout eh, PT_GNU_STACK, PF_R | PF_W, 0u64, 0u64, 0u64, 0u64, 0u64, 16u64)
+  while eh.len < text_off {
+    bbuf_push(inout a, inout eh, 0u8)
+  }
 
-  memcpy_raw(out.ptr, eh.ptr, eh.len)
-  write_file_bytes(out_cstr, out.ptr, out.len, true)
+  var zp: USize = 0usize
+  while zp < symtab_pad {
+    bbuf_push(inout a, inout shstrtab, 0u8)
+    zp += 1usize
+  }
+
+  let fd = open_file_write(out_cstr, true)
+  if fd < 0 {
+    return false
+  }
+  var ok = write_all(fd, eh.ptr, eh.len)
+  if multi {
+    var written = eh.len
+    var di: USize = 0usize
+    while ok && di < layout.seg_cold_idx {
+      let target_off = layout.seg_foff[di]
+      if target_off > written {
+        let pad_n = target_off - written
+        let zpad = arena_calloc(inout a, pad_n)
+        ok = write_all(fd, zpad, pad_n)
+        written = target_off
+      }
+      let slen = layout.seg_src[di + 1usize] - layout.seg_src[di]
+      if ok && slen > 0usize {
+        ok = write_all(fd, ptr_from_int(int_from_ptr(text.ptr) + layout.seg_src[di]), slen)
+        written += slen
+      }
+      di += 1usize
+    }
+    if ok && rodata_off > written {
+      let pad_n = rodata_off - written
+      let zpad = arena_calloc(inout a, pad_n)
+      ok = write_all(fd, zpad, pad_n)
+      written = rodata_off
+    }
+    if ok && rodata.len > 0usize {
+      ok = write_all(fd, rodata.ptr, rodata.len)
+      written += rodata.len
+    }
+    if ok && has_cold {
+      if layout.cold_off > written {
+        let pad_n = layout.cold_off - written
+        let cpad = arena_calloc(inout a, pad_n)
+        ok = write_all(fd, cpad, pad_n)
+        written = layout.cold_off
+      }
+      if ok && cold_len > 0usize {
+        ok = write_all(fd, ptr_from_int(int_from_ptr(text.ptr) + layout.cold_split), cold_len)
+      }
+    }
+  } else {
+    if ok && hot_len > 0usize {
+      ok = write_all(fd, text.ptr, hot_len)
+    }
+    if ok && ro_pad_len > 0usize {
+      let zpad = arena_calloc(inout a, ro_pad_len)
+      ok = write_all(fd, zpad, ro_pad_len)
+    }
+    if ok && rodata.len > 0usize {
+      ok = write_all(fd, rodata.ptr, rodata.len)
+    }
+    if ok && cold_pad_len > 0usize {
+      let cpad = arena_calloc(inout a, cold_pad_len)
+      ok = write_all(fd, cpad, cold_pad_len)
+    }
+    if ok && cold_len > 0usize {
+      ok = write_all(fd, ptr_from_int(int_from_ptr(text.ptr) + hot_len), cold_len)
+    }
+  }
+  if ok && shstrtab.len > 0usize {
+    ok = write_all(fd, shstrtab.ptr, shstrtab.len)
+  }
+  if ok && symtab.len > 0usize {
+    ok = write_all(fd, symtab.ptr, symtab.len)
+  }
+  if ok && strtab.len > 0usize {
+    ok = write_all(fd, strtab.ptr, strtab.len)
+  }
+  if ok && dw.has_dwarf {
+    if dw.debug_abbrev.len > 0usize { ok = write_all(fd, dw.debug_abbrev.ptr, dw.debug_abbrev.len) }
+    if ok && dw.debug_info.len > 0usize { ok = write_all(fd, dw.debug_info.ptr, dw.debug_info.len) }
+    if ok && dw.debug_line.len > 0usize { ok = write_all(fd, dw.debug_line.ptr, dw.debug_line.len) }
+    if ok && dw.debug_str.len > 0usize { ok = write_all(fd, dw.debug_str.ptr, dw.debug_str.len) }
+    if ok && dframe_pad > 0usize {
+      let z8 = arena_calloc(inout a, dframe_pad)
+      ok = write_all(fd, z8, dframe_pad)
+    }
+    if ok && dw.debug_frame.len > 0usize { ok = write_all(fd, dw.debug_frame.ptr, dw.debug_frame.len) }
+    if ok && dw.debug_gdb_scripts.len > 0usize { ok = write_all(fd, dw.debug_gdb_scripts.ptr, dw.debug_gdb_scripts.len) }
+  }
+  if ok && shdrs.len > 0usize {
+    ok = write_all(fd, shdrs.ptr, shdrs.len)
+  }
+  finish_open_file(fd, ok, true)
 }
 
 pub fn elf_write_pie(

@@ -1,12 +1,14 @@
 module sweat_mcp.transport
 
 use std.io (BufReader, BufWriter)
+use std.mem (copy_bytes_slice)
 use std.rt (zeroed_bytes, to_usize)
 use std.unicode (is_valid_utf8)
 
 /// Maximum bytes in one incoming request, including --call input on stdin.
 pub const FRAME_LIMIT: USize = 8388608usize
 const HEADER_LIMIT: USize = 8192usize
+const CHUNK_SIZE: USize = 16384usize
 
 /// Buffered MCP input. One read may deliver several requests, or just
 /// part of a UTF-8 sequence or header.
@@ -27,7 +29,7 @@ pub struct Input {
 
 impl Input {
   pub fn stdin() -> Input {
-    Input(reader: BufReader.new(0), chunk: zeroed_bytes(16384usize),
+    Input(reader: BufReader.with_capacity(0, CHUNK_SIZE), chunk: zeroed_bytes(CHUNK_SIZE),
       pos: 0usize, end: 0usize, framed: false, fatal: false, line_header: false)
   }
 
@@ -41,17 +43,18 @@ impl Input {
   // long or invalid UTF-8): a token name followed by ':' within a
   // header-sized prefix, or an explicit Content-Length name even
   // when its colon fell beyond the retained prefix.
-  fn header_prefix(bytes: Bytes) -> Bool {
-    var start = 0usize
-    while start < bytes.len() && (bytes[start] == 32u8 || bytes[start] == 9u8) {
+  fn header_prefix_range(ref bytes: Bytes, base: USize, count: USize) -> Bool {
+    let limit = base + count
+    var start = base
+    while start < limit && (bytes[start] == 32u8 || bytes[start] == 9u8) {
       start += 1usize
     }
-    if start >= bytes.len() { return false }
+    if start >= limit { return false }
     let first = bytes[start]
     if first == 123u8 || first == 91u8 || first == 34u8 { return false }
     var token = false
     var i = start
-    let stop = if bytes.len() < start + 8192usize { bytes.len() } else { start + 8192usize }
+    let stop = if limit < start + 8192usize { limit } else { start + 8192usize }
     while i < stop {
       let b = bytes[i]
       if b == 58u8 { return token }
@@ -65,7 +68,7 @@ impl Input {
     if !token { return false }
     let want = "content-length"
     let needle = want.as_bytes()
-    if bytes.len() - start < needle.len() { return false }
+    if limit - start < needle.len() { return false }
     var j = 0usize
     while j < needle.len() {
       let b = bytes[start + j]
@@ -78,6 +81,31 @@ impl Input {
 
   fn line(inout self, limit: USize) io fails String -> Option[String] {
     self.line_header = false
+    if self.pos == self.end && !(inout self).refill() { return Option.none }
+    // Fast path: complete newline-terminated line inside the current chunk.
+    match self.chunk.find_byte(10u8, self.pos) {
+      .some(nl) {
+        if nl < self.end {
+          let start = self.pos
+          let line_len = nl - start
+          self.pos = nl + 1usize
+          if line_len > limit {
+            self.line_header = Input.header_prefix_range(self.chunk, start, limit)
+            fail "MCP input line exceeds size limit"
+          }
+          match String.from_utf8_range(self.chunk, start, line_len) {
+            .some(s) { return Option.some(s) }
+            .none {
+              self.line_header = Input.header_prefix_range(self.chunk, start, line_len)
+              fail "invalid UTF-8"
+            }
+          }
+        }
+      }
+      .none {}
+    }
+    // Multi-chunk fallback: copy whole spans via copy_range/extend instead of
+    // pushing one byte at a time, and drain any oversized line to its newline.
     var bytes = Bytes.empty()
     var overflow = false
     loop {
@@ -85,20 +113,36 @@ impl Input {
         if bytes.is_empty() { return Option.none }
         break
       }
-      let b = self.chunk[self.pos]
-      self.pos += 1usize
-      if b == 10u8 { break }
-      // Drain an oversized line before reporting failure. The next
-      // request starts at its own delimiter even after a rejected line.
-      if bytes.len() >= limit { overflow = true }
-      else { bytes.push(b) }
+      var nl = self.end
+      var found = false
+      match self.chunk.find_byte(10u8, self.pos) {
+        .some(at) {
+          if at < self.end {
+            nl = at
+            found = true
+          }
+        }
+        .none {}
+      }
+      let span = nl - self.pos
+      if !overflow && span > 0usize {
+        let room = limit - bytes.len()
+        if span > room {
+          if room > 0usize { bytes.extend(self.chunk.copy_range(self.pos, room)) }
+          overflow = true
+        } else {
+          bytes.extend(self.chunk.copy_range(self.pos, span))
+        }
+      }
+      self.pos = if found { nl + 1usize } else { self.end }
+      if found { break }
     }
     if overflow {
-      self.line_header = Input.header_prefix(bytes)
+      self.line_header = Input.header_prefix_range(bytes, 0usize, bytes.len())
       fail "MCP input line exceeds size limit"
     }
     if !is_valid_utf8(bytes) {
-      self.line_header = Input.header_prefix(bytes)
+      self.line_header = Input.header_prefix_range(bytes, 0usize, bytes.len())
       fail "invalid UTF-8"
     }
     Option.some(String.from_bytes(bytes))
@@ -107,15 +151,19 @@ impl Input {
   fn body(inout self, size: USize) io fails String -> String {
     var bytes = zeroed_bytes(size)
     var n = 0usize
-    while n < size {
-      if self.pos == self.end && !(inout self).refill() { fail "truncated MCP frame" }
-      while self.pos < self.end && n < size {
-        bytes[n] = self.chunk[self.pos]
-        self.pos += 1usize
-        n += 1usize
-      }
+    let avail = self.end - self.pos
+    if avail > 0usize {
+      let take = if avail < size { avail } else { size }
+      let _ = copy_bytes_slice(inout bytes, 0usize, self.chunk, self.pos, take)
+      self.pos += take
+      n = take
     }
-    if !is_valid_utf8(bytes) { fail "invalid UTF-8" }
+    if n < size {
+      let need = size - n
+      let got = (inout self.reader).read_fill_range(inout bytes, n, need) else { fail "truncated MCP frame" }
+      if got < need { fail "truncated MCP frame" }
+    }
+    if !bytes.is_valid_utf8_range(0usize, size) { fail "invalid UTF-8" }
     String.from_bytes(bytes)
   }
 

@@ -217,8 +217,9 @@ def main(cc):
 
         # @inline(always) chain: the kernel body must not call outer
         # (or inner); pre-change it calls outer once (two distinct
-        # call targets in the body), post-change every call goes to
-        # the single runtime helper the frame setup already used.
+        # call targets in the body), post-change at most the single
+        # trap helper remains (or zero calls once trap-only helpers
+        # inline directly to `unreachable`).
         ipkg = make_pkg(tmp, "callpath", INL_LIB, kind="lib")
         iout = Path(tmp) / "inl.wasm"
         r = run_cmd([cc, "build", ipkg, "--target", "wasm32", "--release", "-o", iout])
@@ -227,7 +228,7 @@ def main(cc):
         distinct = set(targets)
         print(f"inl kernel: calls={len(targets)} distinct_targets={sorted(distinct)} "
               f"load/store={memops}")
-        assert len(distinct) == 1, (
+        assert len(distinct) <= 1, (
             f"@inline(always) callee still called from kernel body: "
             f"distinct call targets={sorted(distinct)} (pre-change includes outer)")
 

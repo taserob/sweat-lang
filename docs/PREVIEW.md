@@ -1,4 +1,4 @@
-# Sweat Alpha 1.2 (1.2.4 preview)
+# Sweat Alpha 1.2 (1.2.6 preview)
 
 This guide ships with the Linux preview. For macOS ARM64 or Windows x64,
 choose a full SDK. For public [downloads](https://sweat.sh/downloads/),

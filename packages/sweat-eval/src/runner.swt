@@ -1,0 +1,753 @@
+module sweat_eval.runner
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+// Evaluation Execution Engine: DAG Wave Scheduler, Bounded Retries + Backoff,
+// Flaky Detection, Isolated `sgit` CoW Worktree Lifecycle, TaskPool Parallelism,
+// Latency Percentiles (p50/p95), Cost/Tokens Accounting, and Deterministic BLAKE3 Digest.
+
+use std.env (current_dir)
+use std.json (parse_unique_bounded)
+use std.math (fmt_f64)
+use std.pqc (Blake3Hasher, bytes_to_hex)
+use std.rt (to_f64, to_int, to_u64)
+use std.thread (SyncMutex, TaskPool)
+use std.time (monotonic_ms, monotonic_ns, now_unix_ms, sleep_ms)
+use sweat_eval.checks (
+  CheckContext, CheckResult, check_fail, evaluate_check, exec_command,
+  resolve_path_in_cwd, resolve_sgit_bin, resolve_sweat_bin
+)
+use sweat_eval.spec (
+  EvalCase, EvalSuite, apply_profile, compute_dag_waves, expand_model_matrix
+)
+
+/// Schema version identifier embedded in serialized evaluation reports.
+pub const REPORT_SCHEMA_VERSION: String = "seval.report.v1"
+
+// =========================================================================
+// Run Options & Report Data Types
+// =========================================================================
+
+/// Runtime options controlling suite execution, filtering, parallelism, and snapshots.
+pub struct RunOptions {
+  pub profile_override: String
+  pub filter: String
+  pub jobs: USize
+  pub update_snapshots: Bool
+  pub sweat_bin: String
+  pub sgit_bin: String
+  pub base_dir: String
+}
+
+impl RunOptions {
+  pub fn defaults() -> RunOptions {
+    RunOptions(
+      profile_override: "",
+      filter: "",
+      jobs: 1usize,
+      update_snapshots: false,
+      sweat_bin: "",
+      sgit_bin: "",
+      base_dir: ""
+    )
+  }
+}
+
+/// Outcome, timing, retries, score, and check details for one evaluation case.
+pub struct CaseResult {
+  pub id: String
+  pub title: String
+  pub model: String
+  pub tags: List[String]
+  pub status: String
+  pub passed: Bool
+  pub skipped: Bool
+  pub flaky: Bool
+  pub attempts: Int
+  pub duration_ms: U64
+  pub weight: F64
+  pub score: F64
+  pub cost_usd: F64
+  pub tokens: U64
+  pub worktree_used: Bool
+  pub binary_bytes: U64
+  pub has_binary_bytes: Bool
+  pub skip_reason: String
+  pub checks: List[CheckResult]
+}
+
+/// Aggregated evaluation report across all cases in a suite run.
+pub struct EvalReport {
+  pub schema_version: String
+  pub suite_name: String
+  pub description: String
+  pub profile: String
+  pub timestamp_ms: U64
+  pub duration_ms: U64
+  pub total_cases: Int
+  pub passed_cases: Int
+  pub failed_cases: Int
+  pub skipped_cases: Int
+  pub flaky_cases: Int
+  pub pass_rate: F64
+  pub score: F64
+  pub max_score: F64
+  pub p50_ms: U64
+  pub p95_ms: U64
+  pub total_cost_usd: F64
+  pub total_tokens: U64
+  pub ok: Bool
+  pub run_digest: String
+  pub cases: List[CaseResult]
+}
+
+// =========================================================================
+// Ephemeral `sgit` CoW Worktree Lifecycle Helpers
+// =========================================================================
+
+fn sanitize_wt_segment(raw: String) -> String {
+  var out = Bytes.empty()
+  var i: USize = 0usize
+  let max_len: USize = 40usize
+  while i < raw.len() && out.len() < max_len {
+    let b = raw.byte_at(i)
+    let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+    if ok {
+      (inout out).push(b)
+    } else {
+      (inout out).push(45u8)
+    }
+    i += 1usize
+  }
+  if out.len() == 0usize { return "case" }
+  out.as_string()
+}
+
+fn sgit_worktree_add(
+  sgit_bin: String,
+  repo_root: String,
+  wt_name: String,
+  base_rev: String,
+  timeout_ms: U64
+) io fails String -> String {
+  var argv: List[String] = List.empty()
+  (inout argv).push(sgit_bin)
+  (inout argv).push("worktree")
+  (inout argv).push("add")
+  (inout argv).push(wt_name)
+  (inout argv).push(if base_rev.is_empty() { "HEAD" } else { base_rev })
+  (inout argv).push("--checkout")
+  (inout argv).push("auto")
+  (inout argv).push("--json")
+  let empty_k: List[String] = List.empty()
+  let empty_v: List[String] = List.empty()
+  let res = exec_command(argv, repo_root, empty_k, empty_v, timeout_ms)?
+  if res.exit_code != 0 {
+    fail "sgit worktree add '{wt_name}' failed (exit {res.exit_code}): {res.stderr.trim()} {res.stdout.trim()}"
+  }
+  let doc = parse_unique_bounded(res.stdout.trim(), 4096usize)?
+  match doc.obj_get(doc.root, "checkout_path") {
+    .some(nid) {
+      match doc.as_str(nid) {
+        .some(p) {
+          if p.is_empty() { fail "sgit worktree add returned empty checkout_path" }
+          return p
+        }
+        .none { fail "sgit worktree add checkout_path is not a string" }
+      }
+    }
+    .none { fail "sgit worktree add JSON missing checkout_path" }
+  }
+}
+
+fn sgit_worktree_remove(
+  sgit_bin: String,
+  repo_root: String,
+  wt_name: String,
+  timeout_ms: U64
+) io -> Unit {
+  var argv: List[String] = List.empty()
+  (inout argv).push(sgit_bin)
+  (inout argv).push("worktree")
+  (inout argv).push("remove")
+  (inout argv).push(wt_name)
+  (inout argv).push("--json")
+  let empty_k: List[String] = List.empty()
+  let empty_v: List[String] = List.empty()
+  let _ = exec_command(argv, repo_root, empty_k, empty_v, timeout_ms)
+}
+
+// =========================================================================
+// Single Case Execution (with Retries, Backoff, and Worktree Isolation)
+// =========================================================================
+
+fn run_single_attempt(
+  ref c: EvalCase,
+  attempt: Int,
+  base_dir: String,
+  timeout_ms: U64,
+  update_snapshots: Bool,
+  strict_security: Bool,
+  check_leaks: Bool,
+  sweat_bin: String,
+  sgit_bin: String,
+  ref wt_lock: SyncMutex[Int]
+) io -> (Bool, List[CheckResult], Bool, U64, Bool) {
+  let repo_cwd = if !c.cwd.is_empty() {
+    resolve_path_in_cwd(base_dir, c.cwd)
+  } else {
+    base_dir
+  }
+
+  var run_cwd = repo_cwd
+  var wt_name = ""
+  var wt_active = false
+  var ek = c.env_keys
+  var ev = c.env_vals
+
+  if c.worktree {
+    let nonce = monotonic_ns() % 1000000000u64
+    wt_name = "seval-" + sanitize_wt_segment(c.id) + "-" + String.from_u64(nonce) + "-a" + String.from_int(attempt)
+    wt_lock.lock()
+    let add_res = sgit_worktree_add(sgit_bin, repo_cwd, wt_name, c.worktree_base, timeout_ms)
+    wt_lock.unlock()
+    match add_res {
+      .ok(checkout_path) {
+        run_cwd = checkout_path
+        wt_active = true
+        (inout ek).push("SEVAL_WORKTREE_NAME")
+        (inout ev).push(wt_name)
+        (inout ek).push("SEVAL_WORKTREE_PATH")
+        (inout ev).push(checkout_path)
+      }
+      .err(e) {
+        var failed_checks: List[CheckResult] = List.empty()
+        (inout failed_checks).push(check_fail("worktree", "sgit worktree setup", e, "", 0u64))
+        return (false, failed_checks, false, 0u64, false)
+      }
+    }
+  }
+
+  var ctx = CheckContext.new(
+    run_cwd,
+    ek,
+    ev,
+    timeout_ms,
+    update_snapshots,
+    strict_security,
+    check_leaks,
+    sweat_bin
+  )
+
+  var checks_out: List[CheckResult] = List.empty()
+  var all_ok = true
+  var bin_bytes: U64 = 0u64
+  var has_bin_bytes = false
+
+  var ci: USize = 0usize
+  while ci < c.checks.len() {
+    let chk = c.checks[ci]
+    let cr = evaluate_check(chk, inout ctx)
+    if cr.has_binary_bytes {
+      bin_bytes = cr.binary_bytes
+      has_bin_bytes = true
+    }
+    if !cr.passed {
+      all_ok = false
+    }
+    (inout checks_out).push(cr)
+    ci += 1usize
+  }
+
+  if wt_active {
+    wt_lock.lock()
+    sgit_worktree_remove(sgit_bin, repo_cwd, wt_name, timeout_ms)
+    wt_lock.unlock()
+  }
+
+  (all_ok, checks_out, wt_active, bin_bytes, has_bin_bytes)
+}
+
+fn execute_case(
+  ref c: EvalCase,
+  ref suite: EvalSuite,
+  base_dir: String,
+  update_snapshots: Bool,
+  sweat_bin: String,
+  sgit_bin: String,
+  ref wt_lock: SyncMutex[Int]
+) io -> CaseResult {
+  let start_ms = monotonic_ms()
+  let max_retries = if c.retries >= 0 { c.retries } else { suite.default_retries }
+  let eff_timeout = if c.timeout_ms > 0u64 { c.timeout_ms } else { suite.timeout_ms }
+
+  var attempts: Int = 0
+  var passed = false
+  var last_checks: List[CheckResult] = List.empty()
+  var used_wt = false
+  var bin_bytes: U64 = 0u64
+  var has_bin_bytes = false
+
+  while attempts <= max_retries {
+    attempts += 1
+    let res = run_single_attempt(
+      c,
+      attempts,
+      base_dir,
+      eff_timeout,
+      update_snapshots,
+      suite.strict_security,
+      suite.check_leaks,
+      sweat_bin,
+      sgit_bin,
+      wt_lock
+    )
+    passed = res.0
+    last_checks = res.1
+    if res.2 { used_wt = true }
+    if res.4 {
+      bin_bytes = res.3
+      has_bin_bytes = true
+    }
+    if passed {
+      break
+    }
+    if attempts <= max_retries && c.retry_backoff_ms > 0u64 {
+      let backoff = c.retry_backoff_ms * to_u64(attempts)
+      sleep_ms(backoff)
+    }
+  }
+
+  let dur = monotonic_ms() - start_ms
+  let flaky = passed && attempts > 1
+  let status = if passed { "passed" } else { "failed" }
+  let sc = if passed { c.weight } else { 0.0 }
+
+  CaseResult(
+    id: c.id,
+    title: c.title,
+    model: c.model,
+    tags: c.tags,
+    status: status,
+    passed: passed,
+    skipped: false,
+    flaky: flaky,
+    attempts: attempts,
+    duration_ms: dur,
+    weight: c.weight,
+    score: sc,
+    cost_usd: c.cost_usd,
+    tokens: c.tokens,
+    worktree_used: used_wt,
+    binary_bytes: bin_bytes,
+    has_binary_bytes: has_bin_bytes,
+    skip_reason: "",
+    checks: last_checks
+  )
+}
+
+fn make_skipped_case(ref c: EvalCase, reason: String) -> CaseResult {
+  CaseResult(
+    id: c.id,
+    title: c.title,
+    model: c.model,
+    tags: c.tags,
+    status: "skipped",
+    passed: false,
+    skipped: true,
+    flaky: false,
+    attempts: 0,
+    duration_ms: 0u64,
+    weight: c.weight,
+    score: 0.0,
+    cost_usd: 0.0,
+    tokens: 0u64,
+    worktree_used: false,
+    binary_bytes: 0u64,
+    has_binary_bytes: false,
+    skip_reason: reason,
+    checks: List.empty()
+  )
+}
+
+// =========================================================================
+// Filtering (Matches Case ID or Tag + Retains Required Dependencies)
+// =========================================================================
+
+fn case_matches_filter(ref c: EvalCase, filter: String) -> Bool {
+  if filter.is_empty() { return true }
+  if c.id == filter || c.id.contains(filter) { return true }
+  var i: USize = 0usize
+  while i < c.tags.len() {
+    if c.tags[i] == filter { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn filter_suite_cases(ref suite: EvalSuite, filter: String) -> EvalSuite {
+  if filter.is_empty() { return suite }
+  let n = suite.cases.len()
+  var id_to_idx: Map[String, USize] = Map.empty()
+  var i: USize = 0usize
+  while i < n {
+    (inout id_to_idx).set(suite.cases[i].id, i)
+    i += 1usize
+  }
+
+  var keep: List[Bool] = List.filled(n, false)
+  var queue: List[USize] = List.empty()
+  i = 0usize
+  while i < n {
+    if case_matches_filter(suite.cases[i], filter) {
+      keep[i] = true
+      (inout queue).push(i)
+    }
+    i += 1usize
+  }
+
+  // Pull in transitive dependencies so DAG remains intact
+  var head: USize = 0usize
+  while head < queue.len() {
+    let idx = queue[head]
+    head += 1usize
+    let deps = suite.cases[idx].depends_on
+    var d: USize = 0usize
+    while d < deps.len() {
+      match id_to_idx.get(deps[d]) {
+        .some(didx) {
+          if !keep[didx] {
+            keep[didx] = true
+            (inout queue).push(didx)
+          }
+        }
+        .none {}
+      }
+      d += 1usize
+    }
+  }
+
+  var out = EvalSuite(
+    name: suite.name,
+    description: suite.description,
+    profile: suite.profile,
+    timeout_ms: suite.timeout_ms,
+    default_retries: suite.default_retries,
+    fail_fast: suite.fail_fast,
+    strict_security: suite.strict_security,
+    check_leaks: suite.check_leaks,
+    fail_on_skip: suite.fail_on_skip,
+    fail_on_warning: suite.fail_on_warning,
+    require_100_percent: suite.require_100_percent,
+    cases: List.empty(),
+    models: suite.models
+  )
+  i = 0usize
+  while i < n {
+    if keep[i] {
+      (inout out.cases).push(suite.cases[i])
+    }
+    i += 1usize
+  }
+  out
+}
+
+// =========================================================================
+// Metrics & Deterministic BLAKE3 Run Digest
+// =========================================================================
+
+fn sort_u64(inout xs: List[U64]) -> Unit {
+  var i: USize = 1usize
+  while i < xs.len() {
+    let key = xs[i]
+    var j = i
+    while j > 0usize && xs[j - 1usize] > key {
+      xs[j] = xs[j - 1usize]
+      j -= 1usize
+    }
+    xs[j] = key
+    i += 1usize
+  }
+}
+
+/// Computes a deterministic domain-separated BLAKE3-256 digest over suite outcomes.
+pub fn compute_run_digest(
+  suite_name: String,
+  profile: String,
+  ref cases: List[CaseResult]
+) -> String {
+  var h = Blake3Hasher.new()
+  (inout h).update_str("seval-run-v1\0")
+  (inout h).update_str(suite_name)
+  (inout h).update_str("\0")
+  (inout h).update_str(profile)
+  (inout h).update_str("\0")
+  var i: USize = 0usize
+  while i < cases.len() {
+    let cr = cases[i]
+    (inout h).update_str(cr.id)
+    (inout h).update_str("|")
+    (inout h).update_str(cr.status)
+    (inout h).update_str("|")
+    (inout h).update_str(String.from_bool(cr.flaky))
+    (inout h).update_str("|")
+    (inout h).update_str(fmt_f64(cr.score, 6u32))
+    (inout h).update_str("|")
+    var k: USize = 0usize
+    while k < cr.checks.len() {
+      let ch = cr.checks[k]
+      (inout h).update_str(ch.kind)
+      (inout h).update_str(":")
+      (inout h).update_str(String.from_bool(ch.passed))
+      if ch.has_binary_bytes {
+        (inout h).update_str(":")
+        (inout h).update_str(String.from_u64(ch.binary_bytes))
+      }
+      (inout h).update_str(";")
+      k += 1usize
+    }
+    (inout h).update_str("\n")
+    i += 1usize
+  }
+  bytes_to_hex(h.finalize())
+}
+
+// =========================================================================
+// Main Suite Runner Entrypoint
+// =========================================================================
+
+/// Executes `input_suite` in DAG wave order with retries, worktree isolation, and optional parallelism.
+pub fn run_suite(ref input_suite: EvalSuite, ref opts: RunOptions) io fails String -> EvalReport {
+  var suite = expand_model_matrix(input_suite)
+  if !opts.profile_override.is_empty() {
+    apply_profile(inout suite, opts.profile_override)?
+  }
+  if !opts.filter.is_empty() {
+    suite = filter_suite_cases(suite, opts.filter)
+  }
+
+  let waves = compute_dag_waves(suite)?
+  let n = suite.cases.len()
+  let start_wall = now_unix_ms()
+  let start_mono = monotonic_ms()
+
+  let base_dir = if !opts.base_dir.is_empty() {
+    opts.base_dir
+  } else {
+    match current_dir() {
+      .ok(d) { d }
+      .err(_) { "." }
+    }
+  }
+  let sweat_bin = if !opts.sweat_bin.is_empty() { opts.sweat_bin } else { resolve_sweat_bin() }
+  let sgit_bin = if !opts.sgit_bin.is_empty() { opts.sgit_bin } else { resolve_sgit_bin() }
+  let jobs = if opts.jobs == 0usize { 1usize } else if opts.jobs > 64usize { 64usize } else { opts.jobs }
+
+  var results_by_idx: List[Option[CaseResult]] = List.filled(n, Option.none)
+  var passed_by_id: Map[String, Bool] = Map.empty()
+  var ordered_results: List[CaseResult] = List.empty()
+  let wt_lock: SyncMutex[Int] = SyncMutex.new(0)
+  var halted_fail_fast = false
+
+  var w: USize = 0usize
+  while w < waves.len() {
+    let wave = waves[w]
+    // Partition wave into runnable cases vs dependency-skipped cases
+    var to_run: List[USize] = List.empty()
+    var wi: USize = 0usize
+    while wi < wave.len() {
+      let cidx = wave[wi]
+      let c = suite.cases[cidx]
+      if halted_fail_fast {
+        let sk = make_skipped_case(c, "skipped due to fail_fast")
+        results_by_idx[cidx] = Option.some(sk)
+        (inout passed_by_id).set(c.id, false)
+        (inout ordered_results).push(sk)
+        wi += 1usize
+        continue
+      }
+      var failed_dep = ""
+      var di: USize = 0usize
+      while di < c.depends_on.len() {
+        let dep_id = c.depends_on[di]
+        let dep_ok = match passed_by_id.get(dep_id) {
+          .some(v) { v }
+          .none { false }
+        }
+        if !dep_ok {
+          failed_dep = dep_id
+          break
+        }
+        di += 1usize
+      }
+      if !failed_dep.is_empty() {
+        let sk = make_skipped_case(c, "dependency '{failed_dep}' did not pass")
+        results_by_idx[cidx] = Option.some(sk)
+        (inout passed_by_id).set(c.id, false)
+        (inout ordered_results).push(sk)
+      } else {
+        (inout to_run).push(cidx)
+      }
+      wi += 1usize
+    }
+
+    if to_run.len() == 0usize {
+      w += 1usize
+      continue
+    }
+
+    if jobs <= 1usize || to_run.len() <= 1usize {
+      var ri: USize = 0usize
+      while ri < to_run.len() {
+        let cidx = to_run[ri]
+        let c = suite.cases[cidx]
+        let cr = execute_case(c, suite, base_dir, opts.update_snapshots, sweat_bin, sgit_bin, wt_lock)
+        results_by_idx[cidx] = Option.some(cr)
+        (inout passed_by_id).set(c.id, cr.passed)
+        (inout ordered_results).push(cr)
+        if !cr.passed && suite.fail_fast {
+          halted_fail_fast = true
+        }
+        ri += 1usize
+      }
+    } else {
+      // Execute all independent cases in this DAG wave concurrently via TaskPool
+      let wave_n = to_run.len()
+      let worker_cnt = if jobs < wave_n { jobs } else { wave_n }
+      let init_slots: List[Option[CaseResult]] = List.filled(wave_n, Option.none)
+      let wave_out: SyncMutex[List[Option[CaseResult]]] = SyncMutex.new(init_slots)
+      let pool = TaskPool.new(worker_cnt)
+      let _ = pool.parallel_for(wave_n, fn(slot: USize) io -> Int {
+        let cidx = to_run[slot]
+        let c = suite.cases[cidx]
+        let cr = execute_case(c, suite, base_dir, opts.update_snapshots, sweat_bin, sgit_bin, wt_lock)
+        wave_out.lock()
+        var cur = wave_out.get()
+        cur[slot] = Option.some(cr)
+        wave_out.set(cur)
+        wave_out.unlock()
+        0
+      })
+      pool.shutdown()
+
+      wave_out.lock()
+      let done_slots = wave_out.get()
+      wave_out.unlock()
+
+      var si: USize = 0usize
+      while si < wave_n {
+        let cidx = to_run[si]
+        match done_slots[si] {
+          .some(cr) {
+            results_by_idx[cidx] = Option.some(cr)
+            (inout passed_by_id).set(cr.id, cr.passed)
+            (inout ordered_results).push(cr)
+            if !cr.passed && suite.fail_fast {
+              halted_fail_fast = true
+            }
+          }
+          .none {
+            let c = suite.cases[cidx]
+            let sk = make_skipped_case(c, "worker did not produce result")
+            results_by_idx[cidx] = Option.some(sk)
+            (inout passed_by_id).set(c.id, false)
+            (inout ordered_results).push(sk)
+          }
+        }
+        si += 1usize
+      }
+    }
+
+    w += 1usize
+  }
+
+  let total_dur = monotonic_ms() - start_mono
+
+  // Aggregate summary statistics
+  var passed_cnt: Int = 0
+  var failed_cnt: Int = 0
+  var skipped_cnt: Int = 0
+  var flaky_cnt: Int = 0
+  var score_sum: F64 = 0.0
+  var max_score_sum: F64 = 0.0
+  var cost_sum: F64 = 0.0
+  var tokens_sum: U64 = 0u64
+  var had_warnings = false
+  var latencies: List[U64] = List.empty()
+
+  var oi: USize = 0usize
+  while oi < ordered_results.len() {
+    let cr = ordered_results[oi]
+    max_score_sum = max_score_sum + cr.weight
+    score_sum = score_sum + cr.score
+    cost_sum = cost_sum + cr.cost_usd
+    tokens_sum = tokens_sum + cr.tokens
+    if cr.skipped {
+      skipped_cnt += 1
+    } else if cr.passed {
+      passed_cnt += 1
+      if cr.flaky { flaky_cnt += 1 }
+      (inout latencies).push(cr.duration_ms)
+    } else {
+      failed_cnt += 1
+      (inout latencies).push(cr.duration_ms)
+    }
+    var ci: USize = 0usize
+    while ci < cr.checks.len() {
+      if cr.checks[ci].warning { had_warnings = true }
+      ci += 1usize
+    }
+    oi += 1usize
+  }
+
+  sort_u64(inout latencies)
+  var p50: U64 = 0u64
+  var p95: U64 = 0u64
+  if latencies.len() > 0usize {
+    let ln = latencies.len()
+    let i50 = (ln - 1usize) / 2usize
+    let i95_raw = (ln * 95usize + 99usize) / 100usize
+    let i95 = if i95_raw == 0usize { 0usize } else if i95_raw - 1usize >= ln { ln - 1usize } else { i95_raw - 1usize }
+    p50 = latencies[i50]
+    p95 = latencies[i95]
+  }
+
+  let total_cnt = to_int(ordered_results.len())
+  let pass_rate = if total_cnt == 0 { 1.0 } else { to_f64(passed_cnt) / to_f64(total_cnt) }
+
+  var overall_ok = failed_cnt == 0
+  if suite.fail_on_skip && skipped_cnt > 0 { overall_ok = false }
+  if suite.fail_on_warning && had_warnings { overall_ok = false }
+  if suite.require_100_percent {
+    if total_cnt > 0 && (passed_cnt != total_cnt || flaky_cnt > 0) {
+      overall_ok = false
+    }
+  }
+
+  let digest = compute_run_digest(suite.name, suite.profile, ordered_results)
+
+  EvalReport(
+    schema_version: REPORT_SCHEMA_VERSION,
+    suite_name: suite.name,
+    description: suite.description,
+    profile: suite.profile,
+    timestamp_ms: start_wall,
+    duration_ms: total_dur,
+    total_cases: total_cnt,
+    passed_cases: passed_cnt,
+    failed_cases: failed_cnt,
+    skipped_cases: skipped_cnt,
+    flaky_cases: flaky_cnt,
+    pass_rate: pass_rate,
+    score: score_sum,
+    max_score: max_score_sum,
+    p50_ms: p50,
+    p95_ms: p95,
+    total_cost_usd: cost_sum,
+    total_tokens: tokens_sum,
+    ok: overall_ok,
+    run_digest: digest,
+    cases: ordered_results
+  )
+}

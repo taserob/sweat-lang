@@ -3,12 +3,17 @@ module shex.main
 use std.env (args)
 use std.io (BufReader, BufWriter, eprintln, println)
 use std.proc (exit)
-use std.rt (zeroed_bytes, to_int, to_i32, to_u32, to_u64, to_u8, to_usize)
+use std.rt (zeroed_bytes, to_i32, to_u64, to_u8, to_usize, wrapping_add)
 
 /* shex: streaming hex/ASCII inspector and binary reconstructor.
-   Dump modes stream in 64 KiB chunks through reusable buffers with a
-   lookup-table hex alphabet; reverse mode buffers decoded bytes and
-   only writes output after the whole input validates. */
+   Dump modes stream through L1-resident fixed stack staging buffers
+   (avoiding per-byte CoW uniqueness checks and per-byte I/O checks)
+   with 256-entry hex and ASCII lookup tables; reverse mode decodes
+   directly from chunk buffers into stack batches and only writes
+   output after the whole input validates. */
+
+const HEX_SPACE: U8 = 254u8
+const HEX_BAD: U8 = 255u8
 
 struct Opts {
   cols: USize
@@ -76,123 +81,144 @@ fn set_length(inout o: Opts, text: String) io -> Unit {
   o.has_len = true
 }
 
-// ---- output sink: reusable buffer flushed to a BufWriter ----
-
-struct Sink {
-  buf: Bytes
-  len: USize
-}
-
-@inline(always)
-fn sink_raw(inout s: Sink, inout w: BufWriter, b: U8) io fails IoError -> Unit {
-  if s.len >= s.buf.len() {
-    w.write_prefix(s.buf, s.len)?
-    s.len = 0usize
-  }
-  s.buf[s.len] = b
-  s.len += 1usize
-}
-
-fn sink_flush(inout s: Sink, inout w: BufWriter) io fails IoError -> Unit {
-  if s.len > 0usize {
-    w.write_prefix(s.buf, s.len)?
-    s.len = 0usize
+fn build_hex_tables(upper: Bool, inout hi: [U8; 256], inout lo: [U8; 256]) -> Unit {
+  let alpha = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+  for i in 0usize..256usize {
+    hi[i] = alpha.byte_at(i >> 4usize)
+    lo[i] = alpha.byte_at(i & 15usize)
   }
 }
 
+fn build_ascii_table() -> [U8; 256] {
+  var t: [U8; 256] = [46u8; 256]
+  for i in 32usize..127usize {
+    t[i] = to_u8(i)
+  }
+  t
+}
+
+fn build_decode_table() -> [U8; 256] {
+  var t: [U8; 256] = [HEX_BAD; 256]
+  t[32usize] = HEX_SPACE
+  t[9usize] = HEX_SPACE
+  t[10usize] = HEX_SPACE
+  t[13usize] = HEX_SPACE
+  for c in 48usize..58usize { t[c] = to_u8(c - 48usize) }
+  for c in 97usize..103usize { t[c] = to_u8(c - 97usize + 10usize) }
+  for c in 65usize..71usize { t[c] = to_u8(c - 65usize + 10usize) }
+  t
+}
+
+// ---- canonical row formatting into fixed stack staging buffer (zero CoW / zero I/O checks) ----
+
 @inline(always)
-fn sink_str(inout s: Sink, inout w: BufWriter, text: String) io fails IoError -> Unit {
+fn format_row_16_8(
+  inout blk: [U8; 8192], start_o: USize, ref src: Bytes, base: USize, offset: U64,
+  ref hi: [U8; 256], ref lo: [U8; 256], ref ohi: [U8; 256], ref olo: [U8; 256], ref ascii: [U8; 256]
+) -> USize {
+  var o = start_o
+  let b3 = to_usize((offset >> 24u64) & 255u64)
+  let b2 = to_usize((offset >> 16u64) & 255u64)
+  let b1 = to_usize((offset >> 8u64) & 255u64)
+  let b0 = to_usize(offset & 255u64)
+  blk[o] = ohi[b3]
+  blk[o + 1usize] = olo[b3]
+  blk[o + 2usize] = ohi[b2]
+  blk[o + 3usize] = olo[b2]
+  blk[o + 4usize] = ohi[b1]
+  blk[o + 5usize] = olo[b1]
+  blk[o + 6usize] = ohi[b0]
+  blk[o + 7usize] = olo[b0]
+  blk[o + 8usize] = 32u8
+  blk[o + 9usize] = 32u8
+  o = wrapping_add(o, 10usize)
   var i = 0usize
-  while i < text.len() {
-    sink_raw(inout s, inout w, text.byte_at(i))?
-    i += 1usize
+  while i < 8usize {
+    let b = to_usize(src[wrapping_add(base, i)])
+    blk[o] = hi[b]
+    blk[wrapping_add(o, 1usize)] = lo[b]
+    blk[wrapping_add(o, 2usize)] = 32u8
+    o = wrapping_add(o, 3usize)
+    i = wrapping_add(i, 1usize)
   }
-}
-
-fn sink_usize(inout s: Sink, inout w: BufWriter, v: USize) io fails IoError -> Unit {
-  var digs: [U8; 20] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-  if v == 0usize {
-    sink_raw(inout s, inout w, 48u8)?
-    return
+  blk[o] = 32u8
+  o = wrapping_add(o, 1usize)
+  while i < 16usize {
+    let b = to_usize(src[wrapping_add(base, i)])
+    blk[o] = hi[b]
+    blk[wrapping_add(o, 1usize)] = lo[b]
+    blk[wrapping_add(o, 2usize)] = 32u8
+    o = wrapping_add(o, 3usize)
+    i = wrapping_add(i, 1usize)
   }
-  var n = 0usize
-  var x = v
-  while x > 0usize {
-    digs[n] = 48u8 + to_u8(x % 10usize)
-    x = x / 10usize
-    n += 1usize
+  blk[o] = 32u8
+  blk[wrapping_add(o, 1usize)] = 124u8
+  o = wrapping_add(o, 2usize)
+  var j = 0usize
+  while j < 16usize {
+    blk[wrapping_add(o, j)] = ascii[to_usize(src[wrapping_add(base, j)])]
+    j = wrapping_add(j, 1usize)
   }
-  while n > 0usize {
-    n -= 1usize
-    sink_raw(inout s, inout w, digs[n])?
-  }
+  blk[wrapping_add(o, 16usize)] = 124u8
+  blk[wrapping_add(o, 17usize)] = 10u8
+  wrapping_add(o, 18usize)
 }
 
-fn hex_alpha(upper: Bool) -> String {
-  if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
-}
-
-fn hexval(c: U8) -> I32 {
-  if c >= 48u8 && c <= 57u8 { return to_i32(c - 48u8) }
-  if c >= 97u8 && c <= 102u8 { return to_i32(c - 97u8) + 10i32 }
-  if c >= 65u8 && c <= 70u8 { return to_i32(c - 65u8) + 10i32 }
-  -1i32
-}
-
-fn is_space_byte(c: U8) -> Bool {
-  c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
-}
-
-// ---- canonical row formatting ----
-
-fn emit_row(
-  inout s: Sink, inout w: BufWriter, ref row: Bytes, rowlen: USize,
-  offset: U64, cols: USize, group: USize, upper: Bool
-) io fails IoError -> Unit {
-  let alpha = hex_alpha(upper)
-  // Offset digits are lowercase hex (like hexdump -C) even with -u.
-  let oalpha = "0123456789abcdef"
-  var digs: [U8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-  var nd = 0usize
-  var x = offset
-  if x == 0u64 {
-    digs[0usize] = oalpha.byte_at(0usize)
-    nd = 1usize
+fn format_row_general(
+  inout blk: [U8; 8192], start_o: USize, ref src: Bytes, base: USize, rowlen: USize,
+  offset: U64, cols: USize, group: USize, full_w: USize, grouped: Bool,
+  ref hi: [U8; 256], ref lo: [U8; 256], ref ohi: [U8; 256], ref olo: [U8; 256], ref ascii: [U8; 256]
+) -> USize {
+  var o = start_o
+  if offset <= 0xffffffffu64 {
+    let b3 = to_usize((offset >> 24u64) & 255u64)
+    let b2 = to_usize((offset >> 16u64) & 255u64)
+    let b1 = to_usize((offset >> 8u64) & 255u64)
+    let b0 = to_usize(offset & 255u64)
+    blk[o] = ohi[b3]
+    blk[o + 1usize] = olo[b3]
+    blk[o + 2usize] = ohi[b2]
+    blk[o + 3usize] = olo[b2]
+    blk[o + 4usize] = ohi[b1]
+    blk[o + 5usize] = olo[b1]
+    blk[o + 6usize] = ohi[b0]
+    blk[o + 7usize] = olo[b0]
+    o += 8usize
   } else {
+    var digs: [U8; 16] = [0u8; 16]
+    var nd = 0usize
+    var x = offset
     while x > 0u64 {
-      digs[nd] = oalpha.byte_at(to_usize(x & 15u64))
+      digs[nd] = olo[to_usize(x & 15u64)]
       nd += 1usize
       x = x >> 4u64
     }
+    var k = nd
+    while k > 0usize {
+      k -= 1usize
+      blk[o] = digs[k]
+      o += 1usize
+    }
   }
-  var pad = 0usize
-  if nd < 8usize { pad = 8usize - nd }
-  var p = 0usize
-  while p < pad {
-    sink_raw(inout s, inout w, 48u8)?
-    p += 1usize
-  }
-  var k = nd
-  while k > 0usize {
-    k -= 1usize
-    sink_raw(inout s, inout w, digs[k])?
-  }
-  sink_raw(inout s, inout w, 32u8)?
-  sink_raw(inout s, inout w, 32u8)?
+  blk[o] = 32u8
+  blk[o + 1usize] = 32u8
+  o += 2usize
   var i = 0usize
   while i < rowlen {
     if i > 0usize {
-      if group > 0usize && i % group == 0usize { sink_raw(inout s, inout w, 32u8)? }
-      sink_raw(inout s, inout w, 32u8)?
+      if group > 0usize && i % group == 0usize {
+        blk[o] = 32u8
+        o += 1usize
+      }
+      blk[o] = 32u8
+      o += 1usize
     }
-    let b = row[i]
-    sink_raw(inout s, inout w, alpha.byte_at(to_usize(b >> 4u8)))?
-    sink_raw(inout s, inout w, alpha.byte_at(to_usize(b & 15u8)))?
+    let b = to_usize(src[base + i])
+    blk[o] = hi[b]
+    blk[o + 1usize] = lo[b]
+    o += 2usize
     i += 1usize
   }
-  let grouped = group > 0usize && group < cols
-  let groups_full = if grouped { (cols + group - 1usize) / group } else { 1usize }
-  let full_w = 3usize * cols - 1usize + (groups_full - 1usize)
   var cur_w = 0usize
   if rowlen > 0usize {
     let groups_cur = if grouped { (rowlen + group - 1usize) / group } else { 1usize }
@@ -200,45 +226,65 @@ fn emit_row(
   }
   var npad = full_w - cur_w
   while npad > 0usize {
-    sink_raw(inout s, inout w, 32u8)?
+    blk[o] = 32u8
+    o += 1usize
     npad -= 1usize
   }
-  sink_raw(inout s, inout w, 32u8)?
-  sink_raw(inout s, inout w, 32u8)?
-  sink_raw(inout s, inout w, 124u8)?
+  blk[o] = 32u8
+  blk[o + 1usize] = 32u8
+  blk[o + 2usize] = 124u8
+  o += 3usize
   var j = 0usize
   while j < rowlen {
-    let b = row[j]
-    if b >= 32u8 && b <= 126u8 {
-      sink_raw(inout s, inout w, b)?
-    } else {
-      sink_raw(inout s, inout w, 46u8)?
-    }
+    blk[o + j] = ascii[to_usize(src[base + j])]
     j += 1usize
   }
-  sink_raw(inout s, inout w, 124u8)?
-  sink_raw(inout s, inout w, 10u8)?
+  o += rowlen
+  blk[o] = 124u8
+  blk[o + 1usize] = 10u8
+  o + 2usize
+}
+
+fn flush_stack_blk(ref blk: [U8; 8192], inout olen: USize, inout output: BufWriter) io fails IoError -> Unit {
+  if olen > 0usize {
+    let bs = Bytes.from(blk)
+    output.write_prefix(bs, olen)?
+    olen = 0usize
+  }
 }
 
 // ---- include mode ----
 
 fn emit_include(
-  ref mem: Bytes, inout s: Sink, inout w: BufWriter, upper: Bool
+  ref mem: Bytes, ref hi: [U8; 256], ref lo: [U8; 256], inout output: BufWriter
 ) io fails IoError -> Unit {
-  // Sweat consts only support scalar types, so the byte data is emitted
-  // as a Bytes literal (the closest compilable const form).
-  let alpha = hex_alpha(upper)
-  sink_str(inout s, inout w, "const DATA: Bytes = b\"")?
+  var blk: [U8; 8192] = [0u8; 8192]
+  let header = "const DATA: Bytes = b\""
+  var olen = 0usize
+  for h in 0usize..header.len() {
+    blk[olen] = header.byte_at(h)
+    olen += 1usize
+  }
   var i = 0usize
   while i < mem.len() {
-    let b = mem[i]
-    sink_str(inout s, inout w, "\\x")?
-    sink_raw(inout s, inout w, alpha.byte_at(to_usize(b >> 4u8)))?
-    sink_raw(inout s, inout w, alpha.byte_at(to_usize(b & 15u8)))?
+    if olen + 4usize > 8192usize {
+      flush_stack_blk(blk, inout olen, inout output)?
+    }
+    let b = to_usize(mem[i])
+    blk[olen] = 92u8
+    blk[olen + 1usize] = 120u8
+    blk[olen + 2usize] = hi[b]
+    blk[olen + 3usize] = lo[b]
+    olen += 4usize
     i += 1usize
   }
-  sink_str(inout s, inout w, "\"\n")?
-  sink_flush(inout s, inout w)?
+  if olen + 2usize > 8192usize {
+    flush_stack_blk(blk, inout olen, inout output)?
+  }
+  blk[olen] = 34u8
+  blk[olen + 1usize] = 10u8
+  olen += 2usize
+  flush_stack_blk(blk, inout olen, inout output)?
 }
 
 // ---- dump streaming ----
@@ -246,7 +292,9 @@ fn emit_include(
 fn dump_stream(input: BufReader, ref o: Opts, inout output: BufWriter) io fails IoError -> Bool {
   var reader = input
   var inbuf = zeroed_bytes(65536usize)
-  var sink = Sink(buf: zeroed_bytes(131072usize), len: 0usize)
+  var hi: [U8; 256] = [0u8; 256]
+  var lo: [U8; 256] = [0u8; 256]
+  build_hex_tables(o.upper, inout hi, inout lo)
   if o.seek > 0usize {
     var to_skip = o.seek
     while to_skip > 0usize {
@@ -265,20 +313,64 @@ fn dump_stream(input: BufReader, ref o: Opts, inout output: BufWriter) io fails 
       let n = reader.read_fill_range(inout inbuf, 0usize, want)?
       if n == 0usize { eof = true; break }
       if o.has_len { left -= n }
-      var k = 0usize
-      while k < n {
-        mem.push(inbuf[k])
-        k += 1usize
-      }
+      mem.extend(inbuf.copy_range(0usize, n))
     }
-    emit_include(mem, inout sink, inout output, o.upper)?
+    emit_include(mem, hi, lo, inout output)?
     return true
   }
-  let alpha = hex_alpha(o.upper)
+  if o.plain {
+    var pbuf = zeroed_bytes(16384usize)
+    var pblk: [U8; 32768] = [0u8; 32768]
+    var dumped = 0usize
+    var left = o.length
+    var eof = false
+    while !eof && !(o.has_len && left == 0usize) {
+      let want = if o.has_len && left < 16384usize { left } else { 16384usize }
+      let n = reader.read_fill_range(inout pbuf, 0usize, want)?
+      if n == 0usize { eof = true; break }
+      if o.has_len { left -= n }
+      dumped += n
+      if n == 16384usize {
+        for i in 0usize..16384usize {
+          let b = to_usize(pbuf[i])
+          let pos = i << 1usize
+          pblk[pos] = hi[b]
+          pblk[pos + 1usize] = lo[b]
+        }
+        let bs = Bytes.from(pblk)
+        output.write_prefix(bs, 32768usize)?
+      } else {
+        for i in 0usize..n {
+          let b = to_usize(pbuf[i])
+          let pos = i << 1usize
+          pblk[pos] = hi[b]
+          pblk[pos + 1usize] = lo[b]
+        }
+        let bs = Bytes.from(pblk)
+        output.write_prefix(bs, n << 1usize)?
+      }
+    }
+    if dumped > 0usize {
+      output.write("\n")?
+    }
+    return true
+  }
+  var blk: [U8; 8192] = [0u8; 8192]
+  var ohi: [U8; 256] = [0u8; 256]
+  var olo: [U8; 256] = [0u8; 256]
+  build_hex_tables(false, inout ohi, inout olo)
+  let ascii = build_ascii_table()
+  var olen = 0usize
   var row = zeroed_bytes(256usize)
   var rowlen = 0usize
   var offset = to_u64(o.seek)
-  var dumped = 0usize
+  let cols = o.cols
+  let group = o.group
+  let grouped = group > 0usize && group < cols
+  let groups_full = if grouped { (cols + group - 1usize) / group } else { 1usize }
+  let full_w = 3usize * cols - 1usize + (groups_full - 1usize)
+  let max_row_bytes = 24usize + full_w + cols + 8usize
+  let is_fast_16_8 = cols == 16usize && group == 8usize
   var left = o.length
   var eof = false
   while !eof && !(o.has_len && left == 0usize) {
@@ -286,59 +378,104 @@ fn dump_stream(input: BufReader, ref o: Opts, inout output: BufWriter) io fails 
     let n = reader.read_fill_range(inout inbuf, 0usize, want)?
     if n == 0usize { eof = true; break }
     if o.has_len { left -= n }
-    dumped += n
     var k = 0usize
-    while k < n {
-      if o.plain {
-        let b = inbuf[k]
-        sink_raw(inout sink, inout output, alpha.byte_at(to_usize(b >> 4u8)))?
-        sink_raw(inout sink, inout output, alpha.byte_at(to_usize(b & 15u8)))?
-      } else {
+    if rowlen > 0usize {
+      while k < n && rowlen < cols {
         row[rowlen] = inbuf[k]
         rowlen += 1usize
-        if rowlen == o.cols {
-          emit_row(inout sink, inout output, row, rowlen, offset, o.cols, o.group, o.upper)?
-          offset += to_u64(o.cols)
-          rowlen = 0usize
-        }
+        k += 1usize
       }
+      if rowlen == cols {
+        if olen + max_row_bytes > 8192usize {
+          flush_stack_blk(blk, inout olen, inout output)?
+        }
+        if is_fast_16_8 && offset <= 0xffffffffu64 {
+          olen = format_row_16_8(inout blk, olen, row, 0usize, offset, hi, lo, ohi, olo, ascii)
+        } else {
+          olen = format_row_general(inout blk, olen, row, 0usize, cols, offset, cols, group, full_w, grouped, hi, lo, ohi, olo, ascii)
+        }
+        offset += to_u64(cols)
+        rowlen = 0usize
+      }
+    }
+    if is_fast_16_8 {
+      while k + 16usize <= n {
+        if olen + 79usize > 8192usize {
+          flush_stack_blk(blk, inout olen, inout output)?
+        }
+        if offset <= 0xffffffffu64 {
+          olen = format_row_16_8(inout blk, olen, inbuf, k, offset, hi, lo, ohi, olo, ascii)
+        } else {
+          olen = format_row_general(inout blk, olen, inbuf, k, 16usize, offset, 16usize, 8usize, full_w, grouped, hi, lo, ohi, olo, ascii)
+        }
+        offset += 16u64
+        k += 16usize
+      }
+    } else {
+      while k + cols <= n {
+        if olen + max_row_bytes > 8192usize {
+          flush_stack_blk(blk, inout olen, inout output)?
+        }
+        olen = format_row_general(inout blk, olen, inbuf, k, cols, offset, cols, group, full_w, grouped, hi, lo, ohi, olo, ascii)
+        offset += to_u64(cols)
+        k += cols
+      }
+    }
+    while k < n {
+      row[rowlen] = inbuf[k]
+      rowlen += 1usize
       k += 1usize
     }
   }
-  if o.plain {
-    if dumped > 0usize { sink_raw(inout sink, inout output, 10u8)? }
-  } else if rowlen > 0usize {
-    emit_row(inout sink, inout output, row, rowlen, offset, o.cols, o.group, o.upper)?
+  if rowlen > 0usize {
+    if olen + max_row_bytes > 8192usize {
+      flush_stack_blk(blk, inout olen, inout output)?
+    }
+    olen = format_row_general(inout blk, olen, row, 0usize, rowlen, offset, cols, group, full_w, grouped, hi, lo, ohi, olo, ascii)
   }
-  sink_flush(inout sink, inout output)?
+  flush_stack_blk(blk, inout olen, inout output)?
   true
 }
 
 // ---- reverse mode ----
 
-fn token_all_hex(s: String, start: USize, len: USize) -> Bool {
+fn flush_decoded_batch(ref dbuf: [U8; 4096], inout dlen: USize, inout decoded: Bytes) -> Unit {
+  if dlen == 0usize { return }
+  let bs = Bytes.from(dbuf)
+  if dlen == 4096usize {
+    decoded.extend(bs)
+  } else {
+    decoded.extend(bs.copy_range(0usize, dlen))
+  }
+  dlen = 0usize
+}
+
+fn token_all_hex_bytes(ref buf: Bytes, start: USize, len: USize, ref tbl: [U8; 256]) -> Bool {
   var i = 0usize
   while i < len {
-    if hexval(s.byte_at(start + i)) < 0i32 { return false }
+    if tbl[to_usize(buf[start + i])] >= 16u8 { return false }
     i += 1usize
   }
   true
 }
 
-fn reverse_canonical(s: String, end: USize, inout decoded: Bytes) -> Bool {
-  var i = 0usize
+fn reverse_canonical_bytes(
+  ref buf: Bytes, start: USize, end: USize, ref tbl: [U8; 256],
+  inout dbuf: [U8; 4096], inout dlen: USize, inout decoded: Bytes
+) -> Bool {
+  var i = start
   var tok = 0usize
   while i < end {
-    while i < end && is_space_byte(s.byte_at(i)) { i += 1usize }
+    while i < end && tbl[to_usize(buf[i])] == HEX_SPACE { i += 1usize }
     if i >= end { break }
     var j = i
-    while j < end && !is_space_byte(s.byte_at(j)) { j += 1usize }
+    while j < end && tbl[to_usize(buf[j])] != HEX_SPACE { j += 1usize }
     var tlen = j - i
     var is_offset = false
     if tok == 0usize {
       var elen = tlen
-      if elen > 0usize && s.byte_at(j - 1usize) == 58u8 { elen -= 1usize }
-      if elen >= 8usize && token_all_hex(s, i, elen) {
+      if elen > 0usize && buf[j - 1usize] == 58u8 { elen -= 1usize }
+      if elen >= 8usize && token_all_hex_bytes(buf, i, elen, tbl) {
         is_offset = true
       } else {
         tlen = elen
@@ -349,11 +486,13 @@ fn reverse_canonical(s: String, end: USize, inout decoded: Bytes) -> Bool {
       var k = i
       let kend = i + tlen
       while k < kend {
-        let v1 = hexval(s.byte_at(k))
-        let v2 = hexval(s.byte_at(k + 1usize))
-        if v1 < 0i32 || v2 < 0i32 { return false }
-        decoded.push(to_u8(to_u32(v1) * 16u32 + to_u32(v2)))
-        k += 2usize
+        if dlen >= 4096usize { flush_decoded_batch(dbuf, inout dlen, inout decoded) }
+        let v1 = tbl[to_usize(buf[k])]
+        let v2 = tbl[to_usize(buf[k + 1usize])]
+        if (v1 | v2) >= 16u8 { return false }
+        dbuf[dlen] = (v1 << 4u8) | v2
+        dlen = wrapping_add(dlen, 1usize)
+        k = wrapping_add(k, 2usize)
       }
     }
     tok += 1usize
@@ -362,42 +501,62 @@ fn reverse_canonical(s: String, end: USize, inout decoded: Bytes) -> Bool {
   true
 }
 
-fn reverse_line(s: String, inout decoded: Bytes, inout hi: I32) -> Bool {
+fn reverse_line_bytes(
+  ref buf: Bytes, lstart: USize, lend: USize, ref tbl: [U8; 256],
+  inout dbuf: [U8; 4096], inout dlen: USize, inout decoded: Bytes, inout hi: I32
+) -> Bool {
   var has_bar = false
-  var bar = 0usize
-  var i = 0usize
-  while i < s.len() {
-    if s.byte_at(i) == 124u8 && !has_bar {
-      has_bar = true
-      bar = i
+  var bar = lstart
+  match buf.find_byte(124u8, lstart) {
+    .some(pos) {
+      if pos < lend {
+        has_bar = true
+        bar = pos
+      }
     }
-    i += 1usize
+    .none {}
   }
-  if has_bar { return reverse_canonical(s, bar, inout decoded) }
-  var t0end = 0usize
-  while t0end < s.len() && !is_space_byte(s.byte_at(t0end)) { t0end += 1usize }
-  var elen = t0end
-  if elen > 0usize && s.byte_at(elen - 1usize) == 58u8 { elen -= 1usize }
+  if has_bar { return reverse_canonical_bytes(buf, lstart, bar, tbl, inout dbuf, inout dlen, inout decoded) }
+  var t0end = lstart
+  while t0end < lend && tbl[to_usize(buf[t0end])] != HEX_SPACE { t0end = wrapping_add(t0end, 1usize) }
+  var elen = t0end - lstart
+  if elen > 0usize && buf[t0end - 1usize] == 58u8 { elen -= 1usize }
   var rest = false
   var r = t0end
-  while r < s.len() {
-    if !is_space_byte(s.byte_at(r)) { rest = true }
+  while r < lend {
+    if tbl[to_usize(buf[r])] != HEX_SPACE {
+      rest = true
+      break
+    }
     r += 1usize
   }
-  if elen >= 8usize && rest && token_all_hex(s, 0usize, elen) {
-    return reverse_canonical(s, s.len(), inout decoded)
+  if elen >= 8usize && rest && token_all_hex_bytes(buf, lstart, elen, tbl) {
+    return reverse_canonical_bytes(buf, lstart, lend, tbl, inout dbuf, inout dlen, inout decoded)
   }
-  var k = 0usize
-  while k < s.len() {
-    let c = s.byte_at(k)
-    k += 1usize
-    if is_space_byte(c) { continue }
-    let v = hexval(c)
-    if v < 0i32 { return false }
+  var k = lstart
+  while k < lend {
     if hi < 0i32 {
-      hi = v
+      while k + 2usize <= lend && dlen < 4096usize {
+        let v1 = tbl[to_usize(buf[k])]
+        let v2 = tbl[to_usize(buf[k + 1usize])]
+        if (v1 | v2) >= 16u8 { break }
+        dbuf[dlen] = (v1 << 4u8) | v2
+        dlen = wrapping_add(dlen, 1usize)
+        k = wrapping_add(k, 2usize)
+      }
+      if dlen >= 4096usize { flush_decoded_batch(dbuf, inout dlen, inout decoded) }
+      if k >= lend { break }
+    }
+    let v = tbl[to_usize(buf[k])]
+    k += 1usize
+    if v == HEX_SPACE { continue }
+    if v >= 16u8 { return false }
+    if hi < 0i32 {
+      hi = to_i32(v)
     } else {
-      decoded.push(to_u8(to_u32(hi) * 16u32 + to_u32(v)))
+      if dlen >= 4096usize { flush_decoded_batch(dbuf, inout dlen, inout decoded) }
+      dbuf[dlen] = (to_u8(hi) << 4u8) | v
+      dlen += 1usize
       hi = -1i32
     }
   }
@@ -406,28 +565,49 @@ fn reverse_line(s: String, inout decoded: Bytes, inout hi: I32) -> Bool {
 
 fn reverse_stream(input: BufReader, inout output: BufWriter) io fails IoError -> Bool {
   var reader = input
-  var decoded = Bytes.empty()
+  let tbl = build_decode_table()
+  var inbuf = zeroed_bytes(65536usize)
+  var dbuf: [U8; 4096] = [0u8; 4096]
+  var dlen = 0usize
+  var decoded = Bytes.with_capacity(65536usize)
+  var carry = Bytes.empty()
   var hi: I32 = -1i32
   var ok = true
-  var done = false
-  while !done && ok {
-    let line_opt = reader.read_line()?
-    match line_opt {
-      .some(line) {
-        if !reverse_line(line, inout decoded, inout hi) { ok = false }
+  loop {
+    let n = reader.read_fill_range(inout inbuf, 0usize, inbuf.len())?
+    if n == 0usize { break }
+    var pos = 0usize
+    while pos < n && ok {
+      var nl = n
+      match inbuf.find_byte(10u8, pos) {
+        .some(found) { if found < n { nl = found } }
+        .none {}
       }
-      .none { done = true }
+      if nl < n {
+        if carry.len() == 0usize {
+          if !reverse_line_bytes(inbuf, pos, nl, tbl, inout dbuf, inout dlen, inout decoded, inout hi) { ok = false; break }
+        } else {
+          if nl > pos { carry.extend(inbuf.copy_range(pos, nl - pos)) }
+          if !reverse_line_bytes(carry, 0usize, carry.len(), tbl, inout dbuf, inout dlen, inout decoded, inout hi) { ok = false; break }
+          carry.truncate(0usize)
+        }
+        pos = nl + 1usize
+      } else {
+        carry.extend(inbuf.copy_range(pos, n - pos))
+        pos = n
+      }
     }
+    if !ok { break }
+  }
+  if ok && carry.len() > 0usize {
+    if !reverse_line_bytes(carry, 0usize, carry.len(), tbl, inout dbuf, inout dlen, inout decoded, inout hi) { ok = false }
   }
   if ok && hi >= 0i32 { ok = false }
   if ok {
-    var sink = Sink(buf: zeroed_bytes(131072usize), len: 0usize)
-    var k = 0usize
-    while k < decoded.len() {
-      sink_raw(inout sink, inout output, decoded[k])?
-      k += 1usize
+    flush_decoded_batch(dbuf, inout dlen, inout decoded)
+    if decoded.len() > 0usize {
+      output.write_prefix(decoded, decoded.len())?
     }
-    sink_flush(inout sink, inout output)?
   }
   ok
 }
@@ -564,7 +744,7 @@ fn run() io -> I32 {
       i += 1usize
     }
   }
-  var output = BufWriter.with_capacity(1, 65536usize)
+  var output = BufWriter.with_capacity(1, 32768usize)
   var ok = true
   if !o.has_path || o.path == "-" {
     if !process(BufReader.new(0), "-", o, inout output) { ok = false }

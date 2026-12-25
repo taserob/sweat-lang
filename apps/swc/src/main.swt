@@ -3,6 +3,7 @@ use std.env (args, var_opt)
 use std.io (BufReader, BufWriter, eprintln, println)
 use std.proc (exit)
 use std.rt (zeroed_bytes, to_u64, to_usize)
+use std.simd (u8_and)
 use std.strings (count_ascii_words, count_file_mapped)
 
 struct Counts {
@@ -38,35 +39,61 @@ fn byte_locale() io -> Bool {
 
 // UTF-8-mode character counting (not used under LC_ALL=C/POSIX): characters
 // in valid UTF-8 are exactly the bytes that are not continuation bytes
-// (10xxxxxx), so this is independent of chunk boundaries: a sequence split
-// across reads still contributes one lead byte and its continuations.
-// Pure-ASCII sub-blocks take a fast path (every byte is one character);
-// other sub-blocks count non-continuation bytes directly. For invalid
-// UTF-8 the result is this same deterministic byte classification: every
-// byte that is not a continuation byte counts once, malformed sequences
-// are neither rejected nor repaired, and no input can crash the counter.
-fn count_chars(ref buf: Bytes, n: USize) -> USize {
-  var chars = 0usize
-  var i = 0usize
-  while i < n {
-    var sub = n - i
-    if sub > 65536usize { sub = 65536usize }
-    if String.from_bytes_range(buf, i, sub).is_ascii() {
-      chars += sub
-    } else {
-      var j = i
-      let end = i + sub
-      while j < end {
-        if (buf[j] & 192u8) != 128u8 { chars += 1usize }
-        j += 1usize
+// (10xxxxxx, i.e., (b & 0xc0) == 0x80), so this is independent of chunk
+// boundaries: a sequence split across reads still contributes one lead byte
+// and its continuations.
+// Pure-ASCII inputs stay on the zero-scratch `is_ascii()` fast path; once
+// non-ASCII bytes are observed, large chunks switch to 32-byte-unrolled SIMD
+// `u8_and` + vectorized `count_byte_range(0x80)` in reusable scratch buffers.
+fn count_chars(ref buf: Bytes, n: USize, inout saw_non_ascii: Bool, inout mask_c0: Bytes, inout masked: Bytes) -> USize {
+  if !saw_non_ascii {
+    var chars = 0usize
+    var i = 0usize
+    while i < n {
+      var sub = n - i
+      if sub > 65536usize { sub = 65536usize }
+      if String.from_bytes_range(buf, i, sub).is_ascii() {
+        chars += sub
+        i += sub
+      } else {
+        saw_non_ascii = true
+        // Count the remaining range [i..n) via the SIMD path below if large enough.
+        if i == 0usize && n >= 16384usize {
+          if mask_c0.len() < buf.len() {
+            mask_c0 = Bytes.filled(buf.len(), 192u8)
+            masked = zeroed_bytes(buf.len())
+          }
+          u8_and(inout masked, buf, mask_c0)
+          return n - masked.count_byte_range(128u8, 0usize, n)
+        }
+        var j = i
+        while j < n {
+          if (buf[j] & 192u8) != 128u8 { chars += 1usize }
+          j += 1usize
+        }
+        return chars
       }
     }
-    i += sub
+    return chars
   }
-  chars
+  if n < 16384usize {
+    var chars = 0usize
+    var j = 0usize
+    while j < n {
+      if (buf[j] & 192u8) != 128u8 { chars += 1usize }
+      j += 1usize
+    }
+    return chars
+  }
+  if mask_c0.len() < buf.len() {
+    mask_c0 = Bytes.filled(buf.len(), 192u8)
+    masked = zeroed_bytes(buf.len())
+  }
+  u8_and(inout masked, buf, mask_c0)
+  n - masked.count_byte_range(128u8, 0usize, n)
 }
 
-fn count(path: String, ref fields: Fields, byte_chars: Bool, inout buf: Bytes) io fails IoError -> Counts {
+fn count(path: String, ref fields: Fields, byte_chars: Bool, inout buf: Bytes, inout mask_c0: Bytes, inout masked: Bytes) io fails IoError -> Counts {
   if path != "-" && !(fields.chars && !byte_chars) {
     if fields.lines || fields.words {
       match count_file_mapped(path, fields.lines, fields.words) {
@@ -101,8 +128,12 @@ fn count(path: String, ref fields: Fields, byte_chars: Bool, inout buf: Bytes) i
   }
   // Allocate the read buffer only on the reading path: stat-shortcut
   // runs (-c, and -m under LC_ALL=C/POSIX) never touch it.
-  if buf.is_empty() { buf = zeroed_bytes(262144usize) }
+  // Keep UTF-8 -m scratch L2-resident (64 KiB) while preserving 256 KiB reads
+  // for non-UTF-8 paths.
+  let want_buf = if fields.chars && !byte_chars { 65536usize } else { 262144usize }
+  if buf.is_empty() { buf = zeroed_bytes(want_buf) }
   var inside = false
+  var saw_non_ascii = false
   loop {
     let n = input.read_fill_range(inout buf, 0usize, buf.len())?
     if n == 0usize { break }
@@ -112,7 +143,7 @@ fn count(path: String, ref fields: Fields, byte_chars: Bool, inout buf: Bytes) i
       result.words += count_ascii_words(buf, n, inside) else panic("invalid read length")
       inside = !space(buf[n - 1usize])
     }
-    if fields.chars && !byte_chars { result.chars += count_chars(buf, n) }
+    if fields.chars && !byte_chars { result.chars += count_chars(buf, n, inout saw_non_ascii, inout mask_c0, inout masked) }
   }
   if byte_chars { result.chars = result.bytes }
   input.close()
@@ -173,13 +204,15 @@ fn run() io fails IoError -> Bool {
   let implicit = paths.len() == 0usize
   if implicit { paths.push("-") }
   var buf = Bytes.empty()
+  var mask_c0 = Bytes.empty()
+  var masked = Bytes.empty()
   var output = BufWriter.new(1)
   var total = Counts(lines: 0usize, words: 0usize, chars: 0usize, bytes: 0usize)
   // The locale only matters when characters are counted.
   let byte_chars = if fields.chars { byte_locale() } else { false }
   var ok = true
   for path in paths {
-    match count(path, fields, byte_chars, inout buf) {
+    match count(path, fields, byte_chars, inout buf, inout mask_c0, inout masked) {
       .ok(c) {
         let label = if implicit { "" } else { path }
         display(inout output, fields, c, label)?

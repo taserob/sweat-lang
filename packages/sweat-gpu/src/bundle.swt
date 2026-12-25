@@ -1,0 +1,724 @@
+module sweat_gpu.bundle
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.fs (is_file, is_symlink, read_bounded)
+use std.path (dirname, is_abs, join, normalize)
+use std.pqc (blake3_hex)
+
+const MAX_SHADER_FILE_BYTES: USize = 2097152usize
+const MAX_BUNDLE_BYTES: USize = 8388608usize
+const MAX_IMPORT_DEPTH: USize = 32usize
+
+pub struct SourceMapEntry {
+  pub out_start_line: USize
+  pub out_end_line: USize
+  pub source_path: String
+  pub source_start_line: USize
+}
+
+pub struct ShaderBundle {
+  pub source: String
+  pub bundle_hash: String
+  pub included_files: List[String]
+  pub source_map: List[SourceMapEntry]
+  pub pruned_functions: List[String]
+}
+
+struct BundleChunk {
+  source_path: String
+  source_start_line: USize
+  lines: List[String]
+}
+
+struct BundleState {
+  root_norm: String
+  included: Map[String, Bool]
+  visiting: Map[String, Bool]
+  included_order: List[String]
+  chunks: List[BundleChunk]
+  version_line: String
+  total_bytes: USize
+}
+
+fn has_nul(s: String) -> Bool {
+  var i = 0usize
+  while i < s.len() {
+    if s.byte_at(i) == 0u8 { return true }
+    i += 1usize
+  }
+  false
+}
+
+fn is_windows_abs(s: String) -> Bool {
+  if s.len() >= 2usize && s.byte_at(1usize) == 58u8 {
+    let c = s.byte_at(0usize)
+    return (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+  }
+  false
+}
+
+fn to_posix(s: String) -> String {
+  s.replace("\\", "/")
+}
+
+fn is_within_root(norm_root: String, norm_target: String) -> Bool {
+  if norm_root == "/" { return norm_target.starts_with("/") }
+  if norm_target == norm_root { return true }
+  norm_target.starts_with(norm_root + "/")
+}
+
+fn relative_to_root(norm_root: String, norm_target: String) -> String {
+  if norm_root == "/" {
+    if norm_target.starts_with("/") { return norm_target.slice(1usize, norm_target.len()) }
+    return norm_target
+  }
+  if norm_target == norm_root { return "." }
+  let prefix = norm_root + "/"
+  if norm_target.starts_with(prefix) {
+    return norm_target.slice(prefix.len(), norm_target.len())
+  }
+  norm_target
+}
+
+fn check_no_symlinks(norm_root: String, norm_target: String) io fails String -> Unit {
+  if is_symlink(norm_root) {
+    fail "shader root cannot be a symlink: {norm_root}"
+  }
+  let rel = relative_to_root(norm_root, norm_target)
+  if rel == "." || rel.is_empty() { return }
+  let parts = rel.split("/")
+  var cur = norm_root
+  var i = 0usize
+  while i < parts.len() {
+    let part = parts[i]
+    if !part.is_empty() {
+      cur = join(cur, part)
+      if is_symlink(cur) {
+        fail "symlinks are forbidden inside shader bundle root: {rel}"
+      }
+    }
+    i += 1usize
+  }
+}
+
+fn trim_ascii(s: String) -> String {
+  var start = 0usize
+  var end = s.len()
+  while start < end {
+    let c = s.byte_at(start)
+    if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+      start += 1usize
+    } else {
+      break
+    }
+  }
+  while end > start {
+    let c = s.byte_at(end - 1usize)
+    if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+      end -= 1usize
+    } else {
+      break
+    }
+  }
+  s.slice(start, end)
+}
+
+fn extract_quoted_path(s: String) -> Option[String] {
+  let q1 = s.index_of("\"")
+  match q1 {
+    .some(a) {
+      let rest = s.slice(a + 1usize, s.len())
+      match rest.index_of("\"") {
+        .some(b) { return Option.some(rest.slice(0usize, b)) }
+        .none { return Option.none }
+      }
+    }
+    .none {}
+  }
+  let s1 = s.index_of("'")
+  match s1 {
+    .some(a) {
+      let rest = s.slice(a + 1usize, s.len())
+      match rest.index_of("'") {
+        .some(b) { return Option.some(rest.slice(0usize, b)) }
+        .none { return Option.none }
+      }
+    }
+    .none {}
+  }
+  Option.none
+}
+
+fn parse_import_line(raw_line: String) -> Option[String] {
+  let t = trim_ascii(raw_line)
+  if t.starts_with("#import") {
+    if t.len() > 7usize {
+      let sep = t.byte_at(7usize)
+      if sep == 32u8 || sep == 9u8 || sep == 34u8 {
+        return extract_quoted_path(t.slice(7usize, t.len()))
+      }
+    }
+  }
+  if t.starts_with("import ") || t.starts_with("import{") || t.starts_with("import\t") {
+    match t.index_of("from") {
+      .some(idx) {
+        return extract_quoted_path(t.slice(idx + 4usize, t.len()))
+      }
+      .none {}
+    }
+  }
+  Option.none
+}
+
+fn resolve_confined(root_norm: String, current_dir: String, spec: String) io fails String -> String {
+  if spec.is_empty() || has_nul(spec) {
+    fail "invalid empty or NUL shader path"
+  }
+  let clean_spec = to_posix(spec)
+  if is_abs(clean_spec) || is_windows_abs(clean_spec) {
+    fail "absolute shader import paths are forbidden: {spec}"
+  }
+  let joined = join(current_dir, clean_spec)
+  let resolved = normalize(joined)
+  if !is_within_root(root_norm, resolved) {
+    fail "shader path escapes root directory: {spec}"
+  }
+  check_no_symlinks(root_norm, resolved)?
+  if !is_file(resolved) {
+    fail "shader file not found: {spec}"
+  }
+  resolved
+}
+
+fn process_file(inout st: BundleState, abs_path: String, depth: USize, is_entry: Bool) io fails String -> Unit {
+  if depth > MAX_IMPORT_DEPTH {
+    fail "shader import nesting depth exceeds {MAX_IMPORT_DEPTH}"
+  }
+  if st.visiting.get(abs_path).is_some() {
+    let rel = relative_to_root(st.root_norm, abs_path)
+    fail "shader import cycle detected involving {rel}"
+  }
+  if st.included.get(abs_path).is_some() {
+    return
+  }
+
+  let rel_path = relative_to_root(st.root_norm, abs_path)
+  st.visiting.set(abs_path, true)
+
+  let text = read_bounded(abs_path, MAX_SHADER_FILE_BYTES) else {
+    fail "cannot read shader file {rel_path}"
+  }
+  st.total_bytes += text.len()
+  if st.total_bytes > MAX_BUNDLE_BYTES {
+    fail "shader bundle exceeds {MAX_BUNDLE_BYTES} byte cap"
+  }
+
+  let file_dir = dirname(abs_path)
+  let raw_lines = text.split("\n")
+  var body_lines: List[String] = List.empty()
+  var body_start = 1usize
+  var have_body_start = false
+
+  var li = 0usize
+  while li < raw_lines.len() {
+    var line = raw_lines[li]
+    if line.len() > 0usize && line.byte_at(line.len() - 1usize) == 13u8 {
+      line = line.slice(0usize, line.len() - 1usize)
+    }
+    let trimmed = trim_ascii(line)
+    if trimmed.starts_with("#version ") {
+      if is_entry && st.version_line.is_empty() {
+        st.version_line = trimmed
+      } else if st.version_line.is_empty() {
+        st.version_line = trimmed
+      }
+      li += 1usize
+      continue
+    }
+    match parse_import_line(line) {
+      .some(imp_spec) {
+        if body_lines.len() > 0usize {
+          st.chunks.push(BundleChunk(source_path: rel_path, source_start_line: body_start, lines: body_lines))
+          body_lines = List.empty()
+          have_body_start = false
+        }
+        let target = resolve_confined(st.root_norm, file_dir, imp_spec)?
+        process_file(inout st, target, depth + 1usize, false)?
+      }
+      .none {
+        if !have_body_start {
+          body_start = li + 1usize
+          have_body_start = true
+        }
+        body_lines.push(line)
+      }
+    }
+    li += 1usize
+  }
+
+  if body_lines.len() > 0usize {
+    st.chunks.push(BundleChunk(source_path: rel_path, source_start_line: body_start, lines: body_lines))
+  }
+
+  let _ = st.visiting.remove(abs_path)
+  st.included.set(abs_path, true)
+  st.included_order.push(rel_path)
+}
+
+// =========================================================================
+// Reachability-based unused top-level function pruner (GLSL & WGSL)
+// =========================================================================
+
+struct TopFnSpan {
+  name: String
+  start: USize
+  end: USize
+  body_start: USize
+  is_root: Bool
+}
+
+fn is_ident_start(c: U8) -> Bool {
+  (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+fn is_ident_cont(c: U8) -> Bool {
+  is_ident_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+fn is_control_kw(w: String) -> Bool {
+  w == "if" || w == "else" || w == "for" || w == "while" || w == "switch" || w == "do" || w == "struct" || w == "layout" || w == "uniform" || w == "buffer" || w == "return" || w == "case" || w == "loop"
+}
+
+fn skip_ws_and_comments(ref src: String, pos_in: USize) -> USize {
+  var p = pos_in
+  let n = src.len()
+  while p < n {
+    let c = src.byte_at(p)
+    if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+      p += 1usize
+    } else if c == 47u8 && p + 1usize < n && src.byte_at(p + 1usize) == 47u8 {
+      p += 2usize
+      while p < n && src.byte_at(p) != 10u8 { p += 1usize }
+    } else if c == 47u8 && p + 1usize < n && src.byte_at(p + 1usize) == 42u8 {
+      p += 2usize
+      while p + 1usize < n && !(src.byte_at(p) == 42u8 && src.byte_at(p + 1usize) == 47u8) {
+        p += 1usize
+      }
+      if p + 1usize < n { p += 2usize }
+    } else {
+      break
+    }
+  }
+  p
+}
+
+fn find_matching_brace(ref src: String, open_pos: USize) -> Option[USize] {
+  let n = src.len()
+  if open_pos >= n || src.byte_at(open_pos) != 123u8 { return Option.none }
+  var depth = 0usize
+  var p = open_pos
+  while p < n {
+    let c = src.byte_at(p)
+    if c == 47u8 && p + 1usize < n && src.byte_at(p + 1usize) == 47u8 {
+      p += 2usize
+      while p < n && src.byte_at(p) != 10u8 { p += 1usize }
+      continue
+    }
+    if c == 47u8 && p + 1usize < n && src.byte_at(p + 1usize) == 42u8 {
+      p += 2usize
+      while p + 1usize < n && !(src.byte_at(p) == 42u8 && src.byte_at(p + 1usize) == 47u8) {
+        p += 1usize
+      }
+      if p + 1usize < n { p += 2usize }
+      continue
+    }
+    if c == 34u8 {
+      p += 1usize
+      while p < n {
+        if src.byte_at(p) == 92u8 && p + 1usize < n { p += 2usize; continue }
+        if src.byte_at(p) == 34u8 { p += 1usize; break }
+        p += 1usize
+      }
+      continue
+    }
+    if c == 123u8 {
+      depth += 1usize
+    } else if c == 125u8 {
+      depth -= 1usize
+      if depth == 0usize { return Option.some(p) }
+    }
+    p += 1usize
+  }
+  Option.none
+}
+
+fn find_matching_paren(ref src: String, open_pos: USize) -> Option[USize] {
+  let n = src.len()
+  if open_pos >= n || src.byte_at(open_pos) != 40u8 { return Option.none }
+  var depth = 0usize
+  var p = open_pos
+  while p < n {
+    let c = src.byte_at(p)
+    if c == 40u8 { depth += 1usize }
+    else if c == 41u8 {
+      depth -= 1usize
+      if depth == 0usize { return Option.some(p) }
+    }
+    p += 1usize
+  }
+  Option.none
+}
+
+fn scan_top_level_functions(ref src: String) -> List[TopFnSpan] {
+  var fns: List[TopFnSpan] = List.empty()
+  let n = src.len()
+  var p = 0usize
+  while p < n {
+    p = skip_ws_and_comments(src, p)
+    if p >= n { break }
+    let decl_start = p
+    let c = src.byte_at(p)
+
+    // Preprocessor directive line (#version, #define, etc.)
+    if c == 35u8 {
+      while p < n && src.byte_at(p) != 10u8 { p += 1usize }
+      if p < n { p += 1usize }
+      continue
+    }
+
+    // Optional WGSL attributes (@vertex, @fragment, @compute, @workgroup_size(...), etc.)
+    var has_entry_attr = false
+    while p < n && src.byte_at(p) == 64u8 {
+      let a_start = p + 1usize
+      var a_end = a_start
+      while a_end < n && is_ident_cont(src.byte_at(a_end)) { a_end += 1usize }
+      let aname = src.slice(a_start, a_end)
+      if aname == "vertex" || aname == "fragment" || aname == "compute" {
+        has_entry_attr = true
+      }
+      p = skip_ws_and_comments(src, a_end)
+      if p < n && src.byte_at(p) == 40u8 {
+        match find_matching_paren(src, p) {
+          .some(close_p) { p = close_p + 1usize }
+          .none { p += 1usize }
+        }
+      }
+      p = skip_ws_and_comments(src, p)
+    }
+
+    if p >= n { break }
+    if !is_ident_start(src.byte_at(p)) {
+      // Skip to next semicolon or closing brace
+      if src.byte_at(p) == 123u8 {
+        match find_matching_brace(src, p) {
+          .some(cb) { p = cb + 1usize }
+          .none { p += 1usize }
+        }
+      } else {
+        p += 1usize
+      }
+      continue
+    }
+
+    // Read first identifier
+    let w1_start = p
+    var w1_end = p
+    while w1_end < n && is_ident_cont(src.byte_at(w1_end)) { w1_end += 1usize }
+    let w1 = src.slice(w1_start, w1_end)
+
+    // WGSL function: `fn name(...) [-> ret] { ... }`
+    if w1 == "fn" {
+      let np = skip_ws_and_comments(src, w1_end)
+      if np < n && is_ident_start(src.byte_at(np)) {
+        var ne = np
+        while ne < n && is_ident_cont(src.byte_at(ne)) { ne += 1usize }
+        let fname = src.slice(np, ne)
+        let lp = skip_ws_and_comments(src, ne)
+        if lp < n && src.byte_at(lp) == 40u8 {
+          match find_matching_paren(src, lp) {
+            .some(rp) {
+              var scan = rp + 1usize
+              while scan < n && src.byte_at(scan) != 123u8 && src.byte_at(scan) != 59u8 {
+                scan += 1usize
+              }
+              if scan < n && src.byte_at(scan) == 123u8 {
+                match find_matching_brace(src, scan) {
+                  .some(rb) {
+                    var end_pos = rb + 1usize
+                    if end_pos < n && src.byte_at(end_pos) == 10u8 { end_pos += 1usize }
+                    fns.push(TopFnSpan(
+                      name: fname,
+                      start: decl_start,
+                      end: end_pos,
+                      body_start: scan,
+                      is_root: has_entry_attr || fname == "main"
+                    ))
+                    p = end_pos
+                    continue
+                  }
+                  .none {}
+                }
+              }
+            }
+            .none {}
+          }
+        }
+      }
+    }
+
+    // Skip struct / layout / uniform / buffer / var / const declarations
+    if is_control_kw(w1) || w1 == "var" || w1 == "const" || w1 == "let" || w1 == "override" || w1 == "alias" || w1 == "in" || w1 == "out" || w1 == "flat" || w1 == "precision" {
+      var scan = w1_end
+      while scan < n {
+        let sc = src.byte_at(scan)
+        if sc == 123u8 {
+          match find_matching_brace(src, scan) {
+            .some(rb) { scan = rb + 1usize; continue }
+            .none { scan += 1usize; continue }
+          }
+        }
+        if sc == 59u8 { scan += 1usize; break }
+        scan += 1usize
+      }
+      p = scan
+      continue
+    }
+
+    // GLSL function: `[qualifiers] <ret_type> <name>(<params>) { ... }`
+    let p2 = skip_ws_and_comments(src, w1_end)
+    if p2 < n && is_ident_start(src.byte_at(p2)) {
+      var w2_end = p2
+      while w2_end < n && is_ident_cont(src.byte_at(w2_end)) { w2_end += 1usize }
+      let w2 = src.slice(p2, w2_end)
+      let lp = skip_ws_and_comments(src, w2_end)
+      if lp < n && src.byte_at(lp) == 40u8 && !is_control_kw(w2) {
+        match find_matching_paren(src, lp) {
+          .some(rp) {
+            let after_rp = skip_ws_and_comments(src, rp + 1usize)
+            if after_rp < n && src.byte_at(after_rp) == 123u8 {
+              match find_matching_brace(src, after_rp) {
+                .some(rb) {
+                  var end_pos = rb + 1usize
+                  if end_pos < n && src.byte_at(end_pos) == 10u8 { end_pos += 1usize }
+                  fns.push(TopFnSpan(
+                    name: w2,
+                    start: decl_start,
+                    end: end_pos,
+                    body_start: after_rp,
+                    is_root: has_entry_attr || w2 == "main"
+                  ))
+                  p = end_pos
+                  continue
+                }
+                .none {}
+              }
+            }
+          }
+          .none {}
+        }
+      }
+    }
+
+    // Otherwise advance past statement
+    var scan = w1_end
+    while scan < n {
+      let sc = src.byte_at(scan)
+      if sc == 123u8 {
+        match find_matching_brace(src, scan) {
+          .some(rb) { scan = rb + 1usize; break }
+          .none { scan += 1usize; break }
+        }
+      }
+      if sc == 59u8 { scan += 1usize; break }
+      scan += 1usize
+    }
+    p = scan
+  }
+  fns
+}
+
+fn collect_called_idents(ref src: String, start: USize, end: USize, ref fn_index: Map[String, USize]) -> List[USize] {
+  var refs: List[USize] = List.empty()
+  var p = start
+  while p < end {
+    let c = src.byte_at(p)
+    if c == 47u8 && p + 1usize < end && src.byte_at(p + 1usize) == 47u8 {
+      p += 2usize
+      while p < end && src.byte_at(p) != 10u8 { p += 1usize }
+      continue
+    }
+    if c == 47u8 && p + 1usize < end && src.byte_at(p + 1usize) == 42u8 {
+      p += 2usize
+      while p + 1usize < end && !(src.byte_at(p) == 42u8 && src.byte_at(p + 1usize) == 47u8) {
+        p += 1usize
+      }
+      if p + 1usize < end { p += 2usize }
+      continue
+    }
+    if c == 34u8 {
+      p += 1usize
+      while p < end {
+        if src.byte_at(p) == 92u8 && p + 1usize < end { p += 2usize; continue }
+        if src.byte_at(p) == 34u8 { p += 1usize; break }
+        p += 1usize
+      }
+      continue
+    }
+    if is_ident_start(c) {
+      var e = p + 1usize
+      while e < end && is_ident_cont(src.byte_at(e)) { e += 1usize }
+      let tok = src.slice(p, e)
+      match fn_index.get(tok) {
+        .some(idx) { refs.push(idx) }
+        .none {}
+      }
+      p = e
+    } else {
+      p += 1usize
+    }
+  }
+  refs
+}
+
+pub fn prune_unused_helpers(src: String) -> (String, List[String]) {
+  let fns = scan_top_level_functions(src)
+  var pruned: List[String] = List.empty()
+  if fns.len() == 0usize { return (src, pruned) }
+
+  var fn_index: Map[String, USize] = Map.empty()
+  var has_any_root = false
+  var i = 0usize
+  while i < fns.len() {
+    fn_index.set(fns[i].name, i)
+    if fns[i].is_root { has_any_root = true }
+    i += 1usize
+  }
+  if !has_any_root {
+    // Library-only shader without entry points: preserve all helpers safely.
+    return (src, pruned)
+  }
+
+  var live: List[Bool] = List.filled(fns.len(), false)
+  var queue: List[USize] = List.empty()
+  i = 0usize
+  while i < fns.len() {
+    if fns[i].is_root {
+      live[i] = true
+      queue.push(i)
+    }
+    i += 1usize
+  }
+
+  var qpos = 0usize
+  while qpos < queue.len() {
+    let cur = queue[qpos]
+    qpos += 1usize
+    let span = fns[cur]
+    let targets = collect_called_idents(src, span.body_start, span.end, fn_index)
+    var ti = 0usize
+    while ti < targets.len() {
+      let dst = targets[ti]
+      if !live[dst] {
+        live[dst] = true
+        queue.push(dst)
+      }
+      ti += 1usize
+    }
+  }
+
+  var pieces: List[String] = List.empty()
+  var cursor = 0usize
+  i = 0usize
+  while i < fns.len() {
+    let span = fns[i]
+    if !live[i] {
+      if span.start > cursor {
+        pieces.push(src.slice(cursor, span.start))
+      }
+      pruned.push(span.name)
+      cursor = span.end
+    }
+    i += 1usize
+  }
+  if cursor < src.len() {
+    pieces.push(src.slice(cursor, src.len()))
+  }
+  (pieces.join(""), pruned)
+}
+
+pub fn bundle_shader_file(entry_path: String, root_dir: String, prune_unused: Bool) io fails String -> ShaderBundle {
+  if entry_path.is_empty() || root_dir.is_empty() || has_nul(entry_path) || has_nul(root_dir) {
+    fail "invalid shader bundle path or root"
+  }
+  let root_norm = normalize(to_posix(root_dir))
+  let entry_posix = to_posix(entry_path)
+  let entry_norm = if is_abs(entry_posix) || is_windows_abs(entry_posix) {
+    normalize(entry_posix)
+  } else {
+    normalize(join(root_norm, entry_posix))
+  }
+  if !is_within_root(root_norm, entry_norm) {
+    fail "entry shader path escapes root directory: {entry_path}"
+  }
+  check_no_symlinks(root_norm, entry_norm)?
+  if !is_file(entry_norm) {
+    fail "entry shader file not found: {entry_path}"
+  }
+
+  var st = BundleState(
+    root_norm: root_norm,
+    included: Map.empty(),
+    visiting: Map.empty(),
+    included_order: List.empty(),
+    chunks: List.empty(),
+    version_line: "",
+    total_bytes: 0usize
+  )
+  process_file(inout st, entry_norm, 0usize, true)?
+
+  var out_lines: List[String] = List.empty()
+  var source_map: List[SourceMapEntry] = List.empty()
+  var cur_line = 1usize
+  if !st.version_line.is_empty() {
+    out_lines.push(st.version_line)
+    cur_line += 1usize
+  }
+
+  var ci = 0usize
+  while ci < st.chunks.len() {
+    let ch = st.chunks[ci]
+    let start_line = cur_line
+    var li = 0usize
+    while li < ch.lines.len() {
+      out_lines.push(ch.lines[li])
+      cur_line += 1usize
+      li += 1usize
+    }
+    let end_line = if cur_line > start_line { cur_line - 1usize } else { start_line }
+    source_map.push(SourceMapEntry(
+      out_start_line: start_line,
+      out_end_line: end_line,
+      source_path: ch.source_path,
+      source_start_line: ch.source_start_line
+    ))
+    ci += 1usize
+  }
+
+  var combined = out_lines.join("\n") + "\n"
+  var pruned: List[String] = List.empty()
+  if prune_unused {
+    let res = prune_unused_helpers(combined)
+    combined = res.0
+    pruned = res.1
+  }
+  let digest = blake3_hex(combined)
+  ShaderBundle(
+    source: combined,
+    bundle_hash: digest,
+    included_files: st.included_order,
+    source_map: source_map,
+    pruned_functions: pruned
+  )
+}

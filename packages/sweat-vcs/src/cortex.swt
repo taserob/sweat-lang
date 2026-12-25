@@ -1,0 +1,460 @@
+module sweat_vcs.cortex
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+// First-Class TaseOS Cortex Integration.
+//
+// Emits Ed25519-signed, BLAKE3 hash-chained CortexEvent records matching
+// `tase-cortex-proto` (TCRX v1 40-byte BLAKE3-framed wire protocol +
+// `.sgit/cortex_events.jsonl` offline journal + live `tase-cortexd` push).
+// All event titles/details pass through secret scrubbing before persistence.
+
+use std.fs (exists)
+use std.net (TcpStream)
+use std.path (join)
+use std.pqc (
+  blake3_256, bytes_from_hex, bytes_to_hex, ed25519_sign, ed25519_verify,
+  random_bytes
+)
+use std.rt (to_u32, to_usize)
+use std.time (now_unix_ms)
+use std.json (parse_unique_bounded)
+use sweat_vcs (
+  Oid, acquire_lock_file, blake3_slice, bytes_append, bytes_append_str,
+  ensure_dir, json_escape, oid_eq_bytes, push_u32_be, read_file_bytes_bounded,
+  read_u32_be, release_lock_file, repo_sgit_dir, write_atomic_checked
+)
+use sweat_vcs.model (load_or_create_identity)
+
+// TCRX v1 wire protocol constants (matching tase-cortex-proto)
+pub const TCRX_VERSION: U8 = 1u8
+pub const TCRX_HEADER_BYTES: USize = 40usize
+pub const TCRX_MAX_PAYLOAD: USize = 524288usize
+pub const TCRX_MSG_SYNC_PUSH_REQ: U8 = 12u8
+pub const TCRX_MSG_SYNC_PUSH_RESP: U8 = 13u8
+pub const TCRX_GENESIS_HASH: String = "0000000000000000000000000000000000000000000000000000000000000000"
+
+pub struct VcsCortexEvent {
+  pub seq: Int
+  pub event_id: String
+  pub org_did: String
+  pub author_device: String
+  pub author_pubkey: String
+  pub kind: String
+  pub title: String
+  pub detail: String
+  pub epistemic: String
+  pub vault_scope: String
+  pub untrusted: Bool
+  pub provenance_uri: String
+  pub created_ms: U64
+  pub prev_hash: String
+  pub entry_hash: String
+  pub signature: String
+}
+
+pub fn scrub_secrets(text: String) -> String {
+  // Redact common token/key prefixes so credentials never leak into Cortex logs
+  var out = text
+  let prefixes: [String; 8] = [
+    "ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "Bearer ", "sk-", "xoxb-"
+  ]
+  var p: USize = 0usize
+  while p < 8usize {
+    let pfx = prefixes[p]
+    var guard: USize = 0usize
+    while guard < 32usize {
+      match out.index_of(pfx) {
+        .none { break }
+        .some(idx) {
+          var end = idx + pfx.len()
+          while end < out.len() {
+            let c = out.byte_at(end)
+            if c <= 32u8 || c == 34u8 || c == 39u8 || c == 44u8 || c == 59u8 || c == 125u8 {
+              break
+            }
+            end += 1usize
+          }
+          let before = out.slice(0usize, idx)
+          let after = out.slice(end, out.len())
+          out = before + "[REDACTED]" + after
+        }
+      }
+      guard += 1usize
+    }
+    p += 1usize
+  }
+  if out.contains("BEGIN PRIVATE KEY") || out.contains("BEGIN OPENSSH PRIVATE KEY") {
+    return "[REDACTED PRIVATE KEY MATERIAL]"
+  }
+  out
+}
+
+pub fn compute_cortex_entry_hash(ref ev: VcsCortexEvent) -> String {
+  var buf = Bytes.with_capacity(256usize)
+  (inout buf).extend("tcrx-event-v1\0")
+  (inout buf).extend("{ev.seq}\0{ev.event_id}\0{ev.org_did}\0{ev.author_device}\0")
+  (inout buf).extend("{ev.author_pubkey}\0{ev.kind}\0{ev.title}\0{ev.detail}\0")
+  (inout buf).extend("{ev.epistemic}\0{ev.vault_scope}\0")
+  (inout buf).extend(if ev.untrusted { "1\0" } else { "0\0" })
+  (inout buf).extend("{ev.provenance_uri}\0{ev.created_ms}\0{ev.prev_hash}")
+  bytes_to_hex(blake3_256(buf))
+}
+
+pub fn cortex_event_to_json(ref ev: VcsCortexEvent) -> String {
+  let untr = if ev.untrusted { "true" } else { "false" }
+  "{" +
+    "\"seq\":{ev.seq}," +
+    "\"event_id\":" + json_escape(ev.event_id) + "," +
+    "\"org_did\":" + json_escape(ev.org_did) + "," +
+    "\"author_device\":" + json_escape(ev.author_device) + "," +
+    "\"author_pubkey\":" + json_escape(ev.author_pubkey) + "," +
+    "\"kind\":" + json_escape(ev.kind) + "," +
+    "\"title\":" + json_escape(ev.title) + "," +
+    "\"detail\":" + json_escape(ev.detail) + "," +
+    "\"epistemic\":" + json_escape(ev.epistemic) + "," +
+    "\"vault_scope\":" + json_escape(ev.vault_scope) + "," +
+    "\"untrusted\":" + untr + "," +
+    "\"provenance_uri\":" + json_escape(ev.provenance_uri) + "," +
+    "\"created_ms\":{ev.created_ms}," +
+    "\"prev_hash\":" + json_escape(ev.prev_hash) + "," +
+    "\"entry_hash\":" + json_escape(ev.entry_hash) + "," +
+    "\"signature\":" + json_escape(ev.signature) +
+  "}"
+}
+
+pub fn cortex_event_from_json(line: String) fails String -> VcsCortexEvent {
+  let doc = parse_unique_bounded(line, 256usize)?
+  let root = doc.root
+  let seq = match doc.obj_get(root, "seq") {
+    .some(id) { match doc.as_int(id) { .some(v) { v } .none { fail "bad seq" } } }
+    .none { fail "missing seq" }
+  }
+  let event_id = json_req_str(doc, root, "event_id")?
+  let org_did = json_req_str(doc, root, "org_did")?
+  let author_device = json_req_str(doc, root, "author_device")?
+  let author_pubkey = json_req_str(doc, root, "author_pubkey")?
+  let kind = json_req_str(doc, root, "kind")?
+  let title = json_req_str(doc, root, "title")?
+  let detail = json_req_str(doc, root, "detail")?
+  let epistemic = json_req_str(doc, root, "epistemic")?
+  let vault_scope = json_req_str(doc, root, "vault_scope")?
+  let provenance_uri = json_req_str(doc, root, "provenance_uri")?
+  let prev_hash = json_req_str(doc, root, "prev_hash")?
+  let entry_hash = json_req_str(doc, root, "entry_hash")?
+  let signature = json_req_str(doc, root, "signature")?
+  let created_ms = match doc.obj_get(root, "created_ms") {
+    .some(id) { match doc.as_u64(id) { .some(v) { v } .none { fail "bad created_ms" } } }
+    .none { fail "missing created_ms" }
+  }
+  let untrusted = match doc.obj_get(root, "untrusted") {
+    .some(_id) {
+      // Check boolean representation from source
+      line.contains("\"untrusted\":true")
+    }
+    .none { false }
+  }
+  VcsCortexEvent(
+    seq: seq,
+    event_id: event_id,
+    org_did: org_did,
+    author_device: author_device,
+    author_pubkey: author_pubkey,
+    kind: kind,
+    title: title,
+    detail: detail,
+    epistemic: epistemic,
+    vault_scope: vault_scope,
+    untrusted: untrusted,
+    provenance_uri: provenance_uri,
+    created_ms: created_ms,
+    prev_hash: prev_hash,
+    entry_hash: entry_hash,
+    signature: signature
+  )
+}
+
+fn json_req_str(ref doc: std.json.JsonDoc, root: Int, key: String) fails String -> String {
+  match doc.obj_get(root, key) {
+    .some(id) {
+      match doc.as_str(id) {
+        .some(s) { s }
+        .none { fail "field {key} is not string" }
+      }
+    }
+    .none { fail "missing field {key}" }
+  }
+}
+
+pub fn cortex_journal_path(repo_root: String) -> String {
+  join(repo_sgit_dir(repo_root), "cortex_events.jsonl")
+}
+
+fn cortex_lock_path(repo_root: String) -> String {
+  join(repo_sgit_dir(repo_root), "cortex_events.lock")
+}
+
+pub fn read_cortex_events(repo_root: String, since_seq: Int, max_events: USize) io fails String -> List[VcsCortexEvent] {
+  let path = cortex_journal_path(repo_root)
+  if !exists(path) { return List.empty() }
+  let raw = read_file_bytes_bounded(path, 33554432usize)?
+  let txt = raw.as_string()
+  let lines = txt.split("\n")
+  var out: List[VcsCortexEvent] = List.empty()
+  var i: USize = 0usize
+  while i < lines.len() && out.len() < max_events {
+    let line = lines[i].trim()
+    if !line.is_empty() {
+      let ev = cortex_event_from_json(line)?
+      if ev.seq > since_seq {
+        (inout out).push(ev)
+      }
+    }
+    i += 1usize
+  }
+  out
+}
+
+pub fn emit_cortex_event(
+  repo_root: String,
+  repo_name: String,
+  actor_device: String,
+  kind: String,
+  title: String,
+  detail: String,
+  epistemic: String,
+  oid_hex: String
+) io fails String -> VcsCortexEvent {
+  ensure_dir(repo_sgit_dir(repo_root))?
+  var lock = acquire_lock_file(cortex_lock_path(repo_root))?
+  let res = emit_cortex_event_locked(repo_root, repo_name, actor_device, kind, title, detail, epistemic, oid_hex)
+  release_lock_file(inout lock)
+  res?
+}
+
+fn emit_cortex_event_locked(
+  repo_root: String,
+  repo_name: String,
+  actor_device: String,
+  kind: String,
+  title: String,
+  detail: String,
+  epistemic: String,
+  oid_hex: String
+) io fails String -> VcsCortexEvent {
+  let path = cortex_journal_path(repo_root)
+  var prev_seq = 0
+  var prev_hash = TCRX_GENESIS_HASH
+  var existing_bytes = Bytes.empty()
+  if exists(path) {
+    existing_bytes = read_file_bytes_bounded(path, 33554432usize)?
+    // Scan backwards for the last non-empty JSONL line without splitting the whole log.
+    var end = existing_bytes.len()
+    while end > 0usize {
+      while end > 0usize && (existing_bytes[end - 1usize] == 10u8 || existing_bytes[end - 1usize] == 13u8 || existing_bytes[end - 1usize] == 32u8 || existing_bytes[end - 1usize] == 9u8) {
+        end -= 1usize
+      }
+      if end == 0usize { break }
+      var start = end
+      while start > 0usize && existing_bytes[start - 1usize] != 10u8 {
+        start -= 1usize
+      }
+      let l = String.from_bytes_range(existing_bytes, start, end - start).trim()
+      if !l.is_empty() {
+        let last = cortex_event_from_json(l)?
+        prev_seq = last.seq
+        prev_hash = last.entry_hash
+        break
+      }
+      end = start
+    }
+  }
+  let id = load_or_create_identity(repo_root)?
+  let now = now_unix_ms()
+  let rnd = match random_bytes(6usize) {
+    .ok(b) { bytes_to_hex(b) }
+    .err(e) { fail "random_bytes failed: {e.message}" }
+  }
+  let clean_title = scrub_secrets(title)
+  let clean_detail = scrub_secrets(detail)
+  let pub_hex = bytes_to_hex(id.ed_pk)
+  let prov = "tase://repo/{repo_name}/{kind}/{oid_hex}"
+  var ev = VcsCortexEvent(
+    seq: prev_seq + 1,
+    event_id: "vcs-{now}-{rnd}",
+    org_did: "did:tase:local",
+    author_device: if actor_device.is_empty() { id.key_id } else { actor_device },
+    author_pubkey: pub_hex,
+    kind: kind,
+    title: clean_title,
+    detail: clean_detail,
+    epistemic: epistemic,
+    vault_scope: "open",
+    untrusted: false,
+    provenance_uri: prov,
+    created_ms: now,
+    prev_hash: prev_hash,
+    entry_hash: "",
+    signature: ""
+  )
+  let eh = compute_cortex_entry_hash(ev)
+  ev.entry_hash = eh
+  let sig_bytes = ed25519_sign(id.ed_seed, eh.as_bytes())
+  ev.signature = bytes_to_hex(sig_bytes)
+
+  let line = cortex_event_to_json(ev) + "\n"
+  var out = Bytes.with_capacity(existing_bytes.len() + line.len())
+  bytes_append(inout out, existing_bytes)
+  bytes_append_str(inout out, line)
+  write_atomic_checked(path, out)?
+  ev
+}
+
+pub fn verify_cortex_chain(repo_root: String) io fails String -> USize {
+  let events = read_cortex_events(repo_root, 0, 1000000usize)?
+  var expected_prev = TCRX_GENESIS_HASH
+  var expected_seq = 1
+  var i: USize = 0usize
+  while i < events.len() {
+    let ev = events[i]
+    if ev.seq != expected_seq {
+      fail "cortex chain seq gap at {ev.seq}"
+    }
+    if ev.prev_hash != expected_prev {
+      fail "cortex chain prev_hash mismatch at seq {ev.seq}"
+    }
+    let recomputed = compute_cortex_entry_hash(ev)
+    if recomputed != ev.entry_hash {
+      fail "cortex event entry_hash tampered at seq {ev.seq}"
+    }
+    let pk = bytes_from_hex(ev.author_pubkey)
+    let sig = bytes_from_hex(ev.signature)
+    if pk.len() != 32usize || sig.len() != 64usize || !ed25519_verify(pk, ev.entry_hash.as_bytes(), sig) {
+      fail "cortex event Ed25519 signature invalid at seq {ev.seq}"
+    }
+    expected_prev = ev.entry_hash
+    expected_seq += 1
+    i += 1usize
+  }
+  events.len()
+}
+
+// =========================================================================
+// TCRX v1 Binary Frame Encoder / Decoder (40B BLAKE3 Header)
+// =========================================================================
+
+pub fn encode_tcrx_frame(kind: U8, body_json: String) fails String -> Bytes {
+  var payload = Bytes.with_capacity(2usize + body_json.len())
+  (inout payload).push(TCRX_VERSION)
+  (inout payload).push(kind)
+  bytes_append_str(inout payload, body_json)
+  if payload.len() < 2usize || payload.len() > TCRX_MAX_PAYLOAD {
+    fail "TCRX payload size out of bounds"
+  }
+  let digest = blake3_256(payload)
+  var frame = Bytes.with_capacity(TCRX_HEADER_BYTES + payload.len())
+  (inout frame).push(84u8)  // T
+  (inout frame).push(67u8)  // C
+  (inout frame).push(82u8)  // R
+  (inout frame).push(88u8)  // X
+  push_u32_be(inout frame, to_u32(payload.len()))
+  bytes_append(inout frame, digest)
+  bytes_append(inout frame, payload)
+  frame
+}
+
+pub fn decode_tcrx_frame(ref frame: Bytes) fails String -> (U8, String) {
+  if frame.len() < TCRX_HEADER_BYTES + 2usize { fail "truncated TCRX frame" }
+  if frame[0usize] != 84u8 || frame[1usize] != 67u8 || frame[2usize] != 82u8 || frame[3usize] != 88u8 {
+    fail "bad TCRX magic"
+  }
+  let plen = to_usize(read_u32_be(frame, 4usize)?)
+  if plen < 2usize || plen > TCRX_MAX_PAYLOAD || TCRX_HEADER_BYTES + plen != frame.len() {
+    fail "bad TCRX payload length"
+  }
+  let digest = blake3_slice(frame, 40usize, plen)
+  if !oid_eq_bytes(frame, 8usize, Oid(raw: digest)) {
+    fail "corrupt TCRX frame digest"
+  }
+  if frame[40usize] != TCRX_VERSION { fail "unsupported TCRX version" }
+  let kind = frame[41usize]
+  let body = String.from_bytes_range(frame, 42usize, plen - 2usize)
+  (kind, body)
+}
+
+pub fn encode_cortex_batch_json(ref events: List[VcsCortexEvent]) -> String {
+  var buf = Bytes.with_capacity(64usize + events.len() * 256usize)
+  (inout buf).extend("{\"events\":[")
+  var i: USize = 0usize
+  while i < events.len() {
+    if i > 0usize { (inout buf).extend(",") }
+    (inout buf).extend(cortex_event_to_json(events[i]))
+    i += 1usize
+  }
+  (inout buf).extend("]}")
+  buf.as_string()
+}
+
+// Push signed Cortex events over TCP using TCRX v1 framing to a live tase-cortexd
+pub fn push_events_to_cortex_ipv4(
+  a: U8, b: U8, c: U8, d: U8, port: U32,
+  ref events: List[VcsCortexEvent]
+) io fails String -> USize {
+  if events.len() == 0usize { return 0usize }
+  let body = encode_cortex_batch_json(events)
+  let frame = encode_tcrx_frame(TCRX_MSG_SYNC_PUSH_REQ, body)?
+  let stream = match TcpStream.connect_ipv4_timeout(a, b, c, d, port, 5000i32) {
+    .ok(s) { s }
+    .err(e) { fail "cortexd connect failed: {e.message}" }
+  }
+  var sent: USize = 0usize
+  while sent < frame.len() {
+    let n = match stream.write_bytes(frame, sent, frame.len() - sent) {
+      .ok(v) { v }
+      .err(e) { stream.close(); fail "cortexd write failed: {e.message}" }
+    }
+    if n == 0usize { stream.close(); fail "cortexd closed during write" }
+    sent += n
+  }
+  stream.close()
+  events.len()
+}
+
+test "cortex event journal signs, chains, scrubs secrets, and round-trips TCRX v1 frame" {
+  use std.os (TempDir)
+  let tmp = match TempDir.new("sgit-cortex-test-") {
+    .ok(d) { d }
+    .err(_) { assert(false); return }
+  }
+  let root = tmp.path()
+
+  let ev1 = emit_cortex_event(
+    root, "taseos", "agent-007", "vcs.commit",
+    "feat: token ghp_superSecretToken123456 should be scrubbed",
+    "touched crates/tase-code/src/main.swt",
+    "Canonical", "abcdef012345"
+  ) else { assert(false); return }
+  assert(!ev1.title.contains("ghp_superSecret"))
+  assert(ev1.title.contains("[REDACTED]"))
+  assert(ev1.seq == 1)
+
+  let ev2 = emit_cortex_event(
+    root, "taseos", "agent-008", "vcs.merge",
+    "merge train epoch 1",
+    "landed 42 agent commits",
+    "Canonical", "fedcba987654"
+  ) else { assert(false); return }
+  assert(ev2.seq == 2)
+  assert(ev2.prev_hash == ev1.entry_hash)
+
+  let count = verify_cortex_chain(root) else { assert(false); return }
+  assert(count == 2usize)
+
+  let events = read_cortex_events(root, 0, 100usize) else { assert(false); return }
+  let batch_json = encode_cortex_batch_json(events)
+  let frame = encode_tcrx_frame(TCRX_MSG_SYNC_PUSH_REQ, batch_json) else { assert(false); return }
+  let (kind, decoded_body) = decode_tcrx_frame(frame) else { assert(false); return }
+  assert(kind == TCRX_MSG_SYNC_PUSH_REQ)
+  assert(decoded_body == batch_json)
+}

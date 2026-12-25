@@ -1,7 +1,7 @@
 # Sweat command-line tools
 
-Build all 55 native Linux executables with `make cli-tools`, or use a
-single target such as `make sjq`. The binaries in `build/` run directly,
+Build all 57 native Linux executables with `make cli-tools`, or use a
+single target such as `make sjq`, `make sgit`, `make seval`, or `make sgpu`. The binaries in `build/` run directly,
 without libc. API inspection uses a Sweat compiler supplied by the caller. Each accepts `--help` and
 `--version`. See [sgrep](sgrep/README.md) for the line search interface.
 
@@ -9,12 +9,13 @@ The [32-command index](ROADMAP.md) covers field projection, sorting,
 streaming, filesystem inspection, comparison, process management, archives,
 HTTP downloads, hashes and structured data. It includes per-command
 examples and local benchmark results. This page covers the remaining core tools,
-and the 14 additional standalone tools live in their own directories:
+and the 17 additional standalone tools live in their own directories:
 [sbat](sbat/README.md), [sfzf](sfzf/README.md), [sloc](sloc/README.md),
 [ssd](ssd/README.md), [smd](smd/README.md), [sproto](sproto/README.md),
 [stoml](stoml/README.md), [ssqlite](ssqlite/README.md), [sterm](sterm/README.md),
 [sweat-tools](sweat-tools/README.md), [senv](senv/README.md), [shex](shex/README.md),
-[sbase](sbase/README.md) and [sjwt](sjwt/README.md).
+[sbase](sbase/README.md), [sjwt](sjwt/README.md), [sgit](sgit/README.md),
+[sgpu](sgpu/README.md) and [seval](seval/README.md).
 
 ```sh
 make test-pipeline-tools

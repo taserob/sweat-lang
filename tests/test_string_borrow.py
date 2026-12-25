@@ -317,11 +317,13 @@ def check_assembly(exe, arm, simd):
         assert bool(re.search(instruction, body)) == expected, body
         if name in ('scan_range', 'scan_into', 'decoy'):
             continue
-        # One loop comparison covers the byte load. Arithmetic overflow
-        # can still call panic. No per-iteration byte_at or retain/release.
+        # One loop comparison covers the byte load (rotated bottom-tested AArch64
+        # loops repeat that exact same comparison at the entry guard and backedge).
+        # Arithmetic overflow can still call panic. No per-iteration byte_at or retain/release.
         load = r'\bldu?rb\s+' if arm else r'\bmovzb[qwl]?\s+\([^)]*,[^)]*\)'
         assert re.search(load, body), body
-        assert len(re.findall(r'\bcmpq?\s+', body)) == 1, body
+        cmps = re.findall(r'\bcmpq?\s+([^\n]+)', body)
+        assert len(cmps) == 1 or (arm and len(cmps) == 2 and cmps[0] == cmps[1]), body
         calls = re.findall(r'\b(?:bl|callq?)\s+([^\n]+)', body)
         assert all('panic' in call for call in calls), body
 

@@ -31,8 +31,11 @@ as `chart_input` can resolve their sibling dependencies.
 | `service` | [service](service/) | Add background jobs, retries, health checks and telemetry |
 | `shader_reload` | [shader-reload](shader-reload/) | Watch and verify signed shader changes |
 | `simulation` | [simulation](simulation/) | Generate, minimize and replay deterministic model tests |
+| `sweat_eval` | [sweat-eval](sweat-eval/) | Deterministic evaluation framework with 35 checks, Sweat quality gates, `sgit` worktree isolation, comparison and 6 report formats |
+| `sweat_gpu` | [sweat-gpu](sweat-gpu/) | Native GPU/shader layer with SPIR-V reflection, typed uniform codegen, shader bundling, motion tracks, deterministic mock and Vulkan 1.3 headless rendering |
 | `sweat_motion` | [sweat-motion](sweat-motion/) | Compose and edit Vulkan motion graphics with video, 3D models, effects and audio |
 | `sweat_ui` | [sweat-ui](sweat-ui/) | Build native interfaces |
+| `sweat_vcs` | [sweat-vcs](sweat-vcs/) | Native BLAKE3/Zstd VCS with AST merge, PQC signing, GitHub sync, 100k-agent hub and Cortex feed |
 | `uring` | [uring](uring/) | Submit batches of Linux file operations |
 | `vector_search` | [vector-search](vector-search/) | Find exact or approximate cosine matches with flat and HNSW indexes |
 | `walk` | [walk](walk/) | Traverse Linux directory entries and metadata |

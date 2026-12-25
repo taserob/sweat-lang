@@ -1,0 +1,1397 @@
+module sweat_vcs.git_bridge
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+// Pure Zero-Libc GitHub Bidirectional Sync (Git Packfile v2 + Smart HTTP v2).
+// Zero external `git` binary, zero `libgit2`, zero `unsafe`:
+//   - Encodes/decodes Git Packfile v2 (OBJ_COMMIT/TREE/BLOB/TAG/OFS_DELTA/REF_DELTA)
+//     with strict decompression-bomb and delta-depth limits.
+//   - Speaks Git pkt-line + Smart HTTP v2 over std.tls / std.net (binary-safe!).
+//   - Maintains lossless b3_oid <-> git_sha1 mapping (.sgit/gitmap/b3_git.map).
+//   - Buffers offline pushes in .sgit/sync_queue/ for automatic reconciliation.
+
+use std.base64 (encode_str)
+use std.collections (sort_stable)
+use std.compress (zlib_compress, zlib_decompress_prefix)
+use std.env (take_and_scrub)
+use std.fs (exists, remove_file)
+use std.mem (copy_bytes_slice)
+use std.net (TcpStream)
+use std.path (join)
+use std.pqc (bytes_from_hex, bytes_to_hex, ct_bytes_eq)
+use std.rt (to_i32, to_int, to_u32, to_u64, to_u8, to_usize)
+use std.time (now_unix_ms)
+use std.tls (TlsConfig, TlsStream)
+use sweat_vcs (
+  MAX_DELTA_DEPTH, MAX_HTTP_BODY_BYTES, MAX_INFLATE_RATIO, MAX_META_BYTES,
+  MAX_OBJECT_BYTES, MAX_PACK_OBJECTS, MODE_DIR, MODE_EXEC, MODE_FILE,
+  MODE_SYMLINK, Oid, bytes_append, bytes_append_str, bytes_slice,
+  change_id_to_hex, ensure_dir, list_dir_entries, oid_eq, oid_from_hex,
+  oid_short, oid_to_hex, push_u32_be, read_file_bytes_bounded, read_u32_be,
+  repo_sgit_dir, validate_ref_name, validate_repo_path, write_atomic_checked
+)
+use sweat_vcs.cortex (emit_cortex_event)
+use sweat_vcs.model (
+  CommitObj, FlatEntry, RefChange, TreeEntry, TreeObj, build_tree_from_flat,
+  flatten_tree, make_signed_commit, new_change_id, read_commit, read_tree,
+  record_op, sort_flat_entries
+)
+use sweat_vcs.pack (
+  PackBatch, pack_batch_add_blob, pack_batch_flush, pack_batch_new, read_blob
+)
+use sweat_vcs.refs (get_ref, set_ref_force)
+use sweat_vcs.sha1 (
+  GitOid, Sha1Hasher, git_hash_object, git_oid_eq, git_oid_from_hex,
+  git_oid_to_hex, sha1_bytes, zero_git_oid
+)
+
+// Git Packfile v2 object type codes
+pub const GIT_OBJ_COMMIT: U8 = 1u8
+pub const GIT_OBJ_TREE: U8 = 2u8
+pub const GIT_OBJ_BLOB: U8 = 3u8
+pub const GIT_OBJ_TAG: U8 = 4u8
+pub const GIT_OBJ_OFS_DELTA: U8 = 6u8
+pub const GIT_OBJ_REF_DELTA: U8 = 7u8
+
+pub struct GitRawObj {
+  pub kind: U8          // GIT_OBJ_COMMIT / TREE / BLOB / TAG
+  pub git_oid: GitOid
+  pub data: Bytes
+}
+
+pub struct GitTreeEntry {
+  pub mode: U32
+  pub name: String
+  pub git_oid: GitOid
+}
+
+pub struct RemoteRef {
+  pub name: String
+  pub git_oid: GitOid
+}
+
+pub struct ParsedUrl {
+  pub is_https: Bool
+  pub host: String
+  pub port: U32
+  pub path: String
+}
+
+pub struct BinaryHttpResp {
+  pub status: Int
+  pub headers: Map[String, String]
+  pub body: Bytes
+}
+
+pub fn git_kind_str(kind: U8) fails String -> String {
+  if kind == GIT_OBJ_COMMIT { return "commit" }
+  if kind == GIT_OBJ_TREE { return "tree" }
+  if kind == GIT_OBJ_BLOB { return "blob" }
+  if kind == GIT_OBJ_TAG { return "tag" }
+  fail "invalid git object kind"
+}
+
+// =========================================================================
+// Git Delta Applicator (RFC/Git packfile delta format, strictly bounded)
+// =========================================================================
+
+fn read_delta_varint(ref d: Bytes, inout pos: USize) fails String -> USize {
+  var result: USize = 0usize
+  var shift: USize = 0usize
+  while pos < d.len() {
+    let b = d[pos]
+    pos += 1usize
+    if shift >= 56usize { fail "git delta varint overflow" }
+    result = result | (to_usize(b & 0x7Fu8) << shift)
+    if (b & 0x80u8) == 0u8 { return result }
+    shift += 7usize
+  }
+  fail "truncated git delta varint"
+}
+
+pub fn apply_git_delta(ref base: Bytes, ref delta: Bytes) fails String -> Bytes {
+  var pos: USize = 0usize
+  let src_size = read_delta_varint(delta, inout pos)?
+  let dst_size = read_delta_varint(delta, inout pos)?
+  if src_size != base.len() { fail "git delta base size mismatch" }
+  if dst_size > MAX_OBJECT_BYTES { fail "git delta target exceeds MAX_OBJECT_BYTES" }
+
+  var out = Bytes.filled(dst_size, 0u8)
+  var out_pos: USize = 0usize
+  let base_len = base.len()
+  let delta_len = delta.len()
+  while pos < delta_len {
+    let cmd = delta[pos]
+    pos += 1usize
+    if (cmd & 0x80u8) != 0u8 {
+      // Copy instruction from base
+      var cp_off: USize = 0usize
+      var cp_size: USize = 0usize
+      if pos + 7usize <= delta_len {
+        if (cmd & 0x01u8) != 0u8 { cp_off = cp_off | to_usize(delta[pos]); pos += 1usize }
+        if (cmd & 0x02u8) != 0u8 { cp_off = cp_off | (to_usize(delta[pos]) << 8usize); pos += 1usize }
+        if (cmd & 0x04u8) != 0u8 { cp_off = cp_off | (to_usize(delta[pos]) << 16usize); pos += 1usize }
+        if (cmd & 0x08u8) != 0u8 { cp_off = cp_off | (to_usize(delta[pos]) << 24usize); pos += 1usize }
+        if (cmd & 0x10u8) != 0u8 { cp_size = cp_size | to_usize(delta[pos]); pos += 1usize }
+        if (cmd & 0x20u8) != 0u8 { cp_size = cp_size | (to_usize(delta[pos]) << 8usize); pos += 1usize }
+        if (cmd & 0x40u8) != 0u8 { cp_size = cp_size | (to_usize(delta[pos]) << 16usize); pos += 1usize }
+      } else {
+        if (cmd & 0x01u8) != 0u8 { if pos >= delta_len { fail "truncated delta copy" }; cp_off = cp_off | to_usize(delta[pos]); pos += 1usize }
+        if (cmd & 0x02u8) != 0u8 { if pos >= delta_len { fail "truncated delta copy" }; cp_off = cp_off | (to_usize(delta[pos]) << 8usize); pos += 1usize }
+        if (cmd & 0x04u8) != 0u8 { if pos >= delta_len { fail "truncated delta copy" }; cp_off = cp_off | (to_usize(delta[pos]) << 16usize); pos += 1usize }
+        if (cmd & 0x08u8) != 0u8 { if pos >= delta_len { fail "truncated delta copy" }; cp_off = cp_off | (to_usize(delta[pos]) << 24usize); pos += 1usize }
+        if (cmd & 0x10u8) != 0u8 { if pos >= delta_len { fail "truncated delta copy" }; cp_size = cp_size | to_usize(delta[pos]); pos += 1usize }
+        if (cmd & 0x20u8) != 0u8 { if pos >= delta_len { fail "truncated delta copy" }; cp_size = cp_size | (to_usize(delta[pos]) << 8usize); pos += 1usize }
+        if (cmd & 0x40u8) != 0u8 { if pos >= delta_len { fail "truncated delta copy" }; cp_size = cp_size | (to_usize(delta[pos]) << 16usize); pos += 1usize }
+      }
+      if cp_size == 0usize { cp_size = 65536usize }
+      if cp_off + cp_size > base_len || out_pos + cp_size > dst_size {
+        fail "git delta copy out of bounds"
+      }
+      if cp_size >= 8usize {
+        if !copy_bytes_slice(inout out, out_pos, base, cp_off, cp_size) {
+          fail "git delta copy out of bounds"
+        }
+      } else {
+        var k: USize = 0usize
+        while k < cp_size {
+          out[out_pos + k] = base[cp_off + k]
+          k += 1usize
+        }
+      }
+      out_pos += cp_size
+    } else if cmd > 0u8 {
+      // Insert literal bytes
+      let lit_len = to_usize(cmd)
+      if pos + lit_len > delta_len || out_pos + lit_len > dst_size {
+        fail "git delta insert out of bounds"
+      }
+      if lit_len >= 8usize {
+        if !copy_bytes_slice(inout out, out_pos, delta, pos, lit_len) {
+          fail "git delta insert out of bounds"
+        }
+      } else {
+        var k: USize = 0usize
+        while k < lit_len {
+          out[out_pos + k] = delta[pos + k]
+          k += 1usize
+        }
+      }
+      out_pos += lit_len
+      pos += lit_len
+    } else {
+      fail "reserved 0x00 git delta opcode"
+    }
+  }
+  if out_pos != dst_size { fail "git delta output length mismatch" }
+  out
+}
+
+// =========================================================================
+// Git Packfile v2 Encoder & Decoder
+// =========================================================================
+
+fn push_git_pack_obj_header(inout out: Bytes, kind: U8, size: USize) -> Unit {
+  var rem = size
+  var b = ((kind & 7u8) << 4u8) | to_u8(rem & 15usize)
+  rem = rem >> 4usize
+  while rem > 0usize {
+    (inout out).push(b | 0x80u8)
+    b = to_u8(rem & 0x7Fusize)
+    rem = rem >> 7usize
+  }
+  (inout out).push(b)
+}
+
+pub fn encode_git_packfile(ref objs: List[GitRawObj]) fails String -> Bytes {
+  if objs.len() > MAX_PACK_OBJECTS { fail "git pack exceeds MAX_PACK_OBJECTS" }
+  var out = Bytes.with_capacity(64usize + objs.len() * 128usize)
+  // Header: "PACK", version=2, count
+  (inout out).push(80u8)  // P
+  (inout out).push(65u8)  // A
+  (inout out).push(67u8)  // C
+  (inout out).push(75u8)  // K
+  push_u32_be(inout out, 2u32)
+  push_u32_be(inout out, to_u32(objs.len()))
+  var i: USize = 0usize
+  while i < objs.len() {
+    let o = objs[i]
+    push_git_pack_obj_header(inout out, o.kind, o.data.len())
+    let comp = zlib_compress(o.data, 6)
+    bytes_append(inout out, comp)
+    i += 1usize
+  }
+  let trailer = sha1_bytes(out)
+  bytes_append(inout out, trailer)
+  out
+}
+
+struct PendingDelta {
+  offset: USize
+  is_ofs: Bool
+  base_offset: USize
+  base_sha1: GitOid
+  delta_bytes: Bytes
+}
+
+pub fn decode_git_packfile(ref pack: Bytes) fails String -> List[GitRawObj] {
+  if pack.len() < 32usize { fail "truncated git packfile" }
+  if pack[0usize] != 80u8 || pack[1usize] != 65u8 || pack[2usize] != 67u8 || pack[3usize] != 75u8 {
+    fail "bad git PACK magic"
+  }
+  let ver = read_u32_be(pack, 4usize)?
+  if ver != 2u32 && ver != 3u32 { fail "unsupported git packfile version" }
+  let count = to_usize(read_u32_be(pack, 8usize)?)
+  if count > MAX_PACK_OBJECTS { fail "git packfile exceeds MAX_PACK_OBJECTS" }
+
+  // Verify trailing 20-byte SHA-1 checksum BEFORE decoding objects (zero-copy slice hash)
+  let body_len = pack.len() - 20usize
+  var sh = Sha1Hasher.new()
+  (inout sh).update_slice(pack, 0usize, body_len)
+  let digest = (inout sh).finalize()
+  var tdiff: U8 = 0u8
+  var ti: USize = 0usize
+  while ti < 20usize {
+    tdiff = tdiff | (digest[ti] ^ pack[body_len + ti])
+    ti += 1usize
+  }
+  if tdiff != 0u8 {
+    fail "git packfile SHA-1 trailer mismatch"
+  }
+
+  var resolved: List[GitRawObj] = List.with_capacity(count)
+  var by_offset: Map[Int, USize] = Map.with_capacity(count)
+  var by_hex: Map[String, USize] = Map.empty()
+  var has_ref_delta = false
+  var pending: List[PendingDelta] = List.empty()
+
+  var pos: USize = 12usize
+  var idx: USize = 0usize
+  while idx < count {
+    if pos >= body_len { fail "unexpected EOF in git packfile" }
+    let entry_off = pos
+    let c0 = pack[pos]
+    pos += 1usize
+    let kind = (c0 >> 4u8) & 7u8
+    var size = to_usize(c0 & 15u8)
+    var shift: USize = 4usize
+    var cont = (c0 & 0x80u8) != 0u8
+    while cont {
+      if pos >= body_len || shift >= 56usize { fail "bad git pack object size varint" }
+      let cb = pack[pos]
+      pos += 1usize
+      size = size | (to_usize(cb & 0x7Fu8) << shift)
+      shift += 7usize
+      cont = (cb & 0x80u8) != 0u8
+    }
+    if size > MAX_OBJECT_BYTES { fail "git pack object exceeds MAX_OBJECT_BYTES" }
+
+    if kind >= GIT_OBJ_COMMIT && kind <= GIT_OBJ_TAG {
+      let (raw_data, consumed) = zlib_decompress_prefix(pack, pos, MAX_OBJECT_BYTES, MAX_INFLATE_RATIO)?
+      if pos + consumed > body_len { fail "unexpected EOF in git packfile" }
+      pos += consumed
+      if raw_data.len() != size { fail "git pack object decompressed size mismatch" }
+      let kstr = git_kind_str(kind)?
+      let g_oid = git_hash_object(kstr, raw_data)
+      let r_idx = resolved.len()
+      (inout resolved).push(GitRawObj(kind: kind, git_oid: g_oid, data: raw_data))
+      (inout by_offset).set(to_int(entry_off), r_idx)
+    } else if kind == GIT_OBJ_OFS_DELTA {
+      if pos >= body_len { fail "truncated OFS_DELTA offset" }
+      var b = pack[pos]
+      pos += 1usize
+      var neg_off = to_usize(b & 0x7Fu8)
+      while (b & 0x80u8) != 0u8 {
+        if pos >= body_len { fail "truncated OFS_DELTA varint" }
+        b = pack[pos]
+        pos += 1usize
+        neg_off = ((neg_off + 1usize) << 7usize) | to_usize(b & 0x7Fu8)
+      }
+      if neg_off == 0usize || neg_off > entry_off { fail "invalid OFS_DELTA base offset" }
+      let base_off = entry_off - neg_off
+      let (delta_bytes, consumed) = zlib_decompress_prefix(pack, pos, MAX_OBJECT_BYTES, MAX_INFLATE_RATIO)?
+      if pos + consumed > body_len { fail "unexpected EOF in git packfile" }
+      pos += consumed
+      (inout pending).push(PendingDelta(
+        offset: entry_off, is_ofs: true, base_offset: base_off, base_sha1: zero_git_oid(), delta_bytes: delta_bytes
+      ))
+    } else if kind == GIT_OBJ_REF_DELTA {
+      if pos + 20usize > body_len { fail "truncated REF_DELTA base oid" }
+      let base_sha1 = GitOid(raw: bytes_slice(pack, pos, pos + 20usize))
+      pos += 20usize
+      let (delta_bytes, consumed) = zlib_decompress_prefix(pack, pos, MAX_OBJECT_BYTES, MAX_INFLATE_RATIO)?
+      if pos + consumed > body_len { fail "unexpected EOF in git packfile" }
+      pos += consumed
+      has_ref_delta = true
+      (inout pending).push(PendingDelta(
+        offset: entry_off, is_ofs: false, base_offset: 0usize, base_sha1: base_sha1, delta_bytes: delta_bytes
+      ))
+    } else {
+      fail "invalid git pack object type"
+    }
+    idx += 1usize
+  }
+
+  // Lazily build SHA-1 hex map only when REF_DELTA entries exist in the packfile.
+  if has_ref_delta {
+    by_hex = Map.with_capacity(resolved.len())
+    var ri: USize = 0usize
+    while ri < resolved.len() {
+      (inout by_hex).set(git_oid_to_hex(resolved[ri].git_oid), ri)
+      ri += 1usize
+    }
+  }
+
+  // Resolve delta chains iteratively bounded by MAX_DELTA_DEPTH
+  var round: USize = 0usize
+  var remaining = pending
+  while remaining.len() > 0usize && round < MAX_DELTA_DEPTH {
+    var next_rem: List[PendingDelta] = List.empty()
+    var resolved_any = false
+    var i: USize = 0usize
+    while i < remaining.len() {
+      let pd = remaining[i]
+      let base_idx_opt: Option[USize] = if pd.is_ofs {
+        by_offset.get(to_int(pd.base_offset))
+      } else {
+        by_hex.get(git_oid_to_hex(pd.base_sha1))
+      }
+      match base_idx_opt {
+        .none { (inout next_rem).push(pd) }
+        .some(bidx) {
+          let base_obj = resolved[bidx]
+          let target_data = apply_git_delta(base_obj.data, pd.delta_bytes)?
+          let kstr = git_kind_str(base_obj.kind)?
+          let g_oid = git_hash_object(kstr, target_data)
+          let r_idx = resolved.len()
+          (inout resolved).push(GitRawObj(kind: base_obj.kind, git_oid: g_oid, data: target_data))
+          (inout by_offset).set(to_int(pd.offset), r_idx)
+          if has_ref_delta {
+            (inout by_hex).set(git_oid_to_hex(g_oid), r_idx)
+          }
+          resolved_any = true
+        }
+      }
+      i += 1usize
+    }
+    if !resolved_any && next_rem.len() > 0usize {
+      fail "unresolved git delta base object (thin pack or missing base)"
+    }
+    remaining = next_rem
+    round += 1usize
+  }
+  if remaining.len() > 0usize { fail "git delta chain exceeds MAX_DELTA_DEPTH" }
+  resolved
+}
+
+// =========================================================================
+// Git Tree & Commit Serialization (Interoperable with Git & GitHub)
+// =========================================================================
+
+fn git_tree_cmp(a: GitTreeEntry, b: GitTreeEntry) -> Int {
+  let la = a.name.len()
+  let lb = b.name.len()
+  let n = if la < lb { la } else { lb }
+  var i: USize = 0usize
+  while i < n {
+    let ca = a.name.byte_at(i)
+    let cb = b.name.byte_at(i)
+    if ca < cb { return -1 }
+    if ca > cb { return 1 }
+    i += 1usize
+  }
+  if la == lb {
+    let da = if a.mode == MODE_DIR { 1 } else { 0 }
+    let db = if b.mode == MODE_DIR { 1 } else { 0 }
+    return da - db
+  }
+  if la < lb {
+    if a.mode == MODE_DIR {
+      let cb = b.name.byte_at(la)
+      if 47u8 < cb { return -1 }
+      if 47u8 > cb { return 1 }
+      return if la + 1usize < lb { -1 } else { 0 }
+    }
+    return -1
+  }
+  if b.mode == MODE_DIR {
+    let ca = a.name.byte_at(lb)
+    if ca < 47u8 { return -1 }
+    if ca > 47u8 { return 1 }
+    return if lb + 1usize < la { 1 } else { 0 }
+  }
+  1
+}
+
+pub fn encode_git_tree(ref entries: List[GitTreeEntry]) -> Bytes {
+  var sorted = entries
+  if sorted.len() > 1usize {
+    sort_stable(inout sorted, git_tree_cmp)
+  }
+  var out = Bytes.with_capacity(sorted.len() * 40usize)
+  var k: USize = 0usize
+  while k < sorted.len() {
+    let e = sorted[k]
+    let mode_str = if e.mode == MODE_DIR {
+      "40000"
+    } else if e.mode == MODE_EXEC {
+      "100755"
+    } else if e.mode == MODE_SYMLINK {
+      "120000"
+    } else {
+      "100644"
+    }
+    bytes_append_str(inout out, mode_str + " " + e.name)
+    (inout out).push(0u8)
+    bytes_append(inout out, e.git_oid.raw)
+    k += 1usize
+  }
+  out
+}
+
+pub fn decode_git_tree(ref raw: Bytes) fails String -> List[GitTreeEntry] {
+  var out: List[GitTreeEntry] = List.empty()
+  var pos: USize = 0usize
+  while pos < raw.len() {
+    var sp = pos
+    while sp < raw.len() && raw[sp] != 32u8 { sp += 1usize }
+    if sp >= raw.len() { fail "corrupt git tree mode" }
+    let mode_str = bytes_slice(raw, pos, sp).as_string()
+    let mode: U32 = if mode_str == "40000" || mode_str == "040000" {
+      MODE_DIR
+    } else if mode_str == "100755" {
+      MODE_EXEC
+    } else if mode_str == "120000" {
+      MODE_SYMLINK
+    } else {
+      MODE_FILE
+    }
+    var nul = sp + 1usize
+    while nul < raw.len() && raw[nul] != 0u8 { nul += 1usize }
+    if nul + 21usize > raw.len() { fail "truncated git tree entry" }
+    let name = bytes_slice(raw, sp + 1usize, nul).as_string()
+    if name.is_empty() || name.contains("/") || name == "." || name == ".." {
+      fail "invalid git tree entry name"
+    }
+    let sha1 = GitOid(raw: bytes_slice(raw, nul + 1usize, nul + 21usize))
+    (inout out).push(GitTreeEntry(mode: mode, name: name, git_oid: sha1))
+    pos = nul + 21usize
+  }
+  out
+}
+
+pub fn encode_git_commit_bytes(
+  ref tree_sha1: GitOid,
+  ref parent_sha1s: List[GitOid],
+  author: String,
+  committer: String,
+  ts_sec: U64,
+  message: String,
+  change_id_hex: String,
+  b3_commit_hex: String
+) -> Bytes {
+  var out = Bytes.with_capacity(256usize + message.len())
+  bytes_append_str(inout out, "tree " + git_oid_to_hex(tree_sha1) + "\n")
+  var i: USize = 0usize
+  while i < parent_sha1s.len() {
+    bytes_append_str(inout out, "parent " + git_oid_to_hex(parent_sha1s[i]) + "\n")
+    i += 1usize
+  }
+  bytes_append_str(inout out, "author {author} {ts_sec} +0000\n")
+  bytes_append_str(inout out, "committer {committer} {ts_sec} +0000\n\n")
+  bytes_append_str(inout out, message)
+  if !message.ends_with("\n") {
+    bytes_append_str(inout out, "\n")
+  }
+  if !change_id_hex.is_empty() && !message.contains("Sweat-Change-Id:") {
+    bytes_append_str(inout out, "\nSweat-Change-Id: {change_id_hex}\n")
+    if !b3_commit_hex.is_empty() {
+      bytes_append_str(inout out, "Sweat-B3-Commit: {b3_commit_hex}\n")
+    }
+  }
+  out
+}
+
+// =========================================================================
+// Lossless Bidirectional b3 <-> git_sha1 Translation Map (.sgit/gitmap/)
+// =========================================================================
+
+fn gitmap_path(repo_root: String) -> String {
+  join(join(repo_sgit_dir(repo_root), "gitmap"), "b3_git.map")
+}
+
+pub fn load_git_map(repo_root: String) io fails String -> (Map[String, String], Map[String, String]) {
+  var b3_to_git: Map[String, String] = Map.empty()
+  var git_to_b3: Map[String, String] = Map.empty()
+  let p = gitmap_path(repo_root)
+  if !exists(p) { return (b3_to_git, git_to_b3) }
+  let raw = read_file_bytes_bounded(p, MAX_META_BYTES)?
+  let lines = raw.as_string().split("\n")
+  var i: USize = 0usize
+  while i < lines.len() {
+    let l = lines[i].trim()
+    if !l.is_empty() {
+      match l.split_once(" ") {
+        .some(pair) {
+          (inout b3_to_git).set(pair.0, pair.1)
+          (inout git_to_b3).set(pair.1, pair.0)
+        }
+        .none {}
+      }
+    }
+    i += 1usize
+  }
+  (b3_to_git, git_to_b3)
+}
+
+pub fn save_git_map(repo_root: String, ref b3_to_git: Map[String, String]) io fails String -> Unit {
+  ensure_dir(join(repo_sgit_dir(repo_root), "gitmap"))?
+  let keys = b3_to_git.keys()
+  var out = Bytes.with_capacity(keys.len() * 112usize)
+  var i: USize = 0usize
+  while i < keys.len() {
+    let k = keys[i]
+    match b3_to_git.get(k) {
+      .some(v) { bytes_append_str(inout out, "{k} {v}\n") }
+      .none {}
+    }
+    i += 1usize
+  }
+  write_atomic_checked(gitmap_path(repo_root), out)?
+}
+
+// =========================================================================
+// Import Git Packfile into Native Sweat Repo & Export Sweat Repo to Git Pack
+// =========================================================================
+
+fn flatten_git_tree_rec(
+  ref obj_by_hex: Map[String, GitRawObj],
+  git_tree_hex: String,
+  prefix: String,
+  depth: USize,
+  inout batch: PackBatch,
+  inout b3_to_git: Map[String, String],
+  inout out: List[FlatEntry]
+) fails String -> Unit {
+  if depth > 64usize { fail "git tree depth exceeded" }
+  let raw_obj = match obj_by_hex.get(git_tree_hex) {
+    .some(o) { o }
+    .none { fail "missing git tree object {git_tree_hex}" }
+  }
+  if raw_obj.kind != GIT_OBJ_TREE { fail "expected git tree object" }
+  let entries = decode_git_tree(raw_obj.data)?
+  var i: USize = 0usize
+  while i < entries.len() {
+    let e = entries[i]
+    let full = if prefix.is_empty() { e.name } else { prefix + "/" + e.name }
+    let child_hex = git_oid_to_hex(e.git_oid)
+    if e.mode == MODE_DIR {
+      flatten_git_tree_rec(obj_by_hex, child_hex, full, depth + 1usize, inout batch, inout b3_to_git, inout out)?
+    } else {
+      validate_repo_path(full)?
+      let blob_obj = match obj_by_hex.get(child_hex) {
+        .some(o) { o }
+        .none { fail "missing git blob object {child_hex}" }
+      }
+      let b3_oid = pack_batch_add_blob(inout batch, blob_obj.data)?
+      (inout b3_to_git).set(oid_to_hex(b3_oid), child_hex)
+      (inout out).push(FlatEntry(path: full, mode: e.mode, oid: b3_oid))
+    }
+    i += 1usize
+  }
+}
+
+fn parse_git_commit_fields(ref data: Bytes) fails String -> (String, List[String], String, String) {
+  let txt = data.as_string()
+  var tree_hex = ""
+  var parents: List[String] = List.empty()
+  var author = "Git Author <git@github.com>"
+  var msg = ""
+  match txt.split_once("\n\n") {
+    .some(pair) {
+      let hdrs = pair.0.split("\n")
+      var i: USize = 0usize
+      while i < hdrs.len() {
+        let l = hdrs[i]
+        if l.starts_with("tree ") { tree_hex = l.slice(5usize, l.len()).trim() }
+        else if l.starts_with("parent ") { (inout parents).push(l.slice(7usize, l.len()).trim()) }
+        else if l.starts_with("author ") {
+          let rest = l.slice(7usize, l.len()).trim()
+          match rest.index_of(">") {
+            .some(gt) { author = rest.slice(0usize, gt + 1usize) }
+            .none { author = rest }
+          }
+        }
+        i += 1usize
+      }
+      msg = pair.1
+    }
+    .none { fail "malformed git commit header/body separator" }
+  }
+  if tree_hex.len() != 40usize { fail "missing tree sha1 in git commit" }
+  (tree_hex, parents, author, msg)
+}
+
+// Ingest a decoded Git Packfile v2 into native Sweat BLAKE3 storage, returning
+// the native commit OID mapped from `tip_git_hex`.
+pub fn import_git_pack_into_repo(
+  repo_root: String,
+  ref pack: Bytes,
+  remote_name: String,
+  branch_name: String,
+  tip_git_hex: String
+) io fails String -> Oid {
+  let objs = decode_git_packfile(pack)?
+  var by_hex: Map[String, GitRawObj] = Map.empty()
+  var commits: List[GitRawObj] = List.empty()
+  var i: USize = 0usize
+  while i < objs.len() {
+    let o = objs[i]
+    (inout by_hex).set(git_oid_to_hex(o.git_oid), o)
+    if o.kind == GIT_OBJ_COMMIT { (inout commits).push(o) }
+    i += 1usize
+  }
+
+  let gm = load_git_map(repo_root)?
+  var b3_to_git = gm.0
+  var git_to_b3 = gm.1
+  var batch = pack_batch_new()
+
+  // Topologically import commits (parents before children)
+  var remaining = commits
+  var round_idx: USize = 0usize
+  while remaining.len() > 0usize && round_idx < 4096usize {
+    var next_rem: List[GitRawObj] = List.empty()
+    var made_progress = false
+    var ci: USize = 0usize
+    while ci < remaining.len() {
+      let co = remaining[ci]
+      let ghex = git_oid_to_hex(co.git_oid)
+      if git_to_b3.get(ghex).is_some() {
+        made_progress = true
+        ci += 1usize
+        continue
+      }
+      let (tree_hex, p_hexes, author, msg) = parse_git_commit_fields(co.data)?
+      var ready = true
+      var b3_parents: List[Oid] = List.empty()
+      var pi: USize = 0usize
+      while pi < p_hexes.len() {
+        match git_to_b3.get(p_hexes[pi]) {
+          .some(pb3) { (inout b3_parents).push(oid_from_hex(pb3)?) }
+          .none {
+            // Only wait if the parent commit is present in this pack
+            if by_hex.get(p_hexes[pi]).is_some() {
+              ready = false
+              break
+            }
+          }
+        }
+        pi += 1usize
+      }
+      if !ready {
+        (inout next_rem).push(co)
+        ci += 1usize
+        continue
+      }
+      var flat: List[FlatEntry] = List.empty()
+      flatten_git_tree_rec(by_hex, tree_hex, "", 0usize, inout batch, inout b3_to_git, inout flat)?
+      sort_flat_entries(inout flat)
+      let (b3_tree, _) = build_tree_from_flat(inout batch, flat)?
+      var touched: List[String] = List.empty()
+      var fi: USize = 0usize
+      while fi < flat.len() { (inout touched).push(flat[fi].path); fi += 1usize }
+      var trailers: List[(String, String)] = List.empty()
+      (inout trailers).push(("Git-Commit-Sha1", ghex))
+      let cid = new_change_id()?
+      let b3_commit = make_signed_commit(
+        repo_root, inout batch, b3_tree, b3_parents, cid, author, "github-bridge",
+        touched, msg, trailers
+      )?
+      let b3_hex = oid_to_hex(b3_commit)
+      (inout b3_to_git).set(b3_hex, ghex)
+      (inout git_to_b3).set(ghex, b3_hex)
+      made_progress = true
+      ci += 1usize
+    }
+    if !made_progress { fail "cycle or missing parent during git pack import" }
+    remaining = next_rem
+    round_idx += 1usize
+  }
+  let _ = pack_batch_flush(repo_root, inout batch)?
+  save_git_map(repo_root, b3_to_git)?
+
+  let tip_b3_hex = match git_to_b3.get(tip_git_hex) {
+    .some(h) { h }
+    .none { fail "tip git commit {tip_git_hex} not found in imported pack" }
+  }
+  let tip_oid = oid_from_hex(tip_b3_hex)?
+  let remote_ref = "refs/remotes/{remote_name}/{branch_name}"
+  validate_ref_name(remote_ref)?
+  set_ref_force(repo_root, remote_ref, tip_oid)?
+  let _ = emit_cortex_event(
+    repo_root, remote_name, "github-bridge", "vcs.github_sync",
+    "Imported GitHub pack for {remote_name}/{branch_name}",
+    "git_sha1={tip_git_hex} b3=" + oid_short(tip_oid) + " objects={objs.len()}",
+    "Canonical", tip_b3_hex
+  )?
+  tip_oid
+}
+
+fn export_tree_to_git_rec(
+  repo_root: String,
+  ref tree_oid: Oid,
+  inout seen: Map[String, Bool],
+  inout b3_to_git: Map[String, String],
+  inout out_objs: List[GitRawObj]
+) io fails String -> GitOid {
+  let tree = read_tree(repo_root, tree_oid)?
+  var gentries: List[GitTreeEntry] = List.with_capacity(tree.entries.len())
+  var i: USize = 0usize
+  while i < tree.entries.len() {
+    let e = tree.entries[i]
+    if e.mode == MODE_DIR {
+      let child_g = export_tree_to_git_rec(repo_root, e.oid, inout seen, inout b3_to_git, inout out_objs)?
+      (inout gentries).push(GitTreeEntry(mode: MODE_DIR, name: e.name, git_oid: child_g))
+    } else {
+      let blob_bytes = read_blob(repo_root, e.oid)?
+      let g_blob = git_hash_object("blob", blob_bytes)
+      let ghex = git_oid_to_hex(g_blob)
+      if seen.get(ghex).is_none() {
+        (inout seen).set(ghex, true)
+        (inout out_objs).push(GitRawObj(kind: GIT_OBJ_BLOB, git_oid: g_blob, data: blob_bytes))
+      }
+      (inout b3_to_git).set(oid_to_hex(e.oid), ghex)
+      (inout gentries).push(GitTreeEntry(mode: e.mode, name: e.name, git_oid: g_blob))
+    }
+    i += 1usize
+  }
+  let gtree_bytes = encode_git_tree(gentries)
+  let g_tree = git_hash_object("tree", gtree_bytes)
+  let gt_hex = git_oid_to_hex(g_tree)
+  if seen.get(gt_hex).is_none() {
+    (inout seen).set(gt_hex, true)
+    (inout out_objs).push(GitRawObj(kind: GIT_OBJ_TREE, git_oid: g_tree, data: gtree_bytes))
+  }
+  (inout b3_to_git).set(oid_to_hex(tree_oid), gt_hex)
+  g_tree
+}
+
+// Export a native Sweat commit (and its reachable history) as a valid Git Packfile v2.
+pub fn export_commit_to_git_pack(
+  repo_root: String,
+  ref tip_oid: Oid
+) io fails String -> (GitOid, Bytes) {
+  let gm = load_git_map(repo_root)?
+  var b3_to_git = gm.0
+  var seen_git: Map[String, Bool] = Map.empty()
+  var out_objs: List[GitRawObj] = List.empty()
+
+  // Walk first-parent / DAG history from tip_oid (bounded to 4096 commits)
+  var stack: List[Oid] = List.empty()
+  var order: List[Oid] = List.empty()
+  var visited: Map[String, Bool] = Map.empty()
+  (inout stack).push(tip_oid)
+  while stack.len() > 0usize && order.len() < 4096usize {
+    let cur = stack[stack.len() - 1usize]
+    (inout stack).truncate(stack.len() - 1usize)
+    let chex = oid_to_hex(cur)
+    if visited.get(chex).is_some() { continue }
+    (inout visited).set(chex, true)
+    (inout order).push(cur)
+    let c = read_commit(repo_root, cur)?
+    var p: USize = 0usize
+    while p < c.parents.len() {
+      (inout stack).push(c.parents[p])
+      p += 1usize
+    }
+  }
+
+  // Export oldest -> newest so parent Git SHA-1s are always known
+  var tip_git = zero_git_oid()
+  var idx = order.len()
+  while idx > 0usize {
+    idx -= 1usize
+    let cur_oid = order[idx]
+    let cur_hex = oid_to_hex(cur_oid)
+    let c = read_commit(repo_root, cur_oid)?
+    let g_tree = export_tree_to_git_rec(repo_root, c.tree, inout seen_git, inout b3_to_git, inout out_objs)?
+    var g_parents: List[GitOid] = List.empty()
+    var p: USize = 0usize
+    while p < c.parents.len() {
+      match b3_to_git.get(oid_to_hex(c.parents[p])) {
+        .some(pg) { (inout g_parents).push(git_oid_from_hex(pg)?) }
+        .none {}
+      }
+      p += 1usize
+    }
+    let ts_sec = c.timestamp_ms / 1000u64
+    let g_bytes = encode_git_commit_bytes(
+      g_tree, g_parents, c.author, c.committer, ts_sec, c.message,
+      change_id_to_hex(c.change_id), cur_hex
+    )
+    let g_commit = git_hash_object("commit", g_bytes)
+    let g_hex = git_oid_to_hex(g_commit)
+    if seen_git.get(g_hex).is_none() {
+      (inout seen_git).set(g_hex, true)
+      (inout out_objs).push(GitRawObj(kind: GIT_OBJ_COMMIT, git_oid: g_commit, data: g_bytes))
+    }
+    (inout b3_to_git).set(cur_hex, g_hex)
+    if oid_eq(cur_oid, tip_oid) { tip_git = g_commit }
+  }
+
+  save_git_map(repo_root, b3_to_git)?
+  let pack = encode_git_packfile(out_objs)?
+  (tip_git, pack)
+}
+
+// =========================================================================
+// Git Pkt-Line Codec & Binary-Safe Smart HTTP v2 Client (GitHub Ready)
+// =========================================================================
+
+pub fn pkt_line_encode(ref payload: Bytes) fails String -> Bytes {
+  let total = payload.len() + 4usize
+  if total > 65520usize { fail "pkt-line too long" }
+  let hex = "0123456789abcdef"
+  var out = Bytes.with_capacity(total)
+  let d3 = (total >> 12usize) & 15usize
+  let d2 = (total >> 8usize) & 15usize
+  let d1 = (total >> 4usize) & 15usize
+  let d0 = total & 15usize
+  (inout out).push(hex.byte_at(d3))
+  (inout out).push(hex.byte_at(d2))
+  (inout out).push(hex.byte_at(d1))
+  (inout out).push(hex.byte_at(d0))
+  bytes_append(inout out, payload)
+  out
+}
+
+pub fn pkt_line_str(s: String) fails String -> Bytes {
+  pkt_line_encode(s.as_bytes())?
+}
+
+pub fn pkt_flush() -> Bytes { b"0000" }
+pub fn pkt_delim() -> Bytes { b"0001" }
+
+fn parse_hex4(ref b: Bytes, off: USize) fails String -> USize {
+  if off + 4usize > b.len() { fail "truncated pkt-line length" }
+  var v: USize = 0usize
+  var i: USize = 0usize
+  while i < 4usize {
+    let c = b[off + i]
+    var nib: USize = 0usize
+    if c >= 48u8 && c <= 57u8 { nib = to_usize(c - 48u8) }
+    else if c >= 97u8 && c <= 102u8 { nib = to_usize(c - 87u8) }
+    else if c >= 65u8 && c <= 70u8 { nib = to_usize(c - 55u8) }
+    else { fail "invalid hex in pkt-line" }
+    v = (v << 4usize) | nib
+    i += 1usize
+  }
+  v
+}
+
+pub fn parse_remote_url(raw_url: String) fails String -> ParsedUrl {
+  let u = raw_url.trim()
+  var is_https = true
+  var rest = u
+  if u.starts_with("https://") {
+    is_https = true
+    rest = u.slice(8usize, u.len())
+  } else if u.starts_with("http://") {
+    is_https = false
+    rest = u.slice(7usize, u.len())
+  } else {
+    fail "remote URL must start with https:// or http://"
+  }
+  if rest.contains("@") || rest.contains("..") {
+    fail "credentials or path traversal forbidden in remote URL"
+  }
+  var host_port = rest
+  var path = "/"
+  match rest.index_of("/") {
+    .some(sl) {
+      host_port = rest.slice(0usize, sl)
+      path = rest.slice(sl, rest.len())
+    }
+    .none {}
+  }
+  var host = host_port
+  var port: U32 = if is_https { 443u32 } else { 80u32 }
+  match host_port.split_once(":") {
+    .some(pair) {
+      host = pair.0
+      match pair.1.parse_int() {
+        .some(pv) {
+          if pv <= 0 || pv > 65535 { fail "invalid port" }
+          port = to_u32(pv)
+        }
+        .none { fail "invalid port number" }
+      }
+    }
+    .none {}
+  }
+  if host.is_empty() { fail "empty remote host" }
+  ParsedUrl(is_https: is_https, host: host, port: port, path: path)
+}
+
+fn find_header_end(ref b: Bytes) -> Option[USize] {
+  if b.len() < 4usize { return Option.none }
+  var i: USize = 0usize
+  while i + 3usize < b.len() {
+    if b[i] == 13u8 && b[i + 1usize] == 10u8 && b[i + 2usize] == 13u8 && b[i + 3usize] == 10u8 {
+      return Option.some(i)
+    }
+    i += 1usize
+  }
+  Option.none
+}
+
+fn decode_chunked_body(ref raw: Bytes) fails String -> Bytes {
+  var out = Bytes.empty()
+  var pos: USize = 0usize
+  while pos < raw.len() {
+    var cr = pos
+    while cr + 1usize < raw.len() && !(raw[cr] == 13u8 && raw[cr + 1usize] == 10u8) { cr += 1usize }
+    if cr + 1usize >= raw.len() { fail "truncated chunk header" }
+    let sz_hex = bytes_slice(raw, pos, cr).as_string().trim()
+    var sz: USize = 0usize
+    var k: USize = 0usize
+    while k < sz_hex.len() {
+      let c = sz_hex.byte_at(k)
+      if c == 59u8 { break }  // chunk extension
+      var d: USize = 0usize
+      if c >= 48u8 && c <= 57u8 { d = to_usize(c - 48u8) }
+      else if c >= 97u8 && c <= 102u8 { d = to_usize(c - 87u8) }
+      else if c >= 65u8 && c <= 70u8 { d = to_usize(c - 55u8) }
+      else { fail "invalid chunk size hex" }
+      sz = (sz << 4usize) | d
+      k += 1usize
+    }
+    pos = cr + 2usize
+    if sz == 0usize { break }
+    if pos + sz + 2usize > raw.len() || out.len() + sz > MAX_HTTP_BODY_BYTES {
+      fail "chunk body exceeds bounds"
+    }
+    bytes_append(inout out, bytes_slice(raw, pos, pos + sz))
+    pos += sz + 2usize
+  }
+  out
+}
+
+fn parse_binary_http_response(ref raw: Bytes) fails String -> BinaryHttpResp {
+  let hdr_end = match find_header_end(raw) {
+    .some(v) { v }
+    .none { fail "incomplete HTTP response headers" }
+  }
+  let hdr_txt = bytes_slice(raw, 0usize, hdr_end).as_string()
+  let lines = hdr_txt.split("\r\n")
+  if lines.len() == 0usize { fail "empty HTTP response" }
+  let parts = lines[0usize].split(" ")
+  if parts.len() < 2usize { fail "bad HTTP status line" }
+  let status = match parts[1usize].parse_int() {
+    .some(s) { s }
+    .none { fail "bad HTTP status code" }
+  }
+  var headers: Map[String, String] = Map.empty()
+  var i: USize = 1usize
+  while i < lines.len() {
+    match lines[i].split_once(":") {
+      .some(pair) { (inout headers).set(pair.0.trim().to_lower(), pair.1.trim()) }
+      .none {}
+    }
+    i += 1usize
+  }
+  let raw_body = bytes_slice(raw, hdr_end + 4usize, raw.len())
+  var body = raw_body
+  match headers.get("transfer-encoding") {
+    .some(te) {
+      if te.to_lower().contains("chunked") {
+        body = decode_chunked_body(raw_body)?
+      }
+    }
+    .none {}
+  }
+  BinaryHttpResp(status: status, headers: headers, body: body)
+}
+
+pub fn binary_http_exchange(
+  method: String,
+  url_str: String,
+  extra_headers: List[(String, String)],
+  ref req_body: Bytes
+) io fails String -> BinaryHttpResp {
+  let u = parse_remote_url(url_str)?
+  var wire = Bytes.with_capacity(512usize + req_body.len())
+  bytes_append_str(inout wire, "{method} {u.path} HTTP/1.1\r\n")
+  bytes_append_str(inout wire, "Host: {u.host}\r\n")
+  bytes_append_str(inout wire, "User-Agent: sweat-vcs/0.1\r\n")
+  bytes_append_str(inout wire, "Connection: close\r\n")
+  if req_body.len() > 0usize || method == "POST" {
+    bytes_append_str(inout wire, "Content-Length: {req_body.len()}\r\n")
+  }
+  var i: USize = 0usize
+  while i < extra_headers.len() {
+    let kv = extra_headers[i]
+    bytes_append_str(inout wire, "{kv.0}: {kv.1}\r\n")
+    i += 1usize
+  }
+  bytes_append_str(inout wire, "\r\n")
+  bytes_append(inout wire, req_body)
+
+  var resp_raw = Bytes.empty()
+  if u.is_https {
+    let cfg = match TlsConfig.with_system_roots(u.host) {
+      .ok(c) { c }
+      .err(e) { fail "TLS roots error: {e.message}" }
+    }
+    var tls = match TlsStream.connect(u.host, u.port, cfg) {
+      .ok(s) { s }
+      .err(e) { fail "TLS connect failed ({u.host}): {e.message}" }
+    }
+    match (inout tls).write_bytes(wire) {
+      .ok(_) {}
+      .err(e) { (inout tls).close(); fail "TLS write failed: {e.message}" }
+    }
+    loop {
+      match (inout tls).read_bytes() {
+        .ok(chunk) {
+          if chunk.len() == 0usize { break }
+          if resp_raw.len() + chunk.len() > MAX_HTTP_BODY_BYTES {
+            (inout tls).close()
+            fail "HTTP response exceeds MAX_HTTP_BODY_BYTES"
+          }
+          bytes_append(inout resp_raw, chunk)
+        }
+        .err(_) { break }
+      }
+    }
+    (inout tls).close()
+  } else {
+    // Plain HTTP supports loopback/IPv4 for local hub & testing
+    let octs = parse_ipv4_host(u.host)?
+    let tcp = match TcpStream.connect_ipv4_timeout(octs.0, octs.1, octs.2, octs.3, u.port, 10000i32) {
+      .ok(s) { s }
+      .err(e) { fail "TCP connect failed ({u.host}:{u.port}): {e.message}" }
+    }
+    var sent: USize = 0usize
+    while sent < wire.len() {
+      let n = match tcp.write_bytes(wire, sent, wire.len() - sent) {
+        .ok(v) { v }
+        .err(e) { tcp.close(); fail "TCP write failed: {e.message}" }
+      }
+      if n == 0usize { tcp.close(); fail "TCP peer closed on write" }
+      sent += n
+    }
+    var buf = Bytes.filled(16384usize, 0u8)
+    loop {
+      let n = match tcp.read_bytes(inout buf, 0usize, 16384usize) {
+        .ok(v) { v }
+        .err(_) { 0usize }
+      }
+      if n == 0usize { break }
+      if resp_raw.len() + n > MAX_HTTP_BODY_BYTES {
+        tcp.close()
+        fail "HTTP response exceeds MAX_HTTP_BODY_BYTES"
+      }
+      bytes_append(inout resp_raw, bytes_slice(buf, 0usize, n))
+    }
+    tcp.close()
+  }
+  parse_binary_http_response(resp_raw)?
+}
+
+fn parse_ipv4_host(host: String) fails String -> (U8, U8, U8, U8) {
+  if host == "localhost" { return (127u8, 0u8, 0u8, 1u8) }
+  let parts = host.split(".")
+  if parts.len() != 4usize { fail "plain HTTP requires localhost or IPv4 address" }
+  var octs: [U8; 4] = [0u8; 4]
+  var i: USize = 0usize
+  while i < 4usize {
+    match parts[i].parse_int() {
+      .some(v) {
+        if v < 0 || v > 255 { fail "invalid IPv4 octet" }
+        octs[i] = to_u8(v)
+      }
+      .none { fail "invalid IPv4 host" }
+    }
+    i += 1usize
+  }
+  (octs[0usize], octs[1usize], octs[2usize], octs[3usize])
+}
+
+fn github_auth_headers(extra_ct: String) io -> List[(String, String)] {
+  var hdrs: List[(String, String)] = List.empty()
+  (inout hdrs).push(("Git-Protocol", "version=2"))
+  if !extra_ct.is_empty() {
+    (inout hdrs).push(("Content-Type", extra_ct))
+  }
+  // Read & scrub PAT from environment so secrets do not linger in env memory
+  let tok_opt = match take_and_scrub("SGIT_GITHUB_TOKEN") {
+    .some(b) { Option.some(b) }
+    .none { take_and_scrub("GITHUB_TOKEN") }
+  }
+  match tok_opt {
+    .some(tok_bytes) {
+      let basic = encode_str("x-access-token:" + tok_bytes.as_string())
+      (inout hdrs).push(("Authorization", "Basic " + basic))
+    }
+    .none {}
+  }
+  hdrs
+}
+
+pub fn github_ls_refs(remote_url: String, ref_prefix: String) io fails String -> List[RemoteRef] {
+  let clean_url = if remote_url.ends_with("/") { remote_url.slice(0usize, remote_url.len() - 1usize) } else { remote_url }
+  var req = Bytes.empty()
+  bytes_append(inout req, pkt_line_str("command=ls-refs\n")?)
+  bytes_append(inout req, pkt_line_str("agent=sweat-vcs/0.1\n")?)
+  bytes_append(inout req, pkt_delim())
+  bytes_append(inout req, pkt_line_str("peel\n")?)
+  if !ref_prefix.is_empty() {
+    bytes_append(inout req, pkt_line_str("ref-prefix {ref_prefix}\n")?)
+  }
+  bytes_append(inout req, pkt_flush())
+
+  let hdrs = github_auth_headers("application/x-git-upload-pack-request")
+  let resp = binary_http_exchange("POST", clean_url + "/git-upload-pack", hdrs, req)?
+  if resp.status != 200 { fail "GitHub ls-refs failed with HTTP {resp.status}" }
+
+  var out: List[RemoteRef] = List.empty()
+  var pos: USize = 0usize
+  while pos + 4usize <= resp.body.len() {
+    let plen = parse_hex4(resp.body, pos)?
+    if plen == 0usize { break }
+    if plen < 4usize || pos + plen > resp.body.len() { break }
+    let line = bytes_slice(resp.body, pos + 4usize, pos + plen).as_string().trim()
+    pos += plen
+    match line.split_once(" ") {
+      .some(pair) {
+        if pair.0.len() == 40usize {
+          let g_oid = git_oid_from_hex(pair.0)?
+          let rname = match pair.1.split_once(" ") { .some(p2) { p2.0 } .none { pair.1 } }
+          (inout out).push(RemoteRef(name: rname, git_oid: g_oid))
+        }
+      }
+      .none {}
+    }
+  }
+  out
+}
+
+pub fn github_fetch_branch(repo_root: String, remote_name: String, remote_url: String, branch: String) io fails String -> Oid {
+  let target_ref = "refs/heads/" + branch
+  let refs = github_ls_refs(remote_url, target_ref)?
+  var want_hex = ""
+  var i: USize = 0usize
+  while i < refs.len() {
+    if refs[i].name == target_ref {
+      want_hex = git_oid_to_hex(refs[i].git_oid)
+      break
+    }
+    i += 1usize
+  }
+  if want_hex.is_empty() { fail "remote branch not found: {target_ref}" }
+
+  let clean_url = if remote_url.ends_with("/") { remote_url.slice(0usize, remote_url.len() - 1usize) } else { remote_url }
+  var req = Bytes.empty()
+  bytes_append(inout req, pkt_line_str("command=fetch\n")?)
+  bytes_append(inout req, pkt_line_str("agent=sweat-vcs/0.1\n")?)
+  bytes_append(inout req, pkt_delim())
+  bytes_append(inout req, pkt_line_str("ofs-delta\n")?)
+  bytes_append(inout req, pkt_line_str("want {want_hex}\n")?)
+  bytes_append(inout req, pkt_line_str("done\n")?)
+  bytes_append(inout req, pkt_flush())
+
+  let hdrs = github_auth_headers("application/x-git-upload-pack-request")
+  let resp = binary_http_exchange("POST", clean_url + "/git-upload-pack", hdrs, req)?
+  if resp.status != 200 { fail "GitHub fetch failed with HTTP {resp.status}" }
+
+  // Demux Git Smart HTTP v2 packfile sideband (band 1 = raw pack bytes)
+  var pack = Bytes.empty()
+  var in_pack = false
+  var pos: USize = 0usize
+  while pos + 4usize <= resp.body.len() {
+    let plen = parse_hex4(resp.body, pos)?
+    if plen == 0usize {
+      pos += 4usize
+      if in_pack { break }
+      continue
+    }
+    if plen == 1usize { pos += 4usize; continue }
+    if plen < 4usize || pos + plen > resp.body.len() { break }
+    let slice = bytes_slice(resp.body, pos + 4usize, pos + plen)
+    pos += plen
+    if !in_pack {
+      if slice.as_string().trim() == "packfile" {
+        in_pack = true
+      }
+    } else if slice.len() > 1usize {
+      let band = slice[0usize]
+      if band == 1u8 {
+        bytes_append(inout pack, bytes_slice(slice, 1usize, slice.len()))
+      } else if band == 3u8 {
+        fail "GitHub remote error: " + bytes_slice(slice, 1usize, slice.len()).as_string()
+      }
+    }
+  }
+  if pack.len() < 32usize { fail "GitHub fetch returned empty packfile" }
+  import_git_pack_into_repo(repo_root, pack, remote_name, branch, want_hex)?
+}
+
+pub fn github_push_branch(
+  repo_root: String,
+  remote_name: String,
+  remote_url: String,
+  branch: String,
+  ref local_oid: Oid
+) io fails String -> GitOid {
+  let target_ref = "refs/heads/" + branch
+  let remote_refs = github_ls_refs(remote_url, target_ref)?
+  var old_git_hex = "0000000000000000000000000000000000000000"
+  var i: USize = 0usize
+  while i < remote_refs.len() {
+    if remote_refs[i].name == target_ref {
+      old_git_hex = git_oid_to_hex(remote_refs[i].git_oid)
+      break
+    }
+    i += 1usize
+  }
+  let (new_git_oid, pack) = export_commit_to_git_pack(repo_root, local_oid)?
+  let new_git_hex = git_oid_to_hex(new_git_oid)
+  if old_git_hex == new_git_hex { return new_git_oid }
+
+  let clean_url = if remote_url.ends_with("/") { remote_url.slice(0usize, remote_url.len() - 1usize) } else { remote_url }
+  var body = Bytes.with_capacity(256usize + pack.len())
+  var cmd = Bytes.empty()
+  bytes_append_str(inout cmd, "{old_git_hex} {new_git_hex} {target_ref}")
+  (inout cmd).push(0u8)
+  bytes_append_str(inout cmd, "report-status side-band-64k agent=sweat-vcs/0.1\n")
+  bytes_append(inout body, pkt_line_encode(cmd)?)
+  bytes_append(inout body, pkt_flush())
+  bytes_append(inout body, pack)
+
+  let hdrs = github_auth_headers("application/x-git-receive-pack-request")
+  let resp = binary_http_exchange("POST", clean_url + "/git-receive-pack", hdrs, body)?
+  if resp.status != 200 { fail "GitHub push failed with HTTP {resp.status}" }
+  let _ = emit_cortex_event(
+    repo_root, remote_name, "github-bridge", "vcs.github_sync",
+    "Pushed {branch} to GitHub {remote_name}",
+    "git_sha1={new_git_hex} b3=" + oid_short(local_oid),
+    "Canonical", oid_to_hex(local_oid)
+  )?
+  new_git_oid
+}
+
+// =========================================================================
+// Offline Sync Queue (.sgit/sync_queue/) — Zero-Friction Offline Mode
+// =========================================================================
+
+pub struct QueuedSync {
+  pub id: String
+  pub remote_name: String
+  pub remote_url: String
+  pub ref_name: String
+  pub commit_oid: Oid
+  pub created_ms: U64
+}
+
+fn sync_queue_dir(repo_root: String) -> String {
+  join(repo_sgit_dir(repo_root), "sync_queue")
+}
+
+pub fn queue_offline_push(
+  repo_root: String,
+  remote_name: String,
+  remote_url: String,
+  ref_name: String,
+  ref commit_oid: Oid
+) io fails String -> String {
+  validate_ref_name(ref_name)?
+  let dir = sync_queue_dir(repo_root)
+  ensure_dir(dir)?
+  let ts = now_unix_ms()
+  let id = "q-{ts}-" + oid_short(commit_oid)
+  let body = "{remote_name}\n{remote_url}\n{ref_name}\n" + oid_to_hex(commit_oid) + "\n{ts}\n"
+  write_atomic_checked(join(dir, id + ".sync"), body.as_bytes())?
+  id
+}
+
+pub fn list_offline_queue(repo_root: String) io fails String -> List[QueuedSync] {
+  let dir = sync_queue_dir(repo_root)
+  if !exists(dir) { return List.empty() }
+  let files = list_dir_entries(dir)?
+  var out: List[QueuedSync] = List.empty()
+  var i: USize = 0usize
+  while i < files.len() {
+    let nm = files[i]
+    if nm.ends_with(".sync") {
+      let raw = read_file_bytes_bounded(join(dir, nm), 16384usize)?
+      let ls = raw.as_string().split("\n")
+      if ls.len() >= 5usize {
+        let oid = oid_from_hex(ls[3usize].trim())?
+        let ts = match ls[4usize].trim().parse_int() { .some(v) { to_u64(v) } .none { 0u64 } }
+        (inout out).push(QueuedSync(
+          id: nm.slice(0usize, nm.len() - 5usize),
+          remote_name: ls[0usize].trim(),
+          remote_url: ls[1usize].trim(),
+          ref_name: ls[2usize].trim(),
+          commit_oid: oid,
+          created_ms: ts
+        ))
+      }
+    }
+    i += 1usize
+  }
+  out
+}
+
+pub fn remove_offline_queue_item(repo_root: String, id: String) io -> Unit {
+  let _ = remove_file(join(sync_queue_dir(repo_root), id + ".sync"))
+}
+
+test "pure-sweat Git Packfile v2 round-trip, delta apply, and lossless Sweat <-> Git export/import" {
+  use std.os (TempDir)
+  use sweat_vcs.workspace (init_repo, stage_paths, commit_staged)
+  let tmp1 = match TempDir.new("sgit-git1-") { .ok(d) { d } .err(_) { assert(false); return } }
+  let tmp2 = match TempDir.new("sgit-git2-") { .ok(d) { d } .err(_) { assert(false); return } }
+  let r1 = tmp1.path()
+  let r2 = tmp2.path()
+
+  init_repo(r1, "main") else { assert(false); return }
+  write_atomic_checked(join(r1, "hello.swt"), b"module hello\nfn main() -> Int { 42 }\n") else { assert(false); return }
+  let _ = stage_paths(r1, List.empty(), true) else { assert(false); return }
+  let c1 = commit_staged(r1, "feat: add hello", "Rob <rob@tase.tech>", "", false) else { assert(false); return }
+
+  // Export Sweat repo -> pure Git Packfile v2
+  let (git_tip, pack) = export_commit_to_git_pack(r1, c1) else { assert(false); return }
+  assert(pack.len() >= 32usize)
+  assert(pack[0usize] == 80u8 && pack[1usize] == 65u8)  // "PA..."
+
+  // Import Git Packfile v2 into a brand new offline Sweat repo!
+  init_repo(r2, "main") else { assert(false); return }
+  let imported = import_git_pack_into_repo(r2, pack, "origin", "main", git_oid_to_hex(git_tip)) else { assert(false); return }
+  let ic = read_commit(r2, imported) else { assert(false); return }
+  assert(ic.message.contains("feat: add hello"))
+  let flat = flatten_tree(r2, ic.tree) else { assert(false); return }
+  assert(flat.len() == 1usize)
+  assert(flat[0usize].path == "hello.swt")
+  let got_blob = read_blob(r2, flat[0usize].oid) else { assert(false); return }
+  assert(got_blob.as_string().contains("42"))
+
+  // Verify Git delta engine directly (copy + literal insert)
+  let base = b"hello world from sweat"
+  // Delta: src_len=22, dst_len=27, copy(off=0,len=12)="hello world ", insert(9)="to taseos", copy(off=16,len=6)=" sweat"
+  var delta = Bytes.empty()
+  (inout delta).push(22u8)
+  (inout delta).push(27u8)
+  (inout delta).push(0x90u8)  // copy: off=0, size byte follows
+  (inout delta).push(12u8)
+  (inout delta).push(9u8)     // insert 9 bytes
+  (inout delta).extend("to taseos")
+  (inout delta).push(0x91u8)  // copy: off byte + size byte
+  (inout delta).push(16u8)
+  (inout delta).push(6u8)
+  let patched = apply_git_delta(base, delta) else { assert(false); return }
+  assert(patched.as_string() == "hello world to taseos sweat")
+}

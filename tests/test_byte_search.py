@@ -617,17 +617,22 @@ def check_asm(exe, simd):
         match = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)",
                           asm.stdout, re.M | re.S)
         assert match, name
-        for insn, eligible in (("pcmpeqb", searches + counts), ("pmovmskb", searches),
-                               ("bsf", searches), ("psadbw", counts)):
+        for insn, eligible in (("pcmpeqb", searches + counts), ("bsf", searches)):
             assert (insn in match[1]) == (simd and name in eligible), (name, simd, match[1])
+        has_count_vec = ("psadbw" in match[1] and "paddq" in match[1]) or ("pmovmskb" in match[1] and "popcnt" in match[1])
+        assert has_count_vec == (simd and name in counts), (name, simd, match[1])
+        if simd and name in searches:
+            assert "pmovmskb" in match[1], (name, match[1])
+        elif not (simd and name in counts):
+            assert "pmovmskb" not in match[1], (name, simd, match[1])
         if simd and name in ("pair", "string_pair", "find_pair", "quant_pair", "quant_pair_all", "idx_pair"):
             assert match[1].count("pcmpeqb") == 2 and "pand" in match[1], match[1]
         if simd and name in ("skip_pair", "quant_pair_ne"):
             assert match[1].count("pcmpeqb") == 2 and "por" in match[1] and "$0xffff," in match[1], match[1]
         if simd and name == "high_count":
-            assert "movdqu" in match[1] and "paddq" in match[1] and "imul" in match[1], match[1]
+            assert "movdqu" in match[1] and ("paddq" in match[1] or "popcnt" in match[1]) and "imul" in match[1], match[1]
         elif simd and name in counts:
-            assert match[1].count("movdqu") >= 2 and "paddq" in match[1], match[1]
+            assert match[1].count("movdqu") >= 2 and ("paddq" in match[1] or "popcnt" in match[1]), match[1]
             if name in ("rises", "falls", "at_least", "at_most"):
                 assert ("pminub" if name in ("falls", "at_least") else "pmaxub") in match[1], match[1]
             if name in ("runs", "rises", "at_least", "weighted"):

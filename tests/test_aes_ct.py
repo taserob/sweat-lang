@@ -155,16 +155,16 @@ def static_audit():
 
     pqc_aes = extract_fn_block(pqc_src, "fn aes_sbox_bp(", "fn aes256_enc_block(")
     pqc_128 = extract_fn_block(pqc_sig, "fn aes128_expand_key(", "pub fn aes128_encrypt_block(")
-    quic_aes = extract_fn_block(proto_src, "fn q_aes_sbox_bp(", "pub struct QuicKeys {")
+    quic_hp = extract_fn_block(proto_src, "pub fn header_protect_mask(", "fn q_validate_keys(")
 
     check("637c777b" not in pqc_src, "std.pqc has no hex S-box lookup table")
     check("aes_hex_nib" not in pqc_src, "std.pqc removed aes_hex_nib")
     check("let rcon:" not in pqc_aes and "let rcon:" not in pqc_128,
           "std.pqc key expansion has no rcon lookup array")
     check("let tbl: [U8; 256]" not in proto_src, "std.quic has no 256-byte S-box lookup table")
-    check("let rcon:" not in quic_aes, "std.quic key expansion has no rcon lookup array")
-    q_xtime_body = extract_fn_block(quic_aes, "fn q_xtime(", "fn q_aes128_ecb_block(")
-    check("if " not in q_xtime_body, "std.quic q_xtime is branchless", q_xtime_body)
+    check("let rcon:" not in proto_src, "std.quic has no rcon lookup array")
+    check("fn q_aes128_ecb_block(" not in proto_src and "aes128_encrypt_block(" in quic_hp,
+          "std.quic header_protect_mask delegates to constant-time std.pqc.aes128_encrypt_block")
     aes_xtime_body = extract_fn_block(pqc_aes, "fn aes_xtime(", "fn aes256_expand_key(")
     check("if " not in aes_xtime_body, "std.pqc aes_xtime is branchless", aes_xtime_body)
     sbox_bp_body = extract_fn_block(pqc_aes, "fn aes_sbox_bp(", "fn aes_sbox(")
@@ -177,9 +177,7 @@ def static_audit():
 
 def build_sbox_test_source():
     pqc_src = (ROOT / "compiler/src/stdlib_src.swt").read_text()
-    proto_src = (ROOT / "compiler/src/stdlib_proto.swt").read_text()
     pqc_helpers = extract_fn_block(pqc_src, "fn aes_sbox_bp(", "fn aes256_expand_key(")
-    quic_helpers = extract_fn_block(proto_src, "fn q_aes_sbox_bp(", "fn q_aes128_ecb_block(")
 
     fips_hex = "".join(f"{py_sbox(i):02x}" for i in range(256))
     xtime_hex = "".join(f"{(((i << 1) & 0xFF) ^ (0x1B if (i & 0x80) else 0)):02x}" for i in range(256))
@@ -212,10 +210,8 @@ use std.quic (QuicKeys, header_protect_mask, QuicError)
 
 {pqc_helpers}
 
-{quic_helpers}
-
 fn test_kat_all() fails CryptoError -> Unit {{
-  /* 1. Exhaustive 256/256 S-box & xtime verification for std.pqc AND std.quic */
+  /* 1. Exhaustive 256/256 S-box & xtime verification for std.pqc (shared with std.quic) */
   let fips_sbox = bytes_from_hex("{fips_hex}")
   let ref_xtime = bytes_from_hex("{xtime_hex}")
   assert fips_sbox.len() == 256usize
@@ -223,9 +219,7 @@ fn test_kat_all() fails CryptoError -> Unit {{
   while x < 256usize {{
     let b = to_u8(x)
     assert aes_sbox(b) == fips_sbox[x]
-    assert q_aes_sbox(b) == fips_sbox[x]
     assert aes_xtime(b) == ref_xtime[x]
-    assert q_xtime(b) == ref_xtime[x]
     x += 1usize
   }}
 
@@ -233,21 +227,17 @@ fn test_kat_all() fails CryptoError -> Unit {{
   var blk: USize = 0usize
   while blk < 16usize {{
     var s1: [U8; 16] = [0u8; 16]
-    var s2: [U8; 16] = [0u8; 16]
     var j: USize = 0usize
     while j < 16usize {{
       let v = to_u8(blk * 16usize + j)
       s1[j] = v
-      s2[j] = v
       j += 1usize
     }}
     aes_sub_bytes_ct(inout s1)
-    q_aes_sub_bytes_ct(inout s2)
     j = 0usize
     while j < 16usize {{
       let exp = fips_sbox[blk * 16usize + j]
       assert s1[j] == exp
-      assert s2[j] == exp
       j += 1usize
     }}
     blk += 1usize

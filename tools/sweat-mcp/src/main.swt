@@ -1,14 +1,16 @@
 module sweat_mcp.main
 
 use std.env (current_exe, var_opt)
-use std.fs (is_dir, is_file, read_bounded)
+use std.fs (is_dir, is_file, metadata, read_bounded)
+@cfg(target_os = "linux")
+use std.fs (File, OpenFlags)
 use std.io (BufReader, BufWriter, eprintln)
 use std.json (JsonDoc, parse_unique_bounded, J_NULL, J_OBJ, J_ARR, J_BOOL)
 use std.path (dirname, join)
 use std.proc (exit, ignore_sigpipe)
-use std.rt (to_usize)
+use std.rt (to_usize, zeroed_bytes)
 use std.unicode (is_valid_utf8)
-use sweat_mcp.dictionary (handle)
+use sweat_mcp.dictionary (SearchIndex, extract_dictionary_version, handle, handle_raw, search_with_index)
 use sweat_mcp.live (live)
 use sweat_mcp.onboarding (Preflight, onboarding)
 use sweat_mcp.process (compiler, run)
@@ -34,13 +36,107 @@ Execution requires SWEAT_MCP_EXEC=1. Use SWEAT_MCP_READ_ONLY=1 for inspection.
 struct Server {
   catalog: Catalog
   docs: String
+  source: String
   bin: String
   exe: String
   dictionary: JsonDoc
+  dict_loaded: Bool
+  search_index: SearchIndex
+  oneshot: Bool
   raw: String
+  raw_loaded: Bool
   primer: String
+  primer_loaded: Bool
   architecture: String
+  architecture_loaded: Bool
   version: String
+}
+
+impl Server {
+  fn ensure_primer(inout self) io -> Unit {
+    if self.primer_loaded { return }
+    self.primer = read_bounded(join(self.docs,"agent/llms.txt"),8388608usize) else ""
+    self.primer_loaded = true
+  }
+
+  fn ensure_architecture(inout self) io -> Unit {
+    if self.architecture_loaded { return }
+    self.architecture = read_bounded(join(self.docs,"agent/architecture.md"),8388608usize) else ""
+    self.architecture_loaded = true
+  }
+
+  fn ensure_raw(inout self) io fails String -> Unit {
+    if self.raw_loaded { return }
+    self.raw = read_bounded(self.source,8388608usize) else { fail "cannot read dictionary" }
+    self.raw_loaded = true
+  }
+
+  fn ensure_dictionary(inout self) io fails String -> Unit {
+    if self.dict_loaded { return }
+    (inout self).ensure_raw()?
+    self.dictionary = parse_unique_bounded(self.raw,262144usize)?
+    self.dict_loaded = true
+    // Release the raw JSON text once parsed when it can be re-read on demand
+    // for resources/read (sweat://dictionary/json), keeping Peak RSS low.
+    if is_file(self.source) {
+      self.raw = ""
+      self.raw_loaded = false
+    }
+  }
+
+  fn ensure_search_index(inout self) io fails String -> Unit {
+    (inout self).ensure_dictionary()?
+    if !self.search_index.built {
+      self.search_index = SearchIndex.build(self.dictionary)
+    }
+  }
+
+  fn has_primer(ref self) io -> Bool {
+    if self.primer_loaded { return !self.primer.is_empty() }
+    has_nonempty_doc(join(self.docs,"agent/llms.txt"))
+  }
+
+  fn has_architecture(ref self) io -> Bool {
+    if self.architecture_loaded { return !self.architecture.is_empty() }
+    has_nonempty_doc(join(self.docs,"agent/architecture.md"))
+  }
+}
+
+fn has_nonempty_doc(path: String) io -> Bool {
+  let meta = metadata(path) else { return false }
+  (meta.mode & 61440u32) == 32768u32 && meta.size > 0u64 && meta.size <= 8388608u64
+}
+
+@cfg(target_os = "linux")
+fn read_prefix(path: String, max_bytes: USize) io -> Option[String] {
+  var flags = OpenFlags.read_only()
+  flags.resolve_beneath = false
+  flags.no_follow = false
+  var f = File.open(path, flags) else { return Option.none }
+  var buf = zeroed_bytes(max_bytes)
+  let n = (inout f).pread_at(0u64, inout buf, 0usize, max_bytes) else {
+    let _ = (inout f).close()
+    return Option.none
+  }
+  let _ = (inout f).close()
+  if n == 0usize { return Option.none }
+  var end = n
+  for _ in 0..4 {
+    if buf.is_valid_utf8_range(0usize, end) {
+      let slice = if end == max_bytes { buf } else { buf.copy_range(0usize, end) }
+      return Option.some(String.from_bytes(slice))
+    }
+    if end == 0usize { break }
+    end -= 1usize
+  }
+  Option.none
+}
+
+@cfg(not(target_os = "linux"))
+fn read_prefix(path: String, max_bytes: USize) io -> Option[String] {
+  let _ = path
+  let _ = max_bytes
+  Option.none
 }
 
 fn string(ref doc: JsonDoc, key: String) -> String {
@@ -70,7 +166,7 @@ fn executable_path() io fails String -> String {
   path
 }
 
-fn startup() io fails String -> Server {
+fn startup(oneshot_tool: String) io fails String -> Server {
   let bin = dirname(executable_path()?)
   let env_docs = (var_opt("SWEAT_DOCS_DIR") else "").trim()
   var docs = if !env_docs.is_empty() && is_dir(env_docs) { env_docs } else { join(dirname(bin),"docs") }
@@ -87,9 +183,35 @@ fn startup() io fails String -> Server {
     }
   }
   var raw = ""
+  var raw_loaded = false
+  var dict_loaded = false
+  var dictionary = JsonDoc.empty_object()
+  var version = ""
   if is_file(source) {
-    let data = read_bounded(source,8388608usize) else { fail "cannot read dictionary" }
-    raw = data
+    let meta = metadata(source) else { fail "cannot read dictionary" }
+    if meta.size > 8388608u64 { fail "cannot read dictionary" }
+    var fast_ok = false
+    match read_prefix(source, 4096usize) {
+      .some(prefix) {
+        match extract_dictionary_version(prefix) {
+          .some(ver) {
+            version = ver
+            fast_ok = true
+          }
+          .none {}
+        }
+      }
+      .none {}
+    }
+    if !fast_ok {
+      raw = read_bounded(source,8388608usize) else { fail "cannot read dictionary" }
+      raw_loaded = true
+      dictionary = parse_unique_bounded(raw,262144usize)?
+      dict_loaded = true
+      let lang = dictionary.obj_get(dictionary.root,"language") else { fail "missing dictionary language" }
+      let node = dictionary.obj_get(lang,"version") else { fail "missing language version" }
+      version = dictionary.as_str(node) else { fail "invalid language version" }
+    }
   } else {
     let remedy = "Keep the SDK docs/ directory beside bin/ or set SWEAT_DOCS_DIR to the docs directory."
     if !is_file(generator) { fail "Missing agent/dictionary.json. " + remedy }
@@ -98,16 +220,28 @@ fn startup() io fails String -> Server {
     let output = run(generator,args,8388608usize,dirname(bin))?
     if !output.success { fail "Cannot generate missing dictionary. " + remedy + "\n" + output.stderr }
     raw = output.stdout
+    raw_loaded = true
+    match extract_dictionary_version(raw) {
+      .some(ver) { version = ver }
+      .none {
+        dictionary = parse_unique_bounded(raw,262144usize)?
+        dict_loaded = true
+        let lang = dictionary.obj_get(dictionary.root,"language") else { fail "missing dictionary language" }
+        let node = dictionary.obj_get(lang,"version") else { fail "missing language version" }
+        version = dictionary.as_str(node) else { fail "invalid language version" }
+      }
+    }
   }
-  let dictionary = parse_unique_bounded(raw,262144usize)?
-  let lang = dictionary.obj_get(dictionary.root,"language") else { fail "missing dictionary language" }
-  let node = dictionary.obj_get(lang,"version") else { fail "missing language version" }
-  let version = dictionary.as_str(node) else { fail "invalid language version" }
-  let primer = read_bounded(join(docs,"agent/llms.txt"),8388608usize) else ""
-  let architecture = read_bounded(join(docs,"agent/architecture.md"),8388608usize) else ""
   let exe = compiler(bin)
-  Server(catalog: Catalog.new(), docs: docs, bin: bin, exe: exe, dictionary: dictionary,
-    raw: raw, primer: primer, architecture: architecture, version: version)
+  let only = if oneshot_tool.is_empty() || oneshot_tool == "sweat_onboarding" { "" } else { oneshot_tool }
+  let need_allowed = oneshot_tool != "sweat_onboarding"
+  Server(catalog: Catalog.new_for(only, need_allowed), docs: docs, source: source, bin: bin, exe: exe,
+    dictionary: dictionary, dict_loaded: dict_loaded, search_index: SearchIndex.empty(),
+    oneshot: !oneshot_tool.is_empty(),
+    raw: raw, raw_loaded: raw_loaded,
+    primer: "", primer_loaded: false,
+    architecture: "", architecture_loaded: false,
+    version: version)
 }
 
 fn error_reply(id: String, code: Int, message: String) -> String {
@@ -118,30 +252,35 @@ fn ok(id: String, result: String) -> String {
   "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}"
 }
 
-fn read_resource(ref server: Server, id: String, uri: String) io -> String {
+fn read_resource(inout server: Server, id: String, uri: String) io -> String {
   var mime = "text/markdown"
   var body = ""
   if uri == "sweat://guide/llms" {
+    (inout server).ensure_primer()
     body = server.primer
   } else if uri == "sweat://guide/full" {
     body = read_bounded(join(server.docs,"agent/llms-full.txt"),8388608usize) else ""
   } else if uri == "sweat://dictionary/json" {
-    body = server.raw
+    match (inout server).ensure_raw() {
+      .ok(_) { body = server.raw }
+      .err(_) { body = "" }
+    }
     mime = "application/json"
   } else if uri == "sweat://spec/grammar" {
     body = read_bounded(join(server.docs,"grammar.lark"),8388608usize) else ""
     mime = "text/plain"
   } else if uri == "sweat://architecture/bits" {
+    (inout server).ensure_architecture()
     body = server.architecture
   } else { return error_reply(id,-32602,"Unknown resource URI: " + uri) }
   if body.is_empty() { return error_reply(id,-32603,"Cannot read resource: " + uri) }
   ok(id,"{\"contents\":[{\"uri\":" + uri.json_quote() + ",\"mimeType\":" + mime.json_quote() + ",\"text\":" + body.json_quote() + "}]}")
 }
 
-fn tool(ref server: Server, name: String, command: String, ref args: JsonDoc) io fails String -> String {
+fn tool(inout server: Server, name: String, command: String, ref args: JsonDoc) io fails String -> String {
   if name == "sweat_onboarding" {
     let ctx = Preflight(version: server.version, bin: server.bin, exe: server.exe,
-      primer: !server.primer.is_empty(), architecture: !server.architecture.is_empty(),
+      primer: server.has_primer(), architecture: server.has_architecture(),
       full_reference: is_file(join(server.docs,"agent/llms-full.txt")),
       grammar: is_file(join(server.docs,"grammar.lark")),
       routes: server.catalog.command)
@@ -149,11 +288,43 @@ fn tool(ref server: Server, name: String, command: String, ref args: JsonDoc) io
   }
   if command == "sdk:help" {
     let target = string(args, "name")
-    if target.starts_with("sweat_") { return server.catalog.definition(target)? }
+    if target.starts_with("sweat_") { return (inout server.catalog).definition(target)? }
     if target == "sweat-mcp" { return USAGE }
   }
   if command.starts_with("sdk:") { return sdk(server.bin,server.exe,command,args)? }
   if !command.is_empty() { return live(server.exe,command,args)? }
+  if name == "sweat_guide" {
+    let topic = string(args, "topic").trim().to_lower()
+    if topic.is_empty() || topic == "overview" || topic == "llms" {
+      (inout server).ensure_primer()
+      return handle(name,args,server.dictionary,server.primer,server.architecture)?
+    } else if topic == "architecture" {
+      (inout server).ensure_architecture()
+      return handle(name,args,server.dictionary,server.primer,server.architecture)?
+    }
+  }
+  if !server.dict_loaded && server.oneshot {
+    (inout server).ensure_raw()?
+    match handle_raw(name, args, server.raw) {
+      .ok(maybe) {
+        match maybe {
+          .some(text) { return text }
+          .none {}
+        }
+      }
+      .err(message) {
+        if name == "sweat_explain" && !server.exe.is_empty() {
+          return live(server.exe,"explain",args)?
+        }
+        fail message
+      }
+    }
+  }
+  if name == "sweat_search" && !server.oneshot {
+    (inout server).ensure_search_index()?
+    return search_with_index(server.dictionary, server.search_index, args)?
+  }
+  (inout server).ensure_dictionary()?
   match handle(name,args,server.dictionary,server.primer,server.architecture) {
     .ok(text) { text }
     .err(message) {
@@ -181,7 +352,7 @@ struct Outcome {
   text: String
 }
 
-fn call_tool(ref server: Server, name: String, ref args: JsonDoc) io -> Outcome {
+fn call_tool(inout server: Server, name: String, ref args: JsonDoc) io -> Outcome {
   let command = server.catalog.command.get(name) else {
     return Outcome(code: -32601, failed: true, text: "Unknown tool: " + name)
   }
@@ -189,13 +360,13 @@ fn call_tool(ref server: Server, name: String, ref args: JsonDoc) io -> Outcome 
     .err(message) { return Outcome(code: -32602, failed: true, text: message) }
     .ok(_) {}
   }
-  match tool(server,name,command,args) {
+  match tool(inout server,name,command,args) {
     .ok(text) { Outcome(code: 0, failed: false, text: text) }
     .err(message) { Outcome(code: 0, failed: true, text: message) }
   }
 }
 
-fn dispatch(ref server: Server, ref doc: JsonDoc) io -> String {
+fn dispatch(inout server: Server, ref doc: JsonDoc) io -> String {
   if doc.nodes[to_usize(doc.root)].kind != J_OBJ {
     return error_reply("null",-32700,"JSON-RPC message must be an object")
   }
@@ -213,19 +384,19 @@ fn dispatch(ref server: Server, ref doc: JsonDoc) io -> String {
   }
   if method == "ping" { return ok(id,"{}") }
   if method == "resources/list" { return ok(id,"{\"resources\":" + resources() + "}") }
-  if method == "resources/read" { return read_resource(server,id,string(params,"uri")) }
-  if method == "tools/list" { return ok(id,"{\"tools\":" + server.catalog.tools() + "}") }
+  if method == "resources/read" { return read_resource(inout server,id,string(params,"uri")) }
+  if method == "tools/list" { return ok(id,"{\"tools\":" + (inout server.catalog).tools() + "}") }
   if method != "tools/call" { return error_reply(id,-32601,"Method not found: " + method) }
   let name = string(params,"name")
   let args = object(params,"arguments",false) else { return error_reply(id,-32602,"Tool arguments must be a JSON object") }
-  let result = call_tool(server,name,args)
+  let result = call_tool(inout server,name,args)
   if result.code != 0 { return error_reply(id,result.code,result.text) }
   ok(id,"{\"content\":[{\"type\":\"text\",\"text\":" + result.text.json_quote() + "}],\"isError\":" + String.from_bool(result.failed) + "}")
 }
 
-fn request(ref server: Server, raw: String) io -> String {
+fn request(inout server: Server, raw: String) io -> String {
   match parse_unique_bounded(raw,REQUEST_NODES) {
-    .ok(doc) { dispatch(server,doc) }
+    .ok(doc) { dispatch(inout server,doc) }
     .err(message) { error_reply("null",-32700,"Parse error: " + message) }
   }
 }
@@ -265,7 +436,7 @@ fn call_args(value: String) io -> JsonDoc {
 
 fn main() io -> Unit {
   let _ = ignore_sigpipe()
-  var out = BufWriter.new(1)
+  var out = BufWriter.with_capacity(1, 16384usize)
   let argv = std.env.args()
   var name = ""
   var value = "{}"
@@ -289,13 +460,13 @@ fn main() io -> Unit {
     if argv.len() > start + 1usize { stop(2i32,"too many arguments\n" + USAGE) }
     if argv.len() > start { value = argv[start] }
   }
-  let server = match startup() {
+  var server = match startup(name) {
     .ok(value) { value }
     .err(message) { stop(1i32,message) }
   }
   if !name.is_empty() {
     let args = call_args(value)
-    let result = call_tool(server,name,args)
+    let result = call_tool(inout server,name,args)
     if result.code != 0 { stop(2i32,result.text) }
     print_result(inout out,result.text)
     if result.failed { exit(1i32) }
@@ -307,7 +478,7 @@ fn main() io -> Unit {
     let response = match (inout input).next() {
       .ok(message) {
         let raw = message else { break }
-        request(server,raw)
+        request(inout server,raw)
       }
       .err(message) {
         // Unknown/invalid Content-Length: reply, then stop rather

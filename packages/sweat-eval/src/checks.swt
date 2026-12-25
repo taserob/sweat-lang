@@ -1,0 +1,1735 @@
+module sweat_eval.checks
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+// 35 Deterministic Checks: Command & Process (10), Files & Directories (8),
+// Structured Data (5), HTTP & Network (3), Snapshots & Visual Diffs (2),
+// and Sweat-Native Quality Gates (7). Zero shell injection; 100% safe Sweat.
+
+use std.env (current_dir, var_opt)
+@cfg(target_os = "linux")
+use std.fs (
+  File, OpenFlags, atomic_write, atomic_write_bytes, exists, file_size, is_dir,
+  is_file, mkdir_all, read_bounded, read_dir_no_follow, remove_file
+)
+@cfg(not(target_os = "linux"))
+use std.fs (
+  atomic_write, atomic_write_bytes, exists, file_size, is_dir, is_file,
+  mkdir_all, read_bounded, read_dir, remove_file
+)
+use std.http (http_get, http_request)
+use std.image (ImageLimits, png_decode_with_limits)
+use std.json (J_ARR, J_BOOL, J_INT, J_NULL, J_NUMBER, J_OBJ, J_STR, JsonDoc, parse_unique_bounded)
+use std.path (dirname, is_abs, join)
+use std.pqc (Blake3Hasher, blake3_256, bytes_to_hex)
+use std.proc (Command, pid)
+use std.regex (Regex)
+use std.rt (to_int, to_u64, to_usize)
+use std.time (monotonic_ms, monotonic_ns, sleep_ms)
+use std.toml (parse_with_limits)
+use sweat_eval.spec (CheckSpec)
+
+/// Maximum bytes read from any single file during check evaluation (32 MiB).
+pub const MAX_CHECK_FILE_BYTES: USize = 33554432usize
+/// Maximum stdout/stderr bytes captured per subprocess invocation (4 MiB).
+pub const MAX_CHECK_OUTPUT_BYTES: USize = 4194304usize
+/// Maximum JSON AST nodes accepted while validating JSON check inputs.
+pub const MAX_CHECK_JSON_NODES: USize = 131072usize
+
+// =========================================================================
+// Cross-OS Safe File & Subprocess Helpers
+// =========================================================================
+
+@cfg(target_os = "linux")
+fn enable_search_path(inout cmd: Command) -> Unit {
+  (inout cmd).search_path(true)
+}
+
+@cfg(not(target_os = "linux"))
+fn enable_search_path(inout _cmd: Command) -> Unit {}
+
+/// Reads up to `max_bytes` raw binary bytes from `path` safely across platforms.
+@cfg(target_os = "linux")
+pub fn read_file_bytes_bounded(path: String, max_bytes: USize) io fails String -> Bytes {
+  var flags = OpenFlags.read_only()
+  flags.resolve_beneath = false
+  flags.no_follow = false
+  var f = match File.open(path, flags) {
+    .ok(v) { v }
+    .err(e) { fail "open failed ({path}): {e.message}" }
+  }
+  let stamp = match f.file_stamp() {
+    .ok(st) { st }
+    .err(e) { fail "stat failed ({path}): {e.message}" }
+  }
+  let sz = to_usize(stamp.size)
+  if sz > max_bytes {
+    fail "file exceeds size limit ({path}): {sz} > {max_bytes}"
+  }
+  if sz == 0usize {
+    return Bytes.empty()
+  }
+  var out = Bytes.filled(sz, 0u8)
+  var got: USize = 0usize
+  while got < sz {
+    let n = match (inout f).pread_at(to_u64(got), inout out, got, sz - got) {
+      .ok(v) { v }
+      .err(e) { fail "read failed ({path}): {e.message}" }
+    }
+    if n == 0usize { break }
+    got += n
+  }
+  if got < sz {
+    (inout out).truncate(got)
+  }
+  out
+}
+
+/// Reads up to `max_bytes` raw bytes from `path` on non-Linux hosts.
+@cfg(not(target_os = "linux"))
+pub fn read_file_bytes_bounded(path: String, max_bytes: USize) io fails String -> Bytes {
+  let s = match read_bounded(path, max_bytes) {
+    .ok(v) { v }
+    .err(e) { fail "read failed ({path}): {e.message}" }
+  }
+  s.as_bytes()
+}
+
+@cfg(target_os = "linux")
+fn list_dir_safe(path: String) io fails String -> List[String] {
+  match read_dir_no_follow(path) {
+    .ok(xs) { xs }
+    .err(e) { fail "read_dir failed ({path}): {e.message}" }
+  }
+}
+
+@cfg(not(target_os = "linux"))
+fn list_dir_safe(path: String) io fails String -> List[String] {
+  match read_dir(path) {
+    .ok(xs) { xs }
+    .err(e) { fail "read_dir failed ({path}): {e.message}" }
+  }
+}
+
+/// Resolves relative path `p` against `cwd`, leaving absolute paths unchanged.
+pub fn resolve_path_in_cwd(cwd: String, p: String) -> String {
+  if p.is_empty() || cwd.is_empty() || is_abs(p) { return p }
+  join(cwd, p)
+}
+
+/// Resolves the Sweat compiler binary from `SWEAT_BIN`, `./build/sweat-stage2`, or `sweat`.
+pub fn resolve_sweat_bin() io -> String {
+  match var_opt("SWEAT_BIN") {
+    .some(v) { if !v.trim().is_empty() { return v.trim() } }
+    .none {}
+  }
+  let cwd = match current_dir() {
+    .ok(d) { d }
+    .err(_) { "" }
+  }
+  if !cwd.is_empty() {
+    let stage2 = join(cwd, "build/sweat-stage2")
+    if is_file(stage2) { return stage2 }
+  }
+  if is_file("build/sweat-stage2") { return "build/sweat-stage2" }
+  "sweat"
+}
+
+/// Resolves the `sgit` binary from `SGIT_BIN`, `./build/sgit`, or `sgit`.
+pub fn resolve_sgit_bin() io -> String {
+  match var_opt("SGIT_BIN") {
+    .some(v) { if !v.trim().is_empty() { return v.trim() } }
+    .none {}
+  }
+  let cwd = match current_dir() {
+    .ok(d) { d }
+    .err(_) { "" }
+  }
+  if !cwd.is_empty() {
+    let local_sgit = join(cwd, "build/sgit")
+    if is_file(local_sgit) { return local_sgit }
+  }
+  if is_file("build/sgit") { return "build/sgit" }
+  "sgit"
+}
+
+// =========================================================================
+// Direct Subprocess Execution (Zero Shell Injection + Bounded Nonblocking)
+// =========================================================================
+
+/// Captured output, exit code, and timing of a direct subprocess invocation.
+pub struct ExecOutput {
+  pub exit_code: Int
+  pub signal: Int
+  pub stdout: String
+  pub stderr: String
+  pub duration_ms: U64
+  pub timed_out: Bool
+}
+
+/// Runs a direct argv subprocess with bounded non-blocking pipe capture and timeout enforcement.
+pub fn exec_command(
+  ref argv: List[String],
+  cwd: String,
+  ref env_keys: List[String],
+  ref env_vals: List[String],
+  timeout_ms: U64
+) io fails String -> ExecOutput {
+  if argv.len() == 0usize {
+    fail "empty command argv"
+  }
+  let exe = argv[0usize]
+  var cmd = Command.new(exe)
+  if !exe.contains("/") && !exe.contains("\\") {
+    enable_search_path(inout cmd)
+  }
+  var ai: USize = 1usize
+  while ai < argv.len() {
+    (inout cmd).arg(argv[ai])
+    ai += 1usize
+  }
+  if !cwd.is_empty() {
+    (inout cmd).cwd(cwd)
+  }
+  var ei: USize = 0usize
+  while ei < env_keys.len() && ei < env_vals.len() {
+    (inout cmd).env(env_keys[ei], env_vals[ei])
+    ei += 1usize
+  }
+  (inout cmd).stdout_pipe()
+  (inout cmd).stderr_pipe()
+
+  let start_ms = monotonic_ms()
+  var child = match cmd.spawn_child() {
+    .ok(ch) { ch }
+    .err(e) { fail "spawn failed ({exe}): {e.message}" }
+  }
+
+  var out_buf = Bytes.empty()
+  var err_buf = Bytes.empty()
+  var out_chunk = Bytes.filled(8192usize, 0u8)
+  var err_chunk = Bytes.filled(8192usize, 0u8)
+  var out_eof = false
+  var err_eof = false
+  var exited = false
+  var code: Int = 0
+  var sig: Int = 0
+  var timed_out = false
+  var post_exit_idle: Int = 0
+
+  while !out_eof || !err_eof || !exited {
+    var progressed = false
+    if !out_eof {
+      match (inout child).try_read_stdout_into(inout out_chunk, 8192usize) {
+        .ok(opt_n) {
+          match opt_n {
+            .some(n) {
+              if n == 0usize {
+                out_eof = true
+              } else {
+                if out_buf.len() < MAX_CHECK_OUTPUT_BYTES {
+                  let room = MAX_CHECK_OUTPUT_BYTES - out_buf.len()
+                  let take = if n < room { n } else { room }
+                  (inout out_buf).extend(out_chunk.copy_range(0usize, take))
+                }
+              }
+              progressed = true
+            }
+            .none {}
+          }
+        }
+        .err(_) { out_eof = true }
+      }
+    }
+    if !err_eof {
+      match (inout child).try_read_stderr(inout err_chunk, 8192usize) {
+        .ok(opt_n) {
+          match opt_n {
+            .some(n) {
+              if n == 0usize {
+                err_eof = true
+              } else {
+                if err_buf.len() < MAX_CHECK_OUTPUT_BYTES {
+                  let room = MAX_CHECK_OUTPUT_BYTES - err_buf.len()
+                  let take = if n < room { n } else { room }
+                  (inout err_buf).extend(err_chunk.copy_range(0usize, take))
+                }
+              }
+              progressed = true
+            }
+            .none {}
+          }
+        }
+        .err(_) { err_eof = true }
+      }
+    }
+    if !exited {
+      match (inout child).try_wait() {
+        .ok(opt_st) {
+          match opt_st {
+            .some(st) {
+              exited = true
+              code = to_int(st.code)
+              sig = to_int(st.signal)
+              if sig != 0 && code == 0 {
+                code = 128 + sig
+              }
+              progressed = true
+            }
+            .none {
+              if timeout_ms > 0u64 && monotonic_ms() - start_ms >= timeout_ms {
+                timed_out = true
+                let _ = child.kill(9i32)
+                let _ = (inout child).wait()
+                exited = true
+                code = 124
+                break
+              }
+            }
+          }
+        }
+        .err(_) { exited = true }
+      }
+    }
+    if !progressed {
+      if exited {
+        post_exit_idle += 1
+        if post_exit_idle >= 20 { break }
+      }
+      sleep_ms(2u64)
+    } else {
+      post_exit_idle = 0
+    }
+  }
+
+  if !exited {
+    match (inout child).wait() {
+      .ok(st) {
+        code = to_int(st.code)
+        sig = to_int(st.signal)
+        if sig != 0 && code == 0 { code = 128 + sig }
+      }
+      .err(_) {}
+    }
+  }
+
+  let dur = monotonic_ms() - start_ms
+  ExecOutput(
+    exit_code: code,
+    signal: sig,
+    stdout: out_buf.as_string(),
+    stderr: err_buf.as_string(),
+    duration_ms: dur,
+    timed_out: timed_out
+  )
+}
+
+// =========================================================================
+// Check Result & Execution Context
+// =========================================================================
+
+/// Outcome of evaluating a single check including diagnostics, diff, and metrics.
+pub struct CheckResult {
+  pub kind: String
+  pub name: String
+  pub passed: Bool
+  pub message: String
+  pub diff: String
+  pub duration_ms: U64
+  pub binary_bytes: U64
+  pub has_binary_bytes: Bool
+  pub warning: Bool
+}
+
+/// Constructs a passing `CheckResult`.
+pub fn check_pass(kind: String, name: String, msg: String, dur_ms: U64) -> CheckResult {
+  CheckResult(
+    kind: kind,
+    name: name,
+    passed: true,
+    message: msg,
+    diff: "",
+    duration_ms: dur_ms,
+    binary_bytes: 0u64,
+    has_binary_bytes: false,
+    warning: false
+  )
+}
+
+/// Constructs a failing `CheckResult` with optional diff output.
+pub fn check_fail(kind: String, name: String, msg: String, diff: String, dur_ms: U64) -> CheckResult {
+  CheckResult(
+    kind: kind,
+    name: name,
+    passed: false,
+    message: msg,
+    diff: diff,
+    duration_ms: dur_ms,
+    binary_bytes: 0u64,
+    has_binary_bytes: false,
+    warning: false
+  )
+}
+
+/// Per-case execution context carrying working directory, environment, and cached outputs.
+pub struct CheckContext {
+  pub cwd: String
+  pub env_keys: List[String]
+  pub env_vals: List[String]
+  pub timeout_ms: U64
+  pub update_snapshots: Bool
+  pub strict_security: Bool
+  pub check_leaks: Bool
+  pub sweat_bin: String
+  pub has_last_cmd: Bool
+  pub last_exit_code: Int
+  pub last_stdout: String
+  pub last_stderr: String
+  pub last_duration_ms: U64
+  pub last_timed_out: Bool
+  pub has_last_http: Bool
+  pub last_http_status: Int
+  pub last_http_body: String
+}
+
+impl CheckContext {
+  pub fn new(
+    cwd: String,
+    env_keys: List[String],
+    env_vals: List[String],
+    timeout_ms: U64,
+    update_snapshots: Bool,
+    strict_security: Bool,
+    check_leaks: Bool,
+    sweat_bin: String
+  ) -> CheckContext {
+    CheckContext(
+      cwd: cwd,
+      env_keys: env_keys,
+      env_vals: env_vals,
+      timeout_ms: timeout_ms,
+      update_snapshots: update_snapshots,
+      strict_security: strict_security,
+      check_leaks: check_leaks,
+      sweat_bin: sweat_bin,
+      has_last_cmd: false,
+      last_exit_code: 0,
+      last_stdout: "",
+      last_stderr: "",
+      last_duration_ms: 0u64,
+      last_timed_out: false,
+      has_last_http: false,
+      last_http_status: 0,
+      last_http_body: ""
+    )
+  }
+}
+
+// =========================================================================
+// JSON Path Traversal (Dot & Bracket: a.b[0].c, $.x["k"].y, /a/b/0)
+// =========================================================================
+
+/// Traverses a dot/bracket or JSON Pointer path inside `doc` starting at `root_id`.
+pub fn resolve_json_path(ref doc: JsonDoc, root_id: Int, expr: String) fails String -> Option[Int] {
+  let clean = expr.trim()
+  if clean.is_empty() || clean == "$" || clean == "." {
+    return Option.some(root_id)
+  }
+  if clean.starts_with("/") {
+    return doc.pointer(clean)
+  }
+
+  var pos: USize = 0usize
+  let n = clean.len()
+  if clean.byte_at(0usize) == 36u8 {
+    // leading '$'
+    pos = 1usize
+    if pos < n && clean.byte_at(pos) == 46u8 { pos += 1usize }
+  }
+
+  var cur = root_id
+  while pos < n {
+    let b = clean.byte_at(pos)
+    if b == 46u8 {
+      pos += 1usize
+      continue
+    }
+    if b == 91u8 {
+      // '[' index or quoted key
+      pos += 1usize
+      if pos >= n { fail "unterminated '[' in json_path '{expr}'" }
+      let q = clean.byte_at(pos)
+      if q == 34u8 || q == 39u8 {
+        pos += 1usize
+        let start = pos
+        while pos < n && clean.byte_at(pos) != q { pos += 1usize }
+        if pos >= n { fail "unterminated quoted key in json_path '{expr}'" }
+        let key = clean.slice(start, pos)
+        pos += 1usize
+        if pos >= n || clean.byte_at(pos) != 93u8 { fail "expected ']' in json_path '{expr}'" }
+        pos += 1usize
+        let node = doc.nodes[to_usize(cur)]
+        if node.kind != J_OBJ { return Option.none }
+        match doc.obj_get(cur, key) {
+          .some(next_id) { cur = next_id }
+          .none { return Option.none }
+        }
+      } else {
+        let start = pos
+        while pos < n && clean.byte_at(pos) != 93u8 { pos += 1usize }
+        if pos >= n { fail "expected ']' in json_path '{expr}'" }
+        let idx_str = clean.slice(start, pos).trim()
+        pos += 1usize
+        let idx = match idx_str.parse_int() {
+          .some(v) {
+            if v < 0 { fail "negative array index in json_path '{expr}'" }
+            to_usize(v)
+          }
+          .none { fail "invalid array index '{idx_str}' in json_path '{expr}'" }
+        }
+        let node = doc.nodes[to_usize(cur)]
+        if node.kind != J_ARR { return Option.none }
+        match doc.arr_get(cur, idx) {
+          .some(next_id) { cur = next_id }
+          .none { return Option.none }
+        }
+      }
+    } else {
+      let start = pos
+      while pos < n && clean.byte_at(pos) != 46u8 && clean.byte_at(pos) != 91u8 {
+        pos += 1usize
+      }
+      let key = clean.slice(start, pos)
+      let node = doc.nodes[to_usize(cur)]
+      if node.kind != J_OBJ { return Option.none }
+      match doc.obj_get(cur, key) {
+        .some(next_id) { cur = next_id }
+        .none { return Option.none }
+      }
+    }
+  }
+  Option.some(cur)
+}
+
+/// Renders a JSON node as a human-comparable scalar or canonical JSON string.
+pub fn json_node_display(ref doc: JsonDoc, nid: Int) -> String {
+  let node = doc.nodes[to_usize(nid)]
+  if node.kind == J_STR { return node.sval }
+  if node.kind == J_INT { return String.from_int(node.ival) }
+  if node.kind == J_BOOL { return String.from_bool(node.bval) }
+  if node.kind == J_NULL { return "null" }
+  if node.kind == J_NUMBER {
+    match doc.as_number_text(nid) {
+      .some(t) { return t }
+      .none { return doc.serialize_node(nid) }
+    }
+  }
+  doc.serialize_node(nid)
+}
+
+/// Returns true if JSON node `nid` matches `expected` as scalar or canonical JSON.
+pub fn json_node_matches(ref doc: JsonDoc, nid: Int, expected: String) -> Bool {
+  let actual = json_node_display(doc, nid)
+  if actual == expected { return true }
+  let raw_ser = doc.serialize_node(nid)
+  if raw_ser == expected { return true }
+  // Compare canonical serialized JSON if expected is valid JSON
+  match parse_unique_bounded(expected, 4096usize) {
+    .ok(edoc) {
+      if raw_ser == edoc.serialize_node(edoc.root) { return true }
+    }
+    .err(_) {}
+  }
+  false
+}
+
+// =========================================================================
+// Unified Text Diff Engine (LCS + Context Hunks)
+// =========================================================================
+
+fn split_lines_norm(s: String) -> List[String] {
+  let norm = s.normalize_newlines()
+  if norm.is_empty() { return List.empty() }
+  var lines = norm.split("\n")
+  // Strip single trailing empty element from final newline
+  if lines.len() > 0usize && lines[lines.len() - 1usize].is_empty() {
+    (inout lines).truncate(lines.len() - 1usize)
+  }
+  lines
+}
+
+/// Computes a standard unified diff between `expected` and `actual` text.
+pub fn unified_diff(expected_label: String, actual_label: String, expected: String, actual: String) -> String {
+  let a = split_lines_norm(expected)
+  let b = split_lines_norm(actual)
+  if a.len() == b.len() {
+    var same = true
+    var i: USize = 0usize
+    while i < a.len() {
+      if a[i] != b[i] { same = false; break }
+      i += 1usize
+    }
+    if same { return "" }
+  }
+
+  // Emit unified diff ops: 0=equal, 1=del(a), 2=add(b)
+  var op_kind: List[U8] = List.empty()
+  var op_text: List[String] = List.empty()
+
+  if a.len() <= 800usize && b.len() <= 800usize {
+    let m = a.len()
+    let n = b.len()
+    let cols = n + 1usize
+    var dp: List[Int] = List.filled((m + 1usize) * cols, 0)
+    var i = m
+    while i > 0usize {
+      i -= 1usize
+      var j = n
+      while j > 0usize {
+        j -= 1usize
+        if a[i] == b[j] {
+          dp[i * cols + j] = dp[(i + 1usize) * cols + (j + 1usize)] + 1
+        } else {
+          let down = dp[(i + 1usize) * cols + j]
+          let right = dp[i * cols + (j + 1usize)]
+          dp[i * cols + j] = if down >= right { down } else { right }
+        }
+      }
+    }
+    var ai: USize = 0usize
+    var bi: USize = 0usize
+    while ai < m && bi < n {
+      if a[ai] == b[bi] {
+        (inout op_kind).push(0u8)
+        (inout op_text).push(a[ai])
+        ai += 1usize
+        bi += 1usize
+      } else if dp[(ai + 1usize) * cols + bi] >= dp[ai * cols + (bi + 1usize)] {
+        (inout op_kind).push(1u8)
+        (inout op_text).push(a[ai])
+        ai += 1usize
+      } else {
+        (inout op_kind).push(2u8)
+        (inout op_text).push(b[bi])
+        bi += 1usize
+      }
+    }
+    while ai < m {
+      (inout op_kind).push(1u8)
+      (inout op_text).push(a[ai])
+      ai += 1usize
+    }
+    while bi < n {
+      (inout op_kind).push(2u8)
+      (inout op_text).push(b[bi])
+      bi += 1usize
+    }
+  } else {
+    // Bounded linear fallback for very large files
+    let max_n = if a.len() > b.len() { a.len() } else { b.len() }
+    var k: USize = 0usize
+    while k < max_n {
+      if k < a.len() && k < b.len() && a[k] == b[k] {
+        (inout op_kind).push(0u8)
+        (inout op_text).push(a[k])
+      } else {
+        if k < a.len() {
+          (inout op_kind).push(1u8)
+          (inout op_text).push(a[k])
+        }
+        if k < b.len() {
+          (inout op_kind).push(2u8)
+          (inout op_text).push(b[k])
+        }
+      }
+      k += 1usize
+    }
+  }
+
+  var lines_out: List[String] = List.empty()
+  (inout lines_out).push("--- " + expected_label)
+  (inout lines_out).push("+++ " + actual_label)
+  let old_start = if a.len() == 0usize { 0 } else { 1 }
+  let new_start = if b.len() == 0usize { 0 } else { 1 }
+  (inout lines_out).push("@@ -{old_start},{a.len()} +{new_start},{b.len()} @@")
+
+  var idx: USize = 0usize
+  let max_emit: USize = 200usize
+  while idx < op_kind.len() && idx < max_emit {
+    let k = op_kind[idx]
+    if k == 0u8 {
+      (inout lines_out).push(" " + op_text[idx])
+    } else if k == 1u8 {
+      (inout lines_out).push("-" + op_text[idx])
+    } else {
+      (inout lines_out).push("+" + op_text[idx])
+    }
+    idx += 1usize
+  }
+  if op_kind.len() > max_emit {
+    (inout lines_out).push("... (diff truncated)")
+  }
+  lines_out.join("\n")
+}
+
+// =========================================================================
+// PNG Pixel-Delta Visual Comparison
+// =========================================================================
+
+/// Pixel-level summary of comparing two decoded PNG images.
+pub struct PngDiffSummary {
+  pub matched: Bool
+  pub width: U32
+  pub height: U32
+  pub expected_width: U32
+  pub expected_height: U32
+  pub differing_pixels: USize
+  pub max_delta: Int
+  pub message: String
+}
+
+/// Decodes two PNG buffers and verifies dimensions and per-channel pixel deltas.
+pub fn compare_png_bytes(
+  ref actual_png: Bytes,
+  ref expected_png: Bytes,
+  max_channel_delta: Int,
+  max_diff_pixels: Int
+) fails String -> PngDiffSummary {
+  let lim = ImageLimits.defaults()
+  let act = png_decode_with_limits(actual_png, lim)?
+  let exp = png_decode_with_limits(expected_png, lim)?
+
+  if act.width != exp.width || act.height != exp.height {
+    return PngDiffSummary(
+      matched: false,
+      width: act.width,
+      height: act.height,
+      expected_width: exp.width,
+      expected_height: exp.height,
+      differing_pixels: to_usize(act.width) * to_usize(act.height),
+      max_delta: 255,
+      message: "PNG dimensions mismatch: actual {act.width}x{act.height} vs expected {exp.width}x{exp.height}"
+    )
+  }
+
+  let total_pixels = to_usize(act.width) * to_usize(act.height)
+  let total_bytes = total_pixels * 4usize
+  if act.pixels.len() < total_bytes || exp.pixels.len() < total_bytes {
+    fail "decoded PNG pixel buffer smaller than width*height*4"
+  }
+
+  var diff_pixels: USize = 0usize
+  var max_delta: Int = 0
+  var p: USize = 0usize
+  while p < total_pixels {
+    let off = p * 4usize
+    var pixel_diff = false
+    var c: USize = 0usize
+    while c < 4usize {
+      let av = to_int(act.pixels[off + c])
+      let ev = to_int(exp.pixels[off + c])
+      let d = if av >= ev { av - ev } else { ev - av }
+      if d > max_delta { max_delta = d }
+      if d > max_channel_delta { pixel_diff = true }
+      c += 1usize
+    }
+    if pixel_diff {
+      diff_pixels += 1usize
+    }
+    p += 1usize
+  }
+
+  let allowed_diff = if max_diff_pixels < 0 { 0usize } else { to_usize(max_diff_pixels) }
+  let ok = diff_pixels <= allowed_diff
+  let msg = if ok {
+    "PNG {act.width}x{act.height} matched (differing_pixels={diff_pixels}, max_delta={max_delta}, tolerance={max_channel_delta})"
+  } else {
+    "PNG {act.width}x{act.height} mismatch: differing_pixels={diff_pixels} (max_allowed={allowed_diff}), max_delta={max_delta} (max_channel_delta={max_channel_delta})"
+  }
+
+  PngDiffSummary(
+    matched: ok,
+    width: act.width,
+    height: act.height,
+    expected_width: exp.width,
+    expected_height: exp.height,
+    differing_pixels: diff_pixels,
+    max_delta: max_delta,
+    message: msg
+  )
+}
+
+// =========================================================================
+// Directory Snapshot / Recursive Digest Comparison (`dir_matches`)
+// =========================================================================
+
+fn sort_strings(inout xs: List[String]) -> Unit {
+  // Simple insertion sort (deterministic, zero extra allocs)
+  var i: USize = 1usize
+  while i < xs.len() {
+    let key = xs[i]
+    var j = i
+    while j > 0usize && xs[j - 1usize] > key {
+      xs[j] = xs[j - 1usize]
+      j -= 1usize
+    }
+    xs[j] = key
+    i += 1usize
+  }
+}
+
+fn collect_dir_files_rec(
+  root: String,
+  rel_prefix: String,
+  inout out: List[String],
+  depth: Int
+) io fails String -> Unit {
+  if depth > 32 { fail "directory nesting exceeds max depth (32)" }
+  let cur_dir = if rel_prefix.is_empty() { root } else { join(root, rel_prefix) }
+  var entries = list_dir_safe(cur_dir)?
+  sort_strings(inout entries)
+  var i: USize = 0usize
+  while i < entries.len() {
+    let name = entries[i]
+    if name == "." || name == ".." || name == ".sgit" || name == ".git" {
+      i += 1usize
+      continue
+    }
+    let rel = if rel_prefix.is_empty() { name } else { rel_prefix + "/" + name }
+    let full = join(root, rel)
+    if is_dir(full) {
+      collect_dir_files_rec(root, rel, inout out, depth + 1)?
+    } else if is_file(full) {
+      if out.len() >= 16384usize { fail "dir_matches exceeded 16384 files" }
+      (inout out).push(rel)
+    }
+    i += 1usize
+  }
+}
+
+fn compare_dirs(actual_dir: String, expected_dir: String) io fails String -> (Bool, String) {
+  if !is_dir(actual_dir) { return (false, "actual directory missing: {actual_dir}") }
+  if !is_dir(expected_dir) { return (false, "expected directory missing: {expected_dir}") }
+  var a_files: List[String] = List.empty()
+  var e_files: List[String] = List.empty()
+  collect_dir_files_rec(actual_dir, "", inout a_files, 0)?
+  collect_dir_files_rec(expected_dir, "", inout e_files, 0)?
+  sort_strings(inout a_files)
+  sort_strings(inout e_files)
+
+  if a_files.len() != e_files.len() {
+    return (false, "file count mismatch: actual={a_files.len()} vs expected={e_files.len()}")
+  }
+  var i: USize = 0usize
+  while i < a_files.len() {
+    if a_files[i] != e_files[i] {
+      return (false, "path mismatch at entry {i}: actual='{a_files[i]}' vs expected='{e_files[i]}'")
+    }
+    let rel = a_files[i]
+    let ab = read_file_bytes_bounded(join(actual_dir, rel), MAX_CHECK_FILE_BYTES)?
+    let eb = read_file_bytes_bounded(join(expected_dir, rel), MAX_CHECK_FILE_BYTES)?
+    let ah = bytes_to_hex(blake3_256(ab))
+    let eh = bytes_to_hex(blake3_256(eb))
+    if ah != eh {
+      return (false, "content digest mismatch for '{rel}': actual={ah} vs expected={eh}")
+    }
+    i += 1usize
+  }
+  (true, "directories match ({a_files.len()} file(s) with identical BLAKE3 digests)")
+}
+
+// =========================================================================
+// Helper: Run Command if Present (or Reuse Last Command Result)
+// =========================================================================
+
+fn ensure_cmd_output(ref chk: CheckSpec, inout ctx: CheckContext) io fails String -> Unit {
+  if chk.cmd.len() > 0usize {
+    let eff_cwd = if !chk.cwd.is_empty() { resolve_path_in_cwd(ctx.cwd, chk.cwd) } else { ctx.cwd }
+    let res = exec_command(chk.cmd, eff_cwd, ctx.env_keys, ctx.env_vals, ctx.timeout_ms)?
+    ctx.has_last_cmd = true
+    ctx.last_exit_code = res.exit_code
+    ctx.last_stdout = res.stdout
+    ctx.last_stderr = res.stderr
+    ctx.last_duration_ms = res.duration_ms
+    ctx.last_timed_out = res.timed_out
+    return
+  }
+  if !ctx.has_last_cmd {
+    fail "check '{chk.kind}' requires 'cmd' or a preceding command check in this case"
+  }
+}
+
+fn ensure_http_response(ref chk: CheckSpec, inout ctx: CheckContext) io fails String -> Unit {
+  if !chk.url.is_empty() {
+    let method = if chk.method.is_empty() { "GET" } else { chk.method.to_upper() }
+    let resp = if method == "GET" && chk.body.is_empty() {
+      match http_get(chk.url) {
+        .ok(r) { r }
+        .err(e) { fail "HTTP GET failed ({chk.url}): {e.message}" }
+      }
+    } else {
+      match http_request(method, chk.url, chk.body) {
+        .ok(r) { r }
+        .err(e) { fail "HTTP {method} failed ({chk.url}): {e.message}" }
+      }
+    }
+    ctx.has_last_http = true
+    ctx.last_http_status = resp.status
+    ctx.last_http_body = resp.body
+    return
+  }
+  if !ctx.has_last_http {
+    fail "check '{chk.kind}' requires 'url' or a preceding HTTP check in this case"
+  }
+}
+
+fn load_data_source(ref chk: CheckSpec, ref ctx: CheckContext) io fails String -> String {
+  if !chk.path.is_empty() {
+    let full = resolve_path_in_cwd(ctx.cwd, chk.path)
+    match read_bounded(full, MAX_CHECK_FILE_BYTES) {
+      .ok(s) { return s }
+      .err(e) { fail "cannot read '{full}': {e.message}" }
+    }
+  }
+  if ctx.has_last_cmd {
+    return ctx.last_stdout
+  }
+  fail "check '{chk.kind}' requires 'path' or a preceding command stdout"
+}
+
+fn run_regex_match(pattern: String, text: String, ignore_case: Bool) fails String -> Bool {
+  let re = if ignore_case {
+    Regex.try_compile_icase(pattern)?
+  } else {
+    Regex.try_compile(pattern)?
+  }
+  re.is_match(text)
+}
+
+fn ensure_parent_dir(path: String) io -> Unit {
+  let par = dirname(path)
+  if !par.is_empty() && par != "." && !is_dir(par) {
+    let _ = mkdir_all(par)
+  }
+}
+
+fn temp_binary_path(cwd: String) io -> String {
+  let p = pid()
+  let ts = monotonic_ns()
+  let base = if !cwd.is_empty() && is_dir(cwd) { cwd } else { "/tmp" }
+  join(base, ".seval-bin-{p}-{ts}")
+}
+
+fn lookup_ctx_env(ref ctx: CheckContext, key: String) io -> Option[String] {
+  // Check case-scoped env overrides in reverse order first
+  var i = ctx.env_keys.len()
+  while i > 0usize {
+    i -= 1usize
+    if ctx.env_keys[i] == key {
+      return Option.some(ctx.env_vals[i])
+    }
+  }
+  var_opt(key)
+}
+
+// =========================================================================
+// Main Check Evaluator (All 35 Check Kinds)
+// =========================================================================
+
+/// Evaluates one deterministic `CheckSpec` against `ctx`.
+pub fn evaluate_check(ref chk: CheckSpec, inout ctx: CheckContext) io -> CheckResult {
+  let start_ms = monotonic_ms()
+  let k = chk.kind
+  let label = chk.display_name()
+
+  // ---------------- Command & Process (10) ----------------
+  if k == "cmd_ok" {
+    match ensure_cmd_output(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if ctx.last_timed_out {
+      return check_fail(k, label, "command timed out after {ctx.timeout_ms}ms", "", dur)
+    }
+    if ctx.last_exit_code == 0 {
+      return check_pass(k, label, "exit 0 ({ctx.last_duration_ms}ms)", dur)
+    }
+    return check_fail(k, label, "expected exit 0, got {ctx.last_exit_code}: {ctx.last_stderr.trim()}", "", dur)
+  }
+
+  if k == "cmd_fail" {
+    match ensure_cmd_output(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if ctx.last_timed_out {
+      return check_fail(k, label, "command timed out after {ctx.timeout_ms}ms", "", dur)
+    }
+    if ctx.last_exit_code != 0 {
+      return check_pass(k, label, "failed as expected with exit {ctx.last_exit_code}", dur)
+    }
+    return check_fail(k, label, "expected non-zero exit code, got 0", "", dur)
+  }
+
+  if k == "exit_code" {
+    match ensure_cmd_output(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    let want = chk.expected_int
+    if ctx.last_exit_code == want {
+      return check_pass(k, label, "exit code == {want}", dur)
+    }
+    return check_fail(k, label, "expected exit code {want}, got {ctx.last_exit_code}", "", dur)
+  }
+
+  if k == "stdout_contains" {
+    match ensure_cmd_output(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if ctx.last_stdout.contains(chk.expected) {
+      return check_pass(k, label, "stdout contains '{chk.expected}'", dur)
+    }
+    return check_fail(k, label, "stdout missing expected substring '{chk.expected}'", "actual stdout:\n" + ctx.last_stdout, dur)
+  }
+
+  if k == "stdout_exact" {
+    match ensure_cmd_output(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if ctx.last_stdout == chk.expected {
+      return check_pass(k, label, "stdout matches exact expected text", dur)
+    }
+    let d = unified_diff("expected", "stdout", chk.expected, ctx.last_stdout)
+    return check_fail(k, label, "stdout does not match exact expected text", d, dur)
+  }
+
+  if k == "stdout_regex" {
+    match ensure_cmd_output(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    match run_regex_match(chk.expected, ctx.last_stdout, chk.ignore_case) {
+      .ok(matched) {
+        if matched { return check_pass(k, label, "stdout matched regex /{chk.expected}/", dur) }
+        return check_fail(k, label, "stdout did not match regex /{chk.expected}/", ctx.last_stdout, dur)
+      }
+      .err(e) { return check_fail(k, label, "invalid regex '{chk.expected}': {e}", "", dur) }
+    }
+  }
+
+  if k == "stderr_empty" {
+    match ensure_cmd_output(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if ctx.last_stderr.is_empty() {
+      return check_pass(k, label, "stderr is empty", dur)
+    }
+    return check_fail(k, label, "expected empty stderr, got {ctx.last_stderr.len()} byte(s)", ctx.last_stderr, dur)
+  }
+
+  if k == "stderr_contains" {
+    match ensure_cmd_output(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if ctx.last_stderr.contains(chk.expected) {
+      return check_pass(k, label, "stderr contains '{chk.expected}'", dur)
+    }
+    return check_fail(k, label, "stderr missing expected substring '{chk.expected}'", ctx.last_stderr, dur)
+  }
+
+  if k == "duration_ms_lt" {
+    match ensure_cmd_output(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    let limit = if chk.has_max_int { chk.max_int } else { chk.expected_int }
+    if limit <= 0 {
+      return check_fail(k, label, "duration_ms_lt requires positive max_ms", "", dur)
+    }
+    if ctx.last_duration_ms < to_u64(limit) {
+      return check_pass(k, label, "duration {ctx.last_duration_ms}ms < {limit}ms", dur)
+    }
+    return check_fail(k, label, "duration {ctx.last_duration_ms}ms exceeded limit {limit}ms", "", dur)
+  }
+
+  if k == "env_eq" {
+    let dur = monotonic_ms() - start_ms
+    if chk.env_key.is_empty() {
+      return check_fail(k, label, "env_eq requires 'env_key'", "", dur)
+    }
+    match lookup_ctx_env(ctx, chk.env_key) {
+      .some(actual) {
+        if actual == chk.expected {
+          return check_pass(k, label, "env {chk.env_key} == '{chk.expected}'", dur)
+        }
+        return check_fail(k, label, "env {chk.env_key}='{actual}', expected '{chk.expected}'", "", dur)
+      }
+      .none {
+        return check_fail(k, label, "env {chk.env_key} is unset (expected '{chk.expected}')", "", dur)
+      }
+    }
+  }
+
+  // ---------------- Files & Directories (8) ----------------
+  if k == "file_exists" {
+    let full = resolve_path_in_cwd(ctx.cwd, chk.path)
+    let dur = monotonic_ms() - start_ms
+    if exists(full) {
+      return check_pass(k, label, "exists: {chk.path}", dur)
+    }
+    return check_fail(k, label, "missing path: {full}", "", dur)
+  }
+
+  if k == "file_missing" {
+    let full = resolve_path_in_cwd(ctx.cwd, chk.path)
+    let dur = monotonic_ms() - start_ms
+    if !exists(full) {
+      return check_pass(k, label, "confirmed absent: {chk.path}", dur)
+    }
+    return check_fail(k, label, "expected path to be absent, but exists: {full}", "", dur)
+  }
+
+  if k == "file_contains" {
+    let full = resolve_path_in_cwd(ctx.cwd, chk.path)
+    let text = match read_bounded(full, MAX_CHECK_FILE_BYTES) {
+      .ok(s) { s }
+      .err(e) { return check_fail(k, label, "read failed ({full}): {e.message}", "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if text.contains(chk.expected) {
+      return check_pass(k, label, "{chk.path} contains '{chk.expected}'", dur)
+    }
+    return check_fail(k, label, "{chk.path} missing substring '{chk.expected}'", "", dur)
+  }
+
+  if k == "file_regex" {
+    let full = resolve_path_in_cwd(ctx.cwd, chk.path)
+    let text = match read_bounded(full, MAX_CHECK_FILE_BYTES) {
+      .ok(s) { s }
+      .err(e) { return check_fail(k, label, "read failed ({full}): {e.message}", "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    match run_regex_match(chk.expected, text, chk.ignore_case) {
+      .ok(matched) {
+        if matched { return check_pass(k, label, "{chk.path} matched /{chk.expected}/", dur) }
+        return check_fail(k, label, "{chk.path} did not match /{chk.expected}/", "", dur)
+      }
+      .err(e) { return check_fail(k, label, "invalid regex '{chk.expected}': {e}", "", dur) }
+    }
+  }
+
+  if k == "file_lines_range" {
+    let full = resolve_path_in_cwd(ctx.cwd, chk.path)
+    let text = match read_bounded(full, MAX_CHECK_FILE_BYTES) {
+      .ok(s) { s }
+      .err(e) { return check_fail(k, label, "read failed ({full}): {e.message}", "", monotonic_ms() - start_ms) }
+    }
+    let lines = split_lines_norm(text)
+    let count = to_int(lines.len())
+    let dur = monotonic_ms() - start_ms
+    let min_ok = !chk.has_min_int || count >= chk.min_int
+    let max_ok = !chk.has_max_int || count <= chk.max_int
+    if min_ok && max_ok {
+      return check_pass(k, label, "{chk.path} has {count} line(s) within range", dur)
+    }
+    return check_fail(k, label, "{chk.path} line count {count} outside [{chk.min_int}..{chk.max_int}]", "", dur)
+  }
+
+  if k == "file_bytes_max" {
+    let full = resolve_path_in_cwd(ctx.cwd, chk.path)
+    let sz = match file_size(full) {
+      .ok(v) { v }
+      .err(e) { return check_fail(k, label, "stat failed ({full}): {e.message}", "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    let limit = if chk.has_max_int { chk.max_int } else { chk.expected_int }
+    if limit < 0 {
+      return check_fail(k, label, "file_bytes_max requires non-negative max_bytes", "", dur)
+    }
+    if sz <= to_u64(limit) {
+      return check_pass(k, label, "{chk.path} is {sz} B <= {limit} B", dur)
+    }
+    return check_fail(k, label, "{chk.path} is {sz} B > max {limit} B", "", dur)
+  }
+
+  if k == "file_blake3_eq" {
+    let full = resolve_path_in_cwd(ctx.cwd, chk.path)
+    let data = match read_file_bytes_bounded(full, MAX_CHECK_FILE_BYTES) {
+      .ok(b) { b }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let got = bytes_to_hex(blake3_256(data))
+    let want = chk.expected.trim().to_lower()
+    let dur = monotonic_ms() - start_ms
+    if got == want {
+      return check_pass(k, label, "BLAKE3 verified ({got.slice(0usize, 16usize)}...)", dur)
+    }
+    return check_fail(k, label, "BLAKE3 mismatch for {chk.path}: got {got}, expected {want}", "", dur)
+  }
+
+  if k == "dir_matches" {
+    let d1 = resolve_path_in_cwd(ctx.cwd, chk.path)
+    let exp_raw = if !chk.path2.is_empty() { chk.path2 } else { chk.expected }
+    let d2 = resolve_path_in_cwd(ctx.cwd, exp_raw)
+    match compare_dirs(d1, d2) {
+      .ok(pair) {
+        let dur = monotonic_ms() - start_ms
+        if pair.0 { return check_pass(k, label, pair.1, dur) }
+        return check_fail(k, label, pair.1, "", dur)
+      }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+  }
+
+  // ---------------- Structured Data (5) ----------------
+  if k == "json_valid" {
+    let raw = match load_data_source(chk, ctx) {
+      .ok(s) { s }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    match parse_unique_bounded(raw, MAX_CHECK_JSON_NODES) {
+      .ok(_) { return check_pass(k, label, "valid strict unique-key JSON", dur) }
+      .err(e) { return check_fail(k, label, "invalid JSON: {e}", "", dur) }
+    }
+  }
+
+  if k == "json_path_exists" {
+    let raw = match load_data_source(chk, ctx) {
+      .ok(s) { s }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let doc = match parse_unique_bounded(raw, MAX_CHECK_JSON_NODES) {
+      .ok(d) { d }
+      .err(e) { return check_fail(k, label, "invalid JSON: {e}", "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    match resolve_json_path(doc, doc.root, chk.json_path) {
+      .ok(opt_id) {
+        match opt_id {
+          .some(_) { return check_pass(k, label, "JSON path '{chk.json_path}' exists", dur) }
+          .none { return check_fail(k, label, "JSON path '{chk.json_path}' not found", "", dur) }
+        }
+      }
+      .err(e) { return check_fail(k, label, e, "", dur) }
+    }
+  }
+
+  if k == "json_path_eq" {
+    let raw = match load_data_source(chk, ctx) {
+      .ok(s) { s }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let doc = match parse_unique_bounded(raw, MAX_CHECK_JSON_NODES) {
+      .ok(d) { d }
+      .err(e) { return check_fail(k, label, "invalid JSON: {e}", "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    match resolve_json_path(doc, doc.root, chk.json_path) {
+      .ok(opt_id) {
+        match opt_id {
+          .some(nid) {
+            if json_node_matches(doc, nid, chk.expected) {
+              return check_pass(k, label, "JSON '{chk.json_path}' == '{chk.expected}'", dur)
+            }
+            let got = json_node_display(doc, nid)
+            return check_fail(k, label, "JSON '{chk.json_path}' got '{got}', expected '{chk.expected}'", "", dur)
+          }
+          .none { return check_fail(k, label, "JSON path '{chk.json_path}' not found", "", dur) }
+        }
+      }
+      .err(e) { return check_fail(k, label, e, "", dur) }
+    }
+  }
+
+  if k == "json_keys_present" {
+    let raw = match load_data_source(chk, ctx) {
+      .ok(s) { s }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let doc = match parse_unique_bounded(raw, MAX_CHECK_JSON_NODES) {
+      .ok(d) { d }
+      .err(e) { return check_fail(k, label, "invalid JSON: {e}", "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    let target_id = if chk.json_path.is_empty() {
+      doc.root
+    } else {
+      match resolve_json_path(doc, doc.root, chk.json_path) {
+        .ok(opt_id) {
+          match opt_id {
+            .some(nid) { nid }
+            .none { return check_fail(k, label, "JSON path '{chk.json_path}' not found", "", dur) }
+          }
+        }
+        .err(e) { return check_fail(k, label, e, "", dur) }
+      }
+    }
+    if doc.nodes[to_usize(target_id)].kind != J_OBJ {
+      return check_fail(k, label, "target JSON node is not an object", "", dur)
+    }
+    var missing: List[String] = List.empty()
+    var i: USize = 0usize
+    while i < chk.keys.len() {
+      match doc.obj_get(target_id, chk.keys[i]) {
+        .some(_) {}
+        .none { (inout missing).push(chk.keys[i]) }
+      }
+      i += 1usize
+    }
+    if missing.len() == 0usize {
+      return check_pass(k, label, "all {chk.keys.len()} JSON key(s) present", dur)
+    }
+    return check_fail(k, label, "missing JSON key(s): " + missing.join(", "), "", dur)
+  }
+
+  if k == "toml_valid" {
+    let raw = match load_data_source(chk, ctx) {
+      .ok(s) { s }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    match parse_with_limits(raw, 64, MAX_CHECK_FILE_BYTES) {
+      .ok(_) { return check_pass(k, label, "valid TOML 1.0 document", dur) }
+      .err(e) { return check_fail(k, label, "invalid TOML: " + e.to_string(), "", dur) }
+    }
+  }
+
+  // ---------------- HTTP & Network (3) ----------------
+  if k == "http_status" {
+    match ensure_http_response(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    let want = if chk.has_expected_int { chk.expected_int } else { 200 }
+    if ctx.last_http_status == want {
+      return check_pass(k, label, "HTTP status {want}", dur)
+    }
+    return check_fail(k, label, "expected HTTP status {want}, got {ctx.last_http_status}", "", dur)
+  }
+
+  if k == "http_body_contains" {
+    match ensure_http_response(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if ctx.last_http_body.contains(chk.expected) {
+      return check_pass(k, label, "HTTP body contains '{chk.expected}'", dur)
+    }
+    return check_fail(k, label, "HTTP body missing '{chk.expected}'", ctx.last_http_body, dur)
+  }
+
+  if k == "http_json_path_eq" {
+    match ensure_http_response(chk, inout ctx) {
+      .ok(_) {}
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let doc = match parse_unique_bounded(ctx.last_http_body, MAX_CHECK_JSON_NODES) {
+      .ok(d) { d }
+      .err(e) { return check_fail(k, label, "HTTP body is not valid JSON: {e}", "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    match resolve_json_path(doc, doc.root, chk.json_path) {
+      .ok(opt_id) {
+        match opt_id {
+          .some(nid) {
+            if json_node_matches(doc, nid, chk.expected) {
+              return check_pass(k, label, "HTTP JSON '{chk.json_path}' == '{chk.expected}'", dur)
+            }
+            let got = json_node_display(doc, nid)
+            return check_fail(k, label, "HTTP JSON '{chk.json_path}' got '{got}', expected '{chk.expected}'", "", dur)
+          }
+          .none { return check_fail(k, label, "HTTP JSON path '{chk.json_path}' not found", "", dur) }
+        }
+      }
+      .err(e) { return check_fail(k, label, e, "", dur) }
+    }
+  }
+
+  // ---------------- Snapshots & Visual Diffs (2) ----------------
+  if k == "snapshot_text" {
+    var actual = ""
+    if chk.cmd.len() > 0usize {
+      match ensure_cmd_output(chk, inout ctx) {
+        .ok(_) {}
+        .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+      }
+      actual = ctx.last_stdout
+    } else if !chk.path.is_empty() {
+      let full_in = resolve_path_in_cwd(ctx.cwd, chk.path)
+      actual = match read_bounded(full_in, MAX_CHECK_FILE_BYTES) {
+        .ok(s) { s }
+        .err(e) { return check_fail(k, label, "read actual failed ({full_in}): {e.message}", "", monotonic_ms() - start_ms) }
+      }
+    } else if ctx.has_last_cmd {
+      actual = ctx.last_stdout
+    } else {
+      return check_fail(k, label, "snapshot_text requires cmd, path, or preceding command stdout", "", monotonic_ms() - start_ms)
+    }
+
+    let snap_raw = if !chk.path2.is_empty() { chk.path2 } else { chk.expected }
+    if snap_raw.is_empty() {
+      return check_fail(k, label, "snapshot_text requires 'snapshot' or 'path2' target file", "", monotonic_ms() - start_ms)
+    }
+    let snap_path = resolve_path_in_cwd(ctx.cwd, snap_raw)
+
+    if ctx.update_snapshots {
+      ensure_parent_dir(snap_path)
+      match atomic_write(snap_path, actual) {
+        .ok(_) {
+          return check_pass(k, label, "updated text snapshot: {snap_raw}", monotonic_ms() - start_ms)
+        }
+        .err(e) {
+          return check_fail(k, label, "failed writing snapshot '{snap_path}': {e.message}", "", monotonic_ms() - start_ms)
+        }
+      }
+    }
+
+    if !exists(snap_path) {
+      let d = unified_diff(snap_raw + " (missing)", "actual", "", actual)
+      return check_fail(k, label, "snapshot file missing: {snap_path} (run with --update-snapshots to create)", d, monotonic_ms() - start_ms)
+    }
+    let expected = match read_bounded(snap_path, MAX_CHECK_FILE_BYTES) {
+      .ok(s) { s }
+      .err(e) { return check_fail(k, label, "read snapshot failed ({snap_path}): {e.message}", "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if actual.normalize_newlines() == expected.normalize_newlines() {
+      return check_pass(k, label, "text snapshot matches {snap_raw}", dur)
+    }
+    let d = unified_diff(snap_raw, "actual", expected, actual)
+    return check_fail(k, label, "text snapshot mismatch against {snap_raw}", d, dur)
+  }
+
+  if k == "snapshot_png" {
+    if chk.cmd.len() > 0usize {
+      match ensure_cmd_output(chk, inout ctx) {
+        .ok(_) {}
+        .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+      }
+    }
+    if chk.path.is_empty() {
+      return check_fail(k, label, "snapshot_png requires 'path' to actual PNG", "", monotonic_ms() - start_ms)
+    }
+    let snap_raw = if !chk.path2.is_empty() { chk.path2 } else { chk.expected }
+    if snap_raw.is_empty() {
+      return check_fail(k, label, "snapshot_png requires 'snapshot' or 'path2' to expected PNG", "", monotonic_ms() - start_ms)
+    }
+    let act_path = resolve_path_in_cwd(ctx.cwd, chk.path)
+    let exp_path = resolve_path_in_cwd(ctx.cwd, snap_raw)
+
+    let act_bytes = match read_file_bytes_bounded(act_path, MAX_CHECK_FILE_BYTES) {
+      .ok(b) { b }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    if ctx.update_snapshots {
+      // Validate it decodes as a real PNG before saving snapshot!
+      match png_decode_with_limits(act_bytes, ImageLimits.defaults()) {
+        .ok(img) {
+          ensure_parent_dir(exp_path)
+          match atomic_write_bytes(exp_path, act_bytes) {
+            .ok(_) {
+              return check_pass(k, label, "updated PNG snapshot ({img.width}x{img.height}): {snap_raw}", monotonic_ms() - start_ms)
+            }
+            .err(e) { return check_fail(k, label, "failed writing PNG snapshot: {e.message}", "", monotonic_ms() - start_ms) }
+          }
+        }
+        .err(e) { return check_fail(k, label, "actual PNG decode failed: {e}", "", monotonic_ms() - start_ms) }
+      }
+    }
+
+    let exp_bytes = match read_file_bytes_bounded(exp_path, MAX_CHECK_FILE_BYTES) {
+      .ok(b) { b }
+      .err(e) { return check_fail(k, label, "expected PNG missing/unreadable ({exp_path}): {e}", "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    match compare_png_bytes(act_bytes, exp_bytes, chk.max_channel_delta, chk.max_diff_pixels) {
+      .ok(summary) {
+        if summary.matched {
+          return check_pass(k, label, summary.message, dur)
+        }
+        return check_fail(k, label, summary.message, "", dur)
+      }
+      .err(e) { return check_fail(k, label, "PNG diff error: {e}", "", dur) }
+    }
+  }
+
+  // ---------------- Sweat-Native Quality Gates (7) ----------------
+  if k == "sweat_check" {
+    let target = if chk.path.is_empty() { "." } else { chk.path }
+    var argv: List[String] = List.empty()
+    (inout argv).push(ctx.sweat_bin)
+    (inout argv).push("check")
+    (inout argv).push(target)
+    if ctx.strict_security {
+      (inout argv).push("--strict-security")
+    }
+    (inout argv).push("--json")
+    var ei: USize = 0usize
+    while ei < chk.extra_args.len() { (inout argv).push(chk.extra_args[ei]); ei += 1usize }
+    let res = match exec_command(argv, ctx.cwd, ctx.env_keys, ctx.env_vals, ctx.timeout_ms) {
+      .ok(r) { r }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if res.exit_code == 0 {
+      return check_pass(k, label, "sweat check passed ({target}, {res.duration_ms}ms)", dur)
+    }
+    return check_fail(k, label, "sweat check failed (exit {res.exit_code})", res.stdout + "\n" + res.stderr, dur)
+  }
+
+  if k == "sweat_lint_strict" {
+    let target = if chk.path.is_empty() { "." } else { chk.path }
+    var argv: List[String] = List.empty()
+    (inout argv).push(ctx.sweat_bin)
+    (inout argv).push("lint")
+    (inout argv).push(target)
+    (inout argv).push("--strict-security")
+    (inout argv).push("--deny-warnings")
+    (inout argv).push("--json")
+    var ei: USize = 0usize
+    while ei < chk.extra_args.len() { (inout argv).push(chk.extra_args[ei]); ei += 1usize }
+    let res = match exec_command(argv, ctx.cwd, ctx.env_keys, ctx.env_vals, ctx.timeout_ms) {
+      .ok(r) { r }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if res.exit_code == 0 {
+      return check_pass(k, label, "sweat lint --strict-security --deny-warnings passed ({target})", dur)
+    }
+    return check_fail(k, label, "sweat lint strict failed (exit {res.exit_code})", res.stdout + "\n" + res.stderr, dur)
+  }
+
+  if k == "sweat_safety_audit" {
+    let target = if chk.path.is_empty() { "." } else { chk.path }
+    var argv: List[String] = List.empty()
+    (inout argv).push(ctx.sweat_bin)
+    (inout argv).push("safety-audit")
+    (inout argv).push(target)
+    (inout argv).push("--strict")
+    (inout argv).push("--json")
+    let res = match exec_command(argv, ctx.cwd, ctx.env_keys, ctx.env_vals, ctx.timeout_ms) {
+      .ok(r) { r }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if res.exit_code != 0 {
+      return check_fail(k, label, "sweat safety-audit failed (exit {res.exit_code})", res.stdout + "\n" + res.stderr, dur)
+    }
+    let doc = match parse_unique_bounded(res.stdout, MAX_CHECK_JSON_NODES) {
+      .ok(d) { d }
+      .err(e) { return check_fail(k, label, "safety-audit JSON parse error: {e}", res.stdout, dur) }
+    }
+    let findings = match doc.obj_get(doc.root, "findings_count") {
+      .some(nid) { match doc.as_int(nid) { .some(v) { v } .none { -1 } } }
+      .none { -1 }
+    }
+    if findings == 0 {
+      return check_pass(k, label, "safety-audit --strict clean (0 findings)", dur)
+    }
+    return check_fail(k, label, "safety-audit reported {findings} finding(s)", res.stdout, dur)
+  }
+
+  if k == "sweat_test_leaks" {
+    let target = if chk.path.is_empty() { "." } else { chk.path }
+    var argv: List[String] = List.empty()
+    (inout argv).push(ctx.sweat_bin)
+    (inout argv).push("test")
+    (inout argv).push(target)
+    (inout argv).push("--check-leaks")
+    (inout argv).push("--json")
+    var ei: USize = 0usize
+    while ei < chk.extra_args.len() { (inout argv).push(chk.extra_args[ei]); ei += 1usize }
+    let res = match exec_command(argv, ctx.cwd, ctx.env_keys, ctx.env_vals, ctx.timeout_ms) {
+      .ok(r) { r }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if res.exit_code != 0 {
+      return check_fail(k, label, "sweat test --check-leaks failed (exit {res.exit_code})", res.stdout + "\n" + res.stderr, dur)
+    }
+    let doc = match parse_unique_bounded(res.stdout.trim(), MAX_CHECK_JSON_NODES) {
+      .ok(d) { d }
+      .err(e) { return check_fail(k, label, "sweat test JSON parse error: {e}", res.stdout, dur) }
+    }
+    let failed = match doc.obj_get(doc.root, "failed") {
+      .some(nid) { match doc.as_int(nid) { .some(v) { v } .none { -1 } } }
+      .none { -1 }
+    }
+    let passed = match doc.obj_get(doc.root, "passed") {
+      .some(nid) { match doc.as_int(nid) { .some(v) { v } .none { 0 } } }
+      .none { 0 }
+    }
+    let ok = match doc.obj_get(doc.root, "ok") {
+      .some(nid) { match doc.as_bool(nid) { .some(b) { b } .none { false } } }
+      .none { false }
+    }
+    if ok && failed == 0 {
+      return check_pass(k, label, "sweat test --check-leaks: {passed} passed, 0 failed, 0 leaks", dur)
+    }
+    return check_fail(k, label, "sweat test --check-leaks failed ({failed} failed)", res.stdout, dur)
+  }
+
+  if k == "sweat_binary_max_bytes" {
+    let target = if chk.path.is_empty() { "." } else { chk.path }
+    let limit = if chk.has_max_int { chk.max_int } else { chk.expected_int }
+    if limit <= 0 {
+      return check_fail(k, label, "sweat_binary_max_bytes requires positive max_bytes", "", monotonic_ms() - start_ms)
+    }
+    let out_bin = temp_binary_path(ctx.cwd)
+    var argv: List[String] = List.empty()
+    (inout argv).push(ctx.sweat_bin)
+    (inout argv).push("build")
+    (inout argv).push(target)
+    (inout argv).push("--release")
+    (inout argv).push("--strip")
+    (inout argv).push("-o")
+    (inout argv).push(out_bin)
+    var ei: USize = 0usize
+    while ei < chk.extra_args.len() { (inout argv).push(chk.extra_args[ei]); ei += 1usize }
+    let res = match exec_command(argv, ctx.cwd, ctx.env_keys, ctx.env_vals, ctx.timeout_ms) {
+      .ok(r) { r }
+      .err(e) {
+        let _ = remove_file(out_bin)
+        return check_fail(k, label, e, "", monotonic_ms() - start_ms)
+      }
+    }
+    let dur = monotonic_ms() - start_ms
+    if res.exit_code != 0 {
+      let _ = remove_file(out_bin)
+      return check_fail(k, label, "sweat build --release --strip failed (exit {res.exit_code})", res.stdout + "\n" + res.stderr, dur)
+    }
+    let sz = match file_size(out_bin) {
+      .ok(v) { v }
+      .err(e) {
+        let _ = remove_file(out_bin)
+        return check_fail(k, label, "cannot stat built binary: {e.message}", "", dur)
+      }
+    }
+    let _ = remove_file(out_bin)
+    let passed = sz <= to_u64(limit)
+    let msg = if passed {
+      "stripped binary {sz} B <= {limit} B"
+    } else {
+      "stripped binary {sz} B exceeded budget {limit} B"
+    }
+    return CheckResult(
+      kind: k,
+      name: label,
+      passed: passed,
+      message: msg,
+      diff: "",
+      duration_ms: dur,
+      binary_bytes: sz,
+      has_binary_bytes: true,
+      warning: false
+    )
+  }
+
+  if k == "sweat_stack_max_bytes" {
+    let target = if chk.path.is_empty() { "." } else { chk.path }
+    let limit = if chk.has_max_int { chk.max_int } else { chk.expected_int }
+    if limit <= 0 {
+      return check_fail(k, label, "sweat_stack_max_bytes requires positive max_bytes", "", monotonic_ms() - start_ms)
+    }
+    var argv: List[String] = List.empty()
+    (inout argv).push(ctx.sweat_bin)
+    (inout argv).push("stack-depth")
+    (inout argv).push(target)
+    (inout argv).push("--max-bytes")
+    (inout argv).push(String.from_int(limit))
+    (inout argv).push("--json")
+    let res = match exec_command(argv, ctx.cwd, ctx.env_keys, ctx.env_vals, ctx.timeout_ms) {
+      .ok(r) { r }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    let doc = match parse_unique_bounded(res.stdout.trim(), MAX_CHECK_JSON_NODES) {
+      .ok(d) { d }
+      .err(_) {
+        return check_fail(k, label, "sweat stack-depth failed (exit {res.exit_code})", res.stdout + "\n" + res.stderr, dur)
+      }
+    }
+    let ok = match doc.obj_get(doc.root, "ok") {
+      .some(nid) { match doc.as_bool(nid) { .some(b) { b } .none { false } } }
+      .none { false }
+    }
+    let max_sb = match doc.obj_get(doc.root, "max_stack_bytes") {
+      .some(nid) { match doc.as_int(nid) { .some(v) { v } .none { -1 } } }
+      .none { -1 }
+    }
+    if res.exit_code == 0 && ok && max_sb >= 0 && max_sb <= limit {
+      return check_pass(k, label, "max stack depth {max_sb} B <= {limit} B", dur)
+    }
+    return check_fail(k, label, "stack depth {max_sb} B exceeded limit {limit} B (exit {res.exit_code})", res.stdout, dur)
+  }
+
+  if k == "sweat_allocs_max" {
+    let target = if chk.path.is_empty() { "." } else { chk.path }
+    let limit = if chk.has_max_int { chk.max_int } else { chk.expected_int }
+    if limit < 0 {
+      return check_fail(k, label, "sweat_allocs_max requires non-negative max_allocs", "", monotonic_ms() - start_ms)
+    }
+    var argv: List[String] = List.empty()
+    (inout argv).push(ctx.sweat_bin)
+    (inout argv).push("test")
+    (inout argv).push(target)
+    (inout argv).push("--max-allocs")
+    (inout argv).push(String.from_int(limit))
+    (inout argv).push("--json")
+    let res = match exec_command(argv, ctx.cwd, ctx.env_keys, ctx.env_vals, ctx.timeout_ms) {
+      .ok(r) { r }
+      .err(e) { return check_fail(k, label, e, "", monotonic_ms() - start_ms) }
+    }
+    let dur = monotonic_ms() - start_ms
+    if res.exit_code != 0 {
+      return check_fail(k, label, "sweat test --max-allocs {limit} failed (exit {res.exit_code})", res.stdout + "\n" + res.stderr, dur)
+    }
+    let doc = match parse_unique_bounded(res.stdout.trim(), MAX_CHECK_JSON_NODES) {
+      .ok(d) { d }
+      .err(e) { return check_fail(k, label, "sweat test JSON parse error: {e}", res.stdout, dur) }
+    }
+    let failed = match doc.obj_get(doc.root, "failed") {
+      .some(nid) { match doc.as_int(nid) { .some(v) { v } .none { -1 } } }
+      .none { -1 }
+    }
+    let ok = match doc.obj_get(doc.root, "ok") {
+      .some(nid) { match doc.as_bool(nid) { .some(b) { b } .none { false } } }
+      .none { false }
+    }
+    if ok && failed == 0 {
+      return check_pass(k, label, "sweat test --max-allocs {limit} passed", dur)
+    }
+    return check_fail(k, label, "sweat test --max-allocs {limit} failed ({failed} failed)", res.stdout, dur)
+  }
+
+  check_fail(k, label, "unknown check kind: '{k}'", "", monotonic_ms() - start_ms)
+}
+
+// =========================================================================
+// Utility: BLAKE3 Hash of Strings/Bytes (used by runner digest too)
+// =========================================================================
+
+/// Returns the lowercase 64-char hex BLAKE3-256 digest of `s`.
+pub fn blake3_str_hex(s: String) -> String {
+  var h = Blake3Hasher.new()
+  (inout h).update_str(s)
+  bytes_to_hex(h.finalize())
+}

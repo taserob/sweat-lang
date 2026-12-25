@@ -3,28 +3,21 @@ module stoml.main
 use std.env (args)
 use std.io (println, eprintln, print, BufReader)
 use std.fs (read_to_string, atomic_write)
+use std.mem (replace)
 use std.proc (exit)
 use std.rt (to_usize, to_int, to_u32, to_u8, to_u64)
+use std.strings (Builder)
 
 // stoml — TOML 1.0/1.1 query, edit, validate, and format.
 //
-// The parser builds a value tree for check/get/to-json while recording
-// the source span of every key/value assignment and table header.
-// set/del/fmt work on those spans so comments, blank lines, and key
-// order survive edits byte-for-byte outside the replaced value.
+// Uses a flat arena tree with intrusive child lists and lazy per-table
+// hash indices (zero CoW cloning, O(1) key lookup), zero-copy slicing
+// for unescaped keys/strings/numbers, and std.strings.Builder for JSON
+// and formatted output. set/del/fmt record source spans so comments,
+// blank lines, and key order survive edits byte-for-byte.
 
-struct Pair {
-  key: String
-  val: Value
-}
-
-struct Value {
-  kind: U8
-  text: String
-  items: List[Value]
-  pairs: List[Pair]
-  meta: U32
-}
+const NO_IDX: USize = 0xffffffffffffffffusize
+const MAP_THRESHOLD: USize = 8usize
 
 const VK_TABLE: U8 = 0u8
 const VK_ARRAY: U8 = 1u8
@@ -40,12 +33,104 @@ const META_INLINE: U32 = 4u32
 const META_IMPLICIT: U32 = 8u32
 const META_TABLE_ARRAY: U32 = 16u32
 
-fn vtable(meta: U32) -> Value {
-  Value(kind: VK_TABLE, text: "", items: List.empty(), pairs: List.empty(), meta: meta)
+struct Tree {
+  n_kind: List[U8]
+  n_meta: List[U32]
+  n_text: List[String]
+  n_head: List[USize]
+  n_tail: List[USize]
+  n_count: List[USize]
+  n_map: List[USize]
+  p_key: List[String]
+  p_val: List[USize]
+  p_next: List[USize]
+  a_val: List[USize]
+  a_next: List[USize]
+  maps: List[Map[String, USize]]
 }
 
-fn vscalar(kind: U8, text: String) -> Value {
-  Value(kind: kind, text: text, items: List.empty(), pairs: List.empty(), meta: 0u32)
+fn new_tree() -> Tree {
+  var t = Tree(
+    n_kind: List.empty(), n_meta: List.empty(), n_text: List.empty(),
+    n_head: List.empty(), n_tail: List.empty(), n_count: List.empty(), n_map: List.empty(),
+    p_key: List.empty(), p_val: List.empty(), p_next: List.empty(),
+    a_val: List.empty(), a_next: List.empty(),
+    maps: List.empty()
+  )
+  let _ = tree_add_node(inout t, VK_TABLE, "", 0u32)
+  t
+}
+
+@inline(always)
+fn tree_add_node(inout t: Tree, kind: U8, text: String, meta: U32) -> USize {
+  let id = t.n_kind.len()
+  (inout t.n_kind).push(kind)
+  (inout t.n_meta).push(meta)
+  (inout t.n_text).push(text)
+  (inout t.n_head).push(NO_IDX)
+  (inout t.n_tail).push(NO_IDX)
+  (inout t.n_count).push(0usize)
+  (inout t.n_map).push(NO_IDX)
+  id
+}
+
+fn tree_find_pair(ref t: Tree, tbl: USize, ref key: String) -> USize {
+  let mid = t.n_map[tbl]
+  if mid != NO_IDX {
+    return t.maps[mid].get(key) else NO_IDX
+  }
+  var cur = t.n_head[tbl]
+  while cur != NO_IDX {
+    if t.p_key[cur] == key { return t.p_val[cur] }
+    cur = t.p_next[cur]
+  }
+  NO_IDX
+}
+
+fn tree_add_pair(inout t: Tree, tbl: USize, key: String, val: USize) -> Unit {
+  let pid = t.p_key.len()
+  (inout t.p_key).push(key)
+  (inout t.p_val).push(val)
+  (inout t.p_next).push(NO_IDX)
+  let tail = t.n_tail[tbl]
+  if tail == NO_IDX {
+    t.n_head[tbl] = pid
+  } else {
+    t.p_next[tail] = pid
+  }
+  t.n_tail[tbl] = pid
+  let cnt = t.n_count[tbl] + 1usize
+  t.n_count[tbl] = cnt
+  let mid = t.n_map[tbl]
+  if mid != NO_IDX {
+    var m = replace(inout t.maps[mid], Map.empty())
+    (inout m).set(key, val)
+    t.maps[mid] = m
+  } else if cnt >= MAP_THRESHOLD {
+    var m: Map[String, USize] = Map.with_capacity(16usize)
+    var cur = t.n_head[tbl]
+    while cur != NO_IDX {
+      (inout m).set(t.p_key[cur], t.p_val[cur])
+      cur = t.p_next[cur]
+    }
+    let new_mid = t.maps.len()
+    (inout t.maps).push(m)
+    t.n_map[tbl] = new_mid
+  }
+}
+
+fn tree_add_item(inout t: Tree, arr: USize, val: USize) -> Unit {
+  let aid = t.a_val.len()
+  (inout t.a_val).push(val)
+  (inout t.a_next).push(NO_IDX)
+  let tail = t.n_tail[arr]
+  if tail == NO_IDX {
+    t.n_head[arr] = aid
+  } else {
+    t.a_next[tail] = aid
+  }
+  t.n_tail[arr] = aid
+  t.n_count[arr] = t.n_count[arr] + 1usize
 }
 
 struct Assign {
@@ -73,7 +158,7 @@ struct Span {
 }
 
 struct Doc {
-  root: Value
+  tree: Tree
   assigns: List[Assign]
   headers: List[HeaderRec]
   spans: List[Span]
@@ -84,13 +169,20 @@ struct KeyComp {
   indices: List[Int]
 }
 
+@inline(always)
 fn is_digit(b: U8) -> Bool { b >= 48u8 && b <= 57u8 }
+
+@inline(always)
 fn is_bare(b: U8) -> Bool {
   (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || is_digit(b) || b == 95u8 || b == 45u8
 }
+
+@inline(always)
 fn is_hex(b: U8) -> Bool {
   is_digit(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
 }
+
+@inline(always)
 fn hex_val(b: U8) -> U32 {
   if b >= 48u8 && b <= 57u8 { to_u32(b - 48u8) }
   else if b >= 97u8 && b <= 102u8 { to_u32(b - 97u8) + 10u32 }
@@ -98,79 +190,52 @@ fn hex_val(b: U8) -> U32 {
   else { 0u32 }
 }
 
-fn digits_value(s: String) -> U32 {
-  var v = 0u32
-  var i = 0usize
-  while i < s.len() {
-    v = v * 10u32 + to_u32(s.byte_at(i) - 48u8)
-    i += 1usize
-  }
-  v
-}
-
-fn append_utf8(inout s: String, cp: U32) -> Unit {
+fn append_utf8_bytes(inout bs: Bytes, cp: U32) -> Unit {
   if cp < 128u32 {
-    s = s + String.from_byte(to_u8(cp))
+    bs.push(to_u8(cp))
   } else if cp < 2048u32 {
-    s = s + String.from_byte(to_u8(192u32 | (cp >> 6u32)))
-    s = s + String.from_byte(to_u8(128u32 | (cp & 63u32)))
+    bs.push(to_u8(192u32 | (cp >> 6u32)))
+    bs.push(to_u8(128u32 | (cp & 63u32)))
   } else if cp < 65536u32 {
-    s = s + String.from_byte(to_u8(224u32 | (cp >> 12u32)))
-    s = s + String.from_byte(to_u8(128u32 | ((cp >> 6u32) & 63u32)))
-    s = s + String.from_byte(to_u8(128u32 | (cp & 63u32)))
+    bs.push(to_u8(224u32 | (cp >> 12u32)))
+    bs.push(to_u8(128u32 | ((cp >> 6u32) & 63u32)))
+    bs.push(to_u8(128u32 | (cp & 63u32)))
   } else {
-    s = s + String.from_byte(to_u8(240u32 | (cp >> 18u32)))
-    s = s + String.from_byte(to_u8(128u32 | ((cp >> 12u32) & 63u32)))
-    s = s + String.from_byte(to_u8(128u32 | ((cp >> 6u32) & 63u32)))
-    s = s + String.from_byte(to_u8(128u32 | (cp & 63u32)))
+    bs.push(to_u8(240u32 | (cp >> 18u32)))
+    bs.push(to_u8(128u32 | ((cp >> 12u32) & 63u32)))
+    bs.push(to_u8(128u32 | ((cp >> 6u32) & 63u32)))
+    bs.push(to_u8(128u32 | (cp & 63u32)))
   }
 }
 
 fn basic_quote(s: String) -> String {
-  var out = "\""
-  var i = 0usize
-  while i < s.len() {
-    let b = s.byte_at(i)
-    if b == 34u8 { out = out + "\\\"" }
-    else if b == 92u8 { out = out + "\\\\" }
-    else if b == 8u8 { out = out + "\\b" }
-    else if b == 9u8 { out = out + "\\t" }
-    else if b == 10u8 { out = out + "\\n" }
-    else if b == 12u8 { out = out + "\\f" }
-    else if b == 13u8 { out = out + "\\r" }
-    else if b < 32u8 {
-      out = out + "\\u00"
-      out = out + String.from_byte(if b >= 16u8 { 48u8 + (b >> 4u8) } else { 87u8 + b })
-      out = out + String.from_byte(if b % 16u8 >= 10u8 { 87u8 + (b % 16u8) } else { 48u8 + (b % 16u8) })
-    } else {
-      out = out + String.from_byte(b)
-    }
-    i += 1usize
-  }
-  out + "\""
+  var b = Builder.with_capacity(s.len() + 2usize)
+  b.append_json_quoted(s)
+  b.as_string()
 }
 
-fn json_quote(s: String) -> String { basic_quote(s) }
-
-fn render_component(name: String) -> String {
-  var bare = name.len() > 0usize
+fn render_component(ref name: String) -> String {
+  let n = name.len()
+  if n == 0usize { return "\"\"" }
   var i = 0usize
-  while bare && i < name.len() {
-    if !is_bare(name.byte_at(i)) { bare = false }
+  while i < n {
+    if !is_bare(name.byte_at(i)) { return basic_quote(name) }
     i += 1usize
   }
-  if bare { name } else { basic_quote(name) }
+  name
 }
 
-fn render_path(comps: List[String]) -> String {
-  var out = ""
+fn render_path(ref comps: List[String]) -> String {
+  if comps.len() == 1usize { return render_component(comps[0usize]) }
+  var b = Builder.new()
   var i = 0usize
   while i < comps.len() {
-    if i > 0usize { out = out + "." }
-    out = out + render_component(comps[i])
+    if i > 0usize { b.push_str(".") }
+    let rc = render_component(comps[i])
+    b.push_str(rc)
     i += 1usize
   }
-  out
+  b.as_string()
 }
 
 fn rtrim(s: String) -> String {
@@ -178,168 +243,184 @@ fn rtrim(s: String) -> String {
   while end > 0usize && (s.byte_at(end - 1usize) == 32u8 || s.byte_at(end - 1usize) == 9u8 || s.byte_at(end - 1usize) == 13u8) {
     end -= 1usize
   }
+  if end == s.len() { return s }
   s.slice(0usize, end)
 }
 
 // ---------- tree insertion with TOML definition rules ----------
 
-fn find_pair(ref tbl: Value, key: String) -> Option[USize] {
-  var i = 0usize
-  while i < tbl.pairs.len() {
-    if tbl.pairs[i].key == key { return Option.some(i) }
-    i += 1usize
-  }
-  Option.none
-}
-
-fn insert_rec(inout tbl: Value, comps: List[String], idx: USize, val: Value, mode: U8) -> Bool {
-  let last = idx + 1usize == comps.len()
-  let key = comps[idx]
-  if last {
-    if mode == 0u8 {
-      if find_pair(ref tbl, key).is_some() { return false }
-      (inout tbl.pairs).push(Pair(key: key, val: val))
-      return true
-    }
-    if mode == 1u8 {
-      match find_pair(ref tbl, key) {
-        .none {
-          (inout tbl.pairs).push(Pair(key: key, val: vtable(META_HEADER)))
-          true
-        }
-        .some(j) {
-          var child = tbl.pairs[j].val
-          if child.kind != VK_TABLE { return false }
-          if (child.meta & (META_HEADER | META_DOTTED | META_INLINE)) != 0u32 { return false }
-          child.meta = child.meta | META_HEADER
-          tbl.pairs[j] = Pair(key: key, val: child)
-          true
-        }
-      }
+// Insert `comps` starting at `start_tbl`. Returns target node id or NO_IDX on conflict.
+fn insert_path(inout t: Tree, start_tbl: USize, ref comps: List[String], val_id: USize, mode: U8) -> USize {
+  let n = comps.len()
+  var tbl = start_tbl
+  var idx = 0usize
+  while idx + 1usize < n {
+    let key = comps[idx]
+    let existing = tree_find_pair(t, tbl, key)
+    if existing == NO_IDX {
+      let cm = if mode == 0u8 { META_DOTTED } else { META_IMPLICIT }
+      let child = tree_add_node(inout t, VK_TABLE, "", cm)
+      tree_add_pair(inout t, tbl, key, child)
+      tbl = child
     } else {
-      match find_pair(ref tbl, key) {
-        .none {
-          var arr = Value(kind: VK_ARRAY, text: "", items: List.empty(), pairs: List.empty(), meta: META_TABLE_ARRAY)
-          (inout arr.items).push(vtable(META_HEADER))
-          (inout tbl.pairs).push(Pair(key: key, val: arr))
-          true
-        }
-        .some(j) {
-          var child = tbl.pairs[j].val
-          if child.kind != VK_ARRAY || (child.meta & META_TABLE_ARRAY) == 0u32 { return false }
-          (inout child.items).push(vtable(META_HEADER))
-          tbl.pairs[j] = Pair(key: key, val: child)
-          true
-        }
+      let meta = t.n_meta[existing]
+      if (meta & META_TABLE_ARRAY) != 0u32 {
+        let tail = t.n_tail[existing]
+        if tail == NO_IDX { return NO_IDX }
+        let elem = t.a_val[tail]
+        if t.n_kind[elem] != VK_TABLE { return NO_IDX }
+        tbl = elem
+      } else {
+        if t.n_kind[existing] != VK_TABLE { return NO_IDX }
+        if (meta & META_INLINE) != 0u32 { return NO_IDX }
+        if mode != 0u8 && (meta & META_DOTTED) != 0u32 { return NO_IDX }
+        tbl = existing
       }
     }
-  } else {
-    match find_pair(ref tbl, key) {
-      .none {
-        let cm = if mode == 0u8 { META_DOTTED } else { META_IMPLICIT }
-        var child = vtable(cm)
-        let ok = insert_rec(inout child, comps, idx + 1usize, val, mode)
-        if ok { (inout tbl.pairs).push(Pair(key: key, val: child)) }
-        ok
-      }
-      .some(j) {
-        var child = tbl.pairs[j].val
-        if (child.meta & META_TABLE_ARRAY) != 0u32 {
-          if child.items.is_empty() { return false }
-          var elem = child.items[child.items.len() - 1usize]
-          if elem.kind != VK_TABLE { return false }
-          let ok = insert_rec(inout elem, comps, idx + 1usize, val, mode)
-          if ok {
-            child.items[child.items.len() - 1usize] = elem
-            tbl.pairs[j] = Pair(key: key, val: child)
-          }
-          return ok
-        }
-        if child.kind != VK_TABLE { return false }
-        if (child.meta & META_INLINE) != 0u32 { return false }
-        if mode != 0u8 && (child.meta & META_DOTTED) != 0u32 { return false }
-        let ok = insert_rec(inout child, comps, idx + 1usize, val, mode)
-        if ok { tbl.pairs[j] = Pair(key: key, val: child) }
-        ok
-      }
-    }
+    idx += 1usize
   }
+  let key = comps[n - 1usize]
+  let existing = tree_find_pair(t, tbl, key)
+  if mode == 0u8 {
+    if existing != NO_IDX { return NO_IDX }
+    tree_add_pair(inout t, tbl, key, val_id)
+    return val_id
+  }
+  if mode == 1u8 {
+    if existing == NO_IDX {
+      let child = tree_add_node(inout t, VK_TABLE, "", META_HEADER)
+      tree_add_pair(inout t, tbl, key, child)
+      return child
+    }
+    if t.n_kind[existing] != VK_TABLE { return NO_IDX }
+    let meta = t.n_meta[existing]
+    if (meta & (META_HEADER | META_DOTTED | META_INLINE)) != 0u32 { return NO_IDX }
+    t.n_meta[existing] = meta | META_HEADER
+    return existing
+  }
+  // mode == 2: [[array_of_tables]]
+  if existing == NO_IDX {
+    let arr = tree_add_node(inout t, VK_ARRAY, "", META_TABLE_ARRAY)
+    let elem = tree_add_node(inout t, VK_TABLE, "", META_HEADER)
+    tree_add_item(inout t, arr, elem)
+    tree_add_pair(inout t, tbl, key, arr)
+    return elem
+  }
+  if t.n_kind[existing] != VK_ARRAY || (t.n_meta[existing] & META_TABLE_ARRAY) == 0u32 { return NO_IDX }
+  let elem = tree_add_node(inout t, VK_TABLE, "", META_HEADER)
+  tree_add_item(inout t, existing, elem)
+  elem
 }
 
-fn canonical_of(root: Value, comps: List[String]) -> String {
-  var cur = root
-  var out = ""
+fn canonical_of(ref t: Tree, ref comps: List[String]) -> String {
+  var cur = 0usize
+  var b = Builder.new()
   var i = 0usize
   while i < comps.len() {
-    if (cur.meta & META_TABLE_ARRAY) != 0u32 && cur.kind == VK_ARRAY {
-      if cur.items.is_empty() { return out }
-      cur = cur.items[cur.items.len() - 1usize]
+    if (t.n_meta[cur] & META_TABLE_ARRAY) != 0u32 && t.n_kind[cur] == VK_ARRAY {
+      let tail = t.n_tail[cur]
+      if tail == NO_IDX { return b.as_string() }
+      cur = t.a_val[tail]
     }
-    if i > 0usize { out = out + "." }
-    out = out + render_component(comps[i])
-    match find_pair(ref cur, comps[i]) {
-      .some(j) {
-        cur = cur.pairs[j].val
-        if (cur.meta & META_TABLE_ARRAY) != 0u32 && cur.kind == VK_ARRAY {
-          out = out + "[{cur.items.len() - 1usize}]"
-          if !cur.items.is_empty() { cur = cur.items[cur.items.len() - 1usize] }
-        }
-      }
-      .none { return out }
+    if i > 0usize { b.push_str(".") }
+    let rc = render_component(comps[i])
+    b.push_str(rc)
+    let found = tree_find_pair(t, cur, comps[i])
+    if found == NO_IDX { return b.as_string() }
+    cur = found
+    if (t.n_meta[cur] & META_TABLE_ARRAY) != 0u32 && t.n_kind[cur] == VK_ARRAY {
+      b.push_str("[")
+      b.append_u64(to_u64(t.n_count[cur] - 1usize))
+      b.push_str("]")
+      let tail = t.n_tail[cur]
+      if tail != NO_IDX { cur = t.a_val[tail] }
     }
     i += 1usize
   }
-  out
+  b.as_string()
 }
 
 // ---------- parser ----------
 
+fn line_start_of(ref src: String, pos: USize) -> USize {
+  var i = pos
+  while i > 0usize && src.byte_at(i - 1usize) != 10u8 { i -= 1usize }
+  i
+}
+
+fn line_end_of(ref src: String, pos: USize) -> USize {
+  let n = src.len()
+  var i = pos
+  while i < n && src.byte_at(i) != 10u8 { i += 1usize }
+  i
+}
+
+fn compute_line_col(ref src: String, target: USize, has_bom: Bool) -> (Int, Int) {
+  var line = 1
+  var col = 1
+  var i = 0usize
+  if has_bom && src.len() >= 3usize && target >= 3usize {
+    i = 3usize
+    col = 0
+  }
+  let lim = if target < src.len() { target } else { src.len() }
+  while i < lim {
+    if src.byte_at(i) == 10u8 {
+      line += 1
+      col = 1
+    } else {
+      col += 1
+    }
+    i += 1usize
+  }
+  (line, col)
+}
+
 struct Parser {
   src: String
+  n: USize
   pos: USize
-  line: Int
-  col: Int
-  line_start: USize
+  has_bom: Bool
+  track_spans: Bool
+  err_pos: USize
   err_line: Int
   err_col: Int
   err_msg: String
   assigns: List[Assign]
   headers: List[HeaderRec]
   spans: List[Span]
-  cur_comps: List[String]
+  cur_tbl: USize
+  cur_depth: Int
   cur_canon: String
   last_inline_close: USize
+  scratch: Bytes
 }
 
 impl Parser {
-  fn eof(ref self) -> Bool { self.pos >= self.src.len() }
+  @inline(always)
+  fn eof(ref self) -> Bool { self.pos >= self.n }
+
+  @inline(always)
   fn peek(ref self) -> U8 {
-    if self.pos < self.src.len() { self.src.byte_at(self.pos) } else { 0u8 }
+    if self.pos < self.n { self.src.byte_at(self.pos) } else { 0u8 }
   }
+
+  @inline(always)
   fn peek_at(ref self, k: USize) -> U8 {
-    if self.pos + k < self.src.len() { self.src.byte_at(self.pos + k) } else { 0u8 }
+    if self.pos + k < self.n { self.src.byte_at(self.pos + k) } else { 0u8 }
   }
-  fn adv(inout self) -> U8 {
-    if self.pos >= self.src.len() { return 0u8 }
-    let b = self.src.byte_at(self.pos)
-    self.pos += 1usize
-    if b == 10u8 {
-      self.line += 1
-      self.col = 1
-      self.line_start = self.pos
-    } else {
-      self.col += 1
-    }
-    b
-  }
+
   fn note_err(inout self, msg: String) -> Bool {
     if self.err_msg.is_empty() {
-      self.err_line = self.line
-      self.err_col = self.col
+      self.err_pos = self.pos
+      let lc = compute_line_col(self.src, self.pos, self.has_bom)
+      self.err_line = lc.0
+      self.err_col = lc.1
       self.err_msg = msg
     }
     false
   }
+
   fn fail_at(inout self, line: Int, col: Int, msg: String) -> Bool {
     if self.err_msg.is_empty() {
       self.err_line = line
@@ -348,29 +429,44 @@ impl Parser {
     }
     false
   }
-  fn bad(ref self) -> Bool { !self.err_msg.is_empty() }
 
+  @inline(always)
   fn skip_ws(inout self) -> Unit {
-    while !self.eof() && (self.peek() == 32u8 || self.peek() == 9u8) { let _ = self.adv() }
-  }
-  fn skip_comment(inout self) -> Bool {
-    // At '#': consume through end of line (not the newline itself).
-    let _ = self.adv()
-    while !self.eof() && self.peek() != 10u8 {
-      let b = self.peek()
-      if b < 32u8 && b != 9u8 { return self.note_err("control character in comment") }
-      let _ = self.adv()
+    var p = self.pos
+    let n = self.n
+    while p < n {
+      let b = self.src.byte_at(p)
+      if b != 32u8 && b != 9u8 { break }
+      p += 1usize
     }
+    self.pos = p
+  }
+
+  fn skip_comment(inout self) -> Bool {
+    var p = self.pos + 1usize
+    let n = self.n
+    while p < n {
+      let b = self.src.byte_at(p)
+      if b == 10u8 { break }
+      if b < 32u8 && b != 9u8 {
+        self.pos = p
+        return self.note_err("control character in comment")
+      }
+      p += 1usize
+    }
+    self.pos = p
     true
   }
+
   fn skip_ws_newlines(inout self) -> Bool {
     loop {
-      let b = self.peek()
+      if self.pos >= self.n { return true }
+      let b = self.src.byte_at(self.pos)
       if b == 32u8 || b == 9u8 || b == 10u8 {
-        let _ = self.adv()
+        self.pos += 1usize
       } else if b == 13u8 {
-        let _ = self.adv()
-        if !self.eof() && self.peek() == 10u8 { let _ = self.adv() }
+        self.pos += 1usize
+        if self.pos < self.n && self.src.byte_at(self.pos) == 10u8 { self.pos += 1usize }
       } else if b == 35u8 {
         if !self.skip_comment() { return false }
       } else {
@@ -378,119 +474,162 @@ impl Parser {
       }
     }
   }
-  fn newline_or_eof(inout self) -> Bool {
-    if self.eof() { return true }
-    let b = self.peek()
+
+  fn end_of_line(inout self) -> Bool {
+    self.skip_ws()
+    if self.pos < self.n && self.src.byte_at(self.pos) == 35u8 {
+      if !self.skip_comment() { return false }
+    }
+    if self.pos >= self.n { return true }
+    let b = self.src.byte_at(self.pos)
     if b == 10u8 {
-      let _ = self.adv()
+      self.pos += 1usize
       return true
     }
     if b == 13u8 {
-      let _ = self.adv()
-      if !self.eof() && self.peek() == 10u8 { let _ = self.adv() }
+      self.pos += 1usize
+      if self.pos < self.n && self.src.byte_at(self.pos) == 10u8 { self.pos += 1usize }
       return true
     }
-    false
-  }
-  // After a value/header on a line: ws, optional comment, then newline/EOF.
-  fn end_of_line(inout self) -> Bool {
-    self.skip_ws()
-    if !self.eof() && self.peek() == 35u8 {
-      if !self.skip_comment() { return false }
-    }
-    if self.eof() { return true }
-    if self.newline_or_eof() { return true }
     self.note_err("expected newline")
   }
 
-  fn parse_escape(inout self, inout out: String) -> Bool {
-    if self.eof() { return self.note_err("unterminated escape sequence") }
-    let e = self.adv()
-    if e == 34u8 { out = out + "\""; return true }
-    if e == 92u8 { out = out + "\\"; return true }
-    if e == 98u8 { out = out + String.from_byte(8u8); return true }
-    if e == 116u8 { out = out + "\t"; return true }
-    if e == 110u8 { out = out + "\n"; return true }
-    if e == 102u8 { out = out + String.from_byte(12u8); return true }
-    if e == 114u8 { out = out + "\r"; return true }
+  fn parse_escape_bytes(inout self) -> Bool {
+    if self.pos >= self.n { return self.note_err("unterminated escape sequence") }
+    let e = self.src.byte_at(self.pos)
+    self.pos += 1usize
+    if e == 34u8 { self.scratch.push(34u8); return true }
+    if e == 92u8 { self.scratch.push(92u8); return true }
+    if e == 98u8 { self.scratch.push(8u8); return true }
+    if e == 116u8 { self.scratch.push(9u8); return true }
+    if e == 110u8 { self.scratch.push(10u8); return true }
+    if e == 102u8 { self.scratch.push(12u8); return true }
+    if e == 114u8 { self.scratch.push(13u8); return true }
     if e == 117u8 || e == 85u8 {
       let n = if e == 117u8 { 4usize } else { 8usize }
       var cp = 0u32
       var k = 0usize
       while k < n {
-        if self.eof() || !is_hex(self.peek()) { return self.note_err("invalid unicode escape") }
-        cp = cp * 16u32 + hex_val(self.adv())
+        if self.pos >= self.n || !is_hex(self.src.byte_at(self.pos)) { return self.note_err("invalid unicode escape") }
+        cp = cp * 16u32 + hex_val(self.src.byte_at(self.pos))
+        self.pos += 1usize
         k += 1usize
       }
       if cp > 1114111u32 || (cp >= 55296u32 && cp <= 57343u32) { return self.note_err("invalid unicode scalar value") }
-      append_utf8(inout out, cp)
+      append_utf8_bytes(inout self.scratch, cp)
       return true
     }
     self.note_err("invalid escape sequence")
   }
 
   fn parse_basic_single(inout self) -> Option[String] {
-    let _ = self.adv()
-    var out = ""
-    loop {
-      if self.eof() { let _ = self.note_err("unterminated string"); return Option.none }
-      let b = self.peek()
+    self.pos += 1usize
+    let start = self.pos
+    var p = start
+    let n = self.n
+    // Fast scan: if no backslash appears before the closing quote, slice once directly.
+    while p < n {
+      let b = self.src.byte_at(p)
       if b == 34u8 {
-        let _ = self.adv()
-        return Option.some(out)
+        self.pos = p + 1usize
+        return Option.some(self.src.slice(start, p))
+      }
+      if b == 92u8 { break }
+      if b == 10u8 || b == 13u8 {
+        self.pos = p
+        let _ = self.note_err("unterminated string")
+        return Option.none
+      }
+      if b < 32u8 && b != 9u8 {
+        self.pos = p
+        let _ = self.note_err("control character in string")
+        return Option.none
+      }
+      p += 1usize
+    }
+    if p >= n {
+      self.pos = p
+      let _ = self.note_err("unterminated string")
+      return Option.none
+    }
+    // Slow path: string contains escapes; build in reusable scratch Bytes by runs.
+    self.scratch.truncate(0usize)
+    if p > start { self.scratch.extend(self.src.slice(start, p)) }
+    self.pos = p
+    loop {
+      if self.pos >= self.n { let _ = self.note_err("unterminated string"); return Option.none }
+      let b = self.src.byte_at(self.pos)
+      if b == 34u8 {
+        self.pos += 1usize
+        return Option.some(self.scratch.as_string())
       }
       if b == 10u8 || b == 13u8 { let _ = self.note_err("unterminated string"); return Option.none }
       if b == 92u8 {
-        let _ = self.adv()
-        if !self.parse_escape(inout out) { return Option.none }
+        self.pos += 1usize
+        if !self.parse_escape_bytes() { return Option.none }
       } else if b < 32u8 && b != 9u8 {
         let _ = self.note_err("control character in string")
         return Option.none
       } else {
-        out = out + String.from_byte(b)
-        let _ = self.adv()
+        let rstart = self.pos
+        var rp = rstart + 1usize
+        while rp < self.n {
+          let rb = self.src.byte_at(rp)
+          if rb == 34u8 || rb == 92u8 || rb < 32u8 { break }
+          rp += 1usize
+        }
+        self.scratch.extend(self.src.slice(rstart, rp))
+        self.pos = rp
       }
     }
   }
 
   fn parse_literal_single(inout self) -> Option[String] {
-    let _ = self.adv()
-    var out = ""
-    loop {
-      if self.eof() { let _ = self.note_err("unterminated string"); return Option.none }
-      let b = self.peek()
+    self.pos += 1usize
+    let start = self.pos
+    var p = start
+    let n = self.n
+    while p < n {
+      let b = self.src.byte_at(p)
       if b == 39u8 {
-        let _ = self.adv()
-        return Option.some(out)
+        self.pos = p + 1usize
+        return Option.some(self.src.slice(start, p))
       }
-      if b == 10u8 || b == 13u8 { let _ = self.note_err("unterminated string"); return Option.none }
-      if b < 32u8 && b != 9u8 { let _ = self.note_err("control character in string"); return Option.none }
-      out = out + String.from_byte(b)
-      let _ = self.adv()
+      if b == 10u8 || b == 13u8 {
+        self.pos = p
+        let _ = self.note_err("unterminated string")
+        return Option.none
+      }
+      if b < 32u8 && b != 9u8 {
+        self.pos = p
+        let _ = self.note_err("control character in string")
+        return Option.none
+      }
+      p += 1usize
     }
+    self.pos = p
+    let _ = self.note_err("unterminated string")
+    Option.none
   }
 
   fn quote_run(ref self, q: U8) -> USize {
-    var n = 0usize
-    while self.peek_at(n) == q { n += 1usize }
-    n
+    var k = 0usize
+    while self.pos + k < self.n && self.src.byte_at(self.pos + k) == q { k += 1usize }
+    k
   }
 
   fn parse_basic_multi(inout self) -> Option[String] {
     let span_start = self.pos
-    let _ = self.adv()
-    let _ = self.adv()
-    let _ = self.adv()
-    if !self.eof() && self.peek() == 10u8 {
-      let _ = self.adv()
-    } else if !self.eof() && self.peek() == 13u8 && self.peek_at(1usize) == 10u8 {
-      let _ = self.adv()
-      let _ = self.adv()
+    self.pos += 3usize
+    if self.pos < self.n && self.src.byte_at(self.pos) == 10u8 {
+      self.pos += 1usize
+    } else if self.pos + 1usize < self.n && self.src.byte_at(self.pos) == 13u8 && self.src.byte_at(self.pos + 1usize) == 10u8 {
+      self.pos += 2usize
     }
-    var out = ""
+    self.scratch.truncate(0usize)
     loop {
-      if self.eof() { let _ = self.note_err("unterminated multiline string"); return Option.none }
-      let b = self.peek()
+      if self.pos >= self.n { let _ = self.note_err("unterminated multiline string"); return Option.none }
+      let b = self.src.byte_at(self.pos)
       if b == 34u8 {
         let run = self.quote_run(34u8)
         if run >= 3usize {
@@ -498,70 +637,64 @@ impl Parser {
           if content > 2usize { content = 2usize }
           var k = 0usize
           while k < content {
-            out = out + "\""
-            let _ = self.adv()
+            self.scratch.push(34u8)
             k += 1usize
           }
-          let _ = self.adv()
-          let _ = self.adv()
-          let _ = self.adv()
-          (inout self.spans).push(Span(start: span_start, end: self.pos))
-          return Option.some(out)
+          self.pos += content + 3usize
+          if self.track_spans { (inout self.spans).push(Span(start: span_start, end: self.pos)) }
+          return Option.some(self.scratch.as_string())
         }
-        out = out + "\""
-        let _ = self.adv()
+        self.scratch.push(34u8)
+        self.pos += 1usize
       } else if b == 92u8 {
-        let save_pos = self.pos
-        let save_line = self.line
-        let save_col = self.col
-        let _ = self.adv()
-        var probe = self.pos
-        while probe < self.src.len() && (self.src.byte_at(probe) == 32u8 || self.src.byte_at(probe) == 9u8) { probe += 1usize }
+        var probe = self.pos + 1usize
+        while probe < self.n && (self.src.byte_at(probe) == 32u8 || self.src.byte_at(probe) == 9u8) { probe += 1usize }
         var is_cont = false
-        if probe < self.src.len() && self.src.byte_at(probe) == 10u8 { is_cont = true }
-        if probe + 1usize < self.src.len() && self.src.byte_at(probe) == 13u8 && self.src.byte_at(probe + 1usize) == 10u8 { is_cont = true }
+        if probe < self.n && self.src.byte_at(probe) == 10u8 { is_cont = true }
+        if probe + 1usize < self.n && self.src.byte_at(probe) == 13u8 && self.src.byte_at(probe + 1usize) == 10u8 { is_cont = true }
         if is_cont {
-          while self.peek() == 32u8 || self.peek() == 9u8 || self.peek() == 10u8 || self.peek() == 13u8 {
-            let _ = self.adv()
+          self.pos += 1usize
+          while self.pos < self.n {
+            let wb = self.src.byte_at(self.pos)
+            if wb == 32u8 || wb == 9u8 || wb == 10u8 || wb == 13u8 { self.pos += 1usize } else { break }
           }
         } else {
-          self.pos = save_pos
-          self.line = save_line
-          self.col = save_col
-          self.line_start = save_pos
-          let _ = self.adv()
-          if !self.parse_escape(inout out) { return Option.none }
+          self.pos += 1usize
+          if !self.parse_escape_bytes() { return Option.none }
         }
       } else if b == 13u8 {
         if self.peek_at(1usize) != 10u8 { let _ = self.note_err("control character in string"); return Option.none }
-        out = out + "\n"
-        let _ = self.adv()
-        let _ = self.adv()
+        self.scratch.push(10u8)
+        self.pos += 2usize
       } else if b < 32u8 && b != 9u8 && b != 10u8 {
         let _ = self.note_err("control character in string")
         return Option.none
       } else {
-        out = out + String.from_byte(b)
-        let _ = self.adv()
+        let rstart = self.pos
+        var rp = rstart + 1usize
+        while rp < self.n {
+          let rb = self.src.byte_at(rp)
+          if rb == 34u8 || rb == 92u8 || rb == 13u8 || (rb < 32u8 && rb != 9u8 && rb != 10u8) { break }
+          rp += 1usize
+        }
+        self.scratch.extend(self.src.slice(rstart, rp))
+        self.pos = rp
       }
     }
   }
 
   fn parse_literal_multi(inout self) -> Option[String] {
     let span_start = self.pos
-    let _ = self.adv()
-    let _ = self.adv()
-    let _ = self.adv()
-    if !self.eof() && self.peek() == 10u8 {
-      let _ = self.adv()
-    } else if !self.eof() && self.peek() == 13u8 && self.peek_at(1usize) == 10u8 {
-      let _ = self.adv()
-      let _ = self.adv()
+    self.pos += 3usize
+    if self.pos < self.n && self.src.byte_at(self.pos) == 10u8 {
+      self.pos += 1usize
+    } else if self.pos + 1usize < self.n && self.src.byte_at(self.pos) == 13u8 && self.src.byte_at(self.pos + 1usize) == 10u8 {
+      self.pos += 2usize
     }
-    var out = ""
+    self.scratch.truncate(0usize)
     loop {
-      if self.eof() { let _ = self.note_err("unterminated multiline string"); return Option.none }
-      let b = self.peek()
+      if self.pos >= self.n { let _ = self.note_err("unterminated multiline string"); return Option.none }
+      let b = self.src.byte_at(self.pos)
       if b == 39u8 {
         let run = self.quote_run(39u8)
         if run >= 3usize {
@@ -569,49 +702,51 @@ impl Parser {
           if content > 2usize { content = 2usize }
           var k = 0usize
           while k < content {
-            out = out + "'"
-            let _ = self.adv()
+            self.scratch.push(39u8)
             k += 1usize
           }
-          let _ = self.adv()
-          let _ = self.adv()
-          let _ = self.adv()
-          (inout self.spans).push(Span(start: span_start, end: self.pos))
-          return Option.some(out)
+          self.pos += content + 3usize
+          if self.track_spans { (inout self.spans).push(Span(start: span_start, end: self.pos)) }
+          return Option.some(self.scratch.as_string())
         }
-        out = out + "'"
-        let _ = self.adv()
+        self.scratch.push(39u8)
+        self.pos += 1usize
       } else if b == 13u8 {
         if self.peek_at(1usize) != 10u8 { let _ = self.note_err("control character in string"); return Option.none }
-        out = out + "\n"
-        let _ = self.adv()
-        let _ = self.adv()
+        self.scratch.push(10u8)
+        self.pos += 2usize
       } else if b < 32u8 && b != 9u8 && b != 10u8 {
         let _ = self.note_err("control character in string")
         return Option.none
       } else {
-        out = out + String.from_byte(b)
-        let _ = self.adv()
+        let rstart = self.pos
+        var rp = rstart + 1usize
+        while rp < self.n {
+          let rb = self.src.byte_at(rp)
+          if rb == 39u8 || rb == 13u8 || (rb < 32u8 && rb != 9u8 && rb != 10u8) { break }
+          rp += 1usize
+        }
+        self.scratch.extend(self.src.slice(rstart, rp))
+        self.pos = rp
       }
     }
   }
 
   fn parse_key_component(inout self) -> Option[String] {
     self.skip_ws()
-    if self.eof() { let _ = self.note_err("expected key"); return Option.none }
-    let b = self.peek()
+    if self.pos >= self.n { let _ = self.note_err("expected key"); return Option.none }
+    let b = self.src.byte_at(self.pos)
     if b == 34u8 { return self.parse_basic_single() }
     if b == 39u8 { return self.parse_literal_single() }
-    var out = ""
-    while !self.eof() && is_bare(self.peek()) {
-      out = out + String.from_byte(self.peek())
-      let _ = self.adv()
-    }
-    if out.is_empty() {
+    let start = self.pos
+    var p = start
+    while p < self.n && is_bare(self.src.byte_at(p)) { p += 1usize }
+    if p == start {
       let _ = self.note_err("expected key")
       return Option.none
     }
-    Option.some(out)
+    self.pos = p
+    Option.some(self.src.slice(start, p))
   }
 
   fn parse_dotted_key(inout self) -> Option[List[String]] {
@@ -622,8 +757,8 @@ impl Parser {
     }
     loop {
       self.skip_ws()
-      if !self.eof() && self.peek() == 46u8 {
-        let _ = self.adv()
+      if self.pos < self.n && self.src.byte_at(self.pos) == 46u8 {
+        self.pos += 1usize
         match self.parse_key_component() {
           .some(c) { (inout comps).push(c) }
           .none { return Option.none }
@@ -634,41 +769,23 @@ impl Parser {
     }
   }
 
-  fn scan_digits(inout self, base_kind: U8, inout digits: String) -> Bool {
-    // Digits with single underscores between digits; underscores stripped.
-    // base_kind 10 = decimal, 16 = hex.
-    var count = 0usize
-    var prev_digit = false
-    while !self.eof() {
-      let b = self.peek()
-      let ok_digit = if base_kind == 16u8 { is_hex(b) } else { is_digit(b) }
-      if ok_digit {
-        digits = digits + String.from_byte(b)
-        count += 1usize
-        prev_digit = true
-        let _ = self.adv()
-      } else if b == 95u8 {
-        if !prev_digit { return self.note_err("invalid underscore in number") }
-        let nxt = self.peek_at(1usize)
-        let ok_next = if base_kind == 16u8 { is_hex(nxt) } else { is_digit(nxt) }
-        if self.eof() || !ok_next { return self.note_err("invalid underscore in number") }
-        prev_digit = false
-        let _ = self.adv()
-      } else {
-        break
-      }
-    }
-    if count == 0 { return self.note_err("invalid number") }
-    true
-  }
-
+  @inline(always)
   fn num_delimiter_ok(ref self) -> Bool {
-    if self.eof() { return true }
-    let b = self.peek()
+    if self.pos >= self.n { return true }
+    let b = self.src.byte_at(self.pos)
     !(is_bare(b) || b == 46u8 || b == 43u8 || b == 45u8 || b == 58u8)
   }
 
-  fn parse_datetime(inout self) -> Option[Value] {
+  fn parse_2_digits(inout self) -> Option[U32] {
+    if self.pos + 2usize > self.n { return Option.none }
+    let a = self.src.byte_at(self.pos)
+    let b = self.src.byte_at(self.pos + 1usize)
+    if !is_digit(a) || !is_digit(b) { return Option.none }
+    self.pos += 2usize
+    Option.some(to_u32(a - 48u8) * 10u32 + to_u32(b - 48u8))
+  }
+
+  fn parse_datetime(inout self, inout t: Tree) -> USize {
     let start = self.pos
     var is_datetime = false
     var is_date = false
@@ -678,39 +795,17 @@ impl Parser {
     } else {
       is_date = true
     }
-    var year = 0u32
-    var month = 0u32
-    var day = 0u32
     if is_date {
-      var ds = ""
-      var k = 0usize
-      while k < 4usize {
-        if self.eof() || !is_digit(self.peek()) { let _ = self.note_err("invalid date"); return Option.none }
-        ds = ds + String.from_byte(self.adv())
-        k += 1usize
-      }
-      year = digits_value(ds)
-      if self.eof() || self.peek() != 45u8 { let _ = self.note_err("invalid date"); return Option.none }
-      let _ = self.adv()
-      ds = ""
-      k = 0usize
-      while k < 2usize {
-        if self.eof() || !is_digit(self.peek()) { let _ = self.note_err("invalid date"); return Option.none }
-        ds = ds + String.from_byte(self.adv())
-        k += 1usize
-      }
-      month = digits_value(ds)
-      if self.eof() || self.peek() != 45u8 { let _ = self.note_err("invalid date"); return Option.none }
-      let _ = self.adv()
-      ds = ""
-      k = 0usize
-      while k < 2usize {
-        if self.eof() || !is_digit(self.peek()) { let _ = self.note_err("invalid date"); return Option.none }
-        ds = ds + String.from_byte(self.adv())
-        k += 1usize
-      }
-      day = digits_value(ds)
-      if month < 1u32 || month > 12u32 { let _ = self.note_err("invalid date"); return Option.none }
+      let y1 = self.parse_2_digits() else { let _ = self.note_err("invalid date"); return NO_IDX }
+      let y2 = self.parse_2_digits() else { let _ = self.note_err("invalid date"); return NO_IDX }
+      let year = y1 * 100u32 + y2
+      if self.peek() != 45u8 { let _ = self.note_err("invalid date"); return NO_IDX }
+      self.pos += 1usize
+      let month = self.parse_2_digits() else { let _ = self.note_err("invalid date"); return NO_IDX }
+      if self.peek() != 45u8 { let _ = self.note_err("invalid date"); return NO_IDX }
+      self.pos += 1usize
+      let day = self.parse_2_digits() else { let _ = self.note_err("invalid date"); return NO_IDX }
+      if month < 1u32 || month > 12u32 { let _ = self.note_err("invalid date"); return NO_IDX }
       var mdays = 31u32
       if month == 4u32 || month == 6u32 || month == 9u32 || month == 11u32 { mdays = 30u32 }
       if month == 2u32 {
@@ -718,82 +813,48 @@ impl Parser {
         let leap = (year % 4u32 == 0u32 && year % 100u32 != 0u32) || year % 400u32 == 0u32
         if !leap { mdays = 28u32 }
       }
-      if day < 1u32 || day > mdays { let _ = self.note_err("invalid date"); return Option.none }
-      // Optional time part.
+      if day < 1u32 || day > mdays { let _ = self.note_err("invalid date"); return NO_IDX }
       var has_time = false
-      if !self.eof() && (self.peek() == 84u8 || self.peek() == 116u8) {
+      let sep = self.peek()
+      if sep == 84u8 || sep == 116u8 {
         has_time = true
-      } else if !self.eof() && self.peek() == 32u8 && is_digit(self.peek_at(1usize)) && is_digit(self.peek_at(2usize)) && self.peek_at(3usize) == 58u8 {
+      } else if sep == 32u8 && is_digit(self.peek_at(1usize)) && is_digit(self.peek_at(2usize)) && self.peek_at(3usize) == 58u8 {
         has_time = true
       }
       if has_time {
         is_datetime = true
-        let _ = self.adv()
+        self.pos += 1usize
       }
     }
     if is_time || is_datetime {
-      var ds = ""
-      var k = 0usize
-      while k < 2usize {
-        if self.eof() || !is_digit(self.peek()) { let _ = self.note_err("invalid time"); return Option.none }
-        ds = ds + String.from_byte(self.adv())
-        k += 1usize
-      }
-      let hh = digits_value(ds)
-      if self.eof() || self.peek() != 58u8 { let _ = self.note_err("invalid time"); return Option.none }
-      let _ = self.adv()
-      ds = ""
-      k = 0usize
-      while k < 2usize {
-        if self.eof() || !is_digit(self.peek()) { let _ = self.note_err("invalid time"); return Option.none }
-        ds = ds + String.from_byte(self.adv())
-        k += 1usize
-      }
-      let mm = digits_value(ds)
-      if self.eof() || self.peek() != 58u8 { let _ = self.note_err("invalid time"); return Option.none }
-      let _ = self.adv()
-      ds = ""
-      k = 0usize
-      while k < 2usize {
-        if self.eof() || !is_digit(self.peek()) { let _ = self.note_err("invalid time"); return Option.none }
-        ds = ds + String.from_byte(self.adv())
-        k += 1usize
-      }
-      let ss = digits_value(ds)
-      if hh > 23u32 || mm > 59u32 || ss > 59u32 { let _ = self.note_err("invalid time"); return Option.none }
-      if !self.eof() && self.peek() == 46u8 {
-        let _ = self.adv()
-        if self.eof() || !is_digit(self.peek()) { let _ = self.note_err("invalid time"); return Option.none }
-        while !self.eof() && is_digit(self.peek()) { let _ = self.adv() }
+      let hh = self.parse_2_digits() else { let _ = self.note_err("invalid time"); return NO_IDX }
+      if self.peek() != 58u8 { let _ = self.note_err("invalid time"); return NO_IDX }
+      self.pos += 1usize
+      let mm = self.parse_2_digits() else { let _ = self.note_err("invalid time"); return NO_IDX }
+      if self.peek() != 58u8 { let _ = self.note_err("invalid time"); return NO_IDX }
+      self.pos += 1usize
+      let ss = self.parse_2_digits() else { let _ = self.note_err("invalid time"); return NO_IDX }
+      if hh > 23u32 || mm > 59u32 || ss > 59u32 { let _ = self.note_err("invalid time"); return NO_IDX }
+      if self.peek() == 46u8 {
+        self.pos += 1usize
+        if !is_digit(self.peek()) { let _ = self.note_err("invalid time"); return NO_IDX }
+        while self.pos < self.n && is_digit(self.src.byte_at(self.pos)) { self.pos += 1usize }
       }
       if is_datetime {
-        if !self.eof() && (self.peek() == 90u8 || self.peek() == 122u8) {
-          let _ = self.adv()
-        } else if !self.eof() && (self.peek() == 43u8 || self.peek() == 45u8) {
-          let _ = self.adv()
-          ds = ""
-          k = 0usize
-          while k < 2usize {
-            if self.eof() || !is_digit(self.peek()) { let _ = self.note_err("invalid time offset"); return Option.none }
-            ds = ds + String.from_byte(self.adv())
-            k += 1usize
-          }
-          let oh = digits_value(ds)
-          if self.eof() || self.peek() != 58u8 { let _ = self.note_err("invalid time offset"); return Option.none }
-          let _ = self.adv()
-          ds = ""
-          k = 0usize
-          while k < 2usize {
-            if self.eof() || !is_digit(self.peek()) { let _ = self.note_err("invalid time offset"); return Option.none }
-            ds = ds + String.from_byte(self.adv())
-            k += 1usize
-          }
-          let om = digits_value(ds)
-          if oh > 23u32 || om > 59u32 { let _ = self.note_err("invalid time offset"); return Option.none }
+        let tz = self.peek()
+        if tz == 90u8 || tz == 122u8 {
+          self.pos += 1usize
+        } else if tz == 43u8 || tz == 45u8 {
+          self.pos += 1usize
+          let oh = self.parse_2_digits() else { let _ = self.note_err("invalid time offset"); return NO_IDX }
+          if self.peek() != 58u8 { let _ = self.note_err("invalid time offset"); return NO_IDX }
+          self.pos += 1usize
+          let om = self.parse_2_digits() else { let _ = self.note_err("invalid time offset"); return NO_IDX }
+          if oh > 23u32 || om > 59u32 { let _ = self.note_err("invalid time offset"); return NO_IDX }
         }
       }
     }
-    if !self.num_delimiter_ok() { let _ = self.note_err("invalid datetime"); return Option.none }
+    if !self.num_delimiter_ok() { let _ = self.note_err("invalid datetime"); return NO_IDX }
     var tok = self.src.slice(start, self.pos)
     if tok.len() > 10usize && tok.byte_at(10usize) == 32u8 {
       tok = tok.slice(0usize, 10usize) + "T" + tok.slice(11usize, tok.len())
@@ -801,187 +862,198 @@ impl Parser {
     if tok.len() > 0usize && tok.byte_at(tok.len() - 1usize) == 122u8 {
       tok = tok.slice(0usize, tok.len() - 1usize) + "Z"
     }
-    Option.some(vscalar(VK_DATETIME, tok))
+    tree_add_node(inout t, VK_DATETIME, tok, 0u32)
   }
 
-  fn parse_number(inout self) -> Option[Value] {
+  // Scan digits directly into self.scratch (stripping valid underscores).
+  // Returns (count, had_underscore, ok).
+  fn scan_digits_into(inout self, base_kind: U8) -> (USize, Bool, Bool) {
+    var count = 0usize
+    var had_us = false
+    var prev_digit = false
+    while self.pos < self.n {
+      let b = self.src.byte_at(self.pos)
+      let ok_digit = if base_kind == 10u8 { is_digit(b) }
+        else if base_kind == 16u8 { is_hex(b) }
+        else if base_kind == 8u8 { b >= 48u8 && b <= 55u8 }
+        else { b == 48u8 || b == 49u8 }
+      if ok_digit {
+        self.scratch.push(b)
+        count += 1usize
+        prev_digit = true
+        self.pos += 1usize
+      } else if b == 95u8 {
+        if !prev_digit { let _ = self.note_err("invalid underscore in number"); return (0usize, false, false) }
+        let nxt = self.peek_at(1usize)
+        let ok_next = if base_kind == 10u8 { is_digit(nxt) }
+          else if base_kind == 16u8 { is_hex(nxt) }
+          else if base_kind == 8u8 { nxt >= 48u8 && nxt <= 55u8 }
+          else { nxt == 48u8 || nxt == 49u8 }
+        if !ok_next { let _ = self.note_err("invalid underscore in number"); return (0usize, false, false) }
+        had_us = true
+        prev_digit = false
+        self.pos += 1usize
+      } else {
+        break
+      }
+    }
+    if count == 0usize { let _ = self.note_err("invalid number"); return (0usize, false, false) }
+    (count, had_us, true)
+  }
+
+  fn parse_number(inout self, inout t: Tree) -> USize {
     let start = self.pos
     var neg = false
     var signed = false
-    if !self.eof() && (self.peek() == 43u8 || self.peek() == 45u8) {
+    let b0 = self.peek()
+    if b0 == 43u8 || b0 == 45u8 {
       signed = true
-      neg = self.peek() == 45u8
-      let _ = self.adv()
+      neg = b0 == 45u8
+      self.pos += 1usize
     }
-    // inf / nan
-    if !self.eof() && self.peek() == 105u8 {
-      if self.peek_at(1usize) == 110u8 && self.peek_at(2usize) == 102u8 {
-        let _ = self.adv()
-        let _ = self.adv()
-        let _ = self.adv()
-        if !self.num_delimiter_ok() { let _ = self.note_err("invalid number"); return Option.none }
-        return Option.some(vscalar(VK_FLOAT, if neg { "-inf" } else { "inf" }))
+    if self.pos < self.n {
+      let c = self.src.byte_at(self.pos)
+      if c == 105u8 {
+        if self.peek_at(1usize) == 110u8 && self.peek_at(2usize) == 102u8 {
+          self.pos += 3usize
+          if !self.num_delimiter_ok() { let _ = self.note_err("invalid number"); return NO_IDX }
+          return tree_add_node(inout t, VK_FLOAT, if neg { "-inf" } else { "inf" }, 0u32)
+        }
+        let _ = self.note_err("invalid number")
+        return NO_IDX
       }
-      let _ = self.note_err("invalid number")
-      return Option.none
-    }
-    if !self.eof() && self.peek() == 110u8 {
-      if self.peek_at(1usize) == 97u8 && self.peek_at(2usize) == 110u8 {
-        let _ = self.adv()
-        let _ = self.adv()
-        let _ = self.adv()
-        if !self.num_delimiter_ok() { let _ = self.note_err("invalid number"); return Option.none }
-        return Option.some(vscalar(VK_FLOAT, "nan"))
+      if c == 110u8 {
+        if self.peek_at(1usize) == 97u8 && self.peek_at(2usize) == 110u8 {
+          self.pos += 3usize
+          if !self.num_delimiter_ok() { let _ = self.note_err("invalid number"); return NO_IDX }
+          return tree_add_node(inout t, VK_FLOAT, "nan", 0u32)
+        }
+        let _ = self.note_err("invalid number")
+        return NO_IDX
       }
-      let _ = self.note_err("invalid number")
-      return Option.none
     }
-    if self.eof() || !is_digit(self.peek()) {
+    if self.pos >= self.n || !is_digit(self.src.byte_at(self.pos)) {
       let _ = self.note_err("invalid number")
-      return Option.none
+      return NO_IDX
     }
     // Hex / oct / bin (unsigned only).
-    if !signed && self.peek() == 48u8 && (self.peek_at(1usize) == 120u8 || self.peek_at(1usize) == 111u8 || self.peek_at(1usize) == 98u8) {
+    if !signed && self.src.byte_at(self.pos) == 48u8 {
       let kindb = self.peek_at(1usize)
-      let _ = self.adv()
-      let _ = self.adv()
-      var digits = ""
-      var ok = true
-      if kindb == 120u8 {
-        ok = self.scan_digits(16u8, inout digits)
-      } else if kindb == 111u8 {
-        // scan_digits with octal predicate inline via fn pointer not
-        // available for closures; use a digit-counting loop here.
-        ok = self.scan_digits_octal(inout digits)
-      } else {
-        ok = self.scan_digits_binary(inout digits)
-      }
-      if !ok { return Option.none }
-      if !self.num_delimiter_ok() { let _ = self.note_err("invalid number"); return Option.none }
-      let base: U64 = if kindb == 120u8 { 16u64 } else if kindb == 111u8 { 8u64 } else { 2u64 }
-      var mag = 0u64
-      var i = 0usize
-      while i < digits.len() {
-        let d = to_u64(hex_val(digits.byte_at(i)))
-        if mag > (9223372036854775807u64 - d) / base {
-          let _ = self.note_err("integer overflow")
-          return Option.none
+      if kindb == 120u8 || kindb == 111u8 || kindb == 98u8 {
+        self.pos += 2usize
+        self.scratch.truncate(0usize)
+        let bk = if kindb == 120u8 { 16u8 } else if kindb == 111u8 { 8u8 } else { 2u8 }
+        let res = self.scan_digits_into(bk)
+        if !res.2 { return NO_IDX }
+        if !self.num_delimiter_ok() { let _ = self.note_err("invalid number"); return NO_IDX }
+        let base = to_u64(bk)
+        var mag = 0u64
+        var i = 0usize
+        while i < self.scratch.len() {
+          let d = to_u64(hex_val(self.scratch[i]))
+          if mag > (9223372036854775807u64 - d) / base {
+            let _ = self.note_err("integer overflow")
+            return NO_IDX
+          }
+          mag = mag * base + d
+          i += 1usize
         }
-        mag = mag * base + d
-        i += 1usize
+        return tree_add_node(inout t, VK_INT, String.from_u64(mag), 0u32)
       }
-      return Option.some(vscalar(VK_INT, "{mag}"))
     }
-    var intd = ""
-    if !self.scan_digits(10u8, inout intd) { return Option.none }
-    let _ = start
-    if intd.len() > 1usize && intd.byte_at(0usize) == 48u8 {
+    // Fast path for plain decimal integers & floats without underscores.
+    let dstart = self.pos
+    var p = dstart
+    var mag = 0u64
+    var overflow = false
+    let limit = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    while p < self.n {
+      let c = self.src.byte_at(p)
+      if !is_digit(c) { break }
+      let d = to_u64(c - 48u8)
+      if !overflow {
+        if mag > (limit - d) / 10u64 { overflow = true }
+        else { mag = mag * 10u64 + d }
+      }
+      p += 1usize
+    }
+    let has_us = p < self.n && self.src.byte_at(p) == 95u8
+    if !has_us {
+      let dlen = p - dstart
+      if dlen > 1usize && self.src.byte_at(dstart) == 48u8 {
+        self.pos = p
+        let _ = self.note_err("leading zeros are not allowed")
+        return NO_IDX
+      }
+      let nextb = if p < self.n { self.src.byte_at(p) } else { 0u8 }
+      if nextb != 46u8 && nextb != 101u8 && nextb != 69u8 {
+        self.pos = p
+        if !self.num_delimiter_ok() { let _ = self.note_err("invalid number"); return NO_IDX }
+        if overflow { let _ = self.note_err("integer overflow"); return NO_IDX }
+        if mag == 0u64 { return tree_add_node(inout t, VK_INT, "0", 0u32) }
+        let tok_start = if signed && !neg { dstart } else { start }
+        return tree_add_node(inout t, VK_INT, self.src.slice(tok_start, p), 0u32)
+      }
+    }
+    // General path (underscores, float fraction, or exponent).
+    self.scratch.truncate(0usize)
+    if neg { self.scratch.push(45u8) }
+    let int_off = self.scratch.len()
+    let r1 = self.scan_digits_into(10u8)
+    if !r1.2 { return NO_IDX }
+    let int_len = r1.0
+    if int_len > 1usize && self.scratch[int_off] == 48u8 {
       let _ = self.note_err("leading zeros are not allowed")
-      return Option.none
+      return NO_IDX
     }
     var is_float = false
-    var frac = ""
-    if !self.eof() && self.peek() == 46u8 {
-      // Frac must be followed by digits (but '.' could be a key
-      // separator in other contexts; in value position it is a float).
+    if self.peek() == 46u8 {
       if !is_digit(self.peek_at(1usize)) {
         let _ = self.note_err("invalid number")
-        return Option.none
+        return NO_IDX
       }
       is_float = true
-      let _ = self.adv()
-      if !self.scan_digits(10u8, inout frac) { return Option.none }
+      self.scratch.push(46u8)
+      self.pos += 1usize
+      let r2 = self.scan_digits_into(10u8)
+      if !r2.2 { return NO_IDX }
     }
-    var exp_text = ""
-    if !self.eof() && (self.peek() == 101u8 || self.peek() == 69u8) {
+    let eb = self.peek()
+    if eb == 101u8 || eb == 69u8 {
       is_float = true
-      let e = self.adv()
-      exp_text = String.from_byte(e)
-      if !self.eof() && (self.peek() == 43u8 || self.peek() == 45u8) {
-        exp_text = exp_text + String.from_byte(self.adv())
+      self.scratch.push(eb)
+      self.pos += 1usize
+      let sb = self.peek()
+      if sb == 43u8 || sb == 45u8 {
+        self.scratch.push(sb)
+        self.pos += 1usize
       }
-      var ed = ""
-      if !self.scan_digits(10u8, inout ed) { return Option.none }
-      exp_text = exp_text + ed
+      let r3 = self.scan_digits_into(10u8)
+      if !r3.2 { return NO_IDX }
     }
     if !self.num_delimiter_ok() {
       let _ = self.note_err("invalid number")
-      return Option.none
+      return NO_IDX
     }
     if is_float {
-      var tok = ""
-      if neg { tok = tok + "-" }
-      tok = tok + intd
-      if !frac.is_empty() { tok = tok + "." + frac }
-      tok = tok + exp_text
-      return Option.some(vscalar(VK_FLOAT, tok))
+      return tree_add_node(inout t, VK_FLOAT, self.scratch.as_string(), 0u32)
     }
-    var mag = 0u64
-    var i = 0usize
-    while i < intd.len() {
-      let d = to_u64(intd.byte_at(i) - 48u8)
-      let limit = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
-      if mag > (limit - d) / 10u64 {
+    var gmag = 0u64
+    var i = int_off
+    while i < self.scratch.len() {
+      let d = to_u64(self.scratch[i] - 48u8)
+      if gmag > (limit - d) / 10u64 {
         let _ = self.note_err("integer overflow")
-        return Option.none
+        return NO_IDX
       }
-      mag = mag * 10u64 + d
+      gmag = gmag * 10u64 + d
       i += 1usize
     }
-    if mag == 0u64 { neg = false }
-    var tok = if neg { "-" } else { "" }
-    tok = tok + "{mag}"
-    Option.some(vscalar(VK_INT, tok))
+    if gmag == 0u64 { return tree_add_node(inout t, VK_INT, "0", 0u32) }
+    tree_add_node(inout t, VK_INT, self.scratch.as_string(), 0u32)
   }
 
-  fn scan_digits_octal(inout self, inout digits: String) -> Bool {
-    var count = 0usize
-    var prev_digit = false
-    while !self.eof() {
-      let b = self.peek()
-      if b >= 48u8 && b <= 55u8 {
-        digits = digits + String.from_byte(b)
-        count += 1usize
-        prev_digit = true
-        let _ = self.adv()
-      } else if b == 95u8 {
-        if !prev_digit { return self.note_err("invalid underscore in number") }
-        let nxt = self.peek_at(1usize)
-        if !(nxt >= 48u8 && nxt <= 55u8) { return self.note_err("invalid underscore in number") }
-        prev_digit = false
-        let _ = self.adv()
-      } else {
-        break
-      }
-    }
-    if count == 0 { return self.note_err("invalid number") }
-    true
-  }
-
-  fn scan_digits_binary(inout self, inout digits: String) -> Bool {
-    var count = 0usize
-    var prev_digit = false
-    while !self.eof() {
-      let b = self.peek()
-      if b == 48u8 || b == 49u8 {
-        digits = digits + String.from_byte(b)
-        count += 1usize
-        prev_digit = true
-        let _ = self.adv()
-      } else if b == 95u8 {
-        if !prev_digit { return self.note_err("invalid underscore in number") }
-        let nxt = self.peek_at(1usize)
-        if nxt != 48u8 && nxt != 49u8 { return self.note_err("invalid underscore in number") }
-        prev_digit = false
-        let _ = self.adv()
-      } else {
-        break
-      }
-    }
-    if count == 0 { return self.note_err("invalid number") }
-    true
-  }
-
+  @inline(always)
   fn looks_like_datetime(ref self) -> Bool {
     if !is_digit(self.peek()) { return false }
     if is_digit(self.peek_at(1usize)) && self.peek_at(2usize) == 58u8 { return true }
@@ -989,210 +1061,172 @@ impl Parser {
     false
   }
 
-  fn parse_value(inout self, ctx: String, depth: Int, in_inline: Bool) -> Option[Value] {
+  fn parse_value(inout self, inout t: Tree, ctx: String, depth: Int, in_inline: Bool) -> USize {
     if depth > 512 {
       let _ = self.note_err("value nested too deeply")
-      return Option.none
+      return NO_IDX
     }
-    if self.eof() { let _ = self.note_err("expected value"); return Option.none }
-    let b = self.peek()
+    if self.pos >= self.n { let _ = self.note_err("expected value"); return NO_IDX }
+    let b = self.src.byte_at(self.pos)
     if b == 34u8 {
       if self.peek_at(1usize) == 34u8 && self.peek_at(2usize) == 34u8 {
         match self.parse_basic_multi() {
-          .some(s) { return Option.some(vscalar(VK_STRING, s)) }
-          .none { return Option.none }
+          .some(s) { return tree_add_node(inout t, VK_STRING, s, 0u32) }
+          .none { return NO_IDX }
         }
       }
       match self.parse_basic_single() {
-        .some(s) { return Option.some(vscalar(VK_STRING, s)) }
-        .none { return Option.none }
+        .some(s) { return tree_add_node(inout t, VK_STRING, s, 0u32) }
+        .none { return NO_IDX }
       }
     }
     if b == 39u8 {
       if self.peek_at(1usize) == 39u8 && self.peek_at(2usize) == 39u8 {
         match self.parse_literal_multi() {
-          .some(s) { return Option.some(vscalar(VK_STRING, s)) }
-          .none { return Option.none }
+          .some(s) { return tree_add_node(inout t, VK_STRING, s, 0u32) }
+          .none { return NO_IDX }
         }
       }
       match self.parse_literal_single() {
-        .some(s) { return Option.some(vscalar(VK_STRING, s)) }
-        .none { return Option.none }
+        .some(s) { return tree_add_node(inout t, VK_STRING, s, 0u32) }
+        .none { return NO_IDX }
       }
     }
     if b == 91u8 {
-      let _ = self.adv()
-      var items: List[Value] = List.empty()
+      self.pos += 1usize
+      let arr_id = tree_add_node(inout t, VK_ARRAY, "", 0u32)
       var idx = 0usize
       loop {
-        if !self.skip_ws_newlines() { return Option.none }
-        if self.eof() { let _ = self.note_err("unterminated array"); return Option.none }
-        if self.peek() == 93u8 {
-          let _ = self.adv()
-          return Option.some(Value(kind: VK_ARRAY, text: "", items: items, pairs: List.empty(), meta: 0u32))
+        if !self.skip_ws_newlines() { return NO_IDX }
+        if self.pos >= self.n { let _ = self.note_err("unterminated array"); return NO_IDX }
+        if self.src.byte_at(self.pos) == 93u8 {
+          self.pos += 1usize
+          return arr_id
         }
-        let ectx = ctx + "[{idx}]"
-        match self.parse_value(ectx, depth + 1, in_inline) {
-          .some(v) { (inout items).push(v) }
-          .none { return Option.none }
-        }
+        let ectx = if self.track_spans { ctx + "[{idx}]" } else { "" }
+        let elem_id = self.parse_value(inout t, ectx, depth + 1, in_inline)
+        if elem_id == NO_IDX { return NO_IDX }
+        tree_add_item(inout t, arr_id, elem_id)
         idx += 1usize
-        if !self.skip_ws_newlines() { return Option.none }
-        if self.eof() { let _ = self.note_err("unterminated array"); return Option.none }
-        if self.peek() == 44u8 {
-          let _ = self.adv()
+        if !self.skip_ws_newlines() { return NO_IDX }
+        if self.pos >= self.n { let _ = self.note_err("unterminated array"); return NO_IDX }
+        let nb = self.src.byte_at(self.pos)
+        if nb == 44u8 {
+          self.pos += 1usize
           continue
         }
-        if self.peek() == 93u8 { continue }
+        if nb == 93u8 { continue }
         let _ = self.note_err("expected ',' or ']' in array")
-        return Option.none
+        return NO_IDX
       }
     }
     if b == 123u8 {
-      let _ = self.adv()
-      var tbl = vtable(META_INLINE)
+      self.pos += 1usize
+      let tbl_id = tree_add_node(inout t, VK_TABLE, "", META_INLINE)
       loop {
-        if !self.skip_ws_newlines() { return Option.none }
-        if self.eof() { let _ = self.note_err("unterminated inline table"); return Option.none }
-        if self.peek() == 125u8 {
+        if !self.skip_ws_newlines() { return NO_IDX }
+        if self.pos >= self.n { let _ = self.note_err("unterminated inline table"); return NO_IDX }
+        if self.src.byte_at(self.pos) == 125u8 {
           self.last_inline_close = self.pos
-          let _ = self.adv()
-          return Option.some(tbl)
+          self.pos += 1usize
+          return tbl_id
         }
         let kstart = self.pos
         match self.parse_dotted_key() {
           .some(comps) {
             self.skip_ws()
-            if self.eof() || self.peek() != 61u8 {
+            if self.pos >= self.n || self.src.byte_at(self.pos) != 61u8 {
               let _ = self.note_err("expected '='")
-              return Option.none
+              return NO_IDX
             }
             let eq = self.pos
-            let _ = self.adv()
+            self.pos += 1usize
             self.skip_ws()
             let vstart = self.pos
-            let vctx = ctx + "." + render_path(comps)
+            let vctx = if self.track_spans { ctx + "." + render_path(comps) } else { "" }
             let saved_close = self.last_inline_close
             self.last_inline_close = 0usize
-            match self.parse_value(vctx, depth + 1, true) {
-              .some(v) {
-                let vend = self.pos
-                let my_close = self.last_inline_close
-                self.last_inline_close = saved_close
-                (inout self.assigns).push(Assign(path: vctx, section: "", section_depth: -1, key_start: kstart, eq_pos: eq,
-                  value_start: vstart, value_end: vend, in_inline: true, inline_close: my_close))
-                if !insert_rec(inout tbl, comps, 0usize, v, 0u8) {
-                  let _ = self.note_err("duplicate key '" + render_path(comps) + "' in inline table")
-                  return Option.none
-                }
-              }
-              .none { return Option.none }
+            let vid = self.parse_value(inout t, vctx, depth + 1, true)
+            if vid == NO_IDX { return NO_IDX }
+            let vend = self.pos
+            let my_close = self.last_inline_close
+            self.last_inline_close = saved_close
+            if self.track_spans {
+              (inout self.assigns).push(Assign(path: vctx, section: "", section_depth: -1, key_start: kstart, eq_pos: eq,
+                value_start: vstart, value_end: vend, in_inline: true, inline_close: my_close))
+            }
+            if insert_path(inout t, tbl_id, comps, vid, 0u8) == NO_IDX {
+              let _ = self.note_err("duplicate key '" + render_path(comps) + "' in inline table")
+              return NO_IDX
             }
           }
-          .none { return Option.none }
+          .none { return NO_IDX }
         }
-        if !self.skip_ws_newlines() { return Option.none }
-        if self.eof() { let _ = self.note_err("unterminated inline table"); return Option.none }
-        if self.peek() == 44u8 {
-          let _ = self.adv()
+        if !self.skip_ws_newlines() { return NO_IDX }
+        if self.pos >= self.n { let _ = self.note_err("unterminated inline table"); return NO_IDX }
+        let nb = self.src.byte_at(self.pos)
+        if nb == 44u8 {
+          self.pos += 1usize
           continue
         }
-        if self.peek() == 125u8 { continue }
+        if nb == 125u8 { continue }
         let _ = self.note_err("expected ',' or '}' in inline table")
-        return Option.none
+        return NO_IDX
       }
     }
-    if b == 116u8 || b == 102u8 {
-      let word = if b == 116u8 { "true" } else { "false" }
-      var i = 0usize
-      while i < word.len() {
-        if self.peek_at(i) != word.byte_at(i) {
-          let _ = self.note_err("invalid value")
-          return Option.none
-        }
-        i += 1usize
+    if b == 116u8 {
+      if self.pos + 4usize <= self.n && self.src.byte_at(self.pos + 1usize) == 114u8 && self.src.byte_at(self.pos + 2usize) == 117u8 && self.src.byte_at(self.pos + 3usize) == 101u8 {
+        self.pos += 4usize
+        if self.num_delimiter_ok() { return tree_add_node(inout t, VK_BOOL, "true", 0u32) }
       }
-      var k = 0usize
-      while k < word.len() {
-        let _ = self.adv()
-        k += 1usize
+      let _ = self.note_err("invalid value")
+      return NO_IDX
+    }
+    if b == 102u8 {
+      if self.pos + 5usize <= self.n && self.src.byte_at(self.pos + 1usize) == 97u8 && self.src.byte_at(self.pos + 2usize) == 108u8 && self.src.byte_at(self.pos + 3usize) == 115u8 && self.src.byte_at(self.pos + 4usize) == 101u8 {
+        self.pos += 5usize
+        if self.num_delimiter_ok() { return tree_add_node(inout t, VK_BOOL, "false", 0u32) }
       }
-      if !self.num_delimiter_ok() {
-        let _ = self.note_err("invalid value")
-        return Option.none
-      }
-      return Option.some(vscalar(VK_BOOL, word))
+      let _ = self.note_err("invalid value")
+      return NO_IDX
     }
     if is_digit(b) || b == 43u8 || b == 45u8 || b == 105u8 || b == 110u8 {
-      if self.looks_like_datetime() { return self.parse_datetime() }
-      return self.parse_number()
+      if self.looks_like_datetime() { return self.parse_datetime(inout t) }
+      return self.parse_number(inout t)
     }
     let _ = self.note_err("expected value")
-    Option.none
+    NO_IDX
   }
 
-  fn parse_header(inout self, inout root: Value) -> Bool {
+  fn parse_header(inout self, inout t: Tree) -> Bool {
     let hstart = self.pos
-    let hline_start = self.line_start
-    let _ = self.adv()
+    self.pos += 1usize
     var is_array = false
-    if !self.eof() && self.peek() == 91u8 {
+    if self.pos < self.n && self.src.byte_at(self.pos) == 91u8 {
       is_array = true
-      let _ = self.adv()
+      self.pos += 1usize
     }
     match self.parse_dotted_key() {
       .some(comps) {
         self.skip_ws()
-        if self.eof() || self.peek() != 93u8 { return self.note_err("expected ']'") }
-        let _ = self.adv()
+        if self.pos >= self.n || self.src.byte_at(self.pos) != 93u8 { return self.note_err("expected ']'") }
+        self.pos += 1usize
         if is_array {
-          if self.eof() || self.peek() != 93u8 { return self.note_err("expected ']]'") }
-          let _ = self.adv()
+          if self.pos >= self.n || self.src.byte_at(self.pos) != 93u8 { return self.note_err("expected ']]'") }
+          self.pos += 1usize
         }
         let bracket_end = self.pos
         let mode = if is_array { 2u8 } else { 1u8 }
-        if !insert_rec(inout root, comps, 0usize, vtable(0u32), mode) {
+        let target = insert_path(inout t, 0usize, comps, NO_IDX, mode)
+        if target == NO_IDX {
           return self.note_err("duplicate or conflicting table definition '" + render_path(comps) + "'")
         }
-        self.cur_comps = comps
-        self.cur_canon = canonical_of(root, comps)
-        (inout self.headers).push(HeaderRec(path: self.cur_canon, start: hstart, bracket_end: bracket_end, line_start: hline_start))
-      }
-      .none { return false }
-    }
-    self.end_of_line()
-  }
-
-  fn parse_kv(inout self, inout root: Value) -> Bool {
-    let key_start = self.pos
-    match self.parse_dotted_key() {
-      .some(comps) {
-        self.skip_ws()
-        if self.eof() || self.peek() != 61u8 { return self.note_err("expected '='") }
-        let eq = self.pos
-        let _ = self.adv()
-        self.skip_ws()
-        let vstart = self.pos
-        let full = comps
-        let i = 0usize
-        var path_comps: List[String] = List.empty()
-        for c in self.cur_comps { (inout path_comps).push(c) }
-        for c in comps { (inout path_comps).push(c) }
-        let canon = if self.cur_canon.is_empty() { render_path(comps) } else { self.cur_canon + "." + render_path(comps) }
-        let _ = i
-        self.last_inline_close = 0usize
-        match self.parse_value(canon, 0, false) {
-          .some(v) {
-            let vend = self.pos
-            let my_close = self.last_inline_close
-            if !insert_rec(inout root, path_comps, 0usize, v, 0u8) {
-              return self.note_err("duplicate or conflicting key '" + render_path(comps) + "'")
-            }
-            (inout self.assigns).push(Assign(path: canon, section: self.cur_canon, section_depth: to_int(self.cur_comps.len()), key_start: key_start,
-              eq_pos: eq, value_start: vstart, value_end: vend, in_inline: false, inline_close: my_close))
-            let _ = full
-          }
-          .none { return false }
+        self.cur_tbl = target
+        self.cur_depth = to_int(comps.len())
+        if self.track_spans {
+          self.cur_canon = canonical_of(t, comps)
+          let hline_start = line_start_of(self.src, hstart)
+          (inout self.headers).push(HeaderRec(path: self.cur_canon, start: hstart, bracket_end: bracket_end, line_start: hline_start))
         }
       }
       .none { return false }
@@ -1200,49 +1234,101 @@ impl Parser {
     self.end_of_line()
   }
 
-  fn parse_document(inout self, inout root: Value) -> Bool {
+  fn parse_kv(inout self, inout t: Tree) -> Bool {
+    let key_start = self.pos
+    // Fast path for the common single bare/quoted key followed by '=' (avoids List[String] alloc).
+    let first_key = self.parse_key_component() else { return false }
+    self.skip_ws()
+    if self.pos < self.n && self.src.byte_at(self.pos) == 61u8 {
+      let eq = self.pos
+      self.pos += 1usize
+      self.skip_ws()
+      let vstart = self.pos
+      let canon = if self.track_spans {
+        if self.cur_canon.is_empty() { render_component(first_key) } else { self.cur_canon + "." + render_component(first_key) }
+      } else { "" }
+      self.last_inline_close = 0usize
+      let vid = self.parse_value(inout t, canon, 0, false)
+      if vid == NO_IDX { return false }
+      let vend = self.pos
+      let my_close = self.last_inline_close
+      if tree_find_pair(t, self.cur_tbl, first_key) != NO_IDX {
+        return self.note_err("duplicate or conflicting key '" + render_component(first_key) + "'")
+      }
+      tree_add_pair(inout t, self.cur_tbl, first_key, vid)
+      if self.track_spans {
+        (inout self.assigns).push(Assign(path: canon, section: self.cur_canon, section_depth: self.cur_depth, key_start: key_start,
+          eq_pos: eq, value_start: vstart, value_end: vend, in_inline: false, inline_close: my_close))
+      }
+      return self.end_of_line()
+    }
+    // Dotted key path: a.b = v
+    var comps: List[String] = List.empty()
+    (inout comps).push(first_key)
+    while self.pos < self.n && self.src.byte_at(self.pos) == 46u8 {
+      self.pos += 1usize
+      let c = self.parse_key_component() else { return false }
+      (inout comps).push(c)
+      self.skip_ws()
+    }
+    if self.pos >= self.n || self.src.byte_at(self.pos) != 61u8 { return self.note_err("expected '='") }
+    let eq = self.pos
+    self.pos += 1usize
+    self.skip_ws()
+    let vstart = self.pos
+    let canon = if self.track_spans {
+      if self.cur_canon.is_empty() { render_path(comps) } else { self.cur_canon + "." + render_path(comps) }
+    } else { "" }
+    self.last_inline_close = 0usize
+    let vid = self.parse_value(inout t, canon, 0, false)
+    if vid == NO_IDX { return false }
+    let vend = self.pos
+    let my_close = self.last_inline_close
+    if insert_path(inout t, self.cur_tbl, comps, vid, 0u8) == NO_IDX {
+      return self.note_err("duplicate or conflicting key '" + render_path(comps) + "'")
+    }
+    if self.track_spans {
+      (inout self.assigns).push(Assign(path: canon, section: self.cur_canon, section_depth: self.cur_depth, key_start: key_start,
+        eq_pos: eq, value_start: vstart, value_end: vend, in_inline: false, inline_close: my_close))
+    }
+    self.end_of_line()
+  }
+
+  fn parse_document(inout self, inout t: Tree) -> Bool {
     // Reject stray control characters up front (tab/LF/CR exempt).
     var scan = 0usize
-    var sline = 1
-    var scol = 1
-    while scan < self.src.len() {
+    let n = self.n
+    while scan < n {
       let b = self.src.byte_at(scan)
-      if b == 10u8 {
-        sline += 1
-        scol = 1
-      } else if b < 32u8 && b != 9u8 && b != 13u8 {
-        return self.fail_at(sline, scol, "control character in document")
-      } else {
-        scol += 1
+      if b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+        let lc = compute_line_col(self.src, scan, false)
+        return self.fail_at(lc.0, lc.1, "control character in document")
       }
       scan += 1usize
     }
-    // Optional BOM.
-    if self.src.len() >= 3usize && self.src.byte_at(0usize) == 239u8 && self.src.byte_at(1usize) == 187u8 && self.src.byte_at(2usize) == 191u8 {
-      let _ = self.adv()
-      let _ = self.adv()
-      let _ = self.adv()
-      self.col = 0
+    // Optional UTF-8 BOM.
+    if n >= 3usize && self.src.byte_at(0usize) == 239u8 && self.src.byte_at(1usize) == 187u8 && self.src.byte_at(2usize) == 191u8 {
+      self.pos = 3usize
+      self.has_bom = true
     }
     loop {
       self.skip_ws()
-      if self.eof() { return true }
-      let b = self.peek()
+      if self.pos >= n { return true }
+      let b = self.src.byte_at(self.pos)
       if b == 10u8 {
-        let _ = self.adv()
+        self.pos += 1usize
       } else if b == 13u8 {
         if self.peek_at(1usize) == 10u8 {
-          let _ = self.adv()
-          let _ = self.adv()
+          self.pos += 2usize
         } else {
           return self.note_err("unexpected carriage return")
         }
       } else if b == 35u8 {
         if !self.skip_comment() { return false }
       } else if b == 91u8 {
-        if !self.parse_header(inout root) { return false }
+        if !self.parse_header(inout t) { return false }
       } else {
-        if !self.parse_kv(inout root) { return false }
+        if !self.parse_kv(inout t) { return false }
       }
     }
   }
@@ -1250,89 +1336,156 @@ impl Parser {
 
 // ---------- formatting values ----------
 
-fn fmt_float_json(text: String) -> String {
-  if text == "inf" { return "Infinity" }
-  if text == "-inf" { return "-Infinity" }
-  if text == "nan" { return "NaN" }
-  text
-}
-
-fn fmt_json(v: Value) -> String {
-  if v.kind == VK_TABLE {
-    var parts: List[String] = List.empty()
-    for p in v.pairs {
-      (inout parts).push(json_quote(p.key) + ":" + fmt_json(p.val))
+fn write_json(ref t: Tree, id: USize, inout b: Builder) -> Unit {
+  let kind = t.n_kind[id]
+  if kind == VK_TABLE {
+    b.push_str("{")
+    var cur = t.n_head[id]
+    var first = true
+    while cur != NO_IDX {
+      if !first { b.push_str(",") }
+      first = false
+      b.append_json_quoted(t.p_key[cur])
+      b.push_str(":")
+      write_json(t, t.p_val[cur], inout b)
+      cur = t.p_next[cur]
     }
-    return "{" + parts.join(",") + "}"
+    b.push_str("}")
+    return
   }
-  if v.kind == VK_ARRAY {
-    var parts2: List[String] = List.empty()
-    for e in v.items { (inout parts2).push(fmt_json(e)) }
-    return "[" + parts2.join(",") + "]"
-  }
-  if v.kind == VK_STRING || v.kind == VK_DATETIME { return json_quote(v.text) }
-  if v.kind == VK_FLOAT { return fmt_float_json(v.text) }
-  v.text
-}
-
-fn fmt_toml(v: Value) -> String {
-  if v.kind == VK_TABLE {
-    var parts: List[String] = List.empty()
-    for p in v.pairs {
-      (inout parts).push(render_component(p.key) + " = " + fmt_toml(p.val))
+  if kind == VK_ARRAY {
+    b.push_str("[")
+    var cur = t.n_head[id]
+    var first = true
+    while cur != NO_IDX {
+      if !first { b.push_str(",") }
+      first = false
+      write_json(t, t.a_val[cur], inout b)
+      cur = t.a_next[cur]
     }
-    return "{" + parts.join(", ") + "}"
+    b.push_str("]")
+    return
   }
-  if v.kind == VK_ARRAY {
-    var parts2: List[String] = List.empty()
-    for e in v.items { (inout parts2).push(fmt_toml(e)) }
-    return "[" + parts2.join(", ") + "]"
+  if kind == VK_STRING || kind == VK_DATETIME {
+    b.append_json_quoted(t.n_text[id])
+    return
   }
-  if v.kind == VK_STRING { return basic_quote(v.text) }
-  v.text
+  let text = t.n_text[id]
+  if kind == VK_FLOAT {
+    if text == "inf" { b.push_str("Infinity"); return }
+    if text == "-inf" { b.push_str("-Infinity"); return }
+    if text == "nan" { b.push_str("NaN"); return }
+  }
+  b.push_str(text)
 }
 
-fn resolve_key(root: Value, comps: List[KeyComp]) -> Option[Value] {
-  var cur = root
+fn fmt_json_node(ref t: Tree, id: USize, cap_hint: USize) -> String {
+  var b = Builder.with_capacity(cap_hint)
+  write_json(t, id, inout b)
+  b.as_string()
+}
+
+fn write_toml(ref t: Tree, id: USize, inout b: Builder) -> Unit {
+  let kind = t.n_kind[id]
+  if kind == VK_TABLE {
+    b.push_str("{")
+    var cur = t.n_head[id]
+    var first = true
+    while cur != NO_IDX {
+      if !first { b.push_str(", ") }
+      first = false
+      let rk = render_component(t.p_key[cur])
+      b.push_str(rk)
+      b.push_str(" = ")
+      write_toml(t, t.p_val[cur], inout b)
+      cur = t.p_next[cur]
+    }
+    b.push_str("}")
+    return
+  }
+  if kind == VK_ARRAY {
+    b.push_str("[")
+    var cur = t.n_head[id]
+    var first = true
+    while cur != NO_IDX {
+      if !first { b.push_str(", ") }
+      first = false
+      write_toml(t, t.a_val[cur], inout b)
+      cur = t.a_next[cur]
+    }
+    b.push_str("]")
+    return
+  }
+  if kind == VK_STRING {
+    b.append_json_quoted(t.n_text[id])
+    return
+  }
+  b.push_str(t.n_text[id])
+}
+
+fn fmt_toml_node(ref t: Tree, id: USize) -> String {
+  var b = Builder.new()
+  write_toml(t, id, inout b)
+  b.as_string()
+}
+
+fn resolve_key(ref t: Tree, ref comps: List[KeyComp]) -> USize {
+  var cur = 0usize
   var ci = 0usize
   while ci < comps.len() {
-    if cur.kind != VK_TABLE { return Option.none }
-    match find_pair(ref cur, comps[ci].name) {
-      .some(j) { cur = cur.pairs[j].val }
-      .none { return Option.none }
-    }
+    if t.n_kind[cur] != VK_TABLE { return NO_IDX }
+    let next = tree_find_pair(t, cur, comps[ci].name)
+    if next == NO_IDX { return NO_IDX }
+    cur = next
     var ii = 0usize
     while ii < comps[ci].indices.len() {
       let ix = comps[ci].indices[ii]
-      if cur.kind != VK_ARRAY || ix < 0 || to_usize(ix) >= cur.items.len() { return Option.none }
-      cur = cur.items[to_usize(ix)]
+      if t.n_kind[cur] != VK_ARRAY || ix < 0 || to_usize(ix) >= t.n_count[cur] { return NO_IDX }
+      var item = t.n_head[cur]
+      var k = to_usize(ix)
+      while k > 0usize {
+        item = t.a_next[item]
+        k -= 1usize
+      }
+      cur = t.a_val[item]
       ii += 1usize
     }
     ci += 1usize
   }
-  Option.some(cur)
+  cur
 }
 
-fn canon_user_key(comps: List[KeyComp]) -> String {
-  var out = ""
+fn canon_user_key(ref comps: List[KeyComp]) -> String {
+  var b = Builder.new()
   var i = 0usize
   while i < comps.len() {
-    if i > 0usize { out = out + "." }
-    out = out + render_component(comps[i].name)
+    if i > 0usize { b.push_str(".") }
+    let rc = render_component(comps[i].name)
+    b.push_str(rc)
     var j = 0usize
     while j < comps[i].indices.len() {
-      out = out + "[{comps[i].indices[j]}]"
+      b.push_str("[")
+      b.append_int(comps[i].indices[j])
+      b.push_str("]")
       j += 1usize
     }
     i += 1usize
   }
-  out
+  b.as_string()
+}
+
+fn make_parser(src: String, track_spans: Bool) -> Parser {
+  Parser(
+    src: src, n: src.len(), pos: 0usize, has_bom: false, track_spans: track_spans,
+    err_pos: 0usize, err_line: 0, err_col: 0, err_msg: "",
+    assigns: List.empty(), headers: List.empty(), spans: List.empty(),
+    cur_tbl: 0usize, cur_depth: 0, cur_canon: "", last_inline_close: 0usize,
+    scratch: Bytes.with_capacity(128usize)
+  )
 }
 
 fn parse_user_key(text: String) -> Option[List[KeyComp]] {
-  var p = Parser(src: text, pos: 0usize, line: 1, col: 1, line_start: 0usize,
-    err_line: 0, err_col: 0, err_msg: "", assigns: List.empty(), headers: List.empty(),
-    spans: List.empty(), cur_comps: List.empty(), cur_canon: "", last_inline_close: 0usize)
+  var p = make_parser(text, false)
   var comps: List[KeyComp] = List.empty()
   loop {
     match p.parse_key_component() {
@@ -1340,22 +1493,21 @@ fn parse_user_key(text: String) -> Option[List[KeyComp]] {
         var kc = KeyComp(name: name, indices: List.empty())
         p.skip_ws()
         while !p.eof() && p.peek() == 91u8 {
-          let _ = p.adv()
+          p.pos += 1usize
           p.skip_ws()
           var neg = false
           if !p.eof() && p.peek() == 45u8 {
             neg = true
-            let _ = p.adv()
+            p.pos += 1usize
           }
-          var digits = ""
-          while !p.eof() && is_digit(p.peek()) {
-            digits = digits + String.from_byte(p.adv())
-          }
-          if digits.is_empty() { return Option.none }
+          let dstart = p.pos
+          while !p.eof() && is_digit(p.peek()) { p.pos += 1usize }
+          if p.pos == dstart { return Option.none }
+          let dend = p.pos
           p.skip_ws()
           if p.eof() || p.peek() != 93u8 { return Option.none }
-          let _ = p.adv()
-          match digits.parse_int_range(0usize, digits.len()) {
+          p.pos += 1usize
+          match p.src.parse_int_range(dstart, dend) {
             .some(n) { (inout kc.indices).push(if neg { 0 - n } else { n }) }
             .none { return Option.none }
           }
@@ -1368,7 +1520,7 @@ fn parse_user_key(text: String) -> Option[List[KeyComp]] {
     p.skip_ws()
     if p.eof() { return Option.some(comps) }
     if p.peek() == 46u8 {
-      let _ = p.adv()
+      p.pos += 1usize
       continue
     }
     return Option.none
@@ -1419,31 +1571,17 @@ fn display_name(file: String) -> String {
   if file.is_empty() || file == "-" { "<stdin>" } else { file }
 }
 
-fn parse_doc(src: String, display: String) io -> Doc {
-  var p = Parser(src: src, pos: 0usize, line: 1, col: 1, line_start: 0usize,
-    err_line: 0, err_col: 0, err_msg: "", assigns: List.empty(), headers: List.empty(),
-    spans: List.empty(), cur_comps: List.empty(), cur_canon: "", last_inline_close: 0usize)
-  var root = vtable(0u32)
-  if !p.parse_document(inout root) {
+fn parse_doc(src: String, display: String, track_spans: Bool) io -> Doc {
+  var p = make_parser(src, track_spans)
+  var tree = new_tree()
+  if !p.parse_document(inout tree) {
     eprintln("{display}:{p.err_line}:{p.err_col}: {p.err_msg}")
     exit(1)
   }
-  Doc(root: root, assigns: p.assigns, headers: p.headers, spans: p.spans)
+  Doc(tree: tree, assigns: p.assigns, headers: p.headers, spans: p.spans)
 }
 
-fn line_start_of(src: String, pos: USize) -> USize {
-  var i = pos
-  while i > 0usize && src.byte_at(i - 1usize) != 10u8 { i -= 1usize }
-  i
-}
-
-fn line_end_of(src: String, pos: USize) -> USize {
-  var i = pos
-  while i < src.len() && src.byte_at(i) != 10u8 { i += 1usize }
-  i
-}
-
-fn find_assign(doc: Doc, path: String) -> Option[Assign] {
+fn find_assign(ref doc: Doc, ref path: String) -> Option[Assign] {
   var i = 0usize
   while i < doc.assigns.len() {
     if doc.assigns[i].path == path { return Option.some(doc.assigns[i]) }
@@ -1453,11 +1591,9 @@ fn find_assign(doc: Doc, path: String) -> Option[Assign] {
 }
 
 fn validate_value_snippet(text: String) -> Bool {
-  var p = Parser(src: "k = " + text, pos: 0usize, line: 1, col: 1, line_start: 0usize,
-    err_line: 0, err_col: 0, err_msg: "", assigns: List.empty(), headers: List.empty(),
-    spans: List.empty(), cur_comps: List.empty(), cur_canon: "", last_inline_close: 0usize)
-  var root = vtable(0u32)
-  p.parse_document(inout root)
+  var p = make_parser("k = " + text, false)
+  var tree = new_tree()
+  p.parse_document(inout tree)
 }
 
 fn emit_result(src: String, file: String, in_place: Bool) io -> Unit {
@@ -1471,7 +1607,7 @@ fn emit_result(src: String, file: String, in_place: Bool) io -> Unit {
   }
 }
 
-fn do_set(src: String, doc: Doc, key_text: String, value_text: String, file: String, in_place: Bool) io -> Unit {
+fn do_set(src: String, ref doc: Doc, key_text: String, value_text: String, file: String, in_place: Bool) io -> Unit {
   match parse_user_key(key_text) {
     .some(comps) {
       let canon = canon_user_key(comps)
@@ -1483,7 +1619,6 @@ fn do_set(src: String, doc: Doc, key_text: String, value_text: String, file: Str
         }
         .none {}
       }
-      // Insert resolution: parent = all but last component.
       var parent_comps: List[KeyComp] = List.empty()
       var p = 0usize
       while p + 1usize < comps.len() {
@@ -1553,9 +1688,10 @@ fn do_set(src: String, doc: Doc, key_text: String, value_text: String, file: Str
         var anc_section = ""
         var anc_depth = -1
         var a2 = 0usize
+        let prefix = parent_canon + "."
         while a2 < doc.assigns.len() {
           let cand2 = doc.assigns[a2]
-          if !cand2.in_inline && cand2.path.starts_with(parent_canon + ".") {
+          if !cand2.in_inline && cand2.path.starts_with(prefix) {
             anc_section = cand2.section
             anc_depth = cand2.section_depth
             break
@@ -1630,18 +1766,7 @@ fn do_set(src: String, doc: Doc, key_text: String, value_text: String, file: Str
   }
 }
 
-fn render_path_name_list(comps: List[KeyComp], skip_first: USize) -> String {
-  var out = ""
-  var i = skip_first
-  while i < comps.len() {
-    if i > skip_first { out = out + "." }
-    out = out + render_component(comps[i].name)
-    i += 1usize
-  }
-  out
-}
-
-fn do_del(src: String, doc: Doc, key_text: String, file: String, in_place: Bool) io -> Unit {
+fn do_del(src: String, ref doc: Doc, key_text: String, file: String, in_place: Bool) io -> Unit {
   match parse_user_key(key_text) {
     .some(comps) {
       let canon = canon_user_key(comps)
@@ -1681,149 +1806,109 @@ fn do_del(src: String, doc: Doc, key_text: String, file: String, in_place: Bool)
 
 // ---------- fmt ----------
 
-struct LLine {
-  text: String
-  has_nl: Bool
-  start: USize
-}
-
-fn split_lines(src: String) -> List[LLine] {
-  var lines: List[LLine] = List.empty()
-  var i = 0usize
-  while i < src.len() {
-    let j = line_end_of(src, i)
-    var has_nl = false
-    var next = j
-    if j < src.len() && src.byte_at(j) == 10u8 {
-      has_nl = true
-      next = j + 1usize
-    }
-    (inout lines).push(LLine(text: src.slice(i, j), has_nl: has_nl, start: i))
-    i = next
-  }
-  lines
-}
-
-fn line_index_of(lines: List[LLine], pos: USize) -> Int {
-  var i = 0usize
-  while i < lines.len() {
-    let end = lines[i].start + lines[i].text.len()
-    if pos <= end { return to_int(i) }
-    i += 1usize
-  }
-  to_int(lines.len()) - 1
-}
-
-fn format_header_line(src: String, line: LLine, hdr: HeaderRec) -> String {
+fn format_header_line(ref src: String, line_start: USize, line_end: USize, ref hdr: HeaderRec, inout out: Builder) -> Unit {
   let inner_full = src.slice(hdr.start, hdr.bracket_end)
   let is_array = inner_full.starts_with("[[")
-  var inner = inner_full
-  if is_array {
-    inner = inner_full.slice(2usize, inner_full.len() - 2usize)
+  let inner = if is_array {
+    inner_full.slice(2usize, inner_full.len() - 2usize)
   } else {
-    inner = inner_full.slice(1usize, inner_full.len() - 1usize)
+    inner_full.slice(1usize, inner_full.len() - 1usize)
   }
-  // Split on dots outside quotes, trim each component.
   var comps: List[String] = List.empty()
-  var cur = ""
+  var cur_start = 0usize
   var in_q = 0u8
   var i = 0usize
   while i < inner.len() {
     let b = inner.byte_at(i)
     if in_q != 0u8 {
-      cur = cur + String.from_byte(b)
       if b == in_q { in_q = 0u8 }
-      if in_q == 34u8 && b == 92u8 && i + 1usize < inner.len() {
-        cur = cur + String.from_byte(inner.byte_at(i + 1usize))
-        i += 1usize
-      }
+      else if in_q == 34u8 && b == 92u8 && i + 1usize < inner.len() { i += 1usize }
     } else if b == 34u8 || b == 39u8 {
       in_q = b
-      cur = cur + String.from_byte(b)
     } else if b == 46u8 {
-      (inout comps).push(cur.trim())
-      cur = ""
-    } else {
-      cur = cur + String.from_byte(b)
+      (inout comps).push(inner.slice(cur_start, i).trim())
+      cur_start = i + 1usize
     }
     i += 1usize
   }
-  (inout comps).push(cur.trim())
-  var rebuilt = if is_array { "[[" } else { "[" }
-  rebuilt = rebuilt + comps.join(".")
-  rebuilt = rebuilt + if is_array { "]]" } else { "]" }
-  // Preserve trailing comment.
-  let rest_start = hdr.bracket_end - line.start
-  var k = rest_start
-  while k < line.text.len() {
-    if line.text.byte_at(k) == 35u8 {
-      rebuilt = rebuilt + "  " + rtrim(line.text.slice(k, line.text.len()))
+  (inout comps).push(inner.slice(cur_start, inner.len()).trim())
+  out.push_str(if is_array { "[[" } else { "[" })
+  var ci = 0usize
+  while ci < comps.len() {
+    if ci > 0usize { out.push_str(".") }
+    out.push_str(comps[ci])
+    ci += 1usize
+  }
+  out.push_str(if is_array { "]]" } else { "]" })
+  var k = hdr.bracket_end
+  while k < line_end {
+    if src.byte_at(k) == 35u8 {
+      out.push_str("  ")
+      let cmt = rtrim(src.slice(k, line_end))
+      out.push_str(cmt)
       break
     }
     k += 1usize
   }
-  rebuilt
+  let _ = line_start
 }
 
-fn format_doc(src: String, doc: Doc) -> String {
-  let lines = split_lines(src)
-  var out = ""
-  var li = 0usize
-  while li < lines.len() {
-    let line = lines[li]
-    var text = line.text
-    var protected_line = false
-    var si = 0usize
-    while si < doc.spans.len() {
-      let sp = doc.spans[si]
-      if line.start >= sp.start && line.start < sp.end { protected_line = true }
-      si += 1usize
-    }
-    if !protected_line {
-      var handled = false
-      var hi = 0usize
-      while hi < doc.headers.len() {
-        if doc.headers[hi].line_start == line.start {
-          text = format_header_line(src, line, doc.headers[hi])
-          handled = true
-          break
-        }
+fn format_doc(ref src: String, ref doc: Doc) -> String {
+  var out = Builder.with_capacity(src.len() + 64usize)
+  let n = src.len()
+  var pos = 0usize
+  var hi = 0usize
+  var ai = 0usize
+  var si = 0usize
+  while pos < n {
+    let lstart = pos
+    let lend = line_end_of(src, lstart)
+    let has_nl = lend < n && src.byte_at(lend) == 10u8
+    pos = if has_nl { lend + 1usize } else { lend }
+    while si < doc.spans.len() && doc.spans[si].end <= lstart { si += 1usize }
+    let protected_line = si < doc.spans.len() && lstart >= doc.spans[si].start && lstart < doc.spans[si].end
+    if protected_line {
+      let raw = src.slice(lstart, lend)
+      out.push_str(raw)
+    } else {
+      while hi < doc.headers.len() && doc.headers[hi].line_start < lstart { hi += 1usize }
+      if hi < doc.headers.len() && doc.headers[hi].line_start == lstart {
+        format_header_line(src, lstart, lend, doc.headers[hi], inout out)
         hi += 1usize
-      }
-      if !handled {
-        var ai = 0usize
-        while ai < doc.assigns.len() {
+      } else {
+        while ai < doc.assigns.len() && (doc.assigns[ai].in_inline || doc.assigns[ai].key_start < lstart) { ai += 1usize }
+        if ai < doc.assigns.len() && !doc.assigns[ai].in_inline && doc.assigns[ai].key_start <= lend {
           let a = doc.assigns[ai]
-          if !a.in_inline && line_index_of(lines, a.key_start) == to_int(li) {
-            if line_index_of(lines, a.value_end) == to_int(li) {
-              let key_text = src.slice(a.key_start, a.eq_pos).trim()
-              var rebuilt = key_text + " = " + src.slice(a.value_start, a.value_end)
-              var k = a.value_end
-              let lend = line.start + line.text.len()
-              while k < lend {
-                if src.byte_at(k) == 35u8 {
-                  rebuilt = rebuilt + "  " + rtrim(src.slice(k, lend))
-                  break
-                }
-                k += 1usize
-              }
-              text = rebuilt
-            } else {
-              text = rtrim(line.text)
-            }
-            handled = true
-            break
-          }
           ai += 1usize
+          if a.value_end <= lend {
+            let key_text = src.slice(a.key_start, a.eq_pos).trim()
+            let val_text = src.slice(a.value_start, a.value_end)
+            out.push_str(key_text)
+            out.push_str(" = ")
+            out.push_str(val_text)
+            var k = a.value_end
+            while k < lend {
+              if src.byte_at(k) == 35u8 {
+                out.push_str("  ")
+                let cmt = rtrim(src.slice(k, lend))
+                out.push_str(cmt)
+                break
+              }
+              k += 1usize
+            }
+          } else {
+            let trimmed = rtrim(src.slice(lstart, lend))
+            out.push_str(trimmed)
+          }
+        } else {
+          let trimmed = rtrim(src.slice(lstart, lend))
+          out.push_str(trimmed)
         }
       }
-      if !handled { text = rtrim(line.text) }
     }
-    out = out + text
-    if line.has_nl { out = out + "\n" }
-    li += 1usize
+    if has_nl { out.push_str("\n") }
   }
-  out
+  out.as_string()
 }
 
 // ---------- main ----------
@@ -1891,10 +1976,10 @@ fn main() io -> Unit {
     if check_only && in_place { usage_die("--check cannot be combined with -i") }
     let src = read_input(file)
     let display = display_name(file)
-    let doc = parse_doc(src, display)
+    let doc = parse_doc(src, display, cmd == "fmt")
     if cmd == "check" { return }
     if cmd == "to-json" {
-      println(fmt_json(doc.root))
+      println(fmt_json_node(doc.tree, 0usize, src.len() + 64usize))
       return
     }
     let formatted = format_doc(src, doc)
@@ -1910,20 +1995,20 @@ fn main() io -> Unit {
     let key = positional[0]
     let file = if positional.len() == 2usize { positional[1] } else { "" }
     let src = read_input(file)
-    let doc = parse_doc(src, display_name(file))
+    let doc = parse_doc(src, display_name(file), false)
     match parse_user_key(key) {
       .some(comps) {
-        match resolve_key(doc.root, comps) {
-          .some(v) {
-            if json_mode {
-              println(fmt_json(v))
-            } else if raw && v.kind == VK_STRING {
-              println(v.text)
-            } else {
-              println(fmt_toml(v))
-            }
+        let vid = resolve_key(doc.tree, comps)
+        if vid != NO_IDX {
+          if json_mode {
+            println(fmt_json_node(doc.tree, vid, 128usize))
+          } else if raw && doc.tree.n_kind[vid] == VK_STRING {
+            println(doc.tree.n_text[vid])
+          } else {
+            println(fmt_toml_node(doc.tree, vid))
           }
-          .none { die("key not found: " + key, 1) }
+        } else {
+          die("key not found: " + key, 1)
         }
       }
       .none { usage_die("invalid key '" + key + "'") }
@@ -1942,7 +2027,7 @@ fn main() io -> Unit {
       die("invalid value '" + positional[1] + "'", 1)
     }
     let src = read_input(file)
-    let doc = parse_doc(src, display_name(file))
+    let doc = parse_doc(src, display_name(file), true)
     do_set(src, doc, key, value_text, file, in_place)
     return
   }
@@ -1952,6 +2037,6 @@ fn main() io -> Unit {
   let dfile = if positional.len() == 2usize { positional[1] } else { "" }
   if in_place && (dfile.is_empty() || dfile == "-") { die("cannot edit in place without a file", 1) }
   let dsrc = read_input(dfile)
-  let ddoc = parse_doc(dsrc, display_name(dfile))
+  let ddoc = parse_doc(dsrc, display_name(dfile), true)
   do_del(dsrc, ddoc, dkey, dfile, in_place)
 }

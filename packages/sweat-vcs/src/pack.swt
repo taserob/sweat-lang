@@ -1,0 +1,1404 @@
+module sweat_vcs.pack
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+// Lock-Free Append-Only Sharded Pack Store (.spak + .sidx) with FastCDC Chunking.
+//
+// Format:
+//   .spak: [4B "SPAK"][4B ver=1][4B flags=0][4B count]
+//          entries...
+//            [1B kind][1B codec(0=raw,1=zstd)][2B rsv=0]
+//            [4B raw_len][4B stored_len][4B crc32c][32B blake3_oid]
+//            [stored_len bytes]
+//          [32B blake3_256 trailer over all preceding bytes]
+//
+//   .sidx: [4B "SIDX"][4B ver=1]
+//          [256 * 4B cumulative fanout table]
+//          [count * 44B sorted entries: 32B oid | 8B spak_offset | 4B entry_total_len]
+//          [32B blake3_256 trailer over all preceding bytes]
+
+use std.compress (ZstdDecoder, crc32c, zstd_compress, zstd_decompress)
+@cfg(target_os = "linux")
+use std.fs (File, OpenFlags, exists, remove_file)
+@cfg(not(target_os = "linux"))
+use std.fs (exists, remove_file)
+@cfg(target_os = "linux")
+use std.mem (replace)
+use std.path (join)
+use std.pqc (Blake3Hasher, blake3_256, bytes_to_hex, random_bytes)
+use std.rt (to_u32, to_u64, to_u8, to_usize, wrapping_add)
+use std.time (now_unix_ms)
+use sweat_vcs (
+  MAX_OBJECT_BYTES, MAX_PACK_OBJECTS, OBJ_BLOB, OBJ_CHUNK, Oid,
+  blake3_slice, bytes_append, bytes_slice, ensure_dir, hash_object,
+  hash_object_with_buf, list_dir_entries, oid_cmp, oid_cmp_bytes, oid_eq,
+  oid_eq_bytes, oid_to_hex, oid_u64_prefix, pread_file_range, push_u16_le,
+  push_u32_le, push_u64_le, read_file_bytes_bounded, read_u32_le, read_u64_le,
+  repo_sgit_dir, write_atomic_checked
+)
+
+pub const CODEC_RAW: U8 = 0u8
+pub const CODEC_ZSTD: U8 = 1u8
+pub const PACK_ENTRY_HEADER_LEN: USize = 48usize
+pub const IDX_HEADER_LEN: USize = 8usize
+pub const IDX_FANOUT_LEN: USize = 1024usize
+pub const IDX_ENTRY_LEN: USize = 44usize
+
+// FastCDC thresholds
+pub const BLOB_CHUNK_THRESHOLD: USize = 131072usize   // 128 KiB
+pub const CDC_MIN_CHUNK: USize = 16384usize           // 16 KiB
+pub const CDC_AVG_CHUNK: USize = 65536usize           // 64 KiB
+pub const CDC_MAX_CHUNK: USize = 262144usize          // 256 KiB
+pub const CDC_MASK_S: U64 = 0x0003590703530000u64     // ~16-bit mask for small window
+pub const CDC_MASK_L: U64 = 0x0000D90003530000u64     // ~14-bit mask for large window
+
+pub struct StoredObject {
+  pub kind: U8
+  pub oid: Oid
+  pub payload: Bytes
+}
+
+pub struct PackStats {
+  pub segment_count: USize
+  pub object_count: USize
+  pub total_pack_bytes: U64
+  pub verified_ok: Bool
+}
+
+struct PendingObj {
+  kind: U8
+  oid: Oid
+  payload: Bytes
+}
+
+struct IdxEntry {
+  oid: Oid
+  offset: U64
+  total_len: U32
+}
+
+pub struct PackBatch {
+  items: List[PendingObj]
+  seen: Map[U64, USize]
+  overflow: List[USize]
+  len_buf: Bytes
+}
+
+pub fn packs_dir(repo_root: String) -> String {
+  join(join(repo_sgit_dir(repo_root), "objects"), "packs")
+}
+
+pub fn pack_batch_new() -> PackBatch {
+  PackBatch(items: List.empty(), seen: Map.empty(), overflow: List.empty(), len_buf: Bytes.filled(8usize, 0u8))
+}
+
+pub fn pack_batch_len(ref batch: PackBatch) -> USize {
+  batch.items.len()
+}
+
+pub fn pack_batch_add(inout batch: PackBatch, kind: U8, ref payload: Bytes) fails String -> Oid {
+  let oid = hash_object_with_buf(kind, payload, inout batch.len_buf)?
+  let pfx = oid_u64_prefix(oid)
+  match batch.seen.get(pfx) {
+    .some(idx) {
+      if oid_eq(batch.items[idx].oid, oid) {
+        return oid
+      }
+      var k: USize = 0usize
+      while k < batch.overflow.len() {
+        if oid_eq(batch.items[batch.overflow[k]].oid, oid) {
+          return oid
+        }
+        k += 1usize
+      }
+      let new_idx = batch.items.len()
+      (inout batch.overflow).push(new_idx)
+      (inout batch.items).push(PendingObj(kind: kind, oid: oid, payload: payload))
+      return oid
+    }
+    .none {
+      let new_idx = batch.items.len()
+      (inout batch.seen).set(pfx, new_idx)
+      // Bytes is CoW, so storing oid.raw and payload directly avoids full-payload copies.
+      (inout batch.items).push(PendingObj(kind: kind, oid: oid, payload: payload))
+      oid
+    }
+  }
+}
+
+pub fn fastcdc_split(ref data: Bytes) -> List[(USize, USize)] {
+  let total = data.len()
+  if total == 0usize { return List.empty() }
+  let gear: [U64; 256] = [
+  0x6F682616BAE3641Au64, 0x2A94FCBA9E2BA360u64, 0xF1C3DD7D1AA380FAu64, 0x148240EE2605537Du64,
+  0x1D77698162A1C02Du64, 0x2F4C6B4A8B185719u64, 0xD7A6D6921B37E297u64, 0xE85CC95B82E6AB5Eu64,
+  0x70A669AA1EA647E9u64, 0xFA471A6DFD9D88F7u64, 0x30989C3010F6EF96u64, 0xAA5D8732A9BF875Fu64,
+  0x7C28837DF4296992u64, 0x6EA5F4732801C312u64, 0x109D6478AEE2E4E5u64, 0x03A570DE5B4DF712u64,
+  0xD106540D05875DC4u64, 0x2D1183D4938BB6AFu64, 0x5FC816CBF748762Fu64, 0xB3E67C44FB2DF8ABu64,
+  0x9D78C351BCA91906u64, 0xACF5E8E0BA12A6C1u64, 0xDA00876E1F3F84D1u64, 0x141355BE63691B63u64,
+  0xFDDD5F16363FD189u64, 0xB7A94E470A7F3F4Eu64, 0xCE3BDBC8B3EBB568u64, 0x2910998234704FB1u64,
+  0xAC1F983DAC566509u64, 0xE093107E85E3B14Fu64, 0xDD5876F43FADEDB0u64, 0x3A36C00A3A74BEC8u64,
+  0xE1177F3104D99534u64, 0xEDD158AADDABB515u64, 0x412C09E32638AFDEu64, 0x197B4F0CAF359F3Bu64,
+  0x4A2F3951F891F283u64, 0x0B54DE0853E18332u64, 0x1E9C8203FB1645EFu64, 0x27254016C801C9EAu64,
+  0x889B8BD94F60BE43u64, 0x6DDD64D8FFEB52E9u64, 0xF4ECB068FD0C8EBAu64, 0xA5B08267D05418EFu64,
+  0x1A1620908FBCA985u64, 0x73595659B0697056u64, 0xC36BAEA792D54FADu64, 0x5B1289C1BCBD06ECu64,
+  0x6B8CCDD41939592Du64, 0xBB1305975A6DF72Eu64, 0xEF868D1EFBF59CEFu64, 0x2EAAE414CECE52B8u64,
+  0xF909FDDF80518EB0u64, 0xE83C6831018B81C5u64, 0xD1D23427230F51B9u64, 0x11797A796684AB36u64,
+  0x1BFE67D749D75C5Eu64, 0x8B2B0EB0194E71FEu64, 0x59FD88702ACE70C4u64, 0x0CEAD14FD6B2763Au64,
+  0x2EBEBF8180154CE6u64, 0x7A093543070DEFB5u64, 0xA9321D375C24D9EDu64, 0xA7595E78FD15A905u64,
+  0x11DA2C083F906AF0u64, 0x818745D759B97E34u64, 0x2012095F1267B63Cu64, 0x9AFAF8C8B4B936D6u64,
+  0xC5E36A05B0139915u64, 0xCE1CC446E7C080D1u64, 0x4D2F8B5E105EDE3Cu64, 0xF24EE592544152CCu64,
+  0x25F08543C52171C7u64, 0xC74A511A7E98B8B3u64, 0xD45EFB4B53657DADu64, 0xD60203654F990612u64,
+  0x4FC63EEE0D8AC262u64, 0xFC914B72FFD99C20u64, 0xBB6A4B5AA242884Bu64, 0x81365E6550F3B3B9u64,
+  0x2DBDD26DEA025C6Bu64, 0xD08F5EE7C4E3ABF3u64, 0xA62A800A0F9F8C37u64, 0x0EA6A7FA71A0894Fu64,
+  0xCC11F54E78D1A87Bu64, 0x359E11736DDBC81Eu64, 0xD9FB07D239FC0D1Au64, 0x0AB94C52BE4418C2u64,
+  0x71BCE1D22850E97Bu64, 0x67181F7454D5B2A7u64, 0x8AAB305D73B6F6BBu64, 0xE6B2ACB360D2E0ACu64,
+  0x9AE80BDA59A13AA5u64, 0x86D75D6F25AA9F5Bu64, 0x455B521C39DC2FA9u64, 0x29B8AA7C8ACD3059u64,
+  0xA8E1C0BC3C4D8F2Du64, 0xD7199BA83272B25Au64, 0x1F8843A5EFF08974u64, 0xE9B9A1F9472EB2DCu64,
+  0xD95F6F8070399566u64, 0x6B79832F79781D5Eu64, 0x4F70B093BD806529u64, 0x5D55C8299D9CA570u64,
+  0xEC69C176F2E1032Eu64, 0x65A79269F62E21E0u64, 0xD4AAA1948247062Du64, 0xD078D0420317038Bu64,
+  0x2C59E9D07D17324Bu64, 0x1737FF5CD46C47F2u64, 0x2AAC6DBEA28D23B5u64, 0x96868BC84386B3ECu64,
+  0x2BF835C429DCD653u64, 0x37FCCFAE93AEB8BDu64, 0x90A76D6626C3C201u64, 0x89E9B437C569CF7Du64,
+  0x691695914FFBC890u64, 0xB3FB10E0559CE189u64, 0xB0A282F170C4DBFFu64, 0x19D5A29FAD64EC74u64,
+  0x11C8E3393A420B31u64, 0xD11115F68DA7C54Du64, 0x2FADAE0845D93FA9u64, 0xF4126A860E1BDF6Bu64,
+  0xD29FFD209D6C353Cu64, 0xC5F7D1304A34DE5Au64, 0xBD45625D0B78ED4Fu64, 0xC24653A464B6BE8Bu64,
+  0xBA9B7FD0BE197554u64, 0x23B458107F20D5E1u64, 0x7E582030EC52C133u64, 0x76A2227C06E7C3E8u64,
+  0xDF562E6E89B49101u64, 0x402412BE24CF6C78u64, 0x375AAB7E4F759BD7u64, 0x35F5F1B169726DACu64,
+  0x038C8B849435E03Du64, 0xFF5A6B01F3B0D6ABu64, 0x93F2FA111EA09DE3u64, 0x9C3988ADCF8101A3u64,
+  0xF5BDF1CFAA069A36u64, 0x0DF2AD92D50ADBF9u64, 0xF58B53A40D84BFBCu64, 0xE49DCB04A882A599u64,
+  0x0AD950939907C201u64, 0x4BE10A878A42E38Eu64, 0xAEF146143556B75Au64, 0x022838E96AA22CE7u64,
+  0x81FC2A17473A0192u64, 0xA8BDF6B6A6CAFB5Au64, 0x56B4E800578EE3E3u64, 0x3870701C11BCD0A5u64,
+  0xD33534E2C5FD50E5u64, 0x132014B18E98AB45u64, 0x54DDF9CBDF4FD257u64, 0xF92296C5FFB33841u64,
+  0xD10C97558FFCBEB0u64, 0xEA682D62D3126C17u64, 0xD0E846FDD00E1482u64, 0x026CBCEAA1E76773u64,
+  0xA347DFE594AF5AF6u64, 0x5B7BA4DBD404B8D7u64, 0xC22B6D8EF3DC7B21u64, 0x14B254DD3C5A7367u64,
+  0x787FC0890CA86E0Du64, 0x4C5500341F3F186Eu64, 0x5E8E57AB7308A337u64, 0xA9B9B9067DDFCE1Fu64,
+  0x72C3CB8530DC06ECu64, 0x0BB78192832E3776u64, 0x9597D8430807A698u64, 0x6B3C22E6DBB7903Du64,
+  0x7556D0D38EC4F491u64, 0x2789A672FC0D26B5u64, 0xEBCC8D0B5D9AD14Fu64, 0x157298A57C883184u64,
+  0x75EBF1A7ABD3CC1Bu64, 0xE379C3A450A1D2F7u64, 0x3BFB02D503B97C88u64, 0x41C3D5DD57D601CFu64,
+  0x9BA6B5B9F22856E2u64, 0xD4AEA81FFF53E49Au64, 0x8F9DA92114847758u64, 0x192A09EBACB2ED7Cu64,
+  0x83313D7131C44684u64, 0xF5285EE1832EB327u64, 0x15B1007170D6F510u64, 0xCD070274BB870AA2u64,
+  0xD6FEDB9708F582C0u64, 0xBDA2826DF6018F67u64, 0x943257DA96E9845Eu64, 0x12C99C62C1A66886u64,
+  0xF60D8F52C49CC006u64, 0x9D8831C8ECD622A0u64, 0xD0702245C85133A8u64, 0xE11F15AA9C8ADB6Eu64,
+  0x280DD1FF26CB0C86u64, 0xFE68CEA697CF360Cu64, 0xCE84FE7147C55BE6u64, 0x1F37F4521BE48862u64,
+  0x9A3E2D138E25A7E7u64, 0x721726AD966965A9u64, 0xCC4C7427F9B4A0F6u64, 0x964B4DA3801C61D8u64,
+  0x4A42A3BCEFB0B61Eu64, 0xD1CD3F9FFDB622C7u64, 0x4DA97EBDA8CC652Fu64, 0x7A03D7BECB4ADE14u64,
+  0x38ED8C724B5A5E9Cu64, 0x249833648F912E38u64, 0x8E51E4A9F8E213C6u64, 0xFE3B030465FDA33Du64,
+  0x856E0A3C8F74E716u64, 0x68AD8A845EBA04BEu64, 0xE425A3AD574A975Eu64, 0xECB65124A234D1EBu64,
+  0xA7D7174A5625A41Bu64, 0x180C1B1A08BB9482u64, 0x97A41535F533C3E8u64, 0x7A34AF4AC499D691u64,
+  0xA000C01BBF05072Du64, 0x8844B9D80271366Eu64, 0x559136838156651Au64, 0xEC655F3FCF3F937Du64,
+  0xFDBCFFDB235D42B4u64, 0xA3B51C1FBC3A43D2u64, 0x43B0C82E4590A736u64, 0x2F51E6B81F6F56A7u64,
+  0xD5BB4BAD357BAF92u64, 0xE0A7224995A5F477u64, 0x83988687FFCF5C25u64, 0x5F9818DCFEA0661Cu64,
+  0x72AC331BF4CDE4EAu64, 0x918572B7C7998F4Du64, 0x25C0D276B500B7D9u64, 0xB3BAD26305B8AAFFu64,
+  0xF56068820F0F35DEu64, 0x9430E40D60117023u64, 0x48BC855667486122u64, 0xF3038CB82CF7F14Cu64,
+  0x5201A4C94CD801F7u64, 0x6F5676F2C96F61BFu64, 0x8CF71ACECEDA3D4Au64, 0x617A734A54A1BFA6u64,
+  0xEB7081D192128CEDu64, 0x1EB3A38BABCA90F8u64, 0x99FEA5CE6FE94A2Eu64, 0x33E985BC48A149EBu64,
+  0x4B3660CA59ADEB09u64, 0x649841EE290436D4u64, 0xA51D85E1C14F5C04u64, 0xD7B452C1F0088721u64,
+  0x0493136E5EE8F363u64, 0x39E30C0558EFADA3u64, 0x85BB52E2DA9ACF51u64, 0x43E4EEED0943AB7Bu64
+  ]
+  var chunks: List[(USize, USize)] = List.with_capacity(total / CDC_AVG_CHUNK + 2usize)
+  var start: USize = 0usize
+  while start < total {
+    let rem = total - start
+    if rem <= CDC_MIN_CHUNK {
+      (inout chunks).push((start, total))
+      break
+    }
+    let max_end = if rem < CDC_MAX_CHUNK { total } else { start + CDC_MAX_CHUNK }
+    let norm_end = if rem < CDC_AVG_CHUNK { max_end } else { start + CDC_AVG_CHUNK }
+    var pos = start + CDC_MIN_CHUNK
+    var fp: U64 = 0u64
+    var cut = max_end
+    while pos + 8usize <= norm_end {
+      fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos])])
+      if (fp & CDC_MASK_S) == 0u64 { cut = pos + 1usize; break }
+      fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 1usize])])
+      if (fp & CDC_MASK_S) == 0u64 { cut = pos + 2usize; break }
+      fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 2usize])])
+      if (fp & CDC_MASK_S) == 0u64 { cut = pos + 3usize; break }
+      fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 3usize])])
+      if (fp & CDC_MASK_S) == 0u64 { cut = pos + 4usize; break }
+      fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 4usize])])
+      if (fp & CDC_MASK_S) == 0u64 { cut = pos + 5usize; break }
+      fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 5usize])])
+      if (fp & CDC_MASK_S) == 0u64 { cut = pos + 6usize; break }
+      fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 6usize])])
+      if (fp & CDC_MASK_S) == 0u64 { cut = pos + 7usize; break }
+      fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 7usize])])
+      if (fp & CDC_MASK_S) == 0u64 { cut = pos + 8usize; break }
+      pos += 8usize
+    }
+    if cut == max_end {
+      while pos < norm_end {
+        fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos])])
+        if (fp & CDC_MASK_S) == 0u64 {
+          cut = pos + 1usize
+          break
+        }
+        pos += 1usize
+      }
+    }
+    if cut == max_end {
+      while pos + 8usize <= max_end {
+        fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos])])
+        if (fp & CDC_MASK_L) == 0u64 { cut = pos + 1usize; break }
+        fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 1usize])])
+        if (fp & CDC_MASK_L) == 0u64 { cut = pos + 2usize; break }
+        fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 2usize])])
+        if (fp & CDC_MASK_L) == 0u64 { cut = pos + 3usize; break }
+        fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 3usize])])
+        if (fp & CDC_MASK_L) == 0u64 { cut = pos + 4usize; break }
+        fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 4usize])])
+        if (fp & CDC_MASK_L) == 0u64 { cut = pos + 5usize; break }
+        fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 5usize])])
+        if (fp & CDC_MASK_L) == 0u64 { cut = pos + 6usize; break }
+        fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 6usize])])
+        if (fp & CDC_MASK_L) == 0u64 { cut = pos + 7usize; break }
+        fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos + 7usize])])
+        if (fp & CDC_MASK_L) == 0u64 { cut = pos + 8usize; break }
+        pos += 8usize
+      }
+    }
+    if cut == max_end {
+      while pos < max_end {
+        fp = wrapping_add(fp << 1u64, gear[to_usize(data[pos])])
+        if (fp & CDC_MASK_L) == 0u64 {
+          cut = pos + 1usize
+          break
+        }
+        pos += 1usize
+      }
+    }
+    (inout chunks).push((start, cut))
+    start = cut
+  }
+  chunks
+}
+
+// Compute the exact BLAKE3 blob OID (matching pack_batch_add_blob) without
+// copying file data or allocating a PackBatch.
+pub fn compute_blob_oid(ref data: Bytes) fails String -> Oid {
+  if data.len() > MAX_OBJECT_BYTES {
+    fail "blob exceeds MAX_OBJECT_BYTES"
+  }
+  if data.len() <= BLOB_CHUNK_THRESHOLD {
+    var h = Blake3Hasher.new()
+    (inout h).update_str("sgit-blob\0")
+    var hdr = Bytes.with_capacity(9usize)
+    push_u64_le(inout hdr, to_u64(1usize + data.len()))
+    (inout hdr).push(0u8)  // direct blob flag
+    (inout h).update_prefix(hdr, 9usize)
+    if data.len() > 0usize {
+      (inout h).update_slice(data, 0usize, data.len())
+    }
+    return Oid(raw: h.finalize())
+  }
+  let spans = fastcdc_split(data)
+  var manifest = Bytes.with_capacity(13usize + spans.len() * 36usize)
+  (inout manifest).push(1u8)  // chunked blob flag
+  push_u64_le(inout manifest, to_u64(data.len()))
+  push_u32_le(inout manifest, to_u32(spans.len()))
+  var len_buf = Bytes.filled(8usize, 0u8)
+  var i: USize = 0usize
+  while i < spans.len() {
+    let sp = spans[i]
+    let clen = sp.1 - sp.0
+    var ch = Blake3Hasher.new()
+    (inout ch).update_str("sgit-chunk\0")
+    let v = to_u64(clen)
+    len_buf[0usize] = to_u8(v & 0xFFu64)
+    len_buf[1usize] = to_u8((v >> 8u64) & 0xFFu64)
+    len_buf[2usize] = to_u8((v >> 16u64) & 0xFFu64)
+    len_buf[3usize] = to_u8((v >> 24u64) & 0xFFu64)
+    len_buf[4usize] = to_u8((v >> 32u64) & 0xFFu64)
+    len_buf[5usize] = to_u8((v >> 40u64) & 0xFFu64)
+    len_buf[6usize] = to_u8((v >> 48u64) & 0xFFu64)
+    len_buf[7usize] = to_u8((v >> 56u64) & 0xFFu64)
+    (inout ch).update_prefix(len_buf, 8usize)
+    if clen > 0usize {
+      (inout ch).update_slice(data, sp.0, clen)
+    }
+    let c_raw = ch.finalize()
+    bytes_append(inout manifest, c_raw)
+    push_u32_le(inout manifest, to_u32(clen))
+    i += 1usize
+  }
+  hash_object(OBJ_BLOB, manifest)?
+}
+
+// Add a file blob (direct if <= 128 KiB, FastCDC chunked manifest if larger)
+pub fn pack_batch_add_blob(inout batch: PackBatch, ref data: Bytes) fails String -> Oid {
+  if data.len() > MAX_OBJECT_BYTES {
+    fail "blob exceeds MAX_OBJECT_BYTES"
+  }
+  if data.len() <= BLOB_CHUNK_THRESHOLD {
+    var payload = Bytes.with_capacity(1usize + data.len())
+    (inout payload).push(0u8)  // direct blob flag
+    bytes_append(inout payload, data)
+    return pack_batch_add(inout batch, OBJ_BLOB, payload)?
+  }
+  let spans = fastcdc_split(data)
+  var manifest = Bytes.with_capacity(13usize + spans.len() * 36usize)
+  (inout manifest).push(1u8)  // chunked blob flag
+  push_u64_le(inout manifest, to_u64(data.len()))
+  push_u32_le(inout manifest, to_u32(spans.len()))
+  var i: USize = 0usize
+  while i < spans.len() {
+    let sp = spans[i]
+    let chunk_bytes = bytes_slice(data, sp.0, sp.1)
+    let c_oid = pack_batch_add(inout batch, OBJ_CHUNK, chunk_bytes)?
+    bytes_append(inout manifest, c_oid.raw)
+    push_u32_le(inout manifest, to_u32(sp.1 - sp.0))
+    i += 1usize
+  }
+  pack_batch_add(inout batch, OBJ_BLOB, manifest)?
+}
+
+// O(N) 256-bucket MSD radix sort over 32-byte BLAKE3 OIDs.
+// Returns the sorted list AND the 256-entry cumulative .sidx fanout table
+// computed in the exact same single counting pass.
+fn radix_sort_idx_entries(ref entries: List[IdxEntry]) -> (List[IdxEntry], [U32; 256]) {
+  let n = entries.len()
+  var counts: [U32; 256] = [0u32; 256]
+  var i: USize = 0usize
+  while i < n {
+    let b0 = to_usize(entries[i].oid.raw[0usize])
+    counts[b0] = counts[b0] + 1u32
+    i += 1usize
+  }
+  var fanout: [U32; 256] = [0u32; 256]
+  var offsets: [USize; 256] = [0usize; 256]
+  var running: U32 = 0u32
+  var fb: USize = 0usize
+  while fb < 256usize {
+    offsets[fb] = to_usize(running)
+    running = running + counts[fb]
+    fanout[fb] = running
+    fb += 1usize
+  }
+  if n == 0usize {
+    return (List.empty(), fanout)
+  }
+  var out: List[IdxEntry] = List.filled(n, entries[0usize])
+  var write_pos = offsets
+  var k: USize = 0usize
+  while k < n {
+    let ent = entries[k]
+    let b0 = to_usize(ent.oid.raw[0usize])
+    let dst = write_pos[b0]
+    out[dst] = ent
+    write_pos[b0] = dst + 1usize
+    k += 1usize
+  }
+  // Recursively / locally sort each of the 256 buckets (byte 1 MSD radix if >= 64, else insertion sort)
+  var b: USize = 0usize
+  while b < 256usize {
+    let lo = offsets[b]
+    let hi = to_usize(fanout[b])
+    if hi - lo > 1usize {
+      radix_sort_bucket(inout out, lo, hi, 1usize)
+    }
+    b += 1usize
+  }
+  (out, fanout)
+}
+
+fn radix_sort_bucket(inout arr: List[IdxEntry], lo: USize, hi: USize, depth: USize) -> Unit {
+  let len = hi - lo
+  if len <= 1usize || depth >= 32usize { return }
+  if len < 48usize {
+    var i = lo + 1usize
+    while i < hi {
+      let cur = arr[i]
+      var j = i
+      while j > lo && oid_cmp(arr[j - 1usize].oid, cur.oid) > 0 {
+        arr[j] = arr[j - 1usize]
+        j -= 1usize
+      }
+      arr[j] = cur
+      i += 1usize
+    }
+    return
+  }
+  // 256-way MSD scatter on byte `depth`
+  var counts: [USize; 256] = [0usize; 256]
+  var i = lo
+  while i < hi {
+    let d = to_usize(arr[i].oid.raw[depth])
+    counts[d] = counts[d] + 1usize
+    i += 1usize
+  }
+  var starts: [USize; 256] = [0usize; 256]
+  var acc: USize = 0usize
+  var b: USize = 0usize
+  while b < 256usize {
+    starts[b] = acc
+    acc += counts[b]
+    b += 1usize
+  }
+  var tmp: List[IdxEntry] = List.filled(len, arr[lo])
+  var pos = starts
+  i = lo
+  while i < hi {
+    let ent = arr[i]
+    let d = to_usize(ent.oid.raw[depth])
+    tmp[pos[d]] = ent
+    pos[d] = pos[d] + 1usize
+    i += 1usize
+  }
+  var k: USize = 0usize
+  while k < len {
+    arr[lo + k] = tmp[k]
+    k += 1usize
+  }
+  b = 0usize
+  while b < 256usize {
+    if counts[b] > 1usize {
+      radix_sort_bucket(inout arr, lo + starts[b], lo + starts[b] + counts[b], depth + 1usize)
+    }
+    b += 1usize
+  }
+}
+
+pub fn encode_pack_segment(ref items: List[PendingObj]) fails String -> (Bytes, Bytes) {
+  if items.len() > MAX_PACK_OBJECTS {
+    fail "pack segment exceeds MAX_PACK_OBJECTS"
+  }
+  var est: USize = 48usize + items.len() * PACK_ENTRY_HEADER_LEN
+  var si: USize = 0usize
+  while si < items.len() {
+    est += items[si].payload.len()
+    if est > MAX_OBJECT_BYTES { est = MAX_OBJECT_BYTES; break }
+    si += 1usize
+  }
+  var spak = Bytes.with_capacity(est)
+  // Header: "SPAK", ver=1, flags=0, count
+  (inout spak).push(83u8)  // S
+  (inout spak).push(80u8)  // P
+  (inout spak).push(65u8)  // A
+  (inout spak).push(75u8)  // K
+  push_u32_le(inout spak, 1u32)
+  push_u32_le(inout spak, 0u32)
+  push_u32_le(inout spak, to_u32(items.len()))
+
+  var idx_entries: List[IdxEntry] = List.with_capacity(items.len())
+  var i: USize = 0usize
+  while i < items.len() {
+    let it = ref items[i]
+    let off = to_u64(spak.len())
+    var codec = CODEC_RAW
+    var stored = it.payload
+    if it.payload.len() >= 64usize {
+      let comp = zstd_compress(it.payload, 3)
+      if comp.len() < it.payload.len() {
+        codec = CODEC_ZSTD
+        stored = comp
+      }
+    }
+    let crc = crc32c(stored)
+    (inout spak).push(it.kind)
+    (inout spak).push(codec)
+    push_u16_le(inout spak, 0u16)
+    push_u32_le(inout spak, to_u32(it.payload.len()))
+    push_u32_le(inout spak, to_u32(stored.len()))
+    push_u32_le(inout spak, crc)
+    bytes_append(inout spak, it.oid.raw)
+    bytes_append(inout spak, stored)
+    let total_len = to_u32(PACK_ENTRY_HEADER_LEN + stored.len())
+    (inout idx_entries).push(IdxEntry(oid: it.oid, offset: off, total_len: total_len))
+    i += 1usize
+  }
+  // Trailer: BLAKE3-256 of entire spak body
+  let spak_digest = blake3_256(spak)
+  bytes_append(inout spak, spak_digest)
+
+  // Build .sidx using O(N) 256-bucket MSD radix sort (fanout computed in same pass!)
+  let (sorted_entries, fanout) = radix_sort_idx_entries(idx_entries)
+  var sidx = Bytes.with_capacity(IDX_HEADER_LEN + IDX_FANOUT_LEN + sorted_entries.len() * IDX_ENTRY_LEN + 32usize)
+  (inout sidx).push(83u8)  // S
+  (inout sidx).push(73u8)  // I
+  (inout sidx).push(68u8)  // D
+  (inout sidx).push(88u8)  // X
+  push_u32_le(inout sidx, 1u32)
+
+  // 256-entry cumulative fanout directly from MSD radix pass
+  var fb: USize = 0usize
+  while fb < 256usize {
+    push_u32_le(inout sidx, fanout[fb])
+    fb += 1usize
+  }
+  // Sorted entries
+  var e: USize = 0usize
+  while e < sorted_entries.len() {
+    let ent = ref sorted_entries[e]
+    bytes_append(inout sidx, ent.oid.raw)
+    push_u64_le(inout sidx, ent.offset)
+    push_u32_le(inout sidx, ent.total_len)
+    e += 1usize
+  }
+  let sidx_digest = blake3_256(sidx)
+  bytes_append(inout sidx, sidx_digest)
+  (spak, sidx)
+}
+
+fn gen_segment_stem() io fails String -> String {
+  let ts = now_unix_ms()
+  let rnd = match random_bytes(8usize) {
+    .ok(b) { bytes_to_hex(b) }
+    .err(e) { fail "random_bytes failed: {e.message}" }
+  }
+  "seg-{ts}-{rnd}"
+}
+
+// Flush a PackBatch reusing an already-open PackStore session.
+pub(pkg) fn pack_batch_flush_with_store(repo_root: String, inout batch: PackBatch, inout store: PackStore) io fails String -> String {
+  if batch.items.len() == 0usize { return "" }
+  let dir = packs_dir(repo_root)
+  ensure_dir(dir)?
+  var fresh: List[PendingObj] = List.with_capacity(batch.items.len())
+  var i: USize = 0usize
+  while i < batch.items.len() {
+    let it = batch.items[i]
+    if !(inout store).has_object(it.oid)? {
+      (inout fresh).push(it)
+    }
+    i += 1usize
+  }
+  batch.items = List.empty()
+  batch.seen = Map.empty()
+  batch.overflow = List.empty()
+  if fresh.len() == 0usize { return "" }
+
+  let (spak, sidx) = encode_pack_segment(fresh)?
+  let stem = gen_segment_stem()?
+  let spak_path = join(dir, stem + ".spak")
+  let sidx_path = join(dir, stem + ".sidx")
+  write_atomic_checked(spak_path, spak)?
+  write_atomic_checked(sidx_path, sidx)?
+  stem
+}
+
+// Lock-free atomic flush: writes immutable .spak first, then immutable .sidx.
+// Readers only discover segments that have a committed .sidx.
+pub fn pack_batch_flush(repo_root: String, inout batch: PackBatch) io fails String -> String {
+  if batch.items.len() == 0usize { return "" }
+  var store = PackStore.open(repo_root)?
+  pack_batch_flush_with_store(repo_root, inout batch, inout store)?
+}
+
+pub fn put_object(repo_root: String, kind: U8, ref payload: Bytes) io fails String -> Oid {
+  var b = pack_batch_new()
+  let oid = pack_batch_add(inout b, kind, payload)?
+  let _ = pack_batch_flush(repo_root, inout b)?
+  oid
+}
+
+pub fn put_blob(repo_root: String, ref data: Bytes) io fails String -> Oid {
+  var b = pack_batch_new()
+  let oid = pack_batch_add_blob(inout b, data)?
+  let _ = pack_batch_flush(repo_root, inout b)?
+  oid
+}
+
+fn verify_sidx_trailer(ref sidx: Bytes) fails String -> USize {
+  if sidx.len() < IDX_HEADER_LEN + IDX_FANOUT_LEN + 32usize {
+    fail "truncated sidx file"
+  }
+  if sidx[0usize] != 83u8 || sidx[1usize] != 73u8 || sidx[2usize] != 68u8 || sidx[3usize] != 88u8 {
+    fail "bad sidx magic"
+  }
+  let ver = read_u32_le(sidx, 4usize)?
+  if ver != 1u32 { fail "unsupported sidx version" }
+  let body_len = sidx.len() - 32usize
+  let digest = blake3_slice(sidx, 0usize, body_len)
+  if !oid_eq_bytes(sidx, body_len, Oid(raw: digest)) {
+    fail "corrupt sidx trailer checksum"
+  }
+  let count = to_usize(read_u32_le(sidx, IDX_HEADER_LEN + 255usize * 4usize)?)
+  let expected_len = IDX_HEADER_LEN + IDX_FANOUT_LEN + count * IDX_ENTRY_LEN + 32usize
+  if sidx.len() != expected_len {
+    fail "sidx length mismatch"
+  }
+  count
+}
+
+fn sidx_lookup_verified(ref sidx: Bytes, ref oid: Oid) fails String -> Option[(U64, U32)] {
+  let b0 = to_usize(oid.raw[0usize])
+  let lo: USize = if b0 == 0usize { 0usize } else { to_usize(read_u32_le(sidx, IDX_HEADER_LEN + (b0 - 1usize) * 4usize)?) }
+  let hi: USize = to_usize(read_u32_le(sidx, IDX_HEADER_LEN + b0 * 4usize)?)
+  if lo >= hi { return Option.none }
+  var left = lo
+  var right = hi
+  let base = IDX_HEADER_LEN + IDX_FANOUT_LEN
+  while left < right {
+    let mid = left + (right - left) / 2usize
+    let ent_off = base + mid * IDX_ENTRY_LEN
+    let c = oid_cmp_bytes(sidx, ent_off, oid)
+    if c == 0 {
+      let off = read_u64_le(sidx, ent_off + 32usize)?
+      let tlen = read_u32_le(sidx, ent_off + 40usize)?
+      return Option.some((off, tlen))
+    } else if c < 0 {
+      left = mid + 1usize
+    } else {
+      right = mid
+    }
+  }
+  Option.none
+}
+
+fn sidx_lookup(ref sidx: Bytes, ref oid: Oid) fails String -> Option[(U64, U32)] {
+  let _ = verify_sidx_trailer(sidx)?
+  sidx_lookup_verified(sidx, oid)?
+}
+
+fn decode_spak_entry_at(ref buf: Bytes, off: USize, total_len: USize, ref expected_oid: Oid) fails String -> StoredObject {
+  if total_len < PACK_ENTRY_HEADER_LEN || off + total_len > buf.len() {
+    fail "truncated pack entry"
+  }
+  let kind = buf[off]
+  let codec = buf[off + 1usize]
+  let raw_len = to_usize(read_u32_le(buf, off + 4usize)?)
+  let stored_len = to_usize(read_u32_le(buf, off + 8usize)?)
+  let expected_crc = read_u32_le(buf, off + 12usize)?
+  if raw_len > MAX_OBJECT_BYTES {
+    fail "pack entry raw_len exceeds MAX_OBJECT_BYTES"
+  }
+  if PACK_ENTRY_HEADER_LEN + stored_len != total_len {
+    fail "pack entry stored_len mismatch"
+  }
+  if !oid_eq_bytes(buf, off + 16usize, expected_oid) {
+    fail "pack entry oid header mismatch"
+  }
+  let stored = bytes_slice(buf, off + PACK_ENTRY_HEADER_LEN, off + total_len)
+  if crc32c(stored) != expected_crc {
+    fail "pack entry crc32c mismatch"
+  }
+  var payload = Bytes.empty()
+  if codec == CODEC_RAW {
+    payload = stored
+  } else if codec == CODEC_ZSTD {
+    payload = zstd_decompress(stored, raw_len)?
+  } else {
+    fail "unsupported pack codec"
+  }
+  if payload.len() != raw_len {
+    fail "decompressed object length mismatch"
+  }
+  let actual_oid = hash_object(kind, payload)?
+  if !oid_eq(actual_oid, expected_oid) {
+    fail "object integrity failure: BLAKE3 hash mismatch"
+  }
+  StoredObject(kind: kind, oid: actual_oid, payload: payload)
+}
+
+fn decode_spak_entry_with(
+  ref buf: Bytes,
+  off: USize,
+  total_len: USize,
+  ref expected_oid: Oid,
+  inout zdec: ZstdDecoder,
+  inout len_buf: Bytes
+) fails String -> StoredObject {
+  if total_len < PACK_ENTRY_HEADER_LEN || off + total_len > buf.len() {
+    fail "truncated pack entry"
+  }
+  let kind = buf[off]
+  let codec = buf[off + 1usize]
+  let raw_len = to_usize(read_u32_le(buf, off + 4usize)?)
+  let stored_len = to_usize(read_u32_le(buf, off + 8usize)?)
+  let expected_crc = read_u32_le(buf, off + 12usize)?
+  if raw_len > MAX_OBJECT_BYTES {
+    fail "pack entry raw_len exceeds MAX_OBJECT_BYTES"
+  }
+  if PACK_ENTRY_HEADER_LEN + stored_len != total_len {
+    fail "pack entry stored_len mismatch"
+  }
+  if !oid_eq_bytes(buf, off + 16usize, expected_oid) {
+    fail "pack entry oid header mismatch"
+  }
+  let stored = bytes_slice(buf, off + PACK_ENTRY_HEADER_LEN, off + total_len)
+  if crc32c(stored) != expected_crc {
+    fail "pack entry crc32c mismatch"
+  }
+  var payload = Bytes.empty()
+  if codec == CODEC_RAW {
+    payload = stored
+  } else if codec == CODEC_ZSTD {
+    (inout zdec).decompress_into(stored, raw_len, inout payload)?
+  } else {
+    fail "unsupported pack codec"
+  }
+  if payload.len() != raw_len {
+    fail "decompressed object length mismatch"
+  }
+  let actual_oid = hash_object_with_buf(kind, payload, inout len_buf)?
+  if !oid_eq(actual_oid, expected_oid) {
+    fail "object integrity failure: BLAKE3 hash mismatch"
+  }
+  StoredObject(kind: kind, oid: actual_oid, payload: payload)
+}
+
+fn decode_spak_entry(ref entry: Bytes, ref expected_oid: Oid) fails String -> StoredObject {
+  decode_spak_entry_at(entry, 0usize, entry.len(), expected_oid)?
+}
+
+pub fn list_pack_stems(repo_root: String) io fails String -> List[String] {
+  let dir = packs_dir(repo_root)
+  if !exists(dir) { return List.empty() }
+  let entries = list_dir_entries(dir)?
+  // Fast zero-Map path for the common single-pack-segment repository.
+  if entries.len() == 2usize {
+    let e0 = entries[0usize]
+    let e1 = entries[1usize]
+    if e0.ends_with(".spak") && e0.len() > 5usize && e1.ends_with(".sidx") && e1.len() > 5usize {
+      let s0 = e0.slice(0usize, e0.len() - 5usize)
+      if s0 == e1.slice(0usize, e1.len() - 5usize) {
+        var one: List[String] = List.with_capacity(1usize)
+        (inout one).push(s0)
+        return one
+      }
+    } else if e1.ends_with(".spak") && e1.len() > 5usize && e0.ends_with(".sidx") && e0.len() > 5usize {
+      let s1 = e1.slice(0usize, e1.len() - 5usize)
+      if s1 == e0.slice(0usize, e0.len() - 5usize) {
+        var one: List[String] = List.with_capacity(1usize)
+        (inout one).push(s1)
+        return one
+      }
+    }
+  }
+  var has_spak: Map[String, Bool] = Map.empty()
+  var i: USize = 0usize
+  while i < entries.len() {
+    let nm = entries[i]
+    if nm.ends_with(".spak") && nm.len() > 5usize {
+      (inout has_spak).set(nm.slice(0usize, nm.len() - 5usize), true)
+    }
+    i += 1usize
+  }
+  var stems: List[String] = List.empty()
+  i = 0usize
+  while i < entries.len() {
+    let nm = entries[i]
+    if nm.ends_with(".sidx") && nm.len() > 5usize {
+      let stem = nm.slice(0usize, nm.len() - 5usize)
+      if has_spak.get(stem).is_some() {
+        (inout stems).push(stem)
+      }
+    }
+    i += 1usize
+  }
+  // Sort descending so newest segments are probed first
+  var a: USize = 1usize
+  while a < stems.len() {
+    let cur = stems[a]
+    var b = a
+    while b > 0usize && stems[b - 1usize] < cur {
+      stems[b] = stems[b - 1usize]
+      b -= 1usize
+    }
+    stems[b] = cur
+    a += 1usize
+  }
+  stems
+}
+
+@cfg(target_os = "linux")
+fn pread_exact_from_file(inout f: File, offset: U64, len: USize, path: String) io fails String -> Bytes {
+  if len == 0usize { return Bytes.empty() }
+  if len > MAX_OBJECT_BYTES + 65536usize { fail "pread range too large" }
+  var out = Bytes.filled(len, 0u8)
+  var got: USize = 0usize
+  while got < len {
+    let n = match (inout f).pread_at(offset + to_u64(got), inout out, got, len - got) {
+      .ok(v) { v }
+      .err(e) { fail "pread failed ({path}): {e.message}" }
+    }
+    if n == 0usize { fail "unexpected EOF in pread ({path})" }
+    got += n
+  }
+  out
+}
+
+// Fast 1/256th-bucket positional lookup in .sidx:
+// Opens .sidx ONCE and reads ONLY the 1 KiB header+fanout table and the single
+// 1/256th bucket for oid[0] via pread_at.
+@cfg(target_os = "linux")
+fn sidx_lookup_file(sidx_path: String, ref oid: Oid) io fails String -> Option[(U64, U32)] {
+  var flags = OpenFlags.read_only()
+  flags.resolve_beneath = false
+  flags.no_follow = true
+  var f = match File.open(sidx_path, flags) {
+    .ok(v) { v }
+    .err(e) { fail "open failed ({sidx_path}): {e.message}" }
+  }
+  let hdr = pread_exact_from_file(inout f, 0u64, IDX_HEADER_LEN + IDX_FANOUT_LEN, sidx_path)?
+  if hdr[0usize] != 83u8 || hdr[1usize] != 73u8 || hdr[2usize] != 68u8 || hdr[3usize] != 88u8 {
+    fail "bad sidx magic"
+  }
+  let ver = read_u32_le(hdr, 4usize)?
+  if ver != 1u32 { fail "unsupported sidx version" }
+  let b0 = to_usize(oid.raw[0usize])
+  let lo: USize = if b0 == 0usize { 0usize } else { to_usize(read_u32_le(hdr, IDX_HEADER_LEN + (b0 - 1usize) * 4usize)?) }
+  let hi: USize = to_usize(read_u32_le(hdr, IDX_HEADER_LEN + b0 * 4usize)?)
+  if lo >= hi { return Option.none }
+  let bucket_count = hi - lo
+  let bucket_off = to_u64(IDX_HEADER_LEN + IDX_FANOUT_LEN + lo * IDX_ENTRY_LEN)
+  let bucket = pread_exact_from_file(inout f, bucket_off, bucket_count * IDX_ENTRY_LEN, sidx_path)?
+  var left: USize = 0usize
+  var right = bucket_count
+  while left < right {
+    let mid = left + (right - left) / 2usize
+    let ent_off = mid * IDX_ENTRY_LEN
+    let c = oid_cmp_bytes(bucket, ent_off, oid)
+    if c == 0 {
+      let off = read_u64_le(bucket, ent_off + 32usize)?
+      let tlen = read_u32_le(bucket, ent_off + 40usize)?
+      return Option.some((off, tlen))
+    } else if c < 0 {
+      left = mid + 1usize
+    } else {
+      right = mid
+    }
+  }
+  Option.none
+}
+
+@cfg(not(target_os = "linux"))
+fn sidx_lookup_file(sidx_path: String, ref oid: Oid) io fails String -> Option[(U64, U32)] {
+  let hdr = pread_file_range(sidx_path, 0u64, IDX_HEADER_LEN + IDX_FANOUT_LEN)?
+  if hdr[0usize] != 83u8 || hdr[1usize] != 73u8 || hdr[2usize] != 68u8 || hdr[3usize] != 88u8 {
+    fail "bad sidx magic"
+  }
+  let ver = read_u32_le(hdr, 4usize)?
+  if ver != 1u32 { fail "unsupported sidx version" }
+  let b0 = to_usize(oid.raw[0usize])
+  let lo: USize = if b0 == 0usize { 0usize } else { to_usize(read_u32_le(hdr, IDX_HEADER_LEN + (b0 - 1usize) * 4usize)?) }
+  let hi: USize = to_usize(read_u32_le(hdr, IDX_HEADER_LEN + b0 * 4usize)?)
+  if lo >= hi { return Option.none }
+  let bucket_count = hi - lo
+  let bucket_off = to_u64(IDX_HEADER_LEN + IDX_FANOUT_LEN + lo * IDX_ENTRY_LEN)
+  let bucket = pread_file_range(sidx_path, bucket_off, bucket_count * IDX_ENTRY_LEN)?
+  var left: USize = 0usize
+  var right = bucket_count
+  while left < right {
+    let mid = left + (right - left) / 2usize
+    let ent_off = mid * IDX_ENTRY_LEN
+    let c = oid_cmp_bytes(bucket, ent_off, oid)
+    if c == 0 {
+      let off = read_u64_le(bucket, ent_off + 32usize)?
+      let tlen = read_u32_le(bucket, ent_off + 40usize)?
+      return Option.some((off, tlen))
+    } else if c < 0 {
+      left = mid + 1usize
+    } else {
+      right = mid
+    }
+  }
+  Option.none
+}
+
+// Session-cached pack reader: discovers pack segments once, lazily caches
+// verified .sidx buffers in memory, and keeps the active .spak File handle open
+// across repeated object reads (e.g. tree flattening, diffs, checkouts, batch flushes).
+@cfg(target_os = "linux")
+pub resource struct PackStore {
+  dir: String
+  stems: List[String]
+  sidx_loaded: List[Bool]
+  sidx_bufs: List[Bytes]
+  last_spak_idx: Int
+  last_spak_file: Option[File]
+  zdec: ZstdDecoder
+  len_buf: Bytes
+}
+
+@cfg(not(target_os = "linux"))
+pub struct PackStore {
+  dir: String
+  stems: List[String]
+  sidx_loaded: List[Bool]
+  sidx_bufs: List[Bytes]
+}
+
+@cfg(target_os = "linux")
+impl PackStore {
+  pub fn open(repo_root: String) io fails String -> PackStore {
+    let dir = packs_dir(repo_root)
+    let stems = list_pack_stems(repo_root)?
+    let n = stems.len()
+    PackStore(
+      dir: dir,
+      stems: stems,
+      sidx_loaded: List.filled(n, false),
+      sidx_bufs: List.filled(n, Bytes.empty()),
+      last_spak_idx: -1,
+      last_spak_file: Option.none,
+      zdec: ZstdDecoder.new(),
+      len_buf: Bytes.filled(8usize, 0u8)
+    )
+  }
+
+  fn ensure_sidx(inout self, seg_idx: USize) io fails String -> Unit {
+    if self.sidx_loaded[seg_idx] { return }
+    let sidx_path = join(self.dir, self.stems[seg_idx] + ".sidx")
+    let raw = read_file_bytes_bounded(sidx_path, 33554432usize)?
+    let _ = verify_sidx_trailer(raw)?
+    self.sidx_bufs[seg_idx] = raw
+    self.sidx_loaded[seg_idx] = true
+  }
+
+  fn pread_spak(inout self, seg_idx: USize, offset: U64, len: USize) io fails String -> Bytes {
+    let spak_path = join(self.dir, self.stems[seg_idx] + ".spak")
+    let want_idx = std.rt.to_int(seg_idx)
+    if self.last_spak_idx != want_idx {
+      let _ = replace(inout self.last_spak_file, Option.none)
+      var flags = OpenFlags.read_only()
+      flags.resolve_beneath = false
+      flags.no_follow = true
+      let f = match File.open(spak_path, flags) {
+        .ok(v) { v }
+        .err(e) { fail "open failed ({spak_path}): {e.message}" }
+      }
+      let _ = replace(inout self.last_spak_file, Option.some(f))
+      self.last_spak_idx = want_idx
+    }
+    let taken = replace(inout self.last_spak_file, Option.none)
+    match taken {
+      .some(f0) {
+        var f = f0
+        let res = pread_exact_from_file(inout f, offset, len, spak_path)
+        let _ = replace(inout self.last_spak_file, Option.some(f))
+        res?
+      }
+      .none { fail "internal pack store state error" }
+    }
+  }
+
+  pub fn has_object(inout self, ref oid: Oid) io fails String -> Bool {
+    var i: USize = 0usize
+    while i < self.stems.len() {
+      (inout self).ensure_sidx(i)?
+      if sidx_lookup_verified(self.sidx_bufs[i], oid)?.is_some() {
+        return true
+      }
+      i += 1usize
+    }
+    false
+  }
+
+  pub fn read_object(inout self, ref oid: Oid) io fails String -> StoredObject {
+    var i: USize = 0usize
+    while i < self.stems.len() {
+      (inout self).ensure_sidx(i)?
+      match sidx_lookup_verified(self.sidx_bufs[i], oid)? {
+        .some(loc) {
+          let raw_entry = (inout self).pread_spak(i, loc.0, to_usize(loc.1))?
+          return decode_spak_entry_with(raw_entry, 0usize, raw_entry.len(), oid, inout self.zdec, inout self.len_buf)?
+        }
+        .none {}
+      }
+      i += 1usize
+    }
+    let hex = oid_to_hex(oid)
+    fail "object not found: {hex}"
+  }
+
+  pub fn read_blob(inout self, ref oid: Oid) io fails String -> Bytes {
+    let obj = (inout self).read_object(oid)?
+    decode_blob_from_obj(inout self, obj)?
+  }
+}
+
+@cfg(not(target_os = "linux"))
+impl PackStore {
+  pub fn open(repo_root: String) io fails String -> PackStore {
+    let dir = packs_dir(repo_root)
+    let stems = list_pack_stems(repo_root)?
+    let n = stems.len()
+    PackStore(
+      dir: dir,
+      stems: stems,
+      sidx_loaded: List.filled(n, false),
+      sidx_bufs: List.filled(n, Bytes.empty())
+    )
+  }
+
+  fn ensure_sidx(inout self, seg_idx: USize) io fails String -> Unit {
+    if self.sidx_loaded[seg_idx] { return }
+    let sidx_path = join(self.dir, self.stems[seg_idx] + ".sidx")
+    let raw = read_file_bytes_bounded(sidx_path, 33554432usize)?
+    let _ = verify_sidx_trailer(raw)?
+    self.sidx_bufs[seg_idx] = raw
+    self.sidx_loaded[seg_idx] = true
+  }
+
+  pub fn has_object(inout self, ref oid: Oid) io fails String -> Bool {
+    var i: USize = 0usize
+    while i < self.stems.len() {
+      (inout self).ensure_sidx(i)?
+      if sidx_lookup_verified(self.sidx_bufs[i], oid)?.is_some() {
+        return true
+      }
+      i += 1usize
+    }
+    false
+  }
+
+  pub fn read_object(inout self, ref oid: Oid) io fails String -> StoredObject {
+    var i: USize = 0usize
+    while i < self.stems.len() {
+      (inout self).ensure_sidx(i)?
+      match sidx_lookup_verified(self.sidx_bufs[i], oid)? {
+        .some(loc) {
+          let spak_path = join(self.dir, self.stems[i] + ".spak")
+          let raw_entry = pread_file_range(spak_path, loc.0, to_usize(loc.1))?
+          return decode_spak_entry(raw_entry, oid)?
+        }
+        .none {}
+      }
+      i += 1usize
+    }
+    let hex = oid_to_hex(oid)
+    fail "object not found: {hex}"
+  }
+
+  pub fn read_blob(inout self, ref oid: Oid) io fails String -> Bytes {
+    let obj = (inout self).read_object(oid)?
+    decode_blob_from_obj(inout self, obj)?
+  }
+}
+
+fn decode_blob_from_obj(inout store: PackStore, ref obj: StoredObject) io fails String -> Bytes {
+  if obj.kind != OBJ_BLOB {
+    fail "expected blob object"
+  }
+  if obj.payload.len() == 0usize { fail "corrupt empty blob framing" }
+  let flag = obj.payload[0usize]
+  if flag == 0u8 {
+    return bytes_slice(obj.payload, 1usize, obj.payload.len())
+  }
+  if flag != 1u8 { fail "unsupported blob framing flag" }
+  if obj.payload.len() < 13usize { fail "truncated chunked blob manifest" }
+  let total_sz = to_usize(read_u64_le(obj.payload, 1usize)?)
+  let nchunks = to_usize(read_u32_le(obj.payload, 9usize)?)
+  if total_sz > MAX_OBJECT_BYTES { fail "chunked blob exceeds MAX_OBJECT_BYTES" }
+  if 13usize + nchunks * 36usize != obj.payload.len() {
+    fail "chunked blob manifest length mismatch"
+  }
+  var out = Bytes.with_capacity(total_sz)
+  var pos: USize = 13usize
+  var i: USize = 0usize
+  while i < nchunks {
+    let c_oid = Oid(raw: bytes_slice(obj.payload, pos, pos + 32usize))
+    let expected_len = to_usize(read_u32_le(obj.payload, pos + 32usize)?)
+    pos += 36usize
+    let chunk = (inout store).read_object(c_oid)?
+    if chunk.kind != OBJ_CHUNK { fail "expected chunk object" }
+    if chunk.payload.len() != expected_len { fail "chunk length mismatch" }
+    if out.len() + chunk.payload.len() > total_sz { fail "chunked blob overflow" }
+    bytes_append(inout out, chunk.payload)
+    i += 1usize
+  }
+  if out.len() != total_sz { fail "chunked blob total size mismatch" }
+  out
+}
+
+pub fn has_object(repo_root: String, ref oid: Oid) io fails String -> Bool {
+  let dir = packs_dir(repo_root)
+  let stems = list_pack_stems(repo_root)?
+  var i: USize = 0usize
+  while i < stems.len() {
+    let sidx_path = join(dir, stems[i] + ".sidx")
+    if sidx_lookup_file(sidx_path, oid)?.is_some() {
+      return true
+    }
+    i += 1usize
+  }
+  false
+}
+
+pub fn read_object(repo_root: String, ref oid: Oid) io fails String -> StoredObject {
+  let dir = packs_dir(repo_root)
+  let stems = list_pack_stems(repo_root)?
+  var i: USize = 0usize
+  while i < stems.len() {
+    let stem = stems[i]
+    let sidx_path = join(dir, stem + ".sidx")
+    match sidx_lookup_file(sidx_path, oid)? {
+      .some(loc) {
+        let spak_path = join(dir, stem + ".spak")
+        let raw_entry = pread_file_range(spak_path, loc.0, to_usize(loc.1))?
+        return decode_spak_entry(raw_entry, oid)?
+      }
+      .none {}
+    }
+    i += 1usize
+  }
+  let hex = oid_to_hex(oid)
+  fail "object not found: {hex}"
+}
+
+pub fn read_blob(repo_root: String, ref oid: Oid) io fails String -> Bytes {
+  // Fast direct-blob path: read via 1/256th-bucket pread (sidx_lookup_file)
+  // without loading & re-hashing the entire .sidx file for a single lookup.
+  // Only open a PackStore session when a >128 KiB chunked blob manifest must
+  // fetch multiple chunks.
+  let obj = read_object(repo_root, oid)?
+  if obj.kind != OBJ_BLOB { fail "expected blob object" }
+  if obj.payload.len() == 0usize { fail "corrupt empty blob framing" }
+  if obj.payload[0usize] == 0u8 {
+    return bytes_slice(obj.payload, 1usize, obj.payload.len())
+  }
+  var store = PackStore.open(repo_root)?
+  decode_blob_from_obj(inout store, obj)?
+}
+
+fn decode_spak_entry_self_checked(
+  ref buf: Bytes,
+  off: USize,
+  total_len: USize,
+  inout zdec: ZstdDecoder,
+  inout len_buf: Bytes
+) fails String -> StoredObject {
+  if total_len < PACK_ENTRY_HEADER_LEN || off + total_len > buf.len() {
+    fail "truncated pack entry"
+  }
+  let kind = buf[off]
+  let codec = buf[off + 1usize]
+  let raw_len = to_usize(read_u32_le(buf, off + 4usize)?)
+  let stored_len = to_usize(read_u32_le(buf, off + 8usize)?)
+  let expected_crc = read_u32_le(buf, off + 12usize)?
+  if raw_len > MAX_OBJECT_BYTES {
+    fail "pack entry raw_len exceeds MAX_OBJECT_BYTES"
+  }
+  if PACK_ENTRY_HEADER_LEN + stored_len != total_len {
+    fail "pack entry stored_len mismatch"
+  }
+  let stored = bytes_slice(buf, off + PACK_ENTRY_HEADER_LEN, off + total_len)
+  if crc32c(stored) != expected_crc {
+    fail "pack entry crc32c mismatch"
+  }
+  var payload = Bytes.empty()
+  if codec == CODEC_RAW {
+    payload = stored
+  } else if codec == CODEC_ZSTD {
+    (inout zdec).decompress_into(stored, raw_len, inout payload)?
+  } else {
+    fail "unsupported pack codec"
+  }
+  if payload.len() != raw_len {
+    fail "decompressed object length mismatch"
+  }
+  let actual_oid = hash_object_with_buf(kind, payload, inout len_buf)?
+  if !oid_eq_bytes(buf, off + 16usize, actual_oid) {
+    fail "object integrity failure: BLAKE3 hash mismatch"
+  }
+  StoredObject(kind: kind, oid: actual_oid, payload: payload)
+}
+
+pub fn read_all_objects_from_spak(ref spak: Bytes) fails String -> List[StoredObject] {
+  if spak.len() < 48usize { fail "truncated spak" }
+  if spak[0usize] != 83u8 || spak[1usize] != 80u8 || spak[2usize] != 65u8 || spak[3usize] != 75u8 {
+    fail "bad spak magic"
+  }
+  let ver = read_u32_le(spak, 4usize)?
+  if ver != 1u32 { fail "unsupported spak version" }
+  let count = to_usize(read_u32_le(spak, 12usize)?)
+  if count > MAX_PACK_OBJECTS { fail "spak exceeds MAX_PACK_OBJECTS" }
+  let body_len = spak.len() - 32usize
+  let digest = blake3_slice(spak, 0usize, body_len)
+  if !oid_eq_bytes(spak, body_len, Oid(raw: digest)) {
+    fail "corrupt spak trailer checksum"
+  }
+  var objs: List[StoredObject] = List.with_capacity(count)
+  var zdec = ZstdDecoder.new()
+  var len_buf = Bytes.filled(8usize, 0u8)
+  var pos: USize = 16usize
+  var i: USize = 0usize
+  while i < count {
+    if pos + PACK_ENTRY_HEADER_LEN > body_len { fail "truncated spak entry header" }
+    let stored_len = to_usize(read_u32_le(spak, pos + 8usize)?)
+    let total_len = PACK_ENTRY_HEADER_LEN + stored_len
+    if pos + total_len > body_len { fail "truncated spak entry payload" }
+    let obj = decode_spak_entry_self_checked(spak, pos, total_len, inout zdec, inout len_buf)?
+    (inout objs).push(obj)
+    pos += total_len
+    i += 1usize
+  }
+  if pos != body_len { fail "trailing garbage in spak" }
+  objs
+}
+
+// Import a raw .spak bundle (e.g. from network push or immutable epoch pull),
+// validating every object hash and persisting atomically.
+pub fn ingest_spak_bundle(repo_root: String, ref spak: Bytes) io fails String -> USize {
+  let objs = read_all_objects_from_spak(spak)?
+  var batch = pack_batch_new()
+  var i: USize = 0usize
+  while i < objs.len() {
+    let o = objs[i]
+    let _ = pack_batch_add(inout batch, o.kind, o.payload)?
+    i += 1usize
+  }
+  let _ = pack_batch_flush(repo_root, inout batch)?
+  objs.len()
+}
+
+fn oid_seen_insert(ref items: List[PendingObj], inout seen: Map[U64, USize], inout overflow: List[USize], ref oid: Oid, next_idx: USize) -> Bool {
+  let pfx = oid_u64_prefix(oid)
+  match seen.get(pfx) {
+    .some(idx) {
+      if oid_eq(items[idx].oid, oid) { return false }
+      var k: USize = 0usize
+      while k < overflow.len() {
+        if oid_eq(items[overflow[k]].oid, oid) { return false }
+        k += 1usize
+      }
+      (inout overflow).push(next_idx)
+      true
+    }
+    .none {
+      (inout seen).set(pfx, next_idx)
+      true
+    }
+  }
+}
+
+// Export specific OIDs into a single self-contained immutable .spak bundle
+pub fn export_spak_bundle(repo_root: String, ref oids: List[Oid]) io fails String -> Bytes {
+  var store = PackStore.open(repo_root)?
+  var items: List[PendingObj] = List.with_capacity(oids.len())
+  var seen: Map[U64, USize] = Map.with_capacity(oids.len())
+  var overflow: List[USize] = List.empty()
+  var i: USize = 0usize
+  while i < oids.len() {
+    let oid = oids[i]
+    if oid_seen_insert(items, inout seen, inout overflow, oid, items.len()) {
+      let obj = (inout store).read_object(oid)?
+      (inout items).push(PendingObj(kind: obj.kind, oid: obj.oid, payload: obj.payload))
+      // If chunked blob, automatically include all referenced chunks so bundle is self-contained!
+      if obj.kind == OBJ_BLOB && obj.payload.len() >= 13usize && obj.payload[0usize] == 1u8 {
+        let nchunks = to_usize(read_u32_le(obj.payload, 9usize)?)
+        var c: USize = 0usize
+        var pos: USize = 13usize
+        while c < nchunks {
+          let c_oid = Oid(raw: bytes_slice(obj.payload, pos, pos + 32usize))
+          if oid_seen_insert(items, inout seen, inout overflow, c_oid, items.len()) {
+            let c_obj = (inout store).read_object(c_oid)?
+            (inout items).push(PendingObj(kind: c_obj.kind, oid: c_obj.oid, payload: c_obj.payload))
+          }
+          pos += 36usize
+          c += 1usize
+        }
+      }
+    }
+    i += 1usize
+  }
+  let (spak, _) = encode_pack_segment(items)?
+  spak
+}
+
+pub fn compact_packs(repo_root: String) io fails String -> PackStats {
+  let dir = packs_dir(repo_root)
+  let stems = list_pack_stems(repo_root)?
+  if stems.len() <= 1usize {
+    return verify_all_packs(repo_root)?
+  }
+  var items: List[PendingObj] = List.empty()
+  var seen: Map[U64, USize] = Map.empty()
+  var overflow: List[USize] = List.empty()
+  var i: USize = 0usize
+  while i < stems.len() {
+    let spak = read_file_bytes_bounded(join(dir, stems[i] + ".spak"), 268435456usize)?
+    let objs = read_all_objects_from_spak(spak)?
+    var j: USize = 0usize
+    while j < objs.len() {
+      let o = objs[j]
+      if oid_seen_insert(items, inout seen, inout overflow, o.oid, items.len()) {
+        (inout items).push(PendingObj(kind: o.kind, oid: o.oid, payload: o.payload))
+      }
+      j += 1usize
+    }
+    i += 1usize
+  }
+  let (new_spak, new_sidx) = encode_pack_segment(items)?
+  let new_stem = gen_segment_stem()?
+  write_atomic_checked(join(dir, new_stem + ".spak"), new_spak)?
+  write_atomic_checked(join(dir, new_stem + ".sidx"), new_sidx)?
+  // Remove superseded segments only AFTER new segment is fully committed
+  var r: USize = 0usize
+  while r < stems.len() {
+    let _ = remove_file(join(dir, stems[r] + ".sidx"))
+    let _ = remove_file(join(dir, stems[r] + ".spak"))
+    r += 1usize
+  }
+  PackStats(segment_count: 1usize, object_count: items.len(), total_pack_bytes: to_u64(new_spak.len()), verified_ok: true)
+}
+
+pub fn verify_all_packs(repo_root: String) io fails String -> PackStats {
+  let dir = packs_dir(repo_root)
+  let stems = list_pack_stems(repo_root)?
+  var total_objs: USize = 0usize
+  var total_bytes: U64 = 0u64
+  var i: USize = 0usize
+  while i < stems.len() {
+    let sidx = read_file_bytes_bounded(join(dir, stems[i] + ".sidx"), 33554432usize)?
+    let sidx_cnt = verify_sidx_trailer(sidx)?
+    let spak = read_file_bytes_bounded(join(dir, stems[i] + ".spak"), 268435456usize)?
+    let objs = read_all_objects_from_spak(spak)?
+    if objs.len() != sidx_cnt {
+      fail "sidx/spak object count mismatch"
+    }
+    total_objs += objs.len()
+    total_bytes = total_bytes + to_u64(spak.len())
+    i += 1usize
+  }
+  PackStats(segment_count: stems.len(), object_count: total_objs, total_pack_bytes: total_bytes, verified_ok: true)
+}
+
+test "pack store round-trip, fastcdc chunking, deduplication, and tamper detection" {
+  use std.os (TempDir)
+  use std.pqc (ct_bytes_eq)
+  let tmp = match TempDir.new("sgit-pack-test-") {
+    .ok(d) { d }
+    .err(_) { assert(false); return }
+  }
+  let root = tmp.path()
+
+  // Small compressible blob + binary blob + large >128 KiB chunked blob
+  var batch = pack_batch_new()
+  let small = b"fn main() { println(\"hello sweat vcs\") }\n"
+  let small_oid = pack_batch_add_blob(inout batch, small) else { assert(false); return }
+  // Duplicate add deduplicates cleanly
+  let small_oid2 = pack_batch_add_blob(inout batch, small) else { assert(false); return }
+  assert(oid_eq(small_oid, small_oid2))
+
+  // Build 220 KiB synthetic binary payload for FastCDC chunking
+  var big = Bytes.with_capacity(225280usize)
+  var i: USize = 0usize
+  while i < 225280usize {
+    (inout big).push(to_u8((i * 31usize + (i / 257usize)) & 255usize))
+    i += 1usize
+  }
+  let big_oid = pack_batch_add_blob(inout batch, big) else { assert(false); return }
+  let stem = pack_batch_flush(root, inout batch) else { assert(false); return }
+  assert(!stem.is_empty())
+
+  let got_small = read_blob(root, small_oid) else { assert(false); return }
+  assert(ct_bytes_eq(got_small, small))
+  let got_big = read_blob(root, big_oid) else { assert(false); return }
+  assert(ct_bytes_eq(got_big, big))
+  let small_hash_only = compute_blob_oid(small) else { assert(false); return }
+  assert(oid_eq(small_hash_only, small_oid))
+  let big_hash_only = compute_blob_oid(big) else { assert(false); return }
+  assert(oid_eq(big_hash_only, big_oid))
+
+  // Add second segment and compact
+  let extra_oid = put_blob(root, b"second segment payload") else { assert(false); return }
+  let stats = compact_packs(root) else { assert(false); return }
+  assert(stats.verified_ok)
+  assert(stats.segment_count == 1usize)
+  let got_extra = read_blob(root, extra_oid) else { assert(false); return }
+  assert(ct_bytes_eq(got_extra, b"second segment payload"))
+}

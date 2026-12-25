@@ -421,13 +421,15 @@ In non-raw strings, `\xNN` consumes exactly two hexadecimal digits. A byte strin
 .. ..=
 ```
 
-The token `:=` is a mutable binding operator in statement position: `name := expr` is a local binding equivalent to `var name = expr` with an inferred type. It is legal only in a block or short function body, not at top level, and it cannot take a type annotation; `name: T := expr`, `let name := expr`, and `var name := expr` do not parse. The compound assignment operators `min=` and `max=` (section 12) are the identifiers `min`/`max` immediately adjacent to `=`; `place min= rhs` writes `min(place, rhs)` back to `place`. A spaced `min =` is an ordinary assignment to a variable named `min`. Neither `min`, `max`, the `for` step word `by`, nor the `for` prefix words `simd`/`par` (section 12) is a keyword: all remain legal identifiers everywhere else.
+The token `:=` is a mutable binding operator in statement position: `name := expr` is a local binding equivalent to `var name = expr` with an inferred type. It is legal only in a block or short function body, not at top level, and it cannot take a type annotation; `name: T := expr`, `let name := expr`, and `var name := expr` do not parse. Parallel forms `a, b = e1, e2`, `a, b := e1, e2`, and `var a, b = e1, e2` take two or more comma-separated targets/names and an equal number of right-hand expressions, evaluating all right-hand expressions left to right before writing or binding targets left to right (so `a, b = b, a` and `arr[i], arr[j] = arr[j], arr[i]` swap cleanly; mismatched arity is `E0200`). The compound assignment operators `min=` and `max=` (section 12) are the identifiers `min`/`max` immediately adjacent to `=`; `place min= rhs` writes `min(place, rhs)` back to `place`. A spaced `min =` is an ordinary assignment to a variable named `min`. Neither `min`, `max`, the `for` step word `by`, nor the `for` prefix words `simd`/`par` (section 12) is a keyword: all remain legal identifiers everywhere else.
+
+The readable boolean operators `and`, `or`, and `not` are contextual aliases for `&&`, `||`, and `!` at identical precedences (`not` binds at prefix unary precedence, `and` at `&&`, `or` at `||`), and the inclusive range operator `a to b` is a contextual alias for `a..=b` (section 12.2). None of `and`, `or`, `not`, or `to` is a reserved keyword: they remain ordinary identifiers everywhere outside their exact operator positions (`let or = ...`, `fn f(from: String, to: String)`, `msg.to`, `foo(or)`, `x.not`, `not = 1`, `@cfg(not(...))`).
 
 The character `;` produces `TYPESEMI`. It separates statements on one line, struct fields, trait method signatures, and the two parts of `[T; N]` or `[value; N]`. Extern struct fields and associated types remain newline-terminated. A leading `;`, an empty `;;`, or a `;` after `module`, an import, a contract, or a braced top-level item is invalid.
 
 At statement depth a newline, end of file, or closing `}` still inserts `SEMI` after `;`. A simple statement accepts `SEMI`, `TYPESEMI`, or `TYPESEMI SEMI`. A compound statement or a binding ending in a compound, an `else` block, or a `comptime` block or branch ends at `}`. In a normal block it may take one `;` only when another statement follows on the same line. A `return` or `fail` with such a right-hand side takes no `;`. The same restriction applies to a standalone `else` block or `comptime` block or branch. Section 6.2 gives the rules for short functions.
 
-`+` is not a prefix. `-` and `!` are prefixes. Comparisons do not chain: `a < b < c` does not parse (`E0210`). `spawn` is a prefix and binds tighter than `+`, so `spawn a + b` is `(spawn a) + b`. The conditional expression `cond ? then : else` (section 12.5) adds no token beyond `?` and `:`; the containment forms `x in lo..hi`, `x in lo..=hi`, and `x in [e0, ...]` (section 12.6) put the existing `in` keyword at comparison precedence.
+`+` is not a prefix. `-`, `!`, and contextual `not` are prefixes. Comparisons do not chain: `a < b < c` does not parse (`E0210`). `spawn` is a prefix and binds tighter than `+`, so `spawn a + b` is `(spawn a) + b`. The conditional expression `cond ? then : else` (section 12.5) adds no token beyond `?` and `:`; the containment forms `x in lo..hi`, `x in lo..=hi`, `x in lo to hi`, `x in [e0, ...]`, `x in "..."`, and `x in b"..."` (section 12.6) put the existing `in` keyword at comparison precedence.
 
 Two adjacent `+` tokens or two adjacent `-` tokens after an expression may form a statement-only postfix update, `x++` or `x--`, when the pair ends a statement (or is a bare control body before `else`). The two operator tokens must be physically adjacent on one line. `x--y` remains `x - (-y)` when the token after the pair can begin an operand, so legacy subtraction spellings are unchanged. Section 12 gives the semantics and boundaries.
 
@@ -727,6 +729,7 @@ stmt: let_line
     | let_else
     | let_comptime
     | short_binding_line
+    | short_par_binding term
     | short_binding_closure
     | short_binding_compound
     | short_binding_else
@@ -734,6 +737,7 @@ stmt: let_line
     | var_line
     | var_red_braced
     | var_list_stmt
+    | var_par_init term
     | var_closure
     | var_compound
     | var_else
@@ -757,6 +761,7 @@ stmt: let_line
     | ASSERT line_expr term
     | DEFER stmt
     | local_import
+    | par_assign term
     | line_expr_no_else_block assign_tail? term
     | red_braced_expr TYPESEMI?
     | bare_place assign_op red_braced_expr TYPESEMI?
@@ -768,6 +773,10 @@ stmt: let_line
 
 assign_tail: assign_op line_expr | minmax_assign_op line_expr
 assign_op: EQ | PLUSEQ | MINUSEQ | STAREQ | SLASHEQ | PERCENTEQ
+// Parallel tuple assignment and parallel mutable declarations (equal arity >= 2).
+par_assign: place (COMMA place)+ EQ line_expr (COMMA line_expr)+
+short_par_binding: decl_name (COMMA decl_name)+ COLONEQ line_expr_no_else_block (COMMA line_expr_no_else_block)+
+var_par_init: VAR decl_name (COMMA decl_name)+ EQ line_expr_no_else_block (COMMA line_expr_no_else_block)+
 // `place min= rhs` / `place max= rhs`: IDENT `min`/`max` glued to `=`.
 // The checker verifies the value and physical adjacency (like postfix).
 minmax_assign_op: IDENT EQ
@@ -783,11 +792,13 @@ postfix_update: PLUS PLUS
 // after the statement, so a following statement needs an explicit `;` or
 // newline. A bare body may instead be followed directly by `else`.
 bare_stmt: bare_assign
+         | bare_par_assign
          | bare_place postfix_update
          | RETURN bare_expr?
          | BREAK
          | CONTINUE
 bare_assign: bare_place bare_assign_op bare_expr
+bare_par_assign: bare_place (COMMA bare_place)+ EQ bare_expr (COMMA bare_expr)+
 bare_assign_op: assign_op | minmax_assign_op
 bare_place: (decl_name | SELF) (LSQB line_expr RSQB | DOT field_seg)*
 bare_expr: cond_expr
@@ -944,8 +955,10 @@ short_sep: TYPESEMI
 short_binding_expr: LET pattern type_ann? EQ (short_line_expr | closure_line)
                   | VAR var_elem
                   | VAR var_list
+                  | VAR decl_name (COMMA decl_name)+ EQ short_line_expr (COMMA short_line_expr)+
                   | VAR IDENT type_ann? EQ (short_line_expr | closure_line)
                   | IDENT COLONEQ (short_line_expr | closure_line)
+                  | decl_name (COMMA decl_name)+ COLONEQ short_line_expr (COMMA short_line_expr)+
 short_binding_compound_core: LET pattern type_ann? EQ short_compound_like
                            | VAR IDENT type_ann? EQ short_compound_like
                            | IDENT COLONEQ short_compound_like
@@ -957,7 +970,9 @@ short_compound_stmt: short_compound
 short_compound_stmt_safe: short_compound
                         | short_binding_compound_core
 short_assign: line_expr assign_tail
+            | place (COMMA place)+ EQ line_expr (COMMA line_expr)+
 short_safe_assign: safe_line_expr assign_tail
+                 | bare_place (COMMA place)+ EQ line_expr (COMMA line_expr)+
 short_return_req: RETURN
                 | RETURN short_line_expr
                 | RETURN closure_line
@@ -1128,18 +1143,18 @@ line_expr: cond_expr (ELSE (block | line_expr))?
 // depth (the checker rejects the dual postfix reading of a ternary-shaped
 // `?` inside an `all`/`any` colon tail; see check_spec.py).
 cond_expr: or_expr (QMARK line_expr COLON line_expr)?
-or_expr: and_expr (OROR and_expr)*
-and_expr: cmp_expr (ANDAND cmp_expr)*
+or_expr: and_expr ((OROR | OR) and_expr)*
+and_expr: cmp_expr ((ANDAND | AND) cmp_expr)*
 cmp_expr: range_expr cmp_tail?
 cmp_tail: cmp_op range_expr
           | IN in_rhs
 cmp_op: EQEQ | BANGEQ | LT | LE | GT | GE
-// Containment at comparison precedence: `x in lo..hi`, `x in lo..=hi`, or
-// `x in [e0, e1, ...]`. The checker requires a range tail or an array
-// literal here, so `x in 5` and `x in coll` do not parse as containment.
-in_rhs: range_expr | array_lit
+// Containment at comparison precedence: `x in lo..hi`, `x in lo..=hi`,
+// `x in lo to hi`, `x in [e0, e1, ...]`, `x in "..."`, or `x in b"..."`.
+// Anything else (`x in 5`, `x in coll`) does not parse as containment.
+in_rhs: range_expr | array_lit | STRING | BYTES
 range_expr: bit_or range_tail?
-range_tail: (DOTDOT | DOTDOTEQ) bit_or
+range_tail: (DOTDOT | DOTDOTEQ | TO) bit_or
 bit_or: bit_xor (PIPE bit_xor)*
 bit_xor: bit_and (CARET bit_and)*
 bit_and: shift (AMP shift)*
@@ -1149,7 +1164,7 @@ add: mul (add_op mul)*
 add_op: PLUS | MINUS
 mul: prefix (mul_op prefix)*
 mul_op: STAR | SLASH | PERCENT
-prefix: BANG prefix
+prefix: (BANG | NOT) prefix
       | MINUS prefix
       | REF prefix
       | SPAWN prefix
@@ -1231,8 +1246,8 @@ red_braced_expr: reduction_expr
 // A line expression whose first token cannot continue a previous RHS.
 safe_line_expr: safe_cond_expr (ELSE line_expr)?
 safe_cond_expr: safe_or_expr (QMARK line_expr COLON line_expr)?
-safe_or_expr: safe_and_expr (OROR and_expr)*
-safe_and_expr: safe_cmp_expr (ANDAND cmp_expr)*
+safe_or_expr: safe_and_expr ((OROR | OR) and_expr)*
+safe_and_expr: safe_cmp_expr ((ANDAND | AND) cmp_expr)*
 safe_cmp_expr: safe_range_expr cmp_tail?
 safe_range_expr: safe_bit_or range_tail?
 safe_bit_or: safe_bit_xor (PIPE bit_xor)*
@@ -1241,7 +1256,7 @@ safe_bit_and: safe_shift (AMP shift)*
 safe_shift: safe_add (shift_op add)*
 safe_add: safe_mul (add_op mul)*
 safe_mul: safe_prefix (mul_op prefix)*
-safe_prefix: BANG prefix
+safe_prefix: (BANG | NOT) prefix
            | REF prefix
            | SPAWN prefix
            | HASH prefix
@@ -1395,6 +1410,13 @@ AT: "@"
 HASH: "#"
 // Contextual tokens after @, or before a compile-time block or branch.
 COMPTIME: "comptime"
+// Contextual readable operator tokens: ordinary IDENT everywhere outside
+// their exact operator positions (binary `and`/`or`, prefix `not`, and
+// binary inclusive range `to`).
+AND: "and"
+OR: "or"
+NOT: "not"
+TO: "to"
 // Contextual loop-prefix tokens: only for the exact same-line prefix
 // sequences in `for_prefix`; every other `simd`/`par` is an IDENT.
 SIMD: "simd"
@@ -1862,7 +1884,7 @@ A `?` after a `Bool` condition is instead the conditional expression `cond ? the
 
 ### 12.2 Ranges
 
-`a .. b` is exclusive. `a ..= b` is inclusive. The type is `Range[T]` from `std.ops`, for integer `T`. Range is the only production that uses `..`, so it does not collide with floats (section 5.4). As a `for` iterable a range may carry a contextual `by step` (section 12). Its endpoints are evaluated once (`lo`, then `hi`) and snapshotted before the first iteration, in `comptime` loops exactly as at run time, extremes included. A range may also be the right operand of containment, `x in lo..hi` or `x in lo..=hi` (section 12.6).
+`a .. b` is exclusive. `a ..= b` and contextual `a to b` are inclusive (producing the identical `Range[T]` node). The type is `Range[T]` from `std.ops`, for integer `T`. Range is the only production that uses `..`, so it does not collide with floats (section 5.4); `to` is contextual in binary range position only (when followed on the same line by a range-end operand) and remains an ordinary identifier everywhere else. As a `for` iterable a range may carry a contextual `by step` (section 12). Its endpoints are evaluated once (`lo`, then `hi`) and snapshotted before the first iteration, in `comptime` loops exactly as at run time, extremes included. A range may also be the right operand of containment, `x in lo..hi`, `x in lo..=hi`, or `x in lo to hi` (section 12.6).
 
 ### 12.3 Prefix length `#expr`
 
@@ -1947,18 +1969,21 @@ fn pick(c: Bool, x: Int) -> Int {
 }
 ```
 
-### 12.6 Containment `x in lo..hi`, `x in lo..=hi`, `x in [e0, ...]`
+### 12.6 Containment `x in lo..hi`, `x in lo..=hi`, `x in lo to hi`, `x in [e0, ...]`, `x in "..."`, `x in b"..."`
 
-Containment sits at comparison precedence and yields `Bool`. The right operand must be a range (`lo..hi` exclusive, `lo..=hi` inclusive) or an array literal; anything else is `E0200` (`x in 5` and `x in some_list` do not parse -- write a loop for collection membership). It desugars with the left operand evaluated exactly once, first:
+Containment sits at comparison precedence and yields `Bool`. The right operand must be a range (`lo..hi` exclusive, `lo..=hi` or `lo to hi` inclusive), an array literal, a plain non-interpolated string literal `"..."`, or a byte-string literal `b"..."`; anything else is `E0200` (`x in 5`, `x in some_list`, and interpolated `x in "a{y}"` / `x in "a${y}"` do not parse -- write a loop for runtime collection membership). It desugars with the left operand evaluated exactly once, first:
 
 ```
 x in lo..=hi    ==  { var v = x; v >= lo && v <= hi }
+x in lo to hi   ==  { var v = x; v >= lo && v <= hi }
 x in lo..hi     ==  { var v = x; v >= lo && v < hi }
 x in [a, b]     ==  { var v = x; v == a || v == b }
-x in []         ==  { let v = x; false }
+x in "ab"       ==  { var v = x; v == 97 || v == 98 }     // Char-aware UTF-8 scalar comparison
+x in b"ab"      ==  { var v = x; v == 97 || v == 98 }     // deduplicated raw bytes
+x in [] / "" / b""  ==  { let v = x; false }
 ```
 
-Endpoints and elements then evaluate left to right with the usual `&&`/`||` short-circuit, so `1 in [1, 1 / z]` is true without evaluating the division, while `2 in [1, 1 / z]` traps. The element list is built as a balanced `||` tree, so a list of any length parses without consuming expression nesting depth; the leaf comparisons still evaluate strictly left to right and stop at the first true element. An array repeat is not an element list: `x in [0; 3]` is `E0200`. Operand, endpoint, and element types must be mutually comparable (`E0601` otherwise). Containment evaluates in `comptime` code like the comparison it desugars to.
+Endpoints and elements then evaluate left to right with the usual `&&`/`||` short-circuit, so `1 in [1, 1 / z]` is true without evaluating the division, while `2 in [1, 1 / z]` traps. For `x in "..."` and `x in b"..."`, unique UTF-8 scalar codepoints (for `"..."`) or unique raw bytes (for `b"..."`) are extracted at compile time in first-seen order into the same balanced `||` tree, so all backends lower compact character/byte sets (such as `c in "aeiou"`) directly to a single bitmask test without any runtime string scan. String-literal containment `x in "..."` supports both integer/byte left operands (`U8`, `Int`, `USize`, etc.) and `Char` left operands (including non-ASCII Unicode scalars such as `ch in "éàü"`). The element list is built as a balanced `||` tree, so a list of any length parses without consuming expression nesting depth; the leaf comparisons still evaluate strictly left to right and stop at the first true element. An array repeat is not an element list: `x in [0; 3]` is `E0200`. Operand, endpoint, and element types must be mutually comparable (`E0601` otherwise). Containment evaluates in `comptime` code like the comparison it desugars to.
 
 ```sweat
 module contains115

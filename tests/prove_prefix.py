@@ -113,30 +113,33 @@ def guard_source():
     emit = _slice(codegen, "fn emit_byte_prefix_match", "fn emit_prefix_scan_skip_preheader")
     _ordered(emit, [
         # gate: DWARF/inline arrive via x64_plain_body (checked below)
-        "if (cg.no_simd || cg.freestanding || cg.target_win64 || !x64_plain_body(cg) || cg.licm_len != 0usize || cg.av_sym != 0u32 || cg.drops.above(cg.scope_depth) || cg.defers.above(cg.scope_depth) || (cg.used_xmm_mask & 0x1fu32) != 0u32) { return }",
-        "x64_test_rr(inout a, inout x, idx, idx) x64_jcc(inout a, inout x, CC_S, scalar)",
-        "prefix_mat_expr(inout a, inout x, it, ast, p, inout cg, plan.base1, ty, plan.receiver, off, signed, RSI, RDX, scalar)",
-        "x64_cmp_ri(inout a, inout x, RSI, 0i32) x64_jcc(inout a, inout x, CC_L, scalar)",
-        "x64_add_rr(inout a, inout x, RSI, idx) x64_jcc(inout a, inout x, ovf_cc, scalar)",
-        "prefix_mat_expr(inout a, inout x, it, ast, p, inout cg, plan.base2, ty, plan.receiver2, off2, signed, RDI, RDX, scalar)",
-        "x64_add_rr(inout a, inout x, RDI, idx) x64_jcc(inout a, inout x, ovf_cc, scalar)",
+        "if (cg.no_simd || cg.freestanding || cg.target_win64 || !x64_plain_body(cg) || cg.licm_len != 0usize || cg.av_sym != 0u32 || cg.drops.above(cg.scope_depth) || cg.defers.above(cg.scope_depth) || (cg.used_xmm_mask & 0x1fu32) != 0u32) { return false }",
+        "x64_test_rr(inout a, inout cg.x, idx, idx) x64_jcc(inout a, inout cg.x, CC_S, scalar)",
+        "prefix_mat_expr(inout a, it, ast, p, inout cg, plan.base1, ty, plan.receiver, off, signed, RSI, RDX, scalar)",
+        "x64_cmp_ri(inout a, inout cg.x, RSI, 0i32) x64_jcc(inout a, inout cg.x, CC_L, scalar)",
+        "x64_add_rr(inout a, inout cg.x, RSI, idx) x64_jcc(inout a, inout cg.x, ovf_cc, scalar)",
+        "prefix_mat_expr(inout a, it, ast, p, inout cg, plan.base2, ty, plan.receiver2, off2, signed, RDI, RDX, scalar)",
+        "x64_add_rr(inout a, inout cg.x, RDI, idx) x64_jcc(inout a, inout cg.x, ovf_cc, scalar)",
         # only limit tests may exit directly, in source order
-        "prefix_mat_expr(inout a, inout x, it, ast, p, inout cg, plan.lim1, ty, plan.receiver, off, signed, RCX, RDX, scalar) x64_cmp_rr(inout a, inout x, RCX, RSI) x64_jcc(inout a, inout x, lim_cc, done)",
-        "prefix_mat_expr(inout a, inout x, it, ast, p, inout cg, plan.lim2, ty, plan.receiver2, off2, signed, R10, RDX, scalar) x64_cmp_rr(inout a, inout x, R10, RDI) x64_jcc(inout a, inout x, lim_cc, done)",
-        "let lim1_is_len = pl1 != 0u32 && direct_binding(ast, p, pl1) == plan.receiver",
-        "let lim2_is_len = pl2 != 0u32 && direct_binding(ast, p, pl2) == plan.receiver2",
-        "if !lim1_is_len { x64_cmp_rm64(inout a, inout x, RSI, RBP, off + 8i32) x64_jcc(inout a, inout x, CC_AE, scalar) }",
-        "if !lim2_is_len { x64_cmp_rm64(inout a, inout x, RDI, RBP, off2 + 8i32) x64_jcc(inout a, inout x, CC_AE, scalar) }",
-        "x64_movzx_rm8_sib(inout a, inout x, RAX, RDX, RSI)",
-        "x64_cmp_rr(inout a, inout x, RAX, RDX) x64_jcc(inout a, inout x, CC_NE, done)",
-        "x64_cmp_ri(inout a, inout x, RCX, 16i32) x64_jcc(inout a, inout x, CC_B, scalar)",
-        "x64_movdqu_xm(inout a, inout x, XMM0, RAX, 0i32)",
-        "x64_pcmpeqb_rr(inout a, inout x, XMM0, XMM1)",
-        "x64_bsf32_rr(inout a, inout x, RDX, RDX) x64_add_rr(inout a, inout x, idx, RDX) x64_jmp(inout a, inout x, scalar)",
+        "prefix_mat_expr(inout a, it, ast, p, inout cg, plan.lim1, ty, plan.receiver, off, signed, RCX, RDX, scalar) x64_cmp_rr(inout a, inout cg.x, RCX, RSI) x64_jcc(inout a, inout cg.x, lim_cc, done)",
+        "prefix_mat_expr(inout a, it, ast, p, inout cg, plan.lim2, ty, plan.receiver2, off2, signed, R10, RDX, scalar) x64_cmp_rr(inout a, inout cg.x, R10, RDI) x64_jcc(inout a, inout cg.x, lim_cc, done)",
+        "let lim1_le_len = (pl1 != 0u32 && direct_binding(ast, p, pl1) == plan.receiver) || (lim1_sym != 0u32 && binding_bound(cg, lim1_sym, LIMIT_LE_LEN_OF) == to_u64(plan.receiver))",
+        "let lim2_le_len = (pl2 != 0u32 && direct_binding(ast, p, pl2) == plan.receiver2) || (lim2_sym != 0u32 && binding_bound(cg, lim2_sym, LIMIT_LE_LEN_OF) == to_u64(plan.receiver2))",
+        "if !lim1_le_len { x64_cmp_rm64(inout a, inout cg.x, RSI, RBP, off + 8i32) x64_jcc(inout a, inout cg.x, CC_AE, scalar)",
+        "if !lim2_le_len { x64_cmp_rm64(inout a, inout cg.x, RDI, RBP, off2 + 8i32) x64_jcc(inout a, inout cg.x, CC_AE, scalar)",
+        "x64_movzx_rm8_sib(inout a, inout cg.x, RAX, RDX, RSI)",
+        "x64_cmp_rr(inout a, inout cg.x, RAX, RDX) x64_jcc(inout a, inout cg.x, CC_NE, done)",
+        "let exhaust_dst = if lim1_le_len && lim2_le_len { done } else { scalar }",
+        "x64_cmp_ri(inout a, inout cg.x, RCX, 16i32) x64_jcc(inout a, inout cg.x, CC_B, tail_from_1)",
+        "x64_movdqu_xm(inout a, inout cg.x, XMM0, RAX, 0i32)",
+        "x64_pcmpeqb_rr(inout a, inout cg.x, XMM0, XMM1)",
+        "x64_movzx_rm8_sib(inout a, inout cg.x, R10, RAX, RDX) x64_cmp8_rm_sib(inout a, inout cg.x, R10, RDI, RDX, 0i32) x64_jcc(inout a, inout cg.x, CC_NE, tail_done)",
+        "x64_bind_label(inout cg.x, tail_exhaust) x64_add_rr(inout a, inout cg.x, idx, RDX) x64_jmp(inout a, inout cg.x, exhaust_dst)",
+        "x64_bind_label(inout cg.x, found) x64_bsf32_rr(inout a, inout cg.x, RDX, RDX) x64_bind_label(inout cg.x, tail_done) x64_add_rr(inout a, inout cg.x, idx, RDX) x64_jmp(inout a, inout cg.x, done)",
     ], "codegen.swt emit_byte_prefix_match")
     # Materialisation overflow diverts to scalar, never traps in the preheader.
     mat = _slice(codegen, "fn prefix_mat_expr", "// RCX holds the common remaining length")
-    if "x64_jcc(inout a, inout x, ovf_cc, scalar)" not in mat:
+    if "x64_jcc(inout a, inout cg.x, ovf_cc, scalar)" not in mat:
         raise AssertionError("prefix_mat_expr: overflow must divert to scalar")
     plain = _slice(codegen, "fn x64_plain_body", "fn checked_byte_position")
     if "!cg.emit_dwarf && x64_local_facts(cg)" not in plain:
@@ -209,11 +212,28 @@ def prove_laws():
                             z3.ULE(z3.ZeroExt(1, bpos) + 16, z3.ZeroExt(1, blen))),
                      z3.ULE(bidx + 16, blen)))
 
-    # lim_is_len bypass: limit word is the receiver's own length word.
+    # lim_le_len bypass: limit is <= the receiver's own length word.
     for tag, hi in (("signed", I64MAX), ("unsigned", U64MAX)):
         pos, lim, ln = z3.Ints(f"{tag}pos {tag}lim {tag}len")
-        prove(f"{tag} lim_is_len bypass: lim==len, pos<lim => pos<len",
-              z3.Implies(z3.And(0 <= pos, pos < lim, lim <= hi, lim == ln), pos < ln))
+        prove(f"{tag} lim_le_len bypass: lim<=len, pos<lim => pos<len",
+              z3.Implies(z3.And(0 <= pos, pos < lim, lim <= ln, ln <= hi), pos < ln))
+
+    # Inline byte-tail & direct-done exhaustion laws:
+    # For any offset t in [0, R), pos_i + t < min(lim_i, len_i), so every tail
+    # byte load is in-bounds and a mismatch at t means scalar exits at idx+t.
+    # When both lim1<=len1 and lim2<=len2, exhausting R means pos1+R==lim1 or
+    # pos2+R==lim2, so scalar exits cleanly without trapping (-> done).
+    for tag, hi in (("signed", I64MAX), ("unsigned", U64MAX)):
+        p1, p2, l1, l2, n1, n2, t = z3.Ints(f"{tag}tp1 {tag}tp2 {tag}tl1 {tag}tl2 {tag}tn1 {tag}tn2 {tag}tt")
+        r = _min4(l1 - p1, l2 - p2, n1 - p1, n2 - p2)
+        hyps = [0 <= p1, p1 < l1, p1 < n1, n1 <= hi, 0 <= p2, p2 < l2, p2 < n2, n2 <= hi]
+        prove(f"{tag} inline tail loads in-bounds & exhaustion hits limit when lim<=len",
+              z3.Implies(z3.And(hyps), z3.And(
+                  r >= 1,
+                  z3.Implies(z3.And(0 <= t, t < r),
+                             z3.And(p1 + t < n1, p2 + t < n2, p1 + t < l1, p2 + t < l2)),
+                  z3.Implies(z3.And(l1 <= n1, l2 <= n2),
+                             z3.Or(p1 + r == l1, p2 + r == l2)))))
 
     # Source-order soundness vs scalar && (first-trap order).
     # ovf_*: materialisation overflowed, in scalar evaluation order
@@ -356,8 +376,20 @@ def check_emitted(compiler):
         if not (0 <= marks["lim1"] < marks["lim2"] < marks["byte0"] < marks["span"] < marks["chunk"]):
             raise AssertionError(f"emitted f_straight guard order unexpected: {marks}")
         pre = text[:marks["chunk"]]
-        done = re.findall(r"\bjle\s+([0-9a-f]+)", pre)
-        scalar = re.findall(r"\bjo\s+([0-9a-f]+)", pre)
+        # x64_share_far_branches may chain a short `jcc <prev_jcc>` through an
+        # earlier identical-condition far branch; resolve each jump to its final target.
+        jcc_map = {addr: (mnem, dst) for addr, mnem, dst in re.findall(
+            r"^\s*([0-9a-f]+):.*?\b(j\w+)\s+([0-9a-f]+)", pre, re.M)}
+
+        def resolve(mnem, dst):
+            seen = set()
+            while dst in jcc_map and jcc_map[dst][0] == mnem and dst not in seen:
+                seen.add(dst)
+                dst = jcc_map[dst][1]
+            return dst
+
+        done = [resolve("jle", d) for d in re.findall(r"\bjle\s+([0-9a-f]+)", pre)]
+        scalar = [resolve("jo", d) for d in re.findall(r"\bjo\s+([0-9a-f]+)", pre)]
         if len(done) < 2 or done[0] != done[1] or not scalar or set(scalar) != {scalar[0]} \
                 or done[0] == scalar[0]:
             raise AssertionError(f"emitted f_straight exits: jle{done[:2]} jo{scalar[:1]} (want distinct done/scalar)")

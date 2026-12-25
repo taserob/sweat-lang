@@ -557,6 +557,85 @@ fn main() io fails String {
     command("spirv-to-sweat", "fixture", "generated.swt", "quad=" + shader.as_posix())
     assert "quad" in Path("generated.swt").read_text()
 
+    # Native Sweat GPU CLI (sgpu): doctor, SPIR-V reflection, codegen, deterministic mock render.
+    gpu_doc = json.loads(command("sgpu", "doctor", "--json"))
+    assert gpu_doc["mock_ready"] is True and version in gpu_doc["version"], gpu_doc
+    gpu_ref = json.loads(command("sgpu", "reflect", shader, "--json"))
+    assert gpu_ref["stage"] == "compute" and gpu_ref["entry_point"] == "main", gpu_ref
+    command("sgpu", "codegen", shader, "--module", "gpu.quad", "-o", "quad_bindings.swt")
+    assert "module gpu.quad" in Path("quad_bindings.swt").read_text()
+    gpu_ren = json.loads(command("sgpu", "render", shader, "--width", "16", "--height", "16",
+                                 "--backend", "mock", "--out", "gpu_mock.png", "--json"))
+    assert gpu_ren["backend"] == "mock" and gpu_ren["output_bytes"] == 1024, gpu_ren
+
+    # Native Sweat VCS (sgit): init, add, PQC-signed commit, AST merge, undo, overlay worktree, verify.
+    sgit_repo = Path("sgit-smoke")
+    sgit_repo.mkdir()
+    with chdir(sgit_repo):
+        command("sgit", "init")
+        Path("service.swt").write_text("module svc\nfn a() -> Int { 1 }\nfn b() -> Int { 2 }\n")
+        command("sgit", "add", "-A")
+        assert "A service.swt" in command("sgit", "status")
+        command("sgit", "commit", "-m", "initial")
+        log_out = command("sgit", "log", "-n", "5")
+        assert "[PQC:OK]" in log_out and "initial" in log_out, log_out
+        command("sgit", "checkout", "-b", "feat")
+        Path("service.swt").write_text("module svc\nfn a() -> Int { 42 }\nfn b() -> Int { 2 }\n")
+        command("sgit", "add", "-A")
+        command("sgit", "commit", "-m", "feat a=42")
+        command("sgit", "checkout", "main")
+        Path("service.swt").write_text("module svc\nfn a() -> Int { 1 }\nfn b() -> Int { 99 }\n")
+        command("sgit", "add", "-A")
+        command("sgit", "commit", "-m", "main b=99")
+        assert "Merged cleanly" in command("sgit", "merge", "feat")
+        merged = Path("service.swt").read_text()
+        assert "42" in merged and "99" in merged, merged
+        assert "Undid merge" in command("sgit", "undo")
+        command("sgit", "merge", "feat")
+        wt_add = json.loads(command("sgit", "worktree", "add", "agent1", "--json"))
+        assert wt_add["name"] == "agent1", wt_add
+        wt_list = json.loads(command("sgit", "worktree", "list", "--json"))
+        assert wt_list["count"] == 1 and wt_list["worktrees"][0]["name"] == "agent1", wt_list
+        command("sgit", "worktree", "remove", "agent1", "--json")
+        verify_out = command("sgit", "verify", "--compact")
+        assert "Packs OK:" in verify_out and "Cortex chain OK:" in verify_out, verify_out
+
+    # Native Sweat evaluation framework (seval): init, validate, list, run DAG suite, compare.
+    command("seval", "init", "starter_eval.json", "--template", "basic")
+    assert json.loads(command("seval", "validate", "starter_eval.json", "--json"))["ok"] is True
+    assert json.loads(command("seval", "list", "starter_eval.json", "--json"))["case_count"] >= 2
+    eval_suite = Path("sdk_eval.json")
+    eval_suite.write_text(json.dumps({
+        "name": "sdk-smoke",
+        "cases": [
+            {
+                "id": "compiler-version",
+                "tags": ["smoke"],
+                "checks": [
+                    {"kind": "cmd_ok", "cmd": [str(compiler), "--version"]},
+                    {"kind": "stdout_contains", "expected": version},
+                ],
+            },
+            {
+                "id": "sample-file",
+                "depends_on": ["compiler-version"],
+                "tags": ["smoke"],
+                "checks": [
+                    {"kind": "file_exists", "path": sample.as_posix()},
+                    {"kind": "file_contains", "path": sample.as_posix(), "expected": "one"},
+                ],
+            },
+        ],
+    }))
+    assert json.loads(command("seval", "validate", eval_suite, "--json"))["ok"] is True
+    run_a = json.loads(command("seval", "run", eval_suite, "--format", "json", "--save-run", "eval_a.json"))
+    assert run_a["ok"] is True and run_a["passed_cases"] == 2 and run_a["failed_cases"] == 0, run_a
+    run_b = json.loads(command("seval", "run", eval_suite, "--format", "json", "--save-run", "eval_b.json"))
+    assert run_b["ok"] is True and run_b["passed_cases"] == 2 and run_b["failed_cases"] == 0, run_b
+    cmp_res = json.loads(command("seval", "compare", "eval_a.json", "eval_b.json",
+                                 "--format", "json", "--fail-on-regression"))
+    assert cmp_res["verdict"] != "regressed", cmp_res
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)

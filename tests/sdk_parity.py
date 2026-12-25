@@ -95,7 +95,7 @@ def linux_elf_issues(stream, host, command):
     The exact interpreter path is toolchain-specific and is not pinned,
     only that it is a single absolute, NUL-terminated path.
     """
-    dynamic_expected = command == "smotion"
+    dynamic_expected = command in ("smotion", "sgpu")
     issues = []
     stream.seek(0)
     header = stream.read(64)

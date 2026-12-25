@@ -562,7 +562,7 @@ def copied_bytes_x64(text):
 
 def copied_bytes_a64(text):
     # One 16-byte ldp/stp pair through the copy registers per chunk.
-    return 16 * text.count("stp\tx11, x16, [x10")
+    return 16 * text.count("stp\tx11, x17, [x10")
 
 
 def asm_checks(compiler, source):

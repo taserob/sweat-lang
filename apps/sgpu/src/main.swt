@@ -1,0 +1,866 @@
+module sgpu.main
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+use std.env (args, var_opt)
+use std.fs (atomic_write, atomic_write_bytes, is_file, read_bounded)
+use std.image (Image, png_decode)
+use std.io (eprintln, print, println)
+use std.math (parse_f64)
+use std.path (dirname)
+use std.pqc (blake3_256, bytes_to_hex)
+use std.proc (exit)
+use std.rt (f32_bits, to_f32, to_f64, to_i32, to_int, to_u64, to_u8, to_u32, to_usize)
+use std.strings (Builder)
+use sweat_gpu (
+  Compute, Effect, FieldInfo, FrameRecorder, Gpu, GpuBackend, MockPattern,
+  UniformBlock, bundle_shader_file, bytes_to_spv_words, diff_images,
+  emit_sweat_bindings, encode_png, reflect_spirv, reflect_to_json,
+  validate_shader_module, vk_probe_host
+)
+
+const VERSION: String = "sgpu 1.2.6"
+const MAX_SPV_BYTES: USize = 16777216usize
+const MAX_PNG_BYTES: USize = 33554432usize
+const SGPU_HELP: String = r#"sgpu 1.2.6 — Sweat GPU shader, reflection, bundling & headless Vulkan 1.3 CLI
+
+Usage:
+  sgpu doctor [--json]
+  sgpu reflect <shader.spv> [--json]
+  sgpu codegen <shader.spv> --module <mod> [-o out.swt] [--check]
+  sgpu bundle <entry.glsl|wgsl> [--root DIR] [--prune] [-o out] [--json]
+  sgpu check <shader.spv|entry.glsl|wgsl> [--root DIR] [--json]
+  sgpu render <frag.spv|comp.spv> [--vert vert.spv] --width W --height H
+              [--backend auto|vulkan|mock] [--time T] [--pattern P]
+              [--push-f32 a,b,...] [--uniform-f32 a,b,...]
+              [--input-u32 a,b,...] [--output-bytes N] [--workgroups X,Y,Z]
+              [--validate] [--out out.png] [--out-bin out.bin] [--json]
+  sgpu diff <a.png> <b.png> [--max-delta N] [--out diff.png] [--json]
+  sgpu --version | --help
+"#
+
+@cfg(target_os = "windows")
+const IS_WINDOWS: Bool = true
+@cfg(not(target_os = "windows"))
+const IS_WINDOWS: Bool = false
+
+@inline(never)
+fn bnew(cap: USize) -> Builder { Builder.with_capacity(cap) }
+
+@inline(never)
+fn bdone(inout b: Builder) -> String { (inout b).as_string() }
+
+@inline(never)
+fn bput(inout b: Builder, s: String) -> Unit { (inout b).push_str(s) }
+
+@inline(never)
+fn bquote(inout b: Builder, s: String) -> Unit { (inout b).append_json_quoted(s) }
+
+@inline(never)
+fn bu64(inout b: Builder, v: U64) -> Unit { (inout b).append_u64(v) }
+
+@inline(never)
+fn bkv_str(inout b: Builder, prefix: String, val: String) -> Unit {
+  bput(inout b, prefix)
+  bquote(inout b, val)
+}
+
+@inline(never)
+fn bkv_bool(inout b: Builder, prefix: String, val: Bool) -> Unit {
+  bput(inout b, prefix)
+  bput(inout b, if val { "true" } else { "false" })
+}
+
+@inline(never)
+fn bkv_u64(inout b: Builder, prefix: String, val: U64) -> Unit {
+  bput(inout b, prefix)
+  bu64(inout b, val)
+}
+
+@inline(never)
+fn bstr_list(inout b: Builder, prefix: String, ref xs: List[String]) -> Unit {
+  bput(inout b, prefix)
+  var i = 0usize
+  while i < xs.len() {
+    if i > 0usize { bput(inout b, ",") }
+    bquote(inout b, xs[i])
+    i += 1usize
+  }
+  bput(inout b, "]")
+}
+
+// Resolve all four shader companion binaries in a single pass over PATH
+// without splitting PATH into a heap list four separate times.
+fn find_shader_tools() io -> (String, String, String, String) {
+  let path = var_opt("PATH") else "/usr/bin:/bin"
+  let sep: U8 = if IS_WINDOWS { 59u8 } else { 58u8 }
+  let suffix = if IS_WINDOWS { ".exe" } else { "" }
+  var glslc = ""
+  var glslang = ""
+  var spv_val = ""
+  var naga = ""
+  var remaining = 4
+  var pos = 0usize
+  let n = path.len()
+  while pos < n && remaining > 0 {
+    let end = path.find_byte(sep, pos).unwrap_or(n)
+    if end > pos {
+      let dir = path.slice(pos, end)
+      if glslc.is_empty() {
+        let cand = dir + "/glslc" + suffix
+        if is_file(cand) { glslc = cand; remaining -= 1 }
+      }
+      if glslang.is_empty() {
+        let cand = dir + "/glslangValidator" + suffix
+        if is_file(cand) { glslang = cand; remaining -= 1 }
+      }
+      if spv_val.is_empty() {
+        let cand = dir + "/spirv-val" + suffix
+        if is_file(cand) { spv_val = cand; remaining -= 1 }
+      }
+      if naga.is_empty() {
+        let cand = dir + "/naga" + suffix
+        if is_file(cand) { naga = cand; remaining -= 1 }
+      }
+    }
+    pos = end + 1usize
+  }
+  (glslc, glslang, spv_val, naga)
+}
+
+fn read_file_bytes(path: String, cap: USize) io fails String -> Bytes {
+  if !is_file(path) { fail "file not found: {path}" }
+  let text = read_bounded(path, cap) else { fail "cannot read file: {path}" }
+  text.as_bytes()
+}
+
+fn print_help() io -> Unit {
+  print(SGPU_HELP)
+}
+
+fn cmd_doctor(ref av: List[String]) io fails String -> Int {
+  var json = false
+  var i = 2usize
+  while i < av.len() {
+    if av[i] == "--json" { json = true }
+    else { fail "unknown doctor flag: {av[i]}" }
+    i += 1usize
+  }
+  let vk = vk_probe_host()
+  let (glslc, glslang, spv_val, naga) = find_shader_tools()
+
+  var b = bnew(384usize)
+  if json {
+    bkv_str(inout b, "{\"version\":", VERSION)
+    bkv_bool(inout b, ",\"mock_ready\":true,\"vulkan\":{\"compiled_in\":", vk.compiled_in)
+    bkv_bool(inout b, ",\"loader_available\":", vk.loader_available)
+    bkv_str(inout b, ",\"device_name\":", vk.device_name)
+    bkv_str(inout b, ",\"device_type\":", vk.device_type)
+    bkv_str(inout b, ",\"api_version\":", vk.api_version)
+    bkv_bool(inout b, ",\"supports_timestamps\":", vk.supports_timestamps)
+    bkv_u64(inout b, ",\"max_push_constants_size\":", to_u64(vk.max_push_constants_size))
+    bkv_str(inout b, ",\"error\":", vk.error)
+    bkv_str(inout b, "},\"tools\":{\"glslc\":", glslc)
+    bkv_str(inout b, ",\"glslangValidator\":", glslang)
+    bkv_str(inout b, ",\"spirv_val\":", spv_val)
+    bkv_str(inout b, ",\"naga\":", naga)
+    bput(inout b, "}}\n")
+  } else {
+    bput(inout b, VERSION)
+    bput(inout b, "\n  mock backend: ready (render_graph)\n")
+    if vk.loader_available && !vk.device_name.is_empty() {
+      bput(inout b, "  vulkan: ")
+      bput(inout b, vk.device_name)
+      bput(inout b, " (")
+      bput(inout b, vk.device_type)
+      bput(inout b, ", Vulkan ")
+      bput(inout b, vk.api_version)
+      bput(inout b, ", timestamps=")
+      bput(inout b, if vk.supports_timestamps { "true" } else { "false" })
+      bput(inout b, ", max_push=")
+      bu64(inout b, to_u64(vk.max_push_constants_size))
+      bput(inout b, "B)\n")
+    } else {
+      bput(inout b, "  vulkan: unavailable (")
+      bput(inout b, vk.error)
+      bput(inout b, ")\n")
+    }
+    bput(inout b, "  tools: glslc=")
+    bput(inout b, if glslc.is_empty() { "missing" } else { glslc })
+    bput(inout b, " glslangValidator=")
+    bput(inout b, if glslang.is_empty() { "missing" } else { glslang })
+    bput(inout b, " spirv-val=")
+    bput(inout b, if spv_val.is_empty() { "missing" } else { spv_val })
+    bput(inout b, " naga=")
+    bput(inout b, if naga.is_empty() { "missing" } else { naga })
+    bput(inout b, "\n")
+  }
+  print(bdone(inout b))
+  0
+}
+
+fn cmd_reflect(ref av: List[String]) io fails String -> Int {
+  var path = ""
+  var json = false
+  var i = 2usize
+  while i < av.len() {
+    if av[i] == "--json" { json = true }
+    else if path.is_empty() { path = av[i] }
+    else { fail "unexpected argument: {av[i]}" }
+    i += 1usize
+  }
+  if path.is_empty() { fail "usage: sgpu reflect <shader.spv> [--json]" }
+  let spv = read_file_bytes(path, MAX_SPV_BYTES)?
+  let info = reflect_spirv(spv)?
+  if json {
+    println(reflect_to_json(info))
+  } else {
+    var b = bnew(384usize)
+    bput(inout b, "stage: ")
+    bput(inout b, info.stage)
+    bput(inout b, "  entry: ")
+    bput(inout b, info.entry_point)
+    bput(inout b, "  spirv: ")
+    bu64(inout b, to_u64(info.version_major))
+    bput(inout b, ".")
+    bu64(inout b, to_u64(info.version_minor))
+    bput(inout b, "  words: ")
+    bu64(inout b, info.word_count)
+    bput(inout b, "\nblake3: ")
+    bput(inout b, info.blake3_hex)
+    bput(inout b, "\n")
+    if info.stage == "compute" {
+      bput(inout b, "local_size: (")
+      bu64(inout b, to_u64(info.local_size_x))
+      bput(inout b, ", ")
+      bu64(inout b, to_u64(info.local_size_y))
+      bput(inout b, ", ")
+      bu64(inout b, to_u64(info.local_size_z))
+      bput(inout b, ")\n")
+    }
+    var pi = 0usize
+    while pi < info.push_constants.len() {
+      let pc = info.push_constants[pi]
+      bput(inout b, "push_constant ")
+      bput(inout b, pc.name)
+      bput(inout b, " (")
+      bput(inout b, pc.struct_name)
+      bput(inout b, "): ")
+      bu64(inout b, to_u64(pc.struct_size))
+      bput(inout b, " B  auto_promote=")
+      bput(inout b, if pc.can_auto_promote { "true\n" } else { "false\n" })
+      var fi = 0usize
+      while fi < pc.fields.len() {
+        let f = pc.fields[fi]
+        bput(inout b, "  +")
+        bu64(inout b, to_u64(f.offset))
+        bput(inout b, " (")
+        bu64(inout b, to_u64(f.size))
+        bput(inout b, " B) ")
+        bput(inout b, f.name)
+        bput(inout b, ": ")
+        bput(inout b, f.kind)
+        bput(inout b, "\n")
+        fi += 1usize
+      }
+      pi += 1usize
+    }
+    var bi = 0usize
+    while bi < info.bindings.len() {
+      let bd = info.bindings[bi]
+      bput(inout b, "binding set=")
+      bu64(inout b, to_u64(bd.set))
+      bput(inout b, " binding=")
+      bu64(inout b, to_u64(bd.binding))
+      bput(inout b, " ")
+      bput(inout b, bd.kind)
+      bput(inout b, if bd.readonly { " (ro) " } else { " (rw) " })
+      bput(inout b, bd.name)
+      bput(inout b, " size=")
+      bu64(inout b, to_u64(bd.struct_size))
+      bput(inout b, " B\n")
+      bi += 1usize
+    }
+    let diags = validate_shader_module(info)
+    var di = 0usize
+    while di < diags.len() {
+      bput(inout b, "diagnostic: ")
+      bput(inout b, diags[di])
+      bput(inout b, "\n")
+      di += 1usize
+    }
+    print(bdone(inout b))
+  }
+  0
+}
+
+fn cmd_codegen(ref av: List[String]) io fails String -> Int {
+  var path = ""
+  var mod_name = ""
+  var out_path = ""
+  var check = false
+  var i = 2usize
+  while i < av.len() {
+    let a = av[i]
+    if a == "--module" && i + 1usize < av.len() {
+      mod_name = av[i + 1usize]
+      i += 2usize
+    } else if (a == "-o" || a == "--out") && i + 1usize < av.len() {
+      out_path = av[i + 1usize]
+      i += 2usize
+    } else if a == "--check" {
+      check = true
+      i += 1usize
+    } else if path.is_empty() {
+      path = a
+      i += 1usize
+    } else {
+      fail "unexpected codegen argument: {a}"
+    }
+  }
+  if path.is_empty() || mod_name.is_empty() {
+    fail "usage: sgpu codegen <shader.spv> --module <mod> [-o out.swt] [--check]"
+  }
+  let spv = read_file_bytes(path, MAX_SPV_BYTES)?
+  let words = bytes_to_spv_words(spv)?
+  let info = reflect_spirv(spv)?
+  let code = emit_sweat_bindings(mod_name, info, words)?
+  if out_path.is_empty() {
+    if check { fail "--check requires -o <out.swt>" }
+    println(code)
+    return 0
+  }
+  if check {
+    if !is_file(out_path) { fail "{out_path} is missing" }
+    let existing = read_bounded(out_path, code.len() + 64usize) else { fail "cannot read {out_path}" }
+    if existing != code { fail "{out_path} is stale" }
+    return 0
+  }
+  atomic_write(out_path, code) else { fail "cannot write {out_path}" }
+  0
+}
+
+fn cmd_bundle(ref av: List[String]) io fails String -> Int {
+  var entry = ""
+  var root = ""
+  var out_path = ""
+  var prune = false
+  var json = false
+  var i = 2usize
+  while i < av.len() {
+    let a = av[i]
+    if a == "--root" && i + 1usize < av.len() {
+      root = av[i + 1usize]
+      i += 2usize
+    } else if (a == "-o" || a == "--out") && i + 1usize < av.len() {
+      out_path = av[i + 1usize]
+      i += 2usize
+    } else if a == "--prune" {
+      prune = true
+      i += 1usize
+    } else if a == "--json" {
+      json = true
+      i += 1usize
+    } else if entry.is_empty() {
+      entry = a
+      i += 1usize
+    } else {
+      fail "unexpected bundle argument: {a}"
+    }
+  }
+  if entry.is_empty() { fail "usage: sgpu bundle <entry.glsl|wgsl> [--root DIR] [--prune] [-o out] [--json]" }
+  if root.is_empty() {
+    let d = dirname(entry)
+    root = if d.is_empty() { "." } else { d }
+  }
+  let b = bundle_shader_file(entry, root, prune)?
+  if !out_path.is_empty() {
+    atomic_write(out_path, b.source) else { fail "cannot write {out_path}" }
+  }
+  if json {
+    var out = bnew(256usize + (if out_path.is_empty() { b.source.len() } else { 0usize }))
+    bkv_str(inout out, "{\"bundle_hash\":", b.bundle_hash)
+    bkv_u64(inout out, ",\"bytes\":", b.source.len())
+    bstr_list(inout out, ",\"included_files\":[", b.included_files)
+    bstr_list(inout out, ",\"pruned_functions\":[", b.pruned_functions)
+    bkv_u64(inout out, ",\"source_map_entries\":", b.source_map.len())
+    bkv_str(inout out, ",\"out\":", out_path)
+    if out_path.is_empty() { bkv_str(inout out, ",\"source\":", b.source) }
+    bput(inout out, "}\n")
+    print(bdone(inout out))
+  } else if out_path.is_empty() {
+    println(b.source)
+  } else {
+    println("bundled {b.included_files.len()} file(s) -> {out_path} (blake3={b.bundle_hash}, pruned={b.pruned_functions.len()})")
+  }
+  0
+}
+
+fn cmd_check(ref av: List[String]) io fails String -> Int {
+  var target = ""
+  var root = ""
+  var json = false
+  var i = 2usize
+  while i < av.len() {
+    let a = av[i]
+    if a == "--root" && i + 1usize < av.len() {
+      root = av[i + 1usize]
+      i += 2usize
+    } else if a == "--json" {
+      json = true
+      i += 1usize
+    } else if target.is_empty() {
+      target = a
+      i += 1usize
+    } else {
+      fail "unexpected check argument: {a}"
+    }
+  }
+  if target.is_empty() { fail "usage: sgpu check <shader.spv|entry.glsl|wgsl> [--root DIR] [--json]" }
+  if target.ends_with(".spv") {
+    let spv = read_file_bytes(target, MAX_SPV_BYTES)?
+    let info = reflect_spirv(spv)?
+    let diags = validate_shader_module(info)
+    let ok = diags.len() == 0usize
+    if json {
+      var out = bnew(256usize)
+      bkv_bool(inout out, "{\"kind\":\"spirv\",\"ok\":", ok)
+      bkv_str(inout out, ",\"stage\":", info.stage)
+      bkv_str(inout out, ",\"entry_point\":", info.entry_point)
+      bkv_str(inout out, ",\"blake3\":", info.blake3_hex)
+      bstr_list(inout out, ",\"diagnostics\":[", diags)
+      bput(inout out, "}\n")
+      print(bdone(inout out))
+    } else if ok {
+      println("ok: {target} ({info.stage} '{info.entry_point}', blake3={info.blake3_hex})")
+    } else {
+      var j = 0usize
+      while j < diags.len() { eprintln("check error: {diags[j]}"); j += 1usize }
+    }
+    return if ok { 0 } else { 1 }
+  }
+
+  if root.is_empty() {
+    let d = dirname(target)
+    root = if d.is_empty() { "." } else { d }
+  }
+  let b = bundle_shader_file(target, root, false)?
+  if json {
+    var out = bnew(192usize)
+    bkv_str(inout out, "{\"kind\":\"source\",\"ok\":true,\"bundle_hash\":", b.bundle_hash)
+    bkv_u64(inout out, ",\"included_files\":", b.included_files.len())
+    bput(inout out, ",\"diagnostics\":[]}\n")
+    print(bdone(inout out))
+  } else {
+    println("ok: {target} ({b.included_files.len()} file(s), blake3={b.bundle_hash})")
+  }
+  0
+}
+
+fn push_u32_le(inout out: Bytes, v: U32) -> Unit {
+  out.push(to_u8(v & 255u32))
+  out.push(to_u8((v >> 8u32) & 255u32))
+  out.push(to_u8((v >> 16u32) & 255u32))
+  out.push(to_u8((v >> 24u32) & 255u32))
+}
+
+fn parse_csv_f32(spec: String) fails String -> Bytes {
+  if spec.is_empty() { return Bytes.empty() }
+  let n = spec.len()
+  var out = Bytes.with_capacity(64usize)
+  var pos = 0usize
+  loop {
+    let comma = spec.find_byte(44u8, pos).unwrap_or(n)
+    let tok = spec.slice(pos, comma)
+    let v = parse_f64(tok) else { fail "invalid float in CSV: {tok}" }
+    push_u32_le(inout out, f32_bits(to_f32(v)))
+    if comma >= n { break }
+    pos = comma + 1usize
+  }
+  out
+}
+
+fn parse_csv_u32(spec: String) fails String -> Bytes {
+  if spec.is_empty() { return Bytes.empty() }
+  let n = spec.len()
+  var out = Bytes.with_capacity(64usize)
+  var pos = 0usize
+  loop {
+    let comma = spec.find_byte(44u8, pos).unwrap_or(n)
+    let tok = spec.slice(pos, comma)
+    let v = tok.parse_int() else { fail "invalid integer in CSV: {tok}" }
+    if v < 0 { fail "negative u32 in CSV: {tok}" }
+    push_u32_le(inout out, to_u32(v))
+    if comma >= n { break }
+    pos = comma + 1usize
+  }
+  out
+}
+
+fn populate_reflected_block(
+  struct_size: U32,
+  ref fields: List[FieldInfo],
+  time_sec: F64,
+  width: U32,
+  height: U32
+) -> Bytes {
+  if struct_size == 0u32 { return Bytes.empty() }
+  var blk = UniformBlock.new(to_usize(struct_size))
+  let fw = to_f32(to_f64(to_int(width)))
+  let fh = to_f32(to_f64(to_int(height)))
+  let ft = to_f32(time_sec)
+  var i = 0usize
+  while i < fields.len() {
+    let f = fields[i]
+    let off = to_usize(f.offset)
+    let nm = f.name
+    if f.kind == "f32" {
+      if nm == "time" || nm == "u_time" || nm == "t" || nm == "iTime" {
+        let _ = blk.set_f32(off, ft)
+      } else if nm == "width" || nm == "w" {
+        let _ = blk.set_f32(off, fw)
+      } else if nm == "height" || nm == "h" {
+        let _ = blk.set_f32(off, fh)
+      }
+    } else if f.kind == "u32" {
+      if nm == "width" || nm == "w" { let _ = blk.set_u32(off, width) }
+      else if nm == "height" || nm == "h" { let _ = blk.set_u32(off, height) }
+    } else if f.kind == "vec2" {
+      if nm == "res" || nm == "resolution" || nm == "u_resolution" || nm == "iResolution" || nm == "size" {
+        let _ = blk.set_vec2(off, fw, fh)
+      }
+    } else if f.kind == "vec4" {
+      if nm == "params" || nm == "u_params" {
+        let _ = blk.set_vec4(off, ft, fw, fh, 1.0f32)
+      } else if nm == "color" || nm == "tint" {
+        let _ = blk.set_vec4(off, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+      }
+    }
+    i += 1usize
+  }
+  blk.bytes()
+}
+
+fn parse_backend(s: String) fails String -> GpuBackend {
+  if s == "auto" { return GpuBackend.auto }
+  if s == "vulkan" { return GpuBackend.vulkan }
+  if s == "mock" { return GpuBackend.mock }
+  fail "unknown backend '{s}' (expected auto, vulkan, or mock)"
+}
+
+fn parse_pattern(s: String) fails String -> MockPattern {
+  if s == "clear" { return MockPattern.clear }
+  if s == "uv_gradient" { return MockPattern.uv_gradient }
+  if s == "checkerboard" { return MockPattern.checkerboard }
+  if s == "compute_fill" { return MockPattern.compute_fill }
+  fail "unknown pattern '{s}'"
+}
+
+fn cmd_render(ref av: List[String]) io fails String -> Int {
+  var shader_path = ""
+  var vert_path = ""
+  var width = 64u32
+  var height = 64u32
+  var backend_str = "auto"
+  var pattern_str = "uv_gradient"
+  var time_sec = 0.0
+  var out_png = ""
+  var out_bin = ""
+  var push_csv = ""
+  var uniform_csv = ""
+  var input_u32_csv = ""
+  var output_bytes_override = 0usize
+  var wg_csv = ""
+  var validate = false
+  var json = false
+
+  var i = 2usize
+  while i < av.len() {
+    let a = av[i]
+    if a == "--vert" && i + 1usize < av.len() { vert_path = av[i + 1usize]; i += 2usize }
+    else if a == "--width" && i + 1usize < av.len() {
+      let n = av[i + 1usize].parse_int() else { fail "invalid --width" }
+      if n <= 0 || n > 16384 { fail "--width out of range" }
+      width = to_u32(n)
+      i += 2usize
+    } else if a == "--height" && i + 1usize < av.len() {
+      let n = av[i + 1usize].parse_int() else { fail "invalid --height" }
+      if n <= 0 || n > 16384 { fail "--height out of range" }
+      height = to_u32(n)
+      i += 2usize
+    } else if a == "--backend" && i + 1usize < av.len() { backend_str = av[i + 1usize]; i += 2usize }
+    else if a == "--pattern" && i + 1usize < av.len() { pattern_str = av[i + 1usize]; i += 2usize }
+    else if a == "--time" && i + 1usize < av.len() {
+      time_sec = parse_f64(av[i + 1usize]) else { fail "invalid --time" }
+      i += 2usize
+    } else if (a == "--out" || a == "-o") && i + 1usize < av.len() { out_png = av[i + 1usize]; i += 2usize }
+    else if a == "--out-bin" && i + 1usize < av.len() { out_bin = av[i + 1usize]; i += 2usize }
+    else if a == "--push-f32" && i + 1usize < av.len() { push_csv = av[i + 1usize]; i += 2usize }
+    else if a == "--uniform-f32" && i + 1usize < av.len() { uniform_csv = av[i + 1usize]; i += 2usize }
+    else if a == "--input-u32" && i + 1usize < av.len() { input_u32_csv = av[i + 1usize]; i += 2usize }
+    else if a == "--output-bytes" && i + 1usize < av.len() {
+      let n = av[i + 1usize].parse_int() else { fail "invalid --output-bytes" }
+      if n <= 0 || n > 67108864 { fail "--output-bytes out of range" }
+      output_bytes_override = to_usize(n)
+      i += 2usize
+    } else if a == "--workgroups" && i + 1usize < av.len() { wg_csv = av[i + 1usize]; i += 2usize }
+    else if a == "--validate" { validate = true; i += 1usize }
+    else if a == "--json" { json = true; i += 1usize }
+    else if shader_path.is_empty() { shader_path = a; i += 1usize }
+    else { fail "unexpected render argument: {a}" }
+  }
+
+  if shader_path.is_empty() {
+    fail "usage: sgpu render <frag.spv|comp.spv> [--vert vert.spv] --width W --height H [--backend auto|vulkan|mock] [--time T] [--out out.png] [--json]"
+  }
+  let backend = parse_backend(backend_str)?
+  let pattern = parse_pattern(pattern_str)?
+  let main_spv = read_file_bytes(shader_path, MAX_SPV_BYTES)?
+  let info = reflect_spirv(main_spv)?
+
+  var gpu = Gpu.init(backend, validate)?
+
+  if info.stage == "compute" {
+    let comp = Compute.from_spirv(main_spv)?
+    let in_bytes = parse_csv_u32(input_u32_csv)?
+    let out_len = if output_bytes_override > 0usize {
+      output_bytes_override
+    } else if in_bytes.len() > 0usize {
+      in_bytes.len()
+    } else {
+      to_usize(width) * to_usize(height) * 4usize
+    }
+    var push_bytes = parse_csv_f32(push_csv)?
+    if push_bytes.len() == 0usize && info.push_constants.len() > 0usize {
+      let pc = info.push_constants[0usize]
+      push_bytes = populate_reflected_block(pc.struct_size, pc.fields, time_sec, width, height)
+    }
+    var gx = 1u32
+    var gy = 1u32
+    var gz = 1u32
+    if !wg_csv.is_empty() {
+      let wp = wg_csv.split(",")
+      if wp.len() >= 1usize { gx = to_u32(wp[0usize].parse_int() else 1) }
+      if wp.len() >= 2usize { gy = to_u32(wp[1usize].parse_int() else 1) }
+      if wp.len() >= 3usize { gz = to_u32(wp[2usize].parse_int() else 1) }
+    } else {
+      let lx = if info.local_size_x > 0u32 { info.local_size_x } else { 1u32 }
+      let ly = if info.local_size_y > 0u32 { info.local_size_y } else { 1u32 }
+      if output_bytes_override > 0usize || in_bytes.len() > 0usize {
+        let elems = to_u32((out_len + 3usize) / 4usize)
+        gx = (elems + lx - 1u32) / lx
+        gy = 1u32
+      } else {
+        gx = (width + lx - 1u32) / lx
+        gy = (height + ly - 1u32) / ly
+      }
+    }
+    let cres = gpu.dispatch_compute(comp, in_bytes, out_len, push_bytes, gx, gy, gz)?
+    let out_hash = bytes_to_hex(blake3_256(cres.output))
+    if !out_bin.is_empty() {
+      atomic_write_bytes(out_bin, cres.output) else { fail "cannot write {out_bin}" }
+    }
+    if !out_png.is_empty() {
+      let need_px = to_usize(width) * to_usize(height) * 4usize
+      if cres.output.len() != need_px {
+        fail "compute output size ({cres.output.len()} B) does not match {width}x{height} RGBA ({need_px} B)"
+      }
+      let img = Image(width: width, height: height, pixels: cres.output)
+      let png = encode_png(img)?
+      atomic_write_bytes(out_png, png) else { fail "cannot write {out_png}" }
+    }
+    if json {
+      var out = bnew(384usize)
+      bkv_str(inout out, "{\"stage\":\"compute\",\"backend\":", gpu.backend())
+      bkv_str(inout out, ",\"device_name\":", cres.device_name)
+      bkv_u64(inout out, ",\"workgroups\":[", to_u64(gx))
+      bkv_u64(inout out, ",", to_u64(gy))
+      bkv_u64(inout out, ",", to_u64(gz))
+      bkv_u64(inout out, "],\"output_bytes\":", cres.output.len())
+      bkv_str(inout out, ",\"output_blake3\":", out_hash)
+      bkv_u64(inout out, ",\"elapsed_ns\":", cres.elapsed_ns)
+      bkv_bool(inout out, ",\"push_promoted\":", cres.push_promoted)
+      bkv_str(inout out, ",\"out\":", out_png)
+      bkv_str(inout out, ",\"out_bin\":", out_bin)
+      if cres.output.len() <= 256usize && (cres.output.len() % 4usize) == 0usize {
+        bput(inout out, ",\"output_u32\":[")
+        var k = 0usize
+        while k < cres.output.len() {
+          if k > 0usize { bput(inout out, ",") }
+          let v = to_u32(cres.output[k])
+            | (to_u32(cres.output[k + 1usize]) << 8u32)
+            | (to_u32(cres.output[k + 2usize]) << 16u32)
+            | (to_u32(cres.output[k + 3usize]) << 24u32)
+          bu64(inout out, to_u64(v))
+          k += 4usize
+        }
+        bput(inout out, "]")
+      }
+      bput(inout out, "}\n")
+      print(bdone(inout out))
+    } else {
+      println("dispatched compute on {gpu.backend()} ({cres.device_name}) wg=({gx},{gy},{gz}) out={cres.output.len()}B elapsed_ns={cres.elapsed_ns} blake3={out_hash}")
+    }
+    return 0
+  }
+
+  // Fragment shader rendering
+  let effect = if vert_path.is_empty() {
+    Effect.from_fragment(main_spv)?
+  } else {
+    let vspv = read_file_bytes(vert_path, MAX_SPV_BYTES)?
+    Effect.from_spirv(vspv, main_spv)?
+  }
+
+  var push_bytes = parse_csv_f32(push_csv)?
+  if push_bytes.len() == 0usize && info.push_constants.len() > 0usize {
+    let pc = info.push_constants[0usize]
+    push_bytes = populate_reflected_block(pc.struct_size, pc.fields, time_sec, width, height)
+  }
+
+  var uni_bytes = parse_csv_f32(uniform_csv)?
+  if uni_bytes.len() == 0usize {
+    var bi = 0usize
+    while bi < info.bindings.len() {
+      if info.bindings[bi].kind == "uniform_buffer" && info.bindings[bi].struct_size > 0u32 {
+        uni_bytes = populate_reflected_block(info.bindings[bi].struct_size, info.bindings[bi].fields, time_sec, width, height)
+        break
+      }
+      bi += 1usize
+    }
+  }
+
+  var ublock = UniformBlock.new(if uni_bytes.len() > 0usize { uni_bytes.len() } else { 16usize })
+  if uni_bytes.len() > 0usize {
+    let _ = ublock.set_bytes_at(0usize, uni_bytes)
+  } else {
+    let _ = ublock.set_f32(0usize, to_f32(time_sec))
+  }
+
+  var rec = FrameRecorder.new(width, height)
+  rec.with_time(time_sec)
+  rec.with_pattern(pattern)
+  rec.with_push(push_bytes)
+  if uni_bytes.len() > 0usize { rec.with_uniforms(ublock) }
+
+  let (img, rep) = gpu.render_effect(effect, rec, inout ublock)?
+  if !out_png.is_empty() {
+    let png = encode_png(img)?
+    atomic_write_bytes(out_png, png) else { fail "cannot write {out_png}" }
+  }
+  if json {
+    var out = bnew(320usize)
+    bkv_str(inout out, "{\"stage\":\"fragment\",\"backend\":", rep.backend)
+    bkv_str(inout out, ",\"device_name\":", rep.device_name)
+    bkv_u64(inout out, ",\"width\":", to_u64(rep.width))
+    bkv_u64(inout out, ",\"height\":", to_u64(rep.height))
+    bkv_u64(inout out, ",\"elapsed_ns\":", rep.elapsed_ns)
+    bkv_u64(inout out, ",\"draw_allocs\":", to_u64(rep.draw_allocs))
+    bkv_u64(inout out, ",\"plan_waves\":", to_u64(rep.plan_waves))
+    bkv_u64(inout out, ",\"plan_barriers\":", to_u64(rep.plan_barriers))
+    bkv_bool(inout out, ",\"push_fast_path\":", rep.push_fast_path)
+    bkv_str(inout out, ",\"frame_blake3\":", rep.frame_blake3)
+    bkv_str(inout out, ",\"out\":", out_png)
+    bput(inout out, "}\n")
+    print(bdone(inout out))
+  } else {
+    println("rendered {rep.width}x{rep.height} on {rep.backend} ({rep.device_name}) elapsed_ns={rep.elapsed_ns} draw_allocs={rep.draw_allocs} blake3={rep.frame_blake3}")
+  }
+  0
+}
+
+fn cmd_diff(ref av: List[String]) io fails String -> Int {
+  var path_a = ""
+  var path_b = ""
+  var max_delta: U8 = 0u8
+  var out_path = ""
+  var json = false
+  var i = 2usize
+  while i < av.len() {
+    let a = av[i]
+    if a == "--max-delta" && i + 1usize < av.len() {
+      let n = av[i + 1usize].parse_int() else { fail "invalid --max-delta" }
+      if n < 0 || n > 255 { fail "--max-delta must be in 0..255" }
+      max_delta = to_u8(n)
+      i += 2usize
+    } else if (a == "--out" || a == "-o") && i + 1usize < av.len() {
+      out_path = av[i + 1usize]
+      i += 2usize
+    } else if a == "--json" {
+      json = true
+      i += 1usize
+    } else if path_a.is_empty() {
+      path_a = a
+      i += 1usize
+    } else if path_b.is_empty() {
+      path_b = a
+      i += 1usize
+    } else {
+      fail "unexpected diff argument: {a}"
+    }
+  }
+  if path_a.is_empty() || path_b.is_empty() {
+    fail "usage: sgpu diff <a.png> <b.png> [--max-delta N] [--out diff.png] [--json]"
+  }
+  let ba = read_file_bytes(path_a, MAX_PNG_BYTES)?
+  let bb = read_file_bytes(path_b, MAX_PNG_BYTES)?
+  let ia = png_decode(ba)?
+  let ib = png_decode(bb)?
+  let d = diff_images(ia, ib, max_delta)?
+  if !out_path.is_empty() {
+    let png = encode_png(d.diff_image)?
+    atomic_write_bytes(out_path, png) else { fail "cannot write {out_path}" }
+  }
+  if json {
+    var out = bnew(256usize)
+    bkv_u64(inout out, "{\"width\":", to_u64(d.width))
+    bkv_u64(inout out, ",\"height\":", to_u64(d.height))
+    bkv_u64(inout out, ",\"total_pixels\":", to_u64(d.total_pixels))
+    bkv_u64(inout out, ",\"differing_pixels\":", to_u64(d.differing_pixels))
+    bkv_u64(inout out, ",\"max_delta\":", to_u64(d.max_delta))
+    bkv_u64(inout out, ",\"max_allowed_delta\":", to_u64(max_delta))
+    bkv_bool(inout out, ",\"within_tolerance\":", d.within_tolerance)
+    bkv_str(inout out, ",\"out\":", out_path)
+    bput(inout out, "}\n")
+    print(bdone(inout out))
+  } else {
+    println("diff {d.width}x{d.height}: differing={d.differing_pixels}/{d.total_pixels} max_delta={d.max_delta} within_tolerance={d.within_tolerance}")
+  }
+  if d.within_tolerance { 0 } else { 1 }
+}
+
+fn dispatch() io fails String -> Int {
+  let av = args()
+  if av.len() < 2usize {
+    print_help()
+    return 0
+  }
+  let sub = av[1usize]
+  if sub == "--version" || sub == "-V" {
+    println(VERSION)
+    return 0
+  }
+  if sub == "--help" || sub == "-h" || sub == "help" {
+    print_help()
+    return 0
+  }
+  if sub == "doctor" { return cmd_doctor(av)? }
+  if sub == "reflect" { return cmd_reflect(av)? }
+  if sub == "codegen" { return cmd_codegen(av)? }
+  if sub == "bundle" { return cmd_bundle(av)? }
+  if sub == "check" { return cmd_check(av)? }
+  if sub == "render" { return cmd_render(av)? }
+  if sub == "diff" { return cmd_diff(av)? }
+  fail "unknown command '{sub}' (run 'sgpu --help')"
+}
+
+fn main() io -> Unit {
+  match dispatch() {
+    .ok(code) { exit(to_i32(code)) }
+    .err(e) {
+      eprintln("sgpu: {e}")
+      exit(1)
+    }
+  }
+}

@@ -57,13 +57,15 @@ def signed(value):
 
 
 def division_sequence(unsigned):
-    # Each test function loads its argument from R8 (copied from RDI at
-    # entry). Include that load so an unexpected adjustment before the
-    # multiplier cannot go unnoticed. A shift by one uses the D1 opcode
-    # with no immediate byte; the shift capture is then None and decodes
+    # Each test function loads its argument from RDI (on first use) or R8
+    # (copied from RDI at entry). Include that load so an unexpected adjustment
+    # before the multiplier cannot go unnoticed. A shift by one uses the D1
+    # opcode with no immediate byte; the shift capture is then None and decodes
     # as one. decode_division rejects the unemitted C1 form with imm 1.
-    load = re.escape(bytes.fromhex("4c89c0"))
-    save = re.escape(bytes.fromhex("4889c1"))
+    load = b"(?:" + re.escape(bytes.fromhex("4889f8")) + b"|" + re.escape(bytes.fromhex("4c89c0")) + b")"
+    save = (b"(?:" + re.escape(bytes.fromhex("4889c1")) + b"|" +
+            re.escape(bytes.fromhex("4889f9")) + b"|" +
+            re.escape(bytes.fromhex("4c89c1")) + b")")
     multiplier = re.escape(bytes.fromhex("48ba")) + b"(.{8})"
     if unsigned:
         halve = re.escape(bytes.fromhex("48d1e8"))
@@ -71,7 +73,7 @@ def division_sequence(unsigned):
         average = re.escape(bytes.fromhex("4889c8 4829d0 48d1e8 4801c2"))
         shift = (b"(?:" + re.escape(bytes.fromhex("48c1ea")) + b"(.)|" +
                  re.escape(bytes.fromhex("48d1ea")) + b")" +
-                 re.escape(bytes.fromhex("4889d0")))
+                 b"(?:" + re.escape(bytes.fromhex("4889d0")) + b")?")
         body = (load + b"(" + save + b")?(" + halve + b")?" + multiplier + mul +
                 b"(" + average + b")?" + shift)
     else:
@@ -88,12 +90,14 @@ def decode_division(payload, sequence, divisor, unsigned):
     if len(matches) != 2:
         raise AssertionError(f"unexpected quotient code for {divisor}, unsigned={unsigned}")
     # Remainder uses the same quotient, multiplies by -d with a
-    # sign-extended immediate and adds the saved dividend.
+    # sign-extended immediate (from RAX or directly from RDX) and adds the
+    # saved dividend.
     first, second = matches
     imm = 1 if divisor <= 128 else 4
-    suffix = (bytes.fromhex("486bc0" if imm == 1 else "4869c0") +
-              (-divisor).to_bytes(imm, "little", signed=True) + bytes.fromhex("4801c8"))
-    if not payload.startswith(suffix, second.end()):
+    imm_bytes = (-divisor).to_bytes(imm, "little", signed=True)
+    suffix_rax = bytes.fromhex("486bc0" if imm == 1 else "4869c0") + imm_bytes + bytes.fromhex("4801c8")
+    suffix_rdx = bytes.fromhex("486bc2" if imm == 1 else "4869c2") + imm_bytes + bytes.fromhex("4801c8")
+    if not (payload.startswith(suffix_rax, second.end()) or (unsigned and payload.startswith(suffix_rdx, second.end()))):
         raise AssertionError(f"unexpected remainder code for {divisor}")
     halve = average = False
     if unsigned:
@@ -132,9 +136,10 @@ def power_mask(shift):
 
 def prove_power_division(payload, x, divisor):
     shift = divisor.bit_length() - 1
-    load = bytes.fromhex("4c89c0")
-    save = bytes.fromhex("488945f8")
-    compare = bytes.fromhex("4889c1 488b45f8 4839c8")
+    load1 = bytes.fromhex("4889f8")
+    load2 = bytes.fromhex("4c89c0")
+    save = bytes.fromhex("4989c2")
+    compare = bytes.fromhex("4889c1 4c89d0 4839c8")
     mask = power_mask(shift)
     # CQO fills RDX with sign bits. Selecting k of them gives the bias,
     # d-1 for a negative dividend and zero otherwise.
@@ -145,15 +150,18 @@ def prove_power_division(payload, x, divisor):
         bias += bytes.fromhex("48c1ea") + bytes([BITS - shift])
     bias += bytes.fromhex("4801d0")
     for unsigned in (False, True):
-        prefix = load if unsigned else load + bias
+        prefix1 = load1 if unsigned else load1 + bias
+        prefix2 = load2 if unsigned else load2 + bias
         # A shift by one uses the D1 opcode with no immediate byte.
         if shift == 1:
             quotient = bytes.fromhex("48d1e8" if unsigned else "48d1f8")
         else:
             quotient = bytes.fromhex("48c1e8" if unsigned else "48c1f8") + bytes([shift])
         remainder = mask if unsigned else mask + bytes.fromhex("4829d0")
-        code = prefix + quotient + save + prefix + remainder + compare
-        if payload.count(code) != 1:
+        cmp_opts = [compare]
+        if unsigned and shift <= 32:
+            cmp_opts.append(bytes.fromhex("89c1 4c89d0 4839c8"))
+        if sum(payload.count(prefix1 + quotient + save + prefix2 + remainder + c) for c in cmp_opts) != 1:
             raise AssertionError(f"unexpected shift code for {divisor}, unsigned={unsigned}")
 
     b = z.If(x < 0, divisor - 1, 0)
@@ -237,7 +245,7 @@ def prove_remainder_tests(compiler):
         inv = pow(d, -1, word)
         neg = (LIMIT + c) // d if c <= 0 else 0
         pos = (LIMIT - 1 - c) // d if c >= 0 else 0
-        code = bytes.fromhex("4c89c0")
+        code = bytes.fromhex("4889f8")
         if c:
             short = -128 <= c <= 127
             code += bytes.fromhex("4883e8" if short else "482d")
@@ -302,50 +310,47 @@ def guard_backends():
             "set.low >= set.high || set.high - set.low >= 63",
         ],
         "codegen.swt": [
-            # Integer-set membership: narrow extension, rebase subtract,
-            # mask load, hardware BT, then the full-offset unsigned range
-            # check that rejects every BT alias (see below).
-            "if ty.size < 8u32 { move_integer_word(inout a, inout x, RAX, RAX, ty.kind) }",
-            "if set.low != 0 { x64_sub_ri(inout a, inout x, RAX, to_i32(set.low)) }",
-            "x64_mov_ri64(inout a, inout x, RCX, set.mask) x64_bt_rr(inout a, inout x, RCX, RAX) x64_setcc(inout a, inout x, CC_B, RCX)",
-            "x64_cmp_ri(inout a, inout x, RAX, to_i32(set.high - set.low + 1)) x64_setcc(inout a, inout x, CC_B, RAX)",
-            "x64_movzx_r64_r8(inout a, inout x, RAX, RAX) x64_and_rr(inout a, inout x, RAX, RCX)",
+            # Integer-set membership (value and branch forms): narrow extension,
+            # rebase subtract, full-offset unsigned range check and hardware BT.
+            "if ty.size < 8u32 { move_integer_word(inout a, inout cg.x, RAX, RAX, ty.kind) }",
+            "if set.low != 0 { x64_sub_ri(inout a, inout cg.x, RAX, to_i32(set.low)) }",
+            "x64_mov_ri64(inout a, inout cg.x, RCX, set.mask) x64_bt_rr(inout a, inout cg.x, RCX, RAX) x64_setcc(inout a, inout cg.x, CC_B, RCX)",
+            "x64_cmp_ri(inout a, inout cg.x, RAX, to_i32(set.high - set.low + 1)) x64_setcc(inout a, inout cg.x, CC_B, RAX)",
+            "x64_movzx_r64_r8(inout a, inout cg.x, RAX, RAX) x64_and_rr(inout a, inout cg.x, RAX, RCX)",
             # Stepped ranges, constant-step tight form (rotated: entry guard + latch compare).
             "step_node.val >= 1u64 && step_node.val <= 1073741824u64",
             "let t_exit_cc = if t_inc { if is_signed { CC_G } else { CC_A } } else if is_signed { CC_GE } else { CC_AE }",
             "let t_ovf_cc = if is_signed { CC_O } else { CC_B }",
-            "x64_add_ri(inout a, inout x, opt_reg_x64(for_rslot), to_i32(step_lit)) x64_jcc(inout a, inout x, t_ovf_cc, t_done) t_end_hot.compare(inout a, inout x, opt_reg_x64(for_rslot)) x64_jcc(inout a, inout x, t_exit_cc ^ 1u32, t_cond)",
-            "x64_add_ri(inout a, inout x, RAX, to_i32(step_lit)) x64_jcc(inout a, inout x, t_ovf_cc, t_done) x64_mov_mr64(inout a, inout x, RBP, cur_slot, RAX) t_end_hot.compare(inout a, inout x, RAX) x64_jcc(inout a, inout x, t_exit_cc ^ 1u32, t_cond)",
+            "x64_add_ri(inout a, inout cg.x, opt_reg_x64(for_rslot), to_i32(step_lit)) x64_jcc(inout a, inout cg.x, t_ovf_cc, t_done) t_end_hot.compare(inout a, inout cg.x, opt_reg_x64(for_rslot)) x64_jcc(inout a, inout cg.x, t_exit_cc ^ 1u32, t_cond)",
+            "x64_add_ri(inout a, inout cg.x, RAX, to_i32(step_lit)) x64_jcc(inout a, inout cg.x, t_ovf_cc, t_done) x64_mov_mr64(inout a, inout cg.x, RBP, cur_slot, RAX) t_end_hot.compare(inout a, inout cg.x, RAX) x64_jcc(inout a, inout cg.x, t_exit_cc ^ 1u32, t_cond)",
             # Stepped ranges, generic remaining-span form.
-            "x64_mov_mr64(inout a, inout x, RBP, step_slot, RAX) x64_cmp_ri(inout a, inout x, RAX, 0i32)",
+            "x64_mov_mr64(inout a, inout cg.x, RBP, step_slot, RAX) x64_cmp_ri(inout a, inout cg.x, RAX, 0i32)",
             "emit_jcc_panic_kind(inout a, inout cg, CC_LE, PANIC_GENERIC)",
             "emit_jcc_panic_kind(inout a, inout cg, CC_E, PANIC_GENERIC)",
             "let s_exit_cc = if s_inc { if is_signed { CC_G } else { CC_A } } else if is_signed { CC_GE } else { CC_AE }",
-            "if s_inc { endpoint.compare(inout a, inout x, cur_reg) x64_jcc(inout a, inout x, CC_E, s_done) }",
-            "endpoint.load(inout a, inout x, scr_diff) x64_sub_rr(inout a, inout x, scr_diff, cur_reg) x64_mov_rm64(inout a, inout x, scr_step, RBP, step_slot) x64_cmp_rr(inout a, inout x, scr_step, scr_diff)",
+            "if s_inc { endpoint.compare(inout a, inout cg.x, cur_reg) x64_jcc(inout a, inout cg.x, CC_E, s_done) }",
+            "endpoint.load(inout a, inout cg.x, scr_diff) x64_sub_rr(inout a, inout cg.x, scr_diff, cur_reg) x64_mov_rm64(inout a, inout cg.x, scr_step, RBP, step_slot) x64_cmp_rr(inout a, inout cg.x, scr_step, scr_diff)",
             "let s_over_cc = if s_inc { CC_A } else { CC_AE }",
-            "x64_add_rr(inout a, inout x, cur_reg, scr_step)",
+            "x64_add_rr(inout a, inout cg.x, cur_reg, scr_step)",
         ],
         "codegen_a64.swt": [
-            # Integer-set membership (LSRV/AND) and bounded remainder:
+            # Integer-set membership (LSRV/AND or LSRV/TST) and bounded remainder:
             # one subtraction, rounded reciprocal, unsigned fallback, plus
             # the shared unsigned constant-division remainder spelling.
             "if ty.size < 8u32 { a64_extend_word(inout a, inout x, ty.kind) }",
-            "if set.low > 0 && set.low < 4096 { a64_sub_imm(inout a, inout x, X0, X0, to_u32(set.low)) } else if set.low < 0 && set.low > -4096 { a64_add_imm(inout a, inout x, X0, X0, to_u32(-set.low)) } else if set.low != 0 { a64_mov_imm64(inout a, inout x, X9, to_u64(set.low)) a64_sub_rr(inout a, inout x, X0, X0, X9) }",
-            "a64_cmp_imm(inout a, inout x, X0, to_u32(set.high - set.low + 1)) a64_cset(inout a, inout x, X10, A64_CC) a64_mov_imm64(inout a, inout x, X9, set.mask) a64_lsrv(inout a, inout x, X9, X9, X0) a64_and_rr(inout a, inout x, X0, X9, X10)",
-            "if high < d * 2u64 { a64_mov_imm64(inout a, inout cg.x, X10, d) a64_subs_rr(inout a, inout cg.x, X9, X0, X10) a64_csel(inout a, inout cg.x, X0, X9, X0, A64_CS) } else if high <= 0xffffffffffffffffu64 / d {",
-            "a64_mov_imm64(inout a, inout cg.x, X9, 0xffffffffffffffffu64 / d + 1u64) a64_umulh(inout a, inout cg.x, X9, X0, X9) a64_mov_imm64(inout a, inout cg.x, X10, d) a64_msub(inout a, inout cg.x, X0, X9, X10, X0) } else { var div = plan div.unsigned = true a64_emit_constant_div(inout a, inout cg, X0, div, true) }",
-            "if plan.halve_input { a64_lsr_imm(inout a, inout x, X9, reg, 1u32) a64_umulh(inout a, inout x, X10, X9, X10) } else { a64_umulh(inout a, inout x, X10, reg, X10) }",
-            "if plan.average { a64_sub_rr(inout a, inout x, X11, reg, X10) a64_lsr_imm(inout a, inout x, X11, X11, 1u32) a64_add_rr(inout a, inout x, X10, X10, X11) }",
-            "a64_lsr_imm(inout a, inout x, quotient, X10, to_u32(plan.shift))",
+            "if low > 0 && low < 4096 { a64_sub_imm(inout a, inout x, X10, val_reg, to_u32(low)) idx_reg = X10 } else if low < 0 && low > -4096 { a64_add_imm(inout a, inout x, X10, val_reg, to_u32(-low)) idx_reg = X10 } else if low != 0 { a64_mov_imm64(inout a, inout x, X10, to_u64(low)) a64_sub_rr(inout a, inout x, X10, val_reg, X10) idx_reg = X10 }",
+            "a64_cmp_imm(inout a, inout x, idx_reg, to_u32(high - low + 1)) a64_cset(inout a, inout x, X11, A64_CC) a64_mov_imm64(inout a, inout x, X9, mask) a64_lsrv(inout a, inout x, X9, X9, idx_reg)",
+            "if high < d * 2u64 { if d < 4096u64 { a64_subs_imm(inout a, inout cg.x, X9, src, to_u32(d)) } else { a64_mov_imm64(inout a, inout cg.x, X10, d) a64_subs_rr(inout a, inout cg.x, X9, src, X10) } a64_csel(inout a, inout cg.x, dst, X9, src, A64_CS) } else if high <= 0xffffffffffffffffu64 / d {",
+            "a64_mov_imm64(inout a, inout cg.x, X9, 0xffffffffffffffffu64 / d + 1u64) a64_umulh(inout a, inout cg.x, X9, src, X9) a64_mov_imm64(inout a, inout cg.x, X10, d) a64_msub(inout a, inout cg.x, dst, X9, X10, src) } else {",
+            "if halve_input { a64_lsr_imm(inout a, inout x, X9, reg, 1u32) a64_umulh(inout a, inout x, X10, X9, X10) } else { a64_umulh(inout a, inout x, X10, reg, X10) }",
+            "if average { a64_sub_rr(inout a, inout x, X11, reg, X10) a64_lsr_imm(inout a, inout x, X11, X11, 1u32) a64_add_rr(inout a, inout x, X10, X10, X11) }",
+            "a64_lsr_imm(inout a, inout x, quotient, X10, shift)",
             "a64_mov_imm64(inout a, inout x, X11, d) a64_msub(inout a, inout x, reg, X10, X11, reg)",
             "a64_cmp_imm(inout a, inout cg.x, X9, 0u32) a64_emit_bcond_panic_kind(inout a, inout cg, A64_LE, PANIC_GENERIC)",
             "a64_emit_cbz_panic_kind(inout a, inout cg, X9, PANIC_GENERIC)",
             "let s_exit_cc = if s_inc { if is_signed { A64_GT } else { A64_HI } } else if is_signed { A64_GE } else { A64_CS }",
-            "a64_cmp_rr(inout a, inout x, s_idx, X10) a64_bcond(inout a, inout x, A64_EQ, s_done)",
-            "a64_sub_rr(inout a, inout x, X10, X10, s_idx) a64_ldr64(inout a, inout x, X11, X29, step_slot) a64_cmp_rr(inout a, inout x, X11, X10)",
-            "let s_over_cc = if s_inc { A64_HI } else { A64_CS }",
-            "a64_add_rr(inout a, inout x, s_idx, s_idx, X11)",
+            "a64_cmp_imm(inout a, inout x, X10, to_u32(step_const)) if s_in_reg { let s_cont_cc = if s_inc { A64_CS } else { A64_HI } a64_add_imm(inout a, inout x, s_idx, s_idx, to_u32(step_const)) a64_bcond(inout a, inout x, s_cont_cc, s_body) }",
+            "a64_cmp_rr(inout a, inout x, X11, X10) if s_in_reg { let s_cont_cc2 = if s_inc { A64_LS } else { A64_CC } a64_add_rr(inout a, inout x, s_idx, s_idx, X11) a64_bcond(inout a, inout x, s_cont_cc2, s_body) } else { let s_over_cc = if s_inc { A64_HI } else { A64_CS } a64_bcond(inout a, inout x, s_over_cc, s_done) a64_add_rr(inout a, inout x, s_idx, s_idx, X11)",
         ],
         "codegen_wasm.swt": [
             "let exit_op = if (rg.flags & 1u32) != 0u32 { if is_signed { OP_I64_GT_S } else { OP_I64_GT_U } } else { if is_signed { OP_I64_GE_S } else { OP_I64_GE_U } }",
@@ -423,10 +428,10 @@ def prove_magnitude(compiler):
     src.append("}")
     source = "\n".join(src) + "\n"
 
-    # mov r8,rdi; mov rax,r8; mov rcx,rax; neg rax; cmovs rax,rcx.
+    # mov r8,rdi; mov rax,rdi; mov rcx,rdi; neg rax; cmovs rax,rcx.
     # Both encodings of JO must skip the normal leave/ret and land on call.
     x64 = build_payload(compiler, source)
-    head = bytes.fromhex("4989f8 4c89c0 4889c1 48f7d8 480f48c1")
+    head = bytes.fromhex("4989f8 4889f8 4889f9 48f7d8 480f48c1")
     matches = list(re.finditer(re.escape(head), x64))
     assert len(matches) == len(forms), len(matches)
     for m in matches:
@@ -439,10 +444,10 @@ def prove_magnitude(compiler):
         trap = end + int.from_bytes(x64[disp:end], "little", signed=True)
         assert x64[end:trap] == b"\xc9\xc3" and x64[trap] == 0xe8, hex(branch)
 
-    # mov x19,x0; mov x0,x19; subs x9,xzr,x0; csel x0,x9,x0,gt.
+    # mov x19,x0; subs x9,xzr,x0; csel x0,x9,x0,gt.
     # B.VS must skip the fall-through epilogue and land on BL.
     arm = build_payload(compiler, source, target="aarch64-linux")
-    head = bytes.fromhex("f30300aa e00313aa e90300eb 20c1809a")
+    head = bytes.fromhex("f30300aa e90300eb 20c1809a")
     matches = list(re.finditer(re.escape(head), arm))
     assert len(matches) == len(forms), len(matches)
     for m in matches:
@@ -795,16 +800,19 @@ def intset_program(cases):
     return "\n".join(lines) + "\n"
 
 
-# The (?<!\x4c) guard stops the U32/Char `mov eax,eax` (89 c0) alternative
-# from matching the tail of the preceding `mov rax,r8` (4c 89 c0) load in
-# 64-bit cases, where no extension instruction is emitted at all.
+# Narrow extension prefixes before the rebase subtract in branch-context
+# `emit_int_set_jcc`: signed narrows emit explicit movsx; unsigned narrows
+# (u8/u16/u32/char) zero-extend at parameter entry (`movzx r8d,dil/di` or
+# `mov r8d,edi`) and copy via `mov eax,r8d` (44 89 c0), which zero-extends
+# into 64-bit RAX.
 INTSET_PATTERN = re.compile(
-    rb"(?:(?P<p_i8>\x48\x0f\xbe\xc0)|(?P<p_u8>\x0f\xb6\xc0)|(?P<p_i16>\x48\x0f\xbf\xc0)"
-    rb"|(?P<p_u16>\x0f\xb7\xc0)|(?P<p_i32>\x48\x63\xc0)|(?P<p_w32>(?<!\x4c)\x89\xc0))?"
+    rb"(?:(?P<p_i8>\x48\x0f\xbe\xc0)|(?P<p_u8>\x44\x0f\xb6\xc7\x44\x89\xc0)"
+    rb"|(?P<p_i16>\x48\x0f\xbf\xc0)|(?P<p_u16>\x44\x0f\xb7\xc7\x44\x89\xc0)"
+    rb"|(?P<p_i32>\x48\x63\xc0)|(?P<p_w32>\x41\x89\xf8\x44\x89\xc0))?"
     rb"(?:\x48\x83\xe8(?P<low8>.)|\x48\x2d(?P<low32>.{4}))?"
+    rb"\x48\x83\xf8(?P<bound>.)\x73."
     rb"(?:\xb9(?P<mask32>.{4})|\x48\xb9(?P<mask64>.{8}))"
-    rb"\x48\x0f\xa3\xc1\x0f\x92\xc1\x48\x83\xf8(?P<bound>.)"
-    rb"\x0f\x92\xc0\x0f\xb6\xc0\x48\x21\xc8", re.DOTALL)
+    rb"\x48\x0f\xa3\xc1\x73.", re.DOTALL)
 INTSET_PREFIX_GROUPS = {"p_i8": INTSET_PREFIX["i8"], "p_u8": INTSET_PREFIX["u8"],
                         "p_i16": INTSET_PREFIX["i16"], "p_u16": INTSET_PREFIX["u16"],
                         "p_i32": INTSET_PREFIX["i32"], "p_w32": INTSET_PREFIX["u32"]}
@@ -997,10 +1005,10 @@ def prove_rebase():
 
 A64_MASK64 = (1 << BITS) - 1
 
-# a64_extend_word spellings for size < 8 (sxtb/uxtb/sxth/uxth/sxtw, and
-# mov w0,w0 zero-extension shared by U32 and Char).
-A64_EXTEND_WORDS = {0x93401C00: "i8", 0x53001C00: "u8", 0x93403C00: "i16",
-                    0x53003C00: "u16", 0x93407C00: "i32", 0x2A0003E0: "u32"}
+# Parameter-entry extension words into X19 (sxtb/uxtb/sxth/uxth/sxtw, and
+# mov w19,w0 zero-extension shared by U32 and Char).
+A64_EXTEND_WORDS = {0x93401C13: "i8", 0x53001C13: "u8", 0x93403C13: "i16",
+                    0x53003C13: "u16", 0x93407C13: "i32", 0x2A0003F3: "u32"}
 
 
 def _a64_word(payload, off):
@@ -1019,11 +1027,40 @@ def _a64_mov_wide(w):
     return (w >> 29) & 3, (w >> 21) & 3, (w >> 5) & 0xFFFF, w & 31, (w >> 31) & 1
 
 
+def _a64_orr_bitmask(w, rd):
+    """Decode `ORR Xd, XZR, #imm` (single-instruction logical bitmask immediate)."""
+    if w is None or (w & 0xFF8003E0) != 0xB20003E0 or (w & 31) != rd:
+        return None
+    n, immr, imms = (w >> 22) & 1, (w >> 16) & 0x3F, (w >> 10) & 0x3F
+    if n:
+        esize, s = 64, imms
+    else:
+        for size in (32, 16, 8, 4, 2):
+            if (imms & size) == 0:
+                esize, s = size, imms & (size - 1)
+                break
+        else:
+            return None
+    ones = s + 1
+    if ones >= esize:
+        return None
+    elem = (1 << ones) - 1
+    r = immr & (esize - 1)
+    rot = ((elem >> r) | (elem << (esize - r))) & ((1 << esize) - 1)
+    val = 0
+    for shift in range(0, 64, esize):
+        val |= rot << shift
+    return val & A64_MASK64
+
+
 def _a64_parse_imm64(payload, off, rd):
     """Reconstruct a64_mov_imm64(rd, val) at off; return (val, next) or None."""
     w = _a64_word(payload, off)
     if w is None:
         return None
+    bm = _a64_orr_bitmask(w, rd)
+    if bm is not None:
+        return bm, off + 4
     first = _a64_mov_wide(w)
     if first is None or first[3] != rd or first[0] == 3:  # first lane MOVZ/MOVN
         return None
@@ -1075,50 +1112,50 @@ def _a64_lsr_imm(w):
 
 
 def _a64_parse_intset_at(payload, off):
-    """Parse a64_emit_int_set value sequence; return (extend, low, bound,
-    mask, next_off) or None. Pinned registers x0/x9/x10."""
+    """Parse a64_try_branch_int_set sequence (val in X19, idx in X10 or X19,
+    bound flag in X11, mask in X9, terminated by TST X9, X11; B.EQ)."""
     p = off
     extend = A64_EXTEND_WORDS.get(_a64_word(payload, p))
     if extend is not None:
         p += 4
     w = _a64_word(payload, p)
-    low = 0
+    low, idx_reg = 0, 10
     sub, add = _a64_imm12(w, 0xD1000000), _a64_imm12(w, 0x91000000)
     cmp0 = _a64_imm12(w, 0xF1000000)
-    if sub is not None and sub[1:] == (0, 0) and sub[0] != 0:
+    if sub is not None and sub[1:] == (19, 10) and sub[0] != 0:
         low, p = sub[0], p + 4
-    elif add is not None and add[1:] == (0, 0) and add[0] != 0:
+    elif add is not None and add[1:] == (19, 10) and add[0] != 0:
         low, p = -add[0], p + 4
-    elif cmp0 is not None and cmp0[1:] == (0, 31):
-        pass  # low == 0: cmp below doubles as the bound compare; no offset
+    elif cmp0 is not None and cmp0[1:] == (19, 31):
+        idx_reg = 19  # low == 0: cmp directly on X19
     else:
-        imm = _a64_parse_imm64(payload, p, 9)
+        imm = _a64_parse_imm64(payload, p, 10)
         if imm is None:
             return None
         val, p = imm
         low = val - (1 << BITS) if val >= (1 << (BITS - 1)) else val
-        if _a64_shifted_rr(_a64_word(payload, p), 0xCB000000) != (9, 0, 0):
+        if _a64_shifted_rr(_a64_word(payload, p), 0xCB000000) != (10, 19, 10):
             return None
         if -4096 < low < 4096:
             return None  # emitter uses the imm12 form in this range; pin it
         p += 4
     cmp_ = _a64_imm12(_a64_word(payload, p), 0xF1000000)
-    if cmp_ is None or cmp_[1:] != (0, 31) or not 2 <= cmp_[0] <= 63:
+    if cmp_ is None or cmp_[1:] != (idx_reg, 31) or not 2 <= cmp_[0] <= 63:
         return None
     bound, p = cmp_[0], p + 4
     w = _a64_word(payload, p)
-    if w is None or (w & 0xFFFF0FE0) != 0x9A9F07E0 or (w & 31) != 10:
+    if w is None or (w & 0xFFFF0FE0) != 0x9A9F07E0 or (w & 31) != 11:
         return None
-    if (((w >> 12) & 15) ^ 1) != 3:  # cset x10, lo (inverted condition field)
+    if (((w >> 12) & 15) ^ 1) != 3:  # cset x11, lo (inverted condition field)
         return None
     imm = _a64_parse_imm64(payload, p + 4, 9)
     if imm is None:
         return None
     mask, p = imm
-    if _a64_shifted_rr(_a64_word(payload, p), 0x9AC02400) != (0, 9, 9):
-        return None  # lsrv x9, x9, x0
-    if _a64_shifted_rr(_a64_word(payload, p + 4), 0x8A000000) != (10, 9, 0):
-        return None  # and x0, x9, x10
+    if _a64_shifted_rr(_a64_word(payload, p), 0x9AC02400) != (idx_reg, 9, 9):
+        return None  # lsrv x9, x9, idx_reg
+    if _a64_shifted_rr(_a64_word(payload, p + 4), 0xEA000000) != (11, 9, 31):
+        return None  # tst x9, x11
     return extend, low, bound, mask, p + 8
 
 
@@ -1308,28 +1345,42 @@ def _a64_constant_plan(d, wide):
 
 
 def _a64_parse_bounded_at(payload, off):
-    """Forms A/B of a64_bounded_remainder: ("A", d, None, next) or
-    ("B", d, recip, next), else None."""
+    """Forms A/B of a64_bounded_remainder_src_dst: ("A", d, None, next) or
+    ("B", d, recip, next), else None. Supports both immediate subs (d < 4096)
+    and register subs, as well as direct GPR src/dst operands."""
+    # Form A (imm12): subs x9, src, #d; csel dst, x9, src, hs
+    subi = _a64_imm12(_a64_word(payload, off), 0xF1000000)
+    if subi is not None and subi[2] == 9 and subi[0] != 0:
+        d, src = subi[0], subi[1]
+        w = _a64_word(payload, off + 4)
+        if (w is not None and (w & 0xFFE00C00) == 0x9A800000
+                and ((w >> 16) & 31, (w >> 12) & 15, (w >> 5) & 31) == (src, 2, 9)):
+            return "A", d, None, off + 8
+    # Form A (reg): mov x10, #d; subs x9, src, x10; csel dst, x9, src, hs
     imm = _a64_parse_imm64(payload, off, 10)
     if imm is not None:
         d, p = imm
-        if _a64_shifted_rr(_a64_word(payload, p), 0xEB000000) == (10, 0, 9):
+        subr = _a64_shifted_rr(_a64_word(payload, p), 0xEB000000)
+        if subr is not None and subr[0] == 10 and subr[2] == 9:
+            src = subr[1]
             w = _a64_word(payload, p + 4)
             if (w is not None and (w & 0xFFE00C00) == 0x9A800000
-                    and ((w >> 16) & 31, (w >> 12) & 15, (w >> 5) & 31, w & 31) == (0, 2, 9, 0)):
+                    and ((w >> 16) & 31, (w >> 12) & 15, (w >> 5) & 31) == (src, 2, 9)):
                 return "A", d, None, p + 8
+    # Form B: mov x9, #recip; umulh x9, src, x9; mov x10, #d; msub dst, x9, x10, src
     imm = _a64_parse_imm64(payload, off, 9)
     if imm is not None:
         recip, p = imm
-        if _a64_shifted_rr(_a64_word(payload, p), 0x9BC07C00) == (9, 0, 9):
+        um = _a64_shifted_rr(_a64_word(payload, p), 0x9BC07C00)
+        if um is not None and um[0] == 9 and um[2] == 9:
+            src = um[1]
             imm2 = _a64_parse_imm64(payload, p + 4, 10)
             if imm2 is not None:
                 d, p2 = imm2
                 w = _a64_word(payload, p2)
                 if w is not None and (w & 0xFFE08000) == 0x9B008000:
-                    rm, ra = (w >> 16) & 31, (w >> 10) & 31
-                    rn, rd = (w >> 5) & 31, w & 31
-                    if (rm, ra, rn, rd) == (10, 0, 9, 0):
+                    rm, ra, rn = (w >> 16) & 31, (w >> 10) & 31, (w >> 5) & 31
+                    if (rm, ra, rn) == (10, src, 9):
                         return "B", d, recip, p2 + 4
     return None
 

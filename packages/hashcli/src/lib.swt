@@ -1,7 +1,7 @@
 module hashcli
-use hashcli.sha256 (digest, digest_file)
+use hashcli.sha256 (STREAM_BUF_SIZE, digest_file, digest_path_adaptive, digest_path_with_buf, digest_with_buf)
 use std.env (args)
-use std.io (BufReader, BufWriter, eprintln, println)
+use std.io (BufReader, BufWriter, StackBufWriter, eprintln, println)
 use std.proc (exit)
 use std.fs (metadata)
 use std.pqc (Blake3Hasher, bytes_to_hex, blake3_file_mapped)
@@ -82,33 +82,59 @@ fn mapped_blake(path: String, threads: USize) io -> Option[String] {
   }
 }
 
-fn checksum(path: String, blake: Bool, threads: USize) io fails IoError -> String {
+/* Minimum regular-file size for zero-copy mmap hashing. Below this
+   threshold, streaming into a reusable L2-sized buffer avoids per-file
+   mmap/madvise/munmap syscalls, page-fault setup, and multi-threaded
+   mmap_lock contention. */
+const MMAP_MIN_SERIAL: U64 = 262144u64
+const MMAP_MIN_PARALLEL: U64 = 1048576u64
+
+fn checksum_with_buf(path: String, blake: Bool, threads: USize, mmap_min: U64, batch: Bool, inout buf: Bytes) io fails IoError -> String {
   if !supported(path) { fail IoError(code: 22, message: "unsupported path") }
-  if path != "-" {
-    if blake {
-      match mapped_blake(path, threads) {
-        .some(h) { return h }
-        .none {}
-      }
-    } else {
-      match digest_file(path) {
-        .some(h) { return h }
-        .none {}
-      }
-    }
+  if !blake && batch && path != "-" {
+    return digest_path_adaptive(path, mmap_min, inout buf)?
   }
-  if blake && threads > 1usize && path != "-" {
+  if path != "-" {
+    var try_mmap = false
+    var large_blake_size = 0u64
     match metadata(path) {
       .ok(m) {
-        if (m.mode & 61440u32) == 32768u32 && m.size >= 1048576u64 {
-          return hash_file_blake(path, to_usize(m.size), threads)?
+        if (m.mode & 61440u32) == 32768u32 {
+          if m.size >= mmap_min {
+            try_mmap = true
+          }
+          if blake && threads > 1usize && m.size >= 1048576u64 {
+            large_blake_size = m.size
+          }
         }
       }
       .err(_) {}
     }
+    if try_mmap {
+      if blake {
+        match mapped_blake(path, threads) {
+          .some(h) { return h }
+          .none {}
+        }
+      } else {
+        match digest_file(path) {
+          .some(h) { return h }
+          .none {}
+        }
+      }
+    }
+    if large_blake_size > 0u64 {
+      return hash_file_blake(path, to_usize(large_blake_size), threads)?
+    }
+    if !blake {
+      return digest_path_with_buf(path, inout buf)?
+    }
+  } else if !blake {
+    var input = BufReader.new(0)
+    return digest_with_buf(inout input, inout buf)?
   }
   var input = if path == "-" { BufReader.new(0) } else { BufReader.open(path)? }
-  let result = hash_stream(inout input, blake, threads)
+  let result = hash_stream_blake_with_buf(inout input, threads, inout buf)
   input.close()
   result?
 }
@@ -135,19 +161,26 @@ fn hash_file_blake(path: String, size: USize, threads: USize) io fails IoError -
   bytes_to_hex(state.finalize())
 }
 
-fn hash_stream(inout input: BufReader, blake: Bool, threads: USize) io fails IoError -> String {
-  if !blake { return digest(inout input)? }
+fn hash_stream_blake_with_buf(inout input: BufReader, threads: USize, inout buf: Bytes) io fails IoError -> String {
   var state = Blake3Hasher.new()
-  let cap: USize = if threads > 1usize { 8388608usize } else { 262144usize }
-  var buf = zeroed_bytes(cap)
+  if threads > 1usize {
+    var pbuf = zeroed_bytes(8388608usize)
+    loop {
+      let n = (inout input).read_into(inout pbuf)?
+      if n == 0usize { break }
+      if n > 131072usize {
+        (inout state).update_prefix_parallel(pbuf, n, threads)
+      } else {
+        (inout state).update_prefix(pbuf, n)
+      }
+    }
+    return bytes_to_hex(state.finalize())
+  }
+  if buf.is_empty() { buf = zeroed_bytes(STREAM_BUF_SIZE) }
   loop {
     let n = (inout input).read_into(inout buf)?
     if n == 0usize { break }
-    if threads > 1usize && n > 131072usize {
-      (inout state).update_prefix_parallel(buf, n, threads)
-    } else {
-      (inout state).update_prefix(buf, n)
-    }
+    (inout state).update_prefix(buf, n)
   }
   bytes_to_hex(state.finalize())
 }
@@ -165,7 +198,7 @@ fn valid(line: String) -> Bool {
   true
 }
 
-fn verify(inout input: BufReader, file: String, blake: Bool, quiet: Bool, threads: USize, inout out: BufWriter) io fails IoError -> Bool {
+fn verify(inout input: BufReader, file: String, blake: Bool, quiet: Bool, threads: USize, inout out: BufWriter, inout sha_buf: Bytes) io fails IoError -> Bool {
   var seen = false
   var ok = true
   loop {
@@ -195,7 +228,7 @@ fn verify(inout input: BufReader, file: String, blake: Bool, quiet: Bool, thread
       continue
     }
     seen = true
-    match checksum(path, blake, threads) {
+    match checksum_with_buf(path, blake, threads, MMAP_MIN_SERIAL, true, inout sha_buf) {
       .ok(actual) {
         if actual != body.slice(0usize, 64usize).to_lower() {
           (inout out).write_line(path + ": FAILED")?
@@ -215,15 +248,34 @@ fn verify(inout input: BufReader, file: String, blake: Bool, quiet: Bool, thread
   seen && ok
 }
 
-fn format_line(file: String, hash: String) -> String {
+fn write_record(inout out: BufWriter, ref file: String, ref hash: String) io fails IoError -> Unit {
   if needs_escape(file) {
-    return "\\" + hash + "  " + escape_name(file)
+    (inout out).write("\\")?
+    (inout out).write(hash)?
+    (inout out).write("  ")?
+    (inout out).write_line(escape_name(file))?
+  } else {
+    (inout out).write(hash)?
+    (inout out).write("  ")?
+    (inout out).write_line(file)?
   }
-  hash + "  " + file
+}
+
+fn write_record_stack(inout out: StackBufWriter, ref file: String, ref hash: String) io fails IoError -> Unit {
+  if needs_escape(file) {
+    (inout out).write("\\")?
+    (inout out).write(hash)?
+    (inout out).write("  ")?
+    (inout out).write_line(escape_name(file))?
+  } else {
+    (inout out).write(hash)?
+    (inout out).write("  ")?
+    (inout out).write_line(file)?
+  }
 }
 
 struct BatchItem {
-  line: Option[String]
+  hash: Option[String]
   err: Option[String]
 }
 
@@ -238,8 +290,10 @@ fn hash_batch(ref paths: List[String], blake: Bool, threads: USize, name: String
   if lanes < 1usize { lanes = 1usize }
   let total = paths.len()
   let run_paths = paths
+  let mmap_min = if lanes > 1usize { MMAP_MIN_PARALLEL } else { MMAP_MIN_SERIAL }
   let lanes_out = parallel_collect(lanes, fn(lane: USize) io -> List[BatchItem] {
     var items: List[BatchItem] = List.empty()
+    var buf: Bytes = Bytes.empty()
     let start = lane * total / lanes
     let end = (lane + 1usize) * total / lanes
     var i = start
@@ -260,24 +314,25 @@ fn hash_batch(ref paths: List[String], blake: Bool, threads: USize, name: String
           .err(_) {}
         }
       }
-      match checksum(p, blake, inner) {
-        .ok(h) { items.push(BatchItem(line: Option.some(format_line(p, h)), err: Option.none)) }
-        .err(e) { items.push(BatchItem(line: Option.none, err: Option.some(name + ": " + p + ": " + e.message))) }
+      match checksum_with_buf(p, blake, inner, mmap_min, true, inout buf) {
+        .ok(h) { items.push(BatchItem(hash: Option.some(h), err: Option.none)) }
+        .err(e) { items.push(BatchItem(hash: Option.none, err: Option.some(name + ": " + p + ": " + e.message))) }
       }
       i += 1usize
     }
     items
   })
-  var out = BufWriter.new(1)
+  var out = BufWriter.with_capacity(1, 65536usize)
   var failed = false
+  var idx = 0usize
   var li = 0usize
   while li < lanes_out.len() {
-    var items = lanes_out[li]
+    let items = lanes_out[li]
     var i = 0usize
     while i < items.len() {
-      match items[i].line {
-        .some(text) {
-          match out.write_line(text) {
+      match items[i].hash {
+        .some(h) {
+          match write_record(inout out, paths[idx], h) {
             .ok(_) {}
             .err(_) { failed = true }
           }
@@ -286,11 +341,13 @@ fn hash_batch(ref paths: List[String], blake: Bool, threads: USize, name: String
       }
       match items[i].err {
         .some(msg) {
+          let _ = out.flush()
           eprintln(msg)
           failed = true
         }
         .none {}
       }
+      idx += 1usize
       i += 1usize
     }
     li += 1usize
@@ -302,18 +359,15 @@ fn hash_batch(ref paths: List[String], blake: Bool, threads: USize, name: String
   failed
 }
 
-fn process(file: String, blake: Bool, check: Bool, quiet: Bool, threads: USize) io fails IoError -> Bool {
-  var out = BufWriter.new(1)
+fn process(file: String, blake: Bool, check: Bool, quiet: Bool, threads: USize, inout out: BufWriter, inout sha_buf: Bytes) io fails IoError -> Bool {
   if check {
     var input = if file == "-" { BufReader.new(0) } else { BufReader.open(file)? }
-    let result = verify(inout input, file, blake, quiet, threads, inout out)
+    let result = verify(inout input, file, blake, quiet, threads, inout out, inout sha_buf)
     input.close()
-    out.flush()?
     return result?
   }
-  let hash = checksum(file, blake, threads)?
-  out.write_line(format_line(file, hash))?
-  out.flush()?
+  let hash = checksum_with_buf(file, blake, threads, MMAP_MIN_SERIAL, true, inout sha_buf)?
+  write_record(inout out, file, hash)?
   true
 }
 
@@ -340,7 +394,7 @@ pub fn run(name: String, blake: Bool) io {
   var flags = true
   var check = false
   var quiet = false
-  var threads: USize = default_threads()
+  var threads: USize = 0usize
   var i: USize = 1usize
   while i < argv.len() {
     let arg = argv[i]
@@ -402,17 +456,51 @@ pub fn run(name: String, blake: Bool) io {
   var failed = false
   var has_stdin = false
   for p in paths { if p == "-" { has_stdin = true } }
+  if threads == 0usize {
+    threads = if blake || (!check && paths.len() > 1usize && !has_stdin) { default_threads() } else { 1usize }
+  }
   if !check && threads > 1usize && paths.len() > 1usize && !has_stdin {
     failed = hash_batch(ref paths, blake, threads, name)
+  } else if !check && paths.len() == 1usize {
+    var out = StackBufWriter.new(1)
+    var buf: Bytes = Bytes.empty()
+    let path = paths[0usize]
+    match checksum_with_buf(path, blake, threads, MMAP_MIN_SERIAL, false, inout buf) {
+      .ok(hash) {
+        match write_record_stack(inout out, path, hash) {
+          .ok(_) {}
+          .err(e) {
+            eprintln(name + ": " + path + ": " + e.message)
+            failed = true
+          }
+        }
+      }
+      .err(e) {
+        eprintln(name + ": " + path + ": " + e.message)
+        failed = true
+      }
+    }
+    match out.flush() {
+      .ok(_) {}
+      .err(_) { failed = true }
+    }
   } else {
+    let out_cap = if paths.len() > 1usize || check { 65536usize } else { 4096usize }
+    var out = BufWriter.with_capacity(1, out_cap)
+    var buf: Bytes = Bytes.empty()
     for path in paths {
-      match process(path, blake, check, quiet, threads) {
+      match process(path, blake, check, quiet, threads, inout out, inout buf) {
         .ok(ok) { if !ok { failed = true } }
         .err(e) {
+          let _ = out.flush()
           eprintln(name + ": " + path + ": " + e.message)
           failed = true
         }
       }
+    }
+    match out.flush() {
+      .ok(_) {}
+      .err(_) { failed = true }
     }
   }
   if failed { exit(1) }

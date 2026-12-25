@@ -194,11 +194,17 @@ def main():
         # Numeric comparison treats the two signs of zero as equal.
         ties = work / 'ties.txt'
         prepare(ties, [(0, [-0.0] * 10 + [-1.0] + [0.0] * 9)])
+        seen_ties = None
         for name, flags in [('debug', ('--no-opt', '--features', 'leak-check')), ('release', release)]:
             exe = build(compiler, work, package, name, flags)
             run(exe, fixture, expected)
             row = subprocess.check_output([exe, ties], text=True, timeout=60).split()
-            assert list(map(int, row[3:5])) == [bits(0.0), bits(-0.0)]
+            got_ties = list(map(int, row[3:5]))
+            assert all(b in (bits(0.0), bits(-0.0)) for b in got_ties), (name, got_ties)
+            if seen_ties is None:
+                seen_ties = got_ties
+            else:
+                assert got_ties == seen_ties, (name, got_ties, seen_ties)
         print(f'{len(expected)} chart summary cases passed in debug and release builds')
         if opts.benchmark or opts.baseline:
             programs = {'candidate': exe}

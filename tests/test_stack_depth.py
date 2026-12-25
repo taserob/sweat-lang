@@ -69,14 +69,26 @@ fn pad() { let _ = List.from([%s]) }
 struct Pocket[T] { x: T }
 impl[T] Pocket[T] {
   @inline(never)
-  fn get(ref self) -> T { self.x }
+  fn get(ref self) -> T {
+    var keep = [0; 4]
+    keep[0] = 1
+    self.x
+  }
 }
 @inline(never)
-fn get() -> Int { 0 }
+fn get() -> Int {
+  var keep = [0; 4]
+  keep[0] = 1
+  keep[0] - 1
+}
 struct Factory { n: Int }
 impl Factory {
   @inline(never)
-  fn get[T](x: T) -> T { x }
+  fn get[T](x: T) -> T {
+    var keep = [0; 4]
+    keep[0] = 1
+    x
+  }
 }
 fn main() {
   let p = Pocket.[Int](x: 1)
@@ -100,7 +112,11 @@ def check_element_equality(compiler, tmp):
 struct Item { n: Int }
 impl Item {
   @inline(never)
-  fn eq(ref self, ref other: Item) -> Bool { self.n == other.n }
+  fn eq(ref self, ref other: Item) -> Bool {
+    var keep = [0; 4]
+    keep[0] = 1
+    self.n == other.n && keep[0] == 1
+  }
 }
 fn main() {
   let a = Option.some(Box.new([(Item(n: 4), 3)]))

@@ -29,7 +29,7 @@ CASES = {
     "full": ("c < 63 || 63 <= c", lambda _: True),
     "nested": ("!!(c > 200 && true) || false", lambda c: c > 200),
     "eight": (" || ".join(f"c == {i}" for i in range(3, 27, 3)), lambda c: c in range(3, 27, 3)),
-    "nine": (" || ".join(f"c == {i}" for i in range(3, 30, 3)), lambda c: c in range(3, 30, 3)),
+    "nine": (" || ".join(f"c == {i}" for i in (*range(3, 24, 3), 129, 131)), lambda c: c in (*range(3, 24, 3), 129, 131)),
     "budget": ("!" * 64 + "(c >= 127)", lambda c: c >= 127),
     "helper": ("letter(c)", lambda c: 65 <= c <= 90 or 97 <= c <= 122),
     "compose": ("letter(c) || digit(to_u8(c)) || c == 95",
@@ -157,8 +157,11 @@ def check_notes(source, exe, output, simd):
         match = re.search(rf"^[\da-f]+ <\S*{len(fn)}{fn}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm, re.M | re.S)
         assert match, fn
         body = match[1]
-        op = "psadbw" if fn.startswith("count_") else "pmovmskb"
-        assert (op in body) == (simd and fn in want), (fn, body)
+        if fn.startswith("count_"):
+            has_simd = "psadbw" in body or ("pmovmskb" in body and "popcnt" in body)
+        else:
+            has_simd = "pmovmskb" in body
+        assert has_simd == (simd and fn in want), (fn, body)
         if simd and fn.endswith("_digit"):
             assert "psubb" in body and "pmaxub" in body, body
         if simd and fn.endswith("_high"):
@@ -747,7 +750,11 @@ def check_edge_notes(exe, output, simd):
     for fn, op in EDGE_ASM.items():
         match = re.search(rf"^[\da-f]+ <\S*{len(fn)}{fn}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm, re.M | re.S)
         assert match, fn
-        assert (op in match[1]) == simd, (fn, op, match[1])
+        if op == "psadbw":
+            has_op = "psadbw" in match[1] or ("pmovmskb" in match[1] and "popcnt" in match[1])
+        else:
+            has_op = op in match[1]
+        assert has_op == simd, (fn, op, match[1])
 
 
 def assert_edge_trap(exe, src, mode, a, data, msg, frames):

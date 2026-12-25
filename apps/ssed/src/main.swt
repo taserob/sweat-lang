@@ -4,19 +4,11 @@ use std.io (println)
 use std.regex (Regex, RegexMatcher, Match)
 use std.rt (to_usize, to_u8, to_int, to_u64, wrapping_sub)
 use lineio (invalid, finish)
-use records (Reader, Writer, LineBuf, locate, find, matches, byte, word, PERIOD_MIN_INPUT, PERIOD_PREFIX)
+use records (Reader, Writer, LineBuf, locate, find, matches, byte, word, substitute_literal, PERIOD_MIN_INPUT, PERIOD_PREFIX)
 
 fn substitute(ref src: Reader, inout out: Writer, ref key: String, ref value: String,
   global: Bool, from: USize, end: USize) io fails String {
-  // Emit the prefix once, then each replacement with its following span.
-  var hit = locate(src, from, end, key)
-  out.range(src, from, hit)?
-  while hit < end {
-    let start = hit + key.len()
-    let scan = if global { start } else { find(src, start, 10u8) + 1usize }
-    hit = locate(src, scan, end, key)
-    out.labeled(value, src, start, hit)?
-  }
+  substitute_literal(src, from, end, key, value, global, inout out)?
 }
 
 fn process(inout src: Reader, inout out: Writer, ref key: String, ref value: String, global: Bool) io fails String {
@@ -2577,18 +2569,157 @@ fn run_direct_plan(inout cmds: List[Cmd], inout src: Reader, inout out: Writer, 
   }
 }
 
+/* Block-level fast path for a single unaddressed global tight flat
+   substitution (`s/prefix<quant>/repl/g` where prefix is non-empty,
+   contains no LF, and the quantified tail has min >= 1 and cannot
+   match LF). Matches cannot cross lines or be empty, so scan hit-to-hit
+   over the entire block without per-line stepping or LineBuf copies. */
+fn run_direct_global_tight(inout src: Reader, inout out: Writer, ref plan: DirectPlan, is_last_file: Bool) io fails String -> Unit {
+  let pre = plan.cmd0.sub_prefix
+  let pre_len = plan.tight_pre
+  let qkind = plan.tight_qkind
+  let qch = plan.tight_qch
+  let mw0 = plan.tight_mw0
+  let mw1 = plan.tight_mw1
+  let mw2 = plan.tight_mw2
+  let mw3 = plan.tight_mw3
+  let tmin = plan.tight_min
+  let tmax = plan.tight_max
+  let tinf = plan.tight_inf
+  let tgrp = plan.tight_grp
+  let simple_repl = plan.repl_kinds.len() == 1usize && plan.repl_kinds[0usize] == 0
+  let simple_text = if simple_repl { plan.repl_texts[0usize] } else { "" }
+  var last_had_lf = true
+  var any_bytes = false
+  loop {
+    let block = src.fill(10u8)
+    if block.is_err() { out.flush()? }
+    let n = block?
+    if n == 0usize { break }
+    any_bytes = true
+    last_had_lf = byte(src, n - 1usize) == 10u8
+    var emit_from = 0usize
+    var scan = 0usize
+    while scan + pre_len <= n {
+      let hit = locate(src, scan, n, pre)
+      if hit >= n { break }
+      let p0 = hit + pre_len
+      var p = p0
+      if qkind == 0 {
+        while p < n && byte(src, p) == qch { p += 1usize }
+      } else if qkind == 1 {
+        while p < n && byte(src, p) != 10u8 { p += 1usize }
+      } else {
+        while p < n {
+          let b = byte(src, p)
+          let bu = to_usize(b)
+          var w = mw0
+          if bu >= 192usize { w = mw3 } else if bu >= 128usize { w = mw2 } else if bu >= 64usize { w = mw1 }
+          if ((w >> to_u64(bu & 63usize)) & 1u64) == 0u64 { break }
+          p += 1usize
+        }
+      }
+      var run = p - p0
+      if !tinf && run > tmax { run = tmax }
+      if run >= tmin {
+        let mend = p0 + run
+        if simple_repl {
+          out.range(src, emit_from, hit)?
+          out.write(simple_text)?
+        } else {
+          out.range(src, emit_from, hit)?
+          let gs = if tgrp { p0 } else { 0usize }
+          let ge = if tgrp { mend } else { 0usize }
+          emit_repl_pieces(inout out, inout src, ref plan, hit, mend, gs, ge, 0usize)?
+        }
+        emit_from = mend
+        scan = mend
+      } else {
+        scan = hit + 1usize
+      }
+    }
+    if emit_from < n { out.range(src, emit_from, n)? }
+  }
+  if any_bytes && !last_had_lf && !is_last_file {
+    out.push(10u8)?
+  }
+}
+
+fn build_global_tight_plan(ref cmds: List[Cmd], suppress: Bool, uses_last: Bool) -> DirectPlan {
+  var plan = DirectPlan(
+    ok: false, cmd0: cmds[0usize], is_flat: false, lit1: "",
+    repl_kinds: List.empty(), repl_texts: List.empty(), repl_grps: List.empty(),
+    has2: false, a1k2: 0, a1n2: 0usize, a2k2: 0, a2n2: 0usize,
+    lit2: "", repl2: "", has_d: false, del_lit: "",
+    tight: false, tight_pre: 0usize, tight_qkind: 0, tight_qch: 0u8,
+    tight_mw0: 0u64, tight_mw1: 0u64, tight_mw2: 0u64, tight_mw3: 0u64,
+    tight_min: 0usize, tight_max: 0usize, tight_inf: false, tight_grp: false, merge_tail: false
+  )
+  if suppress || uses_last || cmds.len() != 1usize { return plan }
+  let c0 = cmds[0usize]
+  if c0.cmd != 115u8 || c0.a1_kind != 0 || c0.a2_kind != 0 || !c0.is_global || c0.nth != 0usize || c0.print_after { return plan }
+  if !c0.flat_ok || c0.flat_qi < 0 || c0.flat_ngroups > 1usize || !c0.sub_has_prefix { return plan }
+  let qi = to_usize(c0.flat_qi)
+  if qi == 0usize || qi + 1usize != c0.flat_kinds.len() || c0.sub_prefix.len() != qi { return plan }
+  if c0.sub_prefix.contains("\n") { return plan }
+  for ei in 0usize..qi {
+    if c0.flat_kinds[ei] != 0 || c0.flat_grp[ei] != 0 || c0.flat_chars[ei] != c0.sub_prefix.byte_at(ei) { return plan }
+  }
+  let qg = c0.flat_grp[qi]
+  if !(qg == 0 || (qg == 1 && c0.flat_ngroups == 1usize)) { return plan }
+  if c0.flat_min[qi] < 1usize { return plan }
+  let qk = c0.flat_kinds[qi]
+  if qk == 0 && c0.flat_chars[qi] == 10u8 { return plan }
+  var mw0 = 0u64
+  var mw1 = 0u64
+  var mw2 = 0u64
+  var mw3 = 0u64
+  if qk == 2 {
+    mw0 = c0.flat_mask[qi * 4usize]
+    mw1 = c0.flat_mask[qi * 4usize + 1usize]
+    mw2 = c0.flat_mask[qi * 4usize + 2usize]
+    mw3 = c0.flat_mask[qi * 4usize + 3usize]
+    if (mw0 & (1u64 << 10u64)) != 0u64 { return plan }
+  }
+  parse_repl_pieces(ref c0.repl, inout plan.repl_kinds, inout plan.repl_texts, inout plan.repl_grps)
+  for pi in 0usize..plan.repl_grps.len() {
+    if plan.repl_kinds[pi] == 1 && to_usize(plan.repl_grps[pi]) > c0.flat_ngroups { return plan }
+  }
+  plan.ok = true
+  plan.cmd0 = c0
+  plan.is_flat = true
+  plan.tight = true
+  plan.tight_pre = qi
+  plan.tight_qkind = qk
+  plan.tight_qch = c0.flat_chars[qi]
+  plan.tight_mw0 = mw0
+  plan.tight_mw1 = mw1
+  plan.tight_mw2 = mw2
+  plan.tight_mw3 = mw3
+  plan.tight_min = c0.flat_min[qi]
+  plan.tight_max = c0.flat_max[qi]
+  plan.tight_inf = c0.flat_inf[qi]
+  plan.tight_grp = qg == 1
+  plan
+}
+
 /* The legacy fast path is only taken when literal and regex semantics
-   coincide: the pattern carries no BRE metacharacters or backslash,
+   coincide: the pattern carries no BRE/ERE metacharacters or backslash,
    and the replacement carries no backslash or &. Anything else goes
    through the general regex engine. */
-fn has_meta(ref s: String, repl: Bool) -> Bool {
+fn has_meta_mode(ref s: String, repl: Bool, ere: Bool) -> Bool {
   var i = 0usize
   while i < s.len() {
     let c = s.byte_at(i)
     if repl {
       if c == 92u8 || c == 38u8 { return true }
-    } else if c == 91u8 || c == 93u8 || c == 94u8 || c == 36u8 || c == 46u8 || c == 42u8 || c == 92u8 {
-      return true
+    } else {
+      if c == 91u8 || c == 93u8 || c == 94u8 || c == 36u8 || c == 46u8 || c == 42u8 || c == 92u8 {
+        return true
+      }
+      if ere && (c == 43u8 || c == 63u8 || c == 40u8 || c == 41u8 || c == 123u8 || c == 125u8 || c == 124u8) {
+        return true
+      }
     }
     i += 1usize
   }
@@ -2637,7 +2768,7 @@ fn bulk_filter(inout src: Reader, inout out: Writer, ref lit: String) io fails S
       let hit = locate(src, pos, n, lit)
       if hit >= n { break }
       let ls = line_start_of(ref src, hit)
-      let le = find(src, hit, 10u8)
+      let le = find(src, hit + lit.len(), 10u8)
       let end = if le < n { le + 1usize } else { n }
       out.range(src, ls, end)?
       if le >= n { break }
@@ -2658,7 +2789,7 @@ fn bulk_delete(inout src: Reader, inout out: Writer, ref lit: String, suppress: 
       let hit = locate(src, pos, n, lit)
       if hit >= n { break }
       let ls = line_start_of(ref src, hit)
-      let le = find(src, hit, 10u8)
+      let le = find(src, hit + lit.len(), 10u8)
       let end = if le < n { le + 1usize } else { n }
       if !suppress && ls > keep { out.range(src, keep, ls)? }
       pos = end
@@ -2780,14 +2911,13 @@ fn run() io fails String {
     }
   }
   var out = Writer.new()
-  /* Legacy fast path: one plain literal substitution, no address, no
-     -n, no -E. Re-derived with the original naive delimiter search so
-     existing behavior is preserved byte for byte. */
+  /* Legacy fast path: one plain literal substitution, no address, no -n.
+     Works in both BRE and -E when pattern and replacement are plain literals. */
   var legacy = false
   var key = ""
   var value = ""
   var legacy_global = false
-  var legacy_shape = !ere && !suppress && cmds.len() == 1usize && cmds[0usize].cmd == 115u8
+  var legacy_shape = !suppress && cmds.len() == 1usize && cmds[0usize].cmd == 115u8
   legacy_shape = legacy_shape && cmds[0usize].a1_kind == 0 && cmds[0usize].a2_kind == 0
   legacy_shape = legacy_shape && !cmds[0usize].print_after && cmds[0usize].nth == 0usize
   if legacy_shape {
@@ -2802,7 +2932,7 @@ fn run() io fails String {
               if flag == "" || flag == "g" {
                 let k = expr.slice(2usize, a)
                 let v = expr.slice(a + 1usize, b)
-                if !k.is_empty() && !k.contains("\n") && !has_meta(ref k, false) && !has_meta(ref v, true) {
+                if !k.is_empty() && !k.contains("\n") && !has_meta_mode(ref k, false, ere) && !has_meta_mode(ref v, true, ere) {
                   legacy = true
                   legacy_global = flag == "g"
                   key = k
@@ -2818,9 +2948,11 @@ fn run() io fails String {
     }
   }
   if legacy {
+    // Stream from a read-only mapping when available; substitute_literal emits
+    // directly into the writer buffer with precomputed search masks.
     loop {
       let path = if i == argv.len() { "-" } else { argv[i] }
-      let opened = Reader.open(path)
+      let opened = Reader.open_readonly(path)
       if opened.is_err() { out.flush()? }
       var src = opened?
       process(inout src, inout out, key, value, legacy_global)?
@@ -2838,7 +2970,7 @@ fn run() io fails String {
     if !blit.contains("\n") && ((bcmd == 112u8 && suppress) || bcmd == 100u8) {
       loop {
         let path = if i == argv.len() { "-" } else { argv[i] }
-        let opened = Reader.open(path)
+        let opened = Reader.open_readonly(path)
         if opened.is_err() { out.flush()? }
         var src = opened?
         if bcmd == 112u8 {
@@ -2858,12 +2990,27 @@ fn run() io fails String {
   var lineno = 0usize
   var cur_buf = LineBuf.new(512usize)
   var nxt_buf = LineBuf.new(512usize)
+  var gplan = build_global_tight_plan(ref cmds, suppress, uses_last)
+  if gplan.ok {
+    loop {
+      let is_last_file = i + 1usize >= argv.len()
+      let path = if i == argv.len() { "-" } else { argv[i] }
+      let opened = Reader.open_readonly(path)
+      if opened.is_err() { out.flush()? }
+      var src = opened?
+      run_direct_global_tight(inout src, inout out, ref gplan, is_last_file)?
+      i += 1usize
+      if i >= argv.len() { break }
+    }
+    out.flush()?
+    return
+  }
   var plan = build_direct_plan(ref cmds, suppress, uses_last)
   if plan.ok {
     loop {
       let is_last_file = i + 1usize >= argv.len()
       let path = if i == argv.len() { "-" } else { argv[i] }
-      let opened = Reader.open(path)
+      let opened = Reader.open_readonly(path)
       if opened.is_err() { out.flush()? }
       var src = opened?
       run_direct_plan(inout cmds, inout src, inout out, inout cur_buf, inout nxt_buf, ref plan, ref early_del, inout lineno, is_last_file, suppress)?
@@ -2884,7 +3031,7 @@ fn run() io fails String {
   loop {
     let is_last_file = i + 1usize >= argv.len()
     let path = if i == argv.len() { "-" } else { argv[i] }
-    let opened = Reader.open(path)
+    let opened = Reader.open_readonly(path)
     if opened.is_err() { out.flush()? }
     var src = opened?
     loop {

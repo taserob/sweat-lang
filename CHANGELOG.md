@@ -1,5 +1,511 @@
 # Changelog
 
+## Alpha 1.2 · 1.2.6
+
+[Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).
+
+### Compiler optimizer, contract verification, and self-build performance
+
+- **Final 3-target optimization & correctness pass (`x64`, `opt`, `codegen`, `wasm`, `codegen_wasm`, `a64`, `codegen_a64`, `stdlib_{src,compress,sqlite,server}`, `packages/{dataframe,sweat-vcs,vector-search}`, `tests/prove_*.py`):**
+  - **x86-64 AVX2 `vpshufb` byte-set SIMD & code density (`x64`, `opt`, `codegen`):** added 32-byte AVX2 `vpshufb` + `vpsubb`/`vpsadbw` byte-set SIMD batching up to 8,160 B per flush while sharing existing 16-byte `.rodata` LUTs via `vbroadcasti128` (`0` extra `.rodata` bytes, stateless 73 B `_SW_has_avx2_nobss` keeping zero-BSS ELFs, `40.65x` vs `--no-simd` and `2.25x–2.33x` over 16 B SSSE3), peephole register-state preservation across `jcc` fallthrough & `movzx` forwarding, branchless 3-instruction `unsigned_abs`, bounded `(c - (x % d)) % d` 9 B folding, inductive outer-loop `arr[i]` bound proofs, live `ArgView` across zero-init arrays, zero-spill `register_option` `unwrap_or`, deferred `addr_of`/field call arguments, and constant-LHS ALU without spills — shrinking `compiler` `-176 KB`, `sgit` `-16 KB`, `sgrep`/`tase-httpd`/`sweat-mcp` `-4 KB`, and holding the 96-task Language Index suite at `AvgPk 25.96 KiB` (`MemScore 98.75`, `6.66 KiB` below Metal) and `examples/hello` at exact `840 B`.
+  - **WASM32 `9.5 KB` chess / `77 B` add & AArch64 `ldp`/`stp`/branchless polish (`wasm`, `codegen_wasm`, `a64`, `codegen_a64`):** added WASM32 dead const-`if` folding, branch-free block unwrapping, `i64->i32` wrap narrowing, branchless `popcnt`, generalized store memarg folding, straight-line copy/const/zero propagation & BB CSE, live-local `tee` commutative folding (preserving `df == 4` liveness), zero-frame `c in "aeiou"` bitmasks (`32 B`/`25 B`), bottom-tested inclusive `to`/`by K` loops, fused `arr[x+C]`/`arr[x*K+C]` bounds, unsigned range-pair fusion, and NRVO — shrinking `chess.wasm` to **`9,544 B`** (**`12.7%` smaller than Clang `-O3`'s `10,927 B`** while faster on `sp5` & `kw4`), `add.wasm` to **`77 B`**, and `hello.wasm` to `223 B`; added AArch64 consecutive 64/32-bit `ldr`/`str` -> `ldp`/`stp` pairing, `XZR`/32-bit store-to-load forwarding, `X16` 4 KiB page-anchor reuse, branch-over-branch inversion, 5-instruction in-place bounded remainder loops, commutative shifted-register ALU, `cset`/`csetm`/`csinc`/`tst+cinc` branchless idioms, bottom-tested inclusive loops, and 2-instruction frameless leaf getters — shrinking AArch64 `compiler` `-975 KB (-4.28%)`, `sgrep` `-41 KB (-6.23%)`, `tase-httpd` `-25 KB (-4.18%)`, keeping `examples/hello` at exact `792 B`.
+  - **Stdlib, packages & pre-release soundness fixes (`stdlib_{src,compress,sqlite,server}`, `packages/{dataframe,sweat-vcs,vector-search}`, `opt`, `codegen`, `codegen_a64`, `tests/prove_*.py`):** upgraded `dataframe` real/int radix sorts (`5.68x` real, `5.20x` int), `sweat-vcs` `U32`-interned LCS diff/merge (`3.37x`), `std.sqlite` bulk inserts (`2.09x–2.31x`, fixing `cached_max_rowid`), `std.server` HTTP formatting (`1.22x–1.29x`), `std.compress` LZ4 decode (`1.24x`), and `vector-search` (`1.33x–1.44x`), all with `0` `safety-audit --strict` findings; fixed `@inline(never)`/DWARF gating and inline panic backtraces in `opt_magnitude_call`/`a64_plain_optimized`, restored two-lane `carry-lane` Pass 3 on top-level `<= 1024`-element arrays, fixed `body_has_continue` to never traverse `NK_ST_VAR.d` source byte offsets, kept explicit `Map.rehash` single-allocation without eager CoW dense reserve, and updated all three Z3 formal proof suites (`prove_checked_math` 385 proofs, `prove_prefix` 12 proofs, `prove_byte_distance` 5 proofs + 7 emitted prefixes).
+
+- **Human-readable language ergonomics & 3-target code-density / byte-set SIMD upgrade (`parser`, `sema`, `x64`, `opt`, `codegen`, `a64`, `codegen_a64`, `wasm`, `codegen_wasm`, `stdlib_src`, `SPEC.md`, `docs/grammar.lark`):**
+  - **Human-readable syntax (`parser`, `sema`, `SPEC.md`, `docs/grammar.lark`):** added contextual readable boolean words `and`/`or`/`not` (zero new reserved keywords, preserving existing `or`/`to`/`not` identifiers), contextual inclusive range `a to b` (desugaring to `a..=b`), parallel tuple assignment (`a, b = e1, e2`, `arr[i], arr[j] = arr[j], arr[i]`, `p.x, p.y = p.y, p.x`) and parallel mutable declarations (`a, b := e1, e2`, `var a, b = e1, e2`), and compile-time string/bytes literal containment (`c in "aeiou"`, `c in b"aeiou"` across `U8`, `Int`, and UTF-8 `Char`, lowering to a 1-instruction `bt` bitmask / 2-nibble byte-set SIMD).
+  - **x86-64 code density, stack layout & SSSE3 `pshufb` byte-set SIMD (`x64`, `opt`, `codegen`, `stdlib_src`):** added `disp8` stack-slot ordering (`[-8..-128](%rbp)` scalars ahead of `>= 64 B` arrays/aggregates), out-of-line shared cold signed `% const` stubs + 1-cycle dynamic `% d` hot path, exact 16-byte SSSE3 2-nibble `pshufb` ASCII byte-set SIMD (`11.8x–14.8x` vs baseline / `17.7x–21.8x` vs `--no-simd` across all $2^{128}$ ASCII subsets), zero-spill `ArgView`/`StrView` leaf SIMD handlers, branchless `bt + adc`, immediate constant `for ... by K` steps, sound `U8 +/- const` & bounded-`count` overflow elision, inlined `Int.abs`, direct `1..16 B` aggregate returns, direct-to-`sret` `fail`/`?` forwarding, and compact leaf `fmt_decimal_wide` / `decimal_int` — shrinking `compiler` `-680 KB (-3.47%)`, `sgit` `-32.8 KB`, `tase-httpd` `-8.3 KB`, `sweat-mcp` `-8.2 KB`, `sgrep` `-4.1 KB`, and the 96-task Language Index suite `26,376 -> 24,584 B (-6.79%)` where all 4 `R E` code segments fit in 1 single 4 KiB page each (`AvgPk 25.88–26.38 KiB`, `MaxPk 32 KiB`, **`6.3–6.4 KiB` below Metal**, `MemScore 98.73–98.75`, exact `840 B` `examples/hello`).
+  - **WASM32 Round 4 & AArch64 NEON `tbl` / density (`wasm`, `codegen_wasm`, `a64`, `codegen_a64`):** added WASM32 `i8x16.swizzle` 2-nibble byte-set SIMD (`10.6x–13.5x`), `local.tee` sink & balanced stack-bridge elimination (with exact `cur_live`/`loc_total_reads` soundness), const `br_if`/empty-block/mask folding, and 5-iter DSE — pushing `chess.wasm` below 10 KB to **`9,866 B`** (`-488 B`, **`9.7%` smaller than Clang `-O3`'s `10,927 B`** while faster on `sp5` & `kw4`) and `hello.wasm` to `223 B` (`add.wasm` `79 B`); added AArch64 NEON `tbl` 2-nibble byte-set SIMD (`3.18x–3.69x` under QEMU), `[-256,-1]` scalar stack-slot ordering (`-33% to -36%` `sub x16` materializations), immediate `by K` bottom-tested loops, sound overflow elision, and hoisted `% const` slow paths (`1.81x` modular/step loop, `compiler` `-213 KB`, `sgrep` `-12 KB`, `tase-httpd` `-8 KB`, exact `792 B` `examples/hello`).
+
+- **Five-round deep optimization campaign across backends, compiler speed, runtime/I/O, crypto/PQC, media/DSP, text/protocols/collections, CLI coreutils & dev tools (`x64`, `elf`, `a64`, `codegen_a64`, `wasm`, `codegen_wasm`, `ast`, `codegen`, `stdlib_{src,extra,strings,linux,crypto2,tls,pqc_sig,media,dsp,flac,text,proto,collections}`, `apps/*`, `tools/sweat-mcp`):**
+  - **Round 1 — Compiler backends (TCO, code size & demand-paged ELF):** added general sibling TCO (`jmp`/`b`) with full `addr_of`/defer/drop/slice/asm escape soundness, frameless direct tail-match jump tables, direct 9–16 B Copy aggregate arguments (`ldp`/GPR pairs), trap/branch sharing, and page-free cold-segment folding in 1-page `Seg 0` demand-paged ELF64 (`suite` Peak RSS `29.29 -> 27.38 KiB`, min `16 KiB`, `-4.70 KiB` below Metal, `TimeScore 68.07`, `MemScore 98.68`, stripped x86-64 `compiler` `-338 KiB`, AArch64 `compiler` `-4.18 MB / -15.32%`, `examples/hello` exact `840 B` x86-64 / `792 B` AArch64); upgraded WASM32 Round 3 with local slot coalescing, dead-store elimination, shared trap blocks, and R3 peepholes — shrinking `chess.wasm` to `10,354 B` (`-5.24%` smaller than Clang `-O3` `10,927 B` while faster on both `sp5` `17.31 ms` and `kw4` `14.09 ms`) and `add.wasm` to `79 B`.
+  - **Round 2 — Compiler self-build speed & runtime/I/O/strings:** compacted `Ast` to 40 B, added reusable per-function `cg.scratch` arena, eliminated 2,362 `rep movsb` struct copies via `inout cg.{x,bt,dwarf}`, O(F+L) jump threading, and monotonic `fn_panic_cache` — cutting release codegen time by `35.1%`, total self-build time by `24.9%`, and peak compiler arena by `-98.3 MB` (`402.6 -> 304.3 MB`, `-238 MB` total since pre-1.2.5); upgraded `std.io`/`std.strings`/`std.linux` with SWAR decimal/replace/hex, leaf non-recursive `fmt_decimal_wide`, `fstat` single-alloc `read_file` (`6.69x`), and fast `rfind` (`41.84x` `rsplit_once`, `8.70x` `replace_1to1`, `-23.3%` Page-0 I/O code size).
+  - **Round 3 — Crypto, TLS 1.3 & Post-Quantum Cryptography (constant-time, OpenSSL-verified):** upgraded BLAKE3 (`3.25 GB/s`), constant-time Karatsuba-14 Poly1305 (`2.39 GB/s`), ChaCha20-Poly1305 (`1.47 GB/s`), TLS 1.3 (`1.10 GB/s`), X.509/URL/PEM/Base64 (`1.4x–4.8x`), XKCP 6-lane complemented Keccak-f[1600]/SHAKE (`1.23x` SHAKE256, `1.09x` ML-KEM-1024), fused radix-4 NTT/INTT stack-resident ML-DSA-65/87 (`1.23x–1.36x`), Karatsuba 10-limb Ed25519 comb/wNAF (`1.85x` keygen / `2.07x` sign / `1.57x` verify), constant-time 10-limb Montgomery ladder X25519 (`9.68x`), 8×-unrolled SHA-256/384 & contiguous-stack HMAC (`1.28x`/`1.58x`/`2.22x`), and 4-lane bitsliced Boyar-Peralta AES-128-GCM (`2.75x`/`2.70x`, 0 branches / 0 table loads).
+  - **Round 4 — Media, PDF, audio/DSP, FLAC, text, protocols & collections:** upgraded PNG/JPEG/QOI/BMP/PDF/Font (`3.53x` BMP decode, `2.71x` BMP encode, `2.07x` linear-Bytes PDF, `1.71x` QOI encode, `1.13x–1.41x` JPEG decode), FLAC (`1.17x` encode / `1.13x` decode with 0-call leaf Rice & Slice-by-4 CRC-16), and DSP (`13.54x` tiled AVX2/NEON 64-tap FIR, `1.82x` radix-4 SIMD 4096-pt FFT, `1.45x` native-F32 RealFFT); upgraded RFC 2822 (`5.11x`), RFC 3339 (`4.78x` parse / `2.79x` format), UTF-8 codepoints (`4.23x`), QUIC/HTTP3/QPACK/Mail (`3.55x`, delegating QUIC header protection directly to constant-time `std.pqc.aes128_encrypt_block`), AVX2 `BitSet` (`2.37x`), `BTreeMap` (`1.71x`), TOML (`1.60x`), Deque (`1.50x`), and XML (`1.44x`).
+  - **Round 5 — CLI coreutils & developer infrastructure:** optimized 12 coreutils under `"unsafe": "forbid"` with `0` `safety-audit --strict` findings and `-69.5 KB` net stripped binary size (`stail` `41.84x` seekable / `2.33x` pipes, `sbat` `8.35x–20.12x`, `scmp` `12.3x`, `smd` `4.07x–8.47x` & `-54.3%` binary size, `shead -c` `6.01x`, `star -tvf` `4.69x`, `sdu --by-ext` `4.24x`, `sfd` & `spaste` `2.03x–2.24x`); optimized `sweat-mcp` (`2.00x–6.45x` oneshot via lazy single-tool catalog & raw JSON section slicer, `2.88x` stdio search via flat SIMD `SearchIndex`, `-14.4 KB` binary, `-44 KiB` Peak RSS), `sgrep` (`4.84x–5.47x` regex alternation prefilter, `2.82x–3.05x` `--json`/`-r`, `2.20x` `-Fi`, up to `15.3 GB/s` `-Fc`, reduced `sys.swt` unsafe findings `163 -> 155`), and `sgit`/`seval`/`sgpu` (`1.05x–1.24x`, smaller binaries, `0` `safety-audit --strict` findings).
+
+- **Three-round compiler, stdlib, contract verifier, CLI & packages performance overhaul (`x64`, `codegen`, `a64`, `codegen_a64`, `wasm`, `codegen_wasm`, `lexer`, `parser`, `sema`, `opt`, `mem`, `types`, `regalloc`, `guarded_index`, `contract_verify`, `stdlib_src`, `stdlib_compress`, `stdlib_sqlite`, `stdlib_server`, `apps/*`, `packages/*`):**
+  - **x86-64 backend (`x64`, `codegen`):** added AVX2+SSE2 integer SIMD auto-vectorization (`U8`/`I32`/`U32`/`I64`/`U64`/`ISize`/`USize` bitwise, `wrapping_add`/`wrapping_sub`, scalar broadcast, and reductions on `for`/`while` loops over `List` and `[T; N]` — `22.99x` on `u8` XOR, `7.56x` on `i32` wrapping add, `6.39x` on `u64` wrapping sum, preserving OOB traps and bottom-tested entry guards), O(1) compact jump tables for payload enums (owned/`ref`/`Box`/drop/`OR`/`bind` defaults, `1.07x` VM dispatch), and zero-spill deferred owned Copy scalar call arguments (`-292 KiB` on stripped `compiler`, keeping `examples/hello` exact `840 B`).
+  - **AArch64 backend (`a64`, `codegen_a64`):** added PIE-safe O(1) `.rodata` relative jump tables (`1.29x`, zero `.rodata` relocations), exact 8-lane NEON `dot_f32_blocks` (`3.38x`, 1,360/1,360 bit-exact across 7 modes), branchless `CSEL` + `TBZ`/`TBNZ` + `MADD`/`MSUB` + `UBFM` peepholes (`1.42x`, `-40 KiB` on AArch64 `compiler`), and NEON integer SIMD auto-vectorization (`5.27x`, keeping `examples/hello` exact `792 B`).
+  - **WASM32 Round 2 (`wasm`, `codegen_wasm`):** added zero-frame portable Self-TCO (`loop`+`br`, zero `0x12` opcodes, `6.78x` on tail sum, `gcd_tco` `155 B -> 29 B`), integer SIMD128 auto-vectorization (`60.78x` on `u8` XOR, `17.94x` on `i32` wrapping add, `5.64x` on `u64` wrapping sum), multi-pass peephole offset folding, statement-form `select`, scaled-address CSE, and 4× unrolled FNV-1a — shrinking `chess.wasm` by `-7.4%` (`12,607 B -> 11,673 B`) and beating Clang `-O3` on both chess perft suites (`sp5` `18.02 ms` vs `18.06 ms`, `kw4` `14.10 ms` vs `14.99 ms`) while keeping `add.wasm` at `83 B` and `examples/hello.wasm` at `226 B`.
+  - **Compiler frontend, sema, regalloc & memory (`lexer`, `parser`, `sema`, `opt`, `mem`, `types`, `regalloc`, `guarded_index`):** replaced 32 B `NodeMeta` with an 8 B flat table + paged 24 B `meta_ext`, added O(1) `RaScratch.iv_ht`, reusable `Parser.scratch` and `SemaScratch` arenas, word-based `lookup_kw` (`5.2 KB -> 1.6 KB`), and zero-alloc `BorrowState.moved_hi` — cutting release self-build time by `21.2%` (`-1.24 s`), `apps/sgrep` compile time by `28.9%`, and compiler `arena_peak_bytes` by `22.8%–28.4%` (`-117` to `-123 MB`).
+  - **Static contract verifier (`contract_verify`):** added per-exit refutation & proof tracking, modular congruence (`% M`) and bounded-domain exact evaluation (`<= 512` states), overflow-safe span checking, flow-sensitive local `var` tracking with sound loop invalidation, context-sensitive call-site `requires` verification (`blame=caller`), and callee `ensures` propagation — statically proving valid contracts (eliding `E2009` runtime checks) and catching all 6/6 `rattle.fast/Benchmarks` planted bug classes (`E1910` with concrete counterexamples).
+  - **Core stdlib, compression, SQLite & server (`stdlib_src`, `stdlib_compress`, `stdlib_sqlite`, `stdlib_server`):** upgraded `std.json.parse` (`258.8 MB/s`, `2.08x`) and single-alloc `std.json.serialize` (`869.0 MB/s`, `3.21x`), zero-split RFC 9110/9112 `std.http` request/response parsers (`5.14x` / `4.67x`), exact compile-time ASCII DFA + 64-state stack Pike VM in `std.regex` (`9.83x–10.42x`, strict ReDoS bounds intact), compact 32-bit bucket `Map`/`Set` (`1.80x–2.21x`), leaf DEFLATE fast scanner + Double-Fast Zstd + 64-bit bit-writers (`gzip L1` `911 MB/s` / `1.42x–3.72x`, `zstd L1` `752 MB/s` / `2.24x–3.01x`, `zstd L3` `459 MB/s` / `3.49x–5.83x` beating `/usr/bin/zstd -3` in speed & size), fast 1–3 B SQLite varints & cached record encoding (`sqlite_idx_lookup` `2.03x`, `pk_lookup` `1.27x`), and O(1) `HttpRouter` + single-alloc response formatting (`3.02x` format, `1.62x` router).
+  - **Ecosystem CLI tools & core packages (`sbase`, `shex`, `stoml`, `suniq`, `scut`, `ssed`, `sawk`, `packages/records`, `dataframe`, `sweat-ui`, `sweat-vcs`):** flat-arena `stoml` (`5.7x–111.5x`), chunked zero-`?`-inner-loop `sbase` (`13.3x–16.3x`) & `shex` (`2.3x–4.9x`), zero-alloc counted `suniq` (`3.0x`), register-resident `scut` (`1.5x–2.3x`), literal/tight-quantifier `ssed` (`1.4x–7.35x`, `0.227x` of GNU `sed`), and lazy-span/slot-table `sawk` (`1.6x–2.14x`), all under `"unsafe": "forbid"` with `0` `safety-audit --strict` findings; zero-alloc ASCII CSV + dense joins/aggs in `dataframe` (`1.9x–2.3x` CSV, `1.4x` join), O(N) `reconcile_tree` (`86.8x–88.7x`) + `LayoutCache` (`3.0x–4.0x`) + SWAR pixel blending & VROOOM tile-stealing (`4.4x–7.7x` CPU ref, `1.6x–2.0x` VROOOM) in `sweat-ui`, and ring-buffer SHA-1 (`1.73x`) + incremental stat-cached checkout (`5.5x–6.2x`) + bulk Git delta (`2.64x`) in `sweat-vcs`.
+
+- **WASM32 SIMD128 auto-vectorization, `dot_f32_blocks`, O(1) `br_table`, and branchless `select` (`wasm`, `codegen_wasm`):**
+  fixed a pre-existing off-by-two opcode offset in `SIMD_I64X2_EXTRACT_LANE` /
+  `SIMD_F32X4_EXTRACT_LANE` / `SIMD_F64X2_EXTRACT_LANE`; lifted WASM32 SIMD128
+  auto-vectorization across all 14 `SimdLoopPlan` kernels (`F32`/`F64` sum, dot,
+  pair, scale, saxpy, mix, and `U8` nonzero/zero count) for both `for` and
+  `while` loops, `USize`/`ISize`/`Int`/`U64` indices, promoted and stack
+  accumulators, and `ref`/`inout` `List` & fixed-array parameters with 2×
+  unrolled 32B/iter register-resident `i32`/`v128` loops; added bit-exact
+  8-lane SIMD128 `dot_f32_blocks` (`21.18x` on `std.math.dot_f32`, `18.41x` on
+  `f32` SAXPY, `1.62x` on bit-exact `f64` dot); added typed-block O(1)
+  `br_table` lowering for dense integer/`Char`/enum `match` (with 64-bit
+  anti-wrap clamping and VRF 32-bit fast-path) and trap-safe branchless
+  `select` for nested scalar `if/else` (`2.93x` on branchless clamp with zero
+  shadow-stack memory ops), plus multi-pass bytecode peepholes while keeping
+  `add.wasm` at `83 B` and `examples/hello` at `226 B`.
+- **x86-64 demand-paged static PIE layout, relocated `SWLN` backtraces, and hot-loop codegen (`elf`, `x64`, `codegen`, `codegen_a64`):**
+  fixed `--strip` block pin reclamation (`cg_block_try_reclaim_pins` /
+  `a64_block_try_reclaim`) to protect `cg.ret_val_slot`; added demand-paged
+  multi-segment `PF_R|PF_X` ELF64 layout with 1-page virtual guard gaps,
+  AST-estimated leaf kernel packing, and multi-segment relocated `SWLN` panic
+  backtraces (preserving `0 PT_INTERP`, `0 RWX`, NX `PT_GNU_STACK`, separate
+  `PF_R` `.rodata`, and exact `840 B` x86-64 / `792 B` AArch64 `hello --strip`);
+  added 64-bit byte-bitset quantifier lowering, bounds-free SSE2 prefix-scan
+  tails, dead prefix-DP zero-init elision with 1-CMOV max-plus-1, 6-way
+  dual-accumulator modular products with fused unsigned constant remainders,
+  Kernighan `popcnt` loop lowering, and 2-step modular Fibonacci — cutting
+  96-task Language Index average Peak RSS by `23.5%` (`38.04 KiB -> 29.12 KiB`,
+  beating Metal's `32.71 KiB` with full ELF hardening), beating Metal on 40×
+  pure compute (`66.39 ms` vs `66.79 ms`), and shrinking `suite` (`-7.65%`),
+  `sweat-mcp`, `sgrep`, `sgit`, and the compiler binary (`-102 KiB`).
+- **Core algorithms, `std.math`, float formatting, and HNSW vector search (`stdlib_collections`, `stdlib_extra`, `stdlib_src`, `packages/vector-search`):**
+  upgraded `sort_unstable[T: Ord]` to zero-allocation Pattern-Defeating
+  BlockQuicksort (`pdqsort`) plus in-place American Flag MSD radix for integer
+  types (`5.04x` on 200k `Int`, `2.20x` on 200k `F64`); added 3-pass L1
+  MSD+LSD hybrid radix sorts (`1.87x` on `sort_ints`, `1.72x` on
+  `sort_u64_pairs`) plus new IEEE-754 order-preserving `sort_f64s` (`4.14x`
+  faster than pdqsort / `9x` over baseline), `sort_f32s` (`6.58x`), and
+  `sort_i32s`; upgraded `BinaryHeap` to branchless Floyd bottom-up sift-down
+  with reusable scratch APIs and `select_nth_unstable` to Floyd-Rivest `SELECT`
+  (`3.88x`); added `@forbid(unsafe)`-callable `UnionFind`, `dijkstra`,
+  `toposort`, and Myers 64-bit `edit_distance` (`20.7x` over DP); upgraded
+  `fmt_f64` (`2.29x`) and `String.from_f64` (`2.24x`) with bit-exact 128-bit
+  fast paths, `std.math` (`atan` `5.31x`, `sincos` `1.30x`, `exp` `1.21x`, `ln`
+  `1.15x`, `<= 1 ULP` and 3-target bit-identical), SWAR 8-digit decimal parsing
+  (`1.35x`), and HNSW `HnswScratch` reuse (`1.14x–1.18x`, `~655x` fewer build
+  allocations).
+- **CLI & developer tools performance overhaul (`sjq`, `sloc`, `syq`, `sfzf`, `scsv`, `ssort`, `sdiff`, `sgrep`, `records`, `sweat-mcp`, `sweat-vcs`):**
+  added zero-DOM RFC 8259 streaming validation & spaced-JSON shape replay in
+  `sjq` (`19x–62x`), reusable-buffer `pread_at` + SIMD LUT scanning + dynamic
+  work-stealing in `sloc` (`9.1x`), zero-copy span-to-`JsonDoc` YAML parsing &
+  zero-DOM sequence counting in `syq` (`13x–18x`), AVX2 anchor skipping &
+  zero-copy mmap spans in `sfzf` (`4.7x–6.9x`), continuous AVX2 projection &
+  zero-alloc quoted parsing in `scsv` (`3.6x` quoted `--where`), parallel
+  MSD/LSD keyed radix sorting in `ssort` (`2.1x–4.75x`), AVX2 `mem_last_diff`
+  suffix trimming & `fstat`/`mmap` `-q` fast-path in `sdiff` (`5x–21.8x`),
+  dynamic decoder affinity & bulk byte ops in `sgrep -z` (`2.27x`, nearly `2x`
+  faster than `rg`), lazy dictionary/doc loading & zero-DOM schema indexing in
+  `sweat-mcp` (`6.2x` startup), and bucketed `pread_at` pack reads + shared
+  `PackStore` merge-train caching in `sweat-vcs` (`5.25x` pack verify, `1.98x`
+  50-agent AST merge train) — all passing `safety-audit --strict` (`10/10`).
+
+- **Contract-seeded optimizer & bitwise verification (`contract_verify`, `opt`, `guarded_index`):**
+  added bitwise interval analysis (`&`, `|`, `^`, `<<`, `>>`) and pure bitwise
+  elision to the static contract verifier; seeded `opt.swt` value-range proofs
+  and `guarded_index.swt` bounds proofs from function `requires` clauses across
+  x86-64, AArch64, and WASM32; widened `RANGE_LOCALS` to 16 with bitwise/shift
+  range propagation so readable contracts eliminate redundant overflow and
+  bounds checks automatically.
+- **Register allocator & x86-64 codegen (`regalloc`, `x64`, `codegen`):**
+  enabled caller-saved scratch GPRs (`R8`/`R9`) on clean call-free fast paths
+  in `fails` functions via precise exit/fail/try clobber tracking (lowering
+  the scratch GPR threshold from 3 to 2); added store-to-ALU/CMP forwarding,
+  redundant `movzx` u8 elision, identity-cast unwrapping, direct `addr_of` and
+  bounded add/sub `lea`, zero-`movzx` byte stores, and zero-spill cheap-scalar
+  saturating/checked intrinsics.
+- **Faster compiler self-build & lower memory (`mem`, `x64`, `guarded_index`, `elf`, `baremetal`, `sys`, `lexer`, `parser`, `ast`, `types`):**
+  cached 64-bit hashes in `Interner` and `ro_ht`, staged immortal string
+  literals directly in `.rodata` tail, added monotonic `BranchMap` remap
+  cursors and 64-bit word function moves, replaced per-helper whole-program
+  scans with a lazy `GiCallIndex` shared across all three backends, streamed
+  static PIE and multi-section ELF images directly to disk with zero-copy
+  `.text`/`.rodata` borrowing, switched `NodeMeta.const_val` reads/writes to
+  single 64-bit ops, and skipped unnecessary `macro_line`, `Span`, and leaf
+  AST-depth work on hot parse paths — cutting compiler self-build median
+  time by `11.5%` (`4.76 s -> 4.21 s`), Peak RSS by `43.4 MiB`, and debug
+  arena peak by `60.5 MB` with bit-exact `stage2 == stage3`.
+- **x86-64, AArch64, and WASM32 backend codegen (`x64`, `codegen`, `a64`, `codegen_a64`, `wasm`):**
+  added x86-64 64-bit/32-bit bitwise logic-flags forwarding (`and`/`or`/`xor`
+  eliding redundant `test r, r`) and nested 64-bit identity-cast unwrapping
+  for zero-spill cheap scalars; added AArch64 cached-hash `.rodata` dedup,
+  register-indexed/immediate zero-spill `load_u*`/`store_u*`, X29 store-to-load
+  forwarding, `uxtb`/`uxth` and back-to-back `mov` elision, immediate 64-bit
+  `adds`/`subs`, and fused `cbz`/`cbnz`/`cmp + b.cond` branches across `if`,
+  `else if`, and `while` — cutting the AArch64 compiler binary by `562 KiB`
+  and AArch64 cross-compile time by `13.6%` (`6.91 s -> 5.97 s`); added
+  WASM32 compaction peepholes (`const 0; eq -> eqz`, NaN-safe integer
+  comparison inversion, algebraic identity elision, and double-`eqz` branch
+  elision).
+
+- **WASM32 backend codegen, compaction, VRF, and bulk-memory (`wasm`, `codegen_wasm`):**
+  inlined trap-only `() -> ()` helpers directly to single-byte `unreachable`,
+  eliminated dead unread locals and `local.set; local.get` temporary spills,
+  added 2-pass bytecode peepholes (`extend+wrap`, `const 0; extend`,
+  `tee; drop -> set`, `pure; drop`), switched `NK_EX_ARRAY_REP` zero-init,
+  `INTR_COPY_BYTES`, `rt_memcpy`, and `rt_bzero` to bulk-memory `memory.fill`/
+  `memory.copy` (`-360 B` per runtime module; `-15.2%` stripped WASM exports),
+  added zero-spill method `.rotl`/`.rotr` and constant-count 32-bit `i32.rotl`/
+  `i32.rotr`, added zero-scratch checked const-mul/add/sub/shift and compound
+  `arr[base + C]` dominating VRF narrowing with void `if-else` immutable VRF
+  joins, nested void `if (A && B)` blocks, `if cond { continue/break }` →
+  `br_if`, condition-inversion branch flips, multi-arg zero-copy inline
+  aliasing, and straight-line leaf inlining — shrinking `add.wasm` by `9.8%`
+  (`92 -> 83 B`) and `chess.wasm` by `14.0%` (`14,659 -> 12,607 B`) while
+  accelerating chess perft by `1.15x` on `sp5` (`20.92 -> 18.27 ms`, `95.4%`
+  of Clang `-O3`) and `1.08x` on `kw4` (`15.67 -> 14.57 ms`, `98.9%` of Clang
+  `-O3`).
+- **Hardware FP intrinsics, direct-XMM codegen, and F32/sub SIMD (`types`, `sema`, `opt`, `realtime`, `x64`, `rt_emit`, `codegen`, `a64`, `codegen_a64`, `wasm`, `codegen_wasm`, `macho_pe`, `std.math`):**
+  added `@realtime`-safe `std.rt` hardware FP intrinsics (`f32_abs`, `f64_abs`,
+  `f32_floor`/`ceil`/`trunc`, `f64_floor`/`ceil`/`trunc`, `hw_fma_ok`,
+  `hw_f32_fma`, `hw_f64_fma`) across all four native/WASM backends (CPUID-guarded
+  SSE4.1 `roundss`/`roundsd` + FMA3 `vfmadd213ss`/`sd` with register-preserving
+  baseline SSE2 fallback on x86-64, mandatory `fabs`/`frintm`/`frintp`/`frintz`/
+  `fmadd` on AArch64 Linux & macOS, single-byte MVP `f32`/`f64` opcodes on
+  WASM32, and baseline-safe PE lowering on Windows); added exact IEEE-754
+  single-rounding `std.math.fma(x: F64, y: F64, z: F64)` (hardware FMA +
+  128-bit integer fallback), inlined pure leaf `std.math` helpers with direct
+  SSE flag branches (`gen_compare_flags` for `<`/`<=`/`>`/`>=` and `x == x`/
+  `x != x` NaN checks), direct `movss` lowering for `f32_from_bits(load_u32)`,
+  folded `addss`/`mulss` struct-field loads, dead `xmm0 -> rax -> xmm0` float
+  return elision, loop-hoisting `reduction_call` support for module-qualified
+  pure calls and `comptime if`, exact IEEE-754 elementwise subtraction
+  (`pair_sub`: `vsubps`/`vsubpd`/`fsub.4s`/`fsub.2d`/`f32x4.sub`/`f64x2.sub`),
+  and WASM32 `f32x4` SIMD128 auto-vectorization — delivering `3.57x` on
+  `clamp_fma_abs_f32`, `2.77x` on `floor_ceil_trunc_f64`, and `5.72x` on
+  `sub_f32_simd`.
+- **Binary size reduction, runtime allocator security, and WASM32 string speed (`codegen`, `codegen_a64`, `codegen_wasm`):**
+  added hash-consed out-of-line Return-Cleanup Drop-Suffix DAGs (void, `sret`,
+  and register returns), direct `sret` error writes on `Result` `?` failure,
+  and zero-spill deferred call arguments (immortal `.rodata` literals,
+  fixed-home/callee-saved `ref`/`inout` locals & params, and constant scalars)
+  across both x86-64 and AArch64, plus direct `movdqu` memory-to-memory copies,
+  immediate call-temp frame reclamation, and direct string-literal/local
+  operand loading on x86-64 — shrinking stripped real binaries by `8.1%–15.3%`
+  (`sweat-mcp` `-15.25%` x64 / `-13.60%` AArch64, `sgit` `-10.00%` x64 /
+  `-7.59%` AArch64, `seval` `-8.13%`, `sweat` compiler `-9.40%` / `-2.0 MB`)
+  while keeping `examples/hello --strip` at exact `840 B` (x86-64) and `792 B`
+  (AArch64); hardened AArch64 `_SW_alloc` (`>= 2^63` guard, carry-checked bump
+  wrap, `mmap == 0` guard) and replaced 1-byte slab/large-cache zeroing loops
+  with 16-byte `stp xzr, xzr`; hardened WASM32 `rt_free`/`rt_rc_*` with
+  `0xdeadf00d` double-free/UAF poisoning, immortal `.rodata` rejection, slab
+  class validation, and live-counter underflow traps; added 16-byte SIMD128
+  (and 8-byte scalar `--no-simd`) prefix skipping in WASM32 `rt_str_cmp`
+  (`3.70x` on 257 B prefixes) and direct `.rodata` `println`/`print` lowering
+  shrinking `examples/hello` on WASM32 by `55.86%` (`512 B -> 226 B`).
+
+### Audio, DSP, graphics, vector math, SIMD, and GPU (`std.dsp`, `std.audio`, `std.flac`, `std.image`, `std.font`, `std.vecmath`, `std.simd`, `sweat-gpu`)
+
+- **Real-time audio synthesis, effects, MIDI SMF, and FLAC (`std.dsp`, `std.audio`, `std.flac`):**
+  added `@realtime`, `@forbid(unsafe)`-callable DSP primitives: PolyBLEP
+  `Oscillator` (`Waveform`: `Sine`/`Saw`/`Square`/`Triangle`/`Pulse`),
+  `NoiseGenerator` (`White`/`Pink`/`Brown`), `Adsr` envelope, Cytomic ZDF
+  `Svf` (`Lowpass`/`Highpass`/`Bandpass`/`Notch`/`Peak`/`Allpass`),
+  fractional `DelayLine`, stereo Schroeder-Moorer `Freeverb`, `Compressor`,
+  `Limiter`, musical pitch helpers (`midi_to_freq`, `freq_to_midi`,
+  `semitones_to_ratio`, `cents_to_ratio`), `pan_mono_to_stereo`,
+  `stereo_width`, `fft_magnitudes_f32`, `fft_power_db_f32`, and
+  `fft_convolve_f32`; added zero-libc Standard MIDI File (SMF Format 0 & 1)
+  `midi_decode`/`midi_decode_with_limits`/`midi_encode` with running status
+  and strict VLQ/track/SysEx bomb caps; upgraded FFT/RFFT to Radix-4 DIT
+  (`3.13x` `Fft` 4096, `3.09x` `FftF32` 4096, `3.82x` `RealFftF32` 4096),
+  polyphase `Resampler` (`10.82x` Q2), bulk PCM/WAV conversion (`7.93x` PCM
+  S16, `6.28x` WAV S16), stereo/buffer mixing (`2.98x`), and raw-pointer
+  `clz`/specialized-LPC/MD5 FLAC (`2.70x` decode, `2.32x` encode, `2.44x` MD5;
+  bit-exact against `flac -d`/`ffmpeg` and 7,700 hostile fuzz streams).
+- **Image codecs, 2D anti-aliased vector graphics, filters, and font rasterizer (`std.image`, `std.font`):**
+  added zero-libc QOI v1.0 (`qoi_encode`/`qoi_decode`/`qoi_decode_with_limits`),
+  BMP (`bmp_encode`/`bmp_decode`/`bmp_decode_with_limits`), PPM P6
+  (`ppm_encode`/`ppm_decode`/`ppm_decode_with_limits`), and magic-sniffing
+  `image_decode`/`image_decode_with_limits` with strict `ImageLimits` and
+  overflow hardening; added AA `fill_circle_aa`, `stroke_circle_aa`,
+  `draw_line_aa`, `fill_triangle_aa`, `fill_polygon`, `draw_quad_bezier`,
+  `draw_cubic_bezier`, `BlendMode` (`SrcOver`/`Src`/`Add`/`Multiply`/`Screen`)
+  + `blit_blend`, `fill_linear_gradient`, `fill_radial_gradient`, O(1)/px
+  3-pass `box_blur`/`gaussian_blur`, Catmull-Rom `resize_bicubic`, `crop`,
+  flips/rotations, `premultiply_alpha`/`unpremultiply_alpha`, and
+  `generate_mipmaps`; eliminated per-block JPEG allocations and per-pixel
+  divisions/copies across PNG, JPEG, 2D raster, and `std.font` — delivering
+  `18.87x` on `fill_rrect`, `7.24x` on `resize_nearest`, `4.87x` on
+  `blit_alpha`, `3.24x` on `resize_bilinear`, `2.82x–2.83x` on JPEG decode,
+  `2.54x` on PNG encode, `2.11x` on JPEG encode, and `1.84x` on PNG decode.
+- **Vector math, perceptual color spaces, audio/pixel SIMD, and `sweat-gpu` layouts (`std.vecmath`, `std.simd`, `packages/sweat-gpu`):**
+  added lazy-initialized 256-entry exact `F32` sRGB LUT (`srgb8_to_linear`,
+  `81.07x` on `Color.from_rgba_u32`), `Oklab` + HSV/HSL/Oklab/luminance/
+  premultiply/Reinhard/ACES tone mapping on `Color`, `smoothstep_f32`,
+  `smootherstep_f32`, `barycentric_2d`, `Vec2.{rotate, angle}`,
+  `Vec3.{refract, project}`, `Transform`, `Mat4.{normal_matrix, decompose,
+  transform_points_batch}` (`8.39x`), `Aabb.{surface_area, longest_axis}`,
+  division-free `ray_aabb_inv` (`1.82x`), `point_segment_dist_sq`, `Capsule`,
+  `ray_capsule`, and faster `Mat4.try_inverse` (`1.50x`) / `mul_mat4` (`1.37x`);
+  added auto-vectorized `std.simd` audio & pixel kernels (`f32_energy` `6.80x`,
+  `f32_lerp` `25.53x`, `f32_sqrt`, `f32_sub`, stereo interleave/deinterleave,
+  `f32_to_s16_le`/`s16_le_to_f32` at `261 M samples/s`, `u8_rgba_to_bgra`
+  `14.95x`, branchless SWAR `u8_premultiply_rgba` `1.69x`, and
+  `u8_blend_over_rgba` `1.63x`); added `@forbid(unsafe)` std140/std430
+  `UniformPacker`, `VertexLayoutBuilder`, `Mat3` packing, and SPIR-V stage I/O
+  validation (`find_input`, `find_output`, `validate_stage_link`) to `sweat-gpu`.
+
+### Standard library performance (`std.compress`, `std.xz`, `std.pqc`, `std.sqlite`, `std.collections`, `std.strings`, `std.core`, `std.json`, `std.regex`, `std.toml`)
+
+- **Compression encoders, decoders, checksums, and XZ (`std.compress`, `std.xz`):**
+  added level-aware RFC 8878 Zstandard compression (`L1` fast hash + entropy
+  prefilter at `735 MB/s` / `1,258 MB/s` random; `L2..L5` 4 MiB cross-block
+  sliding window + lazy chain; `L6..L19` 8 MiB window + cascading lazy match),
+  full 0..255 2-state FSE-compressed Huffman weights, treeless Huffman reuse,
+  and adaptive Predefined/RLE/Custom/Repeat FSE sequence tables — cutting
+  `codegen x4` size by `39.6%–46.5%` and beating `/usr/bin/zstd -3/-6/-9`
+  ratio (`270.9 KB` vs `293.9 KB` at L3, `247.8 KB` vs `254.0 KB` at L6,
+  `240.2 KB` vs `245.0 KB` at L9); upgraded DEFLATE/zlib/gzip encoders (zero
+  input copy, 64-bit XOR+`ctz` match extension, dedicated fast `L1` at
+  `312–329 MB/s` / `1.76x–1.86x` / `1.64x` faster than C `zlib -1`, `L6` at
+  `110 MB/s` / `1.52x` / `1.96x` faster than C `zlib -6`, `L9` `2.50x` faster
+  than C `zlib -9`), LZ4 block/frame compressors (`691 / 644 MB/s`, `+18%`,
+  `3.0–6.3 GB/s` on random/text), 128-byte SWAR Adler-32 (`10.7 GB/s`, `1.60x`,
+  `2.42x` faster than C `zlib`), and call-free 6-arg XZ/LZMA2 decompression
+  with slicing-by-8 CRC-64-XZ (`3.28x`, `26.9 -> 88.4 MB/s` on the 20 MB
+  bootstrap binary). Added 4-stream interleaved Zstd Huffman decoding with
+  compact `4 KiB` `U16` LUT, tight non-`fails` call-free Zstd sequence and LZ4
+  block/frame fast loops, zero-copy direct-into-`Bytes` one-shot decoding
+  (strictly bounded by `max_output` and ratio caps), inlined 4-lane
+  `xxh64_raw`/`xxh32_raw`, and a 10-bit DEFLATE primary lit/len LUT —
+  accelerating Zstd decompression by `4.87x` (`453 -> 2,325 MB/s`), LZ4 block
+  decompression to `6,038 MB/s`, LZ4 frame decompression to `3,348 MB/s`, and
+  DEFLATE inflate to `807 MB/s` (`+31%` faster than Python/C `zlib`).
+- **Constant-time post-quantum cryptography, SHA-3/SHAKE, Ed25519, and AEAD (`std.pqc`):**
+  replaced hardware divisions in FIPS 204 ML-DSA-65/87 with constant-time
+  Montgomery/Barrett NTT/INTT and division-free `Decompose`/`HighBits`
+  (`4.5x–6.4x` faster across keygen/sign/verify, byte-identical to OpenSSL
+  4.1.1); replaced FIPS 203 ML-KEM-1024 modular arithmetic with constant-time
+  Barrett NTT/INTT mod `3329` and division-free `Compress_d` (`3.21x–3.85x`
+  faster: `68 / 76 / 101 us`); upgraded FIPS 202 Keccak-f[1600] & SHA-3/SHAKE
+  sponge to 2-round unrolled constant-time permutation + 64-bit lane absorb/
+  squeeze (`9.64x–10.06x` faster: `426–523 MB/s`); upgraded RFC 8032 Ed25519
+  to constant-time Ref10 10-limb comb basepoint mult + Straus/wNAF public
+  verify (`43.5x` keygen `43 us`, `39.3x` sign `95 us`, `27.9x` verify
+  `148 us`, byte-identical to OpenSSL); and accelerated SHA-384 (`1.93x`,
+  `271 MB/s`), Poly1305 (`2.44x`, `1.69 GB/s`), ChaCha20-Poly1305 (`5.00x`
+  encrypt / `2.01x` decrypt, `1.19 GB/s`), and BLAKE2b (`1.54x`, `536 MB/s`).
+- **Pure-Sweat embedded SQLite, collections, and strings (`std.sqlite`, `std.collections`, `std.strings`):**
+  eliminated handle copies via in-place `Mutex[List[...]]` ownership, added
+  fast BE/LE `bswap` codecs, O(1) rightmost-leaf B-tree appends/splits,
+  eviction-safe cursor leaf caching, lazy 1/2-column decoding, single-pass
+  index checks, cached zero-copy prepared `INSERT`/point `SELECT`, direct
+  group aggregation, and hash-join execution for unindexed equi-JOINs —
+  accelerating unindexed equi-JOIN+ORDER BY `305.4x` (`4,460 -> 14.6 ms`),
+  50k PK lookup `12.17x`, 20k on-disk/WAL transactions `8.59x–10.18x`, and
+  100k-row on-disk lookup `2.26x` (`699 ms` vs Python C `sqlite3` `808 ms`,
+  `13%` faster than C `sqlite3`; `insert_100k` `9.5x` to `74 ms`, `group_by`
+  `18 ms` tied with C `sqlite3`); upgraded `std.collections` (`sort_strings`
+  hybrid MSD radix + 8B LCP `1.64x–3.84x`, SoA `LruCache` `1.88x`,
+  `BloomFilter` `1.28x–1.62x`, TimSort `sort_stable` `1.39x–1.51x`, word-level
+  `BitSet` `1.07x–1.13x`) and `std.strings` (`count_substr` `2.63x`,
+  `Builder.append_hex_u64` LUT `2.42x`, 8B `trim_ascii` `1.55x`).
+- **Core collections, decimal formatting, JSON, Regex, and TOML (`std.core`, `std.json`, `std.regex`, `std.toml`):**
+  packed 15-bit high hash fingerprints into live 64-bit `Map`/`Set`/TOML
+  bucket entries with zero memory overhead (`1.67x–1.82x` faster `String` map
+  lookups and collision probes); added division-free 200-byte pair-table
+  decimal formatting and CoW-safe `Bytes` bulk appends (`1.66x` faster
+  `push_u64`/`push_int`); split `std.json` scalar leaf parsing and bulk
+  serialization (`2.36x` faster 4096-element array parse, `1.73x` faster
+  serialize); and added compile-time SIMD literal-prefix, 1–2 byte, range,
+  and `^`-anchor prefilters to `std.regex` (`2,215x–97,445x` faster on 1 MB
+  inputs while preserving the `O(N*M)` ReDoS-proof Pike NFA).
+- **Networking, TLS/QUIC, mail, archives, parsers, encodings, crypto & core security hardening + speedups (`std.url`, `std.dns`, `std.tls`, `std.http`, `std.ws`, `std.quic`, `std.mail`, `std.archive`, `std.base64`, `std.base32`, `std.xml`, `std.toml`, `std.pqc`, `std.bin`, `std.zeroize`, `std.collections`, `std.strings`):**
+  - *Networking, TLS, QUIC & Mail:* enforced RFC 3986 scheme/authority/port
+    validation and accelerated `percent_encode`/`percent_decode` (`2.79x–3.97x`
+    mixed, `152.7x` clean decode); enforced strict RFC 1035 DNS label/wire caps
+    (`<= 63 B` labels, `<= 255 B` QNAME, no embedded `.`/controls); closed IP-SAN
+    `.trim()` bypass, enforced RFC 8446 §4.2.3 ECDSA curve-to-scheme binding,
+    hardened DER multi-byte tags, pre-sized TLS record buffers (`1.58x`
+    AES-128/256-GCM), and added complete `secure_zero` across TLS, QUIC, and
+    session tickets; hardened `std.http` client & server against CRLF/NUL/Host
+    splitting, response smuggling, header-count desync, leading-WS chunk sizes,
+    and O(N²) chunked/receive DoS; added 64-bit SWAR WebSocket masking (`5.88x`,
+    `2.66 GB/s`), RFC 6455 §5.5 control/UTF-8 close truncation, and fragment/
+    PING flood caps; hardened `std.quic` varint/ACK/token/H3 caps and `std.mail`
+    against SMTP smuggling (`CVE-2023-51764`), STARTTLS plaintext injection
+    (`CVE-2011-0411`), and IMAP literal injection.
+  - *Encodings, Archives, XML & TOML:* replaced branch chains in `std.base64`
+    and `std.base32` with 256-byte LUTs and overflow-guarded pre-sized buffers
+    (`8.18x` Base64 encode at `2.80 GB/s`, `4.87x` Base64 decode at `1.86 GB/s`,
+    `9.10x` Base32 encode at `2.30 GB/s`, `6.21x` Base32 decode at `1.88 GB/s`);
+    hardened `std.archive` against ZIP LFH-vs-CD filename polyglots, ZIP64
+    extra-field spoofing, O(N log N) overlap zip-bombs, drive-prefixed symlinks,
+    and non-atomic extraction collisions while eliminating `ZipWriter`/`TarWriter`
+    double-copies (`3.41x` `ZipWriter` at `1.76 GB/s`); added XML writer
+    comment/PI/attr breakout protection, DOCTYPE length caps, SWAR scanning
+    (`1.41x` stream), and cumulative TOML nesting depth enforcement (`1.27x` parse).
+  - *Crypto, PQC, Binary Serialization, Collections & Strings:* added
+    non-elidable `@inline(never)` + memory-fence zeroization across Poly1305,
+    ChaCha20/XChaCha20-Poly1305, BLAKE3/BLAKE2b/Argon2id, SHA-384/256/HMAC/HKDF,
+    AES-128-GCM, Ed25519, ML-DSA-65/87, and `std.zeroize`; fixed Poly1305 `h1`
+    carry propagation, a latent BLAKE3 `update_prefix_parallel` double-hash bug,
+    NIST SP 800-38D GCM length limits, `std.bin` varint shift & 32-bit width
+    bounds, `Deque`/`Builder.reserve` overflow, `EnumSet.clear_bit` toggle bug,
+    `sort_u64_pairs` OOM fallback, and `BloomFilter` zero-step/float-loop guards;
+    accelerated `std.bin` roundtrip `46.18x`, `percentile_i64` `1.77x`,
+    `blake3_xof` `1.45x`, `argon2id` `1.33x`, `blake2b` `1.26x`,
+    `btreemap_entries` `1.17x`, and `sha384` `1.08x`.
+
+### Standard library expansion (`std.mem`, `std.math`, `std.simd`, `std.collections`, `std.compress`, `std.path`, `std.strings`)
+
+- **`std.mem`:** unified safe embedded helpers alongside the `replace`
+  intrinsic: generic in-place `swap[T]` (works on Copy scalars, structs, CoW
+  collections, and move-only `Drop` resources), `align_up`/`align_down`/
+  `is_aligned`, `fill_bytes`/`zero_bytes`, `eq_bytes`/`cmp_bytes`, and
+  CoW-safe `copy_bytes_slice`.
+- **`std.math`:** added `@realtime` hardware-backed bit and integer utilities
+  (`popcount_u64`/`u32`, `leading_zeros_u64`, `trailing_zeros_u64`,
+  `bswap_u16`/`u32`/`u64`, `bit_reverse_u32`/`u64`, `is_power_of_two`,
+  `next_power_of_two`, `prev_power_of_two`, `ilog2_u64`, `ilog10_u64`,
+  `isqrt_u64`, binary `gcd_u64`/`gcd_int`, overflow-safe `lcm_u64`,
+  `clamp_int`/`u64`/`usize`, overflow-free `midpoint_u64`/`int`, `sign_int`,
+  `powi`).
+- **`std.simd`:** added `U32x4`, `I64x2`, and 8-lane `F32x8` vector types,
+  horizontal reductions (`hmin`/`hmax`/`hprod`/`hand`/`hor`/`hxor`), and bulk
+  `f32`/`i32`/`u8` kernels (`u8_popcount` at `29.4 GB/s`, `u8_sad` at
+  `2.8 GB/s`).
+- **`std.collections`:** added dynamic `BitSet`, adaptive natural merge
+  `sort_stable[T]`, zero-alloc 3-way MSD radix `sort_strings` (`2.48x` faster
+  than `sort_unstable` on 50k strings), `O(1)` `LruCache[K, V]` /
+  `StringLruCache[V]`, and `BloomFilter`.
+- **`std.compress`:** added `xxh32`/`xxh32_raw` and a spec-compliant zero-libc
+  LZ4 Block & Frame v1.6.x codec (`9.8 GB/s` text block compress, `2.46 GB/s`
+  decompress, verified bidirectional `/usr/bin/lz4` interop across all block
+  and checksum modes), and lowered slicing-by-8 CRC32/CRC32C threshold to
+  `16 B` with 64-bit loads (`8.0x` faster on `32 B` packets; `39.7 GB/s` on
+  `4 MiB`).
+- **`std.path` & `std.strings`:** added non-backtracking Thompson NFA
+  `glob_match` (ReDoS-immune), `file_stem`, `parent`, `components`,
+  `relative_to`, `split_once`/`rsplit_once`, `count_substr`, zero-alloc
+  `trim_ascii`, and zero-alloc `Builder.append_int`/`append_u64`/
+  `append_hex_u64`/`append_json_quoted`.
+
+### CLI tool performance (`ssha256sum`, `sb3sum`, `sjq`, `ssed`, `sgrep`, `packages/records`)
+
+- **`packages/hashcli` (`ssha256sum`, `sb3sum`):** adaptive small-file `read()`
+  vs large-file `mmap` hashing with reusable `64 KiB` buffers and shared
+  buffered output formatting (`5.79x` faster parallel 1,000-file batch,
+  `1.52x` faster single-CPU batch, `@forbid(unsafe)` preserved).
+- **`packages/records`, `apps/sjq`, `apps/ssed`:** added zero-copy
+  `Reader.open_readonly_input` (`MADV_SEQUENTIAL` + clean fallback) and
+  masked 64-bit literal matching in `locate()` — `2.24x` faster `sjq` JSON
+  array projection (`3,742 -> 286` minor page faults), `1.11x` faster NDJSON,
+  and `1.12x–1.29x` faster `ssed` filter/delete (`2.4x–3.0x` faster than GNU
+  `sed`).
+- **`apps/sgrep`:** added 1–2 byte DFA first-step `mem_find_pair` filtering in
+  `scan_split2_tight`, `mem_find_byte` directory NUL scanning, per-directory
+  prefix reuse, and direct buffered `-c` count formatting (`1.11x–1.12x`
+  faster regex search with `22%–24%` lower user CPU).
+- **`packages/sweat-vcs` (`sgit`):** added session-cached `PackStore` (cached
+  `.sidx` buffers + open `.spak` FDs), `O(N)` contiguous-range Merkle tree
+  construction, zero-copy OID/UTF-8/index decoding, pre-parsed `.gitignore`
+  rules, single-pass Linux `Directory` (`getdents64` + `stat_at_nofollow`)
+  walkers, and stat-cache `diff` — accelerating 1,500-file `sgit diff` by
+  `100.9x–132.2x` (`381.8 -> 2.89 ms`), `sgit status` by `5.84x–6.35x`,
+  `sgit add -A` by `5.78x`, and `sgit worktree status` by `5.39x` while
+  keeping `10/10` `@forbid(unsafe)` proved-safe with `0` safety-audit findings.
+- **`apps/sawk`, `apps/swc`, `apps/scsv`, `apps/sfd`, `apps/szstd`, `apps/sgzip`, `packages/codeccli`:**
+  added compile-time integer AST opcodes and raw-`Reader` predicate/literal
+  pre-filtering in `sawk` (`40.0x` on `/500/` log filter, `2.19x–4.87x` on
+  field/reduction queries); adaptive ASCII/SIMD UTF-8 `swc -m` (`2.98x`,
+  `10.2x` faster than GNU `wc -m`); single-pass SWAR row scanning in `scsv`
+  (`1.40x–1.77x`); zero-alloc path streaming and bitwise git-index decode in
+  `sfd` (`1.14x–1.80x`); and reusable `ZstdDecoder`, CoW `StreamSink`, and
+  `1 MiB` streaming buffers in `szstd`/`sgzip`/`codeccli` (`1.92x–2.71x`
+  faster bounded decompression with up to `50%` lower RSS).
+
+### Standard library: SIMD UTF-8/JSON scanning, radix sorting, streaming zlib, and Linux CoW / overlayfs primitives
+
+- **SIMD UTF-8, ASCII, and JSON structural scanning (`std.core`, `std.unicode`, `std.json`):**
+  accelerated `core_valid_utf8`, `utf8_char_count`, `String.is_ascii`,
+  `String.to_lower`/`to_upper`, `str_width`/`grapheme_count`, `json_quote`,
+  and `std.json` string parsing (`jp_str`, `jp_escaped`, `jp_spaces`) using
+  AVX2/SSE2 (x86-64), NEON (AArch64), and SIMD128 (WASM32) `mem_find_range`
+  and `mem_find_byte2` scans (`15.8x` faster 1 MiB ASCII UTF-8 validation at
+  `27.4 us`, `11.7x` faster escaped JSON string parsing, `4.9x` faster UTF-8
+  JSON strings, `3.55x` faster 4 KiB `json_quote`, and `0` allocs on empty
+  `json_quote`).
+- **High-performance LSD radix sorts (`std.collections`):** upgraded
+  `sort_ints` to an 8-bit 8-pass zero-branch LSD radix sort with adaptive
+  insertion-sort fallback (`<= 64`), single-buffer ping-pong allocation,
+  early-exit pass skipping, and MSB sign-bit flip, and added `sort_u64s`,
+  `sort_u32s` (4-pass), and `sort_u64_pairs` (key-value `(U64, U64)` radix
+  sort for pack indices, graph edges, and postings lists), verified across
+  x86-64, AArch64, and WASM32.
+- **Prefix-exact zlib decoding (`std.compress`):** added
+  `zlib_decompress_prefix` returning `(Bytes, USize)` with exact consumed
+  input byte counts for streaming Git Packfile v2 parsing.
+- **Kernel CoW & overlay mount primitives (`std.os`, `std.sandbox`):** added
+  `std.os.hard_link`, `std.os.clone_file_reflink` (`O_NOFOLLOW` +
+  `ioctl(FICLONE)`), `std.sandbox.mount_overlay` (rejecting mount-option
+  injection), `std.sandbox.unmount_dir`, and the Linux AArch64 `umount2`
+  syscall mapping (`166 -> 39`).
+
+### Native Sweat / TaseOS VCS (`packages/sweat-vcs` & `apps/sgit`)
+
+- Added zero-libc, `@forbid(unsafe)` library [`packages/sweat-vcs`](packages/sweat-vcs/ARCHITECTURE.md)
+  and 4-platform SDK binary [`sgit`](apps/sgit/README.md) (68/68 SDK parity
+  across Linux x86-64, Linux AArch64, macOS ARM64, and Windows x64, plus
+  `sweat-tools` registration).
+- Combines a Git-style CLI (`init`, `status [--json]`, `add`, `commit`,
+  `log`, `diff`, `branch`, `checkout`/`switch`, `merge`, `verify`) with
+  `jj`-style stable Change-IDs, first-class conflict objects, hash-chained
+  operation log (`sgit undo`), BLAKE3/Zstd pack store with `O(N)` 256-bucket
+  MSD radix `.sidx` indexes and `pread_at` lookups, 256-shard CAS refstore,
+  dual Ed25519 + ML-DSA-65 commit signing, Sweat AST declaration-level 3-way
+  semantic merge, pure-Sweat GitHub Packfile v2 + Smart HTTP v2 sync,
+  100k-agent `sgit serve` hub (PQC capability ACLs, batched AST merge train,
+  sealed `.sepk` epochs for `O(1)` pulls), and signed hash-chained TaseOS
+  Cortex `TCRX` v1 event streams.
+
+### Lightweight CoW worktrees, compiler `--sgit-worktree`, and `sweat-mcp` (60 tools)
+
+- **Shared-base lightweight worktrees:** one immutable base-tree cache at
+  `.sgit/worktrees/_bases/<tree_oid>/` with automatic tiering (`overlayfs`
+  when `--mount` is requested and permitted → Linux `FICLONE` reflink on
+  Btrfs/XFS → unprivileged hardlink → atomic copy), pure zero-checkout
+  overlay worktrees with `.deleted` tombstones, `O(1)` `(st_dev, st_ino)`
+  unchanged-file skipping on status/commit, `--checkout auto`, and `--json`
+  machine output (`20` full Btrfs `FICLONE` checkouts in ~185 ms).
+- **Direct compiler integration:** added `--sgit-worktree NAME` /
+  `--sgit-worktree=NAME` across `sweat build`, `check`, `lint`, `test`,
+  `run`, `bench`, `fmt`, `fix`, `inspect`, `safety-audit`, `query`, and
+  `lock`, plus bash/zsh/fish shell completions.
+- **`sweat-mcp` worktree, GPU & evaluation workflows (66 tools):** added
+  `sweat_sgit_worktree_list` and `sweat_sgit_worktree_status` (available in
+  read-only mode), plus `sweat_sgit_worktree_create`,
+  `sweat_sgit_worktree_commit`, and `sweat_sgit_worktree_remove`, optional
+  `worktree` targeting on `sweat_check`, `sweat_lint`, `sweat_test`,
+  `sweat_build`, and `sweat_gate`, `sweat_gpu_doctor` / `sweat_gpu_reflect`
+  (read-only) + `sweat_gpu_render`, `sweat_eval_list` / `sweat_eval_compare`
+  (read-only) + `sweat_eval_run`, and companion reporting in
+  `sweat_onboarding`.
+
+### Native Sweat GPU layer (`packages/sweat-gpu`, `apps/sgpu`, `spirv-to-sweat --reflect`)
+
+- Added `@forbid(unsafe)` library [`packages/sweat-gpu`](packages/sweat-gpu/README.md)
+  and 4-platform SDK binary [`sgpu`](apps/sgpu/README.md) (70/70 SDK parity).
+- Zero-dependency SPIR-V 1.0–1.6 binary reflector (`reflect_spirv`,
+  `validate_shader_module`, `emit_sweat_bindings`, plus `spirv-to-sweat --reflect`)
+  generating typed std140/std430 Sweat structs and zero-alloc byte packers.
+- Confined `#import`/`import` GLSL/WGSL shader bundler with cycle/escape
+  rejection, BLAKE3 bundle hashing, and reachability-based unused-helper pruning.
+- `sweat-motion`-compatible `UniformBlock` & `UniformAnimator` (analytical
+  springs + easing curves, `0` heap allocs/sample), deterministic portable
+  `MockGpu` with `render-graph` plan caching, push-constant auto-promotion
+  (`<= 128 B`), dirty-version uniform upload elision, PNG snapshot diffing,
+  and live hardware Vulkan 1.3 headless graphics + compute rendering (`draw_allocs = 0`).
+
+### Native Sweat evaluation framework (`packages/sweat-eval`, `apps/seval`)
+
+- Added `@forbid(unsafe)`, zero-libc library [`packages/sweat-eval`](packages/sweat-eval/README.md)
+  and 4-platform SDK binary [`seval`](apps/seval/README.md) with 35
+  deterministic checks (direct argv CLI, files/BLAKE3/dirs, strict JSON/TOML,
+  HTTP, unified-diff text & PNG pixel-delta snapshots, and 7 Sweat-native
+  quality gates: `sweat_check`, `sweat_lint_strict`, `sweat_safety_audit`,
+  `sweat_test_leaks`, `sweat_binary_max_bytes`, `sweat_stack_max_bytes`,
+  `sweat_allocs_max`).
+- Supports DAG `depends_on` wave scheduling with `-j N` parallelism, bounded
+  retries/flaky detection, ephemeral `sgit` CoW worktree isolation per trial,
+  policy profiles (`local-dev`, `strict-ci`, `release-gate`), run-to-run
+  regression comparison (`seval compare`), and 6 report formats (JSON,
+  NDJSON, Markdown, JUnit XML, TAP v14, and interactive HTML dashboard).
+
 ## Alpha 1.2 · 1.2.4
 
 [Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).

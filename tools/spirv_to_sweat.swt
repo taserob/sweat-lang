@@ -1,7 +1,7 @@
 /* Build from the repository root.
 ./build/sweat-stage2 build tools/spirv_to_sweat.swt --release --forbid-unsafe -o build/spirv-to-sweat
 
-build/spirv-to-sweat MODULE OUT.swt NAME=path.spv [NAME=...] [--check]
+build/spirv-to-sweat MODULE OUT.swt NAME=path.spv [NAME=...] [--reflect] [--compact] [--validate] [--check]
 build/spirv-to-sweat --ui packages/sweat-ui [--check] [--from-spv]
 build/spirv-to-sweat --triangle examples/vk-triangle [--check] [--from-spv]
 
@@ -10,7 +10,8 @@ glslangValidator (UI) or glslc (triangle), then validate with spirv-val.
 Use --from-spv to embed the checked-in binaries only.
 Both modes emit functions for Device.create_shader_module_words. The
 combined input limit is 4 MiB. Use --check to detect stale files without
-writing them.
+writing them. Pass --reflect in positional mode to also emit reflected
+stage/entry/local-size/binding/push-constant metadata and typed packers.
 */
 module spirv_to_sweat
 
@@ -19,7 +20,7 @@ use std.fs (atomic_write, is_file, read_bounded)
 use std.io (eprintln, println)
 use std.path (basename, dirname, is_abs, join, normalize)
 use std.proc (Command, exit)
-use std.rt (to_usize, zeroed_bytes)
+use std.rt (to_u8, to_u32, to_usize, zeroed_bytes)
 
 const LIMIT: USize = 4194304usize
 const HEX: String = "0123456789abcdef"
@@ -149,7 +150,515 @@ fn render_compact(name: String, path: String, data: String) fails String -> Stri
   out.join("")
 }
 
-fn embed(ref params: List[String], check: Bool, compact: Bool, do_validate: Bool) io fails String {
+// =========================================================================
+// Self-contained pure-Sweat SPIR-V reflection for `--reflect` mode
+// =========================================================================
+
+struct RefType {
+  tag: U32
+  width: U32
+  signedness: U32
+  elem_id: U32
+  count_or_id: U32
+  sampled: U32
+  members: List[U32]
+}
+
+struct RefDeco {
+  has_set: Bool
+  set: U32
+  has_binding: Bool
+  binding: U32
+  is_buffer_block: Bool
+  array_stride: U32
+  matrix_stride: U32
+}
+
+struct RefVar {
+  id: U32
+  ptr_type: U32
+  storage_class: U32
+}
+
+struct RefField {
+  name: String
+  offset: U32
+  size: U32
+  kind: String
+}
+
+struct RefBlock {
+  name: String
+  struct_name: String
+  set: U32
+  binding: U32
+  kind: String
+  struct_size: U32
+  fields: List[RefField]
+}
+
+fn empty_ref_deco() -> RefDeco {
+  RefDeco(has_set: false, set: 0u32, has_binding: false, binding: 0u32, is_buffer_block: false, array_stride: 0u32, matrix_stride: 0u32)
+}
+
+fn spv_decode_str(ref words: List[U32], start: USize, limit: USize) -> String {
+  var out = Bytes.empty()
+  var i = start
+  while i < limit {
+    let w = words[i]
+    var k = 0u32
+    while k < 4u32 {
+      let b = to_u8((w >> (k * 8u32)) & 255u32)
+      if b == 0u8 { return String.from_bytes(out) }
+      out.push(b)
+      k += 1u32
+    }
+    i += 1usize
+  }
+  String.from_bytes(out)
+}
+
+fn ref_stage_name(m: U32) -> String {
+  if m == 0u32 { return "vertex" }
+  if m == 1u32 { return "tess_control" }
+  if m == 2u32 { return "tess_eval" }
+  if m == 3u32 { return "geometry" }
+  if m == 4u32 { return "fragment" }
+  if m == 5u32 { return "compute" }
+  "unknown"
+}
+
+fn ref_align4(v: U32) -> U32 {
+  let r = v % 4u32
+  if r == 0u32 { return v }
+  v + (4u32 - r)
+}
+
+fn ref_type_kind(id: U32, ref types: Map[U32, RefType], depth: U32) -> String {
+  if depth > 16u32 { return "opaque" }
+  let t = match types.get(id) {
+    .some(x) { x }
+    .none { return "unknown" }
+  }
+  if t.tag == 2u32 { return "bool" }
+  if t.tag == 3u32 {
+    if t.signedness == 1u32 { return "i{t.width}" }
+    return "u{t.width}"
+  }
+  if t.tag == 4u32 { return "f{t.width}" }
+  if t.tag == 5u32 {
+    let ck = ref_type_kind(t.elem_id, types, depth + 1u32)
+    if ck == "f32" { return "vec{t.count_or_id}" }
+    if ck == "i32" { return "ivec{t.count_or_id}" }
+    if ck == "u32" { return "uvec{t.count_or_id}" }
+    return "vec{t.count_or_id}"
+  }
+  if t.tag == 6u32 { return "mat{t.count_or_id}" }
+  if t.tag == 7u32 { if t.sampled == 2u32 { return "storage_image" }; return "sampled_image" }
+  if t.tag == 8u32 { return "sampler" }
+  if t.tag == 9u32 { return "combined_image_sampler" }
+  if t.tag == 10u32 { return "array" }
+  if t.tag == 11u32 { return "runtime_array" }
+  if t.tag == 12u32 { return "struct" }
+  if t.tag == 13u32 { return ref_type_kind(t.elem_id, types, depth + 1u32) }
+  "unknown"
+}
+
+fn ref_type_size(id: U32, mat_stride: U32, ref types: Map[U32, RefType], ref decos: Map[U32, RefDeco], ref moff: Map[String, U32], ref mms: Map[String, U32], ref consts: Map[U32, U32], depth: U32) -> U32 {
+  if depth > 16u32 { return 0u32 }
+  let t = match types.get(id) {
+    .some(x) { x }
+    .none { return 0u32 }
+  }
+  if t.tag == 2u32 { return 4u32 }
+  if t.tag == 3u32 || t.tag == 4u32 { return if t.width >= 8u32 { t.width / 8u32 } else { 4u32 } }
+  if t.tag == 5u32 {
+    return ref_type_size(t.elem_id, 0u32, types, decos, moff, mms, consts, depth + 1u32) * t.count_or_id
+  }
+  if t.tag == 6u32 {
+    let cs = ref_type_size(t.elem_id, 0u32, types, decos, moff, mms, consts, depth + 1u32)
+    let st = if mat_stride > 0u32 { mat_stride } else if cs <= 16u32 { 16u32 } else { cs }
+    return st * t.count_or_id
+  }
+  if t.tag == 10u32 {
+    let cnt = consts.get(t.count_or_id) else 0u32
+    var st = ref_type_size(t.elem_id, 0u32, types, decos, moff, mms, consts, depth + 1u32)
+    match decos.get(id) {
+      .some(d) { if d.array_stride > 0u32 { st = d.array_stride } }
+      .none {}
+    }
+    return st * cnt
+  }
+  if t.tag == 12u32 {
+    var mx = 0u32
+    var cur = 0u32
+    for i in 0usize..t.members.len() {
+      let mk = "{id}:{i}"
+      let ms = mms.get(mk) else 0u32
+      let sz = ref_type_size(t.members[i], ms, types, decos, moff, mms, consts, depth + 1u32)
+      let off = moff.get(mk) else cur
+      if off + sz > mx { mx = off + sz }
+      cur = off + sz
+    }
+    return ref_align4(mx)
+  }
+  0u32
+}
+
+fn ref_upper(raw: String, fallback: String) -> String {
+  var b = Bytes.empty()
+  for i in 0usize..raw.len() {
+    let c = raw.byte_at(i)
+    if c >= 97u8 && c <= 122u8 { b.push(c - 32u8) }
+    else if (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) { b.push(c) }
+    else { b.push(95u8) }
+  }
+  if b.len() == 0usize { return fallback }
+  if b[0usize] >= 48u8 && b[0usize] <= 57u8 { return "S_" + String.from_bytes(b) }
+  String.from_bytes(b)
+}
+
+fn ref_pascal(raw: String, fallback: String) -> String {
+  var b = Bytes.empty()
+  var cap = true
+  for i in 0usize..raw.len() {
+    let c = raw.byte_at(i)
+    if c >= 97u8 && c <= 122u8 {
+      if cap { b.push(c - 32u8) } else { b.push(c) }
+      cap = false
+    } else if c >= 65u8 && c <= 90u8 {
+      b.push(c)
+      cap = false
+    } else if c >= 48u8 && c <= 57u8 {
+      if b.len() == 0usize { b.push(83u8) }
+      b.push(c)
+      cap = false
+    } else {
+      cap = true
+    }
+  }
+  if b.len() == 0usize { return fallback }
+  String.from_bytes(b)
+}
+
+fn ref_snake(raw: String, fallback: String) -> String {
+  var b = Bytes.empty()
+  for i in 0usize..raw.len() {
+    let c = raw.byte_at(i)
+    if c >= 65u8 && c <= 90u8 {
+      if b.len() > 0usize && b[b.len() - 1usize] != 95u8 { b.push(95u8) }
+      b.push(c + 32u8)
+    } else if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 {
+      b.push(c)
+    } else {
+      b.push(95u8)
+    }
+  }
+  if b.len() == 0usize { return fallback }
+  let res = String.from_bytes(b)
+  if b[0usize] >= 48u8 && b[0usize] <= 57u8 { return "f_" + res }
+  if res == "type" || res == "fn" || res == "let" || res == "var" || res == "in" || res == "ref" || res == "match" || res == "struct" || res == "enum" || res == "return" || res == "if" || res == "else" || res == "for" || res == "while" || res == "self" {
+    return "f_" + res
+  }
+  res
+}
+
+fn ref_sweat_ty(k: String) -> String {
+  if k == "f32" { return "F32" }
+  if k == "i32" { return "I32" }
+  if k == "u32" { return "U32" }
+  if k == "vec2" { return "[F32; 2]" }
+  if k == "vec3" { return "[F32; 3]" }
+  if k == "vec4" { return "[F32; 4]" }
+  if k == "ivec2" { return "[I32; 2]" }
+  if k == "ivec3" { return "[I32; 3]" }
+  if k == "ivec4" { return "[I32; 4]" }
+  if k == "uvec2" { return "[U32; 2]" }
+  if k == "uvec3" { return "[U32; 3]" }
+  if k == "uvec4" { return "[U32; 4]" }
+  if k == "mat4" { return "[F32; 16]" }
+  if k == "mat2" { return "[F32; 4]" }
+  ""
+}
+
+fn ref_escape_str(s: String) -> String {
+  var b = Bytes.empty()
+  b.push(34u8)
+  for i in 0usize..s.len() {
+    let c = s.byte_at(i)
+    if c == 34u8 || c == 92u8 { b.push(92u8); b.push(c) }
+    else if c >= 32u8 && c < 127u8 { b.push(c) }
+  }
+  b.push(34u8)
+  String.from_bytes(b)
+}
+
+fn render_reflection(
+  name: String,
+  path: String,
+  data: String,
+  inout seen_structs: Map[String, Bool],
+  inout needs_pack: Bool,
+  inout needs_f32: Bool,
+  inout needs_i32: Bool
+) fails String -> String {
+  if data.len() < 20usize || data.len() > LIMIT || data.len() % 4usize != 0usize {
+    fail "{path}: invalid SPIR-V size {data.len()}"
+  }
+  let count = data.len() / 4usize
+  var words: List[U32] = List.with_capacity(count)
+  for i in 0usize..count {
+    let base = i * 4usize
+    let w = to_u32(data.byte_at(base))
+      | (to_u32(data.byte_at(base + 1usize)) << 8u32)
+      | (to_u32(data.byte_at(base + 2usize)) << 16u32)
+      | (to_u32(data.byte_at(base + 3usize)) << 24u32)
+    words.push(w)
+  }
+  if words[0usize] != 0x07230203u32 { fail path + ": bad SPIR-V magic" }
+
+  var stage = "unknown"
+  var entry = ""
+  var entry_id = 0u32
+  var has_entry = false
+  var lx = 0u32
+  var ly = 0u32
+  var lz = 0u32
+
+  var names: Map[U32, String] = Map.empty()
+  var mnames: Map[String, String] = Map.empty()
+  var moff: Map[String, U32] = Map.empty()
+  var mms: Map[String, U32] = Map.empty()
+  var decos: Map[U32, RefDeco] = Map.empty()
+  var types: Map[U32, RefType] = Map.empty()
+  var consts: Map[U32, U32] = Map.empty()
+  var vars: List[RefVar] = List.empty()
+
+  var pos = 5usize
+  while pos < count {
+    let w0 = words[pos]
+    let wc = to_usize(w0 >> 16u32)
+    let op = w0 & 0xffffu32
+    if wc == 0usize || pos + wc > count { fail "{path}: malformed SPIR-V instruction at word {pos}" }
+    if op == 15u32 && wc >= 4usize && !has_entry {
+      stage = ref_stage_name(words[pos + 1usize])
+      entry_id = words[pos + 2usize]
+      entry = spv_decode_str(words, pos + 3usize, pos + wc)
+      has_entry = true
+    } else if op == 16u32 && wc >= 6usize && words[pos + 2usize] == 17u32 {
+      if !has_entry || words[pos + 1usize] == entry_id {
+        lx = words[pos + 3usize]
+        ly = words[pos + 4usize]
+        lz = words[pos + 5usize]
+      }
+    } else if op == 5u32 && wc >= 3usize {
+      let s = spv_decode_str(words, pos + 2usize, pos + wc)
+      if !s.is_empty() { names.set(words[pos + 1usize], s) }
+    } else if op == 6u32 && wc >= 4usize {
+      let s = spv_decode_str(words, pos + 3usize, pos + wc)
+      if !s.is_empty() { mnames.set("{words[pos + 1usize]}:{words[pos + 2usize]}", s) }
+    } else if op == 71u32 && wc >= 3usize {
+      let tid = words[pos + 1usize]
+      let dec = words[pos + 2usize]
+      var d = decos.get(tid) else empty_ref_deco()
+      if dec == 34u32 && wc >= 4usize { d.has_set = true; d.set = words[pos + 3usize] }
+      else if dec == 33u32 && wc >= 4usize { d.has_binding = true; d.binding = words[pos + 3usize] }
+      else if dec == 3u32 { d.is_buffer_block = true }
+      else if dec == 6u32 && wc >= 4usize { d.array_stride = words[pos + 3usize] }
+      else if dec == 7u32 && wc >= 4usize { d.matrix_stride = words[pos + 3usize] }
+      decos.set(tid, d)
+    } else if op == 72u32 && wc >= 5usize {
+      let mk = "{words[pos + 1usize]}:{words[pos + 2usize]}"
+      if words[pos + 3usize] == 35u32 { moff.set(mk, words[pos + 4usize]) }
+      else if words[pos + 3usize] == 7u32 { mms.set(mk, words[pos + 4usize]) }
+    } else if op == 20u32 && wc >= 2usize {
+      types.set(words[pos + 1usize], RefType(tag: 2u32, width: 32u32, signedness: 0u32, elem_id: 0u32, count_or_id: 0u32, sampled: 0u32, members: List.empty()))
+    } else if op == 21u32 && wc >= 4usize {
+      types.set(words[pos + 1usize], RefType(tag: 3u32, width: words[pos + 2usize], signedness: words[pos + 3usize], elem_id: 0u32, count_or_id: 0u32, sampled: 0u32, members: List.empty()))
+    } else if op == 22u32 && wc >= 3usize {
+      types.set(words[pos + 1usize], RefType(tag: 4u32, width: words[pos + 2usize], signedness: 0u32, elem_id: 0u32, count_or_id: 0u32, sampled: 0u32, members: List.empty()))
+    } else if op == 23u32 && wc >= 4usize {
+      types.set(words[pos + 1usize], RefType(tag: 5u32, width: 0u32, signedness: 0u32, elem_id: words[pos + 2usize], count_or_id: words[pos + 3usize], sampled: 0u32, members: List.empty()))
+    } else if op == 24u32 && wc >= 4usize {
+      types.set(words[pos + 1usize], RefType(tag: 6u32, width: 0u32, signedness: 0u32, elem_id: words[pos + 2usize], count_or_id: words[pos + 3usize], sampled: 0u32, members: List.empty()))
+    } else if op == 25u32 && wc >= 9usize {
+      types.set(words[pos + 1usize], RefType(tag: 7u32, width: 0u32, signedness: 0u32, elem_id: words[pos + 2usize], count_or_id: 0u32, sampled: words[pos + 7usize], members: List.empty()))
+    } else if op == 26u32 && wc >= 2usize {
+      types.set(words[pos + 1usize], RefType(tag: 8u32, width: 0u32, signedness: 0u32, elem_id: 0u32, count_or_id: 0u32, sampled: 0u32, members: List.empty()))
+    } else if op == 27u32 && wc >= 3usize {
+      types.set(words[pos + 1usize], RefType(tag: 9u32, width: 0u32, signedness: 0u32, elem_id: words[pos + 2usize], count_or_id: 0u32, sampled: 1u32, members: List.empty()))
+    } else if op == 28u32 && wc >= 4usize {
+      types.set(words[pos + 1usize], RefType(tag: 10u32, width: 0u32, signedness: 0u32, elem_id: words[pos + 2usize], count_or_id: words[pos + 3usize], sampled: 0u32, members: List.empty()))
+    } else if op == 29u32 && wc >= 3usize {
+      types.set(words[pos + 1usize], RefType(tag: 11u32, width: 0u32, signedness: 0u32, elem_id: words[pos + 2usize], count_or_id: 0u32, sampled: 0u32, members: List.empty()))
+    } else if op == 30u32 && wc >= 2usize {
+      var ms: List[U32] = List.empty()
+      for m in 2usize..wc { ms.push(words[pos + m]) }
+      types.set(words[pos + 1usize], RefType(tag: 12u32, width: 0u32, signedness: 0u32, elem_id: 0u32, count_or_id: 0u32, sampled: 0u32, members: ms))
+    } else if op == 32u32 && wc >= 4usize {
+      types.set(words[pos + 1usize], RefType(tag: 13u32, width: 0u32, signedness: 0u32, elem_id: words[pos + 3usize], count_or_id: 0u32, sampled: 0u32, members: List.empty()))
+    } else if op == 43u32 && wc >= 4usize {
+      consts.set(words[pos + 2usize], words[pos + 3usize])
+    } else if op == 59u32 && wc >= 4usize {
+      vars.push(RefVar(id: words[pos + 2usize], ptr_type: words[pos + 1usize], storage_class: words[pos + 3usize]))
+    }
+    pos += wc
+  }
+
+  var blocks: List[RefBlock] = List.empty()
+  var bind_descs: List[String] = List.empty()
+  var push_bytes = 0u32
+
+  for vi in 0usize..vars.len() {
+    let v = vars[vi]
+    let pt_id = match types.get(v.ptr_type) {
+      .some(pt) { if pt.tag == 13u32 { pt.elem_id } else { v.ptr_type } }
+      .none { 0u32 }
+    }
+    let d = decos.get(v.id) else empty_ref_deco()
+    let pd = decos.get(pt_id) else empty_ref_deco()
+    let vnm = names.get(v.id) else ""
+    let snm = names.get(pt_id) else ""
+    let is_pc = v.storage_class == 9u32
+    let is_bind = d.has_binding && (v.storage_class == 0u32 || v.storage_class == 2u32 || v.storage_class == 12u32)
+    if !is_pc && !is_bind { continue }
+
+    var bkind = "push_constant"
+    if !is_pc {
+      if v.storage_class == 12u32 || (v.storage_class == 2u32 && pd.is_buffer_block) { bkind = "storage_buffer" }
+      else if v.storage_class == 2u32 { bkind = "uniform_buffer" }
+      else { bkind = ref_type_kind(pt_id, types, 0u32) }
+    }
+
+    var fields: List[RefField] = List.empty()
+    var ssz = 0u32
+    if is_pc || bkind == "uniform_buffer" || bkind == "storage_buffer" {
+      match types.get(pt_id) {
+        .some(st) {
+          if st.tag == 12u32 {
+            var cur = 0u32
+            for mi in 0usize..st.members.len() {
+              let mk = "{pt_id}:{mi}"
+              let fnm = mnames.get(mk) else "field_{mi}"
+              let ms = mms.get(mk) else 0u32
+              let fsz = ref_type_size(st.members[mi], ms, types, decos, moff, mms, consts, 0u32)
+              let foff = moff.get(mk) else cur
+              let fk = ref_type_kind(st.members[mi], types, 0u32)
+              fields.push(RefField(name: fnm, offset: foff, size: fsz, kind: fk))
+              if foff + fsz > ssz { ssz = foff + fsz }
+              cur = foff + fsz
+            }
+            ssz = ref_align4(ssz)
+          }
+        }
+        .none {}
+      }
+    }
+    let label = if !vnm.is_empty() { vnm } else if !snm.is_empty() { snm } else { "block_{vi}" }
+    let s_label = if !snm.is_empty() { snm } else { label }
+    if is_pc {
+      if ssz > push_bytes { push_bytes = ssz }
+    } else {
+      let s_idx = if d.has_set { d.set } else { 0u32 }
+      bind_descs.push("set={s_idx},binding={d.binding},kind={bkind},name={label},bytes={ssz}")
+    }
+    blocks.push(RefBlock(name: label, struct_name: s_label, set: if d.has_set { d.set } else { 0u32 }, binding: d.binding, kind: bkind, struct_size: ssz, fields: fields))
+  }
+
+  let up = ref_upper(name, "SHADER")
+  let pascal_prefix = ref_pascal(name, "Shader")
+  var out: List[String] = List.empty()
+  out.push("\n/* Reflected metadata for {name} */\n")
+  out.push("pub const {up}_STAGE: String = {ref_escape_str(stage)}\n")
+  out.push("pub const {up}_ENTRY: String = {ref_escape_str(entry)}\n")
+  out.push("pub const {up}_LOCAL_SIZE: String = \"{lx},{ly},{lz}\"\n")
+  out.push("pub const {up}_LOCAL_SIZE_X: U32 = {lx}u32\n")
+  out.push("pub const {up}_LOCAL_SIZE_Y: U32 = {ly}u32\n")
+  out.push("pub const {up}_LOCAL_SIZE_Z: U32 = {lz}u32\n")
+  out.push("pub const {up}_BINDINGS: String = {ref_escape_str(bind_descs.join(\";\"))}\n")
+  out.push("pub const {up}_PUSH_BYTES: U32 = {push_bytes}u32\n")
+
+  for bi in 0usize..blocks.len() {
+    let blk = blocks[bi]
+    if blk.struct_size == 0u32 { continue }
+    var has_packable = false
+    for fi in 0usize..blk.fields.len() {
+      if !ref_sweat_ty(blk.fields[fi].kind).is_empty() { has_packable = true }
+    }
+    if !has_packable { continue }
+    needs_pack = true
+    var st_name = pascal_prefix + ref_pascal(blk.struct_name, "Block{bi}")
+    if seen_structs.get(st_name).is_some() { st_name = "{st_name}{bi}" }
+    seen_structs.set(st_name, true)
+    let b_up = up + "_" + ref_upper(blk.name, "BLOCK_{bi}")
+    out.push("pub const {b_up}_BYTES: USize = {blk.struct_size}usize\n")
+    out.push("pub struct {st_name} {\n")
+    var fnames: List[String] = List.empty()
+    var fseen: Map[String, Bool] = Map.empty()
+    for fi in 0usize..blk.fields.len() {
+      let sty = ref_sweat_ty(blk.fields[fi].kind)
+      if !sty.is_empty() {
+        var fnm = ref_snake(blk.fields[fi].name, "field_{fi}")
+        if fseen.get(fnm).is_some() { fnm = "{fnm}_{fi}" }
+        fseen.set(fnm, true)
+        fnames.push(fnm)
+        out.push("  pub {fnm}: {sty}\n")
+      } else {
+        fnames.push("")
+      }
+    }
+    out.push("}\n")
+    out.push("impl {st_name} {\n")
+    out.push("  pub fn byte_size() -> USize { {blk.struct_size}usize }\n")
+    out.push("  pub fn pack_into(ref self, inout dst: Bytes, base: USize) -> Bool {\n")
+    out.push("    if base + {blk.struct_size}usize > dst.len() { return false }\n")
+    for fi in 0usize..blk.fields.len() {
+      let fnm = fnames[fi]
+      if fnm.is_empty() { continue }
+      let f = blk.fields[fi]
+      if f.kind == "f32" {
+        needs_f32 = true
+        out.push("    spv_pack_u32(inout dst, base + {f.offset}usize, f32_bits(self.{fnm}))\n")
+      } else if f.kind == "u32" {
+        out.push("    spv_pack_u32(inout dst, base + {f.offset}usize, self.{fnm})\n")
+      } else if f.kind == "i32" {
+        needs_i32 = true
+        out.push("    spv_pack_u32(inout dst, base + {f.offset}usize, spv_i32_bits(self.{fnm}))\n")
+      } else if f.kind == "vec2" || f.kind == "vec3" || f.kind == "vec4" || f.kind == "mat2" || f.kind == "mat4" {
+        needs_f32 = true
+        let lanes: USize = if f.kind == "vec2" { 2usize } else if f.kind == "vec3" { 3usize } else if f.kind == "vec4" || f.kind == "mat2" { 4usize } else { 16usize }
+        for k in 0usize..lanes {
+          let loff = to_usize(f.offset) + k * 4usize
+          out.push("    spv_pack_u32(inout dst, base + {loff}usize, f32_bits(self.{fnm}[{k}usize]))\n")
+        }
+      } else if f.kind == "uvec2" || f.kind == "uvec3" || f.kind == "uvec4" {
+        let lanes: USize = if f.kind == "uvec2" { 2usize } else if f.kind == "uvec3" { 3usize } else { 4usize }
+        for k in 0usize..lanes {
+          let loff = to_usize(f.offset) + k * 4usize
+          out.push("    spv_pack_u32(inout dst, base + {loff}usize, self.{fnm}[{k}usize])\n")
+        }
+      } else if f.kind == "ivec2" || f.kind == "ivec3" || f.kind == "ivec4" {
+        needs_i32 = true
+        let lanes: USize = if f.kind == "ivec2" { 2usize } else if f.kind == "ivec3" { 3usize } else { 4usize }
+        for k in 0usize..lanes {
+          let loff = to_usize(f.offset) + k * 4usize
+          out.push("    spv_pack_u32(inout dst, base + {loff}usize, spv_i32_bits(self.{fnm}[{k}usize]))\n")
+        }
+      }
+    }
+    out.push("    true\n")
+    out.push("  }\n")
+    out.push("  pub fn pack_bytes(ref self) -> Bytes {\n")
+    out.push("    var buf = zeroed_bytes({blk.struct_size}usize)\n")
+    out.push("    let _ = self.pack_into(inout buf, 0usize)\n")
+    out.push("    buf\n")
+    out.push("  }\n")
+    out.push("}\n")
+  }
+  out.join("")
+}
+
+fn embed(ref params: List[String], check: Bool, compact: Bool, do_validate: Bool, do_reflect: Bool) io fails String {
   let mod_name = params[0usize]
   for part in mod_name.split(".") {
     if !identifier(part) { fail "invalid module name " + mod_name }
@@ -158,9 +667,12 @@ fn embed(ref params: List[String], check: Bool, compact: Bool, do_validate: Bool
   if do_validate {
     validator = find_tool("spirv-val")?
   }
-  var fragments: List[String] = List.empty()
-  fragments.push("module " + mod_name + "\n\n" + BANNER)
+  var body_fragments: List[String] = List.empty()
   var names: Map[String, Bool] = Map.empty()
+  var seen_structs: Map[String, Bool] = Map.empty()
+  var needs_pack = false
+  var needs_f32 = false
+  var needs_i32 = false
   let output_path = absolute_path(params[1usize])?
   var total = 0usize
   for i in 2usize..params.len() {
@@ -178,13 +690,28 @@ fn embed(ref params: List[String], check: Bool, compact: Bool, do_validate: Bool
     if do_validate {
       if validate(validator, data).is_err() { fail "SPIR-V validation failed for " + path }
     }
+    if do_reflect {
+      body_fragments.push(render_reflection(name, path, data, inout seen_structs, inout needs_pack, inout needs_f32, inout needs_i32)?)
+    }
     if compact {
-      fragments.push(render_compact(name, path, data)?)
+      body_fragments.push(render_compact(name, path, data)?)
     } else {
-      fragments.push(render(name, path, data, false)?)
+      body_fragments.push(render(name, path, data, false)?)
     }
   }
-  publish(params[1usize], fragments.join(""), check)?
+  var prefix = "module " + mod_name + "\n\n" + BANNER
+  if do_reflect && needs_pack {
+    var imp: List[String] = List.empty()
+    if needs_f32 { imp.push("f32_bits") }
+    if needs_i32 { imp.push("to_int"); imp.push("to_u32") }
+    imp.push("to_u8")
+    imp.push("zeroed_bytes")
+    prefix = prefix + "\nuse std.rt (" + imp.join(", ") + ")\n\nfn spv_pack_u32(inout dst: Bytes, off: USize, v: U32) -> Unit {\n  dst[off] = to_u8(v & 255u32)\n  dst[off + 1usize] = to_u8((v >> 8u32) & 255u32)\n  dst[off + 2usize] = to_u8((v >> 16u32) & 255u32)\n  dst[off + 3usize] = to_u8((v >> 24u32) & 255u32)\n}\n"
+    if needs_i32 {
+      prefix = prefix + "\nfn spv_i32_bits(v: I32) -> U32 {\n  to_u32(to_int(v) & 0xffffffff)\n}\n"
+    }
+  }
+  publish(params[1usize], prefix + body_fragments.join(""), check)?
 }
 
 @cfg(target_os = "windows")
@@ -291,9 +818,10 @@ fn run() io fails String {
   var from_spv = false
   var compact = false
   var do_validate = false
+  var do_reflect = false
   for i in 1usize..av.len() {
     if av[i] == "-h" || av[i] == "--help" {
-      println("usage: spirv-to-sweat MODULE OUT.swt NAME=path.spv ... [--compact] [--validate] [--check]")
+      println("usage: spirv-to-sweat MODULE OUT.swt NAME=path.spv ... [--reflect] [--compact] [--validate] [--check]")
       println("       spirv-to-sweat (--ui | --triangle) DIR [--check] [--from-spv]")
       return
     }
@@ -301,14 +829,15 @@ fn run() io fails String {
     else if av[i] == "--from-spv" { from_spv = true }
     else if av[i] == "--compact" { compact = true }
     else if av[i] == "--validate" { do_validate = true }
+    else if av[i] == "--reflect" { do_reflect = true }
     else { params.push(av[i]) }
   }
   if params.len() == 2usize && (params[0usize] == "--ui" || params[0usize] == "--triangle") {
     fixtures(params[1usize], params[0usize] == "--ui", check, from_spv)?
   } else if params.len() >= 3usize && !from_spv {
-    embed(params, check, compact, do_validate)?
+    embed(params, check, compact, do_validate, do_reflect)?
   } else {
-    fail "usage: spirv-to-sweat MODULE OUT.swt NAME=path.spv ... [--compact] [--validate] [--check] | (--ui | --triangle) DIR [--check] [--from-spv]"
+    fail "usage: spirv-to-sweat MODULE OUT.swt NAME=path.spv ... [--reflect] [--compact] [--validate] [--check] | (--ui | --triangle) DIR [--check] [--from-spv]"
   }
 }
 

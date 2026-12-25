@@ -1,0 +1,375 @@
+module sweat_vcs.refs
+
+@forbid(unsafe)
+@deny(unused_must_use)
+
+// 256-Shard Lock-Isolated Atomic CAS Refstore.
+//
+// Refs are sharded across .sgit/refs/shards/00.sref .. ff.sref keyed by
+// BLAKE3(ref_name)[0]. Each shard has its own independent lock file so
+// 100,000+ agents pushing to refs/agents/<agent-id>/* never contend on a
+// global packed-refs.lock.
+//
+// Shard binary format:
+//   [4B "SREF"][4B ver=1][4B entry_count]
+//   entries (sorted by ref_name):
+//     [4B name_len][name bytes][32B oid]
+//   [32B blake3_256 integrity trailer]
+
+use std.collections (sort_stable)
+use std.fs (exists)
+use std.path (join)
+use std.pqc (blake3_256)
+use std.rt (to_u32, to_usize)
+use sweat_vcs (
+  MAX_META_BYTES, MAX_REF_BYTES, Oid, acquire_lock_file, blake3_slice,
+  bytes_append, ensure_dir, hex_byte_2, is_zero_oid, list_dir_entries, oid_eq,
+  oid_from_hex, oid_to_hex, push_len_str, push_u32_le,
+  read_file_bytes_bounded, read_len_str, read_oid, read_u32_le, ref_shard_id,
+  release_lock_file, repo_sgit_dir, validate_ref_name, write_atomic_checked,
+  zero_oid
+)
+
+pub struct RefEntry {
+  pub name: String
+  pub oid: Oid
+}
+
+pub enum HeadState {
+  Symbolic(String)
+  Detached(Oid)
+}
+
+pub fn refs_shards_dir(repo_root: String) -> String {
+  join(join(repo_sgit_dir(repo_root), "refs"), "shards")
+}
+
+fn shard_file_path(repo_root: String, shard: U8) -> String {
+  join(refs_shards_dir(repo_root), hex_byte_2(shard) + ".sref")
+}
+
+fn shard_lock_path(repo_root: String, shard: U8) -> String {
+  join(refs_shards_dir(repo_root), hex_byte_2(shard) + ".lock")
+}
+
+fn head_file_path(repo_root: String) -> String {
+  join(repo_sgit_dir(repo_root), "HEAD")
+}
+
+fn encode_shard(ref entries: List[RefEntry]) -> Bytes {
+  var out = Bytes.with_capacity(64usize + entries.len() * 64usize)
+  (inout out).push(83u8)  // S
+  (inout out).push(82u8)  // R
+  (inout out).push(69u8)  // E
+  (inout out).push(70u8)  // F
+  push_u32_le(inout out, 1u32)
+  push_u32_le(inout out, to_u32(entries.len()))
+  var i: USize = 0usize
+  while i < entries.len() {
+    push_len_str(inout out, entries[i].name)
+    bytes_append(inout out, entries[i].oid.raw)
+    i += 1usize
+  }
+  let digest = blake3_256(out)
+  bytes_append(inout out, digest)
+  out
+}
+
+fn decode_shard(ref raw: Bytes) fails String -> List[RefEntry] {
+  if raw.len() < 44usize { fail "truncated ref shard" }
+  if raw[0usize] != 83u8 || raw[1usize] != 82u8 || raw[2usize] != 69u8 || raw[3usize] != 70u8 {
+    fail "bad ref shard magic"
+  }
+  let ver = read_u32_le(raw, 4usize)?
+  if ver != 1u32 { fail "unsupported ref shard version" }
+  let body_len = raw.len() - 32usize
+  let digest = blake3_slice(raw, 0usize, body_len)
+  if !sweat_vcs.oid_eq_bytes(raw, body_len, Oid(raw: digest)) {
+    fail "corrupt ref shard checksum"
+  }
+  let count = to_usize(read_u32_le(raw, 8usize)?)
+  var pos: USize = 12usize
+  var out: List[RefEntry] = List.with_capacity(count)
+  var i: USize = 0usize
+  while i < count {
+    let nm = read_len_str(raw, inout pos, MAX_REF_BYTES)?
+    let oid = read_oid(raw, inout pos)?
+    (inout out).push(RefEntry(name: nm, oid: oid))
+    i += 1usize
+  }
+  if pos != body_len { fail "trailing bytes in ref shard" }
+  out
+}
+
+fn read_shard_unlocked(repo_root: String, shard: U8) io fails String -> List[RefEntry] {
+  let path = shard_file_path(repo_root, shard)
+  if !exists(path) { return List.empty() }
+  let raw = read_file_bytes_bounded(path, MAX_META_BYTES)?
+  decode_shard(raw)?
+}
+
+pub fn get_ref(repo_root: String, ref_name: String) io fails String -> Option[Oid] {
+  validate_ref_name(ref_name)?
+  let shard = ref_shard_id(ref_name)
+  let entries = read_shard_unlocked(repo_root, shard)?
+  var lo: USize = 0usize
+  var hi = entries.len()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2usize
+    let cur = entries[mid].name
+    if cur == ref_name {
+      return Option.some(entries[mid].oid)
+    } else if cur < ref_name {
+      lo = mid + 1usize
+    } else {
+      hi = mid
+    }
+  }
+  Option.none
+}
+
+// Atomic Compare-And-Swap on a single ref inside its 1/256th shard.
+// - expected_old = none: ref must NOT exist (or force=true ignores expected_old)
+// - expected_old = some(oid): current value must equal oid (zero_oid means absent)
+// - new_oid = none: deletes the ref
+pub fn cas_ref(
+  repo_root: String,
+  ref_name: String,
+  expected_old: Option[Oid],
+  new_oid: Option[Oid],
+  force: Bool
+) io fails String -> Bool {
+  validate_ref_name(ref_name)?
+  let dir = refs_shards_dir(repo_root)
+  ensure_dir(dir)?
+  let shard = ref_shard_id(ref_name)
+  var lock = acquire_lock_file(shard_lock_path(repo_root, shard))?
+  let res = cas_ref_locked(repo_root, shard, ref_name, expected_old, new_oid, force)
+  release_lock_file(inout lock)
+  res?
+}
+
+fn cas_ref_locked(
+  repo_root: String,
+  shard: U8,
+  ref_name: String,
+  expected_old: Option[Oid],
+  new_oid: Option[Oid],
+  force: Bool
+) io fails String -> Bool {
+  let entries = read_shard_unlocked(repo_root, shard)?
+  var found_idx: Option[USize] = Option.none
+  var i: USize = 0usize
+  while i < entries.len() {
+    if entries[i].name == ref_name {
+      found_idx = Option.some(i)
+      break
+    }
+    i += 1usize
+  }
+  if !force {
+    match expected_old {
+      .none {
+        if found_idx.is_some() { return false }
+      }
+      .some(exp) {
+        if is_zero_oid(exp) {
+          if found_idx.is_some() { return false }
+        } else {
+          match found_idx {
+            .none { return false }
+            .some(idx) {
+              if !oid_eq(entries[idx].oid, exp) { return false }
+            }
+          }
+        }
+      }
+    }
+  }
+  var updated: List[RefEntry] = List.with_capacity(entries.len() + 1usize)
+  var inserted = false
+  var k: USize = 0usize
+  while k < entries.len() {
+    let cur = entries[k]
+    if cur.name == ref_name {
+      match new_oid {
+        .some(no) {
+          (inout updated).push(RefEntry(name: ref_name, oid: no))
+        }
+        .none {}
+      }
+      inserted = true
+    } else {
+      if !inserted && cur.name > ref_name {
+        match new_oid {
+          .some(no) {
+            (inout updated).push(RefEntry(name: ref_name, oid: no))
+          }
+          .none {}
+        }
+        inserted = true
+      }
+      (inout updated).push(cur)
+    }
+    k += 1usize
+  }
+  if !inserted {
+    match new_oid {
+      .some(no) {
+        (inout updated).push(RefEntry(name: ref_name, oid: no))
+      }
+      .none {}
+    }
+  }
+  let encoded = encode_shard(updated)
+  write_atomic_checked(shard_file_path(repo_root, shard), encoded)?
+  true
+}
+
+pub fn set_ref_force(repo_root: String, ref_name: String, ref oid: Oid) io fails String -> Unit {
+  let _ = cas_ref(repo_root, ref_name, Option.none, Option.some(oid), true)?
+}
+
+pub fn delete_ref(repo_root: String, ref_name: String) io fails String -> Unit {
+  let _ = cas_ref(repo_root, ref_name, Option.none, Option.none, true)?
+}
+
+pub fn list_refs(repo_root: String, prefix: String) io fails String -> List[RefEntry] {
+  let dir = refs_shards_dir(repo_root)
+  if !exists(dir) { return List.empty() }
+  let files = list_dir_entries(dir)?
+  var out: List[RefEntry] = List.empty()
+  var i: USize = 0usize
+  while i < files.len() {
+    let nm = files[i]
+    if nm.ends_with(".sref") {
+      let raw = read_file_bytes_bounded(join(dir, nm), MAX_META_BYTES)?
+      let shard_entries = decode_shard(raw)?
+      var j: USize = 0usize
+      while j < shard_entries.len() {
+        let e = shard_entries[j]
+        if prefix.is_empty() || e.name.starts_with(prefix) {
+          (inout out).push(e)
+        }
+        j += 1usize
+      }
+    }
+    i += 1usize
+  }
+  // Sort deterministically by ref name in O(N log N)
+  sort_stable(inout out, fn(a: RefEntry, b: RefEntry) -> Int {
+    if a.name < b.name { -1 } else if a.name > b.name { 1 } else { 0 }
+  })
+  out
+}
+
+// =========================================================================
+// HEAD & Symbolic Ref Management
+// =========================================================================
+
+pub fn write_head_symbolic(repo_root: String, ref_name: String) io fails String -> Unit {
+  validate_ref_name(ref_name)?
+  let txt = "ref: {ref_name}\n"
+  write_atomic_checked(head_file_path(repo_root), txt.as_bytes())?
+}
+
+pub fn write_head_detached(repo_root: String, ref oid: Oid) io fails String -> Unit {
+  let txt = oid_to_hex(oid) + "\n"
+  write_atomic_checked(head_file_path(repo_root), txt.as_bytes())?
+}
+
+pub fn read_head(repo_root: String) io fails String -> HeadState {
+  let raw = read_file_bytes_bounded(head_file_path(repo_root), 1024usize)?
+  let txt = raw.as_string().trim()
+  if txt.starts_with("ref: ") {
+    let target = txt.slice(5usize, txt.len()).trim()
+    validate_ref_name(target)?
+    return HeadState.Symbolic(target)
+  }
+  let oid = oid_from_hex(txt)?
+  HeadState.Detached(oid)
+}
+
+pub fn resolve_head_oid(repo_root: String) io fails String -> Option[Oid] {
+  match read_head(repo_root)? {
+    .Symbolic(target) { get_ref(repo_root, target)? }
+    .Detached(oid) { Option.some(oid) }
+  }
+}
+
+pub fn current_branch_name(repo_root: String) io fails String -> Option[String] {
+  match read_head(repo_root)? {
+    .Symbolic(target) {
+      if target.starts_with("refs/heads/") {
+        Option.some(target.slice(11usize, target.len()))
+      } else {
+        Option.some(target)
+      }
+    }
+    .Detached(_) { Option.none }
+  }
+}
+
+pub fn resolve_revision(repo_root: String, spec: String) io fails String -> Option[Oid] {
+  let s = spec.trim()
+  if s == "HEAD" || s == "@" {
+    return resolve_head_oid(repo_root)?
+  }
+  if s.starts_with("refs/") {
+    return get_ref(repo_root, s)?
+  }
+  // Try refs/heads/<spec>, refs/tags/<spec>, refs/remotes/<spec>
+  if validate_ref_name("refs/heads/" + s).is_ok() {
+    let b = get_ref(repo_root, "refs/heads/" + s)?
+    if b.is_some() { return b }
+    let t = get_ref(repo_root, "refs/tags/" + s)?
+    if t.is_some() { return t }
+    let r = get_ref(repo_root, "refs/remotes/" + s)?
+    if r.is_some() { return r }
+  }
+  if s.len() == 64usize {
+    match oid_from_hex(s) {
+      .ok(oid) { return Option.some(oid) }
+      .err(_) {}
+    }
+  }
+  Option.none
+}
+
+test "256-shard atomic CAS refstore handles hundreds of agent refs and rejects stale CAS" {
+  use std.os (TempDir)
+  use sweat_vcs (hash_object, OBJ_COMMIT)
+  let tmp = match TempDir.new("sgit-refs-test-") {
+    .ok(d) { d }
+    .err(_) { assert(false); return }
+  }
+  let root = tmp.path()
+  let c1 = hash_object(OBJ_COMMIT, b"commit-1") else { assert(false); return }
+  let c2 = hash_object(OBJ_COMMIT, b"commit-2") else { assert(false); return }
+
+  // Create main via CAS expecting absence
+  let ok1 = cas_ref(root, "refs/heads/main", Option.none, Option.some(c1), false) else { assert(false); return }
+  assert(ok1)
+  // Second create expecting absence MUST fail
+  let ok_dup = cas_ref(root, "refs/heads/main", Option.none, Option.some(c2), false) else { assert(false); return }
+  assert(!ok_dup)
+  // Stale CAS with wrong expected OID MUST fail
+  let ok_stale = cas_ref(root, "refs/heads/main", Option.some(c2), Option.some(c1), false) else { assert(false); return }
+  assert(!ok_stale)
+  // Valid CAS succeeds
+  let ok2 = cas_ref(root, "refs/heads/main", Option.some(c1), Option.some(c2), false) else { assert(false); return }
+  assert(ok2)
+
+  // Write 128 distinct agent refs distributed across shards
+  var i: USize = 0usize
+  while i < 128usize {
+    let rname = "refs/agents/agent-{i}/work"
+    let ok = cas_ref(root, rname, Option.none, Option.some(c2), false) else { assert(false); return }
+    assert(ok)
+    i += 1usize
+  }
+  let agent_refs = list_refs(root, "refs/agents/") else { assert(false); return }
+  assert(agent_refs.len() == 128usize)
+  let got = get_ref(root, "refs/heads/main") else { assert(false); return }
+  assert(got.is_some())
+}

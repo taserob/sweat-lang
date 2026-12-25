@@ -6,7 +6,7 @@ The [signed SDK](https://sweat.sh/downloads/) includes its own reference.
 
 | Server | Host | Tools | Purpose |
 |---|---|---:|---|
-| `sweat-mcp` | All SDK hosts | 55 | Onboarding, dictionary, source edits, compiler workflows, model checking, OCI images and motion |
+| `sweat-mcp` | All SDK hosts | 66 | Onboarding, dictionary, source edits, compiler workflows, model checking, lightweight `sgit` worktrees, `sgpu` shaders/renders, `seval` suites, OCI images and motion |
 | [`sweat mcp`](#built-in-compiler-server) *(deprecated)* | All SDK hosts | 10 | Legacy compiler-only subset; use `sweat-mcp` or `sweat query` |
 
 The standalone server also provides five reference resources on every host.
@@ -98,9 +98,23 @@ x86-64 Linux.
 
 - **Discover installed commands.** Call `sweat_tools` with
   `{"available_only":true}`, then `sweat_tool_help` with
-  `{"name":"spack"}` for a command's usage. The [67 SDK commands](../README.md#sdk-command-index)
+  `{"name":"spack"}` for a command's usage. The [70 SDK commands](../README.md#sdk-command-index)
   include utilities without dedicated MCP operations. The server exposes
   specific operations and help, with no general shell interface.
+- **Isolate parallel edits with `sgit` worktrees.** When `sgit` is
+  installed beside `sweat-mcp`, call `sweat_sgit_worktree_create` to
+  create a lightweight copy-on-write checkout (Btrfs/XFS `FICLONE`
+  reflink, hardlink to a shared read-only base tree, or Linux
+  `overlayfs`), inspect with `sweat_sgit_worktree_list` and
+  `sweat_sgit_worktree_status` (both available in read-only mode),
+  pass `worktree` directly to `sweat_check`, `sweat_lint`,
+  `sweat_test`, `sweat_build` or `sweat_gate`, then commit with
+  `sweat_sgit_worktree_commit` and remove with `sweat_sgit_worktree_remove`.
+- **Inspect shaders, render GPU frames, and run evaluations.** Use
+  `sweat_gpu_doctor` and `sweat_gpu_reflect` (read-only) plus
+  `sweat_gpu_render` (`SWEAT_MCP_EXEC=1`) when `sgpu` is installed, and
+  `sweat_eval_list` / `sweat_eval_compare` (read-only) plus `sweat_eval_run`
+  (`SWEAT_MCP_EXEC=1`) when `seval` is installed.
 - **Start with a preview.** `sweat_fix` previews edits unless `apply` is
   true. Add `lint:true` to include style fixes. For path-based `sweat_format`, specify `check:true` to avoid
   writing files. A build without `output` discards its temporary binary.

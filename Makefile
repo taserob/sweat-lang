@@ -15,12 +15,12 @@ PIPELINE_APPS = scut spaste ssort suniq shead stail ssed stranslate sxargs \
                 scurl sget ssha256sum sb3sum sps stopmon sfree syq scsv \
                 swatch stime stimeout
 EXTRA_CLI_APPS = sbat sfzf sloc ssd smd sproto stoml ssqlite sterm sweat-tools \
-                 senv shex sbase sjwt
+                 senv shex sbase sjwt sgit seval
 CLI_APPS = sfd sdu sjq sawk swc scat $(PIPELINE_APPS) $(EXTRA_CLI_APPS)
 SWEAT_UI = build/sweat-ui-demo
 GTK_CAP_SO = examples/tase-browser/native/libtase_browser_gtk_caption.so
 
-.PHONY: all stage0 bootstrap browser pqc sgrep sprof sapi $(CLI_APPS) cli-tools test-cli-tools sweat-ui smotion test-sgrep test-sweat-ui test-sweat-motion fuzz test bench bench-rust check-spec agent-dict clean
+.PHONY: all stage0 bootstrap browser pqc sgrep sprof sapi $(CLI_APPS) cli-tools test-cli-tools test-sweat-vcs test-sweat-eval test-sweat-gpu sweat-ui smotion sgpu test-sgrep test-sweat-ui test-sweat-motion fuzz test bench bench-rust check-spec agent-dict clean
 .PHONY: test-performance test-sawk bench-workloads analytics studio
 .PHONY: dev-tools sweat-mcp check-dev-tools test-charts test-chart-browser
 
@@ -105,7 +105,7 @@ test-pipeline-tools: $(PIPELINE_APPS) swc scat
 bench-pipeline-tools: $(PIPELINE_APPS) swc scat
 	@set -e; for suite in $(PIPELINE_TESTS); do python3 tests/test_$$suite.py --bench; done
 
-test-cli-tools: test-sgrep test-sawk test-sjq test-pipeline-tools $(CLI_APPS)
+test-cli-tools: test-sgrep test-sawk test-sjq test-pipeline-tools test-sweat-vcs test-sweat-eval $(CLI_APPS)
 	python3 tests/test_cli_benchmark.py
 	python3 tests/test_cli_tools.py
 	python3 tests/test_scomm.py
@@ -119,6 +119,26 @@ test-cli-tools: test-sgrep test-sawk test-sjq test-pipeline-tools $(CLI_APPS)
 	python3 tests/test_delim_project2.py --quick --compiler ./$(STAGE2)
 	python3 tests/test_http3_pipeline.py --compiler ./$(STAGE2)
 	python3 tests/test_sort_intrinsics.py
+
+test-sweat-vcs: sgit
+	./$(STAGE2) test packages/sweat-vcs --check-leaks --human
+	./$(STAGE2) safety-audit packages/sweat-vcs --strict
+	./$(STAGE2) safety-audit apps/sgit --strict
+	python3 tests/test_sweat_vcs_e2e.py
+
+test-sweat-eval: seval sgit
+	./$(STAGE2) test packages/sweat-eval --check-leaks --human
+	./$(STAGE2) safety-audit packages/sweat-eval --strict
+	./$(STAGE2) safety-audit apps/seval --strict
+	python3 tests/test_sweat_eval_e2e.py
+
+sgpu: bootstrap
+	./$(STAGE2) build apps/sgpu --no-cache --release --strip --features vulkan --link-c -o build/sgpu --human
+
+test-sweat-gpu: sgpu
+	./$(STAGE2) test packages/sweat-gpu --check-leaks --human
+	./$(STAGE2) safety-audit apps/sgpu --strict
+	python3 tests/test_sweat_gpu_e2e.py
 
 .PHONY: test-sjq
 test-sjq: sjq
@@ -412,7 +432,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.2.4
+RELEASE_BASE = sweat-1.2.6
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256
@@ -432,7 +452,7 @@ endif
 PREVIEW = $(RELEASE)-$(PREVIEW_ARCH)
 PREVIEW_PACKAGES = chart-input charts codeccli concurrency-check dataframe dispatch download ecs fibers \
 	frame-metrics hashcli jobs lineio numeric pipeline pool postgres procview property records redis \
-	render-graph service shader-reload simulation sweat-motion sweat-ui uring vector-search walk
+	render-graph service shader-reload simulation sweat-eval sweat-gpu sweat-motion sweat-ui sweat-vcs uring vector-search walk
 ifeq ($(PREVIEW_ARCH),x86_64)
 PREVIEW_COMPILER = build/sweat
 PREVIEW_INSTALLER = build/sweat-install
@@ -515,7 +535,7 @@ SDK_TARGET ?= linux-x86_64
 SDK_BIN = build/sdk-$(SDK_TARGET)/bin
 SDK_SUFFIX =
 SDK_FLAGS =
-SDK_APPS = sgrep sprof sapi $(CLI_APPS) spack smotion
+SDK_APPS = sgrep sprof sapi $(CLI_APPS) spack smotion sgpu
 SDK_TOOLS = $(notdir $(DEV_TOOLS))
 AARCH64_CC ?= aarch64-linux-gnu-gcc
 ifeq ($(SDK_TARGET),linux-aarch64)
@@ -552,7 +572,7 @@ sdk-binaries: bootstrap
 	@set -eu; mkdir -p $(SDK_BIN); \
 	compile() { ./$(STAGE2) build "$$1" $(SDK_FLAGS) --release --strip --no-cache --human -o "$(SDK_BIN)/$$2$(SDK_SUFFIX)"; }; \
 	compile compiler sweat; \
-	for app in $(filter-out smotion,$(SDK_APPS)); do compile "apps/$$app" "$$app"; done; \
+	for app in $(filter-out smotion sgpu,$(SDK_APPS)); do compile "apps/$$app" "$$app"; done; \
 	for tool in $(SDK_TOOLS); do \
 	  case "$$tool" in \
 	    gen-agent-dict) src=tools/agent-dict;; \
@@ -568,10 +588,14 @@ sdk-binaries: bootstrap
 	if test "$(SDK_TARGET)" = linux-aarch64; then \
 	  ./$(STAGE2) build apps/smotion $(SDK_FLAGS) --emit-obj --release --link-c --no-cache --human -o $(SDK_BIN)/../smotion.o; \
 	  $(AARCH64_CC) -pie -s -Wl,-z,relro,-z,now,-z,noexecstack -o $(SDK_BIN)/smotion $(SDK_BIN)/../smotion.o -ldl; \
+	  ./$(STAGE2) build apps/sgpu $(SDK_FLAGS) --emit-obj --release --features vulkan --link-c --no-cache --human -o $(SDK_BIN)/../sgpu.o; \
+	  $(AARCH64_CC) -pie -s -Wl,-z,relro,-z,now,-z,noexecstack -o $(SDK_BIN)/sgpu $(SDK_BIN)/../sgpu.o -ldl; \
 	elif test "$(SDK_TARGET)" = linux-x86_64; then \
 	  ./$(STAGE2) build apps/smotion --release --strip --link-c --no-cache --human -o $(SDK_BIN)/smotion; \
+	  ./$(STAGE2) build apps/sgpu --release --strip --features vulkan --link-c --no-cache --human -o $(SDK_BIN)/sgpu; \
 	else \
 	  compile apps/smotion smotion; \
+	  compile apps/sgpu sgpu; \
 	fi
 	python3 tests/sdk_parity.py --built "$(SDK_TARGET)" --built-dir "$(SDK_BIN)"
 
