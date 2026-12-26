@@ -1167,7 +1167,7 @@ pub fn dns_query_a_server(server: Ipv4Addr, port: U32, domain: String, timeout_m
     }
     var pr: Int = 0
     loop {
-      let nrp = unsafe { syscall(7, pfd, 1, rem_ms) }
+      let nrp = unsafe { std.core.poll_raw(pfd, 1usize, to_int(rem_ms)) }
       if nrp == -4 { continue }
       pr = nrp
       break
@@ -1291,7 +1291,7 @@ use std.pqc (
   mlkem1024_keygen, mlkem1024_encaps, mlkem1024_decaps, mlkem1024_decaps_checked, mlkem1024_validate_ek,
   ed25519_keygen, ed25519_public_key, ed25519_sign, ed25519_verify,
   mldsa87_keygen, mldsa87_keygen_derand, mldsa87_sign, mldsa87_verify,
-  random_bytes, constant_time_eq, ct_eq, zeroize, secure_zero, secure_zero_raw
+  random_bytes, constant_time_eq, ct_eq, ct_eq_mask, zeroize, secure_zero, secure_zero_raw
 )
 
 pub const TLS_AES_128_GCM_SHA256: U32 = 0x1301u32
@@ -1331,6 +1331,9 @@ pub struct TlsConfig {
   pub enable_mlkem1024: Bool
   pub enable_hybrid_mlkem1024: Bool
   pub alpn_protocols: List[String]
+  /// One or two SHA-256 digests of the leaf's DER SubjectPublicKeyInfo.
+  /// Explicit key trust replaces hostname and CA checks; empty uses normal PKI.
+  pub spki_pins: List[Bytes] = List.empty()
 }
 
 fn b64_decode_range(sp: RawPtr, start: USize, len: USize) unsafe -> Bytes {
@@ -2223,6 +2226,13 @@ pub fn x509_parse(ref der: Bytes) -> Option[X509Cert] {
 }
 
 fn x509_parse_for_role(ref der: Bytes, role: U32, ref expected_subject: Bytes) -> Option[X509Cert] {
+  var spki = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
+  x509_parse_with_spki(der, role, expected_subject, inout spki)
+}
+
+// Return the bounds of the exact SPKI TLV validated by this parse. Ordinary
+// certificate inspection and chain walking need no extra copy of the key.
+fn x509_parse_with_spki(ref der: Bytes, role: U32, ref expected_subject: Bytes, inout spki_v: DerView) -> Option[X509Cert] {
   let root = der_read_tlv(der, 0usize, der.len())
   var rv = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
   match root {
@@ -2336,7 +2346,6 @@ fn x509_parse_for_role(ref der: Bytes, role: U32, ref expected_subject: Bytes) -
   let cn = parse_subject_cn(der, subj_v)
   pos = subj_v.end
   /* subjectPublicKeyInfo */
-  var spki_v = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
   match der_read_tlv(der, pos, tbs.end) {
     .none { return Option.none }
     .some(v) { spki_v = v }
@@ -2600,6 +2609,13 @@ fn x509_verify_hostname(ref cert: X509Cert, server_name: String) -> Bool {
 
 fn x509_time_valid(ref cert: X509Cert, now_unix: Int) -> Bool {
   now_unix >= cert.not_before && now_unix <= cert.not_after
+}
+
+fn tls_matches_pin(ref pins: List[Bytes], ref leaf_der: Bytes, spki: DerView) -> Bool {
+  let digest = sha256_bytes(leaf_der.copy_range(spki.start, spki.end - spki.start))
+  var matched = 0u8
+  for pin in pins { matched = matched | ct_eq_mask(pin, digest) }
+  matched != 0u8
 }
 
 pub fn x509_verify_chain(ref peer_ders: List[Bytes], ref ca_ders: List[Bytes], now_unix: Int) -> Bool {
@@ -3746,6 +3762,17 @@ fn build_client_hello(ref cfg: TlsConfig, ref x_pk: Bytes, ref mlkem_ek: Bytes, 
 }
 
 fn build_client_hello_ex(ref cfg: TlsConfig, ref x_pk: Bytes, ref mlkem_ek: Bytes, quic: Bool, ref tp: Bytes, ref psk_ticket: Bytes, ref psk_early_secret: Bytes, obfuscated_age: U32) io fails IoError -> Bytes {
+  if !cfg.spki_pins.is_empty() {
+    if !cfg.verify || cfg.insecure_skip_verify {
+      fail IoError(code: 22, message: "tls SPKI pins require verification")
+    }
+    if cfg.spki_pins.len() > 2usize {
+      fail IoError(code: 22, message: "tls expected one or two SPKI pins")
+    }
+    for pin in cfg.spki_pins {
+      if pin.len() != 32usize { fail IoError(code: 22, message: "tls SPKI pins must be 32 bytes") }
+    }
+  }
   let rnd = random_bytes(32usize)?
   var sess_id = Bytes.empty()
   if !quic { sess_id = random_bytes(32usize)? }
@@ -4275,6 +4302,10 @@ impl TlsStream {
     }
     t
   }
+  pub(pkg) fn set_read_timeout_ms(ref self, timeout_ms: U64) io fails IoError -> Unit {
+    let t = self.live()?
+    t.socket.set_read_timeout_ms(timeout_ms)?
+  }
   // Hand the connection to another protocol without leaving the HTTP or
   // TLS handle able to consume any of its records. Keep both counters.
   pub(pkg) fn for_upgrade(ref self) io fails IoError -> TlsStream {
@@ -4755,7 +4786,12 @@ fn tls_server_flight(fd: I32, ref cfg: TlsConfig, inout hr: HsReader, cipher: U3
       (inout content).extend(ctx_str)
       (inout content).push(0u8)
       (inout content).extend(th)
-      match x509_parse(peer_certs[0]) {
+      // Normal PKI validates leaf usage in x509_verify_chain. A pinned
+      // connection skips that chain walk, so enforce server usage here.
+      let pinned = !cfg.spki_pins.is_empty()
+      let role = if pinned { X509_TLS_LEAF } else { X509_INSPECT }
+      var spki = DerView(tag: 0u8, start: 0usize, content_start: 0usize, end: 0usize)
+      match x509_parse_with_spki(peer_certs[0], role, Bytes.empty(), inout spki) {
         .none { hs_err = "tls failed to parse server X.509 certificate" }
         .some(leaf) {
           peer_cn = leaf.subject_cn
@@ -4786,7 +4822,11 @@ fn tls_server_flight(fd: I32, ref cfg: TlsConfig, inout hr: HsReader, cipher: U3
             hs_err = "tls unsupported CertificateVerify signature scheme"
           }
           if hs_err.len() == 0usize && cfg.verify && !cfg.insecure_skip_verify {
-            if !x509_verify_hostname(leaf, cfg.server_name) {
+            if pinned {
+              if !tls_matches_pin(cfg.spki_pins, peer_certs[0], spki) || !x509_time_valid(leaf, tls_now_unix_sec()) {
+                hs_err = "tls certificate pin or validity check failed"
+              }
+            } else if !x509_verify_hostname(leaf, cfg.server_name) {
               hs_err = "tls certificate hostname verification failed for: " + cfg.server_name
             } else {
               let now_s = tls_now_unix_sec()
@@ -5293,13 +5333,14 @@ impl QuicTlsClient {
   }
 
   fn start_ex(cfg: TlsConfig, ref parameters: Bytes, identity: ClientIdentity) io fails IoError -> QuicTlsClient {
-    if identity.is_configured() && (cfg.insecure_skip_verify || !cfg.verify || cfg.ca_certs_der.len() == 0usize || cfg.server_name.len() == 0usize || cfg.alpn_protocols.len() == 0usize) {
+    let no_trust = cfg.ca_certs_der.is_empty() && cfg.spki_pins.is_empty()
+    if identity.is_configured() && (cfg.insecure_skip_verify || !cfg.verify || no_trust || cfg.server_name.len() == 0usize || cfg.alpn_protocols.len() == 0usize) {
       fail IoError(code: 22, message: "QUIC client identity requires a verified server name, trust roots and ALPN")
     }
     if identity.is_configured() && !tls_validate_configured_identity(identity) {
       fail IoError(code: 22, message: "tls invalid configured client certificate identity")
     }
-    if !cfg.verify || cfg.insecure_skip_verify || cfg.ca_certs_der.len() == 0usize || cfg.server_name.len() == 0usize || cfg.alpn_protocols.len() == 0usize {
+    if !cfg.verify || cfg.insecure_skip_verify || no_trust || cfg.server_name.len() == 0usize || cfg.alpn_protocols.len() == 0usize {
       fail IoError(code: 22, message: "QUIC client requires a verified server name, trust roots and ALPN")
     }
     if cfg.enable_mlkem1024 || cfg.enable_hybrid_mlkem1024 {
@@ -5314,6 +5355,11 @@ impl QuicTlsClient {
   }
 
   pub fn start_0rtt(cfg: TlsConfig, ref parameters: Bytes, ref ticket: QuicSessionTicket) io fails IoError -> QuicTlsClient {
+    // A resumed PSK handshake need not present a certificate. These tickets
+    // do not bind the leaf key, so require a full handshake for pinning.
+    if !cfg.spki_pins.is_empty() {
+      fail IoError(code: 22, message: "tls SPKI pins require a full handshake")
+    }
     if !cfg.verify || cfg.insecure_skip_verify || cfg.ca_certs_der.len() == 0usize || cfg.server_name.len() == 0usize || cfg.alpn_protocols.len() == 0usize {
       fail IoError(code: 22, message: "QUIC client requires a verified server name, trust roots and ALPN")
     }
@@ -5474,7 +5520,7 @@ fn tls_handshake_on_fd_id(fd: I32, ref cfg: TlsConfig, ref identity: ClientIdent
   /* A configured identity requires full server authentication and a
      valid identity; both are checked before any network output. */
   if identity.is_configured() {
-    if cfg.insecure_skip_verify || !cfg.verify || cfg.ca_certs_der.len() == 0usize || cfg.server_name.len() == 0usize {
+    if cfg.insecure_skip_verify || !cfg.verify || (cfg.ca_certs_der.is_empty() && cfg.spki_pins.is_empty()) || cfg.server_name.len() == 0usize {
       fail IoError(code: 22, message: "tls client identity requires verified server authentication")
     }
     if !tls_validate_configured_identity(identity) {

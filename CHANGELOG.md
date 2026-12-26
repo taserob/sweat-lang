@@ -1,5 +1,89 @@
 # Changelog
 
+## Alpha 1.2 · 1.2.7
+
+[Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).
+
+### Faster ARM64 SQLite builds
+
+- ARM64 code generation switches to wide branches as soon as the image
+  reaches the 1 MiB layout limit. Large builds skip the rest of the first
+  pass, and `--progress` counts continue without repeating.
+- SQLite-only builds load the XXH64 checksum used for committed revisions
+  without parsing the compression codecs or scanning for their global tables.
+  Programs that also use compression still get the complete module.
+
+### Pairing, relay transport, SQLite and Windows
+
+- `std.pqc.cpace255_map` maps a 64-byte SHA-512 digest to the CPace255
+  Elligator 2 generator for X25519.
+- `std.pqc` initializes shared tables once across worker threads, fixing
+  intermittent Ed25519 signing failures during concurrent startup.
+- `TlsConfig.spki_pins` supports explicit leaf-key trust and two-key
+  rotation. `WsConn.upgrade_stream` accepts connected TCP or TLS streams
+  and one optional request header. `WsConn.buffered()` reports read-ahead.
+- `TcpStream.set_timeout_ms` sets send and receive timeouts.
+  `WsConn.set_read_timeout_ms` changes just the receive timeout for WS
+  and WSS. Both preserve blocking mode and ownership.
+  On Windows, full socket shutdown interrupts pending I/O even if the peer
+  stays connected. A write-side shutdown leaves pending reads intact.
+- `std.sqlite` implements `PRAGMA secure_delete` (OFF, ON, FAST) and
+  read-only `PRAGMA sweat_change_counter` for comparing committed snapshots
+  across connections. Read-only WAL readers now see the current committed
+  end mark and release the previous descriptor on offline refresh.
+  Revisions detect checkpointed changes even when file timestamps repeat.
+  They stay stable when SQLite restarts the WAL to spill uncommitted
+  pages and then rolls back.
+  Concurrent WAL restarts, checkpoints and journal mode switches preserve
+  committed pages and refresh cached rows.
+  Large rows can split a table leaf three ways. Deleting rows keeps table
+  branches at equal depth and splits full index pages for larger replacement
+  keys. `WITHOUT ROWID` tables reserve SQLite's minimum four bytes per cell
+  even for keys such as `0`, `1` and the empty string.
+  Windows and macOS use native byte-range locks, and Windows connections
+  share the WAL index. Windows file flush failures now reach SQLite
+  and `std.fs.atomic_write`. Truncating a large WAL preserves index mappings
+  held by other connections. Schema loading and nested queries use less
+  stack space, fixing crashes on ARM64 workers with the default 256 KiB stack.
+- `Command.owned_job()` opts into Windows process-tree cleanup. On Windows
+  `Command.setsid()` starts a process group detached from the console and
+  preserves redirected streams and job membership. `kill_pid(pid, 0i32)`
+  now detects process exit even when the Windows exit code is 259
+  (`STILL_ACTIVE`). `std.win32` adds reversible VT console mode and timed
+  UTF-16 input batches.
+
+### Mobile targets
+
+- `aarch64-linux-android` and `x86_64-linux-android` produce static
+  executables with separate 16 KiB load pages and use `ppoll` for I/O.
+  Existing Linux build commands can opt in with `SWEAT_ANDROID=1`.
+  SQLite publishes new backups with `RENAME_NOREPLACE` on Android, so
+  directories that restrict hard links can still hold backups.
+- `ios-arm64` and `ios-simulator-arm64` can now emit an iOS 17 I/O
+  worker with a `sweat_mobile_main` entry point. The app links public
+  libSystem functions for files, sockets, clocks, randomness and threads.
+  Pure library objects retain the iOS 15 deployment target.
+
+### Linux SDK
+
+- The x86-64 SDK links `sgpu` and `smotion` with baseline glibc startup
+  code so the loader can start them on CPUs without AVX2.
+
+### Compiler and runtime fixes
+
+- `--valgrind` now reports the handoff from the last reader of a shared
+  list to its remaining owner. This fixes false Helgrind race reports on
+  indexed writes and appends that reuse the buffer.
+- On x86-64, byte searches and counts now check for SSSE3 and POPCNT
+  before using them. Integer `count_ones()` and `std.rt.popcnt` also
+  work on CPUs without POPCNT. This fixes illegal instructions in
+  `sawk`, `sgit merge` and source highlighting in the Android worker.
+- `if let _` and `while let _` now check for `.some` or `.ok` just like
+  named bindings. Previously the body also ran for `.none` or `.err`,
+  which could make a launcher report that a running child had exited.
+- Fixed a compiler overflow on inclusive ranges ending at the largest
+  `U64` value in stripped x86-64 builds, including Android workers.
+
 ## Alpha 1.2 · 1.2.6
 
 [Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).

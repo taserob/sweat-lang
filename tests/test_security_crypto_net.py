@@ -142,6 +142,9 @@ fn main() io fails IoError {
     # method: its writable_at helper is private to the original std package.
     start = net.index("  pub fn read_bytes(ref self, inout buf: Bytes")
     net = net[:start] + net[net.index("\n  }", start) + 4:]
+    # The copied net module is outside std.core's package. Use the native
+    # Linux poll call here, as in the KMS fixture, without exposing poll_raw.
+    net = net.replace("std.core.poll_raw(", "std.rt.syscall(7, ")
     tls = source("tls").replace("module std.tls", "module tls_decoding.main", 1)
     (pkg / "src/net.swt").write_text(net)
     (pkg / "src/main.swt").write_text(tls.replace("use std.net ", "use tls_decoding.net ") + harness)
@@ -639,7 +642,7 @@ def run_section_3_x25519(sweat_bin, td):
 module main
 use std.io (println)
 use std.rt (heap_live_count, to_int, to_u64)
-use std.pqc (x25519_public_key, x25519_shared_secret_checked, ct_eq)
+use std.pqc (cpace255_map, x25519_public_key, x25519_shared_secret_checked, ct_eq)
 
 fn hex_val(c: U8) -> U8 {
   if c >= 48u8 && c <= 57u8 { return c - 48u8 }
@@ -702,6 +705,25 @@ fn run_tests() -> Int {
   if x25519_shared_secret_checked(short_k, pk_b).is_some() { return 20 }
   if x25519_shared_secret_checked(sk_a, short_k).is_some() { return 21 }
   if x25519_shared_secret_checked(sk_a, long_k).is_some() { return 22 }
+
+  // draft-irtf-cfrg-cpace-20 CPace255 "Password" generator string, after SHA-512.
+  var digest = from_hex("03998087bdb1a2617bbe25ef5a7c18cd4f84f902328701790958755ee4aed1d30c3d0723a31f45774ec8a2f1d1699b7d187ecca6e06a3e6db2bed17271b9acaa")
+  let generator = from_hex("d04bf6d41f6a289632a2e929fa29bebd51092512a7829fdde7d314b62f05a73f")
+  assert ct_eq(cpace255_map(digest), generator)
+  digest[31] = digest[31] ^ 128u8
+  digest[32] = digest[32] ^ 255u8
+  assert ct_eq(cpace255_map(digest), generator)
+  for n in [0usize, 32usize, 63usize, 65usize] {
+    assert cpace255_map(Bytes.filled(n, 0u8)).is_empty()
+  }
+  // Fleet join v2: both known X25519 shares must be interoperable.
+  let point = cpace255_map(from_hex("fe0c970682faa47481b260a9836e9ca15705bee66bdbec71f1554cd22a83bfd65b8f23dd901ed4db67eba5c7019fe64baf417fb02979905502bfeee74b0c9981"))
+  let a = from_hex("21b4f4bd9e64ed355c3eb676a28ebedaf6d8f17bdc365995b319097153044080")
+  let b = from_hex("848b0779ff415f0af4ea14df9dd1d3c29ac41d836c7808896c4eba19c51ac40a")
+  let x = x25519_shared_secret_checked(a, point).unwrap_or(Bytes.empty())
+  let y = x25519_shared_secret_checked(b, point).unwrap_or(Bytes.empty())
+  assert ct_eq(x, from_hex("9ec208443040038eb1a55ed4577437e9c0c3a7ef01027ea68c173c8c418f3178"))
+  assert ct_eq(y, from_hex("33e9e3f3e3f00ae189ddc7bc3d2e97307bc71c06c85e1cd8f3f8361e6724ba49"))
   0
 }
 
@@ -712,7 +734,7 @@ pub fn main() io -> Unit {
 }
 '''
     ok, out, err, _ = compile_and_run(sweat_bin, td, "sec_x25519_pure", src_pure)
-    check(ok and "RC=0 LIVE=0" in out, "X25519 checked rejects all 7 RFC 7748 low-order points + bad lengths (0 PT_INTERP, 0 leaks)", f"out={out!r} err={err}")
+    check(ok and "RC=0 LIVE=0" in out, "X25519 low-order rejection, CPace255 generator and fleet shares, bad lengths (0 PT_INTERP, 0 leaks)", f"out={out!r} err={err}")
 
     # 3b. Live TLS 1.3 Client rejecting server's all-zero X25519 ServerHello key_share
     srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

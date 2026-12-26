@@ -318,6 +318,8 @@ def check_fragmented_quic_stream(binary, ca, cert, key):
                                     continue
                             relay.sendto(data, address)
                         assert initial_count >= 12 and held is None, initial_count
+                        if client.poll() is not None and client.returncode != 0:
+                            raise AssertionError(("OpenSSL client exited", client.returncode, client.stderr.read()))
                         out, err = server.communicate(timeout=1)
                         assert server.returncode == 0 and b"ORDERED" in out, (out, err)
                         assert select.select([client.stdout], [], [], 1)[0] and client.stdout.readline() == b"peer reply\n"

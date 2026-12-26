@@ -3,6 +3,7 @@ import hashlib
 import zlib
 import platform
 import os
+import sqlite3
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 import json
@@ -18,6 +19,7 @@ from test_generated_inputs import ASSET, CARD, DDL, QUERY, MAIN
 from test_agent_workflows import SOURCE as QUERY_SOURCE
 from test_dot_f32 import SOURCE as DOT_SOURCE, expected_lines
 from test_operator_chains import sum_program
+from test_relay_transport import exercise as exercise_ws
 
 
 PDF = """module pdf_sample
@@ -161,6 +163,81 @@ def check(root):
     run(compiler, "run", "fixed_stack.swt", "--release", "--human")
     Path("chains.swt").write_text(sum_program(128))
     run(compiler, "run", "chains.swt", "--human")
+    assert run(compiler, "run", root / "tests/concurrency/pqc_startup.swt", "--release", "--human") == "stress ok"
+    relay = Path("relay-transport" + ext).resolve()
+    run(compiler, "build", root / "tests/fixtures/relay_transport.swt", "--release", "--human", "-o", relay)
+    exercise_ws(Path.cwd(), [relay])
+    assert run(compiler, "run", root / "tests/fixtures/sqlite_worker.swt", "--release", "--human") == "SQLITE_WORKER_OK"
+    snapshots = Path("sqlite-snapshots" + ext).resolve()
+    run(compiler, "build", root / "tests/fixtures/sqlite_snapshots.swt", "--release", "--human", "-o", snapshots)
+    assert run(snapshots) == "SQLITE_SNAPSHOTS_OK"
+    db = sqlite3.connect("snapshots.sqlite", isolation_level=None, timeout=0)
+    try:
+        assert db.execute("SELECT n FROM items").fetchall() == [(5,)]
+        for mode in ("delete", "wal"):
+            assert db.execute("PRAGMA journal_mode=" + mode).fetchone() == (mode,)
+            db.executescript("BEGIN IMMEDIATE; UPDATE items SET n=0")
+            assert run(snapshots, "locked") == "SQLITE_SNAPSHOTS_OK"
+            db.rollback()
+        db.executescript("UPDATE items SET n=6; BEGIN")
+        assert db.execute("SELECT n FROM items").fetchall() == [(6,)]
+        assert run(snapshots, "wal") == "SQLITE_SNAPSHOTS_OK"
+        assert db.execute("SELECT n FROM items").fetchall() == [(6,)]
+        db.commit()
+        assert db.execute("SELECT n FROM items").fetchall() == [(7,)]
+        assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    finally:
+        db.close()
+    # Last-close WAL checkpoints can change just the second page. Compare
+    # independent read-only processes even when the filesystem times match.
+    def cold_revision(n):
+        assert not Path("snapshots.sqlite-wal").exists()
+        os.utime("snapshots.sqlite", (946684800, 946684800))
+        row, token, ok = run(snapshots, "revision").split()
+        assert row == str(n) and token.isdigit() and ok == "SQLITE_SNAPSHOTS_OK"
+        return token
+
+    before = cold_revision(7)
+    db = sqlite3.connect("snapshots.sqlite", isolation_level=None)
+    try:
+        db.execute("UPDATE items SET n=8")
+    finally:
+        db.close()
+    assert before != cold_revision(8) == cold_revision(8)
+
+    # Restore a disconnected image with committed frames but no usable
+    # index. The first read-only opener must recover privately, even on
+    # hosts where byte-range lock queries require a probe.
+    main = Path("snapshots.sqlite")
+    wal = Path("snapshots.sqlite-wal")
+    shm = Path("snapshots.sqlite-shm")
+    original = main.read_bytes()
+    db = sqlite3.connect(main, isolation_level=None)
+    try:
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("UPDATE items SET n=9")
+        log = wal.read_bytes()
+        expected = run(snapshots, "revision")
+        assert expected.split()[0] == "9"
+        # Force stock SQLite to restart the WAL and spill uncommitted
+        # pages. Independent processes must still report the last commit.
+        busy, frames, copied = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        assert busy == 0 and frames == copied > 0
+        db.executescript("PRAGMA cache_size=4; PRAGMA cache_spill=ON; BEGIN IMMEDIATE;"
+                         "UPDATE items SET n=10; INSERT INTO items VALUES(2,zeroblob(1000000))")
+        spilled = wal.read_bytes()
+        assert len(spilled) > len(log) and spilled[16:24] != log[16:24]
+        assert run(snapshots, "revision") == expected
+        db.rollback()
+        assert run(snapshots, "revision") == expected
+    finally:
+        db.close()
+    main.write_bytes(original)
+    wal.write_bytes(log)
+    shm.write_bytes(bytes(32768))
+    assert run(snapshots, "revision") == expected
+    assert shm.read_bytes() == bytes(32768) and wal.read_bytes() == log
     if sys.platform == "darwin":
         run(compiler, "run", root / "tests/fixtures/desktop_heap.swt", "--human")
     Path("pdf_sample.swt").write_bytes(PDF.encode())
@@ -199,6 +276,15 @@ def check(root):
         run(compiler, "build", "examples/hello", "--link-c", "--no-cache", "-o", "linked.exe")
         assert run(Path("linked.exe").resolve()) == "Hello, world!"
         run(compiler, "build", "examples/hello", "-lfoo", status=2)
+        job = Path("owned job.exe").resolve()
+        run(compiler, "build", root / "tests/fixtures/windows_owned_job.swt", "--release", "--human", "-o", job)
+        assert run(job) == "OWNED_JOB_OK"
+        console = Path("console.exe").resolve()
+        run(compiler, "build", root / "tests/fixtures/windows_console.swt", "--release", "--human", "-o", console)
+        assert run(console) == "CONSOLE_OK"
+        io = Path("windows-io.exe").resolve()
+        run(compiler, "build", root / "tests/fixtures/windows_io.swt", "--release", "--human", "-o", io)
+        assert run(io) == "WINDOWS_IO_OK"
 
     for name in ("sweat_check", "sweat_build"):
         reply = mcp(tools / ("sweat-mcp" + ext), name=name, arguments={"path": "examples/hello"})

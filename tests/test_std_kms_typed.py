@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 
+from kms_fixture import native_kms_syscalls
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.environ.get("GAP03_KMS_SOURCE", os.path.join(ROOT, "compiler", "src", "stdlib_kms.swt"))
 
@@ -771,55 +773,8 @@ def run_fake_device(compiler, generated, layout, td, qemu_aarch64):
     if generated.count(ioctl) != 1 or not generated.startswith("module std.kms\n"):
         check("fake ioctl layer can replace kms_ioctl", False)
         return
-    source = generated.replace("module std.kms\n", "module kms_typed_fake.main\n", 1)
+    source = native_kms_syscalls(generated).replace("module std.kms\n", "module kms_typed_fake.main\n", 1)
     source = source.replace(ioctl, "  kms_fake_ioctl(fd, req, arg)\n")
-    # Only builtin modules receive AArch64 syscall translation. The spliced
-    # copy needs native syscall numbers; ioctl requests and offsets stay intact.
-    native_syscalls = {
-        "SYS_READ": (0, 63),
-        "SYS_WRITE": (1, 64),
-        "SYS_CLOSE": (3, 57),
-        "SYS_MMAP": (9, 222),
-        "SYS_MUNMAP": (11, 215),
-        "SYS_IOCTL": (16, 29),
-        "SYS_GETDENTS64": (217, 61),
-        "SYS_OPENAT": (257, 56),
-    }
-    for sys_name, (x86_nr, aarch64_nr) in native_syscalls.items():
-        plain = f"const {sys_name}: Int = {x86_nr}\n"
-        if source.count(plain) != 1:
-            check("fake harness syscall constants can be made target-native", False,
-                  f"{sys_name}: expected exactly one {plain.strip()!r}")
-            return
-        source = source.replace(
-            plain,
-            f'@cfg(all(target_arch = "aarch64", not(target_os = "macos")))\n'
-            f"const {sys_name}: Int = {aarch64_nr}\n"
-            f'@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))\n'
-            f"const {sys_name}: Int = {x86_nr}\n")
-    # AArch64 ppoll also takes a timespec instead of milliseconds.
-    poll_one = ("fn kms_poll_one(pfd: RawPtr, timeout_ms: I32) unsafe io -> Int {\n"
-                "  syscall(SYS_POLL_LIKE, pfd, 1i32, timeout_ms)\n"
-                "}\n")
-    if source.count(poll_one) != 1:
-        check("fake harness poll can be made target-native", False,
-              "expected exactly one unified kms_poll_one")
-        return
-    native_poll_one = (
-        '@cfg(all(target_arch = "aarch64", not(target_os = "macos")))\n'
-        "fn kms_poll_one(pfd: RawPtr, timeout_ms: I32) unsafe io -> Int {\n"
-        "  let tsp = heap_alloc(16usize)\n"
-        "  kms_zero(tsp, 16usize)\n"
-        "  store_u64(tsp, 0usize, to_u64(to_int(timeout_ms) / 1000))\n"
-        "  store_u64(tsp, 8usize, to_u64((to_int(timeout_ms) % 1000) * 1000000))\n"
-        "  let r = syscall(73, pfd, 1i32, tsp, 0i32, 8i32)\n"
-        "  heap_free(tsp)\n"
-        "  r\n"
-        "}\n")
-    source = source.replace(
-        poll_one,
-        '@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))\n'
-        + poll_one + native_poll_one)
     fake = re.sub(r"\{(\w+)\}", lambda m: str(layout[m.group(1)]), FAKE_TEMPLATE)
     joined = ("      " + name_bytes("arg", "{GETPROP_NAME}usize", "OTHER_PROP")).replace("{GETPROP_NAME}", str(layout["GETPROP_NAME"]))
     fake = fake.replace("__OTHER_NAME__", joined)

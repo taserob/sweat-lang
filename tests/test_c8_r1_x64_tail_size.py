@@ -753,7 +753,7 @@ def run_bench(compiler: str, baseline: str | None, tmp: Path) -> None:
             ("sgrep", ROOT / "apps/sgrep"),
         ]
         # Include Language Index suite if available
-        li_root = Path("/data/paseoprojects/language-index")
+        li_root = ROOT.parent / "language-index"
         if li_root.exists():
             sys.path.insert(0, str(ROOT / "tests"))
             try:

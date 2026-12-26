@@ -85,11 +85,10 @@ def linux_elf_issues(stream, host, command):
 
     ``stream`` may be a built file, an in-memory buffer, or an archive
     member; only the ELF header, program headers, interpreter string and
-    (for the dynamically linked ``smotion``) the dynamic section are read,
-    by seeking, never the whole file. Every Linux SDK command except
-    ``smotion`` is a standalone static PIE: no ``PT_INTERP``/``PT_DYNAMIC``.
-    ``smotion`` is linked through the system C toolchain, so it must be a
-    dynamic PIE with exactly one interpreter, ``PT_GNU_RELRO`` and
+    (for ``smotion`` and ``sgpu``) the dynamic section are read by seeking.
+    The other Linux SDK commands are standalone static PIEs with no
+    ``PT_INTERP``/``PT_DYNAMIC``. The system C toolchain links ``smotion``
+    and ``sgpu`` as dynamic PIEs with exactly one interpreter, ``PT_GNU_RELRO`` and
     BIND_NOW. All commands need exactly one non-executable ``PT_GNU_STACK``
     and no writable-executable segment (matching ``tests/elf_checks.py``).
     The exact interpreter path is toolchain-specific and is not pinned,

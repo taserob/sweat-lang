@@ -238,10 +238,10 @@ SETUPFAIL_SOURCE = r"""module setupfail.main
 use std.io (println)
 use std.proc (exit)
 use std.env (args)
-use std.rt (to_i32, to_int, heap_live_count, thread_spawn_sized_raw, thread_join_raw, int_from_ptr, str_ptr, load_u8)
+use std.rt (to_i32, to_int, heap_live_count, thread_spawn_sized_raw, thread_join_raw, int_from_ptr)
 use std.sandbox (seccomp_deny_syscalls)
 use std.thread (Thread)
-use std.fs (read_dir, read_to_string)
+use std.fs (File, OpenFlags, read_dir)
 
 struct Guard { count: Box[Int] }
 impl Drop for Guard { fn drop(inout self) { self.count.set(self.count.get() + 1) } }
@@ -266,19 +266,19 @@ fn fd_count() io -> Int {
 fn one() -> Int { 1 }
 
 fn maps_count() io -> Int {
-  match read_to_string("/proc/self/maps") {
-    .ok(m) {
-      var n = 0
-      var i = 0usize
-      let p = str_ptr(m)
-      while i < m.len() {
-        let b = unsafe { load_u8(p, i) }
-        if b == 10u8 { n += 1 }
-        i += 1usize
-      }
-      n
+  // read_to_string needs a new mmap on ARM64. Keep this probe in a
+  // small allocation class even after the child denies all mmap calls.
+  var f = File.open("/proc/self/maps", OpenFlags(read: true, resolve_beneath: false)) else { return -1 }
+  var buf = Bytes.filled(512usize, 0u8)
+  var n = 0
+  loop {
+    let count = f.read(inout buf) else { return -1 }
+    if count == 0usize { return n }
+    var i = 0usize
+    while i < count {
+      if buf[i] == 10u8 { n += 1 }
+      i += 1usize
     }
-    .err(_) { -1 }
   }
 }
 
@@ -337,6 +337,7 @@ fn main() io {
   let heap_before_block = to_int(heap_live_count())
   let fd_before = fd_count()
   let maps_before = maps_count()
+  assert fd_before > 0 && maps_before > 0
   println("BEFORE mode={mode} heap={heap_before_block} fd={fd_before} maps={maps_before}")
 
   if mode != "control" {

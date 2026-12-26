@@ -3,7 +3,7 @@
 A standalone SQLite script runner and inspector in the spirit of the
 `sqlite3` CLI, written in Sweat and backed by the built-in
 zero-libc `std.sqlite` engine (SQLite Format v3 files with rollback
-journals — fully interoperable with stock SQLite files).
+journals or WAL). See [journaling, revisions and secure deletion](../../docs/SQLITE.md).
 
 ```sh
 ./build/sweat-stage2 build apps/ssqlite --release --strip --no-cache --human -o build/ssqlite

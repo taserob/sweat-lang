@@ -117,6 +117,22 @@ def checks(cc, vg, tmp):
     print("Helgrind controls, reports, empty suites, tool failures and timeouts passed", flush=True)
 
 
+def list_handoff(cc, vg, tmp):
+    source = ROOT / "tests/concurrency/list_handoff.swt"
+    exe = tmp / "list-handoff"
+    for mode in ("--release", "--no-opt"):
+        run(cc, "build", source, mode, "--hardened", "--valgrind", "--no-cache", "-o", exe)
+        cmd = (vg, "--tool=helgrind", "--fair-sched=yes", "--scheduling-quantum=5000",
+               "--error-exitcode=97", exe)
+        p = run(*cmd)
+        assert p.stdout.strip() == "stress ok" and "ERROR SUMMARY: 0 errors" in p.stderr, p.stderr
+        p = run(*cmd, "--shared", status=97)
+        assert p.stdout.strip() == "stress ok" and "Possible data race" in p.stderr, p.stderr
+        # All six mutations must leave the independent box writes unordered.
+        assert "ERROR SUMMARY: 6 errors" in p.stderr, p.stderr
+    print("Helgrind accepted list reuse and detected unordered writes with retained aliases", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/sweat-stage2")
@@ -131,7 +147,8 @@ def main():
         hardening(cc, tmp, args.inject)
         memory(cc, vg, tmp)
         checks(cc, vg, tmp)
-        for name in ("stress", "reactor"):
+        list_handoff(cc, vg, tmp)
+        for name in ("stress", "reactor", "pqc_startup"):
             result, log = security(cc, "--app", ROOT / f"tests/concurrency/{name}.swt", "--valgrind", vg)
             assert log.count("stress ok") == 3, (result, log)
             print(f"{name} passed the hardened, Memcheck and Helgrind runs", flush=True)

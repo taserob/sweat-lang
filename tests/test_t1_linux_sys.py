@@ -1857,19 +1857,19 @@ fn main() io -> Unit {
 }'''
 
 UEVENT_HELPER_SRC = r'''module test_uevent_forged
-use std.io (println)
+use std.io (println, read_line)
 use std.os (Epoll, EPOLLIN)
 use std.unix (NetlinkSocket, UEVENT_GROUP_KERNEL, netlink_uevent_open, netlink_recv)
 
 fn report_recv(ref sock: NetlinkSocket) io -> Unit {
-  match netlink_recv(sock, 8192usize) {
-    .ok(v) {
-      match v {
-        .some(_) { println("RECV_SOME") }
-        .none { println("RECV_NONE") }
-      }
+  // Genuine kernel events can arrive before or after the test datagram.
+  // Drain the queue and reject the fixture at any position.
+  loop {
+    let event = netlink_recv(sock, 8192usize) else { panic("uevent receive failed") }
+    match event {
+      .some(data) { assert !data.as_string().starts_with("add@/devices/fake0\x00") }
+      .none { println("RECV_NONE"); return }
     }
-    .err(e) { println("RECV_ERR " + String.from_int(e.code)) }
   }
 }
 
@@ -1877,6 +1877,8 @@ fn main() io -> Unit {
   match netlink_uevent_open(UEVENT_GROUP_KERNEL) {
     .ok(sock) {
       println("UEVENT_READY")
+      let sent = read_line() else { panic("missing sender acknowledgement") }
+      assert sent.unwrap_or("") == "sent"
       match Epoll.new() {
         .ok(ep) {
           match ep.add(sock.as_raw_fd(), EPOLLIN, 1u64) {
@@ -1999,31 +2001,36 @@ def test_netlink_uevent_epollpri_shutdown(sweat_bin, td):
 
     # Forged non-kernel sender fixture: a userspace datagram aimed at the
     # uevent socket must never be delivered as a kernel event. The kernel
-    # may refuse the send itself (EPERM); either way the helper sees none.
+    # may refuse the send itself (EPERM). Only let the helper drain the
+    # queue after that attempt, even if a real device event is pending.
     helper, err = compile_sweat(sweat_bin, td, "test_uevent_forged", UEVENT_HELPER_SRC,
                                 ["--forbid-unsafe", "--deny-unused-must-use"])
     if err:
         check(False, "forged uevent helper build", err)
         return
-    proc = subprocess.Popen([helper], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.Popen([helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
     first = ""
     out = ""
+    send_error = None
     try:
         first = proc.stdout.readline() if proc.stdout else ""
-        if "UEVENT_READY" in first:
+        if first.strip() == "UEVENT_READY":
             try:
-                sender = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 15)
-                sender.sendto(b"add@/devices/fake0\x00ACTION=add\x00DEVPATH=/devices/fake0\x00", (proc.pid, 0))
-                sender.close()
-            except OSError:
+                with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 15) as sender:
+                    sender.sendto(b"add@/devices/fake0\x00ACTION=add\x00DEVPATH=/devices/fake0\x00", (proc.pid, 0))
+            except PermissionError:
                 pass
-        rest, _ = proc.communicate(timeout=20)
+            except OSError as exc:
+                send_error = exc
+        rest, _ = proc.communicate("sent\n", timeout=20)
         out = first + (rest or "")
     except subprocess.TimeoutExpired:
         proc.kill()
+        proc.wait()
         out = first
-    check("RECV_NONE" in out and proc.poll() == 0,
-          "forged non-kernel uevent discarded (no live system events)", out)
+    check(first.strip() == "UEVENT_READY" and not send_error and "RECV_NONE" in out and proc.poll() == 0,
+          "forged non-kernel uevent discarded even with unrelated kernel events", str(send_error) if send_error else out)
 
     # Cap-64 regression (unsafe allowed only for the dup3 fd substitution
     # documented above UEVENT_CAP64_SRC): 65 queued untrusted datagrams,

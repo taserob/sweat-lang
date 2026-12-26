@@ -140,6 +140,11 @@ class DeveloperTools(unittest.TestCase):
             run(*generate, "--check", status=1)
             self.assertEqual(stale.read_text(), "stale")
             run("build/gen-agent-dict", "--source", "std.missing", status=1)
+            # SQLite's checksum-only dependency is a subset of std.compress.
+            run("build/gen-agent-dict", "--source", "std.xxh64", status=1)
+            codecs = run("build/gen-agent-dict", "--source", "std.compress")
+            self.assertEqual(codecs.count(b"pub fn xxh64_raw("), 1)
+            self.assertIn(b"pub fn zstd_compress(", codecs)
 
     def test_documented_workspace_matches_init(self):
         data = json.loads((ROOT / "docs/agent/dictionary.json").read_text())

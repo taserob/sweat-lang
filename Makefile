@@ -319,7 +319,7 @@ REGRESSION_TESTS = a64_hfa_abi a64_syscall agent_diag_tools alloc_sites allocati
                    for_prefix_syntax link_receipts list_bulk_opts local_accounts loop_indep masked_simd math_special mldsa65 mldsa65_owner mtls_client mtls_p256_openssl mtls_quic_live par_for par_simd_cross \
                    native_permissions nested_temp_view opt_verify osc_and_gate parallel_map pdf_alpha pgo_twopass process_caps process_launch \
                    pool_move_only property qpack qpack_receiver qpack_sender qualified_names query_impact range_safety regex_captures \
-                   register_option replay_report scoped_scratch simulation_services stack_depth staged_calls std_kms_typed storage_replay \
+                   register_option relay_transport replay_report scoped_scratch simulation_services stack_depth staged_calls std_kms_typed storage_replay \
                    sweat_ui_clipboard sweat_ui_desktop sweat_ui_render thread_stacks tuple_fields ui_accessibility ui_atspi ui_ax_native ui_cache ui_controls ui_inspect ui_layout ui_layout_cache \
                    ui_buttons ui_damage ui_file_dialog ui_frame_cost ui_native_ci ui_native_window ui_platform_a11y ui_router ui_runner ui_semantics ui_settings ui_settings_atspi ui_settings_clipboard ui_terminal ui_text ui_uia_native ui_uia_windows_smoke \
                    ui_shortcuts ui_studio ui_wayland_wire ui_windows ui_windows_ime \
@@ -356,6 +356,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 	python3 tests/test_entry_abi.py --compiler ./$(STAGE2)
 	python3 tests/test_optimized_views.py --compiler ./$(STAGE2)
 	python3 tests/test_byte_search.py --compiler ./$(STAGE2)
+	python3 tests/test_x64_cpu_dispatch.py --compiler ./$(STAGE2)
 	python3 tests/test_crypto_tls.py --compiler ./$(STAGE2)
 	python3 tests/test_stdlib_sync.py --compiler ./$(STAGE2)
 	python3 tests/test_differential.py --compiler ./$(STAGE2)
@@ -388,6 +389,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 	python3 tests/test_type_eff_2.py --compiler ./$(STAGE2)
 	python3 tests/test_net_server.py --compiler ./$(STAGE2)
 	python3 tests/test_target_parity.py --compiler ./$(STAGE2)
+	python3 tests/test_android_targets.py --compiler ./$(STAGE2)
 	python3 tests/test_ios_targets.py --compiler ./$(STAGE2)
 	python3 tests/test_dx_pkg_sec.py --compiler ./$(STAGE2)
 	python3 tests/test_security_mem_fuzz.py --compiler ./$(STAGE2)
@@ -432,7 +434,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.2.6
+RELEASE_BASE = sweat-1.2.7
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256

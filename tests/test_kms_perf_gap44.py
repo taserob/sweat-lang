@@ -25,6 +25,8 @@ import subprocess
 import sys
 import tempfile
 
+from kms_fixture import native_kms_syscalls
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(ROOT, "compiler", "src", "stdlib_kms.swt")
 
@@ -85,6 +87,7 @@ def generated_kms_source():
 
 def splice_kms(kms_src, mod_name, extra_uses, harness_body):
     assert kms_src.startswith("module std.kms\n")
+    kms_src = native_kms_syscalls(kms_src)
     return f"module {mod_name}.main\n{extra_uses}\n" + kms_src[len("module std.kms\n"):] + "\n" + harness_body
 
 

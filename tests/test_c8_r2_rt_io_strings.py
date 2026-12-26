@@ -896,7 +896,7 @@ def run_bench(compiler: str, baseline: str) -> None:
             assert base_chk[k] == new_chk[k], f"Checksum mismatch on {k}"
 
         # Measure suite helper sizes & stripped size delta if language-index is present
-        li = Path("/data/paseoprojects/language-index")
+        li = ROOT.parent / "language-index"
         if li.exists():
             sys.path.insert(0, str(li))
             from evaluation.matched.catalogue import sweat as li_sweat  # type: ignore

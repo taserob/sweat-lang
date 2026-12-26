@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end verification suite for Sweat 1.2.6 native GPU stack (`sweat-gpu`, `sgpu`, `spirv-to-sweat --reflect`).
+"""End-to-end verification suite for Sweat 1.2.7 native GPU stack (`sweat-gpu`, `sgpu`, `spirv-to-sweat --reflect`).
 
 Covers:
   1. `sgpu doctor --json` (Vulkan 1.3 loader/device probe + shader tools + mock readiness)
@@ -132,7 +132,7 @@ def main() -> int:
 
     # 1. Version & doctor
     ver = run([str(SGPU), "--version"]).stdout.strip()
-    assert ver == "sgpu 1.2.6", f"unexpected version: {ver!r}"
+    assert ver == "sgpu 1.2.7", f"unexpected version: {ver!r}"
     doc = json.loads(run([str(SGPU), "doctor", "--json"]).stdout)
     assert doc["mock_ready"] is True
     assert doc["vulkan"]["compiled_in"] is True

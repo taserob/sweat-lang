@@ -81,7 +81,7 @@ Explicit placement overrides that default:
 
 ## Tools and compatibility
 
-The [SDK command index](../tools/README.md#sdk-command-index) lists all 53
+The [SDK command index](../tools/README.md#sdk-command-index) lists all 70
 executables on each of the four hosts. All SDKs include the full release source.
 
 Desktop test timeouts stop the individual test process. A test that starts
@@ -90,14 +90,13 @@ sequence. macOS ARM64 and Windows x64 support the BLAKE3 two-tier incremental
 build cache and `check --incremental` / `test --affected`. Check the
 specific libraries your program needs on your target host.
 
-### SDK parity in 1.1
+### SDK parity
 
 The [standalone MCP server](../tools/sweat-mcp/README.md#set-up-the-standalone-server)
-exposes 55 tools. Call `sweat_onboarding` with `{}` for local setup checks.
-The compiler exposes ten
-legacy tools.
+exposes 66 tools and five resources. Call `sweat_onboarding` with `{}` for
+local setup checks. The deprecated compiler server exposes ten legacy tools.
 Use `sweat_tools` with `available_only=true` to check your installation.
-The 1.1 compiler runs `sweat test --doc` and `sweat bench` locally on both
+The compiler runs `sweat test --doc` and `sweat bench` locally on both
 desktop hosts. Use `sweat bench . --json --save-baseline timing.json`
 to record a baseline for your project.
 

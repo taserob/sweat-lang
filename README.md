@@ -2,7 +2,7 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.2 · 1.2.6.** [Build your first program](#quick-start) ·
+**Alpha 1.2 · 1.2.7.** [Build your first program](#quick-start) ·
 [Connect a coding agent](tools/sweat-mcp/README.md#set-up-the-standalone-server) ·
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -101,7 +101,7 @@ fn main() async io {
 ## Build from source
 
 Each full SDK includes the source tree, offline reference, examples, tests
-and offline packages (29 in 1.2.0). The [public repository](https://github.com/taserob/sweat-lang/releases)
+and 33 offline packages. The [public repository](https://github.com/taserob/sweat-lang/releases)
 has one source snapshot per signed release.
 
 From a trusted source checkout on x86-64 Linux, install GNU Make,
@@ -129,13 +129,14 @@ follow the [archive guide](docs/PREVIEW.md). See the [local release checklist
 and roadmap](docs/RELEASE.md) for prerequisites and verification.
 
 Linux preview archives contain a reversible `bin/sweat-install` command
-and [29 packages for offline use](packages/README.md). Linux ARM64 is
-experimental and tested under QEMU. See [release readiness](docs/READINESS.md)
+and [33 packages for offline use](packages/README.md). Linux ARM64 is
+experimental. CI runs the SDK on native ARM64 and checks the compiler
+rebuild under QEMU. See [release readiness](docs/READINESS.md)
 for the limits of the current validation.
 
 Run `./build/sweat-stage2 init --list-templates` to see the project templates.
 
-Build all 55 [native Linux command-line tools](apps/README.md) with
+Build all 57 [native Linux command-line tools](apps/README.md) with
 `make cli-tools`. The executables go into `build/`. The
 [command index](apps/ROADMAP.md) includes examples for 32 pipeline,
 filesystem, data and process utilities, alongside `sgrep`, `sfd`, `sdu`,
@@ -144,9 +145,26 @@ filesystem, data and process utilities, alongside `sgrep`, `sfd`, `sdu`,
 differential, error handling and streaming checks.
 
 Build [spack](apps/spack/README.md) separately with `make spack`. It turns
-Linux binaries and Dockerfile build contexts into OCI images. For Apple apps,
-[the iOS guide](docs/IOS.md) shows how to link an ARM64 Sweat object into
-an Xcode target for a device or Apple Silicon simulator.
+Linux binaries and Dockerfile build contexts into OCI images.
+
+### Mobile targets
+
+[The iOS guide](docs/IOS.md) shows how to link an ARM64 library or an
+iOS 17 I/O worker into an Xcode target for a device or Apple Silicon
+simulator. The app calls `sweat_mobile_main` on its own worker thread.
+
+For an Android worker, build a static PIE with 16 KiB load segments:
+
+```sh
+./build/sweat-stage2 build examples/hello --target aarch64-linux-android --release --strip -o build/hello-arm64
+./build/sweat-stage2 build examples/hello --target x86_64-linux-android --release --strip -o build/hello-x64
+```
+
+`SWEAT_ANDROID=1` also selects this layout with `aarch64-linux` or
+`x86_64-linux`. Both forms set `@cfg(target_os = "linux")` and
+`@cfg(target_env = "android")`. Standard library polling uses `ppoll`
+on both architectures. These executables use the internal linker and
+run as separate processes. The app handles packaging and launch.
 
 ### Project tools and compile-time programming
 
@@ -344,8 +362,8 @@ See the [compile-time programming guide](docs/METAPROGRAMMING.md) for field quer
 
 ### Standard Library
 
-The [1.2.6 library reference](docs/agent/llms-full.txt) covers 64 modules and
-5,674 symbols, including compiler intrinsics in `std.rt`. Use `std.mem.replace`
+The [1.2.7 library reference](docs/agent/llms-full.txt) covers 64 modules and
+5,683 symbols, including compiler intrinsics in `std.rt`. Use `std.mem.replace`
 to take ownership of a field or list element while keeping the slot initialized
 (alongside `std.mem.swap`, alignment helpers, and fast CoW-safe byte slice helpers).
 Use [collections and text processing](docs/COLLECTIONS.md) for double-ended
@@ -367,7 +385,42 @@ Use `std.env.arg_at(i)` on native targets to copy a single command-line argument
 
 `std.json` retains the input and exposes byte spans. Use `JsonDoc.as_int` for representable integers, `as_f64` for binary64 conversion and `as_number_text` when exact decimal spelling matters. The parser accepts one complete document and decodes UTF-16 escape pairs into UTF-8.
 
-`std.sqlite` writes with a rollback journal. Confirm `PRAGMA journal_mode` returns `delete` before writing a file. Enabling WAL returns `DbError`. Existing WAL databases support sequential reads with shared-index locking. Keep copies without a shared-memory index offline. Never delete a live `-wal` or `-shm` file.
+`std.sqlite` supports rollback journals and WAL. A WAL commit can update only
+the `-wal` file. For cache invalidation, read `PRAGMA sweat_change_counter`
+in the same transaction as the data and compare revisions for equality.
+Use `PRAGMA secure_delete=ON` to zero deleted content in database pages.
+[SQLite journaling and deletion](docs/SQLITE.md)
+describes checkpoints, retained copies and `FAST` mode.
+
+`std.pqc.cpace255_map` accepts a 64-byte SHA-512 digest of the CPace255
+generator string. It returns a 32-byte Montgomery coordinate for X25519,
+or empty bytes for an invalid length. Use `x25519_shared_secret_checked`
+for the peer exchange and authenticate the protocol transcript.
+
+`TlsConfig.spki_pins` defaults to an empty list, preserving normal CA and
+hostname verification. For a relay with a trusted key, supply one or two
+32-byte SHA-256 digests of the leaf certificate's DER SubjectPublicKeyInfo.
+Either key can authenticate the server during rotation, including with a
+self-signed certificate. This replaces CA and hostname matching. Certificate
+dates, key usage, CertificateVerify and Finished still apply. A mismatch
+fails the handshake even if a configured CA would trust the certificate.
+Obtain the pins through an authenticated channel. Pinning requires a full
+handshake and cannot be combined with disabled verification.
+
+`WsConn.upgrade_stream(tcp, tls, url, name, value)` upgrades a connected
+stream. For `ws`, pass `Option.some(socket)` and `TlsStream.dummy_closed()`;
+for `wss`, pass `Option.none` and the connected TLS stream. The upgrade takes
+ownership, including on handshake failure. Pass two empty strings to omit
+the extra header. `buffered()` reports unread bytes, possibly a partial frame.
+
+On Windows, `Command.owned_job()` starts the child suspended and resumes it
+after assigning it to a kill-on-close Job Object. Setup failure fails the
+spawn. `kill_pid` with a nonzero signal terminates the owned tree; reaping
+the child or exiting the parent releases the job. Omit `owned_job()` for
+independent launches. `std.win32.win32_console_mode(Option.none)` enters VT
+mode; restore with `Option.some(saved)`. `win32_console_read(timeout_ms)`
+returns UTF-16 units, an empty list on timeout, `[0]` for non-text activity,
+or `none` on failure.
 
 TLS and QUIC support Ed25519 client certificates on verified connections.
 For P-256 client certificates on Linux x86-64, install OpenSSL 3 development
@@ -392,7 +445,7 @@ The `std.pqc` HKDF expand functions return empty bytes if the requested output e
 | Directory / File | Contents |
 |---|---|
 | [`compiler/`](compiler/) | Self-hosted Sweat compiler, optimizer, native backends, embedded standard library, LSP, MCP, REPL and package manager |
-| [`apps/`](apps/) | 55 native [command-line tools](apps/README.md), [command index](apps/ROADMAP.md), and [local benchmark results](apps/BENCHMARKS.md) |
+| [`apps/`](apps/) | 57 [Linux command-line tools](apps/README.md) built by `make cli-tools`, plus `spack`, `sgpu` and `smotion`. See the [command index](apps/ROADMAP.md) and [local benchmark results](apps/BENCHMARKS.md). |
 | [`packages/`](packages/) | First-party libraries including [Sweat UI](packages/sweat-ui/), [Charts](packages/charts/), [DataFrames](packages/dataframe/), [Redis](packages/redis/), [PostgreSQL](packages/postgres/) and the [render graph](packages/render-graph/) |
 | [`bootstrap/`](bootstrap/) | Pinned Linux x86-64 Sweat compiler, checksums and reproduction instructions |
 | [`examples/`](examples/) | Start with [`hello`](examples/hello/), an [HTTP server](examples/tase-httpd/), a [browser](examples/tase-browser/) or a [concurrency simulation](examples/sim-counter/) |
@@ -410,7 +463,7 @@ The [agent dictionary](docs/agent/dictionary.json) includes compiler-extracted s
 
 - **Files:** [AGENTS.md](AGENTS.md) · [docs/agent/llms.txt](docs/agent/llms.txt) · [docs/agent/llms-full.txt](docs/agent/llms-full.txt) · [docs/agent/dictionary.json](docs/agent/dictionary.json) · [docs/agent/mcp.json](docs/agent/mcp.json)
 - **Hosted online:** `https://sweat.sh/docs/` · `https://sweat.sh/llms.txt` · `https://sweat.sh/llms-full.txt` · `https://sweat.sh/agent/dictionary.json` · `https://sweat.sh/.well-known/mcp.json`
-- [Standalone MCP server](tools/sweat-mcp/README.md) with five resources and 55 tools in 1.2.0. Start with `sweat_onboarding {}` or `build/sweat-mcp --call sweat_onboarding` to check installation and policy. Use `sweat_gate` for a combined report and `sweat_verify` to check several build targets in one call. Check `stages.test.executed` in the report: by default the server only lists tests.
+- [Standalone MCP server](tools/sweat-mcp/README.md) with five resources and 66 tools. Start with `sweat_onboarding {}` or `build/sweat-mcp --call sweat_onboarding` to check installation and policy. Use `sweat_gate` for a combined report and `sweat_verify` to check several build targets in one call. Check `stages.test.executed` in the report: by default the server only lists tests.
 - Pass `verify_contracts=true` to `sweat_check` or `sweat_gate` to see which clauses the compiler proved, refuted or kept as runtime checks.
 - Run `sweat query impact compiler str_eq` to list affected callers and tests. A qualified name such as `sweatc.mem.str_eq` selects a single module. The same filter works with `callers`, `callees`, `effect_set` and `failure_points`.
 - The built-in `sweat mcp` server is deprecated. Use `sweat-mcp` for MCP clients or `sweat query` for command-line queries.

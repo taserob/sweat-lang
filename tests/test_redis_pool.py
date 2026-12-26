@@ -447,7 +447,8 @@ def main():
     parser.add_argument('--aarch64', action='store_true')
     parser.add_argument('--bench', action='store_true', help='measure release-mode PING throughput')
     opts = parser.parse_args()
-    server = opts.server.resolve() if opts.server else None
+    # Multicall distributions select server mode from the symlink name.
+    server = opts.server.absolute() if opts.server else None
     if opts.bench and not server:
         parser.error('--bench requires a Redis or Valkey server binary')
     with tempfile.TemporaryDirectory(prefix='sweat-redis-pool-') as tmp:

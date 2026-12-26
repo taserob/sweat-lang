@@ -1,13 +1,13 @@
 # Sweat MCP servers
 
-This guide covers **Sweat 1.1.7**. Connect the standalone
-server to a trusted project and call `sweat_onboarding` with `{}`.
+Connect the standalone server to a trusted project and call
+`sweat_onboarding` with `{}`.
 The [signed SDK](https://sweat.sh/downloads/) includes its own reference.
 
 | Server | Host | Tools | Purpose |
 |---|---|---:|---|
 | `sweat-mcp` | All SDK hosts | 66 | Onboarding, dictionary, source edits, compiler workflows, model checking, lightweight `sgit` worktrees, `sgpu` shaders/renders, `seval` suites, OCI images and motion |
-| [`sweat mcp`](#built-in-compiler-server) *(deprecated)* | All SDK hosts | 10 | Legacy compiler-only subset; use `sweat-mcp` or `sweat query` |
+| [`sweat mcp`](#built-in-compiler-server-deprecated) *(deprecated)* | All SDK hosts | 10 | Legacy compiler-only subset; use `sweat-mcp` or `sweat query` |
 
 The standalone server also provides five reference resources on every host.
 Use `sweat_tools` to check local availability. Workflows requiring `spack` or
@@ -511,6 +511,7 @@ When cross-compiling, pass a canonical `target` to `sweat_build`.
 | Target | Options |
 |---|---|
 | `x86_64-linux`, `aarch64-linux` | Also supported by `sweat_asm` and `sweat_bloat`. |
+| `x86_64-linux-android`, `aarch64-linux-android` | Build a [static Android worker](../../README.md#mobile-targets) with 16 KiB load pages. |
 | `macos-aarch64`, `windows-x64` | Set `desktop_runtime:true` for the desktop runtime. This option also applies to `sweat_check` and `sweat_lint`. |
 | `ios-arm64`, `ios-simulator-arm64` | Set `emit_obj:true` for an object to link with the Apple SDK. |
 | `uefi-x64`, `wasm32` | Use the target's entry point and runtime requirements. |
@@ -521,7 +522,7 @@ For `sweat_effect_set`, `sweat_failure_points`, `sweat_callers`,
 `sweat_callees` and `sweat_impact`, supply the function name as `symbol`.
 Use `module.function` to select one module when several define the same name.
 
-In 1.1.7, both `sweat_impact` and `sweat query impact` report `matched`,
+Both `sweat_impact` and `sweat query impact` report `matched`,
 `truncated` and `complete` alongside `affected`. `matched` means the name
 matched at least one reportable user function. `complete` means a match
 was found and the report includes every reachable caller in the current
@@ -585,8 +586,8 @@ links to the same reference files over HTTPS.
 ## Built-in compiler server *(deprecated)*
 
 `sweat mcp` is deprecated and prints a warning to stderr on startup. Use
-`sweat-mcp` for MCP integrations (it wraps all 10 tools plus 44 more and
-five reference resources) or `sweat query` for direct CLI queries.
+`sweat-mcp` for MCP integrations (66 tools and five reference resources)
+or `sweat query` for direct CLI queries.
 
 For backwards compatibility, set the client command to `sweat` (or
 `sweat.exe`) and the argument list to `["mcp"]`. Use paths relative to

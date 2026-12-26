@@ -1,9 +1,9 @@
 """Regressions for the Linux ELF hardening checks in ``sdk_parity``.
 
-Synthetic ELF64 images are built in memory: every Linux SDK command except
-the dynamically linked ``smotion`` must be a standalone PIE (no
-``PT_INTERP``/``PT_DYNAMIC``); ``smotion`` must be a dynamic PIE with one
-interpreter, ``PT_GNU_RELRO`` and BIND_NOW. All commands need exactly one
+Synthetic ELF64 images are built in memory. ``smotion`` and ``sgpu`` must be
+dynamic PIEs with one interpreter, ``PT_GNU_RELRO`` and BIND_NOW. The other
+Linux SDK commands must be standalone PIEs with no ``PT_INTERP`` or
+``PT_DYNAMIC``. All commands need exactly one
 non-executable ``PT_GNU_STACK`` and no writable-executable segment.
 """
 import io

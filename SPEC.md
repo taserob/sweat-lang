@@ -1789,6 +1789,8 @@ The value of a block is the value of its last statement when that statement is a
 
 `if let pattern = expr` and `while let pattern = expr` exist so a refutable pattern does not need a one-arm `match`. `let` and `var` patterns must be irrefutable (`E0902`), with one exception: `let pat = expr else { ... }` with a refutable pattern is the let-else form. The scrutinee is evaluated once; when the pattern matches, its bindings are in scope for the following statements of the enclosing statement list, exactly as for a plain `let` in that position; when it does not match, the else block runs with none of the pattern bindings in scope, and the else block must diverge (`return`, `fail`, `break`, `continue`, or a panic) or the binding is `E0601`. The else block therefore has type `Never` and joins with the type of the following statements. Sequential let-else statements are flat statements of that list, not nested blocks, and do not consume nesting depth per statement. A plain binding or wildcard pattern keeps the `else` unwrap reading (`expr else fallback`), and a type annotation on the let keeps that reading too, so an annotated refutable pattern is still `E0902`.
 
+In `if let` and `while let` on `Option` or `Result`, a plain binding `x` is shorthand for `.some(x)` or `.ok(x)` respectively. The same rule applies to `_`: it discards the payload but still tests the variant. In a `match` arm, `_` matches any variant. The `--stage0` subset does not apply this shorthand.
+
 ```sweat
 module le
 fn first(o: Option[Int]) -> Int {

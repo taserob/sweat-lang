@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 
+from kms_fixture import native_kms_syscalls
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(ROOT, "compiler", "src", "stdlib_kms.swt")
 FIXTURE = os.path.join(ROOT, "tests", "fixtures", "std_kms_compile.swt")
@@ -699,7 +701,7 @@ def run_fake_device(compiler, generated, layout, td):
     if generated.count(ioctl) != 1 or not generated.startswith("module std.kms\n"):
         check("fake ioctl layer can replace kms_ioctl", False)
         return
-    source = generated.replace("module std.kms\n", "module kms_fake.main\n", 1)
+    source = native_kms_syscalls(generated).replace("module std.kms\n", "module kms_fake.main\n", 1)
     source = source.replace(ioctl, "  kms_fake_ioctl(fd, req, arg)\n")
     fake = re.sub(r"\{(\w+)\}", lambda m: str(layout[m.group(1)]), FAKE_TEMPLATE)
     with open(os.path.join(pkg, "src", "main.swt"), "w") as out:

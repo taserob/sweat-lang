@@ -19,9 +19,10 @@ def run(name, *args, data=b'', status=0):
 
 def test_live_dispatch():
     # Hold two workers until explicitly released. The third must wait for a slot.
-    worker = """
+    worker = r"""
 import os, sys, time
-print(sys.argv[2], flush=True)
+# With PYTHONUNBUFFERED, print can interleave the two workers' newlines.
+os.write(1, (sys.argv[2] + "\n").encode())
 for _ in range(500):
     if os.path.exists(sys.argv[1]):
         break
@@ -37,7 +38,7 @@ for _ in range(500):
                 for _ in range(2):
                     assert select([p.stdout], [], [], 3)[0]
                     seen.add(p.stdout.readline())
-                assert seen == {b'a\n', b'b\n'}
+                assert seen == {b'a\n', b'b\n'}, seen
                 p.stdin.write(b'c\0')
                 assert not select([p.stdout], [], [], .1)[0]
             finally:

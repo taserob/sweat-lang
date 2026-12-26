@@ -2481,6 +2481,17 @@ fn main() {
                   f"{target} full-width scalar conversions agree with comptime before checked overflow",
                   result.stderr or result.stdout)
 
+        # Stripping enables the x86-64 byte-bitset matcher. It must decline
+        # the fixture's inclusive U64.MAX range without overflowing itself.
+        for target in ("x86_64-linux", "x86_64-linux-android"):
+            output = os.path.join(td, "checked_stripped." + target)
+            result = build(compiler, arithmetic, output, ["--target", target, "--release", "--strip"])
+            if result.returncode == 0:
+                result = run_cmd([output])
+            check(result.returncode == 101 and result.stdout.strip() == "ARITHMETIC_OK",
+                  f"{target} stripped inclusive U64.MAX loop completes before checked overflow",
+                  result.stderr or result.stdout)
+
         string_source, expected_lines = core_string_conformance_program()
         string_pkg = make_pkg(td, "core_strings", string_source)
         for target in ("x86_64", "aarch64", "wasm32"):

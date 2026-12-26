@@ -979,7 +979,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=str(ROOT / "build/sweat-stage2"))
     ap.add_argument("--baseline", default="/tmp/sweat-pre-c6")
-    ap.add_argument("--index", default="/data/paseoprojects/language-index")
+    ap.add_argument("--index", default=str(ROOT.parent / "language-index"))
     ap.add_argument("--bench", action="store_true")
     args = ap.parse_args()
 

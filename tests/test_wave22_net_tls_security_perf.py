@@ -155,8 +155,10 @@ def ws_handshake_raw(sock: socket.socket, path: str = "/ws"):
     ).encode("ascii")
     sock.sendall(req)
     buf = b""
-    while b"\r\n\r\n" not in buf:
-        c = sock.recv(4096)
+    # Leave the first frame in the socket even if the server's close
+    # frame arrived in the same TCP read as the 101 response.
+    while not buf.endswith(b"\r\n\r\n"):
+        c = sock.recv(1)
         if not c:
             break
         buf += c

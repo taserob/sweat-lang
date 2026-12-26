@@ -2,16 +2,16 @@
 
 ## SDK command index
 
-The [1.1 SDKs](https://sweat.sh/downloads/) include the same 67 native
+The [full SDKs](https://sweat.sh/downloads/) include the same 70 native
 commands on Linux x86-64, Linux ARM64, macOS ARM64 and Windows x64.
 Windows executables have an additional `.exe` suffix. See
-[desktop compatibility](../docs/DESKTOP.md#sdk-parity-in-11) for permissions,
+[desktop compatibility](../docs/DESKTOP.md#sdk-parity) for permissions,
 process accounting and host dependencies, and the [benchmark workloads](https://sweat.sh/benchmarks/)
 for timings. Each release must pass the [SDK inventory and archive checks](../docs/RELEASE.md#verify-the-sdks).
 
 The [standalone MCP server](sweat-mcp/README.md) offers the same
 [tool catalog](../docs/agent/mcp.json) on all four hosts.
-In 1.2.0, start with `sweat_onboarding` to check installation and permissions
+Start with `sweat_onboarding` to check installation and permissions
 without running the compiler. Use `sweat_tools` with `available_only=true`
 to see which SDK commands the server can find.
 Use `sweat_verify` for [multi-target builds](sweat-mcp/README.md#verify-several-targets-in-one-call).
@@ -133,7 +133,7 @@ to run tests, programs, simulations, benchmarks, Dockerfile builds and motion pr
 The server finds the dictionary relative to its executable. It can invoke
 the adjacent `gen-agent-dict --stdout` if the dictionary is absent.
 Set `SWEAT_BIN` to pin a trusted compiler. A nonempty invalid pin blocks
-compiler calls. In 1.2.0, `build/sweat-mcp --call sweat_onboarding` prints
+compiler calls. `build/sweat-mcp --call sweat_onboarding` prints
 the same preflight as a client call. Run the server in a trusted checkout.
 File edits from `sweat_fix` and `sweat_format` use the working directory
 as the default root. Set `SWEAT_MCP_ROOT` to restrict edits to a different

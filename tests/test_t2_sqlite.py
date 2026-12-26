@@ -14,7 +14,8 @@ Sections:
 
 import argparse
 import json
-from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 import math
 import os
@@ -3061,6 +3062,18 @@ fn main() io {
               and "INJECTED" in trace_text and preserved and check_file("seed"),
               "failed statement journal truncation closes the handle and recovers the last commit",
               (result.stdout, trace_text, preserved))
+        try:
+            check_wal_io_errors(strace, worker, directory)
+        except AssertionError:
+            check(False, "WAL mode changes and checkpoints recover from I/O errors", traceback.format_exc())
+        else:
+            check(True, "WAL mode changes and checkpoints recover from I/O errors")
+        try:
+            check_wal_reset_crash(strace, worker, directory)
+        except AssertionError:
+            check(False, "WAL peer commits survive a crash during reset", traceback.format_exc())
+        else:
+            check(True, "WAL peer commits survive a crash during reset")
 
     baseline = invoke("explicit", record=True)
     calls = trace.read_text().splitlines()
@@ -3394,7 +3407,7 @@ fn command(db: Db, sql: String, path: String) io fails DbError -> String {
   "ok"
 }
 fn run(path: String) io fails DbError -> Unit {
-  let db = Db.open(path)?
+  let db = if args().len() > 2usize { Db.open_read_only(path)? } else { Db.open(path)? }
   db.set_busy_timeout(25)
   println("ready")
   loop {
@@ -3425,8 +3438,11 @@ fn main() io {
 
 
 @contextmanager
-def lock_worker(argv, path, max_peak_kib=None):
-    proc = subprocess.Popen([*argv, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def lock_worker(argv, path, max_peak_kib=None, *, read_only=False, check_fds=False):
+    cmd = [*argv, path]
+    if read_only:
+        cmd.append("readonly")
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def reply():
         if not select.select([proc.stdout], [], [], 10)[0]:
@@ -3440,7 +3456,12 @@ def lock_worker(argv, path, max_peak_kib=None):
 
     try:
         assert reply() == "ready", "SQLite worker failed to open the database"
+        if check_fds:
+            descriptors = Path(f"/proc/{proc.pid}/fd")
+            initial = len(list(descriptors.iterdir()))
         yield command
+        if check_fds:
+            assert len(list(descriptors.iterdir())) <= initial, "read-only refresh leaked a descriptor"
         if max_peak_kib is not None:
             status = Path(f"/proc/{proc.pid}/status").read_text().splitlines()
             peak_kib = int(next(line.split()[1] for line in status if line.startswith("VmHWM:")))
@@ -3546,6 +3567,863 @@ def check_lock_interop(argv, path):
             stock.execute("UPDATE t SET n=8")
             assert first("read") == "8"
         assert stock.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+def check_shared_revision(argv, path):
+    revision = "rows PRAGMA sweat_change_counter"
+    with closing(sqlite3.connect(path, isolation_level=None)) as stock:
+        stock.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY,n); INSERT INTO t VALUES(1,1);")
+        # Closing any descriptor to the database drops this process's POSIX
+        # locks. Keep one descriptor for inspecting the file throughout.
+        with path.open("rb") as main_file, lock_worker(argv, path) as reader, lock_worker(argv, path) as writer:
+            def main_bytes():
+                fd = main_file.fileno()
+                return os.pread(fd, os.fstat(fd).st_size, 0)
+
+            assert reader("headers PRAGMA sweat_change_counter") == "sweat_change_counter"
+            assert reader("PRAGMA sweat_change_counter=123") == "error 1"
+            first = reader(revision)
+            assert first == writer(revision) == str(int.from_bytes(main_bytes()[24:28], "big"))
+            assert reader("begin") == "ok"
+            assert reader(revision) == first  # First read in a deferred transaction.
+            assert writer("begin") == writer("UPDATE t SET n=2") == "ok"
+            assert writer(revision) == first
+            assert writer("commit") == "error 5"  # Rollback mode: reader still holds SHARED.
+            assert reader("read") == "1" and reader("rollback") == "ok"
+            assert writer("commit") == "ok"
+            assert int(reader(revision)) == int(first) + 1 == int(writer(revision))
+            assert writer("begin") == writer("UPDATE t SET n=3") == "ok"
+            assert writer("rollback") == "ok"
+            assert int(reader(revision)) == int(first) + 1
+
+            assert stock.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+            stock.execute("PRAGMA wal_autocheckpoint=0")
+            # Stock SQLite initializes an empty index with szPage=0.
+            # Reading it must not require recovery or a write lock.
+            stock.executescript("BEGIN IMMEDIATE; UPDATE t SET n=3")
+            with lock_worker(argv, path, read_only=True) as ro:
+                empty = ro(revision)
+                assert empty.isdigit() and reader(revision) == empty and reader("read") == "2"
+                assert ro("read") == "2"
+                assert writer("begin immediate") == "error 5"
+                stock.execute("ROLLBACK")
+                assert ro(revision) == reader(revision) == empty
+            stock.execute("UPDATE t SET n=4")
+            main = main_bytes()
+            assert reader("begin") == "ok"
+            pinned = reader(revision)
+            assert pinned.isdigit() and writer(revision) == pinned
+            # A stock writer need not touch page 1, even in the WAL itself.
+            with lock_worker(argv, path, read_only=True) as ro:
+                stock.execute("UPDATE t SET n=5")
+                # The newest read mark may still point at the previous commit.
+                # Sample before a read-write handle can update that mark.
+                assert ro("begin") == "ok"
+                new = ro(revision)
+                assert new.isdigit() and new != pinned and new == writer(revision)
+                assert writer("read") == ro("read") == "5"
+                assert writer("UPDATE t SET n=6") == "ok"
+                latest = writer(revision)
+                assert ro(revision) == new and ro("read") == "5"
+                assert ro("rollback") == "ok"
+                assert ro(revision) == latest and ro("read") == "6"
+            assert latest.isdigit() and latest not in (pinned, new)
+            assert main_bytes() == main
+            # A standalone copy without -shm uses the last complete commit.
+            offline = path.with_suffix(".copy")
+            offline.write_bytes(main)
+            Path(str(offline) + "-wal").write_bytes(Path(str(path) + "-wal").read_bytes() + b"torn")
+            with lock_worker(argv, offline, read_only=True, check_fds=True) as direct:
+                for _ in range(10):
+                    assert direct(revision) == latest and direct("read") == "6"
+            assert not Path(str(offline) + "-shm").exists()
+            with lock_worker(argv, offline) as recovered, lock_worker(argv, offline, read_only=True) as ro:
+                assert recovered(revision) == ro(revision) == latest and ro("read") == "6"
+            assert reader(revision) == pinned and reader("read") == "4"
+            assert reader("commit") == "ok"
+            assert reader(revision) == latest and reader("read") == "6"
+            assert writer("begin") == writer("UPDATE t SET n=7") == "ok"
+            assert reader(revision) == writer(revision) == latest
+            assert writer("rollback") == "ok" and reader(revision) == latest
+            busy, frames, copied = stock.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            assert busy == 0 and frames == copied > 0
+            assert reader(revision) == writer(revision) == latest
+            # SQLite can restart a fully checkpointed WAL on the first
+            # cache spill, before it decides whether to commit or roll back.
+            # The reader uses only the main file; a fresh process must agree.
+            wal = Path(str(path) + "-wal")
+            previous = wal.read_bytes()
+            assert reader("begin") == "ok" and reader(revision) == latest
+            stock.executescript("PRAGMA cache_size=4; PRAGMA cache_spill=ON; BEGIN IMMEDIATE;"
+                                "UPDATE t SET n=99; INSERT INTO t VALUES(2,zeroblob(1000000))")
+            # Check that the salts changed, not just the length of the WAL.
+            spilled = wal.read_bytes()
+            assert len(spilled) > len(previous) and spilled[16:24] != previous[16:24]
+            with lock_worker(argv, path, read_only=True) as ro:
+                assert ro("read") == writer("read") == "6"
+                assert ro(revision) == writer(revision) == latest
+                stock.execute("ROLLBACK")
+                assert ro(revision) == writer(revision) == reader(revision) == latest
+                assert ro("rows SELECT count(*) FROM t") == "1"
+            assert reader("read") == "6" and reader("commit") == "ok"
+            assert reader(revision) == latest
+            # Reusing the same frame number after a restart is a new generation.
+            stamps = set()
+            for value in (7, 8):
+                assert stock.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+                stock.execute("UPDATE t SET n=?", (value,))
+                stamp = writer(revision)
+                assert reader(revision) == stamp and stamp not in stamps and reader("read") == str(value)
+                stamps.add(stamp)
+            assert writer("rows PRAGMA wal_checkpoint(TRUNCATE)") == "0"
+            assert writer("UPDATE t SET n=9") == "ok"
+            with lock_worker(argv, path, read_only=True) as ro:
+                assert ro("read") == "9" and ro(revision) == writer(revision)
+            # Four older read marks can all be busy. A new reader can still
+            # share one of them without adopting the older snapshot.
+            with ExitStack() as stack:
+                held = []
+                for n in range(9, 13):
+                    r = stack.enter_context(lock_worker(argv, path))
+                    assert r("begin") == "ok" and r("read") == str(n)
+                    held.append((r, r(revision), n))
+                    stock.execute("UPDATE t SET n=?", (n + 1,))
+                assert writer("read") == "13"
+                with lock_worker(argv, path, read_only=True) as ro:
+                    assert ro(revision) == writer(revision) and ro("read") == "13"
+                assert writer("rows PRAGMA wal_checkpoint(TRUNCATE)") == "1"
+                for r, stamp, n in held:
+                    assert r(revision) == stamp and r("read") == str(n)
+            assert reader("VACUUM") == "ok"
+            assert writer("rows PRAGMA wal_checkpoint(TRUNCATE)") == "0"
+            assert reader(revision) == writer(revision) and reader("read") == "13"
+
+    # A stock last-close checkpoint can change only page 2 and remove
+    # both sidecars. It must not overwrite a reader's pinned main file.
+    cold = path.with_suffix(".cold")
+    with closing(sqlite3.connect(cold, isolation_level=None)) as stock:
+        stock.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY,n); INSERT INTO t VALUES(1,0);")
+        assert stock.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    os.utime(cold, (1, 1))
+    with lock_worker(argv, cold, read_only=True) as ro:
+        before = ro(revision)
+        header = cold.read_bytes()[:100]
+        with closing(sqlite3.connect(cold, isolation_level=None)) as stock:
+            stock.execute("UPDATE t SET n=1")
+        assert not Path(str(cold) + "-wal").exists()
+        assert cold.read_bytes()[:100] == header
+        os.utime(cold, (1, 1))  # Same timestamp, same header, different page 2.
+        assert ro("begin") == "ok"
+        stamp = ro(revision)
+        assert stamp != before
+        with closing(sqlite3.connect(cold, isolation_level=None)) as stock:
+            stock.execute("UPDATE t SET n=2")
+        assert ro(revision) == stamp and ro("read") == "1"
+        with closing(sqlite3.connect(cold, isolation_level=None)) as stock:
+            # Loading page two joined the new index at read mark zero.
+            _, frames, copied = stock.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            assert frames > 0 and copied == 0
+            assert ro("commit") == "ok"
+            assert stock.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone() == (0, frames, frames)
+        with lock_worker(argv, cold) as rw:
+            assert ro("read") == "2" and ro(revision) == rw(revision) != stamp
+
+    # With no shared index a direct reader cannot prevent an explicit
+    # checkpoint. Refuse the new page instead of returning a mixed snapshot.
+    with closing(sqlite3.connect(cold, isolation_level=None)) as stock:
+        assert stock.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+    os.utime(cold, (1, 1))
+    with lock_worker(argv, cold, read_only=True) as ro:
+        assert ro("begin") == "ok"
+        stamp = ro(revision)
+        with closing(sqlite3.connect(cold, isolation_level=None)) as stock:
+            stock.execute("UPDATE t SET n=3")
+            assert stock.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()[0] == 0
+            os.utime(cold, (1, 1))
+            assert ro("read") == "error 5"
+            assert ro("rollback") == "ok" and ro("read") == "3" and ro(revision) != stamp
+
+    if len(argv) == 1 and shutil.which("strace"):
+        # A request arriving during the previous worker's last-close
+        # checkpoint should wait at PENDING, not fail partway through open.
+        trace = path.with_suffix(".close.trace")
+        cmd = ["strace", "-qq", "-o", trace, "-e", "trace=unlinkat",
+               "-e", "inject=unlinkat:delay_enter=300ms:when=1", *argv, cold]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as closing_db:
+            assert closing_db.stdout.readline().strip() == "ready"
+            closing_db.stdin.write("UPDATE t SET n=4\n")
+            closing_db.stdin.flush()
+            assert closing_db.stdout.readline().strip() == "ok"
+            closing_db.stdin.close()
+            time.sleep(0.04)  # Overlap the delayed unlink.
+            with lock_worker(argv, cold) as reopened:
+                assert reopened("read") == "4"
+            assert closing_db.wait(timeout=3) == 0
+
+
+def check_empty_wal_revision(argv, path):
+    # Change only a middle page, with identical file size and mtime. Closing
+    # the last stock writer removes both sources of WAL generation numbers.
+    revision = "rows PRAGMA sweat_change_counter"
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("PRAGMA page_size=1024; CREATE TABLE prefix(x);"
+                         "INSERT INTO prefix VALUES(zeroblob(98000));"
+                         "CREATE TABLE t(id INTEGER PRIMARY KEY,n); INSERT INTO t VALUES(1,40);"
+                         "CREATE TABLE suffix(x); INSERT INTO suffix VALUES(zeroblob(98000));"
+                         "PRAGMA journal_mode=WAL;")
+    original = path.read_bytes()
+    os.utime(path, (1, 1))
+    with lock_worker(argv, path, read_only=True) as first, lock_worker(argv, path, read_only=True) as second:
+        stamp = first(revision)
+        assert stamp.isdigit() and stamp == second(revision)
+        os.utime(path, (2, 2))
+        assert first(revision) == stamp  # Metadata alone isn't a commit.
+        os.utime(path, (1, 1))
+        for n in (41, 42):
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("UPDATE t SET n=?", (n,))
+            os.utime(path, (1, 1))
+            current = path.read_bytes()
+            assert current != original and len(current) == len(original)
+            assert current[:65536] == original[:65536] and current[-65536:] == original[-65536:]
+            assert not Path(str(path) + "-wal").exists() and not Path(str(path) + "-shm").exists()
+            assert first("begin") == second("begin") == "ok"
+            assert second("read") == str(n)
+            token = first(revision)
+            assert token.isdigit() and token != stamp and token == second(revision)
+            assert first("read") == str(n) and first(revision) == token
+            assert first("commit") == second("commit") == "ok"
+            stamp = token
+
+        with lock_worker(argv, path) as writer:
+            assert writer("begin") == writer("INSERT INTO t VALUES(2,zeroblob(200000))") == "ok"
+            # First request for the token after dirtying and growing the pager.
+            assert writer(revision) == first(revision) == stamp
+            assert writer("rollback") == "ok"
+            assert writer(revision) == stamp
+            assert writer("UPDATE t SET n=43") == "ok"
+            assert writer("rows PRAGMA wal_checkpoint(TRUNCATE)") == "0"
+            os.utime(path, (1, 1))
+            assert writer(revision) == first(revision) != stamp and first("read") == "43"
+
+
+def check_wal_io_errors(strace, worker, directory):
+    import resource
+
+    trace = directory / "wal-io.trace"
+
+    def exercise(action, fault=None):
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            path = Path(tmp) / "wal.db"
+            wal = Path(str(path) + "-wal")
+            write = action.startswith("writer ")
+
+            def recover(expected):
+                # Simulate loss of the shared index before last-close
+                # cleanup can checkpoint or unlink the log.
+                copy = path.with_suffix(f".{expected}")
+                shutil.copyfile(path, copy)
+                shutil.copyfile(wal, str(copy) + "-wal")
+                with closing(sqlite3.connect(copy)) as recovered:
+                    assert recovered.execute("SELECT n FROM t").fetchone() == (expected,)
+                    assert recovered.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY,n); INSERT INTO t VALUES(1,50);")
+                if action != "journal_mode=WAL":
+                    db.execute("PRAGMA journal_mode=WAL")
+            cmd = [strace, "-qq", "-y", "-o", trace, "-e", "trace=pwrite64,fsync,ftruncate"]
+            if fault:
+                op, when, *truncate = fault
+                cmd.extend(["-e", f"inject={op}:error=EIO:when={when}"])
+                if truncate:
+                    cmd.extend(["-e", f"inject=ftruncate:error=EIO:when={truncate[0]}"])
+            with lock_worker([*cmd, worker], path) as first, lock_worker([worker], path) as peer:
+                assert first("UPDATE t SET n=51") == "ok" and peer("read") == "51"
+                before = peer("rows PRAGMA sweat_change_counter")
+                assert before.isdigit()
+                if action == "writer restart":
+                    assert first("matrix PRAGMA wal_checkpoint(PASSIVE)") == "0,2,2"
+                if write:
+                    result = first("UPDATE t SET n=53")
+                else:
+                    result = first("rows PRAGMA " + action)
+                lines = trace.read_text().splitlines()
+                if not fault:
+                    if write:
+                        assert result == "ok", result
+                        # Restart syncs a new header before the commit frame.
+                        # Also fail the truncate used to undo the final write.
+                        syncs = [line for line in lines if line.startswith("fsync(")]
+                        writes = [("fsync", i) for i, line in enumerate(syncs, 1) if f"<{wal}>" in line]
+                        assert len(writes) >= 2
+                        after = 1 + sum(line.startswith("ftruncate(") for line in lines)
+                        count = 2 if action == "writer restart" else 1
+                        return writes[-count:] + [(*writes[-1], after)]
+                    assert result in ("0", "wal", "delete"), result
+                    # Find the final page-one write and sync by descriptor,
+                    # independent of previous journal and directory operations.
+                    target = str(path) + ("-wal" if action.startswith("wal_checkpoint") else "")
+                    ops = ["fsync"] if action.startswith("wal_checkpoint") else ["pwrite64", "fsync"]
+                    faults = []
+                    for op in ops:
+                        calls = [line for line in lines if line.startswith(op + "(")]
+                        faults.append((op, max(i for i, line in enumerate(calls, 1) if f"<{target}>" in line)))
+                    return faults
+                injected = [line for line in lines if "INJECTED" in line]
+                assert result == "error 10" and len(injected) == 1 + len(truncate), (action, fault, result)
+                if truncate:
+                    assert injected[-1].startswith("ftruncate(") and f"<{wal}>" in injected[-1]
+                if action.startswith("wal_checkpoint"):
+                    assert wal.stat().st_size == 0
+                    assert peer("matrix PRAGMA wal_checkpoint(PASSIVE)") == "0,0,0"
+                # Even with the failed handle still open there must be no
+                # lingering lock or dirty page that can undo a peer's commit.
+                assert peer("read") == "51"
+                if write:
+                    assert peer("rows PRAGMA sweat_change_counter") == before
+                    recover(51)
+                    # A pinned reader prevents the peer from starting yet
+                    # another generation that would mask stale index salts.
+                    with lock_worker([worker], path, read_only=True) as reader:
+                        assert reader("begin") == "ok" and reader("read") == "51"
+                        assert peer("UPDATE t SET n=52") == "ok"
+                        recover(52)
+                        assert reader("read") == "51" and reader("commit") == "ok"
+                else:
+                    assert peer("UPDATE t SET n=52") == "ok"
+                assert first("read") in ("52", "error 21")  # Closed on an uncertain commit.
+            with closing(sqlite3.connect(path)) as db:
+                assert db.execute("SELECT n FROM t").fetchone() == (52,)
+                assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+    for action in ("journal_mode=WAL", "journal_mode=DELETE", "wal_checkpoint(TRUNCATE)",
+                   "writer restart", "writer append"):
+        for fault in exercise(action):
+            exercise(action, fault)
+
+    # Force a real short first header write. The open peer keeps last-close
+    # cleanup from hiding an unreadable WAL behind a successful checkpoint.
+    path = directory / "short-header.db"
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY,n); INSERT INTO t VALUES(1,50);"
+                         "PRAGMA journal_mode=WAL;")
+    with lock_worker([worker], path) as peer:
+        with subprocess.Popen([worker, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, restore_signals=False) as proc:
+            resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, (16, 16))
+            output, _ = proc.communicate("UPDATE t SET n=51\n", timeout=10)
+            assert proc.returncode == 0 and output.splitlines() == ["ready", "error 10"], output
+        assert Path(str(path) + "-wal").stat().st_size == 0 and peer("read") == "50"
+        assert peer("UPDATE t SET n=52") == "ok"
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT n FROM t").fetchone() == (52,)
+
+
+def check_wal_reset_crash(strace, worker, directory):
+    # The idle peer keeps the index live across the crash. A subsequent
+    # pinned reader prevents another restart from hiding stale index salts.
+    revision = "rows PRAGMA sweat_change_counter"
+    for command in ("PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA wal_checkpoint(RESTART)", "UPDATE t SET n=99"):
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            path = Path(tmp) / "reset.db"
+            wal = Path(str(path) + "-wal")
+            trace = Path(tmp) / "reset.trace"
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY,n); INSERT INTO t VALUES(1,50);"
+                                 "PRAGMA journal_mode=WAL;")
+            with lock_worker([worker], path) as peer:
+                assert peer("UPDATE t SET n=51") == "ok"
+                assert peer("matrix PRAGMA wal_checkpoint(PASSIVE)") == "0,2,2"
+                committed = peer(revision)
+                # Stop after changing the WAL file, before fsync returns.
+                result = run_cmd([strace, "-qq", "-y", "-o", trace, "-e", "trace=fsync",
+                                  "-e", "inject=fsync:signal=SIGKILL:when=1", worker, path],
+                                 input=command + "\n", timeout=15)
+                log = trace.read_text()
+                assert result.returncode != 0 and "SIGKILL" in log and f"<{wal}>" in log, (command, log)
+                with lock_worker([worker], path, read_only=True) as reader:
+                    assert reader("begin") == "ok" and reader("read") == "51"
+                    before = reader(revision)
+                    assert before == committed
+                    assert peer("UPDATE t SET n=52") == "ok"
+                    after = peer(revision)
+                    assert before.isdigit() and after.isdigit() and before != after
+                    assert reader(revision) == before and reader("read") == "51"
+                    assert peer("read") == "52"
+                    # Recover without the index before last-close cleanup can
+                    # backfill the peer's update and mask a broken WAL chain.
+                    copy = path.with_suffix(".cold")
+                    shutil.copyfile(path, copy)
+                    shutil.copyfile(wal, str(copy) + "-wal")
+                    with lock_worker([worker], copy, read_only=True) as cold:
+                        assert cold("read") == "52" and cold(revision) == after, command
+                    with closing(sqlite3.connect(copy)) as db:
+                        assert db.execute("SELECT n FROM t").fetchone() == (52,), command
+                        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                    assert reader("commit") == "ok" and reader("read") == "52"
+
+
+def wait_for_shared(main, pending):
+    """Observe the worker's SHARED lock without changing the host's locks."""
+    import fcntl
+
+    # F_GETLK ignores this process's own POSIX locks. The worker uses OFD
+    # locks, so a host SQLite connection can stay open during this probe.
+    probe = struct.pack("hhqqi4x", fcntl.F_WRLCK, os.SEEK_SET, 1073741826, 1, 0)
+
+    def shared():
+        reply = fcntl.fcntl(main.fileno(), fcntl.F_GETLK, probe)
+        return struct.unpack_from("h", reply)[0] == fcntl.F_RDLCK
+
+    deadline = time.monotonic() + 2
+    while not shared():
+        assert not pending.done() and time.monotonic() < deadline, "worker did not retain SHARED"
+        time.sleep(.002)
+    # Let the worker reach the conflicting sidecar lock and retry it.
+    time.sleep(.05)
+    assert not pending.done() and shared(), "worker dropped SHARED while waiting for the WAL index"
+
+
+def check_read_only_wal_recovery(argv, path):
+    import fcntl
+
+    # A crash can leave identical, checksummed index headers for an earlier
+    # commit. Without another DMS holder the log is authoritative.
+    revision = "rows PRAGMA sweat_change_counter"
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY,n); INSERT INTO t VALUES(1,50);"
+                         "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE t SET n=51;")
+        with path.open("rb") as main, open(str(path) + "-shm", "rb") as shm, open(str(path) + "-wal", "rb") as wal:
+            old = shm.read()
+            assert old[:48] == old[48:96] and any(old[:48])
+            db.execute("UPDATE t SET n=52")
+            image, log = main.read(), wal.read()
+            with lock_worker(argv, path, read_only=True) as live:
+                token = live(revision)
+                assert token.isdigit() and live("read") == "52"
+
+    def restore(i, index):
+        copy = path.with_suffix(f".{i}")
+        sidecar = Path(str(copy) + "-shm")
+        copy.write_bytes(image)
+        Path(str(copy) + "-wal").write_bytes(log)
+        sidecar.write_bytes(index)
+        return copy, sidecar
+
+    for i, index in enumerate((old, bytes(len(old)), old[:80])):
+        copy, sidecar = restore(i, index)
+        with lock_worker(argv, copy, read_only=True, check_fds=True) as ro:
+            for _ in range(10):
+                assert ro(revision) == token
+        with lock_worker(argv, copy, read_only=True) as ro:
+            assert ro("begin") == "ok" and ro(revision) == token
+            assert ro("read") == "52" and ro("commit") == "ok"
+            assert sidecar.read_bytes() == index and copy.read_bytes() == image
+            # An idle read-only handle must leave the first writer free to
+            # recover the index. Both then see the same committed end mark.
+            with lock_worker(argv, copy) as writer:
+                assert writer(revision) == token and writer("read") == "52"
+                assert writer("UPDATE t SET n=53") == "ok"
+                assert ro("read") == "53" and ro(revision) == writer(revision) != token
+        with closing(sqlite3.connect(copy)) as db:
+            assert db.execute("SELECT n FROM t").fetchone() == (53,)
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+    # A first writer can die while holding DMS exclusive, before it has
+    # invalidated a previous index. Waiting openers must check ownership again.
+    def open_after_crash(copy, read_only):
+        with lock_worker(argv, copy, read_only=read_only) as db:
+            return db(revision), db("read")
+
+    for ro in (True, False):
+        copy, sidecar = restore(f"crash-{ro}", old)
+        with ThreadPoolExecutor(max_workers=1) as pool, sidecar.open("r+b") as shm, copy.open("rb") as main:
+            fcntl.lockf(shm, fcntl.LOCK_EX, 1, 128)
+            try:
+                reader = pool.submit(open_after_crash, copy, ro)
+                wait_for_shared(main, reader)
+            finally:
+                fcntl.lockf(shm, fcntl.LOCK_UN, 1, 128)
+            assert reader.result() == (token, "52")
+        with closing(sqlite3.connect(copy)) as db:
+            assert db.execute("SELECT n FROM t").fetchone() == (52,)
+
+
+def check_wal_main_readers(argv, path):
+    revision = "rows PRAGMA sweat_change_counter"
+    wal = Path(str(path) + "-wal")
+    with closing(sqlite3.connect(path, isolation_level=None)) as stock:
+        stock.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY,n); INSERT INTO t VALUES(1,0);"
+                            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        with lock_worker(argv, path) as writer, lock_worker(argv, path, read_only=True) as reader:
+            assert writer("PRAGMA busy_timeout=0") == "ok"
+            for n, mode in enumerate(("RESTART", "TRUNCATE"), 1):
+                checkpoint = f"matrix PRAGMA wal_checkpoint({mode})"
+                # Pin only the main file, first with an empty WAL and then
+                # with a nonempty WAL that has been fully checkpointed.
+                assert writer("matrix PRAGMA wal_checkpoint(TRUNCATE)") == "0,0,0"
+                assert reader("begin") == "ok" and reader(revision).isdigit()
+                assert writer(checkpoint) == "0,0,0" and wal.stat().st_size == 0
+                assert writer("rows PRAGMA journal_mode=DELETE") == "error 5"
+                assert reader("commit") == "ok"
+                stock.execute("UPDATE t SET n=?", (n,))
+                assert stock.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone() == (0, 1, 1)
+                stock.execute("BEGIN")
+                assert stock.execute("SELECT n FROM t").fetchone() == (n,)
+                assert reader("begin") == "ok"
+                token = reader(revision)
+                assert token.isdigit() and token == writer(revision)
+                assert writer(checkpoint) == ("0,1,1" if mode == "RESTART" else "0,0,0")
+                assert writer(revision) == token
+                if mode == "TRUNCATE":
+                    assert wal.stat().st_size == 0
+                # Reuse the WAL before the reader fetches the table page.
+                # Now a checkpoint would overwrite its snapshot and must wait.
+                assert writer(f"UPDATE t SET n={n + 10}") == "ok"
+                assert writer(checkpoint) == "1,2,0"
+                assert stock.execute("SELECT n FROM t").fetchone() == (n,)
+                stock.execute("COMMIT")
+                assert reader("read") == str(n) and reader(revision) == token
+                assert reader("commit") == "ok"
+                assert reader("begin") == "ok" and reader("read") == str(n + 10)
+                # This transaction needs the WAL even after backfill.
+                assert writer("matrix PRAGMA wal_checkpoint(PASSIVE)") == "0,2,2"
+                assert writer(checkpoint) == "1,2,2"
+                assert reader("read") == str(n + 10) and reader(revision) != token
+                assert reader("commit") == "ok"
+                # RESTART can leave the previous generation's bytes on disk.
+                assert writer("matrix PRAGMA wal_checkpoint(RESTART)") == "0,2,2"
+                assert writer("matrix PRAGMA wal_checkpoint(TRUNCATE)") == "0,0,0"
+                assert wal.stat().st_size == 0
+        assert stock.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+def check_wal_checkpoint_races(argv, path):
+    import fcntl
+
+    @contextmanager
+    def exclude(shm, byte):
+        fcntl.lockf(shm, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, byte)
+        try:
+            yield
+        finally:
+            fcntl.lockf(shm, fcntl.LOCK_UN, 1, byte)
+
+    revision = "rows PRAGMA sweat_change_counter"
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY,n); INSERT INTO t VALUES(1,50);"
+                         "PRAGMA journal_mode=WAL;")
+    os.utime(path, (1, 1))
+    with lock_worker(argv, path) as worker, ThreadPoolExecutor(max_workers=1) as pool:
+        assert worker("PRAGMA busy_timeout=2000") == "ok"
+        assert worker("read") == "50"
+        token = worker(revision)
+        with open(str(path) + "-shm", "r+b", buffering=0) as shm, path.open("r+b") as main:
+            fd = shm.fileno()
+            # Pause after writing the second index header. A reader observing
+            # a publication in progress must recheck before forcing recovery
+            # and trying to evict another connection's read lock.
+            with lock_worker(argv, path) as held:
+                assert held("begin") == "ok" and held(revision) == token
+                header = os.pread(fd, 96, 0)
+                assert header[:48] == header[48:]
+                with exclude(shm, 120):  # WAL_WRITE_LOCK
+                    os.pwrite(fd, bytes(48), 48)
+                    read = pool.submit(worker, revision)
+                    time.sleep(.05)
+                    os.pwrite(fd, header[48:], 48)
+                assert read.result() == token and held("commit") == "ok"
+
+            # The worker releases its read snapshot before waiting for CKPT.
+            # A stock writer can commit in that window without touching page 1.
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("PRAGMA wal_autocheckpoint=0")
+                assert db.execute("SELECT n FROM t").fetchone() == (50,)
+                with exclude(shm, 121):  # WAL_CKPT_LOCK
+                    reset = pool.submit(worker, "matrix PRAGMA wal_checkpoint(TRUNCATE)")
+                    wait_for_shared(main, reset)
+                    db.execute("UPDATE t SET n=51")
+                assert reset.result() == "0,0,0"
+                os.utime(path, (1, 1))
+                assert worker(revision) != token and worker("read") == "51"
+
+                # Repeatedly race a stock WAL restart against passive
+                # checkpoints. Each end mark belongs to just one generation.
+                db.execute("PRAGMA synchronous=OFF")
+                assert worker("PRAGMA synchronous=OFF") == "ok"
+
+                def checkpoints():
+                    for _ in range(300):
+                        reply = worker("matrix PRAGMA wal_checkpoint(PASSIVE)")
+                        busy, frames, copied = map(int, reply.split(","))
+                        assert busy in (0, 1) and 0 <= copied <= frames, reply
+
+                pending = pool.submit(checkpoints)
+                for n in range(52, 352):
+                    db.execute("UPDATE t SET n=?", (n,))
+                    assert db.execute("SELECT n FROM t").fetchone() == (n,)
+                pending.result()
+                assert worker("read") == "351"
+
+            # A journal mode switch must also refresh the schema and file
+            # size after waiting. The second writer grows the database.
+            with exclude(shm, 121):
+                convert = pool.submit(worker, "rows PRAGMA journal_mode=DELETE")
+                wait_for_shared(main, convert)
+                with lock_worker(argv, path) as peer:
+                    assert peer("CREATE TABLE extra(x); INSERT INTO extra VALUES(zeroblob(90000));"
+                                "PRAGMA user_version=55; UPDATE t SET n=352") == "ok"
+            assert convert.result() == "delete"
+            assert worker("version") == "55" and worker("read") == "352"
+            assert worker("rows SELECT length(x) FROM extra") == "90000"
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT length(x) FROM extra").fetchone() == (90000,)
+
+
+def check_wal_region_reuse(argv, path):
+    # A 512-byte database needs more than one 32 KiB index region per
+    # transaction here. Each reader keeps its mapping when it becomes the
+    # next writer. TRUNCATE must never invalidate another handle's view.
+    with closing(sqlite3.connect(path, isolation_level=None)) as stock:
+        stock.executescript("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY,n);"
+                            "PRAGMA journal_mode=WAL;")
+    with lock_worker(argv, path) as first, lock_worker(argv, path) as second:
+        assert first("PRAGMA wal_autocheckpoint=0") == second("PRAGMA wal_autocheckpoint=0") == "ok"
+        for i, mode in enumerate(("TRUNCATE", "RESTART", "PASSIVE", "TRUNCATE"), 1):
+            writer, reader = (first, second) if i % 2 else (second, first)
+            assert writer(f"INSERT INTO t VALUES({i},zeroblob(2300000))") == "ok"
+            assert reader("rows SELECT sum(length(n)) FROM t") == str(2300000 * i)
+            assert reader("rows PRAGMA sweat_change_counter") == writer("rows PRAGMA sweat_change_counter")
+            assert Path(str(path) + "-shm").stat().st_size >= 65536
+            assert writer(f"rows PRAGMA wal_checkpoint({mode})") == "0"
+    with closing(sqlite3.connect(path)) as stock:
+        assert stock.execute("SELECT sum(length(n)) FROM t").fetchone() == (9200000,)
+        assert stock.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+def check_wal_stock_reset(argv, path):
+    # SQLite resets the end mark without clearing the hash tables. Three
+    # generations of 2,950+ frames would overflow a stale 8,192-slot table.
+    with ExitStack() as files, closing(sqlite3.connect(path, isolation_level=None)) as stock:
+        stock.executescript("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY,n);"
+                            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+                            "INSERT INTO t VALUES(1,1);")
+        # Keep the inspection descriptor until SQLite releases its POSIX locks.
+        shm = files.enter_context(Path(str(path) + "-shm").open("rb"))
+
+        def first_region():
+            region = os.pread(shm.fileno(), 32768, 0)
+            end, = struct.unpack_from("<I", region, 16)
+            slots = struct.unpack_from("<8192H", region, 16384)
+            return end, sorted(filter(None, slots))
+
+        with lock_worker(argv, path) as writer:
+            assert writer("PRAGMA wal_autocheckpoint=0") == "ok"
+            for i in range(2, 5):
+                assert stock.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+                assert writer(f"INSERT INTO t VALUES({i},zeroblob(1500000))") == "ok"
+                assert stock.execute("SELECT sum(length(n)) FROM t").fetchone() == (1500000 * (i - 1) + 1,)
+            # Leave a stock writer's uncommitted page spills in the same
+            # region as a committed prefix. The next append must discard
+            # only the unpublished suffix, even with an old reader pinned.
+            assert stock.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+            stock.execute("UPDATE t SET n=2 WHERE id=1")
+            stock.executescript("BEGIN; SELECT n FROM t WHERE id=1")
+            subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.executescript("PRAGMA cache_size=4; PRAGMA cache_spill=ON; BEGIN;"
+                 "INSERT INTO t VALUES(99,zeroblob(2000000));")
+os._exit(0)
+""", path], check=True, timeout=15)
+            before, spilled = first_region()
+            assert 0 < before < len(spilled), "expected uncommitted stock SQLite spill frames"
+            assert writer("UPDATE t SET n=3 WHERE id=1") == "ok"
+            assert stock.execute("SELECT n FROM t WHERE id=1").fetchone() == (2,)
+            stock.execute("COMMIT")
+            assert stock.execute("SELECT n FROM t WHERE id=1").fetchone() == (3,)
+            assert stock.execute("SELECT count(*) FROM t").fetchone() == (4,)
+            end, slots = first_region()
+            assert before < end < len(spilled) and slots == list(range(1, end + 1))
+        assert stock.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+def check_index_delete_splits(argv, directory):
+    # Stock SQLite packs six dividers into a 512-byte root. Replacing
+    # key 21 with its larger predecessor needs a split even during DELETE.
+    # Also empty the predecessor leaf or force borrowing from either side.
+    for count, wal in ((48, False), (200, True)):
+        seed = directory / f"index-{count}.db"
+        rows = [(i, f"X{i:03d}Z" + "y" * (20 if i % 3 == 0 else 90)) for i in range(1, count + 1)]
+        with closing(sqlite3.connect(seed)) as db:
+            db.executescript("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY,k TEXT)")
+            db.executemany("INSERT INTO t VALUES(?,?)", rows)
+            db.execute("CREATE INDEX ix ON t(k)")
+            db.commit()
+            if wal:
+                assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        original = seed.read_bytes()
+        cases = [[(21, 21)], [(15, 19), (21, 21)], [(15, 20)], [(43, 48)]]
+        for case, ranges in enumerate(cases):
+            path = directory / f"split-{count}-{case}.db"
+            path.write_bytes(original)
+            removed = {i for lo, hi in ranges for i in range(lo, hi + 1)}
+            with lock_worker(argv, path) as db:
+                assert db("rows PRAGMA secure_delete=ON") == "1"
+                for end in ("rollback", "commit"):
+                    assert db("begin") == "ok"
+                    for lo, hi in ranges:
+                        assert db(f"DELETE FROM t WHERE id BETWEEN {lo} AND {hi}") == "ok"
+                    assert db(end) == "ok"
+                    if end == "rollback":
+                        assert path.read_bytes() == original
+                        assert db("rows SELECT count(*) FROM t") == str(count)
+                if wal:
+                    assert db("matrix PRAGMA wal_checkpoint(TRUNCATE)") == "0,0,0"
+            image = path.read_bytes()
+            for i in removed:
+                marker = f"X{i:03d}Z".encode()
+                assert original.count(marker) == 2 and marker not in image
+            with closing(sqlite3.connect(path)) as db:
+                assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                assert db.execute("SELECT * FROM t INDEXED BY ix ORDER BY k").fetchall() == [
+                    row for row in rows if row[0] not in removed]
+
+
+def check_table_rebalance(argv, directory):
+    # The middle row needs a leaf of its own. Exercise a root leaf, then
+    # parents with room for one or neither of the two new dividers.
+    for last in (3, 73, 74, 144):
+        path = directory / f"three-{last}.db"
+        rows = [(i, 170 if i < 4 else 384) for i in range(1, last + 1) if i != 2]
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY,k BLOB)")
+            db.executemany("INSERT INTO t VALUES(?,zeroblob(?))", rows)
+            db.commit()
+        original = path.read_bytes()
+        with lock_worker(argv, path) as db:
+            for end in ("rollback", "commit"):
+                assert db("begin") == db("INSERT INTO t VALUES(2,zeroblob(409))") == db(end) == "ok"
+                if end == "rollback":
+                    assert path.read_bytes() == original
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert db.execute("SELECT id,length(k) FROM t ORDER BY id").fetchall() == sorted(rows + [(2, 409)])
+
+    # Each row occupies one leaf. Leave just one leaf on an edge of
+    # the tree, with a sibling that can either merge or lend a child.
+    for count in (100, 142):
+        seed = directory / f"branch-{count}.db"
+        rows = [(i, f"row-{i:04d}:" + "x" * 375) for i in range(1, count + 1)]
+        with closing(sqlite3.connect(seed)) as db:
+            db.executescript("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY,k TEXT)")
+            db.executemany("INSERT INTO t VALUES(?,?)", rows)
+            db.commit()
+            root = db.execute("SELECT rootpage FROM sqlite_schema WHERE name='t'").fetchone()[0]
+            if count == 142:
+                assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        original = seed.read_bytes()
+        page = original[(root - 1) * 512:root * 512]
+        assert page[0] == 5
+        for side, offset in (("left", int.from_bytes(page[12:14], "big")), ("right", 8)):
+            child = int.from_bytes(page[offset:offset + 4], "big")
+            branch = original[(child - 1) * 512:child * 512]
+            assert branch[0] == 5
+            n = int.from_bytes(branch[3:5], "big")
+            ids = range(1, n + 1) if side == "left" else range(count - n + 1, count + 1)
+            path = directory / f"shrink-{side}-{count}.db"
+            path.write_bytes(original)
+            with lock_worker(argv, path) as db:
+                assert db("rows PRAGMA secure_delete=ON") == "1"
+                assert db("PRAGMA cache_size=4") == "ok"
+                for end in ("rollback", "commit"):
+                    assert db("begin") == "ok"
+                    assert db(f"DELETE FROM t WHERE id BETWEEN {ids[0]} AND {ids[-1]}") == "ok"
+                    assert db(end) == "ok"
+                    if end == "rollback":
+                        assert path.read_bytes() == original
+                if count == 142:
+                    assert db("matrix PRAGMA wal_checkpoint(TRUNCATE)") == "0,0,0"
+            image = path.read_bytes()
+            assert all(f"row-{i:04d}:".encode() not in image for i in ids)
+            with closing(sqlite3.connect(path)) as db:
+                assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                assert db.execute("SELECT * FROM t ORDER BY id").fetchall() == [r for r in rows if r[0] not in ids]
+
+    # A schema row can fit in an ordinary leaf but overflow page one.
+    path = directory / "schema-root.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("PRAGMA page_size=512; VACUUM")
+    value = "x" * 370
+    with lock_worker(argv, path) as db:
+        assert db(f"CREATE TABLE foo(id INTEGER PRIMARY KEY,k TEXT DEFAULT '{value}')") == "ok"
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        db.execute("INSERT INTO foo DEFAULT VALUES")
+        db.commit()
+    with lock_worker(argv, path) as db:
+        assert db("rows SELECT k FROM foo") == value
+        assert db("DROP TABLE foo") == "ok"
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+
+def check_secure_delete(argv, directory):
+    directory.mkdir()
+    check_index_delete_splits(argv, directory)
+    check_table_rebalance(argv, directory)
+    with lock_worker(argv, ":memory:") as db:
+        assert db("rows PRAGMA secure_delete") == "0"
+        assert db("ATTACH ':memory:' AS a") == "ok"
+        assert db("rows PRAGMA secure_delete(ON)") == db("rows PRAGMA a.secure_delete") == "1"
+        assert db("ATTACH ':memory:' AS b") == "ok"
+        assert db("rows PRAGMA b.secure_delete") == db("rows PRAGMA temp.secure_delete") == "1"
+        assert db("rows PRAGMA a.secure_delete=OFF") == "0"
+        assert db("rows PRAGMA b.secure_delete=FAST") == "2"
+        assert db("PRAGMA secure_delete=bogus") == "error 1"
+        assert db("rows PRAGMA main.secure_delete") == "1"
+        assert db("rows PRAGMA a.secure_delete") == "0" and db("rows PRAGMA b.secure_delete") == "2"
+        assert db("rows PRAGMA secure_delete=false") == db("rows PRAGMA b.secure_delete") == "0"
+        rev = db("rows PRAGMA a.sweat_change_counter")
+        assert db("CREATE TABLE a.t(n)") == "ok"
+        assert int(db("rows PRAGMA a.sweat_change_counter")) == int(rev) + 1
+
+    marker = b"deleted-overflow-27d9!"
+    indexed = "deleted-index-738a"
+    payload = marker * 10000
+    for size, action in [(512, "DELETE FROM t WHERE id=1"), (4096, "DROP TABLE t"),
+                         (65536, "UPDATE t SET b=NULL,k='new' WHERE id=1"), (4096, "DELETE FROM t")]:
+        path = directory / f"{size}-{action.split()[0]}.db"
+        wal = action == "DELETE FROM t"
+        with closing(sqlite3.connect(path, isolation_level=None)) as stock:
+            stock.execute(f"PRAGMA page_size={size}")
+            stock.executescript("CREATE TABLE t(id INTEGER PRIMARY KEY,b BLOB,k TEXT); CREATE INDEX ix ON t(k);")
+            stock.execute("INSERT INTO t VALUES(1,?,?)", (payload, indexed))
+            stock.execute("INSERT INTO t VALUES(2,X'01','keep')")
+            if wal:
+                assert stock.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        original = path.read_bytes()
+        assert original.count(marker) > 1000 and original.count(indexed.encode()) == 2
+        with lock_worker(argv, path) as db, lock_worker(argv, path) as peer:
+            assert db("rows PRAGMA secure_delete=1") == "1" and peer("rows PRAGMA secure_delete") == "0"
+            assert db("PRAGMA cache_size=4") == "ok"
+            assert db("begin") == db(action) == db("rollback") == "ok"
+            assert path.read_bytes() == original
+            assert db("SAVEPOINT s") == db(action) == db("ROLLBACK TO s") == db("RELEASE s") == "ok"
+            assert db("rows SELECT length(b) FROM t WHERE id=1") == str(len(payload))
+            assert db(action) == "ok"
+            if wal:
+                assert marker in path.read_bytes()  # Earlier images survive until checkpoint.
+                assert db("rows PRAGMA wal_checkpoint(TRUNCATE)") == "0"
+                assert Path(str(path) + "-wal").stat().st_size == 0
+            data = path.read_bytes()
+            assert marker not in data and indexed.encode() not in data
+        with closing(sqlite3.connect(path)) as stock:
+            assert stock.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            if action != "DROP TABLE t" and not wal:
+                assert stock.execute("SELECT b,k FROM t WHERE id=2").fetchone() == (b"\x01", "keep")
 
 
 def check_attached_commit(argv, directory):
@@ -6423,6 +7301,23 @@ def check_rowid_autoindexes(argv, directory):
 
 def check_without_rowid_writes(argv, directory):
     directory.mkdir()
+    # The smallest index records need a padding byte on leaf pages.
+    tiny = directory / "tiny.db"
+    with closing(sqlite3.connect(tiny)) as db:
+        db.executescript("PRAGMA page_size=512; CREATE TABLE t(k INTEGER PRIMARY KEY) WITHOUT ROWID;"
+                         "CREATE TABLE u(k TEXT PRIMARY KEY) WITHOUT ROWID;")
+    with lock_worker(argv, tiny) as sweat:
+        assert sweat("INSERT INTO u VALUES(''),('a'),('b')") == "ok"
+        assert sweat("DELETE FROM u WHERE k='a'") == "ok"
+        extra = ",".join(f"({n})" for n in range(3, 200))
+        for statement, count in (("INSERT INTO t VALUES(0),(1),(2)", 3),
+                                 ("INSERT INTO t VALUES" + extra, 200),
+                                 ("DELETE FROM t WHERE k>=2", 2), ("VACUUM", 2)):
+            assert sweat(statement) == "ok"
+            with closing(sqlite3.connect(tiny)) as stock:
+                assert stock.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                assert stock.execute("SELECT * FROM t ORDER BY k").fetchall() == [(n,) for n in range(count)]
+                assert stock.execute("SELECT * FROM u ORDER BY k").fetchall() == [("",), ("b",)]
     ddl = ("CREATE TABLE w(v TEXT,a INT,b TEXT,payload BLOB,"
            "PRIMARY KEY(b COLLATE nocase DESC,a)) WITHOUT ROWID")
     for size, created_by_stock in ((512, True), (4096, False)):
@@ -6790,6 +7685,19 @@ def test_mixed_locking(sweat_bin, td):
             else:
                 check(True, f"{target} SQLite mixed locking, journal recovery and lock-page allocation")
             try:
+                check_shared_revision(argv, Path(td) / f"revision-{target}.db")
+                check_empty_wal_revision(argv, Path(td) / f"empty-wal-{target}.db")
+                check_read_only_wal_recovery(argv, Path(td) / f"read-only-wal-{target}.db")
+                check_wal_main_readers(argv, Path(td) / f"main-readers-{target}.db")
+                check_wal_checkpoint_races(argv, Path(td) / f"checkpoint-races-{target}.db")
+                check_wal_region_reuse(argv, Path(td) / f"region-reuse-{target}.db")
+                check_wal_stock_reset(argv, Path(td) / f"stock-reset-{target}.db")
+                check_secure_delete(argv, Path(td) / f"scrub-{target}")
+            except AssertionError:
+                check(False, f"{target} committed SQLite revisions and secure deletion", traceback.format_exc())
+            else:
+                check(True, f"{target} committed SQLite revisions and secure deletion")
+            try:
                 check_join_execution(argv, Path(td) / f"joins-{target}.db")
             except AssertionError:
                 check(False, f"{target} SQLite join rows, columns and diagnostics", traceback.format_exc())
@@ -6838,7 +7746,29 @@ def test_mixed_locking(sweat_bin, td):
                     check(True, f"{target} {storage} statement rollback, savepoints, conflict policies and foreign keys")
 
 
+def test_worker_stack(sweat_bin, td):
+    source = (Path(__file__).parent / "fixtures/sqlite_worker.swt").read_text()
+    targets = [("x86_64", [])]
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    if qemu:
+        targets.append(("aarch64", [qemu]))
+    for arch, prefix in targets:
+        for mode in ("release", "no-opt"):
+            work = Path(td) / f"worker-{arch}-{mode}"
+            work.mkdir()
+            binary, error = compile_sweat(sweat_bin, work, "sqlite_worker", source,
+                                          ["--target", arch, "--" + mode])
+            name = f"{arch} {mode} schema reload, trigger and nested SELECT on a default worker stack"
+            if not binary:
+                check(False, name, error)
+                continue
+            r = run_cmd([*prefix, binary], cwd=work, timeout=30)
+            check(r.returncode == 0 and r.stdout == "SQLITE_WORKER_OK\n", name,
+                  f"rc={r.returncode} {r.stdout} {r.stderr}")
+
+
 def test_section4_concurrency(sweat_bin, td):
+    test_worker_stack(sweat_bin, td)
     test_mixed_locking(sweat_bin, td)
     print("\n=== 4. Concurrency (Two Sweat Processes Inserting Concurrently) ===")
     worker_bin, err = compile_sweat(sweat_bin, td, "conc_worker", CONC_WORKER_SWT)
@@ -7692,8 +8622,55 @@ fn main() io -> Unit {
 '''
 
 
+def test_arm64_snapshot_build(sweat_bin, td):
+    """SQLite alone needs XXH64, but an explicit codec import needs all of std.compress."""
+    fixture = Path(__file__).parent / "fixtures" / "sqlite_snapshots.swt"
+    work = Path(td) / "arm64-revision"
+    work.mkdir()
+    source = work / "worker.swt"
+    peaks = []
+    workers = []
+    for name in ("sqlite", "with-compress"):
+        text = fixture.read_text()
+        if name == "with-compress":
+            text = text.replace("use std.env", "use std.compress (crc32)\nuse std.env")
+            text = text.replace("fn main() io {", "fn main() io {\n  assert crc32(Bytes.empty()) == 0u32")
+        source.write_text(text)
+        worker = work / name
+        result = run_cmd([sweat_bin, "build", source, "--target", "aarch64-linux", "--no-cache",
+                          "--release", "--strip", "--timings", "-o", worker])
+        check(result.returncode == 0, f"8: ARM64 revision worker builds ({name})", result.stderr)
+        if result.returncode:
+            return
+        workers.append(worker)
+        peaks.append(json.loads(result.stdout)["arena_peak_bytes"])
+
+    # Avoid wall-clock limits on shared runners. The extra codec source,
+    # tokens and global tables currently cost over 5 MiB in this same build.
+    check(peaks[1] - peaks[0] > 2 * 1024 * 1024,
+          "8: SQLite-only ARM64 builds skip codec tables and bodies", peaks)
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    if not qemu:
+        return
+    # Closing the last writer checkpoints the WAL. Both builds must hash
+    # the same main file, including data beyond the first 64 KiB chunk.
+    stamps = []
+    for sql in ("PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, n, payload);"
+                "INSERT INTO items VALUES(1,5,zeroblob(150000));",
+                "UPDATE items SET payload=CAST(zeroblob(149999)||x'01' AS BLOB);"):
+        with closing(sqlite3.connect(work / "snapshots.sqlite")) as db:
+            db.executescript(sql)
+        pair = [run_cmd([qemu, worker, "revision"], cwd=work, timeout=30) for worker in workers]
+        check(all(r.returncode == 0 and r.stdout.startswith("5 ") for r in pair)
+              and pair[0].stdout == pair[1].stdout,
+              "8: ARM64 committed revision matches with and without codecs", pair)
+        stamps.append(pair[0].stdout)
+    check(stamps[0] != stamps[1], "8: ARM64 revision reflects the checkpointed update")
+
+
 def test_section8_invariants(sweat_bin, td):
     print("\n=== 8. Invariants (0 Heap Leaks, examples/hello 840 B x64 & 792 B A64) ===")
+    test_arm64_snapshot_build(sweat_bin, td)
     leak_db = os.path.join(td, "leak.db")
     leak_bak = os.path.join(td, "leak_bak.db")
     ok, out, err = compile_and_run(sweat_bin, td, "leak_test", LEAK_TEST_SWT, args=[leak_db, leak_bak], timeout=60)

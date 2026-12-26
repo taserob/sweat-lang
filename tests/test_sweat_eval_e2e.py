@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end verification suite for Sweat 1.2.6 Evaluation Framework (`sweat-eval` & `seval`).
+"""End-to-end verification suite for Sweat 1.2.7 Evaluation Framework (`sweat-eval` & `seval`).
 
 Covers:
 1. CLI basics: --version, init (all 3 templates), validate (valid + cycle/unknown-dep errors), list --json.
@@ -77,7 +77,7 @@ def make_rgba_png(width, height, pixel_fn):
 
 def test_cli_init_validate_list():
     ver = run([str(SEVAL), "--version"]).stdout.strip()
-    assert ver == "seval 1.2.6", ver
+    assert ver == "seval 1.2.7", ver
 
     with tempfile.TemporaryDirectory(prefix="seval-cli-") as td:
         td_path = Path(td)
@@ -156,7 +156,7 @@ def test_core_checks_http_and_snapshots():
             abc_blake3 = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
             (td_path / "notes.txt").write_text("alpha 100\nbeta 200\ngamma 300\n")
             (td_path / "data.json").write_text(json.dumps({
-                "meta": {"version": "1.2.6", "ok": True},
+                "meta": {"version": "1.2.7", "ok": True},
                 "rows": [{"name": "first", "score": 42}, {"name": "second", "score": 88}],
             }))
             (td_path / "cfg.toml").write_text('[service]\nname = "sweat"\nport = 8080\n')
@@ -227,7 +227,7 @@ def test_core_checks_http_and_snapshots():
                             {"kind": "json_valid", "path": "data.json"},
                             {"kind": "json_path_exists", "path": "data.json", "json_path": "rows[1].score"},
                             {"kind": "json_path_eq", "path": "data.json", "json_path": "rows[0].name", "expected": "first"},
-                            {"kind": "json_path_eq", "path": "data.json", "json_path": "$.meta.version", "expected": "1.2.6"},
+                            {"kind": "json_path_eq", "path": "data.json", "json_path": "$.meta.version", "expected": "1.2.7"},
                             {"kind": "json_keys_present", "path": "data.json", "keys": ["meta", "rows"]},
                             {"kind": "toml_valid", "path": "cfg.toml"},
                         ],

@@ -60,6 +60,7 @@ HIDDEN_READ_ONLY_TOOLS = [
 ]
 VERIFY_TARGETS = ["x86_64-linux", "aarch64-linux", "wasm32", "uefi-x64",
                   "macos-aarch64", "windows-x64", "ios-arm64", "ios-simulator-arm64"]
+ANDROID_TARGETS = ["x86_64-linux-android", "aarch64-linux-android"]
 CATALOG = ROOT / "tools/agent-dict/src/catalog.swt"
 MODULE_DESCRIPTIONS = set(re.findall(r'if name == "(std\.\w+)"', CATALOG.read_text()))
 
@@ -480,6 +481,9 @@ def check_verify(proc: subprocess.Popen, root: Path) -> None:
           [r["target"] for r in cross["results"]] == VERIFY_TARGETS and cross["passed"] == len(VERIFY_TARGETS))
     check("mcp verification leaves no build outputs", before == set(root.iterdir()))
     (root / "narrow.swt").write_text('module narrow\n@cfg(target_arch = "x86_64")\nfn main() -> Unit {}\n')
+    android = tool_json(proc, "sweat_verify", path="main.swt", targets=ANDROID_TARGETS, forbid_unsafe=True)
+    check("mcp verifies both Android architectures", android["ok"] and
+          [r["target"] for r in android["results"]] == ANDROID_TARGETS and android["passed"] == 2)
     mixed = tool_json(proc, "sweat_verify", path="narrow.swt", targets=["aarch64-linux", "x86_64-linux"])
     rejected, built = mixed["results"]
     check("mcp reports diagnostics and continues after a target fails",
@@ -2069,7 +2073,7 @@ def main() -> int:
         targets = properties["sweat_verify"]["targets"]
         check("mcp exposes the supported verification targets",
               targets["type"] == "array" and targets["uniqueItems"] and
-              sorted(targets["items"]["enum"]) == sorted(VERIFY_TARGETS) and
+              sorted(targets["items"]["enum"]) == sorted(VERIFY_TARGETS + ANDROID_TARGETS) and
               "arg_view" in targets["description"] and "wasm32" in targets["description"])
         check("mcp advertises matching compiler feature selection",
               all({"features", "no_default_features"} <= properties[name].keys()

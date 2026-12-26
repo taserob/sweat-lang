@@ -1,0 +1,201 @@
+module relay_transport
+
+use std.env (args)
+use std.fs (read_dir, read_to_string)
+use std.net (TcpStream, set_nonblocking)
+use std.pqc (bytes_from_hex)
+use std.rt (addr_of, heap_live_count, syscall, to_u32)
+use std.tls (TlsConfig, TlsServerConfig, TlsStream, QuicTlsClient, QuicTlsServer, QuicSessionTicket)
+use std.url (Url)
+use std.ws (WsConn)
+
+// AArch64 Linux uses its native syscall numbers in application code.
+@cfg(all(target_arch = "aarch64", target_os = "linux"))
+const SYS_FCNTL: Int = 25
+@cfg(all(target_arch = "aarch64", target_os = "linux"))
+const SYS_GETSOCKOPT: Int = 209
+@cfg(not(all(target_arch = "aarch64", target_os = "linux")))
+const SYS_FCNTL: Int = 72
+@cfg(not(all(target_arch = "aarch64", target_os = "linux")))
+const SYS_GETSOCKOPT: Int = 55
+
+fn timeout_ms(fd: I32, opt: I32) io -> U64 {
+  let time: [U64; 2] = [0u64; 2]
+  let len = 16u32
+  let rc = unsafe { syscall(SYS_GETSOCKOPT, fd, 1, opt, addr_of(time[0]), addr_of(len)) }
+  assert rc == 0 && len == 16u32
+  time[0] * 1000u64 + time[1] / 1000u64
+}
+
+fn check_socket(fd: I32, read_ms: U64, write_ms: U64, nonblocking: Bool) io {
+  let flags = unsafe { syscall(SYS_FCNTL, fd, 3, 0) }
+  assert flags >= 0 && ((flags & 2048) != 0) == nonblocking
+  let rx = timeout_ms(fd, 20i32)
+  let tx = timeout_ms(fd, 21i32)
+  // The kernel can round a nonzero timeout up to the next tick.
+  assert rx == read_ms || (read_ms != 0u64 && rx > read_ms && rx <= read_ms + 20u64)
+  assert tx == write_ms || (write_ms != 0u64 && tx > write_ms && tx <= write_ms + 20u64)
+}
+
+@cfg(target_os = "windows")
+fn check_too_long(ref tcp: TcpStream) io {
+  assert tcp.set_timeout_ms(4294967296u64).is_err()
+}
+@cfg(not(target_os = "windows"))
+fn check_too_long(ref tcp: TcpStream) io {}
+
+@cfg(target_os = "windows")
+fn check_ws_error(ref ws: WsConn) io {
+  assert ws.set_read_timeout_ms(4294967296u64).is_err()
+}
+@cfg(not(target_os = "windows"))
+fn check_ws_error(ref ws: WsConn) io {}
+
+@cfg(target_os = "linux")
+fn descriptors() io fails IoError -> USize { read_dir("/proc/self/fd")?.len() }
+@cfg(not(target_os = "linux"))
+fn descriptors() io fails IoError -> USize { 0usize }
+
+// Exercise the shared TLS 1.3 verifier without a socket so we can check
+// the two authentication messages independently of record encryption.
+fn check_flight(ref pin: Bytes) io fails IoError {
+  // The harness supplies /dev/null as stdin. A real ENOTSOCK must leave
+  // the descriptor open and release the operation guard for take_fd().
+  let file = TcpStream.from_raw_fd(0i32)
+  match file.set_timeout_ms(1u64) {
+    .ok(_) { panic("set a socket timeout on a file") }
+    .err(e) { assert e.code == 88 }
+  }
+  assert file.take_fd()? == 0i32
+  let flags = unsafe { syscall(SYS_FCNTL, 0, 3, 0) }
+  assert flags >= 0
+  var cfg = TlsConfig.new("other.invalid")
+  cfg.spki_pins.push(pin)
+  cfg.alpn_protocols.push("relay")
+  var server = TlsServerConfig.from_pem(read_to_string("relay.pem")?, read_to_string("relay.key")?)?
+  server.alpn_protocols.push("relay")
+  for part in ["ok", "CertificateVerify", "Finished"] {
+    var c = QuicTlsClient.start(cfg, Bytes.empty())?
+    var s = QuicTlsServer.start(server, c.client_hello(), Bytes.empty())?
+    let _ = c.server_hello(s.server_hello)?
+    var flight = s.server_flight
+    if part == "ok" {
+      let result = c.finish(flight)?
+      let _ = s.finish(result.client_finished)?
+    } else {
+      // Finished (4-byte header plus SHA-256) follows CertificateVerify.
+      let offset = if part == "CertificateVerify" { 37usize } else { 1usize }
+      let pos = flight.len() - offset
+      flight[pos] = flight[pos] ^ 1u8
+      match c.finish(flight) {
+        .ok(_) { panic("accepted invalid " + part) }
+        .err(e) { assert e.message.contains(part) }
+      }
+    }
+  }
+  match QuicTlsClient.start_0rtt(cfg, Bytes.empty(), QuicSessionTicket.empty()) {
+    .ok(_) { panic("offered a ticket with explicit pins") }
+    .err(e) { assert e.message.contains("full handshake") }
+  }
+}
+
+fn probe() io fails IoError {
+  let av = args()
+  let mode = av[1]
+  let pin = bytes_from_hex(av[3])
+  if mode == "flight" { check_flight(pin)?; return }
+  let secure = mode.starts_with("tls")
+  var u = Url(scheme: if secure { "wss" } else { "ws" }, host: "relay.invalid",
+    port: 9443u32, has_port: true, path: "/control", query: "slot=A2", fragment: "")
+  var tcp = TcpStream.connect_ipv4(127u8, 0u8, 0u8, 1u8, to_u32(av[2].parse_int().unwrap_or(0)))?
+  let original = tcp
+  set_nonblocking(tcp.fd)?
+  tcp.set_timeout_ms(1250u64)?
+  check_socket(tcp.fd, 1250u64, 1250u64, true)
+  tcp.set_timeout_ms(0u64)?
+  check_socket(tcp.fd, 0u64, 0u64, true)
+  let blocking = unsafe { syscall(SYS_FCNTL, tcp.fd, 4, 0) }
+  assert blocking == 0
+  if mode == "plain" {
+    // The peer waits for our HTTP request. A short blocking read should
+    // time out and leave the same connection usable for the upgrade.
+    tcp.set_timeout_ms(50u64)?
+    match tcp.read_chunk(1usize) {
+      .ok(_) { panic("expected a socket timeout") }
+      .err(e) { assert e.code == 11 || e.code == 110 }
+    }
+  }
+  tcp.set_timeout_ms(5000u64)?
+  check_too_long(tcp)
+  check_socket(tcp.fd, 5000u64, 5000u64, false)
+  var plain: Option[TcpStream] = Option.none
+  var tls = TlsStream.dummy_closed()
+  if secure {
+    var cfg = TlsConfig.new(u.host)
+    let wrong = Bytes.filled(32usize, 0u8)
+    if mode == "tls-ca" || mode == "tls-no-fallback" {
+      cfg = TlsConfig.with_ca_pem("localhost", read_to_string("trusted_ca.pem")?)
+    }
+    if mode == "tls-insecure" { cfg = TlsConfig.insecure(u.host) }
+    if mode == "tls-second" || mode == "tls-no-fallback" { cfg.spki_pins.push(wrong) }
+    if mode != "tls-ca" && mode != "tls-no-fallback" { cfg.spki_pins.push(pin) }
+    if mode == "tls-first" || mode == "tls-many" { cfg.spki_pins.push(wrong) }
+    if mode == "tls-many" { cfg.spki_pins.push(wrong) }
+    if mode == "tls-length" { cfg.spki_pins.push(Bytes.filled(31usize, 1u8)) }
+    match TlsStream.upgrade(inout tcp, cfg) {
+      .err(e) { assert !av[6].is_empty() && e.message.contains(av[6]); return }
+      .ok(s) { tls = s }
+    }
+    assert av[6].is_empty()
+  } else {
+    plain = Option.some(tcp)
+  }
+  if mode == "scheme" { u.scheme = "wss" }
+  if mode == "target" { u.query = "slot=X\r\nX-Bad: 1" }
+  if mode == "host" { u.host = "relay.invalid\r\nX-Bad: 1" }
+  let result = WsConn.upgrade_stream(plain, tls, u, av[4], av[5])
+  // Neither an old alias nor another copy should still own the transport.
+  tcp.close()
+  tls.close()
+  var ws = match result {
+    .err(e) { assert !av[6].is_empty() && e.message.contains(av[6]); return }
+    .ok(s) { s }
+  }
+  assert av[6].is_empty() && ws.is_tls == secure
+  assert original.set_timeout_ms(0u64).is_err()
+  check_socket(ws.fd, 5000u64, 5000u64, false)
+  var invalid = ws
+  invalid.fd = -1i32
+  assert invalid.set_read_timeout_ms(0u64).is_err()
+  let buffered = ws.buffered()
+  check_ws_error(ws)
+  check_socket(ws.fd, 5000u64, 5000u64, false)
+  set_nonblocking(ws.fd)?
+  ws.set_read_timeout_ms(0u64)?
+  check_socket(ws.fd, 0u64, 5000u64, true)
+  let reset = unsafe { syscall(SYS_FCNTL, ws.fd, 4, 0) }
+  assert reset == 0
+  ws.set_read_timeout_ms(2250u64)?
+  check_socket(ws.fd, 2250u64, 5000u64, false)
+  assert ws.buffered() == buffered
+  // The mock sends both frames and the 101 response in one TLS record.
+  if secure { assert ws.buffered() }
+  for expected in ["one", "two"] {
+    let msg = ws.recv_message()? else { panic("early EOF") }
+    assert msg.data.as_string() == expected
+    if secure && expected == "one" { assert ws.buffered() }
+  }
+  assert !ws.buffered()
+  let alias = ws
+  ws.close()
+  assert ws.set_read_timeout_ms(0u64).is_err()
+  assert alias.set_read_timeout_ms(0u64).is_err()
+}
+
+fn main() io fails IoError {
+  let count = descriptors()?
+  probe()?
+  assert descriptors()? == count
+  let live = unsafe { heap_live_count() }
+  assert live == 0u64
+}

@@ -185,6 +185,16 @@ def check(compiler, root):
                   "-o", many_out, "--progress", "--json")
         assert counted_codegen(a64)
         assert phases(a64)[-1] == "finished"
+        # Cross ADR's range halfway through the function list. Re-emission
+        # must reach the last function without starting progress over.
+        wide = many_dir / "wide.swt"
+        call = f"x + f{n_fns // 2 + 1}()"
+        padding = "x" * (1 << 20)
+        wide.write_text(many.read_text().replace(call, f'if x < 0 {{ panic("{padding}") }}\n  {call}'))
+        retry = run("build", wide, "--no-cache", "--no-opt", "--target", "aarch64-linux",
+                    "-o", many_out, "--progress", "--json")
+        assert many_out.stat().st_size > 1 << 20
+        assert counted_codegen(retry) == counted_codegen(a64)
     wasm = run("build", many, "--no-cache", "--no-opt", "--target", "wasm32",
                "-o", many_out, "--progress", "--json")
     # Other targets keep the pre-existing single uncounted phase line.

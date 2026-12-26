@@ -54,6 +54,45 @@ test "valid inputs" {
 }
 """
 
+# These operations used to read the allocation header through a raw pointer.
+# Check both unique and shared list stores without relaxing the red zones.
+COLLECTIONS = r'''
+use std.http (parse_http_request)
+use std.json (parse_unique_bounded)
+
+test "map insert, detach and grow" {
+  var m: Map[Int, Int] = Map.with_capacity(128usize)
+  for i in 0..80 { m.set(i, i) }
+  let keep = m
+  m.set(80, 80)
+  assert keep.len() == 80usize && keep.get(80).is_none()
+  assert m.remove(0).is_some()
+  m.set(81, 81)
+  let before_io = m
+  for i in 82..170 { m.set_io(i, i) }
+  assert keep.get(0) == Option.some(0)
+  assert before_io.get(82).is_none() && before_io.get(81) == Option.some(81)
+  assert m.get(169) == Option.some(169)
+}
+
+test "byte appends within capacity" {
+  var b = Bytes.empty()
+  b.push_u64(1u64)
+  let keep = b
+  b.push_u64(2u64)
+  assert keep.as_string() == "1" && b.as_string() == "12"
+}
+
+test "JSON key slots and HTTP header buckets" {
+  var obj = "{"
+  for i in 0..25 { obj = obj + "\"a" + String.from_int(i) + "\":12," }
+  obj = obj + "\"last\":13}"
+  assert parse_unique_bounded(obj, 1024usize).is_ok()
+  let req = parse_http_request("GET / HTTP/1.1\r\nHost: localhost\r\nX-Test: yes\r\n\r\n")
+  assert req.headers.get("x-test").unwrap_or("") == "yes"
+}
+'''
+
 # Each bad operation runs in a separate test child. Its diagnostic must point
 # to the triggering line, even when the allocation succeeded in another frame.
 OOB = [
@@ -65,6 +104,7 @@ OOB = [
     "store_u64(p, 0usize, 42u64)",
     "let _ = load_u8(p, 0xffffffffffffffffusize)",
     "let _ = load_u8(ptr_from_int(int_from_ptr(p) - 1usize), 0usize)",
+    "let _ = load_u32(ptr_from_int(int_from_ptr(p) - 16usize), 0usize)",
     "let _ = load_u32(ptr_from_int(int_from_ptr(p) + 4usize), 0usize)",
     "let _ = load_u8(p, int_from_ptr(q) - int_from_ptr(p))",
     "store_u8(b.ptr, 45usize, 1u8)",
@@ -145,6 +185,10 @@ def exercise(compiler, temp):
     for arg in ("--race", "--stage0", "--fuzz", "--affected"):
         run(fixture, arg, code=2)
     run(fixture, cmd="build", code=2)
+
+    collections = temp / "collections.swt"
+    collections.write_text(COLLECTIONS)
+    run(collections, "--human")
 
     stress = temp / "stress.swt"
     stress.write_text((ROOT / "tests/concurrency/stress.swt").read_text() + '\ntest "threads" { main() }\n')

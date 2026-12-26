@@ -1,6 +1,6 @@
 # `sweat-gpu` (`packages/sweat-gpu`)
 
-Native, 100% `@forbid(unsafe)` GPU toolkit for Sweat 1.2.6 (`vgpu`-style ergonomics with zero-dependency SPIR-V reflection, shader module bundling, zero-allocation motion uniform animation, deterministic `render_graph`-backed mock execution, and real headless Vulkan 1.3 compute & dynamic-rendering execution).
+Native, 100% `@forbid(unsafe)` GPU toolkit for Sweat 1.2.7 (`vgpu`-style ergonomics with zero-dependency SPIR-V reflection, shader module bundling, zero-allocation motion uniform animation, deterministic `render_graph`-backed mock execution, and real headless Vulkan 1.3 compute & dynamic-rendering execution).
 
 ## Modules
 

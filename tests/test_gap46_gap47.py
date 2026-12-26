@@ -40,6 +40,8 @@ import subprocess
 import sys
 import tempfile
 
+from kms_fixture import native_kms_syscalls
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KMS_SOURCE = os.path.join(ROOT, "compiler", "src", "stdlib_kms.swt")
 
@@ -954,16 +956,8 @@ def section_4_vt_ioctls(compiler, td):
     os.makedirs(os.path.join(pkg, "src"))
     with open(os.path.join(pkg, "sweat.json"), "w", encoding="utf-8") as f:
         f.write('{"name":"gap47_fake","version":"0.1.0","entry":"src/main.swt"}\n')
-    spliced = generated.replace("module std.kms\n", "module gap47_fake.main\n", 1)
+    spliced = native_kms_syscalls(generated).replace("module std.kms\n", "module gap47_fake.main\n", 1)
     spliced = spliced.replace(ioctl_line, "  kms_fake_ioctl(fd, req, arg)\n")
-    spliced = spliced.replace(
-        "const SYS_WRITE: Int = 1\n",
-        '@cfg(all(target_arch = "aarch64", not(target_os = "macos")))\n'
-        "const SYS_WRITE: Int = 64\n"
-        '@cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))\n'
-        "const SYS_WRITE: Int = 1\n",
-        1,
-    )
     with open(os.path.join(pkg, "src", "main.swt"), "w", encoding="utf-8") as f:
         f.write(spliced + VT_FAKE_HARNESS)
 

@@ -31,6 +31,15 @@ def stress(exe, *prefix):
         raise RuntimeError(out)
 
 
+def pqc_startup(compiler, path, qemu=None):
+    # Each process gets exactly one concurrent first use of these tables.
+    exe = path / "pqc_startup"
+    target = ["--target", "aarch64-linux"] if qemu else []
+    build(compiler, "pqc_startup.swt", exe, "--release", *target)
+    for _ in range(8 if qemu else 32):
+        stress(exe, *([qemu] if qemu else []))
+
+
 def instrumented(compiler, path):
     def check(suite, source, *flags):
         suite.write_text(source)
@@ -45,11 +54,15 @@ def instrumented(compiler, path):
         check(suite, source.replace("exercise(1, 8)", f"exercise({first}, 8)"),
               "--race", "--sanitize")
     print("Checked 256 channel schedules under both detectors")
-    for case in ("reactor", "stress"):
+    for case in ("reactor", "stress", "pqc_startup"):
         source = (SOURCES / f"{case}.swt").read_text()
         suite = path / f"{case}_test.swt"
         combined = source + f'\ntest "{case}" {{ main() }}\n'
         check(suite, combined, "--sanitize")
+        if case == "pqc_startup":
+            # The full signing trace exceeds --race's byte budget. The
+            # security suite runs this workload under Helgrind instead.
+            continue
         if case == "reactor":
             check(suite, combined, "--race")
             continue
@@ -242,6 +255,7 @@ def main():
         invalid_ranges(args.compiler, path)
         reductions(args.compiler, path)
         parallel_maps(args.compiler, path)
+        pqc_startup(args.compiler, path)
         if args.instrumented:
             instrumented(args.compiler, path)
         if args.billions:
@@ -278,11 +292,13 @@ def main():
             if not qemu:
                 parser.error("--aarch64 requires qemu-aarch64")
             reductions(args.compiler, path, qemu)
+            pqc_startup(args.compiler, path, qemu)
             build(args.compiler, "stress.swt", exe, "--release", "--target", "aarch64-linux")
             stress(exe, qemu)
             build(args.compiler, "reactor.swt", reactor, "--release", "--target", "aarch64-linux")
             stress(reactor, qemu)
         print("Shared joins, idle deadlines, one-shot replacement and reactor cleanup passed")
+        print("Concurrent first use of Ed25519, SHA-2, SHA-3 and AES-GCM passed")
         print("Pool saturation, nested ranges, shutdown races, channel ownership and concurrent mappings passed")
         if args.benchmark or args.baseline_compiler:
             measure(args, path, ("throughput", "mappings", "poll"), CHECKSUMS, args.baseline_compiler)

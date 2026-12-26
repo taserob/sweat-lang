@@ -442,7 +442,8 @@ def main():
     opts = parser.parse_args()
     if not 1 <= opts.bench_rounds <= 100000:
         parser.error('--bench-rounds must be in 1..100000')
-    server = opts.server.resolve() if opts.server else None
+    # Multicall distributions select server mode from the symlink name.
+    server = opts.server.absolute() if opts.server else None
     if opts.bench and not server:
         parser.error('--bench requires a Redis or Valkey server binary')
     with tempfile.TemporaryDirectory(prefix='sweat-redis-') as tmp:

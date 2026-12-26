@@ -203,7 +203,8 @@ def main():
             subprocess.run([opts.compiler.resolve(), "build", directory, "--no-cache", "--human",
                             "-o", exe, *flags], check=True, timeout=60)
             if opts.server:
-                suite([*runner, exe], directory, opts.server.resolve())
+                # Multicall distributions select server mode from the symlink name.
+                suite([*runner, exe], directory, opts.server.absolute())
     if opts.server:
         print("Distributed jobs, retries, dead letters, crash recovery and four concurrent processes passed")
     else:

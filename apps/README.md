@@ -1,9 +1,14 @@
 # Sweat command-line tools
 
-Build all 57 native Linux executables with `make cli-tools`, or use a
-single target such as `make sjq`, `make sgit`, `make seval`, or `make sgpu`. The binaries in `build/` run directly,
-without libc. API inspection uses a Sweat compiler supplied by the caller. Each accepts `--help` and
-`--version`. See [sgrep](sgrep/README.md) for the line search interface.
+Build 57 native Linux executables with `make cli-tools`, or use a single
+target such as `make sjq`, `make sgit` or `make seval`. These binaries in
+`build/` run without libc. API inspection uses a Sweat compiler supplied
+by the caller. See [sgrep](sgrep/README.md) for the line search interface.
+
+Build the other three applications with `make spack sgpu smotion`. The
+Vulkan builds of `sgpu` and `smotion` use the system C linker. The
+[full SDK](../tools/README.md#sdk-command-index) includes all 60 applications,
+the compiler and nine developer tools.
 
 The [32-command index](ROADMAP.md) covers field projection, sorting,
 streaming, filesystem inspection, comparison, process management, archives,
@@ -27,7 +32,7 @@ See [requirements and optional references](ROADMAP.md#local-verification).
 
 ## Benchmark directory
 
-[Browse timings for all Sweat tools](https://sweat.sh/benchmarks/).
+[Browse Sweat tool timings](https://sweat.sh/benchmarks/).
 To reproduce the measurements on x86-64 Linux, build the applications with
 `make cli-tools spack smotion dev-tools`, then run
 `python3 tests/bench_tools.py --ucd /path/to/extracted/ucd16`. The suite

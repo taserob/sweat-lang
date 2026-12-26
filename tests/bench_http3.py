@@ -64,7 +64,7 @@ Examples
     python3 tests/bench_http3.py --compiler PATH --quick --json
     python3 tests/bench_http3.py --compiler PATH --connections 20 \\
         --requests-per-connection 8 --loss-rates 0,0.02,0.05 \\
-        --seed 20260701 --out /tmp/opencode/http3-report.json
+        --seed 20260701 --out build/http3-report.json
 """
 
 import argparse

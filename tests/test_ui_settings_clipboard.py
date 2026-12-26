@@ -13,8 +13,8 @@ independent AT-SPI client observes the filter/editor values:
   * type "osaka" in the filter, Ctrl+A + Ctrl+C -> wl-paste reads it;
   * wl-copy "profile", Ctrl+V -> filter shows "profile" (rows
     103/104 visible);
-  * late-paste cancellation: wl-copy "must-not-land", then Ctrl+V
-    and Tab in the same drain batch -> the filter is unchanged;
+  * late-paste cancellation: pause the clipboard provider for Ctrl+V
+    and resume it after Tab moves focus to Sort -> filter unchanged;
   * dialog: open Profile region (104), Ctrl+C copies "Osaka",
     wl-copy "kyoto" + Ctrl+V replaces the editor selection,
     Ctrl+A + Ctrl+X cuts to wl-paste, Ctrl+V pastes it back,
@@ -56,7 +56,7 @@ use std.io (println)
 use std.rt (exit, to_i32, to_u32)
 use std.time (sleep_ms)
 use sweat_ui.atspi_client (AtspiClient, AtspiRef)
-use sweat_ui.atspi_types (key_from_object_path)
+use sweat_ui.atspi_types (key_from_object_path, STATE_FOCUSED)
 
 fn collect(inout cli: AtspiClient, bus: String, path: String, inout paths: List[String]) io -> Unit {
   paths.push(path)
@@ -112,6 +112,14 @@ fn poll_value(inout cli: AtspiClient, bus: String, root: String, key: U32, want:
       if kind == "text" {
         match cli.get_text(bus, path, 0i32, -1i32) {
           .ok(t) { got = t; ok = true }
+          .err(_) {}
+        }
+      } else if kind == "focused" {
+        match cli.get_state(bus, path) {
+          .ok(states) {
+            got = if AtspiClient.state_has(states, STATE_FOCUSED) { "1" } else { "0" }
+            ok = true
+          }
           .err(_) {}
         }
       } else if kind == "desc" {
@@ -178,7 +186,7 @@ fn main() io {
       }
       let bus = app.bus
       let root = app.path
-      if mode == "text" || mode == "desc" || mode == "name" {
+      if mode == "text" || mode == "desc" || mode == "name" || mode == "focused" {
         let key = to_u32(av[2usize].parse_int() else 0)
         if poll_value(inout cli, bus, root, key, av[3usize], mode) {
           println("VALUE_OK {mode} {key}")
@@ -320,6 +328,44 @@ def client(cli_bin, client_env, *args, timeout=60):
     return out
 
 
+def late_paste(env, script, cli_bin, client_env):
+    # Separate Wayland messages can be dispatched in separate turns. Hold
+    # the actual source until an independent client observes the new focus.
+    subprocess.run(["wl-copy", "--clear"], env=env, check=True, timeout=10)
+    proc = subprocess.Popen(
+        ["wl-copy", "--foreground", "must-not-land"],
+        env=env, stdout=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            types = subprocess.run(["wl-paste", "--list-types"], env=env,
+                                   capture_output=True, text=True, timeout=5)
+            if types.returncode == 0 and "text/plain" in types.stdout.splitlines():
+                break
+            assert proc.poll() is None, "wl-copy exited before offering text"
+            time.sleep(0.05)
+        else:
+            raise AssertionError("wl-copy never offered text")
+        proc.send_signal(signal.SIGSTOP)
+        _, status = os.waitpid(proc.pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status), "wl-copy exited before Ctrl+V"
+        start = time.monotonic()
+        script.step("ctrl-v-tab")
+        print(client(cli_bin, client_env, "focused", "2", "1"))
+        proc.send_signal(signal.SIGCONT)
+        # Keep the selection alive. Losing it would independently cancel
+        # the read, even if the application ignored the change of focus.
+        expect_wl_paste(env, "must-not-land", timeout=5)
+        assert time.monotonic() - start < 5, "clipboard transfer timed out"
+        time.sleep(1.5)
+        print(client(cli_bin, client_env, "text", "1", "profile"))
+        assert proc.poll() is None, "clipboard owner exited during the test"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def check_settings_clipboard(compiler, scratch):
     settings_bin = scratch / "settings-bin"
     run([str(compiler), "build", str(APP), "--no-cache", "--release",
@@ -435,13 +481,7 @@ def check_settings_clipboard(compiler, scratch):
             print(client(cli_bin, client_env, "text", "1", "profile"))
             print(client(cli_bin, client_env, "has", "104", "1"))
 
-            # Late-paste cancellation: Ctrl+V and Tab in one batch
-            # move focus to Sort before the round trip can deliver;
-            # the filter must keep its captured revision's text.
-            wl_copy(child_env, "must-not-land")
-            script.step("ctrl-v-tab")
-            time.sleep(1.5)
-            print(client(cli_bin, client_env, "text", "1", "profile"))
+            late_paste(child_env, script, cli_bin, client_env)
 
             # Dialog: Sort (focus after the cancelled paste's Tab)
             # -> Profile name (103) -> Profile region (104), Enter.

@@ -81,7 +81,10 @@ native sanitizer for pointer provenance and accesses into runtime headers.
 **Concurrency.** The diagnostic build describes thread startup, completion,
 join, mutex handoff, channel locks, reference release and atomic publication
 through [Helgrind annotations](https://valgrind.org/docs/manual/hg-manual.html).
-The atomic instruction and its annotations run together under a FIFO gate.
+When a list operation observes a single owner, it acquires previous releases
+of that buffer before writing in place. A still-shared list detaches without
+acquiring those releases. For explicit atomics, the instruction and its
+annotations run together under a FIFO gate.
 Ordering tags are per address. Failed compare-exchanges acquire without
 publishing. Diagnostic builds express aligned channel snapshot and futex
 sequence stores as atomic exchanges. These changes affect scheduling.
@@ -112,8 +115,10 @@ child process, as does the atomic recovery test. All these checks are manual.
    ordinary binaries under Memcheck. The second harness must detect a
    one-byte overrun, a write after free, a seven-byte leak and an unordered
    shared write. It must accept valid allocation, mutex, nested join,
-   publication, channel delivery and close cases. Missing and empty tool
-   reports also exercise the failure path.
+   publication, channel delivery and close cases. The list handoff fixture
+   checks indexed writes and appends after the last reader releases its copy.
+   Keeping another copy must leave unrelated box writes visible to Helgrind.
+   Missing and empty tool reports also exercise the failure path.
 2. Fault injection checks guard initialization failure, a short entropy
    read, protection failure and successful recovery from interruption.
    The atomic replacement test injects ENOSPC and EINTR into open, write,
@@ -137,6 +142,11 @@ child process, as does the atomic recovery test. All these checks are manual.
    points. Every sender must make progress within a deadline. A process
    timeout covers blocking receives and joins. The instrumented sweep uses
    eight seeds per process to stay within the race detector's thread history.
+   Fresh processes also start eight workers together and check Ed25519,
+   SHA-2, SHA-3 and AES-GCM against known answers before any warm-up.
+   The full signing trace exceeds the native race detector's capacity;
+   `--instrumented` uses the sanitizer for this case, and `check-security`
+   runs it under Memcheck and Helgrind.
    The optional `--billions` workload checks eight threads over ten batches
    of 200 million small allocations, requiring balanced allocations and
    frees and zero live objects after each batch.
