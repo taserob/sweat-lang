@@ -268,12 +268,20 @@ data copy. `len`/`capacity` are element counts for `List[T]`, byte
 counts for `String`/`Bytes`; slots at/after `len` are never readable.
 `StringView` *owns* its `text` (keeps it alive) and adds a byte
 `start`+`count` window — subslicing is O(1), zero-copy.
-`ArgView` is the zero-allocation dual: a raw pointer into the process
-argv block plus a byte count, constructing no `String` at all
-(`std.env.arg_view(i)`); it borrows, so it must not outlive the argv
-memory it points into. Prefer `ArgView`/`StringView` in hot parsers;
-materialise with `.to_string()` only at the boundary that needs
-ownership.
+`ArgView` holds a pointer into process startup storage plus a byte count.
+`std.env.arg_view(i)` borrows an argument and `std.env.var_view(name)`
+borrows the first matching environment value. Both distinguish a missing
+entry from an empty one. The startup storage stays live for the process.
+Environment views retain their length after `take_and_scrub` and see the
+zeroes in the original storage. Finish reading before scrubbing, including
+on other threads. Use `var_opt` for an independent copy.
+
+`(inout view).read_until(delimiter)` consumes the next field and one
+delimiter. It returns a borrowed field, including an empty field between
+delimiters or a final unterminated field. Empty input and the position
+immediately after a trailing delimiter return `none`. No bytes are copied.
+For example, successive reads with `58u8` on `a::b:` yield `a`, an empty
+view, `b`, then `none`. Call `.to_string()` when ownership is needed.
 
 ### 2.3 Enums, `Option`, `Result` — tag-first, no niche optimization
 
@@ -398,8 +406,8 @@ not measured zeros. A measured result omits the `skipped` key.
 | 5 | **`while`-guard domination** (general form of #4 for `Bytes`/`List`/arrays) | Guard every raw index with the same `i < xs.len()` test that dominates the access; don't mutate `xs` in the body | `asm`: one compare per iteration, no per-access call |
 | 6 | **`TableCheck` bounded affine proofs** | Index a fixed table/array with an affine form the compiler can bound, e.g. `table[i]`, `table[2*i]`, `table[i+k]` inside a counted loop whose trip count bounds `i` | `asm`: no panic edge in loop body |
 | 7 | **`Residues` & `RangeScan` overflow elision** | Arithmetic on values with compiler-known ranges/residues (loop counters, masked values `x & 255u32`, `% n` results, length-derived indexes): checked `+`/`*` whose overflow is *proven* impossible emits no trap stub; unproven arithmetic keeps its trap (never silently wraps — use `std.rt.wrapping_add` etc. explicitly when wrap is the intent) | `asm`: plain `add`/`imul`, trap stub only when unproven |
-| 8 | **Branchless select (`cmov`/`csel`)** | Value-position select: `let m = if a < b { a } else { b }` or the ternary spelling `c ? a : b` (min/max/clamp as a *value*, both arms trap-free scalars). Early-`return` guards stay branches — that is correct and often faster; choose per site | `asm`: `cmovl` (x86-64) / `csel … lt` (AArch64) |
-| 9 | **SSE2 byte search / reduction, CPUID-dispatched string equality** | Whole-string/byte loops in the counted-scan shape (#4) over longer inputs; `String` `==` dispatches AVX-512F (256 B/iter) / AVX2 / SSE2 by runtime CPUID, page-boundary safe | `simd` notes (`opt_note_simd*`) |
+| 8 | **Conditional select (`cmov`/`csel`)** | Value-position select: `let m = if a < b { a } else { b }` or the ternary spelling `c ? a : b` when both arms are trap-free scalars. On x86-64, a guarded comparison of adjacent bytes or their parity can select the previous run length or `reset - 1` before one checked increment. The guard still precedes both loads. | `asm`: `cmov` (x86-64) / `csel … lt` (AArch64); `tests/test_reductions.py` |
+| 9 | **SSE2 byte search and reduction** | Counted byte scans (#4) can compare adjacent bytes, intervals or a byte selected by an outer loop. When both positions of each operand are independently in bounds, scalar branches can test a pair for equality with one 16-bit comparison, including in a vector loop's tail. Without a writable feature cache, up to four ASCII intervals use direct SSE2 compares and ordinary counts use SSE2 mask sums. Larger shuffle-table scans skip CPU probes below 256 bytes. With a cache, eligible comparisons can use POPCNT. Indexed pivots always use SSE2 and can share an invariant mask across inner scans. `String` equality dispatches separately. | `asm`: `psadbw`/`paddq` or guarded `pmovmskb`/`popcnt`; `tests/test_byte_search.py`, `tests/test_x64_cpu_dispatch.py` |
 | 10 | **Strided modular DP & paired loops** | Regular strided accesses / modular index recurrences over arrays (`a[i]`, `a[(i+step) % n]` patterns the loop recogniser accepts); SAXPY-style `y[i] = y[i] + a*x[i]` vectorises (AVX2+FMA 4×-unrolled 128 B, AVX-512 256 B) | `simd`/`loop-reduce` notes |
 | 11 | **QWORD array zeroing** | `[0; N]` / zero-filled arrays and buffers: zeroed with 8-byte stores, no byte loop | `asm`: `mov QWORD PTR` stores |
 | 12 | **Leaf-loop unrolling (2×) & leaf allocation** | Small leaf functions (no calls/io) called in loops; conflict-free `R8`/`R9` leaf allocation across all parameter counts; counted loops unroll 2× in leaves | `asm` in leaf symbols |
@@ -415,7 +423,7 @@ not measured zeros. A measured result omits the `skipped` key.
 | 22 | **QWORD `rep stosq` zeroing + leaf single-push frames** | `var table[N]` zero arrays, zeroed structs, `StackBufWriter.new` (`rep stosq`, 0 calls); provably call-free leaf bodies keep one callee-saved push and skip frame padding | `asm`: `rep stosq`; doubled consecutive pushes = 0 across the suite |
 | 23 | **Branchless `min=`/`max=` + guarded DP updates** | `v min= x` / `v max= x` write-back (integer x86-64: exactly `cmp` + `cmov`, 2 instructions, in loop and register forms); DP `if cand < best { best = cand }` guards lower to `cmovge`/`cmovl` pairs with no inner-loop branch or stack spill | `asm`: adjacent `cmp`/`cmovge` pairs, 0 branches in the inner loop |
 | 24 | **SSE2 two-offset byte-prefix scan + 16 B match-skip (`opt_prefix_scan_skip`)** | Prefix/period scans comparing two offsets of the same `ArgView`/`String` (`s[i+k]` vs `s[j+k]`), and single-byte searches: length guard first (≥16 B remain, needle ≤ `0xff`), the invariant byte broadcast once before the loop (`imul $0x1010101` + `movd`/`pshufd $0` into `%xmm7` — `%xmm1` in the `q85` search, `%xmm3` in `q32`), then per iteration `movdqu` 16 B / `pcmpeqb` / `pmovmskb` / `test` with a 16-byte `add $0x10` skip on a full-match mask and `bsf` first-match indexing on a hit; scalar tail below 16 B | `asm`: broadcast + `pcmpeqb` chain in the scan loop (e.g. `q39`, `q85`), calls only on the panic edge; `opt_prefix_scan_skip` notes in `--opt-notes` |
-| 25 | **2-way unsigned-magic paired modular products + 2× unrolling** | `v = v * a % M` / `v = v * b % M` recurrences and counted/strided loops: two modular multiplications batch per iteration (paired unsigned multiply-high magic, `mul`/`shr` ×4), counted and strided loops unroll 2× | `asm`: paired `mul`/`shr` sequences; two `sub`/`cmovb` copies per unrolled body |
+| 25 | **Paired modular products and loop unrolling** | For `while i <= n { v = v * i % M; i++ }` (also `<`), guards prove nonnegative factors and `(M-1) * last_factor³ <= Int.max`. Each of two accumulators reduces three factors at a time. Merge the residues before the checked scalar tail. A failed guard runs the original loop. Counted and strided loops can also unroll 2×. | x86-64 `asm`: two `add $3` advances, a second accumulator in `%r10`, and a checked scalar multiplication |
 | 26 | **Bitmask `OR`-match + RIP-relative direct-call dispatch** | `match` on a small integer set: one `movabs` bitmask constant + `bt` tests replace a compare chain; same-line/short-function dispatch tables (`run_num`/`run_txt` over 96 kernels) materialize each handler address RIP-relative and take a single `call *%r10` edge per arm — 0 relocations in the whole stripped exec | `asm`: `movabs`/`bt` + `call *%r10` in `main`/`run_num`/`run_txt`; no PLT, `readelf -r` empty |
 | 27 | **Direct/indexed iteration + `#` length (0 bounds checks)** | `for x = s { ... }`, `for i, x = s { ... }`, and `#s` guards on `ArgView`: snapshot length once, `cmp`+`jge` dominating guard, unchecked byte load in the body. Live `ArgView` leaves receive ptr/len in `%rdi`/`%rsi`, save them to two adjacent slots, and hoist them once into callee-saved registers (`%r11`/`%r12` in `q12`): the scan loop is register-indexed (`cmpb $0x20,(%r11,%r9,1)`) with no stack reloads and no calls — stub-free leaf bodies whose only exits are the cold trap edges | `asm`: `cmp`/`jge`/`movzbl` register-indexed loads, no call in the loop |
 | 28 | **Zero-push fast-path line I/O** | `StackBufWriter.write_int_line` for `0..999`: inline hundreds via `imul $0xa3d8`/`shr`, single-digit fast path, exactly one call total (the guard-fail tail to `@cold` slow path) — 0 calls on the fast path | `asm`: `cmp $1000` guard, one call in the function |
@@ -425,6 +433,11 @@ not measured zeros. A measured result omits the `skipped` key.
 | 32 | **Checked `Int.abs()`** | `@inline(always)` stdlib method `{ if self < 0 { 0 - self } else { self } }`: one checked negation + select, with the `Int.min` overflow edge diverted to the cold trap stub; `comptime` folds the method and rejects `Int.min` at compile time (`E1301`) | `asm`: `neg` + `cmov*`, trap stub only in the cold tail |
 | 33 | **Loop-carried `prev` (STLF elimination) + leaf register hoist** | DP inner loops that read `arr[j-1]` as the previous iteration's value (the `q47` edit-distance diagonal): the previous value is carried in a callee-saved register (`%r14` diag: `v` starts from `%r14`, ends with `mov %r15,%r14` = old `table[j]`) so no store-forward reload of `table[j-1]` ever executes; the loop-invariant byte `s[i-1]` is loaded once per outer iteration into `%rsi` (`push %rsi`/`pop %rsi` around the inner loop) and the `0x101` table bound is compared once outside both loops | `asm` in `q47`: register-carried diag, `%rsi` byte hoist, 0 inner-loop bounds calls |
 | 34 | **Byte-read range fact for table indices (x86-64)** | `let`/`var x = view[i]` (including the element binding synthesized for `for x = view` / `for i, x = view`): once the checked read succeeds, `x` is remembered as `0..255` for the rest of the block when the binding is never reassigned, captured or address-taken. Fixed-array subscripts then reuse the existing bounded-offset/guard proofs with no per-iteration `cmp $N` branch — `table[x]`, `table[x]++`, guarded `table[x-48]`, and counted `table[s[i]]` stores all go check-free; `--no-opt` keeps every check | `asm`: no `cmp $0x101`/`jae` in the byte-to-table loop; bounds-check notes drop accordingly |
+| 35 | **Borrowed arguments and signed decimal parsing (x86-64)** | In an optimized native executable, `let a = arg_view(i) else …` with a simple index checks `argc` and the pointer, then stores the borrowed pointer and `cstr_len` directly. The signed parser reads only the specified bytes, discards excess leading zeroes, accumulates up to 19 digits in a `U64` and checks the signed limit before returning `Option[Int]`. Instrumented builds keep the ordinary bodies. | `asm`: `decimal_int` returns the tag in `%eax` and the value in `%rdx` with no calls or spills. `tests/test_entry_abi.py` exercises protected pages, lazy fallbacks, drop order and overflow. |
+| 36 | **Byte-presence tests (x86-64)** | For a range of up to 64 distinct bytes, a pure inner equality scan can use one pass over the same view. `all` rejects inputs shorter than the range before building a bitmap. `any` stops at the first in-range byte. Unrelated or shifted reads and side effects retain the original loops. | `tests/test_x64_cpu_dispatch.py` checks both operand orders, high bytes, short inputs, effects and traps. |
+| 37 | **Modular pair updates (x86-64)** | For `let t = (a+b)%D; a = b; b = t` or `a, b = b, (a+b)%D` with two isolated, nonnegative residues and `2 <= D < 2³⁰`, the compiler composes pairs of additions while every coefficient fits a positive signed 32-bit immediate. A full batch uses four multiplies and two remainders. The remaining pairs and final odd step use the original order. | `tests/test_checked_math.py` compares both carried values with scalar evaluation, including ranges near `Int.min` and `Int.max`. |
+| 38 | **In-place modular array updates (x86-64)** | A guarded loop starting at `lag` can update two entries of `a[j] = (a[j]+a[j-lag])%D` together. The compiler proves the sum is in `[0,2D)` and fits a signed 32-bit lane. A runtime check requires a lag of at least two. Short lags, a final odd entry and failed bounds guards take the scalar path. | `asm`: SSE2 `paddd`, `pcmpgtd`, `pandn`, `psubd`. `tests/test_checked_math.py` compares every element with and without SIMD. |
+| 39 | **Forward byte searches (x86-64)** | A counted search comparing `s[i]` and `s[i+1]` can skip blocks of 16 misses. The exclusive bound must be strictly below the length, proved for `#s-1` on an immutable receiver or checked at entry. On a hit the scalar body runs, including the saved index in `find`. A changing needle, mismatched inputs or an unproved guard retains scalar checking. | `tests/test_byte_search.py` checks scan direction, adjacent guard pages, short circuits and exact failing lines. |
 
 Rules of thumb that keep proofs firing: (a) one responsibility per
 loop — counted, monotone, receiver unmodified; (b) never re-derive a
@@ -491,6 +504,46 @@ available optimizations depend on the target and the surrounding code.
 - `d.abs()` checked `Int.abs()` (row 32) — inlines to `neg`+select with
   the `Int.min` trap on the cold edge; use it inside reductions over
   differences instead of hand-rolled sign branches.
+
+#### Dispatching over a common input
+
+Use a module-level `dispatch` when several operations take the same arguments.
+The first argument is an `Int` passed by value. An omitted parameter or result
+type means `Int`, even for a private declaration. Each key has a one-line
+body. In a range, successive lines handle successive keys. For example,
+`sample(2, [1, 4, 2, 3])` counts one peak:
+
+```sweat
+module measurements
+
+pub dispatch sample(kind, ref data: [Int; 4]) -> total {
+  var high
+  each i, [before, value, after] = data
+  0..=2 {
+    sum:value
+    count 1..:value>before
+    count 1..-1:before<value&&value>after
+  }
+  3 for by 2:total+=value
+  4 max:high max=value high-value
+  _ -1
+}
+```
+
+`each` supplies the first clause of a loop or reduction. Here `1..-1`
+means `1..#data-1`. The aliases expand to ordinary checked subscripts
+where they occur, so a guard like `i==0||before!=value` can protect the
+first position. An unguarded neighbor access at the edge traps. For a
+numeric count, `each i = n` supplies `i=n` without indexing.
+
+The parser emits a match and private handlers. Each call evaluates the
+arguments once. Only the selected handler runs, with its own stack frame,
+zero-initialized named result and any common locals it uses. A final
+expression returns its value directly; a final update returns `total`.
+The compiler rejects overlapping keys, a missing `_`, or a range with
+the wrong number of bodies. It processes the source lines once, even
+for a range spanning all of `Int`. Source queries attribute calls to
+`sample`, and editor renames cover all uses of a shared declaration.
 
 The agent engineering loop for every change: **`sweat_bit_audit`**
 (pages/layouts/proofs/stack/bloat in one scorecard) → fix the named

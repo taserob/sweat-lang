@@ -108,6 +108,34 @@ fn main() -> Unit {
 
         print("\n=== 2. Runtime Panic Backtraces (Assert, OOB, Overflow, Div0, Shift, Panic, PIE ASLR) ===")
 
+        # A shared writer may live on the startup page, far from the panic
+        # runtime. With tracing enabled the diagnostic path must remain
+        # independent of the instrumented writer.
+        fp, bp, br = build_bin(td, "bt_write", r'''module bt_write
+use std.env (args)
+use std.io (println)
+fn main() io {
+  let a = args()
+  println(a[1usize])
+  panic("diagnostic\r\n")
+}
+''', ["--release", "--strip"])
+        check(br.returncode == 0, "panic with dynamic stdout compiles", br.stderr)
+        rr = run_cmd([bp, "hello"])
+        expected = f"panic: diagnostic at {fp}:7 in main\n  #0 main ({fp}:7)\n"
+        check((rr.returncode, rr.stdout, rr.stderr) == (101, "hello\n", expected),
+              "panic reuses fd writer without changing frames or output", rr.stderr)
+        asm = run_cmd(["objdump", "-d", "--disassemble=_SW_panic_bt", bp]).stdout
+        check(any("jmp" in row and "<_SW_write_fd>" in row for row in asm.splitlines()),
+              "panic writer jumps to shared uninstrumented stub", asm[-500:])
+        trace = os.path.join(td, "bt-trace.json")
+        rr = run_cmd([SWEAT, "trace", fp, "-o", trace, "--", "hello"])
+        with open(trace, encoding="utf-8") as stream:
+            events = json.load(stream)
+        check(rr.returncode == 101 and rr.stdout == "hello\n" and rr.stderr.startswith(expected)
+              and events["writeBytes"] == len(b"hello\n") and events["exitCode"] == 101,
+              "panic diagnostics stay outside the I/O trace", rr.stderr)
+
         # 2a. Nested assert failure across default opt, --no-opt, and --strip
         assert_src = """module bt_assert
 fn leaf(x: Int) -> Int {
@@ -302,6 +330,67 @@ fn main() -> Unit {
             f"  #4 main ({fp}:9)",
         ]
         check(rr.returncode == 101 and rr.stderr.splitlines() == expected, "recursive 5-frame rbp backtrace", f"rc={rr.returncode} err={rr.stderr!r}")
+
+        # Exercise both descriptor consumers in one image. The captured
+        # stack must not affect a subsequent lookup. Keep an inline parent
+        # before the repeated physical frames and stop at precisely #63.
+        combined = r'''module combined
+use std.io (println)
+use std.rt (capture_backtrace)
+@inline(never)
+fn snapshot() io { println(capture_backtrace()) }
+@inline(always)
+fn stop() { panic("\r\n\r") }
+@inline(never)
+fn deep(n: Int) -> Int {
+  if n == 0 { stop() }
+  deep(n - 1) + 1
+}
+fn main() io {
+  snapshot()
+  println("{deep(80)}")
+}
+'''
+        fp, bp, br = build_bin(td, "combined", combined, ["--release", "--strip", "--verify-codegen"])
+        check(br.returncode == 0, "capture and panic in one image compile", br.stderr)
+        if br.returncode == 0:
+            rr = run_cmd([bp])
+            capture = f"  #0 snapshot ({fp}:5)\n  #1 main ({fp}:14)\n\n"
+            expected = (f"panic: explicit panic at {fp}:7 in stop\n"
+                        f"  #0 stop ({fp}:7)\n  #1 deep ({fp}:10)\n"
+                        + "".join(f"  #{n} deep ({fp}:11)\n" for n in range(2, 64)))
+            check((rr.returncode, rr.stdout, rr.stderr) == (101, capture, expected),
+                  "capture followed by inline panic preserves all 64 frames and empty-message fallback",
+                  f"rc={rr.returncode} out={rr.stdout!r} err={rr.stderr[:350]!r}")
+
+        # More than 128 reachable functions and a large line-number gap
+        # exercise multi-byte SWLN indices and signed line deltas. Probe
+        # entries on both sides of the one-byte boundary in the same image.
+        lines = ["module wide", "use std.env (arg_view)", "@inline(always)",
+                 "fn ensure(n: Int) { assert n < 0 }"]
+        lines.extend([""] * 8300)
+        sites = {}
+        for i in range(140):
+            lines.extend(["@inline(never)", f"fn check_{i}(n: Int) {{ ensure(n) }}"])
+            sites[i] = len(lines)
+        lines.extend(["fn main() io {", "  let arg = arg_view(1usize) else { return }",
+                      "  let n = arg.parse_int().unwrap_or(-1)", "  match n {"])
+        calls = {}
+        for i in range(140):
+            lines.append(f"    {i} {{ check_{i}(n) }}")
+            calls[i] = len(lines)
+        lines.extend(["    _ {}", "  }", "}", ""])
+        fp, bp, br = build_bin(td, "wide", "\n".join(lines), ["--release", "--strip", "--verify-codegen"])
+        check(br.returncode == 0, "multi-byte line and inline indices compile", br.stderr)
+        if br.returncode == 0:
+            for i in (0, 126, 127, 128, 139):
+                rr = run_cmd([bp, str(i)])
+                expected = [f"panic: assertion failed at {fp}:4 in ensure",
+                            f"  #0 ensure ({fp}:4)",
+                            f"  #1 check_{i} ({fp}:{sites[i]})",
+                            f"  #2 main ({fp}:{calls[i]})"]
+                check(rr.returncode == 101 and rr.stderr.splitlines() == expected,
+                      f"multi-byte backtrace for check_{i}", rr.stderr)
 
         # 2g. Multi-file package backtrace
         pkg = os.path.join(td, "btpkg")

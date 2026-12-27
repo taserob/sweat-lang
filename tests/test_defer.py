@@ -39,6 +39,40 @@ class TestDefer(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertEqual(run.stdout.strip(), "defer-ok")
 
+    def test_conditional_continue_without_owned_drops(self):
+        # An optimized `if cond continue` must still run the deferred
+        # statements for this iteration, in LIFO order, before stepping.
+        src = """module p
+fn add(inout v: Int, i: Int) { v=v*10+i }
+fn main() {
+  var v
+  for i=1..9 {
+    defer add(inout v,i)
+    defer add(inout v,0)
+    if i==2 continue
+    if i==5 break
+  }
+  assert v==102030405
+  var j
+  v=0
+  while j<6 {
+    j++
+    defer add(inout v,j)
+    if j%2==0 { continue }
+    add(inout v,1)
+  }
+  assert v==112134156
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="sweat_defer_") as td:
+            p, out = Path(td) / "main.swt", Path(td) / "prog"
+            p.write_text(src)
+            for mode in (["--no-opt"], ["--release", "--strip"]):
+                r = _run_sweat(["build", str(p), *mode, "--no-cache", "-o", str(out)])
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                result = subprocess.run([out], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, (mode, result))
+
     def test_move_after_defer_read_rejected(self):
         src = """module p
 resource struct Token { v: Int }

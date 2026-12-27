@@ -5,8 +5,8 @@ Every annotated loop here must first pass the sema independence proof
 and output, exact-index accesses, no calls, no division, no in-place
 read of the output, no F64. The generated program compares every
 `par`/`par simd` result against the ordinary scalar loop in the same
-binary, bit for bit (F32 bits), across sizes below and above the
-dispatch threshold (8192), including branch-select, if-statement,
+binary, bit for bit (F32 bits), across scalar tails and dispatch
+thresholds, including branch-select, if-statement,
 single-branch (masked store), invariant and NaN/Inf forms. The same
 program built with --no-opt, --no-simd, --race and --sanitize must
 agree exactly. Refused annotated shapes (in-place, user call, F64,
@@ -14,16 +14,19 @@ division, offset index, oversized literal bound) must fail with E0661;
 unannotated equivalents keep plain scalar semantics.
 
 Release assembly must contain packed masked instructions for the
-`par simd` kernels and opt-notes must report the dispatch `applied`.
+`par simd` kernels. Only eligible sizes should pull in the worker runtime.
 """
 import argparse
 import os
 from pathlib import Path
+import random
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
+import time
 
 HEADER = """module parfor
 use std.io (println)
@@ -241,34 +244,144 @@ def run(cmd, timeout=300):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
-def exercise_dispatch(exe, expected, work):
-    """Verify worker creation and recovery with the same per-element checks."""
+DISPATCH_SOURCE = """module dispatch_check
+use std.env (arg_view)
+use std.rt (to_usize, to_u32, f32_bits, f32_from_bits, heap_live_count)
+use std.io (println)
+
+@inline(never)
+fn check(n: USize, a: F32, b: F32, c: F32, limit: F32) io {
+  var src = [0.0f32; 524325]
+  var dst = [-1.0f32; 524325]
+  for i in 0usize..n { src[i] = f32_from_bits(0x3f800000u32 + to_u32(i)) }
+  ANNOTATION for i in 0usize..n {
+    var x = src[i]
+    INNER
+    dst[i] = (x * b + c) * a - limit
+  }
+  for i in 0usize..n {
+    var x = src[i]
+    INNER
+    let want = (x * b + c) * a - limit
+    assert f32_bits(dst[i]) == f32_bits(want)
+  }
+  for i in n..524325usize { assert dst[i] == -1.0f32 }
+}
+
+fn main() io {
+  let arg = arg_view(1usize) else { panic("missing n") }
+  let n = to_usize(arg.parse_int().unwrap_or(0))
+  check(n, 0.75f32, 1.5f32, 0.25f32, 16.0f32)
+  assert heap_live_count() == 0
+  println("ok")
+}
+"""
+
+
+def dispatch_program(compiler, work, tag, annotation, inner, flags=()):
+    src = work / (tag + ".swt")
+    exe = work / tag
+    body = "    while x < limit { x = x * b + c }\n" if inner else ""
+    src.write_text(DISPATCH_SOURCE.replace("ANNOTATION", annotation).replace("    INNER\n", body))
+    result = run([compiler, "build", src, "--release", "--strip", *flags,
+                  "--verify-codegen", "--no-cache", "--opt-notes", "-o", exe])
+    assert result.returncode == 0, result
+    note = "parallel_simd_for" if annotation == "par simd" and not flags else "parallel_for"
+    assert note in result.stdout + result.stderr, result
+    for size in (0, 7, 65537, 524323):
+        result = run([exe, str(size)])
+        assert (result.returncode, result.stdout, result.stderr) == (0, "ok\n", ""), result
+    return exe
+
+
+def exercise_dispatch(exe, grain, work, *, full=False):
+    """Count actual spawns, including a non-power-of-two and a sparse mask."""
     cpus = sorted(os.sched_getaffinity(0))
-    if len(cpus) < 2 or not shutil.which("strace"):
-        raise RuntimeError("--exercise-dispatch requires strace and at least two CPUs")
+    if len(cpus) < 2 or not shutil.which("strace") or not shutil.which("taskset"):
+        raise RuntimeError("--exercise-dispatch requires strace, taskset and at least two CPUs")
     trace = work / "workers.trace"
-    def check(label, affinity, inject=()):
-        result = run(["taskset", "-c", affinity, "strace", "-f", "-e", "trace=clone",
-                      "-o", str(trace), *inject, exe], timeout=60)
-        assert result.returncode == 0 and result.stdout == expected, (label, result)
+    def check(count, size, inject="", failures=0):
+        mask = cpus[:count - 1] + [cpus[-1]]
+        affinity = ",".join(map(str, mask))
+        extra = [f"--inject={inject}"] if inject else []
+        result = run(["taskset", "-c", affinity, "strace", "-f", "-e",
+                      "trace=clone,sched_getaffinity", "-o", str(trace),
+                      *extra, exe, str(size)], timeout=60)
+        assert (result.returncode, result.stdout) == (0, "ok\n"), (affinity, size, result)
         text = trace.read_text()
         created = len(re.findall(r"(?:clone\(|clone resumed>).*?=\s*[1-9]\d*\s*$", text, re.M))
         failed = text.count("EAGAIN (")
-        print(f"{label}: {created} workers started, {failed} launch failures, output matched")
-        return created, failed
+        expected = max(1, min(count, 16, size // grain)) - 1
+        if inject.startswith("sched_getaffinity"):
+            expected = 0
+        assert text.count("sched_getaffinity(") == int(size >= 2 * grain), text
+        assert (created, failed) == (expected - failures, failures), (affinity, size, text)
+        print(f"{exe.name} n={size} cpus={count}: {created} workers, {failed} failures, bits matched")
 
-    pair = f"{cpus[0]},{cpus[1]}"
-    workers, failures = check("two CPUs", pair)
-    assert workers >= 6 and failures == 0
-    assert check("one CPU", str(cpus[0])) == (0, 0)
-    assert check("first launch fails", pair, ["--inject=clone:error=EAGAIN:when=1"]) == (workers - 1, 1)
-    assert check("all launches fail", pair, ["--inject=clone:error=EAGAIN"]) == (0, workers)
+    count = min(len(cpus), 17)
+    for n in (grain * 2 - 1, grain * 2, grain * 2 + 1, 524323):
+        check(count, n)
+    if full:
+        for width in (1, 2, 3, 4, 7, 8, 16):
+            if width <= len(cpus):
+                check(width, 524323)
+        starts = min(count, 16, 524323 // grain) - 1
+        check(count, 524323, "sched_getaffinity:error=EINVAL")
+        check(count, 524323, "clone:error=EAGAIN:when=1", 1)
+        check(count, 524323, "clone:error=EAGAIN:when=1+2", (starts + 1) // 2)
+        check(count, 524323, "clone:error=EAGAIN", starts)
+
+
+def scaling(compiler, work):
+    """Measure worker scaling with the same executable, including startup."""
+    src = work / "scale.swt"
+    exe = work / "scale"
+    src.write_text(HEADER + """
+fn main() io {
+  var src = [1.0f32; 524299]
+  var dst = [0.0f32; 524299]
+  for _ in 0usize..64usize {
+    par simd for i in 0usize..524299 {
+      var x = src[i]
+      while x < 1000000000000.0f32 { x = x * 1.5f32 + x * 0.25f32 }
+      dst[i] = x
+    }
+  }
+  var sum = 0u32
+  for i in 0usize..524299 { sum = wrapping_add(sum, f32_to_bits(dst[i])) }
+  println("sum={sum}")
+}
+""")
+    result = run([compiler, "build", src, "--release", "--strip", "--no-cache", "-o", exe])
+    assert result.returncode == 0, result
+    cpus = sorted(os.sched_getaffinity(0))
+    widths = [n for n in (1, 2, 4, 8, 16) if n <= len(cpus)]
+    if len(widths) < 2 or not shutil.which("taskset"):
+        raise RuntimeError("--scaling requires taskset and at least two CPUs")
+    samples = {n: [] for n in widths}
+    rng = random.Random(104)
+    for repeat in range(6):
+        rng.shuffle(widths)
+        for n in widths:
+            cmd = ["taskset", "-c", ",".join(map(str, cpus[:n])), exe]
+            start = time.perf_counter()
+            result = run(cmd, timeout=60)
+            elapsed = time.perf_counter() - start
+            assert (result.returncode, result.stdout) == (0, "sum=3855665885\n"), result
+            if repeat:
+                samples[n].append(elapsed)
+    for n, times in samples.items():
+        seconds = statistics.median(times)
+        speedup = statistics.median(samples[1]) / seconds
+        print(f"scaling cpus={n} median={seconds:.4f}s speedup={speedup:.2f}x",
+              "samples=" + ",".join(f"{t:.4f}" for t in times))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default="build/sweat-stage2")
     ap.add_argument("--bench", action="store_true", help="also require a wall-clock win on a heavy kernel")
+    ap.add_argument("--scaling", action="store_true", help="measure a single binary with 1 to 16 allowed CPUs")
     ap.add_argument("--exercise-dispatch", action="store_true", help="trace worker starts and force launch failures on Linux")
     args = ap.parse_args()
     compiler = str(Path(args.compiler).resolve())
@@ -290,8 +403,8 @@ def main():
             print(built.stdout[-2000:], built.stderr[-2000:])
             return 1
         notes = built.stdout + built.stderr
-        if "parallel_simd_for" not in notes or "parallel_for" not in notes:
-            print("FAIL: opt-notes do not report applied par dispatch")
+        if "below_parallel_grain" not in notes or b"_SW_thread_spawn_sized" in Path(rel).read_bytes():
+            print("FAIL: small arrays must use only caller kernels")
             print(notes[-3000:])
             return 1
         if "E0661" in notes:
@@ -308,8 +421,15 @@ def main():
         if not any(line.startswith("plaincall acc=") for line in lines):
             print(f"FAIL: unannotated call-loop checksum missing in {lines!r}")
             return 1
-        if args.exercise_dispatch:
-            exercise_dispatch(rel, out.stdout, Path(td))
+        for tag, annotation, inner, grain, flags in (
+                ("packed", "par simd", True, 32768, []),
+                ("scalar", "par", True, 8192, []),
+                ("disabled", "par simd", True, 8192, ["--no-simd"]),
+                ("map_packed", "par simd", False, 262144, []),
+                ("map_scalar", "par", False, 65536, [])):
+            dispatcher = dispatch_program(compiler, Path(td), tag, annotation, inner, flags)
+            if args.exercise_dispatch:
+                exercise_dispatch(dispatcher, grain, Path(td), full=inner)
         # Every mode must agree exactly with the release output.
         for tag, flags in (("noopt", ["--no-opt"]), ("nosimd", ["--no-simd", "--release", "--strip"])):
             exe = str(Path(td) / f"par_{tag}")
@@ -365,6 +485,8 @@ fn main() io {}
             if "movmskps" not in dis:
                 print("FAIL: release binary lacks packed movmskps")
                 return 1
+        if args.scaling:
+            scaling(compiler, Path(td))
         if args.bench:
             bench_src = Path(td) / "parbench.swt"
             bench_src.write_text(HEADER + """
@@ -396,7 +518,6 @@ fn main() io {
   println("d={f32_to_bits(dst[12345])}")
 }
 """)
-            import time as _time
             outputs = set()
             def timed(s, name):
                 exe = str(Path(td) / name)
@@ -405,9 +526,9 @@ fn main() io {
                     print(r.stdout[-2000:]); sys.exit(1)
                 vals = []
                 for _ in range(3):
-                    t = _time.perf_counter()
+                    t = time.perf_counter()
                     result = run([exe])
-                    vals.append(_time.perf_counter() - t)
+                    vals.append(time.perf_counter() - t)
                     assert result.returncode == 0 and result.stdout.startswith("d="), result
                     outputs.add(result.stdout)
                 return sorted(vals)[1]

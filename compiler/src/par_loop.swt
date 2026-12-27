@@ -7,8 +7,8 @@ module sweatc.par_loop
    its own pattern check — the shared `sweatc.masked_simd` analysis and
    the single shared kernel emitter (`emit_masked_kernel_mode`: scalar
    / SSE2 / AVX2) — and dispatches disjoint chunks to OS threads on
-   x86-64 Linux. The caller runs chunk 0; workers run an inline thunk
-   over heap descriptors (RC=1, null destructor word) spawned through
+   x86-64 Linux. The caller runs chunk 0 using a stack descriptor;
+   workers run the same thunk over heap copies (RC=1, null destructor word) spawned through
    the existing sized thread runtime, whose env-drop semantics free the
    descriptor on both child exit and spawn failure. Spawn failure runs
    that chunk on the caller inline. Every other target/mode/shape
@@ -18,47 +18,61 @@ module sweatc.par_loop
    minimum array length before dispatch; literal bounds were already
    proved against both lengths by sema and by the shared analysis. */
 
-use std.rt (load_u8, to_u8, to_u32, to_i32, to_usize)
+use std.rt (load_u8, to_u8, to_u32, to_i32, to_usize, to_u64)
 use sweatc.mem (Arena, Str, str_lit)
 use sweatc.ast (Ast, FOR_SIMD, ast_get)
 use sweatc.types (
   Program, sym_get, sym_get_stack_off, ty_get,
-  TK_TY_ARRAY, TK_TY_REF, TK_TY_INOUT
+  TK_TY_ARRAY
 )
 use sweatc.opt (opt_reg_x64, opt_reg_fpr, opt_is_gpr_slot, opt_is_fpr_slot)
 use sweatc.masked_simd (
   MaskedPlan, empty_plan, masked_analyze, masked_fail_reason,
-  emit_masked_kernel_mode, inv_broadcasts
+  emit_masked_kernel_mode, MK_WHILE_HEAD
 )
 use sweatc.x64 (
   X64Asm, X64Bound, RAX, RCX, RDX, RSI, RDI, RBP, RSP, R8, R9, R10, R11,
-  CC_B, CC_BE, CC_A, CC_AE, CC_E, CC_NE, CC_LE,
+  CC_B, CC_A, CC_AE, CC_E, CC_NE, CC_LE,
   x64_new_label, x64_bind_label, x64_raw_byte, x64_call, x64_jmp, x64_jcc,
   x64_mov_ri32, x64_mov_rr, x64_mov_mr64, x64_mov_rm64,
-  x64_mov_mr32, x64_movzx_rm8_sib, x64_mov_rm32,
+  x64_mov_mr32, x64_movzx_rm8_sib, x64_mov_rm32, x64_mov_mi64,
+  x64_mov_rm64_sib, x64_mov_mr64_sib, x64_lea_sib,
   x64_movq_xr, x64_movsd_xm, x64_movsd_mx,
   x64_vbroadcastss_yx, x64_vzeroupper, x64_lea_rm, x64_lea_label,
   x64_add_ri, x64_add_rr, x64_sub_ri, x64_sub_rr, x64_cmp_ri, x64_cmp_rr, x64_test_rr,
-  x64_xor32_rr, x64_and_ri, x64_shl_ri, x64_shr_ri, x64_imul_rr,
+  x64_xor32_rr, x64_and_ri, x64_shr_ri, x64_imul_rr, x64_div_r, x64_dec_r,
+  x64_cmovcc_rr, x64_cmp_rm64,
   x64_push, x64_leave, x64_ret, x64_syscall
 )
 
-pub const PAR_WORKERS: U32 = 4u32
-pub const PAR_MIN_N: U64 = 8192u64
+pub const PAR_WORKERS: U32 = 16u32
+// Simple maps need more elements to amortize a thread than a kernel
+// with a per-element loop. The caller counts toward the worker limit.
+fn grain_shift(ref pl: MaskedPlan, simd: Bool) -> U8 {
+  for i in 0usize..pl.pc {
+    if pl.o_op[i] == MK_WHILE_HEAD { return if simd { 15u8 } else { 13u8 } }
+  }
+  if simd { 18u8 } else { 16u8 }
+}
+
 /* Frame carved below RSP by the hook (multiple of 16 preserves the
    call-site alignment the surrounding frame already maintains):
-   0..64 xmm8-15 save, 64=N, 72=chunk, 80..112 handles[1..3] at 80+k*8,
-   112 descriptor temp, 120 chunk start temp, 128..256 cpu mask (reused
-   for the chunk count after probing), 256..272 caller-saved R8/R9. */
-pub const PAR_FRAME_BYTES: U32 = 272u32
+   0..64 xmm8-15 save, 64..112 caller descriptor (its unused destructor
+   word holds N), 112..128 chunk width and current chunk number. After
+   sched_getaffinity returns, reuse its mask for W and W-1 handles.
+   256..272 holds the caller's R8/R9. */
+const SCRATCH_BYTES: U32 = 272u32
+// Include the caller's thunk return address and saved RBP, plus the
+// nested CPU feature probe's return address and four saved registers.
+pub const PAR_FRAME_BYTES: U32 = SCRATCH_BYTES + 56u32
 const OFF_R8: I32 = 256i32
 const OFF_R9: I32 = 264i32
 const OFF_N: I32 = 64i32
-const OFF_CHUNK: I32 = 72i32
-const OFF_HANDLES: I32 = 80i32
-const OFF_DESC: I32 = 112i32
-const OFF_START: I32 = 120i32
-const OFF_COUNT: I32 = 128i32
+const OFF_DESC: I32 = 64i32
+const OFF_CHUNK: I32 = 112i32
+const OFF_K: I32 = 120i32
+const OFF_WORKERS: I32 = 128i32
+const OFF_HANDLES: I32 = 128i32
 const OFF_MASK: I32 = 128i32
 
 fn pk_pshufd0(inout a: Arena, inout x: X64Asm, reg: U32) unsafe {
@@ -104,41 +118,10 @@ fn inv_ok(ref p: Program, regs: RawPtr, sid: U32) unsafe -> Bool {
 /* Broadcast thunk invariants from descriptor slots (+32..), RCX=desc. */
 fn broadcast_invs_desc(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, wide: Bool) unsafe {
   for i in 0u32..pl.ninv {
-    x64_mov_rm32(inout a, inout x, RAX, RCX, 32i32 + to_i32(i) * 8i32)
+    x64_mov_rm32(inout a, inout x, RAX, RCX, 32i32 + to_i32(i) * 4i32)
     x64_movq_xr(inout a, inout x, 12u32 + i, RAX)
     pk_broadcast_wide(inout a, inout x, 12u32 + i, wide)
   }
-}
-
-/* RDI=src ptr, RSI=dst ptr, RDX=count for chunk k (k literal 0..3). */
-fn emit_setup_ptrs(inout a: Arena, inout x: X64Asm, src_off: I32, dst_off: I32, k: U32) unsafe {
-  let zero_count = x64_new_label(inout a, inout x)
-  let done_count = x64_new_label(inout a, inout x)
-  if k == 0u32 {
-    x64_xor32_rr(inout a, inout x, R10, R10)
-  } else {
-    x64_mov_rm64(inout a, inout x, R10, RSP, OFF_CHUNK)
-    x64_mov_ri32(inout a, inout x, RAX, k)
-    x64_imul_rr(inout a, inout x, R10, RAX)
-  }
-  x64_mov_rm64(inout a, inout x, RDX, RSP, OFF_N)
-  x64_cmp_rr(inout a, inout x, RDX, R10)
-  x64_jcc(inout a, inout x, CC_B, zero_count)
-  x64_sub_rr(inout a, inout x, RDX, R10)
-  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_CHUNK)
-  x64_cmp_rr(inout a, inout x, RCX, RDX)
-  x64_jcc(inout a, inout x, CC_AE, done_count)
-  x64_mov_rr(inout a, inout x, RDX, RCX)
-  x64_jmp(inout a, inout x, done_count)
-  x64_bind_label(inout x, zero_count)
-  x64_xor32_rr(inout a, inout x, RDX, RDX)
-  x64_bind_label(inout x, done_count)
-  x64_mov_rr(inout a, inout x, RAX, R10)
-  x64_shl_ri(inout a, inout x, RAX, 2u8)
-  x64_lea_rm(inout a, inout x, RDI, RBP, src_off)
-  x64_add_rr(inout a, inout x, RDI, RAX)
-  x64_lea_rm(inout a, inout x, RSI, RBP, dst_off)
-  x64_add_rr(inout a, inout x, RSI, RAX)
 }
 
 fn restore_leaf_regs(inout a: Arena, inout x: X64Asm) unsafe {
@@ -146,91 +129,31 @@ fn restore_leaf_regs(inout a: Arena, inout x: X64Asm) unsafe {
   x64_mov_rm64(inout a, inout x, R9, RSP, OFF_R9)
 }
 
-fn emit_inline_chunk(inout a: Arena, inout x: X64Asm, ref p: Program, regs: RawPtr, ref pl: MaskedPlan, src_off: I32, dst_off: I32, k: U32, features: USize, simd: Bool) unsafe {
-  restore_leaf_regs(inout a, inout x)
-  let done = x64_new_label(inout a, inout x)
-  if simd {
-    let narrow = x64_new_label(inout a, inout x)
-    x64_call(inout a, inout x, features)
-    x64_cmp_ri(inout a, inout x, RAX, 1i32)
-    x64_jcc(inout a, inout x, CC_B, narrow)
-    emit_setup_ptrs(inout a, inout x, src_off, dst_off, k)
-    inv_broadcasts(inout a, inout x, p, regs, pl, true)
-    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 2u32)
-    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
-    x64_vzeroupper(inout a, inout x)
-    x64_jmp(inout a, inout x, done)
-    x64_bind_label(inout x, narrow)
-    emit_setup_ptrs(inout a, inout x, src_off, dst_off, k)
-    inv_broadcasts(inout a, inout x, p, regs, pl, false)
-    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 1u32)
-    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
-  } else {
-    emit_setup_ptrs(inout a, inout x, src_off, dst_off, k)
-    inv_broadcasts(inout a, inout x, p, regs, pl, false)
-    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
-  }
-  x64_bind_label(inout x, done)
-}
-
-fn emit_spawn(inout a: Arena, inout x: X64Asm, ref p: Program, regs: RawPtr, ref pl: MaskedPlan, src_off: I32, dst_off: I32, k: U32, alloc_lbl: USize, spawn_lbl: USize, thunk_lbl: USize) unsafe {
-  let skip = x64_new_label(inout a, inout x)
-  let chunk_le = x64_new_label(inout a, inout x)
-  let have_count = x64_new_label(inout a, inout x)
-  let done = x64_new_label(inout a, inout x)
-  let handle_off = OFF_HANDLES + to_i32(k) * 8i32
-  x64_mov_rm64(inout a, inout x, R10, RSP, OFF_CHUNK)
-  x64_mov_ri32(inout a, inout x, RAX, k)
-  x64_imul_rr(inout a, inout x, R10, RAX)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_START, R10)
-  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_N)
-  x64_cmp_rr(inout a, inout x, RAX, R10)
-  x64_jcc(inout a, inout x, CC_BE, skip)
-  x64_sub_rr(inout a, inout x, RAX, R10)
-  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_CHUNK)
-  x64_cmp_rr(inout a, inout x, RCX, RAX)
-  x64_jcc(inout a, inout x, CC_BE, chunk_le)
-  x64_jmp(inout a, inout x, have_count)
-  x64_bind_label(inout x, chunk_le)
-  x64_mov_rr(inout a, inout x, RAX, RCX)
-  x64_bind_label(inout x, have_count)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_COUNT, RAX)
-  x64_mov_ri32(inout a, inout x, RDI, 80u32)
+// Only the heap copy is transferred to the runtime. If spawn returns
+// zero it has already released that copy; our stack descriptor is intact.
+fn emit_spawn(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, alloc_lbl: USize, spawn_lbl: USize, thunk_lbl: USize) unsafe {
+  x64_mov_ri32(inout a, inout x, RDI, 48u32)
   x64_call(inout a, inout x, alloc_lbl)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_DESC, RAX)
-  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_DESC)
-  x64_xor32_rr(inout a, inout x, RDX, RDX)
-  x64_mov_mr64(inout a, inout x, RCX, 0i32, RDX)
-  x64_mov_ri32(inout a, inout x, RDX, 1u32)
-  x64_mov_mr32(inout a, inout x, RCX, -16i32, RDX)
-  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_START)
-  x64_shl_ri(inout a, inout x, RAX, 2u8)
-  x64_lea_rm(inout a, inout x, RCX, RBP, src_off)
-  x64_add_rr(inout a, inout x, RCX, RAX)
-  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_DESC)
-  x64_mov_mr64(inout a, inout x, RAX, 8i32, RCX)
-  x64_lea_rm(inout a, inout x, RCX, RBP, dst_off)
-  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_START)
-  x64_shl_ri(inout a, inout x, RAX, 2u8)
-  x64_add_rr(inout a, inout x, RCX, RAX)
-  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_DESC)
-  x64_mov_mr64(inout a, inout x, RAX, 16i32, RCX)
-  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_COUNT)
-  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_DESC)
-  x64_mov_mr64(inout a, inout x, RCX, 24i32, RAX)
-  for i in 0u32..pl.ninv {
-    load_inv_to_rax(inout a, inout x, p, regs, pl.inv_syms[to_usize(i)])
-    x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_DESC)
-    x64_mov_mr32(inout a, inout x, RCX, 32i32 + to_i32(i) * 8i32, RAX)
+  x64_mov_rr(inout a, inout x, RSI, RAX)
+  x64_mov_mi64(inout a, inout x, RSI, 0i32, 0i32)
+  x64_mov_ri32(inout a, inout x, RCX, 1u32)
+  x64_mov_mr32(inout a, inout x, RSI, -16i32, RCX)
+  for i in 1u32..4u32 {
+    let off = to_i32(i * 8u32)
+    x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_DESC + off)
+    x64_mov_mr64(inout a, inout x, RSI, off, RAX)
   }
-  x64_mov_rm64(inout a, inout x, RSI, RSP, OFF_DESC)
+  for i in 0u32..pl.ninv {
+    let off = 32i32 + to_i32(i * 4u32)
+    x64_mov_rm32(inout a, inout x, RAX, RSP, OFF_DESC + off)
+    x64_mov_mr32(inout a, inout x, RSI, off, RAX)
+  }
   x64_lea_label(inout a, inout x, RDI, thunk_lbl)
   x64_mov_ri32(inout a, inout x, RDX, 262144u32)
   x64_call(inout a, inout x, spawn_lbl)
-  x64_mov_mr64(inout a, inout x, RSP, handle_off, RAX)
-  x64_jmp(inout a, inout x, done)
-  x64_bind_label(inout x, skip)
-  x64_bind_label(inout x, done)
+  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_K)
+  x64_lea_rm(inout a, inout x, RDX, RSP, OFF_HANDLES)
+  x64_mov_mr64_sib(inout a, inout x, RDX, RCX, 3u32, RAX)
 }
 
 /* Leaves the sched_getaffinity CPU count in RCX (0 on failure). */
@@ -271,47 +194,123 @@ fn emit_cpu_probe(inout a: Arena, inout x: X64Asm) unsafe {
   x64_bind_label(inout x, done)
 }
 
-fn emit_load_desc_fields(inout a: Arena, inout x: X64Asm) unsafe {
-  x64_mov_rm64(inout a, inout x, RCX, RBP, -8i32)
-  x64_mov_rm64(inout a, inout x, RDI, RCX, 8i32)
-  x64_mov_rm64(inout a, inout x, RSI, RCX, 16i32)
-  x64_mov_rm64(inout a, inout x, RDX, RCX, 24i32)
-}
-
-fn emit_thunk(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, thunk_lbl: USize, after_lbl: USize, features: USize, simd: Bool) unsafe {
-  x64_jmp(inout a, inout x, after_lbl)
+fn emit_thunk(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, thunk_lbl: USize, features: USize, simd: Bool) unsafe {
   x64_bind_label(inout x, thunk_lbl)
   x64_push(inout a, inout x, RBP)
   x64_mov_rr(inout a, inout x, RBP, RSP)
-  x64_sub_ri(inout a, inout x, RSP, 64i32)
-  x64_mov_mr64(inout a, inout x, RBP, -8i32, RDI)
-  let t_done = x64_new_label(inout a, inout x)
+  // _SW_has_avx2 preserves these four argument registers.
+  x64_mov_rr(inout a, inout x, RCX, RDI)
+  x64_mov_rm64(inout a, inout x, RDI, RCX, 8i32)
+  x64_mov_rm64(inout a, inout x, RSI, RCX, 16i32)
+  x64_mov_rm64(inout a, inout x, RDX, RCX, 24i32)
   if simd {
+    let tail = x64_new_label(inout a, inout x)
     let t_narrow = x64_new_label(inout a, inout x)
     x64_call(inout a, inout x, features)
     x64_cmp_ri(inout a, inout x, RAX, 1i32)
     x64_jcc(inout a, inout x, CC_B, t_narrow)
-    emit_load_desc_fields(inout a, inout x)
     broadcast_invs_desc(inout a, inout x, pl, true)
     emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 2u32)
-    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
     x64_vzeroupper(inout a, inout x)
-    x64_jmp(inout a, inout x, t_done)
+    x64_jmp(inout a, inout x, tail)
     x64_bind_label(inout x, t_narrow)
-    emit_load_desc_fields(inout a, inout x)
     broadcast_invs_desc(inout a, inout x, pl, false)
     emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 1u32)
-    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
+    x64_bind_label(inout x, tail)
   } else {
-    emit_load_desc_fields(inout a, inout x)
     broadcast_invs_desc(inout a, inout x, pl, false)
-    emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
   }
-  x64_bind_label(inout x, t_done)
+  emit_masked_kernel_mode(inout a, inout x, pl, RDI, RSI, RDX, 0u32)
   x64_xor32_rr(inout a, inout x, RAX, RAX)
   x64_leave(inout a, inout x)
   x64_ret(inout a, inout x)
-  x64_bind_label(inout x, after_lbl)
+}
+
+// W = min(affinity, worker cap, floor(N/grain)), with a minimum of one.
+// Below two grains the caller uses the same kernel without a syscall.
+fn emit_partition(inout a: Arena, inout x: X64Asm, shift: U8) unsafe {
+  let single = x64_new_label(inout a, inout x)
+  let ready = x64_new_label(inout a, inout x)
+  x64_cmp_ri(inout a, inout x, RAX, 2i32 << to_u32(shift))
+  x64_jcc(inout a, inout x, CC_B, single)
+  emit_cpu_probe(inout a, inout x)
+  x64_cmp_ri(inout a, inout x, RCX, 2i32)
+  x64_jcc(inout a, inout x, CC_B, single)
+  x64_mov_ri32(inout a, inout x, RDX, PAR_WORKERS)
+  x64_cmp_rr(inout a, inout x, RCX, RDX)
+  x64_cmovcc_rr(inout a, inout x, CC_A, RCX, RDX)
+  x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_N)
+  x64_mov_rr(inout a, inout x, RDX, RAX)
+  x64_shr_ri(inout a, inout x, RDX, shift)
+  x64_cmp_rr(inout a, inout x, RCX, RDX)
+  x64_cmovcc_rr(inout a, inout x, CC_A, RCX, RDX)
+  x64_xor32_rr(inout a, inout x, RDX, RDX)
+  x64_div_r(inout a, inout x, RCX)
+  // Floor the width to a whole number of eight-lane batches. The last
+  // chunk owns all remaining elements, including the only partial batch.
+  x64_and_ri(inout a, inout x, RAX, -8i32)
+  x64_jmp(inout a, inout x, ready)
+  x64_bind_label(inout x, single)
+  x64_mov_ri32(inout a, inout x, RCX, 1u32)
+  x64_xor32_rr(inout a, inout x, RAX, RAX)
+  x64_bind_label(inout x, ready)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_WORKERS, RCX)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_CHUNK, RAX)
+  x64_dec_r(inout a, inout x, RCX)
+  x64_imul_rr(inout a, inout x, RAX, RCX)
+  x64_mov_rm64(inout a, inout x, RDX, RSP, OFF_N)
+  x64_sub_rr(inout a, inout x, RDX, RAX)
+}
+
+// Enter with RCX=W-1, RAX=first element of that chunk, RDX=its length.
+// Descending launch order leaves chunk zero for the caller. Every k>0
+// gets a handle slot, including a null handle on a synchronous fallback.
+fn emit_chunks(inout a: Arena, inout x: X64Asm, ref pl: MaskedPlan, src_off: I32, dst_off: I32,
+               alloc_lbl: USize, spawn_lbl: USize, thunk_lbl: USize, join_lbl: USize) unsafe {
+  let launch = x64_new_label(inout a, inout x)
+  let local = x64_new_label(inout a, inout x)
+  let next = x64_new_label(inout a, inout x)
+  let join = x64_new_label(inout a, inout x)
+  let check = x64_new_label(inout a, inout x)
+  x64_bind_label(inout x, launch)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_K, RCX)
+  x64_lea_rm(inout a, inout x, RSI, RBP, src_off)
+  x64_lea_sib(inout a, inout x, RSI, RSI, RAX, 2u32)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_DESC + 8i32, RSI)
+  x64_lea_rm(inout a, inout x, RDI, RBP, dst_off)
+  x64_lea_sib(inout a, inout x, RDI, RDI, RAX, 2u32)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_DESC + 16i32, RDI)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_DESC + 24i32, RDX)
+  x64_test_rr(inout a, inout x, RCX, RCX)
+  x64_jcc(inout a, inout x, CC_E, local)
+  emit_spawn(inout a, inout x, pl, alloc_lbl, spawn_lbl, thunk_lbl)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_NE, next)
+  x64_bind_label(inout x, local)
+  x64_lea_rm(inout a, inout x, RDI, RSP, OFF_DESC)
+  x64_call(inout a, inout x, thunk_lbl)
+  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_K)
+  x64_test_rr(inout a, inout x, RCX, RCX)
+  x64_jcc(inout a, inout x, CC_E, check)
+  x64_bind_label(inout x, next)
+  x64_dec_r(inout a, inout x, RCX)
+  x64_mov_rm64(inout a, inout x, RDX, RSP, OFF_CHUNK)
+  x64_mov_rr(inout a, inout x, RAX, RDX)
+  x64_imul_rr(inout a, inout x, RAX, RCX)
+  x64_jmp(inout a, inout x, launch)
+
+  x64_bind_label(inout x, join)
+  x64_lea_rm(inout a, inout x, RDX, RSP, OFF_HANDLES)
+  x64_mov_rm64_sib(inout a, inout x, RDI, RDX, RCX, 3u32)
+  x64_test_rr(inout a, inout x, RDI, RDI)
+  x64_jcc(inout a, inout x, CC_E, check)
+  x64_mov_mr64(inout a, inout x, RSP, OFF_K, RCX)
+  x64_call(inout a, inout x, join_lbl)
+  x64_mov_rm64(inout a, inout x, RCX, RSP, OFF_K)
+  x64_bind_label(inout x, check)
+  x64_add_ri(inout a, inout x, RCX, 1i32)
+  x64_cmp_rm64(inout a, inout x, RCX, RSP, OFF_WORKERS)
+  x64_jcc(inout a, inout x, CC_B, join)
 }
 
 fn save_restore_xmm(inout a: Arena, inout x: X64Asm, save: Bool) unsafe {
@@ -376,11 +375,17 @@ pub fn emit_par_loop_ex(
   }
   let nflags = ast_get(ast, nid).flags
   let simd = simd_enabled && (nflags & FOR_SIMD) != 0u32
-  let scalar_lbl = x64_new_label(inout a, inout x)
+  let shift = grain_shift(pl, simd)
+  let min_n = 2i32 << to_u32(shift)
+  if pl.min_len < to_u64(min_n) || (bound.imm >= 0i32 && bound.imm < min_n) {
+    // Decline before emitting any runtime references. The serial SIMD
+    // hook can still consume the normal vector batches and scalar tail.
+    out_reason = str_lit("below_parallel_grain")
+    return false
+  }
   let cleanup_lbl = x64_new_label(inout a, inout x)
   let thunk_lbl = x64_new_label(inout a, inout x)
-  let after_thunk_lbl = x64_new_label(inout a, inout x)
-  x64_sub_ri(inout a, inout x, RSP, to_i32(PAR_FRAME_BYTES))
+  x64_sub_ri(inout a, inout x, RSP, to_i32(SCRATCH_BYTES))
   // The register allocator sees the original call-free loop. Preserve
   // live caller-saved slots across the CPU probe and runtime calls.
   x64_mov_mr64(inout a, inout x, RSP, OFF_R8, R8)
@@ -390,38 +395,15 @@ pub fn emit_par_loop_ex(
   x64_mov_mr64(inout a, inout x, RSP, OFF_N, RAX)
   x64_cmp_ri(inout a, inout x, RAX, to_i32(pl.min_len))
   x64_jcc(inout a, inout x, CC_A, cleanup_lbl)
-  x64_cmp_ri(inout a, inout x, RAX, to_i32(PAR_MIN_N))
-  x64_jcc(inout a, inout x, CC_B, cleanup_lbl)
-  emit_cpu_probe(inout a, inout x)
-  x64_cmp_ri(inout a, inout x, RCX, 2i32)
-  x64_jcc(inout a, inout x, CC_B, cleanup_lbl)
+  x64_test_rr(inout a, inout x, RAX, RAX)
+  x64_jcc(inout a, inout x, CC_E, cleanup_lbl)
+  for i in 0u32..pl.ninv {
+    load_inv_to_rax(inout a, inout x, p, regs, pl.inv_syms[to_usize(i)])
+    x64_mov_mr32(inout a, inout x, RSP, OFF_DESC + 32i32 + to_i32(i * 4u32), RAX)
+  }
   x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_N)
-  x64_add_ri(inout a, inout x, RAX, 3i32)
-  x64_shr_ri(inout a, inout x, RAX, 2u8)
-  x64_add_ri(inout a, inout x, RAX, 7i32)
-  x64_and_ri(inout a, inout x, RAX, -8i32)
-  x64_mov_mr64(inout a, inout x, RSP, OFF_CHUNK, RAX)
-  x64_xor32_rr(inout a, inout x, RCX, RCX)
-  for k in 1u32..PAR_WORKERS {
-    x64_mov_mr64(inout a, inout x, RSP, OFF_HANDLES + to_i32(k) * 8i32, RCX)
-  }
-  for k in 1u32..PAR_WORKERS {
-    emit_spawn(inout a, inout x, p, regs, pl, src_off, dst_off, k, alloc_lbl, spawn_sized_lbl, thunk_lbl)
-  }
-  emit_inline_chunk(inout a, inout x, p, regs, pl, src_off, dst_off, 0u32, features, simd)
-  for k in 1u32..PAR_WORKERS {
-    let do_inline = x64_new_label(inout a, inout x)
-    let joined = x64_new_label(inout a, inout x)
-    x64_mov_rm64(inout a, inout x, RAX, RSP, OFF_HANDLES + to_i32(k) * 8i32)
-    x64_test_rr(inout a, inout x, RAX, RAX)
-    x64_jcc(inout a, inout x, CC_E, do_inline)
-    x64_mov_rr(inout a, inout x, RDI, RAX)
-    x64_call(inout a, inout x, join_lbl)
-    x64_jmp(inout a, inout x, joined)
-    x64_bind_label(inout x, do_inline)
-    emit_inline_chunk(inout a, inout x, p, regs, pl, src_off, dst_off, k, features, simd)
-    x64_bind_label(inout x, joined)
-  }
+  emit_partition(inout a, inout x, shift)
+  emit_chunks(inout a, inout x, pl, src_off, dst_off, alloc_lbl, spawn_sized_lbl, thunk_lbl, join_lbl)
   restore_leaf_regs(inout a, inout x)
   x64_mov_rm64(inout a, inout x, R10, RSP, OFF_N)
   if opt_is_gpr_slot(load_u8(regs, to_usize(idx))) {
@@ -429,16 +411,14 @@ pub fn emit_par_loop_ex(
   } else {
     x64_mov_mr64(inout a, inout x, RBP, cur_slot, R10)
   }
-  save_restore_xmm(inout a, inout x, false)
-  x64_add_ri(inout a, inout x, RSP, to_i32(PAR_FRAME_BYTES))
-  x64_jmp(inout a, inout x, scalar_lbl)
-  emit_thunk(inout a, inout x, pl, thunk_lbl, after_thunk_lbl, features, simd)
+  let finish = x64_new_label(inout a, inout x)
+  x64_jmp(inout a, inout x, finish)
+  emit_thunk(inout a, inout x, pl, thunk_lbl, features, simd)
   x64_bind_label(inout x, cleanup_lbl)
   restore_leaf_regs(inout a, inout x)
+  x64_bind_label(inout x, finish)
   save_restore_xmm(inout a, inout x, false)
-  x64_add_ri(inout a, inout x, RSP, to_i32(PAR_FRAME_BYTES))
-  x64_jmp(inout a, inout x, scalar_lbl)
-  x64_bind_label(inout x, scalar_lbl)
+  x64_add_ri(inout a, inout x, RSP, to_i32(SCRATCH_BYTES))
   let reason = if simd { str_lit("parallel_simd_for") } else { str_lit("parallel_for") }
   out_reason = reason
   if simd { out_steps = 1u32 }

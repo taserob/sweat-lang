@@ -786,8 +786,13 @@ module.exports = grammar({
 
     bare_assignment_statement: $ => prec.right(seq(
       field('left', $._bare_expression),
-      field('operator', choice('=', '+=', '-=', '*=', '/=', '%=')),
-      field('right', $._bare_expression),
+      choice(
+        seq(field('operator', '='), field('right', $._bare_expression)),
+        repeat1(seq(
+          field('operator', choice('+=', '-=', '*=', '/=', '%=')),
+          field('right', $._bare_expression),
+        )),
+      ),
     )),
 
     bare_return_statement: $ => prec.right(seq('return', choice(
@@ -984,8 +989,13 @@ module.exports = grammar({
 
     assignment_statement: $ => prec.right(seq(
       field('left', $._expression),
-      field('operator', choice('=', '+=', '-=', '*=', '/=', '%=')),
-      field('right', $._expression),
+      choice(
+        seq(field('operator', '='), field('right', $._expression)),
+        repeat1(seq(
+          field('operator', choice('+=', '-=', '*=', '/=', '%=')),
+          field('right', $._expression),
+        )),
+      ),
     )),
 
     _expression: $ => choice(

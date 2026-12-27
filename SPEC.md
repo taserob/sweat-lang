@@ -388,7 +388,7 @@ true false
 
 `io` is a keyword and a path segment, so `std.io` and the effect `io` are both written `io`. No other keyword is a path segment. `Self` is a path segment. `self` is only the method receiver.
 
-`old` and `result` are keywords only while the lexer is inside an `ensures` condition (section 6.3). Everywhere else they are ordinary identifiers. `sum`, `count`, `max`, `all`, `any`, `min`, and `by` are not keywords either (sections 12 and 12.4): each has one contextual spelling in the position its section gives it and remains a legal binding, field, and function name everywhere else.
+`old` and `result` are keywords only while the lexer is inside an `ensures` condition (section 6.3). Everywhere else they are ordinary identifiers. `sum`, `product`, `count`, `max`, `min`, `find`, `argmax`, `argmin`, `streak`, `chain`, `all`, `any`, `exclusive`, `before`, `after`, and `by` are contextual (sections 12 and 12.4) and remain legal binding, field, and function names.
 
 There is no raw-identifier escape. A keyword cannot be a name. `io` and `Self` are path segments, never names: a declaration, field, variant, parameter, binding, or import alias named `io` or `Self` is `E0205`. The grammar writes every such name as `IDENT` and keeps `path_seg` for paths, postfix `.name`, and effects. There is no `move` keyword.
 
@@ -587,6 +587,7 @@ item: DOC* attr* (test_item | export_item | extern_item | vis? item_body)
 item_body: fn_item
          | comptime_fn_item
          | short_fn_item
+         | dispatch_item
          | struct_item
          | error_item
          | enum_item
@@ -627,6 +628,42 @@ short_init_result: ARROW decl_name EQ line_expr
                  | ARROW decl_name COLON type EQ line_expr
 short_params: short_param (COMMA short_param)* COMMA?
 short_param: (REF | INOUT)? IDENT (COLON type)?
+
+// Contextual `dispatch`, `each` and final `_`. Keys are distinct Int
+// literals. Each body occupies one line, with one body per successive
+// integer in an inclusive range. The first parameter is an Int selector.
+dispatch_item: dispatch_head dispatch_local* digit_default? param_view* each_header* (dispatch_case | dispatch_range)* dispatch_fallback RBRACE
+digit_default: IDENT IDENT decl_name term
+dispatch_head: IDENT decl_name LPAR short_params RPAR (ARROW type)? LBRACE
+dispatch_local: VAR (var_elem | var_list | decl_name EQ line_expr) term
+// Before `each`, a view uses parameters only and is visible in every arm.
+param_view: IDENT decl_name EQ (HASH decl_name | HASH? decl_name view_op (decl_name | INT)) term
+dispatch_key: MINUS? INT
+dispatch_case: dispatch_key short_body
+dispatch_range: dispatch_range_head dispatch_row+ RBRACE
+dispatch_range_head: dispatch_key DOTDOTEQ dispatch_key LBRACE
+dispatch_row: short_body
+dispatch_fallback: IDENT short_body
+each_header: IDENT decl_name (COMMA each_element)? EQ decl_name term each_view* each_span*
+// Contextual `view`: one operation, or a fixed-array place with a named index.
+each_view: IDENT decl_name EQ decl_name (view_op (decl_name | INT) | LSQB decl_name RSQB) term
+view_op: add_op | mul_op | cmp_op | shift_op | AMP | CARET | PIPE
+// Contextual `span`: an explicit range over the same extent as `each`.
+each_span: IDENT decl_name EQ INT (DOTDOT | DOTDOTEQ) HASH? decl_name (MINUS INT)? span_step? term
+span_step: IDENT INT
+// A bracketed window has 3..31 positions, an odd count. `_` skips a slot.
+each_element: decl_name | LSQB decl_name (COMMA decl_name COMMA decl_name)+ RSQB
+// Only inside an arm of a group with an `each` header. An omitted
+// clause supplies the declared index and extent. EACH_DEFAULT is
+// a zero-width lookahead marker, like the compiler's each_clause_ahead:
+// `:`, `{`, `if`, `for`, a range, a `by` step or a reduction scale.
+// EACH_SPAN is a declared span name in clause position, unless bound there.
+// EACH_END is a name or integer followed by `:`, `{`, `if`, `for`, `by` or a scale.
+// EACH_PAIR is `before` or `after` in the first reduction clause.
+%declare EACH_DEFAULT EACH_SPAN EACH_END EACH_PAIR
+each_range: (INT | IDENT ((PLUS | MINUS) INT)?)? (DOTDOT | DOTDOTEQ) (MINUS INT | EACH_END)?
+each_clause: EACH_DEFAULT each_range? for_step?
+           | EACH_SPAN
 
 test_item: TEST STRING block
 export_item: EXPORT STRING? fn_sig fn_body
@@ -772,6 +809,9 @@ stmt: let_line
     | compound TYPESEMI?
 
 assign_tail: assign_op line_expr | minmax_assign_op line_expr
+           | arithmetic_op_eq line_expr (arithmetic_op_eq line_expr)+
+// A multi-operator update requires a name or a single subscript of a name.
+arithmetic_op_eq: PLUSEQ | MINUSEQ | STAREQ | SLASHEQ | PERCENTEQ
 assign_op: EQ | PLUSEQ | MINUSEQ | STAREQ | SLASHEQ | PERCENTEQ
 // Parallel tuple assignment and parallel mutable declarations (equal arity >= 2).
 par_assign: place (COMMA place)+ EQ line_expr (COMMA line_expr)+
@@ -798,6 +838,7 @@ bare_stmt: bare_assign
          | BREAK
          | CONTINUE
 bare_assign: bare_place bare_assign_op bare_expr
+           | bare_place arithmetic_op_eq bare_expr (arithmetic_op_eq bare_expr)+
 bare_par_assign: bare_place (COMMA bare_place)+ EQ bare_expr (COMMA bare_expr)+
 bare_assign_op: assign_op | minmax_assign_op
 bare_place: (decl_name | SELF) (LSQB line_expr RSQB | DOT field_seg)*
@@ -873,8 +914,31 @@ arm: pattern (IF line_expr)? block
 
 while_expr: WHILE line_expr while_body
           | WHILE LET pattern EQ line_expr while_body
+          | WHILE progress_clause while_body
+          | WHILE exact_update term
+// Final IDENT is the contextual word `exactly`.
+exact_update: decl_name SLASHEQ (decl_name | INT) IDENT
+// A mutable Int counter, a live test and a checked step (including
+// after the final iteration). The default form requires `each`.
+progress_clause: decl_name EQ (bit_or range_tail | line_expr COMMA line_expr) progress_step?
+               | progress_default progress_step?
+progress_default: EACH_DEFAULT each_range?
+progress_step: IDENT INT
 while_body: block | bare_body | nested_control
 for_expr: for_prefix? FOR for_pattern for_sep (line_expr | INOUT place) for_step? for_body
+        | FOR digit_clause for_body
+// `bits` or `digits` with optional width, or `quotients` with divisor >= 2.
+// A default source is available only after `digits of name`. A binding
+// without its own source must be followed directly by `:` or `{`.
+digit_clause: digit_head decl_name (for_sep line_expr)?
+digit_head: IDENT (LPAR digit_width RPAR)?
+digit_width: INT
+// `sum` or `pack`, then a digit head and `of`. Only `sum` accepts quotients.
+digit_reduce: IDENT digit_head digit_input?
+            | IDENT red_seed? exact_marker? division_head digit_input?
+exact_marker: IDENT
+division_head: IDENT LPAR digit_width RPAR
+digit_input: IDENT prefix
 // Contextual loop prefixes `simd for`, `par for`, and `par simd for`.
 // `simd` and `par` are ordinary identifiers, not keywords; the lexer
 // emits the SIMD/PAR terminals only for these exact sequences on one
@@ -912,6 +976,7 @@ cparam: (REF | INOUT)? IDENT (COLON type)?
 // directly following statement must start with a token that cannot continue the
 // right-hand side; safe_* restricts that first token.
 short_body: short_binding_expr short_self_tail
+          | short_final_reduction
           | short_assign short_self_tail
           | short_return_req short_return_tail
           | short_req short_req_tail
@@ -923,6 +988,7 @@ short_body: short_binding_expr short_self_tail
           | postfix_stmt short_postfix_tail
           | closure_line SEMI
 short_safe_body: short_binding_expr short_self_tail
+               | short_final_reduction
                | short_safe_assign short_self_tail
                | short_safe_return_req short_return_tail
                | short_safe_req short_req_tail
@@ -933,6 +999,8 @@ short_safe_body: short_binding_expr short_self_tail
                | short_comptime_expr short_no_term_tail
                | short_safe_postfix short_postfix_tail
                | closure_line SEMI
+// The lexer inserts no line terminator after a closing brace.
+short_final_reduction: (RETURN | FAIL)? red_braced_expr
 short_self_tail: short_end
                | short_sep short_body
                | short_safe_body
@@ -983,6 +1051,7 @@ short_req: FAIL short_line_expr
          | CONTINUE
          | ASSERT line_expr
          | DEFER short_req
+         | short_flag
          | short_line_expr
 short_safe_return_req: RETURN
                      | RETURN short_line_expr
@@ -994,7 +1063,10 @@ short_safe_req: FAIL short_line_expr
               | CONTINUE
               | ASSERT line_expr
               | DEFER short_safe_req
+              | short_flag
               | safe_short_line_expr
+// Contextual `flag` at statement start, excluding word operators and updates.
+short_flag: IDENT safe_short_line_expr
 short_line_expr: cond_expr (ELSE line_expr)?
 short_else_expr: or_expr ELSE short_block
 safe_short_line_expr: safe_cond_expr (ELSE line_expr)?
@@ -1020,7 +1092,11 @@ short_bare_if_body: bare_stmt
                   | short_block ELSE short_if_bare_expr
 short_while_bare_expr: WHILE line_expr short_bare_loop_body
                      | WHILE LET pattern EQ line_expr short_bare_loop_body
+                     | WHILE progress_clause short_bare_loop_body
+                     | WHILE exact_update
 short_for_bare_expr: for_prefix? FOR for_pattern for_sep (line_expr | INOUT place) for_step? short_bare_loop_body
+                   | for_prefix? FOR each_clause short_bare_loop_body
+                   | FOR digit_clause short_bare_loop_body
 short_bare_loop_body: bare_stmt
                     | short_if_bare_expr
                     | short_while_bare_expr
@@ -1121,8 +1197,12 @@ short_match_expr: MATCH line_expr LBRACE short_arm+ RBRACE
 short_arm: pattern (IF line_expr)? short_block
 short_while_expr: WHILE line_expr short_while_body
                 | WHILE LET pattern EQ line_expr short_while_body
+                | WHILE progress_clause short_while_body
+                | WHILE exact_update term
 short_while_body: short_block | bare_body | short_nested_control | colon_body
 short_for_expr: for_prefix? FOR for_pattern for_sep (line_expr | INOUT place) for_step? short_for_body
+              | for_prefix? FOR each_clause short_for_body
+              | FOR digit_clause short_for_body
 short_for_body: short_block | bare_body | short_nested_control | colon_body
 short_nested_control: short_if_expr | short_while_expr | short_for_expr
 short_loop_expr: LOOP short_block | LOOP colon_body
@@ -1148,6 +1228,8 @@ and_expr: cmp_expr ((ANDAND | AND) cmp_expr)*
 cmp_expr: range_expr cmp_tail?
 cmp_tail: cmp_op range_expr
           | IN in_rhs
+          | divides_op range_expr
+divides_op: IDENT
 cmp_op: EQEQ | BANGEQ | LT | LE | GT | GE
 // Containment at comparison precedence: `x in lo..hi`, `x in lo..=hi`,
 // `x in lo to hi`, `x in [e0, e1, ...]`, `x in "..."`, or `x in b"..."`.
@@ -1170,6 +1252,7 @@ prefix: (BANG | NOT) prefix
       | SPAWN prefix
       | HASH prefix
       | COMPTIME prefix
+      | digit_reduce
       | postfix
 postfix: atom post_op*
 // `AS type` is the lossless-only cast (section 12.7): postfix, so it
@@ -1219,10 +1302,10 @@ decl_name: IDENT | SCOPE | DYN | PKG | EFFECT
 place: place_atom (LSQB line_expr RSQB | DOT field_seg)*
 place_atom: path_seg | SELF | LPAR place RPAR
 
-// Sweat 1.1.5 (V6) contextual reductions and quantifiers. `sum`, `count`,
-// `max`, `all`, and `any` are ordinary identifiers, not keywords: the
-// checker (check_spec.py) requires the head identifier to be spelled one
-// of those five, allows a `(seed)` only after `max`, and requires each
+// Contextual reductions and quantifiers. The checker (check_spec.py)
+// recognizes `sum`, `product`, `count`, `min`, `max`, `find`, `streak`,
+// `pack`, `chain`, `argmax`, `argmin`, `all` and `any`, allows `(seed)` only for
+// `min`, `max`, `find`, `argmax`, `argmin` and `streak` and requires each explicit
 // clause pattern to be an identifier, an `i, x` pair, or a parenthesized
 // pattern followed by `=`/`in` -- exactly the shapes that can start a
 // reduction `for` clause, so every other use of these names (variables,
@@ -1232,9 +1315,39 @@ place_atom: path_seg | SELF | LPAR place RPAR
 // statement-list machinery; the colon must share the reduction head's
 // physical line). Inside an `all`/`any` colon tail a top-level `?` stops
 // the tail so a following ternary binds outside the quantifier.
-reduction_expr: red_name red_seed? red_clause (FOR red_clause)* red_guard? red_body
+reduction_expr: red_name (red_seed | red_map | pack_base)? (red_clause | digit_clause | each_clause | each_pair) (FOR (red_clause | digit_clause | each_clause))* red_guard? red_scale? red_body find_projection?
+              | red_name red_seed? live_search red_guard? red_body find_projection?
+              | red_name red_live red_guard? red_scale? red_body
+              | red_name red_seed? step_name WHILE line_expr red_body?
+              | red_name red_seed? EACH_DEFAULT DOTDOT WHILE line_expr red_body?
+              | red_name red_seed? WHILE line_expr red_body
+              | red_name bisect_clause red_body
+              | red_name window_position red_body
+// Only `at` within a dispatch with `each`. A named position must
+// match the index of the current window.
+window_position: INT | decl_name EQ line_expr
+// Only `sum` and `product` take a live counter. `pack` also accepts a scale.
+red_live: WHILE progress_clause
+red_scale: IDENT line_expr
+pack_base: INT | IDENT
+// Only `bisect` takes a single midpoint binding, optionally preceded
+// by `last`. An explicit range must have an exclusive upper bound.
+bisect_clause: bisect_last? decl_name for_sep line_expr
+bisect_last: IDENT
+// Only `find` accepts a projection. Only `find`, `any` and `all` take
+// a live search. The descending bound is exclusive.
+find_projection: ARROW line_expr
+live_search: (step_name for_sep line_expr | INOUT step_name) (WHILE | search_down) line_expr
+search_down: IDENT
+// A named or implicit `steps` counter can advance with an empty body.
+// The name must differ from `_`.
+step_name: decl_name
 red_name: IDENT
 red_seed: LPAR line_expr RPAR
+// Only `exclusive` followed by `sum` after a numeric reducer is marked.
+%declare RED_EXCLUSIVE
+red_map: DOT IDENT | RED_EXCLUSIVE IDENT
+each_pair: EACH_SPAN? EACH_PAIR
 red_clause: for_pattern for_sep (line_expr | INOUT place) for_step?
 red_guard: IF line_expr
 red_body: block | short_block | colon_body
@@ -1261,6 +1374,7 @@ safe_prefix: (BANG | NOT) prefix
            | SPAWN prefix
            | HASH prefix
            | COMPTIME prefix
+           | digit_reduce
            | safe_postfix
 safe_postfix: safe_atom post_op*
 safe_atom: reduction_expr | path_seg
@@ -1611,7 +1725,67 @@ An ordinary `fn` item specifies each parameter type except the receiver. Omittin
 
 A short function is a top-level item `name(params) [-> Type] = body`, or `name x [-> Type] = body` with one unparenthesized parameter. The signature and body must fit on one physical line. Each parameter may carry `ref` or `inout` and a `: Type` annotation. Omitted parameter and result types each default to `Int` only as described next. A short function may be `pub` and carry attributes and doc comments. It cannot declare type parameters, effects, a `where` clause, or a `self` receiver. The unparenthesized typed form `param Name: Type = expr` declares a compile-time parameter. Write `param(Name: Type) = expr` or `param Name = expr` for a short function named `param`.
 
-A non-`pub` short function with an unannotated parameter is call-site polymorphic: each omitted parameter type becomes a fresh type parameter (at most four), inferred from call sites by the generic machinery and monomorphized per concrete type, so `square x = x * x` serves `Int`, `U64`, and float callers. A `pub` short function keeps the `Int` default for omitted types, and an explicitly annotated parameter is never polymorphic. A call whose argument type cannot satisfy the inferred parameter is `E0601`.
+A non-`pub` short function with an unannotated parameter is call-site polymorphic: each omitted parameter type becomes a fresh type parameter (at most four), inferred from call sites by the generic machinery and monomorphized per concrete type. For example, `positive x -> Bool = x > 0` can serve both `Int` and `U64` callers. Each requested specialization is checked, including `Int` when other callers use a different type. A short function with no uses is checked with `Int` for omitted parameter types. A `pub` short function keeps the `Int` default for omitted types, and an explicitly annotated parameter is never polymorphic. A call whose argument type cannot satisfy the inferred parameter is `E0601`.
+
+**Numeric predicates.** At the start of an expression statement in a short body (including dispatch arms and reduction bodies), `flag P` yields `1i64` when `P` is true and `0i64` otherwise. For example, `ready n = flag n>0&&all i=n:i<10` evaluates the whole predicate once, with ordinary short-circuiting. `P` must have type `Bool` and the result has type `Int`, even in a context expecting another integer type. The statement has the usual tail-value rules; it does not cause an early return.
+
+`flag` is contextual. Its operand must start a safe line expression; `(`, `[` and `-` continue an ordinary identifier, as do `and`, `or`, `to`, `min=` and `max=`. Thus `flag(x)` is a call, an existing `flag!(x)` macro keeps its meaning, and `v=flag x` still assigns `flag` to `v` and yields `x`. Use `P?1:0` inside a larger expression or when `P` starts with a grouping parenthesis.
+
+**Dispatch declarations.** A module-level `dispatch` declares one function with a common signature and one short body per integer key. Use it for operations on the same input, such as statistics on a series of samples:
+
+```sweat
+module samples
+
+pub dispatch measure(kind, ref data: [Int; 8]) -> total {
+  var peak
+  view half = #data / 2
+  each i, [before, value, after] = data
+  span inside = 1..#data - 1
+  each j, other = data
+  0..=2 {
+    sum:value
+    count 1..:value>before
+    count inside:before<value&&value>after
+  }
+  3 for by 2:total+=value
+  4 max:peak max=value peak-value
+  5 sum inside:(before+after-2*value).abs()
+  6 sum if i<half:value
+  7 count for ..i:other>value
+  8 sum for i+1..:(other-value).abs()
+  _ -1
+}
+```
+
+The first parameter is an `Int` passed by value. All omitted parameter types and the omitted result type mean `Int`, including in private groups. Other parameters can have explicit types and `ref` or `inout` modes. The signature and `{` occupy one line. Put each key and its body on a separate line. Keys are distinct unsuffixed `Int` literals, with an optional minus; `0`, `-0` and `0x0` denote the same key. A final `_` arm handles all remaining values. Missing fallback is `E0901`; malformed or duplicate keys are `E0200`. Ordinary uses of the words `dispatch` and `each` remain identifiers.
+
+For consecutive keys, `lo..=hi {` on its own line starts a group of **different** bodies in ascending key order. The first body handles `lo`, the next `lo + 1`, and so on through `hi`. In the example, `measure(1, data)` counts increases. Each body occupies one line. Blank lines and comments do not count. The bounds must be ascending or equal, the number of bodies must match the inclusive range exactly, and no key may appear twice across ranges or individual arms (`E0200`).
+
+Calls evaluate arguments once, then select one arm. Each arm has the statement and separator rules of a short function. An explicit result type follows `->`; a lowercase result name such as `-> total` declares a fresh `Int` initialized to zero. A final value expression or `return expr` supplies the result directly. A bare `return` or falling through a statement such as an assignment, `for`, `while` or conditional update returns the named result. Each arm has its own locals.
+
+A `var` before the arms supplies a fresh local to each body that uses it: `var peak`, `var best = -1`, `var counts[16]`, or `var remaining = n` for an `Int` parameter `n`. These initializers must be an unsuffixed `Int` literal (optionally negative), a zero-filled `Int` array of positive literal length or an `Int` parameter. A literal must fit in `Int` even when no arm uses the local. Initializers cannot call code or depend on another local. The parameters, named result and common locals have distinct names. Use assignment to change a common binding in an arm.
+
+After the common locals and **before** `each`, up to 31 parameter views can name expressions for use anywhere in an arm. Examples are `view size = #data`, `view half = #data / 2` and `view tag = key & 15`. The expression is a parameter length or one arithmetic, bitwise, shift or comparison operation. Its left operand is a parameter or its length; its right operand is a parameter or an integer literal. A view is read-only, has a distinct name other than `_` and cannot depend on a local or another view. Each use evaluates the expression there, with ordinary typing, short-circuiting and checked traps. In particular, a change to an `inout` parameter is visible at the next use. No evaluation happens at declaration or on entry to the arm.
+
+An optional `each` after the locals supplies a default clause for `for`, counter `while` and reductions (section 12.4). `each i = n` supplies `i=n`; `each i, x = s` supplies `i=#s` with `x` denoting `s[i]`. The bracketed form above also provides `data[i-1]` and `data[i+1]`. The source is a parameter. Inside the iteration each alias expands **at its use**, including inside a guard or nested loop. Short circuits and early exits can therefore protect neighboring reads; an unguarded out-of-bounds access traps as usual. Assignments through an alias have the same requirements as the indexed place.
+
+Declare up to eight `each` headers in order from outermost to innermost. Every implicit clause enters one level for its body, including subsequent clauses and filters of a reduction. Explicit loop bindings leave the level unchanged. Sibling loops start at the same level. For example, `measure(7, data)` visits each index `i` and counts the earlier elements greater than `data[i]`. Key 8 visits each pair once by starting `j` just after `i`. The index, element and view names are local to the iteration. Rebinding an active name or source, nesting more implicit clauses than declared levels, or using the same name for two headers or a common binding is `E0200`. Each level declares its own views and spans.
+
+A bracketed window has an odd number of positions from 3 through 31. Its middle position is the current element. For example, `each i, [left, _, x, _, right] = s` names `s[i-2]`, `s[i]` and `s[i+2]`. Each `_` leaves one position unnamed. Declaring a window does not trim the iteration or read any elements. Use `sum 2..-2:left-2*x+right` to visit only the positions with both neighbors.
+
+**Positioning a window.** `at 2:left+x+right` evaluates the body once with `i` initialized to `2`. For a computed position, write `at i=offset+1 { x+right }`. The index must match the current `each` header and cannot be `_`. Evaluate the initializer once in the outer scope and bind a mutable `Int` for the body. Each access uses the current index, even after an assignment to it. Positioning alone never reads the extent or any element. For example, `at 0:if #s<3 return 0 right` guards the read at index two. Nested implicit clauses use the next header. The body is a block or a nonempty single-line `:` tail with the delimiters of section 12.4. Its value is the value of the expression; `break` and `continue` still target the enclosing loop. `at` is contextual before an integer literal or an index followed by `=` in a dispatch with `each`; `at(n)` is an ordinary call.
+
+An `each` header can be followed by up to 31 `view` declarations. A view expands at **every use** in an implicit iteration, so a write to the input between uses is visible. Its type, evaluation order and checked traps are those of the explicit operation at that location. View names must be distinct from `_`, the other iteration names and the common bindings. `view` is contextual.
+
+An arithmetic or comparison view is read-only. Its left operand is the index or a named element. Its right operand is another such name or an integer literal. Use one arithmetic, bitwise, shift or comparison operator. Calls, other views and unrelated names cannot be operands. For example, after `each i, [prev, x, next] = s`, `view first = i == 0` and `view change = x - prev` let an arm use `count:first||change>0`. The first iteration skips the subtraction and its `prev` read.
+
+An indexed view names a place in a common fixed array or a parameter with an explicit `[T; N]` type. Its subscript must be the iteration index, an element name or an earlier arithmetic, bitwise or shift view. For example, with `var counts[10]`, `each i, x = s`, `view digit = x - 48` and `view bucket = counts[digit]`, the statement `if x in 48..=57 bucket++` checks the byte before indexing. Each `bucket++` evaluates the index once. A later read of `bucket` uses the current byte and current counts. All ordinary bounds, mutability and borrowing rules apply; a `ref` array cannot be written through a view. Indexing through another indexed view or capturing an arm-local array is `E0200`.
+
+For `for` and reductions the bounds are evaluated once per loop entry. `1..` starts at one, `..-2` ends two positions early and `1..-1` does both. `..=` includes the endpoint: `product 2..=:i` with `each i = n` multiplies `2` through `n`. On a collection the inclusive default endpoint is its **length**; indexing there traps, so use `1..=-1` to include the last element. An end below the start gives no iterations, as does an equal exclusive end. An unsigned subtraction can underflow. The usual `by` step follows the optional range. Explicit clauses retain their own bindings, and `for by=n` still declares an index named `by`.
+
+An omitted start means zero. An explicit start is an integer literal or a name, optionally adding or subtracting a literal from the name. A name or literal after the dots replaces the default upper bound when followed by `:`, `{`, `if`, `for` or `by`. This keeps the assignment in `for 1.. total++` as the body. In `..i`, `i+1..` and `1..=limit`, all written operands have ordinary lexical scope and checked arithmetic. A minus immediately after the dots always trims the default extent by a literal. A counter `while` reevaluates its upper bound at each test (section 12).
+
+To reuse a range, put up to 31 `span` declarations after `each` and its optional views. In `measure`, `sum inside:...` visits indices 1 through 6. A span supplies the whole range and optional stride for `for` or a reduction clause at that level. For example, `span pairs = 0..#data by 2` gives `for pairs:total+=value*after` the same behavior as `for by 2:total+=value*after`, including a bounds trap on an unpaired last element. The start is a nonnegative integer literal. The endpoint is `#data` for an element header, or `n` for `each i = n`, optionally minus a nonnegative integer literal. The step must be a positive integer literal. Both `..` and `..=` work. Each loop evaluates its bounds on entry, with ordinary checked arithmetic, even when another loop has changed the source. Declaring a span evaluates nothing. A span name must differ from `_`, `by`, other header names and common bindings. It denotes a range only in clause position; an explicit binding such as `for pairs=n` still takes precedence. `span` is contextual.
 
 **Named result parameters.** A function signature may name its result: `fn f(x: Int) -> out: Int { ... }`, short `f x->out=...`, and typed short `f(x)->out: Int=...`. The named variable is in scope for the whole body (contracts see it), a bare `return` returns it, an explicit `return expr` returns `expr` instead, and when the body falls off the end the variable is the implicit tail value. Without an initializer the variable starts at the zero of its type (`0` for integers, `0.0` for floats, `false`, `'\0'`); a zero-initialized named result must therefore have an integer, float, `Bool`, or `Char` type, or `E0601`. With an initializer the result starts at that value and any type is allowed: long form `fn f(x: Int) -> out: Int = 1 { ... }` (the initializer may also follow an optional `where` clause), typed short form `f x->out: Int=1:body`, and untyped short form `f x->out=1:body`, where the untyped name must start lowercase or `_` (an uppercase word there is a plain return type). The short untyped initializer is recognized by lookahead: after `->name=` a `:` at depth zero on the same line, before any statement-opening token (`{`, `for`, `while`, `if`, `loop`, `match`, `else`, `return`, `var`, `let`, `:=`, `=`), selects `->name=init:body`; otherwise that `=` is the short-body separator and the result is zero-initialized, as in `q n->v=x:=n while ...`, `f x->v=for i=1..=x:v+=i` (the `for` owns its colon), and `f x->v=1:if c v++` (initializer `1`, body the `if`). The initializer is checked like a `var` initializer in its own scope (it may not read the result variable itself) and a type mismatch is `E0601`; an initializer on a declaration with no body (a trait or effect signature) is `E0601`. Named results work on methods, generic functions, and `comptime fn`s; a closure inside the body gets a fresh context, so a bare `return` in the closure does not return the outer named result.
 
@@ -1803,6 +1977,33 @@ fn first(o: Option[Int]) -> Int {
 
 `while` and `for` have type `Unit`. `loop` has type `Never` when it contains no `break`, type `Unit` when every `break` is bare, and the type of the break expressions when any `break` carries a value. Mixing bare `break` and `break expr` in one loop is `E0904`. `break` and `continue` target the innermost `loop`, `while`, or `for`, not `match` or `scope`.
 
+**Divisibility.** `d divides x` is a `Bool` comparison. Evaluate `d` once, then `x` once, and test `x % d == 0` with the ordinary remainder rules, including traps. As with `in`, comparison chaining requires separate tests joined by `&&`. In short bodies, `divides` followed by `(`, `[` or `-` keeps its identifier reading (for example, `x:=n divides(x)` ends in a call). Bind such a right operand to a name first.
+
+**Repeated exact division.** `while x /= d exactly` abbreviates `while x % d == 0 { x /= d }`. The target is a mutable name; the divisor is a name or an integer literal. Each test and each update read the current operands. For example, starting from `-72`, `while x /= 2 exactly` leaves `-9`. A zero divisor traps on the test. Guard against nontermination: zero stays zero with a nonzero divisor, and division by `1` or `-1` need not make progress.
+
+**`while` with a counter.** `while i = start, condition { ... }` evaluates `start` once, then declares a mutable `Int` named `i` for the condition and loop body. Each test evaluates the `Bool` condition again. `while i = lo..hi` abbreviates `while i = lo, i < hi`; `lo..=hi` uses `i <= hi`. The upper expression can observe changes made by the body. The name must differ from `_`. An optional `by` followed by a positive unsuffixed `Int` literal supplies the step, which defaults to one.
+
+On fallthrough or `continue`, the body runs its normal cleanup, then adds the step to the current counter using checked arithmetic. `break`, `return` and `fail` leave without that addition. Even the last addition is checked: `while i = Int.max..=Int.max {}` traps, and `while i = Int.max..=Int.max { break }` exits normally. Use `for` for a fixed sequence with an immutable position and a snapshotted bound.
+
+**Returning the counter.** The expression `steps(seed) i while condition { ... }` returns the counter at the first false test or at `break`. It follows the counter `while` rules above with a step of one. The optional `Int` seed defaults to zero and runs once, before binding `i`, even if the first test is false. An overflow in the implicit increment traps at `steps`. The condition and body can read or change the counter. For example, `steps i while i < #xs && xs[i] == 0` gives the number of leading zeroes in an `ArgView`. A named counter permits omitting the body. Parenthesize a bodyless expression before a following operator or enclosing control body.
+
+In a dispatch with `each i, x = xs`, `steps .. while i < #xs && x == 0` binds the current window index as the counter. The window and its views are available in both the test and the optional body. The `..` is open ended: only the written test limits iteration. An optional seed is evaluated outside the window.
+
+Omit the name to count completed iterations with a private counter: `steps while n > 0 { n /= 10 }`. The anonymous form requires a statement body. Both forms accept a braced body or a nonempty single-line `:` tail with the delimiters of section 12.4. The body has the same type and cleanup rules as a `while` body. The name `steps` is contextual only before the optional seed, optional name and `while` sequence. In a short function use `;` to separate an ordinary `steps` name or call from a following `while` statement.
+
+```sweat
+fn count_groups(n: Int) -> Int {
+  var groups
+  while pos = 0..n {
+    if pos % 3 == 0 { pos++ }
+    groups++
+  }
+  groups
+}
+```
+
+Inside a dispatch arm with an `each` header and an `Int` extent, `while: ...` or `while { ... }` uses the header's index starting at zero and tests it against the current extent. An explicit range such as `while 1..-1 by 2:` or `while 2..=:` uses the same endpoints as the corresponding `for`. A change to the index is visible to subsequent element and view reads in that iteration. A bare identifier after `while` remains an ordinary condition, including a name spelled `by` or matching a named span.
+
 The self-hosted compiler accepts `for x in [1, 2, 3] { ... }` and loops over named fixed arrays. It evaluates the sequence once when the loop is entered and borrows a named local receiver for the loop. Elements bind in index order, with the same irrefutable patterns and sharing rules as `List` iteration. An empty array runs the body zero times. Mutation through the borrowed place is `E1048`, and copying a resource element is `E1044`. The compiler uses the array length directly and needs no intermediate list. (Receiver evaluation, borrowing, temporaries, and global snapshots for every sequence form are stated after the step paragraph below; a global array is snapshotted there, not borrowed.) The macOS, Windows and UEFI backends currently require elements with a copyable layout for this loop.
 
 When the iterable of `for pattern in expr` has an integer type and is not written with the explicit `inout` marker, the loop is a count loop. It evaluates `expr` once before the body and snapshots its value, then binds the irrefutable pattern to successive integers from zero up to the snapshot, exclusive, with the same integer type as `expr`; an integer literal uses its inferred integer type, normally `Int`. A zero or negative signed count runs the body zero times. The loop bindings are immutable (`E0660` on assignment), and the body must have type `Unit` (`E0650`). Integer literals are range-checked for their type (`E0601`). Reading an `inout` parameter or a `ref` binding by name is allowed and snapshots its current value; an explicit `inout` operand (`for i in inout n`) is not a count loop, so an `inout` integer reports `E0601`. A non-integer operand such as a float, `Bool`, or `String` is not a count loop and reports `E0601` unless it uses another `for` form (range, fixed array, `List`, or iterator). A range such as `0..n` is a range loop, not an integer count loop; it uses range semantics instead of count lowering.
@@ -1836,6 +2037,39 @@ fn scan(s: ArgView) -> Int {
 
 Sequence receivers — the plain and indexed forms over a `List`, `Bytes`, fixed array, or `ArgView`, in `for` and in reduction clauses (section 12.4) — are evaluated exactly once when their clause is entered (an inner clause's receiver is re-evaluated on each outer iteration), even when the patterns are wildcards, the sequence is empty, or its length is known at compile time. What happens next depends on the receiver's shape. A named local place, or a field of one, is borrowed for the whole loop in both forms (`ref coll` borrows the same way, and an `ArgView` receiver is borrowed in the indexed form, unlike the plain form above): assigning it, indexing into it, passing it `inout`, or calling a mutating method on it in the body is `E1048`. Any other receiver expression — a call result, a subscript, a field of a temporary — is evaluated once into a hidden owned binding that lives in the loop scope and is dropped when the loop exits, by fall-through, `break`, `return`, or `fail` (after a `return` value is evaluated). A global receiver is a `Copy` value and is snapshotted before the first iteration: the body may assign the global, directly or through a call, and still reads the entry values (writing `g[2]` through a call still updates `g` itself). A counted loop over `#g` is not a sequence loop and reads `g[i]` live each iteration. The pattern names shadow same-named outer variables only after the receiver is evaluated, so `sum xs, x = xs: ...` iterates the outer `xs` while `xs` in the body is the index. In the indexed form and in `#expr` (section 12.3), a field of a `@repr(C, packed)` struct whose element type has alignment greater than 1 cannot be borrowed (`E1703`); the plain form copies each element out and is allowed.
 
+`for bits b in n` and `for digits d in n` traverse an `Int` from least significant to most significant, using base 2 and base 10 respectively. The source expression is evaluated once on entry, before binding the immutable `Int` element. With no width, the loop runs while the remaining value is positive, so zero and negative inputs give an empty sequence. Each element is the remainder by the base; the next remaining value is the quotient, truncated toward zero. For example `sum digits d=507: d` gives 12.
+
+With a width, as in `for bits(8) b in n`, the loop visits exactly that many positions unless it exits early. A width is an unsuffixed nonnegative `Int` literal. Zero width still evaluates the source. The same signed remainder and quotient rules apply: `digits(4)` on `-72` visits `-2, -7, 0, 0` and `bits(2)` on `5` visits `1, 0`. There is no negation, including for `Int.min`. A `continue` advances past the current digit. The single binding can be `_`. These sequential clauses support neither `by` nor `simd` or `par` prefixes. `bits` and `digits` remain ordinary names outside the prefix position, including in `for bits in xs`. An existing dispatch span of the same name still takes precedence in `for`.
+
+`for quotients(3) q in n` snapshots `n` once. While the remaining value is positive it divides by 3, then binds the new value to `q`. For 28 this visits `9, 3, 1, 0`; a nonpositive source yields no items. The divisor must be an unsuffixed `Int` literal of at least two. The same binding, control flow and sequential execution rules apply as for digits.
+
+`sum bits of n`, `sum digits of n` and `sum quotients(3) of n` add the items of the corresponding clause. `pack` takes bits or digits and appends each item in traversal order with `result = result * base + item`. Both forms start at zero and use checked `Int` arithmetic. Widths work as in explicit clauses, including signed padding and evaluation of a zero-width source. These prefix expressions introduce no visible names. Parenthesize a binary source: `sum digits of (n+1)`. A separator after `of` still introduces an explicit binding, as in `sum bits of=n:of`.
+
+`steps(1) divisions(8) of n` evaluates the optional `Int` seed (default zero), then snapshots `n` once. While the remaining value is at least 8, it divides by 8 and increments the checked counter. Thus 64 yields 3 with this seed, while 0 and negative inputs yield 1. Like `quotients`, the divisor must be an unsuffixed `Int` literal of at least two.
+
+`steps exact divisions(8) of n` instead tests for a zero signed remainder, increments the checked counter and then divides. This works for negative values including `Int.min` without negation. **Guard zero inputs**: zero is divisible indefinitely and the loop continues until the counter overflows. For example `steps(Int.max) exact divisions(8) of 0` traps on the first increment.
+
+In a `dispatch`, `digits of x` after the shared locals and before any views or `each` declarations selects an `Int` parameter or shared scalar. Each use reads its current value. Direct reductions may omit `of x`; a digit or quotient binding may omit its source immediately before `:` or `{`. Explicit sources still take precedence.
+
+```sweat
+fn examples() {
+  assert (pack digits of 12030) == 3021
+  assert (pack bits(8) of 25) == 152
+  assert (sum quotients(3) of 28) == 13
+}
+
+dispatch measure(which, n) -> v {
+  var x = n
+  digits of x
+  0 sum bits
+  1 pack digits
+  2 for bits b:v+=b
+  3 steps(1) divisions(8)
+  4 if x==0 return -1 steps exact divisions(8)
+  _ sum quotients(3)
+}
+```
+
 For iterators, `for pattern in expr` desugars through lang items. In the sketch below, `pattern`, `expr`, and `body` stand for the pieces the programmer wrote. They are not identifiers in the expansion.
 
 ```text
@@ -1858,6 +2092,10 @@ The real desugaring uses a fresh synthetic name (containing `$`, section 12.4), 
 `return expr` returns success from the innermost function or closure, not from a `loop`. A bare `return` is `return ()`. `fail expr` leaves through the `fails` channel of that same function or closure. A short closure has no `return` or `fail` statement. It is a single line expression and uses `?` for failure. A block closure may `return` and `fail`.
 
 Assignment parses as a line expression, then `=` or a compound assignment, then a line expression. The checker accepts the left side only when it is a mutable place (`E0660` otherwise). Mutable places are `var` locals, owned parameters, `inout` parameters, and fields and indexes of those. `let` locals and `ref` parameters are not mutable places. Assignment does not use the `inout` keyword. `p.x = 3`, `xs[i] = v`, and `xs[i].field = v` are assignments. The parser does not distinguish a place from any other left-hand expression. Two further compound operators write a branchless minimum or maximum: `place min= rhs` is `place = min(place, rhs)` and `place max= rhs` is `place = max(place, rhs)`, with the place and the right-hand side each evaluated once (place first, as for the other compound operators; a trap in the right-hand side happens before the compare). The operands must have the same ordered type — a sized integer, `Char`, or float; `Bool` and mismatched types are `E0601`. For floats an unordered (NaN) comparison keeps the current place value. On x86-64 the integer form is a compare and a conditional move in place, with no branch in the enclosing loop.
+
+An arithmetic update chain folds complete operands from left to right and writes once. For example, `h *= base += byte %= modulus` means `h = ((h * base) + byte) % modulus`, and `v *= n-i /= i+1` means `v = (v * (n-i)) / (i+1)`. The operators `+=`, `-=`, `*=`, `/=` and `%=` have equal precedence in the chain. The ordinary binary expression rules apply at each step, including checked overflow before the next operand is evaluated. Reads of the destination in later operands do not see intermediate results. The destination must be a name or a single subscript of a name (`E0200` otherwise); the chain is a statement, including in a bare body.
+
+`a[index()] += delta %= limit` evaluates `index()` once, reads `a` at that index, computes the sum and remainder, then stores at the saved index in `a`. The read and store each follow ordinary indexing rules. Changing an index variable in an operand cannot redirect the store. If an operand changes the collection, the store uses its current contents and bounds. No address into the collection is retained across operand evaluation.
 
 `String` supports `+=` with a `String` right operand. The compiler records the destination and its indices, evaluates the suffix once, and concatenates it with the current destination value. This allocates a fresh string. Other copies retain their original bytes, including when a string is appended to itself. Use a byte buffer for repeated appends in a loop.
 
@@ -1904,38 +2142,97 @@ fn first_is_digit(s: String) -> Bool {
 }
 ```
 
-### 12.4 Reductions and quantifiers: `sum`, `count`, `max`, `all`, `any`
+### 12.4 Reductions, searches and quantifiers
 
-A reduction is a contextual expression built from ordinary `for` clauses. Zero new keywords are reserved: `sum`, `count`, `max`, `all`, and `any` are reductions only when the identifier is followed (after the optional `max(...)` seed below) by a clause pattern and an `=` or `in` separator; in every other position they are ordinary names, so `var sum = 5`, a function `fn sum(n: Int) -> Int`, and a call `sum(10)` all keep their usual meaning. For `max`, a parenthesized chunk after `max` is a seed only when what follows is not a clause pattern and separator: `max (a, b) = pairs: a + b` and `max (x) = xs: x` are unseeded `max` over a parenthesized pattern, while `max(0) c = s: c` seeds from `0`. The seed is evaluated once, before the first clause's iterable.
+A reduction is a contextual expression built from ordinary `for` clauses. Its name must be followed by an optional seed and a clause pattern with `=` or `in`, or by the default iteration form in a `dispatch` with `each` (section 10). Otherwise the names remain ordinary identifiers, so `var sum = 5`, a function `fn sum(n: Int) -> Int`, and a call `sum(10)` keep their usual meaning. A parenthesized pattern followed by a separator takes precedence over a seed: `max (a, b) = pairs: a + b` and `max (x) = xs: x` are unseeded, while `max(0) c = s: c` seeds from `0`. A seed is evaluated once, before the first clause's iterable, even when it is empty.
 
 ```
-sum         clause [for clause]* [if guard] body
+sum         arithmetic-clauses [if guard] [scale] body
+product     arithmetic-clauses [if guard] [scale] body
+pack base   clause [for clause]* [if guard] [scale] body
+arithmetic-clauses = clause [for clause]* | `while` counter-clause
+scale       = (`over` | `mod`) divisor
 count       clause [for clause]* [if guard] body
-max         clause [for clause]* [if guard] body
-max(seed)   clause [for clause]* [if guard] body
+max[(seed)] clause [for clause]* [if guard] body
+min[(seed)] clause [for clause]* [if guard] body
+find[(miss)] clause [for clause]* [if guard] body
+argmax[(miss)] clause [for clause]* [if guard] body
+argmin[(miss)] clause [for clause]* [if guard] body
+streak[(reset)] clause [for clause]* [if guard] body
+chain       clause [for clause]* [if guard] body
 all         clause [for clause]* [if guard] body
 any         clause [for clause]* [if guard] body
 clause      = pattern (`=` | `in`) iterable [`by` step]
+            | (`bits` | `digits`) [`(` width `)`] name (`=` | `in`) integer
+            | `quotients` `(` divisor `)` name (`=` | `in`) integer
 body        = `{` statements `}` | `:` tail-statements (one line)
 ```
 
 Each clause is exactly a `for` header (section 12): the pattern is an identifier, an `i, x` index/element pair, or a parenthesized pattern; the iterable is any `for` iterable, evaluated once when its clause is entered (an inner clause's iterable is re-evaluated per outer iteration, as nested `for` loops), with the receiver rules of section 12 — borrowed named place, hidden owned temporary, or global snapshot, and pattern names shadowing outer variables only after the iterable is evaluated. Clauses chain as nested loops, outermost first, and each additional clause charges the same parser nesting budget as the equivalent nested `for`s (`E0204` when it is exceeded). The optional `if guard` is a `Bool` expression evaluated at the innermost clause per iteration, after that iteration's clause iterables have been entered; when it is false, neither the preceding body statements nor the tail expression run for that iteration, and iteration continues with the next innermost-clause step (inner iterables are still re-evaluated for later outer iterations).
 
-The body runs per surviving iteration. Statements before the last expression statement run first, in order, each iteration; the last expression statement is the tail value. A body with no expression statement has tail type `Unit`, which no reduction can consume: it is `E0601` for every form. `break` and `continue` target the innermost clause loop only, exactly as in nested `for`s — a user `break` in an `all`/`any` body leaves the accumulator's current value unchanged and execution continues with the next outer-clause iteration. `return` returns from the enclosing function or closure. Results, with the accumulator updated after the body statements:
+The body runs per surviving iteration, except for the first item of `chain`. Statements before the last expression statement run first, in order, each iteration; the last expression statement is the tail value. A body with no expression statement has tail type `Unit`, which no reduction can consume: it is `E0601` for every form. `break` and `continue` target the innermost clause loop only, exactly as in nested `for`s — a user `break` in an `all`/`any` body leaves the accumulator's current value unchanged and execution continues with the next outer-clause iteration. `return` returns from the enclosing function or closure. Results, with the accumulator updated after the body statements:
 
 | Form | Accumulator start | Per-iteration update | Empty iteration set |
 |---|---|---|---|
 | `sum` | `0` | checked `acc += tail` | `0` |
+| `product` | `1` | checked `acc *= tail`, including after a zero | `1` |
+| `pack base` | `0` | checked `acc = acc * base + tail` | `0` |
 | `count` | `0` | `acc += 1` when tail is true | `0` |
 | `max` | `0`, or the `(seed)` | `acc max= tail` | seed (`0` unseeded, so an all-negative set yields `0`) |
+| `min` | `0`, or the `(seed)` | `acc min= tail` | seed (`0` unseeded, so an all-positive set yields `0`) |
+| `find` | `-1`, or the `(miss)` value | first true tail returns the first clause's binding and stops | miss value |
+| `argmax`, `argmin` | `-1`, or the `(miss)` value | save the first binding at the highest or lowest `Int` score, keeping the first tie | miss value |
+| `streak` | current and longest lengths both `0` | true increments current; false sets it to `reset` (default `0`); keep the maximum | `0` |
+| `chain` | current and longest lengths both `0` | first item starts a run of one; thereafter true extends the run and false starts a new run of one; keep the maximum | `0` |
 | `all` | `true` | first false tail sets `false` and stops | `true` |
 | `any` | `false` | first true tail sets `true` and stops | `false` |
 
-`all` and `any` stop the whole reduction once the result is decided: no later iteration of any clause runs, outer clauses do not advance, and inner iterables are not evaluated again. `sum` and `max` tails must have the accumulator's integer type (`Int` unless the seed or the loop values pin another integer type; an `ArgView` element is an `Int` byte); `count`, `all`, and `any` tails must be `Bool` (`E0601` otherwise, as for a non-`Bool` seed or guard). All arithmetic is checked exactly as the spelled-out accumulator loop: an overflowing `sum` tail or accumulation traps at the reduction's line. A reduction is an ordinary expression in every expression position (binding, call argument, index, parenthesized operand), and it evaluates in `comptime` code with the same rules, except that the comptime evaluator reports its own unsupported forms with `E1302`: an indexed range or count clause, a step on a non-count/range clause (native: `E0601`), and a non-positive step (native: `E0601` when constant, a trap when runtime). Only `max` takes a seed: `sum(5) i=1..3: i` does not parse as a reduction.
+`find`, `all` and `any` stop the whole reduction once the result is decided: no later iteration of any clause runs, outer clauses do not advance, and inner iterables are not evaluated again. By default `find` saves the first binding at entry to the outer loop, before any shadowing. For `i,x=items` it saves the index `i`; for `x=items` it saves the value `x`. The first binding must be a name (`E0200` for `_` or a destructuring pattern). The selected value must be assignable to the miss value's type. For example, use `find(#items) i,x=items: x==0` for a `USize` index. A match equal to the miss value still stops the search. A user `break` alone leaves the result unchanged.
 
-A `:` body starts on the reduction head's physical line (use `{ ... }` for a multiline body) and its statements run to the end of that line or to the enclosing `}`, `)`, `]`, or `,`; following statements on the same line inside a short function belong to the tail. Inside an `all`/`any` colon tail, a top-level `?` ends the tail, so a ternary after it binds outside the quantifier: `all i=1..10: i < 10 ? 1 : 0` is `(all i=1..10: i < 10) ? 1 : 0`. In a `sum`/`count`/`max` tail the `?` belongs to the tail: `sum i=1..3: i > 1 ? i : 0` sums `0 + 2`. Parenthesize to make a tail-internal ternary explicit inside `all`/`any`. A braced-body reduction is a compound statement: it ends at its `}` with no terminator (a `;` only before another statement on the same line, section 6.2), and discarding its value follows the ordinary expression-statement rules (`E0650`).
+**Returning a computed value.** In `find i=n: test -> value`, the arrow ends the predicate and supplies the result expression. Evaluate `value` once on the first true tail, in the body's scope, before leaving the iteration. It can use preceding locals, and observes any changes made by the predicate. The arrow can also follow a braced body. For example, `find i=10: i>4 -> 20/i` returns `4` without dividing by zero. Parenthesize an inner `find` before an arrow meant for an outer `find`.
 
-The desugaring is a block with one hygienic accumulator, the nested `for` loops, the guard as an `if` dominating the whole body, the preceding statements, the update above, and the accumulator as the block tail. Synthesized names (the accumulator, clause receivers, and the containment temporary of section 12.6) contain `$`, which cannot occur in a source identifier, so they can neither capture nor be shadowed by user bindings such as `__fori` or `__forv`. Every clause desugars to the ordinary `for` of section 12 — there is no separate counted-`while` form — so receiver evaluation, snapshots, short-circuiting, and trap sites are exactly those of the spelled-out nested loops; a typed optimizer may still recognize a counted shape and prove the same bounds facts as for a hand-written scan, but it cannot change evaluation counts, snapshots, or trap sites.
+**Live searches.** `find`, `all` and `any` also accept a single mutable counter. In `all p=2 while p*p<=n: n%p!=0`, initialize the `Int` counter once, after any miss value, then test the live condition before each candidate. A continuing iteration adds one. In `find(0) k=n down 0: test`, test `k > 0` and subtract one instead. The exclusive lower bound is evaluated on every test. `inout k` in place of `k=initial` advances an existing mutable variable, leaving it at the deciding candidate or first failed test unless the body changed it. Steps use ordinary checked `+= 1` or `-= 1` after cleanup, including on `continue` and a false `if` guard. A decision, `break`, `return` or failure skips the step. These forms do not take a range, `by` or additional clauses.
+
+`pack 10 d in items: d` appends each term in traversal order. The multiplier is an `Int` literal or name read once before entering the first clause, even for empty input. On each surviving iteration, execute any body statements, multiply the accumulator by that saved value, evaluate the `Int` tail and add it. Both operations are checked. A multiplication overflow traps before the tail runs. Terms can be negative or larger than the multiplier. For example, `pack 10 i=1..4: i` gives `123` and `pack 10 i=1..4 mod 13: i` gives `6`. The direct `pack digits` and `pack bits` forms are described in section 12.
+
+`sum`, `product` and `pack` accept one optional `over d` or `mod d` before the body. On each surviving iteration the body contributes to the accumulator first. Only after the checked update succeeds, evaluate `d` once and apply `acc /= d` or `acc %= d`, with ordinary signed division and remainder rules. For example, `product i=1..=4 over i: i+1` yields `5`: each step multiplies before dividing. The intermediate product must fit even if the quotient would fit. A `mod` step keeps the sign of the dividend and does not prevent overflow in the preceding arithmetic.
+
+The divisor sees the clause bindings and any changes to outer variables made by the body. Body locals are out of scope and body cleanups have run. An empty loop, a false guard or a `continue` in the body skips both operations, including evaluation of `d`. `mod` and `over` remain ordinary identifiers outside this modifier position, including in `sum mod=n: mod`.
+
+In place of the `for` clauses, `sum` and `product` may use one counter `while` (section 12), including its optional literal stride. `sum while i=1..=n mod i: 7` starts at zero and repeatedly adds seven and takes the remainder by the current index. The counter is mutable, the condition or upper bound is live, and the counter advances after the update, a skipped guard or `continue`. The final increment is checked even at `Int.max`. A `break` in the body skips the update and increment and returns the current accumulator. In a dispatch with `each`, `product over i+1: i+2` uses the default iteration and `sum while 1..= mod i: 7` uses the default live endpoint.
+
+`argmax` and `argmin` save the first binding with the same type and scope rules as `find`. They evaluate each surviving score once and scan the entire sequence. The first score wins even at an integer limit. For example, `argmax(#items) i,x=items: x` selects the index of the first greatest `Int` element.
+
+An unseeded reduction can project its tail through a method with no arguments. `sum.square i=n: i-2` means `sum i=n: (i-2).square()`. Normal receiver, effect and lifetime rules apply. A `(` immediately following the method name starts an ordinary call, so the first clause of this form cannot start with a parenthesized pattern.
+
+An unseeded `sum`, `product`, `max` or `min` can instead take `exclusive sum` before the first clause. A private `Int` prefix starts at zero. After the body statements on each surviving iteration, the reduction consumes the old prefix, then evaluates the tail and adds it to the prefix. Both updates use checked arithmetic, including the final prefix update. The prefix persists across inner clauses. For example, `sum exclusive sum i=4: i+1` adds `0, 1, 3, 6`.
+
+With two successive `each` headers of the same extent and a named outer index, `before` and `after` in the first clause specify an ordered pair traversal. `count before:y<x` expands to `count for ..i:y<x` and `count after:x>y` to `count for i+1..:x>y` for indices `i, j`. A preceding named span supplies both ranges and strides: `sum pairs after:x*y` with `span pairs = 0..#s by 2` expands to `sum pairs for i+2.. by 2:x*y`. `before` starts at the span start and ends strictly before the outer position. `after` starts one checked stride past it and keeps the span endpoint and inclusivity. Each inner loop evaluates its bounds on entry. A span named `before` or `after` takes precedence when used alone.
+
+`streak` tracks consecutive true predicates across the filtered sequence, including across inner loop boundaries. A skipped iteration neither extends nor breaks a run. `streak(1)` can count items linked by an adjacent-pair test: a failed comparison starts a new run of one at that item. The reset is used only after a false result. Both counters are checked `Int` values.
+
+`chain` measures the longest run of items connected by a predicate. The first item passing the guard starts a run of one without evaluating any part of the body. Thereafter the predicate runs once per surviving item, across all clauses. A `continue` before the tail leaves both checked `Int` counters unchanged. For example, `chain i,x=xs: xs[i-1] < x` finds the longest strictly increasing contiguous run and never indexes before the first item. A filter skips items without changing index arithmetic: `i-1` still refers to the preceding position in `xs`, even if that position failed the filter.
+
+`bisect m=lo..hi: predicate` finds the first false position in a true prefix followed by a false suffix. It returns `hi` if all positions pass. `bisect last m=lo..hi: predicate` treats `lo` as a known true sentinel and finds the last true position strictly below `hi`. It never tests the sentinel. Both forms evaluate the `Int` endpoints once, left to right, before binding the immutable midpoint `m`. A single upper bound means `0..hi`. The separator may be `in` or `=`. `last` acts as a modifier only before another name. Neither form permits `_`, an inclusive range, a stride, a guard or additional clauses.
+
+The first form loops while `lo < hi`; the second loops while `lo + 1 < hi`. On each iteration `m = (lo + hi) >> 1` rounds down, including for negative sums. A true `Bool` body sets `lo` to `m + 1` (first false) or `m` (last true); a false body sets `hi` to `m`. The result is the current `lo`, including for an initially empty interval or a `break`. All additions are checked, including the sentinel test. A `continue` repeats the current interval after cleanup. A `return` exits the enclosing function. The probe order is defined by this loop even for a predicate with effects or one that is not monotone.
+
+```sweat
+module partitions
+
+fn main() {
+  let items = [2, 4, 4, 7, 9]
+  let first = bisect k=5: items[k] < 4
+  let root = bisect last mid in 0..82 { mid * mid <= 81 }
+  assert first == 1 && root == 9
+}
+```
+
+`sum`, `product`, `min` and `max` use the corresponding compound assignment's type rules. `count`, `streak`, `chain`, `find`, `all` and `any` tails and all guards must be `Bool` (`E0601` otherwise). `argmin` and `argmax` require `Int` scores. All arithmetic is checked exactly as in the spelled-out accumulator loop. An overflowing update traps at the tail expression. A reduction is an ordinary expression in every expression position (binding, call argument, index, parenthesized operand), and it evaluates in `comptime` code with the same rules, except that the comptime evaluator reports its own unsupported forms with `E1302`: an indexed range or count clause, a step on a non-count/range clause (native: `E0601`), and a non-positive step (native: `E0601` when constant, a trap when runtime). `min`, `max`, `find`, `argmin`, `argmax`, `streak` and `steps` take an optional seed or fallback. `sum(5) i=1..3: i` does not parse as a reduction.
+
+A `:` body starts on the reduction head's physical line (use `{ ... }` for a multiline body) and its statements run to the end of that line or to the enclosing `}`, `)`, `]`, or `,`; following statements on the same line inside a short function belong to the tail. Inside an `all`/`any` colon tail, a top-level `?` ends the tail, so a ternary after it binds outside the quantifier: `all i=1..10: i < 10 ? 1 : 0` is `(all i=1..10: i < 10) ? 1 : 0`. In every other reduction the `?` belongs to the tail: `sum i=1..3: i > 1 ? i : 0` sums `0 + 2`. Parenthesize to make a tail-internal ternary explicit inside `all`/`any`. A braced-body reduction is a compound statement: it ends at its `}` with no terminator (a `;` only before another statement on the same line, section 6.2), and discarding its value follows the ordinary expression-statement rules (`E0650`).
+
+The desugaring is a block with hygienic locals, the nested `for` loops or single counter `while`, the guard as an `if` dominating the whole body, the preceding statements, the update above, any scale, and the accumulator as the block tail. Synthesized names (the accumulator, clause receivers, and the containment temporary of section 12.6) contain `$`, which cannot occur in a source identifier, so they can neither capture nor be shadowed by user bindings such as `__fori` or `__forv`. Every `for` clause desugars to the ordinary `for` of section 12, so receiver evaluation, snapshots, short-circuiting, and trap sites are exactly those of the spelled-out nested loops. A typed optimizer may still recognize a counted shape and prove the same bounds facts as for a hand-written scan, but it cannot change evaluation counts, snapshots, or trap sites.
 
 ```sweat
 module reductions115
@@ -2211,7 +2508,7 @@ Reuse is an optimization. The observable rule is the value semantics in section 
 
 **Borrowed trait views.** A conversion such as `let d: dyn Read = ref item` registers a shared borrow of `item` at the conversion. For a direct call argument, the borrow forms after operand evaluation as described below. The owner must outlive the destination and cannot be moved or exclusively borrowed while the view is live. A local aggregate can be constructed with a view and a local list can receive one via `push` within that lifetime. Assignment and `std.mem.replace` of a borrowed view require a whole variable declared in the current scope. A field, tuple slot, list element, global or `inout` parameter is an invalid destination (`E1042`).
 
-A view of a local or parameter cannot escape by return, storage in an older scope, capture or continuation (`E1042`). Passing a borrowed `dyn` object to `spawn` gives `E1203`. A view of a static object can outlive the call. A synchronous call can borrow a temporary through the call. For a stored view, the compiler can materialize a temporary only if the temporary's type is recursively plain `Copy`. Bind a managed temporary to a local owner first.
+A view of a local or parameter cannot escape by return, storage in an older scope, capture or continuation (`E1042`). Passing a borrowed `dyn` object to `spawn` gives `E1203`. A view of a static object can outlive the call. A synchronous call can borrow a temporary through the call. This includes a direct `dyn` argument such as `read(open()?)` or `read(ref open()?)`: the successful `Result` or `Option` payload stays alive through `read`, and a later argument that exits early still releases that payload. For a stored view, the compiler can materialize a temporary only if the temporary's type is recursively plain `Copy`. Bind a managed temporary to a local owner first.
 
 `inout` is not a general expression prefix. It appears in exactly two places: immediately before an argument place, and inside `(inout place)` so a method can be called on that place.
 

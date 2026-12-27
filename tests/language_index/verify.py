@@ -13,10 +13,10 @@ Example:
       --compiler /path/to/bin/sweat \
       --archive /path/to/canonical.swt
 
-Checks: interface and blank release metadata, attribution, exact canonical
+Checks: interface and release pins, attribution, exact canonical
 source bytes (always by length/SHA-256 and byte-for-byte when --archive is
 given), 96-kernel/driver structure and rule counts, fmt --check,
-check --forbid-unsafe, adapter.build(), original and rewritten synthetic trees,
+check --forbid-unsafe, adapter.build(), original, rewritten and dispatch trees,
 both official correctness passes (33,940 answers), a separate zero-allocation
 replay of the same inputs with a positive control, and a differential edge
 suite against the unmodified upstream catalogue/sweat.py baseline (5,675
@@ -45,12 +45,14 @@ import time
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ADAPTER_PATH = HERE / "sweat.py"
-EXPECTED_BYTES = 8565
-EXPECTED_SHA256 = "e5ec912d9fc466becec44a352af43e1ae10869031eee55cc34e17f9e5ec1f7e2"
-BASELINE_SHA256 = "45a0291edcc515165ff515759d5dd40a26db21023f0149afae26fe6166ba6778"
-# Cross-checked with the published Sweat 1.1.2 executable as well as a
+EDITION = 16
+EXPECTED_BYTES = 6340
+EXPECTED_SHA256 = "fefa27da8c9a34e462b281cbf1c0331f1562b1fdb55127b8ec2e929a77872937"
+BASELINE_SHA256 = "e5ec912d9fc466becec44a352af43e1ae10869031eee55cc34e17f9e5ec1f7e2"
+BASELINE_BINARY = "ed4afc5f6a8dd3a4fba5aef1dfb70186ae4784a156c1955b2779c6933ffd3847"
+# Cross-checked with the published Sweat 1.2.7 executable as well as a
 # recompilation. A compiler regression could otherwise affect both builds.
-EDGE_SHA256 = "af485096f4c3bbd6a9e063a3b3fc3926ead25561c879077cdea28bed910fd645"
+EDGE_SHA256 = "626c2df1e0618e26295aa97903488c4816732b80478deff7c6ce043718208afe"
 # emit.body reads the first 48 trees from field/programs/*/main.c.
 FIELD_SHA256 = "46beb68dfa94b02dba06d51626636e87516df33c8e5e4343e99160f9a2d52552"
 # Pin the tree translator, oracle and extra cases even when running without
@@ -60,11 +62,11 @@ UPSTREAM = {
     "cases.py": "f50200fe0d8c241ae38ef1dc726022cdfe6d75ce168bbcdcd7383103139dda46",
     "programs.py": "7c61e226e1259877575b1133b7e3045bc755e282d66497ee5d8080d1250330c0",
     "emit.py": "523ad60e6d3c7e8d93f735fb0790fc0341a2939d7309c2e331c894a914fe58f1",
-    "run.py": "2e17f7add2d7d2b4df507dbe9224aed5b934b2fda8d4fe8f8deb16ae5a0c3755",
+    "run.py": "f1902bc36d648e7b0c27ec5210d29238787e7e82f3b60d65c87b3b34628e09d6",
     "correctness.py": "1869017daa2df88e70d392dc8b5dc39b1add45d2c9876d658865e03b5ecdce7b",
-    "catalogue/__init__.py": "47470b67c5cb227d9f7622ebd8e8642c5316134e72911689c12b695c8bdc5c9d",
-    "catalogue/check.py": "d4df739b82033f74af92edd6a4ec2fe306d3adb622ca8c104113ea07db0540c6",
-    "catalogue/sweat.py": "9da7622fc9ef3f03a8f672895cfb9465f9813b8716764c3726e9b592fd7acf6e",
+    "catalogue/__init__.py": "2b04d502dec7bfe40cb4fdb9dceedeeed964940798ed6dfbfb74aaa24286d7fb",
+    "catalogue/check.py": "ec58dbd5e166b5e433a1dbd3be701cfc5c44c7c703b94059db7f2ab36f6b7acc",
+    "catalogue/sweat.py": "b01213d3bbf061ed6fd656867f4f8874cfc6fbd674948766eab434667994cb63",
 }
 # Each digest covers task order, actual input strings and exact expected output.
 BATCHES = (
@@ -214,7 +216,7 @@ def load_adapter(index):
     field = {p.parent.name: digest(p.read_bytes())
              for p in (matched.parent / "field/programs").glob("*/main.c")}
     if digest(json.dumps(field, sort_keys=True).encode()) != FIELD_SHA256:
-        fail("field program names or contents differ from Edition 10")
+        fail(f"field program names or contents differ from Edition {EDITION}")
     if str(index) not in sys.path:
         sys.path.insert(0, str(index))
     from evaluation.matched import catalogue
@@ -261,20 +263,74 @@ def read_reference(path):
 
 
 def parse_reference(text):
-    lines = text.splitlines()
-    header = "\n".join(lines[:4])
-    kernels = {}
-    for line in lines:
-        match = re.match(r"^q(\d+) ", line)
-        if match:
-            kernels[int(match.group(1))] = line
-    if list(kernels) != list(range(OFFICIAL_TASKS)):
-        fail(f"reference kernel count {len(kernels)}")
+    """Recover the full measured lines and the backtrace map from the source."""
+    from evaluation.matched.cases import NUMERIC, TASKS
+
     marker = "fn main() io fails IoError -> Unit {"
-    if marker not in text:
+    if text.count(marker) != 1:
         fail("reference driver marker missing")
-    driver = text[text.index(marker):].rstrip("\n")
-    return header, kernels, driver
+    prefix, driver = text.split(marker)
+    lines = prefix.splitlines()
+    tasks = list(TASKS)
+    header = "\n".join(lines[:4])
+    kernels, frames = {}, {}
+    signatures = {"dispatch run_num(selector, n) -> v {": "run_num",
+                  "dispatch run_txt(selector, s: ArgView) -> v {": "run_txt"}
+    owner = group = None
+    seen = []
+    for lineno, line in enumerate(lines[4:], 5):
+        if owner is None:
+            if not line:
+                continue
+            if not seen and re.fullmatch(r"const MOD\d*: Int = [1-9]\d{3,}", line):
+                continue
+            if line not in signatures or signatures[line] in seen:
+                fail(f"unexpected dispatch declaration at {lineno}")
+            owner = signatures[line]
+            seen.append(owner)
+            started = fallback = False
+            continue
+        if group is not None:
+            if line == "  }":
+                if group != end + 1:
+                    fail(f"short arm range at {lineno}")
+                group = None
+                continue
+            if not re.fullmatch(r"    \S.*", line) or group > end:
+                fail(f"invalid ranged arm at {lineno}")
+            key, arm = group, line[4:]
+            group += 1
+        elif fallback:
+            if line != "}":
+                fail(f"expected dispatch end at {lineno}")
+            owner = None
+            continue
+        elif not started and re.fullmatch(r"  digits of [a-zA-Z_]\w*", line):
+            continue
+        elif not started and line.startswith(("  var ", "  each ", "  view ", "  span ")):
+            continue
+        elif line == "  _ 0":
+            fallback = True
+            continue
+        elif match := re.fullmatch(r"  (\d+)\.\.=(\d+) \{", line):
+            group, end = map(int, match.groups())
+            if group >= end or end >= OFFICIAL_TASKS:
+                fail(f"invalid arm range at {lineno}")
+            started = True
+            continue
+        elif match := re.fullmatch(r"  (\d+) \S.*", line):
+            key, arm = int(match[1]), line[2:]
+        else:
+            fail(f"unexpected line in {owner} at {lineno}")
+        started = True
+        if (key in kernels or key >= len(tasks)
+                or (tasks[key] in NUMERIC) != (owner == "run_num")):
+            fail(f"invalid or duplicate {owner} key {key} at {lineno}")
+        kernels[key] = arm
+        frames[owner.encode(), lineno] = f"q{key}".encode()
+    if owner or seen != list(signatures.values()) or set(kernels) != set(range(OFFICIAL_TASKS)):
+        fail(f"incomplete dispatch: {len(kernels)} kernels")
+    return header, kernels, (marker + driver).rstrip("\n"), frames
 
 
 WORK_DIRS = {"HOME": "home", "TMPDIR": "tmp", "XDG_CACHE_HOME": "cache",
@@ -364,12 +420,13 @@ def verify_interface_and_source(adapter, archive, compiler):
     text = OFFICIAL_TASKS - numeric
     if (numeric, text) != (22, 74):
         fail(f"unexpected numeric/text split {numeric}/{text}")
+    header, ref_kernels, ref_driver, _ = parse_reference(source)
+    if header != adapter.HEAD or ref_driver != adapter.driver():
+        fail("source header or driver differs from the adapter")
     for index, task in enumerate(TASKS):
         kernel = kernels[task]
-        param = "n" if task in NUMERIC else "s"
-        if not (kernel.startswith(f"q{index} {param} =")
-                or kernel.startswith(f"q{index} {param}->")):
-            fail(f"kernel q{index} {task} has wrong prefix")
+        if kernel != ref_kernels[index]:
+            fail(f"kernel q{index} {task} must account for the entire arm")
         if source.count(kernel) != 1:
             fail(f"kernel q{index} {task} must appear exactly once")
 
@@ -377,15 +434,6 @@ def verify_interface_and_source(adapter, archive, compiler):
         reference = read_reference(archive)
         if data != reference:
             fail("generated suite.swt differs from reference archive bytes")
-        reference_text = reference.decode()
-        header, ref_kernels, ref_driver = parse_reference(reference_text)
-        if not source.startswith(header + "\n\n"):
-            fail("generated header differs from reference")
-        for index, task in enumerate(TASKS):
-            if kernels[task] != ref_kernels[index]:
-                fail(f"kernel q{index} {task} differs from reference")
-        if adapter.driver() != ref_driver:
-            fail("driver differs from reference")
         print(f"reference archive: exact bytes and all 96 kernels match ({archive})", flush=True)
 
     for token in ("use std.env (arg_count, arg_view, ArgView)",
@@ -397,23 +445,72 @@ def verify_interface_and_source(adapter, archive, compiler):
             fail(f"forbidden token in emitted source: {token}")
 
     kernel_texts = list(kernels.values())
+    for name, number in re.findall(r"^const (MOD\d*): Int = (\d+)$", source, re.MULTILINE):
+        uses = sum(bool(re.search(rf"(?:%=?|\bmod ){name}\b", k)) for k in kernel_texts)
+        if uses < 3 or int(number) > (1 << 63) - 1:
+            fail(f"invalid shared modulus {name}={number} in {uses} arms")
+    # Expand checked places independently for the table-use counts. The
+    # scored strings above always remain the original complete arm lines.
+    places = dict(re.findall(r"^  view (\w+) = (table\[\w+\])$", source, re.MULTILINE))
+    expanded = [re.sub(r"\b\w+\b", lambda m: places.get(m[0], m[0]), k) for k in kernel_texts]
+    for kind, alias in re.findall(r"^  (view|span) (\w+) = ", source, re.MULTILINE):
+        mentions = sum(bool(re.search(rf"\b{alias}\b", k)) for k in (kernel_texts if alias in places else expanded))
+        if mentions < 3:
+            fail(f"{kind} {alias} used by only {mentions} kernels")
     for kernel in kernel_texts:
         if re.search(r"\b(?:vn|vs|vtable|vlength)\b", kernel):
             fail(f"legacy v-prefixed token in kernel: {kernel[:80]}")
     counts = {
-        "for": sum(k.count("for ") for k in kernel_texts),
-        "while": sum(k.count("while ") for k in kernel_texts),
+        "for": sum(len(re.findall(r"\bfor\b", k)) for k in kernel_texts),
+        "while": sum(len(re.findall(r"\bwhile\b", k)) for k in kernel_texts),
+        "counter loops": sum(len(re.findall(r"\bwhile(?:[:{]| (?:\w+=(?!=)|\d+\.\.))", k))
+                             for k in kernel_texts),
+        "find": sum(k.count("find") for k in kernel_texts),
+        "chain": sum(k.count("chain") for k in kernel_texts),
+        "steps": sum(len(re.findall(r"\bsteps(?:\(-?\d+\))?(?: (?:\w+|\.\.))? while\b", k)) for k in kernel_texts),
+        "projected hits": sum("find" in k and " -> " in k for k in kernel_texts),
+        "descending searches": sum(" down " in k for k in kernel_texts),
+        "window positions": sum(len(re.findall(r"\bat (?:\d+:|\w+=)", k)) for k in kernel_texts),
+        "scaled products": sum("product " in k and (" over " in k or " mod " in k) for k in kernel_texts),
+        "scaled sums": sum("sum " in k and (" over " in k or " mod " in k) for k in kernel_texts),
+        "packed scans": sum(bool(re.search(r"\bpack \d+ mod ", k)) for k in kernel_texts),
+        "bisect": sum(len(re.findall(r"\bbisect (?:last )?\w+=", k)) for k in kernel_texts),
+        "digit clauses": sum(len(re.findall(r"\b(?:for|sum|pack) (?:bits|digits|quotients)\b", k))
+                             for k in kernel_texts),
+        "division counts": sum(len(re.findall(r"\bsteps(?:\(-?\d+\))?(?: exact)? divisions\(", k))
+                               for k in kernel_texts),
+        "digit defaults": source.count("  digits of "),
+        "squares": sum(k.count(".square") for k in kernel_texts),
+        "method reductions": sum(len(re.findall(r"\b(?:sum|product|max|min)\.(?:square|abs)\b", k))
+                                 for k in kernel_texts),
+        "relative pairs": sum(len(re.findall(r"\b(?:before|after):", k)) for k in kernel_texts),
+        "exclusive prefixes": sum(" exclusive sum" in k for k in kernel_texts),
+        "arg extrema": sum(len(re.findall(r"\barg(?:min|max)\b", k)) for k in kernel_texts),
+        "numeric predicates": sum(len(re.findall(r"\bflag ", k)) for k in kernel_texts),
+        "divisibility tests": sum(k.count(" divides ") for k in kernel_texts),
+        "exact updates": sum(k.count(" exactly") for k in kernel_texts),
+        "views": source.count("  view "),
+        "windows": source.count("  each "),
+        "spans": source.count("  span "),
         "zero locals": sum(k.count("var ") for k in kernel_texts),
-        "var table[257]": sum(k.count("var table[257]") for k in kernel_texts),
+        "shared tables": source.count("var table[257]"),
+        "arms with table": sum("table[" in k for k in expanded),
         "else if": sum(k.count("else if") for k in kernel_texts),
         "postfix updates": sum(len(re.findall(r"(?:\+\+|--)", k)) for k in kernel_texts),
-        "table updates": sum(len(re.findall(r"table\[[^]]*\]\+\+", k)) for k in kernel_texts),
+        "table updates": sum(len(re.findall(r"table\[[^]]*\]\+\+", k)) for k in expanded),
         "remainder assignments": sum(k.count("%=") for k in kernel_texts),
     }
     expected_counts = {
-        "for": 52, "while": 28,
-        "zero locals": 43, "var table[257]": 12, "else if": 1,
-        "postfix updates": 46, "table updates": 4, "remainder assignments": 1,
+        "for": 39, "while": 19, "find": 5, "chain": 3, "views": 11, "spans": 3, "squares": 4,
+        "method reductions": 4, "relative pairs": 3, "exclusive prefixes": 1, "arg extrema": 1,
+        "numeric predicates": 5, "divisibility tests": 4, "exact updates": 2,
+        "scaled products": 3, "scaled sums": 1, "packed scans": 2,
+        "projected hits": 1, "descending searches": 1, "window positions": 3,
+        "windows": 3,
+        "digit clauses": 5, "division counts": 2, "digit defaults": 1,
+        "counter loops": 5, "zero locals": 15, "steps": 3, "bisect": 2,
+        "shared tables": 2, "arms with table": 12, "else if": 1,
+        "postfix updates": 31, "table updates": 4, "remainder assignments": 9,
     }
     if counts != expected_counts:
         fail(f"structural counts {counts}, expected {expected_counts}")
@@ -473,8 +570,10 @@ def build_new(adapter, compiler, work, env):
     source = folder / "suite.swt"
     require_file(source, EXPECTED_SHA256)
     run_checked([compiler, "fmt", "--check", "--no-cache", source], folder, env, 60, "fmt --check")
-    run_checked([compiler, "check", source, "--forbid-unsafe", "--no-cache", "--human"],
-                folder, env, 60, "check --forbid-unsafe")
+    checked = run_checked([compiler, "check", source, "--forbid-unsafe", "--no-cache", "--human"],
+                          folder, env, 60, "check --forbid-unsafe")
+    if checked.stderr or "warning[" in checked.stdout:
+        fail(f"diagnostics in generated source: {checked.stdout}{checked.stderr}")
     print("fmt --check and check --forbid-unsafe: ok", flush=True)
     with private_environment(env):
         built = adapter.build(folder, tools)
@@ -514,7 +613,7 @@ def build_baseline(compiler, work, env):
 
 
 def verify_generic_probes(adapter, compiler, work, env):
-    """Run both forms of synthetic trees against independent expected results."""
+    """Run all three forms of synthetic trees against independent answers."""
     bounds, overflow = "index out of bounds", "integer overflow"
     byte_bounds = "ArgView.byte_at out of bounds"
     table = "table = [0] * 257\n"
@@ -524,10 +623,83 @@ def verify_generic_probes(adapter, compiler, work, env):
         ("if n > 0:\n    x = i\ni = 0\nwhile i < n:\n    i += 1\nreturn x", {0: 0, 3: 0}),
         ("return -9223372036854775808", {0: INT_MIN}),
         ("if n == -9223372036854775808:\n    return 1\nreturn 0", {0: 0, INT_MIN: 1}),
+        ("if n == 0 or 16 // n > 1:\n    return 1\nreturn 0",
+         {INT_MIN: 0, -1: 0, 0: 1, 8: 1, 9: 0, INT_MAX: 0}),
+        ("if n > 0 and n+1 > 4:\n    return 1\nreturn 0",
+         {INT_MIN: 0, 0: 0, 3: 0, 4: 1, INT_MAX: overflow}),
+        ("if len(s) == 0:\n    return 0\ni = 0\nwhile i < len(s):\n"
+         "    if s[i] == 64 or s[i+1] < 65:\n        return 0\n    i += 1\nreturn 1",
+         {"": 0, "@": 0, "B@": 0, "A": byte_bounds, "AAA": byte_bounds}),
         ("x = -9223372036854775808\nreturn x", {0: INT_MIN}),
         ("y = n\ny += 1\nreturn (y + 1) * 2", {4: 12, INT_MAX: overflow}),
         ("i = 0\nwhile i < n:\n    x = i + 1\n    i += 1\nreturn x", {-1: 0, 0: 0, 4: 4}),
         ("x = 3\nx = x % 2\nreturn x", {0: 1}),
+        ("x = n\nx = (x * (n + 2) + x) % 17\nreturn x",
+         {-5: 10, -1: -2, 0: 0, 3: 1, INT_MAX: overflow}),
+        ("x = n\nx = (x * 2) // (n - 7)\nreturn x",
+         {INT_MIN: overflow, -4: 0, 6: -12, 7: "division by zero", 9: 9, INT_MAX: overflow}),
+        ("acc = 1\nk = 0\nwhile k < n:\n    acc = acc * (k+2) // (k+1)\n    k += 1\nreturn acc",
+         {INT_MIN: 1, 0: 1, 1: 2, 4: 5, 28: 29}),
+        ("acc = 1\nk = 0\nwhile k < 2:\n    acc = acc * n // (1-k)\n    k += 1\nreturn acc",
+         {INT_MIN: overflow, -3: "division by zero", 0: "division by zero", INT_MAX: overflow}),
+        ("acc = 0\nk = n\nwhile k <= n:\n    acc = (acc + k) % 5\n    k += 1\nreturn acc",
+         {INT_MIN: -3, -12: -2, 0: 0, 7: 2, INT_MAX: overflow}),
+        ("k = 1\nacc = 0\nwhile k <= n:\n    acc = (acc + 3) % k\n    k += 2\nreturn acc",
+         {-1: 0, 1: 0, 2: 0, 4: 0, 5: 3, 7: 6}),
+        (table + "x = n\nx = (x * 2 + table[n]) % 101\nreturn x",
+         {INT_MIN: overflow, -1: bounds, 200: 97, 257: bounds, INT_MAX: overflow}),
+        (table + "table[3] = n\ntable[3] = (table[3] * 2 + table[3]) % 17\nreturn table[3]",
+         {INT_MIN: overflow, -12: -2, 0: 0, 5: 15, 6: 1, INT_MAX: overflow}),
+        (table + "table[n] = (table[n] + 1) % n\nreturn table[n]",
+         {-1: bounds, 0: "division by zero", 1: 0, 44: 1, 256: 1, 257: bounds}),
+        # Packed scans keep the signed remainder and check the multiply
+        # before a potentially trapping contribution.
+        ("h = 0\ni = 0\nwhile i < len(s):\n    h = (h*17+(s[i]-65))%13\n"
+         "    i += 1\nreturn h", {"": 0, "BA": 4, "AZ": 12, "@A": -4}),
+        ("h = 0\ni = 0\nwhile i < len(s):\n    h = (h*9223372036854775807+9//(s[i]-66))%13\n"
+         "    i += 1\nreturn h", {"": 0, "A": -9, "B": "division by zero", "AB": overflow}),
+        # Stable first ties, including the untested zero fallback when
+        # there are no scores, and the first out-of-range table score.
+        (table + "table[1] = 3\ntable[2] = 3\nbest = 0\ni = 1\nwhile i < n:\n"
+         "    if table[i] > table[best]:\n        best = i\n    i += 1\nreturn best",
+         {-1: 0, 0: 0, 1: 0, 2: 1, 3: 1, 257: 1, 258: bounds}),
+        ("best = 0\ni = 1\nwhile i < len(s):\n    if s[best] > s[i]:\n"
+         "        best = i\n    i += 1\nreturn best",
+         {"": 0, "a": 0, "bbbb": 0, "zaab": 1, "baZ": 2}),
+        # Even the last term of an exclusive scan must be checked.
+        ("v = 0\np = 0\ni = 0\nwhile i < 2:\n    v += p\n    p += n\n    i += 1\nreturn v",
+         {INT_MIN: overflow, -8: -8, 0: 0, 12: 12, INT_MAX: overflow}),
+        ("v = 0\np = 0\ni = 0\nwhile i < n:\n    v += p\n    p += 7 // (i-1)\n"
+         "    i += 1\nreturn v", {-3: 0, 0: 0, 1: 0, 2: "division by zero"}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    j = i+1\n    while j < len(s):\n"
+         "        v += s[i] - s[j]\n        j += 1\n    i += 1\nreturn v",
+         {"": 0, "x": 0, "abc": -4, "cba": 4, "bba": 2}),
+        ("t = n\nv = 0\nwhile t > 0:\n    v += t % 2\n    t //= 2\nreturn v",
+         {INT_MIN: 0, -1: 0, 0: 0, 5: 2, INT_MAX: 63}),
+        ("t = n\nv = 3\nwhile t > 0:\n    v += t % 10\n    t //= 10\nreturn v",
+         {-10: 3, 0: 3, 507: 15, INT_MAX: 91}),
+        ("t = n\nv = 0\ni = 0\nwhile i < 3:\n    v = 10*v+t%10\n    t //= 10\n    i += 1\nreturn v",
+         {INT_MIN: -808, -1357: -753, 0: 0, 20: 20, 8: 800, INT_MAX: 708}),
+        ("x = n\nv = 0\nwhile x > 0:\n    if x % 2 == 1:\n        return v\n"
+         "    v += 1\n    x //= 2\nreturn v", {-1: 0, 0: 0, 16: 4, 11: 0}),
+        ("x = n\nv = 0\nwhile x > 0:\n    v = v * 10 + x % 10\n    x //= 10\nreturn v",
+         {-3: 0, 18: 81, 120: 21, 1000000000000000039: overflow}),
+        ("x = n\nv = 0\nwhile x > 0:\n    x //= 3\n    v += x\nreturn v",
+         {INT_MIN: 0, -1: 0, 0: 0, 2: 0, 3: 1, 28: 13, 81: 40}),
+        ("x = n\nv = 1\nwhile x > 6:\n    x //= 7\n    v += 1\nreturn v",
+         {INT_MIN: 1, 0: 1, 6: 1, 7: 2, 48: 2, 49: 3, 343: 4}),
+        ("x = n\nif x == 0:\n    return 0\nwhile x % 2 == 0:\n    x //= 2\nreturn x",
+         {INT_MIN: -1, -72: -9, 0: 0, 1: 1, 9: 9, 64: 1, INT_MAX: INT_MAX}),
+        ("x = 72\nwhile x % n == 0:\n    x //= n\nreturn x",
+         {INT_MIN: 72, -2: -9, 0: "division by zero", 3: 8, 6: 2, 9: 8, INT_MAX: 72}),
+        ("x = -9223372036854775808\nif x % n == 0:\n    return 1\nreturn 0",
+         {INT_MIN: 1, -1: overflow, 0: "division by zero", 1: 1, 3: 0, INT_MAX: 0}),
+        ("x = n\nv = 0\nwhile x % 3 == 0:\n    v += 1\n    x //= 3\nreturn v",
+         {INT_MIN: 0, -81: 4, -15: 1, 1: 0, 24: 1, 243: 5}),
+        ("x = n\nv = 9223372036854775807\nwhile x % 5 == 0:\n    v += 1\n    x //= 5\nreturn v",
+         {-5: overflow, 0: overflow, 1: INT_MAX, 10: overflow}),
+        ("x = n\nv = 0\ni = 0\nwhile i < 5:\n    v = v*2+x%2\n    x //= 2\n    i += 1\nreturn v",
+         {INT_MIN: 0, -7: -28, 0: 0, 3: 24, 35: 24, INT_MAX: 31}),
         ("x = 0\nif n > 0:\n    x += 1\nelse:\n    x -= 1\nreturn x", {1: 1, 0: -1}),
         ("if n > 0:\n    return 1\n    x = 2\nreturn 0", {2: 1, 0: 0}),
         ("return 1\nreturn 0", {0: 1}),
@@ -539,7 +711,57 @@ def verify_generic_probes(adapter, compiler, work, env):
         (table + "return table[-9223372036854775808]", {0: bounds}),
         (table + "table[n] = table[n] + 1\nreturn table[n]", {256: 1, 257: bounds}),
         ("i = n\nwhile i <= n:\n    i += 1\nreturn 0", {0: 0, INT_MAX: overflow}),
+        ("cursor = n\nwhile cursor <= n:\n    cursor += 1\nreturn cursor",
+         {INT_MIN: INT_MIN+1, -5: -4, INT_MAX-1: INT_MAX, INT_MAX: overflow}),
+        ("index = 0\nr = n\nwhile index < r:\n    r -= index\n    index += 1\nreturn index",
+         {-3: 0, 0: 0, 1: 1, 5: 3, 10: 4}),
+        ("k = n - 1\nwhile k > 0:\n    if 12 // k == 2:\n        return k\n"
+         "    k -= 1\nreturn 0", {INT_MIN: overflow, -3: 0, 0: 0, 4: 0, 6: 5, 7: 6, 9: 6}),
+        ("if n < 3:\n    return 0\np = 3\nwhile p * p <= n:\n    if n % p == 0:\n"
+         "        return 0\n    p += 1\nreturn 1", {-3: 0, 2: 0, 3: 1, 9: 0, 29: 1, 35: 0}),
+        ("p = n\nwhile p <= n:\n    if p == 1:\n        return 1\n    p += 1\nreturn 0",
+         {INT_MIN: 0, 0: 0, 1: 1, 2: 0, INT_MAX: overflow}),
+        ("i = 0\nwhile i < len(s):\n    if s[i] == 65:\n        return 9 // i\n"
+         "    i += 1\nreturn -1", {"": -1, "A": "division by zero", "BA": 9, "BC": -1, "BBA": 4}),
+        ("i = 0\nwhile s[i] == 65:\n    i += 1\nreturn i",
+         {"": byte_bounds, "B": 0, "AA": byte_bounds, "AAB": 2}),
+        ("if len(s) < 3:\n    return 0\nreturn s[2] + s[1] - s[0]",
+         {"": 0, "AB": 0, "ABC": 68, "DCBA": 65}),
+        ("return s[0] + s[1] - s[2]", {"": byte_bounds, "AB": byte_bounds, "ABC": 64}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    j = len(s) - i - 1\n"
+         "    v += s[j] - s[j+1]\n    i += 1\nreturn v",
+         {"": 0, "A": byte_bounds, "ABCD": byte_bounds}),
+        ("lower = 0\nupper = n + 1\nwhile lower + 1 < upper:\n"
+         "    probe = (lower + upper) // 2\n    if probe * probe <= n:\n"
+         "        lower = probe\n    else:\n        upper = probe\nreturn lower",
+         {INT_MIN: 0, -1: 0, 0: 0, 1: 1, 48: 6, 49: 7, INT_MAX-1: overflow, INT_MAX: overflow}),
+        ("left = 1\nright = n\nwhile left < right:\n"
+         "    pivot = (left + right) // 2\n    if pivot < 4:\n"
+         "        left = pivot + 1\n    else:\n        right = pivot\nreturn left",
+         {-5: 1, 1: 1, 2: 2, 4: 4, 12: 4, INT_MAX: overflow}),
+        ("start = 0\nend = len(s)\nwhile start < end:\n"
+         "    point = (start + end) // 2\n    if s[point] < 55 and 3 // (point - 2) > 0:\n"
+         "        start = point + 1\n    else:\n        end = point\nreturn start",
+         {"": 0, "abc": 0, "abcde": 0, "12345": "division by zero", "123456": 6}),
+        ("x = n\nv = 1\nwhile x > 0:\n    x //= 3\n    v += 1\nreturn v",
+         {-1: 1, 0: 1, 1: 2, 8: 3, 9: 4}),
+        ("x = n\nv = 9223372036854775807\nwhile x > 0:\n    x //= 2\n    v += 1\nreturn v",
+         {-1: INT_MAX, 1: overflow}),
+        ("x = n\nv = 9223372036854775807\nwhile x > 0:\n    v += 1\n    x //= n-1\nreturn v",
+         {0: INT_MAX, 1: overflow}),
         ("i = n\nwhile i <= n:\n    return i\n    i += 1\nreturn 0", {0: 0, INT_MAX: INT_MAX}),
+        ("i = n\nv = 0\nwhile i <= n:\n    v += 1\n    i += 2\nreturn v",
+         {INT_MIN: 1, INT_MAX-2: 1, INT_MAX-1: overflow, INT_MAX: overflow}),
+        ("m = n\ni = 2\nv = 0\nwhile i <= m:\n    m -= 2\n    v += i\n    i += 1\nreturn v",
+         {-2: 0, 2: 2, 5: 5, 12: 14}),
+        ("i = n\nv = 0\nwhile i <= n:\n    if i > 0:\n        v += 1\n"
+         "        i += 3\n    else:\n        i += 1\nreturn v",
+         {0: 0, 1: 1, INT_MAX-3: 1, INT_MAX-2: overflow, INT_MAX-1: overflow}),
+        ("i = 0\nv = 0\nwhile i < len(s):\n    if s[i] == 37:\n        i += 2\n"
+         "    v += s[i]\n    i += 1\nreturn v",
+         {"": 0, "%": byte_bounds, "%1": byte_bounds, "%1A": 65, "B%1C": 133}),
+        ("i = 0\nv = 0\nwhile i < len(s):\n    if s[i] == 37:\n        i = len(s) - 1\n"
+         "    v += s[i]\n    i += 1\nreturn v", {"": 0, "%": 37, "A%xy": 186}),
         ("v = 0\ni = 0\nwhile i <= n - 1:\n    v += i\n    i += 1\nreturn v",
          {INT_MIN: overflow, -1: 0, 0: 0, 4: 6}),
         ("i = 0\nwhile i + 1 < len(s):\n    v += s[i + 1]\n    i += 1\nreturn v",
@@ -552,6 +774,12 @@ def verify_generic_probes(adapter, compiler, work, env):
          {"": 0, "Aé": 429}),
         ("v = 0\ni = 0\nwhile i < len(s):\n    v += s[i] + i\n    i += 1\nreturn v",
          {"": 0, "Aé": 432}),
+        # Only the leading position test can guard the first comparison.
+        ("run = 0\nbest = 0\ni = 0\nwhile i < len(s):\n"
+         "    if i > 0 and s[i-1] < s[i] and 10 // (i - 3) < 0:\n"
+         "        run += 1\n    else:\n        run = 1\n"
+         "    if run > best:\n        best = run\n    i += 1\nreturn best",
+         {"": 0, "a": 1, "abc": 3, "abbA": 2, "abcd": "division by zero"}),
         # Guard shields pre-statements (SPEC 12.4): the quote toggle sits
         # outside the comma `if`, so the predicate must become the count
         # tail; under a guard the toggle would never run on a quote byte.
@@ -690,19 +918,155 @@ def verify_generic_probes(adapter, compiler, work, env):
         ("if n > 1:\n    x = n\nx = 0\nreturn x", {0: 0, 2: 0}),
         ("size = len(s)\ny = 5\nreturn y", {"AB": 5}),
         ("Y = 2\nY += n\nreturn Y", {3: 5}),
+        ("v = 0\na = 0\nreturn v", {0: 0}),
+        ("v = 0\na = 0\na += n\nreturn a + v", {1: 1}),
+        ("v = 0\nif n > 0:\n    a = 1\na = 0\nreturn a + v", {1: 0}),
+        ("a = n\nv = a\nreturn v", {-1: -1, 4: 4}),
+        ("v = 0\ni = 1\nwhile i < len(s) - 1:\n"
+         "    v += s[i - 1] + s[i] + s[i + 1]\n    i += 2\nreturn v",
+         {"": 0, "abc": 294, "abcde": 594}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    v += s[s[i]]\n    i += 1\nreturn v",
+         {"": 0, "0": byte_bounds, "\x01\x01": 2}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n"
+         "    if i == 0 or s[i - 1] != s[i]:\n        v += 1\n    i += 1\nreturn v",
+         {"": 0, "aaba": 3}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n"
+         "    if s[i] == 97 or s[i] == 98 or s[i] == 99:\n        v += 1\n"
+         "    i += 1\nreturn v", {"": 0, "dbcaab": 5, "é": 0}),
+        ("prev = 7\ni = 0\nwhile i < len(s):\n    prev += s[i]\n"
+         "    i += 1\nreturn prev", {"": 7, "ab": 202}),
+        ("i = 0\nwhile i < len(s):\n    if s[i] == 65:\n        return i\n"
+         "    i += 1\nreturn len(s)", {"": 0, "ABC": 0, "xyAz": 2, "xyz": 3}),
+        ("i = 0\nwhile i < len(s):\n    if s[i] == 65:\n        return s[i]\n"
+         "    i += 1\nreturn -1", {"": -1, "ABC": 65, "xyz": -1}),
+        ("i = 0\nwhile i < len(s):\n    if s[i] == 65:\n        return i\n"
+         "    i += 1\nreturn s[10]", {"": byte_bounds, "aA": 1, "xx": byte_bounds}),
+        ("i = 1\nwhile i < n:\n    if 10 // (2 - i) == 10:\n        return i\n"
+         "    i += 1\nreturn -1", {-1: -1, 1: -1, 17: 1}),
+        ("length = 0\nlongest = 0\ni = 0\nwhile i < len(s):\n"
+         "    if i > 0 and s[i] == s[i-1]:\n        length += 1\n    else:\n"
+         "        length = 1\n    if length > longest:\n        longest = length\n"
+         "    i += 1\nreturn longest", {"": 0, "x": 1, "xyyz": 2, "aaaabb": 4}),
+        ("v = 1\ni = 2\nwhile i < n:\n    v *= i\n    i += 1\nreturn v",
+         {-3: 1, 5: 24, 21: 2432902008176640000, 22: overflow}),
+        ("v = 9\ni = 0\nwhile i < n:\n    if 5 - i < v:\n        v = 5 - i\n"
+         "    i += 1\nreturn v", {-2: 9, 3: 3, 11: -5}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    v += (s[i] - 48) * (s[i] - 48)\n"
+         "    i += 1\nreturn v", {"": 0, "0": 0, "/42": 21}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    v += i * (s[i] - 48)\n"
+         "    i += 1\nreturn v", {"": 0, "0": 0, "134": 11}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    if i == 0 or s[i-1] != s[i]:\n"
+         "        v += s[i] - 48\n    i += 1\nreturn v", {"": 0, "112": 3, "1/1": 1}),
+        ("i = 0\nwhile i < len(s):\n    if i == 0 or s[i-3] == s[i]:\n"
+         "        return i\n    i += 1\nreturn -1", {"": -1, "A": 0, "xx": 0}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    if i == 0 or s[i-2] != s[i+2]:\n"
+         "        v += 1\n    i += 1\nreturn v", {"": 0, "A": 1, "12": byte_bounds}),
+        ("i = 2\nwhile i < len(s):\n    if s[i-2] == 65 and s[i] == 67:\n"
+         "        return i - 2\n    i += 1\nreturn -1",
+         {"": -1, "AB": -1, "ABCABC": 0, "xAzC": 1, "AAB": -1}),
+        ("i = 1\nwhile i < len(s):\n    if s[i-1] == 65 or s[i+1] == 67:\n"
+         "        return i - 1\n    i += 1\nreturn 17",
+         {"": 17, "A": 17, "AB": 0, "xxC": 0, "xy": byte_bounds}),
+        ("i = 1\nwhile i < len(s):\n    if 10 // (i - 2) == 0:\n"
+         "        return i - 1\n    i += 1\nreturn -1",
+         {"AB": -1, "ABC": "division by zero"}),
+        ("if len(s) == 0:\n    return 0\ni = 0\nwhile i < len(s):\n"
+         "    c = s[i]\n    if c < 65 or c > 90 or (i == 0 and c == 66):\n"
+         "        return 0\n    i += 1\nreturn 1",
+         {"": 0, "ABC": 1, "BCD": 0, "ab": 0, "CB": 1}),
+        ("k = 65\nwhile k < 68:\n    j = 0\n"
+         "    while j < len(s) and s[j] != k:\n        j += 1\n"
+         "    if j == len(s):\n        return 0\n    k += 1\nreturn 1",
+         {"": 0, "BCA": 1, "AB": 0, "CBaxA": 1}),
+        (table + "i = 0\nv = 0\nwhile i < len(s):\n    k = s[i] - 48\n"
+         "    table[k] += 1\n    if table[k] > v:\n        v = table[k]\n"
+         "    i += 1\nreturn v", {"": 0, "3133": 3, "0": 1, "/": bounds}),
+        (table + "i = 0\nv = 0\nwhile i < len(s):\n    v += table[s[i] - 48]\n"
+         "    table[s[i] - 48] += 2\n    i += 1\nreturn v",
+         {"": 0, "111": 6, "3131": 4, "/": bounds}),
+        (table + "i = 0\nv = 0\nwhile i < len(s):\n    if s[i] >= 48:\n"
+         "        table[s[i] - 48] += 1\n        v += table[s[i] - 48]\n    i += 1\nreturn v",
+         {"": 0, "/": 0, "131/1": 7, "111": 6}),
+        (table + "i = 0\nwhile i < len(s):\n    if table[s[i] - 48] > 0:\n"
+         "        return i\n    table[s[i] - 48] = 1\n    i += 1\nreturn -1",
+         {"": -1, "131/": 2, "10/": bounds, "123": -1}),
+        ("a = 2\nb = 3\ni = 0\nwhile i < n:\n    t = (a + b) % 17\n"
+         "    a = b\n    b = t\n    i += 1\nreturn a * 100 + b",
+         {0: 203, 1: 305, 2: 508, 3: 813, 4: 1304, 5: 400}),
+        ("a = n\nb = 1\ni = 0\nwhile i < 2:\n    t = a + b\n"
+         "    a = b\n    b = t\n    i += 1\nreturn a",
+         {0: 1, -2: -1, 2**63-1: overflow, 2**63-2: overflow}),
+        ("v = 0\ni = 0\nwhile i < 1:\n    d = n - 1\n    v += d * d\n    i += 1\nreturn v",
+         {0: 1, 1: 0, 3037000500: 3037000499**2, 3037000501: overflow, INT_MIN: overflow}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i] - 65\n    y = s[i+1] - 65\n"
+         "    v += x * x + y * y\n    i += 2\nreturn v",
+         {"": 0, "BA": 1, "BBCA": 6, "A": byte_bounds, "ABC": byte_bounds}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i] + 3037000500\n    y = s[i+1] + 1\n"
+         "    v += x * x + y * y\n    i += 2\nreturn v",
+         {"": 0, "A": byte_bounds, "AB": overflow}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    v += s[i] * s[i+1]\n    i += 2\nreturn v",
+         {"": 0, "A": byte_bounds, "AB": 4290, "AB12": 6740, "AB1": byte_bounds}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    v += s[i]\n    i += 2\nreturn v",
+         {"": 0, "A": 65, "AB": 65, "AB1": 114}),
+        ("i = 0\nwhile i < len(s):\n    if s[i] == 65 or s[i+1] == 66:\n        return i\n"
+         "    i += 2\nreturn -1", {"": -1, "A": 0, "C": byte_bounds, "CBA": 0, "CCA": 2}),
+        ("v = 0\ni = 1\nwhile i < len(s)-1:\n    v += s[i-1] + s[i+1]\n    i += 1\nreturn v",
+         {"": 0, "A": 0, "AB": 0, "ABC": 132, "ABCD": 266}),
+        ("v = 0\ni = 1\nwhile i < len(s)-1:\n    if s[i] > s[i-1]:\n        v += 1\n"
+         "    i += 1\nreturn v", {"": 0, "A": 0, "AB": 0, "ABC": 1, "ABCD": 2}),
+        ("i = 1\nwhile i < len(s)-1:\n    if s[i] > s[i+1]:\n        return i\n"
+         "    i += 1\nreturn -1", {"": -1, "A": -1, "AB": -1, "ACA": 1, "ABCA": 2}),
+        # Nested windows: the inner endpoint reads the outer position;
+        # a conditional must still shield the previous byte and both
+        # table references must use the same checked inner index.
+        ("v = 0\ni = 0\nwhile i < len(s):\n    j = 0\n    while j < i:\n"
+         "        v += s[i] + s[j]\n        j += 1\n    i += 1\nreturn v",
+         {"": 0, "A": 0, "AA": 130, "ABC": 396, "ABCD": 798}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    j = i + 1\n    while j < len(s):\n"
+         "        if s[i] < s[j]:\n            v += 1\n        j += 1\n    i += 1\nreturn v",
+         {"": 0, "ABC": 3, "ABBA": 2, "CBA": 0}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    j = 0\n    while j < i:\n"
+         "        if j == 0 or s[j-1] <= s[i]:\n            v += 1\n"
+         "        j += 1\n    i += 1\nreturn v", {"": 0, "ABC": 3, "CBA": 2, "CC": 1}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    j = 0\n    while j < i:\n"
+         "        v += s[i] - s[j-1]\n        j += 1\n    i += 1\nreturn v",
+         {"": 0, "0": 0, "AB": byte_bounds}),
+        (table + "v = 0\ni = 0\nwhile i < len(s):\n    j = 0\n    while j < i:\n"
+         "        table[j] += s[i]\n        v += table[j] + s[j]\n"
+         "        j += 1\n    i += 1\nreturn v", {"": 0, "AB": 131, "ABC": 462, "AAA": 455}),
+        ("y = 5\nv = 0\ni = 0\nwhile i < len(s):\n    j = 0\n    while j < i:\n"
+         "        v += s[i] + s[j] + y\n        j += 1\n    i += 1\nreturn v",
+         {"": 0, "AB": 136, "ABC": 411}),
+        ("v = 0\ni = 0\nwhile i < 3:\n    v += s[i]\n    i += 1\nreturn v",
+         {"": byte_bounds, "AB": byte_bounds, "ABCD": 198}),
     ]
     kernels, arms, probes = [], [], []
+    groups = {True: [], False: []}
     for src, expected in cases:
         task, arg = ("edit", "s") if isinstance(next(iter(expected)), str) else ("zeros", "n")
         nodes = ast.parse(src).body
-        for tree in (nodes, adapter.rewrite_tree(nodes, task)):
+        rewritten = adapter.rewrite_tree(nodes, task)
+        for tree in (nodes, rewritten):
             i = len(kernels)
             kernels.append(adapter.Emitter(task, tree).render(i))
             arms.append(f"    {i} {{ q{i}({arg}) }}")
             probes.extend((i, value, want) for value, want in expected.items())
+        arm = adapter.DispatchArm(task, rewritten)
+        i = len(cases) * 2 + sum(map(len, groups.values()))
+        groups[arm.numeric].append((i, arm))
+        name = "run_num" if arm.numeric else "run_txt"
+        arms.append(f"    {i} {{ {name}({i}, {arg}) }}")
+        probes.extend((i, value, want) for value, want in expected.items())
+    moduli = adapter._moduli(arm for group in groups.values() for _, arm in group)
+    declarations, lines = adapter._constants(moduli), {}
+    for numeric, entries in groups.items():
+        block, indexed = adapter.dispatch(entries, numeric, moduli)
+        declarations.append(block)
+        lines.update(indexed)
+    labels = kernels + [lines[i] for i in sorted(lines)]
     program = (
-        "module generic_probe\nuse std.env (ArgView as Arg, arg_view)\nuse std.io (println)\n\n"
-        + "\n\n".join(kernels)
+        "module generic_probe\nuse std.env (ArgView, arg_view)\nuse std.io (println)\n\n"
+        + "\n\n".join([*kernels, *declarations])
         + "\n\nfn main() io -> Unit {\n"
         "  let selector = arg_view(1usize) else { return }\n"
         "  let s = arg_view(2usize) else { return }\n"
@@ -730,8 +1094,8 @@ def verify_generic_probes(adapter, compiler, work, env):
         else:
             ok = result.returncode == 0 and not result.stderr and result.stdout == f"{want}\n"
         if not ok:
-            fail(f"{kernels[i]} input={value!r} expected={want!r} got {result}")
-    print(f"generic original/rewritten tree probes: {len(probes)} passed", flush=True)
+            fail(f"{labels[i]} input={value!r} expected={want!r} got {result}")
+    print(f"generic original/rewritten/dispatch probes: {len(probes)} passed", flush=True)
 
 
 def launch_inputs(args, env, channel):
@@ -753,15 +1117,16 @@ def verify_official(binary, folder, env, *, tool_args=(), channel="argv"):
 
     total = bad = launches = 0
     started = time.monotonic()
-    run_env = {**env, **upstream_run.ENV}
+    if env != upstream_run.ENV:
+        fail("suite environment differs from the pinned collector")
     for extra, (label, checks, size, sha) in enumerate(BATCHES):
         answers = mismatches = count = 0
         trials = list(batches(bool(extra)))
         content = [[i, task, inputs, want.decode()] for i, task, inputs, want, _ in trials]
         if len(trials) != checks or digest(json.dumps(content, separators=(",", ":")).encode()) != sha:
-            fail(f"changed Edition 10 inputs or answers: {label}")
+            fail(f"changed Edition {EDITION} inputs or answers: {label}")
         for index, task, inputs, want, timeout in trials:
-            argv, options = launch_inputs([str(index), *inputs], run_env, channel)
+            argv, options = launch_inputs([str(index), *inputs], env, channel)
             try:
                 process = subprocess.run(
                     [str(binary), *tool_args, *argv], cwd=folder, **options,
@@ -791,6 +1156,8 @@ def verify_official(binary, folder, env, *, tool_args=(), channel="argv"):
 
 def verify_heap_budget(source, compiler, work, env):
     """Check every successful launch, including argv, parsing and output."""
+    from evaluation.matched import run
+
     folder = work / "heap"
     folder.mkdir()
     entry = "fn main() io fails IoError -> Unit {"
@@ -820,7 +1187,7 @@ fn main() io fails IoError -> Unit {
     if (control.returncode != 101 or control.stdout
             or not control.stderr.startswith(b"panic: unexpected heap allocation at ")):
         fail(f"heap control did not detect a temporary: {control}")
-    launches, total = verify_official(binary, folder, env)
+    launches, total = verify_official(binary, folder, run.ENV)
     print(f"heap budget: {launches} launches, {total} answers, 0 Sweat heap allocations; "
           "allocating control detected", flush=True)
 
@@ -853,18 +1220,19 @@ def run_edge(binary, args, env, timeout=10):
         return "TIMEOUT", b"", b""
 
 
-def panic_signature(stderr):
-    # The new source is on different lines, and ArgView.index delegates to
-    # byte_at. Compare the precise failure kind and the originating kernel.
+def panic_signature(stderr, frames=None):
+    # Locate the originating kernel even when a checked access traps in
+    # byte_at. The dispatch's source line identifies the actual selected arm.
     msg = re.match(rb"panic: (.+?) at [^\n]+:\d+ in \w+\n", stderr)
-    kernel = re.search(rb"^  #\d+ (q\d+) \(", stderr, re.M)
+    kernel = re.search(rb"^  #\d+ (q\d+|run_num|run_txt) \(suite\.swt:(\d+)\)$", stderr, re.M)
     if not msg or not kernel:
         return None
-    reason = msg[1].replace(b"ArgView.byte_at ", b"String.byte_at ")
-    return reason, kernel[1]
+    key = (frames.get((kernel[1], int(kernel[2]))) if frames is not None
+           else kernel[1] if kernel[1].startswith(b"q") else None)
+    return (msg[1], key) if key is not None else None
 
 
-def same_result(new, baseline):
+def same_result(new, baseline, frames):
     rcn, outn, errn = new
     rcb, outb, errb = baseline
     if rcn != rcb or outn != outb:
@@ -873,21 +1241,22 @@ def same_result(new, baseline):
         return errn == errb == b""
     if rcn != 101:
         return False
-    signature = panic_signature(errn)
+    signature = panic_signature(errn, frames)
     return signature is not None and signature == panic_signature(errb)
 
 
-def verify_edge_differential(new_binary, baseline_binary, env):
+def verify_edge_differential(new_binary, baseline_binary, env, source):
     from evaluation.matched.cases import NUMERIC, TASKS
 
     # Keep the fingerprint independent of source paths, line numbers and
     # ASLR. A successful comparison includes exact output or the checked
     # panic reason and kernel. Record both drivers' output on buffered panics.
     observations = hashlib.sha256()
+    frames = parse_reference(source)[3]
 
-    def record(args, result):
+    def record(args, result, mapping=frames):
         status, out, err = result
-        sig = panic_signature(err) if status == 101 else None
+        sig = panic_signature(err, mapping) if status == 101 else None
         row = [args, status, out.hex(), [s.hex() for s in sig] if sig else None]
         observations.update((json.dumps(row, separators=(",", ":")) + "\n").encode())
 
@@ -903,7 +1272,7 @@ def verify_edge_differential(new_binary, baseline_binary, env):
                 timeouts += 1
             if new[0] != 0:
                 traps += 1
-            if not same_result(new, base):
+            if not same_result(new, base, frames):
                 mismatches += 1
                 if mismatches <= 20:
                     print(f"EDGE MISMATCH q{index} {task} input={value!r} "
@@ -913,7 +1282,7 @@ def verify_edge_differential(new_binary, baseline_binary, env):
         new = run_edge(new_binary, args, env)
         base = run_edge(baseline_binary, args, env)
         record(args, new)
-        if not same_result(new, base):
+        if not same_result(new, base, frames):
             driver_bad += 1
             print(f"DRIVER MISMATCH args={args!r} new={new!r} base={base!r}",
                   flush=True)
@@ -927,18 +1296,18 @@ def verify_edge_differential(new_binary, baseline_binary, env):
              f"driver_mismatches={driver_bad}")
     # A process-wide panic can discard a partially filled StackBufWriter.
     # Keep this behavior visible and separate from exact-output comparisons.
-    for task, first, last, prefix, reason in (
-            ("root", "3", str(INT_MAX), b"1\n", b"integer overflow"),
-            ("coins", "0", "257", b"0\n", b"index out of bounds"),
-            ("edit", "a", "a" * 514, b"1\n", b"index out of bounds")):
+    for task, first, last, reason in (
+            ("root", "3", str(INT_MAX), b"integer overflow"),
+            ("coins", "0", "257", b"index out of bounds"),
+            ("edit", "a", "a" * 514, b"index out of bounds")):
         index = str(list(TASKS).index(task))
         args = [index, first, last]
-        for binary, expected in ((new_binary, b""), (baseline_binary, prefix)):
+        for binary, mapping in ((new_binary, frames), (baseline_binary, None)):
             rc, out, err = run_edge(binary, args, env)
-            record(args, (rc, out, err))
-            if (rc, out, panic_signature(err)) != (101, expected, (reason, f"q{index}".encode())):
+            record(args, (rc, out, err), mapping)
+            if (rc, out, panic_signature(err, mapping)) != (101, b"", (reason, f"q{index}".encode())):
                 fail(f"unexpected buffered panic for {task}: {binary} {rc} {out!r} {err!r}")
-    print("multi-input panics: 3 matching traps; only baseline flushed the earlier line")
+    print("multi-input panics: 3 matching traps and identical buffered output")
     if observations.hexdigest() != EDGE_SHA256:
         fail(f"changed edge inputs or results: {observations.hexdigest()}")
     return dict(cases=cases, traps=traps, driver_cases=len(DRIVER_CASES),
@@ -955,6 +1324,8 @@ def main():
                         help="Sweat compiler executable")
     parser.add_argument("--archive", type=Path,
                         help="optional canonical tree-ranges.swt or archive containing it")
+    parser.add_argument("--baseline", type=Path,
+                        help="also compare against the exact Edition 16 Sweat suite executable")
     parser.add_argument("--work-dir", type=Path,
                         help="private work directory (default: a fresh temp directory)")
     options = parser.parse_args()
@@ -978,13 +1349,20 @@ def main():
     try:
         env = work_environment(work)
         adapter = load_adapter(index)
+        from evaluation.matched import run
+
         source = verify_interface_and_source(adapter, options.archive, compiler)
         new_binary, new_folder = build_new(adapter, compiler, work, env)
         verify_generic_probes(adapter, compiler, work, env)
         baseline_binary, _ = build_baseline(compiler, work, env)
-        verify_official(new_binary, new_folder, env)
+        verify_official(new_binary, new_folder, run.ENV)
         verify_heap_budget(source, compiler, work, env)
-        verify_edge_differential(new_binary, baseline_binary, env)
+        verify_edge_differential(new_binary, baseline_binary, run.ENV, source)
+        if options.baseline:
+            published = options.baseline.resolve()
+            require_file(published, BASELINE_BINARY)
+            verify_edge_differential(new_binary, published, run.ENV, source)
+            require_file(published, BASELINE_BINARY)
         print(f"ALL CHECKS PASSED (work={work})", flush=True)
     finally:
         if temporary is not None:

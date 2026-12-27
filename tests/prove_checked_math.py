@@ -310,6 +310,11 @@ def guard_backends():
             "set.low >= set.high || set.high - set.low >= 63",
         ],
         "codegen.swt": [
+            "if low > 0x7fffffffu64 || high > 0x7fffffffu64 { return 16u32 }",
+            "if l.flags == BIN_GT || l.flags == BIN_LE { low += 1u64 }",
+            "if r.flags == BIN_LT || r.flags == BIN_GE { if high == 0u64 { return 16u32 } high -= 1u64 }",
+            "if low > high { return 16u32 }",
+            "x64_cmp_ri(inout a, inout cg.x, reg, to_i32(high - low)) if inside { CC_BE } else { CC_A }",
             # Integer-set membership (value and branch forms): narrow extension,
             # rebase subtract, full-offset unsigned range check and hardware BT.
             "if ty.size < 8u32 { move_integer_word(inout a, inout cg.x, RAX, RAX, ty.kind) }",
@@ -1503,6 +1508,213 @@ def prove_a64_bounded_remainders(compiler):
     _run_a64_payload(payload)
 
 
+def prove_split_modulus():
+    # An unsigned JB, then a signed JL, partition a signed word by a
+    # strictly positive divisor. Subtract only on the nonnegative path;
+    # an out-of-range remainder there still goes through IDIV.
+    x, d = z.BitVecs("split_value split_divisor", BITS)
+    small = z.ULT(x, d)
+    negative = z.And(z.Not(small), x < d)
+    prove("positive compound remainder: first comparison",
+          z.Implies(d > 0, z.And(small == z.And(0 <= x, x < d), negative == (x < 0))))
+    subtract = z.And(d > 0, z.Not(small), z.Not(negative))
+    difference = z.SignExt(1, x) - z.SignExt(1, d)
+    prove("positive compound remainder: exact subtraction and second comparison",
+          z.Implies(subtract, z.And(difference >= 0, z.SignExt(1, x - d) == difference,
+                                    z.ULT(x - d, d) == (difference < z.SignExt(1, d)))))
+    # If the ordinary unsigned quotient of the difference is q with
+    # remainder r, the original nonnegative dividend has quotient q+1.
+    v, m, q, r = z.Ints("split_v split_m split_q split_r")
+    prove("positive compound remainder: same signed residue after subtraction",
+          z.Implies(z.And(signed(v), m > 0, q >= 0, 0 <= r, r < m, v-m == q*m+r),
+                    z.And(v == (q+1)*m+r, signed(q+1), v >= m)))
+
+
+def prove_parallel_chunks():
+    # emit_partition computes width = floor(N/W) & ~7. Adjacent chunks
+    # meet at k*width; the last one ends at N and includes any tail.
+    n = z.Int("parallel_count")
+    for workers in range(2, 17):
+        width = (n / workers) / 8 * 8
+        last = (workers - 1) * width
+        valid = z.And(n >= 8192 * workers, n < 2**31)
+        prove(f"{workers} parallel chunks cover the range with a single tail",
+              z.Implies(valid, z.And(
+                  width >= 8192, width % 8 == 0, last < n, last * 4 < 2**33,
+                  n - last >= width, n - last < width + workers * 8,
+                  z.Sum(*([width] * (workers - 1)), n - last) == n)))
+
+
+def prove_product_search():
+    # The same quotient test as prove_remainder_tests, applied to a
+    # nonnegative product. Only commit four misses; replay hits and
+    # out-of-range operands with the scalar loop (including overflow).
+    i, k = z.Ints("product_index product_factor")
+    valid = z.And(i >= 0, i < 2**31, k >= 0, k < 2**31)
+    prove("product search: checked product and step in every lane",
+          z.Implies(valid, z.And(signed(i + 4), signed(i * k), signed((i + 3) * k))))
+    ix, factor, c, mul = z.BitVecs("index factor target multiplier", 64)
+    guard = z.LShR(ix | factor, 31) == 0
+    prove("product search: full-width guard",
+          guard == z.And(z.ULT(ix, 2**31), z.ULT(factor, 2**31)))
+    low = z.Extract(31, 0, ix)
+    advanced = low + 4
+    prove("product search: zero-extended increment and signed overflow branch",
+          z.Implies(guard, z.And(z.ZeroExt(32, advanced) == ix + 4,
+                                 (advanced >= 0) == z.ULT(ix + 4, 2**31))))
+    # Distributivity in the wrapping machine word; no assumptions on
+    # the multiplier or the low word of the product minus the target.
+    t = (ix * factor - c) * mul
+    for lane in range(1, 5):
+        t += factor * mul
+        expected = ((ix + lane) * factor - c) * mul
+        prove(f"product search: advance {lane}", z.simplify(t == expected, som=True))
+
+
+def prove_stride_residues():
+    # test_checked_math checks the two SHUFPS controls, word transfers,
+    # lane expansion, lag guard and increment in the emitted SSE2 loop.
+    lag, end, offset, size = z.Ints("lag end offset size")
+    for inclusive in (0, 1):
+        bound = end + inclusive
+        starts = (end - lag) - (3 - inclusive)
+        guarded = z.And(4 <= lag, lag <= end, bound <= size, size < 1 << 32,
+                        offset >= 0, offset % 4 == 0, offset < starts)
+        prove(f"stride {inclusive}: full block and independent delayed reads",
+              z.Implies(guarded, z.And(offset + 3 < lag + offset, lag + offset + 3 < bound,
+                                       bound <= size, offset + 4 < 1 << 32)))
+        prove(f"stride {inclusive}: tail length at first failed backedge",
+              z.Implies(z.And(guarded, offset + 4 >= starts),
+                        z.And(lag + offset + 4 <= bound, bound < lag + offset + 8)))
+    a, b, d = z.BitVecs("stride_a stride_b stride_d", 64)
+    total = a + b
+    valid = z.And(a >= 0, b >= 0, 2 <= d, d < 1 << 30, total >= 0, total < 2 * d)
+    # A valid sum below 2*d needs at most one subtraction. Each lane
+    # operates on the low 32 bits of the input, then zero-extends.
+    low = z.Extract(31, 0, a) + z.Extract(31, 0, b)
+    divisor = z.Extract(31, 0, d)
+    expected = z.If(total < d, total, total - d)
+    result = low - z.If(divisor > low, z.BitVecVal(0, 32), divisor)
+    prove("stride signed compare and subtract", z.Implies(valid, z.ZeroExt(32, result) == expected))
+    prove("stride power-of-two mask", z.Implies(z.And(valid, d & (d - 1) == 0),
+          z.ZeroExt(32, low & (divisor - 1)) == expected))
+
+
+def prove_decimal_packing():
+    """Each step splits base-10000, base-100 or base-10 components."""
+    native = SOURCE.with_name("codegen.swt").read_text().split("fn emit_decimal_wide(", 1)[1].split("\n}", 1)[0]
+    scalar = SOURCE.with_name("stdlib_src.swt").read_text().split("fn fmt_decimal_wide(", 1)[1].split("\n}", 1)[0]
+    for token in ("100000000i32", "109951163i32", "5243i32", "103i32", "6553599i32",
+                  "2559i32", "0x0000007f0000007fu64", "0x000f000f000f000fu64",
+                  "0x0100000000000000u64", "0x3030303030303030u64"):
+        if token not in native:
+            raise AssertionError(f"review packed decimal model: missing {token}")
+    for token in ("100000000u64", "109951163u64", "5243u64", "205u64"):
+        if token not in scalar:
+            raise AssertionError(f"review portable decimal model: missing {token}")
+    n = z.Int("decimal_component")
+    for d, m, shift, width in ((10000, 109951163, 40, 64), (100, 5243, 19, 32),
+                               (10, 103, 10, 16), (10, 205, 11, 16)):
+        valid = z.And(0 <= n, n < d * d)
+        q = n * m / (1 << shift)
+        r = n - d * q
+        # Each product stays in its own lane. After the shift no bit of
+        # the following lane reaches the masked quotient.
+        prove(f"decimal: exact /{d} by {m} with no cross-lane carries",
+              z.Implies(valid, z.And(n * m < 1 << width, q == n / d, 0 <= r, r < d,
+                                    0 <= q, q < d, q < 1 << (width - shift))))
+        half = 1 << (width // 2)
+        packed = n * half - q * (d * half - 1)
+        prove(f"decimal: pack /{d} by {m} without borrowing",
+              z.Implies(valid, z.And(0 <= packed, packed < 1 << width, n * half < 1 << width,
+                                    packed % half == n / d, packed / half == n % d)))
+    digits = z.BitVec("decimal_bytes", 64)
+    marker = digits | (1 << 56)
+    index = z.BitVecVal(0, 64)
+    for bit in reversed(range(64)):
+        index = z.If(z.Extract(bit, bit, marker) == 1, z.BitVecVal(bit, 64), index)
+    leading = z.IntVal(7)
+    for pos in reversed(range(7)):
+        leading = z.If(z.Extract(8 * pos + 7, 8 * pos, digits) != 0, pos, leading)
+    prove("decimal: BSF skips exactly the leading zero bytes and retains units",
+          z.And(marker != 0, index & 56 == z.Int2BV(8 * leading, 64)))
+    digit = z.BitVec("decimal_digit", 8)
+    prove("decimal: ASCII digits", z.Implies(z.ULE(digit, 9), digit | 48 == digit + 48))
+    sign, lf, room = z.Ints("decimal_sign decimal_lf decimal_room")
+    end = sign + 8 - leading
+    prove("decimal: sign, wide store, and optional LF fit the reservation",
+          z.Implies(z.And(0 <= lf, lf <= 1, 0 <= sign, sign <= 1, room >= 21),
+                    z.And(end > sign, sign + 8 <= room, end + lf <= room, end + lf <= 10)))
+
+
+def prove_masked_head():
+    # NEG edx; AND edx, 15 selects a 16-byte window in 16 ones and
+    # 15 zeros. The first MOVDQU precedes the pointer adjustment.
+    n, j, lane = z.Ints("scan_length block lane")
+    valid = z.And(16 <= n, n < 2**63)
+    overlap = (-n) % 16
+    head = 16 - overlap
+    prove("masked head: first load, weights, and active prefix",
+          z.Implies(z.And(valid, 0 <= lane, lane < 16),
+                    z.And(lane < n, 0 <= overlap + lane, overlap + lane < 31,
+                          (overlap + lane < 16) == (lane < head))))
+    # JA after SUB 16 enters block j >= 1 exactly when 16*j < n.
+    start = 16 * j - overlap
+    full = z.And(valid, j >= 1, 16 * j < n)
+    prove("masked head: first full block starts after the prefix",
+          z.Implies(z.And(full, j == 1), start == head))
+    prove("masked head: every full block fits and directly follows its predecessor",
+          z.Implies(full, z.And(start >= 1, start + 16 <= n,
+                                start == 16 * (j - 1) - overlap + 16)))
+    prove("masked head: last block ends at the exclusive bound",
+          z.Implies(z.And(valid, j >= 0, 16 * j < n, n <= 16 * (j + 1)), start + 16 == n))
+    size = z.BitVec("scan_size", 64)
+    prove("masked head: truncating negation retains low bits",
+          z.ZeroExt(32, -z.Extract(31, 0, size) & 15) == (-size & 15))
+
+
+def prove_masked_max():
+    index, end, table, length = z.Ints("index end table length")
+    valid = z.And(0 <= index, index < end, end <= table, table <= 65536, end <= length)
+    prove("masked maximum: every byte and every table entry is in range",
+          z.Implies(z.And(valid, index < end - 7),
+                    z.And(index + 7 < length, (index + 7) * 8 + 7 < table * 8,
+                          index + 8 <= end, index + 8 < LIMIT)))
+    prove("masked maximum: scalar remainder",
+          z.Implies(z.And(valid, index >= end - 7), z.And(0 <= end - index, end - index < 8)))
+    seed, value = z.BitVecs("seed value", 64)
+    x, pivot = z.BitVecs("x pivot", 8)
+    previous = z.BitVec("previous", 16)
+    valid = z.And(value >= 0, value <= 32766, previous >= 0)
+    # PACKSSDW twice: a nonnegative bounded qword has a zero high
+    # dword and a low dword whose signed word conversion is exact.
+    low = z.Extract(15, 0, value)
+    prove("masked maximum: both signed packs are exact", z.Implies(valid, z.And(
+        z.Extract(63, 32, value) == 0, z.SignExt(48, low) == value, low + 1 > 0)))
+    for less, increment in itertools.product((False, True), repeat=2):
+        a, b = (pivot, x) if less else (x, pivot)
+        mask = z.If(z.ZeroExt(8, a) > z.ZeroExt(8, b), z.BitVecVal(-1, 16), z.BitVecVal(0, 16))
+        candidate = (low & mask) - mask
+        merged = z.If(candidate > previous, candidate, previous)
+
+        def decode(encoded):
+            choice = z.ZeroExt(48, encoded) - int(not increment)
+            return z.If(z.And(encoded != 0, choice > seed), choice, seed)
+
+        current = decode(previous)
+        expected = z.If(z.And(z.UGT(a, b), value >= current), value + int(increment), current)
+        prove(f"masked maximum: comparison {less}, increment {increment}",
+              z.Implies(valid, z.And(candidate >= 0, decode(merged) == expected)))
+    words = [z.BitVec(f"lane_{i}", 16) for i in range(8)]
+    row = words
+    for step in (4, 2, 1):
+        # PSHUFD 0x4e and 0xb1 exchange halves and adjacent dwords;
+        # PSRLDQ 2 presents the second word to the low lane.
+        row = [z.If(row[i] > row[i ^ step], row[i], row[i ^ step]) for i in range(8)]
+    prove("masked maximum: low lane is the maximum of all eight",
+          z.And(*(row[0] >= x for x in words), z.Or(*(row[0] == x for x in words))))
+
+
 def prove_carry_lanes(compiler):
     # Both lanes start at the original carry. At an arbitrary iteration,
     # the sequential carry equals their mathematical min/max. Prove the
@@ -1513,6 +1725,7 @@ def prove_carry_lanes(compiler):
         src.write_text(lanes.generate()[0])
         lanes.build(compiler, src, exe, "--release", "--strip", "--target", "x86_64-linux")
         conditions = lanes.merge_conditions(exe)
+        lanes.check_masks(exe, True)
     left, right, value = z.BitVecs("left right value", BITS)
     predicate = z.Bool("predicate")
     for name, ty, maximum, adjusted in lanes.shapes():
@@ -1562,6 +1775,15 @@ def main():
     prove("add overflow and result", add_ok == (z.SignExt(1, a + b) == wide_a + wide_b))
     prove("sub overflow and result", sub_ok == (z.SignExt(1, a - b) == wide_a - wide_b))
 
+    lo, hi = z.BitVecs("lo hi", BITS)
+    for lower, upper in itertools.product((0, 1), repeat=2):
+        low = lo + lower
+        high = hi - upper
+        valid_interval = z.And(lo >= 0, hi >= 0, lo <= 0x7fffffff, hi <= 0x7fffffff, low <= high)
+        inside = z.And(a > lo if lower else a >= lo, a < hi if upper else a <= hi)
+        prove(f"signed interval unsigned offset (open lower={lower}, upper={upper})",
+              z.Implies(valid_interval, z.ULE(a - low, high - low) == inside))
+
     require("neg", "if x == Int.min { return Option.none } Option.some(-x)")
     require("abs", """if x == Int.min { return Option.none }
         let mask = x >> 63 Option.some(wrapping_sub(x ^ mask, mask))""")
@@ -1610,6 +1832,13 @@ def main():
 
     guard_backends()
     prove_magnitude(args.compiler.resolve())
+    prove_stride_residues()
+    prove_split_modulus()
+    prove_parallel_chunks()
+    prove_product_search()
+    prove_decimal_packing()
+    prove_masked_head()
+    prove_masked_max()
     prove_carry_lanes(args.compiler.resolve())
     prove_stepped_loops(args.compiler.resolve())
     check_desktop_steps(args.compiler.resolve())

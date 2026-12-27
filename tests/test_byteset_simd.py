@@ -6,7 +6,7 @@ byte-domain search (`q22` identifier), and inner byte-pair find cleanup (`q39` b
 Covers:
   - `c in [...]` byte-set counts & finds: vowels (`q86`), whitespace, punctuation,
     empty set, single element, 8 elements, 22-element hex (merges to 3 intervals -> SIMD),
-    16-element disjoint set (>8 intervals -> declined soundly), out-of-byte literals
+    16-element disjoint ASCII set (shuffle table), mixed disjoint set (scalar), out-of-byte literals
     (`-1`, `256`, `1000`, `-100000`, `Int.max` -> NEVER false-match!), `c in lo..hi` /
     `c in lo..=hi` (including out-of-byte bounds), `NK_EX_MATCH` with constant-int/OR arms
     and overlapping first-match-wins arms, helper calls with `c in [...]`, and
@@ -17,6 +17,8 @@ Covers:
     early hits at indices 0, 1, 2, 15, 16, 17, 18, 31, 32, 33, last byte, and misses.
   - Bigram / adjacent pair find loops (`q39` and explicit/String variants): lengths 0..256,
     guard pages, and OOB traps (`j = 0`, unenclosed `hi = #s`, inclusive outer loop).
+  - Contiguous mismatch exits: independent receiver lengths, signed and unsigned
+    starts, overlapping ranges, partial words, and scalar fallback before a trap.
   - Full 0..255 byte sweep, lengths 0..4096, leading & trailing `PROT_NONE` guard pages,
     live `XMM8..15` preservation, differential parity across `--no-opt`, `--release --strip`,
     `--release --strip --no-simd`, `--release --strip --verify-codegen`, `--opt-notes --json`,
@@ -86,10 +88,16 @@ fn hex22_count(s: ArgView) -> Int {
   count c = s: c in [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70, 97, 98, 99, 100, 101, 102]
 }
 
-// 16 disjoint elements -> 16 intervals (> 8 -> declined cleanly, exact scalar result)
+// Too many intervals, but a pure ASCII set fits the nibble tables.
 @inline(never)
 fn disjoint16_count(s: ArgView) -> Int {
   count c = s: c in [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]
+}
+
+// The extra high byte rules out the table too.
+@inline(never)
+fn mixed17_count(s: ArgView) -> Int {
+  count c = s: c in [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 160]
 }
 
 // Out-of-byte literals MUST NEVER false-match 0 or 255
@@ -310,6 +318,57 @@ fn bigrams_incl_outer_trap(s: ArgView) -> Int {
   total
 }
 
+@inline(never)
+fn relative_equal(s: ArgView, start: Int) -> Bool {
+  all i = start..s.size: s[i - start] == s[i]
+}
+@inline(never)
+fn suffix_equal(s: ArgView, n: Int) -> Bool {
+  all i = 0..n: s[i] == s[s.size - n + i]
+}
+@inline(never)
+fn offset_diff(s: ArgView, t: ArgView, offset: Int, n: Int) -> Bool {
+  var diff = false
+  for i in 0..n {
+    if t[i + offset] != s[i] { diff = true; break }
+  }
+  diff
+}
+@inline(never)
+fn prefix_equal(s: ArgView, t: ArgView, n: Int) -> Bool {
+  all i = 0..n: s[i] == t[i]
+}
+@inline(never)
+fn relative_two(s: ArgView, t: ArgView, start: Int) -> Bool {
+  all i = start..s.size: s[i] == t[i-start]
+}
+@inline(never)
+fn suffix_two(s: ArgView, t: ArgView, n: Int) -> Bool {
+  all i = 0..n: t[t.size-n+i] == s[i]
+}
+@inline(never)
+fn strided(s: ArgView, t: ArgView, n: Int) -> Bool {
+  all i = 0..n by 2: s[i] == t[i]
+}
+@inline(never)
+fn suffix_string(s: String, n: USize) -> Bool {
+  all i = 0usize..n: s.byte_at(i) == s.byte_at(s.len() - n + i)
+}
+@inline(never)
+fn doubled_equal(s: ArgView, n: Int) -> Bool {
+  all i = 0..n: s[i] == s[i + i]
+}
+@inline(never)
+fn mismatch_position(s: ArgView, t: ArgView, n: Int) -> Int {
+  for i in 0..n { if s[i] != t[i] { return i } }
+  -1
+}
+@inline(never)
+fn cleaned(s: ArgView, t: ArgView) io -> Bool {
+  defer { println("done") }
+  all i = 0..s.size: s[i] == t[i]
+}
+
 // Live XMM8..15 preservation across byte-set count, zero-split search, and bigrams
 @inline(never)
 fn live_xmm_all(s: ArgView, x: Int) -> Int {
@@ -320,6 +379,19 @@ fn live_xmm_all(s: ArgView, x: Int) -> Int {
   var acc = vowels(s) + identifier_q22(s) * 10 + bigrams_q39(s) * 100
   if f1 + f2 + f3 + f4 > 0.0 { acc += 7 }
   acc
+}
+
+@inline(never)
+fn pivot_equal(s: ArgView, lo: Int, hi: Int, pivot: Int, seed: Int) -> Int {
+  var total = seed
+  for j in lo..hi {
+    if s[j] == s[pivot] { total += 3 }
+  }
+  total
+}
+@inline(never)
+fn pivot_greater(s: ArgView, pivot: Int) -> Int {
+  count j = s.size: s[pivot] < s[j]
 }
 
 // Leading & trailing PROT_NONE guard pages around lengths 0..=96
@@ -336,6 +408,27 @@ fn page_guards(original: ArgView) unsafe io {
     // Trailing guard: ends immediately before page + 8192
     store_u64(addr_of(view), 0usize, to_u64(base + 4096 - n))
     store_u64(addr_of(view), 8usize, to_u64(n))
+    for k in 0..=n {
+      assert pivot_equal(view, k, n, n - 1, -7) == 3 * (n-k) - 7
+      assert relative_equal(view, k)
+      assert suffix_equal(view, k)
+      assert !offset_diff(view, view, n - k, k)
+      assert prefix_equal(view, view, k)
+      assert relative_two(view, view, k)
+      assert suffix_two(view, view, k)
+    }
+    // The short operand ends at an unreadable page. A differing first
+    // byte must short-circuit even if the nominal range spans a word.
+    if n > 0 && n < 8 {
+      var longer = original
+      store_u64(addr_of(longer), 0usize, to_u64(base))
+      store_u64(addr_of(longer), 8usize, 24u64)
+      store_u8(ptr, to_usize(4096-n), 98u8)
+      assert !prefix_equal(view, longer, 8) && !prefix_equal(longer, view, 8)
+      assert !relative_two(longer, view, 16) && !suffix_two(view, longer, 8)
+      assert offset_diff(view, longer, 0, 8) && offset_diff(longer, view, 0, 8)
+      store_u8(ptr, to_usize(4096-n), 97u8)
+    }
     assert vowels(view) == n
     assert vowels_for(view) == n
     assert whitespace_count(view) == 0
@@ -356,6 +449,17 @@ fn page_guards(original: ArgView) unsafe io {
     assert bigrams_explicit(view) == exp_bg
     // Leading guard: starts immediately at base (page + 4096)
     store_u64(addr_of(view), 0usize, to_u64(base))
+    assert pivot_equal(view, 0, n, 0, 5) == 3 * n + 5
+    // A single changed lane must be counted exactly once, even in the
+    // overlap between the first two physical loads.
+    for lane in 0..n {
+      store_u8(ptr, to_usize(lane), 255u8)
+      assert pivot_greater(view, 0) == (if lane == 0 { 0 } else { 1 })
+      assert pivot_equal(view, 0, n, lane, -1) == 2
+      store_u8(ptr, to_usize(lane), 97u8)
+    }
+    assert relative_equal(view, 0)
+    assert suffix_equal(view, n)
     assert vowels(view) == n
     assert identifier_q22(view) == (if n > 0 { 1 } else { 0 })
     assert bigrams_q39(view) == exp_bg
@@ -402,6 +506,7 @@ fn main() io {
   let mode = mode_av.parse_int().unwrap_or(0)
   let s = arg_view(2usize) else { return }
   if mode == 0 {
+    assert mixed17_count(s) == disjoint16_count(s) + (count c = s: c == 160)
     let text = s.to_string()
     let v = if text.len() >= 2usize { text.view(1usize, text.len() - 1usize) } else { text.view(0usize, text.len()) }
     println("{vowels(s)} {vowels_for(s)} {whitespace_count(s)} {punct_count(s)} {empty_set_count(s)} {single_set_count(s)} {eight_set_count(s)} {hex22_count(s)} {disjoint16_count(s)} {oob_lit_only(s)} {oob_lit_mixed(s)} {range_in_count(s)} {match_vowels(s)} {vowels_helper(s)} {vowels_str(text)} {vowels_view(v)}")
@@ -427,6 +532,58 @@ fn main() io {
   if mode == 4 { println("{bigrams_zero_j_trap(s)}"); return }
   if mode == 5 { println("{bigrams_bad_hi_trap(s, s.size)}"); return }
   if mode == 6 { println("{bigrams_incl_outer_trap(s)}"); return }
+  if mode == 8 {
+    let t = arg_view(3usize) else { return }
+    let k = (arg_view(4usize) else { return }).parse_int().unwrap_or(0)
+    let n = (arg_view(5usize) else { return }).parse_int().unwrap_or(0)
+    println("{relative_equal(s, k)} {suffix_equal(s, n)} {suffix_string(s.to_string(), to_usize(n))}")
+    println("{offset_diff(s, t, k, n)} {prefix_equal(s, t, n)} {mismatch_position(s, t, n)}")
+    return
+  }
+  if mode == 9 { println("{relative_equal(s, -1)}"); return }
+  if mode == 10 { println("{suffix_equal(s, s.size + 1)}"); return }
+  if mode == 11 { println("{offset_diff(s, s, -1, 8)}"); return }
+  if mode == 12 { println("{doubled_equal(s, 8)}"); return }
+  if mode == 13 { println("{prefix_equal(s, s, s.size + 1)}"); return }
+  if mode == 14 { println("{suffix_string(s.to_string(), s.len() + 1usize)}"); return }
+  if mode == 15 {
+    let t = arg_view(3usize) else { return }
+    let result = cleaned(s, t)
+    println("{result}")
+    return
+  }
+  if mode == 16 {
+    assert relative_equal(s, Int.max)
+    assert suffix_equal(s, Int.min)
+    assert !offset_diff(s, s, Int.max, -1)
+    assert prefix_equal(s, s, Int.min)
+    return
+  }
+  if mode == 17 { println("{offset_diff(s, s, Int.max, 8)}"); return }
+  if mode == 18 {
+    let t = arg_view(3usize) else { return }
+    println("{strided(s,t,8)} {relative_two(s,t,0)} {suffix_two(t,s,8)}")
+    return
+  }
+  if mode == 19 {
+    let t = arg_view(3usize) else { return }
+    println("{relative_two(s,t,0)}")
+    return
+  }
+  if mode == 20 {
+    let t = arg_view(3usize) else { return }
+    println("{suffix_two(t,s,8)}")
+    return
+  }
+  if mode == 21 { println("{pivot_equal(s, 0, s.size, s.size, 0)}"); return }
+  if mode == 22 { println("{pivot_equal(s, 0, s.size + 1, 0, 0)}"); return }
+  if mode == 23 { println("{pivot_equal(s, -1, s.size, 0, 0)}"); return }
+  if mode == 24 { println("{pivot_equal(s, 0, s.size, 0, Int.max-48)}"); return }
+  if mode == 25 {
+    assert pivot_equal(s, 10, 2, -1, Int.min) == Int.min
+    assert pivot_equal(s, 0, s.size, 0, Int.max-48) == Int.max
+    return
+  }
   if mode == 7 {
     // Full 0..255 ArgView test via mmap (includes NUL=0 and 0xff!)
     unsafe {
@@ -437,6 +594,7 @@ fn main() io {
       var view = s
       store_u64(addr_of(view), 0usize, to_u64(mem))
       store_u64(addr_of(view), 8usize, 256u64)
+      assert mixed17_count(view) == 17
       println("{vowels(view)} {whitespace_count(view)} {punct_count(view)} {empty_set_count(view)} {single_set_count(view)} {eight_set_count(view)} {hex22_count(view)} {disjoint16_count(view)} {oob_lit_only(view)} {oob_lit_mixed(view)} {range_in_count(view)} {match_vowels(view)} {first_vowel(view)} {bigrams_q39(view)}")
       assert syscall(11, mem, 4096, 0, 0, 0, 0) == 0
     }
@@ -449,7 +607,7 @@ COUNT_SIMD_FNS = (
     "vowels", "vowels_for", "whitespace_count", "punct_count", "empty_set_count",
     "single_set_count", "eight_set_count", "hex22_count", "oob_lit_only",
     "oob_lit_mixed", "range_in_count", "match_vowels", "vowels_helper",
-    "vowels_str", "vowels_view",
+    "vowels_str", "vowels_view", "disjoint16_count",
 )
 SEARCH_SIMD_FNS = (
     "first_vowel", "has_whitespace", "skip_whitespace",
@@ -457,7 +615,7 @@ SEARCH_SIMD_FNS = (
     "ident_range", "ident_str_usize", "zero_always_hit", "zero_always_miss",
     "bigrams_q39", "bigrams_explicit", "bigrams_str",
 )
-DECLINED_FNS = ("disjoint16_count",)
+DECLINED_FNS = ("mixed17_count",)
 
 
 def oracle(data: bytes) -> str:
@@ -517,12 +675,32 @@ def oracle(data: bytes) -> str:
 def check_asm(exe: Path, simd: bool):
     asm = run([OBJDUMP, "-d", exe])
     assert asm.returncode == 0, asm
+    for fn in ("pivot_equal", "pivot_greater"):
+        m = re.search(rf"^[\da-f]+ <\S*{len(fn)}{fn}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm.stdout, re.M | re.S)
+        assert m, fn
+        masked = re.search(r"\bmovdqu\s+\(%r10,%rdx,1\),%xmm5", m[1])
+        assert bool(masked) == simd, (fn, simd, m[1])
+        if simd:
+            assert re.search(r"\bpandn?\s+%xmm5,%xmm0", m[1]), m[1]
+            assert re.search(r"\bsub\s+\$0x10,%rdx\n[^\n]*\bja\s+", m[1]), m[1]
+    for fn in ("relative_equal", "suffix_equal", "prefix_equal", "offset_diff", "suffix_string",
+               "relative_two", "suffix_two", "strided", "doubled_equal", "cleaned", "mismatch_position"):
+        m = re.search(rf"^[\da-f]+ <\S*{len(fn)}{fn}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm.stdout, re.M | re.S)
+        assert m, fn
+        probe = re.search(r"\bcmp\s+\(%r(?:di|dx)\),%rax", m[1])
+        assert bool(probe) == (simd and fn not in ("strided", "doubled_equal", "cleaned", "mismatch_position")), (fn, simd, m[1])
     for fn in (*COUNT_SIMD_FNS, *SEARCH_SIMD_FNS, *DECLINED_FNS):
         m = re.search(rf"^[\da-f]+ <\S*{len(fn)}{fn}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm.stdout, re.M | re.S)
         assert m, fn
         body = m[1]
         if fn in COUNT_SIMD_FNS:
-            assert ("psadbw" in body) == simd, (fn, simd, body)
+            has_sum = "psadbw" in body and "paddq" in body
+            has_mask = "pmovmskb" in body and "popcnt" in body and "_SW_byte_cpu" in body
+            assert (has_sum or has_mask) == simd, (fn, simd, body)
+            if not simd:
+                assert not any(op in body for op in ("psadbw", "pmovmskb", "popcnt")), (fn, body)
+            if simd and fn == "disjoint16_count":
+                assert "_SW_byte_cpu" in body and "pshufb" in body and "vpshufb" in body, body
             if simd and fn in ("vowels", "vowels_for", "whitespace_count", "hex22_count", "match_vowels"):
                 assert "pcmpeqb" in body, (fn, body)
         elif fn in SEARCH_SIMD_FNS:
@@ -562,6 +740,7 @@ def check_notes(output: str):
     assert any(e["consumer"] == "search" for e in by_fn.get("signed_digits", [])), by_fn.get("signed_digits")
     assert any(e["consumer"] == "search_zero" for e in by_fn.get("signed_digits", [])), by_fn.get("signed_digits")
     assert "disjoint16_count" not in by_fn, by_fn["disjoint16_count"]
+    assert "mixed17_count" not in by_fn, by_fn["mixed17_count"]
 
 
 def test_inputs():
@@ -611,6 +790,36 @@ def fn_line(fn: str, needle: str) -> int:
 
 def run_suite(exe: Path, src: Path, runner=None, check_traps=True):
     prefix = [runner, str(exe)] if runner else [str(exe)]
+    for k in (0, 1, 7, 8, 9, 16):
+        for lane in (0, 3, 7, 8, 12, 23, 24):
+            s = bytearray(b"a" * 24)
+            if lane < 24:
+                s[lane] = 255
+            n = len(s) - k
+            t = b"a" * 24
+            equal = s[k:] == s[:n]
+            mismatch = next((i for i in range(n) if s[i] != t[i]), -1)
+            want = (f"{equal} {equal} {equal}\n"
+                    f"{s[:n] != t[k:]} {s[:n] == t[:n]} {mismatch}\n").lower().encode()
+            result = subprocess.run([*prefix, "8", bytes(s), t, str(k), str(n)], capture_output=True, timeout=10)
+            assert (result.returncode, result.stdout, result.stderr) == (0, want, b""), (k, lane, result)
+    for k in (1, 5, 9):
+        s = b"0123456789abcdefghijklmnop"
+        t = b"!" * k + s
+        result = subprocess.run([*prefix, "8", s, t, str(k), "17"], capture_output=True, timeout=10)
+        assert (result.returncode, result.stdout, result.stderr) == (0, b"false false false\nfalse false 0\n", b""), result
+    # A mismatch before a later invalid position must still short-circuit.
+    short = subprocess.run([*prefix, "8", b"abcdefgh", b"z", "0", "8"], capture_output=True, timeout=10)
+    assert (short.returncode, short.stdout, short.stderr) == (0, b"true true true\ntrue false 0\n", b""), short
+    clean = subprocess.run([*prefix, "15", b"a" * 16, b"b" * 16], capture_output=True, timeout=10)
+    assert (clean.returncode, clean.stdout, clean.stderr) == (0, b"done\nfalse\n", b""), clean
+    empty = subprocess.run([*prefix, "16", b"a" * 16], capture_output=True, timeout=10)
+    assert (empty.returncode, empty.stdout, empty.stderr) == (0, b"", b""), empty
+    for lane in range(8):
+        t = b"a" * lane + b"Z" + b"a" * (7-lane)
+        p = subprocess.run([*prefix, "18", b"a" * 8, t], capture_output=True, timeout=10)
+        want = b"true false false\n" if lane % 2 else b"false false false\n"
+        assert (p.returncode, p.stdout, p.stderr) == (0, want, b""), (lane, p)
     for data in test_inputs():
         p = subprocess.run([*prefix, "0", data], capture_output=True, timeout=10)
         want = oracle(data).encode()
@@ -643,8 +852,17 @@ def run_suite(exe: Path, src: Path, runner=None, check_traps=True):
         # oob_only=0, oob_mixed=2, range_in=10+10+6=26, match_vowels=4, first_vowel=97, bigrams=255
         assert (p7.returncode, p7.stdout, p7.stderr) == (0, b"5 4 6 0 1 8 22 16 0 2 26 4 97 255\n", b""), p7
 
+    p = subprocess.run([*prefix, "25", b"a" * 16 + b"b"], capture_output=True, timeout=10)
+    assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
     if not check_traps:
         return
+
+    p = subprocess.run([*prefix, "24", b"a" * 17], capture_output=True, timeout=10)
+    assert p.returncode == 101 and not p.stdout and b"overflow" in p.stderr, p
+    assert f"pivot_equal ({src}:{fn_line('pivot_equal', 'total += 3')})".encode() in p.stderr, p
+    p = subprocess.run([*prefix, "14", b"a" * 16], capture_output=True, timeout=10)
+    assert p.returncode == 101 and not p.stdout and b"overflow" in p.stderr, p
+    assert f"suffix_string ({src}:{fn_line('suffix_string', 's.len() - n')})".encode() in p.stderr, p
 
     # OOB traps: must preserve exact panic and line!
     for args, fn, site in (
@@ -653,6 +871,17 @@ def run_suite(exe: Path, src: Path, runner=None, check_traps=True):
         (["4", b"a" * 40], "bigrams_zero_j_trap", "if s[i] == s[j] && s[i - 1] == s[j - 1]"),
         (["5", b"a" * 40], "bigrams_bad_hi_trap", "all j = 1..hi: s[hi] != s[j] || s[hi - 1] != s[j - 1]"),
         (["6", b"a" * 40], "bigrams_incl_outer_trap", "if s[i] == s[j] && s[i - 1] == s[j - 1]"),
+        (["9", b"a" * 16], "relative_equal", "s[i - start]"),
+        (["10", b"a" * 16], "suffix_equal", "s[s.size - n + i]"),
+        (["11", b"a" * 16], "offset_diff", "t[i + offset]"),
+        (["12", b"a" * 8], "doubled_equal", "s[i + i]"),
+        (["13", b"a" * 16], "prefix_equal", "s[i] == t[i]"),
+        (["17", b"a" * 16], "offset_diff", "t[i + offset]"),
+        (["19", b"a" * 8, b"a" * 7], "relative_two", "t[i-start]"),
+        (["20", b"a" * 8, b"a" * 7], "suffix_two", "t[t.size-n+i]"),
+        (["21", b"a" * 33], "pivot_equal", "s[pivot]"),
+        (["22", b"a" * 33], "pivot_equal", "s[j]"),
+        (["23", b"a" * 33], "pivot_equal", "s[j]"),
     ):
         p = subprocess.run([*prefix, *args], capture_output=True, timeout=10)
         assert p.returncode == 101 and p.stdout == b"", (fn, p)

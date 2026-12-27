@@ -2,6 +2,7 @@
 """Correctness and optional local throughput comparisons for std.io on Linux."""
 import argparse
 import fcntl
+import json
 import os
 from pathlib import Path
 import random
@@ -605,13 +606,131 @@ fn main() io -> Unit {
 '''
 
 
-def build(compiler, directory, name, src, target="x86_64-linux", opt="--release"):
+def build(compiler, directory, name, src, target="x86_64-linux", opt="--release", *, strip=False):
     path = directory / (name + ".swt")
     path.write_text(src)
     exe = directory / name
     subprocess.run([compiler, "build", path, "--target", target, opt, "--no-cache",
+                    *(["--strip", "--verify-codegen"] if strip else []),
                     "--human", "-o", exe], check=True, timeout=60)
     return exe
+
+
+def check_decimal_wide(compiler, directory):
+    # Exercise the native leaf in a stripped build, including exact fits
+    # and failed reservations. A failed flush must retain the old prefix.
+    exe = build(compiler, directory, "decimal_wide", r'''
+module decimal_wide
+use std.io (StackBufWriter, STACK_WRITER_CAP)
+use std.env (arg_view, arg_count)
+
+@inline(never)
+fn fmt_decimal_wide(dst: RawPtr, room: USize, n: U64, negative: Bool, newline: Bool) unsafe -> USize {
+  room
+}
+
+fn main() io fails IoError {
+  let sentinel = unsafe { fmt_decimal_wide(std.rt.ptr_from_int(0usize), 42usize, 0u64, false, false) }
+  assert sentinel == 42usize
+  var w = StackBufWriter.new(1)
+  for i in 1usize..arg_count() {
+    let arg = arg_view(i) else { panic("missing argument") }
+    let n = arg.parse_u64().unwrap_or(0u64)
+    w.write_u64(n)?
+    w.write_u64_line(n)?
+    let signed = std.rt.to_int(n)
+    w.write_int(signed)?
+    w.write_int_line(signed)?
+  }
+  w.flush()?
+  for room in 0usize..23usize {
+    w.write(".".repeat(STACK_WRITER_CAP - room))?
+    w.write_int_line(Int.min)?
+    if room < 21usize { assert w.buffered() == 21usize }
+    else { assert w.buffered() == STACK_WRITER_CAP - room + 21usize }
+    w.flush()?
+  }
+  var bad = StackBufWriter.new(2147483647)
+  bad.write("x".repeat(STACK_WRITER_CAP - 20usize))?
+  assert bad.write_u64_line(U64.max).is_err()
+  assert bad.buffered() == STACK_WRITER_CAP - 20usize
+}
+''', strip=True)
+    rng = random.Random(197)
+    values = [2**63, 2**64 - 1, *(10**i + j for i in range(20) for j in (-1, 0, 1))]
+    # Cover every pair in each packed lane, both signs, and all widths.
+    for scale in (1, 100, 10000, 1000000):
+        for pair in range(100):
+            n = pair * scale + scale - 1
+            values.extend((n, (-n) % 2**64))
+    values.extend(rng.getrandbits(64) for _ in range(1024))
+    expected = bytearray()
+    for n in values:
+        signed = n if n < 2**63 else n - 2**64
+        expected.extend(f"{n}{n}\n{signed}{signed}\n".encode())
+    for room in range(23):
+        expected.extend(b"." * (1024 - room) + b"-9223372036854775808\n")
+    assert subprocess.check_output([exe, *map(str, values)], timeout=10) == expected
+
+
+def check_write_errors(compiler, directory):
+    exe = build(compiler, directory, "write_errors", r'''
+module write_errors
+use std.io (StackBufWriter)
+use std.env (arg_view)
+
+// A user function with the same signature has no special calling convention.
+@inline(never)
+fn io_write_all_fd(fd: Int, ptr: RawPtr, len: USize, inout off: USize) unsafe io -> Int {
+  off = len
+  fd + 1
+}
+
+fn main() io fails IoError {
+  var off = 0usize
+  let v = unsafe { io_write_all_fd(42, std.rt.ptr_from_int(0usize), 3usize, inout off) }
+  assert v == 43 && off == 3usize
+  let arg = arg_view(1usize) else { return }
+  let expected = arg.parse_int().unwrap_or(-1)
+  var w = StackBufWriter.new(1)
+  w.write("abcd")?
+  match w.flush() {
+    .ok(_) { assert expected == 0 }
+    .err(e) {
+      assert e.code == expected && w.buffered() == 4usize
+      w.flush()?
+    }
+  }
+  assert w.buffered() == 0usize
+  var invalid = StackBufWriter.new(2147483647)
+  invalid.write("lost")?
+  match invalid.flush() {
+    .ok(_) { assert false }
+    .err(e) { assert e.code == 9 && invalid.buffered() == 4usize }
+  }
+}
+''', strip=True)
+    assert subprocess.check_output([exe, "0"], timeout=5) == b"abcd"
+    traced = subprocess.run([compiler, "trace", exe.with_suffix(".swt"), "--", "0"],
+                            cwd=directory, check=True, capture_output=True, timeout=30)
+    report = json.loads((directory / "trace.json").read_bytes())
+    assert traced.stdout == b"abcd" and report["writeBytes"] == 4 and not report["invalid"]
+    assert any(f["name"] == "io_write_all_fd" and f["writeBytes"] == 4 for f in report["functions"])
+    if not shutil.which("strace"):
+        print("SKIP injected write errors (no strace)")
+        return
+    for fault, code, output in (("error=EINTR", 0, b"abcd"), ("retval=0", 5, b"abcd"),
+                                ("error=ENOSPC", 28, b"abcd"), ("retval=2", 0, b"cd")):
+        # A simulated two-byte write transfers no real bytes. The second
+        # syscall must receive exactly the unreported suffix.
+        r = subprocess.run(["strace", "-qq", "-e", "trace=write", "-e",
+                            f"inject=write:{fault}:when=1", exe, str(code)],
+                           capture_output=True, timeout=10)
+        if r.returncode and b"ptrace" in r.stderr and b"Operation not permitted" in r.stderr:
+            print("SKIP injected write errors (child tracing unavailable)")
+            return
+        assert r.returncode == 0 and b"INJECTED" in r.stderr and r.stdout == output, (fault, r)
+    print("PASS stripped writer: EINTR, zero progress, ENOSPC, short transfer and retry")
 
 
 def check_line_limits(compiler, directory):
@@ -633,6 +752,8 @@ def check_line_limits(compiler, directory):
 
 
 def check(compiler, directory):
+    check_decimal_wide(compiler, directory)
+    check_write_errors(compiler, directory)
     check_line_limits(compiler, directory)
     values = [-2**63, -100, -9, 0, 9, 10, 100, 2**63-1, 0, 99, 2**32, 2**63, 2**64-1]
     pairs = b"".join(f"{n}={n}\n".encode() for n in values)
@@ -683,7 +804,7 @@ def check(compiler, directory):
             got = subprocess.run([*runner, exe], input=sample, capture_output=True, timeout=10)
             assert got.returncode == 0 and got.stdout == sample, (n, got.stderr)
         print(f"PASS {target} buffered and vectored I/O, allocation-free integers, shared buffers, EOF and errors")
-        exe = build(compiler, directory, "partial", PARTIAL, target)
+        exe = build(compiler, directory, "partial", PARTIAL, target, strip=True)
         with subprocess.Popen([*runner, exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, bufsize=0, preexec_fn=pipe_setup) as proc:
             try:

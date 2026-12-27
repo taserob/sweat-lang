@@ -2,7 +2,7 @@
 """Focused regression tests for Track 3 optimizations:
 1. while-loop positive divisor & bounded counter proofs + zero-idiv modular shortcut
 2. Dominated fixed-array index & bounds-check CSE + direct imm32 64-bit array stores
-3. Stepped-scan (step == 2) R11 s.ptr hoisting & paired even/odd split with inner loops
+3. Stepped scans with a register-held byte pointer and checked odd tails
 
 Tests exact differential parity across:
   - --no-opt
@@ -640,10 +640,11 @@ def run_positive(compiler, work):
     a_bnd = asm_fn(compiler, src, "while_bounded_const")
     assert not re.search(r"\tinc\s+\S+\n\s+[0-9a-f]+:\s+[0-9a-f ]+\tjo\b", a_bnd), a_bnd
 
-    # 4. while_neg_dividend & while_neg_const_dividend: MUST keep `jl` for negative dividend!
+    # 4. Negative dividends need a signed branch to IDIV. The out-of-line
+    #    path tests the saved sum directly; the inline one compares with d.
     for fn in ("while_neg_dividend", "while_neg_const_dividend"):
         a = asm_fn(compiler, src, fn)
-        assert count_mnem(a, "jl") >= 1, (fn, a)
+        assert count_mnem(a, "jl") or re.search(r"\ttest\s+(\w+),\1\n[^\n]+\tjs\b", a), (fn, a)
         assert count_mnem(a, "idiv") >= 1, (fn, a)
 
     # 5. unique_bytes: single `cmp ..., 0x101` bounds check + direct `mov QWORD PTR [...], 0x1`
@@ -667,11 +668,14 @@ def run_positive(compiler, work):
     assert not re.search(r"\tmov\s+QWORD PTR \[[^\]]+\],0x", a_i64), a_i64
     assert count_mnem(a_i64, "movabs") >= 3, a_i64
 
-    # 8. components: R11 hoisted s.ptr, `+0x1]` paired byte load, even mask `0xfffffffffffffffe`
+    # 8. The scan can keep the view in RDI:RSI, or hoist the base into R11.
+    #    An unsplit loop must guard the second byte before the access.
     a_comp = asm_fn(compiler, src, "components")
-    assert "r11" in a_comp, a_comp
+    assert re.search(r"BYTE PTR \[(r11|rdi)\+\w+\*1\]", a_comp), a_comp
     assert "+0x1]" in a_comp, a_comp
-    assert "0xfffffffffffffffe" in a_comp, a_comp
+    if "0xfffffffffffffffe" not in a_comp:
+        assert re.search(r"\tlea\s+(\w+),\[[^]]+\+0x1\]\n[^\n]*\tcmp\s+\1,rsi\n"
+                         r"[^\n]*\tjae\b[^\n]*\n[^\n]*BYTE PTR \[rdi\+\1\*1\]", a_comp), a_comp
 
     print(f"PASS positive parity (noopt/release/dbg{'/aarch64' if QEMU else ''}) and x86-64 disassembly assertions")
 

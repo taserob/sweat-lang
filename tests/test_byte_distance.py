@@ -57,6 +57,15 @@ fn previous(a: ArgView) -> Int {
   total
 }
 
+fn power(x: Int) -> Int { x * x }
+
+@inline(never)
+fn squares(a: ArgView) -> Int {
+  var total = 0
+  for i in 1..a.size { total += power(a[i] - a[i - 1]) }
+  total
+}
+
 @inline(never)
 fn windowed(a: ArgView) -> Int {
   var total = 0
@@ -197,6 +206,7 @@ fn pages(original: ArgView, short: Int) unsafe io {
     assert swapped(a, b) == n * (256 - n)
     assert pair(b, b, 0) == 0
     assert previous(a) == (n > 0 ? n - 1 : 0)
+    assert squares(a) == (n > 0 ? n - 1 : 0)
     assert windowed(b) == (n > 5 ? 5 * (n - 5) : 0)
   }
   store_u64(addr_of(a), 8usize, 256u64)
@@ -228,7 +238,7 @@ fn main() io {
   if mode == 7 { println("{forward(a.to_string())}"); return }
   if mode == 8 { unsafe { pages(a, x) }; return }
   if mode == 9 { println("{strings(a.to_string(), b.to_string())}"); return }
-  println("{pair(a, b, 0)} {swapped(a, b)} {saved(a, b)} {previous(a)} {windowed(a)}")
+  println("{pair(a, b, 0)} {swapped(a, b)} {saved(a, b)} {previous(a)} {windowed(a)} {squares(a)}")
   println("{strings(a.to_string(), b.to_string())} {live(a, b, x)} {step_two(a, b)} {effects(a, b)}")
   if a.size > 0 { println("{forward(a.to_string())}") }
 }
@@ -243,7 +253,7 @@ EXPECTED = {
 
 
 def check_emission(exe, notes, simd):
-    declined = {"change_bound", "contract", "unused", "shifted", "step_two", "effects"}
+    declined = {"change_bound", "contract", "unused", "shifted", "step_two", "effects", "squares"}
     applied = set()
     for row in notes:
         if row.get("pass") != "byte-distance":
@@ -267,6 +277,10 @@ def check_emission(exe, notes, simd):
         assert match, fn
         body = match[1]
         assert ("psadbw" in body) == (fn in applied), (fn, body)
+        if fn == "squares" and simd:
+            # A square is a checked product, never an absolute distance.
+            # The byte difference fits and only accumulation can overflow.
+            assert re.search(r"\bimul\s+rax,\s*rax", body) and len(re.findall(r"\bjo\b", body)) == 1, body
         if fn in applied:
             assert re.search(r"movdqu\s+xmm0,.*movdqu\s+xmm1,.*psadbw\s+xmm0,\s*xmm1.*"
                              r"paddq\s+xmm2,\s*xmm0.*pshufd.*paddq.*\bjo\b", body, re.S), body
@@ -287,7 +301,8 @@ def values(exe):
         prev = sum(abs(x - y) for x, y in zip(a, a[1:]))
         window = sum(abs(x - y) for x, y in zip(a, a[5:]))
         live = 9 * total + 4 * seed + 13 + (5 if seed > 0 else 0)
-        want = f"{total} {total} {total + size} {prev} {window}\n"
+        squares = sum((x - y) ** 2 for x, y in zip(a, a[1:]))
+        want = f"{total} {total} {total + size} {prev} {window} {squares}\n"
         want += f"{total} {live} {sum(differences[::2])} {total + size}\n"
         if size:
             want += f"{prev}\n"

@@ -42,7 +42,16 @@ them before the chunk loop or diverts to scalar):
   Body `k++` overflow is replayed at the scalar head; the mismatch-lane
   law keeps the advanced index in range so that replay is exact.
 
-Out of scope: the nested prefix-scan-skip emitter, non-x86 backends
+The nested maximum laws also cover `emit_bounded_prefix_max`. They
+assume the matcher identified a private zero-based prefix count and a
+single maximum update on an immutable view. The two spans share a
+receiver; the outer index is strictly below a proven length bound.
+
+The mismatch laws cover `emit_byte_mismatch` after the original range
+entry test. A constant Boolean write followed by an immediate break is
+the only permitted effect. The two headers need not be the same length.
+
+Out of scope: the fallback prefix-scan-skip emitter, non-x86 backends
 (scalar), and opt's full shape matching beyond the crossed-receiver
 rebinding guarded below (the laws assume the plan pairing is correct).
 """
@@ -110,7 +119,7 @@ def _ordered(text, snippets, where):
 
 def guard_source():
     codegen = CODEGEN.read_text()
-    emit = _slice(codegen, "fn emit_byte_prefix_match", "fn emit_prefix_scan_skip_preheader")
+    emit = _slice(codegen, "fn emit_byte_prefix_match", "fn prefix_candidates")
     _ordered(emit, [
         # gate: DWARF/inline arrive via x64_plain_body (checked below)
         "if (cg.no_simd || cg.freestanding || cg.target_win64 || !x64_plain_body(cg) || cg.licm_len != 0usize || cg.av_sym != 0u32 || cg.drops.above(cg.scope_depth) || cg.defers.above(cg.scope_depth) || (cg.used_xmm_mask & 0x1fu32) != 0u32) { return false }",
@@ -153,6 +162,85 @@ def guard_source():
         "recv1 = right recv2 = left",
         "Option.some(BytePrefixMatch(receiver: recv1, receiver2: recv2",
     ], "opt.swt opt_byte_prefix_match crossed pairing")
+    nested = _slice(opt_src, "pub fn opt_prefix_scan_skip", "fn leaf_ok")
+    _ordered(nested, [
+        "n.kind != NK_EX_FOR || n.flags != 0u32",
+        "rg.kind != NK_EX_RANGE || rg.c != 0u32 || rg.flags != 0u32",
+        "if ast_list_len(ast, sequence) == 1usize",
+        "assignment.kind != NK_ST_ASSIGN || assignment.flags != ASN_MAX",
+        "rhs.kind != NK_EX_BLOCK || rhs.b != 0u32",
+        "if ast_list_len(ast, sequence) != 3usize { return Option.none }",
+        "if plan.receiver != plan.receiver2 { return Option.none }",
+        "if !k_ok { return Option.none }",
+        "if tail.kind != NK_ST_EXPR || tail.flags != 0u32 { return Option.none }",
+        "if meta_get(p, value).sym_id != k_sym || meta_get(p, value).flags != 0u32",
+        "if best_sym == j_sym || best_sym == k_sym || best_sym == plan.receiver",
+        "if bs.kind != SK_LOCAL && !(bs.kind == SK_PARAM && sym_pmode(bs) == PMODE_OWNED)",
+        "if (rs.flags & SF_MUTATED) != 0u32 { return Option.none }",
+    ], "opt.swt opt_prefix_scan_skip")
+    bounded = _slice(codegen, "fn emit_bounded_prefix_max", "fn emit_prefix_scan_skip_preheader")
+    _ordered(bounded, [
+        "!plan.signed || cg.no_simd || !x64_plain_native(p, cg)",
+        "binding_limit(cg, plan.a_sym) == UNKNOWN_INDEX",
+        "binding_bound(cg, plan.a_sym, LIMIT_END_EXCLUSIVE) != to_u64(limit)",
+        "binding_bound(cg, limit, LIMIT_LE_LEN_OF) != to_u64(plan.receiver)",
+        "for id in [plan.hi_expr, plan.lim2]",
+        "direct_binding(ast, p, len) != plan.receiver",
+        "!nonnegative_dividend(it, ast, p, cg, plan.lo_expr)",
+        "if slot == 0u8 || slot > 7u8 { return false }",
+        "if (mask & bit) != 0u32 { return false }",
+        "x64_sub_rr(inout a, inout cg.x, RDX, RAX) x64_jcc(inout a, inout cg.x, CC_LE, done)",
+        "x64_cmovcc_rr(inout a, inout cg.x, CC_S, best, RAX)",
+        "x64_cmp_rr(inout a, inout cg.x, R10, best) x64_jcc(inout a, inout cg.x, CC_BE, done)",
+        "x64_cmp_rr(inout a, inout cg.x, RDX, best) x64_jcc(inout a, inout cg.x, CC_BE, done)",
+        "x64_cmp_ri(inout a, inout cg.x, best, 3i32) x64_jcc(inout a, inout cg.x, CC_B, single)",
+        "prefix_candidates(inout a, inout cg.x, best, true, match_prefix, done)",
+        "x64_bind_label(inout cg.x, single) prefix_candidates(inout a, inout cg.x, best, false, match_prefix, done)",
+        "prefix_min_into(inout a, inout cg.x, R10)",
+        "x64_cmp_ri(inout a, inout cg.x, RCX, 16i32) x64_jcc(inout a, inout cg.x, CC_B, tail)",
+        "x64_cmovcc_rr(inout a, inout cg.x, CC_B, best, k)",
+    ], "codegen.swt emit_bounded_prefix_max")
+    candidates = _slice(codegen, "fn prefix_candidates", "fn emit_bounded_prefix_max")
+    _ordered(candidates, [
+        "let width = if word { 19i32 } else { 16i32 }",
+        "x64_cmp_ri(inout a, inout x, RDX, width) x64_jcc(inout a, inout x, CC_B, check_tail)",
+        "for disp in 0..4",
+        "x64_movdqu_xm(inout a, inout x, reg, RDI, to_i32(disp))",
+        "x64_pcmpeqd_rr(inout a, inout x, reg, XMM2)",
+        "if disp != 0 { x64_por_rr(inout a, inout x, XMM0, XMM1) }",
+        "x64_pmovmskb_rx(inout a, inout x, RCX, XMM0)",
+        "x64_jcc(inout a, inout x, CC_NE, group)",
+        "x64_add_ri(inout a, inout x, RDI, 16i32) x64_sub_ri(inout a, inout x, RDX, 16i32)",
+        "x64_bsf32_rr(inout a, inout x, RCX, RCX)",
+        "x64_jmp(inout a, inout x, check_tail)",
+        "x64_bind_label(inout x, tail)",
+        "x64_bind_label(inout x, check_tail)",
+        "x64_cmp_rr(inout a, inout x, RDX, best) x64_jcc(inout a, inout x, CC_A, tail)",
+    ], "codegen.swt prefix_candidates")
+
+    mismatch = _slice(codegen, "fn emit_byte_mismatch", "fn emit_byte_bitset_quantifier")
+    _ordered(mismatch, [
+        "!x64_plain_native(p, cg)",
+        "rg.kind != NK_EX_RANGE || rg.flags != 0u32 || rg.c != 0u32",
+        "if lhs == 0u32 || rhs == 0u32 { return }",
+        "direct_binding(ast, p, opt_string_length_place(it, ast, p, rg.b)) != recv",
+        "direct_binding(ast, p, opt_string_length_place(it, ast, p, sub.a)) != recv",
+        "if prefix != recv {",
+        "x64_cmp64_mi(inout a, inout cg.x, RBP, prefix_off + 8i32, 8i32)",
+        "x64_jcc(inout a, inout cg.x, CC_B, scalar)",
+        "x64_sub_rr(inout a, inout cg.x, RAX, idx) x64_jcc(inout a, inout cg.x, CC_B, scalar)",
+        "x64_cmp_ri(inout a, inout cg.x, RAX, 8i32) x64_jcc(inout a, inout cg.x, CC_B, scalar)",
+        "x64_mov_rm64_sib(inout a, inout cg.x, RAX, base, idx, 0u32)",
+        "x64_cmp_ri(inout a, inout cg.x, RCX, 8i32) x64_jcc(inout a, inout cg.x, CC_B, scalar)",
+        "x64_cmp_ri(inout a, inout cg.x, RAX, 8i32) x64_jcc(inout a, inout cg.x, CC_B, scalar)",
+        "x64_sub_rr(inout a, inout cg.x, RAX, delta) x64_jcc(inout a, inout cg.x, CC_B, scalar)",
+        "if offset != 0u8 { x64_cmp_ri(inout a, inout cg.x, RAX, 8i32) x64_jcc(inout a, inout cg.x, CC_B, scalar)",
+        "x64_mov_rm64_sib(inout a, inout cg.x, RAX, base, pos, 0u32)",
+        "x64_cmp_rm64(inout a, inout cg.x, RAX, prefix_base, 0i32)",
+        "x64_jmp(inout a, inout cg.x, done)",
+        "x64_add_ri(inout a, inout cg.x, idx, 8i32)",
+        "end.compare(inout a, inout cg.x, idx) x64_jcc(inout a, inout cg.x, CC_E, done)",
+    ], "codegen.swt emit_byte_mismatch")
 
     # RA slots (opt_direct_gpr leaves, idx) must stay clear of emitter scratch.
     i = opt_src.index("pub fn opt_reg_x64")
@@ -193,7 +281,80 @@ def _block_laws(tag, lo, hi):
                                           p1n <= n1, p2n <= n2, p1n <= l1, p2n <= l2)))
 
 
+def prove_maximum():
+    n, i, end, j, k, seed, t = z3.Ints("size pivot end start length seed offset")
+    left, right = end - i, n - j
+    best = z3.If(seed < 0, 0, seed)
+    nonempty = z3.And(0 <= i, i < end, end <= n, n <= I64MAX, 0 <= j, j < n)
+    prefix = z3.And(nonempty, 0 <= k, k <= left, k <= right)
+    prove("maximum: a nonempty range may clamp the seed to zero",
+          z3.Implies(prefix, z3.If(k > seed, k, seed) == z3.If(k > best, k, best)))
+    prove("maximum: even the terminating additions fit signed Int",
+          z3.Implies(prefix, z3.And(i + k <= I64MAX, j + k <= I64MAX,
+                                   z3.Implies(z3.And(k < left, k < right),
+                                              z3.And(k + 1 <= I64MAX, i + k < n, j + k < n)))))
+    prove("maximum: a short span rules out every later candidate",
+          z3.Implies(z3.And(prefix, z3.Or(left <= best, right <= best),
+                            t >= 0, k <= right - t), k <= best))
+    prove_sat("maximum: an empty range must preserve a negative seed",
+              [n >= 0, j >= n, seed < 0], best != seed)
+    for width in (1, 4):
+        active = z3.And(prefix, best >= width - 1, best < left, best < right)
+        prove(f"maximum: {width}-byte pivot and candidate fit; mismatches cannot improve",
+              z3.Implies(active, z3.And(i + width <= end, j + width <= n,
+                                        z3.Implies(k < width, k <= best))))
+        prove(f"maximum: {width}-byte filter, all shifted vector loads fit",
+              z3.Implies(z3.And(active, right >= 15 + width, 0 <= t, t < width),
+                         z3.And(j + t + 16 <= n, j + 16 <= n)))
+
+    # Four pcmpeqd alignments, OR, pmovmskb and BSF. No correlation
+    # assumptions on the sixteen candidate words are needed.
+    hits = [z3.Bool(f"word_match_{lane}") for lane in range(16)]
+    groups = [z3.Or(hits[lo:lo+4]) for lo in range(0, 16, 4)]
+    first = z3.IntVal(16)
+    for g in reversed(range(4)):
+        first = z3.If(groups[g], 4*g, first)
+    prove("maximum: no matching word precedes the first selected group",
+          z3.And(*[z3.Implies(hit, first <= lane) for lane, hit in enumerate(hits)]))
+    prove("maximum: an empty mask rejects exactly sixteen starts",
+          (first == 16) == z3.Not(z3.Or(hits)))
+    prove_sat("maximum: 18 bytes would allow the shifted load to cross the end",
+              [nonempty, right == 18], j + 3 + 16 > n)
+
+
+def prove_mismatch():
+    length, start, count = z3.BitVecs("header start count", 64)
+    # Real signed header lengths have the sign bit clear. The range
+    # condition has already excluded nonpositive counts.
+    prove("mismatch: negative signed bias cannot pass the borrow test",
+          z3.Implies(z3.And(length >= 0, z3.UGE(length, start)), start >= 0))
+    prove("mismatch: signed ranges have at least eight iterations",
+          z3.Implies(z3.And(count > 0, z3.UGE(count, 8)), count >= 8))
+    wide = lambda value: z3.ZeroExt(1, value)
+    prove("mismatch: offset and relative comparisons fit the source and permit exact advancement",
+          z3.Implies(z3.And(z3.UGE(length, start), z3.UGE(length - start, 8)),
+                     z3.And(z3.ULE(wide(start) + 8, wide(length)),
+                            wide(start + 8) == wide(start) + 8,
+                            z3.Implies(length >= 0, start + 8 >= 0))))
+    prove("mismatch: a suffix uses the guarded count as its remaining length",
+          z3.Implies(z3.And(z3.UGE(length, count), z3.UGE(count, 8)),
+                     z3.And(z3.ULE(wide(length - count) + 8, wide(length)),
+                            z3.Implies(length >= 0, length - count >= 0))))
+    n, m, pos, lane = z3.Ints("nbytes mbytes offset byte_lane")
+    prove("mismatch: both loads fit when either the headers coincide or the prefix guard passes",
+          z3.Implies(z3.And(0 <= pos, pos + 8 <= n, z3.Or(n == m, m >= 8), 0 <= lane, lane < 8),
+                     z3.And(pos + lane < n, lane < m, pos + lane - pos == lane)))
+    prove_sat("mismatch: checking only the shifted word permits a short second header",
+              [0 <= pos, pos + 8 <= n, 0 < m, 0 <= lane, lane < 8], lane >= m)
+    left, right = z3.BitVecs("left_word right_word", 64)
+    prove("mismatch: word inequality iff some scalar comparison would break",
+          (left != right) == z3.Or(*[z3.Extract(i+7, i, left) != z3.Extract(i+7, i, right)
+                                     for i in range(0, 64, 8)]))
+
+
 def prove_laws():
+    prove_mismatch()
+    prove_maximum()
     _block_laws("signed", 0, I64MAX)
     _block_laws("unsigned", 0, U64MAX)
 

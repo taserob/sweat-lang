@@ -1,8 +1,11 @@
 """Execution order, receiver lifetimes and trap sites of Sweat loop expressions."""
 import argparse
+import operator
 from pathlib import Path
 import platform
+import re
 import shutil
+import subprocess
 import tempfile
 
 from test_backends import run_wasm_wasi
@@ -60,6 +63,7 @@ var lengths: Int = 0
 var reads: Int = 0
 struct Source { n: USize }
 impl Source {
+  fn positive(ref self) -> Bool { reads++; self.n>0usize }
   fn len(ref self) -> USize { lengths++; self.n }
   fn index(ref self, i: USize) -> Int { reads++; to_int(i) }
 }
@@ -111,6 +115,25 @@ fn ref_and_join_checks() -> Bool {
 struct Pkt { tag: U8, bytes: [U8; 3] }
 
 fn controls() {
+  let links = chain.positive i=3 {
+    assert i>0
+    Source(n: 1usize)
+  }
+  assert links == 3 && reads == 2
+  reads = 0
+  var scores
+  let winner = argmax i=4 for j=2 if i!=1 {
+    scores++
+    j-i
+  }
+  assert winner == 0 && scores == 6
+  assert (argmin i=4: i%2) == 0
+  assert (argmax i=2: Int.min) == 0 && (argmin i=2: Int.max) == 0
+  assert (argmin(83) i=3 if i<0: 9/i) == 83 && (argmax i=0: i) == -1
+  assert (argmax(9usize) i,x=[2,8,8]: x) == 1usize
+  assert (sum.square i=4: i-2) == 6 && (sum.abs i=4: i-2) == 4
+  assert (sum exclusive sum i=5 if i%2==0: i+1) == 5
+  assert (max exclusive sum i=2 for j=2: i+j) == 2
   assert CT == 1206
   assert INDEXED == 63 && NESTED == 5
   let total_ct = comptime { sum i,x=[10,20,30]: to_int(i)+x }
@@ -232,6 +255,90 @@ fn main() io {
 PROGRAM = PROGRAM.replace("__BIG_MARK__", ",".join(f"mark({i})" for i in range(200)))
 PROGRAM = PROGRAM.replace("__BIG_EVEN__", ",".join(str(2 * i) for i in range(200)))
 
+SEARCHES = """@forbid(unsafe)
+module searches
+use std.io (println)
+
+fn find(n: Int) -> Int { n+1 }
+fn min(n: Int) -> Int { n-1 }
+fn product(n: Int) -> Int { n*2 }
+fn streak(n: Int) -> Int { n+2 }
+fn chain(n: Int) -> Int { n+3 }
+fn mark(inout trace: Int, x: Int) -> Int { trace = 10*trace+x; x }
+const FIRST: Int = comptime { find i=1..10 for j=3: i+j==7 }
+const BEST: Int = comptime { streak i=10: i%4!=3 }
+const SERIES: Int = comptime { chain i=4: 12/i>1 }
+const LOW: Int = comptime { min(9) x=[3,7,4]: x }
+const PROD: Int = comptime { product i=1..=4: i }
+
+fn main() io {
+  assert find(9)==10 && min(3)==2 && product(8)==16 && streak(2)==4
+  assert FIRST==5 && BEST==3 && LOW==3 && PROD==24
+  assert (product i=0: i)==1
+  assert (product i=1..7 by 2: i)==15
+  assert (product i=3 for j=3 if i==j: i+j+1)==15
+  assert (min i=1..=5: i)==0 && (min i=-5..0: i)==-5
+  assert (min(10) (a,b)=[(2,3),(4,7)]: a+b)==5
+  assert (find i=0: true)==-1 && (find(5) i=1: false)==5
+  assert (find x=[5,2,4]: x%2==0)==2
+  assert (find(99usize) i,x=[5,2,4]: x%2==0)==1usize
+  assert (find i=10 if i>0: 12/i==4)==3
+  assert (find i=1..=Int.max: i==1||1/(i-2)>0)==1
+  var trace
+  let hit = find(mark(inout trace, 1)) i=mark(inout trace, 3) for j=mark(inout trace, 2) {
+    if i==0 { break }
+    j==0
+  }
+  assert hit==1 && trace==1322
+  let shadowed = find i=2..5 for i=3 { i==1 }
+  assert shadowed==2
+  let shadowed2 = find i=3..6 { let i = 8; i==8 }
+  assert shadowed2==3
+  trace=0
+  let negative = find i=-1..3 for j=4 for k=3 {
+    trace++
+    if k==0 { continue }
+    k==1
+  }
+  assert trace==2 && negative == -1
+  trace=0
+  let p = product i=4 { trace++; i }
+  assert p==0 && trace==4
+  trace=0
+  let best = streak(mark(inout trace, 1)) i=mark(inout trace, 5): i!=0&&i!=3
+  assert best==3 && trace==15
+  var reset = 7
+  let snapshot = streak(reset) i=3 { reset++; i==1 }
+  assert snapshot==8 && reset==10
+  assert (streak i=0: true)==0 && (streak(1) i=0: true)==0
+  assert (streak i=7 if i!=3: i!=2)==3
+  assert (streak i=2 for j=3: i+j!=0)==5
+  assert (streak(1) i=3: false)==1
+  assert (streak(5) i=2: true)==2
+  assert (streak(1) i=4: i==0||i==1||i==3)==2
+  assert chain(3)==6 && SERIES==4
+  assert (chain i=0: 10/i==0)==0 && (chain i=1: 10/i==0)==1
+  assert (chain i=-4..2: i!=0)==4
+  assert (chain i=3..9 by 2: i!=5)==2
+  assert (chain i=7 if i>1: 4/(i-2)>0)==5
+  assert (chain i=5 if i>10: 1/i==1)==0
+  assert (chain i=3 for j=2: i!=1||j!=0)==4
+  assert (chain bits b=31: b==1)==5
+  assert (chain x=[0,2,4,6]: 8/x>0)==4
+  assert (chain x=[1,2,3,4]: false)==1
+  trace=0
+  let linked = chain i=10 if i>=2 {
+    trace++
+    let d = 12/(i-2)
+    if i==4 { continue }
+    if i==7 { break }
+    d>1
+  }
+  assert trace==5 && linked==4
+  println("ok")
+}
+"""
+
 
 LENGTHS = """@forbid(unsafe)
 module lengths
@@ -317,6 +424,569 @@ fn main() io {
 """
 
 
+SCALED = """@forbid(unsafe)
+module scaled
+use std.io (println)
+
+const CT: Int = comptime {
+  product while k=1..=3 over k: k+1
+}
+const CODE: Int = comptime { pack 10 i=1..4 mod 13:i }
+fn mark(inout log: Int, x: Int) -> Int { log=10*log+x; x }
+fn advance(inout x: Int) { x++ }
+fn mod(x: Int) -> Int { x+1 }
+dispatch calculate(k, n) {
+  each i = n
+  span rest = 1..n
+  0 product over i+1:i+2
+  1 sum while 1..= mod i:7
+  2 product 1..=4 over i:i+1
+  3 sum rest mod n:i
+  4 sum mod=3:mod
+  5 sum while mod 7:i
+  6 sum while if i>1 mod 7:i
+  7 sum while by 2 mod 7:i
+  _ sum over=3:over
+}
+fn main() io {
+  assert CT==4 && mod(2)==3
+  assert CODE==6
+  var base=10
+  let sequence = pack base d=1..4 {
+    base++
+    d
+  }
+  assert sequence==123 && base==13
+  let folded = pack base d=1..4 mod base {
+    let base = d
+    base
+  }
+  assert folded==3
+  assert (pack 10 i=0 mod 0:i)==0
+  assert (pack 10 i=1..4 mod 13:-i)==-6
+  assert (pack 10 i=1..4 mod i+2:i)==3
+  assert (pack 10 i=2 for j=2:i*2+j)==123
+  assert (pack 10 digits d=902:d)==209
+  assert (pack 10 i=1..4 over 2:i)==6
+  var denom=1
+  let packed = pack 10 i=1..4 mod denom {
+    defer advance(inout denom)
+    if i==2 { continue }
+    i
+  }
+  assert packed==1 && denom==4
+  assert calculate(0,5)==6 && calculate(1,4)==1 && calculate(2,7)==5
+  assert calculate(3,4)==2 && calculate(4,9)==3 && calculate(5,5)==3
+  assert calculate(6,4)==5 && calculate(7,5)==6 && calculate(8,4)==3
+  assert (product i=0 over 0:i)==1 && (sum i=2 if false mod 0:i)==0
+  assert (sum i=2 mod 5: -7)== -4 && (product i=2 over -2:5)==5
+  assert (sum i=2 for j=3 mod 7: i+j)==2
+  assert (sum digits d=321 mod 4:d)==2
+  var log
+  let ordered = product i=3 if i>0 over mark(inout log, 2) {
+    if i==1 { continue }
+    mark(inout log, 8)
+  }
+  assert ordered==4 && log==82
+  var limit=5
+  let live = sum while i=0..limit {
+    limit--
+    i
+  }
+  assert live==3 && limit==2
+  let divisor=3
+  let scoped = sum i=2 over divisor {
+    let divisor=12
+    divisor
+  }
+  assert scoped==5
+  var factor=1
+  let cleaned = sum i=2 over factor {
+    defer advance(inout factor)
+    12
+  }
+  assert cleaned==6 && factor==3
+  assert (sum while i=1, i<7 by 2 if i!=3 mod 5:i)==1
+  assert (product while i=Int.max..=Int.max mod 0 { if i>0 { break }; i })==1
+  println("ok")
+}
+"""
+
+
+DIGITS = """@forbid(unsafe)
+module positional
+use std.io (println)
+
+const CT: Int = comptime {
+  sum digits d in 507 for bits b=d: b
+}
+fn source(inout hits: Int, n: Int) -> Int { hits++; n }
+fn digits(bits: Int) -> Int { bits * 10 }
+fn divisions(exact: Int) -> Int { exact * 2 }
+fn divides(x: Int) -> Int { x+1 }
+call_divides n = x:=n divides(x)
+is_factor(flag,n) -> Bool = flag divides n
+subtract(divides) = x:=1 divides-1
+strip_power(n,d) = x:=n if x==0 return 0 while x/=d exactly x
+strip_two n = x:=n while x/=2 exactly x
+fn trace(inout path: Int, k: Int) -> Int { path=path*10+k; k }
+fn change(inout d: Int) -> Int { d=4; 9 }
+dispatch traverse(which, number) -> total {
+  var x = number
+  digits of x
+  each idx = number
+  span bits = 0..number
+  0 sum bits
+  1 pack bits(8)
+  2 pack digits
+  3 x+=1 sum quotients(3)
+  4 for digits d:total+=d
+  5 steps(1) divisions(7)
+  6 steps exact divisions(3)
+  7 sum digits d:d
+  8 sum bits:idx
+  9 sum bits of=7:of
+  10 x=0 pack bits(4) of number
+  11 sum quotients(2) q:q
+  12 for digits d {x=0 total+=d}
+  13 sum bits=3:bits
+  14 sum digits of:of
+  _ sum digits
+}
+dispatch direct(k, num) {
+  digits of num
+  0 sum bits
+  _ steps exact divisions(2)
+}
+fn first_even(n: Int) -> Int {
+  for digits d in n { if d%2 == 0 return d }
+  -1
+}
+dispatch pack(which, n) -> v {
+  var x = n
+  each i = n
+  0 sum bits b=x:b
+  1 for bits(8) b=x:v=v*2+b
+  2 for digits d=x v=v*10+d
+  3 sum for digits d=i:d
+  4 find(11) digits d=x:d>2
+  5 max(-1) bits(4) b=x:b
+  6 pack bits(8) of x
+  7 sum quotients(5) of x
+  8 pack digits of x
+  _ sum digits(3) d=x:d
+}
+fn main() io {
+  assert CT == 5
+  assert digits(5) == 50 && (sum bits=4: bits) == 6
+  assert (sum digits=4: digits) == 6
+  assert (sum bits b in 0: 1/b) == 0
+  assert (count digits _=Int.min: true) == 0
+  assert (sum bits b in Int.max: b) == 63
+  assert (sum bits(64) b in Int.min: b) == -1
+  assert (sum digits(20) d=Int.min:d) == -89
+  assert (sum digits d=9025 if d%2==1:d) == 14
+  assert first_even(14037) == 0 && first_even(573) == -1
+  assert pack(0,25)==3 && pack(0,-1)==0
+  assert pack(1,25)==152 && pack(1,-25)== -152
+  assert pack(2,12030)==3021 && pack(2,0)==0
+  assert pack(3,12)==48 && pack(4,8171)==7 && pack(4,12)==11
+  assert pack(5,0)==0 && pack(99,4321)==6
+  assert pack(6,-25)== -152 && pack(7,125)==31 && pack(8,12030)==3021
+  assert (sum bits of=7:of)==3 && (sum digits of in 12:of)==3
+  assert (sum bits of Int.max)==63 && (sum bits(64) of Int.min)== -1
+  assert (pack bits(64) of Int.min)== -1 && (pack digits(4) of -72)== -2700
+  assert (pack digits of Int.min)==0 && (sum digits of 19 + 1)==11
+  assert (sum digits of (19 + 1))==2 && (pack bits of 0)==0
+  assert (sum quotients(2) of Int.max)==Int.max-63
+  assert (sum quotients(2) of Int.min)==0
+  assert (sum quotients(9223372036854775807) of Int.max)==1
+  assert (sum quotients(3) q=28:q)==13
+  assert (count quotients(3) q=28:q==0)==1
+  assert (sum quotients(2) q=13 for bits b=q:b)==5
+  var digit = 17
+  var reduction = 123
+  var calls
+  assert (pack digits(0) of source(inout calls, 42))==0 && calls==1
+  assert (sum bits of source(inout calls, digit))==2 && calls==2
+  for quotients(10) q in source(inout calls, reduction) {
+    reduction=0
+    if q==12 continue
+    digit+=q
+  }
+  assert calls==3 && digit==18 && reduction==0
+  assert divisions(9)==18
+  assert call_divides(8)==9 && subtract(5)==4
+  assert is_factor(2,6) && !is_factor(3,7)
+  let byte=8u8
+  assert 2 divides byte && byte divides 16u8
+  assert traverse(0,7)==3 && traverse(1,-25)== -152 && traverse(2,270)==72
+  assert traverse(3,26)==13 && traverse(4,123)==6
+  assert traverse(5,48)==2 && traverse(5,49)==3 && traverse(5,-49)==1
+  assert traverse(6,-81)==4 && traverse(7,103)==4 && traverse(8,5)==10
+  assert traverse(9,1)==3 && traverse(10,3)==12 && traverse(11,15)==11
+  assert traverse(12,123)==6 && traverse(13,17)==3 && traverse(99,34)==7
+  assert traverse(14,73)==10
+  assert direct(0,Int.max)==63 && direct(1,Int.min)==63
+  assert (steps(1) divisions(2) of Int.max)==63
+  assert (steps(1) divisions(2) of Int.min)==1
+  assert (steps(1) divisions(2) of 0)==1
+  assert (steps exact divisions(10) of -1000)==3
+  assert (steps exact divisions(9223372036854775807) of Int.max)==1
+  assert (steps(Int.max) exact divisions(2) of 1)==Int.max
+  var path
+  assert (steps(trace(inout path,2)) divisions(2) of trace(inout path,8))==5 && path==28
+  path=0
+  assert trace(inout path,3) divides trace(inout path,9) && path==39
+  var divisor=3
+  assert divisor divides change(inout divisor) && divisor==4
+  assert !(3 divides -8) && 7 divides 0 && 2 divides Int.min
+  assert strip_power(-72,3)== -8 && strip_power(72,-2)== -9
+  assert strip_power(0,0)==0 && strip_power(11,7)==11
+  assert strip_two(Int.min)== -1 && strip_two(72)==9
+  var divides=81
+  let exactly=3
+  while divides/=exactly exactly
+  assert divides==1
+  let exact=false
+  while exact divides/=2
+  assert divides==1
+  var hits
+  let empty = sum digits(0) d=source(inout hits,91):d
+  assert hits == 1 && empty == 0
+  let found = find(-1) digits d=source(inout hits,342) for bits b=source(inout hits,d) {
+    b==1
+  }
+  assert hits==3 && found==2
+  var y = 10947
+  var z
+  for digits d=y {
+    y=0
+    if d==4 continue
+    if d==0 break
+    z=z*10+d
+  }
+  assert y==0 && z==79
+  var remaining = 52
+  for bits(9) bit in remaining {
+    if bit==0 continue
+    remaining++
+  }
+  assert remaining==55
+  let d = 406
+  assert (sum digits d=d: d) == 10 && d==406
+  assert (sum i=4 for digits d=source(inout hits,i): d)==6 && hits==7
+  assert (sum digits d=302 for digits x=d if x>1:x)==5
+  assert (sum digits d=231 { if d==1 continue; d })==5
+  assert (any bits(3) bit=4: bit==1)
+  assert (all digits d=1111: d==1)
+  println("ok")
+}
+"""
+
+
+PROGRESS = """@forbid(unsafe)
+module progression
+use std.io (println)
+
+const CHECKED: Int = comptime {
+  var v
+  while i = 1, i*i < 50 by 2 {
+    if i==3 { continue }
+    v += i
+  }
+  v
+}
+fn mark(inout trace: Int, v: Int) -> Int { trace=trace*10+v; v }
+fn exit_early() -> Int {
+  while i=Int.max..=Int.max { return i }
+  0
+}
+fn defer_check(inout value: Int, i: Int) { value=value*10+i }
+fn main() io {
+  assert CHECKED==13 && exit_early()==Int.max
+  var trace
+  var total
+  let i = 1
+  while i = mark(inout trace, i)..mark(inout trace, 4) {
+    total += i
+  }
+  assert trace==14444 && total==6 && i==1
+  var last = 10
+  total = 0
+  while j=0..=last {
+    last-=2
+    total+=j
+  }
+  assert total==6 && last==2
+  total = 0
+  while j=1..8 by 2 {
+    if j==3 { j++; continue }
+    total+=j
+  }
+  assert total==7
+  total = 0
+  while j=0..7 {
+    defer defer_check(inout total, j)
+    if j==1 { continue }
+    if j==4 { break }
+    let j=9
+    assert j==9
+  }
+  assert total==1234
+  while k=Int.max..=Int.max { break }
+  while k=Int.max, false { continue }
+  total=0
+  while j=0..4 {
+    while q=0..4 { if q==1 continue; if q==3 break; total+=j }
+  }
+  assert total==12
+  var advance=true
+  while by=2, by<=5 {
+    if by==4 { advance=false; continue }
+    total+=by
+  }
+  assert !advance && total==22
+  println("ok")
+}
+"""
+
+
+STEPS = """@forbid(unsafe)
+module steps_test
+use std.io (println)
+
+const LENGTH: Int = comptime { steps i while i*i<50 }
+const DECIMALS: Int = comptime {
+  var n=706
+  steps while n>0 { n/=10 }
+}
+fn steps(x: Int) -> Int { x+9 }
+fn mark(inout path: Int, digit: Int) { path=path*10+digit }
+fn start(inout calls: Int) -> Int { calls++; 3 }
+fn stop_early() -> Int {
+  steps(Int.max) i while true { return i }
+}
+bits n = x:=n steps while x>0:x/=2
+limit n = steps(2) p while p*p<=n
+dispatch search(key, n) {
+  var x=n
+  each i=n
+  0 steps(1) while x>127:x/=128
+  1 steps k while k<n&&k<6
+  2 sum:steps k while k<i
+  3 steps j while x>j:x--
+  4 steps while x>1:if x%2==0 x/=2 else x--
+  5 steps k while k<x:if k==0 k++ else if k==2 x-- else x-=2
+  _ steps(Int.max) k while false
+}
+fn main() io {
+  assert LENGTH==8 && DECIMALS==3
+  assert steps(1)==10 && bits(32)==6 && bits(-5)==0
+  assert limit(100)==11 && stop_early()==Int.max
+  assert search(0,128)==2 && search(0,1)==1
+  assert search(1,12)==6 && search(1,-1)==0
+  assert search(2,5)==10 && search(3,7)==4
+  assert search(4,17)==5 && search(5,7)==4
+  assert search(9,111)==Int.max
+  var path
+  let k=4
+  let seen=steps(k) k while k<10 {
+    defer mark(inout path, k)
+    if k==4 continue
+    if k==5 k++
+    if k==7 break
+  }
+  assert path==467 && seen==7 && k==4
+  var calls
+  let z=steps(start(inout calls)) i while false
+  assert z==3 && calls==1
+  let changed=steps(start(inout calls)) i while i<7 {
+    i++
+    let i=21
+    assert i==21
+  }
+  assert changed==7 && calls==2
+  var value=30
+  let count=steps(-1) while value>0 {
+    value/=2
+    if value>1 continue
+    if value==0 break
+  }
+  assert value==0 && count==3
+  let items=[1,2,3]
+  let it=steps j while j<3&&items[j]<3
+  assert it==2
+  println("ok")
+}
+"""
+
+
+LIVE_SEARCH = """@forbid(unsafe)
+module live_search
+use std.io (println)
+use std.rt (heap_live_count)
+
+const LAST: Int = comptime { find(0) k=9 down 0:k%4==0 }
+const FIRST: Int = comptime { find i=1 while i<20:i>4->i*i }
+fn mark(inout path: Int, digit: Int) -> Int { path=path*10+digit; digit }
+fn record(inout path: Int, digit: Int) { path=path*10+digit }
+fn names() {
+  let name = find("missing") i=1 while i<5 {
+    let text = "row {i}"
+    i==3
+  } -> text
+  assert name=="row 3"
+}
+fn stop() -> Int {
+  find i=Int.max while true {
+    return 42
+    false
+  }
+}
+dispatch scan(key, ref data: [Int; 4]) {
+  var n=2
+  each i, [prev, x, next]=data
+  0 steps .. while i<4&&x>0
+  1 steps(1) .. while i<4&&x==prev:n++
+  2 find:x==2->next
+  3 all inout n while n<4:data[n]<5?1:0
+  _ find(0) k=4 down 0:all ..k:x>0
+}
+fn main() io {
+  let a=[2,2,0,3]
+  assert scan(0,ref a)==2 && scan(1,ref a)==2 && scan(2,ref a)==2
+  assert scan(3,ref a)==1 && scan(4,ref a)==2
+  assert LAST==8 && FIRST==25 && stop()==42
+  assert (all i=Int.max while false: false)
+  assert !(any i=Int.min down Int.min: true)
+  assert (find i=Int.max while true: true)==Int.max
+  assert (find i=3: false->1/(i-i)) == -1
+  var path
+  let projected = find(mark(inout path,1)) i=mark(inout path,2) for j=3 {
+    let t=i+j+3
+    t==4
+  } -> mark(inout path,t)
+  assert path==124 && projected==4
+  var k=5
+  var limit=1
+  let found = find(9) inout k down limit {
+    if k==5 { limit=3; continue }
+    k==2
+  }
+  assert k==3 && found==9
+  let hit = any inout k while k<9 if k!=3 { k==5 }
+  assert hit && k==5
+  let ended = all inout k while true { break; true }
+  assert ended && k==5
+  let saved = find inout k while true { k++; true }
+  assert saved==5 && k==6
+  let changed = find inout k while true { k++; true } -> k
+  assert changed==7 && k==7
+  var offset=5usize
+  let index=find(0usize) inout offset down 0usize { offset<4usize }
+  assert offset==3usize && index==3usize
+  path=0
+  let direct = find i=4 down 0 {
+    defer record(inout path,i)
+    i==2
+  } -> mark(inout path,9)
+  assert direct==9 && path==4392
+  path=0
+  let with_continue = any i=1 while i<4 {
+    defer record(inout path,i)
+    if i==2 continue
+    i==3
+  }
+  assert with_continue && path==123
+  let live=heap_live_count()
+  names()
+  assert heap_live_count()==live
+  println("ok")
+}
+"""
+
+
+BISECT = """@forbid(unsafe)
+module narrow
+use std.io (println)
+
+const LOW: Int = comptime { bisect i=-9..2: i < -4 }
+const HIGH: Int = comptime { bisect last k=100: k*k <= 80 }
+fn bisect(n: Int) -> Int { n+2 }
+fn mark(inout path: Int, n: Int) -> Int { path=path*10+n; n }
+fn note(inout path: Int, n: Int) { path=path*10+n }
+fn early() -> Int {
+  bisect m=9 {
+    if m==7 return 27
+    m<8
+  }
+}
+// Deliberately shadow an outer binding and keep it in both bounds.
+fn shadow(m: Int) -> Int {
+  let got = bisect m=m-1..m+4 { m>0 }
+  got-m
+}
+dispatch cut(key, n) {
+  each i=n
+  0 bisect last mid=n+1:mid*mid<=n
+  1 bisect last=n:last<3
+  2 sum:bisect pivot in i:pivot<2
+  _ bisect last point in 1..n:point<4
+}
+fn main() io {
+  assert LOW == -4 && HIGH == 8 && bisect(4) == 6 && early() == 27
+  assert shadow(5)==4 && cut(0,80)==8 && cut(0,81)==9 && cut(0,-4)==0
+  assert cut(1,6)==3 && cut(2,5)==7 && cut(3,8)==3
+  for begin in -12..=12 {
+    for end in -12..=12 {
+      for limit in -16..=16 {
+        let first = bisect k=begin..end: k<limit
+        let last = bisect last k in begin..end { k<=limit }
+        let upper = if limit<end { limit } else { end }
+        let previous = if limit<end { limit } else { end-1 }
+        assert first==(if upper>begin { upper } else { begin })
+        assert last==(if previous>begin { previous } else { begin })
+      }
+    }
+  }
+  var path
+  let answer = bisect k=mark(inout path,1)..mark(inout path,9) {
+    defer note(inout path,k)
+    k<7
+  }
+  assert path==19576 && answer==7
+  path=0
+  let sentinel=bisect last k=mark(inout path,9)..mark(inout path,1) {
+    note(inout path,k)
+    true
+  }
+  assert path==91 && sentinel==9
+  var visits
+  path=0
+  let stopped = bisect i=8 {
+    defer note(inout path, i)
+    visits++
+    if visits==1 continue
+    if visits==3 break
+    true
+  }
+  assert stopped==5 && path==446 && visits==3
+  let a = [1, 2, 2, 3, 5]
+  let pos = bisect k=5: a[k]>=0 && a[k]<2
+  assert pos==1
+  var edge=12
+  let lazy = bisect k=edge {
+    edge=0
+    let k=k+1
+    k<=9
+  }
+  assert lazy==9 && edge==0
+  println("ok")
+}
+"""
+
+
 REFDIRECT = """@forbid(unsafe)
 module refdirect
 use std.io (println)
@@ -394,6 +1064,89 @@ def exercise(compiler, root, name, source, *, args=(), trap=None):
                 assert r.returncode == 0 and r.stdout == "ok\n", (name, flags, mode, r)
 
 
+def adjacent_runs(compiler, root):
+    """All adjacent orderings, parity, guarded loads, and both overflow edges."""
+    ops = [("==", operator.eq), ("!=", operator.ne), ("<", operator.lt),
+           ("<=", operator.le), (">", operator.gt), (">=", operator.ge)]
+    tests = []
+    for i, (symbol, compare) in enumerate(ops):
+        tests += [(f"s[i-1]{symbol}s[i]", compare, i), (f"s[i]{symbol}s[i-1]", compare, i)]
+    tests += [("s[i]%2!=s[i-1]%2", operator.ne, 1), ("(s[i-1]&1)==s[i]%2", operator.eq, 2)]
+    source = ["module runs", "use std.env (ArgView, arg_view)", "use std.io (println)"]
+    for j, (expr, _, reset) in enumerate(tests):
+        guard = "i>=1" if j % 2 else "i>0"
+        source.append(f"@inline(never) fn run{j}(s: ArgView) -> Int {{ "
+                      f"streak({reset}) i=#s: {guard}&&{expr} }}")
+    source += ["""@inline(never) fn increment(s: ArgView, v: Int) -> Int {
+  for i in 1..#s {
+    if i>0 && s[i]==s[i-1] {
+      v++
+    } else { v = 4 }
+  }
+  v
+}
+@inline(never) fn distinct(s: ArgView, t: ArgView) -> Int {
+  streak(1) i=#s: i>0 && s[i]==t[i-1]
+}
+@inline(never) fn shifted(s: ArgView) -> Int {
+  streak(1) i=#s: i>0 && s[i]==s[i-2]
+}
+fn main() io {
+  let s = arg_view(1usize) else { return }
+  let t = arg_view(2usize) else { return }
+  if t.size==1 { println("{increment(s, Int.max)}"); return }
+  if t.size==2 { println("{shifted(s)}"); return }
+  if t.size==3 { println("{distinct(s, t)}"); return }""",
+               '  println("' + " ".join(f"{{run{j}(s)}}" for j in range(len(tests))) + '")', "}"]
+    src, out = root / "runs.swt", root / "runs"
+    src.write_text("\n".join(source) + "\n")
+    cases = {}
+    for data in (b"", b"A", b"AA", b"ABAAB", b"ABBCDD", b"\xff\x7f\x80\x01" * 16,
+                 bytes(range(1, 256)), bytes(range(255, 0, -1)), b"\x80" * 257):
+        want = []
+        for expr, compare, reset in tests:
+            best = current = 0
+            for i, byte in enumerate(data):
+                x, y = data[i - 1], byte
+                if "%" in expr:
+                    x, y = x % 2, y % 2
+                if expr.startswith("s[i]"):
+                    x, y = y, x
+                current = current + 1 if i and compare(x, y) else reset
+                best = max(best, current)
+            want.append(best)
+        cases[data] = " ".join(map(str, want)) + "\n"
+    for flags, runner in targets():
+        if runner is None:
+            continue
+        traces = {}
+        for mode in (["--no-opt"], ["--release", "--strip"]):
+            p = run(compiler, "build", src, "--no-cache", "--verify-codegen", *mode, *flags, "-o", out)
+            assert p.returncode == 0, p
+            if not flags and "--strip" in mode and platform.machine() == "x86_64" and shutil.which("objdump"):
+                asm = run("objdump", "-d", out).stdout
+                for j in range(len(tests)):
+                    fn = re.search(rf"^[0-9a-f]+ <\S+run{j}_\w+>:\n(.+?)(?:\n\n|\Z)", asm, re.M | re.S)
+                    assert fn and re.search(r"cmov\w+\s+%\w+,%rdx", fn[1]), (j, fn and fn[1])
+
+            def check(data, t, answer=None):
+                r = subprocess.run([*runner, out, data, t], capture_output=True, timeout=10)
+                if answer is not None:
+                    assert r.returncode == 0 and not r.stderr and r.stdout == answer.encode(), (data, t, r)
+                else:
+                    reason = b"integer overflow" if len(t) == 1 else b"ArgView.byte_at out of bounds"
+                    assert r.returncode == 101 and not r.stdout and reason in r.stderr, (data, t, r)
+                    assert traces.setdefault((data, t), r.stderr) == r.stderr, r
+
+            for data, want in cases.items():
+                check(data, b"", want)
+            check(b"AB", b"x", "4\n")
+            check(b"AA", b"x")
+            check(b"AA", b"xx")
+            check(b"ABCB", b"BCB", "4\n")
+            check(b"AAAAA", b"AAA")
+
+
 def rejections(compiler, root):
     for name, body, code in (
         ("borrow", "var xs=[1,2]; for i,x=xs { xs[i]=x }", "E1048"),
@@ -401,7 +1154,92 @@ def rejections(compiler, root):
         ("dup", "for x,x=[1,2] { let _ = x }", "E0601"),
         ("immutable", "let _ = all i=3 { i++; true }", "E0660"),
         ("guard", "let _ = sum i=3 if 1: i", "E0601"),
+        ("scaledtype", "let _ = product i=2 over true:i", "E0601"),
+        ("scaledmin", "let _ = min i=2 mod 3:i", "E0200"),
+        ("scaledstep", "let _ = sum while i=1..5 by 0 mod 3:i", "E0200"),
+        ("scaledname", "let _ = sum while _=1..5:2", "E0200"),
         ("predicate", "let _ = any i=3: i", "E0601"),
+        ("findpredicate", "let _ = find i=3: i", "E0601"),
+        ("findwild", "let _ = find _=3: true", "E0200"),
+        ("argminwild", "let _ = argmin _=3: 1", "E0200"),
+        ("argmaxscore", "let _ = argmax i=3: i==1", "E0601"),
+        ("findtuple", "let _ = find (x,y)=[(1,2)]: true", "E0200"),
+        ("findindexwild", "let _ = find _,x=[1,2]: x==1", "E0200"),
+        ("findseed", "let _ = find(true) i=3: i==0", "E0601"),
+        ("projection_type", "let _ = find i=2: true->false", "E0601"),
+        ("live_type", "let _ = all i=2 while i: true", "E0601"),
+        ("live_immutable", "let i=1; let _ = any inout i while true: true", "E0660"),
+        ("live_missing", "let _ = find inout i: true", "E0200"),
+        ("live_nested", "let _ = find j=2 for i=3 down 0: true", "E0200"),
+        ("live_range", "let _ = find i=1..3 down 0: true", "E0200"),
+        ("live_wild", "let _ = all _=1 while false: true", "E0200"),
+        ("live_step", "let _ = all i=1 by 2 while true: false", "E0200"),
+        ("immutable_bit", "for bits b=3 { b++ }", "E0660"),
+        ("immutable_digit", "let _ = sum digits d=3 { d=0; d }", "E0660"),
+        ("find_digit_wild", "let _ = find digits _=3: true", "E0200"),
+        ("wrong_bit_type", "for bits b=true { let _ = b }", "E0601"),
+        ("wrong_digit_type", "let _ = sum digits d=1u64: d", "E0601"),
+        ("wrong_width", "let _ = sum bits(2u8) b=3: b", "E0200"),
+        ("width_overflow", "for digits(9223372036854775808) d=3 { let _=d }", "E0200"),
+        ("digit_parallel", "par for digits d=9 { let _=d }", "E0200"),
+        ("bits_simd", "simd for bits b=9 { let _=b }", "E0200"),
+        ("digit_step", "let _ = sum digits d=4 by 3: d", "E0200"),
+        ("divisor_one", "let _ = sum quotients(1) of 9", "E0200"),
+        ("divisor_zero", "for quotients(0) q=9 { let _=q }", "E0200"),
+        ("divisor_suffix", "let _ = sum quotients(2u8) q=9:q", "E0200"),
+        ("immutable_quotient", "for quotients(2) q=9 { q++ }", "E0660"),
+        ("pack_type", "let _ = pack bits of true", "E0601"),
+        ("pack_width", "let _ = pack digits(2u8) of 1", "E0200"),
+        ("division_step_one", "let _ = steps divisions(1) of 1", "E0200"),
+        ("division_step_zero", "let _ = steps exact divisions(0) of 1", "E0200"),
+        ("division_step_suffix", "let _ = steps divisions(2u8) of 1", "E0200"),
+        ("division_seed_type", "let _ = steps(true) divisions(2) of 3", "E0601"),
+        ("division_input_type", "let _ = steps exact divisions(2) of true", "E0601"),
+        ("exact_missing", "var x=4; while x/=2", "E0200"),
+        ("exact_marker", "var x=4; while x/=2 once", "E0200"),
+        ("exact_expression", "var x=4; while x/=1+1 exactly", "E0200"),
+        ("exact_immutable", "let x=4; while x/=2 exactly", "E0660"),
+        ("exact_type", "var x=true; while x/=2 exactly", "E0601"),
+        ("divides_chain", "let _=2 divides 8==true", "E0210"),
+        ("divides_type", "let _=true divides 8", "E0601"),
+        ("progress_unnamed", "while _=1..3 {}", "E0200"),
+        ("progress_missing", "while i=1 {}", "E0200"),
+        ("progress_initial", "while i=true, false {}", "E0601"),
+        ("progress_type", "while i=0u64..5u64 {}", "E0601"),
+        ("progress_test", "while i=1, i+1 {}", "E0601"),
+        ("progress_value", "while i=0..3 { i }", "E0650"),
+        ("progress_scope", "while i=1..4 {}; let _=i", "E0401"),
+        ("progress_zero", "while i=1..3 by 0 {}", "E0200"),
+        ("progress_dynamic", "let n=2; while i=1..3 by n {}", "E0200"),
+        ("progress_parentheses", "while i=1..3 by (2) {}", "E0200"),
+        ("progress_suffix", "while i=1..3 by 2i64 {}", "E0200"),
+        ("progress_large", "while i=1..3 by 9223372036854775808 {}", "E0200"),
+        ("progress_negative", "while i=1..3 by -1 {}", "E0200"),
+        ("steps_unnamed", "let _ = steps _ while false {}", "E0200"),
+        ("steps_missing", "let _ = steps while false", "E0200"),
+        ("steps_tail", "let _ = steps i while i<3:", "E0200"),
+        ("steps_value", "let _ = steps i while i<4 { i }", "E0650"),
+        ("steps_if_value", "let _ = steps i while i<4 { if i==1 { i } else { 3 } }", "E0650"),
+        ("steps_test", "let _ = steps i while i+1", "E0601"),
+        ("steps_seed", "let _ = steps(true) i while false", "E0601"),
+        ("steps_scope", "let _ = steps j while j<4; let _ = j", "E0401"),
+        ("bisect_unnamed", "let _ = bisect _=5: true", "E0200"),
+        ("bisect_open", "let _ = bisect i=1..=6: i<5", "E0200"),
+        ("bisect_step", "let _ = bisect m=3 by 2: true", "E0200"),
+        ("bisect_guard", "let _ = bisect last m=5 if m!=2: false", "E0200"),
+        ("bisect_nested", "let _ = bisect i=2 for j=3: true", "E0200"),
+        ("bisect_initial", "let _ = bisect i=true..4: false", "E0601"),
+        ("bisect_integer", "let _ = bisect i=3usize: true", "E0601"),
+        ("bisect_predicate", "let _ = bisect i=5: i", "E0601"),
+        ("bisect_unit", "let _ = bisect i=5 { let t=i }", "E0601"),
+        ("bisect_scope", "let _ = bisect i=5 { i<2 }; let _ = i", "E0401"),
+        ("bisect_immutable", "let _ = bisect m=6 { m++; true }", "E0660"),
+        ("streakpredicate", "let _ = streak i=4: i", "E0601"),
+        ("chainpredicate", "let _ = chain i=1: i", "E0601"),
+        ("chainbody", "let _ = chain i=4 { let x = i }", "E0601"),
+        ("streakseed", "let _ = streak(false) i=4: i==0", "E0601"),
+        ("badproduct", "let _ = product x=[1,2]: x==1", "E0601"),
+        ("badmin", "let _ = min(0) i=4: true", "E0601"),
         ("ctstep", "let _ = comptime { sum x=[1,2] by 2: x }", "E1302"),
         ("ctindices", "let _ = comptime { sum i,x=0..3: 1 }", "E1302"),
         ("deep", "let _ = any i=1 " + "for j=1 " * 100 + ": true", "E0204"),
@@ -426,19 +1264,95 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         exercise(compiler, root, "reductions", PROGRAM)
+        exercise(compiler, root, "scaled", SCALED)
+        exercise(compiler, root, "searches", SEARCHES)
+        exercise(compiler, root, "digits", DIGITS)
+        exercise(compiler, root, "progress", PROGRESS)
+        exercise(compiler, root, "steps", STEPS)
+        exercise(compiler, root, "live_search", LIVE_SEARCH)
+        exercise(compiler, root, "bisect", BISECT)
         exercise(compiler, root, "lengths", LENGTHS)
         exercise(compiler, root, "snapshots", GLOBALS)
         exercise(compiler, root, "views", VIEWS, args=("ABC",))
+        adjacent_runs(compiler, root)
         for name, reason, body, site in (
             ("guarded", "division by zero", "sum i=4 if i>0 {\n    let k = 6/(i-2)\n    k\n  }", "6/(i-2)"),
             ("overflow", "integer overflow", "sum i=2 {\n    i==0 ? Int.max : 1\n  }", "Int.max"),
+            ("productoverflow", "integer overflow", "product i=2 {\n    i==0 ? Int.max : 2\n  }", "Int.max"),
+            ("scaledoverflow", "integer overflow", "product i=2 over 1/(k-i) {\n    i==0 ? Int.max : 2\n  }", "Int.max"),
+            ("packmul", "integer overflow", "pack 2 i=2 {\n    i==0 ? Int.max : 1/(i-k)\n  }", "Int.max"),
+            ("packadd", "integer overflow", "pack 1 i=2 over 1/(k-i) {\n    i==0 ? Int.max : 1\n  }", "Int.max"),
+            ("packpre", "division by zero", "pack 2 i=2 {\n    let a=1/(i-k)\n    Int.max+a\n  }", "1/(i-k)"),
+            ("scaledsigned", "integer overflow", "sum i=1 over -k: Int.min", "over -k"),
+            ("scaledzero", "division by zero", "product i=2 mod k-i:i", "mod k-i"),
+            ("scaledlast", "integer overflow", "sum while i=Int.max..=Int.max mod 3: i", "sum while"),
+            ("scaledcontinue", "integer overflow", "product while i=Int.max..=Int.max over 0 { if i>0 { continue }; i }", "product while"),
+            ("streakoverflow", "integer overflow", "streak(Int.max) i=2 {\n    i==1\n  }", "i==1"),
+            ("chaintrap", "division by zero", "chain i=2 {\n    let v = 8/(i-k)\n    v>0\n  }", "8/(i-k)"),
+            ("argmaxscore", "division by zero", "argmax i=3: 1/(i-k)", "1/(i-k)"),
+            ("argminmiss", "division by zero", "argmin(1/(k-1)) i=0: i", "k-1"),
+            ("prefixlast", "integer overflow", "sum exclusive sum i=2: Int.max-i", "Int.max-i"),
+            ("prefixorder", "integer overflow", "sum exclusive sum i=3: i==0?Int.max:0/(2-i)", "Int.max"),
+            ("stepslast", "integer overflow", "steps(Int.max) i while i==Int.max", "steps("),
+            ("stepscont", "integer overflow", "steps(Int.max) while true { continue }", "steps("),
+            ("stepstest", "division by zero", "steps i while 2/(i-k)> -5", "2/(i-k)"),
+            ("stepsbody", "division by zero", "steps i while i<3 {\n    let _=2/(i-k)\n  }", "2/(i-k)"),
+            ("bisectcheck", "integer overflow", "bisect last i=Int.max..Int.max: false", "bisect last"),
+            ("bisectsum", "integer overflow", "bisect i=Int.max-1..Int.max: false", "bisect i="),
+            ("bisectlow", "integer overflow", "bisect i=Int.min..Int.min+2: true", "bisect i="),
+            ("bisecttest", "division by zero", "bisect i=2 {\n    12/(i-k)>0\n  }", "12/(i-k)"),
+            ("findseed", "division by zero", "find(1/(k-1)) i=0: true", "k-1"),
+            ("findprojection", "division by zero", "find i=2: i==k->1/(i-k)", "1/(i-k)"),
+            ("findlast", "integer overflow", "find i=Int.max while true: false", "find i="),
+            ("findguard", "integer overflow", "any i=Int.max while true if false: true", "any i="),
+            ("finddown", "integer overflow", "find i=1 down 0 { i=Int.min; continue; false }", "find i="),
+            ("digitsource", "division by zero", "sum digits(0) d=1/(k-1): d", "k-1"),
+            ("packsource", "division by zero", "pack bits(0) of (1/(k-1))", "k-1"),
+            ("packoverflow", "integer overflow", "pack bits(64) of k", "pack bits"),
+            ("packdecimal", "integer overflow", "pack digits of (1999999999999999998+k)", "pack digits"),
+            ("exactzero", "integer overflow", "steps(Int.max-1) exact divisions(3) of (k-1)", "steps("),
+            ("divideszero", "division by zero", "(k-1) divides 9", "divides 9"),
+            ("dividesorder", "integer overflow", "(Int.max+k) divides (9/(k-1))", "Int.max+k"),
+            ("dividesoverflow", "integer overflow", "(-k) divides Int.min", "divides Int.min"),
+            ("stepdivision", "integer overflow", "steps(Int.max) divisions(3) of (k+2)", "steps("),
+            ("stepseedfirst", "division by zero", "steps(1/(k-1)) divisions(2) of (Int.max+k)", "k-1"),
+            ("digitbody", "integer overflow", "sum digits d=11 {\n    d * Int.max\n  }", "d * Int.max"),
+            ("bitfilter", "division by zero", "sum bits b=2 if b==0 {\n    k/b\n  }", "k/b"),
             ("length", "index out of bounds", "#rows[k]", "#rows"),
             ("receiver", "index out of bounds", "sum _,_=rows[k]: 1", "rows[k]"),
         ):
             source = f"module m\nfn main() {{\n  let rows=[[0]]\n  let k=1\n  let _ = {body}\n}}\n"
             exercise(compiler, root, name, source, trap=(reason, site))
         exercise(compiler, root, "receivertrap", TRAPMAKER, trap=("index out of bounds", "rows[9]"))
+        exercise(compiler, root, "updatezero", "module m\nfn main() {\n  var x=3\n  var d\n  while x/=d exactly\n}\n",
+                 trap=("division by zero", "x/=d"))
+        exercise(compiler, root, "dividesviews", """module m
+dispatch f(k,n) {
+  view d = n + 1
+  view x = n / k
+  _ flag d divides x
+}
+fn main() { assert f(0,Int.max)==1 }
+""", trap=("integer overflow", "d divides x"))
+        exercise(compiler, root, "divideswindow", """module m
+dispatch f(k,n) {
+  var t[1]
+  each i = n
+  view d = t[i]
+  view x = i / 0
+  _ count 1..:d divides x
+}
+fn main() { assert f(0,2)==1 }
+""", trap=("index out of bounds", "d divides x"))
         exercise(compiler, root, "lentrap", TRAPLEN, trap=("empty source", 'panic("empty source")'))
+        for label, loop in (
+            ("finalstep", "while i=Int.max..=Int.max { total+=1 }"),
+            ("nextstep", "while i=Int.max..=Int.max { continue }"),
+            ("laststride", "while i=Int.max-1..Int.max by 2 { total+=1 }"),
+            ("changed", "while i=0, i<2 { i=Int.max }"),
+        ):
+            source = f"module m\nfn main() {{\n  var total\n  {loop}\n}}\n"
+            exercise(compiler, root, label, source, trap=("integer overflow", "while i="))
         rejections(compiler, root)
         exercise(compiler, root, "refdirect", REFDIRECT)
     print("Reduction order, ownership, snapshots, diagnostics and exact traps passed")

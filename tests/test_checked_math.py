@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import platform
 import re
 import shutil
 import statistics
@@ -158,6 +159,19 @@ fn inner(x: Int) -> Int {
   for i in s.size { v += (s[i] - shorten(inout s)).abs() }
   v
 }
+fn power(x: Int) -> Int {
+  x * x
+}
+fn check_power(x: Int) -> Int {
+  requires x != 3
+  x * x
+}
+fn shifted_power(x: Int) -> Int { x * (x - 1) }
+@inline(never) fn shorter(s: ArgView) -> Int {
+  var v
+  for i in s.size { v += power(s[i] - shorten(inout s)) }
+  v
+}
 fn main() io {
   let arg = arg_view(1usize) else { return }
   let s = arg_view(2usize) else { return }
@@ -167,8 +181,20 @@ fn main() io {
   if mode == 3 { let _ = outer(s[-1]) }
   if mode == 4 { let _ = changed(s) }
   if mode == 5 { let _ = Int.min.abs() }
+  if mode == 6 { let _ = (-3037000500).square() }
+  if mode == 7 { let _ = (3037000500).square() }
+  if mode == 8 { let _ = Int.min.square() }
+  if mode == 9 { let _ = power(-3037000500) }
+  if mode == 10 { let _ = shorter(s) }
+  if mode == 11 { let _ = check_power(3) }
+  if mode == 12 { let _ = power(s[-1]) }
+  if mode == 13 { let _ = (Int.max - 1).square() }
   var n = 0
   assert outer(once(inout n)) == 7 && n == 1
+  assert once(inout n).square() == 49 && n == 2
+  assert power(once(inout n)) == 49 && n == 3
+  assert shifted_power(-4) == 20 && check_power(-3) == 9
+  assert (s[0] - 98).square() + power(97 - s[3]) == 10
   var x = -8
   assert wrong(x, 5) == -5 && inverted(x) == -8 && shifted(2) == 2
   assert borrowed(ref x) == 8 && shared(inout x) == 8 && x == -8
@@ -204,17 +230,30 @@ fn main() io {
                 continue
             for i, frames in enumerate([(), ("inner", "outer", "main"), ("mag0", "main"),
                                         ("byte_at", "index", "main"), ("byte_at", "index", "changed", "main"),
-                                        ("abs", "main")]):
+                                        ("abs", "main"), ("square", "main"), ("square", "main"),
+                                        ("square", "main"), ("power", "main"),
+                                        ("byte_at", "index", "shorter", "main"), ("check_power", "main"),
+                                        ("byte_at", "index", "main"), ("square", "main")]):
                 p = subprocess.run([*runner, exe, str(i), "abcd"], capture_output=True, text=True, timeout=10)
                 assert not p.stdout and p.returncode == (101 if frames else 0), (target, mode, i, p)
                 if not frames:
                     assert not p.stderr, p
                 else:
-                    reason = "ArgView.byte_at out of bounds" if i in (3, 4) else "integer overflow"
-                    assert p.stderr.startswith(f"panic: {reason} at "), p
+                    reason = "ArgView.byte_at out of bounds" if i in (3, 4, 10, 12) else "integer overflow"
+                    if i == 11:
+                        assert "precondition" in p.stderr, p
+                    else:
+                        assert p.stderr.startswith(f"panic: {reason} at "), p
                     assert tuple(s.split()[1] for s in p.stderr.splitlines()[1:]) == frames, p
                 assert traces.setdefault(i, p.stderr) == p.stderr, (target, mode, traces[i], p.stderr)
         print(f"{target} checked {len(forms)} magnitude forms in {len(modes)} modes, {len(traces)} runtime cases each")
+
+    for value in ("-3037000500", "3037000500", "Int.min"):
+        src.write_text("module magnitude\nfn main() {\n"
+                       f"  let _ = comptime {{ ({value}).square() }}\n}}\n")
+        p = subprocess.run([compiler, "check", src, "--no-cache", "--human"], capture_output=True,
+                           text=True, timeout=30)
+        assert p.returncode and "E1302" in p.stderr and "multiplication overflow" in p.stderr, p
 
     src.write_text("""module magnitude
 @inline(never)
@@ -363,6 +402,58 @@ fn effects(x: Int) -> Int {
                     assert ["imul", "%rcx,%rax"] in ops, (prefix, cases[i], ops)
                     assert not any(op[0] in ("idiv", "div", "sar") for op in ops), ops
         print(f"{target} passed {len(rows)} signed remainder comparison pairs")
+
+
+def signed_intervals(compiler, work):
+    """Closed/open bounds, unsigned offset wrap, spills and short-circuit effects."""
+    source = work / "intervals.swt"
+    code = ["module intervals", "use std.io (println)", "const LIMIT: Int = 2147483647"]
+    values = sorted(set(EDGES + [4, 6, 7, 8, 9, 10, 11, 2147483646]))
+    cases = []
+    for lo, hi in [(0, 10), (3, 10), (7, 7), (10, 3), (0, 0), (3, 2147483647), (3, MAX)]:
+        for a, b in [(">=", "<="), (">", "<="), (">=", "<"), (">", "<")]:
+            lower = lo + (a == ">")
+            upper = hi - (b == "<")
+            name = str(len(cases))
+            cases.append((lower, upper))
+            limit = "LIMIT" if hi == 2147483647 else str(hi)
+            outside = f"x {'<' if a == '>=' else '<='} {lo} || x {'>' if b == '<=' else '>='} {limit}"
+            code.extend([f"@inline(never) fn contains{name}(x: Int) -> Bool {{ x {a} {lo} && x {b} {limit} }}",
+                         f"@inline(never) fn outside{name}(x: Int) -> Int {{ if {outside} {{ return 1 }} 0 }}"])
+    code.append("""@inline(never) fn spill(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, x: Int) -> Bool {
+  x >= 3 && x <= LIMIT
+}
+@inline(never) fn distinct(x: Int, y: Int) -> Bool { x >= 3 && y < 10 }
+@inline(never) fn touch(inout hits: Int) -> Int { hits++; 4 }
+fn main() io {
+  let values = [VALUES]
+  for x in values {
+    var hits
+    let inside = x >= 3 && touch(inout hits) < 10
+    let away = x < 3 || touch(inout hits) >= 10
+    println("{spill(1,2,3,4,5,6,7,8,x)} {distinct(x, 8)} {inside} {away} {hits}")
+""".replace("VALUES", ", ".join(map(str, values))))
+    for i in range(len(cases)):
+        code.append(f'    println("{{contains{i}(x)}} {{outside{i}(x)}}")')
+    source.write_text("\n".join([*code, "  }", "}", ""]))
+    want = []
+    for x in values:
+        want.append(f"{3 <= x <= 2147483647} {x >= 3} {x >= 3} {x < 3} {2 * (x >= 3)}".lower())
+        for lo, hi in cases:
+            want.append("true 0" if lo <= x <= hi else "false 1")
+    for target, flags, runner in [("debug", ["--no-opt"], []), *release_targets()]:
+        exe = work / f"intervals-{target}"
+        build(compiler, source, exe, *flags, "--strip", "--verify-codegen")
+        if runner and not runner[0]:
+            continue
+        assert run(*runner, exe).splitlines() == want, target
+        if target == "release" and platform.machine() == "x86_64" and shutil.which("objdump"):
+            from test_stack_depth import x64_instructions
+            for name in ("contains4", "contains7", "outside5", "outside6", "contains20", "spill"):
+                ops = x64_instructions(exe, name)
+                assert sum(op[0] == "cmp" for op in ops) == 1, (name, ops)
+                assert any(op[0] in ("setbe", "ja", "jbe") for op in ops), (name, ops)
+        print(f"{target} passed {len(want)} signed interval checks")
 
 
 def additive_remainders(compiler, work):
@@ -695,13 +786,16 @@ def product_remainders(compiler, work):
     source = work / "products.swt"
     program = """module products
 use std.io (println)
+const MOD: Int = 1000000 + 3
+const SMALL: Int = 97
+const FIRST: Int = 2
 @inline(never)
 fn powers(n: Int) -> Int {
   var i = n
   var b = 37
   var v = 1000002
   while i > 0 {
-    if i % 2 == 1 { v = v * b % 1000003 }
+    if i % 2 == 1 { v = v * b % MOD }
     b = b * b % 1000003
     i /= 2
   }
@@ -741,9 +835,9 @@ fn unknown(seed: Int) -> Int {
 @inline(never)
 fn growing(n: Int) -> Int {
   var a = 13
-  var i = 2
+  var i = FIRST
   while i <= n {
-    a = a * i % 97
+    a = a * i % SMALL
     i++
   }
   a
@@ -823,12 +917,12 @@ fn reset(n: Int) -> Int {
                 elif count:
                     product_op = next(j for j, op in enumerate(ops) if op[0] == "imul")
                     assert ops[product_op + 1][0] == "jo", ops
-            # growing() is versioned by opt_mod_prod_batch: under the preheader
-            # max_n guard it runs a 2-way paired unsigned-magic fast loop (no jo
-            # needed), and its scalar tail retains checked `imul; jo` + unsigned mul.
+            # Two independent products of three factors, then their merge.
+            # The ordinary scalar tail must retain its checked `imul; jo`.
             gops = x64_instructions(exe, "growing")
             gmuls = [j for j, op in enumerate(gops) if op[0] == "mul"]
-            assert len(gmuls) >= 1, gops
+            assert len(gmuls) >= 3, gops
+            assert sum(op == ["imul", "%r10,%rax"] for op in gops) == 2, gops
             assert any(gops[j][0] == "imul" and j + 1 < len(gops) and gops[j + 1][0] == "jo"
                        for j in range(len(gops))), gops
             # series() keeps a single compact loop (skip_outer_dup avoids
@@ -851,6 +945,282 @@ fn reset(n: Int) -> Int {
                 if i % 2:
                     assert any(op[0] == "jo" for op in ops[:mul]), (i, ops)
         print(f"{target} passed product remainders and reciprocal boundaries")
+
+
+def batched_products(compiler, work):
+    """Exercise both guards, all six tails, the lane merge and the visible final index."""
+    src = work / "batched.swt"
+    program = ["module batched", "use std.io (println)"]
+    calls, want = [], []
+    for modulus in (2, 7, 256, 65537, 1000003, (1 << 30) - 1, 1 << 30):
+        program.append(f"const D{modulus}: Int = {modulus}")
+        # Derive the exact last allowed factor independently.
+        limit = int((MAX / (modulus - 1)) ** (1 / 3))
+        while (limit + 1) ** 3 * (modulus - 1) <= MAX:
+            limit += 1
+        assert limit ** 3 * (modulus - 1) <= MAX < (limit + 1) ** 3 * (modulus - 1)
+        for inclusive in (True, False):
+            name = f"product{modulus}_{int(inclusive)}"
+            cmp = "<=" if inclusive else "<"
+            product = "v * i" if inclusive else "i * v"
+            divisor = f"D{modulus}" if inclusive else modulus
+            program.append(f"""@inline(never)
+fn {name}(v: Int, i: Int, n: Int) io {{
+  while i {cmp} n {{
+    v = {product} % {divisor}
+    i++
+  }}
+  println("{{v}} {{i}}")
+}}""")
+            cases = [(modulus - 1, start, start + size - 1)
+                     for start in (0, 1, 12, limit - 12) for size in range(20)]
+            cases.extend([(-3, 2, 22), (modulus, 3, 26), (modulus + 1, 2, 18),
+                          (1, -11, -1), (5, -4, 12), (1, MAX, 1), (0, MAX - 9, MAX - 1)])
+            for seed, start, end in cases:
+                n = end + int(not inclusive)
+                calls.append(f"  {name}({seed}, {start}, {n})")
+                v = seed
+                for i in range(start, end + 1):
+                    assert MIN <= v * i <= MAX
+                    v = remainder(v * i, modulus)
+                want.append(f"{v} {max(start, end + 1)}")
+    src.write_text("\n".join([*program, "fn main() io {", *calls, "}", ""]))
+    for target, flags in (("debug", ["--no-opt"]), ("release", ["--release", "--verify-codegen"])):
+        exe = work / f"batched-{target}"
+        build(compiler, src, exe, *flags, "--strip")
+        got = run(exe).splitlines()
+        assert got == want, (target, len(got), next(((calls[i], a, b) for i, (a, b)
+                                                    in enumerate(zip(got, want)) if a != b), None))
+        print(f"{target} passed {len(calls)} batched product boundaries")
+
+    # A failed preheader must reach the original trapping multiplication or increment.
+    for seed, start, end, line in [(MAX, 2, 9, 5), (MIN, -1, 10, 5), (0, MAX, MAX, 6)]:
+        src.write_text(f"""module batched
+@inline(never)
+fn product(v: Int, i: Int, n: Int) -> Int {{
+  while i <= n {{
+    v = v * i % 97
+    i++
+  }}
+  v
+}}
+fn main() {{ let _ = product({seed}, {start}, {end}) }}
+""")
+        exe = work / "batched-trap"
+        build(compiler, src, exe, "--release", "--strip")
+        p = subprocess.run([exe], text=True, capture_output=True, timeout=5)
+        assert p.returncode == 101 and f"integer overflow at {src}:{line} in product" in p.stderr, p
+
+
+def batched_pairs(compiler, work):
+    """Compare both carried words with single checked steps, including signed endpoints."""
+    src = work / "pair_steps.swt"
+    program = ["module pair_steps", "use std.io (println)"]
+    calls, want = [], []
+    moduli = (2, 7, 14, 256, 65537, 1000003, (1 << 30) - 1, 1 << 30)
+    for index, modulus in enumerate(moduli * 3):
+        name = f"pair{index}"
+        left, right = modulus - 1, max(1, modulus - 3)
+        addition = "a+b" if index % 2 else "b+a"
+        divisor, seed = modulus, left
+        if index >= len(moduli) * 2:
+            divisor, seed = f"D{index}", f"SEED{index}"
+            program.extend([f"const {divisor}: Int = {modulus}", f"const {seed}: Int = {divisor} - 1"])
+        step = (f"let t = ({addition}) % {modulus}\n    a = b\n    b = t"
+                if index < len(moduli) else f"a, b = b, ({addition}) % {divisor}")
+        program.append(f"""@inline(never)
+fn {name}(lo: Int, hi: Int) -> Int {{
+  var a = {seed}
+  var b = {right}
+  for _i in lo..hi {{
+    {step}
+  }}
+  a * 1073741824 + b
+}}""")
+        cases = [(0, n) for n in range(-1, 136)]
+        cases += [(base, base + n) for n in (1, 43, 44, 45, 88, 89, 513)
+                  for base in (MIN, -19, MAX - n)]
+        cases += [(MAX, MIN), (MIN, MIN), (MAX, MAX), (1, 50001)]
+        for lo, hi in cases:
+            a, b = left, right
+            for _ in range(lo, hi):
+                a, b = b, (a + b) % modulus
+            calls.append(f'  println("{{{name}({lo}, {hi})}}")')
+            want.append(str(a * (1 << 30) + b))
+    src.write_text("\n".join([*program, "fn main() io {", *calls, "}", ""]))
+    for target, flags in (("debug", ["--no-opt"]), ("release", ["--release", "--verify-codegen"])):
+        exe = work / f"pairs-{target}"
+        build(compiler, src, exe, *flags, "--strip")
+        got = run(exe).splitlines()
+        assert got == want, (target, len(got), next(((calls[i], a, b) for i, (a, b)
+                                                    in enumerate(zip(got, want)) if a != b), None))
+        if target == "release" and platform.machine() == "x86_64" and shutil.which("objdump"):
+            asm = run("objdump", "-d", exe)
+            code = dict(re.findall(r"^[a-f0-9]+ <_SW10pair_steps[56](pair\d+)_\w+>:\n(.*?)(?=\n\n|\Z)",
+                                   asm, re.M | re.S))
+            for index, modulus in enumerate(moduli * 3):
+                body = code[f"pair{index}"]
+                assert ("$0x2c,%r10" in body) == (modulus < 1 << 30), body
+        print(f"{target} passed {len(calls)} modular pair ranges")
+
+    # An extra assignment can make the very first sum overflow. Never
+    # replace the checked operation or move the trap past the next step.
+    src.write_text(f"""module pair_trap
+@inline(never)
+fn steps(n: Int) -> Int {{
+  var a = 1
+  var b = 2
+  if n > 0 {{ a = {MAX} }}
+  for _i in 0..n {{
+    let t = (a+b) % 17
+    a = b
+    b = t
+  }}
+  b
+}}
+fn main() {{ let _ = steps(100) }}
+""")
+    exe = work / "pair-trap"
+    build(compiler, src, exe, "--release", "--strip")
+    p = subprocess.run([exe], text=True, capture_output=True, timeout=5)
+    assert p.returncode == 101 and f"integer overflow at {src}:8 in steps" in p.stderr, p
+    src.write_text(src.read_text().replace("let t = (a+b) % 17\n    a = b\n    b = t",
+                                           "a, b = b, (a+b) % 17"))
+    build(compiler, src, exe, "--release", "--strip")
+    p = subprocess.run([exe], text=True, capture_output=True, timeout=5)
+    assert p.returncode == 101 and f"integer overflow at {src}:8 in steps" in p.stderr, p
+
+    # Similar-looking extra bindings are not necessarily snapshots of b.
+    src.write_text("""module near_pair
+use std.io (println)
+@inline(never)
+fn steps(n: Int) -> Int {
+  var a = 3
+  var b = 5
+  for _i in 0..n {
+    a, b = a, (a+b) % 17
+  }
+  a * 100 + b
+}
+@inline(never)
+fn shift(n: Int) -> Int {
+  var a = 3
+  var b = 5
+  for _i in 0..n {
+    a, b = b+1, (a+b) % 17
+  }
+  a * 100 + b
+}
+fn main() io { println("{steps(127)} {shift(127)}") }
+""")
+    a, b = 3, 5
+    for _ in range(127):
+        a, b = b + 1, (a + b) % 17
+    build(compiler, src, exe, "--release", "--strip")
+    assert run(exe).strip() == f"{300 + (5 + 127 * 3) % 17} {100 * a + b}"
+
+
+def strided_residues(compiler, work):
+    """Check the whole row, including lags below SIMD width and every scalar tail."""
+    src = work / "lags.swt"
+    program = ["module lags", "use std.io (println)"]
+    calls, want = [], []
+    for index, d in enumerate((2, 17, 256, 1000003, (1 << 30) - 1, 1 << 30, 13, 31, 256, 1000003)):
+        name = f"row{index}"
+        inclusive = index % 2
+        separator = "..=" if inclusive else ".."
+        start = "2" if index == 6 else "lag"
+        seed = -1 if index == 7 else d - 1
+        divisor = d
+        if index % 2:
+            divisor = f"D{index}"
+            program.append(f"const {divisor}: Int = {d}")
+        add = "table[j] + table[j-lag]" if index % 3 else "table[j-lag] + table[j]"
+        # Constant and named moduli, with both exclusive and inclusive bounds.
+        # The saved subscript of a chained update is the immutable induction
+        # variable, so the optimizer can use the original strided loop proof.
+        update = (f"table[j] += table[j-lag] %= {divisor}" if index >= 8
+                  else f"table[j] = ({add}) % {divisor}")
+        program.append(f"""@inline(never)
+fn {name}(low: Int, n: Int, pos: Int) -> Int {{
+  var table[73]
+  table[0] = {seed}
+  table[1] = {d-1}
+  table[3] = {d-1}
+  table[4] = {d-1}
+  table[9] = {d-1}
+  for lag in low..=low {{
+    for j in {start}{separator}n {{
+      {update}
+    }}
+  }}
+  table[pos]
+}}""")
+        for lag in (0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 69, 70, 71, 72):
+            if index == 6 and lag > 2:
+                continue
+            for end in sorted({MIN + inclusive, -1, 0, *range(lag, min(lag + 10, 74)), 16, 17, 72, 73}):
+                start_index = 2 if index == 6 else lag
+                table = [0] * 73
+                table[0] = seed
+                for i in (1, 3, 4, 9):
+                    table[i] = d - 1
+                for j in range(start_index, end):
+                    table[j] = remainder(table[j] + table[j - lag], d)
+                calls.append(f'  for i in 0..73 {{ println("{{{name}({lag}, {end-inclusive}, i)}}") }}')
+                want.extend(map(str, table))
+    src.write_text("\n".join([*program, "fn main() io {", *calls, "}", ""]))
+    for target, flags in (("debug", ["--no-opt"]), ("scalar", ["--release", "--no-simd"]),
+                          ("release", ["--release", "--verify-codegen"])):
+        exe = work / f"lags-{target}"
+        build(compiler, src, exe, *flags, "--strip")
+        got = run(exe).splitlines()
+        assert got == want, (target, len(got), next(((calls[i//73], i % 73, a, b) for i, (a, b)
+                                                    in enumerate(zip(got, want)) if a != b), None))
+        if target != "debug" and platform.machine() == "x86_64" and shutil.which("objdump"):
+            asm = run("objdump", "-d", exe)
+            code = dict(re.findall(r"^[a-f0-9]+ <_SW4lags4(row\d)_\w+>:\n(.*?)(?=\n\n|\Z)",
+                                   asm, re.M | re.S))
+            for index in range(10):
+                body = code[f"row{index}"]
+                vector = target == "release" and (index < 5 or index >= 8)
+                assert ("pcmpgtd" in body) == (vector and index not in (0, 2, 8)), body
+                assert bool(re.search(r"\bpand\s+%xmm2,%xmm0", body)) == (vector and index in (0, 2, 8)), body
+                for opcode in ("punpckldq", "punpckhdq"):
+                    assert (opcode in body) == vector, body
+                if vector:
+                    assert len(re.findall(r"shufps\s+\$0x88,", body)) == 2, body
+                    assert len(re.findall(r"movdqu\s+(?:%xmm\d,)?(?:0x10)?\(%r\w+,%rcx,8\)", body)) == 6, body
+                    assert re.search(r"\bcmp\s+\$0x4,%r\w+\n[^\n]*\bjl\b", body), body
+                    assert re.search(r"\badd\s+\$0x4,%ecx\b", body), body
+        print(f"{target} passed {len(want)} strided residue values")
+    # Failed array guards must reach the first trapping source operation.
+    functions = "\n".join(program)
+    # One extra write, even conditional, invalidates the whole-array proof.
+    # A mismatched lag can underflow the delayed index in the first iteration.
+    for function, lag, end, failure in (("row2", -1, 2, "index out of bounds"),
+                                        ("row2", 2, 74, "index out of bounds"),
+                                        ("row2", 3, MAX, "index out of bounds"),
+                                        ("row3", 4, 73, "index out of bounds"),
+                                        ("row4", 8, MAX, "index out of bounds"),
+                                        ("row6", 3, 17, "index out of bounds"),
+                                        ("row6", MIN, 17, "integer overflow"),
+                                        ("row8", -1, 17, "index out of bounds"),
+                                        ("row9", 4, 73, "index out of bounds"),
+                                        ("row8", 4, 17, "integer overflow"),
+                                        ("row2", 4, 17, "integer overflow")):
+        text = functions
+        if function in ("row2", "row8") and failure == "integer overflow":
+            text = text.replace("table[9] = 255", f"if n > 5 {{ table[0] = {MAX} }}")
+        update = text.index("table[j] ", text.index(f"fn {function}"))
+        line = text.count("\n", 0, update) + 1
+        reason = f"panic: {failure} at {src}:{line} in {function}\n"
+        src.write_text(f"{text}\nfn main() {{ let _ = {function}({lag}, {end}, 0) }}\n")
+        for target, flags in (("debug", ["--no-opt"]), ("release", ["--release"])):
+            exe = work / f"lags-fail-{target}"
+            build(compiler, src, exe, *flags, "--strip")
+            p = subprocess.run([exe], text=True, capture_output=True, timeout=5)
+            assert p.returncode == 101 and p.stderr.startswith(reason) and not p.stdout, p
 
 
 def positive_divisors(compiler, work):
@@ -976,6 +1346,83 @@ fn main() io {
         print(f"{target} passed {len(want)} positive and reassigned divisor cases")
 
 
+def constant_splits(compiler, work):
+    """One division for a saved remainder followed by an in-place quotient."""
+    source = work / "split.swt"
+    divisors = (2, 3, 4, 7, 10, 128, 256, 65536, 1 << 30, (1 << 31) - 1)
+    values = sorted(set(EDGES + [
+        s * (d + k) for d in divisors for k in (-1, 0, 1) for s in (-1, 1)
+    ]))
+    code = ["module split", "use std.io (println)", "const BASE: Int = 10"]
+    for d in divisors:
+        kind = "var" if d == 3 else "let"
+        literal = "BASE" if d == 10 else d
+        code.append(f"@inline(never) fn split{d}(x: Int) -> (Int, Int) {{ "
+                    f"{kind} r = x % {literal}; x /= {d}; (x, r) }}")
+    code.append("""@inline(never) fn wrong_base(x: Int) -> (Int, Int) {
+  let r = x % 10
+  x /= 7
+  (x, r)
+}
+@inline(never) fn wrong_value(x: Int, y: Int) -> (Int, Int) {
+  let r = x % 10
+  y /= 10
+  (y, r)
+}
+@inline(never) fn count_bits(n: Int) -> Int { sum bits b=n:b }
+@inline(never) fn saved_bit(x: Int) -> (Int, Int) {
+  var v
+  while x > 0 { let bit = x % 2; x /= 2; v += bit }
+  (x, v)
+}
+@inline(never) fn saved_other(x: Int) -> Int {
+  var v
+  while x > 0 { let bit = x % 2; x /= 4; v += bit }
+  v
+}
+@inline(never) fn saved_sum(x: Int) -> Int {
+  var v
+  while x > 0 { let bit = x % 2; x /= 2; v += 1 - bit }
+  v
+}
+fn main() io {
+  let values = [VALUES]
+  for n in values {
+    let (post, counted) = saved_bit(n)
+    println("{count_bits(n)} {post} {counted} {saved_other(n)} {saved_sum(n)}")
+""".replace("VALUES", ", ".join(map(str, values))))
+    for i, call in enumerate([*(f"split{d}(n)" for d in divisors), "wrong_base(n)", "wrong_value(n, -31)"]):
+        code.append(f'    let (q{i}, r{i}) = {call}\n    println("{{q{i}}} {{r{i}}}")')
+    source.write_text("\n".join([*code, "  }", "}", ""]))
+    want = []
+    for n in values:
+        u = max(0, n)
+        c = u.bit_count()
+        alternate = (u & 0x5555555555555555).bit_count()
+        want.append(f"{c} {min(n, 0)} {c} {alternate} {u.bit_length() - c}")
+        for d in divisors:
+            r = remainder(n, d)
+            want.append(f"{(n-r)//d} {r}")
+        want.append(f"{(n-remainder(n, 7))//7} {remainder(n, 10)}")
+        want.append(f"-3 {remainder(n, 10)}")
+    for target, flags, runner in [("debug", ["--no-opt"], []), *release_targets()]:
+        exe = work / f"split-{target}"
+        build(compiler, source, exe, *flags, "--strip", "--verify-codegen")
+        if runner and not runner[0]:
+            continue
+        assert run(*runner, exe).splitlines() == want, target
+        if target == "release" and platform.machine() == "x86_64" and shutil.which("objdump"):
+            from test_stack_depth import x64_instructions
+            for name in ("saved_bit", "count_bits"):
+                ops = x64_instructions(exe, name)
+                assert any(op[0] == "and" for op in ops) and not any(
+                    op[0] in ("shr", "sar", "popcnt") for op in ops), (name, ops)
+            for d in (3, 7, 10):
+                ops = x64_instructions(exe, f"split{d}")
+                assert sum(op[0] == "imul" and "," not in op[1] for op in ops) == 1, (d, ops)
+        print(f"{target} passed {len(want)} constant splits and saved-bit checks")
+
+
 def division_pairs(compiler, work):
     """Both IDIV results survive stores, updates, and only the taken loop edge."""
     source = work / "pairs.swt"
@@ -1086,6 +1533,9 @@ fn main() io {
              "    i++\n    x = x * i % 97\n  }\n  x + b", "Int.max, 0", 8, "integer overflow"),
             ("var x = 2\n  x = ((x * 4611686018427387904) * 0) % 17\n  x + a + b",
               "0, 0", 5, "integer overflow"),
+            ("var v = b\n  for bits bit = a {\n    v += bit\n  }\n  v",
+             "6, Int.max - 1", 6, "integer overflow"),
+            ("let t = a % 10\n  a /= b\n  t + a", "345, 0", 5, "division by zero"),
             ("var v = 0\n  for i in 3037000499..a { v = (i * i + v) % 1000003 }\n  v + b",
              "3037000501, 0", 5, "integer overflow"),
             ("var v = 2\n  for i in a { v = (v * 31 + i % 0) % 1000003 }\n  v + b",
@@ -1106,6 +1556,9 @@ def endpoint_traps(compiler, work):
     """A lower bound is valid only inside an entered loop with a stable endpoint."""
     source = work / "endpoint_traps.swt"
     preamble = """module endpoint_traps
+const MOD: Int = 97
+const ZERO: Int = 0
+const NEG: Int = -1
 @inline(never)
 fn clear(inout x: Int) { x = 0 }
 @inline(never)
@@ -1124,6 +1577,10 @@ fn check(n: Int, x: Int) -> Int {
             (MAX, 0, "for i in 9223372036854775806..n { v += (i + 2) % n }", "integer overflow"),
             (0, -17, "var j; j = x; if j < n && (j + 2) % n == 0 { v++ }", "division by zero"),
             (7, -17, "var j = 1; for i in n { v += (x + i) % j; j = 0 }", "division by zero"),
+            (12, 7, "var i = 1; while i < n { x = x * i % ZERO; i++ }; v = x", "division by zero"),
+            (12, MIN, "var i = 1; while i < n { x = x * i % NEG; i++ }; v = x", "integer overflow"),
+            (12, MAX, "var i = 2; while i < n { x = x * i % MOD; i++ }; v = x", "integer overflow"),
+            (12, 7, "var MOD = 97; for i in n { v = (v + i) % MOD; MOD = 0 }", "division by zero"),
     )):
         source.write_text(preamble + f"  {body}\n  v\n}}\nfn main() {{ let _ = check({n}, {x}) }}\n")
         for target, flags in (("debug", ["--no-opt"]), ("release", ["--release", "--strip"])):
@@ -1222,11 +1679,16 @@ if __name__ == "__main__":
         magnitudes(args.compiler.resolve(), Path(tmp))
         constant_division(args.compiler.resolve(), Path(tmp))
         remainder_comparisons(args.compiler.resolve(), Path(tmp))
+        signed_intervals(args.compiler.resolve(), Path(tmp))
         additive_remainders(args.compiler.resolve(), Path(tmp))
         bounded_remainders(args.compiler.resolve(), Path(tmp))
         residue_invariants(args.compiler.resolve(), Path(tmp))
         product_remainders(args.compiler.resolve(), Path(tmp))
+        batched_products(args.compiler.resolve(), Path(tmp))
+        batched_pairs(args.compiler.resolve(), Path(tmp))
+        strided_residues(args.compiler.resolve(), Path(tmp))
         positive_divisors(args.compiler.resolve(), Path(tmp))
+        constant_splits(args.compiler.resolve(), Path(tmp))
         division_pairs(args.compiler.resolve(), Path(tmp))
         endpoint_traps(args.compiler.resolve(), Path(tmp))
         division_traps(args.compiler.resolve(), Path(tmp))

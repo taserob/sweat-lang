@@ -1,5 +1,60 @@
 # Changelog
 
+## Alpha 1.2 · 1.2.8
+
+### Language
+
+- A [`dispatch` declaration](README.md#one-input-several-operations) groups
+  operations with the same inputs. Arms can share initial values, iteration
+  windows, named ranges and checked views. A view reads its operands at each
+  use, so a guard can protect a neighboring element. A panic identifies the
+  dispatch and the source line in the selected arm.
+- [Reductions and searches](SPEC.md#124-reductions-searches-and-quantifiers)
+  now include `find`, `bisect`, `steps`, `streak`, `chain`, `min`, `product`,
+  `argmin` and `argmax`. `before` and `after` visit ordered pairs. `exclusive
+  sum` uses the prefix before the current item. `over` and `mod` apply after
+  each checked update.
+- Iterate over bits, decimal digits and successive quotients. `pack` folds
+  terms with a saved multiplier. `Int.square()` evaluates its receiver once.
+  `flag` yields an integer from a predicate in a short body. `divides` and
+  `while x /= d exactly` test and remove factors. Guard zero before repeated
+  division: zero stays divisible.
+- Counter `while` loops keep a live test and check the final increment.
+  Arithmetic update chains evaluate operands in order and store once, even
+  for an indexed destination.
+
+### Compiler and runtime
+
+- `std.env.var_view` borrows a startup environment value without a copy.
+  Finish reading before calling `take_and_scrub`. `ArgView.read_until`
+  consumes the next field and its delimiter without allocating.
+- Fix a wrong result in optimized inclusive prefix scans and run pending
+  cleanups on optimized conditional `continue` paths. Preserve panic locations
+  when cold code moves across modules.
+- [Explicit parallel loops](docs/PAR_FOR.md) on Linux x86-64 size the work
+  using the calling thread's available CPUs and the cost of the loop body.
+  Small ranges stay on the caller. A failed thread launch runs its chunk
+  synchronously. Ordinary `for` loops remain serial.
+- Improve checked byte comparisons, prefix scans, modular arithmetic,
+  integer output and argument handling on x86-64. Keep scalar fallbacks
+  for unproven bounds and unsupported CPU features. The Linux linker can
+  pack whole functions into fewer executable pages.
+- Reuse ownership and generic specialization information during checking.
+  Incremental checks track imports by body. Fix mixed-type calls to short
+  functions and allow a successful `Result` or `Option` payload as a direct
+  argument to a synchronous `dyn Trait` call. See the
+  [compatibility notes and measurements](docs/BLOOD_COMPARISON.md).
+
+### SDK and verification
+
+- Refresh the formatter, editor support, grammar and offline agent references.
+  [Release API checks](docs/RELEASE.md#comparing-public-interfaces) compare
+  with the preceding published stable version, independently of the seed.
+- The [Windows download](docs/DESKTOP.md#windows-x64) includes timestamped
+  Authenticode signatures from the self-signed Sweat certificate. The original
+  ZIP remains available for reproducible builds. The signed all-files manifest
+  covers both ZIPs and the individual signature bundle.
+
 ## Alpha 1.2 · 1.2.7
 
 [Start a project](README.md#quick-start) or [connect a coding agent](https://sweat.sh/docs/#guide/agents).

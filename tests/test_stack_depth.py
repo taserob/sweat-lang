@@ -1056,8 +1056,8 @@ fn main() {
         kernel = """
 @inline(never)
 fn NAME(n: USize, limit: F32) EFFECT -> F32 {
-  var src = [1.0f32; 16384]
-  var dst = [0.0f32; 16384]
+  var src = [1.0f32; 65537]
+  var dst = [0.0f32; 65537]
   PREFIX for i in 0usize..n {
     var x = src[i]
     while x < limit { x = x * 1.5f32 + 1.0f32 }
@@ -1071,13 +1071,14 @@ fn NAME(n: USize, limit: F32) EFFECT -> F32 {
             kernel.replace("NAME", name).replace("PREFIX", prefix)
             .replace("EFFECT", "io" if "par" in prefix else "")
             for name, prefix in kinds.items()) + "fn main() io {\n" + "".join(
-                f'  println("{{{name}(9000usize, 40.0f32)}}")\n' for name in kinds) + "}\n")
+                f'  println("{{{name}(65537usize, 40.0f32)}}")\n' for name in kinds) + "}\n")
         lint = subprocess.run([compiler, "lint", kernels], capture_output=True, text=True, timeout=30)
         assert lint.returncode == 0 and "L2218" not in lint.stdout + lint.stderr, lint
         args = [kernels, "--release", "--target", "x86_64-linux", "--json"]
         frames = {f["short_name"]: f["frame_bytes"] for f in
                   json.loads(run_sd(compiler, 0, *args).stdout)["top_frames"]}
-        for name, extra in (("packed", 64), ("workers", 272)):
+        # Worker scratch (272) plus thunk and feature-probe saves (56).
+        for name, extra in (("packed", 64), ("workers", 328)):
             size = frames[name]
             assert size >= frames["plain"] + extra, frames
             run_sd(compiler, 0, *args, f"--budget={name}={size}")

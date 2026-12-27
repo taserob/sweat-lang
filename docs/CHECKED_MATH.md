@@ -36,6 +36,20 @@ bits. For larger inputs it checks whether dividing the wrapped product by
 the multiplier recovers the multiplicand. The zero and negative-one cases
 are handled before that division.
 
+For a trapping square, use `x.square()`. The receiver is evaluated once,
+so `(samples[i] - center).square()` loads the sample once. The ordinary
+checked `Int` product fits for `-3037000499..=3037000499`. A value outside
+that interval traps even in a release build. Use `checked_mul(x, x)` when
+you need to handle an oversized result with `Option.none`.
+
+On x86-64 the optimizer recognizes a single-expression function that
+multiplies its owned `Int` parameter by itself. It checks the actual
+bindings and rejects a contract or an extra statement. It evaluates the
+argument in the caller, then multiplies in one register. An overflow
+still points at the callee's multiplication. A bound on the argument
+can eliminate that check; the sum of many such products still needs
+its own proof. Byte scans distinguish squared and absolute distances.
+
 ## Machine-checked overflow conditions
 
 Run the optional proof suite in an isolated environment. Only this test

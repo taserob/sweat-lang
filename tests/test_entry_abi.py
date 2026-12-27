@@ -4,8 +4,10 @@ import argparse
 import json
 from pathlib import Path
 import platform
+import random
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -171,7 +173,8 @@ export "sw_no_entry" fn probe() unsafe io -> Int {
   assert args().len() == 0usize && arg_view(0usize).is_none()
   assert all_env().len() == 0usize
   assert var_opt("ENTRY_TEST").is_none() && take_and_scrub("ENTRY_TEST").is_none()
-  to_int(index)
+  let _absent = arg_view(0usize) else { return to_int(index) }
+  -1
 }
 """
 ENTRY_HOST = """module entry_host
@@ -633,6 +636,199 @@ def test_entry(compiler, work):
             expect(exe, label, fails=label == "entry-fails")
 
 
+def test_entry_status(compiler, work):
+    """Entry tags returned in registers and via a hidden result pointer."""
+    for i, (ty, failure) in enumerate([
+        ("[U8; 1]", "[255u8; 1]"),
+        ("[U8; 12]", "[255u8; 12]"),
+        ("[U8; 13]", "[255u8; 13]"),
+        ("String", "arg.to_string()"),
+        ("IoError", "IoError(code: 7, message: arg.to_string())"),
+    ]):
+        src = write_source(work, f"entry_status{i}.swt", f"""module entry_status
+use std.env (arg_view)
+fn main() io fails {ty} {{
+  let arg = arg_view(1usize) else {{ return }}
+  fail {failure}
+}}
+""")
+        exe = work / "entry-status"
+        for flags in (REL, NOOPT, [*REL, "--hardened"]):
+            build(compiler, src, exe, [*flags, "--no-cache"])
+            p = execute(exe)
+            assert (p.returncode, p.stdout, p.stderr) == (0, "", ""), (ty, flags, p)
+            for arg in ("", "a", "z" * 63, "π" * 32, "x" * 65, "a" * 4097):
+                p = execute(exe, arg)
+                detail = arg if ty in ("String", "IoError") else "main failed"
+                assert (p.returncode, p.stdout, p.stderr) == (1, "", f"error: {detail}\n"), (ty, flags, p)
+            if flags == REL:
+                ops = x64_instructions(exe, "_start")
+                if ops is not None:
+                    assert sum(ins[0] == "syscall" for ins in ops) == 1, ops
+                    test = ["test", "%eax,%eax"] if i < 2 else ["cmpl", "$0x0,(%rsp)"]
+                    assert test in ops, (ty, ops)
+                if Path("/dev/full").exists():
+                    # A failed best-effort diagnostic must still preserve exit(1).
+                    with open("/dev/full", "wb") as full:
+                        p = subprocess.run([exe, "f" * 80], stdout=subprocess.PIPE, stderr=full, timeout=5)
+                        assert (p.returncode, p.stdout) == (1, b""), (ty, p)
+
+
+def test_borrowed_argv(compiler, work):
+    """ArgView else bindings, option ABI, one evaluation, and range boundaries."""
+    src = write_source(work, "borrow.swt", """module borrow
+use std.env (arg_count, arg_view as native_view, ArgView)
+use std.io (println)
+use std.rt (addr_of, heap_alloc_count, ptr_from_int, store_u64, store_u8, syscall, to_u64, to_usize)
+
+var events: Int = 0
+struct Guard { n: Int }
+impl Drop for Guard { fn drop(inout self) { events = events * 10 + self.n } }
+fn other(ref g: Guard, a: ArgView) -> ArgView {
+  events = events * 10 + g.n + 1
+  a
+}
+fn step(inout i: USize) -> USize { i += 1usize; i }
+@inline(always)
+fn arg_view(index: USize) io -> Option[ArgView] { native_view(index + 1usize) }
+@inline(never)
+fn length(index: USize) io -> Int {
+  let a = native_view(index) else { return -1 }
+  a.size
+}
+@inline(never)
+fn size(a: ArgView) -> Int { a.size }
+@inline(never)
+fn carried(index: USize, original: ArgView) io -> Int {
+  var a = native_view(index) else original
+  let last = arg_count()
+  a = native_view(last) else a
+  size(a)
+}
+fn guards(original: ArgView) unsafe io {
+  // A non-NUL-terminated view may end exactly at an inaccessible page.
+  let p = syscall(9, 0, 8192, 3, 34, -1, 0)
+  assert p > 0 && syscall(10, p + 4096, 4096, 0, 0, 0, 0) == 0
+  let base = ptr_from_int(to_usize(p))
+  for i in 0usize..4096usize { store_u8(base, i, 48u8) }
+  store_u8(base, 4095usize, 57u8)
+  for n in 0..=128 {
+    var a = original
+    store_u64(addr_of(a), 0usize, to_u64(p + 4096 - n))
+    store_u64(addr_of(a), 8usize, to_u64(n))
+    assert a.parse_int().unwrap_or(-1) == (if n == 0 { -1 } else { 9 })
+  }
+  assert syscall(11, p, 8192, 0, 0, 0, 0) == 0
+}
+fn main() unsafe io {
+  let before = heap_alloc_count()
+  let zero = native_view(0usize) else { panic("no program name") }
+  let huge = USize.max
+  let end = arg_count()
+  let present = native_view(0usize) else other(Guard(n: 2), zero)
+  assert present.len() == zero.len() && events == 0
+  let missing = native_view(huge) else other(Guard(n: 4), zero)
+  assert missing.len() == zero.len() && events == 54
+  assert length(huge) == -1 && length(end) == -1
+  assert heap_alloc_count() == before
+  var i = 0usize
+  let first = native_view(step(inout i)) else { assert i == 1usize; return }
+  assert i == 1usize && length(1usize) == first.size
+  let shadow = arg_view(0usize) else { panic("shadow") }
+  assert shadow.size == first.size && shadow.is_empty()
+  guards(first)
+  for j in 1usize..end {
+    let a = native_view(j) else { panic("missing argument") }
+    let n = a.size
+    assert length(j) == n && carried(j, zero) == n && carried(end, a) == n
+    let v = a.parse_int() else { println("{n} invalid"); continue }
+    println("{n} {v}")
+  }
+}
+""")
+    rng = random.Random(319)
+    args = ["", "-", "+", "--1", "+-3", "-0", " 1", "1 ", "1\n", "９", "λ", "1é2"]
+    args += [f"{sign}{'0' * zeros}{2**63 + delta}"
+             for sign in ("", "+", "-") for zeros in (0, 1, 23, 1000) for delta in range(-3, 4)]
+    args += ["0" * n + "37" for n in (*range(33), 4093, 4094, 4095, 4096, 32768)]
+    args += [str(rng.randrange(-10**digits, 10**digits)) for digits in range(1, 23) for _ in range(12)]
+    args += [s[:i] + ":" + s[i + 1:] for s in ("1234567890123456789", "-0000123456789012345678")
+             for i in range(len(s))]
+    expected = []
+    for text in args:
+        value = "invalid"
+        if re.fullmatch(r"[+-]?[0-9]+", text):
+            # Avoid Python's configurable conversion limit on excess leading zeroes.
+            digits = text.lstrip("+-").lstrip("0") or "0"
+            n = (-1 if text.startswith("-") else 1) * int(digits)
+            if -(2**63) <= n < 2**63:
+                value = str(n)
+        expected.append(f"{len(text.encode())} {value}\n")
+    exe = work / "borrow"
+    for flags in ([*REL, "--verify-codegen"], [*REL, "--no-simd"], NOOPT, ["--release", "-g"],
+                  [*REL, "--hardened"], [*REL, "--valgrind"]):
+        build(compiler, src, exe, [*flags, "--no-cache"])
+        p = execute(exe)
+        assert (p.returncode, p.stdout, p.stderr) == (0, "", ""), (flags, p.stderr)
+        p = execute(exe, *args)
+        assert p.returncode == 0 and not p.stderr, (flags, p.stderr)
+        assert p.stdout == "".join(expected), (flags, p.stdout[:200])
+        if "--verify-codegen" in flags:
+            parser = x64_instructions(exe, "decimal_int")
+            if parser is not None:
+                assert not any(ins[0] in ("push", "call") for ins in parser), parser
+                for name, calls in (("length", 1), ("carried", 2)):
+                    ops = x64_instructions(exe, name)
+                    # Direct unsigned bounds and null checks, no tag comparison.
+                    assert sum("cstr_len" in " ".join(ins) for ins in ops) == calls, ops
+                    assert not any(ins[0].startswith("cmp") and "$0x1," in ins[1] for ins in ops), ops
+
+
+def test_argv_operands(compiler, work):
+    """Direct operands retain the full USize check and lazy null fallback."""
+    indices = [0, 1, 14, 15, 127, 128, 255, 256, 268435454, 268435455, 2**32, 2**64 - 1]
+    lines = [
+        "module operands",
+        "use std.env (arg_view, arg_count)",
+        "use std.rt (argv, int_from_ptr)",
+        "var visits: Int = 0",
+        "fn next() io -> USize { visits += 1; arg_count() }",
+        "@inline(never) fn fixed() io -> Int {",
+        "  var seen = 0",
+    ]
+    for i, index in enumerate(indices):
+        lines += [f"  let a{i} = arg_view({index}usize) else {{ return seen }}",
+                  f"  assert a{i}.size > 0", "  seen++"]
+    lines += [
+        "  seen", "}",
+        "@inline(never) fn walk() io -> Int {",
+        "  var seen = 0",
+        "  for i in 1usize..=arg_count() {",
+        "    let a = arg_view(i) else { return seen }",
+        "    seen += a.size",
+        "  }", '  panic("missing sentinel")', "}",
+        "fn main() unsafe io {",
+        "  assert fixed() == (if arg_count() == 1usize { 1 } else { 8 })",
+        "  assert walk() == (if arg_count() == 1usize { 0 } else { 256 })",
+        "  assert int_from_ptr(argv(next())) == 0usize && visits == 1",
+    ]
+    for index in indices:
+        lines.append(f"  assert (int_from_ptr(argv({index}usize)) != 0usize) == ({index}usize < arg_count())")
+    src = write_source(work, "operands.swt", "\n".join([*lines, "}", ""]))
+    exe = work / "operands"
+    for flags in (REL, NOOPT, [*REL, "--verify-codegen"], [*REL, "--hardened"]):
+        build(compiler, src, exe, [*flags, "--no-cache"])
+        for args in ([], ["x"] * 256):
+            result = execute(exe, *args)
+            assert (result.returncode, result.stdout, result.stderr) == (0, "", ""), (flags, result)
+        if flags == REL and (ops := x64_instructions(exe, "fixed")):
+            for i in indices[:9]:
+                assert ["cmpq", f"${i:#x},(%rcx)"] in ops, (i, ops)
+            walk = x64_instructions(exe, "walk")
+            assert any(re.fullmatch(r"0x8\(%rcx,%r(?:bx|\d+),8\),%rdi", ins[1])
+                       for ins in walk if ins[0] == "mov"), walk
+
+
 def test_library_entry(compiler, work):
     """An exported function never received the host's initial process stack."""
     src = write_source(work, "entry_library.swt", ENTRY_LIBRARY)
@@ -775,6 +971,9 @@ def main():
         return
     with tempfile.TemporaryDirectory(prefix="sweat-entry-abi-") as td:
         test_entry(compiler, Path(td))
+        test_entry_status(compiler, Path(td))
+        test_borrowed_argv(compiler, Path(td))
+        test_argv_operands(compiler, Path(td))
         test_library_entry(compiler, Path(td))
         test_drop_reentry(compiler, Path(td))
         test_pair_home(compiler, Path(td))

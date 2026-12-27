@@ -42,11 +42,11 @@ def kit_bytes(member):
 
 
 class ExtraArchive:
-    """Load the pinned Edition 10 archive once for classification tests."""
+    """Load the pinned Edition 16 archive once for classification tests."""
 
     @classmethod
     def setUpClass(cls):
-        path = INDEX / "data/runs/20261220T101552296917Z.json.gz"
+        path = INDEX / "data/runs/20261226T213004594206Z.json.gz"
         require_file(path, compare.ARCHIVE_SHA)
         with gzip.open(path) as stream:
             cls.archive = json.load(stream)
@@ -54,7 +54,7 @@ class ExtraArchive:
 
 class ExtraNameTests(unittest.TestCase):
     def test_valid_names_pass_through_in_order(self):
-        names = ("Alien", "Blood (bawk)", "Bash/Shell", "C++", "Lua")
+        names = ("Alien", "Omega (CathedralOS)", "Bash/Shell", "C++", "Lua")
         self.assertEqual(compare.validate_extra_names(names), names)
         self.assertEqual(compare.validate_extra_names(()), ())
         self.assertEqual(compare.validate_extra_names(None), ())
@@ -87,7 +87,7 @@ class ClassifyTests(ExtraArchive, unittest.TestCase):
     def test_multifile_source_order_separator_and_manifest(self):
         from evaluation.matched import ports, toolchains
         for name in ("Truss", "Omega (CathedralOS)"):
-            files = toolchains.files(name, 10)
+            files = toolchains.files(name, compare.EDITION)
             archived = self.archive["entries"][name]["sources"]
             for text in ("".join(files.values()), "\n".join(reversed(files.values()))):
                 with self.subTest(name=name), self.assertRaises(SystemExit):
@@ -135,14 +135,18 @@ class ClassifyTests(ExtraArchive, unittest.TestCase):
                 self.classify([name])
 
     def test_interpreter_tool_pinned_in_bin_dir(self):
-        (descriptor,) = self.classify(
-            ["Blood (bawk)"], {"bawk": kit_bytes("native/bawk")})
+        # Keep the archived launch and source; supply an independently
+        # pinned fixture in place of a system installation of GNU Awk.
+        tool = b"test awk interpreter"
+        entry = dict(self.archive["entries"]["AWK"], tool=digest(tool))
+        with patch.object(self, "archive", {"entries": {"AWK": entry}}):
+            (descriptor,) = self.classify(["AWK"], {"gawk": tool})
         self.assertEqual(descriptor["kind"], compare.INTERPRETER)
         self.assertEqual(descriptor["prefix"], ["-f", "Suite.awk", "--"])
         self.assertEqual(descriptor["artifact_file"], "Suite.awk")
         self.assertEqual(digest(descriptor["sources"]["Suite.awk"].encode()),
-                         self.archive["entries"]["Blood (bawk)"]["artifact"])
-        self.assertEqual(descriptor["tool"].name, "bawk")
+                         self.archive["entries"]["AWK"]["artifact"])
+        self.assertEqual(descriptor["tool"].name, "gawk")
 
     def test_interpreter_pinned_tool_mismatch_refused(self):
         with self.assertRaises(SystemExit):
@@ -154,7 +158,7 @@ class ClassifyTests(ExtraArchive, unittest.TestCase):
             self.skipTest("lua not on PATH")
         entry = self.archive["entries"]["Lua"]
         if digest(Path(tool).read_bytes()) != entry["tool"]:
-            self.skipTest("local lua tool SHA differs from Edition 10")
+            self.skipTest("local lua tool SHA differs from Edition 16")
         (descriptor,) = self.classify(["Lua"])
         self.assertEqual(descriptor["kind"], compare.INTERPRETER)
         self.assertEqual(descriptor["prefix"], ["Suite.lua"])
@@ -194,7 +198,7 @@ class ClassifyTests(ExtraArchive, unittest.TestCase):
                                  [*prefix[:-1], '(load-compiled "../suite.go")']):
                         with self.assertRaisesRegex(SystemExit, "Guile launch"):
                             compare._interpreter(name, entry, None, [launcher, *args],
-                                                 toolchains.files(name, 10), root)
+                                                 toolchains.files(name, compare.EDITION), root)
                 out = root / name
                 work = out / "work"
                 work.mkdir(parents=True)
@@ -272,7 +276,7 @@ class ClassifyTests(ExtraArchive, unittest.TestCase):
                     for tokens in (["java", "-cp", "/tmp", "Suite"], ["java", "-jar", artifact, "x"]):
                         with self.assertRaisesRegex(SystemExit, "JVM launch"):
                             compare._interpreter(name, entry, None, tokens,
-                                                 toolchains.files(name, 10), root)
+                                                 toolchains.files(name, compare.EDITION), root)
                     out = root / name
                     work = out / "work"
                     work.mkdir(parents=True)
@@ -282,7 +286,7 @@ class ClassifyTests(ExtraArchive, unittest.TestCase):
                     if name == "Scala":
                         companions = staged[name]["companions"]
                         self.assertEqual(companions["scala-library.jar"]["origin"], "archive.library")
-                        self.assertEqual(companions["Suite.class"]["origin"], "scalac 2.13.16 rebuild")
+                        self.assertEqual(companions["Suite.class"]["origin"], "scalac 3.10.1 rebuild")
                     for file in folder.iterdir():
                         path = launches[name][0].parent / file.name
                         self.assertEqual(path.read_bytes(), file.read_bytes())
@@ -297,7 +301,11 @@ class ClassifyTests(ExtraArchive, unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="extra-tools-") as directory:
             root = Path(directory)
-            for name in ("Agentica", "Vera", "Lumen", "Hot", "Kujo", "AILANG"):
+            # AILANG now requires a per-tool environment override. This
+            # harness only supports the fixed collector environment.
+            with self.assertRaisesRegex(SystemExit, "environment override"):
+                compare.classify_extras(["AILANG"], self.archive, root)
+            for name in ("Agentica", "Vera", "Lumen", "Hot", "Kujo", "Clank"):
                 module = toolchains.CATALOGUE[name]
                 entry = dict(self.archive["entries"][name])
                 archive = {"entries": {name: entry}}
@@ -348,7 +356,7 @@ class ClassifyTests(ExtraArchive, unittest.TestCase):
         name = "Lumen"
         entry = self.archive["entries"][name]
         module = toolchains.CATALOGUE[name]
-        files = toolchains.files(name, 10)
+        files = toolchains.files(name, compare.EDITION)
         for bad in ("suite", "../outside", "", ".", "/abs", "two words", "a;touch"):
             with self.subTest(filename=bad), self.assertRaisesRegex(SystemExit, "staged filename"):
                 compare._interpreter(name, entry, module, module.LAUNCH,
@@ -407,13 +415,13 @@ class ScheduleExtraTests(unittest.TestCase):
     def test_schedule_with_extra_and_row_checks(self):
         from evaluation.matched import run
 
-        extras = ("Alien", "Blood (bawk)", "C++", "Bash/Shell")
+        extras = ("Alien", "Omega (CathedralOS)", "C++", "Bash/Shell")
         references = {*compare.REFERENCES, *extras}
         field = (*compare.REFERENCES, compare.CANDIDATE, compare.RECOMPILED, *extras)
         trials = iter(compare.schedule(field, extras))
         rows = []
         previous = None
-        for session, task, block, order, args, want in run.schedule(10):
+        for session, task, block, order, args, want in run.schedule(compare.EDITION):
             names = []
             for _ in field:
                 key, actual_args, expected = next(trials)
@@ -542,6 +550,20 @@ class PreflightParserTests(unittest.TestCase):
 class StageBuildsTests(unittest.TestCase):
     """Equal-length staging and official checks, with no timed collection."""
 
+    def test_full_field_paths_are_equal_across_digit_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            work.mkdir()
+            native = root / "sample"
+            native.write_bytes(b"fixture")
+            field = {f"test{i}": native for i in range(compare.MAX_FIELD)}
+            records = {name: {"sha256": digest(b"source")} for name in field}
+            _, launches = compare.stage_builds(field, {}, {"entries": {}}, work, root, records)
+            self.assertEqual(len(launches), 105)
+            self.assertEqual({len(os.fsencode(cmd[0])) for cmd in launches.values()},
+                             {len(os.fsencode(work / "000/suite"))})
+
     def test_stage_and_verify_native_and_interpreter(self):
         source_text = 'puts "hi"\n'
         with tempfile.TemporaryDirectory(prefix="stage-") as directory:
@@ -638,7 +660,7 @@ class PreflightMainTests(unittest.TestCase):
             compiler = root / "sweat"
             compiler.write_bytes(b"fake compiler")
             compiler.chmod(0o755)
-            archive_path = root / "edition10.json.gz"
+            archive_path = root / "edition16.json.gz"
             archive = dict(revision="test-revision", protocol={}, env={},
                            meter="0" * 64, peak="1" * 64, entries={})
             with gzip.open(archive_path, "wt") as stream:
@@ -747,6 +769,8 @@ class PreflightMainTests(unittest.TestCase):
             self.assertEqual(len(official_calls), len(expected_field))
             self.assertEqual(len({len(os.fsencode(path)) for path, _ in official_calls}), 1)
             report = json.loads((out / "preflight.json").read_text())
+            self.assertEqual(report["edition"], 16)
+            self.assertEqual(report["launch_env"], report["collector_env"])
             self.assertEqual(report["field"], expected_field)
             return report, official_calls, stdout.getvalue()
 

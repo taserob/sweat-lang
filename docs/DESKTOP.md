@@ -22,8 +22,17 @@ ad hoc signatures. Apple has not notarized this preview.
 
 ## Windows x64
 
-Extract the ZIP before starting PowerShell. The executables have no
-Authenticode publisher signature.
+Choose `sweat-1.2.8-windows-x64-authenticode.zip` and follow the
+[verification guide](https://sweat.sh/downloads/#verify) before extracting.
+All 70 executables have timestamped Authenticode signatures. The Sweat
+certificate is self-signed. Windows can report an untrusted root or unknown
+publisher. Verify the OpenSSH release signature and leave your system trust
+settings unchanged.
+
+The original `sweat-1.2.8-windows-x64.zip` contains the reproducible binaries
+before Authenticode signing. It has a detached OpenSSH signature. Both ZIPs
+use the same folder name. Extract them separately and start PowerShell in
+the folder you want to use.
 
 ```powershell
 .\bin\sweat.exe --version
@@ -44,10 +53,11 @@ Cross-build with `--target x86_64-linux` or `--target aarch64-linux`. The
 layout rules below are the same on every build host; running the result
 needs the target machine or an emulator such as QEMU. By default a Linux
 executable is a zero-libc static PIE: `ET_DYN` at base vaddr 0, no
-`PT_INTERP` or `PT_DYNAMIC`, one executable `PT_LOAD`, and one
+`PT_INTERP` or `PT_DYNAMIC`, one or more executable `PT_LOAD` segments, and one
 non-executable `PT_GNU_STACK` (`PF_R|PF_W`). Stripped `examples/hello`
 is 840 B on x86-64 and 792 B on AArch64, packed into that single
-executable load.
+executable load. Larger x86-64 images can place groups of whole functions
+in separate executable loads with unmapped pages between them.
 
 Ordinary read-only data never shares a virtual page with executable code
 when the program has writable storage. `.rodata` then gets its own

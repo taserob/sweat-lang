@@ -337,14 +337,23 @@ def run_positive(compiler, work):
     assert not re.search(r"\tinc\s+rax\n\s+[0-9a-f]+:\s+[0-9a-f ]+\tjo\b", a_inv), a_inv
     assert count_mnem(a_inv, "jo") >= 1, a_inv
 
-    # step2_dot / step2_squared / step2_reach: pair-bounds fast loop `[r11+r9*1+0x1]`,
-    # `and r12, 0xfffffffffffffffe`, no `jo` on `inc` or `add r9, 0x2`!
-    for fn in ("step2_dot", "step2_squared", "step2_reach"):
+    # Unconditional adjacent reads: mask the fast endpoint down to an
+    # even length and leave any final unmatched position to the checked tail.
+    for fn in ("step2_dot", "step2_squared"):
         a = asm_fn(compiler, src, fn)
         assert "+0x1]" in a, (fn, a)
         assert "0xfffffffffffffffe" in a, (fn, a)
         assert not re.search(r"\tinc\s+\S+\n\s+[0-9a-f]+:\s+[0-9a-f ]+\tjo\b", a), (fn, a)
         assert not re.search(r"\tadd\s+r9,0x2\n\s+[0-9a-f]+:\s+[0-9a-f ]+\tjo\b", a), (fn, a)
+
+    # Wave 27 keeps one copy of a conditional table update. Only the
+    # true branch may read i+1, so that access must still have its own
+    # guard as well as both checked table indices and a safe +2 step.
+    a = asm_fn(compiler, src, "step2_reach")
+    assert "0xfffffffffffffffe" not in a and count_mnem(a, "movzx") == 2, a
+    assert count_mnem(a, "jae") == 3 and a.count(",0x101") >= 2, a
+    assert re.search(r"\tjne\b.*?\tlea\s+\w+,\[\w+\+0x1\].*?\tcmp\s+\w+,rsi\b.*?\tjae\b.*?\tmovzx\b", a, re.S), a
+    assert re.search(r"\tadd\s+\w+,0x2\n\s+[0-9a-f]+:\s+[0-9a-f ]+\tjo\b", a), a
 
     # Negative disassembly checks: unsound elisions MUST keep `jo`!
     for fn in ("neg_incl0_count", "neg_step2_inc", "neg_incl_plus1", "neg_nested_count"):

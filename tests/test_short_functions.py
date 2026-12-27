@@ -24,9 +24,25 @@ pub scale(x) = x * 3
 @realtime pure_sum(n: Int) -> Int = s := 0 for i in n { s += i } s
 inout_bump(inout x) -> Unit = x += 1
 ref_read(ref x) -> Int = x * 2
+answer x = if x>0 return 41 23
+negative_first x = if x>0 return 32 17
+length x -> USize = x.len()
+fn through[T](x: T) -> USize { length(x) }
+from_value x = if x>0 return 61 28
 
 // Whitespace and assignment boundaries
 compact(x)=y:=x y+1
+fold_update(x) = h:=x if x!=0 h*=2 +=h %=7 h
+fold_ratio(x) = h:=x h*=x+3 /=x-1 h
+advance(inout i) = i++ i-1
+fold_cell(x) = var a[2],i a[0]=x if x!=0 a[advance(inout i)]*=3 +=a[0] %=11 a[0]+i*100
+fn update_at_original_index() -> Int {
+  var a[2], i
+  a[0] = 5
+  a[1] = 3
+  a[i] += advance(inout i) *= a[i]
+  a[0] * 100 + a[1] + i
+}
 multi(x) = a := x b := a * 2 c := b + 1 a + b + c
 semi(x) = y := x; y += 1 y
 destructure(x) = let (a, b) = (x, 2) a + b
@@ -85,6 +101,14 @@ identity x = x /* trailing
 fn tick(inout log: List[Int], n: Int) -> Int {
   log.push(n)
   n + 1
+}
+fn update_across_growth() -> Int {
+  var xs: List[Int] = List.filled(1usize, 3)
+  let snapshot = xs
+  xs[0] *= tick(inout xs, 4) += xs[0]
+  assert snapshot.len() == 1usize && snapshot[0] == 3
+  assert xs.len() == 2usize && xs[1] == 4
+  xs[0]
 }
 fn count_once() -> Int {
   var log: List[Int] = List.empty()
@@ -214,6 +238,16 @@ fn updates() {
 
 fn main() io -> Unit {
   updates()
+  assert fold_update(0) == 0 && fold_update(-4) == -5 && fold_update(3) == 2
+  assert fold_ratio(4) == 9
+  assert fold_cell(0) == 0 && fold_cell(4) == 105 && fold_cell(-4) == 95
+  assert update_at_original_index() == 1504
+  assert update_across_growth() == 18
+  assert answer(5) == 41 && answer(0u64) == 23
+  assert negative_first(2u32) == 32 && negative_first(-1) == 17
+  assert through("abc") == 3usize
+  let as_int: fn(Int) -> Int = from_value
+  assert from_value(0u8) == 28 && as_int(2) == 61
   assert zeros(0) == 0 && zeros(5) == 15 && reset(5) == 10
   assert zero_neg(2) == -2 && zero_paren(3) == 6 && zero_array(6) == 0
   assert counted(4) == 11 && built_total(4) == 11
@@ -348,6 +382,84 @@ def test_functional(compiler, temp):
             assert r.returncode == 0 and r.stdout == "ok\n", (flags, mode, r)
 
 
+def test_numeric_predicate(compiler, temp):
+    src, out = temp / "flags.swt", temp / "flags"
+    src.write_text("""module flags
+fn flag(n: Int) -> Int { n+3 }
+fn visit(inout log: Int, n: Int) -> Bool {
+  log=log*10+n
+  n!=2
+}
+record n = var log hits:=(sum i=n:flag visit(inout log, i+1)&&visit(inout log, 4)) log*10+hits
+safe n = flag n==0||10/n>1
+guard n = flag n>0&&all i=n:i<3
+call n = flag(n)
+sub flag = flag-1
+local flag = v:=flag v
+clamp n = var flag flag max=n flag
+word(flag: Bool) -> Bool = flag and true
+dispatch check(k, n) -> v {
+  each i = n
+  0 flag all:any j=n:i!=j
+  1 flag n==0||all:i<n&&10/n>0
+  2 v=n flag v==0
+  _ 0
+}
+fn main() {
+  assert record(3)==142342
+  assert safe(0)==1&&safe(20)==0
+  assert guard(0)==0&&guard(3)==1&&guard(4)==0
+  assert call(1)==4&&sub(2)==1&&local(9)==9&&clamp(-1)==0&&word(true)
+  assert check(0,0)==1&&check(0,1)==0&&check(0,2)==1
+  assert check(1,0)==1&&check(1,20)==0&&check(2,0)==1
+}
+""")
+    for mode in ("--no-opt", "--release"):
+        p = run(compiler, "build", src, mode, "--no-cache", "-o", out)
+        assert p.returncode == 0, p.stderr
+        r = run(out)
+        assert r.returncode == 0, r.stderr
+        p = run(compiler, "fmt", src)
+        assert p.returncode == 0, p.stderr
+        assert run(compiler, "fmt", src, "--check").returncode == 0
+    for i, decl in enumerate(("f(n: Int) = flag n", "f(n: Int) -> U8 = flag n>0",
+                              "f(n: Int) -> Bool = flag n>0", "f(n: Int) = n>0")):
+        expect_reject(compiler, temp, f"bad_flag{i}", f"module m\n{decl}\n", "E0601")
+    expect_reject(compiler, temp, "flag_boundary", "module m\nf n = flag n>0 n\n", "E0200")
+    src.write_text("""module flags
+macro flag(n) { $n + 5 }
+macro divides(n) { $n * 2 }
+twice n = x:=n divides!(x)
+apply n = flag!(n)
+normal n = flag n!=0
+fn main() { assert apply(3)==8 && normal(3)==1 && twice(4)==8 }
+""")
+    p = run(compiler, "build", src, "--release", "--no-cache", "-o", out)
+    assert p.returncode == 0, p.stderr
+    assert run(out).returncode == 0
+    src.write_text("module flags\ntrap n = flag n<0||n+1>0\nfn main() { assert trap(Int.max)==1 }\n")
+    for mode in ("--no-opt", "--release"):
+        p = run(compiler, "build", src, mode, "--no-cache", "-o", out)
+        assert p.returncode == 0, p.stderr
+        r = run(out)
+        assert r.returncode == 101 and "integer overflow" in r.stderr, r
+
+
+def test_named_result_growth(compiler, temp):
+    # Each named result adds an initializer, declaration, tail, statement
+    # list and a separate read at every bare return during body checking.
+    path = temp / "many_results.swt"
+    path.write_text("module many_results\n" + "".join(
+        f"fn count{i}(n: Int) -> v: Int {{ if n<0 {{ return }} v+=n }}\n"
+        for i in range(2304)
+    ) + "fn main() { assert count0(-1)==0 && count2303(3)==3 }\n")
+    check_ok(compiler, path)
+    exe = temp / "many_results"
+    p = run(compiler, "build", path, "--no-cache", "--release", "--strip", "-o", exe)
+    assert p.returncode == 0, (p.stdout, p.stderr)
+    assert run(exe).returncode == 0
+
+
 def test_rejections(compiler, temp):
     count_cases = [
         ("count_float", "module m.main\nfn main() -> Unit {\n  for i in 1.5 { let _ = i }\n}\n",
@@ -415,6 +527,30 @@ fn main() -> Unit {
     for name, src, code, line, msg in short_cases:
         expect_reject(compiler, temp, name, src, code, line, msg)
 
+    for name, calls in (("uncalled", ""), ("mixed", 'let _ = length("ok"); let _ = length(7)')):
+        expect_reject(compiler, temp, f"invalid_default_{name}",
+                      f"length x -> USize = x.len()\nfn main() {{ {calls} }}\n", "E0401", line=1)
+    # Both call-created and unused specializations can grow the worklist.
+    many = "".join(f"add{i} x = x+{i}\n" for i in range(640))
+    many += "fn main() {\n" + "".join(f"  assert add{i}(1) == {i+1}\n" for i in range(300)) + "}\n"
+    path = temp / "many_short.swt"
+    path.write_text(many)
+    check_ok(compiler, path)
+    expect_reject(compiler, temp, "last_short", many + "bad x = unknown(x)\n", "E0401")
+
+    # The cached caller is the only indication that length uses String.
+    # Removing the last call must restore the uncalled Int diagnostic.
+    path = temp / "cached_short.swt"
+    source = """length x -> USize = x.len()
+fn main() { assert length("abc") == 3usize }
+fn other() -> Int { 1 }
+"""
+    for text, status in ((source, 0), (source.replace("{ 1 }", "{ 2 }"), 0),
+                         (source.replace('assert length("abc") == 3usize', ''), 1)):
+        path.write_text(text)
+        result = run(compiler, "check", path, "--incremental", "--cache-dir", temp / "short_inc")
+        assert result.returncode == status, result
+
     for i, decl in enumerate((
         "fn f() { var v: Int }", "fn f() { let v }", "fn f() -> Int { var v v }", "var x",
         "f n = var v -n", "f n = var v (n)", "f n = var v [n]", "f n = var v: Int v",
@@ -423,6 +559,7 @@ fn main() -> Unit {
         expect_reject(compiler, temp, f"bad_zero{i}", f"module m\n{decl}\n", "E0200")
 
     for i, body in enumerate((
+        "x+=1 =2", "x=1 +=2", "x+=2 %=", "x[0][0]+=1 %=2", "x.y*=2 +=3",
         "x + +", "x-/*split*/-", "++x", "return x++", "x = x--", "let y = x++",
         "g(x++)", "x++ x++", "if c x++ x--", "if c x = 1 else x = 2 x++",
         "if c x = g() else 2", "if c x := 1", "if c f()", "if c if c x++",
@@ -447,7 +584,38 @@ fn main() -> Unit {
 
 
 def test_update_traps(compiler, temp):
-    for initial, update in (("255u8", "++"), ("-128i8", "--")):
+    src, out = temp / "shrink.swt", temp / "shrink"
+    src.write_text("""module m
+fn shrink(inout xs: List[Int]) -> Int {
+  xs.truncate(0usize)
+  4
+}
+fn main() {
+  var xs: List[Int] = List.filled(1usize, 3)
+  xs[0] += shrink(inout xs) %= 5
+}
+""")
+    for mode in ("--release", "--no-opt"):
+        p = run(compiler, "build", src, "--no-cache", mode, "-o", out)
+        assert p.returncode == 0, p.stderr
+        p = run(out)
+        assert p.returncode == 101 and "index out of bounds" in p.stderr and f"{src}:8" in p.stderr, p
+    for index, update, reason in (
+        ("1", "+=1/zero %=7", "index out of bounds"),
+        ("0", "+=1 %=zero", "integer overflow"),
+    ):
+        src, out = temp / "cell.swt", temp / "cell"
+        src.write_text("module m\nfn main() {\n  var a[1], zero\n"
+                       "  a[0] = 9223372036854775807\n"
+                       f"  a[{index}]{update}\n}}\n")
+        for mode in ("--release", "--no-opt"):
+            p = run(compiler, "build", src, "--no-cache", mode, "-o", out)
+            assert p.returncode == 0, p.stderr
+            p = run(out)
+            assert p.returncode == 101 and reason in p.stderr and f"{src}:5" in p.stderr, p
+    for initial, update in (("255u8", "++"), ("-128i8", "--"),
+                            ("9223372036854775807", "*=2 %=x-x"),
+                            ("-9223372036854775808", "-=1 +=1")):
         src, out = temp / "overflow.swt", temp / "overflow"
         src.write_text(f"module m\nfn main() {{\n  x := {initial}\n  if true x{update}\n}}\n")
         for mode in ("--release", "--no-opt"):
@@ -646,12 +814,14 @@ def test_formatter(compiler, temp):
     assert p4.returncode == 0, (p4.stdout, p4.stderr)
 
     path.write_text("""module fmt_edges
+mix x = v:=x v*=2+=x%=7 x+=v v+x
 f(x: Int) -> Int = x + 1; // tail
 g(c: Bool, inout x) -> Unit = if c {x++} ; x++
 h(x: [U8; 4]) -> [U8; 4] = _a := [1u8; 4] x; /* tail */
 """)
     p = run(compiler, "fmt", "--stdout", path)
     assert p.returncode == 0, p
+    assert "mix x = v:=x v*=2 +=x %=7 x+=v v+x\n" in p.stdout, p
     assert "f(x: Int) -> Int = x+1 // tail\n" in p.stdout, p
     assert "g(c: Bool, inout x) -> Unit = if c {x++}; x++\n" in p.stdout, p
     assert "h(x: [U8;4]) -> [U8;4] = _a:=[1u8;4] x /* tail */\n" in p.stdout, p
@@ -838,6 +1008,17 @@ def lsp_exchange(compiler, path, text, requests):
 
 
 def test_editor(compiler, temp):
+    chain_path = temp / "update_chain.swt"
+    chain = "module editor\nfn f(n: Int) -> Int {\n  var h = n\n  h *= 3 += h %= 9\n  h\n}\n"
+    chain_path.write_text(chain)
+    pos = {"position": {"line": 3, "character": 2}}
+    results = lsp_exchange(compiler, chain_path, chain, [
+        ("rename", "rename", {**pos, "newName": "acc"}),
+        ("uses", "references", {**pos, "context": {"includeDeclaration": True}})])
+    for uses in (results["rename"]["changes"][chain_path.as_uri()], results["uses"]):
+        # The implicit read and explicit store share a single source span.
+        assert [(x["range"]["start"]["line"], x["range"]["start"]["character"]) for x in uses] == [
+            (2, 6), (3, 2), (3, 12), (4, 2)], uses
     path = temp / "lsp_reg.swt"
     path.write_text(LSP_SOURCE)
     requests = [
@@ -917,6 +1098,8 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
         test_functional(compiler, temp)
+        test_numeric_predicate(compiler, temp)
+        test_named_result_growth(compiler, temp)
         test_rejections(compiler, temp)
         test_update_traps(compiler, temp)
         test_macro_substituted_tail(compiler, temp)

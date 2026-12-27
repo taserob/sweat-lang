@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SWEAT = os.environ.get("SWEAT_BIN", os.path.join(ROOT, "build", "sweat-stage2"))
@@ -154,8 +155,48 @@ fn main() io {
     )
 
 
+def check_test_derives(td):
+    # Test-only types and generated implementations have the same cfg.
+    # The test harness's io permission never extends to an ordinary body.
+    root = Path(td) / "test_derives"
+    root.mkdir()
+    path = root / "fixture.swt"
+    source = """module fixture
+@cfg(test)
+const WIDTH: Int = 3
+@cfg(test)
+@derive(Eq, Debug, Binary)
+struct Event { data: [U8; WIDTH] }
+@cfg(test)
+fn record(e: Event) io { std.io.println(e.debug()) }
+@cfg(test)
+test "event" {
+  let e = Event(data: [2u8, 3u8, 4u8])
+  record(e)
+  match Event.from_bin(ref e.to_bin()) {
+    .ok(copy) { assert copy == e }
+    .err(_) { assert false }
+  }
+}
+@cfg(test)
+test "second" { assert Event(data: [0u8; WIDTH]).debug() == "Event(data: [0, 0, 0])" }
+fn main() {}
+"""
+    path.write_text(source)
+    for cmd in ("check", "test", "check"):
+        args = ["--affected", "--json"] if cmd == "test" else ["--incremental"]
+        result = run([SWEAT, cmd, path, "--cache-dir", root / "cache", *args])
+        ok = result.returncode == 0 and (cmd != "test" or json.loads(result.stdout)["passed"] == 2)
+        check(ok, f"test-only derives and test helper: {cmd}", result.stderr[:600])
+    path.write_text(source + "fn bad() { record(Event(data: [0u8; WIDTH])) }\n")
+    for cmd, code in (("check", "E0401"), ("test", "E0801")):
+        p = run([SWEAT, cmd, path, "--json", "--no-cache"])
+        check(p.returncode == 1 and code in p.stderr, f"{cmd} keeps test effects scoped", p.stderr[:600])
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="sweat_derive_lengths_") as td:
+        check_test_derives(td)
         check_rejected(
             td,
             "plain_call",

@@ -888,6 +888,98 @@ fn main() io {
             assert f"  #1 dispatch ({src}:{line})" in p.stderr, (label, i, p.stderr)
 
 
+def test_tail_table_layout(compiler, work):
+    # A signed short tail table can point both backwards (missing selector)
+    # and forwards (callee). One dispatcher uses a dense table with a hole,
+    # the other a byte index and an extra slot for its wildcard. Replay both
+    # from the function cache as the callee wave grows beyond the rel16 limit.
+    if platform.machine() != "x86_64":
+        return
+    src = work / "tails.swt"
+    functions = [
+        f"@inline(never) fn leaf{i}(n: Int) -> Int {{ n + {i + 1} }}"
+        for i in range(35)
+    ]
+    dense = "\n".join(f"    {i} {{ leaf{i}(n) }}" for i in range(35) if i != 7)
+    sparse = "\n".join(f"    {3*i} {{ leaf{i}(n) }}" for i in range(19))
+    program = """module tails
+use std.env (arg_view)
+use std.io (println)
+""" + "\n".join(functions) + """
+@inline(never) fn direct(k: Int, n: Int) -> Int {
+  match k {
+""" + dense + """
+    _ { -9 }
+  }
+}
+@inline(never) fn indexed(n: Int, k: Int) -> Int {
+  match k {
+""" + sparse + """
+    _ { -3 }
+  }
+}
+fn main() io {
+  let input = arg_view(1usize).unwrap().parse_int().unwrap()
+  for k in -1..56 {
+    let value = direct(k, input)
+    let other = indexed(input, k)
+    if k >= 0 && k < 35 && k != 7 { assert value == input + k + 1 }
+    else { assert value == -9 }
+    if k >= 0 && k <= 54 && k % 3 == 0 { assert other == input + k / 3 + 1 }
+    else { assert other == -3 }
+  }
+  println("done")
+}
+"""
+    flags = ["--release", "--strip"]
+    cache = ["--incremental", "--cache-dir", work / "cache"]
+    # Use checked operations to grow a callee, with neither asm nor @section:
+    # those would independently disable relaxation. The added branch is cold
+    # on these inputs, but its emitted bytes affect the dispatch distances.
+    def grown(count):
+        return program.replace("n + 35 }", "var a = n\n  if n == -42 {\n" +
+                               "    a += 1\n" * count + "  }\n  a + 35 }")
+
+    for label, text, short in (("fresh", program, True),
+                               ("hit", program.replace('"done"', '"hit"'), True),
+                               ("split", grown(1000), True),
+                               ("guard", grown(2000), False),
+                               ("far", grown(3000), False),
+                               ("back", program.replace('"done"', '"back"'), True)):
+        src.write_text(text)
+        exe = work / label
+        result = build(compiler, src, exe, flags + cache, env={"SWEAT_CACHE_TRACE": "1"})
+        if label != "fresh":
+            hits = re.search(r"fn-cache: hits=(\d+)", result.stderr)
+            assert hits and int(hits[1]) >= 34, result.stderr
+        clean = work / (label + "-clean")
+        build(compiler, src, clean, flags + ["--no-cache"])
+        assert exe.read_bytes() == clean.read_bytes(), label
+        _, _, loads, _ = elf_loads(exe)
+        rx = [row for row in loads if row[1] & PF_X]
+        if label in ("split", "guard"):
+            assert len(rx) >= 2 and rx[1][3] >= 2 * PAGE, rx
+        if label == "guard":
+            # The raw text fits; the intervening unmapped pages make the
+            # hot address interval too wide for the conservative proof.
+            assert sum(row[4] for row in rx) < 32768 < rx[1][3] + rx[1][4], rx
+        symbols = elf_functions(exe)
+        data = exe.read_bytes()
+        for fn in ("direct", "indexed"):
+            _, addr, size = next(info for name, info in symbols.items() if fn + "_" in name)
+            pos = next(file + addr - va for _, flags, file, va, n, _ in loads
+                       if flags & PF_X and va <= addr and addr + size <= va + n)
+            code = data[pos:pos + size]
+            narrow = bytes.fromhex("49 0f bf 04 42 4c 01 d0 ff e0")
+            wide = bytes.fromhex("4d 63 1c 82 4d 01 da 41 ff e2")
+            assert (narrow in code, wide in code) == (short, not short), (label, fn, size)
+        p = execute(exe, 1000)
+        want = label if label in ("back", "hit") else "done"
+        assert (p.returncode, p.stdout, p.stderr) == (0, want + "\n", ""), (label, p)
+        p = check_panic(exe, [2**63 - 1], src, line_of(text, "fn leaf0("), "integer overflow")
+        assert "#0 leaf0 (" in p.stderr, p.stderr
+
+
 def test_relaxation_metadata_cache_hardened(compiler, work):
     src = write_source(work, "meta.swt", META_SOURCE)
     normal_cases = [
@@ -1287,6 +1379,7 @@ def main():
         ("branch_relaxation_boundaries", test_branch_relaxation_boundaries),
         ("jump_table_object", test_jump_table_object),
         ("dense_dispatch", test_dense_dispatch),
+        ("tail_table_layout", test_tail_table_layout),
         ("relaxation_metadata_cache_hardened", test_relaxation_metadata_cache_hardened),
         ("stack_probes", test_stack_probes),
         ("backtraces", test_backtraces),

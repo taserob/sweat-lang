@@ -33,7 +33,9 @@ the contribution of the deepest path leaving that function or recursion cycle.
 This can identify a costly call outside the global deepest chain.
 
 On Linux x86-64 the estimate includes temporary space below the compiled
-frame for packed loops (64 bytes) and parallel dispatch (272 bytes).
+frame for packed loops (64 bytes) and parallel dispatch (328 bytes:
+272 for the descriptor, handles and saved registers and up to 56 for
+the caller's chunk function and processor feature check).
 Leave extra room for runtime helpers outside the static call graph.
 Parallel workers each have a separate 256 KiB usable stack and a guard page.
 

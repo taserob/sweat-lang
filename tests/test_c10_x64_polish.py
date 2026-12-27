@@ -812,8 +812,9 @@ def test_c10_soundness_and_density(compiler: str, work: Path) -> None:
     check("jo " not in asm_split, "split_width (#s - #s/2) elides unreachable jo")
 
     asm_mp = objdump_fn(e_strip, "mod_prod_incl")
-    check("add    r" in asm_mp and ",0x3" in asm_mp and "push   r13" not in asm_mp,
-          "mod_prod_incl emits compact rotated 3-way batching (0 extra callee-saved reg)")
+    check(len(re.findall(r"\badd\s+r\w+,0x3\b", asm_mp)) == 2 and
+          asm_mp.count("imul   rax,r10") == 2 and "push   r13" not in asm_mp,
+          "mod_prod_incl emits two three-factor chains using a caller-saved register")
 
     # Verify fmt_decimal_wide stays a non-recursive leaf via `sweat stack-depth`
     rsd = run_cmd([compiler, "stack-depth", str(src), "--json"])

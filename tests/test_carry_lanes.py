@@ -22,7 +22,8 @@ def shapes():
 
 
 def generate():
-    source = ["module lanes", "use std.io (println)", "use std.env (ArgView, arg_view)", ""]
+    source = ["module lanes", "use std.io (println)", "use std.env (ArgView, arg_view)",
+              "use std.rt (addr_of, ptr_from_int, store_u8, store_u64, syscall, to_u8, to_u64, to_usize)", ""]
     calls, expected, traps = [], [], []
     for name, ty, maximum, adjusted in shapes():
         unsigned = ty == "USize"
@@ -73,6 +74,119 @@ fn selected(a: ArgView) -> Int {
     best max= v
   }
   best
+}
+
+@inline(never)
+fn descending(a: ArgView) -> Int {
+  var table: [Int; 257] = [0; 257]
+  var best = 0
+  for i in a.size {
+    var v = 1
+    for j in i {
+      if a[j] > a[i] && table[j] >= v { v = table[j] + 1 }
+    }
+    table[i] = v
+    best max= v
+  }
+  best
+}
+
+// A hit with a value of zero must beat the negative seed, but an
+// all-false vector must leave it untouched. Only the final row is read.
+@inline(never)
+fn latest(a: ArgView) -> Int {
+  var table: [Int; 257] = [0; 257]
+  var last = -9
+  for i in a.size {
+    last = -9
+    for j in i {
+      if a[j] < a[i] && table[j] >= last { last = table[j] }
+    }
+    table[i] = i
+  }
+  last
+}
+
+@inline(never)
+fn high_seed(a: ArgView) -> Int {
+  var table: [Int; 257] = [0; 257]
+  var last = 65537
+  for i in a.size {
+    last = 65537
+    for j in i {
+      if a[j] > a[i] && table[j] >= last { last = table[j] + 1 }
+    }
+    table[i] = i
+  }
+  last
+}
+
+@inline(never)
+fn negative_values(a: ArgView) -> Int {
+  var table: [Int; 257] = [0; 257]
+  var last = -300
+  for i in a.size {
+    last = -300
+    for j in i {
+      if a[j] < a[i] && table[j] >= last { last = table[j] }
+    }
+    table[i] = i - 257
+  }
+  last
+}
+
+@inline(never)
+fn too_wide(a: ArgView) -> Int {
+  var table: [Int; 257] = [0; 257]
+  var best = 0
+  for i in a.size {
+    var v = 32767
+    for j in i {
+      if a[j] < a[i] && table[j] >= v { v = table[j] + 1 }
+    }
+    table[i] = v
+    best max= v
+  }
+  best
+}
+
+@inline(never)
+fn shifted(a: ArgView) -> Int {
+  var table: [Int; 257] = [0; 257]
+  var best = 0
+  for i in a.size {
+    var v = 1
+    for j in i {
+      if a[j + 1] < a[i] && table[j] >= v { v = table[j] + 1 }
+    }
+    table[i] = v
+    best max= v
+  }
+  best
+}
+
+fn guard_pages(original: ArgView) unsafe io {
+  let mapping = syscall(9, 0, 12288, 3, 34, -1, 0)
+  assert mapping > 0
+  assert syscall(10, mapping, 4096, 0, 0, 0, 0) == 0
+  assert syscall(10, mapping + 8192, 4096, 0, 0, 0, 0) == 0
+  var view = original
+  for n in 0..=256 {
+    for side in 0..2 {
+      let start = if side == 0 { mapping + 4096 } else { mapping + 8192 - n }
+      store_u64(addr_of(view), 0usize, to_u64(start))
+      store_u64(addr_of(view), 8usize, to_u64(n))
+      let ptr = ptr_from_int(to_usize(start))
+      for j in n { store_u8(ptr, to_usize(j), to_u8(j)) }
+      assert selected(view) == n
+      assert descending(view) == (if n == 0 { 0 } else { 1 })
+      assert latest(view) == (if n < 2 { -9 } else { n - 2 })
+      for j in n { store_u8(ptr, to_usize(j), to_u8(255 - j)) }
+      assert descending(view) == n
+      assert latest(view) == -9
+    }
+  }
+  assert syscall(11, mapping, 12288, 0, 0, 0, 0) == 0
 }
 
 @inline(never)
@@ -137,7 +251,9 @@ fn {name}(n: Int) -> Int {{
                    "  let choice = input.parse_int().unwrap_or(-1)"))
     for mode, (call, *_) in enumerate(traps, 1):
         source.append(f'  if choice == {mode} {{ println("{{{call}}}"); return }}')
-    source.append('  if choice == -1 { println("{selected(input)}"); return }')
+    source.append('  if choice == -2 { unsafe { guard_pages(input) }; return }')
+    source.append('  if choice == -1 { println("{selected(input)} {descending(input)} {latest(input)} '
+                  '{too_wide(input)} {shifted(input)} {high_seed(input)} {negative_values(input)}"); return }')
     source.extend(f'  println("{{{call}}}")' for call in calls)
     source.append("}")
     return "\n".join(source) + "\n", ("\n".join(expected) + "\n").encode(), traps, set(declined)
@@ -169,6 +285,39 @@ def merge_conditions(exe):
     return result
 
 
+def check_masks(exe, enabled):
+    dump = shutil.which("objdump") or shutil.which("llvm-objdump")
+    asm = subprocess.check_output([dump, "-d", "-Mintel", "--no-show-raw-insn", exe], text=True)
+    for name in ("selected", "descending", "latest", "high_seed", "negative_values", "too_wide", "shifted"):
+        match = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm, re.M | re.S)
+        assert match, name
+        body = match[1].replace(" ", "").replace("\t", "")
+        if not enabled or name in ("negative_values", "too_wide", "shifted"):
+            assert "pmaxsw" not in body, (name, body)
+            continue
+        assert body.count("packssdw") == 3 and body.count("pmaxsw") == 4, (name, body)
+        assert "cmprdx,rsi" in body and "subrdx,0x7" in body, body
+        assert "punpcklbw" in body and "psubw" in body and "psrldq" in body, body
+        greater = name in ("descending", "high_seed")
+        assert ("pcmpgtwxmm4,xmm5" if greater else "pcmpgtwxmm1,xmm4") in body, body
+        assert "0x4e" in body and "0xb1" in body and "0xffff" in body, body
+        assert ("decrax" in body) == (name == "latest"), body
+
+
+def mask_oracle(data):
+    def longest(greater=False, shift=0):
+        lengths = []
+        for j, byte in enumerate(data):
+            lengths.append(1 + max((lengths[i] for i in range(j)
+                                    if (data[i + shift] > byte if greater else data[i + shift] < byte)), default=0))
+        return max(lengths, default=0)
+
+    n = longest()
+    last = max((i for i, x in enumerate(data[:-1]) if x < data[-1]), default=-9)
+    return (f"{n} {longest(True)} {last} {32766+n if n else 0} {longest(shift=1)} "
+            f"65537 {last-257 if last >= 0 else -300}\n").encode()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--compiler", type=Path, default=ROOT / "build/sweat-stage2")
@@ -197,6 +346,13 @@ def main():
                     assert merges[name] == ("ab" if ty == "USize" else "gl")[maximum], (name, merges)
             else:
                 assert not applied, applied
+            if not arm:
+                check_masks(exe, flags == ("--release", "--strip"))
+                guards = subprocess.run([exe, "-2"], capture_output=True, timeout=20)
+                assert (guards.returncode, guards.stdout, guards.stderr) == (0, b"", b""), guards
+                old_cpu = shutil.which("qemu-x86_64") or shutil.which("qemu-x86_64-static")
+                if old_cpu and flags == ("--release", "--strip"):
+                    subprocess.run([old_cpu, "-cpu", "qemu64", exe, "-2"], check=True, timeout=30)
             cmd = [qemu, exe] if arm else [exe]
             run = subprocess.run([*cmd, "0"], capture_output=True, timeout=15)
             assert (run.returncode, run.stdout, run.stderr) == (0, expected, b""), (flags, run, expected)
@@ -206,14 +362,19 @@ def main():
                 p = subprocess.run([*cmd, str(mode)], capture_output=True, timeout=15)
                 assert p.returncode == 101 and message.encode() in p.stderr and site.encode() in p.stderr, (flags, site, p)
                 assert (p.stdout, p.stderr) == baseline.setdefault(mode, (p.stdout, p.stderr)), (flags, p)
-            for n in (0, 1, 2, 7, 17, 63, 128, 257):
-                data = bytes(65 + (i * 17 + i // 7) % 26 for i in range(n))
-                lengths = []
-                for j, byte in enumerate(data):
-                    lengths.append(1 + max((lengths[i] for i in range(j) if data[i] < byte), default=0))
+            cases = [bytes(1 + (i * 117 + i // 7) % 255 for i in range(n))
+                     for n in (*range(19), 31, 32, 33, 63, 128, 257)]
+            # Each lane is the sole qualifying index once, then none qualify.
+            cases.extend(b"\xff" * i + b"\x01" + b"\xff" * (15-i) + b"\x80" for i in range(16))
+            cases.append(b"x" * 65)
+            for data in cases:
                 p = subprocess.run([*cmd, data], capture_output=True, timeout=15)
-                assert (p.returncode, p.stdout, p.stderr) == (0, f"{max(lengths, default=0)}\n".encode(), b""), (flags, p)
-            print(*flags, "passed 8 carry shapes, 10 declines, 6 exact traps and 8 nested loops")
+                assert (p.returncode, p.stdout, p.stderr) == (0, mask_oracle(data), b""), (flags, data, p)
+            p = subprocess.run([*cmd, b"x" * 258], capture_output=True, timeout=15)
+            line = source.index("table[i] = v", source.index("fn selected("))
+            assert p.returncode == 101 and b"bounds" in p.stderr and not p.stdout, p
+            assert f"selected ({src}:{source.count(chr(10), 0, line) + 1})".encode() in p.stderr, p
+            print(*flags, f"passed 8 carry shapes, 10 declines, 7 exact traps and {len(cases)*7} nested scans")
 
 
 if __name__ == "__main__":

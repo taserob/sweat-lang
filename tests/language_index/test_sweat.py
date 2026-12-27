@@ -641,7 +641,7 @@ class V115RewriteTests(unittest.TestCase):
             emitter(
                 "v = 10\ni = 0\nwhile i < n:\n"
                 "    if i < v:\n        v = i\n    i += 1\nreturn v\n"),
-            "q0 n->v=10:for i=n v min=i")
+            "q0 n = min(10) i=n:i")
 
     def test_semicolon_free_and_continuation_boundaries(self):
         cases = {
@@ -923,7 +923,7 @@ class GuardSemanticsTests(unittest.TestCase):
                     "    while j < size and s[j] == s[j - i]:\n        j += 1\n"
                     "    if j == size:\n        return i\n    i += 1\n"
                     "return size\n", task="period"),
-            "q0 s->size=#s:for i=1..#s if (all j=i..#s:s[j]==s[j-i]) return i")
+            "q0 s = find(#s) i=1..#s:all j=i..#s:s[j]==s[j-i]")
 
     def test_prefix_search_rejections(self):
         # INIT <= bound unprovable: an empty range would disagree with
@@ -1263,6 +1263,798 @@ class StoreOrderTests(unittest.TestCase):
         self.assertEqual(emitter("Y = 2\nY += n\nreturn Y"), "q0 n = Y:=2 Y+=n Y")
 
 
+class DispatchTests(unittest.TestCase):
+    @staticmethod
+    def make(src, task="zeros"):
+        return adapter.DispatchArm(task, rewrite(src, task))
+
+    def test_find_returns_the_selected_binding_and_keeps_miss_order(self):
+        src = "i = 0\nwhile i < len(s):\n    if s[i] == 5:\n        return i\n    i += 1\nreturn -1"
+        self.assertEqual(self.make(src, "edit").arm({"v": ""}), "find:x==5")
+        byte = src.replace("return i", "return s[i]")
+        self.assertEqual(self.make(byte, "edit").arm({"v": ""}), "find i=s:i==5")
+        self.assertIn("find(#s)", emitter(src.replace("-1", "len(s)"), task="edit"))
+        for reject in (src.replace("-1", "s[0]"), src.replace("-1", "1 // len(s)"),
+                       "z = 7\n" + src.replace("-1", "z").replace("    if", "    z += 1\n    if")):
+            self.assertNotIn("find", emitter(reject, task="edit"))
+
+    def test_bisect_requires_exact_interval_updates_and_positive_midpoints(self):
+        src = ("left = 0\nright = n\nwhile left < right:\n    pivot = (left+right)//2\n"
+               "    if pivot < 11:\n        left = pivot + 1\n    else:\n"
+               "        right = pivot\nreturn left")
+        last = src.replace("left <", "left + 1 <").replace("left = pivot + 1", "left = pivot")
+        arm = lambda s: self.make(s).arm({"v": ""})
+        self.assertEqual(arm(src), "bisect pivot=n:pivot<11")
+        self.assertEqual(arm(last), "bisect last pivot=n:pivot<11")
+        self.assertEqual(arm(last.replace("left = 0", "left = 2")), "bisect last pivot=2..n:pivot<11")
+        self.assertNotIn("bisect", self.make(src).arm({"v": "", "pivot": ""}))
+        for bad in (
+                src.replace("left = 0", "left = -1"), src.replace("left = 0", "left = n"),
+                src.replace("left <", "left <="), src.replace("right = n", "right = left+n"),
+                src.replace("left+right", "right-left"), src.replace("//2", "//3"),
+                src.replace("left = pivot + 1", "left = pivot"),
+                src.replace("right = pivot", "right = pivot - 1"),
+                src.replace("pivot < 11", "pivot < right"), src.replace("pivot < 11", "left < 11"),
+                src.replace("return left", "return right"), src.replace("return left", "return pivot"),
+                src.replace("    if", "    pivot += 1\n    if"),
+                last.replace("left + 1", "left + 2"), last.replace("left = pivot", "left = pivot + 1")):
+            self.assertNotIn("bisect", arm(bad), bad)
+
+    def test_parallel_rotation_needs_two_bound_destinations_and_a_private_copy(self):
+        src = ("a = 2\nb = 1\ni = 0\nwhile i < n:\n    t = a - b\n    a = b\n"
+               "    b = t\n    i += 1\nreturn a")
+        arm = lambda s: self.make(s).arm({"v": ""})
+        self.assertIn("a, b=b, a-b", arm(src))
+        for other in ("t = 7\n" + src, src.replace("return a", "return t"),
+                      src.replace("a = b", "a = a"), src.replace("b = t", "b = a"),
+                      src.replace("    t =", "    a += t\n    t ="),
+                      src.replace("    b = t", "    b = t\n    b += t")):
+            self.assertNotIn("a, b=", arm(other))
+
+    def test_private_squares_keep_initializers_and_traps_in_order(self):
+        src = ("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i] - 65\n    y = s[i+1] - 65\n"
+               "    v += x * x + y * y\n    i += 2\nreturn v")
+        arm = lambda s: self.make(s, "edit").arm({"v": ""})
+        self.assertEqual(arm(src), "sum by 2:(x-65).square()+(next-65).square()")
+        single = src.replace("    y = s[i+1] - 65\n", "").replace(" + y * y", "")
+        self.assertEqual(arm(single), "sum.square by 2:x-65")
+        for reject in (src.replace("s[i] - 65", "s[i] + 3037000245"),
+                       src.replace("x * x + y * y", "y * y + x * x"),
+                       src.replace("y * y", "x * y"), src.replace("y = s[i+1]", "y = x"),
+                       src.replace("return v", "return v + x"), "x = 0\n" + src):
+            self.assertNotIn(".square", arm(reject))
+
+    def test_exclusive_sum_preserves_both_updates(self):
+        source = ("v = 0\np = 0\ni = 0\nwhile i < n:\n"
+                  "    v += p\n    p += 7 // (i - 1)\n    i += 1\nreturn v")
+        arm = lambda s: self.make(s).arm({"v": ""})
+        self.assertEqual(arm(source), "sum exclusive sum:7/(i-1)")
+        for reject in (source.replace("p = 0", "p = 2"), source.replace("7 //", "p //"),
+                       source.replace("7 //", "v //"), source.replace("v += p", "v -= p"),
+                       source.replace("return v", "return p + v")):
+            self.assertNotIn("exclusive", arm(reject))
+
+    def test_arg_extrema_require_stable_scores_and_first_ties(self):
+        source = ("table = [0] * 257\ntable[3] = 6\nbest = 0\ni = 1\nwhile i < 7:\n"
+                  "    if table[i] > table[best]:\n        best = i\n    i += 1\nreturn best")
+        arm = lambda s: self.make(s, "edit").arm({"v": ""})
+        self.assertIn("argmax ..7:table[i]", arm(source))
+        self.assertIn("argmin ..7:table[i]", arm(source.replace(" > ", " < ")))
+        self.assertIn("argmin ..7:table[i]", arm(source.replace(
+            "table[i] > table[best]", "table[best] > table[i]")))
+        by_byte = source[source.index("best ="):].replace("table[", "s[").replace("i < 7", "i < len(s)")
+        self.assertEqual(arm(by_byte), "argmax(0):x")
+        self.assertNotIn("argmax", arm(by_byte.replace("len(s)", "len(s) + 1")))
+        for reject in (source.replace(" > ", " >= "), source.replace("best = 0", "best = 1"),
+                       source.replace("i = 1", "i = 2"), source.replace("best = i", "best = 2"),
+                       source.replace("i += 1", "table[i] += 1\n    i += 1"),
+                       source.replace("table[i]", "table[i-1]")):
+            self.assertNotIn("argmax", arm(reject))
+
+    def test_offset_search_preserves_coordinates_and_guards(self):
+        src = ("i = 2\nwhile i < len(s):\n    if s[i-2] == 65 and s[i] == 66:\n"
+               "        return i - 2\n    i += 1\nreturn -1")
+        arm = lambda s: self.make(s, "edit").arm({"v": ""})
+        self.assertEqual(arm(src), "find ..-2:x==65&&ahead==66")
+        self.assertEqual(arm(src.replace("s[i] == 66", "i * 3 == 66")),
+                         "find ..-2:x==65&&(i+2)*3==66")
+        for other in (src.replace("i = 2", "i = 3"), src.replace("return i - 2", "return i - 1"),
+                      src.replace("i += 1", "i += 2"), src.replace("len(s)", "len(s)-1"),
+                      src.replace("    if", "    z = s[0]\n    if")):
+            # A projection can keep the original coordinates. It may
+            # never justify shifting a nonmatching range to zero.
+            self.assertNotIn("find ..-2", arm(other))
+            if "find" in arm(other):
+                self.assertIn(" -> i-", arm(other))
+        self.assertNotIn("find", arm(src.replace("return -1", "return s[0]")))
+
+    def test_projected_hit_keeps_its_checked_expression_and_miss(self):
+        src = ("i = 0\nwhile i < len(s):\n    if s[i] > 1:\n"
+               "        return 9 // i\n    i += 1\nreturn -1")
+        arm = lambda s: self.make(s, "edit").arm({"v": ""})
+        self.assertEqual(arm(src), "find:x>1 -> 9/i")
+        self.assertNotIn("find", arm(src.replace("return -1", "return 1 // len(s)")))
+        self.assertNotIn("find", arm(src.replace("    i +=", "    z = s[0]\n    i +=")))
+
+    def test_live_search_preserves_direction_decision_and_step(self):
+        src = ("k = n - 1\nwhile k > 0:\n    if 12 // k == 2:\n"
+               "        return k\n    k -= 1\nreturn 0")
+        arm = lambda s: self.make(s).arm({"v": ""})
+        self.assertEqual(arm(src), "find(0) k=n-1 down 0:12/k==2")
+        for other in (src.replace("k > 0", "k >= 0"), src.replace("k -= 1", "k -= 2"),
+                      src.replace("return 0", "return 1 // n"),
+                      src.replace("    if", "    k -= 1\n    if")):
+            self.assertNotIn(" down ", arm(other))
+        up = ("if n < 3:\n    return 0\np = 3\nwhile p * p <= n:\n"
+              "    if n % p == 0:\n        return 0\n    p += 1\nreturn 1")
+        self.assertEqual(arm(up), "flag n>=3&&all p=3 while p*p<=n:n%p!=0")
+        self.assertIn("all inout p while", self.make(up).arm({"v": "", "p": " = 3"}))
+        self.assertNotIn("all inout", self.make(up).arm({"v": "", "p": " = 4"}))
+        self.assertNotIn("all ", arm(up.replace("p += 1", "p += 2")))
+
+    def test_steps_window_never_adds_a_length_guard_or_captures_a_name(self):
+        src = "i = 0\nwhile s[i] > 9:\n    i += 1\nreturn i"
+        arm = lambda s: self.make(s, "edit").arm({"v": ""})
+        self.assertEqual(arm(src), "steps .. while x>9")
+        self.assertIn("steps i while s[i]>x", arm("x = 9\n" + src.replace("> 9", "> x")))
+        mutated = ("i = 0\nwhile s[i] > 9:\n    i -= 1\n    if i > 0:\n"
+                   "        return i\n    i += 1\nreturn i")
+        text = self.make(mutated, "edit").arm({"v": ""}, {("i", "==", 0): "first"})
+        self.assertIn("i>0", text)
+        self.assertNotIn("!first", text)
+
+    def test_private_byte_alias_cannot_capture_existing_bindings(self):
+        base = ("v = 0\ni = 0\nwhile i < len(s):\n    c = s[i]\n"
+                "    v += c\n    i += 1\nreturn v")
+        arm = lambda s: self.make(s, "edit").arm({"v": ""})
+        self.assertEqual(arm(base), "sum:x")
+        for name in ("x", "next", "prev"):
+            other = f"{name} = 7\n" + base.replace("v += c", f"v += {name} + c")
+            self.assertIn(f"sum c=s:{name}+c", arm(other))
+        self.assertIn("i,c=s", arm(base.replace("v += c", "v += i + c")))
+        self.assertIn("c:=", arm(base.replace("v += c", "c += 1\n    v += c")))
+
+    def test_inner_presence_requires_a_byte_only_index(self):
+        src = ("i = 1\nwhile i < 4:\n    j = 0\n"
+               "    while j < len(s) and s[j] != i:\n        j += 1\n"
+               "    if j == len(s):\n        return 0\n    i += 1\nreturn 1")
+        arm = lambda s: self.make(s, "edit").arm({"v": ""})
+        self.assertIn("any:y==i", arm(src))
+        self.assertIn("any j=s:j==i", self.make(src, "edit").arm({"v": ""}, levels=1))
+        self.assertIn("any:x==k", arm(src.replace("i =", "k =").replace("i <", "k <")
+                                      .replace("!= i", "!= k").replace("i +=", "k +=")))
+        other = src.replace("s[j] != i", "s[j] != i + j")
+        self.assertIn("any:y==i+j", arm(other))
+        self.assertIn("any j=#s:s[j]==i+j", self.make(other, "edit").arm({"v": ""}, levels=1))
+        other = src.replace("s[j]", "s[j + 1]")
+        self.assertIn("any:z==i", arm(other))
+        self.assertIn("any j=#s:s[j+1]==i", self.make(other, "edit").arm({"v": ""}, levels=1))
+
+    def test_flag_only_for_a_complete_numeric_predicate(self):
+        def arm(cond, yes=1, no=0):
+            src = f"if {cond}:\n    return {yes}\nreturn {no}"
+            return self.make(src).arm({"v": ""})
+        self.assertEqual(arm("n == 0 or 1 // n == 1"), "flag n==0||1/n==1")
+        self.assertEqual(arm("n > 0 and 10 // n > 1"), "flag n>0&&10/n>1")
+        self.assertEqual(arm("(n+1)*n > 1"), "(n+1)*n>1?1:0")
+        self.assertEqual(arm("-n > 0"), "-n>0?1:0")
+        self.assertEqual(arm("n > 0", 1, 2), "n>0?1:2")
+        self.assertEqual(arm("n > 0", 0, 1), "n>0?0:1")
+
+    def test_negated_guard_keeps_the_same_short_circuits(self):
+        src = ("if len(s) == 0:\n    return 0\ni = 0\nwhile i < len(s):\n"
+               "    if s[i] < 65 or s[i] > 90:\n        return 0\n"
+               "    i += 1\nreturn 1")
+        arm = lambda s: self.make(s, "edit").arm({"v": ""})
+        self.assertEqual(arm(src), "flag #s!=0&&all:x in 65..=90")
+        self.assertTrue(arm(src.replace("return 0", "return 3", 1)).startswith("if #s==0 return 3 "))
+
+    def test_streak_requires_a_private_counter_and_safe_reset(self):
+        src = ("length = 0\nlongest = 0\ni = 0\nwhile i < n:\n"
+               "    if i % 3 == 1:\n        length += 1\n    else:\n        length = 2\n"
+               "    if length > longest:\n        longest = length\n    i += 1\nreturn longest")
+        self.assertEqual(self.make(src).arm({"v": ""}), "streak(2):i%3==1")
+        for reject in (src.replace("length = 0", "length = 1"), src.replace("+= 1", "+= 2", 1),
+                       src.replace("length = 2", "length = 5 // i"),
+                       src.replace("i % 3", "length % 3"),
+                       src.replace("longest = 0", "longest = 1")):
+            self.assertNotIn("streak", emitter(reject))
+
+    def test_chain_requires_a_first_item_guard_on_the_position(self):
+        src = ("run = 0\nbest = 0\ni = 0\nwhile i < n:\n"
+               "    if i > 0 and 6 // i > 0:\n        run += 1\n    else:\n        run = 1\n"
+               "    if run > best:\n        best = run\n    i += 1\nreturn best")
+        arm = lambda s: self.make(s).arm({"v": ""})
+        self.assertEqual(arm(src), "chain:6/i>0")
+        self.assertEqual(arm(src.replace("6 // i", "i > 2 and 6 // i")), "chain:i>2&&6/i>0")
+        step = src.replace("i += 1", "i += 2")
+        self.assertIn("while", arm(step))  # n may equal Int.max
+        self.assertIn("chain by 2:", self.make(step.replace("i < n", "i < len(s)"), "edit").arm({"v": ""}))
+        for other in (src.replace("i = 0", "i = 1"), src.replace("run = 1", "run = 0"),
+                      src.replace("i > 0", "i > 1"), src.replace("i > 0", "n > 0"),
+                      src.replace("i > 0 and 6 // i > 0", "6 // i > 0 and i > 0"),
+                      src.replace(" and ", " or ")):
+            self.assertNotIn("chain", arm(other))
+        byte = src.replace("i < n", "i < len(s)").replace("i > 0 and 6 // i", "s[i] > 0 and s[i]")
+        self.assertNotIn("chain", self.make(byte, "edit").arm({"v": ""}))
+
+    def test_arithmetic_chains_preserve_operands_and_progression(self):
+        def emit(expr):
+            src = f"v = 1\ni = 2\nwhile i <= n:\n    v = {expr}\n    i += 1\nreturn v"
+            return self.make(src).arm({"v": ""}, moduli={101: "M"})
+
+        self.assertEqual(emit("v * i % 101"), "product while 2..= mod M:i")
+        self.assertEqual(emit("(v + 3) % i"), "v=1 while 2..=:v+=3 %=i")
+        self.assertEqual(emit("(v * (n-i) + v) % 17"), "v=1 while 2..=:v*=n-i +=v %=17")
+        self.assertEqual(emit("v * (i+2) // (i-1)"), "product 2..= over i-1:i+2")
+        self.assertEqual(emit("v * (i+v) // (i-1)"), "v=1 while 2..=:v*=i+v /=i-1")
+        self.assertIn("v=i*v%M", emit("i * v % 101"))
+        self.assertNotIn("%=", emit("v * (i % 101)"))
+        self.assertIn("v=(i+v)%i", emit("(i + v) % i"))
+
+    def test_indexed_chain_requires_the_exact_first_read(self):
+        def emit(expr):
+            src = f"table = [0] * 257\ntable[n] = {expr}\nreturn table[n]"
+            return self.make(src).arm({"v": ""})
+
+        self.assertIn("table[n]+=table[n-1] %=7", emit("(table[n] + table[n-1]) % 7"))
+        self.assertIn("table[n]*=2 +=table[n] /=3", emit("(table[n]*2 + table[n]) // 3"))
+        self.assertNotIn("%=", emit("(table[0] + table[n]) % 7"))
+        self.assertNotIn("%=", emit("(1 // n + table[n]) % 7"))
+        self.assertNotIn("%=", emit("table[n] + table[n-1] % 7"))
+
+    def test_product_and_inclusive_endpoints(self):
+        src = "v = 1\ni = 2\nwhile i < n:\n    v *= i\n    i += 1\nreturn v"
+        self.assertEqual(self.make(src).arm({"v": ""}), "product 2..:i")
+        self.assertNotIn("product", emitter(src.replace("v = 1", "v = 2")))
+        self.assertNotIn("product", emitter(src.replace("v *= i", "v *= v + i")))
+        self.assertIn("while", emitter(src.replace("i < n", "i <= n")))
+        bounded = ("table = [0] * 257\ni = 1\nwhile i <= n:\n"
+                   "    table[i] = i\n    i += 1\nreturn table[n]")
+        self.assertIn("for 1..= {table[i]=i}", self.make(bounded).arm({"v": ""}))
+
+    def test_scaled_reductions_keep_order_and_private_state(self):
+        def arm(src):
+            return self.make(src).arm({"v": ""})
+
+        base = ("acc = 1\nk = 1\nwhile k < n:\n"
+                "    acc = acc * (k + 3) // (k - 2)\n    k += 1\nreturn acc")
+        self.assertEqual(arm(base), "product k=1..n over k-2:k+3")
+        live = base.replace("k < n", "k <= n").replace("// (k - 2)", "% k").replace("k + 3", "k - 1")
+        self.assertEqual(arm(live), "product while k=1..=n mod k:k-1")
+        addition = live.replace("acc = 1", "acc = 0").replace("acc * (k - 1)", "(acc + (k - 1))")
+        self.assertEqual(arm(addition), "sum while k=1..=n mod k:k-1")
+        self.assertEqual(arm(addition.replace("k += 1", "k += 2")),
+                         "sum while k=1..=n by 2 mod k:k-1")
+        for other in (base.replace("acc = 1", "acc = 3"), base.replace("k - 2", "acc - 2"),
+                      base.replace("k + 3", "acc + 3"), base.replace("return acc", "return acc+k"),
+                      base.replace("acc * (k + 3)", "(k + 3) * acc"),
+                      base.replace("k += 1", "acc += 2\n    k += 1"),
+                      live.replace("k <= n", "k <= acc")):
+            self.assertNotIn(" over ", arm(other))
+            self.assertNotIn(" mod ", arm(other))
+
+    def test_counter_while_preserves_live_tests_and_checked_last_step(self):
+        def arm(src):
+            return self.make(src).arm({"v": ""})
+
+        base = "i = 2\nv = 0\nwhile i <= n:\n    v += i\n    i += 1\nreturn v"
+        self.assertEqual(arm(base), "while 2..=:v+=i")
+        self.assertEqual(arm(base.replace("2", "n")), "while n..=:v+=i")
+        self.assertEqual(arm(base.replace("i <= n", "i * i <= n")), "while i=2, i*i<=n v+=i")
+        self.assertEqual(arm(base.replace("i += 1", "i += 2")), "while 2..= by 2:v+=i")
+        stride = base.replace("2", "0").replace("<=", "<").replace("i += 1", "i += 2")
+        self.assertEqual(arm(stride), "while 0.. by 2:v+=i")
+        live = "m = n\n" + base.replace("<= n", "<= m").replace("v += i", "m -= 2\n    v += i")
+        self.assertEqual(arm(live), "m:=n while 2..=m:m-=2 v+=i")
+        for other in (
+            base.replace("return v", "return v+i"), base.replace("v = 0", "v = i"),
+            "x = i\n" + base, base.replace("2", "n+1"), base.replace("i += 1", "i += n"),
+            base.replace("i += 1", "i -= 1"), base.replace("i += 1", "i += 0"),
+            base.replace("i += 1", "i += 1\n    v += 1"),
+        ):
+            self.assertFalse(self.make(other).arm({"v": ""}).startswith("while "), other)
+        self.assertIn("while i<=n", self.make(base).arm({"v": "", "i": " = 2"}))
+
+    def test_counter_while_mutable_window_and_common_step(self):
+        def arm(src):
+            return self.make(src, "edit").arm({"v": ""})
+
+        scan = ("v = 0\ni = 0\nwhile i < len(s):\n    if s[i] == 37:\n"
+                "        i += 2\n    v += 1\n    i += 1\nreturn v")
+        self.assertEqual(arm(scan), "while:if x==37 i+=2 v++")
+        self.assertEqual(arm(scan.replace("i += 2", "i = 8")), "while:if x==37 i=8 v++")
+        self.assertEqual(arm(scan.replace("v += 1", "v += s[i]")), "while:if x==37 i+=2 v+=x")
+        self.assertIn("while i=0..#s", arm("prev = 4\n" + scan.replace("v += 1", "v += prev")))
+        branch = ("v = 0\ni = 0\nwhile i < len(s):\n    if s[i] >= 53:\n"
+                  "        v += 1\n        i += 3\n    else:\n        i += 1\nreturn v")
+        self.assertEqual(arm(branch), "while:if x>=53:v++ i+=2")
+        for other in (
+            branch.replace("i += 3", "v += 3"), branch.replace("i += 3", "i -= 3"),
+            branch.replace("i += 3", "i += v"), branch.replace("i += 1", "i += 0"),
+            branch.replace("i += 3", "i += 3\n        v += 1"),
+            branch.replace("return v", "return i"), branch.replace("v += 1\n        i += 3", "i += 1"),
+        ):
+            self.assertNotIn("while:", arm(other), other)
+
+    def test_steps_only_absorbs_the_last_checked_increment(self):
+        def arm(src):
+            return self.make(src).arm({"v": ""})
+
+        private = "k = 1\nwhile k * k <= n:\n    k += 1\nreturn k"
+        self.assertEqual(arm(private), "steps(1) k while k*k<=n")
+        self.assertNotIn("steps", self.make(private).arm({"v": "", "k": " = 1"}))
+        scan = "i = 0\nr = n\nwhile i < r:\n    r -= i\n    i += 1\nreturn i"
+        self.assertEqual(arm(scan), "r:=n steps i while i<r:r-=i")
+        base = "x = n\nv = 1\nwhile x > 0:\n    x //= 3\n    v += 1\nreturn v"
+        self.assertEqual(arm(base), "x:=n steps(1) while x>0:x/=3")
+        self.assertEqual(arm(base.replace("v = 1", "v = 0")), "x:=n steps while x>0:x/=3")
+        for other in (
+            base.replace("v = 1", "v = n+1"), base.replace("return v", "return v + 1"),
+            base.replace("v += 1", "v += 2"), base.replace("v += 1", "v -= 1"),
+            base.replace("x > 0", "x > v"), base.replace("x //= 3", "x //= v"),
+            base.replace("x //= 3", "v = 2"), base.replace("x //= 3\n    v += 1", "v += 1\n    x //= 3"),
+            base.replace("while", "v = 3\nwhile"), base.replace("while", "y = v\nwhile"),
+            "y = v\n" + base,
+        ):
+            self.assertNotIn("steps", arm(other), other)
+
+    def test_only_repeated_pure_initializers_are_shared(self):
+        programs = [
+            "x = n\na = 0\nreturn x + a", "a = 0\nx = n\nreturn a - x",
+            "a = 0\nx = 3\nreturn a + x", "if n > 0:\n    x = 7\nx = n\nreturn x",
+            "z = n + 1\nreturn z", "z = n + 1\nreturn z * 2",
+        ]
+        entries = [(i, self.make(s)) for i, s in enumerate(programs)]
+        shared = adapter._common_locals([a for _, a in entries])
+        self.assertEqual(shared, {"v": "", "x": " = n", "a": ""})
+        declaration, lines = adapter.dispatch(entries, True)
+        self.assertIn("  var x = n\n  var a\n", declaration)
+        self.assertEqual(list(lines.values()),
+                         ["x+a", "a-x", "x=3 a+x", "if n>0 x=7 x=n x", "z:=n+1 z", "z:=n+1 z*2"])
+        self.assertEqual(adapter.dispatch(entries, True), (declaration, lines))
+
+    def test_repeated_signed_seeds_preserve_overrides_and_reads(self):
+        entries = [(i, self.make(s)) for i, s in enumerate([
+            "p = -2\nreturn p + n", "p = -2\nreturn p - n",
+            "p = 2\nreturn p", "q = n\np = q\nreturn p",
+            "if n == 3:\n    p = 8\np = -2\nreturn p",
+        ])]
+        block, lines = adapter.dispatch(entries, True)
+        self.assertIn("  var p = -2\n", block)
+        self.assertEqual(list(lines.values()), ["p+n", "p-n", "p=2 p", "q:=n p=q p",
+                                                "if n==3 p=8 p=-2 p"])
+        prior = self.make("a = p\np = -2\nreturn a")
+        self.assertNotIn("p", adapter._common_locals([prior, entries[0][1], entries[1][1]]))
+
+    def test_moduli_use_distinct_arms_and_respect_names_and_precedence(self):
+        arms = [self.make(src) for src in [
+            "return (n + 1) % 12345 + 12345", "MOD = n\nreturn MOD % 12345 % 12345",
+            "v = n\nv = v % 12345\nreturn v", "return n % 12346",
+            "return n % 7", "return (n+5) % 7", "return n % 7 + 1",
+        ]]
+        self.assertEqual(adapter._moduli(arms[:2]), {})
+        moduli = adapter._moduli(arms)
+        self.assertEqual(moduli, {12345: "MOD2"})
+        self.assertEqual(adapter._constants(moduli), ["const MOD2: Int = 12345"])
+        _, lines = adapter.dispatch(list(enumerate(arms)), True, moduli)
+        self.assertEqual(list(lines.values()), [
+            "(n+1)%MOD2+12345", "MOD:=n MOD%MOD2%MOD2", "v=n v%=MOD2", "n%12346",
+            "n%7", "(n+5)%7", "n%7+1",
+        ])
+        self.assertEqual(arms[0].arm({"v": ""}), "(n+1)%12345+12345")
+
+    def test_length_views_use_remaining_reads_in_distinct_arms(self):
+        def group(*programs):
+            return adapter.dispatch([(i, self.make(s, "edit")) for i, s in enumerate(programs)], False)
+
+        few = ["return len(s)//2", "return len(s)//2 + len(s)//2"]
+        self.assertNotIn("  view ", group(*few)[0])
+        source, arms = group(*few, "return (len(s)//2)*3")
+        self.assertIn("  view middle = #s / 2\n", source)
+        self.assertNotIn("  view length", source)
+        self.assertEqual(list(arms.values()), ["middle", "middle+middle", "middle*3"])
+        source, arms = group("size = len(s)\nreturn size//2+size",
+                             "length = 7\nreturn length+len(s)//2+len(s)",
+                             "middle = len(s)\nreturn middle+(len(s)//2)*3",
+                             "return len(s)//0", "return (len(s)+2)//2",
+                             "size = len(s)\nsize = 5\nreturn size//2")
+        self.assertIn("  view length2 = #s\n  view middle2 = #s / 2\n", source)
+        self.assertEqual(list(arms.values()), [
+            "middle2+length2", "length:=7 length+middle2+length2", "length2+middle2*3",
+            "length2/0", "(length2+2)/2", "size:=length2 size=5 size/2",
+        ])
+
+    def test_unused_position_is_discarded_only_for_statement_loops(self):
+        loop = "x = n\nk = 0\nwhile k < 12:\n    x = x // 2\n    k += 1\nreturn x"
+        self.assertIn("for _=12 x/=2", self.make(loop).arm({"v": ""}))
+        self.assertIn("for k=12", self.make(loop.replace("2\n    k", "(k+1)\n    k")).arm({"v": ""}))
+        nested = loop.replace("x = x // 2", "j = 0\n    while j < k:\n        x += j\n        j += 1")
+        self.assertIn("for k=12", self.make(nested).arm({"v": ""}))
+        find = "k = 0\nwhile k < 12:\n    if n == 9:\n        return k\n    k += 1\nreturn -1"
+        self.assertIn("find k=12", self.make(find).arm({"v": ""}))
+
+    def test_live_exact_division(self):
+        src = "t = n\nd = 3\nwhile t % d == 0:\n    t //= d\nreturn t"
+
+        def emit(text):
+            return self.make(text).arm({"v": ""})
+
+        self.assertIn("while t/=d exactly", emit(src))
+        self.assertIn("while t/=3 exactly", emit(src.replace("d", "3").replace("3 = 3\n", "")))
+        for other in (src.replace("==", "!="), src.replace("== 0", "== 1"),
+                      src.replace("t //=", "d //="), src.replace("//= d", "//= n"),
+                      src.replace("//=", "%="), src.replace("t //=", "d += 1\n    t //="),
+                      src.replace("% d", "% (d+1)").replace("//= d", "//= (d+1)")):
+            self.assertNotIn(" exactly", emit(other), other)
+        self.assertNotIn(" divides ", emit(src.replace("t % d", "(t+1) % d")))
+
+    def test_division_counts_and_digit_defaults(self):
+        ordinary = "t = n\nv = 1\nwhile t > 6:\n    t //= 7\n    v += 1\nreturn v"
+        exact = "t = n\nv = 0\nwhile t % 3 == 0:\n    v += 1\n    t //= 3\nreturn v"
+        def emit(src):
+            return self.make(src).arm({"v": "", "t": " = n"})
+
+        self.assertEqual(emit(ordinary), "steps(1) divisions(7) of t")
+        self.assertEqual(emit(ordinary.replace("> 6", ">= 7")), "steps(1) divisions(7) of t")
+        self.assertEqual(emit(exact), "steps exact divisions(3) of t")
+        self.assertEqual(emit(exact.replace("v", "score")), "steps exact divisions(3) of t")
+        for rejected in (
+            ordinary.replace("> 6", "> 5"), ordinary.replace("7", "8"),
+            ordinary.replace("v += 1", "v += 2"), ordinary.replace("return v", "return t+v"),
+            ordinary.replace("t //= 7\n    v += 1", "v += 1\n    t //= 7"),
+            exact.replace("3", "1"), exact.replace("== 0", "!= 0"),
+            exact.replace("% 3", "% 4"), exact.replace("t //= 3", "t //= n"),
+            exact.replace("while", "v += 1\nwhile"), exact.replace("while", "k = v\nwhile"),
+            exact.replace("v += 1\n    t //= 3", "t //= 3\n    v += 1"),
+        ):
+            self.assertNotIn("divisions(", emit(rejected), rejected)
+        bits = "t = n\nv = 0\nwhile t > 0:\n    v += t % 2\n    t //= 2\nreturn v"
+        entries = list(enumerate(map(self.make, [ordinary, exact, bits, bits.replace("t ", "z ")])))
+        self.assertNotIn("digits of", adapter.dispatch(entries[:2], True)[0])
+        source, arms = adapter.dispatch(entries, True)
+        self.assertIn("  digits of t\n", source)
+        self.assertEqual(list(arms.values()), ["steps(1) divisions(7)", "steps exact divisions(3)",
+                                               "sum bits", "z:=n sum bits of z"])
+        # Bare statement bodies require an explicit source, so three
+        # such loops still do not justify a default in the header.
+        bare = [(i, self.make(bits.replace("v = 0", f"v = {i+2}"))) for i in range(3)]
+        self.assertNotIn("digits of", adapter.dispatch(bare, True)[0])
+
+    def test_pack_preserves_byte_scan_order(self):
+        def arm(expr, seed=0):
+            src = (f"h = {seed}\ni = 0\nwhile i < len(s):\n    h = {expr}\n"
+                   "    i += 1\nreturn h")
+            return self.make(src, "edit").arm({"v": ""}, moduli={10007: "MOD"})
+
+        self.assertEqual(arm("h*17+s[i]"), "pack 17:x")
+        self.assertEqual(arm("(h*17+(s[i]-1))%10007"), "pack 17 mod MOD:x-1")
+        self.assertEqual(arm("(h*17+s[i])%101"), "pack 17 mod 101:x")
+        self.assertNotIn("pack ", arm("h*17+s[i]", 1))
+        for expr in ("(h*17+s[i]-1)%101", "(h*17+h)%101", "(h*17+(s[i]+h))%101",
+                     "s[i]+h*17", "17*h+s[i]", "h*s[i]+2", "(h*17+s[i])%s[i]"):
+            self.assertNotIn("pack ", arm(expr), expr)
+
+    def test_private_digit_consumption_and_live_quotients(self):
+        def emit(src):
+            return self.make(src).arm({"v": "", "t": " = n"})
+
+        bits = "t = n\nv = 0\nwhile t > 0:\n    v += t % 2\n    t //= 2\nreturn v"
+        self.assertEqual(emit(bits), "sum bits of t")
+        self.assertEqual(emit(bits.replace("2", "10")), "sum digits of t")
+        self.assertIn("for bits bit2=t", emit("bit = 0\n" + bits.replace("v = 0", "v = 4")))
+        self.assertIn("for bits bit=t v+=bit", emit(bits.replace("v = 0", "v = 5")))
+        self.assertIn("for bits bit=t v+=bit+bit", emit(bits.replace("t % 2", "t % 2 + t % 2")))
+        for rejected in (
+            bits.replace("t > 0", "t != 0"), bits.replace("t > 0", "t > 1"),
+            bits.replace("t % 2", "t % 3"), bits.replace("t //= 2", "t //= 4"),
+            bits.replace("t % 2", "t % 2 + t"), bits.replace("v += t", "t += 1\n    v += t"),
+            bits.replace("return v", "return v + t"), bits.replace("v += t", "v += n"),
+        ):
+            self.assertNotIn("bits ", emit(rejected))
+        fixed = ("t = n\nv = 0\ni = 0\nwhile i < 4:\n    v = v*2+t%2\n"
+                 "    t //= 2\n    i += 1\nreturn v")
+        self.assertEqual(emit(fixed), "pack bits(4) of t")
+        for rejected in (fixed.replace("v*2", "v*3"), fixed.replace("v = 0", "v = 1"),
+                         fixed.replace("v*2+t%2", "t%2+v*2"), fixed.replace("return v", "return v+t")):
+            self.assertNotIn("pack ", emit(rejected))
+        quotient = "t = n\nv = 0\nwhile t > 0:\n    t //= 7\n    v += t\nreturn v"
+        self.assertEqual(emit(quotient), "sum quotients(7) of t")
+        for rejected in (quotient.replace("7", "1"), quotient.replace("7", "0"),
+                         quotient.replace("v += t", "v += n"), quotient.replace("> 0", ">= 0"),
+                         quotient.replace("return v", "return v+t"), quotient.replace("v = 0", "v = 1"),
+                         quotient.replace("t //= 7\n    v += t", "v += t\n    t //= 7")):
+            self.assertNotIn("quotients", emit(rejected))
+        for rejected in (fixed.replace("v*2", "i*2"), fixed.replace("i += 1", "i += 2"),
+                         fixed.replace("i = 0", "i = 1"), fixed.replace("i < 4", "i < n")):
+            self.assertNotIn("bits(", emit(rejected))
+
+    def test_pre_reads_hoists_and_loop_bindings(self):
+        a = self.make("x = n\nreturn x")
+        b = self.make("y = x\nx = n\nreturn y + x")
+        self.assertEqual(adapter._common_locals([a, a, b]), {"v": ""})
+        self.assertEqual(b.arm({"v": ""}), "var x y:=x x=n y+x")
+        c = self.make("v = 0\nx = 0\nwhile x < n:\n    v += x\n    x += 1\nreturn v")
+        self.assertEqual(adapter._common_locals([a, a, c]), {"v": ""})
+        v = self.make("y = v\nv = 0\nreturn y + v")
+        self.assertEqual(v.arm({"v": ""}), "y:=v v=0 y+v")
+        self.assertEqual(self.make("v = 0\na = 0\nreturn v").arm({"v": "", "a": ""}), "v")
+        self.assertEqual(self.make("v = n\nv += 1\nreturn v").arm({"v": ""}), "v=n v++")
+        self.assertEqual(self.make("v = n\nreturn (v + 1) * 2").arm({"v": ""}), "v=n; (v+1)*2")
+        with self.assertRaisesRegex(ValueError, "selector"):
+            self.make("selector = n\nreturn selector")
+        conflict = self.make("v = 0\nwhile v < n:\n    v += 1\nreturn 7")
+        with self.assertRaisesRegex(ValueError, "loop binding"):
+            adapter.dispatch([(2, conflict)], True)
+
+    def test_input_type_and_contiguous_runs(self):
+        a = self.make("return n")
+        b = self.make("return n + 1")
+        text = self.make("return len(s)", "edit")
+        decl, lines = adapter.dispatch([(4, a), (5, b), (9, b)], True)
+        self.assertIn("  4..=5 {\n    n\n    n+1\n  }\n  9 n+1\n  _ 0", decl)
+        self.assertEqual(lines, {4: "n", 5: "n+1", 9: "9 n+1"})
+        for entries in ([], [(1, a), (1, b)], [(2, b), (1, a)], [(3, text)]):
+            with self.assertRaises(ValueError):
+                adapter.dispatch(entries, True)
+
+    def test_implicit_byte_and_index_provenance(self):
+        def loop(expr, init=0, hi="len(s)", step=1):
+            src = (f"v = 0\ni = {init}\nwhile i < {hi}:\n"
+                   f"    v += {expr}\n    i += {step}\nreturn v")
+            return self.make(src, "edit").arm({"v": ""})
+
+        self.assertEqual(loop("s[s[i]]"), "sum:s[x]")
+        self.assertEqual(loop("i + s[i]"), "sum:i+x")
+        self.assertEqual(loop("s[i - 1] + s[i] + s[i + 1]", 1, "len(s) - 1", 2),
+                         "sum 1..-1 by 2:prev+x+next")
+        self.assertEqual(loop("s[i + 1]", hi="len(s) - 1"), "sum ..-1:next")
+        self.assertEqual(loop("s[i + 2]"), "sum:ahead")
+        self.assertEqual(loop("s[i - 15]"), "sum:prev15")
+        self.assertEqual(loop("s[i + 16]"), "sum:s[i+16]")
+        self.assertEqual(loop("s[i - 2] + s[i + 5]"), "sum:prior+next5")
+        self.assertEqual(loop("s[i]", hi="10"), "sum ..10:x")
+        self.assertEqual(loop("s[i]", init=2), "sum 2..:x")
+        src = "v = 0\ni = 0\nwhile i < len(s):\n    x = s[i]\n    v += x + i\n    i += 1\nreturn v"
+        self.assertEqual(self.make(src, "edit").arm({"v": ""}), "sum:x+i")
+
+    def test_nested_bindings_and_alias_conflicts_keep_explicit_loops(self):
+        for name in ("prev", "next", "x", "prior", "next12"):
+            src = (f"{name} = 2\ni = 0\nwhile i < len(s):\n"
+                   f"    {name} += s[i]\n    i += 1\nreturn {name}")
+            self.assertIn(f"for i=s {name}+=i", self.make(src, "edit").arm({"v": ""}))
+        src = ("v = 0\ni = 0\nwhile i < len(s):\n    x = 0\n    while x < i:\n"
+               "        v += s[i] + s[x]\n        x += 1\n    i += 1\nreturn v")
+        self.assertEqual(self.make(src, "edit").arm({"v": ""}), "sum i=#s for x=i:s[i]+s[x]")
+        src = src.replace("x", "j")
+        self.assertEqual(self.make(src, "edit").arm({"v": ""}), "sum before:x+y")
+        self.assertEqual(self.make(src, "edit").arm({"v": ""}, levels=1), "sum for j=i:x+s[j]")
+        for name in ("back", "y", "z", "forward15"):
+            conflict = f"{name} = 1\n" + src.replace("s[j]", f"s[j] + {name}")
+            self.assertIn("sum for j=i:x+s[j]+" + name, self.make(conflict, "edit").arm({"v": ""}))
+
+    def test_window_bound_and_subscript_provenance(self):
+        def arm(expr, lo="0", hi="i"):
+            src = (f"v = 0\ni = 0\nwhile i < len(s):\n    j = {lo}\n    while j < {hi}:\n"
+                   f"        v += {expr}\n        j += 1\n    i += 1\nreturn v")
+            return self.make(src, "edit").arm({"v": ""})
+
+        self.assertEqual(arm("s[i] - s[j-1]", "1"), "sum for 1..i:x-back")
+        self.assertEqual(arm("s[j] + s[i-1]"), "sum before:y+prev")
+        self.assertEqual(arm("s[i] + s[j+16]"), "sum before:x+s[j+16]")
+        self.assertEqual(arm("s[s[i]] + s[s[j]]"), "sum before:s[x]+s[y]")
+        self.assertEqual(arm("s[i] + s[j]", "i+1", "len(s)"), "sum after:x+y")
+        self.assertEqual(arm("s[i] + s[j]", "i+2", "len(s)"), "sum for i+2..:x+y")
+        self.assertEqual(arm("s[j+1] + s[i]", "i", "len(s)-1"), "sum for i..-1:z+x")
+        self.assertEqual(arm("s[i] + s[j]", "0", "i-1"), "sum for j=i-1:x+s[j]")
+        self.assertEqual(arm("s[j] + s[i]", "2*i", "len(s)"), "sum for j=2*i..#s:s[j]+x")
+
+    def test_nested_window_requires_recurrence_and_independent_places(self):
+        group = [self.make("table = [0] * 257\nv = 0\ni = 0\nwhile i < len(s):\n"
+                           "    j = 0\n    while j < i:\n"
+                           f"        table[j] += s[i] + {i}\n"
+                           "        v += table[j] + s[j] + s[j-1]\n"
+                           "        j += 1\n    i += 1\nreturn v", "edit") for i in range(3)]
+        two = adapter.dispatch(list(enumerate(group[:2])), False)
+        self.assertNotIn("  each j", two[0])
+        self.assertIn("for j=i:table[j]+=x+0", two[1][0])
+        source, arms = adapter.dispatch(list(enumerate(group)), False)
+        self.assertIn("  each j, [back, y, _] = s\n  view column = table[j]\n", source)
+        self.assertEqual(arms[0], "sum before:column+=x+0 column+y+back")
+        self.assertEqual(adapter.dispatch(list(enumerate(group[:2])), False), two)
+
+    def test_views_require_distinct_arms_and_avoid_all_existing_bindings(self):
+        def entry(expr, prefix=""):
+            return self.make(prefix + "v = 0\ni = 0\nwhile i < len(s):\n"
+                             f"    v += {expr}\n    i += 1\nreturn v", "edit")
+
+        a = entry("(s[i] - 48) * (s[i] - 48)")
+        b = entry("i * (s[i] - 48)")
+        c = entry("s[i] - 48 + decimal", "decimal = 2\n")
+        d = entry("i + s[i] - 48")
+        short, _ = adapter.dispatch([(0, a), (1, b), (2, d)], False)
+        self.assertNotIn("  view ", short)
+        source, lines = adapter.dispatch([(0, a), (1, b), (2, c), (3, d)], False)
+        self.assertIn("  view decimal2 = x - 48\n", source)
+        self.assertEqual(lines[0], "sum:decimal2*decimal2")
+        self.assertEqual(lines[1], "sum:i*decimal2")
+        self.assertEqual(lines[2], "decimal:=2 sum:decimal2+decimal")
+        # An earlier add is checked before subtracting the offset.
+        self.assertEqual(lines[3], "sum:i+x-48")
+        self.assertEqual(adapter.dispatch([(0, a), (1, b), (2, d)], False)[0], short)
+
+    def test_byte_position_and_value_are_distinct_in_views(self):
+        def item(expr):
+            return self.make("v = 0\ni = 0\nwhile i < len(s):\n"
+                             f"    if {expr}:\n        v += 1\n    i += 1\nreturn v", "edit")
+
+        group = [(i, item(expr)) for i, expr in enumerate((
+            "i == 0", "i == 0 or s[i] == 65", "i == 0 or s[i-2] == 0", "s[i] == 0"))]
+        block, lines = adapter.dispatch(group, False)
+        self.assertIn("each i, [prior, _, x, _, _] = s", block)
+        self.assertIn("view first = i == 0", block)
+        self.assertEqual(lines[2], "count:first||prior==0")
+        self.assertEqual(lines[3], "count:x==0")
+
+    def test_fixed_window_preserves_guarded_reads_and_signed_order(self):
+        def arm(src):
+            return self.make(src, "edit").arm({"v": ""})
+        scan = "if len(s) < 7:\n    return 0\nreturn s[4] + s[5] - s[6]"
+        self.assertEqual(arm(scan), "at 5:#s<7?0:prev+x-next")
+        for other in (scan.replace("s[5]", "s[4]"), scan.replace("s[5]", "s[len(s)]"),
+                      scan.replace("s[6]", "s[35]"), "prev = 3\n" + scan, "i = 0\n" + scan):
+            self.assertNotIn("at ", arm(other))
+        edge = (1 << 63) - 1
+        self.assertEqual(arm(f"return s[{edge}]+s[{edge-1}]+s[{edge-2}]"),
+                         f"at {edge-1}:next+x+prev")
+
+    def test_bound_window_keeps_initializer_and_avoids_capture(self):
+        src = ("v = 0\ni = 0\nwhile i < len(s):\n    j = 12 // (i + 1)\n"
+               "    v += s[j] - s[j-1]\n    i += 1\nreturn v")
+        arm = lambda s: self.make(s, "edit").arm({"v": ""})
+        self.assertEqual(arm(src), "sum:at j=12/(i+1):y-back")
+        self.assertNotIn("at ", arm("y = 1\n" + src.replace("s[j] -", "s[j] + y -")))
+        self.assertNotIn("at ", arm(src.replace("s[j-1]", "s[i]")))
+        self.assertNotIn("at ", self.make(src, "edit").arm({"v": ""}, levels=1))
+        self.assertNotIn("at ", arm(src.replace("return v", "return v + j")))
+
+    def test_bound_table_position_follows_mutation_and_requires_shared_place(self):
+        src = ("table = [0] * 257\ni = 0\nwhile i < len(s):\n"
+               "    j = i\n    table[j] = 1\n    j += 1\n    table[j] = s[i]\n"
+               "    i += 1\nreturn table[0]")
+        shared = {"table": "[257]", "v": ""}
+        places = {("j", "", 0): "column"}
+        self.assertNotIn("at ", self.make(src, "edit").arm(shared))
+        code = self.make(src, "edit").arm(shared, places=places)
+        self.assertIn("at j=i:column=1 j++ column=x", code)
+        leaked = src.replace("return table[0]", "return j")
+        self.assertNotIn("at ", self.make(leaked, "edit").arm(shared, places=places))
+        changed = src.replace("j = i", "j = 0").replace("j += 1\n    table", "j -= 1\n    if j > 0:\n        table")
+        code = self.make(changed, "edit").arm(shared, {("j", "==", 0): "start"}, places=places)
+        self.assertIn("at j=0:column=1 j-- if j>0 column=x", code)
+
+    def test_comparison_views_keep_guards_bounds_and_operand_order(self):
+        def item(expr, lo="0", hi="len(s)", before=""):
+            return self.make(f"v = 0\ni = {lo}\nwhile i < {hi}:\n{before}"
+                             f"    if {expr}:\n        v += 1\n    i += 1\nreturn v", "edit")
+
+        def group(*items):
+            return adapter.dispatch(list(enumerate(items)), False)
+
+        up = item("s[i] > s[i-1]", "1")
+        guarded = item("i>0 and s[i] > s[i-1]")
+        unproved = item("s[i-1] < s[i]", "1", "17")
+        self.assertNotIn("view rising", group(up, guarded, unproved)[0])
+        block, lines = group(up, guarded, item("i>0 and s[i-1] < s[i]"), unproved)
+        self.assertIn("each i, [prev, x, _] = s", block)
+        self.assertIn("view rising = x > prev", block)
+        self.assertEqual(list(lines.values()), ["count 1..:rising", "count:i>0&&rising",
+                                                "count:i>0&&rising", "count 1..17:prev<x"])
+        block, lines = group(item("i==0"), item("i!=0"), item("i>0"),
+                             item("i>0", before="    i -= 2\n"), item("i>0", "-2"))
+        self.assertIn("view first = i == 0", block)
+        self.assertEqual(list(lines.values()), ["count:first", "count:!first", "count:!first",
+                                                "while:i-=2 if i>0 v++", "count i=-2..#s:i>0"])
+        block, lines = group(item("s[i]<77"), item("s[i]>=77"),
+                             item("s[i]<77 and s[i+1]<77"), item("s[i-1]<77"))
+        self.assertIn("view below = x < 77", block)
+        self.assertEqual(list(lines.values()), ["count:below", "count:!below",
+                                                "count:below&&next<77", "count:prev<77"])
+
+    def test_indexed_views_keep_the_table_and_subscript(self):
+        def entry(key, add="1", prefix=""):
+            return self.make(prefix + "table = [0] * 257\nv = 0\ni = 0\nwhile i < len(s):\n"
+                             f"    table[{key}] += {add}\n    v += table[{key}]\n"
+                             "    i += 1\nreturn v", "edit")
+        a = entry("s[i]-48")
+        b = entry("s[i]-48", "i")
+        c = entry("s[i]-48", "bucket", "bucket = 42\n")
+        d = entry("s[i]-49")
+        e = entry("s[i-1]-48")
+        few = list(enumerate((a, b, d, e)))
+        short = adapter.dispatch(few, False)
+        self.assertNotIn(" = table[", short[0])
+        source, lines = adapter.dispatch([*few, (4, c)], False)
+        self.assertIn("  view bucket2 = table[decimal]\n", source)
+        self.assertIn("bucket2++ bucket2", lines[0])
+        self.assertIn("bucket2+=i bucket2", lines[1])
+        self.assertIn("table[x-49]", lines[2])
+        self.assertIn("table[prev-48]", lines[3])
+        self.assertIn("bucket2+=bucket bucket2", lines[4])
+        self.assertEqual(adapter.dispatch(few, False), short)
+
+    def test_indexed_views_distinguish_byte_and_position(self):
+        def item(key, offset):
+            return self.make("table = [0] * 257\ni = 0\nwhile i < len(s):\n"
+                             f"    table[{key}] += {offset}\n    i += 1\nreturn table[0]", "edit")
+        group = [item(key, offset) for key in ("i", "s[i]") for offset in (1, 2, 3)]
+        block, lines = adapter.dispatch(list(enumerate(group)), False)
+        self.assertIn("  view slot = table[i]\n", block)
+        self.assertIn("  view bucket = table[x]\n", block)
+        self.assertIn("slot++", lines[0])
+        self.assertIn("bucket++", lines[3])
+        self.assertTrue(all(k.endswith(" table[0]") for k in lines.values()))
+
+    def test_spans_are_exact_repeatable_and_capture_free(self):
+        def entry(expr, start=1, end="len(s)-1", step=1, prefix=""):
+            return self.make(f"{prefix}v = 0\ni = {start}\nwhile i < {end}:\n"
+                             f"    v += {expr}\n    i += {step}\nreturn v", "edit")
+
+        items = [entry("s[i-1]"), entry("s[i+1]"), entry("i", end="len(s)"),
+                 entry("i", step=2), entry("s[i] + i", start=0)]
+        few = list(enumerate(items))
+        source, lines = adapter.dispatch(few, False)
+        self.assertNotIn("  span ", source)
+        items.append(entry("s[i] + inside", prefix="inside = 1\n"))
+        source2, lines2 = adapter.dispatch(list(enumerate(items)), False)
+        self.assertIn("  span inside2 = 1..#s - 1\n", source2)
+        self.assertEqual(lines2[0], "sum inside2:prev")
+        self.assertEqual(lines2[1], "sum inside2:next")
+        self.assertEqual(lines2[5], "inside:=1 sum inside2:x+inside")
+        for i in (2, 3, 4):
+            self.assertEqual(lines2[i], lines[i])
+        self.assertEqual(adapter.dispatch(few, False), (source, lines))
+
+    def test_span_bounds_and_steps_preserve_the_explicit_range(self):
+        for start, inclusive, trim, step, relative, explicit in (
+                (0, False, -1, 1, "", "0..n"),
+                (0, False, -1, 2, "by 2", "0..n by 2"),
+                (1, True, -1, 1, "1..=", "1..=n"),
+                (0, False, 0, 1, "..-0", "0..n - 0"),
+                (1, False, 2, 2, "1..-2 by 2", "1..n - 2 by 2")):
+            shape = adapter.Span(start, inclusive, trim, step)
+            self.assertEqual(adapter._span_text(shape), relative)
+            self.assertEqual(adapter._span_text(shape, "n"), explicit)
+
+    def test_only_literal_printable_membership(self):
+        def condition(k):
+            src = f"if n == 97 or n == 98 or n == {k}:\n    return 1\nreturn 0"
+            return self.make(src).arm({"v": ""})
+        self.assertEqual(condition(99), 'flag n in "abc"')
+        for k in (0, 10, 31, 34, 92, 123, 125, 127, 255):
+            self.assertEqual(condition(k), f"flag n in [97, 98, {k}]")
+        self.assertNotIn(" in ", condition(97))
+
+    def test_independent_arm_accounting_and_panic_identity(self):
+        source = adapter.files()["suite.swt"]
+        _, arms, _, frames = verify.parse_reference(source)
+        self.assertEqual([arms[i] for i in range(96)], list(adapter.kernels().values()))
+        self.assertTrue(arms[44].startswith("44 "))
+        self.assertTrue(arms[77].startswith("77 "))
+        for replacement in ("0..=10", "0..=12", "1..=0", "12..=23"):
+            with self.assertRaises(SystemExit):
+                verify.parse_reference(source.replace("0..=11", replacement, 1))
+        for replacement in ("  0 ", "  12 ", "  96 ", "  _ "):
+            with self.assertRaises(SystemExit):
+                verify.parse_reference(source.replace("  44 ", replacement, 1))
+        lineno = next(line for (owner, line), key in frames.items() if key == b"q44")
+        failure = (b"panic: index out of bounds at suite.swt:1 in run_num\n"
+                   + f"  #0 run_num (suite.swt:{lineno})\n".encode())
+        self.assertEqual(verify.panic_signature(failure, frames), (b"index out of bounds", b"q44"))
+        self.assertIsNone(verify.panic_signature(failure.replace(b"run_num", b"run_txt"), frames))
+        self.assertIsNone(verify.panic_signature(failure.replace(b"run_num", b"q44"), frames))
+
+
 class SharedTreeTests(unittest.TestCase):
     def test_interface_metadata_attribution_and_build_flags(self):
         from evaluation.matched.cases import NUMERIC, TASKS
@@ -1337,30 +2129,83 @@ class SharedTreeTests(unittest.TestCase):
         self.assertEqual(list(kernels), list(TASKS))
         self.assertEqual(len(kernels), OFFICIAL_TASKS)
         self.assertEqual(len(set(kernels.values())), OFFICIAL_TASKS)
+        header, arms, driver, frames = verify.parse_reference(source)
+        self.assertEqual(header, adapter.HEAD)
+        self.assertEqual(driver, adapter.driver())
+        self.assertEqual(len(frames), OFFICIAL_TASKS)
         for index, task in enumerate(TASKS):
             kernel = kernels[task]
             self.assertEqual(source.count(kernel), 1, task)
-            self.assertTrue(kernel.startswith(f"q{index} "), task)
+            self.assertEqual(kernel, arms[index], task)
         self.assertIn("use std.env (arg_count, arg_view, ArgView)", source)
         self.assertIn("use std.io (StackBufWriter)", source)
-        self.assertIn("q0 n->v=x:=n while x>0:x/=5 v+=x", source)
-        self.assertIn("q12 s = count i=#s:", source)
-        self.assertIn("q4 n = if n<2 return 0 p:=2 while p*p<=n {if n%p==0 return 0 p++} 1", source)
-        self.assertIn("q3 n->v=i:=1 while i*i<=n:if n%i==0 {v+=i if i*i<n v+=n/i} i++", source)
-        self.assertIn("q42 s = var table[257] max i=#s:", source)
-        self.assertIn("v%=1000003", source)
-        self.assertIn("table[k-48]++", source)
-        self.assertIn("for i=s ", source)
-        self.assertIn("any i,x=s:", source)
-        self.assertEqual(source.count("#s"), 62)
-        self.assertEqual(source.count(" by 2"), 7)
-        self.assertIn("q74 s = var x #s*(sum i=s:x+=i i*i)-x*x", source)
-        self.assertEqual(sum(k.count("var ") for k in kernels.values()), 43)
-        self.assertEqual(source.count("var table[257]"), 12)
+        self.assertIn("  digits of x\n  each i = n", source)
+        self.assertEqual(arms[0], "sum quotients(5)")
+        self.assertEqual(arms[1], "bisect last mid=n+1:mid*mid<=n")
+        self.assertEqual(arms[57], "bisect m=length:s[m]<53")
+        self.assertEqual(arms[12], "count:x!=32&&(first||prev==32)")
+        self.assertEqual(arms[13], "chain:prev==x")
+        self.assertNotIn("view later", source)
+        self.assertIn("  var p = 2\n", source)
+        self.assertEqual(arms[4], "flag n>=2&&all inout p while p*p<=n:n%p!=0")
+        self.assertEqual(arms[3], "while i=1, i*i<=n if i divides n:v+=i if i*i<n v+=n/i")
+        self.assertEqual(arms[7], "steps while x>1:if 2 divides x x/=2 else x=3*x+1")
+        self.assertEqual(arms[56], "for {bucket++} r:=middle steps .. while r>=slot:r-=slot")
+        self.assertEqual(arms[40], "find(0) k=length-1 down 0:all ..k:x==s[length-k+i]")
+        self.assertEqual(arms[87], "find:if below v-- else v++ v==0 -> i+1")
+        self.assertIn("for half..:steps k while", arms[41])
+        self.assertIn("at 2:if length!=5||x!=58", arms[21])
+        self.assertIn("at j=i:while j>0", arms[54])
+        self.assertIn("at j=(i+2)%length:x*z-y*next", arms[60])
+        self.assertEqual(arms[76], "76 steps(1) divisions(128)")
+        self.assertEqual(arms[9], "sum while 2..= mod i:7")
+        self.assertEqual(arms[78], "product over i+2:4*i+2")
+        self.assertEqual(arms[79], "product 1..=5 over i:n+1-i")
+        self.assertEqual(arms[17], "while:if x==37 i+=2 v++")
+        self.assertEqual(arms[81], "product while 2..= mod MOD:i")
+        self.assertEqual(arms[89], "while:if !below:v++ i+=2")
+        self.assertEqual(arms[27], "chain:rising")
+        self.assertIn("  view rising = x > prev\n", source)
+        self.assertIn("  view below = x < 53\n", source)
+        self.assertIn("slot=v", arms[42])
+        self.assertIn("const MOD: Int = 1000003", source)
+        self.assertIn("v%=MOD", source)
+        self.assertEqual(sum("MOD" in k for k in kernels.values()), 7)
+        self.assertEqual(source.count("for _="), 1)
+        self.assertEqual(arms[51], "sum bits")
+        self.assertEqual(arms[52], "steps exact divisions(2)")
+        self.assertEqual(arms[53], "pack bits(24)")
+        self.assertEqual(arms[10], "pack digits")
+        self.assertIn("for bits bit:if bit==1", arms[8])
+        self.assertIn("view bucket = table[decimal]", source)
+        self.assertIn("max:bucket++ bucket", source)
+        self.assertEqual(arms[58], "find ..-1:x==51&&next==55")
+        self.assertIn("each i, [prev5, _, prev3, prior, prev, x, next, ahead, _, _, _] = s", source)
+        self.assertIn("each j, [back, y, z] = s\n  view column = table[j]", source)
+        self.assertIn("view slot = table[i]", source)
+        self.assertEqual(arms[32], "count before:y<x")
+        self.assertEqual(arms[39], "count tail:all 1..i:x!=y||prev!=back")
+        self.assertEqual(arms[55], "count after:x>y")
+        self.assertIn("view paired = next - 48", source)
+        self.assertIn("all:x==95", source)
+        self.assertIn("span tail = 1..#s", source)
+        self.assertIn("span pairs = 0..#s by 2", source)
+        self.assertIn("span inside = 1..#s - 1", source)
+        self.assertIn("  view length = #s\n  view middle = #s / 2\n  each ", source)
+        self.assertEqual(source.count("#s"), 5)
+        self.assertEqual(sum("length" in k for k in kernels.values()), 13)
+        self.assertEqual(sum("middle" in k for k in kernels.values()), 3)
+        self.assertIn("size:=length", arms[38])
+        self.assertEqual(arms[90], "sum.square inside:prev+next-2*x")
+        self.assertEqual(source.count(".square"), 4)
+        self.assertEqual(source.count(" by 2"), 1)
+        self.assertEqual(arms[74], "var x length*(sum i=s:x+=i i*i)-x*x")
+        self.assertEqual(sum(k.count("var ") for k in kernels.values()), 15)
+        self.assertEqual(source.count("var table[257]"), 2)
         self.assertEqual(source.count(" min="), 5)
         self.assertEqual(source.count(" max="), 7)
-        self.assertEqual(source.count(";"), 2)
-        self.assertIn("run_txt(k: Int, s: ArgView)", source)
+        self.assertEqual(source.count(";"), 0)
+        self.assertIn("dispatch run_txt(selector, s: ArgView) -> v", source)
         self.assertNotIn("; else", source)
         for token in ("unsafe", "extern", "libc", "std.ffi", "std.net", "vtable", "vlength"):
             self.assertNotIn(token, source)
@@ -1450,7 +2295,7 @@ class ReplayTests(unittest.TestCase):
         field = (*compare.REFERENCES, compare.CANDIDATE, compare.RECOMPILED)
         trials = iter(compare.schedule(field))
         rows = []
-        for session, task, block, order, args, want in run.schedule(10):
+        for session, task, block, order, args, want in run.schedule(verify.EDITION):
             names = []
             for _ in field:
                 key, actual_args, expected = next(trials)

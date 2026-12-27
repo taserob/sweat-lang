@@ -29,7 +29,7 @@ stores, masked (single-branch) stores, compound updates + negation,
 NaN/Inf/-0/subnormal lanes in a select kernel, a two-input kernel and
 an integer wrapping kernel (both declined to scalar even on x86-64),
 `ref`-parameter inputs, and sizes straddling the vector width and the
-8192-element parallel dispatch threshold.
+packed worker threshold. Injected launch failures live in test_par_for.py.
 
 Divergent-while bodies are chosen to progress for every finite lane
 (scalar semantics diverge too for e.g. `-Inf` under `x < lim { x =
@@ -101,7 +101,34 @@ fn kern_parsimd_ref(ref inp: [F32; 64]) io -> U32 {
   for i in 0usize..64usize { h = ((h << 1u32) | (h >> 31u32)) ^ canon_b(f32_bits(out[i])) }
   h
 }
+@inline(never)
+fn large(n: USize) io {
+  var src = [0.5f32; 65539]
+  var dst = [0.0f32; 65539]
+  for i in 0usize..n { if i % 5usize == 0usize { src[i] = 4.0f32 } }
+  par simd for i in 0usize..n {
+    var x = src[i]
+    while x < 32.0f32 { x = x * 1.5f32 + 1.0f32 }
+    dst[i] = x
+  }
+  par for i in 0usize..n {
+    var x = dst[i]
+    while x > 2.0f32 { x = x * 0.5f32 }
+    src[i] = x
+  }
+  var bad = 0
+  for i in 0usize..n {
+    var x = if i % 5usize == 0usize { 4.0f32 } else { 0.5f32 }
+    while x < 32.0f32 { x = x * 1.5f32 + 1.0f32 }
+    if f32_bits(x) != f32_bits(dst[i]) { bad += 1 }
+    while x > 2.0f32 { x = x * 0.5f32 }
+    if f32_bits(x) != f32_bits(src[i]) { bad += 1 }
+  }
+  for i in n..65539usize { assert src[i] == 0.5f32 && dst[i] == 0.0f32 }
+  println("large n={n} bad={bad}")
+}
 fn main() io {
+  for n in [16383usize, 16384usize, 65535usize, 65536usize, 65537usize] { large(n) }
   var src: [F32; 9001] = [0.0f32; 9001]
   var src2: [F32; 9001] = [0.0f32; 9001]
   var dst: [F32; 9001] = [0.0f32; 9001]
@@ -323,10 +350,10 @@ OVER_N = {
     "case_simd_srclen": "17",
     "case_simd_dstlen": "17",
     "case_simd_huge": "1000000",
-    "case_parsimd_large": "9001",
+    "case_parsimd_large": "65537",
     "case_parsimd_two_inputs": "9001",
     "case_simd_masked_store": "32",
-    "case_par_large": "9001",
+    "case_par_large": "131073",
     "case_parsimd_small": "100",
     "case_int_over": "5",
     "case_plain_control": "17",
@@ -363,7 +390,7 @@ OVER_CASES = {
     dst[i] = x
   }"""),
     "case_parsimd_large": (
-        "  var src: [F32; 9000] = [0.5f32; 9000]\n  var dst: [F32; 9000] = [0.0f32; 9000]\n",
+        "  var src: [F32; 65536] = [0.5f32; 65536]\n  var dst: [F32; 65536] = [0.0f32; 65536]\n",
         """  par simd for i in 0usize..n {
     var x = src[i]
     while x < 77.0f32 { x = x * 0.75f32 + 25.0f32 }
@@ -389,7 +416,7 @@ OVER_CASES = {
     if x < 3.0f32 { dst[i] = x * 2.0f32 }
   }"""),
     "case_par_large": (
-        "  var src: [F32; 9000] = [0.5f32; 9000]\n  var dst: [F32; 9000] = [0.0f32; 9000]\n",
+        "  var src: [F32; 131072] = [0.5f32; 131072]\n  var dst: [F32; 131072] = [0.0f32; 131072]\n",
         """  par for i in 0usize..n {
     dst[i] = if src[i] < 40.0f32 { src[i] * 0.5f32 } else { src[i] + 9.0f32 }
   }"""),

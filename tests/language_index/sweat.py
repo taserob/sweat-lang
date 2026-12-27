@@ -1,8 +1,13 @@
-"""Sweat 1.2.1 adapter for Language Index: shared trees as one-line kernels.
+"""Sweat adapter for Language Index: shared trees as one-line dispatch arms.
 
-The generated source requires the 1.2.0 formatter. Release pins name the
-signed 1.2.1 toolchain. The 1.1.5 submission and its pinned source are
-maintained separately in the upstream catalogue.
+The generated source requires Sweat's dispatch declarations. The two
+declarations group consecutive numeric and text entries by manifest index.
+Each kernel is its complete arm line, including a key on standalone arms.
+No algorithm is selected by task name or index. Common parameter and local
+declarations, default iteration bindings, group ranges and the argv driver
+are included in the complete source, as with Metal's shared short header.
+The header declares the fresh 257-element table once per dispatch; every
+access and update is in the corresponding counted arm.
 
 Attribution: the 96 shared tree programs and catalogue harness come from
 Language Index (https://github.com/ParkerrDev/language-index); no upstream
@@ -16,7 +21,8 @@ short-circuit ``&&``/``||``, truncating ``/``/``%``, safe ``s[i]``, O(1)
 ``s.size``, fresh zeroed ``table`` arrays, and no unsafe/FFI/libc/network.
 Only generic, rule-checked rewrites are applied (counted loops, compound
 assignments, ``else if``). Counted loops keep every index denoting its
-position. Loops may use a single nested control as their body. A fresh integer initialized with literal zero uses ``var name``.
+position. Loops may use a single nested control as their body. A fresh
+integer initialized with literal zero uses ``var name``.
 Single-statement bodies and ``++``/``--`` use the same checked operations and
 canonical formatting as their longer forms. A top-level ``name = len(s)``
 cache read at most three times is inlined as direct ``s.size`` reads (the
@@ -25,13 +31,145 @@ loop still snapshots its bound once); caches read more often stay.
 
 Canonical rewrites (each is generic and rule-checked):
 
-* Polymorphic short signatures: a text kernel is ``q{index} s = ...``
-  (no ``: Arg`` annotation) and the numeric form is ``q{index} n = ...``.
-  A non-``pub`` short function with an unannotated parameter is inferred
-  at its call site, so ``s`` takes ``ArgView`` and ``n`` takes ``Int``
-  from the driver's sole call in the matching ``match`` arm; no other
-  call site constrains either parameter. ``HEAD`` therefore imports
-  ``arg_count``/``arg_view`` without the ``ArgView as Arg`` alias.
+* A dispatch arm has the statement syntax of a short function. The text
+  parameter ``s`` has type ``ArgView`` and the number ``n`` is an ``Int``.
+  Each arm has its own zero-initialized result ``v``. Identical initial
+  bindings repeated across arms can use a common declaration: only a
+  signed literal, a fresh zero-filled table or the immutable numeric argument.
+  An assignment after any earlier mention of its target remains in place.
+  A positive modulus of four or more digits used in at least three arms
+  can have a module constant. Each remainder operation stays in its arm.
+  A counted loop that never uses its position can discard it with ``_``.
+* A parameter view can name ``#s`` or its quotient by a positive
+  literal. Each operation must recur in at least three different arms
+  after the other rewrites. The written expression expands at its use;
+  a retained local length cache is still initialized at the same point.
+* A top-level loop consuming a private integer by division can use
+  ``bits`` or ``digits`` when every other use is the matching remainder.
+  The condition must be strict positivity or an exact fixed count. Only
+  the latter visits negative inputs, with ordinary signed remainders.
+  For a zero-initialized result, ``sum`` adds each remainder and
+  ``pack`` multiplies by the matching base before adding it. A positive
+  loop dividing first and adding the new value uses ``sum quotients``.
+  Each is a checked loop, with the complete operation in the arm.
+  ``steps divisions`` counts a division followed by an increment while
+  the source is at least the divisor. ``steps exact divisions`` counts
+  before dividing while its signed remainder is zero, even at zero.
+  Three or more numeric arms using the same scalar may share a
+  ``digits of`` default. It names only the source, read at loop entry.
+* A zero remainder on a scalar name and a name or literal can use
+  ``d divides x``. Only plain reads change order. A single-update loop
+  can use ``while x/=d exactly`` when its test and update use the same
+  operands. The updated variable remains available after the loop.
+* A private counter with a positive literal increment at every normal
+  exit from the body can use a counter ``while``. Its initializer must
+  be an invariant, nontrapping first use. A live test is reevaluated and
+  the final increment is checked, including at the maximum signed value.
+  A pair of positive terminal increments can share their smaller step:
+  the remaining positive difference is added in the larger branch.
+  Both parts are monotone, adjacent, and trap exactly on overflow.
+  A final ``while`` whose last statement increments the returned scalar
+  by one may use ``steps``, also at the end of a reduction body. Its seed
+  stays in the arm. An unused counter is anonymous. ``steps .. while``
+  uses the matching window index without adding a length test.
+* ``bisect`` replaces a two-bound loop only with the same probe, predicate,
+  updates and result. A nonnegative lower bound proves every evaluated
+  midpoint sum is nonnegative, so rounding down agrees with truncating
+  division. The addition, predicate and sentinel test remain checked.
+* The header's centered ``each`` windows supply ``i=#s`` and, when
+  used across arms, a nested ``j=#s``. A written endpoint replaces
+  the extent: ``for ..i`` visits just the prefix preceding ``i``.
+  Aliases for constant-offset byte reads expand at the point of use.
+  Only referenced positions get a name. A ``view`` names an index
+  boundary test, byte comparison or byte offset used by at least three
+  different arms. A threshold and its complement share one predicate.
+  An index test ``i > 0`` can use ``!first`` only when the counter stays
+  nonnegative. Reversing ``prev < x`` to share ``x > prev`` requires a
+  proven in-bounds current byte; neither read moves outside its guard.
+  A repeated ``table[index]`` can have an indexed view when both the
+  array and the exact index binding are shared. Reads and updates use
+  the same checked place at the same point. None of these forms reads
+  a neighbor before a guard. A ``span`` names a range
+  shared by at least three different arms. Each loop evaluates its own
+  original lower bound, upper subtraction and step. A capture, conflicting
+  loop binding or nonmatching bound keeps the explicit clause. A numeric
+  ``each i = n`` likewise abbreviates ``i=n`` or an explicit range
+  ending at ``n``. An inclusive endpoint is kept inclusive, subject to
+  the same final-increment overflow proof as any other counted loop.
+* ``at`` opens one window without iteration. A local index declaration
+  keeps its initializer and mutable binding. A group of literal byte
+  accesses can instead use their midpoint: all reconstructed indices
+  equal the original in-range Int literals, and each byte is still
+  read only at its original use. Neither form tests the source length.
+* ``find`` replaces a terminating conditional return of the loop's
+  first binding or a checked projection evaluated only on success.
+  The miss value must be safe to read before the loop
+  and invariant. A byte search returning a byte keeps its explicit
+  binding: implicit iteration would return the position instead.
+  A search from a positive literal D to ``len(s)`` returning ``i-D``
+  can count from zero to ``len(s)-D``; the original index is then
+  ``i+D`` and the original ``i-D`` is just ``i``. Both fit in Int.
+  A private unit counter with a live test can search upward with
+  ``while`` or downward with ``down`` (exclusive). The seed stays at
+  its declaration and a hit always precedes the checked step.
+* ``before`` and ``after`` pair two implicit clauses over the same
+  range. The inner loop starts at the range start or exactly one stride
+  past the outer position. A reduction method applies only to the tail.
+* ``exclusive sum`` consumes the old private prefix before adding the
+  next term, including the last one. Both updates stay checked.
+* ``argmax``/``argmin`` retain the first equal score. A private index
+  initially zero can seed a strict search from one over unchanged
+  bytes or a table. A first read of slot zero must be in bounds whenever
+  the new loop runs. An empty range keeps the original index, and later
+  scores agree with the original repeated reads.
+* A full scan using its index only in ``s[index]`` can iterate the
+  bytes directly, including the inner test of a nested quantifier.
+  A private byte binding can use the common element alias if neither
+  it nor the index or window names would be captured.
+* A failing guard followed by a search for a counterexample can use
+  short-circuit conjunction and ``all``. Negation flips comparisons
+  and exchanges conjunction and disjunction without reordering tests.
+* A final ``P ? 1 : 0`` can use ``flag P``. Only the last operand of
+  a logical chain can drop its reduction parentheses: its colon body
+  then ends with the arm. Leading calls, subtraction and other possible
+  continuations of a variable named ``flag`` retain the ternary.
+* ``streak`` tracks a private zero-initialized counter incremented on
+  true and reset on false, with a zero-seeded maximum after each step.
+  Only an invariant, trap-free reset can move to the head. The guard
+  and the complete short-circuit predicate retain their evaluation order.
+  A single unfiltered zero-based scan resetting to one can use ``chain``
+  when the first test is exactly ``index > 0 and ...``. Only the first
+  item skips the remaining predicate, just as in the original.
+* A zero-seeded byte scan returning only ``acc * base + term`` at each
+  step, optionally followed by remainder, can use ``pack``. The base
+  and modulus must be literals and the term cannot read the accumulator.
+* A named accumulator with a left-associated arithmetic update ending
+  in division or remainder uses a single update chain. For example,
+  ``h *= base += byte %= m`` stores ``((h * base) + byte) % m`` once.
+  Only the left spine is split. Each right operand keeps its own tree,
+  including reads of the original accumulator, and intermediate checked
+  operations precede later operands. A fixed-array cell also qualifies
+  when the first read has the same array and identical atomic subscript.
+  No tree expression can modify the index or array before the store.
+  Inclusive progressions retain their
+  checked final increment, including when the bound is Int.max.
+* A unit-seeded product keeps its checked multiply on every iteration.
+  A minimum uses the same seed and guard restrictions as a maximum.
+* A private identity-seeded sum or product followed by division or
+  remainder in the same assignment can use ``over`` or ``mod``. Both
+  operands must be independent of the accumulator. The divisor is read
+  after the checked update, once per iteration. A live counter remains
+  a ``while`` with a checked step even after the last contribution.
+* A private rotation temporary can become a parallel assignment. Both
+  destination names must already be bound. Reading the second one
+  before the arithmetic is safe: it cannot trap, and the right-hand
+  side cannot modify it. Both writes still follow the calculation.
+* A private reduction temporary used only in its own square becomes
+  ``E.square()``. For a sum of two squares, the first multiplication
+  must be proved safe before it can precede the second initializer.
+  The initializers themselves retain their order and run exactly once.
+* An ordered membership test may use a string of literal printable ASCII
+  bytes when none needs escaping or interpolation.
 * ``var table[257]``: the validated top-level ``table = [0] * 257``
   declaration (fresh, all zero, on every call) is emitted as Sweat's
   zero-filled fixed-array declaration ``var table[257]``. The length,
@@ -97,13 +235,8 @@ V3 canonical rewrites (each generic and rule-checked):
 * Prefix length ``#s``: ``len(s)`` and an inlined ``len(s)`` cache read
   emit as ``#s`` -- on ``ArgView`` this is exactly ``s.size`` (``Int``),
   with the same counted-loop snapshot and bounds-elision proofs.
-* Named zero-initialized result: a kernel whose accumulator is declared
-  ``var name`` (literal zero, top level, never hoisted, never a loop
-  variable) and returned as the final expression drops both the
-  declaration and the tail read, and declares ``->name=`` instead. The
-  named variable is bound at entry with value zero, exactly where
-  ``var name`` initialized it, and the implicit tail returns it, so
-  every assignment, ``return`` and read keeps its meaning.
+* A final ``return v`` can fall through to the dispatch's named result.
+  A nonzero initializer stays in the arm, in its original position.
 
 V6 canonical rewrites (each generic and rule-checked):
 
@@ -166,10 +299,9 @@ V6 canonical rewrites (each generic and rule-checked):
   once, so evaluation order, short-circuiting, and every trap are
   preserved. A disjunction of equality tests of one name against
   three or more distinct integer literals becomes ``x in [a, b, c]``.
-* Driver dispatch: kernels are called from one-line short dispatch
-  functions ``run_num(k: Int, n: Int) = match k {...}`` and ``run_txt(k: Int, s: ArgView) = match k
-  {...}`` instead of two inline matches in ``main``; the catalogue
-  interface (96 kernels, answers, and I/O) is unchanged.
+* Driver dispatch: ``main`` chooses the argument type with one
+  ``match`` on the manifest index. One loop calls the appropriate
+  dispatch (``run_num`` or ``run_txt``) once per argument.
 * Tail-of-scope ``:`` bodies: a control statement (``if``/``while``/
   ``for``) that is the final statement of its enclosing short-function,
   ``:`` or ``{}`` scope and has a multi-statement body emits
@@ -211,19 +343,10 @@ V7 canonical rewrites (each generic and rule-checked):
 
 V4 canonical rewrites (each generic and rule-checked):
 
-* Every loop emits the ``for pat = iter`` spelling (``for i=#s``,
+* Explicit loops emit the ``for pat = iter`` spelling (``for i=#s``,
   ``for x=s``, ``for i,x=s``, ``for i=1..=n``), the same AST node as
-  ``for pat in iter``. Sweat 1.2.0+ ``fmt`` spaces plain short declarations
-  (``q4 n = ...``) and keeps named results attached (``q0 n->v=...``).
-* Named result initializer: when the returned accumulator's first
-  top-level binding is a simple entry-safe initializer instead of
-  literal zero -- an integer literal, the numeric parameter ``n``, or
-  the length ``#s`` -- and the name is never read or written before it,
-  the kernel declares ``->name=init:`` instead of ``->name=``. The
-  named variable is bound at entry with exactly that initializer
-  (``n`` and ``s`` are never assigned in a kernel tree, and on the
-  driver's ``ArgView`` ``#s`` is the ``Int`` ``s.size``), so every
-  later assignment, ``return`` and read keeps its meaning.
+  ``for pat in iter``. Standalone short functions are also supported
+  for differential checks of the original and rewritten trees.
 
 Further checks for stores, byte loads and reductions:
 
@@ -248,8 +371,8 @@ Further checks for stores, byte loads and reductions:
   values of the loop's other variables, except clause bindings.
 
 The driver borrows argv through ``ArgView`` to avoid copying text. An invalid
-or missing selector exits without output. Separate numeric and text loops
-dispatch with ``match`` so only numeric inputs are parsed, once per input
+or missing selector exits without output. A ``match`` before the argument
+loop chooses which inputs to parse. Only numbers are parsed, once per input
 (defaulting to zero on a parse error). A 1024-byte ``StackBufWriter`` batches
 output to reduce write calls. It flushes when full and on successful exit;
 a panic can discard earlier lines still in the buffer.
@@ -259,15 +382,14 @@ additional ``--forbid-unsafe`` enforces safe source and ``--no-cache``
 ensures a fresh build. Neither selects a code generation optimization.
 
 The supported trees have integer variables and Boolean conditions. Invalid
-bindings and reads of undeclared names are rejected. ``VERSION``,
-``REVISION`` and ``DIGEST`` name the signed Sweat 1.2.1 release supporting
-the emitted syntax and APIs.
+bindings and reads of undeclared names are rejected.
 """
 from __future__ import annotations
 
 import ast
 import collections
 import copy
+import itertools
 import re
 
 from ..cases import NUMERIC, TASKS
@@ -276,7 +398,7 @@ from . import step
 
 NOTE = "Self-hosted zero-libc native compiler (`--release --strip`, static PIE). Checked 64-bit Int, zero unsafe."
 SOURCE, LICENSE, TOOL = "https://github.com/taserob/sweat-lang", "MIT", "bin/sweat"
-NAME, KEY, VERSION, REVISION, DIGEST = "Sweat", "sweat", "1.2.1", "b485babd01c5d4e8845468e2ea64622a4b1c0de3", "e426e5b19977209a94568b3ad646bd01224b283c4e18311e6f53f3f79f455930"
+NAME, KEY, VERSION, REVISION, DIGEST = "Sweat", "sweat", "", "", ""
 ARTIFACT, LAUNCH, RUN_ENV = "suite", ["./suite"], {}
 INT_MIN, INT_MAX = -(2**63), 2**63 - 1
 INT_MIN_LITERAL = 2**63
@@ -1271,13 +1393,20 @@ def _match_update(body, name):
         if outside:
             return ("sum", None, pre, Tern(guard, last.value, ast.Constant(0)))
         return ("sum", guard, pre, last.value)
+    if (isinstance(last, ast.AugAssign) and isinstance(last.target, ast.Name)
+            and last.target.id == name and isinstance(last.op, ast.Mult)
+            and name not in _names(last.value)):
+        if outside:
+            return ("product", None, pre, Tern(guard, last.value, ast.Constant(1)))
+        return ("product", guard, pre, last.value)
     if isinstance(last, MinMaxAssign) and isinstance(last.target, ast.Name) \
-            and last.target.id == name and not last.is_min:
+            and last.target.id == name:
         if name in _names(last.value):
             return None
+        kind = "min" if last.is_min else "max"
         if outside:
-            return ("max-guard", guard, pre, last.value)
-        return ("max", guard, pre, last.value)
+            return (kind + "-guard", guard, pre, last.value)
+        return (kind, guard, pre, last.value)
     return None
 
 
@@ -1455,7 +1584,7 @@ def _materialize(stmts, guard, tail):
                                             and id(node) not in allowed:
                                         stores_ok = False
                             if not uses_before and stores_ok:
-                                seed2 = decl.value if kind2 == "max" else None
+                                seed2 = decl.value if kind2 in ("max", "min") else None
                                 red2 = Reduction(kind2, clauses2, guard2, pre2, tail2, seed2)
                                 if kind2 == "count" and not _lit(decl.value, 0):
                                     value2 = ast.BinOp(left=decl.value, op=ast.Add(), right=red2)
@@ -1509,17 +1638,19 @@ def _loop_match(loop, name, seed_expr=None):
     if matched is None:
         return None
     kind, guard, pre, tail = matched
-    if kind == "max-guard":
+    if kind == "product" and not _lit(seed_expr, 1):
+        return None  # Moving a different initial factor can change overflow.
+    if kind in ("max-guard", "min-guard"):
         # The guard wraps only the update, so it cannot become the
         # reduction guard (that would skip the pre-statements). Fold it
         # into the tail with the seed as the guard-false value: the
-        # accumulator starts at the seed and only rises, so the fallback
+        # accumulator starts at the seed and is monotone, so the fallback
         # is a no-op, and an entry-safe seed re-evaluates to the same
         # trapless value on every iteration.
         if seed_expr is None or not _entry_safe(seed_expr):
             return None
         tail = Tern(guard, tail, copy.deepcopy(seed_expr))
-        return "max", clauses, None, _materialize(pre, None, tail), tail
+        return kind.split("-")[0], clauses, None, _materialize(pre, None, tail), tail
     return kind, clauses, guard, _materialize(pre, guard, tail), tail
 
 
@@ -1552,8 +1683,6 @@ def _any_prefix(loop, clauses, body, ret):
             return None
         init = stmts[0].value
         stmts = stmts[1:]
-    if len(stmts) != 3 and len(body) != 3:
-        pass
     if len(stmts) != 2:
         return None
     wh, ifst = stmts
@@ -1587,7 +1716,7 @@ def _any_prefix(loop, clauses, body, ret):
             and isinstance(ifst.test.left, ast.Name) and ifst.test.left.id == j
             and _same_ast(ifst.test.comparators[0], bound)):
         return None
-    proved = _same_ast(init, bound) or (_lit(init, 0) and (_lit(bound) or _is_len_s(bound)))
+    proved = _same_ast(init, bound) or (_lit(init, 0) and _is_len_s(bound))
     if _lit(init) and _lit(bound):
         proved = proved or init.value <= bound.value
     if not proved or j in _names(bound):
@@ -1601,8 +1730,13 @@ def _any_prefix(loop, clauses, body, ret):
     clause_vars.add(j)
     if _names(a_value) & clause_vars or _names(b_value) & clause_vars:
         return None
-    inner = ForRange(j, init, bound, False, [], 1)
-    anyred = Reduction("any", [inner], None, [], _negate(p_expr), None)
+    predicate = _negate(p_expr)
+    scan = _byte_rewrite(j, init, bound, [predicate], {})
+    if isinstance(scan, ByteFor):
+        inner, predicate = ByteFor(j, []), scan.body[0]
+    else:
+        inner = ForRange(j, init, bound, False, [], 1)
+    anyred = Reduction("any", [inner], None, [], predicate, None)
     allred = Reduction("all", clauses, None, [], anyred, None)
     return ast.Return(Tern(allred, b_value, a_value))
 
@@ -2124,7 +2258,7 @@ def _reduction_rewrite_once(ss, parameter):
                 # variables by no check at all before this point).
                 continue
             seed = None
-            if kind == "max":
+            if kind in ("max", "min"):
                 seed = decl.value if decl is not None else ast.Constant(0)
             red = Reduction(kind, clauses, guard, pre, tail, seed)
             if kind == "count" and decl is not None \
@@ -2161,6 +2295,117 @@ def _reduction_rewrite(ss, parameter):
         if rewritten is None:
             return ss
         ss = rewritten
+
+
+def _offset_search(loop, hit, test):
+    """Reindex a pure search returning the distance from its start.
+
+    For D>0 and D<=old<#s, both new=old-D and old=new+D are in
+    [0, Int.max). #s-D is representable even on an empty input. Keep
+    every other operation, including any trapping subscript, in place.
+    """
+    if not (isinstance(loop, ForRange) and not loop.inclusive and loop.step == 1
+            and len(loop.body) == 1 and _is_len_s(loop.bound)
+            and _lit(loop.init) and loop.init.value > 0
+            and isinstance(hit, ast.BinOp) and isinstance(hit.op, ast.Sub)
+            and isinstance(hit.left, ast.Name) and hit.left.id == loop.var
+            and _lit(hit.right, loop.init.value)):
+        return None
+    if any(not isinstance(node, ast.AST) for node in _walk_nodes(test)):
+        return None
+
+    class Shift(ast.NodeTransformer):
+        def visit_BinOp(self, n):
+            if (isinstance(n.op, ast.Sub) and isinstance(n.left, ast.Name)
+                    and n.left.id == loop.var and _lit(n.right, loop.init.value)):
+                return n.left
+            return self.generic_visit(n)
+
+        def visit_Name(self, n):
+            return ast.BinOp(n, ast.Add(), loop.init) if n.id == loop.var else n
+
+    bound = ast.BinOp(loop.bound, ast.Sub(), loop.init)
+    return (loop._replace(init=ast.Constant(0), bound=bound, body=[]),
+            Shift().visit(copy.deepcopy(test)))
+
+
+def _linked_run(red):
+    """Recognize a first-iteration guard on a strictly increasing position."""
+    if (not _lit(red.seed, 1) or len(red.clauses) != 1 or red.guard is not None
+            or red.pre or not isinstance(red.tail, ast.BoolOp)
+            or not isinstance(red.tail.op, ast.And)):
+        return red
+    clause = red.clauses[0]
+    if isinstance(clause, IndexedFor):
+        index = clause.index
+    elif isinstance(clause, ForRange) and _lit(clause.init, 0) and clause.step > 0:
+        index = clause.var
+    else:
+        return red
+    head, *terms = red.tail.values
+    if not (isinstance(head, ast.Compare) and len(head.ops) == 1
+            and isinstance(head.ops[0], ast.Gt) and isinstance(head.left, ast.Name)
+            and head.left.id == index and _lit(head.comparators[0], 0)):
+        return red
+    tail = terms[0] if len(terms) == 1 else ast.BoolOp(ast.And(), terms)
+    return red._replace(kind="chain", tail=tail, seed=None)
+
+
+def _terminal_reduction(ss):
+    """Fold an early return or a private run counter at function exit."""
+    if len(ss) < 2 or not isinstance(ss[-1], ast.Return):
+        return ss
+    loop, result = ss[-2], ss[-1].value
+    if isinstance(loop, (ForRange, ByteFor, IndexedFor)) and loop.body:
+        last = loop.body[-1]
+        first = loop.index if isinstance(loop, IndexedFor) else loop.var
+        if not (isinstance(last, ast.If) and not last.orelse and len(last.body) == 1
+                and isinstance(last.body[0], ast.Return)):
+            return ss
+        # A miss used to be evaluated only after the last iteration.
+        # A scalar load is safe to move only when both its binding and
+        # value are unchanged, including by any nested loop clauses.
+        if not (_entry_safe(result) or (isinstance(result, ast.Name)
+                and _name_uses([loop], result.id)[0] == 0)):
+            return ss
+        if _name_uses(loop.body, first)[0]:
+            return ss
+        hit = last.body[0].value
+        if isinstance(hit, ast.Name) and hit.id == first:
+            clause, test = loop._replace(body=[]), last.test
+        elif shifted := _offset_search(loop, hit, last.test):
+            clause, test = shifted
+        else:
+            return ss
+        red = Reduction("find", [clause], None, loop.body[:-1], test, result)
+        return [*ss[:-2], ast.Return(red)]
+    if not (isinstance(result, Reduction) and result.kind == "max"
+            and _lit(result.seed, 0) and len(result.pre) == 1
+            and isinstance(result.tail, ast.Name)):
+        return ss
+    run = result.tail.id
+    step = result.pre[0]
+    if not (isinstance(step, ast.If) and len(step.body) == len(step.orelse) == 1):
+        return ss
+    inc, reset = step.body[0], step.orelse[0]
+    if not (isinstance(inc, ast.AugAssign) and isinstance(inc.op, ast.Add)
+            and _lit(inc.value, 1) and isinstance(inc.target, ast.Name)
+            and inc.target.id == run and isinstance(reset, ast.Assign)
+            and isinstance(reset.targets[0], ast.Name) and reset.targets[0].id == run
+            and _entry_safe(reset.value)):
+        return ss
+    # The declaration and two stores, plus the read in the max update,
+    # must be the only occurrences (including guards, iterables, tests
+    # and loop bindings). AugAssign targets have Store context in the AST.
+    if _name_uses(ss, run) != (3, 1):
+        return ss
+    for i, stmt in enumerate(ss[:-1]):
+        if (isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == run and _lit(stmt.value, 0)):
+            clauses = [c._replace(body=[]) for c in result.clauses]
+            red = Reduction("streak", clauses, result.guard, [], step.test, reset.value)
+            return [*ss[:i], *ss[i + 1:-1], ast.Return(_linked_run(red))]
+    return ss
 
 
 def _is_table_zero_decl(st):
@@ -2303,7 +2548,7 @@ def rewrite_tree(nodes, task=None):
     if task is None:
         parameter = "n"
     reduced = _reduction_rewrite(walked, parameter)
-    return _prefix_ifall_pass(reduced, reduced)
+    return _terminal_reduction(_prefix_ifall_pass(reduced, reduced))
 
 
 # --- lexical scope analysis for generic tree variables ---
@@ -2799,20 +3044,27 @@ class Emitter:
         step = "" if n.step == 1 else f" by {n.step}"
         return f"{n.var}={span}{step}"
 
+    def _reduction_head(self, n):
+        if n.seed is None:
+            return n.kind
+        value = self.expr(n.seed)
+        if value == ("-1" if n.kind in ("find", "argmax", "argmin") else "0"):
+            return n.kind
+        return f"{n.kind}({value})"
+
     def _reduction_text(self, n):
-        head = n.kind
-        if n.kind == "max" and not _lit(n.seed, 0):
-            head += "(" + self.expr(n.seed) + ")"
-        text = head + " " + " for ".join(self._loop_head(c) for c in n.clauses)
+        return self._reduction_body(n, self._reduction_head(n) + " " + self._loop_head(n.clauses[0]))
+
+    def _reduction_body(self, n, text):
+        for c in n.clauses[1:]:
+            text += " for " + self._loop_head(c)
+        return self._reduction_tail(n, text)
+
+    def _reduction_tail(self, n, text):
         if n.guard is not None:
             text += " if " + self.expr(n.guard)
         text += ":"
-        clause_vars = set()
-        for clause in n.clauses:
-            if isinstance(clause, IndexedFor):
-                clause_vars.update((clause.index, clause.elem))
-            else:
-                clause_vars.add(clause.var)
+        clause_vars = set().union(*map(_clause_vars, n.clauses))
         self.scopes.append(clause_vars)
         rows = [self.stmt(stmt, False) for stmt in n.pre]
         rows = [row for row in rows if row is not None]
@@ -2899,7 +3151,1498 @@ def render_kernel(task, nodes, index):
     return Emitter(task, rewrite_tree(nodes, task)).render(index)
 
 
-# --- catalogue interface and canonical typed-inline driver ---
+# --- Dispatch arms: common declarations and checked point-of-use aliases ---
+
+LOOPS = (ForRange, ByteFor, IndexedFor)
+WINDOW = {**{-d: f"prev{d}" for d in range(3, 16)},
+          -2: "prior", -1: "prev", 0: "x", 1: "next", 2: "ahead",
+          **{d: f"next{d}" for d in range(3, 16)}}
+WINDOWS = {
+    "i": WINDOW,
+    "j": {**{-d: f"back{d}" for d in range(2, 16)},
+          -1: "back", 0: "y", 1: "z",
+          **{d: f"forward{d}" for d in range(2, 16)}},
+}
+POSITIONS = tuple(WINDOWS)
+ITER_NAMES = {key for pos, slots in WINDOWS.items() for key in (pos, *slots.values())}
+Iteration = collections.namedtuple("Iteration", "pos clause")
+
+
+def _initial_bindings(nodes):
+    """Only pure, first-use initializers can move to a dispatch header."""
+    for i, st in enumerate(nodes):
+        if not isinstance(st, ast.Assign) or not isinstance(st.targets[0], ast.Name):
+            continue
+        name = st.targets[0].id
+        if _name_uses(nodes[:i], name) != (0, 0):
+            continue
+        if _is_table_zero_decl(st):
+            yield st, name, "[257]"
+        elif (value := _signed_lit(st.value)) is not None and _in_range(value):
+            yield st, name, f" = {value}" if value else ""
+        elif isinstance(st.value, ast.Name) and st.value.id == "n":
+            yield st, name, " = n"
+
+
+def _common_locals(arms):
+    counts = collections.Counter()
+    blocked = set(POSITIONS) if arms[0].numeric else ITER_NAMES.copy()
+    for arm in arms:
+        blocked.update(arm.hoisted)
+        for stmt in arm.nodes:
+            for node in _walk_nodes(stmt):
+                if isinstance(node, LOOPS):
+                    blocked.update(_clause_vars(node))
+        counts.update((name, init) for _, name, init in _initial_bindings(arm.nodes))
+    if "v" in blocked:
+        raise ValueError("dispatch result conflicts with a loop binding")
+    shared = {"v": ""}
+    for (name, init), count in counts.most_common():
+        if count > 1 and name not in blocked:
+            shared.setdefault(name, init)
+    return shared
+
+
+def _moduli(arms):
+    """Name long literal divisors repeated in distinct arms of the module."""
+    occupied = set()
+    counts = collections.Counter()
+    for arm in arms:
+        used = set()
+        tree = ast.Module(body=arm.nodes, type_ignores=[])
+        occupied.update(_names(tree))
+        for node in _walk_nodes(tree):
+            if isinstance(node, LOOPS):
+                occupied.update(_clause_vars(node))
+            if isinstance(node, (ast.AugAssign, ast.BinOp)) and isinstance(node.op, ast.Mod):
+                rhs = node.value if isinstance(node, ast.AugAssign) else node.right
+                if _lit(rhs) and rhs.value >= 1000:
+                    used.add(rhs.value)
+        counts.update(sorted(used))
+    result = {}
+    suffix = 1
+    for number, arms_using in counts.most_common():
+        if arms_using < 3:
+            break
+        name = "MOD"
+        while name in occupied:
+            suffix += 1
+            name = f"MOD{suffix}"
+        result[number] = name
+        occupied.add(name)
+    return result
+
+
+def _constants(moduli):
+    return [f"const {name}: Int = {number}" for number, name in moduli.items()]
+
+
+def _neighbor(index, pos):
+    window = WINDOWS[pos]
+    if isinstance(index, ast.Name) and index.id == pos:
+        return window[0]
+    if (isinstance(index, ast.BinOp) and isinstance(index.left, ast.Name)
+            and index.left.id == pos and _lit(index.right)
+            and 1 <= index.right.value <= 15):
+        if isinstance(index.op, ast.Add):
+            return window[index.right.value]
+        if isinstance(index.op, ast.Sub):
+            return window[-index.right.value]
+    return None
+
+
+Span = collections.namedtuple("Span", "start inclusive trim step")
+
+
+def _span_text(shape, extent=""):
+    """Write the same range explicitly in the header or relative to `each`."""
+    start, inclusive, trim, step = shape
+    text = ""
+    if extent or start or inclusive or trim >= 0:
+        text = (str(start) if extent or start or inclusive else "") + ("..=" if inclusive else "..") + extent
+        if trim >= 0:
+            text += (" - " if extent else "-") + str(trim)
+    if step != 1:
+        text += (" " if text else "") + f"by {step}"
+    return text
+
+
+def _shared_iteration(entries, shared):
+    """Count distinct arms using each operation or range after eligibility checks."""
+    counts = collections.Counter()
+    accesses = collections.Counter()
+    ranges = collections.Counter()
+    divisors = collections.Counter()
+    lengths = []
+    occupied = set(shared) | ITER_NAMES | {"s", "n", "selector"}
+    # A nested default is shared only if it works in three distinct
+    # arms. Recount the actual emitted operations after any fallback.
+    for _, arm in entries:
+        arm.arm(shared, levels=len(POSITIONS))
+    levels = 2 if sum(arm.depth >= 2 for _, arm in entries) >= 3 else 1
+    for _, arm in entries:
+        if levels != len(POSITIONS):
+            arm.arm(shared, levels=levels)
+        counts.update(sorted(arm.normalizations))
+        accesses.update(sorted(arm.subscripts))
+        ranges.update(sorted(arm.ranges))
+        lengths.append(arm.lengths.copy())
+        divisors.update(d for d in arm.lengths if d > 1)
+        tree = ast.Module(body=arm.nodes, type_ignores=[])
+        occupied.update(_names(tree))
+        for node in _walk_nodes(tree):
+            if isinstance(node, LOOPS):
+                occupied.update(_clause_vars(node))
+
+    def fresh(stem):
+        name = stem
+        suffix = 1
+        while name in occupied:
+            suffix += 1
+            name = f"{stem}{suffix}"
+        occupied.add(name)
+        return name
+
+    views = {}
+    for key, uses in counts.most_common():
+        if uses < 3 or len(views) == 31:
+            break
+        left, op, bias = key
+        if left in POSITIONS:
+            stem = "first" if op == "==" else "later"
+        elif op == "<":
+            stem = "below"
+        elif op == ">":
+            stem = "rising"
+        elif bias == ord("0"):
+            stem = "decimal" if left == "x" else "paired"
+        else:
+            stem = "centered"
+        views[key] = fresh(stem)
+    places = {}
+    for key, uses in accesses.most_common():
+        if uses < 3 or len(views) + len(places) == 31 or shared.get("table") != "[257]":
+            break
+        if not key[1] or key in views:
+            places[key] = fresh({"i": "slot", "j": "column"}.get(key[0], "bucket"))
+    spans = {}
+    for (pos, shape), uses in ranges.most_common():
+        if uses < 3 or len(spans) == 31:
+            break
+        if shape.step == 2 and shape.start == 0 and shape.trim == -1 and not shape.inclusive:
+            stem = "pairs"
+        elif shape.step != 1:
+            stem = "strided"
+        elif shape.start and shape.trim > 0:
+            stem = "inside"
+        elif shape.trim > 0:
+            stem = "prefix"
+        else:
+            stem = "tail"
+        spans[pos, shape] = fresh(stem)
+    # Each quotient replaces one use of the underlying length. Count
+    # the remaining direct reads separately to avoid unused declarations.
+    named = [d for d, uses in divisors.most_common() if uses >= 3][:31]
+    extents = {}
+    if len(named) < 31 and sum(c[1] > sum(c[d] for d in named) for c in lengths) >= 3:
+        extents[1] = fresh("length")
+    for d in named:
+        extents[d] = fresh("middle" if d == 2 else "groups")
+    return views, spans, places, extents, levels
+
+
+Rotation = collections.namedtuple("Rotation", "left right value")
+Square = collections.namedtuple("Square", "value")
+
+
+def _private_squares(red, root):
+    """Inline `d=E; d*d` and two independent squares in statement order."""
+    if len(red.pre) == 1:
+        terms = [red.tail]
+    elif (len(red.pre) == 2 and isinstance(red.tail, ast.BinOp)
+          and isinstance(red.tail.op, ast.Add)):
+        terms = [red.tail.left, red.tail.right]
+    else:
+        return red
+    squares = []
+    for decl, term in zip(red.pre, terms):
+        if not (isinstance(decl, ast.Assign) and len(decl.targets) == 1
+                and isinstance(decl.targets[0], ast.Name) and isinstance(decl.value, ast.BinOp)
+                and isinstance(term, ast.BinOp) and isinstance(term.op, ast.Mult)
+                and isinstance(term.left, ast.Name) and isinstance(term.right, ast.Name)
+                and decl.targets[0].id == term.left.id == term.right.id
+                and _name_uses(root, term.left.id) == (1, 2)):
+            return red
+        if not squares and len(terms) == 2:
+            bounds = _abs_interval(decl.value)
+            if bounds is None or max(map(abs, bounds)) ** 2 > INT_MAX:
+                return red
+        squares.append(Square(decl.value))
+    tail = squares[0] if len(squares) == 1 else ast.BinOp(squares[0], ast.Add(), squares[1])
+    return red._replace(pre=[], tail=tail)
+
+
+def _rotation(ss, root):
+    """Match a private t=E; a=b; b=t at the end of a nested block."""
+    if len(ss) < 3 or not all(isinstance(s, ast.Assign) and len(s.targets) == 1
+                              and isinstance(s.targets[0], ast.Name) for s in ss[-3:]):
+        return None
+    tmp, first, last = ss[-3:]
+    t, a, b = (s.targets[0].id for s in ss[-3:])
+    if (len({t, a, b}) != 3 or not isinstance(first.value, ast.Name) or first.value.id != b
+            or not isinstance(last.value, ast.Name) or last.value.id != t
+            or not _is_pure(tmp.value, set(), t) or _name_uses(root, t) != (1, 1)):
+        return None
+    return Rotation(a, b, tmp.value)
+
+
+def _guarded_truth(nodes):
+    """Keep a rejecting guard ahead of a short-circuit all-test."""
+    if len(nodes) < 2 or not isinstance(nodes[-1], ast.Return):
+        return nodes
+    guard, test = nodes[-2], nodes[-1].value
+    if not (isinstance(guard, ast.If) and not guard.orelse and len(guard.body) == 1
+            and isinstance(guard.body[0], ast.Return) and _lit(guard.body[0].value, 0)
+            and isinstance(test, Tern) and _lit(test.then, 0) and _lit(test.els, 1)
+            and isinstance(test.test, Reduction) and test.test.kind == "any"
+            and not test.test.pre and test.test.guard is None):
+        return nodes
+    all_test = test.test._replace(kind="all", tail=_negate(test.test.tail))
+    cond = ast.BoolOp(op=ast.And(), values=[_negate(guard.test), all_test])
+    return [*nodes[:-2], ast.Return(Tern(cond, test.els, test.then))]
+
+
+def _digit_iteration(nodes, index):
+    """Prove that advancing a private copy instead of the original is unobservable."""
+    loop = nodes[index]
+    if not isinstance(loop, (ForRange, ast.While)) or len(loop.body) < 2:
+        return None
+    step = loop.body[-1]
+    if not (isinstance(step, ast.AugAssign) and isinstance(step.op, ast.FloorDiv)
+            and isinstance(step.target, ast.Name) and _lit(step.value)
+            and step.value.value in (2, 10)):
+        return None
+    name, base = step.target.id, step.value.value
+    if _name_uses(nodes[index + 1:], name) != (0, 0):
+        return None
+    width = ""
+    if isinstance(loop, ForRange):
+        if (loop.inclusive or loop.step != 1 or not _lit(loop.init, 0)
+                or not _lit(loop.bound) or loop.bound.value < 0
+                or _name_uses(loop.body, loop.var) != (0, 0)):
+            return None
+        width = f"({loop.bound.value})"
+    else:
+        cond = loop.test
+        if not (not loop.orelse and isinstance(cond, ast.Compare) and len(cond.ops) == 1
+                and isinstance(cond.ops[0], ast.Gt) and isinstance(cond.left, ast.Name)
+                and cond.left.id == name and _lit(cond.comparators[0], 0)):
+            return None
+    body = loop.body[:-1]
+    stores, reads = _name_uses(body, name)
+    if stores or not reads:
+        return None
+    uses = set()
+    for st in body:
+        for node in _walk_nodes(st):
+            # A nested clause can rebind the source, and its saved original
+            # body may contain copies of expressions no longer emitted.
+            if isinstance(node, (*LOOPS, Reduction, ast.While)):
+                return None
+            if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)
+                    and isinstance(node.left, ast.Name) and node.left.id == name and _lit(node.right, base)):
+                uses.add(node)
+    if len(uses) != reads:
+        return None
+    return ("bit" if base == 2 else "digit"), width, name, uses
+
+
+def _quotient_sum(loop):
+    """A private positive loop dividing before the sole contribution."""
+    if not (isinstance(loop, ast.While) and not loop.orelse and len(loop.body) == 2):
+        return None
+    step, update = loop.body
+    test = loop.test
+    if (isinstance(step, ast.AugAssign) and isinstance(step.op, ast.FloorDiv)
+            and isinstance(step.target, ast.Name) and step.target.id != "v"
+            and _lit(step.value) and 2 <= step.value.value <= INT_MAX
+            and isinstance(test, ast.Compare) and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Gt) and _lit(test.comparators[0], 0)
+            and isinstance(test.left, ast.Name) and test.left.id == step.target.id
+            and isinstance(update, ast.AugAssign) and isinstance(update.op, ast.Add)
+            and isinstance(update.target, ast.Name) and update.target.id == "v"
+            and isinstance(update.value, ast.Name) and update.value.id == step.target.id):
+        return f"sum quotients({step.value.value})", step.target.id
+    return None
+
+
+def _digit_result(loop, plan):
+    stem, width, source, reads = plan
+    if len(loop.body) != 2:
+        return None
+    update = loop.body[0]
+    if (isinstance(update, ast.AugAssign) and isinstance(update.op, ast.Add)
+            and isinstance(update.target, ast.Name) and update.target.id == "v"
+            and isinstance(update.value, ast.BinOp) and update.value in reads):
+        return f"sum {stem}s{width}", source
+    if (isinstance(update, ast.Assign) and len(update.targets) == 1
+            and isinstance(update.targets[0], ast.Name) and update.targets[0].id == "v"
+            and isinstance(update.value, ast.BinOp) and isinstance(update.value.op, ast.Add)
+            and isinstance(update.value.right, ast.BinOp) and update.value.right in reads):
+        scale = update.value.left
+        if (isinstance(scale, ast.BinOp) and isinstance(scale.op, ast.Mult)
+                and isinstance(scale.left, ast.Name) and scale.left.id == "v"
+                and _lit(scale.right, 2 if stem == "bit" else 10)):
+            return f"pack {stem}s{width}", source
+    return None
+
+
+def _divisibility(test):
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq) and _lit(test.comparators[0], 0)
+            and isinstance(test.left, ast.BinOp) and isinstance(test.left.op, ast.Mod)
+            and isinstance(test.left.left, ast.Name)):
+        return None
+    d = test.left.right
+    if isinstance(d, ast.Name) or (_lit(d) and d.value >= 0):
+        return test.left.left, d
+
+
+def _division_result(nodes):
+    """Require the exact predicate, divisor and order of both updates."""
+    if len(nodes) < 3:
+        return None
+    loop, ret = nodes[-2:]
+    if not (isinstance(loop, ast.While) and not loop.orelse and len(loop.body) == 2
+            and isinstance(loop.test, ast.Compare) and len(loop.test.ops) == 1
+            and isinstance(ret, ast.Return) and isinstance(ret.value, ast.Name)):
+        return None
+    name = ret.value.id
+    start, decl = _find_declaration(nodes, len(nodes) - 2, name)
+    if (decl is None or not _lit(decl.value) or _name_uses(nodes[:start], name) != (0, 0)
+            or _name_uses(nodes[start + 1:-2], name) != (0, 0)):
+        return None
+    test = loop.test
+    exact = isinstance(test.ops[0], ast.Eq)
+    step, inc = reversed(loop.body) if exact else loop.body
+    if not (isinstance(step, ast.AugAssign) and isinstance(step.op, ast.FloorDiv)
+            and isinstance(step.target, ast.Name) and step.target.id != name
+            and _lit(step.value) and 2 <= step.value.value <= INT_MAX
+            and _positive_step(inc) == (name, 1)):
+        return None
+    source, base = step.target.id, step.value.value
+    left, bound = test.left, test.comparators[0]
+    if exact:
+        if not (isinstance(left, ast.BinOp) and isinstance(left.op, ast.Mod)
+                and _lit(left.right, base) and _lit(bound, 0)):
+            return None
+        left = left.left
+    elif not ((isinstance(test.ops[0], ast.Gt) and _lit(bound, base - 1))
+              or (isinstance(test.ops[0], ast.GtE) and _lit(bound, base))):
+        return None
+    if not isinstance(left, ast.Name) or left.id != source:
+        return None
+    seed = "" if _lit(decl.value, 0) else f"({decl.value.value})"
+    return decl, f"steps{seed}{' exact' if exact else ''} divisions({base})", source
+
+
+def _positive_step(st):
+    if (isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add)
+            and isinstance(st.target, ast.Name) and _lit(st.value)
+            and 0 < st.value.value <= INT_MAX):
+        return st.target.id, st.value.value
+    return None
+
+
+def _trailing_step(body):
+    """Factor a common, checked step without crossing another operation."""
+    if not body:
+        return None
+    last = body[-1]
+    if update := _positive_step(last):
+        return (*update, body[:-1])
+    if not (isinstance(last, ast.If) and last.body and last.orelse):
+        return None
+    left, right = _positive_step(last.body[-1]), _positive_step(last.orelse[-1])
+    if not left or not right or left[0] != right[0]:
+        return None
+    step = min(left[1], right[1])
+
+    def residual(branch, amount):
+        if amount == step:
+            return branch[:-1]
+        diff = ast.AugAssign(target=branch[-1].target, op=ast.Add(),
+                             value=ast.Constant(amount - step))
+        return [*branch[:-1], diff]
+
+    yes, no = residual(last.body, left[1]), residual(last.orelse, right[1])
+    if not yes:  # Never discard a potentially trapping predicate.
+        return None
+    return left[0], step, [*body[:-1], ast.If(test=last.test, body=yes, orelse=no)]
+
+
+def _progression(nodes, index, shared):
+    """A mutable while counter is local; its final value must be dead."""
+    loop = nodes[index]
+    if not isinstance(loop, ast.While) or loop.orelse:
+        return None
+    update = _trailing_step(loop.body)
+    if not update:
+        return None
+    name, step, body = update
+    if (name in shared or name not in _names(loop.test, ast.Load)
+            or _name_uses(nodes[index + 1:], name) != (0, 0)):
+        return None
+    start, decl = _find_declaration(nodes, index, name)
+    if (decl is None or _name_uses(nodes[:start], name) != (0, 0)
+            or _name_uses(nodes[start + 1:index], name) != (0, 0)):
+        return None
+    init = decl.value
+    if not (_signed_lit(init) is not None or _is_len_s(init)
+            or isinstance(init, ast.Name) and init.id == "n"):
+        return None
+    for st in body:
+        for n in _walk_nodes(st):
+            if (isinstance(n, (ast.Continue, ast.Break))
+                    or isinstance(n, LOOPS) and name in _clause_vars(n)):
+                return None
+    return decl, name, step, body
+
+
+def _scaled_result(nodes, progress):
+    """One private accumulator, one counter and no other statements."""
+    if len(nodes) not in (3, 4):
+        return None
+    loop, ret = nodes[-2:]
+    if not isinstance(ret, ast.Return) or not isinstance(ret.value, ast.Name):
+        return None
+    if len(nodes) == 3 and isinstance(loop, ForRange):
+        seed, clause, live = nodes[0], loop, False
+    elif len(nodes) == 4 and id(loop) in progress:
+        decl, counter, step, body = progress[id(loop)]
+        test = loop.test
+        if not (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
+                and test.left.id == counter and isinstance(test.ops[0], (ast.Lt, ast.LtE))):
+            return None
+        seed = nodes[1] if nodes[0] is decl else nodes[0]
+        clause = ForRange(counter, decl.value, test.comparators[0],
+                          isinstance(test.ops[0], ast.LtE), body, step)
+        live = True
+    else:
+        return None
+    name = ret.value.id
+    if (len(clause.body) != 1 or _name_uses(nodes, name) != (2, 2)
+            or not all(isinstance(st, ast.Assign) and isinstance(st.targets[0], ast.Name)
+                       and st.targets[0].id == name for st in (seed, clause.body[0]))):
+        return None
+    expr = clause.body[0].value
+    if not (isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Mod, ast.FloorDiv))
+            and isinstance(expr.left, ast.BinOp) and isinstance(expr.left.left, ast.Name)
+            and expr.left.left.id == name and isinstance(expr.left.op, (ast.Add, ast.Mult))):
+        return None
+    product = isinstance(expr.left.op, ast.Mult)
+    if not _lit(seed.value, int(product)):
+        return None
+    return clause, live, "product" if product else "sum", expr
+
+
+def _step_result(nodes, shared):
+    """Return a private counter directly; never move an earlier increment."""
+    if len(nodes) < 3:
+        return None
+    loop, ret = nodes[-2:]
+    if not (isinstance(loop, ast.While) and not loop.orelse and loop.body
+            and isinstance(ret, ast.Return) and isinstance(ret.value, ast.Name)):
+        return None
+    name = ret.value.id
+    if _positive_step(loop.body[-1]) != (name, 1):
+        return None
+    start, decl = _find_declaration(nodes, len(nodes) - 2, name)
+    if (decl is None or not _entry_safe(decl.value)
+            or _name_uses(nodes[:start], name) != (0, 0)
+            or _name_uses(nodes[start + 1:-2], name) != (0, 0)):
+        return None
+    body = loop.body[:-1]
+    if any(isinstance(n, (ast.Break, ast.Continue, Reduction))
+           or isinstance(n, LOOPS) and name in _clause_vars(n)
+           for n in _walk_nodes(loop)):
+        return None
+    named = not body or _name_uses([loop.test, *body], name) != (0, 0)
+    if named and name in shared:
+        return None
+    return decl, name if named else None
+
+
+def _live_search(nodes):
+    """A private counter, a single exit test, then a checked unit step."""
+    if len(nodes) < 3:
+        return None
+    decl, loop, miss = nodes[-3:]
+    if not (isinstance(decl, ast.Assign) and isinstance(decl.targets[0], ast.Name)
+            and isinstance(loop, ast.While) and not loop.orelse and len(loop.body) == 2
+            and isinstance(miss, ast.Return) and _entry_safe(miss.value)):
+        return None
+    name = decl.targets[0].id
+    hit, update = loop.body
+    if not (isinstance(hit, ast.If) and not hit.orelse and len(hit.body) == 1
+            and isinstance(hit.body[0], ast.Return) and isinstance(update, ast.AugAssign)
+            and isinstance(update.target, ast.Name) and update.target.id == name
+            and _lit(update.value, 1) and name not in ("n", "s", "v", "table")
+            and _is_pure(decl.value, set(), name)
+            and _name_uses(nodes[:-3], name) == (0, 0)
+            and not _name_uses([loop.test, hit], name)[0]):
+        return None
+    if isinstance(update.op, ast.Add):
+        direction, bound = "while", loop.test
+    elif (isinstance(update.op, ast.Sub) and isinstance(loop.test, ast.Compare)
+          and len(loop.test.ops) == 1 and isinstance(loop.test.ops[0], ast.Gt)
+          and isinstance(loop.test.left, ast.Name) and loop.test.left.id == name):
+        direction, bound = "down", loop.test.comparators[0]
+    else:
+        return None
+    value = hit.body[0].value
+    if isinstance(value, ast.Name) and value.id == name:
+        return 3, "find", direction, bound, hit.test, None
+    if (_lit(value, 0) and _lit(miss.value, 1)) or (_lit(value, 1) and _lit(miss.value, 0)):
+        kind = "all" if _lit(value, 0) else "any"
+        test = _negate(hit.test) if kind == "all" else hit.test
+        if len(nodes) >= 4:
+            guard = nodes[-4]
+            if (isinstance(guard, ast.If) and not guard.orelse and len(guard.body) == 1
+                    and isinstance(guard.body[0], ast.Return) and _lit(guard.body[0].value, 0)):
+                return 4, kind, direction, bound, test, _negate(guard.test)
+        return 3, kind, direction, bound, test, None
+    return None
+
+
+def _projected_find(nodes):
+    """Keep the hit expression behind the predicate, including its traps."""
+    if len(nodes) < 2:
+        return None
+    loop, miss = nodes[-2:]
+    if not (isinstance(loop, LOOPS) and loop.body and isinstance(miss, ast.Return)
+            and _entry_safe(miss.value)):
+        return None
+    hit = loop.body[-1]
+    if not (isinstance(hit, ast.If) and not hit.orelse and len(hit.body) == 1
+            and isinstance(hit.body[0], ast.Return)
+            and isinstance(hit.body[0].value, ast.BinOp)
+            and not isinstance(hit.test, Reduction)
+            and not any(_name_uses(loop.body, v)[0] for v in _clause_vars(loop))):
+        return None
+    return (Reduction("find", [loop._replace(body=[])], None, loop.body[:-1],
+                      hit.test, miss.value), hit.body[0].value)
+
+
+def _bisection(nodes, shared):
+    """Match an entire first-false or last-true loop with private bounds."""
+    if len(nodes) != 4:
+        return None
+    lower, upper, loop, result = nodes
+    if not (isinstance(loop, ast.While) and not loop.orelse and len(loop.body) == 2
+            and isinstance(result, ast.Return) and isinstance(result.value, ast.Name)
+            and isinstance(loop.test, ast.Compare) and len(loop.test.ops) == 1
+            and isinstance(loop.test.ops[0], ast.Lt)):
+        return None
+    probe, branch = loop.body
+    if not (isinstance(branch, ast.If) and len(branch.body) == len(branch.orelse) == 1):
+        return None
+    yes, no = branch.body[0], branch.orelse[0]
+    assignments = (lower, upper, probe, yes, no)
+    if not all(isinstance(s, ast.Assign) and len(s.targets) == 1
+               and isinstance(s.targets[0], ast.Name) for s in assignments):
+        return None
+    lo, hi, mid, advance, stop = (s.targets[0].id for s in assignments)
+    if (len({lo, hi, mid}) != 3 or mid in shared or result.value.id != lo
+            or (advance, stop) != (lo, hi) or not _lit(lower.value) or lower.value.value < 0
+            or _names(upper.value) & {lo, hi, mid} or _names(branch.test) & {lo, hi}
+            or any(isinstance(n, Reduction) for expr in (upper.value, branch.test)
+                   for n in _walk_nodes(expr))):
+        return None
+
+    def reads(node, name):
+        return isinstance(node, ast.Name) and node.id == name
+
+    def successor(node, name):
+        return (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
+                and reads(node.left, name) and _lit(node.right, 1))
+
+    # At every probe, 0 <= lo < hi. If lo+hi fits it is nonnegative,
+    # so the arithmetic right shift is exactly signed division by two.
+    expr = probe.value
+    if not (isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.FloorDiv)
+            and _lit(expr.right, 2) and isinstance(expr.left, ast.BinOp)
+            and isinstance(expr.left.op, ast.Add) and reads(expr.left.left, lo)
+            and reads(expr.left.right, hi) and reads(loop.test.comparators[0], hi)
+            and reads(no.value, mid)):
+        return None
+    last = successor(loop.test.left, lo) and reads(yes.value, mid)
+    if last or reads(loop.test.left, lo) and successor(yes.value, mid):
+        return last, mid, lower.value, upper.value, branch.test
+    return None
+
+
+def _relative_pair(outer, inner):
+    """Both headers already passed the default binding and capture checks."""
+    if not isinstance(inner, ForRange) or outer.step != inner.step:
+        return None
+    if (not inner.inclusive and _same_ast(outer.init, inner.init)
+            and isinstance(inner.bound, ast.Name) and inner.bound.id == outer.var):
+        return "before"
+    start = inner.init
+    if (outer.inclusive == inner.inclusive and _same_ast(outer.bound, inner.bound)
+            and isinstance(start, ast.BinOp) and isinstance(start.op, ast.Add)
+            and isinstance(start.left, ast.Name) and start.left.id == outer.var
+            and _lit(start.right, outer.step)):
+        return "after"
+    return None
+
+
+def _computed_result(nodes):
+    """Recognize private scans and extrema whose only output is the return."""
+    if len(nodes) < 3 or not isinstance(nodes[-1], ast.Return) or not isinstance(nodes[-1].value, ast.Name):
+        return nodes
+    name = nodes[-1].value.id
+    loop = nodes[-2]
+    if not isinstance(loop, LOOPS):
+        return nodes
+
+    def zero(st):
+        if (isinstance(st, ast.Assign) and len(st.targets) == 1
+                and isinstance(st.targets[0], ast.Name) and _lit(st.value, 0)):
+            return st.targets[0].id
+
+    if len(nodes) >= 4 and len(loop.body) == 2:
+        take, add = loop.body
+        if not all(isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add)
+                   and isinstance(st.target, ast.Name) for st in (take, add)):
+            return nodes
+        prefix = add.target.id
+        if (name != prefix and take.target.id == name and isinstance(take.value, ast.Name)
+                and take.value.id == prefix and {zero(st) for st in nodes[-4:-2]} == {name, prefix}
+                and _name_uses(nodes, name) == _name_uses(nodes, prefix) == (2, 1)):
+            red = Reduction("sum exclusive sum", [loop._replace(body=[])], None, [], add.value, None)
+            return [*nodes[:-4], ast.Return(red)]
+
+    if not (zero(nodes[-3]) == name and isinstance(loop, ForRange)
+            and _lit(loop.init, 1) and not loop.inclusive and loop.step == 1
+            and len(loop.body) == 1 and _name_uses(nodes, name) == (2, 2)):
+        return nodes
+    pick = loop.body[0]
+    if not (isinstance(pick, ast.If) and not pick.orelse and len(pick.body) == 1
+            and isinstance(pick.test, ast.Compare) and len(pick.test.ops) == 1
+            and isinstance(pick.test.ops[0], (ast.Gt, ast.Lt))):
+        return nodes
+    store = pick.body[0]
+    if not (isinstance(store, ast.Assign) and len(store.targets) == 1
+            and isinstance(store.targets[0], ast.Name) and store.targets[0].id == name
+            and isinstance(store.value, ast.Name) and store.value.id == loop.var):
+        return nodes
+    left, right = pick.test.left, pick.test.comparators[0]
+    if not all(isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name)
+               and isinstance(e.slice, ast.Name) for e in (left, right)):
+        return nodes
+    if left.value.id != right.value.id:
+        return nodes
+    if left.value.id == "table":
+        if not any(_is_table_zero_decl(st) for st in nodes[:-3]):
+            return nodes
+    elif left.value.id != "s" or not _is_len_s(loop.bound):
+        return nodes
+    maximize = isinstance(pick.test.ops[0], ast.Gt)
+    if right.slice.id == loop.var:
+        left, right = right, left
+        maximize = not maximize
+    if left.slice.id != loop.var or right.slice.id != name:
+        return nodes
+    kind = "argmax" if maximize else "argmin"
+    miss = None if _lit(loop.bound) and loop.bound.value > 0 else ast.Constant(0)
+    clause = loop._replace(init=ast.Constant(0), body=[])
+    return [*nodes[:-3], ast.Return(Reduction(kind, [clause], None, [], left, miss))]
+
+
+class DispatchArm(Emitter):
+    def __init__(self, task, nodes):
+        super().__init__(task, _computed_result(_guarded_truth(nodes)))
+        if _name_uses(nodes, "selector") != (0, 0):
+            raise ValueError("dispatch selector conflicts with a tree name")
+        self.implicit = []
+        self.anchor = None
+        self.depth = 0
+        self.levels = len(POSITIONS)
+        self.moduli = {}
+        self.omit = set()
+        self.views = {}
+        self.extents = {}
+        self.lengths = collections.Counter()
+        self.normalizations = set()
+        self.places = {}
+        self.subscripts = set()
+        self.spans = {}
+        self.ranges = set()
+        self.window = set()
+        self.digits = {id(node): plan for i, node in enumerate(self.nodes)
+                       if (plan := _digit_iteration(self.nodes, i))}
+        self.division_result = _division_result(self.nodes)
+        self.digit_reads = {}
+        self.progress = {}
+        self.step_result = None
+        # A pre-read of v already has the result's initial zero. Its
+        # subsequent assignments (including a reset) stay in the arm.
+        self.hoisted.discard("v")
+        self.named_init = self.named_decl = None
+        if self.named_ret != "v":
+            self.named_ret = None
+
+    def arm(self, shared, views=None, spans=None, places=None, moduli=None, extents=None,
+            levels=len(POSITIONS), digit_source=None):
+        if not self.nodes or not isinstance(self.nodes[-1], ast.Return):
+            raise ValueError("kernel must end with return")
+        self.scopes[0] = {"n" if self.numeric else "s", *shared}
+        self.views = views or {}
+        self.spans = spans or {}
+        self.places = places or {}
+        self.moduli = moduli or {}
+        self.extents = extents or {}
+        self.levels = levels
+        self.digit_source = digit_source
+        self.digit_uses = set()
+        self.depth = 0
+        self.lengths.clear()
+        self.normalizations.clear()
+        self.subscripts.clear()
+        self.ranges.clear()
+        self.window.clear()
+        if not self.numeric and (packed := self._pack_result()):
+            return packed
+        if plan := _bisection(self.nodes, shared):
+            last, mid, lo, hi, test = plan
+            head = "bisect last" if last else "bisect"
+            begin = "" if _lit(lo, 0) else self.expr(lo) + ".."
+            end = self.operand(hi, LEVEL[ast.Add], False)
+            return f"{head} {mid}={begin}{end}:{self.expr(test)}"
+        self.omit = {st for st, name, init in _initial_bindings(self.nodes)
+                     if shared.get(name) == init}
+        self.progress = {id(st): plan for i, st in enumerate(self.nodes)
+                         if id(st) not in self.digits and (plan := _progression(self.nodes, i, shared))}
+        if plan := _scaled_result(self.nodes, self.progress):
+            return self._scaled_text(*plan)
+        self.omit.update(plan[0] for plan in self.progress.values())
+        self.step_result = _step_result(self.nodes, shared)
+        if self.division_result:
+            self.omit.add(self.division_result[0])
+        elif self.step_result:
+            self.omit.add(self.step_result[0])
+        self.search = _live_search(self.nodes)
+        if self.search and self.nodes[-3].targets[0].id in shared and self.nodes[-3] not in self.omit:
+            self.search = None
+        self.projected = _projected_find(self.nodes)
+        self.anchor = self._fixed_window()
+        if self.anchor is not None:
+            self._enter(Iteration(POSITIONS[0], None))
+        try:
+            rows = self._rows(self.nodes, True)
+            self.scopes.pop()
+            if self.anchor is not None:
+                return f"at {self.anchor}:" + " ".join(rows)
+        finally:
+            if self.anchor is not None:
+                self.implicit.pop()
+                self.anchor = None
+        # All the initializers may now live in the common declaration.
+        return " ".join(rows) or "v"
+
+    def _pack_result(self):
+        """Match the exact expression tree; never reassociate a checked sum."""
+        if len(self.nodes) != 3:
+            return None
+        init, loop, ret = self.nodes
+        if not (isinstance(ret.value, ast.Name) and isinstance(loop, (ByteFor, IndexedFor))
+                and len(loop.body) == 1 and _lit(getattr(init, "value", None), 0)):
+            return None
+        name = ret.value.id
+        if name in _clause_vars(loop):
+            return None
+        for st in (init, loop.body[0]):
+            if not (isinstance(st, ast.Assign) and len(st.targets) == 1
+                    and isinstance(st.targets[0], ast.Name) and st.targets[0].id == name):
+                return None
+        value = loop.body[0].value
+        suffix = ""
+        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Mod):
+            if not _lit(value.right) or value.right.value <= 0:
+                return None
+            suffix = " mod " + self.moduli.get(value.right.value, self.expr(value.right))
+            value = value.left
+        if not (isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add)
+                and isinstance(value.left, ast.BinOp) and isinstance(value.left.op, ast.Mult)
+                and isinstance(value.left.left, ast.Name) and value.left.left.id == name
+                and _lit(value.left.right) and value.left.right.value >= 2
+                and name not in _names(value.right)):
+            return None
+        each = self._each(loop, loop.body)
+        if each is None:
+            return None
+        header, binding = each
+        self._enter(binding)
+        try:
+            return f"pack {value.left.right.value}{header}{suffix}:{self.expr(value.right)}"
+        finally:
+            self.implicit.pop()
+
+    def _fixed_window(self):
+        """One constant position for a cluster of fixed, guarded reads."""
+        if self.numeric or not self.levels:
+            return None
+        pos = POSITIONS[0]
+        tree = ast.Module(body=self.nodes, type_ignores=[])
+        if _names(tree) & {pos, *WINDOWS[pos].values()}:
+            return None
+        offsets = set()
+        for n in _walk_nodes(tree):
+            if isinstance(n, (*LOOPS, ast.While, Reduction)):
+                return None
+            if isinstance(n, ast.Subscript) and n.value.id == "s":
+                if not (_lit(n.slice) and 0 <= n.slice.value <= INT_MAX):
+                    return None
+                offsets.add(n.slice.value)
+        if len(offsets) < 3:
+            return None
+        center = (min(offsets) + max(offsets)) // 2
+        if all(i - center in WINDOWS[pos] for i in offsets):
+            return center
+        return None
+
+    def _bound_window(self, decl, body):
+        """Promote only a new local with repeated accesses at this level."""
+        level = len(self.implicit)
+        if self.numeric or level >= self.levels or not isinstance(decl, ast.Assign):
+            return None
+        pos = POSITIONS[level]
+        if (not isinstance(decl.targets[0], ast.Name) or decl.targets[0].id != pos
+                or self.declared(pos) or pos in _names(decl.value)
+                or isinstance(decl.value, Reduction)):
+            return None
+        # A position is mutable just like a live loop counter. Retain
+        # writes when proving comparison and nonnegative-index views.
+        clause = ForRange(pos, decl.value, None, False, body)
+        each = self._each(clause, body, live=True)
+        if not each:
+            return None
+        uses = 0
+        for node in _walk_nodes(ast.Module(body=body, type_ignores=[])):
+            if isinstance(node, (*LOOPS, Reduction)):
+                return None
+            if not isinstance(node, ast.Subscript):
+                continue
+            if node.value.id == "s" and _neighbor(node.slice, pos):
+                uses += 1
+            elif (node.value.id == "table" and isinstance(node.slice, ast.Name)
+                  and node.slice.id == pos and (pos, "", 0) in self.places):
+                uses += 1
+        if uses >= 2:
+            return f"at {pos}={self.expr(decl.value)}:", each[1]
+        return None
+
+    def _loop_head(self, n):
+        # A literal successor is exact even when the range is empty.
+        if (isinstance(n, ForRange) and n.inclusive and n.step == 1
+                and _lit(n.bound) and 0 <= n.bound.value < INT_MAX):
+            n = n._replace(bound=ast.Constant(n.bound.value + 1), inclusive=False)
+        return super()._loop_head(n)
+
+    def _rows(self, ss, top, tail=False):
+        if not top and (rot := _rotation(ss, self.nodes)) is not None:
+            if self.declared(rot.left) and self.declared(rot.right):
+                ss = [*ss[:-3], rot]
+        return super()._rows(ss, top, tail)
+
+    def _position(self, expr):
+        if not isinstance(expr, ast.Name):
+            return None
+        for pos, clause in self.implicit:
+            if not isinstance(clause, ByteFor) and expr.id == pos:
+                return pos
+        return None
+
+    def _byte_alias(self, expr):
+        if self.numeric:
+            return None
+        for pos, clause in reversed(self.implicit):
+            if isinstance(clause, ByteFor):
+                # Here the old binding is the byte, even if it was named i.
+                if isinstance(expr, ast.Name) and expr.id == clause.var:
+                    return WINDOWS[pos][0]
+                continue
+            if (isinstance(clause, IndexedFor) and isinstance(expr, ast.Name)
+                    and expr.id == clause.elem):
+                return WINDOWS[pos][0]
+            if (isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name)
+                    and expr.value.id == "s"):
+                if self.anchor is not None and _lit(expr.slice):
+                    return WINDOWS[pos].get(expr.slice.value - self.anchor)
+                alias = _neighbor(expr.slice, pos)
+                if alias:
+                    return alias
+        return None
+
+    def _nonnegative_index(self, pos):
+        clause = next(c for p, c in self.implicit if p == pos)
+        # A live counter can be changed anywhere in its body, including
+        # before this use. Counted clauses have no such writes.
+        return (isinstance(clause, IndexedFor) or
+                isinstance(clause, ForRange) and _lit(clause.init) and clause.init.value >= 0
+                and not _name_uses(clause.body, pos)[0])
+
+    def _view_key(self, n):
+        if not self.implicit or self.numeric:
+            return None
+        if isinstance(n, ast.Compare) and len(n.ops) == 1:
+            op, rhs = n.ops[0], n.comparators[0]
+            if ((pos := self._position(n.left)) and _lit(rhs, 0)
+                    and isinstance(op, (ast.Eq, ast.Gt, ast.NotEq))):
+                positive = isinstance(op, ast.Gt) and not self._nonnegative_index(pos)
+                return (pos, ">" if positive else "==", 0)
+            left = self._byte_alias(n.left)
+            if left and isinstance(op, (ast.Lt, ast.GtE)) and _lit(rhs) and 0 < rhs.value <= 255:
+                return (left, "<", rhs.value)
+            right = self._byte_alias(rhs)
+            if left and right:
+                for pos, c in self.implicit:
+                    prev, cur = WINDOWS[pos][-1], WINDOWS[pos][0]
+                    if isinstance(op, ast.Gt) and (left, right) == (cur, prev):
+                        return (cur, ">", prev)
+                    # Moving the current read before the preceding read is
+                    # safe only when it cannot trap. The previous byte is
+                    # still checked exactly where the test is reached.
+                    if (isinstance(op, ast.Lt) and (left, right) == (prev, cur)
+                            and isinstance(c, ForRange) and not c.inclusive
+                            and self._nonnegative_index(pos)
+                            and (_is_len_s(c.bound) or isinstance(c.bound, ast.Name)
+                                 and c.bound.id == self.inline_len)):
+                        return (cur, ">", prev)
+        if not (isinstance(n, ast.BinOp) and isinstance(n.op, ast.Sub)
+                and _lit(n.right) and 0 < n.right.value <= 255):
+            return None
+        alias = self._byte_alias(n.left)
+        return (alias, "-", n.right.value) if alias else None
+
+    def _extent_key(self, n):
+        if self.numeric:
+            return None
+        divisor = 1
+        if (isinstance(n, ast.BinOp) and isinstance(n.op, ast.FloorDiv)
+                and _lit(n.right) and n.right.value > 1):
+            divisor, n = n.right.value, n.left
+        if _is_len_s(n) or (isinstance(n, ast.Name) and n.id == self.inline_len):
+            return divisor
+        return None
+
+    def level(self, n):
+        if isinstance(n, ast.BinOp) and n in self.digit_reads:
+            return ATOM
+        if self._extent_key(n) in self.extents:
+            return ATOM
+        key = self._view_key(n)
+        if key not in self.views:
+            return super().level(n)
+        return UNARY if self._negated_view(n, key) else ATOM
+
+    @staticmethod
+    def _negated_view(n, key):
+        return (isinstance(n, ast.Compare) and
+                (isinstance(n.ops[0], (ast.NotEq, ast.GtE)) or
+                 isinstance(n.ops[0], ast.Gt) and key[1] == "=="))
+
+    def _index_key(self, index):
+        """Keep each position distinct from the byte at that position."""
+        alias = self._position(index) or self._byte_alias(index)
+        if alias:
+            return (alias, "", 0)
+        key = self._view_key(index)
+        return key if key and key[1] == "-" else None
+
+    def expr(self, n, signed_head=False):
+        if isinstance(n, ast.BinOp) and n in self.digit_reads:
+            return self.digit_reads[n]
+        if (pair := _divisibility(n)) and n.left not in self.digit_reads:
+            value, divisor = pair
+            return f"{self.expr(divisor)} divides {self.expr(value)}"
+        divisor = self._extent_key(n)
+        if divisor is not None:
+            self.lengths[divisor] += 1
+            if divisor in self.extents:
+                return self.extents[divisor]
+        if isinstance(n, Square):
+            return self.operand(n.value, ATOM, False) + ".square()"
+        if (isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mod)
+                and _lit(n.right) and n.right.value in self.moduli):
+            return self.operand(n.left, self.level(n), False, signed_head) + "%" + self.moduli[n.right.value]
+        if (self.implicit and isinstance(n, ast.Subscript)
+                and isinstance(n.value, ast.Name) and n.value.id == "table"):
+            access = self._index_key(n.slice)
+            if access:
+                self.subscripts.add(access)
+                if access in self.places:
+                    return self.places[access]
+        key = self._view_key(n)
+        if key is not None:
+            self.normalizations.add(key)
+            if key in self.views:
+                if self._negated_view(n, key):
+                    return "!" + self.views[key]
+                return self.views[key]
+        alias = self._byte_alias(n)
+        if alias:
+            self.window.add(alias)
+            return alias
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, ast.Or):
+            members = _membership_pattern(n.values)
+            if members and all(32 <= k < 127 and k not in (34, 92, 123, 125) for k in members):
+                return self.expr(n.values[0].left) + ' in "' + "".join(map(chr, members)) + '"'
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, ast.And) and len(n.values) > 2:
+            # Keep the left-to-right prefix, including its short circuit.
+            pair = n.values[-2:]
+            span = _contains_pattern(pair)
+            if span and isinstance(span[0], ast.Name):
+                joined = ast.BoolOp(op=ast.And(), values=pair)
+                return "&&".join([*(self.operand(v, LEVEL[ast.And], True) for v in n.values[:-2]),
+                                  self.expr(joined)])
+        return super().expr(n, signed_head)
+
+    def _range_suffix(self, c, live):
+        """Spell only bounds admitted by the implicit range grammar."""
+        bound, trim = c.bound, -1
+        if (isinstance(bound, ast.BinOp) and isinstance(bound.op, ast.Sub)
+                and _lit(bound.right) and bound.right.value >= 0):
+            trim = bound.right.value
+            bound = bound.left
+        default = ((isinstance(bound, ast.Name) and bound.id == "n") if self.numeric
+                   else _is_len_s(bound) or isinstance(bound, ast.Name) and bound.id == self.inline_len)
+        literal = _lit(c.init) and c.init.value >= 0
+        if default and literal:
+            # Distinguish an absent trim from subtracting a literal zero.
+            shape = Span(c.init.value, c.inclusive, trim, c.step)
+            text = _span_text(shape)
+            if not text:
+                return ""
+            if live:  # `while by` tests a variable named by.
+                return " " + ("0.. " if text.startswith("by ") else "") + text
+            self.ranges.add((c.var, shape))
+            return " " + self.spans.get((c.var, shape), text)
+        # An explicit upper endpoint replaces the extent. A minus after
+        # the dots always subtracts from that extent, never another name.
+        if not default and (trim >= 0 or not (isinstance(bound, ast.Name)
+                                              or _lit(bound) and bound.value >= 0)):
+            return None
+        start = c.init
+        if not (literal or isinstance(start, ast.Name)
+                or isinstance(start, ast.BinOp) and isinstance(start.left, ast.Name)
+                and isinstance(start.op, (ast.Add, ast.Sub)) and _lit(start.right)
+                and start.right.value >= 0):
+            return None
+        lo = "" if _lit(start, 0) else self.expr(start)
+        hi = ("" if trim < 0 else f"-{trim}") if default else self.expr(bound)
+        if not re.fullmatch(r"(?:\w+(?:[+-]\d+)?)?", lo) or not re.fullmatch(r"-?\w*", hi):
+            return None
+        step = "" if c.step == 1 else f" by {c.step}"
+        return " " + lo + ("..=" if c.inclusive else "..") + hi + step
+
+    def _each(self, c, region, *, live=False):
+        """Return (header suffix, binding mode) only for equivalent loops."""
+        if len(self.implicit) >= self.levels:
+            return None
+        pos = POSITIONS[len(self.implicit)]
+        window = WINDOWS[pos]
+        binding = Iteration(pos, c)
+        tree = ast.Module(body=region, type_ignores=[])
+        names = _names(tree)
+        bindings = set()
+        for node in _walk_nodes(tree):
+            if isinstance(node, LOOPS):
+                bindings.update(_clause_vars(node))
+        if pos in bindings:
+            return None
+        if not self.numeric:
+            aliases = set(window.values())
+            if bindings & aliases or names & (aliases - {window[0]}):
+                return None
+            if isinstance(c, IndexedFor):
+                return ("", binding) if (c.index, c.elem) == (pos, window[0]) else None
+            if isinstance(c, ByteFor):
+                if (c.var not in bindings and not names & ({pos, window[0]} - {c.var})
+                        and not _name_uses(region, c.var)[0]):
+                    return "", binding
+                return None
+            if window[0] in names:
+                return None
+        if not isinstance(c, ForRange) or c.var != pos:
+            return None
+        if live and c.bound is None:  # steps: only the original test controls the scan
+            return " ..", binding
+        suffix = self._range_suffix(c, live)
+        return None if suffix is None else (suffix, binding)
+
+    def _enter(self, binding):
+        self.implicit.append(binding)
+        self.depth = max(self.depth, len(self.implicit))
+
+    def _reduction_text(self, n, projection=None):
+        n = _private_squares(n, self.nodes)
+        head = self._reduction_head(n)
+        if head == n.kind and head.isidentifier() and isinstance(n.tail, (Square, AbsE)):
+            head += ".square" if isinstance(n.tail, Square) else ".abs"
+            n = n._replace(tail=n.tail[0])
+        outer = len(self.implicit)
+        # Only the remaining headers and the final body are in scope.
+        # Original, unmaterialized clause bodies are analysis metadata.
+        headers = [c._replace(body=[]) for c in n.clauses]
+        pair_base = None
+        try:
+            for i, clause in enumerate(n.clauses):
+                region = [*headers[i+1:], n.guard, *n.pre, n.tail, projection]
+                byte_result = i == 0 and n.kind == "find" and isinstance(clause, ByteFor)
+                each = None if byte_result else self._each(clause, region)
+                if each is None:
+                    head += (" for " if i else " ") + self._loop_head(clause)
+                else:
+                    suffix, binding = each
+                    if (i == 0 and isinstance(clause, ForRange)
+                            and (not suffix or suffix.strip() in self.spans.values())):
+                        pair_base = clause
+                    pair = _relative_pair(pair_base, clause) if i == 1 and pair_base else None
+                    head += " " + pair if pair else (" for" if i else "") + suffix
+                    self._enter(binding)
+            if (projection is None and len(n.pre) == 1 and n.guard is None
+                    and outer + len(n.clauses) == len(self.implicit)
+                    and (at := self._bound_window(n.pre[0], [n.tail]))):
+                prefix, binding = at
+                self._enter(binding)
+                return head + ":" + prefix + self.expr(n.tail)
+            if (projection is None and len(n.pre) == 2 and isinstance(n.tail, ast.Name)
+                    and not self.declared(n.tail.id)
+                    and not any(n.tail.id in _clause_vars(c) for c in n.clauses)
+                    and (plan := _step_result([*n.pre, ast.Return(n.tail)], {}))
+                    and len(n.pre[1].body) == 1):
+                if n.guard is not None:
+                    head += " if " + self.expr(n.guard)
+                return head + ":" + self._step_text(n.pre[1], plan)
+            text = self._reduction_tail(n, head)
+            return text if projection is None else text + " -> " + self.expr(projection)
+        finally:
+            del self.implicit[outer:]
+
+    def _implicit_loop(self, keyword, each, body, tail):
+        suffix, binding = each
+        self._enter(binding)
+        self.scopes.append(_clause_vars(binding.clause))
+        try:
+            if len(body) > 1 and (at := self._bound_window(body[0], body[1:])):
+                prefix, inner = at
+                self._enter(inner)
+                self.scopes.append({inner.pos})
+                try:
+                    rows = self._rows(body[1:], False, tail=True)
+                    self.scopes.pop()
+                finally:
+                    self.scopes.pop()
+                    self.implicit.pop()
+                text = prefix + " ".join(rows)
+                block = ":" + text if tail else " {" + text + "}"
+            else:
+                block = self.block(body, loop=True, tail=tail)
+        finally:
+            self.scopes.pop()
+            self.implicit.pop()
+        if not block.startswith((":", " {")):
+            block = ":" + block[1:] if tail else " {" + block[1:] + "}"
+        return keyword + suffix + block
+
+    def _scaled_text(self, clause, live, kind, expr):
+        head = kind + (" while" if live else "")
+        each = self._each(clause, clause.body, live=live)
+        if each:
+            suffix, binding = each
+            head += suffix
+            self._enter(binding)
+        elif live:
+            dots = "..=" if clause.inclusive else ".."
+            head += f" {clause.var}={self.expr(clause.init)}{dots}{self.expr(clause.bound)}"
+            if clause.step != 1:
+                head += f" by {clause.step}"
+        else:
+            head += " " + self._loop_head(clause)
+        try:
+            rem = isinstance(expr.op, ast.Mod)
+            op = " mod " if rem else " over "
+            rhs = expr.right
+            divisor = (self.moduli[rhs.value] if rem and _lit(rhs) and rhs.value in self.moduli
+                       else self.expr(rhs))
+            return head + op + divisor + ":" + self.expr(expr.left.right)
+        finally:
+            if each:
+                self.implicit.pop()
+
+    def _progress_text(self, n, tail):
+        decl, name, step, body = self.progress[id(n)]
+        cond = n.test
+        header = f"while {name}={self.expr(decl.value)}"
+        if (isinstance(cond, ast.Compare) and isinstance(cond.left, ast.Name)
+                and cond.left.id == name and isinstance(cond.ops[0], (ast.Lt, ast.LtE))):
+            inclusive = isinstance(cond.ops[0], ast.LtE)
+            bound = cond.comparators[0]
+            clause = ForRange(name, decl.value, bound, inclusive, body, step)
+            if (each := self._each(clause, body, live=True)) is not None:
+                return self._implicit_loop("while", each, body, tail)
+            header += ("..=" if inclusive else "..") + self.expr(bound)
+        else:
+            header += ", " + self.expr(cond)
+        if step != 1:
+            header += f" by {step}"
+        self.scopes.append({name})
+        try:
+            block = self.block(body, loop=True, tail=tail)
+        finally:
+            self.scopes.pop()
+        if block.startswith((" by=", " by+", " by-", " by*", " by/", " by%", " by ")):
+            block = " {" + block[1:] + "}"
+        return header + block
+
+    def _step_text(self, loop, plan):
+        decl, name = plan
+        seed = "" if _lit(decl.value, 0) else f"({self.expr(decl.value)})"
+        header = "steps" + seed + (f" {name}" if name else "")
+        outer = len(self.implicit)
+        if (not self.numeric and name and outer < self.levels and name == POSITIONS[outer]
+                and any(isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Name)
+                        and n.slice.id == name for n in _walk_nodes(loop))):
+            # Retain any writes before the final step: they can invalidate
+            # the nonnegative-index proof used by comparison views.
+            clause = ForRange(name, decl.value, None, False, loop.body[:-1])
+            if each := self._each(clause, [loop], live=True):
+                self._enter(each[1])
+                header = "steps" + seed + each[0]
+        self.scopes.append({name} if name else set())
+        try:
+            header += " while " + self.expr(loop.test)
+            if len(loop.body) == 1:
+                return header
+            rows = self._rows(loop.body[:-1], False, tail=True)
+            self.scopes.pop()
+            return header + ":" + " ".join(rows)
+        finally:
+            self.scopes.pop()
+            del self.implicit[outer:]
+
+    def _digit_text(self, operation, source):
+        self.digit_uses.add(source)
+        return operation if source == self.digit_source else f"{operation} of {source}"
+
+    def _arithmetic_chain(self, n):
+        target = n.targets[0]
+        value = n.value
+        scalar = isinstance(target, ast.Name) and self.declared(target.id)
+        cell = (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                and target.value.id == "table" and _is_atom(target.slice))
+        if not ((scalar or cell) and isinstance(value, ast.BinOp)
+                and isinstance(value.op, (ast.Mod, ast.FloorDiv))):
+            return None
+        steps = []
+        while isinstance(value, ast.BinOp):
+            if not isinstance(value.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod)):
+                return None
+            steps.append((value.op, value.right))
+            value = value.left
+        if len(steps) < 2 or type(value) is not type(target) or not _same_ast(value, target):
+            return None
+        parts = [self.expr(target)]
+        for op, operand in reversed(steps):
+            if isinstance(op, ast.Mod) and _lit(operand) and operand.value in self.moduli:
+                text = self.moduli[operand.value]
+            else:
+                text = self.expr(operand)
+                if isinstance(operand, Reduction):
+                    text = f"({text})"
+            parts.append((" " if len(parts) > 1 else "") + OPS[type(op)] + "=" + text)
+        return "".join(parts)
+
+    @staticmethod
+    def _flag(predicate):
+        if re.match(r"[(\[-]|(?:and|or|to)\b", predicate):
+            return predicate + "?1:0"
+        return "flag " + predicate
+
+    def stmt(self, n, tail):
+        if self.division_result:
+            if n is self.nodes[-1]:
+                return None
+            if n is self.nodes[-2]:
+                return self._digit_text(*self.division_result[1:])
+        if self.search:
+            count, kind, direction, bound, test, guard = self.search
+            if n is self.nodes[-count]:
+                decl = self.nodes[-3]
+                name = decl.targets[0].id
+                prefix = "" if guard is None else self.operand(guard, LEVEL[ast.And], False) + "&&"
+                if kind == "find":
+                    miss = self.expr(self.nodes[-1].value)
+                    if miss != "-1":
+                        kind += f"({miss})"
+                binding = f"inout {name}" if name in self.scopes[0] else f"{name}={self.expr(decl.value)}"
+                head = f"{kind} {binding} {direction} {self.expr(bound)}"
+                text = prefix + head + ":" + self.expr(test)
+                return text if kind.startswith("find") else self._flag(text)
+            if any(n is st for st in self.nodes[-count+1:]):
+                return None
+        if self.projected:
+            if n is self.nodes[-2]:
+                return self._reduction_text(*self.projected)
+            if n is self.nodes[-1]:
+                return None
+        if self.step_result:
+            if n is self.nodes[-1]:
+                return None
+            if n is self.nodes[-2]:
+                return self._step_text(n, self.step_result)
+        if (tail and isinstance(n, ast.Return) and isinstance(n.value, Tern)
+                and _lit(n.value.then, 1) and _lit(n.value.els, 0)):
+            cond = n.value.test
+            if isinstance(cond, ast.BoolOp) and isinstance(cond.values[-1], Reduction):
+                prefix = [self.operand(v, self.level(cond), True) for v in cond.values[:-1]]
+                return self._flag(OPS[type(cond.op)].join([*prefix, self.expr(cond.values[-1])]))
+            return self._flag(self.expr(cond))
+        if id(n) in self.progress:
+            return self._progress_text(n, tail)
+        if (isinstance(n, ast.While) and not n.orelse and len(n.body) == 1
+                and (pair := _divisibility(n.test)) and n.test.left not in self.digit_reads):
+            value, divisor = pair
+            step = n.body[0]
+            if (isinstance(step, ast.AugAssign) and isinstance(step.op, ast.FloorDiv)
+                    and isinstance(step.target, ast.Name) and step.target.id == value.id
+                    and _same_ast(step.value, divisor)):
+                return f"while {self.expr(value)}/={self.expr(divisor)} exactly"
+        if (tail and self.named_ret == "v" and len(self.nodes) >= 2 and n is self.nodes[-2]
+                and (id(n) in self.digits or isinstance(n, ast.While))
+                and any(st.targets[0].id == "v" and _lit(st.value, 0) for st in self.omit)
+                and _name_uses(self.nodes[:-2], "v") == (1, 0)):
+            plan = self.digits.get(id(n))
+            result = _digit_result(n, plan) if plan else _quotient_sum(n)
+            if result:
+                return self._digit_text(*result)
+        if id(n) in self.digits:
+            stem, width, source, reads = self.digits[id(n)]
+            tree = ast.Module(body=self.nodes, type_ignores=[])
+            names = _names(tree)
+            for loop in _walk_nodes(tree):
+                if isinstance(loop, LOOPS):
+                    names.update(_clause_vars(loop))
+            digit = stem
+            suffix = 1
+            while digit in names or self.declared(digit):
+                suffix += 1
+                digit = f"{stem}{suffix}"
+            clause = f"{stem}s{width} {digit}={source}"
+            body = n.body[:-1]
+            self.digit_reads = dict.fromkeys(reads, digit)
+            try:
+                block = self.block(body, loop=True, tail=tail)
+                if block.startswith((":", " {")):
+                    self.digit_uses.add(source)
+                    if source == self.digit_source:
+                        clause = f"{stem}s{width} {digit}"
+                return "for " + clause + block
+            finally:
+                self.digit_reads = {}
+        if isinstance(n, Rotation):
+            return f"{n.left}, {n.right}={n.right}, {self.expr(n.value)}"
+        if (isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Mod)
+                and _lit(n.value) and n.value.value in self.moduli):
+            return self.expr(n.target) + "%=" + self.moduli[n.value.value]
+        if isinstance(n, ast.Assign) and n in self.omit:
+            return None
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and (chain := self._arithmetic_chain(n)):
+            return chain
+        if isinstance(n, LOOPS) and (each := self._each(n, n.body)) is not None:
+            return self._implicit_loop("for", each, n.body, tail)
+        # Only statements qualify. A find expression can return the binding
+        # even when its predicate never refers to it.
+        if isinstance(n, ForRange) and _name_uses(n.body, n.var) == (0, 0):
+            n = n._replace(var="_")
+        return super().stmt(n, tail)
+
+
+def dispatch(entries, numeric, moduli=None):
+    """Group sorted (manifest index, arm) pairs into exact contiguous runs."""
+    if (not entries or any(arm.numeric != numeric for _, arm in entries)
+            or any(a >= b for (a, _), (b, _) in zip(entries, entries[1:]))):
+        raise ValueError("expected increasing keys with the same input type")
+    sig = "run_num(selector, n)" if numeric else "run_txt(selector, s: ArgView)"
+    shared = _common_locals([arm for _, arm in entries])
+    rows = [f"dispatch {sig} -> v {{"]
+    zero = []
+    for name, init in shared.items():
+        if init.startswith(" ="):
+            rows.append("  var " + name + init)
+        elif name != "v":
+            zero.append(name + init)
+    if zero:
+        rows.append("  var " + ", ".join(zero))
+    views, spans, places, extents, levels = _shared_iteration(entries, shared)
+    digit_source = None
+    if numeric:
+        # Count only eligible uses in the preceding rendering pass.
+        available = {"n"} | (shared.keys() - {"v", "table"})
+        uses = collections.Counter()
+        for _, arm in entries:
+            uses.update(sorted(arm.digit_uses & available))
+        for name, count in uses.most_common(1):
+            if count >= 3:
+                digit_source = name
+                rows.append(f"  digits of {name}")
+    for divisor, name in extents.items():
+        rows.append(f"  view {name} = #s" + ("" if divisor == 1 else f" / {divisor}"))
+    rendered = {i: arm.arm(shared, views, spans, places, moduli, extents, levels, digit_source)
+                for i, arm in entries}
+    used = {key[0] for key in (*views, *places)}
+    used.update(right for _, _, right in views if isinstance(right, str))
+    for _, arm in entries:
+        used.update(arm.window)
+    for pos in POSITIONS[:levels]:
+        window = WINDOWS[pos]
+        names = {pos, *window.values()}
+        if numeric:
+            rows.append(f"  each {pos} = n")
+        else:
+            used.add(window[0])
+            radius = max(abs(i) for i, name in window.items() if name in used)
+            slots = [window[i] if window[i] in used else "_" for i in range(-radius, radius + 1)]
+            pattern = "[" + ", ".join(slots) + "]" if radius else window[0]
+            rows.append(f"  each {pos}, {pattern} = s")
+        for (left, op, right), name in views.items():
+            if left in names:
+                rows.append(f"  view {name} = {left} {op} {right}")
+        for key, name in places.items():
+            if key[0] in names:
+                rows.append(f"  view {name} = table[{views.get(key, key[0])}]")
+        for (owner, shape), name in spans.items():
+            if owner == pos:
+                rows.append(f"  span {name} = " + _span_text(shape, "n" if numeric else "#s"))
+    kernels = {}
+    for _, run in itertools.groupby(enumerate(entries), key=lambda p: p[1][0] - p[0]):
+        group = [pair for _, pair in run]
+        ranged = len(group) > 1
+        if ranged:
+            rows.append(f"  {group[0][0]}..={group[-1][0]} {{")
+        for index, _ in group:
+            line = rendered[index]
+            kernels[index] = line if ranged else f"{index} {line}"
+            rows.append(("    " if ranged else "  ") + kernels[index])
+        if ranged:
+            rows.append("  }")
+    return "\n".join([*rows, "  _ 0", "}"]), kernels
+
+
+# --- Catalogue interface and argv driver ---
 
 HEAD = """module suite
 
@@ -2907,51 +4650,50 @@ use std.env (arg_count, arg_view, ArgView)
 use std.io (StackBufWriter)"""
 
 
+def _suite():
+    groups = {True: [], False: []}
+    for i, task in enumerate(TASKS):
+        arm = DispatchArm(task, rewrite_tree(body(task), task))
+        groups[arm.numeric].append((i, arm))
+    moduli = _moduli(arm for group in groups.values() for _, arm in group)
+    numbers, num = dispatch(groups[True], True, moduli)
+    texts, txt = dispatch(groups[False], False, moduli)
+    lines = num | txt
+    return [*_constants(moduli), numbers, texts], {task: lines[i] for i, task in enumerate(TASKS)}
+
+
 def kernels():
-    return {
-        task: render_kernel(task, body(task), i)
-        for i, task in enumerate(TASKS)
-    }
-
-
-def _dispatch(name, sig, indices, arg):
-    arms = " ".join([f"{i} {{q{i}({arg})}}" for i in indices] + ["_ {0}"])
-    return f"{name}({sig}) = match k {{{arms}}}"
+    return _suite()[1]
 
 
 def driver():
     numeric = [i for i, t in enumerate(TASKS) if t in NUMERIC]
-    text = [i for i, t in enumerate(TASKS) if t not in NUMERIC]
-    return f"""{_dispatch("run_num", "k: Int, n: Int", numeric, "n")}
-
-{_dispatch("run_txt", "k: Int, s: ArgView", text, "s")}
-
-fn main() io fails IoError -> Unit {{
+    return f"""fn main() io fails IoError -> Unit {{
   let selector = arg_view(1usize) else {{ return }}
   let k = selector.parse_int().unwrap_or(-1)
   if k < 0 || k >= {len(TASKS)} {{ return }}
   var output = StackBufWriter.new(1)
-  match k {{
-    {" | ".join(map(str, numeric))} {{
-      for i in 2usize..arg_count() {{
-        let a = arg_view(i) else {{ return }}
-        let vn = a.parse_int().unwrap_or(0)
-        output.write_int_line(run_num(k, vn))?
-      }}
+  let number = match k {{
+    {" | ".join(map(str, numeric))} {{ true }}
+    _ {{ false }}
+  }}
+  for i in 2usize..arg_count() {{
+    let a = arg_view(i) else {{ return }}
+    let value = if number {{
+      let vn = a.parse_int().unwrap_or(0)
+      run_num(k, vn)
+    }} else {{
+      run_txt(k, a)
     }}
-    _ {{
-      for i in 2usize..arg_count() {{
-        let a = arg_view(i) else {{ return }}
-        output.write_int_line(run_txt(k, a))?
-      }}
-    }}
+    output.write_int_line(value)?
   }}
   output.flush()?
 }}"""
 
 
 def files():
-    return {"suite.swt": "\n\n".join([HEAD, *kernels().values(), driver()]) + "\n"}
+    declarations, _ = _suite()
+    return {"suite.swt": "\n\n".join([HEAD, *declarations, driver()]) + "\n"}
 
 
 def build(folder, tools):

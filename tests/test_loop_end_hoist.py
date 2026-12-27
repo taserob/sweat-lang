@@ -121,6 +121,32 @@ fn main() io {
 }
 """
 
+
+def pressure_src():
+    # Keep enough live, frequently updated locals to spill the wildcard's
+    # countdown. The receiver header must survive both full and partial loops.
+    names = [f"x{i}" for i in range(20)]
+    declarations = "\n  ".join(f"var {x} = {i + 1}" for i, x in enumerate(names))
+    steps = "\n    ".join(f"{x} += {names[i-1]} % {i+3}" for i, x in enumerate(names))
+    return f"""module endhoist_pressure
+use std.env (ArgView, arg_view)
+use std.io (println)
+@inline(never)
+fn pressure(s: ArgView, stop: Int) -> Int {{
+  {declarations}
+  for _ in s.size {{
+    {steps}
+    if x0 > stop {{ break }}
+  }}
+  ({' + '.join(names)}) * 1000 + s.size
+}}
+fn main() io {{
+  let s = arg_view(1usize) else {{ return }}
+  println("{{pressure(s, 9999)}} {{pressure(s, 3)}}")
+}}
+"""
+
+
 FRESH_SRC = """module endhoist_fresh
 use std.io (println)
 @inline(never)
@@ -137,6 +163,44 @@ fn countdown(n: Int) -> Int {
 }
 fn main() io {
   println("a={sumto(100)} b={sumto(-1)} c={sumto(0)} d={countdown(10)} e={countdown(1)} f={countdown(0)}")
+}
+"""
+
+FIXED_SRC = """module endhoist_fixed
+use std.io (println)
+use std.env (ArgView, arg_view)
+@inline(never)
+fn fixed(x: Int) -> Int {
+  var v
+  for _ in 0..17 { v = v * 2 + x % 2; x /= 2 }
+  v
+}
+@inline(never)
+fn visits(s: ArgView) -> Int {
+  var v
+  for _ in 0usize..3usize {
+    for i in #s {
+      if s[i] == 97 { continue }
+      if s[i] == 98 { break }
+      v += s[i]
+    }
+  }
+  v + #s
+}
+fn main() io {
+  let s = arg_view(1usize) else { return }
+  var items = List[Int]()
+  for _ in 13 { items.push(3) }
+  let copy = items
+  for _ in 5 { items[0usize] += 2 }
+  assert items.len() == 13usize && items[0usize] == 13 && copy[0usize] == 3
+  var t
+  for _ in 0 { t++ }
+  for _ in -2 { t++ }
+  for _ in 1..=1 { t++ }
+  for _ in 0..9 by 2 { t++ }
+  assert t == 6
+  println("{fixed(-59)} {fixed(1457)} {visits(s)}")
 }
 """
 
@@ -296,6 +360,18 @@ def main():
         if rel and is_x64:
             expect_hoisted(rel, "poly", "argv poly")
             expect_hoisted(rel, "adler", "argv adler")
+
+        differential(compiler, td, "pressure", pressure_src(), [[""], ["x"], ["abcd"], ["t" * 64]])
+
+        rel = differential(compiler, td, "fixed", FIXED_SRC, [[""], ["aaab"], ["xcdefb"], ["z" * 300]])
+        if rel and is_x64:
+            body = disasm_symbol(rel, "5fixed_")
+            check(re.search(r"\bmov\s+\$0x11,%\w+", body) and re.search(r"\bdec\s+%r\w+", body)
+                  and "(%rbp)" not in body and not re.search(r"\b(test|cmp)\s", body),
+                  "fixed: positive countdown needs no frame slots or entry test", body)
+            body = disasm_symbol(rel, "6visits_")
+            check("(%rdi," in body and "%rsi" in body and not re.search(r"\bpush\s+%r(si|di)\b", body),
+                  "fixed: nested scan retains the view in its argument registers", body)
 
         rel = differential(compiler, td, "fresh", FRESH_SRC, [[]])
         if rel and is_x64:

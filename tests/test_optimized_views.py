@@ -1172,6 +1172,11 @@ def check_instrumentation(compiler, work):
     src = write_source(work, "instrumented.swt", SOURCE.partition("fn main() io {")[0] + '''
 test "instrumented views" {
   let s = arg_view(0usize) else { panic("missing argv[0]") }
+  let out_of_bounds = USize.max
+  let fallback = arg_view(out_of_bounds) else s
+  assert fallback.len() == s.len()
+  assert "a-09223372036854775808!".parse_int_range(1usize, 22usize).unwrap_or(0) == Int.min
+  assert "9223372036854775808".parse_int().is_none()
   var i = 0
   var seen = 0
   var high = 0usize

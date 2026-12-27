@@ -315,11 +315,11 @@ REGRESSION_TESTS = a64_hfa_abi a64_syscall agent_diag_tools alloc_sites allocati
                    compact_links compress_rattle contextual_inference core_helpers dependency_reuse descriptor_files \
                    disjoint_mut dual_sig65 durable_files dyn_borrows enum_set evidence fiber_intrinsics fibers fixed_decimal fixed_deque fixed_list fixed_stack fmt_multipath fmt_short_eq fresh_results \
                    gap13_e0200_continuation gap13_expr_atoms gap22_contextual_names \
-                   gap22_let_else_fields gap26_as_cast_diag gif_encode guarded_index hex_escapes http3_qpack http3_streams if_chain_depth \
+                   gap22_let_else_fields gap26_as_cast_diag gif_encode guarded_index hex_escapes hot_cold_layout http3_qpack http3_streams if_chain_depth \
                    for_prefix_syntax link_receipts list_bulk_opts local_accounts loop_indep masked_simd math_special mldsa65 mldsa65_owner mtls_client mtls_p256_openssl mtls_quic_live par_for par_simd_cross \
                    native_permissions nested_temp_view opt_verify osc_and_gate parallel_map pdf_alpha pgo_twopass process_caps process_launch \
                    pool_move_only property qpack qpack_receiver qpack_sender qualified_names query_impact range_safety regex_captures \
-                   register_option relay_transport replay_report scoped_scratch simulation_services stack_depth staged_calls std_kms_typed storage_replay \
+                   register_option relay_transport release_api replay_report scoped_scratch simulation_services stack_depth staged_calls std_kms_typed storage_replay \
                    sweat_ui_clipboard sweat_ui_desktop sweat_ui_render thread_stacks tuple_fields ui_accessibility ui_atspi ui_ax_native ui_cache ui_controls ui_inspect ui_layout ui_layout_cache \
                    ui_buttons ui_damage ui_file_dialog ui_frame_cost ui_native_ci ui_native_window ui_platform_a11y ui_router ui_runner ui_semantics ui_settings ui_settings_atspi ui_settings_clipboard ui_terminal ui_text ui_uia_native ui_uia_windows_smoke \
                    ui_shortcuts ui_studio ui_wayland_wire ui_windows ui_windows_ime \
@@ -345,6 +345,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 	python3 tests/run_selfhost_tests.py --compiler ./$(STAGE2)
 	python3 tests/test_lang_core.py --compiler ./$(STAGE2)
 	python3 tests/test_short_functions.py --compiler ./$(STAGE2)
+	python3 tests/test_dispatch_declarations.py --compiler ./$(STAGE2)
 	python3 tests/test_reductions.py --compiler ./$(STAGE2)
 	python3 tests/test_strided_ranges.py --compiler ./$(STAGE2)
 	python3 tests/test_integer_membership.py --compiler ./$(STAGE2)
@@ -374,6 +375,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 	python3 tests/test_realtime.py --compiler ./$(STAGE2)
 	python3 tests/test_opt_regalloc.py --compiler ./$(STAGE2)
 	python3 tests/test_loop_end_hoist.py --compiler ./$(STAGE2)
+	python3 tests/test_range_loops_opt.py --compiler ./$(STAGE2)
 	python3 tests/test_frame_lifetime.py --compiler ./$(STAGE2)
 	python3 tests/test_index_codegen.py --compiler ./$(STAGE2)
 	python3 tests/test_index_methods.py --compiler ./$(STAGE2)
@@ -434,7 +436,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.2.7
+RELEASE_BASE = sweat-1.2.8
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256

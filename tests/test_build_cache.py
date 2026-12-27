@@ -92,9 +92,55 @@ def check_batch_storage(compiler, root):
     assert many - first < 24 * 19 * len(padding), (first, many)
 
 
+def check_checkout_reuse(compiler, root):
+    """Two checkouts can share a trusted cache when source names agree."""
+    cache = root / "shared-cache"
+    a, b = root / "first", root / "second"
+    for tree in (a, b):
+        tree.mkdir()
+        (tree / "sample.swt").write_text(FEATURE)
+
+    def run(tree, command, absolute=False):
+        src = tree / "sample.swt" if absolute else "sample.swt"
+        out = tree / "program"
+        out.unlink(missing_ok=True)
+        args = ["--release", "--strip", "-o", out] if command == "build" else []
+        raw = subprocess.check_output(
+            [compiler, command, src, "--incremental", "--cache-dir", cache,
+             "--timings", "--json", *args], cwd=tree, timeout=15)
+        phases = list(json.loads(raw)["phases_ns"])
+        if command == "build":
+            assert out.is_file()
+        return phases[-1]
+
+    for command, final, hit in (("build", "codegen", "raw_cache_hit"),
+                                ("check", "analysis", "check_cache_hit")):
+        assert run(a, command) == final
+        assert run(b, command) == hit
+        if command == "build":
+            assert (a / "program").read_bytes() == (b / "program").read_bytes()
+        (b / "sample.swt").write_text(FEATURE.replace(" = 1\n", " = 2\n"))
+        assert run(b, command) == final
+        if command == "build":
+            assert subprocess.check_output([b / "program"], cwd=b, timeout=5).strip() == b"2"
+            assert run(a, command) == hit
+            assert subprocess.check_output([a / "program"], cwd=a, timeout=5).strip() == b"1"
+        (b / "sample.swt").write_text(FEATURE)
+
+    # Panic paths must name the actual checkout when given an absolute path.
+    for tree in (a, b):
+        src = tree / "sample.swt"
+        src.write_text("fn main() { assert false }\n")
+        assert run(tree, "build", absolute=True) == "codegen"
+        assert run(tree, "build", absolute=True) == "raw_cache_hit"
+        p = subprocess.run([tree / "program"], cwd=tree, capture_output=True, text=True, timeout=5)
+        assert p.returncode == 101 and f"{src}:1" in p.stderr, p
+
+
 def check(compiler, root):
     check_compiler_replacement(compiler, root)
     check_batch_storage(compiler, root)
+    check_checkout_reuse(compiler, root)
     source = root / "sample.swt"
     out = root / "out"
     cache = root / "cache"

@@ -26,7 +26,8 @@ use sweatc.ast (PMODE_OWNED, PMODE_REF, PMODE_INOUT, NK_EX_INT, NK_EX_FIELD,
   ast_for_sources, ast_add_file, ast_add, ast_get, ast_set, ast_kind, node_empty, ast_clone_node,
   ast_make_list, ast_list_len, ast_list_item, ast_node_span, ast_set_field_span, ast_field_span)
 use sweatc.types (sym_empty, sym_pmode_flags, sym_pmode, sym_const_state, SF_MUTATED, SF_ADDR_TAKEN)
-use sweatc.x64 (CC_NE, x64_new, x64_new_label, x64_bind_label, x64_nop, x64_jcc, x64_jmp, x64_relax_function,
+use sweatc.elf (elf_pie_layout_demand, elf_seg_vaddr_of)
+use sweatc.x64 (CC_NE, x64_new, x64_new_label, x64_bind_label, x64_nop, x64_jcc, x64_jmp, x64_relax_function, x64_loop_pad,
   x64_jtbl_dispatch, x64_begin_jtbl, x64_emit_jtbl_entry)
 use sweatc.lexer (Tok, TokList, toklist_push, toklist_kind, toklist_sym, toklist_span, toklist_get,
   toklist_set_span, toklist_payload, lex_file,
@@ -41,6 +42,21 @@ use sweatc.lexer (Tok, TokList, toklist_push, toklist_kind, toklist_sym, toklist
 // selection and register allocation in a particular source-level example.
 fn branch_limits(inout a: Arena) unsafe {
   let mark = a.pos
+  // An origin mask is reusable across moves, including a fetch-block
+  // boundary. A truncated displacement would not reach the desired origin.
+  var probe = x64_new(inout a)
+  assert x64_loop_pad(probe, 29usize, 1u32) == 0usize
+  probe.code_base_mod32 = 16usize
+  for start in 0usize..32usize {
+    for n in 0usize..32usize {
+      let origin = (start + 16usize + n) & 31usize
+      let mask = 1u32 << to_u32(origin)
+      let want = if n <= 7usize { n } else { 0usize }
+      assert x64_loop_pad(probe, start, mask) == want
+      assert x64_loop_pad(probe, start, 0u32) == 0usize
+    }
+  }
+  a.pos = mark
   for n in [126usize, 127usize, 128usize] {
     for forward in [true, false] {
       var x = x64_new(inout a)
@@ -107,6 +123,47 @@ fn table_limits(inout a: Arena) unsafe {
       a.pos = mark
     }
   }
+}
+
+// With seven headers the first cut is 64 bytes earlier than with six.
+// Moving one whole function onto each preceding page makes an exact fit.
+fn island_limits(inout a: Arena) unsafe {
+  let mark = a.pos
+  for page in [4096usize, 16384usize] {
+    var ends = u32vec_new(inout a, 7usize)
+    for i in 1usize..4usize {
+      u32vec_push(inout a, inout ends, to_u32(i * page - 464usize))
+      u32vec_push(inout a, inout ends, to_u32(i * page - 400usize))
+    }
+    let cold = 3usize * page + 2000usize
+    u32vec_push(inout a, inout ends, to_u32(cold))
+    for excess in [0usize, 1usize] {
+      let len = 4usize * page - 400usize + excess
+      let l = elf_pie_layout_demand(len, 512usize, 0usize, true, true, page / 2usize, cold, ends.ptr, ends.len, page)
+      assert l.phnum == to_u32(6usize + excess)
+      assert l.seg_cnt == 4usize + excess && l.seg_cold_idx == 4usize
+      assert l.separate_ro && l.seg_src[l.seg_cnt] == len
+      assert l.text_off == 400usize + 64usize * excess
+      assert l.cold_split == cold * excess
+      for i in 0usize..4usize {
+        let lo = l.seg_src[i]
+        assert l.seg_src[i + 1usize] == (if i == 3usize && excess == 1usize { cold } else { (i + 1usize) * page - l.text_off })
+        let size = l.seg_src[i + 1usize] - lo
+        let start = elf_seg_vaddr_of(l, lo)
+        assert (start & 31usize) == ((l.text_off + lo) & 31usize)
+        assert start % page == l.seg_foff[i] % page
+        assert start % page + size <= page
+        assert elf_seg_vaddr_of(l, lo + size - 1usize) == start + size - 1usize
+        if i > 0usize { assert start == i * 2usize * page }
+      }
+      if page == 16384usize {
+        assert l.rodata_off % page == 0usize && l.cold_off % page == 0usize
+      }
+      let rw = elf_pie_layout_demand(len, 512usize, 8usize, true, true, page / 2usize, cold, ends.ptr, ends.len, page)
+      assert rw.seg_cnt == 0usize && rw.bss_delta != 0usize
+    }
+  }
+  a.pos = mark
 }
 
 fn node_storage(inout a: Arena) unsafe {
@@ -342,6 +399,7 @@ fn main() io {
     node_storage(inout a)
     branch_limits(inout a)
     table_limits(inout a)
+    island_limits(inout a)
     // Overlap two dirty ranges, an alignment gap and untouched pages.
     let p = arena_alloc(inout a, 5usize)
     let q = arena_alloc(inout a, 8193usize)

@@ -205,7 +205,11 @@ def test_multi_dispatcher_layout_and_parity(compiler, work):
 
     rows = nm_symbols(exe_rel)
     start_a, _, _ = find_symbol(rows, "_start")
-    wfd_a, _, _ = find_symbol(rows, "_SW_write_fd")
+    wfd_a, wfd_sz, _ = find_symbol(rows, "_SW_write_fd")
+    _, line_sz, _ = find_symbol(rows, "_SW_println_fd")
+    # The short forward exits and retry branches stay inside the write
+    # stub; the diagnostic writer appends LF at the retained byte count.
+    assert wfd_sz <= 32 and line_sz <= 56, (wfd_sz, line_sz)
     main_a, main_sz, _ = find_symbol(rows, "9multi_cli4main")
     dnum_a, dnum_sz, _ = find_symbol(rows, "12dispatch_num")
     dtxt_a, dtxt_sz, _ = find_symbol(rows, "12dispatch_txt")
@@ -214,6 +218,7 @@ def test_multi_dispatcher_layout_and_parity(compiler, work):
     flush_a, flush_sz, _ = find_symbol(rows, "3std2io5flush")
     try_dec_a, try_dec_sz, _ = find_symbol(rows, "3std2io11try_decimal")
     w_all_a, w_all_sz, _ = find_symbol(rows, "3std2io15io_write_all_fd")
+    assert 0 < w_all_sz <= 80, f"resumable write loop should fit in caller-saved registers: {w_all_sz} B"
     cold_a, _, _ = find_symbol(rows, "18cold_error_handler")
     cold_help_a, _, _ = find_symbol(rows, "16cold_only_helper")
     fb_a, _, _ = find_symbol(rows, "22write_decimal_fallback")
@@ -321,6 +326,58 @@ def test_multi_dispatcher_layout_and_parity(compiler, work):
     )
 
 
+def cross_module_traps(compiler, work):
+    # Both modules export the same cold function name. After packing the
+    # code, each failure must retain its own file, line and caller frame.
+    pkg = work / "traps"
+    src = pkg / "src"
+    src.mkdir(parents=True)
+    (pkg / "sweat.json").write_text('{"name":"traps"}\n')
+    (src / "bounds.swt").write_text("""module traps.bounds
+@cold
+@inline(never)
+pub fn inspect(i: USize) -> Int {
+  let a: [Int; 1] = [7]
+  a[i]
+}
+""")
+    (src / "math.swt").write_text("""module traps.math
+@cold
+@inline(never)
+pub fn inspect(i: USize) -> Int {
+  let d = std.rt.to_int(i)
+  let n = d - 2
+  9 / n
+}
+""")
+    (src / "main.swt").write_text("""module traps.main
+use traps.bounds
+use traps.math
+fn main() io {
+  let n = std.env.arg_count()
+  if n == 1usize { assert bounds.inspect(n) > 0 }
+  else { assert math.inspect(n) > 0 }
+}
+""")
+    targets = [("x86_64-linux", [])]
+    if os.path.exists(QEMU_A64):
+        targets.append(("aarch64-linux", [QEMU_A64]))
+    for target, runner in targets:
+        for flags in (["--no-opt"], ["--release", "--strip", "--verify-codegen"]):
+            exe = work / f"traps-{target}"
+            build(compiler, pkg, exe, ["--target", target, *flags])
+            for args, reason, file, line in (
+                ([], "index out of bounds", "bounds.swt", 6),
+                (["math"], "division by zero", "math.swt", 7),
+            ):
+                result = run([*runner, exe, *args])
+                at = f"{src / file}:{line}"
+                assert result.returncode == 101 and f"panic: {reason} at {at} in inspect" in result.stderr, result
+                assert f"#0 inspect ({at})" in result.stderr and f"#1 main ({src / 'main.swt'}:" in result.stderr, result
+            assert run([*runner, exe, "safe", "case"]).returncode == 0
+    print("  [PASS] cross-module cold trap records and caller frames")
+
+
 def check_hello_binary(path, expected_size, expected_arch):
     _, _, phdrs, actual_size = parse_elf64(path)
     assert actual_size == expected_size, (
@@ -365,9 +422,10 @@ def main():
         return 2
     with tempfile.TemporaryDirectory(prefix="sweat-hot-cold-layout-") as td:
         work = Path(td)
+        cross_module_traps(compiler, work)
         test_multi_dispatcher_layout_and_parity(compiler, work)
         test_hello_size_invariants(compiler, work)
-    print("HOT_COLD_LAYOUT SUMMARY: 2 passed, 0 failed")
+    print("HOT_COLD_LAYOUT SUMMARY: 3 passed, 0 failed")
     return 0
 
 

@@ -70,6 +70,50 @@ fn lazy() {
   pending()
 }
 
+// A one-parameter wrapper over a fixed frame home can load all six
+// argument registers directly. Repeat a field and mix in full-width
+// literal bits. A late non-field operand must abandon the entire plan.
+struct Record { a: Int, b: Int, c: Int }
+@inline(never)
+fn pick(x: Int, flag: U64, y: Int, z: Int, zero: Int, again: Int) -> Option[Int] {
+  assert flag == U64.max && x == again && zero == 0
+  if y < 0 { return Option.none }
+  Option.some(100*x + 10*y + z)
+}
+@inline(always)
+fn fields(ref r: Record) -> Option[Int] {
+  pick(r.c, 18446744073709551615u64, r.a, r.b, 0, r.c)
+}
+@inline(never)
+fn local_record(a: Int) -> Int {
+  let r = Record(a: a, b: 2, c: 3)
+  fields(r).unwrap_or(-7)
+}
+@inline(never)
+fn forwarded_record(ref r: Record) -> Int { fields(r) else -9 }
+@inline(never)
+fn observe(x: Int) -> Int { events += 1; x }
+@inline(always)
+fn late(ref r: Record) -> Option[Int] {
+  pick(r.c, 18446744073709551615u64, r.a, r.b, 0, observe(r.c))
+}
+@inline(never)
+fn make_record() -> Record { events += 10; Record(a: 1, b: 2, c: 3) }
+@inline(never)
+fn wrappers() {
+  assert local_record(1) == 312 && local_record(-1) == -7
+  var r = Record(a: 4, b: 5, c: 6)
+  assert forwarded_record(r) == 645
+  r.a = -1
+  assert forwarded_record(r) == -9
+  events = 0
+  assert fields(make_record()).unwrap_or(-2) == 312 && events == 10
+  assert late(r).unwrap_or(-3) == -3 && events == 11
+  r.a = 7
+  if let n = fields(r) { assert n == 675 } else { panic("fields") }
+  match fields(r) { .some(n) { assert n == 675 } .none { panic("match") } }
+}
+
 export "exported_opt" fn exported(x: Int) -> Option[Int] { Option.some(x) }
 @inline(never) fn pair() -> Option[(Int, Int)] { Option.some((12, 34)) }
 @inline(never) fn text() -> Option[String] { Option.some("word") }
@@ -157,6 +201,7 @@ fn check_{ty}(ok: Bool) {{
     return
   }
   lazy()
+  wrappers()
   declined()
   suspend()
 ''')
@@ -167,6 +212,12 @@ fn check_{ty}(ok: Bool) {{
 def verify_abi(exe):
     dump = shutil.which("objdump") or shutil.which("llvm-objdump")
     asm = subprocess.check_output([dump, "-d", "-Mintel", "--no-show-raw-insn", exe], text=True)
+    local = re.search(r"^[\da-f]+ <\S*12local_record_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm, re.M | re.S)
+    assert local, "local_record"
+    body = local[1].split("call", 1)
+    assert len(body) == 2 and "pick" in body[1].splitlines()[0], local[1]
+    for reg in ("rdi", "rdx", "rcx", "r9"):
+        assert re.search(rf"\bmov\s+{reg},\s*(?:QWORD PTR )?\[rbp\s*-", body[0], re.I), body[0]
     for ty in ("U8", "I16", "Int"):
         name = f"check_{ty}"
         fn = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm, re.M | re.S)

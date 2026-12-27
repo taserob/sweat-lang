@@ -2,7 +2,7 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.2 · 1.2.7.** [Build your first program](#quick-start) ·
+**Alpha 1.2 · 1.2.8.** [Build your first program](#quick-start) ·
 [Connect a coding agent](tools/sweat-mcp/README.md#set-up-the-standalone-server) ·
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -40,6 +40,37 @@ For a coding agent, point your MCP client at the absolute path to
 `bin/sweat-mcp` (`bin/sweat-mcp.exe` on Windows) and start it in a trusted
 project. Call `sweat_onboarding` with `{}` first. The [agent quick start](tools/sweat-mcp/README.md#set-up-the-standalone-server)
 includes a configuration example and a check you can run without a client.
+
+### One input, several operations
+
+In Sweat 1.2.8, `dispatch` selects one operation by integer key. This example
+counts rising readings, finds the position of the first maximum, or totals
+the readings. Save it as `readings.swt` and run `sweat run readings.swt`.
+
+```sweat
+module readings
+use std.io (println)
+use std.rt (to_int)
+
+dispatch measure(key, ref readings: [Int; 4]) {
+  each i, [previous, value, _] = readings
+  span tail = 1..#readings
+  0 count tail:value>previous
+  1 to_int(argmax(0usize):value)
+  2 sum:value
+  _ -1
+}
+
+fn main() io {
+  let samples = [5, 8, 8, 6]
+  for key in 0..3 { println("{measure(key, samples)}") }
+}
+```
+
+The output is `1`, `1`, `27` on separate lines. `tail` starts at position
+one, so `previous` is always in bounds. `argmax` keeps the first tie.
+See [reductions and searches](SPEC.md#124-reductions-searches-and-quantifiers)
+for checked arithmetic, early exits and empty inputs.
 
 ## How Sweat works
 
@@ -362,7 +393,7 @@ See the [compile-time programming guide](docs/METAPROGRAMMING.md) for field quer
 
 ### Standard Library
 
-The [1.2.7 library reference](docs/agent/llms-full.txt) covers 64 modules and
+The [1.2.8 library reference](docs/agent/llms-full.txt) covers 64 modules and
 5,683 symbols, including compiler intrinsics in `std.rt`. Use `std.mem.replace`
 to take ownership of a field or list element while keeping the slot initialized
 (alongside `std.mem.swap`, alignment helpers, and fast CoW-safe byte slice helpers).

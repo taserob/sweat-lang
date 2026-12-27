@@ -162,6 +162,44 @@ fn values[T](v: T) {
     assert "L2213" not in check(compiler, root, f).stderr
 
 
+def many_imports(compiler, root):
+    # Shared uses must be recorded once per body, even after a previous
+    # body used the same entry. User module and import ordinals are local
+    # to this interface; empty modules and unrelated imports are common.
+    root = root / "import_check"
+    pkg = root / "many"
+    src = pkg / "src"
+    src.mkdir(parents=True)
+    (pkg / "sweat.json").write_text(json.dumps({"name": "many"}))
+    count = 600
+    (src / "values.swt").write_text("module many.values\n" + "".join(
+        f"pub fn get{i}() -> Int {{ {i} }}\n" for i in range(count)))
+    (src / "other.swt").write_text("""@warn(unused_imports)
+module many.other
+use many.values (get0 as first, get599 as last)
+pub fn other() -> Int { first() + last() }
+""")
+    path = src / "lib.swt"
+    base = ("@warn(unused_imports)\nmodule many\nuse many.values (" +
+            ", ".join(f"get{i}" for i in range(count)) + ")\n" +
+            "".join(f"fn f{i}() -> Int {{ get{i}() + get{i}() }}\n" for i in range(count)) +
+            "fn extra() -> Int { get0() + get599() }\n")
+    path.write_text(base)
+    assert "L2213" not in check(compiler, root, pkg).stderr
+    check(compiler, root, pkg, hits=1)
+    changed = base.replace("get0() + get0()", "10").replace("get599() + get599()", "20")
+    path.write_text(changed)
+    result = check(compiler, root, pkg)
+    assert "cache hit iface (2/" in result.stderr and "L2213" not in result.stderr, result
+    path.write_text(changed.replace("get0() + get599()", "30"))
+    result = check(compiler, root, pkg, "--json")
+    assert "cache hit iface (1/" in result.stderr, result
+    unused = [json.loads(line)["primary"] for line in result.stderr.splitlines()
+              if line.startswith("{") and json.loads(line)["code"] == "L2213"]
+    assert len(unused) == 2 and all(Path(u["file"]).name == "lib.swt" for u in unused), unused
+    assert {base[u["start"]["byte"]:u["end"]["byte"]] for u in unused} == {"get0", "get599"}, unused
+
+
 def checks(compiler, root):
     f = root / "checked.swt"
     f.write_text("fn f() -> Int { 1 }")
@@ -406,6 +444,7 @@ if __name__ == "__main__":
         single(exe, Path(temp))
         callbacks(exe, Path(temp))
         template_imports(exe, Path(temp))
+        many_imports(exe, Path(temp))
         checks(exe, Path(temp))
         workspace(exe, Path(temp))
         soundness(exe, Path(temp))

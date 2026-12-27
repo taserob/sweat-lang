@@ -201,6 +201,37 @@ fn main() {
     check(not err, "eight substitution entries survive repeated directory growth", err)
     check_diag(td, "wrong_last_type", full.replace("Self.Last = self.d", "Self.Last = self.a"), "E0601")
 
+    # Rebuild both lookup tables repeatedly. Nominal records with the same
+    # fields remain distinct, while independently written structural types
+    # must resolve to the same Slot. An alias must not replace Slot's args.
+    source = """struct Slot[T] { value: T }
+type Indirect[T] = Slot[(T, U8)]
+fn read[T](ref s: Slot[T]) -> T { s.value }
+fn identity[T](x: T) -> T { x }
+"""
+    for i in range(540):
+        source += f"""struct Record{i} {{ n: Int = {i} }}
+fn one{i}(s: Indirect[Record{i}]) -> Int {{
+  let same: Slot[(Record{i}, U8)] = identity(s)
+  let (r, tag) = read(same)
+  assert tag == 42u8
+  r.n
+}}
+"""
+    source += """fn apply(s: Slot[fn(Int) -> Int]) -> Int { read(s)(1) }
+fn bump(x: Int) -> Int { x+1 }
+fn main() {
+  let s: Slot[fn(Int) -> Int] = Slot(value: bump)
+  assert apply(s) == 2
+"""
+    for i in (539, 0, 1, 254, 255, 256, 510, 511, 512):
+        source += f"  assert one{i}(Slot(value: (Record{i}(), 42u8))) == {i}\n"
+    source += "}\n"
+    _, _, err = build_and_run(td, "mono_growth", source, extra_flags=["--release", "--strip"])
+    check(not err, "specializations preserve structural types and aliases across growth", err)
+    check_diag(td, "distinct_after_growth", source.replace("one0(Slot(value: (Record0()",
+                                                         "one0(Slot(value: (Record1()"), "E0601")
+
 
 def check_call_borrows(td):
     def expect(name, src, codes=(), spans=None):
@@ -264,6 +295,22 @@ fn main() {
     expect("borrow_own_slot", base + "  see(ref h.inner)\n}\n")
     expect("active_box_priority", base + "  let r = ref h.n\n  see(ref h.inner)\n  assert r == 1\n}\n",
            ["E1048"], ("see(ref h.inner)", "let r = ref h.n"))
+    # A summary covers a type, never the result of checking a call. Exercise
+    # stack growth, collisions and a late carrier through a recursive type.
+    fields = "".join(f"struct Cell{i} {{ x: Int }}\n" for i in range(72))
+    fields += "struct Plain { " + ", ".join(f"x{i}: Cell{i}" for i in range(72)) + " }\n"
+    fields += """struct Link { next: List[Link], tag: Plain, tail: Option[Box[Int]] }
+struct Point { n: Int }
+fn plain(ref p: Plain, ref n: Int) {}
+fn link(ref t: Link, ref n: Int) {}
+fn run(ref p: Plain, ref t: Link, ref h: Box[Point]) {
+"""
+    calls = "  plain(p, ref h.n)\n" * 100
+    expect("repeated_plain_fields", fields + calls + "}\n")
+    expect("repeated_late_carrier", fields + calls +
+           "  link(t, ref h.n)\n  plain(p, ref h.n)\n  link(t, ref h.n)\n"
+           "  let r = ref h.n\n  link(t, ref r)\n  assert r == 1\n}\n",
+           ["E1040", "E1040", "E1048"], ("t", "ref h.n"))
     expect("recursive_drop_io", """struct Loud { n: Int }
 impl Drop for Loud { fn drop(inout self) io {} }
 struct Tree { kids: List[Tree], more: List[Tree], a: Loud, b: Loud }

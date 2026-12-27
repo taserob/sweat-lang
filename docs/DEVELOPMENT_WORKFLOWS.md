@@ -469,3 +469,29 @@ Pass `--sgit-worktree NAME` directly to `sweat build`, `check`, `lint`,
 `sweat_sgit_worktree_status`, `sweat_sgit_worktree_commit`, and
 `sweat_sgit_worktree_remove`, or pass `"worktree": "agent-1"` to
 `sweat_check`, `sweat_lint`, `sweat_test`, `sweat_build`, or `sweat_gate`.
+
+## Reuse builds across trusted checkouts
+
+By default each package keeps its cache in `.sweat/cache`. To reuse builds
+across two checkouts on one machine, use the same compiler, flags and
+private cache directory. Run these commands from the root of each checkout:
+
+```sh
+cache="$HOME/.cache/sweat/my-project"
+mkdir -p -m 700 "$cache"
+sweat build apps/sgrep --release --strip --cache-dir "$cache" --timings -o build/sgrep
+sweat check apps/sgrep --incremental --cache-dir "$cache" --timings
+```
+
+Replace `apps/sgrep` and the output name with your package and binary.
+Keep the **input path relative** and spelled the same way in both trees.
+Absolute checkout paths can appear in panic messages and debugging data,
+so different absolute paths can require a rebuild. On an unchanged second
+checkout, look for `raw_cache_hit` or `check_cache_hit` in `phases_ns`.
+Each checkout gets its own output file. After edits, the compiler checks
+the new inputs; a hit on an unchanged tree does not imply a hit after edits.
+
+Cached entries can contain executable code. Only share a directory with
+writers you trust for that project. Use `--no-cache` for independent release
+rebuilds. [The cache regression](../tests/test_build_cache.py) checks reuse,
+divergent edits and source attribution across separate directories.

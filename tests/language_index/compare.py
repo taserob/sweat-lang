@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Measure Sweat and six native Edition 10 reference suites on one Linux CPU.
+"""Measure Sweat and six native Edition 16 reference suites on one Linux CPU.
 
-An optional repeatable ``--extra NAME`` widens the field to further Edition 10
+An optional repeatable ``--extra NAME`` widens the field to further Edition 16
 entries whose executable or interpreter tool matches the archive SHA exactly
 (see README.md). The default field is unchanged.
 
 ``--preflight-only`` runs every pre-timing check for the selected field --
-sources, tokens and tools, equal-length staging under ``work/NN/suite`` and
+sources, tokens and tools, equal-length staging under ``work/NNN/suite`` and
 ``verify_official`` for each staged suite -- writes ``preflight.json`` and
 exits without entering timed collection (no meter/peak runs, host sampler,
 CPU pinning, ``rows.jsonl`` or timed ``report.json``). It cannot be combined
@@ -34,15 +34,15 @@ import subprocess
 from unittest.mock import patch
 
 import verify
-from verify import digest, require_file
+from verify import EDITION, digest, require_file
 
-ARCHIVE_SHA = "065aa2a0f70ee3afd6c062eb9bf135241be9fbfe688b902564d23092b909d000"
+ARCHIVE_SHA = "104730f27897c5b0f1bc05e0ffa82212826034a1fb48ec37dadd3367896cd27d"
 # Additional files outside the collector's protocol manifest.
 SCORING = {
     "analysis.py": "d39a1f4349ae26def7cedbca8a4fa50e3d57823309332961f895c4aa673b26b0",
     "score.py": "0af9f98db063cace1f9f87fe09b2192b28636ef68900001aed6bedfc8078f90f",
     "tokens.py": "e53b152ee3a3e61dc37462b59b5e1ce2cf0fb50f117c9b6eb48952ef096e4c48",
-    "tokens.json": "a4fc0b4566479d8330487c951a57917c9a1740e43878b684ae4da088a44a37dc",
+    "tokens.json": "e4e9aaf24bdee8e05ae755fd4d88347f50ecdf607584ff7448e8e03a1b64dbda",
 }
 # The optional host sampler is outside the timed collector's manifest.
 SAMPLER_SHA = "76bb2ddfa795709f20d0505ab9a7b0638def5cec2f53ae2e0586758748303171"
@@ -50,9 +50,8 @@ REFERENCES = ("C", "Metal", "BuildLang", "Omega", "H0", "Sweat")
 CANDIDATE = "Sweat-candidate"
 RECOMPILED = "Sweat-recompiled"
 RANKED = ("C", "Metal", "BuildLang", "Omega", "H0", CANDIDATE)
-# Work directories are work/NN/suite so every argv[0] keeps the same length.
-# The full archive (92 entries) plus candidate and recompiled stays below this.
-MAX_FIELD = 99
+# Three digits cover all 103 archive entries plus both local builds.
+MAX_FIELD = 105
 NATIVE = "native"
 INTERPRETER = "interpreter"
 _EXTRA_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .+()#/\-]*")
@@ -72,9 +71,9 @@ JVM_LAUNCHES = {
 SCHEME_LAUNCH = (("guile", "--no-auto-compile", "-c", '(load-compiled "./suite.go")'),
                  "Suite.scm", "suite.go")
 # Upstream pins the Scala object and library but omits the static main
-# forwarder. This additional pin is from two identical scalac 2.13.16 builds
+# forwarder. This additional pin is from two identical scalac 3.10.1 builds
 # of the archived Suite.scala. Keep its provenance separate in the report.
-SCALA_FORWARDER_SHA = "ad862bddf10cc1a0f022954a2f9472bc3b3a7677be42e00f065307840c9c8076"
+SCALA_FORWARDER_SHA = "ff1c0a91f9865930e4958e01de3c10e66ef0c1243450254da942ea59214e04f4"
 # The native Ultraviolet suite uses an $ORIGIN runpath. These are the
 # linux/lib files from the compiler's 0.4.0-alpha release, independently
 # pinned here because the archive records only the suite's own hash.
@@ -107,7 +106,7 @@ def validate_extra_names(names):
     return names
 
 
-# Cache keys and asset digests for the Edition 10 tiktoken release. Validate
+# Cache keys and asset digests for the Edition 16 tiktoken release. Validate
 # before loading: the library can otherwise unlink corrupt entries and retry.
 TOKEN_FILES = {
     "o200k_base": ("fb374d419588a4632f3f557e76b4b70aebbca790",
@@ -125,16 +124,17 @@ def check_reference_files(index, archive, binaries):
     old = Path.cwd()
     try:
         os.chdir(index)  # protocol() reads observer sources relative to the checkout
-        protocol = run.protocol(10)
+        protocol = run.protocol(EDITION)
     finally:
         os.chdir(old)
-    if archive["protocol"] != protocol or run.ENV != archive["env"]:
-        verify.fail("collector protocol or environment differs from Edition 10")
+    if (archive["protocol"] != protocol or run.ENV != archive["env"]
+            or len(archive["entries"]) + 2 != MAX_FIELD):
+        verify.fail(f"collector protocol, field or environment differs from Edition {EDITION}")
     for name in ("meter", "peak"):
         require_file(binaries / name, archive[name])
     for name in REFERENCES:
         entry = archive["entries"][name]
-        sources = {k: digest(v.encode()) for k, v in toolchains.files(name, 10).items()}
+        sources = {k: digest(v.encode()) for k, v in toolchains.files(name, EDITION).items()}
         if sources != entry["sources"] or entry["artifact"] != entry["tool"]:
             verify.fail(f"{name}: source or executable identity mismatch")
         # The catalogue's channel() also locates build toolchains. For
@@ -148,7 +148,7 @@ def check_reference_files(index, archive, binaries):
 
 
 def _resolve_tool(token, binaries, name, entry):
-    """Exact Edition 10 tool for an interpreter extra: pinned file or PATH.
+    """Exact archived tool for an interpreter extra: pinned file or PATH.
 
     A file named ``<tool>`` in --bin-dir, when present, must match. Otherwise
     the bare tool name is resolved on PATH and must match the archive tool SHA.
@@ -157,7 +157,7 @@ def _resolve_tool(token, binaries, name, entry):
     pinned = binaries / token
     if pinned.exists() or pinned.is_symlink():
         if not pinned.is_file() or digest(pinned.read_bytes()) != entry["tool"]:
-            verify.fail(f"{name}: tool {token} in --bin-dir does not match the Edition 10 tool SHA")
+            verify.fail(f"{name}: tool {token} in --bin-dir does not match the Edition {EDITION} tool SHA")
         if not os.access(pinned, os.X_OK):
             verify.fail(f"{name}: tool {token} in --bin-dir is not executable; chmod +x your collected copy")
         return pinned
@@ -166,7 +166,7 @@ def _resolve_tool(token, binaries, name, entry):
         verify.fail(f"{name}: unsupported extra: tool {token!r} not found on PATH or in --bin-dir")
     tool = Path(found)
     if not tool.is_file() or digest(tool.read_bytes()) != entry["tool"]:
-        verify.fail(f"{name}: tool {token} does not match the Edition 10 tool SHA")
+        verify.fail(f"{name}: tool {token} does not match the Edition {EDITION} tool SHA")
     return tool.resolve()
 
 
@@ -186,7 +186,7 @@ def _fixed_launch(name, entry, tokens, files, binaries):
             verify.fail("Scala: missing archived library hash")
         companions = {
             "scala-library.jar": {"sha256": entry["library"], "origin": "archive.library"},
-            "Suite.class": {"sha256": SCALA_FORWARDER_SHA, "origin": "scalac 2.13.16 rebuild"},
+            "Suite.class": {"sha256": SCALA_FORWARDER_SHA, "origin": "scalac 3.10.1 rebuild"},
         }
         for filename, pin in companions.items():
             require_file(folder / filename, pin["sha256"])
@@ -253,12 +253,12 @@ def classify_extras(names, archive, binaries):
     descriptors = []
     for name in validate_extra_names(names):
         if name not in archive.get("entries", {}):
-            verify.fail(f"{name}: not an Edition 10 entry")
+            verify.fail(f"{name}: not an Edition {EDITION} entry")
         entry = archive["entries"][name]
-        files = toolchains.files(name, 10)
+        files = toolchains.files(name, EDITION)
         if {k: digest(v.encode()) for k, v in files.items()} != entry["sources"]:
             verify.fail(f"{name}: source mismatch with the published build")
-        if toolchains.plan(name, 10).get("run") != entry["run"]:
+        if toolchains.plan(name, EDITION).get("run") != entry["run"]:
             verify.fail(f"{name}: unsupported extra: launch differs from upstream build metadata")
         module = toolchains.CATALOGUE.get(name)
         channel = getattr(module, "INPUT", "argv")
@@ -332,7 +332,7 @@ def describe_extras(extras):
 
 
 def stage_builds(builds, descriptors, archive, work, out, records):
-    """Stage every selected suite at an equal-length ``work/NN/suite`` path.
+    """Stage every selected suite at an equal-length ``work/NNN/suite`` path.
 
     Copies native binaries (read-only) and, for interpreter extras, writes
     the generated source beside a ``suite`` symlink to the tool at its
@@ -346,10 +346,10 @@ def stage_builds(builds, descriptors, archive, work, out, records):
     expected_lengths = None
     for i, (name, binary) in enumerate(builds.items()):
         if i >= MAX_FIELD:
-            verify.fail("comparison field exceeds the two-digit work directory limit")
+            verify.fail("comparison field exceeds the published field plus two local builds")
         # Same length argv[0] and directory for every suite: even a small
         # difference in argument bytes can cross a stack page boundary.
-        exe = work / f"{i:02d}" / "suite"
+        exe = work / f"{i:03d}" / "suite"
         exe.parent.mkdir()
         descriptor = descriptors.get(name, {})
         interpreted = descriptor.get("kind") == INTERPRETER
@@ -461,7 +461,7 @@ def check_measured_source(name, full, archived):
     """Link the scorer's complete text to the archived build inputs."""
     from evaluation.matched import toolchains
 
-    files = toolchains.files(name, 10)
+    files = toolchains.files(name, EDITION)
     if {path: digest(text.encode()) for path, text in files.items()} != archived:
         verify.fail(f"{name}: source mismatch with the published build")
     if name in REFERENCES and len(files) != 1:
@@ -479,7 +479,7 @@ def token_counts(adapter, source, archive, extras=()):
 
     data = json.loads(tokens.FILE.read_text())
     if data["version"] != tiktoken.__version__ or tuple(data["encodings"]) != tokens.ENCODINGS:
-        verify.fail("use the Edition 10 tiktoken version and encodings")
+        verify.fail(f"use the Edition {EDITION} tiktoken version and encodings")
     if tuple(TOKEN_FILES) != tokens.ENCODINGS:
         verify.fail("unexpected tokenizer asset list")
     check_tokenizer_cache(os.environ.get("TIKTOKEN_CACHE_DIR"))
@@ -536,7 +536,7 @@ def schedule(field, extras=()):
             or not references.issubset(field) or CANDIDATE not in field
             or set(field) - references - {CANDIDATE, RECOMPILED}):
         verify.fail("incomplete or unsupported comparison field")
-    for session, task, block, order, args, expected in run.schedule(10):
+    for session, task, block, order, args, expected in run.schedule(EDITION):
         # Retain the relative order of references in the published design.
         # Insert local builds once per pair, then reverse the entire pair.
         reference_order = [n for n in order if n in references]
@@ -663,11 +663,11 @@ def build_parser():
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--cpu", type=int, help="logical CPU (defaults to the first allowed CPU)")
     parser.add_argument("--extra", action="append", default=[], metavar="NAME",
-                        help="also measure an Edition 10 entry by exact archive name (repeatable): "
+                        help="also measure an Edition 16 entry by exact archive name (repeatable): "
                              "a native suite binary named NAME in --bin-dir with the archive artifact SHA, "
                               "or an interpreter with matching tool and artifact SHAs; see README.md")
     parser.add_argument("--recompile", action="store_true",
-                        help="also build Edition 10's unchanged Sweat source with the new compiler; "
+                        help="also build Edition 16's unchanged Sweat source with the new compiler; "
                              "with --preflight-only, also stage and officially check that entry without timing")
     parser.add_argument("--observe", action="store_true",
                         help="sample local host conditions, including visible process names, with the upstream observer; "
@@ -713,7 +713,7 @@ def main():
     extras = classify_extras(args.extra, archive, binaries)
     extra_names = tuple(descriptor["name"] for descriptor in extras)
     if len(REFERENCES) + 1 + (1 if args.recompile else 0) + len(extra_names) > MAX_FIELD:
-        verify.fail("comparison field exceeds the two-digit work directory limit")
+        verify.fail("comparison field exceeds the published field plus two local builds")
     source = verify.verify_interface_and_source(adapter, None, compiler)
     records, tokenizer_version = token_counts(adapter, source, archive, extra_names)
     compiler_sha = digest(compiler.read_bytes())
@@ -726,10 +726,11 @@ def main():
     if args.recompile:
         builds[RECOMPILED], _ = verify.build_baseline(compiler, work, env)
         records[RECOMPILED] = records["Sweat"]
-        differential = verify.verify_edge_differential(builds[CANDIDATE], builds[RECOMPILED], env)
+        differential = verify.verify_edge_differential(
+            builds[CANDIDATE], builds[RECOMPILED], run.ENV, source)
     require_file(compiler, compiler_sha)
     # Common base environment. Only the catalogue's env channel adds MATCHED_ARGS.
-    env = {**run.ENV, **{k: env[k] for k in ("HOME", "TMPDIR", "XDG_CACHE_HOME")}}
+    env = dict(run.ENV)
     descriptors = {d["name"]: d for d in extras}
     channels = {d["name"]: d["channel"] for d in extras}
     for name, descriptor in descriptors.items():
@@ -744,7 +745,7 @@ def main():
         print(f"preflight-only: checked={checked} launches={launches} entries={len(launch_map)}; "
               "no timed collection performed")
         preflight = dict(
-            published=False, preflight_only=True, timed=False, edition=10,
+            published=False, preflight_only=True, timed=False, edition=EDITION,
             archive_sha256=ARCHIVE_SHA, scoring=SCORING,
             revision=archive["revision"], upstream_files=verify.UPSTREAM,
             field_sources_sha256=verify.FIELD_SHA256, collector_env=run.ENV,
@@ -798,7 +799,7 @@ def main():
     require_staged_unchanged(launch_map, descriptors, artifacts, binaries, archive)
     print(f"local subset: checked={checked} measured={measured} rows={len(rows)}")
     report = dict(
-        published=False, edition=10, archive_sha256=ARCHIVE_SHA, scoring=SCORING,
+        published=False, edition=EDITION, archive_sha256=ARCHIVE_SHA, scoring=SCORING,
         revision=archive["revision"], upstream_files=verify.UPSTREAM,
         field_sources_sha256=verify.FIELD_SHA256, collector_env=run.ENV,
         protocol_sha256=digest(json.dumps(archive["protocol"], sort_keys=True).encode()),

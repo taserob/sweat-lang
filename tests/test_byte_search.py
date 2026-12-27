@@ -118,6 +118,71 @@ fn pair(s: ArgView, lo: Int, a: Int, b: Int) -> Int {
   -1
 }
 @inline(never)
+fn forward_find(s: ArgView) -> Int {
+  find i=#s-1: s[i] == 0 && s[i+1] == 0
+}
+@inline(never)
+fn byte_words(s: ArgView) -> Int {
+  var hits
+  for i in 1..s.size {
+    for j in 1..i {
+      if s[i] != s[j] || s[i-1] != s[j-1] { hits++ }
+    }
+  }
+  hits
+}
+@inline(never)
+fn high_pair(s: ArgView) -> Int {
+  for i in 1..s.size {
+    if 128 == s[i] && s[i-1] == 255 { return i }
+  }
+  -1
+}
+@inline(never)
+fn guarded_pair(s: ArgView) -> Int {
+  for i in s.size {
+    if s[i] == 58 && s[i+1] == 97 { return i }
+  }
+  -1
+}
+@inline(never)
+fn near_pair(s: ArgView) -> Int {
+  var total
+  for i in 2..s.size {
+    if s[i] == 255 && s[i-2] == 128 { total++ }
+    if s[i] == 511 && s[i-1] == 128 { total++ }
+    if s[i] == 255 || s[i-1] == 128 { total++ }
+    if s[i] != 255 && s[i-1] != 128 { total++ }
+  }
+  total
+}
+@inline(never)
+fn forward_pair(s: ArgView, lo: Int, hi: Int) -> Int {
+  for i in lo..hi {
+    if 97 == s[i+1] && 58 == s[i] { return i }
+  }
+  -1
+}
+@inline(never)
+fn forward_guard(s: ArgView, hi: Int) -> Bool {
+  any i=hi: s[i] == 255 || s[i+1] == 0
+}
+@inline(never)
+fn forward_string(s: String, hi: USize) -> USize {
+  find(USize.max) i=hi: s.byte_at(i) == 58u8 && s.byte_at(i+1usize) == 97u8
+}
+@inline(never)
+fn saved_needle(s: ArgView) -> Int {
+  find i=#s {
+    let at = i
+    s[i] == at
+  }
+}
+@inline(never)
+fn forward_split(s: ArgView, short: ArgView) -> Int {
+  find i=#s-1: s[i] == 58 && short[i+1] == 97
+}
+@inline(never)
 fn string_pair(s: String) -> USize {
   for i in 1usize..s.len() {
     if s.byte_at(i - 1usize) == 58u8 && 97u8 == s.byte_at(i) { return i }
@@ -397,6 +462,122 @@ fn nested_prefix(a: ArgView, b: ArgView, i: Int) -> Int {
   }
   best
 }
+@inline(never)
+fn inclusive_prefix(s: ArgView, i: Int, last: Int) -> Int {
+  var best
+  for j in 1..=last {
+    var k
+    while i+k < #s && j+k < #s && s[i+k] == s[j+k] { k++ }
+    best max= k
+  }
+  best
+}
+@inline(never)
+fn strided_prefix(s: ArgView, i: Int) -> Int {
+  var best
+  for j in 1..#s by 2 {
+    var k
+    while i+k < #s && j+k < #s && s[i+k] == s[j+k] { k++ }
+    best max= k
+  }
+  best
+}
+@inline(never)
+fn longest(s: ArgView, seed: Int) -> Int {
+  let stop = #s / 3
+  var best = seed
+  for i in stop {
+    for j in stop..#s {
+      var k
+      while i+k < stop && j+k < #s && s[j+k] == s[i+k] { k++ }
+      best max= k
+    }
+  }
+  best
+}
+@inline(never)
+fn counted(s: ArgView, seed: Int) -> Int {
+  let stop = #s / 3
+  max(seed) i=stop for j=stop..#s: steps k while i+k < stop && j+k < #s && s[j+k] == s[i+k]
+}
+// A nonzero initial counter and an observable body both disqualify
+// skipping. Every zero-length prefix still contributes one visit.
+@inline(never)
+fn different_seed(s: ArgView) -> Int {
+  let stop = #s / 3
+  max i=stop for j=stop..#s: steps(1) k while i+k < stop && j+k < #s && s[j+k] == s[i+k]
+}
+@inline(never)
+fn count_visits(s: ArgView) -> Int {
+  let stop = #s / 3
+  var visits
+  let longest = max i=stop for j=stop..#s {
+    visits++
+    steps k while i+k < stop && j+k < #s && s[j+k] == s[i+k]
+  }
+  visits + longest
+}
+@inline(never)
+fn after_offset(s: ArgView) -> Int {
+  let stop = #s / 2
+  var best = -7
+  for i in stop {
+    for j in 32..#s {
+      var k
+      while j+k < #s && i+k < stop && s[i+k] == s[j+k] { k++ }
+      if best < k { best = k }
+    }
+  }
+  best
+}
+// A large seed cannot suppress a trap when the limit is unchecked.
+@inline(never)
+fn excess_prefix(s: ArgView, stop: Int) -> Int {
+  var best = Int.max
+  for i in stop {
+    for j in 0..#s {
+      var k
+      while i+k < stop && j+k < #s && s[i+k] == s[j+k] { k++ }
+      best max= k
+    }
+  }
+  best
+}
+@inline(never)
+fn excess_counted(s: ArgView, stop: Int) -> Int {
+  max(Int.max) i=stop for j=0..#s: steps k while i+k < stop && j+k < #s && s[i+k] == s[j+k]
+}
+@inline(never)
+fn guarded_center(s: ArgView) -> Int {
+  let center = 2
+  if #s < 5 || s[center] != 58 { return -1 }
+  s[center-2] + s[center+2]
+}
+@inline(never)
+fn adjusted_center(s: ArgView, delta: Int) -> Int {
+  var center = 2
+  if #s < 5 { return -1 }
+  center += delta
+  s[center+1]
+}
+@inline(never)
+fn before_center(s: ArgView) -> Int {
+  let center = 1
+  if #s < 5 { return -1 }
+  s[center - 2]
+}
+@inline(never)
+fn past_center(s: ArgView) -> Int {
+  let center = 2
+  if #s < 5 { return -1 }
+  s[center+3]
+}
+@inline(never)
+fn other_center(s: ArgView, short: ArgView) -> Int {
+  let center = 1
+  if #s < 5 { return -1 }
+  short[center+1]
+}
 // An anonymous read-only mapping supplies zero bytes without allocating
 // a 4 GiB buffer. The vector prefix alone overflows signed multiplication.
 // Scalar replay must still trap on the very first increment.
@@ -437,6 +618,31 @@ fn page_end(original: ArgView) unsafe io {
     assert equal_span(view, peer, 0, 0) == n
     assert equal_bytes(view, peer) == to_usize(n)
     assert equal_bytes(peer, view) == to_usize(n)
+    let third = n / 3
+    assert longest(view, 0) == third
+    assert longest(view, Int.max) == Int.max
+    assert counted(view, 0) == third
+    assert counted(view, Int.max) == Int.max
+    assert count_visits(view) == third*(n-third) + third
+    // A disjoint suffix forces both filters to run to the guard. A
+    // first-byte hit in the last three lanes cannot improve a seed of 3.
+    if third > 3 {
+      let head = ptr_from_int(to_usize(base + 4096 - n))
+      for i in 0..third { store_u8(head, to_usize(i), 0u8) }
+      assert longest(view, -1) == 0
+      assert longest(view, 3) == 3
+      assert counted(view, -1) == 0 && different_seed(view) == 1
+      for i in n-3..n { store_u8(head, to_usize(i), 0u8) }
+      assert longest(view, 3) == 3
+      assert longest(view, 0) == 3
+      assert counted(view, 0) == 3
+      for i in 0..third { store_u8(head, to_usize(i), 255u8) }
+      for i in n-3..n { store_u8(head, to_usize(i), 255u8) }
+    }
+    let offset = after_offset(view)
+    if n <= 32 { assert offset == -7 }
+    else if n < 64 { assert offset == n - 32 }
+    else { assert offset == n / 2 }
     if n > 0 {
       assert equal_span(peer, view, 96 - n, 1) == n - 1
       assert equal_span(view, peer, 1, 96 - n) == n - 1
@@ -456,6 +662,13 @@ fn page_end(original: ArgView) unsafe io {
     assert first(view, 0, n, 42) == -1
     assert different(view, 255) == -1
     assert pair(view, 1, 255, 42) == -1
+    assert forward_find(view) == -1
+    assert forward_pair(view, 0, n - 1) == -1
+    assert forward_guard(view, n) == (n > 0)
+    assert guarded_pair(view) == -1
+    assert high_pair(view) == -1
+    assert byte_words(view) == 0
+    assert saved_needle(view) == -1
     let expected = if n >= 2 { 0 } else { -1 }
     assert pair(view, 1, 255, 255) == expected
     if n > 0 { assert locate(view, 1, 127) == n }
@@ -515,6 +728,7 @@ fn page_end(original: ArgView) unsafe io {
     assert prefix(binary, 0, 80) == lane
     assert find_pair(binary, 1, 80) == lane + 1
     assert pair(binary, 1, 0, 0) == lane
+    assert forward_find(binary) == lane
     assert high_span(binary, 0) == lane
     assert control_pos(binary, 81, -1) == lane - 1
     assert high_count(binary, 0) == 77 * 3
@@ -530,6 +744,12 @@ fn page_end(original: ArgView) unsafe io {
   }
   store_u8(bytes, 40usize, 58u8)
   store_u8(bytes, 41usize, 97u8)
+  assert forward_find(binary) == 79
+  assert forward_pair(binary, 0, 80) == 40
+  assert forward_pair(binary, 41, 80) == -1
+  assert forward_pair(binary, 0, 40) == -1
+  assert forward_pair(binary, 40, 41) == 40
+  assert forward_pair(binary, 0, 81) == 40
   assert quant_pair(binary, 1)
   assert !quant_pair_all(binary)
   assert !quant_pair_mixed(binary)
@@ -580,6 +800,21 @@ fn main() io {
   if start == -38 { println("{control_pos(s, s.size, Int.max)}"); return }
   if start == -39 { println("{high_count(s, Int.max - 48)}"); return }
   if start == -40 { println("{other_binding(s, b)}"); return }
+  if start == -41 { println("{forward_pair(s, 0, s.size)}"); return }
+  if start == -42 { println("{forward_pair(s, -1, s.size - 1)}"); return }
+  if start == -43 { println("{forward_split(s, b)}"); return }
+  if start == -44 { println("{forward_string(s.to_string(), s.len() - 1usize)}"); return }
+  if start == -45 { println("{saved_needle(s)}"); return }
+  if start == -46 { println("{guarded_pair(s)}"); return }
+  if start == -47 { println("{inclusive_prefix(s, 0, delimiter)} {strided_prefix(s, 0)}"); return }
+  if start == -48 { println("{longest(s, delimiter)} {counted(s, delimiter)} {after_offset(s)}"); return }
+  if start == -49 { println("{excess_prefix(s, #s + 1)}"); return }
+  if start == -50 { println("{excess_counted(s, #s + 1)}"); return }
+  if start == -51 { println("{guarded_center(s)}"); return }
+  if start == -52 { println("{adjusted_center(s, delimiter)}"); return }
+  if start == -53 { println("{before_center(s)}"); return }
+  if start == -54 { println("{past_center(s)}"); return }
+  if start == -55 { println("{other_center(s, b)}"); return }
   let view = s.subslice(1usize, s.len())
   let pos = locate(s, start, delimiter)
   let text = s.to_string()
@@ -596,24 +831,44 @@ fn main() io {
   println("{prefix(s, start, hi)} {suffix(s, to_usize(start), s.len())} {find_pair(s, lo, hi)} {skip_pair(s, lo, hi)} {mixed_pair(s, lo, hi)}")
   println("{runs(s, start, s.size, -7)} {same(s, to_usize(lo), s.len(), 4usize)} {rises(s, lo, s.size)} {falls(s, lo)} {at_least(s, lo)} {at_most(s, lo)} {large_step(s)}")
   println("{all_first(s, lo, hi, delimiter)} {any_first(s, lo, hi, delimiter)} {all_diff(s, delimiter)} {any_diff(s, delimiter)} {all_lit(text)} {any_u8(s, 58u8)} {quant_pair(s, lo)} {quant_pair_all(s)} {quant_pair_ne(s)} {quant_pair_mixed(s)} {idx_all(s, lo, hi)} {idx_any_prev(s, lo, hi)} {idx_pair(s, lo, hi)} {sc_or(s, hi)}")
+  println("{byte_words(s)} {high_pair(s)} {near_pair(s)}")
 }
 """
 
 
-def check_asm(exe, simd):
+def check_asm(exe, simd, scalar_pairs):
     asm = run([OBJDUMP, "-d", exe])
     assert asm.returncode == 0, asm
+    if scalar_pairs:
+        body = re.search(r"^[\da-f]+ <\S*14guarded_center_[\da-f]+>:\n(.+?)(?:\n\n|\Z)",
+                         asm.stdout, re.M | re.S)[1]
+        assert "call" not in body and "0x2(%rdi)" in body and "0x4(%rdi)" in body, body
     searches = ("locate", "skip", "literal", "unsigned_skip", "typed", "pivot_first",
                 "first", "different", "pair", "string_pair", "action", "checked_hit",
+                "forward_find", "forward_pair", "forward_string", "forward_guard",
                 "prefix", "suffix", "find_pair", "skip_pair",
                 "all_first", "any_first", "all_diff", "any_diff", "all_lit", "any_u8",
                 "quant_pair", "quant_pair_all", "quant_pair_ne",
                 "idx_all", "idx_any_prev", "idx_pair", "equal_span", "equal_bytes", "equal_strings",
-                "crossed_one", "crossed_two", "crossed_skip", "high_span", "control_pos", "has_control", "all_high")
+                "crossed_one", "crossed_two", "crossed_skip", "high_span", "control_pos", "has_control", "all_high",
+                "longest", "counted", "after_offset")
+    for name in ("different_seed", "count_visits", "excess_counted"):
+        body = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)",
+                         asm.stdout, re.M | re.S)[1]
+        assert "pcmpeqd" not in body, body
     counts = ("runs", "same", "rises", "falls", "at_least", "at_most", "weighted", "high_count")
+    for name in ("byte_words", "high_pair", "guarded_pair", "near_pair"):
+        body = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)",
+                         asm.stdout, re.M | re.S)[1]
+        if scalar_pairs and name == "byte_words":
+            assert re.search(r"\bmovzwl\s+-0x1\(", body) and re.search(r"\bcmp\s+-0x1\([^\n]+,%ax", body), body
+        if scalar_pairs and name == "high_pair":
+            assert re.search(r"\bcmpw\s+\$0x80ff,", body), body
+        if name in ("guarded_pair", "near_pair"):
+            assert "cmpw " not in body, body
     for name in (*searches, *counts, "changing", "stride", "count_tests", "other", "shortened", "foreign",
                  "split_pair", "evolving", "inclusive", "mixed_pair", "separate", "other_count",
-                 "unguarded", "large_step", "other_binding"):
+                 "unguarded", "large_step", "other_binding", "saved_needle", "forward_split"):
         match = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)",
                           asm.stdout, re.M | re.S)
         assert match, name
@@ -625,8 +880,14 @@ def check_asm(exe, simd):
             assert "pmovmskb" in match[1], (name, match[1])
         elif not (simd and name in counts):
             assert "pmovmskb" not in match[1], (name, simd, match[1])
-        if simd and name in ("pair", "string_pair", "find_pair", "quant_pair", "quant_pair_all", "idx_pair"):
+        if simd and name in ("longest", "counted", "after_offset"):
+            assert "cmovs" in match[1] and match[1].count("pcmpeqd") == 4, match[1]
+            assert "$0x13,%rdx" in match[1] and "0x3(%rdi),%xmm1" in match[1], match[1]
+        if simd and name in ("pair", "string_pair", "find_pair", "quant_pair", "quant_pair_all", "idx_pair",
+                             "forward_find", "forward_pair", "forward_string"):
             assert match[1].count("pcmpeqb") == 2 and "pand" in match[1], match[1]
+        if simd and name.startswith("forward_") and name in searches:
+            assert "0x1(%rax),%xmm3" in match[1], match[1]
         if simd and name in ("skip_pair", "quant_pair_ne"):
             assert match[1].count("pcmpeqb") == 2 and "por" in match[1] and "$0xffff," in match[1], match[1]
         if simd and name == "high_count":
@@ -673,6 +934,10 @@ def oracle(data, start, needle):
     def bstr(v):
         return "true" if v else "false"
     qrange = range(lo, hi)
+    words = [data[i-1:i+1] for i in range(1, n)]
+    unequal = sum(u != v for i, u in enumerate(words) for v in words[:i])
+    high = data.find(b"\xff\x80")
+    near = max(0, n-2) + sum(data[i] == 255 and data[i-2] == 128 for i in range(2, n))
     quant = " ".join(map(bstr, (
         all(data[i] == needle for i in qrange),
         any(data[i] == needle for i in qrange),
@@ -700,7 +965,7 @@ def oracle(data, start, needle):
             (prefix, suffix, paired(False, False), paired(True, True), paired(True, False)),
             (-7 + 2 * (rises + falls + (start == 0 and n > 0)), 4 + matches,
              rises * 2147483647, falls, 3 * (rises + matches), falls + matches, all_same * 2147483648),
-             (quant,))
+             (quant,), (unequal, high + 1 if high >= 0 else -1, near))
 
 
 def cases():
@@ -713,6 +978,7 @@ def cases():
         yield b"a" * (17 + lane) + b"!" + b"a" * 32, 1, 97
         yield b"x" * lane + b":a" + b"x" * 32 + b":a", 0, 58
         yield b"x" * (32 + lane) + b"\xffa" + b"x" * 32, 1, 255
+        yield b"\x80\x80" + b"x" * lane + b"\xff\x80\xff\x80", 1, 255
     # A signed needle outside the byte range must never be truncated.
     for needle in (-1, -(1 << 63), 0, 256, 314, 2**16 + 58, 2**32 + 58,
                    58 - 2**32, 2**63 - 1):
@@ -728,7 +994,37 @@ def cases():
         yield data, rng.randrange(6), rng.choice(data)
 
 
+def check_max_prefix(exe):
+    def longest(data, stop, start, best):
+        for i in range(stop):
+            for j in range(start, len(data)):
+                k = 0
+                while i + k < stop and j + k < len(data) and data[i+k] == data[j+k]:
+                    k += 1
+                best = max(best, k)
+        return best
+
+    rng = random.Random(9755)
+    for lane in range(32):
+        data = b"abcd" + b"_"*20 + b"x"*lane + b"abcd" + b"y"*(44-lane)
+        p = subprocess.run([exe, data, "-48", "3"], capture_output=True, timeout=5)
+        expected = f"4 4 {longest(data, len(data)//2, 32, -7)}\n".encode()
+        assert (p.returncode, p.stdout, p.stderr) == (0, expected, b""), (lane, p, expected)
+    for n in (0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65):
+        left = bytes(rng.choices([1, 2, 128, 255], k=n))
+        # Place the winner last, preceded by a prefix shorter by one.
+        near = left[:-1] + b"x" if n else b""
+        for data in (left + near + left, left + near + near, bytes(rng.choices(b"ab", k=3*n + 2))):
+            offset = longest(data, len(data)//2, 32, -7)
+            best = longest(data, len(data)//3, len(data)//3, -(2**63))
+            for seed in (-(2**63), rng.choice([0, 1, 2, 3, 4, 15, 16, 2**63-1])):
+                p = subprocess.run([exe, data, "-48", str(seed)], capture_output=True, timeout=5)
+                expected = f"{max(seed, best)} {max(seed, best)} {offset}\n".encode()
+                assert (p.returncode, p.stdout, p.stderr) == (0, expected, b""), (p, expected)
+
+
 def check(exe, source):
+    check_max_prefix(exe)
     for data, start, needle in cases():
         p = subprocess.run([exe, data, str(start), str(needle)], capture_output=True, timeout=5)
         expected = "".join(" ".join(map(str, row)) + "\n" for row in oracle(data, start, needle))
@@ -750,6 +1046,11 @@ def check(exe, source):
     assert f"foreign ({source}:{line_of(SOURCE, 'short.byte_at(i)')})" in p.stderr, p
     p = run([exe, "x", -5, 0])
     assert (p.returncode, p.stdout, p.stderr) == (0, "ok\n", ""), p
+    for lane in range(65):
+        p = run([exe, "x" * lane + ":a" + "x" * (64 - lane), -44, 0])
+        assert (p.returncode, p.stdout, p.stderr) == (0, f"{lane}\n", ""), p
+    p = run([exe, "x" * 65 + "A", -45, 0])
+    assert (p.returncode, p.stdout, p.stderr) == (0, "65\n", ""), p
     for mode, fn, site, data in ((-36, "high_span", "i < s.size && s[i] >= 128", "x" * 64),
                                  (-37, "control_pos", "let c = s[i]", "x" * 64),
                                  (-38, "control_pos", "return bias + i", "x" * 31 + "\t" + "x" * 32),
@@ -787,6 +1088,14 @@ def check(exe, source):
             assert f"crossed_two ({source}:{line_of(SOURCE, 'm+d && j+k < lim && b')})" in p.stderr, p
         p = run([exe, long, -35, short + "b" + long])
         assert (p.returncode, p.stdout, p.stderr) == (0, f"{n} 96\n", ""), p
+    # The final candidate starts at the inclusive endpoint. The match
+    # itself can extend beyond that endpoint. Only odd starts have stride 2.
+    for last in (1, 2, 15, 16, 17, 31, 32, 33, 65):
+        data = "a" + "x" * (last - 1)
+        p = run([exe, data * 2, -47, last])
+        assert (p.returncode, p.stdout, p.stderr) == (0, f"{last} {last if last % 2 else 0}\n", ""), p
+        p = run([exe, data * 2, -47, last - 1])
+        assert (p.returncode, p.stdout, p.stderr) == (0, f"0 {last if last % 2 else 0}\n", ""), p
     for start, name, site, data in (
             (-6, "first", "needle == s[i]", "x" * 64),
             (-7, "first", "needle == s[i]", "x" * 64),
@@ -805,11 +1114,29 @@ def check(exe, source):
             (-26, "all_first", "s[i] == needle", "x" * 65),
             (-27, "all_first", "s[i] == needle", "x" * 65),
             (-28, "idx_all", "s[i] != s[hi]", "x" * 65),
-            (-29, "quant_pair", "s[i] == 97", "x" * 65)):
+            (-29, "quant_pair", "s[i] == 97", "x" * 65),
+            (-41, "forward_pair", "97 == s[i+1]", "x" * 64),
+            (-42, "forward_pair", "97 == s[i+1]", "a" * 64),
+            (-43, "forward_split", "short[i+1] == 97", "x" * 31 + ":a" + "x" * 31),
+            (-46, "guarded_pair", "s[i] == 58 && s[i+1] == 97", "x" * 63 + ":"),
+            (-49, "excess_prefix", "i+k < stop && j+k < #s && s[i+k]", "x" * 65),
+            (-50, "excess_counted", "max(Int.max) i=stop for j=0..#s", "x" * 65),
+            (-53, "before_center", "  s[center - 2]", "ab:de"),
+            (-54, "past_center", "  s[center+3]", "ab:de"),
+            (-55, "other_center", "  short[center+1]", "ab:de")):
         p = run([exe, data, start, 0])
         assert p.returncode == 101 and p.stdout == "", p
         assert p.stderr.startswith("panic: ArgView.byte_at out of bounds at "), p
         assert f"{name} ({source}:{line_of(SOURCE, site)})" in p.stderr, p
+    for data, value in [("", -1), ("ab:d", -1), ("abcde", -1), ("ab:de", 198), ("ab:def", 198)]:
+        p = run([exe, data, -51, 0])
+        assert (p.returncode, p.stdout, p.stderr) == (0, f"{value}\n", ""), p
+    for shift in (-4, -3, -1, 0, 1, 2):
+        p = run([exe, "abcde", -52, shift])
+        if 0 <= shift + 3 < 5:
+            assert (p.returncode, p.stdout, p.stderr) == (0, f"{100+shift}\n", ""), p
+        else:
+            assert p.returncode == 101 and "adjusted_center" in p.stderr, p
     p = run([exe, "x" * 31 + ":" + "a" * 32, -7, 0])
     assert (p.returncode, p.stdout, p.stderr) == (0, "31\n", ""), p
     p = run([exe, "x" * 31 + ":" + "a" * 32, -10, 0])
@@ -843,7 +1170,7 @@ def main():
                       ["--release", "-g"], ["--release", "--strip", "--verify-codegen"]):
             exe = work / "search"
             build(compiler, src, exe, [*flags, "--no-cache"])
-            check_asm(exe, "--strip" in flags and "--no-simd" not in flags)
+            check_asm(exe, "--strip" in flags and "--no-simd" not in flags, "--strip" in flags)
             check(exe, src)
             if args.large_view and flags == ["--release", "--strip"]:
                 p = run([exe, "", -25, 0], timeout=60)

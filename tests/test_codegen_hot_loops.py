@@ -115,6 +115,165 @@ def main():
         return 0
 
     with tempfile.TemporaryDirectory(prefix="sweat_hot_loops_") as td:
+        src_saves = """module test_leaf_saves
+use std.env (arg_view, ArgView)
+use std.io (println)
+use std.rt (to_int)
+
+@inline(never)
+fn accumulate(n: Int, step: Int) -> Int {
+  var a = n
+  var b = 0
+  var c = 1
+  var d = 2
+  while a > 0 {
+    b += a
+    c += b
+    d += c
+    a -= step
+  }
+  d
+}
+
+@inline(never)
+fn quotients(n: Int, step: Int) -> Int {
+  var a = n
+  var b = 0
+  var c = 1
+  while a > 0 {
+    b += a % step
+    c += b
+    a /= step
+  }
+  c
+}
+
+@inline(never)
+fn histogram(s: ArgView) -> Int {
+  var counts: [Int; 16] = [0; 16]
+  var v = 0
+  for i in 0..to_int(s.len()) {
+    let k = s[i] - 48
+    counts[k] += 1
+    v += counts[k]
+  }
+  v
+}
+
+// Keep the incoming third through sixth arguments live, exercise CL
+// and RDX, and use both a base and scaled index to access local storage.
+@inline(never)
+fn mix(n: Int, step: Int, a: Int, b: Int, c: Int, d: Int) -> Int {
+  var cells: [Int; 32] = [0; 32]
+  var v = b
+  var w = d
+  for i in 0..32 {
+    let index = (i + a) & 31
+    cells[index] = (v >> (i & 7)) + w
+    w = (w + (c ^ i)) % 337
+    v = (v + cells[(index+b)&31] + n % step) % 1019
+  }
+  a+b+c+d+v+w
+}
+
+@inline(never)
+fn byte_probe(s: ArgView, pos: Int) -> Int {
+  var i = pos
+  var t = 0
+  while i > 0 {
+    i -= 1
+    t += s[i]
+  }
+  t
+}
+
+fn main() io {
+  let n = arg_view(1usize).unwrap().parse_int().unwrap()
+  let step = arg_view(2usize).unwrap().parse_int().unwrap()
+  let s = arg_view(3usize).unwrap()
+  println("{quotients(n, step)}")
+  println("{accumulate(n, step)}")
+  println("{histogram(s)}")
+  println("{mix(n, step, 29, 31, -137, 977)}")
+  println("{byte_probe(s, step % 5)}")
+}
+"""
+        rel, plain = differential(compiler, td, "leaf_saves", src_saves, [
+            ["17", "3", "998822319"], ["0", "5", ""], ["300", "8", "010101"],
+            ["-32769", "9", "2345"], ["877", "11", "1234"],
+        ])
+        if rel is not None:
+            asm = disasm_symbol(rel, "accumulate")
+            check("ret" in asm and not re.search(r"(push|pop)\s+%r(bx|1[2-5])", asm),
+                  "leaf accumulators use available caller-saved registers", asm)
+            check(not re.search(r"mov\s+%rdi,%r[89]\b", asm),
+                  "leaf keeps the first parameter in its incoming register", asm)
+            check_trap(rel, plain, "leaf implicit divide registers", ["8", "0", "a"], "division by zero")
+            check_trap(rel, plain, "leaf overflow before bounds", [str(2**63 - 1), "2", "a"], "overflow")
+            check_trap(rel, plain, "leaf indexed load", ["9", "3", "12a"], "out of bounds")
+            check_trap(rel, plain, "leaf cold byte operands", ["9", "4", "1"], "argview.byte_at out of bounds")
+            line = src_saves.splitlines().index("    t += s[i]") + 1
+            trap = run_cmd([rel, "9", "4", "1"])
+            check(trap.returncode == 101 and "byte_probe" in trap.stderr and f":{line}" in trap.stderr,
+                  "leaf cold byte check keeps its caller and source line", trap.stderr)
+            line = src_saves.splitlines().index("    c += b") + 1
+            trap = run_cmd([rel, str(2**63 - 1), "2", "a"])
+            check(trap.returncode == 101 and "accumulate" in trap.stderr and f":{line}" in trap.stderr,
+                  "leaf prologue shortening preserves the overflow source line", trap.stderr)
+
+        src_search = """module test_search
+use std.env (arg_view)
+use std.io (println)
+
+@inline(never)
+fn product_search(start: Int, factor: Int) -> Int {
+  var i = start
+  while factor * i % 97 != 17 { i++ }
+  i
+}
+
+@inline(never)
+fn probe(inout calls: Int, i: Int) -> Int { calls++; i }
+
+@inline(never)
+fn observable(factor: Int) -> Int {
+  var calls = 0
+  var i = 0
+  while probe(inout calls, i) * factor % 97 != 17 { i++ }
+  calls
+}
+
+@inline(never)
+fn square_search(start: Int) -> Int {
+  var i = start
+  while i * i % 97 != 4 { i++ }
+  i
+}
+
+fn main() io {
+  let start = arg_view(1usize).unwrap().parse_int().unwrap()
+  let factor = arg_view(2usize).unwrap().parse_int().unwrap()
+  println("{product_search(start, factor)}")
+  assert observable(1) == 18
+  assert square_search(3) == 95
+}
+"""
+        # Hits in all four lanes, negative signed remainder, crossing
+        # the guarded 31-bit range, and a large factor with nonzero high bits.
+        pairs = [(17 - lane, 1) for lane in range(4)]
+        pairs += [(0, k) for k in range(1, 97)]
+        pairs += [(-80, 1), (-17, -1), (2**31 - 1, 1), (2**31, 1),
+                  (2**31 - 3, 2**31 - 1), (1, 2**32 + 1)]
+        rel, plain = differential(compiler, td, "search", src_search,
+                                  [[str(i), str(k)] for i, k in pairs])
+        if rel:
+            body = disasm_symbol(rel, "product_search")
+            check("jno" in body and body.count("jbe") >= 4,
+                  "product search: four quotient tests and guarded increment", body)
+            for i, k in [(2**63 - 1, 1), (2**63 - 1, 2), (1, 2**63 - 1),
+                         (-2**63, -1)]:
+                check_trap(rel, plain, "product search overflow", [str(i), str(k)], "overflow")
+
         # 1. Direct fixed-array compound assignment + OOB & overflow traps + zero xmm15
         src_compound = """module test_compound
 use std.env (arg_view, ArgView)
@@ -299,8 +458,14 @@ fn main() io -> Unit {
             check_trap(rel, plain, "binop add overflow on array elements", ["2", "0", "1"], "overflow")
             check_trap(rel, plain, "compare right OOB", ["3", "1", "9"], "out of bounds")
             asm = disasm_symbol(rel, "partition_sum")
+            # A hoisted base names the same stack array. Require the
+            # indexed memory operand and verify the origin of that base.
+            base = re.search(r"lea\s+-0x[0-9a-f]+\(%rbp\),(%r\w+)", asm)
+            address = r"-0x[0-9a-f]+\(%rbp"
+            if base:
+                address = rf"(?:{address}|\({base[1]})"
             check(
-                re.search(r"add\s+-0x[0-9a-f]+\(%rbp,%r8,8\),%rax", asm) is not None,
+                re.search(rf"add\s+{address},%r8,8\),%rax", asm) is not None,
                 "partition_sum: folds table[j] directly into add memory operand (zero stack spill)",
                 asm[:1200],
             )
@@ -543,7 +708,8 @@ fn main() io -> Unit {
         if rel is not None:
             asm_mp = disasm_symbol(rel, "modpower_like")
             check(
-                re.search(r"test\s+\$0x1,%r", asm_mp) is not None,
+                # A coalesced first parameter remains in RDI (DIL for TEST).
+                re.search(r"test\s+\$0x1,%(?:r\w+|dil)\b", asm_mp) is not None,
                 "modpower_like: emits test $0x1,%reg for non-negative x % 2 == 1",
                 asm_mp[:800],
             )

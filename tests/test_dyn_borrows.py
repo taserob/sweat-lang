@@ -76,6 +76,49 @@ fn main() {
 }
 """
 
+TRY_ARGUMENT = """
+fn open(good: Bool) fails Int -> Owned {
+  if good { return make_owned() }
+  fail 42
+}
+fn maybe(good: Bool) -> Option[Owned] {
+  if good { return Option.some(make_owned()) }
+  Option.none
+}
+fn twice(d: dyn Read) -> Int {
+  var xs: List[Holder] = List.empty()
+  xs.push(Holder(d: d))
+  xs.push(Holder(d: d))
+  xs[0].d.read() + xs[1].d.read()
+}
+fn together(first: dyn Read, second: dyn Read) -> Int {
+  twice(first) + twice(second)
+}
+fn results() fails Int -> Unit {
+  var i = 0
+  while i < 10 {
+    assert twice(ref open(true)?) == 14
+    i++
+    assert drops == i
+  }
+  for j in 0..10 {
+    assert together(open(true)?, ref open(true)?) == 28
+    assert drops == 12 + 2*j
+  }
+  let _ = together(open(true)?, ref open(false)?)
+}
+fn options() -> Option[Int] {
+  for _ in 0..3 { assert twice(maybe(true)?) == 14 }
+  Option.some(together(ref maybe(true)?, maybe(false)?))
+}
+fn main() {
+  match results() { .err(code) { assert code == 42 } .ok(_) { assert false } }
+  assert drops == 31
+  assert options().is_none()
+  assert drops == 35
+}
+"""
+
 SAME_CALL = """
 var one: Item = Item(n: 1)
 var two: Item = Item(n: 2)
@@ -117,6 +160,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         cases = Cases(parser.parse_args().compiler, tmp)
         cases.run(cases.source("dyn_local", TYPES + RESOURCE + RUN))
+        cases.run(cases.source("dyn_try_argument", TYPES + RESOURCE + TRY_ARGUMENT))
         cases.run(cases.source("dyn_same_call", TYPES + RESOURCE + SAME_CALL))
         for name, idx, stdout in (("dyn_initial", 1, ""), ("dyn_final", 0, "shrink\n")):
             source = cases.source(name, TYPES.replace("module main", "module main\nuse std.io (println)") + """
@@ -187,6 +231,23 @@ fn bad() -> Int {
             "temporary": "let d: dyn Read = ref make_owned()",
         }.items():
             cases.reject(name, TYPES + RESOURCE + "\nfn main() { let x = Item(n: 1); " + body + " }\n", "E1042")
+        for name, body in {
+            "try_local": "let d: dyn Read = ref open(true)?",
+            "try_push": "var xs: List[dyn Read] = List.empty(); xs.push(ref open(true)?)",
+            "try_outer": "var xs: List[Holder] = List.empty(); for _ in 0..2 { xs.push(Holder(d: ref open(true)?)) }",
+            "try_return": "return ref open(true)?",
+        }.items():
+            ty = "dyn Read" if name == "try_return" else "Unit"
+            cases.reject(name, TYPES + RESOURCE + TRY_ARGUMENT
+                         + f"fn bad() fails Int -> {ty} {{ {body} }}\n", "E1042")
+        cases.reject("try_drop_io", TYPES + """
+struct Loud { n: Int }
+impl Read for Loud { fn read(ref self) -> Int { self.n } }
+impl Drop for Loud { fn drop(inout self) io {} }
+fn open() fails Int -> Loud { Loud(n: 7) }
+fn bad() fails Int -> Int { visit(open()?) }
+fn main() {}
+""", "E0801")
         for name, body in {
             "move": "let d: dyn Read = ref x; eat(x)",
             "move_holder": "let h = Holder(d: ref x); eat(x)",

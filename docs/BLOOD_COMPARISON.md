@@ -1,5 +1,53 @@
 # Sweat and Blood
 
+## Blood 0.0.25 review · 27 December 2026
+
+Blood [0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
+is a patch release based on [0.0.24](https://github.com/anomalyco/blood/compare/v0.0.24...v0.0.25).
+The review used the published source at `427981f4d5a53da52eaa1f70b75170bd23c2de46`.
+Here is how each change relates to Sweat.
+
+| Blood fix | Sweat behavior and verification |
+|---|---|
+| Loop-body temporary views (#8147) | Sweat previously rejected a successful `Result` or `Option` payload borrowed directly as a `dyn Trait` argument in a loop. The payload now lives through the synchronous call and drops once, including when a later argument fails. [Borrow tests](../tests/test_dyn_borrows.py) cover both loop forms, local container writes, destructor effects and rejected escapes. These cases ran on Linux x86-64, AArch64 under QEMU and WebAssembly. Standalone macOS ARM64 and Windows x64 still diagnose unsupported dynamic dispatch. |
+| Ownership checking (#8148) | The checker caches whether a finalized type can carry a `Box` within one function. It checks actual owners, moves and borrows at each call. See [ownership cases](../tests/test_type_eff_2.py). |
+| Test dependencies and derive permissions (#8143) | Sweat derives are built into the compiler. There are no external derive packages or `test_caps` grants. The [derive regression](../tests/test_derive_lengths.py) gates the type, width, helper and both tests with `@cfg(test)`. Ordinary code cannot see the helper in a production check. During tests an ordinary function still needs `io` to call it. |
+| Cold trap locations across ThinLTO imports (#8352) | Sweat emits native instructions and source records directly. [Layout tests](../tests/test_hot_cold_layout.py) check the panic reason, source path, line and caller after packing identically named cold functions in two modules on both Linux architectures, with optimizations off and in stripped release builds. |
+| Repeated layout and header requests (#8367) | The checker drains requested short-function bodies before defaulting unused templates. This also fixes a [mixed `Int`/`U64` specialization](../tests/test_short_functions.py). It indexes generic instances, verifies structural equality on lookup, preserves nominal arguments through aliases, and records only [imports used by each checked body](../tests/test_affected.py). |
+| Release API baseline (#8331) | The [release check](RELEASE.md#comparing-public-interfaces) selects the greatest published stable version below the target and verifies the supplied commit. For 1.2.8 it selected `v1.2.7`, independently of the bootstrap seed. |
+
+### Checking time
+
+These local Linux x86-64 wall times compare the signed Sweat 1.2.7 compiler
+with a development build after the fixes above (compiler SHA-256
+`0442a55182525810f92a0b2bf82f3648a535f10a213d734a2e779f0551ffc885`).
+Each row is the median in milliseconds of nine sequential pairs in randomized
+order on CPU 12, after one warmup pair. Cold means `--no-cache` in a new
+process. Initial incremental checks start with an empty cache. The edited
+cases verify that the checker visits only one body.
+
+| Workload | 1.2.7 | Development |
+|---|---:|---:|
+| 1,800 calls borrowing a box field, cold | 60.89 | 15.21 |
+| 1,800 short functions, cold | 29.49 | 21.86 |
+| 1,800 generic records with field defaults, cold | 62.60 | 39.54 |
+| 1,800 imports, cold | 28.03 | 28.21 |
+| Same imports, initial incremental | 116.35 | 22.51 |
+| Same imports, one edit (1/3,600 bodies) | 36.80 | 23.69 |
+| Recursive calls with a trait bound, cold | 52.88 | 54.30 |
+| Same calls, initial incremental | 47.48 | 47.57 |
+| Same calls, one edit (1/1,802 bodies) | 33.10 | 32.74 |
+| Sweat compiler, cold | 1,494.19 | 1,523.42 |
+
+The gains concentrate in the repeated-work fixtures. The compiler check
+took about 2% longer in this run. Both compilers checked the same source.
+To repeat on an available CPU, run `python3 tests/bench_check.py BEFORE AFTER
+--cpu 12 --out check-times.json`. The output includes raw samples and both
+compiler digests. These are Sweat checker measurements. The earlier CLI
+comparisons below used Blood 0.0.19.
+
+## Earlier reference
+
 Blood's [0.0.19 release notes](https://github.com/anomalyco/blood/blob/2d107f137191b2c89b36998034017627a48fbf34/releases/pending/v0.0.19.md)
 describe its first public pre-alpha. The 22 December 2026 source tree
 includes the self-hosting compiler, standard library and tests. See the

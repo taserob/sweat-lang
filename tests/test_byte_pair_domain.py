@@ -561,14 +561,23 @@ def check_asm(exe: Path, simd: bool):
         assert m, fn
         body = m[1]
         want = simd and fn in VECTORIZED_FNS
-        assert ("psadbw" in body) == want, (fn, simd, body)
+        has_sum = "psadbw" in body and "paddq" in body
+        has_mask = "pmovmskb" in body and "popcnt" in body and "_SW_byte_cpu" in body
+        assert (has_sum or has_mask) == want, (fn, simd, body)
+        if not want:
+            assert not any(op in body for op in ("psadbw", "pmovmskb", "popcnt")), (fn, body)
         if want and fn not in ("inversions", "inversions_rev"):
             assert body.count("movdqu") >= 2, (fn, body)
-        if want and fn == "inversions":
-            # Verify nested inversions does NOT push/pop a second callee-saved reg inside the outer loop
-            # and hoists the XMM4 ones splat load once before the outer loop.
+        if want and fn in ("inversions", "inversions_rev"):
+            # Hoist the invariant ones vector above the outer loop. Only
+            # the byte pivot may be broadcast again on each iteration.
+            assert has_sum and "_SW_byte_cpu" not in body, body
             assert "push   %r13" not in body and "pop    %r13" not in body, body
-            assert body.count("$0x1010101,%esi") == 1, body
+            splat = re.findall(r"\bmov\s+\$0x1010101,%\w+", body)
+            assert len(splat) == 1 and body.index(splat[0]) < body.index("movzbl"), body
+            start = int(re.search(r"^\s*([\da-f]+):.*" + re.escape(splat[0]), body, re.M)[1], 16)
+            targets = [int(m, 16) for m in re.findall(r"\bj\w+\s+([\da-f]+) <", body)]
+            assert targets and min(targets) > start, body
 
 
 def check_notes(output: str):

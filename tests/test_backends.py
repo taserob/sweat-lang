@@ -1875,7 +1875,7 @@ fn main() io {
 def check_environment_lookup(compiler, td):
     package = make_pkg(td, "env_access", r'''@forbid(unsafe)
 module env_access.main
-use std.env (all_env, take_and_scrub, var_opt)
+use std.env (all_env, take_and_scrub, var_opt, var_view)
 use std.rt (heap_alloc_count, heap_live_count)
 
 fn verify() io {
@@ -1888,6 +1888,20 @@ fn verify() io {
   assert var_opt("KEY\0suffix").is_none() && var_opt("KEY=x").is_none()
   assert var_opt("").is_none()
   assert var_opt("EMPTY").unwrap_or("missing") == ""
+  assert var_view(long).is_none() && var_view("").is_none()
+  assert var_view("KE").is_none() && var_view("MISS").is_none()
+  assert var_view("KEY\0suffix").is_none() && var_view("KEY=x").is_none()
+  let empty = var_view("EMPTY") else panic("missing empty")
+  assert empty.is_empty()
+  let borrowed = var_view("KEY") else panic("missing view")
+  assert #borrowed == 8194 && borrowed[0] == 120 && borrowed[1] == 61
+  var fields = borrowed
+  let key = (inout fields).read_until(61u8) else panic("missing key")
+  assert key.size == 1 && key[0] == 120 && fields.size == 8192
+  let value = (inout fields).read_until(61u8) else panic("missing value")
+  assert value.size == 8192 && value[8191] == 169
+  assert fields.is_empty() && (inout fields).read_until(61u8).is_none()
+  assert #borrowed == 8194
   assert take_and_scrub("").is_none() && take_and_scrub("KEY=x").is_none()
   assert take_and_scrub("KEY\0suffix").is_none() && take_and_scrub("EMPTY").is_none()
   assert heap_alloc_count() == before
@@ -1896,6 +1910,10 @@ fn verify() io {
   assert heap_alloc_count() == before + 1u64
   let bytes = take_and_scrub("KEY") else panic("missing bytes")
   assert heap_alloc_count() == before + 2u64
+  assert #borrowed == 8194 && borrowed[0] == 0 && borrowed[8193] == 0
+  assert value[8191] == 0 && key[0] == 0
+  let scrubbed = var_view("KEY") else panic("removed key")
+  assert scrubbed.is_empty()
   assert saved == "x=" + "é".repeat(4096usize) && String.from_bytes(bytes) == saved
   assert take_and_scrub("KEY").is_none()
   assert var_opt("KEY").unwrap_or("missing") == ""
@@ -1929,6 +1947,30 @@ fn main() io {
                 result = subprocess.run([*runner, exe], env=env, capture_output=True, text=True, timeout=30)
                 check(result.returncode == 0 and not result.stdout and not result.stderr,
                       f"{label} copies only the matching value and scrubs it once", result)
+    # Heap counters are Linux-only. Exercise the portable view API separately.
+    views = make_pkg(td, "startup_fields", r'''@forbid(unsafe)
+module startup_fields.main
+use std.env (var_view)
+
+fn main() io {
+  let input = var_view("FIELDS") else panic("missing fields")
+  var fields = input
+  let first = (inout fields).read_until(58u8) else panic("missing first")
+  assert first.to_string() == "abc" && fields.size == 1 && fields[0] == 255
+}
+''')
+    for target in ("x86_64-linux-android", "aarch64-linux-android", "macos-aarch64", "windows-x64"):
+        flags = [] if target.endswith("android") else ["--desktop-runtime"]
+        exe = os.path.join(td, "startup-" + target)
+        result = build(compiler, views, exe, ["--target", target, "--release", "--strip",
+                                              "--forbid-unsafe", *flags])
+        check(result.returncode == 0, f"borrowed startup fields build for {target}", result.stderr)
+        if result.returncode == 0 and target.endswith("android"):
+            runner = [QEMU] if target.startswith("aarch64") else []
+            result = subprocess.run([*runner, exe], env={b"FIELDS": b"abc:\xff"},
+                                    capture_output=True, timeout=30)
+            check(result.returncode == 0 and not result.stdout and not result.stderr,
+                  f"{target} preserves non-UTF-8 fields", result)
 
 
 def check_environment_duplicates(compiler, td):
@@ -1947,7 +1989,7 @@ raise OSError(get_errno(), "execve")
 """
     package = make_pkg(td, "env_duplicates", r'''@forbid(unsafe)
 module env_duplicates.main
-use std.env (all_env, arg_count, current_exe, take_and_scrub, var_opt)
+use std.env (all_env, arg_count, current_exe, take_and_scrub, var_opt, var_view)
 use std.proc (Command)
 
 fn check_scrubbed(overridden: Bool) io {
@@ -1972,6 +2014,10 @@ fn main() io fails IoError -> Unit {
   assert var_opt("").is_none() && var_opt("NOEQ").is_none() && var_opt("KEEP=a").is_none()
   assert var_opt("DUP").unwrap_or("") == "first"
   assert var_opt("BLANK").unwrap_or("missing") == ""
+  assert var_view("NOEQ").is_none() && var_view("").is_none()
+  let view = var_view("DUP") else panic("missing duplicate")
+  let blank = var_view("BLANK") else panic("missing blank")
+  assert view.to_string() == "first" && blank.is_empty()
   let first = take_and_scrub("DUP") else panic("missing first")
   let second = take_and_scrub("BLANK") else panic("missing later")
   assert String.from_bytes(first) == "first" && String.from_bytes(second) == "later"

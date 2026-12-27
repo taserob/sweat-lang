@@ -5,9 +5,10 @@ This directory holds the proposed standalone Sweat adapter for the
 study, plus its generic proof/validation tests and independent verification
 harness.
 
-This adapter targets Sweat 1.1.7. The [upstream submission](https://github.com/ParkerrDev/language-index/pull/4)
-has independent pins. Verify the signed compiler and run upstream `make try`
-before updating those pins. Measurements from local replays are unofficial.
+This development adapter requires Sweat's `dispatch` declarations. The
+[Edition 16 baseline](https://github.com/ParkerrDev/language-index/issues/15)
+uses Sweat 1.2.7. Verify the signed compiler and run upstream `make try`
+before updating the public port. Measurements from local replays are unofficial.
 
 ## Attribution and licence
 
@@ -18,10 +19,8 @@ before updating those pins. Measurements from local replays are unofficial.
 - Sweat is licensed under the MIT License; see the Sweat repository `LICENSE`.
 - The adapter follows the community-port submission rules assigned by
   `evaluation/matched/edition9.md` and `CONTRIBUTING.md` and records its
-  choices in its opening docstring. As in BuildLang, the proposal uses the
-  shared tree names and formatter-accepted one-line kernels. Confirm that
-  interpretation with the maintainers before submission: Edition 6 used
-  a `v` prefix. `VERSION`, `REVISION` and `DIGEST` stay
+  choices in its opening docstring. It uses the shared tree names and
+  formatter-accepted one-line arms. `VERSION`, `REVISION` and `DIGEST` stay
   blank until a published compiler release supports the emitted syntax/APIs;
   do not fabricate them from a local build.
 
@@ -29,12 +28,10 @@ before updating those pins. Measurements from local replays are unofficial.
 
 - `sweat.py` — standalone catalogue adapter proposal (`kernels()`, `files()`,
   `build(folder, tools)`); the published upstream baseline it would replace
-  is the Sweat 1.1.2 community port. It uses only
+  is the Sweat 1.2.7 community port. It uses only
   upstream relative imports (`..cases`, `..emit`, `.step`). Its opening
-  docstring explains its rewrites. The 1.1.7 formatter spaces
-  a plain short declaration (`f x = ...`) and keeps `->name=` attached.
-  `VERSION`/`REVISION`/`DIGEST` remain blank pending a published compiler.
-- `test_sweat.py` — 74 unittest methods in 9 classes. The generic
+  docstring explains its rewrites and the accounting of complete arm lines.
+- `test_sweat.py` — the generic
   proof/validation tests cover inclusive-loop bounds and overflow proofs,
   the `x - x/k` correlation, offsets, liveness, checked traps, the
   `Int.min` literal (valid as a value, trapping as a table index), signed
@@ -42,8 +39,8 @@ before updating those pins. Measurements from local replays are unofficial.
   single-statement bodies, hoisting across removed loop declarations and
   hoisting through rewritten ranges, full byte scans, byte/indexed and
   strided loops, `min=`/`max=`, `#s`, named results, `for pat = iter`,
-  reductions (`sum`/`count`/`max(seed)`/`any`/`all`) including SPEC 12.4
-  guard shielding, outside-guard `max` tail folds, prefix-search `all`
+  reductions (`sum`, `product`, `count`, `min`, `max`, `find`, `streak`,
+  `chain`, `any`, `all`) including SPEC 12.4 guard shielding, extremum seeds, prefix-search `all`
   tests and their rejections, `.abs()` trap proofs, byte-element fallbacks when an
   element outlives its loop or is stored to, reduction
   substitution-versus-materialization trap order, nonzero count seeds, and
@@ -54,31 +51,31 @@ before updating those pins. Measurements from local replays are unofficial.
   harness snapshot, the read-only tokenizer cache, the synthetic schedule
   and raw observations, and scoring with diagnostic controls. Compiled
   probes run only when a compiler is supplied (`--compiler` or
-  `SWEAT_COMPILER`): the generic probe then replays the 288 checks below,
+  `SWEAT_COMPILER`): the generic probe then replays the checks below,
   and the `min=`/`max=`/`var`-list, strided-loop and outside-guard
   `max`/prefix-search tests additionally compile their small probes.
 - `verify.py` — independent verification harness. It checks the interface
-  and blank release metadata, attribution, exact canonical source bytes
-  (8,565 bytes, by length/SHA-256 and byte-for-byte against an optional
+  and release pins, attribution, exact canonical source bytes
+  (by length/SHA-256 and byte-for-byte against an optional
   reference), the 96-kernel/driver structure (22 numeric, 74 text),
-  `fmt --check --no-cache`, `check --forbid-unsafe --no-cache --human`,
-  `adapter.build()`, and 288 generic probe launches: its synthetic cases
-  are rendered in both original and rewritten form into one compiled
-  probe program and checked against independent expected values and trap
-  reasons. It then locally replays the pinned Edition 10 base and
+  `fmt --check --no-cache`, warning-free `check --forbid-unsafe --no-cache --human`,
+  `adapter.build()`, and generic probe launches: it compiles synthetic cases
+  as original and rewritten short functions and as dispatch arms and
+  checks all three against independent expected values and trap reasons.
+  It then locally replays the pinned Edition 16 base and
   base+extra batches (288 launches, 33,940 answers), a zero-allocation
   replay of the same 288 launches with a positive control, and a
   differential edge suite against a locally built unmodified upstream
-  (published Sweat 1.1.2) baseline: 5,675 kernel inputs and 15 driver
+  (published Sweat 1.2.7) baseline: 5,675 kernel inputs and 15 driver
   cases (11,380 launches across both binaries; 304 candidate traps), plus
   3 multi-input buffered-panic checks recorded in the edge fingerprint.
   The verifier pins the upstream translator, oracle and extra-case files,
   the 48 C source trees, the emitted source and baseline source, and both
   complete sequences of inputs and expected answers. Passing it locally
-  is evidence for this proposal only; it is not an official Edition 10
+  is evidence for this proposal only; it is not an official Edition 16
   entry, timing run or score.
-- `compare.py` — local replay of the two timed sessions against the four
-  languages ahead of Sweat in Edition 10, published Sweat, the C anchor and
+- `compare.py` — local replay of the two timed sessions against Metal,
+  Omega, BuildLang, H0, published Sweat, the C anchor and
   optional additional entries. `--preflight-only` stops after the pinned
   batch checks below and writes `preflight.json` instead of timing.
   `test_compare_extra.py` checks extra entries,
@@ -94,7 +91,7 @@ repository root:
 python3 -B tests/language_index/verify.py \
   --index /path/to/language-index \
   --compiler /path/to/bin/sweat \
-  --archive /path/to/canonical.swt
+  --archive /path/to/canonical.swt --baseline /path/to/reference-suites/Sweat
 
 python3 -B tests/language_index/test_sweat.py \
   --index /path/to/language-index \
@@ -107,8 +104,9 @@ python3 -B tests/language_index/test_compare_extra.py \
 For `verify.py`, `--archive` is optional; it accepts a canonical `.swt` file,
 a directory containing `tree-ranges.swt` or `adapters/tree-ranges.swt`, or a tar/tar.gz archive containing
 `adapters/tree-ranges.swt`. Without it,
-the harness still checks the canonical 8,565-byte source by length and
-SHA-256 and verifies all structural counts. `--work-dir PATH` can pin a
+the harness still checks the canonical source by length and SHA-256 and
+verifies all structural counts. The optional `--baseline` adds a second
+edge comparison with the hash-pinned Edition 16 executable. `--work-dir PATH` can pin a
 private work directory used for HOME, `TMPDIR`, `XDG_CACHE_HOME`,
 `SWEAT_CACHE_DIR`, builds and temporary files; it must be outside the
 Language Index checkout and empty if it already exists. Otherwise a fresh
@@ -122,18 +120,221 @@ zero-initialized `var name` and `var table[257]` declarations including
 merged `var` lists, named results (`->name=` and `->name=init:`),
 single-statement bodies including nested loop controls and tail-of-scope
 `:` bodies, checked postfix updates, `v min=`/`v max=`, ternary
-conditionals, checked `E.abs()`, containment (`E in LO..=HI`, `LO..HI`
+conditionals, checked `E.abs()` and `E.square()`, containment (`E in LO..=HI`, `LO..HI`
 or a list of distinct literals), the `#s` prefix
 length (exactly `s.size` on an `ArgView`), `for pat = iter` counted
-ranges (`..`/`..=`, `by 2` strides), byte and indexed iteration
-(`for x=s` / `for i,x=s`), reductions (`sum`/`count`/`max(seed)`/
-`any`/`all` with chained clauses), `s[i]` indexing, `StackBufWriter`,
-and the `run_num`/`run_txt` dispatch functions. Builds use
+ranges (`..`/`..=`, `by 2` strides), mutable `while` counters, `steps` and
+`bisect` expressions, `bits`, `digits` and `quotients` clauses, `pack`,
+byte and indexed iteration
+(`for x=s` / `for i,x=s`), reductions (`sum`, `product`, `count`,
+`min`, `max`, `find`, `streak`, `chain`, `any`, `all` with chained clauses), `s[i]` indexing, `StackBufWriter`,
+and `dispatch` declarations with range groups, `each` bindings, checked
+views and named spans. Builds use
 `--release --strip --forbid-unsafe --no-cache`; Sweat's `--strip` omits
 DWARF and retains the ELF symbol table. The verifier's ELF check
 requires both local builds (candidate and upstream baseline) to be
 static x86-64 PIEs with no interpreter or dynamic segment, no writable
 executable segments, and a non-executable stack.
+
+## Dispatch and source accounting
+
+`run_num` and `run_txt` share their signatures and declarations across
+consecutive groups of arms. Each invocation gets fresh locals. The generator
+can share a first-use initializer only if it recurs in the group and is a
+signed `Int` literal, a copy of `n`, or the fresh 257-element table. An earlier read,
+assignment, conflicting loop binding or declaration hoist blocks the move.
+The result `v` starts at zero. A nonzero result initialization or a later reset
+remains in the arm.
+
+The generator names a positive literal modulus of at least four digits if it
+appears in three or more distinct arms. `const MOD: Int = 1000003` is shared
+by seven arms. Each `%`, `%=` or `mod` remains at its original evaluation point.
+The compiler resolves the declaration before applying its range proofs.
+A counted statement loop that never reads or writes its position uses `_`;
+this rule does not apply to a `find` that returns its position.
+
+When two implicit ranges have matching strides, `before` visits the earlier
+positions and `after` the later ones. A named span supplies both bounds and
+the stride. Other ranges retain explicit headers. `sum.square` and `sum.abs`
+apply a method to each contribution after the guard. `sum exclusive sum`
+replaces two private, initially zero counters only when the old prefix is
+added to the total before each checked prefix update.
+
+`argmax` and `argmin` retain the first equal score. An index initially zero
+and updated on strict comparisons from one can scan from zero when all
+scores read the same unchanged table or input and the initial score is
+safe to read. The index stays zero for an empty input.
+
+An arithmetic update chain can replace a left-associated expression ending
+in a division or remainder. For example, `h*=base +=x %=m` reads `h` once,
+checks the multiply before evaluating `x`, then stores the final result.
+The leftmost operand must be the destination name or the same table cell
+with an identical atomic index. In `table[j]+=table[k] %=m`, even if `j`
+and `k` are equal, the second read sees the original cell. The compiler
+saves the index before the first read and writes only the final result.
+
+A final `P?1:0` may use `flag P`. In `flag ready&&all:...` the final
+reduction extends to the end of the arm. Earlier reductions keep their
+parentheses, and a leading `(`, `[` or `-` keeps the ternary syntax to
+avoid changing the interpretation of a name or call.
+
+The generator can share a byte comparison across three or more arms,
+including its logical complement. `i > 0` may become `!first` only when
+`i` stays nonnegative. To use `rising` for `prev < x`, it also needs proof
+that reading the current byte first cannot trap. Guards stay in the arms.
+
+A `while` counter retains its live test, updates of the counter in the body
+and the checked final step. For example, `while 2..=:` can still overflow
+on leaving an iteration at `Int.max`. Only a private first-use declaration
+initialized by a literal, `n` or `len(s)` can move to the loop header.
+The counter must be dead after the loop. If the two branches of a final
+conditional add different positive constants to that counter, the smaller
+step is common to both paths. The extra addition stays at the end of the
+larger branch, immediately before the common step. Either both additions
+fit or the original addition would have overflowed.
+
+A loop with just `acc = (acc * E) // D` and a final `return acc` can
+use `product ... over D:E` when `acc` starts at one. Addition uses `sum`
+with a zero seed; remainder uses `mod`. The accumulator must have no
+other uses, including in the bound, `E`, or `D`. The checked update
+precedes evaluation of `D` on each iteration. A counted range requires
+the existing step proof; otherwise the reduction keeps the counter
+`while`, including its final checked increment.
+
+`pack 17 mod 101:x-1` represents a byte traversal with the single update
+`h = (h * 17 + (x - 1)) % 101` and a final `return h`. The accumulator
+must start at zero and cannot appear in the contribution. The multiplier
+and optional modulus must be positive literals, with the multiplier at
+least two. Parentheses matter: `h * 17 + x - 1` keeps its original order
+because adding `x` before the subtraction could overflow.
+
+When the final `while` ends in an increment by one of the scalar returned
+immediately afterward, `steps` can return that scalar. It keeps the live
+condition and every operation before the increment. The seed must be a
+first-use invariant and still appears in the arm when nonzero. For example,
+`steps(1) divisions(128)` starts at one. A counter used in the condition
+or body needs its own local name. An earlier increment stays in place,
+since its overflow must precede any trap in a following statement.
+
+The adapter can turn a private, unit-step search into `find`, `all` or
+`any` with a live `while` test. A descending search must decrement by
+one and stop at an exclusive lower bound. A shared initializer must
+match exactly before the arm can use `inout`. In a counted search,
+`find:predicate -> value` preserves evaluation of `value` only on a hit.
+For `steps .. while` the written condition remains the only loop test:
+no extra length check can hide an out-of-bounds trap.
+
+`bisect` requires a complete two-bound search that returns the lower bound.
+Its test must be `lo < hi` with advancement to `mid + 1`, or `lo + 1 < hi`
+with advancement to `mid`. Both set the upper bound to `mid` on false.
+The midpoint assignment must be exactly `(lo + hi) // 2` and the lower
+bound must start at a nonnegative literal. Every sum that reaches division
+is therefore nonnegative, so rounding down gives the same result. The
+predicate may still trap, and must not refer to either hidden endpoint.
+
+The generator recognizes a top-level traversal of a private integer when
+the last statement divides it by 2 or 10 and every other body access is
+the corresponding remainder. The value must be dead after the loop. A
+strict positive test gives `bits` or `digits`; an exact zero-based count
+with an unused index gives a fixed width, including for negative inputs.
+The digit binding is fresh. An isolated addition of that digit into the
+zero-initialized final result becomes `sum`. An update that multiplies
+the zero-initialized accumulator by the base before adding the item
+becomes `pack`. A loop that divides before adding the new value can use
+`sum quotients`. Other updates, branches and early returns stay in order
+in the loop body.
+
+`steps divisions(d)` requires division by a constant `d >= 2` followed by
+an increment of the returned variable while the source is at least `d`.
+`steps exact divisions(d)` requires a zero remainder and increments
+before the division. This preserves signed division and the checked
+increment even when the source stays zero. If three or more numeric arms
+use the same scalar for these operations, `digits of` names the shared
+source. Each operation takes its own snapshot at the original loop entry.
+
+For a scalar `x` and a scalar or integer literal `d`, `d divides x`
+tests `x % d == 0`. Only plain reads can change order. A loop whose
+entire body divides that same `x` by the same `d` can use `while x/=d
+exactly`. This retains the updated value and reads the divisor on every
+test and update. Any guard, counter or other surrounding operation
+remains in the arm.
+
+The approach follows the shared short blocks of
+[Metal](https://github.com/ParkerrDev/language-index/blob/f1d21eb503db18444c5b8205741a082271b0510b/evaluation/matched/edition12.md#metal)
+and [Omega](https://github.com/ParkerrDev/language-index/blob/f1d21eb503db18444c5b8205741a082271b0510b/evaluation/matched/edition13.md#omega).
+The complete source includes both dispatch headers, the common declarations
+(including `var table[257]`), `each`, `view`, `span`, range labels, fallback arms and driver.
+`kernels()` counts every full arm line without indentation, including the
+selector on a standalone arm. All task-specific statements, including
+table reads and writes, are in those lines. `verify.py` recovers the lines
+independently, checks range lengths and selector ownership, and requires
+every measured string to occur exactly once in the source.
+
+The parameter views `length = #s` and `middle = #s / 2` expand at the
+point of use. A quotient requires a direct length or an eligible alias and
+a literal divisor greater than one. After naming quotients that occur in
+three or more distinct arms, the generator counts the remaining length
+reads separately. It names the length only if at least three arms still use
+it. Direct uses occur in 13 arms and the half-length occurs in three. A
+cached length or half-length with several reads can stay in a local.
+
+An adjacent run can use `chain` when a single unfiltered increasing loop
+starts at zero, the private run counter resets to one, and `i > 0` is
+the first conjunct. An empty sequence gives zero and the first item starts
+a run of one without evaluating the body. All later items evaluate the
+remaining comparisons in order, including checked neighbor reads.
+
+Within an implicit iteration, the centered `each` window gives `i`
+the position and names only the constant-offset byte reads used by
+the group. For example, `prev` is `s[i-1]`. The generator also names a
+byte offset (`view decimal = x - 48`) or index boundary test
+(`view first = i == 0`) when the identical operation occurs in at least
+three different arms. A view is a single operation on the original
+binding at its point of use. The generator never reassociates `a+x-48`
+to `a+(x-48)`, which could remove an overflow. Guards and early exits
+still shield neighbor reads. Index-only `each i = n` abbreviates the numeric loop. For
+example, `for 1..=` includes `n` when the ordinary inclusive-loop
+proof allows it. Aliases stay
+explicit when a binding or another use of the name would conflict. When
+`i` already denotes a byte after loop rewriting, it becomes `x` in the
+implicit body, including inside an index such as `s[x]`.
+
+The generator uses a second window if at least three arms can share
+that level without capturing any names. With `each j, [back, y, z] = s`,
+`count for ..i:y<x` counts earlier, smaller bytes. The suffix `i+1..`
+starts immediately after the outer position. A written endpoint replaces
+the default extent, even when a later use of the byte could trap.
+Explicit clauses keep their bindings and leave the next default available.
+For each clause, the generator checks the remaining headers, filter and
+body for conflicts. Nested searches returning the byte retain their explicit
+binding so they cannot return the position by mistake.
+
+For a cluster of at least three distinct fixed byte positions, `at` can
+place one window at the midpoint when every offset fits. For example,
+`at 5:prev+x-next` reads bytes 4, 5 and 6 in that order. Each index
+calculation produces the original nonnegative `Int` literal, even at
+the ends of the integer range. The window makes no eager reads.
+Inside an iteration a fresh local position can bind the next window
+with `at j=expr:` when at least two accesses use it. The initializer
+stays in its original scope and runs once; writes to `j` still affect
+subsequent byte and table accesses. Conflicting names or a position
+needed outside the block keep the explicit declaration.
+
+An indexed view uses the same three-arm minimum. `view bucket = table[decimal]`
+refers to the current checked table entry. For example, `max:bucket++ bucket`
+increments the entry, then reads its new value for the maximum. Another
+byte offset or a position index cannot use this view. `slot` and `column`
+denote `table[i]` and `table[j]` in their own windows. The verifier expands
+indexed views when counting table reads and updates, and checks that the
+complete original arm lines are the ones returned for scoring.
+
+After checking loop eligibility, the generator counts equal ranges across
+distinct arms. It names a range only when at least three arms share the
+start, endpoint, any trailing subtraction and step. For example,
+`span pairs = 0..#s by 2` supplies the range in `sum pairs:decimal*paired`.
+The loop still visits an unmatched final position for an odd length. Its
+checked `paired` read traps if reached. A named span never introduces
+padding, prefetches a byte or shortens the input.
 
 Loop and index semantics are proof-gated, not a blanket keep-or-drop of
 `i`. A counted-loop index still denotes its position in a counted range
@@ -145,6 +346,11 @@ not read after the loop, is never stored to in the remaining body and
 every such read is replaced by the byte value itself and the loop is
 `for i=s` with `i` denoting the byte, not the position. An element read
 after its loop or stored to stays a counted loop (`for i=#s`, `x:=s[i]`).
+Private byte aliases can use the common element name only when no other
+index, element or neighbor binding would be captured. In a nested search,
+`any j=s` requires every read of the original position to be `s[j]`.
+A failing guard before an `any` that rejects a match can become a
+short-circuit conjunction with `all` of the negated test.
 The same proof permits adding or subtracting a literal from 0 to 255
 at each use of the byte. Those operations fit in signed `Int`. A zero
 store immediately after table initialization is redundant only when its
@@ -153,11 +359,23 @@ Strided `by 2` loops fire only when the `+2` step provably cannot
 overflow. Reductions preserve evaluation and trap order: a guard is
 emitted only when the original `if` wrapped the pre-statements and the
 update together (SPEC 12.4 shields the whole body); an outside-prefix
-predicate folds into the tail for `count`/`sum`, and for `max` folds to
+predicate folds into the tail for `count`/`sum`/`product`, and for `min` or `max` folds to
 `G ? E : seed` only when the seed is entry-safe (a literal, `n`, `#s`, or
 `-literal`), so the fallback re-evaluates to the same trapless value and
-is a no-op against an accumulator that starts at the seed and only
-rises. Decrement accumulators and nonzero `sum` seeds are never
+is a no-op against an accumulator that starts at the seed and is
+monotone. A product needs an initial factor of one and still evaluates
+later factors after a zero. `find` preserves the first matching binding
+and requires a trap-free invariant miss value. When a unit-step loop from
+positive literal `D` up to `#s` only tests a predicate and returns `i-D`
+on success, `find` uses the position relative to that start. The upper
+bound becomes `#s-D` and the original index is `i+D`. Neither expression
+can overflow, and the accesses stay in their original order. A private
+`t=E; a=b; b=t` becomes `a, b=b, E` only for two existing scalar
+destinations and a pure expression: the old `b` is safe to read before
+`E`, and the writes still wait until `E` succeeds. `streak` replaces the
+increment/reset and maximum only for an otherwise private, zero-initialized
+run counter. It preserves the entire predicate, including the guard before
+the first neighbor read. Decrement accumulators and nonzero `sum` seeds are never
 folded into a reduction. A descending search keeps its original order
 and early exit (its inner prefix condition may become an `all` test),
 and an accumulator update is never hoisted ahead of
@@ -187,6 +405,12 @@ and precede any other expression that could trap. In a return of
 `x<0?-x:x`, `x.abs()` preserves the checked negation's overflow at
 `Int.min`. Folding `v-=x` into `v+=x.abs()` still requires proof that
 `x` cannot be `Int.min`: subtracting that value can succeed.
+For `d=E` followed by a reduction of `d*d`, `E.square()` evaluates `E`
+once and checks the same product. A sum of two such squares requires
+the same order of private initializers and a bound on the first value:
+its square must fit before the generator can move that multiplication
+ahead of the second initializer. A failing subscript in the latter must
+still win over a possible multiplication overflow.
 
 Hoisting is the generic tree-scoping mechanism the verifier constrains
 for the shared trees: tree variables are function-scoped while Sweat
@@ -205,30 +429,22 @@ exactly once, never hoisted and never read before its definition, is
 inlined as direct `#s` reads (the `ArgView` parameter is immutable and a
 counted loop snapshots its bound once). The verifier and
 `SharedTreeTests` count 34 such tasks; `rotation` is not among them, so
-its `size` name remains (`size:=#s`), while `period` keeps only the
-named-result header (`->size=#s:`) and reads `#s` directly. Canonical
-counts in the emitted kernels are:
-52 `for`, 28 `while`, 43 textual `var ` occurrences (merged lists mean
-49 declared names in all, 12 of them `table[257]` and 37 others; each
-`var name`/`var table[257]` binding initializes an `Int`/zero-filled
-table to zero per execution), 1 `else if`, 46 postfix `++`/`--`
-occurrences (4 of them `table[...]++`) and 1 textual `%=`. Compound
-rewrites counted on the rewritten AST are a separate number: 5.
+its `size` name remains (`size:=length`), while `period` reads `length` directly.
+The verifier pins counts of loop constructs, local declarations, table
+users, and updates separately from the rules applied to the input AST.
 Loop-candidate rules over the 96 trees are `simple` 83, `offset` 5,
 `inclusive_body_dominates_exit` 4, `inclusive_bound_lt_intmax` 3 and
-`inclusive_literal` 1. The full source contains 62 `#s`, 7 ` by 2`,
-5 ` min=`, 7 ` max=` and 2 semicolons. A leading integer literal in a
+`inclusive_literal` 1. A leading integer literal in a
 table index gets an `i64` suffix when needed to keep intermediate
 arithmetic signed.
 
 **Buffered output on panic.** The candidate flushes its writer when full and
 at successful completion. If a later input panics, earlier lines still in
-the buffer are lost. The published driver prints each line immediately.
-The verifier checks this difference separately for `root`, `coins` and
-`edit`, including the failing kernel and reason. In the pinned official
-batches all inputs finish normally and require byte-identical output and
-empty stderr; the buffered-panic difference is outside those batches and
-is checked only by the edge suite.
+the buffer are lost. The Edition 16 driver has the same behavior.
+The verifier checks this explicitly for `root`, `coins` and `edit`,
+using the dispatch name and source line to identify the failing kernel.
+It requires the same checked panic reason and the same buffered output.
+The pinned official batches require byte-identical output and empty stderr.
 
 **Allocation check.** `verify.py` builds a separate executable that reads
 `std.rt.heap_alloc_count()` after the driver returns. All 288 launches in
@@ -241,10 +457,10 @@ probe; its memory score uses the upstream peak resident memory observer.
 
 ## Comparing suites locally
 
-Use Linux x86-64. The Edition 10 archive records revision
-`98ce25bee893b7c40051080bb499a0a75b86618c`. For replay use the later
-checkout `5d0e76e2efe02ad5391d533cc29193fc14a7615a` containing the
-Edition 10 collector, published data and scorer. Keep the
+Use Linux x86-64. The Edition 16 archive records revision
+`ff1e78f8976e5ca0c4b537b6796f5aa3f8b316b9`. For replay use the later
+checkout `f1d21eb503db18444c5b8205741a082271b0510b` containing the
+Edition 16 collector, published data and scorer. Keep the
 checkout, observer binaries, reference suites and archive read-only. This
 command imports upstream Python and executes native programs. Run it in an
 isolated environment with no network, a minimal environment, readable
@@ -252,12 +468,12 @@ isolated environment with no network, a minimal environment, readable
 identities and outputs; it does not provide a sandbox.
 
 - `--archive` here is the original **compressed trial JSON**
-  (`data/runs/20261220T101552296917Z.json.gz`), SHA-256
-  `065aa2a0f70ee3afd6c062eb9bf135241be9fbfe688b902564d23092b909d000`.
+  (`data/runs/20261226T213004594206Z.json.gz`), SHA-256
+  `104730f27897c5b0f1bc05e0ffa82212826034a1fb48ec37dadd3367896cd27d`.
 - `--bin-dir` must contain executable files named `meter`, `peak`, `C`,
   `Metal`, `BuildLang`, `Omega`, `H0` and `Sweat`. The last six are the
   standalone **suite executables**. Build or recover them using the
-  [upstream replay instructions](https://github.com/ParkerrDev/language-index/tree/5d0e76e2efe02ad5391d533cc29193fc14a7615a/evaluation/matched).
+  [upstream replay instructions](https://github.com/ParkerrDev/language-index/tree/f1d21eb503db18444c5b8205741a082271b0510b/evaluation/matched).
   The archive records the required observer and artifact hashes. Even a
   correct build with different bytes fails the comparison.
 - Install `tiktoken==0.14.0` and populate `TIKTOKEN_CACHE_DIR` in advance
@@ -271,7 +487,7 @@ identities and outputs; it does not provide a sandbox.
 
 ```sh
 python3 -B tests/language_index/compare.py \
-  --index /path/to/language-index --archive /path/to/edition10.json.gz \
+  --index /path/to/language-index --archive /path/to/edition16.json.gz \
   --bin-dir /path/to/reference-suites --compiler ./build/sweat-stage2 \
   --out /path/to/local-run-01 --cpu 2 --recompile --observe
 ```
@@ -295,11 +511,11 @@ can miss short periods of contention.
 built with this compiler. It also runs the edge and driver checks on both
 local builds before timing. Compare the recompilation with `Sweat` to isolate compiler and
 standard library changes. Candidate timings also include the effects of
-the new driver, particularly argument views and buffered output. Source
+the generated dispatch declarations. Source
 scores measure the emitted kernels, including their formatting, and exclude
 the driver. All entries run with equal-length executable paths, the same
-shuffled inputs and a common base environment limited to the collector settings
-and private work directories. Each program has one warmup and
+shuffled inputs and exactly the collector's `run.ENV` base environment.
+Only builds receive the private work directories. Each program has one warmup and
 four timed launches per session, in reversed pairs. Each launch checks 160
 answers and has a separate peak-memory observation. With `--recompile`,
 expect 271,520 preliminary correctness answers, 7,680 rows including warmups
@@ -307,7 +523,7 @@ and 983,040 timed answers excluding warmups.
 
 ### Widening the field with `--extra`
 
-Add `--extra NAME` (repeatable, exact Edition 10 archive name; quote names
+Add `--extra NAME` (repeatable, exact Edition 16 archive name; quote names
 with spaces or parentheses) to measure further entries in the same run. The
 default field, candidate/recompiled distinction and report are unchanged when
 `--extra` is absent; with extras, `ranks`, `index.rankRange`, sensitivity
@@ -346,10 +562,10 @@ the local builds at reproducible positions in each pair.
   file, archive run is a bare tool name plus literal flags, e.g.
   `gawk -f Suite.awk --`, `lua Suite.lua`): the tool's SHA-256 must equal the
   archive tool. Find it on `PATH`, or place the exact tool binary in
-  `--bin-dir` under the tool token (for example `bawk` for
-  `--extra 'Blood (bawk)'`, or an exact-version `node` for JavaScript).
+  `--bin-dir` under the tool token (for example `gawk` for
+  `--extra AWK`, or an exact-version `node` for JavaScript).
   A `--bin-dir/<tool>` file, when present, must match — there is no fallback.
-  The generated source is written into the private `work/NN/` folder and the
+  The generated source is written into the private `work/NNN/` folder and the
   tool is launched there through a same-length `suite` symlink, preserving
   the upstream argument order.
 - **Catalogue runtimes** with a `{tools}/…` launcher: put the pinned
@@ -372,7 +588,7 @@ the local builds at reproducible positions in each pair.
   Scala also requires `Scala/scala-library.jar` and `Scala/Suite.class`.
   The archive pins the object and library. The harness separately pins
   `Suite.class`, the static entry point reproduced by compiling the archived
-  `Suite.scala` twice with `scalac` 2.13.16. The report labels the origin of
+  `Suite.scala` twice with `scalac` 3.10.1. The report labels the origin of
   each companion hash. Only the exact upstream JVM commands are accepted.
 
 Input delivery follows the pinned catalogue `deliver()` function in the
@@ -385,20 +601,20 @@ identify every transitive library. Keep runtime trees read-only.
 
 ```sh
 python3 -B tests/language_index/compare.py \
-  --index /path/to/language-index --archive /path/to/edition10.json.gz \
+  --index /path/to/language-index --archive /path/to/edition16.json.gz \
   --bin-dir /path/to/reference-suites --compiler ./build/sweat-stage2 \
   --out /path/to/local-run-wide --cpu 2 --recompile --observe \
-  --extra Alien --extra Fire --extra Lua --extra 'Blood (bawk)'
+  --extra Alien --extra Fire --extra Lua --extra ZeroLang
 ```
 
 Refused before timing: unknown, duplicate, reference, candidate or unsafe
 names; source, artifact, companion or tool SHA mismatches; arbitrary launch
 commands, classpaths and environment overrides; unsupported layouts such as
 .NET DLL trees and Idris's runtime
-bundle; and fields over 99 entries (two-digit `work/NN/suite` paths).
+bundle; and fields over 105 entries (103 references plus two local builds).
 The harness checks the regenerated sources, tokens and launch commands
-against Edition 10. Native extras are copied to
-equal-length `work/NN/suite` paths like the references; interpreter argv0s
+against Edition 16. Native extras are copied to
+equal-length `work/NNN/suite` paths like the references; interpreter argv0s
 are equal-length through the tool symlink, while generated source filenames
 keep their upstream lengths. Every staged source, compiled payload and
 companion file is checked before and after collection. Interpreter launches use the same 20-second
@@ -415,7 +631,7 @@ the default field. It runs the same pre-timing path as a timed run:
 archive and scorer identities, reference source/tool checks,
 `classify_extras` for every `--extra`, the candidate source check, token
 counts, the local builds, staging of every suite at an equal-length
-`work/NN/suite` path, and `verify_official` for each staged suite,
+`work/NNN/suite` path, and `verify_official` for each staged suite,
 followed by re-hashing the staged files and observers. It then writes
 `preflight.json` and exits successfully without entering timed collection:
 no `meter`/`peak` launches, `rows.jsonl`, timed `report.json`, scoring,
@@ -439,7 +655,7 @@ Flag semantics in preflight mode are explicit:
 
 ```sh
 python3 -B tests/language_index/compare.py \
-  --index /path/to/language-index --archive /path/to/edition10.json.gz \
+  --index /path/to/language-index --archive /path/to/edition16.json.gz \
   --bin-dir /path/to/reference-suites --compiler ./build/sweat-stage2 \
   --out /path/to/local-preflight --cpu 2 --recompile \
   --extra Ada --extra Pascal --extra JavaScript --extra TypeScript --extra Tcl
@@ -468,7 +684,7 @@ per-program measurements, token counts, paired tests and scores. With
 `--recompile`, `differential` includes counts and a fingerprint of the edge
 arguments, outputs and normalized panic signatures. The verifier checks this
 fingerprint against a pinned value previously cross-checked with the published
-Sweat 1.1.2 executable, so two local builds cannot silently agree on a changed
+Sweat 1.2.7 executable, so two local builds cannot silently agree on a changed
 answer.
 Use the executable SHA-256 to identify a local development compiler; its
 version banner may still report the last release. The upstream scorer compares each cost with C on the same
@@ -477,7 +693,7 @@ time (ms), CPU time (ms), peak resident memory (KiB) and the three token
 counts. Overall costs are medians across family geometric means. The
 reported rank range omits one family at a time. It measures sensitivity to
 program selection. `ranks` and `index.rankRange` cover the candidate, C and
-the four leaders, plus any extras. Historical Sweat and its optional recompilation appear
+the four other native references, plus any extras. Historical Sweat and its optional recompilation appear
 as diagnostic controls with their own scores in `index.overall`.
 `sensitivity` reports each session separately and the range of unrounded
 candidate-minus-reference score margins when omitting each family in turn.
@@ -488,7 +704,7 @@ against C and 21 exploratory pairs. With it there are 7 and 28. The upstream
 analysis computes separate Holm adjustments and simultaneous intervals for
 these two groups. For each `[a, b, test]` in `pairs`, the ratio is `a/b`,
 `wins` counts families where `a` is faster, and `higher` means that `a`
-takes **more** time. Edition 10 used 91 and 4,186 comparisons respectively.
+takes **more** time. Edition 16 used 102 and 5,253 comparisons respectively.
 Repeat close results on a quiet host. The local ranks and statistical tests
 apply only to this subset; publishing a ranking requires fresh measurements
 of the full field.

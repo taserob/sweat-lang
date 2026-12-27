@@ -12,9 +12,11 @@ counters, transfer through another variable, branch joins, an exact
 modulus form (a = m-1), recurrences whose backedge bound comes from the
 remainder itself, and early-return guards. Mutation/aliasing (reassigned
 modulus, inout calls, shadowed modulus, call in the dividend) and
-unprovable dividends must retain the guarded fallback.
+unprovable dividends must retain the guarded fallback. For a growing
+modulus, compare batched additions with independent scalar steps.
 """
 import argparse
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -337,6 +339,74 @@ fn main() io {
 '''
 
 TRAPS = {
+    "split_sum_overflow": (r'''
+@inline(never)
+fn f(i: Int, v: Int, n: Int) -> Int {
+  while i < n {
+    v += 7
+    v %= i
+    i++
+  }
+  v
+}
+fn main() io { println("{f(Int.max - 4, Int.max - 13, Int.max)}") }
+''', "integer overflow"),
+    "split_product_overflow": (r'''
+@inline(never)
+fn f(i: Int, v: Int, n: Int) -> Int {
+  while i < n {
+    v *= i
+    v %= 109
+    i++
+  }
+  v
+}
+fn main() io { println("{f(2, Int.max, 20)}") }
+''', "integer overflow"),
+    "split_zero": (r'''
+@inline(never)
+fn f(i: Int, v: Int, n: Int) -> Int {
+  while i < n {
+    v += 11
+    v %= i
+    i++
+  }
+  v
+}
+fn main() io { println("{f(-5, 0, 12)}") }
+''', "division by zero"),
+    "growing_sum": (r'''
+@inline(never)
+fn f(i: Int, v: Int, n: Int) -> Int {
+  while i < n {
+    v = (v + 7) % i
+    i++
+  }
+  v
+}
+fn main() io { println("{f(Int.max - 4, Int.max - 13, Int.max)}") }
+''', "integer overflow"),
+    "growing_end": (r'''
+@inline(never)
+fn f(i: Int, n: Int) -> Int {
+  var v
+  while i <= n {
+    v = (v + 2) % i
+    i++
+  }
+  v
+}
+fn main() io { println("{f(Int.max - 80, Int.max)}") }
+''', "integer overflow"),
+    "growing_zero": (r'''
+@inline(never)
+fn f(i: Int, n: Int) -> Int {
+  var v
+  while i <= n { v = (3 + v) % i; i++ }
+  v
+}
+fn main() io { println("{f(-4, 30)}") }
+''', "division by zero"),
     "clearmod": (r'''
 fn clear(inout x: Int) { x = 0 }
 @inline(never)
@@ -550,6 +620,217 @@ def build(compiler, src, exe, *flags):
                     "-o", str(exe), *flags], check=True, capture_output=True, text=True)
 
 
+def split_modulus(compiler, work):
+    source = work / "split.swt"
+    source.write_text("""module split
+use std.io (println)
+const D: Int = 1019
+@inline(never)
+fn split_add(i: Int, v: Int, n: Int) -> (Int, Int) {
+  while i <= n { v += 11; v %= i; i++ }
+  (v, i)
+}
+@inline(never)
+fn split_mul(i: Int, v: Int, n: Int) -> (Int, Int) {
+  while i < n { v *= i; v %= D; i++ }
+  (v, i)
+}
+@inline(never)
+fn scaled_add(n: Int) -> Int { sum while k=2..=n mod k:11 }
+@inline(never)
+fn scaled_mul(n: Int) -> Int { product while k=2..n mod D:k }
+@inline(never)
+fn positive(v: Int, d: Int, n: Int) -> Int {
+  if d < 1 { return -77 }
+  for _ in 0..n { v %= d }
+  v
+}
+@inline(never)
+fn other_slot(i: Int, v: Int, n: Int) -> Int {
+  var r = 100001
+  while i <= n { v += 11; r %= i; i++ }
+  v + r
+}
+@inline(never)
+fn shifted(i: Int, v: Int, n: Int) -> Int {
+  while i <= n { v += 11; v %= i+1; i++ }
+  v
+}
+@inline(never)
+fn separate(i: Int, inout v: Int, n: Int) {
+  while i <= n { v += 11; v %= i; i++ }
+}
+fn main() io {
+  for start in [-100, 1, 2, 13, 92, 22000] {
+    for seed in [-77, 0, 1, 5, 1018, 1019, 1033] {
+      for length in 0..66 {
+        let a = split_add(start, seed, start+length)
+        let b = split_mul(start, seed, start+length)
+        println("{a.0} {a.1} {b.0} {b.1}")
+      }
+    }
+  }
+  for n in 0..257 { println("{scaled_add(n)} {scaled_mul(n)}") }
+  for d in [-1, 0, 1, 2, 5, 4294967299, 4611686018427387904, Int.max] {
+    for v in [Int.min, -11, -1, 0, 1, 4, 5, 6, 9, 10, 11, 4294967298, 4294967299, Int.max] {
+      println("{positive(v, d, 0)} {positive(v, d, 1)} {positive(v, d, 3)}")
+    }
+  }
+  var v = 3
+  separate(44, inout v, 119)
+  println("{v} {other_slot(44, 3, 119)} {shifted(44, 3, 119)}")
+}
+""")
+    expected_rows = []
+    for start in (-100, 1, 2, 13, 92, 22000):
+        for seed in (-77, 0, 1, 5, 1018, 1019, 1033):
+            for length in range(66):
+                stop = start + length
+                a = b = seed
+                for i in range(start, stop):
+                    a = rem(a + 11, i)
+                    b = rem(b * i, 1019)
+                expected_rows.append(f"{rem(a + 11, stop)} {stop+1} {b} {stop}")
+    for n in range(257):
+        a, b = 0, 1
+        for i in range(2, n+1):
+            a = rem(a + 11, i)
+            if i < n:
+                b = rem(b * i, 1019)
+        expected_rows.append(f"{a} {b}")
+    for d in (-1, 0, 1, 2, 5, 4294967299, 1 << 62, MAX):
+        for value in (MIN, -11, -1, 0, 1, 4, 5, 6, 9, 10, 11, 4294967298, 4294967299, MAX):
+            r = rem(value, d) if d > 0 else -77
+            expected_rows.append(f"{value if d > 0 else -77} {r} {r}")
+    v, r, w = 3, 100001, 3
+    for i in range(44, 120):
+        v, r, w = rem(v+11, i), rem(r, i), rem(w+11, i+1)
+    expected_rows.append(f"{v} {3 + 11*76 + r} {w}")
+    for mode, flags in MODES:
+        exe = work / f"split-{mode}"
+        build(compiler, source, exe, *flags, "--verify-codegen")
+        got = subprocess.check_output([exe], text=True, timeout=30).splitlines()
+        assert len(got) == len(expected_rows)
+        for j, (actual, want) in enumerate(zip(got, expected_rows)):
+            assert actual == want, (mode, j, actual, want)
+        if mode == "release" and platform.machine() == "x86_64" and shutil.which("objdump"):
+            from test_stack_depth import x64_instructions
+            fast = ("scaled_add", "split_add")
+            for name in (*fast, "other_slot", "shifted", "separate"):
+                ops = x64_instructions(exe, name)
+                assert any(op[0] == "cmova" for op in ops) == (name in fast), (name, ops)
+            for name in ("scaled_mul", "split_mul"):
+                ops = x64_instructions(exe, name)
+                assert sum(op[0] == "imul" for op in ops) >= 6, (name, ops)
+            ops = [op[0] for op in x64_instructions(exe, "positive")]
+            assert ops.count("jb") >= 2 and "jl" in ops and "idiv" in ops, ops
+        print(f"{mode} passed {len(got)} split modular updates, reductions and near misses")
+
+
+def growing_modulus(compiler, work):
+    native = platform.system() == "Linux" and platform.machine() == "x86_64"
+    source = work / "growing.swt"
+    code = ["module growing", "use std.io (println)"]
+    calls, expected_rows = [], []
+    for step in (1, 2, 3, 7, 8, 13, 127, 128):
+        code.append(f"const STEP{step}: Int = {step}")
+        for inclusive in (False, True):
+            name = f"grow{step}{'le' if inclusive else 'lt'}"
+            test = "<=" if inclusive else "<"
+            add = f"STEP{step} + v" if inclusive else f"v + {step}"
+            code.append(f"""@inline(never)
+fn {name}(start: Int, value: Int, n: Int) -> (Int, Int) {{
+  var i = start
+  var v = value
+  while i {test} n {{ v = ({add}) % i; i++ }}
+  (v, i)
+}}""")
+            # Both live-outs matter. Probe the exact step where the sum
+            # reaches i, empty and negative ranges, and full-width counters.
+            calls.append(f"""  for start in [Int.min, -100, 1, 2, 7, 23, 128, 997, 4294967301, Int.max - 64] {{
+    for seed in [Int.min, -128, -1, 0, 1, 5, 21, 126, 996, 4294967298] {{
+      for length in [0, 1, 2, 3, 8, 23, 63] {{
+        let pair = {name}(start, seed, start + length)
+        println("{{pair.0}} {{pair.1}}")
+      }}
+    }}
+  }}""")
+            for start in (MIN, -100, 1, 2, 7, 23, 128, 997, 4294967301, MAX - 64):
+                for seed in (MIN, -128, -1, 0, 1, 5, 21, 126, 996, 4294967298):
+                    for length in (0, 1, 2, 3, 8, 23, 63):
+                        value = seed
+                        end = start + length + inclusive
+                        for i in range(start, end):
+                            value = rem(value + step, i)
+                        expected_rows.append(f"{value} {end}")
+    code.append("""@inline(never)
+fn changed(i: Int, v: Int, n: Int) -> Int {
+  while i <= n { v = (v + 7) % i; n -= 2; i++ }
+  v
+}
+@inline(never)
+fn borrowed(i: Int, inout v: Int, n: Int) {
+  while i < n { v = (v + 7) % i; i++ }
+}
+@inline(never)
+fn different(i: Int, v: Int, n: Int) -> Int {
+  while i <= n { v = (v + 7) % n; i++ }
+  v
+}
+@inline(never)
+fn stride(i: Int, v: Int, n: Int) -> Int {
+  while i <= n { v = (v + 7) % i; i += 2 }
+  v
+}""")
+    calls.append("""  var value = 3
+  borrowed(41, inout value, 112)
+  println("{value} {changed(41, 3, 112)} {different(41, 3, 112)} {stride(41, 3, 112)}")""")
+
+    def reference(values):
+        v = 3
+        for divisor in values:
+            v = rem(v + 7, divisor)
+        return v
+
+    expected_rows.append(" ".join(str(reference(values)) for values in (
+        range(41, 112), range(41, 65), [112] * 72, range(41, 113, 2))))
+    source.write_text("\n".join([*code, "fn main() io {", *calls, "}"]) + "\n")
+    for mode, flags in MODES:
+        exe = work / f"growing-{mode}"
+        build(compiler, source, exe, *flags, "--verify-codegen")
+        got = subprocess.check_output([exe], text=True, timeout=30).splitlines()
+        assert len(got) == len(expected_rows)
+        for j, (actual, want) in enumerate(zip(got, expected_rows)):
+            assert actual == want, (mode, j, actual, want)
+        if native and mode == "release" and shutil.which("objdump"):
+            from test_stack_depth import x64_instructions
+            fast = {"grow7lt", "grow7le", "grow127lt"}
+            for name in (*sorted(fast), "grow128le", "changed", "borrowed", "different", "stride"):
+                ops = x64_instructions(exe, name)
+                assert any(op[0] == "cmova" for op in ops) == (name in fast), (name, ops)
+        print(f"{mode} passed {len(got)-1} growing-modulus pairs and four near misses")
+
+    if not native:
+        return
+    # Huge non-wrapping prefixes exercise the full-width reciprocal and the
+    # product before the scalar step. A single wrap gives an independent
+    # closed-form expectation even at the first unbatchable iteration.
+    wide = []
+    for step in (1, 2, 3, 7, 8, 13, 127):
+        start = MAX // 2
+        length = (start - 2) // max(1, step - 1)
+        for extra in (0, 1):
+            end = start + length + extra
+            value = step * (length + extra) % (end - 1)
+            wide.append(f"  assert grow{step}lt({start}, 0, {end}).0 == {value}")
+            wide.append(f"  assert grow{step}le({start}, 0, {end-1}).0 == {value}")
+    source.write_text("\n".join([*code, "fn main() io {", *wide, "}"]) + "\n")
+    exe = work / "growing-wide"
+    build(compiler, source, exe, "--release", "--strip", "--verify-codegen")
+    subprocess.run([exe], timeout=5, check=True)
+    print(f"release passed {len(wide)} wide growing-modulus checks")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/sweat-stage2")
@@ -561,6 +842,8 @@ def main():
                "aaaaabaaaaab", "thequickbrownfoxjumpsoverthelazydog"]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        growing_modulus(compiler, work)
+        split_modulus(compiler, work)
         src = work / "bounded_var.swt"
         src.write_text(SOURCE)
         for mode, flags in MODES:

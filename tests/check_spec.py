@@ -59,6 +59,73 @@ REFLECTION_TOKENS = {
 }
 
 GRAMMAR_CASES = [
+    ("dispatch", "dispatch route(k, n) -> v {\n  var x = n\n  -1 x\n  0 v+=k\n  _ 1\n}\n", True),
+    ("default range", "dispatch d(k, n) {\n  each i = n\n  0 sum:i\n  _ 0\n}\n", True),
+    ("window pairs", "dispatch d(k, s: ArgView) {\n  each i, x = s\n  each j, y = s\n  0 count for ..i:y<x\n  _ count for i+1..:x>y\n}\n", True),
+    ("window filters", "dispatch d(k, s: ArgView) {\n  each i, x = s\n  each j, y = s\n  span rest = 1..#s\n  0 count:all 1..i:x!=y\n  _ sum for rest if i<j:x*y\n}\n", True),
+    ("window bounds", "dispatch d(k,n) -> v {\n  each i = n\n  each j = n\n  0 sum ..4 for i+1..4 by 2:i+j\n  1 while 1..=n {while i-1..i {v+=j}}\n  _ for 1.. v+=i\n}\n", True),
+    ("window maximum levels", "dispatch d(k,n) {\n" + "".join(f"  each i{i} = n\n" for i in range(8)) + "  _ sum" + " for" * 7 + ":i7\n}\n", True),
+    ("too many windows", "dispatch d(k,n) {\n" + "".join(f"  each i{i} = n\n" for i in range(9)) + "  _ 0\n}\n", False),
+    ("window nonliteral offset", "dispatch d(k,n) {\n  each i = n\n  _ sum k+n..:i\n}\n", False),
+    ("window trailing bound", "dispatch d(k,n) {\n  each i = n\n  _ sum 1..-k:i\n}\n", False),
+    ("checked counter", "fn f(n: Int) { while i=0..=n by 2 { if i==4 continue } }\n", True),
+    ("live counter condition", "f n->v=while i=1, i*i<=n v+=i\n", True),
+    ("missing counter test", "fn f() { while i=0 {} }\n", False),
+    ("unnamed counter", "fn f() { while _=0..4 {} }\n", False),
+    ("zero counter step", "fn f() { while i=0..4 by 0 {} }\n", False),
+    ("negative counter step", "fn f() { while i=0..4 by -1 {} }\n", False),
+    ("dynamic counter step", "fn f() { while i=0..4 by k {} }\n", False),
+    ("invalid counter step", "fn f() { while i=0..4 stride 1 {} }\n", False),
+    ("counter default", "dispatch d(k,n)->v {\n  each i = n\n  0 while:i++ v+=i\n  _ while 2..=:v+=i\n}\n", True),
+    ("counter trim", "dispatch d(k,n)->v {\n  each i = n\n  _ while 1..-1 by 2:v+=i\n}\n", True),
+    ("counter outside dispatch", "f n->v=while:v+=i\n", False),
+    ("wide window", "dispatch d(k, s: ArgView) {\n  each i, [a, _, x, _, b] = s\n  _ sum 2..-2:a-2*x+b\n}\n", True),
+    ("window views", "dispatch d(k, s: ArgView) {\n  each i, [a, x, b] = s\n  view first = i == 0\n  view delta = x - a\n  _ count:first||delta>0\n}\n", True),
+    ("indexed view", "dispatch d(k, s: ArgView) {\n  var bins[10]\n  each i, x = s\n  view digit = x - 48\n  view bucket = bins[digit]\n  _ max:bucket++ bucket\n}\n", True),
+    ("unnamed index", "dispatch d(k, n) {\n  var bins[10]\n  each i = n\n  view bucket = bins[i+1]\n  _ 0\n}\n", False),
+    ("named stride", "dispatch d(k,n) {\n  each i = n\n  span odd = 1..=n by 2\n  0 sum odd:i\n  _ find(n) odd if i>2:i>4\n}\n", True),
+    ("named window", "dispatch d(k,s: ArgView)->v {\n  each i, [a, x, b] = s\n  view delta = x - a\n  span inside = 1..#s-1\n  0 for inside:v+=delta\n  _ count inside for j=i:b>s[j]\n}\n", True),
+    ("explicit over span", "dispatch d(k,n) {\n  each i = n\n  span subset = 1..n\n  _ sum subset=n:subset\n}\n", True),
+    ("unnamed span", "dispatch d(k,n) {\n  each i = n\n  _ sum missing:i\n}\n", False),
+    ("no extent", "dispatch d(k,n) {\n  each i = n\n  span odd = 1.. by 2\n  _ 0\n}\n", False),
+    ("wrong extent", "dispatch d(k,n) {\n  each i = n\n  span odd = 1..#n by 2\n  _ 0\n}\n", False),
+    ("wrong source", "dispatch d(k,n) {\n  each i = n\n  span odd = 1..k by 2\n  _ 0\n}\n", False),
+    ("duplicate spans", "dispatch d(k,n) {\n  each i = n\n  span odd = 1..n\n  span odd = 0..n\n  _ 0\n}\n", False),
+    ("invalid span step", "dispatch d(k,n) {\n  each i = n\n  span odd = 1..n step 2\n  _ 0\n}\n", False),
+    ("zero span step", "dispatch d(k,n) {\n  each i = n\n  span odd = 1..n by 0\n  _ 0\n}\n", False),
+    ("invalid span head", "dispatch d(k,n) {\n  each i = n\n  range odd = 1..n\n  _ 0\n}\n", False),
+    ("too many spans", "dispatch d(k,n) {\n  each i = n\n" + "".join(f"  span s{i} = 1..n\n" for i in range(32)) + "  _ 0\n}\n", False),
+    ("parameter view", "dispatch d(k,n) {\n  view last = n - 1\n  _ last\n}\n", True),
+    ("length views", "dispatch d(k,s: ArgView) {\n  view size = #s\n  view half = #s/2\n  each i, x = s\n  0 sum if i<half:x\n  _ size\n}\n", True),
+    ("view over parameters", "dispatch d(k,n) {\n  view equal = k==n\n  _ equal?1:0\n}\n", True),
+    ("parameter view identity", "dispatch d(k,n) {\n  view copy = n\n  _ copy\n}\n", False),
+    ("parameter view compound", "dispatch d(k,n) {\n  view a = n+1+2\n  _ a\n}\n", False),
+    ("parameter view misspelling", "dispatch d(k,n) {\n  see a = n+1\n  _ a\n}\n", False),
+    ("too many parameter views", "dispatch d(k,n) {\n" + "".join(f"  view v{i} = n + 1\n" for i in range(32)) + "  _ 0\n}\n", False),
+    ("invalid view head", "dispatch d(k,n) {\n  each i = n\n  alias unit = i - 1\n  _ 0\n}\n", False),
+    ("compound view", "dispatch d(k,n) {\n  each i = n\n  view unit = i - 1 + 3\n  _ 0\n}\n", False),
+    ("excess views", "dispatch d(k,n) {\n  each i = n\n" + "".join(f"  view v{i} = i + 1\n" for i in range(32)) + "  _ 0\n}\n", False),
+    ("even window", "dispatch d(k, s: ArgView) {\n  each i, [a, b, c, d] = s\n  _ 0\n}\n", False),
+    ("oversized window", "dispatch d(k,n) {\n  each i, [" + "_, " * 32 + "x] = n\n  _ 0\n}\n", False),
+    ("default seeded max", "dispatch d(k, n) {\n  each i = n\n  0 max(-1) 1..:i\n  _ 0\n}\n", True),
+    ("default window", "dispatch d(k, s: ArgView) -> v {\n  each i, [a, x, b] = s\n"
+                       "  0 for by 2:v+=x\n  1 count 1..-1:a<x&&x>b\n  _ 0\n}\n", True),
+    ("missing iteration", "dispatch d(k, n) {\n  0 sum:i\n  _ 0\n}\n", False),
+    ("default outside dispatch", "f n = sum:x\n", False),
+    ("dispatch misspelling", "route d(k) {\n  _ 0\n}\n", False),
+    ("dispatch fallback", "dispatch d(k) {\n  0 k\n  other 1\n}\n", False),
+    ("dispatch missing fallback", "dispatch d(k) {\n  0 k\n}\n", False),
+    ("dispatch multiline case", "dispatch d(k) {\n  0 if k>0 {\n    return 3\n  } 4\n  _ 0\n}\n", False),
+    ("dispatch range", "dispatch d(k) {\n  -1..=0x1 {\n    k\n    // zero\n    3\n    4\n  }\n  _ 0\n}\n", True),
+    ("dispatch single row", "dispatch d(k) {\n  2..=2 {\n    -1\n  }\n  _ 0\n}\n", True),
+    ("dispatch short range", "dispatch d(k) {\n  1..=2 {\n    1\n  }\n  _ 0\n}\n", False),
+    ("dispatch excess row", "dispatch d(k) {\n  1..=1 {\n    1\n    2\n  }\n  _ 0\n}\n", False),
+    ("dispatch descending", "dispatch d(k) {\n  3..=2 {\n    1\n  }\n  _ 0\n}\n", False),
+    ("dispatch overlap", "dispatch d(k) {\n  -1..=0 {\n    1\n    2\n  }\n  -0 3\n  _ 0\n}\n", False),
+    ("dispatch key suffix", "dispatch d(k) {\n  0u8 0\n  _ 1\n}\n", False),
+    ("dispatch oversized", "dispatch d(k) {\n  9223372036854775808 0\n  _ 1\n}\n", False),
+    ("dispatch inline row", "dispatch d(k) {\n  1..=1 { 0\n  }\n  _ 1\n}\n", False),
+    ("dispatch multiline row", "dispatch d(k) {\n  1..=1 {\n    if k>0 {\n      return 3\n    } 4\n  }\n  _ 1\n}\n", False),
     ("enum reflection", 'fn f() {\n  comptime for v in @variants(Color) {\n    print(v)\n  }\n}\n', True),
     ("method selectors", 'fn f() {\n  let items = @params(Service, "get")\n  let tags = @attributes(Service)\n}\n', True),
     ("named update", 'fn f(p: Point) io {\n  let copy = Point(..p, x: @dump(5))\n}\n', True),
@@ -280,6 +347,14 @@ GRAMMAR_CASES = [
     ("bare colon rejected", "module m\nfn f(c: Bool, inout x: Int) {\n  if c: x = 1\n}\n", False),
     # Sweat 1.1.5: min=/max=, var lists/arrays, for forms, named results,
     # colon bodies, #expr, semicolon-free short bare statements.
+    ("arithmetic chain", "f n = var h for i=n {h*=31 +=i %=17} h\n", True),
+    ("bare arithmetic chain", "f n = x:=n if n>0 x*=n+1 /=n x\n", True),
+    ("plain assignment in chain", "f n = x:=n x+=1 =2 x\n", False),
+    ("chain indexed destination", "f n = var x[7] x[n]+=1 %=2 x[n]\n", True),
+    ("bare chain computed index", "f n = var x[7] if n>0 x[x[n]]+=1 %=2 x[n]\n", True),
+    ("chain nested destination", "f n = x[n][n]+=1 %=2 n\n", False),
+    ("bare chain field destination", "f n = if n>0 x.y+=1 %=2 n\n", False),
+    ("chain as expression", "f n = x:=n return (x+=1 %=2)\n", False),
     ("minmax assign", "module m\nfn f() -> Int {\n  var v: Int = 10\n  v min= 3\n  v max= 8\n  v\n}\n", True),
     ("minmax short", "module m\nf(inout v: Int) = v min= 3 v max= 8 v\n", True),
     ("minmax index place", "module m\nfn f(a: [Int; 4]) -> Int {\n  var b = a\n  b[0] min= 1\n  b[0]\n}\n", True),
@@ -365,6 +440,11 @@ GRAMMAR_CASES = [
     ("normal postfix space rejected", "module m\nfn f(inout x: Int) { x++ x }\n", False),
     ("normal bare assign space rejected", "module m\nfn f(c: Bool, inout x: Int) { if c x = 1 x }\n", False),
     ("short expr space rejected", "module m\nf(x) = x x\n", False),
+    ("numeric predicate", "module m\nf n = flag n>0&&all i=n:i<10\n", True),
+    ("numeric predicate in sum", "module m\nf n = sum i=n:flag i>0\n", True),
+    ("flag variable", "module m\nf flag = x:=flag x\n", True),
+    ("flag call", "module m\nf n = flag(n)\n", True),
+    ("flag predicate terminator", "module m\nf n = flag n>0 n\n", False),
     ("short assert space rejected", "module m\nf(x) = assert x > 0 x\n", False),
     ("suite q47 line", "module m\nq47 s=var table[257] half:=#s/2 width:=#s-half for j=width+1 table[j]=j for i=1..=half {diag:=table[0] table[0]=i for j=1..=width:old:=table[j] v:=diag if s[i-1]!=s[half+j-1] v++ v min=old+1 v min=table[j-1]+1 table[j]=v diag=old} table[width]\n", True),
     ("suite q66 line", "module m\nq66 s->v=10:var table[257] for i=10 table[i]=i for i=#s by 2:a:=table[s[i]-48] b:=table[s[i+1]-48] if a!=b:v-- for j=10 if table[j]==b table[j]=a\n", True),
@@ -400,6 +480,105 @@ GRAMMAR_CASES = [
     ("reduction count guard", "module m\nfn f() -> Int { return count i=1..100 if i % 2 == 0: i % 2 == 0 }\n", True),
     ("reduction max unseeded", "module m\nfn f() -> Int { return max i=-5..0: i }\n", True),
     ("reduction max seed", "module m\nfn f() -> Int { return max(-3) i=5..5: i }\n", True),
+    ("reduction min seed", "module m\nfn f() -> Int { return min(55) i=1..5: i }\n", True),
+    ("reduction product", "module m\nfn f() -> Int { return product i=2..=6: i }\n", True),
+    ("scaled product", "f n = product i=n over i+1: i+2\n", True),
+    ("scaled sum", "f n = sum i=n for j=i if j>0 mod j: i+j\n", True),
+    ("live sum", "f n = sum while i=1, i<n by 2 mod 7:i\n", True),
+    ("live product", "f n = product while i=1..=n { i }\n", True),
+    ("implicit scales", "dispatch f(k,n) {\n  each i=n\n  0 product over i+1:i+2\n  1 sum while 2..= mod i:7\n  _ product 1..=4 over i:i+1\n}\n", True),
+    ("nested scales", "dispatch f(k,n) {\n  each i=n\n  each j=n\n  0 sum while if i>0 mod n:i\n  1 sum while by 2 mod n:i\n  _ product for mod 7:i+j\n}\n", True),
+    ("scale as binding", "f n = sum mod=n:mod\n", True),
+    ("scale on count", "f n = count i=n mod 3:i>0\n", False),
+    ("scale unknown", "f n = sum i=n under 3:i\n", False),
+    ("live count", "f n = count while i=0..n:i>0\n", False),
+    ("reduction product seed rejected", "module m\nfn f() -> Int { return product(2) i=1..3: i }\n", False),
+    ("reduction find index", "module m\nfn f(s: ArgView) -> Int { return find(#s) i,x=s: x==32 }\n", True),
+    ("reduction streak", "module m\nfn f() -> Int { return streak i=6 if i!=1: i<4 }\n", True),
+    ("reduction projection", "module m\nfn f() -> Int { return sum.square i=5:i-2 }\n", True),
+    ("exclusive prefix", "module m\nfn f() -> Int { return max exclusive sum i=5:i-2 }\n", True),
+    ("bad prefix", "module m\nfn f() -> Int { return max exclusive size i=5:i-2 }\n", False),
+    ("relative pairs", "module m\ndispatch f(k,n) {\n each i=n\n span evens=0..n by 2\n each j=n\n 0 sum evens after:i*j\n 1 count before:i>j\n _ argmin(0) ..9:i\n}\n", True),
+    ("missing pair extent", "module m\ndispatch f(k,n) {\n each i=n\n _ sum after:i\n}\n", False),
+    ("reduction chain", "f s = chain i,x=s: s[i-1]<x\n", True),
+    ("chain filtered", "f n = chain i=n for j=i if j!=0 { j<i }\n", True),
+    ("chain seed rejected", "f n = chain(1) i=n:i>2\n", False),
+    ("steps with counter", "f n = steps i while i*i<=n\n", True),
+    ("steps seeded", "f n = steps(2) p while p<n { p++ }\n", True),
+    ("steps anonymous", "f n = x:=n steps while x>0:x/=2\n", True),
+    ("steps seeded anonymous", "fn f() -> Int { var n=10; steps(1) while n>1 { n/=2 } }\n", True),
+    ("steps nested", "f n = max i=n:steps j while j<i\n", True),
+    ("steps window", "dispatch f(k,n) {\n  each i=n\n  _ steps .. while i<n\n}\n", True),
+    ("steps missing window", "f n = steps .. while i<n\n", False),
+    ("fixed window", "dispatch f(k,n) {\n  each i=n\n  _ at 2:i+1\n}\n", True),
+    ("bound window", "dispatch f(k,n) {\n  each i=n\n  each j=n\n  _ sum:at j=i+1:j*i\n}\n", True),
+    ("position needs window", "f n = at 2:n\n", False),
+    ("position call", "f n = at(n)+1\n", True),
+    ("live all", "f n = all p=2 while p*p<=n:n%p!=0?1:0\n", True),
+    ("live any", "f n = var k any inout k while k<n:k==2?1:0\n", True),
+    ("descending search", "f n = find(0) k=n down 0:k%4==0\n", True),
+    ("find projection", "f n = find i=n:i>2 -> i+1\n", True),
+    ("bad projection", "fn f() -> Int { return sum i=4:i -> i+1 }\n", False),
+    ("bad direction", "fn f() -> Int { return find i=4 sideways 0:true }\n", False),
+    ("steps call", "f n = steps(n)+1\n", True),
+    ("steps missing body", "fn f() -> Int { return steps while false }\n", False),
+    ("steps bad name", "fn f() -> Int { return steps _ while false }\n", False),
+    ("steps bad head", "fn f() -> Int { return count i while false }\n", False),
+    ("steps for rejected", "fn f() -> Int { return steps i=10:i }\n", False),
+    ("bisect short", "f n = bisect m=n:m<4\n", True),
+    ("bisect bounds", "f n = bisect last m in -8..n { m*m<=n }\n", True),
+    ("bisect name last", "f n = bisect last=10:last<n\n", True),
+    ("bisect call", "f n = bisect(n)+4\n", True),
+    ("bisect wildcard", "fn f() -> Int { return bisect _=4: true }\n", False),
+    ("bisect inclusive", "fn f() -> Int { return bisect m=1..=4: true }\n", False),
+    ("bisect wrong modifier", "fn f() -> Int { return bisect seek m=4: true }\n", False),
+    ("bisect stride", "fn f() -> Int { return bisect m=4 by 2: true }\n", False),
+    ("bisect guard", "fn f() -> Int { return bisect m=4 if m!=2: true }\n", False),
+    ("bisect extra", "fn f() -> Int { return bisect m=4 for j=m: true }\n", False),
+    ("bisect seed", "fn f() -> Int { return bisect(3) m=10: true }\n", False),
+    ("digit loops", "module m\nfn f(n: Int) { var x; for bits(8) b in n { x+=b }; for digits d=n x+=d }\n", True),
+    ("reduction digits", "f n = sum digits d=n for bits b=d if d>2:b\n", True),
+    ("seeded digits", "f n = find(0) digits(6) d in n:d>3\n", True),
+    ("bare bits", "f n = var x for bits b=n x+=b x\n", True),
+    ("digits as names", "f n = sum digits=n for bits=digits:bits\n", True),
+    ("pack bits", "f n = pack bits(24) of n\n", True),
+    ("pack radix", "f n = pack 10 i=1..n mod 13:i\n", True),
+    ("pack named base", "f n = pack n i=2 for j=2 if i!=j over n:j\n", True),
+    ("pack digits clause", "f n = pack 10 digits d=n:d\n", True),
+    ("pack each", "dispatch d(k,n) {\n  each i=n\n  span part=1..n\n  0 pack 7 mod 3:i\n  1 pack 10 part mod n:i\n  _ pack n ..2:i\n}\n", True),
+    ("pack call", "f n = pack(n)\n", True),
+    ("pack missing base", "f n = pack i=1..n:i\n", False),
+    ("pack no live clause", "f n = pack 10 while i=n:i\n", False),
+    ("invalid pack scale", "f n = pack 10 i=3 byten n:i\n", False),
+    ("sum digits", "f n = sum digits of (n+1)\n", True),
+    ("explicit of", "f n = sum bits of=n:of\n", True),
+    ("sum quotients", "f n = sum quotients(3) of n\n", True),
+    ("quotient clause", "f n = sum quotients(4) q=n:q\n", True),
+    ("bad divisor", "f n = sum quotients(1) of n\n", False),
+    ("missing divisor", "f n = sum quotients of n\n", False),
+    ("pack quotients", "f n = pack quotients(2) of n\n", False),
+    ("digit defaults", "dispatch d(k,n) {\n  var x=n\n  digits of x\n  each i=n\n  0 sum bits\n  1 pack digits(3)\n  _ sum quotients(4) q:q\n}\n", True),
+    ("division seed", "f n = steps(1) divisions(7) of n\n", True),
+    ("exact divisions", "f n = steps exact divisions(7) of n\n", True),
+    ("exact update", "f n = x:=n while x/=3 exactly x\n", True),
+    ("live exact update", "f n = d:=2 x:=n if d divides x {while x/=d exactly} x\n", True),
+    ("wrong marker", "f n = x:=n while x/=2 roughly x\n", False),
+    ("comparison chain", "f n = 2 divides n==0\n", False),
+    ("divides call", "f n = x:=n divides(x)\n", True),
+    ("divides variable", "f divides = x:=1 divides-1\n", True),
+    ("wrong division mode", "f n = steps fuzzy divisions(7) of n\n", False),
+    ("division by one", "f n = steps divisions(1) of n\n", False),
+    ("missing digit default", "dispatch d(k,n) {\n  each i=n\n  _ sum bits\n}\n", False),
+    ("bad digit default", "dispatch d(k,n) {\n  digits on n\n  _ sum bits\n}\n", False),
+    ("implicit source before guard", "dispatch d(k,n) {\n  digits of n\n  _ sum bits b if b==1:b\n}\n", False),
+    ("implicit source before bare body", "dispatch d(k,n)->v {\n  digits of n\n  _ for bits b v+=b\n}\n", False),
+    ("digit width sign", "f n = sum bits(-2) b=n:b\n", False),
+    ("digit width suffix", "f n = sum bits(2u64) b=n:b\n", False),
+    ("digit width range", "f n = sum digits(9223372036854775808) d=n:d\n", False),
+    ("digit misspelling", "f n = sum digit d=n:d\n", False),
+    ("digit step", "f n = sum digits d=n by 2:d\n", False),
+    ("simd bits", "fn f(n: Int) { simd for bits b=n { let _ = b } }\n", False),
+    ("default inclusive and searches", "module m\ndispatch f(k,n) {\n  each i=n\n  0 product 1..=:i\n  1 streak(1) 1..=-1:i>2\n  _ find(n) 1..:i>3\n}\n", True),
     ("reduction all any", "module m\nfn f() -> Int {\n  var a = 0\n  let t = all i=1..10: i < 10\n  if t { a++ }\n  let u = any i=1..10: i == 7\n  if u { a += 10 }\n  a\n}\n", True),
     ("reduction chained clauses", "module m\nfn f() -> Int { return sum i=1..4 for j=1..3: i * j }\n", True),
     ("reduction chained guard", "module m\nfn f() -> Int { return count i=1..20 for j=1..i if j % 2 == 0: j % 2 == 0 }\n", True),
@@ -407,6 +586,8 @@ GRAMMAR_CASES = [
     ("reduction braced function tail", "module m\nfn f() -> Int {\n  sum i=5 {\n    i * 2\n  }\n}\n", True),
     ("max tuple clause", "module m\nfn f() -> Int { max (a,b)=[(1,2)] { a+b } }\n", True),
     ("reduction braced short", "module m\nf n = s := sum i=1..n { t := i * 2 t } s\n", True),
+    ("reduction braced short tail", "f n = sum i=n { i }\n", True),
+    ("reduction braced short return", "f n = var x return sum i=n { i+x }\n", True),
     ("reduction nested", "module m\nfn f() -> Int { return sum i=1..3: sum j=1..3: i * j }\n", True),
     ("reduction in parens binary", "module m\nfn f() -> Int { return (sum i=1..3: i) * 10 }\n", True),
     ("reduction as arg", "module m\nfn g(n: Int) -> Int { return n }\nfn f() -> Int { return g(sum i=1..4: i)? }\n", True),
@@ -784,12 +965,137 @@ def lex_sweat(src: str):
     return tokens
 
 
+def each_lookahead(tokens):
+    """Mark the default clause only where the compiler's lookahead fires.
+
+    A nullable clause after *any* identifier would make Earley try to
+    interpret ordinary `if name { ... }` blocks as nested reductions.
+    """
+    depth = 0
+    group = active = False
+    marks = set()
+    spans = set()
+    span_uses = set()
+    pairs = set()
+    levels = 0
+    ends = set()
+
+    def scale_at(j):
+        return (j + 1 < len(tokens) and tokens[j].value in ("over", "mod")
+                and tokens[j+1].type not in ("EQ", "IN", "COMMA", "COLON", "LBRACE", "IF", "FOR"))
+
+    def mark_range(j, arithmetic=False):
+        dot = j
+        if tokens[j].type in ("INT", "IDENT"):
+            dot += 1
+            if (tokens[j].type == "IDENT" and dot + 1 < len(tokens) and
+                    tokens[dot].type in ("PLUS", "MINUS") and tokens[dot+1].type == "INT"):
+                dot += 2
+        if dot >= len(tokens) or tokens[dot].type not in ("DOTDOT", "DOTDOTEQ"):
+            return False
+        marks.add(j)
+        if (dot + 2 < len(tokens) and tokens[dot+1].type in ("IDENT", "INT") and
+                (tokens[dot+2].type in ("COLON", "LBRACE", "FOR", "IF") or tokens[dot+2].value == "by"
+                 or arithmetic and scale_at(dot+2))):
+            ends.add(dot+1)
+        return True
+
+    for i, token in enumerate(tokens):
+        if (token.value == "exclusive" and 0 < i < len(tokens) - 1
+                and tokens[i - 1].value in ("sum", "product", "max", "min")
+                and tokens[i + 1].value == "sum"):
+            yield Token.new_borrow_pos("RED_EXCLUSIVE", token.value, token)
+            continue
+        if i in pairs:
+            yield Token.new_borrow_pos("EACH_PAIR", token.value, token)
+            continue
+        if i in ends:
+            yield Token.new_borrow_pos("EACH_END", token.value, token)
+            continue
+        if i in marks:
+            yield Token.new_borrow_pos("EACH_DEFAULT", "", token)
+        if i in span_uses:
+            yield Token.new_borrow_pos("EACH_SPAN", token.value, token)
+            continue
+        if token.type == "RBRACE":
+            depth -= 1
+            if not depth:
+                active = group = False
+                levels = 0
+                spans.clear()
+        if not depth and token.value == "dispatch" and i + 2 < len(tokens):
+            group = tokens[i + 1].type == "IDENT" and tokens[i + 2].type == "LPAR"
+        if group and depth == 1 and token.value == "each" and tokens[i - 1].type in ("SEMI", "LBRACE"):
+            active = True
+            levels += 1
+        if active and depth == 1 and token.value == "span" and tokens[i - 1].type == "SEMI" and i + 1 < len(tokens):
+            spans.add(tokens[i + 1].value)
+        if token.type == "LBRACE":
+            depth += 1
+        yield token
+        if active and token.type == "WHILE" and i+1 < len(tokens):
+            first = tokens[i+1].type
+            live = tokens[i-1].value in ("sum", "product")
+            if (first in ("COLON", "LBRACE") or mark_range(i+1, live)
+                    or live and (scale_at(i+1) or first == "IF" or tokens[i+1].value == "by"
+                                 and i+2 < len(tokens) and tokens[i+2].type == "INT")):
+                marks.add(i+1)
+        if not active or token.value in ("at", "bisect") or (token.type != "FOR" and token.value not in REDUCTION_NAMES):
+            continue
+        j = i + 1
+        if j >= len(tokens):
+            continue
+        if token.value == "pack":
+            if tokens[j].type not in ("INT", "IDENT") or j + 1 >= len(tokens):
+                continue
+            j += 1
+        elif token.type != "FOR" and j + 2 < len(tokens) and (
+                (tokens[j].type == "DOT" and tokens[j+1].type == "IDENT" and tokens[j+2].type != "LPAR")
+                or (tokens[j].value == "exclusive" and tokens[j+1].value == "sum")):
+            j += 2
+        elif token.value in SEEDED_REDUCTIONS and tokens[j].type == "LPAR":
+            nesting = 1
+            j += 1
+            while nesting and j < len(tokens):
+                nesting += (tokens[j].type == "LPAR") - (tokens[j].type == "RPAR")
+                j += 1
+            if j >= len(tokens):
+                continue
+        first = tokens[j]
+        nxt = tokens[j + 1].type if j + 1 < len(tokens) else None
+        if token.value == "steps":
+            if first.type == "DOTDOT" and nxt == "WHILE":
+                marks.add(j)
+            continue
+        arithmetic = token.value in ("sum", "product", "pack")
+        if mark_range(j, arithmetic or token.type == "FOR"):
+            continue
+        if levels >= 2 and token.type != "FOR":
+            pair = j + (first.value in spans)
+            if (pair + 1 < len(tokens) and tokens[pair].value in ("before", "after")
+                    and (tokens[pair+1].type in ("COLON", "LBRACE", "IF", "FOR")
+                         or arithmetic and scale_at(pair+1))):
+                if pair != j:
+                    span_uses.add(j)
+                pairs.add(pair)
+                continue
+        if (first.value in spans and nxt not in ("EQ", "IN", "COMMA")
+                and (token.type == "FOR" or nxt in ("COLON", "LBRACE", "IF", "FOR")
+                     or arithmetic and scale_at(j+1))):
+            span_uses.add(j)
+            continue
+        if (first.type in ("COLON", "LBRACE", "IF", "FOR")
+                or (arithmetic or token.type == "FOR") and scale_at(j)
+                or (first.value == "by" and nxt not in ("EQ", "IN", "COMMA"))):
+            marks.add(j)
+
+
 class SweatLexer(Lexer):
     def __init__(self, lexer_conf):
         pass
 
     def lex(self, data):
-        return iter(lex_sweat(data))
+        return each_lookahead(lex_sweat(data))
 
 
 CONTROL_HEADER_TOKEN = {
@@ -802,7 +1108,20 @@ CONTROL_HEADER_TOKEN = {
 
 
 def node_tokens(node):
-    return list(node.scan_values(lambda value: isinstance(value, Token)))
+    # Each alternative consumes the same input. Traversing every derivation
+    # repeats tokens (including separators) and can turn a few hundred source
+    # bytes into millions of visits. Only the line checker needs all parses.
+    result = []
+    pending = [node]
+    while pending:
+        child = pending.pop()
+        if isinstance(child, Token):
+            result.append(child)
+        elif child.data == "_ambig":
+            pending.append(child.children[0])
+        else:
+            pending.extend(reversed(child.children))
+    return result
 
 
 def line_valid(tokens, line):
@@ -921,7 +1240,7 @@ def _safe_first_is_expr(tail):
     return False
 
 
-def _is_place_tokens(toks):
+def _is_place_tokens(toks, *, simple=False, chain=False):
     """Token shape of a place: `x`, `x.f`, `x[i]`, `(x)`, `self.f[i]`..."""
     toks = list(toks)
     while len(toks) >= 2 and toks[0].type == "LPAR" and toks[-1].type == "RPAR":
@@ -938,10 +1257,14 @@ def _is_place_tokens(toks):
         if not wrapped:
             break
         toks = toks[1:-1]
+    if simple and len(toks) != 1:
+        return False
     if not toks or toks[0].type not in ("IDENT", "SELF"):
         return False
     i = 1
     while i < len(toks):
+        if chain and (i != 1 or toks[i].type != "LSQB"):
+            return False
         if toks[i].type == "DOT":
             if i + 1 >= len(toks) or toks[i + 1].type not in ("IDENT", "IO", "CAPSELF", "TUPLE_INDEX"):
                 return False
@@ -973,13 +1296,14 @@ def _clause_has_init(node):
     return any(_clause_has_init(c) for c in node.children if not isinstance(c, Token))
 
 
-REDUCTION_NAMES = ("sum", "count", "max", "all", "any")
+SEEDED_REDUCTIONS = ("max", "min", "find", "argmax", "argmin", "streak", "steps")
+VALUE_REDUCTIONS = ("sum", "product", "pack", "count", "chain", "bisect", "at", *SEEDED_REDUCTIONS)
+REDUCTION_NAMES = (*VALUE_REDUCTIONS, "all", "any")
 
 
-def _ends_with_red_colon(node, kinds=("sum", "count", "max")):
-    """True when node's rightmost tokens are the colon tail of a reduction
-    of one of `kinds` (whose tail therefore owns the following tokens,
-    exactly as the compiler's statement-based tail parse does)."""
+def _ends_with_red_colon(node, kinds=VALUE_REDUCTIONS):
+    """A colon tail or bodyless `steps` test owns following operators
+    through its enclosing delimiter, as in the compiler's expression parse."""
     if isinstance(node, Token):
         return False
     if node.data == "_ambig":
@@ -988,6 +1312,11 @@ def _ends_with_red_colon(node, kinds=("sum", "count", "max")):
         toks = node_tokens(node)
         if not toks or toks[0].value not in kinds:
             return False
+        if any(getattr(ch, "data", None) == "find_projection" for ch in node.children):
+            return True
+        if toks[0].value == "steps" and not any(
+                getattr(ch, "data", None) in ("red_body", "_ambig") for ch in node.children):
+            return True
         for ch in node.children:
             if isinstance(ch, Token) or ch.data != "red_body":
                 continue
@@ -1000,12 +1329,12 @@ def _ends_with_red_colon(node, kinds=("sum", "count", "max")):
                         not isinstance(x, Token) and x.data == "colon_body" for x in b.children):
                     return True
         return False
-    if node.data == "atom":
+    if node.data in ("atom", "safe_atom"):
         toks = node_tokens(node)
         if toks and toks[0].type in ("LPAR", "LSQB"):
             return False
         return any(_ends_with_red_colon(ch, kinds) for ch in node.children if not isinstance(ch, Token))
-    if node.data == "postfix":
+    if node.data in ("postfix", "safe_postfix"):
         if len(node.children) != 1:
             return False
         return _ends_with_red_colon(node.children[0], kinds)
@@ -1078,11 +1407,16 @@ def _red_tail_binding_end(red):
     return False
 
 
-def _tail_binding_reductions(node, nested=False):
+def _tail_binding_reductions(node, seen=None):
     """Reduction nodes in this subtree whose colon tail ends with a
     binding/assignment, not inside a resetting delimiter."""
     if isinstance(node, Token):
         return
+    if seen is None:
+        seen = set()
+    elif id(node) in seen:
+        return
+    seen.add(id(node))
     if node.data in ("block", "short_block", "closure_block", "short_closure_block", "array_lit"):
         return
     if node.data == "atom":
@@ -1097,7 +1431,7 @@ def _tail_binding_reductions(node, nested=False):
         yield node
         return
     for ch in node.children:
-        yield from _tail_binding_reductions(ch, nested)
+        yield from _tail_binding_reductions(ch, seen)
 
 
 
@@ -1152,8 +1486,51 @@ def _compound_atom_kind(node):
     return None
 
 
+def dispatch_key(key):
+    ts = node_tokens(key)
+    digits = ts[-1].value.replace("_", "")
+    base = 0 if digits.lower().startswith(("0x", "0b")) else 10
+    try:
+        value = int(digits, base)
+    except ValueError:
+        return None
+    value = -value if ts[0].type == "MINUS" else value
+    return value if -(1 << 63) <= value < (1 << 63) else None
+
+
+def valid_dispatch(item):
+    seen = set()
+    previous = 0
+    for ch in item.children:
+        if isinstance(ch, Token):
+            continue
+        ts = [t for t in node_tokens(ch) if t.type != "SEMI"]
+        if ch.data in ("dispatch_case", "dispatch_range", "dispatch_fallback") and ts[0].line <= previous:
+            return False
+        previous = ts[-1].end_line
+        if ch.data == "dispatch_case":
+            key = dispatch_key(ch.children[0])
+            if key is None or key in seen:
+                return False
+            seen.add(key)
+        elif ch.data == "dispatch_range":
+            head, *rows, _ = ch.children
+            lo, hi = dispatch_key(head.children[0]), dispatch_key(head.children[2])
+            # Count actual rows before doing any arithmetic proportional to the range.
+            if lo is None or hi is None or hi - lo + 1 != len(rows):
+                return False
+            line = node_tokens(head)[-1].end_line
+            for i, row in enumerate(rows):
+                start = node_tokens(row)[0].line
+                if start <= line or lo + i in seen:
+                    return False
+                seen.add(lo + i)
+                line = start
+    return True
+
+
 def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_braced=False,
-                 in_short=False, red_tail=None, in_red_body=False):
+                 in_short=False, red_tail=None, in_red_body=False, has_each=False, has_digits=False):
     """Count line-valid parses, saturating at two to detect ambiguity."""
     if isinstance(node, Token):
         return 1
@@ -1203,6 +1580,11 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
                 return 0
             if not _toks and not any(k.data == "assign_tail" for k in _kids):
                 return 0
+    if node.data in ("stmt", "short_assign", "short_safe_assign", "bare_assign"):
+        tail = node if node.data == "bare_assign" else _rhs_of(node, "assign_tail")
+        if tail is not None and _rhs_of(tail, "arithmetic_op_eq") is not None:
+            if not _is_place_tokens(node_tokens(node.children[0]), chain=True):
+                return 0
     if node.data == "bare_assign":
         _rhs = _rhs_of(node, "bare_expr")
         if _rhs is not None and _compound_atom_kind(_rhs) in ("bare", "paren"):
@@ -1213,7 +1595,48 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
             _rhs = _rhs_of(node, "bare_expr")
             if _rhs is not None and _compound_atom_kind(_rhs) in ("bare", "paren"):
                 return 0
-    if node.data == "short_fn_item":
+    if node.data == "dispatch_item":
+        headers = sum(getattr(c, "data", None) == "each_header" for c in node.children)
+        if headers > 8:
+            return 0
+        has_each = headers != 0
+        has_digits = any(getattr(c, "data", None) == "digit_default" for c in node.children)
+        if sum(getattr(c, "data", None) == "param_view" for c in node.children) > 31:
+            return 0
+        if not valid_dispatch(node):
+            return 0
+    if node.data in ("each_clause", "progress_default") and not has_each:
+        return 0
+    if node.data == "progress_clause" and node_tokens(node)[0].value == "_":
+        return 0
+    if node.data == "progress_step":
+        if node_tokens(node)[0].value != "by" or not dispatch_key(node):
+            return 0
+    if node.data == "each_element" and sum(t.type == "COMMA" for t in node_tokens(node)) > 30:
+        return 0
+    if node.data == "each_header":
+        if sum(getattr(c, "data", None) == "each_view" for c in node.children) > 31:
+            return 0
+        extent = [node_tokens(c)[0].value for c in node.children if getattr(c, "data", None) == "decl_name"][-1]
+        elements = any(getattr(c, "data", None) == "each_element" for c in node.children)
+        spans = set()
+        for c in node.children:
+            if getattr(c, "data", None) != "each_span":
+                continue
+            ts = node_tokens(c)
+            name = ts[1].value
+            if name in ("_", "by") or name in spans or len(spans) >= 31:
+                return 0
+            spans.add(name)
+            if (ts[5].type == "HASH") != elements or ts[5 + elements].value != extent:
+                return 0
+    if node.data in ("dispatch_head", "dispatch_fallback", "param_view", "each_header", "each_view", "each_span"):
+        expected = {"dispatch_head": "dispatch", "dispatch_fallback": "_", "param_view": "view",
+                    "each_header": "each", "each_view": "view", "each_span": "span"}
+        if node_tokens(node)[0].value != expected[node.data]:
+            return 0
+    if node.data in ("short_fn_item", "dispatch_head", "dispatch_range_head", "dispatch_row",
+                     "dispatch_case", "dispatch_fallback"):
         # Alternatives inside an item cover the same tokens. Include the
         # signature, comments between tokens, and the end of multiline strings.
         tokens = [t for t in node_tokens(node) if t.type != "SEMI"]
@@ -1222,15 +1645,63 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         if len({line for t in tokens for line in (t.line, t.end_line)}) != 1:
             return 0
     # Sweat 1.1.5 token-value/adjacency constraints (grammar sees types only).
+    if node.data == "short_flag":
+        toks = node_tokens(node)
+        if toks[0].value != "flag" or toks[1].value in ("and", "or", "to"):
+            return 0
     if node.data == "minmax_assign_op":
         toks = node_tokens(node)
         if len(toks) != 2 or toks[0].value not in ("min", "max"):
             return 0
         if toks[0].line != toks[1].line or toks[1].column != toks[0].column + len(toks[0].value):
             return 0
-    if node.data == "for_step":
+    if node.data == "digit_head":
+        word = node_tokens(node)[0].value
+        if word == "quotients":
+            if len(node.children) != 4 or (dispatch_key(node.children[2]) or 0) < 2:
+                return 0
+        elif word not in ("bits", "digits"):
+            return 0
+    if node.data == "digit_default" and [t.value for t in node_tokens(node)[:2]] != ["digits", "of"]:
+        return 0
+    if node.data == "digit_clause" and len(node.children) == 2 and not has_digits:
+        return 0
+    if node.data in ("for_expr", "short_for_expr", "short_for_bare_expr", "reduction_expr"):
+        for i, clause in enumerate(node.children):
+            if getattr(clause, "data", None) == "digit_clause" and len(clause.children) == 2:
+                if node_tokens(node.children[i + 1])[0].type not in ("COLON", "LBRACE"):
+                    return 0
+    if node.data == "digit_input" and node.children[0].value != "of":
+        return 0
+    if node.data == "exact_marker" and node.children[0].value != "exact":
+        return 0
+    if node.data == "exact_update" and node.children[-1].value != "exactly":
+        return 0
+    if node.data == "divides_op" and node.children[0].value != "divides":
+        return 0
+    if (in_short and node.data == "cmp_tail" and getattr(node.children[0], "data", None) == "divides_op"
+            and node_tokens(node)[1].type in ("LPAR", "LSQB", "MINUS")):
+        return 0
+    if node.data == "division_head":
+        if node.children[0].value != "divisions" or (dispatch_key(node.children[2]) or 0) < 2:
+            return 0
+    if node.data == "digit_reduce":
+        if not has_digits and _rhs_of(node, "digit_input") is None:
+            return 0
+        op = node.children[0].value
+        head = _rhs_of(node, "digit_head")
+        if head is None:
+            if op != "steps":
+                return 0
+        elif op not in ("sum", "pack") or (op == "pack" and node_tokens(head)[0].value == "quotients"):
+            return 0
+    if node.data == "digit_width" and dispatch_key(node) is None:
+        return 0
+    if node.data in ("for_step", "span_step"):
         toks = node_tokens(node)
         if not toks or toks[0].value != "by":
+            return 0
+        if node.data == "span_step" and re.fullmatch(r"(?:0[xXbB])?0[0_]*(?:[iu]\w+)?", toks[1].value):
             return 0
     # Contextual `simd for` / `par for` / `par simd for` prefixes: the
     # exact spelling/order, and one physical line for the prefix tokens
@@ -1262,8 +1733,60 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         _toks = node_tokens(node)
         if not _toks or _toks[0].value not in REDUCTION_NAMES:
             return 0
-        if _toks[0].value != "max" and any(
+        parts = {getattr(ch, "data", None) for ch in node.children}
+        if (_toks[0].value == "at") != ("window_position" in parts) or ("window_position" in parts and not has_each):
+            return 0
+        if "live_search" in parts and _toks[0].value not in ("find", "all", "any"):
+            return 0
+        if "find_projection" in parts and _toks[0].value != "find":
+            return 0
+        if (_toks[0].value == "pack") != ("pack_base" in parts):
+            return 0
+        if _toks[0].value not in ("sum", "product", "pack") and parts.intersection(("red_live", "red_scale")):
+            return 0
+        modifier = _rhs_of(node, "red_map")
+        if modifier is not None:
+            words = node_tokens(modifier)
+            if words[0].type == "DOT" and _toks[3].type == "LPAR":
+                return 0
+            if words[0].type != "DOT" and (
+                    _toks[0].value not in ("sum", "product", "max", "min")
+                    or [t.value for t in words] != ["exclusive", "sum"]):
+                return 0
+        if (_toks[0].value == "steps") != any(
+                isinstance(ch, Token) and ch.type == "WHILE" for ch in node.children):
+            return 0
+        if (_toks[0].value == "bisect") != any(
+                getattr(ch, "data", None) == "bisect_clause" for ch in node.children):
+            return 0
+        if _toks[0].value not in SEEDED_REDUCTIONS and any(
                 not isinstance(ch, Token) and ch.data == "red_seed" for ch in node.children):
+            return 0
+    if node.data == "red_scale" and node_tokens(node)[0].value not in ("over", "mod"):
+        return 0
+    if node.data == "step_name" and node_tokens(node)[0].value == "_":
+        return 0
+    if node.data == "search_down" and node_tokens(node)[0].value != "down":
+        return 0
+    if node.data == "bisect_last" and node_tokens(node)[0].value != "last":
+        return 0
+    if node.data == "bisect_clause":
+        for ch in node.children:
+            if getattr(ch, "data", None) == "decl_name" and node_tokens(ch)[0].value == "_":
+                return 0
+        depth = 0
+        for t in node_tokens(node):
+            if t.type in ("LPAR", "LSQB", "LBRACE"):
+                depth += 1
+            elif t.type in ("RPAR", "RSQB", "RBRACE"):
+                depth -= 1
+            elif not depth and t.type in ("DOTDOTEQ", "TO"):
+                return 0
+    if node.data in ("short_assign", "short_safe_assign", "stmt") and any(
+            getattr(ch, "data", None) == "assign_tail" for ch in node.children):
+        # In `steps while live:x/=2`, the assignment belongs to the
+        # statement body; the reduction itself is never its destination.
+        if _ends_with_red_colon(node.children[0], REDUCTION_NAMES):
             return 0
     if node.data == "red_clause":
         _pat = next((ch for ch in node.children
@@ -1292,13 +1815,15 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
             if _n.data in ("block", "short_block", "colon_body"):
                 _alts.append(_n.data)
                 return
-            if _n.data in ("red_body", "_ambig"):
+            # Before filtering the contextual head, a one-name clause
+            # can parse as a regular reduction or a bisection. Inspect
+            # only the outer bodies, never a braced reduction in a bound.
+            if _n.data in ("red_body", "_ambig", "reduction_expr"):
                 for _ch in _n.children:
-                    _collect(_ch)
+                    if _n.data != "reduction_expr" or getattr(_ch, "data", None) in ("red_body", "_ambig"):
+                        _collect(_ch)
         if _red is not None:
-            for _ch in _red.children:
-                if not isinstance(_ch, Token) and _ch.data in ("red_body", "_ambig"):
-                    _collect(_ch)
+            _collect(_red)
         if not _alts or "colon_body" in _alts:
             return 0
     if node.data in ("if_expr", "short_if_expr", "while_expr", "short_while_expr",
@@ -1477,7 +2002,7 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         if header is not None:
             child_header = header.line
     child_in_short = in_short
-    if node.data == "short_fn_item":
+    if node.data in ("short_fn_item", "dispatch_case", "dispatch_row", "dispatch_fallback"):
         child_in_short = True
     elif node.data in ("block", "closure_block"):
         child_in_short = False
@@ -1555,7 +2080,7 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
     if node.data == "_ambig":
         return min(2, sum(valid_parses(child, child_header, child_in_colon,
                                         child_colon_braced, child_in_braced,
-                                        child_in_short, _tail_for(child), child_in_red_body)
+                                        child_in_short, _tail_for(child), child_in_red_body, has_each, has_digits)
                            for child in node.children))
     # Independent subtrees combine by multiplication. Even if the first
     # child is ambiguous, a later invalid child can rule out this parse.
@@ -1563,7 +2088,7 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
     for child in node.children:
         count = min(2, count * valid_parses(child, child_header, child_in_colon,
                                              child_colon_braced, child_in_braced,
-                                             child_in_short, _tail_for(child), child_in_red_body))
+                                             child_in_short, _tail_for(child), child_in_red_body, has_each, has_digits))
         if not count:
             break
     return count
