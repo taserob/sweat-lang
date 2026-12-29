@@ -53,7 +53,7 @@ def check_prefix(name, body, sources, offsets, after):
     if pos >= 2 and ops[pos - 2] == "test rcx,rcx" and match_target(ops[pos - 1], "js"):
         pos -= 2
     len_load = ops[pos - 1]
-    live_av = (len_load == "mov rcx,rsi")
+    live_av = (len_load == "mov rcx,rsi" and "mov rsi,QWORD PTR [rbp-0x8]" not in ops[:pos - 1])
     assert (len_load in ("mov rcx,QWORD PTR [rbp-0x8]", "mov rcx,rsi") or
             (len_load.startswith("mov rcx,") and f"mov {len_load.split(',')[1]},QWORD PTR [rbp-0x8]" in ops[:pos - 1])), \
         (name, len_load, ops[:pos])

@@ -662,6 +662,47 @@ fn main() io -> Unit {
         assert r.returncode == 0 and r.stdout == "3\n", r
 
 
+def test_expanded_updates(compiler, temp):
+    # A template is parsed on its logical line. When `expand` emits direct
+    # source it must preserve both the actual updates and the arithmetic.
+    source = """module expand_updates
+fn tick(inout calls: Int) -> Int { calls++; 0 }
+once n = xs:=[(n,0)] var calls; ((xs[tick(inout calls)]).0)-- calls*10+xs[0].0
+macro make(name) { $name(n) = x:=(n,0); (x).0-- x.0 }
+macro item(name, body) { $name() = $body }
+make!(diff)
+item!(sub, x:=4 x--x)
+item!(post, x:=4 x--; x)
+item!(index, x:=4 x++ [x][0])
+item!(neg, x:=4 x++ -x)
+item!(group, x:=4 x++ (x))
+item!(predicate, x:=4 x++ !false?x:1)
+item!(decrement, var by for i=4 by-- by)
+item!(order, var v if true and [true][0] v max=4 v min=3 v)
+item!(bound, var scope[2] for i=1 to [2][0] scope[0]+=i scope[0])
+fn main() {
+  assert once(4)==13 && diff(4)==8 && sub()==8 && post()==3
+  assert index()==5 && neg()== -5 && group()==5 && predicate()==5
+  assert decrement()== -4 && order()==3 && bound()==3
+}
+"""
+    path, exe = temp / "updates.swt", temp / "updates"
+    path.write_text(source)
+    formatted = run(compiler, "fmt", path, "--stdout", "--width", "40")
+    assert formatted.returncode == 0, formatted
+    for text in (source, formatted.stdout):
+        path.write_text(text)
+        expanded = run(compiler, "expand", path)
+        assert expanded.returncode == 0, (expanded, text)
+        for variant in (text, expanded.stdout):
+            path.write_text(variant)
+            for mode in ("--release", "--no-opt"):
+                p = run(compiler, "build", path, mode, "--human", "--no-cache", "-o", exe)
+                assert p.returncode == 0, (p, variant)
+                result = run(exe)
+                assert result.returncode == 0, (result, variant)
+
+
 def test_expanded_bindings(compiler, temp):
     # A parameter or zero local in a template must not capture an argument
     # from the caller, even when a real identifier looks like a generated one.
@@ -880,16 +921,117 @@ fn main() {
         assert run(out).returncode == 0, formatted.stdout
 
 
+def test_fmt_nested_heads(compiler, temp):
+    # The reduction in the index, its seed, and the outer loop each own
+    # their colon. Only binding pairs get tight commas, never a body swap.
+    path = temp / "nested_heads.swt"
+    path.write_text('''module nested_heads
+use std.rt (to_int)
+
+sum(x) = x
+pub @inline(never) max(x,y) = x+y
+count(x) = x
+lookup n = a:=[7,11,13] a[count i,x=a : x>n && i>0]
+seed n = max((sum i=n : i)) j=2 : j
+inside n = a:=[7,11,13] sum i=n: a[(sum j=i: j)]
+tuples n = max(-20) (a,b)=[(1,n),(2,7)] : a-b
+length n = n+to_int(# "abc")+to_int(# #"raw"#)
+both n = n>0 and [true,false][0] or [false,true][0] ? 1 : 0
+at_index n = and:=[1,2] and[n]
+factor n = var max if 2 divides n max  =  8 max
+limit n = var min if n in 0..n+1 min = 2 min
+context n = scope:=3 dyn:=4 pkg:=7 default:=8 effect:=9 n>3 ? scope : n>2 ? dyn : n>1 ? pkg : n>0 ? default : effect
+prefix n = simd:=23 par:=42 n>0 ? simd : par
+names n = a:=[3,6,9] sum scope,effect=a : to_int(scope)+effect+n
+level n->v=for i=n : if i>0 : for j=i : v+=j>1 ? 2 : 1
+nested n = n>0 ? (n>1 ? 3 : 5) : 2
+deep n = DEEP_CONDITION
+guard(n: Option[Int]) -> Option[Int] = a:=n? b:=a>0 ? a : 1 Option.some(b)
+assign(n: Option[Int]) -> Option[Int] = var b a:=n? b=a>0 ? a : 1 Option.some(b)
+fn regular(n: Int) -> Int {
+  var max
+  if 2 divides n max  = 8
+  var best = max
+  best min= 6
+  best + to_int(# "abc")
+}
+
+dispatch pick(k,n) -> value {
+  var a, b
+  var t[4]
+  each i = n
+  0 t[0]=3 t[1]=4 t[count : i>0]
+  1 b=1 for:value,b=b,value+b
+  2 b=1 for:if i>0:value,b=b,value+b
+  3 b=1 for ..n:value,b=b,value+b
+  4 t[1]=5 t[max((count : i>0)) ..2 : i]
+  5 b=1 steps cursor while cursor<n:a,b=b,a+b
+  _ -1
+}
+
+fn main() {
+  assert sum(2)==2 && max(1,3)==4 && count(5)==5
+  assert lookup(11)==11 && seed(2)==1 && inside(3)==25 && tuples(3)==-2
+  assert length(1)==7 && both(1)==1 && both(0)==0 && at_index(1)==2
+  assert factor(4)==8 && limit(5)==2 && regular(2)==9
+  assert context(4)==3 && context(2)==7 && context(0)==9
+  assert prefix(0)==42 && names(1)==24 && level(4)==7
+  assert nested(1)==5 && nested(2)==3 && deep(0)==2 && deep(2)==1
+  assert guard(Option.some(0)).unwrap_or(7)==1 && guard(Option.none).unwrap_or(7)==7
+  assert assign(Option.some(4)).unwrap_or(7)==4 && assign(Option.none).unwrap_or(7)==7
+  assert pick(0,2)==4 && pick(1,4)==3 && pick(2,4)==2
+  assert pick(3,4)==3 && pick(4,2)==5 && pick(5,4)==4
+}
+'''.replace("DEEP_CONDITION", "(" * 64 + "n>0 ? 1 : 2" + ")" * 64))
+    check_ok(compiler, path)
+    fmt = ("fmt", "--stdout", "--width", "40", "--no-cache")
+    first = run(compiler, *fmt, path)
+    assert first.returncode == 0, first
+    for expected in (
+            "sum(x) = x", "max(x, y) = x+y", "count(x) = x",
+            "a[count i,x=a:x>n&&i>0]", "max((sum i=n:i)) j=2:j",
+            "sum i=n:a[(sum j=i:j)]", "max(-20) (a, b)=[(1, n), (2, 7)]:a-b",
+            '# "abc"', '# #"raw"#', "and [true, false]", "or [false, true]",
+            "and[n]", "divides n max = 8 max", "min = 2 min",
+            "n>3?scope:n>2?dyn:n>1?pkg:n>0?default:effect", "n>0?simd:par",
+            "sum scope,effect=a:to_int(scope)+effect+n", "for i=n:if i>0:for j=i:v+=j>1?2:1",
+            "n>0?(n>1?3:5):2", "(" * 64 + "n>0?1:2" + ")" * 64,
+            "a:=n? b:=a>0?a:1", "a:=n? b=a>0?a:1",
+            "if 2 divides n max = 8", "best min= 6",
+            "t[count:i>0]", "for:value, b=b, value+b", "for:if i>0:value, b=b, value+b",
+            "for ..n:value, b=b, value+b", "t[max((count:i>0)) ..2:i]",
+            "steps cursor while cursor<n:a, b=b, a+b"):
+        assert expected in first.stdout, (expected, first.stdout)
+    path.write_text(first.stdout)
+    again = run(compiler, *fmt, path)
+    assert again.returncode == 0 and again.stdout == first.stdout, again
+    for mode in ("--no-opt", "--release"):
+        out = temp / "nested_heads"
+        built = run(compiler, "build", path, mode, "--forbid-unsafe", "--no-cache", "--human", "-o", out)
+        assert built.returncode == 0, (built, first.stdout)
+        result = run(out)
+        assert result.returncode == 0 and not result.stderr, result
+
+
 def test_fmt_width_bare_control(compiler, temp):
     # Wrapping anywhere between the header and the last body token is
     # illegal. Ordinary braced headers and argument lists can still wrap.
     path = temp / "width_bare.swt"
     path.write_text("""module width_bare
 fn pair(a: Int, b: Int) -> Int { a + b }
+macro add_four(first_argument, second_argument, third_argument, fourth_argument) { $first_argument + $second_argument + $third_argument + $fourth_argument }
+fn nested(a: Int, b: Int, c: Int, d: Int) -> Int { pair(a, pick!(true, b, c)) + d }
+fn longer(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int { a + b + c + d + e + f }
 macro emit(name, expr) { $name() -> Int = $expr }
 emit!(first, pair(111111111111, 222222222222) + 1)
 emit(second, pair(333333333333, 444444444444) + 2)
 f(c: Bool, inout x: Int) -> Unit = if c x = pair(111111111111, 222222222222) else x = pair(333333333333, 444444444444)
+fn ternary(c: Bool) -> Int {
+  var min = 0
+  min = c ? pair(111111111111, 222222222222) : pair(3, 4)
+  min = c ? pair(pair(111111111110, 1), pair(222222222220, 2)) : pair(pair(111111111110, 3), pair(222222222220, 4)) - 333333333330
+  min
+}
 fn choose(c: Bool) -> Int {
   var x = 0
   if c { x = 1 } else x = pair(111111111111, 222222222222)
@@ -900,22 +1042,45 @@ fn choose(c: Bool) -> Int {
   pair(pair(111111111111, 222222222222), 3) + pair(111111111111, 222222222222) + pair(333333333333, 444444444444)
 }
 fn main() {
+  assert add_four(1, 2, 3, 4) == 10 && nested(1, 2, 3, 4) == 7
+  assert longer(111111111111, 222222222222, 333333333333, 444444444444, 555555555555, true ? 666666666666 : 777777777777) == 2333333333331
+  assert longer(111111111111, 222222222222, 333333333333, 444444444444, 555555555555, pick(true, 666666666666, 777777777777)) == 2333333333331
+  assert longer(111111111111, 222222222222, 333333333333, 444444444444, 555555555555, pick!(true, 666666666666, 777777777777)) == 2333333333331
+  assert pick!(true, 111111111111, 222222222222) == 111111111111
+  assert pick(false, 111111111111, 222222222222) == 222222222222
+  assert pick(true, pair(111111111111, 222222222222), pair(333333333333, 444444444444)) == pair(111111111111, 222222222222)
+  assert ternary(true) == 333333333333 && ternary(false) == 7
   assert first() == 333333333334 && second() == 777777777779
   assert choose(true) == 777777777777
   assert choose(false) == 1444444444446
 }
+macro pick(c, a, b) { $c ? $a : $b }
 """)
     check_ok(compiler, path)
-    fmt = ("fmt", "--stdout", "--width", "40")
-    p = run(compiler, *fmt, path)
-    assert p.returncode == 0 and "if pair(\n" in p.stdout, p
-    assert "if c return pair(333333333333, 444444444444)" in p.stdout
-    path.write_text(p.stdout)
-    again = run(compiler, *fmt, path)
-    assert again.returncode == 0 and again.stdout == p.stdout, (p, again)
-    exe = temp / "width_bare"
-    built = run(compiler, "build", path, "--no-cache", "--human", "-o", exe)
-    assert built.returncode == 0 and run(exe).returncode == 0, (p.stdout, built)
+    original = path.read_text()
+    for width in ("40", "120"):
+        path.write_text(original)
+        fmt = ("fmt", "--stdout", "--width", width, "--no-cache")
+        p = run(compiler, *fmt, path)
+        assert p.returncode == 0, p
+        if width == "40":
+            assert "if pair(\n" in p.stdout, p
+            assert "fn nested(\n" in p.stdout, p
+        assert "macro add_four(\n" in p.stdout, p
+        assert p.stdout.count("assert longer(\n") == 3, p
+        assert "true ? 666666666666: 777777777777" in p.stdout, p
+        assert "pick(true, 666666666666, 777777777777)" in p.stdout, p
+        assert "pick!(true, 666666666666, 777777777777)" in p.stdout, p
+        assert "if c return pair(333333333333, 444444444444)" in p.stdout
+        assert "min = c ? pair(111111111111, 222222222222): pair(3, 4)" in p.stdout, p
+        assert "pick!(true, 111111111111, 222222222222)" in p.stdout, p
+        assert "pick(false, 111111111111, 222222222222)" in p.stdout, p
+        path.write_text(p.stdout)
+        again = run(compiler, *fmt, path)
+        assert again.returncode == 0 and again.stdout == p.stdout, (p, again)
+        exe = temp / "width_bare"
+        built = run(compiler, "build", path, "--no-cache", "--human", "-o", exe)
+        assert built.returncode == 0 and run(exe).returncode == 0, (p.stdout, built)
 
 
 def test_doc_and_fix(compiler, temp):
@@ -1091,6 +1256,55 @@ fn main() { assert total(4) == typed(6) }
     assert sig["label"] == "fn total(n: Int) -> Int" and sig["parameters"][0]["label"] == "n: Int", sig
 
 
+def test_fmt_forward_macro(compiler, temp):
+    # Splitting a call in the true arm moves the colon onto another
+    # logical line. The same restriction applies after macro expansion.
+    source = """module forward
+fn add(a: Int, b: Int) -> Int { a + b }
+fn add_many(a: Int, b: Int, c: Int, d: Int) -> Int { a + b + c + choose!(true, d, 0) }
+fn select_number(c: Bool) -> Int {
+  let result = c ? add(111111111111, 222222222222) : add(3, 4)
+  result
+}
+fn main() {
+  let a = choose!(true, add(111111111111, 222222222222), add(3, 4))
+  let b = choose(false, add(111111111111, 222222222222), add(3, 4))
+  let c = choose(true, add(add(111111111110, 1), add(222222222220, 2)), add(add(111111111110, 3), add(222222222220, 4)))
+  let d = plus(
+    add(add(111111111110, 1), add(222222222220, 2)),
+    0
+  )
+  let e = add_many(111111111111, 222222222222, true ? add(333333333333, 444444444444) : 5, choose(true, 555555555555, 666666666666))
+  assert a == select_number(true) && b == select_number(false)
+  assert a == 333333333333 && b == 7 && c == a && d == c
+  assert e == 1666666666665
+}
+macro choose(condition, yes, no) { $condition ? $yes : $no }
+macro plus(x, y) { ($x) + ($y) }
+"""
+    path = temp / "forward.swt"
+    for width in ("40", "120"):
+        path.write_text(source)
+        check_ok(compiler, path)
+        fmt = ("fmt", "--stdout", "--no-cache", "--width", width, path)
+        first = run(compiler, *fmt)
+        assert first.returncode == 0, first
+        assert "c ? add(111111111111, 222222222222): add(3, 4)" in first.stdout, first
+        assert "let a = choose!(true, add(" in first.stdout, first
+        assert "let b = choose(false, add(" in first.stdout, first
+        assert first.stdout.count("add(add(111111111110, 1), add(222222222220, 2))") == 2, first
+        assert "let e = add_many(\n" in first.stdout, first
+        assert "true ? add(333333333333, 444444444444): 5," in first.stdout, first
+        assert "choose(true, 555555555555, 666666666666)" in first.stdout, first
+        if width == "40":
+            assert "fn add_many(\n" in first.stdout and "macro choose(\n" in first.stdout, first
+        path.write_text(first.stdout)
+        again = run(compiler, *fmt)
+        assert again.returncode == 0 and again.stdout == first.stdout, (first, again)
+        built = run(compiler, "run", path, "--no-cache", "--human")
+        assert built.returncode == 0, (first, built)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default="build/sweat-stage2")
@@ -1103,14 +1317,17 @@ def main():
         test_rejections(compiler, temp)
         test_update_traps(compiler, temp)
         test_macro_substituted_tail(compiler, temp)
+        test_expanded_updates(compiler, temp)
         test_expanded_bindings(compiler, temp)
         test_trailing_comment(compiler, temp)
         test_macro_arguments(compiler, temp)
         test_formatter(compiler, temp)
+        test_fmt_nested_heads(compiler, temp)
         test_fmt_width_bare_control(compiler, temp)
         test_doc_and_fix(compiler, temp)
         test_editor(compiler, temp)
         test_macro_param_names(compiler, temp)
+        test_fmt_forward_macro(compiler, temp)
     print("Short functions, bindings, count loops, bare bodies and checked updates passed")
 
 

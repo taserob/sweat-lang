@@ -619,10 +619,11 @@ def run_positive(compiler, work):
     # --- Disassembly assertions ---
 
     # 1. josephus: zero-idiv subtract fast path (`sub rax, rX; cmp rax, rX; jb`),
-    #    no `jl` slow branch (dividend proven >= 0), `jo` preserved on `while i <= n`!
+    #    no `jl` slow branch inside the loop body (dividend proven >= 0), `jo` preserved on `while i <= n`!
     a_jos = asm_fn(compiler, src, "josephus")
     assert re.search(r"\tsub\s+rax,(r\w+)\n[^\n]+\tcmp\s+rax,\1\n[^\n]+\tjb\b", a_jos), a_jos
-    assert count_mnem(a_jos, "jl") == 0, a_jos
+    jos_loop = re.split(r"\tjmp\s+", a_jos, maxsplit=1)[1]
+    assert count_mnem(jos_loop, "jl") == 0, a_jos
     assert count_mnem(a_jos, "jo") >= 2, a_jos  # v+7 and i+=1 must stay checked!
 
     # 2. ring_strict: subtract shortcut + `jo` elided on `i += 1`!
@@ -647,15 +648,14 @@ def run_positive(compiler, work):
         assert count_mnem(a, "jl") or re.search(r"\ttest\s+(\w+),\1\n[^\n]+\tjs\b", a), (fn, a)
         assert count_mnem(a, "idiv") >= 1, (fn, a)
 
-    # 5. unique_bytes: single `cmp ..., 0x101` bounds check + direct `mov QWORD PTR [...], 0x1`
-    a_uniq = asm_fn(compiler, src, "unique_bytes")
-    assert len(re.findall(r"\tcmp\s+\w+,0x101\b", a_uniq)) == 1, a_uniq
-    assert re.search(r"\tmov\s+QWORD PTR \[[^\]]+\],0x1\b", a_uniq), a_uniq
-
-    # 6. cse_nested_and_else & cse_hist_and_pairs: single `cmp ..., 0x101` across all dominated accesses!
-    for fn in ("cse_nested_and_else", "cse_hist_and_pairs"):
+    # 5–6. A byte minus 48 is at most 207. Its single lower-bound
+    # check (SUB borrow) must dominate every access on both branches.
+    for fn in ("unique_bytes", "cse_nested_and_else", "cse_hist_and_pairs"):
         a = asm_fn(compiler, src, fn)
-        assert len(re.findall(r"\tcmp\s+\w+,0x101\b", a)) == 1, (fn, a)
+        assert len(re.findall(r"\tsub\s+eax,0x30\n[^\n]*\tjb\b", a)) == 1, (fn, a)
+        assert not re.search(r"\tcmp\s+\w+,0x101\b", a), (fn, a)
+        if fn == "unique_bytes":
+            assert re.search(r"\tmov\s+(?:BYTE|QWORD) PTR \[[^\]]+\],0x1\b", a), a
 
     # 7. store_imm32_values uses direct `mov QWORD PTR [...], imm32`,
     #    store_imm64_large NEVER uses sign-extending `mov QWORD PTR [...], imm32`

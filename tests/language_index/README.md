@@ -5,10 +5,12 @@ This directory holds the proposed standalone Sweat adapter for the
 study, plus its generic proof/validation tests and independent verification
 harness.
 
-This development adapter requires Sweat's `dispatch` declarations. The
-[Edition 16 baseline](https://github.com/ParkerrDev/language-index/issues/15)
-uses Sweat 1.2.7. Verify the signed compiler and run upstream `make try`
-before updating the public port. Measurements from local replays are unofficial.
+This proposal uses the `dispatch` declarations in
+[Sweat 1.2.8](https://github.com/taserob/sweat-lang/releases/tag/v1.2.8).
+The [Edition 16 entry](https://github.com/ParkerrDev/language-index/issues/15)
+uses Sweat 1.2.7. Keep that entry intact until the edition is frozen.
+Only the Language Index's next full measurement can give the proposal an
+official rank or score.
 
 ## Attribution and licence
 
@@ -20,9 +22,9 @@ before updating the public port. Measurements from local replays are unofficial.
 - The adapter follows the community-port submission rules assigned by
   `evaluation/matched/edition9.md` and `CONTRIBUTING.md` and records its
   choices in its opening docstring. It uses the shared tree names and
-  formatter-accepted one-line arms. `VERSION`, `REVISION` and `DIGEST` stay
-  blank until a published compiler release supports the emitted syntax/APIs;
-  do not fabricate them from a local build.
+  formatter-accepted one-line arms. `VERSION` is the release number,
+  `REVISION` is the public commit reached by the signed tag, and `DIGEST`
+  is the SHA-256 of the extracted Linux x86-64 `bin/sweat` executable.
 
 ## Files
 
@@ -61,7 +63,8 @@ before updating the public port. Measurements from local replays are unofficial.
   `fmt --check --no-cache`, warning-free `check --forbid-unsafe --no-cache --human`,
   `adapter.build()`, and generic probe launches: it compiles synthetic cases
   as original and rewritten short functions and as dispatch arms and
-  checks all three against independent expected values and trap reasons.
+  checks all three against independent expected values and trap reasons
+  in both `--release` and `--no-opt` builds.
   It then locally replays the pinned Edition 16 base and
   base+extra batches (288 launches, 33,940 answers), a zero-allocation
   replay of the same 288 launches with a positive control, and a
@@ -82,23 +85,64 @@ before updating the public port. Measurements from local replays are unofficial.
   trial ordering and scoring against the pinned checkout.
   Run the independent validity checks above before comparing performance.
 
+## Verify the compiler
+
+Use Linux x86-64 with OpenSSH 8.2 or later. Compare the release identity
+with a trusted copy of the [signing policy](https://github.com/taserob/sweat-lang/blob/v1.2.8/docs/RELEASE.md#release-signer-for-120).
+In an empty directory, verify the signer file and the archive signature
+before extracting the compiler:
+
+```sh
+(
+  set -eu
+  url=https://github.com/taserob/sweat-lang/releases/download/v1.2.8
+  sdk=sweat-1.2.8-linux-x86_64
+  signer=sweat-allowed-signers.txt
+  for file in "$signer" "$sdk.tar.gz" "$sdk.tar.gz.sig"; do
+    curl -fsSL --proto '=https' --proto-redir '=https' "$url/$file" -o "$file"
+  done
+  echo "591d9cddaed03508b18eecc5b578ba052969f508bf88289181cc13ca49aa8ca0  $signer" | sha256sum -c -
+  ssh-keygen -Y verify -f "$signer" -I taserob -n sweat-release \
+    -s "$sdk.tar.gz.sig" < "$sdk.tar.gz"
+  tar -xzf "$sdk.tar.gz"
+  echo "7f3775ddd615eaaeb9b29e0e24a6f544be41f9491f3cc382223514c7f533f967  $sdk/bin/sweat" | sha256sum -c -
+  "$sdk/bin/sweat" --version
+)
+```
+
+The signed `v1.2.8` tag points to
+[`dc031f1e154ba7fefe9cf4004a5701e82bf6bc22`](https://github.com/taserob/sweat-lang/commit/dc031f1e154ba7fefe9cf4004a5701e82bf6bc22).
+Set `SWEAT_COMPILER` to the absolute path of the verified executable
+before changing directories:
+
+```sh
+export SWEAT_COMPILER="$PWD/sweat-1.2.8-linux-x86_64/bin/sweat"
+```
+
+For a fresh copy of the harness, use the checkout that contains the
+published Edition 16 data and scorer:
+
+```sh
+git clone --no-checkout https://github.com/ParkerrDev/language-index.git language-index
+export LANGUAGE_INDEX="$PWD/language-index"
+git -C "$LANGUAGE_INDEX" checkout --detach f1d21eb503db18444c5b8205741a082271b0510b
+```
+
 ## Run
 
-Use the trusted Language Index checkout specified below. From the Sweat
-repository root:
+From the Sweat repository root, with both environment variables set:
 
 ```sh
 python3 -B tests/language_index/verify.py \
-  --index /path/to/language-index \
-  --compiler /path/to/bin/sweat \
-  --archive /path/to/canonical.swt --baseline /path/to/reference-suites/Sweat
+  --index "$LANGUAGE_INDEX" \
+  --compiler "$SWEAT_COMPILER"
 
 python3 -B tests/language_index/test_sweat.py \
-  --index /path/to/language-index \
-  --compiler /path/to/bin/sweat
+  --index "$LANGUAGE_INDEX" \
+  --compiler "$SWEAT_COMPILER"
 
 python3 -B tests/language_index/test_compare_extra.py \
-  --index /path/to/language-index
+  --index "$LANGUAGE_INDEX"
 ```
 
 For `verify.py`, `--archive` is optional; it accepts a canonical `.swt` file,
@@ -223,6 +267,12 @@ match exactly before the arm can use `inout`. In a counted search,
 `find:predicate -> value` preserves evaluation of `value` only on a hit.
 For `steps .. while` the written condition remains the only loop test:
 no extra length check can hide an out-of-bounds trap.
+
+All prefix scans use the same check before replacing a mutable counter
+with a reduction binding. Only the initialization and increment may write
+the counter, and only the scan and completion tests may read it. This
+includes checking enclosing loop headers. For example, if `k` starts at
+`j` on each outer iteration, `k` must see the `j` left by the last scan.
 
 `bisect` requires a complete two-bound search that returns the lower bound.
 Its test must be `lo < hi` with advancement to `mid + 1`, or `lo + 1 < hi`
@@ -355,8 +405,18 @@ The same proof permits adding or subtracting a literal from 0 to 255
 at each use of the byte. Those operations fit in signed `Int`. A zero
 store immediately after table initialization is redundant only when its
 index is a literal within the freshly zeroed table.
-Strided `by 2` loops fire only when the `+2` step provably cannot
-overflow. Reductions preserve evaluation and trap order: a guard is
+An alias used to prove a full byte scan must have a single top-level
+`len(s)` assignment before the loop. An earlier read of a removed index
+still sees its zero-initialized local, even if other arms share a nonzero
+initializer. If the dispatch result `v` itself is an inlined length, the
+last read stays explicit so that fallthrough returns the length.
+
+Strided `by 2` loops require both the last `+2` and any offset in the
+following comparison to fit. For `i + D < B`, the next comparison can
+reach `B + 1`. For an inclusive loop, an exit at `Int.max` cannot rule
+out a step from `Int.max - 1`.
+
+Reductions preserve evaluation and trap order: a guard is
 emitted only when the original `if` wrapped the pre-statements and the
 update together (SPEC 12.4 shields the whole body); an outside-prefix
 predicate folds into the tail for `count`/`sum`/`product`, and for `min` or `max` folds to
@@ -372,7 +432,10 @@ bound becomes `#s-D` and the original index is `i+D`. Neither expression
 can overflow, and the accesses stay in their original order. A private
 `t=E; a=b; b=t` becomes `a, b=b, E` only for two existing scalar
 destinations and a pure expression: the old `b` is safe to read before
-`E`, and the writes still wait until `E` succeeds. `streak` replaces the
+`E`, and the writes still wait until `E` succeeds. Braces close an
+implicit `for`, shared digit loop or `steps` header before the first
+comma of a parallel assignment, including one in a trailing branch.
+`streak` replaces the
 increment/reset and maximum only for an otherwise private, zero-initialized
 run counter. It preserves the entire predicate, including the guard before
 the first neighbor read. Decrement accumulators and nonzero `sum` seeds are never
@@ -382,7 +445,9 @@ and an accumulator update is never hoisted ahead of
 trailing body statements. A reduction is substituted into the return
 expression only when the single accumulator load is unconditional and
 precedes any possible trap or read of a variable the loop writes. Otherwise
-it is materialized at the loop's original position. Clause variables
+it is materialized at the loop's original position. A reduction feeding
+a table or byte index also stays in a local: the 1.2.8 formatter treats
+a colon inside brackets as a slice separator. Clause variables
 bound by a byte/indexed/reduction clause do not outlive it. A prefix
 search `j = INIT; while j < B && P { j++ }; if j == B { return A }`
 becomes `if (all j=INIT..B: P) return A` only when `INIT <= B` is
@@ -396,8 +461,22 @@ it after a backedge assignment -- and `j` has no other store or load,
 the returned value does not read `j`, and no reduction occurs in
 INIT/bound/`P`. The parenthesized `all` test evaluates INIT then the
 bound snapshot and `P` for the same indices in the same order as the
-`while` did, and runs after the fused reduction forms, which win
-where they apply.
+`while` did. A scan folded into a `sum` or `count` must also have no uses
+of `j` outside the pattern anywhere in the tree, including after an outer
+reduction. Otherwise the loop keeps its final counter value. A reduction
+tail beginning with `-`, `(` or `[` after an unbraced statement uses
+the same separator as a function tail. Subtraction before a negative
+operand keeps the formatter's space, as in `n- -1`.
+
+The emitter closes a branch with braces when its final nested control
+or ternary could consume the outer `else`. It also keeps braces around
+a loop body starting with a variable named `by`, which would otherwise
+introduce a stride. Braces around a single assignment to a local named
+`min` or `max` distinguish it from an update of a header operand, as in
+`if d divides n {max=n}`. Reads of contextual names keep their spelling in
+parentheses: `v=(sum) for ...` reads the local `sum` before the loop.
+The `exactly` form requires a single divisor name or literal after
+substituting byte aliases and length expressions.
 
 The emitter can substitute a single-use arithmetic temporary into the
 next compound update of a simple name. The load must be unconditional
@@ -487,8 +566,8 @@ identities and outputs; it does not provide a sandbox.
 
 ```sh
 python3 -B tests/language_index/compare.py \
-  --index /path/to/language-index --archive /path/to/edition16.json.gz \
-  --bin-dir /path/to/reference-suites --compiler ./build/sweat-stage2 \
+  --index "$LANGUAGE_INDEX" --archive "$LANGUAGE_INDEX/data/runs/20261226T213004594206Z.json.gz" \
+  --bin-dir /path/to/reference-suites --compiler "$SWEAT_COMPILER" \
   --out /path/to/local-run-01 --cpu 2 --recompile --observe
 ```
 
@@ -601,8 +680,8 @@ identify every transitive library. Keep runtime trees read-only.
 
 ```sh
 python3 -B tests/language_index/compare.py \
-  --index /path/to/language-index --archive /path/to/edition16.json.gz \
-  --bin-dir /path/to/reference-suites --compiler ./build/sweat-stage2 \
+  --index "$LANGUAGE_INDEX" --archive "$LANGUAGE_INDEX/data/runs/20261226T213004594206Z.json.gz" \
+  --bin-dir /path/to/reference-suites --compiler "$SWEAT_COMPILER" \
   --out /path/to/local-run-wide --cpu 2 --recompile --observe \
   --extra Alien --extra Fire --extra Lua --extra ZeroLang
 ```
@@ -655,9 +734,9 @@ Flag semantics in preflight mode are explicit:
 
 ```sh
 python3 -B tests/language_index/compare.py \
-  --index /path/to/language-index --archive /path/to/edition16.json.gz \
-  --bin-dir /path/to/reference-suites --compiler ./build/sweat-stage2 \
-  --out /path/to/local-preflight --cpu 2 --recompile \
+  --index "$LANGUAGE_INDEX" --archive "$LANGUAGE_INDEX/data/runs/20261226T213004594206Z.json.gz" \
+  --bin-dir /path/to/reference-suites --compiler "$SWEAT_COMPILER" \
+  --out /path/to/local-preflight --preflight-only --recompile \
   --extra Ada --extra Pascal --extra JavaScript --extra TypeScript --extra Tcl
 ```
 
@@ -686,12 +765,18 @@ arguments, outputs and normalized panic signatures. The verifier checks this
 fingerprint against a pinned value previously cross-checked with the published
 Sweat 1.2.7 executable, so two local builds cannot silently agree on a changed
 answer.
-Use the executable SHA-256 to identify a local development compiler; its
-version banner may still report the last release. The upstream scorer compares each cost with C on the same
-program and weights the 24 families equally. The six cost columns are wall
-time (ms), CPU time (ms), peak resident memory (KiB) and the three token
-counts. Overall costs are medians across family geometric means. The
-reported rank range omits one family at a time. It measures sensitivity to
+The verifier checks the compiler by SHA-256. A binary with a different digest
+fails even if its version banner matches.
+
+The six costs are elapsed time (ms), CPU time (ms), peak resident memory
+(KiB) and three token counts. The overall cost summaries report the median
+of the 24 family geometric means. To calculate the [Index score](https://github.com/ParkerrDev/language-index/blob/f1d21eb503db18444c5b8205741a082271b0510b/evaluation/matched/score.py),
+each program earns `100 * c / (c + x)` points for cost `x` when C costs `c`.
+The two time scores are averaged for speed and the three token scores for
+source. Speed, memory and source have equal weight. The scorer averages the
+program scores within each family, then averages the 24 family scores.
+
+The reported rank range omits one family at a time. It measures sensitivity to
 program selection. `ranks` and `index.rankRange` cover the candidate, C and
 the four other native references, plus any extras. Historical Sweat and its optional recompilation appear
 as diagnostic controls with their own scores in `index.overall`.
@@ -711,9 +796,30 @@ of the full field.
 
 ## Installing the adapter
 
-After review, fill in the published compiler's `VERSION` (e.g. `1.2.3`),
-`REVISION` (full commit ID) and `DIGEST` (executable SHA-256). Rerun the
-verifier with that release. It rejects partial pins and a mismatched binary.
-Copy `sweat.py` to `evaluation/matched/catalogue/sweat.py` in a new
-Language Index edition (a changed catalogue module requires fresh timings and
-a new edition). Keep these tests under Sweat's `tests/language_index/`.
+The active `evaluation/matched/catalogue/sweat.py` is part of the measured
+Edition 16 protocol. Changing it early breaks archive validation and stops
+`edition open`. Use the disposable checkout and verified compiler above.
+From the Sweat repository root, stage the proposal without changing the
+registry. The script behind `make try` accepts SDK paths containing spaces:
+
+```sh
+cp tests/language_index/sweat.py "$LANGUAGE_INDEX/evaluation/matched/catalogue/sweat_next.py"
+cd "$LANGUAGE_INDEX"
+TOOLS=$(dirname "$(dirname "$SWEAT_COMPILER")")
+python3 -B tools/try.py sweat_next --tools "$TOOLS"
+python3 -B tools/try.py sweat_next --tools "$TOOLS" --extra
+make check
+```
+
+The normal run checks 15,360 answers. The extra run checks 18,580, including
+the normal inputs. Both should report zero failing launches. The generated
+`suite.swt` has 6,340 bytes and SHA-256
+`fefa27da8c9a34e462b281cbf1c0331f1562b1fdb55127b8ec2e929a77872937`.
+The executable has 24,160 bytes and SHA-256
+`fd52bdb70a7f0531cd4ff061da14dfec72eef1f8ae466f6926a3683e9c6c9410`.
+
+For the next edition, the maintainer first freezes Edition 16 and lets the
+stock updater install Sweat 1.2.8. The updater changes only the release pins.
+In the harness checkout, move `sweat_next.py` over `sweat.py` **before**
+regenerating tokens and building the new entries. Keep these tests in
+Sweat's `tests/language_index/`.

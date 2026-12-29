@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import select
 import shutil
 from statistics import median
@@ -90,7 +91,8 @@ fn numbers() io fails IoError {
     }
     if i != 18 { scale *= 10 }
   }
-  for n in [9999999999999999999u64, 10000000000000000000u64, U64.max] {
+  for n in [0u64, 9u64, 10u64, 99u64, 100u64, 99999999u64, 100000000u64,
+            9999999999999999999u64, 10000000000000000000u64, U64.max] {
     let plain = String.from_u64(n).len()
     for extra in 0usize..2usize {
       edge.write(".".repeat(STACK_WRITER_CAP - plain - 1usize + extra))?
@@ -107,7 +109,7 @@ fn numbers() io fails IoError {
       edge.flush()?
     }
   }
-  for fd in [-1, 2147483648] {
+  for fd in [Int.min, -1, 2147483648, Int.max] {
     var bad = StackBufWriter.new(fd)
     assert bad.write_int(0).is_err() && bad.buffered() == 0usize
     assert bad.write_int_line(0).is_err() && bad.buffered() == 0usize
@@ -629,9 +631,21 @@ fn fmt_decimal_wide(dst: RawPtr, room: USize, n: U64, negative: Bool, newline: B
   room
 }
 
+struct OtherWriter { last: U64 }
+impl OtherWriter {
+  @inline(never)
+  fn try_decimal(inout self, magnitude: U64, negative: Bool, newline: Bool) -> Bool {
+    self.last = magnitude
+    negative && !newline
+  }
+}
+
 fn main() io fails IoError {
   let sentinel = unsafe { fmt_decimal_wide(std.rt.ptr_from_int(0usize), 42usize, 0u64, false, false) }
   assert sentinel == 42usize
+  var other = OtherWriter(last: 0u64)
+  assert other.try_decimal(42u64, true, false) && other.last == 42u64
+  assert !other.try_decimal(123u64, false, true) && other.last == 123u64
   var w = StackBufWriter.new(1)
   for i in 1usize..arg_count() {
     let arg = arg_view(i) else { panic("missing argument") }
@@ -654,6 +668,15 @@ fn main() io fails IoError {
   bad.write("x".repeat(STACK_WRITER_CAP - 20usize))?
   assert bad.write_u64_line(U64.max).is_err()
   assert bad.buffered() == STACK_WRITER_CAP - 20usize
+  bad.write_u64(U64.max)?
+  assert bad.buffered() == STACK_WRITER_CAP
+  assert bad.write_int(0).is_err() && bad.buffered() == STACK_WRITER_CAP
+  for fd in [-1, 2147483648] {
+    var invalid = StackBufWriter.new(fd)
+    assert invalid.write_int_line(-42).is_err()
+    assert invalid.write_u64(U64.max).is_err()
+    assert invalid.buffered() == 0usize
+  }
 }
 ''', strip=True)
     rng = random.Random(197)
@@ -671,6 +694,38 @@ fn main() io fails IoError {
     for room in range(23):
         expected.extend(b"." * (1024 - room) + b"-9223372036854775808\n")
     assert subprocess.check_output([exe, *map(str, values)], timeout=10) == expected
+    if objdump := shutil.which("objdump"):
+        asm = subprocess.check_output([objdump, "-d", "--no-show-raw-insn", exe], text=True)
+        leaf = re.search(r"^[0-9a-f]+ <_SW3std2io11try_decimal_\w+>:\n(.*?)(?:\n\n|\Z)",
+                         asm, re.M | re.S)
+        assert leaf and not re.search(r"\bcallq?\b", leaf[1]), leaf
+        assert "0x3030303030303030" in leaf[1] and "movsb" in leaf[1], leaf[1]
+        assert "_SW3std4core16fmt_decimal_wide_" not in asm
+
+    # The heap writer must still detach shared storage, even in an image
+    # that also contains the fixed writer's native decimal leaf.
+    mixed = build(compiler, directory, "mixed_decimal", r'''
+@forbid(unsafe)
+module mixed_decimal
+use std.io (BufWriter, StackBufWriter)
+fn main() io fails IoError {
+  var local = StackBufWriter.new(1)
+  var heap = BufWriter.with_capacity(1, 64usize)
+  heap.write("|")?
+  var copy = heap
+  copy.write_int(-12345678)?
+  heap.write_u64_line(99999999u64)?
+  local.write_int(12345678)?
+  local.write_int_line(-1)?
+  copy.flush()?
+  local.flush()?
+  heap.flush()?
+}
+''', strip=True)
+    assert subprocess.check_output([mixed], timeout=5) == b"|-1234567812345678-1\n|99999999\n"
+    if objdump:
+        asm = subprocess.check_output([objdump, "-d", "--no-show-raw-insn", mixed], text=True)
+        assert asm.count("0x3030303030303030") == 1, "expected one shared decimal body"
 
 
 def check_write_errors(compiler, directory):
@@ -766,7 +821,7 @@ def check(compiler, directory):
         for n in (scale - 1, scale, -scale, 1 - scale):
             line = f"{n}\n".encode()
             numbers += line.rjust(1024, b".") + line.rjust(1025, b".")
-    for n in (9999999999999999999, 10000000000000000000, 2**64 - 1):
+    for n in (0, 9, 10, 99, 100, 99999999, 100000000, 9999999999999999999, 10000000000000000000, 2**64 - 1):
         for suffix in (b"\n", b""):
             value = str(n).encode() + suffix
             numbers += value.rjust(1024, b".") + value.rjust(1025, b".")

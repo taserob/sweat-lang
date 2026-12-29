@@ -181,29 +181,36 @@ def guard_source():
     bounded = _slice(codegen, "fn emit_bounded_prefix_max", "fn emit_prefix_scan_skip_preheader")
     _ordered(bounded, [
         "!plan.signed || cg.no_simd || !x64_plain_native(p, cg)",
+        "let lim1_half = (limit == 0u32 && is_len_div2(it, ast, p, plan.lim1, plan.receiver) &&",
+        "binding_bound(cg, plan.a_sym, LIMIT_END_HALF) == to_u64(plan.receiver))",
         "binding_limit(cg, plan.a_sym) == UNKNOWN_INDEX",
         "binding_bound(cg, plan.a_sym, LIMIT_END_EXCLUSIVE) != to_u64(limit)",
         "binding_bound(cg, limit, LIMIT_LE_LEN_OF) != to_u64(plan.receiver)",
         "for id in [plan.hi_expr, plan.lim2]",
         "direct_binding(ast, p, len) != plan.receiver",
         "!nonnegative_dividend(it, ast, p, cg, plan.lo_expr)",
-        "if slot == 0u8 || slot > 7u8 { return false }",
-        "if (mask & bit) != 0u32 { return false }",
+        "if a_slot > 7u8 || (a_slot == 0u8 && a_off == 0i32) { return false }",
+        "if lslot == 0u8 || lslot > 7u8 || (mask & (1u32 << to_u32(lslot))) != 0u32 { return false }",
+        "if (bslot == 0u8 || bslot > 7u8 || jslot == 0u8 || jslot > 7u8 || bslot == jslot ||",
+        "(mask & (1u32 << to_u32(bslot))) != 0u32 || (mask & (1u32 << to_u32(jslot))) != 0u32) { return false }",
         "x64_sub_rr(inout a, inout cg.x, RDX, RAX) x64_jcc(inout a, inout cg.x, CC_LE, done)",
         "x64_cmovcc_rr(inout a, inout cg.x, CC_S, best, RAX)",
         "x64_cmp_rr(inout a, inout cg.x, R10, best) x64_jcc(inout a, inout cg.x, CC_BE, done)",
-        "x64_cmp_rr(inout a, inout cg.x, RDX, best) x64_jcc(inout a, inout cg.x, CC_BE, done)",
+        "x64_sub_rr(inout a, inout cg.x, RDX, best) x64_jcc(inout a, inout cg.x, CC_BE, done)",
         "x64_cmp_ri(inout a, inout cg.x, best, 3i32) x64_jcc(inout a, inout cg.x, CC_B, single)",
-        "prefix_candidates(inout a, inout cg.x, best, true, match_prefix, done)",
-        "x64_bind_label(inout cg.x, single) prefix_candidates(inout a, inout cg.x, best, false, match_prefix, done)",
+        "prefix_candidates(inout a, inout cg.x, true, match_prefix, done)",
+        "x64_bind_label(inout cg.x, single) prefix_candidates(inout a, inout cg.x, false, match_prefix, done)",
+        "x64_bind_label(inout cg.x, match_prefix) x64_add_rr(inout a, inout cg.x, RDX, best)",
         "prefix_min_into(inout a, inout cg.x, R10)",
         "x64_cmp_ri(inout a, inout cg.x, RCX, 16i32) x64_jcc(inout a, inout cg.x, CC_B, tail)",
+        "x64_movdqu_indexed(inout a, inout cg.x, false, XMM0, RSI, k, 0u32, 0i32)",
+        "x64_movdqu_indexed(inout a, inout cg.x, false, XMM1, RDI, k, 0u32, 0i32)",
         "x64_cmovcc_rr(inout a, inout cg.x, CC_B, best, k)",
     ], "codegen.swt emit_bounded_prefix_max")
     candidates = _slice(codegen, "fn prefix_candidates", "fn emit_bounded_prefix_max")
     _ordered(candidates, [
-        "let width = if word { 19i32 } else { 16i32 }",
-        "x64_cmp_ri(inout a, inout x, RDX, width) x64_jcc(inout a, inout x, CC_B, check_tail)",
+        "x64_cmp_ri(inout a, inout x, RDX, 16i32) x64_jcc(inout a, inout x, CC_B, tail)",
+        "x64_bind_label(inout x, scan)",
         "for disp in 0..4",
         "x64_movdqu_xm(inout a, inout x, reg, RDI, to_i32(disp))",
         "x64_pcmpeqd_rr(inout a, inout x, reg, XMM2)",
@@ -211,11 +218,16 @@ def guard_source():
         "x64_pmovmskb_rx(inout a, inout x, RCX, XMM0)",
         "x64_jcc(inout a, inout x, CC_NE, group)",
         "x64_add_ri(inout a, inout x, RDI, 16i32) x64_sub_ri(inout a, inout x, RDX, 16i32)",
+        "x64_cmp_ri(inout a, inout x, RDX, 16i32) x64_jcc(inout a, inout x, CC_AE, scan)",
+        "x64_test_rr(inout a, inout x, RDX, RDX) x64_jcc(inout a, inout x, CC_E, done)",
+        "x64_lea_sib_disp(inout a, inout x, RDI, RDI, RDX, 0u32, -16i32)",
+        "x64_mov_ri32(inout a, inout x, RDX, 16u32) x64_jmp(inout a, inout x, scan)",
+        "x64_bind_label(inout x, group)",
         "x64_bsf32_rr(inout a, inout x, RCX, RCX)",
-        "x64_jmp(inout a, inout x, check_tail)",
+        "x64_add_rr(inout a, inout x, RDI, RCX) x64_sub_rr(inout a, inout x, RDX, RCX)",
+        "if !word { x64_jmp(inout a, inout x, hit) }",
         "x64_bind_label(inout x, tail)",
-        "x64_bind_label(inout x, check_tail)",
-        "x64_cmp_rr(inout a, inout x, RDX, best) x64_jcc(inout a, inout x, CC_A, tail)",
+        "x64_dec_r(inout a, inout x, RDX) x64_jcc(inout a, inout x, CC_NE, tail)",
     ], "codegen.swt prefix_candidates")
 
     mismatch = _slice(codegen, "fn emit_byte_mismatch", "fn emit_byte_bitset_quantifier")
@@ -298,14 +310,31 @@ def prove_maximum():
                             t >= 0, k <= right - t), k <= best))
     prove_sat("maximum: an empty range must preserve a negative seed",
               [n >= 0, j >= n, seed < 0], best != seed)
+    starts = right - best
     for width in (1, 4):
         active = z3.And(prefix, best >= width - 1, best < left, best < right)
         prove(f"maximum: {width}-byte pivot and candidate fit; mismatches cannot improve",
               z3.Implies(active, z3.And(i + width <= end, j + width <= n,
                                         z3.Implies(k < width, k <= best))))
         prove(f"maximum: {width}-byte filter, all shifted vector loads fit",
-              z3.Implies(z3.And(active, right >= 15 + width, 0 <= t, t < width),
-                         z3.And(j + t + 16 <= n, j + 16 <= n)))
+              z3.Implies(z3.And(active, starts >= 16, 0 <= t, t < width),
+                         z3.And(right >= 15 + width, j + t + 16 <= n, j + 16 <= n)))
+        prove(f"maximum: {width}-byte candidate restores the exact suffix length",
+              z3.Implies(z3.And(active, 0 <= t, t < starts),
+                         z3.And(starts - t + best == n - (j + t),
+                                width <= starts - t + best, starts - t + best <= I64MAX)))
+        # Start j rejected sixteen candidates. Slide by the residual
+        # count to cover the remaining starts, including the last one.
+        residual = starts - 16
+        last = j + residual
+        overlap = z3.And(active, 0 < residual, residual < 16)
+        prove(f"maximum: {width}-byte overlapping block stays inside the same spans",
+              z3.Implies(overlap, z3.And(j < last, last < j + 16,
+                                         last + 16 + best == n, last + 15 + width <= n)))
+        prove(f"maximum: {width}-byte overlap skips no start and repeats only misses",
+              z3.Implies(overlap, z3.And(
+                  z3.Implies(z3.And(j + 16 <= t, t < n - best), z3.And(last <= t, t < last + 16)),
+                  z3.Implies(z3.And(last <= t, t < j + 16), z3.And(j <= t, t < j + 16)))))
 
     # Four pcmpeqd alignments, OR, pmovmskb and BSF. No correlation
     # assumptions on the sixteen candidate words are needed.

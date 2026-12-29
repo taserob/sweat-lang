@@ -1,0 +1,2536 @@
+module sweatc.stdlib_alloc
+
+use sweatc.mem (Str, Arena, ByteBuf, bbuf_new, bbuf_lit, bbuf_as_cstr)
+
+pub fn stdlib_alloc_src(inout a: Arena) unsafe -> Str {
+  var b = bbuf_new(inout a, 40960usize)
+  bbuf_lit(inout a, inout b, r###"/// First-class explicit allocators and effect-based allocator dependency injection.
+///
+/// Supports BOTH:
+/// - Direct explicit allocator passing (`A: Allocator`, `inout alloc`) with zero
+///   handler overhead and `@realtime`-verified fixed/stack buffer paths, AND
+/// - Composable algebraic-effect dependency injection (`effect Alloc`) with
+///   row-polymorphic handlers (`with_system_alloc`, `with_bump_alloc`,
+///   `with_fixed_alloc`, `with_tracking_alloc`, `with_failing_alloc`,
+///   `with_alloc_tracker`, `with_alloc_fault`, and generic `with_allocator`)
+///   that nest cleanly with `std.caps` and user-defined service effects.
+///
+/// Safe user code under `@forbid(unsafe)` never needs `unsafe` to pass
+/// allocators, write custom wrapper allocators, handle `Alloc`, or use
+/// `AllocBytes`, `AllocList[T]`, and `AllocBox[T]`.
+module std.alloc
+
+use std.core (ptr_off)
+use std.rt (
+  heap_alloc, heap_free,
+  load_u8, load_u64, store_u8, store_u64,
+  copy_bytes, addr_of, ptr_from_int, int_from_ptr,
+  to_u64, to_usize, to_int, str_ptr, panic
+)
+
+const MAX_ALIGN: USize = 1048576usize
+const MAX_SYSTEM_ALLOC_BYTES: USize = 1879048192usize
+
+/* ---- Internal Checked Math & Memory Primitives ---- */
+
+@realtime
+@inline(always)
+fn is_pow2(n: USize) -> Bool {
+  n > 0usize && (n & (n - 1usize)) == 0usize
+}
+
+@realtime
+@inline(always)
+fn min_usize(a: USize, b: USize) -> USize {
+  if a < b { a } else { b }
+}
+
+@realtime
+@inline(always)
+fn align_up_checked(addr: USize, align: USize) -> Option[USize] {
+  if align <= 1usize {
+    return Option.some(addr)
+  }
+  let mask = align - 1usize
+  if addr > USize.max - mask {
+    return Option.none
+  }
+  Option.some((addr + mask) & (USize.max ^ mask))
+}
+
+@realtime
+fn raw_zero_bytes(p: RawPtr, n: USize) unsafe -> Unit {
+  var i: USize = 0usize
+  while i + 8usize <= n {
+    store_u64(p, i, 0u64)
+    i += 8usize
+  }
+  while i < n {
+    store_u8(p, i, 0u8)
+    i += 1usize
+  }
+}
+
+@realtime
+fn raw_swap_bytes(p1: RawPtr, p2: RawPtr, n: USize) unsafe -> Unit {
+  if int_from_ptr(p1) == int_from_ptr(p2) {
+    return
+  }
+  var i: USize = 0usize
+  while i + 8usize <= n {
+    let a = load_u64(p1, i)
+    let b = load_u64(p2, i)
+    store_u64(p1, i, b)
+    store_u64(p2, i, a)
+    i += 8usize
+  }
+  while i < n {
+    let a = load_u8(p1, i)
+    let b = load_u8(p2, i)
+    store_u8(p1, i, b)
+    store_u8(p2, i, a)
+    i += 1usize
+  }
+}
+
+/* ---- Core Allocation Types ---- */
+
+/// Typed allocation failure returned by all explicit allocators and `effect Alloc`.
+@derive(Debug, Eq)
+pub enum AllocError {
+  out_of_memory
+  invalid_layout
+  budget_exceeded
+  unsupported
+}
+
+/// Checked memory layout (`size` in bytes, power-of-two `align`).
+@derive(Debug, Eq)
+pub struct Layout {
+  pub size: USize
+  pub align: USize
+}
+
+impl Layout {
+  /// Constructs a validated `Layout`, rejecting zero/non-power-of-two alignments
+  /// and overflowing sizes with `AllocError.invalid_layout`.
+  @realtime
+  pub fn new(size: USize, align: USize) -> Result[Layout, AllocError] {
+    if !is_pow2(align) || align > MAX_ALIGN {
+      return Result.err(AllocError.invalid_layout)
+    }
+    let limit = (USize.max >> 1usize) - align
+    if size > limit {
+      return Result.err(AllocError.invalid_layout)
+    }
+    Result.ok(Layout(size: size, align: align))
+  }
+
+  /// Byte-aligned (`align == 1`) layout for `size` bytes.
+  @realtime
+  pub fn bytes(size: USize) -> Result[Layout, AllocError] {
+    Layout.new(size, 1usize)
+  }
+
+  /// Exact layout (`@size_of(T)`, `@align_of(T)`) of type `T`.
+  @realtime
+  pub fn of[T]() -> Layout {
+    let sz = to_usize(@size_of(T))
+    let al0 = to_usize(@align_of(T))
+    let al = if al0 == 0usize { 1usize } else { al0 }
+    Layout(size: sz, align: al)
+  }
+
+  /// Checked layout for a contiguous array of `count` elements of type `T`.
+  @realtime
+  pub fn array[T](count: USize) -> Result[Layout, AllocError] {
+    let elem_sz = to_usize(@size_of(T))
+    let al0 = to_usize(@align_of(T))
+    let al = if al0 == 0usize { 1usize } else { al0 }
+    if elem_sz == 0usize {
+      return Layout.new(0usize, al)
+    }
+    let max_bytes = (USize.max >> 1usize) - al
+    if count > max_bytes / elem_sz {
+      return Result.err(AllocError.invalid_layout)
+    }
+    Layout.new(count * elem_sz, al)
+  }
+
+  /// Returns `true` when `align` is a supported power of two and `size` fits
+  /// without overflow.
+  @realtime
+  pub fn is_valid(ref self) -> Bool {
+    if !is_pow2(self.align) || self.align > MAX_ALIGN {
+      return false
+    }
+    self.size <= (USize.max >> 1usize) - self.align
+  }
+
+  /// Returns `size` rounded up to a multiple of `align`.
+  @realtime
+  pub fn padded_size(ref self) -> Result[USize, AllocError] {
+    if !self.is_valid() {
+      return Result.err(AllocError.invalid_layout)
+    }
+    match align_up_checked(self.size, self.align) {
+      .some(n) { Result.ok(n) }
+      .none { Result.err(AllocError.invalid_layout) }
+    }
+  }
+}
+
+/// Opaque handle to an allocated byte region.
+///
+/// Private fields prevent `@forbid(unsafe)` callers from forging raw pointers;
+/// safe code operates through bounds-checked block methods or typed containers
+/// (`AllocBytes`, `AllocList[T]`, `AllocBox[T]`), while systems code can opt
+/// into `unsafe` `as_ptr()` / `from_raw()`.
+pub struct AllocBlock {
+  ptr: RawPtr
+  size: USize
+  align: USize
+}
+
+impl AllocBlock {
+  /// Returns an empty, well-aligned sentinel block (no heap allocation).
+  @realtime
+  pub fn empty(align: USize) -> Result[AllocBlock, AllocError] {
+    if !is_pow2(align) || align > MAX_ALIGN {
+      return Result.err(AllocError.invalid_layout)
+    }
+    let p = unsafe { ptr_from_int(align) }
+    Result.ok(AllocBlock(ptr: p, size: 0usize, align: align))
+  }
+
+  /// Returns an empty 1-byte-aligned sentinel block.
+  @realtime
+  pub fn zero_sized() -> AllocBlock {
+    let p = unsafe { ptr_from_int(1usize) }
+    AllocBlock(ptr: p, size: 0usize, align: 1usize)
+  }
+
+  /// Allocated byte length.
+  @realtime
+  @inline(always)
+  pub fn size(ref self) -> USize { self.size }
+
+  /// Guaranteed alignment in bytes.
+  @realtime
+  @inline(always)
+  pub fn align(ref self) -> USize { self.align }
+
+  /// Reconstructs the `Layout` of this block.
+  @realtime
+  @inline(always)
+  pub fn layout(ref self) -> Layout { Layout(size: self.size, align: self.align) }
+
+  /// Returns `true` when `size == 0`.
+  @realtime
+  @inline(always)
+  pub fn is_empty(ref self) -> Bool { self.size == 0usize }
+
+  /// Numeric base address (useful for checking alignment invariants safely).
+  @realtime
+  @inline(always)
+  pub fn addr(ref self) -> USize { int_from_ptr(self.ptr) }
+
+  /// Bounds-checked byte read.
+  @realtime
+  pub fn read_u8(ref self, index: USize) -> Option[U8] {
+    if index >= self.size {
+      return Option.none
+    }
+    let v = unsafe { load_u8(self.ptr, index) }
+    Option.some(v)
+  }
+
+  /// Bounds-checked byte write.
+  @realtime
+  pub fn write_u8(ref self, index: USize, val: U8) -> Bool {
+    if index >= self.size {
+      return false
+    }
+    unsafe { store_u8(self.ptr, index, val) }
+    true
+  }
+
+  /// Zeroes all bytes in the block.
+  @realtime
+  pub fn zero(ref self) -> Unit {
+    if self.size > 0usize {
+      unsafe { raw_zero_bytes(self.ptr, self.size) }
+    }
+  }
+
+  /// Copies the block's contents into an owned `Bytes`.
+  pub fn to_bytes(ref self) -> Bytes {
+    var out: Bytes = Bytes.empty()
+    var i: USize = 0usize
+    while i < self.size {
+      let b = unsafe { load_u8(self.ptr, i) }
+      (inout out).push(b)
+      i += 1usize
+    }
+    out
+  }
+
+  /// Low-level escape hatch returning the raw pointer (requires `unsafe`).
+  @realtime
+  @inline(always)
+  pub fn as_ptr(ref self) unsafe -> RawPtr { self.ptr }
+
+  /// Low-level constructor from a raw pointer and layout (requires `unsafe`).
+  @realtime
+  @inline(always)
+  pub fn from_raw(ptr: RawPtr, layout: Layout) unsafe -> AllocBlock {
+    AllocBlock(ptr: ptr, size: layout.size, align: layout.align)
+  }
+}
+
+/* ---- First-Class Explicit Allocator Trait ---- */
+
+/// Explicit allocator interface usable directly in `@forbid(unsafe)` code
+/// (`fn build[A: Allocator](inout alloc: A)`) with zero handler overhead.
+pub trait Allocator {
+  fn alloc(inout self, layout: Layout) -> Result[AllocBlock, AllocError]
+  fn alloc_zeroed(inout self, layout: Layout) -> Result[AllocBlock, AllocError]
+  fn realloc(inout self, block: AllocBlock, new_layout: Layout) -> Result[AllocBlock, AllocError]
+  fn dealloc(inout self, block: AllocBlock) -> Unit
+}
+
+/* ---- 1. SystemAllocator (Zero-Libc Sweat Slab/Mmap Runtime) ---- */
+
+/// Global allocator backed by Sweat's zero-libc runtime slab/mmap allocator.
+/// Supports arbitrary power-of-two alignments (zero header overhead for
+/// `align <= 8`, aligned back-pointer header for over-aligned layouts).
+pub struct SystemAllocator {}
+
+impl SystemAllocator {
+  /// Constructs a `SystemAllocator` handle (zero size, zero heap cost).
+  pub fn new() -> SystemAllocator { SystemAllocator() }
+}
+
+impl Allocator for SystemAllocator {
+  fn alloc(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !layout.is_valid() {
+      return Result.err(AllocError.invalid_layout)
+    }
+    if layout.size == 0usize {
+      return AllocBlock.empty(layout.align)
+    }
+    if layout.size > MAX_SYSTEM_ALLOC_BYTES {
+      return Result.err(AllocError.out_of_memory)
+    }
+    if layout.align <= 8usize {
+      let p = unsafe { heap_alloc(layout.size) }
+      if int_from_ptr(p) == 0usize {
+        return Result.err(AllocError.out_of_memory)
+      }
+      return Result.ok(AllocBlock(ptr: p, size: layout.size, align: layout.align))
+    }
+    let overhead = layout.align + 8usize
+    if layout.size > MAX_SYSTEM_ALLOC_BYTES - overhead {
+      return Result.err(AllocError.out_of_memory)
+    }
+    let total = layout.size + overhead
+    let raw = unsafe { heap_alloc(total) }
+    let raw_addr = int_from_ptr(raw)
+    if raw_addr == 0usize {
+      return Result.err(AllocError.out_of_memory)
+    }
+    let aligned_addr = match align_up_checked(raw_addr + 8usize, layout.align) {
+      .some(v) { v }
+      .none {
+        unsafe { heap_free(raw) }
+        return Result.err(AllocError.out_of_memory)
+      }
+    }
+    unsafe {
+      store_u64(ptr_from_int(aligned_addr - 8usize), 0usize, to_u64(raw_addr))
+    }
+    let out_ptr = unsafe { ptr_from_int(aligned_addr) }
+    Result.ok(AllocBlock(ptr: out_ptr, size: layout.size, align: layout.align))
+  }
+
+  fn alloc_zeroed(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    let blk = match (inout self).alloc(layout) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    blk.zero()
+    Result.ok(blk)
+  }
+
+  fn realloc(inout self, block: AllocBlock, new_layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !new_layout.is_valid() {
+      return Result.err(AllocError.invalid_layout)
+    }
+    if new_layout.size == 0usize {
+      (inout self).dealloc(block)
+      return AllocBlock.empty(new_layout.align)
+    }
+    let next = match (inout self).alloc(new_layout) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    let keep = min_usize(block.size, new_layout.size)
+    if keep > 0usize {
+      unsafe { copy_bytes(next.ptr, block.ptr, keep) }
+    }
+    (inout self).dealloc(block)
+    Result.ok(next)
+  }
+
+  fn dealloc(inout self, block: AllocBlock) -> Unit {
+    if block.size == 0usize {
+      return
+    }
+    let addr = int_from_ptr(block.ptr)
+    if addr == 0usize {
+      return
+    }
+    if block.align <= 8usize {
+      unsafe { heap_free(block.ptr) }
+    } else {
+      unsafe {
+        let raw_addr = to_usize(load_u64(ptr_from_int(addr - 8usize), 0usize))
+        if raw_addr != 0usize {
+          heap_free(ptr_from_int(raw_addr))
+        }
+      }
+    }
+  }
+}
+
+/* ---- 2. BumpAllocator / ArenaAllocator (O(1) Bump, Checkpoint & Rollback) ---- */
+
+/// Snapshot of a `BumpAllocator` position for O(1) region rollback.
+@derive(Debug, Eq)
+pub struct BumpCheckpoint {
+  pos: USize
+  alloc_count: USize
+}
+
+/// Fast O(1) bump / arena allocator supporting `checkpoint()`, `rollback()`,
+/// `reset()`, in-place tip `realloc`, and automatic O(1) buffer teardown on drop.
+pub struct BumpAllocator {
+  base: RawPtr
+  cap: USize
+  pos: USize
+  high: USize
+  allocs: USize
+  owned: Bool
+}
+
+impl Drop for BumpAllocator {
+  fn drop(inout self) -> Unit {
+    unsafe {
+      if self.owned && int_from_ptr(self.base) != 0usize {
+        heap_free(self.base)
+        self.base = ptr_from_int(0usize)
+        self.cap = 0usize
+        self.pos = 0usize
+        self.owned = false
+      }
+    }
+  }
+}
+
+impl BumpAllocator {
+  /// Fallibly allocates an owned bump region of `capacity` bytes.
+  pub fn try_new(capacity: USize) -> Result[BumpAllocator, AllocError] {
+    if capacity == 0usize {
+      let z = unsafe { ptr_from_int(0usize) }
+      return Result.ok(BumpAllocator(base: z, cap: 0usize, pos: 0usize, high: 0usize, allocs: 0usize, owned: false))
+    }
+    if capacity > MAX_SYSTEM_ALLOC_BYTES {
+      return Result.err(AllocError.out_of_memory)
+    }
+    let p = unsafe { heap_alloc(capacity) }
+    if int_from_ptr(p) == 0usize {
+      return Result.err(AllocError.out_of_memory)
+    }
+    Result.ok(BumpAllocator(base: p, cap: capacity, pos: 0usize, high: 0usize, allocs: 0usize, owned: true))
+  }
+
+  /// Allocates an owned bump region of `capacity` bytes.
+  pub fn new(capacity: USize) -> BumpAllocator {
+    match BumpAllocator.try_new(capacity) {
+      .ok(b) { b }
+      .err(_) { panic("std.alloc: BumpAllocator backing allocation failed") }
+    }
+  }
+
+  /// Wraps a caller-owned raw buffer with zero heap allocations or syscalls.
+  pub fn from_raw_buffer(ptr: RawPtr, capacity: USize) unsafe -> BumpAllocator {
+    BumpAllocator(base: ptr, cap: capacity, pos: 0usize, high: 0usize, allocs: 0usize, owned: false)
+  }
+
+  /// Captures the current bump watermark for a later O(1) `rollback`.
+  @inline(always)
+  pub fn checkpoint(ref self) -> BumpCheckpoint {
+    BumpCheckpoint(pos: self.pos, alloc_count: self.allocs)
+  }
+
+  /// Rewinds the bump pointer back to `mark` in O(1). Rejects a checkpoint
+  /// ahead of the current offset without modifying state.
+  pub fn rollback(inout self, mark: BumpCheckpoint) -> Bool {
+    if mark.pos > self.pos {
+      return false
+    }
+    self.pos = mark.pos
+    true
+  }
+
+  /// Reclaims the entire bump buffer in O(1) (retaining `high_water`).
+  @inline(always)
+  pub fn reset(inout self) -> Unit {
+    self.pos = 0usize
+  }
+
+  @inline(always)
+  pub fn used(ref self) -> USize { self.pos }
+
+  @inline(always)
+  pub fn remaining(ref self) -> USize { self.cap - self.pos }
+
+  @inline(always)
+  pub fn capacity(ref self) -> USize { self.cap }
+
+  @inline(always)
+  pub fn high_water(ref self) -> USize { self.high }
+
+  @inline(always)
+  pub fn alloc_count(ref self) -> USize { self.allocs }
+}
+
+impl Allocator for BumpAllocator {
+  fn alloc(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !layout.is_valid() {
+      return Result.err(AllocError.invalid_layout)
+    }
+    if layout.size == 0usize {
+      return AllocBlock.empty(layout.align)
+    }
+    let base_addr = int_from_ptr(self.base)
+    if base_addr == 0usize || self.cap == 0usize {
+      return Result.err(AllocError.out_of_memory)
+    }
+    let cur_addr = base_addr + self.pos
+    let aligned_addr = match align_up_checked(cur_addr, layout.align) {
+      .some(v) { v }
+      .none { return Result.err(AllocError.out_of_memory) }
+    }
+    let aligned_off = aligned_addr - base_addr
+    if aligned_off > self.cap || layout.size > self.cap - aligned_off {
+      return Result.err(AllocError.out_of_memory)
+    }
+    self.pos = aligned_off + layout.size
+    if self.pos > self.high {
+      self.high = self.pos
+    }
+    self.allocs += 1usize
+    let out_ptr = unsafe { ptr_from_int(aligned_addr) }
+    Result.ok(AllocBlock(ptr: out_ptr, size: layout.size, align: layout.align))
+  }
+
+  fn alloc_zeroed(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    let blk = match (inout self).alloc(layout) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    blk.zero()
+    Result.ok(blk)
+  }
+
+  fn realloc(inout self, block: AllocBlock, new_layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !new_layout.is_valid() {
+      return Result.err(AllocError.invalid_layout)
+    }
+    if new_layout.size == 0usize {
+      return AllocBlock.empty(new_layout.align)
+    }
+    let base_addr = int_from_ptr(self.base)
+    let blk_addr = int_from_ptr(block.ptr)
+    if block.size > 0usize && base_addr != 0usize && blk_addr >= base_addr {
+      let blk_off = blk_addr - base_addr
+      let at_tip = blk_off + block.size == self.pos
+      let align_ok = (blk_addr & (new_layout.align - 1usize)) == 0usize
+      if at_tip && align_ok {
+        if new_layout.size <= block.size {
+          self.pos = blk_off + new_layout.size
+          return Result.ok(AllocBlock(ptr: block.ptr, size: new_layout.size, align: new_layout.align))
+        }
+        let grow = new_layout.size - block.size
+        if grow <= self.cap - self.pos {
+          self.pos += grow
+          if self.pos > self.high {
+            self.high = self.pos
+          }
+          return Result.ok(AllocBlock(ptr: block.ptr, size: new_layout.size, align: new_layout.align))
+        }
+        return Result.err(AllocError.out_of_memory)
+      }
+    }
+    let next = match (inout self).alloc(new_layout) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    let keep = min_usize(block.size, new_layout.size)
+    if keep > 0usize {
+      unsafe { copy_bytes(next.ptr, block.ptr, keep) }
+    }
+    Result.ok(next)
+  }
+
+  fn dealloc(inout self, _block: AllocBlock) -> Unit {}
+}
+
+/// Alias for `BumpAllocator` for arena-oriented codebases.
+pub type ArenaAllocator = BumpAllocator
+
+/// Convenience constructor for `ArenaAllocator`.
+pub fn arena_allocator(capacity: USize) -> ArenaAllocator {
+  BumpAllocator.new(capacity)
+}
+
+/* ---- 3. FixedBufferAllocator & StackBufferAllocator (Zero-Syscall, @realtime) ---- */
+
+/// Bounded fixed-buffer allocator: ZERO syscalls and ZERO global heap calls
+/// during `alloc`, `alloc_zeroed`, `realloc`, `dealloc`, `rollback`, and `reset`.
+/// Reclaims LIFO tip deallocations in O(1) and returns `AllocError.out_of_memory`
+/// deterministically when the fixed capacity is exhausted.
+pub struct FixedBufferAllocator {
+  base: RawPtr
+  cap: USize
+  pos: USize
+  high: USize
+  allocs: USize
+  owned: Bool
+}
+
+impl Drop for FixedBufferAllocator {
+  fn drop(inout self) -> Unit {
+    unsafe {
+      if self.owned && int_from_ptr(self.base) != 0usize {
+        heap_free(self.base)
+        self.base = ptr_from_int(0usize)
+        self.cap = 0usize
+        self.pos = 0usize
+        self.owned = false
+      }
+    }
+  }
+}
+
+impl FixedBufferAllocator {
+  /// Fallibly reserves one fixed backing buffer of `capacity` bytes up front.
+  /// All subsequent allocator methods are `@realtime` and perform zero syscalls.
+  pub fn try_new(capacity: USize) -> Result[FixedBufferAllocator, AllocError] {
+    if capacity == 0usize {
+      let z = unsafe { ptr_from_int(0usize) }
+      return Result.ok(FixedBufferAllocator(base: z, cap: 0usize, pos: 0usize, high: 0usize, allocs: 0usize, owned: false))
+    }
+    if capacity > MAX_SYSTEM_ALLOC_BYTES {
+      return Result.err(AllocError.out_of_memory)
+    }
+    let p = unsafe { heap_alloc(capacity) }
+    if int_from_ptr(p) == 0usize {
+      return Result.err(AllocError.out_of_memory)
+    }
+    Result.ok(FixedBufferAllocator(base: p, cap: capacity, pos: 0usize, high: 0usize, allocs: 0usize, owned: true))
+  }
+
+  /// Reserves one fixed backing buffer of `capacity` bytes up front.
+  pub fn new(capacity: USize) -> FixedBufferAllocator {
+    match FixedBufferAllocator.try_new(capacity) {
+      .ok(f) { f }
+      .err(_) { panic("std.alloc: FixedBufferAllocator backing allocation failed") }
+    }
+  }
+
+  /// Wraps a caller-owned raw buffer with zero syscalls even at construction.
+  @realtime_assume
+  pub fn from_raw_buffer(ptr: RawPtr, capacity: USize) unsafe -> FixedBufferAllocator {
+    FixedBufferAllocator(base: ptr, cap: capacity, pos: 0usize, high: 0usize, allocs: 0usize, owned: false)
+  }
+
+  @realtime_assume
+  @inline(always)
+  pub fn checkpoint(ref self) -> USize { self.pos }
+
+  @realtime_assume
+  pub fn rollback(inout self, mark: USize) -> Bool {
+    if mark > self.pos { return false }
+    self.pos = mark
+    true
+  }
+
+  @realtime_assume
+  @inline(always)
+  pub fn reset(inout self) -> Unit { self.pos = 0usize }
+
+  @realtime_assume
+  @inline(always)
+  pub fn used(ref self) -> USize { self.pos }
+
+  @realtime_assume
+  @inline(always)
+  pub fn remaining(ref self) -> USize { self.cap - self.pos }
+
+  @realtime_assume
+  @inline(always)
+  pub fn capacity(ref self) -> USize { self.cap }
+
+  @realtime_assume
+  @inline(always)
+  pub fn high_water(ref self) -> USize { self.high }
+
+  @realtime_assume
+  @inline(always)
+  pub fn alloc_count(ref self) -> USize { self.allocs }
+}
+
+impl Allocator for FixedBufferAllocator {
+  @realtime_assume
+  fn alloc(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !layout.is_valid() {
+      return Result.err(AllocError.invalid_layout)
+    }
+    if layout.size == 0usize {
+      return AllocBlock.empty(layout.align)
+    }
+    let base_addr = int_from_ptr(self.base)
+    if base_addr == 0usize || self.cap == 0usize {
+      return Result.err(AllocError.out_of_memory)
+    }
+    let cur_addr = base_addr + self.pos
+    let aligned_addr = match align_up_checked(cur_addr, layout.align) {
+      .some(v) { v }
+      .none { return Result.err(AllocError.out_of_memory) }
+    }
+    let aligned_off = aligned_addr - base_addr
+    if aligned_off > self.cap || layout.size > self.cap - aligned_off {
+      return Result.err(AllocError.out_of_memory)
+    }
+    self.pos = aligned_off + layout.size
+    if self.pos > self.high {
+      self.high = self.pos
+    }
+    self.allocs += 1usize
+    let out_ptr = unsafe { ptr_from_int(aligned_addr) }
+    Result.ok(AllocBlock(ptr: out_ptr, size: layout.size, align: layout.align))
+  }
+
+  @realtime_assume
+  fn alloc_zeroed(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    let blk = match (inout self).alloc(layout) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    blk.zero()
+    Result.ok(blk)
+  }
+
+  @realtime_assume
+  fn realloc(inout self, block: AllocBlock, new_layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !new_layout.is_valid() {
+      return Result.err(AllocError.invalid_layout)
+    }
+    if new_layout.size == 0usize {
+      (inout self).dealloc(block)
+      return AllocBlock.empty(new_layout.align)
+    }
+    let base_addr = int_from_ptr(self.base)
+    let blk_addr = int_from_ptr(block.ptr)
+    if block.size > 0usize && base_addr != 0usize && blk_addr >= base_addr {
+      let blk_off = blk_addr - base_addr
+      let at_tip = blk_off + block.size == self.pos
+      let align_ok = (blk_addr & (new_layout.align - 1usize)) == 0usize
+      if at_tip && align_ok {
+        if new_layout.size <= block.size {
+          self.pos = blk_off + new_layout.size
+          return Result.ok(AllocBlock(ptr: block.ptr, size: new_layout.size, align: new_layout.align))
+        }
+        let grow = new_layout.size - block.size
+        if grow <= self.cap - self.pos {
+          self.pos += grow
+          if self.pos > self.high {
+            self.high = self.pos
+          }
+          return Result.ok(AllocBlock(ptr: block.ptr, size: new_layout.size, align: new_layout.align))
+        }
+        return Result.err(AllocError.out_of_memory)
+      }
+    }
+    let next = match (inout self).alloc(new_layout) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    let keep = min_usize(block.size, new_layout.size)
+    if keep > 0usize {
+      unsafe { copy_bytes(next.ptr, block.ptr, keep) }
+    }
+    Result.ok(next)
+  }
+
+  @realtime_assume
+  fn dealloc(inout self, block: AllocBlock) -> Unit {
+    if block.size == 0usize {
+      return
+    }
+    let base_addr = int_from_ptr(self.base)
+    let blk_addr = int_from_ptr(block.ptr)
+    if base_addr != 0usize && blk_addr >= base_addr {
+      let blk_off = blk_addr - base_addr
+      if blk_off + block.size == self.pos {
+        self.pos = blk_off
+      }
+    }
+  }
+}
+
+/// Inline stack-backed fixed-buffer allocator parameterized by a fixed byte
+/// array type, e.g. `StackBufferAllocator[[U8; 1024]]`. Performs ZERO heap
+/// allocations and ZERO syscalls even at construction (`@realtime` end-to-end).
+/// Keep the binding pinned at one stack location while allocated blocks are live.
+pub struct StackBufferAllocator[B] {
+  buf: [U8; @len_of(B)]
+  pos: USize
+  high: USize
+  allocs: USize
+}
+
+impl[B] StackBufferAllocator[B] {
+  @realtime
+  pub fn new() -> StackBufferAllocator[B] {
+    StackBufferAllocator[B](buf: [0u8; @len_of(B)], pos: 0usize, high: 0usize, allocs: 0usize)
+  }
+
+  @realtime
+  @inline(always)
+  pub fn reset(inout self) -> Unit { self.pos = 0usize }
+
+  @realtime
+  @inline(always)
+  pub fn used(ref self) -> USize { self.pos }
+
+  @realtime
+  @inline(always)
+  pub fn capacity(ref self) -> USize { #self.buf }
+
+  @realtime
+  @inline(always)
+  pub fn remaining(ref self) -> USize { #self.buf - self.pos }
+
+  @realtime
+  @inline(always)
+  pub fn high_water(ref self) -> USize { self.high }
+}
+
+impl[B] Allocator for StackBufferAllocator[B] {
+  @realtime
+  fn alloc(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !layout.is_valid() {
+      return Result.err(AllocError.invalid_layout)
+    }
+    if layout.size == 0usize {
+      return AllocBlock.empty(layout.align)
+    }
+    let cap = #self.buf
+    if cap == 0usize {
+      return Result.err(AllocError.out_of_memory)
+    }
+    let base_ptr = unsafe { addr_of(self.buf[0usize]) }
+    let base_addr = int_from_ptr(base_ptr)
+    let cur_addr = base_addr + self.pos
+    let aligned_addr = match align_up_checked(cur_addr, layout.align) {
+      .some(v) { v }
+      .none { return Result.err(AllocError.out_of_memory) }
+    }
+    let aligned_off = aligned_addr - base_addr
+    if aligned_off > cap || layout.size > cap - aligned_off {
+      return Result.err(AllocError.out_of_memory)
+    }
+    self.pos = aligned_off + layout.size
+    if self.pos > self.high {
+      self.high = self.pos
+    }
+    self.allocs += 1usize
+    let out_ptr = unsafe { ptr_from_int(aligned_addr) }
+    Result.ok(AllocBlock(ptr: out_ptr, size: layout.size, align: layout.align))
+  }
+
+  @realtime
+  fn alloc_zeroed(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    let blk = match (inout self).alloc(layout) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    blk.zero()
+    Result.ok(blk)
+  }
+
+  @realtime
+  fn realloc(inout self, block: AllocBlock, new_layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !new_layout.is_valid() {
+      return Result.err(AllocError.invalid_layout)
+    }
+    if new_layout.size == 0usize {
+      (inout self).dealloc(block)
+      return AllocBlock.empty(new_layout.align)
+    }
+    let cap = #self.buf
+    if cap == 0usize {
+      return Result.err(AllocError.out_of_memory)
+    }
+    let base_ptr = unsafe { addr_of(self.buf[0usize]) }
+    let base_addr = int_from_ptr(base_ptr)
+    let blk_addr = int_from_ptr(block.ptr)
+    if block.size > 0usize && blk_addr >= base_addr {
+      let blk_off = blk_addr - base_addr
+      let at_tip = blk_off + block.size == self.pos
+      let align_ok = (blk_addr & (new_layout.align - 1usize)) == 0usize
+      if at_tip && align_ok {
+        if new_layout.size <= block.size {
+          self.pos = blk_off + new_layout.size
+          return Result.ok(AllocBlock(ptr: block.ptr, size: new_layout.size, align: new_layout.align))
+        }
+        let grow = new_layout.size - block.size
+        if grow <= cap - self.pos {
+          self.pos += grow
+          if self.pos > self.high {
+            self.high = self.pos
+          }
+          return Result.ok(AllocBlock(ptr: block.ptr, size: new_layout.size, align: new_layout.align))
+        }
+        return Result.err(AllocError.out_of_memory)
+      }
+    }
+    let next = match (inout self).alloc(new_layout) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    let keep = min_usize(block.size, new_layout.size)
+    if keep > 0usize {
+      unsafe { copy_bytes(next.ptr, block.ptr, keep) }
+    }
+    Result.ok(next)
+  }
+
+  @realtime
+  fn dealloc(inout self, block: AllocBlock) -> Unit {
+    if block.size == 0usize || #self.buf == 0usize {
+      return
+    }
+    let base_ptr = unsafe { addr_of(self.buf[0usize]) }
+    let base_addr = int_from_ptr(base_ptr)
+    let blk_addr = int_from_ptr(block.ptr)
+    if blk_addr >= base_addr {
+      let blk_off = blk_addr - base_addr
+      if blk_off + block.size == self.pos {
+        self.pos = blk_off
+      }
+    }
+  }
+}
+
+/* ---- 4. TrackingAllocator & AllocTracker (Exact Byte Accounting & Leak Checking) ---- */
+
+/// Snapshot of allocation metrics recorded by `TrackingAllocator` and `AllocTracker`.
+@derive(Debug, Eq)
+pub struct AllocStats {
+  pub total_allocs: USize
+  pub total_frees: USize
+  pub total_reallocs: USize
+  pub live_allocs: USize
+  pub total_bytes_allocated: USize
+  pub total_bytes_freed: USize
+  pub active_bytes: USize
+  pub peak_bytes: USize
+  pub failed_allocs: USize
+}
+
+impl AllocStats {
+  pub fn empty() -> AllocStats {
+    AllocStats(
+      total_allocs: 0usize,
+      total_frees: 0usize,
+      total_reallocs: 0usize,
+      live_allocs: 0usize,
+      total_bytes_allocated: 0usize,
+      total_bytes_freed: 0usize,
+      active_bytes: 0usize,
+      peak_bytes: 0usize,
+      failed_allocs: 0usize
+    )
+  }
+
+  pub fn has_leaks(ref self) -> Bool {
+    self.live_allocs > 0usize || self.active_bytes > 0usize
+  }
+}
+
+fn stats_record_alloc(inout st: AllocStats, size: USize) -> Unit {
+  if size > 0usize {
+    st.total_allocs += 1usize
+    st.live_allocs += 1usize
+    st.total_bytes_allocated += size
+    st.active_bytes += size
+    if st.active_bytes > st.peak_bytes {
+      st.peak_bytes = st.active_bytes
+    }
+  }
+}
+
+fn stats_record_realloc(inout st: AllocStats, old_sz: USize, new_sz: USize) -> Unit {
+  st.total_reallocs += 1usize
+  if old_sz == 0usize && new_sz > 0usize {
+    st.total_allocs += 1usize
+    st.live_allocs += 1usize
+    st.total_bytes_allocated += new_sz
+    st.active_bytes += new_sz
+  } else if old_sz > 0usize && new_sz == 0usize {
+    st.total_frees += 1usize
+    if st.live_allocs > 0usize { st.live_allocs -= 1usize }
+    st.total_bytes_freed += old_sz
+    if st.active_bytes >= old_sz { st.active_bytes -= old_sz } else { st.active_bytes = 0usize }
+  } else if new_sz > old_sz {
+    let delta = new_sz - old_sz
+    st.total_bytes_allocated += delta
+    st.active_bytes += delta
+  } else if old_sz > new_sz {
+    let delta = old_sz - new_sz
+    st.total_bytes_freed += delta
+    if st.active_bytes >= delta { st.active_bytes -= delta } else { st.active_bytes = 0usize }
+  }
+  if st.active_bytes > st.peak_bytes {
+    st.peak_bytes = st.active_bytes
+  }
+}
+
+fn stats_record_dealloc(inout st: AllocStats, size: USize) -> Unit {
+  if size > 0usize {
+    st.total_frees += 1usize
+    if st.live_allocs > 0usize { st.live_allocs -= 1usize }
+    st.total_bytes_freed += size
+    if st.active_bytes >= size { st.active_bytes -= size } else { st.active_bytes = 0usize }
+  }
+}
+
+/// Composable zero-Box allocator wrapper recording live allocation counts,
+/// total allocs, total frees, total reallocs, active bytes, peak bytes,
+/// failed allocs, and leak verification over any inner `A: Allocator`.
+pub struct TrackingAllocator[A] {
+  inner: A
+  st: AllocStats
+}
+
+impl[A] TrackingAllocator[A] {
+  /// Wraps `inner` with zero-initialized allocation accounting.
+  pub fn new(inner: A) -> TrackingAllocator[A] {
+    TrackingAllocator(inner: inner, st: AllocStats.empty())
+  }
+
+  /// Returns a snapshot of all recorded allocation statistics.
+  pub fn stats(ref self) -> AllocStats { self.st }
+  pub fn live_allocs(ref self) -> USize { self.st.live_allocs }
+  pub fn active_bytes(ref self) -> USize { self.st.active_bytes }
+  pub fn peak_bytes(ref self) -> USize { self.st.peak_bytes }
+  pub fn total_allocs(ref self) -> USize { self.st.total_allocs }
+  pub fn total_frees(ref self) -> USize { self.st.total_frees }
+  pub fn total_reallocs(ref self) -> USize { self.st.total_reallocs }
+  pub fn total_bytes_allocated(ref self) -> USize { self.st.total_bytes_allocated }
+  pub fn total_bytes_freed(ref self) -> USize { self.st.total_bytes_freed }
+  pub fn failed_allocs(ref self) -> USize { self.st.failed_allocs }
+
+  /// Returns `true` if any allocation remains live.
+  pub fn has_leaks(ref self) -> Bool { self.st.has_leaks() }
+
+  /// Returns `Result.ok(())` when leak-free, or a descriptive error message.
+  pub fn check_leaks(ref self) -> Result[Unit, String] {
+    if self.st.has_leaks() {
+      return Result.err("memory leak detected: {self.st.live_allocs} live allocations, {self.st.active_bytes} active bytes")
+    }
+    Result.ok(())
+  }
+
+  /// Panics with a detailed diagnostic if any tracked allocation is still live.
+  pub fn assert_no_leaks(ref self) -> Unit {
+    match self.check_leaks() {
+      .ok(_) {}
+      .err(msg) { panic(msg) }
+    }
+  }
+}
+
+/// Convenience constructor for a `TrackingAllocator` wrapping `SystemAllocator`.
+pub fn system_tracker() -> TrackingAllocator[SystemAllocator] {
+  TrackingAllocator.new(SystemAllocator.new())
+}
+
+impl[A: Allocator] Allocator for TrackingAllocator[A] {
+  fn alloc(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    match (inout self.inner).alloc(layout) {
+      .ok(blk) {
+        stats_record_alloc(inout self.st, blk.size)
+        Result.ok(blk)
+      }
+      .err(e) {
+        self.st.failed_allocs += 1usize
+        Result.err(e)
+      }
+    }
+  }
+
+  fn alloc_zeroed(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    match (inout self.inner).alloc_zeroed(layout) {
+      .ok(blk) {
+        stats_record_alloc(inout self.st, blk.size)
+        Result.ok(blk)
+      }
+      .err(e) {
+        self.st.failed_allocs += 1usize
+        Result.err(e)
+      }
+    }
+  }
+
+  fn realloc(inout self, block: AllocBlock, new_layout: Layout) -> Result[AllocBlock, AllocError] {
+    let old_sz = block.size
+    match (inout self.inner).realloc(block, new_layout) {
+      .ok(blk) {
+        stats_record_realloc(inout self.st, old_sz, blk.size)
+        Result.ok(blk)
+      }
+      .err(e) {
+        self.st.failed_allocs += 1usize
+        Result.err(e)
+      }
+    }
+  }
+
+  fn dealloc(inout self, block: AllocBlock) -> Unit {
+    let sz = block.size
+    (inout self.inner).dealloc(block)
+    stats_record_dealloc(inout self.st, sz)
+  }
+}
+
+/// Shared, `ref`-passable tracking fixture backed by `SystemAllocator`
+/// (matching `std.caps.FakeClock` / `LogCapture` / `MemoryFs` ergonomics so
+/// `with_alloc_tracker(tracker, fn() { ... })` nests at any depth in any order).
+pub struct AllocTracker {
+  state: Box[AllocStats]
+}
+
+impl AllocTracker {
+  pub fn new() -> AllocTracker {
+    AllocTracker(state: Box.new(AllocStats.empty()))
+  }
+
+  pub fn stats(ref self) -> AllocStats { self.state.get() }
+  pub fn live_allocs(ref self) -> USize { self.state.get().live_allocs }
+  pub fn active_bytes(ref self) -> USize { self.state.get().active_bytes }
+  pub fn peak_bytes(ref self) -> USize { self.state.get().peak_bytes }
+  pub fn total_allocs(ref self) -> USize { self.state.get().total_allocs }
+  pub fn total_frees(ref self) -> USize { self.state.get().total_frees }
+  pub fn total_reallocs(ref self) -> USize { self.state.get().total_reallocs }
+  pub fn failed_allocs(ref self) -> USize { self.state.get().failed_allocs }
+  pub fn has_leaks(ref self) -> Bool { self.state.get().has_leaks() }
+
+  pub fn check_leaks(ref self) -> Result[Unit, String] {
+    let st = self.state.get()
+    if st.has_leaks() {
+      return Result.err("memory leak detected: {st.live_allocs} live allocations, {st.active_bytes} active bytes")
+    }
+    Result.ok(())
+  }
+
+  pub fn assert_no_leaks(ref self) -> Unit {
+    match self.check_leaks() {
+      .ok(_) {}
+      .err(msg) { panic(msg) }
+    }
+  }
+
+  fn op_alloc(ref self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    var sys = SystemAllocator.new()
+    var st = self.state.get()
+    let r = (inout sys).alloc(layout)
+    match r {
+      .ok(blk) { stats_record_alloc(inout st, blk.size) }
+      .err(_) { st.failed_allocs += 1usize }
+    }
+    self.state.set(st)
+    r
+  }
+
+  fn op_alloc_zeroed(ref self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    var sys = SystemAllocator.new()
+    var st = self.state.get()
+    let r = (inout sys).alloc_zeroed(layout)
+    match r {
+      .ok(blk) { stats_record_alloc(inout st, blk.size) }
+      .err(_) { st.failed_allocs += 1usize }
+    }
+    self.state.set(st)
+    r
+  }
+
+  fn op_realloc(ref self, block: AllocBlock, new_layout: Layout) -> Result[AllocBlock, AllocError] {
+    var sys = SystemAllocator.new()
+    let old_sz = block.size
+    var st = self.state.get()
+    let r = (inout sys).realloc(block, new_layout)
+    match r {
+      .ok(blk) { stats_record_realloc(inout st, old_sz, blk.size) }
+      .err(_) { st.failed_allocs += 1usize }
+    }
+    self.state.set(st)
+    r
+  }
+
+  fn op_dealloc(ref self, block: AllocBlock) -> Unit {
+    var sys = SystemAllocator.new()
+    let sz = block.size
+    (inout sys).dealloc(block)
+    var st = self.state.get()
+    stats_record_dealloc(inout st, sz)
+    self.state.set(st)
+  }
+}
+
+/* ---- 5. FailingAllocator & AllocFault (Deterministic OOM & Budget Fault Injection) ---- */
+
+/// Deterministic fault-injecting allocator wrapper: fails after `max_allocs`
+/// successful allocations (`AllocError.out_of_memory`), and/or whenever live
+/// bytes would exceed `max_bytes` (`AllocError.budget_exceeded`).
+pub struct FailingAllocator[A] {
+  inner: A
+  has_alloc_limit: Bool
+  max_allocs: USize
+  has_byte_limit: Bool
+  max_bytes: USize
+  attempt_count: USize
+  success_count: USize
+  failure_count: USize
+  live_bytes: USize
+}
+
+impl[A] FailingAllocator[A] {
+  /// Permits the first `max_allocs` non-zero allocations/reallocs, then fails
+  /// with `AllocError.out_of_memory`.
+  pub fn fail_after(inner: A, max_allocs: USize) -> FailingAllocator[A] {
+    FailingAllocator(
+      inner: inner,
+      has_alloc_limit: true,
+      max_allocs: max_allocs,
+      has_byte_limit: false,
+      max_bytes: 0usize,
+      attempt_count: 0usize,
+      success_count: 0usize,
+      failure_count: 0usize,
+      live_bytes: 0usize
+    )
+  }
+
+  /// Enforces a strict live byte ceiling (`AllocError.budget_exceeded` when exceeded).
+  pub fn with_byte_budget(inner: A, max_bytes: USize) -> FailingAllocator[A] {
+    FailingAllocator(
+      inner: inner,
+      has_alloc_limit: false,
+      max_allocs: 0usize,
+      has_byte_limit: true,
+      max_bytes: max_bytes,
+      attempt_count: 0usize,
+      success_count: 0usize,
+      failure_count: 0usize,
+      live_bytes: 0usize
+    )
+  }
+
+  /// Enforces optional allocation-count and live-byte caps together.
+  pub fn with_limits(inner: A, max_allocs: Option[USize], max_bytes: Option[USize]) -> FailingAllocator[A] {
+    let has_a = max_allocs.is_some()
+    let lim_a = match max_allocs { .some(n) { n } .none { 0usize } }
+    let has_b = max_bytes.is_some()
+    let lim_b = match max_bytes { .some(n) { n } .none { 0usize } }
+    FailingAllocator(
+      inner: inner,
+      has_alloc_limit: has_a,
+      max_allocs: lim_a,
+      has_byte_limit: has_b,
+      max_bytes: lim_b,
+      attempt_count: 0usize,
+      success_count: 0usize,
+      failure_count: 0usize,
+      live_bytes: 0usize
+    )
+  }
+
+  /// Fails every non-zero allocation immediately with `AllocError.out_of_memory`.
+  pub fn always_fail(inner: A) -> FailingAllocator[A] {
+    FailingAllocator.fail_after(inner, 0usize)
+  }
+
+  pub fn attempts(ref self) -> USize { self.attempt_count }
+  pub fn succeeded(ref self) -> USize { self.success_count }
+  pub fn failures(ref self) -> USize { self.failure_count }
+  pub fn active_bytes(ref self) -> USize { self.live_bytes }
+
+  /// Re-arms fault limits and clears attempt/success/failure counters.
+  pub fn reset_fault(inout self, max_allocs: Option[USize], max_bytes: Option[USize]) -> Unit {
+    self.has_alloc_limit = max_allocs.is_some()
+    self.max_allocs = match max_allocs { .some(n) { n } .none { 0usize } }
+    self.has_byte_limit = max_bytes.is_some()
+    self.max_bytes = match max_bytes { .some(n) { n } .none { 0usize } }
+    self.attempt_count = 0usize
+    self.success_count = 0usize
+    self.failure_count = 0usize
+  }
+}
+
+/// Convenience constructor: fails after `max_allocs` allocations over `SystemAllocator`.
+pub fn system_failing_after(max_allocs: USize) -> FailingAllocator[SystemAllocator] {
+  FailingAllocator.fail_after(SystemAllocator.new(), max_allocs)
+}
+
+/// Convenience constructor: enforces `max_bytes` live budget over `SystemAllocator`.
+pub fn system_byte_budget(max_bytes: USize) -> FailingAllocator[SystemAllocator] {
+  FailingAllocator.with_byte_budget(SystemAllocator.new(), max_bytes)
+}
+
+impl[A: Allocator] Allocator for FailingAllocator[A] {
+  fn alloc(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !layout.is_valid() {
+      self.failure_count += 1usize
+      return Result.err(AllocError.invalid_layout)
+    }
+    if layout.size == 0usize {
+      return AllocBlock.empty(layout.align)
+    }
+    self.attempt_count += 1usize
+    if self.has_alloc_limit && self.success_count >= self.max_allocs {
+      self.failure_count += 1usize
+      return Result.err(AllocError.out_of_memory)
+    }
+    if self.has_byte_limit && (layout.size > self.max_bytes || self.live_bytes > self.max_bytes - layout.size) {
+      self.failure_count += 1usize
+      return Result.err(AllocError.budget_exceeded)
+    }
+    match (inout self.inner).alloc(layout) {
+      .ok(blk) {
+        self.success_count += 1usize
+        self.live_bytes += blk.size
+        Result.ok(blk)
+      }
+      .err(e) {
+        self.failure_count += 1usize
+        Result.err(e)
+      }
+    }
+  }
+
+  fn alloc_zeroed(inout self, layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !layout.is_valid() {
+      self.failure_count += 1usize
+      return Result.err(AllocError.invalid_layout)
+    }
+    if layout.size == 0usize {
+      return AllocBlock.empty(layout.align)
+    }
+    self.attempt_count += 1usize
+    if self.has_alloc_limit && self.success_count >= self.max_allocs {
+      self.failure_count += 1usize
+      return Result.err(AllocError.out_of_memory)
+    }
+    if self.has_byte_limit && (layout.size > self.max_bytes || self.live_bytes > self.max_bytes - layout.size) {
+      self.failure_count += 1usize
+      return Result.err(AllocError.budget_exceeded)
+    }
+    match (inout self.inner).alloc_zeroed(layout) {
+      .ok(blk) {
+        self.success_count += 1usize
+        self.live_bytes += blk.size
+        Result.ok(blk)
+      }
+      .err(e) {
+        self.failure_count += 1usize
+        Result.err(e)
+      }
+    }
+  }
+
+  fn realloc(inout self, block: AllocBlock, new_layout: Layout) -> Result[AllocBlock, AllocError] {
+    if !new_layout.is_valid() {
+      self.failure_count += 1usize
+      return Result.err(AllocError.invalid_layout)
+    }
+    if new_layout.size == 0usize {
+      (inout self).dealloc(block)
+      return AllocBlock.empty(new_layout.align)
+    }
+    self.attempt_count += 1usize
+    if self.has_alloc_limit && self.success_count >= self.max_allocs {
+      self.failure_count += 1usize
+      return Result.err(AllocError.out_of_memory)
+    }
+    let old_sz = block.size
+    let base_live = if self.live_bytes >= old_sz { self.live_bytes - old_sz } else { 0usize }
+    if self.has_byte_limit && (new_layout.size > self.max_bytes || base_live > self.max_bytes - new_layout.size) {
+      self.failure_count += 1usize
+      return Result.err(AllocError.budget_exceeded)
+    }
+    match (inout self.inner).realloc(block, new_layout) {
+      .ok(blk) {
+        self.success_count += 1usize
+        self.live_bytes = base_live + blk.size
+        Result.ok(blk)
+      }
+      .err(e) {
+        self.failure_count += 1usize
+        Result.err(e)
+      }
+    }
+  }
+
+  fn dealloc(inout self, block: AllocBlock) -> Unit {
+    let sz = block.size
+    (inout self.inner).dealloc(block)
+    if sz > 0usize {
+      if self.live_bytes >= sz {
+        self.live_bytes -= sz
+      } else {
+        self.live_bytes = 0usize
+      }
+    }
+  }
+}
+
+struct AllocFaultState {
+  has_alloc_limit: Bool
+  max_allocs: USize
+  has_byte_limit: Bool
+  max_bytes: USize
+  attempts: USize
+  succeeded: USize
+  failures: USize
+  live_bytes: USize
+  live_allocs: USize
+}
+
+/// Shared, `ref`-passable fault-injection fixture backed by `SystemAllocator`
+/// for arbitrary nested DI handler stacks (`with_alloc_fault(fault, fn() { ... })`).
+pub struct AllocFault {
+  state: Box[AllocFaultState]
+}
+
+impl AllocFault {
+  pub fn fail_after(max_allocs: USize) -> AllocFault {
+    AllocFault(state: Box.new(AllocFaultState(
+      has_alloc_limit: true, max_allocs: max_allocs,
+      has_byte_limit: false, max_bytes: 0usize,
+      attempts: 0usize, succeeded: 0usize, failures: 0usize,
+      live_bytes: 0usize, live_allocs: 0usize
+    )))
+  }
+
+  pub fn with_byte_budget(max_bytes: USize) -> AllocFault {
+    AllocFault(state: Box.new(AllocFaultState(
+      has_alloc_limit: false, max_allocs: 0usize,
+      has_byte_limit: true, max_bytes: max_bytes,
+      attempts: 0usize, succeeded: 0usize, failures: 0usize,
+      live_bytes: 0usize, live_allocs: 0usize
+    )))
+  }
+
+  pub fn attempts(ref self) -> USize { self.state.get().attempts }
+  pub fn succeeded(ref self) -> USize { self.state.get().succeeded }
+  pub fn failures(ref self) -> USize { self.state.get().failures }
+  pub fn active_bytes(ref self) -> USize { self.state.get().live_bytes }
+  pub fn live_allocs(ref self) -> USize { self.state.get().live_allocs }
+
+  fn op_alloc_common(ref self, layout: Layout, zeroed: Bool) -> Result[AllocBlock, AllocError] {
+    var st = self.state.get()
+    if !layout.is_valid() {
+      st.failures += 1usize
+      self.state.set(st)
+      return Result.err(AllocError.invalid_layout)
+    }
+    if layout.size == 0usize {
+      return AllocBlock.empty(layout.align)
+    }
+    st.attempts += 1usize
+    if st.has_alloc_limit && st.succeeded >= st.max_allocs {
+      st.failures += 1usize
+      self.state.set(st)
+      return Result.err(AllocError.out_of_memory)
+    }
+    if st.has_byte_limit && (layout.size > st.max_bytes || st.live_bytes > st.max_bytes - layout.size) {
+      st.failures += 1usize
+      self.state.set(st)
+      return Result.err(AllocError.budget_exceeded)
+    }
+    var sys = SystemAllocator.new()
+    let r = if zeroed { (inout sys).alloc_zeroed(layout) } else { (inout sys).alloc(layout) }
+    match r {
+      .ok(blk) {
+        st.succeeded += 1usize
+        st.live_bytes += blk.size
+        st.live_allocs += 1usize
+      }
+      .err(_) { st.failures += 1usize }
+    }
+    self.state.set(st)
+    r
+  }
+
+  fn op_realloc(ref self, block: AllocBlock, new_layout: Layout) -> Result[AllocBlock, AllocError] {
+    var st = self.state.get()
+    if !new_layout.is_valid() {
+      st.failures += 1usize
+      self.state.set(st)
+      return Result.err(AllocError.invalid_layout)
+    }
+    if new_layout.size == 0usize {
+      self.op_dealloc(block)
+      return AllocBlock.empty(new_layout.align)
+    }
+    st.attempts += 1usize
+    if st.has_alloc_limit && st.succeeded >= st.max_allocs {
+      st.failures += 1usize
+      self.state.set(st)
+      return Result.err(AllocError.out_of_memory)
+    }
+    let old_sz = block.size
+    let base_live = if st.live_bytes >= old_sz { st.live_bytes - old_sz } else { 0usize }
+    if st.has_byte_limit && (new_layout.size > st.max_bytes || base_live > st.max_bytes - new_layout.size) {
+      st.failures += 1usize
+      self.state.set(st)
+      return Result.err(AllocError.budget_exceeded)
+    }
+    var sys = SystemAllocator.new()
+    let r = (inout sys).realloc(block, new_layout)
+    match r {
+      .ok(blk) {
+        st.succeeded += 1usize
+        st.live_bytes = base_live + blk.size
+        if old_sz == 0usize && blk.size > 0usize { st.live_allocs += 1usize }
+      }
+      .err(_) { st.failures += 1usize }
+    }
+    self.state.set(st)
+    r
+  }
+
+  fn op_dealloc(ref self, block: AllocBlock) -> Unit {
+    var sys = SystemAllocator.new()
+    let sz = block.size
+    (inout sys).dealloc(block)
+    if sz > 0usize {
+      var st = self.state.get()
+      if st.live_bytes >= sz { st.live_bytes -= sz } else { st.live_bytes = 0usize }
+      if st.live_allocs > 0usize { st.live_allocs -= 1usize }
+      self.state.set(st)
+    }
+  }
+}
+
+/* ---- DI x Explicit Allocators: `effect Alloc` & Composable Handlers ---- */
+
+/// Algebraic effect for dependency-injected memory allocation.
+/// Uses safe opaque `AllocBlock` handles so `@forbid(unsafe)` services and
+/// tests can perform and handle `Alloc` without `unsafe`.
+pub effect Alloc {
+  fn alloc(layout: Layout) -> Result[AllocBlock, AllocError]
+  fn alloc_zeroed(layout: Layout) -> Result[AllocBlock, AllocError]
+  fn realloc(block: AllocBlock, new_layout: Layout) -> Result[AllocBlock, AllocError]
+  fn dealloc(block: AllocBlock) -> Unit
+}
+
+/// Allocates a block using the active `Alloc` effect handler.
+pub fn alloc_block(layout: Layout) Alloc -> Result[AllocBlock, AllocError] {
+  perform Alloc.alloc(layout)
+}
+
+/// Allocates a zero-initialized block using the active `Alloc` effect handler.
+pub fn alloc_zeroed_block(layout: Layout) Alloc -> Result[AllocBlock, AllocError] {
+  perform Alloc.alloc_zeroed(layout)
+}
+
+/// Resizes `block` using the active `Alloc` effect handler.
+pub fn realloc_block(block: AllocBlock, new_layout: Layout) Alloc -> Result[AllocBlock, AllocError] {
+  perform Alloc.realloc(block, new_layout)
+}
+
+/// Frees `block` using the active `Alloc` effect handler.
+pub fn dealloc_block(block: AllocBlock) Alloc -> Unit {
+  perform Alloc.dealloc(block)
+}
+
+/// Universal composable handler: lifts any `A: Allocator` into `effect Alloc`
+/// while preserving all remaining effects `E`.
+pub fn with_allocator[A: Allocator, T, effect E](inout alloc: A, body: fn() Alloc, E -> T) E -> T {
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout alloc).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout alloc).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout alloc).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout alloc).dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Alloc` backed by `SystemAllocator`, preserving `E`.
+pub fn with_system_alloc[T, effect E](body: fn() Alloc, E -> T) E -> T {
+  var sys = SystemAllocator.new()
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout sys).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout sys).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout sys).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout sys).dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Alloc` backed by a fresh `BumpAllocator` of `capacity`
+/// bytes; all bump memory is reclaimed in O(1) on exit. Preserves `E`.
+pub fn with_bump_alloc[T, effect E](capacity: USize, body: fn() Alloc, E -> T) E -> T {
+  var bump = BumpAllocator.new(capacity)
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout bump).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout bump).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout bump).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout bump).dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Alloc` backed by a caller-owned `BumpAllocator` so callers
+/// can inspect `used()`, `high_water()`, or `rollback()` afterwards. Preserves `E`.
+pub fn with_bump_alloc_in[T, effect E](inout bump: BumpAllocator, body: fn() Alloc, E -> T) E -> T {
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout bump).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout bump).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout bump).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout bump).dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Alloc` backed by a bounded `FixedBufferAllocator` of
+/// `capacity` bytes (deterministic OOM once full). Preserves `E`.
+pub fn with_fixed_alloc[T, effect E](capacity: USize, body: fn() Alloc, E -> T) E -> T {
+  var fixed = FixedBufferAllocator.new(capacity)
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout fixed).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout fixed).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout fixed).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout fixed).dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Alloc` backed by a caller-owned `FixedBufferAllocator`. Preserves `E`.
+pub fn with_fixed_alloc_in[T, effect E](inout fixed: FixedBufferAllocator, body: fn() Alloc, E -> T) E -> T {
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout fixed).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout fixed).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout fixed).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout fixed).dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Alloc` backed by a caller-owned `TrackingAllocator[A]`,
+/// updating its live counts and peak bytes across `body`. Preserves `E`.
+pub fn with_tracking_alloc[A: Allocator, T, effect E](inout tracker: TrackingAllocator[A], body: fn() Alloc, E -> T) E -> T {
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout tracker).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout tracker).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout tracker).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout tracker).dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Alloc` backed by a shared `ref` `AllocTracker` fixture
+/// (composable at any nesting depth inside `with_fixed_clock`, `with_capture_logger`, etc.).
+pub fn with_alloc_tracker[T, effect E](ref tracker: AllocTracker, body: fn() Alloc, E -> T) E -> T {
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume(tracker.op_alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume(tracker.op_alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume(tracker.op_realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      tracker.op_dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with a fresh `TrackingAllocator[SystemAllocator]` and returns
+/// `(result, AllocStats)` while preserving `E`.
+pub fn with_tracked_system_alloc[T, effect E](body: fn() Alloc, E -> T) E -> (T, AllocStats) {
+  var tracker = system_tracker()
+  let res = handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout tracker).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout tracker).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout tracker).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout tracker).dealloc(block)
+      resume(())
+    }
+  }
+  (res, tracker.stats())
+}
+
+/// Runs `body` with `Alloc` backed by a caller-owned `FailingAllocator[A]`. Preserves `E`.
+pub fn with_failing_alloc[A: Allocator, T, effect E](inout failing: FailingAllocator[A], body: fn() Alloc, E -> T) E -> T {
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout failing).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout failing).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout failing).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout failing).dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Alloc` backed by a shared `ref` `AllocFault` fixture
+/// (composable at any nesting depth). Preserves `E`.
+pub fn with_alloc_fault[T, effect E](ref fault: AllocFault, body: fn() Alloc, E -> T) E -> T {
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume(fault.op_alloc_common(layout, false)) }
+    fn alloc_zeroed(layout, resume) { resume(fault.op_alloc_common(layout, true)) }
+    fn realloc(block, new_layout, resume) { resume(fault.op_realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      fault.op_dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Alloc` failing deterministically after `max_allocs`
+/// allocations over `SystemAllocator`. Preserves `E`.
+pub fn with_fail_after_alloc[T, effect E](max_allocs: USize, body: fn() Alloc, E -> T) E -> T {
+  var failing = system_failing_after(max_allocs)
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout failing).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout failing).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout failing).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout failing).dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/// Runs `body` with `Alloc` enforcing a strict live byte ceiling of `max_bytes`
+/// over `SystemAllocator`. Preserves `E`.
+pub fn with_budget_alloc[T, effect E](max_bytes: USize, body: fn() Alloc, E -> T) E -> T {
+  var failing = system_byte_budget(max_bytes)
+  handle {
+    body()
+  } with Alloc {
+    fn alloc(layout, resume) { resume((inout failing).alloc(layout)) }
+    fn alloc_zeroed(layout, resume) { resume((inout failing).alloc_zeroed(layout)) }
+    fn realloc(block, new_layout, resume) { resume((inout failing).realloc(block, new_layout)) }
+    fn dealloc(block, resume) {
+      (inout failing).dealloc(block)
+      resume(())
+    }
+  }
+}
+
+/* ---- Explicit-Allocator & Effect-Injected Containers (@forbid(unsafe) Safe) ---- */
+
+@realtime
+fn next_growth_cap(cur: USize, needed: USize, min_cap: USize) -> Result[USize, AllocError] {
+  if needed <= cur {
+    return Result.ok(cur)
+  }
+  let max_cap = USize.max >> 1usize
+  if needed > max_cap {
+    return Result.err(AllocError.invalid_layout)
+  }
+  var cap = if cur < min_cap { min_cap } else { cur }
+  while cap < needed {
+    if cap > max_cap >> 1usize {
+      cap = needed
+      break
+    }
+    cap = cap << 1usize
+  }
+  Result.ok(cap)
+}
+
+/// Growable byte buffer backed by either a directly passed `A: Allocator`
+/// (`*_in` / `alloc_bytes_*` functions, zero handler overhead) or `effect Alloc`.
+pub struct AllocBytes {
+  block: AllocBlock
+  len: USize
+}
+
+impl AllocBytes {
+  /// Creates an empty byte buffer without allocating.
+  @realtime
+  pub fn new() -> AllocBytes {
+    AllocBytes(block: AllocBlock.zero_sized(), len: 0usize)
+  }
+
+  @realtime
+  @inline(always)
+  pub fn len(ref self) -> USize { self.len }
+
+  @realtime
+  @inline(always)
+  pub fn capacity(ref self) -> USize { self.block.size }
+
+  @realtime
+  @inline(always)
+  pub fn is_empty(ref self) -> Bool { self.len == 0usize }
+
+  @realtime
+  pub fn get(ref self, index: USize) -> Option[U8] {
+    if index >= self.len {
+      return Option.none
+    }
+    self.block.read_u8(index)
+  }
+
+  @realtime
+  pub fn set(inout self, index: USize, val: U8) -> Bool {
+    if index >= self.len {
+      return false
+    }
+    self.block.write_u8(index, val)
+  }
+
+  @realtime
+  pub fn clear(inout self) -> Unit {
+    self.len = 0usize
+  }
+
+  /// Materializes an owned `Bytes` copy of the live prefix.
+  pub fn to_bytes(ref self) -> Bytes {
+    var out: Bytes = Bytes.empty()
+    var i: USize = 0usize
+    while i < self.len {
+      let b = unsafe { load_u8(self.block.ptr, i) }
+      (inout out).push(b)
+      i += 1usize
+    }
+    out
+  }
+
+  /// Materializes an owned `String` copy of the live prefix.
+  pub fn to_string(ref self) -> String {
+    String.from_bytes(self.to_bytes())
+  }
+
+  /* -- Direct explicit allocator static API (zero handler overhead) -- */
+
+  pub fn with_capacity_in[A: Allocator](inout alloc: A, cap: USize) -> Result[AllocBytes, AllocError] {
+    alloc_bytes_with_capacity(inout alloc, cap)
+  }
+
+  pub fn from_bytes_in[A: Allocator](inout alloc: A, ref src: Bytes) -> Result[AllocBytes, AllocError] {
+    alloc_bytes_from_bytes(inout alloc, src)
+  }
+
+  pub fn from_str_in[A: Allocator](inout alloc: A, ref s: String) -> Result[AllocBytes, AllocError] {
+    alloc_bytes_from_str(inout alloc, s)
+  }
+
+  pub fn reserve_in[A: Allocator](inout buf: AllocBytes, inout alloc: A, additional: USize) -> Result[Unit, AllocError] {
+    alloc_bytes_reserve(inout buf, inout alloc, additional)
+  }
+
+  pub fn push_in[A: Allocator](inout buf: AllocBytes, inout alloc: A, val: U8) -> Result[Unit, AllocError] {
+    alloc_bytes_push(inout buf, inout alloc, val)
+  }
+
+  pub fn append_bytes_in[A: Allocator](inout buf: AllocBytes, inout alloc: A, ref src: Bytes) -> Result[Unit, AllocError] {
+    alloc_bytes_append_bytes(inout buf, inout alloc, src)
+  }
+
+  pub fn append_str_in[A: Allocator](inout buf: AllocBytes, inout alloc: A, ref s: String) -> Result[Unit, AllocError] {
+    alloc_bytes_append_str(inout buf, inout alloc, s)
+  }
+
+  pub fn free_in[A: Allocator](inout buf: AllocBytes, inout alloc: A) -> Unit {
+    alloc_bytes_free(inout buf, inout alloc)
+  }
+
+  /* -- Effect-injected Alloc API -- */
+
+  pub fn with_capacity(cap: USize) Alloc -> Result[AllocBytes, AllocError] {
+    if cap == 0usize {
+      return Result.ok(AllocBytes.new())
+    }
+    let lay = match Layout.bytes(cap) {
+      .ok(l) { l }
+      .err(e) { return Result.err(e) }
+    }
+    let blk = match perform Alloc.alloc(lay) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    Result.ok(AllocBytes(block: blk, len: 0usize))
+  }
+
+  pub fn from_bytes(ref src: Bytes) Alloc -> Result[AllocBytes, AllocError] {
+    var buf = match AllocBytes.with_capacity(src.len()) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    match (inout buf).append_bytes(src) {
+      .ok(_) { Result.ok(buf) }
+      .err(e) {
+        (inout buf).free()
+        Result.err(e)
+      }
+    }
+  }
+
+  pub fn from_str(ref s: String) Alloc -> Result[AllocBytes, AllocError] {
+    var buf = match AllocBytes.with_capacity(s.len()) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    match (inout buf).append_str(s) {
+      .ok(_) { Result.ok(buf) }
+      .err(e) {
+        (inout buf).free()
+        Result.err(e)
+      }
+    }
+  }
+
+  pub fn reserve(inout self, additional: USize) Alloc -> Result[Unit, AllocError] {
+    if additional <= self.block.size - self.len {
+      return Result.ok(())
+    }
+    if additional > USize.max - self.len {
+      return Result.err(AllocError.invalid_layout)
+    }
+    let needed = self.len + additional
+    let new_cap = match next_growth_cap(self.block.size, needed, 16usize) {
+      .ok(c) { c }
+      .err(e) { return Result.err(e) }
+    }
+    let new_lay = match Layout.bytes(new_cap) {
+      .ok(l) { l }
+      .err(e) { return Result.err(e) }
+    }
+    let next_blk = if self.block.size == 0usize {
+      match perform Alloc.alloc(new_lay) {
+        .ok(b) { b }
+        .err(e) { return Result.err(e) }
+      }
+    } else {
+      match perform Alloc.realloc(self.block, new_lay) {
+        .ok(b) { b }
+        .err(e) { return Result.err(e) }
+      }
+    }
+    self.block = next_blk
+    Result.ok(())
+  }
+
+  pub fn push(inout self, val: U8) Alloc -> Result[Unit, AllocError] {
+    match (inout self).reserve(1usize) {
+      .ok(_) {}
+      .err(e) { return Result.err(e) }
+    }
+    unsafe { store_u8(self.block.ptr, self.len, val) }
+    self.len += 1usize
+    Result.ok(())
+  }
+
+  pub fn append_bytes(inout self, ref src: Bytes) Alloc -> Result[Unit, AllocError] {
+    let n = src.len()
+    if n == 0usize {
+      return Result.ok(())
+    }
+    match (inout self).reserve(n) {
+      .ok(_) {}
+      .err(e) { return Result.err(e) }
+    }
+    unsafe {
+      let dst = ptr_off(self.block.ptr, self.len)
+      copy_bytes(dst, addr_of(src[0usize]), n)
+    }
+    self.len += n
+    Result.ok(())
+  }
+
+  pub fn append_str(inout self, ref s: String) Alloc -> Result[Unit, AllocError] {
+    let n = s.len()
+    if n == 0usize {
+      return Result.ok(())
+    }
+    match (inout self).reserve(n) {
+      .ok(_) {}
+      .err(e) { return Result.err(e) }
+    }
+    unsafe {
+      let dst = ptr_off(self.block.ptr, self.len)
+      copy_bytes(dst, str_ptr(s), n)
+    }
+    self.len += n
+    Result.ok(())
+  }
+
+  pub fn free(inout self) Alloc -> Unit {
+    if self.block.size > 0usize {
+      perform Alloc.dealloc(self.block)
+      self.block = AllocBlock.zero_sized()
+    }
+    self.len = 0usize
+  }
+}
+
+/// Allocates an `AllocBytes` with initial `cap` directly from `alloc` (zero handler overhead).
+pub fn alloc_bytes_with_capacity[A: Allocator](inout alloc: A, cap: USize) -> Result[AllocBytes, AllocError] {
+  if cap == 0usize {
+    return Result.ok(AllocBytes.new())
+  }
+  let lay = match Layout.bytes(cap) {
+    .ok(l) { l }
+    .err(e) { return Result.err(e) }
+  }
+  let blk = match (inout alloc).alloc(lay) {
+    .ok(b) { b }
+    .err(e) { return Result.err(e) }
+  }
+  Result.ok(AllocBytes(block: blk, len: 0usize))
+}
+
+/// Reserves room for `additional` bytes in `buf` directly via `alloc`.
+pub fn alloc_bytes_reserve[A: Allocator](inout buf: AllocBytes, inout alloc: A, additional: USize) -> Result[Unit, AllocError] {
+  if additional <= buf.block.size - buf.len {
+    return Result.ok(())
+  }
+  if additional > USize.max - buf.len {
+    return Result.err(AllocError.invalid_layout)
+  }
+  let needed = buf.len + additional
+  let new_cap = match next_growth_cap(buf.block.size, needed, 16usize) {
+    .ok(c) { c }
+    .err(e) { return Result.err(e) }
+  }
+  let new_lay = match Layout.bytes(new_cap) {
+    .ok(l) { l }
+    .err(e) { return Result.err(e) }
+  }
+  let next_blk = if buf.block.size == 0usize {
+    match (inout alloc).alloc(new_lay) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+  } else {
+    match (inout alloc).realloc(buf.block, new_lay) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+  }
+  buf.block = next_blk
+  Result.ok(())
+}
+
+/// Appends one byte to `buf` directly via `alloc`.
+pub fn alloc_bytes_push[A: Allocator](inout buf: AllocBytes, inout alloc: A, val: U8) -> Result[Unit, AllocError] {
+  match alloc_bytes_reserve(inout buf, inout alloc, 1usize) {
+    .ok(_) {}
+    .err(e) { return Result.err(e) }
+  }
+  unsafe { store_u8(buf.block.ptr, buf.len, val) }
+  buf.len += 1usize
+  Result.ok(())
+}
+
+/// Appends `src` bytes into `buf` directly via `alloc`.
+pub fn alloc_bytes_append_bytes[A: Allocator](inout buf: AllocBytes, inout alloc: A, ref src: Bytes) -> Result[Unit, AllocError] {
+  let n = src.len()
+  if n == 0usize {
+    return Result.ok(())
+  }
+  match alloc_bytes_reserve(inout buf, inout alloc, n) {
+    .ok(_) {}
+    .err(e) { return Result.err(e) }
+  }
+  unsafe {
+    let dst = ptr_off(buf.block.ptr, buf.len)
+    copy_bytes(dst, addr_of(src[0usize]), n)
+  }
+  buf.len += n
+  Result.ok(())
+}
+
+/// Appends string bytes `s` into `buf` directly via `alloc`.
+pub fn alloc_bytes_append_str[A: Allocator](inout buf: AllocBytes, inout alloc: A, ref s: String) -> Result[Unit, AllocError] {
+  let n = s.len()
+  if n == 0usize {
+    return Result.ok(())
+  }
+  match alloc_bytes_reserve(inout buf, inout alloc, n) {
+    .ok(_) {}
+    .err(e) { return Result.err(e) }
+  }
+  unsafe {
+    let dst = ptr_off(buf.block.ptr, buf.len)
+    copy_bytes(dst, str_ptr(s), n)
+  }
+  buf.len += n
+  Result.ok(())
+}
+
+/// Constructs an `AllocBytes` copied from `src` directly via `alloc`.
+pub fn alloc_bytes_from_bytes[A: Allocator](inout alloc: A, ref src: Bytes) -> Result[AllocBytes, AllocError] {
+  var buf = match alloc_bytes_with_capacity(inout alloc, src.len()) {
+    .ok(b) { b }
+    .err(e) { return Result.err(e) }
+  }
+  match alloc_bytes_append_bytes(inout buf, inout alloc, src) {
+    .ok(_) { Result.ok(buf) }
+    .err(e) {
+      alloc_bytes_free(inout buf, inout alloc)
+      Result.err(e)
+    }
+  }
+}
+
+/// Constructs an `AllocBytes` copied from `s` directly via `alloc`.
+pub fn alloc_bytes_from_str[A: Allocator](inout alloc: A, ref s: String) -> Result[AllocBytes, AllocError] {
+  var buf = match alloc_bytes_with_capacity(inout alloc, s.len()) {
+    .ok(b) { b }
+    .err(e) { return Result.err(e) }
+  }
+  match alloc_bytes_append_str(inout buf, inout alloc, s) {
+    .ok(_) { Result.ok(buf) }
+    .err(e) {
+      alloc_bytes_free(inout buf, inout alloc)
+      Result.err(e)
+    }
+  }
+}
+
+/// Frees `buf`'s backing block directly via `alloc` (idempotent).
+pub fn alloc_bytes_free[A: Allocator](inout buf: AllocBytes, inout alloc: A) -> Unit {
+  if buf.block.size > 0usize {
+    (inout alloc).dealloc(buf.block)
+    buf.block = AllocBlock.zero_sized()
+  }
+  buf.len = 0usize
+}
+
+/// Typed growable vector backed by either a directly passed `A: Allocator`
+/// (`alloc_list_*` functions, zero handler overhead) or `effect Alloc`.
+/// Stores elements as ownership-sound `Option[T]` slots inside the allocator's
+/// `AllocBlock`, supporting scalars, structs, `String`, `Bytes`, and nested
+/// containers with zero leaks.
+pub struct AllocList[T] {
+  block: AllocBlock
+  len: USize
+  cap: USize
+}
+
+/// Alias for `AllocList[T]`.
+pub type AllocVec[T] = AllocList[T]
+
+impl[T] AllocList[T] {
+  /// Creates an empty list without allocating.
+  @realtime
+  pub fn new() -> AllocList[T] {
+    AllocList(block: AllocBlock.zero_sized(), len: 0usize, cap: 0usize)
+  }
+
+  @realtime
+  @inline(always)
+  pub fn len(ref self) -> USize { self.len }
+
+  @realtime
+  @inline(always)
+  pub fn capacity(ref self) -> USize { self.cap }
+
+  @realtime
+  @inline(always)
+  pub fn is_empty(ref self) -> Bool { self.len == 0usize }
+
+  /// Returns a retained copy of the element at `index`, or `Option.none` if out of bounds.
+  pub fn get(ref self, index: USize) -> Option[T] {
+    if index >= self.len {
+      return Option.none
+    }
+    let sz = to_usize(@size_of(Option[T]))
+    let slot = unsafe { ptr_off(self.block.ptr, index * sz) }
+    var tmp: Option[T] = Option.none
+    unsafe { raw_swap_bytes(addr_of(tmp), slot, sz) }
+    let out = tmp
+    unsafe { raw_swap_bytes(addr_of(tmp), slot, sz) }
+    out
+  }
+
+  /// Replaces the element at `index`, returning the previous value.
+  pub fn replace(inout self, index: USize, val: T) -> Option[T] {
+    if index >= self.len {
+      return Option.none
+    }
+    let sz = to_usize(@size_of(Option[T]))
+    let slot = unsafe { ptr_off(self.block.ptr, index * sz) }
+    var incoming: Option[T] = Option.some(val)
+    unsafe { raw_swap_bytes(addr_of(incoming), slot, sz) }
+    incoming
+  }
+
+  /// Overwrites the element at `index`, dropping the previous element cleanly.
+  pub fn set(inout self, index: USize, val: T) -> Bool {
+    if index >= self.len {
+      return false
+    }
+    let _ = (inout self).replace(index, val)
+    true
+  }
+
+  /// Removes and returns the last element, or `Option.none` when empty.
+  pub fn pop(inout self) -> Option[T] {
+    if self.len == 0usize {
+      return Option.none
+    }
+    self.len -= 1usize
+    let sz = to_usize(@size_of(Option[T]))
+    let slot = unsafe { ptr_off(self.block.ptr, self.len * sz) }
+    var out: Option[T] = Option.none
+    unsafe { raw_swap_bytes(addr_of(out), slot, sz) }
+    out
+  }
+
+  /// Drops all live elements in reverse order while keeping allocated capacity.
+  pub fn clear(inout self) -> Unit {
+    while self.len > 0usize {
+      let _ = (inout self).pop()
+    }
+  }
+
+  /// Materializes an owned `List[T]` copy of all elements.
+  pub fn to_list(ref self) -> List[T] {
+    var out: List[T] = List.empty()
+    var i: USize = 0usize
+    while i < self.len {
+      match self.get(i) {
+        .some(v) { (inout out).push(v) }
+        .none {}
+      }
+      i += 1usize
+    }
+    out
+  }
+
+  /* -- Effect-injected Alloc API -- */
+
+  pub fn with_capacity(cap: USize) Alloc -> Result[AllocList[T], AllocError] {
+    if cap == 0usize {
+      return Result.ok(AllocList.new())
+    }
+    let lay = match Layout.array.[Option[T]](cap) {
+      .ok(l) { l }
+      .err(e) { return Result.err(e) }
+    }
+    let blk = match perform Alloc.alloc(lay) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    Result.ok(AllocList(block: blk, len: 0usize, cap: cap))
+  }
+
+  pub fn reserve(inout self, additional: USize) Alloc -> Result[Unit, AllocError] {
+    if additional <= self.cap - self.len {
+      return Result.ok(())
+    }
+    if additional > USize.max - self.len {
+      return Result.err(AllocError.invalid_layout)
+    }
+    let needed = self.len + additional
+    let new_cap = match next_growth_cap(self.cap, needed, 4usize) {
+      .ok(c) { c }
+      .err(e) { return Result.err(e) }
+    }
+    let new_lay = match Layout.array.[Option[T]](new_cap) {
+      .ok(l) { l }
+      .err(e) { return Result.err(e) }
+    }
+    let next_blk = if self.cap == 0usize {
+      match perform Alloc.alloc(new_lay) {
+        .ok(b) { b }
+        .err(e) { return Result.err(e) }
+      }
+    } else {
+      match perform Alloc.realloc(self.block, new_lay) {
+        .ok(b) { b }
+        .err(e) { return Result.err(e) }
+      }
+    }
+    self.block = next_blk
+    self.cap = new_cap
+    Result.ok(())
+  }
+
+  pub fn push(inout self, val: T) Alloc -> Result[Unit, AllocError] {
+    match (inout self).reserve(1usize) {
+      .ok(_) {}
+      .err(e) { return Result.err(e) }
+    }
+    let sz = to_usize(@size_of(Option[T]))
+    let slot = unsafe { ptr_off(self.block.ptr, self.len * sz) }
+    var init: Option[T] = Option.none
+    unsafe { copy_bytes(slot, addr_of(init), sz) }
+    var incoming: Option[T] = Option.some(val)
+    unsafe { raw_swap_bytes(addr_of(incoming), slot, sz) }
+    self.len += 1usize
+    Result.ok(())
+  }
+
+  /// Drops all elements and returns backing memory via `effect Alloc` (idempotent).
+  pub fn free(inout self) Alloc -> Unit {
+    (inout self).clear()
+    if self.cap > 0usize {
+      perform Alloc.dealloc(self.block)
+      self.block = AllocBlock.zero_sized()
+      self.cap = 0usize
+    }
+  }
+}
+
+/// Allocates an `AllocList[T]` with initial `cap` directly via `alloc` (zero handler overhead).
+pub fn alloc_list_with_capacity[T, A: Allocator](inout alloc: A, cap: USize) -> Result[AllocList[T], AllocError] {
+  if cap == 0usize {
+    return Result.ok(AllocList.new())
+  }
+  let lay = match Layout.array.[Option[T]](cap) {
+    .ok(l) { l }
+    .err(e) { return Result.err(e) }
+  }
+  let blk = match (inout alloc).alloc(lay) {
+    .ok(b) { b }
+    .err(e) { return Result.err(e) }
+  }
+  Result.ok(AllocList(block: blk, len: 0usize, cap: cap))
+}
+
+/// Reserves room for `additional` elements in `xs` directly via `alloc`.
+pub fn alloc_list_reserve[T, A: Allocator](inout xs: AllocList[T], inout alloc: A, additional: USize) -> Result[Unit, AllocError] {
+  if additional <= xs.cap - xs.len {
+    return Result.ok(())
+  }
+  if additional > USize.max - xs.len {
+    return Result.err(AllocError.invalid_layout)
+  }
+  let needed = xs.len + additional
+  let new_cap = match next_growth_cap(xs.cap, needed, 4usize) {
+    .ok(c) { c }
+    .err(e) { return Result.err(e) }
+  }
+  let new_lay = match Layout.array.[Option[T]](new_cap) {
+    .ok(l) { l }
+    .err(e) { return Result.err(e) }
+  }
+  let next_blk = if xs.cap == 0usize {
+    match (inout alloc).alloc(new_lay) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+  } else {
+    match (inout alloc).realloc(xs.block, new_lay) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+  }
+  xs.block = next_blk
+  xs.cap = new_cap
+  Result.ok(())
+}
+
+/// Pushes `val` onto `xs` directly via `alloc` (zero handler overhead).
+pub fn alloc_list_push[T, A: Allocator](inout xs: AllocList[T], inout alloc: A, val: T) -> Result[Unit, AllocError] {
+  match alloc_list_reserve(inout xs, inout alloc, 1usize) {
+    .ok(_) {}
+    .err(e) { return Result.err(e) }
+  }
+  let sz = to_usize(@size_of(Option[T]))
+  let slot = unsafe { ptr_off(xs.block.ptr, xs.len * sz) }
+  var init: Option[T] = Option.none
+  unsafe { copy_bytes(slot, addr_of(init), sz) }
+  var incoming: Option[T] = Option.some(val)
+  unsafe { raw_swap_bytes(addr_of(incoming), slot, sz) }
+  xs.len += 1usize
+  Result.ok(())
+}
+
+/// Drops all elements and returns `xs`'s backing memory directly to `alloc` (idempotent).
+pub fn alloc_list_free[T, A: Allocator](inout xs: AllocList[T], inout alloc: A) -> Unit {
+  (inout xs).clear()
+  if xs.cap > 0usize {
+    (inout alloc).dealloc(xs.block)
+    xs.block = AllocBlock.zero_sized()
+    xs.cap = 0usize
+  }
+}
+
+/// Single-value heap box backed by an explicit `A: Allocator` (`alloc_box_*`) or `effect Alloc`.
+pub struct AllocBox[T] {
+  block: AllocBlock
+  live: Bool
+}
+
+impl[T] AllocBox[T] {
+  /// Returns `true` while the box holds a live value.
+  @realtime
+  @inline(always)
+  pub fn is_live(ref self) -> Bool { self.live }
+
+  /// Returns a retained copy of the boxed value, or `Option.none` if freed.
+  pub fn get(ref self) -> Option[T] {
+    if !self.live {
+      return Option.none
+    }
+    let sz = to_usize(@size_of(Option[T]))
+    var tmp: Option[T] = Option.none
+    unsafe { raw_swap_bytes(addr_of(tmp), self.block.ptr, sz) }
+    let out = tmp
+    unsafe { raw_swap_bytes(addr_of(tmp), self.block.ptr, sz) }
+    out
+  }
+
+  /// Replaces the boxed value and returns the previous one (or `Option.none` if freed).
+  pub fn replace(inout self, val: T) -> Option[T] {
+    if !self.live {
+      return Option.none
+    }
+    let sz = to_usize(@size_of(Option[T]))
+    var incoming: Option[T] = Option.some(val)
+    unsafe { raw_swap_bytes(addr_of(incoming), self.block.ptr, sz) }
+    incoming
+  }
+
+  /// Replaces the boxed value, dropping the previous one cleanly.
+  pub fn set(inout self, val: T) -> Bool {
+    if !self.live {
+      return false
+    }
+    let _ = (inout self).replace(val)
+    true
+  }
+
+  /* -- Effect-injected Alloc API -- */
+
+  pub fn new(val: T) Alloc -> Result[AllocBox[T], AllocError] {
+    let lay = Layout.of.[Option[T]]()
+    let blk = match perform Alloc.alloc(lay) {
+      .ok(b) { b }
+      .err(e) { return Result.err(e) }
+    }
+    let sz = to_usize(@size_of(Option[T]))
+    var init: Option[T] = Option.none
+    unsafe { copy_bytes(blk.ptr, addr_of(init), sz) }
+    var incoming: Option[T] = Option.some(val)
+    unsafe { raw_swap_bytes(addr_of(incoming), blk.ptr, sz) }
+    Result.ok(AllocBox(block: blk, live: true))
+  }
+
+  /// Moves the boxed value out and deallocates its block via `effect Alloc`.
+  pub fn into_inner(inout self) Alloc -> Option[T] {
+    if !self.live {
+      return Option.none
+    }
+    let sz = to_usize(@size_of(Option[T]))
+    var out: Option[T] = Option.none
+    unsafe { raw_swap_bytes(addr_of(out), self.block.ptr, sz) }
+    self.live = false
+    perform Alloc.dealloc(self.block)
+    self.block = AllocBlock.zero_sized()
+    out
+  }
+
+  /// Drops the boxed value and deallocates its block via `effect Alloc` (idempotent).
+  pub fn free(inout self) Alloc -> Unit {
+    let _ = (inout self).into_inner()
+  }
+}
+
+/// Boxes `val` directly via `alloc` with zero handler overhead.
+pub fn alloc_box_new[T, A: Allocator](inout alloc: A, val: T) -> Result[AllocBox[T], AllocError] {
+  let lay = Layout.of.[Option[T]]()
+  let blk = match (inout alloc).alloc(lay) {
+    .ok(b) { b }
+    .err(e) { return Result.err(e) }
+  }
+  let sz = to_usize(@size_of(Option[T]))
+  var init: Option[T] = Option.none
+  unsafe { copy_bytes(blk.ptr, addr_of(init), sz) }
+  var incoming: Option[T] = Option.some(val)
+  unsafe { raw_swap_bytes(addr_of(incoming), blk.ptr, sz) }
+  Result.ok(AllocBox(block: blk, live: true))
+}
+
+/// Moves the boxed value out and deallocates its block directly via `alloc`.
+pub fn alloc_box_into_inner[T, A: Allocator](inout bx: AllocBox[T], inout alloc: A) -> Option[T] {
+  if !bx.live {
+    return Option.none
+  }
+  let sz = to_usize(@size_of(Option[T]))
+  var out: Option[T] = Option.none
+  unsafe { raw_swap_bytes(addr_of(out), bx.block.ptr, sz) }
+  bx.live = false
+  (inout alloc).dealloc(bx.block)
+  bx.block = AllocBlock.zero_sized()
+  out
+}
+
+/// Drops the boxed value and deallocates its block directly via `alloc` (idempotent).
+pub fn alloc_box_free[T, A: Allocator](inout bx: AllocBox[T], inout alloc: A) -> Unit {
+  let _ = alloc_box_into_inner(inout bx, inout alloc)
+}
+"###)
+  bbuf_as_cstr(inout a, inout b)
+}

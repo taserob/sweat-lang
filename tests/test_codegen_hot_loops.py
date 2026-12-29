@@ -104,6 +104,125 @@ def check_trap(rel, plain, name, args, expected_substr=""):
     )
 
 
+def check_cell_pairs(compiler, td):
+    """Only a successful read of an unchanged subscript can be forwarded."""
+    src = """module cell_pairs
+use std.env (ArgView, arg_view)
+use std.io (println)
+
+const BASE: Int = 48
+@inline(never)
+fn after_store(s: ArgView) -> Int {
+  var a = [0; 208]
+  var v = 0
+  for i in 0..s.size {
+    a[s[i] - BASE] += 1
+    v max= a[s[i] - 48]
+  }
+  v
+}
+
+@inline(never)
+fn before_store(s: ArgView) -> Int {
+  var a = [0; 208]
+  var v = 0
+  for i in 0..s.size {
+    v += a[s[i] - BASE]
+    a[s[i] - BASE] -= 2
+  }
+  v
+}
+
+var reads: Int = 0
+struct Changing { pos: Int }
+impl Changing {
+  fn index(ref self, i: Int) -> Int { reads++; self.pos + reads + i }
+}
+
+@inline(never)
+fn direct(mode: Int, k: Int, seed: Int, initial: Int) -> Int {
+  var a = [0; 64]
+  var b = [7; 64]
+  a[1] = seed
+  var v = initial
+  if mode == 2 {
+    v += a[k - 1]
+    a[k - 1] += 1
+  } else if mode == 3 {
+    a[k - 1] += 1
+    v -= a[k - 1]
+  } else if mode == 4 {
+    v min= a[k]
+    a[k] -= 1
+  } else if mode == 5 {
+    a[k] += 3
+    v = a[k]
+  } else if mode == 6 {
+    v += a[v]
+    a[v] += 1
+  } else if mode == 7 {
+    a[k] += 1
+    v += a[k + 1]
+  } else if mode == 8 {
+    a[k] += 1
+    v += b[k]
+  } else if mode == 9 {
+    let c = Changing(pos: 0)
+    v += a[c[k]]
+    a[c[k]] += 1
+    v += reads
+  } else {
+    let old = b[v]
+    v += a[k]
+    a[k] += 1
+    return old + b[v]
+  }
+  v + a[2]
+}
+
+fn main() io {
+  let mode = arg_view(1usize).unwrap().parse_int().unwrap()
+  let s = arg_view(2usize).unwrap()
+  let seed = arg_view(3usize).unwrap().parse_int().unwrap()
+  let initial = arg_view(4usize).unwrap().parse_int().unwrap()
+  let v = if mode == 0 { after_store(s) } else if mode == 1 { before_store(s) } else {
+    direct(mode, s.parse_int().unwrap(), seed, initial)
+  }
+  println("{v}")
+}
+"""
+    inputs = [[str(mode), s, "0", "0"] for mode in (0, 1)
+              for s in ("", "0", "006655050", b"\xff\xfe\xff", bytes(range(48, 256)))]
+    inputs += [[str(m), str(k), "4", "1"] for m, k in
+               ((2, 2), (3, 2), (4, 1), (5, 1), (6, 0), (7, 0), (8, 1), (9, 0), (10, 1))]
+    rel, plain = differential(compiler, td, "cell_pairs", src, inputs)
+    if rel is None:
+        return
+    for fn in ("after_store", "before_store"):
+        asm = disasm_symbol(rel, fn)
+        check(len(re.findall(r"sub\s+\$0x30,%eax", asm)) == 1 and
+              len(re.findall(r"\(%.+?,%rax,8\),%rdx", asm)) == 1 and
+              len(re.findall(r"%rdx,.*\(%.+?,%rax,8\)", asm)) == 1,
+              f"{fn}: one checked key, one element load and one store", asm)
+    lo, hi = -(2**63), 2**63 - 1
+    for mode, key, seed, initial, reason in (
+        (0, "0/", 0, 0, "bounds"), (1, "/", 0, 0, "bounds"),
+        (2, 0, hi, hi, "bounds"), (3, 65, hi, lo, "bounds"),
+        (2, lo, hi, hi, "overflow"), (3, lo, hi, lo, "overflow"),
+        (2, 2, hi, 1, "overflow"), (2, 2, hi, 0, "overflow"),
+        (3, 2, hi, lo, "overflow"), (3, 2, 1, lo, "overflow"),
+        (4, 1, lo, 0, "overflow"), (5, 1, hi, 0, "overflow"),
+        (6, 0, 63, 1, "bounds"), (7, 63, 0, 0, "bounds"),
+        (9, 62, 0, 0, "bounds"), (10, 1, 63, 1, "bounds"),
+    ):
+        args = list(map(str, (mode, key, seed, initial)))
+        a, b = (run_cmd([binary, *args]) for binary in (rel, plain))
+        check(a.returncode != 0 and (a.returncode, a.stdout, a.stderr) ==
+              (b.returncode, b.stdout, b.stderr) and reason in a.stderr.lower(),
+              f"cell pairs: first trap and exact frames for {args!r}",
+              f"release: {a.stderr!r} no-opt: {b.stderr!r}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", default=os.path.join(ROOT, "build", "sweat-stage2"))
@@ -115,6 +234,7 @@ def main():
         return 0
 
     with tempfile.TemporaryDirectory(prefix="sweat_hot_loops_") as td:
+        check_cell_pairs(compiler, td)
         src_saves = """module test_leaf_saves
 use std.env (arg_view, ArgView)
 use std.io (println)
@@ -375,6 +495,85 @@ fn main() io -> Unit {
             check("xmm15" not in asm, "max_degree_signed: zero xmm15 ArgView copy", asm[:600])
             check("shl" not in asm, "max_degree_signed: direct SIB update (no shl+spill address calc)", asm[:600])
             check(re.search(r"inc\s+%rdx", asm) is not None, "max_degree_signed: direct inc on loaded element", asm[:600])
+
+        # A byte minus 48 can address 208 entries. With just 207 entries
+        # the byte 255 still needs an upper-bound check. Exercise the
+        # three access forms as the first failing operation independently.
+        src_difference = """module index_difference
+use std.env (ArgView, arg_view)
+use std.io (println)
+use std.rt (to_int, to_u8, to_usize)
+
+const BASE: Int = 48
+@inline(never)
+fn biased(s: ArgView, mode: Int, step: Int) -> Int {
+  var a = [0; 208]
+  if mode == 0 { return a[s[0] - BASE] }
+  if mode == 1 { a[s[0] - 48] = 9 }
+  if mode == 2 { a[s[0] - 48] += step }
+  if mode == 3 { a[s[0] - 48] += step + 1 }
+  if mode == 4 { return a[to_int(s.byte_at(0usize)) - 48] }
+  if mode == 5 { return a[to_int(to_u8(step)) - 2147483647] }
+  if mode == 6 { return a[to_usize(s[0]) - 48usize] }
+  if mode == 7 { return a[step - 48] }
+  if mode == 8 {
+    var x = s[0]
+    x = step
+    return a[x - 48]
+  }
+  a[s[0] - 48]
+}
+
+@inline(never)
+fn short_array(s: ArgView) -> Int {
+  var a = [0; 207]
+  a[s[0] - 48] += 1
+  a[206]
+}
+
+@inline(never)
+fn biased_values(n: Int) -> Int {
+  var a = [0; 208]
+  for i in 48..n {
+    let k = to_int(to_u8(i))
+    a[k - 48] = i
+    a[k - 48] -= 48
+  }
+  var total = 0
+  for i in 0..208 { total += a[i] }
+  total
+}
+
+fn main() io {
+  let mode = arg_view(1usize).unwrap().parse_int().unwrap()
+  let s = arg_view(2usize).unwrap()
+  let step = arg_view(3usize).unwrap().parse_int().unwrap()
+  let v = if mode == 9 { short_array(s) } else if mode == 10 { biased_values(step) } else { biased(s, mode, step) }
+  println("{v}")
+}
+"""
+        rel, plain = differential(compiler, td, "index_difference", src_difference, [
+            [str(mode), byte, "7"] for mode in (0, 1, 2, 3, 4, 6) for byte in ("0", b"\xff")
+        ] + [["9", b"\xfe", "0"], ["10", "", "256"], ["7", "0", "255"], ["8", "0", "48"]])
+        if rel is not None:
+            asm = disasm_symbol(rel, "biased")
+            check(re.search(r"sub\s+\$0x30,%eax\n[^\n]*\bjb\b", asm) is not None,
+                  "index difference: 32-bit subtract branches on borrow", asm)
+            check(run_cmd([rel, "10", "", "256"]).stdout == f"{sum(range(208))}\n",
+                  "index difference: every valid result addresses the right cell")
+            for mode, s, step, reason in [
+                *((m, "/", 2**63 - 1, "bounds") for m in (0, 1, 2, 3, 4)),
+                *((m, "", 2**63 - 1, "byte_at") for m in (0, 1, 2, 3, 4)),
+                (3, "0", 2**63 - 1, "overflow"), (5, "", 255, "bounds"),
+                (6, "/", 0, "overflow"), (7, "0", -(2**63), "overflow"),
+                (8, "0", 2**32 + 48, "bounds"), (9, b"\xff", 0, "bounds"),
+            ]:
+                args = [str(mode), s, str(step)]
+                a, b = (run_cmd([binary, *args]) for binary in (rel, plain))
+                check(a.returncode != 0 and (a.returncode, a.stdout, a.stderr) ==
+                      (b.returncode, b.stdout, b.stderr) and reason in a.stderr.lower(),
+                      f"index difference: first trap, message and frames for {args!r}",
+                      f"release: {a.stderr!r} no-opt: {b.stderr!r}")
 
         # 2. Binary-op spill elimination (q80 fixed_arithmetic + R10 fallback) & trap order
         src_binop = """module test_binop

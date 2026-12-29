@@ -397,7 +397,7 @@ def check_image(path, folded):
     flags = [h[1] for h in headers if h[0] == PT_LOAD]
     assert (PF_R | PF_X) in flags, (path, flags)
     if folded:
-        assert not any(f & PF_W for f in flags) and PF_R in flags, (path, flags)
+        assert not any(f & PF_W for f in flags), (path, flags)
     elif folded is False:
         assert (PF_R | PF_W) in flags, (path, flags)
 

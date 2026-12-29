@@ -480,9 +480,11 @@ A control body may be one simple statement on its header's physical line: after 
 
 In a short function (including its nested blocks and `:` bodies below), a completed bare statement may run into the next statement on the same line without `;`, provided the next token cannot continue the preceding expression. That covers a statement-only postfix update (`x++ x`, `x++ x++ x`), a `return expr` (`if x < 0 return -1 x`, where `x` is the following statement), and a bare `if`/`for`/`while` whose body is one bare statement (`if c x = 1 x = 2`, `while i > 0 i-- i`). A following `-`, `(`, `[`, or any other binary/postfix continuation still belongs to the preceding expression and keeps requiring `;` (`x++ -1`, `x++ (y)` are `E0200`), as does a following statement after a plain expression statement, `assert`, `fail`, `break`, or `continue`. Outside a short function this relaxation does not apply: in a normal `fn` block a bare body or postfix update still ends only at a newline, `;`, `}`, or an `else` that closes a bare `if` body.
 
-A control in a one-line short function may take a tail-of-scope `:` body instead of braces: `while c: stmt stmt`, `for pat = iter: stmt`, `if c: stmt else: stmt`, and `loop: stmt` run statements on the header's own line to the end of the enclosing scope (the enclosing `}` or the end of the line). Nested `:` bodies run to the end of the outer body, and an if-then `:` body stops before its `else`, which keeps a single owner for that `else`. A `:` body is legal only inside a short function; a colon on a later line, or a `:` body in a normal multiline `fn`, is `E0200`. Use `{ ... }` for a multiline body.
+At the start of a short-function statement in direct source, a gap after a place and its adjacent `--` separates the update from the next statement. For example, `x.0-- x.0` decrements a tuple field and then reads it. `x.0--x.0` and `x.0- -x.0` both subtract a negated operand. A right-hand expression such as `v=x-- y` still consumes the subtraction.
 
-After any bare statement, a following statement requires an explicit `;` or a newline, even inside a short function and at the end of an `else if` chain. An `else` may directly follow the then-body. A trailing block comment may span lines before the separator or `else`; a newline inside that comment does not itself separate statements. A statement-only postfix update follows the same rule and ends only at a newline, `;`, `}`, end of file, or an `else` that closes a bare `if` body; another statement on the same line requires `;`. Macro expansion uses the existing macro logical-line mapping; direct source is checked against physical lines.
+A control in a one-line short function may take a tail-of-scope `:` body instead of braces: `while c: stmt stmt`, `for pat = iter: stmt`, `if c: stmt else: stmt`, and `loop: stmt` run statements on the header's own line to the end of the enclosing scope (the enclosing `}` or the end of the line). Nested `:` bodies run to the end of the outer body, and an if-then `:` body stops before its `else`. A control `:` body is legal only inside a short function. An empty body after `:`, a colon on a later line, or a control `:` body in a normal multiline `fn` is `E0200`. Use `{ ... }` for an empty or multiline body.
+
+An `else` may directly follow the then-body. A trailing block comment may span lines before the separator or `else`; a newline inside that comment does not itself separate statements. Macro expansion uses the existing macro logical-line mapping; direct source is checked against physical lines.
 
 `else` is parsed after the `}` that closed the `if` block. The dangling-else ambiguity does not arise. Both of these parse, and the formatter prints the first:
 
@@ -639,31 +641,44 @@ dispatch_local: VAR (var_elem | var_list | decl_name EQ line_expr) term
 // Before `each`, a view uses parameters only and is visible in every arm.
 param_view: IDENT decl_name EQ (HASH decl_name | HASH? decl_name view_op (decl_name | INT)) term
 dispatch_key: MINUS? INT
+dispatch_spec: dispatch_key (DOTDOTEQ dispatch_key)?
 dispatch_case: dispatch_key short_body
 dispatch_range: dispatch_range_head dispatch_row+ RBRACE
-dispatch_range_head: dispatch_key DOTDOTEQ dispatch_key LBRACE
+dispatch_range_head: dispatch_key DOTDOTEQ dispatch_key (COMMA dispatch_spec)* LBRACE
+                   | dispatch_key (COMMA dispatch_spec)+ LBRACE
 dispatch_row: short_body
 dispatch_fallback: IDENT short_body
-each_header: IDENT decl_name (COMMA each_element)? EQ decl_name term each_view* each_span*
+each_header: IDENT decl_name (COMMA each_element)? EQ decl_name term (stream_window | each_view | each_span)*
+// Contextual mapped stream window: shifted or table-indexed odd window.
+stream_window: IDENT each_window_list EQ stream_window_rhs term
+stream_window_rhs: decl_name (view_op (decl_name | INT))?
+                 | decl_name LSQB decl_name (view_op (decl_name | INT))? RSQB
 // Contextual `view`: one operation, or a fixed-array place with a named index.
 each_view: IDENT decl_name EQ decl_name (view_op (decl_name | INT) | LSQB decl_name RSQB) term
 view_op: add_op | mul_op | cmp_op | shift_op | AMP | CARET | PIPE
-// Contextual `span`: an explicit range over the same extent as `each`.
+// Contextual `span`: an explicit range over the same extent as `each`/`stream`.
 each_span: IDENT decl_name EQ INT (DOTDOT | DOTDOTEQ) HASH? decl_name (MINUS INT)? span_step? term
 span_step: IDENT INT
 // A bracketed window has 3..31 positions, an odd count. `_` skips a slot.
-each_element: decl_name | LSQB decl_name (COMMA decl_name COMMA decl_name)+ RSQB
-// Only inside an arm of a group with an `each` header. An omitted
+each_window_list: LSQB decl_name (COMMA decl_name COMMA decl_name)+ RSQB
+each_element: decl_name | each_window_list
+// Only inside an arm of a group with an `each` or `stream` header. An omitted
 // clause supplies the declared index and extent. EACH_DEFAULT is
 // a zero-width lookahead marker, like the compiler's each_clause_ahead:
 // `:`, `{`, `if`, `for`, a range, a `by` step or a reduction scale.
+// After `for` also accept `while`, `return`, `break`, `continue`, a
+// field/index place, a compound assignment or a postfix update.
 // EACH_SPAN is a declared span name in clause position, unless bound there.
 // EACH_END is a name or integer followed by `:`, `{`, `if`, `for`, `by` or a scale.
-// EACH_PAIR is `before` or `after` in the first reduction clause.
+// EACH_PAIR is `before` or `after` (and in `stream`, `prefix`, `suffix`, `wrap`, `ends`).
+// STREAM_* tokens are contextual markers emitted only inside `stream` dispatches.
 %declare EACH_DEFAULT EACH_SPAN EACH_END EACH_PAIR
-each_range: (INT | IDENT ((PLUS | MINUS) INT)?)? (DOTDOT | DOTDOTEQ) (MINUS INT | EACH_END)?
+%declare STREAM_TERM STREAM_PACK STREAM_EMPTY STREAM_SCAN STREAM_FIT STREAM_REV STREAM_EDGE STREAM_FLAG STREAM_ABS STREAM_MEMO STREAM_TOGGLE STREAM_LAG
+each_range: (INT | IDENT ((PLUS | MINUS) INT)?)? (DOTDOT | DOTDOTEQ | ELLIPSIS) (MINUS INT | EACH_END)?
 each_clause: EACH_DEFAULT each_range? for_step?
            | EACH_SPAN
+           | STREAM_FIT
+           | STREAM_REV (EACH_SPAN | EACH_DEFAULT each_range? for_step?)
 
 test_item: TEST STRING block
 export_item: EXPORT STRING? fn_sig fn_body
@@ -811,8 +826,8 @@ stmt: let_line
 assign_tail: assign_op line_expr | minmax_assign_op line_expr
            | arithmetic_op_eq line_expr (arithmetic_op_eq line_expr)+
 // A multi-operator update requires a name or a single subscript of a name.
-arithmetic_op_eq: PLUSEQ | MINUSEQ | STAREQ | SLASHEQ | PERCENTEQ
-assign_op: EQ | PLUSEQ | MINUSEQ | STAREQ | SLASHEQ | PERCENTEQ
+arithmetic_op_eq: PLUSEQ | MINUSEQ | STAREQ | SLASHEQ | PERCENTEQ | CARETEQ
+assign_op: EQ | PLUSEQ | MINUSEQ | STAREQ | SLASHEQ | PERCENTEQ | CARETEQ
 // Parallel tuple assignment and parallel mutable declarations (equal arity >= 2).
 par_assign: place (COMMA place)+ EQ line_expr (COMMA line_expr)+
 short_par_binding: decl_name (COMMA decl_name)+ COLONEQ line_expr_no_else_block (COMMA line_expr_no_else_block)+
@@ -834,10 +849,14 @@ postfix_update: PLUS PLUS
 bare_stmt: bare_assign
          | bare_par_assign
          | bare_place postfix_update
+         | stream_insert
          | RETURN bare_expr?
          | BREAK
          | CONTINUE
+stream_insert: IDENT add
+minmax_place: IDENT LPAR bare_place COMMA bare_place RPAR
 bare_assign: bare_place bare_assign_op bare_expr
+           | minmax_place bare_assign_op bare_expr
            | bare_place arithmetic_op_eq bare_expr (arithmetic_op_eq bare_expr)+
 bare_par_assign: bare_place (COMMA bare_place)+ EQ bare_expr (COMMA bare_expr)+
 bare_assign_op: assign_op | minmax_assign_op
@@ -890,6 +909,7 @@ compound: if_expr
         | for_expr
         | loop_expr
         | scope_expr
+        | scoped_all
         | with_expr
         | select_expr
         | unsafe_expr
@@ -915,7 +935,9 @@ arm: pattern (IF line_expr)? block
 while_expr: WHILE line_expr while_body
           | WHILE LET pattern EQ line_expr while_body
           | WHILE progress_clause while_body
+          | WHILE while_down while_body
           | WHILE exact_update term
+while_down: search_down add (ANDAND line_expr)?
 // Final IDENT is the contextual word `exactly`.
 exact_update: decl_name SLASHEQ (decl_name | INT) IDENT
 // A mutable Int counter, a live test and a checked step (including
@@ -927,18 +949,20 @@ progress_step: IDENT INT
 while_body: block | bare_body | nested_control
 for_expr: for_prefix? FOR for_pattern for_sep (line_expr | INOUT place) for_step? for_body
         | FOR digit_clause for_body
-// `bits` or `digits` with optional width, or `quotients` with divisor >= 2.
+// `bits`, `digits`, `primes`, `quotients`, or `ratio` with optional width.
 // A default source is available only after `digits of name`. A binding
-// without its own source must be followed directly by `:` or `{`.
-digit_clause: digit_head decl_name (for_sep line_expr)?
-digit_head: IDENT (LPAR digit_width RPAR)?
+// without its own source must be followed directly by `:` or `{` (or a bare
+// body in `stream`).
+digit_clause: digit_head decl_name (for_sep line_expr | digit_input)?
+digit_head: IDENT (LPAR digit_width RPAR | digit_width)?
 digit_width: INT
-// `sum` or `pack`, then a digit head and `of`. Only `sum` accepts quotients.
+// `sum`, `pack`, or `count`, then a digit head and optional `of`.
 digit_reduce: IDENT digit_head digit_input?
-            | IDENT red_seed? exact_marker? division_head digit_input?
+            | IDENT (red_seed | digit_width)? exact_marker? division_head digit_input?
 exact_marker: IDENT
-division_head: IDENT LPAR digit_width RPAR
+division_head: IDENT (LPAR digit_width RPAR | digit_width)
 digit_input: IDENT prefix
+power_reduce: IDENT (INT | decl_name) red_scale?
 // Contextual loop prefixes `simd for`, `par for`, and `par simd for`.
 // `simd` and `par` are ordinary identifiers, not keywords; the lexer
 // emits the SIMD/PAR terminals only for these exact sequences on one
@@ -954,6 +978,10 @@ for_body: block | bare_body | nested_control
 nested_control: if_expr | while_expr | for_expr
 loop_expr: LOOP block
 scope_expr: SCOPE block
+// Contextual `all` in compound position only. The checker limits the
+// list to 32 direct calls and verifies the pool and transfer types.
+scoped_all: IDENT LPAR decl_name RPAR LBRACE scoped_arm (COMMA SEMI? scoped_arm)+ COMMA? SEMI? RBRACE
+scoped_arm: (path_seg | SELF) (DOT field_seg | DOT LSQB generic_args RSQB)* LPAR args? RPAR QMARK?
 with_expr: WITH line_expr AS pattern block
 unsafe_expr: UNSAFE block
 select_expr: SELECT LBRACE select_arm+ RBRACE
@@ -978,6 +1006,7 @@ cparam: (REF | INOUT)? IDENT (COLON type)?
 short_body: short_binding_expr short_self_tail
           | short_final_reduction
           | short_assign short_self_tail
+          | stream_table_stmt short_self_tail
           | short_return_req short_return_tail
           | short_req short_req_tail
           | short_bare_compound_stmt short_safe_body
@@ -990,6 +1019,7 @@ short_body: short_binding_expr short_self_tail
 short_safe_body: short_binding_expr short_self_tail
                | short_final_reduction
                | short_safe_assign short_self_tail
+               | stream_table_stmt short_self_tail
                | short_safe_return_req short_return_tail
                | short_safe_req short_req_tail
                | short_bare_compound_stmt short_safe_body
@@ -1065,6 +1095,8 @@ short_safe_req: FAIL short_line_expr
               | DEFER short_safe_req
               | short_flag
               | safe_short_line_expr
+stream_table_stmt: IDENT DOTDOT? add
+stream_replace: IDENT DOTDOT? add add COMMA add
 // Contextual `flag` at statement start, excluding word operators and updates.
 short_flag: IDENT safe_short_line_expr
 short_line_expr: cond_expr (ELSE line_expr)?
@@ -1093,9 +1125,11 @@ short_bare_if_body: bare_stmt
 short_while_bare_expr: WHILE line_expr short_bare_loop_body
                      | WHILE LET pattern EQ line_expr short_bare_loop_body
                      | WHILE progress_clause short_bare_loop_body
+                     | WHILE while_down short_bare_loop_body
                      | WHILE exact_update
 short_for_bare_expr: for_prefix? FOR for_pattern for_sep (line_expr | INOUT place) for_step? short_bare_loop_body
-                   | for_prefix? FOR each_clause short_bare_loop_body
+                   | for_prefix? FOR (each_clause | each_pair) (STREAM_SCAN line_expr)? short_bare_loop_body
+                   | for_prefix? FOR INT short_bare_loop_body
                    | FOR digit_clause short_bare_loop_body
 short_bare_loop_body: bare_stmt
                     | short_if_bare_expr
@@ -1109,6 +1143,7 @@ short_bare_loop_body: bare_stmt
 colon_body: COLON colon_block_stmts
 colon_block_stmts: short_binding_expr colon_self_tail
                  | short_assign colon_self_tail
+                 | stream_table_stmt colon_self_tail
                  | short_return_req colon_return_tail
                  | short_req colon_req_tail
                  | short_compound_stmt colon_compound_tail
@@ -1120,6 +1155,7 @@ colon_block_stmts: short_binding_expr colon_self_tail
                  | closure_line SEMI
 colon_safe_stmts: short_binding_expr colon_self_tail
                 | short_safe_assign colon_self_tail
+                | stream_table_stmt colon_self_tail
                 | short_safe_return_req colon_return_tail
                 | short_safe_req colon_req_tail
                 | short_compound_stmt_safe colon_compound_tail
@@ -1143,6 +1179,7 @@ colon_term: TYPESEMI SEMI? | SEMI
 short_block: LBRACE short_block_stmts? RBRACE
 short_block_stmts: short_binding_expr short_block_self_tail
                  | short_assign short_block_self_tail
+                 | stream_table_stmt short_block_self_tail
                  | short_return_req short_block_return_tail
                  | short_req short_block_req_tail
                  | short_bare_compound_stmt short_block_safe_stmts
@@ -1154,6 +1191,7 @@ short_block_stmts: short_binding_expr short_block_self_tail
                  | closure_line SEMI
 short_block_safe_stmts: short_binding_expr short_block_self_tail
                       | short_safe_assign short_block_self_tail
+                      | stream_table_stmt short_block_self_tail
                       | short_safe_return_req short_block_return_tail
                       | short_safe_req short_block_req_tail
                       | short_bare_compound_stmt short_block_safe_stmts
@@ -1176,6 +1214,7 @@ short_compound: short_if_expr
               | short_for_expr
               | short_loop_expr
               | short_scope_expr
+              | scoped_all
               | short_with_expr
               | short_select_expr
               | short_unsafe_expr
@@ -1198,10 +1237,12 @@ short_arm: pattern (IF line_expr)? short_block
 short_while_expr: WHILE line_expr short_while_body
                 | WHILE LET pattern EQ line_expr short_while_body
                 | WHILE progress_clause short_while_body
+                | WHILE while_down short_while_body
                 | WHILE exact_update term
 short_while_body: short_block | bare_body | short_nested_control | colon_body
 short_for_expr: for_prefix? FOR for_pattern for_sep (line_expr | INOUT place) for_step? short_for_body
-              | for_prefix? FOR each_clause short_for_body
+              | for_prefix? FOR (each_clause | each_pair) (STREAM_SCAN line_expr)? short_for_body
+              | for_prefix? FOR INT short_for_body
               | FOR digit_clause short_for_body
 short_for_body: short_block | bare_body | short_nested_control | colon_body
 short_nested_control: short_if_expr | short_while_expr | short_for_expr
@@ -1222,21 +1263,31 @@ line_expr: cond_expr (ELSE (block | line_expr))?
 // `?` is recognised only when a same-line `:` follows at the same nesting
 // depth (the checker rejects the dual postfix reading of a ternary-shaped
 // `?` inside an `all`/`any` colon tail; see check_spec.py).
-cond_expr: or_expr (QMARK line_expr COLON line_expr)?
+cond_expr: or_expr (WHEN or_expr)? (QMARK line_expr COLON line_expr)?
 or_expr: and_expr ((OROR | OR) and_expr)*
 and_expr: cmp_expr ((ANDAND | AND) cmp_expr)*
 cmp_expr: range_expr cmp_tail?
-cmp_tail: cmp_op range_expr
-          | IN in_rhs
-          | divides_op range_expr
+        | stream_op_sec
+stream_op_sec: cmp_op range_expr (cmp_op range_expr)*
+             | IN in_rhs
+             | BANG IN in_rhs
+cmp_tail: cmp_op range_expr (cmp_op range_expr)*
+        | IN in_rhs
+        | divides_op range_expr
 divides_op: IDENT
 cmp_op: EQEQ | BANGEQ | LT | LE | GT | GE
 // Containment at comparison precedence: `x in lo..hi`, `x in lo..=hi`,
-// `x in lo to hi`, `x in [e0, e1, ...]`, `x in "..."`, or `x in b"..."`.
-// Anything else (`x in 5`, `x in coll`) does not parse as containment.
+// `x in lo to hi`, `x in [e0, e1, ...]`, `x in "..."`, `x in b"..."`,
+// or (in `stream`) `x in slice`.
 in_rhs: range_expr | array_lit | STRING | BYTES
 range_expr: bit_or range_tail?
+          | stream_open_range
+          | STREAM_REV slice_range
 range_tail: (DOTDOT | DOTDOTEQ | TO) bit_or
+          | DOTDOT
+stream_open_range: (DOTDOT | DOTDOTEQ) bit_or?
+slice_range: bit_or (DOTDOT | DOTDOTEQ) bit_or?
+           | (DOTDOT | DOTDOTEQ) bit_or?
 bit_or: bit_xor (PIPE bit_xor)*
 bit_xor: bit_and (CARET bit_and)*
 bit_and: shift (AMP shift)*
@@ -1245,13 +1296,21 @@ shift_op: LSHIFT | RSHIFT
 add: mul (add_op mul)*
 add_op: PLUS | MINUS
 mul: prefix (mul_op prefix)*
-mul_op: STAR | SLASH | PERCENT
+mul_op: STAR | SLASH | PERCENT | PERCENTPERCENT
 prefix: (BANG | NOT) prefix
       | MINUS prefix
+      | PLUS PLUS bare_place
       | REF prefix
       | SPAWN prefix
       | HASH prefix
       | COMPTIME prefix
+      | STREAM_ABS prefix
+      | STREAM_FLAG or_expr
+      | STREAM_MEMO line_expr
+      | STREAM_TOGGLE cmp_expr
+      | STREAM_LAG prefix
+      | stream_replace
+      | power_reduce
       | digit_reduce
       | postfix
 postfix: atom post_op*
@@ -1268,8 +1327,9 @@ post_op: LPAR args? RPAR
        | DOT LSQB generic_args RSQB
        | QMARK
        | AS type
+       | postfix_update
 
-atom: reduction_expr | path_seg
+atom: reduction_expr | path_seg | extrema_atom
     | if_expr | match_expr | closure_block
     | AT REFLECT LPAR type RPAR
     | AT name_query
@@ -1284,11 +1344,16 @@ atom: reduction_expr | path_seg
     | LPAR RPAR
     | LPAR INOUT place RPAR
     | LPAR closure_line RPAR
+    | LPAR decl_name COLONEQ line_expr RPAR
+    | LPAR bare_place assign_op line_expr RPAR
+    | LPAR bare_place minmax_assign_op line_expr RPAR
+    | LPAR bare_place arithmetic_op_eq line_expr (arithmetic_op_eq line_expr)+ RPAR
     | LPAR line_expr RPAR
     | LPAR line_expr COMMA line_expr (COMMA line_expr)* COMMA? RPAR
     | array_lit
     | RESULT
     | OLD LPAR line_expr RPAR
+extrema_atom: IDENT INT
 
 literal: INT | FLOAT | STRING | CHAR | BYTES | TRUE | FALSE
 array_lit: LSQB (line_expr (COMMA line_expr)* COMMA?)? RSQB
@@ -1315,24 +1380,33 @@ place_atom: path_seg | SELF | LPAR place RPAR
 // statement-list machinery; the colon must share the reduction head's
 // physical line). Inside an `all`/`any` colon tail a top-level `?` stops
 // the tail so a following ternary binds outside the quantifier.
-reduction_expr: red_name (red_seed | red_map | pack_base)? (red_clause | digit_clause | each_clause | each_pair) (FOR (red_clause | digit_clause | each_clause))* red_guard? red_scale? red_body find_projection?
+reduction_expr: red_name red_seed? (red_map | pack_base)? (red_clause | digit_clause | each_clause | each_pair | start_while_clause) (FOR (red_clause | digit_clause | each_clause))* red_guard? red_scale? red_body find_projection?
               | red_name red_seed? live_search red_guard? red_body find_projection?
               | red_name red_live red_guard? red_scale? red_body
-              | red_name red_seed? step_name WHILE line_expr red_body?
-              | red_name red_seed? EACH_DEFAULT DOTDOT WHILE line_expr red_body?
-              | red_name red_seed? WHILE line_expr red_body
+              | red_name (red_seed | digit_width)? step_name WHILE line_expr red_body?
+              | red_name (red_seed | digit_width)? EACH_DEFAULT (DOTDOT | ELLIPSIS) WHILE line_expr red_body?
+              | red_name (red_seed | digit_width)? WHILE line_expr red_body
+              | red_name STREAM_TERM cmp_expr
               | red_name bisect_clause red_body
+              | red_name bisect_stream_clause red_body
               | red_name window_position red_body
-// Only `at` within a dispatch with `each`. A named position must
+              | red_name red_seed? red_lex red_body
+              | red_name red_seed? skip_clause red_body
+              | red_name red_seed? split_clause red_body
+              | red_name fold_clause red_body
+              | red_name EACH_DEFAULT memo_seed? memo_target (FOR (each_clause | each_pair))? memo_op? red_scale? memo_body
+              | red_name EACH_DEFAULT slice_range COMMA slice_range (STREAM_EDGE line_expr)? red_body
+// Only `at` within a dispatch with `each`/`stream`. A named position must
 // match the index of the current window.
 window_position: INT | decl_name EQ line_expr
 // Only `sum` and `product` take a live counter. `pack` also accepts a scale.
-red_live: WHILE progress_clause
+red_live: WHILE (progress_clause | EACH_SPAN progress_step?)
 red_scale: IDENT line_expr
-pack_base: INT | IDENT
+pack_base: (DOT IDENT)? (INT | IDENT)
 // Only `bisect` takes a single midpoint binding, optionally preceded
 // by `last`. An explicit range must have an exclusive upper bound.
 bisect_clause: bisect_last? decl_name for_sep line_expr
+bisect_stream_clause: EACH_DEFAULT bisect_last? each_range?
 bisect_last: IDENT
 // Only `find` accepts a projection. Only `find`, `any` and `all` take
 // a live search. The descending bound is exclusive.
@@ -1344,13 +1418,38 @@ search_down: IDENT
 step_name: decl_name
 red_name: IDENT
 red_seed: LPAR line_expr RPAR
-// Only `exclusive` followed by `sum` after a numeric reducer is marked.
+// Only `exclusive` followed by `sum` after a numeric reducer (or stream reducer) is marked.
 %declare RED_EXCLUSIVE
 red_map: DOT IDENT | RED_EXCLUSIVE IDENT
 each_pair: EACH_SPAN? EACH_PAIR
+start_while_clause: EACH_DEFAULT (INT | decl_name) WHILE cond_expr
+red_lex: EACH_DEFAULT IDENT
+skip_clause: EACH_DEFAULT IDENT INT
+split_clause: EACH_DEFAULT IDENT (LPAR line_expr RPAR)? prefix
+fold_clause: EACH_DEFAULT fold_seed? red_scale?
+fold_seed: LPAR line_expr (COMMA line_expr)? RPAR | MINUS? INT (COMMA MINUS? INT)?
+memo_seed: MINUS? INT
+memo_target: EACH_SPAN EACH_PAIR? | each_range EACH_PAIR? | INT | EACH_PAIR
+memo_op: PLUSEQ | MINUSEQ | STAREQ
+memo_body: red_body | short_if_bare_expr | short_for_bare_expr | short_while_bare_expr | bare_stmt
 red_clause: for_pattern for_sep (line_expr | INOUT place) for_step?
 red_guard: IF line_expr
 red_body: block | short_block | colon_body
+        | STREAM_TERM line_expr
+        | STREAM_PACK add
+        | STREAM_EMPTY
+        | stream_scan_body
+stream_scan_body: STREAM_SCAN sums_spec
+                | STREAM_SCAN balance_spec
+                | STREAM_SCAN rolling_spec
+                | STREAM_SCAN diff_spec
+                | STREAM_SCAN runs_spec
+sums_spec: (INT? IDENT decl_name)? (IDENT INT)? (STREAM_TERM add)? (cmp_op add)?
+balance_spec: IDENT or_expr
+            | (INT? DOTDOTEQ INT)? prefix (cmp_op add)?
+rolling_spec: INT decl_name (cmp_op add)?
+diff_spec: (IDENT | INT | STREAM_TERM add)? (cmp_op add)?
+runs_spec: or_expr?
 // A braced reduction as a whole statement right-hand side: like a compound,
 // it ends at `}` and takes no terminator (the checker requires the braced
 // body; colon-tail reductions use the ordinary line-expression forms).
@@ -1358,11 +1457,12 @@ red_braced_expr: reduction_expr
 
 // A line expression whose first token cannot continue a previous RHS.
 safe_line_expr: safe_cond_expr (ELSE line_expr)?
-safe_cond_expr: safe_or_expr (QMARK line_expr COLON line_expr)?
+safe_cond_expr: safe_or_expr (WHEN or_expr)? (QMARK line_expr COLON line_expr)?
 safe_or_expr: safe_and_expr ((OROR | OR) and_expr)*
 safe_and_expr: safe_cmp_expr ((ANDAND | AND) cmp_expr)*
 safe_cmp_expr: safe_range_expr cmp_tail?
 safe_range_expr: safe_bit_or range_tail?
+               | STREAM_REV slice_range
 safe_bit_or: safe_bit_xor (PIPE bit_xor)*
 safe_bit_xor: safe_bit_and (CARET bit_and)*
 safe_bit_and: safe_shift (AMP shift)*
@@ -1370,14 +1470,22 @@ safe_shift: safe_add (shift_op add)*
 safe_add: safe_mul (add_op mul)*
 safe_mul: safe_prefix (mul_op prefix)*
 safe_prefix: (BANG | NOT) prefix
+           | PLUS PLUS bare_place
            | REF prefix
            | SPAWN prefix
            | HASH prefix
            | COMPTIME prefix
+           | STREAM_ABS prefix
+           | STREAM_FLAG or_expr
+           | STREAM_MEMO line_expr
+           | STREAM_TOGGLE cmp_expr
+           | STREAM_LAG prefix
+           | stream_replace
+           | power_reduce
            | digit_reduce
            | safe_postfix
 safe_postfix: safe_atom post_op*
-safe_atom: reduction_expr | path_seg
+safe_atom: reduction_expr | path_seg | extrema_atom
          | AT REFLECT LPAR type RPAR
          | AT name_query
          | AT REFL_DUMP LPAR line_expr RPAR
@@ -1501,11 +1609,13 @@ MINUS: "-"
 STAR: "*"
 SLASH: "/"
 PERCENT: "%"
+PERCENTPERCENT: "%%"
 PLUSEQ: "+="
 MINUSEQ: "-="
 STAREQ: "*="
 SLASHEQ: "/="
 PERCENTEQ: "%="
+CARETEQ: "^="
 DOT: "."
 DOTDOT: ".."
 DOTDOTEQ: "..="
@@ -1531,6 +1641,7 @@ AND: "and"
 OR: "or"
 NOT: "not"
 TO: "to"
+WHEN: "when"
 // Contextual loop-prefix tokens: only for the exact same-line prefix
 // sequences in `for_prefix`; every other `simd`/`par` is an IDENT.
 SIMD: "simd"
@@ -1702,6 +1813,8 @@ The compiler reports `E0601` for a circular alias, an infinite by-value layout, 
 
 A fixed array repeat `[value; count]` requires a bitwise `Copy` element, including every field of an aggregate. One exception is a direct built-in `[Option.none; count]` with a known `Option[T]` element type and no `Drop` implementation on the option itself. Each slot starts empty with no live `T`, even when `T` is move-only. A variable holding `none`, a call returning `none`, an ordinary field named `none` and `Option.some(value)` still require a `Copy` type. The exception does not change the rule for mutable globals.
 
+The count is a constant expression. Evaluating the repeat evaluates `value` exactly once, even when the count is zero or the element occupies zero bytes. An early exit or a trap in `value` still takes effect. Each slot receives an independent copy of the result, including any nested fixed arrays or tuples. These rules also apply in `comptime` code.
+
 A mutable top-level `var` requires a bitwise `Copy` type. Linux x86-64, Linux AArch64 and Wasm32 support zero-initialized static storage and typed constant initializers for scalars, fixed arrays, tuples, structs and enums. Writes are visible across functions. The macOS, Windows and UEFI backends report `E1401` on a reachable use of an unsupported mutable static.
 
 ```sweat
@@ -1769,6 +1882,8 @@ After the common locals and **before** `each`, up to 31 parameter views can name
 
 An optional `each` after the locals supplies a default clause for `for`, counter `while` and reductions (section 12.4). `each i = n` supplies `i=n`; `each i, x = s` supplies `i=#s` with `x` denoting `s[i]`. The bracketed form above also provides `data[i-1]` and `data[i+1]`. The source is a parameter. Inside the iteration each alias expands **at its use**, including inside a guard or nested loop. Short circuits and early exits can therefore protect neighboring reads; an unguarded out-of-bounds access traps as usual. Assignments through an alias have the same requirements as the indexed place.
 
+With a default clause, `for` can take a single `if`, `while`, `for`, `return`, `break` or `continue` directly on its header line. Its body can also begin with an unambiguous update: `for total += x`, `for hits++`, `for bins[i] = x`. Explicit clauses, spans and `by` steps retain priority. Write `for {last = x}` for a simple assignment because `for last = x` introduces a binding. An implicit counter `while` still needs `:` or braces when its range is omitted.
+
 Declare up to eight `each` headers in order from outermost to innermost. Every implicit clause enters one level for its body, including subsequent clauses and filters of a reduction. Explicit loop bindings leave the level unchanged. Sibling loops start at the same level. For example, `measure(7, data)` visits each index `i` and counts the earlier elements greater than `data[i]`. Key 8 visits each pair once by starting `j` just after `i`. The index, element and view names are local to the iteration. Rebinding an active name or source, nesting more implicit clauses than declared levels, or using the same name for two headers or a common binding is `E0200`. Each level declares its own views and spans.
 
 A bracketed window has an odd number of positions from 3 through 31. Its middle position is the current element. For example, `each i, [left, _, x, _, right] = s` names `s[i-2]`, `s[i]` and `s[i+2]`. Each `_` leaves one position unnamed. Declaring a window does not trim the iteration or read any elements. Use `sum 2..-2:left-2*x+right` to visit only the positions with both neighbors.
@@ -1796,6 +1911,10 @@ The local declaration `var name` is shorthand for `var name = 0`. It creates a m
 Expected types flow inward from a function result, a typed binding or assignment, and concrete parameter types, including through typed constructor fields and tuple elements. An expected `List[T]` accepts a list literal, including `[]`. A literal such as `[1, 2]` without this context denotes a fixed array. Write `let xs: List[Int] = List.empty()` or `List.empty.[Int]()` when no other expression supplies the element type (`E0630`).
 
 `Option.none`, `List.empty()` and the missing side of `Result.ok(v)` or `Result.err(e)` can take type arguments from that context or from sibling values in a conditional, `match`, loop `break` values or an array literal. For example, `List.from([1])` supplies a list type to `List.empty()` in another arm. A bare `[1]` cannot supply that type. The join includes all contributing values. It can resolve separate components of a tuple from different arms. All arms then use the same layout, subject to the ordinary object size limit. A real `Unit` payload is a concrete type. Conflicting concrete payloads are an error. An `unwrap_or` fallback can supply the missing success type directly, as in `Result.err("absent").unwrap_or(0)`. Later uses of an unannotated binding do not retroactively determine the initializer's type. Annotate intermediate values when a generic call or a chain of methods has insufficient context.
+
+An explicit array element type supplies context to each element. In an inferred numeric array, preceding elements supply the context for unsuffixed arithmetic. Widening the stored result later preserves the arithmetic already performed. For example, `[1u8, 128 << 1, 3u16]` stores `0` at index 1: the shift uses `U8` before its result widens to `U16`. With an explicit `[U16; 3]` annotation the same literal stores `256`. Compile-time evaluation follows the same rules.
+
+In a nested array literal, a preceding row with a complete type supplies that type to later rows. In `[[1u8, 128 << 1, 3u16], [1u8, 128 << 1, 3u16]]` the first row establishes `[U16; 3]`. The shifts produce `0` in the first row and `256` in the second. Where several numeric types in a join can each represent all contributing types and there is no expected type, the first such type in source order wins.
 
 Generics are monomorphized. The debug pipeline monomorphizes and then uses the fast path. It does not type-erase to get compile speed. Each monomorph is cached by its body hash, so `List[Int]` is compiled once per package graph. Trait methods are statically dispatched through the unique impl. Dynamic dispatch is explicit: `dyn Trait` or `dyn fn(...) -> ...`.
 
@@ -1868,6 +1987,8 @@ fn same[T, U](x: T) -> U where U: From[T] {
 ### 10.6 Const
 
 `const NAME: Type = line_expr` is evaluated at compile time. The expression may call pure functions. Invalid ordinary constant arithmetic produces `E1301`. The `comptime` interpreter reports `E1302` if evaluation fails or a single evaluation exceeds two million steps. Constant references are resolved independently of declaration order. The compiler permits up to 256 simultaneously unresolved constant declarations and up to 16 MiB per concatenated compile-time string. Const values of structural type live in static memory with a saturated reference count and are never freed.
+
+In `comptime { ... }` and `comptime expr`, `return` supplies the value of the innermost such expression. An ordinary function call has its own return target. All returns and any reachable final value must agree in type, allowing the usual lossless widening. A bare `return` supplies `Unit`. A `break` or `continue` cannot cross the expression boundary. An ordinary conditional inside the expression checks all arms for type errors and runs only the selected arm. Copying aggregate elements, including nested elements of a repeat, counts toward the evaluation's step limit.
 
 ### 10.7 No null
 
@@ -1975,7 +2096,13 @@ fn first(o: Option[Int]) -> Int {
 
 `match` is exhaustive (`E0901`). Guards (`pattern if expr`) do not count toward exhaustiveness. Arm order is the order tested. The first success wins. Integer and string patterns need `_` or an explicit finite cover the checker can see. This draft only requires the checker to prove exhaustiveness for enums, `Bool`, and tuples and structs built from those. A `match` on `Int` without `_` is `E0901`.
 
-`while` and `for` have type `Unit`. `loop` has type `Never` when it contains no `break`, type `Unit` when every `break` is bare, and the type of the break expressions when any `break` carries a value. Mixing bare `break` and `break expr` in one loop is `E0904`. `break` and `continue` target the innermost `loop`, `while`, or `for`, not `match` or `scope`.
+`while` and `for` have type `Unit`. `loop` has type `Never` when no `break` targets it, type `Unit` when every such `break` is bare, and the type of the break expressions when any `break` carries a value. Mixing bare `break` and `break expr` in one loop is `E0904`.
+
+`break expr` evaluates `expr` once before running the exiting scopes' cleanup, even for an unused result, `Unit` or another zero-sized value. If the operand itself transfers control, that transfer takes effect immediately. For example, `loop { break if stop { break 7 } else { 9 } }` produces `7` when `stop` is true and `9` otherwise.
+
+All value-producing exits of a `loop` must agree in type (`E0601`). A complete break result supplies context to later breaks. A `break` inside another break's operand can supply a type for unsuffixed arithmetic in the remaining result paths, as in `loop { break if stop { break 1u8 } else { 128 << 1 } }`. Both paths produce `U8`. An explicit cast retains its type, and an array already inferred with the required element type keeps the arithmetic widths of its elements.
+
+`break` and `continue` target the innermost enclosing `loop`, `while` or `for` **body** in the same function. A `match` or `scope` introduces no loop target. A `while` condition, a `while let` scrutinee and a `for` iterable (including the endpoints and step of a range) run outside that loop's body. A jump there targets an enclosing loop body, if any. For example, in `loop { for i in 5 by if stop { break 7 } else { 2 } {} break 9 }`, `stop` selects the value `7` for the outer `loop` before the `for` starts. A `return` in a header leaves the function.
 
 **Divisibility.** `d divides x` is a `Bool` comparison. Evaluate `d` once, then `x` once, and test `x % d == 0` with the ordinary remainder rules, including traps. As with `in`, comparison chaining requires separate tests joined by `&&`. In short bodies, `divides` followed by `(`, `[` or `-` keeps its identifier reading (for example, `x:=n divides(x)` ends in a call). Bind such a right operand to a name first.
 
@@ -2009,6 +2136,8 @@ The self-hosted compiler accepts `for x in [1, 2, 3] { ... }` and loops over nam
 When the iterable of `for pattern in expr` has an integer type and is not written with the explicit `inout` marker, the loop is a count loop. It evaluates `expr` once before the body and snapshots its value, then binds the irrefutable pattern to successive integers from zero up to the snapshot, exclusive, with the same integer type as `expr`; an integer literal uses its inferred integer type, normally `Int`. A zero or negative signed count runs the body zero times. The loop bindings are immutable (`E0660` on assignment), and the body must have type `Unit` (`E0650`). Integer literals are range-checked for their type (`E0601`). Reading an `inout` parameter or a `ref` binding by name is allowed and snapshots its current value; an explicit `inout` operand (`for i in inout n`) is not a count loop, so an `inout` integer reports `E0601`. A non-integer operand such as a float, `Bool`, or `String` is not a count loop and reports `E0601` unless it uses another `for` form (range, fixed array, `List`, or iterator). A range such as `0..n` is a range loop, not an integer count loop; it uses range semantics instead of count lowering.
 
 `for pat = iter` is the same loop with `=` in place of `in` (Lua/Julia style), in every form below and in the count and range forms above; the two separators build the identical loop. `for x in s` (or `for x = s`) over an `ArgView` binds each byte directly from a copy of the view (pointer and length) taken once when the loop is entered: the body may assign the receiver variable, and that assignment does not affect the bytes still to be read. The indexed form below is stricter. `for i, x in coll` binds the index and the element together — `i` is `Int` for an `ArgView` and `USize` for a `List`, `Bytes`, or fixed array, and `x` is the element (a byte, as `Int`, for an `ArgView`); a parenthesized `(a, b)` pattern still destructures each element as a tuple. The indexed form accepts only a `List`, `Bytes`, fixed array, or `ArgView` iterable: a range, a count, a `String`, an iterator, or an explicit `inout` iterable is `E0601`, duplicate names in the pair are `E0601`, and both bindings are immutable (`E0660`). A counted or range loop may carry a contextual step, `for i in lo..hi by step`, `for i in lo..=hi by step`, or `for i in n by step`: `by` is an ordinary identifier spelled `by` in this one position, not a keyword, so `by` remains a legal variable name as the iterable, as an endpoint, and as the step itself (`for i in 0..by by by { ... }`). The endpoints and the step are evaluated once before the loop, in `lo`, `hi`, `step` order (`count`, `step` for the counted form), and snapshotted, so assigning the endpoint or step variables in the body does not affect iteration. A literal step takes the endpoints' integer type; any other step must have exactly that type (`E0601`). A constant step of zero or less (a literal or a `const`) is `E0601`; a runtime step that is not positive traps before the first iteration, even when the range or count is empty. Stepping advances by span comparison against the remaining span, so the values are the mathematical `lo, lo+step, ...` sequence at every width and stepping at `Int.max` never overflows: `Int.min..=Int.max by Int.max` yields `Int.min, -1, Int.max - 1`, and `0u64..=U64.max by U64.max` yields `0, U64.max`. A step on any other loop form (a direct, indexed, list, array, or iterator loop) is `E0601`.
+
+After a completed loop header, an assignment or update to `by` can itself be the bare body: `for i=n by+=i`, `for i=n by[0]=i`, `while i=0..n by++`. In a short function, `for i=n by-- by` decrements `by` on each iteration and then reads it. A step expression followed by a body still belongs to the header, as in `for i=n by --k total+=i` and `for i=n by [2][0] total+=i`. Use braces around a decrement (`for i=n {by--}`) or parentheses around a step (`for i=n by (--k)`) to make the boundary explicit.
 
 A runtime range loop may carry `simd for`, `par for` or `par simd for` on one logical line. Elsewhere `simd` and `par` remain ordinary identifiers. A line break or `;` separates an expression from a following loop. The usual extraction rule (`E0220`) applies in argument and nested-expression position. Reduction clauses and `comptime for` keep plain `for`.
 
@@ -2091,17 +2220,23 @@ The real desugaring uses a fresh synthetic name (containing `$`, section 12.4), 
 
 `return expr` returns success from the innermost function or closure, not from a `loop`. A bare `return` is `return ()`. `fail expr` leaves through the `fails` channel of that same function or closure. A short closure has no `return` or `fail` statement. It is a single line expression and uses `?` for failure. A block closure may `return` and `fail`.
 
-Assignment parses as a line expression, then `=` or a compound assignment, then a line expression. The checker accepts the left side only when it is a mutable place (`E0660` otherwise). Mutable places are `var` locals, owned parameters, `inout` parameters, and fields and indexes of those. `let` locals and `ref` parameters are not mutable places. Assignment does not use the `inout` keyword. `p.x = 3`, `xs[i] = v`, and `xs[i].field = v` are assignments. The parser does not distinguish a place from any other left-hand expression. Two further compound operators write a branchless minimum or maximum: `place min= rhs` is `place = min(place, rhs)` and `place max= rhs` is `place = max(place, rhs)`, with the place and the right-hand side each evaluated once (place first, as for the other compound operators; a trap in the right-hand side happens before the compare). The operands must have the same ordered type — a sized integer, `Char`, or float; `Bool` and mismatched types are `E0601`. For floats an unordered (NaN) comparison keeps the current place value. On x86-64 the integer form is a compare and a conditional move in place, with no branch in the enclosing loop.
+Assignment parses as a line expression, then `=` or a compound assignment, then a line expression. The checker accepts the left side only when it is a mutable place (`E0660` otherwise). Mutable places are `var` locals, owned parameters, `inout` parameters, and fields and indexes of those. `let` locals and `ref` parameters are not mutable places. Assignment does not use the `inout` keyword. `p.x = 3`, `xs[i] = v`, and `xs[i].field = v` are assignments. The parser does not distinguish a place from any other left-hand expression.
 
-An arithmetic update chain folds complete operands from left to right and writes once. For example, `h *= base += byte %= modulus` means `h = ((h * base) + byte) % modulus`, and `v *= n-i /= i+1` means `v = (v * (n-i)) / (i+1)`. The operators `+=`, `-=`, `*=`, `/=` and `%=` have equal precedence in the chain. The ordinary binary expression rules apply at each step, including checked overflow before the next operand is evaluated. Reads of the destination in later operands do not see intermediate results. The destination must be a name or a single subscript of a name (`E0200` otherwise); the chain is a statement, including in a bare body.
+For a single assignment, evaluate the destination indices once, left to right, checking each index before continuing. Then evaluate the right-hand side once. If it completes normally, use the saved indices with the current owners, rechecking bounds. A single compound operator reads the destination value at this point. For example, starting with `x = 5`, `x += if true { x = 13; 2 } else { 0 }` stores `15`. If the right-hand side exits early, the assignment performs no store. Any changes already made by the operands remain in effect. These rules also apply in `comptime` code.
+
+Two further compound operators write a branchless minimum or maximum: `place min= rhs` stores the smaller of the current value and the evaluated right-hand side, and `place max= rhs` stores the larger. A trap in the right-hand side happens before the comparison. The operands must have the same ordered type — a sized integer, `Char`, or float; `Bool` and mismatched types are `E0601`. For floats an unordered (NaN) comparison keeps the current place value. On x86-64 the integer form is a compare and a conditional move in place, with no branch in the enclosing loop.
+
+An arithmetic update chain of two or more operators reads the initial destination value before the first right-hand operand, folds complete operands from left to right and writes once. For example, `h *= base += byte %= modulus` means `h = ((h * base) + byte) % modulus`, and `v *= n-i /= i+1` means `v = (v * (n-i)) / (i+1)`. Starting with `x = 5`, `x += if true { x = 13; 2 } else { 0 } *= 2` stores `14`. The operators `+=`, `-=`, `*=`, `/=` and `%=` have equal precedence in the chain. The ordinary binary expression rules apply at each step, including checked overflow before the next operand is evaluated. Reads of the destination in later operands do not see intermediate results. The destination must be a name or a single subscript of a name (`E0200` otherwise); the chain is a statement, including in a bare body.
 
 `a[index()] += delta %= limit` evaluates `index()` once, reads `a` at that index, computes the sum and remainder, then stores at the saved index in `a`. The read and store each follow ordinary indexing rules. Changing an index variable in an operand cannot redirect the store. If an operand changes the collection, the store uses its current contents and bounds. No address into the collection is retained across operand evaluation.
 
 `String` supports `+=` with a `String` right operand. The compiler records the destination and its indices, evaluates the suffix once, and concatenates it with the current destination value. This allocates a fresh string. Other copies retain their original bytes, including when a string is appended to itself. Use a byte buffer for repeated appends in a loop.
 
-A statement may also be a statement-only postfix update on a mutable place: `place++` is exactly `place += 1`, and `place--` is exactly `place -= 1`. It is not an expression and has no value; it cannot appear in another expression, as a binding initializer, as a return value, or as an argument. The two operator tokens must be adjacent on one physical line. Its end boundary is a newline, `;`, `}`, end of file, or an `else` that closes a bare `if` body; before another statement on the same line it requires `;`. `x--y` remains subtraction followed by unary negation when the token after the pair can begin an operand. The place, type, checked overflow/underflow, and single-evaluation rules are exactly those of `+= 1` and `-= 1`; overflow traps at the same source line.
+A statement may also be a statement-only postfix update on a mutable place: `place++` is exactly `place += 1`, and `place--` is exactly `place -= 1`. It has no value and cannot appear in another expression, as a binding initializer, as a return value, or as an argument. The two operator tokens must be adjacent on one physical line. Section 6.2 specifies the statement boundaries, including the short-function rule for `x-- y`. `x--y` remains subtraction followed by unary negation. The place, type, checked overflow/underflow, and single-evaluation rules are exactly those of `+= 1` and `-= 1`; overflow traps at the same source line.
 
-After `if`, `else`, `while`, or `for` (including `if let`, `while let`, and `else if` chains), a body may be `{ ... }` or one simple statement on the header's physical line. The simple statement is an assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`) or statement-only postfix update, `return` with an optional expression, `break` without a value, or `continue`. A top-level fallback expression in a bare body must be parenthesized (`if c x = (g() else 7)`), because unparenthesized `else` closes the enclosing `if`. After a simple body, a following statement requires an explicit `;` or newline, even inside a short function and at the end of an `else if` chain; an `else` may directly follow the then-body.
+After `if`, `else`, `while`, or `for` (including `if let`, `while let`, and `else if` chains), a body may be `{ ... }` or one simple statement on the header's physical line. The simple statement is an assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`) or statement-only postfix update, `return` with an optional expression, `break` without a value, or `continue`. A top-level fallback expression in a bare body must be parenthesized (`if c x = (g() else 7)`), because unparenthesized `else` closes the enclosing `if`. Section 6.2 gives the separator rules for a following statement.
+
+In `if 2 divides n max=n`, the condition ends at `n` and the body assigns to `max`. The same boundary applies to `min` and `max` after the right operand of `and`, `or` and `to`. A name spelled `not` can be a condition on its own: `if not c max=4` updates `c` when that condition holds. Write `if not c max = 4` to negate `c` and assign to `max`.
 
 Only `while` and `for` may have a single nested `if`, `while`, or `for` as their unbraced body. The inner keyword must share the loop header's physical line. The inner control consumes its own separator, if required, and its body follows the same rules recursively. These restrictions leave an unambiguous owner for `else`. A bare body lowers to the same `NK_EX_BLOCK` list as `{ stmt }`, with identical scope and drop behavior. The line check includes newlines in block comments up to the last simple statement token or the nested keyword (`E0200`); trailing comments may span lines without separating statements. Macro expansion uses the existing macro logical-line mapping. All other bodies require braces, except the short-function `:` tail bodies and the semicolon-free short bare statements of section 6.2. The assignment forms of a bare body include `min=` and `max=` (section 12).
 
@@ -2318,6 +2453,10 @@ Exact matching remains required for `ref` and `inout` parameters (`E0601`), gene
 | `Bool`, `Char`, enum, `RawPtr`, `String`, `Bytes`, other types | anything, and anything to them | never (`E0602`) |
 
 Widths are the types' storage widths (section 10.1): `Int`/`I64`/`ISize`/`U64`/`USize` are 64-bit, so `Int as F64` and `U64 as Int` are lossy, while `I32 as F64`, `U32 as Int`, and `U8 as I32` are exact. An unsuffixed literal takes its type from the cast target, so `1 as U8` is `U8` and `300 as U8` keeps the literal-range error `E0601` instead.
+
+Generic argument inference preserves the operand's arithmetic type and evaluates the argument once. An implicit conversion or `as` cast is independent of local bindings named `to_int`, `to_u16` or any other conversion function. An explicit call uses ordinary name resolution.
+
+Passing a cast to a `ref` parameter borrows the value computed at that argument's position. Even when `x` already has type `U8`, `x as U8` reads `x` once. A later argument or the callee may change `x` without affecting that value. The cast cannot be used with `inout` or `addr_of`.
 
 ```sweat
 module casts
@@ -2665,6 +2804,42 @@ Cancellation is delivered at the child's next suspend. The child runs destructor
 `scope` as an expression has the type of its block. A function that contains a `scope` must list every domain failure the scope can produce.
 
 Deadlock across channels is possible and is not a compile error. The non-goal is deadlock freedom. The guarantees are no leaked tasks, no data races, and cancellation that is structured.
+
+#### 16.1.1 Scoped parallel calls on a thread pool
+
+On native Linux x86-64 and AArch64, `all(pool) { ... }` runs two to 32 synchronous calls using a named `std.thread.TaskPool`. It requires `io`. The caller waits for every arm and receives a tuple in source order. For example, both calls below can read the same list without making a copy of its elements.
+
+```sweat
+module samples
+use std.thread (TaskPool)
+
+fn scale(ref data: List[Int], factor: Int) -> Int {
+  data[0usize] * factor
+}
+
+fn main() io {
+  let pool = TaskPool.new(2usize)
+  let data: List[Int] = [3, 5, 8]
+  let (small, large) = all(pool) {
+    scale(ref data, 2),
+    scale(ref data, 4),
+  }
+  assert small == 6 && large == 12
+  pool.shutdown()
+}
+```
+
+The header is contextual in a compound-expression position. `all(xs)` and the condition in `if all(xs) { ... }` remain ordinary calls. Each arm names a safe Sweat function or a method with a `ref self` receiver. Calls may perform `io` or `fail`. Bind computed inputs before the join. Supply arguments in parameter order, using owned bindings or shared parameters. By-value arguments can also be literals. Lend owners directly with `ref`; a local alias holding a reference is ineligible.
+
+When a helper lends a shared parameter to a worker, the compiler traces that parameter through its callers, including recursive calls, generic instances and method receivers. A field or element of an owned local is eligible. A loan from a mutable global, a box, an `inout` parameter or an indirect call with an unknown origin is rejected. To take a snapshot, copy the value into a local before calling the helper. Other parameters used only by the parent are unaffected.
+
+The parent prepares all inputs before publishing work. Shared borrows end when every call has finished. Workers may run in any order, and programs must allow serial execution: a worker already on the pool runs the calls locally, as does the caller for jobs that cannot enter a full or closing pool.
+
+An arm ending in `?` applies ordinary propagation **after** all calls finish. If several such calls fail, the first in source order wins. Unused results are dropped normally. A call without `?` retains its full result type. A panic keeps the native process-wide panic behavior.
+
+`E1203` rejects exclusive arguments, access to mutable globals from the worker call graph, indirect calls as arms, and transfers of raw pointers, handles, borrowed trait objects, closures or values with custom destruction. Inputs and results can contain scalar values, `String`, lists, arrays, tuples, user-defined structs and enums, and `std.core` data types whose contents meet the same rules. `ref std.thread.AtomicInt` is also permitted as a direct input. The compiler budgets 64 KiB per join for the job records, staged arguments, result slots, alignment and tuple on the caller's stack. Borrow large inputs with `ref`.
+
+The worker check includes implicit calls, such as element comparisons, hashing and destruction. It conservatively includes custom allocator, deallocator and panic hooks. A handler capture by reference or an implicit receiver whose owner cannot be established is ineligible for forwarding. As in §15, a safe function that contains an `unsafe` block is responsible for that block's safety. In particular it must respect shared borrows, avoid races and keep borrowed addresses within the call.
 
 ### 16.2 Send
 
@@ -3158,9 +3333,13 @@ fn main() async io {
 - **Wasm32 continuations.** A non-tail or repeated `resume` can cross a statically resolved, acyclic call chain. A Boolean `if` with single-expression arms can suspend in its guard or in its arms. One frame along the call chain may select among mutually exclusive suspension sites. The selected arms can perform different operations or call different functions, including paths with different depths and live values. A straight-line function can suspend in successive statements. Its direct callers may have work before and after their waiting call. The call chain may carry owned parameters and locals through those suspensions, including across different result types. Along a path with successive suspension sites, parameters must be owned and arguments to waiting calls must be named values or literals. Each resume restores the values live at that site and reinstalls the handler for later operations. Effects before the site run once per entry into that part of the computation. Resuming inside an arm preserves the original branch choice without evaluating the guard again. Each resume continues from the suspended operation, preserves owned locals and arguments, and runs the remaining statements once. On a path with one suspension per frame, a `ref` or `inout` parameter may borrow a named place or an inline field. A borrow into a suspended caller points into that resume’s frame. A borrow from outside the handler retains its original address. The operation and handler may return different types. A second one-shot resume traps. Multishot capture traps before entering the clause if a live affine resource spans the suspension. A resource moved before suspension permits capture.
 - Wasm32 reports `E1401` before emitting a module when a non-tail or multishot continuation requires recursion, indirect calls, several potentially suspending calls within one caller, alternative suspension sites in several frames on the same path, unsupported control flow such as loops or pattern matching, or borrowed temporaries and other intermediate values the backend cannot preserve. A one-shot tail resume uses the existing Wasm call stack. An abortive clause unwinds suspended calls and runs their cleanup.
 - **Compile-time evaluation (`comptime`):** `comptime fn`, `comptime { ... }`, and `comptime <expr>` evaluate pure Sweat code (checked integer arithmetic across all widths, control flow, recursion, strings, arrays, lists, structs, tuples, enums) at compile time and fold results into zero-overhead constants (`E1302` on runtime values, `io`/`unsafe`/effects, overflow, or depth/step limits).
+- A `return` in a `comptime { ... }` block exits the innermost such evaluation. In the absence of an expected result type, the first explicit return in source order whose operand can produce a value supplies the type for later returns and the block's final expression. A destination integer type applies to the completed result. `break` and `continue` cannot cross a compile-time evaluation boundary. A static branch or field iteration introduces no such boundary.
 - **Compile-time reflection** includes `@type_name(T)`, `@size_of(T)`, `@align_of(T)`, `@field_count(T)`, `@field_names(T)` and `@layout_hash(T)`. A fixed-size array type has a length `@len_of(T)` and an element type `@element_type(T)`. For a visible struct field, `@field_offset(T, "name")` yields the target byte offset including padding, `@field_type(T, "name")` denotes its declared type and `@field(value, "name")` reads it under ordinary field-access rules. A quoted selector can be replaced by a comptime field binding.
-- **Type functions** declare one to four compile-time type arguments with `comptime fn Larger(A: type, B: type) -> type { if @size_of(A) >= @size_of(B) { A } else { B } }`. Apply them as `Larger[U16, U64]` in type positions. Each result is a type or a conditional with a constant Bool and an explicit else branch. Type equality uses resolved type identity, including transparent aliases. Only the selected result is instantiated. No type value is stored at runtime.
+- A fixed-size handle or callback has a representation independent of its payload or signature. For example, `struct S { p: Box[[U8; @size_of(S)]] }` has a finite layout. The compiler checks the payload with the final size of `S`. A by-value cycle such as `struct S { p: [U8; @size_of(S)] }` and a circular alias such as `type A = Box[A]` are errors (`E0601`). A layout hash requires a complete layout.
+- A computed array length retains the generic arguments, module, field selectors and inferred operand types at its source, including when a method signature first requires the length of a caller's argument. The compiler may share the result across uses that depend on the same inputs. Resolving a layout, including deferred payloads, is limited to 128 nested unresolved nominal layouts, 65,536 new generic applications during layout resolution and 2,000,000 layout measurement steps (`E0601`).
+- **Type functions** declare one to four compile-time type arguments with `comptime fn Larger(A: type, B: type) -> type { if @size_of(A) >= @size_of(B) { A } else { B } }`. Apply them as `Larger[U16, U64]` in type positions. Each result is a type or a conditional with a constant Bool and an explicit else branch. Type equality uses resolved type identity, including transparent aliases and computed array lengths. Short-circuiting `&&` and `||` skip identity comparisons in unevaluated operands. Only the selected result is instantiated. No type value is stored at runtime.
 - **Unevaluated types** use `@type_of(expr)` in local annotations and reflection operands, including in fixed array lengths and repeat counts. The expression is checked without running it or consuming a value. In a function signature the operand must name a preceding parameter. `ref` and `inout` are parameter modes; the query yields the declared value type.
+- A signature uses the names visible at its declaration and the arguments of its specialization. A query needs only the parts of a type required for its result. For example, the type of `[x; N][0]` depends on the element type, while `@len_of(@type_of([x; N]))` requires the value of `N`. A constant that depends on its own value is an error (`E0404`).
 - **Static branches** use `comptime if` with a constant Bool. Each specialization parses all branches and checks only the selected block. The selected block may use runtime values. Ordinary `if` continues to check both arms. An active `@compile_error("message")` reports E1302.
 - **Declaration lists** return lists of strings. `@variants(E)` enumerates enum variants. `@methods(T)` lists visible inherent methods. `@params(T, "method")` lists parameters excluding the receiver. `@attributes(T)` and `@attributes(T, "method")` list attribute names and user labels declared with `@attr("label")`. All support compile-time iteration. A bound method name may replace a quoted selector.
 - **Struct updates** use `Point(..base, x: value)` for copyable structs. The base is evaluated once, then named fields are assigned on a copy in source order with the usual access and type checks. Duplicate overrides are errors.

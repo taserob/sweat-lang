@@ -278,9 +278,11 @@ def check_emission(exe, notes, simd):
         body = match[1]
         assert ("psadbw" in body) == (fn in applied), (fn, body)
         if fn == "squares" and simd:
-            # A square is a checked product, never an absolute distance.
-            # The byte difference fits and only accumulation can overflow.
-            assert re.search(r"\bimul\s+rax,\s*rax", body) and len(re.findall(r"\bjo\b", body)) == 1, body
+            # Seed doubling guards every prefix. The checked scalar tail
+            # still reports overflow at the original accumulation site.
+            assert re.search(r"\badd\s+rax,\s*rax.*\bjo\b.*\bpmaddwd\b.*"
+                             r"\bimul\s+rax,\s*rax.*\badd\b.*\bjo\b", body, re.S), body
+            assert len(re.findall(r"\bjo\b", body)) == 2, body
         if fn in applied:
             assert re.search(r"movdqu\s+xmm0,.*movdqu\s+xmm1,.*psadbw\s+xmm0,\s*xmm1.*"
                              r"paddq\s+xmm2,\s*xmm0.*pshufd.*paddq.*\bjo\b", body, re.S), body

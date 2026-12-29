@@ -1,5 +1,217 @@
 # Changelog
 
+## Alpha 1.2 · 1.2.9
+
+### Language & Standard Library
+
+- **Explicit allocators (`std.alloc`) and composable effect-based dependency injection**:
+  added zero-libc, `@forbid(unsafe)`-safe `std.alloc` with `Layout`, `AllocError`,
+  opaque `AllocBlock`, `trait Allocator`, five concrete allocators (`SystemAllocator`,
+  `BumpAllocator`/`ArenaAllocator`, `FixedBufferAllocator` + `@realtime`
+  `StackBufferAllocator[B]`, `TrackingAllocator`/`AllocTracker`, and
+  `FailingAllocator`/`AllocFault`), allocator-backed containers (`AllocBytes`,
+  `AllocList[T]`/`AllocVec[T]`, `AllocBox[T]`), and `pub effect Alloc`. Upgraded all
+  21 `std.caps` `with_*` handlers and `std.alloc` handlers to row-polymorphic
+  `[T, effect E]` (plus `Ask[T]`, `State[T]`, and `provide_*` helpers), backed by
+  effect-row subtraction in the type checker so arbitrary dependencies and allocators
+  compose cleanly by nesting. See [docs/ALLOCATORS_AND_DI.md](docs/ALLOCATORS_AND_DI.md).
+- Added Wave-1 and Wave-2 general dispatch stream constructs (`stream`, `diff`, `peaks`,
+  `mins`, `ratio`, `replace`, `memo`, `fill`, `fold`, `grid`, `balance`, `argmin lex`,
+  tight operator sections, and `Int.zigzag()`), with canonical formatter support and
+  zero Lark Earley grammar ambiguities (`SPEC.md` §8 == `docs/grammar.lark`).
+- Added default-on `L2224` (`const_bounds`) lint for statically out-of-bounds fixed-array
+  indices (`@allow`/`@warn`/`@deny(const_bounds)`), raised bounded-domain exhaustive
+  contract verification from `512` to `65,536` pairs with reused concrete evaluation
+  buffers, and included the unresolved identifier in JSON-mode `E0401` fallback
+  diagnostics.
+
+### Compiler and runtime
+
+- Demand-sliced embedded `std.core`/`std.io`/`std.env` loading, cold front-end
+  separation, and right-sized interner/arena defaults cut single-file build latency
+  by 2–6× (`examples/hello` under 1 ms) and peak compiler RSS by ~50%.
+- Compact multi-island folded-`.rodata` static PIE layout with per-island MRV loop
+  alignment and dead pre-link NOP stripping minimizes both `execve` faults and
+  resident memory while keeping `0 PT_INTERP`, `0 RWX`, NX `PT_GNU_STACK`, and
+  840 B (x86-64) / 792 B (AArch64) stripped `examples/hello`.
+- Fused `arg_view` + `parse_int`, branchless `0..99` fast path in `StackBufWriter`,
+  stack-frame narrowing (eliminating 2 KiB stack arrays on hot paths), and general
+  x86-64 SIMD/algorithmic loop lowerings.
+
+- Share lookahead between the parser and formatter for short declarations
+  and updates. When wrapping a long expression, keep matching delimiters
+  together and preserve spaces that change how the next token is parsed.
+- Keep runtime checks when a branch, a short-circuit expression, a narrowing
+  cast or a loop step can invalidate an index bound. An access skipped by
+  `continue` cannot prove that every iteration checked the index. Wasm
+  compound assignments read the destination after evaluating the right
+  side, including when that evaluation updates the destination.
+- On x86-64, reuse a division's quotient and remainder, batch bounded modular
+  recurrences and carry a preceding array element in a register. The compiler
+  keeps the original checked path when it cannot prove the shortcut safe.
+- Speed up byte counts, running sums and modular folds. A partial vector
+  can reuse bytes already inside the view; a mask excludes duplicate lanes.
+  Skip redundant zero stores to fresh fixed arrays while retaining the first
+  failing bounds check and its source location.
+- Share packed decimal conversion between integer formatting and
+  `StackBufWriter`. Wide values and short reservations use scratch space;
+  an unsuccessful reservation leaves the destination unchanged.
+
+### Parser and formatter
+
+- Allow single assignments to `min` and `max` after `divides`, `and`, `or`
+  and `to`, as in `if 2 divides n max=n`. Keep the space in `if not c max = 4`
+  so formatting preserves the distinction from a `max=` update.
+- Recognize assignments and updates to a variable named `by` as the body
+  of a `for` or counter `while`. A step such as `by [2][0]` or `by --n`
+  still belongs to the loop header. Preserve `--` in macro templates and
+  arguments that expand to short functions.
+- In a short function, `x.0-- x.0` now decrements the tuple field before
+  reading it. `x.0--x.0` and `x.0- -x.0` remain arithmetic. Require `;`
+  before a following `-`, `(` or `[` after a postfix update.
+- `sweat expand` keeps subtraction, postfix updates, `min=` and `max=`
+  distinct when printing macro-generated functions. Recompiling the
+  expansion preserves the original statement boundaries.
+- Format parallel assignments in loop bodies consistently, including
+  `steps` and loops with shared bounds. Keep reduction colons tight inside
+  subscripts and preserve the boundary between an open range and its body.
+  Diagnose an empty `:` body at the colon (`E0200`).
+- Preserve the spaces that distinguish `and [true][0]` from an indexed
+  name and `# "abc"` from a raw string delimiter.
+- Keep `?` and `:` on one logical line and preserve line breaks inside
+  macro calls, including calls before the declaration with or without `!`.
+  The surrounding argument list can still wrap at a narrow width.
+
+### Type checking
+
+- Keep the original arithmetic width when inferring a generic argument
+  that contains an `as` cast or an implicit widening. A local function
+  named `to_u16` no longer intercepts a compiler-generated conversion.
+- Preserve checked overflow and shift errors in generic calls, including
+  calls that borrow an array after inferring its element type.
+- When a `ref` parameter borrows `x as U8`, save the value even if `x`
+  already has type `U8`. Later arguments and the callee can change `x`
+  without changing the cast result. Reject identity casts on nonnumeric
+  types (`E0602`).
+- Preserve the `Never` type of a diverging call inside a numeric cast so
+  unoptimized WebAssembly validates and traps at the call.
+- Check every `break` that targets a loop, including a `break` inside
+  another break's operand. Reject mixed bare and value exits (`E0904`)
+  and incompatible result types (`E0601`). Infer missing `Result` payloads
+  across nested exits.
+- Report oversized arrays, tuples, `Option` and `Result` values at the
+  type or expression that exceeds the layout limit (`E0601`). Keep
+  separate diagnostics for independently oversized fields.
+- Resolve struct and enum fields in the declaring module even when an
+  imported alias needs the layout first. A same-named type or constant
+  in the importer can no longer change field widths or offsets.
+- Allow a boxed payload or callback parameter to use the enclosing
+  type's size, alignment or field offsets in its array lengths. Check
+  the complete payload type, including trait bounds and ownership,
+  before code generation. By-value layout cycles still report `E0601`.
+- Infer the payload of `std.thread`'s `SyncMutex` and `SyncChannel`
+  through renamed imports, qualified paths and `@type_of` queries.
+- Share completed layouts across repeated fields and diagnose excessive
+  specialization of branching recursive types (`E0601`).
+- Preserve the caller's type arguments, field selectors and `@type_of`
+  operands when a generic method first needs an array length. Respect
+  short-circuit evaluation in type functions and distinguish types of
+  equal size when choosing a method or a field type.
+- Report a failing array count at its source once when a type pack
+  expands the same expression repeatedly. A failed count no longer
+  causes a misleading aggregate size error.
+- Use tuple element types and offsets in `@layout_hash` and hot reload
+  signatures. Rebuild both the host and the module if their shared layouts
+  contain tuples. Report `E1302` if expanding a layout exceeds the step limit.
+- Keep `Option` and `Result` payload types separate from user declarations
+  when checking traits, looking up methods, and deriving drop behavior.
+  This fixes compiler crashes on large generic types and prevents
+  `@attributes` from returning tags from unrelated declarations.
+
+### Code generation
+
+- Report the actual alignment of split `.text.p*` and `.text.cold` sections
+  in ELF executables. Code addresses and load segments are unchanged.
+- A `break` or `continue` in a nested loop's condition, bounds or step now
+  reaches the enclosing loop body on x86-64, AArch64 and WebAssembly. Keep
+  early returns in those expressions and in the value of a `break` when
+  inlining a function.
+- Preserve checked overflow when a loop header changes an accumulator or
+  a later operand changes a saved bound. Keep array initialization on
+  x86-64 when a nested step reads an element before its first store.
+- Keep values used by `defer` available until scope exit on x86-64 and
+  AArch64, including in long cleanup blocks. An indexed access in `defer`
+  can no longer send the register allocator through unrelated syntax nodes.
+- On WebAssembly, keep writes made by inline arguments, short-circuit
+  conditions and failed `match` guards. Keep range facts local to the
+  branch that proved them, including `if let` and long `else if` chains.
+- Preserve left-to-right evaluation on WebAssembly when a left operand
+  changes a variable read by the right operand. Retain overflow, shift,
+  division and bounds checks when earlier writes invalidate a proof.
+- WebAssembly now reads a compound assignment's destination after the
+  right-hand side changes it, even when the variable stays in a Wasm
+  local. Arithmetic update chains still use the initial value.
+- Trap on signed multiplication below `Int.min` in optimized WebAssembly.
+  For example, `x * 3` and `x *= 3` now trap when `x` is
+  `-3074457345618258603`, just as they do in unoptimized builds.
+- WebAssembly effect handlers can suspend in a range's lower bound, upper
+  bound or step. Each resume reuses the operands already evaluated and
+  preserves the stride across suspensions in the loop body.
+- Stop emitting WebAssembly `else if` arms after a constant-true condition.
+  An unreachable call no longer requires a function removed by the compiler.
+- Evaluate the operand of `[value; count]` once even when `count` is zero
+  or the element takes no space. Preserve side effects, traps and early exits
+  on x86-64, AArch64 and WebAssembly.
+- Evaluate `break expr` before cleanup even when the loop result is unused
+  or occupies zero bytes. Keep overflow checks when `expr` changes a local.
+
+### Compile-time evaluation
+
+- Evaluate indices once, in order, before an assignment's right-hand side.
+  Recheck saved indices against the current arrays and lists, including
+  nested fields, when an operand replaces or resizes a collection.
+- Keep by-value arguments, temporary sequences, enum payloads and `match`
+  subjects independent of later writes. Resolve `ref` and `inout` arguments
+  after all arguments have run and preserve `inout` changes across returns.
+- Match `while let` patterns on every iteration and limit their bindings to
+  the body. Handle `Option` and `Result` constructors and shorthand patterns
+  in `if let` and `while let`, including constants declared before a function.
+- Fold repeated arrays, list literals, `List.from` and byte strings. Keep
+  nested copies independent and count their elements against the evaluation
+  budget. Preserve computed array lengths in empty collections and variants.
+- Use the same integer widths as runtime arithmetic in typed aggregates,
+  comparisons, casts and inferred arrays. Recover missing payload types from
+  sibling arms without executing those arms. Evaluate named enum fields in
+  source order and store them in declaration order.
+- A `return` inside a `comptime` expression now exits that expression,
+  including when nested inside a second compile-time evaluation.
+- Resolve constants used in array lengths in the declaring module. Keep
+  preceding parameter types, generic arguments, effect rows and field
+  selections in nested `@type_of` queries.
+- Preserve the caller's field selector when another `comptime for` loop
+  first needs a deferred array length. A same-named type in the module
+  no longer supplies the size of an unresolved generic parameter.
+- Compute a projected type without running its operand or requiring an
+  unrelated array length. Diagnose circular dependencies and excessive
+  nesting at the source, including dependencies through signatures.
+- Apply a preceding row's element type to every entry in a later array
+  literal, even when a type function supplies the row type.
+- Preserve the arithmetic width of an inferred array when joining it
+  with a nested `break` or a later `return`. A shift or addition in the
+  array now gives the same value or error during folding and at runtime.
+- Keep integer widths through long sums, differences, type aliases and
+  `@field_type` queries. Report `E1302` if compile-time type inference
+  exhausts its work limit before it can determine an operand's width.
+
+### Test runner
+
+- `sweat test --race` now reports the same outcomes in human, JSON, TAP
+  and JUnit summaries. It respects ignored tests, per-test deadlines and
+  `--fail-fast`. Output printed by a test cannot add results or move a
+  race report to the wrong test.
+- Race checks also run when the calling process has closed standard
+  input, output or error.
+
 ## Alpha 1.2 · 1.2.8
 
 ### Language

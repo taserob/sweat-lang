@@ -12,8 +12,9 @@ One generated program covers full-span, landing-on-the-maximum,
 step=1 with an early break, empty/descending, step-vs-span equality,
 negative bounds, narrow (I8/U8/I32/U32) and unsigned widths, traced
 bound/step evaluation order (each evaluated once, lo/hi/step), the
-counted form, and comptime equivalents.  Expected lines are computed
-with Python `range` semantics.
+counted form, and comptime equivalents. Expected lines are computed
+with Python `range` semantics. Also check control flow out of loop
+headers, mutations during evaluation and checked accumulator overflow.
 
 Usage: python3 tests/test_strided_ranges.py --compiler <path-to-sweat>
 Native execution is mandatory; QEMU AArch64 and Node WASI run when
@@ -98,6 +99,102 @@ def lit(value, ty):
     return f"{value}{suffix}"
 
 
+# Sema moves the step onto the range, including for a counted loop.
+# All five positions are executable before the inner loop owns jumps.
+HEADERS = {
+    "lo": "(if flag { OP; 0 } else { 0 })..2",
+    "hi": "0..(if flag { OP; 2 } else { 2 })",
+    "count": "(if flag { OP; 2 } else { 2 }) by 1",
+    "count_step": "2 by if flag { OP; 1 } else { 1 }",
+    "step": "0..2 by if flag { OP; 1 } else { 1 }",
+}
+
+
+def header_cases():
+    """(name, body, result for true, result for false, force inlining)."""
+    for part, header in HEADERS.items():
+        early = header.replace("OP", "return 31")
+        yield f"ret_{part}", f"var v; for j in {early} {{ v+=j }} v", 31, 1, True
+        leave = header.replace("OP", "break 28")
+        yield f"value_{part}", f"let v=loop {{ for j in {leave} {{ }} break 17 }} v+1", 29, 18, False
+        for jump, expected in (("break", 12), ("continue", 36)):
+            nested = header.replace("flag", "flag && i==1").replace("OP", jump)
+            body = ("var v,h; for i in 4 { h++; if h>5 {return -1} "
+                    f"for j in {nested} {{ v++ }} v+=10 }} v")
+            yield f"{jump}_{part}", body, expected, 48, False
+        write = header.replace("OP", "x=42")
+        yield f"write_{part}", f"var x=1; for i in 3 {{ for j in {write} {{ }} x++ }} x", 43, 4, False
+
+    for tag, lhs, other in (("cond", "", "false"), ("pat", "let .some(j) = ", "empty()")):
+        test = f"while {lhs}if flag && i==1 && !seen"
+        for jump, expected in (("break", 10), ("continue", 30)):
+            body = ("var v; var seen=false; for i in 4 { "
+                    f"{test} {{seen=true; {jump}}} else {{{other}}} {{v++}} v+=10 }} v")
+            yield f"{tag}_{jump}", body, expected, 40, False
+        yield f"{tag}_value", (f"loop {{ while {lhs}if flag {{break 14}} else {{{other}}} "
+                               "{ } break 31 }"), 14, 31, False
+    yield "inner_loop", """var v; var seen=false
+  for i in 4 {
+    while if flag && i==1 && !seen { seen=true; for k in 2 { v+=2 } continue } else { false } { v++ }
+    v+=10
+  }
+  v""", 34, 40, False
+    yield "break_ret", "let k=loop { break if flag {return 28} else {17} } k+1", 28, 18, True
+    yield "snap_hi", "var x=5; var s; for i in x by if flag {x=1; 1} else {1} {s+=i} s+x", 11, 15, False
+    yield "snap_lo", "var x; var s; for i in x..(if flag {x=4; 5} else {5}) {s+=i} s+x", 14, 10, False
+    yield "break_unit", "var x; loop {break if flag {x+=7} else {x+=3}} x", 7, 3, True
+    yield "break_return", "var x; let k=loop {break if flag {return 8} else {x+=3}}; x", 8, 3, True
+    yield "break_stride", ("var x; loop {for _ in 0 by if flag {break if flag {x++}} else {1} {} "
+                           "break if !flag {x+=3}} x"), 1, 3, False
+    yield "guard_write", """var x=1
+  match flag {
+    true if (if flag { x=9; false } else { true }) { }
+    _ { if x>2 { return 31 } }
+  }
+  x""", 31, 1, False
+    for name, op, expected in (("set", "=", 2), ("min", "min=", 2), ("max", "max=", 18)):
+        body = f"var x=19; for i in 1 {{ x {op} 1 }} if x<10 {{ x+1 }} else {{ x-1 }}"
+        yield f"update_{name}", body, expected, expected, False
+
+
+def overflow_cases():
+    for part, header in HEADERS.items():
+        write = header.replace("OP", "x=Int.max")
+        yield f"nested {part}", f"var x; for i in 3 {{ for j in {write} {{ }} x++ }} x"
+    yield "own count", "var x; for i in (if flag {x=Int.max; 1} else {1}) {x++} x"
+    yield "inout step", "var x; for i in 2 { for j in 0 by set_max(inout x) { } x++ } x"
+    yield "saved count", "var n=5; var x=Int.max-2; for i in n by if flag {n=1; 1} else {1} {x++} x"
+    # Both a valued break and a step of an empty range can change the
+    # initial accumulator used by the optimized bit-count loop.
+    for name, setup in (("break value", "let k=loop {break if flag {v=Int.max;1} else {2}}"),
+                        ("empty step", "for _ in 0 by if flag {v=Int.max;1} else {2} {}")):
+        yield name, f"var x=3; var v=0; {setup}; while x>0 {{v+=x%2; x/=2}} v"
+    yield "break Unit", "var x=Int.max; loop {break if flag {x++}} x"
+    yield "failed guard", ("var x=1; match flag { true if (if flag {x=Int.max; false} else {true}) "
+                           "{ } _ {x++} } x")
+    yield "multiple guards", ("var x=Int.max-2; for i in 1 { match i { "
+                              "0 if (if flag {x++; false} else {true}) { } "
+                              "0 if (if flag {x++; false} else {true}) { } _ {x++} } } x")
+    # The update fits. A separate read immediately afterwards must still trap.
+    for initial, one in (("Int.max-1", "1"), ("U64.max-1u64", "1u64"), ("254u8", "1u8")):
+        for update in ("x+=", "x=x+"):
+            yield f"read after {update}{one}", (f"var x={initial}; for i in 1 {{ {update}{one}; "
+                                                f"if x+{one}=={one} {{return -1}} }} 1")
+
+
+def overflow_source(body):
+    return f"""module overflow
+use std.io
+@inline(never)
+fn set_max(inout x: Int) -> Int {{ x=Int.max; 1 }}
+@inline(never)
+fn probe(flag: Bool) -> Int {{
+  {body}
+}}
+fn main() io {{ io.println("{{probe(true)}}") }}
+"""
+
+
 def expected_lines():
     out = {}
     for name, _ty, lo, hi, step, inc, brk in CASES:
@@ -119,6 +216,8 @@ def expected_lines():
         out[name] = f"{name} v={code}"
     out["limits"] = "limits runtime=323 comptime=323"
     out["snapshot"] = "snapshot runtime=369 comptime=369"
+    for name, _, yes, no, _ in header_cases():
+        out[name] = f"{name} {yes} {no}"
     return out
 
 
@@ -270,6 +369,10 @@ def gen_source():
                 "}",
                 "",
             ]
+    lines.append("fn empty() -> Option[Int] { Option.none }")
+    for name, body, _, _, inline in header_cases():
+        lines += [f"@inline({'always' if inline else 'never'})",
+                  f"fn {name}(flag: Bool) -> Int {{", f"  {body}", "}"]
     lines.append("fn main() io -> Unit {")
     for name, ty, lo, hi, step, inc, brk in CASES:
         tag = TYPES[ty][0]
@@ -311,9 +414,10 @@ def gen_source():
         '  io.println("ct-u8-max-incl v={CT7}")',
         '  io.println("limits runtime={limits()} comptime={LIMITS}")',
         '  io.println("snapshot runtime={snapshot()} comptime={SNAPSHOT}")',
-        "}",
-        "",
     ]
+    for name, *_ in header_cases():
+        lines.append(f'  io.println("{name} {{{name}(true)}} {{{name}(false)}}")')
+    lines += ["}", ""]
     return "\n".join(lines)
 
 
@@ -551,6 +655,20 @@ def main():
                         trapped = r.returncode == 101 and f"panic: runtime panic at {bad_src}:3 in evaluate" in r.stderr
                     report(trapped and not r.stdout, f"{label} rejects {ty} step {step} on empty range",
                            f"exit={r.returncode} {r.stderr[:400]}")
+                for case, body in overflow_cases():
+                    bad_src.write_text(overflow_source(body))
+                    r = build(compiler, bad_src, out, opts)
+                    if r.returncode:
+                        report(False, f"{label} {case} build", r.stderr[:500])
+                        continue
+                    r = run()
+                    if target == "wasm32":
+                        trapped = r.returncode != 0 and "RuntimeError: unreachable" in r.stderr
+                    else:
+                        where = f"panic: integer overflow at {bad_src}:7 in probe"
+                        trapped = r.returncode == 101 and where in r.stderr
+                    report(trapped and not r.stdout, f"{label} overflow: {case}",
+                           f"exit={r.returncode} {r.stdout[:150]} {r.stderr[:400]}")
 
         for target, magic in [("macos-aarch64", b"\xcf\xfa\xed\xfe"), ("windows-x64", b"MZ")]:
             out = os.path.join(td, target)

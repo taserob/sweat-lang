@@ -209,7 +209,7 @@ fn main() io fails IoError -> Unit {
   out.write_int_line(prefix(data, 0, 1))?
   out.write_int_line(single(data))?
   out.write_int_line(across(data))?
-  for lag in 1..=8 {
+  for lag in 0..=13 {
     for pos in 0..73 { out.write_int_line(residues(lag, 73, pos))? }
   }
   out.flush()?
@@ -231,7 +231,7 @@ def window_oracle(data):
                matching(0, 1, n),
                max((matching(i, half, half) for i in range(half)), default=0),
                max((matching(i, j, half) for i in range(half) for j in range(half, n)), default=0)]
-    for lag in range(1, 9):
+    for lag in range(14):
         row = [0] * 73
         row[0], row[4], row[7] = 16, 15, 14
         for i in range(lag, len(row)):
@@ -390,7 +390,8 @@ def check(compiler, work):
         fn = re.search(rf"<\S*{len(name)}{name}_[\da-f]+>:\n(.*?)(?:\n\n|\Z)", code, re.S)
         assert fn and not re.search(r"\b(cpuid|popcnt|pshufb|v\w+)\s", fn[1]), name
         if name == "residues":
-            assert "punpckhdq" in fn[1] and "pcmpgtd" in fn[1], fn[1]
+            assert fn[1].count("paddd") == fn[1].count("pcmpgtd") == 2, fn[1]
+            assert re.search(r"\badd\s+\(%r\w+,%rdx,8\),%rax", fn[1]), fn[1]
         else:
             assert ("pcmpeqd" in fn[1]) == (name == "across"), fn[1]
     cases_windows = [(data, window_oracle(data)) for data in (

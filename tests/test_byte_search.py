@@ -636,8 +636,16 @@ fn page_end(original: ArgView) unsafe io {
       assert longest(view, 3) == 3
       assert longest(view, 0) == 3
       assert counted(view, 0) == 3
+      // The last eligible word may straddle the old vector boundary.
+      // Grow a match right up to the guard, leaving exactly one start
+      // that can beat each seed. This also exercises unaligned matches.
+      for span in 4..=third {
+        store_u8(head, to_usize(n-span), 0u8)
+        assert longest(view, span-1) == span
+        assert counted(view, span-1) == span
+      }
       for i in 0..third { store_u8(head, to_usize(i), 255u8) }
-      for i in n-3..n { store_u8(head, to_usize(i), 255u8) }
+      for i in n-third..n { store_u8(head, to_usize(i), 255u8) }
     }
     let offset = after_offset(view)
     if n <= 32 { assert offset == -7 }
@@ -882,7 +890,9 @@ def check_asm(exe, simd, scalar_pairs):
             assert "pmovmskb" not in match[1], (name, simd, match[1])
         if simd and name in ("longest", "counted", "after_offset"):
             assert "cmovs" in match[1] and match[1].count("pcmpeqd") == 4, match[1]
-            assert "$0x13,%rdx" in match[1] and "0x3(%rdi),%xmm1" in match[1], match[1]
+            assert "0x3(%rdi),%xmm1" in match[1], match[1]
+            assert match[1].count("-0x10(%rdi,%rdx,1),%rdi") == 2, match[1]
+            assert re.search(r"movdqu\s+\(%rsi,%\w+,1\),%xmm0", match[1]), match[1]
         if simd and name in ("pair", "string_pair", "find_pair", "quant_pair", "quant_pair_all", "idx_pair",
                              "forward_find", "forward_pair", "forward_string"):
             assert match[1].count("pcmpeqb") == 2 and "pand" in match[1], match[1]

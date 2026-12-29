@@ -255,6 +255,16 @@ fn bigrams_q39(s: ArgView) -> Int {
 }
 
 @inline(never)
+fn first_duplicate(s: ArgView) -> Int {
+  for i in 0..s.size {
+    for j in 0..i {
+      if s[j] == s[i] { return i * 1000 + j }
+    }
+  }
+  -1
+}
+
+@inline(never)
 fn bigrams_explicit(s: ArgView) -> Int {
   var total = 0
   for i in 1..s.size {
@@ -393,9 +403,109 @@ fn pivot_equal(s: ArgView, lo: Int, hi: Int, pivot: Int, seed: Int) -> Int {
 fn pivot_greater(s: ArgView, pivot: Int) -> Int {
   count j = s.size: s[pivot] < s[j]
 }
+@inline(never)
+fn pivot_prefix(s: ArgView, hi: Int, pivot: Int, seed: Int) -> Int {
+  var total = seed
+  for j in 0..hi {
+    if s[j] == s[pivot] { total += 3 }
+  }
+  total
+}
+
+// The outer comparison bounds i on entry only. After the steps neither
+// a nested scan up to i nor a lower-bound test can prove an upper bound.
+@inline(never)
+fn advanced_bound(s: ArgView, pivot: Int) -> Int {
+  var i = 0
+  var total = 0
+  while i < s.size {
+    i += 1
+    i += 1
+    i += 1
+    total += count j = 0..i: s[j] == s[pivot]
+  }
+  total
+}
+@inline(never)
+fn advanced_offset(s: ArgView) -> Int {
+  var i = 0
+  var total = 0
+  while i < s.size {
+    if s[i] == 97 { i += 2 }
+    i += 1
+    if i >= 1 { total += s[i-1] }
+  }
+  total
+}
+@inline(never)
+fn advanced_add(s: ArgView) -> Int {
+  var i = 0
+  while i < s.size {
+    if s[i] == 97 { i += 9223372036854775807 }
+    return i + 1
+  }
+  0
+}
+
+@inline(never)
+fn zero_prefixes(s: ArgView, seed: Int, initial: Int) -> Int {
+  var total = seed
+  var hits = initial
+  for i in 0..s.size {
+    total += s[i] - 97
+    if total == 0 { hits++ }
+  }
+  hits ^ total
+}
+@inline(never)
+fn trimmed_prefixes(s: ArgView) -> Int {
+  var total = 1
+  var hits = 0
+  for i in 1..s.size-1 {
+    total = total + (s[i] - 97)
+    if total != 0 { hits = hits + 1 }
+  }
+  hits ^ total
+}
+@inline(never)
+fn prefix_reset(s: ArgView) -> Int {
+  var total = 0
+  var hits = 0
+  for i in 0..s.size {
+    total += s[i] - 97
+    if total == 0 { hits++; total = 1 }
+  }
+  hits
+}
+@inline(never)
+fn fold_bytes(s: ArgView) -> Int {
+  var v = 65536
+  for i in 0..s.size { v = (v * 31 + s[i]) % 65537 }
+  v
+}
+@inline(never)
+fn fold_saved(s: ArgView) -> Int {
+  let n = s.size
+  var v = 1
+  for i in 0..n { v = (v * 7 + s[i]) % 101 }
+  v + n
+}
+@inline(never)
+fn fold_pair(s: ArgView) -> Int {
+  var v = 0
+  for i in 0..s.size { v = (v * 1000 + s[i]) % 1000003 }
+  v
+}
+@inline(never)
+fn fold_changed(s: ArgView, seed: Int) -> Int {
+  var v = 0
+  if s.size > 0 { v = seed }
+  for i in 0..s.size { v = (v * 31 + s[i]) % 65537 }
+  v
+}
 
 // Leading & trailing PROT_NONE guard pages around lengths 0..=96
-fn page_guards(original: ArgView) unsafe io {
+fn page_guards(original: ArgView, past_end: Bool) unsafe io {
   let page = syscall(9, 0, 12288, 3, 34, -1, 0)
   assert page > 0
   assert syscall(10, page, 4096, 0, 0, 0, 0) == 0
@@ -408,8 +518,15 @@ fn page_guards(original: ArgView) unsafe io {
     // Trailing guard: ends immediately before page + 8192
     store_u64(addr_of(view), 0usize, to_u64(base + 4096 - n))
     store_u64(addr_of(view), 8usize, to_u64(n))
+    if past_end && n == 20 { println("{advanced_bound(view, 0)}"); return }
+    var expected = 65536
+    for _ in 0..n { expected = (expected * 31 + 97) % 65537 }
+    assert fold_bytes(view) == expected
+    assert zero_prefixes(view, 0, 0) == n
+    assert trimmed_prefixes(view) == ((if n > 2 { n - 2 } else { 0 }) ^ 1)
     for k in 0..=n {
       assert pivot_equal(view, k, n, n - 1, -7) == 3 * (n-k) - 7
+      assert pivot_prefix(view, k, n - 1, -7) == 3 * k - 7
       assert relative_equal(view, k)
       assert suffix_equal(view, k)
       assert !offset_diff(view, view, n - k, k)
@@ -447,15 +564,35 @@ fn page_guards(original: ArgView) unsafe io {
     let exp_bg = if n >= 2 { 1 } else { 0 }
     assert bigrams_q39(view) == exp_bg
     assert bigrams_explicit(view) == exp_bg
+    // No repeated bytes: the search reaches the exclusive limit on
+    // every iteration, even on the last vector against the guard page.
+    for k in 0..n { store_u8(ptr, to_usize(4096-n+k), to_u8(255-k)) }
+    assert first_duplicate(view) == -1
+    assert bigrams_q39(view) == (if n > 0 { n - 1 } else { 0 })
+    if n > 1 {
+      for k in 0..n-1 {
+        store_u8(ptr, 4095usize, to_u8(255-k))
+        assert first_duplicate(view) == (n - 1) * 1000 + k
+        assert pivot_prefix(view, k, n - 1, 0) == 0
+        assert pivot_prefix(view, k + 1, n - 1, 0) == 3
+      }
+    }
+    for k in 0..n { store_u8(ptr, to_usize(4096-n+k), 97u8) }
     // Leading guard: starts immediately at base (page + 4096)
     store_u64(addr_of(view), 0usize, to_u64(base))
+    assert fold_bytes(view) == expected
+    assert zero_prefixes(view, 0, 8) == n + 8
     assert pivot_equal(view, 0, n, 0, 5) == 3 * n + 5
-    // A single changed lane must be counted exactly once, even in the
-    // overlap between the first two physical loads.
+    // A single changed lane must be counted exactly once. For a short
+    // suffix the same physical load may include bytes before the start;
+    // those lanes must be ignored even when they match the pivot.
     for lane in 0..n {
       store_u8(ptr, to_usize(lane), 255u8)
       assert pivot_greater(view, 0) == (if lane == 0 { 0 } else { 1 })
       assert pivot_equal(view, 0, n, lane, -1) == 2
+      assert pivot_equal(view, lane, n, lane, -1) == 2
+      assert pivot_equal(view, lane + 1, n, lane, -1) == -1
+      assert pivot_equal(view, 1, lane, lane, -1) == -1
       store_u8(ptr, to_usize(lane), 97u8)
     }
     assert relative_equal(view, 0)
@@ -513,8 +650,8 @@ fn main() io {
     println("{first_vowel(s)} {has_whitespace(s)} {skip_whitespace(s)} {identifier_q22(s)} {identifier_all(s)} {signed_digits(s)} {ident_find_bad_pos(s)} {ident_range(s, 0, s.size)} {ident_str_usize(text)} {zero_always_hit(s)} {zero_always_miss(s)} {bigrams_q39(s)} {bigrams_explicit(s)} {bigrams_str(text)} {live_xmm_all(s, 5)}")
     return
   }
-  if mode == 1 {
-    unsafe { page_guards(s) }
+  if mode == 1 || mode == 32 {
+    unsafe { page_guards(s, mode == 32) }
     println("page_ok")
     return
   }
@@ -582,8 +719,32 @@ fn main() io {
   if mode == 25 {
     assert pivot_equal(s, 10, 2, -1, Int.min) == Int.min
     assert pivot_equal(s, 0, s.size, 0, Int.max-48) == Int.max
+    assert pivot_prefix(s, 0, -1, Int.max) == Int.max
+    assert pivot_prefix(s, -1, s.size, Int.min) == Int.min
+    assert pivot_prefix(s, 5, 0, Int.max-15) == Int.max
+    assert pivot_equal(s, 11, 16, 0, Int.max-15) == Int.max
+    assert pivot_equal(s, Int.max, 16, -1, Int.max) == Int.max
+    assert pivot_equal(s, 16, 16, s.size, Int.min) == Int.min
     return
   }
+  if mode == 26 { println("{pivot_prefix(s, 3, s.size, 0)}"); return }
+  if mode == 27 { println("{pivot_prefix(s, 5, 0, Int.max-14)}"); return }
+  if mode == 28 { println("{pivot_prefix(s, s.size+1, 0, 0)}"); return }
+  if mode == 29 { println("{pivot_equal(s, 11, 16, 0, Int.max-14)}"); return }
+  if mode == 30 { println("{pivot_equal(s, 11, 16, -1, 0)}"); return }
+  if mode == 31 { println("{pivot_equal(s, 16, 18, 0, 0)}"); return }
+  if mode == 33 { println("{advanced_bound(s, 0)}"); return }
+  if mode == 34 { println("{advanced_offset(s)}"); return }
+  if mode == 35 { println("{advanced_add(s)}"); return }
+  if mode == 36 {
+    println("{zero_prefixes(s, 0, 0)} {zero_prefixes(s, 4294967295, 4294967295)} {zero_prefixes(s, -1, 7)}")
+    println("{trimmed_prefixes(s)} {prefix_reset(s)} {fold_bytes(s)} {fold_saved(s)} {fold_pair(s)} {fold_changed(s, -65536)}")
+    return
+  }
+  if mode == 37 { println("{zero_prefixes(s, Int.max, 0)}"); return }
+  if mode == 38 { println("{zero_prefixes(s, Int.min, 0)}"); return }
+  if mode == 39 { println("{zero_prefixes(s, 0, Int.max)}"); return }
+  if mode == 40 { println("{fold_changed(s, Int.max)}"); return }
   if mode == 7 {
     // Full 0..255 ArgView test via mmap (includes NUL=0 and 0xff!)
     unsafe {
@@ -613,7 +774,7 @@ SEARCH_SIMD_FNS = (
     "first_vowel", "has_whitespace", "skip_whitespace",
     "identifier_q22", "identifier_all", "signed_digits", "ident_find_bad_pos",
     "ident_range", "ident_str_usize", "zero_always_hit", "zero_always_miss",
-    "bigrams_q39", "bigrams_explicit", "bigrams_str",
+    "bigrams_q39", "bigrams_explicit", "bigrams_str", "first_duplicate",
 )
 DECLINED_FNS = ("mixed17_count",)
 
@@ -672,27 +833,48 @@ def oracle(data: bytes) -> str:
     return row1 + "\n" + row2 + "\n"
 
 
-def check_asm(exe: Path, simd: bool):
+def check_asm(exe: Path, optimized: bool, simd: bool):
     asm = run([OBJDUMP, "-d", exe])
     assert asm.returncode == 0, asm
-    for fn in ("pivot_equal", "pivot_greater"):
+
+    def function(fn):
         m = re.search(rf"^[\da-f]+ <\S*{len(fn)}{fn}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm.stdout, re.M | re.S)
         assert m, fn
-        masked = re.search(r"\bmovdqu\s+\(%r10,%rdx,1\),%xmm5", m[1])
-        assert bool(masked) == simd, (fn, simd, m[1])
+        return m[1]
+
+    for fn, mask in (("fold_pair", 1), ("fold_bytes", 3), ("fold_saved", 7), ("fold_changed", 0)):
+        body = function(fn)
+        # The unsigned multiply is shared between full batches and the
+        # tail. The modified seed must retain the checked scalar loop.
+        boundary = re.findall(r"\btest\s+\$0x([137]),%[a-z0-9]+", body)
+        assert boundary == ([str(mask)] if optimized and mask else []), (fn, body)
+        if optimized and mask:
+            assert len(re.findall(r"\bmul\s+", body)) == 1, (fn, body)
+    for fn in ("zero_prefixes", "trimmed_prefixes", "prefix_reset"):
+        body = function(fn)
+        batched = re.search(r"\bshr\s+\$0x20,%rcx", body) and len(re.findall(r"\badc\s+", body)) >= 4
+        assert bool(batched) == (simd and fn != "prefix_reset"), (fn, simd, body)
+    for fn in ("pivot_equal", "pivot_greater", "pivot_prefix"):
+        body = function(fn)
+        masked = re.search(r"\bmovdqu\s+(0x1)?\(%r10,%rdx,1\),%xmm5", body)
+        assert bool(masked) == simd, (fn, simd, body)
         if simd:
-            assert re.search(r"\bpandn?\s+%xmm5,%xmm0", m[1]), m[1]
-            assert re.search(r"\bsub\s+\$0x10,%rdx\n[^\n]*\bja\s+", m[1]), m[1]
+            assert bool(masked[1]) == (fn == "pivot_equal"), body
+            assert re.search(r"\bpandn?\s+%xmm5,%xmm0", body), body
+            assert re.search(r"\bsub\s+\$0x10,%rdx\n[^\n]*\bja\s+", body), body
+            if fn == "pivot_prefix":
+                assert re.search(r"\bcmpq?\s+\$0x10,(?:%rsi|-0x[0-9a-f]+\(%rbp\))", body), body
+            if fn == "pivot_equal":
+                assert re.search(r"\bcmp\s+\$0x10,%rcx\n[^\n]*\bjl\s+", body), body
+                assert re.search(r"\bmovdqu\s+\(%rax,%rcx,1\),%xmm0", body), body
+                assert re.search(r"\bpxor\s+%xmm4,%xmm5", body), body
     for fn in ("relative_equal", "suffix_equal", "prefix_equal", "offset_diff", "suffix_string",
                "relative_two", "suffix_two", "strided", "doubled_equal", "cleaned", "mismatch_position"):
-        m = re.search(rf"^[\da-f]+ <\S*{len(fn)}{fn}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm.stdout, re.M | re.S)
-        assert m, fn
-        probe = re.search(r"\bcmp\s+\(%r(?:di|dx)\),%rax", m[1])
-        assert bool(probe) == (simd and fn not in ("strided", "doubled_equal", "cleaned", "mismatch_position")), (fn, simd, m[1])
+        body = function(fn)
+        probe = re.search(r"\bcmp\s+\(%r(?:di|dx)\),%rax", body)
+        assert bool(probe) == (simd and fn not in ("strided", "doubled_equal", "cleaned", "mismatch_position")), (fn, simd, body)
     for fn in (*COUNT_SIMD_FNS, *SEARCH_SIMD_FNS, *DECLINED_FNS):
-        m = re.search(rf"^[\da-f]+ <\S*{len(fn)}{fn}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm.stdout, re.M | re.S)
-        assert m, fn
-        body = m[1]
+        body = function(fn)
         if fn in COUNT_SIMD_FNS:
             has_sum = "psadbw" in body and "paddq" in body
             has_mask = "pmovmskb" in body and "popcnt" in body and "_SW_byte_cpu" in body
@@ -705,6 +887,8 @@ def check_asm(exe: Path, simd: bool):
                 assert "pcmpeqb" in body, (fn, body)
         elif fn in SEARCH_SIMD_FNS:
             assert ("pmovmskb" in body) == simd, (fn, simd, body)
+            if simd and fn in ("first_duplicate", "bigrams_q39", "bigrams_explicit"):
+                assert re.search(r"\bcmova\s+%rcx,%r\w+", body), (fn, body)
             if simd and fn in ("identifier_q22", "identifier_all", "bigrams_q39", "bigrams_explicit"):
                 assert "pcmpeqb" in body, (fn, body)
         else:
@@ -713,8 +897,7 @@ def check_asm(exe: Path, simd: bool):
     if simd:
         # Confirm q39 / bigrams_explicit elided redundant `cmp $0x1, %r8` and `cmp -0x8(%rbp), %rcx`
         for fn in ("bigrams_q39", "bigrams_explicit"):
-            m = re.search(rf"^[\da-f]+ <\S*{len(fn)}{fn}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm.stdout, re.M | re.S)
-            body = m[1]
+            body = function(fn)
             # The SIMD preheader before `movdqu` must not check `cmp $0x1, %r8` or `cmp -0x8(%rbp), %rcx`
             preheader = body.split("movdqu")[0]
             assert "cmp    $0x1,%r8" not in preheader, (fn, preheader)
@@ -788,6 +971,28 @@ def fn_line(fn: str, needle: str) -> int:
     return hits[0]
 
 
+def prefix_oracle(data):
+    def hits(seq, total, count, invert=False, reset=False):
+        for b in seq:
+            total += b - 97
+            if (total == 0) != invert:
+                count += 1
+                if reset:
+                    total = 1
+        return count if reset else count ^ total
+
+    def fold(v, m, d):
+        for b in data:
+            term = m * v + b
+            v = abs(term) % d * (-1 if term < 0 else 1)
+        return v
+
+    return (f"{hits(data, 0, 0)} {hits(data, 2**32-1, 2**32-1)} {hits(data, -1, 7)}\n"
+            f"{hits(data[1:-1], 1, 0, invert=True)} {hits(data, 0, 0, reset=True)} "
+            f"{fold(65536, 31, 65537)} {fold(1, 7, 101) + len(data)} {fold(0, 1000, 1000003)} "
+            f"{fold(-65536 if data else 0, 31, 65537)}\n").encode()
+
+
 def run_suite(exe: Path, src: Path, runner=None, check_traps=True):
     prefix = [runner, str(exe)] if runner else [str(exe)]
     for k in (0, 1, 7, 8, 9, 16):
@@ -824,6 +1029,11 @@ def run_suite(exe: Path, src: Path, runner=None, check_traps=True):
         p = subprocess.run([*prefix, "0", data], capture_output=True, timeout=10)
         want = oracle(data).encode()
         assert (p.returncode, p.stdout, p.stderr) == (0, want, b""), (data[:24], len(data), p, want)
+    for data in [b"`baab``aab" * 9, b"\xff" * 4097, bytes(range(1, 256)),
+                 *(b"ab`a`bba"[:n] for n in range(9)), *(b"`b" * n for n in (5, 7, 8, 9, 32, 33))]:
+        p = subprocess.run([*prefix, "36", data], capture_output=True, timeout=10)
+        want = prefix_oracle(data)
+        assert (p.returncode, p.stdout, p.stderr) == (0, want, b""), (len(data), p, want)
 
     # Variable lo/hi with ident_range: lo = 0 (digit invalid at 0) vs lo = 1 (digit valid at 1!)
     s_dig = b"5" + b"a" * 40
@@ -854,15 +1064,31 @@ def run_suite(exe: Path, src: Path, runner=None, check_traps=True):
 
     p = subprocess.run([*prefix, "25", b"a" * 16 + b"b"], capture_output=True, timeout=10)
     assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
+    for n in (0, 3, 15, 18, 96):
+        p = subprocess.run([*prefix, "33", b"a" * n], capture_output=True, timeout=10)
+        assert (p.returncode, p.stdout, p.stderr) == (0, f"{n * (n // 3 + 1) // 2}\n".encode(), b""), p
     if not check_traps:
         return
 
-    p = subprocess.run([*prefix, "24", b"a" * 17], capture_output=True, timeout=10)
-    assert p.returncode == 101 and not p.stdout and b"overflow" in p.stderr, p
-    assert f"pivot_equal ({src}:{fn_line('pivot_equal', 'total += 3')})".encode() in p.stderr, p
+    for mode, data, fn, site in (
+        ("37", b"aaabaaaa", "zero_prefixes", "total +="),
+        ("38", b"aaaa`aaa", "zero_prefixes", "total +="),
+        ("39", b"b`aaaaaa", "zero_prefixes", "hits++"),
+        ("40", b"aaaaaaaa", "fold_changed", "v * 31"),
+    ):
+        p = subprocess.run([*prefix, mode, data], capture_output=True, timeout=10)
+        assert p.returncode == 101 and not p.stdout and b"overflow" in p.stderr, p
+        assert f"{fn} ({src}:{fn_line(fn, site)})".encode() in p.stderr, p
+    for mode, fn in (("24", "pivot_equal"), ("27", "pivot_prefix"), ("29", "pivot_equal")):
+        p = subprocess.run([*prefix, mode, b"a" * 17], capture_output=True, timeout=10)
+        assert p.returncode == 101 and not p.stdout and b"overflow" in p.stderr, p
+        assert f"{fn} ({src}:{fn_line(fn, 'total += 3')})".encode() in p.stderr, p
     p = subprocess.run([*prefix, "14", b"a" * 16], capture_output=True, timeout=10)
     assert p.returncode == 101 and not p.stdout and b"overflow" in p.stderr, p
     assert f"suffix_string ({src}:{fn_line('suffix_string', 's.len() - n')})".encode() in p.stderr, p
+    p = subprocess.run([*prefix, "35", b"a"], capture_output=True, timeout=10)
+    assert p.returncode == 101 and not p.stdout and b"overflow" in p.stderr, p
+    assert f"advanced_add ({src}:{fn_line('advanced_add', 'return i + 1')})".encode() in p.stderr, p
 
     # OOB traps: must preserve exact panic and line!
     for args, fn, site in (
@@ -882,6 +1108,14 @@ def run_suite(exe: Path, src: Path, runner=None, check_traps=True):
         (["21", b"a" * 33], "pivot_equal", "s[pivot]"),
         (["22", b"a" * 33], "pivot_equal", "s[j]"),
         (["23", b"a" * 33], "pivot_equal", "s[j]"),
+        (["26", b"a" * 17], "pivot_prefix", "s[pivot]"),
+        (["28", b"a" * 17], "pivot_prefix", "s[j]"),
+        (["30", b"a" * 17], "pivot_equal", "s[pivot]"),
+        (["31", b"a" * 17], "pivot_equal", "s[j]"),
+        (["33", b"a"], "advanced_bound", "s[j]"),
+        (["33", b"a" * 20], "advanced_bound", "s[j]"),
+        (["34", b"a" * 20], "advanced_offset", "s[i-1]"),
+        *([(["32", b"x"], "advanced_bound", "s[j]")] if runner is None else []),
     ):
         p = subprocess.run([*prefix, *args], capture_output=True, timeout=10)
         assert p.returncode == 101 and p.stdout == b"", (fn, p)
@@ -908,7 +1142,8 @@ def main():
         ):
             exe = work / "byteset_simd"
             build(compiler, src, exe, [*flags, "--no-cache"])
-            check_asm(exe, "--strip" in flags and "--no-simd" not in flags)
+            optimized = "--release" in flags
+            check_asm(exe, optimized, optimized and "--no-simd" not in flags)
             run_suite(exe, src)
             print("byteset simd:", " ".join(flags), "passed")
 

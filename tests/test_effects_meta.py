@@ -95,6 +95,353 @@ def check_diag(td, name, src, expect_code, extra_flags=None):
     )
 
 
+def check_comptime_places(td):
+    # Evaluate before the functions are checked, after checking, and at
+    # runtime. A saved borrow can outlive a resize of either the caller's
+    # list or the evaluator's variable table (initially 128 entries).
+    calls = """module ct_calls
+const EARLY: Bool = comptime calls()
+fn first(a: [Int; 2], i: Int) -> Int { a[i] }
+fn borrowed(ref a: [Int; 2], i: Int) -> Int { a[i] }
+fn add(inout x: Int, n: Int) -> Int { x += n; x }
+fn pair(inout x: Int, inout y: Int) -> Int { x++; y += 2; return x + y }
+fn recur(inout x: Int, n: Int) -> Int {
+  if n == 0 { return x }
+  x++
+  recur(inout x, n - 1)
+}
+fn calls() -> Bool {
+  var a = [1, 2]
+  let owned = first(a, if true { a[0] = 3; 0 } else { 1 })
+  let implicit = borrowed(a, if true { a = [5, 6]; 0 } else { 1 })
+  let explicit = borrowed(ref a, if true { a[0] = 7; 0 } else { 1 })
+  let temp = borrowed(if true { a } else { [0, 1] }, if true { a[0] = 9; 0 } else { 1 })
+  if owned != 1 || implicit != 5 || explicit != 7 || temp != 7 { return false }
+  var x = 2
+  let grown = add(inout x, if true {
+    LOCALS
+    x = 4
+    3
+  } else { 2 })
+  if x != 7 || grown != x { return false }
+  let v = pair(inout a[0], inout a[1])
+  if v != 18 || a != [10, 8] { return false }
+  let w = recur(inout a[1], 4)
+  if w != 12 || a != [10, 12] { return false }
+  let u = add(inout a[0], add(inout a[0], 3))
+  u == 26 && a[0] == u
+}
+fn main() {
+  let late = comptime calls()
+  assert EARLY && late && calls()
+}
+""".replace("LOCALS", "\n    ".join(f"let _v{i} = {i}" for i in range(140)))
+    snapshots = """module ct_snapshots
+enum Stamp { pair([Int; 2], Int) }
+fn snapshots() -> Bool {
+  var a = [1, 2]
+  let stamp = Stamp.pair(a, if true { a[0] = 3; 0 } else { 1 })
+  let x = match stamp { .pair(xs, i) { xs[i] } }
+  let y = (if true { a } else { [5, 6] })[if true { a[0] = 4; 0 } else { 1 }]
+  if x != 1 || y != 3 || a[0] != 4 { return false }
+  if a != (if true { a[0] = 5; [4, 2] } else { a }) { return false }
+  let z = match a {
+    _ if (if true { a[0] = 7; false } else { true }) { 0 }
+    saved { saved[0] }
+  }
+  var total = 0
+  for i in (if true { a } else { [1, 2] }) { total += i; a[1] = 10 }
+  if z != 5 || total != 9 || a[1] != 10 { return false }
+  var s = "abc"
+  if !s.starts_with(if true { s = "xyz"; "a" } else { "x" }) { return false }
+  if s.byte_at(if true { s = "abc"; 0usize } else { 1usize }) != 97u8 { return false }
+  var words: List[String] = List.empty()
+  words.push("old")
+  words.push(if true { words = List.empty(); words.push("new"); "tail" } else { "x" })
+  let text = words.join(if true { words[0] = "now"; "-" } else { "_" })
+  text == "now-tail"
+}
+fn main() {
+  let folded = comptime snapshots()
+  assert folded && snapshots()
+}
+"""
+    patterns = """module ct_patterns
+const EARLY: Int = comptime steps()
+const FIRST: Option[U8] = comptime Option.some(128 << 1)
+const LAST: Result[Int, U8] = comptime Result.err(128 << 1)
+enum Step {
+  take(Int)
+  stop
+}
+fn get(i: Int) -> Option[Int] { if i < 3 { Option.some(1) } else { Option.none } }
+fn step(i: Int) -> Result[Int, Int] { if i < 5 { Result.ok(1) } else { Result.err(2) } }
+fn steps() -> Int {
+  var x = 0
+  let i = 10
+  while let false = x != 0 { x++; break }
+  while let .take(i) = if x < 2 { Step.take(1) } else { Step.stop } { x += i }
+  while let i = get(x) { x += i; continue }
+  while let i = step(x) { x += i }
+  while let (i, true) = (1, x < 6) { x += i }
+  if let _ = get(x) { return 0 }
+  if let _ = step(x) { return 0 }
+  x + i
+}
+fn jumps(flag: Bool) -> Int {
+  var v = 0
+  for i in 5 {
+    while let .some(j) = if flag && i == 1 { continue } else { get(4) } { v += j }
+    match i {
+      _ if (if flag && i == 3 { break } else { false }) { return 0 }
+      _ { v += 10 }
+    }
+  }
+  v
+}
+fn main() {
+  let late = comptime steps()
+  let a = comptime jumps(true)
+  let b = comptime jumps(false)
+  assert EARLY == 16 && late == EARLY && steps() == EARLY
+  assert a == 20 && b == 50 && jumps(true) == a && jumps(false) == b
+  if let v = FIRST { assert v == 0 } else { assert false }
+  if let .err(e) = LAST { assert e == 0 } else { assert false }
+}
+"""
+    for name, source in (("ct_calls", calls), ("ct_snapshots", snapshots), ("ct_patterns", patterns)):
+        for flag in ("--release", "--no-opt"):
+            _, _, err = build_and_run(td, name, source, extra_build_flags=[flag, "--verify-codegen"])
+            check(err is None, f"{name} matches runtime under {flag}", err)
+
+    # Invalid selectors trap before later operands. A valid saved selector
+    # is checked again only after all remaining operands have completed.
+    template = """module ct_order
+fn update(inout x: Int, y: Int) -> Int { x += y; x }
+fn read(ref x: Int, y: Int) -> Int { x + y }
+fn clear(inout a: List[Int]) -> Int { a = List.empty(); 0 }
+fn later() -> Int { panic("later") }
+fn main() {
+  let _ = comptime {
+    var a: List[Int] = List.empty()
+    a.push(1)
+    EXPR
+  }
+}
+"""
+    bounds = "comptime list index out of bounds"
+    for name, expr, message in (
+        ("index_first", "a[1] = later()", bounds),
+        ("before_grow", "a[1] += if true { a.push(2); 1 } else { 0 }", bounds),
+        ("nested", "var b = [[1, 2]]; b[1][later()] += later()", "comptime array index out of bounds"),
+        ("ref_first", "read(a[1], later())", bounds),
+        ("inout_first", "update(inout a[1], later())", bounds),
+        ("assign_recheck", "a[0] += clear(inout a)", bounds),
+        ("ref_recheck", "read(a[0], clear(inout a))", bounds),
+        ("inout_recheck", "update(inout a[0], clear(inout a))", bounds),
+        ("rhs_first", "a[0] = if true { a = List.empty(); later() } else { 0 }", "comptime panic reached"),
+        ("overflow", "a[0] += if true { a[0] = Int.max; 1 } else { 0 }", "comptime signed addition overflow"),
+    ):
+        path = os.path.join(td, "ct_order_" + name + ".swt")
+        with open(path, "w") as f:
+            f.write(template.replace("EXPR", expr))
+        r = run_cmd([SWEAT, "check", path, "--no-cache", "--json"])
+        diagnostics = [json.loads(line) for line in r.stderr.splitlines() if line.startswith("{")]
+        errors = [(d["code"], d["message"]) for d in diagnostics if d["severity"] == "error"]
+        check(r.returncode == 1 and errors == [("E1302", message)], "comptime order: " + name, r.stderr[:600])
+
+
+def check_comptime_values(td):
+    aggregates = r"""module ct_aggregates
+use std.rt (to_int)
+enum Label {
+  point(x: Int, y: Int)
+  missing
+}
+const BEFORE: Bool = comptime values()
+const RAW: Bytes = b"\x00\xffA"
+const FOLDED: List[U8] = comptime [0, 255, 65]
+const COPY: Bytes = comptime {
+  var xs = FOLDED
+  xs[0] = RAW[2]
+  xs
+}
+const NO_ROW: Option[[U8; TWO]] = comptime no_row()
+const FAILED: Result[Option[[U8; 1+1]], String] = comptime failed()
+const EMPTY: List[[U8; 2]] = comptime empty_rows()
+const NONE: [[U8; TWO]; 0] = comptime []
+const POINT: Label = comptime label()
+fn size() -> Int { 2 }
+fn no_row() -> Option[[U8; comptime size()]] { Option.none }
+fn failed() -> Result[Option[[U8; TWO]], String] { Result.ok(Option.none) }
+fn empty_rows() -> List[[U8; 1+1]] { List.empty() }
+fn label() -> Label {
+  var n = 0
+  Label.point(y: if true { n++; n } else { 8 }, x: if true { n++; n } else { 9 })
+}
+fn label_value(p: Label) -> Int {
+  match p { .point(x, y) { x*10+y } .missing { 0 } }
+}
+fn values() -> Bool {
+  let TWO = 9
+  let row: [U8; TWO] = [128 << 1; comptime { TWO }]
+  var a = [(row, 1); 2]
+  var xs = List.from(a)
+  a[0].0[1] = 4
+  xs[1].0[0] = 5
+  let ys: List[(U8, Int)] = [(128 << 1, 2); 3]
+  let words: List[String] = ["one", "two"]
+  let opt: Option[Bytes] = Option.some([128 << 1, 1])
+  if let bytes = opt { if bytes[0] != 0 { return false } } else { return false }
+  if TWO != 9 || #row != 2usize || row[0] != 0 || words.join("-") != "one-two" { return false }
+  if a[1].0[0] != 0 || a[0].0[1] != 4 || xs[0].0[1] != 0 || xs[1].0[0] != 5 { return false }
+  let v = label_value(label())
+  var ch = 'd'
+  ch min= 'b'
+  ch max= 'c'
+  ch == 'c' && v == 21 && to_int(ys[0].0) == 0 && ys[2].1 == 2
+}
+fn main() {
+  let after = comptime values()
+  assert BEFORE && after && values()
+  let raw = comptime RAW
+  let copy = comptime COPY
+  assert raw[0] == 0 && raw[1] == 255 && raw[2] == 65
+  assert FOLDED[0] == 0 && copy[0] == 65 && copy[1] == 255
+  let none = comptime no_row()
+  assert none == NO_ROW && #EMPTY == 0usize && #NONE == 0usize
+  let nested = comptime failed()
+  if let opt = nested { assert opt == NO_ROW } else { assert false }
+  if let opt = FAILED { assert opt == NO_ROW } else { assert false }
+  let named = comptime label()
+  assert label_value(named) == 21 && label_value(POINT) == 21
+}
+const TWO: Int = 2
+"""
+    returns = """module ct_returns
+use std.rt (to_int)
+const BEFORE: Int = comptime compute()
+const NESTED: Int = comptime { let a = comptime { return 3 }; a + 4 }
+const NARROW: U8 = comptime { return 500 - 499 }
+fn compute() -> Int {
+  let a = comptime { if true { return 3 } 8 }
+  let b = comptime { return true }
+  if b { a + 4 } else { 0 }
+}
+fn unit(x: Unit) -> Int { 1 }
+fn probe(x: U8) -> Int {
+  let nested = comptime {
+    var y = 5
+    let v = comptime { y++; return 3 }
+    let z = loop { let n = comptime { return 4 }; break n + 1 }
+    let q: U8 = comptime { return 500 - 499 }
+    y + v + z + to_int(q)
+  }
+  let wide = comptime { if false { return 1u16 } return 1u8 }
+  let narrow = comptime { for i in 0u8..0u8 { return i } return 128 << 1 }
+  let query = comptime { let n: @type_of(x) = 128 << 1; if n == 0 { return (1u8, 2) } (3u8, 4) }
+  let bare = comptime { return }
+  let from_arg = comptime { let _ = panic(if true { return 7 } else { "never" }); 0 }
+  assert nested == 15 && wide + 255 == 256 && narrow == 0 && unit(bare) == 1
+  assert to_int(query.0) == 1 && query.1 == 2 && from_arg == 7
+  x as Int
+}
+fn main() {
+  let after = comptime compute()
+  assert BEFORE == 7 && NESTED == 7 && NARROW == 1 && after == 7 && compute() == 7
+  assert probe(3) == 3
+}
+"""
+    choices = """module ct_static_choices
+use std.rt (to_int)
+const EARLY: Int = comptime evaluate()
+type Needed = [U8; EARLY]
+struct Row { small: U8, large: U16 }
+fn never() -> U8 { panic("query operand executed") }
+fn inactive() -> Bool { panic("discarded predicate executed") }
+fn evaluate() -> Int {
+  var sum = 0
+  comptime for key in @field_names(Row) {
+    let v: @field_type(Row, key) = 128 << 1
+    let row = [v; @size_of(@type_of(v))]
+    comptime if @size_of(@type_of(v)) == 1 {
+      assert key == "small" && #row == 1usize && row[0] == 0
+    } else if key == "large" {
+      assert #row == 2usize && row[1] == 256
+    } else if inactive() { missing() }
+    let n = comptime {
+      comptime if key == "small" { if false { return never() } }
+      return 128 << 1
+    }
+    sum += to_int(n)
+    comptime for inner in @field_names(Row) {
+      comptime if inner == key { sum += @size_of(@field_type(Row, key)) }
+    }
+  }
+  let x = 4u16
+  if let x = Option.some(1u8) {
+    comptime if @size_of(@type_of(x)) == 1 { sum++ } else { missing() }
+  }
+  match Option.some(1u8) {
+    .some(x) if (comptime if @size_of(@type_of(x)) == 1 { true } else { missing() }) { sum++ }
+    _ { panic("wrong arm") }
+  }
+  comptime if @size_of(@type_of(x)) == 2 { sum++ } else { missing() }
+  let y: @type_of(never()) = 128 << 1
+  let z = loop {
+    comptime for key in @field_names(Row) {
+      comptime if key == "large" { break 1 }
+    }
+    break 0
+  }
+  sum + to_int(y) + z
+}
+fn main() {
+  let late = comptime evaluate()
+  assert EARLY == 263 && late == EARLY && evaluate() == EARLY
+  assert @len_of(Needed) == EARLY
+}
+"""
+    for name, source in (("ct_aggregates", aggregates), ("ct_returns", returns),
+                         ("ct_static_choices", choices)):
+        for flag in ("--no-opt", "--release"):
+            _, _, err = build_and_run(td, name, source, extra_build_flags=[flag, "--verify-codegen"])
+            check(err is None, f"{name} matches runtime under {flag}", err)
+
+    for name, body in (
+        ("wrong_return", "if false { return true } 1"),
+        ("wrong_fallthrough", "if true { return 1 } false"),
+        ("bare_return", "if false { return } 1"),
+        ("nested_return", "let a = comptime { if false { return false } 1 }; a"),
+        ("nested_break", "loop { let a = comptime { if false { break } 1 }; break a }"),
+        ("inactive", "if true { 3 } else { let q: U8 = false; 1 }"),
+        ("unit_payload", "if true { Option.some(()) } else { Option.some(1u8) }"),
+        ("wrong_length", "let a: [Int; 3] = [1; 2]; #a"),
+    ):
+        check_diag(td, "ct_" + name, "fn main() { let _ = comptime { " + body + " } }\n", "E0601")
+
+    for name, body, reason in (
+        ("huge", "let a = [(); 16777216]; #a", "step limit"),
+        ("nested_budget", "let a = [[1; 2048]; 2048]; #a", "step limit"),
+        ("bad_count", "let a = [1; true]; #a", "invalid array repeat length"),
+        ("nested_range", "let x: U8 = comptime { return 256 }; x", "out of range"),
+        ("narrow_zero", "let a: [U16; 0] = [255u8 + 1u8; 0]; #a", "overflow"),
+        ("narrow_array", "let a = [1u8, 255 + 1, 2u16]; a[1]", "overflow"),
+        ("narrow_cast", "(255u8 + 1u8) as U16", "overflow"),
+        ("lossy_cast", "1u16 as U8", "lossy `as` cast"),
+        ("break_width", "loop { if false { break 1u8 } break 255 + 1 }", "overflow"),
+        ("return_width", "if false { return 1u8 } 255 + 1", "overflow"),
+    ):
+        path = os.path.join(td, "ct_" + name + ".swt")
+        with open(path, "w") as f:
+            f.write("fn main() { let _ = comptime { " + body + " } }\n")
+        r = run_cmd([SWEAT, "check", path, "--no-cache", "--json"])
+        diagnostics = [json.loads(line) for line in r.stderr.splitlines() if line.startswith("{")]
+        errors = [d for d in diagnostics if d["severity"] == "error"]
+        check(r.returncode == 1 and len(errors) == 1 and errors[0]["code"] == "E1302"
+              and reason in errors[0]["message"], "comptime diagnostic: " + name, r.stderr[:600])
+
+
 def check_handler_results(td):
     # `resume` takes the operation result but returns the handle result.
     # Early exits (including bare returns) must agree with the latter.
@@ -1195,6 +1542,9 @@ fn main() {
             for flag in ["--no-opt", "--release"]:
                 _, _, err = build_and_run(td, name, src, extra_build_flags=[flag])
                 check(err is None, f"{name} matches runtime under {flag}", err)
+
+        check_comptime_places(td)
+        check_comptime_values(td)
 
         # 2.1b Advanced comptime (enum + match + while + loop/break + tuples + negative ints + dual compile/runtime comptime fn)
         r, _, err = build_and_run(

@@ -135,6 +135,27 @@ fn compute(first: Int, end: Int) -> Int {{
             "bounds" if bounds else "trap", store if bounds else "return (i * ", None)
 
 
+def skipped_store(name, statement, read="a[i]"):
+    # Skipping b[4] makes i == 5 reachable. The first bad read must
+    # panic at its own site, before the later b[5] store.
+    body = f"""
+fn take(k: Int) -> Int {{ k }}
+@inline(never)
+fn compute(end: Int) -> Int {{
+  var b = [3; 4]
+  let a = [2; 5]
+  var v = 0
+  for i in 1..=end {{
+    {statement}
+    v += {read} // first bad read
+    b[i] = v
+  }}
+  v + b[2]
+}}
+"""
+    return name, prog(name, body, "compute(5)"), "bounds", "first bad read", None
+
+
 def scaled_index(name, index):
     # All three subscripts denote zero. If the offset isn't scaled along
     # with the loop coefficient, the store appears to be at a higher index
@@ -247,10 +268,47 @@ fn run_view() io -> Int {{
     return name, src, "ok", None, f"v={expected}"
 
 
+def previous_byte(name, guard):
+    # The right side reaches i-1 only for i > 0. The second read sits
+    # inside a nested short circuit, and the first iteration must skip both.
+    src = prog(name, f"""
+use std.env (ArgView, arg_view)
+@inline(never)
+fn compute(s: ArgView) -> Int {{
+  var total
+  for i in #s {{
+    if {guard} (s[i - 1] == 97 || s[i - 1] == 98 && s[i] == 99) {{ total += i }}
+  }}
+  total
+}}
+""", "compute_arg()")
+    return name, src, "ok", None, "v=1580"
+
+
+def square_guard(name, body, *, start=3, expected=None, site=None):
+    src = prog(name, f"""
+use std.rt (wrapping_mul)
+fn change(inout x: Int) -> Int {{ x = Int.max; 1 }}
+@inline(never)
+fn compute(x: Int, n: Int) -> Int {{
+  {body}
+  x
+}}
+""", f"compute({start}, {{BIG}})")
+    return name, src, "ok" if expected else "trap", site, expected
+
+
 # Each case: (name, source, kind, site_marker, expected_stdout)
 # "trap" and "bounds" require the specified panic at the line with site_marker.
 # kind "ok":   all modes must exit 0 with expected_stdout.
 CASES = [
+    skipped_store("skip_binary", "v += (if i == 4 { continue } else { 0 }) + 1"),
+    skipped_store("skip_call", "v += take(if i == 4 { continue } else { 0 })"),
+    skipped_store("skip_index", "v += a[if i == 4 { continue } else { 0 }]"),
+    skipped_store("skip_array", "let x = [if i == 4 { continue } else { 0 }, i]; v += x[0]"),
+    skipped_store("skip_inner_bound", "for j in 0..(if i == 4 { continue } else { 1 }) { v += j }"),
+    skipped_store("skip_unary", "v += -(if i == 4 { continue } else { 0 })", "b[i-1]"),
+    skipped_store("skip_step", "for j in 0..1 by (if i == 4 { continue } else { 1 }) { v += j }", "b[i-1]"),
     carried_cell("carry_order", "a[i] = i; total += a[i-1]", 29),
     carried_cell("carry_skipped", "total += a[i-1]; if i != 2 { a[i] = i }", 27),
     carried_cell("carry_skipped_guard", "if i != 2 { a[i] = a[i-1] + 1 }", 2, result="a[4]"),
@@ -264,6 +322,62 @@ CASES = [
     byte_hoist("byte_lazy_eq", "(i >= 1 || (i < 0 && s[k] > 0)) == false", 1),
     byte_hoist("byte_shallow", "i < s[k]", ord("a"), 4),
     byte_hoist("byte_deep", "i < s[k]", ord("a"), 55),
+    previous_byte("previous_ne", "i != 0 &&"),
+    previous_byte("previous_ne_reverse", "0 != i &&"),
+    previous_byte("previous_not_eq", "!(i == 0) &&"),
+    previous_byte("previous_not_eq_reverse", "!(0 == i) &&"),
+    previous_byte("previous_not_ne", "!(i != 0) ||"),
+    previous_byte("previous_or", "0 == i ||"),
+    guarded_index("negative_ne", "if i != 0 { total += a[i - 2] }", start=-1),
+    guarded_index("wrong_ne", "if !(0 != i) { total += a[i - 2] }", start=0),
+    guarded_index("changed_ne", "if !(i == 0) { i = 0; total += a[i - 2] }"),
+    guarded_index("borrowed_ne", "if i != 0 && change(inout i) == 0 { total += a[i - 2] }"),
+    guarded_index("too_far_ne", "if i != 0 { total += a[i - 2] }", start=1),
+    ("or_body", prog("or_body", """
+@inline(never)
+fn compute() -> Int {
+  for i in 0..2 {
+    if i != 0 || i < 2 { return 10 / i }
+  }
+  0
+}
+""", "compute()"), "zero", "10 / i", None),
+    ("nested_or_body", prog("nested_or_body", """
+@inline(never)
+fn compute(n: Int) -> Int {
+  for i in 0..n {
+    if !(0 == i) && i > n || i == 0 { return 10 / i }
+  }
+  0
+}
+""", "compute(5)"), "zero", "10 / i", None),
+    ("defer_after_update", prog("defer_after_update", """
+@inline(never)
+fn compute(n: Int, x: Int) -> Int {
+  if x > 0 {
+    defer { let _ = n / x }
+    x = n / (n + 1)
+  }
+  x
+}
+""", "compute(4, 1)"), "zero", "n / x", None),
+    # Only the body may use the successful guard. This proves the
+    # magnitude of x, not its sign, nor the next loop's x*x.
+    square_guard("square_repeat", "if x*x <= n { return x*x }", start=-3037000499,
+                 expected="v=9223372030926249001"),
+    square_guard("square_reverse", "if n >= x*x { x += 2147483647 }", start=3037000499,
+                 expected="v=5184484146"),
+    square_guard("square_last", "while x*x <= n { x++ }", start=3037000499, site="while x*x"),
+    square_guard("square_negative", "if x*x <= n { return x*x }", start=-3037000500, site="if x*x"),
+    square_guard("square_other", "if x*0 <= n { x++ }", start=BIG, site="x++"),
+    square_guard("square_wrapped", "if wrapping_mul(x,x) <= n { x++ }", start=BIG, site="x++"),
+    square_guard("square_or", "if n > 0 || x*x <= n { x++ }", start=BIG, site="x++"),
+    square_guard("square_reassigned", "if x*x <= n { x = n; x++ }", site="x++"),
+    square_guard("square_inout", "if x*x <= n { let _ = change(inout x); x++ }", site="x++"),
+    square_guard("square_condition", "if x*x > change(inout x) { x++ }", site="x++"),
+    square_guard("square_nested", "if x*x <= n { for i in 0..1 { x = n }; x++ }", site="x++"),
+    square_guard("square_deferred", "if x*x <= n { defer { x++ }\n    x = n }", site="x++"),
+    square_guard("square_after", "if x*x <= n { x = n }\n  x++", site="x++"),
     # --- old failures: proof ignored a mutation -------------------------
     ("range_else_skip", prog("range_else_skip", """
 @inline(never)
@@ -895,6 +1009,9 @@ MODES = [("noopt", ["--no-opt"]), ("release", ["--release", "--strip"]), ("dbg",
 # the pinned compiler; update them only with a deliberate
 # proof-semantics change.
 JO_COUNTS = {
+    "square_repeat": 1,
+    "square_reverse": 1,
+    "square_last": 1,
     "budget_small": 0,
     "budget_large": 75,
     "dup_rem_ok": 0,
@@ -956,6 +1073,8 @@ def run_case(compiler, td, name, src, kind, marker, expected, use_a64=True):
             return False, f"[{label}] build failed rc={b.returncode}: {(b.stderr or b.stdout).strip()[:400]}"
         checks = {"guard_loop": 0, "stable_offset": 0, "guard_large": 1}
         if label == "release":
+            if name.startswith("previous_"):
+                checks[name] = 0
             # Only the first fill needs a checked path. Its successful
             # exit proves 0 <= half <= width < 8 for the second fill.
             checks["split_even"] = 1
@@ -1021,8 +1140,8 @@ def run_case(compiler, td, name, src, kind, marker, expected, use_a64=True):
         detail = "; ".join(f"{k}: exit={v[0]} {v[1]!r}" for k, v in results.items())
         return False, f"exit codes diverge across modes: {detail}"
     rc = next(iter(codes.values()))
-    if kind in ("trap", "bounds"):
-        reason = "integer overflow" if kind == "trap" else "index out of bounds"
+    if kind in ("trap", "bounds", "zero"):
+        reason = {"trap": "integer overflow", "bounds": "index out of bounds", "zero": "division by zero"}[kind]
         if rc != 101:
             detail = "; ".join(f"{k}: exit={v[0]} {v[1]!r}" for k, v in results.items())
             return False, f"expected {reason} panic (exit 101) in all modes: {detail}"

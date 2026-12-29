@@ -59,6 +59,19 @@ pub struct ElfSymList {
   pub cap: USize
 }
 
+impl ElfSymList {
+  pub(pkg) fn text_range(ref self, i: USize) unsafe -> (USize, USize) {
+    assert i < self.len
+    let off = i * SYM_STRIDE
+    (to_usize(load_u64(self.ptr, off + 16usize)), to_usize(load_u64(self.ptr, off + 24usize)))
+  }
+
+  pub(pkg) fn move_text(inout self, i: USize, pc: USize) unsafe {
+    assert i < self.len
+    store_u64(self.ptr, i * SYM_STRIDE + 16usize, to_u64(pc))
+  }
+}
+
 pub fn elf_symlist_new(inout a: Arena, cap: USize) unsafe -> ElfSymList {
   let c = if cap < 16usize {
     16usize
@@ -107,6 +120,17 @@ fn elf_page_up(v: USize, page: USize) -> USize {
   (v + mask) & (0xffffffffffffffffusize ^ mask)
 }
 
+// A split may preserve a function's offset within a cache line, or put
+// cold code right after rodata. Advertise only the alignment the section
+// actually has. Padding here would invalidate resolved code addresses.
+fn split_text_alignment(addr: U64) -> U64 {
+  var alignment = 16u64
+  while (addr & (alignment - 1u64)) != 0u64 {
+    alignment = alignment >> 1u64
+  }
+  alignment
+}
+
 // Keep distinct virtual pages for RX and R. With 16 KiB loads also keep
 // the file pages distinct, so rounding up RX cannot alias read-only data.
 // For the compact Linux layout, pack the file unless that costs a page.
@@ -153,7 +177,7 @@ pub fn elf_seg_vaddr_of(ref layout: PieLayout, code_off: USize) -> USize {
   layout.seg_vaddr[i] + (code_off - layout.seg_src[i])
 }
 
-fn pie_text_offset(phnum: U32, stable_text_mod32: Bool) -> USize {
+pub(pkg) fn pie_text_offset(phnum: U32, stable_text_mod32: Bool) -> USize {
   // x86-64 loop placement needs a stable 16 mod 32 text base even when
   // coalescing a load removes a program header after code generation.
   let start = elf_page_up(64usize + 56usize * to_usize(phnum), 16usize)
@@ -161,8 +185,15 @@ fn pie_text_offset(phnum: U32, stable_text_mod32: Bool) -> USize {
 }
 
 pub fn elf_pie_layout(text_len: USize, rodata_len: USize, bss_size: USize, keep_ro: Bool, stable_text_mod32: Bool, page: USize) -> PieLayout {
-  // Removing the final writable slot must not turn read-only data executable.
-  let separate_ro = rodata_len != 0usize && (bss_size != 0usize || keep_ro || page > 4096usize)
+  // Compact zero-BSS 4 KiB PIEs whose headers + .text fit in <= 4 pages (16 KiB)
+  // with <= 1 page of .rodata fold .rodata into the single RX PT_LOAD (0 RWX,
+  // NX PT_GNU_STACK), avoiding extra execve/exit_mmap VMAs and extra minor faults.
+  let single_off = pie_text_offset(2u32, stable_text_mod32)
+  let fold_compact_ro = (bss_size == 0usize && page == 4096usize &&
+                         single_off + text_len <= 4usize * page && rodata_len <= page)
+  // Removing the final writable slot must not turn read-only data executable
+  // for larger images that benefit from separate demand-paged segments.
+  let separate_ro = rodata_len != 0usize && !fold_compact_ro && (bss_size != 0usize || keep_ro || page > 4096usize)
   var phnum = 2u32 // RX text and NX stack
   if separate_ro { phnum += 1u32 }
   if bss_size != 0usize { phnum += 1u32 }
@@ -265,7 +296,9 @@ fn pack_hot_islands(
    dispatch-target leaf handlers [disp_start .. hot_end) at function boundaries
    into isolated RX PT_LOAD islands separated by 1-page unmapped VA guard gaps
    (preventing Linux vma_merge and do_fault_around from faulting unexecuted
-   handlers), followed by .rodata (PF_R) and .text.cold (PF_R|PF_X). */
+   handlers), followed by .rodata (folded into the final RX load for compact
+   3..4-page zero-BSS PIEs, or a separate PF_R load for larger images) and
+   .text.cold (PF_R|PF_X when needed). */
 pub fn elf_pie_layout_demand(
   text_len: USize,
   rodata_len: USize,
@@ -278,27 +311,51 @@ pub fn elf_pie_layout_demand(
   disp_ends_len: USize,
   page: USize
 ) unsafe -> PieLayout {
-  let base = elf_pie_layout_split(text_len, rodata_len, bss_size, keep_ro, stable_text_mod32, cold_start, page)
-  if !base.separate_ro || bss_size != 0usize || disp_start == 0usize || disp_start >= text_len || disp_ends_len < 4usize {
+  var eff_cold = cold_start
+  if disp_ends_len > 0usize {
+    let last_end = to_usize(load_u32(disp_ends_ptr, (disp_ends_len - 1usize) * 4usize))
+    if last_end > disp_start && last_end < eff_cold {
+      eff_cold = last_end
+    }
+  }
+  let base = elf_pie_layout_split(text_len, rodata_len, bss_size, keep_ro, stable_text_mod32, eff_cold, page)
+  let compact_4p = (!base.separate_ro && bss_size == 0usize && page == 4096usize &&
+                    rodata_len != 0usize && rodata_len <= page && keep_ro)
+  if (!base.separate_ro && !compact_4p) || bss_size != 0usize || disp_start == 0usize || disp_start >= text_len || disp_ends_len < 4usize {
     return base
   }
-  let has_cold = cold_start > disp_start && cold_start < text_len
-  let hot_end = if has_cold { cold_start } else { text_len }
+  let has_cold = eff_cold > disp_start && eff_cold < text_len
+  let hot_end = if has_cold { eff_cold } else { text_len }
   if hot_end - disp_start < page {
     return base
   }
   let base_pages = elf_page_up(base.text_off + text_len, page)
-  if base_pages < 4usize * page {
+  let min_pages: USize = if compact_4p { 3usize * page } else { 4usize * page }
+  if base_pages < min_pages {
     return base
   }
   // Prefer one startup page and one hot island per dispatch when possible.
   let compact = text_len <= 8usize * page
   var use_cold = has_cold
-  let cold_ph = if use_cold { 1usize } else { 0usize }
+  var fold_ro = compact_4p
+  let ro_ph: USize = if fold_ro { 0usize } else { 1usize }
+  let cold_ph: USize = if use_cold { 1usize } else { 0usize }
   // Budget one or two startup pages, accounting for the extra load headers.
   var max_k: USize = if compact { 2usize } else { 4usize }
   var seg0_budget: USize = 2usize * page
-  if compact {
+  if compact_4p {
+    let p4_toff = pie_text_offset(5u32, stable_text_mod32)
+    let p3_toff = pie_text_offset(4u32, stable_text_mod32)
+    if p4_toff + hot_end > 3usize * page && p4_toff + disp_start <= page {
+      seg0_budget = page
+      max_k = 3usize
+    } else if p3_toff + disp_start <= page {
+      seg0_budget = page
+      max_k = 2usize
+    } else {
+      return base
+    }
+  } else if compact {
     let p0_toff = pie_text_offset(to_u32(6usize + cold_ph), stable_text_mod32)
     if p0_toff + disp_start <= page && (hot_end - disp_start) <= 3usize * page + 3usize * (page / 8usize) {
       seg0_budget = page
@@ -316,52 +373,70 @@ pub fn elf_pie_layout_demand(
       }
     }
   }
-  let est_toff = pie_text_offset(to_u32(3usize + max_k + cold_ph), stable_text_mod32)
   var seg_src = [0usize; 9]
   var seg_foff = [0usize; 8]
   var seg_vaddr = [0usize; 8]
-  var n_hot_segs = pack_hot_islands(inout seg_src, disp_start, hot_end, disp_ends_ptr, disp_ends_len,
-                                    est_toff, stable_text_mod32, seg0_budget, max_k, compact, page)
-  if n_hot_segs == 0usize { return base }
-  // If .text.cold fits in the unused tail of the final hot island's last
-  // page without adding a page, fold it in to eliminate an unnecessary PT_LOAD
-  // segment and reduce per-execve VMA/mmap overhead at zero RSS cost.
-  if use_cold {
-    let last_lo = seg_src[n_hot_segs - 1usize]
-    let al_last: USize = if stable_text_mod32 { (est_toff + last_lo) & 31usize } else { 0usize }
-    let hot_last_pages = elf_page_up(al_last + (hot_end - last_lo), page)
-    let merged_last_pages = elf_page_up(al_last + (text_len - last_lo), page)
-    if merged_last_pages == hot_last_pages {
-      use_cold = false
-      seg_src[n_hot_segs] = text_len
-    } else if seg0_budget == page {
-      // Omitting the cold PT_LOAD also frees header space on page zero.
-      // A whole extra function there can move every subsequent boundary.
-      // Try once with the smaller header; keep the original plan unless
-      // *every* hot island, including the cold tail, fits in one page.
-      let smaller = pie_text_offset(to_u32(n_hot_segs + 2usize), stable_text_mod32)
-      if smaller + text_len <= n_hot_segs * page {
-        var cuts = [0usize; 9]
-        let n = pack_hot_islands(inout cuts, disp_start, hot_end, disp_ends_ptr, disp_ends_len,
-                                 smaller, stable_text_mod32, page, n_hot_segs - 1usize, true, page)
-        if n != 0usize {
-          cuts[n] = text_len
-          var fits = true
-          for i in 1usize..n {
-            let pad = if stable_text_mod32 { (smaller + cuts[i]) & 31usize } else { 0usize }
-            if pad + (cuts[i + 1usize] - cuts[i]) > page { fits = false; break }
-          }
-          if fits {
-            use_cold = false
-            seg_src = cuts
-            n_hot_segs = n
+  var n_hot_segs: USize = 0usize
+  // When cold code can fold into the final hot island without adding a page,
+  // pack directly with the smaller no-cold header so Page 0 uses every byte.
+  if use_cold && compact {
+    let smaller = pie_text_offset(to_u32(2usize + max_k + ro_ph), stable_text_mod32)
+    var cuts = [0usize; 9]
+    let n = pack_hot_islands(inout cuts, disp_start, hot_end, disp_ends_ptr, disp_ends_len,
+                             smaller, stable_text_mod32, seg0_budget, max_k, true, page)
+    if n != 0usize {
+      let last_lo = cuts[n - 1usize]
+      let al_last: USize = if stable_text_mod32 { (smaller + last_lo) & 31usize } else { 0usize }
+      let hot_last_pages = elf_page_up(al_last + (hot_end - last_lo), page)
+      let merged_last_pages = elf_page_up(al_last + (text_len - last_lo), page)
+      if merged_last_pages == hot_last_pages {
+        use_cold = false
+        cuts[n] = text_len
+        seg_src = cuts
+        n_hot_segs = n
+      }
+    }
+  }
+  if n_hot_segs == 0usize {
+    let est_toff = pie_text_offset(to_u32(2usize + max_k + ro_ph + cold_ph), stable_text_mod32)
+    n_hot_segs = pack_hot_islands(inout seg_src, disp_start, hot_end, disp_ends_ptr, disp_ends_len,
+                                  est_toff, stable_text_mod32, seg0_budget, max_k, compact, page)
+    if n_hot_segs == 0usize { return base }
+    if use_cold {
+      let last_lo = seg_src[n_hot_segs - 1usize]
+      let al_last: USize = if stable_text_mod32 { (est_toff + last_lo) & 31usize } else { 0usize }
+      let hot_last_pages = elf_page_up(al_last + (hot_end - last_lo), page)
+      let merged_last_pages = elf_page_up(al_last + (text_len - last_lo), page)
+      if merged_last_pages == hot_last_pages {
+        use_cold = false
+        seg_src[n_hot_segs] = text_len
+      } else if seg0_budget == page {
+        let smaller = pie_text_offset(to_u32(n_hot_segs + 1usize + ro_ph), stable_text_mod32)
+        if smaller + text_len <= n_hot_segs * page {
+          var cuts = [0usize; 9]
+          let n = pack_hot_islands(inout cuts, disp_start, hot_end, disp_ends_ptr, disp_ends_len,
+                                   smaller, stable_text_mod32, page, n_hot_segs - 1usize, true, page)
+          if n != 0usize {
+            cuts[n] = text_len
+            var fits = true
+            for i in 1usize..n {
+              let pad = if stable_text_mod32 { (smaller + cuts[i]) & 31usize } else { 0usize }
+              if pad + (cuts[i + 1usize] - cuts[i]) > page { fits = false; break }
+            }
+            if fits {
+              use_cold = false
+              seg_src = cuts
+              n_hot_segs = n
+            }
           }
         }
       }
     }
   }
+  if use_cold { fold_ro = false }
+  let final_ro_ph: USize = if fold_ro { 0usize } else { 1usize }
   let seg_cnt = if use_cold { n_hot_segs + 1usize } else { n_hot_segs }
-  let phnum = to_u32(seg_cnt) + 2u32
+  let phnum = to_u32(seg_cnt + final_ro_ph + 1usize)
   let text_off = pie_text_offset(phnum, stable_text_mod32)
   let seg0_end = seg_src[1]
   if text_off + seg0_end > seg0_budget { return base }
@@ -391,7 +466,11 @@ pub fn elf_pie_layout_demand(
   }
   var ro_off = cur_foff
   var ro_addr = cur_va_end + (ro_off & (page - 1usize))
-  if elf_align_ro(cur_foff, rodata_len, page) {
+  if fold_ro {
+    let last_i = n_hot_segs - 1usize
+    ro_off = cur_foff
+    ro_addr = seg_vaddr[last_i] + (seg_src[n_hot_segs] - seg_src[last_i])
+  } else if elf_align_ro(cur_foff, rodata_len, page) {
     ro_off = elf_page_up(cur_foff, page)
     ro_addr = cur_va_end
   }
@@ -402,12 +481,12 @@ pub fn elf_pie_layout_demand(
     cfoff = ro_off + rodata_len
     if page > 4096usize { cfoff = elf_page_up(cfoff, page) }
     let cva = elf_page_up(ro_addr + rodata_len, page) + (cfoff & (page - 1usize))
-    seg_src[n_hot_segs] = cold_start
+    seg_src[n_hot_segs] = eff_cold
     seg_src[n_hot_segs + 1usize] = text_len
     seg_foff[n_hot_segs] = cfoff
     seg_vaddr[n_hot_segs] = cva
-    csplit = cold_start
-    cdelta = cva - (text_off + cold_start)
+    csplit = eff_cold
+    cdelta = cva - (text_off + eff_cold)
   }
   PieLayout(
     page_size: page,
@@ -416,7 +495,7 @@ pub fn elf_pie_layout_demand(
     ro_delta: ro_addr - text_off,
     bss_delta: 0usize,
     phnum: phnum,
-    separate_ro: true,
+    separate_ro: !fold_ro,
     cold_split: csplit,
     cold_off: cfoff,
     cold_delta: cdelta,
@@ -745,13 +824,14 @@ pub fn elf_write_pie_ex(
     var di: USize = 1usize
     while di < layout.seg_cold_idx {
       let dlen = layout.seg_src[di + 1usize] - layout.seg_src[di]
-      put_shdr(inout a, inout shdrs, sh_disp[di], SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, to_u64(layout.seg_vaddr[di]), to_u64(layout.seg_foff[di]), to_u64(dlen), 0u32, 0u32, 16u64, 0u64)
+      let addr = to_u64(layout.seg_vaddr[di])
+      put_shdr(inout a, inout shdrs, sh_disp[di], SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, addr, to_u64(layout.seg_foff[di]), to_u64(dlen), 0u32, 0u32, split_text_alignment(addr), 0u64)
       di += 1usize
     }
   }
   put_shdr(inout a, inout shdrs, sh_rodata, SHT_PROGBITS, SHF_ALLOC, rodata_vaddr, to_u64(rodata_off), to_u64(rodata.len), 0u32, 0u32, 1u64, 0u64)
   if has_cold {
-    put_shdr(inout a, inout shdrs, sh_cold, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, cold_vaddr, to_u64(layout.cold_off), to_u64(cold_len), 0u32, 0u32, 16u64, 0u64)
+    put_shdr(inout a, inout shdrs, sh_cold, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, cold_vaddr, to_u64(layout.cold_off), to_u64(cold_len), 0u32, 0u32, split_text_alignment(cold_vaddr), 0u64)
   }
   if bss_size > 0usize {
     put_shdr(inout a, inout shdrs, sh_bss, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, bss_vaddr, to_u64(load_filesz), to_u64(bss_size), 0u32, 0u32, 8u64, 0u64)
@@ -798,14 +878,17 @@ pub fn elf_write_pie_ex(
   bbuf_u16_le(inout a, inout eh, shnum)
   bbuf_u16_le(inout a, inout eh, shstrndx)
 
-  let rx_len = if layout.separate_ro { to_u64(text_end) } else { to_u64(load_filesz) }
+  let rx_len = if multi || layout.separate_ro { to_u64(text_end) } else { to_u64(load_filesz) }
   let page = to_u64(layout.page_size)
   put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, 0u64, 0u64, 0u64, rx_len, rx_len, page)
   if multi {
     var di: USize = 1usize
     while di < layout.seg_cold_idx {
-      let dlen = to_u64(layout.seg_src[di + 1usize] - layout.seg_src[di])
-      put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, to_u64(layout.seg_foff[di]), to_u64(layout.seg_vaddr[di]), to_u64(layout.seg_vaddr[di]), dlen, dlen, page)
+      var dlen = layout.seg_src[di + 1usize] - layout.seg_src[di]
+      if !layout.separate_ro && !has_cold && di + 1usize == layout.seg_cold_idx {
+        dlen += rodata.len
+      }
+      put_phdr(inout a, inout eh, PT_LOAD, PF_R | PF_X, to_u64(layout.seg_foff[di]), to_u64(layout.seg_vaddr[di]), to_u64(layout.seg_vaddr[di]), to_u64(dlen), to_u64(dlen), page)
       di += 1usize
     }
   }

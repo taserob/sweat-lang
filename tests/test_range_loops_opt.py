@@ -291,12 +291,13 @@ def run_positive(compiler, work):
     src = work / "pos.swt"
     src.write_text(POSITIVE_SRC)
     outputs = {}
-    modes = [("noopt", ["--no-opt"]), ("release", ["--release", "--strip"]), ("dbg", ["-g"])]
+    modes = [("noopt", ["--no-opt"]), ("release", ["--release", "--strip"]),
+             ("scalar", ["--release", "--strip", "--no-simd"]), ("dbg", ["-g"])]
     for label, flags in modes:
         exe = work / f"pos-{label}"
         subprocess.check_call([str(compiler), "build", str(src), "--no-cache", *flags, "-o", str(exe)])
         outputs[label] = subprocess.check_output([str(exe), *POS_ARGS], text=True, timeout=30)
-    assert outputs["noopt"] == outputs["release"] == outputs["dbg"], outputs
+    assert outputs["noopt"] == outputs["release"] == outputs["scalar"] == outputs["dbg"], outputs
     if QEMU:
         a64_exe = work / "pos-a64"
         subprocess.check_call(
@@ -337,10 +338,15 @@ def run_positive(compiler, work):
     assert not re.search(r"\tinc\s+rax\n\s+[0-9a-f]+:\s+[0-9a-f ]+\tjo\b", a_inv), a_inv
     assert count_mnem(a_inv, "jo") >= 1, a_inv
 
-    # Unconditional adjacent reads: mask the fast endpoint down to an
-    # even length and leave any final unmatched position to the checked tail.
+    # The dot product now consumes whole 16-byte vectors before its checked
+    # scalar tail. Verify the original pair loop separately with SIMD off.
+    dot = asm_fn(compiler, src, "step2_dot")
+    assert count_mnem(dot, "pmaddwd") == 1 and count_mnem(dot, "movdqu") == 1, dot
+    assert re.search(r"\tpmaddwd\b.*?\tjae\b.*?\tmovzx\b.*?\timul\b.*?\tjo\b", dot, re.S), dot
+    scalar = subprocess.check_output(["objdump", "-d", "-Mintel", work / "pos-scalar"], text=True)
     for fn in ("step2_dot", "step2_squared"):
-        a = asm_fn(compiler, src, fn)
+        a = next(block for block in scalar.split("\n\n") if f"{fn}_" in block.partition("\n")[0])
+        assert "pmaddwd" not in a and count_mnem(a, "jae") == 1, (fn, a)
         assert "+0x1]" in a, (fn, a)
         assert "0xfffffffffffffffe" in a, (fn, a)
         assert not re.search(r"\tinc\s+\S+\n\s+[0-9a-f]+:\s+[0-9a-f ]+\tjo\b", a), (fn, a)
@@ -350,8 +356,11 @@ def run_positive(compiler, work):
     # true branch may read i+1, so that access must still have its own
     # guard as well as both checked table indices and a safe +2 step.
     a = asm_fn(compiler, src, "step2_reach")
-    assert "0xfffffffffffffffe" not in a and count_mnem(a, "movzx") == 2, a
-    assert count_mnem(a, "jae") == 3 and a.count(",0x101") >= 2, a
+    assert "0xfffffffffffffffe" not in a and len(re.findall(r"\tmovzx\s+\w+,BYTE PTR \[rdi\+", a)) == 2, a
+    # Each byte is at most 255, so subtracting 48 can fail only by
+    # borrowing. The separate i+1 byte guard still needs a full comparison.
+    assert count_mnem(a, "jae") == 1 and count_mnem(a, "jb") == 2, a
+    assert len(re.findall(r"\tsub\s+eax,0x30\n[^\n]*\tjb\b", a)) == 2, a
     assert re.search(r"\tjne\b.*?\tlea\s+\w+,\[\w+\+0x1\].*?\tcmp\s+\w+,rsi\b.*?\tjae\b.*?\tmovzx\b", a, re.S), a
     assert re.search(r"\tadd\s+\w+,0x2\n\s+[0-9a-f]+:\s+[0-9a-f ]+\tjo\b", a), a
 

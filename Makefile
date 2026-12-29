@@ -252,6 +252,7 @@ test-performance: bootstrap check-dev-tools
 	python3 tests/test_branch_literals.py --compiler ./$(STAGE2)
 	python3 tests/test_records.py --compiler ./$(STAGE2)
 	python3 tests/test_checked_math.py --compiler ./$(STAGE2)
+	python3 tests/test_signed_updates.py --compiler ./$(STAGE2)
 	python3 tests/test_dot_f32.py --compiler ./$(STAGE2)
 	python3 tests/test_ascii_whitespace.py --compiler ./$(STAGE2)
 	python3 tests/test_native_collections.py --compiler ./$(STAGE2)
@@ -283,6 +284,7 @@ test-performance: bootstrap check-dev-tools
 	python3 tests/test_concurrency.py --compiler ./$(STAGE2)
 	python3 tests/test_http_load.py --compiler ./$(STAGE2)
 	python3 tests/test_nested_pool.py --compiler ./$(STAGE2)
+	python3 tests/test_scoped_all.py --compiler ./$(STAGE2)
 	python3 tests/test_pipeline.py --compiler ./$(STAGE2)
 	python3 tests/test_uring.py --compiler ./$(STAGE2)
 	python3 tests/test_io_throughput.py --compiler ./$(STAGE2)
@@ -323,7 +325,7 @@ REGRESSION_TESTS = a64_hfa_abi a64_syscall agent_diag_tools alloc_sites allocati
                    sweat_ui_clipboard sweat_ui_desktop sweat_ui_render thread_stacks tuple_fields ui_accessibility ui_atspi ui_ax_native ui_cache ui_controls ui_inspect ui_layout ui_layout_cache \
                    ui_buttons ui_damage ui_file_dialog ui_frame_cost ui_native_ci ui_native_window ui_platform_a11y ui_router ui_runner ui_semantics ui_settings ui_settings_atspi ui_settings_clipboard ui_terminal ui_text ui_uia_native ui_uia_windows_smoke \
                    ui_shortcuts ui_studio ui_wayland_wire ui_windows ui_windows_ime \
-                   value_syntax verify_and_blame wasm_exports wasm_list_fusion worker_isolation x64_hfa_abi
+                   value_syntax verify_and_blame wasm_exports wasm_list_fusion wasm_perf_opt worker_isolation x64_hfa_abi
 
 .PHONY: test-regressions
 test-regressions: bootstrap sweat-mcp test-sjq
@@ -346,6 +348,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 	python3 tests/test_lang_core.py --compiler ./$(STAGE2)
 	python3 tests/test_short_functions.py --compiler ./$(STAGE2)
 	python3 tests/test_dispatch_declarations.py --compiler ./$(STAGE2)
+	python3 tests/test_streams.py --compiler ./$(STAGE2)
 	python3 tests/test_reductions.py --compiler ./$(STAGE2)
 	python3 tests/test_strided_ranges.py --compiler ./$(STAGE2)
 	python3 tests/test_integer_membership.py --compiler ./$(STAGE2)
@@ -357,6 +360,10 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 	python3 tests/test_entry_abi.py --compiler ./$(STAGE2)
 	python3 tests/test_optimized_views.py --compiler ./$(STAGE2)
 	python3 tests/test_byte_search.py --compiler ./$(STAGE2)
+	python3 tests/test_ordered_bytes.py --compiler ./$(STAGE2)
+	python3 tests/test_byte_products.py --compiler ./$(STAGE2)
+	python3 tests/test_byte_prefixes.py --compiler ./$(STAGE2)
+	python3 tests/test_bounded_tables.py --compiler ./$(STAGE2)
 	python3 tests/test_x64_cpu_dispatch.py --compiler ./$(STAGE2)
 	python3 tests/test_crypto_tls.py --compiler ./$(STAGE2)
 	python3 tests/test_stdlib_sync.py --compiler ./$(STAGE2)
@@ -436,7 +443,7 @@ test: bootstrap browser test-sgrep sweat-ui check-spec test-performance test-reg
 # All preview and installation steps are local. Only install writes outside build/.
 PREFIX ?= $(HOME)/.local
 PREVIEW_ARCH ?= x86_64
-RELEASE_BASE = sweat-1.2.8
+RELEASE_BASE = sweat-1.2.9
 RELEASE = $(RELEASE_BASE)-linux
 RELEASE_FILES = $(RELEASE)-x86_64.tar.gz $(RELEASE)-aarch64.tar.gz
 RELEASE_SUMS = $(RELEASE).sha256

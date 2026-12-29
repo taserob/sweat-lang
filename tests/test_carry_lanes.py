@@ -291,13 +291,30 @@ def check_masks(exe, enabled):
     for name in ("selected", "descending", "latest", "high_seed", "negative_values", "too_wide", "shifted"):
         match = re.search(rf"^[\da-f]+ <\S*{len(name)}{name}_[\da-f]+>:\n(.+?)(?:\n\n|\Z)", asm, re.M | re.S)
         assert match, name
-        body = match[1].replace(" ", "").replace("\t", "")
+        body = match[1].lower().replace(" ", "").replace("\t", "")
         if not enabled or name in ("negative_values", "too_wide", "shifted"):
             assert "pmaxsw" not in body, (name, body)
             continue
-        assert body.count("packssdw") == 3 and body.count("pmaxsw") == 4, (name, body)
+        assert body.count("pmaxsw") == 5, (name, body)
+        if name == "latest":
+            # The negative seed is outside the narrow storage proof. Pack
+            # the original Int cells only after the guarded vector loads.
+            assert body.count("packssdw") == 5 and "*8]" in body, body
+        else:
+            # Both vector widths and the scalar tail must use the same
+            # two-byte physical stride, including a zero-extending load.
+            assert "packssdw" not in body, body
+            m = re.search(r"movdquxmm0,xmmwordptr\[(\w+)\+\w+\*2\]", body)
+            assert m, body
+            base = re.escape(m.group(1))
+            assert re.search(rf"movqxmm0,qwordptr\[{base}\+\w+\*2\]", body), body
+            assert re.search(rf"movzx\w+,wordptr\[{base}\+\w+\*2\]", body), body
+            assert re.search(rf"movwordptr\[{base}\+\w+\*2\],\w+", body), body
         assert "cmprdx,rsi" in body and "subrdx,0x7" in body, body
-        assert "punpcklbw" in body and "psubw" in body and "psrldq" in body, body
+        assert body.count("movqxmm4,qwordptr[rdi+") == 1, body
+        assert "moveax,dwordptr[rdi+" in body and "movdxmm4,eax" in body, body
+        assert "pslldqxmm0,0x8" in body and "pshuflwxmm0,xmm7,0xb1" in body, body
+        assert body.count("punpcklbw") == body.count("psubw") == 2, body
         greater = name in ("descending", "high_seed")
         assert ("pcmpgtwxmm4,xmm5" if greater else "pcmpgtwxmm1,xmm4") in body, body
         assert "0x4e" in body and "0xb1" in body and "0xffff" in body, body
@@ -340,6 +357,8 @@ def main():
             if "--strip" in flags and not arm:
                 assert not (declined & applied.keys()), applied
                 assert {"selected", "predicate", "live"} <= applied.keys(), applied
+                for name in ("selected", "descending", "latest", "high_seed"):
+                    assert applied[name] == ("signed_extreme" if "--no-simd" in flags else "masked_max"), applied
                 merges = merge_conditions(exe)
                 for name, ty, maximum, _ in shapes():
                     assert applied[name] == ("unsigned_extreme" if ty == "USize" else "signed_extreme"), applied
@@ -364,8 +383,11 @@ def main():
                 assert (p.stdout, p.stderr) == baseline.setdefault(mode, (p.stdout, p.stderr)), (flags, p)
             cases = [bytes(1 + (i * 117 + i // 7) % 255 for i in range(n))
                      for n in (*range(19), 31, 32, 33, 63, 128, 257)]
-            # Each lane is the sole qualifying index once, then none qualify.
-            cases.extend(b"\xff" * i + b"\x01" + b"\xff" * (15-i) + b"\x80" for i in range(16))
+            # Include a lone hit in each half-block lane. With no hit, the
+            # zero padding compares below the pivot but must not beat -9.
+            for n in (12, 13, 14, 15, 16, 20):
+                cases.extend(b"\xff" * i + b"\x01" + b"\xff" * (n - i - 1) + b"\x80" for i in range(n))
+                cases.append(b"\xff" * n + b"\x80")
             cases.append(b"x" * 65)
             for data in cases:
                 p = subprocess.run([*cmd, data], capture_output=True, timeout=15)

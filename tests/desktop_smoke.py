@@ -18,6 +18,7 @@ from test_static_reflection import PROGRAM as REFLECTION
 from test_generated_inputs import ASSET, CARD, DDL, QUERY, MAIN
 from test_agent_workflows import SOURCE as QUERY_SOURCE
 from test_dot_f32 import SOURCE as DOT_SOURCE, expected_lines
+from test_frame_lifetime import DEFER_CASES
 from test_operator_chains import sum_program
 from test_relay_transport import exercise as exercise_ws
 
@@ -163,6 +164,12 @@ def check(root):
     run(compiler, "run", "fixed_stack.swt", "--release", "--human")
     Path("chains.swt").write_text(sum_program(128))
     run(compiler, "run", "chains.swt", "--human")
+    for name, source, expected in DEFER_CASES:
+        path = Path(name + ".swt")
+        path.write_bytes(source.encode())
+        for mode in ("--release", "--no-opt"):
+            out = run(compiler, "run", path, mode, "--no-cache", "--verify-codegen", "--human", binary=True)
+            assert out == expected.encode(), (name, mode, out)
     assert run(compiler, "run", root / "tests/concurrency/pqc_startup.swt", "--release", "--human") == "stress ok"
     relay = Path("relay-transport" + ext).resolve()
     run(compiler, "build", root / "tests/fixtures/relay_transport.swt", "--release", "--human", "-o", relay)

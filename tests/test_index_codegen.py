@@ -1085,7 +1085,7 @@ CASES = [
 DESCENDING = """module descending
 use std.env (ArgView, arg_view)
 use std.io (println)
-use std.rt (addr_of, store_u64, to_int, to_usize)
+use std.rt (addr_of, store_u64, to_i16, to_i32, to_int, to_u8, to_u16, to_usize)
 
 @inline(never)
 fn backward(start: Int) -> Int {
@@ -1136,6 +1136,63 @@ fn insert(s: ArgView) -> Int {
   }
   var v = 0
   for i in 0..s.size { v += (i + 1) * a[i] }
+  v
+}
+// A copy of i inherits its upper bound. Each decrement needs its own
+// positive guard before j may be treated as a nonnegative array index.
+@inline(never)
+fn copied(mode: Int) -> Int {
+  var cells = [2, 3, 5, 7]
+  var v = 0
+  if mode == 0 {
+    for i in 0..4 {
+      var j = i
+      while 0 != j && cells[j] > 0 { j = j - 1; v += cells[j] }
+    }
+  } else if mode == 1 {
+    for i in 0..2 {
+      var j = i
+      while j != 0 && cells[j] > 0 {
+        j--
+        j--
+        v += cells[j] // double decrement
+      }
+    }
+  } else if mode == 2 {
+    for i in 0..2 {
+      var j = i
+      while j > 0 {
+        for _ in 0..2 { j -= 1 }
+        v += cells[j] // repeated step
+      }
+    }
+  } else if mode == 3 {
+    for i in 0..2 {
+      var j = i
+      while j >= 1 {
+        while j > 0 { j-- }
+        j = j - 1
+        v += cells[j] // stale outer guard
+      }
+    }
+  } else if mode == 4 {
+    let missing: Option[Bool] = Option.none
+    for i in 0..2 {
+      var j = i
+      while j > 0 && (missing else { j = -1; true }) {
+        v += cells[j] // fallback changed j
+      }
+    }
+  } else if mode == 5 {
+    for i in 0..2 {
+      var j = i
+      while 0 < j {
+        j--
+        if mode == 5 { j-- }
+        cells[j] = 9 // conditional decrement
+      }
+    }
+  }
   v
 }
 @inline(never)
@@ -1290,6 +1347,39 @@ fn split_unsigned(s: ArgView, left: USize) -> Int {
   }
   v
 }
+// A mask or a checked index bounds the input to a cast. Sign extension
+// can turn that value into a negative index, including through aliases.
+@inline(never)
+fn signed_mask(x: Int) -> Int {
+  var t = [0u8; 32769]
+  t[0] = 11u8
+  let i = to_int(to_i16(x & 32768))
+  to_int(t[i]) // signed read
+}
+@inline(never)
+fn signed_alias(x: Int) -> Int {
+  var t = [0u8; 32769]
+  let masked = 32768 & x
+  let narrow = to_i16(to_u16(masked))
+  let i = to_usize(to_i32(narrow))
+  t[i] = 17u8 // signed write
+  to_int(t[0])
+}
+@inline(never)
+fn unsigned_mask(x: Int) -> Int {
+  var t = [0u8; 32769]
+  t[0] = 13u8
+  t[32768] = 19u8
+  let i = to_int(to_u16(x & 32768))
+  let j = to_int(to_i16(to_u8(x & 255)))
+  to_int(t[i]) + to_int(t[j])
+}
+@inline(never)
+fn signed_word(x: Int) -> Int {
+  let t = [3, 5]
+  let i = to_int(to_i32(x & 2147483649))
+  t[i] // signed word read
+}
 fn main() io {
   let mode = (arg_view(1usize) else { return }).parse_int().unwrap_or(-1)
   let n = (arg_view(2usize) else { return }).parse_int().unwrap_or(0)
@@ -1310,6 +1400,11 @@ fn main() io {
     18 { triangular_bytes(s) }
     19 { split_bytes(s, n) }
     20 { split_unsigned(s, to_usize(n)) }
+    21 { copied(n) }
+    22 { signed_mask(n) }
+    23 { signed_alias(n) }
+    24 { unsigned_mask(n) }
+    25 { signed_word(n) }
     _ { changed(mode, n) }
   }
   println("{v}")
@@ -1347,7 +1442,7 @@ def test_descending(compiler, src, exe, builds):
             check(0, j, want)
         for j in (0, 1, 2, 5):
             check(1, j, max(0, j - 1) * 3)
-        trap(0, 5, "backward", "while 0 < j")
+        trap(0, 5, "backward", "while 0 < j && a[")
         trap(1, 6, "shifted", "while j >= 2usize")
         for s in (b"", b"x", b"cab", b"\x80\xff\x01\x81", b"ABCDEFGHIJKLMNOP"):
             table = [0] * 16
@@ -1394,6 +1489,20 @@ def test_descending(compiler, src, exe, builds):
             check(19, len(data) + 1, 0, data)
         trap(19, -(1 << 63), "split_bytes", "right = s.size - left", b"xy", "integer overflow")
         trap(20, 3, "split_unsigned", "right = s.len() - left", b"xy", "integer overflow")
+        check(21, 0, 17)
+        for mode, site in enumerate(("double decrement", "repeated step", "stale outer guard",
+                                     "fallback changed j", "conditional decrement"), 1):
+            trap(21, mode, "copied", site)
+        check(22, 32767, 11)
+        check(23, 0, 17)
+        check(24, 0, 26)
+        check(24, 32768, 32)
+        check(24, -1, 19)
+        check(25, 1, 5)
+        for x in (32768, -1):
+            trap(22, x, "signed_mask", "// signed read")
+            trap(23, x, "signed_alias", "// signed write")
+        trap(25, 1 << 31, "signed_word", "// signed word read")
         if flags == ["--release", "--strip"]:
             from test_stack_depth import x64_instructions
             ops = x64_instructions(exe, "backward")

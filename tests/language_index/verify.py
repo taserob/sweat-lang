@@ -45,12 +45,12 @@ import time
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ADAPTER_PATH = HERE / "sweat.py"
-EDITION = 16
-EXPECTED_BYTES = 6340
-EXPECTED_SHA256 = "fefa27da8c9a34e462b281cbf1c0331f1562b1fdb55127b8ec2e929a77872937"
-BASELINE_SHA256 = "e5ec912d9fc466becec44a352af43e1ae10869031eee55cc34e17f9e5ec1f7e2"
-BASELINE_BINARY = "ed4afc5f6a8dd3a4fba5aef1dfb70186ae4784a156c1955b2779c6933ffd3847"
-# Cross-checked with the published Sweat 1.2.7 executable as well as a
+EDITION = 17
+EXPECTED_BYTES = 4491
+EXPECTED_SHA256 = "62e7f232a63d1fc3c71d35040ed4fd2ae6db2c0e10b5ac2653d0df70bfb5dba0"
+BASELINE_SHA256 = "fefa27da8c9a34e462b281cbf1c0331f1562b1fdb55127b8ec2e929a77872937"
+BASELINE_BINARY = "fd52bdb70a7f0531cd4ff061da14dfec72eef1f8ae466f6926a3683e9c6c9410"
+# Cross-checked with the published Sweat 1.2.8 executable as well as a
 # recompilation. A compiler regression could otherwise affect both builds.
 EDGE_SHA256 = "626c2df1e0618e26295aa97903488c4816732b80478deff7c6ce043718208afe"
 # emit.body reads the first 48 trees from field/programs/*/main.c.
@@ -62,11 +62,11 @@ UPSTREAM = {
     "cases.py": "f50200fe0d8c241ae38ef1dc726022cdfe6d75ce168bbcdcd7383103139dda46",
     "programs.py": "7c61e226e1259877575b1133b7e3045bc755e282d66497ee5d8080d1250330c0",
     "emit.py": "523ad60e6d3c7e8d93f735fb0790fc0341a2939d7309c2e331c894a914fe58f1",
-    "run.py": "f1902bc36d648e7b0c27ec5210d29238787e7e82f3b60d65c87b3b34628e09d6",
-    "correctness.py": "1869017daa2df88e70d392dc8b5dc39b1add45d2c9876d658865e03b5ecdce7b",
-    "catalogue/__init__.py": "2b04d502dec7bfe40cb4fdb9dceedeeed964940798ed6dfbfb74aaa24286d7fb",
+    "run.py": "fccbf6a959f59b40ed00e41165dd25b69862fa6d729e9347bd33b2a6c35aec09",
+    "correctness.py": "6a56b6de06a08cccf75c22bf27163e36b0629715c6bc35c70db9a883ffec5276",
+    "catalogue/__init__.py": "97207f6d9f1db2abab0e9ba155cf014fab1b4fcd671d3b43376fe408e196fb5d",
     "catalogue/check.py": "ec58dbd5e166b5e433a1dbd3be701cfc5c44c7c703b94059db7f2ab36f6b7acc",
-    "catalogue/sweat.py": "b01213d3bbf061ed6fd656867f4f8874cfc6fbd674948766eab434667994cb63",
+    "catalogue/sweat.py": "70cad82f143805f4c3801f0fe844a8cc136d4fac4b65ea359d664718c3c8d7de",
 }
 # Each digest covers task order, actual input strings and exact expected output.
 BATCHES = (
@@ -276,7 +276,8 @@ def parse_reference(text):
     kernels, frames = {}, {}
     signatures = {"dispatch run_num(selector, n) -> v {": "run_num",
                   "dispatch run_txt(selector, s: ArgView) -> v {": "run_txt"}
-    owner = group = None
+    owner = group_keys = None
+    group_pos = 0
     seen = []
     for lineno, line in enumerate(lines[4:], 5):
         if owner is None:
@@ -290,16 +291,16 @@ def parse_reference(text):
             seen.append(owner)
             started = fallback = False
             continue
-        if group is not None:
+        if group_keys is not None:
             if line == "  }":
-                if group != end + 1:
+                if group_pos != len(group_keys):
                     fail(f"short arm range at {lineno}")
-                group = None
+                group_keys = None
                 continue
-            if not re.fullmatch(r"    \S.*", line) or group > end:
+            if not re.fullmatch(r"    \S.*", line) or group_pos >= len(group_keys):
                 fail(f"invalid ranged arm at {lineno}")
-            key, arm = group, line[4:]
-            group += 1
+            key, arm = group_keys[group_pos], line[4:]
+            group_pos += 1
         elif fallback:
             if line != "}":
                 fail(f"expected dispatch end at {lineno}")
@@ -307,15 +308,27 @@ def parse_reference(text):
             continue
         elif not started and re.fullmatch(r"  digits of [a-zA-Z_]\w*", line):
             continue
-        elif not started and line.startswith(("  var ", "  each ", "  view ", "  span ")):
+        elif not started and line.startswith(("  var ", "  each ", "  stream ", "  view ", "  span ")):
             continue
         elif line == "  _ 0":
             fallback = True
             continue
-        elif match := re.fullmatch(r"  (\d+)\.\.=(\d+) \{", line):
-            group, end = map(int, match.groups())
-            if group >= end or end >= OFFICIAL_TASKS:
+        elif match := re.fullmatch(r"  (\d+(?:\.\.=\d+)?(?:, \d+(?:\.\.=\d+)?)*) \{", line):
+            parsed = []
+            for part in match[1].split(", "):
+                if "..=" in part:
+                    lo, hi = map(int, part.split("..="))
+                    if lo >= hi or hi >= OFFICIAL_TASKS:
+                        fail(f"invalid arm range at {lineno}")
+                    parsed.extend(range(lo, hi + 1))
+                else:
+                    val = int(part)
+                    if val >= OFFICIAL_TASKS:
+                        fail(f"invalid arm range at {lineno}")
+                    parsed.append(val)
+            if len(parsed) < 2 or any(a >= b for a, b in zip(parsed, parsed[1:])):
                 fail(f"invalid arm range at {lineno}")
+            group_keys, group_pos = parsed, 0
             started = True
             continue
         elif match := re.fullmatch(r"  (\d+) \S.*", line):
@@ -328,7 +341,7 @@ def parse_reference(text):
             fail(f"invalid or duplicate {owner} key {key} at {lineno}")
         kernels[key] = arm
         frames[owner.encode(), lineno] = f"q{key}".encode()
-    if owner or seen != list(signatures.values()) or set(kernels) != set(range(OFFICIAL_TASKS)):
+    if owner or group_keys is not None or seen != list(signatures.values()) or set(kernels) != set(range(OFFICIAL_TASKS)):
         fail(f"incomplete dispatch: {len(kernels)} kernels")
     return header, kernels, (marker + driver).rstrip("\n"), frames
 
@@ -445,72 +458,95 @@ def verify_interface_and_source(adapter, archive, compiler):
             fail(f"forbidden token in emitted source: {token}")
 
     kernel_texts = list(kernels.values())
+    num_kernels = [kernels[t] for t in TASKS if t in NUMERIC]
+    txt_kernels = [kernels[t] for t in TASKS if t not in NUMERIC]
     for name, number in re.findall(r"^const (MOD\d*): Int = (\d+)$", source, re.MULTILINE):
         uses = sum(bool(re.search(rf"(?:%=?|\bmod ){name}\b", k)) for k in kernel_texts)
         if uses < 3 or int(number) > (1 << 63) - 1:
             fail(f"invalid shared modulus {name}={number} in {uses} arms")
-    # Expand checked places independently for the table-use counts. The
-    # scored strings above always remain the original complete arm lines.
-    places = dict(re.findall(r"^  view (\w+) = (table\[\w+\])$", source, re.MULTILINE))
-    expanded = [re.sub(r"\b\w+\b", lambda m: places.get(m[0], m[0]), k) for k in kernel_texts]
-    for kind, alias in re.findall(r"^  (view|span) (\w+) = ", source, re.MULTILINE):
-        mentions = sum(bool(re.search(rf"\b{alias}\b", k)) for k in (kernel_texts if alias in places else expanded))
-        if mentions < 3:
-            fail(f"{kind} {alias} used by only {mentions} kernels")
+    # Audit every dispatch's view, span, and mapped stream transform against
+    # THAT dispatch's own kernels (expanding dependent views like within -> sq <= n).
+    sec_num, sec_txt = source.split("dispatch run_txt(selector, s: ArgView) -> v {")
+    sec_txt = sec_txt.split("fn main()")[0]
+    table_aliases = {}
+    for section, own_kernels in ((sec_num, num_kernels), (sec_txt, txt_kernels)):
+        dep_views = dict(re.findall(r"^  view (\w+) = (.+)$", section, re.MULTILINE))
+        for k_v, v_v in dep_views.items():
+            if v_v.startswith("table["):
+                table_aliases[k_v] = v_v
+        for slots_s, expr_s in re.findall(r"^  stream \[([^\]]+)\] = (table\[[^\]]+\]|s - \d+)$",
+                                          section, re.MULTILINE):
+            names = [s.strip() for s in slots_s.split(",") if s.strip() != "_"]
+            uses = sum(any(re.search(rf"\b{n}\b", k) for n in names) for k in own_kernels)
+            if uses < 3:
+                fail(f"mapped stream [{slots_s}] = {expr_s} used by only {uses} kernels")
+            if expr_s.startswith("table["):
+                for n in names:
+                    table_aliases[n] = expr_s
+        expanded_own = [re.sub(r"\b\w+\b", lambda m: dep_views.get(m[0], m[0]), k) for k in own_kernels]
+        for kind, alias in re.findall(r"^  (view|span) (\w+) = ", section, re.MULTILINE):
+            mentions = sum(bool(re.search(rf"\b{alias}\b", k) or re.search(rf"\b{alias}\b", ek))
+                           for k, ek in zip(own_kernels, expanded_own))
+            if mentions < 3:
+                fail(f"{kind} {alias} used by only {mentions} kernels")
+    expanded = [re.sub(r"\b\w+\b", lambda m: table_aliases.get(m[0], m[0]), k) for k in kernel_texts]
     for kernel in kernel_texts:
         if re.search(r"\b(?:vn|vs|vtable|vlength)\b", kernel):
             fail(f"legacy v-prefixed token in kernel: {kernel[:80]}")
     counts = {
         "for": sum(len(re.findall(r"\bfor\b", k)) for k in kernel_texts),
         "while": sum(len(re.findall(r"\bwhile\b", k)) for k in kernel_texts),
-        "counter loops": sum(len(re.findall(r"\bwhile(?:[:{]| (?:\w+=(?!=)|\d+\.\.))", k))
-                             for k in kernel_texts),
-        "find": sum(k.count("find") for k in kernel_texts),
-        "chain": sum(k.count("chain") for k in kernel_texts),
-        "steps": sum(len(re.findall(r"\bsteps(?:\(-?\d+\))?(?: (?:\w+|\.\.))? while\b", k)) for k in kernel_texts),
+        "find": sum(len(re.findall(r"\bfind\b", k)) for k in kernel_texts),
+        "chain": sum(len(re.findall(r"\bchain\b", k)) for k in kernel_texts),
+        "steps": sum(len(re.findall(r"\bsteps\b", k)) for k in kernel_texts),
         "projected hits": sum("find" in k and " -> " in k for k in kernel_texts),
-        "descending searches": sum(" down " in k for k in kernel_texts),
         "window positions": sum(len(re.findall(r"\bat (?:\d+:|\w+=)", k)) for k in kernel_texts),
         "scaled products": sum("product " in k and (" over " in k or " mod " in k) for k in kernel_texts),
         "scaled sums": sum("sum " in k and (" over " in k or " mod " in k) for k in kernel_texts),
-        "packed scans": sum(bool(re.search(r"\bpack \d+ mod ", k)) for k in kernel_texts),
-        "bisect": sum(len(re.findall(r"\bbisect (?:last )?\w+=", k)) for k in kernel_texts),
-        "digit clauses": sum(len(re.findall(r"\b(?:for|sum|pack) (?:bits|digits|quotients)\b", k))
+        "packed scans": sum(bool(re.search(r"\bpack(?:\.\w+)? \d+ mod ", k)) for k in kernel_texts),
+        "bisect": sum(len(re.findall(r"\bbisect\b", k)) for k in kernel_texts),
+        "digit clauses": sum(len(re.findall(r"\b(?:for|sum|pack|count) (?:bits|digits|quotients|primes|ratio)\b", k))
                              for k in kernel_texts),
-        "division counts": sum(len(re.findall(r"\bsteps(?:\(-?\d+\))?(?: exact)? divisions\(", k))
+        "division counts": sum(len(re.findall(r"\bsteps(?:\(-?\d+\)| \d+)?(?: exact)? divisions(?:\(\d+\)| \d+)", k))
                                for k in kernel_texts),
         "digit defaults": source.count("  digits of "),
-        "squares": sum(k.count(".square") for k in kernel_texts),
-        "method reductions": sum(len(re.findall(r"\b(?:sum|product|max|min)\.(?:square|abs)\b", k))
+        "method reductions": sum(len(re.findall(r"\b(?:sum|product|max|min|pack)\.(?:square|abs|zigzag)\b", k))
                                  for k in kernel_texts),
-        "relative pairs": sum(len(re.findall(r"\b(?:before|after):", k)) for k in kernel_texts),
+        "relative pairs": sum(len(re.findall(r"\b(?:before|after|suffix|prefix|wrap)\b", k)) for k in kernel_texts),
+        "stream scans": sum(len(re.findall(r"\b(?:sums|balance|rolling|diff|peaks|mins|runs|skip|toggle)\b", k))
+                            for k in kernel_texts),
         "exclusive prefixes": sum(" exclusive sum" in k for k in kernel_texts),
         "arg extrema": sum(len(re.findall(r"\barg(?:min|max)\b", k)) for k in kernel_texts),
         "numeric predicates": sum(len(re.findall(r"\bflag ", k)) for k in kernel_texts),
         "divisibility tests": sum(k.count(" divides ") for k in kernel_texts),
-        "exact updates": sum(k.count(" exactly") for k in kernel_texts),
+        "dp and folds": sum(len(re.findall(r"\b(?:memo|grid|fold)\b", k)) for k in kernel_texts),
+        "table helpers": sum(len(re.findall(r"\b(?:fill|replace|insert|ends)\b", k)) for k in kernel_texts),
+        "fit clauses": sum(len(re.findall(r"\bfit\b", k)) for k in kernel_texts),
+        "every clauses": sum(len(re.findall(r"\bevery\b", k)) for k in kernel_texts),
+        "when guards": sum(len(re.findall(r"\bwhen\b", k)) for k in kernel_texts),
+        "power ops": sum(len(re.findall(r"\bpower\b", k)) for k in kernel_texts),
         "views": source.count("  view "),
-        "windows": source.count("  each "),
+        "windows": source.count("  stream "),
+        "mapped windows": len(re.findall(r"^  stream \[[^\]]+\] = (?:table\[|s - )", source, re.MULTILINE)),
         "spans": source.count("  span "),
         "zero locals": sum(k.count("var ") for k in kernel_texts),
-        "shared tables": source.count("var table[257]"),
-        "arms with table": sum("table[" in k for k in expanded),
+        "shared tables": source.count("table[257]"),
+        "arms with table": sum(("table[" in ek or any(w in k for w in ("memo", "grid", "fill", "insert")))
+                               for k, ek in zip(kernel_texts, expanded)),
         "else if": sum(k.count("else if") for k in kernel_texts),
         "postfix updates": sum(len(re.findall(r"(?:\+\+|--)", k)) for k in kernel_texts),
-        "table updates": sum(len(re.findall(r"table\[[^]]*\]\+\+", k)) for k in expanded),
-        "remainder assignments": sum(k.count("%=") for k in kernel_texts),
     }
     expected_counts = {
-        "for": 39, "while": 19, "find": 5, "chain": 3, "views": 11, "spans": 3, "squares": 4,
-        "method reductions": 4, "relative pairs": 3, "exclusive prefixes": 1, "arg extrema": 1,
-        "numeric predicates": 5, "divisibility tests": 4, "exact updates": 2,
-        "scaled products": 3, "scaled sums": 1, "packed scans": 2,
-        "projected hits": 1, "descending searches": 1, "window positions": 3,
-        "windows": 3,
-        "digit clauses": 5, "division counts": 2, "digit defaults": 1,
-        "counter loops": 5, "zero locals": 15, "steps": 3, "bisect": 2,
-        "shared tables": 2, "arms with table": 12, "else if": 1,
-        "postfix updates": 31, "table updates": 4, "remainder assignments": 9,
+        "for": 9, "while": 5, "find": 8, "chain": 3, "steps": 6,
+        "projected hits": 1, "window positions": 1, "scaled products": 3, "scaled sums": 3,
+        "packed scans": 4, "bisect": 2, "digit clauses": 7, "division counts": 2,
+        "digit defaults": 1, "method reductions": 6, "relative pairs": 8,
+        "stream scans": 24, "exclusive prefixes": 2, "arg extrema": 2,
+        "numeric predicates": 6, "divisibility tests": 3, "dp and folds": 10,
+        "table helpers": 4, "fit clauses": 4, "every clauses": 2, "when guards": 3,
+        "power ops": 1, "views": 7, "windows": 6, "mapped windows": 3, "spans": 3,
+        "zero locals": 2, "shared tables": 2, "arms with table": 12, "else if": 0,
+        "postfix updates": 8,
     }
     if counts != expected_counts:
         fail(f"structural counts {counts}, expected {expected_counts}")
@@ -608,20 +644,122 @@ def build_baseline(compiler, work, env):
     binary = work / "baseline-suite"
     shutil.copy2(folder / "suite", binary)
     check_native_suite(binary)
+    baseline_text = source.read_text()
+    baseline_frames = (parse_reference(baseline_text)[3]
+                       if "dispatch run_num(selector, n) -> v {" in baseline_text else None)
     print(f"baseline build: {binary} ({binary.stat().st_size} bytes)", flush=True)
-    return binary, folder
+    return binary, folder, baseline_frames
 
 
 def verify_generic_probes(adapter, compiler, work, env):
-    """Run all three forms of synthetic trees against independent answers."""
+    """Check all three forms of each synthetic tree with optimizations on and off."""
     bounds, overflow = "index out of bounds", "integer overflow"
     byte_bounds = "ArgView.byte_at out of bounds"
     table = "table = [0] * 257\n"
+    nested_search = ("j = n\ni = 0\nwhile i < 2:\n    k = {}\n    while k < 1:\n"
+                     "        j = 0\n        while j < 2 and j <= i:\n            j += 1\n"
+                     "        if j == 2:\n            return 1\n        k += 1\n"
+                     "    i += 1\nreturn 0")
+    descending = ("k = n\nwhile k > {}:\n    if k == 2:\n        return k\n"
+                  "    k -= 1\nreturn 99")
     cases = [
         ("if n > 0:\n    i = 0\n    while i < n:\n        x = 1\n        i += 1\n"
          "else:\n    x = i\nreturn x", {0: 0, 3: 1}),
         ("if n > 0:\n    x = i\ni = 0\nwhile i < n:\n    i += 1\nreturn x", {0: 0, 3: 0}),
+        # Dropping an unused loop index must preserve earlier zero reads,
+        # even alongside two arms that could otherwise share a nonzero k.
+        ("v = k\nk = 0\nwhile k < len(s):\n    x = s[k]\n    v += x\n    k += 1\nreturn v",
+         {"": 0, "ab": 195}),
+        ("k = 5\nreturn k", {"": 5, "abc": 5}),
+        ("k = 5\nreturn k + 1", {"": 6, "abc": 6}),
+        ("v = len(s)\nif v > 0:\n    if s[0] == 65:\n        return 7\nreturn v",
+         {"": 0, "A": 7, "abc": 3}),
+        ("v = 0\ni = 0\nwhile i < size:\n    v += s[i]\n    i += 1\nsize = len(s)\nreturn v",
+         {"": 0, "abc": 0}),
+        ("j = 9\nv = 0\ni = 0\nwhile i < n:\n    j = 0\n"
+         "    while j < 2 and n > 0:\n        j += 1\n    if j == 2:\n"
+         "        v += 1\n    i += 1\nreturn v + j", {0: 9, 1: 3, 3: 5}),
+        ("z = 0\nk = 0\nwhile k < 2:\n    v = 0\n    i = 0\n    while i < n:\n"
+         "        j = 0\n        while j < 2 and n > 0:\n            j += 1\n"
+         "        if j == 2:\n            v += 1\n        i += 1\n"
+         "    z += v + j\n    k += 1\nreturn z", {0: 0, 1: 6, 3: 10}),
+        (nested_search.format("j"), {-1: 0, 0: 0, 1: 0}),
+        (nested_search.format("0 // (1 - j)"),
+         {0: "division by zero", 1: "division by zero", INT_MIN: overflow}),
+        (descending.format("-2"), {-2: 99, 1: 99, 3: 2}),
+        (descending.format("(k + 1) // 2"), {1: 99, 3: 2, INT_MAX: overflow}),
+        ("v = 0\nb = 1\ni = 0\nwhile i < n:\n    t = v + b\n    v = b\n"
+         "    b = t\n    i += 1\nreturn v", {0: 0, 1: 1, 5: 5, 92: overflow}),
+        # The counter can be the result even when the rotation still
+        # has to run for its checked arithmetic.
+        ("a = 0\nb = 1\ni = 0\nwhile i < n:\n    t = (a + b) % 1000003\n"
+         "    a = b\n    b = t\n    i += 1\nreturn i", {-1: 0, 0: 0, 1: 1, 9: 9}),
+        ("v = 0\nb = 1\ni = 1\nwhile i < n:\n    if i > 1:\n        t = v + b\n"
+         "        v = b\n        b = t\n    i += 1\nreturn i", {0: 1, 2: 2, 5: 5, 94: overflow}),
+        ("v = 0\nb = 1\ni = 0\nwhile i < len(s) and s[i] != 65:\n    t = v + b\n"
+         "    v = b\n    b = t\n    i += 1\nreturn i", {"": 0, "A": 0, "xxA": 2, "BCD": 3}),
+        ("v = 0\nb = 1\ni = 0\nwhile i < n:\n    if i > 0:\n        t = v + b\n"
+         "        v = b\n        b = t\n    i += 1\nreturn v", {0: 0, 1: 0, 5: 3, 93: overflow}),
+        ("v = 0\nb = 1\ni = 0\nwhile i < n:\n    if i > 0:\n        v += 2\n    else:\n"
+         "        t = v + b\n        v = b\n        b = t\n    i += 1\nreturn v",
+         {0: 0, 1: 1, 5: 9}),
+        ("v = 0\nb = 1\nx = n\nwhile x > 0:\n    t = v + b + x % 2\n"
+         "    v = b\n    b = t\n    x //= 2\nreturn v", {-1: 0, 0: 0, 3: 2, 7: 4, 19: 10}),
+        ("v = 2\nif n < 4:\n    v += 1\n    if n == 0:\n        v = 7\n"
+         "else:\n    v *= 3\nreturn v", {-1: 3, 0: 7, 4: 6}),
+        ("v = 2\nif n < 4:\n    k = 0\n    while k < 2:\n        k += 1\n"
+         "        if n == 0:\n            v = 1\n        else:\n            v = n\n"
+         "else:\n    v += n\nreturn v", {0: 1, 3: 3, 4: 6, INT_MAX: overflow}),
+        ("v = 1\nif n < 2:\n    if n == 0:\n        v += 1\n"
+         "    else:\n        v += 10 // n\nelse:\n    v += n\nreturn v",
+         {-1: -9, 0: 2, 1: 11, 2: 3}),
+        ("if n < 1:\n    if n >= 0:\n        x = 1 // n\n    else:\n        x = -n\n"
+         "else:\n    x = n\nreturn x + 1", {-1: 2, 0: "division by zero", 2: 3, INT_MIN: overflow}),
+        ("sum = n\nv = sum\nu = 1\nwhile u < n:\n    v *= 2\n    u += 1\nreturn v",
+         {-1: -1, 0: 0, 3: 12}),
+        ("v = count\ni = 0\nwhile i < len(s):\n    count = s[i] - 48\n"
+         "    v += count\n    i += 1\nreturn v", {"": 0, "67": 13, "AB": 35}),
+        ("by = 1\nu = 0\nwhile u < len(s):\n    by += s[u]\n    u += 1\nreturn by",
+         {"": 1, "AB": 132}),
+        ("by = 2\ni = 0\nwhile i < by:\n    if i > n:\n        return i\n"
+         "    i += 1\nreturn -1", {-1: 0, 0: 1, 2: -1}),
+        ("max = 1\nif n > max:\n    max = n\nreturn max", {0: 1, 2: 2}),
+        ("max = 1\nif n < max:\n    max = n\nreturn max", {-1: -1, 3: 1}),
+        ("hi = 4\nmax = 0\nif n >= 0 and n <= hi:\n    max = n\nreturn max",
+         {-1: 0, 3: 3, 4: 4, 5: 0}),
+        ("hi = 4\nmin = 0\nif n >= 0 and n < hi:\n    min = n\nreturn min",
+         {-1: 0, 3: 3, 4: 0}),
+        ("min = 0\nif n % 2 == 0:\n    min = n\nreturn min", {-2: -2, 1: 0, 4: 4}),
+        ("i = 0\nmax = 0\nwhile i < 3:\n    if i > 1 and n % i == 0:\n"
+         "        max = -(-9223372036854775808)\n    i += 1\nreturn max",
+         {0: overflow, 1: 0, 2: overflow, INT_MAX: 0}),
+        ("perform = n\nv = perform\nperform += 4\nreturn v + perform",
+         {-1: 2, 3: 10, INT_MAX: overflow}),
+        ("divides = n\nif n % divides == 0:\n    return 1\nreturn 0",
+         {-1: 1, 0: "division by zero", 4: 1}),
+        ("sum = n\nif sum % 2 == 0:\n    return 1\nreturn 0", {-1: 0, 0: 1, 2: 1}),
+        ("perform = n\ncount = 0\nwhile perform > 0:\n    count += perform % 2\n"
+         "    perform //= 2\nreturn count", {-1: 0, 0: 0, 5: 2, 7: 3}),
+        ("comptime = n\ncomptime += 1\nx = n\nreturn comptime + x",
+         {0: 1, 3: 7, INT_MAX: overflow}),
+        ("t = n\nmin = 3\nwhile t % min == 0:\n    t //= min\nreturn t", {-18: -2, 5: 5, 27: 1}),
+        ("d = len(s)\nt = 12\nwhile t % d == 0:\n    t //= d\nreturn t",
+         {"": "division by zero", "AB": 3, "ABC": 4, "ABCDE": 12}),
+        ("v = 18\ni = 0\nwhile i < len(s):\n    while v % s[i] == 0:\n"
+         "        v //= s[i]\n    i += 1\nreturn v", {"": 18, "\x02": 9, "\x03": 2, "\x02\x03": 1}),
+        ("v = 1\ni = 1\nwhile i <= 3:\n    v = v * n // -i\n    i += 1\nreturn v",
+         {-3: 4, 0: 0, 6: -36, INT_MIN: overflow}),
+        (f"v = 0\ni = {INT_MAX - 2}\nwhile i + 1 < {INT_MAX}:\n"
+         "    v += 1\n    i += 2\nreturn v", {0: overflow}),
+        (f"v = 0\ni = {INT_MAX - 1}\nwhile i <= n:\n    v = i + 1\n    i += 2\nreturn v",
+         {INT_MAX - 2: 0, INT_MAX - 1: overflow, INT_MAX: overflow}),
+        ("v = 0\ni = 0\nwhile i < n:\n    x = i\n    v += -x\n    i += 1\nreturn v",
+         {0: 0, 3: -3}),
+        ("v = 0\ni = 0\nwhile i < n:\n    x = i\n    v += (x + 1) * 2\n    i += 1\nreturn v",
+         {0: 0, 3: 12}),
         ("return -9223372036854775808", {0: INT_MIN}),
+        ("return n - -1", {0: 1, INT_MIN: INT_MIN + 1, INT_MAX: overflow}),
+        ("return 0 - -n", {0: 0, INT_MIN: overflow, INT_MAX: INT_MAX}),
         ("if n == -9223372036854775808:\n    return 1\nreturn 0", {0: 0, INT_MIN: 1}),
         ("if n == 0 or 16 // n > 1:\n    return 1\nreturn 0",
          {INT_MIN: 0, -1: 0, 0: 1, 8: 1, 9: 0, INT_MAX: 0}),
@@ -706,6 +844,15 @@ def verify_generic_probes(adapter, compiler, work, env):
         (table + "table[1] = 42\nreturn table[0 - 1 + 2]", {0: 42}),
         (table + "table[1] = 7\nreturn table[1 + n]", {0: 7, -2: bounds, INT_MAX: overflow}),
         (table + "table[0] = 2\ntable[3] = 9\nreturn table[1 + table[0]]", {0: 9}),
+        (table + "table[1] = 2\ntable[2] = 7\nv = 0\ni = 0\nwhile i < 2:\n"
+         "    v += n\n    i += 1\nreturn table[table[1 + v]]",
+         {-1: bounds, 0: 7, 1: 0, INT_MAX: overflow}),
+        (table + "v = 0\ni = 0\nwhile i < 2:\n    v += n\n    i += 1\nreturn table[v + 1 // n]",
+         {-1: bounds, 0: "division by zero", 1: 0, INT_MIN: overflow}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    v += s[i] - 48\n    i += 1\nreturn s[v]",
+         {"": byte_bounds, "0": 48, "01": 49, "10": 48, "22": byte_bounds, "/": byte_bounds}),
+        (table + "table[1] = 7\nv = 0\nx = 1 // n\nv += table[x]\nreturn v",
+         {-1: bounds, 0: "division by zero", 1: 7, 2: 0}),
         (table + "return table[-1]", {0: bounds}),
         (table + "return table[0 - 1]", {0: bounds}),
         (table + "return table[-9223372036854775808]", {0: bounds}),
@@ -1039,6 +1186,172 @@ def verify_generic_probes(adapter, compiler, work, env):
          {"": 0, "AB": 136, "ABC": 411}),
         ("v = 0\ni = 0\nwhile i < 3:\n    v += s[i]\n    i += 1\nreturn v",
          {"": byte_bounds, "AB": byte_bounds, "ABCD": 198}),
+        # Wave-1 / Wave-2 generic synthetic probes (values + exact traps).
+        # Primes: trial-division factor loop and distinct prime count.
+        ("x = n\nv = n\np = 2\nwhile p * p <= x:\n    if x % p == 0:\n        v -= v // p\n"
+         "        while x % p == 0:\n            x //= p\n    p += 1\nif x > 1:\n    v -= v // x\nreturn v",
+         {-5: -5, 0: 0, 1: 1, 2: 1, 12: 4, 97: 96, 1000: 400}),
+        ("x = n\nv = 0\np = 2\nwhile p * p <= x:\n    if x % p == 0:\n        v += 1\n"
+         "        while x % p == 0:\n            x //= p\n    p += 1\nif x > 1:\n    v += 1\nreturn v",
+         {-5: 0, 0: 0, 1: 0, 2: 1, 12: 2, 30: 3, 97: 1}),
+        # Power (binary exponentiation mod M) and continued-fraction ratio.
+        ("x = n\nb = 13\nv = 1\nwhile x > 0:\n    if x % 2 == 1:\n        v = v * b % 1009\n"
+         "    b = b * b % 1009\n    x //= 2\nreturn v",
+         {-1: 1, 0: 1, 1: 13, 3: 179, 100: 309, INT_MAX: 184}),
+        ("a = n\nb = 17\nv = 0\nwhile b > 0:\n    v += a // b\n    r = a % b\n"
+         "    a = b\n    b = r\nreturn v",
+         {-5: 0, 0: 0, 1: 17, 17: 1, 100: 15, INT_MAX: 542551296285575057}),
+        # Memo (numeric suffix += mod M, numeric min-lags, text repeat-for, expr memo).
+        (table + "table[0] = 1\ni = 1\nwhile i <= n:\n    table[i] = 0\n    i += 1\n"
+         "i = 1\nwhile i <= n:\n    j = i\n    while j <= n:\n"
+         "        table[j] = (table[j] + table[j - i]) % 10007\n        j += 1\n"
+         "    i += 1\nreturn table[n]",
+         {-1: bounds, 0: 1, 5: 7, 10: 42, 257: bounds, INT_MAX: bounds}),
+        (table + "table[0] = 0\ni = 1\nwhile i <= n:\n    v = table[i - 1] + 1\n"
+         "    if i >= 3 and table[i - 3] + 1 < v:\n        v = table[i - 3] + 1\n"
+         "    if i >= 5 and table[i - 5] + 1 < v:\n        v = table[i - 5] + 1\n"
+         "    table[i] = v\n    i += 1\nreturn table[n]",
+         {-1: bounds, 0: 0, 1: 1, 6: 2, 7: 3, 257: bounds}),
+        (table + "table[0] = 1\nk = 0\nwhile k < 4:\n    i = 0\n    while i < len(s):\n"
+         "        if table[s[i] - 48] == 1:\n            table[s[i + 1] - 48] = 1\n"
+         "        i += 2\n    k += 1\nreturn table[4]",
+         {"": 0, "0114": 1, "02": 0, "0": byte_bounds, "\n": bounds}),
+        (table + "v = 0\ni = 0\nwhile i < len(s):\n    cur = 1\n    j = 0\n"
+         "    while j < i:\n        if s[j] < s[i] and table[j] >= cur:\n"
+         "            cur = table[j] + 1\n        j += 1\n    table[i] = cur\n"
+         "    if cur > v:\n        v = cur\n    i += 1\nreturn v",
+         {"": 0, "a": 1, "321": 1, "1324": 3}),
+        # Grid 2D rolling-row DP (edit distance + bounds trap on > 256 right half).
+        (table + "half = len(s) // 2\nwidth = len(s) - half\nj = 0\nwhile j <= width:\n"
+         "    table[j] = j\n    j += 1\ni = 1\nwhile i <= half:\n    diag = table[0]\n"
+         "    table[0] = i\n    j = 1\n    while j <= width:\n        old = table[j]\n"
+         "        v = diag\n        if s[i - 1] != s[half + j - 1]:\n            v += 1\n"
+         "        if old + 1 < v:\n            v = old + 1\n"
+         "        if table[j - 1] + 1 < v:\n            v = table[j - 1] + 1\n"
+         "        table[j] = v\n        diag = old\n        j += 1\n    i += 1\nreturn table[width]",
+         {"": 0, "ab": 1, "abab": 0, "abcd": 2, "a" * 514: bounds}),
+        # Folds: 1-state bare seed, 2-state mod shift, 2-state max, 2-state when.
+        ("v = 1000\ni = 0\nwhile i < len(s):\n    v += v * (s[i] - 48) // 100\n"
+         "    i += 1\nreturn v", {"": 1000, "0": 1000, "50": 1050, "\n": 620}),
+        ("a = 0\nb = 1\ni = 0\nwhile i < n:\n    t = (a + b) % 10007\n"
+         "    a = b\n    b = t\n    i += 1\nreturn a", {-1: 0, 0: 0, 1: 1, 10: 55, 100: 6545}),
+        ("a = 0\nb = 0\ni = 0\nwhile i < len(s):\n    t = a + s[i] - 48\n"
+         "    a = b\n    if t > b:\n        b = t\n    i += 1\nreturn b",
+         {"": 0, "9": 9, "1234": 6, "909": 18}),
+        ("a = 0\nb = 1\ni = 0\nwhile i < len(s):\n    v = 0\n    if s[i] != 48:\n        v = b\n"
+         "    if i > 0 and (s[i - 1] == 49 or (s[i - 1] == 50 and s[i] <= 54)):\n        v += a\n"
+         "    a = b\n    b = v % 10007\n    i += 1\nreturn b",
+         {"": 1, "0": 0, "12": 2, "226": 3, "2\x01": 2}),
+        # Double modular sum (`sums [seed] into a`) & finite differences (`diff`, `diff diff`, `pack.zigzag`).
+        ("a = 1\nb = 0\ni = 0\nwhile i < len(s):\n    a = (a + s[i]) % 65521\n"
+         "    b = (b + a) % 65521\n    i += 1\nreturn 65536 * b + a",
+         {"": 1, "0": 3211313, "abc": 38600999}),
+        ("v = 0\ni = 1\nwhile i < len(s):\n    d = s[i] - s[i - 1]\n"
+         "    if d < 0:\n        v -= d\n    else:\n        v += d\n    i += 1\nreturn v",
+         {"": 0, "a": 0, "1324": 5, "\x01\x7f": 126}),
+        ("v = 0\ni = 2\nwhile i < len(s):\n    d = s[i] - s[i - 2]\n"
+         "    if d < 0:\n        v -= d\n    else:\n        v += d\n    i += 1\nreturn v",
+         {"": 0, "12": 0, "1324": 2, "\x01a\x7f": 126}),
+        ("v = 0\ni = 1\nwhile i < len(s):\n    if s[i] > s[i - 1]:\n        v += s[i] - s[i - 1]\n"
+         "    i += 1\nreturn v", {"": 0, "a": 0, "1324": 4, "951": 0}),
+        ("v = 0\ni = 1\nwhile i < len(s) - 1:\n    d = s[i - 1] + s[i + 1] - 2 * s[i]\n"
+         "    v += d * d\n    i += 1\nreturn v", {"": 0, "12": 0, "1324": 18}),
+        ("last = 0\nv = 0\ni = 0\nwhile i < len(s):\n    x = s[i] - 48\n    d = x - last\n"
+         "    if d < 0:\n        v = v * 19 - 2 * d - 1\n    else:\n        v = v * 19 + 2 * d\n"
+         "    v = v % 10007\n    last = x\n    i += 1\nreturn v",
+         {"": 0, "0": 0, "190": 1043, "\x01\x7f": 2019}),
+        # Peaks (seed=0 even on negative byte) & mins with explicit seed.
+        ("edge = 0\nreach = 0\nv = 0\ni = 0\nwhile i + 1 < len(s):\n    nxt = i + s[i] - 48\n"
+         "    if nxt > reach:\n        reach = nxt\n    if i == edge:\n"
+         "        if reach == edge:\n            return -1\n        v += 1\n        edge = reach\n"
+         "    i += 1\nreturn v", {"": 0, "0": 0, "10": 1, "/0": -1, "210": 1}),
+        ("low = 58\nv = 0\ni = 0\nwhile i < len(s):\n    if s[i] < low:\n        low = s[i]\n"
+         "    if s[i] - low > v:\n        v = s[i] - low\n    i += 1\nreturn v",
+         {"": 0, "0": 0, "919": 8, "/9": 10}),
+        # Balance exact, runs, skip, toggle, split(N) D.
+        ("depth = 0\nbest = 0\ni = 0\nwhile i < len(s):\n    if s[i] == 40:\n        depth += 1\n"
+         "    else:\n        depth -= 1\n    if depth < 0:\n        return -1\n"
+         "    if depth > best:\n        best = depth\n    i += 1\nif depth != 0:\n    return -1\nreturn best",
+         {"": 0, "()": 1, "(())": 2, ")(": -1, "(()": -1}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    if s[i] != 32 and (i == 0 or s[i - 1] == 32):\n"
+         "        v += 1\n    i += 1\nreturn v", {"": 0, "   ": 0, " a  b ": 2, "x": 1}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    if s[i] >= 53:\n        v += 1\n"
+         "        i += 3\n    else:\n        i += 1\nreturn v", {"": 0, "5555": 2, "4445": 1}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    if s[i] == 37:\n        i += 2\n"
+         "    v += 1\n    i += 1\nreturn v", {"": 0, "%": 1, "%12%3": 2, "abc": 3}),
+        ("q = 0\nv = 1\ni = 0\nwhile i < len(s):\n    if s[i] == 34:\n        q = 1 - q\n"
+         "    if s[i] == 44 and q == 0:\n        v += 1\n    i += 1\nreturn v",
+         {"": 1, 'a,"b,c",d': 3, '"a,b': 1}),
+        ("parts = 0\nv = 0\nwidth = 0\ni = 0\nwhile i < len(s):\n    if s[i] == 46:\n"
+         "        if width == 0:\n            return 0\n        parts += 1\n        width = 0\n        v = 0\n"
+         "    else:\n        if width > 0 and v == 0:\n            return 0\n        width += 1\n"
+         "        v = v * 10 + s[i] - 48\n        if v > 255:\n            return 0\n    i += 1\n"
+         "if width > 0 and parts == 3:\n    return 1\nreturn 0",
+         {"": 0, "1.2.3.4": 1, "01.2.3.4": 0, "256.0.0.1": 0, "1.2.3": 0, "1.2.3.4.5": 0, "\n.0.0.0": 1}),
+        # Fill + replace (trap ordering on "\n" vs "0"), insert, ends, fit.
+        (table + "i = 0\nwhile i < 10:\n    table[i] = i\n    i += 1\nv = 10\ni = 0\n"
+         "while i < len(s):\n    a = table[s[i] - 48]\n    b = table[s[i + 1] - 48]\n"
+         "    if a != b:\n        v -= 1\n        j = 0\n        while j < 10:\n"
+         "            if table[j] == b:\n                table[j] = a\n            j += 1\n"
+         "    i += 2\nreturn v",
+         {"": 10, "0112": 8, "00": 10, "0": byte_bounds, "\n": bounds}),
+        (table + "i = 0\nwhile i < len(s):\n    j = i\n"
+         "    while j > 0 and table[j - 1] > s[i]:\n        table[j] = table[j - 1]\n        j -= 1\n"
+         "    table[j] = s[i]\n    i += 1\nv = 0\ni = 0\nwhile i < len(s):\n"
+         "    v += i * table[i]\n    i += 1\nreturn v", {"": 0, "312": 152, "cba": 296}),
+        ("left = 0\nright = len(s) - 1\nlo = 0\nhi = 0\nv = 0\nwhile left <= right:\n"
+         "    x = s[left]\n    y = s[right]\n    if x < y:\n        if x > lo:\n            lo = x\n"
+         "        v += lo - x\n        left += 1\n    else:\n        if y > hi:\n            hi = y\n"
+         "        v += hi - y\n        right -= 1\nreturn v", {"": 0, "1": 0, "919": 8, "1321": 0}),
+        ("v = 0\ni = 1\nwhile i < len(s) - 1:\n    if s[i] > s[i - 1] and s[i] > s[i + 1]:\n"
+         "        v += 1\n    i += 1\nreturn v", {"": 0, "12": 0, "132": 1, "1324": 1}),
+        # Every + char-class ranges + in s + SliceEq + rev + argmin lex + find "...".
+        ("if len(s) == 0:\n    return 0\ni = 0\nwhile i < len(s):\n    c = s[i]\n"
+         "    if c != 95 and (c < 97 or c > 122) and (i == 0 or c < 48 or c > 57):\n"
+         "        return 0\n    i += 1\nreturn 1",
+         {"": 0, "_a1": 1, "1a": 0, "a-b": 0, "z9_": 1}),
+        ("i = 1\nwhile i < len(s):\n    j = i\n"
+         "    while j < len(s) and s[j] == s[j - i]:\n        j += 1\n"
+         "    if j == len(s):\n        return i\n    i += 1\nreturn len(s)",
+         {"": 0, "a": 1, "abab": 2, "abcab": 3, "abcd": 4}),
+        ("half = len(s) // 2\nv = 0\ni = 0\nwhile i < half:\n    j = half\n"
+         "    while j < len(s):\n        k = 0\n"
+         "        while i + k < half and j + k < len(s) and s[i + k] == s[j + k]:\n"
+         "            k += 1\n        if k > v:\n            v = k\n        j += 1\n"
+         "    i += 1\nreturn v", {"": 0, "a": 0, "abcd": 0, "abcabc": 3, "abac": 1}),
+        (table + "i = 0\nwhile i < len(s):\n    table[s[i] - 48] += 1\n    i += 1\n"
+         "i = 0\nr = len(s) // 2\nwhile r >= table[i]:\n    r -= table[i]\n    i += 1\nreturn i",
+         {"": bounds, "0": 0, "9": 9, "0123456789": 5, "/": bounds}),
+        ("best = 0\ni = 1\nwhile i < len(s):\n    j = 0\n"
+         "    while j < len(s) and s[(i + j) % len(s)] == s[(best + j) % len(s)]:\n        j += 1\n"
+         "    if j < len(s) and s[(i + j) % len(s)] < s[(best + j) % len(s)]:\n        best = i\n"
+         "    i += 1\nreturn best", {"": 0, "a": 0, "bca": 2, "aba": 2, "abab": 0}),
+        ("i = 0\nwhile i < len(s) - 1:\n    if s[i] == 51 and s[i + 1] == 55:\n        return i\n"
+         "    i += 1\nreturn -1", {"": -1, "3": -1, "37": 0, "a37b": 1}),
+        # Wrap pair, Euclidean mod %%, sq(E)+abs, min(a,b)+=, ++/-- expr, walrus, find ..., while sum, choose shift.
+        ("v = 0\ni = 0\nwhile i < len(s):\n    j = (i + 2) % len(s)\n"
+         "    v += s[i] * s[j + 1] - s[j] * s[i + 1]\n    i += 2\nif v < 0:\n    return -v\nreturn v",
+         {"": 0, "1234": 0, "125338": 22, "1": byte_bounds}),
+        ("v = 0\ni = 0\nwhile i < len(s):\n    v += (s[i] - 48) * (1 + 2 * (i % 2))\n"
+         "    i += 1\nreturn (10 - v % 10) % 10", {"": 0, "0": 0, "\x01": 7, "123456789012": 8}),
+        ("a = 0\nb = 0\ni = 0\nwhile i < len(s):\n    if a < b:\n        a += s[i] - 48\n"
+         "    else:\n        b += s[i] - 48\n    i += 1\nif a > b:\n    return a\nreturn b",
+         {"": 0, "1234": 6, "9119": 11}),
+        (table + "v = 0\ni = 0\nwhile i < len(s):\n    k = s[i] - 48\n"
+         "    if table[k] == 0:\n        v += 1\n        table[k] = 1\n    i += 1\nreturn v",
+         {"": 0, "1123": 3, "/": bounds}),
+        ("if len(s) != 5 or s[2] != 58:\n    return -1\nh = (s[0] - 48) * 10 + s[1] - 48\n"
+         "m = (s[3] - 48) * 10 + s[4] - 48\nif h >= 24 or m >= 60:\n    return -1\nreturn h * 60 + m",
+         {"": -1, "12:34": 754, "24:00": -1, "00:60": -1, "12345": -1}),
+        ("x = 1\nwhile x * n % 1009 != 1:\n    x += 1\nreturn x", {1: 1, 2: 505, 5: 202, 1008: 1008}),
+        ("i = 1\nv = 0\nwhile i * i <= n:\n    if n % i == 0:\n        v += i\n"
+         "        if i * i < n:\n            v += n // i\n    i += 1\nreturn v",
+         {-5: 0, 0: 0, 1: 1, 6: 12, 36: 91}),
+        ("v = 1\ni = 1\nwhile i <= 5:\n    v = v * (n + 1 - i) // i\n    i += 1\nreturn v",
+         {-1: -1, 0: 0, 5: 1, 10: 252, INT_MIN: overflow, INT_MAX: overflow}),
+        ("x = n\nv = 0\nwhile x > 1:\n    if x % 2 == 0:\n        x //= 2\n"
+         "    else:\n        x = 3 * x + 1\n    v += 1\nreturn v",
+         {0: 0, 1: 0, 6: 8, 27: 111, INT_MAX: overflow}),
     ]
     kernels, arms, probes = [], [], []
     groups = {True: [], False: []}
@@ -1082,20 +1395,21 @@ def verify_generic_probes(adapter, compiler, work, env):
     run_checked([compiler, "fmt", "--check", "--no-cache", source], folder, env, 60, "generic fmt")
     run_checked([compiler, "check", source, "--forbid-unsafe", "--no-cache", "--human"],
                 folder, env, 60, "generic check")
-    binary = folder / "generic_probe"
-    run_checked([compiler, "build", source, "--release", "--strip", "--forbid-unsafe",
-                 "--no-cache", "-o", binary], folder, env, 180, "generic build")
-    for i, value, want in probes:
-        result = subprocess.run([binary, str(i), str(value)], cwd=folder, env=env,
-                                capture_output=True, text=True, timeout=10)
-        if isinstance(want, str):
-            ok = (result.returncode == 101 and not result.stdout
-                  and result.stderr.startswith(f"panic: {want} at "))
-        else:
-            ok = result.returncode == 0 and not result.stderr and result.stdout == f"{want}\n"
-        if not ok:
-            fail(f"{labels[i]} input={value!r} expected={want!r} got {result}")
-    print(f"generic original/rewritten/dispatch probes: {len(probes)} passed", flush=True)
+    for mode in ("--release", "--no-opt"):
+        binary = folder / ("generic_probe" + mode)
+        run_checked([compiler, "build", source, mode, "--strip", "--forbid-unsafe",
+                     "--no-cache", "-o", binary], folder, env, 180, f"generic build {mode}")
+        for i, value, want in probes:
+            result = subprocess.run([binary, str(i), str(value)], cwd=folder, env=env,
+                                    capture_output=True, text=True, timeout=10)
+            if isinstance(want, str):
+                ok = (result.returncode == 101 and not result.stdout
+                      and result.stderr.startswith(f"panic: {want} at "))
+            else:
+                ok = result.returncode == 0 and not result.stderr and result.stdout == f"{want}\n"
+            if not ok:
+                fail(f"{mode} {labels[i]} input={value!r} expected={want!r} got {result}")
+        print(f"generic original/rewritten/dispatch probes: {len(probes)} passed ({mode})", flush=True)
 
 
 def launch_inputs(args, env, channel):
@@ -1232,7 +1546,7 @@ def panic_signature(stderr, frames=None):
     return (msg[1], key) if key is not None else None
 
 
-def same_result(new, baseline, frames):
+def same_result(new, baseline, frames, baseline_frames=None):
     rcn, outn, errn = new
     rcb, outb, errb = baseline
     if rcn != rcb or outn != outb:
@@ -1242,10 +1556,10 @@ def same_result(new, baseline, frames):
     if rcn != 101:
         return False
     signature = panic_signature(errn, frames)
-    return signature is not None and signature == panic_signature(errb)
+    return signature is not None and signature == panic_signature(errb, baseline_frames)
 
 
-def verify_edge_differential(new_binary, baseline_binary, env, source):
+def verify_edge_differential(new_binary, baseline_binary, env, source, baseline_frames=None):
     from evaluation.matched.cases import NUMERIC, TASKS
 
     # Keep the fingerprint independent of source paths, line numbers and
@@ -1272,7 +1586,7 @@ def verify_edge_differential(new_binary, baseline_binary, env, source):
                 timeouts += 1
             if new[0] != 0:
                 traps += 1
-            if not same_result(new, base, frames):
+            if not same_result(new, base, frames, baseline_frames):
                 mismatches += 1
                 if mismatches <= 20:
                     print(f"EDGE MISMATCH q{index} {task} input={value!r} "
@@ -1282,7 +1596,7 @@ def verify_edge_differential(new_binary, baseline_binary, env, source):
         new = run_edge(new_binary, args, env)
         base = run_edge(baseline_binary, args, env)
         record(args, new)
-        if not same_result(new, base, frames):
+        if not same_result(new, base, frames, baseline_frames):
             driver_bad += 1
             print(f"DRIVER MISMATCH args={args!r} new={new!r} base={base!r}",
                   flush=True)
@@ -1302,7 +1616,7 @@ def verify_edge_differential(new_binary, baseline_binary, env, source):
             ("edit", "a", "a" * 514, b"index out of bounds")):
         index = str(list(TASKS).index(task))
         args = [index, first, last]
-        for binary, mapping in ((new_binary, frames), (baseline_binary, None)):
+        for binary, mapping in ((new_binary, frames), (baseline_binary, baseline_frames)):
             rc, out, err = run_edge(binary, args, env)
             record(args, (rc, out, err), mapping)
             if (rc, out, panic_signature(err, mapping)) != (101, b"", (reason, f"q{index}".encode())):
@@ -1325,7 +1639,7 @@ def main():
     parser.add_argument("--archive", type=Path,
                         help="optional canonical tree-ranges.swt or archive containing it")
     parser.add_argument("--baseline", type=Path,
-                        help="also compare against the exact Edition 16 Sweat suite executable")
+                        help="also compare against the exact Edition 17 Sweat suite executable")
     parser.add_argument("--work-dir", type=Path,
                         help="private work directory (default: a fresh temp directory)")
     options = parser.parse_args()
@@ -1354,14 +1668,14 @@ def main():
         source = verify_interface_and_source(adapter, options.archive, compiler)
         new_binary, new_folder = build_new(adapter, compiler, work, env)
         verify_generic_probes(adapter, compiler, work, env)
-        baseline_binary, _ = build_baseline(compiler, work, env)
+        baseline_binary, _, baseline_frames = build_baseline(compiler, work, env)
         verify_official(new_binary, new_folder, run.ENV)
         verify_heap_budget(source, compiler, work, env)
-        verify_edge_differential(new_binary, baseline_binary, run.ENV, source)
+        verify_edge_differential(new_binary, baseline_binary, run.ENV, source, baseline_frames)
         if options.baseline:
             published = options.baseline.resolve()
             require_file(published, BASELINE_BINARY)
-            verify_edge_differential(new_binary, published, run.ENV, source)
+            verify_edge_differential(new_binary, published, run.ENV, source, baseline_frames)
             require_file(published, BASELINE_BINARY)
         print(f"ALL CHECKS PASSED (work={work})", flush=True)
     finally:

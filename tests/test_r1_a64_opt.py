@@ -473,6 +473,30 @@ fn test_madd_msub(a: Int, b: Int, c: Int) -> Int {
 }
 
 @inline(never)
+fn change(inout x: Int) -> Int {
+  x += 10
+  7
+}
+
+@inline(never)
+fn madd_order(n: Int) {
+  var x = n
+  let first = wrapping_add(wrapping_mul(x, 3), change(inout x))
+  assert first == 13 && x == 12
+  x = n
+  let second = wrapping_add(x, wrapping_mul(change(inout x), 3))
+  assert second == 23 && x == 12
+  x = n
+  let third = wrapping_sub(x, wrapping_mul(3, change(inout x)))
+  assert third == -19 && x == 12
+  x = n
+  // The later read must see the write in each of the opposite orders.
+  assert wrapping_add(change(inout x), wrapping_mul(x, 3)) == 43
+  x = n
+  assert wrapping_add(wrapping_mul(3, change(inout x)), x) == 33
+}
+
+@inline(never)
 fn test_madd_loop(n: Int) -> U64 {
   var acc = 1u64
   for i in 0..n {
@@ -520,6 +544,7 @@ fn main() io {
   }
 
   // MADD / MSUB
+  madd_order(2)
   println("ma {test_madd_msub(3, 5, 11)} {test_madd_msub(-7, 13, 100)} {test_madd_msub(9223372036854775807, 3, 5)}")
   println("ml {test_madd_loop(100)}")
 
@@ -550,6 +575,16 @@ fn f(cond: Bool, a: Int, b: Int) -> Int {
 }
 fn main() {
   let _ = f(true, 9223372036854775807, 1)
+}
+"""
+
+TRAP_PRODUCT_SRC = r"""module trap_product
+@forbid(unsafe)
+@inline(never)
+fn product(a: Int, b: Int, c: Int) -> Int { a * b + c }
+fn main() {
+  // The mathematical sum fits, but the multiply must trap first.
+  let _ = product(9223372036854775807, 2, -9223372036854775807)
 }
 """
 
@@ -1275,6 +1310,7 @@ def main():
         for tname, tsrc in [
             ("trap_div", TRAP_DIV_SRC),
             ("trap_ovf", TRAP_OVF_SRC),
+            ("trap_product", TRAP_PRODUCT_SRC),
             ("trap_simd_oob", TRAP_SIMD_OOB_SRC),
             ("trap_simd_neg", TRAP_SIMD_NEG_SRC),
             ("trap_simd_woob", TRAP_SIMD_WHILE_OOB_SRC),

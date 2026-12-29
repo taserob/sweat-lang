@@ -156,7 +156,7 @@ def main_mutations():
                                                           bytes(p[edge_off(p):edge_off(p) + 8]))),
         ("wrong magic tag", lambda p: p.__setitem__(3, ord("5"))),
         ("nonzero reserved/version word", lambda p: struct.pack_into("<I", p, 4, 1)),
-        ("unknown flag bit", lambda p: struct.pack_into("<I", p, 56, struct.unpack_from("<I", p, 56)[0] | 8)),
+        ("unknown flag bit", lambda p: struct.pack_into("<I", p, 56, struct.unpack_from("<I", p, 56)[0] | 16)),
         ("nonzero header padding", lambda p: p.__setitem__(80, 1)),
         ("duplicate item key", lambda p: p.__setitem__(slice(96 + 32, 96 + 48), bytes(p[96:112]))),
         ("duplicate test key", lambda p: _dup_test_key(p)),

@@ -241,6 +241,29 @@ pub fn ra_guarded_base(ivs: RawPtr, count: USize, nid: U32, depth: U32, ref hi: 
   ra_loop_slot(ivs, count, nid)
 }
 
+pub fn ra_uses_slot_outside(ref ast: Ast, ref p: Program, ivs: RawPtr, count: USize, want: U32, blk_id: U32) unsafe -> Bool {
+  if is_null(ivs) { return true }
+  let blk = ast_get(ast, blk_id)
+  let sc = if blk.kind == NK_EX_BLOCK { ast_list_len(ast, blk.a) } else { 0usize }
+  for i in 0usize..count {
+    let off = i * RA_IV_STRIDE
+    if load_u32(ivs, off + 32usize) != want { continue }
+    let sid = load_u32(ivs, off + 0usize)
+    if sid == 0u32 { return true }
+    let decl_id = sym_get(p, sid).node_id
+    var inside = false
+    for j in 0usize..sc {
+      let st_id = ast_list_item(ast, blk.a, j)
+      if st_id == decl_id || (ast_kind(ast, st_id) == NK_ST_LET && ast_get(ast, st_id).a == decl_id) {
+        inside = true
+        break
+      }
+    }
+    if !inside { return true }
+  }
+  false
+}
+
 pub struct RegAllocPlan {
   pub used_gpr_mask: U32
   pub used_fpr_mask: U32
@@ -605,42 +628,27 @@ fn ra_ban_place_root(inout rc: RaCtx, ref ast: Ast, ref p: Program, nid: U32) un
   ra_ban_place_root_ex(inout rc, ast, p, nid, false)
 }
 
-fn ra_ban_subtree(inout rc: RaCtx, ref ast: Ast, ref p: Program, root_nid: U32) unsafe -> Unit {
-  if root_nid == 0u32 { return }
-  var stack: [U32; 256] = [0u32; 256]
-  var sp: USize = 0usize
-  stack[0usize] = root_nid
-  sp = 1usize
-  while sp > 0usize {
-    sp -= 1usize
-    let nid = stack[sp]
-    if nid == 0u32 { continue }
-    let n = ast_get(ast, nid)
-    if n.kind == NK_EX_IDENT {
-      let sym = meta_get(p, nid).sym_id
-      if sym != 0u32 && sym < p.sym_count {
-        let s = sym_get(p, sym)
-        if s.kind == SK_LOCAL || s.kind == SK_PARAM {
-          ra_ban_sym(inout rc, p, sym)
-        }
-      }
-      continue
+// A defer runs at scope exit. Use the ordinary typed walk to identify
+// everything it touches, including self, field writes and saved call
+// operands. Walking raw node slots instead can follow a bracket's source
+// offset as a node id, or miss uses past a fixed traversal stack's limit.
+fn ra_deferred(inout rc: RaCtx, ref ast: Ast, ref p: Program, body: U32, w: U32) unsafe {
+  let before = rc.pt
+  let clobbers = rc.gpr_clob_len
+  rc.pt += 1u32
+  ra_walk(inout rc, ast, p, body, w)
+  for i in 0usize..rc.iv_len {
+    let off = i * RA_IV_STRIDE
+    if load_u32(rc.ivs, off + 20usize) <= before { continue }
+    if load_u32(rc.ivs, off + 4usize) != 0xffffffffu32 {
+      ra_ban_sroa(inout rc, load_u32(rc.ivs, off))
+    } else {
+      store_u32(rc.ivs, off + 28usize, load_u32(rc.ivs, off + 28usize) | RA_IVF_BAN)
     }
-    if n.kind == NK_LIST {
-      let cnt = ast_list_len(ast, nid)
-      var i: USize = 0usize
-      while i < cnt && sp < 256usize {
-        stack[sp] = ast_list_item(ast, nid, i)
-        sp += 1usize
-        i += 1usize
-      }
-      continue
-    }
-    if n.a != 0u32 && sp < 256usize { stack[sp] = n.a; sp += 1usize }
-    if n.b != 0u32 && sp < 256usize { stack[sp] = n.b; sp += 1usize }
-    if n.c != 0u32 && sp < 256usize { stack[sp] = n.c; sp += 1usize }
-    if n.d != 0u32 && sp < 256usize { stack[sp] = n.d; sp += 1usize }
   }
+  // Make the enclosing block record a cleanup call at its exit even
+  // when this body contains only ordinary calls or scratch GPR writes.
+  if rc.gpr_clob_len != clobbers || rc.gpr_clob_ovf { ra_rec_call(inout rc, rc.pt, true) }
 }
 
 fn ra_ban_pat(inout rc: RaCtx, ref ast: Ast, ref p: Program, pid: U32) unsafe -> Unit {
@@ -999,10 +1007,7 @@ fn ra_walk(inout rc: RaCtx, ref ast: Ast, ref p: Program, nid: U32, w: U32) unsa
     return
   }
   if n.kind == NK_ST_DEFER {
-    // A deferred body runs at enclosing block exit, not here: ban every
-    // local it touches (so none is promoted away or clobbered before exit).
-    ra_ban_subtree(inout rc, ast, p, n.a)
-    ra_walk(inout rc, ast, p, n.a, w)
+    ra_deferred(inout rc, ast, p, n.a, w)
     return
   }
   if n.kind == NK_ST_FAIL || n.kind == NK_EX_TRY {
@@ -1415,7 +1420,15 @@ fn ra_walk(inout rc: RaCtx, ref ast: Ast, ref p: Program, nid: U32, w: U32) unsa
     return
   }
   if n.kind == NK_EX_MATCH {
-    ra_ban_place_root(inout rc, ast, p, n.a)
+    // A direct immutable integer is read by value before any guards or
+    // arm bindings. Keep addressable storage for other scrutinees.
+    let ty = meta_get(p, n.a).ty_id
+    let sid = direct_value_binding(ast, p, n.a, ty)
+    if (sid == 0u32 || rc.inline_site != 0u32 || meta_get(p, n.a).flags != 0u32 ||
+        !ty_is_int(p, ty) || sym_get(p, sid).kind != SK_LOCAL ||
+        (sym_get(p, sid).flags & (SF_MUT | SF_MUTATED | SF_ADDR_TAKEN)) != 0u32) {
+      ra_ban_place_root(inout rc, ast, p, n.a)
+    }
     ra_walk(inout rc, ast, p, n.a, w)
     let ac = ast_list_len(ast, n.b)
     var i: USize = 0usize
@@ -4457,7 +4470,7 @@ pub fn inc_fn_cache_key(
     return str_empty()
   }
   var key = FnKey(buf: bbuf_new(inout a, 1024usize), types: u32vec_new(inout a, 16usize))
-  bbuf_lit(inout a, inout key.buf, "sweat-fn-v5|")
+  bbuf_lit(inout a, inout key.buf, "sweat-fn-v9|")
   bbuf_u32_le(inout a, inout key.buf, fn_mode)
   bbuf_str(inout a, inout key.buf, flags_fp)
   (inout key).signature(inout a, it, p, fn_s)

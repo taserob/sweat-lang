@@ -37,6 +37,31 @@ struct WorkItem {
   run: fn() drops(io) io -> Int
 }
 
+// Only ws_scoped_all may publish a borrowed record. Keep stack addresses
+// out of owning closures and ordinary queue entries at two words.
+struct ScopedItem {
+  record: RawPtr
+}
+
+const WS_SPILL_CAP: USize = 4096usize
+
+// Native task ABI, shared with the compiler's deferred spawn thunks.
+// Each record owns a disjoint result slot. The caller keeps all addresses
+// alive until it has observed the last access to the completion word.
+fn ws_run_record(record: RawPtr) unsafe io {
+  let thunk = ptr_from_int(to_usize(load_u64(record, 0usize)))
+  let env = ptr_from_int(to_usize(load_u64(record, 8usize)))
+  let result = ptr_from_int(to_usize(load_u64(record, 16usize)))
+  let pending = ptr_from_int(to_usize(load_u64(record, 24usize)))
+  let _ = c_call2(thunk, env, result)
+  if atomic_fetch_add_i64(pending, -1) == 1 {
+    // Zero means the last worker is waking the waiter. Only -1 permits
+    // return: even the futex syscall must finish before stack reuse.
+    let _ = syscall(202, pending, 129, 1, ptr_from_int(0usize), ptr_from_int(0usize), 0)
+    atomic_store_i64(pending, -1)
+  }
+}
+
 // While a worker is executing tasks, the low word holds its Linux TID
 // and the high word counts active child frames. Only the worker can
 // change these fields. Between tasks the same cell doubles as its futex.
@@ -170,6 +195,7 @@ pub struct TaskPool {
   stopped: AtomicInt
   shutdown_guard: Once
   rr_cursor: AtomicInt
+  scoped_q: SyncChannel[ScopedItem]
 }
 
 impl TaskPool {
@@ -182,7 +208,9 @@ impl TaskPool {
       (inout qs).push(ch)
       qi += 1usize
     }
-    let gq: SyncChannel[WorkItem] = SyncChannel.new(4096usize)
+    let gq: SyncChannel[WorkItem] = SyncChannel.new(WS_SPILL_CAP)
+    // Room for two maximum-size joins. Further producers can help locally.
+    let sq: SyncChannel[ScopedItem] = SyncChannel.new(64usize)
     let sleeping = AtomicInt.new(0)
     let waiting = AtomicInt.new(0)
     let park_seq = AtomicInt.new(0)
@@ -206,19 +234,39 @@ impl TaskPool {
         let tid = to_int(current_thread_id())
         id.store(tid)
         var last_park = 0u64
+        var ordinary = 0
         loop {
           // Take a ticket before looking for work. A concurrent enqueue
           // changes the ticket even if it sees no registered sleepers.
           let seq = park_seq.load()
+          // Check for borrowed work at least every eight completions and
+          // whenever ordinary queues are empty. Service at most one record
+          // before checking ordinary work again.
           match ws_try_pop(wid, nw, qs, gq, steals) {
             .some(task) {
               let _ = task.run()
               let _ = completed.fetch_add(1)
               ws_finish(in_flight, waiting)
-              continue
+              ordinary += 1
+              if ordinary < 8 { continue }
             }
-            .none {}
+            .none { ordinary = 0 }
           }
+          let ran = ordinary != 0
+          ordinary = 0
+          if sq.len() != 0usize {
+            match sq.try_recv() {
+              .some(item) {
+                unsafe { ws_run_record(item.record) }
+                let _ = completed.fetch_add(1)
+                ws_finish(in_flight, waiting)
+                continue
+              }
+              .none {}
+            }
+          }
+          // A full batch is not evidence that the ordinary queue is empty.
+          if ran { continue }
           // Poll briefly during bursts. After a longer idle period go
           // straight back to sleep. A clock change can only skip the spin.
           let now = monotonic_ns()
@@ -262,7 +310,8 @@ impl TaskPool {
       io_wakeups: io_wakeups,
       stopped: stopped,
       shutdown_guard: shutdown_guard,
-      rr_cursor: rr_cursor
+      rr_cursor: rr_cursor,
+      scoped_q: sq
     )
   }
 
@@ -308,6 +357,11 @@ impl TaskPool {
       else { sent = self.queues[idx].send(WorkItem(run: f)) }
       assert sent
     }
+    self.notify(idx)
+    true
+  }
+
+  fn notify(ref self, idx: USize) io {
     let _ = self.park_seq.fetch_add(1)
     if self.sleeping.load() != 0 {
       // Prefer the owner of the queue. A parked thief can also run it.
@@ -318,7 +372,6 @@ impl TaskPool {
         if wi == self.workers { wi = 0usize }
       }
     }
-    true
   }
 
   pub fn submit_to(ref self, worker_idx: USize, f: fn() drops(io) io -> Int) io -> Unit {
@@ -328,6 +381,20 @@ impl TaskPool {
   fn dispatch(ref self, nowait: Bool, ref f: fn() drops(io) io -> Int) io -> Bool {
     let n = self.rr_cursor.fetch_add(1)
     self.enqueue(to_usize(n) % self.workers, true, nowait, f)
+  }
+
+  fn dispatch_scoped(ref self, record: RawPtr) io -> Bool {
+    // A full spill queue signals saturation even if the private queue
+    // still has room. Never wait for capacity while holding a stack loan.
+    if self.global_q.len() >= WS_SPILL_CAP || !self.reserve() { return false }
+    let _ = self.submitted.fetch_add(1)
+    if !self.scoped_q.try_send(ScopedItem(record: record)) {
+      let _ = self.submitted.fetch_add(-1)
+      ws_finish(self.in_flight, self.waiting)
+      return false
+    }
+    self.notify(0usize)
+    true
   }
 
   /// Returns false after the pool closes. May wait for space in a busy pool.
@@ -502,6 +569,7 @@ impl TaskPool {
       qi += 1usize
     }
     self.global_q.close()
+    self.scoped_q.close()
     let _ = self.park_seq.fetch_add(1)
     for wi in 0usize..self.workers { let _ = ws_wake(self.worker_ids[wi], self.sleeping) }
     var ti: USize = 0usize
@@ -515,6 +583,33 @@ impl TaskPool {
 
   pub fn shutdown(ref self) io -> Unit {
     if !self.shutdown_checked() { panic("TaskPool worker cannot shut down its own pool") }
+  }
+}
+
+// Compiler-only synchronous join. The producer holds one extra ticket
+// throughout publication, so a worker that finishes early never has to
+// wake it. Each admitted job also holds the pool's normal shutdown lease.
+fn ws_scoped_all(ref pool: TaskPool, jobs: RawPtr, count: USize) unsafe io -> Unit {
+  var tickets = to_int(count) + 1
+  let pending = addr_of(tickets)
+  let nested = pool.on_worker()
+  for i in 0usize..count {
+    let record = ptr_from_int(int_from_ptr(jobs) + i * 32usize)
+    store_u64(record, 24usize, to_u64(int_from_ptr(pending)))
+    if nested || !pool.dispatch_scoped(record) {
+      // A worker never waits on its own pool. Full or closed queues also
+      // fall back to synchronous execution, without dropping an arm.
+      ws_run_record(record)
+    }
+  }
+  if atomic_fetch_add_i64(pending, -1) == 1 { return }
+  loop {
+    let left = atomic_load_i64(pending)
+    if left < 0 { return }
+    if left == 0 { cpu_pause() }
+    else {
+      let _ = syscall(202, pending, 128, to_i32(left), ptr_from_int(0usize), ptr_from_int(0usize), 0)
+    }
   }
 }
 "###)

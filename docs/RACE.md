@@ -34,6 +34,15 @@ Run `build/sweat-stage2 test cache.swt --race`. The two writes conflict
 even when one worker finishes before the other accesses the box. Moving
 `value.set(7)` below `join()` establishes an order and removes the race.
 
+Each selected test runs in its own process. The runner checks one test
+at a time, even with `-j`, so the trace belongs to a single test while
+it runs. Use `--test-timeout-ms N` for a per-test deadline. `@ignore`,
+`--ignored`, `--include-ignored` and `--fail-fast` work as in ordinary
+test runs. An expected panic does not excuse a data race.
+
+Human output sends individual results to stderr and totals to stdout.
+`--format tap` and `--format junit` report the same test outcomes.
+
 ## What the detector observes
 
 The native compiler inserts probes in test binaries for the following
@@ -68,8 +77,10 @@ analysis.
 - Select one package or source file. This mode disables optimization and
   cannot be combined with coverage, affected-only selection, fuzzing, sanitization,
   workspace execution, cross-compilation or stage0.
-- The trace holds 524,287 records for the selected tests combined. Each
-  test can create up to 255 worker threads in addition to its main thread.
+- The default trace holds 524,287 records for the selected tests combined.
+  Set `SWEAT_RACE_MAX_MB` to a whole number from 1 to 256 to choose the
+  trace size in MiB. The header and each record occupy 32 bytes apiece.
+  Each test can create up to 255 worker threads in addition to its main thread.
   Per-test analysis bounds include 8 MiB of cumulative tracked byte ranges
   including initialization, 1,048,576 byte-address slots, 1,048,576 reader
   entries, 8,192 synchronization slots and bounded hash probing. A full

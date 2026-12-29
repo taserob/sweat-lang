@@ -165,6 +165,7 @@ class ValidationRejectionTests(unittest.TestCase):
             "if n > 0:\n    return x\nreturn 0",
             "i = 0\nwhile i < x:\n    i += 1\nreturn 0",
             "var = 1\nreturn var",
+            "defer = 1\nreturn defer",
             "match = 1\nreturn match",
             "len = 1\nreturn len",
             "_ = 1\nreturn 0",
@@ -445,6 +446,8 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(emitter("x = n\nx += 2\nreturn (x - 1) * 3\n"),
                          "q0 n = x:=n x+=2; (x-1)*3")
         self.assertEqual(emitter("return -(-n)\n"), "q0 n = -(-n)")
+        self.assertEqual(emitter("return n - -1"), "q0 n = n- -1")
+        self.assertEqual(emitter("return 0 - -n"), "q0 n = 0- -n")
         self.assertEqual(
             adapter.Emitter("edit", rewrite("return len(s)\n", "edit")).render(12),
             "q12 s = #s",
@@ -482,6 +485,29 @@ class ProofTests(unittest.TestCase):
         for source, expected in cases.items():
             with self.subTest(source=source):
                 self.assertEqual(emitter(source), expected)
+
+    def test_else_stays_with_its_original_condition(self):
+        # A colon body ending in a nested if would let the inner if take
+        # the outer else. The same rule applies inside an else-if chain.
+        branch = ("n < 4:\n    v += 1\n    if n == 0:\n        v = 7\n"
+                  "else:\n    v *= 3\nreturn v")
+        for header in ("if", "if n == 7:\n    v -= 7\nelif"):
+            self.assertIn("if n<4 {v++ if n==0 v=7} else v*=3",
+                          emitter(f"v = 2\n{header} {branch}"))
+        # A ternary's last operand can also consume an unbraced else.
+        nested = ("v = 1\nif n < 2:\n    if n == 0:\n        v += 1\n"
+                  "    else:\n        v += 10 // n\nelse:\n    v += n\nreturn v")
+        self.assertIn("if n<2 {v+=n==0?1:10/n} else v+=n", emitter(nested))
+
+    def test_contextual_names_keep_their_spelling_and_statement_boundaries(self):
+        loop = "u = 1\nwhile u < n:\n    v *= 2\n    u += 1\nreturn v"
+        for name in ("all", "sum", "count", "find", "steps", "streak", "perform"):
+            self.assertIn(f"v:=({name}) for ", emitter(f"{name} = n\nv = {name}\n" + loop))
+        by = ("by = 1\nu = 0\nwhile u < len(s):\n    by += s[u]\n"
+              "    u += 1\nreturn by")
+        self.assertIn("for u=s {by+=u}", emitter(by, task="edit"))
+        self.assertIn("comptime+=1 x:=n", emitter(
+            "comptime = n\ncomptime += 1\nx = n\nreturn comptime + x"))
 
     def test_signed_table_index_literals(self):
         for expr, expected in (
@@ -777,6 +803,26 @@ class V2IterationRewriteTests(unittest.TestCase):
         self.assertEqual(
             rules("i = 0\nwhile i < n:\n    i += 2\nreturn 0\n"), [])
 
+    def test_strides_need_the_last_step_and_the_next_test_to_fit(self):
+        m = adapter.INT_MAX
+        # The step reaches Int.max; it is the *next comparison* that traps.
+        offset = f"i = {m - 2}\nwhile i + 1 < {m}:\n    i += 2\nreturn 0"
+        self.assertEqual(rules(offset), [])
+        self.assertEqual(rules(offset.replace(f"< {m}", f"< {m - 1}")), ["offset"])
+        self.assertEqual(rules(offset.replace("+= 2", "+= 1")), ["offset"])
+        # The body would trap at Int.max, but stepping from Int.max-1
+        # overflows before we ever get there.
+        inclusive = f"i = {m - 1}\nwhile i <= n:\n    v = i + 1\n    i += 2\nreturn v"
+        self.assertEqual(rules(inclusive), [])
+        self.assertEqual(rules(inclusive.replace("+= 2", "+= 1")),
+                         ["inclusive_body_dominates_exit"])
+        self.assertEqual(rules(inclusive.replace("<= n", f"<= {m - 2}")), ["inclusive_literal"])
+
+    def test_byte_iteration_needs_an_earlier_length_definition(self):
+        loop = "v = 0\ni = 0\nwhile i < size:\n    v += s[i]\n    i += 1\n"
+        self.assertIn("for i=size", emitter(loop + "size = len(s)\nreturn v", task="edit"))
+        self.assertIn("sum i=s:i", emitter("size = len(s)\n" + loop + "return v", task="edit"))
+
     def test_v3_named_result_colon_bodies_and_hash_len(self):
         # A zero-initialized accumulator returned last becomes `->name=`;
         # a multi-statement control body in tail position becomes a
@@ -874,6 +920,37 @@ class GuardSemanticsTests(unittest.TestCase):
             emitter("v = 0\ni = 0\nwhile i < n:\n    if i > 1:\n"
                     "        x = i * 2\n        v += x + x\n    i += 1\nreturn v\n"),
             "q0 n = sum i=n if i>1:x:=i*2 x+x")
+
+    def test_reduction_tail_cannot_continue_a_prefix_statement(self):
+        src = "v = 0\ni = 0\nwhile i < n:\n    x = i\n    v += {}\n    i += 1\nreturn v"
+        for tail, expected in [("-x", "x:=i; -x"), ("(x+1)*2", "x:=i; (x+1)*2"),
+                               ("x+1", "x:=i x+1")]:
+            self.assertEqual(emitter(src.format(tail)), "q0 n = sum i=n:" + expected)
+
+    def test_fused_prefix_requires_a_private_scan_counter(self):
+        loop = ("v = 0\ni = 0\nwhile i < n:\n    j = 0\n"
+                "    while j < 2 and n > 0:\n        j += 1\n    if j == 2:\n"
+                "        v += 1\n    i += 1\n")
+        self.assertIn("all j=2:", emitter(loop + "return v"))
+        for outer in ("", "j = 9\n"):
+            for term in ("v+j", "j+v"):
+                self.assertIn("while j<2", emitter(outer + loop + "return " + term))
+        # The inner count can also be materialized inside an outer sum.
+        nested = ("z = 0\nk = 0\nwhile k < 2:\n" +
+                  "".join("    " + line for line in loop.splitlines(keepends=True)) +
+                  "    z += v + j\n    k += 1\nreturn z")
+        self.assertIn("while j<2", emitter(nested))
+
+    def test_nested_search_preserves_the_previous_scan_for_the_next_initializer(self):
+        loop = ("i = 0\nwhile i < 2:\n    k = {}\n    while k < 1:\n"
+                "        j = 0\n        while j < 2 and j <= i:\n            j += 1\n"
+                "        if j == 2:\n            return 1\n        k += 1\n"
+                "    i += 1\nreturn 0")
+        self.assertIn("any j=2:", emitter(loop.format("0")))
+        # The first scan leaves j at one. Reusing the value from entry
+        # would either run k's loop again or skip a division by zero.
+        for start in ("j", "0 // (1 - j)"):
+            self.assertIn("while j<2", emitter("j = n\n" + loop.format(start)))
 
     def test_outside_prefix_max_folds_seed_into_tail(self):
         # window shape: `v += digit` runs before the `i >= 4` test, so a
@@ -1145,6 +1222,21 @@ class AbsByteAndSubstitutionTrapTests(unittest.TestCase):
                     "    x = y * 2\n    v += x\n    i += 1\nreturn v + x\n"),
             "q0 n = var x; (sum i=n:y:=i+1 x=y*2 x)+x")
 
+    def test_reduction_used_as_an_index_stays_outside_brackets(self):
+        src = ("table = [0] * 257\nv = 0\ni = 0\nwhile i < n:\n"
+               "    v += 2\n    i += 1\nreturn ")
+        for index in ("v", "-v", "v+1", "1+table[v]", "v+1//n"):
+            with self.subTest(index=index):
+                self.assertIn("v:=(sum i=n:2) table[", emitter(src + f"table[{index}]"))
+        self.assertIn("v:=(sum i=s:i-48) s[v]", emitter(
+            "v = 0\ni = 0\nwhile i < len(s):\n    v += s[i] - 48\n"
+            "    i += 1\nreturn s[v]", task="edit"))
+        # An unrelated subscript still allows reduction substitution.
+        # Ordinary arithmetic can still inline into the index itself.
+        self.assertIn("(sum i=n:2)+table[n]", emitter(src + "v + table[n]"))
+        self.assertIn("v+=table[1i64/n]", emitter(
+            "table = [0] * 257\nv = 0\nx = 1 // n\nv += table[x]\nreturn v"))
+
     def test_guard_sees_previous_value_before_prefix(self):
         self.assertEqual(
             emitter("v = 0\ni = 0\nwhile i < len(s):\n    if x > 0:\n"
@@ -1311,6 +1403,67 @@ class DispatchTests(unittest.TestCase):
                       src.replace("    b = t", "    b = t\n    b += t")):
             self.assertNotIn("a, b=", arm(other))
 
+    def test_implicit_loop_ends_the_header_before_a_parallel_assignment(self):
+        src = ("v = 0\nb = 1\ni = 0\nwhile i < n:\n    t = v + b\n    v = b\n"
+               "    b = t\n    i += 1\nreturn v")
+        self.assertEqual(self.make(src).arm({"v": ""}), "b:=1 for {v, b=b, v+b}")
+
+    def test_default_loop_body_keeps_ambiguous_bindings_delimited(self):
+        text = ("v = 0\ni = 0\nwhile i < len(s):\n    if s[i] == 9:\n"
+                "        v += 8 - (v % 8)\n    else:\n        v += 1\n"
+                "    i += 1\nreturn v")
+        self.assertEqual(self.make(text, "edit").arm({"v": ""}), "for v+=x==9?8-v%8:1")
+        plain = "v = 0\ni = 0\nwhile i < n:\n    v = i\n    i += 1\nreturn v"
+        self.assertEqual(self.make(plain).arm({"v": ""}), "for:v=i")
+        for name in ("by", "digits", "bits", "quotients"):
+            changed = plain.replace("v", name).replace(f"{name} = i", f"{name} += 1")
+            changed = changed.replace("return " + name, "return " + name + " * 2")
+            body = self.make(changed).arm({"v": ""})
+            self.assertNotIn(f"for {name}++", body)
+
+    def test_bare_body_after_explicit_suffix_keeps_ambiguous_statements_delimited(self):
+        # A subscript assignment after an explicit bound is not taken
+        # bare by the parser (it would be read as part of the header),
+        # so the braced body stays; a plain assignment keeps its colon.
+        table = ("table = [0] * 257\ni = 0\nwhile i < 10:\n"
+                 "    table[i] = i\n    i += 1\nreturn table[0]")
+        self.assertEqual(self.make(table).arm({"v": ""}),
+                         "var table[257] for ..10 {table[i]=i} table[0]")
+        plain = "v = 0\ni = 0\nwhile i < 10:\n    v = i\n    i += 1\nreturn v"
+        self.assertEqual(self.make(plain).arm({"v": ""}), "for ..10:v=i")
+        # Inclusive containment uses the existing `to` range spelling;
+        # a contextual operand named `to` stays parenthesized/readable.
+        named = "to = 5\nif n >= 0 and n <= to:\n    return 1\nreturn 0"
+        self.assertEqual(self.make(named).arm({"v": ""}), "to:=5 flag n in 0 to(to)")
+        named_lo = "to = 5\nif n >= to and n <= 9:\n    return 1\nreturn 0"
+        self.assertEqual(self.make(named_lo).arm({"v": ""}), "to:=5 flag n in (to) to 9")
+
+    def test_nested_rotation_closes_the_implicit_header_in_either_branch(self):
+        src = ("v = 0\nb = 1\ni = 0\nwhile i < n:\n    if i > 0:\n"
+               "        t = v + b\n        v = b\n        b = t\n    i += 1\nreturn v")
+        self.assertEqual(self.make(src).arm({"v": ""}), "b:=1 for if i>0 {v, b=b, v+b}")
+        other = src.replace("i > 0:", "i > 0:\n        v += 2\n    else:")
+        self.assertEqual(self.make(other).arm({"v": ""}),
+                         "b:=1 for if i>0 v+=2 else {v, b=b, v+b}")
+
+    def test_steps_close_the_header_before_a_parallel_assignment(self):
+        src = ("v = 0\nb = 1\ni = 0\nwhile i < n:\n    t = v + b\n    v = b\n"
+               "    b = t\n    i += 1\nreturn i")
+        self.assertEqual(self.make(src).arm({"v": ""}), "b:=1 steps i while i<n {v, b=b, v+b}")
+        window = src.replace("i < n", "i < len(s) and s[i] != 65")
+        self.assertIn("steps .. while i<#s&&x!=65 {v, b=b, v+b}",
+                      self.make(window, "edit").arm({"v": ""}))
+        anonymous = src.replace("while i < n:", "j = n\nwhile j > 0:\n    j -= 1")
+        self.assertIn("steps while j>0 {j-- v, b=b, v+b}", self.make(anonymous).arm({"v": ""}))
+
+    def test_shared_digit_source_closes_the_header_before_a_rotation(self):
+        src = ("v = 0\nb = 1\nx = n\nwhile x > 0:\n    t = v + b + x % 2\n"
+               "    v = b\n    b = t\n    x //= 2\nreturn v")
+        self.assertIn("for bits bit=x:v, b=b, v+b+bit", self.make(src).arm({"v": ""}))
+        header, lines = adapter.dispatch([(i, self.make(src)) for i in range(3)], True)
+        self.assertIn("  digits of x\n", header)
+        self.assertEqual(list(lines.values()), ["for bits bit {v,b=b,v+b+bit}"] * 3)
+
     def test_private_squares_keep_initializers_and_traps_in_order(self):
         src = ("v = 0\ni = 0\nwhile i < len(s):\n    x = s[i] - 65\n    y = s[i+1] - 65\n"
                "    v += x * x + y * y\n    i += 2\nreturn v")
@@ -1392,6 +1545,13 @@ class DispatchTests(unittest.TestCase):
         self.assertNotIn("all inout", self.make(up).arm({"v": "", "p": " = 4"}))
         self.assertNotIn("all ", arm(up.replace("p += 1", "p += 2")))
 
+    def test_down_uses_the_formatter_spacing_for_its_lower_bound(self):
+        src = ("k = n\nwhile k > {}:\n    if k == 2:\n        return k\n"
+               "    k -= 1\nreturn 99")
+        for bound, text in [("-2", "down-2"), ("(k+1)//2", "down(k+1)/2"), ("0", "down 0")]:
+            self.assertEqual(self.make(src.format(bound)).arm({"v": ""}),
+                             f"find(99) k=n {text}:k==2")
+
     def test_steps_window_never_adds_a_length_guard_or_captures_a_name(self):
         src = "i = 0\nwhile s[i] > 9:\n    i += 1\nreturn i"
         arm = lambda s: self.make(s, "edit").arm({"v": ""})
@@ -1446,7 +1606,7 @@ class DispatchTests(unittest.TestCase):
                "    if s[i] < 65 or s[i] > 90:\n        return 0\n"
                "    i += 1\nreturn 1")
         arm = lambda s: self.make(s, "edit").arm({"v": ""})
-        self.assertEqual(arm(src), "flag #s!=0&&all:x in 65..=90")
+        self.assertEqual(arm(src), "flag #s!=0&&all:x in 65 to 90")
         self.assertTrue(arm(src.replace("return 0", "return 3", 1)).startswith("if #s==0 return 3 "))
 
     def test_streak_requires_a_private_counter_and_safe_reset(self):
@@ -1511,7 +1671,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("while", emitter(src.replace("i < n", "i <= n")))
         bounded = ("table = [0] * 257\ni = 1\nwhile i <= n:\n"
                    "    table[i] = i\n    i += 1\nreturn table[n]")
-        self.assertIn("for 1..= {table[i]=i}", self.make(bounded).arm({"v": ""}))
+        self.assertIn("for 1..= table[i]=i", self.make(bounded).arm({"v": ""}))
 
     def test_scaled_reductions_keep_order_and_private_state(self):
         def arm(src):
@@ -1520,6 +1680,8 @@ class DispatchTests(unittest.TestCase):
         base = ("acc = 1\nk = 1\nwhile k < n:\n"
                 "    acc = acc * (k + 3) // (k - 2)\n    k += 1\nreturn acc")
         self.assertEqual(arm(base), "product k=1..n over k-2:k+3")
+        self.assertEqual(arm(base.replace("k - 2", "-k")), "product k=1..n over-k:k+3")
+        self.assertEqual(arm(base.replace("k - 2", "(k+2)*3")), "product k=1..n over(k+2)*3:k+3")
         live = base.replace("k < n", "k <= n").replace("// (k - 2)", "% k").replace("k + 3", "k - 1")
         self.assertEqual(arm(live), "product while k=1..=n mod k:k-1")
         addition = live.replace("acc = 1", "acc = 0").replace("acc * (k - 1)", "(acc + (k - 1))")
@@ -1651,18 +1813,18 @@ class DispatchTests(unittest.TestCase):
         few = ["return len(s)//2", "return len(s)//2 + len(s)//2"]
         self.assertNotIn("  view ", group(*few)[0])
         source, arms = group(*few, "return (len(s)//2)*3")
-        self.assertIn("  view middle = #s / 2\n", source)
-        self.assertNotIn("  view length", source)
-        self.assertEqual(list(arms.values()), ["middle", "middle+middle", "middle*3"])
+        self.assertIn("  view half = #s / 2\n", source)
+        self.assertNotIn("  view len", source)
+        self.assertEqual(list(arms.values()), ["half", "half+half", "half*3"])
         source, arms = group("size = len(s)\nreturn size//2+size",
-                             "length = 7\nreturn length+len(s)//2+len(s)",
-                             "middle = len(s)\nreturn middle+(len(s)//2)*3",
+                             "len_v = 7\nreturn len_v+len(s)//2+len(s)",
+                             "half = 3\nreturn half+(len(s)//2)*3",
                              "return len(s)//0", "return (len(s)+2)//2",
                              "size = len(s)\nsize = 5\nreturn size//2")
-        self.assertIn("  view length2 = #s\n  view middle2 = #s / 2\n", source)
+        self.assertIn("  view len = #s\n  view half2 = #s / 2\n", source)
         self.assertEqual(list(arms.values()), [
-            "middle2+length2", "length:=7 length+middle2+length2", "length2+middle2*3",
-            "length2/0", "(length2+2)/2", "size:=length2 size=5 size/2",
+            "half2+len", "len_v:=7 len_v+half2+len", "half:=3 half+half2*3",
+            "len/0", "(len+2)/2", "size:=len size=5 size/2",
         ])
 
     def test_unused_position_is_discarded_only_for_statement_loops(self):
@@ -1681,6 +1843,12 @@ class DispatchTests(unittest.TestCase):
             return self.make(text).arm({"v": ""})
 
         self.assertIn("while t/=d exactly", emit(src))
+        self.assertIn("while (min) divides t t/=(min)", emit(src.replace("d", "min")))
+        length = "d = len(s)\nt = 12\nwhile t % d == 0:\n    t //= d\nreturn t"
+        self.assertNotIn(" exactly", self.make(length, "edit").arm({"v": ""}))
+        byte = ("v = 18\ni = 0\nwhile i < len(s):\n    while v % s[i] == 0:\n"
+                "        v //= s[i]\n    i += 1\nreturn v")
+        self.assertIn("while v/=x exactly", self.make(byte, "edit").arm({"v": ""}))
         self.assertIn("while t/=3 exactly", emit(src.replace("d", "3").replace("3 = 3\n", "")))
         for other in (src.replace("==", "!="), src.replace("== 0", "== 1"),
                       src.replace("t //=", "d //="), src.replace("//= d", "//= n"),
@@ -1714,7 +1882,7 @@ class DispatchTests(unittest.TestCase):
         self.assertNotIn("digits of", adapter.dispatch(entries[:2], True)[0])
         source, arms = adapter.dispatch(entries, True)
         self.assertIn("  digits of t\n", source)
-        self.assertEqual(list(arms.values()), ["steps(1) divisions(7)", "steps exact divisions(3)",
+        self.assertEqual(list(arms.values()), ["steps 1 divisions 7", "steps exact divisions 3",
                                                "sum bits", "z:=n sum bits of z"])
         # Bare statement bodies require an explicit source, so three
         # such loops still do not justify a default in the header.
@@ -1744,6 +1912,8 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(emit(bits.replace("2", "10")), "sum digits of t")
         self.assertIn("for bits bit2=t", emit("bit = 0\n" + bits.replace("v = 0", "v = 4")))
         self.assertIn("for bits bit=t v+=bit", emit(bits.replace("v = 0", "v = 5")))
+        contextual = bits.replace("t ", "perform ").replace("v = 0", "v = 5")
+        self.assertIn("for bits bit=(perform) v+=bit", emit(contextual))
         self.assertIn("for bits bit=t v+=bit+bit", emit(bits.replace("t % 2", "t % 2 + t % 2")))
         for rejected in (
             bits.replace("t > 0", "t != 0"), bits.replace("t > 0", "t > 1"),
@@ -1787,13 +1957,53 @@ class DispatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "loop binding"):
             adapter.dispatch([(2, conflict)], True)
 
+    def test_contextual_names_in_dispatch_initializers_and_word_operators(self):
+        for name in ("min", "max"):
+            src = f"{name} = 1\nif n > {name}:\n    {name} = n\nreturn {name}"
+            arm = self.make(src)
+            self.assertNotIn(name, adapter._common_locals([arm, arm]))
+            self.assertIn(f"if n>({name}) {{{name}=n}}", arm.arm({"v": ""}))
+        for name in ("to", "divides"):
+            src = f"{name} = n\nif n % {name} == 0:\n    return 1\nreturn 0"
+            self.assertIn(f"({name}) divides n?1:0", self.make(src).arm({"v": ""}))
+        src = "sum = n\nif sum % 2 == 0:\n    return 1\nreturn 0"
+        self.assertIn("(sum)%2==0", self.make(src).arm({"v": ""}))
+
+    def test_min_max_locals_are_separate_from_header_operands(self):
+        for name in ("min", "max"):
+            for test, header in (("n >= 0 and n < hi", "n in 0..hi"),
+                                 ("n >= 0 and n <= hi", "n in 0 to hi"),
+                                 ("n % hi == 0", "hi divides n")):
+                src = f"hi = 4\n{name} = 0\nif {test}:\n    {name} = n\nreturn {name}"
+                self.assertIn(f"if {header} {{{name}=n}}", self.make(src).arm({"v": ""}))
+        self.assertIn("if 2 divides n v max=n", self.make(
+            "v = 0\nif n % 2 == 0 and n > v:\n    v = n\nreturn v").arm({"v": ""}))
+
+    def test_removed_loop_index_still_blocks_a_shared_initializer(self):
+        src = ("v = k\nk = 0\nwhile k < len(s):\n    x = s[k]\n"
+               "    v += x\n    k += 1\nreturn v")
+        arms = [self.make(s, "edit") for s in (src, "k = 5\nreturn k", "k = 5\nreturn k+1")]
+        self.assertIn("var k v:=k", emitter(src, task="edit"))
+        self.assertNotIn("k", adapter._common_locals(arms))
+        _, lines = adapter.dispatch(list(enumerate(arms)), False)
+        self.assertIn("var k v=k", lines[0])
+
+    def test_inlined_length_result_must_survive_fallthrough(self):
+        src = ("v = len(s)\nif v > 0:\n    if s[0] == 65:\n"
+               "        return 7\nreturn v")
+        arm = self.make(src, "edit")
+        self.assertEqual(arm.arm({"v": ""}), "if #s>0 {if s[0]==65 return 7} #s")
+
     def test_input_type_and_contiguous_runs(self):
         a = self.make("return n")
         b = self.make("return n + 1")
         text = self.make("return len(s)", "edit")
         decl, lines = adapter.dispatch([(4, a), (5, b), (9, b)], True)
-        self.assertIn("  4..=5 {\n    n\n    n+1\n  }\n  9 n+1\n  _ 0", decl)
-        self.assertEqual(lines, {4: "n", 5: "n+1", 9: "9 n+1"})
+        self.assertIn("  4..=5, 9 {\n    n\n    n+1\n    n+1\n  }\n  _ 0", decl)
+        self.assertEqual(lines, {4: "n", 5: "n+1", 9: "n+1"})
+        decl_d, lines_d = adapter.dispatch([(4, a), (5, b), (9, b)], True, distinct=True)
+        self.assertIn("  4 n\n  5 n+1\n  9 n+1\n  _ 0", decl_d)
+        self.assertEqual(lines_d, {4: "4 n", 5: "5 n+1", 9: "9 n+1"})
         for entries in ([], [(1, a), (1, b)], [(2, b), (1, a)], [(3, text)]):
             with self.assertRaises(ValueError):
                 adapter.dispatch(entries, True)
@@ -1856,11 +2066,11 @@ class DispatchTests(unittest.TestCase):
                            "        v += table[j] + s[j] + s[j-1]\n"
                            "        j += 1\n    i += 1\nreturn v", "edit") for i in range(3)]
         two = adapter.dispatch(list(enumerate(group[:2])), False)
-        self.assertNotIn("  each j", two[0])
+        self.assertNotIn("  stream j", two[0])
         self.assertIn("for j=i:table[j]+=x+0", two[1][0])
         source, arms = adapter.dispatch(list(enumerate(group)), False)
-        self.assertIn("  each j, [back, y, _] = s\n  view column = table[j]\n", source)
-        self.assertEqual(arms[0], "sum before:column+=x+0 column+y+back")
+        self.assertIn("  stream j, [back, y, _] = s\n  view col = table[j]\n", source)
+        self.assertEqual(arms[0], "sum before:col+=x+0 col+y+back")
         self.assertEqual(adapter.dispatch(list(enumerate(group[:2])), False), two)
 
     def test_views_require_distinct_arms_and_avoid_all_existing_bindings(self):
@@ -1870,18 +2080,24 @@ class DispatchTests(unittest.TestCase):
 
         a = entry("(s[i] - 48) * (s[i] - 48)")
         b = entry("i * (s[i] - 48)")
-        c = entry("s[i] - 48 + decimal", "decimal = 2\n")
-        d = entry("i + s[i] - 48")
+        c = entry("s[i] - 48 + num", "num = 2\n")
+        # Unbounded `acc` cannot reassociate `(acc + s[i]) - 48`.
+        d = self.make("acc = 0\ni = 0\nwhile i < len(s):\n    acc = acc + s[i] - 48\n"
+                      "    i += 1\nreturn acc", "edit")
         short, _ = adapter.dispatch([(0, a), (1, b), (2, d)], False)
         self.assertNotIn("  view ", short)
         source, lines = adapter.dispatch([(0, a), (1, b), (2, c), (3, d)], False)
-        self.assertIn("  view decimal2 = x - 48\n", source)
-        self.assertEqual(lines[0], "sum:decimal2*decimal2")
-        self.assertEqual(lines[1], "sum:i*decimal2")
-        self.assertEqual(lines[2], "decimal:=2 sum:decimal2+decimal")
-        # An earlier add is checked before subtracting the offset.
-        self.assertEqual(lines[3], "sum:i+x-48")
+        self.assertIn("  view num2 = x - 48\n", source)
+        self.assertEqual(lines[0], "sum num2*num2")
+        self.assertEqual(lines[1], "sum i*num2")
+        self.assertEqual(lines[2], "num:=2 sum num2+num")
+        self.assertEqual(lines[3], "var acc for {acc=acc+x-48} acc")
         self.assertEqual(adapter.dispatch([(0, a), (1, b), (2, d)], False)[0], short)
+        # Lexically bounded index `i < #s` CAN reassociate `(i + s[i]) - 48 -> i + num`.
+        bounded = entry("i + s[i] - 48")
+        bsource, blines = adapter.dispatch([(0, a), (1, b), (2, bounded)], False)
+        self.assertIn("  view num = x - 48\n", bsource)
+        self.assertEqual(blines[2], "sum i+num")
 
     def test_byte_position_and_value_are_distinct_in_views(self):
         def item(expr):
@@ -1891,10 +2107,10 @@ class DispatchTests(unittest.TestCase):
         group = [(i, item(expr)) for i, expr in enumerate((
             "i == 0", "i == 0 or s[i] == 65", "i == 0 or s[i-2] == 0", "s[i] == 0"))]
         block, lines = adapter.dispatch(group, False)
-        self.assertIn("each i, [prior, _, x, _, _] = s", block)
+        self.assertIn("stream i, [prior, _, x, _, _] = s", block)
         self.assertIn("view first = i == 0", block)
-        self.assertEqual(lines[2], "count:first||prior==0")
-        self.assertEqual(lines[3], "count:x==0")
+        self.assertEqual(lines[2], "count first||prior==0")
+        self.assertEqual(lines[3], "count x==0")
 
     def test_fixed_window_preserves_guarded_reads_and_signed_order(self):
         def arm(src):
@@ -1946,20 +2162,20 @@ class DispatchTests(unittest.TestCase):
         unproved = item("s[i-1] < s[i]", "1", "17")
         self.assertNotIn("view rising", group(up, guarded, unproved)[0])
         block, lines = group(up, guarded, item("i>0 and s[i-1] < s[i]"), unproved)
-        self.assertIn("each i, [prev, x, _] = s", block)
+        self.assertIn("stream i, [prev, x, _] = s", block)
         self.assertIn("view rising = x > prev", block)
-        self.assertEqual(list(lines.values()), ["count 1..:rising", "count:i>0&&rising",
-                                                "count:i>0&&rising", "count 1..17:prev<x"])
+        self.assertEqual(list(lines.values()), ["count 1..:rising", "count i>0&&rising",
+                                                "count i>0&&rising", "count 1..17 prev<x"])
         block, lines = group(item("i==0"), item("i!=0"), item("i>0"),
                              item("i>0", before="    i -= 2\n"), item("i>0", "-2"))
         self.assertIn("view first = i == 0", block)
-        self.assertEqual(list(lines.values()), ["count:first", "count:!first", "count:!first",
+        self.assertEqual(list(lines.values()), ["count first", "count !first", "count !first",
                                                 "while:i-=2 if i>0 v++", "count i=-2..#s:i>0"])
         block, lines = group(item("s[i]<77"), item("s[i]>=77"),
                              item("s[i]<77 and s[i+1]<77"), item("s[i-1]<77"))
         self.assertIn("view below = x < 77", block)
-        self.assertEqual(list(lines.values()), ["count:below", "count:!below",
-                                                "count:below&&next<77", "count:prev<77"])
+        self.assertEqual(list(lines.values()), ["count below", "count !below",
+                                                "count below&&next<77", "count prev<77"])
 
     def test_indexed_views_keep_the_table_and_subscript(self):
         def entry(key, add="1", prefix=""):
@@ -1968,19 +2184,19 @@ class DispatchTests(unittest.TestCase):
                              "    i += 1\nreturn v", "edit")
         a = entry("s[i]-48")
         b = entry("s[i]-48", "i")
-        c = entry("s[i]-48", "bucket", "bucket = 42\n")
+        c = entry("s[i]-48", "bin", "bin = 42\n")
         d = entry("s[i]-49")
         e = entry("s[i-1]-48")
-        few = list(enumerate((a, b, d, e)))
+        few = list(enumerate((a, b, d)))
         short = adapter.dispatch(few, False)
         self.assertNotIn(" = table[", short[0])
-        source, lines = adapter.dispatch([*few, (4, c)], False)
-        self.assertIn("  view bucket2 = table[decimal]\n", source)
-        self.assertIn("bucket2++ bucket2", lines[0])
-        self.assertIn("bucket2+=i bucket2", lines[1])
+        source, lines = adapter.dispatch([*few, (3, e), (4, c)], False)
+        self.assertIn("  stream [pre, bin2, _] = table[s - 48]\n", source)
+        self.assertIn("bin2++ bin2", lines[0])
+        self.assertIn("bin2+=i bin2", lines[1])
         self.assertIn("table[x-49]", lines[2])
-        self.assertIn("table[prev-48]", lines[3])
-        self.assertIn("bucket2+=bucket bucket2", lines[4])
+        self.assertIn("pre++ pre", lines[3])
+        self.assertIn("bin2+=bin bin2", lines[4])
         self.assertEqual(adapter.dispatch(few, False), short)
 
     def test_indexed_views_distinguish_byte_and_position(self):
@@ -1990,9 +2206,9 @@ class DispatchTests(unittest.TestCase):
         group = [item(key, offset) for key in ("i", "s[i]") for offset in (1, 2, 3)]
         block, lines = adapter.dispatch(list(enumerate(group)), False)
         self.assertIn("  view slot = table[i]\n", block)
-        self.assertIn("  view bucket = table[x]\n", block)
+        self.assertIn("  view bin = table[x]\n", block)
         self.assertIn("slot++", lines[0])
-        self.assertIn("bucket++", lines[3])
+        self.assertIn("bin++", lines[3])
         self.assertTrue(all(k.endswith(" table[0]") for k in lines.values()))
 
     def test_spans_are_exact_repeatable_and_capture_free(self):
@@ -2008,9 +2224,9 @@ class DispatchTests(unittest.TestCase):
         items.append(entry("s[i] + inside", prefix="inside = 1\n"))
         source2, lines2 = adapter.dispatch(list(enumerate(items)), False)
         self.assertIn("  span inside2 = 1..#s - 1\n", source2)
-        self.assertEqual(lines2[0], "sum inside2:prev")
-        self.assertEqual(lines2[1], "sum inside2:next")
-        self.assertEqual(lines2[5], "inside:=1 sum inside2:x+inside")
+        self.assertEqual(lines2[0], "sum inside2 prev")
+        self.assertEqual(lines2[1], "sum inside2 next")
+        self.assertEqual(lines2[5], "inside:=1 sum inside2 x+inside")
         for i in (2, 3, 4):
             self.assertEqual(lines2[i], lines[i])
         self.assertEqual(adapter.dispatch(few, False), (source, lines))
@@ -2039,20 +2255,99 @@ class DispatchTests(unittest.TestCase):
         source = adapter.files()["suite.swt"]
         _, arms, _, frames = verify.parse_reference(source)
         self.assertEqual([arms[i] for i in range(96)], list(adapter.kernels().values()))
-        self.assertTrue(arms[44].startswith("44 "))
-        self.assertTrue(arms[77].startswith("77 "))
-        for replacement in ("0..=10", "0..=12", "1..=0", "12..=23"):
+        self.assertTrue(arms[25].startswith("25 "))
+        self.assertTrue(arms[30].startswith("30 "))
+        self.assertTrue(arms[71].startswith("71 "))
+        for replacement in ("0..=10", "0..=12", "1..=0", "12..=23", "44, 0..=11"):
             with self.assertRaises(SystemExit):
                 verify.parse_reference(source.replace("0..=11", replacement, 1))
         for replacement in ("  0 ", "  12 ", "  96 ", "  _ "):
             with self.assertRaises(SystemExit):
-                verify.parse_reference(source.replace("  44 ", replacement, 1))
+                verify.parse_reference(source.replace("  30 ", replacement, 1))
         lineno = next(line for (owner, line), key in frames.items() if key == b"q44")
         failure = (b"panic: index out of bounds at suite.swt:1 in run_num\n"
                    + f"  #0 run_num (suite.swt:{lineno})\n".encode())
         self.assertEqual(verify.panic_signature(failure, frames), (b"index out of bounds", b"q44"))
         self.assertIsNone(verify.panic_signature(failure.replace(b"run_num", b"run_txt"), frames))
         self.assertIsNone(verify.panic_signature(failure.replace(b"run_num", b"q44"), frames))
+
+    def test_wave2_numeric_rewrites_and_soundness(self):
+        def num_arm(src, moduli=None):
+            _, lines = adapter.dispatch([(0, self.make(src))], True, moduli)
+            return lines[0].removeprefix("0 ")
+
+        # Mod-bounded Fibonacci shift is valid ONLY when 2 <= M <= INT_MAX // 2.
+        fib_mod = ("a = 0\nb = 1\ni = 0\nwhile i < n:\n    t = (a + b) % 10007\n"
+                   "    a = b\n    b = t\n    i += 1\nreturn a")
+        self.assertEqual(num_arm(fib_mod), "fold 1,0 mod 10007 a+b")
+        fib_plain = fib_mod.replace(" % 10007", "")
+        self.assertNotIn("fold ", num_arm(fib_plain))
+        fib_huge = fib_mod.replace("10007", str((1 << 62) + 10))
+        self.assertNotIn("fold ", num_arm(fib_huge))
+
+        # `product 1..=K over i (n+1-i)` -> `product ..K over i+1 n-i` ONLY when K >= 2.
+        ch5 = "v = 1\ni = 1\nwhile i <= 5:\n    v = v * (n + 1 - i) // i\n    i += 1\nreturn v"
+        self.assertEqual(num_arm(ch5), "product ..5 over i+1 n-i")
+        self.assertNotIn("..1", num_arm(ch5.replace("<= 5", "<= 1")))
+
+        # `find ...` ONLY when P(0) is proved True & trap-free.
+        inv = "x = 1\nwhile x * n % 1009 != 1:\n    x += 1\nreturn x"
+        self.assertEqual(num_arm(inv), "find ... i*n%1009==1")
+        self.assertNotIn("find ...", num_arm(inv.replace("!= 1", "!= 0")))
+
+        # Dead symbolic zero-fill loop proof requires unconditional follow-up loop.
+        part = ("table = [0] * 257\ntable[0] = 1\ni = 1\nwhile i <= n:\n    table[i] = 0\n    i += 1\n"
+                "i = 1\nwhile i <= n:\n    j = i\n    while j <= n:\n"
+                "        table[j] = (table[j] + table[j - i]) % 10007\n        j += 1\n    i += 1\nreturn table[n]")
+        self.assertEqual(num_arm(part), "memo 1 1..= suffix += mod 10007 lag i")
+        # If table[i] = 0 is NOT followed by an unconditional 1..=n loop, it MUST stay (bounds trap!).
+        only_fill = "table = [0] * 257\ni = 1\nwhile i <= n:\n    table[i] = 0\n    i += 1\nreturn 0"
+        self.assertIn("table[i]=0", num_arm(only_fill))
+
+        # Primes, power, ratio.
+        tot = ("x = n\nv = n\np = 2\nwhile p * p <= x:\n    if x % p == 0:\n        v -= v // p\n"
+               "        while x % p == 0:\n            x //= p\n    p += 1\nif x > 1:\n    v -= v // x\nreturn v")
+        self.assertIn("for primes p", num_arm(tot))
+        pwr = ("x = n\nb = 13\nv = 1\nwhile x > 0:\n    if x % 2 == 1:\n        v = v * b % 1009\n"
+               "    b = b * b % 1009\n    x //= 2\nreturn v")
+        self.assertIn("power 13 mod 1009", num_arm(pwr))
+        rat = ("a = n\nb = 97\nv = 0\nwhile b > 0:\n    v += a // b\n    r = a % b\n"
+               "    a = b\n    b = r\nreturn v")
+        self.assertIn("sum ratio 97", num_arm(rat))
+
+    def test_wave2_text_and_bounded_reassociation_soundness(self):
+        def txt_arm(src, moduli=None):
+            _, lines = adapter.dispatch([(0, self.make(src, "edit"))], False, moduli)
+            return lines[0].removeprefix("0 ")
+
+        # Bounded modular pack `(h*17 + s[i] - 1) % 101` IS sound; huge mult or unbounded seed MUST NOT reassociate!
+        good_pack = "h = 0\ni = 0\nwhile i < len(s):\n    h = (h * 17 + s[i] - 1) % 101\n    i += 1\nreturn h"
+        self.assertEqual(txt_arm(good_pack), "pack 17 mod 101 x-1")
+        huge_mult = good_pack.replace("17", "100000000000000000")
+        self.assertNotIn("pack ", txt_arm(huge_mult))
+        unmod_pack = "h = 0\ni = 0\nwhile i < len(s):\n    h = h * 17 + s[i] - 1\n    i += 1\nreturn h"
+        self.assertNotIn("pack ", txt_arm(unmod_pack))
+
+        # Stream-mode `every`, `in s`, `runs`, `skip`, `toggle`, `diff`, `balance exact`, `find "..."`, `%%`.
+        self.assertEqual(txt_arm("if len(s) == 0:\n    return 0\ni = 0\nwhile i < len(s):\n"
+                                 "    if s[i] < 65 or s[i] > 90:\n        return 0\n    i += 1\nreturn 1"),
+                         'flag every in "A-Z"')
+        self.assertEqual(txt_arm("i = 1\nwhile i < 4:\n    j = 0\n    while j < len(s) and s[j] != i:\n"
+                                 "        j += 1\n    if j == len(s):\n        return 0\n    i += 1\nreturn 1"),
+                         "flag all 1..4 in s")
+        self.assertEqual(txt_arm("i = 0\nwhile i < len(s) - 1:\n    if s[i] == 51 and s[i + 1] == 55:\n"
+                                 "        return i\n    i += 1\nreturn -1"),
+                         'find "37"')
+        self.assertEqual(txt_arm("v = 0\ni = 0\nwhile i < len(s):\n    v += (s[i] - 48) * (1 + 2 * (i % 2))\n"
+                                 "    i += 1\nreturn (10 - v % 10) % 10"),
+                         "-sum:(x-48)*(1+i%2*2)%%10")
+        # Components `replace` MUST evaluate `s[i]-48` BEFORE `s[i+1]-48` (OOB trap order).
+        comp = ("table = [0] * 257\ni = 0\nwhile i < 10:\n    table[i] = i\n    i += 1\nv = 10\ni = 0\n"
+                "while i < len(s):\n    a = table[s[i] - 48]\n    b = table[s[i + 1] - 48]\n"
+                "    if a != b:\n        v -= 1\n        j = 0\n        while j < 10:\n"
+                "            if table[j] == b:\n                table[j] = a\n            j += 1\n"
+                "    i += 2\nreturn v")
+        self.assertEqual(txt_arm(comp), "fill 10 10-count by 2 replace 10 table[x-48],table[next-48]")
 
 
 class SharedTreeTests(unittest.TestCase):
@@ -2089,7 +2384,7 @@ class SharedTreeTests(unittest.TestCase):
         args, cwd, timeout = calls[0]
         self.assertEqual(args[0], "fake-tools/bin/sweat")
         self.assertEqual(args[1:3], ["build", "suite.swt"])
-        for flag in ("--release", "--strip", "--forbid-unsafe", "--no-cache", "-o", "suite"):
+        for flag in ("--release", "--strip", "--forbid-unsafe", "--no-cache", "--human", "-o", "suite"):
             self.assertIn(flag, args)
         self.assertEqual(cwd, Path("fake-tools"))
         self.assertEqual(timeout, 180)
@@ -2139,71 +2434,115 @@ class SharedTreeTests(unittest.TestCase):
             self.assertEqual(kernel, arms[index], task)
         self.assertIn("use std.env (arg_count, arg_view, ArgView)", source)
         self.assertIn("use std.io (StackBufWriter)", source)
-        self.assertIn("  digits of x\n  each i = n", source)
-        self.assertEqual(arms[0], "sum quotients(5)")
-        self.assertEqual(arms[1], "bisect last mid=n+1:mid*mid<=n")
-        self.assertEqual(arms[57], "bisect m=length:s[m]<53")
-        self.assertEqual(arms[12], "count:x!=32&&(first||prev==32)")
-        self.assertEqual(arms[13], "chain:prev==x")
-        self.assertNotIn("view later", source)
-        self.assertIn("  var p = 2\n", source)
-        self.assertEqual(arms[4], "flag n>=2&&all inout p while p*p<=n:n%p!=0")
-        self.assertEqual(arms[3], "while i=1, i*i<=n if i divides n:v+=i if i*i<n v+=n/i")
-        self.assertEqual(arms[7], "steps while x>1:if 2 divides x x/=2 else x=3*x+1")
-        self.assertEqual(arms[56], "for {bucket++} r:=middle steps .. while r>=slot:r-=slot")
-        self.assertEqual(arms[40], "find(0) k=length-1 down 0:all ..k:x==s[length-k+i]")
-        self.assertEqual(arms[87], "find:if below v-- else v++ v==0 -> i+1")
-        self.assertIn("for half..:steps k while", arms[41])
-        self.assertIn("at 2:if length!=5||x!=58", arms[21])
-        self.assertIn("at j=i:while j>0", arms[54])
-        self.assertIn("at j=(i+2)%length:x*z-y*next", arms[60])
-        self.assertEqual(arms[76], "76 steps(1) divisions(128)")
-        self.assertEqual(arms[9], "sum while 2..= mod i:7")
-        self.assertEqual(arms[78], "product over i+2:4*i+2")
-        self.assertEqual(arms[79], "product 1..=5 over i:n+1-i")
-        self.assertEqual(arms[17], "while:if x==37 i+=2 v++")
-        self.assertEqual(arms[81], "product while 2..= mod MOD:i")
-        self.assertEqual(arms[89], "while:if !below:v++ i+=2")
-        self.assertEqual(arms[27], "chain:rising")
-        self.assertIn("  view rising = x > prev\n", source)
-        self.assertIn("  view below = x < 53\n", source)
-        self.assertIn("slot=v", arms[42])
-        self.assertIn("const MOD: Int = 1000003", source)
-        self.assertIn("v%=MOD", source)
-        self.assertEqual(sum("MOD" in k for k in kernels.values()), 7)
-        self.assertEqual(source.count("for _="), 1)
-        self.assertEqual(arms[51], "sum bits")
-        self.assertEqual(arms[52], "steps exact divisions(2)")
-        self.assertEqual(arms[53], "pack bits(24)")
+        self.assertIn("  digits of x\n  stream i = n", source)
+        self.assertEqual(arms[0], "sum quotients 5")
+        self.assertEqual(arms[1], "bisect last ..= within")
+        self.assertEqual(arms[2], "v=n for primes p v-=v/p")
+        self.assertEqual(arms[3], "sum 1 while within if i divides n sq<n?i+n/i:i")
+        self.assertEqual(arms[4], "flag n>1&&all 2 while within:n%i!=0")
+        self.assertEqual(arms[5], "count primes")
+        self.assertEqual(arms[6], "fold 1,0 mod MOD a+b")
+        self.assertEqual(arms[7], "steps while x>1:x=2 divides x?x/2:3*x+1")
+        self.assertEqual(arms[8], "power 37 mod MOD")
+        self.assertEqual(arms[9], "sum while full mod i 7")
         self.assertEqual(arms[10], "pack digits")
-        self.assertIn("for bits bit:if bit==1", arms[8])
-        self.assertIn("view bucket = table[decimal]", source)
-        self.assertIn("max:bucket++ bucket", source)
-        self.assertEqual(arms[58], "find ..-1:x==51&&next==55")
-        self.assertIn("each i, [prev5, _, prev3, prior, prev, x, next, ahead, _, _, _] = s", source)
-        self.assertIn("each j, [back, y, z] = s\n  view column = table[j]", source)
-        self.assertIn("view slot = table[i]", source)
-        self.assertEqual(arms[32], "count before:y<x")
-        self.assertEqual(arms[39], "count tail:all 1..i:x!=y||prev!=back")
-        self.assertEqual(arms[55], "count after:x>y")
-        self.assertIn("view paired = next - 48", source)
-        self.assertIn("all:x==95", source)
-        self.assertIn("span tail = 1..#s", source)
-        self.assertIn("span pairs = 0..#s by 2", source)
-        self.assertIn("span inside = 1..#s - 1", source)
-        self.assertIn("  view length = #s\n  view middle = #s / 2\n  each ", source)
-        self.assertEqual(source.count("#s"), 5)
-        self.assertEqual(sum("length" in k for k in kernels.values()), 13)
-        self.assertEqual(sum("middle" in k for k in kernels.values()), 3)
-        self.assertIn("size:=length", arms[38])
-        self.assertEqual(arms[90], "sum.square inside:prev+next-2*x")
-        self.assertEqual(source.count(".square"), 4)
-        self.assertEqual(source.count(" by 2"), 1)
-        self.assertEqual(arms[74], "var x length*(sum i=s:x+=i i*i)-x*x")
-        self.assertEqual(sum(k.count("var ") for k in kernels.values()), 15)
-        self.assertEqual(source.count("var table[257]"), 2)
-        self.assertEqual(source.count(" min="), 5)
-        self.assertEqual(source.count(" max="), 7)
+        self.assertEqual(arms[11], "sum ratio 997")
+        self.assertEqual(arms[12], "count runs!=32")
+        self.assertEqual(arms[13], "chain prev==x")
+        self.assertEqual(arms[14], "fold a+(==9?8-a%8:1)")
+        self.assertEqual(arms[15], "count(1) !toggle==34&&==44")
+        self.assertEqual(arms[16], "count tail prev>96&&<91")
+        self.assertEqual(arms[17], "steps skip 2==37")
+        self.assertEqual(arms[18], "max(-1) balance exact==40")
+        self.assertEqual(arms[19], "(sum 2 divides len-i?2*num-(9 when high):num)%10")
+        self.assertEqual(arms[20], "flag pack 2 mod 7 num==0")
+        self.assertEqual(arms[21], "at 2:len==5&&==58&&(h:=two*10+one)<24&&(m:=sec*10+far)<60?h*60+m:-1")
+        self.assertEqual(arms[22], 'flag every in "_a-z"||!first&&in "0-9"')
+        self.assertEqual(arms[23], "flag all split(4) 46:v=0 every (first||v!=0)&&(v*=10 +=num)<256")
+        self.assertEqual(arms[24], "count fit prev<x>next")
+        self.assertEqual(arms[25], "25 sum.abs diff")
+        self.assertEqual(arms[26], "max x-mins 58")
+        self.assertEqual(arms[27], "chain prev<x")
+        self.assertEqual(arms[30], "30 max sums floor 0 mid")
+        self.assertEqual(arms[31], "right:=sum num find exclusive sum num==(right-=num)")
+        self.assertEqual(arms[32], "count before y<x")
+        self.assertEqual(arms[33], "count suffix sums y-53==0")
+        self.assertEqual(arms[35], "max rolling 5 num")
+        self.assertEqual(arms[36], "sum i=2*len:steps rev ..=i/2==(i+1)/2..")
+        self.assertEqual(arms[37], "find(len) tail i..==..len-i")
+        self.assertEqual(arms[38], "argmin lex s[(i+j)%len]")
+        self.assertEqual(arms[39], "count tail all before x!=y||prev!=back")
+        self.assertEqual(arms[40], "find(0) rev tail ..i==len-i..")
+        self.assertEqual(arms[41], "max ..half for half.. steps i..half==j..")
+        self.assertEqual(arms[42], "max memo 1+max before if y<x table[j]")
+        self.assertEqual(arms[43], "fold max(b,a+num)")
+        self.assertEqual(arms[44], "memo full 1+min d=[1,4,7] if i>=d lag d")
+        self.assertEqual(arms[45], "fold 1 mod MOD:(b when!=48)+(a when !first&&(prev==49||prev==50&&<55))")
+        self.assertEqual(arms[46], "var edge for ..-1 peaks i+num:if i==edge:if (edge=it)==i return -1 v++")
+        self.assertEqual(arms[47], "grid ..half,half.. edge i:min(diag+flag a!=b,up+1,left+1)")
+        self.assertEqual(arms[48], "65536*sum mod 65521 sums 1 into a+a")
+        self.assertEqual(arms[49], "256*sum mod 255 sums into a+a")
+        self.assertEqual(arms[50], "-sum num*(1+i%2*2)%%10")
+        self.assertEqual(arms[51], "sum bits")
+        self.assertEqual(arms[52], "steps exact divisions 2")
+        self.assertEqual(arms[53], "pack bits 24")
+        self.assertEqual(arms[54], "for insert x sum i*slot")
+        self.assertEqual(arms[55], "count after x>y")
+        self.assertEqual(arms[56], "for bin++ find ... sums slot>half")
+        self.assertEqual(arms[57], "bisect !high")
+        self.assertEqual(arms[58], 'find "37"')
+        self.assertEqual(arms[59], "find fit ahead==x!=next")
+        self.assertEqual(arms[60], "abs sum pair wrap x*z-y*next")
+        self.assertEqual(arms[61], "max pair after sq(x-y)+sq(next-z)")
+        self.assertEqual(arms[62], "sum.abs diff 2")
+        self.assertEqual(arms[63], "max peaks-x")
+        self.assertEqual(arms[64], "sum diff>0")
+        self.assertEqual(arms[65], "fold 10000 a+a*num/100")
+        self.assertEqual(arms[66], "fill 10 10-count pair replace 10 bin,peer")
+        self.assertEqual(arms[67], "memo 1 9 for pair if bin==1 peer=1")
+        self.assertEqual(arms[68], "max ++bin")
+        self.assertEqual(arms[69], "for min(a,b)+=num max(a,b)")
+        self.assertEqual(arms[70], "sum exclusive sum num")
+        self.assertEqual(arms[71], "71 max sums floor 0 mid")
+        self.assertEqual(arms[72], "sum.square pair x-next")
+        self.assertEqual(arms[73], "sum pair num*sec")
+        self.assertEqual(arms[74], "len*sum.square-sq(sum)")
+        self.assertEqual(arms[75], "2*count runs")
+        self.assertEqual(arms[76], "steps 1 divisions 128")
+        self.assertEqual(arms[77], "pack.zigzag 19 mod MOD diff num")
+        self.assertEqual(arms[78], "product over i+2 4*i+2")
+        self.assertEqual(arms[79], "product ..5 over i+1 n-i")
+        self.assertEqual(arms[80], "memo 1 full suffix += mod MOD lag i")
+        self.assertEqual(arms[81], "product while full mod MOD")
+        self.assertEqual(arms[82], "find ... i*n%1009==1")
+        self.assertEqual(arms[83], "pack 31 mod 65537")
+        self.assertEqual(arms[84], "pack 26 mod MOD (x-84)%26")
+        self.assertEqual(arms[85], "flag all 97..123 in s")
+        self.assertEqual(arms[86], 'count in "aeiou"')
+        self.assertEqual(arms[87], "find balance high==0 -> i+1")
+        self.assertEqual(arms[88], "last balance ..=8 high")
+        self.assertEqual(arms[89], "count skip 2 high")
+        self.assertEqual(arms[90], "sum.square diff diff")
+        self.assertEqual(arms[91], "sum fit mid*past")
+        self.assertEqual(arms[92], "count tail mid*lag<0")
+        self.assertEqual(arms[93], "count bin++==0")
+        self.assertEqual(arms[94], "for bin++ argmax ..10 slot")
+        self.assertEqual(arms[95], "sum bin++")
+        self.assertIn("const MOD: Int = 1000003", source)
+        self.assertEqual(sum("MOD" in k for k in kernels.values()), 7)
+        self.assertNotIn("  var p = 2\n", source)
+        self.assertIn("  var table[257], a, b\n", source)
+        self.assertIn("  view sq = i * i\n  view within = sq <= n\n  span full = 1..=n\n", source)
+        self.assertIn("  view len = #s\n  view half = #s / 2\n", source)
+        self.assertIn("  stream i, [_, prev, x, next, ahead] = s\n", source)
+        self.assertIn("  stream [two, one, num, sec, far] = s - 48\n", source)
+        self.assertIn("  stream [past, _, lag, mid, _, _, _] = s - 53\n", source)
+        self.assertIn("  stream [_, bin, peer] = table[s - 48]\n", source)
+        self.assertIn("  view high = x >= 53\n  view first = i == 0\n  view slot = table[i]\n", source)
+        self.assertIn("  span pair = 0..#s by 2\n  span tail = 1..#s\n", source)
+        self.assertIn("  stream j, [back, y, z] = s\n", source)
+        self.assertNotIn("view later", source)
+        self.assertEqual(source.count("table[257]"), 2)
         self.assertEqual(source.count(";"), 0)
         self.assertIn("dispatch run_txt(selector, s: ArgView) -> v", source)
         self.assertNotIn("; else", source)

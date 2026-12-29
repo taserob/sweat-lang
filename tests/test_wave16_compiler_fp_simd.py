@@ -725,6 +725,47 @@ def check_disassembly(compiler: Path, tmp: Path) -> None:
     print("  [PASS] Disassembly & codegen checks (x86-64 release, x86-64 --no-simd, AArch64, WASM32)")
 
 
+def check_fma_calls(compiler: Path, tmp: Path) -> None:
+    src = tmp / "fma_calls.swt"
+    src.write_text(r"""module main
+use std.rt (hw_f32_fma, hw_f64_fma, hw_fma_ok, to_f32, to_f64)
+use std.io (println)
+@inline(never) fn next(inout state: Int) -> F64 {
+  state += 1
+  to_f64(state)
+}
+@inline(never) fn right(inout state: Int) unsafe -> F64 {
+  2.0 + hw_f64_fma(next(inout state), next(inout state), next(inout state))
+}
+@inline(never) fn left(inout state: Int) unsafe -> F32 {
+  hw_f32_fma(to_f32(next(inout state)), to_f32(next(inout state)), to_f32(next(inout state))) * 2.0f32
+}
+fn main() unsafe io {
+  if !hw_fma_ok() { println("unavailable"); return }
+  var state = 0
+  assert right(inout state) == 7.0
+  assert state == 3
+  assert left(inout state) == 52.0f32
+  assert state == 6
+  println("ok")
+}
+""")
+    qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+    for target, prefix in [("x86_64-linux", []), ("aarch64-linux", [qemu] if qemu else [])]:
+        if target == "aarch64-linux" and not qemu:
+            continue
+        outputs = []
+        for mode in ("--no-opt", "--release"):
+            exe = tmp / f"calls-{target}{mode}"
+            build = run_cmd([str(compiler), "build", str(src), "--no-cache", "--target", target, mode, "-o", str(exe)])
+            assert build.returncode == 0, build.stderr
+            run = run_cmd([*prefix, str(exe)])
+            assert run.returncode == 0 and run.stdout in ("ok\n", "unavailable\n"), (target, mode, run)
+            outputs.append(run.stdout)
+        assert outputs[0] == outputs[1], (target, outputs)
+        print(f"  [PASS] {target} FMA call order and live operands: {outputs[0].strip()}")
+
+
 def run_ieee_matrix(compiler: Path, tmp: Path) -> None:
     src_text, expected_fma64 = build_ieee_test_source()
     src = tmp / "ieee_w16.swt"
@@ -865,6 +906,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="sweat_w16_") as td:
         tmp = Path(td)
         print(f"Wave 16 Verification ({compiler}):")
+        check_fma_calls(compiler, tmp)
         run_ieee_matrix(compiler, tmp)
         check_disassembly(compiler, tmp)
         if args.bench or args.baseline is not None:

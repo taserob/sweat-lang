@@ -77,6 +77,19 @@ pub dispatch choose(key: Int, n) -> answer {
   21 while:if i==1 i++ answer+=i
   22 while 1..-1 by 2:answer+=i
   23 while i=1, i*i<=n answer+=i
+  24 for answer+=i
+  25 for answer++
+  26 for bins[i]=i+1 bins[2]
+  27 for while answer<i answer++
+  28 while if answer<2 {true} else {false} {answer++}
+  29 for return i+1 99
+  30 var sum for sum max=i sum
+  31 for j=3 answer+=j
+  32 while input--1<4 input++ input
+  33 for break 7
+  34 for continue 8
+  35 var count count+=1 for count++ count
+  36 while input/=2 exactly input
   9223372036854775807 key
   _ key+n
 }
@@ -418,6 +431,14 @@ fn main() io {
   assert choose(19, 2) == 0 && choose(19, 1) == 17
   assert choose(20, 5) == 3 && choose(20, 0) == 0
   assert choose(21, 5) == 9 && choose(22, 7) == 9 && choose(23, 9) == 6
+  assert choose(24, 4) == 6 && choose(24, -2) == 0
+  assert choose(25, 5) == 5 && choose(26, 4) == 3
+  assert choose(27, 4) == 3 && choose(28, 0) == 2
+  assert choose(29, 0) == 99 && choose(29, 3) == 1
+  assert choose(30, 7) == 6 && choose(31, 6) == 3
+  assert choose(32, 1) == 3 && choose(32, 7) == 7
+  assert choose(33, 3) == 7 && choose(34, 3) == 8
+  assert choose(35, 5) == 6 && choose(36, 24) == 3
   assert choose(37, 2) == 39
   var a = [1, 5, 3, 3]
   assert positioned(0,a)==9 && positioned(1,a)==11 && positioned(2,a)==7
@@ -827,6 +848,10 @@ sum  1..-1 : running + i
 61 pack  7  mod  19  : i + 2
 62 pack  n  j = n : j
 63 pack  3  odd mod 11 : i
+64 for   running += i  running
+65 for bins[ i ] = i
+66 for  if i > 0 v++
+67 for  running++  running
 _  -1
 }
 
@@ -838,7 +863,7 @@ fn normal(x: Int) -> Int { x + 1 }
     p = run(compiler, *fmt)
     assert p.returncode == 0, p.stderr
     lines = path.read_text().splitlines()
-    assert lines[2:80] == [
+    assert lines[2:84] == [
         "pub dispatch price(k, n) -> v {", "  var running = n", "  var bins[32]", "  digits of running", "  view previous = n - 1", "  each i = n",
         "  view first = i == 0", "  view slot = bins[i]", "  span odd = 1..=n by 2",
         "  each other = n", "  view column = bins[other]", "  span part = 2..n",
@@ -872,6 +897,8 @@ fn normal(x: Int) -> Int { x + 1 }
         "  60 if 2 divides running {while running/=2 exactly} v=running",
         "  61 pack 7 mod 19:i+2", "  62 pack n j=n:j",
         "  63 pack 3 odd mod 11:i",
+        "  64 for running+=i running", "  65 for bins[i]=i",
+        "  66 for if i>0 v++", "  67 for running++ running",
         "  _ -1",
     ], lines
     assert run(compiler, *fmt, "--check").returncode == 0

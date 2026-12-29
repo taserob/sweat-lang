@@ -2,11 +2,13 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import platform
 import re
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -225,6 +227,101 @@ test "overflow" {
 '''
 
 
+REPORTS = r'''module main
+use std.io (println)
+use std.thread (Thread)
+var shared: Int = 0
+
+test "first" { println("[FAIL] first") }
+@ignore
+test "ignored" { assert false }
+@should_panic
+test "expected" { assert false }
+@should_panic
+test "mixed" {
+  let t = Thread.start(fn() -> Int { shared })
+  shared += 1
+  let _ = t.join()
+  assert false
+}
+test "last" { println("[PASS] extra") }
+'''
+
+
+def check_reports(path, run):
+    path.write_text(REPORTS)
+    human = run('--race', '--human')
+    assert human.returncode == 1, human
+    assert human.stdout == 'test result: 3 passed; 1 failed; 1 ignored\n', human
+    assert '[IGNORED] ignored' in human.stderr and '[FAIL] mixed' in human.stderr, human
+    result = run('--race', '--json', '-j', '4')
+    assert result.returncode == 1, result
+    summary = json.loads(result.stdout)
+    assert (summary['passed'], summary['failed'], summary['ignored']) == (3, 1, 1), result
+    expected = [('first', 'pass'), ('ignored', 'ignored'), ('expected', 'pass'),
+                ('mixed', 'fail'), ('last', 'pass')]
+    assert [(t['name'], t['status']) for t in summary['tests']] == expected, result
+    assert [t['name'] for t in summary['tests'] if 'race' in t] == ['mixed'], result
+    assert 'prior' in summary['tests'][3]['race'], result
+    for closed in ((0,), (2,), (0, 2), (1,), (0, 1, 2)):
+        clean = run('--race', '--json', '--filter', 'first', closed=closed)
+        assert clean.returncode == 0, (closed, clean)
+        conflict = run('--race', '--json', closed=closed)
+        assert conflict.returncode == 1, (closed, conflict)
+        if 1 not in closed:
+            assert json.loads(clean.stdout)['passed'] == 1, (closed, clean)
+            cases = json.loads(conflict.stdout)['tests']
+            assert [(t['name'], t['status']) for t in cases] == expected
+            assert 'prior' in cases[3]['race'], (closed, conflict)
+    stopped = run('--race', '--json', '--fail-fast', '-j', '4')
+    assert stopped.returncode == 1, stopped
+    assert [(t['name'], t['status']) for t in json.loads(stopped.stdout)['tests']] == expected[:-1]
+    ignored = run('--race', '--json', '--ignored')
+    assert ignored.returncode == 1, ignored
+    failure, = json.loads(ignored.stdout)['tests']
+    assert failure['name'] == 'ignored' and failure['reason'] == 'exit' and 'race' not in failure
+    included = run('--race', '--json', '--include-ignored')
+    assert included.returncode == 1 and json.loads(included.stdout)['failed'] == 2, included
+
+    tap = run('--race', '--format=tap')
+    assert tap.returncode == 1, tap
+    assert tap.stdout.splitlines()[:2] == ['TAP version 13', '1..5'], tap
+    assert [line for line in tap.stdout.splitlines() if line.startswith(('ok ', 'not ok '))] == [
+        'ok 1 - first', 'ok 2 - ignored # SKIP ignored', 'ok 3 - expected',
+        'not ok 4 - mixed', 'ok 5 - last'], tap
+    junit = run('--race', '--format=junit')
+    assert junit.returncode == 1, junit
+    xml = ET.fromstring(junit.stdout)
+    assert xml.attrib == {'tests': '5', 'failures': '1', 'skipped': '1'}, junit
+    cases = xml.findall('testsuite/testcase')
+    assert [case.get('name') for case in cases] == [name for name, _ in expected], junit
+    assert cases[1].find('skipped') is not None
+    assert cases[3].find('failure').get('message') == 'race'
+
+    # Clean outcomes survive later trace exhaustion. The two workers fit
+    # separately in 1 MiB and overflow when run together.
+    worker = OVERFLOW.split('test "overflow"', 1)[1].replace('525000', '20000')
+    path.write_text(OVERFLOW.split('test "overflow"', 1)[0] +
+                    'test "left"' + worker + 'test "right"' + worker)
+    for flags, statuses in [((), ['pass', 'fail']), (('--filter', 'right'), ['pass'])]:
+        result = run('--race', '--json', *flags, budget='1')
+        assert result.returncode == int('fail' in statuses), result
+        tests = json.loads(result.stdout)['tests']
+        assert [t['status'] for t in tests] == statuses, result
+        assert 'race' not in tests[0]
+        if not flags:
+            assert tests[1]['race'] == {'incomplete': True}, result
+    for budget in ('2', '9' * 100):
+        result = run('--race', '--json', budget=budget)
+        assert result.returncode == 0 and json.loads(result.stdout)['passed'] == 2, result
+
+    path.write_text('module main\ntest "slow" { loop {} }\ntest "next" { assert true }\n')
+    result = run('--race', '--json', '--test-timeout-ms', '500')
+    assert result.returncode == 1, result
+    slow, following = json.loads(result.stdout)['tests']
+    assert slow['reason'] == 'timeout' and following['status'] == 'pass', result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/sweat-stage2")
@@ -233,9 +330,18 @@ def main():
         path = Path(tmp) / 'race.swt'
         path.write_text(PROGRAM)
 
-        def run(*flags, cmd="test"):
+        def run(*flags, cmd="test", budget=None, closed=()):
+            def close_streams():
+                for fd in closed:
+                    os.close(fd)
+
+            env = os.environ.copy()
+            env.pop('SWEAT_RACE_MAX_MB', None)
+            if budget is not None:
+                env['SWEAT_RACE_MAX_MB'] = budget
             return subprocess.run([compiler, cmd, path, *flags], timeout=30,
-                                  text=True, capture_output=True)
+                                  text=True, capture_output=True, env=env,
+                                  preexec_fn=close_streams if closed else None)
 
         if platform.machine() != 'x86_64':
             assert run('--race').returncode != 0
@@ -277,8 +383,11 @@ def main():
         filtered = run('--race', '--filter', 'safe', '--human')
         assert filtered.returncode == 0 and 'race detected' not in filtered.stderr, filtered
         assert filtered.stderr.count('[PASS]') == len(safe), filtered
+        assert filtered.stdout.endswith(f'test result: {len(safe)} passed; 0 failed; 0 ignored\n'), filtered
         failure = run('--race', '--filter', 'racy box', '--human')
         assert failure.returncode == 1 and '[FAIL] racy box' in failure.stderr, failure
+        matched = sum('racy box' in name for name in racy)
+        assert failure.stdout.endswith(f'test result: 0 passed; {matched} failed; 0 ignored\n'), failure
         for flag in ('--coverage', '--fuzz', '--affected', '--workspace', '--sanitize'):
             assert run('--race', flag).returncode != 0, flag
         assert run('--race', cmd='check').returncode != 0
@@ -286,8 +395,10 @@ def main():
         full = run('--race', '--human')
         assert full.returncode != 0 and 'event buffer full' in full.stderr, full
         assert '[FAIL] overflow' in full.stderr, full
+        assert full.stdout == 'test result: 0 passed; 1 failed; 0 ignored\n', full
         summary = json.loads(run('--race', '--json').stdout)
         assert not summary['ok'] and summary['tests'][0]['race']['incomplete']
+        check_reports(path, run)
         print(f'Race detection passed {len(safe)} safe and {len(racy)} racy cases, filter and overflow')
 
 

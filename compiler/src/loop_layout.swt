@@ -1,0 +1,716 @@
+module sweatc.loop_layout
+
+// Place whole functions after relaxation. Startup code, the cold tail and
+// per-function padding are fixed. No instructions or padding are added.
+use std.rt (ctz, popcnt, load_u32, load_u64, store_u32, store_u64, to_u32, to_u64, to_usize)
+use sweatc.sys (ptr_add, load_u16_le, store_u16_le)
+use sweatc.mem (
+  Arena, ByteBuf, U32Vec, arena_alloc, arena_calloc, memcpy_raw,
+  bbuf_u32_le, bbuf_u64_le, u32vec_get
+)
+use sweatc.elf (ElfSymList, PieLayout, elf_seg_vaddr_of, elf_pie_layout_demand, pie_text_offset)
+use sweatc.x64 (X64Asm, FIX_STRIDE, FIXUP_CANCELLED)
+use sweatc.backtrace (BtBuilder, BTLINE_STRIDE)
+
+const MAX_WAVE: USize = 512usize
+const PAGE: USize = 4096usize
+const WINDOW: USize = 10usize
+const RECORD: USize = 24usize
+
+// Symbol index, preferred origins mod 32 and 64, relaxed size, leading pad.
+// Keep the pre-link size to detect cuts made later by tail-table packing.
+pub(pkg) fn record_body(inout a: Arena, inout entries: ByteBuf, symbol: USize, size: USize,
+                        pad: USize, narrow: U32, wide: U64) unsafe {
+  bbuf_u32_le(inout a, inout entries, to_u32(symbol))
+  bbuf_u32_le(inout a, inout entries, narrow)
+  bbuf_u64_le(inout a, inout entries, wide)
+  bbuf_u32_le(inout a, inout entries, to_u32(size))
+  bbuf_u32_le(inout a, inout entries, to_u32(pad))
+}
+
+struct Wave {
+  entries: RawPtr
+  count: USize
+  strip_pad: Bool
+  span: [U32; MAX_WAVE]
+  order: [U32; MAX_WAVE]
+}
+
+struct Packing {
+  picked: [Bool; MAX_WAVE]
+  order: [U32; MAX_WAVE]
+  path: RawPtr
+}
+
+// Maximize the number of remaining small bodies packed into exact `cap` bytes:
+// collect unpicked bodies in ascending span order, take the greedy smallest-first
+// prefix of maximum cardinality k, and if slack > 0 search for a 1-swap or 2-swap
+// that hits `cap` exactly while preserving cardinality k (or k - 1).
+fn fill_page_max_count(ref w: Wave, inout pack: Packing, at: USize, cap: USize) unsafe -> USize {
+  var rem = [0u32; MAX_WAVE]
+  var nrem = 0usize
+  for i in 0usize..w.count {
+    let id = to_usize(w.order[i])
+    if !pack.picked[id] {
+      rem[nrem] = to_u32(id)
+      nrem += 1usize
+    }
+  }
+  var max_k = 0usize
+  var base_sum = 0usize
+  while max_k < nrem {
+    let sz = to_usize(w.span[to_usize(rem[max_k])])
+    if base_sum + sz > cap { break }
+    base_sum += sz
+    max_k += 1usize
+  }
+  if max_k == 0usize { return 0usize }
+  var try_k = max_k
+  var sum = base_sum
+  var attempts = 0usize
+  while try_k > 0usize && attempts < 2usize {
+    let slack = cap - sum
+    if slack == 0usize {
+      for i in 0usize..try_k {
+        let id = to_usize(rem[i])
+        pack.order[at + i] = to_u32(id)
+        pack.picked[id] = true
+      }
+      return at + try_k
+    }
+    var a = try_k
+    while a > 0usize {
+      a -= 1usize
+      let need = to_usize(w.span[to_usize(rem[a])]) + slack
+      for b in try_k..nrem {
+        let sb = to_usize(w.span[to_usize(rem[b])])
+        if sb == need {
+          for i in 0usize..try_k {
+            let idx = if i == a { b } else { i }
+            let id = to_usize(rem[idx])
+            pack.order[at + i] = to_u32(id)
+            pack.picked[id] = true
+          }
+          return at + try_k
+        }
+        if sb > need { break }
+      }
+    }
+    if try_k >= 2usize && nrem >= try_k + 2usize {
+      var a2 = try_k
+      while a2 > 1usize {
+        a2 -= 1usize
+        let sa2 = to_usize(w.span[to_usize(rem[a2])])
+        var a1 = a2
+        while a1 > 0usize {
+          a1 -= 1usize
+          let target = to_usize(w.span[to_usize(rem[a1])]) + sa2 + slack
+          var lo = try_k
+          var hi = nrem - 1usize
+          while lo < hi {
+            let s2 = to_usize(w.span[to_usize(rem[lo])]) + to_usize(w.span[to_usize(rem[hi])])
+            if s2 == target {
+              for i in 0usize..try_k {
+                let idx = if i == a1 { lo } else if i == a2 { hi } else { i }
+                let id = to_usize(rem[idx])
+                pack.order[at + i] = to_u32(id)
+                pack.picked[id] = true
+              }
+              return at + try_k
+            }
+            if s2 < target { lo += 1usize } else { hi -= 1usize }
+          }
+        }
+      }
+    }
+    try_k -= 1usize
+    if try_k > 0usize { sum -= to_usize(w.span[to_usize(rem[try_k])]) }
+    attempts += 1usize
+  }
+  0usize
+}
+
+// Record the first way to fill each amount. Shift the reachable sums by
+// one function size at a time, high words first so no body is used twice.
+// Only a newly reached sum needs a predecessor; the path for zero is empty.
+fn fill_page(ref w: Wave, inout pack: Packing, at: USize, cap: USize, max_card: Bool) unsafe -> USize {
+  assert cap > 0usize && cap <= 2usize * PAGE
+  if max_card {
+    let best = fill_page_max_count(w, inout pack, at, cap)
+    if best != 0usize { return best }
+  }
+  var reach = [0u64; 129]
+  reach[0] = 1u64
+  let last = cap >> 6usize
+  let goal = 1u64 << to_u64(cap & 63usize)
+  let mask = goal | (goal - 1u64)
+  for step in 0usize..w.count {
+    // Prefer small functions on max-cardinality pages, else fill largest first.
+    let pos = if max_card { step } else { w.count - 1usize - step }
+    let id = to_usize(w.order[pos])
+    if pack.picked[id] { continue }
+    let size = to_usize(w.span[id])
+    if size > cap { continue }
+    let words = size >> 6usize
+    let bits = size & 63usize
+    var j = last + 1usize
+    while j > words {
+      j -= 1usize
+      let src = j - words
+      var shifted = reach[src] << to_u64(bits)
+      if bits != 0usize && src > 0usize {
+        shifted = shifted | (reach[src - 1usize] >> to_u64(64usize - bits))
+      }
+      if j == last { shifted = shifted & mask }
+      let old = reach[j]
+      var fresh = shifted & (old ^ 0xffffffffffffffffu64)
+      reach[j] = old | shifted
+      while fresh != 0u64 {
+        let bit = to_usize(ctz(fresh))
+        store_u16_le(pack.path, (j * 64usize + bit) * 2usize, to_u32(id))
+        fresh = fresh & (fresh - 1u64)
+      }
+    }
+    if (reach[last] & goal) != 0u64 { break }
+  }
+  if (reach[last] & goal) == 0u64 { return 0usize }
+  var left = cap
+  var out = at
+  while left > 0usize {
+    let id = to_usize(load_u16_le(pack.path, left * 2usize))
+    assert id < w.count && !pack.picked[id]
+    pack.order[out] = to_u32(id)
+    pack.picked[id] = true
+    left -= to_usize(w.span[id])
+    out += 1usize
+  }
+  out
+}
+
+fn seg0_page_count(ref base: PieLayout) -> USize {
+  if base.seg_cnt == 0usize { return 1usize }
+  let n = (base.text_off + base.seg_src[1] + PAGE - 1usize) / PAGE
+  if n < 1usize { 1usize } else if n > 2usize { 2usize } else { n }
+}
+
+// Fill every page but the last exactly, or leave island membership alone.
+// The cold load's program header is unnecessary if its tail fits too.
+fn pack_pages(inout a: Arena, inout w: Wave, first: USize, cold: USize, text: USize,
+              ref base: PieLayout) unsafe -> USize {
+  if base.seg_cnt == 0usize { return 0usize }
+  let pages = base.seg_cold_idx
+  let seg0_p = seg0_page_count(base)
+  let extra_ph: USize = if base.separate_ro { 2usize } else { 1usize }
+  let small = pie_text_offset(to_u32(pages + extra_ph), true)
+  let total_p = seg0_p + pages - 1usize
+  let header = if base.seg_cnt == pages || text + small <= total_p * PAGE { small } else { base.text_off }
+  if first + header >= seg0_p * PAGE || header + cold <= (total_p - 1usize) * PAGE { return 0usize }
+  if base.seg_cnt > pages && cold + header > total_p * PAGE { return 0usize }
+  var old_count = 0usize
+  var pc = first
+  for i in 0usize..w.count {
+    pc += to_usize(w.span[i])
+    if pc <= base.seg_src[1] { old_count += 1usize }
+    var pos = i
+    while pos > 0usize && w.span[to_usize(w.order[pos - 1usize])] > w.span[i] {
+      w.order[pos] = w.order[pos - 1usize]
+      pos -= 1usize
+    }
+    w.order[pos] = to_u32(i)
+  }
+  var pack = Packing(picked: [false; MAX_WAVE], order: [0u32; MAX_WAVE],
+                     path: arena_alloc(inout a, (2usize * PAGE + 1usize) * 2usize))
+  var at = 0usize
+  for i in 1usize..pages {
+    let cap = if i == 1usize { seg0_p * PAGE - header - first } else { PAGE }
+    at = fill_page(w, inout pack, at, cap, true)
+    if at == 0usize || (i == 1usize && at < old_count) { return 0usize }
+  }
+  for i in 0usize..w.count {
+    if !pack.picked[i] {
+      pack.order[at] = to_u32(i)
+      at += 1usize
+    }
+  }
+  assert at == w.count
+  w.order = pack.order
+  header
+}
+
+// Every permutation of a subset ends at the same PC. For each possible
+// last function, append it to the best order of the remaining subset.
+// Each state stores the end PC and the cost with a four-bit last index.
+// For ten bodies, 100 dominates all displacement costs; 1100 dominates
+// all ten 32-byte penalties and displacement costs combined.
+fn place_loops(inout w: Wave, at: USize, count: USize, va: USize, states: RawPtr) unsafe {
+  assert count <= WINDOW && WINDOW <= 10usize
+  var span = [0u32; WINDOW]
+  var pad = [0u32; WINDOW]
+  var penalty = [0u32; WINDOW * 64usize]
+  var has_loop = false
+  for i in 0usize..count {
+    let id = to_usize(w.order[at + i])
+    let rec = ptr_add(w.entries, id * RECORD)
+    let narrow = load_u32(rec, 4usize)
+    let wide = load_u64(rec, 8usize)
+    span[i] = w.span[id]
+    let p_val: U32 = if w.strip_pad { 0u32 } else { load_u32(rec, 20usize) }
+    pad[i] = p_val
+    if wide == 0xffffffffffffffffu64 && narrow == 0xffffffffu32 { continue }
+    has_loop = true
+    for r in 0usize..64usize {
+      var cost = 0u32
+      if (wide & (1u64 << to_u64(r))) == 0u64 { cost += 1100u32 }
+      if (narrow & (1u32 << to_u32(r & 31usize))) == 0u32 { cost += 100u32 }
+      penalty[i * 64usize + r] = cost
+    }
+  }
+  if !has_loop { return }
+  let limit = 1usize << count
+  store_u32(states, 0usize, to_u32(va))
+  store_u32(states, 4usize, 0u32)
+  for mask in 1usize..limit {
+    let pos = to_usize(popcnt(to_u32(mask))) - 1usize
+    let low = to_usize(ctz(to_u32(mask)))
+    let end = load_u32(states, (mask ^ (1usize << low)) * 8usize) + span[low]
+    var bits = mask
+    var best = 0xffffffffu32
+    while bits != 0usize {
+      let i = to_usize(ctz(to_u32(bits)))
+      let left = mask ^ (1usize << i)
+      let start = load_u32(states, left * 8usize)
+      let origin = to_usize((start + pad[i]) & 63u32)
+      var cost = load_u32(states, left * 8usize + 4usize) >> 4u32
+      cost += penalty[i * 64usize + origin]
+      if i < pos { cost += to_u32(pos - i) } else { cost += to_u32(i - pos) }
+      let rank = (cost << 4u32) | to_u32(i)
+      if rank < best { best = rank }
+      bits = bits & (bits - 1usize)
+    }
+    store_u32(states, mask * 8usize, end)
+    store_u32(states, mask * 8usize + 4usize, best)
+  }
+  var chosen = [0u32; WINDOW]
+  var mask = limit - 1usize
+  while mask != 0usize {
+    let i = to_usize(load_u32(states, mask * 8usize + 4usize) & 15u32)
+    mask = mask ^ (1usize << i)
+    chosen[to_usize(popcnt(to_u32(mask)))] = w.order[at + i]
+  }
+  for i in 0usize..count { w.order[at + i] = chosen[i] }
+}
+
+fn body_penalty(narrow: U32, wide: U64, origin: USize) -> U32 {
+  var cost = 0u32
+  if (wide & (1u64 << to_u64(origin))) == 0u64 { cost += 1100u32 }
+  if (narrow & (1u32 << to_u32(origin & 31usize))) == 0u32 { cost += 100u32 }
+  cost
+}
+
+// MRV + 1-step-lookahead loop-alignment placement for any contiguous island
+// w.order[lo .. lo + count] starting at virtual address `va0`:
+// greedily schedules the most-constrained (fewest optimal mod-64 origins)
+// zero-extra-penalty body at the current VA; when none fits directly,
+// chooses a zero-extra-penalty body (preferring unconstrained fillers)
+// whose span lands the next VA on an optimal origin for the tightest
+// remaining loop body. Finishes the final <= WINDOW bodies with exact DP.
+fn order_island_range(inout w: Wave, lo: USize, count: USize, va0: USize, pin_first: Bool, states: RawPtr) unsafe {
+  if count <= 1usize { return }
+  if count <= WINDOW {
+    place_loops(inout w, lo, count, va0, states)
+    return
+  }
+  var ids = [0u32; MAX_WAVE]
+  var narrow = [0u32; MAX_WAVE]
+  var wide = [0u64; MAX_WAVE]
+  var pad = [0u32; MAX_WAVE]
+  var min_pen = [0u32; MAX_WAVE]
+  var flex = [0u32; MAX_WAVE]
+  var picked = [false; MAX_WAVE]
+  var has_loop = false
+  for k in 0usize..count {
+    let id = to_usize(w.order[lo + k])
+    ids[k] = to_u32(id)
+    let rec = ptr_add(w.entries, id * RECORD)
+    let nw = load_u32(rec, 4usize)
+    let wd = load_u64(rec, 8usize)
+    narrow[k] = nw
+    wide[k] = wd
+    let p_val: U32 = if w.strip_pad { 0u32 } else { load_u32(rec, 20usize) }
+    pad[k] = p_val
+    if wd == 0xffffffffffffffffu64 && nw == 0xffffffffu32 {
+      min_pen[k] = 0u32
+      flex[k] = 64u32
+    } else {
+      has_loop = true
+      var best = 0xffffffffu32
+      var cnt = 0u32
+      for r in 0usize..64usize {
+        let c = body_penalty(nw, wd, r)
+        if c < best {
+          best = c
+          cnt = 1u32
+        } else if c == best {
+          cnt += 1u32
+        }
+      }
+      min_pen[k] = best
+      flex[k] = cnt
+    }
+  }
+  if !has_loop { return }
+  var out = 0usize
+  var va = va0
+  while count - out > WINDOW {
+    var chosen = count
+    if pin_first && out == 0usize && flex[0] == 64u32 {
+      chosen = 0usize
+    } else {
+      var best_flex = 64u32
+      for i in 0usize..count {
+        if picked[i] || flex[i] >= best_flex { continue }
+        let org = (va + to_usize(pad[i])) & 63usize
+        if body_penalty(narrow[i], wide[i], org) == min_pen[i] {
+          best_flex = flex[i]
+          chosen = i
+        }
+      }
+      if chosen == count {
+        var best_score = 0xffffffffu32
+        for i in 0usize..count {
+          if picked[i] { continue }
+          let org_i = (va + to_usize(pad[i])) & 63usize
+          if body_penalty(narrow[i], wide[i], org_i) != min_pen[i] { continue }
+          let va2 = va + to_usize(w.span[to_usize(ids[i])])
+          var next_flex = 64u32
+          for j in 0usize..count {
+            if picked[j] || j == i || flex[j] >= next_flex { continue }
+            let org_j = (va2 + to_usize(pad[j])) & 63usize
+            if body_penalty(narrow[j], wide[j], org_j) == min_pen[j] {
+              next_flex = flex[j]
+            }
+          }
+          let is_loop: U32 = if flex[i] < 64u32 { 1u32 } else { 0u32 }
+          let score = (next_flex << 12u32) | (is_loop << 11u32) | to_u32(i)
+          if score < best_score {
+            best_score = score
+            chosen = i
+          }
+        }
+      }
+      if chosen == count {
+        var best_pen = 0xffffffffu32
+        var best_next = 64u32
+        for i in 0usize..count {
+          if picked[i] { continue }
+          let org_i = (va + to_usize(pad[i])) & 63usize
+          let pen = body_penalty(narrow[i], wide[i], org_i) - min_pen[i]
+          let va2 = va + to_usize(w.span[to_usize(ids[i])])
+          var next_flex = 64u32
+          for j in 0usize..count {
+            if picked[j] || j == i || flex[j] >= next_flex { continue }
+            let org_j = (va2 + to_usize(pad[j])) & 63usize
+            if body_penalty(narrow[j], wide[j], org_j) == min_pen[j] {
+              next_flex = flex[j]
+            }
+          }
+          if pen < best_pen || (pen == best_pen && next_flex < best_next) {
+            best_pen = pen
+            best_next = next_flex
+            chosen = i
+          }
+        }
+      }
+    }
+    picked[chosen] = true
+    w.order[lo + out] = ids[chosen]
+    va += to_usize(w.span[to_usize(ids[chosen])])
+    out += 1usize
+  }
+  let rem = count - out
+  var tail = lo + out
+  for i in 0usize..count {
+    if !picked[i] {
+      w.order[tail] = ids[i]
+      tail += 1usize
+    }
+  }
+  if rem > 1usize { place_loops(inout w, lo + out, rem, va, states) }
+  // Local-search pairwise-swap polish: eliminate any remaining avoidable
+  // 32B/64B loop-crossing penalties within the island while keeping exact
+  // island byte length unchanged.
+  var slot_of = [0u32; MAX_WAVE]
+  for k in 0usize..count {
+    let target = w.order[lo + k]
+    for idx in 0usize..count {
+      if ids[idx] == target { slot_of[k] = to_u32(idx); break }
+    }
+  }
+  var cur_extra = 0u32
+  var cva = va0
+  for k in 0usize..count {
+    let s = to_usize(slot_of[k])
+    let org = (cva + to_usize(pad[s])) & 63usize
+    cur_extra += body_penalty(narrow[s], wide[s], org) - min_pen[s]
+    cva += to_usize(w.span[to_usize(ids[s])])
+  }
+  if cur_extra != 0u32 {
+    let start_k: USize = if pin_first && flex[0] == 64u32 { 1usize } else { 0usize }
+    var iter = 0usize
+    while cur_extra != 0u32 && iter < 3usize {
+      var improved = false
+      var i = start_k
+      while i + 1usize < count && cur_extra != 0u32 {
+        var j = i + 1usize
+        while j < count && cur_extra != 0u32 {
+          let si = slot_of[i]
+          let sj = slot_of[j]
+          slot_of[i] = sj
+          slot_of[j] = si
+          var trial_extra = 0u32
+          var tva = va0
+          for k in 0usize..count {
+            let s = to_usize(slot_of[k])
+            let org = (tva + to_usize(pad[s])) & 63usize
+            trial_extra += body_penalty(narrow[s], wide[s], org) - min_pen[s]
+            if trial_extra >= cur_extra { break }
+            tva += to_usize(w.span[to_usize(ids[s])])
+          }
+          if trial_extra < cur_extra {
+            cur_extra = trial_extra
+            improved = true
+          } else {
+            slot_of[i] = si
+            slot_of[j] = sj
+          }
+          j += 1usize
+        }
+        i += 1usize
+      }
+      if !improved { break }
+      iter += 1usize
+    }
+    for k in 0usize..count {
+      w.order[lo + k] = ids[to_usize(slot_of[k])]
+    }
+  }
+}
+
+// Re-run the ELF writer's layout with the proposed ends before committing.
+// In the separate-RO layout, the final SWLN size can move only cold code.
+// Keep the entire hot address interval in range of signed short tables.
+fn plan_order(inout a: Arena, inout w: Wave, first: USize, cold: USize, text: USize,
+              ref base: PieLayout, inout ends: U32Vec, header: USize, ro_probe: USize) unsafe -> Bool {
+  if header == 0usize {
+    for i in 0usize..w.count { w.order[i] = to_u32(i) }
+  }
+  let states = arena_alloc(inout a, (1usize << WINDOW) * 8usize)
+  let trial = arena_alloc(inout a, ends.len * 4usize)
+  let prefix = ends.len - w.count
+  memcpy_raw(trial, ends.ptr, prefix * 4usize)
+  let seg0_p = seg0_page_count(base)
+  var pc = first
+  var changed = w.strip_pad
+  if base.seg_cnt == 0usize {
+    order_island_range(inout w, 0usize, w.count, base.text_off + first, true, states)
+    for i in 0usize..w.count {
+      let id = to_usize(w.order[i])
+      if i != id { changed = true }
+      pc += to_usize(w.span[id])
+      store_u32(trial, (prefix + i) * 4usize, to_u32(pc))
+    }
+  } else {
+    let pages = base.seg_cold_idx
+    var cur = 0usize
+    for seg in 0usize..pages {
+      if cur >= w.count { break }
+      let va = if header == 0usize { elf_seg_vaddr_of(base, pc) } else { pc + header }
+      var n = 0usize
+      if seg + 1usize == pages {
+        n = w.count - cur
+      } else {
+        let limit = if header != 0usize {
+          (seg0_p + seg) * PAGE - header
+        } else {
+          base.seg_src[seg + 1usize]
+        }
+        var acc = pc
+        while cur + n < w.count {
+          let sz = to_usize(w.span[to_usize(w.order[cur + n])])
+          if n != 0usize && acc + sz > limit { break }
+          acc += sz
+          n += 1usize
+        }
+      }
+      if n > 1usize { order_island_range(inout w, cur, n, va, false, states) }
+      for i in cur..cur + n {
+        let id = to_usize(w.order[i])
+        if i != id { changed = true }
+        pc += to_usize(w.span[id])
+        store_u32(trial, (prefix + i) * 4usize, to_u32(pc))
+      }
+      cur += n
+    }
+  }
+  if !changed { return false }
+  let plan = elf_pie_layout_demand(text, ro_probe, 0usize, true, true, first, cold, trial, ends.len, PAGE)
+  let pages = base.seg_cold_idx
+  if (plan.seg_cold_idx != pages || plan.seg_cnt > base.seg_cnt ||
+      elf_seg_vaddr_of(plan, cold - 1usize) - plan.text_off > 32767usize) { return false }
+  if header != 0usize {
+    let total_p = seg0_p + pages - 1usize
+    if plan.text_off != header { return false }
+    if plan.seg_cnt > pages && header + plan.seg_src[pages] > total_p * PAGE { return false }
+    for i in 1usize..pages {
+      if header + plan.seg_src[i] != (seg0_p + i - 1usize) * PAGE { return false }
+    }
+  } else {
+    if plan.text_off != base.text_off { return false }
+    if pages > 0usize {
+      for i in 1usize..=pages {
+        if plan.seg_src[i] != base.seg_src[i] { return false }
+      }
+    }
+  }
+  memcpy_raw(ends.ptr, trial, ends.len * 4usize)
+  true
+}
+
+// Text is at most 32 KiB. Include the one-past-the-end sentinel.
+struct PcMap {
+  ptr: RawPtr
+  text: USize
+}
+
+impl PcMap {
+  fn get(ref self, pc: USize) unsafe -> USize {
+    assert pc <= self.text
+    to_usize(load_u16_le(self.ptr, pc * 2usize))
+  }
+}
+
+// SWLN is a delta stream. Stable counting sort by relocated PC restores
+// monotonicity without changing the order of records at the same address.
+fn move_lines(inout a: Arena, inout bt: BtBuilder, ref moved: PcMap) unsafe {
+  if bt.lines_len == 0usize { return }
+  let next = arena_calloc(inout a, (moved.text + 1usize) * 4usize)
+  let rows = arena_alloc(inout a, bt.lines_len * BTLINE_STRIDE)
+  for i in 0usize..bt.lines_len {
+    let row = ptr_add(bt.lines_ptr, i * BTLINE_STRIDE)
+    let pc = moved.get(to_usize(load_u32(row, 0usize)))
+    store_u32(row, 0usize, to_u32(pc))
+    store_u32(next, pc * 4usize, load_u32(next, pc * 4usize) + 1u32)
+  }
+  var pos = 0u32
+  for i in 0usize..=moved.text {
+    let count = load_u32(next, i * 4usize)
+    store_u32(next, i * 4usize, pos)
+    pos += count
+  }
+  for i in 0usize..bt.lines_len {
+    let row = ptr_add(bt.lines_ptr, i * BTLINE_STRIDE)
+    let key = to_usize(load_u32(row, 0usize)) * 4usize
+    let dest = load_u32(next, key)
+    memcpy_raw(ptr_add(rows, to_usize(dest) * BTLINE_STRIDE), row, BTLINE_STRIDE)
+    store_u32(next, key, dest + 1u32)
+  }
+  memcpy_raw(bt.lines_ptr, rows, bt.lines_len * BTLINE_STRIDE)
+}
+
+pub(pkg) fn order_islands(inout a: Arena, inout x: X64Asm, inout syms: ElfSymList, inout bt: BtBuilder,
+                          ref base: PieLayout, ref entries: ByteBuf, first: USize, cold: USize,
+                          inout ends: U32Vec) unsafe {
+  let count = entries.len / RECORD
+  if (count < 2usize || count > MAX_WAVE || count > ends.len ||
+      (base.seg_cnt > 0usize && base.seg_cold_idx < 2usize) ||
+      base.page_size != PAGE || x.code.len > 32768usize || first >= cold) { return }
+  // Only a single complete, contiguous wave may move. Excluded functions,
+  // extra waves and table cuts inside a body all invalidate this plan.
+  var w = Wave(entries: entries.ptr, count: count, strip_pad: true, span: [0u32; MAX_WAVE], order: [0u32; MAX_WAVE])
+  var check = first
+  var saved = 0usize
+  for i in 0usize..count {
+    let rec = ptr_add(w.entries, i * RECORD)
+    let sym = to_usize(load_u32(rec, 0usize))
+    let (pc, size) = syms.text_range(sym)
+    let pad = to_usize(load_u32(rec, 20usize))
+    if (size == 0usize || size != to_usize(load_u32(rec, 16usize)) || pc != check + pad ||
+        pc + size > cold || pc + size != to_usize(u32vec_get(ends, ends.len - count + i))) { return }
+    w.span[i] = to_u32(size)
+    saved += pad
+    check = pc + size
+  }
+  if check != cold { return }
+  let new_cold = cold - saved
+  let new_text = x.code.len - saved
+  let ro_probe = 1usize
+  var eff_base = base
+  if saved > 0usize {
+    let stripped_ends = arena_alloc(inout a, ends.len * 4usize)
+    let prefix = ends.len - count
+    memcpy_raw(stripped_ends, ends.ptr, prefix * 4usize)
+    var spc = first
+    for i in 0usize..count {
+      spc += to_usize(w.span[i])
+      store_u32(stripped_ends, (prefix + i) * 4usize, to_u32(spc))
+    }
+    eff_base = elf_pie_layout_demand(new_text, ro_probe, 0usize, true, true, first, new_cold, stripped_ends, ends.len, PAGE)
+  }
+  let header = pack_pages(inout a, inout w, first, new_cold, new_text, eff_base)
+  if !plan_order(inout a, inout w, first, new_cold, new_text, eff_base, inout ends, header, ro_probe) {
+    if header == 0usize || !plan_order(inout a, inout w, first, new_cold, new_text, eff_base, inout ends, 0usize, ro_probe) { return }
+  }
+  let old_len = x.code.len
+  let original = arena_alloc(inout a, old_len)
+  memcpy_raw(original, x.code.ptr, old_len)
+  let moved = PcMap(ptr: arena_alloc(inout a, (old_len + 1usize) * 2usize), text: old_len)
+  for i in 0usize..=old_len { store_u16_le(moved.ptr, i * 2usize, to_u32(i)) }
+  var dest = first
+  for i in 0usize..count {
+    let id = to_usize(w.order[i])
+    let rec = ptr_add(w.entries, id * RECORD)
+    let sym = to_usize(load_u32(rec, 0usize))
+    let (pc, size) = syms.text_range(sym)
+    let pad = to_usize(load_u32(rec, 20usize))
+    memcpy_raw(ptr_add(x.code.ptr, dest), ptr_add(original, pc), size)
+    if pc != dest { (inout syms).move_text(sym, dest) }
+    for j in 0usize..pad { store_u16_le(moved.ptr, (pc - pad + j) * 2usize, to_u32(dest)) }
+    for j in 0usize..size { store_u16_le(moved.ptr, (pc + j) * 2usize, to_u32(dest + j)) }
+    dest += size
+  }
+  assert dest == new_cold
+  if saved > 0usize {
+    let tail_len = old_len - cold
+    if tail_len > 0usize {
+      memcpy_raw(ptr_add(x.code.ptr, dest), ptr_add(original, cold), tail_len)
+    }
+    for s in 0usize..syms.len {
+      let (spc, _) = syms.text_range(s)
+      if spc >= cold { (inout syms).move_text(s, spc - saved) }
+    }
+    for j in cold..=old_len {
+      store_u16_le(moved.ptr, j * 2usize, to_u32(j - saved))
+    }
+    x.code.len = new_text
+    if bt.text_user_end >= cold { bt.text_user_end -= saved }
+  }
+  for id in 0usize..x.labels.len {
+    if x.labels.bound(id) {
+      let old = to_usize(x.labels.offset(id))
+      if old <= old_len { x.labels.bind(id, moved.get(old)) }
+    }
+  }
+  for i in 0usize..x.fixup_len {
+    let fx = ptr_add(x.fixups_ptr, i * FIX_STRIDE)
+    if load_u32(fx, 0usize) == FIXUP_CANCELLED { continue }
+    let patch = to_usize(load_u64(fx, 8usize))
+    let rip = to_usize(load_u64(fx, 16usize))
+    let target = moved.get(patch)
+    // The next RIP can be one past a body; table entries use a shared
+    // base. Both belong to the instruction or table being patched.
+    store_u64(fx, 8usize, to_u64(target))
+    store_u64(fx, 16usize, to_u64(target + rip - patch))
+  }
+  if x.last_call_end != 0usize { x.last_call_end = moved.get(x.last_call_end - 1usize) + 1usize }
+  move_lines(inout a, inout bt, moved)
+}

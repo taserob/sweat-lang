@@ -15,7 +15,7 @@ import tempfile
 
 from test_backends import make_pkg, run_cmd, run_wasm_wasi
 from test_wasm_scalar_promotion import (
-    LOAD, STORE, func_import_count_and_exports, memarg, sleb, uleb,
+    LOAD, STORE, fc_immediates, func_import_count_and_exports, memarg, sleb, uleb,
 )
 
 PROGRAM = """@forbid(unsafe)
@@ -159,17 +159,14 @@ def bodies(data):
                             i = memarg(data, i)
                         elif sub in (12, 13):
                             i += 16
-                        elif 21 <= sub <= 32:
+                        elif 21 <= sub <= 34:
                             i += 1
                         elif 84 <= sub <= 91:
                             memops += 1
                             i = memarg(data, i)
                             i += 1
                     elif op == 0xFC:
-                        sub, i = uleb(data, i)
-                        if sub in (8, 9, 10, 11, 12, 13, 14, 15, 16, 17):
-                            _, i = uleb(data, i)
-                            _, i = uleb(data, i)
+                        i = fc_immediates(data, i)
                     elif op in (0x00, 0x01, 0x05, 0x0B, 0x0F, 0x1A, 0x1B, 0xD1) or (0x45 <= op <= 0xC4):
                         pass
                     else:

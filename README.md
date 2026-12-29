@@ -2,7 +2,7 @@
 
 **An AI-first, human-readable, zero-libc native systems language.**
 
-**Alpha 1.2 · 1.2.8.** [Build your first program](#quick-start) ·
+**Alpha 1.2 · 1.2.9.** [Build your first program](#quick-start) ·
 [Connect a coding agent](tools/sweat-mcp/README.md#set-up-the-standalone-server) ·
 [Target support](compiler/README.md#choosing-a-target) · [Changes](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
@@ -43,7 +43,7 @@ includes a configuration example and a check you can run without a client.
 
 ### One input, several operations
 
-In Sweat 1.2.8, `dispatch` selects one operation by integer key. This example
+In Sweat 1.2.9, `dispatch` selects one operation by integer key. This example
 counts rising readings, finds the position of the first maximum, or totals
 the readings. Save it as `readings.swt` and run `sweat run readings.swt`.
 
@@ -393,8 +393,9 @@ See the [compile-time programming guide](docs/METAPROGRAMMING.md) for field quer
 
 ### Standard Library
 
-The [1.2.8 library reference](docs/agent/llms-full.txt) covers 64 modules and
-5,683 symbols, including compiler intrinsics in `std.rt`. Use `std.mem.replace`
+The [1.2.9 library reference](docs/agent/llms-full.txt) covers 65 modules and
+5,922 symbols, including compiler intrinsics in `std.rt`, explicit allocators
+and composable effect-based dependency injection in [`std.alloc` and `std.caps`](docs/ALLOCATORS_AND_DI.md). Use `std.mem.replace`
 to take ownership of a field or list element while keeping the slot initialized
 (alongside `std.mem.swap`, alignment helpers, and fast CoW-safe byte slice helpers).
 Use [collections and text processing](docs/COLLECTIONS.md) for double-ended
@@ -405,7 +406,7 @@ Go and Rust comparisons.
 | Domain | Modules |
 |---|---|
 | **Core & Runtime** | `std.core`, `std.mem`, `std.collections` (`BitSet`, `LruCache`, `BloomFilter`, `sort_stable`, `sort_strings`, radix sorts), `std.strings`, `std.io`, `std.fs` (`fsync` `atomic_write`/`atomic_write_bytes`), `std.path` (NFA `glob_match`), `std.env`, `std.time` (absolute-deadline sleep, `FramePacer`, `FixedTimestep`), `std.math`, `std.simd` (`F32x4`/`F32x8`/`F64x2`/`I32x4`/`U32x4`/`I64x2`/`U8x16` + bulk kernels), `std.cli`, `std.log` |
-| **Concurrency & Systems** | `std.thread` (M:N work-stealing `TaskPool`, futex `SyncMutex`/`SyncChannel`, SCHED_FIFO/RR/DEADLINE, CPU affinity, `mlockall`), `std.arena`, `std.ring`, `std.caps`, `std.ffi`, `std.hotreload`, `std.sandbox` (Linux Landlock/seccomp, macOS Seatbelt SBPL, Windows Job Objects + Restricted Token) |
+| **Concurrency & Systems** | `std.thread` (M:N work-stealing `TaskPool`, futex `SyncMutex`/`SyncChannel`, SCHED_FIFO/RR/DEADLINE, CPU affinity, `mlockall`), `std.alloc` (explicit `Allocator` trait, `System`/`Bump`/`FixedBuffer`/`StackBuffer`/`Tracking`/`Failing` allocators, `AllocList`/`AllocBytes`/`AllocBox`, injectable `Alloc` effect), `std.arena`, `std.ring`, `std.caps` (composable row-polymorphic DI handlers), `std.ffi`, `std.hotreload`, `std.sandbox` (Linux Landlock/seccomp, macOS Seatbelt SBPL, Windows Job Objects + Restricted Token) |
 | **Cross-OS Desktop, PTY & IPC** | `std.gui` (unified `GuiWindow` + `NativeSurfaceHandle`), `std.pty` (unified `CrossPty`), `std.input` (evdev gamepads: normalised state, hot-plug, rumble), `std.wayland` (Linux SHM/clipboard/HiDPI/evdev + `sweat wl-scan`), `std.cocoa` (macOS AppKit/CoreGraphics/Darwin PTY/Seatbelt), `std.win32` (Windows HWND/StretchDIBits/HiDPI/ConPTY/Job Objects), `std.dbus`, `std.unix`, `std.proc`, `std.os` |
 | **Post-Quantum & Modern Crypto** | `std.pqc` (`ML-KEM-1024`, `ML-DSA-65`/`87`, `X25519`, `Ed25519`, `AES-128/256-GCM` with AES-NI + PCLMULQDQ, `BLAKE3`, `BLAKE2b`, `ChaCha20-Poly1305`, `Argon2id`, `SHA-2`/`SHA-3`, `ct_eq`, 64-bit `secure_zero`), `std.zeroize` |
 | **Networking & Protocols** | `std.net` (IPv4/IPv6), `std.dns`, `std.url`, `std.tls` (TLS 1.3 client & server), `std.http`, `std.ws`, `std.quic` (QUIC v1 packet codecs, certificate-verified sockets, multiplexed streams, automatic 1-RTT key rotation and experimental [HTTP/3 with static or dynamic QPACK](docs/HTTP3.md)), `std.mail` (MIME/SMTP+STARTTLS/IMAP) |

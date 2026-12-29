@@ -206,14 +206,14 @@ def compile_wasm(cc: Path, src: str, tmp: Path, name: str, flags: list[str]) -> 
     out_path = tmp / f"{name}.wasm"
     src_path.write_text(src)
     cmd = [str(cc), "build", str(src_path), "--target", "wasm32", "--no-cache", "-o", str(out_path)] + flags
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise AssertionError(f"compile failed ({name}, {flags}):\n{r.stdout}\n{r.stderr}")
     return out_path
 
 
 def run_node(js: str) -> str:
-    r = subprocess.run([NODE, "-e", js], capture_output=True, text=True)
+    r = subprocess.run([NODE, "--input-type=module", "-e", js], capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise AssertionError(f"node failed:\n{r.stdout}\n{r.stderr}")
     return r.stdout.strip()
@@ -765,6 +765,204 @@ console.log("trapped");
     print(f"[PASS] 3. For-loop inversion, VRF if-join & bounded accumulators, pow2 mul, and {len(trap_cases)}/12 overflow traps (--release & --no-opt)")
 
 
+def test_constant_products(cc: Path, tmp: Path) -> None:
+    # For x * 3 the first negative overflow wraps to Int.max if the
+    # comparison rounds the magnitude of the lower bound up.
+    src = ["""module products
+@inline(never) fn operand(x: Int) -> Int { x }
+@inline(never) fn count(inout calls: Int, x: Int) -> Int { calls += 1; x }
+export fn once(x: Int) -> Int {
+  var calls = 0
+  let a = count(inout calls, x) * 0
+  assert calls == 1
+  let b = count(inout calls, x) * 1
+  assert calls == 2
+  let c = count(inout calls, x) * (-1)
+  assert calls == 3
+  let d = count(inout calls, x) * 4
+  assert calls == 4
+  let e = count(inout calls, x) * 3
+  assert calls == 5
+  a + b + c + d + e
+}
+export fn zero(x: Int) -> Int { operand(x + 1) * 0 }
+"""]
+    cases = {"once": [["7", "49"], ["-5", "-35"]],
+             "zero": [["-1", "0"], [str((1 << 63) - 1), None]]}
+    for i, k in enumerate((2, 3, 5, 10, 1 << 32, (1 << 62) + 1, (1 << 63) - 1)):
+        lo, hi = -((1 << 63) // k), ((1 << 63) - 1) // k
+        inputs = sorted({lo - 1, lo, lo + 1, 0, hi - 1, hi, hi + 1})
+        for form, expr in (("local", f"x * {k}"), ("staged", f"operand(x) * {k}"),
+                           ("assign", f"x *= {k}; x"), ("left", f"{k} * x")):
+            name = f"{form}_{i}"
+            src.append(f"export fn {name}(x: Int) -> Int {{ {expr} }}")
+            cases[name] = [[str(x), str(x * k) if -(1 << 63) <= x * k < (1 << 63) else None]
+                           for x in inputs]
+    for mode in ("--release", "--no-opt"):
+        wasm = compile_wasm(cc, "\n".join(src) + "\n", tmp, "products_" + mode[2:], [mode])
+        js = f"""
+import fs from "node:fs";
+const mod = new WebAssembly.Module(fs.readFileSync({json.dumps(str(wasm))}));
+for (const [name, rows] of Object.entries({json.dumps(cases)})) {{
+  for (const [x, expected] of rows) {{
+    const e = new WebAssembly.Instance(mod, {{}}).exports;
+    let actual;
+    try {{ actual = e[name](BigInt(x)).toString(); }}
+    catch (err) {{
+      if (!(err instanceof WebAssembly.RuntimeError) || !err.message.includes("unreachable")) throw err;
+      actual = null;
+    }}
+    if (actual !== expected) throw new Error(`{mode} ${{name}}(${{x}}): ${{actual}} vs ${{expected}}`);
+  }}
+}}
+console.log("ok");
+"""
+        assert run_node(js) == "ok"
+    print(f"[PASS] {sum(map(len, cases.values()))} constant product boundaries (--release & --no-opt)")
+
+
+def test_conditional_writes(cc: Path, tmp: Path) -> None:
+    # The stored value from one arm cannot be used while emitting its sibling.
+    # Force both scalar and aggregate results, with and without an if-let spine.
+    programs = []
+    # Reachability omits every callee after a constant-true arm, even in
+    # --no-opt. Test scalar and aggregate chains with a live prefix.
+    programs += [
+        ("dead_scalar", "let x=if true {7} else if flag {dead()} else {2}; x", 7, 7),
+        ("dead_tail", "let x=if flag {5} else if true {7} else {dead()}; x", 5, 7),
+        ("dead_cond", "let x=if flag {5} else if true {7} else if dead()==0 {3} else {4}; x", 5, 7),
+        ("dead_pair", "let x=if flag {(5,1)} else if true {(7,2)} else {(dead(),3)}; x.0", 5, 7),
+        ("dead_pat", "let x=if let .some(j)=empty() {j} else if true {7} else {dead()}; x", 7, 7),
+    ]
+    pat = "if let .some(j) = (if flag { Option.some(5) } else { empty() })"
+    for name, head, tail, a, b, result in [
+        ("pattern", pat, "", "11", "22", "k"),
+        ("pattern_chain", pat, "else if x>0", "11", "22", "k"),
+        ("aggregate", "if flag", "else if x>0", "(11,12)", "(22,21)", "k.0"),
+        ("both", pat, "else if x>0", "(11,12)", "(22,21)", "k.0"),
+    ]:
+        fallback = f"{tail} {{CHECK; {b}}} else {{{a}}}" if tail else f"else {{CHECK; {b}}}"
+        expr = f"let k={head} {{x=1; {a}}} {fallback}"
+        programs.append((name, "var x=3; " + expr.replace("CHECK", "if x>2 {return 31}") +
+                         f"; {result}+x", 12, 31))
+        programs.append((name + "_trap", "var x=Int.max; " + expr.replace("CHECK", "x++") +
+                         f"; {result}", 11, None))
+
+    # Writes during conditional evaluation and inline arguments outlive
+    # temporary facts used to emit the expression, including on fallthrough.
+    for name, statement in [
+        ("pattern_join", f"{pat} {{x=V}}"),
+        ("arg", "let _=identity(if flag {x=V; 0} else {1})"),
+        ("and_left", "if (if flag {x=V; false} else {false}) && flag {return -1}"),
+        ("and_right", "if flag && (if flag {x=V; true} else {false}) {USE} else {USE}"),
+        ("or_right", "if !flag || (if flag {x=V; true} else {false}) {USE} else {USE}"),
+        ("and_guard", "if x<3 && (if flag {x=V; true} else {false}) {USE} else {}"),
+        ("or_guard", "if x>=3 || (if flag {x=V; true} else {false}) {USE}"),
+        ("survive", "if x<3 && (if flag {x=V; true} else {false}) {} else {return 1}"),
+    ]:
+        use = "if x>2 {return 31}"
+        programs.append((name, "var x=1; " + statement.replace("V", "9").replace("USE", use) +
+                         f"; {use}; 1", 31, 1))
+        programs.append((name + "_trap", "var x=1; " + statement.replace("V", "Int.max").replace(
+            "USE", "return x+1") + "; x+1", None, 1 if name == "survive" else 2))
+
+    # The left operand (or condition) runs before the right operand (or
+    # selected arm). A proof about x on entry need not hold at that read.
+    for name, expr in [
+        ("operand", "((if flag {x=V; 1} else {1}) & 1) + (x+0)"),
+        ("selected", "if (if flag {x=V; true} else {false}) {x} else {1}"),
+        ("selected_arg", "if identity(if flag {x=V; 0} else {1})==0 {x} else {1}"),
+    ]:
+        body = "var x=1; let y=" + expr
+        programs.append((name, body.replace("V", "9") + "; if y>3 {return 31} 1", 31, 1))
+        programs.append((name + "_trap", body.replace("V", "Int.max") + "; y+1",
+                         None, 3 if name == "operand" else 2))
+        programs.append((name + "_index", "let a=[3,4,5]; " + body.replace("V", "6") +
+                         "; a[y]", None, 5 if name == "operand" else 4))
+    programs += [
+        ("rhs_zero", "var x=0; if (if flag {x=1; 1} else {1})==x {return 31} 1", 31, 1),
+        ("rhs_narrow", "var x=1u8; let y=((if flag {x=255u8; 1u8} else {1u8}) & 1u8)+x; to_int(y)", None, 2),
+        ("rhs_mul", "var x=1; ((if flag {x=Int.max; 2} else {2}) & 3)*x", None, 2),
+        ("rhs_shl", "var x=1; (if flag {x=64; 1} else {1}) << x", None, 2),
+        ("rhs_shr", "var x=1; (if flag {x=64; 2} else {2}) >> x", None, 1),
+        ("rhs_div", "var x=1; (if flag {x=0; 2} else {2}) / x", None, 2),
+        ("rhs_rem", "var x=1; (if flag {x=0; 2} else {2}) % (x+0)", None, 0),
+        ("saved_left", "var x=9; x+((if flag {x=0; 1} else {1}) & 1)", 10, 10),
+    ]
+
+    # A later write can narrow x without narrowing the saved index or
+    # scrutinee. Exercise both the direct and stack-slot match paths.
+    for label, default in (("wild", "_"), ("bind", "other")):
+        body = ("var x=if flag {4294967296} else {1}; "
+                "match x+((if flag {x=0; 0} else {x=0; 0})&1) "
+                "{0 {17} 1 {1} 2 {2} 3 {3} 4 {4} 5 {5} 6 {6} 7 {7} 8 {8} " + default + " {31}}")
+        programs.append(("saved_match_" + label, body, 31, 1))
+    before = "var a=[[4,5,6]; 2]; var x=if flag {4usize} else {1usize}; "
+    place = "a[identity(0)][x+((if flag {x=0usize; 0usize} else {x=0usize; 0usize})&1usize)]"
+    programs.append(("saved_read", before + place, None, 5))
+    programs.append(("saved_write", before + place + "=7; a[0][1]", None, 7))
+
+    # A compound update reads the current destination after the RHS. A
+    # binary expression or the first step of a chain takes its left value
+    # before evaluating the next operand.
+    for name, op, updated, yes, no in [
+        ("add", "+=", 13, 15, 7), ("sub", "-=", 13, 11, 3), ("mul", "*=", 13, 26, 10),
+        ("div", "/=", 13, 6, 2), ("rem", "%=", 14, 0, 1), ("min", "min=", 1, 1, 2),
+        ("max", "max=", 13, 13, 5),
+    ]:
+        body = f"var x=5; x {op} identity(if flag {{x={updated}; 2}} else {{2}}); x"
+        programs.append(("update_" + name, body, yes, no))
+    programs += [
+        ("nested_update", "var x=1; x+=if flag {x+=(if flag {x=9; 1} else {1})&1; 2} else {1}; x", 12, 2),
+        ("update_chain", "var x=5; x+=if flag {x=13; 2} else {2} *=2; x", 14, 14),
+        ("update_safe", "var x=Int.max; x+=if flag {x=0; 1} else {1}; x", 1, None),
+        ("update_trap", "var x=1; x+=(if flag {x=Int.max; 1} else {1})&1; x", None, 2),
+        ("update_post", "var x=1; x+=(if flag {x=Int.max-1; 1} else {1})&1; x+1", None, 3),
+        ("update_u8", "var x=2u8; x*=(if flag {x=255u8; 2u8} else {2u8})&2u8; to_int(x)", None, 4),
+        ("update_i8", "var x=2i8; x-=(if flag {x=-128i8; 1i8} else {1i8})&1i8; to_int(x)", None, 1),
+        ("update_rem_trap", "var x=5; x%=if flag {x=Int.min; -1} else {2}; x", None, 1),
+    ]
+    for ty in ("F32", "F64"):
+        body = f"var x: {ty}=5.0; x/=if flag {{x=13.0; 2.0}} else {{2.0}}; if x==6.5 {{31}} else {{1}}"
+        programs.append(("update_" + ty, body, 31, 1))
+
+    # Cross the 512-entry range table boundary in just the first branch.
+    for count in (510, 511, 512):
+        writes = "; ".join(f"t={1 + i % 2}" for i in range(count))
+        body = f"if flag {{var t=1; {writes}; x=1}} else "
+        programs.append((f"many_{count}", "var x=3; " + body + "{if x>2 {return 31}} x", 1, 31))
+        programs.append((f"many_trap_{count}", "var x=Int.max; " + body + "{x++} x", 1, None))
+
+    src = ["module conditional_writes", "use std.rt (to_int)", "fn empty() -> Option[Int] { Option.none }",
+           "@inline(never)", 'fn dead() -> Int { panic("unused") }',
+           "@inline(always)", "fn identity(v: Int) -> Int { v }"]
+    for name, body, _, _ in programs:
+        src += ["@inline(never)", f"fn probe_{name}(flag: Bool) -> Int {{ {body} }}",
+                f"export fn {name}(p: U32) -> Int {{ probe_{name}(p!=0u32) }}"]
+    expected = {name: [no, yes] for name, _, yes, no in programs}
+    for mode in ("--release", "--no-opt"):
+        wasm = compile_wasm(cc, "\n".join(src) + "\n", tmp, f"writes_{mode[2:]}", [mode])
+        js = f"""
+import fs from "node:fs";
+const module = new WebAssembly.Module(fs.readFileSync({json.dumps(str(wasm))}));
+for (const [name, answers] of Object.entries({json.dumps(expected)})) {{
+  for (const [flag, want] of answers.entries()) {{
+    const e = new WebAssembly.Instance(module, {{}}).exports;
+    let got;
+    try {{ got = Number(e[name](flag)); }}
+    catch (err) {{
+      if (!(err instanceof WebAssembly.RuntimeError) || !err.message.includes("unreachable")) throw err;
+      got = null;
+    }}
+    if (got !== want) throw new Error(`{mode} ${{name}}(${{flag}}): ${{got}} vs ${{want}}`);
+  }}
+}}
+console.log("ok");
+"""
+        assert run_node(js) == "ok"
+    print(f"[PASS] {len(programs)} conditional writes, both branches (--release & --no-opt)")
+
+
 WAVE2_SRC = """\
 module wave2_test
 use std.rt (
@@ -1032,6 +1230,8 @@ def main() -> None:
         test_intrinsics_and_narrow(cc, tmp)
         test_bitmask(cc, tmp)
         test_loops_vrf_and_traps(cc, tmp)
+        test_constant_products(cc, tmp)
+        test_conditional_writes(cc, tmp)
         test_wave2_i32_fusion_and_compaction(cc, tmp)
     print("ALL wasm_perf_opt tests PASSED!")
 

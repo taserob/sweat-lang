@@ -2289,6 +2289,129 @@ fn main() {
         check(err is None, f"scalar locals survive implicit List and Bytes field drops ({tag})", err or "")
 
 
+def test_integer_match(compiler, td):
+    """An immutable scalar can stay in a register across the match and calls."""
+    def inspect(exe, target):
+        if target != "x86_64" or not shutil.which("objdump"):
+            return
+        from test_stack_depth import x64_instructions
+        ops = x64_instructions(exe, "8selected")
+        check(any(op[0] == "bt" for op in ops) and not any("(%rbp)" in op[1] for op in ops if len(op) > 1),
+              "Bitmask match and subsequent uses share a register", str(ops))
+
+    check_target_modes(compiler, td, "integer_match", """module integer_match
+@inline(never)
+fn compute(x: Int) -> Int { x * 3 + 1 }
+@inline(never)
+fn selected(x: Int) -> Int {
+  let k = x + 3
+  let hit = match k {
+    1 | 3 | 7 | 8 | 10 | 70 { true }
+    _ { false }
+  }
+  if hit { return compute(k) - k }
+  compute(k) + k
+}
+@inline(never)
+fn guarded(x: Int) -> Int {
+  let key = x - 1
+  let result = match key {
+    1 | 2 if compute(key) > 4 { compute(key) }
+    v if compute(v) == 4 { v + 4 }
+    _ { 0 }
+  }
+  key + result
+}
+@inline(never)
+fn narrow(x: I32) -> I32 {
+  let key = x - 1i32
+  let y = match key { 0 { 11i32 } 1 { 12i32 } v { v } }
+  key + y
+}
+@inline(never)
+fn snapshot(x: Int) -> Int {
+  var key = x
+  let y = match key {
+    1 if (if x == 1 { key = 7; false } else { true }) { 0 }
+    v { v }
+  }
+  key + y
+}
+@inline(never)
+fn borrowed(x: Int) -> Int {
+  let key = x + 1
+  let item: Option[Int] = Option.some(key)
+  let a = match ref key { v { v } }
+  let b = match ref item { .some(v) { v } .none { 0 } }
+  a + b + key
+}
+fn main() {
+  for x in -6..100 {
+    let k = x + 3
+    let want = if k == 1 || k == 3 || k == 7 || k == 8 || k == 10 || k == 70 { 2 * k + 1 } else { 4 * k + 1 }
+    assert selected(x) == want
+    assert borrowed(x) == (x + 1) * 3
+    assert snapshot(x) == (if x == 1 { 8 } else { x * 2 })
+  }
+  assert guarded(2) == 6 && guarded(3) == 9 && guarded(1) == 0
+  assert narrow(-7i32) == -16i32 && narrow(1i32) == 11i32 && narrow(2i32) == 13i32
+}
+""", inspect=inspect, release_flags=("--strip",))
+
+
+def test_deferred_intervals(compiler, td):
+    """The cleanup runs after later writes, including through self and split fields."""
+    source = """module deferred_intervals
+struct Pair { a: Int, b: Int }
+impl Pair {
+  @inline(never)
+  fn update(inout self, x: Int) {
+    defer { self.a += self.b }
+    self.b = x + 1
+  }
+}
+@inline(never)
+fn wide(x: Int) -> Int {
+  var total
+  var pair = Pair(a: 2, b: 7)
+  var i
+  let data = [3, 5, 11]
+  if x > 0 {
+    defer {
+      // Deliberately more statements than the former 256-node stack.
+      FILL
+      total += data[i] + pair.a
+      pair.b = x
+    }
+    i = 2
+    pair.a = 17
+  }
+  total + pair.b
+}
+@inline(never)
+fn consume(a: Int, b: Int) -> Int { a * b + 3 }
+@inline(never)
+fn across(x: Int) -> Int {
+  var answer
+  var seen
+  if x > 0 {
+    defer { seen = consume(x, 9) }
+    answer = x + 12
+  }
+  answer + seen
+}
+fn main() {
+  var p = Pair(a: 7, b: 99)
+  p.update(21)
+  assert p.a == 29 && p.b == 22
+  assert wide(4) == 300 + 11 + 17 + 4
+  assert wide(0) == 7
+  assert across(11) == 125
+}
+"""
+    check_target_modes(compiler, td, "deferred_intervals", source.replace("FILL", "total++\n" * 300))
+
+
 def test_deep_float_expr_scratch_regs(compiler, td):
     """Pure F64/F32 chains nest scratch XMM registers dst+1..XMM6; the spill path
     at XMM6+ must not reuse a lower scratch register that still holds a live LHS."""
@@ -4033,6 +4156,8 @@ def main():
         test_codegen_jtbl_rot_div_bce_and_clmul(compiler, td)
         test_shared_buffer_indices(compiler, td)
         test_drop_after_scalar_definition(compiler, td)
+        test_integer_match(compiler, td)
+        test_deferred_intervals(compiler, td)
         test_deep_float_expr_scratch_regs(compiler, td)
         test_scaled_offsets(compiler, td)
 

@@ -574,6 +574,7 @@ fn bad() -> Unit {
     expect_diag("fails -> E1601", "module t\nenum E {\n  a\n}\nfn f() fails E -> Int {\n  1\n}\n", "E1601")
     expect_diag("closure -> E1601", "module t\nfn f() -> Unit {\n  let g = fn(x) x + 1\n  let _ = g\n}\n", "E1601")
     expect_diag("scope/spawn -> E1601", "module t\nfn f() -> Unit {\n  scope {\n  }\n}\n", "E1601")
+    expect_diag("scoped all -> E1601", "module t\nfn f() -> Unit {\n  let _ = all(pool) { read(), read() }\n}\n", "E1601")
     expect_diag("contracts -> E1601", "module t\nfn f(x: Int) -> Int {\n  requires x > 0\n  x\n}\n", "E1601")
     expect_diag("test item -> E1601", 'module t\ntest "a" {\n  assert true\n}\n', "E1601")
     expect_diag("hash import -> E1601", 'module t\nuse "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" as x\n', "E1601")

@@ -25,7 +25,7 @@ use sweatc.diag (diag_new, diag_register_source, diag_byte_to_line_col, span_emp
 use sweatc.ast (PMODE_OWNED, PMODE_REF, PMODE_INOUT, NK_EX_INT, NK_EX_FIELD,
   ast_for_sources, ast_add_file, ast_add, ast_get, ast_set, ast_kind, node_empty, ast_clone_node,
   ast_make_list, ast_list_len, ast_list_item, ast_node_span, ast_set_field_span, ast_field_span)
-use sweatc.types (sym_empty, sym_pmode_flags, sym_pmode, sym_const_state, SF_MUTATED, SF_ADDR_TAKEN)
+use sweatc.types (sym_empty, sym_pmode_flags, sym_pmode, sym_decl_state, SF_MUTATED, SF_ADDR_TAKEN)
 use sweatc.elf (elf_pie_layout_demand, elf_seg_vaddr_of)
 use sweatc.x64 (CC_NE, x64_new, x64_new_label, x64_bind_label, x64_nop, x64_jcc, x64_jmp, x64_relax_function, x64_loop_pad,
   x64_jtbl_dispatch, x64_begin_jtbl, x64_emit_jtbl_entry)
@@ -139,7 +139,10 @@ fn island_limits(inout a: Arena) unsafe {
     u32vec_push(inout a, inout ends, to_u32(cold))
     for excess in [0usize, 1usize] {
       let len = 4usize * page - 400usize + excess
-      let l = elf_pie_layout_demand(len, 512usize, 0usize, true, true, page / 2usize, cold, ends.ptr, ends.len, page)
+      // Use rodata > page on 4 KiB pages to exercise the separate-RO 6-vs-7 header cut
+      // (<= 4-page 4 KiB PIEs with <= 1 page of .rodata fold .rodata into the final RX island).
+      let ro_sep = if page == 4096usize { page + 64usize } else { 512usize }
+      let l = elf_pie_layout_demand(len, ro_sep, 0usize, true, true, page / 2usize, cold, ends.ptr, ends.len, page)
       assert l.phnum == to_u32(6usize + excess)
       assert l.seg_cnt == 4usize + excess && l.seg_cold_idx == 4usize
       assert l.separate_ro && l.seg_src[l.seg_cnt] == len
@@ -159,8 +162,12 @@ fn island_limits(inout a: Arena) unsafe {
       if page == 16384usize {
         assert l.rodata_off % page == 0usize && l.cold_off % page == 0usize
       }
-      let rw = elf_pie_layout_demand(len, 512usize, 8usize, true, true, page / 2usize, cold, ends.ptr, ends.len, page)
+      let rw = elf_pie_layout_demand(len, ro_sep, 8usize, true, true, page / 2usize, cold, ends.ptr, ends.len, page)
       assert rw.seg_cnt == 0usize && rw.bss_delta != 0usize
+    }
+    if page == 4096usize {
+      let compact = elf_pie_layout_demand(4usize * page - 400usize, 512usize, 0usize, true, true, page / 2usize, cold, ends.ptr, ends.len, page)
+      assert !compact.separate_ro && compact.phnum == 5u32 && compact.seg_cnt == 4usize
     }
   }
   a.pos = mark
@@ -226,7 +233,7 @@ fn native_tables(inout arena: Arena) unsafe {
     s.flags = s.flags | SF_MUTATED
     assert (s.flags & SF_ADDR_TAKEN) == 0u32 && sym_pmode(s) == mode
     s.flags = s.flags | SF_ADDR_TAKEN
-    assert sym_pmode(s) == mode && sym_const_state(s) == 0u32
+    assert sym_pmode(s) == mode && sym_decl_state(s) == 0u32
   }
   var labels = CodeLabels.new(inout arena, 1usize)
   let entry = labels.reserve(inout arena, 1usize)

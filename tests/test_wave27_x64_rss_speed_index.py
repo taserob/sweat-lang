@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from math import gcd
 import os
 from pathlib import Path
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -111,6 +113,23 @@ def check_demand_paged_elf(path: Path, expect_multi_rx: bool) -> tuple[bool, str
         return False, f"expected >= 2 demand-paged R E segments, got {len(rx_loads)}: {loads}", loads
     if expect_multi_rx and len(ro_loads) != 1:
         return False, f"expected 1 separate non-executable PF_R .rodata segment, got {ro_loads}", loads
+    # Demand-paged text can start at any byte within a page. Its section
+    # alignment must describe that address, including a separate cold tail.
+    image = path.read_bytes()
+    shoff, = struct.unpack_from("<Q", image, 40)
+    stride, count = struct.unpack_from("<HH", image, 58)
+    if stride != 64 or shoff + stride * count > fsize:
+        return False, "invalid ELF64 section header table", loads
+    text_count = 0
+    for i in range(count):
+        _, _, flags, addr, off, _, _, _, align, _ = struct.unpack_from(
+            "<IIQQQQIIQQ", image, shoff + i * stride)
+        if flags & 4:  # SHF_EXECINSTR
+            text_count += 1
+            if align != gcd(addr, 16) or off % align:
+                return False, f"section {i}: addr={addr:#x} offset={off:#x} sh_addralign={align}", loads
+    if text_count != len(rx_loads):
+        return False, f"expected one text section per RX load, got {text_count}", loads
     return True, "", loads
 
 
@@ -136,9 +155,8 @@ def test_hello_and_elf_invariants(compiler: str, tmp: Path) -> None:
         err_a64 or r2.stderr,
     )
 
-    # Multi-dispatcher binary (> 16 KiB text, bss == 0) with panics in small (Seg 0),
-    # medium (Seg 1), large (Seg 2) handlers + @cold helper to verify SWLN relocation
-    # across every demand-paged R E segment!
+    # Multi-dispatcher binary (> 16 KiB text, bss == 0) with panics in every
+    # handler. The exact segment boundaries depend on the emitted code sizes.
     lines = [
         "module w27_demand_bt",
         "use std.env (arg_count, arg_view, ArgView)",
@@ -151,8 +169,7 @@ def test_hello_and_elf_invariants(compiler: str, tmp: Path) -> None:
         "  x",
         "}",
     ]
-    # Emit 35 small leaf handlers (pack into Seg 0), 25 medium handlers (Seg 1),
-    # and 18 large handlers (Seg 2), each with a distinct triggerable panic line.
+    # Give each handler a distinct triggerable panic line.
     for k in range(35):
         lines.append("@inline(never)")
         lines.append(f"fn h_small_{k}(x: Int) -> Int {{")
@@ -193,13 +210,12 @@ def test_hello_and_elf_invariants(compiler: str, tmp: Path) -> None:
     lines.append("@inline(never)")
     lines.append("fn dispatch(sel: Int, x: Int) -> Int {")
     lines.append("  match sel {")
-    for k in range(35):
-        lines.append(f"    {k} {{ h_small_{k}(x) }}")
-    for k in range(25):
-        lines.append(f"    {35 + k} {{ h_med_{k}(x) }}")
-    for k in range(18):
-        lines.append(f"    {60 + k} {{ h_big_{k}(x) }}")
-    lines.append("    999 { cold_trap(x) }")
+    handlers = {k: f"h_small_{k}" for k in range(35)}
+    handlers.update({35 + k: f"h_med_{k}" for k in range(25)})
+    handlers.update({60 + k: f"h_big_{k}" for k in range(18)})
+    handlers[999] = "cold_trap"
+    for sel, name in handlers.items():
+        lines.append(f"    {sel} {{ {name}(x) }}")
     lines.append("    _ { 0 }")
     lines.append("  }")
     lines.append("}")
@@ -234,43 +250,43 @@ def test_hello_and_elf_invariants(compiler: str, tmp: Path) -> None:
         ok_dp, err_dp, loads = check_demand_paged_elf(exe_strip, expect_multi_rx=True)
         rx_cnt = sum(1 for h in loads if h[1] == (PF_R | PF_X))
         check(ok_dp, f"demand-paged ELF64 valid ({rx_cnt} R E islands + guard gaps + separate PF_R .rodata, 0 RWX, 0 PT_INTERP)", err_dp)
-        # Verify symbols sit in distinct R E segments (via unstripped build) and panic
-        # backtraces resolve exact fn + line in EVERY segment on the stripped build!
-        exe_sym = tmp / "w27_demand_bt_sym"
-        rc_s = compile_swt(compiler, src_path, exe_sym, ["--release"])
-        nm_out = run_cmd(["nm", "-n", exe_sym]).stdout if rc_s.returncode == 0 else ""
-        sym_addrs = {}
-        for ln in nm_out.splitlines():
-            p = ln.split()
-            if len(p) == 3:
-                sym_addrs[p[2]] = int(p[0], 16)
-        rx_ranges = [(h[3], h[3] + h[5]) for h in loads if h[1] == (PF_R | PF_X)]
-
-        def seg_of(substr: str) -> int:
-            for k, addr in sym_addrs.items():
-                if substr in k:
-                    for si, (lo, hi) in enumerate(rx_ranges):
-                        if lo <= addr < hi:
-                            return si
-            return -1
-
-        s_small = seg_of("h_small_0")
-        s_med = seg_of("h_med_20")
-        s_big = seg_of("h_big_17")
-        s_cold = seg_of("cold_trap")
+        # Sweat retains function symbols with --strip. An unstripped build
+        # has a different layout, so use the same image for symbols and loads.
+        nm = run_cmd(["nm", "-n", "-S", exe_strip])
+        rx_ranges = [(h[3], h[3] + h[4]) for h in loads if h[1] == (PF_R | PF_X)]
+        segments = {}
+        for line in nm.stdout.splitlines():
+            parts = line.split()
+            if len(parts) != 4 or parts[2] not in ("t", "T"):
+                continue
+            match = re.search(r"(h_(?:small|med|big)_\d+|cold_trap)_", parts[3])
+            if match:
+                addr, size = int(parts[0], 16), int(parts[1], 16)
+                segments[match[1]] = next(
+                    (i for i, (lo, hi) in enumerate(rx_ranges) if lo <= addr < addr + size <= hi), -1)
+        missing = sorted(name for name in handlers.values() if segments.get(name, -1) < 0)
         check(
-            s_small == 0 and s_big >= 1 and s_cold >= 1 and len({s_small, s_med, s_big}) >= 2,
-            f"handlers spread across multiple R E segments (small=seg{s_small}, med=seg{s_med}, big=seg{s_big}, cold=seg{s_cold})",
+            nm.returncode == 0 and not missing and segments["h_small_0"] == 0
+            and segments["h_big_17"] > 0 and segments["cold_trap"] > 0
+            and set(segments.values()) == set(range(rx_cnt)),
+            f"whole handlers span all {rx_cnt} R E segments ({dict(Counter(segments.values()))})",
+            nm.stderr or f"missing or out of range: {missing}",
         )
 
-        # Normal execution in every segment
-        for sel in (0, 55, 77):
+        # Keep the boundary probes and exercise any other segments too.
+        probes = [0, 55, 77, 999]
+        covered = {segments.get(handlers[sel]) for sel in probes}
+        for sel, name in handlers.items():
+            if name in segments and segments[name] not in covered:
+                probes.append(sel)
+                covered.add(segments[name])
+        for sel in probes:
             r_ok = run_cmd([exe_strip, str(sel), "5"])
             check(r_ok.returncode == 0 and r_ok.stdout.strip() == "OK", f"demand-paged normal run sel={sel}", r_ok.stderr)
 
-        # Trigger panic backtraces from Seg 0 (sel=0), Seg 1 (sel=55), Seg 2 (sel=77), and @cold (sel=999)!
         src_lines = src_text.splitlines()
-        for sel, fn_name in ((0, "h_small_0"), (55, "h_med_20"), (77, "h_big_17"), (999, "cold_trap")):
+        for sel in probes:
+            fn_name = handlers[sel]
             rp = run_cmd([exe_strip, str(sel), "-99"])
             # Find expected line of `assert x > 0` inside fn_name
             want_line = -1
@@ -517,6 +533,17 @@ fn dp_read_before_write_must_zero(idx: Int) -> Int {
   sum + table[200]
 }
 
+@inline(never)
+fn dp_stride_must_zero(seed: Int) -> Int {
+  var table = [0; 257]
+  var visits
+  for i in 0..18 {
+    for _ in 3 by table[i] + 1 { visits++ }
+    table[i] = seed
+  }
+  visits
+}
+
 // 7. remember_guard div-const floor downgrade + div0 preservation + catalan div
 @inline(never)
 fn trailing_zeros_5(n: Int) -> Int {
@@ -694,6 +721,11 @@ fn main() io {
 
   assert dp_read_before_write_must_zero(200) == 0
   assert dp_read_before_write_must_zero(5) == 24
+  // A stride reads the current element before its first store. Reusing a
+  // previous invocation's stack would change the count or trap on +1.
+  assert dp_stride_must_zero(2) == 54
+  assert dp_stride_must_zero(Int.max) == 54
+  assert dp_stride_must_zero(0) == 54
 
   assert trailing_zeros_5(0) == 0
   assert trailing_zeros_5(-10) == 0

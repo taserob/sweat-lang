@@ -113,6 +113,18 @@ def memarg(d, i):
     return i
 
 
+def fc_immediates(d, i):
+    """Skip saturating conversions and bulk memory/table instructions."""
+    sub, i = uleb(d, i)
+    if sub >= 18:
+        raise RuntimeError(f"unknown 0xfc opcode {sub}")
+    if sub >= 8:
+        _, i = uleb(d, i)
+        if sub in (8, 10, 12, 14):  # memory/table.init and memory/table.copy
+            _, i = uleb(d, i)
+    return i
+
+
 def walk_body(d, start, end):
     """Return (nlocals, opcode Counter) for one function body."""
     counts = collections.Counter()
@@ -195,18 +207,15 @@ def walk_body(d, start, end):
                 i = memarg(d, i)
             elif sub in (12, 13):
                 i += 16
-            elif 21 <= sub <= 32:
+            elif 21 <= sub <= 34:
                 i += 1
             elif 84 <= sub <= 91:
                 counts["load" if sub <= 87 else "store"] += 1
                 i = memarg(d, i)
                 i += 1
         elif op == 0xFC:
-            sub, i = uleb(d, i)
             counts["fc"] += 1
-            if sub in (8, 9, 10, 11, 12, 13, 14, 15, 16, 17):
-                _, i = uleb(d, i)
-                _, i = uleb(d, i)
+            i = fc_immediates(d, i)
         elif op in (0x00, 0x01, 0x05, 0x0B, 0x0F, 0x1A, 0x1B, 0xD1) or (0x45 <= op <= 0xC4):
             pass
         else:

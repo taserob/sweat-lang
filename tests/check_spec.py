@@ -33,7 +33,7 @@ MULTI_OPS = [
     ("...", "ELLIPSIS"), ("..=", "DOTDOTEQ"), ("..", "DOTDOT"), ("->", "ARROW"), ("==", "EQEQ"),
     ("!=", "BANGEQ"), ("<=", "LE"), (">=", "GE"), ("&&", "ANDAND"),
     ("||", "OROR"), ("<<", "LSHIFT"), (">>", "RSHIFT"), ("+=", "PLUSEQ"),
-    (":=", "COLONEQ"),
+    (":=", "COLONEQ"), ("%%", "PERCENTPERCENT"), ("^=", "CARETEQ"),
     ("-=", "MINUSEQ"), ("*=", "STAREQ"), ("/=", "SLASHEQ"), ("%=", "PERCENTEQ"),
 ]
 
@@ -79,6 +79,15 @@ GRAMMAR_CASES = [
     ("counter default", "dispatch d(k,n)->v {\n  each i = n\n  0 while:i++ v+=i\n  _ while 2..=:v+=i\n}\n", True),
     ("counter trim", "dispatch d(k,n)->v {\n  each i = n\n  _ while 1..-1 by 2:v+=i\n}\n", True),
     ("counter outside dispatch", "f n->v=while:v+=i\n", False),
+    ("bare default update", "dispatch d(k,n)->v {\n  each i = n\n  _ for v+=i\n}\n", True),
+    ("bare default store", "dispatch d(k,n)->v {\n  var bins[4]\n  each i = n\n  _ for bins[i]=i\n}\n", True),
+    ("bare default postfix", "dispatch d(k,n)->v {\n  each i = n\n  _ for v++\n}\n", True),
+    ("bare default extremum", "dispatch d(k,n)->v {\n  each i = n\n  _ for v max=i\n}\n", True),
+    ("explicit conditional test", "dispatch d(k,n)->v {\n  each i = n\n  _ while if v<2 {true} else {false} {v++}\n}\n", True),
+    ("bare default nested", "dispatch d(k,n)->v {\n  each i = n\n  _ for while v<i v++\n}\n", True),
+    ("bare assignment needs braces", "dispatch d(k,n)->v {\n  each i = n\n  _ for v=i\n}\n", False),
+    ("bare counter needs separator", "dispatch d(k,n)->v {\n  each i = n\n  _ while v+=i\n}\n", False),
+    ("bare outside dispatch", "f n->v=for v+=n\n", False),
     ("wide window", "dispatch d(k, s: ArgView) {\n  each i, [a, _, x, _, b] = s\n  _ sum 2..-2:a-2*x+b\n}\n", True),
     ("window views", "dispatch d(k, s: ArgView) {\n  each i, [a, x, b] = s\n  view first = i == 0\n  view delta = x - a\n  _ count:first||delta>0\n}\n", True),
     ("indexed view", "dispatch d(k, s: ArgView) {\n  var bins[10]\n  each i, x = s\n  view digit = x - 48\n  view bucket = bins[digit]\n  _ max:bucket++ bucket\n}\n", True),
@@ -125,6 +134,14 @@ GRAMMAR_CASES = [
     ("dispatch key suffix", "dispatch d(k) {\n  0u8 0\n  _ 1\n}\n", False),
     ("dispatch oversized", "dispatch d(k) {\n  9223372036854775808 0\n  _ 1\n}\n", False),
     ("dispatch inline row", "dispatch d(k) {\n  1..=1 { 0\n  }\n  _ 1\n}\n", False),
+    ("scoped join", "fn f() io { let (x, y) = all(p) { read(ref a)?, a.len() } }\n", True),
+    ("scoped join lines", "fn f() io {\n  all(pool) {\n    one(),\n    two(),\n  }\n}\n", True),
+    ("scoped join contextual", "fn f() { if all(xs) { use_all(xs) } }\n", True),
+    ("scoped join spelling", "fn f() { let _ = other(p) { one(), two() } }\n", False),
+    ("scoped join needs two calls", "fn f() { let _ = all(p) { one() } }\n", False),
+    ("scoped join needs comma", "fn f() { let _ = all(p) { one()\ntwo() } }\n", False),
+    ("scoped join arity", "fn f() { let _ = all(p) { " + "a()," * 33 + " } }\n", False),
+    ("scoped join rejects value", "fn f() { let _ = all(p) { a, b() } }\n", False),
     ("dispatch multiline row", "dispatch d(k) {\n  1..=1 {\n    if k>0 {\n      return 3\n    } 4\n  }\n  _ 1\n}\n", False),
     ("enum reflection", 'fn f() {\n  comptime for v in @variants(Color) {\n    print(v)\n  }\n}\n', True),
     ("method selectors", 'fn f() {\n  let items = @params(Service, "get")\n  let tags = @attributes(Service)\n}\n', True),
@@ -290,6 +307,17 @@ GRAMMAR_CASES = [
     ("postfix prefix rejected", "module m\nfn f(inout x: Int) { ++x }\n", False),
     ("postfix same-line tail rejected", "module m\nfn f(inout x: Int) { x++ x++ }\n", False),
     ("postfix short tail semicolon-free", "module m\nf(inout x: Int) = x++ x++ x\n", True),
+    ("tuple field decrement", "f n = x:=(n,0) x.0-- x.0\n", True),
+    ("tuple field consecutive stores", "f n = x:=(n,0) x.0-- x.0+=1 x.0\n", True),
+    ("tuple field subtraction", "f n = x:=(n,0) x.0--x.0\n", True),
+    ("grouped field decrement", "f n = x:=(n,0); ((x).0)-- x.0\n", True),
+    ("grouped name decrement", "f n = x:=n; (x)-- x\n", True),
+    ("grouped arithmetic", "f n = (n+1)-- n\n", True),
+    ("grouped arithmetic update rejected", "f n = (n+1)++ n\n", False),
+    ("postfix requires separator before minus", "f n = x:=n x++ -1\n", False),
+    ("postfix requires separator before paren", "f n = x:=n x-- (x)\n", False),
+    ("postfix requires separator before bracket", "f n = x:=n x++ [x][0]\n", False),
+    ("postfix explicit separator", "f n = x:=n x--; (x)\n", True),
     # Bare single-statement control bodies and their separators.
     ("loop with bare if-else", "fn f() { for i in n if i == 0 x++ else x-- }\n", True),
     ("nested loop with break", "fn f() { while let p = next() if p break }\n", True),
@@ -383,6 +411,45 @@ GRAMMAR_CASES = [
     ("for stepped range", "module m\nfn f(n: Int) -> Int {\n  var t: Int = 0\n  for i in 0..n by 2 { t += i }\n  t\n}\n", True),
     ("for stepped inclusive", "module m\nfn f() -> Int {\n  var t: Int = 0\n  for i = 1..=10 by 3 { t += i }\n  t\n}\n", True),
     ("for stepped count", "module m\nfn f(n: Int) -> Int {\n  var t: Int = 0\n  for i in n by 2 { t += i }\n  t\n}\n", True),
+    ("for assignment to by", "f n = var by for i=n by=i by\n", True),
+    ("for update to by", "f n = var by for i=0..n by+=i by\n", True),
+    ("counter compound by", "f n = var by while i=0..n by max=i by\n", True),
+    ("counter decrement by", "f n = var by while i=0, i<n by-- by+1\n", True),
+    ("by decrement before conditional", "f n = var by for i=n by-- by<0?by:9\n", True),
+    ("by decrement before another update", "f n = var by for i=n by-- by-- by++ by\n", True),
+    ("by decrement before parallel store", "f n = var by q:=2 for i=n by-- by,q=q,by by-q\n", True),
+    ("by decrement before if", "f n = var by for i=n by-- if n>0 {by} else {0}\n", True),
+    ("by decrement before reduction", "f n = var by for i=n by-- sum j=n:j+by\n", True),
+    ("by decrement before nested control", "f n = var by for i=n by-- by-- if n>1 by++ by\n", True),
+    ("by decrement then branches", "f n = var by while i=0..n by-- if n>0 {by++} else {by--} by+=n by\n", True),
+    ("by decrement then stores", "f n = var by for i=n by-- if n>0 {by+=n; by+=1} else {by=7} by+=n by\n", True),
+    ("by decrement then match", "f n = var by for i=n by-- match n {4 {by+=n.abs()} _ {by--}} by+=n by\n", True),
+    ("by decrement then nested if", "f n = var by for i=n by-- if n>0 {if n>1 {by++} else {by=3}} else {by--} by+=1 by\n", True),
+    ("by decrement then reduction update", "f n = var by for i=n by-- if n>0 {by+=sum j=n {j}} else {by--} by+=1 by\n", True),
+    ("by decrement before early return", "f n = var by for i=n by-- if n>0 {return by} else {by+=1} by+=n by\n", True),
+    ("by decrement then negative pattern", "f n = var by for i=n by-- match n {4 {by+=1} -2 {return 2} _ {return n}} by+=n by\n", True),
+    ("by decrement then inner loop", "f n = var by for i=n by-- if n>0 {while by<1 {by++}} else {return n} by+=1 by\n", True),
+    ("by decrement then nested match", "f n = var by for i=n by-- if n>0 {match n {4 {by+=1} _ {return by}}} else {return 3} by+=n by\n", True),
+    ("by decrement missing gap", "f n = var by for i=n by--by\n", False),
+    ("by decrement before continuation", "f n = var by for i=n by-- (by)\n", False),
+    ("for indexed by", "f n = var by[1] for i=n by[0]=i by[0]\n", True),
+    ("for parallel by", "f n = var by v:=1 for i=n by,v=v,by+v by\n", True),
+    ("for step negations", "f n = var v for i=n by -- n v+=i v\n", True),
+    ("for step negated reduction", "f n = var v for i=n by -- sum j=2 {j+1} v+=i v\n", True),
+    ("for step negated if", "f n = var v for i=n by -- if n>0 {v+=1; 2} else {1} v+=i v\n", True),
+    ("for step negated match", "f n = var v for i=n by -- match n {0 {1} _ {2}} v+=i v\n", True),
+    ("for step negated if with return", "f n = var v for i=n by -- if n>0 {return 7} else {2} v+=i v\n", True),
+    ("for step store then return", "f n = var v for i=n by -- if n>4 {v+=1 return v+n} else {2} v+=i v\n", True),
+    ("for step binding then return", "f n = var v for i=n by -- match n {4 {z:=n return z} _ {2}} v+=i v\n", True),
+    ("for step negated match and block", "f n = var v for i=n by -- match n {0 {1} _ {v+=1; 2}} {v+=i} v\n", True),
+    ("for step before max", "f n = var max for i=n by -- n max=i max\n", True),
+    ("for step with subtraction", "f n = var v for i=n by -- n--1 v+=i v\n", True),
+    ("counter step rejects negations", "f n = var v while i=0..n by -- n v+=i v\n", False),
+    ("for indexed step", "f n = var v for i=n by [2][0] v+=i v\n", True),
+    ("for indexed step before max", "f n = var max for i=n by [2][0] max=i max\n", True),
+    ("for updating element of by", "f n = var by[1] for i=n by[0] max=i by[0]\n", True),
+    ("by after open range", "dispatch d(k,n) -> v {\n  each i=n\n  0 var by for 1.. by=i by\n"
+                            "  1 var by while 1.. by++ by\n  _ for by=n v+=by\n}\n", True),
     ("for by as names", "module m\nfn f() -> Int {\n  var by: Int = 3\n  var acc: Int = 0\n  for i in by { acc += i }\n  for i in 0..by by by { acc += i }\n  for i in 0..6 by by { acc += i }\n  acc\n}\n", True),
     ("for simd prefix", "module m\nfn f(n: Int) -> Int {\n  var t: Int = 0\n  simd for i in 0..n by 2 { t += i }\n  t\n}\n", True),
     ("for par prefix eq", "module m\nfn f(n: Int) -> Int {\n  var t: Int = 0\n  par for i = n { t += i }\n  t\n}\n", True),
@@ -419,6 +486,10 @@ GRAMMAR_CASES = [
     ("colon in braces", "module m\nnest(a: [Int; 2]) -> v: Int = 0:for i=#a {t:=0 for j=1..=i:t+=a[j-1] v+=t}\n", True),
     ("colon bare if inside", "module m\nq7 n->v=x:=n while x>1:if x%2==0 x/=2 else x=3*x+1 v++\n", True),
     ("colon semicolons inside", "module m\nf n->v=0:while n>0: n--; v++\n", True),
+    ("empty control tail rejected", "f n->v=for i=n:\n", False),
+    ("empty then tail rejected", "f n->v=if n>0: else:v=1\n", False),
+    ("empty reduction tail rejected", "f n = sum j=n:\n", False),
+    ("empty bisection tail rejected", "f n = bisect j=n:\n", False),
     ("colon normal fn rejected", "module m\nfn f(n: Int) -> Int {\n  var v = 0\n  while n > 0: v++\n  v\n}\n", False),
     ("colon multiline rejected", "module m\nq n->v=while n>0\n:v++ n--\n", False),
     ("colon assert space rejected", "module m\nf n->v=0:while n>0: assert n>0 n-- v++\n", False),
@@ -566,6 +637,9 @@ GRAMMAR_CASES = [
     ("comparison chain", "f n = 2 divides n==0\n", False),
     ("divides call", "f n = x:=n divides(x)\n", True),
     ("divides variable", "f divides = x:=1 divides-1\n", True),
+    ("divides then named assignment", "f n = var max if 2 divides n max=n max\n", True),
+    ("steps parallel body", "f n = var a b:=1 steps i while i<n:a, b=b, a+b\n", True),
+    ("reduction subscript", "f n = var t[8] t[(sum i=n:i)]\n", True),
     ("wrong division mode", "f n = steps fuzzy divisions(7) of n\n", False),
     ("division by one", "f n = steps divisions(1) of n\n", False),
     ("missing digit default", "dispatch d(k,n) {\n  each i=n\n  _ sum bits\n}\n", False),
@@ -630,6 +704,151 @@ GRAMMAR_CASES = [
     ("block local use select", "module m\nfn f() -> Int {\n  if true {\n    use std.math (min_i64, max_i64 as mx)\n    min_i64(1, mx(2, 3))\n  } else { 0 }\n}\n", True),
     ("block local pub use rejected", "module m\nfn f() {\n  pub use std.math\n}\n", False),
     ("block local pub pkg use rejected", "module m\nfn f() {\n  pub(pkg) use std.math\n}\n", False),
+    # Euclidean modulo, XOR assign, and multi-key dispatch groups.
+    ("euclidean modulo", "module m\nfn f(x: Int) -> Int { -x %% 10 }\n", True),
+    ("xor assign", "module m\nfn f(inout x: Int) { x ^= 3 }\n", True),
+    ("dispatch multi key group", "dispatch d(k, n) {\n  11, 13..=14 {\n    n\n    n+1\n    n+2\n  }\n  44, 76 {\n    1\n    2\n  }\n  _ 0\n}\n", True),
+    ("dispatch multi key mismatch rejected", "dispatch d(k, n) {\n  44, 76 {\n    1\n  }\n  _ 0\n}\n", False),
+    ("dispatch multi key overlap rejected", "dispatch d(k, n) {\n  1..=3, 2 {\n    1\n    2\n    3\n    4\n  }\n  _ 0\n}\n", False),
+    # Stream declarations, mapped windows, depth-1 views, scans, DP, folds, and Wave-1/Wave-2 constructs.
+    ("stream mixed with each rejected", "dispatch d(k, n) {\n  stream i = n\n  each j = n\n  _ 0\n}\n", False),
+    ("stream mapped window even rejected", "dispatch d(k, s: ArgView) {\n  stream i, x = s\n  stream [a, b, c, d] = s - 48\n  _ 0\n}\n", False),
+    ("stream numeric wave12", """dispatch num_suite(k, n) -> v {
+  var table[1024]
+  digits of n
+  stream i = n
+  view sq = i * i
+  view within = sq <= n
+  span upto = 1..=n
+  stream j = n
+  0 bisect last ..= within
+  1 v=n for primes p v-=v/p
+  2 sum 1 while within if i divides n:sq<n?i+n/i:i
+  3 flag n>=2&&all 2 while within:n%i!=0
+  4 count primes
+  5 fold 1,0 mod MOD a+b
+  6 power 37 mod MOD
+  7 sum ratio 997
+  8 find 1... i*n%1009==1
+  9 memo 1 upto suffix += mod MOD lag i
+  10 memo upto 1+min d=[1,4,7] if i>=d lag d
+  11, 13..=14 {
+    fold 1 mod MOD a+b
+    sum bits 3
+    pack digits 4
+  }
+  12 sum quotients 3
+  15 steps 1 divisions 8
+  16 steps exact divisions 2
+  17 sum bits 3 b=n:b
+  18 sum bits 3 of 7
+  19 steps 2 t while t<5:t++
+  20 product 2..= mod 101
+  21 sum while 2..= mod i 7
+  22 sum 1..= over i i
+  23 pack 10
+  24 bisect i<3
+  25 sum sums i
+  26 last sums i
+  27 last balance 4..=7 true
+  28 max rolling 3 i
+  29 sum while upto mod i 7
+  30 product while upto mod MOD
+  31 memo 1 1..= suffix += mod MOD lag i
+  32 memo 1..= 1+min d=[1,4,7] if i>=d lag d
+  33 x:=n v=n for primes p of x v-=v/p
+  _ -1
+}
+""", True),
+    ("stream text wave12", """dispatch text_suite(k, s: ArgView) -> v {
+  var a, b, right, table[1024]
+  view length = #s
+  view half = #s / 2
+  view middle = #s / 2
+  stream i, [prev, x, next] = s
+  stream [two, one, num, sec, far] = s - 48
+  stream [old, _, lag, mid, _, _, _] = s - 53
+  stream [_, bin, peer] = table[s - 48]
+  view first = i == 0
+  view high = x >= 53
+  view slot = table[i]
+  span tail = 1..#s
+  span pair = 0..#s - 1 by 2
+  span pairs = 0..#s by 2
+  stream j, [back, y, z] = s
+  0 65536*sum mod 65521 sums 1 into a+a
+  1 sum.abs diff
+  2 sum.abs diff 2
+  3 sum.square diff diff
+  4 pack.zigzag 19 mod MOD diff num
+  5 sum diff>0
+  6 count diff>0
+  7 max(-1) balance exact ==40
+  8 last balance ..=8 high
+  9 count runs
+  10 count runs!=32
+  11 count skip 2 high
+  12 steps skip 2==37
+  13 right=sum num find exclusive sum num==(right-=num)
+  14 count(1) !toggle ==34&&==44
+  15 flag pack 2 mod 7 num==0
+  16 pack 26 mod MOD (x-84)%26
+  17 length*sum.square-sq(sum)
+  18 abs sum pairs wrap x*z-y*next
+  19 max ..half for half.. steps i..half==j..
+  20 sum i=2*length:steps rev ..=i/2==(i+1)/2..
+  21 find(length) tail i..==..length-i
+  22 find(0) rev tail ..i==length-i..
+  23 flag ..==rev ..
+  24 find "37"
+  25 flag every in "_a-z"||!first&&in "0-9"
+  26 flag all 97..123 in s
+  27 count in "aeiou"
+  28 flag all split(4) 46:v=0 every (first||v!=0)&&in "0-9"&&(v*=10 +=num)<=255
+  29 max memo 1+max before if y<x table[j]
+  30 memo 1 9 for pair if bin==1 peer=1
+  31 grid ..middle,middle.. edge i:min(diag+flag a!=b,up+1,left+1)
+  32 grid ..middle,middle..:a==b?diag+1:max(up,left)
+  33 fold(1) mod MOD:(b when !=48)+(a when !first&&(one==1||one==2&&<=54))
+  34 fold 10000 a+a*num/100
+  35 fold max(b,a+num)
+  36 fold a+(==9?8-a%8:1)
+  37 fill 10 for pair if replace 10 bin,peer v++ v
+  38 for insert x sum i*slot
+  39 for ends:v+=x+y v
+  40 -sum num*(1+i%2*2)%%10
+  41 sum fit mid*old
+  42 find fit ahead==x!=next
+  43 for min(a,b)+=num max(a,b)
+  44 at 2:length==5&&==58&&(h:=two*10+one)<24&&(m:=sec*10+far)<60?h*60+m:-1
+  45 var edge for ..-1 peaks i+num:if i==edge:if (edge=it)==i return -1 v++
+  46 max x-mins 58
+  47 max x-mins
+  48 count tail all before x!=y||prev!=back
+  49 count bin++==0
+  50 bisect <53
+  51 sum (b when !=48)
+  52 for {at j=i:while down 0&&table[j-1]>x table[j]=table[j-1] table[j]=x} sum i*slot
+  53 for ..10 slot=i table[9]
+  54 sum 2 divides length-i?2*num-(9 when high):num
+  55 a=1 b=2 for 5 a,b=b,a+b a
+  56 for pair v^=x v
+  57 sum sums floor 0 x
+  58 min(100) sums ceiling 2 x
+  59 count suffix sums y==0
+  60 find sums tap(inout a, 1)==2 -> i
+  61 max rolling 2 x
+  62 count rolling 2 x>0
+  63 sum sums(x)
+  64 var last for last+=x last
+  _ -1
+}
+""", True),
+    ("stream bare op section rejected outside stream", "module m\nfn f() -> Bool { == 40 }\n", False),
+    ("stream when rejected outside stream", "module m\nfn f(x: Int) -> Int { x when x > 0 }\n", False),
+    ("stream chained cmp rejected outside stream", "module m\nfn f(a: Int, b: Int, c: Int) -> Bool { a < b < c }\n", False),
+    ("stream expr walrus rejected outside stream", "module m\nfn f(x: Int) -> Int { (a := x) + 1 }\n", False),
+    ("stream expr postfix inc rejected outside stream", "module m\nfn f(inout x: Int) -> Int { x++ + 1 }\n", False),
 ]
 
 
@@ -925,6 +1144,23 @@ def lex_sweat(src: str):
             else:
                 emit("IDENT", word, start_line, start_col)
             continue
+        if src.startswith("..==", i):
+            emit("DOTDOT", "..", line, col)
+            i += 2
+            col += 2
+            continue
+        if src.startswith("++==", i):
+            emit("PLUS", "+", line, col)
+            emit("PLUS", "+", line, col + 1)
+            i += 2
+            col += 2
+            continue
+        if src.startswith("--==", i):
+            emit("MINUS", "-", line, col)
+            emit("MINUS", "-", line, col + 1)
+            i += 2
+            col += 2
+            continue
         matched = False
         for op, ttype in MULTI_OPS:
             if src.startswith(op, i):
@@ -966,128 +1202,925 @@ def lex_sweat(src: str):
 
 
 def each_lookahead(tokens):
-    """Mark the default clause only where the compiler's lookahead fires.
+    """Mark the default clause and stream contextual markers where the compiler's lookahead fires.
 
     A nullable clause after *any* identifier would make Earley try to
     interpret ordinary `if name { ... }` blocks as nested reductions.
     """
     depth = 0
-    group = active = False
+    group = active = in_stream = False
+    has_digits = False
+    has_memo = False
     marks = set()
     spans = set()
+    window_slots = set()
+    locals_set = set()
     span_uses = set()
     pairs = set()
     levels = 0
     ends = set()
+    # Stream-only marker sets (never populated outside `stream` dispatches).
+    term_marks = set()
+    pack_marks = set()
+    empty_marks = set()
+    scan_toks = set()
+    fit_toks = set()
+    rev_toks = set()
+    edge_toks = set()
+    flag_toks = set()
+    abs_toks = set()
+    memo_toks = set()
+    toggle_toks = set()
+    lag_toks = set()
+    when_toks = set()
+    excl_toks = set()
+    memo_lines = set()
+    red_lines = set()
+
+    def adj(a, b):
+        if a < 0 or b >= len(tokens):
+            return False
+        ta, tb = tokens[a], tokens[b]
+        return ta.line == tb.line and tb.column == ta.column + len(ta.value)
+
+    def match_paren(j):
+        if j >= len(tokens) or tokens[j].type != "LPAR":
+            return j
+        nesting = 1
+        j += 1
+        while nesting and j < len(tokens):
+            nesting += (tokens[j].type == "LPAR") - (tokens[j].type == "RPAR")
+            j += 1
+        return j
+
+    CMP_TYPES = {"EQEQ", "BANGEQ", "LT", "LE", "GT", "GE"}
+    ASSIGN_TYPES = {"EQ", "COLONEQ", "PLUSEQ", "MINUSEQ", "STAREQ", "SLASHEQ", "PERCENTEQ", "CARETEQ"}
+    STREAM_HEAD_WORDS = {
+        "sum", "count", "max", "min", "all", "any", "every", "product", "find", "streak",
+        "chain", "argmax", "argmin", "steps", "pack", "bisect", "last", "fold", "memo", "grid",
+        "sums", "diff", "balance", "rolling", "runs", "skip", "peaks", "mins", "toggle",
+        "split", "replace", "abs", "flag", "rev", "power", "fit",
+    }
+    STREAM_EXPR_END = {
+        "SEMI", "TYPESEMI", "RPAR", "RSQB", "RBRACE", "COMMA", "ARROW", "COLON", "QMARK",
+        "PLUS", "MINUS", "STAR", "SLASH", "PERCENT", "PERCENTPERCENT", "AMP", "PIPE", "CARET",
+        "LSHIFT", "RSHIFT", "ANDAND", "OROR", "ELSE", "EOF",
+    }
+
+    def is_minmax_assign(j):
+        return (j + 1 < len(tokens) and tokens[j].value in ("min", "max")
+                and tokens[j + 1].type == "EQ" and adj(j, j + 1))
+
+    def is_update_pair(j):
+        return (j + 1 < len(tokens) and tokens[j].type in ("PLUS", "MINUS")
+                and tokens[j + 1].type == tokens[j].type and adj(j, j + 1))
 
     def scale_at(j):
         return (j + 1 < len(tokens) and tokens[j].value in ("over", "mod")
-                and tokens[j+1].type not in ("EQ", "IN", "COMMA", "COLON", "LBRACE", "IF", "FOR"))
+                and tokens[j+1].type not in ("EQ", "IN", "COMMA", "COLON", "LBRACE", "IF", "FOR", "SEMI", "TYPESEMI"))
 
-    def mark_range(j, arithmetic=False):
+    def stream_expr_end(j):
+        if j >= len(tokens):
+            return True
+        t = tokens[j]
+        return t.type in STREAM_EXPR_END or t.value in ("and", "or", "when", "to", "divides")
+
+    def stream_term_at(j):
+        if not in_stream or j <= 0 or j >= len(tokens):
+            return False
+        if tokens[j].line != tokens[j - 1].line:
+            return False
+        t = tokens[j]
+        if t.type == "INT":
+            return j + 1 >= len(tokens) or tokens[j + 1].type != "WHILE"
+        if t.type in ("PLUS", "MINUS"):
+            return is_update_pair(j)
+        if t.type != "IDENT":
+            return t.type in ("BANG", "HASH", "TRUE", "FALSE", "IN", "STRING", "BYTES") or t.type in CMP_TYPES
+        if t.value in ("by", "to", "and", "or", "divides", "when"):
+            return False
+        if j + 1 < len(tokens) and (tokens[j + 1].type in ASSIGN_TYPES or tokens[j + 1].type == "WHILE" or is_minmax_assign(j + 1)):
+            return False
+        return True
+
+    def stream_scan_at(j):
+        if not in_stream or j >= len(tokens) or tokens[j].type != "IDENT":
+            return False
+        w = tokens[j].value
+        if w not in ("sums", "balance", "rolling", "diff", "runs"):
+            return False
+        nk = tokens[j + 1].type if j + 1 < len(tokens) else "EOF"
+        spaced_lpar = nk == "LPAR" and not adj(j, j + 1)
+        if w in ("diff", "runs"):
+            return stream_expr_end(j + 1) or nk in CMP_TYPES or stream_term_at(j + 1) or spaced_lpar
+        if w == "balance":
+            return stream_term_at(j + 1) or nk == "DOTDOTEQ" or spaced_lpar
+        return stream_term_at(j + 1)
+
+    def bare_body(j):
+        if tokens[j].type in ("WHILE", "RETURN", "BREAK", "CONTINUE", "IF", "FOR"):
+            return True
+        if in_stream and tokens[j].value == "insert" and j + 1 < len(tokens) and tokens[j + 1].line == tokens[j].line:
+            return True
+        if (in_stream and tokens[j].value in ("min", "max") and j + 1 < len(tokens)
+                and tokens[j + 1].type == "LPAR" and adj(j, j + 1)):
+            end = match_paren(j + 1)
+            return end < len(tokens) and (tokens[end].type in ASSIGN_TYPES or is_update_pair(end) or is_minmax_assign(end))
+        if (j + 1 >= len(tokens) or tokens[j].type not in
+                ("IDENT", "SCOPE", "DYN", "PKG", "DEFAULT", "EFFECT", "SELF")):
+            return False
+        op = tokens[j+1]
+        if op.type in ("DOT", "LSQB", "PLUSEQ", "MINUSEQ", "STAREQ", "SLASHEQ", "PERCENTEQ", "CARETEQ"):
+            return True
+        if in_stream and op.type in ("EQ", "COMMA"):
+            return True
+        if j + 2 >= len(tokens):
+            return False
+        end = tokens[j+2]
+        return (end.line == op.line and end.column == op.column + len(op.value)
+                and (op.type in ("PLUS", "MINUS") and op.type == end.type
+                     or op.value in ("min", "max") and end.type == "EQ"))
+
+    def each_end_at(p, arithmetic=False, contribution=False):
+        if p >= len(tokens) or tokens[p].type not in ("IDENT", "INT"):
+            return False
+        if p + 1 >= len(tokens):
+            return False
+        nt = tokens[p + 1]
+        if nt.type in ("COLON", "LBRACE", "FOR", "IF") or nt.value == "by":
+            return True
+        if arithmetic and scale_at(p + 1):
+            return True
+        if not contribution and in_stream and (tokens[p].type == "INT" or not bare_body(p)) and bare_body(p + 1):
+            return True
+        if contribution and in_stream and stream_term_at(p + 1):
+            if tokens[p].type != "IDENT" or (tokens[p].value != "by" and tokens[p].value not in STREAM_HEAD_WORDS and not (arithmetic and scale_at(p))):
+                return True
+        return False
+
+    def range_end_pos(j, arithmetic=False, contribution=False, add_mark=True):
+        if j >= len(tokens):
+            return 0
         dot = j
         if tokens[j].type in ("INT", "IDENT"):
             dot += 1
             if (tokens[j].type == "IDENT" and dot + 1 < len(tokens) and
                     tokens[dot].type in ("PLUS", "MINUS") and tokens[dot+1].type == "INT"):
                 dot += 2
-        if dot >= len(tokens) or tokens[dot].type not in ("DOTDOT", "DOTDOTEQ"):
+        if dot >= len(tokens) or tokens[dot].type not in ("DOTDOT", "DOTDOTEQ", "ELLIPSIS"):
+            return 0
+        if tokens[dot].type == "ELLIPSIS" and not in_stream:
+            return 0
+        if add_mark:
+            marks.add(j)
+        if tokens[dot].type == "ELLIPSIS":
+            return dot + 1
+        if dot + 2 < len(tokens) and tokens[dot+1].type == "MINUS" and tokens[dot+2].type == "INT":
+            return dot + 3
+        if each_end_at(dot + 1, arithmetic, contribution):
+            ends.add(dot + 1)
+            return dot + 2
+        return dot + 1
+
+    def mark_range(j, arithmetic=False, contribution=False):
+        return range_end_pos(j, arithmetic, contribution, add_mark=True) != 0
+
+    def pat_ahead(j):
+        if j >= len(tokens):
             return False
-        marks.add(j)
-        if (dot + 2 < len(tokens) and tokens[dot+1].type in ("IDENT", "INT") and
-                (tokens[dot+2].type in ("COLON", "LBRACE", "FOR", "IF") or tokens[dot+2].value == "by"
-                 or arithmetic and scale_at(dot+2))):
-            ends.add(dot+1)
-        return True
+        if tokens[j].type == "LPAR":
+            end = match_paren(j)
+            return end < len(tokens) and tokens[end].type in ("EQ", "IN")
+        if tokens[j].type not in ("IDENT", "SCOPE", "DYN", "PKG", "EFFECT"):
+            return False
+        if j + 1 < len(tokens) and tokens[j + 1].type in ("EQ", "IN"):
+            return True
+        return (j + 3 < len(tokens) and tokens[j + 1].type == "COMMA"
+                and tokens[j + 2].type in ("IDENT", "SCOPE", "DYN", "PKG", "EFFECT")
+                and tokens[j + 3].type in ("EQ", "IN"))
+
+    def digit_head_end(j, direct=False, pack=False):
+        if j >= len(tokens) or tokens[j].type != "IDENT":
+            return 0
+        w = tokens[j].value
+        if w not in ("bits", "digits", "primes", "quotients", "ratio"):
+            return 0
+        if pack and w in ("quotients", "primes", "ratio"):
+            return 0
+        k = j + 1
+        if w != "primes":
+            if k + 2 < len(tokens) and tokens[k].type == "LPAR" and tokens[k+1].type == "INT" and tokens[k+2].type == "RPAR":
+                k += 3
+            elif in_stream and k < len(tokens) and tokens[k].type == "INT" and tokens[k].line == tokens[j].line:
+                k += 1
+            elif w in ("quotients", "ratio"):
+                return 0
+        if direct:
+            return k
+        if k >= len(tokens) or tokens[k].type not in ("IDENT", "SCOPE", "DYN", "PKG", "EFFECT"):
+            return 0
+        sep = tokens[k + 1].type if k + 1 < len(tokens) else "EOF"
+        if sep in ("EQ", "IN") or (in_stream and sep == "IDENT" and tokens[k + 1].value == "of"):
+            return k + 2
+        if has_digits and (sep in ("COLON", "LBRACE") or (in_stream and bare_body(k + 1))):
+            return k + 1
+        return 0
+
+    def skip_simple_expr(k, stop_words=()):
+        """Advance past a single-line guard/clause/scale expression up to body start."""
+        depth_e = 0
+        prev_val = False
+        line0 = tokens[k].line if k < len(tokens) else -1
+        while k < len(tokens):
+            t = tokens[k]
+            if depth_e == 0:
+                if t.line != line0 or t.type in ("SEMI", "TYPESEMI", "COLON", "LBRACE", "RBRACE", "RPAR", "RSQB", "COMMA", "ARROW"):
+                    break
+                if prev_val:
+                    if t.type in ("IF", "FOR", "WHILE") or t.value in stop_words:
+                        break
+                    if t.type in ("PLUS", "MINUS", "STAR", "SLASH", "PERCENT", "PERCENTPERCENT",
+                                  "AMP", "PIPE", "CARET", "LSHIFT", "RSHIFT", "ANDAND", "OROR",
+                                  "DOTDOT", "DOTDOTEQ", "QMARK", "IN") or t.type in CMP_TYPES:
+                        prev_val = False
+                        k += 1
+                        continue
+                    if t.type == "DOT":
+                        prev_val = False
+                        k += 1
+                        continue
+                    if t.type in ("LPAR", "LSQB") and adj(k - 1, k):
+                        depth_e += 1
+                        k += 1
+                        continue
+                    if t.value in ("and", "or", "to", "divides", "when"):
+                        prev_val = False
+                        k += 1
+                        continue
+                    # Value-ending token followed by a new value-starting token: end of expr!
+                    break
+            if t.type in ("LPAR", "LSQB"):
+                depth_e += 1
+            elif t.type in ("RPAR", "RSQB"):
+                if depth_e == 0:
+                    break
+                depth_e -= 1
+                if depth_e == 0:
+                    prev_val = True
+                    k += 1
+                    continue
+            elif depth_e == 0:
+                if t.type in ("INT", "FLOAT", "STRING", "CHAR", "BYTES", "TRUE", "FALSE", "SELF", "IDENT", "SCOPE", "DYN", "PKG", "EFFECT", "TUPLE_INDEX"):
+                    prev_val = True
+                else:
+                    prev_val = False
+            k += 1
+        return k
+
+    def skip_scale(k):
+        if scale_at(k):
+            return skip_simple_expr(k + 1, stop_words=("mod", "over", "sums", "balance", "rolling", "diff", "runs"))
+        return k
+
+    def skip_stream_clauses_and_mark_body(k, arithmetic=False, is_pack=False, allow_empty=False):
+        """After the first clause (already marked), skip chained `for`, `if`, `mod`/`over` and mark body."""
+        # Skip optional `by step`
+        if k + 1 < len(tokens) and tokens[k].value == "by" and tokens[k + 1].type not in ("EQ", "IN", "COMMA"):
+            k = skip_simple_expr(k + 1, stop_words=("mod", "over"))
+        # Skip chained `for` clauses
+        while k < len(tokens) and tokens[k].type == "FOR":
+            k += 1
+            if k >= len(tokens):
+                break
+            if pat_ahead(k):
+                if tokens[k].type == "LPAR":
+                    k = match_paren(k) + 1
+                elif tokens[k + 1].type == "COMMA":
+                    k += 4
+                else:
+                    k += 2
+                k = skip_simple_expr(k, stop_words=("by", "mod", "over"))
+                if k < len(tokens) and tokens[k].value == "by":
+                    k = skip_simple_expr(k + 1, stop_words=("mod", "over"))
+            else:
+                re_pos = range_end_pos(k, arithmetic, contribution=True, add_mark=True)
+                if re_pos:
+                    k = re_pos
+                    if k < len(tokens) and tokens[k].value == "by":
+                        k = skip_simple_expr(k + 1, stop_words=("mod", "over"))
+                elif tokens[k].value in spans and (k + 1 >= len(tokens) or tokens[k + 1].type not in ("EQ", "IN", "COMMA")):
+                    span_uses.add(k)
+                    k += 1
+                else:
+                    marks.add(k)
+                    if k < len(tokens) and tokens[k].value == "by":
+                        k = skip_simple_expr(k + 1, stop_words=("mod", "over"))
+        # Skip optional `if guard`
+        if k < len(tokens) and tokens[k].type == "IF":
+            k = skip_simple_expr(k + 1, stop_words=("mod", "over", "sums", "balance", "rolling", "diff", "runs"))
+        # Skip optional `mod`/`over` scale
+        if arithmetic and scale_at(k):
+            k = skip_scale(k)
+        # Now at body start `k`
+        if k >= len(tokens):
+            return
+        if tokens[k].type in ("COLON", "LBRACE"):
+            return
+        if stream_scan_at(k):
+            scan_toks.add(k)
+            w = tokens[k].value
+            p = k + 1
+            if w == "sums":
+                has_into = False
+                if p + 2 < len(tokens) and tokens[p].type == "INT" and tokens[p + 1].value == "into":
+                    p += 3
+                    has_into = True
+                elif p + 1 < len(tokens) and tokens[p].value == "into":
+                    p += 2
+                    has_into = True
+                if p + 1 < len(tokens) and tokens[p].value in ("floor", "ceiling") and tokens[p + 1].type == "INT":
+                    p += 2
+                if p < len(tokens) and (not has_into or (stream_term_at(p) and tokens[p].type not in CMP_TYPES and tokens[p].type != "IN")):
+                    if not (has_into and (stream_expr_end(p) or tokens[p].type in CMP_TYPES)):
+                        term_marks.add(p)
+            elif w == "diff":
+                if p < len(tokens) and tokens[p].value != "diff" and tokens[p].type != "INT" and not stream_expr_end(p) and tokens[p].type not in CMP_TYPES:
+                    term_marks.add(p)
+            return
+        if is_pack:
+            if stream_term_at(k) or (tokens[k].type == "LPAR" and not adj(k - 1, k)):
+                pack_marks.add(k)
+            elif allow_empty and (stream_expr_end(k) or tokens[k].type in CMP_TYPES):
+                empty_marks.add(k)
+            return
+        if (stream_term_at(k) or tokens[k].type in ("DOTDOT", "DOTDOTEQ")
+                or (tokens[k].type == "LPAR" and not adj(k - 1, k))):
+            term_marks.add(k)
+        elif allow_empty and (stream_expr_end(k) or tokens[k].type in CMP_TYPES):
+            empty_marks.add(k)
+
+    def slice_cmp_ahead(j):
+        if not in_stream or j >= len(tokens):
+            return False
+        if tokens[j].value == "rev" and j + 1 < len(tokens) and (
+                tokens[j + 1].type in ("DOTDOT", "DOTDOTEQ") or range_end_pos(j + 1, add_mark=False) != 0):
+            return True
+        k = j
+        depth_s = 0
+        line0 = tokens[j].line
+        saw_dots = False
+        while k < len(tokens) and tokens[k].line == line0:
+            t = tokens[k]
+            if depth_s == 0:
+                if t.type in ("DOTDOT", "DOTDOTEQ"):
+                    saw_dots = True
+                elif t.type in ("EQEQ", "BANGEQ"):
+                    return saw_dots
+                elif t.type in ("SEMI", "TYPESEMI", "COLON", "LBRACE", "RBRACE", "COMMA", "WHILE", "IF", "FOR"):
+                    return False
+            if t.type in ("LPAR", "LSQB"):
+                depth_s += 1
+            elif t.type in ("RPAR", "RSQB"):
+                if depth_s == 0:
+                    return False
+                depth_s -= 1
+            k += 1
+        return False
+
+    def is_flag_pos(j):
+        if not in_stream or j >= len(tokens) or tokens[j].value != "flag":
+            return False
+        if j > 0 and tokens[j - 1].type in ("DOT", "VAR", "LET"):
+            return False
+        if j + 1 >= len(tokens) or tokens[j + 1].line != tokens[j].line:
+            return False
+        nt = tokens[j + 1]
+        if nt.type in ("LPAR", "LSQB", "MINUS", "SEMI", "TYPESEMI", "RPAR", "RSQB", "RBRACE", "COMMA", "COLON") or nt.type in ASSIGN_TYPES:
+            return False
+        if nt.type in CMP_TYPES or nt.type in ("IN", "DOTDOT", "DOTDOTEQ"):
+            return True
+        if nt.type == "IDENT" and (nt.value in ("and", "or", "to", "when", "divides") or is_minmax_assign(j + 1)):
+            return False
+        return nt.type in ("IDENT", "INT", "FLOAT", "STRING", "CHAR", "BYTES", "TRUE", "FALSE", "BANG", "NOT", "HASH", "SELF")
+
+    def is_abs_pos(j):
+        if not in_stream or j >= len(tokens) or tokens[j].value != "abs":
+            return False
+        if j > 0 and tokens[j - 1].type in ("DOT", "VAR", "LET"):
+            return False
+        if j + 1 >= len(tokens) or tokens[j + 1].line != tokens[j].line:
+            return False
+        nt = tokens[j + 1]
+        if nt.type == "LPAR" and adj(j, j + 1):
+            return False
+        if nt.type in ASSIGN_TYPES or nt.type in ("SEMI", "TYPESEMI", "RPAR", "RSQB", "RBRACE", "COMMA", "COLON", "PLUS", "MINUS", "STAR", "SLASH", "PERCENT", "PERCENTPERCENT", "QMARK") or nt.type in CMP_TYPES:
+            return False
+        if nt.type == "IDENT" and (nt.value in ("and", "or", "to", "when", "divides") or is_minmax_assign(j + 1)):
+            return False
+        return nt.type in ("IDENT", "INT", "FLOAT", "LPAR", "BANG", "HASH", "SELF")
 
     for i, token in enumerate(tokens):
+        # Emit zero-width / contextual replacement markers scheduled for index i.
+        if i in excl_toks:
+            yield Token.new_borrow_pos("RED_EXCLUSIVE", token.value, token)
+            continue
         if (token.value == "exclusive" and 0 < i < len(tokens) - 1
                 and tokens[i - 1].value in ("sum", "product", "max", "min")
                 and tokens[i + 1].value == "sum"):
             yield Token.new_borrow_pos("RED_EXCLUSIVE", token.value, token)
             continue
+        if i in marks:
+            yield Token.new_borrow_pos("EACH_DEFAULT", "", token)
+        if i in term_marks:
+            yield Token.new_borrow_pos("STREAM_TERM", "", token)
+        if i in pack_marks:
+            yield Token.new_borrow_pos("STREAM_PACK", "", token)
+        if i in empty_marks:
+            yield Token.new_borrow_pos("STREAM_EMPTY", "", token)
         if i in pairs:
             yield Token.new_borrow_pos("EACH_PAIR", token.value, token)
             continue
         if i in ends:
             yield Token.new_borrow_pos("EACH_END", token.value, token)
             continue
-        if i in marks:
-            yield Token.new_borrow_pos("EACH_DEFAULT", "", token)
         if i in span_uses:
             yield Token.new_borrow_pos("EACH_SPAN", token.value, token)
             continue
+        if i in scan_toks:
+            yield Token.new_borrow_pos("STREAM_SCAN", token.value, token)
+            continue
+        if i in fit_toks:
+            yield Token.new_borrow_pos("STREAM_FIT", token.value, token)
+            continue
+        if i in rev_toks:
+            yield Token.new_borrow_pos("STREAM_REV", token.value, token)
+            continue
+        if i in edge_toks:
+            yield Token.new_borrow_pos("STREAM_EDGE", token.value, token)
+            continue
+        if i in flag_toks:
+            yield Token.new_borrow_pos("STREAM_FLAG", token.value, token)
+            continue
+        if i in abs_toks:
+            yield Token.new_borrow_pos("STREAM_ABS", token.value, token)
+            continue
+        if i in memo_toks:
+            yield Token.new_borrow_pos("STREAM_MEMO", token.value, token)
+            continue
+        if i in toggle_toks:
+            yield Token.new_borrow_pos("STREAM_TOGGLE", token.value, token)
+            continue
+        if i in lag_toks:
+            yield Token.new_borrow_pos("STREAM_LAG", token.value, token)
+            continue
+        if i in when_toks:
+            yield Token.new_borrow_pos("WHEN", token.value, token)
+            continue
+
+        # Update dispatch header tracking.
         if token.type == "RBRACE":
             depth -= 1
             if not depth:
-                active = group = False
+                active = group = in_stream = has_digits = has_memo = False
                 levels = 0
                 spans.clear()
+                window_slots.clear()
+                locals_set.clear()
+                memo_lines.clear()
+                red_lines.clear()
         if not depth and token.value == "dispatch" and i + 2 < len(tokens):
             group = tokens[i + 1].type == "IDENT" and tokens[i + 2].type == "LPAR"
-        if group and depth == 1 and token.value == "each" and tokens[i - 1].type in ("SEMI", "LBRACE"):
-            active = True
-            levels += 1
+        if group and depth == 1 and token.type == "VAR" and (i == 0 or tokens[i - 1].type in ("SEMI", "LBRACE")):
+            k = i + 1
+            while k < len(tokens) and tokens[k].line == token.line:
+                if tokens[k].type == "IDENT":
+                    locals_set.add(tokens[k].value)
+                    if k + 1 < len(tokens) and tokens[k + 1].type == "LSQB" and adj(k, k + 1):
+                        has_memo = True
+                k += 1
+        if group and depth == 1 and token.value == "digits" and (i == 0 or tokens[i - 1].type in ("SEMI", "LBRACE")) and i + 1 < len(tokens) and tokens[i + 1].value == "of":
+            has_digits = True
+        if group and depth == 1 and token.value in ("each", "stream") and (i == 0 or tokens[i - 1].type in ("SEMI", "LBRACE")):
+            if token.value == "stream" and i + 1 < len(tokens) and tokens[i + 1].type == "LSQB":
+                # Mapped stream window: collect slot names, do not increment levels.
+                k = i + 2
+                while k < len(tokens) and tokens[k].type != "RSQB":
+                    if tokens[k].type == "IDENT" and tokens[k].value != "_":
+                        window_slots.add(tokens[k].value)
+                    k += 1
+            else:
+                active = True
+                if token.value == "stream":
+                    in_stream = True
+                levels += 1
         if active and depth == 1 and token.value == "span" and tokens[i - 1].type == "SEMI" and i + 1 < len(tokens):
             spans.add(tokens[i + 1].value)
         if token.type == "LBRACE":
             depth += 1
+
+        # Stream-only inline contextual token detection (for tokens at i itself if not yet scheduled).
+        if in_stream and depth >= 1:
+            if token.value == "when" and i > 0 and i + 1 < len(tokens) and tokens[i - 1].type not in ("DOT", "VAR", "LET"):
+                pt = tokens[i - 1]
+                nt = tokens[i + 1]
+                if (pt.type in ("IDENT", "INT", "FLOAT", "STRING", "CHAR", "BYTES", "TRUE", "FALSE", "RPAR", "RSQB", "SELF")
+                        and nt.type not in ASSIGN_TYPES and nt.type not in ("SEMI", "TYPESEMI", "RPAR", "RSQB", "RBRACE", "COMMA", "COLON")):
+                    yield Token.new_borrow_pos("WHEN", token.value, token)
+                    continue
+            if is_flag_pos(i):
+                yield Token.new_borrow_pos("STREAM_FLAG", token.value, token)
+                continue
+            if is_abs_pos(i):
+                yield Token.new_borrow_pos("STREAM_ABS", token.value, token)
+                continue
+            if (token.value == "toggle" and token.line in red_lines and i + 1 < len(tokens)
+                    and tokens[i - 1].type not in ("DOT", "VAR", "LET")
+                    and (tokens[i + 1].type in CMP_TYPES or stream_term_at(i + 1))):
+                yield Token.new_borrow_pos("STREAM_TOGGLE", token.value, token)
+                continue
+            if (token.value == "rev" and i + 1 < len(tokens) and tokens[i - 1].type not in ("DOT", "VAR", "LET")
+                    and (tokens[i + 1].type in ("DOTDOT", "DOTDOTEQ") or range_end_pos(i + 1, add_mark=False) != 0)):
+                yield Token.new_borrow_pos("STREAM_REV", token.value, token)
+                continue
+            if (token.value == "lag" and token.line in memo_lines and token.value not in window_slots
+                    and i + 1 < len(tokens) and tokens[i - 1].type not in ("DOT", "VAR", "LET")
+                    and tokens[i + 1].type in ("IDENT", "INT", "LPAR") and not (tokens[i + 1].type == "LPAR" and adj(i, i + 1))):
+                yield Token.new_borrow_pos("STREAM_LAG", token.value, token)
+                continue
+            if (has_memo and token.value == "memo" and token.line in red_lines and i + 1 < len(tokens)
+                    and tokens[i - 1].type not in ("DOT", "VAR", "LET")
+                    and (stream_term_at(i + 1) or tokens[i + 1].type == "LPAR")):
+                yield Token.new_borrow_pos("STREAM_MEMO", token.value, token)
+                continue
+
         yield token
-        if active and token.type == "WHILE" and i+1 < len(tokens):
-            first = tokens[i+1].type
-            live = tokens[i-1].value in ("sum", "product")
-            if (first in ("COLON", "LBRACE") or mark_range(i+1, live)
-                    or live and (scale_at(i+1) or first == "IF" or tokens[i+1].value == "by"
-                                 and i+2 < len(tokens) and tokens[i+2].type == "INT")):
-                marks.add(i+1)
-        if not active or token.value in ("at", "bisect") or (token.type != "FOR" and token.value not in REDUCTION_NAMES):
+
+        if active and token.type == "WHILE" and i + 1 < len(tokens):
+            first = tokens[i + 1].type
+            live = tokens[i - 1].value in ("sum", "product")
+            if first in ("COLON", "LBRACE"):
+                marks.add(i + 1)
+            elif live and tokens[i + 1].value in spans and (i + 2 >= len(tokens) or tokens[i + 2].type not in ("EQ", "IN", "COMMA")):
+                span_uses.add(i + 1)
+                if in_stream:
+                    skip_stream_clauses_and_mark_body(i + 2, arithmetic=True, allow_empty=True)
+            elif mark_range(i + 1, live, contribution=live and in_stream):
+                if live and in_stream:
+                    re_pos = range_end_pos(i + 1, live, contribution=True, add_mark=False)
+                    skip_stream_clauses_and_mark_body(re_pos, arithmetic=True, allow_empty=True)
+            elif live and (scale_at(i + 1) or first == "IF" or (tokens[i + 1].value == "by" and i + 2 < len(tokens) and tokens[i + 2].type == "INT")):
+                marks.add(i + 1)
+                if in_stream:
+                    skip_stream_clauses_and_mark_body(i + 1, arithmetic=True, allow_empty=True)
+            continue
+
+        if not active:
+            continue
+
+        # Stream-only special heads: grid, memo (arm-level), fold, bisect, last, every
+        if in_stream and token.type == "IDENT" and (i == 0 or tokens[i - 1].type not in ("DOT", "VAR", "LET")):
+            w = token.value
+            j = i + 1
+            if w == "grid" and has_memo and j < len(tokens) and (
+                    tokens[j].type in ("DOTDOT", "DOTDOTEQ") or range_end_pos(j, add_mark=False) != 0):
+                marks.add(j)
+                red_lines.add(token.line)
+                # Scan for `edge` before `:` or `{` on the same line
+                k = j
+                while k < len(tokens) and tokens[k].line == token.line and tokens[k].type not in ("COLON", "LBRACE", "SEMI", "TYPESEMI"):
+                    if tokens[k].value == "edge":
+                        edge_toks.add(k)
+                        break
+                    k += 1
+                continue
+            if w == "memo" and has_memo and token.line not in red_lines and j < len(tokens):
+                # Arm-level memo: `memo [seed] target [for ...] [op=] [mod M] body`
+                k = j
+                if tokens[k].type == "MINUS" and k + 1 < len(tokens) and tokens[k + 1].type == "INT":
+                    k += 2
+                elif tokens[k].type == "INT":
+                    ak = k + 1
+                    if ak < len(tokens) and not (tokens[ak].type in ("DOTDOT", "DOTDOTEQ") and adj(k, ak)) and (
+                            tokens[ak].type in ("DOTDOT", "DOTDOTEQ", "INT", "FOR")
+                            or tokens[ak].value in spans
+                            or tokens[ak].value in ("before", "after", "prefix", "suffix", "wrap")):
+                        k = ak
+                ok_target = False
+                if k < len(tokens):
+                    if tokens[k].value in spans:
+                        span_uses.add(k)
+                        k += 1
+                        if k < len(tokens) and tokens[k].value in ("before", "after", "prefix", "suffix", "wrap"):
+                            pairs.add(k)
+                            k += 1
+                        ok_target = True
+                    elif tokens[k].value in ("before", "after", "prefix", "suffix", "wrap"):
+                        pairs.add(k)
+                        k += 1
+                        ok_target = True
+                    elif tokens[k].type == "INT" and not range_end_pos(k, add_mark=False):
+                        k += 1
+                        ok_target = True
+                    else:
+                        re_pos = range_end_pos(k, arithmetic=True, contribution=False, add_mark=False)
+                        if re_pos:
+                            k = re_pos
+                            if k < len(tokens) and tokens[k].value in ("before", "after", "prefix", "suffix", "wrap"):
+                                pairs.add(k)
+                                k += 1
+                            ok_target = True
+                if ok_target:
+                    marks.add(j)
+                    memo_lines.add(token.line)
+                    red_lines.add(token.line)
+                    if k < len(tokens) and tokens[k].type == "FOR":
+                        k += 1
+                        if k < len(tokens) and tokens[k].value in spans:
+                            span_uses.add(k)
+                            k += 1
+                            if k < len(tokens) and tokens[k].value in ("before", "after", "prefix", "suffix", "wrap"):
+                                pairs.add(k)
+                                k += 1
+                        elif k < len(tokens) and tokens[k].value in ("before", "after", "prefix", "suffix", "wrap"):
+                            pairs.add(k)
+                            k += 1
+                        else:
+                            re_pos = range_end_pos(k, add_mark=True)
+                            k = re_pos if re_pos else k
+                    if k < len(tokens) and tokens[k].type in ("PLUSEQ", "MINUSEQ", "STAREQ"):
+                        k += 1
+                    if scale_at(k):
+                        k = skip_scale(k)
+                    if k < len(tokens) and tokens[k].type not in ("COLON", "LBRACE", "IF", "FOR", "WHILE") and not bare_body(k):
+                        if stream_term_at(k) or tokens[k].type == "LPAR":
+                            term_marks.add(k)
+                    continue
+            if w == "fold" and j < len(tokens):
+                k = j
+                if tokens[k].type == "LPAR" and adj(i, k):
+                    k = match_paren(k)
+                elif tokens[k].type == "INT" or (tokens[k].type == "MINUS" and k + 1 < len(tokens) and tokens[k + 1].type == "INT"):
+                    if tokens[k].type == "MINUS":
+                        k += 1
+                    k += 1
+                    if k < len(tokens) and tokens[k].type == "COMMA":
+                        k += 1
+                        if k < len(tokens) and tokens[k].type == "MINUS":
+                            k += 1
+                        if k < len(tokens) and tokens[k].type == "INT":
+                            k += 1
+                if k < len(tokens) and (scale_at(k) or tokens[k].type in ("COLON", "LBRACE") or stream_term_at(k) or (tokens[k].type == "LPAR" and not adj(k - 1, k))):
+                    marks.add(j)
+                    red_lines.add(token.line)
+                    if scale_at(k):
+                        k = skip_scale(k)
+                    if k < len(tokens) and tokens[k].type not in ("COLON", "LBRACE"):
+                        term_marks.add(k)
+                    continue
+            if w == "bisect" and j < len(tokens):
+                # Check if explicit bisect_binding (`bisect [last] name =`/`in`)
+                bj = j + (1 if tokens[j].value == "last" and j + 1 < len(tokens) and tokens[j + 1].type == "IDENT" and j + 2 < len(tokens) and tokens[j + 2].type in ("EQ", "IN") else 0)
+                if not (bj + 1 < len(tokens) and tokens[bj].type == "IDENT" and tokens[bj + 1].type in ("EQ", "IN")):
+                    k = j
+                    if tokens[k].value == "last":
+                        k += 1
+                    re_pos = range_end_pos(k, contribution=True, add_mark=False)
+                    if re_pos:
+                        marks.add(j)
+                        red_lines.add(token.line)
+                        if re_pos < len(tokens) and tokens[re_pos].type not in ("COLON", "LBRACE"):
+                            term_marks.add(re_pos)
+                        continue
+                    elif k < len(tokens) and (stream_term_at(k) or (tokens[k].type == "LPAR" and not adj(k - 1, k))):
+                        marks.add(j)
+                        red_lines.add(token.line)
+                        term_marks.add(k)
+                        continue
+
+        all_reds = REDUCTION_NAMES + (("every", "last") if in_stream else ())
+        if token.value in ("at", "bisect") or (token.type != "FOR" and token.value not in all_reds):
+            continue
+        if token.type != "FOR" and i > 0 and tokens[i - 1].type in ("DOT", "VAR", "LET"):
             continue
         j = i + 1
         if j >= len(tokens):
             continue
-        if token.value == "pack":
-            if tokens[j].type not in ("INT", "IDENT") or j + 1 >= len(tokens):
+        if token.value == "last" and (
+                (i > 0 and tokens[i - 1].value == "bisect")
+                or pat_ahead(j) or (tokens[j].type == "LPAR" and adj(i, j)) or tokens[j].type in ASSIGN_TYPES):
+            continue
+        if token.type == "FOR":
+            if in_stream and tokens[j].type == "INT" and not range_end_pos(j, add_mark=False) and (j + 1 >= len(tokens) or tokens[j + 1].type not in ("EQ", "IN")):
+                continue  # anonymous `for N body`
+            if in_stream and levels >= 2 and tokens[j].value == "ends" and (j + 1 >= len(tokens) or tokens[j + 1].type not in ("EQ", "IN", "COMMA")):
+                pairs.add(j)
                 continue
+            if in_stream and levels >= 2:
+                pair = j + (tokens[j].value in spans)
+                if (pair < len(tokens) and tokens[pair].value in ("before", "after", "prefix", "suffix", "wrap")
+                        and (pair + 1 >= len(tokens) or tokens[pair + 1].type not in ("EQ", "IN", "COMMA"))):
+                    if pair != j:
+                        span_uses.add(j)
+                    pairs.add(pair)
+                    continue
+            re_pos = range_end_pos(j, arithmetic=True, contribution=False, add_mark=True)
+            if re_pos:
+                if in_stream and re_pos < len(tokens) and tokens[re_pos].value == "peaks":
+                    scan_toks.add(re_pos)
+                continue
+            if tokens[j].value in spans and (j + 1 >= len(tokens) or tokens[j + 1].type not in ("EQ", "IN", "COMMA")):
+                span_uses.add(j)
+                if in_stream and j + 1 < len(tokens) and tokens[j + 1].value == "peaks":
+                    scan_toks.add(j + 1)
+                continue
+            if (tokens[j].type in ("COLON", "LBRACE", "IF", "FOR") or bare_body(j)
+                    or scale_at(j) or (tokens[j].value == "by" and (j + 1 >= len(tokens) or tokens[j + 1].type not in ("EQ", "IN", "COMMA")))):
+                marks.add(j)
+                if in_stream and tokens[j].value == "peaks":
+                    scan_toks.add(j)
+            continue
+
+        # Reductions (`sum`, `product`, `count`, `min`, `max`, `find`, `streak`, `pack`, `chain`, `argmax`, `argmin`, `all`, `any`, `every`, `last`, `steps`)
+        is_pack = token.value == "pack"
+        is_arith = token.value in ("sum", "product", "pack")
+        has_method = False
+        has_seed = False
+        # Check digit_reduce / digit_clause FIRST so `pack digits 4` and `sum bits 3 b=n:b` are never mistaken for `pack_base` or stream terms.
+        if token.value in ("sum", "pack") or (in_stream and token.value == "count"):
+            if j < len(tokens) and digit_head_end(j, direct=False, pack=is_pack):
+                continue
+            if j < len(tokens) and digit_head_end(j, direct=True, pack=is_pack):
+                dh_end = digit_head_end(j, direct=True, pack=is_pack)
+                if dh_end >= len(tokens) or tokens[dh_end].value == "of" or not (
+                        tokens[dh_end].type == "IDENT" and dh_end + 1 < len(tokens) and tokens[dh_end + 1].type in ("EQ", "IN", "COLON", "LBRACE")):
+                    continue
+        if is_pack:
+            if in_stream and j + 1 < len(tokens) and tokens[j].type == "DOT" and tokens[j + 1].type == "IDENT":
+                j += 2
+                has_method = True
+            if j >= len(tokens) or tokens[j].type not in ("INT", "IDENT"):
+                continue
+            base_is_int = tokens[j].type == "INT"
             j += 1
-        elif token.type != "FOR" and j + 2 < len(tokens) and (
-                (tokens[j].type == "DOT" and tokens[j+1].type == "IDENT" and tokens[j+2].type != "LPAR")
-                or (tokens[j].value == "exclusive" and tokens[j+1].value == "sum")):
-            j += 2
-        elif token.value in SEEDED_REDUCTIONS and tokens[j].type == "LPAR":
-            nesting = 1
-            j += 1
-            while nesting and j < len(tokens):
-                nesting += (tokens[j].type == "LPAR") - (tokens[j].type == "RPAR")
+            if in_stream and base_is_int and (j >= len(tokens) or stream_expr_end(j) or tokens[j].type in CMP_TYPES):
+                marks.add(j)
+                empty_marks.add(j)
+                red_lines.add(token.line)
+                continue
+        else:
+            seeded_set = SEEDED_REDUCTIONS + (("sum", "count") if in_stream else ())
+            if token.value in seeded_set and tokens[j].type == "LPAR" and (not in_stream or adj(i, j)):
+                if token.value == "steps" or not pat_ahead(j):
+                    j = match_paren(j)
+                    has_seed = True
+                    if j >= len(tokens):
+                        continue
+            if j + 2 < len(tokens) and tokens[j].type == "DOT" and tokens[j + 1].type == "IDENT" and tokens[j + 2].type != "LPAR":
+                j += 2
+                has_method = True
+            elif (j + 1 < len(tokens) and tokens[j].value == "exclusive" and tokens[j + 1].value == "sum"
+                  and (token.value in ("sum", "product", "max", "min")
+                       or (in_stream and token.value in ("find", "count", "all", "any", "every", "last")))):
+                excl_toks.add(j)
+                j += 2
+            elif in_stream and token.value == "sum" and has_method is False and j < len(tokens) and (tokens[j].type == "DOT" and j + 1 < len(tokens) and tokens[j + 1].type == "IDENT"):
+                j += 2
+                has_method = True
+
+        if token.value == "steps":
+            if in_stream and tokens[j].value == "skip" and j + 1 < len(tokens) and tokens[j + 1].type == "INT":
+                marks.add(j)
+                red_lines.add(token.line)
+                if j + 2 < len(tokens) and tokens[j + 2].type not in ("COLON", "LBRACE"):
+                    term_marks.add(j + 2)
+                continue
+            if in_stream and not has_seed and slice_cmp_ahead(j):
+                term_marks.add(j)
+                red_lines.add(token.line)
+                continue
+            if in_stream and not has_seed and tokens[j].type == "INT" and j + 1 < len(tokens):
                 j += 1
-            if j >= len(tokens):
-                continue
+            if j + 1 < len(tokens) and tokens[j].type in ("DOTDOT", "ELLIPSIS") and tokens[j + 1].type == "WHILE":
+                marks.add(j)
+                red_lines.add(token.line)
+            continue
+
+        # Default empty `sum` / `sum.square` at expression boundary in stream
+        if in_stream and token.value == "sum" and not has_seed and (j >= len(tokens) or stream_expr_end(j) or tokens[j].type in CMP_TYPES):
+            if has_method or token.value not in locals_set:
+                marks.add(j)
+                empty_marks.add(j)
+                red_lines.add(token.line)
+            continue
+
+        if j >= len(tokens):
+            continue
         first = tokens[j]
         nxt = tokens[j + 1].type if j + 1 < len(tokens) else None
-        if token.value == "steps":
-            if first.type == "DOTDOT" and nxt == "WHILE":
+
+        # Explicit pattern clause `d=[1,4,7]`: in stream, still check for bare body after `if guard`!
+        if pat_ahead(j):
+            if in_stream:
+                red_lines.add(token.line)
+                k = match_paren(j) + 1 if first.type == "LPAR" else (j + 4 if nxt == "COMMA" else j + 2)
+                k = skip_simple_expr(k, stop_words=("by", "mod", "over"))
+                skip_stream_clauses_and_mark_body(k, arithmetic=is_arith, is_pack=is_pack, allow_empty=False)
+            continue
+
+        # Stream-only special clauses: `argmin lex`, `count skip K`, `split[(N)] D`, `<start> while <cond>`, `fit`, `rev`
+        if in_stream and token.value in ("argmin", "argmax") and first.value == "lex":
+            marks.add(j)
+            red_lines.add(token.line)
+            if j + 1 < len(tokens) and tokens[j + 1].type not in ("COLON", "LBRACE"):
+                term_marks.add(j + 1)
+            continue
+        if in_stream and token.value == "count" and first.value == "skip" and nxt == "INT":
+            marks.add(j)
+            red_lines.add(token.line)
+            if j + 2 < len(tokens) and tokens[j + 2].type not in ("COLON", "LBRACE"):
+                term_marks.add(j + 2)
+            continue
+        if in_stream and first.value == "split":
+            k = j + 1
+            if k < len(tokens) and tokens[k].type == "LPAR" and adj(j, k):
+                k = match_paren(k)
+            if k < len(tokens) and tokens[k].line == first.line and (stream_term_at(k) or tokens[k].type in ("INT", "IDENT")):
                 marks.add(j)
+                red_lines.add(token.line)
+                k = skip_simple_expr(k)
+                if k < len(tokens) and tokens[k].type not in ("COLON", "LBRACE"):
+                    term_marks.add(k)
+                continue
+        if in_stream and first.type in ("INT", "IDENT") and nxt == "WHILE":
+            marks.add(j)
+            red_lines.add(token.line)
+            k = skip_simple_expr(j + 2, stop_words=("mod", "over"))
+            skip_stream_clauses_and_mark_body(k, arithmetic=is_arith, is_pack=is_pack, allow_empty=False)
             continue
-        arithmetic = token.value in ("sum", "product", "pack")
-        if mark_range(j, arithmetic or token.type == "FOR"):
+        if in_stream and first.value == "fit" and nxt not in ("EQ", "IN", "COMMA"):
+            fit_toks.add(j)
+            red_lines.add(token.line)
+            skip_stream_clauses_and_mark_body(j + 1, arithmetic=is_arith, is_pack=is_pack, allow_empty=is_arith)
             continue
-        if levels >= 2 and token.type != "FOR":
+        if in_stream and first.value == "rev" and j + 1 < len(tokens) and (
+                tokens[j + 1].value in spans or range_end_pos(j + 1, add_mark=False) != 0):
+            # Only treat as rev-clause when NOT a slice comparison `rev ..==...`
+            if not slice_cmp_ahead(j):
+                rev_toks.add(j)
+                red_lines.add(token.line)
+                if tokens[j + 1].value in spans:
+                    span_uses.add(j + 1)
+                    skip_stream_clauses_and_mark_body(j + 2, arithmetic=is_arith, is_pack=is_pack, allow_empty=is_arith)
+                else:
+                    re_pos = range_end_pos(j + 1, is_arith, contribution=True, add_mark=True)
+                    skip_stream_clauses_and_mark_body(re_pos, arithmetic=is_arith, is_pack=is_pack, allow_empty=is_arith)
+                continue
+
+        # Implicit range clause `..3`, `1..-1`, `1...` (never hijack `balance ..=8`!)
+        if not (in_stream and (slice_cmp_ahead(j) or stream_scan_at(j))):
+            re_pos = range_end_pos(j, is_arith, contribution=in_stream, add_mark=True)
+            if re_pos:
+                if in_stream:
+                    red_lines.add(token.line)
+                    skip_stream_clauses_and_mark_body(re_pos, arithmetic=is_arith, is_pack=is_pack, allow_empty=is_arith)
+                continue
+
+        # Pair clause (`before`, `after`; in stream also `prefix`, `suffix`, `wrap`)
+        pair_words = ("before", "after", "prefix", "suffix", "wrap") if in_stream else ("before", "after")
+        if levels >= 2:
             pair = j + (first.value in spans)
-            if (pair + 1 < len(tokens) and tokens[pair].value in ("before", "after")
-                    and (tokens[pair+1].type in ("COLON", "LBRACE", "IF", "FOR")
-                         or arithmetic and scale_at(pair+1))):
+            if (pair + 1 < len(tokens) and tokens[pair].value in pair_words
+                    and (tokens[pair + 1].type in ("COLON", "LBRACE", "IF", "FOR")
+                         or is_arith and scale_at(pair + 1)
+                         or (in_stream and (stream_term_at(pair + 1) or stream_scan_at(pair + 1) or tokens[pair + 1].type in ("DOTDOT", "DOTDOTEQ") or (tokens[pair + 1].type == "LPAR" and not adj(pair, pair + 1)))))):
                 if pair != j:
                     span_uses.add(j)
                 pairs.add(pair)
+                if in_stream:
+                    red_lines.add(token.line)
+                    skip_stream_clauses_and_mark_body(pair + 1, arithmetic=is_arith, is_pack=is_pack, allow_empty=is_arith)
                 continue
+
+        # Named span clause (`odds`, `tail`)
         if (first.value in spans and nxt not in ("EQ", "IN", "COMMA")
-                and (token.type == "FOR" or nxt in ("COLON", "LBRACE", "IF", "FOR")
-                     or arithmetic and scale_at(j+1))):
+                and (nxt in ("COLON", "LBRACE", "IF", "FOR")
+                     or is_arith and scale_at(j + 1)
+                     or (in_stream and (stream_term_at(j + 1) or stream_scan_at(j + 1) or tokens[j + 1].type in ("DOTDOT", "DOTDOTEQ") or (tokens[j + 1].type == "LPAR" and not adj(j, j + 1)))))):
             span_uses.add(j)
+            if in_stream:
+                red_lines.add(token.line)
+                skip_stream_clauses_and_mark_body(j + 1, arithmetic=is_arith, is_pack=is_pack, allow_empty=is_arith)
             continue
+
+        # Default omitted clause
         if (first.type in ("COLON", "LBRACE", "IF", "FOR")
-                or (arithmetic or token.type == "FOR") and scale_at(j)
-                or (first.value == "by" and nxt not in ("EQ", "IN", "COMMA"))):
+                or is_arith and scale_at(j)
+                or (first.value == "by" and nxt not in ("EQ", "IN", "COMMA"))
+                or (in_stream and (stream_scan_at(j) or stream_term_at(j) or first.type in ("DOTDOT", "DOTDOTEQ") or (first.type == "LPAR" and not adj(j - 1, j))))):
             marks.add(j)
+            if in_stream:
+                red_lines.add(token.line)
+                skip_stream_clauses_and_mark_body(j, arithmetic=is_arith, is_pack=is_pack, allow_empty=is_arith)
 
 
 class SweatLexer(Lexer):
@@ -1243,33 +2276,28 @@ def _safe_first_is_expr(tail):
 def _is_place_tokens(toks, *, simple=False, chain=False):
     """Token shape of a place: `x`, `x.f`, `x[i]`, `(x)`, `self.f[i]`..."""
     toks = list(toks)
-    while len(toks) >= 2 and toks[0].type == "LPAR" and toks[-1].type == "RPAR":
-        depth = 0
-        wrapped = True
-        for i, t in enumerate(toks):
-            if t.type == "LPAR":
-                depth += 1
-            elif t.type == "RPAR":
-                depth -= 1
-                if depth == 0 and i != len(toks) - 1:
-                    wrapped = False
-                    break
-        if not wrapped:
-            break
-        toks = toks[1:-1]
-    if simple and len(toks) != 1:
+    names = {"IDENT", "SCOPE", "DYN", "PKG", "EFFECT", "DEFAULT", "IO", "CAPSELF"}
+    i = 0
+    while i < len(toks) and toks[i].type == "LPAR":
+        i += 1
+    groups = i
+    if i == len(toks) or toks[i].type not in names | {"SELF"}:
         return False
-    if not toks or toks[0].type not in ("IDENT", "SELF"):
-        return False
-    i = 1
+    i += 1
+    indexed = False
     while i < len(toks):
-        if chain and (i != 1 or toks[i].type != "LSQB"):
+        if groups and toks[i].type == "RPAR":
+            groups -= 1
+            i += 1
+            continue
+        if simple or (chain and (indexed or toks[i].type != "LSQB")):
             return False
         if toks[i].type == "DOT":
-            if i + 1 >= len(toks) or toks[i + 1].type not in ("IDENT", "IO", "CAPSELF", "TUPLE_INDEX"):
+            if i + 1 >= len(toks) or toks[i + 1].type not in names | {"TUPLE_INDEX"}:
                 return False
             i += 2
         elif toks[i].type == "LSQB":
+            indexed = True
             depth = 0
             j = i
             while j < len(toks):
@@ -1285,7 +2313,7 @@ def _is_place_tokens(toks, *, simple=False, chain=False):
             i = j + 1
         else:
             return False
-    return True
+    return groups == 0
 
 
 def _clause_has_init(node):
@@ -1299,15 +2327,16 @@ def _clause_has_init(node):
 SEEDED_REDUCTIONS = ("max", "min", "find", "argmax", "argmin", "streak", "steps")
 VALUE_REDUCTIONS = ("sum", "product", "pack", "count", "chain", "bisect", "at", *SEEDED_REDUCTIONS)
 REDUCTION_NAMES = (*VALUE_REDUCTIONS, "all", "any")
+STREAM_REDUCTION_NAMES = (*REDUCTION_NAMES, "every", "last", "fold", "memo", "grid")
 
 
-def _ends_with_red_colon(node, kinds=VALUE_REDUCTIONS):
-    """A colon tail or bodyless `steps` test owns following operators
-    through its enclosing delimiter, as in the compiler's expression parse."""
+def _ends_with_red_colon(node, kinds=VALUE_REDUCTIONS, include_stream=False):
+    """A colon tail, bare stream term, or bodyless `steps` test owns following
+    operators through its enclosing delimiter, as in the compiler's parse."""
     if isinstance(node, Token):
         return False
     if node.data == "_ambig":
-        return any(_ends_with_red_colon(ch, kinds) for ch in node.children)
+        return any(_ends_with_red_colon(ch, kinds, include_stream) for ch in node.children)
     if node.data == "reduction_expr":
         toks = node_tokens(node)
         if not toks or toks[0].value not in kinds:
@@ -1317,31 +2346,129 @@ def _ends_with_red_colon(node, kinds=VALUE_REDUCTIONS):
         if toks[0].value == "steps" and not any(
                 getattr(ch, "data", None) in ("red_body", "_ambig") for ch in node.children):
             return True
+        if include_stream and toks[0].value == "steps" and any(
+                isinstance(ch, Token) and ch.type == "STREAM_TERM" for ch in node.children):
+            return True
         for ch in node.children:
-            if isinstance(ch, Token) or ch.data != "red_body":
+            if isinstance(ch, Token) or ch.data not in ("red_body", "memo_body"):
                 continue
+            if include_stream and any(isinstance(b, Token) and b.type == "STREAM_TERM" for b in ch.children):
+                return True
             for b in ch.children:
                 if isinstance(b, Token):
                     continue
+                if b.data == "red_body" and include_stream and any(
+                        isinstance(x, Token) and x.type == "STREAM_TERM" for x in b.children):
+                    return True
                 if b.data == "colon_body":
                     return True
                 if b.data == "_ambig" and any(
                         not isinstance(x, Token) and x.data == "colon_body" for x in b.children):
                     return True
         return False
+    if node.data == "prefix" and include_stream:
+        if any(isinstance(ch, Token) and ch.type in ("STREAM_FLAG", "STREAM_MEMO") for ch in node.children):
+            return True
     if node.data in ("atom", "safe_atom"):
         toks = node_tokens(node)
         if toks and toks[0].type in ("LPAR", "LSQB"):
             return False
-        return any(_ends_with_red_colon(ch, kinds) for ch in node.children if not isinstance(ch, Token))
+        return any(_ends_with_red_colon(ch, kinds, include_stream) for ch in node.children if not isinstance(ch, Token))
     if node.data in ("postfix", "safe_postfix"):
         if len(node.children) != 1:
             return False
-        return _ends_with_red_colon(node.children[0], kinds)
+        return _ends_with_red_colon(node.children[0], kinds, include_stream)
     if node.data in ("block", "short_block", "colon_body", "closure_block", "short_closure_block"):
         return False
     kids = [ch for ch in node.children if not isinstance(ch, Token)]
-    return _ends_with_red_colon(kids[-1], kinds) if kids else False
+    return _ends_with_red_colon(kids[-1], kinds, include_stream) if kids else False
+
+
+def _ends_with_stream_pack(node):
+    """A bare `pack` stream term owns arithmetic/postfix operators, never comparisons."""
+    if isinstance(node, Token):
+        return False
+    if node.data == "_ambig":
+        return any(_ends_with_stream_pack(ch) for ch in node.children)
+    if node.data == "reduction_expr":
+        for ch in node.children:
+            if not isinstance(ch, Token) and ch.data == "red_body":
+                if any(isinstance(b, Token) and b.type == "STREAM_PACK" for b in ch.children):
+                    return True
+        return False
+    if node.data in ("atom", "safe_atom"):
+        toks = node_tokens(node)
+        if toks and toks[0].type in ("LPAR", "LSQB"):
+            return False
+        return any(_ends_with_stream_pack(ch) for ch in node.children if not isinstance(ch, Token))
+    if node.data in ("postfix", "safe_postfix"):
+        return len(node.children) == 1 and _ends_with_stream_pack(node.children[0])
+    if node.data in ("block", "short_block", "colon_body", "closure_block", "short_closure_block"):
+        return False
+    kids = [ch for ch in node.children if not isinstance(ch, Token)]
+    return _ends_with_stream_pack(kids[-1]) if kids else False
+
+
+def _ends_with_stream_scan(node):
+    """Return 'or' if node ends with a runs/balance-exact scan (owns or/and/cmp),
+    'cmp' if it ends with another stream_scan_body (owns cmp), else None."""
+    if isinstance(node, Token):
+        return None
+    if node.data == "_ambig":
+        for ch in node.children:
+            r = _ends_with_stream_scan(ch)
+            if r is not None:
+                return r
+        return None
+    if node.data == "reduction_expr":
+        for ch in node.children:
+            if not isinstance(ch, Token) and ch.data == "red_body":
+                for b in ch.children:
+                    if isinstance(b, Token):
+                        continue
+                    subs = b.children if b.data == "_ambig" else [b]
+                    for s in subs:
+                        if not isinstance(s, Token) and s.data == "stream_scan_body":
+                            w = s.children[0].value
+                            if w == "runs":
+                                return "or"
+                            if w == "balance":
+                                toks = node_tokens(s)
+                                if len(toks) > 1 and toks[1].value == "exact":
+                                    return "or"
+                            return "cmp"
+        return None
+    if node.data in ("atom", "safe_atom"):
+        toks = node_tokens(node)
+        if toks and toks[0].type in ("LPAR", "LSQB"):
+            return None
+        for ch in node.children:
+            if not isinstance(ch, Token):
+                r = _ends_with_stream_scan(ch)
+                if r is not None:
+                    return r
+        return None
+    if node.data in ("postfix", "safe_postfix"):
+        return _ends_with_stream_scan(node.children[0]) if len(node.children) == 1 else None
+    if node.data in ("block", "short_block", "colon_body", "closure_block", "short_closure_block"):
+        return None
+    kids = [ch for ch in node.children if not isinstance(ch, Token)]
+    return _ends_with_stream_scan(kids[-1]) if kids else None
+
+
+def _has_top_level_emod(node):
+    """True if a bare stream term directly contains a `%%` operator outside parens."""
+    if isinstance(node, Token):
+        return node.type == "PERCENTPERCENT"
+    if node.data in ("block", "short_block", "colon_body", "closure_block", "short_closure_block", "array_lit"):
+        return False
+    if node.data in ("atom", "safe_atom"):
+        toks = node_tokens(node)
+        if toks and toks[0].type in ("LPAR", "LSQB"):
+            return False
+    if node.data == "post_op":
+        return False
+    return any(_has_top_level_emod(ch) for ch in node.children)
 
 
 def _bare_rhs_ternary(node):
@@ -1486,6 +2613,87 @@ def _compound_atom_kind(node):
     return None
 
 
+def _unmatched_if(node):
+    """A trailing if owns the next else, even under a unary operator."""
+    while isinstance(node, Tree):
+        if node.data == "_ambig":
+            return all(_unmatched_if(c) for c in node.children)
+        if node.data in ("if_body", "short_if_body"):
+            return len(node.children) == 1 or _unmatched_if(node.children[-1])
+        if not node.children:
+            break
+        node = node.children[-1]
+    return False
+
+
+def _update_tail(node):
+    """Use the parsed last statement to distinguish a store from a step value."""
+    kids = [c for c in node.children if isinstance(c, Tree)]
+    if node.data == "block":
+        return not kids or _update_tail(kids[-1])
+    if node.data == "stmt":
+        return any(c.data in ("assign_tail", "assign_op", "par_assign", "postfix_stmt")
+                   or c.data.startswith(("var_", "let_", "short_binding"))
+                   or (c.data == "compound" and _update_tail(c)) for c in kids)
+    if node.data in ("while_expr", "for_expr", "bare_assign", "bare_par_assign", "postfix_update"):
+        return True
+    if node.data == "if_body":
+        return len(kids) == 1 or any(_update_tail(c) for c in kids)
+    if node.data == "match_expr":
+        return any(_update_tail(c) for c in kids if c.data == "arm")
+    if node.data == "bare_stmt":
+        return any(_update_tail(c) for c in kids)
+    if node.data == "bare_body":
+        return _update_tail(kids[0])
+    if node.data in ("if_expr", "arm", "compound", "else_clause"):
+        return _update_tail(kids[-1])
+    if node.data == "_ambig":
+        return any(_update_tail(c) for c in kids)
+    return False
+
+
+def _prefer_step(step):
+    ts = node_tokens(step)
+    if ts[1].type == "LSQB":
+        # An array literal alone cannot be an integer; indexing it can.
+        depth = 0
+        for tok in ts[1:]:
+            depth += (tok.type == "LSQB") - (tok.type == "RSQB")
+            if not depth:
+                return tok is not ts[-1]
+    if len(ts) >= 4 and ts[1].type == ts[2].type == "MINUS" and ts[3].type in ("IF", "MATCH"):
+        for control in step.find_data(ts[3].type.lower() + "_expr"):
+            if control.children[0] is ts[3] and node_tokens(control)[-1] is ts[-1]:
+                return not _update_tail(control)
+    return True
+
+
+def _resolve_by(choices):
+    """Resolve only a step and a bare body competing for the same `by`."""
+    roles = []
+    for child, _ in choices:
+        steps, bodies = {}, set()
+        for part in child.iter_subtrees():
+            if part.data not in ("for_step", "bare_stmt"):
+                continue
+            name = node_tokens(part)[0]
+            if name.value != "by":
+                continue
+            pos = name.line, name.column
+            if part.data == "for_step":
+                steps[pos] = part
+            else:
+                bodies.add(pos)
+        # A nested ambiguity was already resolved by valid_parses. It
+        # cannot decide between the alternatives of an outer expression.
+        shared = steps.keys() & bodies
+        roles.append(({k: v for k, v in steps.items() if k not in shared}, bodies - shared))
+    chosen = {pos: _prefer_step(step) for steps, _ in roles for pos, step in steps.items()
+              if any(pos in bodies for _, bodies in roles)}
+    return sum(count for (_, count), (steps, bodies) in zip(choices, roles)
+               if all(pos not in (bodies if prefer else steps) for pos, prefer in chosen.items()))
+
+
 def dispatch_key(key):
     ts = node_tokens(key)
     digits = ts[-1].value.replace("_", "")
@@ -1515,22 +2723,51 @@ def valid_dispatch(item):
             seen.add(key)
         elif ch.data == "dispatch_range":
             head, *rows, _ = ch.children
-            lo, hi = dispatch_key(head.children[0]), dispatch_key(head.children[2])
-            # Count actual rows before doing any arithmetic proportional to the range.
-            if lo is None or hi is None or hi - lo + 1 != len(rows):
+            # Extract all key ranges from dispatch_range_head (single range or comma-separated specs).
+            specs = []
+            hch = head.children
+            if len(hch) >= 3 and isinstance(hch[1], Token) and hch[1].type == "DOTDOTEQ":
+                lo, hi = dispatch_key(hch[0]), dispatch_key(hch[2])
+                if lo is None or hi is None or hi < lo:
+                    return False
+                specs.append((lo, hi))
+                rest = hch[3:]
+            else:
+                k0 = dispatch_key(hch[0])
+                if k0 is None:
+                    return False
+                specs.append((k0, k0))
+                rest = hch[1:]
+            for sub in rest:
+                if isinstance(sub, Token) or sub.data != "dispatch_spec":
+                    continue
+                if len(sub.children) == 1:
+                    k = dispatch_key(sub.children[0])
+                    if k is None:
+                        return False
+                    specs.append((k, k))
+                else:
+                    lo, hi = dispatch_key(sub.children[0]), dispatch_key(sub.children[2])
+                    if lo is None or hi is None or hi < lo:
+                        return False
+                    specs.append((lo, hi))
+            total = sum(hi - lo + 1 for lo, hi in specs)
+            if total != len(rows):
                 return False
             line = node_tokens(head)[-1].end_line
-            for i, row in enumerate(rows):
+            keys = [k for lo, hi in specs for k in range(lo, hi + 1)]
+            for key, row in zip(keys, rows):
                 start = node_tokens(row)[0].line
-                if start <= line or lo + i in seen:
+                if start <= line or key in seen:
                     return False
-                seen.add(lo + i)
+                seen.add(key)
                 line = start
     return True
 
 
 def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_braced=False,
-                 in_short=False, red_tail=None, in_red_body=False, has_each=False, has_digits=False):
+                 in_short=False, red_tail=None, in_red_body=False, has_each=False, has_digits=False,
+                 in_stream=False, red_head=None):
     """Count line-valid parses, saturating at two to detect ambiguity."""
     if isinstance(node, Token):
         return 1
@@ -1551,7 +2788,7 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         _toks = [c for c in node.children if isinstance(c, Token)]
         if any(t.type == "ELSE" for t in _toks):
             _lhs = _rhs_of(node, "cond_expr", "safe_cond_expr", "or_expr")
-            if _lhs is not None and _compound_atom_kind(_lhs) == "bare":
+            if _lhs is not None and (_compound_atom_kind(_lhs) == "bare" or _unmatched_if(_lhs)):
                 return 0
     if node.data in ("let_line", "var_line", "short_binding_line"):
         _rhs = _rhs_of(node, "line_expr_no_else_block")
@@ -1595,11 +2832,18 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
             _rhs = _rhs_of(node, "bare_expr")
             if _rhs is not None and _compound_atom_kind(_rhs) in ("bare", "paren"):
                 return 0
-    if node.data == "dispatch_item":
-        headers = sum(getattr(c, "data", None) == "each_header" for c in node.children)
-        if headers > 8:
+    if node.data == "scoped_all":
+        if node.children[0].value != "all" or sum(getattr(c, "data", None) == "scoped_arm" for c in node.children) > 32:
             return 0
-        has_each = headers != 0
+    if node.data == "dispatch_item":
+        ehs = [c for c in node.children if getattr(c, "data", None) == "each_header"]
+        if len(ehs) > 8:
+            return 0
+        kinds = {node_tokens(c)[0].value for c in ehs}
+        if not kinds.issubset({"each", "stream"}) or len(kinds) > 1:
+            return 0
+        has_each = len(ehs) != 0
+        in_stream = kinds == {"stream"}
         has_digits = any(getattr(c, "data", None) == "digit_default" for c in node.children)
         if sum(getattr(c, "data", None) == "param_view" for c in node.children) > 31:
             return 0
@@ -1607,14 +2851,38 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
             return 0
     if node.data in ("each_clause", "progress_default") and not has_each:
         return 0
+    if node.data == "each_clause" and red_head in ("bisect", "fold", "memo", "grid", "steps", "at"):
+        return 0
+    if node.data == "bisect_stream_clause":
+        if not in_stream or red_head != "bisect":
+            return 0
+        if not any(getattr(c, "data", None) == "bisect_last" for c in node.children):
+            er = _rhs_of(node, "each_range")
+            if er is not None and node_tokens(er)[0].value == "last":
+                return 0
+    if node.data == "fold_clause" and (not in_stream or red_head != "fold"):
+        return 0
+    if node.data == "red_lex" and (not in_stream or red_head not in ("argmin", "argmax") or node_tokens(node)[1].value != "lex"):
+        return 0
+    if node.data == "skip_clause" and (not in_stream or red_head not in ("count", "steps") or node_tokens(node)[1].value != "skip"):
+        return 0
+    if node.data == "split_clause" and (not in_stream or red_head in ("bisect", "fold", "memo", "grid", "steps", "at") or node_tokens(node)[1].value != "split"):
+        return 0
+    if node.data == "start_while_clause" and (not in_stream or red_head in ("bisect", "fold", "memo", "grid", "steps", "at")):
+        return 0
     if node.data == "progress_clause" and node_tokens(node)[0].value == "_":
         return 0
     if node.data == "progress_step":
         if node_tokens(node)[0].value != "by" or not dispatch_key(node):
             return 0
-    if node.data == "each_element" and sum(t.type == "COMMA" for t in node_tokens(node)) > 30:
+    if node.data in ("each_element", "each_window_list") and sum(t.type == "COMMA" for t in node_tokens(node)) > 30:
         return 0
+    if node.data == "stream_window":
+        if not in_stream or node_tokens(node)[0].value != "stream":
+            return 0
     if node.data == "each_header":
+        if node_tokens(node)[0].value not in ("each", "stream"):
+            return 0
         if sum(getattr(c, "data", None) == "each_view" for c in node.children) > 31:
             return 0
         extent = [node_tokens(c)[0].value for c in node.children if getattr(c, "data", None) == "decl_name"][-1]
@@ -1630,9 +2898,9 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
             spans.add(name)
             if (ts[5].type == "HASH") != elements or ts[5 + elements].value != extent:
                 return 0
-    if node.data in ("dispatch_head", "dispatch_fallback", "param_view", "each_header", "each_view", "each_span"):
+    if node.data in ("dispatch_head", "dispatch_fallback", "param_view", "each_view", "each_span"):
         expected = {"dispatch_head": "dispatch", "dispatch_fallback": "_", "param_view": "view",
-                    "each_header": "each", "each_view": "view", "each_span": "span"}
+                    "each_view": "view", "each_span": "span"}
         if node_tokens(node)[0].value != expected[node.data]:
             return 0
     if node.data in ("short_fn_item", "dispatch_head", "dispatch_range_head", "dispatch_row",
@@ -1644,8 +2912,80 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
             tokens.pop()
         if len({line for t in tokens for line in (t.line, t.end_line)}) != 1:
             return 0
+    # Stream-only construct gates (rejected outside `stream` dispatches).
+    if node.data in ("stream_op_sec", "stream_open_range", "extrema_atom", "while_down",
+                     "stream_insert", "stream_table_stmt", "stream_replace", "minmax_place", "power_reduce",
+                     "start_while_clause", "red_lex", "skip_clause", "split_clause",
+                     "bisect_stream_clause", "fold_clause",
+                     "fold_seed", "memo_seed", "memo_target", "memo_op", "memo_body",
+                     "stream_scan_body"):
+        if not in_stream:
+            return 0
+    if node.data == "range_tail" and len(node.children) == 1 and not in_stream:
+        return 0
+    if node.data == "cmp_tail" and sum(getattr(c, "data", None) == "cmp_op" for c in node.children) > 1 and not in_stream:
+        return 0
+    if node.data == "extrema_atom" and node_tokens(node)[0].value not in ("mins", "peaks"):
+        return 0
+    if node.data == "minmax_place" and node_tokens(node)[0].value not in ("min", "max"):
+        return 0
+    if node.data == "power_reduce":
+        toks = node_tokens(node)
+        if toks[0].value != "power" or (len(toks) > 1 and toks[1].type == "LPAR"):
+            return 0
+    if node.data == "while_down":
+        toks = node_tokens(node)
+        if len(toks) < 2 or toks[0].value != "down" or toks[1].type == "LPAR":
+            return 0
+    if node.data == "stream_insert":
+        toks = node_tokens(node)
+        if len(toks) < 2 or toks[0].value != "insert" or (toks[1].type == "LPAR" and toks[1].column == toks[0].column + len(toks[0].value)):
+            return 0
+    if node.data == "stream_table_stmt":
+        toks = node_tokens(node)
+        if toks[0].value not in ("fill", "insert"):
+            return 0
+        if len(toks) >= 2 and toks[1].type == "LPAR" and toks[1].column == toks[0].column + len(toks[0].value):
+            return 0
+    if node.data == "stream_replace":
+        toks = node_tokens(node)
+        if toks[0].value != "replace":
+            return 0
+        if len(toks) >= 2 and toks[1].type == "LPAR" and toks[1].column == toks[0].column + len(toks[0].value):
+            return 0
+    if node.data == "atom":
+        _toks = [c for c in node.children if isinstance(c, Token)]
+        _kids = [c for c in node.children if not isinstance(c, Token)]
+        if _toks and _toks[0].type == "LPAR" and (
+                any(t.type == "COLONEQ" for t in _toks)
+                or any(k.data in ("assign_op", "minmax_assign_op", "arithmetic_op_eq") for k in _kids)):
+            if not in_stream:
+                return 0
+    if node.data == "post_op" and any(getattr(c, "data", None) == "postfix_update" for c in node.children):
+        if not in_stream:
+            return 0
+    if node.data in ("prefix", "safe_prefix"):
+        _toks = [c for c in node.children if isinstance(c, Token)]
+        if len(_toks) >= 2 and _toks[0].type == "PLUS" and _toks[1].type == "PLUS":
+            if not in_stream or _toks[0].line != _toks[1].line or _toks[1].column != _toks[0].column + 1:
+                return 0
+    if node.data in ("short_req", "short_safe_req", "stmt"):
+        # Statement-level `x++` / `x--` belongs to `postfix_stmt`, not expression `post_op`.
+        _expr = next((c for c in node.children if not isinstance(c, Token)
+                      and c.data in ("short_line_expr", "safe_short_line_expr", "line_expr_no_else_block")), None)
+        if _expr is not None and not any(getattr(c, "data", None) == "assign_tail" for c in node.children):
+            _cur = _expr
+            while isinstance(_cur, Tree) and _cur.data not in ("postfix", "safe_postfix", "_ambig") and len(_cur.children) == 1:
+                _cur = _cur.children[0]
+            if isinstance(_cur, Tree) and _cur.data in ("postfix", "safe_postfix") and len(_cur.children) > 1:
+                _last_op = _cur.children[-1]
+                if isinstance(_last_op, Tree) and _last_op.data == "post_op" and any(
+                        getattr(x, "data", None) == "postfix_update" for x in _last_op.children):
+                    return 0
     # Sweat 1.1.5 token-value/adjacency constraints (grammar sees types only).
     if node.data == "short_flag":
+        if in_stream:
+            return 0
         toks = node_tokens(node)
         if toks[0].value != "flag" or toks[1].value in ("and", "or", "to"):
             return 0
@@ -1657,8 +2997,16 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
             return 0
     if node.data == "digit_head":
         word = node_tokens(node)[0].value
-        if word == "quotients":
-            if len(node.children) != 4 or (dispatch_key(node.children[2]) or 0) < 2:
+        has_parens = any(isinstance(c, Token) and c.type == "LPAR" for c in node.children)
+        has_width = any(getattr(c, "data", None) == "digit_width" for c in node.children)
+        if has_width and not has_parens and not in_stream:
+            return 0
+        if word in ("quotients", "ratio"):
+            w_node = _rhs_of(node, "digit_width")
+            if w_node is None or (dispatch_key(w_node) or 0) < 2:
+                return 0
+        elif word == "primes":
+            if has_width:
                 return 0
         elif word not in ("bits", "digits"):
             return 0
@@ -1669,8 +3017,14 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
     if node.data in ("for_expr", "short_for_expr", "short_for_bare_expr", "reduction_expr"):
         for i, clause in enumerate(node.children):
             if getattr(clause, "data", None) == "digit_clause" and len(clause.children) == 2:
-                if node_tokens(node.children[i + 1])[0].type not in ("COLON", "LBRACE"):
+                if not in_stream and node_tokens(node.children[i + 1])[0].type not in ("COLON", "LBRACE"):
                     return 0
+    if node.data in ("short_for_expr", "short_for_bare_expr"):
+        if any(isinstance(c, Token) and c.type == "INT" for c in node.children) and not in_stream:
+            return 0
+        _scan = next((c for c in node.children if isinstance(c, Token) and c.type == "STREAM_SCAN"), None)
+        if _scan is not None and (not in_stream or _scan.value != "peaks"):
+            return 0
     if node.data == "digit_input" and node.children[0].value != "of":
         return 0
     if node.data == "exact_marker" and node.children[0].value != "exact":
@@ -1683,7 +3037,11 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
             and node_tokens(node)[1].type in ("LPAR", "LSQB", "MINUS")):
         return 0
     if node.data == "division_head":
-        if node.children[0].value != "divisions" or (dispatch_key(node.children[2]) or 0) < 2:
+        has_parens = any(isinstance(c, Token) and c.type == "LPAR" for c in node.children)
+        if not has_parens and not in_stream:
+            return 0
+        w_node = _rhs_of(node, "digit_width")
+        if node.children[0].value != "divisions" or w_node is None or (dispatch_key(w_node) or 0) < 2:
             return 0
     if node.data == "digit_reduce":
         if not has_digits and _rhs_of(node, "digit_input") is None:
@@ -1693,8 +3051,15 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         if head is None:
             if op != "steps":
                 return 0
-        elif op not in ("sum", "pack") or (op == "pack" and node_tokens(head)[0].value == "quotients"):
-            return 0
+            if _rhs_of(node, "digit_width") is not None and not in_stream:
+                return 0
+        else:
+            hw = node_tokens(head)[0].value
+            if op == "count":
+                if not in_stream or hw != "primes":
+                    return 0
+            elif op not in ("sum", "pack") or (op == "pack" and hw in ("quotients", "ratio", "primes")):
+                return 0
     if node.data == "digit_width" and dispatch_key(node) is None:
         return 0
     if node.data in ("for_step", "span_step"):
@@ -1727,40 +3092,108 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         if len(toks) < 2 or toks[1].type != "LSQB" or toks[0].line != toks[1].line \
                 or toks[1].column != toks[0].column + len(toks[0].value):
             return 0
-    # Sweat 1.1.5 V6: contextual reduction heads, clause patterns, and
-    # containment shapes the token-type grammar cannot spell.
+    # Sweat 1.1.5 V6 + Wave-1/Wave-2 stream reductions.
     if node.data == "reduction_expr":
         _toks = node_tokens(node)
-        if not _toks or _toks[0].value not in REDUCTION_NAMES:
+        allowed_reds = STREAM_REDUCTION_NAMES if in_stream else REDUCTION_NAMES
+        if not _toks or _toks[0].value not in allowed_reds:
             return 0
-        parts = {getattr(ch, "data", None) for ch in node.children}
-        if (_toks[0].value == "at") != ("window_position" in parts) or ("window_position" in parts and not has_each):
+        parts = set()
+        for ch in node.children:
+            if isinstance(ch, Token):
+                continue
+            if ch.data == "_ambig":
+                for sub in ch.children:
+                    if not isinstance(sub, Token):
+                        parts.add(sub.data)
+            else:
+                parts.add(ch.data)
+        head = _toks[0].value
+        if (head == "at") != ("window_position" in parts) or ("window_position" in parts and not has_each):
             return 0
-        if "live_search" in parts and _toks[0].value not in ("find", "all", "any"):
+        if (head == "fold") != ("fold_clause" in parts):
             return 0
-        if "find_projection" in parts and _toks[0].value != "find":
+        if (head == "memo") != ("memo_target" in parts):
             return 0
-        if (_toks[0].value == "pack") != ("pack_base" in parts):
+        if head == "memo" and "memo_seed" in parts:
+            _ms = _rhs_of(node, "memo_seed")
+            _mt = _rhs_of(node, "memo_target")
+            if _ms is not None and _mt is not None:
+                _mst, _mtt = node_tokens(_ms), node_tokens(_mt)
+                if _mst and _mtt and _mst[0].type == "INT" and _mtt[0].type in ("DOTDOT", "DOTDOTEQ", "ELLIPSIS"):
+                    return 0
+        if (head == "grid") != ("slice_range" in parts):
             return 0
-        if _toks[0].value not in ("sum", "product", "pack") and parts.intersection(("red_live", "red_scale")):
+        if "live_search" in parts and head not in ("find", "all", "any", "every"):
+            return 0
+        if "find_projection" in parts and head != "find":
+            return 0
+        if (head == "pack") != ("pack_base" in parts):
+            return 0
+        if head not in ("sum", "product", "pack", "fold", "memo") and parts.intersection(("red_live", "red_scale")):
+            return 0
+        if "red_lex" in parts and head not in ("argmin", "argmax"):
+            return 0
+        if "skip_clause" in parts and head not in ("count", "steps"):
+            return 0
+        if "split_clause" in parts and head in ("bisect", "fold", "memo", "grid", "steps", "at"):
             return 0
         modifier = _rhs_of(node, "red_map")
         if modifier is not None:
             words = node_tokens(modifier)
-            if words[0].type == "DOT" and _toks[3].type == "LPAR":
+            if words[0].type == "DOT" and len(_toks) > 3 and _toks[3].type == "LPAR":
                 return 0
-            if words[0].type != "DOT" and (
-                    _toks[0].value not in ("sum", "product", "max", "min")
-                    or [t.value for t in words] != ["exclusive", "sum"]):
+            if words[0].type != "DOT":
+                excl_ok = ("sum", "product", "max", "min", "find", "count", "all", "any", "every", "last") if in_stream else ("sum", "product", "max", "min")
+                if head not in excl_ok or [t.value for t in words] != ["exclusive", "sum"]:
+                    return 0
+        has_steps_form = (
+            any(isinstance(ch, Token) and ch.type == "WHILE" for ch in node.children)
+            or any(isinstance(ch, Token) and ch.type == "STREAM_TERM" for ch in node.children)
+            or ("skip_clause" in parts and head == "steps")
+        )
+        if (head == "steps") != has_steps_form:
+            return 0
+        if _rhs_of(node, "digit_width") is not None and not in_stream:
+            return 0
+        has_bisect_form = "bisect_clause" in parts or "bisect_stream_clause" in parts
+        if (head == "bisect") != has_bisect_form:
+            return 0
+        seeded_ok = SEEDED_REDUCTIONS + (("sum", "count") if in_stream else ())
+        if head not in seeded_ok and "red_seed" in parts:
+            return 0
+    if node.data == "pack_base" and any(isinstance(c, Token) and c.type == "DOT" for c in node.children) and not in_stream:
+        return 0
+    if node.data == "red_body" and any(isinstance(c, Token) and c.type == "STREAM_TERM" for c in node.children):
+        _le = _rhs_of(node, "line_expr")
+        if _le is not None and _has_top_level_emod(_le):
+            return 0
+    if node.data == "stream_scan_body":
+        scan_word = node.children[0].value
+        spec_node = node.children[1]
+        want = {"sums": "sums_spec", "balance": "balance_spec", "rolling": "rolling_spec",
+                "diff": "diff_spec", "runs": "runs_spec"}.get(scan_word)
+        if spec_node.data == "_ambig":
+            if not any(not isinstance(c, Token) and c.data == want for c in spec_node.children):
                 return 0
-        if (_toks[0].value == "steps") != any(
-                isinstance(ch, Token) and ch.type == "WHILE" for ch in node.children):
+        elif spec_node.data != want:
             return 0
-        if (_toks[0].value == "bisect") != any(
-                getattr(ch, "data", None) == "bisect_clause" for ch in node.children):
+    if node.data == "sums_spec":
+        _ids = [c.value for c in node.children if isinstance(c, Token) and c.type == "IDENT"]
+        if any(w not in ("into", "floor", "ceiling") for w in _ids):
             return 0
-        if _toks[0].value not in SEEDED_REDUCTIONS and any(
-                not isinstance(ch, Token) and ch.data == "red_seed" for ch in node.children):
+    if node.data == "balance_spec":
+        _toks = node_tokens(node)
+        has_or = any(getattr(c, "data", None) == "or_expr" for c in node.children)
+        if has_or:
+            if _toks[0].value != "exact":
+                return 0
+        else:
+            if _toks and _toks[0].value == "exact":
+                return 0
+    if node.data == "diff_spec":
+        _ids = [c.value for c in node.children if isinstance(c, Token) and c.type == "IDENT"]
+        if any(w != "diff" for w in _ids):
             return 0
     if node.data == "red_scale" and node_tokens(node)[0].value not in ("over", "mod"):
         return 0
@@ -1803,8 +3236,14 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         if _rhs is not None and _rhs.data == "range_expr":
             if not any(not isinstance(ch, Token) and ch.data == "range_tail"
                        for ch in _rhs.children):
+                _ts = node_tokens(_rhs)
+                if not (in_stream and len(_ts) == 1 and _ts[0].type == "IDENT"):
+                    return 0
+        elif _rhs is None:
+            if not (node.children and isinstance(node.children[0], Token)
+                    and node.children[0].type in ("STRING", "BYTES")):
                 return 0
-        elif _rhs is None or _rhs.data != "array_lit":
+        elif _rhs.data != "array_lit":
             return 0
     if node.data == "red_braced_expr":
         _red = next((ch for ch in node.children if not isinstance(ch, Token)), None)
@@ -1856,19 +3295,19 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
             return 0
     if node.data in ("cond_expr", "safe_cond_expr") and any(
             isinstance(ch, Token) and ch.type == "QMARK" for ch in node.children):
-        # A ternary inside an `all`/`any` colon tail binds outside the
-        # quantifier; a ternary right after a `sum`/`count`/`max` colon
-        # tail binds inside the tail. Kill the dual reading either way.
-        if red_tail in ("all", "any"):
+        # A ternary inside an `all`/`any`/`every` tail binds outside the
+        # quantifier; a ternary right after a `sum`/`count`/`max` tail
+        # binds inside the tail. Kill the dual reading either way.
+        if red_tail in ("all", "any", "every"):
             return 0
         _cond = next((ch for ch in node.children if not isinstance(ch, Token)), None)
-        if _cond is not None and _ends_with_red_colon(_cond):
+        if _cond is not None and _ends_with_red_colon(_cond, VALUE_REDUCTIONS + (("last", "fold", "memo", "grid") if in_stream else ()), include_stream=in_stream):
             return 0
-    # A colon tail is greedy: it owns following postfix/binary tokens, so
-    # those operators may not apply to the reduction from outside (the
-    # parenthesised/call/indexed spellings end the tail at the delimiter).
+    # A colon tail or bare stream term is greedy: it owns following postfix/binary
+    # tokens, so those operators may not apply to the reduction from outside.
     if node.data in ("postfix", "safe_postfix") and len(node.children) > 1:
-        if _ends_with_red_colon(node.children[0], REDUCTION_NAMES):
+        _reds_all = STREAM_REDUCTION_NAMES if in_stream else REDUCTION_NAMES
+        if _ends_with_red_colon(node.children[0], _reds_all, include_stream=in_stream) or (in_stream and _ends_with_stream_pack(node.children[0])):
             return 0
         # Same-line braced continuation rule (`p_braced_next_line` in parser.swt):
         # after an operand ending at `}`, `(` / `[` / `?` binds only on that
@@ -1899,8 +3338,23 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
                      "safe_or_expr", "safe_and_expr", "safe_cmp_expr", "safe_range_expr",
                      "safe_bit_or", "safe_bit_xor", "safe_bit_and", "safe_shift",
                      "safe_add", "safe_mul") and len(node.children) > 1:
-        if _ends_with_red_colon(node.children[0], REDUCTION_NAMES):
+        _reds_all = STREAM_REDUCTION_NAMES if in_stream else REDUCTION_NAMES
+        if (node.data in ("mul", "safe_mul") and in_stream and len(node.children) >= 2
+                and not isinstance(node.children[1], Token) and node.children[1].data == "mul_op"
+                and node_tokens(node.children[1])[0].type == "PERCENTPERCENT"):
+            pass  # `%%` immediately following a bare stream term binds outside it (`-sum ... %% 10`)
+        elif _ends_with_red_colon(node.children[0], _reds_all, include_stream=in_stream):
             return 0
+        if in_stream:
+            _scan_end = _ends_with_stream_scan(node.children[0])
+            if _scan_end is not None and node.data in ("cmp_expr", "safe_cmp_expr"):
+                return 0
+            if _scan_end == "or" and node.data in ("or_expr", "and_expr", "safe_or_expr", "safe_and_expr"):
+                return 0
+        if in_stream and node.data in ("bit_or", "bit_xor", "bit_and", "shift", "add", "mul",
+                                       "safe_bit_or", "safe_bit_xor", "safe_bit_and", "safe_shift", "safe_add", "safe_mul"):
+            if _ends_with_stream_pack(node.children[0]):
+                return 0
     if node.data in ("if_body", "short_if_body"):
         _then = next((ch for ch in node.children if not isinstance(ch, Token)), None)
         _has_else = any(not isinstance(ch, Token)
@@ -2018,7 +3472,8 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         if isinstance(child, Token):
             return red_tail
         if node.data == "reduction_expr" and child.data == "red_body":
-            return _red_kind if _red_kind in REDUCTION_NAMES else red_tail
+            _reds_all = STREAM_REDUCTION_NAMES if in_stream else REDUCTION_NAMES
+            return _red_kind if _red_kind in _reds_all else red_tail
         if node.data == "red_body" and child.data in ("block", "short_block"):
             return None
         if node.data == "_ambig" and in_red_body and child.data in ("block", "short_block"):
@@ -2042,14 +3497,13 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         child_in_braced, child_in_colon, child_colon_braced = True, False, False
     if node.data == "colon_body":
         child_in_colon, child_colon_braced = True, in_braced
-    if node.data in ("short_req", "short_safe_req"):
+    if node.data in ("short_req", "short_safe_req", "short_assign", "short_safe_assign"):
         # Statement-start lookahead (`x-- y` is a postfix update, not
-        # binary `x - -y`): a plain expression statement whose tokens
-        # start with a place + adjacent `--` + separated token is the
-        # postfix parse, never the binary parse (glued `x--y` stays binary).
-        _ec = next((c for c in node.children if not isinstance(c, Token)
-                    and c.data in ("short_line_expr", "safe_short_line_expr")), None)
-        if _ec is not None:
+        # binary `x - -y`). This also applies to a putative assignment
+        # target in `x-- y+=1`. It never applies inside the RHS.
+        _ec = node.children[0]
+        if not isinstance(_ec, Token) and _ec.data in (
+                "short_line_expr", "safe_short_line_expr", "line_expr", "safe_line_expr"):
             _toks = node_tokens(_ec)
             for _i in range(1, len(_toks) - 1):
                 if _toks[_i].type == "MINUS" and _toks[_i + 1].type == "MINUS" \
@@ -2077,18 +3531,33 @@ def valid_parses(node, header_line=None, in_colon=False, colon_braced=False, in_
         first = next(node.scan_values(lambda value: isinstance(value, Token)), None)
         if first is None or first.line != header_line:
             return 0
+    def _red_head_for(child):
+        if node.data == "reduction_expr":
+            if not isinstance(child, Token) and child.data in ("red_body", "memo_body", "red_guard", "red_scale", "find_projection"):
+                return None
+            return _red_kind
+        if node.data == "_ambig":
+            return red_head
+        return None
+
     if node.data == "_ambig":
-        return min(2, sum(valid_parses(child, child_header, child_in_colon,
-                                        child_colon_braced, child_in_braced,
-                                        child_in_short, _tail_for(child), child_in_red_body, has_each, has_digits)
-                           for child in node.children))
+        choices = []
+        for child in node.children:
+            count = valid_parses(child, child_header, child_in_colon, child_colon_braced,
+                                 child_in_braced, child_in_short, _tail_for(child),
+                                 child_in_red_body, has_each, has_digits, in_stream, _red_head_for(child))
+            if count:
+                choices.append((child, count))
+        if len(choices) > 1 and any(t.value == "by" for t in node_tokens(node)):
+            return min(2, _resolve_by(choices))
+        return min(2, sum(count for _, count in choices))
     # Independent subtrees combine by multiplication. Even if the first
     # child is ambiguous, a later invalid child can rule out this parse.
     count = 1
     for child in node.children:
         count = min(2, count * valid_parses(child, child_header, child_in_colon,
                                              child_colon_braced, child_in_braced,
-                                             child_in_short, _tail_for(child), child_in_red_body, has_each, has_digits))
+                                             child_in_short, _tail_for(child), child_in_red_body, has_each, has_digits, in_stream, _red_head_for(child)))
         if not count:
             break
     return count

@@ -217,6 +217,7 @@ test then reports one fallback reason instead of guessing a cause:
 | `fallback-corrupt-baseline` | A baseline file exists but fails checksum, magic, or size validation. |
 | `fallback-previous-not-clean` | The previous saved run was not clean (for example it emitted warnings), so its verdicts are rechecked rather than reused. Fingerprint-equal tests can still be skipped. |
 | `fallback-realtime` | The baseline program contains `@realtime` code, which is never selectively trusted. |
+| `fallback-scoped` | A scoped `all(pool)` join requires checking worker bodies for transitive access to mutable globals. |
 | `fallback-interface-changed` | Shared/interface state changed: signatures, imports, constants, contract clauses, generic items, or added/removed definitions. Adding a previously absent overload lands here, so the whole suite is selected just as a full run would select it. |
 
 A failed test run never advances the baseline, so a failing test is

@@ -1,7 +1,7 @@
 module sweatc.race_emit
 
-use std.rt (syscall, load_u8, load_u32, load_u64, store_u32, store_u64, to_u8, to_i32, to_u32, to_u64, to_usize, wrapping_mul)
-use sweatc.host (SYS_FCNTL, SYS_MEMFD_CREATE, SYS_FTRUNCATE)
+use std.rt (syscall, load_u8, load_u32, load_u64, store_u32, store_u64, to_int, to_u8, to_i32, to_u32, to_u64, to_usize, wrapping_mul)
+use sweatc.host (SYS_FCNTL, SYS_MEMFD_CREATE, SYS_FTRUNCATE, SYS_LSEEK)
 use sweatc.sys (ptr_add, read_exact, close_fd)
 use sweatc.mem (Arena, arena_calloc, arena_alloc, memzero_raw, memcpy_raw, mem_getenv, str_lit, write_lit, write_str,
   ByteBuf, bbuf_new, bbuf_lit, bbuf_u64_dec, bbuf_as_cstr, json_push_str)
@@ -46,6 +46,7 @@ fn race_buf_bytes() unsafe -> USize {
       let c = load_u8(ev.ptr, i)
       if c < 48u8 || c > 57u8 { ok = false; break }
       mb = mb * 10usize + to_usize(c - 48u8)
+      if mb > 256usize { ok = false; break }
       i += 1usize
     }
     if ok && mb >= 1usize && mb <= 256usize {
@@ -59,9 +60,17 @@ fn limit() unsafe -> USize { race_buf_bytes() / 32usize - 1usize }
 
 pub fn race_open() unsafe io -> Int {
   let name = str_lit("sweat-race")
-  let fd = syscall(SYS_MEMFD_CREATE, name.ptr, 2)
-  if fd < 3 || syscall(SYS_FTRUNCATE, fd, race_buf_bytes()) != 0 || syscall(SYS_FCNTL, fd, 1033, 7) != 0 {
+  var fd = syscall(SYS_MEMFD_CREATE, name.ptr, 2)
+  // With a closed standard stream memfd_create may return 0, 1 or 2.
+  // Keep the trace outside the worker's redirection targets. F_DUPFD
+  // leaves it open across exec so the test harness can map it.
+  if fd >= 0 && fd < 3 {
+    let moved = syscall(SYS_FCNTL, fd, 0, 3)
     close_fd(fd)
+    fd = moved
+  }
+  if fd < 3 || syscall(SYS_FTRUNCATE, fd, race_buf_bytes()) != 0 || syscall(SYS_FCNTL, fd, 1033, 7) != 0 {
+    if fd >= 0 { close_fd(fd) }
     write_lit(2, "sweat test --race: cannot create size-sealed trace buffer\n")
     return -1
   }
@@ -214,8 +223,7 @@ const THREADS: USize = 256usize
 const SYNC_SLOTS: USize = 8192usize
 const MAX_BYTES: USize = 8388608usize
 
-/* One private result per test. Failure flag at +0, captured output
-   position at +8 and two compact access descriptors at +16 and +40. */
+/* Failure flag at +0 and two compact access descriptors at +16 and +40. */
 pub const RACE_RESULT_BYTES: USize = 64usize
 
 struct State {
@@ -495,6 +503,7 @@ fn check_test(inout a: Arena, ref ast: Ast, data: RawPtr, start: USize, end: USi
   var i = start + 1usize
   while i < end {
     let tag = load_u32(data, i * 32usize + 8usize)
+    if tag == RACE_TEST { return invalid() }
     if tag == RACE_READ || tag == RACE_WRITE {
       let width = load_u64(data, i * 32usize + 24usize)
       if width > to_u64(MAX_BYTES - touches) { return exhausted() }
@@ -531,46 +540,31 @@ fn check_test(inout a: Arena, ref ast: Ast, data: RawPtr, start: USize, end: USi
   true
 }
 
-/* Inspect a private copy after wait4. The executable is free to edit its
-   own mapped data. All table offsets derive from checked local indices.
-   Separate processes reuse virtual addresses, so discard state at fork
-   boundaries and restore scratch arena space between tests. */
-pub fn race_check(inout a: Arena, ref ast: Ast, fd: Int, tests: USize, failures: RawPtr) unsafe io -> Bool {
-  var mark = 0usize
-  while mark < tests {
-    store_u32(failures, mark * RACE_RESULT_BYTES, 1u32)
-    mark += 1usize
-  }
+/* Each worker appends to the same bounded stream. After wait4, copy only
+   that worker's records. Keep the cursor private to the compiler; never
+   derive an offset from an unchecked value in the child's mapping. */
+pub fn race_check(inout a: Arena, ref ast: Ast, fd: Int, inout consumed: USize, result: RawPtr) unsafe io -> Bool {
+  memzero_raw(result, RACE_RESULT_BYTES)
+  store_u32(result, 0usize, 1u32)
   if 40usize > a.cap - a.pos { return exhausted() }
   let header = arena_alloc(inout a, 32usize)
-  if !read_exact(fd, header, 32usize) { return invalid() }
+  if syscall(SYS_LSEEK, fd, 0, 0) != 0 || !read_exact(fd, header, 32usize) { return invalid() }
   let count = load_u64(header, 0usize)
   if count > to_u64(limit()) {
     write_lit(2, "sweat test --race: event buffer full, check fewer tests with --filter\n")
     return false
   }
-  let size = to_usize(count) * 32usize
+  if count <= to_u64(consumed) { return invalid() }
+  let offset = (consumed + 1usize) * 32usize
+  let events = to_usize(count) - consumed
+  consumed = to_usize(count)
+  let size = events * 32usize
   if size + 32usize > a.cap - a.pos { return exhausted() }
   let data = arena_alloc(inout a, size + 32usize)
+  if syscall(SYS_LSEEK, fd, offset, 0) != to_int(offset) { return invalid() }
   if !read_exact(fd, ptr_add(data, 32usize), size) { return invalid() }
-  let end = to_usize(count) + 1usize
-  var start = 1usize
-  var n = 0usize
-  var ok = true
-  while start < end {
-    if n >= tests || load_u32(data, start * 32usize + 8usize) != RACE_TEST { return invalid() }
-    var next = start + 1usize
-    while next < end && load_u32(data, next * 32usize + 8usize) != RACE_TEST { next += 1usize }
-    let saved = a.pos
-    if check_test(inout a, ast, data, start, next, ptr_add(failures, n * RACE_RESULT_BYTES)) {
-      store_u32(failures, n * RACE_RESULT_BYTES, 0u32)
-    } else {
-      ok = false
-    }
-    a.pos = saved
-    n += 1usize
-    start = next
-  }
-  if n != tests { return invalid() }
-  ok
+  if load_u32(data, 40usize) != RACE_TEST { return invalid() }
+  if !check_test(inout a, ast, data, 1usize, events + 1usize, result) { return false }
+  store_u32(result, 0usize, 0u32)
+  true
 }

@@ -56,6 +56,65 @@ def signed(value):
     return z.And(value >= -LIMIT, value < LIMIT)
 
 
+def prove_index_difference():
+    # A 32-bit SUB sets CF iff the low word borrows and zero-extends its
+    # output. Compare against the original signed Int and unsigned bounds.
+    x, k, length = z.BitVecs("index_x index_k index_length", 64)
+    proven = z.And(k > 0, k <= 0x7fffffff, length > 0, length <= 0x7fffffff,
+                   z.ULT(x, length + k))
+    lo, imm = z.Extract(31, 0, x), z.Extract(31, 0, k)
+    borrow = z.ULT(lo, imm)
+    exact = z.SignExt(1, x) - z.SignExt(1, k)
+    prove("index difference: signed subtraction", z.Implies(
+        proven, exact == z.SignExt(1, x - k)))
+    prove("index difference: borrow equals out of bounds", z.Implies(
+        proven, borrow == z.UGE(x - k, length)))
+    prove("index difference: exact address on success", z.Implies(
+        z.And(proven, z.Not(borrow)), z.ZeroExt(32, lo - imm) == x - k))
+
+
+def prove_register_updates():
+    # IMUL sets OF if sign-extending the low word fails to recover the
+    # double-width product. Check the whole double-width result domain.
+    for width in (32, 64):
+        product = z.BitVec(f"full_product_{width}", 2 * width)
+        low = z.Extract(width - 1, 0, product)
+        limit = 1 << (width - 1)
+        retained = z.SignExt(width, low) == product
+        prove(f"signed {width}-bit IMUL overflow", retained == z.And(
+            product >= -limit, product < limit))
+    d, k = z.BitVecs("offset_addend offset_literal", 64)
+    positive = z.And(d >= 0, k >= 1, k <= 0x7fffffff)
+    exact = z.SignExt(1, d) + z.SignExt(1, k)
+    overflow = d + k < 0
+    prove("positive divisor: ADD overflow flag", z.Implies(
+        positive, overflow == (exact >= LIMIT)))
+    prove("positive divisor: no IDIV fault after checked addition", z.Implies(
+        z.And(positive, z.Not(overflow)),
+        z.And(d + k > 0, z.SignExt(1, d + k) == exact)))
+
+
+def prove_product_offsets():
+    # For either endpoint magnitude E = q*k + r, the available space
+    # after a successful checked multiplication is itself congruent to
+    # r modulo k. Prove this for every positive k, including k > 2**62.
+    x, k, q, r, delta = z.Ints("factor_x factor_k factor_q factor_r offset")
+    for label, direction in (("add", 1), ("subtract", -1)):
+        # E = Int.max on addition, -Int.min on subtraction.
+        space = (q - direction * x) * k + r
+        prove(f"checked product {label} endpoint", space == q * k + r - direction * (x * k))
+        prove(f"checked product {label} input limit", z.Implies(
+            z.And(k >= 2, 0 <= r, r < k), (space >= 0) == (direction * x <= q)))
+        prove(f"checked product {label} headroom", z.Implies(
+            z.And(k >= 2, 0 <= r, r < k, space >= 0, 0 <= delta, delta <= r),
+            space - delta >= 0))
+    bound = 3037000499
+    prove("checked square magnitude", z.Implies(signed(x*x), z.And(-bound <= x, x <= bound)))
+    prove("products of square-bounded operands", z.Implies(
+        z.And(-bound <= x, x <= bound, -bound <= k, k <= bound),
+        z.And(signed(x*k), signed(x+k), signed(x-k))))
+
+
 def division_sequence(unsigned):
     # Each test function loads its argument from RDI (on first use) or R8
     # (copied from RDI at entry). Include that load so an unexpected adjustment
@@ -323,7 +382,12 @@ def guard_backends():
             "x64_cmp_ri(inout a, inout cg.x, RAX, to_i32(set.high - set.low + 1)) x64_setcc(inout a, inout cg.x, CC_B, RAX)",
             "x64_movzx_r64_r8(inout a, inout cg.x, RAX, RAX) x64_and_rr(inout a, inout cg.x, RAX, RCX)",
             # Stepped ranges, constant-step tight form (rotated: entry guard + latch compare).
-            "step_node.val >= 1u64 && step_node.val <= 1073741824u64",
+            "fn immediate_range_step(ref ast: Ast, ref p: Program, id: U32) unsafe -> U64 { "
+            "if id == 0u32 { return 0u64 } let step = ast_get(ast, id) "
+            "if step.kind == NK_EX_INT && meta_get(p, id).flags == 0u32 && "
+            "step.val >= 1u64 && step.val <= 1073741824u64 { return step.val } 0u64 }",
+            "let step_lit = immediate_range_step(ast, p, rg.c)",
+            "if step_lit != 0u64 && !idx_captured && cg.inline_depth == 0u32 && x64_plain_optimized(cg)",
             "let t_exit_cc = if t_inc { if is_signed { CC_G } else { CC_A } } else if is_signed { CC_GE } else { CC_AE }",
             "let t_ovf_cc = if is_signed { CC_O } else { CC_B }",
             "x64_add_ri(inout a, inout cg.x, opt_reg_x64(for_rslot), to_i32(step_lit)) x64_jcc(inout a, inout cg.x, t_ovf_cc, t_done) t_end_hot.compare(inout a, inout cg.x, opt_reg_x64(for_rslot)) x64_jcc(inout a, inout cg.x, t_exit_cc ^ 1u32, t_cond)",
@@ -434,7 +498,8 @@ def prove_magnitude(compiler):
     source = "\n".join(src) + "\n"
 
     # mov r8,rdi; mov rax,rdi; mov rcx,rdi; neg rax; cmovs rax,rcx.
-    # Both encodings of JO must skip the normal leave/ret and land on call.
+    # Both encodings of JO must skip RET and land on a call to the
+    # frameless overflow entry. This small probe uses one text mapping.
     x64 = build_payload(compiler, source)
     head = bytes.fromhex("4989f8 4889f8 4889f9 48f7d8 480f48c1")
     matches = list(re.finditer(re.escape(head), x64))
@@ -447,7 +512,23 @@ def prove_magnitude(compiler):
             assert x64[branch:branch+2] == b"\x0f\x80"
             disp, end = branch + 2, branch + 6
         trap = end + int.from_bytes(x64[disp:end], "little", signed=True)
-        assert x64[end:trap] == b"\xc9\xc3" and x64[trap] == 0xe8, hex(branch)
+        assert x64[end:trap] == b"\xc3" and x64[trap] == 0xe8, hex(branch)
+        entry = trap + 5 + int.from_bytes(x64[trap+1:trap+5], "little", signed=True)
+        assert x64[entry:entry+6] == bytes.fromhex("58 55 4889e5 50"), hex(entry)
+
+    # At leaf entry the caller PC is on the stack. Compare the decoded
+    # POP RAX; PUSH RBP; MOV RBP,RSP; PUSH RAX to an ordinary frame plus
+    # CALL. All older stack words must also be unchanged.
+    sp, bp, pc = z.BitVecs("leaf_sp leaf_bp leaf_trap_pc", 64)
+    words = z.Array("leaf_stack", z.BitVecSort(64), z.BitVecSort(64))
+    ordinary = z.Store(z.Store(words, sp - 8, bp), sp - 16, pc)
+    on_trap = z.Store(words, sp - 8, pc)
+    saved = on_trap[sp - 8]
+    frame = sp - 8
+    rebuilt = z.Store(z.Store(on_trap, frame, bp), frame - 8, saved)
+    prove("checked leaf: trap PC and frame chain after delayed prologue",
+          z.And(rebuilt == ordinary, rebuilt[frame - 8] == pc,
+                rebuilt[frame] == bp, rebuilt[frame + 8] == words[sp]))
 
     # mov x19,x0; subs x9,xzr,x0; csel x0,x9,x0,gt.
     # B.VS must skip the fall-through epilogue and land on BL.
@@ -1571,10 +1652,83 @@ def prove_product_search():
         prove(f"product search: advance {lane}", z.simplify(t == expected, som=True))
 
 
+def prove_modular_products():
+    a, b, c, d, bound = z.Ints("prod_a prod_b prod_c prod_d prod_limit")
+    valid = z.And(2 <= d, d < 2**30, 0 <= a, a < d, 0 <= b, b < d, 0 <= c, c < d)
+    prove("modular product: pairwise and fused merges", z.Implies(valid, z.And(
+          0 <= a*b, a*b < 2**60, z.Implies(d <= 2**21, signed(a*b*c)))))
+    i, end, q = z.Ints("prod_index prod_end prod_q")
+    allowed = z.And(1 <= bound, bound < 2**21, (d-1)*bound**3 < LIMIT)
+    prove("modular product: every triple and scalar step fits",
+          z.Implies(z.And(valid, allowed, 0 <= i, i+2 <= bound),
+                    z.And(signed(i*(i+1)), signed(i*(i+1)*(i+2)),
+                          signed(a*i*(i+1)*(i+2)), signed(a*(i+2)))))
+    # Reducing any group before multiplying by the other groups changes
+    # the result by an exact multiple of d, regardless of the group order.
+    prove("modular product: merge preserves congruence",
+          z.simplify((a + q*d)*b*c == a*b*c + (q*b*c)*d, som=True))
+    for groups in (2, 3):
+        width = 3*groups
+        prove(f"modular product: {groups} triples, inclusive and exclusive guards",
+              z.Implies(z.And(1 <= bound, bound < 2**21, 0 <= i, i <= bound + 1,
+                              0 <= end, end <= bound), z.And(
+                  signed(i + width), (i + width - 1 <= end) == (i + width <= end + 1),
+                  z.Implies(i + width - 1 <= end, i + width <= bound + 1))))
+
+
+def prove_modular_pairs():
+    # M(p,q) = [p q; q p+q]. M(1,1) advances the pair twice.
+    # These are polynomial identities, so they hold modulo every d too.
+    a, b, p, q, d = z.Ints("pair_a pair_b pair_p pair_q pair_d")
+
+    def apply(p, q, a, b):
+        return p * a + q * b, q * a + (p + q) * b
+
+    for label, expected, actual in (
+        ("pair", (a + b, b + (a + b)), apply(1, 1, a, b)),
+        ("advance", apply(1, 1, *apply(p, q, a, b)), apply(p + q, p + 2 * q, a, b)),
+        ("square", apply(p, q, *apply(p, q, a, b)), apply(p * p + q * q, (2 * p + q) * q, a, b)),
+    ):
+        prove(f"modular pair: {label}", z.simplify(z.And(
+            expected[0] == actual[0], expected[1] == actual[1]), som=True))
+    valid = z.And(2 <= d, d < 2**30, 0 <= a, a < d, 0 <= b, b < d)
+    coeff = z.And(0 <= p, 0 <= q, p + q < 2**31)
+    lo, hi = apply(p, q, a, b)
+    prove("modular pair: immediates after reduction and checked add",
+          z.Implies(valid, z.And(a + b < 2**31, a + b < 2 * d)))
+    prove("modular pair: products and sums before reduction",
+          z.Implies(z.And(valid, coeff), z.And(0 <= lo, lo < 2**62, 0 <= hi, hi < 2**62)))
+    prove("modular pair: squaring cannot overflow",
+          z.Implies(coeff, z.And(p * p + q * q < 2**63, (2 * p + q) * q < 2**63)))
+    first, end = z.BitVecs("pair_first pair_end", 64)
+    steps = end - first
+    prove("modular pair: entered range has exact unsigned count",
+          z.Implies(first < end, z.ZeroExt(1, steps) == z.SignExt(1, end) - z.SignExt(1, first)))
+    pairs = z.LShR(steps, 1)
+    odd = steps & 1
+    prove("modular pair: half-entry countdown cannot wrap",
+          z.And(2 * pairs + odd == steps, z.UGE(pairs + odd, pairs),
+                z.Implies(odd == 1, pairs + 1 != 0)))
+
+
 def prove_stride_residues():
-    # test_checked_math checks the two SHUFPS controls, word transfers,
-    # lane expansion, lag guard and increment in the emitted SSE2 loop.
+    # The last writer of j-lag belongs to the same chain. Each destination
+    # has exactly one residue class and a unique positive step in it.
+    j, bound = z.Ints("stride_j stride_bound")
+    for distance in (*range(1, 6), 7, 9):
+        r, step = j % distance, j / distance
+        prove(f"stride {distance}: seed, predecessor and next index",
+              z.Implies(z.And(distance <= j, j < bound, bound < 2**32),
+                        z.And(0 <= r, r < distance, r + distance <= j, step >= 1,
+                              r + step * distance == j, (j - distance) % distance == r,
+                              r + (step - 1) * distance == j - distance, signed(j + distance))))
+    # test_checked_math checks both two-element loads/stores, the runtime
+    # lag guards, and the four-element step in the emitted SSE2 loop.
     lag, end, offset, size = z.Ints("lag end offset size")
+    vector = z.Or(lag >= 10, z.And(lag >= 6, lag % 2 == 0))
+    chains = z.Or(*(lag == d for d in (*range(1, 6), 7, 9)))
+    prove("stride dispatch: independent block or proven chain", z.And(
+        z.Implies(vector, lag >= 4), chains == z.And(lag > 0, z.Not(vector))))
     for inclusive in (0, 1):
         bound = end + inclusive
         starts = (end - lag) - (3 - inclusive)
@@ -1595,6 +1749,11 @@ def prove_stride_residues():
     divisor = z.Extract(31, 0, d)
     expected = z.If(total < d, total, total - d)
     result = low - z.If(divisor > low, z.BitVecVal(0, 32), divisor)
+    high = z.Extract(63, 32, a) + z.Extract(63, 32, b)
+    prove("stride high halves stay zero", z.Implies(valid, z.And(
+        high == 0, divisor > high, high & (divisor - 1) == 0)))
+    carry = z.If(z.ULT(low, divisor), low, low - divisor)
+    prove("stride carried subtraction", z.Implies(valid, z.ZeroExt(32, carry) == expected))
     prove("stride signed compare and subtract", z.Implies(valid, z.ZeroExt(32, result) == expected))
     prove("stride power-of-two mask", z.Implies(z.And(valid, d & (d - 1) == 0),
           z.ZeroExt(32, low & (divisor - 1)) == expected))
@@ -1602,13 +1761,19 @@ def prove_stride_residues():
 
 def prove_decimal_packing():
     """Each step splits base-10000, base-100 or base-10 components."""
-    native = SOURCE.with_name("codegen.swt").read_text().split("fn emit_decimal_wide(", 1)[1].split("\n}", 1)[0]
+    cg_text = SOURCE.with_name("codegen.swt").read_text()
+    native = cg_text.split("fn emit_decimal_wide(", 1)[1].split("\n}", 1)[0]
+    tiny_line = cg_text.split("fn emit_stack_write_int_line(", 1)[1].split("\n}", 1)[0]
     scalar = SOURCE.with_name("stdlib_src.swt").read_text().split("fn fmt_decimal_wide(", 1)[1].split("\n}", 1)[0]
     for token in ("100000000i32", "109951163i32", "5243i32", "103i32", "6553599i32",
                   "2559i32", "0x0000007f0000007fu64", "0x000f000f000f000fu64",
-                  "0x0100000000000000u64", "0x3030303030303030u64"):
+                  "x64_bts64_ri(inout a, inout x, RDX, 60u8)", "0x3030303030303030u64"):
         if token not in native:
             raise AssertionError(f"review packed decimal model: missing {token}")
+    for token in ("100i32", "103i32", "2559i32", "0x0a3030i32", "0x0a30i32",
+                  "10i32", "x64_count_carry(inout a, inout cg.x, RAX, false, false)"):
+        if token not in tiny_line:
+            raise AssertionError(f"review inline tiny-line decimal model: missing {token}")
     for token in ("100000000u64", "109951163u64", "5243u64", "205u64"):
         if token not in scalar:
             raise AssertionError(f"review portable decimal model: missing {token}")
@@ -1628,8 +1793,24 @@ def prove_decimal_packing():
         prove(f"decimal: pack /{d} by {m} without borrowing",
               z.Implies(valid, z.And(0 <= packed, packed < 1 << width, n * half < 1 << width,
                                     packed % half == n / d, packed / half == n % d)))
+    # Inline 0..99 line store: CMOVB and SBB share the unsigned `n < 10` carry.
+    q = n * 103 / 1024
+    pair_lf = 0x0a3030 + 256 * n - q * 2559
+    one_lf = 0x0a30 + n
+    carry = n < 10
+    tiny = z.If(carry, one_lf, pair_lf)
+    prove("decimal: tiny ASCII line bytes and length agree",
+          z.Implies(z.And(0 <= n, n < 100),
+                    z.And(0 <= pair_lf, pair_lf < (1 << 24),
+                          3 - z.If(carry, 1, 0) == z.If(n < 10, 2, 3),
+                          tiny % 256 == 48 + z.If(n < 10, n, n / 10),
+                          (tiny / 256) % 256 == z.If(n < 10, 10, 48 + n % 10),
+                          tiny / 65536 == z.If(n < 10, 0, 10))))
     digits = z.BitVec("decimal_bytes", 64)
-    marker = digits | (1 << 56)
+    marker = digits | (1 << 60)
+    ascii_zero = 0x3030303030303030
+    prove("decimal: BSF marker is absorbed by ASCII conversion",
+          marker | ascii_zero == digits | ascii_zero)
     index = z.BitVecVal(0, 64)
     for bit in reversed(range(64)):
         index = z.If(z.Extract(bit, bit, marker) == 1, z.BitVecVal(bit, 64), index)
@@ -1647,16 +1828,252 @@ def prove_decimal_packing():
                     z.And(end > sign, sign + 8 <= room, end + lf <= room, end + lf <= 10)))
 
 
-def prove_masked_head():
+def prove_ordered_bytes():
+    i, j, n, di, dj = z.Ints("cursor_left cursor_right view_length step_left step_right")
+    # Per cursor, each path performs at most one unit step after its last
+    # byte read. Either step can also be skipped by control flow.
+    valid = z.And(0 <= n, n < LIMIT, signed(i), signed(j),
+                  0 <= di, di <= 1, 0 <= dj, dj <= 1)
+    for direction in ("inward", "outward"):
+        if direction == "inward":
+            invariant, guard = z.And(0 <= i, j < n), i <= j
+            left, right = i + di, j - dj
+            next_invariant = z.And(left >= 0, right < n)
+        else:
+            invariant, guard = i <= j, z.And(i >= 0, j < n)
+            left, right = i - di, j + dj
+            next_invariant = left <= right
+        entered = z.And(valid, invariant, guard)
+        prove(f"{direction} guarded cursor loads",
+              z.Implies(entered, z.And(0 <= i, i < n, 0 <= j, j < n)))
+        prove(f"{direction} checked cursor steps",
+              z.Implies(entered, z.And(signed(left), signed(right), next_invariant)))
+    # Quotients round toward zero. Each numerator lies in its quotient's
+    # signed remainder interval, including negative and zero numerators.
+    a, b, d, lo, hi = z.Ints("numerator_a numerator_b divisor left_quot right_quot")
+    def truncates(x, q):
+        r = x - q * d
+        return z.If(x >= 0, z.And(q >= 0, 0 <= r, r < d),
+                    z.And(q <= 0, -d < r, r <= 0))
+    prove("ordered origins after truncating division",
+          z.Implies(z.And(a <= b, d > 0, truncates(a, lo), truncates(b, hi)), lo <= hi))
+
+
+def prove_byte_scans():
+    n, seed, hits = z.BitVecs("scan_n scan_seed scan_hits", 64)
+    prove("prefix count: unsigned length and seeds",
+          (z.LShR(n | seed | hits, 32) == 0) ==
+          z.And(z.ULT(n, 2**32), z.ULT(seed, 2**32), z.ULT(hits, 2**32)))
+    prove("prefix count: carry after comparing against one", z.ULT(seed, 1) == (seed == 0))
+    length, start, after, k = z.Ints("scan_length scan_start scan_after scan_k")
+    entered = z.And(0 <= start, 0 <= after, start < length - after, length < 2**32)
+    groups = (length - after - start) / 4
+    prove("prefix count: four byte loads and exact tail",
+          z.Implies(z.And(entered, 0 <= k, k < groups),
+                    z.And(start + 4*k + 3 < length - after, start + 4*groups <= length - after,
+                          length - after - (start + 4*groups) < 4)))
+    total, count, byte, bias = z.Ints("scan_total scan_count scan_byte scan_bias")
+    # Induct over the number of visited positions, including a negative
+    # running sum after the unsigned guard on the initial state.
+    def bounded(t, c, i):
+        return z.And(-i*2**25 <= t, t < 2**32 + i*2**25, 0 <= c, c < 2**32 + i)
+
+    term = byte + bias
+    step = z.And(0 <= k, k < 2**32, 0 <= byte, byte <= 255, -2**24 < bias, bias < 2**24,
+                 bounded(total, count, k))
+    prove("prefix count: all intermediate signed additions",
+          z.Implies(step, z.And(signed(term), signed(total + term), signed(count + 1),
+                                bounded(total + term, count, k + 1),
+                                bounded(total + term, count + 1, k + 1))))
+
+    # A deferred reduction changes the accumulator by an exact multiple
+    # of d. The compiler grows the bound from d-1 through at most 8 bytes.
+    a, b, d, m, peak, q = z.Ints("fold_a fold_b fold_d fold_m fold_peak fold_q")
+    prove("byte fold: preserve congruence for the next byte", z.simplify(
+          (a + q*d)*m + b == a*m + b + (q*m)*d, som=True))
+    word = 2**64
+    limit = z.And(2 <= d, d < 2**30, 0 < m, m < 2**30, 0 <= b, b <= 255, 0 <= a, a <= peak,
+                  (peak*m + 255)*d < word)
+    prove("byte fold: checked product, sum and next bound",
+          z.Implies(limit, z.And(signed(a*m), signed(a*m + b), a*m + b <= peak*m + 255,
+                                 signed(peak*m + 255))))
+    # For M = ceil(2^64/d), 0 <= M*d-2^64 < d. The residual product
+    # lies in [0,d*2^64), so floor(x*M/2^64) is the exact quotient q.
+    x, r, magic, error = z.Ints("fold_x fold_r fold_magic fold_error")
+    prove("byte fold: reciprocal residual identity", z.simplify(
+          (x*magic - q*word)*d == (x - q*d)*word + x*(magic*d - word), som=True))
+    prove("byte fold: reciprocal is exact in the admitted range",
+          z.Implies(z.And(d >= 2, 0 <= x, x*d < word, 0 <= error, error < d, 0 <= r, r < d),
+                    z.And(0 <= r*word + x*error, r*word + x*error < d*word)))
+    for batch in (2, 4, 8):
+        # i is the index immediately after a byte; the boundary test
+        # is applied only if the exclusive end has not yet been reached.
+        prove(f"byte fold: {batch}-byte batch boundary",
+              (n & (batch - 1) == 0) == (z.URem(n, batch) == 0))
+
+
+def prove_byte_prefixes():
+    # The entry branch is signed. The clamp must be unsigned because
+    # idx + batch can pass Int.max. Once clamped, all increments fit Int.
+    batch = 65536
+    idx, end = z.BitVecs("prefix_idx prefix_end", 64)
+    limit = z.If(z.UGT(end, idx + batch), idx + batch, end)
+    span = limit - idx
+    prove("coupled sums: nonempty unsigned clamp and SHR group test",
+          z.Implies(z.And(0 <= idx, idx < end),
+                    z.And(idx < limit, limit <= end, z.ULE(span, batch),
+                          z.Or(limit == end, span == batch),
+                          (z.LShR(span, 3) == 0) == z.ULT(span, 8))))
+    n, k = z.Ints("prefix_n prefix_k")
+    groups = n / 8
+    prove("coupled sums: full loads and scalar tail stay in the chunk",
+          z.Implies(z.And(0 < n, n <= batch),
+                    z.And(0 <= groups, groups <= batch//8, 0 <= n - 8*groups, n - 8*groups < 8,
+                          z.Implies(z.And(0 <= k, k < groups), z.And(0 <= 8*k, 8*k + 7 < n)),
+                          z.Implies(groups == 0, n > 0))))
+
+    p, q, b, d, u, v, r, s = z.Ints("prefix_p prefix_q prefix_b prefix_d prefix_u prefix_v prefix_r prefix_s")
+    # p and q are the source accumulators; u*d and v*d are the excess of
+    # the deferred ones. The second update consumes the NEW first value.
+    a = (p+b) - r*d
+    c = (q+a) - s*d
+    raw_p = (p + u*d) + b
+    raw_q = (q + v*d) + raw_p
+    prove("coupled sums: ordered reduction preserves both congruences",
+          z.simplify(z.And(raw_p == a + (u+r)*d, raw_q == c + (v+u+r+s)*d), som=True))
+    seed = 2**21
+    high = seed - 1 + batch*255
+    top = seed - 1 + batch*high
+    # Each scalar source update is bounded too, since both operands are
+    # nonnegative and reducing them cannot make either operand larger.
+    prove("coupled sums: checked intermediate bounds and chunk induction",
+          z.Implies(z.And(0 <= k, k < batch, 0 <= b, b <= 255,
+                          0 <= p, p < seed + k*255, 0 <= q, q < seed + k*high),
+                    z.And(0 <= p+b, p+b < seed + (k+1)*255, p+b <= high, signed(p+b),
+                          0 <= q+p+b, q+p+b < seed + (k+1)*high, q+p+b <= top, signed(q+p+b))))
+    prove("coupled sums: reciprocal domain for both sums and next seeds",
+          z.Implies(z.And(2 <= d, d < 2**20, 0 <= u, u <= top, 0 <= v, v < d),
+                    z.And(u*d < 2**64, signed(u), v < seed)))
+    # The exact-quotient lemma in prove_byte_scans applies to each sum.
+    # Reconstruct M from floor((2^64 - 1) / d) and its remainder.
+    prove("coupled sums: multiplier rounds up including powers of two",
+          z.Implies(z.And(2 <= d, d < 2**20, 0 <= r, r < d, u*d + r == 2**64-1),
+                    z.And((u+1)*d >= 2**64, (u+1)*d < 2**64 + d)))
+
+    data = z.IntVector("prefix_byte", 8)
+    valid = z.And(*(z.And(0 <= x, x <= 255) for x in data))
+    weights = (8, 7, 6, 5, 4, 3, 2, 1)
+    pairs = [data[i]*weights[i] + data[i+1]*weights[i+1] for i in range(0, 8, 2)]
+    updated = [p + sum(data[:i+1]) for i in range(8)]
+    prove("coupled sums: PSADBW and ordered PMADDWD group identity",
+          z.And(updated[-1] == p + sum(data), sum(updated) == 8*p + sum(pairs)))
+    prove("coupled sums: byte unpack and pairwise multiply-add bounds",
+          z.Implies(valid, z.And(0 <= sum(data), sum(data) <= 8*255,
+                                 *(z.And(0 <= x, x <= 15*255) for x in pairs))))
+    lanes = z.IntVector("prefix_lane", 4)
+    partial = z.And(*(z.And(0 <= x, x <= k*15*255) for x in lanes))
+    prove("coupled sums: packed lane and old-prefix induction",
+          z.Implies(z.And(valid, partial, 0 <= k, k < batch//8,
+                          0 <= p, p < seed + 8*k*255, 0 <= q, q <= k*high),
+                    z.And(p+sum(data) < seed + 8*(k+1)*255,
+                          q+p <= (k+1)*high, (q+p)*8 <= batch*high,
+                          *(x+y <= (k+1)*15*255 for x, y in zip(lanes, pairs)))))
+    half = [x + lanes[i ^ 2] for i, x in enumerate(lanes)]
+    full = [x + half[i ^ 1] for i, x in enumerate(half)]
+    prove("coupled sums: exact PSHUFD 0x4e/0xb1 horizontal reduction",
+          z.Implies(z.And(partial, 0 <= k, k <= batch//8),
+                    z.And(*(x < 2**31 for x in half),
+                          *(z.And(0 <= x, x < 2**31, x == sum(lanes)) for x in full))))
+
+
+def prove_byte_products():
+    # SUB; JLE compares signed endpoints before SHR discards the overflow
+    # flag. In particular, a negative end minus a positive start can wrap.
+    end, idx, seed = z.BitVecs("product_end product_index product_seed", 64)
+    span = end - idx
+    overflow = (end ^ idx) & (end ^ span) < 0
+    skip = z.Or(span == 0, (span < 0) != overflow)
+    prove("byte product: signed span entry", skip == (end <= idx))
+    prove("byte product: positive spans fit before logical shift",
+          z.Implies(z.And(idx >= 0, z.Not(skip)), span > 0))
+    for width, shift in ((8, 3), (16, 4)):
+        groups = z.LShR(span, shift)
+        cap = z.If(z.UGT(groups, 512), z.BitVecVal(512, 32), z.Extract(31, 0, groups))
+        prove(f"byte product: {width}-byte group count after 32-bit CMOVA",
+              z.And(z.ZeroExt(32, cap) == z.If(z.UGT(groups, 512), 512, groups),
+                    (groups == 0) == z.ULT(span, width)))
+        i, j, hi, length, lead, trail, off = z.Ints("prod_i prod_j prod_hi prod_len prod_lead prod_trail prod_off")
+        count = (hi - i) / width
+        batch = z.If(count > 512, 512, count)
+        valid = z.And(0 <= lead, lead <= i, 0 <= trail, i < hi, hi <= length - trail,
+                      length < LIMIT, 0 <= j, j < batch)
+        origin = i + width*j
+        guard = z.And(-lead <= off, off <= trail) if width == 8 else off == 0
+        prove(f"byte product: {width}-byte indexed load and induction update",
+              z.Implies(z.And(valid, guard),
+                        z.And(origin + off >= 0, origin + off + width <= length, origin + width <= hi,
+                              signed(origin + off + width - 1), signed(origin + width))))
+        new = i + width*batch
+        prove(f"byte product: {width}-byte block progress and exact scalar tail",
+              z.Implies(z.And(i >= 0, hi - i >= width, hi < LIMIT),
+                        z.And(i < new, new <= hi, z.Or(batch == 512, hi - new < width))))
+
+    # Every accepted source subtree has depth <= 8 and leaves <= 32767.
+    # A level either combines two children or doubles just one of them.
+    x, y, bound = z.Ints("prod_x prod_y prod_bound")
+    prove("byte product: checked source expression intermediates",
+          z.Implies(z.And(0 <= bound, bound <= 32767 * 128, z.Abs(x) <= bound, z.Abs(y) <= bound),
+                    z.And(*(z.And(z.Abs(v) <= 2*bound, signed(v)) for v in (x+y, x-y, x*2)))))
+    lo, hi = z.BitVecs("prod_low_byte prod_high_byte", 8)
+    pair = z.Concat(hi, lo)
+    prove("byte product: unsigned expansion and low/high extraction",
+          z.And(pair & 255 == z.ZeroExt(8, lo), z.LShR(pair, 8) == z.ZeroExt(8, hi)))
+    a, b, c, bias, other = z.Ints("prod_a prod_b prod_c prod_bias prod_other")
+    byte = z.And(0 <= a, a <= 255, 0 <= b, b <= 255, 0 <= c, c <= 255)
+    w = z.IntVector("prod_weight", 3)
+    weights = z.And(*(z.Abs(k) <= 2 for k in w))
+    lower = bias + sum(z.If(k < 0, k*255, 0) for k in w)
+    upper = bias + sum(z.If(k > 0, k*255, 0) for k in w)
+    sums = (a*w[0], a*w[0]+b*w[1], a*w[0]+b*w[1]+c*w[2])
+    prove("byte product: word arithmetic and endpoint certificate",
+          z.Implies(z.And(byte, weights, -512 <= lower, upper <= 512),
+                    z.And(*(z.Abs(s) <= 1530 for s in sums), z.Abs(sums[-1]+bias) <= 512)))
+    prove("byte product: reversing a pair also reverses its biases", z.simplify(
+          z.And((b-a+bias)**2 == (a-b-bias)**2, (b+bias)*(a+other) == (a+other)*(b+bias)), som=True))
+    term = 512**2
+    prove("byte product: signed word multiplication",
+          z.Implies(z.And(z.Abs(x) <= 512, z.Abs(y) <= 512), z.Abs(x*y) <= term))
+    k, total, part = z.Ints("prod_k prod_total prod_part")
+    prove("byte product: PMADDWD and PADDD lane induction",
+          z.Implies(z.And(0 <= k, k < 512, z.Abs(total) <= 2*k*term, z.Abs(x) <= term, z.Abs(y) <= term),
+                    z.And(z.Abs(x+y) <= 2*term, z.Abs(total+x+y) <= 2*(k+1)*term,
+                          z.Abs(total+x+y) <= 2**28)))
+    lanes = z.IntVector("prod_lane", 4)
+    # PSHUFD 0x4e exchanges halves; 0xb1 exchanges adjacent dwords.
+    half = [v + lanes[i ^ 2] for i, v in enumerate(lanes)]
+    full = [v + half[i ^ 1] for i, v in enumerate(half)]
+    prove("byte product: exact 32-bit horizontal sums",
+          z.Implies(z.And(*(z.Abs(v) <= 2**28 for v in lanes)),
+                    z.And(*(z.Abs(v) <= 2**29 for v in half),
+                          *(z.And(v == sum(lanes), z.Abs(v) <= 2**30) for v in full))))
+    prove("byte product: seed doubling overflow guard",
+          ((seed + seed < 0) == (seed < 0)) == z.And(seed >= -(2**62), seed < 2**62))
+    prove("byte product: every checked accumulator prefix including mixed signs",
+          z.Implies(z.And(-(2**62) <= x, x < 2**62, 0 <= k, k < 4096,
+                          z.Abs(part) <= k*term, z.Abs(y) <= term),
+                    z.And(z.Abs(part+y) <= (k+1)*term, signed(x+part+y))))
+
+
+def prove_masked_edges():
     # NEG edx; AND edx, 15 selects a 16-byte window in 16 ones and
-    # 15 zeros. The first MOVDQU precedes the pointer adjustment.
-    n, j, lane = z.Ints("scan_length block lane")
-    valid = z.And(16 <= n, n < 2**63)
+    # 16 zeros. The first MOVDQU precedes the pointer adjustment.
+    n, j, lane, length, end = z.Ints("scan_length block lane receiver_length scan_end")
+    valid = z.And(0 < n, n <= length, 16 <= length, length < 2**63)
     overlap = (-n) % 16
     head = 16 - overlap
     prove("masked head: first load, weights, and active prefix",
           z.Implies(z.And(valid, 0 <= lane, lane < 16),
-                    z.And(lane < n, 0 <= overlap + lane, overlap + lane < 31,
+                    z.And(lane < length, 0 <= overlap + lane, overlap + lane < 31,
                           (overlap + lane < 16) == (lane < head))))
     # JA after SUB 16 enters block j >= 1 exactly when 16*j < n.
     start = 16 * j - overlap
@@ -1671,6 +2088,108 @@ def prove_masked_head():
     size = z.BitVec("scan_size", 64)
     prove("masked head: truncating negation retains low bits",
           z.ZeroExt(32, -z.Extract(31, 0, size) & 15) == (-size & 15))
+    # The suffix loads the last 16 bytes before end and complements the
+    # weights. Full blocks begin at the original start of the interval.
+    tail = (n - 1) % 16 + 1
+    pos = end - 16 + lane
+    valid_tail = z.And(valid, n <= end, 16 <= end, end <= length)
+    prove("masked tail: in-bounds data and weight loads, exact active suffix",
+          z.Implies(z.And(valid_tail, 0 <= lane, lane < 16),
+                    z.And(0 <= pos, pos < length, 0 <= tail + lane, tail + lane < 32,
+                          (tail + lane >= 16) == (pos >= end - tail))))
+    prove("masked tail: remaining full blocks end immediately before the suffix",
+          z.Implies(z.And(valid_tail, 0 <= j, 16*j < n, n <= 16*(j+1)),
+                    z.And(end - n >= 0, end - n + 16*j == end - tail)))
+    # An equality search cannot miss a vector containing the pivot. On a
+    # miss, clamping to the last full vector strictly advances the index.
+    idx, pivot = z.Ints("self_index self_pivot")
+    new = z.If(idx + 16 > length - 16, length - 16, idx + 16)
+    miss = z.And(0 <= idx, idx + 16 <= pivot, pivot < length, length < 2**63)
+    prove("self-match: next vector progresses, covers all untested lanes and fits",
+          z.Implies(miss, z.And(idx < new, new <= idx + 16, new + 16 <= length,
+                                 z.Implies(new == length - 16, pivot < new + 16))))
+
+
+def prove_packed_tables():
+    value, index, length = z.BitVecs("cell_value cell_index cell_length", 64)
+    prove("two-byte cells: unsigned store and load preserve the Int", z.Implies(
+        z.And(value >= 0, value <= 65535), z.ZeroExt(48, z.Extract(15, 0, value)) == value))
+    valid = z.And(16 <= length, length <= 65536)
+    prove("two-byte cells: unsigned bounds reject every negative and oversized index", z.Implies(
+        valid, z.ULT(index, length) == z.And(0 <= index, index < length)))
+    prove("two-byte cells: checked and displaced predecessor addresses agree", z.Implies(
+        z.And(valid, 1 <= index, index <= length),
+        z.And(z.ULT(index - 1, length), (index - 1) * 2 == index * 2 - 2,
+              z.ULT(index * 2 - 1, length * 2))))
+    size = (length * 2 + 7) & ~7
+    prove("two-byte cells: STOSQ count covers exactly the rounded slot", z.Implies(
+        valid, z.And(2*length <= size, size < 2*length + 8, size <= 131072,
+                     z.LShR(size, 3)*8 == size)))
+
+    n, i, j, cap = z.Ints("row_bytes row_outer row_column row_capacity")
+    h, w = n / 2, n - n / 2
+    # A completed identity fill has stored 0..w, even when n == 0.
+    prove("two-byte cells: nonempty fill and covered prefix", z.Implies(
+        z.And(0 <= n, n < LIMIT, 16 <= cap, cap <= 65536),
+        z.And(0 <= h, h <= w, w + 1 < LIMIT, (w >= cap) == (w + 1 > cap),
+              z.Implies(z.And(w < cap, 1 <= j, j <= w),
+                        z.And(0 <= j - 1, j - 1 < w, j < cap)))))
+    entered = z.And(0 <= n, n < LIMIT, 1 <= i, i <= h, 1 <= j, j <= w,
+                    w < cap, cap <= 65536)
+    prove("minimum row: full block stays in both partitions and in the table", z.Implies(
+        z.And(entered, j <= w - 7),
+        z.And(0 <= i - 1, i - 1 < h, h <= h + j - 1, h + j + 7 <= n,
+              2*j + 15 < cap*2, j + 8 <= w + 1, j + 8 < LIMIT)))
+    prove("minimum row: exact block count and scalar remainder", z.Implies(
+        entered, z.And(1 + (w / 8)*8 <= w + 1, 1 + (w / 8)*8 > w - 7,
+                       0 <= w - (w / 8)*8, w - (w / 8)*8 < 8)))
+
+    def smaller(a, b):
+        return z.If(a < b, a, b)
+
+    # PCMPEQW adds -1 for equality. With k=0..7, shift the base by
+    # -(16384+k) and the cost of traversing one cell becomes zero.
+    diagonal, old, left, k = z.Ints("row_diag row_old row_left row_k")
+    equal = z.Bool("row_equal")
+    bounded = z.And(0 <= diagonal, diagonal < 16384, 0 <= old, old < 16384,
+                    0 <= left, left < 16384, 0 <= k, k < 8)
+    cost = diagonal - z.If(equal, 1, 0)
+    biased = smaller(cost, old) - 16384 - k
+    cell = smaller(left + 1, smaller(old + 1, diagonal + z.If(equal, 0, 1)))
+    prove("minimum row: signed-word bias and zero-fill identity", z.Implies(
+        bounded, z.And(-1 <= cost, cost <= 16383, -32768 <= biased, biased < 0,
+                       smaller(biased, 0) == biased, 0 <= cell, cell <= 16384,
+                       smaller(biased, left - 16384 - k) + 16385 + k == cell)))
+
+    # Model all three PSLLDQ / PMINSW stages, using independent cells.
+    # Each lane must agree with the scalar recurrence including left carry.
+    cells = [z.Int(f"row_old_{i}") for i in range(8)]
+    same = [z.Bool(f"row_match_{i}") for i in range(8)]
+    diag = [diagonal, *cells[:-1]]
+    window = [smaller(x, d - z.If(eq, 1, 0)) - 16384 - i
+              for i, (x, d, eq) in enumerate(zip(cells, diag, same))]
+    for step in (1, 2, 4):
+        window = [smaller(x, window[i-step] if i >= step else 0) for i, x in enumerate(window)]
+    prefix = [smaller(x, left - 16384) for x in window]
+    actual = [x + 16385 + i for i, x in enumerate(prefix)]
+    ranges = z.And(*(z.And(0 <= x, x <= 16383) for x in [left, diagonal, *cells]))
+    previous = left
+    for i, (x, d, eq) in enumerate(zip(cells, diag, same)):
+        previous = smaller(previous + 1, smaller(x + 1, d + z.If(eq, 0, 1)))
+        prove(f"minimum row: scalar equivalence at lane {i}", z.Implies(
+            ranges, z.And(actual[i] == previous, -32768 <= prefix[i], prefix[i] < 0,
+                          0 <= actual[i], actual[i] <= 16384)))
+    prove("minimum row: last word advances biased carry exactly", z.Implies(
+        ranges, z.And(prefix[7] + 8 == actual[7] - 16384,
+                      -16384 <= prefix[7] + 8, prefix[7] + 8 <= 0)))
+    block = z.BitVec("row_block", 128)
+    initial = z.BitVec("row_initial_diagonal", 32)
+    moved = (block << 16) | z.ZeroExt(96, initial)
+    prove("minimum row: MOVD seed, predecessor shift and next diagonal", z.Implies(
+        z.ULE(initial, 16383),
+        z.And(z.Extract(15, 0, moved) == z.Extract(15, 0, initial),
+              z.Extract(127, 16, moved) == z.Extract(111, 0, block),
+              z.Extract(31, 0, z.LShR(block, 112)) == z.ZeroExt(16, z.Extract(127, 112, block)))))
 
 
 def prove_masked_max():
@@ -1680,8 +2199,16 @@ def prove_masked_max():
           z.Implies(z.And(valid, index < end - 7),
                     z.And(index + 7 < length, (index + 7) * 8 + 7 < table * 8,
                           index + 8 <= end, index + 8 < LIMIT)))
-    prove("masked maximum: scalar remainder",
-          z.Implies(z.And(valid, index >= end - 7), z.And(0 <= end - index, end - index < 8)))
+    # After at least one full vector, the last step can land exactly on end.
+    after = z.And(0 <= index, end - 7 <= index, index <= end, end <= table,
+                  table <= 65536, end <= length)
+    half = index <= (end - 7) + 3
+    prove("masked maximum: half block's two table loads and four-byte read fit",
+          z.Implies(z.And(after, half), z.And(index + 3 < length,
+                    (index + 3) * 8 + 7 < table * 8, index + 4 <= end, index + 4 < LIMIT)))
+    tail = end - z.If(half, index + 4, index)
+    prove("masked maximum: scalar remainder after the half block",
+          z.Implies(after, z.And(0 <= tail, tail < 4)))
     seed, value = z.BitVecs("seed value", 64)
     x, pivot = z.BitVecs("x pivot", 8)
     previous = z.BitVec("previous", 16)
@@ -1706,11 +2233,17 @@ def prove_masked_max():
         prove(f"masked maximum: comparison {less}, increment {increment}",
               z.Implies(valid, z.And(candidate >= 0, decode(merged) == expected)))
     words = [z.BitVec(f"lane_{i}", 16) for i in range(8)]
+    packed = z.BitVec("half_block_before_shift", 128)
+    shifted = packed << 64
+    prove("masked maximum: PSLLDQ discards all four padding results",
+          z.And(z.Extract(127, 64, shifted) == z.Extract(63, 0, packed),
+                z.Extract(63, 0, shifted) == 0))
     row = words
     for step in (4, 2, 1):
         # PSHUFD 0x4e and 0xb1 exchange halves and adjacent dwords;
-        # PSRLDQ 2 presents the second word to the low lane.
-        row = [z.If(row[i] > row[i ^ step], row[i], row[i ^ step]) for i in range(8)]
+        # PSHUFLW 0xb1 exchanges adjacent words in the low half only.
+        row = [row[i] if step == 1 and i >= 4 else
+               z.If(row[i] > row[i ^ step], row[i], row[i ^ step]) for i in range(8)]
     prove("masked maximum: low lane is the maximum of all eight",
           z.And(*(row[0] >= x for x in words), z.Or(*(row[0] == x for x in words))))
 
@@ -1827,17 +2360,27 @@ def main():
     prove("multiplication recovery", z.Implies(wrapped,
           (z.Abs(w - p) < z.Abs(y)) == signed(p)))
 
+    prove_index_difference()
+    prove_register_updates()
+    prove_product_offsets()
     prove_division(args.compiler.resolve())
     prove_remainder_tests(args.compiler.resolve())
 
     guard_backends()
     prove_magnitude(args.compiler.resolve())
+    prove_modular_products()
+    prove_modular_pairs()
     prove_stride_residues()
     prove_split_modulus()
     prove_parallel_chunks()
     prove_product_search()
     prove_decimal_packing()
-    prove_masked_head()
+    prove_ordered_bytes()
+    prove_byte_scans()
+    prove_byte_prefixes()
+    prove_byte_products()
+    prove_masked_edges()
+    prove_packed_tables()
     prove_masked_max()
     prove_carry_lanes(args.compiler.resolve())
     prove_stepped_loops(args.compiler.resolve())

@@ -372,6 +372,91 @@ fn main() unsafe io -> Unit {
 """
 
 
+# A cleanup's last operand must survive the rest of the function even
+# when the cleanup has more statements than the old 256-entry worklist.
+DEFER_WIDE_SRC = """module defer_wide
+use std.io (println)
+
+@inline(never) fn record(inout out: Int, x: Int) { out = x }
+@inline(never) fn save(inout out: Int, x: Int, y: Int) -> Int {
+  let wanted = x + 3
+  defer {
+""" + "    let _ = 0\n" * 256 + """    record(inout out, wanted)
+  }
+  let t = y + 73
+  let q = t * t
+  let z = q + y
+  z + x
+}
+fn main() io {
+  var v
+  let answer = save(inout v, 39, 2)
+  println("{answer} {v}")
+}
+"""
+
+# Bracket offsets can exceed the node count. They are source locations,
+# even when the deferred expression is an indexed read or write.
+DEFER_INDEX_SRC = """module defer_index
+use std.io (println)
+""" + "//" + "x" * 8192 + """
+struct Pair { first: Int, last: Int }
+@inline(never) fn save(inout out: Int, x: Int) {
+  var values = [x, 2, 3]
+  var pair = Pair(first: 0, last: 2)
+  defer { out = values[pair.first] }
+  defer { values[pair.first] += pair.last }
+  pair.first = 1
+  pair.last = x
+}
+fn main() io {
+  var v
+  save(inout v, 40)
+  println("{v}")
+}
+"""
+
+
+# A cleanup may call another function after the last ordinary statement
+# in a block. Keep both the receiver and the values live across the call.
+# The distinct operands (8, 7) make argument order observable.
+DEFER_CALL_SRC = """module defer_call
+use std.io (println)
+struct Pair { a: Int, b: Int }
+@inline(never) fn combine(left: Int, right: Int) -> Int { left * 10 + right }
+@inline(never) fn scale(x: F64, y: F64) -> F64 { x * 2.0 + y }
+impl Pair {
+  @inline(never) fn update(inout self, x: Int, y: F64) -> Int {
+    var n = 0
+    var f = 0.0
+    var seen = 0.0
+    if x > 0 {
+      var pair = Pair(a: x, b: 2)
+      defer { self.a = combine(left: self.b, right: pair.b) }
+      defer { seen = scale(y, 1.5) }
+      pair.b = x + 1
+      self.b += 2
+      n = x + 12
+      f = y + 2.5
+    }
+    assert f == 6.0 && seen == 8.5
+    n + self.a
+  }
+}
+fn main() io {
+  var p = Pair(a: 0, b: 6)
+  let answer = p.update(6, 3.5)
+  println("{answer} {p.a} {p.b}")
+}
+"""
+
+DEFER_CASES = (
+    ("defer_wide", DEFER_WIDE_SRC, "5666 42\n"),
+    ("defer_index", DEFER_INDEX_SRC, "42\n"),
+    ("defer_call", DEFER_CALL_SRC, "105 87 8\n"),
+)
+
+
 ARRAY_OPS_SRC = """module array_ops
 use std.io (println)
 use std.rt (heap_live_count, to_int, f64_to_int)
@@ -771,6 +856,7 @@ def check_functional(compiler, tmp, qemu):
         ("frame_payloads", FRAME_PAYLOADS_SRC, "frame_lifetime ok\n"),
         ("frame_copy", COPY_SRC, "17\n17\n18\n"),
         ("live_refs", LIVE_REFS_SRC, "frame_refs ok\n"),
+        *DEFER_CASES,
         ("array_ops", ARRAY_OPS_SRC, "array_ops ok\n"),
     ]
     modes = [

@@ -2231,6 +2231,67 @@ fn main() io {
                             result = run_cmd(([QEMU] if target == "aarch64" else []) + [output])
                     check(result.returncode == 0, f"{target} {description} ({mode})", result.stderr)
 
+        # A repeat always evaluates its operand once. This includes arrays
+        # without slots and nonempty arrays whose elements occupy no bytes.
+        repeats = make_pkg(td, "repeat_values", """module repeat_values.main
+const EARLY: Bool = comptime copies()
+@inline(never)
+fn bump(inout x: Int) -> Int { x++; x }
+fn copies() -> Bool {
+  var i = 0
+  let empty = [bump(inout i); 0]
+  if i != 1 || #empty != 0usize { return false }
+  let units = [if i == 1 { i++ } else { i += 5 }; 4]
+  if i != 2 || #units != 4usize { return false }
+  let rows: [[Int; 0]; 3] = [if i == 2 { i++; [] } else { [] }; 3]
+  if i != 3 || #rows != 3usize { return false }
+  var pair = ([1, 2], 3)
+  var a = [if i == 3 { i++; pair } else { ([5, 6], 7) }; 2]
+  pair.0[0] = 8
+  a[0].0[1] = 9
+  i == 4 && a[0].0 == [1, 9] && a[1].0 == [1, 2] && pair.0 == [8, 2]
+}
+@inline(never)
+fn exit(flag: Bool) -> Int {
+  let a = [if flag { return 7 } else { 4 }; 0]
+  if #a == 0usize { 2 } else { 0 }
+}
+fn main() {
+  let late = comptime copies()
+  assert EARLY && late && copies()
+  assert exit(true) == 7 && exit(false) == 2
+  assert comptime exit(true) == 7
+}
+""")
+        repeat_overflow = make_pkg(td, "repeat_overflow", """module repeat_overflow.main
+@inline(never)
+fn inc(inout x: Int) -> Int { x++; x }
+fn main() {
+  var x = Int.max
+  let empty = [inc(inout x); 0]
+  assert #empty == 0usize
+}
+""")
+        for target in ("x86_64", "aarch64", "wasm32"):
+            for mode in ("--no-opt", "--release"):
+                for source, trap in ((repeats, False), (repeat_overflow, True)):
+                    output = os.path.join(td, "repeat-" + target)
+                    result = build(compiler, source, output, ["--target", target, mode, "--verify-codegen"])
+                    built = result.returncode == 0
+                    if built:
+                        if target == "wasm32":
+                            result = run_wasm_wasi(output)
+                        else:
+                            result = run_cmd(([QEMU] if target == "aarch64" else []) + [output])
+                    if trap:
+                        trapped = (result.returncode != 0 and "unreachable" in result.stderr
+                                   if target == "wasm32" else
+                                   result.returncode == 101 and "integer overflow" in result.stderr)
+                        check(built and trapped, f"{target} empty repeat keeps checked overflow ({mode})", result.stderr)
+                    else:
+                        check(built and result.returncode == 0,
+                              f"{target} repeat side effects, exits and independent copies ({mode})", result.stderr)
+
         hello = os.path.join(ROOT, "examples", "hello")
         output = os.path.join(td, "running")
         cache = os.path.join(td, "publish-cache")
@@ -4468,6 +4529,87 @@ fn looped() Next -> Int {
   for _ in 0..2 { n += perform Next.next() }
   n
 }
+fn mark(inout x: Int, digit: Int, v: Int) -> Int { x = x*10 + digit; v }
+fn saved_bounds() Next -> Int {
+  var n,x
+  for i in mark(inout x,1,0)..mark(inout x,2,5) by (perform Next.next()) { n+=i }
+  n+100*x
+}
+fn all_bounds() Next -> Int {
+  var n
+  for i in (perform Next.next())..(perform Next.next())+3 by (perform Next.next()) { n+=i }
+  n
+}
+fn owned_stride(hi: Int) Next -> Int {
+  var n
+  for i in 1..hi by if hi>2 {
+    let text = "t"+"wo"
+    let step = perform Next.next()
+    step+to_int(text.len())-3
+  } else {1} { n+=i }
+  n
+}
+fn count_and_body() Next -> Int {
+  var n
+  for i in 5 by (perform Next.next()) { n+=i; n+=perform Next.next() }
+  n
+}
+fn literal_stride() Next -> Int {
+  var n
+  for i in 0..5 by 2 { n+=i; n+=perform Next.next() }
+  n
+}
+fn condition_jump() Next -> Int {
+  var n
+  for i in 2 {
+    while if (perform Next.next())==1 {continue} else {false} { n+=20 }
+    n++
+  }
+  n
+}
+fn stride_jump() Next -> Int {
+  var n
+  let v = loop {
+    for i in 5 by if (perform Next.next())==1 {break 77} else {2} { n+=i }
+    break 9
+  }
+  n+v
+}
+fn unit_break() Next -> Int {
+  var n
+  loop { break if (perform Next.next())==1 { break if true {n+=7} } else {n+=3} }
+  n
+}
+fn owned_break() Next -> Int {
+  let v = loop {
+    break if (perform Next.next())==1 { break Result.ok("ok"+"!") } else { Result.err(7) }
+  }
+  if let x = v { to_int(x.len()) } else { 11 }
+}
+fn check_headers() {
+  // Each replay must pick up after the completed operands, including
+  // their side effects, retained values and constant stride slots.
+  let once = handle { saved_bounds() } with Next { fn next(resume) { resume(2)+0 } }
+  assert once == 1206
+  let saved = handle { saved_bounds() } with Next multishot { fn next(resume) { resume(1)+resume(2) } }
+  assert saved == 2416
+  let bounds = handle { all_bounds() } with Next multishot { fn next(resume) { resume(1)+resume(2) } }
+  assert bounds == 46
+  let owned = handle { owned_stride(5) } with Next multishot { fn next(resume) { resume(1)+resume(2) } }
+  assert owned == 14
+  let count = handle { count_and_body() } with Next multishot { fn next(resume) { resume(1)+resume(2) } }
+  assert count == 644
+  let stride = handle { literal_stride() } with Next multishot { fn next(resume) { resume(1)+resume(2) } }
+  assert stride == 84
+  let cond = handle { condition_jump() } with Next multishot { fn next(resume) { resume(1)+resume(2) } }
+  assert cond == 4
+  let jump = handle { stride_jump() } with Next multishot { fn next(resume) { resume(1)+resume(2) } }
+  assert jump == 92
+  let unit = handle { unit_break() } with Next multishot { fn next(resume) { resume(1)+resume(2) } }
+  assert unit == 10
+  let result = handle { owned_break() } with Next multishot { fn next(resume) { resume(1)+resume(2) } }
+  assert result == 14
+}
 fn looped_list() Next -> Int {
   var xs: List[String] = List.empty()
   xs.push("a" + "1")
@@ -4521,6 +4663,7 @@ fn fails_try() Next fails String -> Int {
   a + b
 }
 fn run() io {
+  check_headers()
   let r0 = handle { looped() + 5 } with Next multishot { fn next(resume) { resume(1) + resume(2) } }
   assert r0 == 32
   let r1 = handle { looped_list() } with Next multishot { fn next(resume) { resume(1) + resume(2) } }
@@ -4544,13 +4687,13 @@ fn main() io {
         nat_loop = os.path.join(td, "looped_sites_nat")
         bn = build(compiler, loop_pkg, nat_loop, [])
         rn = run_cmd([nat_loop]) if bn.returncode == 0 else bn
-        for mode in ([], ["--release"]):
+        for mode in ([], ["--release"], ["--no-opt"]):
             dest = os.path.join(td, "looped_sites.wasm")
             r = build(compiler, loop_pkg, dest, ["--target", "wasm32", *mode])
             rw = run_wasm_wasi(dest) if r.returncode == 0 else r
             check(bn.returncode == 0 and r.returncode == 0 and rn.returncode == 0 and rw.returncode == 0 and rn.stdout == rw.stdout,
                   f"Wasm multishot continuations across for/while/loop/match/fails/?/else match native with 0 leaks {mode}",
-                  f"bn={bn.stderr} bw={r.stderr} nat={rn.stdout!r} wasm={rw.stdout!r} {rw.stderr}")
+                  f"bn={bn.stderr} bw={r.stderr} nat={rn.stdout!r} {rn.stderr} wasm={rw.stdout!r} {rw.stderr}")
 
         simd_pkg = make_pkg(td, "wasm_simd128", """module wasm_simd128.main
 use std.io (println)

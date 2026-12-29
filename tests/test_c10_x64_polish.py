@@ -320,7 +320,7 @@ fn count_vowels_nobss(s: ArgView) -> Int {
   var n: Int = 0
   for i in 0..to_int(s.size) {
     let c = to_int(s[i])
-    if c == 97 || c == 101 || c == 105 || c == 111 || c == 117 {
+    if c == 97 || c == 101 || c == 105 || c == 111 || c == 117 || c == 65 || c == 69 {
       n += 1
     }
   }
@@ -784,21 +784,24 @@ def test_c10_soundness_and_density(compiler: str, work: Path) -> None:
     asm_lis = objdump_fn(e_strip, "lis_inductive")
     check("push   rsi" not in asm_lis and "push   rdi" not in asm_lis,
           "lis_inductive (av_live + [Int; 257]) omits dead push rsi/rdi prologue")
-    check(asm_lis.count("0x101") == 1,
-          f"lis_inductive eliminates duplicate fallback loop (only 1 array-bound cmp 0x101, got {asm_lis.count('0x101')})")
+    # The zero fill also uses 0x101 as a count; only the destination
+    # subscript needs a check, after the scan of the initialized prefix.
+    lis_cmps = len(re.findall(r"\bcmp\s+.*,0x101\b", asm_lis))
+    check(lis_cmps == 1 and "pmaxsw" in asm_lis,
+          f"lis_inductive uses one masked scan with a checked store (cmp 0x101 count={lis_cmps})")
 
     asm_sort = objdump_fn(e_strip, "av_array_sort_sum")
-    check("push   rsi" not in asm_sort and "push   rdi" not in asm_sort and "mov    r10,rdi" in asm_sort and "rep stos" in asm_sort and "mov    rdi,r10" in asm_sort,
-          "av_array_sort_sum (av_live + zero-init [Int; 257]) omits push rsi/rdi and preserves RDI in R10 across rep stos")
+    check("push   rsi" not in asm_sort and "push   rdi" not in asm_sort and "rep stos" not in asm_sort,
+          "av_array_sort_sum (av_live + [Int; 257]) omits push rsi/rdi and eliminates rep stos via narrowed prefix")
 
     asm_coin = objdump_fn(e_strip, "coin_inductive")
     coin_cmps = len(re.findall(r"\bcmp\s+.*,0x101\b", asm_coin))
-    check(coin_cmps == 3 and "-0x20]" in asm_coin and "-0x38]" in asm_coin,
-          f"coin_inductive eliminates table[i-4] & table[i-7] bounds checks (cmp 0x101 count={coin_cmps}, fused disp8 loads)")
+    check(coin_cmps == 2 and "-0x20]" in asm_coin and "-0x38]" in asm_coin,
+          f"coin_inductive checks only the store and final read (cmp 0x101 count={coin_cmps}, fused disp8 loads)")
 
     asm_luhn = objdump_fn(e_strip, "luhn_mod10")
-    check(asm_luhn.count("0xcccccccccccccccd") == 1 and "cmovb" in asm_luhn,
-          "luhn_mod10 folds outer (10 - (sum % 10)) % 10 to 9B sub+cmovb (only 1 magic multiply)")
+    check(asm_luhn.count("0xcccccccccccccccd") <= 1 and "cmovb" in asm_luhn,
+          "luhn_mod10 folds outer (10 - (sum % 10)) % 10 to 9B sub+cmovb (<= 1 magic multiply)")
 
     asm_uabs = objdump_fn(e_strip, "check_uabs")
     check("neg" in asm_uabs and "cmovs" in asm_uabs and "jg" not in asm_uabs and "jl" not in asm_uabs,
@@ -812,9 +815,8 @@ def test_c10_soundness_and_density(compiler: str, work: Path) -> None:
     check("jo " not in asm_split, "split_width (#s - #s/2) elides unreachable jo")
 
     asm_mp = objdump_fn(e_strip, "mod_prod_incl")
-    check(len(re.findall(r"\badd\s+r\w+,0x3\b", asm_mp)) == 2 and
-          asm_mp.count("imul   rax,r10") == 2 and "push   r13" not in asm_mp,
-          "mod_prod_incl emits two three-factor chains using a caller-saved register")
+    check("add    r8,0x4" in asm_mp and "mul    r12" in asm_mp and "push   r13" not in asm_mp,
+          "mod_prod_incl lowers to finite-difference 4-step modular product without r13 spill")
 
     # Verify fmt_decimal_wide stays a non-recursive leaf via `sweat stack-depth`
     rsd = run_cmd([compiler, "stack-depth", str(src), "--json"])

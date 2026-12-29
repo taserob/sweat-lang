@@ -1,6 +1,6 @@
 # Compile-time programming
 
-Use the Sweat 1.1 SDK or build the compiler from source with
+Use the Sweat SDK or build the compiler from source with
 `make bootstrap` and use `./build/sweat-stage2` to try the examples.
 
 ## Check a native layout
@@ -40,6 +40,14 @@ the same padding, packing and generic substitutions as a direct field load.
 `@field_type` supplies a type in an annotation, type alias or another
 reflection query. Both require a visible field on a struct.
 
+`@layout_hash(T)` includes the offsets and types of tuple elements, including
+tuples nested in structs. When upgrading to 1.2.9, rebuild both sides of a hot
+reload interface that uses these layouts. A layout hash or exported hot reload
+signature can visit up to 2,000,000 type nodes and name bytes in total. Each
+visit counts, including repeated uses of an alias. In a `comptime` expression
+this work counts toward the expression's step limit. Exceeding the limit
+reports `E1302`.
+
 `@type_of(expr)` checks a local expression without executing it or consuming
 its value. It works in local type annotations and reflection operands. In a
 function signature, use a preceding parameter name, as in
@@ -47,6 +55,55 @@ function signature, use a preceding parameter name, as in
 For a `ref` or `inout` parameter the result is its declared value type.
 You can also use `@len_of(@type_of(xs))` in a return type, local array
 annotation or repeat count. The query produces no runtime value.
+
+## Size a boxed payload from its enclosing type
+
+Here the payload stores one byte for each byte in `Envelope`. The box
+occupies eight bytes. The tag and trailing padding bring the envelope to
+16 bytes, so the payload contains 16 elements.
+
+```sweat
+module envelope
+@forbid(unsafe)
+
+struct Payload { bytes: [U8; @size_of(Envelope)] }
+struct Envelope { payload: Box[Payload], tag: U8 }
+
+fn main() {
+  let p = Payload(bytes: [7u8; 16])
+  let e = Envelope(payload: Box.new(p), tag: 4)
+  assert @size_of(Envelope) == 16 && @size_of(Payload) == 16
+  assert @field_offset(Envelope, "tag") == 8
+  assert e.tag == 4 && e.payload.bytes[15] == 7
+}
+```
+
+The compiler can calculate the space occupied by `Box[Payload]` before
+it knows the array length. The same rule applies to other fixed-size
+handles and to callbacks. All payloads must still be valid types. A list
+of resources keeps its move rules even if its element type is resolved
+later. Array lengths in a generic declaration use that declaration's
+names and the current specialization's arguments. A field selector in a
+length keeps its binding across nested `comptime for` loops. When a
+generic method returns an array, its signature uses the method's names.
+An array passed to the method keeps the names and inferred operand types
+from the call site, even if the method first needs its length.
+
+For a type function, `@size_of(T) == 8 || T == U8` can select a branch
+as soon as the compiler knows that `T` is a box. If the size test fails,
+the comparison needs the exact type, including any computed array lengths.
+For example, `U8` and `Bool` have the same size but compare unequal. A
+comparison that needs the size of the very layout it selects creates a
+cycle (`E0601`).
+
+Storing `Payload` directly in `Envelope` would make the size depend on
+itself. The compiler reports `E0601` for that cycle. A layout hash also
+requires the complete layout. If a recursive generic keeps producing
+distinct types, check whether each step adds a wrapper to its argument.
+One layout request can visit 128 nested unresolved nominal layouts,
+create 65,536 new generic applications during resolution and use
+2,000,000 measurement steps. Repeated uses of a completed specialization
+share its layout.
 
 ## Derive storage from a fixed array (1.1.7)
 
@@ -78,6 +135,87 @@ Keep `@element_type` out of generic `impl` patterns. Array lengths in
 these patterns must be independent of the type parameters, including
 through aliases.
 For a ready-to-use container, see [FixedStack](COLLECTIONS.md#store-a-bounded-stack-inline).
+
+## Use a function's result type without calling it
+
+This table needs one flag per input byte plus a final sentinel. The compiler
+can read `flags`' return type from its signature. It substitutes the caller's
+array type for `T` and uses the length of `xs` to compute the result length.
+
+```sweat
+module flags_table
+@forbid(unsafe)
+
+type Table = [U8; COUNT]
+const COUNT: Int = comptime {
+  let bytes = [1u8, 2u8, 3u8]
+  @len_of(@type_of(flags(bytes)))
+}
+
+fn flags[T](ref xs: T) -> [Bool; @len_of(@type_of(xs)) + 1] {
+  [false; @len_of(@type_of(xs)) + 1]
+}
+
+fn main() {
+  assert @len_of(Table) == 4
+}
+```
+
+`@type_of` leaves `bytes` available for later use. The signature sees
+the names in the module that declares `flags`. To inspect an element,
+use `@element_type(A)` or `@type_of(xs[0])`. The second form does no
+indexing at runtime. A query for the length of `Table` inside the
+definition of `COUNT` would create a circular dependency (`E0404`).
+
+## Choose the width before arithmetic
+
+An annotation on an array supplies a type to all its elements. Without
+one, earlier elements give unsuffixed expressions their arithmetic width.
+The compiler can widen a result for storage after the operation.
+
+```sweat
+module widths
+
+fn main() {
+  let inferred = comptime { [1u8, 128 << 1, 3u16] }
+  let typed = comptime {
+    let row: [U16; 3] = [1u8, 128 << 1, 3u16]
+    row
+  }
+  assert inferred[1] == 0
+  assert typed[1] == 256
+}
+```
+
+In the first array the shift discards the high bit of a `U8`. In the
+second it operates on a `U16`. To choose a width for a single operation,
+suffix the operand, as in `128u16 << 1`. Checked operations such as
+`255u8 + 1` still report overflow even if the result would fit a wider
+destination.
+
+The compiler follows type aliases and field declarations to determine
+these widths, even when the expression that supplies the type is in an
+unselected arm. If a single inference pass exceeds 2,000,000 steps, the
+compiler reports `E1302`. You can give the result an explicit type to
+avoid inferring it from a large set of alternatives.
+
+The first `return` that produces a value in a `comptime` block supplies
+context to later result expressions. For example, both arrays below have
+type `[U16; 3]`. In `before`, the earlier arm already computed the shift
+as a `U8`. In `after`, the return type is known when the compiler reaches
+the array, so the shift uses `U16`.
+
+```sweat
+module return_widths
+
+fn row() -> [U16; 3] { [1, 2, 3] }
+
+fn main() {
+  let before = comptime { if true { [1u8, 128 << 1, 3u16] } else { return row() } }
+  let after = comptime { if false { return row() } else { [1u8, 128 << 1, 3u16] } }
+  assert before[1] == 0 && after[1] == 256
+}
+```
 
 ## Pass and return types
 

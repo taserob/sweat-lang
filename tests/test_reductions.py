@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from test_backends import run_wasm_wasi
-from test_short_functions import expect_reject, run
+from test_short_functions import diagnostics, expect_reject, run
 
 
 PROGRAM = """@forbid(unsafe)
@@ -752,6 +752,224 @@ fn main() io {
 """
 
 
+SHORT_BODIES = """@forbid(unsafe)
+module short_bodies
+use std.io (println)
+
+even n = var max if 2 divides n max=n max
+odd n = var min if 2 divides n min=1 else min=n min
+both(a: Bool, b: Bool) = var min if a and b min=2 min
+either(a: Bool, b: Bool) = var max if a or b max=3 max
+conjunction(c: Bool) = var min if c and [true][0] min=6 min
+alternative(c: Bool) = var max if c or [false][0] max=7 max
+indexed(c: Bool) = var and[2],or[2],to[2] if c and[0]=2 if c or[0]=3 if c to[0]=4 and[0]+or[0]+to[0]
+endpoint n = var max for i=1 to [n][0] max=i max
+inside n = var min if n in 1 to [4][0] min=n min
+last n = var max for i=1 to n max=i max
+contains n = var min if n in 0 to n min=9 min
+neg(c: Bool) = var max if not c max = 4 max
+named(not: Bool) = var v if not v max=5 v
+parameter min= min + 1
+result_name n -> max = 1: for i=n: max+=i
+result_context n -> scope: Int = 1: for i=n: scope+=i
+locals n = var a var scope, dyn[2], effect dyn[0]=n a+scope+dyn[0]+effect
+assign n = var by for i=n by=i by
+update n = var by for i=0..n by+=i by
+highest n = var by while i=0..n by max=i by
+inc n = var by for i=n by++ by
+dec n = var by while i=0, i<n by-- by+1
+test_dec n = var by for i=n by-- n==0?9:by<0?by:0
+twice n = var by for i=0..n by-- by-- if n>1 by++ by
+after n = var by q:=2 for i=n by-- by,q=q,by by-q
+choice n = var by for i=n by-- if n>0 {by} else {1}
+branches n = var by while i=0..n by-- if n>0 {by++} else {by--} by+=n by
+stores n = var by for i=n by-- if n>0 {by+=n+1} else {by=7} by+=n by
+several n = var by for i=n by-- if n>0 {by+=n.abs(); by+=n as Int} else {by=1} by+=1 by
+switch n = var by for i=n by-- match n {4 {by+=sum j=n {j}} _ {by+=[2][0]}} by+=n by
+swap n = var by q:=7 for i=n by-- if n>0 {by,q=q,by} else {by-=1} by+=q by
+inner n = var by for i=n by-- if n>0 {while by<1 {by++}} else {by-=1} by+=n by
+digits n = var by for i=n by-- if n>0 {by+=sum bits of n} else {by+=comptime 1} by+=n by
+divisions n = var by for i=n by-- if n>0 {by+=steps divisions(2) of n} else {return 7} by+=n by
+exit_if n = var by for i=n by-- if n>0 {return by} else {by+=1} by+=n by
+exit_match n = var by for i=n by-- match n {4 {by+=1} -2 {return 2} _ {return n}} by+=n by
+exit_inner n = var by for i=n by-- if n>0 {if n>1 {by+=2} else {return by}} else {return 3} by+=n by
+exit_arms n = var by for i=n by-- if n>0 {match n {4 {by+=1} _ {return by}}} else {return 3} by+=n by
+predicate n = var by for i=n by-- if if n>0 {true} else {false} {by+=1} else {return 7} by+=n by
+fn tap(inout hits: Int) -> Int { hits++; 0 }
+once n = var by[1],hits for i=n by[tap(inout hits)]-- hits*10+by[0]
+reduce n = var by while i=0..n by-- sum j=n:j+by
+added n = var by for i=n by-- by+if true {1} else {2}
+step_count n = var by for i=n by-- steps j while j<n {by++}
+project n = x:=(n,0) x.0-- x.0
+consecutive n = x:=(n,0) x.0-- x.0+=2 x.0
+grouped n = x:=(n,0); ((x).0)-- x.0
+element n = x:=[(n,0)]; (x)[0].0-- x[0].0
+plain n = x:=n; (x)-- x
+glued n = x:=(n,0) x.0--x.0
+split n = x:=(n,0) x.0- -x.0
+arithmetic n = (n+1)-- n
+separated n = x:=n x--; (x)
+arm n -> v = n:if n>0: v++ else: v--
+cell n = var by[1] for i=n by[0]=i by[0]
+pair n = var by v:=1 for i=n by,v=v,by+v by
+stride n = var v for i=8 by --n v+=i v
+spaced n = var v for i=8 by -- n {v+=i} v
+subtract n = var v for i=8 by -- n--1 v+=i v
+reduced n = var v for i=n by -- sum j=2 {j+1} v+=i v
+conditional n = var v for i=n by -- if n>4 {2} else {1} v+=i v
+step_once n = var v for i=n by -- if n>0 {v++; 2} else {1} v+=i v
+step_value n = var v for i=n by -- if n>0 {v+=1 2} else {1} v+=i v
+step_sum n = var v for i=n by -- if sum j=2 {j}==1 {2} else {1} v+=i v
+step_match n = var v for i=n by -- match n {0 {1} _ {v+=1; 2}} {v+=i} v
+step_loop n = var v for i=n by -- if n>0 {v+=steps j while j<n 2} else {1} v+=i v
+step_exit n = var v for i=n by -- if n>0 {return 7} else {2} v+=i v
+step_return n = var v for i=n by -- if n>4 {v+=1 return v+n} else {2} v+=i v
+step_nested n = var v for i=n by -- match n {4 {z:=n return if z>2 {7} else {1}} _ {if n>0 {2} else {1}}} v+=i v
+step_probe n = var v,hits for i=n by -- match n {0 {1} _ {tap(inout hits)+2}} v+=i hits*10+v
+counted n = var v for i=n by -- steps j while j<2 v+=i v
+array_stride n = var max for i=n by [2][0] max=i max
+by_name n = by:=2 var v for i=n by by v+=i v
+macro make_dec(name, place) {
+  $name(n) = var $place for i=n $place-- $place+1
+}
+make_dec!(decrement, by)
+macro make_body(name, body) { $name(n) = $body }
+make_body!(from_arg, var by for i=4 by-- by+1)
+macro diff(x, y) { $x--$y }
+rotate n = var a b:=1 steps i while i<n&&a<3:a,b=b,a+b
+lookup n = var t[8] t[3]=42 t[(sum i=n: i)]
+nested n = var t[8] t[3]=21 t[sum i=(sum j=n: j): i]
+guarded n = var t[8] t[3]=19 t[sum i=n if i==3 ? true : false : i]
+seeded n = max((sum i=n: i)) j, y=[0,1]: y
+paired n = var t[8] t[3]=23 t[max(n) (a,b)=[(1,2),(2,1)]: a+b]
+pattern n = var t[8] t[3]=27 t[sum (i) in 0..n: i]
+bound n = var t[8] t[3]=29 t[max (i)=n: i]
+sum(n)=n+1
+called n = var t[8] t[3]=31 t[sum(n)]
+repeated n = var t[8] t[3]=33 var q t[sum i=n: q=[i; 2][0];(q)]
+signed n = var t[8] t[3]=35 var q t[(sum i=n: q=i;-q+2)]
+braced n = var t[8] t[3]=37 var q t[sum i=n {q=i;-q+2}]
+literal n -> USize = #  "abc" + #  #"xyz"# + #  ##"q"## + # b"ab"
+fn sizes() -> USize {
+  let s = "xy"
+  #  "abc" + #  #"xyz"# + #  s
+}
+
+fn ordinary(c: Bool, n: Int) -> Int {
+  var min = 1
+  if not c min = 2
+  if 2 divides n min=n
+  var divides = 0
+  if c divides max=7
+  min + divides
+}
+
+fn counters(n: Int) -> Int {
+  var by
+  for i in n by += i
+  while j = 0..n by--
+  for k in 0..n by 2 by++
+  by
+}
+
+dispatch body(k, n) -> v {
+  digits of n
+  each i = n
+  0 var max hi:=5 if n in 0 .. hi max=n max
+  1 var min hi:=5 if n in 0 ..= hi min=n min
+  2 b:=1 for: v,b=b,v+b
+  3 b:=1 for: if i>0: v,b=b,v+b
+  4 b:=1 for bits bit: v,b=b,v+b+bit
+  5 b:=1 for 1.. if i>0 v,b=b,v+b
+  6 for 1.. v max=i
+  7 var t[8] t[3]=42 t[(sum: i)]
+  8 b:=1 for 1.. v,b=b,v+b
+  9 var t[8] t[3]=7 t[(sum j, x=[1,2]: x)]
+  10 var t[8] t[3]=9 t[max(0) ..4: i]
+  11 by:=3 for 1 .. by : v+=i
+  12 mod:=3 sum .. mod by 2 : i
+  13 over:=3 sum .. over if i>1 : i
+  14 var t[8] for 1 .. t[i]=i t[2]
+  15 for 1.. return i
+  16 var max by:=3 if n in 0 .. by max=n max
+  17 var min over:=3 if n in 0 ..= over min=n min
+  18 var max mod:=3 if n in 0 .. mod max=n max
+  19 var t[8] t[2]=4 t[sum bits bit: bit]
+  20 sum digits(3) d: d
+  21 sum 1 .. by 2 mod 7 : i
+  22 var scope for 1.. scope=i scope
+  23 mod:=3 for 1.. by mod-1:v+=i
+  24 over:=3 count 1.. by over-1:i>1
+  25 by:=4 sum ..by over 2:i
+  26 var by for 1.. by=i by
+  27 var by while 1.. by++ by
+  28 var by for 1.. by-- by
+  29 var by[1] while 0.. by[0] max=i by[0]
+  30 by:=2 for 0.. by (by) v+=i
+  31 for by=n v+=by
+  32 var by b:=1 for 0.. by,b=b,by+b by
+  33 by:=2 for 0..by by by v+=i
+  34 var by for 0.. by 2 by+=i by
+  35 var by for 0.. by-- sum j=n {j+by}
+  36 var by while 1.. by-- if n>2 by++ by
+  37 for 0.. by -- 1+sum j=2 {j} v+=i
+  _ 0
+}
+
+fn main() io {
+  assert even(8)==8 && even(3)==0 && odd(7)==7 && odd(4)==1
+  assert both(true,true)==2 && both(true,false)==0 && either(false,true)==3
+  assert conjunction(true)==6 && conjunction(false)==0 && alternative(true)==7 && alternative(false)==0
+  assert indexed(true)==9 && indexed(false)==0 && endpoint(3)==3 && inside(4)==4 && inside(5)==0
+  assert last(4)==4 && last(0)==0 && contains(3)==9 && contains(-2)==0
+  assert neg(false)==4 && neg(true)==0 && named(true)==5 && named(false)==0
+  assert parameter(3)==4 && result_name(4)==7 && result_context(4)==7 && locals(8)==8
+  assert assign(4)==3 && update(4)==6 && highest(4)==3 && inc(4)==4 && dec(4)== -3
+  assert test_dec(4)== -4 && test_dec(0)==9 && twice(4)== -4 && twice(1)== -2
+  assert after(4)==6 && choice(4)== -4 && choice(0)==1 && reduce(4)== -10
+  assert branches(4)==1 && branches(0)== -1 && step_once(6)==7 && step_once(0)==0
+  assert stores(4)==5 && stores(0)==7 && step_value(6)==7 && step_sum(6)==6
+  assert several(4)==5 && several(0)==2 && switch(4)==6 && switch(3)==2
+  assert swap(4)==3 && swap(0)==6 && inner(4)==5 && inner(0)== -1
+  assert digits(5)==2 && digits(0)==1 && divisions(8)==3 && divisions(0)==7
+  assert exit_if(4)== -4 && exit_if(0)==1 && exit_match(4)==1 && exit_match(-2)==2
+  assert exit_inner(4)==2 && exit_inner(1)== -1 && exit_inner(0)==3
+  assert exit_arms(4)==1 && exit_arms(2)== -2 && predicate(4)==1 && predicate(0)==7
+  assert once(4)==36 && once(0)==0 && step_match(6)==7 && step_loop(6)==12
+  assert step_exit(4)==7 && step_exit(0)==0 && step_probe(6)==16 && step_probe(0)==0
+  assert step_return(5)==6 && step_return(4)==2 && step_nested(4)==7 && step_nested(5)==6
+  assert added(4)== -3 && step_count(4)==4 && step_count(0)==0
+  assert project(3)==2 && grouped(3)==2 && element(3)==2 && plain(3)==2 && consecutive(3)==4
+  assert glued(3)==6 && split(3)==6 && arithmetic(3)==7 && separated(3)==2
+  assert arm(3)==4 && arm(0)== -1
+  assert cell(4)==3 && pair(4)==3 && counters(4)==4 && counters(0)==0
+  assert stride(2)==12 && spaced(3)==9 && array_stride(6)==4 && by_name(5)==6
+  assert subtract(2)==9 && reduced(8)==9 && conditional(6)==6 && conditional(4)==6 && counted(5)==6
+  assert decrement(4)== -3 && from_arg(5)== -3 && diff!(4,3)==7
+  assert ordinary(false,3)==2 && ordinary(true,6)==13 && ordinary(true,3)==8
+  assert rotate(10)==4 && rotate(2)==2 && lookup(3)==42 && nested(3)==21
+  assert guarded(4)==19 && guarded(2)==0 && seeded(4)==6 && seeded(0)==1
+  assert paired(2)==23 && paired(4)==0 && pattern(3)==27 && bound(4)==29 && called(2)==31
+  assert repeated(3)==33 && signed(3)==35 && braced(3)==37
+  assert literal(0)==9usize && sizes()==8usize
+  assert body(0,4)==4 && body(0,5)==0 && body(1,5)==5 && body(1,6)==0
+  assert body(2,6)==8 && body(3,6)==5 && body(4,3)==2 && body(5,6)==5
+  assert body(6,6)==5 && body(7,3)==42 && body(8,6)==5
+  assert body(9,0)==7 && body(10,5)==9
+  assert body(11,5)==3 && body(12,6)==2 && body(13,6)==2
+  assert body(14,4)==2 && body(15,4)==1 && body(15,0)==0
+  assert body(16,2)==2 && body(17,3)==3 && body(18,2)==2
+  assert body(19,5)==4 && body(20,1234)==9 && body(21,6)==2 && body(22,4)==3
+  assert body(23,6)==9 && body(24,6)==2 && body(25,8)==2
+  assert body(26,4)==3 && body(27,4)==3 && body(28,4)== -3 && body(29,4)==3
+  assert body(30,6)==6 && body(31,4)==6 && body(32,6)==8
+  assert body(33,7)==0 && body(34,6)==6
+  assert body(35,4)== -10 && body(36,4)== -2 && body(37,6)==6
+  println("ok")
+}
+"""
+
+
 STEPS = """@forbid(unsafe)
 module steps_test
 use std.io (println)
@@ -1064,6 +1282,84 @@ def exercise(compiler, root, name, source, *, args=(), trap=None):
                 assert r.returncode == 0 and r.stdout == "ok\n", (name, flags, mode, r)
 
 
+def short_bodies(compiler, root):
+    """Format and execute the same controls both ways, including named operators."""
+    exercise(compiler, root, "short_bodies", SHORT_BODIES)
+    path = root / "short_bodies.swt"
+    args = ("fmt", path, "--no-cache", "--width", "40")
+    p = run(compiler, *args)
+    assert p.returncode == 0, p.stderr
+    formatted = path.read_text()
+    for fragment in (
+        "if 2 divides n max=n", "if 2 divides n min=1", "if not c max = 4",
+        "if not c min = 2", "if not v max=5", "if c divides max= 7",
+        "parameter min = min+1", "result_name n->max=1:for i=n:max+=i",
+        "result_context n->scope: Int=1:for i=n:scope+=i",
+        "for i=n by=i by", "for i=0..n by+=i by", "while i=0..n by max=i by",
+        "for i=n by++ by", "while i=0, i<n by-- by+1", "for i=n by[0]=i by[0]",
+        "for i=n by-- n==0?9:by<0?by:0", "for i=n by-- by, q=q, by by-q",
+        "for i=8 by-- n- -1 v+=i v", "for i=n by-- sum j=2 {j+1} v+=i v",
+        "x.0-- x.0", "((x).0)-- x.0", "(x)[0].0-- x[0].0", "x.0- -x.0", "x--; (x)",
+        "$place-- $place", "for i = 4 by-- by + 1", "$x--$y",
+        "for i=n by, v=v, by+v by", "for i=n by[2][0] max=i max",
+        "for 1.. by=i by", "while 1.. by++ by", "for 1.. by-- by",
+        "for 0.. by, b=b, by+b by", "for 0..by by by v+=i", "for by=n v+=by",
+        "var a var scope,dyn[2],effect",
+        "if c and [true][0] min=6", "if c or [false][0] max=7",
+        "if c and[0]=2 if c or[0]=3 if c to[0]=4", "1 to [n][0] max=i", "n in 1 to [4][0] min=n",
+        '# "abc"+# #"xyz"#+# ##"q"##+#b"ab"', '# "abc" + # #"xyz"# + #s',
+        "steps i while i<n&&a<3:a, b=b, a+b", "t[(sum i=n:i)]",
+        "t[sum i=(sum j=n:j):i]", "if n in 0..hi max=n", "if n in 0..=hi min=n",
+        "for:v, b=b, v+b", "for:if i>0:v, b=b, v+b", "for bits bit:v, b=b, v+b+bit",
+        "for 1.. if i>0 v, b=b, v+b", "for 1.. v max=i", "for 1.. v, b=b, v+b",
+        "t[(sum:i)]", "t[(sum j,x=[1, 2]:x)]", "t[max(0) ..4:i]",
+        "t[sum i=n if i==3?true:false:i]", "max((sum i=n:i)) j,y=[0, 1]:y",
+        "t[max(n) (a, b)=[(1, 2), (2, 1)]:a+b]", "t[sum (i) in 0..n:i]",
+        "t[max (i)=n:i]", "sum(n) = n+1", "t[sum(n)]",
+        "t[sum i=n:q=[i;2][0]; (q)]", "t[(sum i=n:q=i; -q+2)]", "t[sum i=n {q=i; -q+2}]",
+        "for 1..by:v+=i", "sum ..mod by 2:i", "sum ..over if i>1:i",
+        "for 1.. t[i]=i", "for 1.. return i", "if n in 0..by max=n",
+        "if n in 0..=over min=n", "if n in 0..mod max=n", "t[sum bits bit:bit]",
+        "sum digits(3) d:d", "sum 1.. by 2 mod 7:i", "for 1.. scope=i",
+        "for 1.. by mod-1:v+=i", "count 1.. by over-1:i>1", "sum ..by over 2:i",
+    ):
+        assert fragment in formatted, (fragment, formatted)
+    assert run(compiler, *args, "--check").returncode == 0
+    exercise(compiler, root, "formatted_bodies", formatted)
+    # Spacing is significant for the fixed-size array shorthand. Even a
+    # second consecutive declaration must keep the original diagnostic.
+    path.write_text("module bad\nf n = var a var scope [2] n\n")
+    assert run(compiler, *args).returncode == 0
+    assert "var a var scope [2]" in path.read_text()
+    p = run(compiler, "check", path, "--human", "--no-cache")
+    assert p.returncode != 0 and "E0200" in p.stderr, p
+    for i, tail in enumerate(("by--by", "by-- (by)", "by-- -1", "by-- [by][0]", "by-- by<0?1:")):
+        expect_reject(compiler, root, f"by_tail{i}", f"module m\nf n = var by for i=n {tail}\n", "E0200")
+    for i, tail in enumerate(("x-- -1", "x-- (x)", "x-- [x][0]", "x++ -1", "x++ (x)", "x++ [x][0]")):
+        expect_reject(compiler, root, f"post_tail{i}", f"module m\nf n = x:=n {tail}\n", "E0200")
+    # Mark the colon that should own the sole diagnostic.
+    for body in ("for i=n@:", "while i=0..n@:", "if n>0@: else:v=1", "if n>0:v++ else@:", "sum i=n@:",
+                 "var by for i=n by-- sum j=n@:", "bisect j=n@:", "all j=n@:", "t:=[0] t[sum i=n@:]",
+                 "steps j while j<n@:", "sum i=n@:/*empty*/"):
+        line = f"f n->v={body}"
+        path.write_text(f"module m\n{line.replace('@', '')}\n")
+        p, items = diagnostics(compiler, path)
+        errors = [d for d in items if d["severity"] == "error"]
+        assert p.returncode > 0 and len(errors) == 1, (body, errors)
+        err = errors[0]
+        assert err["code"] == "E0200" and "expected statements after `:`" in err["message"], err
+        start = err["primary"]["start"]
+        assert start["line"] == 2 and start["col"] == line.index("@") + 1, (body, start)
+    # A failed initializer must not swallow the next short declaration.
+    path.write_text("module m\nf n->v=sum i=n:\ng n->x: Int=steps j while j<n:\nh n=\n")
+    p, items = diagnostics(compiler, path)
+    errors = [d for d in items if d["severity"] == "error"]
+    assert p.returncode > 0 and [(d["code"], d["primary"]["start"]["line"]) for d in errors] == [
+        ("E0200", 2), ("E0200", 3), ("E0200", 4)
+    ], errors
+    assert "short function body after `=`" in errors[-1]["message"], errors
+
+
 def adjacent_runs(compiler, root):
     """All adjacent orderings, parity, guarded loads, and both overflow edges."""
     ops = [("==", operator.eq), ("!=", operator.ne), ("<", operator.lt),
@@ -1211,6 +1507,8 @@ def rejections(compiler, root):
         ("progress_scope", "while i=1..4 {}; let _=i", "E0401"),
         ("progress_zero", "while i=1..3 by 0 {}", "E0200"),
         ("progress_dynamic", "let n=2; while i=1..3 by n {}", "E0200"),
+        ("progress_negations", "let n=2; while i=1..3 by --n {}", "E0200"),
+        ("progress_index", "while i=1..3 by [2][0] {}", "E0200"),
         ("progress_parentheses", "while i=1..3 by (2) {}", "E0200"),
         ("progress_suffix", "while i=1..3 by 2i64 {}", "E0200"),
         ("progress_large", "while i=1..3 by 9223372036854775808 {}", "E0200"),
@@ -1269,6 +1567,7 @@ def main():
         exercise(compiler, root, "digits", DIGITS)
         exercise(compiler, root, "progress", PROGRESS)
         exercise(compiler, root, "steps", STEPS)
+        short_bodies(compiler, root)
         exercise(compiler, root, "live_search", LIVE_SEARCH)
         exercise(compiler, root, "bisect", BISECT)
         exercise(compiler, root, "lengths", LENGTHS)

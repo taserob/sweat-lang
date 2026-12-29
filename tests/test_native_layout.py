@@ -691,7 +691,8 @@ def test_loop_placement(compiler, work):
         ("section", "", "", '@section(".text.hot")\n@align(64)'),
     ):
         starts = []
-        for count in (1, 13):
+        pads = set()
+        for count in ((1, 2, 3, 13, 14, 15) if mode == "plain" else (1, 13)):
             src.write_text(f'''module placement
 use std.io (println)
 @inline(never)
@@ -738,14 +739,119 @@ fn main() io {{
             edges = [(int(end, 16), int(head, 16)) for end, head in
                      re.findall(r"^\s*([0-9a-f]+):\s+j\w+\s+([0-9a-f]+)", body[1], re.M)
                      if int(end, 16) > int(head, 16)]
-            assert len(edges) == 1 and edges[0][0] // 32 == edges[0][1] // 32, body[1]
+            # Derive the unpadded position from the preceding function.
+            # Prologue size changes can move either side of the 7-byte
+            # budget. Require the smallest sufficient pad or none at all.
+            assert len(edges) == 1, body[1]
+            end, head = edges[0]
+            _, prev, size = next(v for k, v in elf_functions(exe).items() if "5shift_" in k)
+            pad = starts[-1] - (prev + size)
+            assert 0 <= pad <= 7, (count, pad, body[1])
+            after = int(re.search(rf"^\s*{end:x}:.*\n\s*([0-9a-f]+):", body[1], re.M)[1], 16)
+            assert 0 < after - head <= 32, body[1]
+            needed = next(k for k in range(32) if
+                          (head - pad + k) // 32 == (after - 1 - pad + k) // 32)
+            assert pad == (needed if needed <= 7 else 0), (count, pad, needed, body[1])
+            pads.add(needed)
             if count == 1:
                 arm = work / "placement-a64"
                 build(compiler, src, arm, [*flags, "--no-cache", "--target", "aarch64-linux"])
                 _, _, headers, _ = parse_elf64(arm)
                 start = (64 + 56 * len(headers) + 15) & ~15
                 assert symbol_addr(nm_symbols(arm), "_start") == start, headers
-        assert starts[0] != starts[1], (mode, "loop never moved", starts)
+        assert starts[0] != starts[-1], (mode, "loop never moved", starts)
+        if mode == "plain":
+            assert 0 in pads and any(0 < k <= 7 for k in pads) and max(pads) > 7, pads
+
+
+def test_island_placement(compiler, work):
+    if platform.machine() != "x86_64":
+        return
+    # Different relaxed lengths and loop offsets give the linker a choice
+    # of placements. Vary the dispatcher without invalidating its callees.
+    count = 84
+    functions = []
+    for i in range(count):
+        more = "".join(f"  v += n * {j + 2}\n" for j in range(i * 7 % 9))
+        functions.append(f'''@inline(never)
+fn stage{i}(n: Int) -> Int {{
+  var v = n + {i + 1}
+  if n == -1 {{ panic("stage {i} rejected input") }}
+{more}  for j in 0..n {{ v += j * {i + 2} }}
+  v
+}}''')
+    arms = "\n".join(f"    {i} {{ stage{i}(n) }}" for i in range(count))
+    program = """module staged
+use std.env (arg_view)
+use std.io (StackBufWriter)
+""" + "\n".join(functions) + """
+@inline(never)
+fn route(k: Int, n: Int) -> Int {
+  match k {
+""" + arms + """
+    _ { -100 }
+  }
+}
+fn main() io fails IoError -> Unit {
+  let key = arg_view(1usize) else { return }
+  let arg = arg_view(2usize) else { return }
+  let k = key.parse_int().unwrap_or(0)
+  let n = arg.parse_int().unwrap_or(0)
+  let value = route(k, n)
+  var output = StackBufWriter.new(1)
+  output.write_int_line(value)?
+  output.flush()?
+}
+"""
+    src, clean = work / "staged.swt", work / "clean"
+    flags = ["--release", "--strip"]
+    cache = ["--incremental", "--cache-dir", work / "cache"]
+    layouts = []
+    for edit, text in enumerate((program, program.replace("_ { -100 }", "_ { -100 + n * 3 }"))):
+        src.write_text(text)
+        exe = work / f"staged-{edit}"
+        proc = build(compiler, src, exe, flags + cache, env={"SWEAT_CACHE_TRACE": "1"})
+        if edit:
+            hits = re.search(r"fn-cache: hits=(\d+) misses=[1-9]", proc.stderr)
+            assert hits and int(hits[1]) >= count, proc.stderr
+        build(compiler, src, clean, flags + ["--no-cache", "--verify-codegen"])
+        assert exe.read_bytes() == clean.read_bytes(), proc.stderr
+        rx = [h for h in elf_loads(exe)[2] if h[1] & PF_X]
+        sections = {s[0]: s for s in elf_sections(exe).values() if s[5] == "AX"}
+        stages = {int(m[1]): row for name, row in elf_functions(exe).items()
+                  if (m := re.search(r"stage(\d+)_", name))}
+        assert set(stages) == set(range(count)), stages
+        assert len({row[0] for row in stages.values()}) >= 3, rx
+        # The symbol table retains emission order; at least one body must
+        # actually have been reordered, independently of the exact packing.
+        addresses = [addr for _, addr, _ in stages.values()]
+        assert addresses != sorted(addresses), addresses
+        layouts.append(stages)
+        p = execute(exe, count, 5)
+        assert (p.returncode, p.stdout, p.stderr) == (0, f"{-100 + 15 * edit}\n", ""), p
+        main = line_of(text, "let value = route")
+        for i, (section, addr, size) in stages.items():
+            _, _, va, off, length, _, _ = sections[section]
+            assert size > 0 and va <= addr < addr + size <= va + length, (i, stages[i])
+            assert any(0 <= off - file == va - base <= n - length
+                       for _, _, file, base, n, _ in rx), (i, sections[section], rx)
+            p = execute(exe, i, 5)
+            value = 5 + i + 1 + 5 * sum(range(2, 2 + i * 7 % 9)) + 10 * (i + 2)
+            assert (p.returncode, p.stdout, p.stderr) == (0, f"{value}\n", ""), p
+            route = line_of(text, f"    {i} {{ stage{i}(n) }}")
+            for n, message, line in (
+                (-1, f"stage {i} rejected input", line_of(text, f'panic("stage {i} ')),
+                (2**63 - 1, "integer overflow", line_of(text, f"fn stage{i}(") + 1),
+            ):
+                p = execute(exe, i, n)
+                want = (f"panic: {message} at {src}:{line} in stage{i}\n"
+                        f"  #0 stage{i} ({src}:{line})\n"
+                        f"  #1 route ({src}:{route})\n"
+                        f"  #2 main ({src}:{main})\n")
+                assert (p.returncode, p.stdout, p.stderr) == (101, "", want), (p, want)
+    before, after = layouts
+    assert any(before[i][1] != after[i][1] for i in before), "no cached body moved"
+    assert all(before[i][2] == after[i][2] for i in before), "placement changed body size"
 
 
 def test_branch_relaxation_boundaries(compiler, work):
@@ -1264,6 +1370,276 @@ def test_backtraces(compiler, work):
     assert p.returncode == 101 and p.stderr == want, p.stderr[:500]
 
 
+def test_cold_byte_failures(compiler, work):
+    # Both fast and ordinary calls to the same method must work in one
+    # image. A non-place receiver still needs its callable method entry.
+    text = r'''module cold_bytes
+use std.env (ArgView, arg_view)
+use std.io (println)
+use std.rt (to_int, to_usize)
+
+const FOLDED: String = "joined" + " message\r\n"
+
+@inline(never)
+fn copied(a: ArgView) -> ArgView { a }
+
+@inline(never)
+fn read(a: ArgView, ref text: String, mode: Int, pos: Int) -> Int {
+  if mode == 0 { return a[pos] }
+  if mode == 1 { return to_int(a.byte_at(to_usize(pos))) }
+  if mode == 2 { return to_int(text.byte_at(to_usize(pos))) }
+  if mode == 3 { return copied(a)[pos] }
+  if mode == 4 { panic("\r\n\r") }
+  if mode == 5 { panic("mid\0line\r\n") }
+  if mode == 6 { panic("SHORT_MESSAGE") }
+  if mode == 7 { panic("LONG_MESSAGE") }
+  if mode == 9 { panic("") }
+  if mode == 10 { panic(FOLDED) }
+  panic("bad " + String.from_int(pos) + "\r\n")
+}
+
+fn main() io {
+  let a = arg_view(1usize) else { return }
+  let b = arg_view(2usize) else { return }
+  let c = arg_view(3usize) else { return }
+  let value = read(a, "xy", b.parse_int().unwrap_or(-1), c.parse_int().unwrap_or(-1))
+  println("{value}")
+}
+'''.replace("SHORT_MESSAGE", "s" * 255).replace("LONG_MESSAGE", "L" * 256)
+    src = write_source(work, "cold_bytes.swt", text)
+    flags = ["--strip", "--verify-codegen"]
+    baseline = work / "scalar"
+    build(compiler, src, baseline, [*flags, "--no-opt", "--no-cache"])
+    clean = work / "release"
+    build(compiler, src, clean, [*flags, "--release", "--no-cache"])
+    names = {name for _, name in nm_symbols(clean)}
+    for symbol in ("_SW_arg_index_oob", "_SW_arg_byte_oob", "_SW_str_byte_oob"):
+        assert symbol in names, (symbol, names)
+    # The signed wrapper may inline into read, but its nested byte_at on
+    # the temporary still has to be callable on a successful read.
+    assert any("3env7byte_at_" in name for name in names), names
+    # --verify-codegen disables the function cache. Remove just the
+    # whole-program hits so the second build actually replays functions.
+    cache = work / "cache"
+    for n in range(2):
+        exe = work / f"cached-{n}"
+        if n:
+            for tier in ("raw", "obj"):
+                shutil.rmtree(cache / tier, ignore_errors=True)
+        result = build(compiler, src, exe, ["--strip", "--release", "--incremental", "--cache-dir", cache],
+                       env={"SWEAT_CACHE_TRACE": "1"})
+        if n:
+            assert re.search(r"fn-cache: hits=[1-9]\d* misses=0 ", result.stderr), result.stderr
+        assert exe.read_bytes() == clean.read_bytes(), n
+    for mode in range(4):
+        for pos in (0, 1, 2, -1, -(2**63), 2**63 - 1):
+            a, b = (execute(exe, "ab", mode, pos) for exe in (baseline, clean))
+            assert (a.returncode, a.stdout, a.stderr) == (b.returncode, b.stdout, b.stderr), (mode, pos, a, b)
+            if pos in (0, 1):
+                expected = ord(("xy" if mode == 2 else "ab")[pos])
+                assert (b.returncode, b.stdout, b.stderr) == (0, f"{expected}\n", ""), b
+            else:
+                assert b.returncode == 101 and " in byte_at\n" in b.stderr, b
+                frames = re.findall(r"^  #\d+ (\w+) ", b.stderr, re.M)
+                want = ["byte_at", "index"] if mode in (0, 3) else ["byte_at"]
+                assert frames == [*want, "read", "main"], b.stderr
+    for mode, reason in enumerate(("explicit panic", "mid\0line", "s" * 255, "L" * 256,
+                                   "bad 9", "explicit panic", "joined message"), 4):
+        a, b = (execute(exe, "ab", mode, 9) for exe in (baseline, clean))
+        assert a.returncode == b.returncode == 101 and not a.stdout and not b.stdout, (a, b)
+        assert a.stderr == b.stderr and b.stderr.startswith(f"panic: {reason} at {src}:"), (a, b)
+
+
+def test_checked_leaf_frames(compiler, work):
+    if platform.machine() != "x86_64":
+        return
+    # arith has two overflow sites, a division check and a shift check.
+    # verify reaches the same overflow entry from an inlined caller.
+    source = r'''module leaf_frames
+use std.env (arg_view, ArgView)
+use std.io (println)
+
+@inline(never)
+fn arith(x: Int, y: Int) -> Int {
+  let v = x / y
+  let w = v + 1
+  w << x
+}
+@inline(never)
+fn ensure(x: Int) -> Int {
+  requires x >= 0
+  ensures result < 6
+  x + 2
+}
+@inline(never)
+fn verify(x: Int) -> Int {
+  assert x != 0
+  x * 2
+}
+@inline(never)
+fn home(x: Int) -> Int {
+  var xs = [15; 3]
+  xs[0] = x
+  xs[x] + 3
+}
+@inline(never)
+fn text(v: ArgView, x: Int) -> Int { v[x] + 1 }
+@inline(never)
+fn tail_arg(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int { a + g }
+@inline(always)
+fn wrapper(x: Int) -> Int { verify(x) + 1 }
+@inline(never)
+fn nested(m: Int, x: Int, y: Int, v: ArgView, depth: Int) -> Int {
+  if depth != 0 { return nested(m, x, y, v, depth - 1) + 1 }
+  match m {
+    0 { arith(x, y) }
+    1 { ensure(x) }
+    2 { wrapper(x) }
+    3 { home(x) }
+    4 { text(v, x) }
+    _ { tail_arg(x, 1, 2, 3, 4, 5, y) }
+  }
+}
+fn main() io {
+  let m = arg_view(1usize) else { return }
+  let x = arg_view(2usize) else { return }
+  let y = arg_view(3usize) else { return }
+  let n = nested(m.parse_int().unwrap_or(0), x.parse_int().unwrap_or(0), y.parse_int().unwrap_or(0), x, 3)
+  println("{n}")
+}
+'''
+    src = write_source(work, "leaf_frames.swt", source)
+    flags = ["--release", "--strip"]
+    cold, warm = work / "cold", work / "warm"
+    env = {"SWEAT_CACHE_TRACE": "1"}
+    cached = [*flags, "--incremental", "--cache-dir", work / "cache"]
+    build(compiler, src, cold, cached, env=env)
+    src.write_text(source.replace('println("{n}")', 'println("{n + 1}")'))
+    trace = build(compiler, src, warm, cached, env=env)
+    assert re.search(r"fn-cache: hits=[1-9]", trace.stderr), trace.stderr
+    clean = work / "clean"
+    build(compiler, src, clean, [*flags, "--no-cache", "--verify-codegen"])
+    assert warm.read_bytes() == clean.read_bytes(), trace.stderr
+    prologue = [["push", "%rbp"], ["mov", "%rsp,%rbp"]]
+    for name, count in (("arith", 4), ("verify", 2)):
+        ops = x64_instructions(clean, name)
+        assert not any(op[0] in ("push", "pop", "leave") for op in ops), ops
+        assert sum(op[0] == "call" and "_SW_panic_bt" in " ".join(op) for op in ops) == count, ops
+        # The stack budget includes the saved RBP, even on a delayed edge.
+        for size, code in ((16, 0), (15, 1)):
+            report = run([compiler, "stack-depth", src, "--release", "--allow-unbounded",
+                          f"--budget={name}={size}", "--json"])
+            assert report.returncode == code, report
+    for name in ("home", "text", "tail_arg", "nested"):
+        assert x64_instructions(clean, name)[:2] == prologue, name
+    variants = [warm]
+    for mode, options in (("unoptimized", ["--no-opt"]), ("dwarf", ["--release", "-g"]),
+                          ("guard", [*flags, "--hardened"])):
+        exe = work / mode
+        build(compiler, src, exe, [*options, "--no-cache"])
+        assert x64_instructions(exe, "arith")[:2] == prologue, mode
+        variants.append(exe)
+    limit = 2**63 - 1
+    traps = [
+        (0, 2, 0, "division by zero"), (0, -2**63, -1, "integer overflow"),
+        (0, limit, 1, "integer overflow"), (0, 64, 2, "shift out of range"),
+        (1, -1, 1, "precondition violated"), (1, 4, 1, "postcondition violated"),
+        (2, 0, 1, "assertion failed"), (2, limit, 1, "integer overflow"),
+        (3, -1, 1, "index out of bounds"), (4, 1, 1, "ArgView.byte_at out of bounds"),
+        (5, limit, 1, "integer overflow"),
+    ]
+    for mode, x, y, reason in traps + [(i, 0 if i == 4 else 1, 1, "") for i in range(6)]:
+        results = [execute(exe, mode, x, y) for exe in variants]
+        assert len({(r.returncode, r.stdout, r.stderr) for r in results}) == 1, results
+        p = results[0]
+        if not reason:
+            assert p.returncode == 0 and p.stdout.strip() and not p.stderr, p
+            continue
+        assert p.returncode == 101 and not p.stdout and p.stderr.startswith("panic: " + reason), p
+        frames = re.findall(r"^  #\d+ (\w+) ", p.stderr, re.M)
+        assert frames[-5:] == ["nested"] * 4 + ["main"], p.stderr
+        if mode == 2:
+            assert frames[:2] == ["verify", "wrapper"], p.stderr
+    # Isolate the leaf as the only reusable function to prove that its
+    # reason records survive a cache hit even with no other panic sites.
+    src.write_text(source.split("@inline(never)\nfn ensure")[0] +
+                   "fn main() { let _ = arith(4, 0) }\n")
+    cache = [*flags, "--incremental", "--cache-dir", work / "leaf-cache"]
+    build(compiler, src, cold, cache, env=env)
+    src.write_text(src.read_text().replace("arith(4, 0)", "arith(5, 0)"))
+    trace = build(compiler, src, warm, cache, env=env)
+    assert re.search(r"fn-cache: hits=1 ", trace.stderr), trace.stderr
+    build(compiler, src, clean, [*flags, "--no-cache"])
+    assert warm.read_bytes() == clean.read_bytes()
+    check_panic(warm, (), src, line_of(source, "let v = x / y"), "division by zero")
+
+
+def test_cached_failure_targets(compiler, work):
+    # A StringView check calls the real method on failure. Promoting that
+    # edge on a hit used to swap index and the writer's decimal fallback.
+    text = r'''module cached_failures
+use std.core (StringView)
+use std.env (arg_view, ArgView)
+use std.io (StackBufWriter)
+use std.rt (to_int, to_usize)
+
+@inline(never)
+fn read_view(ref v: StringView, i: Int) -> Int { v.index(i) }
+@inline(never)
+fn read_arg(v: ArgView, i: Int) -> Int { v[i] }
+@inline(never)
+fn read_byte(v: ArgView, i: USize) -> U8 { v.byte_at(i) }
+@inline(never)
+fn read_string(ref v: String, i: USize) -> U8 { v.byte_at(i) }
+@inline(never)
+fn fail_if_negative(i: Int) -> Int {
+  if i < 0 { panic("negative index\r\n") }
+  i
+}
+
+fn main() io fails IoError -> Unit {
+  let mode = arg_view(1usize) else { return }
+  let input = arg_view(2usize) else { return }
+  let i = input.parse_int().unwrap_or(0)
+  let text = "hello"
+  let v = text.view(0usize, 5usize)
+  let n = match mode.parse_int().unwrap_or(0) {
+    0 { read_view(v, i) }
+    1 { read_arg(input, i) }
+    2 { to_int(read_byte(input, to_usize(i))) }
+    3 { to_int(read_string(text, to_usize(i))) }
+    _ { fail_if_negative(i) }
+  }
+  var out = StackBufWriter.new(1)
+  out.write_int_line(n)?
+  out.flush()?
+}
+'''
+    src = work / "cached_failures.swt"
+    cache = work / "cache"
+    flags = ["--release", "--strip", "--forbid-unsafe"]
+    clean, cached = work / "clean", work / "cached"
+    # Change only the caller, including an ordinary use of the same method.
+    # An earlier hot use must not change the kind saved for read_view.
+    for i, arm in enumerate(("text.view(0usize, 5usize).index(i)", "read_view(v, i)", "read_view(v, i)")):
+        src.write_text(text.replace("0 { read_view(v, i) }", f"0 {{ {arm} }}")
+                       .replace("1 { read_arg", "5 { read_view(v, i) }\n    1 { read_arg"))
+        if i == 2:
+            for tier in ("raw", "obj"):
+                shutil.rmtree(cache / tier, ignore_errors=True)
+        proc = build(compiler, src, cached, [*flags, "--incremental", "--cache-dir", cache],
+                     env={"SWEAT_CACHE_TRACE": "1"})
+        if i:
+            assert re.search(r"fn-cache: hits=[1-9]", proc.stderr), proc.stderr
+        build(compiler, src, clean, [*flags, "--no-cache"])
+        assert cached.read_bytes() == clean.read_bytes(), (i, proc.stderr)
+        for mode in range(6):
+            for pos in (0, -1, 5):
+                a, b = (execute(exe, mode, pos) for exe in (cached, clean))
+                assert (a.returncode, a.stdout, a.stderr) == (b.returncode, b.stdout, b.stderr), (i, a, b)
+                assert a.returncode == (101 if pos < 0 or (mode != 4 and pos == 5) else 0), a
+
+
 def test_deferred_reachability(compiler, work):
     # Each drop discovers another callee which in turn registers a different
     # vtable and drop helper. Put declarations in reverse order to revisit
@@ -1362,6 +1738,190 @@ def test_reachability_and_ordering(compiler, work):
         "guided order", hex(hot), hex(warm), hex(unobserved), hex(cold))
 
 
+def test_compact_single_load_layout(compiler, work):
+    if platform.machine() != "x86_64":
+        return
+    # Compact zero-BSS binaries whose headers + .text fit in <= 2 pages and
+    # .rodata <= 1 page fold .rodata into a single RX PT_LOAD (+ NX PT_GNU_STACK)
+    # and apply global loop-alignment reordering across the dispatch wave.
+    count = 24
+    functions = [
+        '@inline(never)\nfn work0(n: Int) -> Int { n * 7 + 3 }'
+    ]
+    for i in range(1, count):
+        more = "".join(f"  v += n * {j + 2}\n" for j in range(i * 5 % 7))
+        functions.append(f'''@inline(never)
+fn work{i}(n: Int) -> Int {{
+  var v = n + {i + 1}
+  if n == -1 {{ assert n > 0 }}
+{more}  for j in 0..n {{ v += j * {i + 2} }}
+  v
+}}''')
+    arms = "\n".join(f"    {i} {{ work{i}(n) }}" for i in range(count))
+    program = """module compact_single
+use std.env (arg_view)
+use std.io (StackBufWriter)
+""" + "\n".join(functions) + """
+@inline(never)
+fn route(k: Int, n: Int) -> Int {
+  match k {
+""" + arms + """
+    _ { -100 }
+  }
+}
+fn main() io fails IoError -> Unit {
+  let key = arg_view(1usize) else { return }
+  let arg = arg_view(2usize) else { return }
+  let k = key.parse_int().unwrap_or(0)
+  let n = arg.parse_int().unwrap_or(0)
+  let value = route(k, n)
+  var output = StackBufWriter.new(1)
+  output.write_int_line(value)?
+  output.flush()?
+}
+"""
+    src, clean, noopt = work / "compact.swt", work / "clean", work / "noopt"
+    flags = ["--release", "--strip"]
+    cache = ["--incremental", "--cache-dir", work / "cache"]
+    for edit, text in enumerate((program, program.replace("_ { -100 }", "_ { -100 + n * 5 }"))):
+        src.write_text(text)
+        exe = work / f"compact-{edit}"
+        proc = build(compiler, src, exe, flags + cache, env={"SWEAT_CACHE_TRACE": "1"})
+        if edit:
+            hits = re.search(r"fn-cache: hits=(\d+) misses=[1-9]", proc.stderr)
+            assert hits and int(hits[1]) >= count, proc.stderr
+        build(compiler, src, clean, flags + ["--no-cache", "--verify-codegen"])
+        assert exe.read_bytes() == clean.read_bytes(), proc.stderr
+        build(compiler, src, noopt, ["--no-opt", "--no-cache"])
+        _, _, loads, _ = elf_loads(exe)
+        assert len(loads) == 1 and loads[0][1] == (PF_R | PF_X), loads
+        _, _, headers, _ = parse_elf64(exe)
+        assert len(headers) == 2, headers
+        works = {int(m[1]): row for name, row in elf_functions(exe).items()
+                 if (m := re.search(r"work(\d+)_", name))}
+        assert set(works) == set(range(count)), works
+        assert works[0][1] < PAGE, works[0]
+        addresses = [addr for _, addr, _ in works.values()]
+        assert addresses != sorted(addresses), addresses
+        p = execute(exe, count, 5)
+        assert (p.returncode, p.stdout, p.stderr) == (0, f"{-100 + 25 * edit}\n", ""), p
+        main_line = line_of(text, "let value = route")
+        for i in (0, 1, 7, 15, count - 1):
+            a, b = execute(exe, i, 5), execute(noopt, i, 5)
+            assert (a.returncode, a.stdout, a.stderr) == (0, b.stdout, ""), (i, a, b)
+            if i == 0:
+                continue
+            route_line = line_of(text, f"    {i} {{ work{i}(n) }}")
+            assert_line = line_of(text, f"fn work{i}(") + 2
+            p = execute(exe, i, -1)
+            want = (f"panic: assertion failed at {src}:{assert_line} in work{i}\n"
+                    f"  #0 work{i} ({src}:{assert_line})\n"
+                    f"  #1 route ({src}:{route_line})\n"
+                    f"  #2 main ({src}:{main_line})\n")
+            assert (p.returncode, p.stdout, p.stderr) == (101, "", want), (i, p, want)
+
+
+def test_compact_multi_island_folded_rodata(compiler, work):
+    if platform.machine() != "x86_64":
+        return
+    # Compact 3..4-page zero-BSS dispatch binaries partition hot leaves into
+    # 4 KiB RX PT_LOAD islands separated by 1-page virtual guard gaps, fold
+    # .rodata into the final RX PT_LOAD (zero separate PF_R VMA), strip dead
+    # pre-link pads, pack max-cardinality small bodies onto Page 0, and apply
+    # per-island MRV loop alignment.
+    count = 64
+    functions = [
+        '@inline(never)\nfn leaf0(n: Int) -> Int { n * 5 + 1 }'
+    ]
+    for i in range(1, count):
+        extra = "".join(f"  v = (v * {j + 3} + n) ^ {i + j + 1}\n" for j in range(1 + (i * 5) % 8))
+        functions.append(f'''@inline(never)
+fn leaf{i}(n: Int) -> Int {{
+  var v = n + {i + 1}
+  if n == -1 {{ assert n > 0 }}
+{extra}  for j in 0..n {{ v += j * {(i % 7) + 2} }}
+  v
+}}''')
+    arms = "\n".join(f"    {i} {{ leaf{i}(n) }}" for i in range(count))
+    program = """module compact_islands
+use std.env (arg_view)
+use std.io (StackBufWriter)
+""" + "\n".join(functions) + """
+@inline(never)
+fn route(k: Int, n: Int) -> Int {
+  match k {
+""" + arms + """
+    _ { -200 }
+  }
+}
+fn main() io fails IoError -> Unit {
+  let key = arg_view(1usize) else { return }
+  let arg = arg_view(2usize) else { return }
+  let k = key.parse_int().unwrap_or(0)
+  let n = arg.parse_int().unwrap_or(0)
+  let value = route(k, n)
+  var output = StackBufWriter.new(1)
+  output.write_int_line(value)?
+  output.flush()?
+}
+"""
+    src, clean, noopt = work / "islands.swt", work / "clean", work / "noopt"
+    flags = ["--release", "--strip"]
+    cache = ["--incremental", "--cache-dir", work / "cache"]
+    for edit, text in enumerate((program, program.replace("_ { -200 }", "_ { -200 + n * 3 }"))):
+        src.write_text(text)
+        exe = work / f"islands-{edit}"
+        proc = build(compiler, src, exe, flags + cache, env={"SWEAT_CACHE_TRACE": "1"})
+        if edit:
+            hits = re.search(r"fn-cache: hits=(\d+) misses=[1-9]", proc.stderr)
+            assert hits and int(hits[1]) >= count, proc.stderr
+        build(compiler, src, clean, flags + ["--no-cache", "--verify-codegen"])
+        assert exe.read_bytes() == clean.read_bytes(), proc.stderr
+        build(compiler, src, noopt, ["--no-opt", "--no-cache"])
+        _, _, loads, _ = elf_loads(exe)
+        rx = [h for h in loads if h[1] == (PF_R | PF_X)]
+        ro = [h for h in loads if h[1] == PF_R]
+        assert 3 <= len(rx) <= 4 and len(ro) == 0 and len(loads) == len(rx), loads
+        assert rx[0][4] <= PAGE, rx[0]
+        # Verify 1-page virtual guard gaps between every adjacent RX island.
+        for prev, nxt in zip(rx, rx[1:]):
+            prev_end = (prev[3] + prev[5] + PAGE - 1) & -PAGE
+            assert nxt[3] >= prev_end + PAGE, (prev, nxt)
+        # .rodata must reside inside the final RX PT_LOAD.
+        sections = elf_sections(exe)
+        _, _, ro_va, ro_off, ro_sz, _, _ = sections[".rodata"]
+        last = rx[-1]
+        assert last[3] <= ro_va and ro_va + ro_sz <= last[3] + last[4], (sections[".rodata"], last)
+        assert ro_off - last[2] == ro_va - last[3], (sections[".rodata"], last)
+        leaves = {int(m[1]): row for name, row in elf_functions(exe).items()
+                  if (m := re.search(r"leaf(\d+)_", name))}
+        assert set(leaves) == set(range(count)), leaves
+        assert leaves[0][1] < PAGE, leaves[0]
+        by_seg = {}
+        for i, (_, addr, size) in leaves.items():
+            seg = next(s for s, h in enumerate(rx) if h[3] <= addr and addr + size <= h[3] + h[4])
+            by_seg.setdefault(seg, []).append(i)
+        assert len(by_seg) == len(rx) and len(by_seg[0]) >= 10, {k: len(v) for k, v in by_seg.items()}
+        p = execute(exe, count, 5)
+        assert (p.returncode, p.stdout, p.stderr) == (0, f"{-200 + 15 * edit}\n", ""), p
+        main_line = line_of(text, "let value = route")
+        # Exercise normal execution and relocated SWLN panics on every RX island.
+        for seg, members in sorted(by_seg.items()):
+            for i in (members[0], members[-1]):
+                a, b = execute(exe, i, 5), execute(noopt, i, 5)
+                assert (a.returncode, a.stdout, a.stderr) == (0, b.stdout, ""), (seg, i, a, b)
+                if i == 0:
+                    continue
+                route_line = line_of(text, f"    {i} {{ leaf{i}(n) }}")
+                assert_line = line_of(text, f"fn leaf{i}(") + 2
+                p = execute(exe, i, -1)
+                want = (f"panic: assertion failed at {src}:{assert_line} in leaf{i}\n"
+                        f"  #0 leaf{i} ({src}:{assert_line})\n"
+                        f"  #1 route ({src}:{route_line})\n"
+                        f"  #2 main ({src}:{main_line})\n")
+                assert (p.returncode, p.stdout, p.stderr) == (101, "", want), (seg, i, p, want)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", default=str(ROOT / "build" / "sweat-stage2"))
@@ -1376,6 +1936,9 @@ def main():
         ("section_symbols", test_section_symbols),
         ("section_backtraces", test_section_backtraces),
         ("loop_placement", test_loop_placement),
+        ("island_placement", test_island_placement),
+        ("compact_single_load_layout", test_compact_single_load_layout),
+        ("compact_multi_island_folded_rodata", test_compact_multi_island_folded_rodata),
         ("branch_relaxation_boundaries", test_branch_relaxation_boundaries),
         ("jump_table_object", test_jump_table_object),
         ("dense_dispatch", test_dense_dispatch),
@@ -1383,6 +1946,9 @@ def main():
         ("relaxation_metadata_cache_hardened", test_relaxation_metadata_cache_hardened),
         ("stack_probes", test_stack_probes),
         ("backtraces", test_backtraces),
+        ("cold_byte_failures", test_cold_byte_failures),
+        ("checked_leaf_frames", test_checked_leaf_frames),
+        ("cached_failure_targets", test_cached_failure_targets),
         ("deferred_reachability", test_deferred_reachability),
         ("reachability_and_ordering", test_reachability_and_ordering),
     ]

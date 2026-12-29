@@ -185,6 +185,22 @@ fn main() io -> Unit {{
 """
 
 
+def make_writer_source(value: int, heap_first: bool) -> str:
+    calls = [f"local.write_int_line({value})?", "heap.write_int_line(42)?"]
+    if heap_first:
+        calls.reverse()
+    return f"""use std.io (BufWriter, StackBufWriter)
+fn main() io fails IoError {{
+  var local = StackBufWriter.new(1)
+  var heap = BufWriter.with_capacity(1, 128usize)
+  {calls[0]}
+  {calls[1]}
+  local.flush()?
+  heap.flush()?
+}}
+"""
+
+
 TARGETS = [
     ("x86_64-elf", []),
     ("aarch64-elf", ["--target", "aarch64"]),
@@ -296,6 +312,11 @@ def main():
         print("Runtime-helper parity (4 full-runtime targets):")
         for name, flags in RUNTIME_TARGETS:
             check_target(compiler, root, f"{name}-rtlib", flags, make_runtime_source, 1, 0.05, qemu_a64)
+        # The two entry points share a conversion body. Replaying the first
+        # without its image-local label would emit a second copy on a hit.
+        for first in ("heap", "stack"):
+            check_target(compiler, root, f"x86_64-elf-{first}-first", [],
+                         lambda v: make_writer_source(v, first == "heap"), 1, 0.05, qemu_a64)
     print("Per-function cache parity passed across all targets")
 
 
