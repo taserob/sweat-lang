@@ -138,7 +138,9 @@ fn main() io {
 
   let mode = args()[1]
   if mode == "listed" {
-    match sandbox_apply_checked(pol) {
+    var req_udp = sandbox_policy_strict("/usr/lib", "allowed")
+    req_udp.require_landlock_udp = true
+    match sandbox_apply_checked(req_udp) {
       .ok(_) { assert false }
       .err(e) { assert e.code == 95 }
     }
